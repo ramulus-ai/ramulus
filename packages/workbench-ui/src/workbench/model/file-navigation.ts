@@ -15,7 +15,9 @@ import { writeClipboardText } from "../actions.tsx";
 import { fileKey } from "../keys.ts";
 import {
   type FileLocationRange,
+  isWindowsWorkspace,
   parsePathWithLocation,
+  resolveAbsoluteFileTarget,
   resolveFileTarget,
   type WorkspacePathCandidate,
 } from "../rich/workspace-href.ts";
@@ -65,14 +67,24 @@ export interface OpenWorkspaceFileOptions {
  * suffix into a clean `FileJumpRequest` before opening.
  */
 export function openWorkspaceFile(api: ShellApi, opts: OpenWorkspaceFileOptions): void {
-  const parsed = parsePathWithLocation(opts.path);
-  const cleanPath = parsed.path.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
+  const { path, location } = parsePathWithLocation(opts.path);
+  openResolvedWorkspaceFile(api, {
+    ...opts,
+    path,
+    line: opts.line ?? location.line,
+    col: opts.col ?? location.col,
+    endLine: opts.endLine ?? location.endLine,
+    anchor: opts.anchor ?? location.anchor,
+  });
+}
+
+// Paths from the href resolver and Host are already literal filenames. Parsing
+// them again would turn e.g. a decoded "#L2" into a jump or "%20" into a space.
+export function openResolvedWorkspaceFile(api: ShellApi, opts: OpenWorkspaceFileOptions): void {
+  const cleanPath = opts.path.replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
   if (!cleanPath) return;
 
-  const line = opts.line ?? parsed.location.line;
-  const col = opts.col ?? parsed.location.col;
-  const endLine = opts.endLine ?? parsed.location.endLine;
-  const anchor = opts.anchor ?? parsed.location.anchor;
+  const { line, col, endLine, anchor } = opts;
   if (line !== undefined || anchor) {
     requestFileJump(opts.workspaceId, cleanPath, { line, col, endLine, anchor });
   }
@@ -136,7 +148,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
   });
 
   if (resolved.kind === "workspace") {
-    openWorkspaceFile(api, {
+    openResolvedWorkspaceFile(api, {
       workspaceId: resolved.workspaceId,
       path: resolved.path,
       line: resolved.line,
@@ -173,7 +185,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
       notFoundToast();
       return;
     }
-    openWorkspaceFile(api, {
+    openResolvedWorkspaceFile(api, {
       workspaceId: located.workspaceId,
       path: located.path,
       ...loc,
@@ -198,7 +210,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
         const matchedWorkspace = located.matchedWorkspace;
         const rel = located.relativePath?.replace(/^\/+/, "") ?? "";
         if (rel) {
-          openWorkspaceFile(api, {
+          openResolvedWorkspaceFile(api, {
             workspaceId: matchedWorkspace.id,
             path: rel,
             ...loc,
@@ -237,7 +249,7 @@ export function openWorkspaceFileLink(api: ShellApi, opts: OpenFileLinkOptions):
           api.host.getState().workspaces.find((w) => w.path === wt.path && !w.archived)?.id;
         if (!newWsId) return;
         if (wt.relativePath) {
-          openWorkspaceFile(api, {
+          openResolvedWorkspaceFile(api, {
             workspaceId: newWsId,
             path: wt.relativePath,
             ...loc,
@@ -321,6 +333,10 @@ export interface ResolvedToolPath {
   workspaceLabel: string | null;
 }
 
+// Windows agents can report /D:/... directly, or as C:/D:/... in older transcripts.
+// On POSIX both colons may be literal parts of a workspace-relative filename.
+const LEGACY_WINDOWS_DRIVE = /^(?:[a-z]:)?[\\/](?=[a-z]:[\\/])/i;
+
 /**
  * Resolves a tool-call location or diff path (including `external: true` absolute paths)
  * against the active workspace and same-Host registered sibling worktrees / workspaces.
@@ -332,8 +348,17 @@ export function resolveToolPathTarget(
   workspaces?: readonly WorkspacePathCandidate[] | null,
 ): ResolvedToolPath | null {
   if (!rawPath) return null;
-  if (!external) {
-    const clean = parsePathWithLocation(rawPath)
+  const candidates = workspaces ?? [];
+  const activeWs = candidates.find((w) => w.id === activeWorkspaceId);
+  const windows = isWindowsWorkspace(activeWs?.path);
+  const path = windows ? rawPath.replace(LEGACY_WINDOWS_DRIVE, "") : rawPath;
+  const fileUrl = /^file:\//i.test(path);
+  if (!fileUrl && /^[a-z][a-z0-9+.-]+:\/\//i.test(path)) return null;
+  const absolute = (windows && isWindowsWorkspace(path)) || (external && path.startsWith("/"));
+  // Locations are filenames, not Markdown. Quote URL delimiters before the shared link parser.
+  const effectivePath = fileUrl ? path : path.replace(/[%#?]/g, encodeURIComponent);
+  if (!external && !absolute && !fileUrl) {
+    const clean = parsePathWithLocation(effectivePath)
       .path.replace(/^(?:\.\/)+/, "")
       .replace(/^\/+/, "");
     return clean
@@ -348,14 +373,14 @@ export function resolveToolPathTarget(
         }
       : null;
   }
-  const candidates = workspaces ?? [];
-  const activeWs = candidates.find((w) => w.id === activeWorkspaceId);
-  const resolved = resolveFileTarget({
-    href: rawPath,
-    activeWorkspaceId,
-    activeWorkspacePath: activeWs?.path ?? null,
-    workspaces: candidates,
-  });
+  const resolved = absolute
+    ? resolveAbsoluteFileTarget(path.replaceAll("\\", "/"), activeWorkspaceId, candidates)
+    : resolveFileTarget({
+        href: effectivePath,
+        activeWorkspaceId,
+        activeWorkspacePath: activeWs?.path ?? null,
+        workspaces: candidates,
+      });
   if (resolved.kind === "external-local") {
     const located = hostFsLocation(resolved.absPath, activeWorkspaceId);
     return located

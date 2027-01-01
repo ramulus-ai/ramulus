@@ -162,6 +162,53 @@ pub fn security_prompt_on_screen() -> bool {
         })
 }
 
+/// A read-only observation needs affirmative proof of focus and a non-secure
+/// control. Never query its value, title, selection or descendants.
+pub(crate) fn safe_window_focus(pid: i32, id: u32) -> bool {
+    use crate::ax::bindings::{
+        ax_get_window_id, copy_element_attr, has_exact_focused_window, kAXErrorSuccess, AXUIElementCreateApplication,
+        AXUIElementSetMessagingTimeout,
+    };
+    use core_foundation::base::{CFRelease, CFTypeRef};
+    #[link(name = "Carbon", kind = "framework")]
+    extern "C" {
+        fn IsSecureEventInputEnabled() -> u8;
+    }
+    if crate::apps::frontmost_pid() != Some(pid)
+        || !has_exact_focused_window(pid, id, std::time::Duration::from_millis(50))
+    {
+        return false;
+    }
+    // SAFETY: each non-null create/copy result is retained until its last
+    // attribute read, then released once. Timeouts and unknown roles fail closed.
+    unsafe {
+        if IsSecureEventInputEnabled() != 0 {
+            return false;
+        }
+        let app = AXUIElementCreateApplication(pid);
+        if app.is_null() {
+            return false;
+        }
+        let element = (AXUIElementSetMessagingTimeout(app, 0.05) == kAXErrorSuccess)
+            .then(|| copy_element_attr(app, "AXFocusedUIElement"))
+            .flatten();
+        CFRelease(app as CFTypeRef);
+        let Some(element) = element else { return false };
+        let safe = AXUIElementSetMessagingTimeout(element, 0.05) == kAXErrorSuccess
+            && read_string(element, "AXRole")
+                .flatten()
+                .is_some_and(|role| !role.is_empty() && role != "AXUnknown" && role != "AXSecureTextField")
+            && read_string(element, "AXSubrole").is_some_and(|role| role.as_deref() != Some("AXSecureTextField"))
+            && copy_element_attr(element, "AXWindow").is_some_and(|window| {
+                let valid = ax_get_window_id(window) == Some(id);
+                CFRelease(window as CFTypeRef);
+                valid
+            });
+        CFRelease(element as CFTypeRef);
+        safe && IsSecureEventInputEnabled() == 0 && crate::apps::frontmost_pid() == Some(pid)
+    }
+}
+
 /// Atomic password-field preflight check for live input dispatch.
 ///
 /// Checks both:

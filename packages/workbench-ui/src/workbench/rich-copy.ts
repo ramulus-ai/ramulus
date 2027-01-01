@@ -1,6 +1,6 @@
 // Lightweight rich-text clipboard & spoken-text conversion helpers kept separate from the
 // full HTML/PDF/GenUI export module (`export-chat.ts`) so `main.js` never eagerly bundles `genui-kit.ts`.
-import { degradeRamulusMarkup, extractProtocolEnvelopes } from "@ramulus/core";
+import { degradeRamulusMarkup, extractProtocolEnvelopes, normalizeCodexMarkers } from "@ramulus/core";
 import { parseMarkdown, sanitizeMarkdownHtml } from "../markdown.tsx";
 import { copyClientText } from "../platform-io.ts";
 
@@ -79,8 +79,6 @@ export function stripMarkdownForSpeech(markdown: string): string {
   return joined.replace(/\s+/g, " ").trim();
 }
 
-const CODEX_PUA_RE = /\uE200[^\uE201]*\uE201/g;
-
 function sanitizeMarkdownForPlainCopy(markdown: string): string {
   if (!markdown) return "";
   let out = markdown;
@@ -95,10 +93,7 @@ function sanitizeMarkdownForPlainCopy(markdown: string): string {
         .trim();
     }
   }
-  if (out.includes("\uE200")) {
-    out = out.replace(CODEX_PUA_RE, (full) => degradeRamulusMarkup(full, "rich-markdown"));
-  }
-  return out;
+  return normalizeCodexMarkers(out, "rich-markdown");
 }
 
 /**

@@ -21,7 +21,7 @@ if (args[0] === "login" && args[1] === "status") {
   const st = readAuthState();
   const loggedOut = st ? !st.loggedIn : Boolean(process.env.FAKE_LOGGED_OUT);
   process.stdout.write(loggedOut ? "Not logged in\n" : "Logged in using ChatGPT\n");
-  process.exit(loggedOut ? 1 : 0);
+  process.exit(Number(process.env.FAKE_STATUS_EXIT ?? (loggedOut ? 1 : 0)));
 }
 if (args[0] === "login") {
   log({ cmd: "codex-login", argv: args });
@@ -48,6 +48,7 @@ let terminalActive = false;
 let exitDuringList = false;
 let threadName = process.env.FAKE_CODEX_THREAD_NAME || null;
 let turnN = 0;
+let modelListCalls = 0;
 let activeTurn = null;
 let serverRequestId = 100;
 const waiting = new Map(); // server request id -> callback(result)
@@ -343,6 +344,16 @@ function scenario(text, turnId) {
     waiting.delete(id);
     notify("serverRequest/resolved", { threadId, requestId: id });
     complete(turnId, "completed");
+  } else if (text === "log write failure") {
+    const message =
+      "Codex couldn't save diagnostic logs to its local database. Use /feedback with logs included before closing Codex, or run `codex doctor` for diagnostics.";
+    notify("warning", { threadId: null, message });
+    notify("warning", {
+      message: "Codex couldn't save diagnostic logs to its local database. Run `codex doctor` for diagnostics.",
+    });
+    notify("warning", { threadId, message });
+    notify("warning", { message: "Another warning" });
+    complete(turnId, "completed");
   } else if (text === "nonblocking question") {
     notify("warning", {
       threadId,
@@ -424,6 +435,156 @@ function scenario(text, turnId) {
       },
       () => complete(turnId, "completed"),
     );
+  } else if (text === "subagent-delayed-ids") {
+    const call = (phase, id, tool, receivers, extra = {}) =>
+      notify(`item/${phase}`, {
+        ...base,
+        item: {
+          type: "collabAgentToolCall",
+          id,
+          tool,
+          senderThreadId: threadId,
+          receiverThreadIds: receivers,
+          status: phase === "started" ? "inProgress" : "completed",
+          agentsStates: {},
+          ...extra,
+        },
+      });
+    const [a, b] = ["thread-a", "thread-b"];
+    call("started", "exec-a", "spawnAgent", [], { prompt: "Review A\nDetails", model: "gpt-6-luna" });
+    call("started", "exec-b", "spawnAgent", [], { prompt: "Review B" });
+    notify("item/started", {
+      ...base,
+      item: { type: "subAgentActivity", id: "activity-b", agentThreadId: b, agentPath: "/root/b", kind: "started" },
+    });
+    call("completed", "exec-b", "spawnAgent", [b]);
+    call("completed", "exec-a", "spawnAgent", [a, a]);
+    notify("item/completed", {
+      threadId: a,
+      turnId: "child-turn-1",
+      item: { type: "agentMessage", id: "msg-a", text: "A result" },
+    });
+    call("started", "exec-fail", "spawnAgent", [], { prompt: "Never launched" });
+    call("completed", "exec-fail", "spawnAgent", [], { status: "failed" });
+    call("started", "wait-fail", "wait", [a]);
+    call("completed", "wait-fail", "wait", [a], { status: "failed" });
+    for (const tool of ["sendInput", "sendMessage", "listAgents", "followupTask"]) {
+      call("started", tool, tool, [a, "unknown"], { prompt: "More instructions" });
+      call("completed", tool, tool, [a, "unknown"], { prompt: "More instructions" });
+    }
+    for (const tool of ["wait", "waitAgent"]) {
+      call("started", tool, tool, [a, b]);
+      call("completed", tool, tool, [a, b], {
+        agentsStates: {
+          [a]: { status: "completed", message: "A result" },
+          [b]: { status: "completed", message: "B result" },
+        },
+      });
+    }
+    for (const tool of ["closeAgent", "interruptAgent"]) {
+      call("started", tool, tool, [b]);
+      call("completed", tool, tool, [b], { agentsStates: { [b]: { status: "shutdown" } } });
+    }
+    call("started", "resume", "resumeAgent", []);
+    call("completed", "resume", "resumeAgent", [a], { agentsStates: { [a]: { status: "running" } } });
+    call("completed", "last", "wait", [], { agentsStates: { [a]: { status: "completed", message: "A again" } } });
+    complete(turnId, "completed");
+  } else if (text === "subagent-reconnect") {
+    // The new app-server didn't see the original spawn or thread/started.
+    const call = (tool, rid, state, failed = false) => {
+      const item = { type: "collabAgentToolCall", id: tool + rid, tool, receiverThreadIds: [rid] };
+      if (tool === "sendInput" || tool === "followupTask") item.prompt = `Continue ${rid}`;
+      notify("item/started", { ...base, item: { ...item, status: "inProgress" } });
+      notify("item/completed", {
+        ...base,
+        item: { ...item, status: failed ? "failed" : "completed", agentsStates: state ? { [rid]: state } : {} },
+      });
+    };
+    for (const rid of [
+      "interrupted",
+      "missing",
+      "resume-failed",
+      "input-failed",
+      "not-found",
+      "unrelated",
+      "closed",
+      "cancelled",
+    ]) {
+      const prior = rid === "interrupted" ? { status: "interrupted" } : null;
+      if (rid !== "unrelated") call("resumeAgent", rid, prior, rid === "resume-failed");
+      if (rid === "closed") call("closeAgent", rid, { status: "shutdown" });
+      if (rid === "cancelled") call("interruptAgent", rid, { status: "interrupted" });
+      call(
+        rid === "missing" ? "followupTask" : "sendInput",
+        rid,
+        rid === "not-found" ? { status: "notFound" } : prior,
+        rid === "input-failed",
+      );
+      call("closeAgent", rid, { status: "completed", message: `Report ${rid}` });
+    }
+    complete(turnId, "completed");
+  } else if (text === "subagent-reattach") {
+    const rid = "reattached";
+    const call = { type: "collabAgentToolCall", id: "resume", tool: "resumeAgent", receiverThreadIds: [rid] };
+    notify("item/started", { ...base, item: { ...call, status: "inProgress" } });
+    notify("thread/started", { thread: { id: rid, parentThreadId: threadId, preview: "Old prompt" } });
+    notify("item/completed", {
+      ...base,
+      item: { ...call, status: "completed", agentsStates: { [rid]: { status: "running" } } },
+    });
+    notify("item/completed", {
+      ...base,
+      item: { ...call, tool: "sendInput", id: "follow", prompt: "New brief", status: "completed" },
+    });
+    notify("item/completed", {
+      ...base,
+      item: {
+        ...call,
+        tool: "wait",
+        id: "wait",
+        status: "completed",
+        agentsStates: { [rid]: { status: "completed", message: "New result" } },
+      },
+    });
+    if (process.env.FAKE_LATE_CHILD_START) {
+      notify("item/started", {
+        ...base,
+        item: { type: "subAgentActivity", id: "late", kind: "started", agentThreadId: rid, agentPath: "/root/audit" },
+      });
+    }
+    complete(turnId, "completed");
+  } else if (text === "subagent-followup") {
+    const child = "019a0000-0000-7000-8000-0000000000bb";
+    const call = { type: "collabAgentToolCall", id: "input-1", tool: "sendInput", receiverThreadIds: [child] };
+    notify("item/started", { ...base, item: { ...call, prompt: "Check again", status: "inProgress" } });
+    notify("item/completed", {
+      ...base,
+      item: {
+        ...call,
+        status: "completed",
+        agentsStates: { [child]: { status: "completed", message: "Old result" } },
+      },
+    });
+    notify("item/completed", {
+      threadId: child,
+      turnId: "child-turn-2",
+      item: {
+        type: "agentMessage",
+        id: "cm2",
+        text: "New result",
+      },
+    });
+    notify("item/completed", {
+      ...base,
+      item: {
+        ...call,
+        id: "wait-2",
+        tool: "wait",
+        status: "completed",
+        agentsStates: { [child]: { status: "completed", message: "New result" } },
+      },
+    });
+    complete(turnId, "completed");
   } else if (text === "subagent-collab") {
     const childThreadId = "019a0000-0000-7000-8000-0000000000bb";
     notify("item/started", {
@@ -602,6 +763,21 @@ function scenario(text, turnId) {
     notify("item/completed", { ...base, item: { ...item, id: "cmp-2" } });
     complete(turnId, "completed");
     report(775042, 0, 0, 4200);
+  } else if (text === "multi-step-usage") {
+    const report = (totalTokens, inputTokens, outputTokens, cachedInputTokens, reasoningOutputTokens) =>
+      notify("thread/tokenUsage/updated", {
+        ...base,
+        tokenUsage: {
+          total: { totalTokens },
+          last: { inputTokens, outputTokens, cachedInputTokens, reasoningOutputTokens },
+          modelContextWindow: 200000,
+        },
+      });
+    report(101100, 1000, 100, 800, 60);
+    report(101100, 1000, 100, 800, 60);
+    report(102320, 1200, 20, 900, 10);
+    report(101100, 1000, 100, 800, 60);
+    complete(turnId, "completed");
   } else if (text === "wrong-turn-usage") {
     notify("thread/tokenUsage/updated", {
       threadId,
@@ -702,18 +878,45 @@ onFrames((frame) => {
   const reply = (result) => send({ id, result });
   switch (method) {
     case "initialize":
+      if (process.env.FAKE_CODEX_INIT_EXIT === "1") process.exit(1);
       return reply({ userAgent: "fake/0.172.0", codexHome: "/tmp/codex", platformFamily: "unix", platformOs: "macos" });
+    case "experimentalFeature/list":
+      if (process.env.FAKE_TURN_SETTINGS === "slow")
+        return setTimeout(() => reply({ data: [{ name: "step_model_switching" }] }), 1_300);
+      if (process.env.FAKE_TURN_SETTINGS === "busy") return send({ id, error: { code: -32000, message: "busy" } });
+      if (process.env.FAKE_TURN_SETTINGS === "legacy")
+        return send({ id, error: { code: -32601, message: "unknown experimentalFeature/list" } });
+      return reply({ data: process.env.FAKE_TURN_SETTINGS ? [{ name: "step_model_switching" }] : [] });
     case "config/read":
       if (process.env.FAKE_CODEX_USER_INPUT === "unsupported")
         return send({ id, error: { code: -32601, message: "unknown config/read" } });
       return reply({
         config: {
-          features: process.env.FAKE_CODEX_USER_INPUT === "off" ? { default_mode_request_user_input: false } : {},
+          model: process.env.FAKE_CONFIG_MODEL,
+          model_reasoning_effort: process.env.FAKE_CONFIG_EFFORT,
+          features:
+            process.env.FAKE_TURN_SETTINGS === "off"
+              ? { step_model_switching: false }
+              : process.env.FAKE_CODEX_USER_INPUT === "off"
+                ? { default_mode_request_user_input: false }
+                : {},
         },
       });
+    case "accountSession/list": {
+      const sessions = readAuthState()?.sessions;
+      if (sessions) return reply({ sessions });
+      return send({ id, error: { code: -32601, message: "method not found" } });
+    }
     case "account/read": {
       if (process.env.FAKE_PROFILE_ACCOUNT) {
-        return reply({ account: { type: "chatgpt", email: process.env.FAKE_PROFILE_ACCOUNT, planType: "pro" } });
+        return reply({
+          account: {
+            type: "chatgpt",
+            accountId: process.env.FAKE_PROFILE_ACCOUNT_ID,
+            email: process.env.FAKE_PROFILE_ACCOUNT,
+            planType: "pro",
+          },
+        });
       }
       const st = readAuthState();
       if (st) {
@@ -721,15 +924,25 @@ onFrames((frame) => {
         return reply({
           account: {
             type: st.type ?? "chatgpt",
+            accountId: st.accountId,
+            organizationId: st.organizationId,
+            workspaceAccountId: st.workspaceAccountId,
             email: st.email ?? "dev@example.com",
             planType: st.plan ?? "pro",
           },
         });
       }
-      if (process.env.FAKE_LOGGED_OUT) return reply({ account: null });
+      if (process.env.FAKE_LOGGED_OUT && !process.env.FAKE_LOGIN_STATUS_ONLY) return reply({ account: null });
       return send({ id, error: { code: -32601, message: "method not found" } });
     }
     case "model/list":
+      modelListCalls++;
+      if (
+        process.env.FAKE_MODEL_LIST === "busy" ||
+        (process.env.FAKE_MODEL_LIST === "busy-once" && modelListCalls === 1)
+      )
+        return send({ id, error: { code: -32000, message: "busy" } });
+      if (process.env.FAKE_MODEL_LIST === "unknown-efforts") return reply({ data: [{ model: "m-a" }] });
       return reply({
         data: [
           {
@@ -748,7 +961,7 @@ onFrames((frame) => {
             id: "m-hidden",
             model: "m-hidden",
             displayName: "Hidden",
-            hidden: true,
+            hidden: !process.env.FAKE_CONFIG_MODEL,
             isDefault: false,
             defaultReasoningEffort: "low",
             supportedReasoningEfforts: [],
@@ -788,10 +1001,13 @@ onFrames((frame) => {
       }
       return reply({
         thread: { id: threadId, ...(threadName ? { name: threadName } : {}) },
-        model: params.model ?? "m-a",
+        model: params.model ?? process.env.FAKE_THREAD_MODEL ?? "m-a",
+        reasoningEffort: process.env.FAKE_THREAD_EFFORT ?? null,
         approvalPolicy: params.approvalPolicy,
       });
     case "thread/resume":
+      if (params.threadId === "busy")
+        return send({ id, error: { code: -32600, message: "thread busy already has an active writer" } });
       if (params.threadId === "missing")
         return send({ id, error: { code: -32600, message: "no rollout found for thread id missing" } });
       threadId = params.threadId;
@@ -843,10 +1059,21 @@ onFrames((frame) => {
         notify("thread/goal/cleared", { threadId: "another" });
         return reply({ goal: stale });
       }
+      // The resumed turn starts during reconciliation, before any status echo.
+      if (process.env.FAKE_GOAL_PROGRESS_FIRST && goal?.status === "active" && !activeTurn) {
+        activeTurn = `turn-${++turnN}`;
+        notify("turn/started", { threadId, turn: turnObj(activeTurn, "inProgress") });
+        complete(activeTurn, "completed");
+      }
       return reply({ goal });
     }
     case "thread/goal/set": {
       if (process.env.FAKE_GOAL_DELAYED_ECHO && goal) notify("thread/goal/updated", { threadId, goal });
+      const progressFirst = process.env.FAKE_GOAL_PROGRESS_FIRST && goal && !params.objective;
+      if (progressFirst) {
+        goal = { ...goal, timeUsedSeconds: goal.timeUsedSeconds + 1 };
+        notify("thread/goal/updated", { threadId, goal });
+      }
       goal = { tokensUsed: 0, timeUsedSeconds: 0, tokenBudget: null, ...goal, ...params };
       if (process.env.FAKE_GOAL_PUSH_FIRST) notify("thread/goal/updated", { threadId, goal });
       if (process.env.FAKE_GOAL_INVALID) return reply({ goal: { ...goal, tokensUsed: -1 } });
@@ -861,6 +1088,7 @@ onFrames((frame) => {
         return;
       }
       reply({ goal });
+      if (progressFirst) return;
       if (!process.env.FAKE_GOAL_DELAYED_ECHO) notify("thread/goal/updated", { threadId, goal });
       if (params.status === "active" && !activeTurn) {
         activeTurn = `turn-${++turnN}`;
@@ -941,6 +1169,32 @@ onFrames((frame) => {
       return;
     }
     case "thread/turns/list": {
+      if (params.threadId === "reattached") {
+        if (process.env.FAKE_HISTORY_CLOCK === "fallback")
+          return send({ id, error: { code: -32601, message: "method not found" } });
+        const turn = (name, completedAt) => ({
+          id: name,
+          completedAt,
+          status: "completed",
+          items: [{ type: "agentMessage", id: name, text: name }],
+        });
+        if (process.env.FAKE_HISTORY_CLOCK === "stale")
+          return reply({ data: [turn("Old result", null)], nextCursor: null });
+        return reply({
+          data: [
+            turn("New result", Math.floor(Date.now() / 1000)),
+            turn(
+              "Old result",
+              process.env.FAKE_HISTORY_CLOCK === "missing"
+                ? null
+                : process.env.FAKE_HISTORY_CLOCK === "same"
+                  ? Math.floor(Date.now() / 1000)
+                  : 1,
+            ),
+          ],
+          nextCursor: null,
+        });
+      }
       if (!process.env.FAKE_PAGED_CHILD) return send({ id, error: { code: -32601, message: "method not found" } });
       const older = params.cursor === "older";
       return reply({
@@ -961,6 +1215,17 @@ onFrames((frame) => {
       });
     }
     case "thread/read":
+      if (params.threadId === "reattached") {
+        return reply({
+          thread: {
+            turns: ["Old result", "New result"].map((text) => ({
+              id: text,
+              status: "completed",
+              items: [{ type: "agentMessage", id: text, text }],
+            })),
+          },
+        });
+      }
       return reply({
         thread: {
           id: params.threadId,
@@ -984,7 +1249,20 @@ onFrames((frame) => {
           ],
         },
       });
+    case "turn/settings/update":
+      if (process.env.FAKE_NO_TURN_SETTINGS) return send({ id, error: { code: -32601, message: "method not found" } });
+      return reply({
+        status: params.turnId === activeTurn && !process.env.FAKE_ENDED_TURN ? "applied" : "targetUnavailable",
+      });
     case "turn/steer":
+      if (process.env.FAKE_STEER_REFUSAL)
+        return send({ id, error: { code: -32600, message: process.env.FAKE_STEER_REFUSAL } });
+      if (process.env.FAKE_STEER_CONTENT)
+        notify("item/started", {
+          threadId,
+          turnId: activeTurn,
+          item: { type: "userMessage", id: "fallback", content: params.input },
+        });
       if (process.env.FAKE_STEER_BOUNDARY) {
         const base = { threadId, turnId: activeTurn };
         const start = (item) => notify("item/started", { ...base, item });
@@ -1134,6 +1412,7 @@ onFrames((frame) => {
     case "account/logout":
       log({ rpc: "account/logout" });
       writeAuthState({ loggedIn: false });
+      if (process.env.FAKE_CODEX_DROP_LOGOUT_REPLY) process.exit(0);
       return reply({ ok: true });
     default:
       log({ unknown: method });

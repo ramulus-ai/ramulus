@@ -99,8 +99,13 @@ export type SanitizeSvgResult = { ok: true; svg: string } | { ok: false; error: 
 const FORBIDDEN_SVG_TAG_RE =
   /<\s*(script|foreignObject|iframe|object|embed|applet|link|meta|base|audio|video|canvas|form|input|textarea|button|animate|set)\b[^>]*>[\s\S]*?<\s*\/\s*\1[^>]*>|<\s*(script|foreignObject|iframe|object|embed|applet|link|meta|base|audio|video|canvas|form|input|textarea|button|animate|set)\b[^>]*\/?>/gi;
 const EVENT_HANDLER_ATTR_RE = /\s+on[a-z0-9_-]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi;
-const DANGEROUS_URI_RE =
-  /(href|xlink:href|src)\s*=\s*(?:"\s*(?:javascript:|vbscript:|data:(?!image\/(?:png|webp|jpeg|gif);base64,)|https?:|\/\/)[^"]*"|'\s*(?:javascript:|vbscript:|data:(?!image\/(?:png|webp|jpeg|gif);base64,)|https?:|\/\/)[^']*')/gi;
+// Preserve only local references and inline raster images. A URL denylist
+// cannot reliably classify XML entity escapes or custom URI schemes.
+const SVG_URI_ATTR_RE = /(?<=\s)(?:[\w.-]+:)?(?:href|src)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi;
+function localReference(attr: string, double?: string, single?: string, bare?: string): string {
+  const value = (double ?? single ?? bare ?? "").trim();
+  return /^(?:#[-\w.:]+|data:image\/(?:png|webp|jpeg|gif);base64,[a-z0-9+/=\s]+)$/i.test(value) ? attr : " ";
+}
 const REMOTE_CSS_URL_RE = /(@import\b[^;"]*;?|url\(\s*['"]?\s*(?:https?:|\/\/|javascript:|data:text)[^)]*\))/gi;
 const XML_ENTITY_RE = /<!DOCTYPE[\s\S]*?>|<!ENTITY[\s\S]*?>/gi;
 const RESIDUAL_FORBIDDEN_SVG_RE =
@@ -114,27 +119,31 @@ const RESIDUAL_FORBIDDEN_SVG_RE =
 export function sanitizeAvatarSvg(raw: string): SanitizeSvgResult {
   const trimmed = raw.trim();
   if (!trimmed) return { ok: false, error: "Empty SVG content" };
-  if (trimmed.length > MAX_AVATAR_FILE_BYTES) {
+  if (trimmed.length > MAX_AVATAR_FILE_BYTES || new TextEncoder().encode(trimmed).length > MAX_AVATAR_FILE_BYTES) {
     return { ok: false, error: "SVG exceeds maximum size limit (2 MiB)" };
   }
   let cleaned = trimmed;
-  // Iterate to a fixed point so nested or reconstructed markup (e.g. `<scr<script></script>ipt>` or `on<animate/>load=`)
-  // cannot survive a single sanitization pass.
-  for (let pass = 0; pass < 10; pass++) {
-    const next = cleaned
-      .replace(XML_ENTITY_RE, "")
-      .replace(FORBIDDEN_SVG_TAG_RE, "")
-      .replace(EVENT_HANDLER_ATTR_RE, "")
-      .replace(DANGEROUS_URI_RE, "")
-      .replace(REMOTE_CSS_URL_RE, "");
-    if (next === cleaned) break;
-    cleaned = next;
-  }
+  // Keep a boundary wherever markup was removed. Joining adjacent fragments
+  // could form a new element, attribute or URL. Reject non-converging input.
+  let previous: string;
+  let passes = 0;
+  do {
+    if (++passes > 10) return { ok: false, error: "SVG markup is too deeply nested" };
+    previous = cleaned;
+    cleaned = cleaned
+      .replace(XML_ENTITY_RE, " ")
+      .replace(FORBIDDEN_SVG_TAG_RE, " ")
+      .replace(EVENT_HANDLER_ATTR_RE, " ")
+      .replace(SVG_URI_ATTR_RE, localReference)
+      .replace(REMOTE_CSS_URL_RE, " ")
+      .trim();
+  } while (cleaned !== previous);
 
   if (!/<svg\b/i.test(cleaned) || !/<\/svg\s*>/i.test(cleaned)) {
     return { ok: false, error: "Invalid SVG document: missing <svg> root element" };
   }
-  if (RESIDUAL_FORBIDDEN_SVG_RE.test(cleaned)) {
+  // XML forbids a literal '<' inside a tag, even in quoted attributes.
+  if (/<[a-zA-Z][^<>]*</.test(cleaned) || RESIDUAL_FORBIDDEN_SVG_RE.test(cleaned)) {
     return { ok: false, error: "SVG contains disallowed executable markup" };
   }
   // Ensure SVG namespace is present so standalone `<img>` rendering always succeeds.
@@ -172,7 +181,7 @@ export function buildAgentAvatarPrompt(opts: {
     }
   > = {
     "zh-CN": {
-      intro: (name) => `请帮我为「${name}」定制一套全新的 Companion 形象。`,
+      intro: (name) => `请帮我为「${name}」定制一套全新的伙伴形象。`,
       styles: {
         layered_svg:
           "分层矢量瓷感木偶（layered_svg：body / head / ears / tail / eyes_open / eyes_closed / eyes_happy 等 192×208 透明分层 SVG，享受完整自然眨眼、甩尾、视线微跟随与配饰惯性动画）",
@@ -185,10 +194,10 @@ export function buildAgentAvatarPrompt(opts: {
       ideaLine: (c) =>
         c ? `- 我的灵感描述：${c}` : "- 我的灵感描述：（可补充你想要的动物、颜色、气质，或直接附上一张参考图）",
       outro:
-        "制作完成后，请按 `ramulus-companion-main` 中的自定义形象规范生成目录（含 `manifest.json` 与素材文件），并用 `ramulus companion avatar import candidate.rmcompanion --json` 直接应用到当前 Companion，再向我展示效果说明。",
+        "制作完成后，请按 `ramulus-companion-main` 中的自定义形象规范生成目录（含 `manifest.json` 与素材文件），并用 `ramulus companion avatar import candidate.rmcompanion --json` 直接应用到当前伙伴，再向我展示效果说明。",
     },
     "zh-TW": {
-      intro: (name) => `請幫我為「${name}」量身打造一套全新的 Companion 形象。`,
+      intro: (name) => `請幫我為「${name}」量身打造一套全新的夥伴形象。`,
       styles: {
         layered_svg:
           "分層向量素瓷木偶（layered_svg：body / head / ears / tail / eyes_open / eyes_closed / eyes_happy 等 192×208 透明分層 SVG，支援完整自然眨眼、擺尾、視線微跟隨與配件慣性動畫）",
@@ -201,7 +210,7 @@ export function buildAgentAvatarPrompt(opts: {
       ideaLine: (c) =>
         c ? `- 我的靈感描述：${c}` : "- 我的靈感描述：（可補充你想要的動物、配色、氣質，或直接附上一張參考圖）",
       outro:
-        "製作完成後，請依 `ramulus-companion-main` 的自訂形象規範產生資料夾（含 `manifest.json` 與素材檔），並以 `ramulus companion avatar import candidate.rmcompanion --json` 直接套用到目前 Companion，再向我展示效果說明。",
+        "製作完成後，請依 `ramulus-companion-main` 的自訂形象規範產生資料夾（含 `manifest.json` 與素材檔），並以 `ramulus companion avatar import candidate.rmcompanion --json` 直接套用到目前的夥伴，再向我展示效果說明。",
     },
     en: {
       intro: (name) => `Please craft a custom Companion appearance for "${name}".`,
@@ -223,7 +232,7 @@ export function buildAgentAvatarPrompt(opts: {
         "Follow the custom avatar specification in `ramulus-companion-main`, build the folder (`manifest.json` + assets), apply it directly with `ramulus companion avatar import candidate.rmcompanion --json`, and let me know when it’s live!",
     },
     ja: {
-      intro: (name) => `「${name}」のカスタム Companion アバターを作成してください。`,
+      intro: (name) => `相棒「${name}」のカスタムアバターを作成してください。`,
       styles: {
         layered_svg:
           "レイヤー SVG ポーセリン人形（`layered_svg`: `body` / `head` / `ears` / `tail` / `eyes_open` / `eyes_closed` / `eyes_happy` の 192×208 透過 SVG で自然な瞬き・尻尾・視線追従に対応）",
@@ -240,7 +249,7 @@ export function buildAgentAvatarPrompt(opts: {
         "`ramulus-companion-main` のカスタムアバター仕様に従ってフォルダー（`manifest.json` と素材）を作成し、`ramulus companion avatar import candidate.rmcompanion --json` で適用して結果を教えてください。",
     },
     ko: {
-      intro: (name) => `"${name}"의 맞춤 Companion 아바타를 제작해 주세요.`,
+      intro: (name) => `동반자 "${name}"의 맞춤 아바타를 제작해 주세요.`,
       styles: {
         layered_svg:
           "레이어 SVG 도자기 인형(`layered_svg`: `body` / `head` / `ears` / `tail` / `eyes_open` / `eyes_closed` / `eyes_happy` 192×208 투명 SVG로 자연스러운 깜빡임·꼬리·시선 반응 지원)",
@@ -257,7 +266,7 @@ export function buildAgentAvatarPrompt(opts: {
         "`ramulus-companion-main`의 맞춤 아바타 규격에 따라 폴더(`manifest.json` 및 에셋)를 만들고 `ramulus companion avatar import candidate.rmcompanion --json`으로 적용한 뒤 결과를 알려 주세요.",
     },
     es: {
-      intro: (name) => `Crea una apariencia personalizada de Companion para «${name}».`,
+      intro: (name) => `Crea una apariencia personalizada para mi compañero «${name}».`,
       styles: {
         layered_svg:
           "Marioneta SVG por capas (`layered_svg`: SVG transparentes de 192×208 para `body`, `head`, `ears`, `tail`, `eyes_open`, `eyes_closed`, `eyes_happy` con parpadeo y movimiento naturales)",
@@ -276,7 +285,7 @@ export function buildAgentAvatarPrompt(opts: {
         "Sigue la especificación de `ramulus-companion-main`, genera la carpeta (`manifest.json` + recursos), aplícala con `ramulus companion avatar import candidate.rmcompanion --json` y avísame cuando esté lista.",
     },
     fr: {
-      intro: (name) => `Crée une apparence de Companion personnalisée pour « ${name} ».`,
+      intro: (name) => `Crée une apparence personnalisée pour mon compagnon « ${name} ».`,
       styles: {
         layered_svg:
           "Marionnette SVG en couches (`layered_svg` : SVG transparents 192×208 pour `body`, `head`, `ears`, `tail`, `eyes_open`, `eyes_closed`, `eyes_happy` avec clignement et mouvements fluides)",
@@ -296,7 +305,7 @@ export function buildAgentAvatarPrompt(opts: {
         "Suis les spécifications d’avatar personnalisé de `ramulus-companion-main`, génère le dossier (`manifest.json` + ressources), applique-le via `ramulus companion avatar import candidate.rmcompanion --json` et préviens-moi dès que c’est prêt.",
     },
     de: {
-      intro: (name) => `Erstelle ein individuelles Companion-Erscheinungsbild für „${name}“.`,
+      intro: (name) => `Erstelle ein individuelles Erscheinungsbild für meinen Begleiter „${name}“.`,
       styles: {
         layered_svg:
           "Geschichtete SVG-Porzellanfigur (`layered_svg`: separate 192×208 transparente SVGs für `body`, `head`, `ears`, `tail`, `eyes_open`, `eyes_closed`, `eyes_happy` mit natürlichem Blinzeln und Bewegung)",
@@ -315,7 +324,7 @@ export function buildAgentAvatarPrompt(opts: {
         "Folge der Avatar-Spezifikation in `ramulus-companion-main`, erstelle den Ordner (`manifest.json` + Assets), wende ihn mit `ramulus companion avatar import candidate.rmcompanion --json` an und gib mir Bescheid.",
     },
     "pt-BR": {
-      intro: (name) => `Crie uma aparência personalizada de Companion para "${name}".`,
+      intro: (name) => `Crie uma aparência personalizada para meu parceiro "${name}".`,
       styles: {
         layered_svg:
           "Boneco SVG em camadas (`layered_svg`: SVGs transparentes 192×208 para `body`, `head`, `ears`, `tail`, `eyes_open`, `eyes_closed`, `eyes_happy` com piscar e movimentos naturais)",
@@ -334,7 +343,7 @@ export function buildAgentAvatarPrompt(opts: {
         "Siga a especificação de avatar em `ramulus-companion-main`, monte a pasta (`manifest.json` + assets), aplique com `ramulus companion avatar import candidate.rmcompanion --json` e me avise quando estiver pronto.",
     },
     ru: {
-      intro: (name) => `Создай кастомный образ Companion для «${name}».`,
+      intro: (name) => `Создай индивидуальный образ для компаньона «${name}».`,
       styles: {
         layered_svg:
           "Послойная SVG-фигурка (`layered_svg`: отдельные прозрачные SVG 192×208 для `body`, `head`, `ears`, `tail`, `eyes_open`, `eyes_closed`, `eyes_happy` с живым морганием и анимацией)",

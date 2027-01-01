@@ -17,13 +17,16 @@ const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----
 const EXTRA_SECRET_TOKENS_RE = /\b(gh[sur]_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{16,})\b/gu;
 const DATA_URI_RE = /data:[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}/gu;
 
-const TOOL_OUTPUT_HEAD_CHARS = 1_536;
-const TOOL_OUTPUT_TAIL_CHARS = 768;
+const TOOL_OUTPUT_HEAD_CHARS = 512;
+const TOOL_OUTPUT_TAIL_CHARS = 256;
 const TOOL_DIFF_MAX_CHARS = 1_536;
-const REASONING_MAX_CHARS = 3_072;
+const REASONING_MAX_CHARS = 1_536;
 const CARRIED_CONTEXT_AUX_MAX_CHARS = 1_536;
 const MESSAGE_MAX_CHARS = 32 * 1024;
 const REINDEX_CHUNK_SIZE = 200;
+const REINDEX_SLICE_MS = 20;
+const BUSY_REINDEX_SLICE_MS = 5;
+const BUSY_REINDEX_ROWS = 32;
 
 function hashIndexedText(title: string, meta: string, content: string, aux: string): string {
   // Fast non-cryptographic 64-bit pair (two FNV-1a lanes) for O(1) unchanged-doc detection without storing full bodies.
@@ -503,22 +506,42 @@ interface ConvFtsDocRow {
   aux: string;
 }
 
+export interface FtsRepair {
+  detail: string;
+  /** Run only in the Host writer transaction that starts a fresh rebuild. */
+  prepare: () => void;
+}
+
 export interface ConversationSearchIndexerOptions {
   db: Db;
   repo: Repo;
   now?: () => number;
-  repairFts?: () => { status: string; needsReindex?: boolean; error?: string };
+  fts?: {
+    hint: () => "empty" | "present" | "suspect";
+    canRunRoutineMaintenance?: () => boolean;
+    probe: (signal: AbortSignal) => Promise<FtsRepair | null>;
+  };
+  hasInteractiveWork?: () => boolean;
+  withBlockingCall?: <T>(label: string, fn: () => T) => T;
   onIndexHealth?: (event: { code: "fts_error" | "fts_repaired" | "fts_repair_failed"; detail: string }) => void;
 }
 
 const FTS_AUTO_REPAIR_WINDOW_MS = 60 * 60_000;
 const FTS_AUTO_REPAIR_MAX_PER_WINDOW = 2;
+const FTS_VERIFIED_AT = "history_fts_verified_at";
+const FTS_CHECK_INTERVAL_MS = 24 * 60 * 60_000;
+const FTS_MISSED_WRITES = "history_fts_missed_writes";
+const MAX_REPLAY_DOCS = 32;
+type MissedWrites = string[] | "rebuild";
 
 export class ConversationSearchIndexer {
   private readonly db: Db;
   private readonly repo: Repo;
   private readonly now: () => number;
-  private readonly repairFts?: ConversationSearchIndexerOptions["repairFts"];
+  private readonly fts?: ConversationSearchIndexerOptions["fts"];
+  private readonly hasInteractiveWork: () => boolean;
+  private readonly withBlockingCall: NonNullable<ConversationSearchIndexerOptions["withBlockingCall"]>;
+  private integrityCheck: { controller: AbortController; retry: boolean } | null = null;
   private readonly onIndexHealth?: ConversationSearchIndexerOptions["onIndexHealth"];
   private reindexing = false;
   private reindexPromise: Promise<number> | null = null;
@@ -551,7 +574,9 @@ export class ConversationSearchIndexer {
     this.db = options.db;
     this.repo = options.repo;
     this.now = options.now ?? Date.now;
-    this.repairFts = options.repairFts;
+    this.fts = options.fts;
+    this.hasInteractiveWork = options.hasInteractiveWork ?? (() => false);
+    this.withBlockingCall = options.withBlockingCall ?? ((_, fn) => fn());
     this.onIndexHealth = options.onIndexHealth;
     try {
       this.purgePermissionRequestDocs();
@@ -564,7 +589,7 @@ export class ConversationSearchIndexer {
    * Executes an incremental FTS5 write behind a SQLite SAVEPOINT so a corrupted derived FTS5
    * virtual table NEVER rolls back primary `saveAgent`/`saveItem` writes.
    */
-  private runIsolatedHook(label: string, fn: () => void): void {
+  private runIsolatedHook(label: string, affected: string | readonly Item[], fn: () => void): void {
     if (this.disposed) return;
     if (this.db.inTransaction) {
       this.db.exec("SAVEPOINT ramulus_conv_fts_hook");
@@ -578,68 +603,160 @@ export class ConversationSearchIndexer {
         } catch {
           // Ignore secondary savepoint cleanup errors
         }
-        this.handleIndexHookError(label, error);
+        this.handleIndexHookError(label, error, affected);
       }
       return;
     }
     try {
       fn();
     } catch (error) {
-      this.handleIndexHookError(label, error);
+      this.handleIndexHookError(label, error, affected);
     }
   }
 
-  private handleIndexHookError(label: string, error: unknown): void {
+  /** Ignore user query syntax and transient read failures. A broken index can fail before its next write. */
+  reportSearchError(error: unknown): void {
+    if (!(error instanceof Error) || this.disposed || this.repairTimer) return;
+    const code = (error as { code?: string }).code;
+    if (
+      code === "SQLITE_CORRUPT_VTAB" ||
+      code === "SQLITE_CORRUPT" ||
+      (code === "SQLITE_ERROR" && /^no such table: (?:main\.)?conv_fts(?:_aux)?$/.test(error.message))
+    ) {
+      this.handleIndexHookError("search", error);
+    }
+  }
+
+  private handleIndexHookError(label: string, error: unknown, affected?: string | readonly Item[]): void {
     const detail = `${label}: ${error instanceof Error ? error.message : String(error)}`;
+    try {
+      this.repo.deleteKv(FTS_VERIFIED_AT);
+      // A rolled-back hook leaves both the metadata and the postings unchanged,
+      // so a structural check alone cannot find the missed edit. Keep only IDs
+      // in the original transaction and replay from the latest committed rows.
+      if (affected !== undefined) {
+        const prior = this.repo.getKv<MissedWrites>(FTS_MISSED_WRITES);
+        if (prior !== "rebuild") {
+          const keys = new Set(prior);
+          if (typeof affected === "string") keys.add(affected);
+          else {
+            for (const item of affected) {
+              keys.add(`item:${item.id}`);
+              if (keys.size > MAX_REPLAY_DOCS) break;
+            }
+          }
+          this.repo.setKv(FTS_MISSED_WRITES, keys.size > MAX_REPLAY_DOCS ? "rebuild" : [...keys]);
+        }
+      }
+    } catch {
+      // The enclosing transaction must still be able to commit the original item.
+    }
     this.lastError = detail;
     this.onIndexHealth?.({ code: "fts_error", detail });
-    console.warn(`[history:fts] Isolated conv_fts error (${detail}); scheduling self-heal`);
     this.scheduleAutoRepair();
   }
 
-  private scheduleAutoRepair(): void {
-    if (this.disposed || this.repairTimer || this.reindexing) return;
+  private replayMissedWrites(keys: string[]): void {
+    this.db.transaction(() => {
+      for (const key of keys) {
+        if (key.startsWith("agent:")) {
+          const agent = this.repo.agent(key.slice(6));
+          if (agent) this.indexAgentMeta(agent);
+          else this.deleteDocByKey(key);
+        } else if (key.startsWith("item:")) {
+          const item = this.repo.item(key.slice(5));
+          if (item) this.indexItem(item);
+          else this.deleteDocByKey(key);
+        }
+      }
+      this.repo.deleteKv(FTS_MISSED_WRITES);
+    })();
+  }
+
+  private hasRepairBudget(): boolean {
     const now = this.now();
-    this.repairAttempts = this.repairAttempts.filter((ts) => now - ts < FTS_AUTO_REPAIR_WINDOW_MS);
-    if (this.repairAttempts.length >= FTS_AUTO_REPAIR_MAX_PER_WINDOW) return;
+    this.repairAttempts = this.repairAttempts.filter((ts) => ts <= now && now - ts < FTS_AUTO_REPAIR_WINDOW_MS);
+    return this.repairAttempts.length < FTS_AUTO_REPAIR_MAX_PER_WINDOW;
+  }
+
+  private scheduleAutoRepair(): void {
+    if (this.disposed || !this.fts || this.repairTimer || this.reindexing || this.bgReindexTimer) return;
+    // A write can fail after the reader opened its snapshot. Coalesce those
+    // failures into one bounded follow-up unless this scan rebuilds the index.
+    if (this.integrityCheck) {
+      this.integrityCheck.retry = true;
+      return;
+    }
+    if (!this.hasRepairBudget()) return;
     this.repairTimer = setTimeout(() => {
       this.repairTimer = null;
       if (this.disposed) return;
-      this.repairAttempts.push(this.now());
-      try {
-        const res = this.repairFts?.();
-        if (!res) return;
-        this.lastError = null;
-        this.onIndexHealth?.({
-          code: "fts_repaired",
-          detail: `conv_fts self-heal status=${res.status}${res.error ? ` (${res.error})` : ""}`,
-        });
-        if (res.needsReindex && !this.disposed) {
-          void this.reindexAll().catch((err) => {
-            console.warn("[history:fts] async post-repair reindex failed:", err);
-          });
-        }
-      } catch (err) {
-        const detail = err instanceof Error ? err.message : String(err);
-        this.lastError = detail;
-        this.onIndexHealth?.({ code: "fts_repair_failed", detail });
-      }
+      void this.checkIntegrity("fault");
     }, 50);
     this.repairTimer.unref?.();
   }
 
-  /** Schedules a polite chunked background reindex when schema migration v26 flagged a one-time rebuild. */
-  scheduleBackgroundReindexIfNeeded(delayMs = 1_500): void {
+  private needsMaintenance(): boolean {
+    const hint = this.fts?.hint();
+    if (hint === "suspect") return true;
+    if (hint === "empty" || this.hasInteractiveWork() || this.fts?.canRunRoutineMaintenance?.() === false) return false;
+    const verified = this.repo.getKv<number>(FTS_VERIFIED_AT);
+    const now = this.now();
+    return typeof verified !== "number" || verified <= 0 || verified > now || now - verified >= FTS_CHECK_INTERVAL_MS;
+  }
+
+  /** Startup and the ten-minute maintenance loop share the same gate. */
+  async checkIntegrity(trigger: "maintenance" | "fault"): Promise<void> {
+    if (!this.fts || this.disposed || this.reindexing || this.integrityCheck || this.bgReindexTimer) return;
+    if (this.repairTimer || !this.hasRepairBudget()) return;
+    const check = { controller: new AbortController(), retry: false };
+    const { signal } = check.controller;
+    this.integrityCheck = check;
+    try {
+      const missed = this.repo.getKv<MissedWrites>(FTS_MISSED_WRITES);
+      const interrupted = this.repo.getKv("history_reindex_needed") === 1;
+      if (trigger === "maintenance" && !interrupted && !missed && !this.needsMaintenance()) return;
+      if (trigger === "fault" || this.lastError || missed || interrupted) this.repairAttempts.push(this.now());
+      const repair = await this.fts.probe(signal);
+      if (signal.aborted) return;
+      this.integrityCheck = null;
+      if (repair || missed === "rebuild" || interrupted) {
+        check.retry = false;
+        await this.reindexAll(repair ?? undefined);
+        if (this.lastError) return;
+      } else {
+        if (check.retry) return;
+        if (missed) this.replayMissedWrites(missed);
+        this.repo.setKv(FTS_VERIFIED_AT, this.now());
+      }
+      if (this.disposed || (trigger === "maintenance" && !repair && !missed && !interrupted && !this.lastError)) return;
+      this.lastError = null;
+      this.onIndexHealth?.({
+        code: "fts_repaired",
+        detail:
+          repair?.detail ?? (missed || interrupted ? "Recovered missed history writes" : "History indexes verified"),
+      });
+    } catch (err) {
+      if (signal.aborted || this.disposed) return;
+      const detail = err instanceof Error ? err.message : String(err);
+      this.lastError = detail;
+      this.onIndexHealth?.({ code: "fts_repair_failed", detail });
+    } finally {
+      if (this.integrityCheck === check) this.integrityCheck = null;
+      if (check.retry && !signal.aborted) this.scheduleAutoRepair();
+    }
+  }
+
+  /** A crash invalidates the last successful check even if this boot is too busy to run another. */
+  startMaintenance(wasCleanShutdown: boolean, delayMs = 1_500): void {
     if (this.disposed || this.reindexing || this.reindexPromise || this.bgReindexTimer) return;
-    const flag = this.db
-      .stmt<[string], { value: string }>("SELECT value FROM host_kv WHERE key = ?")
-      .get("history_reindex_needed");
-    if (flag?.value !== "1") return;
+    if (!wasCleanShutdown) this.repo.deleteKv(FTS_VERIFIED_AT);
+    if (this.repo.getKv("history_reindex_needed") !== 1) return;
     this.bgReindexTimer = setTimeout(() => {
       this.bgReindexTimer = null;
       if (this.disposed) return;
       void this.reindexAll().catch((err) => {
-        console.error("[history:fts] background post-migration reindex failed:", err);
+        console.error("[history:fts] background reindex failed:", err);
       });
     }, delayMs);
     this.bgReindexTimer.unref?.();
@@ -675,7 +792,7 @@ export class ConversationSearchIndexer {
         if (this.agentMetaFingerprints.get(agent.id) === this.agentMetaFingerprint(agent)) {
           return;
         }
-        this.runIsolatedHook("onAgentSaved", () => this.indexAgentMeta(agent));
+        this.runIsolatedHook("onAgentSaved", `agent:${agent.id}`, () => this.indexAgentMeta(agent));
       },
       onItemSaved: (item) => {
         // Fast skip BEFORE opening a SQLite SAVEPOINT on high-frequency streaming/running writes.
@@ -685,7 +802,7 @@ export class ConversationSearchIndexer {
         if (item.kind === "tool_call" && item.status === "running") {
           return;
         }
-        this.runIsolatedHook("onItemSaved", () => this.indexItem(item));
+        this.runIsolatedHook("onItemSaved", `item:${item.id}`, () => this.indexItem(item));
       },
       onItemsSaved: (items) => {
         const indexable = items.filter((item) => {
@@ -694,12 +811,12 @@ export class ConversationSearchIndexer {
           return true;
         });
         if (indexable.length === 0) return;
-        this.runIsolatedHook("onItemsSaved", () => {
+        this.runIsolatedHook("onItemsSaved", indexable, () => {
           for (const item of indexable) this.indexItem(item);
         });
       },
       onItemDeleted: (_agentId, itemId) => {
-        this.runIsolatedHook("onItemDeleted", () => {
+        this.runIsolatedHook("onItemDeleted", `item:${itemId}`, () => {
           const docKey = `item:${itemId}`;
           if (this.db.inTransaction) this.deleteDocByKey(docKey);
           else this.db.transaction(() => this.deleteDocByKey(docKey))();
@@ -932,12 +1049,12 @@ export class ConversationSearchIndexer {
     });
   }
 
-  /**
-   * Rebuilds `conv_fts_docs` and `conv_fts` from scratch in non-blocking 200-item chunks,
-   * also reconciling promoted `agents` counters (`turn_count`, `has_diff`, `has_error`).
-   */
-  reindexAll(): Promise<number> {
+  /** Rebuild the derived indexes and promoted counters in short, resumable transactions. */
+  reindexAll(repair?: FtsRepair): Promise<number> {
     if (this.reindexPromise) return this.reindexPromise;
+    // A manual or post-migration rebuild supersedes any older read snapshot.
+    this.integrityCheck?.controller.abort();
+    this.cancelScheduledRepairs();
     this.reindexing = true;
     this.lastError = null;
     this.repo.delta({
@@ -954,151 +1071,177 @@ export class ConversationSearchIndexer {
         this.agentMetaFingerprints.clear();
 
         // Reset FTS index and rebuild promoted agent summary columns atomically.
-        this.db.transaction(() => {
-          this.db.stmt("INSERT INTO conv_fts(conv_fts) VALUES('delete-all')").run();
-          this.db.stmt("INSERT INTO conv_fts_aux(conv_fts_aux) VALUES('delete-all')").run();
-          this.db.stmt("DELETE FROM conv_fts_docs").run();
-          this.db
-            .stmt(
-              `UPDATE agents SET
+        this.withBlockingCall(
+          "history.reindex.reset",
+          this.db.transaction(() => {
+            // A restart between batches must resume even if all remaining row counts agree.
+            this.repo.setKv("history_reindex_needed", 1, this.now());
+            this.repo.deleteKv(FTS_VERIFIED_AT);
+            this.repo.deleteKv(FTS_MISSED_WRITES);
+            repair?.prepare();
+            this.db.stmt("INSERT INTO conv_fts(conv_fts) VALUES('delete-all')").run();
+            this.db.stmt("INSERT INTO conv_fts_aux(conv_fts_aux) VALUES('delete-all')").run();
+            this.db.stmt("DELETE FROM conv_fts_docs").run();
+            this.db
+              .stmt(
+                `UPDATE agents SET
                  turn_count = COALESCE((SELECT MAX(idx) FROM turns WHERE turns.agent_id = agents.id AND turns.idx > 0), 0),
                  has_diff = 0,
                  has_error = 0,
                  modified_files = NULL`,
-            )
-            .run();
-        })();
+              )
+              .run();
+          }),
+        );
 
-        const agents = this.repo.agents();
-        const agentWorkspace = new Map<string, string>();
-        for (const a of agents) agentWorkspace.set(a.id, a.workspaceId);
-
-        for (let i = 0; i < agents.length; i += REINDEX_CHUNK_SIZE) {
-          if (this.disposed) return indexedCount;
-          const batch = agents.slice(i, i + REINDEX_CHUNK_SIZE);
-          this.db.transaction(() => {
-            for (const agent of batch) {
+        const agents = this.db.stmt<[number, number], { rowid: number; id: string }>(
+          "SELECT rowid, id FROM agents WHERE rowid > ? ORDER BY rowid LIMIT ?",
+        );
+        await this.indexBatches(
+          (after, limit) => agents.all(after, limit),
+          ({ id }) => {
+            const agent = this.repo.agent(id);
+            if (agent) {
               this.indexAgentMeta(agent);
-              indexedCount += 1;
+              indexedCount++;
             }
-          })();
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
-
-        // Map turnId -> idx once for O(1) lookup during chunked item scan.
-        const turnIdxById = new Map<string, number>();
-        for (const row of this.db.stmt<[], { id: string; idx: number }>("SELECT id, idx FROM turns").all()) {
-          turnIdxById.set(row.id, row.idx);
-        }
-
-        let lastRowId = 0;
+          },
+        );
+        if (this.disposed) return indexedCount;
         const setDiffStmt = this.db.stmt<[string]>("UPDATE agents SET has_diff = 1 WHERE id = ? AND has_diff = 0");
         const setErrorStmt = this.db.stmt<[string]>("UPDATE agents SET has_error = 1 WHERE id = ? AND has_error = 0");
         const modifiedFilesByAgent = new Map<string, string[]>();
 
-        while (!this.disposed) {
-          const rows = this.db
-            .stmt<[number, number], { rowid: number; data: string }>(
-              "SELECT rowid, data FROM items WHERE rowid > ? ORDER BY rowid ASC LIMIT ?",
-            )
-            .all(lastRowId, REINDEX_CHUNK_SIZE);
-          if (rows.length === 0) break;
-
-          this.db.transaction(() => {
-            for (const row of rows) {
-              lastRowId = row.rowid;
-              let item: Item;
-              try {
-                item = JSON.parse(row.data) as Item;
-              } catch {
-                continue;
+        // Bound turn and workspace lookups to this page, including edits made between batches.
+        const items = this.db.stmt<
+          [number, number],
+          { rowid: number; data: string; turn_idx: number | null; workspace_id: string }
+        >(
+          `SELECT i.rowid, i.data, t.idx AS turn_idx, a.workspace_id
+           FROM items i JOIN agents a ON a.id = i.agent_id LEFT JOIN turns t ON t.id = i.turn_id
+           WHERE i.rowid > ? ORDER BY i.rowid LIMIT ?`,
+        );
+        await this.indexBatches(
+          (after, limit) => items.all(after, limit),
+          (row) => {
+            let item: Item;
+            try {
+              item = JSON.parse(row.data) as Item;
+            } catch {
+              return;
+            }
+            if (item.kind === "tool_call" && item.diffs.length > 0) {
+              setDiffStmt.run(item.agentId);
+              let files = modifiedFilesByAgent.get(item.agentId);
+              if (!files) {
+                files = [];
+                modifiedFilesByAgent.set(item.agentId, files);
               }
-              if (item.kind === "tool_call" && item.diffs.length > 0) {
-                setDiffStmt.run(item.agentId);
-                let files = modifiedFilesByAgent.get(item.agentId);
-                if (!files) {
-                  files = [];
-                  modifiedFilesByAgent.set(item.agentId, files);
-                }
-                if (files.length < 32) {
-                  for (const d of item.diffs) {
-                    if (d.path && !files.includes(d.path) && files.length < 32) {
-                      files.push(d.path);
-                    }
+              if (files.length < 32) {
+                for (const d of item.diffs) {
+                  if (d.path && !files.includes(d.path) && files.length < 32) {
+                    files.push(d.path);
                   }
                 }
               }
-              if (item.kind === "error" || (item.kind === "tool_call" && item.status === "failed")) {
-                setErrorStmt.run(item.agentId);
-              }
-              const extracted = extractItemSearchDoc(item);
-              if (extracted.action !== "upsert") continue;
-              const wsId = agentWorkspace.get(item.agentId);
-              if (!wsId) continue;
-              this.upsertDoc({
-                docKey: `item:${item.id}`,
-                agentId: item.agentId,
-                workspaceId: wsId,
-                turnId: item.turnId,
-                turnIdx: turnIdxById.get(item.turnId) ?? null,
-                itemId: item.id,
-                kind: item.kind,
-                fieldHint: extracted.fieldHint ?? "note",
-                contextLabel: extracted.contextLabel ?? null,
-                createdAt: item.createdAt,
-                title: extracted.title ?? "",
-                meta: extracted.meta ?? "",
-                content: extracted.content ?? "",
-                aux: extracted.aux ?? "",
-              });
-              indexedCount += 1;
             }
-          })();
-
-          if (rows.length < REINDEX_CHUNK_SIZE) break;
-          await new Promise<void>((resolve) => setImmediate(resolve));
-        }
+            if (item.kind === "error" || (item.kind === "tool_call" && item.status === "failed")) {
+              setErrorStmt.run(item.agentId);
+            }
+            const extracted = extractItemSearchDoc(item);
+            if (extracted.action !== "upsert") return;
+            this.upsertDoc({
+              docKey: `item:${item.id}`,
+              agentId: item.agentId,
+              workspaceId: row.workspace_id,
+              turnId: item.turnId,
+              turnIdx: row.turn_idx,
+              itemId: item.id,
+              kind: item.kind,
+              fieldHint: extracted.fieldHint ?? "note",
+              contextLabel: extracted.contextLabel ?? null,
+              createdAt: item.createdAt,
+              title: extracted.title ?? "",
+              meta: extracted.meta ?? "",
+              content: extracted.content ?? "",
+              aux: extracted.aux ?? "",
+            });
+            indexedCount += 1;
+          },
+        );
 
         if (!this.disposed) {
-          this.db.transaction(() => {
-            const setFilesStmt = this.db.stmt<[string, string]>("UPDATE agents SET modified_files = ? WHERE id = ?");
-            for (const [aid, files] of modifiedFilesByAgent) {
-              if (files.length > 0) setFilesStmt.run(JSON.stringify(files), aid);
-            }
-            this.db.stmt<[string]>("DELETE FROM host_kv WHERE key = ?").run("history_reindex_needed");
-          })();
+          this.withBlockingCall(
+            "history.reindex.finish",
+            this.db.transaction(() => {
+              const setFilesStmt = this.db.stmt<[string, string]>("UPDATE agents SET modified_files = ? WHERE id = ?");
+              for (const [aid, files] of modifiedFilesByAgent) {
+                if (files.length > 0) setFilesStmt.run(JSON.stringify(files), aid);
+              }
+              this.repo.deleteKv("history_reindex_needed");
+              if (!this.lastError) this.repo.setKv(FTS_VERIFIED_AT, this.now());
+            }),
+          );
+          this.lastReindexAt = this.now();
         }
-
-        this.lastReindexAt = this.now();
         return indexedCount;
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
         throw err;
-      } finally {
-        this.reindexing = false;
-        this.reindexPromise = null;
-        if (!this.disposed) {
-          this.repo.delta({
-            type: "history.index.updated",
-            scope: "ramulus",
-            indexedCount: this.docCount(),
-            scanning: false,
-            updatedAt: this.now(),
-          });
-        }
       }
     };
 
-    this.reindexPromise = run();
+    // Even an empty rebuild or an error before the first yield must release this slot.
+    this.reindexPromise = run().finally(() => {
+      this.reindexing = false;
+      this.reindexPromise = null;
+      if (!this.disposed) {
+        if (this.lastError) this.scheduleAutoRepair();
+        this.repo.delta({
+          type: "history.index.updated",
+          scope: "ramulus",
+          indexedCount: this.docCount(),
+          scanning: false,
+          updatedAt: this.now(),
+        });
+      }
+    });
     return this.reindexPromise;
   }
 
-  docCount(): number {
-    return this.db.stmt<[], { n: number }>("SELECT count(*) AS n FROM conv_fts_docs").get()?.n ?? 0;
+  private async indexBatches<Row extends { rowid: number }>(
+    read: (after: number, limit: number) => Row[],
+    index: (row: Row) => void,
+  ): Promise<void> {
+    let after = 0;
+    let limit = 32;
+    const write = this.db.transaction((rows: Row[], deadline: number) => {
+      let processed = 0;
+      for (const row of rows) {
+        index(row);
+        after = row.rowid;
+        processed++;
+        if (performance.now() >= deadline) break;
+      }
+      return processed;
+    });
+    while (!this.disposed) {
+      const busy = this.hasInteractiveWork();
+      const deadline = performance.now() + (busy ? BUSY_REINDEX_SLICE_MS : REINDEX_SLICE_MS);
+      const pageSize = busy ? Math.min(limit, BUSY_REINDEX_ROWS) : limit;
+      const rows = this.withBlockingCall("history.reindex.read", () => read(after, pageSize));
+      if (!rows.length) break;
+      const processed = this.withBlockingCall("history.reindex.write", () => write(rows, deadline));
+      // Resume from the last committed row. Re-read the tail after yielding so
+      // an edit or deletion during the yield cannot be overwritten by stale data.
+      if (processed === rows.length && rows.length < pageSize) break;
+      limit = Math.min(REINDEX_CHUNK_SIZE, processed * 2);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
   }
 
-  indexedAgentCount(): number {
-    return this.db.stmt<[], { n: number }>("SELECT count(DISTINCT agent_id) AS n FROM conv_fts_docs").get()?.n ?? 0;
+  private docCount(): number {
+    return this.db.stmt<[], { n: number }>("SELECT count(*) AS n FROM conv_fts_docs").get()?.n ?? 0;
   }
 
   isReindexing(): boolean {
@@ -1115,7 +1258,12 @@ export class ConversationSearchIndexer {
 
   dispose(): void {
     this.disposed = true;
+    this.integrityCheck?.controller.abort();
     this.agentMetaFingerprints.clear();
+    this.cancelScheduledRepairs();
+  }
+
+  private cancelScheduledRepairs(): void {
     if (this.repairTimer) {
       clearTimeout(this.repairTimer);
       this.repairTimer = null;

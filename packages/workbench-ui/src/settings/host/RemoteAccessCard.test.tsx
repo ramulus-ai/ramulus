@@ -111,6 +111,31 @@ function Harness({
 }
 
 describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
+  it.each([true, false])(
+    "distinguishes a Tailscale-range IP from CLI discovery with LAN listening %s",
+    async (active) => {
+      const status = makeRemoteStatus({
+        tailscale: { installed: false, running: false, dnsName: null, suggestedOrigin: null, httpsServeActive: false },
+        lan: {
+          listenHost: "127.0.0.1",
+          port: 4317,
+          lanActive: active,
+          lanIps: ["100.64.0.10"],
+          suggestedHttpUrls: ["http://100.64.0.10:4317"],
+        },
+      });
+      status.config.lanEnabled = active;
+      render(
+        <Harness clientPatch={{ getRemoteAccess: async () => status }}>
+          <RemoteAccessCard />
+        </Harness>,
+      );
+      fireEvent.click(await screen.findByText("Advanced network"));
+      expect(await screen.findByText(active ? /Listening on 100\.64\.0\.10/ : /Detected 100\.64\.0\.10/)).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Enable Tailscale HTTPS" })).toBeNull();
+    },
+  );
+
   it("saves the Host traversal policy independently of LAN and Relay registration", async () => {
     const status = makeRemoteStatus();
     status.config.allowNatTraversal = true;
@@ -404,6 +429,33 @@ describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
     expect(await screen.findByText(/Admin unlocked/i)).toBeTruthy();
   });
 
+  it("offers the connected Nightly Host's command until browser pairing succeeds", async () => {
+    const fixture = createFixtureClient({ latencyMs: 0, script: false });
+    const snapshot = await fixture.snapshot();
+    fixture.dispose();
+    const createPairCode = vi
+      .fn(async () => ({ code: "NEW-CODE", expiresAt: Date.now() + 600_000 }))
+      .mockRejectedValueOnce(new Error("Unavailable"));
+    render(
+      <Harness
+        clientPatch={{
+          snapshot: async () => ({ ...snapshot, host: { ...snapshot.host, version: "1.2.3-nightly.4" } }),
+          createPairCode,
+          getRemoteAccess: async () => makeRemoteStatus(),
+        }}
+      >
+        <WebLanQrPairCard />
+      </Harness>,
+    );
+    const generate = await screen.findByRole("button", { name: "Generate pairing QR" });
+    await waitFor(() => expect(generate.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(generate);
+    expect(await screen.findByText("ramulus-nightly host pair")).toBeTruthy();
+    fireEvent.click(generate);
+    expect(await screen.findByText("NEW-CODE")).toBeTruthy();
+    expect(screen.queryByText("ramulus-nightly host pair")).toBeNull();
+  });
+
   it("renders One-Click Web/LAN QR Pairing Card with filtered selectable URLs, live QR code, single Regenerate action, and resilient clipboard fallback", async () => {
     const createPairSpy = vi.fn(async () => ({
       code: "PAIR-998877",
@@ -535,7 +587,9 @@ describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
       await waitFor(() => expect(getRemoteSpy).toHaveBeenCalledTimes(1));
 
       // While getRemoteAccess is in flight, never flash the amber localhost-only warning or 127.0.0.1 pill
-      expect(screen.getByText("Detecting reachable addresses…")).toBeTruthy();
+      const detecting = { name: "Detecting reachable addresses…" };
+      expect(screen.getByRole("progressbar", detecting)).toBeTruthy();
+      expect(screen.queryByText(detecting.name)).toBeNull();
       expect(screen.queryByText(/Only localhost \(127\.0\.0\.1\)/i)).toBeNull();
       expect(screen.queryByRole("button", { name: /127\.0\.0\.1:4317/ })).toBeNull();
 
@@ -551,14 +605,14 @@ describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
         }),
       );
       expect(await screen.findByRole("button", { name: "http://192.168.1.22:4317" })).toBeTruthy();
-      expect(screen.queryByText("Detecting reachable addresses…")).toBeNull();
+      expect(screen.queryByRole("progressbar", detecting)).toBeNull();
       expect(screen.queryByText(/Only localhost \(127\.0\.0\.1\)/i)).toBeNull();
 
       // Unmount and remount (simulating switching Settings tabs) -> renders cached origins synchronously on frame 0!
       rerender(<Wrapper show={false} />);
       rerender(<Wrapper show />);
       expect(screen.getByRole("button", { name: "http://192.168.1.22:4317" })).toBeTruthy();
-      expect(screen.queryByText("Detecting reachable addresses…")).toBeNull();
+      expect(screen.queryByRole("progressbar", detecting)).toBeNull();
       expect(screen.queryByText(/Only localhost \(127\.0\.0\.1\)/i)).toBeNull();
       expect(getRemoteSpy).toHaveBeenCalledTimes(1);
     } finally {
@@ -652,6 +706,36 @@ describe("RemoteAccessCard, StepUpUnlockCard & WebLanQrPairCard", () => {
       }),
     );
     expect(await screen.findByText("Relay configured")).toBeTruthy();
+  });
+
+  it("labels direct IP separately and keeps the broken HTTPS address editable on recheck", async () => {
+    const status = makeRemoteStatus();
+    const origin = "https://studio.tail-example.ts.net:8444";
+    status.config.tailscaleOrigin = origin;
+    status.lan.lanIps = ["100.80.20.1"];
+    status.lan.lanActive = true;
+    status.lan.suggestedHttpUrls = ["http://100.80.20.1:4317"];
+    status.tailscale = {
+      installed: true,
+      running: true,
+      dnsName: "studio.tail-example.ts.net",
+      suggestedOrigin: null,
+      httpsServeActive: false,
+      serveIssue: "mismatch",
+    };
+    const getRemoteAccess = vi.fn(async () => status);
+    render(
+      <Harness clientPatch={{ getRemoteAccess }}>
+        <RemoteAccessCard />
+      </Harness>,
+    );
+    expect(await screen.findByText("Direct IP")).toBeTruthy();
+    fireEvent.click(screen.getByText("Advanced network"));
+    expect(screen.getByText(/saved HTTPS rule has changed/)).toBeTruthy();
+    expect(screen.getByDisplayValue(origin)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Enable Tailscale HTTPS" })).toBeNull();
+    fireEvent.click(screen.getAllByRole("button", { name: "Refresh" }).at(-1) as HTMLElement);
+    await waitFor(() => expect(getRemoteAccess).toHaveBeenCalledWith(undefined, { fresh: true }));
   });
 
   it("shows Tailscale HTTPS Serve command and 1-click enable inside Advanced network when Tailscale is running without Serve", async () => {

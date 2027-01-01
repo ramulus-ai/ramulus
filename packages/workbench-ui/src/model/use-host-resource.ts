@@ -1,9 +1,9 @@
 // Shared React hook over HostStore.resources (ResourceCache):
 // synchronous frame-0 peek(), single-flight dedupe, silent SWR revalidation,
 // HostEvent invalidation subscriptions, and clean AbortController cancellation.
-import { type HostStore, isTransientHostReadError, type ResourceEntry } from "@ramulus/client";
+import { HostRequestError, type HostStore, isTransientHostReadError, type ResourceEntry } from "@ramulus/client";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { formatUserError } from "../errors.ts";
+import { classifyUserError } from "../errors.ts";
 
 export interface UseHostResourceOptions<T = unknown> {
   sizeOf?: (data: T) => number;
@@ -11,6 +11,8 @@ export interface UseHostResourceOptions<T = unknown> {
   gcTimeMs?: number;
   tags?: readonly string[];
   enabled?: boolean;
+  /** Retry a failed passive read once when the browser reports restored connectivity. */
+  retryOnReconnect?: boolean;
   /** Keep the last resolved value visible while a new `key` loads instead of dropping `data` to `null`. */
   keepPreviousData?: boolean;
 }
@@ -22,6 +24,8 @@ export interface HostResourceState<T> {
   /** True when `data` is a retained value from a previous key while the current key is loading. */
   isPreviousData: boolean;
   error: string | null;
+  errorCode?: string;
+  retryable?: boolean;
   refresh: (force?: boolean) => Promise<boolean>;
 }
 
@@ -31,6 +35,8 @@ interface FetchStatus {
   inFlight: boolean;
   refreshing: boolean;
   error: string | null;
+  errorCode?: string;
+  retryable?: boolean;
 }
 
 function isAbortError(err: unknown, signal?: AbortSignal): boolean {
@@ -55,6 +61,7 @@ export function useHostResource<T>(
   options?: UseHostResourceOptions<T>,
 ): HostResourceState<T> {
   const enabled = options?.enabled ?? true;
+  const retryOnReconnect = options?.retryOnReconnect ?? false;
   const keepPreviousData = options?.keepPreviousData ?? false;
   const staleTimeMs = options?.staleTimeMs;
   const gcTimeMs = options?.gcTimeMs;
@@ -177,6 +184,11 @@ export function useHostResource<T>(
 
     setStatus({ host, key, inFlight: true, refreshing: hadData, error: null });
 
+    // The Host event stream can stay live while an individual HTTP read fails.
+    // Keep this listener scoped to that failed read. Cold readers still share a flight.
+    const retryRead = () => {
+      if (active) void refresh(hadData);
+    };
     const onFailure = (err: unknown) => {
       if (!active) return;
       settleManual(false);
@@ -186,13 +198,35 @@ export function useHostResource<T>(
         );
         return;
       }
-      const keepCached = !isManual && isTransientHostReadError(err) && host.resources?.peek(key) != null;
-      setStatus({ host, key, inFlight: false, refreshing: false, error: keepCached ? null : formatUserError(err) });
+      const transient = isTransientHostReadError(err);
+      if (retryOnReconnect && transient && typeof window !== "undefined") {
+        window.addEventListener("online", retryRead, { once: true, signal: controller.signal });
+      }
+      const keepCached = !isManual && transient && host.resources?.peek(key) != null;
+      const problem = classifyUserError(err);
+      setStatus({
+        host,
+        key,
+        inFlight: false,
+        refreshing: false,
+        error: keepCached ? null : problem.message,
+        ...(!keepCached && err instanceof HostRequestError ? { errorCode: err.code } : {}),
+        retryable: problem.retryable,
+      });
     };
 
     const runFetch = (signal: AbortSignal): Promise<T> => {
       ranFetcher = true;
-      const rawPromise = fetcherRef.current(signal);
+      const fetcher = fetcherRef.current;
+      // A cold reader can disappear during the same commit (including StrictMode
+      // effect replay). Check the shared flight, since another pane may still need it.
+      const rawPromise =
+        isManual || hadData
+          ? fetcher(signal)
+          : Promise.resolve().then(() => {
+              signal.throwIfAborted();
+              return fetcher(signal);
+            });
       // Settle manual refresh promises before ResourceCache writes & notifies `cacheSnap` subscribers
       // (which otherwise trigger effect cleanup before the outer `readPromise.then` callback runs).
       const promise = isManual
@@ -245,7 +279,7 @@ export function useHostResource<T>(
       settleManual(false);
       controller.abort();
     };
-  }, [cacheSnap, enabled, gcTimeMs, host, key, refreshReq, staleTimeMs, tagsKey]);
+  }, [cacheSnap, enabled, gcTimeMs, host, key, refresh, refreshReq, retryOnReconnect, staleTimeMs, tagsKey]);
 
   const sameKey = status.host === host && status.key === key;
   const hasCached = cached !== null;
@@ -263,5 +297,14 @@ export function useHostResource<T>(
   const loading = Boolean(enabled && key && host.resources && !hasCached && !showingPrevious && error === null);
   const refreshing = Boolean(enabled && key && ((hasCached && sameKey && status.refreshing) || showingPrevious));
 
-  return { data, loading, refreshing, isPreviousData: showingPrevious, error, refresh };
+  return {
+    data,
+    loading,
+    refreshing,
+    isPreviousData: showingPrevious,
+    error,
+    ...(error && status.errorCode ? { errorCode: status.errorCode } : {}),
+    retryable: sameKey && status.retryable === true,
+    refresh,
+  };
 }

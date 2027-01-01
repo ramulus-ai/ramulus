@@ -60,17 +60,34 @@ process.on("SIGTERM", shutdown);
     const expected = resolveCanonicalComputerSocketPaths(desktopDir);
     expect(manager.socketPath).toBe(expected.socketPath);
     expect(manager.isOwnedByHost()).toBe(false);
+    expect(manager.isStarting()).toBe(false);
 
     try {
       const ok = await manager.ensureRunning();
       expect(ok).toBe(true);
       expect(manager.isOwnedByHost()).toBe(true);
+      expect(manager.isStarting()).toBe(false);
     } finally {
       await manager.stop(2_000);
       await rm(manager.socketPath, { force: true });
       await rm(manager.mediaSocketPath, { force: true });
     }
     expect(manager.isOwnedByHost()).toBe(false);
+    expect(manager.isStarting()).toBe(false);
+  });
+
+  it.skipIf(process.platform !== "linux")("tracks a pending launch only while the new driver is alive", async () => {
+    await writeFile(binary, `#!${process.execPath}\nprocess.stdin.resume();\n`, { mode: 0o700 });
+    const manager = createHostComputerDaemonManager({ home: dir, desktopDir, env: { RAMULUS_COMPUTER_BIN: binary } });
+    const started = manager.ensureRunning();
+    try {
+      await expect.poll(() => manager.isStarting()).toBe(true);
+      expect(manager.isOwnedByHost()).toBe(true);
+    } finally {
+      await manager.stop();
+      await started;
+    }
+    expect(manager.isStarting()).toBe(false);
   });
 
   it("yields ownership without spawning when a live Desktop owner PID marker is present", async () => {
@@ -154,6 +171,7 @@ if (!sock) process.exit(1);
 fs.appendFileSync(${JSON.stringify(markerFile)}, JSON.stringify({
   pid: process.pid,
   tag: process.env.SESSION_TAG ?? "direct",
+  hostBundleId: process.env.RAMULUS_COMPUTER_HOST_BUNDLE_ID ?? null,
   electronAsNode: process.env.ELECTRON_RUN_AS_NODE ?? null,
   nodeChannelFd: process.env.NODE_CHANNEL_FD ?? null,
 }) + "\\n");
@@ -179,6 +197,7 @@ process.on("SIGTERM", shutdown);
       desktopDir,
       env: {
         RAMULUS_COMPUTER_BIN: envAwareBinary,
+        RAMULUS_COMPUTER_HOST_BUNDLE_ID: "stale.bundle",
         ELECTRON_RUN_AS_NODE: "1",
         NODE_CHANNEL_FD: "3",
       },
@@ -212,11 +231,13 @@ process.on("SIGTERM", shutdown);
             JSON.parse(line) as {
               pid: number;
               tag: string;
+              hostBundleId: string | null;
               electronAsNode: string | null;
               nodeChannelFd: string | null;
             },
         );
       expect(records).toHaveLength(2);
+      expect(records.map((record) => record.hostBundleId)).toEqual([null, null]);
       expect(records[0]).toMatchObject({ tag: "direct", electronAsNode: null, nodeChannelFd: null });
       expect(records[1]).toMatchObject({ tag: "aqua-18abf", electronAsNode: null, nodeChannelFd: null });
       expect(records[1]?.pid).not.toBe(records[0]?.pid);

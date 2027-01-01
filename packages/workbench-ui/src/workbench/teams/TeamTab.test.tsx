@@ -1,0 +1,475 @@
+// @vitest-environment happy-dom
+import { HostRequestError, type TeamConnection } from "@ramulus/client";
+import type { TeamHostEntry, TeamSnapshot } from "@ramulus/core";
+import { createI18n } from "@ramulus/i18n";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
+import { createStore } from "zustand/vanilla";
+import { I18nProvider } from "../../i18n.tsx";
+import type { ShellApi } from "../../shell/api.ts";
+import { ShellContext } from "../../shell/context.ts";
+import { createUiStore, UiContext } from "../../state/ui-store.ts";
+import type { ComposerEditorProps } from "../LazyComposerEditor.tsx";
+import { type Draft, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
+import { TeamInspector } from "./TeamFiles.tsx";
+import { TeamTab } from "./TeamTab.tsx";
+
+vi.mock("../LazyComposerEditor.tsx", () => ({
+  LazyComposerEditor: ({ value, ariaLabel, disabled, onKeyDown, onChange }: ComposerEditorProps) => (
+    <textarea
+      value={value}
+      disabled={disabled}
+      aria-label={ariaLabel}
+      onKeyDown={(event) => onKeyDown?.(event.nativeEvent)}
+      onChange={(event) => onChange(event.target.value, [])}
+    />
+  ),
+}));
+const active = teamTab("id", "w", "thread");
+const draftKey = teamTab("id", "w");
+
+afterEach(cleanup);
+it("replaces only the team draft tab after the Host accepts the first message", async () => {
+  const { connection, go, replaceKey } = renderWorkspace("one", "collaborate");
+  go(draftKey);
+  expect(screen.getByRole("heading").querySelector("b")?.textContent).toBe("Workspace");
+  expect(screen.getByRole("textbox").closest(".newwrap .dock .composer")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Send" }).querySelector(".send-l")?.textContent).toBe("Start");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Start" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(replaceKey).toHaveBeenCalledWith(draftKey, active));
+  expect(connection.command).toHaveBeenCalledWith(
+    { type: "agent.create", workspaceId: "w", text: "Start" },
+    expect.any(String),
+  );
+});
+function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline = false) {
+  const view: TeamSnapshot = {
+    protocol: "team.v1",
+    memberId,
+    level,
+    authorityId: "auth",
+    sharingRevision: 1,
+    expiresAt: Date.now() + 60000,
+    version: "1",
+    workspaces: [
+      { id: "w", name: "Workspace" },
+      { id: "design", name: "Design" },
+    ],
+    members: [
+      { memberId: "one", name: "Alex" },
+      { memberId: "two", name: "Robin" },
+    ],
+    threads: [
+      {
+        threadId: "thread",
+        workspaceId: "w",
+        createdByMemberId: "one",
+        createdAt: 1,
+        turns: [
+          {
+            turnId: "turn",
+            authorMemberId: "two",
+            startedByMemberId: "two",
+            text: "Review",
+            reply: "",
+            status: "running",
+            at: 2,
+            requests: [
+              {
+                kind: "permission",
+                requestId: "request",
+                title: "Check permissions",
+                detail: null,
+                options: [{ id: "once", kind: "allow_once", label: "Allow once" }],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const result = { commandId: "command", threadId: "thread", turnId: "turn" };
+  const connection: TeamConnection = {
+    activeOrigin: undefined,
+    connect: vi.fn(),
+    snapshot: vi.fn(),
+    files: vi.fn(async (_id: string, path: string) =>
+      path ? { text: "File contents", entries: [] } : { text: null, entries: [{ name: "notes.md", directory: false }] },
+    ),
+    command: vi.fn(async () => result),
+    receipt: vi.fn(async () => result),
+    close: vi.fn(),
+  };
+  const i18n = createI18n("en");
+  const openTab = vi.fn();
+  const replaceKey = vi.fn();
+  const api = {
+    ui: createUiStore(null),
+    openTab,
+    replaceKey,
+    t: i18n.t,
+    platform: { kind: "web" },
+    overlays: { toast: vi.fn() },
+  } as unknown as ShellApi;
+  const directory = teamDirectoryFor(api);
+  const session = {
+    view,
+    connection,
+    paths: new Map<string, string>(),
+    drafts: createStore<Record<string, Draft>>(() => ({})),
+  };
+  directory.store.setState(
+    [
+      {
+        id: "id",
+        team: "Team",
+        scope: "list",
+        host: { name: "Studio", hostId: "studio" } as TeamHostEntry,
+        offline,
+        session,
+      },
+    ],
+    true,
+  );
+  const page = (key: string, files = false) => (
+    <I18nProvider i18n={i18n}>
+      <ShellContext.Provider value={api}>
+        <UiContext.Provider value={api.ui}>
+          <TeamTab key={key} tabKey={key} />
+          {files && <TeamInspector activeKey={key} />}
+        </UiContext.Provider>
+      </ShellContext.Provider>
+    </I18nProvider>
+  );
+  const { rerender } = render(page(active));
+  return {
+    connection,
+    api,
+    openTab,
+    replaceKey,
+    session,
+    go: (key: string, files = false) => rerender(page(key, files)),
+  };
+}
+
+it("keeps attribution visible without exposing write or approval controls to a reader", () => {
+  const { api, openTab } = renderWorkspace("one", "read");
+  expect(newTeamTab(api, active)).toBe(true);
+  expect(newTeamTab(api, "agent:personal")).toBe(false);
+  expect(openTab).not.toHaveBeenCalled();
+  expect(screen.getByText(/Created by Alex/)).toBeTruthy();
+  const user = screen.getByRole("article", { name: "Robin" });
+  const byline = user.querySelector(".team-author");
+  expect(byline?.querySelector(".eav")).toBeTruthy();
+  expect(screen.getByText("Robin").closest(".team-author")).toBe(byline);
+  expect(user.querySelector(".bubble")?.previousElementSibling).toBe(byline);
+  expect(user.querySelector(".user-foot")?.textContent).not.toContain("Robin");
+  const running = screen.getByRole("status", { name: "Running · Started by Robin" });
+  expect(screen.getByRole("article", { name: "Agent" }).firstElementChild).toBe(running);
+  expect(screen.queryByText("Agent")).toBeNull();
+  expect(screen.queryByText("Started by Robin")).toBeNull();
+  expect(screen.queryByRole("textbox")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+});
+
+it("only the initiator can answer for the selected turn", async () => {
+  const { connection } = renderWorkspace("two", "collaborate");
+  const waiting = screen.getByRole("status", { name: "Waiting for your approval · Started by Robin (you)" });
+  expect(waiting.getAttribute("data-s")).toBe("waiting");
+  fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
+  await waitFor(() =>
+    expect(connection.command).toHaveBeenCalledWith(
+      {
+        type: "agent.answer",
+        threadId: "thread",
+        expectedTurnId: "turn",
+        requestId: "request",
+        answer: { kind: "permission", optionId: "once" },
+      },
+      expect.any(String),
+    ),
+  );
+});
+
+it("queues for a peer, preserving the draft until a lost receipt is recovered", async () => {
+  const { connection } = renderWorkspace("one", "collaborate");
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+  const command = vi.mocked(connection.command);
+  command.mockRejectedValueOnce(new HostRequestError(503, "team_unknown", "team_unknown"));
+  const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "Next" } });
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  const check = await screen.findByRole("button", { name: "Check receipt" });
+  expect(input.value).toBe("Next");
+  expect(input.disabled).toBe(true);
+  expect(command).toHaveBeenCalledWith({ type: "agent.send", threadId: "thread", text: "Next" }, expect.any(String));
+  fireEvent.click(check);
+  await waitFor(() => expect(input.value).toBe(""));
+  expect(input.disabled).toBe(false);
+  expect(connection.receipt).toHaveBeenCalledWith(command.mock.calls[0]?.[1]);
+  expect(command).toHaveBeenCalledTimes(1);
+});
+
+it("keeps a separate draft for new conversations while browsing a shared file", async () => {
+  const { connection, go, openTab, api } = renderWorkspace("one", "collaborate");
+  const draft = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+  fireEvent.change(draft(), { target: { value: "In thread" } });
+  expect(newTeamTab(api, active, "split")).toBe(true);
+  expect(openTab).toHaveBeenCalledWith(draftKey, { dest: "workbench", paneId: "split" });
+  go(draftKey);
+  expect(draft().value).toBe("");
+  fireEvent.change(draft(), { target: { value: "New draft" } });
+  go(draftKey, true);
+  fireEvent.click(await screen.findByRole("treeitem", { name: "notes.md" }));
+  const [file, options] = openTab.mock.calls.at(-1) ?? [];
+  expect(options).toEqual({ dest: "workbench", beside: true });
+  expect(file).toMatch(/^team:id:w:~/);
+  expect(file).not.toContain("notes.md");
+  go(file);
+  expect(screen.queryByRole("textbox")).toBeNull();
+  await waitFor(() => expect(connection.files).toHaveBeenCalledWith("w", "notes.md", expect.anything()));
+  go(draftKey);
+  expect(draft().value).toBe("New draft");
+  go(active);
+  expect(draft().value).toBe("In thread");
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("keeps IME composition and line breaks out of the send queue", async () => {
+  const { connection } = renderWorkspace("one", "collaborate");
+  const input = screen.getByRole("textbox");
+  fireEvent.change(input, { target: { value: "Ready" } });
+  fireEvent.keyDown(input, { key: "Enter", keyCode: 229 });
+  fireEvent.keyDown(input, { key: "Enter", shiftKey: true });
+  fireEvent.keyDown(input, { key: "Enter", repeat: true });
+  expect(connection.command).not.toHaveBeenCalled();
+  fireEvent.keyDown(input, { key: "Enter" });
+  await waitFor(() => expect(connection.command).toHaveBeenCalledTimes(1));
+});
+
+it("lets a disconnected member draft without sending or answering", () => {
+  const { connection } = renderWorkspace("two", "collaborate", true);
+  const input = screen.getByRole("textbox") as HTMLTextAreaElement;
+  fireEvent.change(input, { target: { value: "Draft" } });
+  fireEvent.keyDown(input, { key: "Enter" });
+  expect(input.value).toBe("Draft");
+  expect((screen.getByRole("button", { name: "Queue" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("button", { name: "Allow once" }) as HTMLButtonElement).disabled).toBe(true);
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("restores the matching draft when switching workspaces and never reuses it in a different workspace", () => {
+  const { connection, go } = renderWorkspace("one", "collaborate");
+  const input = () => screen.getByRole("textbox") as HTMLTextAreaElement;
+  const design = teamTab("id", "design");
+  fireEvent.change(input(), { target: { value: "Existing thread" } });
+  go(design);
+  expect(input().value).toBe("");
+  fireEvent.change(input(), { target: { value: "Design draft" } });
+  go(active);
+  expect(input().value).toBe("Existing thread");
+  go(design);
+  expect(input().value).toBe("Design draft");
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("keeps the creator above the bubble and starts the answer with the same prose as a personal thread", () => {
+  const { session, go } = renderWorkspace("two", "collaborate");
+  const thread = session.view.threads[0]!;
+  thread.createdByMemberId = "two";
+  Object.assign(thread.turns[0]!, {
+    status: "completed",
+    reply: '**Ready** ![diagram](https://example.org/test.png) [notes](file:///tmp/file) <img src="preview.png">',
+    requests: [],
+  });
+  go(active);
+  const user = screen.getByRole("article", { name: "Robin (you)" });
+  const reply = screen.getByRole("article", { name: "Agent" });
+  const byline = user.querySelector(".team-author");
+  expect(byline?.querySelector(".eav")).toBeTruthy();
+  expect(screen.getByText("Creator").parentElement).toBe(byline);
+  expect(screen.getByText("Robin (you)").parentElement).toBe(byline);
+  expect(user.querySelector(".bubble")?.previousElementSibling).toBe(byline);
+  const actions = user.querySelector(".user-foot .msg-acts");
+  expect(actions?.querySelector("time")).toBeTruthy();
+  expect(actions?.querySelector(".copy-btn")).toBeTruthy();
+  expect(actions?.textContent).not.toMatch(/Creator|Robin/);
+  fireEvent.click(screen.getByText("Review"));
+  expect(user.getAttribute("data-acts")).toBe("open");
+  expect(user.querySelector(".bubble")?.previousElementSibling).toBe(byline);
+  fireEvent.click(screen.getByText("Review"));
+  expect(user.hasAttribute("data-acts")).toBe(false);
+  expect(user.querySelector(".bubble")?.previousElementSibling).toBe(byline);
+  expect(reply.firstElementChild?.matches(".md.prose-a")).toBe(true);
+  expect(reply.querySelector(".team-author, .bubble, [data-ic=agent]")).toBeNull();
+  expect(screen.queryByText("Agent")).toBeNull();
+  expect(reply.querySelector("strong")?.textContent).toBe("Ready");
+  expect(reply.textContent).toContain("diagram notes");
+  expect(reply.textContent).not.toContain("example.org");
+  expect(reply.querySelector("img, a, .live, .turn-status")).toBeNull();
+  expect(screen.getByRole("button", { name: "Copy answer" }).closest(".turn-foot")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
+});
+
+it("places live activity below the reply and keeps the initiator's stop action on the composer", async () => {
+  const { session, connection, go } = renderWorkspace("one", "collaborate");
+  Object.assign(session.view.threads[0]!.turns[0]!, { startedByMemberId: "one", reply: "Progress", requests: [] });
+  go(active);
+  expect(screen.getByText("Started by Alex (you)").closest(".team-author")).toBe(
+    screen.getByText("Robin").parentElement,
+  );
+  const reply = screen.getByRole("article", { name: "Agent" });
+  expect(reply.firstElementChild?.textContent?.trim()).toBe("Progress");
+  const activity = screen.getByRole("status", { name: "Replying · Started by Alex (you)" });
+  expect(activity.previousElementSibling).toBe(reply.firstElementChild);
+  expect(activity.matches('.live[data-kind="replying"]')).toBe(true);
+  expect(reply.querySelector(".team-author, .turn-foot")).toBeNull();
+  const stop = screen.getByRole("button", { name: "Stop" });
+  expect(stop.closest(".composer .cbar")).toBeTruthy();
+  fireEvent.click(stop);
+  await waitFor(() =>
+    expect(connection.command).toHaveBeenCalledWith(
+      { type: "agent.stop", threadId: "thread", expectedTurnId: "turn" },
+      expect.any(String),
+    ),
+  );
+});
+
+it("keeps a partial answer while stopping and replaces activity with the final status", () => {
+  const { session, go } = renderWorkspace("two", "collaborate");
+  const turn = session.view.threads[0]!.turns[0]!;
+  Object.assign(turn, { status: "stopping", reply: "Partial", requests: [] });
+  go(active);
+  const stopping = screen.getByRole("status", { name: "Stopping · Started by Robin (you)" });
+  expect(stopping.previousElementSibling?.textContent?.trim()).toBe("Partial");
+  expect(screen.queryByText("Replying")).toBeNull();
+  turn.status = "interrupted";
+  go(active);
+  const reply = screen.getByRole("article", { name: "Agent" });
+  expect(reply.querySelector(".live, .team-author")).toBeNull();
+  expect(reply.querySelector(".turn-foot .turn-status")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Copy answer" })).toBeTruthy();
+});
+
+it("leaves failed and unknown outcomes visible and blocks an uncertain resend", () => {
+  const { session, go } = renderWorkspace("one", "collaborate");
+  const turn = session.view.threads[0]!.turns[0]!;
+  turn.status = "failed";
+  go(active);
+  expect(screen.getByText("Failed").closest(".turn-status")).toBeTruthy();
+  turn.status = "unknown";
+  go(active);
+  expect(screen.getByText(/Outcome unknown/)).toBeTruthy();
+  expect(screen.queryByRole("textbox")).toBeNull();
+});
+
+it("keeps queue actions under the initiator's message and out of other members' controls", async () => {
+  const { session, connection, go } = renderWorkspace("one", "collaborate");
+  const thread = session.view.threads[0]!;
+  const peer = thread.turns[0]!;
+  Object.assign(peer, { status: "queued", requests: [] });
+  thread.turns.push({ ...peer, turnId: "next", authorMemberId: "one", startedByMemberId: "one", text: "My draft" });
+  go(active);
+  expect(screen.getAllByText("Queued")).toHaveLength(2);
+  expect(screen.queryByRole("article", { name: "Agent" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Withdraw" }).closest(".m.user")?.textContent).toContain("My draft");
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  const edit = screen.getByRole("textbox", { name: "Edit" });
+  expect(edit.closest("form")?.previousElementSibling).toBe(screen.getByText("Alex (you)").parentElement);
+  fireEvent.change(edit, { target: { value: "Updated" } });
+  fireEvent.submit(edit.closest("form")!);
+  await screen.findByRole("button", { name: "Edit" });
+  expect(connection.command).toHaveBeenCalledWith(
+    { type: "agent.followUp.edit", threadId: "thread", expectedTurnId: "next", text: "Updated" },
+    expect.any(String),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "Withdraw" }));
+  await waitFor(() =>
+    expect(connection.command).toHaveBeenCalledWith(
+      { type: "agent.followUp.withdraw", threadId: "thread", expectedTurnId: "next" },
+      expect.any(String),
+    ),
+  );
+});
+
+it("retries a failed directory listing and shows an empty directory without write actions", async () => {
+  const { connection, go } = renderWorkspace("one", "read");
+  const files = vi.mocked(connection.files);
+  files.mockRejectedValueOnce(new Error()).mockResolvedValueOnce({ text: null, entries: [] });
+  go(active, true);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect(await screen.findByText("This directory is empty")).toBeTruthy();
+  expect(files).toHaveBeenCalledTimes(2);
+  expect(screen.queryByRole("button", { name: "New file" })).toBeNull();
+});
+
+it("filters only visible team entries and retains the expanded tree through refresh", async () => {
+  const { connection, go, openTab } = renderWorkspace("one", "read");
+  const files = vi.mocked(connection.files);
+  files.mockImplementation(async (_workspace, path) => ({
+    text: null,
+    entries: path
+      ? [{ name: "Guide.md", directory: false }]
+      : [
+          { name: "docs", directory: true },
+          { name: "src", directory: true },
+          { name: "README.md", directory: false },
+        ],
+  }));
+  go(active, true);
+  const filter = screen.getByRole("textbox", { name: "Filter visible files" });
+  await screen.findByRole("treeitem", { name: "docs" });
+  expect(document.querySelector(".rctx")).toBeNull();
+  expect(screen.queryByRole("button", { name: "New file" })).toBeNull();
+  fireEvent.change(filter, { target: { value: "guide" } });
+  expect(screen.getByText("No matching files")).toBeTruthy();
+  expect(files).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(filter, { key: "Escape" });
+  expect((filter as HTMLInputElement).value).toBe("");
+  fireEvent.click(screen.getByRole("treeitem", { name: "docs" }));
+  await screen.findByRole("treeitem", { name: "Guide.md" });
+  fireEvent.change(filter, { target: { value: "GUIDE" } });
+  expect(screen.getByRole("treeitem", { name: "docs/Guide.md" }).querySelector("mark")?.textContent).toBe("Guide");
+  fireEvent.keyDown(filter, { key: "Enter" });
+  expect(openTab).toHaveBeenCalledTimes(1);
+  fireEvent.keyDown(filter, { key: "Escape" });
+  expect(files).toHaveBeenCalledTimes(2);
+  fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+  await waitFor(() => expect(files).toHaveBeenCalledTimes(4));
+  expect(files.mock.calls.map(([, path]) => path)).toEqual(["", "docs", "", "docs"]);
+  expect(screen.getByRole("treeitem", { name: "docs" }).getAttribute("aria-expanded")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "Collapse all" }));
+  expect(screen.queryByRole("treeitem", { name: "Guide.md" })).toBeNull();
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("uses workbench code and table cards without activating links, remote media or embed previews", () => {
+  const { session, go } = renderWorkspace("two", "collaborate");
+  Object.assign(session.view.threads[0]!.turns[0]!, {
+    status: "completed",
+    requests: [],
+    reply: [
+      "~~~ts",
+      "const title = 'Done'",
+      "~~~",
+      "",
+      "| Part | State |",
+      "| --- | --- |",
+      "| [notes](file:///private) | ![done](https://img.example/status.png) |",
+      "",
+      "~~~html",
+      "<iframe src='https://example.test'></iframe>",
+      "~~~",
+      "",
+      "::genui{id=private}",
+    ].join("\n"),
+  });
+  go(active);
+  const reply = screen.getByRole("article", { name: "Agent" });
+  expect(reply.querySelectorAll(".md-block .rich-code")).toHaveLength(2);
+  expect(reply.querySelector(".md-block table")?.textContent).toContain("notes");
+  expect(reply.querySelector("a, img, iframe, [data-file-path], [data-ramulus-href]")).toBeNull();
+});

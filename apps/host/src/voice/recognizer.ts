@@ -1,6 +1,7 @@
 import { readdirSync, statSync } from "node:fs";
+import { availableParallelism } from "node:os";
 import { join } from "node:path";
-import type { LocalSttModelSpec, VoiceTerm } from "@ramulus/core";
+import { type LocalSttModelSpec, VOICE_ASR_HOTWORDS_MAX, type VoiceTerm } from "@ramulus/core";
 export class VoiceError extends Error {
   readonly status: 400 | 404 | 409 | 413 | 503;
   readonly code: string;
@@ -24,7 +25,11 @@ function findInDir(dir: string, predicate: (name: string) => boolean): string | 
 }
 
 /** Parses `sherpa-onnx-offline` output (structured JSON on stdout or fallback stderr) and strips SenseVoice meta tags. */
-export function parseSherpaAsrOutput(stdout: string, stderr = ""): { text: string; language: string | null } {
+export function parseSherpaAsrOutput(
+  stdout: string,
+  stderr = "",
+  onTokenTiming?: (tokens: unknown, timestamps: unknown, durations: unknown) => void,
+): { text: string; language: string | null } {
   const cleanTags = (raw: string) =>
     raw
       .replace(/<\|[^|>]+\|>/g, " ")
@@ -41,8 +46,15 @@ export function parseSherpaAsrOutput(stdout: string, stderr = ""): { text: strin
       const line = lines[i];
       if (!line || !line.startsWith("{") || !line.endsWith("}")) continue;
       try {
-        const parsed = JSON.parse(line) as { text?: unknown; lang?: unknown };
+        const parsed = JSON.parse(line) as {
+          text?: unknown;
+          lang?: unknown;
+          tokens?: unknown;
+          timestamps?: unknown;
+          durations?: unknown;
+        };
         if (typeof parsed.text === "string") {
+          onTokenTiming?.(parsed.tokens, parsed.timestamps, parsed.durations);
           const langMatch = typeof parsed.lang === "string" ? /^<\|([a-z-]+)\|>$/i.exec(parsed.lang.trim()) : null;
           return {
             text: cleanTags(parsed.text),
@@ -83,18 +95,12 @@ const modelFiles = {
     decoder: "decoder.int8.onnx",
     tokenizer: "tokenizer",
   },
-  fun_asr: {
-    encoderAdaptor: "encoder_adaptor.int8.onnx",
-    llm: "llm.int8.onnx",
-    embedding: "embedding.int8.onnx",
-    tokenizer: "Qwen3-0.6B",
-  },
 } as const;
 
 /** Directory discovery must not advertise a partial encoder-only installation. */
 export function hasRecognitionFiles(spec: LocalSttModelSpec, dir: string) {
   const kind = spec.modelKind;
-  if (kind !== "x_asr" && kind !== "qwen_asr" && kind !== "fun_asr") return true;
+  if (kind !== "x_asr" && kind !== "qwen_asr") return true;
   return Object.entries(modelFiles[kind]).every(([key, file]) => {
     const path = key === "tokenizer" ? join(dir, file, "vocab.json") : join(dir, file);
     const stat = statSync(path, { throwIfNoEntry: false });
@@ -102,12 +108,22 @@ export function hasRecognitionFiles(spec: LocalSttModelSpec, dir: string) {
   });
 }
 
-/** Keep the native bridge and the executable fallback on the same model files. */
+export function resolveSherpaAsrThreads(
+  modelKind: LocalSttModelSpec["modelKind"],
+  parallelism = availableParallelism(),
+): number {
+  if (modelKind !== "qwen_asr") return 2;
+  if (!Number.isFinite(parallelism) || parallelism <= 0) return 2;
+  return Math.min(4, Math.max(2, Math.floor(parallelism / 2)));
+}
+
+/** Keep the native bridge and the executable fallback on the same model files and thread count. */
 export function recognizerFor(
   activeSpec: LocalSttModelSpec,
   modelPath: string,
   language: string,
   terms: readonly VoiceTerm[] = [],
+  parallelism?: number,
 ) {
   const args: string[] = [];
   let modelConfig: Record<string, unknown>;
@@ -123,20 +139,22 @@ export function recognizerFor(
     args.push("--enable-endpoint=false", "--right-padding=1.4");
     modelConfig = { transducer, tokens };
     for (const [key, value] of Object.entries({ ...transducer, tokens })) args.push(`--${key}=${value}`);
-  } else if (activeSpec.modelKind === "qwen_asr" || activeSpec.modelKind === "fun_asr") {
-    const qwen = activeSpec.modelKind === "qwen_asr";
+  } else if (activeSpec.modelKind === "qwen_asr") {
     const files = modelFiles[activeSpec.modelKind];
-    const options: Record<string, string | number> = {};
-    const prefix = qwen ? "--qwen3-asr-" : "--funasr-nano-";
+    const options: Record<string, string> = {};
     for (const [key, file] of Object.entries(files)) {
       const path = join(modelPath, file);
       options[key] = path;
-      args.push(`${prefix}${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}=${path}`);
+      args.push(`--qwen3-asr-${key.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}=${path}`);
     }
     // Keep the vocabulary private to the managed process, never put it on a CLI command line.
-    options.hotwords = terms.map((entry) => entry.term).join(",");
-    if (!qwen) options.itn = 1;
-    modelConfig = qwen ? { qwen3Asr: options } : { funasrNano: options };
+    options.hotwords = terms
+      .slice(0, VOICE_ASR_HOTWORDS_MAX)
+      .map((entry) => entry.term)
+      .join(",");
+    const limits = { maxTotalLen: 2048, maxNewTokens: 512 };
+    args.push(`--qwen3-asr-max-total-len=${limits.maxTotalLen}`, `--qwen3-asr-max-new-tokens=${limits.maxNewTokens}`);
+    modelConfig = { qwen3Asr: { ...options, ...limits } };
   } else if (activeSpec.modelKind === "whisper") {
     const encoder =
       findInDir(modelPath, (n) => n.endsWith("encoder.int8.onnx")) ??
@@ -191,11 +209,13 @@ export function recognizerFor(
     args.push(`--sense-voice-language=${svLang}`);
   }
 
+  const numThreads = resolveSherpaAsrThreads(activeSpec.modelKind, parallelism);
+  args.push(`--num-threads=${numThreads}`);
   return {
     args,
     config: {
       featConfig: { sampleRate: 16000, featureDim: 80 },
-      modelConfig: { ...modelConfig, numThreads: 2, provider: "cpu" },
+      modelConfig: { ...modelConfig, numThreads, provider: "cpu" },
       decodingMethod: "greedy_search",
     },
   };

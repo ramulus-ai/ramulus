@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
+import { useComposerMemory } from "../../model/host-composer-memory.ts";
 import {
   confirmHostFullAccess,
   permissionHostKey,
@@ -94,7 +95,7 @@ function RequestForm({
   const host = useHostStore();
   const t = useT();
   const prompt = useUi((s) => s.drafts[target] ?? "");
-  const prefs = useUi((s) => s.prefs.composer);
+  const prefs = useComposerMemory(workspaceId);
   const permissionPrefs = useHostPermissionPrefs(workspaceId);
   const executors = useHostTree((s) => host.executorsForWorkspace?.(workspaceId) ?? s.executors);
   const source = useHostTree(() => host.directory?.sourceForWorkspace(workspaceId));
@@ -171,8 +172,8 @@ function RequestForm({
         commandId,
         workspaceId,
         executor: exec.id,
-        model: model.modelId,
-        effort: model.effort,
+        model: config.model,
+        effort: config.effort,
         ...(fast ? { fast: true } : {}),
         permissionMode: resolved.effective,
         parentId: null,
@@ -239,8 +240,9 @@ function RequestForm({
               <ModelChip
                 exec={exec}
                 workspaceId={workspaceId}
-                modelId={model.modelId}
-                effort={model.effort}
+                allowNativeDefault
+                modelId={config.model}
+                effort={config.effort}
                 fast={fast}
                 loading={catalog.loading}
                 onPick={(change) => setModelChange((current) => ({ ...current, ...change }))}
@@ -271,33 +273,21 @@ function RequestForm({
         ) : pending ? (
           <div className="lib-author-controls" role="status">
             <span>
-              {t(
-                send.authorityChanged
-                  ? "err.hostResourceMissing"
-                  : pending.sending
-                    ? "plans.waitingReceipt"
-                    : pending.checkingReceipt
-                      ? "composer.checkingSend"
-                      : send.unrecorded
-                        ? "host.receiptNotFound"
-                        : "host.operation.unknown",
-              )}
+              {!send.authorityChanged && !pending.checkingReceipt && send.error?.unknown
+                ? send.error.message
+                : t(
+                    send.authorityChanged
+                      ? "err.hostResourceMissing"
+                      : pending.sending
+                        ? "plans.waitingReceipt"
+                        : pending.checkingReceipt
+                          ? "composer.checkingSend"
+                          : "host.operation.unknown",
+                  )}
             </span>
             {!busy && !send.authorityChanged ? (
               <button type="button" className="btn sm" disabled={!send.live} onClick={() => void send.submit()}>
                 {t("queue.checkReceipt")}
-              </button>
-            ) : null}
-            {!send.authorityChanged && send.unrecorded && !pending.outcomeUnknown && !busy ? (
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => {
-                  send.discard();
-                  input.current?.focus();
-                }}
-              >
-                {t("common.edit")}
               </button>
             ) : null}
           </div>

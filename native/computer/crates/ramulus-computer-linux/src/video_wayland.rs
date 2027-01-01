@@ -392,7 +392,6 @@ mod portal_video {
         PORTAL_CALL_TIMEOUT,
     };
     use ashpd::desktop::screencast::SourceType;
-    use ashpd::enumflags2::BitFlags;
     use std::io::ErrorKind;
     use std::os::fd::AsRawFd;
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -434,7 +433,7 @@ mod portal_video {
                 let stop = stop.clone();
                 move || {
                     let session = ScreencastSession::open(
-                        BitFlags::from(SourceType::Monitor),
+                        SourceType::MONITOR,
                         Some(RestoreToken::ScreencastVideo),
                         CONSENT_TIMEOUT,
                     );

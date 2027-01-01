@@ -17,6 +17,7 @@ import {
   TERMINAL_WS_TICKET_PREFIX,
   type TerminalStreamTicket,
 } from "@ramulus/core";
+import { chunkTerminalData } from "@ramulus/host-service/pty-vt";
 import { type RawData, WebSocket, WebSocketServer } from "ws";
 import type { DeviceAccess } from "../connections/devices.ts";
 import type { Terminals } from "./terminals.ts";
@@ -38,6 +39,7 @@ const hashTicket = (token: string) => createHash("sha256").update(token).digest(
 
 interface TerminalTicketEntry {
   terminalId: string;
+  generation: number;
   workspaceId: string;
   writable: boolean;
   deviceGrantId: string | null;
@@ -96,34 +98,6 @@ function rawDataToUint8Array(data: RawData): Uint8Array {
   return new Uint8Array(data as ArrayBufferLike);
 }
 
-/** Splits a replay string into bounded slices without cutting a UTF-16 surrogate pair. */
-function* chunkReplay(
-  data: string,
-  finalCursor: number,
-  maxChunkChars = REPLAY_CHUNK_CHARS,
-): Generator<{ data: string; cursor: number }> {
-  if (!data) return;
-  if (data.length <= maxChunkChars) {
-    yield { data, cursor: finalCursor };
-    return;
-  }
-  const startCursor = Math.max(0, finalCursor - data.length);
-  let pos = 0;
-  while (pos < data.length) {
-    let end = Math.min(data.length, pos + maxChunkChars);
-    if (end < data.length) {
-      const code = data.charCodeAt(end - 1);
-      if (code >= 0xd800 && code <= 0xdbff) {
-        end -= 1;
-        if (end <= pos) end = Math.min(data.length, pos + 2);
-      }
-    }
-    const chunkCursor = end >= data.length ? finalCursor : Math.min(finalCursor, startCursor + end);
-    yield { data: data.slice(pos, end), cursor: chunkCursor };
-    pos = end;
-  }
-}
-
 export class TerminalWsGateway {
   private readonly terminals: Terminals;
   private readonly devices: DeviceAccess;
@@ -166,6 +140,7 @@ export class TerminalWsGateway {
     const expiresAt = now + STREAM_TICKET_TTL_MS;
     this.tickets.set(hash, {
       terminalId,
+      generation: this.terminals.get(terminalId)?.info.generation ?? 0,
       workspaceId: opts.workspaceId,
       writable: opts.writable,
       deviceGrantId: opts.deviceGrantId,
@@ -173,6 +148,7 @@ export class TerminalWsGateway {
     });
 
     return {
+      rawReplayCursors: true,
       ticket: token,
       expiresAt,
       wsPath: Routes.terminalWs(terminalId),
@@ -271,7 +247,8 @@ export class TerminalWsGateway {
   }
 
   private attachSocket(ws: WebSocket, terminalId: string, ticket: TerminalTicketEntry, since?: number): void {
-    if (this.closed || !this.terminals.get(terminalId)) {
+    const terminal = this.terminals.get(terminalId);
+    if (this.closed || !terminal) {
       try {
         ws.close(1001, "Terminal closed");
       } catch {
@@ -280,6 +257,9 @@ export class TerminalWsGateway {
       return;
     }
 
+    // A restart between issuing and consuming a ticket can leave a cursor
+    // inside the new history even when the new PTY produced more output.
+    if ((terminal.info.generation ?? 0) !== ticket.generation) since = undefined;
     this.activeSockets.add(ws);
     let termSockets = this.socketsByTerminal.get(terminalId);
     if (!termSockets) {
@@ -455,7 +435,8 @@ export class TerminalWsGateway {
           if (closed || ws.readyState !== WebSocket.OPEN) return;
           if (m.type === "data") {
             if (m.data.length > REPLAY_CHUNK_CHARS) {
-              for (const chunk of chunkReplay(m.data, m.cursor)) {
+              // Replay is already framed against raw PTY offsets. Only live bursts can be larger.
+              for (const chunk of chunkTerminalData(m.data, m.cursor, REPLAY_CHUNK_CHARS)) {
                 sendPacket(encodeTerminalDataPacket(chunk.cursor, chunk.data), chunk.data.length);
               }
             } else {
@@ -477,7 +458,7 @@ export class TerminalWsGateway {
             }
           }
         },
-        since !== undefined ? { since } : undefined,
+        { replayChunkChars: REPLAY_CHUNK_CHARS, ...(since !== undefined ? { since } : {}) },
       );
     } catch {
       cleanup();

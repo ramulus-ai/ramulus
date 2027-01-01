@@ -1,5 +1,7 @@
+import { configuredTailscaleOrigin } from "@ramulus/core";
 // Visual Remote Access configuration, Web/H5 Step-Up Admin Unlock,
 // and One-Click Web/LAN QR Pairing Card.
+
 import type {
   BrowserSessionSummary,
   PairCode,
@@ -7,11 +9,12 @@ import type {
   RemoteAccessStatus,
   StepUpPendingChallenge,
   StepUpStartResult,
-  StepUpStatus,
 } from "@ramulus/core";
+import { isTailscaleIpv4Hostname } from "@ramulus/core";
 import { formatCountdown as formatLocalizedCountdown, type Locale } from "@ramulus/i18n/runtime";
 import { type FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { formatRelayRuntimeError, formatUserError } from "../../errors.ts";
+import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
@@ -19,8 +22,9 @@ import { useShell } from "../../shell/context.ts";
 import { triggerHaptic } from "../../shell/environment.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { QrCode } from "../../ui/QrCode.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { writeClipboardText } from "../../workbench/actions.tsx";
-import { broadcastStepUpStatus } from "../agents/use-step-up.ts";
+import { broadcastStepUpStatus, useWebStepUpStatus } from "../agents/use-step-up.ts";
 import { CommandLine, Row, SetSection } from "../controls.tsx";
 import { openCreateDeviceInviteDialog } from "./HostConnections.tsx";
 import {
@@ -33,6 +37,7 @@ import {
   REMOTE_ACCESS_STALE_MS,
   useLocalHostLive,
 } from "./remote-access-resource.ts";
+import { canStartServe, serveNotice } from "./tailscale-status.ts";
 
 function formatCountdown(msRemaining: number, locale: Locale): string {
   const totalSec = Math.max(0, Math.ceil(msRemaining / 1000));
@@ -111,7 +116,7 @@ function collectCandidateOrigins(status: RemoteAccessStatus | null, baseUrl: str
     }
   };
   if (status) {
-    push(status.config.tailscaleOrigin);
+    push(configuredTailscaleOrigin(status));
     push(status.config.lanOrigin);
     for (const u of status.lan.suggestedHttpUrls) push(u);
   }
@@ -129,18 +134,38 @@ function collectCandidateOrigins(status: RemoteAccessStatus | null, baseUrl: str
 
 // ── Web/H5 Step-Up Admin Unlock Card ─────────────────────────────────────────
 
-export function StepUpUnlockCard({ onUnlocked, inline = false }: { onUnlocked?: () => void; inline?: boolean }) {
+type StepUpUnlockProps = { onUnlocked?: () => void; inline?: boolean };
+
+export function StepUpUnlockCard(props: StepUpUnlockProps) {
+  const primary = useHostTree((state) =>
+    state.hostSources?.find((source) => source.local || (state.host && source.host?.id === state.host.id)),
+  );
+  const hostKey = primary?.key ?? "local";
+  return (
+    <StepUpUnlock key={hostKey} {...props} hostKey={hostKey} connected={!primary || primary.connection === "live"} />
+  );
+}
+
+function StepUpUnlock({
+  onUnlocked,
+  inline = false,
+  hostKey,
+  connected,
+}: StepUpUnlockProps & {
+  hostKey: string;
+  connected: boolean;
+}) {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
   const codeInputId = useId();
-  const client = api.host.client;
+  const client = api.host.directory?.clientForHost?.(hostKey) ?? api.host.client;
   const isWeb = api.platform.kind === "web";
 
-  const [status, setStatus] = useState<StepUpStatus | null>(null);
+  const { status } = useWebStepUpStatus(client, api.platform.kind, connected);
   const [challenge, setChallenge] = useState<StepUpStartResult | null>(null);
   const [code, setCode] = useState("");
-  const [busy, setBusy] = useState<"load" | "start" | "verify" | null>(null);
+  const [busy, setBusy] = useState<"start" | "verify" | null>(null);
   const [error, setError] = useState("");
   const [now, setNow] = useState(() => Date.now());
   const mountedRef = useRef(true);
@@ -152,45 +177,13 @@ export function StepUpUnlockCard({ onUnlocked, inline = false }: { onUnlocked?: 
     };
   }, []);
 
-  const loadStatus = useCallback(async () => {
-    if (!client.getStepUpStatus) return;
-    setBusy("load");
-    try {
-      const next = await client.getStepUpStatus();
-      if (mountedRef.current) setStatus(next);
-    } catch {
-      // Older Hosts without step-up endpoints stay quiet.
-    } finally {
-      if (mountedRef.current) setBusy((cur) => (cur === "load" ? null : cur));
-    }
-  }, [client]);
-
-  useEffect(() => {
-    if (!isWeb && !client.getStepUpStatus) return;
-    if (!isWeb) return;
-    void loadStatus();
-  }, [client.getStepUpStatus, isWeb, loadStatus]);
-
-  const statusRef = useRef(status);
-  statusRef.current = status;
   const statusElevated = status?.elevated ?? false;
   const statusExpiresAt = status?.expiresAt ?? null;
 
   useEffect(() => {
     if (!statusElevated || !statusExpiresAt) return;
     setNow(Date.now());
-    const timer = setInterval(() => {
-      const current = Date.now();
-      setNow(current);
-      if (current >= statusExpiresAt) {
-        const latest = statusRef.current;
-        if (latest) {
-          const next: StepUpStatus = { ...latest, elevated: false, expiresAt: null };
-          setStatus(next);
-          broadcastStepUpStatus(next);
-        }
-      }
-    }, 1000);
+    const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [statusElevated, statusExpiresAt]);
 
@@ -227,8 +220,7 @@ export function StepUpUnlockCard({ onUnlocked, inline = false }: { onUnlocked?: 
     try {
       const next = await client.verifyStepUp({ code: trimmed });
       if (!mountedRef.current) return;
-      setStatus(next);
-      broadcastStepUpStatus(next);
+      broadcastStepUpStatus(client, next);
       setChallenge(null);
       setCode("");
       triggerHaptic(api.platform, api.ui, "success");
@@ -554,6 +546,8 @@ export function WebLanQrPairCard() {
   const [copiedField, setCopiedField] = useState<"link" | "code" | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const [showCliFallback, setShowCliFallback] = useState(false);
+  const hostVersion = useHostTree((state) => state.host?.version);
+  const nightlyHost = hostVersion ? hostVersion.includes("-nightly.") : api.platform.distribution === "nightly";
   const mountedRef = useRef(true);
   const copiedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -600,6 +594,7 @@ export function WebLanQrPairCard() {
     try {
       const next = await client.createPairCode();
       if (!mountedRef.current) return;
+      setShowCliFallback(false);
       setPairCode(next);
       setNow(Date.now());
       triggerHaptic(api.platform, api.ui, "success");
@@ -674,9 +669,8 @@ export function WebLanQrPairCard() {
           <div className="remote-origin-picker">
             <span className="lbl">{t("pair.qr.selectUrl")}</span>
             <div className="remote-origin-pills" aria-busy="true">
-              <span className="pill remote-origin-pill is-loading" role="status">
-                <span className="spin" aria-hidden="true" />
-                <span>{t("pair.qr.detectingOrigins")}</span>
+              <span className="pill remote-origin-pill is-loading">
+                <SurfacePending variant="inline" labelKey="pair.qr.detectingOrigins" />
               </span>
             </div>
           </div>
@@ -839,7 +833,7 @@ export function WebLanQrPairCard() {
         {showCliFallback ? (
           <div className="remote-cli-fallback">
             <span className="set-sub">{t("pair.qr.cliHint")}</span>
-            <CommandLine command="ramulus host pair" />
+            <CommandLine command={`${nightlyHost ? "ramulus-nightly" : "ramulus"} host pair`} />
           </div>
         ) : null}
       </div>
@@ -867,7 +861,6 @@ export function RemoteAccessCard() {
   const [status, setStatus] = useState<RemoteAccessStatus | null>(() => initialCached);
   const [loading, setLoading] = useState(false);
   const [savingKey, setSavingKey] = useState<string | null>(null);
-  const [savedKey, setSavedKey] = useState<string | null>(null);
   const [error, setError] = useState("");
 
   // Editable form drafts
@@ -883,23 +876,13 @@ export function RemoteAccessCard() {
   const [copiedRoutesJson, setCopiedRoutesJson] = useState(false);
 
   const mountedRef = useRef(true);
-  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
     };
   }, []);
-
-  const flashSaved = (key: string) => {
-    setSavedKey(key);
-    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-    savedTimerRef.current = setTimeout(() => {
-      if (mountedRef.current) setSavedKey(null);
-    }, 1800);
-  };
 
   const syncDraftsFromStatus = useCallback((next: RemoteAccessStatus) => {
     setLanOriginDraft(next.config.lanOrigin ?? "");
@@ -911,12 +894,12 @@ export function RemoteAccessCard() {
   statusPresentRef.current = Boolean(status);
 
   const refresh = useCallback(
-    async (silent = false) => {
+    async (silent = false, fresh = false) => {
       if (!client.getRemoteAccess) return;
       if (!silent) setLoading(true);
       setError("");
       try {
-        const next = await client.getRemoteAccess();
+        const next = await client.getRemoteAccess(undefined, { fresh });
         if (!mountedRef.current) return;
         primeRemoteAccessStatus(api.host, next);
         setStatus(next);
@@ -983,7 +966,6 @@ export function RemoteAccessCard() {
       syncDraftsFromStatus(next);
       setRelayEnrollKeyDraft("");
       triggerHaptic(api.platform, api.ui, "success");
-      flashSaved("relay");
       api.overlays.toast(t("remoteAccess.relayProvisionSuccess"), { kind: "ok" });
     } catch (err) {
       if (!mountedRef.current) return;
@@ -995,7 +977,7 @@ export function RemoteAccessCard() {
     }
   };
 
-  const applyPatch = async (patch: RemoteAccessConfigUpdate, key: string) => {
+  const applyPatch = async (patch: RemoteAccessConfigUpdate, key: string, action: "change" | "save" = "change") => {
     if (!client.updateRemoteAccess || savingKey) return;
     setSavingKey(key);
     setError("");
@@ -1011,8 +993,7 @@ export function RemoteAccessCard() {
         setRelayTokenHint("");
       }
       triggerHaptic(api.platform, api.ui, "selection");
-      flashSaved(key);
-      api.overlays.toast(t("remoteAccess.saved"), { kind: "ok" });
+      if (action === "save") api.overlays.toast(t("remoteAccess.saved"), { kind: "ok" });
     } catch (err) {
       if (!mountedRef.current) return;
       const msg = formatUserError(err, t);
@@ -1033,8 +1014,11 @@ export function RemoteAccessCard() {
       primeRemoteAccessStatus(api.host, next);
       setStatus(next);
       syncDraftsFromStatus(next);
+      if (!next.tailscale.httpsServeActive) {
+        setError(serveNotice(next, t) ?? t("remoteAccess.serveUnknown"));
+        return;
+      }
       triggerHaptic(api.platform, api.ui, "success");
-      flashSaved("tailscale");
       api.overlays.toast(t("remoteAccess.tailscaleServeEnabledToast"), { kind: "ok" });
     } catch (err) {
       if (!mountedRef.current) return;
@@ -1054,6 +1038,10 @@ export function RemoteAccessCard() {
   const officialRelayAvailable = status?.officialRelayAvailable !== false;
   const canAutoProvision = Boolean(client.provisionRelay);
   const lanListening = lan ? (lan.lanActive ?? !isLoopbackHost(lan.listenHost)) : false;
+  const tsIp = lan?.lanIps.find(isTailscaleIpv4Hostname);
+  const tsListening = Boolean(cfg?.lanEnabled && lanListening && tsIp);
+  const tsActive = ts?.httpsServeActive || (status && configuredTailscaleOrigin(status)) || tsListening;
+  const notice = serveNotice(status, t);
   const relayErrorMessage = relay?.error ? formatRelayRuntimeError(relay.error, t) : null;
   const isSelfHosted = cfg?.relayMode === "self_hosted";
   const isOfficial = cfg?.relayMode === "official";
@@ -1143,6 +1131,7 @@ export function RemoteAccessCard() {
 
       {client.getRemoteAccess ? (
         <SetSection
+          setting="remoteAccess.title"
           title={t("remoteAccess.title")}
           tip={t("remoteAccess.tip")}
           actions={
@@ -1153,7 +1142,7 @@ export function RemoteAccessCard() {
                 aria-label={t("right.refresh")}
                 data-tip={t("right.refresh")}
                 disabled={loading || !effectiveLive}
-                onClick={() => void refresh()}
+                onClick={() => void refresh(false, true)}
               >
                 {loading ? <span className="spin" aria-hidden="true" /> : <Icon name="reload" cls="xs" />}
               </button>
@@ -1177,17 +1166,22 @@ export function RemoteAccessCard() {
                   <b className="remote-sum-v">{t(lanListening ? "remoteAccess.statusOn" : "remoteAccess.statusOff")}</b>
                 </div>
                 <div
-                  className={`remote-sum-pill${ts.httpsServeActive || cfg.tailscaleOrigin ? " is-ok" : ts.running ? " is-att" : ""}`}
+                  title={notice ?? undefined}
+                  className={`remote-sum-pill${notice ? " is-att" : tsActive ? " is-ok" : ts.running || tsIp ? " is-att" : ""}`}
                 >
                   <span className="remote-sum-dot" aria-hidden="true" />
                   <span className="remote-sum-k">{t("remoteAccess.summaryTailscale")}</span>
                   <b className="remote-sum-v">
                     {t(
-                      ts.httpsServeActive || cfg.tailscaleOrigin
-                        ? "remoteAccess.statusOn"
-                        : ts.running
-                          ? "remoteAccess.tailscaleServeInactive"
-                          : "remoteAccess.statusOff",
+                      notice
+                        ? tsListening
+                          ? "remoteAccess.serveIpOnly"
+                          : "remoteAccess.serveCheck"
+                        : tsActive
+                          ? "remoteAccess.statusOn"
+                          : ts.running
+                            ? "remoteAccess.tailscaleServeInactive"
+                            : "remoteAccess.statusOff",
                     )}
                   </b>
                 </div>
@@ -1357,11 +1351,7 @@ export function RemoteAccessCard() {
               </div>
 
               {cfg.allowNatTraversal !== undefined ? (
-                <Row
-                  title={t("remoteAccess.natTraversal")}
-                  sub={t("remoteAccess.natTraversalSub")}
-                  saved={savedKey === "natTraversal"}
-                >
+                <Row title={t("remoteAccess.natTraversal")} sub={t("remoteAccess.natTraversalSub")}>
                   <button
                     type="button"
                     className="switch"
@@ -1374,11 +1364,7 @@ export function RemoteAccessCard() {
                 </Row>
               ) : null}
               {/* LAN Connections toggle */}
-              <Row
-                title={t("remoteAccess.lanEnabled")}
-                sub={t("remoteAccess.lanEnabledSub")}
-                saved={savedKey === "lanEnabled"}
-              >
+              <Row title={t("remoteAccess.lanEnabled")} sub={t("remoteAccess.lanEnabledSub")}>
                 <div className="set-row-acts">
                   <span className={`set-status ${lanListening ? "ok" : ""}`}>
                     {t(lanListening ? "remoteAccess.lanListening" : "remoteAccess.lanLoopbackOnly")}
@@ -1409,14 +1395,22 @@ export function RemoteAccessCard() {
                   sub={
                     ts.running && ts.dnsName
                       ? t("remoteAccess.tailscaleDetected", { dnsName: ts.dnsName })
-                      : ts.installed
-                        ? t("remoteAccess.tailscaleNotRunning")
-                        : t("remoteAccess.tailscaleNotInstalled")
+                      : tsIp
+                        ? t(tsListening ? "remoteAccess.tailscaleIpListening" : "remoteAccess.tailscaleIpFound", {
+                            ip: tsIp,
+                          })
+                        : ts.installed
+                          ? t("remoteAccess.tailscaleNotRunning")
+                          : t("remoteAccess.tailscaleNotInstalled")
                   }
-                  saved={savedKey === "tailscale"}
                   extra={
                     ts.installed || cfg.tailscaleOrigin ? (
                       <div className="remote-field-stack">
+                        {notice ? (
+                          <span className="set-sub" role="status">
+                            {notice}
+                          </span>
+                        ) : null}
                         {ts.suggestedOrigin && !locked.tailscaleOrigin && cfg.tailscaleOrigin !== ts.suggestedOrigin ? (
                           <div className="remote-quick-action">
                             <button
@@ -1429,9 +1423,9 @@ export function RemoteAccessCard() {
                               <span>{t("remoteAccess.tailscaleUseHttps")}</span>
                             </button>
                           </div>
-                        ) : ts.running && ts.dnsName && !ts.httpsServeActive ? (
+                        ) : canStartServe(ts) && !locked.tailscaleOrigin ? (
                           <div className="remote-ts-serve-guide">
-                            {!locked.tailscaleOrigin && client.enableTailscaleServe ? (
+                            {client.enableTailscaleServe ? (
                               <div className="remote-quick-action">
                                 <button
                                   type="button"
@@ -1448,12 +1442,16 @@ export function RemoteAccessCard() {
                                   <span>
                                     {savingKey === "tailscale-serve"
                                       ? t("remoteAccess.tailscaleEnablingServe")
-                                      : t("remoteAccess.tailscaleEnableServe")}
+                                      : t(
+                                          ts.serveIssue === "repairable"
+                                            ? "remoteAccess.serveRepair"
+                                            : "remoteAccess.tailscaleEnableServe",
+                                        )}
                                   </span>
                                 </button>
                               </div>
                             ) : null}
-                            {ts.recommendedServeCommand ? (
+                            {!notice && ts.recommendedServeCommand ? (
                               <div className="remote-ts-serve-cmd">
                                 <span className="set-sub">{t("remoteAccess.tailscaleServeCmdHint")}</span>
                                 <CommandLine command={ts.recommendedServeCommand} />
@@ -1467,7 +1465,14 @@ export function RemoteAccessCard() {
                             className="input mono"
                             type="url"
                             value={tsOriginDraft}
-                            placeholder={ts.suggestedOrigin ?? t("remoteAccess.tailscaleOriginPlaceholder")}
+                            placeholder={
+                              notice
+                                ? "https://"
+                                : (ts.suggestedOrigin ??
+                                  (ts.recommendedServePort && ts.dnsName
+                                    ? `https://${ts.dnsName}:${ts.recommendedServePort}`
+                                    : t("remoteAccess.tailscaleOriginPlaceholder")))
+                            }
                             aria-label={t("remoteAccess.tailscale")}
                             disabled={locked.tailscaleOrigin || savingKey !== null || !effectiveLive}
                             onChange={(e) => setTsOriginDraft(e.currentTarget.value)}
@@ -1477,7 +1482,7 @@ export function RemoteAccessCard() {
                             className="btn sm"
                             disabled={locked.tailscaleOrigin || savingKey !== null || !effectiveLive}
                             onClick={() =>
-                              void applyPatch({ tailscaleOrigin: tsOriginDraft.trim() || null }, "tailscale")
+                              void applyPatch({ tailscaleOrigin: tsOriginDraft.trim() || null }, "tailscale", "save")
                             }
                           >
                             {t("remoteAccess.save")}
@@ -1489,6 +1494,18 @@ export function RemoteAccessCard() {
                 >
                   {locked.tailscaleOrigin ? (
                     <span className="set-status att">{t("remoteAccess.envLocked")}</span>
+                  ) : notice ? (
+                    <div className="remote-quick-action">
+                      <button
+                        type="button"
+                        className="btn xs"
+                        disabled={loading || savingKey !== null || !effectiveLive}
+                        onClick={() => void refresh(false, true)}
+                      >
+                        {loading ? <span className="spin" aria-hidden="true" /> : <Icon name="reload" cls="xs" />}
+                        {t("right.refresh")}
+                      </button>
+                    </div>
                   ) : ts.httpsServeActive ? (
                     <span className="set-status ok num">{t("remoteAccess.tailscaleServeActive")}</span>
                   ) : ts.running && ts.dnsName ? (
@@ -1501,7 +1518,6 @@ export function RemoteAccessCard() {
                   cls="is-remote-stack"
                   title={t("remoteAccess.relaySelfHosted")}
                   sub={t("remoteAccess.selfHostedSub")}
-                  saved={savedKey === "relay"}
                   extra={
                     isSelfHosted ? (
                       <div className="remote-field-stack remote-relay-fields">
@@ -1625,6 +1641,7 @@ export function RemoteAccessCard() {
                                       ...(trimmedAcc ? { relayAccessToken: trimmedAcc } : {}),
                                     },
                                     "relay",
+                                    "save",
                                   );
                                 }}
                               >
@@ -1716,7 +1733,6 @@ export function RemoteAccessCard() {
                     cls="is-remote-stack"
                     title={t("remoteAccess.lanOrigin")}
                     sub={t("remoteAccess.lanOriginSub")}
-                    saved={savedKey === "lanOrigin"}
                     extra={
                       <div className="remote-field-stack">
                         {lan.suggestedHttpUrls.length > 0 ? (
@@ -1788,7 +1804,9 @@ export function RemoteAccessCard() {
                             type="button"
                             className="btn sm"
                             disabled={locked.lanOrigin || savingKey !== null || !effectiveLive}
-                            onClick={() => void applyPatch({ lanOrigin: lanOriginDraft.trim() || null }, "lanOrigin")}
+                            onClick={() =>
+                              void applyPatch({ lanOrigin: lanOriginDraft.trim() || null }, "lanOrigin", "save")
+                            }
                           >
                             {t("remoteAccess.save")}
                           </button>

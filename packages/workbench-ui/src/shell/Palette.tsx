@@ -33,6 +33,12 @@ import { runWorkbenchCloudE2eeSync } from "../model/use-cloud-e2ee-sync.ts";
 import { useResolvedTheme } from "../model/use-resolved-theme.ts";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
+import { pluginSourceLabel, textActionLabel } from "../plugins/change-routes.ts";
+import { storeBuild } from "../plugins/channel.ts";
+import { pluginTitle } from "../plugins/PluginView.tsx";
+import { openPluginTab, pluginTabKey } from "../plugins/tab.ts";
+import { textActions } from "../plugins/text-actions.ts";
+import { openPlugin, usePluginList } from "../plugins/WorkspacePlugins.tsx";
 import { openCloudSignInDialog } from "../settings/host/CloudSignInDialog.tsx";
 import { SETTING_ITEMS, SETTING_PAGE_BY_ID, visibleSettingPages } from "../settings/registry.ts";
 import { findPane } from "../state/layout.ts";
@@ -45,8 +51,11 @@ import {
   type UiState,
   useUi,
 } from "../state/ui-store.ts";
+import { chooseWorkbenchView } from "../state/workbench-view.ts";
 import { openVideoStudio } from "../studio/entry.ts";
 import { resolveThemeSelection, transitionThemePrefs } from "../theme-transition.ts";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
+import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import type { WindowList } from "../windows.ts";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "../workbench/AgentPicker.tsx";
 import { agentKey, graphKey } from "../workbench/keys.ts";
@@ -56,6 +65,7 @@ import {
   prefetchWorkspaceFile,
   preloadFileViewForPath,
 } from "../workbench/model/file-preload.ts";
+import { usePluginCommandWorkspace } from "../workbench/model/plugin-workspace.ts";
 import { useFormTier, useShell } from "./context.ts";
 import { windowCommands } from "./desktop-windows.tsx";
 import { getInputModality, triggerHaptic, useDeviceEnvironment } from "./environment.ts";
@@ -120,6 +130,8 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     const ui = api.ui.getState();
     return (focusKey && dest.tabs?.wsOf?.(focusKey, s, ui)) || ui.ws;
   });
+  const pluginWs = usePluginCommandWorkspace(ws || null);
+  const { target: pluginTarget, data: plugins, offline: pluginOffline } = usePluginList(pluginWs);
   const activeAgent = useMemo(() => {
     if (!focusKey || !focusKey.startsWith("agent:")) return null;
     const id = focusKey.slice(6);
@@ -139,6 +151,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     hits: [],
   });
   const [historyLoading, setHistoryLoading] = useState(false);
+  const showHistoryProgress = useDelayedPending(historyLoading);
 
   useEffect(() => {
     if (!hasHistorySearch || needle.length < 2) {
@@ -524,6 +537,14 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
               run: () => api.openSettings("general", "set.general.language"),
             },
           ]),
+      ...(["threads", "worktrees"] as const).map((view) => ({
+        group: "palette.groupCommands" as const,
+        label: t(view === "threads" ? "wb.view.threads" : "wb.view.worktrees"),
+        sub: t("wb.view"),
+        icon: view === "threads" ? ("annotate" as const) : ("branch" as const),
+        searchText: `${t("wb.view")} ${view}`,
+        run: () => chooseWorkbenchView(api.ui, view),
+      })),
       ...(!mobile
         ? [
             {
@@ -637,6 +658,50 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         },
       },
     ];
+    if (pluginWs && pluginTarget && plugins && !pluginOffline) {
+      const revision = plugins.safeMode?.revision;
+      if (!storeBuild) {
+        for (const { item: plugin, actionId } of textActions(pluginTarget, plugins)) {
+          const label = pluginTitle(t, plugin.origin, plugin.title);
+          common.push({
+            group: "palette.groupCommands",
+            label,
+            sub: textActionLabel(t, plugin, actionId),
+            searchText: [t("library.section.plugins"), plugin.installationId, plugin.digest, actionId].join(" "),
+            icon: "puzzle",
+            run: () =>
+              void openPlugin(api.overlays, pluginWs, pluginTarget, plugin, label, revision, undefined, { actionId }),
+          });
+        }
+      }
+      for (const plugin of plugins.items) {
+        if (
+          plugin.status !== "active" ||
+          plugin.summaryOnly ||
+          plugin.unavailable ||
+          (plugins.safeMode?.enabled && plugin.origin !== "builtin")
+        )
+          continue;
+        const label = pluginTitle(t, plugin.origin, plugin.title);
+        if (
+          plugin.textActions?.length &&
+          plugin.actions.every((id) => plugin.textActions?.some((a) => a.actionId === id))
+        )
+          continue;
+        const tab = storeBuild ? null : pluginTabKey(pluginTarget, plugin);
+        common.push({
+          group: "palette.groupCommands",
+          label,
+          sub: `${t(tab ? "plugins.openTab" : "library.section.plugins")} · ${pluginSourceLabel(t, plugin)}`,
+          searchText: [plugin.installationId, plugin.digest, ...plugin.actions].join(" "),
+          icon: "sparkles",
+          run: () =>
+            !storeBuild && tab
+              ? openPluginTab(api, pluginTarget, plugin, revision)
+              : void openPlugin(api.overlays, pluginWs, pluginTarget, plugin, label, revision),
+        });
+      }
+    }
     if (!isRemoteOnlyPlatform(api.platform)) {
       common.push(
         {
@@ -716,6 +781,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     const settingPages = visibleSettingPages(virtualKbd, {
       remoteOnly: isRemoteOnly,
       hasSystemPermissions,
+      nightly: api.platform.distribution === "nightly",
     }).map<PaletteItem>((pDef) => ({
       group: "palette.groupSettings",
       label: `${t("set.title")} › ${t(pDef.label)}`,
@@ -770,6 +836,10 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     appearance,
     ws,
     destCommands,
+    pluginWs,
+    plugins,
+    pluginTarget,
+    pluginOffline,
     shortcuts,
     railVisible,
     mobile,
@@ -911,7 +981,11 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         aria-label={mode === "content" ? t("shell.openContent") : t("palette.label")}
       >
         <div className="input-wrap pal-search-wrap">
-          <Icon name="search" cls="sm" />
+          {showHistoryProgress && shown.length > 0 ? (
+            <span className="spin" role="status" aria-label={t("palette.searchingHistory")} />
+          ) : (
+            <Icon name="search" cls="sm" />
+          )}
           <input
             ref={input}
             value={q}
@@ -967,11 +1041,6 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                   {head ? (
                     <div className="mgroup">
                       {x.group === "palette.groupFiles" ? t("palette.groupFilesOf", { ws: wsName }) : t(x.group)}
-                      {x.group === "palette.groupHistory" && historyLoading ? (
-                        <span className="dim" style={{ marginLeft: 8, fontWeight: 400 }}>
-                          {t("palette.searchingHistory")}
-                        </span>
-                      ) : null}
                     </div>
                   ) : null}
                   <button
@@ -1043,7 +1112,13 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                   </button>
                 </>
               ) : ws && files === null && (mode !== "command" || needle) ? (
-                t(live ? "palette.loadingFiles" : "conn.reconnecting")
+                live ? (
+                  <SurfacePending variant="inline" labelKey="palette.loadingFiles" />
+                ) : (
+                  t("conn.reconnecting")
+                )
+              ) : historyLoading ? (
+                <SurfacePending variant="inline" labelKey="palette.searchingHistory" />
               ) : (
                 <>
                   {t("palette.noMatch", { q })}
@@ -1077,8 +1152,10 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                   {t("common.retry")}
                 </button>
               </>
+            ) : live ? (
+              <SurfacePending variant="inline" labelKey="palette.loadingFiles" />
             ) : (
-              t(live ? "palette.loadingFiles" : "conn.reconnecting")
+              t("conn.reconnecting")
             )}
           </div>
         ) : null}

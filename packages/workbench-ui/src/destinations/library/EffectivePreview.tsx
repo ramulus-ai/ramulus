@@ -1,3 +1,5 @@
+import { instructionSetOrder } from "@ramulus/core";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import "./effective-preview.css";
 import {
   type EffectiveLibraryPreview,
@@ -22,7 +24,7 @@ import { LibraryItemIcon } from "./LibraryItemIcon.tsx";
 import { findPreviewEntry, type PreviewReference, ResourceReader } from "./ResourceReader.tsx";
 import { LibraryScopeButton, LibrarySegmentedTabs, useLibraryScope, useLibrarySettings } from "./shared.tsx";
 import { useLibraryEntries, useTargetCatalog } from "./TargetSelection.tsx";
-import { inheritsParentTarget, type LibraryAgent, readsSharedSkill } from "./target-catalog.ts";
+import { inheritsParentTarget, type LibraryAgent, rawLibraryId, readsSharedSkill } from "./target-catalog.ts";
 
 type Reader = { id: string; title: string; icon: IconName; count?: number; file?: FilePreview };
 type Source = EffectiveLibraryPreview["instructionBlocks"][number]["source"];
@@ -98,8 +100,8 @@ export function EffectivePreviewModal({
   const [picked, setPicked] = useState(focusedExecutor);
   const agent = picked ? catalog.get(picked) : catalog.values().next().value;
   const entries = useLibraryEntries(workspace);
-  const activeSetId = useLibrarySettings().activeInstructionSetId;
-  const revisionKey = JSON.stringify([activeSetId, entries.map((e) => [e.id, e.revision])]);
+  const { activeInstructionSetId: activeSetId, instructionSets } = useLibrarySettings();
+  const revisionKey = JSON.stringify([activeSetId, instructionSets, entries.map((e) => [e.id, e.revision])]);
   const request = useEffectiveRead(workspace, active ? agent?.id : undefined, revisionKey);
   const [detail, setDetail] = useState<{
     entry: string;
@@ -226,6 +228,7 @@ export function EffectivePreviewModal({
               key={JSON.stringify([workspace, agent.id])}
               workspace={workspace}
               agent={agent}
+              status={status.data ?? nativeStatus}
               preview={request.data}
               drill={drill}
               compare={related.some((a) => a.id === agent.id) && section === initialSection}
@@ -312,14 +315,14 @@ export function PreviewPending({ request }: { request: ReturnType<typeof useEffe
       </div>
     );
   return (
-    <div className="lp-message" role="status">
-      <span className="spin" />
-      {t("library.loading")}
+    <div className="lp-message">
+      <SurfacePending variant="lines" labelKey="library.loading" />
     </div>
   );
 }
 
 function PreviewReader({
+  status,
   preview,
   section,
   select,
@@ -328,6 +331,7 @@ function PreviewReader({
   compare,
   drill,
 }: Selection & {
+  status?: NativeSyncStatus | null | undefined;
   drill: Drill;
   preview: EffectiveLibraryPreview;
   workspace: string;
@@ -428,11 +432,15 @@ function PreviewReader({
       </button>
     );
   };
-  const activeSet = settings.instructionSets.find((s) => s.id === preview.activeInstructionSetId);
-  const setName =
-    preview.activeInstructionSetId === "default"
-      ? t("effort.default")
-      : (activeSet?.name ?? preview.activeInstructionSetId);
+  const setName = instructionSetOrder(
+    { ...settings, activeInstructionSetId: preview.activeInstructionSetId },
+    preview.executor,
+  )
+    .ids.map((id) =>
+      id === "default" ? t("effort.default") : (settings.instructionSets.find((s) => s.id === id)?.name ?? id),
+    )
+    .join(" + ");
+  const single = options.length + files.length === 1;
   const file = current.file;
   const isInstructions = current.id === "instruction";
   const isShared = current.id === "shared";
@@ -440,37 +448,39 @@ function PreviewReader({
   const copy = file?.file.text ?? (isInstructions ? sources.text : null);
   return (
     <>
-      <div className="lp-layout">
-        <div
-          className="lp-nav"
-          role="toolbar"
-          aria-label={t("library.instr.previewEffective")}
-          ref={strip}
-          onKeyDown={(event) => {
-            const nodes = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")];
-            const here = nodes.indexOf(document.activeElement as HTMLButtonElement);
-            if (here < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
-            const forward = event.key === "ArrowDown" || event.key === "ArrowRight";
-            const back = event.key === "ArrowUp" || event.key === "ArrowLeft";
-            const idx =
-              event.key === "Home"
-                ? 0
-                : event.key === "End"
-                  ? nodes.length - 1
-                  : forward || back
-                    ? (here + (forward ? 1 : -1) + nodes.length) % nodes.length
-                    : -1;
-            if (idx < 0) return;
-            event.preventDefault();
-            nodes[idx]?.focus();
-            nodes[idx]?.click();
-          }}
-        >
-          {options.length ? <div className="lp-nav-title">{t("library.preview.assigned")}</div> : null}
-          {options.map(renderNav)}
-          {files.length ? <div className="lp-nav-title">{t("library.preview.files")}</div> : null}
-          {files.map(renderNav)}
-        </div>
+      <div className={single ? "lp-layout is-single" : "lp-layout"}>
+        {!single ? (
+          <div
+            className="lp-nav"
+            role="toolbar"
+            aria-label={t("library.instr.previewEffective")}
+            ref={strip}
+            onKeyDown={(event) => {
+              const nodes = [...event.currentTarget.querySelectorAll<HTMLButtonElement>("button")];
+              const here = nodes.indexOf(document.activeElement as HTMLButtonElement);
+              if (here < 0 || event.altKey || event.ctrlKey || event.metaKey) return;
+              const forward = event.key === "ArrowDown" || event.key === "ArrowRight";
+              const back = event.key === "ArrowUp" || event.key === "ArrowLeft";
+              const idx =
+                event.key === "Home"
+                  ? 0
+                  : event.key === "End"
+                    ? nodes.length - 1
+                    : forward || back
+                      ? (here + (forward ? 1 : -1) + nodes.length) % nodes.length
+                      : -1;
+              if (idx < 0) return;
+              event.preventDefault();
+              nodes[idx]?.focus();
+              nodes[idx]?.click();
+            }}
+          >
+            {options.length ? <div className="lp-nav-title">{t("library.preview.assigned")}</div> : null}
+            {options.map(renderNav)}
+            {files.length ? <div className="lp-nav-title">{t("library.preview.files")}</div> : null}
+            {files.map(renderNav)}
+          </div>
+        ) : null}
         <div className="lp-pane" key={current.id}>
           <div className="lp-heading">
             <div>
@@ -542,6 +552,7 @@ function PreviewReader({
               </ol>
             ) : (
               <Resources
+                status={status}
                 drill={drill}
                 preview={preview}
                 id={current.id}
@@ -676,6 +687,7 @@ export function NativeFileReader({
 }
 
 function Resources({
+  status,
   preview,
   id,
   workspace,
@@ -689,6 +701,7 @@ function Resources({
   workspace: string;
   agent: LibraryAgent;
   shared: string[];
+  status?: NativeSyncStatus | null | undefined;
 }) {
   const t = useT();
   const entries = useLibraryEntries(workspace);
@@ -724,6 +737,23 @@ function Resources({
               : source === "global" || source === "workspace"
                 ? sourceLabel(t, source)
                 : "";
+        const dest = source === "workspace" ? rawLibraryId(workspace) : null;
+        const receipt =
+          entry &&
+          status?.executors
+            .find((a) => a.executor === agent.id)
+            ?.appliedItems?.find(
+              (item) => item.workspaceId === dest && item.entryId === rawLibraryId(entry.id) && item.kind === kind,
+            );
+        const conflict =
+          entry &&
+          status?.problems.some(
+            (p) =>
+              p.entryId === rawLibraryId(entry.id) &&
+              (p.workspaceId ?? null) === dest &&
+              (p.executor === agent.id || p.affectedExecutors?.includes(agent.id)),
+          );
+        const verified = row.revision && receipt?.verifiedRevision === row.revision;
         const summary =
           row.revision && entry?.revision !== row.revision
             ? t("library.revisions.rev", { rev: row.revision })
@@ -738,7 +768,17 @@ function Resources({
               data-read-entry={entry?.id}
               disabled={!entry}
               onClick={(event) => {
-                if (entry) drill(entry.id, row, event.currentTarget);
+                if (entry)
+                  drill(
+                    entry.id,
+                    {
+                      ...row,
+                      ...(id === "skill" || id === "mcp"
+                        ? { verification: conflict ? "conflict" : verified ? "verified" : "pending" }
+                        : {}),
+                    },
+                    event.currentTarget,
+                  );
               }}
             >
               <LibraryItemIcon kind={kind} name={row.name} size={34} />
@@ -746,6 +786,16 @@ function Resources({
                 <strong>{row.name}</strong>
                 {summary ? <p>{summary}</p> : null}
                 {row.detail ? <small>{row.detail}</small> : null}
+                {entry && (id === "skill" || id === "mcp") ? (
+                  <small className="lp-verification" data-conflict={conflict || undefined}>
+                    <Icon name={!conflict && verified ? "check" : "info"} cls="xs" />
+                    {conflict
+                      ? t("library.organize.conflict")
+                      : verified
+                        ? t("library.organize.verified", { rev: row.revision })
+                        : t("library.organize.pending")}
+                  </small>
+                ) : null}
                 {row.tools?.length ? (
                   <small>
                     {t("context.mcpDrawer.disabledTools", { n: row.tools.length })} · {row.tools.join(", ")}

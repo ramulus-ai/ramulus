@@ -1,11 +1,36 @@
 import { parseArgs } from "node:util";
-import { HostRequestError } from "@ramulus/client/errors";
-import type { HostClient } from "@ramulus/client/host-client";
-import { type AuthSessionView, ExecutorId, HostCredentialKind } from "@ramulus/core";
+import { CommandOutcomeUnknownError, HostRequestError } from "@ramulus/client/errors";
+import {
+  type AccountActionResult,
+  type HostClient,
+  type LoginActionOptions,
+  newAccountCommandId,
+} from "@ramulus/client/host-client";
+import {
+  type AccountSummary,
+  type AuthSessionView,
+  displayedLogin,
+  ExecutorId,
+  HostCredentialKind,
+  type LoginReview,
+  supportsTargetedLogin,
+  uniqueActiveAccount,
+} from "@ramulus/core";
+import { CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_ERROR, EXIT_UNKNOWN, EXIT_USAGE } from "./framework/envelope.ts";
 import { cliList, cliText } from "./i18n.ts";
+import {
+  loginAccessDenied,
+  loginAccessRequired,
+  loginCommandId,
+  loginRecheck,
+  loginRecovery,
+  unsupportedLoginReceipt,
+} from "./login-receipt.ts";
 import { terminalText } from "./terminal-text.ts";
 
 export interface CliIo {
+  host?: string | undefined;
+  env?: NodeJS.ProcessEnv;
   log: (line: string) => void;
   error: (line: string) => void;
   readStdin: () => Promise<string>;
@@ -52,6 +77,7 @@ export async function runAgentsAccountsCommand(args: string[], client: HostClien
       name: e.name,
       readinessStatus: e.readiness.status,
       authState: e.auth?.state ?? "unknown",
+      activeAccountId: uniqueActiveAccount(e.auth)?.id ?? null,
       accounts: e.auth?.accounts ?? [],
     }));
     io.log(JSON.stringify(payload, null, 2));
@@ -59,10 +85,12 @@ export async function runAgentsAccountsCommand(args: string[], client: HostClien
   }
   for (const e of list) {
     const accounts = e.auth?.accounts ?? [];
-    const active = accounts.find((a) => a.isActive) ?? accounts[0];
+    const active = uniqueActiveAccount(e.auth);
     const acctDesc = active
       ? `${active.displayName ?? active.email ?? active.provider}${active.plan ? ` (${active.plan})` : ""}`
-      : cliText("Not signed in", "未登录");
+      : accounts.length
+        ? cliText("Active account unconfirmed", "活动账号尚未确认")
+        : cliText("Not signed in", "未登录");
     const windows = active?.rateLimits?.windows ?? [];
     const rlText = windows.length
       ? ` · ${cliText("Quota", "配额")} ${windows.map((w) => `${w.label} ${Math.round(w.usedPercent)}%`).join(" / ")}`
@@ -72,12 +100,12 @@ export async function runAgentsAccountsCommand(args: string[], client: HostClien
         `${e.id.padEnd(16)} · ${e.name.padEnd(16)} · ${e.auth?.state ?? e.readiness.status} · ${acctDesc}${rlText}`,
       ),
     );
-    if (accounts.length > 1) {
+    if (accounts.length > 1 || !active) {
       for (const extra of accounts) {
         if (extra === active) continue;
         io.log(
           terminalText(
-            `  ${cliText("Alternate account: ", "备选账号：")}${extra.displayName ?? extra.email ?? extra.provider}${extra.plan ? ` (${extra.plan})` : ""}`,
+            `  ${active ? cliText("Alternate account: ", "备选账号：") : cliText("Account · ", "账号 · ")}${extra.displayName ?? extra.email ?? extra.provider}${extra.plan ? ` (${extra.plan})` : ""}`,
           ),
         );
       }
@@ -91,6 +119,7 @@ export async function runAgentsLoginCommand(args: string[], client: HostClient, 
     allowPositionals: true,
     options: {
       method: { type: "string" },
+      resume: { type: "string" },
       profile: { type: "string" },
       provider: { type: "string" },
       email: { type: "string" },
@@ -105,8 +134,8 @@ export async function runAgentsLoginCommand(args: string[], client: HostClient, 
   if (!rawExecutor || positionals.length > 1) {
     throw new Error(
       cliText(
-        "Usage: ramulus agents login <executor> [--method <id>] [--profile <id>] [--provider <p>] [--email <e>] [--host <h>] [--region <r>] [--base-url <url>] [--secret-stdin]",
-        "用法：ramulus agents login <executor> [--method <id>] [--profile <id>] [--provider <p>] [--email <e>] [--host <h>] [--region <r>] [--base-url <url>] [--secret-stdin]",
+        "Usage: ramulus agents login <executor> [--resume <sessionId> | --method <id>] [--profile <id>] [--provider <p>] [--email <e>] [--host <h>] [--region <r>] [--base-url <url>] [--secret-stdin]",
+        "用法：ramulus agents login <executor> [--resume <sessionId> | --method <id>] [--profile <id>] [--provider <p>] [--email <e>] [--host <h>] [--region <r>] [--base-url <url>] [--secret-stdin]",
       ),
     );
   }
@@ -116,12 +145,20 @@ export async function runAgentsLoginCommand(args: string[], client: HostClient, 
   if (!client.agentAuth) {
     throw new Error(
       cliText(
-        "Account sign-in requires the local Host or a device grant with manage_auth",
-        "账号登录需要本机 Host 或具备 manage_auth 权限的设备授权",
+        "Account sign-in requires the local Host or a device grant with admin access",
+        "账号登录需要本机 Host 或具备 admin 权限的设备授权",
       ),
     );
   }
 
+  if (values.resume !== undefined) {
+    if (!values.resume || Object.keys(values).some((key) => key !== "resume"))
+      throw new Error(cliText("Resume with only an executor and a session ID.", "继续登录时只能提供执行器与会话 ID。"));
+    const previous = await client.agentAuth.get(values.resume, AbortSignal.timeout(15000));
+    if (previous.executor !== executor || previous.id !== values.resume)
+      throw new Error(cliText("This sign-in belongs to another executor.", "该登录请求属于其他执行器。"));
+    return followLogin(executor, previous, client.agentAuth, io);
+  }
   const snap = await client.snapshot(AbortSignal.timeout(20_000));
   const execInfo = snap.executors.find((e) => e.id === executor);
   const methods = execInfo?.auth?.methods ?? [];
@@ -173,7 +210,18 @@ export async function runAgentsLoginCommand(args: string[], client: HostClient, 
     clientContext: { platform: "desktop", remoteHost: remote },
   });
 
+  await followLogin(executor, session, client.agentAuth, io);
+}
+
+async function followLogin(
+  executor: string,
+  session: AuthSessionView,
+  auth: NonNullable<HostClient["agentAuth"]>,
+  io: CliIo,
+) {
+  const terminal = (s: AuthSessionView) => ["succeeded", "failed", "cancelled", "expired"].includes(s.state);
   const printState = (s: AuthSessionView, printed: Set<string>) => {
+    if (terminal(s)) return;
     if (s.browserUrl && !printed.has(`url:${s.browserUrl}`)) {
       printed.add(`url:${s.browserUrl}`);
       io.log(
@@ -208,31 +256,57 @@ export async function runAgentsLoginCommand(args: string[], client: HostClient, 
 
   const printed = new Set<string>();
   printState(session, printed);
-  if (["succeeded", "failed", "cancelled", "expired"].includes(session.state)) {
+  if (terminal(session)) {
     finishLoginReport(executor, session, io);
     return;
   }
 
+  io.log(
+    terminalText(
+      cliText(
+        `Sign-in session ${session.id}. Check with executors login-status or cancel with executors login-cancel.`,
+        `登录会话 ${session.id}。使用 executors login-status 查询，或用 executors login-cancel 取消。`,
+      ),
+    ),
+  );
   const controller = new AbortController();
   const onSigint = () => {
-    void client.agentAuth?.cancel(session.id).catch(() => {});
+    void auth.cancel(session.id).catch(() => {});
     controller.abort();
   };
   process.once("SIGINT", onSigint);
   let finalSession = session;
   try {
-    for await (const ev of client.agentAuth.events(session.id, controller.signal)) {
+    for await (const ev of auth.events(session.id, controller.signal)) {
       if (ev.type === "auth.state") {
         finalSession = ev.session;
         printState(ev.session, printed);
-        if (["succeeded", "failed", "cancelled", "expired"].includes(ev.session.state)) break;
+        if (terminal(ev.session)) break;
       } else if (ev.type === "auth.pty.data" && ev.data) {
         const line = terminalText(ev.data).trim();
         if (line) io.log(line);
       }
     }
+  } catch {
+    // An interrupted observer does not determine the outcome of the native login.
   } finally {
     process.off("SIGINT", onSigint);
+  }
+  if (!terminal(finalSession)) {
+    const latest = await auth.get(session.id, AbortSignal.timeout(10000)).catch(() => null);
+    if (!latest || !terminal(latest)) {
+      io.error(
+        terminalText(
+          cliText(
+            `Sign-in outcome unconfirmed. Check executors login-status ${session.id} or continue with executors login ${executor} --resume ${session.id}.`,
+            `登录结果尚未确认。请用 executors login-status ${session.id} 核对，或用 executors login ${executor} --resume ${session.id} 继续。`,
+          ),
+        ),
+      );
+      io.setExitCode(1);
+      return;
+    }
+    finalSession = latest;
   }
   finishLoginReport(executor, finalSession, io);
 }
@@ -290,104 +364,330 @@ function finishLoginReport(executor: string, session: AuthSessionView, io: CliIo
   io.setExitCode(1);
 }
 
-export async function runAgentsLogoutCommand(args: string[], client: HostClient, io: CliIo): Promise<void> {
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      provider: { type: "string" },
-      "account-id": { type: "string" },
-      profile: { type: "string" },
-      json: { type: "boolean" },
-    },
-  });
-  const [rawExecutor, positionalProvider] = positionals;
-  if (!rawExecutor || positionals.length > 2) {
-    throw new Error(
-      cliText(
-        "Usage: ramulus agents logout <executor> [provider] [--provider <p>] [--account-id <id>] [--profile <id>]",
-        "用法：ramulus agents logout <executor> [provider] [--provider <p>] [--account-id <id>] [--profile <id>]",
-      ),
-    );
-  }
-  const execParsed = ExecutorId.safeParse(rawExecutor);
-  if (!execParsed.success) throw new Error(cliText(`Unknown executor: ${rawExecutor}`, `未知的执行器：${rawExecutor}`));
-  if (!client.agentAuth) {
-    throw new Error(
-      cliText(
-        "Account management requires the local Host or a device grant with manage_auth",
-        "账号管理需要本机 Host 或具备 manage_auth 权限的设备授权",
-      ),
-    );
-  }
+type LoginAction = "logout" | "switch";
+type LoginTarget = Pick<AccountSummary, "provider" | "id" | "organizationId" | "workspaceAccountId">;
+type ReviewedLogin = {
+  target: LoginTarget;
+  profileId: string | null;
+  localOnly: boolean;
+  review: LoginReview;
+};
 
-  const provider = values.provider ?? positionalProvider ?? null;
-  const accountId = values["account-id"] ?? null;
-  const profileId = values.profile ?? null;
-  const res = await client.agentAuth.logout(execParsed.data, provider, accountId, profileId);
-  if (values.json) {
-    io.log(JSON.stringify(res, null, 2));
-    return;
-  }
-  io.log(
-    terminalText(
+function changedLogin(io: CliIo, executor: string, profileId?: string | null): never {
+  const check = loginRecheck(executor, profileId, io.host);
+  throw new CliError({
+    exitCode: EXIT_CONFLICT,
+    code: "account_changed",
+    nextAction: check,
+    message: terminalText(
       cliText(
-        `Signed out of ${execParsed.data}${profileId ? ` (profile ${profileId})` : ""}`,
-        `已断开 ${execParsed.data}${profileId ? `（档案 ${profileId}）` : ""}`,
+        `Cannot confirm this login. Run ${check} and review the account and provider again.`,
+        `无法确认此登录。请运行 ${check} 并重新核对账号和服务商。`,
+        io.env,
       ),
     ),
-  );
+  });
 }
 
-export async function runAgentsSwitchAccountCommand(args: string[], client: HostClient, io: CliIo): Promise<void> {
-  const { values, positionals } = parseArgs({
+async function reviewLogin(
+  client: HostClient,
+  io: CliIo,
+  action: LoginAction,
+  executor: string,
+  selection: {
+    profileId: string | undefined;
+    accountId: string | undefined;
+    provider: string | undefined;
+    organizationId: string | undefined;
+    workspaceAccountId: string | undefined;
+  },
+): Promise<ReviewedLogin> {
+  const snapshot = await client.snapshot(AbortSignal.timeout(20_000));
+  const exec = snapshot.executors.find((item) => item.id === executor);
+  if (!exec || !supportsTargetedLogin(exec)) {
+    throw new CliError({
+      exitCode: EXIT_CONFLICT,
+      code: "unsupported",
+      message: cliText(
+        "Update the selected Host before changing this login.",
+        "请升级所选 Host 后再更改登录。",
+        io.env,
+      ),
+    });
+  }
+  const bindings = snapshot.executorBindings?.filter(
+    (b) => b.executor === executor && b.scope.kind === "executor_default",
+  );
+  if (!bindings || bindings.length > 1) changedLogin(io, executor, selection.profileId);
+  const binding = bindings[0];
+  const bound = binding?.target;
+  const profiles = (snapshot.agentProfiles ?? []).filter((p) => p.executor === executor);
+  const credentials = snapshot.vaultCredentials ?? [];
+  const profileId = selection.profileId ?? (bound?.kind === "isolated_profile" ? bound.profileId : null);
+  const profile = profiles.find((p) => p.id === profileId);
+  if (profileId && !profile) changedLogin(io, executor, profileId);
+
+  // A gateway can be connected while the executor itself still needs a native sign-in.
+  if (action === "logout" && selection.provider === "magpie") {
+    if (profile || !binding || bound?.kind !== "host_credential") changedLogin(io, executor, profileId);
+    const credential = credentials.find((c) => c.id === bound.credentialId);
+    if (
+      credential?.provider !== "magpie" ||
+      exec.auth?.accounts.some((item) => item.provider === "magpie" && item.isActive && item.id !== credential.id) ||
+      credential.kind !== "custom_gateway" ||
+      !credential.configRevision ||
+      (selection.accountId && selection.accountId !== credential.id) ||
+      selection.organizationId ||
+      selection.workspaceAccountId
+    )
+      changedLogin(io, executor);
+    return {
+      profileId: null,
+      localOnly: true,
+      target: { provider: "magpie", id: credential.id },
+      review: {
+        activeAccountId: credential.id,
+        activeProvider: "magpie",
+        expectedCredentialRevision: credential.configRevision,
+        expectedBindingRevision: binding.updatedAt,
+        expectedProfileRevision: null,
+        organizationId: null,
+        workspaceAccountId: null,
+      },
+    };
+  }
+
+  // The executor's connection list describes only its default location.
+  const separate = profile && (bound?.kind !== "isolated_profile" || bound.profileId !== profile.id);
+  const auth = separate ? undefined : exec.auth;
+  const active = separate ? profile.lastAccountSummary : uniqueActiveAccount(auth);
+  const login = active && displayedLogin(active, binding, profiles, credentials, profile);
+  if (!login || !active || (auth && !(action === "switch" ? auth.canSwitchAccount : auth.canLogout)))
+    changedLogin(io, executor, profileId);
+
+  let target: LoginTarget;
+  if (separate && action === "switch") {
+    // For a non-default profile the Host must resolve the exact supplied tuple in that store.
+    if (!selection.accountId || !selection.provider) changedLogin(io, executor, profileId);
+    target = {
+      id: selection.accountId,
+      provider: selection.provider,
+      ...(selection.organizationId ? { organizationId: selection.organizationId } : {}),
+      ...(selection.workspaceAccountId ? { workspaceAccountId: selection.workspaceAccountId } : {}),
+    };
+  } else {
+    const candidates = (auth?.accounts ?? [active]).filter(
+      (item) =>
+        item.id === (selection.accountId ?? active.id) && (!selection.provider || selection.provider === item.provider),
+    );
+    const match = candidates.length === 1 ? candidates[0] : null;
+    if (
+      !match?.stableIdentity ||
+      (selection.organizationId && selection.organizationId !== match.organizationId) ||
+      (selection.workspaceAccountId && selection.workspaceAccountId !== match.workspaceAccountId) ||
+      (action === "logout" &&
+        !match.isActive &&
+        !(
+          executor === "opencode" &&
+          auth?.topology === "multi-provider" &&
+          selection.provider &&
+          selection.accountId
+        )) ||
+      (action === "switch" &&
+        (match.status === "expired" ||
+          match.status === "invalid" ||
+          (match.expiresAt != null && match.expiresAt <= Date.now()))) ||
+      (!login.localOnly && match.source !== "native_store" && !(profile && match.source === "isolated_profile"))
+    )
+      changedLogin(io, executor, profileId);
+    target = match;
+  }
+  if (login.localOnly && (action !== "logout" || !login.review.expectedCredentialRevision || target.id !== active.id))
+    changedLogin(io, executor);
+  if (action === "logout" && target.provider === "magpie" && !login.localOnly) changedLogin(io, executor, profileId);
+  return { profileId, target, review: login.review, localOnly: login.localOnly };
+}
+
+function accountLabel(account: LoginTarget) {
+  return [account.provider, account.id, account.organizationId, account.workspaceAccountId].filter(Boolean).join(" · ");
+}
+
+async function runLoginAction(action: LoginAction, args: string[], client: HostClient, io: CliIo) {
+  const env = io.env ?? process.env;
+  const { values, positionals, tokens } = parseArgs({
     args,
     allowPositionals: true,
+    tokens: true,
     options: {
+      "command-id": { type: "string" },
       provider: { type: "string" },
+      "account-id": { type: "string" },
       "workspace-account": { type: "string" },
+      organization: { type: "string" },
       profile: { type: "string" },
       json: { type: "boolean" },
     },
   });
-  const [rawExecutor, accountId] = positionals;
-  if (!rawExecutor || !accountId?.trim() || positionals.length > 2) {
-    throw new Error(
-      cliText(
-        "Usage: ramulus agents switch-account <executor> <accountId> [--provider <p>] [--workspace-account <id>] [--profile <id>]",
-        "用法：ramulus agents switch-account <executor> <accountId> [--provider <p>] [--workspace-account <id>] [--profile <id>]",
-      ),
-    );
+  const [executor, second] = positionals;
+  const options = tokens.filter((token) => token.kind === "option");
+  if (
+    !executor?.trim() ||
+    positionals.length > 2 ||
+    (second !== undefined && !second.trim()) ||
+    (action === "switch" ? !second || values["account-id"] !== undefined : second && values.provider !== undefined) ||
+    new Set(options.map((token) => token.name)).size !== options.length ||
+    options.some((token) => token.value !== undefined && !token.value.trim())
+  ) {
+    const usage =
+      action === "switch"
+        ? "executors switch-account <executor> <accountId> [--provider <p>]"
+        : "executors logout <executor> [provider | --provider <p>] [--account-id <id>]";
+    throw new CliError({
+      exitCode: EXIT_USAGE,
+      code: "invalid_argument",
+      message: `${cliText("Usage", "用法", env)} · ramulus ${usage} [--profile <id>] [--organization <id>] [--workspace-account <id>] [--command-id account-c-<uuid>]`,
+    });
   }
-  const execParsed = ExecutorId.safeParse(rawExecutor);
-  if (!execParsed.success) throw new Error(cliText(`Unknown executor: ${rawExecutor}`, `未知的执行器：${rawExecutor}`));
-  if (!client.agentAuth) {
-    throw new Error(
-      cliText(
-        "Account management requires the local Host or a device grant with manage_auth",
-        "账号管理需要本机 Host 或具备 manage_auth 权限的设备授权",
-      ),
+  const commandId = loginCommandId(values["command-id"], env) ?? newAccountCommandId();
+  if (!client.agentAuth) loginAccessRequired(env);
+  if (!client.agentAuth.confirmLogin) unsupportedLoginReceipt(env);
+  const { target, profileId, review, localOnly } = await reviewLogin(client, io, action, executor, {
+    profileId: values.profile,
+    accountId: action === "switch" ? second : values["account-id"],
+    provider: action === "logout" ? (values.provider ?? second) : values.provider,
+    organizationId: values.organization,
+    workspaceAccountId: values["workspace-account"],
+  });
+  if (!profileId && !localOnly) {
+    const warning = cliText(
+      `Changing the shared ${executor} login also affects external CLI sessions using it.`,
+      `更改 ${executor} 的共享登录也会影响使用此登录的外部 CLI 会话。`,
+      env,
     );
+    if (values.json) io.error(terminalText(warning));
+    else io.log(terminalText(warning));
   }
 
-  const res = await client.agentAuth.switchAccount(execParsed.data, {
-    accountId: accountId.trim(),
-    ...(values.provider ? { provider: values.provider } : {}),
-    ...(values["workspace-account"] ? { workspaceAccountId: values["workspace-account"] } : {}),
-    ...(values.profile ? { profileId: values.profile } : {}),
-  });
-  if (values.json) {
-    io.log(JSON.stringify(res, null, 2));
-    return;
+  let res: AccountActionResult;
+  let recovery: ReturnType<typeof loginRecovery> | undefined;
+  const write: LoginActionOptions = {
+    commandId,
+    register: async (reference) => {
+      recovery = loginRecovery(reference, commandId, executor, io.host, env);
+    },
+  };
+  try {
+    res =
+      action === "switch"
+        ? await client.agentAuth.switchAccount(
+            executor,
+            {
+              profileId,
+              provider: target.provider,
+              accountId: target.id,
+              organizationId: target.organizationId ?? null,
+              workspaceAccountId: target.workspaceAccountId ?? null,
+              expectedActiveAccountId: review.activeAccountId,
+              expectedActiveProvider: review.activeProvider,
+              expectedActiveOrganizationId: review.organizationId,
+              expectedActiveWorkspaceAccountId: review.workspaceAccountId,
+              review,
+            },
+            write,
+          )
+        : await client.agentAuth.logout(
+            executor,
+            target.provider,
+            target.id,
+            profileId,
+            {
+              ...review,
+              targetOrganizationId: target.organizationId ?? null,
+              targetWorkspaceAccountId: target.workspaceAccountId ?? null,
+            },
+            write,
+          );
+  } catch (error) {
+    if (error instanceof HostRequestError && error.code === "account_changed") changedLogin(io, executor, profileId);
+    if (error instanceof HostRequestError && error.code === "unsupported") unsupportedLoginReceipt(env);
+    if (loginAccessDenied(error)) {
+      if (!recovery) loginAccessRequired(env);
+      throw new CliError({
+        exitCode: EXIT_AUTH,
+        code: "forbidden",
+        commandId,
+        message: cliText("Check with the original Host authorization.", "请使用原 Host 授权核对。", env),
+        hint: recovery.nextAction,
+        nextAction: recovery.nextAction,
+        detail: { readback: "unknown", loginReference: recovery.loginReference },
+      });
+    }
+    // Transport loss after registration leaves the original command pending, even without an HTTP response.
+    if (error instanceof CliError) throw error;
+    if (error instanceof HostRequestError && error.code !== "outcome_unknown") throw error;
+    if (!recovery && !(error instanceof CommandOutcomeUnknownError || error instanceof HostRequestError)) throw error;
+    res = { ok: false, readback: "unknown" };
   }
-  io.log(
-    terminalText(
-      cliText(
-        `✓ Switched ${execParsed.data} to account ${accountId.trim()}`,
-        `✓ 已将 ${execParsed.data} 切换至账号 ${accountId.trim()}`,
+
+  const ok = Boolean(recovery) && res.ok && res.readback === "observed" && Boolean(res.localOnly) === localOnly;
+  const readback = ok ? "observed" : res.readback === "mismatch" ? "mismatch" : "unknown";
+  const check = readback === "unknown" ? recovery?.nextAction : loginRecheck(executor, profileId, io.host);
+  const visible: AccountActionResult =
+    readback === "unknown" ? { ok: false, ...(res.localOnly ? { localOnly: true } : {}) } : res;
+  const result = {
+    ...visible,
+    ok,
+    readback,
+    commandId,
+    ...(readback === "unknown" && recovery ? { loginReference: recovery.loginReference } : {}),
+    ...(!ok && check ? { nextAction: check } : {}),
+  };
+  const label = accountLabel(target);
+  const location = profileId ? `${executor} · ${profileId}` : executor;
+  if (values.json) io.log(JSON.stringify(result, null, 2));
+  else if (ok) {
+    io.log(
+      terminalText(
+        localOnly
+          ? cliText(
+              `Disconnected Magpie for ${executor} on this Host only. The native login and Vault credential are unchanged.`,
+              `仅在此 Host 上断开了 ${executor} 的 Magpie 连接。原生登录和凭据库记录保持不变。`,
+              env,
+            )
+          : action === "switch"
+            ? cliText(`Switched ${location} to ${label}.`, `已将 ${location} 切换至 ${label}。`, env)
+            : cliText(`Signed out of ${label} (${location}).`, `已退出 ${label}（${location}）。`, env),
       ),
-    ),
-  );
+    );
+  } else {
+    const message = localOnly
+      ? cliText(
+          "The Magpie disconnection on this Host is unconfirmed.",
+          "尚未确认此 Host 上的 Magpie 连接是否已断开。",
+          env,
+        )
+      : readback === "mismatch"
+        ? cliText("The native login differs from the requested change.", "原生登录与请求结果不符。", env)
+        : cliText("The change is unconfirmed.", "更改结果尚未确认。", env);
+    const actual =
+      readback === "mismatch" && res.actual
+        ? cliText(` Current account · ${accountLabel(res.actual)}.`, ` 当前账号 · ${accountLabel(res.actual)}。`, env)
+        : "";
+    const guidance = check
+      ? cliText(" Check the result before continuing.", " 请先核对结果。", env)
+      : cliText(" No original reference is available. Do not resubmit.", " 缺少原操作引用，请勿重新提交。", env);
+    io.error(terminalText(message + actual + guidance) + (check ? `\n${check}` : ""));
+  }
+  if (!ok) io.setExitCode(readback === "mismatch" ? EXIT_ERROR : EXIT_UNKNOWN);
+  return result;
+}
+
+export function runAgentsLogoutCommand(args: string[], client: HostClient, io: CliIo) {
+  return runLoginAction("logout", args, client, io);
+}
+
+export function runAgentsSwitchAccountCommand(args: string[], client: HostClient, io: CliIo) {
+  return runLoginAction("switch", args, client, io);
 }
 
 function parseProfileEnvPairs(pairs: readonly string[] | undefined): Record<string, string> | undefined {
@@ -413,8 +713,8 @@ export async function runAgentsProfilesCommand(args: string[], client: HostClien
   if (!client.profiles) {
     throw new Error(
       cliText(
-        "Isolated profile management requires the local Host or a device grant with manage_auth",
-        "隔离档案管理需要本机 Host 或具备 manage_auth 权限的设备授权",
+        "Isolated profile management requires the local Host or a device grant with admin access",
+        "隔离档案管理需要本机 Host 或具备 admin 权限的设备授权",
       ),
     );
   }
@@ -583,22 +883,23 @@ export async function runAgentsProfilesCommand(args: string[], client: HostClien
   }
 }
 
-export async function runVaultCommand(args: string[], client: HostClient, io: CliIo): Promise<void> {
+export async function runVaultCommand(args: string[], client: HostClient, io: CliIo): Promise<unknown> {
   const vault = client.vault;
   if (!vault) {
     throw new Error(
       cliText(
-        "Credential Vault requires the local Host or a device grant with manage_auth",
-        "凭据保险库需要本机 Host 或具备 manage_auth 权限的设备授权",
+        "Credential Vault requires the local Host or a device grant with admin access",
+        "凭据保险库需要本机 Host 或具备 admin 权限的设备授权",
       ),
     );
   }
   const [action, ...rest] = args;
   if (!action || action === "list") {
+    if (rest.length) throw new Error(cliText("Expected vault list", "请使用 vault list"));
     const list = await vault.list();
     if (!list.length) {
       io.log(cliText("No credentials stored in Vault", "凭据保险库中暂无凭据"));
-      return;
+      return list;
     }
     for (const c of list) {
       io.log(
@@ -606,11 +907,24 @@ export async function runVaultCommand(args: string[], client: HostClient, io: Cl
           `${c.id} · ${c.label} · ${c.provider} (${c.kind}) · ${c.hint} · ${c.verifyStatus}${c.baseUrl ? ` · ${c.baseUrl}` : ""}`,
         ),
       );
+      if (c.usedBy.length) io.log(terminalText(cliList(c.usedBy.map((ref) => ref.label))));
+      if (c.referenceVersion) io.log(terminalText(`  --review-version ${c.referenceVersion}`));
     }
-    return;
+    return list;
   }
-  if (action === "status") {
-    const st = await vault.status();
+  if (action === "status" || action === "recheck" || action === "restore") {
+    if (rest.length) throw new Error(cliText("Unexpected vault arguments", "凭据库参数有误"));
+    const st = action === "status" ? await vault.status() : await vault.recover?.(action);
+    if (!st) throw new Error(cliText("Update the Host to recover the vault.", "请升级主机后再恢复凭据库。"));
+    if (st.state) io.log(cliText(`Vault state · ${st.state}`, `凭据库状态 · ${st.state}`));
+    if (st.canRestore)
+      io.log(
+        cliText(
+          "Use vault restore for the verified backup of this version.",
+          "可用 vault restore 恢复与当前版本一致的备份。",
+        ),
+      );
+    if (action !== "status" && st.state !== "ready" && st.state !== "empty") io.setExitCode(1);
     io.log(
       cliText(
         `Vault security: ${st.securityLevel} · Stored credentials: ${st.credentialCount}`,
@@ -620,7 +934,7 @@ export async function runVaultCommand(args: string[], client: HostClient, io: Cl
     for (const svc of st.localServices) {
       io.log(terminalText(`  ${cliText("Local service: ", "本机服务：")}${svc.name} · ${svc.baseUrl} · ${svc.detail}`));
     }
-    return;
+    return st;
   }
   if (action === "add") {
     if (
@@ -675,9 +989,9 @@ export async function runVaultCommand(args: string[], client: HostClient, io: Cl
         `${cliText("✓ Saved credential ", "✓ 已保存凭据 ")}${created.id} · ${created.label} · ${created.provider} · ${created.hint}`,
       ),
     );
-    return;
+    return created;
   }
-  if (action === "verify" && rest[0]) {
+  if (action === "verify" && rest.length === 1 && rest[0]) {
     const res = await vault.verify(rest[0]);
     const modelSuffix = res.models.length
       ? cliText(
@@ -687,30 +1001,46 @@ export async function runVaultCommand(args: string[], client: HostClient, io: Cl
       : "";
     io.log(terminalText(`${res.ok ? "✓" : "✗"} ${res.message}${modelSuffix}`));
     if (!res.ok) io.setExitCode(1);
-    return;
+    return { ok: res.ok, modelCount: res.models.length };
   }
   if (action === "remove" && rest[0]) {
     const { values, positionals } = parseArgs({
       args: rest,
       allowPositionals: true,
-      options: { force: { type: "boolean" } },
+      options: { force: { type: "boolean" }, "review-version": { type: "string" } },
     });
     const id = positionals[0];
-    if (!id)
+    if (!id || positionals.length !== 1)
       throw new Error(
-        cliText("Usage: ramulus vault remove <id> [--force]", "用法：ramulus vault remove <id> [--force]"),
+        cliText(
+          "Usage: ramulus vault remove <id> [--force --review-version <version>]",
+          "用法：ramulus vault remove <id> [--force --review-version <version>]",
+        ),
       );
     try {
-      await vault.remove(id, values.force ? { force: true } : undefined);
+      const referenceVersion = values["review-version"];
+      if (values.force && !referenceVersion)
+        throw new Error(
+          cliText(
+            "Review vault list and supply --review-version before unbinding.",
+            "请先查看 vault list，并提供 --review-version 再解绑。",
+          ),
+        );
+      if (referenceVersion && !/^[a-f0-9]{64}$/.test(referenceVersion))
+        throw new Error(cliText("Invalid review version.", "复核版本无效。"));
+      if (values.force && !(await vault.status()).state)
+        throw new Error(cliText("Update the Host before unbinding.", "请升级主机后再解绑。"));
+      await vault.remove(id, referenceVersion ? { force: !!values.force, referenceVersion } : undefined);
       io.log(terminalText(`${cliText("Deleted credential ", "已删除凭据 ")}${id}`));
+      return { id, deleted: true };
     } catch (err) {
       if (err instanceof HostRequestError && err.code === "credential_in_use") {
         const refs = cliList(err.usedBy?.map((r) => r.label) ?? []) || cliText("existing bindings", "已有绑定");
         io.error(
           terminalText(
             cliText(
-              `Credential ${id} is still in use (${refs}). Unbind references first or pass --force to unbind and delete.`,
-              `凭据 ${id} 仍被使用（${refs}）。请先解除引用，或追加 --force 强制解绑并删除。`,
+              `Credential ${id} is still in use (${refs}). Unbind references first or review vault list before using --force --review-version.`,
+              `凭据 ${id} 仍被使用（${refs}）。请先解除引用，或核对 vault list 后用 --force --review-version 解绑并删除。`,
             ),
           ),
         );
@@ -719,12 +1049,11 @@ export async function runVaultCommand(args: string[], client: HostClient, io: Cl
       }
       throw err;
     }
-    return;
   }
   io.error(
     cliText(
-      "Usage: ramulus vault status | list | add ... --secret-stdin | verify <id> | remove <id> [--force]",
-      "用法：ramulus vault status | list | add ... --secret-stdin | verify <id> | remove <id> [--force]",
+      "Usage: ramulus vault status | recheck | restore | list | add ... --secret-stdin | verify <id> | remove <id> [--force --review-version <version>]",
+      "用法：ramulus vault status | recheck | restore | list | add ... --secret-stdin | verify <id> | remove <id> [--force --review-version <version>]",
     ),
   );
   io.setExitCode(2);

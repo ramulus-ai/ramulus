@@ -69,6 +69,39 @@ const ramulus: ExecutorInfo = {
 };
 
 describe("composer capability gating", () => {
+  it("uses a verified isolated login when the native account is signed out", () => {
+    const exec = { ...codex, readiness: { ...codex.readiness, status: "needs-login" as const } };
+    const profile = {
+      executor: "codex",
+      lastAccountSummary: {
+        id: "p",
+        provider: "openai",
+        authKind: "subscription_oauth",
+        source: "isolated_profile",
+        status: "active",
+        email: null,
+        displayName: null,
+        orgOrWorkspace: null,
+        plan: null,
+        endpoint: null,
+        expiresAt: null,
+        rateLimits: null,
+        isActive: true,
+      },
+    } as const;
+    const ctx = { running: false, accountProfile: profile };
+    expect(composerGates(exec, ctx).send.enabled).toBe(true);
+    expect(composerGates(exec, { ...ctx, accountProfile: { ...profile, executor: "claude" } }).send.enabled).toBe(
+      false,
+    );
+    expect(composerGates(exec, { ...ctx, accountProfile: { ...profile, lastAccountSummary: null } }).send.enabled).toBe(
+      false,
+    );
+    expect(
+      composerGates({ ...exec, readiness: { ...exec.readiness, status: "not-installed" } }, ctx).send.enabled,
+    ).toBe(false);
+  });
+
   it("enables native controls only", () => {
     const g = composerGates(codex, { running: true });
     expect(g.send.enabled).toBe(true);
@@ -109,7 +142,11 @@ describe("composer capability gating", () => {
     expect(resolveModel(codex, null, null)).toMatchObject({ modelId: "m1", effort: "medium" });
     expect(resolveModel(codex, "m1", "high").effort).toBe("high");
     expect(resolveModel(codex, "m1", "bogus").effort).toBe("medium");
-    expect(resolveModel(codex, "m2", "high").effort).toBeNull();
+    expect(resolveModel(codex, "m2", "high").effort).toBe("high");
+    const disabled = { ...codex.readiness.models[1]!, effortsKnown: true };
+    expect(
+      resolveModel({ ...codex, readiness: { ...codex.readiness, models: [disabled] } }, "m2", "high").effort,
+    ).toBeNull();
     // Monotonic step-down: full -> auto when executor supports [ask, auto]
     expect(effectivePermission(claude, "full")).toBe("auto");
     const askFull: ExecutorInfo = {
@@ -117,6 +154,16 @@ describe("composer capability gating", () => {
       capabilities: { ...claude.capabilities, permissionModes: ["ask", "full"] },
     };
     expect(effectivePermission(askFull, "auto")).toBe("ask");
+  });
+
+  it("uses the configured effort only for native selection and never guesses from catalog order", () => {
+    const option = { ...codex.readiness.models[0]!, nativeDefaultEffort: "high" };
+    const exec = { ...codex, readiness: { ...codex.readiness, models: [option] } };
+    expect(resolveModel(exec, null, null).effort).toBe("high");
+    expect(resolveModel(exec, option.id, null).effort).toBe("medium");
+    expect(resolveModel(exec, null, "low").effort).toBe("low");
+    option.isDefault = false;
+    expect(resolveModel(exec, null, null).modelId).toBeNull();
   });
 
   it("gates Fast service tier on executor capability and per-model opt-out", () => {

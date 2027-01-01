@@ -13,8 +13,11 @@ import { brotliCompress, gzip, constants as zlibConstants } from "node:zlib";
 import { getConnInfo } from "@hono/node-server/conninfo";
 import {
   AccessSecret,
+  AccountChange,
   AccountPoolCreateInput,
   AccountPoolUpdateInput,
+  AccountReadback,
+  type AccountSummary,
   AccountVaultRoutes,
   AcpRegistryInstallRequest,
   AgentFailure,
@@ -28,6 +31,7 @@ import {
   AuthSessionRoutes,
   AuthSessionStartRequest,
   AutoResumeSettings,
+  accountWriteReceiptPayload,
   applyPermissionPreset,
   BrowserRoutes,
   binaryFilePreview,
@@ -40,16 +44,20 @@ import {
   ClaimInviteByShortCode,
   CliInstallInput,
   CloudAccountRoutes,
+  CloudBindingGuard,
   CloudBindRequest,
   CloudClaimRequest,
   CloudDevicePollRequest,
   CloudLocalSessionRequest,
+  CloudSttTestRequest,
   CloudUnbindRequest,
   Command,
   type CompanionStreamPhase,
   type CompanionTokenPrincipal,
   type CompanionTraceStreamEvent,
   type CompanionTurnRole,
+  ComposioApiKeyInput,
+  ComposioOAuthInput,
   ComputerRoutes,
   ConnectivityRoutes,
   ContextCarryPreset,
@@ -59,14 +67,20 @@ import {
   CustomAcpRoutes,
   CustomAcpTestRequest,
   canMaintainHost,
+  cloudClaimRefusalPayload,
   DataPortabilityRoutes,
   type DeviceGrant,
   DictationChunk,
+  DictationPreviewDiscard,
   DirectIceBatch,
   DirectOffer,
   decodeTerminalClientPacket,
+  type ExecutorAuthInfo,
+  ExecutorBindingLaunchUpdate,
   ExecutorBindingUpsertInput,
   ExecutorId,
+  type ExecutorInfo,
+  type ExecutorSetup,
   encodeTerminalDataPacket,
   encodeTerminalExitPacket,
   extendedSttModel,
@@ -75,6 +89,8 @@ import {
   FileWriteInput,
   GenuiPublishInput,
   type GitCloneProgressEvent,
+  GlobalFileChange,
+  getCloudSttPreset,
   type HistoryIndexStreamEvent,
   HOST_MAINTENANCE_PATH,
   HostAccessRoutes,
@@ -88,19 +104,47 @@ import {
   HostPermissionUpdate,
   HostWorktreeDiscoverySettingsUpdate,
   Id,
+  IdentityRequest,
+  InstructionComposition,
   InviteCode,
   InviteRequest,
   isCompanionPrincipalReadOnly,
   isHostFsWorkspaceId,
   isLoopbackHostname,
+  isPluginCommand,
+  KOKORO_EN_TTS_MODEL_ID,
+  LaunchOptions,
+  LaunchSurface,
   LibrarySyncKind,
   LibraryTarget,
   type LocalVoiceStatus,
+  LoginReview,
+  lanRoutesPayload,
   MAX_WORKSPACE_DOWNLOAD_BYTES,
+  MagpieCatalogRequest,
+  MagpieHandoffRequest,
+  MagpieRoutes,
+  MagpieWebRequest,
+  ManagementRequest,
+  ManagementResult,
+  ManagementReview,
   McpMarketView,
   type McpOAuthStreamEvent,
+  mayTrustDevice,
+  NATIVE_APK_MAX_BYTES,
+  NATIVE_FILE_MAX_BYTES,
+  NATIVE_PREVIEW_TYPE,
+  NATIVE_VIDEO_TYPE,
+  NativeApkRequest,
   NativeImportItemSpec,
   NativeInventorySource,
+  NativeOperationKey,
+  NativeRead,
+  NativeRequest,
+  NativeRoutes,
+  NativeSyncResolution,
+  NativeUpload,
+  NativeUtility,
   NotificationClearInput,
   NotificationReadAllInput,
   NotificationRoutes,
@@ -108,8 +152,28 @@ import {
   PackageInitialTargets,
   PeerHostRoutes,
   PermissionPrefs,
+  PLUGIN_HOME,
+  PluginAutomationRequest,
+  PluginChange,
+  PluginDirectoryQuery,
+  PluginGithubLink,
+  PluginImportTicket,
+  PluginMeasurementRequest,
+  PluginModelInput,
+  PluginPullRequest,
+  PluginPushRequest,
+  PluginRegistryMode,
+  PluginRegistrySelection,
+  PluginSelectionRequest,
+  PluginSourceComparison,
+  PluginSyncQuery,
+  PluginTaskRequest,
+  PluginTextRequest,
+  PluginTurnHookRequest,
+  PluginWorkspaceReviewRequest,
   ProfileImportPreviewRequest,
   ProfileImportRequest,
+  ProjectApplyRequest,
   ProjectExportBundle,
   ProjectImportItemSpec,
   ProjectMcpSelection,
@@ -117,6 +181,7 @@ import {
   parseCompanionFsWorkspaceId,
   parseHostFsWorkspaceId,
   parseSpecFsWorkspaceId,
+  pluginBundleBytes,
   presetCompanionDefaultsPatch,
   projectAgentReports,
   projectCompactExecutor,
@@ -125,12 +190,14 @@ import {
   projectReadItem,
   projectReadItems,
   QWEN_PCM_TYPE,
+  RECEIPT_MATCH_HEADER,
   RELAY_FREE_AUTO_PREVIEW_MAX_BYTES,
   RELAY_INITIAL_PROOF,
   RELAY_INITIAL_READ,
   RELAY_PATH_HINT,
   RELAY_RESUME_DIGEST_PREFERENCE,
   RELAY_SPEECH_ACCEPT,
+  type Receipt,
   RecentTabEntry,
   RedeemInvite,
   RelayProvisionInput,
@@ -140,27 +207,45 @@ import {
   RuntimeInstallInput,
   RuntimeSessionLifecycle,
   requiredDeviceManagementCapability,
+  requiresExtendedVocabulary,
   resolveCompanionWorkspaceAccess,
   resumableBinarySuffix,
   ScheduleForecastInput,
+  SettingsQuery,
+  SettingsReply,
+  SettingsRoutes,
+  SettingsTarget,
+  SkillFileChange,
   type SlashCommandsStreamEvent,
+  SNAPSHOT_GROUPS,
   type SoftwareStreamEvent,
   StepUpVerifyInput,
   type StreamDelta,
   StreamProfile,
+  StudioCameraCommand,
   StudioRequest,
   SystemDoctorRoutes,
+  sameLoginIdentity,
+  studioCameraLimits,
   TailscaleServeEnableInput,
+  TEAM_ENDPOINT,
+  TEAM_SHARING,
   TERMINAL_INPUT_MAX_LENGTH,
   TERMINAL_WS_PING_PACKET,
   TERMINAL_WS_PONG_PACKET,
+  TeamSharingInput,
   TerminalActivityState,
   tailscaleRoutePayload,
   UpdateDeviceGrant,
+  UsageQuotaRecheckRequest,
   UsageRoutes,
   UserPreferencesDocument,
   UserPreferencesPatch,
+  uniqueActiveAccount,
   VOICE_CATALOG_ACCEPT,
+  VOICE_CLOUD_STT_ACCEPT,
+  VOICE_KOKORO_ACCEPT,
+  VOICE_VOCABULARY_ACCEPT,
   type VoiceConfig,
   VoiceConfigUpdate,
   VoiceDownloadMirror,
@@ -172,6 +257,7 @@ import {
   WorktreeSparseFilePath,
   WorktreeSparsePath,
 } from "@ramulus/core";
+import type { HangWatchdogHandle } from "@ramulus/host-service/hang-watchdog";
 import type { MaintenancePort } from "@ramulus/host-service/runtime";
 import { type Context, Hono, type MiddlewareHandler } from "hono";
 import { bodyLimit } from "hono/body-limit";
@@ -181,20 +267,39 @@ import { z } from "zod";
 import { AccountPoolError } from "./agents/account-pools.ts";
 import { CustomAgentError } from "./agents/custom-agents.ts";
 import { discoverLocalServices } from "./agents/local-services.ts";
-import { ProfileError, profileLaunchConfig } from "./agents/profiles.ts";
+import { accountCommandEnv, type LoginLease, ProfileError, profileLaunchConfig } from "./agents/profiles.ts";
 import { AgentSoftwareError } from "./agents/software.ts";
-import { type AgentPrincipal, commandRoutes, visibleReports } from "./application/agents/access.ts";
+import {
+  type AgentPrincipal,
+  agentWithoutAccounts,
+  commandRoutes,
+  executorForAgent,
+  turnWithoutAccounts,
+  visibleReports,
+} from "./application/agents/access.ts";
+import {
+  accountChange,
+  applyAccountChange,
+  prepareDirectBinding,
+  restoreBindingInheritance,
+} from "./application/agents/account-change.ts";
 import { AuthSessionError } from "./application/agents/auth-service.ts";
+import { BindingConflictError } from "./application/agents/binding-conflict.ts";
+import { sessionConfig, sessionIdentity } from "./application/agents/configuration.ts";
 import { buildCarriedContextBundle } from "./application/agents/context-bundle.ts";
 import {
   readComposerMemory,
   recommendCapabilityRouting,
   resolveSuitePreview,
 } from "./application/agents/execution-defaults.ts";
+import { previewLaunch } from "./application/agents/launch-preview.ts";
+import { libraryAccountSnapshot } from "./application/agents/library-account.ts";
 import { RuntimeError } from "./application/agents/runtime.ts";
+import { projectAccountTurn } from "./application/agents/turn-projection.ts";
 import { CommandError, executeCommand } from "./application/commands.ts";
 import { registerCompanionRoutes } from "./application/companion/http-routes.ts";
 import { BACKUP_REQUEST_LIMIT, DataPortabilityError } from "./application/data-portability.ts";
+import { libraryConsumers } from "./application/library/consumers.ts";
 import { runHookDryRun } from "./application/library/hook-test.ts";
 import { preinstallNpxMcp } from "./application/library/mcp-npx.ts";
 import {
@@ -203,6 +308,9 @@ import {
   writeReviewedInstructions,
 } from "./application/library/native-sync/explicit-instructions.ts";
 import { previewProjectMcp } from "./application/library/native-sync/project-mcp-preview.ts";
+import { inspectSkillStorage } from "./application/library/skill-storage.ts";
+import { pluginPreview, unavailablePluginCommand } from "./application/plugins/preview.ts";
+import { settingsConnections } from "./application/settings.ts";
 import { UsageError } from "./application/usage.ts";
 import { LEGACY_SESSION_COOKIE, SESSION_MAX_AGE } from "./auth.ts";
 import { BrowserError } from "./browser/coordinator.ts";
@@ -210,11 +318,14 @@ import { browserHttpRoutes } from "./browser/http.ts";
 import { ComputerError } from "./computer/coordinator.ts";
 import { computerHttpRoutes } from "./computer/http.ts";
 import { CloudAccountError } from "./connections/cloud-account.ts";
+import { deviceManagement } from "./connections/device-management.ts";
 import { isDirectPeerRequest, type RelayPeer } from "./connections/direct.ts";
+import { ManagementError } from "./connections/management-tasks.ts";
 import { isInternalRelayWebhookRequest, markInternalRelayWebhookRequest } from "./connections/relay-runtime.ts";
 import { RemoteAccessError } from "./connections/remote-access.ts";
 import {
   allowsCommand,
+  allowsPeerDispatchWorkspace,
   permissionConfirmationVisible,
   scopePermissionSettings,
   scopeSnapshot,
@@ -226,18 +337,30 @@ import {
   visibleSpec,
   visibleWorkspace,
 } from "./connections/scope.ts";
+import { compactConversationPage, compactConversationPageInWorker } from "./conversation-page.ts";
+import { conversationPageAnchor, serializeCompactConversationBody } from "./conversation-page-core.ts";
 import { checkCommandPolicy, checkRoutePolicy, emitHostAudit } from "./extensions/policy-guard.ts";
 import { registerHistoryRoutes } from "./history-routes.ts";
 import type { HostInstance } from "./host.ts";
 import { hostPerfEnd, hostPerfStart } from "./perf-instrumentation.ts";
+import { pluginFileOperations } from "./plugins/plugin-files.ts";
+import { applyStagedEdit, stagedPluginFile } from "./plugins/staged-file.ts";
+import { previewDevice, videoDevice } from "./runtime/android-devices.ts";
 import { buildDoctorReport } from "./runtime/doctor.ts";
+import { inspectNativeCli } from "./runtime/native-cli.ts";
+import { inventory, readDevice } from "./runtime/native-devices.ts";
+import { installPlans } from "./runtime/native-installer.ts";
+import { nativeOperations } from "./runtime/native-operations.ts";
 import { SecretVaultError } from "./security/vault.ts";
 import { registerSpecRoutes } from "./spec-routes.ts";
 import { AttachmentError, SAFE_INLINE_IMAGE_MIMES } from "./storage/attachments.ts";
 import { createWorkspaceLocalAssetResolver, GenuiConflictError, GenuiValidationError } from "./storage/genui.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
-import { studioFor } from "./studio/service.ts";
+import { fitsConversationDelta } from "./storage/repo.ts";
+import { studioFor, studioResponse } from "./studio/service.ts";
 import { StudioStore } from "./studio/store.ts";
+import { TeamFault } from "./teams/proofs.ts";
+import { teamRoutes } from "./teams/routes.ts";
 import { createStreamingVoiceWsHandler, StreamingVoiceCoordinator } from "./voice/streaming-stt.ts";
 import { VoiceError } from "./voice/stt-manager.ts";
 import {
@@ -255,6 +378,7 @@ import {
   unstageChanges,
 } from "./workspace/changes.ts";
 import { CheckpointError } from "./workspace/checkpoints.ts";
+import { fileRangeBody } from "./workspace/file-range-body.ts";
 import {
   createEntry,
   deleteEntry,
@@ -389,6 +513,43 @@ interface SharedSnapshotState {
 }
 
 const sharedSnapshotStates = new WeakMap<HostInstance, SharedSnapshotState>();
+// Account switches can leave readiness, binary version and the model catalog unchanged.
+// Executor projections are replaced on probe. Track their identity across all HTTP
+// entry points without putting any account data in cache keys.
+const executorGenerations = new WeakMap<object, number>();
+let nextExecutorGeneration = 0;
+function executorGeneration(info: object) {
+  let n = executorGenerations.get(info);
+  if (n === undefined) {
+    n = ++nextExecutorGeneration;
+    executorGenerations.set(info, n);
+  }
+  return n;
+}
+// Compute both projections from the authorized executor, after grant/Agent filtering.
+function executorSetup(info: ExecutorInfo): ExecutorSetup {
+  const details = {
+    id: info.id,
+    methods: info.auth?.methods,
+    environment: info.environment,
+    provenance: info.readiness.provenance,
+  };
+  const revision = createHash("sha256").update(JSON.stringify(details)).digest("base64url").slice(0, 20);
+  return { ...details, revision };
+}
+
+function deferExecutorSetup(info: ExecutorInfo): ExecutorInfo {
+  if (!info.auth?.methods.length && !info.environment && !info.readiness.provenance) return info;
+  const { environment: _environment, ...rest } = info;
+  const { provenance: _provenance, ...readiness } = info.readiness;
+  return {
+    ...rest,
+    readiness,
+    ...(info.auth ? { auth: { ...info.auth, methods: [] } } : {}),
+    deferredSetup: executorSetup(info).revision,
+  };
+}
+
 const changesResponseCache = new WeakMap<object, { body: string; etag: string }>();
 
 function isAlwaysVisibleAllWorkspaceEventJson(rawJson: string): boolean {
@@ -417,6 +578,8 @@ const MAX_STREAMS = 64;
 const MAX_PENDING_FRAMES = 256;
 const MAX_PENDING_BYTES = 2 * 1024 * 1024;
 const CONTROL_BODY_BYTES = 4 * 1024;
+// 500 rows × (term, 10 aliases, pronunciation) × 64 UTF-16 units, plus JSON framing.
+const VOICE_CONFIG_BODY_BYTES = 2 * 1024 * 1024;
 const VAULT_BODY_BYTES = 64 * 1024;
 const COMMAND_BODY_BYTES = 1024 * 1024;
 const FILE_WRITE_BODY_BYTES = MAX_TEXT_BYTES * 2 + 64 * 1024;
@@ -468,7 +631,9 @@ const isBinaryAvatarUpload = (c: Context) => {
 const isAttachmentUploadPath = (path: string) =>
   /^\/api\/workspaces\/[^/]+\/attachments$/.test(path) || /^\/api\/companions\/[^/]+\/attachments$/.test(path);
 const isCompanionAvatarUploadPath = (path: string) => /^\/api\/companions\/[^/]+\/avatar$/.test(path);
-const isStudioUpload = (path: string) => /^\/api\/workspaces\/[^/]+\/studio\/(assets|camera|wallpaper)$/.test(path);
+const isPluginSourceUpload = (path: string) => /^\/api\/plugins\/drafts\/[a-zA-Z0-9_-]{1,128}\/blobs$/.test(path);
+const isStudioUpload = (path: string) =>
+  /^\/api\/workspaces\/[^/]+\/studio\/(assets|camera(?:\/chunks)?|wallpaper)$/.test(path);
 const isVoiceTranscribePath = (path: string) => path === VoiceRoutes.transcribe;
 
 function isLoopbackOrigin(origin: string | undefined): boolean {
@@ -495,6 +660,7 @@ function isPublicInvitePairingRoute(path: string): boolean {
 }
 
 function isOperatorOnlyRoute(path: string, method?: string): boolean {
+  if (path === TEAM_SHARING) return true;
   if (isPublicInvitePairingRoute(path)) return false;
   if (path === ConnectivityRoutes.remoteAccess && method === "PUT") return true;
   if (path === ConnectivityRoutes.relayProvision && method === "POST") return true;
@@ -514,11 +680,15 @@ function isOperatorOnlyRoute(path: string, method?: string): boolean {
     SystemDoctorRoutes.cliStatus,
     SystemDoctorRoutes.cliInstall,
     SystemDoctorRoutes.cliUninstall,
+    DataPortabilityRoutes.previewChats,
+    DataPortabilityRoutes.previewBackup,
+    DataPortabilityRoutes.restoreReviewed,
     DataPortabilityRoutes.importChats,
     DataPortabilityRoutes.exportBackup,
     DataPortabilityRoutes.restoreBackup,
     DataPortabilityRoutes.backupSchedule,
     DataPortabilityRoutes.runBackupSchedule,
+    MagpieRoutes.handoff,
   ].some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }
 
@@ -535,6 +705,10 @@ function isSoftwareRoute(path: string): boolean {
 
 function isAuthAdminRoute(path: string): boolean {
   return (
+    path === MagpieRoutes.models ||
+    path === MagpieRoutes.status ||
+    path === MagpieRoutes.web ||
+    path === MagpieRoutes.request ||
     path === AuthSessionRoutes.create ||
     path.startsWith(`${AuthSessionRoutes.create}/`) ||
     path === "/api/vault" ||
@@ -626,6 +800,18 @@ function etagMatches(ifNoneMatch: string | undefined, etag: string): boolean {
   if (trimmed === "*") return true;
   const target = etag.replace(/^W\//i, "");
   return trimmed.split(",").some((tag) => tag.trim().replace(/^W\//i, "") === target);
+}
+
+/** An omitted options body is valid for legacy clients. Malformed JSON must not trigger a default action. */
+async function optionalJsonBody(c: Context): Promise<unknown> {
+  const text = await c.req.text().catch(() => null);
+  if (text === "") return {};
+  if (text === null) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
 }
 
 function jsonWithEtag(c: Context, data: unknown): Response {
@@ -756,10 +942,10 @@ interface QueuedFrame {
  * Under backpressure, sheds stale droppable `item.delta` frames before disconnecting slow clients,
  * and deduplicates live frames against replayed durable sequences.
  */
-function createEventStream(defaultPingMs = PING_MS) {
+function createEventStream(auth: Pick<HostInstance["auth"], "watchBrowserSession">, defaultPingMs = PING_MS) {
   let active = 0;
   return (
-    c: Context,
+    c: Context<HostEnv>,
     subscribe: Subscribe,
     replay?: () => Iterable<ReplayFrame>,
     options?: { onBackpressure?: (paused: boolean) => void; pingMs?: number | undefined },
@@ -888,7 +1074,15 @@ function createEventStream(defaultPingMs = PING_MS) {
         return next;
       };
 
+      let unwatchBrowser: (() => void) | undefined;
       try {
+        // A cookie is checked at the handshake. End the connection when
+        // that specific pairing ends, including while replay is in progress.
+        const access = c.get("access");
+        if (access?.actorKind === "browser") {
+          unwatchBrowser = auth.watchBrowserSession(access.authorityId.slice("browser:".length), abort);
+          if (stream.aborted) return;
+        }
         off = subscribe(
           (value, meta) => {
             if (stream.aborted || finished) return;
@@ -1009,6 +1203,7 @@ function createEventStream(defaultPingMs = PING_MS) {
           options?.onBackpressure?.(false);
         }
         releaseSlot();
+        unwatchBrowser?.();
         off?.();
       }
     });
@@ -1036,6 +1231,7 @@ const MIME: Record<string, string> = {
   ".mjs": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".json": "application/json",
+  ".txt": "text/plain; charset=utf-8",
   ".webmanifest": "application/manifest+json; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
@@ -1067,6 +1263,7 @@ const STATIC_ASSET_EXTENSIONS = new Set([
   ".svg",
   ".ico",
   ".bcmap",
+  ".txt",
   ".webmanifest",
   ".json",
 ]);
@@ -1125,11 +1322,14 @@ export function createApp(
   options: {
     relay?: boolean;
     agentSocket?: boolean;
+    stageBindings?: (activate: () => void) => void;
+    hangWatchdog?: Pick<HangWatchdogHandle, "withBlockingCall"> | null;
     maintenance?: MaintenancePort;
     previousAsset?: (root: string, relative: string) => Promise<Buffer | null>;
   } = {},
 ): Hono<HostEnv> {
   const { repo, auth, terminals, config } = host;
+  const windows = settingsConnections(host);
   const app = new Hono<HostEnv>();
   const relay = options.relay === true;
   const agentSocket = options.agentSocket === true;
@@ -1152,7 +1352,7 @@ export function createApp(
     const grant = grantOf(c);
     if (!grant || host.devices.check(c.req.header("authorization") ?? "", true)?.id !== grant.id)
       return fail(c, 401, "device_unauthorized", "Device authorization changed");
-    if (host.remoteAccess.isFreeRelayTier() || host.remoteAccess.natTraversalSignal.aborted)
+    if (host.remoteAccess.isFreeRelayTier(c.req.raw) || host.remoteAccess.natTraversalSignal.aborted)
       return fail(c, 403, "forbidden", "Relay resume unavailable");
   };
   const resolveStudioFile = (c: Context<HostEnv>, root: string, rel: string) => {
@@ -1207,7 +1407,7 @@ export function createApp(
     }
     return true;
   };
-  const streamEvents = createEventStream(relay ? RELAY_PING_MS : PING_MS);
+  const streamEvents = createEventStream(auth, relay ? RELAY_PING_MS : PING_MS);
   const activeStreams = new Map<
     string,
     {
@@ -1335,13 +1535,19 @@ export function createApp(
       const status = err.code === "not_found" ? 404 : err.code === "forbidden" ? 403 : 400;
       return fail(c, status, err.code, err.message);
     }
+    if (err instanceof BindingConflictError && c.req.path === AccountVaultRoutes.accountChange) {
+      c.header("cache-control", "no-store");
+      return c.json({ error: { code: err.code, message: err.message, detail: err.detail } }, 409);
+    }
     if (err instanceof CommandError) {
       const status =
         err.code === "not_found"
           ? 404
-          : err.code === "forbidden"
+          : err.code === "forbidden" || err.code === "agent_scope_forbidden" || err.code === "human_only"
             ? 403
-            : err.code === "parent_interrupted"
+            : err.code === "parent_interrupted" ||
+                err.code === "command_conflict" ||
+                (err.code === "busy" && c.req.path === SettingsRoutes.query)
               ? 409
               : err.code === "render_unavailable" || err.code === "executor_not_ready"
                 ? 503
@@ -1525,7 +1731,11 @@ export function createApp(
     if (!strictSameOrigin(c)) return null;
     const session = verifyBrowser(c);
     if (!session) return null;
-    if ((c.req.method === "POST" || c.req.method === "PUT") && !isJson(c)) return null;
+    const upload =
+      (c.req.path === NativeRoutes.apk || c.req.path === NativeRoutes.upload) &&
+      c.req.method === "POST" &&
+      isMultipart(c);
+    if ((c.req.method === "POST" || c.req.method === "PUT") && !isJson(c) && !upload) return null;
     // Paired non-proxied loopback browsers (127.0.0.1 / localhost) are auto-elevated;
     // remote / LAN / proxied browsers require explicit 12-hour Step-Up verification.
     if (!isLoopback(c) && !auth.isStepUpElevated(session.id).elevated) return null;
@@ -1620,7 +1830,11 @@ export function createApp(
     };
   };
 
+  // Team devices can reach only this projection. Never accept personal credentials as fallback.
+  if (!agentSocket && !relay) app.route(TEAM_ENDPOINT, teamRoutes(host.team));
   app.use("/api/*", async (c, next) => {
+    if (c.req.header("DPoP") || /^DPoP /i.test(c.req.header("authorization") ?? ""))
+      return fail(c, 401, "unauthorized", "Invalid team route");
     const maintenance = c.req.path === HOST_MAINTENANCE_PATH;
     const operatorOnly = isOperatorOnlyRoute(c.req.path, c.req.method);
     const softwareRoute = isSoftwareRoute(c.req.path);
@@ -1629,11 +1843,12 @@ export function createApp(
     const allowOrigin = operatorOnly ? (isLoopbackOrigin(requestOrigin) ? requestOrigin : undefined) : "*";
     if (c.req.method === "OPTIONS") {
       const headers: Record<string, string> = {
-        "access-control-allow-headers":
-          "authorization, content-type, if-none-match, last-event-id, range, x-ramulus-connection-id, x-ramulus-host, x-ramulus-epoch, x-ramulus-initial-read",
+        "access-control-allow-headers": `accept, authorization, content-type, if-none-match, last-event-id, range, x-ramulus-connection-id, x-ramulus-host, x-ramulus-epoch, x-ramulus-initial-read, x-ramulus-long-op, x-ramulus-window, ${RECEIPT_MATCH_HEADER}`,
         "access-control-allow-methods": "GET, HEAD, POST, PUT, PATCH, DELETE",
         "access-control-max-age": "7200",
       };
+      if (isStudioUpload(c.req.path) && c.req.path.endsWith("/camera/chunks"))
+        headers["access-control-allow-headers"] += ", x-studio-camera";
       if (operatorOnly) headers.vary = "origin";
       if (allowOrigin !== undefined) headers["access-control-allow-origin"] = allowOrigin;
       return c.body(null, 204, headers);
@@ -1653,7 +1868,7 @@ export function createApp(
       if (allowOrigin !== undefined) c.header("access-control-allow-origin", allowOrigin);
       c.header(
         "access-control-expose-headers",
-        "x-ramulus-instance-id, x-ramulus-attachment-id, x-ramulus-host-id, x-ramulus-data-epoch, x-ramulus-seq, x-ramulus-tts-provider, x-ramulus-tts-voice, x-ramulus-mime, x-ramulus-variant, x-ramulus-relay-lite, x-ramulus-relay-metered, x-ramulus-initial-proof, server-timing, accept-ranges, content-range, content-length, etag",
+        "x-ramulus-instance-id, x-ramulus-attachment-id, x-ramulus-host-id, x-ramulus-data-epoch, x-ramulus-seq, x-ramulus-tts-provider, x-ramulus-tts-voice, x-ramulus-mime, x-ramulus-variant, x-ramulus-relay-lite, x-ramulus-relay-metered, x-ramulus-viewer-id, x-ramulus-initial-proof, server-timing, accept-ranges, content-range, content-length, etag",
       );
     }
     c.header("x-ramulus-host-id", host.hostId);
@@ -1941,7 +2156,7 @@ export function createApp(
       }
       c.set("access", { authorityId: grant.id, actorKind: "device", grant });
       if (relay) {
-        const metered = !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+        const metered = !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
         c.header("x-ramulus-relay-metered", metered ? "1" : "0");
       }
       c.header("cache-control", "no-store");
@@ -2020,7 +2235,8 @@ export function createApp(
       !isJson(c) &&
       !(
         c.req.method === "POST" &&
-        ((isStudioUpload(c.req.path) && c.req.header("content-type") === "application/octet-stream") ||
+        (((isStudioUpload(c.req.path) || isPluginSourceUpload(c.req.path)) &&
+          c.req.header("content-type") === "application/octet-stream") ||
           ((isAttachmentUploadPath(c.req.path) || isVoiceTranscribePath(c.req.path)) && isMultipart(c)) ||
           (isCompanionAvatarUploadPath(c.req.path) && (isMultipart(c) || isBinaryAvatarUpload(c))))
       )
@@ -2042,6 +2258,9 @@ export function createApp(
     c.header("cache-control", "no-store");
     const proof = host.identity.prove(nonce.data);
     const authorization = c.req.header("authorization");
+    // A direct client can overlap a cold conversation with the authenticated
+    // snapshot only when the Host also identifies the process serving the tail.
+    if (!relay && authorization === undefined) c.header("x-ramulus-instance-id", proof.instanceId);
     let payload: object = proof;
     if (authorization !== undefined) {
       const headerHost = c.req.header("x-ramulus-host");
@@ -2054,16 +2273,36 @@ export function createApp(
           ? host.devices.check(authorization, relay)
           : null;
       const sessionOk = Boolean(grant);
+      // The cost of an authenticated WSS registration is independent of
+      // consent to negotiate Direct. Keep this out of public probes.
+      if (relay && sessionOk && c.env?.relayPeer && !isDirectPeerRequest(c.req.raw))
+        c.header("x-ramulus-relay-metered", host.remoteAccess.isFreeRelayTier(c.req.raw) ? "1" : "0");
+      const shareRoutes = c.req.query("routes") === "1";
       const origin =
-        grant?.paths.includes("tailscale") && c.req.query("routes") === "1"
-          ? host.devices.tailscaleHttpsOrigin()
-          : undefined;
+        shareRoutes && grant?.paths.includes("tailscale") ? host.devices.tailscaleHttpsOrigin() : undefined;
+      let origins: string[] | null | undefined;
+      if (shareRoutes && grant?.paths.includes("lan")) {
+        const addresses = host.devices.lanOrigins();
+        if (addresses.length) origins = addresses;
+        else {
+          // A network change can temporarily leave an enabled listener without an IP.
+          const config = host.remoteAccess.getConfig();
+          if (!config.lanEnabled && !config.lanOrigin) origins = null;
+        }
+      }
       const natAllowed = Boolean(
         relay && sessionOk && c.env?.relayPeer && !host.remoteAccess.natTraversalSignal.aborted,
       );
       payload = {
         ...proof,
         sessionOk,
+        ...(grant &&
+          origins !== undefined && {
+            lan: {
+              origins,
+              signature: host.identity.signRaw(lanRoutesPayload(proof, nonce.data, grant.id, origins)),
+            },
+          }),
         ...(grant &&
           origin !== undefined && {
             tailscale: {
@@ -2081,7 +2320,7 @@ export function createApp(
           ? {
               relayCapabilities: {
                 muxPing: true,
-                ...(natAllowed && !host.remoteAccess.isFreeRelayTier() ? { unmeteredReprDigest: true } : {}),
+                ...(natAllowed && !host.remoteAccess.isFreeRelayTier(c.req.raw) ? { unmeteredReprDigest: true } : {}),
                 eventsSnapshot: true,
                 terminalDuplex: true,
                 ...(c.env?.relayPeer?.noiseIk ?? {}),
@@ -2209,9 +2448,24 @@ export function createApp(
     if (!input.success) {
       return fail(c, 400, "bad_request", formatZodIssue(input.error, "Invalid cloud claim payload"));
     }
-    const verified = await host.cloudAccount.verifyOwnerAccessToken(input.data.accessToken);
-    if (!verified.ok) {
-      return fail(c, verified.status, verified.code, verified.message);
+    // Only the pre-issuance branch can attest that this request was refused.
+    // A generic failure (including an expired or revoked grant) stays ambiguous.
+    const refuse = (status: 401 | 403 | 409 | 503, code: string, message: string) => {
+      const refusal = host.identity.signRaw(
+        cloudClaimRefusalPayload(host.hostId, host.identity.identity.dataEpoch, input.data, code),
+      );
+      return c.json({ error: { code, message, detail: { refusal } } }, status);
+    };
+    const binding = host.cloudAccount.getStatus().binding;
+    try {
+      const verified = await host.cloudAccount.verifyOwnerAccessToken(input.data.accessToken);
+      if (!verified.ok) return refuse(verified.status, verified.code, verified.message);
+      if (!binding) return refuse(409, "cloud_binding_changed", "Review the current Host account");
+      host.cloudAccount.assertBinding(binding);
+    } catch (error) {
+      if (error instanceof CloudAccountError && error.code === "cloud_binding_changed")
+        return refuse(409, error.code, error.message);
+      throw error;
     }
     const grant = host.devices.issueForVerifiedCloudOwner(input.data, relay);
     if (!grant) {
@@ -2276,12 +2530,65 @@ export function createApp(
     return status.success ? c.json(status.data) : fail(c, 503, "maintenance_unavailable", "Supervisor unavailable");
   });
 
+  const managementEnabled = process.env.RAMULUS_DEVICE_MANAGEMENT !== "0";
+  const localManager = (c: Context<HostEnv>) =>
+    managementEnabled &&
+    !relay &&
+    isLoopback(c) &&
+    !c.get("access")?.externalPrincipal &&
+    ["local-operator", "browser"].includes(c.get("access")?.actorKind ?? "");
+  app.get(TEAM_SHARING, (c) =>
+    localManager(c) ? c.json(host.team.policy.status()) : fail(c, 403, "forbidden", "Local operator required"),
+  );
+  app.put(TEAM_SHARING, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    if (!localManager(c)) return fail(c, 403, "forbidden", "Local operator required");
+    const input = TeamSharingInput.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Invalid sharing settings");
+    try {
+      return c.json(await host.team.policy.configure(input.data));
+    } catch (e) {
+      return e instanceof TeamFault ? c.json({ code: e.message }, e.status) : c.json({ code: "team_unavailable" }, 503);
+    }
+  });
+  const managementError = (c: Context, error: unknown) => {
+    if (error instanceof ManagementError) {
+      if (error.status === 429) c.header("Retry-After", "60");
+      return fail(c, error.status, error.code, "Device management request rejected");
+    }
+    return fail(c, 409, "management_unavailable", "Review the requested task on this Host");
+  };
+  app.post(HostAccessRoutes.management, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const access = c.get("access");
+    if (!managementEnabled || access?.actorKind !== "device" || access.externalPrincipal || !access.grant)
+      return fail(c, 403, "management_forbidden", "Paired device required");
+    const parsed = ManagementRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid management request");
+    try {
+      const result = await deviceManagement(host).execute(access.grant.id, parsed.data, c.req.raw.signal);
+      if (parsed.data.request.kind === "disable") invalidateSnapshotCache();
+      return c.json(ManagementResult.parse(result));
+    } catch (error) {
+      return managementError(c, error);
+    }
+  });
+  app.post(`${HostAccessRoutes.devices}/:id/management`, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    if (!localManager(c)) return fail(c, 403, "management_forbidden", "Local device review required");
+    const parsed = ManagementReview.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid management review");
+    try {
+      return c.json(ManagementResult.parse(deviceManagement(host).review(c.req.param("id"), parsed.data)));
+    } catch (error) {
+      return managementError(c, error);
+    }
+  });
+
   app.get(HostAccessRoutes.devices, (c) => {
     const available = Boolean(host.devices.tailscaleHttpsOrigin());
     return c.json(
       host.devices.list().map((grant) => ({
         ...grant,
         hostMaintenance: grant.hostMaintenance ?? false,
+        management: localManager(c) ? (grant.management ?? null) : undefined,
         ...(available && !grant.paths.includes("tailscale") && { canAddTailscale: true }),
       })),
     );
@@ -2289,7 +2596,19 @@ export function createApp(
   app.get(HostAccessRoutes.sessionGrant, (c) => {
     const grant = grantOf(c);
     c.header("cache-control", "no-store");
-    return grant ? c.json(grant) : fail(c, 403, "device_required", "This operation requires a device grant");
+    return grant
+      ? c.json({
+          ...grant,
+          management: managementEnabled
+            ? grant.management &&
+              grant.management.dataEpoch === host.identity.identity.dataEpoch &&
+              grant.management.hostId === host.hostId &&
+              grant.management.expiresAt > Date.now()
+              ? grant.management
+              : null
+            : undefined,
+        })
+      : fail(c, 403, "device_required", "This operation requires a device grant");
   });
   app.get(HostAccessRoutes.session, (c) =>
     grantOf(c) ? c.body(null, 204) : fail(c, 403, "device_required", "This operation requires a device grant"),
@@ -2368,6 +2687,7 @@ export function createApp(
     if (!input.success) return fail(c, 400, "bad_request", "Invalid device credential format");
     const rotated = host.devices.rotateWithGrant(grant.id, authorization, input.data.token);
     if (!rotated) return fail(c, 409, "device_token_changed", "Device credential changed or could not be rotated");
+    if (grant.management) deviceManagement(host).credentialRotated(grant.id);
     c.header("x-ramulus-grant-expires-at", String(rotated.expiresAt));
     return c.body(null, 204);
   });
@@ -2383,6 +2703,13 @@ export function createApp(
     const capabilities = parsed.data.capabilities;
     if (grant.scope !== "full" && capabilities.includes("admin")) {
       return fail(c, 400, "bad_request", "Host administration requires full access scope");
+    }
+    if (parsed.data.management) {
+      if (!localManager(c)) return fail(c, 403, "management_forbidden", "Local device review required");
+      if (parsed.data.management.expectedRevision !== (grant.management?.revision ?? null))
+        return fail(c, 409, "preview_changed", "Review the current grant");
+      if (parsed.data.management.domains.length && !mayTrustDevice(grant.scope, capabilities))
+        return fail(c, 400, "invalid", "Full scope, admin and operate required");
     }
     if (parsed.data.hostMaintenance && (grant.scope !== "full" || !capabilities.includes("admin"))) {
       return fail(c, 400, "bad_request", "Host maintenance requires full Host administration");
@@ -2402,12 +2729,17 @@ export function createApp(
       return fail(c, 400, "bad_request", "Agent dispatch requires dispatch capability and valid workspace access");
     }
     const updated = host.devices.updateGrant(id, { ...parsed.data, agentDispatchWorkspaceIds: dispatch });
-    if (updated) invalidateSnapshotCache();
+    if (updated) {
+      invalidateSnapshotCache();
+      if (updated.management?.revision !== grant.management?.revision) deviceManagement(host).changed(updated, grant);
+    }
     return updated ? c.json(updated) : fail(c, 404, "not_found", "Device authorization is no longer active");
   });
   app.delete(`${HostAccessRoutes.devices}/:id`, (c) => {
     const id = c.req.param("id");
+    const previous = host.devices.liveGrant(id);
     if (!host.devices.revoke(id)) return fail(c, 404, "not_found", "Device not found");
+    deviceManagement(host).changed(null, previous);
     host.push.removeTokensForGrant(id);
     mediaStream.revokeGrant(id);
     return c.json({ ok: true });
@@ -2419,7 +2751,9 @@ export function createApp(
     const normalized = normalizePersistedHostConnections(JSON.parse(saved));
     const parsed = HostConnections.parse(normalized.value);
     if (normalized.migrated) {
-      host.vault.setInternalSecret("host-connections", "state", JSON.stringify(parsed));
+      host.vault.publishWithSecrets(() =>
+        host.vault.setInternalSecret("host-connections", "state", JSON.stringify(parsed)),
+      );
     }
     return parsed;
   };
@@ -2428,6 +2762,8 @@ export function createApp(
     if (c.get("access")?.actorKind !== "local-operator") {
       return fail(c, 403, "operator_required", "Paired connections require the local Host operator");
     }
+    if (!host.vault.available)
+      return fail(c, 409, "vault_unavailable", "Recheck the protected vault before reading paired Hosts.");
     return c.json(readHostConnections());
   });
   app.put(HostAccessRoutes.connections, limitBody(384 * 1024), async (c) => {
@@ -2442,12 +2778,20 @@ export function createApp(
     if (ids.has(host.hostId) || ids.size !== candidate.hosts.length || reviewIds.size !== candidate.reviews.length) {
       return fail(c, 400, "bad_request", "Invalid Host identity or target selection");
     }
+    if (!host.vault.available)
+      return fail(c, 409, "vault_unavailable", "Recheck the protected vault before changing paired Hosts.");
     const current = readHostConnections();
     if (candidate.revision !== current.revision) {
       return fail(c, 409, "host_connections_changed", "Paired Host connections changed. Refresh the original update.");
     }
+    // Older clients do not know about recoverable Cloud claims. Omitting
+    // the field cannot cancel an outstanding authorization.
+    if (candidate.pendingCloudClaims === undefined && current.pendingCloudClaims?.length)
+      candidate.pendingCloudClaims = current.pendingCloudClaims;
     const saved = { ...candidate, revision: current.revision + 1 };
-    host.vault.setInternalSecret("host-connections", "state", JSON.stringify(saved));
+    host.vault.publishWithSecrets(() =>
+      host.vault.setInternalSecret("host-connections", "state", JSON.stringify(saved)),
+    );
     host.peers.syncPairedConnections(saved.hosts);
     return c.json(saved);
   });
@@ -2467,12 +2811,21 @@ export function createApp(
     c.header("cache-control", "no-store");
     return c.json(await host.cloudAccount.getProviders());
   });
+  const canDelegateCloudLogin = (c: Context<HostEnv>) =>
+    !relay &&
+    isLoopback(c) &&
+    c.get("access")?.actorKind === "local-operator" &&
+    !c.get("access")?.externalPrincipal &&
+    auth.checkOperator(c.req.header("authorization"));
   app.post(CloudAccountRoutes.bind, limitBody(CONTROL_BODY_BYTES), async (c) => {
     const parsed = CloudBindRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
       return fail(c, 400, "bad_request", formatZodIssue(parsed.error, "Invalid cloud account bind request"));
     }
     c.header("cache-control", "no-store");
+    // Browser sessions have no local access channel to renew a delegated login.
+    if (!canDelegateCloudLogin(c)) return fail(c, 403, "operator_required", "Use a local operator login");
+    if (!parsed.data.expectedBinding) return fail(c, 409, "cloud_binding_required", "Review the current Host account");
     return c.json(await host.cloudAccount.bind(parsed.data));
   });
   app.post(CloudAccountRoutes.unbind, limitBody(CONTROL_BODY_BYTES), async (c) => {
@@ -2482,17 +2835,11 @@ export function createApp(
       return fail(c, 400, "bad_request", formatZodIssue(parsed.error, "Invalid cloud account unbind request"));
     }
     c.header("cache-control", "no-store");
+    if (!parsed.data.expectedBinding) return fail(c, 409, "cloud_binding_required", "Review the current Host account");
     return c.json(await host.cloudAccount.unbind(parsed.data));
   });
   app.post(CloudAccountRoutes.localAccess, limitBody(CONTROL_BODY_BYTES), async (c) => {
-    const access = c.get("access");
-    if (
-      relay ||
-      !isLoopback(c) ||
-      access?.actorKind !== "local-operator" ||
-      access.externalPrincipal ||
-      !auth.checkOperator(c.req.header("authorization"))
-    ) {
+    if (!canDelegateCloudLogin(c)) {
       return fail(c, 403, "operator_required", "Requires the local Host operator");
     }
     const input = CloudLocalSessionRequest.safeParse(await c.req.json().catch(() => null));
@@ -2511,23 +2858,36 @@ export function createApp(
     c.header("cache-control", "no-store");
     return c.json({ hosts: await host.cloudAccount.listHosts() });
   });
+  app.post(CloudAccountRoutes.hosts, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const expected = CloudBindingGuard.safeParse(await c.req.json().catch(() => null));
+    if (!expected.success) return fail(c, 400, "bad_request", "Invalid Host binding");
+    c.header("cache-control", "no-store");
+    return c.json({ hosts: await host.cloudAccount.listHosts(expected.data) });
+  });
   app.post(CloudAccountRoutes.mesh, limitBody(CONTROL_BODY_BYTES), async (c) => {
     if (c.get("access")?.actorKind === "agent") {
       return fail(c, 403, "agent_scope_forbidden", "Agent token cannot modify Cloud Peer Mesh settings");
     }
-    const body = (await c.req.json().catch(() => null)) as { meshOptIn?: unknown } | null;
+    const body = (await c.req.json().catch(() => null)) as { meshOptIn?: unknown; expectedBinding?: unknown } | null;
     if (!body || typeof body.meshOptIn !== "boolean") {
       return fail(c, 400, "bad_request", "Pass { meshOptIn: boolean }");
     }
     c.header("cache-control", "no-store");
-    return c.json(await host.cloudAccount.setMeshOptIn(body.meshOptIn));
+    const expected = CloudBindingGuard.safeParse(body.expectedBinding);
+    if (!expected.success) return fail(c, 409, "cloud_binding_required", "Review the current Host account");
+    return c.json(await host.cloudAccount.setMeshOptIn(body.meshOptIn, expected.data));
   });
   app.post(CloudAccountRoutes.meshSync, limitBody(CONTROL_BODY_BYTES), async (c) => {
     if (c.get("access")?.actorKind === "agent") {
       return fail(c, 403, "agent_scope_forbidden", "Agent token cannot sync Cloud Peer Mesh nodes");
     }
+    const body = (await c.req.json().catch(() => null)) as { expectedBinding?: unknown } | null;
+    const guard = CloudBindingGuard.safeParse(body?.expectedBinding);
+    if (!guard.success) return fail(c, 409, "cloud_binding_required", "Review the current Host account");
+    const expected = guard.data;
+    const storage = host.cloudAccount.meshClaimStorage(expected);
     const accessToken = await host.cloudAccount.getFreshAccessToken();
-    const directoryHosts = await host.cloudAccount.listHosts();
+    const directoryHosts = await host.cloudAccount.listHosts(expected);
     const eligible = directoryHosts.filter(
       (entry) => entry.hostId !== host.hostId && entry.meshOptIn === true && entry.routes.length > 0,
     );
@@ -2546,26 +2906,32 @@ export function createApp(
             continue;
           }
           try {
-            await host.peers.addCloudMeshPeer({ entry, accessToken });
+            await host.peers.addCloudMeshPeer({ entry, accessToken, storage });
             added.push(entry.hostId);
-          } catch (err) {
+          } catch (error) {
             failed.push({
               hostId: entry.hostId,
               name: entry.name,
-              error: err instanceof Error ? err.message : String(err),
+              error:
+                error instanceof Error && "code" in error && error.code === "cloud_claim_ended"
+                  ? "cloud_claim_ended"
+                  : "cloud_claim_pending",
             });
           }
         }
       }),
     );
     c.header("cache-control", "no-store");
+    host.cloudAccount.assertBinding(expected);
     return c.json({ added, skipped, failed, totalEligible: eligible.length });
   });
   app.post(CloudAccountRoutes.deviceStart, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    if (!canDelegateCloudLogin(c)) return fail(c, 403, "operator_required", "Use a local operator login");
     c.header("cache-control", "no-store");
     return c.json(await host.cloudAccount.startDeviceAuth());
   });
   app.post(CloudAccountRoutes.devicePoll, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    if (!canDelegateCloudLogin(c)) return fail(c, 403, "operator_required", "Use a local operator login");
     const parsed = CloudDevicePollRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) {
       return fail(c, 400, "bad_request", formatZodIssue(parsed.error, "Invalid device poll request"));
@@ -2804,14 +3170,52 @@ export function createApp(
       host.continuity.saveRecentTabs(tabs, grant ? (wsId) => visibleWorkspace(host, grant, wsId) : undefined),
     );
   });
+  const accountCommandId = /^account-c-[\da-f-]{32,36}$/i;
   app.get("/api/receipts/:id", (c) => {
     const id = c.req.param("id");
     const binding = repo.receiptBinding(id);
-    const authorityId = c.get("access")?.authorityId;
-    const receipt =
-      binding && (binding.authorityId === authorityId || authorityId === "local-operator") && repo.receipt(id);
+    const access = c.get("access");
+    const match = c.req.header(RECEIPT_MATCH_HEADER);
     c.header("cache-control", "no-store");
-    return receipt ? c.json(receipt) : fail(c, 404, "receipt_not_found", "Original command receipt not found");
+    const missing = () => fail(c, 404, "receipt_not_found", "Original command receipt not found");
+    // Operator inspection does not make another device's submission the operator's own.
+    const inspect = match === undefined && access?.authorityId === "local-operator";
+    if (!binding || !access) return missing();
+    const authorityId = access.authorityId;
+    const pluginReceipt =
+      pluginPreview &&
+      authorityId.startsWith("agent:") &&
+      host.pluginService.acceptsAgentReceipt(authorityId, binding.authorityId);
+    if (!inspect && binding.authorityId !== authorityId && !pluginReceipt) return missing();
+    const receipt = repo.receipt(id);
+    if (!receipt) return missing();
+    if (
+      binding.authorityId === authorityId &&
+      authorityId.startsWith("agent:") &&
+      host.pluginService.isLegacyPluginResult(receipt.result)
+    )
+      return missing();
+    const review = receipt.result?.accountImpact !== undefined;
+    // Regular submissions can use caller-provided IDs, including an account prefix.
+    // Account writes never produce conversation identifiers. Keep unknown or
+    // reserved results protected when older records carry no operation kind.
+    const conversation =
+      receipt.result?.agentId || receipt.result?.turnId || receipt.result?.itemId || receipt.result?.followUpId;
+    if (review || (accountCommandId.test(id) && !binding.ordinaryCommand && !conversation)) {
+      // A grant can lose admin rights without changing its stable grant ID.
+      if (access.grant && !access.grant.capabilities.includes("admin")) return missing();
+      if (access.actorKind === "browser" && !stepUpBrowserAccess(c)) return missing();
+      if (
+        access.externalPrincipal &&
+        (access.externalPrincipal.kind !== "operator" || access.externalPrincipal.readOnly)
+      )
+        return missing();
+    }
+    if (match === undefined) return c.json(receipt);
+    const digest = review ? receipt.result?.reviewDigest : binding.digest;
+    if (!digest || match !== `v1.${digest}`)
+      return fail(c, 409, "command_conflict", "The original request does not match");
+    return c.json({ ...receipt, requestMatched: true });
   });
 
   app.post(Routes.pair, limitBody(CONTROL_BODY_BYTES), async (c) => {
@@ -2950,7 +3354,7 @@ export function createApp(
       .list()
       .map(
         (e) =>
-          `${e.id}:${e.readiness.status}:${e.readiness.modelRevision ?? e.readiness.models.length}:${e.readiness.version ?? ""}:${e.readiness.message ?? ""}:${e.readiness.probeFailure ?? ""}:${e.readiness.catalogFallback?.reason ?? ""}:${e.readiness.catalogFallback?.verifiedAt ?? ""}`,
+          `${e.id}:${executorGeneration(e)}:${e.readiness.status}:${e.readiness.modelRevision ?? e.readiness.models.length}:${e.readiness.version ?? ""}:${e.readiness.message ?? ""}:${e.readiness.probeFailure ?? ""}:${e.readiness.catalogFallback?.reason ?? ""}:${e.readiness.catalogFallback?.verifiedAt ?? ""}`,
       )
       .join("|");
   const snapshotContentVersion = (): string => {
@@ -2970,6 +3374,7 @@ export function createApp(
     const reportProjection = c.req.query("reports") === "all" ? "all" : "latest";
     const compact = c.req.query("compact") === "1" || c.req.query("compact") === "true";
     const deferHeavy = c.req.query("deferHeavy") === "1" || c.req.query("deferHeavy") === "true";
+    const deferSetup = compact && deferHeavy && c.req.query("deferSetup") === "1";
     const archivedLimitRaw = c.req.query("archivedLimit");
     const archivedLimitParsed = archivedLimitRaw === undefined ? 200 : Number.parseInt(archivedLimitRaw, 10);
     const archivedLimit = Number.isFinite(archivedLimitParsed) ? Math.max(0, Math.min(200, archivedLimitParsed)) : 200;
@@ -2980,7 +3385,7 @@ export function createApp(
         : companionPrincipal
           ? `companion:${companionPrincipal.companionId}:${companionPrincipal.turnId}:${companionPrincipal.role}:${isCompanionPrincipalReadOnly(companionPrincipal) ? "ro" : "rw"}`
           : "full";
-    const scopeKey = `${reportProjection}:${compact ? "compact" : "full"}:${deferHeavy ? "defer" : "all"}:${archivedLimit}:${principalKey}`;
+    const scopeKey = `${reportProjection}:${compact ? "compact" : "full"}:${deferHeavy ? "defer" : "all"}:${archivedLimit}:${deferSetup ? "lazy" : "inline"}:${principalKey}`;
     const contentVersion = snapshotContentVersion();
     const seq = repo.lastSeq();
     const now = Date.now();
@@ -3067,7 +3472,10 @@ export function createApp(
             if (payload.companionDefaults?.workerModel) keepModelIds.add(payload.companionDefaults.workerModel);
             payload = {
               ...payload,
-              executors: payload.executors.map((exec) => projectCompactExecutor(exec, keepModelIds)),
+              executors: payload.executors.map((exec) => {
+                const projected = projectCompactExecutor(exec, keepModelIds);
+                return deferSetup ? deferExecutorSetup(projected) : projected;
+              }),
               agents: payload.agents.map((agent) => projectCompactSnapshotAgent(agent)),
             };
           }
@@ -3146,7 +3554,13 @@ export function createApp(
         : companionPrincipal
           ? `companion:${companionPrincipal.companionId}:${companionPrincipal.turnId}:${companionPrincipal.role}:${isCompanionPrincipalReadOnly(companionPrincipal) ? "ro" : "rw"}`
           : "full";
-    const scopeKey = `${reportProjection}:${principalKey}`;
+    const selection = c.req.query("groups");
+    const requested = selection?.split(",");
+    const setup = selection === "setup";
+    const groups = SNAPSHOT_GROUPS.filter((group) => !requested || requested.includes(group));
+    if (!setup && (!groups.length || (requested && groups.length !== requested.length)))
+      return fail(c, 400, "invalid_input", "Invalid snapshot groups");
+    const scopeKey = `${reportProjection}:${setup ? "setup" : groups.join(",")}:${principalKey}`;
     const contentVersion = snapshotContentVersion();
     const now = Date.now();
     let cached = deferredCache.get(scopeKey);
@@ -3163,6 +3577,13 @@ export function createApp(
         const buildPromise = Promise.resolve().then(() => {
           const snapshot = host.snapshot(reportProjection, {
             onlyDeferred: grant || ap || companionPrincipal ? "scoped" : "operator",
+            groups: setup
+              ? "setup"
+              : groups.filter(
+                  (group) =>
+                    group !== "accounts" ||
+                    (!ap && !companionPrincipal && (!grant || grant.capabilities.includes("admin"))),
+                ),
           });
           const scoped = grant
             ? scopeSnapshot(host, grant, snapshot)
@@ -3187,17 +3608,26 @@ export function createApp(
             scoped !== snapshot && reportProjection === "latest"
               ? projectAgentReports(scoped.reports ?? [], scoped.assignments ?? [])
               : (scoped.reports ?? []);
-          const deferredPayload = {
-            library: scoped.library ?? [],
-            reports,
-            runs: scoped.runs ?? [],
-            vaultCredentials: scoped.vaultCredentials ?? [],
-            agentProfiles: scoped.agentProfiles ?? [],
-            executorBindings: scoped.executorBindings ?? [],
-            accountPools: scoped.accountPools ?? [],
-            specs: scoped.specs ?? [],
-            notifications: scoped.notifications ?? [],
-          };
+          const deferredPayload = setup
+            ? scoped.executors.map(executorSetup)
+            : {
+                ...(groups.includes("library") ? { library: scoped.library ?? [] } : {}),
+                ...(groups.includes("activity") ? { reports, runs: scoped.runs ?? [] } : {}),
+                ...(groups.includes("accounts")
+                  ? {
+                      vaultCredentials: scoped.vaultCredentials ?? [],
+                      agentProfiles: scoped.agentProfiles ?? [],
+                      executorBindings: scoped.executorBindings ?? [],
+                      accountPools: scoped.accountPools ?? [],
+                    }
+                  : {}),
+                ...(groups.includes("activity")
+                  ? {
+                      specs: scoped.specs ?? [],
+                      notifications: scoped.notifications ?? [],
+                    }
+                  : {}),
+              };
           const body = Buffer.from(JSON.stringify(deferredPayload), "utf8");
           const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
           const built: DeferredSlicesCacheEntry = {
@@ -3236,16 +3666,29 @@ export function createApp(
     const selected = requested === undefined ? null : host.executors.info(requested);
     if (requested !== undefined && !selected) return fail(c, 404, "not_found", "Executor not found");
     const key = requested ?? "";
-    const stamp = selected?.readiness.modelRevision ?? executorsStampOf();
+    const inventory = selected ? [selected] : host.executors.list();
+    const catalogs = Object.fromEntries(
+      inventory.map(({ id, readiness: r, capabilities }) => [
+        id,
+        {
+          supported: !!capabilities.modelCatalog,
+          readiness: r.status,
+          fallback: r.catalogFallback?.reason,
+          verifiedAt: r.catalogFallback?.verifiedAt,
+          expiresAt: r.catalogExpiresAt,
+        },
+      ]),
+    );
+    const stamp = JSON.stringify([selected?.readiness.modelRevision ?? executorsStampOf(), catalogs]);
     let cached = modelCache.get(key);
     if (!cached || cached.contentVersion !== stamp) {
       const executors: Record<string, ReturnType<typeof host.executors.list>[number]["readiness"]["models"]> = {};
       const revisions: Record<string, string> = {};
-      for (const exec of selected ? [selected] : host.executors.list()) {
+      for (const exec of inventory) {
         executors[exec.id] = exec.readiness.models;
         if (exec.readiness.modelRevision) revisions[exec.id] = exec.readiness.modelRevision;
       }
-      const body = Buffer.from(JSON.stringify({ executors, revisions }), "utf8");
+      const body = Buffer.from(JSON.stringify({ executors, revisions, catalogs }), "utf8");
       const etag = `W/"${createHash("sha256").update(body).digest("base64url").slice(0, 20)}"`;
       cached = {
         contentVersion: stamp,
@@ -3400,6 +3843,174 @@ export function createApp(
         overwriteExisting: parsed.data.overwriteExisting,
       }),
     );
+  });
+
+  function settingsActor(c: Context<HostEnv>) {
+    const a = c.get("access");
+    const agent = a?.agentPrincipal;
+    return {
+      operator: a?.actorKind === "local-operator" && !a.externalPrincipal,
+      owner: a?.authorityId ?? "",
+      agentId: agent?.agentId,
+      turn: agent ? host.runtime.activeTurnId(agent.agentId) : undefined,
+      readOnly: agent?.readOnly,
+    };
+  }
+  const isWindow = (c: Context<HostEnv>) => {
+    const a = c.get("access");
+    return (
+      !!a &&
+      !a.externalPrincipal &&
+      (a.actorKind === "local-operator" ||
+        a.actorKind === "browser" ||
+        (a.actorKind === "device" && a.grant?.capabilities.includes("operate")))
+    );
+  };
+  app.get(SettingsRoutes.list, (c) => {
+    const actor = settingsActor(c);
+    if (!actor.operator) return fail(c, 403, "human_only", "Operator required");
+    c.header("cache-control", "no-store");
+    return c.json(windows.list(actor));
+  });
+  app.post(SettingsRoutes.stream, limitBody(1024), async (c) => {
+    if (!isWindow(c)) return fail(c, 403, "forbidden", "Workbench connection required");
+    const input = z
+      .object({ key: z.string().min(20).max(200), target: SettingsTarget })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Invalid target");
+    const { key, target } = input.data;
+    const owner = settingsActor(c).owner;
+    const grantId = grantOf(c)?.id;
+    const active = () =>
+      !c.req.raw.signal.aborted &&
+      (!grantId || Boolean(host.devices.liveGrant(grantId)?.capabilities.includes("operate")));
+    c.header("cache-control", "no-store");
+    return streamSSE(c, async (stream) => {
+      const disconnect = windows.connect({
+        active,
+        owner,
+        key,
+        target: { ...target, remote: !!grantId },
+        send: (m) => stream.writeSSE({ data: JSON.stringify(m) }),
+      });
+      let end = () => {};
+      const done = new Promise<void>((resolve) => {
+        end = resolve;
+      });
+      stream.onAbort(() => end());
+      c.req.raw.signal.addEventListener("abort", end, { once: true });
+      const timer = setInterval(() => {
+        if (!active()) {
+          end();
+          return;
+        }
+        void stream.write(": keepalive\n\n").catch(() => end());
+      }, 15000);
+      try {
+        await stream.writeSSE({ data: "ready" });
+        await done;
+      } finally {
+        clearInterval(timer);
+        c.req.raw.signal.removeEventListener("abort", end);
+        disconnect();
+      }
+    });
+  });
+  app.post(SettingsRoutes.authorize, limitBody(1024), async (c) => {
+    const data = z.object({ key: z.string(), requestId: z.string() }).safeParse(await c.req.json().catch(() => null));
+    if (!isWindow(c) || !data.success) return fail(c, 403, "forbidden", "Workbench connection required");
+    return c.json({ ok: windows.authorize(settingsActor(c).owner, data.data.key, data.data.requestId) });
+  });
+  app.post(SettingsRoutes.reply, limitBody(65536), async (c) => {
+    const input = z
+      .object({ key: z.string(), requestId: z.string(), reply: SettingsReply })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success || !isWindow(c)) return fail(c, 403, "forbidden", "Invalid reply");
+    const { key, requestId, reply } = input.data;
+    return c.json({ ok: windows.reply(settingsActor(c).owner, key, requestId, reply) });
+  });
+  app.post(SettingsRoutes.query, limitBody(256 * 1024), async (c) => {
+    const query = SettingsQuery.safeParse(await c.req.json().catch(() => null));
+    if (!query.success) return fail(c, 400, "invalid", "Invalid settings query");
+    c.header("cache-control", "no-store");
+    const actor = settingsActor(c);
+    return c.json(
+      await windows.request(actor, query.data, undefined, () => {
+        if (!actor.agentId) return actor.operator;
+        const live = host.agentAccess.verifyHeader(c.req.header("authorization") ?? "");
+        return (
+          !!live &&
+          live.agentId === actor.agentId &&
+          !live.scopeFence &&
+          host.runtime.activeTurnId(live.agentId) === actor.turn &&
+          (!live.readOnly || query.data.action === "get" || query.data.operation?.kind === "themes")
+        );
+      }),
+    );
+  });
+  app.post(SettingsRoutes.photo, limitBody(12 * 1024 * 1024), async (c) => {
+    const type = c.req.header("content-type") ?? "";
+    if (!settingsActor(c).operator || !/^image\/(jpeg|webp|png|gif|avif)$/.test(type))
+      return fail(c, 403, "forbidden", "Local photo required");
+    const ref = windows.stage(c.req.query("target") ?? "", new Uint8Array(await c.req.arrayBuffer()), type);
+    if (!ref) return fail(c, 409, "unavailable", "Photo target unavailable");
+    return c.json({ ref });
+  });
+  app.post(`${SettingsRoutes.photo}/take`, limitBody(1024), async (c) => {
+    const parsed = z
+      .object({ key: z.string(), requestId: z.string(), ref: z.string() })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!isWindow(c) || !parsed.success) return fail(c, 403, "forbidden", "Workbench connection required");
+    const { key, requestId, ref } = parsed.data;
+    const photo = windows.take(settingsActor(c).owner, key, requestId, ref);
+    if (!photo) return fail(c, 404, "not_found", "Photo expired");
+    return new Response(new Uint8Array(photo.bytes), {
+      headers: { "content-type": photo.type, "cache-control": "no-store", "x-content-type-options": "nosniff" },
+    });
+  });
+
+  app.get(Routes.librarySkillStorage, async (c) => {
+    if (!settingsActor(c).operator) return fail(c, 403, "human_only", "Local operator required");
+    c.header("cache-control", "no-store");
+    return c.json(await inspectSkillStorage(host.skillStore, repo.skillHistoryReferences(), c.req.raw.signal));
+  });
+  app.get("/api/library/consumers/:id", (c) => {
+    if (!settingsActor(c).operator) return fail(c, 403, "human_only", "Local operator required");
+    c.header("cache-control", "no-store");
+    const impact = libraryConsumers(repo, c.req.param("id"), host.scheduler.schedules());
+    if (!impact.head && !impact.sessions.length && !impact.companions.length)
+      return fail(c, 404, "not_found", "Entry unavailable");
+    return c.json(impact);
+  });
+  app.get(Routes.libraryResolution, (c) => {
+    const { workspaceId, executor, agentId } = c.req.query();
+    const principal = agentPrincipalOf(c);
+    if (!workspaceId || !executor || !allowedWorkspace(c, host, workspaceId) || !repo.workspace(workspaceId))
+      return fail(c, 404, "not_found", "Workspace not found");
+    if (!host.executors.info(executor)) return fail(c, 404, "not_found", "Executor not found");
+    const agent = agentId ? repo.agent(agentId) : null;
+    if (
+      agentId &&
+      (!agent ||
+        agent.workspaceId !== workspaceId ||
+        agent.executor !== executor ||
+        (principal && !host.agentAccess.agentVisible(principal, agentId)))
+    )
+      return fail(c, 404, "not_found", "No matching session");
+    c.header("cache-control", "no-store");
+    const captured = agent ? libraryAccountSnapshot(repo, agent) : null;
+    return c.json({
+      workspaceId,
+      executor,
+      entries: host.libraryCatalog.resolution(
+        workspaceId,
+        executor,
+        captured?.adoption?.entryRevisions,
+        captured?.profileId,
+      ),
+      adopted: agent ? (host.orchestration.agentContext(agent.id).adoption ?? null) : null,
+      pendingRefresh: !!captured?.adoption?.promptContextRefreshPending,
+    });
   });
 
   app.get(Routes.libraryEffective, (c) => {
@@ -3745,13 +4356,44 @@ export function createApp(
     return c.json(status);
   });
 
+  app.post(Routes.librarySkillRevisionExport, limitBody(8192), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const input = z
+      .strictObject({
+        entryId: z.string().min(1),
+        revision: z.number().int().positive(),
+        parent: z.string().trim().min(1),
+      })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Provide entryId, revision and parent folder");
+    try {
+      const { entryId, revision, parent } = input.data;
+      return c.json(host.skillsSource.exportRevision(entryId, revision, parent));
+    } catch (err) {
+      return fail(c, 400, "export_failed", err instanceof Error ? err.message : String(err));
+    }
+  });
+
+  app.post(Routes.libraryProjectSkillComparison, limitBody(2048), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    c.header("cache-control", "no-store");
+    const input = z
+      .strictObject({ problemId: z.string().min(1).max(160) })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Provide a current project conflict ID");
+    const diff = host.projectSync.compareProjectSkill(input.data.problemId);
+    return diff ? c.json(diff) : fail(c, 409, "library_changed", "The project comparison changed. Review again.");
+  });
+
   app.post(Routes.libraryNativeSyncResolve, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
     const body = z
       .object({
         problemId: z.string().min(1),
-        action: z.enum(["use_ramulus", "keep_mine", "import", "take_edits"]),
+        action: NativeSyncResolution,
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Provide problemId and a valid action");
@@ -3779,6 +4421,66 @@ export function createApp(
     } catch (err) {
       return fail(c, 400, "restore_failed", err instanceof Error ? err.message : String(err));
     }
+  });
+
+  // Every embedded request goes through the same Host identity, epoch and admin checks as the vault.
+  // The embedded Web app controls machine-wide settings, never expose it to workspace-scoped grants.
+  app.post(MagpieRoutes.web, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const grant = grantOf(c);
+    if (grant && grant.scope !== "full") return fail(c, 403, "forbidden", "Full Host access required");
+    if (
+      !z
+        .object({})
+        .strict()
+        .safeParse(await c.req.json().catch(() => null)).success
+    )
+      return fail(c, 400, "bad_request", "Invalid Magpie Web request");
+    const session = await host.magpie.openWeb().catch(() => null);
+    return session ? c.json(session) : fail(c, 503, "magpie_unavailable", "Magpie Web unavailable");
+  });
+
+  app.post(MagpieRoutes.request, limitBody(10 * 1024 * 1024), async (c) => {
+    const grant = grantOf(c);
+    if (grant && grant.scope !== "full") return fail(c, 403, "forbidden", "Full Host access required");
+    const body = MagpieWebRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return fail(c, 400, "bad_request", "Invalid Magpie Web request");
+    try {
+      const result = await host.magpie.web.request(body.data, c.req.raw.signal);
+      return result ? c.json(result) : fail(c, 410, "magpie_expired", "Magpie Web session expired");
+    } catch {
+      return fail(c, 502, "magpie_unavailable", "Magpie Web request failed");
+    }
+  });
+
+  // Only operators may request a native desktop launch.
+  app.post(MagpieRoutes.models, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const body = MagpieCatalogRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return fail(c, 400, "invalid_request", "Invalid Magpie binding");
+    try {
+      return c.json(await host.vault.magpieModels(body.data));
+    } catch (error) {
+      if (error instanceof SecretVaultError) throw error;
+      return fail(c, 502, "unavailable", "Cannot read Magpie models");
+    }
+  });
+
+  app.get(MagpieRoutes.status, async (c) => {
+    const status = await host.magpie.status();
+    const grant = grantOf(c);
+    const readOnly = c.get("access")?.externalPrincipal?.readOnly;
+    return c.json({
+      ...status,
+      canOpen: status.canOpen && !grant && !readOnly,
+      canEmbed: !!status.version && !readOnly && (!grant || grant.scope === "full"),
+    });
+  });
+
+  app.post(MagpieRoutes.handoff, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const body = MagpieHandoffRequest.safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return fail(c, 400, "bad_request", "Invalid Magpie handoff request");
+    c.header("cache-control", "no-store");
+    return c.json(await host.magpie.handoff(body.data));
   });
 
   app.get(Routes.libraryNativeInventory, async (c) => {
@@ -3894,6 +4596,22 @@ export function createApp(
     }
   });
 
+  app.post("/api/library/global-files/:executor/review", limitBody(600 * 1024), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const executor = ExecutorId.safeParse(c.req.param("executor"));
+    const input = GlobalFileChange.safeParse(await c.req.json().catch(() => null));
+    if (!executor.success || !input.success) return fail(c, 400, "invalid", "Invalid file request");
+    c.header("cache-control", "no-store");
+    try {
+      const result = host.nativeSync.reviewGlobalAgentFile(executor.data, input.data);
+      if (!result) return fail(c, 409, "command_conflict", "Instructions changed. Review again.");
+      return c.json(result);
+    } catch {
+      return fail(c, 400, "file_unavailable", "Check the executor and global instruction file");
+    }
+  });
+
   app.put("/api/library/global-files/:executor", limitBody(600 * 1024), async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
@@ -3939,15 +4657,32 @@ export function createApp(
     if (!preview) return fail(c, 400, "unsupported", "Unavailable project target");
     return c.json(preview);
   });
+  app.post(Routes.libraryCommandDiscovery, async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    c.header("cache-control", "no-store");
+    const parsed = z
+      .strictObject({ workspaceId: z.string().min(1).nullable() })
+      .safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid workspace");
+    return c.json(host.nativeSync.discoverCommands(parsed.data.workspaceId));
+  });
   app.post(Routes.libraryInstructionSetPreview, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
     c.header("cache-control", "no-store");
-    const parsed = z.object({ setId: z.string().min(1).max(64) }).safeParse(await c.req.json().catch(() => null));
+    const parsed = z
+      .object({ setId: z.string().min(1).max(64), composition: InstructionComposition.optional() })
+      .safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid instruction set");
     if (!host.repo.librarySettings().instructionSets.some((s) => s.id === parsed.data.setId))
       return fail(c, 409, "library_changed", "Instruction set no longer available");
-    return c.json(host.nativeSync.instructionSetPreview(parsed.data.setId));
+    try {
+      return c.json(host.nativeSync.instructionSetPreview(parsed.data.setId, parsed.data.composition));
+    } catch (e) {
+      if (e instanceof CommandError) return fail(c, 409, "library_changed", e.message);
+      throw e;
+    }
   });
 
   app.post(Routes.libraryMcpCheck, async (c) => {
@@ -4004,15 +4739,7 @@ export function createApp(
   app.post(Routes.libraryComposioConnectOAuth, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
-    const body = z
-      .object({
-        label: z.string().max(120).optional(),
-        targets: z.array(LibraryTarget).optional(),
-        replaceGlobalTargets: z.boolean().optional(),
-        companionId: z.string().nullable().optional(),
-        companionTarget: z.enum(["host_shared", "companion_scoped", "none"]).optional(),
-      })
-      .safeParse(await c.req.json().catch(() => ({})));
+    const body = ComposioOAuthInput.safeParse(await optionalJsonBody(c));
     try {
       if (!body.success) return fail(c, 400, "invalid", "Invalid connector settings");
       const flow = await host.composio.connectOAuth(body.data);
@@ -4025,16 +4752,7 @@ export function createApp(
   app.post(Routes.libraryComposioConnectApiKey, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
-    const body = z
-      .object({
-        apiKey: z.string().min(1).max(512),
-        userId: z.string().max(120).optional(),
-        targets: z.array(LibraryTarget).optional(),
-        replaceGlobalTargets: z.boolean().optional(),
-        companionId: z.string().nullable().optional(),
-        companionTarget: z.enum(["host_shared", "companion_scoped", "none"]).optional(),
-      })
-      .safeParse(await c.req.json().catch(() => null));
+    const body = ComposioApiKeyInput.safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Provide a valid Composio API key");
     try {
       return c.json(await host.composio.connectApiKey(body.data));
@@ -4046,8 +4764,9 @@ export function createApp(
   app.post(Routes.libraryComposioDisconnect, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
-    const body = z.object({ removeEntry: z.boolean().optional() }).safeParse(await c.req.json().catch(() => ({})));
-    return c.json(await host.composio.disconnect(body.success ? body.data : undefined));
+    const body = z.strictObject({ removeEntry: z.boolean().optional() }).safeParse(await optionalJsonBody(c));
+    if (!body.success) return fail(c, 400, "invalid", "Invalid disconnect options");
+    return c.json(await host.composio.disconnect(body.data));
   });
 
   app.post(Routes.libraryComposioAppConnect, async (c) => {
@@ -4076,10 +4795,11 @@ export function createApp(
     const denied = requireOperator(c);
     if (denied) return denied;
     const body = z
-      .object({ toolkits: z.array(z.string().min(1).max(80)).max(32).optional() })
-      .safeParse(await c.req.json().catch(() => ({})));
+      .strictObject({ toolkits: z.array(z.string().min(1).max(80)).max(32).optional() })
+      .safeParse(await optionalJsonBody(c));
     try {
-      return c.json(await host.composio.refreshApps(body.success ? body.data.toolkits : undefined));
+      if (!body.success) return fail(c, 400, "invalid", "Invalid app list");
+      return c.json(await host.composio.refreshApps(body.data.toolkits));
     } catch (err) {
       return fail(c, 400, "composio_refresh_error", err instanceof Error ? err.message : String(err));
     }
@@ -4113,13 +4833,31 @@ export function createApp(
     if (denied) return denied;
     const entry = host.repo.libraryEntry(c.req.param("id"));
     if (!entry) return fail(c, 404, "not_found", "MCP entry not found");
-    const body = z.object({ label: z.string().max(120).optional() }).safeParse(await c.req.json().catch(() => ({})));
+    const body = z.strictObject({ label: z.string().max(120).optional() }).safeParse(await optionalJsonBody(c));
+    if (!body.success) return fail(c, 400, "invalid", "Invalid sign-in options");
     try {
-      const flow = await host.mcpOAuth.startSignIn(entry, body.success ? body.data.label : undefined);
+      const flow = await host.mcpOAuth.startSignIn(entry, body.data.label);
       return c.json(flow);
     } catch (err) {
       return fail(c, 400, "oauth_error", err instanceof Error ? err.message : String(err));
     }
+  });
+
+  app.get("/api/library/mcp/:id/oauth/status/:flowId", (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const status = host.mcpOAuth.signInStatus(c.req.param("id"), c.req.param("flowId"));
+    if (!status) return fail(c, 404, "not_found", "Sign-in unavailable. Check the connected accounts.");
+    c.header("cache-control", "no-store");
+    return c.json(status);
+  });
+
+  app.post("/api/library/mcp/:id/oauth/cancel", limitBody(1024), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const body = z.strictObject({ flowId: z.string().min(1).max(80) }).safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return fail(c, 400, "invalid", "Provide a pending authorization ID");
+    return c.json({ cancelled: host.mcpOAuth.cancelSignIn(c.req.param("id"), body.data.flowId) });
   });
 
   app.get("/api/library/mcp/:id/oauth/accounts", (c) => {
@@ -4267,6 +5005,7 @@ export function createApp(
         replaceExisting: z.boolean().optional(),
         linkLocal: z.boolean().optional(),
         coexistOnConflict: z.boolean().optional(),
+        reviewVersions: z.array(z.string().max(80)).max(500).optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
       })
       .safeParse(await c.req.json().catch(() => null));
@@ -4279,6 +5018,7 @@ export function createApp(
         ...(body.data.targets !== undefined ? { targets: body.data.targets } : {}),
         ...(body.data.replaceExisting !== undefined ? { replaceExisting: body.data.replaceExisting } : {}),
         ...(body.data.linkLocal !== undefined ? { linkLocal: body.data.linkLocal } : {}),
+        ...(body.data.reviewVersions ? { reviewVersions: body.data.reviewVersions } : {}),
         ...(body.data.coexistOnConflict !== undefined ? { coexistOnConflict: body.data.coexistOnConflict } : {}),
         operationId: body.data.operationId,
         signal: c.req.raw.signal,
@@ -4301,19 +5041,28 @@ export function createApp(
     if (denied) return denied;
     const body = z
       .object({
-        entryId: z.string().min(1),
+        previewEntryId: z.string().min(1).optional(),
+        entryId: z.string().min(1).optional(),
         replaceEdits: z.boolean().optional(),
+        preview: z.boolean().optional(),
+        reviewVersion: z.string().max(80).optional(),
+        expectedRevision: z.number().int().positive().optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
       })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Provide entryId");
+    const id = body.data.previewEntryId ?? body.data.entryId;
+    if (!id) return fail(c, 400, "invalid", "Provide entryId");
     try {
-      const res = await host.skillsSource.applyUpdate(body.data.entryId, {
+      const res = await host.skillsSource.applyUpdate(id, {
+        ...(body.data.previewEntryId || body.data.preview ? { preview: true } : {}),
+        ...(body.data.reviewVersion ? { reviewVersion: body.data.reviewVersion } : {}),
         ...(body.data.replaceEdits ? { replaceEdits: true } : {}),
+        ...(body.data.expectedRevision ? { expectedRevision: body.data.expectedRevision } : {}),
         operationId: body.data.operationId,
         signal: c.req.raw.signal,
       });
-      host.onLibraryChanged();
+      if (res.updated) host.onLibraryChanged();
       return c.json(res);
     } catch (err) {
       return fail(c, 400, "update_failed", err instanceof Error ? err.message : String(err));
@@ -4361,15 +5110,36 @@ export function createApp(
     }
   });
 
+  app.post("/api/library/skills/:id/file/review", limitBody(600 * 1024), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const input = SkillFileChange.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Invalid Skill file change");
+    const entry = host.repo.libraryEntry(c.req.param("id"));
+    if (!entry || entry.resource.kind !== "skill") return fail(c, 404, "not_found", "Skill entry not found");
+    try {
+      const result = host.skillStore.changeFile({ ...entry, resource: entry.resource }, input.data, (resource) => {
+        host.repo.write(() => {
+          host.repo.saveLibraryEntry({ ...entry, resource, revision: entry.revision + 1, updatedAt: Date.now() });
+        });
+      });
+      if (!result) return fail(c, 409, "command_conflict", "Skill file changed. Review again.");
+      if (result.result === "written" || result.result === "deleted") host.onLibraryChanged();
+      return c.json(result);
+    } catch {
+      return fail(c, 400, "skill_file_failed", "Check the Skill file path, size and edit permissions");
+    }
+  });
+
   app.put("/api/library/skills/:id/file", limitBody(600 * 1024), async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
-    const entry = host.repo.libraryEntry(c.req.param("id"));
-    if (!entry || entry.resource.kind !== "skill") return fail(c, 404, "not_found", "Skill entry not found");
     const body = z
       .object({ path: z.string().min(1), text: z.string(), expectedHash: z.string().optional() })
       .safeParse(await c.req.json().catch(() => null));
     if (!body.success) return fail(c, 400, "invalid", "Provide path and text");
+    const entry = host.repo.libraryEntry(c.req.param("id"));
+    if (!entry || entry.resource.kind !== "skill") return fail(c, 404, "not_found", "Skill entry not found");
     try {
       const written = host.skillStore.writeFile(
         entry as typeof entry & { resource: Extract<typeof entry.resource, { kind: "skill" }> },
@@ -4450,11 +5220,22 @@ export function createApp(
   app.post("/api/library/projects/:workspaceId/apply", limitBody(2 * 1024 * 1024), async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
-    const body = ProjectExportBundle.safeParse(await c.req.json().catch(() => null));
+    const json = await c.req.json().catch(() => null);
+    const request = ProjectApplyRequest.safeParse(json);
+    if (request.success) {
+      try {
+        const result = host.projectSync.reviewProject(c.req.param("workspaceId"), request.data);
+        if (result.applied) host.onLibraryChanged();
+        return c.json(result);
+      } catch (error) {
+        return fail(c, 409, "project_apply_failed", error instanceof Error ? error.message : String(error));
+      }
+    }
+    const body = ProjectExportBundle.safeParse(json);
     if (!body.success) return fail(c, 400, "invalid", body.error.issues[0]?.message ?? "Invalid project bundle");
     try {
       const res = host.projectSync.applyProject(c.req.param("workspaceId"), body.data);
-      host.onLibraryChanged();
+      if (res.applied) host.onLibraryChanged();
       return c.json(res);
     } catch (err) {
       return fail(c, 400, "project_apply_failed", err instanceof Error ? err.message : String(err));
@@ -4478,6 +5259,363 @@ export function createApp(
     } catch (err) {
       return fail(c, 400, "project_import_failed", err instanceof Error ? err.message : String(err));
     }
+  });
+
+  const pluginUnavailable = (c: Context<HostEnv>) => {
+    c.header("cache-control", "no-store");
+    return fail(c, 404, "unsupported_channel", "Plugin request could not be completed");
+  };
+  if (!pluginPreview) app.all("/api/plugins/*", pluginUnavailable);
+
+  // Resolving by Agent ID alone after an await could attach an old request
+  // to a newly opened native session for the same Agent.
+  const checkPluginSession = (c: Context<HostEnv>) => {
+    const agent = agentPrincipalOf(c);
+    if (!agent) return;
+    const live = host.agentAccess.verifyHeader(c.req.header("authorization"));
+    if (
+      !live ||
+      live.agentId !== agent.agentId ||
+      live.workspaceId !== agent.workspaceId ||
+      live.scopeFence ||
+      live.permissionMode !== agent.permissionMode
+    )
+      throw new CommandError("agent_scope_forbidden", "Plugin session changed");
+  };
+  // A paired credential authenticates the device but cannot prove its distribution.
+  // New routes stay private until explicitly included in the built-in view's protocol.
+  const pluginReader = (c: Context<HostEnv>, surface?: "catalog" | "run" | "changes") => {
+    c.header("cache-control", "no-store");
+    const access = c.get("access");
+    const workspace = c.req.query("workspaceId") ?? "";
+    if (
+      !access ||
+      access.externalPrincipal ||
+      access.companionPrincipal ||
+      (access.actorKind === "device" && (!surface || !access.grant)) ||
+      (!surface && access.agentPrincipal && host.pluginService.restrictedAgent(access.authorityId, workspace)) ||
+      !workspace ||
+      !allowedWorkspace(c, host, workspace) ||
+      (access.grant && (!access.grant.capabilities.includes("read") || !usableWorkspace(host, access.grant, workspace)))
+    )
+      throw new CommandError("not_found", "Workspace unavailable");
+    return { id: access.authorityId, workspace };
+  };
+  const runtimeReader = async (c: Context<HostEnv>, surface?: "catalog") => {
+    const { id, workspace } = pluginReader(c, surface);
+    const access = c.get("access");
+    if (
+      access?.actorKind !== "device" &&
+      (!access?.agentPrincipal || !host.pluginService.restrictedAgent(id, workspace))
+    ) {
+      const ready = host.pluginService.prepareRuntime(surface ? workspace : undefined);
+      if (ready) {
+        await ready;
+        checkPluginSession(c);
+        return pluginReader(c, surface);
+      }
+    }
+    return { id, workspace };
+  };
+  app.get(Routes.pluginCapabilities, async (c) => {
+    c.header("cache-control", "no-store");
+    const access = c.get("access");
+    if (
+      !access ||
+      access.externalPrincipal ||
+      access.companionPrincipal ||
+      (access.actorKind === "device" && !access.grant?.capabilities.includes("read"))
+    )
+      throw new CommandError("not_found", "Workspace unavailable");
+    const capabilities = await host.pluginService.capabilities(
+      access.actorKind === "device" ? undefined : access.authorityId,
+      access.agentPrincipal?.workspaceId,
+    );
+    checkPluginSession(c);
+    return c.json(capabilities);
+  });
+  app.get(Routes.pluginTools, async (c) => {
+    const { id, workspace } = await runtimeReader(c, "catalog");
+    return c.json(host.pluginService.agentTools(id, workspace, c.req.query("actionDocs") === "1"));
+  });
+  app.get(Routes.pluginGuide, async (c) => {
+    const { id, workspace } = await runtimeReader(c, "catalog");
+    const installationId = c.req.query("installationId") ?? "";
+    const actionId = c.req.query("actionId") ?? "";
+    const generation = Number(c.req.query("generation"));
+    if (!installationId || !actionId || !Number.isSafeInteger(generation) || generation < 1)
+      return fail(c, 400, "invalid", "Invalid plugin guide reference");
+    c.header("Cache-Control", "private, no-store");
+    return c.json(host.pluginService.guide(id, workspace, installationId, actionId, generation));
+  });
+  const actionAvailability = (c: Context<HostEnv>) => {
+    const nodes = c.req.query("viewNodes");
+    return {
+      actionDocs: c.req.query("actionDocs") === "1",
+      extensions: c.req.query("extensions") === "1",
+      textActions: true,
+      restoreStatus: true,
+      recoveryInfo: true,
+      runTrace: true,
+      ...(nodes === undefined ? {} : { nodes: new Set(nodes.length <= 256 ? nodes.split(",") : []) }),
+    };
+  };
+  app.get(Routes.pluginInstallations, async (c) => {
+    const { id, workspace } = await runtimeReader(c, "catalog");
+    return c.json(host.pluginService.list(id, workspace, c.req.query("cursor"), true, actionAvailability(c)));
+  });
+  app.post(Routes.pluginTextTrial, limitBody(104 * 1024), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginTextRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid text trial");
+    return c.json(await host.pluginService.textTrial(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginModelReview, limitBody(8192), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginModelInput.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid review request");
+    return c.json(await host.pluginService.reviewModel(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPullTarget, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid run reference");
+    return c.json(await host.pluginService.pullTarget(id, workspace, parsed.data.runId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPullReview, limitBody(65536), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginPullRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid draft request");
+    return c.json(await host.pluginService.reviewPull(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginMeasureTargets, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginMeasurementRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid measurement request");
+    c.header("Cache-Control", "private, no-store");
+    const { installationId, actionId } = parsed.data;
+    return c.json(await host.pluginService.measureTargets(id, workspace, installationId, actionId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPushTarget, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid run reference");
+    c.header("Cache-Control", "private, no-store");
+    return c.json(await host.pluginService.pushTarget(id, workspace, parsed.data.runId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginPushReview, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginPushRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid push request");
+    c.header("Cache-Control", "private, no-store");
+    return c.json(await host.pluginService.reviewPush(id, workspace, parsed.data, c.req.raw.signal));
+  });
+
+  app.get(Routes.pluginTurnHooks, async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    return c.json(host.pluginService.automations.list(id, workspace, "turnHook"));
+  });
+  app.post(Routes.pluginTurnHookReview, limitBody(8192), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginTurnHookRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin turn hook");
+    return c.json(host.pluginService.automations.review(id, workspace, parsed.data));
+  });
+  app.get(Routes.pluginAutomations, async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    return c.json(host.pluginService.automations.list(id, workspace));
+  });
+  app.post(Routes.pluginAutomationReview, limitBody(8192), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginAutomationRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin schedule");
+    return c.json(host.pluginService.automations.review(id, workspace, parsed.data));
+  });
+  app.post(Routes.pluginTaskReview, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginTaskRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid task reference");
+    return c.json(await host.pluginService.reviewTest(id, workspace, parsed.data.runId, c.req.raw.signal));
+  });
+  app.post(Routes.pluginWorkspaceReview, limitBody(4096), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    const parsed = PluginWorkspaceReviewRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid workspace review");
+    return c.json(await host.pluginService.reviewWorkspaceBatch(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginSelectionReview, limitBody(270336), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    const parsed = PluginSelectionRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid plugin selection");
+    return c.json(await host.pluginService.reviewSelection(id, workspace, parsed.data, c.req.raw.signal));
+  });
+  app.get(Routes.pluginActivity, (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.activity(id, workspace, c.req.query("agentId") ?? "", true, true, true));
+  });
+  app.get("/api/plugins/installations/:installation/details", async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    return c.json(host.pluginService.details(id, workspace, c.req.param("installation"), true, actionAvailability(c)));
+  });
+  app.get("/api/plugins/installations/:installation/actions/:action", async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    return c.json(
+      host.pluginService.describe(
+        id,
+        workspace,
+        c.req.param("installation"),
+        c.req.param("action"),
+        actionAvailability(c),
+      ),
+    );
+  });
+  app.get("/api/plugins/runs/:run", async (c) => {
+    const { id, workspace } = pluginReader(c, "run");
+    return c.json(await host.pluginService.checkedRun(id, workspace, c.req.param("run"), c.req.raw.signal));
+  });
+  app.get(Routes.pluginPageProgram, (c) => {
+    const { id, workspace } = pluginReader(c);
+    c.header("Cache-Control", "private, no-store");
+    return c.json(
+      host.pluginService.pageProgram(
+        id,
+        workspace,
+        c.req.query("runId") ?? "",
+        Number(c.req.query("generation")),
+        Number(c.req.query("revision")),
+      ),
+    );
+  });
+  app.get("/api/plugins/activity/:agent/drafts", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.conversationDrafts(id, workspace, c.req.param("agent")));
+  });
+  app.get(Routes.pluginDrafts, (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.drafts(id, workspace));
+  });
+  app.get("/api/plugins/drafts/:draft/revisions/:revision/source", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(
+      host.pluginService.exportSource(id, workspace, c.req.param("draft"), Number(c.req.param("revision"))),
+    );
+  });
+  app.post(Routes.pluginSync, limitBody(4096), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (id !== "local-operator" || !isJson(c)) return fail(c, 404, "not_found", "Unavailable");
+    const query = PluginSyncQuery.safeParse(await c.req.json().catch(() => null));
+    if (!query.success) return fail(c, 400, "invalid", "Invalid request");
+    return c.json(await host.pluginService.sync.query(id, workspace, query.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginDirectory, limitBody(1024), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (id !== "local-operator" || !isJson(c)) return fail(c, 404, "not_found", "Unavailable");
+    const ref = PluginDirectoryQuery.safeParse(await c.req.json().catch(() => null));
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    return c.json(await host.pluginService.directory(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginRegistry, limitBody(2048), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
+    const body = await c.req.json().catch(() => null);
+    const ref = typeof body === "string" ? PluginRegistryMode.safeParse(body) : PluginRegistrySelection.safeParse(body);
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    return c.json(await host.pluginService.registry(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginGithubSource, limitBody(4096), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    c.header("Cache-Control", "private, no-store");
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
+    const ref = PluginGithubLink.safeParse(await c.req.json().catch(() => null));
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    return c.json(await host.pluginService.prepareGithub(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.post(Routes.pluginSourceComparison, limitBody(1024), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source comparison");
+    const ref = PluginSourceComparison.safeParse(await c.req.json().catch(() => null));
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source comparison");
+    return c.json(await host.pluginService.compareSource(id, workspace, ref.data, c.req.raw.signal));
+  });
+  app.delete(Routes.pluginSourceImport, limitBody(1024), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid source");
+    const ref = PluginImportTicket.pick({ handle: true, sourceDigest: true }).safeParse(
+      await c.req.json().catch(() => null),
+    );
+    if (!ref.success) return fail(c, 400, "invalid", "Invalid source");
+    host.pluginService.releaseSource(id, workspace, ref.data);
+    return c.json(true);
+  });
+  app.post(Routes.pluginSourceImport, limitBody(pluginBundleBytes), async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    if (!isJson(c)) return fail(c, 400, "invalid", "Invalid plugin source");
+    const bytes = await c.req.arrayBuffer();
+    let raw: string;
+    try {
+      raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    } catch {
+      return fail(c, 400, "invalid", "Invalid plugin source");
+    }
+    return c.json(host.pluginService.prepareSource(id, workspace, raw));
+  });
+  app.get("/api/plugins/drafts/:draft/editing", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.editingBase(id, workspace, c.req.param("draft")));
+  });
+  app.get("/api/plugins/drafts/:draft/activity", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(
+      host.pluginService.draftActivity(id, workspace, c.req.param("draft"), true, c.req.query("agentId"), true),
+    );
+  });
+  app.get("/api/plugins/drafts/:draft/revisions/:revision", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(
+      host.pluginService.revision(
+        id,
+        workspace,
+        c.req.param("draft"),
+        Number(c.req.param("revision")),
+        c.req.query("path"),
+      ),
+    );
+  });
+  app.get("/api/plugins/drafts/:draft", (c) => {
+    const { id, workspace } = pluginReader(c);
+    return c.json(host.pluginService.draft(id, workspace, c.req.param("draft")));
+  });
+  app.get("/api/plugins/proposals/:proposal", async (c) => {
+    const { id, workspace } = await runtimeReader(c);
+    return c.json(host.pluginService.proposal(id, workspace, c.req.param("proposal"), true));
+  });
+  app.post("/api/plugins/drafts/:draft/blobs", limitBody(256 * 1024), async (c) => {
+    const { id, workspace } = pluginReader(c);
+    let source: string;
+    try {
+      // Hash exactly the UTF-8 file the author saved, including a leading BOM.
+      source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await c.req.arrayBuffer());
+    } catch {
+      return fail(c, 400, "invalid", "Invalid UTF-8 plugin source");
+    }
+    checkPluginSession(c);
+    return c.json(host.pluginService.upload(id, workspace, c.req.param("draft"), source));
+  });
+  app.get(Routes.pluginChanges, (c) => {
+    const { id, workspace } = pluginReader(c, "changes");
+    const since = Number(c.req.query("since") ?? "0");
+    if (!Number.isSafeInteger(since) || since < 0) return fail(c, 400, "invalid", "Invalid plugin cursor");
+    return c.json(host.pluginService.changes(id, workspace, since));
   });
 
   // ── Claude / Codex / Pi Plugin Bundles (operator-only) ──
@@ -4515,6 +5653,17 @@ export function createApp(
     }
   });
 
+  app.post(Routes.libraryPluginChange, limitBody(2048), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    const change = PluginChange.safeParse(await c.req.json().catch(() => null));
+    if (!change.success) return fail(c, 400, "invalid", "Invalid plugin change");
+    c.header("cache-control", "no-store");
+    const impact = await host.libraryPlugins.review(change.data, c.req.raw.signal);
+    if (impact.status === "applied") host.onLibraryChanged();
+    return c.json(impact);
+  });
+
   app.post(Routes.libraryPluginsInstall, async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
@@ -4522,6 +5671,8 @@ export function createApp(
       .object({
         source: z.string().trim().min(1),
         names: z.array(z.string().min(1)).optional(),
+        reviewVersions: z.array(z.string().length(64)).min(1).max(512).optional(),
+        workspaceId: z.string().min(1).optional(),
         executors: z.array(ExecutorId).optional(),
         replaceExisting: z.boolean().optional(),
         operationId: z.string().trim().min(1).max(128).optional(),
@@ -4531,7 +5682,9 @@ export function createApp(
     try {
       const res = await host.libraryPlugins.install({
         source: body.data.source,
+        ...(body.data.workspaceId ? { workspaceId: body.data.workspaceId } : {}),
         ...(body.data.names ? { names: body.data.names } : {}),
+        ...(body.data.reviewVersions ? { reviewVersions: body.data.reviewVersions } : {}),
         ...(body.data.executors ? { executors: body.data.executors } : {}),
         ...(body.data.replaceExisting ? { replaceExisting: true } : {}),
         operationId: body.data.operationId,
@@ -4540,6 +5693,7 @@ export function createApp(
       host.onLibraryChanged();
       return c.json(res);
     } catch (err) {
+      if (err instanceof CommandError) throw err;
       return fail(c, 400, "install_failed", err instanceof Error ? err.message : String(err));
     }
   });
@@ -4557,6 +5711,7 @@ export function createApp(
       host.onLibraryChanged();
       return c.json(updated);
     } catch (err) {
+      if (err instanceof CommandError) throw err;
       return fail(c, 400, "update_failed", err instanceof Error ? err.message : String(err));
     }
   });
@@ -5213,11 +6368,67 @@ export function createApp(
   });
 
   // ── orchestration, graph & search queries ──
+  app.get(Routes.launchResolution, (c) => {
+    const { workspaceId, executor, surface, ...options } = c.req.query();
+    if (!workspaceId || !allowedWorkspace(c, host, workspaceId) || !repo.workspace(workspaceId))
+      return fail(c, 404, "not_found", "Workspace unavailable");
+    const mode = LaunchSurface.safeParse(surface);
+    const input = LaunchOptions.safeParse(options);
+    if (!mode.success || !input.success) return fail(c, 400, "invalid", "Unsupported launch request");
+    if (mode.data.startsWith("companion") && !settingsActor(c).operator)
+      return fail(c, 403, "human_only", "Operator required");
+    const principal = agentPrincipalOf(c);
+    const parent = input.data.fromAgent ? repo.agent(input.data.fromAgent) : null;
+    if (
+      input.data.fromAgent &&
+      (!parent ||
+        !allowedWorkspace(c, host, parent.workspaceId) ||
+        (principal && !host.agentAccess.agentVisible(principal, parent.id)))
+    )
+      return fail(c, 404, "not_found", "Source Agent unavailable");
+    c.header("cache-control", "no-store");
+    return c.json(previewLaunch(host, workspaceId, executor, mode.data, input.data, parent, principal ?? null));
+  });
+
+  app.post("/api/agents/:id/identity", limitBody(4096), async (c) => {
+    if (!settingsActor(c).operator) return fail(c, 403, "human_only", "Local operator required");
+    const agent = repo.agent(c.req.param("id"));
+    if (!agent) return fail(c, 404, "not_found", "Agent not found");
+    const input = IdentityRequest.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "invalid", "Invalid identity request");
+    c.header("cache-control", "no-store");
+    return c.json(sessionIdentity(repo, host.runtime, agent, input.data, host.authResolver));
+  });
+  app.get("/api/agents/:id/config", (c) => {
+    const id = c.req.param("id"),
+      agent = repo.agent(id),
+      principal = agentPrincipalOf(c);
+    if (
+      !agent ||
+      !allowedWorkspace(c, host, agent.workspaceId) ||
+      (principal && !host.agentAccess.agentVisible(principal, id))
+    )
+      return fail(c, 404, "not_found", "Agent not found");
+    c.header("cache-control", "no-store");
+    return c.json(sessionConfig(repo, agent, host.runtime.hasActiveTurn(id)));
+  });
   app.get("/api/agents/:id/context", (c) => {
     const id = c.req.param("id");
     const agent = repo.agent(id);
     if (!agent || !allowedWorkspace(c, host, agent.workspaceId)) return fail(c, 404, "not_found", "Agent not found");
-    return c.json(host.orchestration.agentContext(id));
+    return c.json(host.orchestration.agentContext(id, !agentPrincipalOf(c)));
+  });
+
+  app.get("/api/agents/:id/skills/:name", (c) => {
+    if (agentPrincipalOf(c))
+      return fail(c, 403, "agent_scope_forbidden", "Skill snapshots are reserved for client UIs");
+    const agent = repo.agent(c.req.param("id"));
+    if (!agent || !allowedWorkspace(c, host, agent.workspaceId)) return fail(c, 404, "not_found", "Agent not found");
+    const { adoption } = libraryAccountSnapshot(repo, agent);
+    const skill = adoption?.skills.find((entry) => entry.name === c.req.param("name"));
+    if (!skill) return fail(c, 404, "not_found", "Skill not found");
+    c.header("cache-control", "no-store");
+    return c.json({ text: skill.text });
   });
 
   app.get("/api/agents/:id/context-detail", (c) => {
@@ -5452,7 +6663,7 @@ export function createApp(
     const agent = agentPrincipalOf(c);
     const companion = companionPrincipalOf(c);
     if (companion)
-      return c.json(visibleReports(reports, (id) => host.agentAccess.companionAgentVisible(companion, id)));
+      return c.json(reports.filter((report) => host.agentAccess.companionReportVisible(companion, report)));
     if (device) return c.json(visibleReports(reports, (id) => visibleAgent(host, device, id)));
     if (agent)
       return c.json(visibleReports(reports, (id) => host.agentAccess.agentVisible(agent, id), agent.rootAgentId));
@@ -5591,6 +6802,8 @@ export function createApp(
     const cliOpts = host.cliInstallOptions();
     const report = await buildDoctorReport({
       runtimeManager: host.runtimeManager,
+      // Older clients strictly decode the original runtime IDs in both rows and checks.
+      legacyRuntimes: c.req.query("catalog") !== "2",
       dataDir: host.config.dataDir,
       vaultSecurityLevel: host.vault.securityLevel,
       profileCatalog: host.profileCatalog,
@@ -5817,6 +7030,137 @@ export function createApp(
     const result = await host.runtimeManager.installRuntime(parsed.data, c.req.raw.signal);
     return c.json(result);
   });
+  app.get(SystemDoctorRoutes.nativeCli, async (c) => {
+    c.header("cache-control", "no-store");
+    // Distinguish commands available only through the SDK fallback.
+    const env = host.runtimeManager.resolveEnv(undefined, { includeAndroidSdk: false });
+    const ops = nativeOperations(host.runtimeManager);
+    // Older SDKs strictly decode the known ids, including active installs.
+    const extended = c.req.query("catalog") === "2";
+    const report = await inspectNativeCli(env, host.libraryCatalog.listSkills(), process.platform, extended);
+    const installation = ops.installation();
+    return c.json({
+      ...report,
+      instance: ops.instance,
+      plans: installPlans(env, process.platform, process.arch, extended),
+      ...(extended ? { batchInstall: true } : {}),
+      installation:
+        extended || (installation?.installing !== "batch" && !NativeUtility.safeParse(installation?.installing).success)
+          ? installation
+          : undefined,
+    });
+  });
+  app.get(NativeRoutes.inventory, async (c) => {
+    c.header("cache-control", "no-store");
+    const env = host.runtimeManager.resolveEnv();
+    const ops = nativeOperations(host.runtimeManager);
+    const report = await inventory(env, ops.instance, c.req.raw.signal, c.req.query("apple") === "1");
+    ops.screens.remember(env, report.devices);
+    return c.json(report);
+  });
+  app.post(NativeRoutes.read, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const parsed = NativeRead.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "bad_request", "Invalid device read");
+    try {
+      const env = host.runtimeManager.resolveEnv();
+      const screens = nativeOperations(host.runtimeManager).screens;
+      if (parsed.data.kind === "video") {
+        const frames = await videoDevice(env, parsed.data, c.req.raw.signal, screens);
+        c.header("content-type", NATIVE_VIDEO_TYPE);
+        c.header("cache-control", "no-store, no-transform");
+        return c.body(frames);
+      }
+      if (parsed.data.kind === "preview") {
+        const frames = await previewDevice(env, parsed.data.id, c.req.raw.signal, screens);
+        c.header("content-type", NATIVE_PREVIEW_TYPE);
+        return c.body(frames);
+      }
+      const output = await readDevice(env, parsed.data, c.req.raw.signal, screens);
+      if ("missingArtwork" in output) return c.body(null, 204);
+      if ("apps" in output || "snapshots" in output || "files" in output) return c.json(output);
+      if ("bytes" in output) {
+        const digest = createHash("sha256").update(output.bytes).digest("hex");
+        if (parsed.data.kind === "screen" && parsed.data.previous === digest) return c.body(null, 204);
+        c.header("etag", `"${digest}"`);
+        c.header("content-type", output.mime);
+        return c.body(new Uint8Array(output.bytes));
+      }
+      return c.json({ text: output.text });
+    } catch {
+      return fail(c, 409, "device_unavailable", "Device unavailable");
+    }
+  });
+  app.post(NativeRoutes.cancelUpload, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const key = NativeOperationKey.safeParse(await c.req.json().catch(() => null));
+    if (!key.success) return fail(c, 400, "bad_request", "Invalid upload key");
+    return c.json(nativeOperations(host.runtimeManager).cancelUpload(key.data));
+  });
+  app.post(NativeRoutes.upload, limitBody(NATIVE_FILE_MAX_BYTES + 4096), async (c) => {
+    c.header("cache-control", "no-store");
+    const form = isMultipart(c) ? await c.req.formData().catch(() => null) : null;
+    const metadata = form?.get("request");
+    const file = form?.get("file");
+    if (
+      typeof metadata !== "string" ||
+      metadata.length > 4096 ||
+      !file ||
+      typeof file === "string" ||
+      file.size > NATIVE_FILE_MAX_BYTES
+    )
+      return fail(c, 400, "bad_request", "Invalid device file");
+    let raw: unknown;
+    try {
+      raw = JSON.parse(metadata);
+    } catch {
+      return fail(c, 400, "bad_request", "Invalid upload request");
+    }
+    const parsed = NativeUpload.safeParse(raw);
+    if (!parsed.success) return fail(c, 400, "bad_request", "Invalid device file target");
+    const bytes = Buffer.from(await file.arrayBuffer());
+    if (c.req.raw.signal.aborted) return fail(c, 400, "bad_request", "Interrupted upload");
+    return c.json(nativeOperations(host.runtimeManager).upload(parsed.data, bytes, host.runtimeManager.resolveEnv()));
+  });
+  app.post(NativeRoutes.apk, limitBody(NATIVE_APK_MAX_BYTES + 4096), async (c) => {
+    c.header("cache-control", "no-store");
+    const form = isMultipart(c) ? await c.req.formData().catch(() => null) : null;
+    const metadata = form?.get("request");
+    const file = form?.get("apk");
+    if (
+      typeof metadata !== "string" ||
+      metadata.length > CONTROL_BODY_BYTES ||
+      !file ||
+      typeof file === "string" ||
+      file.size < 4 ||
+      file.size > NATIVE_APK_MAX_BYTES
+    )
+      return fail(c, 400, "bad_request", "Invalid APK upload");
+    let input: unknown;
+    try {
+      input = JSON.parse(metadata);
+    } catch {
+      return fail(c, 400, "bad_request", "Invalid APK request");
+    }
+    const parsed = NativeApkRequest.safeParse(input);
+    if (!parsed.success || !parsed.data.id.startsWith("android:"))
+      return fail(c, 400, "bad_request", "Invalid APK target");
+    const bytes = Buffer.from(await file.arrayBuffer());
+    if (bytes.readUInt32BE(0) !== 0x504b0304) return fail(c, 400, "bad_request", "Invalid APK");
+    return c.json(nativeOperations(host.runtimeManager).apk(parsed.data, bytes, host.runtimeManager.resolveEnv()));
+  });
+  app.post(NativeRoutes.perform, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const parsed = NativeRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "bad_request", "Invalid native action");
+    return c.json(await nativeOperations(host.runtimeManager).submit(parsed.data));
+  });
+  app.post(NativeRoutes.result, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const parsed = NativeOperationKey.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "bad_request", "Invalid operation key");
+    return c.json(nativeOperations(host.runtimeManager).result(parsed.data));
+  });
   app.get(SystemDoctorRoutes.cliStatus, (c) => {
     c.header("cache-control", "no-store");
     return c.json(host.getCliInstallStatus());
@@ -5859,10 +7203,8 @@ export function createApp(
     return c.json({ servers: await host.browser.discoverDevServers(ws.id, actor) });
   });
 
-  app.get("/api/agents/:id/conversation", (c) => {
+  app.get("/api/agents/:id/conversation", async (c) => {
     const id = c.req.param("id");
-    const agent = repo.agent(id);
-    if (!agent || !allowedWorkspace(c, host, agent.workspaceId)) return fail(c, 404, "not_found", "Agent not found");
     const aroundRaw = c.req.query("aroundTurn");
     const afterRaw = c.req.query("afterTurn");
     const beforeRaw = c.req.query("beforeTurn");
@@ -5872,7 +7214,6 @@ export function createApp(
     const includeAgentParam = c.req.query("includeAgent");
     const compactParam = c.req.query("compact");
     const incrementalParam = c.req.query("incremental");
-    const includeAgent = includeAgentParam === "1" || includeAgentParam === "true" || agent.archived;
     const compact = compactParam === "1" || compactParam === "true";
     const incremental = incrementalParam === "1" || incrementalParam === "true";
     const aroundTurn = aroundRaw !== undefined ? Number.parseInt(aroundRaw, 10) : undefined;
@@ -5880,41 +7221,54 @@ export function createApp(
     const beforeTurn = beforeRaw !== undefined ? Number.parseInt(beforeRaw, 10) : undefined;
     const limit = limitRaw !== undefined ? Number.parseInt(limitRaw, 10) : undefined;
     const maxBytes = maxBytesRaw === undefined ? undefined : Number(maxBytesRaw);
-    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024)) {
-      return fail(c, 400, "bad_request", "Invalid conversation byte budget");
-    }
     const sinceSeq = sinceSeqRaw !== undefined ? Number.parseInt(sinceSeqRaw, 10) : undefined;
-    const isCacheableConvRead =
-      sinceSeq === undefined && (!host.runtime.hasLiveConversationState(id) || beforeTurn !== undefined);
     let convEtag: string | null = null;
-    if (isCacheableConvRead) {
-      const currentSeqEarly = repo.lastSeq();
-      const agentSeq = repo.agentLastSeq(id);
-      const etagBasis = [
-        id,
-        agentSeq,
-        includeAgent ? agent.updatedAt : 0,
-        compact ? 1 : 0,
-        includeAgent ? 1 : 0,
-        aroundTurn ?? "",
-        afterTurn ?? "",
-        beforeTurn ?? "",
-        limit ?? "",
-        maxBytes ?? "",
-      ].join("|");
-      convEtag = `W/"conv-${createHash("sha256").update(etagBasis).digest("base64url").slice(0, 16)}"`;
-      if (etagMatches(c.req.header("if-none-match"), convEtag)) {
-        return c.body(null, 304, {
-          etag: convEtag,
-          "x-ramulus-seq": String(currentSeqEarly),
-          "cache-control": "private, no-cache",
-          vary: "Accept-Encoding",
-        });
+    const readConversation = repo.db.transaction((useWorker: boolean) => {
+      const storedAgent = repo.agent(id);
+      if (!storedAgent || !allowedWorkspace(c, host, storedAgent.workspaceId))
+        return { response: fail(c, 404, "not_found", "Agent not found") };
+      if (!relay && grantOf(c)) c.header("x-ramulus-instance-id", host.identity.identity.instanceId);
+      const scopedAgent = !!(agentPrincipalOf(c) || companionPrincipalOf(c));
+      const agent = scopedAgent ? agentWithoutAccounts(storedAgent) : storedAgent;
+      if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 1 || maxBytes > 4 * 1024 * 1024)) {
+        return { response: fail(c, 400, "bad_request", "Invalid conversation byte budget") };
       }
-    }
 
-    const payload = repo.db.transaction(() => {
+      const includeAgent = includeAgentParam === "1" || includeAgentParam === "true" || agent.archived;
+      // Agent metadata changes do not advance the conversation cursor. Validate the exact
+      // public envelope, including changes that preserve updatedAt.
+      const agentJson = includeAgent ? JSON.stringify(agent) : null;
       const currentSeq = repo.lastSeq();
+      const agentSeq = repo.agentLastSeq(id);
+      convEtag = null;
+      const isCacheableConvRead =
+        sinceSeq === undefined && (!host.runtime.hasLiveConversationState(id) || beforeTurn !== undefined);
+      if (isCacheableConvRead) {
+        const etagBasis = [
+          id,
+          agentSeq,
+          agentJson ?? 0,
+          scopedAgent ? "scoped" : "full",
+          compact ? 1 : 0,
+          includeAgent ? 1 : 0,
+          aroundTurn ?? "",
+          afterTurn ?? "",
+          beforeTurn ?? "",
+          limit ?? "",
+          maxBytes ?? "",
+        ].join("|");
+        convEtag = `W/"conv-${createHash("sha256").update(etagBasis).digest("base64url").slice(0, 16)}"`;
+        if (etagMatches(c.req.header("if-none-match"), convEtag)) {
+          return {
+            response: c.body(null, 304, {
+              etag: convEtag,
+              "x-ramulus-seq": String(currentSeq),
+              "cache-control": "private, no-cache",
+              vary: "Accept-Encoding",
+            }),
+          };
+        }
+      }
       if (
         aroundTurn === undefined &&
         afterTurn === undefined &&
@@ -5923,7 +7277,7 @@ export function createApp(
         Number.isSafeInteger(sinceSeq) &&
         sinceSeq >= 0 &&
         sinceSeq <= currentSeq &&
-        repo.agentLastSeq(id) <= sinceSeq &&
+        agentSeq <= sinceSeq &&
         !host.runtime.hasLiveConversationState(id)
       ) {
         return {
@@ -5962,13 +7316,13 @@ export function createApp(
               if (liveTurn && liveTurn.agentId === id) turnMap.set(liveTurn.id, liveTurn);
             }
           }
-          if (turnMap.size <= 20 && itemMap.size <= 200) {
+          if (fitsConversationDelta(turnMap.size, itemMap.size)) {
             const turns = [...turnMap.values()].sort((a, b) => a.index - b.index);
             const items = projectReadItems([...itemMap.values()], { compact });
             const removedItemIds = [...removedSet];
             return {
               agentId: id,
-              turns,
+              turns: turns.map(scopedAgent ? turnWithoutAccounts : projectAccountTurn),
               items,
               ...(removedItemIds.length > 0 ? { removedItemIds } : {}),
               ...(includeAgent ? { agent } : {}),
@@ -5984,11 +7338,38 @@ export function createApp(
         (beforeTurn !== undefined && Number.isFinite(beforeTurn)) ||
         (limit !== undefined && Number.isFinite(limit)) ||
         maxBytes !== undefined;
-      if (!hasPagination) {
+      const window = hasPagination
+        ? {
+            ...(aroundTurn !== undefined && Number.isFinite(aroundTurn) ? { aroundTurn } : {}),
+            ...(afterTurn !== undefined && Number.isFinite(afterTurn) ? { afterTurn } : {}),
+            ...(beforeTurn !== undefined && Number.isFinite(beforeTurn) ? { beforeTurn } : {}),
+            ...(limit !== undefined && Number.isFinite(limit) && limit > 0
+              ? { limit }
+              : maxBytes !== undefined
+                ? { limit: 40 }
+                : {}),
+          }
+        : null;
+      if (useWorker) {
+        return {
+          compactWorkerPlan: {
+            agentId: id,
+            scopedAgent,
+            agentJson,
+            agentSeq,
+            currentSeq,
+            window,
+            maxBytes,
+          },
+          seq: currentSeq,
+        };
+      }
+      if (!window) {
         const turns = repo.turns(id);
+        const projectedTurns = turns.map(scopedAgent ? turnWithoutAccounts : projectAccountTurn);
         return {
           agentId: id,
-          turns,
+          turns: projectedTurns,
           items: projectReadItems(host.runtimeItems(id), { compact }),
           ...(includeAgent ? { agent } : {}),
           hasMore: false,
@@ -5998,30 +7379,19 @@ export function createApp(
           seq: currentSeq,
         };
       }
-      let page = repo.turnsWindow(id, {
-        ...(aroundTurn !== undefined && Number.isFinite(aroundTurn) ? { aroundTurn } : {}),
-        ...(afterTurn !== undefined && Number.isFinite(afterTurn) ? { afterTurn } : {}),
-        ...(beforeTurn !== undefined && Number.isFinite(beforeTurn) ? { beforeTurn } : {}),
-        ...(limit !== undefined && Number.isFinite(limit) && limit > 0
-          ? { limit }
-          : maxBytes !== undefined
-            ? { limit: 40 }
-            : {}),
-      });
-      const anchor =
-        aroundTurn !== undefined && Number.isFinite(aroundTurn)
-          ? Math.max(
-              0,
-              page.turns.findLastIndex((turn) => turn.index <= aroundTurn),
-            )
-          : afterTurn !== undefined && Number.isFinite(afterTurn)
-            ? 0
-            : Math.max(0, page.turns.length - 1);
+      let page = repo.turnsWindow(id, window);
+      const anchor = conversationPageAnchor(page.turns, window);
       if (!compact && maxBytes !== undefined && page.turns.length > 1) {
         page = repo.fitConversationWindow(id, page, maxBytes, anchor);
       }
+      page = { ...page, turns: page.turns.map(scopedAgent ? turnWithoutAccounts : projectAccountTurn) };
       const includePendingFollowUps = beforeTurn === undefined && !page.hasNewer;
-      let items = projectReadItems(
+      if (compact && maxBytes !== undefined) {
+        const slice = compactConversationPage(host, id, page, anchor, maxBytes, includePendingFollowUps);
+        const preSerializedBody = serializeCompactConversationBody(id, slice, agentJson, currentSeq);
+        return { preSerializedBody: preSerializedBody as string | Uint8Array<ArrayBuffer>, seq: currentSeq };
+      }
+      const items = projectReadItems(
         host.runtimeItemsForTurns(
           id,
           page.turns.map((t) => t.id),
@@ -6029,102 +7399,52 @@ export function createApp(
         ),
         { compact },
       );
-      let preSerializedBody: string | null = null;
-      if (compact && maxBytes !== undefined && page.turns.length > 1) {
-        // Serialize each item and turn once to measure UTF-8 byte sizes, then reuse those strings
-        // for the HTTP response instead of letting `c.json()` run a second full `JSON.stringify`.
-        const itemJson = items.map((item) => JSON.stringify(item));
-        const turnJson = page.turns.map((turn) => JSON.stringify(turn));
-        const bytesByTurn = new Map<string, number>();
-        for (let i = 0; i < items.length; i++) {
-          const item = items[i];
-          const raw = itemJson[i];
-          if (!item || raw === undefined) continue;
-          bytesByTurn.set(item.turnId, (bytesByTurn.get(item.turnId) ?? 0) + Buffer.byteLength(raw));
-        }
-        const sizes = page.turns.map(
-          (turn, idx) => Buffer.byteLength(turnJson[idx] ?? "") + (bytesByTurn.get(turn.id) ?? 0),
-        );
-        let start = anchor;
-        let end = anchor;
-        let remaining = maxBytes - (sizes[anchor] ?? 0);
-        while (remaining > 0) {
-          const older = sizes[start - 1] ?? Infinity;
-          const newer = sizes[end + 1] ?? Infinity;
-          if (older > remaining && newer > remaining) break;
-          if (older <= remaining && (newer > remaining || anchor - start <= end - anchor)) {
-            start--;
-            remaining -= older;
-          } else {
-            end++;
-            remaining -= newer;
-          }
-        }
-        let keptTurnJson = turnJson;
-        let keptItemJson = itemJson;
-        if (start > 0 || end + 1 < page.turns.length) {
-          const sliced = page.turns.slice(start, end + 1);
-          keptTurnJson = turnJson.slice(start, end + 1);
-          const keptTurnIds = new Set(sliced.map((t) => t.id));
-          page = {
-            turns: sliced,
-            hasMore: page.hasMore || start > 0,
-            hasNewer: page.hasNewer || end + 1 < page.turns.length,
-            oldestTurnIndex: sliced[0]?.index ?? page.oldestTurnIndex,
-            newestTurnIndex: sliced.at(-1)?.index ?? page.newestTurnIndex,
-          };
-          const keepPending = beforeTurn === undefined && !page.hasNewer;
-          const nextItems: typeof items = [];
-          const nextItemJson: string[] = [];
-          for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-            const raw = itemJson[i];
-            if (!item || raw === undefined) continue;
-            if (
-              keptTurnIds.has(item.turnId) ||
-              (keepPending && item.kind === "follow_up" && item.status === "pending")
-            ) {
-              nextItems.push(item);
-              nextItemJson.push(raw);
-            }
-          }
-          items = nextItems;
-          keptItemJson = nextItemJson;
-        }
-        preSerializedBody =
-          `{"agentId":${JSON.stringify(id)},"turns":[${keptTurnJson.join(",")}],"items":[${keptItemJson.join(",")}]` +
-          (includeAgent ? `,"agent":${JSON.stringify(agent)}` : "") +
-          `,"hasMore":${page.hasMore},"oldestTurnIndex":${JSON.stringify(page.oldestTurnIndex)}` +
-          `,"hasNewer":${page.hasNewer},"newestTurnIndex":${JSON.stringify(page.newestTurnIndex)}` +
-          `,"seq":${currentSeq}}`;
+      return { agentId: id, ...page, items, ...(includeAgent ? { agent } : {}), seq: currentSeq };
+    });
+    const read = (useWorker: boolean) =>
+      options.hangWatchdog
+        ? options.hangWatchdog.withBlockingCall(
+            compact && maxBytes !== undefined ? "host.conversation.compactPage" : "host.conversation.read",
+            () => readConversation(useWorker),
+          )
+        : readConversation(useWorker);
+    let payload = read(compact);
+    let retried = false;
+    while ("compactWorkerPlan" in payload) {
+      const plan = payload.compactWorkerPlan;
+      const result = await compactConversationPageInWorker(host, plan).catch(() => null);
+      if (!result) {
+        // Older packages and in-memory databases can still serve the original read path.
+        payload = read(false);
+        continue;
       }
-      return {
-        preSerializedBody,
-        payload: {
-          agentId: id,
-          turns: page.turns,
-          items,
-          ...(includeAgent ? { agent } : {}),
-          hasMore: page.hasMore,
-          oldestTurnIndex: page.oldestTurnIndex,
-          hasNewer: page.hasNewer,
-          newestTurnIndex: page.newestTurnIndex,
-          seq: currentSeq,
-        },
-      };
-    })();
-    const resolvedPayload = "payload" in payload ? payload.payload : payload;
-    const preSerialized = "preSerializedBody" in payload ? payload.preSerializedBody : null;
+      const current = repo.agent(id);
+      if (!current || !allowedWorkspace(c, host, current.workspaceId))
+        return fail(c, 404, "not_found", "Agent not found");
+      const sameAgent =
+        plan.agentJson === null
+          ? !current.archived
+          : JSON.stringify(plan.scopedAgent ? agentWithoutAccounts(current) : current) === plan.agentJson;
+      if (!result.stale && sameAgent && repo.agentLastSeq(id) === plan.agentSeq) {
+        payload = { preSerializedBody: result.body, seq: plan.currentSeq };
+        break;
+      }
+      // A writer raced the handoff. Rebuild access, Agent, page, ETag and cursor in one
+      // transaction. Limit retries so a busy Agent cannot starve the read.
+      payload = read(!retried);
+      retried = true;
+    }
+    if ("response" in payload) return payload.response;
     if (convEtag) {
       c.header("etag", convEtag);
-      c.header("x-ramulus-seq", String(resolvedPayload.seq));
+      c.header("x-ramulus-seq", String(payload.seq));
       c.header("cache-control", "private, no-cache");
     }
-    if (preSerialized !== null) {
+    if ("preSerializedBody" in payload) {
       c.header("content-type", "application/json; charset=UTF-8");
-      return c.body(preSerialized, 200);
+      return c.body(payload.preSerializedBody, 200);
     }
-    return c.json(resolvedPayload);
+    return c.json(payload);
   });
 
   app.get("/api/agents/:id/items/:itemId", (c) => {
@@ -6223,17 +7543,20 @@ export function createApp(
       throw err;
     }
   };
-  const workspaceRoot = (c: Context<HostEnv>) => {
-    const ws = localWorkspace(c.req.param("id") ?? "");
+  const workspaceRoot = (c: Context<HostEnv>, ws = repo.workspaceLocation(c.req.param("id") ?? "")) => {
     const grant = grantOf(c);
-    if (!ws || !allowedWorkspace(c, host, ws.id) || (grant && !usableWorkspace(host, grant, ws.id))) {
+    if (
+      ws?.hostId !== host.hostId ||
+      !allowedWorkspace(c, host, ws.id) ||
+      (grant && !usableWorkspace(host, grant, ws.id))
+    ) {
       throw new FileAccessError(404, "Workspace not found");
     }
     return ws.path;
   };
-  const writableWorkspaceRoot = (c: Context<HostEnv>) => {
+  const writableWorkspaceRoot = (c: Context<HostEnv>, ws = repo.workspaceLocation(c.req.param("id") ?? "")) => {
     const grant = grantOf(c);
-    const root = workspaceRoot(c);
+    const root = workspaceRoot(c, ws);
     if (grant && !grant.capabilities.includes("operate")) {
       throw new FileAccessError(403, "Device grant does not include permission to modify files in this workspace", {
         code: "forbidden",
@@ -6336,16 +7659,43 @@ export function createApp(
       return fail(c, 403, "studio_forbidden", "Studio requires a local workspace");
     const parsed = StudioRequest.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "studio_invalid_request", "Invalid Studio request");
-    const read = parsed.data.action === "list" || parsed.data.action === "get";
+    const read =
+      parsed.data.action === "list" ||
+      parsed.data.action === "get" ||
+      parsed.data.action === "suggest" ||
+      parsed.data.action === "pictureWindows";
     const root = read ? workspaceRoot(c) : writableWorkspaceRoot(c);
     if (!access.agentPrincipal && parsed.data.action === "list" && !host.computerIpc.helloInfo())
       await host.computer.status(c.req.raw.signal).catch(() => null);
+    const timelineV2 = c.req.query("timelineV2") === "1";
+    const cursorEffects = c.req.query("cursorEffects") === "1";
+    const shortcuts = c.req.query("shortcutHints") === "1";
+    const fps120 =
+      c.req.query("fps120") === "1" ||
+      ("capture" in parsed.data && parsed.data.capture.fps === 120) ||
+      ("timeline" in parsed.data && parsed.data.timeline?.fps === 120);
     return c.json(
-      await studioFor(host).request(c.req.param("id"), root, parsed.data, {
-        kind: access.actorKind,
-        actorId: access.authorityId,
-        agentPrincipal: access.agentPrincipal ?? null,
-      }),
+      await studioResponse(
+        await studioFor(host).request(
+          c.req.param("id"),
+          root,
+          parsed.data,
+          {
+            kind: access.actorKind,
+            actorId: access.authorityId,
+            agentPrincipal: access.agentPrincipal ?? null,
+          },
+          cursorEffects,
+          fps120,
+          timelineV2,
+          shortcuts,
+        ),
+        cursorEffects,
+        !access.agentPrincipal && ["browser", "local-operator"].includes(access.actorKind),
+        fps120,
+        timelineV2,
+        shortcuts,
+      ),
     );
   });
   app.get("/api/workspaces/:id/studio/assets", async (c) => {
@@ -6394,19 +7744,60 @@ export function createApp(
       ),
     );
   });
-  app.post("/api/workspaces/:id/studio/camera", limitBody(256 * 1024 * 1024), async (c) => {
+  const cameraOperator = (c: Context<HostEnv>) => {
     const a = c.get("access");
-    if (!a || a.externalPrincipal || a.grant || !["browser", "local-operator"].includes(a.actorKind))
-      return fail(c, 403, "studio_forbidden", "Camera upload requires a local operator");
+    return a &&
+      !a.agentPrincipal &&
+      !a.companionPrincipal &&
+      !a.externalPrincipal &&
+      !a.grant &&
+      (a.actorKind === "browser" || a.actorKind === "local-operator")
+      ? a
+      : null;
+  };
+  app.post("/api/workspaces/:id/studio/camera/chunks", limitBody(studioCameraLimits.maxBytes), async (c) => {
+    const a = cameraOperator(c);
+    if (!a) return fail(c, 403, "studio_forbidden", "Camera upload requires a local operator");
     const root = writableWorkspaceRoot(c);
+    const binary = c.req.header("content-type") === "application/octet-stream";
+    const parsed = StudioCameraCommand.safeParse(
+      binary
+        ? await Promise.resolve()
+            .then(() => JSON.parse(c.req.header("x-studio-camera") ?? ""))
+            .catch(() => null)
+        : await c.req.json().catch(() => null),
+    );
+    if (!parsed.success || (parsed.data.action === "append") !== binary)
+      return fail(c, 400, "studio_camera_invalid", "Invalid camera command");
     return c.json(
-      await studioFor(host).camera(
+      await studioFor(host).cameraChunks(
         c.req.param("id"),
         root,
-        c.req.query("id") ?? "",
-        c.req.query("takeId") ?? "",
-        await c.req.arrayBuffer(),
-        Number(c.req.query("offsetMs")),
+        parsed.data,
+        { kind: a.actorKind, actorId: a.authorityId },
+        binary ? await c.req.arrayBuffer() : undefined,
+      ),
+    );
+  });
+  app.post("/api/workspaces/:id/studio/camera", limitBody(256 * 1024 * 1024), async (c) => {
+    if (!cameraOperator(c)) return fail(c, 403, "studio_forbidden", "Camera upload requires a local operator");
+    const root = writableWorkspaceRoot(c);
+    return c.json(
+      await studioResponse(
+        await studioFor(host).camera(
+          c.req.param("id"),
+          root,
+          c.req.query("id") ?? "",
+          c.req.query("takeId") ?? "",
+          await c.req.arrayBuffer(),
+          Number(c.req.query("offsetMs")),
+          c.req.query("timelineV2") === "1",
+        ),
+        c.req.query("cursorEffects") === "1",
+        true,
+        c.req.query("fps120") === "1",
+        c.req.query("timelineV2") === "1",
+        c.req.query("shortcutHints") === "1",
       ),
     );
   });
@@ -6557,8 +7948,10 @@ export function createApp(
   });
   app.get("/api/workspaces/:id/file", async (c) => {
     const reqPath = c.req.query("path") ?? "";
-    const content = await readText(fileSystemRoot(c, reqPath), reqPath);
-    const etag = `"${content.version}"`;
+    const content = await readText(fileSystemRoot(c, reqPath), reqPath, {
+      textPreview: c.req.query("preview") === "text",
+    });
+    const etag = `"${content.version}${content.previewTail === undefined ? "" : ":preview"}"`;
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return c.body(null, 304, { etag });
     }
@@ -6605,7 +7998,7 @@ export function createApp(
   });
   app.on(["GET", "HEAD"], "/api/workspaces/:id/attachments/hash/:sha256", (c) => {
     const wsId = c.req.param("id");
-    if (!localWorkspace(wsId) || !allowedWorkspace(c, host, wsId)) {
+    if (repo.workspaceLocation(wsId)?.hostId !== host.hostId || !allowedWorkspace(c, host, wsId)) {
       return fail(c, 404, "not_found", "Workspace not found");
     }
     const ref = host.attachments.findByHash(wsId, c.req.param("sha256"));
@@ -6652,7 +8045,7 @@ export function createApp(
 
   app.post("/api/workspaces/:id/attachments", limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
-    const ws = host.repo.workspace(wsId);
+    const ws = repo.workspaceLocation(wsId);
     if (!ws || ws.archived)
       return fail(
         c,
@@ -6660,7 +8053,7 @@ export function createApp(
         ws?.archived ? "archived" : "not_found",
         ws?.archived ? "Workspace is archived" : "Workspace not found",
       );
-    writableWorkspaceRoot(c);
+    writableWorkspaceRoot(c, ws);
     if (isMultipart(c)) {
       const form = await c.req.formData().catch(() => null);
       if (!form) return fail(c, 400, "bad_request", "Unable to parse upload form");
@@ -6808,13 +8201,7 @@ export function createApp(
             headers["repr-digest"] = `sha-256=:${Buffer.from(stored.ref.sha256, "hex").toString("base64")}:`;
           }
         }
-        const stream = fh.createReadStream({
-          start: parsed.start,
-          end: parsed.end,
-          signal: c.req.raw.signal,
-          autoClose: true,
-        });
-        const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+        const body = fileRangeBody(fh, parsed.start, parsed.end, c.req.raw.signal);
         handoff = true;
         return c.body(body, 206, headers);
       }
@@ -6823,13 +8210,7 @@ export function createApp(
         return c.body(null, 200, headers);
       }
       c.req.raw.signal.throwIfAborted();
-      const stream = fh.createReadStream({
-        start: 0,
-        end: size - 1,
-        signal: c.req.raw.signal,
-        autoClose: true,
-      });
-      const body = Readable.toWeb(stream) as ReadableStream<Uint8Array>;
+      const body = fileRangeBody(fh, 0, size - 1, c.req.raw.signal);
       handoff = true;
       return c.body(body, 200, headers);
     } finally {
@@ -7155,7 +8536,7 @@ export function createApp(
       if (query.part !== undefined && (!query.etag || !Number.isInteger(index) || index < 0 || index >= 27000)) {
         return fail(c, 400, "bad_request", "Invalid media part");
       }
-      const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+      const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
       const result = await readMediaPlayback(dirname(asset.filePath), basename(asset.filePath), {
         env: host.runtimeManager.resolveEnv(),
         signal: c.req.raw.signal,
@@ -7311,7 +8692,7 @@ export function createApp(
     const ifNoneMatch = c.req.header("if-none-match") ?? null;
     const rangeHeader = c.req.header("range") ?? null;
     const headOnly = c.req.method === "HEAD";
-    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
 
     const download = c.req.query("download") === "1";
     if (!download && c.req.query("variant") === "thumb") {
@@ -7354,7 +8735,9 @@ export function createApp(
       const denied = resumeDenied(c);
       if (denied) return denied;
     }
+    const expectedVersion = download ? c.req.query("expectedVersion") : undefined;
     const result = await openPreviewRange(root, rel, c.req.raw.signal, {
+      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
       wantReprDigest,
       rangeHeader,
       ifNoneMatch,
@@ -7440,7 +8823,7 @@ export function createApp(
     if (query.part !== undefined && (!query.etag || !Number.isInteger(index) || index < 0 || index >= 27000)) {
       return fail(c, 400, "bad_request", "Invalid media part");
     }
-    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier();
+    const freeRelay = relay && !isDirectPeerRequest(c.req.raw) && host.remoteAccess.isFreeRelayTier(c.req.raw);
     const result = await readMediaPlayback(root, query.path ?? "", {
       env: host.runtimeManager.resolveEnv(),
       signal: c.req.raw.signal,
@@ -7516,7 +8899,7 @@ export function createApp(
       etag,
     });
   });
-  app.post("/api/workspaces/:id/changes/stage", limitBody(CONTROL_BODY_BYTES), async (c) => {
+  app.post("/api/workspaces/:id/changes/stage", limitBody(COMMAND_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
     const root = writableWorkspaceRoot(c);
     const parsed = ChangesPathsInput.safeParse(await c.req.json().catch(() => ({})));
@@ -7526,7 +8909,7 @@ export function createApp(
     invalidateWorkspaceFiles(root, wsId, "git");
     return c.json(changes);
   });
-  app.post("/api/workspaces/:id/changes/unstage", limitBody(CONTROL_BODY_BYTES), async (c) => {
+  app.post("/api/workspaces/:id/changes/unstage", limitBody(COMMAND_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
     const root = writableWorkspaceRoot(c);
     const parsed = ChangesPathsInput.safeParse(await c.req.json().catch(() => ({})));
@@ -7536,7 +8919,7 @@ export function createApp(
     invalidateWorkspaceFiles(root, wsId, "git");
     return c.json(changes);
   });
-  app.post("/api/workspaces/:id/changes/discard", limitBody(CONTROL_BODY_BYTES), async (c) => {
+  app.post("/api/workspaces/:id/changes/discard", limitBody(COMMAND_BODY_BYTES), async (c) => {
     const wsId = c.req.param("id");
     const root = writableWorkspaceRoot(c);
     const parsed = ChangesDiscardInput.safeParse(await c.req.json().catch(() => null));
@@ -7729,6 +9112,12 @@ export function createApp(
     if (!parsed.success)
       return fail(c, 400, "invalid_command", formatZodIssue(parsed.error, "Invalid command parameters"));
     const access = c.get("access");
+    if (unavailablePluginCommand(parsed.data)) return pluginUnavailable(c);
+    if (isPluginCommand(parsed.data)) {
+      if (!access || access.externalPrincipal || !allowedWorkspace(c, host, parsed.data.workspaceId))
+        return fail(c, 403, "forbidden", "Workspace unavailable");
+      checkPluginSession(c);
+    }
     const cmdAuditMeta = {
       action: parsed.data.type,
       resourceType: "command",
@@ -7778,11 +9167,34 @@ export function createApp(
     if (!policyDecision.allowed) {
       return auditDeny(c, 403, policyDecision.code, policyDecision.message, cmdAuditMeta);
     }
+    const initialWindowKey =
+      isWindow(c) &&
+      (parsed.data.type === "agent.create" || parsed.data.type === "agent.send") &&
+      !repo.receiptBinding(parsed.data.commandId)
+        ? c.req.header("x-ramulus-window")
+        : undefined;
     let receipt: Awaited<ReturnType<typeof executeCommand>>;
     try {
       receipt = await executeCommand(
         {
           ...host,
+          applySettings: async (command) => {
+            const actor = settingsActor(c);
+            // A user may revoke the originating Agent while the review dialog is open.
+            const reply = await windows.request(actor, command.query, command.commandId, () => {
+              if (!actor.agentId) return actor.operator;
+              const live = host.agentAccess.verifyHeader(c.req.header("authorization") ?? "");
+              return (
+                !!live &&
+                live.agentId === actor.agentId &&
+                host.runtime.activeTurnId(live.agentId) === actor.turn &&
+                !host.agentAccess.checkCommand(live, command)
+              );
+            });
+            if (reply.result !== "applied" && reply.result !== "unchanged")
+              throw new CommandError(reply.result, `Workbench settings · ${reply.result}`);
+            return { settings: JSON.stringify(reply) };
+          },
           authority: {
             id: access?.authorityId ?? "local-operator",
             ...(grant
@@ -7794,6 +9206,14 @@ export function createApp(
                     const current = host.devices.liveGrant(grant.id);
                     return !!current && allowsCommand(host, current, parsed.data);
                   },
+                  ...(parsed.data.type === "agent.create" &&
+                  parsed.data.assignmentId &&
+                  parsed.data.coordinationId &&
+                  !parsed.data.parentId &&
+                  !parsed.data.carriedContext &&
+                  allowsPeerDispatchWorkspace(host, grant, parsed.data.workspaceId)
+                    ? { peerAssignmentId: parsed.data.assignmentId }
+                    : {}),
                 }
               : {}),
             ...(agentPrincipal ? { agentPrincipal } : {}),
@@ -7823,6 +9243,24 @@ export function createApp(
       receipt.error?.code === "command_conflict"
     ) {
       return fail(c, 409, "command_conflict", receipt.error.message);
+    }
+    const key = initialWindowKey;
+    if (
+      key &&
+      isWindow(c) &&
+      receipt.status === "accepted" &&
+      receipt.result?.turnId &&
+      (parsed.data.type === "agent.create" || parsed.data.type === "agent.send")
+    ) {
+      const id = parsed.data.type === "agent.create" ? receipt.result.agentId : parsed.data.agentId;
+      if (id && host.runtime.activeTurnId(id) === receipt.result.turnId)
+        windows.bind(
+          settingsActor(c).owner,
+          key,
+          id,
+          receipt.result.turnId,
+          parsed.data.attachments?.map((a) => a.id) ?? [],
+        );
     }
     if (parsed.data.type.startsWith("worktree.") || parsed.data.type.startsWith("workspace.")) {
       host.caches.invalidateWorkspace();
@@ -7957,6 +9395,7 @@ export function createApp(
                   : {}),
               },
               null,
+              "list_native_sessions",
             );
             const isDiskFast = DISK_NATIVE_SESSION_EXECUTORS.has(a.id);
             const timeoutMs = isDiskFast
@@ -8112,11 +9551,49 @@ export function createApp(
     return c.json(result, result.updated ? 200 : 201);
   });
 
+  // A grant can be retired while the selected provider or a profile import is awaiting I/O.
+  // Disconnect only the current operation. Shared probes keep their other waiters.
+  async function accountOperation<T>(c: Context<HostEnv>, run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const grant = grantOf(c);
+    if (!grant || c.get("access")?.externalPrincipal) return run(c.req.raw.signal);
+    const revoked = new AbortController();
+    const stop = host.devices.watch(grant, () => revoked.abort());
+    const check = () => {
+      if (revoked.signal.aborted || !host.devices.liveGrant(grant.id)?.capabilities.includes("admin"))
+        throw new AuthSessionError(403, "forbidden", "Account authorization ended");
+    };
+    try {
+      check();
+      const result = await run(AbortSignal.any([c.req.raw.signal, revoked.signal]));
+      check();
+      return result;
+    } catch (error) {
+      check();
+      throw error;
+    } finally {
+      stop();
+    }
+  }
+
   // ── unified auth sessions ──
   app.post(AuthSessionRoutes.create, limitBody(VAULT_BODY_BYTES), async (c) => {
     const input = AuthSessionStartRequest.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return fail(c, 400, "bad_request", formatZodIssue(input.error, "Invalid auth session request"));
-    return c.json(await host.authService.start(input.data), 201);
+    const grant = grantOf(c);
+    const view = await host.authService.start(
+      input.data,
+      grant ? (onLoss) => host.devices.watch(grant, onLoss) : undefined,
+    );
+    if (grant && !host.devices.liveGrant(grant.id)?.capabilities.includes("admin"))
+      return fail(c, 403, "forbidden", "Device authorization ended during sign-in");
+    return c.json(view, 201);
+  });
+  app.get(AuthSessionRoutes.pending, (c) => {
+    const query = z
+      .strictObject({ executor: ExecutorId, profile: z.string().min(1).optional() })
+      .safeParse(c.req.query());
+    if (!query.success) return fail(c, 400, "invalid", "Specify the executor and optional isolated profile");
+    return c.json({ pending: host.authService.pending(query.data.executor, query.data.profile) });
   });
   app.get(`${AuthSessionRoutes.create}/:id`, (c) => {
     const view = host.authService.get(c.req.param("id"));
@@ -8173,11 +9650,124 @@ export function createApp(
   });
 
   // ── accounts, vault, isolated profiles, bindings ──
+  // Reviewed writes also accept the SDK's explicit newCommandId() in either runtime format.
+  // Keep the exact ID as the receipt key, including for older account-prefixed requests.
+  const sdkCommandId = /^c-(?:[\da-f]{32}|[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12})$/i;
+  type AccountReservation = { commandId: string; authority: string; digest: string; at: number };
+  function reserveAccountWrite(
+    context: Context<HostEnv>,
+    commandId: string,
+    payload: string,
+    verify?: (reservation: AccountReservation) => void,
+  ): AccountReservation | Response {
+    if (!accountCommandId.test(commandId)) return fail(context, 400, "bad_request", "Invalid account command ID");
+    const authority = context.get("access")?.authorityId;
+    if (!authority) return fail(context, 403, "forbidden", "An authenticated operator is required");
+    const digest = createHash("sha256")
+      .update(
+        accountWriteReceiptPayload(
+          context.req.method,
+          context.req.path,
+          context.req.query("expectedRevision"),
+          payload,
+        ),
+      )
+      .digest("hex");
+    const binding = repo.receiptBinding(commandId);
+    if (binding) {
+      if (binding.authorityId !== authority || binding.digest !== digest)
+        return fail(context, 409, "command_conflict", "The original account request does not match");
+      const receipt = repo.receipt(commandId);
+      if (receipt?.status !== "accepted" || !receipt.result)
+        return fail(
+          context,
+          409,
+          receipt?.error?.code ?? "outcome_unknown",
+          "Review the result of the previous request",
+        );
+      if (context.req.method === "DELETE") return context.json({ ok: true });
+      const { executor, poolId, bindingId, revision } = receipt.result;
+      if (executor) {
+        // A current snapshot cannot establish what the original command observed.
+        const readback = AccountReadback.catch("unknown").parse(receipt.result.readback);
+        return context.json({
+          ok: readback === "observed",
+          readback,
+          ...(receipt.result.localOnly === "true" ? { localOnly: true } : {}),
+          executor: host.executors.info(executor) ?? undefined,
+        });
+      }
+      const pool = poolId ? repo.accountPool(poolId) : null;
+      if (pool && pool.configRevision === revision) return context.json(pool);
+      const current = bindingId ? repo.executorBinding(bindingId) : null;
+      if (current && String(current.updatedAt) === revision) return context.json(current);
+      return fail(context, 409, "account_changed", "The committed account configuration has changed");
+    }
+    const reserved = { commandId, authority, digest, at: Date.now() };
+    repo.write(() => {
+      repo.bindReceipt(commandId, authority, digest);
+      repo.saveReceipt({
+        commandId,
+        status: "rejected",
+        at: reserved.at,
+        result: null,
+        error: { code: "outcome_unknown", message: "Awaiting account confirmation" },
+      });
+      verify?.(reserved);
+    });
+    return reserved;
+  }
+
+  const accountWrite: MiddlewareHandler<HostEnv> = async (context, next) => {
+    const commandId = context.req.query("commandId");
+    if (!commandId) return next();
+    const payload = context.req.method === "DELETE" ? "" : await context.req.text();
+    const reserved = reserveAccountWrite(context, commandId, payload);
+    if (!("commandId" in reserved)) return reserved;
+    await next();
+    if (!context.res.ok) return;
+    const response = (await context.res.clone().json()) as {
+      id?: string;
+      configRevision?: string;
+      updatedAt?: number;
+    };
+    const result: Record<string, string> = {};
+    if (response.id && response.configRevision) {
+      result.poolId = response.id;
+      result.revision = response.configRevision;
+    } else if (response.id && response.updatedAt) {
+      result.bindingId = response.id;
+      result.revision = String(response.updatedAt);
+    }
+    repo.write(() => repo.finishReceipt({ commandId, status: "accepted", at: Date.now(), result, error: null }));
+  };
+  app.post(AccountVaultRoutes.vaultRecovery, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const input = await c.req.json().catch(() => null);
+    if (input?.action !== "restore" && input?.action !== "recheck")
+      return fail(c, 400, "bad_request", "Invalid vault recovery action");
+    const wasAvailable = host.vault.available;
+    host.vault.recover(input.action);
+    host.usage.invalidateQuotas();
+    if (host.vault.available) {
+      if (!wasAvailable) host.peers.syncPairedConnections(readHostConnections().hosts);
+      host.caches.nativeSessions.clear();
+      for (const binding of repo.executorBindings())
+        if (binding.target.kind === "host_credential") host.runtime.invalidateIdleSessionsForExecutor(binding.executor);
+      void host.executors.refresh().catch(() => {});
+    }
+    return c.json({
+      ...host.vault.health,
+      securityLevel: host.vault.securityLevel,
+      credentialCount: repo.vaultCredentials().length,
+      localServices: [],
+    });
+  });
   app.get(AccountVaultRoutes.vaultStatus, async (c) => {
     const localServices = await discoverLocalServices(host.executors.runtimeEnv()).catch(() => []);
     const credentialCount =
       repo.db.stmt<[], { n: number }>("SELECT COUNT(*) AS n FROM vault_credentials").get()?.n ?? 0;
     return c.json({
+      ...host.vault.health,
       securityLevel: host.vault.securityLevel,
       credentialCount,
       localServices,
@@ -8203,6 +9793,15 @@ export function createApp(
     host.runtime.invalidateIdleSessionsForExecutor(execId);
     if (affectsDefault) void host.executors.refreshOne(execId, { invalidate: true }).catch(() => {});
   };
+  const isDefaultPool = (poolId: string, executor?: string) =>
+    repo
+      .executorBindings(executor)
+      .some(
+        (binding) =>
+          binding.scope.kind === "executor_default" &&
+          binding.target.kind === "account_pool" &&
+          binding.target.poolId === poolId,
+      );
   app.put(`${AccountVaultRoutes.vaultCredentials}/:id`, limitBody(VAULT_BODY_BYTES), async (c) => {
     const input = HostCredentialUpdate.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return fail(c, 400, "bad_request", formatZodIssue(input.error, "Invalid update format"));
@@ -8210,6 +9809,7 @@ export function createApp(
     const before = repo.vaultCredential(id);
     const updated = host.vault.update(id, input.data);
     if (before?.configRevision === updated.configRevision) return c.json(updated);
+    host.usage.invalidateQuotas();
     const affected = credentialBindings(id);
     for (const [executor, affectsDefault] of affected) invalidateBinding(executor, affectsDefault);
     return c.json(updated);
@@ -8218,15 +9818,14 @@ export function createApp(
     const id = c.req.param("id");
     const force = c.req.query("force") === "true" || c.req.query("force") === "1";
     const affected = credentialBindings(id);
-    const ok = host.vault.remove(id, { force });
+    const ok = host.vault.remove(id, { force, referenceVersion: c.req.query("referenceVersion") });
     if (!ok) return fail(c, 404, "not_found", "Credential not found");
-    host.accountPools.handleCredentialRemoved(id);
     for (const [executor, affectsDefault] of affected) invalidateBinding(executor, affectsDefault);
     return c.json({ ok: true });
   });
 
   app.post(`${AccountVaultRoutes.vaultCredentials}/:id/verify`, async (c) => {
-    return c.json(await host.vault.verify(c.req.param("id"), c.req.raw.signal));
+    return c.json(await accountOperation(c, (signal) => host.vault.verify(c.req.param("id"), signal)));
   });
 
   const isDefaultProfile = (executor: string, id: string) =>
@@ -8236,6 +9835,24 @@ export function createApp(
         (b) => b.scope.kind === "executor_default" && b.target.kind === "isolated_profile" && b.target.profileId === id,
       );
   app.get(AccountVaultRoutes.profiles, (c) => c.json(host.profiles.list(c.req.query("executor") || undefined)));
+  app.get(`${AccountVaultRoutes.profiles}/:id/references`, (c) => {
+    const profile = host.profiles.get(c.req.param("id"));
+    if (!profile) return fail(c, 404, "profile_not_found", "Isolated account profile not found");
+    const grant = grantOf(c);
+    const read = !grant || grant.capabilities.includes("read");
+    return c.json(
+      host.profiles.referenceView(profile, {
+        scope: (scope) =>
+          !grant ||
+          (read &&
+            (scope.kind === "executor_default" ||
+              (scope.kind === "workspace"
+                ? visibleWorkspace(host, grant, scope.workspaceId)
+                : visibleProject(host, grant, scope.projectId)))),
+        agent: (id) => !grant || (read && visibleAgent(host, grant, id)),
+      }),
+    );
+  });
   app.post(AccountVaultRoutes.profileDiscover, async (c) => {
     return c.json(await host.profileDiscovery.discover(c.req.raw.signal));
   });
@@ -8248,7 +9865,8 @@ export function createApp(
   app.post(AccountVaultRoutes.profileImport, limitBody(VAULT_BODY_BYTES), async (c) => {
     const input = ProfileImportRequest.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return fail(c, 400, "bad_request", input.error.issues[0]?.message ?? "Invalid import format");
-    const result = await host.profileImport.import(input.data, c.req.raw.signal);
+    const result = await accountOperation(c, (signal) => host.profileImport.import(input.data, signal));
+    host.caches.nativeSessions.clear();
     host.usage.invalidateQuotas();
     invalidateBinding(result.profile.executor, isDefaultProfile(result.profile.executor, result.profile.id));
     return c.json(result, result.updatedExisting ? 200 : 201);
@@ -8262,8 +9880,14 @@ export function createApp(
     const input = AgentProfileUpdateInput.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return fail(c, 400, "bad_request", input.error.issues[0]?.message ?? "Invalid update format");
     const before = host.profiles.get(c.req.param("id"));
-    const updated = host.profiles.update(c.req.param("id"), input.data);
+    if (input.data.rollbackImport && (input.data.name !== undefined || input.data.envOverrides !== undefined))
+      return fail(c, 400, "bad_request", "Undo the import separately from editing the profile");
+    const updated = input.data.rollbackImport
+      ? host.profileImport.rollback(c.req.param("id"), input.data.rollbackImport)
+      : host.profiles.update(c.req.param("id"), input.data);
     if (before?.configRevision !== updated.configRevision) {
+      host.usage.invalidateQuotas();
+      host.caches.nativeSessions.clear();
       invalidateBinding(updated.executor, isDefaultProfile(updated.executor, updated.id));
     }
     return c.json(updated);
@@ -8274,50 +9898,113 @@ export function createApp(
     const affectsDefault = existingProfile && isDefaultProfile(existingProfile.executor, existingProfile.id);
     const ok = await host.profiles.remove(profileId);
     if (ok) {
-      host.accountPools.handleProfileRemoved(profileId);
       if (existingProfile) invalidateBinding(existingProfile.executor, Boolean(affectsDefault));
     }
     return ok ? c.json({ ok: true }) : fail(c, 404, "not_found", "Isolated account profile not found");
   });
   app.post(`${AccountVaultRoutes.profiles}/:id/probe`, async (c) => {
-    const probed = await host.profiles.probe(c.req.param("id"), c.req.raw.signal);
+    const id = c.req.param("id");
+    const before = host.profiles.get(id);
+    const probed = await accountOperation(c, (signal) => host.profiles.probe(id, signal, { force: true }));
+    const current = host.profiles.get(id);
+    if (
+      current &&
+      (current.configRevision !== before?.configRevision || current.loginUnconfirmed !== before?.loginUnconfirmed)
+    ) {
+      host.caches.nativeSessions.clear();
+      invalidateBinding(current.executor, isDefaultProfile(current.executor, id));
+    }
     host.usage.invalidateQuotas();
     return c.json(probed);
   });
 
+  app.post(AccountVaultRoutes.accountChange, limitBody(VAULT_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const payload = await c.req.text();
+    const request = AccountChange.safeParse(await c.req.json().catch(() => null));
+    if (!request.success) return fail(c, 400, "bad_request", "Invalid account change");
+    const input = request.data;
+    const authority = c.get("access")?.authorityId;
+    if (!authority) return fail(c, 403, "forbidden", "An authenticated operator is required");
+    const origin = JSON.stringify([host.hostId, host.identity.identity.dataEpoch, authority]);
+    if (input.action !== "resolve" && input.reviewProtocol !== 1 && c.req.query("reviewProtocol") !== "1")
+      return fail(c, 409, "account_review_unsupported", "Update the client before reviewing an account change.");
+    if (!("version" in input && input.version)) return c.json(accountChange(repo, host.accountPools, origin, input));
+    const id = c.req.query("commandId");
+    if (!id || !(accountCommandId.test(id) || sdkCommandId.test(id)))
+      return fail(c, 400, "bad_request", "Invalid account command ID");
+    // Read the old binding before removal. A workspace or pool edit outside
+    // the default must not put the entire executor back into discovery.
+    const affectsDefault =
+      input.action === "bind"
+        ? input.input.scope.kind === "executor_default"
+        : input.action === "unbind"
+          ? repo.executorBinding(input.id)?.scope.kind === "executor_default"
+          : isDefaultPool(input.id);
+    const { impact, replayed } = applyAccountChange(repo, host.accountPools, origin, input, {
+      id,
+      authority,
+      payload,
+      hostId: host.hostId,
+      dataEpoch: host.identity.identity.dataEpoch,
+    });
+    if (!replayed && impact.status === "applied") {
+      host.caches.nativeSessions.clear();
+      invalidateBinding(impact.executor, affectsDefault);
+    }
+    return c.json(impact);
+  });
   app.get(AccountVaultRoutes.bindings, (c) => c.json(repo.executorBindings(c.req.query("executor") || undefined)));
-  app.post(AccountVaultRoutes.bindings, limitBody(VAULT_BODY_BYTES), async (c) => {
+  function saveBinding(c: Context<HostEnv>, input: ExecutorBindingUpsertInput | ExecutorBindingLaunchUpdate) {
+    const result = repo.write(() => {
+      const prepared = prepareDirectBinding(repo, input);
+      if (!prepared) return "binding_changed" as const;
+      if ("target" in input) {
+        const target = input.target;
+        if (
+          (target.kind === "isolated_profile" && host.profiles.get(target.profileId)?.executor !== input.executor) ||
+          (target.kind === "account_pool" && host.accountPools.get(target.poolId)?.executor !== input.executor) ||
+          (target.kind === "host_credential" && !repo.vaultCredential(target.credentialId))
+        )
+          return "target_changed" as const;
+      } else {
+        const { scope } = input;
+        if (scope.kind === "workspace" && !repo.workspace(scope.workspaceId))
+          throw new CommandError("not_found", "Workspace not found");
+        if (scope.kind === "project" && !repo.project(scope.projectId))
+          throw new CommandError("not_found", "Project not found");
+      }
+      if (prepared.changed) repo.saveExecutorBinding(prepared.next);
+      return prepared;
+    });
+    if (result === "binding_changed")
+      return fail(c, 409, result, "Binding changed. Review the current scope before saving.");
+    if (result === "target_changed")
+      return fail(c, 409, result, "The account target is no longer available for this executor.");
+    if (result.changed) {
+      host.caches.nativeSessions.clear();
+      invalidateBinding(input.executor, input.scope.kind === "executor_default");
+    }
+    return c.json(result.next);
+  }
+  app.post(AccountVaultRoutes.bindingLaunch, limitBody(VAULT_BODY_BYTES), accountWrite, async (c) => {
+    const input = ExecutorBindingLaunchUpdate.safeParse(await c.req.json().catch(() => null));
+    if (!input.success) return fail(c, 400, "bad_request", "Invalid launch settings or missing binding revision");
+    return saveBinding(c, input.data);
+  });
+  app.post(AccountVaultRoutes.bindings, limitBody(VAULT_BODY_BYTES), accountWrite, async (c) => {
     const input = ExecutorBindingUpsertInput.safeParse(await c.req.json().catch(() => null));
     if (!input.success) return fail(c, 400, "bad_request", input.error.issues[0]?.message ?? "Invalid binding format");
-    const existing = repo.executorBindings(input.data.executor).find((b) => {
-      if (b.scope.kind !== input.data.scope.kind) return false;
-      if (b.scope.kind === "project" && input.data.scope.kind === "project") {
-        return b.scope.projectId === input.data.scope.projectId;
-      }
-      if (b.scope.kind === "workspace" && input.data.scope.kind === "workspace") {
-        return b.scope.workspaceId === input.data.scope.workspaceId;
-      }
-      return true;
-    });
-    const binding = {
-      id: existing?.id ?? `bind_${randomUUID().slice(0, 10)}`,
-      executor: input.data.executor,
-      scope: input.data.scope,
-      target: input.data.target,
-      envOverrides: input.data.envOverrides ?? existing?.envOverrides ?? {},
-      customBinary: input.data.customBinary !== undefined ? input.data.customBinary : (existing?.customBinary ?? null),
-      updatedAt: Date.now(),
-    };
-    if (existing && isDeepStrictEqual(existing, { ...binding, updatedAt: existing.updatedAt })) return c.json(existing);
-    repo.write(() => repo.saveExecutorBinding(binding));
-    host.caches.nativeSessions.clear();
-    invalidateBinding(input.data.executor, input.data.scope.kind === "executor_default");
-    return c.json(binding);
+    return saveBinding(c, input.data);
   });
-  app.delete(`${AccountVaultRoutes.bindings}/:id`, (c) => {
+  app.delete(`${AccountVaultRoutes.bindings}/:id`, accountWrite, (c) => {
     const existing = repo.executorBinding(c.req.param("id"));
     if (!existing) return fail(c, 404, "not_found", "Auth binding not found");
-    repo.write(() => repo.deleteExecutorBinding(existing.id));
+    const revision = c.req.query("expectedRevision");
+    if ((!existing.inheritAuth || revision !== undefined) && revision !== String(existing.updatedAt))
+      return fail(c, 409, "binding_changed", "Binding changed.");
+    if (existing.inheritAuth) return c.json({ ok: true });
+    repo.write(() => restoreBindingInheritance(repo, existing));
     host.caches.nativeSessions.clear();
     invalidateBinding(existing.executor, existing.scope.kind === "executor_default");
     return c.json({ ok: true });
@@ -8325,42 +10012,116 @@ export function createApp(
 
   app.get(AccountVaultRoutes.pools, (c) => c.json(host.accountPools.list(c.req.query("executor") || undefined)));
   app.post(AccountVaultRoutes.pools, limitBody(VAULT_BODY_BYTES), async (c) => {
-    const input = AccountPoolCreateInput.safeParse(await c.req.json().catch(() => null));
-    if (!input.success)
-      return fail(c, 400, "bad_request", input.error.issues[0]?.message ?? "Invalid account pool format");
-    return c.json(host.accountPools.create(input.data), 201);
+    const commandId = c.req.query("commandId");
+    if (!commandId) {
+      const input = AccountPoolCreateInput.safeParse(await c.req.json().catch(() => null));
+      if (!input.success)
+        return fail(c, 400, "bad_request", input.error.issues[0]?.message ?? "Invalid account pool format");
+      return c.json(host.accountPools.create(input.data), 201);
+    }
+    return accountOperation(c, async (signal) => {
+      const payload = await c.req.text();
+      const input = AccountPoolCreateInput.safeParse(await c.req.json().catch(() => null));
+      const access = c.get("access");
+      const checkAccess = () => {
+        signal.throwIfAborted();
+        if (
+          !access ||
+          (access.grant && !host.devices.liveGrant(access.grant.id)?.capabilities.includes("admin")) ||
+          (access.actorKind === "browser" && stepUpBrowserAccess(c)?.authorityId !== access.authorityId)
+        )
+          throw new AuthSessionError(403, "forbidden", "Account authorization ended");
+      };
+      checkAccess();
+      // Nested Repo.write calls share this transaction. Publish the pool event only after
+      // the binding, pool, replay guard and final receipt have all committed.
+      const result = repo.write(() => {
+        const reserved = reserveAccountWrite(c, commandId, payload);
+        if (!("commandId" in reserved)) return reserved;
+        const { authority, digest } = reserved;
+        const proof = createHash("sha256")
+          .update(JSON.stringify([authority, digest]))
+          .digest("hex");
+        const claim = repo.claimPoolCreation(commandId, proof);
+        if (claim === "conflict")
+          throw new AccountPoolError(409, "command_conflict", "The original account request does not match");
+        if (claim === "expired")
+          throw new AccountPoolError(409, "outcome_unknown", "The original pool creation receipt has expired");
+        if (!input.success)
+          throw new AccountPoolError(
+            400,
+            "bad_request",
+            input.error.issues[0]?.message ?? "Invalid account pool format",
+          );
+        const pool = host.accountPools.create(input.data);
+        const revision = pool.configRevision;
+        if (!revision || repo.accountPool(pool.id)?.configRevision !== revision)
+          throw new Error("Account pool was not saved");
+        const receipt: Receipt = {
+          commandId,
+          status: "accepted",
+          at: Date.now(),
+          result: { poolId: pool.id, revision },
+          error: null,
+        };
+        repo.finishReceipt(receipt);
+        const binding = repo.receiptBinding(commandId);
+        if (
+          binding?.authorityId !== authority ||
+          binding.digest !== digest ||
+          !isDeepStrictEqual(repo.receipt(commandId), receipt)
+        )
+          throw new Error("Pool creation receipt was not saved");
+        return pool;
+      });
+      checkAccess();
+      return "id" in result ? c.json(result, 201) : result;
+    });
   });
-  app.put(`${AccountVaultRoutes.pools}/:id`, limitBody(VAULT_BODY_BYTES), async (c) => {
+  app.put(`${AccountVaultRoutes.pools}/:id`, limitBody(VAULT_BODY_BYTES), accountWrite, async (c) => {
     const input = AccountPoolUpdateInput.safeParse(await c.req.json().catch(() => null));
     if (!input.success)
       return fail(c, 400, "bad_request", input.error.issues[0]?.message ?? "Invalid account pool update");
+    const before = repo.accountPool(c.req.param("id"));
     const updated = host.accountPools.update(c.req.param("id"), input.data);
-    const affectsDefault = repo
-      .executorBindings(updated.executor)
-      .some(
-        (b) =>
-          b.scope.kind === "executor_default" && b.target.kind === "account_pool" && b.target.poolId === updated.id,
-      );
-    invalidateBinding(updated.executor, affectsDefault);
+    if (before && before.configRevision === updated.configRevision) return c.json(updated);
+    invalidateBinding(updated.executor, isDefaultPool(updated.id, updated.executor));
     return c.json(updated);
   });
-  app.delete(`${AccountVaultRoutes.pools}/:id`, (c) => {
+  // Only bindings.review validates the full deletion impact. Reject a legacy DELETE
+  // before accountWrite can reserve an unknown outcome for a write we won't start.
+  const requireUnprotectedPool: MiddlewareHandler<HostEnv> = async (c, next) => {
+    const id = c.req.param("id");
+    if (id && host.accountPools.get(id)?.policy)
+      return fail(c, 409, "pool_changed", "Review the current account pool before deleting it.");
+    await next();
+  };
+  app.delete(`${AccountVaultRoutes.pools}/:id`, requireUnprotectedPool, accountWrite, (c) => {
     const existing = host.accountPools.get(c.req.param("id"));
-    const affectsDefault =
-      existing &&
-      repo
-        .executorBindings(existing.executor)
-        .some(
-          (b) =>
-            b.scope.kind === "executor_default" && b.target.kind === "account_pool" && b.target.poolId === existing.id,
-        );
+    const affectsDefault = existing && isDefaultPool(existing.id, existing.executor);
     const ok = host.accountPools.remove(c.req.param("id"));
     if (ok && existing) invalidateBinding(existing.executor, Boolean(affectsDefault));
     return ok ? c.json({ ok: true }) : fail(c, 404, "not_found", "Account pool not found");
   });
   app.post(`${AccountVaultRoutes.pools}/:id/probe`, async (c) => {
     const force = c.req.query("force") === "true";
-    const probed = await host.accountPools.probeAll(c.req.param("id"), c.req.raw.signal, { force });
+    const probed = await accountOperation(c, (signal) =>
+      host.accountPools.probeAll(c.req.param("id"), signal, { force }),
+    );
+    host.usage.invalidateQuotas();
+    return c.json(probed);
+  });
+  app.post(`${AccountVaultRoutes.pools}/:id/members/:memberId/probe`, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const input = await c.req.json().catch(() => null);
+    if (typeof input?.expectedRevision !== "string" || !input.expectedRevision)
+      return fail(c, 409, "pool_changed", "Review the current pool before checking a member.");
+    const probed = await accountOperation(c, (signal) =>
+      host.accountPools.probeAll(c.req.param("id"), signal, {
+        force: true,
+        memberId: c.req.param("memberId"),
+        expectedRevision: input.expectedRevision,
+      }),
+    );
     host.usage.invalidateQuotas();
     return c.json(probed);
   });
@@ -8368,94 +10129,390 @@ export function createApp(
     return c.json(host.accountPools.clearCooldown(c.req.param("id"), c.req.param("memberId")));
   });
 
-  app.post("/api/executors/:executor/account/switch", limitBody(CONTROL_BODY_BYTES), async (c) => {
-    const execId = ExecutorId.safeParse(c.req.param("executor"));
-    if (!execId.success) return fail(c, 404, "not_found", "Executor not found");
-    const adapter = host.executors.adapter(execId.data);
-    if (!adapter?.auth?.switchAccount)
-      return fail(c, 400, "unsupported", "This executor does not support native account switching");
-    const body = z
-      .object({
-        accountId: z.string().min(1),
-        provider: z.string().nullable().optional(),
-        workspaceAccountId: z.string().nullable().optional(),
-        profileId: z.string().min(1).nullable().optional(),
-      })
-      .safeParse(await c.req.json().catch(() => null));
-    if (!body.success) return fail(c, 400, "bad_request", "Specify a target account");
-    let env: NodeJS.ProcessEnv = host.executors.runtimeEnv();
-    let extraArgs: string[] | undefined;
-    const profileId = body.data.profileId ?? null;
-    if (profileId) {
-      const profile = host.profiles.get(profileId);
-      if (!profile) return fail(c, 404, "not_found", "Isolated account profile not found");
-      if (profile.executor !== execId.data) {
-        return fail(c, 400, "bad_request", "Isolated account profile does not match this executor");
-      }
-      const launch = profileLaunchConfig(profile, host.vault);
-      env = { ...env, ...launch.env };
-      if (launch.extraArgs.length > 0) extraArgs = launch.extraArgs;
-    }
-    await adapter.auth.switchAccount({
-      accountId: body.data.accountId,
-      provider: body.data.provider ?? null,
-      workspaceAccountId: body.data.workspaceAccountId ?? null,
-      env,
-      ...(extraArgs ? { extraArgs } : {}),
-    });
-    host.runtime.invalidateIdleSessionsForExecutor(execId.data);
-    if (profileId) {
-      await host.profiles.probe(profileId, c.req.raw.signal).catch(() => {});
-    }
-    await host.executors.refreshOne(execId.data, { invalidate: true });
-    return c.json({ ok: true, executor: host.executors.info(execId.data) });
+  const connectionId = z.string().trim().min(1).max(512);
+  const nativeAction = z.strictObject({
+    provider: connectionId.nullable().optional(),
+    accountId: connectionId.nullable().optional(),
+    profileId: connectionId.nullable().optional(),
+    review: LoginReview.optional(),
   });
-  app.post("/api/executors/:executor/account/logout", limitBody(CONTROL_BODY_BYTES), async (c) => {
-    const execId = ExecutorId.safeParse(c.req.param("executor"));
-    if (!execId.success) return fail(c, 404, "not_found", "Executor not found");
-    const adapter = host.executors.adapter(execId.data);
-    const body = z
-      .object({
-        provider: z.string().nullable().optional(),
-        accountId: z.string().nullable().optional(),
-        profileId: z.string().min(1).nullable().optional(),
-      })
-      .safeParse(await c.req.json().catch(() => ({})));
-    let env: NodeJS.ProcessEnv = host.executors.runtimeEnv();
-    let extraArgs: string[] | undefined;
-    if (!body.success) return fail(c, 400, "bad_request", "Invalid sign-out target");
-    const profileId = body.data.profileId ?? null;
-    if (!profileId && host.authService.disconnectMagpie(execId.data, body.data.provider, body.data.accountId)) {
-      host.caches.nativeSessions.clear();
-      host.runtime.invalidateIdleSessionsForExecutor(execId.data);
-      await host.executors.refreshOne(execId.data, { invalidate: true });
-      return c.json({ ok: true, executor: host.executors.info(execId.data) });
-    }
-    if (!adapter?.auth?.logout)
-      return fail(c, 400, "unsupported", "This executor does not support one-click sign-out yet");
-    if (profileId) {
-      const profile = host.profiles.get(profileId);
-      if (!profile) return fail(c, 404, "not_found", "Isolated account profile not found");
-      if (profile.executor !== execId.data) {
-        return fail(c, 400, "bad_request", "Isolated account profile does not match this executor");
-      }
-      const launch = profileLaunchConfig(profile, host.vault);
-      env = { ...env, ...launch.env };
-      if (launch.extraArgs.length > 0) extraArgs = launch.extraArgs;
-    }
-    await adapter.auth.logout({
-      provider: body.data.provider ?? null,
-      accountId: body.data.accountId ?? null,
-      env,
-      ...(extraArgs ? { extraArgs } : {}),
-    });
-    host.runtime.invalidateIdleSessionsForExecutor(execId.data);
-    if (profileId) {
-      await host.profiles.probe(profileId, c.req.raw.signal).catch(() => {});
-    }
-    await host.executors.refreshOne(execId.data, { invalidate: true });
-    return c.json({ ok: true, executor: host.executors.info(execId.data) });
+  const nativeSwitch = nativeAction.extend({
+    accountId: connectionId,
+    expectedActiveAccountId: connectionId.nullable().optional(),
+    expectedActiveOrganizationId: connectionId.nullable().optional(),
+    expectedActiveWorkspaceAccountId: connectionId.nullable().optional(),
+    expectedActiveProvider: connectionId.nullable().optional(),
+    organizationId: connectionId.nullable().optional(),
+    workspaceAccountId: connectionId.nullable().optional(),
   });
+
+  function observeNativeAction(
+    action: "switch" | "logout",
+    target: AccountSummary,
+    auth: ExecutorAuthInfo | null,
+  ): AccountReadback {
+    if (!auth || auth.state === "unknown" || auth.state === "partial") return "unknown";
+    if (auth.state === "unauthenticated")
+      return auth.accounts.length ? "unknown" : action === "logout" ? "observed" : "mismatch";
+    if (action === "switch") {
+      const current = uniqueActiveAccount(auth);
+      if (!current) return "unknown";
+      return sameLoginIdentity(current, target) &&
+        current.source === "native_store" &&
+        current.status !== "invalid" &&
+        current.status !== "expired" &&
+        (current.expiresAt == null || current.expiresAt > Date.now())
+        ? "observed"
+        : "mismatch";
+    }
+    if (auth.accounts.some((a) => a.id === target.id && a.provider === target.provider)) return "mismatch";
+    // An active-only report cannot prove that another connection was removed.
+    return auth.topology === "multi-provider" &&
+      auth.accounts.length > 0 &&
+      auth.accounts.every((a) => a.source === "native_store" && a.stableIdentity === true)
+      ? "observed"
+      : "unknown";
+  }
+
+  type LoginRejection =
+    | "account_changed"
+    | "bad_request"
+    | "binding_changed"
+    | "forbidden"
+    | "not_found"
+    | "profile_changed"
+    | "unsupported";
+
+  // A probe can outlive its reservation. Check the original owner before both dispatch and completion.
+  function checkLoginReservation(reserved: AccountReservation | null) {
+    if (!reserved) return;
+    const binding = repo.receiptBinding(reserved.commandId);
+    const receipt = repo.receipt(reserved.commandId);
+    if (
+      binding?.authorityId !== reserved.authority ||
+      binding.digest !== reserved.digest ||
+      receipt?.at !== reserved.at ||
+      receipt.status !== "rejected" ||
+      receipt.error?.code !== "outcome_unknown"
+    )
+      throw new Error("Login reservation changed");
+  }
+
+  // An inconclusive read keeps the original unknown outcome. Store no identity or adapter output.
+  function finishLoginReceipt(
+    reserved: AccountReservation | null,
+    outcome: { code: LoginRejection } | { executor: string; readback: AccountReadback; localOnly?: boolean },
+  ) {
+    if (!reserved || ("readback" in outcome && outcome.readback === "unknown")) return;
+    const { commandId } = reserved;
+    repo.write(() => {
+      checkLoginReservation(reserved);
+      const receipt: Receipt =
+        "code" in outcome
+          ? {
+              commandId,
+              at: Date.now(),
+              status: "rejected",
+              result: null,
+              error: { code: outcome.code, message: "Account action was not started" },
+            }
+          : {
+              commandId,
+              at: Date.now(),
+              status: "accepted",
+              result: {
+                executor: outcome.executor,
+                readback: outcome.readback,
+                ...(outcome.localOnly ? { localOnly: "true" } : {}),
+              },
+              error: null,
+            };
+      repo.finishReceipt(receipt);
+      if (!isDeepStrictEqual(repo.receipt(commandId), receipt)) throw new Error("Login receipt was not saved");
+    });
+  }
+
+  const changeLogin =
+    (action: "switch" | "logout"): MiddlewareHandler<HostEnv> =>
+    async (c) => {
+      const access = c.get("access");
+      const grant = grantOf(c);
+      let ended = false;
+      const stop = grant
+        ? host.devices.watch(grant, () => {
+            ended = true;
+          })
+        : undefined;
+      const authorized = () => {
+        if (!access || ended) return false;
+        if (grant) return host.devices.liveGrant(grant.id)?.capabilities.includes("admin") === true;
+        return access.actorKind !== "browser" || stepUpBrowserAccess(c)?.authorityId === access.authorityId;
+      };
+      const forbidden = () => fail(c, 403, "forbidden", "Account authorization ended");
+      const uncertain = () =>
+        authorized() ? fail(c, 503, "outcome_unknown", "Check the selected login before trying again") : forbidden();
+      let reserved: AccountReservation | null = null;
+      let started = false;
+      let lease: LoginLease | undefined;
+      const reject = (status: 400 | 403 | 404 | 409, code: LoginRejection, message: string) => {
+        try {
+          finishLoginReceipt(reserved, { code });
+        } catch {
+          return uncertain();
+        }
+        return authorized() ? fail(c, status, code, message) : forbidden();
+      };
+      const lostAccess = () => reject(403, "forbidden", "Account authorization ended");
+      try {
+        const commandId = c.req.query("commandId");
+        if (commandId) {
+          const payload = await c.req.text();
+          if (!authorized()) return forbidden();
+          const admission = reserveAccountWrite(c, commandId, payload, checkLoginReservation);
+          if (!("commandId" in admission)) return admission;
+          reserved = admission;
+        }
+        const execId = ExecutorId.safeParse(c.req.param("executor"));
+        if (!execId.success) return reject(404, "not_found", "Executor not found");
+        const executor = execId.data;
+        const adapter = host.executors.adapter(executor);
+        const parsed = (action === "switch" ? nativeSwitch : nativeAction).safeParse(await optionalJsonBody(c));
+        if (!authorized()) return lostAccess();
+        if (!parsed.success) return reject(400, "bad_request", "Invalid account target");
+        const input: z.infer<typeof nativeAction> & Partial<Omit<z.infer<typeof nativeSwitch>, "accountId">> =
+          parsed.data;
+        const { profileId, accountId, provider, review } = input;
+        const profile = profileId ? host.profiles.get(profileId) : null;
+        if (profileId && !profile) return reject(404, "not_found", "Isolated account profile not found");
+        if (profile && profile.executor !== executor)
+          return reject(400, "bad_request", "Profile belongs to a different executor");
+        const getBinding = () => repo.executorBindings(executor).find((b) => b.scope.kind === "executor_default");
+        const binding = getBinding();
+        const changed = () =>
+          reject(409, "account_changed", "Refresh the selected login and review the account before trying again");
+        // A shared roster can already reflect another window's refresh. Only
+        // the caller can attest which login and destination it actually reviewed.
+        if (!review || !provider || !accountId)
+          return reject(409, "account_changed", "Upgrade the client and review the selected login before changing it");
+        if (
+          (binding?.updatedAt ?? null) !== review.expectedBindingRevision ||
+          (profile?.configRevision ?? null) !== review.expectedProfileRevision
+        )
+          return changed();
+        const changesTarget =
+          action === "switch" || accountId !== review.activeAccountId || provider !== review.activeProvider;
+        if (
+          changesTarget &&
+          ((input.organizationId === undefined && review.targetOrganizationId === undefined) ||
+            (input.workspaceAccountId === undefined && review.targetWorkspaceAccountId === undefined))
+        )
+          return changed();
+        if (profile?.loginUnconfirmed || profile?.importRecovery || profile?.vaultSecretBacked) return changed();
+        lease = host.profiles.acquireLogin(executor, profile);
+        const invalidate = () => {
+          host.usage.invalidateQuotas();
+          host.caches.nativeSessions.clear();
+          host.runtime.invalidateIdleSessionsForExecutor(executor);
+        };
+        if (!profile && action === "logout" && provider === "magpie") {
+          if (binding?.target.kind !== "host_credential" || binding.target.credentialId !== accountId) return changed();
+          const credential = repo.vaultCredential(binding.target.credentialId);
+          if (
+            !credential ||
+            review.activeProvider !== provider ||
+            review.activeAccountId !== accountId ||
+            (credential.configRevision ?? null) !== review.expectedCredentialRevision
+          )
+            return changed();
+          c.req.raw.signal.throwIfAborted();
+          if (!authorized()) return lostAccess();
+          // Magpie changes only the local binding. Commit the detach and its proof together.
+          const committed = repo.write(() => {
+            checkLoginReservation(reserved);
+            if (!host.authService.disconnectMagpie(executor, provider, accountId)) return null;
+            started = true;
+            const after = getBinding();
+            const detached = !after || (after.target.kind === "native_default" && after.id === binding.id);
+            finishLoginReceipt(reserved, { executor, readback: detached ? "observed" : "unknown", localOnly: true });
+            return { after, detached };
+          });
+          if (!committed) return changed();
+          invalidate();
+          if (!authorized()) return forbidden();
+          await host.executors.refreshOne(executor, { invalidate: true }).catch(() => {});
+          if (!authorized()) return forbidden();
+          const ok = committed.detached && isDeepStrictEqual(committed.after, getBinding());
+          if (!ok && !reserved) return fail(c, 409, "outcome_unknown", "Check the binding before trying again");
+          return c.json({
+            ok,
+            readback: ok ? "observed" : "unknown",
+            localOnly: true,
+            executor: host.executors.info(executor) ?? undefined,
+          });
+        }
+        // Never resolve an omitted or stale location to a different store.
+        if (!profile && binding && binding.target.kind !== "native_default" && binding.target.kind !== "native_account")
+          return changed();
+        if (!adapter?.auth?.[action === "switch" ? "switchAccount" : "logout"])
+          return reject(400, "unsupported", "This executor does not support the selected account action");
+
+        const launch = profile ? profileLaunchConfig(profile, host.vault) : { env: {}, extraArgs: [] };
+        const env = accountCommandEnv(repo, executor, { ...host.executors.runtimeEnv(), ...launch.env });
+        const args = launch.extraArgs.length ? { extraArgs: launch.extraArgs } : {};
+        const read = async (signal: AbortSignal) => {
+          if (signal.aborted) return null;
+          const result = await Promise.race([
+            adapter.probe(signal, env, { ...args, binaryOverride: binding?.customBinary ?? null }),
+            new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true })),
+          ]).catch(() => null);
+          if (!result || result.catalogFallback || result.probeFailure) return null;
+          if (!result.auth) return null;
+          if (!profile) return result.auth;
+          // Some adapters label scoped results explicitly, others label the native backend.
+          return {
+            ...result.auth,
+            accounts: result.auth.accounts.map((account) =>
+              account.source === "isolated_profile" ? { ...account, source: "native_store" as const } : account,
+            ),
+          };
+        };
+        const remembered = profile
+          ? profile.lastAccountSummary
+          : uniqueActiveAccount(host.executors.info(executor)?.auth);
+        const before = await read(AbortSignal.any([c.req.raw.signal, AbortSignal.timeout(20_000)]));
+        lease.check();
+        if (!authorized()) return lostAccess();
+        const active = uniqueActiveAccount(before);
+        if (
+          !active?.stableIdentity ||
+          !before ||
+          active.source !== "native_store" ||
+          !isDeepStrictEqual(binding, getBinding()) ||
+          (remembered && !sameLoginIdentity(active, remembered)) ||
+          (input.expectedActiveAccountId !== undefined && active.id !== input.expectedActiveAccountId) ||
+          (input.expectedActiveProvider !== undefined && active.provider !== input.expectedActiveProvider) ||
+          (input.expectedActiveOrganizationId !== undefined &&
+            (active.organizationId ?? null) !== input.expectedActiveOrganizationId) ||
+          (input.expectedActiveWorkspaceAccountId !== undefined &&
+            (active.workspaceAccountId ?? null) !== input.expectedActiveWorkspaceAccountId) ||
+          active.id !== review.activeAccountId ||
+          active.provider !== review.activeProvider ||
+          (active.organizationId ?? null) !== review.organizationId ||
+          (active.workspaceAccountId ?? null) !== review.workspaceAccountId
+        )
+          return changed();
+        const candidates = before.accounts.filter(
+          (item) =>
+            item.source === "native_store" &&
+            item.stableIdentity === true &&
+            item.id === accountId &&
+            item.provider === provider &&
+            (input.organizationId === undefined || (item.organizationId ?? null) === input.organizationId) &&
+            (input.workspaceAccountId === undefined || (item.workspaceAccountId ?? null) === input.workspaceAccountId),
+        );
+        const target = candidates.length === 1 ? candidates[0] : null;
+        if (
+          !target ||
+          (review.targetOrganizationId !== undefined &&
+            (target.organizationId ?? null) !== review.targetOrganizationId) ||
+          (review.targetWorkspaceAccountId !== undefined &&
+            (target.workspaceAccountId ?? null) !== review.targetWorkspaceAccountId) ||
+          before.accounts.filter((item) => item.id === target.id && item.provider === target.provider).length !== 1 ||
+          (action === "switch" &&
+            (!before.canSwitchAccount ||
+              target.status === "expired" ||
+              target.status === "invalid" ||
+              (target.expiresAt != null && target.expiresAt <= Date.now()))) ||
+          (action === "logout" &&
+            (!before.canLogout ||
+              (!sameLoginIdentity(active, target) &&
+                !(executor === "opencode" && before.topology === "multi-provider" && target.stableIdentity))))
+        )
+          return changed();
+        c.req.raw.signal.throwIfAborted();
+        if (!authorized()) return lostAccess();
+        checkLoginReservation(reserved);
+        const pending = profile && host.profiles.beginSignIn(profile, lease);
+        invalidate();
+        // An adapter may lose its reply after performing the write. Always read
+        // the same location back. Never issue a fallback logout or switch.
+        const params = { provider: target.provider, accountId: target.id, env, ...args };
+        if (!authorized()) return lostAccess();
+        started = true;
+        try {
+          if (action === "switch")
+            await adapter.auth.switchAccount?.({
+              ...params,
+              organizationId: target.organizationId ?? null,
+              workspaceAccountId: target.workspaceAccountId ?? null,
+            });
+          else if ((await adapter.auth.logout?.({ ...params, expectedAccount: target })) === "account_changed") {
+            // A later empty store cannot confirm a logout the adapter refused to send.
+            return changed();
+          }
+        } catch {
+          /* Only the subsequent observation can establish the outcome. */
+        }
+        const after = await read(AbortSignal.timeout(20_000));
+        const actual = uniqueActiveAccount(after);
+        let readback = observeNativeAction(action, target, after);
+        const stillSelected = () =>
+          isDeepStrictEqual(binding, getBinding()) &&
+          (!pending || host.profiles.get(pending.id)?.configRevision === pending.configRevision);
+        lease.check();
+        if (!stillSelected()) readback = "unknown";
+        if (
+          pending &&
+          actual &&
+          readback === "observed" &&
+          actual.stableIdentity &&
+          actual.source === "native_store" &&
+          authorized()
+        ) {
+          repo.write(() =>
+            repo.saveAgentProfile({
+              ...pending,
+              loginUnconfirmed: false,
+              lastAccountSummary: { ...actual, source: "isolated_profile" },
+              updatedAt: Math.max(Date.now(), pending.updatedAt + 1),
+            }),
+          );
+        }
+        invalidate();
+        if (authorized()) await host.executors.refreshOne(executor, { invalidate: true }).catch(() => {});
+        lease.check();
+        if (!stillSelected()) readback = "unknown";
+        // Revocation blocks delivery, not confirmation of an already issued native write.
+        finishLoginReceipt(reserved, { executor, readback });
+        if (!authorized()) return forbidden();
+        // Only receipt-aware callers can recover a structured non-success.
+        if (readback !== "observed" && !reserved) {
+          if (readback === "mismatch")
+            return fail(c, 409, "account_mismatch", "The current login does not match the requested change");
+          return fail(c, 409, "outcome_unknown", "Check the selected login before trying again");
+        }
+        return c.json({
+          ok: readback === "observed",
+          readback,
+          executor: host.executors.info(executor) ?? undefined,
+          ...(actual ? { actual } : {}),
+        });
+      } catch (error) {
+        if (
+          !started &&
+          (error instanceof ProfileError || error instanceof AuthSessionError) &&
+          (error.code === "account_changed" || error.code === "binding_changed" || error.code === "profile_changed")
+        )
+          return reject(409, error.code, error.message);
+        // A storage or location failure after dispatch cannot establish a rejection.
+        return uncertain();
+      } finally {
+        lease?.release();
+        stop?.();
+      }
+    };
+  app.post("/api/executors/:executor/account/switch", limitBody(CONTROL_BODY_BYTES), changeLogin("switch"));
+  app.post("/api/executors/:executor/account/logout", limitBody(CONTROL_BODY_BYTES), changeLogin("logout"));
 
   // ── observation ──
   const FocusBody = z.object({
@@ -8488,6 +10545,53 @@ export function createApp(
   });
 
   app.get(Routes.events, async (c) => {
+    // Plugin cursors are independent of the base stream. Old subscriptions receive no new event types.
+    if (c.req.query("plugins") === "1" && c.req.query("stream") === "plugins") {
+      if (!pluginPreview) return pluginUnavailable(c);
+      const { id, workspace } = pluginReader(c, "changes");
+      let since = Number(c.req.query("since") ?? "0");
+      if (!Number.isSafeInteger(since) || since < 0) return fail(c, 400, "invalid", "Invalid plugin cursor");
+      host.pluginService.changes(id, workspace, since);
+      return streamSSE(c, async (stream) => {
+        const signal = c.req.raw.signal;
+        let ended = false;
+        let wake: (() => void) | undefined;
+        let pending = true;
+        const onChange = (changed: string) => {
+          if (changed !== workspace && changed !== PLUGIN_HOME) return;
+          pending = true;
+          wake?.();
+        };
+        const stop = () => {
+          ended = true;
+          wake?.();
+        };
+        const source = host.pluginService.watchSource(id, workspace, stop);
+        const unsubscribe = host.pluginService.subscribe(onChange);
+        signal.addEventListener("abort", stop);
+        stream.onAbort(stop);
+        const keepalive = setInterval(() => onChange(workspace), 15000);
+        try {
+          while (!ended && !signal.aborted) {
+            if (!pending)
+              await new Promise<void>((resolve) => {
+                wake = resolve;
+              });
+            if (ended || signal.aborted || !source.active()) break;
+            pending = false;
+            const updates = host.pluginService.changes(id, workspace, since);
+            await stream.writeSSE({ event: "plugins", id: String(updates.seq), data: JSON.stringify(updates) });
+            since = updates.seq;
+            if (updates.events.length === 100) pending = true;
+          }
+        } finally {
+          clearInterval(keepalive);
+          signal.removeEventListener("abort", stop);
+          source.close();
+          unsubscribe();
+        }
+      });
+    }
     const includeSnapshot = c.req.query("includeSnapshot") === "1";
     let initialSnapshotFrame: { event: "snapshot" | "snapshot.unchanged"; payload: string; seq: number } | null = null;
     let since = Number(c.req.query("since") ?? "0");
@@ -8541,7 +10645,15 @@ export function createApp(
         return snapRes;
       }
     }
+    const workspaceFilesOnly = c.req.query("workspaceFiles") === "1";
     const lastSeqNow = repo.lastSeq();
+    if (workspaceFilesOnly && !c.req.query("workspaceId")) {
+      return fail(c, 400, "invalid", "workspaceId is required for a workspace file stream");
+    }
+    // Workspace file streams carry only ephemeral invalidation events. When a
+    // caller does not supply a durable cursor, start at the current boundary
+    // instead of replaying the entire Host event log just to discard it.
+    if (workspaceFilesOnly && c.req.query("since") === undefined) since = lastSeqNow;
     if (!Number.isSafeInteger(since) || since < repo.oldestResumableSeq() || since > lastSeqNow) {
       return fail(c, 410, "resync", "Full resync required");
     }
@@ -8563,6 +10675,9 @@ export function createApp(
     const streamKey = streamId ? `${authorityId}:${streamId}` : "";
     const rawInitialWsId = c.req.query("workspaceId")?.trim().slice(0, 128) || "";
     const initialWorkspaceId = rawInitialWsId.length > 0 ? rawInitialWsId : null;
+    if (workspaceFilesOnly && !initialWorkspaceId) {
+      return fail(c, 400, "invalid", "workspaceId is required for a workspace file stream");
+    }
     const allWorkspacesGrant = Boolean(
       grant && !ap && !companionPrincipal && (grant.scope === "all_workspaces" || grant.scope === "full"),
     );
@@ -8683,6 +10798,17 @@ export function createApp(
         };
 
         const unwatch = grant ? host.devices.watch(grant, abort) : undefined;
+        const access = c.get("access");
+        const unsubscribeAuthoring =
+          pluginPreview &&
+          !isScoped &&
+          !access?.externalPrincipal &&
+          (access?.actorKind === "local-operator" || access?.actorKind === "browser") &&
+          c.req.query("pluginHints") === "1"
+            ? host.pluginService.watchFirstActivity((active) =>
+                push(active ? ": plugin-activity 1\n\n" : ": plugin-activity 0\n\n"),
+              )
+            : undefined;
         const unsubscribeHints =
           relay &&
           grant &&
@@ -8701,6 +10827,19 @@ export function createApp(
                 push(frame("browser-cursor", event), { droppable: true });
               });
         const unsubscribe = subscribeBroadcast((raw, getSerialized, getCompactSerialized) => {
+          if (workspaceFilesOnly) {
+            if (raw.type !== "workspace.changes.dirty" || raw.workspaceId !== initialWorkspaceId) return;
+            if (grant && !visibleEvent(host, grant, raw)) return;
+            if (ap && !host.agentAccess.workspaceVisible(ap, raw.workspaceId)) return;
+            if (
+              companionPrincipal &&
+              host.agentAccess.companionWorkspaceAccessFor(companionPrincipal, raw.workspaceId) === "none"
+            )
+              return;
+            const serialized = getSerialized();
+            push(serialized.value, { bytes: serialized.bytes, droppable: true });
+            return;
+          }
           if (isScoped && !isVisible(raw)) {
             if ("seq" in raw) collapseDurableCursor(raw.seq);
             return;
@@ -8722,6 +10861,18 @@ export function createApp(
               cursorTimer = null;
             }
             pendingCursorSeq = null;
+            if ((ap || companionPrincipal) && raw.type === "executors.updated") {
+              push(hostFrame({ ...raw, executors: raw.executors.map(executorForAgent) }), { seq: raw.seq });
+              return;
+            }
+            if ((ap || companionPrincipal) && raw.type === "agent.upserted") {
+              push(hostFrame({ ...raw, agent: agentWithoutAccounts(raw.agent) }), { seq: raw.seq });
+              return;
+            }
+            if ((ap || companionPrincipal) && raw.type === "turn.upserted") {
+              push(hostFrame({ ...raw, turn: turnWithoutAccounts(raw.turn) }), { seq: raw.seq });
+              return;
+            }
             if (grant && raw.type === "host.permissions.updated") {
               push(hostFrame({ ...raw, settings: scopePermissionSettings(host, grant, raw.settings) }), {
                 seq: raw.seq,
@@ -8797,6 +10948,7 @@ export function createApp(
           host.push.noteStreamClosed(pushOwnerId);
           unsubscribeCursor?.();
           unsubscribeHints?.();
+          unsubscribeAuthoring?.();
           unsubscribe();
           unwatch?.();
         };
@@ -8808,6 +10960,7 @@ export function createApp(
             seq: initialSnapshotFrame.seq,
           };
         }
+        if (workspaceFilesOnly) return;
         // Subscribe before freezing the replay boundary. The live queue covers later commits.
         const replayThrough = repo.lastSeq();
         let cursor = since;
@@ -8922,9 +11075,15 @@ export function createApp(
               const event = { ...parsedEvent, seq: row.seq } as HostEvent;
               if (isVisible(event)) {
                 const frameText =
-                  grant && event.type === "host.permissions.updated"
-                    ? hostFrame({ ...event, settings: scopePermissionSettings(host, grant, event.settings) })
-                    : projectReplayRow(row.seq, row.data, parsedEvent);
+                  (ap || companionPrincipal) && event.type === "executors.updated"
+                    ? hostFrame({ ...event, executors: event.executors.map(executorForAgent) })
+                    : (ap || companionPrincipal) && event.type === "agent.upserted"
+                      ? hostFrame({ ...event, agent: agentWithoutAccounts(event.agent) })
+                      : (ap || companionPrincipal) && event.type === "turn.upserted"
+                        ? hostFrame({ ...event, turn: turnWithoutAccounts(event.turn) })
+                        : grant && event.type === "host.permissions.updated"
+                          ? hostFrame({ ...event, settings: scopePermissionSettings(host, grant, event.settings) })
+                          : projectReplayRow(row.seq, row.data, parsedEvent);
                 if (frameText !== null) {
                   // Visible durable event supersedes any prior hidden cursor seq without emitting a redundant host.cursor frame.
                   hiddenCursorSeq = null;
@@ -8989,6 +11148,10 @@ export function createApp(
     return true;
   };
   const CreateTerminalBody = z.object({
+    createRequestId: z
+      .string()
+      .regex(/^c-[a-f0-9-]{32,36}$/)
+      .optional(),
     cols: z.number().int().positive().max(1000).optional(),
     rows: z.number().int().positive().max(1000).optional(),
     name: z.string().trim().max(80).nullable().optional(),
@@ -9111,6 +11274,7 @@ export function createApp(
           ws.id,
           cwd,
           {
+            ...(parsedBody.createRequestId ? { createRequestId: parsedBody.createRequestId } : {}),
             cols: parsedBody.cols ?? 80,
             rows: parsedBody.rows ?? 24,
             ...(parsedBody.name !== undefined ? { name: parsedBody.name } : {}),
@@ -9511,32 +11675,102 @@ export function createApp(
     };
   };
   // Older SDKs validate model IDs with a closed enum. Keep their response shape usable.
-  const extendedVoice = (c: Context<HostEnv>) => c.req.header("accept")?.includes(VOICE_CATALOG_ACCEPT);
+  const supportsCloudStt = (c: Context<HostEnv>) => Boolean(c.req.header("accept")?.includes(VOICE_CLOUD_STT_ACCEPT));
+  const supportsVocabulary = (c: Context<HostEnv>) => c.req.header("accept")?.includes(VOICE_VOCABULARY_ACCEPT);
+  const supportsKokoroPair = (c: Context<HostEnv>) =>
+    supportsVocabulary(c) || c.req.header("accept")?.includes(VOICE_KOKORO_ACCEPT);
+  const extendedVoice = (c: Context<HostEnv>) =>
+    supportsKokoroPair(c) || c.req.header("accept")?.includes(VOICE_CATALOG_ACCEPT);
   const voiceConfigFor = (c: Context<HostEnv>, config: VoiceConfig) => {
-    const { terms, ...rest } = config;
+    const { terms, cloudStt, ...rest } = config;
+    const cloudSupported = supportsCloudStt(c);
+    const isAdmin = !requireVoiceAdmin(c);
+    const safeCloudStt =
+      cloudSupported && cloudStt
+        ? isAdmin
+          ? cloudStt
+          : {
+              preset: cloudStt.preset,
+              fallbackToLocal: cloudStt.fallbackToLocal,
+            }
+        : undefined;
     return {
       ...rest,
-      ...(extendedVoice(c) && !requireVoiceAdmin(c) ? { terms } : {}),
+      sttProvider: !cloudSupported && config.sttProvider === "cloud_api" ? "auto" : config.sttProvider,
+      ...(safeCloudStt ? { cloudStt: safeCloudStt } : {}),
+      ttsLocalModelId:
+        !supportsKokoroPair(c) && config.ttsLocalModelId === KOKORO_EN_TTS_MODEL_ID ? null : config.ttsLocalModelId,
+      ...(terms && extendedVoice(c) && isAdmin && (supportsVocabulary(c) || !requiresExtendedVocabulary(terms))
+        ? { terms }
+        : {}),
       activeModelId: !extendedVoice(c) && extendedSttModel(config.activeModelId) ? null : config.activeModelId,
     };
   };
-  const voiceStatusFor = (c: Context<HostEnv>, status: LocalVoiceStatus) => ({
-    ...status,
-    config: voiceConfigFor(c, status.config),
-    models: extendedVoice(c) ? status.models : status.models.filter((m) => !extendedSttModel(m.id)),
-  });
-  const transcriptionFor = (c: Context<HostEnv>, result: VoiceTranscribeResult) =>
-    !extendedVoice(c) && extendedSttModel(result.modelId) ? { ...result, modelId: null } : result;
+  const voiceStatusFor = (c: Context<HostEnv>, status: LocalVoiceStatus) => {
+    const { cloudStt, ...rest } = status;
+    const cloudSupported = supportsCloudStt(c);
+    const isAdmin = !requireVoiceAdmin(c);
+    const redactedCloudStt =
+      cloudSupported && cloudStt
+        ? isAdmin
+          ? cloudStt
+          : {
+              ...cloudStt,
+              apiKeyHint: null,
+              appIdHint: null,
+              effectiveBaseUrl: getCloudSttPreset(cloudStt.effectivePreset).defaultBaseUrl,
+            }
+        : undefined;
+    return {
+      ...rest,
+      ...(redactedCloudStt ? { cloudStt: redactedCloudStt } : {}),
+      extendedVocabulary: true,
+      config: voiceConfigFor(c, status.config),
+      ttsModels: supportsKokoroPair(c)
+        ? status.ttsModels
+        : status.ttsModels.filter((m) => m.id !== KOKORO_EN_TTS_MODEL_ID),
+      models: extendedVoice(c) ? status.models : status.models.filter((m) => !extendedSttModel(m.id)),
+    };
+  };
+  const transcriptionFor = (c: Context<HostEnv>, result: VoiceTranscribeResult) => {
+    if (!supportsCloudStt(c) && result.engine === "cloud_api") {
+      return {
+        text: result.text,
+        language: result.language,
+        durationMs: result.durationMs,
+        engine: "sherpa_onnx" as const,
+        modelId: null,
+      };
+    }
+    return !extendedVoice(c) && extendedSttModel(result.modelId) ? { ...result, modelId: null } : result;
+  };
   app.get(VoiceRoutes.status, (c) => {
     c.header("cache-control", "no-store");
     return c.json(voiceStatusFor(c, host.voice.getStatus()));
   });
-  app.put(VoiceRoutes.config, limitBody(CONTROL_BODY_BYTES), async (c) => {
+  app.put(VoiceRoutes.config, limitBody(VOICE_CONFIG_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
     const denied = requireVoiceAdmin(c);
     if (denied) return denied;
     const parsed = VoiceConfigUpdate.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", formatZodIssue(parsed.error, "Invalid voice config"));
+    if (
+      parsed.data.terms &&
+      !supportsVocabulary(c) &&
+      (requiresExtendedVocabulary(parsed.data.terms) || requiresExtendedVocabulary(host.voice.getConfig().terms ?? []))
+    ) {
+      return fail(c, 409, "voice_vocabulary_upgrade_required", "Update the client before editing this vocabulary");
+    }
     return c.json(voiceConfigFor(c, host.voice.updateConfig(parsed.data)));
+  });
+  app.post(VoiceRoutes.testCloudStt, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const denied = requireVoiceAdmin(c);
+    if (denied) return denied;
+    const parsed = CloudSttTestRequest.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", formatZodIssue(parsed.error, "Invalid cloud STT test request"));
+    const result = await host.voice.testCloudStt(parsed.data, c.req.raw.signal);
+    return c.json(result);
   });
   app.post(VoiceRoutes.installRuntime, limitBody(CONTROL_BODY_BYTES), async (c) => {
     const denied = requireVoiceAdmin(c);
@@ -9634,14 +11868,24 @@ export function createApp(
     }
     return null;
   };
+  const voiceOwner = (c: Context<HostEnv>) => c.get("access")?.authorityId ?? "local-operator";
   app.post(VoiceRoutes.preview, limitBody(260000), async (c) => {
     const denied = requireTranscription(c);
     if (denied) return denied;
     const parsed = DictationChunk.safeParse(await c.req.json().catch(() => null));
     if (!parsed.success) return fail(c, 400, "invalid", "Invalid preview audio");
-    const text = await host.voice.previewDictation(grantOf(c)?.id ?? "local", parsed.data, c.req.raw.signal);
+    const text = await host.voice.previewDictation(voiceOwner(c), parsed.data, c.req.raw.signal);
     c.header("cache-control", "no-store");
     return c.json({ text });
+  });
+  app.post(VoiceRoutes.discardPreview, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const denied = requireTranscription(c);
+    if (denied) return denied;
+    const parsed = DictationPreviewDiscard.safeParse(await c.req.json().catch(() => null));
+    if (!parsed.success) return fail(c, 400, "invalid", "Invalid preview discard request");
+    host.voice.discardPreview(voiceOwner(c), parsed.data.session);
+    c.header("cache-control", "no-store");
+    return c.json({ ok: true });
   });
   app.post(VoiceRoutes.prepare, limitBody(CONTROL_BODY_BYTES), async (c) => {
     const denied = requireTranscription(c);
@@ -9687,50 +11931,142 @@ export function createApp(
     return c.json(transcriptionFor(c, result));
   });
   // ── Aggregate Usage, Cost & Quota Analytics ──
-  function requireUsageRead(c: Context<HostEnv>) {
-    const accessInfo = c.get("access");
-    if (accessInfo?.actorKind === "agent")
-      return fail(c, 403, "human_only", "Usage analytics require a human operator");
-    const grant = grantOf(c);
-    if (grant && !grant.capabilities.includes("read")) {
-      return fail(c, 403, "forbidden", "Device grant does not include read permission");
-    }
-    c.header("cache-control", "no-store");
-    return null;
+  function usageScopeKey(access: RequestAccess) {
+    const { grant, externalPrincipal } = access;
+    // Synthetic external grants get a new expiry on each verification. Their authority is the
+    // external principal. Never retain a cookie, bearer token or device secret as a cache key.
+    return createHash("sha256")
+      .update(
+        JSON.stringify([
+          host.hostId,
+          host.identity.identity.dataEpoch,
+          access.actorKind,
+          access.authorityId,
+          externalPrincipal,
+          grant?.id,
+          grant?.scope,
+          grant?.workspaceIds,
+          grant?.agentDispatchWorkspaceIds,
+          grant?.capabilities,
+          grant?.paths,
+          grant?.management?.revision,
+          externalPrincipal ? null : grant?.expiresAt,
+        ]),
+      )
+      .digest("hex");
   }
-  app.get(UsageRoutes.quotas, async (c) => {
-    const denied = requireUsageRead(c);
-    if (denied) return denied;
-    return c.json(await host.usage.getQuotas(c.req.raw.signal));
-  });
-  app.get(UsageRoutes.summary, async (c) => {
-    const denied = requireUsageRead(c);
-    if (denied) return denied;
-    const grant = grantOf(c);
-    const range = c.req.query("range") ?? "30d";
-    const source = c.req.query("source") ?? "ramulus";
-    const rawTz = c.req.query("tzOffset");
-    const parsedTz = rawTz !== undefined ? Number(rawTz) : undefined;
-    const tzOffsetMinutes = parsedTz !== undefined && Number.isFinite(parsedTz) ? Math.trunc(parsedTz) : undefined;
-    const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
-    const allowedWorkspaceIds = grant
-      ? new Set(
-          repo
-            .workspaces()
-            .filter((ws) => visibleWorkspace(host, grant, ws.id))
-            .map((ws) => ws.id),
-        )
-      : null;
-    return c.json(
-      await host.usage.getSummary(range, {
-        source,
-        ...(tzOffsetMinutes !== undefined ? { tzOffsetMinutes } : {}),
-        refresh,
-        allowedWorkspaceIds,
-        signal: c.req.raw.signal,
-      }),
-    );
-  });
+  async function withUsageScope(
+    c: Context<HostEnv>,
+    run: (scope: {
+      key: string;
+      allowRecheck: boolean;
+      signal: AbortSignal;
+      authorize: () => Promise<boolean>;
+      allowedWorkspaceIds: Set<string> | null;
+    }) => Promise<Response>,
+  ) {
+    c.header("cache-control", "no-store");
+    const access = c.get("access");
+    if (!access || access.actorKind === "agent" || access.actorKind === "companion_turn")
+      return fail(c, 403, "human_only", "Usage analytics require a human operator");
+    const { grant, externalPrincipal } = access;
+    if (grant && !grant.capabilities.includes("read"))
+      return fail(c, 403, "forbidden", "Device grant does not include read permission");
+    const allowRecheck = !externalPrincipal?.readOnly && (!grant || grant.capabilities.includes("operate"));
+    if (c.req.method === "POST" && !allowRecheck)
+      return fail(c, 403, "forbidden", "Requesting a quota recheck requires operate permission");
+    const key = usageScopeKey(access);
+    const header = c.req.header("authorization");
+    const session = c.get("browserSessionId");
+    const allowedWorkspaceIds =
+      c.req.path === UsageRoutes.summary && (grant || externalPrincipal?.allowedWorkspaceIds)
+        ? new Set(
+            repo
+              .workspaces()
+              .filter((ws) => allowedWorkspace(c, host, ws.id))
+              .map((ws) => ws.id),
+          )
+        : null;
+    const revoked = new AbortController();
+    const stop = () => {
+      revoked.abort();
+      host.usage.forgetQuotaAuthorization(key);
+    };
+    const release = grant && !externalPrincipal ? host.devices.watch(grant, stop) : undefined;
+    const signal = AbortSignal.any([c.req.raw.signal, revoked.signal]);
+    const authorize = async () => {
+      if (revoked.signal.aborted || usageScopeKey(access) !== key) return false;
+      if (externalPrincipal) {
+        const live = await tryExternalAuth(c);
+        return live.status === "matched" && usageScopeKey(live.access) === key;
+      }
+      if (grant) {
+        const live = host.devices.check(header ?? "", relay);
+        return !!live && usageScopeKey({ ...access, grant: live }) === key;
+      }
+      if (access.actorKind === "browser") return !!session && auth.verifySession(session).ok;
+      return !relay && (auth.checkBearer(header) || (auth.checkOperator(header) && isLoopback(c)));
+    };
+    const denied = () => {
+      stop();
+      return fail(c, 403, "forbidden", "Usage authorization changed");
+    };
+    try {
+      if (revoked.signal.aborted) return denied();
+      signal.throwIfAborted();
+      const response = await run({ key, allowRecheck, signal, authorize, allowedWorkspaceIds });
+      if (!(await authorize())) return denied();
+      if (allowedWorkspaceIds && [...allowedWorkspaceIds].some((id) => !allowedWorkspace(c, host, id))) return denied();
+      return response;
+    } catch (error) {
+      if (!(await authorize())) return denied();
+      throw error;
+    } finally {
+      release?.();
+    }
+  }
+  app.get(UsageRoutes.quotas, (c) =>
+    withUsageScope(c, async ({ key, signal, allowRecheck, authorize }) =>
+      c.json(
+        await host.usage.getQuotas(signal, c.req.query("refresh") === "1", key, allowRecheck, authorize, () =>
+          c.header("x-ramulus-seq", String(repo.lastSeq())),
+        ),
+      ),
+    ),
+  );
+  app.post(UsageRoutes.recheckQuota, limitBody(CONTROL_BODY_BYTES), (c) =>
+    withUsageScope(c, async ({ key, signal, authorize }) => {
+      const parsed = UsageQuotaRecheckRequest.safeParse(isJson(c) ? await c.req.json().catch(() => null) : null);
+      if (!parsed.success) return fail(c, 400, "bad_request", "Invalid quota selection");
+      if (signal.aborted || !(await authorize())) return fail(c, 403, "forbidden", "Usage authorization changed");
+      const status = await host.usage.recheckGatewayQuota({ ...parsed.data, authorize }, signal, key);
+      return c.json({ status });
+    }),
+  );
+  app.get(UsageRoutes.summary, (c) =>
+    withUsageScope(c, async ({ key, allowedWorkspaceIds, signal, allowRecheck, authorize }) => {
+      const range = c.req.query("range") ?? "30d";
+      const source = c.req.query("source") ?? "ramulus";
+      const rawTz = c.req.query("tzOffset");
+      const parsedTz = rawTz !== undefined ? Number(rawTz) : undefined;
+      const tzOffsetMinutes = parsedTz !== undefined && Number.isFinite(parsedTz) ? Math.trunc(parsedTz) : undefined;
+      const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+      return c.json(
+        await host.usage.getSummary(range, {
+          source,
+          quotaAuthorizationKey: key,
+          authorizeQuotaRead: authorize,
+          onQuotasProjected: () => c.header("x-ramulus-seq", String(repo.lastSeq())),
+          allowQuotaRecheck: allowRecheck,
+          includeQuotas: c.req.query("includeQuotas") !== "0",
+          ...(tzOffsetMinutes !== undefined ? { tzOffsetMinutes } : {}),
+          refresh,
+          allowedWorkspaceIds,
+          signal,
+        }),
+      );
+    }),
+  );
   app.get(UsageRoutes.budget, (c) => {
     const accessInfo = c.get("access");
     if (accessInfo?.actorKind === "agent") return fail(c, 403, "human_only", "Usage budget requires a human operator");
@@ -9751,6 +12087,12 @@ export function createApp(
   });
 
   // ── Data Portability: Chat Import (ChatGPT / Claude) & Encrypted Backup / Restore (operator-only) ──
+  app.post(DataPortabilityRoutes.previewChats, limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
+    const denied = requireOperator(c);
+    if (denied) return denied;
+    c.header("cache-control", "no-store");
+    return c.json(host.dataPortability.previewChats(await c.req.json().catch(() => null)));
+  });
   app.post(DataPortabilityRoutes.importChats, limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
     const denied = requireOperator(c);
     if (denied) return denied;
@@ -9781,6 +12123,19 @@ export function createApp(
     return c.json(
       await host.dataPortability.exportBackup(raw as Parameters<typeof host.dataPortability.exportBackup>[0]),
     );
+  });
+  app.post(DataPortabilityRoutes.previewBackup, admitArchive, limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    return c.json(await host.dataPortability.previewRestore(await c.req.json().catch(() => null)));
+  });
+  app.post(DataPortabilityRoutes.restoreReviewed, admitArchive, limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
+    const body = await c.req.json().catch(() => null);
+    if (!body || typeof body.version !== "string" || body.version.length !== 64)
+      return fail(c, 400, "invalid", "Supply the reviewed backup version");
+    c.header("cache-control", "no-store");
+    const result = await host.dataPortability.restoreReviewed(body, body.version);
+    invalidateSnapshotCache();
+    return c.json(result);
   });
   app.post(DataPortabilityRoutes.restoreBackup, admitArchive, limitBody(ATTACHMENT_UPLOAD_BODY_BYTES), async (c) => {
     const raw = await c.req.json().catch(() => null);
@@ -9835,7 +12190,7 @@ export function createApp(
       c.req.header("range") ?? null,
       c.req.header("if-none-match") ?? null,
       c.req.raw.signal,
-      { download: c.req.query("download") === "1" },
+      { download: c.req.query("download") === "1", studioTrack: c.req.query("studioTrack") === "1" },
     );
     if (out.body === null) return c.body(null, out.status, out.headers);
     return c.body(out.body as ReadableStream, out.status, out.headers);
@@ -9890,6 +12245,7 @@ export function createApp(
     const contentType = MIME[extname(resolved.file)] ?? "application/octet-stream";
     const compressible = resolved.size >= GZIP_MIN_BYTES && isCompressibleContentType(contentType);
     const headers = new Headers({ "cache-control": cacheControl, etag });
+    if (contentType.startsWith("text/html")) headers.set("x-robots-tag", "noindex, nofollow, nosnippet");
     if (compressible) headers.set("vary", "Accept-Encoding");
     if (etagMatches(c.req.header("if-none-match"), etag)) {
       return new Response(null, { status: 304, headers });
@@ -9923,6 +12279,15 @@ export function createApp(
     return new Response(encoding === "gzip" ? stream.pipeThrough(new CompressionStream("gzip")) : stream, { headers });
   });
 
+  const bind = () =>
+    host.bindPluginWorkspace({
+      readChanges,
+      stagedPluginFile,
+      applyStagedEdit,
+      fileOps: pluginFileOperations,
+    });
+  if (options.stageBindings) options.stageBindings(bind);
+  else bind();
   return app;
 }
 

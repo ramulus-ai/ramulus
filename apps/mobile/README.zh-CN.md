@@ -2,15 +2,38 @@
 
 [English](README.md)
 
+两种更新渠道都排除私人插件编辑器、社区投稿、源码导入、个人同步和交互式插件页面。扫描也会拒绝 `web-graphics` 特性和插件图形渲染器。[构建检查](scripts/plugin-distribution.ts)逐块核对参与输出的工作台插件模块，覆盖懒加载分块。Vite 和安装包验证器都会扫描 HTML、JavaScript 和 WebAssembly 资源中的受限命令和桥接标识。仅保留翻译文本不会启用入口。
+
+所有原生移动包（含直装 APK）都排除 `web-program`。构建检查会拒绝其 QuickJS/Wasm Worker 及 `/api/plugins/sources/page` 路由。手机浏览器可通过[Web/H5](../web/README.zh-CN.md)在安全上下文中直连同源 Host，打开自定义样例页。
+
+在手机上使用 Android Nightly 直装 APK 时，可从「更多 → 插件」打开内置改动排行，底部五个入口保持原位。商店版、TestFlight、稳定版和 Beta 直装 APK 隐藏插件入口。所有原生移动构建恢复会话时都保留尚未发送的普通文字，丢弃私人插件草稿引用。命令结构校验、发送前的序列化检查和安装包扫描分别覆盖这条边界。
+
+商店包使用 [store-updates.ts](src/store-updates.ts)。交接时再次校验商店网址。缺失或不合规的链接只能在商店流程内重试。用 [build-android.ts](scripts/build-android.ts) 的 `--direct` 构建直装 APK。直装版需要配套的 Vite 资源和 Gradle 源集。Play 包排除 APK 分发和前端补丁。[产物检查](scripts/verify-package.mjs) 扫描 Android 清单和 DEX 文件、iOS 主应用与分享扩展的可执行文件、各自同目录下的动态库以及包内的前端代码。
+
+原生移动端的插件协议只允许使用内置改动排行。直装更新器不会授予插件访问权限。[渠道检查](scripts/plugin-distribution.ts)按 Host 协议生成排除的命令清单。Vite 和[产物验证](scripts/verify-package.mjs)扫描最终代码的 UTF-8 与 UTF-16LE 内容，排除受限路由、运行时与命令。客户端校验发出的命令，拒绝旧版 Host 返回的不兼容画面。
+
+只有当前已核对的排行开关可以发送输入。[受限客户端](../../packages/client/src/store-plugin-views.ts)过滤私有事件，保留游标推进与撤权通知。安装包检查还会拒绝脚本运行时标识、自定义动作定义和旧版市场路由。
+
+Vite 为目标平台生成 `plugin-distribution.json`。Android 源集提供独立的 `plugin-channel.json`，Apple 应用和 TestFlight 测试版共用 `Info.plist` 中的 App Store 配置。只有 `RAMULUS_DIRECT_APK=1` 选择直装前端，与发布轨道无关。Play APK 使用 `node scripts/verify-package.mjs --store-apk <file.apk>` 检查，直装 APK、AAB 和 Apple 应用省略该标志。配套前端位于 `dist` 之外时指定 `--web-dir <directory>`。检查会逐字节核对包内 HTML、JavaScript 模块和 WebAssembly。构建记录不会授予 Host 访问权限。
+
+商店版和直装版将 `https://ramulus.app/plugins/…` 链接留在浏览器中打开。[移动端路由](src/main.ts)会忽略这些链接中的配对码和邀请信息。[Android 清单](android/app/src/official/AndroidManifest.xml)仅声明正式域的配对与邀请路径。Nightly 使用独立 URL 协议。
+
 基于 Capacitor 9 构建的 Ramulus iOS、iPadOS 与 Android 客户端外壳。
 
+修改连接时，应用会读取最新设备记录，只合并所选主机的更改。旧页面不能恢复已移除的授权，也不能撤回已完成的轮换。发生冲突后请重新打开主机列表。结束待处理的扫码注册会保留尚未完成的云端配对。
+
 以远程 Host 优先模式通过 `createHostDirectoryStore` 挂载 `@ramulus/workbench-ui`，并经由 `WorkbenchPlatform` 及模块化生命周期桥接接入原生 Capacitor 插件。
+
+升级账号生命周期功能时，请在原设备上更新应用。回退时也要保留设备凭据和待处理配对。移动端自行续期云端登录。若上次续期结果不明，请重新登录。配对中断后，在原设备上选择「一键连接」核对授权。若请求尚未发出，或主机确认在签发前已拒绝请求，可选择「结束配对」，再选择「一键连接」。授权已过期或撤销时，请申请新邀请。
+
+应用进入后台 25 秒后会暂停空闲的 Host 事件流。系统允许后台运行时，正在查看的会话每次有进展都会将连接再保留两分钟。回到前台后，客户端从已应用的游标恢复订阅并刷新活跃会话。SDK 负责发现可用路由。应用只为超过心跳窗口仍无活动的在线 Host 安排定时检查。
 
 ## 架构与源码模块
 
 - `src/main.ts`：入口运行时（`startMobileWorkbench`、`createMobilePlatform`、`createMobileDeviceAdapter`、`installMobileLifecycleHooks`、`createMobileBindingsStorage`、`createMobileRemoteHosts`）。
   - **并行冷启动、精简绑定与推送预取**：`src/bootstrap.ts` 将 `catalogReady` 传入 `startMobileWorkbench`，使已保存 Host 绑定读取、`store.start()`、通过 `preloadSavedConversation` 预取选中工作区或 Companion 的当前会话以及推送深链目标（`agentId`/`companionId`）预取与懒加载 i18n 词典完全并行执行，待词典就绪后挂载 `<Workbench>`。Host 绑定与令牌剥离 `CachedHostTree` 后优先保存在可选的 `SecureStoragePlugin` 中，不可用时回退至 Preferences 或 localStorage。精简树与快照 ETag 由 `HostDirectory` 统一持久化于 IndexedDB（`ramulus-tree-v1`）。
   - **诚实回退探测**：仅当 `Capacitor.Plugins` 中存在 `CapacitorBarcodeScanner` 或 `BarcodeScanner` 时才挂载 `device.scanQrCode`；仅当存在 `Camera`（`@capacitor/camera`）时才挂载 `device.pickMedia`。缺省时不挂载对应方法，使 `HostConnections.tsx` 能够平滑回退至浏览器相机 / JS 二维码解码器，并让 `Composer.tsx` 回退至 `<input type="file">`。
+  - 扫码和拍照只请求相机权限。授权后继续原操作，拒绝后显示应用设置指引，取消后直接返回。相册独立可用。原生选择器一次只处理一个请求，以免覆盖尚未返回的回调。
 - `src/push.ts`：原生推送通知桥接（`installMobilePushBridge`、`extractPushNotificationDeepLink`、`createHostDirectoryPushTargets`）。首次自动权限申请会等待支持接收推送令牌的 Host 建立连接；桥接捕获 APNs/FCM 令牌后通过 `client.registerPushToken?.({ platform, token, deviceLabel })` 注册至各已连接远程 Host，并将通知点击路由至深链路由器。Agent、Companion 与 Plan 目标会作为与渠道无关的数据进行校验，并解析为本安装的 Scheme；旧 Host 的 `ramulus://` 目标链接继续受支持，外部 URL 与 OAuth/系统链接仍遵循各自渠道规则。
 - `src/biometrics.ts`：生物识别应用锁（`isBiometricLockEnabled`、`setBiometricLockEnabled`、`probeBiometricCapability`、`verifyBiometricUnlock`、`createBiometricResumeGate`）。将用户开关持久化于 `ramulus.mobile.biometricLock`，安全探测 `NativeBiometric` / `BiometricAuth`，在前台恢复时执行解锁校验，同时绝不锁死缺少生物识别硬件或原生插件的设备。
 - `src/share-intake.ts`：系统入站分享接收（`parseIncomingShareUrl`、`parseSendIntentResult`、`formatIncomingShareText`、`installMobileShareIntake`）。解析来自 iOS Share Extension 的 `ramulus://share#...` URL 与 Android `ACTION_SEND` / `ACTION_SEND_MULTIPLE` Intent，派发 `ramulus:share-intake` 事件并将分享的文本、链接与媒体填入 Workbench 草稿。
@@ -91,16 +114,27 @@ iOS 系统启动屏、Capacitor Storyboard 与 Android 启动 Drawable 均与 HT
   - `App/RamulusNativeChromePlugin.swift` + `App/SceneDelegate.swift`：第一方 `RamulusBridgeViewController` + `RamulusNativeChrome` 桥接，实现 UIKit 同步键盘动画曲线、`WKWebView` 滚动偏移锁定、安全区更新与系统栏着色。
   - `ShareExtension/Info.plist` + `ShareExtension/ShareViewController.swift`：接收来自 iOS 系统分享面板的文本、URL、图片与文件，并通过 `ramulus://share#...` 转发给主应用。
 - **Android（`android/`）**：
-  - `app/src/main/AndroidManifest.xml`：声明 `INTERNET`、`ACCESS_NETWORK_STATE`、`CAMERA`、`RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`、`POST_NOTIFICATIONS`、`USE_BIOMETRIC`、`android:windowSoftInputMode="adjustNothing"`、按渠道隔离的 `ramulus://` / `ramulus-nightly://` 深链、正式版专用的 App Links（仅在 `app/src/official/AndroidManifest.xml` 声明 `https://ramulus.app/{pair,invite}`）以及 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 分享接收。
+  - `app/src/main/AndroidManifest.xml`：声明 `INTERNET`、`ACCESS_NETWORK_STATE`、`ACCESS_LOCAL_NETWORK`、`CAMERA`、`RECORD_AUDIO`、`MODIFY_AUDIO_SETTINGS`、`POST_NOTIFICATIONS`、`USE_BIOMETRIC`、`android:windowSoftInputMode="adjustNothing"`、按渠道隔离的 `ramulus://` / `ramulus-nightly://` 深链、正式版专用的 App Links（仅在 `app/src/official/AndroidManifest.xml` 声明 `https://ramulus.app/{pair,invite}`）以及 `ACTION_SEND` / `ACTION_SEND_MULTIPLE` 分享接收。
+  - `RamulusLocalNetworkPlugin` 在 Android 17（API 37）及以上版本首次使用局域网路径时申请本地网络权限。若拒绝，可在 Android 的 Ramulus 应用权限中允许访问后重试。关闭 Relay 时，请确认设备与 Host 在同一可信局域网，且邀请中的地址仍可达。地址变更后可重新生成邀请。明文 HTTP 不加密流量，配对时仍须验证 Host 身份。
   - `app/src/main/res/values/styles.xml` 与 `values-night/styles.xml`：与默认浅色（`#FFFFFF`）和深色（`#18191E`）配色背景一致的启动与窗口底色。
   - `app/src/main/res/values-*/strings.xml` 与 `app/src/main/res/xml/locales_config.xml`：通过 `AndroidManifest.xml` 中的 `android:localeConfig="@xml/locales_config"` 声明原生单应用 10 语种支持（`en`、`zh-CN`、`zh-TW`、`ja`、`ko`、`es`、`fr`、`de`、`pt-BR`、`ru`），并与本地化的 iOS `.lproj/InfoPlist.strings`、Android 通知渠道、生物识别弹窗及系统分享导入草稿协同工作。
   - `app/build.gradle`：配置 `applicationId "dev.ramulus.mobile"`、`minSdk 26`、`targetSdk 37`、Release 构建的 R8 混淆与资源裁剪（及可选 `-PsplitAbi=true`）、按 `google-services.json` 存在与否条件启用 FCM，以及基于环境变量的发布签名与自动未签名回退。Nightly 构建变体使用 `dev.ramulus.mobile.nightly`、`Ramulus Nightly` 和 `ramulus-nightly://`；Stable 仍使用 `dev.ramulus.mobile` 与 `ramulus://`。仅当当前构建变体包含 Firebase 应用资源时，Android 桥接才会暴露推送通知能力。
 
 ## 移动端更新检测
 
-原生应用启动后会检查更新，回到前台或恢复联网时按五分钟冷却时间补检，在前台且联网时每六小时检查一次。也可在「设置 → 关于与更新」手动检查或重试。正式版和测试版使用 `channels.json` 中对应移动平台的版本。Android Nightly 根据全局构建序号检查 `nightly/manifest.json` 中标记为已签名的 Android 安装包。
+使用 `-PramulusDirectApk=true` 构建的 Android 直装 APK 和 Android Nightly 可在非计费网络接收[签名界面修复](../../docs/zh-CN/engineering/releases.md#直装版前端补丁)。安装包须内置对应公钥。原生加载器校验私有目录中的文件，沿用原有 Capacitor 来源，保留 APK 内置资源用于恢复。在「设置 → 关于与更新」关闭「自动更新界面」，下次冷启动会使用原始界面。该设置与完整 APK 下载相互独立。单独构建 Play 应用包时不传直装参数。Play 安装和 iOS 不使用此加载器。
 
-Android 优先打开已发布的 Google Play 链接，其次尝试对应版本的官方 APK。iOS 正式版优先打开 App Store，测试版优先打开 TestFlight。打开失败时，应用会依次尝试下一种方式，最后打开当前渠道的[官网下载页](https://ramulus.dev/zh-CN/download/#mobile)。检查失败或页面打开后下载失败时，也可手动进入官网下载页。应用只检查发布信息，下载和安装由用户在应用外完成。
+内置公钥的客户端会在提示和交接前，针对实际 iOS 或 Android 版本核对[签名灰度策略](../../docs/zh-CN/engineering/releases.md#跨端发布修复)。仅直接分发的 Android Nightly 支持在非计费且非漫游的网络下自动预下载 APK。签名规则须开启 `prefetch`。在「设置 → 关于与更新」选择「有更新时提醒」可关闭自动下载。用户手动检查不会启动下载，后台下载不会打开安装器。已跳过、已取消或已预下载的版本不会再次自动下载。
+
+原生应用启动后会检查更新，回到前台或恢复联网时按五分钟冷却时间补检，在前台且联网时每六小时检查一次。自动检查 Nightly 清单时，若网络请求失败或返回 502、503、504，应用会在一分钟后仍处于前台且联网时补查一次。服务端要求等待更久或等待时间格式不受支持时跳过补查。也可在「设置 → 关于与更新」手动检查或重试。正式版和测试版使用 `channels.json` 中对应移动平台的版本。Android Nightly 根据全局构建序号检查 `nightly/manifest.json` 中标记为已签名的 Android 安装包。
+
+「稍后」会在本次使用期间隐藏提醒。「跳过此版本」会让这台设备在重启应用后也不再提醒该版本。这两种情况下仍可在设置中更新。发布下一版时会再次提醒。
+
+应用商店超过十秒没有响应时，可手动重试。只有明确打开失败才会自动尝试其他下载方式。如果之前的 Android 下载已经完成，重试时会先重新检查该 APK，再在前台打开。
+
+Google Play 版只打开 Ramulus 在 Google Play 的应用详情页，检查更新或跳转失败时也一样。该版本的应用包不包含 APK 下载插件。Android 直装版优先打开已发布的 Google Play 链接。直接下载 APK 时，`RamulusApkUpdate` 桥接插件会在你点击下载后把相应的官方安装包交给系统下载管理器。Android 10 及以上版本保存到公共下载目录，Android 8 和 9 由系统管理存放位置。更新卡片显示进度，下载停滞时可以取消后重试。回到应用时，Ramulus 会根据保存的下载任务编号检查进度，在打开文件前校验大小和 SHA-256。重新检查更新时可以恢复同一下载任务，不会自动启动其他应用。
+
+Nightly 下载成功后会在前台打开 Android 安装界面。系统可能会询问是否允许安装此来源的应用，最终由你确认安装。只有 Nightly 声明了安装权限。无法打开安装界面时，Ramulus 会打开系统下载列表，并在更新卡片上显示文件名。其他 Android 直装版下载 APK 后会打开系统下载列表。iOS 正式版优先打开 App Store，测试版优先打开 TestFlight。检查或下载失败时，iOS 和 Android 直装版仍可进入当前渠道的[官网下载页](https://ramulus.dev/zh-CN/download/#mobile)。
 
 ## AI 共享与上架核验
 

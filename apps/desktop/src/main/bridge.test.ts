@@ -44,8 +44,10 @@ const native = vi.hoisted(() => {
     once: vi.fn(),
     loadFile: vi.fn<(path: string) => void>(),
     setWindowButtonPosition: vi.fn<(pos: { x: number; y: number }) => void>(),
+    setTitleBarOverlay: vi.fn(),
     setVibrancy: vi.fn<(type: string | null) => void>(),
     setBackgroundColor: vi.fn<(color: string) => void>(),
+    setBackgroundMaterial: vi.fn(),
     flashFrame: vi.fn(),
     setOverlayIcon: vi.fn(),
   };
@@ -111,6 +113,7 @@ const native = vi.hoisted(() => {
   const setPath = vi.fn();
   const fromPartition = vi.fn(() => ({
     on: vi.fn(),
+    registerPreloadScript: vi.fn(),
     setPermissionRequestHandler: vi.fn(),
     setPermissionCheckHandler: vi.fn(),
     cookies: { set: vi.fn() },
@@ -375,6 +378,7 @@ describe("Desktop renderer bridge", () => {
   let remote: string;
   let retargeted: string;
   let entry: string;
+  let launchBadges: unknown[][];
   const connection = { baseUrl: "http://127.0.0.1:49179", token: "controlled-test-token" };
 
   beforeAll(async () => {
@@ -382,6 +386,7 @@ describe("Desktop renderer bridge", () => {
     vi.stubEnv("RAMULUS_HOME", files);
     vi.stubEnv("RAMULUS_COMPUTER_BIN", join(files, "missing-ramulus-computer"));
     await import("./index.ts");
+    launchBadges = [...native.effects.setBadgeCount.mock.calls];
     const [path] = native.win.loadFile.mock.calls[0] ?? [];
     if (!path) throw new Error("Renderer was not loaded");
     entry = pathToFileURL(path).href;
@@ -408,6 +413,14 @@ describe("Desktop renderer bridge", () => {
     await symlink(unregistered, retargeted, "dir");
   });
 
+  it("clears legacy Dock badges on launch and activation only on macOS", () => {
+    const calls = native.effects.setBadgeCount.mock.calls;
+    const mac = process.platform === "darwin";
+    expect(launchBadges).toEqual(mac ? [[0]] : []);
+    for (const activate of native.appListeners.get("activate") ?? []) activate();
+    expect(calls).toEqual(mac ? [[0]] : []);
+  });
+
   it("provisions alpha at creation only for the macOS main window", () => {
     const [options] = native.createWindow.mock.calls[0] ?? [];
     if (process.platform === "darwin") {
@@ -419,6 +432,27 @@ describe("Desktop renderer bridge", () => {
       });
     } else {
       expect(options).not.toHaveProperty("transparent", true);
+    }
+  });
+
+  it("overlays caption buttons on Windows and Linux and keeps the macOS inset", () => {
+    const [options] = native.createWindow.mock.calls[0] ?? [];
+    if (process.platform === "win32" || process.platform === "linux") {
+      expect(options).toMatchObject({
+        titleBarStyle: "hidden",
+        titleBarOverlay: { color: "#00000000", symbolColor: "#000000", height: 44 },
+      });
+    } else {
+      expect(options).not.toHaveProperty("titleBarOverlay");
+      expect(options).toHaveProperty("titleBarStyle", process.platform === "darwin" ? "hiddenInset" : "default");
+    }
+  });
+
+  it("exposes the themed application menu only on Windows", () => {
+    const windows = process.platform === "win32";
+    expect(Boolean(bridge.appMenu)).toBe(windows);
+    for (const channel of ["ramulus:get-app-menu", "ramulus:run-app-menu-item", "ramulus:show-app-menu"]) {
+      expect(native.handlers.has(channel)).toBe(windows);
     }
   });
 
@@ -452,9 +486,9 @@ describe("Desktop renderer bridge", () => {
     native.effects.snapshot.mockResolvedValue({
       host: { id: "local", kind: "local", instanceId: "current-instance" },
       workspaces: [
-        { hostId: "local", path: workspace },
-        { hostId: "away", path: remote },
-        { hostId: "local", path: retargeted },
+        { id: "original", hostId: "local", path: workspace },
+        { id: "remote", hostId: "away", path: remote },
+        { id: "redirect", hostId: "local", path: retargeted },
       ],
     });
     native.effects.pickFolder.mockResolvedValue({ canceled: false, filePaths: [workspace] });
@@ -470,7 +504,9 @@ describe("Desktop renderer bridge", () => {
   });
 
   it("connects the preload methods to their intended main-process effects", async () => {
+    expect(bridge.micaSupported).toBe(false);
     expect(Object.keys(bridge).sort()).toEqual([
+      ...(process.platform === "win32" ? ["appMenu"] : []),
       "applyLocalHost",
       "browser",
       "cancelDeferredRestartLocalHost",
@@ -487,6 +523,8 @@ describe("Desktop renderer bridge", () => {
       "loadHostBindings",
       "localHostOperation",
       "localHostStatus",
+      "magpieApp",
+      "micaSupported",
       "notify",
       "onDeepLink",
       "onMenuAction",
@@ -494,6 +532,7 @@ describe("Desktop renderer bridge", () => {
       "onOpenFile",
       "onPowerResume",
       "onPowerSuspend",
+      "onQuickEntryRequest",
       "onQuickEntrySubmit",
       "onTrayAction",
       "onWebviewShortcut",
@@ -501,6 +540,7 @@ describe("Desktop renderer bridge", () => {
       "onWindowFullscreenChanged",
       "onWindowResizePhase",
       "openExternal",
+      "openHtmlFile",
       "openSystemPrivacySettings",
       "pickFolder",
       "pickFolders",
@@ -537,6 +577,7 @@ describe("Desktop renderer bridge", () => {
       properties: ["openDirectory", "createDirectory", "multiSelections"],
     });
     await bridge.openExternal("https://example.com/help");
+    expect(await native.invoke("ramulus:magpie-app", "https://example.invalid/")).toBe(false);
     expect(native.effects.openExternal).toHaveBeenCalledExactlyOnceWith("https://example.com/help");
     if (process.platform === "darwin") {
       native.effects.openExternal.mockClear();
@@ -629,7 +670,11 @@ describe("Desktop renderer bridge", () => {
     await expect(native.invoke("ramulus:set-appearance", "neon")).rejects.toThrow("Invalid window appearance");
     native.win.setVibrancy.mockClear();
     native.win.setBackgroundColor.mockClear();
-    // The new window already has the default material. Renderer hydration must not reattach it.
+    // The first native window already has its material.
+    await expect(bridge.setWindowTranslucency(true, "#f4f5f1")).resolves.toBe(true);
+    if (process.platform === "darwin") expect(native.win.setVibrancy).not.toHaveBeenCalled();
+    native.win.setVibrancy.mockClear();
+    native.win.setBackgroundColor.mockClear();
     await expect(bridge.setWindowTranslucency(true, "#f4f5f1")).resolves.toBe(true);
     if (process.platform === "darwin") {
       expect(native.win.setVibrancy).not.toHaveBeenCalled();
@@ -674,6 +719,8 @@ describe("Desktop renderer bridge", () => {
     await expect(native.invoke("ramulus:set-window-zoom", 1.5, 44)).resolves.toBe(1.5);
     if (process.platform === "darwin") {
       expect(native.win.setWindowButtonPosition).toHaveBeenCalledWith({ x: 14, y: 27 });
+    } else if (process.platform === "win32" || process.platform === "linux") {
+      expect(native.win.setTitleBarOverlay).toHaveBeenCalledWith({ height: 66 });
     }
     await expect(native.invoke("ramulus:set-window-zoom", "bad")).rejects.toThrow("Invalid window zoom factor");
   });
@@ -942,6 +989,10 @@ describe("Desktop renderer bridge", () => {
       await expect(bridge.saveHostBindings("{}")).rejects.toThrow("untrusted sender");
       await expect(bridge.pickFolder()).rejects.toThrow("untrusted sender");
       await expect(bridge.openExternal("https://example.com/help")).rejects.toThrow("untrusted sender");
+      await expect(bridge.openHtmlFile({ kind: "snapshot", html: "<p>Example</p>" })).rejects.toThrow(
+        "untrusted sender",
+      );
+      await expect(bridge.magpieApp("open")).rejects.toThrow("untrusted sender");
       await expect(bridge.openSystemPrivacySettings("accessibility")).rejects.toThrow("untrusted sender");
       await expect(bridge.systemPermissions.inspect()).rejects.toThrow("untrusted sender");
       await expect(bridge.systemPermissions.request("microphone")).rejects.toThrow("untrusted sender");
@@ -987,6 +1038,14 @@ describe("Desktop renderer bridge", () => {
       await expect(bridge.desktop.updater.check()).rejects.toThrow("untrusted sender");
       await expect(bridge.desktop.updater.download?.("stable", "1.0.0")).rejects.toThrow("untrusted sender");
       await expect(bridge.desktop.updater.install()).rejects.toThrow("untrusted sender");
+      await expect(
+        bridge.desktop.updater.setReminder?.({
+          channel: "stable",
+          version: "1.0.0",
+          urgency: "important",
+          action: "skip",
+        }),
+      ).rejects.toThrow("untrusted sender");
       await expect(bridge.desktop.updater.dismiss?.()).rejects.toThrow("untrusted sender");
       await expect(bridge.consumePendingDeepLinks()).rejects.toThrow("untrusted sender");
       native.win.setVibrancy.mockClear();
@@ -1000,6 +1059,9 @@ describe("Desktop renderer bridge", () => {
 
   it("ignores non-web links, unrelated directories, remote workspaces and redirected roots", async () => {
     await bridge.openExternal("file:///example");
+    await expect(
+      bridge.openHtmlFile({ kind: "local", hostId: "local", workspaceId: "remote", path: "a.html" }),
+    ).resolves.toBe(false);
     await bridge.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility");
     await bridge.revealPath("relative/path");
     await bridge.revealPath(unregistered);
@@ -1235,9 +1297,11 @@ describe("Desktop renderer bridge", () => {
     const initialPrefs = await bridge.desktop.getPreferences();
     expect(initialPrefs.closeToTray).toBe(true);
     expect(initialPrefs.updateChannel).toBe("stable");
+    expect(initialPrefs.silentHostPatches).toBe(true);
 
     const updated = await bridge.desktop.setPreferences({
       closeToTray: false,
+      silentHostPatches: false,
       launchAtLogin: true,
       quickEntryShortcut: "CmdOrCtrl+Shift+Space",
       updateChannel: "beta",
@@ -1247,10 +1311,11 @@ describe("Desktop renderer bridge", () => {
       launchAtLogin: true,
       quickEntryShortcut: "CmdOrCtrl+Shift+Space",
       updateChannel: "beta",
-      updateMode: "notify",
+      updateMode: "auto",
       updatePausedUntil: 0,
       keepAwakeMode: "off",
       autoUpgradeLocalHost: true,
+      silentHostPatches: false,
     });
     expect(updated.shortcutRegistered).toBe(true);
     expect(updated.shortcutError).toBeNull();
@@ -1258,6 +1323,7 @@ describe("Desktop renderer bridge", () => {
 
     const invalidShortcut = await bridge.desktop.setPreferences({ quickEntryShortcut: "Space" });
     expect(invalidShortcut.shortcutRegistered).toBe(false);
+    expect((await bridge.desktop.getPreferences()).silentHostPatches).toBe(false);
     expect(invalidShortcut.shortcutError).toBeTruthy();
     expect(invalidShortcut.prefs.quickEntryShortcut).toBe("CmdOrCtrl+Shift+Space");
 

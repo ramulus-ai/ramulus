@@ -13,7 +13,7 @@ const overviewKey = "plans:overview";
 const plansViews = lazyModule(() => import("./plans-views.tsx"));
 const PlansBody = plansViews.pick("PlansBody", null);
 const PlansHeaderAction = plansViews.pick("PlansHeaderAction", null);
-const PlansRender = plansViews.pick("PlansRender", <SurfacePending />);
+const PlansRender = plansViews.pick("PlansRender", <SurfacePending variant="list" labelKey="plans.loading" />);
 const PlansRightRender = plansViews.pick("PlansRightRender", null);
 const PlansCrumb = plansViews.pick("PlansCrumb", null);
 
@@ -24,7 +24,7 @@ function PlansTop() {
 }
 
 function usePlansTabInfo(key: string): TabInfo {
-  useEnsureDeferredSnapshot(true);
+  useEnsureDeferredSnapshot(true, "activity");
   const t = useT();
   const type = keyType(key);
   const arg = keyArg(key);

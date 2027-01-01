@@ -7,24 +7,26 @@ import { sha256Hex } from "./markers.ts";
 
 /** Compare only potential collisions. Keep contents (including scripts) out of the inventory.
  * Don't follow links inside a package or claim uninspectable trees match. */
-function fingerprints(root: string): Map<string, string> | null {
+export function fingerprints(root: string, exact = false): Map<string, string> | null {
   const files = new Map<string, string>();
   let bytes = 0;
   let visited = 0;
   function walk(path: string, prefix: string, depth: number): boolean {
     if (depth > 24) return false;
     for (const item of readdirSync(path, { withFileTypes: true })) {
-      if (shouldIgnoreSkillInstallEntry(item.name)) continue;
-      if (++visited > 500) return false;
+      if (!exact && shouldIgnoreSkillInstallEntry(item.name)) continue;
+      if (++visited > (exact ? 1024 : 500)) return false;
       const full = join(path, item.name);
       const relative = prefix + item.name;
       if (item.isDirectory()) {
+        if (exact) files.set(`${relative}/`, "directory");
         if (!walk(full, `${relative}/`, depth + 1)) return false;
       } else {
         if (!item.isFile()) return false;
         bytes += lstatSync(full).size;
         if (bytes > 32 * 1024 * 1024) return false;
-        files.set(relative, createHash("sha256").update(readFileSync(full)).digest("hex"));
+        const mode = exact ? String(lstatSync(full).mode & 0o777) : "";
+        files.set(relative, mode + createHash("sha256").update(readFileSync(full)).digest("hex"));
       }
     }
     return true;

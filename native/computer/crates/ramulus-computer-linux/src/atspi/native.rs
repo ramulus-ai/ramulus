@@ -78,6 +78,25 @@ async fn call<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
     tokio::time::timeout(budget, fut).await.ok()
 }
 
+/// The AT-SPI role for `acc`, preferring the human-readable `GetRoleName`.
+///
+/// Some toolkits (AccessKit-backed ones such as GPUI apps) implement only
+/// `GetRole` and the localized role name, so `GetRoleName` fails with
+/// `UnknownMethod`. `libatspi` falls back to `GetRole` in that case; do the
+/// same instead of reporting every element as having an empty role. A node
+/// that timed out on `GetRoleName` is not asked again.
+async fn accessible_role_name(acc: &AccessibleProxy<'_>) -> Option<Result<String, zbus::Error>> {
+    match call(acc.get_role_name()).await {
+        Some(Ok(name)) if !name.is_empty() => Some(Ok(name)),
+        None => None,
+        role_name => match call(acc.get_role()).await {
+            Some(Ok(role)) => Some(Ok(role.name().to_owned())),
+            Some(Err(error)) => Some(Err(error)),
+            None => role_name,
+        },
+    }
+}
+
 /// [`call`] capped at half the remaining budget, for a step that another walk
 /// may own: waiting on it must leave this walk time to walk.
 async fn within_half_budget<T>(fut: impl std::future::Future<Output = T>) -> Option<T> {
@@ -529,10 +548,30 @@ fn editable_text_value(
     value: Option<String>,
     text_content: &str,
 ) -> Option<String> {
-    if value.is_some() || has_value || !has_editable || text_content.is_empty() {
+    if value.is_some()
+        || has_value
+        || !has_editable
+        || text_content.is_empty()
+        || (text_content.contains('\u{fffc}')
+            && text_content
+                .trim_matches(|c: char| c.is_whitespace() || c == '\u{fffc}')
+                .is_empty())
+    {
         return value;
     }
     Some(text_content.to_owned())
+}
+
+// Chromium descendants inherit Editable. Only the entry itself gets a
+// text value from this flag when EditableText is absent.
+fn is_editable_text_node(has_editable: bool, editable_state: bool, role_lower: &str) -> bool {
+    (has_editable || (editable_state && role_lower == "entry")) && !is_password_role(role_lower)
+}
+
+/// Whether a lowercased AT-SPI role is a password field, whose Text is its
+/// mask rather than its value.
+fn is_password_role(role_lower: &str) -> bool {
+    role_lower.contains("password")
 }
 
 /// The `(value, name)` the walk records for a node from its Text content.
@@ -552,18 +591,39 @@ fn editable_text_value(
 fn promote_text_content(
     role_lower: &str,
     has_editable: bool,
+    editable_state: bool,
     has_value: bool,
     value: Option<String>,
     text_content: String,
     mut name: String,
 ) -> (Option<String>, String) {
     let terminal = is_terminal_role(role_lower);
-    let text_is_value = (has_editable || terminal) && !role_lower.contains("password");
+    let password = is_password_role(role_lower);
+    let text_is_value = is_editable_text_node(has_editable, editable_state, role_lower) || (terminal && !password);
     let value = editable_text_value(text_is_value, has_value, value, &text_content);
-    if name.trim().is_empty() && !text_content.trim().is_empty() && !has_value && !terminal {
+    let has_display_text = !text_content
+        .trim_matches(|c: char| c.is_whitespace() || c == '\u{fffc}')
+        .is_empty();
+    if name.trim().is_empty() && has_display_text && !has_value && !terminal && !password {
         name = text_content;
     }
     (value, name)
+}
+
+/// Whether [`promote_text_content`] can use a node's Text content at all, so
+/// the walk reads it only then.
+fn text_content_matters(
+    role_lower: &str,
+    has_editable: bool,
+    editable_state: bool,
+    has_value: bool,
+    name: &str,
+) -> bool {
+    if has_value || is_password_role(role_lower) {
+        return false;
+    }
+    let is_value = is_editable_text_node(has_editable, editable_state, role_lower) || is_terminal_role(role_lower);
+    is_value || name.trim().is_empty()
 }
 
 /// The display name of a terminal once the walk knows whether it is indexed.
@@ -582,7 +642,7 @@ mod promote_text_content_tests {
     use super::{promote_text_content, terminal_display_name};
 
     fn promote(role: &str, editable: bool, name: &str, text: &str) -> (Option<String>, String) {
-        promote_text_content(role, editable, false, None, text.into(), name.into())
+        promote_text_content(role, editable, false, false, None, text.into(), name.into())
     }
 
     #[test]
@@ -613,6 +673,20 @@ mod promote_text_content_tests {
             promote("password text", true, "Password", "secret"),
             (None, "Password".into())
         );
+    }
+
+    #[test]
+    fn only_editable_entries_promote_inherited_editability_and_never_passwords() {
+        let read = |role, text: &str| promote_text_content(role, false, true, false, None, text.into(), String::new());
+        assert_eq!(read("entry", "abc").0.as_deref(), Some("abc"));
+        assert_eq!(read("entry", "  ").0.as_deref(), Some("  "));
+        assert_eq!(read("entry", " \u{fffc} "), (None, String::new()));
+        assert_eq!(read("paragraph", "abc"), (None, "abc".into()));
+        assert_eq!(read("password text", "••"), (None, String::new()));
+        assert_eq!(promote("password text", true, "", "••"), (None, String::new()));
+        assert!(!super::text_content_matters("password text", true, true, false, ""));
+        assert!(!super::text_content_matters("label", false, false, false, "Title"));
+        assert!(super::text_content_matters("entry", false, true, false, "Title"));
     }
 
     #[test]
@@ -669,6 +743,7 @@ struct Visited<'a> {
     enabled: Option<bool>,
     selected: Option<bool>,
     selectable: bool,
+    editable_state: bool,
     /// False when the toolkit's state set is known and marks the widget
     /// neither `Showing` nor `Visible`: it exists in the tree but is hidden
     /// (a widget on an unmapped page). Unknown state sets count as showing.
@@ -1690,7 +1765,7 @@ async fn resolve_window_frame(
         let mut frames = Vec::new();
         for (ordinal, oref) in seeds.iter().enumerate() {
             let acc = call(accessible_for(conn, oref)).await?.ok()?;
-            let role = call(acc.get_role_name()).await?.ok()?;
+            let role = accessible_role_name(&acc).await?.ok()?;
             if !matches!(role.as_str(), "frame" | "window" | "dialog" | "alert" | "file chooser") {
                 continue;
             }
@@ -1759,7 +1834,7 @@ async fn resolve_window_frame(
         };
         // Menus, tooltips and other transients are top-level accessibles too;
         // only real windows can correspond to a managed native window id.
-        let role = match call(acc.get_role_name()).await {
+        let role = match accessible_role_name(&acc).await {
             Some(Ok(role)) => role,
             _ => continue,
         };
@@ -2092,7 +2167,7 @@ async fn collect_visited_bounded_opts<'a>(
         // actionable element, so skipping it changes nothing else. One extra
         // round-trip per toplevel, not per node.
         if depth == 0 {
-            if let Some(Ok(role)) = call(acc.get_role_name()).await {
+            if let Some(Ok(role)) = accessible_role_name(&acc).await {
                 if is_tooltip_role(&role) {
                     dlog!("skipping tooltip toplevel {}", oref.path);
                     continue;
@@ -2103,11 +2178,15 @@ async fn collect_visited_bounded_opts<'a>(
         // per-node round-trip cost (large trees like Chromium's have hundreds
         // of nodes, so sequential reads dominate the walk time).
         let (role_r, name_r, state_r, count_r) = tokio::join!(
-            call(acc.get_role_name()),
+            accessible_role_name(&acc),
             call(acc.name()),
             call(acc.get_state()),
             call(raw_child_count(zconn, &oref)),
         );
+        // Defunct accessibles can linger after a tab or window closes.
+        if matches!(state_r.as_ref(), Some(Ok(state)) if state.contains(State::Defunct)) {
+            continue;
+        }
         // Fetch the child list only for real containers within the cap: leaves
         // (the majority of nodes) save a round-trip, and a huge container is
         // never enumerated (see CHILD_ENUMERATION_CAP).
@@ -2153,6 +2232,10 @@ async fn collect_visited_bounded_opts<'a>(
             .as_ref()
             .and_then(|state| state.as_ref().ok())
             .is_some_and(|state| state.contains(State::Selectable));
+        let editable_state = state_r
+            .as_ref()
+            .and_then(|state| state.as_ref().ok())
+            .is_some_and(|state| state.contains(State::Editable));
         let (showing, offscreen) = state_r
             .as_ref()
             .and_then(|state| state.as_ref().ok())
@@ -2184,6 +2267,7 @@ async fn collect_visited_bounded_opts<'a>(
         let mut value: Option<String> = None;
         let mut document_uri: Option<String> = None;
         let mut text_content = String::new();
+        let has_text = has_text && text_content_matters(&role_lower, has_editable, editable_state, has_value, &name);
         if has_action || has_value || has_text || has_document {
             if let Some(Ok(proxies)) = call(acc.proxies()).await {
                 if has_action {
@@ -2240,7 +2324,15 @@ async fn collect_visited_bounded_opts<'a>(
         // and the display name of an unnamed text widget (see
         // `promote_text_content`).
         let terminal = is_terminal_role(&role_lower);
-        (value, name) = promote_text_content(&role_lower, has_editable, has_value, value, text_content, name);
+        (value, name) = promote_text_content(
+            &role_lower,
+            has_editable,
+            editable_state,
+            has_value,
+            value,
+            text_content,
+            name,
+        );
 
         // AT-SPI `Description` for controls (one `Get` per actionable node,
         // never for passive containers/labels): Qt reports tooltips there.
@@ -2270,6 +2362,7 @@ async fn collect_visited_bounded_opts<'a>(
                 has_editable,
                 has_value,
                 selectable,
+                editable_state,
                 has_component,
                 enabled,
             );
@@ -2406,6 +2499,7 @@ async fn collect_visited_bounded_opts<'a>(
             enabled,
             selected,
             selectable,
+            editable_state,
             showing,
             offscreen,
             collapsed_children,
@@ -2976,9 +3070,13 @@ fn is_enabled_state(state: &StateSet) -> bool {
 /// no Action even though a coordinate click on their bounds is operable. Keep
 /// every such control in the shared index space so physical-input fallbacks can
 /// address it without inventing pixels in the caller. Some GTK4 buttons expose
-/// only Component plus their control role; include those too. Passive
-/// component-backed labels and containers remain outside the index, and so does
-/// a node whose state set could not be read.
+/// only Component plus their control role; include those too. AccessKit text
+/// inputs (`entry` and `password text`) likewise expose Component plus
+/// `State::Editable` without `Interface::EditableText` or `Interface::Action`;
+/// include those while keeping read-only text roles, `State::Editable`
+/// rich-text descendants (such as `paragraph` and `section`), passive
+/// component-backed labels and containers, and nodes whose state set could not
+/// be read outside the index.
 ///
 /// A disabled control is indexed and published with `enabled: false`, as on
 /// macOS: enablement is state the caller needs to read (a form's Save button),
@@ -2997,22 +3095,27 @@ fn is_indexable(v: &Visited) -> bool {
             v.has_editable,
             v.has_value,
             v.selectable,
+            v.editable_state,
             v.has_component,
             v.enabled,
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn is_indexable_capabilities(
     role: &str,
     has_action: bool,
     has_editable: bool,
     has_value: bool,
     has_selectable_state: bool,
+    has_editable_state: bool,
     has_component: bool,
     enabled: Option<bool>,
 ) -> bool {
     let normalized_role = role.trim().to_ascii_lowercase();
-    let pixel_addressable_control = has_component && matches!(normalized_role.as_str(), "button" | "push button");
+    let pixel_addressable_control = has_component
+        && (matches!(normalized_role.as_str(), "button" | "push button")
+            || (has_editable_state && matches!(normalized_role.as_str(), "entry" | "password text")));
     !is_passive_role(&normalized_role)
         && (has_action || has_editable || has_value || has_selectable_state || pixel_addressable_control)
         && enabled.is_some()
@@ -3464,7 +3567,7 @@ fn list_windows_blocking(filter_pid: Option<u32>) -> Vec<crate::x11::WindowInfo>
                         Some(Ok(f)) => f,
                         _ => continue,
                     };
-                    let role = call(frame.get_role_name())
+                    let role = accessible_role_name(&frame)
                         .await
                         .and_then(|r| r.ok())
                         .unwrap_or_default();
@@ -3997,7 +4100,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
             let Some((acc, focused_ref)) = focused_accessible_via_events(conn, pid).await else {
                 return Ok(None);
             };
-            let (role, name) = tokio::join!(call(acc.get_role_name()), call(acc.name()));
+            let (role, name) = tokio::join!(accessible_role_name(&acc), call(acc.name()));
             let (Some(Ok(role)), Some(Ok(name))) = (role, name) else {
                 return Ok(None);
             };
@@ -4012,7 +4115,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
                         path,
                     };
                     if let Some(Ok(cell)) = call(accessible_for(conn, &raw)).await {
-                        let (cell_role, cell_name) = tokio::join!(call(cell.get_role_name()), call(cell.name()));
+                        let (cell_role, cell_name) = tokio::join!(accessible_role_name(&cell), call(cell.name()));
                         if let (Some(Ok(cell_role)), Some(Ok(cell_name))) = (cell_role, cell_name) {
                             if !cell_name.trim().is_empty() {
                                 return Ok(Some((cell_role, cell_name)));
@@ -4028,7 +4131,7 @@ pub fn focused_control(pid: u32) -> Option<(String, String)> {
                                     if let Some(raw) = RawObjectRef::from_atspi(&child) {
                                         if let Some(Ok(cell)) = call(accessible_for(conn, &raw)).await {
                                             let (cell_role, cell_name) =
-                                                tokio::join!(call(cell.get_role_name()), call(cell.name()));
+                                                tokio::join!(accessible_role_name(&cell), call(cell.name()));
                                             if let (Some(Ok(cell_role)), Some(Ok(cell_name))) = (cell_role, cell_name) {
                                                 return Ok(Some((cell_role, cell_name)));
                                             }
@@ -4079,7 +4182,7 @@ pub fn tooltip_texts(pid: u32) -> Vec<String> {
                 let Some(Ok(acc)) = call(accessible_for(conn, &top)).await else {
                     continue;
                 };
-                let Some(Ok(role)) = call(acc.get_role_name()).await else {
+                let Some(Ok(role)) = accessible_role_name(&acc).await else {
                     continue;
                 };
                 if !is_tooltip_role(&role) {
@@ -4155,10 +4258,11 @@ const ACTIVATION_VERBS: &[&str] = &[
     "dodefault",
 ];
 
-/// Checkbox-only verbs exposed by Chromium's AT-SPI bridge. These are not
-/// globally safe activation names: an unrelated widget may advertise a
-/// namespaced action ending in `check`, so the role gate is mandatory.
-const CHECKBOX_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
+/// Chromium exposes these on checkboxes, radio buttons and ARIA toggle
+/// buttons (an unchecked radio offers only `check`). They are not globally
+/// safe activation names: an unrelated widget may advertise a namespaced
+/// action ending in `check`, so the role gate is mandatory.
+const CHECKABLE_ACTIVATION_VERBS: &[&str] = &["check", "uncheck"];
 
 fn normalized_action_verb(name: &str) -> String {
     name.rsplit('.')
@@ -4181,8 +4285,12 @@ fn is_activation_action(name: &str) -> bool {
     ACTIVATION_VERBS.contains(&verb.as_str())
 }
 
-fn is_checkbox_role(role: &str) -> bool {
-    matches!(role.trim().to_ascii_lowercase().as_str(), "check box" | "checkbox")
+/// Roles whose Chromium `check` / `uncheck` action is their click.
+fn is_checkable_role(role: &str) -> bool {
+    matches!(
+        role.trim().to_ascii_lowercase().as_str(),
+        "check box" | "checkbox" | "radio button" | "toggle button"
+    )
 }
 
 /// Index of the action to actuate, or `None` when the element advertises no
@@ -4191,7 +4299,8 @@ fn is_checkbox_role(role: &str) -> bool {
 fn activation_index(role: &str, actions: &[String]) -> Option<usize> {
     actions.iter().position(|action| {
         is_activation_action(action)
-            || (is_checkbox_role(role) && CHECKBOX_ACTIVATION_VERBS.contains(&normalized_action_verb(action).as_str()))
+            || (is_checkable_role(role)
+                && CHECKABLE_ACTIVATION_VERBS.contains(&normalized_action_verb(action).as_str()))
     })
 }
 
@@ -4216,17 +4325,16 @@ pub(crate) fn is_container_role(role: &str) -> bool {
     )
 }
 
-/// Item roles a click selects rather than activates when they expose no
-/// Action of their own (Nautilus file `canvas` items, GTK list rows / cells).
 /// A spreadsheet / grid cell. Selecting one through its table's `Selection`
 /// interface marks it (LibreOffice Calc highlights the cell) but does not
 /// move the cell cursor, so text typed afterwards still lands in the
-/// previously active cell (A1 on a fresh sheet). With a real pointer
-/// available, a click on a cell must be a real press.
+/// previously active cell (A1 on a fresh sheet).
 fn is_cell_role(role: &str) -> bool {
     matches!(role.trim().to_ascii_lowercase().as_str(), "table cell" | "cell")
 }
 
+/// Item roles a click selects rather than activates when they expose no
+/// Action of their own (Nautilus file `canvas` items, GTK list rows / cells).
 fn is_selectable_item_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
@@ -4792,7 +4900,10 @@ async fn do_action(ap: &atspi::proxy::action::ActionProxy<'_>, index: i32) -> Re
 
 #[cfg(test)]
 mod input_dispatch_tests {
-    use super::{bounded_for, do_action, run_menu_command, runtime, write_editable_text, InputMayHaveLanded};
+    use super::{
+        accessible_role_name, bounded_for, do_action, run_menu_command, runtime, write_editable_text,
+        InputMayHaveLanded,
+    };
     use std::io::BufRead;
     use std::process::{Child, Command, Stdio};
     use std::sync::{Arc, Mutex};
@@ -4836,6 +4947,13 @@ mod input_dispatch_tests {
     struct Button(Arc<Mutex<Vec<String>>>);
     #[zbus::interface(name = "org.a11y.atspi.Action")]
     impl Button {
+        #[zbus(property, name = "NActions")]
+        fn n_actions(&self) -> i32 {
+            1
+        }
+        fn get_name(&self, _index: i32) -> String {
+            "press".into()
+        }
         fn do_action(&self, index: i32) -> zbus::fdo::Result<bool> {
             self.0.lock().unwrap().push(format!("action:{index}"));
             match index {
@@ -4850,20 +4968,30 @@ mod input_dispatch_tests {
     const LABELS: &str = "/org/a11y/atspi/accessible/label";
     const LABEL_REPLIES: [&str; 4] = ["acts", "declines", "raises", "stalls"];
 
-    /// A `label` with an Action: a passive node the at-point hit-test fires
-    /// only as its last resort.
-    struct Label;
+    struct ClickTarget(&'static str);
     #[zbus::interface(name = "org.a11y.atspi.Accessible")]
-    impl Label {
+    impl ClickTarget {
         fn get_role_name(&self) -> String {
-            "label".into()
+            self.0.into()
         }
         fn get_interfaces(&self) -> Vec<String> {
             vec!["org.a11y.atspi.Accessible".into(), "org.a11y.atspi.Action".into()]
         }
         #[zbus(property)]
         fn name(&self) -> String {
-            "Label".into()
+            self.0.into()
+        }
+    }
+
+    /// An AccessKit-style accessible: `GetRole` is implemented, `GetRoleName`
+    /// is not.
+    const GET_ROLE_ONLY: &str = "/org/a11y/atspi/accessible/get_role_only";
+
+    struct GetRoleOnly;
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl GetRoleOnly {
+        fn get_role(&self) -> u32 {
+            atspi::Role::Button as u32
         }
     }
 
@@ -4946,7 +5074,7 @@ mod input_dispatch_tests {
             for reply in LABEL_REPLIES {
                 let path = format!("{LABELS}/{reply}");
                 service = service
-                    .serve_at(path.clone(), Label)
+                    .serve_at(path.clone(), ClickTarget("label"))
                     .unwrap()
                     .serve_at(
                         path,
@@ -4957,7 +5085,12 @@ mod input_dispatch_tests {
                     )
                     .unwrap();
             }
-            let service = service.build().await.unwrap();
+            let service = service
+                .serve_at(GET_ROLE_ONLY, GetRoleOnly)
+                .unwrap()
+                .build()
+                .await
+                .unwrap();
             let client = zbus::connection::Builder::address(address.as_str())
                 .unwrap()
                 .build()
@@ -4966,6 +5099,27 @@ mod input_dispatch_tests {
             (service, client)
         });
         Some((bus, service, client))
+    }
+
+    #[test]
+    fn role_name_falls_back_to_get_role() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, _service, client)) = fake_accessible(log) else {
+            return;
+        };
+        let role = runtime().block_on(async {
+            let acc = atspi::proxy::accessible::AccessibleProxy::builder(&client)
+                .destination(SERVICE)
+                .unwrap()
+                .path(GET_ROLE_ONLY)
+                .unwrap()
+                .cache_properties(zbus::proxy::CacheProperties::No)
+                .build()
+                .await
+                .unwrap();
+            accessible_role_name(&acc).await
+        });
+        assert_eq!(role.unwrap().unwrap(), atspi::Role::Button.name());
     }
 
     fn landed(error: &anyhow::Error) -> bool {
@@ -5087,6 +5241,64 @@ mod input_dispatch_tests {
         );
     }
 
+    async fn hit_node(client: &zbus::Connection, path: String) -> super::HitNode<'_> {
+        let acc = super::AccessibleProxy::builder(client)
+            .destination(SERVICE)
+            .unwrap()
+            .path(path.clone())
+            .unwrap()
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        super::HitNode {
+            acc,
+            oref: super::RawObjectRef {
+                name: SERVICE.into(),
+                path,
+            },
+        }
+    }
+
+    #[test]
+    fn at_point_never_presses_focus_taking_controls() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let Some((_bus, service, client)) = fake_accessible(log.clone()) else {
+            return;
+        };
+        runtime().block_on(async {
+            for (i, role) in [
+                "combo box",
+                "entry",
+                "text",
+                "spin button",
+                "table cell",
+                "cell",
+                "password text",
+                "slider",
+                "push button",
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let path = format!("{PATH}/target{i}");
+                let server = service.object_server();
+                server.at(path.as_str(), ClickTarget(role)).await.unwrap();
+                server.at(path.as_str(), Button(log.clone())).await.unwrap();
+                let chain = [hit_node(&client, path).await];
+                let hit = super::actuate_chain(&chain, 380, 72, true).await.unwrap();
+                let sent = std::mem::take(&mut *log.lock().unwrap());
+                if role == "push button" {
+                    assert_eq!(hit.unwrap().action, "press");
+                    assert_eq!(sent, ["action:0"]);
+                } else {
+                    assert!(hit.is_none(), "{role}");
+                    assert!(sent.is_empty(), "{role}: {sent:?}");
+                }
+            }
+        });
+    }
+
     #[test]
     fn a_passive_hit_that_was_sent_never_reaches_the_full_walk() {
         let log = Arc::new(Mutex::new(Vec::new()));
@@ -5097,24 +5309,7 @@ mod input_dispatch_tests {
         // it, then the tier decision says whether the full walk runs.
         let click = |reply: &str| {
             let path = format!("{LABELS}/{reply}");
-            let chain = runtime().block_on(async {
-                let acc = super::AccessibleProxy::builder(&client)
-                    .destination(SERVICE)
-                    .unwrap()
-                    .path(path.clone())
-                    .unwrap()
-                    .cache_properties(zbus::proxy::CacheProperties::No)
-                    .build()
-                    .await
-                    .unwrap();
-                vec![super::HitNode {
-                    acc,
-                    oref: super::RawObjectRef {
-                        name: SERVICE.into(),
-                        path,
-                    },
-                }]
-            });
+            let chain = [runtime().block_on(hit_node(&client, path))];
             let live = bounded_for(
                 Duration::from_millis(600),
                 super::actuate_chain(&chain, 1, 1, false),
@@ -5165,7 +5360,7 @@ async fn live_accessible<'a>(
         Some(Err(error)) => return Err(CachedElementGone(format!("cached element unreachable: {error}")).into()),
         None => return Err(anyhow!("cached element did not answer in time")),
     };
-    let role = match call(acc.get_role_name()).await {
+    let role = match accessible_role_name(&acc).await {
         Some(Ok(role)) => role,
         Some(Err(error)) => return Err(CachedElementGone(format!("cached element is gone: {error}")).into()),
         None => return Err(anyhow!("cached element did not answer in time")),
@@ -5178,11 +5373,28 @@ async fn live_accessible<'a>(
 /// exists so the caller can fall back to resolving the index afresh, except
 /// for [`InputMayHaveLanded`]: the action was sent and must not be repeated.
 pub fn perform_action_ref(object_ref: &ObjectRef) -> Result<(String, bool, bool)> {
+    perform_action_ref_with_role(object_ref, None)
+}
+
+// A toolkit can reuse an object path between the snapshot and the click.
+// Check the same live role read that proves the accessible still exists.
+fn validate_action_role(observed: Option<&str>, live: &str) -> Result<()> {
+    if is_focus_taking_role(live) && observed.is_some_and(|role| !is_focus_taking_role(role)) {
+        return Err(CachedElementGone(format!("element changed role to {live}")).into());
+    }
+    Ok(())
+}
+
+pub(super) fn perform_action_ref_with_role(
+    object_ref: &ObjectRef,
+    observed_role: Option<&str>,
+) -> Result<(String, bool, bool)> {
     bounded_for(
         REF_ACTION_BUDGET,
         async {
             let conn = shared_connection().await?;
             let (acc, role) = live_accessible(conn, object_ref).await?;
+            validate_action_role(observed_role, &role)?;
             let proxies = acc
                 .proxies()
                 .await
@@ -5773,26 +5985,28 @@ async fn actuate_chain(
 ) -> Result<Option<AtPointHit>> {
     let deepest = chain.len() - 1;
     let mut deepest_role = String::new();
-    let mut deepest_name = String::new();
     let mut deepest_has_action = false;
     let mut passive_fallback: Option<(usize, String, String, Vec<String>)> = None;
     for (depth, node) in chain.iter().enumerate().rev() {
-        let Some(Ok(role)) = call(node.acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&node.acc).await else {
             continue;
         };
+        // Check before Selection, action lookup and bubbling to a parent.
+        if skip_focus_roles && is_focus_taking_role(&role) {
+            return Ok(None);
+        }
         let Some(Ok(ifaces)) = call(node.acc.get_interfaces()).await else {
             continue;
         };
         let has_action = ifaces.contains(Interface::Action);
         if depth == deepest {
             deepest_role = role.clone();
-            deepest_name = call(node.acc.name()).await.and_then(|r| r.ok()).unwrap_or_default();
             deepest_has_action = has_action;
         }
         if depth != deepest && !deepest_has_action && is_selectable_item_role(&role) {
             // The point is on a label / icon inside a file or list item: a
             // plain click selects that item.
-            if let Some(hit) = select_item_in_chain(chain, depth, &role, &deepest_name, skip_focus_roles).await {
+            if let Some(hit) = select_item_in_chain(chain, depth, skip_focus_roles).await {
                 return Ok(Some(hit));
             }
             dlog!(
@@ -5816,12 +6030,12 @@ async fn actuate_chain(
             // advertise `open`, which launched the file). Select it through
             // the container; only fall back to the item's action when the
             // container cannot select.
-            if let Some(hit) = select_item_in_chain(chain, deepest, &role, &deepest_name, skip_focus_roles).await {
+            if let Some(hit) = select_item_in_chain(chain, deepest, skip_focus_roles).await {
                 return Ok(Some(hit));
             }
             if actions.iter().any(|a| normalized_action_verb(a) == "open") {
                 dlog!(
-                    "hit-test ({win_x},{win_y}) -> {role:?} {deepest_name:?} only offers `open`; leaving the selection to a real click"
+                    "hit-test ({win_x},{win_y}) -> {role:?} only offers `open`; leaving the selection to a real click"
                 );
                 return Ok(None);
             }
@@ -5836,7 +6050,7 @@ async fn actuate_chain(
                     "hit-test ({win_x},{win_y}) -> depth {depth} role={role:?} is a container over {deepest_role:?}: not firing {:?}",
                     activation_index(&role, &actions).and_then(|i| actions.get(i))
                 );
-                return Ok(select_item_in_chain(chain, deepest, &deepest_role, &deepest_name, skip_focus_roles).await);
+                return Ok(select_item_in_chain(chain, deepest, skip_focus_roles).await);
             }
             continue;
         };
@@ -5846,15 +6060,6 @@ async fn actuate_chain(
                 passive_fallback = Some((depth, role.clone(), name, actions.clone()));
             }
             continue;
-        }
-        if skip_focus_roles && is_focus_taking_role(&role) {
-            // The caller has a real pointer: an entry / spin button /
-            // cell gets the focus from a real press, not from
-            // `doAction`. Fall through to that route.
-            dlog!(
-                "hit-test ({win_x},{win_y}) -> depth {depth} role={role:?}: focus-taking, leaving it to a real click"
-            );
-            return Ok(None);
         }
         dlog!(
             "hit-test ({win_x},{win_y}) -> depth {depth} role={role:?} name={name:?} path={} action={:?}",
@@ -5883,7 +6088,7 @@ async fn actuate_chain(
         }
     }
     if !deepest_has_action && is_selectable_item_role(&deepest_role) {
-        if let Some(hit) = select_item_in_chain(chain, deepest, &deepest_role, &deepest_name, skip_focus_roles).await {
+        if let Some(hit) = select_item_in_chain(chain, deepest, skip_focus_roles).await {
             return Ok(Some(hit));
         }
     }
@@ -5918,26 +6123,19 @@ async fn actuate_chain(
 /// label -> `canvas` item -> `layered pane` with Selection) is cleared-and-
 /// selected (`ClearSelection` + `SelectChild(index_in_parent)`) and read back
 /// with `IsChildSelected`. `None` when nothing on the chain selects, the
-/// toolkit refused, or the item is a grid cell and a real pointer is
-/// available (`real_pointer_available`) — the caller then falls back to a
-/// real pointer press.
-async fn select_item_in_chain(
-    chain: &[HitNode<'_>],
-    from_depth: usize,
-    _role_hint: &str,
-    _name_hint: &str,
-    real_pointer_available: bool,
-) -> Option<AtPointHit> {
+/// toolkit refused, or a background click must leave a grid cell to the
+/// pointer route.
+async fn select_item_in_chain(chain: &[HitNode<'_>], from_depth: usize, skip_focus_roles: bool) -> Option<AtPointHit> {
     for item_depth in (1..=from_depth.min(chain.len() - 1)).rev() {
         let item = &chain[item_depth];
         let parent = &chain[item_depth - 1];
-        let Some(Ok(item_role)) = call(item.acc.get_role_name()).await else {
+        let Some(Ok(item_role)) = accessible_role_name(&item.acc).await else {
             continue;
         };
         if !is_selectable_item_role(&item_role) {
             continue;
         }
-        if real_pointer_available && is_cell_role(&item_role) {
+        if skip_focus_roles && is_cell_role(&item_role) {
             // `Selection.SelectChild` marks a Calc cell without moving the
             // cell cursor: a following type_text would land in the old
             // active cell. The caller's real press both selects and
@@ -6049,6 +6247,50 @@ where
     Ok(())
 }
 
+/// The `ActionProxy` and index of the action that scrolls `proxies`' element
+/// in `direction`, if it has one.
+async fn directional_scroll_action<'a>(
+    proxies: &atspi::proxy::proxy_ext::Proxies<'a>,
+    direction: &str,
+) -> Option<(atspi::proxy::action::ActionProxy<'a>, i32)> {
+    let wanted = match direction {
+        "up" => ["scrollup", "scrollbackward"],
+        "left" => ["scrollleft", "scrollbackward"],
+        "right" => ["scrollright", "scrollforward"],
+        _ => ["scrolldown", "scrollforward"],
+    };
+    let action = proxies.action().await.ok()?;
+    let count = call(action.n_actions())
+        .await
+        .and_then(|result| result.ok())
+        .unwrap_or(0);
+    for action_index in 0..count {
+        if let Some(Ok(name)) = call(action.get_name(action_index)).await {
+            let normalized: String = name
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric())
+                .flat_map(|ch| ch.to_lowercase())
+                .collect();
+            if wanted.iter().any(|candidate| *candidate == normalized) {
+                return Some((action, action_index));
+            }
+        }
+    }
+    None
+}
+
+/// `target`'s ancestors, nearest first, from the walk's [`true_parents`]:
+/// the chain stops at its top-level, never crossing into another frame.
+fn ancestor_chain(parents: &[Option<usize>], target: usize) -> Vec<usize> {
+    let mut ancestors = Vec::new();
+    let mut next = parents.get(target).copied().flatten();
+    while let Some(index) = next {
+        ancestors.push(index);
+        next = parents.get(index).copied().flatten();
+    }
+    ancestors
+}
+
 fn descendant_indices(depths: impl Iterator<Item = usize>, target: usize) -> Vec<usize> {
     let depths: Vec<_> = depths.collect();
     ((target + 1)..depths.len())
@@ -6114,6 +6356,29 @@ impl PageMotion {
 mod page_scroll_tests {
     use super::*;
     use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn ancestors_are_the_true_parent_chain_nearest_first() {
+        let parents = |nodes: &[(usize, usize)]| {
+            let mut chain = ParentChain::default();
+            nodes
+                .iter()
+                .enumerate()
+                .map(|(pos, (depth, frame))| chain.next(pos, *depth, *frame))
+                .collect::<Vec<_>>()
+        };
+        // 0 frame, 1 document, 2 section, 3 sibling button, 4 target button.
+        let page = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (3, 0)]);
+        assert_eq!(ancestor_chain(&page, 4), vec![2, 1, 0]);
+        // A sibling subtree before the target is not an ancestor.
+        let sibling = parents(&[(0, 0), (1, 0), (2, 0), (3, 0), (1, 0), (2, 0)]);
+        assert_eq!(ancestor_chain(&sibling, 5), vec![4, 0]);
+        // Ancestry never crosses into an earlier top-level frame.
+        let frames = parents(&[(0, 0), (1, 0), (2, 0), (1, 1), (2, 1)]);
+        assert_eq!(ancestor_chain(&frames, 4), vec![3]);
+        assert!(ancestor_chain(&page, 0).is_empty());
+        assert!(ancestor_chain(&page, 9).is_empty());
+    }
 
     #[test]
     fn probes_are_bounded_descendants_in_preorder() {
@@ -6299,10 +6564,12 @@ async fn sample_page_probes(
     Ok(sample)
 }
 
-/// Invoke the original target's semantic actions, pacing multi-page requests
-/// with descendant motion. `Err` means no mutation was attempted; an incomplete
-/// `ScrollProgress` preserves uncertainty after an attempted mutation. An
-/// identity the fresh walk no longer has is [`CachedElementGone`].
+/// Invoke the original target's semantic scroll action, its Value, or else
+/// the nearest ancestor's scroll action, pacing multi-page requests with the
+/// scrolled node's descendant motion. `Err` means no mutation was attempted;
+/// an incomplete `ScrollProgress` preserves uncertainty after an attempted
+/// mutation. An identity the fresh walk no longer has is
+/// [`CachedElementGone`].
 pub fn scroll_element(
     pid: u32,
     element: &WindowElement,
@@ -6327,48 +6594,45 @@ pub fn scroll_element(
                 )
                 .into(),
             })?;
-            let proxies = target
+            let target_proxies = target
                 .acc
                 .proxies()
                 .await
                 .map_err(|e| anyhow!("interface proxies unavailable: {e}"))?;
-            let wanted = match direction {
-                "up" => ["scrollup", "scrollbackward"],
-                "left" => ["scrollleft", "scrollbackward"],
-                "right" => ["scrollright", "scrollforward"],
-                _ => ["scrolldown", "scrollforward"],
-            };
-            let mut selected = None;
-            let mut action_proxy = None;
-            if let Ok(action) = proxies.action().await {
-                let count = call(action.n_actions())
-                    .await
-                    .and_then(|result| result.ok())
-                    .unwrap_or(0);
-                for action_index in 0..count {
-                    if let Some(Ok(name)) = call(action.get_name(action_index)).await {
-                        let normalized: String = name
-                            .chars()
-                            .filter(|ch| ch.is_ascii_alphanumeric())
-                            .flat_map(|ch| ch.to_lowercase())
-                            .collect();
-                        if wanted.iter().any(|candidate| *candidate == normalized) {
-                            selected = Some(action_index);
-                            break;
-                        }
+            let target_index = visited
+                .iter()
+                .position(|node| std::ptr::eq(node, target))
+                .expect("target found in this walk");
+            // The element's own directional scroll action, else its Value
+            // (a scroll bar or slider), else the nearest ancestor that scrolls
+            // in that direction: what a wheel turned over the element moves.
+            // Chromium gives a page's controls no scroll actions of their own;
+            // only the document and scrollable regions carry them.
+            let mut host = None;
+            if let Some(found) = directional_scroll_action(&target_proxies, direction).await {
+                host = Some((target_index, target_proxies.clone(), found));
+            } else if !target.has_value {
+                for index in ancestor_chain(&true_parents(&visited), target_index) {
+                    let Some(Ok(proxies)) = call(visited[index].acc.proxies()).await else {
+                        continue;
+                    };
+                    if let Some(found) = directional_scroll_action(&proxies, direction).await {
+                        dlog!("scroll_element: element has no scroll route; scrolling ancestor {index}");
+                        host = Some((index, proxies, found));
+                        break;
                     }
                 }
-                action_proxy = Some(action);
             }
 
-            if let (Some(action), Some(action_index)) = (action_proxy, selected) {
+            if let Some((host_index, proxies, (action, action_index))) = host {
                 let mut observation = None;
                 if by == ramulus_computer_contract::ScrollBy::Page && amount > 1 {
+                    // Probe the node that actually scrolls: its descendants
+                    // move relative to its own extents.
                     let component = proxies.component().await?;
-                    let target_index = visited.iter().position(|node| std::ptr::eq(node, target)).unwrap();
                     let mut probes = Vec::new();
                     // Fix probe identities before dispatch; never replace vanished descendants.
-                    for index in descendant_indices(visited.iter().map(|node| node.depth), target_index) {
+                    for index in descendant_indices(visited.iter().map(|node| node.depth), host_index) {
                         if !visited[index].has_component {
                             continue;
                         }
@@ -6431,7 +6695,7 @@ pub fn scroll_element(
             }
 
             if target.has_value {
-                let value = proxies
+                let value = target_proxies
                     .value()
                     .await
                     .map_err(|e| anyhow!("Value interface unavailable: {e}"))?;
@@ -6464,7 +6728,8 @@ pub fn scroll_element(
             }
 
             Err(anyhow!(
-                "the element exposes neither directional scroll actions nor Value"
+                "neither the element nor any ancestor exposes a directional scroll action, \
+                 and the element has no Value"
             ))
         },
         || Err(anyhow!("scroll_element timed out for pid {pid}")),
@@ -6729,11 +6994,6 @@ pub fn perform_action_at_screen_point(pid: u32, xid: u64, screen_x: i32, screen_
     )
 }
 
-/// Roles that draw text/graphics but don't *do* anything when actuated. GTK4
-/// nests a `label` inside every `button` with a near-identical (slightly
-/// smaller) frame, so an area-only hit-test lands on the inert label —
-/// `do_action` is a silent no-op (the "false success"). Treat these as
-/// last-resort click targets.
 /// AT-SPI roles whose `activate`/`press` action does not move the widget
 /// focus into them (Chromium and GTK entries, spin buttons, sliders, table
 /// cells), so a following keystroke would land elsewhere; a real pointer
@@ -6742,6 +7002,7 @@ pub fn is_focus_taking_role(role: &str) -> bool {
     matches!(
         role.trim().to_ascii_lowercase().as_str(),
         "table cell"
+            | "cell"
             | "spin button"
             | "text"
             | "entry"
@@ -6760,6 +7021,11 @@ pub(crate) fn is_tooltip_role(role: &str) -> bool {
     matches!(role.trim().to_ascii_lowercase().as_str(), "tool tip" | "tooltip")
 }
 
+/// Roles that draw text/graphics but don't *do* anything when actuated. GTK4
+/// nests a `label` inside every `button` with a near-identical (slightly
+/// smaller) frame, so an area-only hit-test lands on the inert label —
+/// `do_action` is a silent no-op (the "false success"). Treat these as
+/// last-resort click targets.
 pub(crate) fn is_passive_role(role: &str) -> bool {
     matches!(
         role,
@@ -7031,7 +7297,7 @@ async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Op
             scan.complete = false;
             continue;
         };
-        let Some(Ok(role)) = call(acc.get_role_name()).await else {
+        let Some(Ok(role)) = accessible_role_name(&acc).await else {
             scan.complete = false;
             continue;
         };
@@ -7059,7 +7325,7 @@ async fn list_options(conn: &AccessibilityConnection, oref: &RawObjectRef) -> Op
                 scan.complete = false;
                 continue;
             };
-            let Some(Ok(item_role)) = call(item_acc.get_role_name()).await else {
+            let Some(Ok(item_role)) = accessible_role_name(&item_acc).await else {
                 scan.complete = false;
                 continue;
             };
@@ -7149,7 +7415,10 @@ pub fn activate_option_ref(object_ref: &ObjectRef, value: &str) -> Result<Option
                 Some(Ok(acc)) => acc,
                 _ => return Err(anyhow!("option {:?} is gone", option.name)),
             };
-            let role = call(acc.get_role_name()).await.and_then(|r| r.ok()).unwrap_or_default();
+            let role = accessible_role_name(&acc)
+                .await
+                .and_then(|r| r.ok())
+                .unwrap_or_default();
             let proxies = acc
                 .proxies()
                 .await
@@ -7208,7 +7477,9 @@ async fn selected_child_name(
 
 /// Current value of a cached element for read-back after a write: the
 /// `Value` interface's number, else the `Text` content. `None` when the
-/// element exposes neither (or does not answer in time).
+/// element exposes neither (or does not answer in time). A password field's
+/// Text is its mask (Chromium's bullets), never what was typed, so as in
+/// [`promote_text_content`] it is not read back as the value.
 pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
     bounded_for(
         REF_ACTION_BUDGET,
@@ -7230,7 +7501,7 @@ pub fn read_value_ref(object_ref: &ObjectRef) -> Result<Option<String>> {
                     }
                 }
             }
-            if ifaces.contains(Interface::Text) {
+            if ifaces.contains(Interface::Text) && !is_password_role(&role.to_ascii_lowercase()) {
                 if let Some(Ok(tp)) = call(proxies.text()).await {
                     let count = call(tp.character_count()).await.and_then(|r| r.ok()).unwrap_or(0);
                     let terminal = is_terminal_role(&role.to_ascii_lowercase());
@@ -8912,12 +9183,14 @@ mod coord_tests {
             true,
             false,
             false,
+            false,
             true,
             Some(true)
         ));
         assert!(is_indexable_capabilities(
             "button",
             true,
+            false,
             false,
             false,
             false,
@@ -8930,6 +9203,7 @@ mod coord_tests {
             false,
             true,
             false,
+            false,
             true,
             Some(true)
         ));
@@ -8939,11 +9213,13 @@ mod coord_tests {
             false,
             false,
             true,
+            false,
             true,
             Some(true)
         ));
         assert!(!is_indexable_capabilities(
             "label",
+            false,
             false,
             false,
             false,
@@ -8957,15 +9233,17 @@ mod coord_tests {
             false,
             false,
             false,
+            false,
             true,
             Some(false)
         ));
         assert!(!is_indexable_capabilities(
-            "button", true, false, false, false, true, None
+            "button", true, false, false, false, false, true, None
         ));
         assert!(!is_indexable_capabilities(
             "label",
             true,
+            false,
             false,
             false,
             false,
@@ -9102,6 +9380,7 @@ mod coord_tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 Some(true)
             ));
@@ -9111,12 +9390,13 @@ mod coord_tests {
     #[test]
     fn component_role_fallback_rejects_unverified_or_passive_nodes() {
         assert!(!is_indexable_capabilities(
-            "button", false, false, false, false, true, None
+            "button", false, false, false, false, false, true, None
         ));
         // A disabled component-only button is indexed so its `enabled: false`
         // can be read.
         assert!(is_indexable_capabilities(
             "button",
+            false,
             false,
             false,
             false,
@@ -9131,6 +9411,7 @@ mod coord_tests {
             false,
             false,
             false,
+            false,
             Some(true)
         ));
         for role in ["label", "application", "panel", "frame", "window"] {
@@ -9140,9 +9421,79 @@ mod coord_tests {
                 false,
                 false,
                 false,
+                false,
                 true,
                 Some(true)
             ));
+        }
+    }
+
+    #[test]
+    fn editable_state_component_text_inputs_are_indexed() {
+        for role in ["entry", "password text", " Entry ", "Password Text"] {
+            assert!(
+                is_indexable_capabilities(role, false, false, false, false, true, true, Some(true)),
+                "{role}"
+            );
+            // Disabled editable text inputs stay indexed so callers can read
+            // `enabled: false`, matching component-only buttons.
+            assert!(
+                is_indexable_capabilities(role, false, false, false, false, true, true, Some(false)),
+                "{role} disabled"
+            );
+        }
+    }
+
+    #[test]
+    fn editable_state_fallback_rejects_readonly_non_input_and_boundless_nodes() {
+        for role in ["entry", "password text"] {
+            // Read-only inputs without State::Editable, EditableText, or Action.
+            assert!(
+                !is_indexable_capabilities(role, false, false, false, false, false, true, Some(true)),
+                "{role} read-only"
+            );
+            // Without Component, EditableText, or Action, the node has no route.
+            assert!(
+                !is_indexable_capabilities(role, false, false, false, false, true, false, Some(true)),
+                "{role} without component"
+            );
+            // Unreadable state set.
+            assert!(
+                !is_indexable_capabilities(role, false, false, false, false, true, true, None),
+                "{role} missing enabled"
+            );
+        }
+        // Read-only text nodes without State::Editable or EditableText.
+        assert!(!is_indexable_capabilities(
+            "text",
+            false,
+            false,
+            false,
+            false,
+            false,
+            true,
+            Some(true)
+        ));
+        // Passive nodes and rich-text containers stay outside the index even
+        // when they carry Component and inherit State::Editable.
+        for role in [
+            "label",
+            "static",
+            "static text",
+            "separator",
+            "filler",
+            "image",
+            "icon",
+            "paragraph",
+            "section",
+            "panel",
+        ] {
+            for has_editable_state in [false, true] {
+                assert!(
+                    !is_indexable_capabilities(role, false, false, false, false, has_editable_state, true, Some(true)),
+                    "{role} editable_state={has_editable_state}"
+                );
+            }
         }
     }
 
@@ -9521,6 +9872,13 @@ mod coord_tests {
 
         assert_eq!(activation_index("check box", &check), Some(0));
         assert_eq!(activation_index("checkbox", &uncheck), Some(0));
+        assert_eq!(activation_index("toggle button", &check), Some(0));
+        assert_eq!(activation_index("toggle button", &uncheck), Some(0));
+        // Chromium exposes only `check` on an unchecked radio button.
+        assert_eq!(activation_index("radio button", &check), Some(0));
+        assert_eq!(activation_index("radio button", &uncheck), Some(0));
+        assert_eq!(activation_index("menu item", &check), None);
+        assert_eq!(activation_index("push button", &check), None);
         assert_eq!(activation_index("text", &check), None);
         assert_eq!(activation_index("entry", &uncheck), None);
         assert!(!is_activation_action("check"));
@@ -9697,6 +10055,16 @@ mod at_point_rules_tests {
 
     fn acts(names: &[&str]) -> Vec<String> {
         names.iter().map(|n| n.to_string()).collect()
+    }
+
+    #[test]
+    fn cached_button_cannot_turn_into_a_focus_target() {
+        for role in ["entry", "password text", "cell", "table cell", " Combo Box "] {
+            let error = validate_action_role(Some("push button"), role).unwrap_err();
+            assert!(error.is::<CachedElementGone>(), "{role}");
+            validate_action_role(Some(role), role).unwrap();
+        }
+        validate_action_role(Some("push button"), "push button").unwrap();
     }
 
     #[test]

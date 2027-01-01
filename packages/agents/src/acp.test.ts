@@ -29,6 +29,7 @@ import {
   findFastConfig,
   nativeEffortValue,
   normalizeEffortOptions,
+  openCodeDefaultEffort,
   selectConfig,
 } from "./internal/acp-catalog.ts";
 import { AGY_API_KEY_MODE_ENV } from "./internal/acp-discovery.ts";
@@ -105,6 +106,24 @@ describe("ACP adapter", () => {
     expect(fx.inbound().at(-1)?.params).toEqual({ sessionId: "sess-1" });
   });
 
+  it("requires an isolated OpenCode catalog database before probing without session/delete", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_CATALOG_DB: "1" });
+    const original = join(fx.dir, "history.db");
+    writeFileSync(original, "keep");
+    const env = { ...fx.env, OPENCODE_DB: original };
+    const readiness = await createAcpAdapter(opencodeConfig, { env }).probe();
+    expect(readiness.models.find((entry) => entry.isDefault)?.id).toBe("m1");
+    const path = fx.log().find((entry) => entry.catalogDb)?.catalogDb;
+    expect(path).toEqual(expect.stringContaining("ramulus-acp-discovery-"));
+    expect(existsSync(String(path))).toBe(false);
+    expect(readFileSync(original, "utf8")).toBe("keep");
+    expect((await acpCatalogEnvironment("opencode", fx.dir, env, "history")).OPENCODE_DB).toBe(original);
+
+    const old = fixtureEnv("opencode", "fake-acp.mjs", { OPENCODE_DB: original });
+    await createAcpAdapter(opencodeConfig, { env: old.env }).probe();
+    expect(old.inbound().some(({ method }) => method === "session/new")).toBe(false);
+  });
+
   it("keeps Gemini mode acknowledgements out of replies without removing matching user-requested text", async () => {
     const { session, events } = await open(geminiConfig, "read-only", {
       FAKE_ACP_MODE_ECHO: "1",
@@ -164,6 +183,64 @@ describe("ACP adapter", () => {
     expect(await auth.probe()).toMatchObject({ status: "needs-login", models: [] });
   });
 
+  it("recognizes camelCase thought selectors without treating permission or sandbox switches as effort", () => {
+    const toggle = { id: "thinking", name: "Thinking", currentValue: false, type: "boolean" as const };
+    expect(
+      extractThoughtLevelOptions([
+        { ...toggle, category: "_permission" },
+        { ...toggle, category: "sandbox" },
+      ]).efforts,
+    ).toEqual([]);
+    const option = {
+      id: "reasoningEffort",
+      name: "Effort",
+      type: "select" as const,
+      currentValue: "high",
+      options: ["high", "low"].map((value) => ({ value, name: value })),
+    };
+    expect(extractThoughtLevelOptions([option])).toMatchObject({ efforts: ["low", "high"], defaultEffort: "high" });
+    expect(
+      acpCatalogWithDetails([], {
+        currentModelId: "m1",
+        availableModels: [
+          {
+            modelId: "m1",
+            _meta: {
+              reasoningEfforts: ["low", { value: "high", default: true }],
+            },
+          },
+        ],
+      }).models,
+    ).toMatchObject([{ id: "m1", efforts: ["low", "high"], defaultEffort: "high" }]);
+  });
+
+  it("keeps each model's own efforts when the default is requested last during prewarming", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_DELETE: "1" });
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const levels: Record<string, unknown> = {};
+    expect(
+      await adapter.prewarmModelEfforts?.({
+        models: ["m2", "m1"],
+        onBatch: (batch) => Object.assign(levels, batch),
+      }),
+    ).toEqual({ complete: true });
+    expect(levels).toMatchObject({ m1: { efforts: ["low"] }, m2: { efforts: ["medium", "high"] } });
+  });
+
+  it("leaves an ignored model switch unprobed instead of caching the previous model's levels", async () => {
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_DELETE: "1", FAKE_ACP_IGNORE_CONFIG: "model" });
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const levels: Record<string, unknown> = {};
+    expect(
+      await adapter.prewarmModelEfforts?.({
+        models: ["m2", "m1"],
+        onBatch: (batch) => Object.assign(levels, batch),
+      }),
+    ).toEqual({ complete: false });
+    expect(levels).not.toHaveProperty("m2");
+    expect(levels.m1).toMatchObject({ efforts: ["low"] });
+  });
+
   it("switches a warm ACP session's model, then applies the matching effort before the next prompt", async () => {
     const { fx, session, events } = await open(opencodeConfig, "auto", {}, "m1");
     expect(await session.configureModel?.({ model: "m2", effort: "high" }, { model: "m1", effort: "low" })).toBe(true);
@@ -174,6 +251,46 @@ describe("ACP adapter", () => {
       { method: "session/set_config_option", params: { sessionId: "sess-1", configId: "m2-effort", value: "high" } },
       { method: "session/prompt", params: { sessionId: "sess-1" } },
     ]);
+  });
+
+  it("applies the configured OpenCode default variant via ACP without overriding an explicit effort", async () => {
+    const model = "gateway/remote/auto/route";
+    const fx = fixtureEnv("opencode", "fake-acp.mjs", { FAKE_ACP_GATEWAY_MODEL: model, FAKE_ACP_DELETE: "1" });
+    const dir = join(fx.dir, ".config", "opencode");
+    mkdirSync(dir, { recursive: true });
+    const file = join(dir, "opencode.jsonc");
+    const settings = `// Native configuration
+      { "model": "${model}", "provider": { "gateway": { "models": {
+        "remote/auto/route": { "variants": { "default": { "reasoningEffort": "xhigh" } } }
+      } } } }`;
+    writeFileSync(file, settings);
+    const adapter = createAcpAdapter(opencodeConfig, { env: fx.env });
+    const probe = await adapter.probe();
+    expect(probe.models.find((entry) => entry.isDefault)).toMatchObject({
+      id: model,
+      defaultEffort: "auto",
+      nativeDefaultEffort: "xhigh",
+    });
+    const session = await adapter.start(startOptions(fx.dir));
+    sessions.push(session);
+    const writes = () => fx.inbound().filter(({ method }) => method === "session/set_config_option");
+    expect(writes()).toMatchObject([{ params: { value: "xhigh" } }]);
+    expect(await session.configureModel?.({ model: null, effort: "high" }, { model: null, effort: null })).toBe(true);
+    expect(writes().at(-1)?.params).toMatchObject({ value: "high" });
+    expect(await session.configureModel?.({ model: null, effort: null }, { model: null, effort: "high" })).toBe(true);
+    expect(writes().at(-1)?.params).toMatchObject({ value: "xhigh" });
+    sessions.push(await adapter.start(startOptions(fx.dir, { effort: "high" })));
+    expect(writes().at(-1)?.params).toMatchObject({ value: "high" });
+    expect(readFileSync(file, "utf8")).toBe(settings);
+    const overrides = {
+      provider: { gateway: { models: { "remote/auto/route": { options: { reasoningEffort: "high" } } } } },
+    };
+    const env = { ...fx.env, OPENCODE_CONFIG_CONTENT: JSON.stringify(overrides) };
+    expect(await openCodeDefaultEffort(env, model, ["high", "xhigh"])).toBe("high");
+    expect(await openCodeDefaultEffort(env, model, ["xhigh"])).toBeNull();
+    expect(await openCodeDefaultEffort(env, "other/remote/auto/route", ["high"])).toBeNull();
+    env.OPENCODE_CONFIG_CONTENT = JSON.stringify({ model: `${model}#high` });
+    expect(await openCodeDefaultEffort(env, model, ["high", "xhigh"])).toBe("high");
   });
 
   it("exposes a named default effort and sends the Agent's empty value when restoring it", async () => {
@@ -1027,13 +1144,128 @@ describe("ACP adapter", () => {
     }
   });
 
-  it.each(["kimi", "omp", "hermes"])("uses one ACP launch for %s readiness and version", async (id) => {
+  it.each([
+    ["kilo", "SQLITE_BUSY"],
+    ["minimax-code", "SQLITE_LOCKED_SHAREDCACHE"],
+    ["cline", "SQLITE_BUSY_SNAPSHOT"],
+  ] as const)("retries a busy %s index without opening a second native writer", async (id, code) => {
+    const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_LIST: "1" });
+    const adapter = createAcpAdapter(requireAcpAgent(id), { env: fx.env });
+    const locked = Object.assign(new Error("private database path"), { code });
+    const queryReadOnlySqlite = vi.fn(() => [{ id: "native", cwd: fx.dir, title: "Saved" }]);
+    queryReadOnlySqlite.mockImplementationOnce(() => {
+      throw locked;
+    });
+    expect(await adapter.listNativeSessions?.(fx.dir, { queryReadOnlySqlite })).toMatchObject([
+      { executor: id, nativeId: "native", title: "Saved" },
+    ]);
+    expect(queryReadOnlySqlite).toHaveBeenCalledTimes(2);
+    queryReadOnlySqlite.mockImplementation(() => {
+      throw locked;
+    });
+    await expect(adapter.listNativeSessions?.(fx.dir, { queryReadOnlySqlite })).rejects.toMatchObject({
+      retryable: true,
+      message: expect.not.stringContaining("private database path"),
+    });
+    expect(queryReadOnlySqlite).toHaveBeenCalledTimes(4);
+    expect(fx.log()).toEqual([]);
+  });
+
+  it("keeps the ACP session list fallback for an older native schema", async () => {
+    const fx = fixtureEnv("cline", "fake-acp.mjs", { FAKE_ACP_LIST: "1" });
+    const adapter = createAcpAdapter(requireAcpAgent("cline"), { env: fx.env });
+    await adapter.listNativeSessions?.(fx.dir, {
+      queryReadOnlySqlite() {
+        throw Object.assign(new Error("missing column"), { code: "SQLITE_ERROR" });
+      },
+    });
+    expect(fx.inbound().some((f) => f.method === "session/list")).toBe(true);
+  });
+
+  it.each(["qoder", "devin"])("reuses the parallel %s handshake when login needs attention", async (id) => {
+    const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_IMAGE: "1" });
     const config = requireAcpAgent(id);
-    const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_DELETE: "1" });
-    const adapter = createAcpAdapter({ ...config, probeLogin: async () => ({ state: "ready" }) }, { env: fx.env });
-    // The fixture's --version returns a higher 9.9.9, so an extra version process would win.
-    expect(await adapter.probe()).toMatchObject({ status: "ready", version: "1.5.22" });
-    expect(fx.inbound().filter((frame) => frame.method === "initialize")).toHaveLength(1);
+    const enrich = vi.fn(async () => null);
+    const adapter = createAcpAdapter(
+      {
+        ...config,
+        probeLogin: async () => {
+          await EventLog.until(() => fx.inbound().some((f) => f.method === "initialize"));
+          return { state: "needs-login" };
+        },
+        enrichCatalogEfforts: enrich,
+      },
+      { env: fx.env },
+    );
+    expect(await adapter.probe()).toMatchObject({ status: "needs-login", capabilities: { imageInput: true } });
+    expect(fx.inbound().map((f) => f.method)).toEqual(["initialize"]);
+    expect(enrich).not.toHaveBeenCalled();
+    for (const launch of fx.log().filter((f) => f.cwd)) expect(existsSync(String(launch.cwd))).toBe(false);
+  });
+
+  it("cancels parallel discovery even when the login check ignores cancellation", async () => {
+    const fx = fixtureEnv("devin", "fake-acp.mjs");
+    const controller = new AbortController();
+    const login = new Promise<never>(() => {});
+    const adapter = createAcpAdapter(
+      { ...requireAcpAgent("devin"), probeLogin: () => login, enrichCatalogEfforts: async () => null },
+      { env: fx.env },
+    );
+    const pending = adapter.probe(controller.signal);
+    try {
+      await EventLog.until(() => fx.inbound().some((f) => f.method === "initialize"));
+    } finally {
+      controller.abort();
+    }
+    expect(await pending).toMatchObject({ status: "error", message: "Probe cancelled" });
+    expect(fx.inbound().map((f) => f.method)).toEqual(["initialize"]);
+    expect(existsSync(String(fx.log().find((f) => f.cwd)?.cwd))).toBe(false);
+  });
+
+  it("joins parallel ACP cleanup when login throws after starting the handshake", async () => {
+    const fx = fixtureEnv("devin", "fake-acp.mjs");
+    const cleanup = vi.fn(async () => {});
+    const adapter = createAcpAdapter(
+      {
+        ...requireAcpAgent("devin"),
+        isolateDiscovery: async (_dir, _cwd, launch) => ({ ...launch, cleanup }),
+        probeLogin: async () => {
+          await EventLog.until(() => fx.inbound().some((f) => f.method === "initialize"));
+          throw new Error("login check failed");
+        },
+        enrichCatalogEfforts: async () => null,
+      },
+      { env: fx.env },
+    );
+    const report = await adapter.probe();
+    expect(report).toMatchObject({ status: "error", probeFailure: "handshake" });
+    expect(report.message).toContain("login check failed");
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(fx.inbound().map((f) => f.method)).toEqual(["initialize"]);
+    expect(existsSync(String(fx.log().find((f) => f.cwd)?.cwd))).toBe(false);
+  });
+
+  it.each(["kimi", "omp", "hermes", "devin", "qoder", "opencode"])(
+    "uses one ACP launch for %s readiness and version",
+    async (id) => {
+      const config = id === "opencode" ? opencodeConfig : requireAcpAgent(id);
+      const fx = fixtureEnv(id, "fake-acp.mjs", { FAKE_ACP_DELETE: "1" });
+      const adapter = createAcpAdapter(
+        { ...config, probeLogin: async () => ({ state: "ready" }), enrichCatalogEfforts: async () => null },
+        { env: fx.env },
+      );
+      // The fixture's --version returns a higher 9.9.9, so an extra version process would win.
+      expect(await adapter.probe()).toMatchObject({ status: "ready", version: "1.5.22" });
+      expect(fx.inbound().filter((frame) => frame.method === "initialize")).toHaveLength(1);
+    },
+  );
+
+  it("uses the selected OMP directory for native launches without changing Pi's environment", () => {
+    const config = requireAcpAgent("omp");
+    const env = { OMP_AGENT_DIR: "selected", PI_CODING_AGENT_DIR: "other" };
+    expect(withDefaultAgentEnv(config, env).PI_CODING_AGENT_DIR).toBe("selected");
+    expect(env.PI_CODING_AGENT_DIR).toBe("other");
+    expect(withDefaultAgentEnv({ ...config, custom: true }, env)).toEqual(env);
   });
 
   it.skipIf(process.platform === "win32")("diagnoses a broken Hermes launcher at ACP startup", async () => {
@@ -1097,6 +1329,29 @@ describe("ACP adapter", () => {
     expect(await events.waitFor("turn.done")).toMatchObject({ status: "completed" });
     expect(events.of("text.delta")).toMatchObject([{ delta: message }]);
     expect(events.of("error")).toHaveLength(0);
+  });
+
+  it("selects advertised family variants when the native session has no separate effort control", async () => {
+    const { session, fx } = await open(requireAcpAgent("agy"), "ask", {
+      FAKE_ACP_AGY_STYLE: "1",
+      FAKE_ACP_FAMILY_ONLY: "1",
+    });
+    const initial = { model: null, effort: null };
+    const low = { model: null, effort: "low" };
+    await session.configureModel?.(low, initial);
+    await session.configureModel?.(initial, low);
+    await session.configureModel?.({ model: "gemini-4-carbon", effort: "max" }, initial);
+    expect(session.effortSetting?.()).toEqual({ sent: "high" });
+    expect(
+      fx
+        .inbound()
+        .filter((frame) => frame.method === "session/set_model")
+        .map((frame) => frame.params),
+    ).toEqual([
+      { sessionId: "sess-1", modelId: "gemini-4-neon-low" },
+      { sessionId: "sess-1", modelId: "gemini-4-neon-high" },
+      { sessionId: "sess-1", modelId: "gemini-4-carbon-high" },
+    ]);
   });
 
   it("derives all agy family efforts in one probe, records tier plan, and disables auto-update", async () => {
@@ -1566,6 +1821,223 @@ describe("ACP adapter", () => {
     }
   });
 
+  it("reads Grok model context windows and handles _x.ai auto-compact notifications", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-grok-compact-"));
+    const fakeAcp = join(dir, "fake-grok-acp.mjs");
+    writeFileSync(
+      fakeAcp,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+const send = (f) => process.stdout.write(JSON.stringify(f) + "\\n");
+const notify = (update, sessionId = "grok-cmp-1", method = "_x.ai/session_notification") =>
+  send({ jsonrpc: "2.0", method, params: { sessionId, update } });
+const done = { sessionUpdate: "auto_compact_completed", tokens_before: 21500, tokens_after: 8200, summary_preview: "kept auth work" };
+const start = { sessionUpdate: "auto_compact_started", tokens_used: 21500, context_window: 1000000 };
+const models = (currentModelId, sessionId = "grok-cmp-1") => send({ jsonrpc: "2.0", method: "_x.ai/models/update",
+  params: { sessionId, currentModelId, availableModels: [
+    { modelId: "small", _meta: { totalContextTokens: 64000 } }, { modelId: "unknown" }
+  ] } });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const f = JSON.parse(line);
+  if (f.method === "initialize") {
+    send({ jsonrpc: "2.0", id: f.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (f.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "grok-cmp-1",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compress conversation history" }],
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: f.id,
+      result: {
+        sessionId: "grok-cmp-1",
+        models: {
+          currentModelId: "test/large-context-model",
+          availableModels: [
+            { modelId: "test/large-context-model", name: "Test Large", _meta: { totalContextTokens: 1000000 } },
+            { modelId: "test/smaller-context-model", name: "Test Smaller", _meta: { totalContextTokens: 983040 } },
+          ],
+        },
+      },
+    });
+  } else if (f.method === "session/set_model") {
+    send({ jsonrpc: "2.0", id: f.id, result: {} });
+  } else if (f.method === "session/prompt") {
+    const txt = f.params?.prompt?.[0]?.text || "";
+    if (txt.startsWith("/compact")) {
+      if (txt.endsWith("foreign")) {
+        notify(start, "other");
+        notify(done, "other");
+      } else if (txt.endsWith("invalid")) {
+        notify({ ...done, tokens_after: -1 });
+      } else if (txt.endsWith("missing")) {
+        notify(done, null);
+      } else if (txt.endsWith("wrong-session") || txt.endsWith("error-meta")) {
+        notify(done);
+        const _meta = txt.endsWith("wrong-session") ? { sessionId: "other" } : { error: "failed" };
+        send({ jsonrpc: "2.0", id: f.id, result: { stopReason: "end_turn", _meta } });
+        return;
+      } else if (txt.endsWith("cancelled")) {
+        notify(done);
+        send({ jsonrpc: "2.0", id: f.id, result: { stopReason: "cancelled" } });
+        return;
+      } else {
+        notify(start);
+        notify(start, "grok-cmp-1", "_x.ai/session/update");
+        notify(done);
+        notify(done, "grok-cmp-1", "_x.ai/session/update");
+      }
+      send({
+        jsonrpc: "2.0",
+        id: f.id,
+        result: { stopReason: "end_turn", _meta: { sessionId: "grok-cmp-1", totalTokens: 0 } },
+      });
+      return;
+    }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "grok-cmp-1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "grok ok" } },
+      },
+    });
+    if (txt === "auto") {
+      for (let i = 0; i < 2; i++) {
+        notify(start);
+        notify(done);
+        notify(done, "grok-cmp-1", "_x.ai/session/update");
+      }
+    }
+    if (txt === "mirrored") {
+      for (const method of ["_x.ai/session/update", "_x.ai/session_notification"]) {
+        notify(start, "grok-cmp-1", method);
+        notify(done, "grok-cmp-1", method);
+      }
+    }
+    if (txt === "goals") {
+      notify({ sessionUpdate: "goal_updated", status: "active", objective: "keep" }, "grok-cmp-1", "_x.ai/session/update");
+      notify({ sessionUpdate: "goal_updated", phase: "cleared" }, null);
+      notify({ sessionUpdate: "goal_updated", phase: "cleared" });
+    }
+    if (txt === "small") models("small");
+    if (txt === "unknown") models("unknown");
+    if (txt === "config") notify({sessionUpdate: "config_option_update", configOptions: [
+      { id: "model", category: "model", type: "select", name: "Model", currentValue: "small", options: [] }
+    ]}, "grok-cmp-1", "session/update");
+    models("unknown", "other");
+    if (txt !== "meta-only") notify({
+      sessionUpdate: "turn_completed",
+      stop_reason: "end_turn",
+      usage: { inputTokens: 41000, outputTokens: 500, totalTokens: 41500, cachedReadTokens: 5000 },
+    });
+    notify({ sessionUpdate: "turn_completed", usage: { inputTokens: 777, outputTokens: 1 } }, "other");
+    send({
+      jsonrpc: "2.0",
+      id: f.id,
+      result: { stopReason: "end_turn", _meta: { sessionId: "grok-cmp-1", totalTokens: 21500 } },
+    });
+  }
+});
+`,
+    );
+    chmodSync(fakeAcp, 0o755);
+
+    const adapter = createAcpAdapter(requireAcpAgent("grok"), {
+      env: { ...process.env, GROK_HOME: join(dir, "grok-home"), [binaryOverrideVar("grok")]: fakeAcp },
+    });
+    const session = await adapter.start(startOptions(dir, { permissionMode: "auto" }));
+    const log = new EventLog(session);
+    try {
+      await session.send({ text: "hello", mentions: [] });
+      await log.waitFor("turn.done");
+      expect(log.of("usage")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            scope: "turn",
+            inputTokens: 41000,
+            outputTokens: 500,
+            contextTokens: 21500,
+            contextWindow: 1_000_000,
+          }),
+        ]),
+      );
+
+      log.events.length = 0;
+      for (const scenario of ["foreign", "missing", "invalid", "wrong-session", "error-meta"]) {
+        await expect(session.compact!(scenario), scenario).rejects.toThrow(/did not confirm/);
+        expect(log.of("usage")).toHaveLength(0);
+        expect(log.of("context.compacted")).toHaveLength(0);
+      }
+      await expect(session.compact!("cancelled")).rejects.toThrow(/cancelled/);
+      expect(log.of("context.compacted")).toHaveLength(0);
+      await session.compact!("keep auth");
+      await log.waitFor("context.compacted");
+      expect(log.of("usage")).toHaveLength(1);
+      expect(log.of("context.compacted")).toEqual([
+        { type: "context.compacted", summary: "kept auth work", tokensBefore: 21500, tokensAfter: 8200 },
+      ]);
+      expect(log.of("usage")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            scope: "context",
+            inputTokens: 21500,
+            contextTokens: 21500,
+            contextWindow: 1_000_000,
+          }),
+        ]),
+      );
+      await session.compact!("again");
+      await EventLog.until(() => log.of("context.compacted").length >= 2);
+      expect(log.of("context.compacted")).toHaveLength(2);
+      for (const [prompt, contextWindow] of [
+        ["auto", 1_000_000],
+        ["mirrored", 1_000_000],
+        ["goals", 1_000_000],
+        ["small", 64000],
+        ["switched", 983_040],
+        ["unknown", null],
+        ["config", 64000],
+        ["meta-only", 64000],
+      ] as const) {
+        log.events.length = 0;
+        if (prompt === "switched") {
+          // A partial window update must not remove a model from session/new.
+          await expect(
+            session.configureModel!(
+              { model: "test/smaller-context-model", effort: null },
+              { model: "test/large-context-model", effort: null },
+            ),
+          ).resolves.toBe(true);
+        }
+        await session.send(text(prompt));
+        await log.waitFor("turn.done");
+        expect(log.of("usage").at(-1), prompt).toMatchObject({
+          scope: prompt === "meta-only" ? "context" : "turn",
+          contextWindow,
+          contextTokens: 21500,
+        });
+        expect(log.of("context.compacted"), prompt).toHaveLength(prompt === "auto" ? 2 : prompt === "mirrored" ? 1 : 0);
+        if (prompt === "mirrored") expect(log.of("usage").filter((event) => event.scope === "context")).toHaveLength(1);
+        if (prompt === "goals") expect(log.of("goal.updated").map((event) => event.goal?.objective)).toEqual(["keep"]);
+      }
+    } finally {
+      await session.close();
+      await log.waitEnd();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("re-arms compact post-compaction ramulus-env reminder on generic ACP only (never agy/opencode)", async () => {
     // 1. Generic ACP (`goose`): turn 1 gets <ramulus-library-context>, compaction re-arms <ramulus-env-reminder>, turn 4 is clean.
     const gooseConfig = additionalAcpAgents.find(({ id }) => id === "goose");
@@ -1623,6 +2095,8 @@ describe("ACP adapter", () => {
       await session.send({ text: "compact-now", mentions: [] });
       await waitTurn(2);
       expect(log.of("context.compacted")).toHaveLength(1);
+      // A trusted Companion can change memory after compaction, before its next send.
+      library.l0Bootstrap = "L0: Workspace demo (git:next). Read ramulus-env when needed.";
       await session.send({ text: "after compact", mentions: [] });
       await waitTurn(3);
       await session.send({ text: "after reminder", mentions: [] });
@@ -1643,7 +2117,8 @@ describe("ACP adapter", () => {
       expect(prompts[1]).toBe("compact-now");
       // Turn 3 (post-compaction): compact <ramulus-env-reminder> using l0Bootstrap + 1-line ramulus-env
       expect(prompts[2]).toContain("<ramulus-env-reminder>");
-      expect(prompts[2]).toContain("L0: Workspace demo (git:main). Read ramulus-env when needed.");
+      expect(prompts[2]).toContain("L0: Workspace demo (git:next). Read ramulus-env when needed.");
+      expect(prompts[2]).not.toContain("git:main");
       expect(prompts[2]).not.toContain("Detailed workspace rules.");
       expect(prompts[2]).toContain(
         `- **ramulus-env** (2 built-in Ramulus skills: ramulus-core, ramulus-spec): Read \`${join(libDir, "skills", "ramulus-env", "SKILL.md")}\``,
@@ -1918,6 +2393,50 @@ describe("ACP adapter", () => {
       rmSync(home, { recursive: true, force: true });
     }
   });
+
+  it.each(["tool", "native", "result"])(
+    "joins a %s-first ACP launch and keeps late metadata out of the lifecycle",
+    async (order) => {
+      const { session, events } = await open(opencodeConfig, "auto");
+      await session.send(text(`child-order-${order}`));
+      await events.waitFor("turn.done");
+      expect(events.of("subagent.started").map((e) => e.subagentId)).toEqual(["native-1"]);
+      expect(events.of("subagent.done").map((e) => e.subagentId)).toEqual(["native-1"]);
+      expect(events.of("text.done").filter((e) => e.subagentId)).toMatchObject([
+        { subagentId: "native-1", text: "Child result" },
+      ]);
+      expect(events.of("subagent.updated").filter((e) => e.title)).toMatchObject([
+        { title: "Final review" },
+        { title: "Title after completion" },
+      ]);
+      expect(events.of("subagent.updated").some((e) => e.status === "running")).toBe(false);
+    },
+  );
+
+  it("binds the native ID after early child traffic without a second completion", async () => {
+    const { session, events } = await open(opencodeConfig, "auto");
+    await session.send(text("child-order-early-stream"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started").map((e) => [e.subagentId, e.parentToolCallId])).toEqual([
+      ["spawn-1", "spawn-1"],
+      ["native-1", "spawn-1"],
+    ]);
+    expect(events.of("text.done").filter((e) => e.subagentId)).toMatchObject([
+      { subagentId: "spawn-1", text: "Child result" },
+    ]);
+    expect(events.of("subagent.done").map((e) => e.subagentId)).toEqual(["native-1"]);
+  });
+
+  it.each(["wait", "Run functions.wait_agent", "sendInput", "closeAgent", "tool:waitAgent(id)"])(
+    "does not route title-only %s tool traffic to a child",
+    async (title) => {
+      const { session, events } = await open(opencodeConfig, "auto", { FAKE_WAIT_TITLE: title });
+      await session.send(text("child-order-wait"));
+      await events.waitFor("turn.done");
+      expect(events.of("subagent.started")).toEqual([]);
+      expect(events.of("tool.done")).toHaveLength(1);
+    },
+  );
 
   it("normalizes all 4 ACP native subagent dialects (subagent_update, Cursor, OpenCode child-session, tool_call)", async () => {
     const { fx, session, events } = await open(opencodeConfig, "auto");
@@ -3197,6 +3716,14 @@ rl.on("line", (line) => {
         upd(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RES:" + JSON.stringify(res) } });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
       });
+    } else if (promptText === "url-answer" || promptText === "empty-form") {
+      const input = promptText === "url-answer"
+        ? {mode: "url", url: "https://example.invalid/confirm", elicitationId: "confirm-url"}
+        : {mode: "form", requestedSchema: {type: "object", properties: {}}};
+      req("elicitation/create", { sessionId: sid, message: "Confirm", ...input }, (res) => {
+        upd(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "RES:" + JSON.stringify(res) } });
+        send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+      });
     } else if (promptText === "url-complete") {
       req("elicitation/create", {
         sessionId: sid,
@@ -3255,6 +3782,19 @@ rl.on("line", (line) => {
       const cancelled = await log.waitFor("request.cancelled");
       expect(cancelled).toEqual({ type: "request.cancelled", requestId: urlReqId });
       await EventLog.until(() => log.of("turn.done").length === 3);
+      for (const prompt of ["url-answer", "empty-form"]) {
+        for (const action of ["accept", "decline"]) {
+          const count = log.of("question.requested").length + 1;
+          await session.send(text(prompt));
+          await EventLog.until(() => log.of("question.requested").length === count);
+          const request = log.of("question.requested").at(-1)!;
+          expect(request.questions[0]?.id).toBe("confirm");
+          await session.answer(request.requestId, { kind: "question", answers: { confirm: [action] } });
+          await EventLog.until(() => log.of("turn.done").length === count);
+          const expected = action === "accept" && prompt === "empty-form" ? { action, content: {} } : { action };
+          expect(log.of("text.done").at(-1)?.text).toBe(`RES:${JSON.stringify(expected)}`);
+        }
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3361,7 +3901,9 @@ rl.on("line", (line) => {
       expect(diskReport.state).toBe("ready");
       expect(diskReport.auth?.accounts).toHaveLength(2);
       expect(diskReport.auth?.canSwitchAccount).toBe(false);
-      expect(diskReport.auth?.canLogout).toBe(true);
+      expect(diskReport.auth?.canLogout).toBe(false);
+      expect(diskReport.auth?.activeAccountId).toBeNull();
+      expect(diskReport.auth?.accounts.every((a) => a.stableIdentity === false)).toBe(true);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -3857,6 +4399,204 @@ rl.on("line", (line) => {
     }
   });
 
+  it("completes Antigravity /compact when the compaction request usage exceeds the pre-compaction context", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-agy-compact-"));
+    const fakeAcp = join(dir, "fake-agy-compact.mjs");
+    writeFileSync(
+      fakeAcp,
+      `#!/usr/bin/env node
+import { createInterface } from "node:readline";
+const rl = createInterface({ input: process.stdin });
+rl.on("close", () => process.exit(0));
+const send = (f) => process.stdout.write(JSON.stringify(f) + "\\n");
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const f = JSON.parse(line);
+  if (f.method === "initialize") {
+    send({ jsonrpc: "2.0", id: f.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  } else if (f.method === "session/new") {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "agy-cmp-1",
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [{ name: "compact", description: "Compact conversation" }],
+        },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      id: f.id,
+      result: {
+        sessionId: "agy-cmp-1",
+        modes: { currentModeId: "auto", availableModes: [{ id: "auto", name: "Auto" }] },
+      },
+    });
+  } else if (f.method === "session/prompt") {
+    const txt = f.params?.prompt?.[0]?.text || "";
+    if (txt.startsWith("/compact")) {
+      const scenario = txt.slice(8).trim();
+      const update = (update, sessionId = "agy-cmp-1") =>
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update } });
+      const finish = (result) => send({ jsonrpc: "2.0", id: f.id, result });
+      if (scenario === "empty") return finish({ stopReason: "end_turn" });
+      if (scenario.startsWith("native-")) {
+        const done = { sessionUpdate: "compaction_update", compactionId: scenario, status: "completed" };
+        const sample = used => update({ sessionUpdate: "usage_update", used, size: 1048576 });
+        if (scenario === "native-late") {
+          update({ ...done, tokensAfter: 9000 });
+          sample(8400);
+        } else {
+          if (scenario === "native-early") sample(9000);
+          if (scenario === "native-summary") sample(46700);
+          if (scenario === "native-explicit") sample(12000);
+          update(scenario === "native-explicit" ? { ...done, tokensAfter: 9000 } : done);
+        }
+        return finish({ stopReason: "end_turn", usage: { totalTokens: 46700, outputTokens: 745 } });
+      }
+      if (scenario === "pending") update({ sessionUpdate: "compaction_update", compactionId: "a", status: "in_progress" });
+      if (scenario === "help" || scenario === "noop") {
+        update({ sessionUpdate: "agent_message_chunk", content: { type: "text",
+          text: scenario === "help" ? "Usage: /compact [instructions]" : "本次未执行压缩，对话内容过短。" } });
+      }
+      const used = scenario === "reduced" || scenario === "cancelled" ? 30000 : 46700;
+      update({ sessionUpdate: "usage_update", used, size: 1048576 }, scenario === "foreign" ? "elsewhere" : "agy-cmp-1");
+      if (scenario === "usage-only" || scenario === "reduced") return finish({ stopReason: "end_turn" });
+      if (scenario === "refusal" || scenario === "cancelled") return finish({ stopReason: scenario });
+      if (scenario === "error") return finish({ stopReason: "end_turn", _meta: { error: "failed" } });
+      if (scenario === "mismatch") return finish({ stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 } });
+      send({
+        jsonrpc: "2.0",
+        id: f.id,
+        result: {
+          stopReason: "end_turn",
+          usage: { inputTokens: 2965, outputTokens: 745, cachedReadTokens: 42990, totalTokens: 46700 },
+        },
+      });
+      return;
+    }
+    if (txt === "no-sample") {
+      return send({ jsonrpc: "2.0", id: f.id, result: {
+        stopReason: "end_turn", usage: { inputTokens: 8300, outputTokens: 10, totalTokens: 8310 }
+      } });
+    }
+    const used = txt === "next" ? 33779 : 45045;
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "agy-cmp-1",
+        update: { sessionUpdate: "usage_update", used, size: 1048576 },
+      },
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "agy-cmp-1",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "OK" } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: f.id, result: { stopReason: "end_turn" } });
+  }
+});
+`,
+    );
+    chmodSync(fakeAcp, 0o755);
+
+    const adapter = createAcpAdapter(requireAcpAgent("agy"), {
+      env: { ...process.env, [binaryOverrideVar("agy")]: fakeAcp },
+    });
+    const session = await adapter.start(startOptions(dir, { permissionMode: "auto" }));
+    const log = new EventLog(session);
+    try {
+      await session.send({ text: "hello", mentions: [] });
+      await log.waitFor("turn.done");
+      log.events.length = 0;
+
+      for (const scenario of [
+        "help",
+        "noop",
+        "empty",
+        "foreign",
+        "usage-only",
+        "mismatch",
+        "refusal",
+        "error",
+        "cancelled",
+        "pending",
+      ]) {
+        await expect(session.compact!(scenario), scenario).rejects.toThrow();
+        expect(log.of("context.compacted"), scenario).toHaveLength(0);
+        expect(log.of("usage"), scenario).toHaveLength(0);
+      }
+      await session.compact!();
+      expect(await log.waitFor("context.compacted")).toEqual({
+        type: "context.compacted",
+        summary: null,
+        tokensBefore: 45045,
+        tokensAfter: null,
+      });
+      expect(log.of("usage")).toHaveLength(0);
+
+      log.events.length = 0;
+      await session.send({ text: "next", mentions: [] });
+      await log.waitFor("turn.done");
+      expect(log.of("usage")).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            scope: "context",
+            inputTokens: 33779,
+            contextTokens: 33779,
+            contextWindow: 1048576,
+          }),
+        ]),
+      );
+      log.events.length = 0;
+      await session.compact!("reduced");
+      expect(await log.waitFor("context.compacted")).toMatchObject({ tokensBefore: 33779, tokensAfter: 30000 });
+
+      for (const [scenario, boundary, next] of [
+        ["native-early", 9000, 9000],
+        ["native-late", 9000, 8400],
+        ["native-explicit", 9000, 9000],
+        ["native-summary", null, null],
+        ["native-empty", null, null],
+      ] as const) {
+        log.events.length = 0;
+        await session.send(text("reset"));
+        await log.waitFor("turn.done");
+        log.events.length = 0;
+        await session.compact!(scenario);
+        await log.waitFor("context.compacted");
+        expect(log.of("context.compacted"), scenario).toEqual([
+          { type: "context.compacted", summary: null, tokensBefore: 45045, tokensAfter: boundary },
+        ]);
+        const order = log.events
+          .filter((event) => event.type === "usage" || event.type === "context.compacted")
+          .map((event) => event.type);
+        const expected =
+          scenario === "native-early"
+            ? ["usage", "context.compacted"]
+            : scenario === "native-late"
+              ? ["context.compacted", "usage"]
+              : ["context.compacted"];
+        expect(order, scenario).toEqual(expected);
+        log.events.length = 0;
+        await session.send(text("no-sample"));
+        await log.waitFor("turn.done");
+        const usage = log.of("usage").at(-1);
+        expect(usage?.scope, scenario).toBe("turn");
+        expect(usage?.contextTokens ?? null, scenario).toBe(next);
+      }
+    } finally {
+      await session.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("normalizes descending/unsorted effort lists, derives Devin family efforts accurately, prewarms ACP efforts in one session, fixes Hermes sessionOnlyModel, prevents unknown->ready false positives, and prefers newer handshake versions", async () => {
     // 1. Effort normalization: Grok descending, OpenCode default-at-end + *-fast factored into supportsFast
     expect(normalizeEffortOptions(["xhigh", "high", "medium", "low"], "high")).toEqual({
@@ -4263,7 +5003,7 @@ rl.on("line", (line) => {
 import { createInterface } from "node:readline";
 import { appendFileSync } from "node:fs";
 const log = process.env.LOG_PATH;
-let currentModel = "swe-2-high";
+let currentModel = process.env.FAKE_INITIAL_MODEL || "swe-2-high";
 let currentEffort = "high";
 let currentSpeed = "standard";
 const buildConfigOptions = () => {
@@ -4380,8 +5120,12 @@ rl.on("line", (line) => {
         { model: "swe-2-high", effort: "max", fast: true },
       );
       await session.configureModel?.(
-        { model: "claude-opus-4-6", effort: "on", fast: false },
+        { model: "gpt-6.2-sol", effort: "medium" },
         { model: "gpt-6.2-sol", effort: "high", fast: true },
+      );
+      await session.configureModel?.(
+        { model: "claude-opus-4-6", effort: "on", fast: false },
+        { model: "gpt-6.2-sol", effort: "medium" },
       );
       await session.configureModel?.(
         { model: "claude-opus-5-5", effort: null, fast: true },
@@ -4399,9 +5143,31 @@ rl.on("line", (line) => {
         "speed=ultrafast",
         "model=gpt-6.2-sol",
         "effort=high-fast",
+        "effort=medium-fast",
         "model=claude-opus-4-6-thinking",
         "model=claude-opus-5-5-fast",
       ]);
+
+      for (const [base, effort, target] of [
+        ["claude-opus-4-6", "on", "claude-opus-4-6-thinking"],
+        ["claude-opus-4-6-thinking", "off", "claude-opus-4-6"],
+      ] as const) {
+        const log = join(dir, `${effort}.jsonl`);
+        const native = createAcpAdapter(testConfig, {
+          env: { ...process.env, LOG_PATH: log, FAKE_INITIAL_MODEL: base },
+        });
+        const selected = { model: null, effort };
+        const warm = await native.start(startOptions(dir, { ...selected, permissionMode: "auto" }));
+        sessions.push(warm);
+        await warm.configureModel?.({ model: null, effort: null }, selected);
+        const writes = readFileSync(log, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+          .filter((frame) => frame.method === "session/set_config_option")
+          .map((frame) => frame.params.value);
+        expect(writes).toEqual([target, base]);
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

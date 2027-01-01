@@ -27,6 +27,7 @@ import {
   parsePreferencesBundle,
   sanitizeRailPrefs,
   syncedPrefsEqual,
+  visibleRailDests,
 } from "../state/ui-store.ts";
 import { isAchromaticHex, preloadSettings, Workbench } from "../Workbench.tsx";
 import { SETTING_GROUPS, SETTING_PAGE_BY_ID, searchSettings, visibleSettingPages } from "./registry.ts";
@@ -125,12 +126,12 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         pages: ["account", "general", "notifications", "appearance", "typography", "editor", "keys"],
       },
       { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
-      { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
-      { g: "set.group.system", pages: ["data", "system", "about"] },
+      { g: "set.group.device", pages: ["host", "teams", "peers", "systemPermissions"] },
+      { g: "set.group.system", pages: ["data", "nativeCli", "system", "about"] },
     ]);
 
     const flattened = SETTING_GROUPS.flatMap((group) => group.pages);
-    const allVisible = visibleSettingPages(false, { remoteOnly: false, hasSystemPermissions: true });
+    const allVisible = visibleSettingPages(false, { remoteOnly: false, hasSystemPermissions: true, nightly: true });
     expect(allVisible.map((p) => p.id)).toEqual(flattened);
 
     for (const group of SETTING_GROUPS) {
@@ -155,6 +156,17 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     ]);
   });
 
+  it("only exposes the Teams preview in Nightly navigation and search", () => {
+    const i18n = createI18n("zh-CN");
+    const t: T = (key, values) => translate(i18n, key, values);
+    const ctx = { t, isVirtualKb: true, remoteOnly: true, executors: [], shortcuts: defaultShortcutPrefs() };
+    expect(visibleSettingPages(true, ctx).some((p) => p.id === "teams")).toBe(false);
+    expect(searchSettings("团队", ctx).some((h) => h.page === "teams")).toBe(false);
+    const preview = { ...ctx, nightly: true };
+    expect(visibleSettingPages(true, preview).some((p) => p.id === "teams")).toBe(true);
+    expect(searchSettings("团队", preview).some((h) => h.page === "teams")).toBe(true);
+  });
+
   it("indexes previously missing settings and deduplicates multi-Host executors", () => {
     const i18n = createI18n("zh-CN");
     const t: T = (key, values) => translate(i18n, key, values);
@@ -165,6 +177,10 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     ];
     const baseCtx = { t, isVirtualKb: false, isTouch: false, executors, shortcuts: defaultShortcutPrefs() };
 
+    expect(searchSettings("折叠", baseCtx).some((h) => h.target === "set.general.collapseCompletedWork")).toBe(true);
+    expect(searchSettings("工具组", baseCtx)).toContainEqual(
+      expect.objectContaining({ target: "set.general.autoExpandToolGroups", page: "general", scope: "synced" }),
+    );
     expect(searchSettings("发送键", baseCtx).some((h) => h.target === "set.general.sendKey")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target === "set.notify.section")).toBe(true);
     expect(searchSettings("伙伴", baseCtx).some((h) => h.target?.startsWith("set.companion."))).toBe(false);
@@ -211,6 +227,31 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(prefs.sendBusy).toBe("steer");
     expect(prefs.syncEnabled).toBe(false);
     expect(prefs).not.toHaveProperty("draftSyncEnabled");
+  });
+
+  it("syncs live tool groups independently and tolerates older or invalid snapshots", () => {
+    const prefs = defaultPrefs();
+    expect(prefs.autoExpandToolGroups).toBe(false);
+    const doc = extractSyncedPrefs({ ...prefs, autoExpandToolGroups: true, collapseCompletedWork: false });
+    const local = applySyncedPrefs(prefs, doc);
+    expect(local.autoExpandToolGroups).toBe(true);
+    expect(local.collapseCompletedWork).toBe(false);
+    for (const data of [{ collapseCompletedWork: true }, { autoExpandToolGroups: "false" }]) {
+      expect(applySyncedPrefs(local, { ...doc, data }).autoExpandToolGroups).toBe(true);
+    }
+    expect(applySyncedPrefs(local, { ...doc, data: { autoExpandToolGroups: false } }).autoExpandToolGroups).toBe(false);
+  });
+
+  it("defaults to folding completed work and preserves a disabled choice across older snapshots", () => {
+    const prefs = defaultPrefs();
+    expect(prefs.collapseCompletedWork).toBe(true);
+    const doc = extractSyncedPrefs({ ...prefs, collapseCompletedWork: false });
+    const local = applySyncedPrefs(prefs, doc);
+    expect(local.collapseCompletedWork).toBe(false);
+    expect(applySyncedPrefs(local, { ...doc, data: {} }).collapseCompletedWork).toBe(false);
+    expect(applySyncedPrefs(local, { ...doc, data: { collapseCompletedWork: "true" } }).collapseCompletedWork).toBe(
+      false,
+    );
   });
 
   it("extracts/applies strictly portable preferences while keeping device-local appearance, locale, notifications, layout, and input settings isolated", () => {
@@ -334,6 +375,8 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
       "scrollDismissKeyboard",
       "showConnectionTips",
       "tabRows",
+      "workbenchView",
+      "mobileWorkbenchView",
       "permissions",
       "legacyPermissions",
     ]) {
@@ -444,6 +487,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         },
         agents: {
           "w:mac~ws-alpha": ["mac~a-1"],
+          "p:mac~proj-1": ["mac~a-1"],
           "w:linux~ws-beta": ["linux~a-9"],
         },
       },
@@ -465,7 +509,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(pushed.data.sidebarOrder).toEqual({
       projects: ["proj-1"],
       workspaces: { "proj-1": ["ws-alpha"] },
-      agents: { "w:ws-alpha": ["a-1"] },
+      agents: { "w:ws-alpha": ["a-1"], "p:proj-1": ["a-1"] },
     });
 
     // Pulling a doc from `mac` re-qualifies `mac~` entries while preserving local `linux~` entries untouched
@@ -492,7 +536,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
         sidebarOrder: {
           projects: ["proj-1", "proj-2"],
           workspaces: { "proj-1": ["ws-alpha"] },
-          agents: { "w:ws-alpha": ["a-1", "a-2"] },
+          agents: { "w:ws-alpha": ["a-1", "a-2"], "p:proj-1": ["a-2", "a-1"] },
         },
       },
     };
@@ -508,6 +552,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
     expect(merged.sidebarOrder.workspaces["linux~proj-9"]).toEqual(["linux~ws-beta"]);
     expect(merged.sidebarOrder.workspaces["mac~proj-1"]).toEqual(["mac~ws-alpha"]);
     expect(merged.sidebarOrder.agents["w:linux~ws-beta"]).toEqual(["linux~a-9"]);
+    expect(merged.sidebarOrder.agents["p:mac~proj-1"]).toEqual(["mac~a-2", "mac~a-1"]);
     expect(merged.sidebarOrder.agents["w:mac~ws-alpha"]).toEqual(["mac~a-1", "mac~a-2"]);
   });
 
@@ -721,7 +766,7 @@ describe("Setting Registry, Sync & Cross-Tab Storage", () => {
       b.getState().set((s) => ({ prefs: { ...s.prefs, backdropBlur: 32 } }));
       a.dispose();
       window.dispatchEvent(new StorageEvent("storage", { key, newValue: localStorage.getItem(key) }));
-      expect(b.getState().prefs).toMatchObject({ darkGlass: 75, darkStageGlass: null, zoom: 1, backdropBlur: 32 });
+      expect(b.getState().prefs).toMatchObject({ darkGlass: 0, darkStageGlass: null, zoom: 1, backdropBlur: 32 });
       b.dispose();
       const restored = createUiStore(key);
       try {
@@ -838,6 +883,25 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(screen.getByRole("dialog", { name: "快捷键速查" })).toBe(sheet);
       fireEvent.keyDown(window, { key: "Escape" });
       await waitFor(() => expect(screen.queryByRole("dialog", { name: "快捷键速查" })).toBeNull());
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("offers independent switches for live groups and the final summary", async () => {
+    const app = mountWorkbench();
+    try {
+      const page = within(await openGeneralSettings());
+      const live = await page.findByRole("switch", { name: "执行时自动展开工具组" });
+      const final = page.getByRole("switch", { name: "完成后收起工作过程" });
+      const states = () => [live, final].map((el) => el.getAttribute("aria-checked"));
+      expect(states()).toEqual(["false", "true"]);
+      fireEvent.click(live);
+      expect(states()).toEqual(["true", "true"]);
+      fireEvent.click(final);
+      expect(states()).toEqual(["true", "false"]);
+      fireEvent.click(live);
+      expect(states()).toEqual(["false", "false"]);
     } finally {
       app.dispose();
     }
@@ -1015,6 +1079,76 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     }
   });
 
+  it("previews color samples locally until a native selection, pause or blur", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      const root = document.documentElement;
+      const color = within(dlg).getByLabelText("自定义色") as HTMLInputElement;
+      for (const value of ["#334457", "#883367", "#666666"]) fireEvent.input(color, { target: { value } });
+      expect(color.value).toBe("#666666");
+      expect(root.dataset.accentCustom).toBeUndefined();
+      fireEvent.change(color);
+      expect(root.style.getPropertyValue("--accent-custom")).toBe("#666666");
+      expect(root.dataset.accentMono).toBe("true");
+      fireEvent.input(color, { target: { value: "#226b54" } });
+      await waitFor(() => expect(root.style.getPropertyValue("--accent-custom")).toBe("#226b54"));
+      expect(root.dataset.accentMono).toBeUndefined();
+
+      fireEvent.click(within(dlg).getByRole("button", { name: "松玉" }));
+      const base = dlg.querySelector<HTMLInputElement>(".cts-editor input[type=color]")!;
+      const hex = dlg.querySelector<HTMLInputElement>(".cts-hex-input")!;
+      const rev = root.dataset.customThemeRev;
+      fireEvent.input(base, { target: { value: "#87aa46" } });
+      fireEvent.input(base, { target: { value: "#4563ca" } });
+      expect(hex.value).toBe("#4563ca");
+      expect(root.dataset.customThemeRev).toBe(rev);
+      fireEvent.blur(base);
+      expect(root.dataset.customThemeRev).not.toBe(rev);
+      expect(hex.value).toBe("#4563ca");
+
+      const slider = within(dlg).getByLabelText("对比度与层次");
+      const prev = root.dataset.customThemeRev;
+      fireEvent.pointerDown(slider, { pointerId: 1, button: 0 });
+      fireEvent.input(slider, { target: { value: "88" } });
+      expect(slider.getAttribute("aria-valuetext")).toBe("88%");
+      expect(root.dataset.customThemeRev).toBe(prev);
+      fireEvent.pointerUp(slider, { pointerId: 1 });
+      expect(root.dataset.customThemeRev).not.toBe(prev);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("leaves short hex values editable and only creates overrides for actual color edits", async () => {
+    const app = mountWorkbench();
+    try {
+      const dlg = await openAppearanceSettings();
+      fireEvent.click(within(dlg).getByRole("button", { name: "松玉" }));
+      fireEvent.click(within(dlg).getByText(/高级槽位微调/));
+      const hex = within(dlg).getByLabelText("主画布 十六进制色值") as HTMLInputElement;
+      const tuned = () => dlg.querySelectorAll(".cts-slot.is-tuned").length;
+      fireEvent.blur(hex);
+      expect(tuned()).toBe(0);
+      for (const value of ["#", "#1", "#16", "#167", "#167b", "#167ba"]) {
+        fireEvent.change(hex, { target: { value } });
+        expect(hex.value).toBe(value);
+        expect(tuned()).toBe(0);
+      }
+      fireEvent.change(hex, { target: { value: "#167ba3" } });
+      expect(tuned()).toBe(1);
+      expect(document.getElementById("ramulus-custom-theme")?.textContent).toContain("--surface:#167ba3");
+      fireEvent.change(hex, { target: { value: "#abc" } });
+      fireEvent.keyDown(hex, { key: "Enter" });
+      expect(hex.value).toBe("#aabbcc");
+      fireEvent.change(hex, { target: { value: "#aa12" } });
+      fireEvent.blur(hex);
+      expect(hex.value).toBe("#aabbcc");
+    } finally {
+      app.dispose();
+    }
+  });
+
   it("changes the native material only across the opaque boundary, including stage-only and reduced transparency", async () => {
     const setTranslucency = vi.fn(async (enabled: boolean) => enabled);
     const app = mountWorkbench(null, { ...webPlatform(), window: { translucency: true, setTranslucency } });
@@ -1049,7 +1183,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       reduce(false);
       expect(dlg.querySelector(".disp-prev-desk")).toBeTruthy();
       expect(root.style.getPropertyValue("--tl")).toBe("1");
-      expect(setTranslucency.mock.calls.map(([enabled]) => enabled)).toEqual([true, false, true, false, true]);
+      expect(setTranslucency.mock.calls.map(([enabled]) => enabled)).toEqual([false, true, false, true]);
     } finally {
       delete root.dataset.nativeReducedTransparency;
       app.dispose();
@@ -1063,15 +1197,55 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const root = document.documentElement;
       const choices = within(within(dlg).getByRole("group", { name: "氛围底布" }));
       const solid = choices.getByRole("button", { name: "纯色" });
+      expect(choices.queryByRole("button", { name: "Mica" })).toBeNull();
       expect(solid.getAttribute("aria-pressed")).toBe("true");
       expect(root.dataset.backdrop).toBe("none");
       expect(root.dataset.backdropActive).toBeUndefined();
       fireEvent.click(choices.getByRole("button", { name: "色板柔雾" }));
+      expect(root.dataset.backdropActive).toBeUndefined();
+      expect(within(dlg).getByText("调高透明度即可看到背景。")).toBeTruthy();
+      fireEvent.click(within(dlg).getByRole("button", { name: "轻透 · 50% / 10%" }));
+      expect(root.style.getPropertyValue("--glass-surface")).toBe("0.5");
+      expect(root.style.getPropertyValue("--stage-tl")).toBe("0.1");
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "55" } });
       await waitFor(() => expect(root.dataset.backdropActive).toBe("true"));
       expect(root.dataset.backdrop).toBe("palette");
       fireEvent.click(solid);
       await waitFor(() => expect(root.dataset.backdropActive).toBeUndefined());
       expect(root.dataset.backdrop).toBe("none");
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("only exposes Mica after native confirmation and ignores a superseded request", async () => {
+    let confirm!: (enabled: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => {
+      confirm = resolve;
+    });
+    const setMica = vi.fn(async (enabled: boolean) => enabled);
+    const app = mountWorkbench(null, { ...webPlatform(), kind: "desktop", window: { setMica } });
+    const root = document.documentElement;
+    try {
+      const dlg = await openAppearanceSettings();
+      const choices = within(dlg).getByRole("group", { name: "氛围底布" });
+      const mica = within(choices).getByRole("button", { name: "Mica" });
+      const solid = within(choices).getByRole("button", { name: "纯色" });
+      expect(solid.getAttribute("aria-pressed")).toBe("true");
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "60" } });
+      setMica.mockReturnValueOnce(pending);
+      fireEvent.click(mica);
+      expect(root.hasAttribute("data-mica")).toBe(false);
+      fireEvent.click(solid);
+      await act(async () => confirm(true));
+      expect(root.hasAttribute("data-mica")).toBe(false);
+      fireEvent.click(mica);
+      await waitFor(() => expect(root.hasAttribute("data-mica")).toBe(true));
+      expect(root.hasAttribute("data-native-translucency")).toBe(false);
+      expect(dlg.querySelector(".disp-prev-desk")?.getAttribute("data-backdrop-preview")).toBe("mica");
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "0" } });
+      await waitFor(() => expect(root.hasAttribute("data-mica")).toBe(false));
+      expect(setMica).toHaveBeenLastCalledWith(false, expect.any(String));
     } finally {
       app.dispose();
     }
@@ -1083,6 +1257,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const dlg = await openAppearanceSettings();
       const root = document.documentElement;
       const choices = within(dlg).getByRole("group", { name: "氛围底布" });
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "60" } });
       const desktop = within(choices).getByRole("button", { name: "系统桌面" });
       expect(desktop.getAttribute("aria-pressed")).toBe("true");
       expect(within(choices).getAllByRole("button")).toHaveLength(6);
@@ -1110,6 +1285,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const dlg = await openAppearanceSettings();
       const root = document.documentElement;
       const choices = within(dlg).getByRole("group", { name: "氛围底布" });
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "60" } });
       const photo = within(choices).getByRole("button", { name: "自定义" });
       const input = dlg.querySelector<HTMLInputElement>('.set-row-backdrop input[type="file"]')!;
       const pick = vi.spyOn(input, "click").mockImplementation(() => {});
@@ -1183,6 +1359,38 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     });
   });
 
+  it("keeps translucency drags local until a pause or release and applies keyboard edits immediately", async () => {
+    const app = mountWorkbench();
+    try {
+      const dialog = await openAppearanceSettings();
+      const frame = within(dialog).getByRole("slider", { name: "透明度" });
+      const stage = within(dialog).getByRole("slider", { name: "主区透明度" });
+      const style = document.documentElement.style;
+      const tints = () => [style.getPropertyValue("--glass-surface"), style.getPropertyValue("--stage-tl")];
+      const pointer = { pointerId: 3, button: 0 };
+      fireEvent.pointerDown(frame, pointer);
+      for (const value of ["25", "40", "75"]) fireEvent.input(frame, { target: { value } });
+      expect(frame.getAttribute("aria-valuetext")).toBe("75%");
+      expect(frame.closest(".sl")?.querySelector("output")?.textContent).toBe("75%");
+      expect(tints()).toEqual(["0", "0"]);
+      fireEvent.pointerUp(frame, pointer);
+      expect(tints()).toEqual(["0.75", "0.4"]);
+
+      fireEvent.pointerDown(stage, pointer);
+      fireEvent.input(stage, { target: { value: "60" } });
+      expect(tints()).toEqual(["0.75", "0.4"]);
+      await waitFor(() => expect(tints()).toEqual(["0.75", "0.6"]));
+      fireEvent.input(stage, { target: { value: "0" } });
+      expect(tints()).toEqual(["0.75", "0.6"]);
+      fireEvent.pointerCancel(stage, pointer);
+      expect(tints()).toEqual(["0.75", "0"]);
+      fireEvent.change(stage, { target: { value: "5" } });
+      expect(tints()).toEqual(["0.75", "0.05"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
   it("keeps theme boot storage untouched during slider changes and distinguishes zoom from translucency", async () => {
     const key = "ramulus.test.glass-cache";
     const app = mountWorkbench(key);
@@ -1207,7 +1415,29 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
     }
   });
 
-  it("defaults both appearances to 75% and resets each separately without overwriting an explicit zero", async () => {
+  it("restores the active macOS pair without changing the other appearance or Auto", async () => {
+    const app = mountWorkbench(null, { ...webPlatform(), kind: "desktop", window: { translucency: true } });
+    try {
+      const dlg = await openAppearanceSettings();
+      const get = (name: string) => within(dlg).getByRole("slider", { name }) as HTMLInputElement;
+      const values = () => [get("透明度").value, get("主区透明度").value];
+      expect(values()).toEqual(["50", "10"]);
+      fireEvent.change(get("主区透明度"), { target: { value: "65" } });
+      fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
+      await waitFor(() => expect(values()).toEqual(["50", "10"]));
+      fireEvent.change(get("透明度"), { target: { value: "90" } });
+      fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认 · 透明度" }));
+      expect(values()).toEqual(["50", "10"]);
+      fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
+      await waitFor(() => expect(values()).toEqual(["50", "65"]));
+      fireEvent.click(within(dlg).getByRole("button", { name: "恢复默认 · 透明度" }));
+      expect(values()).toEqual(["50", "10"]);
+    } finally {
+      app.dispose();
+    }
+  });
+
+  it("defaults both appearances to opaque and resets each separately", async () => {
     const app = mountWorkbench();
     try {
       const dlg = await openAppearanceSettings();
@@ -1216,22 +1446,22 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const expectGlass = (value: number) => {
         expect(slider.value).toBe(String(value));
         expect(document.documentElement.style.getPropertyValue("--glass-surface")).toBe(String(value / 100));
-        expect(resetBtn.disabled).toBe(value === 75);
+        expect(resetBtn.disabled).toBe(value === 0);
       };
 
-      expectGlass(75);
-      fireEvent.change(slider, { target: { value: "0" } });
-      await waitFor(() => expectGlass(0));
-      fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
+      expectGlass(0);
+      fireEvent.change(slider, { target: { value: "75" } });
       await waitFor(() => expectGlass(75));
+      fireEvent.click(within(dlg).getByRole("button", { name: "深色" }));
+      await waitFor(() => expectGlass(0));
       fireEvent.change(slider, { target: { value: "20" } });
       await waitFor(() => expectGlass(20));
       fireEvent.click(resetBtn);
-      await waitFor(() => expectGlass(75));
-      fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
       await waitFor(() => expectGlass(0));
-      fireEvent.click(resetBtn);
+      fireEvent.click(within(dlg).getByRole("button", { name: "浅色" }));
       await waitFor(() => expectGlass(75));
+      fireEvent.click(resetBtn);
+      await waitFor(() => expectGlass(0));
     } finally {
       app.dispose();
     }
@@ -1321,7 +1551,7 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(main.querySelector(".set-related")).toBeNull();
       expect(within(dlg).getByText("代码与差异视图")).toBeTruthy();
       expect(within(dlg).queryByRole("button", { name: "默认模型" })).toBeNull();
-      expect(within(dlg).queryByRole("button", { name: "Companion" })).toBeNull();
+      expect(within(dlg).queryByRole("button", { name: "伙伴" })).toBeNull();
 
       // Code editor controls persist cleanly
       const tabBtn = within(dlg).getByRole("button", { name: "Tab" });
@@ -1356,6 +1586,80 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       expect(within(dlg).getByRole("button", { name: "跟随系统" }).getAttribute("aria-pressed")).toBe("true");
     } finally {
       app.dispose();
+    }
+  });
+
+  it("keeps Plugins visible on fresh and upgraded rails and respects explicit hiding", () => {
+    const previous = ["workbench", "computer", "history", "plans", "spec", "library"];
+    const rail = defaultPrefs().rail;
+    expect(visibleRailDests(rail)).toEqual([
+      "workbench",
+      "computer",
+      "history",
+      "plans",
+      "spec",
+      "library",
+      "magpie",
+      "plugins",
+    ]);
+    expect(visibleRailDests(applyRailPreset("focused", rail))).toContain("plugins");
+    expect(visibleRailDests(sanitizeRailPrefs({ order: previous }))).toEqual(visibleRailDests(rail));
+    const customized = sanitizeRailPrefs({ order: ["workbench", "library", "plugins"], hidden: ["plugins"] });
+    expect(visibleRailDests(customized)).not.toContain("plugins");
+    expect(visibleRailDests(customized, "plugins").slice(0, 3)).toEqual(["workbench", "library", "plugins"]);
+  });
+
+  it("restores Plugins as the active destination after a restart", () => {
+    const key = "settings.plugins.destination";
+    const initial = createUiStore(key);
+    initial.getState().set(() => ({ dest: "plugins" }));
+    initial.dispose();
+    const restored = createUiStore(key);
+    try {
+      expect(restored.getState().dest).toBe("plugins");
+      expect(restored.getState().mobileTab).toBe("more");
+      expect(restored.getState().mobileView).toBe("detail");
+    } finally {
+      restored.dispose();
+    }
+  });
+
+  it("restores More on phones after leaving Plugins and detail after opening it again", () => {
+    const key = "settings.plugins.more";
+    const setWidth = (value: number) =>
+      Object.defineProperty(window, "innerWidth", { configurable: true, writable: true, value });
+    const width = window.innerWidth;
+    const detail = { dest: "plugins", mobileTab: "more", mobileReturnTab: "more", mobileView: "detail" } as const;
+    setWidth(390);
+    let store = createUiStore(key);
+    try {
+      store.getState().set(() => detail);
+      store.flush?.();
+      store
+        .getState()
+        .set((state) => ({ mobileView: "hub", mobileReturnTab: null, prefs: { ...state.prefs, zoom: 1.25 } }));
+      store.dispose();
+
+      setWidth(820);
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileTab: "more", mobileView: "hub" });
+      store.dispose();
+
+      setWidth(1440);
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileView: "detail" });
+      store.dispose();
+
+      setWidth(390);
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileTab: "more", mobileView: "hub" });
+      store.getState().set(() => detail);
+      store.dispose();
+      store = createUiStore(key);
+      expect(store.getState()).toMatchObject({ dest: "plugins", mobileTab: "more", mobileView: "detail" });
+    } finally {
+      store.dispose();
+      setWidth(width);
     }
   });
 
@@ -1519,6 +1823,8 @@ describe("Settings, Customization & Shortcuts UI Integration", () => {
       const dlg = await screen.findByRole("dialog", { name: "设置" });
       await within(dlg).findByRole("heading", { name: "外观" });
       expect(dlg.querySelector(".disp-prev-desk")).toBeTruthy();
+      expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0");
+      fireEvent.change(within(dlg).getByRole("slider", { name: "透明度" }), { target: { value: "75" } });
       expect(within(dlg).getByText("自动跟随")).toBeTruthy();
       expect(document.documentElement.style.getPropertyValue("--stage-tl")).toBe("0.4");
 

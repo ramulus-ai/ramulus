@@ -13,11 +13,30 @@ const supplement = (file) => text(join(import.meta.dirname, "licenses", file));
 
 // Upstream archive tags and license files must move together.
 const runtimePins = json(join(import.meta.dirname, "runtime-pins.json"));
-export const toolVersions = { uv: runtimePins.uv.version, rg: runtimePins.rg.version };
+export const toolVersions = { uv: runtimePins.uv.version, rg: runtimePins.rg.version, jq: runtimePins.jq.version };
+
+// Keep the original --version line in the package manifest. jq prints jq-X.Y.Z.
+export function matchesToolVersion(id, line) {
+  if (!Object.hasOwn(toolVersions, id) || typeof line !== "string") return false;
+  if (id === "jq") return line === `jq-${toolVersions.jq}`;
+  const [name, version] = line.split(/\s+/);
+  return name === (id === "rg" ? "ripgrep" : id) && version === toolVersions[id];
+}
 
 // Some published archives omit the monorepo license. Keep grants scoped to
 // reviewed versions. MIT's permission and warranty text accompanies every build.
 const mitCredits = new Map([
+  // https://github.com/earendil-works/pi/blob/v1.12.0/LICENSE
+  ["@earendil-works/pi-agent-core@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-ai@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-codemode@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-coding-agent@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-mcp@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-schema@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-telemetry@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  ["@earendil-works/pi-tui@1.12.0", "Copyright (c) 2026 Earendil Inc."],
+  // https://github.com/TooTallNate/proxy-agents/blob/1428e2994ed1b8344290732a1a22b088dae7169b/packages/negotiate/LICENSE
+  ["proxy-agent-negotiate@1.1.0", "Copyright (c) 2026 Nathan Rajlich <nathan@tootallnate.net>"],
   ["werift@0.29.2", "Copyright (c) 2020 shinyoshiaki"],
   ["convert_case@0.4.0", "Copyright (c) David Purdum (rutrum)"],
   ["jsonschema-regex@0.46.10", "Copyright (c) 2020-2026 Dmitry Dygalo"],
@@ -35,8 +54,9 @@ const mitCredits = new Map([
   ["uuid-simd@0.8.0", "Copyright (c) 2021 Nugine"],
   ["vsimd@0.8.0", "Copyright (c) 2021 Nugine"],
   ["valuable@0.1.1", "Copyright (c) 2021 Valuable Contributors"],
-  ["rquickjs-core@0.14.0", "Copyright (c) 2020 Mees Delzenne\nCopyright (c) 2025 Rquickjs Contributors"],
-  ["rquickjs-sys@0.14.0", "Copyright (c) 2020 Mees Delzenne\nCopyright (c) 2025 Rquickjs Contributors"],
+  ["rquickjs-core@0.15.0", "Copyright (c) 2020 Mees Delzenne\nCopyright (c) 2025 Rquickjs Contributors"],
+  ["rquickjs-sys@0.15.0", "Copyright (c) 2020 Mees Delzenne\nCopyright (c) 2025 Rquickjs Contributors"],
+  ["bun-types@1.4.2", "Definitions by: Bun Contributors <https://github.com/oven-sh/bun/graphs/contributors>"],
 ]);
 
 function missingText(pkg, dir) {
@@ -45,7 +65,7 @@ function missingText(pkg, dir) {
   if (isExpressionAllowed(license, new Set(["Apache-2.0"]))) return "Apache-2.0 (see LICENSE)";
   if (key === "clipboard-win@5.5.0") return supplement("clipboard-win-5.5.0.txt");
   if (license === "MIT") {
-    if (["isarray@1.0.0", "https-proxy-agent@5.0.1", "agent-base@6.0.2"].includes(key)) {
+    if (["isarray@1.0.0", "https-proxy-agent@5.0.1", "agent-base@6.0.2", "data-uri-to-buffer@4.0.1"].includes(key)) {
       const readme = text(join(dir, "README.md"));
       const start = readme.indexOf("Copyright (c)");
       if (start >= 0 && readme.slice(start).includes("Permission is hereby granted")) return readme.slice(start);
@@ -141,8 +161,7 @@ function desktopFiles(output, notices) {
   for (const [id, entry] of Object.entries(manifest.runtimes)) {
     const version = toolVersions[id];
     const name = id === "rg" ? "ripgrep" : id;
-    if (!version || entry.version?.split(/\s+/)[1] !== version)
-      throw new Error(`Unreviewed runtime ${id} ${entry.version}`);
+    if (!matchesToolVersion(id, entry.version)) throw new Error(`Unreviewed runtime ${id} ${entry.version}`);
     notices.set(`${name} ${version}`, supplement(`${name}-${version}.txt`));
     if (id === "rg") {
       notices.set(
@@ -157,6 +176,11 @@ function desktopFiles(output, notices) {
   }
   notices.set(`Electron ${version}`, text(join(electron, "LICENSE")));
   const files = { "LICENSES.chromium.html": readFileSync(join(electron, "LICENSES.chromium.html")) };
+  return { ...files, ...computerFiles(output, notices, false) };
+}
+
+function computerFiles(output, notices, bundledSource) {
+  const files = {};
   if (["ramulus-computer", "ramulus-computer.exe"].some((name) => existsSync(join(output, "bin", name)))) {
     const cargo = JSON.parse(
       execFileSync(
@@ -165,7 +189,7 @@ function desktopFiles(output, notices) {
         { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 },
       ),
     );
-    if (manifest.platform === "linux") {
+    if (json(join(output, "runtimes/manifest.json")).platform === "linux") {
       const plasma = cargo.packages.find((pkg) => pkg.name === "wayland-protocols-plasma");
       if (plasma?.version !== "0.3.12") throw new Error("Review Plasma source archive and protocol notices");
       const dir = join(dirname(plasma.manifest_path), "plasma-wayland-protocols");
@@ -174,7 +198,10 @@ function desktopFiles(output, notices) {
       files["linux-driver-rebuild.txt"] = readFileSync(join(import.meta.dirname, "licenses/linux-driver-rebuild.txt"));
       notices.set(
         "Plasma window management protocol · LGPL-2.1-or-later",
-        "Copyright (c) 2013–2014 Pier Luigi Fiorini. See LGPL-2.1.txt and plasma-window-management.xml. Obtain Ramulus-computer-source.tar.gz from the same GitHub release as this installer.",
+        "Copyright (c) 2013–2014 Pier Luigi Fiorini. See LGPL-2.1.txt and plasma-window-management.xml. " +
+          (bundledSource
+            ? "See the included Ramulus-computer-source.tar.gz for the matching driver source."
+            : "Obtain Ramulus-computer-source.tar.gz from the same GitHub release as this installer."),
       );
     }
     for (const pkg of cargo.packages) {
@@ -223,7 +250,12 @@ function contents(target, output) {
 function bundledNotices(target, output, packages) {
   const notices = new Map();
   collectNpm(packages, notices);
-  const extra = target === "desktop" ? desktopFiles(output, notices) : {};
+  const extra =
+    target === "desktop"
+      ? desktopFiles(output, notices)
+      : target === "npm" && packages.includes("host")
+        ? computerFiles(output, notices, true)
+        : {};
   // Preserve the original notices together and share byte-identical license texts.
   const groups = new Map();
   for (const id of [...notices.keys()].sort()) {

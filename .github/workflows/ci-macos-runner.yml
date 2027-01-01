@@ -1,8 +1,11 @@
-name: Choose a hosted macOS runner
+name: Choose a macOS runner
 
 on:
   workflow_call:
     inputs:
+      maintainer_mac:
+        type: boolean
+        default: false
       nightly_job:
         type: string
         default: ""
@@ -32,7 +35,10 @@ jobs:
           node-version-file: .node-version
           package-manager-cache: false
       - id: choose
+        if: ${{ !inputs.maintainer_mac || github.run_attempt != 1 }}
         env:
           GH_TOKEN: ${{ github.token }}
           NIGHTLY_JOB: ${{ inputs.nightly_job }}
         run: node scripts/ci/macos-runner.mjs
+      - if: inputs.maintainer_mac && github.run_attempt == 1
+        run: echo 'Using the maintainer Mac approved for this dispatch.' >> "$GITHUB_STEP_SUMMARY"

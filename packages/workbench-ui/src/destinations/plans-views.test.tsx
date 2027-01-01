@@ -5,7 +5,7 @@ import {
   type HostSourceSummary,
   type HostStore,
 } from "@ramulus/client";
-import type { HostCapacitySnapshot, Schedule, WorkRun } from "@ramulus/core";
+import { type HostCapacitySnapshot, SCHEDULE_ACCOUNT_REVIEW, type Schedule, type WorkRun } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -145,6 +145,40 @@ async function mountPlans(
 }
 
 describe("Plans Workbench queue & RunDetail unknown-run controls", () => {
+  it.each([
+    ["completed", null, "已交给伙伴"],
+    ["skipped", "silence", "已静默，不再补发"],
+    ["skipped", "defer_digest", "已排入免打扰后的摘要"],
+    ["failed", null, "失败"],
+  ] as const)("distinguishes Companion dispatch %s (%s) from delivery", async (status, quietAction, expected) => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    disposers.push(() => fixture.dispose());
+    const sample = (await fixture.snapshot()).runs!.find((entry) => entry.scheduleId)!;
+    const { commandSpy } = await mountPlans({
+      locale: "zh-CN",
+      tabKey: "run:dispatch",
+      extraRuns: [
+        {
+          ...sample,
+          id: "dispatch",
+          status,
+          agentId: null,
+          turnId: null,
+          workspaceId: null,
+          companionId: "one",
+          triggerId: "brief",
+          ...(quietAction ? { companionQuietAction: quietAction } : {}),
+          reason: status === "failed" ? null : "trun · internal receipt",
+        },
+      ],
+    });
+    expect(screen.getByRole("img", { name: expected }).parentElement?.textContent).toContain(expected);
+    expect(screen.queryByText(/internal receipt/, { selector: ".lead" })).toBeNull();
+    expect(screen.queryByText(/已发到对话/)).toBeNull();
+    expect(!!screen.queryByText("伙伴会决定是否在对话中发出提醒。")).toBe(status === "completed");
+    expect(commandSpy).not.toHaveBeenCalled();
+  });
+
   it("shows actual Host activity even above the scheduling estimate", async () => {
     await mountPlans({ slots: { hostUsed: 11, hostLimit: 10, queueUsed: 2, queueLimit: 32 } });
     const filter = screen.getByRole("button", { name: "Host activity" });
@@ -199,6 +233,32 @@ describe("Plans Workbench queue & RunDetail unknown-run controls", () => {
     );
     await waitFor(() => expect(screen.queryByText("Workbench queue")).toBeNull());
     expect(commandSpy).not.toHaveBeenCalledWith("workRun.release", expect.anything(), expect.anything());
+  });
+
+  it("shows how to review a scheduled account hold without sending the task", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    disposers.push(() => fixture.dispose());
+    const run = (await fixture.snapshot()).runs!.find((entry) => entry.agentId && entry.scheduleId)!;
+    const { commandSpy } = await mountPlans({
+      tabKey: "run:held-account",
+      locale: "zh-CN",
+      extraRuns: [
+        {
+          ...run,
+          id: "held-account",
+          status: "held",
+          reason: SCHEDULE_ACCOUNT_REVIEW,
+          turnId: null,
+          dispatchAt: null,
+          startedAt: null,
+          endedAt: null,
+        },
+      ],
+    });
+    expect(await screen.findByText(/任务尚未发送。请在对话中核对账号和交接授权/)).toBeTruthy();
+    expect(screen.getByRole("button", { name: "打开 Agent" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "继续排队任务" })).toBeTruthy();
+    expect(commandSpy).not.toHaveBeenCalled();
   });
 
   it("falls back to workRun.release for detached unknown runs without an Agent", async () => {

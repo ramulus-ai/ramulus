@@ -9,9 +9,17 @@ order: 1
 
 [English](../en/index.md)
 
-**Ramulus** 在你自己的电脑上运行 Agent 和终端。桌面端、iOS、Android 和 Web 端共享项目和对话，都能执行命令、操作文件、审阅 Git 差异和处理审批。
+## 能用手机指挥编程 Agent 吗？
 
-可以[用 npm 启动本地 PWA](getting-started/quickstart.md#npm)，也可以先打开 [ramulus.app](https://ramulus.app) 连接电脑，或下载桌面版。项目和 Agent 都在你连接的电脑上运行。
+可以。将手机与运行 Ramulus Host 的电脑配对，就能让 [Codex 和 Claude Code](agents/overview.md) 在各自的 Git 工作树里[并行处理任务](guides/orchestration.md)，再用手机审阅代码差异、批准命令。
+
+## 代码在哪里运行？
+
+Agent 的命令行工具和终端在 Host 电脑上运行。请保持这台电脑开机、联网且不休眠。Agent 可能会把提示词、代码和工具输出发给[你配置的模型提供商](reference/security-and-privacy.md)。
+
+## 如何开始使用？
+
+可以[用 npm 启动本地 PWA](getting-started/quickstart.md#npm)，也可以先打开 [ramulus.app](https://ramulus.app) 连接电脑，或下载桌面版。
 
 ## 工作台功能
 
@@ -35,10 +43,11 @@ order: 1
 | 在多级 Git Worktree 中并行驱动多个 Agent | [Workbench 与 Git Worktree](guides/workbench-and-worktrees.md) |
 | 了解递归式多 Agent 编排、DAG 可视性与上下文分叉 | [多 Agent 编排](guides/orchestration.md) |
 | 用手机/平板连多台电脑与服务器（现已支持自部署 + 云端演进） | [多 Host 与自建 Relay](guides/multi-host-and-relay.md) |
+| 录制演示、编辑字幕和音频、核验 MP4 或 GIF | [视频工作室](guides/video-studio.md) |
 | 探索主题配色、多端排版与个性化设计 | [外观与个性化定制](guides/appearance-and-personalization.md) |
 | 查阅 33 组 CLI 命令、退出码与 Pinned Agent Mode | [CLI 参考手册](reference/cli.md) |
 | 审查权限红线、隔离机制与零知识加密保障 | [安全、权限与隐私架构](reference/security-and-privacy.md) |
 
 ## 开源与自部署
 
-Ramulus 整套系统都在 [GitHub](https://github.com/ramulus-ai/ramulus) 开源。Host、客户端和中继采用 Apache 2.0，原生电脑操作驱动基于 [Cua](https://github.com/trycua/cua) 独立开发，沿用 MIT 许可证。可以通过局域网、Tailscale 或自建端到端加密中继连接多台电脑。
+Ramulus 整套系统都在 [GitHub](https://github.com/ramulus-ai/ramulus) 开源。Host、客户端和中继采用 [Apache 2.0](https://github.com/ramulus-ai/ramulus/blob/main/LICENSE)，原生电脑操作驱动基于 [Cua](https://github.com/trycua/cua) 独立开发，沿用 [MIT](https://github.com/ramulus-ai/ramulus/blob/main/native/computer/LICENSE.md) 许可证。可以通过局域网、Tailscale 或自建端到端加密中继连接多台电脑。

@@ -1,7 +1,7 @@
 // MCP OAuth 2.1 + PKCE manager, multi-account Vault token storage, and authenticated local HTTP/SSE proxy.
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
-import type { LibraryEntry, McpOAuthAccountSummary } from "@ramulus/core";
+import type { LibraryEntry, McpLoginStatus, McpOAuthAccountSummary } from "@ramulus/core";
 import {
   isLocale,
   type Locale,
@@ -24,6 +24,8 @@ interface OAuthMetadata {
 }
 
 interface PendingAuthFlow {
+  flowId: string;
+  cancel: () => void;
   state: string;
   entryId: string;
   entryName: string;
@@ -38,7 +40,23 @@ interface PendingAuthFlow {
   server: Server;
 }
 
+/** Bind exactly one OAuth result to the pending request. Ambiguous callbacks
+ * must leave the real sign-in available for a subsequent valid redirect. */
+function parseCallback(params: URLSearchParams, expectedState: string) {
+  const states = params.getAll("state");
+  if (states.length !== 1 || states[0] !== expectedState) return null;
+  const codes = params.getAll("code");
+  const errors = params.getAll("error");
+  if (codes.length + errors.length !== 1) return null;
+  const code = codes[0];
+  if (code && !/[\s\p{Cc}]/u.test(code)) return { kind: "code", code } as const;
+  if (!errors[0]?.trim()) return null;
+  return { kind: "error", denied: errors[0] === "access_denied" } as const;
+}
+
 interface StoredOAuthRecord {
+  serverUrl?: string;
+  rotation?: string;
   id: string;
   label: string;
   email?: string | null;
@@ -65,6 +83,28 @@ export interface McpOAuthUpdateEvent {
 const MCP_OAUTH_VAULT_NAMESPACE = "mcp-oauth";
 const FLOW_TTL_MS = 10 * 60_000;
 const OIDC_PREFERRED_SCOPES = ["openid", "profile", "email", "offline_access"] as const;
+
+// Only surface known transport codes. Error messages and discovery URLs can contain credentials.
+function discoveryFailure(error: unknown): string {
+  if (error instanceof SyntaxError) return "invalid JSON";
+  if (error instanceof Error && error.name === "TimeoutError") return "ETIMEDOUT";
+  const cause = error instanceof Error && error.cause ? error.cause : error;
+  const code = cause && typeof cause === "object" && "code" in cause ? cause.code : null;
+  switch (code) {
+    case "ECONNRESET":
+    case "ECONNREFUSED":
+    case "ENOTFOUND":
+    case "EAI_AGAIN":
+    case "ETIMEDOUT":
+    case "UND_ERR_CONNECT_TIMEOUT":
+    case "CERT_HAS_EXPIRED":
+    case "UNABLE_TO_VERIFY_LEAF_SIGNATURE":
+    case "SELF_SIGNED_CERT_IN_CHAIN":
+      return code;
+    default:
+      return "network error";
+  }
+}
 
 function base64Url(buf: Buffer): string {
   return buf.toString("base64").replaceAll("+", "-").replaceAll("/", "_").replaceAll("=", "");
@@ -442,8 +482,11 @@ export class McpOAuthService {
   readonly #vault: SecretVault;
   readonly #now: () => number;
   readonly #getEnv: () => NodeJS.ProcessEnv;
+  readonly #fetch: typeof fetch;
   readonly #getHostLocale: () => LocalePreference | null | undefined;
   readonly #flows = new Map<string, PendingAuthFlow>();
+  readonly #completed = new Map<string, McpLoginStatus & { entryId: string }>();
+  readonly #refreshes = new Map<string, Promise<string | null>>();
   readonly #listeners = new Set<(event: McpOAuthUpdateEvent) => void>();
 
   constructor(
@@ -452,8 +495,10 @@ export class McpOAuthService {
     now: () => number = () => Date.now(),
     env?: NodeJS.ProcessEnv | (() => NodeJS.ProcessEnv),
     getHostLocale?: () => LocalePreference | null | undefined,
+    fetchImpl: typeof fetch = fetch,
   ) {
     this.#repo = repo;
+    this.#fetch = fetchImpl;
     this.#vault = vault;
     this.#now = now;
     this.#getEnv = typeof env === "function" ? env : () => env ?? process.env;
@@ -512,19 +557,28 @@ export class McpOAuthService {
   listAccounts(entryId: string): McpOAuthAccountSummary[] {
     const { activeId, accounts } = this.loadAccounts(entryId);
     const now = this.#now();
-    return accounts.map((a) => ({
-      id: a.id,
-      label: a.label,
-      ...(a.email ? { email: a.email } : {}),
-      expiresAt: a.expiresAt,
-      active: a.id === activeId,
-      expired: Boolean(a.expired || (a.expiresAt !== null && a.expiresAt <= now && !a.refreshToken)),
-    }));
+    if (!accounts.length) return [];
+    const current = this.#repo.libraryEntry(entryId);
+    return accounts.map((a) => {
+      const endpointMatches = this.#matchesServer(entryId, a, current);
+      return {
+        id: a.id,
+        label: a.label,
+        ...(a.email ? { email: a.email } : {}),
+        expiresAt: a.expiresAt,
+        active: a.id === activeId && endpointMatches,
+        endpointMatches,
+        expired: Boolean(a.expired || (a.expiresAt !== null && a.expiresAt <= now && !a.refreshToken)),
+      };
+    });
   }
 
   useAccount(entryId: string, accountId: string): McpOAuthAccountSummary[] {
     const { accounts } = this.loadAccounts(entryId);
-    if (!accounts.some((a) => a.id === accountId)) throw new Error("OAuth account not found");
+    const selected = accounts.find((a) => a.id === accountId);
+    if (!selected) throw new Error("OAuth account not found");
+    if (!this.#matchesServer(entryId, selected, this.#repo.libraryEntry(entryId)))
+      throw new Error("Sign in again for the current server");
     this.saveAccounts(entryId, accountId, accounts);
     return this.listAccounts(entryId);
   }
@@ -544,55 +598,192 @@ export class McpOAuthService {
   }
 
   clearAccounts(entryId: string): void {
-    this.saveAccounts(entryId, null, []);
-    const entry = this.#repo.libraryEntry(entryId);
-    if (entry && entry.resource.kind === "mcp") {
-      this.#emitAuthUpdate({ entryId, name: entry.resource.name, status: "disconnected" });
-    }
+    this.#repo.write(() => {
+      this.saveAccounts(entryId, null, []);
+      const entry = this.#repo.libraryEntry(entryId);
+      this.#repo.afterCommit(() => {
+        for (const flow of this.#flows.values()) if (flow.entryId === entryId) flow.cancel();
+        if (entry?.resource.kind === "mcp") {
+          this.#emitAuthUpdate({ entryId, name: entry.resource.name, status: "disconnected" });
+        }
+      });
+    });
   }
 
-  /** Returns active OAuth access token for an MCP server, refreshing if near expiry. */
-  async getAccessToken(entryId: string, forceRefresh = false): Promise<string | null> {
+  // Never send an existing login to a replacement upstream. Legacy accounts use the
+  // earliest retained resource when no endpoint was recorded with the credential.
+  #matchesServer(entryId: string, acct: StoredOAuthRecord, current: LibraryEntry | null | undefined) {
+    if (!current || current.resource.kind !== "mcp" || current.resource.server.transport === "stdio") return false;
+    const original = acct.serverUrl ? null : this.#repo.libraryEntryRevision(entryId, 1);
+    const url =
+      acct.serverUrl ??
+      (original?.kind === "mcp" && original.server.transport !== "stdio" ? original.server.url : null);
+    return !!url && url === current.resource.server.url;
+  }
+
+  #usable(entryId: string, acct: StoredOAuthRecord) {
+    const current = this.#repo.libraryEntry(entryId);
+    return !!current && !current.disabled && !current.offHere && this.#matchesServer(entryId, acct, current);
+  }
+
+  /** No credentials or account details leave this process. A changed lease retires pooled connections. */
+  connectionVersion(entryId: string) {
     const { activeId, accounts } = this.loadAccounts(entryId);
-    const acct = accounts.find((a) => a.id === activeId) ?? accounts[0];
-    if (!acct) return null;
+    const account = accounts.find((a) => a.id === activeId);
+    if (!account || account.expired || !this.#usable(entryId, account)) return "unavailable";
+    return JSON.stringify([
+      account.id,
+      account.rotation,
+      account.expiresAt !== null && account.expiresAt <= this.#now(),
+    ]);
+  }
+
+  /** Bind a buffered HTTP request to one login. Retry only an explicit 401, never a lost response. */
+  authorizedHttpFetch(entryId: string, endpoint: string, token: string, send = this.#fetch): typeof fetch {
+    const initial = this.loadAccounts(entryId);
+    const account = initial.accounts.find((a) => a.id === initial.activeId && a.accessToken === token);
+    const selected = () => {
+      const { accounts, activeId } = this.loadAccounts(entryId);
+      if (!account || activeId !== account.id) return null;
+      const current = accounts.find((a) => a.id === activeId);
+      const entry = this.#repo.libraryEntry(entryId);
+      if (
+        !current ||
+        current.expired ||
+        !entry ||
+        entry.disabled ||
+        entry.offHere ||
+        entry.resource.kind !== "mcp" ||
+        entry.resource.server.transport === "stdio" ||
+        entry.resource.server.url !== endpoint ||
+        !this.#matchesServer(entryId, current, entry)
+      )
+        return null;
+      return { current, accounts };
+    };
+    return async (input, init) => {
+      if (String(input) !== endpoint || init?.body instanceof ReadableStream)
+        return new Response(null, { status: 409 });
+      const forward = async (accessToken: string) => {
+        const headers = new Headers(init?.headers);
+        headers.set("Authorization", `Bearer ${accessToken}`);
+        const response = await send(input, { ...init, headers });
+        const sameAccount = !!selected();
+        if (response.ok && sameAccount) return response;
+        await response.body?.cancel().catch(() => undefined);
+        // Provider errors can echo credentials. Never forward them or a previous account's response.
+        return new Response(null, { status: sameAccount ? response.status : 409 });
+      };
+      const before = selected()?.current;
+      if (!before) return new Response(null, { status: 401 });
+      const response = await forward(before.accessToken);
+      if (response.status !== 401 || init?.method === "DELETE") return response;
+      const live = selected()?.current;
+      if (!live) return response;
+      const rotated = live.rotation !== before.rotation || live.accessToken !== before.accessToken;
+      const refreshed = rotated ? live.accessToken : await this.getAccessToken(entryId, true, endpoint);
+      const retry = selected()?.current;
+      if (!retry) return response;
+      if (!refreshed || retry.accessToken !== refreshed) return new Response(null, { status: 503 });
+      init?.signal?.throwIfAborted();
+      const result = await forward(refreshed);
+      if (result.status === 401) {
+        const rejected = selected();
+        if (rejected && rejected.current.rotation === retry.rotation && rejected.current.accessToken === refreshed) {
+          rejected.current.expired = true;
+          this.saveAccounts(entryId, rejected.current.id, rejected.accounts);
+        }
+      }
+      return result;
+    };
+  }
+
+  /** Rotate a refresh token at most once. A late refresh cannot restore a removed account. */
+  async getAccessToken(entryId: string, forceRefresh = false, endpoint?: string): Promise<string | null> {
+    if (endpoint !== undefined) {
+      const current = this.#repo.libraryEntry(entryId)?.resource;
+      if (current?.kind !== "mcp" || current.server.transport === "stdio" || current.server.url !== endpoint)
+        return null;
+    }
+    const { activeId, accounts } = this.loadAccounts(entryId);
+    const acct = accounts.find((a) => a.id === activeId);
+    if (!acct || acct.expired || !this.#usable(entryId, acct)) return null;
     const now = this.#now();
-    const needsRefresh = forceRefresh || (acct.expiresAt !== null && acct.expiresAt - now < 60_000);
-    if (!needsRefresh) return acct.accessToken;
+    const key = JSON.stringify([entryId, acct.id]);
+    const active = this.#refreshes.get(key);
+    if (active) return active;
+    if (!forceRefresh && (acct.expiresAt === null || acct.expiresAt - now >= 60000)) return acct.accessToken;
     if (!acct.refreshToken) {
+      if (!forceRefresh && acct.expiresAt !== null && acct.expiresAt > now) return acct.accessToken;
       acct.expired = true;
       this.saveAccounts(entryId, activeId, accounts);
       return null;
     }
+    const refresh = this.#rotate(entryId, acct, acct.refreshToken, forceRefresh);
+    this.#refreshes.set(key, refresh);
+    try {
+      return await refresh;
+    } finally {
+      if (this.#refreshes.get(key) === refresh) this.#refreshes.delete(key);
+    }
+  }
+
+  async #rotate(
+    entryId: string,
+    acct: StoredOAuthRecord,
+    refreshToken: string,
+    forced: boolean,
+  ): Promise<string | null> {
+    const current = () => {
+      const state = this.loadAccounts(entryId);
+      const match = state.accounts.find((a) => a.id === acct.id);
+      if (!match || match.refreshToken !== refreshToken || !this.#usable(entryId, match)) return null;
+      return { state, match };
+    };
+    const fallback = () =>
+      !forced && current()?.state.activeId === acct.id && (acct.expiresAt === null || acct.expiresAt > this.#now())
+        ? acct.accessToken
+        : null;
     try {
       const body = new URLSearchParams({
         grant_type: "refresh_token",
-        refresh_token: acct.refreshToken,
+        refresh_token: refreshToken,
         client_id: acct.clientId,
         ...(acct.clientSecret ? { client_secret: acct.clientSecret } : {}),
         ...(acct.resource ? { resource: acct.resource } : {}),
       });
-      const res = await fetch(acct.tokenEndpoint, {
+      const res = await this.#fetch(acct.tokenEndpoint, {
         method: "POST",
         headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
         body,
-        signal: AbortSignal.timeout(15_000),
+        signal: AbortSignal.timeout(15000),
       });
       const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
-      if (!res.ok || typeof json.error === "string" || typeof json.access_token !== "string") {
-        acct.expired = true;
-        this.saveAccounts(entryId, activeId, accounts);
+      const live = current();
+      if (!live) return null;
+      const { state, match } = live;
+      if (res.status >= 500 || res.status === 429 || res.status === 408) return fallback();
+      if (!res.ok || typeof json.error === "string" || typeof json.access_token !== "string" || !json.access_token) {
+        match.expired = true;
+        this.saveAccounts(entryId, state.activeId, state.accounts);
         return null;
       }
-      acct.accessToken = json.access_token;
-      if (typeof json.refresh_token === "string") acct.refreshToken = json.refresh_token;
-      acct.expiresAt = typeof json.expires_in === "number" ? now + json.expires_in * 1000 : null;
-      acct.expired = false;
-      this.saveAccounts(entryId, activeId, accounts);
-      return acct.accessToken;
+      match.rotation = randomUUID();
+      match.accessToken = json.access_token;
+      if (typeof json.refresh_token === "string" && json.refresh_token) match.refreshToken = json.refresh_token;
+      match.expiresAt = typeof json.expires_in === "number" ? this.#now() + json.expires_in * 1000 : null;
+      match.expired = false;
+      this.saveAccounts(entryId, state.activeId, state.accounts);
+      return state.activeId === match.id ? match.accessToken : null;
     } catch {
-      return acct.accessToken;
+      return fallback();
     }
+  }
+
+  signInStatus(entryId: string, flowId: string): McpLoginStatus | null {
+    const status = this.#completed.get(flowId);
+    if (!status || status.entryId !== entryId) return null;
+    return { flowId, expiresAt: status.expiresAt, state: status.state };
   }
 
   async discoverMetadata(serverUrl: string): Promise<OAuthMetadata> {
@@ -611,7 +802,7 @@ export class McpOAuthService {
       if (u && !prmCandidates.includes(u)) prmCandidates.push(u);
     };
     try {
-      const probe = await fetch(serverUrl, {
+      const probe = await this.#fetch(serverUrl, {
         method: "GET",
         headers: { Accept: "application/json, text/event-stream" },
         signal: AbortSignal.timeout(5_000),
@@ -637,7 +828,7 @@ export class McpOAuthService {
 
     for (const prmUrl of prmCandidates) {
       try {
-        const prm = await fetch(prmUrl, {
+        const prm = await this.#fetch(prmUrl, {
           headers: { Accept: "application/json" },
           signal: AbortSignal.timeout(10_000),
         });
@@ -665,15 +856,20 @@ export class McpOAuthService {
 
     // 2. RFC 8414 Authorization Server Metadata (path-inserted first, then OIDC & root fallbacks)
     const asCandidates = buildAuthServerMetadataCandidates(authServerOrigin);
+    const failures = new Set<string>();
     for (const candidateUrl of asCandidates) {
       try {
-        const res = await fetch(candidateUrl, {
+        const res = await this.#fetch(candidateUrl, {
           headers: { Accept: "application/json" },
           signal: AbortSignal.timeout(10_000),
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          failures.add(`HTTP ${res.status}`);
+          await res.body?.cancel().catch(() => undefined);
+          continue;
+        }
         const meta = (await res.json()) as Record<string, unknown>;
-        if (typeof meta.authorization_endpoint === "string" && typeof meta.token_endpoint === "string") {
+        if (typeof meta?.authorization_endpoint === "string" && typeof meta.token_endpoint === "string") {
           const scopesSupported = Array.isArray(meta.scopes_supported) ? meta.scopes_supported.map(String) : prmScopes;
           return {
             authorizationEndpoint: meta.authorization_endpoint,
@@ -686,20 +882,31 @@ export class McpOAuthService {
             ...(challengeScope ? { challengeScope } : {}),
           };
         }
-      } catch {
-        // try next
+        failures.add("missing OAuth endpoints");
+      } catch (error) {
+        failures.add(discoveryFailure(error));
       }
     }
-    throw new Error(
-      `Unable to discover OAuth metadata for ${origin}; confirm the server supports MCP OAuth or configure a pre-registered OAuth app`,
-    );
+    throw new Error(`Unable to discover OAuth metadata for ${origin} (${[...failures].join(", ")})`);
+  }
+
+  /** Only the matching pending login can be withdrawn. */
+  cancelSignIn(entryId: string, flowId: string) {
+    for (const flow of this.#flows.values()) {
+      if (flow.entryId === entryId && flow.flowId === flowId) {
+        flow.cancel();
+        return true;
+      }
+    }
+    return false;
   }
 
   /** Starts an OAuth 2.1 + PKCE sign-in flow and opens a loopback callback listener. */
   async startSignIn(
     entry: LibraryEntry,
     label?: string,
-  ): Promise<{ authUrl: string; state: string; expiresAt: number; redirectUri: string }> {
+    activation?: { current: () => boolean; commit: () => void },
+  ): Promise<{ authUrl: string; state: string; flowId: string; expiresAt: number; redirectUri: string }> {
     if (entry.resource.kind !== "mcp" || entry.resource.server.transport === "stdio") {
       throw new Error("Only HTTP/SSE MCP servers support OAuth sign-in");
     }
@@ -736,7 +943,7 @@ export class McpOAuthService {
             "Server does not support Dynamic Client Registration (DCR); configure a pre-registered OAuth app Client ID",
           );
         }
-        const regRes = await fetch(meta.registrationEndpoint, {
+        const regRes = await this.#fetch(meta.registrationEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
           body: JSON.stringify({
@@ -792,7 +999,24 @@ export class McpOAuthService {
       }
     }
 
+    const flowId = base64Url(randomBytes(18));
+    const outcome: McpLoginStatus & { entryId: string } = { entryId: entry.id, flowId, expiresAt, state: "pending" };
+    this.#completed.set(flowId, outcome);
+    const controller = new AbortController();
+    const finish = (status: McpLoginStatus["state"]) => {
+      if (!this.#flows.delete(state)) return;
+      clearTimeout(expireTimer);
+      outcome.state = status;
+      controller.abort();
+      httpServer.close();
+      for (const [id, item] of this.#completed) {
+        if (this.#completed.size <= 128) break;
+        if (item.state !== "pending" && item.state !== "exchanging") this.#completed.delete(id);
+      }
+    };
     const flow: PendingAuthFlow = {
+      flowId,
+      cancel: () => finish("cancelled"),
       state,
       entryId: entry.id,
       entryName: entry.resource.name,
@@ -808,9 +1032,7 @@ export class McpOAuthService {
     };
     this.#flows.set(state, flow);
 
-    const expireTimer = setTimeout(() => {
-      if (this.#flows.delete(state)) httpServer.close();
-    }, FLOW_TTL_MS);
+    const expireTimer = setTimeout(() => finish("expired"), FLOW_TTL_MS);
     expireTimer.unref();
 
     httpServer.on("request", async (req, res) => {
@@ -819,21 +1041,31 @@ export class McpOAuthService {
       const locale = this.#resolveCallbackLocale(acceptLang);
       const copy = OAUTH_CALLBACK_COPY[locale] ?? OAUTH_CALLBACK_COPY.en;
       try {
-        const reqUrl = new URL(req.url ?? "/", redirectUri);
-        if (reqUrl.pathname !== "/callback") {
+        if (this.#flows.get(state) !== flow || outcome.state !== "pending") {
+          res.writeHead(410).end();
+          return;
+        }
+        if (req.method !== "GET") {
+          res.writeHead(405, { Allow: "GET" }).end();
+          return;
+        }
+        const reqUrl = URL.parse(req.url ?? "/", redirectUri);
+        if (!reqUrl || reqUrl.origin !== new URL(redirectUri).origin || reqUrl.pathname !== "/callback") {
           res.writeHead(404).end("Not found");
           return;
         }
-        const gotState = reqUrl.searchParams.get("state");
-        const code = reqUrl.searchParams.get("code");
-        const error = reqUrl.searchParams.get("error");
-        const errorDesc = reqUrl.searchParams.get("error_description");
-        if (gotState !== state) {
-          res.writeHead(400).end("Invalid state");
+        const result = parseCallback(reqUrl.searchParams, flow.state);
+        if (!result) {
+          res.writeHead(400).end("Invalid state or code");
           return;
         }
-        if (error) {
-          const errMsg = errorDesc ? `${error}: ${errorDesc}` : error;
+        if (flow.expiresAt <= this.#now()) {
+          finish("expired");
+          res.writeHead(410).end();
+          return;
+        }
+        if (result.kind === "error") {
+          const errMsg = result.denied ? "access_denied" : "authorization_failed";
           res.writeHead(400, { "Content-Type": "text/html; charset=utf-8" }).end(
             renderOAuthCallbackHtml({
               locale,
@@ -843,37 +1075,50 @@ export class McpOAuthService {
               detail: errMsg,
             }),
           );
-          clearTimeout(expireTimer);
-          this.#flows.delete(state);
-          httpServer.close();
+          finish(result.denied ? "cancelled" : "failed");
           this.#emitAuthUpdate({ entryId: entry.id, name: entry.resource.name, status: "error", error: errMsg });
           return;
         }
-        if (!code) {
-          res.writeHead(400).end("Invalid state or code");
-          return;
-        }
-        clearTimeout(expireTimer);
-        this.#flows.delete(state);
+        outcome.state = "exchanging";
 
         const tokenBody = new URLSearchParams({
           grant_type: "authorization_code",
-          code,
+          code: result.code,
           redirect_uri: redirectUri,
           client_id: clientId,
           code_verifier: codeVerifier,
           ...(clientSecret ? { client_secret: clientSecret } : {}),
           ...(resourceParam ? { resource: resourceParam } : {}),
         });
-        const tokenRes = await fetch(meta.tokenEndpoint, {
+        const tokenRes = await this.#fetch(meta.tokenEndpoint, {
           method: "POST",
           headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
           body: tokenBody,
-          signal: AbortSignal.timeout(15_000),
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
         });
         const tokenJson = (await tokenRes.json().catch(() => ({}))) as Record<string, unknown>;
-        if (!tokenRes.ok || typeof tokenJson.error === "string" || typeof tokenJson.access_token !== "string") {
-          const detail = String(tokenJson.error_description ?? tokenJson.error ?? tokenRes.status);
+        const current = this.#repo.libraryEntry(entry.id);
+        const valid = activation
+          ? activation.current()
+          : current &&
+            !current.disabled &&
+            !current.offHere &&
+            current.revision === entry.revision &&
+            current.resource.kind === "mcp" &&
+            current.resource.server.transport !== "stdio" &&
+            current.resource.server.url === server.url;
+        if (this.#flows.get(state) !== flow || expiresAt <= this.#now() || !valid) {
+          finish("expired");
+          res.writeHead(410).end();
+          return;
+        }
+        if (
+          !tokenRes.ok ||
+          typeof tokenJson.error === "string" ||
+          typeof tokenJson.access_token !== "string" ||
+          !tokenJson.access_token
+        ) {
+          const detail = `OAuth exchange failed (HTTP ${tokenRes.status})`;
           res.writeHead(502, { "Content-Type": "text/html; charset=utf-8" }).end(
             renderOAuthCallbackHtml({
               locale,
@@ -883,7 +1128,7 @@ export class McpOAuthService {
               detail,
             }),
           );
-          httpServer.close();
+          finish("failed");
           this.#emitAuthUpdate({ entryId: entry.id, name: entry.resource.name, status: "error", error: detail });
           return;
         }
@@ -894,6 +1139,7 @@ export class McpOAuthService {
         const resolvedLabel =
           label?.trim() || identity.email || identity.name || `${entry.resource.name} #${randomUUID().slice(0, 4)}`;
         const acct: StoredOAuthRecord = {
+          serverUrl: server.url,
           id: acctId,
           label: resolvedLabel,
           ...(identity.email ? { email: identity.email } : {}),
@@ -907,9 +1153,16 @@ export class McpOAuthService {
           ...(resourceParam ? { resource: resourceParam } : {}),
           expired: false,
         };
-        const { accounts } = this.loadAccounts(entry.id);
+        const { accounts, activeId } = this.loadAccounts(entry.id);
         const deduped = identity.email ? accounts.filter((a) => a.email !== identity.email) : accounts;
         this.saveAccounts(entry.id, acctId, [...deduped, acct]);
+        // The Vault is external to SQLite. Restore its prior selection if publication fails.
+        try {
+          activation?.commit();
+        } catch (error) {
+          this.saveAccounts(entry.id, activeId, accounts);
+          throw error;
+        }
 
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" }).end(
           renderOAuthCallbackHtml({
@@ -919,7 +1172,7 @@ export class McpOAuthService {
             subtitle: identity.email ? copy.connectedEmailSub(identity.email) : copy.connectedVaultSub,
           }),
         );
-        httpServer.close();
+        finish("connected");
         this.#emitAuthUpdate({
           entryId: entry.id,
           name: entry.resource.name,
@@ -927,8 +1180,12 @@ export class McpOAuthService {
           accountLabel: resolvedLabel,
           accountEmail: identity.email,
         });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
+      } catch {
+        if (controller.signal.aborted) {
+          res.writeHead(410).end();
+          return;
+        }
+        const msg = "OAuth exchange failed";
         res.writeHead(500, { "Content-Type": "text/html; charset=utf-8" }).end(
           renderOAuthCallbackHtml({
             locale,
@@ -938,12 +1195,12 @@ export class McpOAuthService {
             detail: msg,
           }),
         );
-        httpServer.close();
+        finish("failed");
         this.#emitAuthUpdate({ entryId: entry.id, name: entry.resource.name, status: "error", error: msg });
       }
     });
 
-    return { authUrl: authUrlObj.toString(), state, expiresAt, redirectUri };
+    return { authUrl: authUrlObj.toString(), state, flowId, expiresAt, redirectUri };
   }
 
   /** Proxies an authenticated Streamable HTTP / SSE request to the upstream MCP server using its active OAuth token. */
@@ -955,6 +1212,7 @@ export class McpOAuthService {
         headers: { "Content-Type": "application/json" },
       });
     }
+    if (entry.disabled || entry.offHere) return new Response(null, { status: 403 });
     const server = entry.resource.server;
     const disabledSet = new Set(server.disabledTools ?? []);
 
@@ -1025,6 +1283,7 @@ export class McpOAuthService {
     const activeAcct = server.activeHeaderAccountId
       ? server.headerAccounts?.find((a) => a.id === server.activeHeaderAccountId)
       : undefined;
+    if (server.activeHeaderAccountId && !activeAcct) return new Response(null, { status: 401 });
     const effectiveHeaders = activeAcct && activeAcct.headers.length > 0 ? activeAcct.headers : (server.headers ?? []);
     const effectiveBearerEnv =
       activeAcct && activeAcct.bearerTokenEnv !== undefined ? activeAcct.bearerTokenEnv : server.bearerTokenEnv;
@@ -1039,7 +1298,8 @@ export class McpOAuthService {
         const rec = this.#vault.readSecrets(h.credentialId);
         const field = h.credentialField ?? "apiKey";
         const val = rec?.secrets[field] ?? Object.values(rec?.secrets ?? {})[0];
-        if (val) configuredHeaders[h.name] = val;
+        if (!val) return new Response(null, { status: 401 });
+        configuredHeaders[h.name] = val;
       } else {
         configuredHeaders[h.name] = h.value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}/g, (_m, k: string) => {
           return resolvedEnv[k] ?? "";
@@ -1049,6 +1309,7 @@ export class McpOAuthService {
     const hasExplicitAuth = Object.keys(configuredHeaders).some((k) => k.toLowerCase() === "authorization");
 
     const forward = async (token: string | null) => {
+      if (this.#repo.libraryEntry(entryId)?.revision !== entry.revision) return new Response(null, { status: 409 });
       const headers = new Headers();
       for (const [k, v] of Object.entries(configuredHeaders)) {
         if (v) headers.set(k, v);
@@ -1063,13 +1324,16 @@ export class McpOAuthService {
         if (effectiveBearerCredId) {
           const rec = this.#vault.readSecrets(effectiveBearerCredId);
           const val = rec?.secrets.bearerToken ?? rec?.secrets.apiKey ?? Object.values(rec?.secrets ?? {})[0];
-          if (val) headers.set("Authorization", `Bearer ${val}`);
+          if (!val) return new Response(null, { status: 401 });
+          headers.set("Authorization", `Bearer ${val}`);
         } else if (effectiveBearerEnv) {
           const val = resolvedEnv[effectiveBearerEnv];
-          if (val) headers.set("Authorization", `Bearer ${val}`);
+          if (!val) return new Response(null, { status: 401 });
+          headers.set("Authorization", `Bearer ${val}`);
         }
       }
-      return fetch(server.url, {
+      const send = token ? this.authorizedHttpFetch(entryId, server.url, token) : this.#fetch;
+      return send(server.url, {
         method: req.method,
         headers,
         ...(forwardBody ? { body: forwardBody } : {}),
@@ -1077,12 +1341,15 @@ export class McpOAuthService {
       });
     };
 
-    const token = await this.getAccessToken(entryId, false);
-    let upstream = await forward(token);
-    if (upstream.status === 401 && token) {
-      const refreshed = await this.getAccessToken(entryId, true);
-      if (refreshed) upstream = await forward(refreshed);
+    const account = this.loadAccounts(entryId).activeId;
+    const token = await this.getAccessToken(entryId, false, server.url);
+    if (account !== this.loadAccounts(entryId).activeId) return new Response(null, { status: 409 });
+    if (!token && (server.oauth || account)) {
+      // A failed proactive refresh is retryable while the selected login is still valid.
+      const retryable = this.listAccounts(entryId).some((a) => a.active && !a.expired);
+      return new Response(null, { status: retryable ? 503 : 401 });
     }
+    const upstream = await forward(token);
     const outHeaders = new Headers();
     for (const h of ["content-type", "mcp-session-id", "cache-control"]) {
       const v = upstream.headers.get(h);
@@ -1126,7 +1393,7 @@ export class McpOAuthService {
 
   closeAll(): void {
     for (const flow of this.#flows.values()) {
-      flow.server.close();
+      flow.cancel();
     }
     this.#flows.clear();
   }

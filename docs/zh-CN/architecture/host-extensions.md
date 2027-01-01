@@ -2,6 +2,8 @@
 
 [English](../../en/architecture/host-extensions.md) · [架构](../../../ARCHITECTURE.zh-CN.md) · [电脑控制体系](computer-control.md)
 
+这里的扩展在受信任的 Host 内部运行。[TypeScript 插件提案](plugins.md)为用户和社区代码设计了独立的执行边界。
+
 扩展声明 ID、能力类型、实现版本与契约版本（`EXTENSION_CONTRACT_VERSION = 1`）。Host 在注册时校验清单，拒绝重复 ID，再把类型化能力交给对应的 Host 服务。客户端通过 Client SDK 读取扩展清单与状态。
 
 | 类型 | 能力 | 执行归属 |

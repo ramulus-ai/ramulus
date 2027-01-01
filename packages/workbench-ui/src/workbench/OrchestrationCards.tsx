@@ -5,7 +5,6 @@ import {
   type Agent,
   type AgentReport,
   type Assignment,
-  type AssignmentStatus,
   degradeRamulusMarkup,
   type ItemOf,
   type RoleArchetype,
@@ -14,7 +13,7 @@ import {
   unscopeIdentifier,
   type WorktreeDeliverable,
 } from "@ramulus/core";
-import { useContext, useEffect, useMemo, useRef, useState } from "react";
+import { type ReactNode, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useConversation, useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { ExecLogo, ExecMark, Icon } from "../icons.tsx";
@@ -22,84 +21,64 @@ import { stripMarkdownLine } from "../markdown-extensions.ts";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { ShellContext, useShell } from "../shell/context.ts";
 import { Collapsible } from "../ui/Collapsible.tsx";
+import { AgentReportBody, AgentReportStatus } from "./AgentReportBody.tsx";
 import { archetypeLabel, routingSourceLabel } from "./DraftOrchPickers.tsx";
 import { EntityIdChip, SessionIdBadge } from "./EntityIdChip.tsx";
 import { InlineAgentQuestion } from "./InlineAgentQuestion.tsx";
 import { formatCompactDuration, verbKey } from "./labels.ts";
-import { localizePermissionOption } from "./model/approval-guidance.ts";
-import { activityOf } from "./model/entries.ts";
-import { parsePathWithLocation } from "./rich/workspace-href.ts";
+import { indexAssignmentReports, isReportReason, reportPreview } from "./model/agent-reports.ts";
+import { localizePermissionOption, pendingApprovalText } from "./model/approval-guidance.ts";
+import {
+  type DisplayAssignmentStatus,
+  effectiveSubagentStatus,
+  resolveDelegationStatus,
+} from "./model/child-status.ts";
+import { type Activity, activityOf } from "./model/entries.ts";
+import { type CardTone, OrchestrationDot, RunningSegment } from "./OrchestrationStatus.tsx";
 import type { ThreadActions } from "./Thread.tsx";
 import { useNow } from "./use-now.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
-
-type CardTone = "ok" | "run" | "att" | "err" | "muted";
-type DisplayAssignmentStatus = AssignmentStatus | "awaiting_approval" | "awaiting_question" | "idle" | "interrupted";
+import { useSettledActivity } from "./use-settled-activity.ts";
 
 const MAX_VISIBLE_BATCH_ROWS = 5;
 
-function withUniqueKeys<T>(items: readonly T[], baseKey: (item: T) => string): Array<{ key: string; value: T }> {
-  const seen = new Map<string, number>();
-  return items.map((value) => {
-    const base = baseKey(value);
-    const count = (seen.get(base) ?? 0) + 1;
-    seen.set(base, count);
-    return { key: count === 1 ? base : `${base}#${count}`, value };
-  });
+interface BatchRowsProps<T> {
+  rows: readonly T[];
+  children: (row: T) => ReactNode;
 }
 
-function resolveDelegationStatus(
-  item: ItemOf<"delegation">,
-  live: Assignment | undefined,
-  targetAgent: Agent | undefined,
-): { status: DisplayAssignmentStatus; needsAttention: boolean; isRunning: boolean } {
-  const base: AssignmentStatus = live?.status ?? item.status;
-  const isLocal = item.scope !== "cross-host";
-  const blockerKind = live?.blockerDetail?.kind ?? null;
-  const attention =
-    targetAgent?.attention ?? (blockerKind === "approval" || blockerKind === "question" ? blockerKind : null);
+// Keep the hidden items out of the render path until the shared disclosure mounts them.
+function AdditionalRows<T>({ rows, children }: BatchRowsProps<T>) {
+  return <div className="orch-deleg-list orch-extra-rows">{rows.slice(MAX_VISIBLE_BATCH_ROWS).map(children)}</div>;
+}
 
-  if (attention === "approval" && (base === "running" || base === "blocked" || base === "queued")) {
-    return { status: "awaiting_approval", needsAttention: true, isRunning: false };
-  }
-  if (attention === "question" && (base === "running" || base === "blocked" || base === "queued")) {
-    return { status: "awaiting_question", needsAttention: true, isRunning: false };
-  }
-
-  // Truthful cross-check against local child Agent state so a dead/finished child never falsely pulses "running".
-  if (isLocal && base === "running" && targetAgent) {
-    if (targetAgent.archived) {
-      return { status: "cancelled", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "idle" || targetAgent.state === "done") {
-      return { status: "completed", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "failed") {
-      return { status: "failed", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "interrupted") {
-      return { status: "cancelled", needsAttention: false, isRunning: false };
-    }
-    if (targetAgent.state === "unknown") {
-      return { status: "unknown", needsAttention: true, isRunning: false };
-    }
-    if (targetAgent.state === "waiting") {
-      return { status: "blocked", needsAttention: true, isRunning: false };
-    }
-  }
-
-  const needsAttention =
-    base === "blocked" ||
-    base === "pending_gate" ||
-    base === "unknown" ||
-    base === "partial" ||
-    Boolean(targetAgent?.attention);
-
-  return {
-    status: base,
-    needsAttention,
-    isRunning: base === "running",
-  };
+function BatchRows<T>({ rows, children }: BatchRowsProps<T>) {
+  const t = useT();
+  const [expanded, setExpanded] = useState(false);
+  const extra = rows.length - MAX_VISIBLE_BATCH_ROWS;
+  return (
+    <>
+      <div>
+        <div className="orch-deleg-list">{rows.slice(0, MAX_VISIBLE_BATCH_ROWS).map(children)}</div>
+        {extra > 0 ? (
+          <Collapsible open={expanded}>
+            <AdditionalRows rows={rows}>{children}</AdditionalRows>
+          </Collapsible>
+        ) : null}
+      </div>
+      {extra > 0 ? (
+        <button
+          type="button"
+          className="orch-fold-btn orch-more-btn"
+          aria-expanded={expanded}
+          onClick={() => setExpanded((v) => !v)}
+        >
+          <Icon name="chev" cls={`chv xs${expanded ? " open" : ""}`} />
+          <span>{expanded ? t("orch.showLessTasks") : t("orch.showMoreTasks", { n: extra })}</span>
+        </button>
+      ) : null}
+    </>
+  );
 }
 
 function assignmentTone(status: DisplayAssignmentStatus | string): CardTone {
@@ -171,20 +150,10 @@ function DelegationElapsed({
   const now = useNow(running);
 
   const refEnd = running ? now : endedAt;
-  if (!refEnd || refEnd <= startedAt) return null;
+  if (!refEnd || !Number.isFinite(refEnd - startedAt) || refEnd <= startedAt) return null;
   const secs = Math.floor((refEnd - startedAt) / 1000);
   if (!running && secs < 1) return null;
   return <span className="orch-elapsed num">{formatCompactDuration(secs)}</span>;
-}
-
-function parseLocation(loc: string): { path: string; line: number | undefined; col?: number; endLine?: number } {
-  const { path, location } = parsePathWithLocation(loc);
-  return {
-    path,
-    line: location.line,
-    ...(location.col !== undefined ? { col: location.col } : {}),
-    ...(location.endLine !== undefined ? { endLine: location.endLine } : {}),
-  };
 }
 
 interface ResolvedDelegation {
@@ -320,9 +289,7 @@ function DelegationInlineApproval({
   if (!pendingPerm || !actions.answerChildPermission) return null;
 
   const opts = pendingPerm.options.slice(0, 3);
-  const titleText = pendingPerm.detail
-    ? `${pendingPerm.title}: ${pendingPerm.detail}`
-    : pendingPerm.title || blockerSummary || t("attn.approval");
+  const titleText = pendingApprovalText(pendingPerm, t);
 
   return (
     <div className="orch-inline-approval" data-assignment-id={assignmentId}>
@@ -373,13 +340,13 @@ export function DelegationCard({
   const host = useHostStore();
   const liveAssignments = useVisibleHostTree((s) => s.assignments);
   const reports = useVisibleHostTree((s) => s.reports);
+  const reportFor = useMemo(() => indexAssignmentReports(reports), [reports]);
   const workspaces = useVisibleHostTree((s) => s.workspaces);
   const agents = useVisibleHostTree((s) => s.agents);
   const executors = useVisibleHostTree((s) => s.executors);
   const [busyByKey, setBusyByKey] = useState<Record<string, string>>({});
   const [cancellingAll, setCancellingAll] = useState(false);
   const [launchingGraph, setLaunchingGraph] = useState(false);
-  const [expandedAll, setExpandedAll] = useState(false);
   const readyExecutors = useMemo(
     () => executors.filter((e) => e.readiness.status === "ready" || e.readiness.status === "partial"),
     [executors],
@@ -406,11 +373,7 @@ export function DelegationCard({
     const targetAgentId = live?.toAgent?.agentId ?? item.targetAgentId;
     const targetAgent = targetAgentId ? agents.find((a) => a.id === targetAgentId) : undefined;
     const ws = workspaces.find((w) => w.id === (live?.targetWorkspaceId ?? item.targetWorkspaceId));
-    const latestReport =
-      (live?.latestReportId ? reports?.find((r) => r.id === live.latestReportId) : undefined) ??
-      [...(reports ?? [])]
-        .reverse()
-        .find((r) => r.assignmentId === item.assignmentId || (targetAgentId && r.agentId === targetAgentId));
+    const latestReport = reportFor(item.assignmentId, live?.latestReportId);
     const { status, needsAttention, isRunning } = resolveDelegationStatus(item, live, targetAgent);
     const tone = assignmentTone(status);
     const branch =
@@ -479,7 +442,8 @@ export function DelegationCard({
       heterogeneousWith,
       degradedReason,
       canCancel,
-      whisper,
+      whisper:
+        latestReport && isReportReason(whisper, latestReport.summary) ? reportPreview(latestReport.summary) : whisper,
       startedAt,
       endedAt,
     };
@@ -745,7 +709,7 @@ export function DelegationCard({
         <header className="orch-head">
           <span className={`orch-exec-tile is-${tone}`} aria-hidden="true">
             <ExecLogo executor={item.executor} />
-            <span className={`orch-corner-dot is-${tone}${isRunning ? " is-pulse" : ""}`} />
+            <OrchestrationDot tone={tone} running={isRunning} />
           </span>
           <div className="orch-head-copy">
             <div className="orch-title-row">
@@ -794,7 +758,7 @@ export function DelegationCard({
             childId={targetAgentId}
             running={isRunning}
             tone={tone}
-            summary={row.latestReport?.summary ?? null}
+            summary={row.latestReport ? reportPreview(row.latestReport.summary) : null}
             variant="single"
           />
         )}
@@ -849,9 +813,6 @@ export function DelegationCard({
           ? "ok"
           : "muted";
 
-  const visibleRows =
-    expandedAll || resolved.length <= MAX_VISIBLE_BATCH_ROWS ? resolved : resolved.slice(0, MAX_VISIBLE_BATCH_ROWS);
-  const hiddenCount = resolved.length - visibleRows.length;
   const cancellableRows = resolved.filter((r) => r.canCancel);
   const confirmGateRows = resolved.filter((r) => r.status === "pending_gate" && r.live?.graphConfirmGate);
   const pendingGateRows = resolved.filter((r) => r.status === "pending_gate");
@@ -905,9 +866,7 @@ export function DelegationCard({
           {total > 0 ? (
             <div className="orch-progress-track" aria-hidden="true">
               {doneCount > 0 ? <span className="orch-progress-seg is-ok" style={{ flexGrow: doneCount }} /> : null}
-              {runningCount > 0 ? (
-                <span className="orch-progress-seg is-run" style={{ flexGrow: runningCount }} />
-              ) : null}
+              {runningCount > 0 ? <RunningSegment count={runningCount} /> : null}
               {attnCount > 0 ? <span className="orch-progress-seg is-att" style={{ flexGrow: attnCount }} /> : null}
               {failedCount > 0 ? <span className="orch-progress-seg is-err" style={{ flexGrow: failedCount }} /> : null}
               {total - doneCount - runningCount - attnCount - failedCount > 0 ? (
@@ -965,8 +924,8 @@ export function DelegationCard({
         ) : null}
       </header>
 
-      <div className="orch-deleg-list">
-        {visibleRows.map((row) => {
+      <BatchRows rows={resolved}>
+        {(row) => {
           const { item, targetAgentId, status, tone, isRunning, whisper, startedAt, endedAt } = row;
           const isConfirmGateRow = status === "pending_gate" && Boolean(row.live?.graphConfirmGate);
           const rowTone = isConfirmGateRow ? "muted" : tone;
@@ -975,7 +934,7 @@ export function DelegationCard({
             <div key={item.assignmentId} className="orch-deleg-row" data-tone={rowTone}>
               <span className="orch-exec-dot" aria-hidden="true">
                 <ExecLogo executor={item.executor} />
-                <span className={`orch-corner-dot is-${rowTone}${isRunning ? " is-pulse" : ""}`} />
+                <OrchestrationDot tone={rowTone} running={isRunning} />
               </span>
               <div className="orch-deleg-main">
                 <div className="orch-deleg-top">
@@ -1009,7 +968,7 @@ export function DelegationCard({
                     childId={targetAgentId}
                     running={isRunning}
                     tone={tone}
-                    summary={row.latestReport?.summary ?? null}
+                    summary={row.latestReport ? reportPreview(row.latestReport.summary) : null}
                     variant="batch"
                   />
                 )}
@@ -1034,20 +993,8 @@ export function DelegationCard({
               {renderActions(row, hasBatchLaunchGraph)}
             </div>
           );
-        })}
-      </div>
-
-      {resolved.length > MAX_VISIBLE_BATCH_ROWS ? (
-        <button
-          type="button"
-          className="orch-fold-btn orch-more-btn"
-          aria-expanded={expandedAll}
-          onClick={() => setExpandedAll((v) => !v)}
-        >
-          <Icon name="chev" cls={`chv xs${expandedAll ? " open" : ""}`} />
-          <span>{expandedAll ? t("orch.showLessTasks") : t("orch.showMoreTasks", { n: hiddenCount })}</span>
-        </button>
-      ) : null}
+        }}
+      </BatchRows>
     </section>
   );
 }
@@ -1064,200 +1011,69 @@ export function AgentReportCard({
   const t = useT();
   const liveAssignments = useVisibleHostTree((s) => s.assignments);
   const agents = useVisibleHostTree((s) => s.agents);
-  const workspaces = useVisibleHostTree((s) => s.workspaces);
-  const [findingsOpen, setFindingsOpen] = useState(
-    item.findings.some((f) => f.severity === "blocker" || f.severity === "error"),
-  );
   const [busyAct, setBusyAct] = useState<string | null>(null);
 
   const assignment = item.assignmentId ? liveAssignments?.find((a) => a.id === item.assignmentId) : undefined;
   const deliverable = item.deliverable ?? assignment?.deliverable ?? null;
   const sourceAgentId = assignment?.toAgent?.agentId ?? null;
   const sourceAgent = sourceAgentId ? agents.find((a) => a.id === sourceAgentId) : undefined;
-  const sourceWs = sourceAgent ? workspaces.find((w) => w.id === sourceAgent.workspaceId) : undefined;
+  const sourceWorkspaceId = sourceAgent?.workspaceId ?? assignment?.targetWorkspaceId ?? actions.agent.workspaceId;
   const sourceTitle = assignment?.title ?? sourceAgent?.title ?? null;
 
-  const tone: CardTone =
-    item.status === "done" ? "ok" : item.status === "partial" ? "att" : item.status === "blocked" ? "att" : "err";
-  const severeCount = item.findings.filter((f) => f.severity === "blocker" || f.severity === "error").length;
-
   return (
-    <section
-      className="orch-card orch-report"
-      data-tone={tone}
-      data-fresh={fresh ? "true" : undefined}
-      aria-label={t("orch.report")}
-    >
-      <header className="orch-head">
-        <span className={`orch-tile is-${tone}`} aria-hidden="true">
-          <Icon name={item.status === "done" ? "checks" : item.status === "failed" ? "x" : "info"} cls="sm" />
-        </span>
-        <div className="orch-head-copy">
-          <div className="orch-title-row">
-            <strong>{t("orch.report")}</strong>
-            <span className={`orch-pill is-${tone}`}>{t(`orch.report.${item.status}` as "orch.report.done")}</span>
-            <DeliverableBadge deliverable={deliverable} />
-            {sourceTitle ? (
-              sourceAgentId && actions.openAgent ? (
-                <button type="button" className="orch-chip is-btn" onClick={() => actions.openAgent?.(sourceAgentId)}>
-                  {sourceAgent ? (
-                    <span className="orch-chip-logo" aria-hidden="true">
-                      <ExecLogo executor={sourceAgent.executor} />
-                    </span>
-                  ) : null}
-                  <span>{t("orch.reportFrom", { title: sourceTitle })}</span>
-                </button>
-              ) : (
-                <span className="orch-chip">{t("orch.reportFrom", { title: sourceTitle })}</span>
-              )
-            ) : null}
-          </div>
-          <p className="orch-summary">{item.summary}</p>
-        </div>
-      </header>
-
-      {item.findings.length > 0 ? (
-        <div className="orch-findings-wrap">
-          <button
-            type="button"
-            className="orch-fold-btn"
-            aria-expanded={findingsOpen}
-            onClick={() => setFindingsOpen((v) => !v)}
-          >
-            <Icon name="chev" cls={`chv xs${findingsOpen ? " open" : ""}`} />
-            <span>{t("orch.findings", { n: item.findings.length })}</span>
-            {severeCount > 0 ? <span className="orch-sev is-error">{severeCount}</span> : null}
-          </button>
-          <Collapsible open={findingsOpen}>
-            <ul className="orch-findings">
-              {withUniqueKeys(
-                item.findings,
-                (f) => `${f.severity}:${f.title}:${f.location ?? ""}:${f.detail ?? ""}`,
-              ).map(({ key: findingKey, value: f }) => (
-                <li key={findingKey} className={`orch-finding is-${f.severity}`}>
-                  <span className={`orch-sev is-${f.severity}`}>{f.severity}</span>
-                  <div className="orch-finding-copy">
-                    <b>{f.title}</b>
-                    {f.detail ? <span>{f.detail}</span> : null}
-                    {f.location ? (
-                      <button
-                        type="button"
-                        className="orch-loc mono"
-                        onClick={() => {
-                          if (!f.location) return;
-                          const { path, line, col, endLine } = parseLocation(f.location);
-                          const reportWsId =
-                            sourceAgent?.workspaceId && sourceAgent.workspaceId !== actions.agent.workspaceId
-                              ? sourceAgent.workspaceId
-                              : undefined;
-                          const opts =
-                            reportWsId || col !== undefined || endLine !== undefined
-                              ? {
-                                  ...(reportWsId ? { workspaceId: reportWsId } : {}),
-                                  ...(col !== undefined ? { col } : {}),
-                                  ...(endLine !== undefined ? { endLine } : {}),
-                                }
-                              : undefined;
-                          if (opts) actions.openFile(path, line, opts);
-                          else actions.openFile(path, line);
-                        }}
-                      >
-                        {f.location}
-                      </button>
-                    ) : null}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </Collapsible>
-        </div>
-      ) : null}
-
-      {item.artifacts.length > 0 ? (
-        <div className="orch-artifacts">
-          {withUniqueKeys(item.artifacts, (art) => `${art.kind}:${art.ref}:${art.label}`).map(
-            ({ key: artKey, value: art }) => (
+    <section className="orch-card orch-report" data-fresh={fresh ? "true" : undefined} aria-label={t("orch.report")}>
+      <header className="orch-report-head">
+        <div className="orch-title-row">
+          <strong className="orch-report-label">
+            <Icon name="article" cls="sm" />
+            {t("orch.report")}
+          </strong>
+          {sourceTitle && sourceAgentId !== actions.agent.id ? (
+            sourceAgentId && actions.openAgent ? (
               <button
-                key={artKey}
                 type="button"
-                className="orch-artifact-pill"
-                onClick={() => {
-                  const reportWsId =
-                    sourceAgent?.workspaceId && sourceAgent.workspaceId !== actions.agent.workspaceId
-                      ? sourceAgent.workspaceId
-                      : undefined;
-                  if (art.kind === "file") {
-                    const { path, line, col, endLine } = parseLocation(art.ref);
-                    const opts =
-                      reportWsId || col !== undefined || endLine !== undefined
-                        ? {
-                            ...(reportWsId ? { workspaceId: reportWsId } : {}),
-                            ...(col !== undefined ? { col } : {}),
-                            ...(endLine !== undefined ? { endLine } : {}),
-                          }
-                        : undefined;
-                    if (opts) actions.openFile(path, line, opts);
-                    else actions.openFile(path, line);
-                  } else if (art.kind === "diff") {
-                    if (reportWsId) actions.openDiff(art.ref, reportWsId);
-                    else actions.openDiff(art.ref);
-                  } else if (art.kind === "branch") {
-                    const matchedWs =
-                      workspaces.find((w) => w.id === art.ref) ??
-                      workspaces.find(
-                        (w) => !w.archived && w.branch === art.ref && (!sourceWs || w.projectId === sourceWs.projectId),
-                      ) ??
-                      workspaces.find((w) => !w.archived && w.branch === art.ref);
-                    const targetWsId = matchedWs?.id ?? sourceAgent?.workspaceId;
-                    if (targetWsId) actions.openWorkspace?.(targetWsId);
-                  } else if (art.kind === "command") {
-                    actions.copy(art.ref);
-                  } else if (art.kind === "link") actions.onLink(art.ref);
-                }}
+                className="orch-chip is-btn"
+                title={sourceTitle}
+                onClick={() => actions.openAgent?.(sourceAgentId)}
               >
-                <Icon
-                  name={
-                    art.kind === "file"
-                      ? "file"
-                      : art.kind === "diff"
-                        ? "commit"
-                        : art.kind === "branch"
-                          ? "branch"
-                          : art.kind === "command"
-                            ? "term"
-                            : "link"
-                  }
-                  cls="xs"
-                />
-                <span>{art.label}</span>
+                {sourceAgent ? (
+                  <span className="orch-chip-logo" aria-hidden="true">
+                    <ExecLogo executor={sourceAgent.executor} />
+                  </span>
+                ) : null}
+                <span>{t("orch.reportFrom", { title: sourceTitle })}</span>
               </button>
-            ),
-          )}
+            ) : (
+              <span className="orch-chip">{t("orch.reportFrom", { title: sourceTitle })}</span>
+            )
+          ) : null}
+          <DeliverableBadge deliverable={deliverable} />
         </div>
-      ) : null}
-
-      {item.nextAction ? (
-        <div className="orch-next">
-          <Icon name="arrowR" cls="xs" />
-          <span>
-            <b>{t("orch.nextActionLabel")}</b>
-            {item.nextAction}
-          </span>
-        </div>
-      ) : null}
-
-      {item.assignmentId &&
-      ((item.status === "partial" && actions.reconcileAssignment) ||
-        (item.status !== "done" && actions.retryAssignment) ||
-        (assignment?.scope === "sibling-worktree" &&
-          (item.status === "done" || item.status === "partial") &&
-          actions.openWorktreeDelivery)) ? (
-        <footer className="orch-single-foot">
+        <AgentReportStatus status={item.status} />
+      </header>
+      <AgentReportBody
+        key={item.reportId}
+        report={item}
+        agentId={sourceAgentId ?? item.agentId}
+        workspaceId={sourceWorkspaceId}
+        foldFindings
+        openFile={actions.openFile}
+        openDiff={actions.openDiff}
+        openWorkspace={actions.openWorkspace}
+        onLink={actions.onLink}
+        copy={actions.copy}
+      >
+        {item.assignmentId &&
+        ((item.status === "partial" && actions.reconcileAssignment) ||
+          (item.status !== "done" && actions.retryAssignment) ||
+          (assignment?.scope === "sibling-worktree" &&
+            (item.status === "done" || item.status === "partial") &&
+            actions.openWorktreeDelivery)) ? (
           <div className="orch-row-acts">
             {item.status === "partial" && actions.reconcileAssignment ? (
               <button
                 type="button"
-                className="btn xs primary"
+                className="btn sm primary"
                 disabled={busyAct !== null}
                 onClick={() => {
                   const id = item.assignmentId;
@@ -1266,14 +1082,14 @@ export function AgentReportCard({
                   void Promise.resolve(actions.reconcileAssignment?.(id)).finally(() => setBusyAct(null));
                 }}
               >
-                {busyAct === "reconcile" ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+                {busyAct === "reconcile" ? <span className="spin" /> : <Icon name="check" cls="xs" />}
                 <span>{t("orch.reconcileConfirm")}</span>
               </button>
             ) : null}
             {item.status !== "done" && actions.retryAssignment ? (
               <button
                 type="button"
-                className={`btn xs${item.status === "failed" ? " primary" : ""}`}
+                className={`btn sm${item.status === "failed" ? " primary" : ""}`}
                 disabled={busyAct !== null}
                 onClick={() => {
                   const id = item.assignmentId;
@@ -1291,7 +1107,7 @@ export function AgentReportCard({
             actions.openWorktreeDelivery ? (
               <button
                 type="button"
-                className="btn xs ghost"
+                className="btn sm ghost"
                 onClick={() => actions.openWorktreeDelivery?.(assignment.targetWorkspaceId)}
               >
                 <Icon name="commit" cls="xs" />
@@ -1299,8 +1115,8 @@ export function AgentReportCard({
               </button>
             ) : null}
           </div>
-        </footer>
-      ) : null}
+        ) : null}
+      </AgentReportBody>
     </section>
   );
 }
@@ -1656,21 +1472,7 @@ function subagentStatusLabel(t: ReturnType<typeof useT>, status: ItemOf<"subagen
         : t("orch.subagent.interrupted");
 }
 
-function effectiveSubagentStatus(
-  item: ItemOf<"subagent">,
-  live: { state: string } | undefined,
-): ItemOf<"subagent">["status"] {
-  if (!live) return item.status;
-  if (live.state === "running" || live.state === "waiting" || live.state === "pending") return "running";
-  if (live.state === "failed") return "failed";
-  if (live.state === "interrupted") return "interrupted";
-  if (live.state === "done" || live.state === "idle") {
-    return item.status === "running" ? "completed" : item.status;
-  }
-  return item.status;
-}
-
-/** Leaf elapsed timer for a projected native subagent using its live Turn bounds (or card timestamps). */
+/** The parent item spans the whole delegation, even if the child loads later or starts another turn. */
 function SubagentElapsed({
   childId,
   createdAt,
@@ -1682,13 +1484,9 @@ function SubagentElapsed({
   liveUpdatedAt: number | null;
   running: boolean;
 }) {
-  const conv = useConversation(childId, true);
-  const lastTurn = conv?.turns.at(-1);
-  const startedAt = lastTurn?.startedAt ?? createdAt;
-  const endedAt = running
-    ? null
-    : (lastTurn?.endedAt ?? (liveUpdatedAt && liveUpdatedAt > startedAt ? liveUpdatedAt : null));
-  return <DelegationElapsed startedAt={startedAt} endedAt={endedAt} running={running} />;
+  const conv = useConversation(running ? null : childId, true);
+  const endedAt = conv?.turns.at(-1)?.endedAt ?? liveUpdatedAt;
+  return <DelegationElapsed startedAt={createdAt} endedAt={endedAt} running={running} />;
 }
 
 function compactMessagePreview(text: string, maxLen = 110): string | null {
@@ -1716,36 +1514,22 @@ function SubagentLiveWhisper({
   summary: string | null;
   variant: "single" | "batch";
 }) {
-  const t = useT();
   const conv = useConversation(childId);
   useObserveAgent(useHostStore(), running && conv ? childId : null);
 
-  let text: string | null = summary;
-  let monoDetail: string | null = null;
-  let isLiveActivity = false;
+  const className = variant === "single" ? "orch-summary" : `orch-row-whisper is-${tone}`;
+  if (running) {
+    return (
+      <RunningWhisper
+        className={className}
+        summary={summary}
+        activity={conv?.items.length ? activityOf(conv.items) : { kind: "working" }}
+      />
+    );
+  }
 
-  if (running && conv?.items.length) {
-    const act = activityOf(conv.items);
-    if (act.kind === "tool") {
-      const verb = t(verbKey(act.toolKind));
-      const detail = act.title.trim();
-      text = verb;
-      monoDetail = detail && detail.toLowerCase() !== verb.toLowerCase() ? detail : act.detail;
-      isLiveActivity = true;
-    } else if (act.kind === "thinking") {
-      text = act.preview ? `${t("live.thinking")} · ${act.preview}` : t("live.thinking");
-      isLiveActivity = true;
-    } else if (act.kind === "replying") {
-      text = t("live.replying");
-      isLiveActivity = true;
-    } else if (act.kind === "approval") {
-      text = `${t("attn.approval")} · ${act.title}`;
-      isLiveActivity = true;
-    } else if (act.kind === "question") {
-      text = act.prompt ? `${t("attn.question")} · ${act.prompt}` : t("attn.question");
-      isLiveActivity = true;
-    }
-  } else if (!running && !text && conv?.items.length) {
+  let text = summary;
+  if (!text && conv?.items.length) {
     for (let i = conv.items.length - 1; i >= 0; i--) {
       const it = conv.items[i];
       if (it?.kind === "agent_message" && it.text.trim()) {
@@ -1754,20 +1538,45 @@ function SubagentLiveWhisper({
       }
     }
   }
+  return text ? (
+    <p className={className} title={text}>
+      {text}
+    </p>
+  ) : null;
+}
 
-  if (!text && !monoDetail) return null;
-  const fullTitle = monoDetail ? `${text ?? ""} ${monoDetail}`.trim() : (text ?? undefined);
+function RunningWhisper({
+  className,
+  summary,
+  activity,
+}: {
+  className: string;
+  summary: string | null;
+  activity: Activity;
+}) {
+  const t = useT();
+  const act = useSettledActivity(activity);
+  let text: string | null = summary;
+  let monoDetail: string | null = null;
 
-  if (variant === "single") {
-    return (
-      <p className={`orch-summary${isLiveActivity ? " is-live-activity" : ""}`} title={fullTitle}>
-        {text ? <span>{text}</span> : null}
-        {monoDetail ? <code className="orch-subagent-act-code">{monoDetail}</code> : null}
-      </p>
-    );
+  if (act.kind === "tool") {
+    const verb = t(verbKey(act.toolKind));
+    const detail = act.title.trim();
+    text = verb;
+    monoDetail = detail && detail.toLowerCase() !== verb.toLowerCase() ? detail : act.detail;
+  } else if (act.kind === "thinking") {
+    text = act.preview ? `${t("live.thinking")} · ${act.preview}` : t("live.thinking");
+  } else if (act.kind === "replying") {
+    text = t("live.replying");
+  } else if (act.kind === "approval") {
+    text = act.title ? `${t("attn.approval")} · ${act.title}` : t("attn.approval");
+  } else if (act.kind === "question") {
+    text = act.prompt ? `${t("attn.question")} · ${act.prompt}` : t("attn.question");
   }
+
+  const fullTitle = monoDetail ? `${text ?? ""} ${monoDetail}`.trim() : (text ?? undefined);
   return (
-    <p className={`orch-row-whisper is-${tone}${isLiveActivity ? " is-live-activity" : ""}`} title={fullTitle}>
+    <p className={`${className} is-live-activity`} title={fullTitle} aria-hidden={!fullTitle || undefined}>
       {text ? <span>{text}</span> : null}
       {monoDetail ? <code className="orch-subagent-act-code">{monoDetail}</code> : null}
     </p>
@@ -1789,7 +1598,6 @@ export function SubagentCard({
 }) {
   const t = useT();
   const agents = useVisibleHostTree((s) => s.agents);
-  const [expandedAll, setExpandedAll] = useState(false);
 
   const agentById = useMemo(() => new Map(agents.map((a) => [a.id, a])), [agents]);
   const fallbackExecutor = actions?.agent?.executor ?? null;
@@ -1847,7 +1655,7 @@ export function SubagentCard({
           {row.executor ? (
             <span className={`orch-exec-tile is-${row.tone}`} aria-hidden="true">
               <ExecLogo executor={row.executor} />
-              <span className={`orch-corner-dot is-${row.tone}${row.isRunning ? " is-pulse" : ""}`} />
+              <OrchestrationDot tone={row.tone} running={row.isRunning} />
             </span>
           ) : (
             <span className={`orch-tile is-${row.tone}`} aria-hidden="true">
@@ -1945,10 +1753,6 @@ export function SubagentCard({
           ? "ok"
           : "muted";
 
-  const visibleRows =
-    expandedAll || resolved.length <= MAX_VISIBLE_BATCH_ROWS ? resolved : resolved.slice(0, MAX_VISIBLE_BATCH_ROWS);
-  const hiddenCount = resolved.length - visibleRows.length;
-
   return (
     <section
       className="orch-card orch-subagent is-batch"
@@ -1979,9 +1783,7 @@ export function SubagentCard({
           {total > 0 ? (
             <div className="orch-progress-track" aria-hidden="true">
               {doneCount > 0 ? <span className="orch-progress-seg is-ok" style={{ flexGrow: doneCount }} /> : null}
-              {runningCount > 0 ? (
-                <span className="orch-progress-seg is-run" style={{ flexGrow: runningCount }} />
-              ) : null}
+              {runningCount > 0 ? <RunningSegment count={runningCount} /> : null}
               {failedCount > 0 ? <span className="orch-progress-seg is-err" style={{ flexGrow: failedCount }} /> : null}
               {total - doneCount - runningCount - failedCount > 0 ? (
                 <span
@@ -1994,13 +1796,13 @@ export function SubagentCard({
         </div>
       </header>
 
-      <div className="orch-deleg-list">
-        {visibleRows.map((row) => (
+      <BatchRows rows={resolved}>
+        {(row) => (
           <div key={row.item.id} className="orch-deleg-row" data-tone={row.tone}>
             {row.executor ? (
               <span className="orch-exec-dot" aria-hidden="true">
                 <ExecLogo executor={row.executor} />
-                <span className={`orch-corner-dot is-${row.tone}${row.isRunning ? " is-pulse" : ""}`} />
+                <OrchestrationDot tone={row.tone} running={row.isRunning} />
               </span>
             ) : (
               <span className={`orch-tile is-${row.tone}`} aria-hidden="true">
@@ -2064,20 +1866,8 @@ export function SubagentCard({
               </div>
             ) : null}
           </div>
-        ))}
-      </div>
-
-      {resolved.length > MAX_VISIBLE_BATCH_ROWS ? (
-        <button
-          type="button"
-          className="orch-fold-btn orch-more-btn"
-          aria-expanded={expandedAll}
-          onClick={() => setExpandedAll((v) => !v)}
-        >
-          <Icon name="chev" cls={`chv xs${expandedAll ? " open" : ""}`} />
-          <span>{expandedAll ? t("orch.showLessTasks") : t("orch.showMoreTasks", { n: hiddenCount })}</span>
-        </button>
-      ) : null}
+        )}
+      </BatchRows>
     </section>
   );
 }

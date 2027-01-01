@@ -220,6 +220,65 @@ pub async fn resolve_or_refuse(window_id: u32) -> Result<WindowPxFrame, ToolResu
     }
 }
 
+// A frame-anchored Agent gesture starts with normalized coordinates.
+// The IPC backend scales them to native pixels. Carry that exact transform
+// only through this dispatch, never through JSON or a cross-gesture cache.
+struct LiveWindowPixels {
+    pid: i64,
+    window_id: u64,
+    bounds: WindowBounds,
+    scale: f64,
+}
+
+tokio::task_local! {
+    static LIVE_PIXELS: LiveWindowPixels;
+}
+
+/// Scope one verified Live gesture to the frame used to scale its input.
+pub async fn with_live_window_pixels<F: std::future::Future>(
+    pid: i64,
+    window_id: u64,
+    bounds: WindowBounds,
+    scale: f64,
+    dispatch: F,
+) -> F::Output {
+    LIVE_PIXELS
+        .scope(
+            LiveWindowPixels {
+                pid,
+                window_id,
+                bounds,
+                scale,
+            },
+            dispatch,
+        )
+        .await
+}
+
+fn live_agent_frame(
+    args: &serde_json::Value,
+    pid: i32,
+    window_id: u32,
+    read: impl FnOnce(i32, u32) -> Result<WindowPxFrame, ToolResult>,
+) -> Option<Result<WindowPxFrame, ToolResult>> {
+    if args.get(NATIVE_WINDOW_PIXELS_ARG).and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    LIVE_PIXELS
+        .try_with(|expected| {
+            let refuse = || refusal(&PxFrameError::WindowNotFound { window_id });
+            if expected.pid != i64::from(pid) || expected.window_id != u64::from(window_id) {
+                return Err(refuse());
+            }
+            let frame = read(pid, window_id)?;
+            if expected.bounds != frame.bounds || expected.scale != frame.scale {
+                return Err(refuse());
+            }
+            Ok(frame)
+        })
+        .ok()
+}
+
 /// The live viewer already scales its normalized input against the current
 /// window bounds. Use the same WindowServer frame and backing scale to invert
 /// that transform without taking a second screenshot.
@@ -237,10 +296,17 @@ pub(super) fn is_live_viewer_input(args: &serde_json::Value, cursor_key: &str) -
 }
 
 pub(super) async fn resolve_input_frame(
+    args: &serde_json::Value,
     pid: i32,
     window_id: u32,
     live_viewer: bool,
 ) -> Result<WindowPxFrame, ToolResult> {
+    // Only the registry can stamp native pixels. Verify the exact owner,
+    // origin, size and scale again at use, even for two consecutive gestures
+    // in the same plan. Never substitute a new window or a different scale.
+    if let Some(result) = live_agent_frame(args, pid, window_id, resolve_live_input_frame) {
+        return result;
+    }
     if live_viewer {
         resolve_live_input_frame(pid, window_id)
     } else {
@@ -262,6 +328,63 @@ mod tests {
             },
             scale,
         }
+    }
+
+    #[tokio::test]
+    async fn live_pixels_require_both_the_registry_stamp_and_this_dispatch() {
+        let args = serde_json::json!({NATIVE_WINDOW_PIXELS_ARG: true});
+        let lookup = || live_agent_frame(&args, 14, 38, |_, _| Ok(frame(2.0)));
+        assert!(lookup().is_none());
+        with_live_window_pixels(14, 38, frame(2.0).bounds, 2.0, async {
+            for unmarked in [
+                serde_json::json!({}),
+                serde_json::json!({NATIVE_WINDOW_PIXELS_ARG: "true"}),
+            ] {
+                assert!(live_agent_frame(&unmarked, 14, 38, |_, _| unreachable!()).is_none());
+            }
+            tokio::task::yield_now().await;
+            let current = lookup().unwrap().unwrap();
+            assert_eq!(current.to_screen(60.0, 80.0), (130.0, 620.0, 30.0, 40.0));
+            assert!(tokio::spawn(async { LIVE_PIXELS.try_with(|_| ()).is_err() })
+                .await
+                .unwrap());
+            with_live_window_pixels(14, 39, frame(2.0).bounds, 2.0, async {
+                assert!(lookup().unwrap().is_err());
+            })
+            .await;
+            assert!(lookup().unwrap().is_ok());
+        })
+        .await;
+        assert!(lookup().is_none());
+    }
+
+    #[tokio::test]
+    async fn live_pixels_refuse_changed_or_missing_geometry_instead_of_reinterpreting_coordinates() {
+        let args = serde_json::json!({NATIVE_WINDOW_PIXELS_ARG: true});
+        with_live_window_pixels(14, 38, frame(1.0).bounds, 1.0, async {
+            for (pid, wid) in [(14, 39), (15, 38)] {
+                assert!(live_agent_frame(&args, pid, wid, |_, _| unreachable!())
+                    .unwrap()
+                    .is_err());
+            }
+            let missing = live_agent_frame(&args, 14, 38, |_, _| {
+                Err(refusal(&PxFrameError::WindowNotFound { window_id: 38 }))
+            });
+            assert!(missing.unwrap().is_err());
+            for field in 0..5 {
+                let mut current = frame(1.0);
+                match field {
+                    0 => current.bounds.x += 1.0,
+                    1 => current.bounds.y -= 1.0,
+                    2 => current.bounds.width += 1.0,
+                    3 => current.bounds.height += 1.0,
+                    _ => current.scale = 2.0,
+                }
+                assert!(live_agent_frame(&args, 14, 38, |_, _| Ok(current)).unwrap().is_err());
+            }
+            assert!(live_agent_frame(&args, 14, 38, |_, _| Ok(frame(1.0))).unwrap().is_ok());
+        })
+        .await;
     }
 
     #[test]

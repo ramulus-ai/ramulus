@@ -13,6 +13,7 @@ import { peerIdFromPrivateKey, peerIdFromPublicKey } from "@libp2p/peer-id";
 import { hasNoiseIkMagic, initiateNoiseIk, respondNoiseIk } from "./noise-ik.ts";
 import {
   encodeSessionFrame,
+  encodeSessionParts,
   hostFastAuthPayload,
   hostRegistrationPayload,
   isRelayHostId,
@@ -24,6 +25,7 @@ import {
   RELAY_CHALLENGE_PREFIX,
   RELAY_FRAME_BYTES,
   RELAY_HOST_FAST_AUTH_MAX_SKEW_MS,
+  RELAY_HOST_FRAME_BYTES,
   RELAY_HOST_OFFLINE_CODE,
   RELAY_PROTOCOL,
   RELAY_PROVISION_MAX_SKEW_MS,
@@ -386,6 +388,8 @@ export function openRelaySocket(
 
 export interface SocketStreamOptions {
   onActivity?: () => void;
+  /** Called only after the underlying channel accepted a binary message. */
+  onWireSend?: (bytes: number) => void;
   /** Optional handler for text control/keepalive messages (e.g. `"pong"` / `"ctrl:..."`) on the same WebSocket. */
   onTextMessage?: (text: string) => void;
   drainTimeoutMs?: number;
@@ -396,6 +400,8 @@ export interface SocketStreamOptions {
   /** Bound incoming messages separately when the two senders use different chunk sizes. */
   maxReceiveFrameBytes?: number;
 }
+
+type StreamWrite = Parameters<MessageStream["send"]>[0];
 
 interface DrainWaiter {
   resolve: () => void;
@@ -461,6 +467,7 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
   protected readonly frameBytes: number;
   protected readonly signal: AbortSignal;
   protected readonly onActivity: (() => void) | undefined;
+  private readonly onWireSend: SocketStreamOptions["onWireSend"];
   protected readonly drainTimeoutMs: number;
   protected readonly drainPollMs: number;
   private writeWindow = INITIAL_WRITE_WINDOW;
@@ -479,16 +486,20 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
     // SCTP message boundaries are independent of Noise records. Keep each
     // message small even on peers without SCTP message interleaving unless explicitly sized.
     this.frameBytes = options.frameBytes ?? (this.isDataChannel ? 16 * 1024 : RELAY_FRAME_BYTES);
+    if (!Number.isSafeInteger(this.frameBytes) || this.frameBytes <= 0)
+      throw new RangeError("Invalid Relay frame size");
     this.direction = direction;
     this.signal = signal;
     this.onActivity = options.onActivity;
+    this.onWireSend = options.onWireSend;
     this.drainTimeoutMs = options.drainTimeoutMs ?? DEFAULT_DRAIN_TIMEOUT_MS;
     this.drainPollMs = options.drainPollMs ?? DEFAULT_DRAIN_POLL_MS;
     this.maxWriteBufferLength = options.maxWriteBufferLength ?? RELAY_BUFFER_BYTES;
     signal.addEventListener("abort", this.cancel, { once: true });
   }
 
-  protected abstract encodeWireChunk(chunk: Uint8Array): Uint8Array<ArrayBuffer>;
+  protected readonly frameOverhead: number = 0;
+  protected abstract encodeWireChunk(chunk: StreamWrite): Uint8Array<ArrayBuffer>;
   protected abstract onTeardown(local: boolean): void;
 
   private get writable(): boolean {
@@ -523,31 +534,38 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
     if (type === "message") this.schedule();
   }
 
-  send(data: Parameters<MessageStream["send"]>[0]): boolean {
+  send(data: StreamWrite): boolean {
     if (!this.writable) throw new Error("Relay channel closed");
-    const bytes = data instanceof Uint8Array ? data : data.subarray();
-    if (this.writeQueue.length === 0 && this.socket.bufferedAmount + bytes.byteLength <= this.maxWriteBufferLength) {
-      for (let offset = 0; offset < bytes.length; offset += this.frameBytes) {
-        this.socket.send(this.encodeWireChunk(bytes.subarray(offset, offset + this.frameBytes)));
-      }
-      this.onActivity?.();
-      if (this.socket.bufferedAmount >= this.highWaterMark) {
-        this.writableNeedsDrain = true;
-        this.startDrainMonitor();
-        return false;
-      }
-      return true;
-    }
-
-    if (this.writeBufferLength + bytes.byteLength > this.hardWriteQueueLimit) {
+    const length = data.byteLength;
+    // Every physical Host frame consumes its own session prefix. Account
+    // for it before allocating or sending any part of this message.
+    const wireBytes = length + Math.ceil(length / this.frameBytes) * this.frameOverhead;
+    const enqueue = this.writeQueue.length > 0 || this.socket.bufferedAmount + wireBytes > this.maxWriteBufferLength;
+    if (enqueue && this.writeBufferLength + wireBytes > this.hardWriteQueueLimit) {
       const error = new Error("Relay output buffer full");
       this.abort(error);
       throw error;
     }
-    for (let offset = 0; offset < bytes.length; offset += this.frameBytes) {
-      const wire = this.encodeWireChunk(bytes.subarray(offset, offset + this.frameBytes));
-      this.writeQueue.push(wire);
-      this.writeBufferLength += wire.byteLength;
+    for (let offset = 0; offset < length; offset += this.frameBytes) {
+      const end = Math.min(offset + this.frameBytes, length);
+      const chunk =
+        length <= this.frameBytes
+          ? data
+          : data instanceof Uint8Array
+            ? data.subarray(offset, end)
+            : data.sublist(offset, end);
+      const wire = this.encodeWireChunk(chunk);
+      if (enqueue) {
+        this.writeQueue.push(wire);
+        this.writeBufferLength += wire.byteLength;
+      } else {
+        this.socket.send(wire);
+        this.onWireSend?.(wire.byteLength);
+      }
+    }
+    if (!enqueue) {
+      this.onActivity?.();
+      if (this.socket.bufferedAmount < this.highWaterMark) return true;
     }
     this.writableNeedsDrain = true;
     this.startDrainMonitor();
@@ -602,6 +620,7 @@ abstract class BaseRelayMessageStream extends TypedEventEmitter<MessageStreamEve
           this.writeBufferLength -= next.byteLength;
           try {
             this.socket.send(next);
+            this.onWireSend?.(next.byteLength);
           } catch (cause) {
             this.abort(new Error("Relay channel disconnected", { cause }));
             return;
@@ -855,11 +874,14 @@ export class SocketStream extends BaseRelayMessageStream {
     if (signal.aborted) this.cancel();
   }
 
-  protected override encodeWireChunk(chunk: Uint8Array): Uint8Array<ArrayBuffer> {
+  protected override encodeWireChunk(data: StreamWrite): Uint8Array<ArrayBuffer> {
+    const chunk = data instanceof Uint8Array ? data : data.subarray();
     if (chunk.buffer instanceof ArrayBuffer && chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength) {
       return chunk as Uint8Array<ArrayBuffer>;
     }
-    return chunk.slice();
+    // Buffer.slice() aliases the entire backing store. A channel may
+    // pass .buffer to its peer, so the frame must own exactly these bytes.
+    return Uint8Array.from(chunk);
   }
 
   private receive = (event: Event) => {
@@ -906,8 +928,10 @@ export class MuxedHostSessionStream extends BaseRelayMessageStream {
     if (signal.aborted) this.cancel();
   }
 
-  protected override encodeWireChunk(chunk: Uint8Array): Uint8Array<ArrayBuffer> {
-    return encodeSessionFrame(this.sid, chunk);
+  protected override readonly frameOverhead = RELAY_HOST_FRAME_BYTES - RELAY_FRAME_BYTES;
+
+  protected override encodeWireChunk(chunk: StreamWrite): Uint8Array<ArrayBuffer> {
+    return chunk instanceof Uint8Array ? encodeSessionFrame(this.sid, chunk) : encodeSessionParts(this.sid, chunk);
   }
 
   /** Deliver a demultiplexed binary Noise frame received for this `sid` on the Host WebSocket. */

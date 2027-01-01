@@ -517,11 +517,15 @@ export function redactGitUrlCredentials(raw: string): string {
 }
 
 function safeRepoBasename(raw: string | undefined): string {
-  const cleaned = (raw ?? "")
+  const segment = (raw ?? "")
     .trim()
     .replace(/\.git$/i, "")
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "");
+    .replace(/[^A-Za-z0-9._-]+/g, "-");
+  let start = 0;
+  let end = segment.length;
+  while (segment[start] === "-") start++;
+  while (end > start && segment[end - 1] === "-") end--;
+  const cleaned = segment.slice(start, end);
   if (!cleaned || cleaned === "." || cleaned === "..") return "repo";
   return cleaned;
 }
@@ -565,15 +569,16 @@ export function normalizeGitCloneInput(raw: string): NormalizedGitCloneInput {
   while (trimmed.startsWith("`")) trimmed = trimmed.slice(1);
   while (trimmed.endsWith("`")) trimmed = trimmed.slice(0, -1);
   trimmed = trimmed.trim();
-  if ((trimmed.startsWith('"') && trimmed.endsWith('"')) || (trimmed.startsWith("'") && trimmed.endsWith("'"))) {
-    trimmed = trimmed.slice(1, -1).trim();
-  }
+  // Only unwrap a single quoted value. A command can quote the executable and URL separately.
+  if (/^(?:"[^"]*"|'[^']*')$/.test(trimmed)) trimmed = trimmed.slice(1, -1).trim();
 
   let parsedBranch: string | null = null;
   let parsedDepth: number | null = null;
 
-  if (/^git\s+clone(?:\s|$)/i.test(trimmed)) {
-    const tokens = tokenizeCloneCommand(trimmed).slice(2);
+  const command = tokenizeCloneCommand(trimmed);
+  const start = command[0] === "&" ? 1 : 0;
+  if (/(?:^|[\\/])git(?:\.exe)?$/i.test(command[start] ?? "") && command[start + 1]?.toLowerCase() === "clone") {
+    const tokens = command.slice(start + 2);
     let urlToken: string | null = null;
     for (let i = 0; i < tokens.length; i++) {
       const tok = tokens[i];
@@ -693,11 +698,13 @@ export function normalizeGitCloneInput(raw: string): NormalizedGitCloneInput {
     };
   }
 
-  const strippedQuery = /^https?:\/\//i.test(trimmed) ? trimmed.replace(/[?#].*$/, "") : trimmed;
-  const lastSeg = strippedQuery
-    .replace(/\/+$/, "")
-    .split(/[/:\\]/)
-    .pop();
+  const query = /^https?:\/\//i.test(trimmed) ? trimmed.search(/[?#]/) : -1;
+  const strippedQuery = query < 0 ? trimmed : trimmed.slice(0, query);
+  let end = strippedQuery.length;
+  while (end > 0 && (strippedQuery[end - 1] === "/" || strippedQuery[end - 1] === "\\")) end--;
+  let segmentStart = end;
+  while (segmentStart > 0 && !"/:\\".includes(strippedQuery.charAt(segmentStart - 1))) segmentStart--;
+  const lastSeg = strippedQuery.slice(segmentStart, end);
   return {
     url: strippedQuery,
     displayUrl: redactGitUrlCredentials(strippedQuery),

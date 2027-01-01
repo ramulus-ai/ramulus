@@ -9,6 +9,7 @@ export const contextKey = (id: string) => `context:${id}`;
 export const goalKey = (id: string) => `goal:${id}`;
 export const termKey = (terminalId: string) => `term:${terminalId}`;
 export const browserKey = (sessionId: string) => `browser:${sessionId}`;
+export const devicesKey = (hostKey: string) => `devices:${hostKey}`;
 export const computerKey = (sessionId: string) => `computer:${sessionId}`;
 export const graphKey = (coordinationId: string) => `graph:${coordinationId}`;
 export const fileKey = (ws: string, path: string) => `file:${ws}:${path}`;
@@ -50,6 +51,8 @@ export function wsAndRest(key: string): { ws: string; rest: string } {
 export { keyArg, keyType };
 
 export const FLEX_TYPES = new Set([
+  "plugin",
+  "team",
   "agent",
   "new",
   "file",
@@ -60,5 +63,6 @@ export const FLEX_TYPES = new Set([
   "goal",
   "browser",
   "computer",
+  "devices",
   "graph",
 ]);

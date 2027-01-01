@@ -1,21 +1,60 @@
-// Keep native inference out of the Host event loop. Only the adapter ships with Ramulus.
-// It links against the same managed Sherpa shared libraries as the command-line fallback.
+// Keep native inference out of the Host event loop. The standalone npm Host ships
+// only the adapter, while platform packages can provide their own shared libraries.
 import { type ChildProcess, spawn } from "node:child_process";
+import { readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
 
-export function resolveSherpaAddon(): string | null {
-  const platform = process.platform === "win32" ? "win" : process.platform;
+export interface SherpaAddonInfo {
+  readonly path: string;
+  readonly dir: string;
+  readonly version: string | null;
+  readonly hasBundledLibs: boolean;
+}
+
+const sharedLibs: Partial<Record<NodeJS.Platform, string[]>> = {
+  darwin: ["libsherpa-onnx-c-api.dylib", "libonnxruntime.dylib"],
+  linux: ["libsherpa-onnx-c-api.so", "libonnxruntime.so"],
+  win32: ["sherpa-onnx-c-api.dll", "onnxruntime.dll"],
+};
+
+export function resolveSherpaAddonInfo(
+  platform: NodeJS.Platform = process.platform,
+  arch: string = process.arch,
+): SherpaAddonInfo | null {
+  const name = `sherpa-onnx-${platform === "win32" ? "win" : platform}-${arch}`;
+  let path: string;
   try {
-    return createRequire(import.meta.url).resolve(`sherpa-onnx-${platform}-${process.arch}/sherpa-onnx.node`);
+    path = createRequire(import.meta.url).resolve(`${name}/sherpa-onnx.node`);
   } catch {
     return null;
   }
+  return inspectSherpaAddon(path, platform);
+}
+
+export function inspectSherpaAddon(path: string, platform: NodeJS.Platform): SherpaAddonInfo {
+  const dir = dirname(path);
+  let version: string | null = null;
+  try {
+    const pkg = JSON.parse(readFileSync(join(dir, "package.json"), "utf8"));
+    if (typeof pkg?.version === "string" && pkg.version) version = pkg.version;
+  } catch {
+    // An unpacked bridge may lack package metadata.
+  }
+  let hasBundledLibs = false;
+  try {
+    hasBundledLibs = sharedLibs[platform]?.every((lib) => statSync(join(dir, lib)).isFile()) ?? false;
+  } catch {
+    // Missing or inaccessible libraries require a matching managed runtime.
+  }
+  return { path, dir, version, hasBundledLibs };
 }
 
 type Job =
   | { key: string; index: number; pcm: string; final: boolean }
   | { wav: string }
+  | { pcm16: string }
   | { output: string; text: string; sid: number };
 interface WorkerOptions {
   addon: string;
@@ -44,6 +83,11 @@ function decode(stream, audio, final) {
   while (api.isOnlineStreamReady(model,stream)) api.decodeOnlineStream(model,stream);
   return api.getOnlineStreamResultAsJson(model,stream);
 }
+function pcm16(bytes) {
+  const samples=new Float32Array(bytes.length/2);
+  for(let i=0;i<samples.length;i++) samples[i]=bytes.readInt16LE(i*2)/32768;
+  return {sampleRate:16000,samples};
+}
 function preview(job) {
   const now=Date.now();
   if (job.index===0 && !streams.has(job.key) && streams.size<8) {
@@ -54,12 +98,11 @@ function preview(job) {
   const bytes=Buffer.from(job.pcm,"base64");
   s.count+=bytes.length;
   if (s.count>32000*60) {streams.delete(job.key);return "";}
-  const samples=new Float32Array(bytes.length/2);
-  for(let i=0;i<samples.length;i++) samples[i]=bytes.readInt16LE(i*2)/32768;
+
   s.index++;
   s.last=now;
   if(job.final) streams.delete(job.key);
-  return decode(s.handle,{sampleRate:16000,samples},job.final);
+  return decode(s.handle,pcm16(bytes),job.final);
 }
 process.on("message", (job) => {
   if (job.discard) {
@@ -76,9 +119,10 @@ process.on("message", (job) => {
       if (!model) throw Error();
     } else if(online) {
       result = job.wav ? decode(api.createOnlineStream(model),api.readWave(job.wav,false),true) : preview(job);
-    } else if (job.wav) {
+    } else if (job.wav || job.pcm16) {
       const stream = api.createOfflineStream(model);
-      api.acceptWaveformOffline(stream, api.readWave(job.wav, false));
+      const audio = job.wav ? api.readWave(job.wav, false) : pcm16(Buffer.from(job.pcm16, "base64"));
+      api.acceptWaveformOffline(stream, audio);
       api.decodeOfflineStream(model, stream);
       result = api.getOfflineStreamResultAsJson(stream);
     } else {
@@ -99,6 +143,33 @@ interface Session {
   child: ChildProcess;
   key: string;
   closed: Promise<void>;
+  diagnostic: () => string;
+}
+
+function captureDiagnostic(child: ChildProcess) {
+  const limit = 2048;
+  let tail: Buffer = Buffer.alloc(0);
+  child.stderr
+    ?.on("error", () => {})
+    .on("data", (chunk: Buffer) => {
+      const end = chunk.subarray(-limit);
+      const keep = Math.min(tail.length, limit - end.length);
+      tail = Buffer.concat([tail.subarray(tail.length - keep), end]);
+    });
+  return () => {
+    // Native libraries can echo input or recognition results. Only forward known
+    // diagnostic fragments, never raw lines, IPC payloads or exception messages.
+    const stderr = tail.toString();
+    const fragments = [
+      stderr.match(
+        /ERR_DLOPEN_FAILED|MODULE_NOT_FOUND|undefined symbol|library not loaded|cannot open shared object file|symbol not found/i,
+      ),
+      stderr.match(/(?:lib)?(?:sherpa-onnx-c-api|onnxruntime)\.(?:so|dylib|dll)/i),
+      stderr.match(/(?:offline|online)-recognizer\.cc:Validate:\d{1,6}/),
+      stderr.match(/Please use --decoding-method=modified_beam_search if you provide --hotwords-file/),
+    ];
+    return fragments.flatMap((match) => (match ? [match[0]] : [])).join(" ");
+  };
 }
 
 function exchange(child: ChildProcess, message: object, signal: AbortSignal): Promise<string> {
@@ -137,6 +208,7 @@ function exchange(child: ChildProcess, message: object, signal: AbortSignal): Pr
 export class SherpaWorker {
   #session: Session | null = null;
   #idle?: NodeJS.Timeout;
+  readonly #retained = new Map<string, number>();
   #tail: Promise<unknown> = Promise.resolve();
   #count = 0;
   #retryAt = 0;
@@ -144,6 +216,38 @@ export class SherpaWorker {
 
   get available() {
     return Date.now() >= this.#retryAt && !this.#lifetime.signal.aborted;
+  }
+
+  // A silent microphone is still a live consumer. Keep only a matching
+  // resident model. A configuration change, reset or shutdown always wins.
+  retain(config: WorkerOptions["config"], lifetime: AbortSignal): boolean {
+    lifetime.throwIfAborted();
+    const key = JSON.stringify(config);
+    this.#retained.set(key, (this.#retained.get(key) ?? 0) + 1);
+    lifetime.addEventListener(
+      "abort",
+      () => {
+        const count = this.#retained.get(key) ?? 0;
+        if (count > 1) this.#retained.set(key, count - 1);
+        else {
+          this.#retained.delete(key);
+          if (this.#session?.key === key && !this.#count) this.#scheduleIdle();
+        }
+      },
+      { once: true },
+    );
+    if (this.#session?.key !== key) return false;
+    clearTimeout(this.#idle);
+    return this.available && !this.#count && this.#session.child.connected;
+  }
+
+  #scheduleIdle() {
+    clearTimeout(this.#idle);
+    if (!this.#session || this.#retained.has(this.#session.key)) return;
+    this.#idle = setTimeout(() => {
+      void this.#terminate();
+    }, 60_000);
+    this.#idle.unref();
   }
 
   discardPreview(key: string): void {
@@ -170,6 +274,7 @@ export class SherpaWorker {
         const preview = job && "pcm" in job;
         const deadline = AbortSignal.timeout(preview ? 45_000 : job ? 120_000 : 30_000);
         const stop = AbortSignal.any(signal && !preview ? [signal, lifetime, deadline] : [lifetime, deadline]);
+        let phase = "initialization";
         try {
           if (this.#session?.key !== key || !this.#session.child.connected) {
             await this.#terminate();
@@ -180,29 +285,30 @@ export class SherpaWorker {
                 ...stripHostInternalChildEnv(options.env, ["NODE_OPTIONS", "NODE_PATH"]),
                 ...(process.versions.electron && { ELECTRON_RUN_AS_NODE: "1" }),
               },
-              stdio: ["ignore", "ignore", "ignore", "ipc"],
+              stdio: ["ignore", "ignore", "pipe", "ipc"],
             });
             child.on("error", () => {});
             const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
-            this.#session = { child, key, closed };
+            this.#session = { child, key, closed, diagnostic: captureDiagnostic(child) };
             await exchange(child, { config: options.config }, stop);
           }
-          const value = job && !signal?.aborted ? await exchange(this.#session.child, job, stop) : "";
-          this.#idle = setTimeout(() => {
-            void this.#terminate();
-          }, 60_000);
-          this.#idle.unref();
-          return value;
+          phase = "execution";
+          return job && !signal?.aborted ? await exchange(this.#session.child, job, stop) : "";
         } catch {
+          const session = this.#session;
           await this.#terminate();
           stop.throwIfAborted();
+          if (!signal?.aborted) {
+            const detail = session?.diagnostic();
+            console.warn(`Sherpa worker ${phase} failed${detail ? `: ${detail}` : ""}`);
+          }
           // A missing/incompatible native library must not add a failed spawn to every request.
           this.#retryAt = Date.now() + 60_000;
           return null;
         }
       })
       .finally(() => {
-        this.#count--;
+        if (--this.#count === 0) this.#scheduleIdle();
       });
     this.#tail = task.catch(() => {});
     const value = await task;

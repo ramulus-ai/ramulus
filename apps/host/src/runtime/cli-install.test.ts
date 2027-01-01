@@ -7,6 +7,7 @@ import {
   mkdtempSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -492,6 +493,11 @@ describe("CLI PATH installation service", () => {
           expect(installed.status.computer.command).toBe(commandFor(channel));
           expect(installed.status.computer.targetPath).toBe(targets[channel]);
           expect(readlinkSync(targets[channel])).toBe(sources[channel]);
+          const viaShim = inspectCliInstallStatus({
+            ...options[channel],
+            env: { ...options[channel].env, RAMULUS_COMPUTER_BIN: targets[channel] },
+          });
+          expect(viaShim.computer.sourcePath).toBe(realpathSync(sources[channel]));
         }
 
         for (const channel of ["stable", "nightly"] as const) {
@@ -527,6 +533,44 @@ describe("CLI PATH installation service", () => {
       }
     },
   );
+
+  it("resolves Windows install directories and command precedence with mixed-case environment keys", () => {
+    const root = makeTmp("Windows install ");
+    const local = join(root, "Local Apps");
+    const dir = join(local, "Ramulus", "bin");
+    const earlier = join(root, "before");
+    mkdirSync(join(earlier, "ramulus.exe"), { recursive: true });
+    writeFileSync(join(earlier, "ramulus"), "#!/bin/sh\n");
+    const options = {
+      platform: "win32" as const,
+      distribution: "stable" as const,
+      dataDir: join(root, "data"),
+      cliEntry: join(root, "cli", "main.mjs"),
+      env: {
+        LocalAppData: local,
+        UserProfile: root,
+        HOME: join(root, "other"),
+        path: [earlier, dir].join(";"),
+        PathExt: ".COM;.EXE;.BAT;.CMD",
+      },
+    };
+    const result = installCliToPath(options, { includeComputer: false });
+    expect(result.status.installDir).toBe(dir);
+    expect(result.status.installDirOnPath).toBe(true);
+    expect(result.status.ramulus.status).toBe("installed");
+    const disabled = inspectCliInstallStatus({ ...options, env: { ...options.env, PathExt: ".COM;.EXE" } });
+    expect(disabled.installDirOnPath).toBe(true);
+    expect(disabled.ramulus).toMatchObject({ onPath: false, resolvedPath: null });
+    expect(disabled.pathHint).toContain("PATHEXT");
+    const native = join(dir, "ramulus.exe");
+    writeFileSync(native, "other executable");
+    expect(inspectCliInstallStatus(options).ramulus).toMatchObject({ status: "shadowed", resolvedPath: native });
+    expect(inspectCliInstallStatus({ ...options, env: { ...options.env, PathExt: ".CMD;.EXE" } }).ramulus.status).toBe(
+      "installed",
+    );
+    uninstallCliFromPath(options);
+    expect(readFileSync(native, "utf8")).toBe("other executable");
+  });
 
   it("uses channel-specific Windows wrappers in a shared install-directory override", () => {
     type Channel = "stable" | "nightly";
@@ -634,6 +678,12 @@ describe("CLI PATH installation service", () => {
 
     const computerTarget = join(installDir, "ramulus-computer");
     symlinkSync(nightlyComputer, computerTarget);
+    const foreignSource = inspectCliInstallStatus({
+      ...stableOptions,
+      env: { ...stableOptions.env, RAMULUS_COMPUTER_BIN: computerTarget },
+    });
+    expect(foreignSource.computer.sourcePath).toBe(stableComputer);
+    expect(foreignSource.computer.status).toBe("conflict");
     const legacyStatus = inspectCliInstallStatus(stableOptions);
     expect(legacyStatus.computer.status).toBe("conflict");
     expect(legacyStatus.computer.managedByRamulus).toBe(false);

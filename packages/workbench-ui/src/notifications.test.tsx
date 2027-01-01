@@ -178,6 +178,35 @@ describe("Notifications & multi-platform deep-link / routing upgrades", () => {
     store.stop();
   });
 
+  it.each(["web", "mobile"] as const)(
+    "keeps synthetic %s data off the app icon, including on unmount",
+    async (kind) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client, { treeCacheKey: null });
+      const setBadgeCount = vi.fn(async (_count: number) => {});
+      const platform = { ...webPlatform(), kind, notifications: { setBadgeCount } };
+      const view = render(<Workbench store={store} platform={platform} storageKey={null} synthetic />);
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        // Leave the page mounted past the 120 ms badge debounce before checking cleanup.
+        await act(async () => {
+          await new Promise((resolve) => setTimeout(resolve, 150));
+        });
+        expect(setBadgeCount).not.toHaveBeenCalled();
+        view.unmount();
+        expect(setBadgeCount).not.toHaveBeenCalled();
+
+        const live = render(<Workbench store={store} platform={platform} storageKey={null} />);
+        await waitFor(() => expect(setBadgeCount.mock.calls.some(([count]) => count > 0)).toBe(true));
+        live.unmount();
+        expect(setBadgeCount).toHaveBeenLastCalledWith(0);
+      } finally {
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("updates PWA app badge without adding a count prefix to document.title", async () => {
     const prevTitle = document.title;
     const setAppBadge = vi.fn(async () => {});
@@ -607,6 +636,77 @@ describe("useAgentNotifications foreground routing, coalescing & host.alert quie
       }),
     );
     ctx.unmount();
+  });
+
+  it.each([true, false])(
+    "keeps a dropped stream quiet during background grace, even with a transport error (directory %s)",
+    (directory) => {
+      vi.useFakeTimers();
+      vi.setSystemTime(100_000);
+      const ctx = mountNotificationHarness({ platformKind: "desktop", sound: false });
+      vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+      const update = (connection: HostState["connection"], silentReconnectGrace: boolean) => {
+        const source = {
+          key: "h-1",
+          name: "Host",
+          connection,
+          enabled: true,
+          silentReconnectGrace,
+          error: "Failed to fetch",
+        };
+        act(() =>
+          ctx.mockHost.update({
+            connection,
+            silentReconnectGrace,
+            connectionError: source.error,
+            hostSources: directory ? ([source] as NonNullable<HostState["hostSources"]>) : [],
+          }),
+        );
+      };
+      update("reconnecting", true);
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(ctx.notify).not.toHaveBeenCalled();
+      update("reconnecting", false);
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      update("unauthorized", false);
+      act(() => {
+        vi.advanceTimersByTime(30_000);
+      });
+      expect(ctx.notify).toHaveBeenCalledTimes(1);
+      expect(ctx.notify).toHaveBeenCalledWith(expect.objectContaining({ priority: "urgent", hostId: "h-1" }));
+      ctx.unmount();
+    },
+  );
+
+  it.each([true, false])("does not report intentional suspension as a Host outage (directory %s)", (directory) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(100_000);
+    const ctx = mountNotificationHarness({ platformKind: "mobile", sound: false });
+    vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    const update = (connection: HostState["connection"]) => {
+      const silentReconnectGrace = connection !== "unauthorized";
+      const source = { key: "h-1", name: "Host", connection, enabled: true, silentReconnectGrace, error: null };
+      act(() => {
+        ctx.mockHost.update({
+          connection,
+          silentReconnectGrace,
+          connectionError: null,
+          hostSources: directory ? ([source] as NonNullable<HostState["hostSources"]>) : [],
+        });
+      });
+    };
+    update("reconnecting");
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(ctx.notify).not.toHaveBeenCalled();
+    update("connecting");
+    update("unauthorized");
+    expect(ctx.notify).toHaveBeenCalledWith(expect.objectContaining({ priority: "urgent", hostId: "h-1" }));
   });
 
   it("keeps foreground non-urgent host.alert suppressed while still alerting on urgent unauthorized transitions", () => {

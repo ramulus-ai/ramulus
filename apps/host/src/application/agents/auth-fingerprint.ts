@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { miniMaxConfigDir } from "@ramulus/agents";
+import { miniMaxConfigDir, parseAgyDirArgs } from "@ramulus/agents";
 import type { Agent, ExecutorId } from "@ramulus/core";
 import type { ResolvedAgentLaunchAuth } from "./auth-resolver.ts";
 
@@ -23,7 +23,11 @@ function statSig(path: string): string {
  * Returns the small set of native auth/gateway config paths whose modification indicates
  * that an external tool or CLI login switched accounts or gateways for `executor`.
  */
-export function nativeAuthWatchPaths(executor: ExecutorId, env: NodeJS.ProcessEnv): string[] {
+export function nativeAuthWatchPaths(
+  executor: ExecutorId,
+  env: NodeJS.ProcessEnv,
+  extraArgs: readonly string[] = [],
+): string[] {
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
   const xdgConfig = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
   const xdgData = env.XDG_DATA_HOME?.trim() || join(home, ".local", "share");
@@ -53,14 +57,14 @@ export function nativeAuthWatchPaths(executor: ExecutorId, env: NodeJS.ProcessEn
       ];
     }
     case "agy": {
-      const appData = env.ANTIGRAVITY_APP_DATA_DIR?.trim() || join(home, ".gemini", "antigravity-cli");
+      const { appDataPath: appData, geminiHome } = parseAgyDirArgs(env, extraArgs);
       return [
         join(appData, "antigravity-oauth-token"),
         join(appData, "auth.json"),
         join(appData, "user_settings.pb"),
         join(appData, "settings.json"),
-        join(home, ".gemini", "jetski-standalone-oauth-token"),
-        join(home, ".gemini", "oauth_creds.json"),
+        join(geminiHome, "jetski-standalone-oauth-token"),
+        join(geminiHome, "oauth_creds.json"),
       ];
     }
     case "opencode":
@@ -220,6 +224,7 @@ export function computeAuthSessionFingerprint(input: {
   const hash = createHash("sha256");
   hash.update(`v1\0${input.executor}\0${input.authEpoch}\0`);
   hash.update(JSON.stringify(input.authBindingOverride ?? null));
+  hash.update(JSON.stringify(input.launchAuth.accountRoute ?? null));
   hash.update("\0");
   hash.update(input.launchAuth.binaryOverride ?? "");
   hash.update("\0");
@@ -233,7 +238,7 @@ export function computeAuthSessionFingerprint(input: {
     hash.update("\0");
   }
   const mergedEnv: NodeJS.ProcessEnv = { ...input.baseEnv, ...input.launchAuth.env };
-  const watchPaths = nativeAuthWatchPaths(input.executor, mergedEnv);
+  const watchPaths = nativeAuthWatchPaths(input.executor, mergedEnv, input.launchAuth.extraArgs);
   for (const p of watchPaths) {
     hash.update(p);
     hash.update(":");

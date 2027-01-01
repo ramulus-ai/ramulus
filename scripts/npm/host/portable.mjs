@@ -109,7 +109,7 @@ export function portable(out, version, runtime) {
       if (npm.bin?.[command] !== entry || !read(join(npmDir, entry))) throw new Error(`Missing ${entry}`);
       writeFileSync(join(dir, "bin", command), npmLauncher(command), { mode: 0o755, flag: "wx" });
     }
-    for (const tool of ["uv", "uvx", "rg"]) symlinkSync(`../runtimes/bin/${tool}`, join(dir, "bin", tool));
+    for (const tool of ["uv", "uvx", "rg", "jq"]) symlinkSync(`../runtimes/bin/${tool}`, join(dir, "bin", tool));
     writeFileSync(join(dir, bin), launcher, { mode: 0o755, flag: "wx" });
     writeFileSync(join(dir, `${bin}.service`), unit.replaceAll("ramulus-host", bin), { flag: "wx" });
     tar("-czf", file, "--owner=0", "--group=0", "-C", stage, bin);

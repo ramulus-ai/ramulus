@@ -1,11 +1,15 @@
 // Composer capability gating: which controls an executor supports natively. Nothing is assumed:
 // a control the Agent cannot express is disabled with the reason (docs/en/architecture/native-capabilities.md).
 import {
+  type AgentProfile,
   type ExecutorInfo,
   effectivePermissionMode,
   type ModelOption,
+  matchModelOption,
   type PermissionMode,
   permissionModeAvailable,
+  rawExecutorKey,
+  resolveCatalogEffort,
   sortByExecutorOrder,
   splitFastEffortToken,
 } from "@ramulus/core";
@@ -77,8 +81,23 @@ export function executorGate(exec: ExecutorInfo | undefined): Gate {
   return { enabled: false, reason: readinessReason(exec), detail: exec.readiness.message };
 }
 
-export function composerGates(exec: ExecutorInfo | undefined, ctx: { running: boolean }): ComposerGates {
-  const send = executorGate(exec);
+export function composerGates(
+  exec: ExecutorInfo | undefined,
+  ctx: {
+    running: boolean;
+    accountProfile?: Pick<AgentProfile, "executor" | "lastAccountSummary"> | undefined;
+  },
+): ComposerGates {
+  // The executor inventory describes the default login. Only a verified matching profile
+  // can satisfy a missing login, never a missing binary or a capability restriction.
+  const account =
+    exec && ctx.accountProfile?.executor === rawExecutorKey(exec.id) ? ctx.accountProfile.lastAccountSummary : null;
+  const send =
+    exec?.readiness.status === "needs-login" &&
+    account &&
+    (account.status === "active" || account.status === "available")
+      ? { enabled: true, reason: null }
+      : executorGate(exec);
   const caps = exec?.capabilities;
   const permission = Object.fromEntries(
     PERMISSION_MODES.map((m): [PermissionMode, Gate] => [
@@ -139,9 +158,8 @@ export function modelHasKnownEfforts(model: ModelOption | null | undefined): boo
 
 export function defaultModel(exec: ExecutorInfo | undefined): { model: string | null; effort: string | null } {
   const models = exec?.readiness.models ?? [];
-  const m = reasoningOptions(models.find((x) => x.isDefault) ?? models[0]);
-  const needsDynamic = Boolean(exec?.capabilities.modelEffortOptions && !modelHasKnownEfforts(m));
-  return { model: m?.id ?? null, effort: needsDynamic ? null : (m?.defaultEffort ?? null) };
+  const m = reasoningOptions(models.find((x) => x.isDefault));
+  return { model: m?.id ?? null, effort: resolveCatalogEffort(m, null) };
 }
 
 /** Whether the lightning toggle is available for this executor and model. */
@@ -168,35 +186,21 @@ export function reasoningOptions<T extends Pick<ModelOption, "efforts" | "defaul
   };
 }
 
-/** Matches a native or legacy effort value (e.g. "none", "default", "high-fast") against canonical `efforts`. */
-export function matchCatalogEffort(efforts: readonly string[], effort: string | null | undefined): string | null {
-  if (!effort || efforts.length === 0) return null;
-  if (efforts.includes(effort)) return effort;
-  const canonical = splitFastEffortToken(effort).effort;
-  if (canonical && efforts.includes(canonical)) return canonical;
-  return null;
-}
+export { matchCatalogEffort } from "@ramulus/core";
 
-/** Resolves the model and effort to show, keeping an explicit choice only when the catalog still offers it. */
+/** Preview supported levels when known. An incomplete catalog cannot invalidate an explicit choice. */
 export function resolveModel(
   exec: ExecutorInfo | undefined,
   model: string | null,
   effort: string | null,
 ): { model: ModelOption | null; modelId: string | null; effort: string | null } {
   const models = exec?.readiness.models ?? [];
-  const m = reasoningOptions(
-    models.find((x) => x.id === model) ?? (model ? null : (models.find((x) => x.isDefault) ?? models[0] ?? null)),
-  );
-  if (!m && model && exec?.readiness.modelsOmitted) {
-    return { model: null, modelId: model, effort };
+  const option = reasoningOptions(model ? matchModelOption(model, models) : models.find((x) => x.isDefault));
+  const m = !model && option?.nativeDefaultEffort ? { ...option, defaultEffort: option.nativeDefaultEffort } : option;
+  if (!m || !modelHasKnownEfforts(m)) {
+    return { model: m ?? null, modelId: m?.id ?? model, effort };
   }
-  if (exec?.capabilities.modelEffortOptions && !modelHasKnownEfforts(m)) {
-    return { model: m, modelId: m?.id ?? model, effort };
-  }
-  const efforts = m?.efforts ?? [];
-  const matched = matchCatalogEffort(efforts, effort);
-  const e = matched ?? m?.defaultEffort ?? efforts[Math.floor((efforts.length - 1) / 2)] ?? null;
-  return { model: m ?? null, modelId: m?.id ?? model, effort: efforts.length ? e : null };
+  return { model: m, modelId: m.id, effort: resolveCatalogEffort(m, effort) };
 }
 
 function isDisconnectedBuiltInExecutor(exec: ExecutorInfo): boolean {

@@ -23,7 +23,17 @@ import {
   DEFAULT_COMPUTER_SETTINGS,
   splitHostScope,
 } from "@ramulus/core";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type MouseEventHandler,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { classifyUserError } from "../errors.ts";
 import { runCommand, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
@@ -38,7 +48,7 @@ import { isShellResizing } from "../shell/resize-phase.ts";
 import { useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
-import { formatRouteLabel, formatRttMs } from "../workbench/HostChip.tsx";
+import { ViewerPanSurface, ViewerZoom } from "../ui/ViewerZoom.tsx";
 import { browserKey, computerKey } from "../workbench/keys.ts";
 import { usePageHidden } from "../workbench/use-now.ts";
 import { useVoiceDictation, useVoiceLevels } from "../workbench/use-voice-dictation.ts";
@@ -52,6 +62,7 @@ import { ComputerKeyboardSheet } from "./ComputerKeyboardSheet.tsx";
 import { ComputerTutorialOverlay } from "./ComputerTutorialOverlay.tsx";
 import { openComputerWizard } from "./ComputerWizard.tsx";
 import { type ComputerAudioPlayer, createComputerAudioPlayer } from "./computer-audio.ts";
+import { EndSessionButton } from "./EndSessionButton.tsx";
 import {
   activeStickyModifierList,
   consumeLatchedModifiers,
@@ -70,12 +81,15 @@ import {
   recordSessionThumbnail,
   resolveRemoteOsKind,
 } from "./host-helpers.ts";
+import { useLiveCapsule, useLiveCapsuleOwner } from "./live-capsule.ts";
+import { LiveInput } from "./live-input.ts";
 import { liveStartOptions } from "./live-notes.ts";
 import { warmLiveAgent } from "./live-warm.ts";
 import { prepareVideoTrack } from "./prepare-video-track.ts";
 import { StopProgressTracker } from "./stop-progress.ts";
 import { useLiveAudio } from "./use-live-audio.ts";
 import { useLiveTask } from "./use-live-task.tsx";
+import { type GuideUpdate, useViewerAnnotations } from "./ViewerAnnotations.tsx";
 import { computerFramePoint, computerFrameRect } from "./viewport-geometry.ts";
 
 const EMPTY_SOURCES: readonly HostSourceSummary[] = [];
@@ -167,6 +181,7 @@ export function ComputerStageView({
   const denied = hostConnection === "unauthorized" || !hostCanViewComputer(hostSource) || hostSource?.enabled === false;
   const session = denied ? null : currentSession;
   const targetId = session?.targetId;
+  const targetKind = session?.target.kind;
   const viewKey = JSON.stringify([hostSource?.key, sessionId, targetId]);
   const [terminalView, setTerminalView] = useState<{ key: string; denied: boolean } | null>(null);
   const terminal = terminalView?.key === viewKey ? terminalView : null;
@@ -179,7 +194,16 @@ export function ComputerStageView({
 
   const [lease, setLease] = useState<ComputerInputLease | null>(null);
   const quality = session?.qualityPreset ?? settings.streaming.qualityPreset;
-  const geometryEpoch = session?.target.geometryEpoch ?? 0;
+  // A targeted refresh can beat the session projection after a resize. Use
+  // only its geometry. Control and lease state still come from the projection.
+  const [refreshedTarget, setRefreshedTarget] = useState<{ key: string; target: ComputerTarget } | null>(null);
+  const geometry =
+    session && refreshedTarget?.key === viewKey && refreshedTarget.target.geometryEpoch > session.target.geometryEpoch
+      ? refreshedTarget.target
+      : session?.target;
+  const geometryEpoch = geometry?.geometryEpoch ?? 0;
+  const currentEpoch = useRef(geometryEpoch);
+  const geometryRecovery = useRef<{ reject(epoch: number): void; resume(): void } | null>(null);
   const [transport, setTransport] = useState<string>(session?.transport ?? "none");
   const [relayLite, setRelayLite] = useState(false);
   const [mediaMode, setMediaMode] = useState<"direct" | "turn">("direct");
@@ -188,10 +212,11 @@ export function ComputerStageView({
   const [annotating, setAnnotating] = useState<{ dataUrl: string; width: number; height: number } | null>(null);
   const [stickyModifiers, setStickyModifiers] = useState<StickyModifiersMap>(DEFAULT_STICKY_MODIFIERS);
   const [dragLocked, setDragLocked] = useState(false);
+  const [panning, setPanning] = useState(false);
   const [zoomPan, setZoomPan] = useState({ zoom: 1, panX: 0, panY: 0 });
   const cameraTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const viewportBoxRef = useRef<HTMLDivElement>(null);
-  const updateZoomPan = useCallback((zoom: number, panX: number, panY: number) => {
+  const updateZoomPan = useCallback((zoom: number, panX: number, panY: number, immediate = false) => {
     const style = viewportBoxRef.current?.style;
     const transform =
       zoom === 1 && panX === 0 && panY === 0 ? "" : `translate3d(${panX * 100}%, ${panY * 100}%, 0) scale(${zoom})`;
@@ -206,7 +231,7 @@ export function ComputerStageView({
       );
     };
     // Keep the canvas and its overlays on the same compositor transform during a gesture.
-    if (transform) cameraTimer.current = setTimeout(commit, 100);
+    if (transform && !immediate) cameraTimer.current = setTimeout(commit, 100);
     else commit();
   }, []);
   useEffect(
@@ -232,7 +257,6 @@ export function ComputerStageView({
             target: session?.target.label ?? sessionId,
           })
         : null;
-  const [captionExpanded, setCaptionExpanded] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [statusUnknown, setStatusUnknown] = useState(false);
   const liveStatusReader = useRef<{ retry(): void; invalidate(): void } | null>(null);
@@ -258,10 +282,19 @@ export function ComputerStageView({
   const [liveTelemetry, setLiveTelemetry] = useState<ComputerStreamTelemetry | null>(null);
   const [diagHudOpen, setDiagHudOpen] = useState(false);
   const [remotePlatform, setRemotePlatform] = useState<string | null>(null);
+  const [viewerGuideHost, setViewerGuideHost] = useState<typeof computer | null>(null);
+  const viewerAnnotations = viewerGuideHost === computer;
   const [hostTargets, setHostTargets] = useState<ComputerTarget[]>([]);
   const [pointerLocked, setPointerLocked] = useState(false);
   const [coPilotOpen, setCoPilotOpen] = useState(false);
   const [controlCenterOpen, setControlCenterOpen] = useState(false);
+  const openControlCenter = (trigger: HTMLButtonElement) => {
+    // Pointer activation does not focus buttons on every platform. Remember the right return target.
+    trigger.focus({ preventScroll: true });
+    setCoPilotOpen(false);
+    setKeyboardSheetOpen(false);
+    setControlCenterOpen(true);
+  };
   const [keyboardSheetOpen, setKeyboardSheetOpen] = useState(false);
   const [hudAutoTucked, setHudAutoTucked] = useState(false);
   const [handoffHud, setHandoffHud] = useState<{
@@ -305,6 +338,7 @@ export function ComputerStageView({
     }
   }, [hidden, session?.controller.kind, session?.state, streamStatus]);
   const streamRef = useRef<ComputerStreamConnection | null>(null);
+  const receiveGuide = useRef<((update: GuideUpdate) => void) | null>(null);
   const liveAudioRef = useRef<ReturnType<typeof useLiveAudio> | null>(null);
   const seqRef = useRef(0);
   const hitReqRef = useRef(0);
@@ -313,7 +347,6 @@ export function ComputerStageView({
   const stopStreamRef = useRef<(() => void) | null>(null);
   const activeViewRef = useRef(viewKey);
   const lastFpsPublishRef = useRef(0);
-  const autoTuckTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pendingHitRef = useRef<{
     id: number;
     timer: ReturnType<typeof setTimeout>;
@@ -322,6 +355,7 @@ export function ComputerStageView({
   const stageBoxRef = useRef<HTMLDivElement>(null);
   const leaseRef = useRef<ComputerInputLease | null>(null);
   const confirmedLeaseId = useRef<string | null>(null);
+  const automaticLeaseId = useRef<string | null>(null);
   leaseRef.current = lease;
   const firstPreviewMs = useRef(2000);
   firstPreviewMs.current = session?.mode === "live" ? 650 : 2000;
@@ -356,21 +390,98 @@ export function ComputerStageView({
   const cssZoom = useCssZoom();
   const touchMode: ComputerTouchMode = localPrefs.touchMode ?? settings.mobile.defaultMode;
   const { scaleMode } = localPrefs;
-  const targetBounds = session?.target.bounds;
+  const targetBounds = geometry?.bounds;
   const pictureFitsTarget =
     !targetBounds ||
     (frameSize.w > 0 &&
       frameSize.h > 0 &&
       Math.abs(frameSize.w * targetBounds.height - frameSize.h * targetBounds.width) <=
         Math.max(frameSize.w, frameSize.h, targetBounds.width, targetBounds.height) * 4);
-  const stopped = Boolean(emergencyReceipt || session?.state === "stopped");
-  const viewerAvailable =
-    canView && !isHidden && hostConnection === "live" && !!session && session.state !== "closed" && !stopped;
+  // A Host may publish the stopped session before finishing input and media
+  // teardown. Our own request still needs its matching confirmation.
+  const stopConfirmed = stopDelivery === "confirmed" || (stopDelivery === null && session?.state === "stopped");
+  const stopped = stopPending || stopUnconfirmed || stopConfirmed;
+  const sessionClosed = session?.state === "closed";
+  const viewing = !isHidden && !!session && !sessionClosed;
+  const viewerAvailable = canView && viewing && hostConnection === "live" && !stopped;
   const streamActive = viewerAvailable && !pageHidden;
+  // The event feed and the media socket recover independently. Keep the
+  // existing viewer through a brief SSE gap while controls remain paused.
+  const [connectedView, setConnectedView] = useState<string | null>(null);
+  const retainingMedia =
+    hostConnection === "reconnecting" && canView && viewing && !pageHidden && !stopped && connectedView === viewKey;
+  useEffect(() => {
+    if (!retainingMedia) {
+      setConnectedView(streamActive ? viewKey : null);
+      return;
+    }
+    const deadline = setTimeout(() => setConnectedView(null), 8_000);
+    return () => clearTimeout(deadline);
+  }, [retainingMedia, streamActive, viewKey]);
+  const mediaActive = streamActive || retainingMedia;
   const livePicture = streamActive && streamStatus === "live" && pictureFitsTarget;
+  const isLiveSession = session?.mode === "live";
+  const projectedLeaseId = session?.controller.kind === "human" ? session.controller.leaseId : null;
+  const liveInput = useMemo(
+    () =>
+      new LiveInput(computer, sessionId, (error) => {
+        api.overlays.toast(classifyUserError(error, tRef.current).message, { kind: "err" });
+      }),
+    [api.overlays, computer, sessionId],
+  );
+  const sharedInput = Boolean(
+    isLiveSession &&
+      session.liveSubMode === "act" &&
+      liveLoop?.state !== "paused" &&
+      liveLoop?.state !== "error" &&
+      !lease &&
+      !statusUnknown &&
+      !session.preempted &&
+      !session.pendingApproval &&
+      session.handoff?.status !== "human_taking_over" &&
+      session.state !== "handoff_waiting" &&
+      localPrefs.autoTakeOver &&
+      canControl &&
+      livePicture &&
+      !annotating &&
+      !busyModeTransfer &&
+      !busyLiveLoop &&
+      (!projectedLeaseId || liveInput.owns(projectedLeaseId) || liveInput.awaitingGrant()),
+  );
+  // Gesture recognition can start immediately. Only a current Host grant
+  // authorizes sending input, clipboard sync or locking the keyboard.
   const interactive = Boolean(lease) && canControl && livePicture && session?.state !== "stopped";
+  const acceptsGestures = interactive || sharedInput;
+  // A paused stream or revoked lease must not carry a pending modifier into the next grant.
+  useLayoutEffect(() => {
+    if (acceptsGestures) return;
+    setKeyboardSheetOpen(false);
+    setStickyModifiers(DEFAULT_STICKY_MODIFIERS);
+  }, [acceptsGestures]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: never carry queued input across a change of authority or coordinates
+  useLayoutEffect(() => {
+    if (!sharedInput) return;
+    return () => liveInput.release();
+  }, [liveInput, sharedInput, viewKey, geometryEpoch, liveLoop?.liveRunId, streamEpoch]);
+  useLayoutEffect(() => {
+    liveInput.reconcile(projectedLeaseId);
+  }, [liveInput, projectedLeaseId]);
+  const canRefreshLiveWindow =
+    isLiveSession &&
+    livePicture &&
+    canControl &&
+    !session.preempted &&
+    session.target.kind === "window" &&
+    transport === "local_ws" &&
+    settings.streaming.losslessRefreshEnabled;
+  const refreshLiveWindow = useRef(false);
+  useLayoutEffect(() => {
+    refreshLiveWindow.current = canRefreshLiveWindow;
+  }, [canRefreshLiveWindow]);
   const retainedPicture = frameSize.w > 0 && frameSize.h > 0;
+  const previewRecovery = streamStatus === "preview";
   const recovering =
+    previewRecovery ||
     hostConnection !== "live" ||
     streamStatus === "reconnecting" ||
     streamStatus === "error" ||
@@ -380,10 +491,24 @@ export function ComputerStageView({
   const handoffHudMode = handoffHud?.handoffId === activeHandoffId ? handoffHud.mode : "compact";
   const hudCollapsed = activeHandoffId
     ? handoffHudMode !== "expanded"
-    : useTouchHud
-      ? Boolean(localPrefs.topHudCollapsed)
-      : Boolean(localPrefs.hudCollapsed) || hudAutoTucked;
+    : hudAutoTucked || (useTouchHud ? localPrefs.topHudCollapsed : localPrefs.hudCollapsed);
   const immersive = Boolean(localPrefs.immersive) || isPhoneLandscape;
+  const showZoom =
+    livePicture &&
+    !stopped &&
+    !recovering &&
+    !pointerLocked &&
+    !annotating &&
+    !isHidden &&
+    !diagHudOpen &&
+    !controlCenterOpen &&
+    !keyboardSheetOpen &&
+    !imePillOpen &&
+    !(enableTouchInput && localPrefs.dockExpanded) &&
+    (!isLiveSession || toolsOpen);
+  useEffect(() => {
+    if (!showZoom || zoomPan.zoom <= 1) setPanning(false);
+  }, [showZoom, zoomPan.zoom]);
 
   const setHudCollapsed = useCallback(
     (next: boolean) => {
@@ -391,7 +516,7 @@ export function ComputerStageView({
         setHandoffHud({ handoffId: activeHandoffId, mode: next ? "collapsed" : "expanded" });
         return;
       }
-      if (!useTouchHud) setHudAutoTucked(false);
+      setHudAutoTucked(false);
       api.ui.getState().set((s) => ({
         computerPrefs: { ...s.computerPrefs, [useTouchHud ? "topHudCollapsed" : "hudCollapsed"]: next },
       }));
@@ -400,6 +525,7 @@ export function ComputerStageView({
   );
 
   const toggleImmersive = useCallback(() => {
+    setControlCenterOpen(false);
     const next = !api.ui.getState().computerPrefs.immersive;
     api.ui.getState().set((s) => ({
       computerPrefs: { ...s.computerPrefs, immersive: next },
@@ -475,6 +601,7 @@ export function ComputerStageView({
     setFrameSize({ w: 0, h: 0 });
     setLiveFps(0);
     setLiveRttMs(null);
+    setHudAutoTucked(false);
     setLiveTelemetry(null);
     setDiagHudOpen(false);
     setImePillOpen(false);
@@ -503,7 +630,17 @@ export function ComputerStageView({
     [clearPresentation, viewKey],
   );
 
-  const sessionClosed = session?.state === "closed";
+  // Exit once on a confirmed stop. Opening an already stopped session must
+  // still allow explicit recovery, including when the viewer was kept warm.
+  const viewedBeforeStop = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const wasViewing = viewedBeforeStop.current === viewKey;
+    viewedBeforeStop.current = viewing && !stopConfirmed ? viewKey : null;
+    if (!viewing || !wasViewing || !stopConfirmed) return;
+    if (surface === "destination") onBackToDeck?.();
+    else api.closeTab(computerKey(sessionId), paneId, { silent: true });
+  }, [api, onBackToDeck, paneId, sessionId, stopConfirmed, surface, viewKey, viewing]);
+
   useLayoutEffect(() => {
     const changed = activeViewRef.current !== viewKey;
     activeViewRef.current = viewKey;
@@ -511,6 +648,7 @@ export function ComputerStageView({
     // magnification and pan must not become the new action coordinate space.
     if (changed) updateZoomPan(1, 0, 0);
     if (changed || sessionClosed || denied) {
+      setRefreshedTarget(null);
       setLiveLoop(null);
       setStatusUnknown(false);
       stopTracker.retire();
@@ -535,7 +673,6 @@ export function ComputerStageView({
     setImePillOpen(false);
     setImeDraft("");
     setLease(null);
-    setCaptionExpanded(false);
     setToolsOpen(false);
     setStreamBargeInActive(false);
     if (streamBargeInTimerRef.current) {
@@ -555,33 +692,12 @@ export function ComputerStageView({
     api.ui.getState().set((s) => ({ computerPrefs: { ...s.computerPrefs, hintSeen: true } }));
   }, [api.ui, showHint]);
 
-  // Auto-tuck Desktop/Tablet HUD into Whisper Pill after 2.8s of active remote input in immersive mode
+  // Fold overlays on actual remote input. A delayed timer can hide a toolbar
+  // the user has just reopened or leave an invisible hit target over the picture.
   const handleUserActivity = useCallback(() => {
-    if (
-      activeHandoffId ||
-      useTouchHud ||
-      !immersive ||
-      !localPrefs.autoHideHud ||
-      localPrefs.hudCollapsed ||
-      hudAutoTucked
-    )
-      return;
-    if (autoTuckTimerRef.current !== null) clearTimeout(autoTuckTimerRef.current);
-    autoTuckTimerRef.current = setTimeout(() => {
-      autoTuckTimerRef.current = null;
-      setHudAutoTucked(true);
-    }, 2800);
-  }, [activeHandoffId, hudAutoTucked, immersive, localPrefs.autoHideHud, localPrefs.hudCollapsed, useTouchHud]);
-
-  useEffect(() => {
-    if (activeHandoffId) return;
-    return () => {
-      if (autoTuckTimerRef.current !== null) {
-        clearTimeout(autoTuckTimerRef.current);
-        autoTuckTimerRef.current = null;
-      }
-    };
-  }, [activeHandoffId]);
+    if (isLiveSession || activeHandoffId || hudCollapsed || !localPrefs.autoHideHud) return;
+    setHudAutoTucked(true);
+  }, [activeHandoffId, hudCollapsed, isLiveSession, localPrefs.autoHideHud]);
 
   // Keep local mirrors aligned when storeSession arrives/updates via SSE
   const storeRecordingPath = storeSession ? (storeSession.recordingPath ?? null) : undefined;
@@ -628,6 +744,7 @@ export function ComputerStageView({
         .status(ac.signal)
         .then((st) => {
           if (!alive || ac.signal.aborted) return;
+          setViewerGuideHost(st?.capabilities?.viewerAnnotations ? computer : null);
           if (typeof st?.platform === "string" && st.platform) {
             setRemotePlatform(st.platform);
           }
@@ -710,9 +827,18 @@ export function ComputerStageView({
 
   // A projection can describe another browser or device's lease. Only the
   // authenticated holder can renew it and use this viewer to send input.
-  const projectedLeaseId = session?.controller.kind === "human" ? session.controller.leaseId : null;
   useEffect(() => {
-    if (!canControl || !streamActive || !projectedLeaseId || !computer.renewLease || leaseRef.current) return;
+    if (
+      !canControl ||
+      !streamActive ||
+      !projectedLeaseId ||
+      !computer.renewLease ||
+      leaseRef.current ||
+      session?.controller.liveGesture ||
+      liveInput.awaitingGrant() ||
+      liveInput.owns(projectedLeaseId)
+    )
+      return;
     const ac = new AbortController();
     void computer
       .renewLease(sessionId, projectedLeaseId, ac.signal)
@@ -723,7 +849,7 @@ export function ComputerStageView({
       })
       .catch(() => {});
     return () => ac.abort();
-  }, [canControl, computer, projectedLeaseId, sessionId, streamActive]);
+  }, [canControl, computer, liveInput, projectedLeaseId, session?.controller.liveGesture, sessionId, streamActive]);
 
   // Reconcile explicit takeovers with the Host's revocation events.
   useEffect(() => {
@@ -748,13 +874,23 @@ export function ComputerStageView({
     }
   }, [computer, session, sessionId]);
 
+  useLayoutEffect(() => {
+    currentEpoch.current = geometryEpoch;
+    geometryRecovery.current?.resume();
+  }, [geometryEpoch]);
+
   // Background tabs keep their last painted frame without changing the Host's shared capture rate.
   // biome-ignore lint/correctness/useExhaustiveDependencies: streamEpoch forces manual stream reconnection
   useEffect(() => {
     setLiveRttMs(null);
-    if (!streamActive) return;
+    if (!mediaActive) return;
+    setLiveFps(0);
     canvasRef.current?.mergeTelemetry({ rttMs: null });
     let active = true;
+    let video: { track: MediaStreamTrack; stream: MediaStream | undefined } | null = null;
+    let rejectedEpoch = -1;
+    let mediaEpoch: number | undefined;
+    let waitingForGeometry = false;
     playbackReadyRef.current = false;
     lastReportedDroppedRef.current = 0;
     firstFrameAtRef.current = null;
@@ -765,9 +901,35 @@ export function ComputerStageView({
       // Slow native startup should not leave the operator staring at an
       // empty Live surface. An authorized preview remains non-interactive.
       firstPreviewMs: firstPreviewMs.current,
+      canProbePlayback: () => active && playbackReadyRef.current && streamRef.current?.transport === "local_ws",
+      onStalled: () => {
+        // The socket stays open. A new stream frame can replace the read-only preview.
+        pausePlayback();
+        setStreamStatus("reconnecting");
+      },
+      refreshAfterInput: () => {
+        const media = streamRef.current;
+        if (!active || !media || !playbackReadyRef.current) return;
+        if (refreshLiveWindow.current) {
+          void media.reconfigure({ roi: { nx: 0, ny: 0, nw: 1, nh: 1 } }).catch(() => {});
+        } else if (media.transport === "webrtc" || (media.transport === "relay_abr" && !media.relayLite)) {
+          // Static video is normal. Only ask for a fresh picture if an
+          // interaction was followed by silence, without pausing input.
+          void media.requestIdr("loss").catch(() => {});
+        }
+      },
       requestKeyframe: () => {
         const media = streamRef.current;
-        if (media?.transport === "webrtc" || (media?.transport && typeof VideoDecoder !== "undefined")) {
+        if (!waitingForGeometry && video?.track.readyState === "ended" && media?.transport === "webrtc") {
+          // Give onTrack a chance to replace the track before rebuilding the subscription.
+          setStreamEpoch((n) => n + 1);
+          return;
+        }
+        if (
+          media?.transport === "webrtc" ||
+          media?.transport === "local_ws" ||
+          (media?.transport && typeof VideoDecoder !== "undefined")
+        ) {
           void media.requestIdr("reconnect").catch(() => {});
         }
       },
@@ -777,6 +939,24 @@ export function ComputerStageView({
         if (frame.targetId !== targetId) {
           endView(new Error(tRef.current("computer.noFrame")));
           return;
+        }
+        if (waitingForGeometry && frame.geometryEpoch > rejectedEpoch) {
+          // An inspect image can reveal a missed resize, but has no authoritative
+          // target bounds. Recover those from the same Host and session.
+          const updated = await computer.getSession(sessionId, signal);
+          signal.throwIfAborted();
+          if (
+            updated.id !== sessionId ||
+            updated.targetId !== targetId ||
+            updated.state === "closed" ||
+            updated.state === "stopped"
+          ) {
+            endView(new Error(tRef.current("computer.noFrame")));
+            return;
+          }
+          if (waitingForGeometry && updated.target.geometryEpoch >= frame.geometryEpoch) {
+            setRefreshedTarget({ key: viewKey, target: updated.target });
+          }
         }
         if (
           !frame.screenshotBase64 ||
@@ -807,11 +987,36 @@ export function ComputerStageView({
     });
     frameRecovery.current = recovery;
     recovery.wait();
-    const pausePlayback = () => {
+    function pausePlayback(keepVideo = false) {
+      if (playbackReadyRef.current) gestureRef.current?.releaseHeldInput();
       playbackReadyRef.current = false;
+      liveInput.release();
+      if (!keepVideo) video = null;
       canvasRef.current?.setMediaTrack(null);
       recovery.wait();
       setLiveFps(0);
+    }
+    function resume() {
+      if (!active || !waitingForGeometry || currentEpoch.current <= rejectedEpoch) return;
+      waitingForGeometry = false;
+      // An IDR on a surviving WebRTC track never emits another onTrack.
+      // Rebind it after invalidating the old presentation callbacks, and wait
+      // for onStreamFrame before accepting any new actions.
+      if (video && video.track.readyState !== "ended") canvasRef.current?.setMediaTrack(video.track, video.stream);
+      void streamRef.current?.requestIdr("reconnect").catch(() => {});
+    }
+    geometryRecovery.current = {
+      reject(epoch) {
+        // Several queued actions can receive the same rejection. Only the
+        // first retires this presentation, even if later actions used a newer epoch.
+        if (!active || !playbackReadyRef.current || epoch <= rejectedEpoch) return;
+        rejectedEpoch = epoch;
+        waitingForGeometry = true;
+        pausePlayback(true);
+        setStreamStatus("reconnecting");
+        resume();
+      },
+      resume,
     };
     setRelayLite(false);
     setDirectState("off");
@@ -825,9 +1030,24 @@ export function ComputerStageView({
     const conn = computer.connectStream(
       sessionId,
       {
+        onGeometryEpoch(epoch) {
+          if (!active || targetKind !== "window" || epoch <= 0) return;
+          const previous = mediaEpoch;
+          if (previous !== undefined && epoch <= previous) return;
+          mediaEpoch = epoch;
+          // The capture stream can advance before the Host observes the new
+          // bounds. Reopen it at the new size before allowing another gesture.
+          // The first media epoch is a baseline, including after a reconnect.
+          if (previous === undefined || epoch <= currentEpoch.current || waitingForGeometry) return;
+          playbackReadyRef.current = false;
+          stopStreamRef.current?.();
+          setStreamStatus("reconnecting");
+          setStreamEpoch((n) => n + 1);
+        },
         onFrame: (frame) => {
-          if (!active) return;
-          canvasRef.current?.pushFrame(frame.meta, frame.payload);
+          if (!active || waitingForGeometry || frame.meta.geometryEpoch <= rejectedEpoch) return;
+          if (rejectedEpoch >= 0 && frame.meta.geometryEpoch < currentEpoch.current) return;
+          canvasRef.current?.pushFrame(frame.meta, frame.payload, frame.transferable);
         },
         onAudio: (audioFrame) => {
           if (!active) return;
@@ -844,13 +1064,20 @@ export function ComputerStageView({
           if (!active) return;
           if (track.kind === "audio") {
             audioPlayerRef.current?.setMediaStreamTrack(track, stream);
-          } else {
-            canvasRef.current?.setMediaTrack(track, stream);
+          } else if (track.readyState !== "ended") {
+            video = { track, stream };
+            if (!waitingForGeometry) canvasRef.current?.setMediaTrack(track, stream);
           }
         },
         onPose: (pose) => {
           if (!active) return;
           gestureRef.current?.pushPose(pose);
+          if (
+            refreshLiveWindow.current &&
+            (pose.action === "click" || pose.action === "drag" || pose.action === "type")
+          ) {
+            recovery.afterInput();
+          }
         },
         onTransportChange: (next) => {
           if (!active) return;
@@ -858,6 +1085,7 @@ export function ComputerStageView({
           pausePlayback();
           setStreamStatus((status) => (status === "preview" || status === "connecting" ? status : "reconnecting"));
           setStreamError(null);
+          recovery.setIdlePaused(false);
           setTransport(next);
           if (next !== "relay_abr") setRelayLite(false);
         },
@@ -867,6 +1095,7 @@ export function ComputerStageView({
         },
         onStats: (stats) => {
           if (!active) return;
+          recovery.setIdlePaused(stats.idlePaused);
           if (stats.transport) setTransport(stats.transport);
           canvasRef.current?.mergeTelemetry({
             bitrateBps: stats.bitrateBps,
@@ -897,10 +1126,14 @@ export function ComputerStageView({
           rememberCaptureFailure(reason);
           pausePlayback();
           setStreamStatus("reconnecting");
-          setStreamError(reason && reason !== "reconnecting" ? reason : null);
+          setStreamError(reason && reason !== "reconnecting" && reason !== "probe_timeout" ? reason : null);
         },
         onControl: (envMsg) => {
           if (!active) return;
+          if (envMsg.type === "overlay.annotations.upsert" || envMsg.type === "overlay.annotations.clear") {
+            receiveGuide.current?.(envMsg);
+            return;
+          }
           if (envMsg.type === "live.status.changed") {
             liveStatusReader.current?.invalidate();
             return;
@@ -959,6 +1192,7 @@ export function ComputerStageView({
     const stop = () => {
       if (stopStreamRef.current !== stop) return;
       stopStreamRef.current = null;
+      liveInput.release();
       active = false;
       playbackReadyRef.current = false;
       if (pendingHitRef.current) {
@@ -968,6 +1202,8 @@ export function ComputerStageView({
       }
       recovery.dispose();
       frameRecovery.current = null;
+      geometryRecovery.current = null;
+      video = null;
       streamRef.current = null;
       canvas?.setMediaTrack(null);
       audioPlayerRef.current?.setMediaStreamTrack(null);
@@ -983,12 +1219,15 @@ export function ComputerStageView({
     computer,
     endView,
     isHidden,
+    liveInput,
     preferVideoTrack,
     sessionId,
     settings.advanced.transportLock,
-    streamActive,
+    mediaActive,
     streamEpoch,
     targetId,
+    targetKind,
+    viewKey,
   ]);
 
   useEffect(() => {
@@ -1037,37 +1276,44 @@ export function ComputerStageView({
     zoomPan,
   ]);
 
-  const targetKind = session?.target.kind;
   const sendAction = useCallback(
     (action: ComputerInputAction) => {
       const conn = streamRef.current;
-      if (!lease || !conn || !interactive || !playbackReadyRef.current) return;
+      if (!conn || !acceptsGestures || !playbackReadyRef.current) return;
       if (action.kind === "pointer_move" && targetKind === "window") return;
-      void conn
-        .sendControl({
-          type: "input",
-          seq: ++seqRef.current,
-          leaseId: lease.id,
-          ...(pointerLocked ? { preserveHostPointer: false } : {}),
-          action,
-        })
-        .catch((error) => {
-          if (conn !== streamRef.current || lease.id !== leaseRef.current?.id) return;
-          const code = typeof error === "object" && error !== null && "code" in error ? error.code : null;
-          if (code === "input_unknown" || code === "lease_inactive") setLease(null);
-          if (code === "stale_epoch" || code === "stale_geometry_epoch") {
-            playbackReadyRef.current = false;
-            canvasRef.current?.setMediaTrack(null);
-            setStreamStatus("reconnecting");
-            frameRecovery.current?.wait();
-            void conn.requestIdr("reconnect").catch(() => {});
-          }
-          if (action.kind === "pointer_move" || performance.now() - inputErrorAtRef.current < 1500) return;
-          inputErrorAtRef.current = performance.now();
-          api.overlays.toast(classifyUserError(error, tRef.current).message, { kind: "err" });
-        });
+      const dispatch = (leaseId: string, action: ComputerInputAction) => {
+        if (conn !== streamRef.current || !playbackReadyRef.current) return;
+        if (action.kind !== "pointer_move" && (refreshLiveWindow.current || conn.transport !== "local_ws"))
+          frameRecovery.current?.afterInput();
+        void conn
+          .sendControl({
+            type: "input",
+            seq: ++seqRef.current,
+            leaseId,
+            ...(pointerLocked ? { preserveHostPointer: false } : {}),
+            action,
+          })
+          .catch((error) => {
+            if (conn !== streamRef.current || (leaseId !== leaseRef.current?.id && !liveInput.owns(leaseId))) return;
+            const code = typeof error === "object" && error !== null && "code" in error ? error.code : null;
+            if (code === "input_unknown" || code === "lease_inactive") {
+              liveInput.release();
+              setLease(null);
+            }
+            if (code === "stale_epoch" || code === "stale_geometry_epoch") {
+              geometryRecovery.current?.reject(
+                "geometryEpoch" in action ? action.geometryEpoch : (action.expectedGeometryEpoch ?? geometryEpoch),
+              );
+            }
+            if (action.kind === "pointer_move" || performance.now() - inputErrorAtRef.current < 1500) return;
+            inputErrorAtRef.current = performance.now();
+            api.overlays.toast(classifyUserError(error, tRef.current).message, { kind: "err" });
+          });
+      };
+      if (lease && leaseRef.current?.id === lease.id) dispatch(lease.id, action);
+      else if (sharedInput && !takingControlRef.current) liveInput.send(action, dispatch);
     },
-    [api.overlays, interactive, lease, pointerLocked, targetKind],
+    [acceptsGestures, api.overlays, geometryEpoch, lease, liveInput, sharedInput, pointerLocked, targetKind],
   );
 
   const queryHitTest = useCallback(
@@ -1114,38 +1360,81 @@ export function ComputerStageView({
     }
   }, [api.overlays, busyControl, computer, lease, sessionId]);
 
-  const handleTakeOver = useCallback(async () => {
+  // A click before Go Live must not pin the new share. Only retire this
+  // viewer's automatic takeover, never a manual choice or a real handoff.
+  useEffect(() => {
     if (
+      !isLiveSession ||
+      session.liveSubMode !== "act" ||
       busyControl ||
-      takingControlRef.current ||
-      leaseRef.current ||
-      !canControl ||
-      !livePicture ||
-      !playbackReadyRef.current
+      !lease ||
+      lease.id !== automaticLeaseId.current
     )
       return;
-    takingControlRef.current = true;
-    setBusyControl(true);
-    try {
-      const granted = await computer.takeControl(sessionId);
-      if (activeViewRef.current !== viewKey || !streamRef.current || !playbackReadyRef.current) {
-        void computer.releaseControl(sessionId, granted.id).catch(() => {});
+    automaticLeaseId.current = null;
+    if (
+      session.preempted ||
+      session.pendingApproval ||
+      session.handoff?.status === "waiting" ||
+      activeHandoffId ||
+      stopped
+    )
+      return;
+    void handleObserve();
+  }, [activeHandoffId, busyControl, handleObserve, isLiveSession, lease, session, stopped]);
+
+  const handleTakeOver = useCallback(
+    async (automatic = false) => {
+      if (
+        busyControl ||
+        takingControlRef.current ||
+        leaseRef.current ||
+        !canControl ||
+        !livePicture ||
+        !playbackReadyRef.current
+      )
         return;
+      liveInput.release();
+      takingControlRef.current = true;
+      setBusyControl(true);
+      try {
+        const granted = await computer.takeControl(sessionId);
+        if (activeViewRef.current !== viewKey || !streamRef.current || !playbackReadyRef.current) {
+          void computer.releaseControl(sessionId, granted.id).catch(() => {});
+          return;
+        }
+        automaticLeaseId.current = automatic ? granted.id : null;
+        setLease(granted);
+        if (isLiveSession && !session.handoff) setToolsOpen(false);
+        triggerHaptic(api.platform, api.ui, "light");
+      } catch (err) {
+        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      } finally {
+        takingControlRef.current = false;
+        setBusyControl(false);
       }
-      setLease(granted);
-      triggerHaptic(api.platform, api.ui, "light");
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
-      takingControlRef.current = false;
-      setBusyControl(false);
-    }
-  }, [api.overlays, api.platform, api.ui, busyControl, canControl, computer, livePicture, sessionId, viewKey]);
+    },
+    [
+      api.overlays,
+      api.platform,
+      api.ui,
+      busyControl,
+      canControl,
+      computer,
+      isLiveSession,
+      liveInput,
+      livePicture,
+      session?.handoff,
+      sessionId,
+      viewKey,
+    ],
+  );
 
   // Zero-friction auto-takeover when clicking/typing on an idle observing session
   const handleAutoTakeOver = useCallback(() => {
     if (
       !playbackReadyRef.current ||
+      (isLiveSession && session.liveSubMode === "act") ||
       !localPrefs.autoTakeOver ||
       !canControl ||
       leaseRef.current ||
@@ -1154,8 +1443,16 @@ export function ComputerStageView({
     ) {
       return;
     }
-    void handleTakeOver();
-  }, [canControl, emergencyReceipt, handleTakeOver, localPrefs.autoTakeOver, session?.state]);
+    void handleTakeOver(true);
+  }, [
+    canControl,
+    emergencyReceipt,
+    handleTakeOver,
+    isLiveSession,
+    localPrefs.autoTakeOver,
+    session?.liveSubMode,
+    session?.state,
+  ]);
 
   const voiceCancelRef = useRef<() => void>(() => {});
   const blockStopInput = useCallback(() => {
@@ -1206,11 +1503,16 @@ export function ComputerStageView({
     [api.overlays, canControl, quality, sessionId],
   );
 
-  const handleResumeStopped = useCallback(async () => {
+  const handleResumeSession = useCallback(async () => {
     if (busyControl || !canRecover || stopPending || stopUnconfirmed || !computer.resumeSession) return;
     const pending = stopTracker.current;
     setBusyControl(true);
     try {
+      if (leaseRef.current && session?.preempted && !stopped) {
+        await computer.releaseControl(sessionId, leaseRef.current.id);
+        setLease(null);
+        if (pending !== stopTracker.current || activeViewRef.current !== viewKey) return;
+      }
       const resumed = await computer.resumeSession(sessionId);
       if (
         activeViewRef.current !== viewKey ||
@@ -1223,6 +1525,7 @@ export function ComputerStageView({
       stopTracker.retire();
       setTerminalView(null);
       setFetchedSession(resumed);
+      liveStatusReader.current?.invalidate();
       setStopDelivery(null);
       triggerHaptic(api.platform, api.ui, "light");
     } catch (err) {
@@ -1237,25 +1540,14 @@ export function ComputerStageView({
     busyControl,
     canRecover,
     computer,
+    session?.preempted,
+    stopped,
     sessionId,
     stopPending,
     stopTracker,
     stopUnconfirmed,
     viewKey,
   ]);
-
-  const handleCloseSession = useCallback(async () => {
-    if (busyControl) return;
-    setBusyControl(true);
-    try {
-      await computer.closeSession(sessionId);
-      endView();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
-      setBusyControl(false);
-    }
-  }, [api.overlays, busyControl, computer, endView, sessionId]);
 
   const handleSwitchTarget = async (target: ComputerTarget) => {
     if (!canControl || target.id === session?.targetId) return;
@@ -1489,20 +1781,6 @@ export function ComputerStageView({
     [api.overlays, busyApproval, computer, handleTakeOver, session?.pendingApproval, sessionId],
   );
 
-  // Special-key sender that auto-acquires control when observing instead of silently dropping the key
-  const handleSendSpecialKey = useCallback(
-    async (keys: string[]) => {
-      if (!canControl) return;
-      if (!leaseRef.current) {
-        await handleTakeOver();
-      }
-      if (leaseRef.current) {
-        sendAction({ kind: "hotkey", keys });
-      }
-    },
-    [canControl, handleTakeOver, sendAction],
-  );
-
   useEffect(
     () => () => {
       if (streamBargeInTimerRef.current) {
@@ -1514,22 +1792,31 @@ export function ComputerStageView({
   );
 
   const liveSettings = settings.live ?? DEFAULT_COMPUTER_SETTINGS.live;
-  const isLiveSession = session?.mode === "live";
+  const guideMarks = useViewerAnnotations(
+    streamRef,
+    receiveGuide,
+    viewerAnnotations && isLiveSession && livePicture && canControl && !annotating && !session.preempted
+      ? `${viewKey}:${streamEpoch}:${transport}`
+      : null,
+    geometryEpoch,
+  );
   const currentLiveSubMode: ComputerLiveSubMode = session?.liveSubMode ?? liveSettings.defaultSubMode ?? "act";
   const liveClient = computer as typeof computer & ComputerLiveLoopClientExt;
 
-  // Minimizing the main window stops media and input. A separate desktop
-  // capsule still needs the run status to stop showing a retired reply.
-  const capsuleShownSessionRef = useRef<string | null>(null);
-  const followCapsule = Boolean(
-    pageHidden &&
-      viewerAvailable &&
-      canControl &&
-      api.platform.computerLive &&
-      capsuleShownSessionRef.current === sessionId &&
-      liveLoop?.running &&
-      liveLoop.effectiveProvider === "standard_agent",
+  // The native window is independent of the media viewer. Only its owner
+  // follows the run while hidden. Do not extend the media or input lease.
+  const sharing = isLiveSession && liveLoop?.sessionId === sessionId && Boolean(liveLoop.running);
+  const capsuleOwner = useLiveCapsuleOwner(
+    sessionId,
+    !isHidden,
+    sharing && canControl && !stopped && hostConnection === "live",
+    canControl &&
+      isLiveSession &&
+      !sessionClosed &&
+      (sharing || stopPending || stopUnconfirmed || (stopConfirmed && viewing)),
   );
+  const followCapsule = Boolean(capsuleOwner && sharing && !stopped && hostConnection === "live");
+  const watchLiveStatus = streamActive || followCapsule;
 
   // Keep polling for older Hosts, idle views and lost hints. Only a fresh
   // authorized read can supply status, including after a different client
@@ -1541,8 +1828,7 @@ export function ComputerStageView({
       return;
     }
     const getStatus = liveClient.getLiveLoopStatus;
-    if ((!streamActive && !followCapsule) || busyLiveLoop || busyModeTransfer || typeof getStatus !== "function")
-      return;
+    if (!watchLiveStatus || busyLiveLoop || busyModeTransfer || typeof getStatus !== "function") return;
     const ac = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     let reading = false;
@@ -1609,10 +1895,9 @@ export function ComputerStageView({
     canView,
     isLiveSession,
     liveClient.getLiveLoopStatus,
-    followCapsule,
+    watchLiveStatus,
     sessionId,
     stopped,
-    streamActive,
     viewKey,
   ]);
 
@@ -1622,8 +1907,7 @@ export function ComputerStageView({
     computer,
     loop: liveLoop,
     allowDirect: liveSettings.allowRealtimeModelDirect,
-    compact: viewport.h <= 520,
-    followCapsule: followCapsule && !statusUnknown && !busyModeTransfer && !busyLiveLoop,
+    followCapsule: followCapsule && !statusUnknown && !busyModeTransfer && !busyLiveLoop && !annotating && !imePillOpen,
     enabled: !!(
       isLiveSession &&
       canControl &&
@@ -1637,6 +1921,7 @@ export function ComputerStageView({
     ),
     // Instruction receipts can predate a newer response or an external
     // restart. Never treat the late receipt as a new status projection.
+    onInstruction: () => liveInput.yieldIfIdle(),
     onStatus: () => liveStatusReader.current?.invalidate(),
   });
 
@@ -1704,7 +1989,8 @@ export function ComputerStageView({
     },
   });
   const imeVoice = useVoiceDictation({
-    targetKey: canDictate && imePillOpen ? `computer-ime:${sessionId}` : "inactive",
+    reviewBeforeInput: true,
+    targetKey: canDictate && imePillOpen ? `computer-ime:${sessionId}:${session?.targetId}` : "inactive",
     workspaceId: session?.workspaceId ?? undefined,
     hostKey: hostSource?.key,
     disabled: !canDictate || !imePillOpen,
@@ -1719,12 +2005,17 @@ export function ComputerStageView({
   });
 
   const voice = realtimeAudio ? audio : localVoice;
+  const standardMic = canUseLiveMic && !realtimeAudio;
+  const preview = standardMic && localVoice.phase === "listening" ? localVoice.interimText : "";
+  const catchingUp = !!preview && localVoice.interimCatchingUp === true;
+  const updatePreview = useEffectEvent((text: string, behind: boolean) => task.previewVoice(text, behind));
+  // A new speech onset can arrive while the previous interim is still
+  // visible. Only a recognizer change may introduce another preview.
+  useLayoutEffect(() => {
+    updatePreview(preview, catchingUp);
+  }, [preview, catchingUp]);
   useEffect(() => {
-    // Standard Live receives a rolling recognizer preview before the final
-    // phrase. Admit a debounced, multi-word preview so the Agent can prepare
-    // early while the final transcript remains authoritative.
-    if (!realtimeAudio) task.previewVoice(canUseLiveMic ? localVoice.interimText : "");
-    task.continueVoice(canUseLiveMic && voice.phase === "listening");
+    task.continueVoice(standardMic && voice.phase === "listening", standardMic && voice.phase === "transcribing");
   });
   const activeVoice = imePillOpen ? imeVoice : voice;
   const dictation = imePillOpen ? imeVoice : localVoice;
@@ -1755,7 +2046,6 @@ export function ComputerStageView({
         if (updated.targetId !== target.id || updated.id !== sessionId) return;
         setFetchedSession(updated);
         setLiveLoop(null);
-        setCaptionExpanded(false);
         if (
           liveLoop?.running &&
           liveLoop.effectiveProvider &&
@@ -1763,13 +2053,13 @@ export function ComputerStageView({
           sessionIdRef.current === sessionId
         ) {
           const next = await computer.startLiveLoop(sessionId, {
-            ...liveStartOptions(api, updated.workspaceId),
+            ...liveStartOptions(api, updated.workspaceId, liveSettings),
+            ...(viewerAnnotations && { viewerAnnotations: true }),
             provider: liveLoop.effectiveProvider,
             ...(liveLoop.model ? { model: liveLoop.model } : {}),
           });
           if (sessionIdRef.current === sessionId && next.sessionId === sessionId && !stopTracker.current) {
             setLiveLoop(next);
-            warmLiveAgent(api.host, updated, next);
           }
         }
       } finally {
@@ -1785,10 +2075,12 @@ export function ComputerStageView({
       canControl,
       computer,
       liveLoop,
+      liveSettings,
       sessionId,
       stopTracker,
       stopped,
       t,
+      viewerAnnotations,
       viewKey,
     ],
   );
@@ -1875,9 +2167,10 @@ export function ComputerStageView({
     setBusyLiveLoop(true);
     try {
       const next = await liveClient.startLiveLoop(sessionId, {
-        ...liveStartOptions(api, session?.workspaceId),
         maxFps: liveSettings.aiVisionMaxFps,
         maxEdge: liveSettings.aiVisionMaxEdge,
+        ...(viewerAnnotations && { viewerAnnotations: true }),
+        ...liveStartOptions(api, session?.workspaceId, liveSettings),
       });
       if (activeViewRef.current !== viewKey || next.sessionId !== sessionId || stopTracker.current) return;
       setLiveLoop(next);
@@ -1885,7 +2178,6 @@ export function ComputerStageView({
         api.overlays.toast(t("computer.wizard.liveStartFailed"), { kind: "err" });
         return;
       }
-      warmLiveAgent(api.host, session, next);
       triggerHaptic(api.platform, api.ui, "light");
     } catch (err) {
       api.overlays.toast(classifyUserError(err, t).message, { kind: "err" });
@@ -1900,10 +2192,10 @@ export function ComputerStageView({
     canControl,
     liveClient,
     liveLoop?.running,
-    liveSettings.aiVisionMaxEdge,
-    liveSettings.aiVisionMaxFps,
+    liveSettings,
     task.canStart,
     stopTracker,
+    viewerAnnotations,
     viewKey,
     api,
     session,
@@ -1954,13 +2246,11 @@ export function ComputerStageView({
   const showBargeInBadge = voice.bargeInActive || streamBargeInActive;
   // A Live-capable desktop may be open solely for viewing. Reserve the
   // call controls for a running stream and leave recovery in the frame.
-  const sharing = isLiveSession && Boolean(liveLoop?.running);
   const showLiveModeBar = sharing && !stopped && session?.state !== "closed" && canView;
   const showLiveStart =
     !sharing &&
     streamActive &&
     !recovering &&
-    streamStatus !== "preview" &&
     canControl &&
     (isLiveSession
       ? typeof liveClient.startLiveLoop === "function"
@@ -1974,23 +2264,22 @@ export function ComputerStageView({
       : t(`computer.liveBar.state.${liveRunnerState}`);
   const liveEngineTier: "standard" | "realtime" =
     liveLoop?.effectiveProvider && liveLoop.effectiveProvider !== "standard_agent" ? "realtime" : "standard";
-  const liveVoiceStatus =
-    voice.phase === "starting"
-      ? t("chat.dictateStarting")
-      : voice.phase === "listening"
-        ? t("chat.dictating")
-        : voice.phase === "transcribing"
-          ? t("chat.dictateTranscribing")
-          : voice.phase === "error"
-            ? localVoice.error?.message || t("computer.liveBar.state.error")
-            : null;
+  const micOpen = voice.phase === "listening";
+  const micMetered = micOpen && (realtimeAudio || Boolean(localVoice.hasMeter));
+  const micPending = voice.phase === "starting";
+  const transcribing = voice.phase === "transcribing";
+  const micError = realtimeAudio ? audio.error : localVoice.error?.message;
+  const micLabel =
+    micPending || transcribing
+      ? t("common.cancel")
+      : micError
+        ? t("common.retry")
+        : t(micOpen ? "computer.liveBar.micOff" : "computer.liveBar.micOn");
+  const micHint = micPending ? t("chat.dictateStarting") : transcribing ? t("chat.dictateTranscribing") : undefined;
+  const bufferedVoice = !realtimeAudio && micOpen && localVoice.mode === "host_model";
   const liveSpeech = voice.interimText || (canUseLiveMic && localCaption?.sessionId === sessionId && localCaption.text);
-  const liveTranscriptSnippet = (
-    liveSpeech ||
-    task.reply ||
-    (!task.progressLabel && (liveLoop?.lastAssistantText || liveLoop?.lastTranscript)) ||
-    ""
-  )
+  const liveReply = task.reply || (!task.progressLabel && liveLoop?.lastAssistantText);
+  const liveTranscriptSnippet = (liveSpeech || liveReply || (!task.progressLabel && liveLoop?.lastTranscript) || "")
     .split("\n")
     .map(stripMarkdownLine)
     .filter(Boolean)
@@ -2000,7 +2289,13 @@ export function ComputerStageView({
     : liveLoop?.state === "error"
       ? t("computer.wizard.liveStartFailed")
       : null;
-  const displayedCaption = liveWarning || liveTranscriptSnippet || (!task.panel && task.progressLabel);
+  const displayedCaption = liveWarning || liveTranscriptSnippet || (!task.hasError && task.progressLabel);
+  const captionSource = liveWarning ? "warning" : liveSpeech ? "user" : liveReply ? "assistant" : "status";
+  const captionLabel =
+    captionSource === "user" ? t("avatar.you") : captionSource === "assistant" ? t("export.assistant") : undefined;
+  const taskPanel = !recovering && task.panel;
+  const hasLiveStats = sharing && liveLoop?.framesCaptured !== undefined;
+  const showDiagnostics = !!liveTelemetry || hasLiveStats;
   const liveOrbState: "idle" | "listening" | "speaking" | "thinking" | "paused" | "error" =
     liveRunnerState === "error"
       ? "error"
@@ -2016,21 +2311,10 @@ export function ComputerStageView({
 
   // Desktop focusless floating Live Capsule auto-bridge (show / live state update / action dispatch / hide).
   const platformComputerLive = api.platform.computerLive;
-  const platformComputerLiveRef = useRef(platformComputerLive);
-  platformComputerLiveRef.current = platformComputerLive;
   const handleTransferModeRef = useRef(handleTransferMode);
   handleTransferModeRef.current = handleTransferMode;
   voiceCancelRef.current = activeVoice.cancel;
 
-  const capsuleActive = Boolean(
-    platformComputerLive &&
-      isLiveSession &&
-      session &&
-      session.state !== "closed" &&
-      !isHidden &&
-      ((sharing && (!task.standard || task.ready || capsuleShownSessionRef.current === sessionId)) ||
-        (stopped && capsuleShownSessionRef.current === sessionId)),
-  );
   const capsuleStatus: ComputerLiveCapsuleStatus = stopPending
     ? "stopping"
     : stopUnconfirmed
@@ -2044,14 +2328,8 @@ export function ComputerStageView({
             : "guide";
   const localLevels = useVoiceLevels(localVoice);
   const levels = realtimeAudio ? audio.levels : localLevels;
-  const capsuleVoiceLevel = useMemo(() => {
-    if (voice.phase !== "listening" || levels.length === 0) return 0;
-    let peak = 0;
-    for (const lv of levels) {
-      if (lv > peak) peak = lv;
-    }
-    return Math.round(Math.max(0, Math.min(1, peak)) * 20) / 20;
-  }, [levels, voice.phase]);
+  // An old peak should not hold the native trace high through a pause.
+  const capsuleVoiceLevel = micOpen ? Math.round((levels.at(-1) ?? 0) * 20) / 20 : 0;
   const capsuleVoiceActive =
     liveRunnerState !== "paused" && (voice.phase === "listening" || showBargeInBadge || liveRunnerState === "speaking");
   const capsuleTargetLabel = session?.target.label
@@ -2060,38 +2338,46 @@ export function ComputerStageView({
   const capsuleDisplayId = isRemoteHost ? null : (session?.target.displayId ?? null);
   const capsuleAvoidBounds =
     !isRemoteHost && session?.target.kind === "window" ? (session.target.bounds ?? null) : null;
-  const capsuleProgress = stopped || session?.preempted ? null : liveWarning || task.progressLabel;
-  const capsuleTranscript = stopped || liveWarning ? null : liveTranscriptSnippet || null;
+  const capsuleWarning =
+    hostConnection === "live" ? liveWarning || (!liveTranscriptSnippet && micError) : t("computer.liveTask.lost");
+  const capsuleProgress = stopped || session?.preempted ? null : capsuleWarning || task.progressLabel;
+  const capsuleTranscript = stopped || capsuleWarning ? null : liveTranscriptSnippet || null;
   const capsuleProviderLabel = stopped
     ? emergencyReceipt || t("computer.state.stopped")
-    : liveWarning || (session?.preempted ? t("computer.liveBar.preempted") : liveStatusLabel);
-  const capsuleCanTalk =
-    canUseLiveMic &&
-    (task.ready || voice.phase === "listening") &&
-    !busyModeTransfer &&
-    !busyLiveLoop &&
-    (!realtimeAudio || livePicture);
-  const capsuleMicOpen = voice.phase === "listening";
-  const capsuleActionRef = useRef({ run: liveLoop?.liveRunId, task, voice, capsuleCanTalk, capsuleActive });
-  capsuleActionRef.current = { run: liveLoop?.liveRunId, task, voice, capsuleCanTalk, capsuleActive };
+    : capsuleWarning || (session?.preempted ? t("computer.liveBar.preempted") : liveStatusLabel);
+  const canToggleMic =
+    micOpen ||
+    micPending ||
+    transcribing ||
+    (canUseLiveMic &&
+      task.ready &&
+      !busyModeTransfer &&
+      !busyLiveLoop &&
+      (!realtimeAudio || (livePicture && !!liveLoop?.liveRunId)));
+  // Muting must never commit a partial instruction. Keep realtime playback
+  // connected when only the microphone is switched off.
+  function toggleLiveMic() {
+    if (!canToggleMic) return;
+    if (realtimeAudio) void audio.toggle();
+    else if (micOpen || micPending || transcribing) localVoice.cancel();
+    else void localVoice.toggle();
+  }
+  const capsuleAction = { run: liveLoop?.liveRunId, task, toggleLiveMic, capsuleOwner, isHidden, surface };
+  const capsuleActionRef = useRef(capsuleAction);
+  capsuleActionRef.current = capsuleAction;
 
   useEffect(() => {
-    const bridge = platformComputerLive;
-    if (!bridge) return;
-    if (!capsuleActive) {
-      if (capsuleShownSessionRef.current !== null) {
-        void bridge.hideCapsule(capsuleShownSessionRef.current).catch(() => {});
-        capsuleShownSessionRef.current = null;
-      }
-      return;
-    }
+    if (!capsuleOwner) return;
     const patch: ComputerLiveCapsuleStatePatch = {
       sessionId,
       liveRunId: liveLoop?.liveRunId ?? null,
-      canSubmit: task.ready,
+      canSubmit: task.capsuleReady,
       canSelectAgent: task.canSelectAgent,
-      canTalk: capsuleCanTalk,
-      micOpen: capsuleMicOpen,
+      canTalk: canToggleMic,
+      micOpen,
+      micMetered,
+      micPending: micPending || transcribing,
+      captionSource: capsuleWarning ? "warning" : captionSource,
       status: capsuleStatus,
       subMode: currentLiveSubMode,
       voiceLevel: capsuleVoiceLevel,
@@ -2104,19 +2390,19 @@ export function ComputerStageView({
       transcript: capsuleTranscript,
       providerLabel: capsuleProviderLabel,
     };
-    if (capsuleShownSessionRef.current !== sessionId) {
-      capsuleShownSessionRef.current = sessionId;
-      void bridge.showCapsule(patch).catch(() => {});
-    } else {
-      void bridge.updateCapsuleState(patch).catch(() => {});
-    }
+    capsuleOwner.publish(patch);
   }, [
-    capsuleActive,
+    capsuleOwner,
     liveLoop?.liveRunId,
-    task.ready,
+    task.capsuleReady,
     task.canSelectAgent,
-    capsuleCanTalk,
-    capsuleMicOpen,
+    canToggleMic,
+    micOpen,
+    micMetered,
+    micPending,
+    transcribing,
+    captionSource,
+    capsuleWarning,
     capsuleDisplayId,
     capsuleAvoidBounds,
     capsuleProgress,
@@ -2128,7 +2414,6 @@ export function ComputerStageView({
     capsuleVoiceLevel,
     currentLiveSubMode,
     locale,
-    platformComputerLive,
     sessionId,
   ]);
 
@@ -2139,15 +2424,24 @@ export function ComputerStageView({
     const unsubAction = bridge.onCapsuleAction((action) => {
       if (action.sessionId && action.sessionId !== sessionIdRef.current) return;
       const current = capsuleActionRef.current;
-      if (!current.capsuleActive) return;
+      if (!current.capsuleOwner || current.capsuleOwner !== useLiveCapsule.getState().owner) return;
       if (action.kind === "submit" || action.kind === "microphone" || action.kind === "open-task") {
         if (current.run !== action.liveRunId) return;
         if (action.kind === "open-task") {
           setDiagHudOpen(false);
+          if (current.isHidden) {
+            if (current.surface === "destination") {
+              useComputerDestStore.getState().openSession(sessionIdRef.current);
+              api.go("computer");
+            } else {
+              const dest = current.capsuleOwner.scope.startsWith("companion@") ? "companion" : "workbench";
+              api.openTab(computerKey(sessionIdRef.current), { dest });
+            }
+          }
           current.task.openTask();
         } else if (action.kind === "submit") {
           current.task.submitCapsule(action.text, action.submissionId);
-        } else if (current.capsuleCanTalk) void current.voice.toggle();
+        } else current.toggleLiveMic();
         return;
       }
       if (action.kind === "toggle-submode") {
@@ -2158,7 +2452,7 @@ export function ComputerStageView({
       // Desktop owns capsule stops. The renderer only consumes their progress.
     });
     return unsubAction;
-  }, [hasActiveLiveSession, platformComputerLive]);
+  }, [api, hasActiveLiveSession, platformComputerLive]);
 
   // The local global shortcut also covers background Computer sessions.
   useEffect(() => {
@@ -2170,16 +2464,6 @@ export function ComputerStageView({
       setStopDelivery(delivery);
     });
   }, [platformComputerLive, blockStopInput, canRecover, isRemoteHost, sessionId, stopTracker]);
-
-  useEffect(
-    () => () => {
-      if (capsuleShownSessionRef.current !== null) {
-        void platformComputerLiveRef.current?.hideCapsule(capsuleShownSessionRef.current).catch(() => {});
-        capsuleShownSessionRef.current = null;
-      }
-    },
-    [],
-  );
 
   const openFloatingIme = useCallback(() => {
     if (!leaseRef.current && canControl) {
@@ -2270,6 +2554,7 @@ export function ComputerStageView({
 
   const handleSendDockKey = useCallback(
     (key: string, extraMods?: ComputerModifierKey[], hotkey?: string[]) => {
+      if (!acceptsGestures || !playbackReadyRef.current) return;
       const stickyList = activeStickyModifierList(stickyModifiers);
       const mergedMods = [...new Set([...(extraMods ?? []), ...stickyList])];
       if (hotkey && stickyList.length === 0) {
@@ -2283,7 +2568,7 @@ export function ComputerStageView({
       }
       setStickyModifiers((prev) => consumeLatchedModifiers(prev));
     },
-    [sendAction, stickyModifiers],
+    [acceptsGestures, sendAction, stickyModifiers],
   );
 
   const handleViewerPaste = useCallback(
@@ -2448,7 +2733,72 @@ export function ComputerStageView({
     );
   }
 
-  const hasBanner = stopped || session?.handoff?.status === "waiting";
+  if (stopped) {
+    return (
+      <div className="comp-tab comp-stopped" data-surface={surface} data-session-state="stopped">
+        {immersive && (onBackToDeck || !isPhoneLandscape) ? (
+          <button type="button" className="btn sm ghost comp-stopped-exit" onClick={onBackToDeck ?? toggleImmersive}>
+            <Icon name={onBackToDeck ? "back" : "fullscreenExit"} cls="sm" />
+            {t(onBackToDeck ? "computer.dest.backToDeck" : "computer.hud.immersiveExit")}
+          </button>
+        ) : null}
+        <div className="comp-stopped-content" role="alert">
+          <span className="comp-stopped-mark">
+            {stopPending ? <span className="spin" /> : <Icon name="shield" cls="md" />}
+          </span>
+          <strong>
+            {t(stopPending || stopUnconfirmed ? "computer.mode.emergencyStop" : "computer.state.stopped")}
+          </strong>
+          <p>
+            {emergencyReceipt ||
+              t("computer.liveTask.stopped", {
+                host: hostSource?.name || t("computer.route.local"),
+                target: session?.target.label ?? sessionId,
+              })}
+          </p>
+          {!stopPending ? (
+            <div className="comp-stopped-actions">
+              <button
+                type="button"
+                className="btn primary"
+                disabled={busyControl || !canRecover || (!stopUnconfirmed && !computer.resumeSession)}
+                aria-busy={busyControl || undefined}
+                onClick={() => void (stopUnconfirmed ? handleEmergencyStop() : handleResumeSession())}
+              >
+                {busyControl ? <span className="spin" /> : null}
+                {t(stopUnconfirmed ? "common.retry" : "sessions.resumeSession")}
+              </button>
+              {session && canRecover ? (
+                <EndSessionButton session={session} disabled={busyControl} className="btn danger" />
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </div>
+    );
+  }
+
+  const hasBanner = session?.handoff?.status === "waiting";
+  const sharedControl = isLiveSession && currentLiveSubMode === "act" && localPrefs.autoTakeOver;
+  const openKeys: MouseEventHandler<HTMLButtonElement> = (event) => {
+    event.currentTarget.focus({ preventScroll: true });
+    setCoPilotOpen(false);
+    setControlCenterOpen(false);
+    setKeyboardSheetOpen(true);
+  };
+  const keyboardButton = acceptsGestures && (
+    <button
+      type="button"
+      className="comp-handoff-action"
+      aria-haspopup="dialog"
+      aria-expanded={keyboardSheetOpen}
+      aria-label={t("computer.keys.title")}
+      data-tip={t("computer.keys.title")}
+      onClick={openKeys}
+    >
+      <Icon name="keyboard" />
+    </button>
+  );
   const handBackProps = {
     type: "button" as const,
     disabled: busyHandoff || !canControl,
@@ -2475,10 +2825,11 @@ export function ComputerStageView({
             ) : (
               <>
                 <span className="comp-status-dot is-accent" aria-hidden="true" />
-                <Icon name="reply" cls="xs" />
+                <span className="ell">{t("computer.card.handBack")}</span>
               </>
             )}
           </button>
+          {keyboardButton}
           <button
             type="button"
             className="comp-handoff-action"
@@ -2558,10 +2909,8 @@ export function ComputerStageView({
       run: () => void handleTransferMode({ mode: "background", reason: "handoff_to_background" }),
     });
   }
-  // Live already has a status indicator in the dock. Keep the lower corner
-  // available for controls inside the shared window.
-  const diagnosticsInMenu = isLiveSession && streamStatus !== "preview" && !stopped;
-  if (diagnosticsInMenu && liveTelemetry) {
+  // Keep connection details available on demand without covering remote content.
+  if (showDiagnostics && !recovering && !taskPanel) {
     mediaActions.push({
       label: t("computer.settings.advanced.telemetry"),
       run: () => setDiagHudOpen(true),
@@ -2606,20 +2955,23 @@ export function ComputerStageView({
       : directState === "connecting"
         ? t(`computer.${mediaMode}.pending`)
         : null;
-  const routeLabel = hostSource?.path
-    ? formatRouteLabel(t, hostSource.path)
-    : !isRemoteHost || transport === "local_ws"
-      ? t("computer.route.local")
-      : transport === "webrtc"
-        ? t("computer.route.direct")
-        : transport === "relay_abr"
-          ? t("host.path.relay")
-          : null;
-  const rttLabel = formatRttMs(liveRttMs);
-  const fpsRounded = Math.round(liveFps);
-  const liveRealtimeMeta = [routeLabel, fpsRounded > 0 ? t("computer.fps", { fps: fpsRounded }) : null, rttLabel]
-    .filter(Boolean)
-    .join(" · ");
+  const fpsRounded = livePicture ? Math.round(liveFps) : 0;
+  const resumeControl = canControl && !activeHandoffId && !hasBanner && (session?.preempted || lease);
+  const viewerStatus = session?.preempted
+    ? liveStatusLabel
+    : recovering || !livePicture
+      ? t(
+          streamStatus === "preview"
+            ? "computer.previewFrames"
+            : recovering
+              ? "computer.streamError"
+              : "computer.liveBar.state.connecting",
+        )
+      : sessionState === "agent_acting" && (!task.standard || task.handoff)
+        ? t("computer.state.agent_acting")
+        : sharedInput && liveRunnerState === "listening" && voice.phase !== "listening"
+          ? t(projectedLeaseId ? "computer.liveBar.yourInput" : "computer.liveBar.sharedControl")
+          : liveStatusLabel;
   const canResetView = zoomPan.zoom !== 1 || zoomPan.panX !== 0 || zoomPan.panY !== 0;
 
   const openTouchActions = (anchor: HTMLElement) => {
@@ -2637,18 +2989,21 @@ export function ComputerStageView({
       {
         label: t("computer.gesture.rightClick"),
         icon: "target",
-        disabled: !interactive,
+        disabled: !acceptsGestures,
         run: () => gestureRef.current?.triggerRightClick(),
       },
       {
         label: t("computer.gesture.dragLock"),
         icon: "lock",
         checked: dragLocked,
-        disabled: !interactive && !dragLocked,
+        disabled: !acceptsGestures && !dragLocked,
         run: () => setDragLocked((locked) => !locked),
       },
     ];
     items.push(...mediaActions);
+    if (!isLiveSession && livePicture && !recovering && !canResetView) {
+      items.push({ label: t("browser.zoomIn"), icon: "plus", run: () => gestureRef.current?.stepZoom(1) });
+    }
     if (canResetView) {
       items.push({
         label: t("computer.gesture.resetZoom"),
@@ -2657,6 +3012,13 @@ export function ComputerStageView({
       });
     }
     if (useTouchHud) {
+      if (acceptsGestures) {
+        items.push({
+          label: t("computer.gesture.locateCursor"),
+          icon: "target",
+          run: () => gestureRef.current?.locateCursor(),
+        });
+      }
       items.push(
         { sep: true },
         { label: t("computer.annotate"), icon: "pen", run: () => void handleOpenAnnotate() },
@@ -2718,8 +3080,9 @@ export function ComputerStageView({
     api.overlays.menu(anchor, items, { align: "center" });
   };
 
-  const liveViewer = isLiveSession && !stopped && canView;
+  const liveViewer = isLiveSession && canView;
   const showTools = !liveViewer || toolsOpen || !!activeHandoffId;
+  const showTouchStop = canControl && (!!lease || sessionState === "agent_acting" || liveViewer);
   const viewerActions = (
     <div className="comp-viewer-actions">
       <button
@@ -2748,6 +3111,129 @@ export function ComputerStageView({
       ) : null}
     </div>
   );
+  const desktopHud =
+    !annotating && showTools && !useTouchHud ? (
+      <ComputerHudBar
+        api={api}
+        surface={surface}
+        onZoomIn={!isLiveSession && showZoom && !canResetView ? () => gestureRef.current?.stepZoom(1) : undefined}
+        session={session}
+        sessionState={sessionState}
+        liveAction={liveViewer ? null : liveLaunch}
+        statusTone={statusTone}
+        hostSource={hostSource}
+        allSources={allSources}
+        hostTargets={hostTargets}
+        canControl={canControl}
+        takeOverDisabled={!livePicture}
+        hasControl={Boolean(lease)}
+        sharedControl={sharedControl}
+        remoteOs={remotePlatform}
+        transport={transport}
+        relayLite={relayLite}
+        quality={quality}
+        liveFps={fpsRounded}
+        effectiveRttMs={liveRttMs}
+        telemetry={liveTelemetry}
+        localPrefs={localPrefs}
+        collapsed={hudCollapsed}
+        handoff={
+          activeHandoffId
+            ? {
+                busy: busyHandoff,
+                onHandBack: handleResumeHandoff,
+                collapsedControls: collapsedHandoffControls,
+              }
+            : undefined
+        }
+        immersive={immersive}
+        pointerLocked={pointerLocked}
+        coPilotOpen={coPilotOpen}
+        recording={recording}
+        annotating={Boolean(annotating)}
+        busyControl={busyControl}
+        busyRecord={busyRecord}
+        onCollapsedChange={setHudCollapsed}
+        onAnchorChange={(hudAnchor) =>
+          api.ui.getState().set((s) => ({ computerPrefs: { ...s.computerPrefs, hudAnchor } }))
+        }
+        onToggleControlQuick={handleToggleControlQuick}
+        onEmergencyStop={() => void handleEmergencyStop()}
+        onQualityChange={handleQualityChange}
+        onScaleModeChange={(scaleMode) =>
+          api.ui.getState().set((s) => ({ computerPrefs: { ...s.computerPrefs, scaleMode } }))
+        }
+        onSwitchTarget={(target) => void handleSwitchTarget(target)}
+        onOpenTargetWizard={openTargetPicker}
+        {...(onSwitchHost ? { onSwitchHost } : {})}
+        onForceIdr={() => void streamRef.current?.requestIdr("seek").catch(() => {})}
+        onReprobeRoute={handleReprobeRoute}
+        keysEnabled={acceptsGestures}
+        keyboardOpen={keyboardSheetOpen}
+        onOpenKeyboard={openKeys}
+        onSendSpecialKey={(keys) => sendAction({ kind: "hotkey", keys })}
+        onToggleShortcutsToRemote={() =>
+          api.ui.getState().set((s) => ({
+            computerPrefs: { ...s.computerPrefs, shortcutsToRemote: !s.computerPrefs.shortcutsToRemote },
+          }))
+        }
+        onToggleModifierMap={() =>
+          api.ui.getState().set((s) => ({
+            computerPrefs: {
+              ...s.computerPrefs,
+              modifierMap: s.computerPrefs.modifierMap === "smart" ? "raw" : "smart",
+            },
+          }))
+        }
+        onTogglePointerLock={() => gestureRef.current?.setPointerLock(!pointerLocked)}
+        onLocateCursor={() => gestureRef.current?.locateCursor()}
+        onToggleClipboardSync={() =>
+          api.ui.getState().set((s) => ({
+            computerPrefs: { ...s.computerPrefs, clipboardSync: !s.computerPrefs.clipboardSync },
+          }))
+        }
+        onToggleAutoSyncClipboard={() =>
+          api.ui.getState().set((s) => ({
+            computerPrefs: { ...s.computerPrefs, autoSyncClipboard: !s.computerPrefs.autoSyncClipboard },
+          }))
+        }
+        onPullClipboard={() => void handlePullClipboard()}
+        onPushClipboard={() => void handlePushClipboard()}
+        onUploadFile={computer.uploadFile ? () => fileUploadInputRef.current?.click() : undefined}
+        onOpenAudit={computer.listAudit ? () => void handleOpenAudit() : undefined}
+        onOpenAnnotate={() => void handleOpenAnnotate()}
+        onToggleRecord={() => void handleToggleRecord()}
+        onToggleCoPilot={() => setCoPilotOpen((o) => !o)}
+        onToggleImmersive={toggleImmersive}
+        controlCenterOpen={controlCenterOpen}
+        onOpenControlCenter={openControlCenter}
+        onToggleAutoHideHud={() =>
+          api.ui.getState().set((s) => ({
+            computerPrefs: { ...s.computerPrefs, autoHideHud: !s.computerPrefs.autoHideHud },
+          }))
+        }
+        curtainActive={Boolean(session?.curtainActive)}
+        onToggleCurtain={
+          session?.target.kind === "display" && computer.displays.setCurtain
+            ? () => void handleToggleCurtain()
+            : undefined
+        }
+        audioEnabled={Boolean(localPrefs.audioEnabled)}
+        mediaActions={mediaActions}
+        mediaLabel={mediaLabel}
+        onToggleAudio={handleToggleAudio}
+        attachedBrowserSessionId={session?.attachedBrowserSessionId ?? null}
+        onAttachBrowser={computer.attachBrowser ? () => void handleAttachBrowser() : undefined}
+        onOpenAttachedBrowser={(bsId) => api.openTab(browserKey(bsId), { dest: "workbench", beside: true })}
+        touchInput={enableTouchInput}
+        touchMode={touchMode}
+        onCycleTouchMode={handleCycleTouchMode}
+        {...(onOpenInDestination ? { onOpenInDestination: () => onOpenInDestination(sessionId) } : {})}
+        onSplitInWorkbench={() => api.openTab(computerKey(sessionId), { dest: "workbench", beside: true })}
+        {...(onBackToDeck ? { onBackToDeck } : {})}
+      />
+    ) : null;
+
   const tools =
     !annotating && (showTools || hasBanner) ? (
       <div
@@ -2755,123 +3241,7 @@ export function ComputerStageView({
         data-immersive={immersive ? "true" : "false"}
         data-touch={useTouchHud ? "true" : "false"}
       >
-        {/* Desktop & Tablet: 3-State Draggable Dynamic Island Glass HUD */}
-        {showTools && !useTouchHud ? (
-          <ComputerHudBar
-            api={api}
-            surface={surface}
-            session={session}
-            sessionState={sessionState}
-            stopUnresolved={stopPending || stopUnconfirmed}
-            liveAction={liveViewer ? null : liveLaunch}
-            statusTone={statusTone}
-            hostSource={hostSource}
-            allSources={allSources}
-            hostTargets={hostTargets}
-            canControl={canControl}
-            takeOverDisabled={!livePicture}
-            hasControl={Boolean(lease)}
-            remoteOs={remotePlatform}
-            transport={transport}
-            relayLite={relayLite}
-            quality={quality}
-            liveFps={liveFps}
-            effectiveRttMs={liveRttMs}
-            telemetry={liveTelemetry}
-            localPrefs={localPrefs}
-            collapsed={hudCollapsed}
-            handoff={
-              activeHandoffId
-                ? {
-                    busy: busyHandoff,
-                    onHandBack: handleResumeHandoff,
-                    collapsedControls: collapsedHandoffControls,
-                  }
-                : undefined
-            }
-            immersive={immersive}
-            pointerLocked={pointerLocked}
-            coPilotOpen={coPilotOpen}
-            recording={recording}
-            annotating={Boolean(annotating)}
-            busyControl={busyControl}
-            busyRecord={busyRecord}
-            onCollapsedChange={setHudCollapsed}
-            onAnchorChange={(hudAnchor) =>
-              api.ui.getState().set((s) => ({ computerPrefs: { ...s.computerPrefs, hudAnchor } }))
-            }
-            onToggleControlQuick={handleToggleControlQuick}
-            onEmergencyStop={() => void handleEmergencyStop()}
-            onQualityChange={handleQualityChange}
-            onScaleModeChange={(scaleMode) =>
-              api.ui.getState().set((s) => ({ computerPrefs: { ...s.computerPrefs, scaleMode } }))
-            }
-            onSwitchTarget={(target) => void handleSwitchTarget(target)}
-            onOpenTargetWizard={openTargetPicker}
-            {...(onSwitchHost ? { onSwitchHost } : {})}
-            onForceIdr={() => void streamRef.current?.requestIdr("seek").catch(() => {})}
-            onReprobeRoute={handleReprobeRoute}
-            onSendSpecialKey={(keys) => void handleSendSpecialKey(keys)}
-            onToggleShortcutsToRemote={() =>
-              api.ui.getState().set((s) => ({
-                computerPrefs: { ...s.computerPrefs, shortcutsToRemote: !s.computerPrefs.shortcutsToRemote },
-              }))
-            }
-            onToggleModifierMap={() =>
-              api.ui.getState().set((s) => ({
-                computerPrefs: {
-                  ...s.computerPrefs,
-                  modifierMap: s.computerPrefs.modifierMap === "smart" ? "raw" : "smart",
-                },
-              }))
-            }
-            onTogglePointerLock={() => gestureRef.current?.setPointerLock(!pointerLocked)}
-            onLocateCursor={() => gestureRef.current?.locateCursor()}
-            onToggleClipboardSync={() =>
-              api.ui.getState().set((s) => ({
-                computerPrefs: { ...s.computerPrefs, clipboardSync: !s.computerPrefs.clipboardSync },
-              }))
-            }
-            onToggleAutoSyncClipboard={() =>
-              api.ui.getState().set((s) => ({
-                computerPrefs: { ...s.computerPrefs, autoSyncClipboard: !s.computerPrefs.autoSyncClipboard },
-              }))
-            }
-            onPullClipboard={() => void handlePullClipboard()}
-            onPushClipboard={() => void handlePushClipboard()}
-            onUploadFile={computer.uploadFile ? () => fileUploadInputRef.current?.click() : undefined}
-            onOpenAudit={computer.listAudit ? () => void handleOpenAudit() : undefined}
-            onOpenAnnotate={() => void handleOpenAnnotate()}
-            onToggleRecord={() => void handleToggleRecord()}
-            onToggleCoPilot={() => setCoPilotOpen((o) => !o)}
-            onToggleImmersive={toggleImmersive}
-            onOpenControlCenter={() => setControlCenterOpen(true)}
-            onToggleAutoHideHud={() =>
-              api.ui.getState().set((s) => ({
-                computerPrefs: { ...s.computerPrefs, autoHideHud: !s.computerPrefs.autoHideHud },
-              }))
-            }
-            curtainActive={Boolean(session?.curtainActive)}
-            onToggleCurtain={
-              session?.target.kind === "display" && computer.displays.setCurtain
-                ? () => void handleToggleCurtain()
-                : undefined
-            }
-            audioEnabled={Boolean(localPrefs.audioEnabled)}
-            mediaActions={mediaActions}
-            mediaLabel={mediaLabel}
-            onToggleAudio={handleToggleAudio}
-            attachedBrowserSessionId={session?.attachedBrowserSessionId ?? null}
-            onAttachBrowser={computer.attachBrowser ? () => void handleAttachBrowser() : undefined}
-            onOpenAttachedBrowser={(bsId) => api.openTab(browserKey(bsId), { dest: "workbench", beside: true })}
-            touchInput={enableTouchInput}
-            touchMode={touchMode}
-            onCycleTouchMode={handleCycleTouchMode}
-            {...(onOpenInDestination ? { onOpenInDestination: () => onOpenInDestination(sessionId) } : {})}
-            onSplitInWorkbench={() => api.openTab(computerKey(sessionId), { dest: "workbench", beside: true })}
-            {...(onBackToDeck ? { onBackToDeck } : {})}
-          />
-        ) : null}
+        {desktopHud}
 
         {/* Phone: Minimal Floating Top Status Notch */}
         {showTools && useTouchHud ? (
@@ -2883,6 +3253,8 @@ export function ComputerStageView({
           >
             <div
               className="comp-mob-pill"
+              role="toolbar"
+              aria-label={t("computer.title")}
               data-handoff={activeHandoffId ? "true" : undefined}
               aria-hidden={hudCollapsed}
               inert={hudCollapsed ? true : undefined}
@@ -2910,90 +3282,90 @@ export function ComputerStageView({
 
               <button
                 type="button"
-                className={`comp-mob-pill-mode${sessionState === "human_control" ? " is-active" : ""}`}
-                disabled={busyControl || !canControl || (!lease && (sessionState === "stopped" || !livePicture))}
-                onClick={handleToggleControlQuick}
-              >
-                <span className={`comp-status-dot is-${statusTone}`} aria-hidden="true" />
-                <span className="ell">
-                  {t(
-                    sessionState === "stopped"
-                      ? stopPending || stopUnconfirmed
-                        ? "computer.inputPaused"
-                        : "computer.state.stopped"
-                      : lease
-                        ? interactive
-                          ? "computer.state.human_control"
-                          : "computer.inputPaused"
-                        : "computer.mode.takeOver",
-                  )}
-                </span>
-                {recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
-              </button>
-
-              <span className="comp-hud-notch-sep" aria-hidden="true" />
-
-              <button
-                type="button"
                 className="comp-mob-pill-target"
+                aria-haspopup="dialog"
                 onClick={openTargetPicker}
                 aria-label={t("computer.targetSwitch")}
               >
+                <Icon name={isRemoteHost ? "server" : "monitor"} />
                 <span className="ell">
                   {isRemoteHost && hostSource?.name
                     ? `${hostSource.name} · ${session?.target.label ?? t("computer.target")}`
                     : (session?.target.label ?? t("computer.target"))}
                 </span>
+                <Icon name="down" cls="sm" />
               </button>
 
-              {enableTouchInput ? (
+              {!hasBanner && !activeHandoffId ? (
                 <button
                   type="button"
-                  className="comp-mob-pill-icon comp-mob-pill-mode-entry"
-                  aria-label={t("computer.gesture.touchMode")}
-                  data-tip={t(`computer.gesture.mode.${touchMode}`)}
-                  onClick={(e) => openTouchActions(e.currentTarget)}
+                  className={`comp-mob-pill-mode${lease ? " is-active" : ""}`}
+                  disabled={busyControl || !canControl || (!lease && !livePicture)}
+                  aria-busy={busyControl || undefined}
+                  aria-label={
+                    lease ? t(sharedControl ? "computer.liveBar.resumeControl" : "computer.mode.observe") : undefined
+                  }
+                  onClick={handleToggleControlQuick}
                 >
-                  <Icon
-                    name={touchMode === "touchpad" ? "cursor" : touchMode === "direct" ? "hand" : "search"}
-                    cls="xs"
-                  />
+                  <span className={`comp-status-dot is-${statusTone}`} aria-hidden="true" />
+                  <span className="ell">
+                    {t(
+                      lease
+                        ? interactive
+                          ? sharedControl
+                            ? "computer.liveBar.resumeControl"
+                            : "computer.mode.observe"
+                          : "computer.inputPaused"
+                        : sharedInput
+                          ? "computer.liveBar.onlyMe"
+                          : "computer.mode.takeOver",
+                    )}
+                  </span>
+                  {recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
                 </button>
               ) : null}
 
-              <button
-                type="button"
-                className="comp-mob-pill-icon"
-                aria-label={t("computer.hud.moreControls")}
-                data-tip={t("computer.hud.moreControls")}
-                onClick={() => setControlCenterOpen(true)}
-              >
-                <Icon name="sliders" cls="xs" />
-              </button>
-
-              {liveViewer ? null : liveLaunch}
-              {interactive ? (
-                <button
-                  type="button"
-                  className="comp-mob-pill-icon"
-                  aria-label={t("computer.gesture.locateCursor")}
-                  onClick={() => gestureRef.current?.locateCursor()}
-                >
-                  <Icon name="target" cls="xs" />
-                </button>
-              ) : null}
-
-              {sessionState === "agent_acting" && canControl ? (
+              {showTouchStop ? (
                 <button
                   type="button"
                   className="comp-mob-stop-pill"
                   aria-label={t("computer.mode.emergencyStop")}
                   onClick={() => void handleEmergencyStop()}
                 >
-                  <Icon name="stop" cls="xs" />
+                  <Icon name="stop" />
                   <span>{t("computer.mode.emergencyStop")}</span>
                 </button>
               ) : null}
+
+              <span className="comp-hud-tools-sep" aria-hidden="true" />
+
+              {enableTouchInput ? (
+                <button
+                  type="button"
+                  className="comp-mob-pill-icon comp-mob-pill-mode-entry"
+                  aria-haspopup="menu"
+                  aria-label={t("computer.gesture.touchMode")}
+                  data-tip={t(`computer.gesture.mode.${touchMode}`)}
+                  onClick={(e) => openTouchActions(e.currentTarget)}
+                >
+                  <Icon name={touchMode === "touchpad" ? "cursor" : touchMode === "direct" ? "hand" : "search"} />
+                </button>
+              ) : null}
+
+              <button
+                type="button"
+                className="comp-mob-pill-icon"
+                aria-haspopup="dialog"
+                aria-expanded={controlCenterOpen}
+                aria-label={t("computer.hud.moreControls")}
+                data-tip={t("computer.hud.moreControls")}
+                onClick={(e) => openControlCenter(e.currentTarget)}
+              >
+                <Icon name="sliders" />
+              </button>
+
+              {liveViewer ? null : liveLaunch}
+              {keyboardButton}
 
               {activeHandoffId ? (
                 <button
@@ -3002,7 +3374,7 @@ export function ComputerStageView({
                   aria-label={t("computer.card.handBack")}
                   data-tip={t("computer.card.handBack")}
                 >
-                  {busyHandoff ? <span className="spin" /> : <Icon name="reply" cls="xs" />}
+                  {busyHandoff ? <span className="spin" /> : <Icon name="reply" />}
                 </button>
               ) : null}
 
@@ -3012,7 +3384,7 @@ export function ComputerStageView({
                 aria-label={t("computer.hud.collapse")}
                 onClick={() => setHudCollapsed(true)}
               >
-                <Icon name="up" cls="xs" />
+                <Icon name="down" cls="sm comp-chevron-up" />
               </button>
             </div>
 
@@ -3030,7 +3402,7 @@ export function ComputerStageView({
                   <span className="comp-hud-peek-bar" aria-hidden="true" />
                   {recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
                 </button>
-                {sessionState === "agent_acting" && canControl ? (
+                {showTouchStop ? (
                   <button
                     type="button"
                     className="comp-mob-stop-pill"
@@ -3046,10 +3418,10 @@ export function ComputerStageView({
           </div>
         ) : null}
 
-        {/* Floating Non-Shifting Handoff / Emergency Stop Banners (Stacked directly below HUD — never overlaps) */}
+        {/* Keep the handoff request directly below the toolbar. */}
         {hasBanner ? (
           <div className="comp-stage-banners" data-hud-compact={hudCollapsed ? "true" : "false"}>
-            {!stopped && session?.handoff && session.handoff.status === "waiting" ? (
+            {session?.handoff?.status === "waiting" ? (
               <div className="comp-banner is-handoff" role="status">
                 <Icon name="hand" cls="sm" />
                 <div className="comp-banner-copy">
@@ -3065,42 +3437,6 @@ export function ComputerStageView({
                 >
                   {busyControl ? <span className="spin" /> : null}
                   {t("computer.card.takeOverResolve")}
-                </button>
-              </div>
-            ) : null}
-
-            {stopped ? (
-              <div className="comp-banner is-stopped" role="alert">
-                <Icon name="shield" cls="sm" />
-                <div className="comp-banner-copy">
-                  <strong>
-                    {t(stopPending || stopUnconfirmed ? "computer.mode.emergencyStop" : "computer.state.stopped")}
-                  </strong>
-                  <span>
-                    {emergencyReceipt ||
-                      t("computer.liveTask.stopped", {
-                        host: hostSource?.name || t("computer.route.local"),
-                        target: session?.target.label ?? sessionId,
-                      })}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  disabled={busyControl || !canRecover || stopPending || (!stopUnconfirmed && !computer.resumeSession)}
-                  aria-busy={busyControl || stopPending || undefined}
-                  onClick={() => void (stopUnconfirmed ? handleEmergencyStop() : handleResumeStopped())}
-                >
-                  {busyControl || stopPending ? <span className="spin" /> : null}
-                  {t(stopUnconfirmed || stopPending ? "common.retry" : "sessions.resumeSession")}
-                </button>
-                <button
-                  type="button"
-                  className="btn sm danger"
-                  disabled={busyControl}
-                  onClick={() => void handleCloseSession()}
-                >
-                  {t("sessions.endSession")}
                 </button>
               </div>
             ) : null}
@@ -3120,6 +3456,11 @@ export function ComputerStageView({
       data-dock-side={localPrefs.dockSide}
       ref={stageBoxRef}
     >
+      {!liveViewer && tools ? (
+        <div className="comp-viewer-head" data-side={(coPilotOpen && !useTouchHud) || undefined}>
+          {tools}
+        </div>
+      ) : null}
       <div className="comp-workspace-row">
         {/* Full-bleed viewer canvas (supports drag-and-drop file transfer onto remote Host) */}
         <div className="comp-stage-col" data-sharing={showLiveModeBar || undefined}>
@@ -3168,7 +3509,7 @@ export function ComputerStageView({
               onStreamFrame={() => {
                 if (!streamActive || !frameRecovery.current) return;
                 playbackReadyRef.current = true;
-                if (frameRecovery.current.stop()) {
+                if (frameRecovery.current.painted()) {
                   setCaptureFailure(null);
                   setStreamStatus("live");
                   setStreamError(null);
@@ -3201,6 +3542,7 @@ export function ComputerStageView({
                 streamRef.current?.markFramePresented?.(frameSeq, Math.round(decodeMs * 1000));
               }}
               onStats={(nextStats) => {
+                if (!streamActive) return;
                 const rtt = liveRttMsRef.current ?? nextStats.rttMs ?? null;
                 const pipeline = nextStats.pipeline;
                 const encodeMs = pipeline ? Number((pipeline.encodeLatencyUs / 1000).toFixed(1)) : 0;
@@ -3250,7 +3592,8 @@ export function ComputerStageView({
                 };
                 if (!isHidden) publishLatestTelemetry(enriched);
                 const now = Date.now();
-                if (now - lastFpsPublishRef.current >= 250) {
+                // The media pipeline and feedback stay live while the diagnostic UI is closed.
+                if (now - lastFpsPublishRef.current >= (liveViewer && !showTools && !diagHudOpen ? 1000 : 250)) {
                   lastFpsPublishRef.current = now;
                   setLiveFps(Math.round(enriched.fps));
                   setLiveTelemetry(enriched);
@@ -3263,6 +3606,8 @@ export function ComputerStageView({
                   const rtt = liveRttMsRef.current;
                   streamRef.current?.sendTelemetry?.({
                     ...(rtt != null ? { rttMs: rtt } : {}),
+                    // Legacy telemetry supports 60/90. An uncapped display uses the selected preset.
+                    ...(playbackLimit === 60 || playbackLimit === 90 ? { playbackFpsLimit: playbackLimit } : {}),
                     decodeMs: Math.round(nextStats.decodeMs),
                     renderFps: Math.round(nextStats.fps),
                     ...(nextStats.bufferFrames !== undefined && { bufferFrames: nextStats.bufferFrames }),
@@ -3283,7 +3628,7 @@ export function ComputerStageView({
               </div>
             ) : null}
 
-            {!stopped && (sessionClosed || recovering || (captureFailure && streamStatus === "preview")) ? (
+            {sessionClosed || recovering ? (
               <div className="comp-reconnect-veil" data-retained={retainedPicture ? "true" : undefined}>
                 <div className="comp-reconnect-message" data-computer-swipe-lock="true">
                   <div className="comp-reconnect-copy" role="status">
@@ -3292,13 +3637,18 @@ export function ComputerStageView({
                         ? t("computer.state.closed")
                         : hostConnection !== "live"
                           ? t("computer.offline")
-                          : streamStatus === "error"
-                            ? t("computer.streamError")
-                            : t("computer.reconnecting")}
+                          : previewRecovery && !captureFailure
+                            ? t("computer.previewFrames")
+                            : streamStatus === "error"
+                              ? t("computer.streamError")
+                              : t("computer.reconnecting")}
                     </strong>
-                    {retainedPicture || lease ? (
+                    {(!previewRecovery && retainedPicture) || lease ? (
                       <span>
-                        {[retainedPicture && t("computer.dest.lastFrame"), lease && t("computer.inputPaused")]
+                        {[
+                          !previewRecovery && retainedPicture && t("computer.dest.lastFrame"),
+                          lease && t("computer.inputPaused"),
+                        ]
                           .filter(Boolean)
                           .join(" · ")}
                       </span>
@@ -3306,14 +3656,15 @@ export function ComputerStageView({
                     {captureFailure || streamError ? <span>{captureFailure || streamError}</span> : null}
                   </div>
                   <div className="comp-reconnect-actions">
-                    {useTouchHud && canControl && !stopped && sessionState !== "agent_acting" ? (
+                    {useTouchHud && canControl && !showTouchStop && !previewRecovery ? (
                       <button
                         type="button"
-                        className="ibtn danger"
+                        className="comp-mob-stop-pill"
                         aria-label={t("computer.mode.emergencyStop")}
                         onClick={() => void handleEmergencyStop()}
                       >
                         <Icon name="stop" cls="xs" />
+                        <span>{t("computer.mode.emergencyStop")}</span>
                       </button>
                     ) : null}
                     {!sessionClosed && (
@@ -3343,12 +3694,13 @@ export function ComputerStageView({
             <GestureCursorEngine
               key={`gesture:${viewKey}`}
               ref={gestureRef}
-              interactive={interactive}
+              interactive={acceptsGestures}
               geometryEpoch={geometryEpoch}
               touchMode={touchMode}
               scaleMode={localPrefs.scaleMode}
               sharedViewport
               approvalTarget={annotating ? null : (session?.pendingApproval?.targetRect ?? null)}
+              guideMarks={guideMarks}
               mobileSettings={settings.mobile}
               cursorSettings={settings.cursor}
               shortcutsToRemote={localPrefs.shortcutsToRemote}
@@ -3390,6 +3742,7 @@ export function ComputerStageView({
               onCaptureSnapshot={() => canvasRef.current?.captureSnapshot() ?? Promise.resolve(null)}
               onUserActivity={handleUserActivity}
               {...(livePicture &&
+              !(isLiveSession && currentLiveSubMode === "act") &&
               localPrefs.autoTakeOver &&
               canControl &&
               sessionState === "observing" &&
@@ -3459,32 +3812,46 @@ export function ComputerStageView({
               </div>
             ) : null}
 
-            {!liveViewer ? tools : null}
-
-            {/* Interactive Quiet Floating Telemetry Pill + On-Stage Live Diagnostics HUD */}
-            {!stopped &&
-            !recovering &&
-            !annotating &&
-            (diagnosticsInMenu || !(enableTouchInput && localPrefs.dockExpanded)) ? (
+            {showZoom && (isLiveSession ? !hudCollapsed || panning : canResetView) ? (
               <>
-                {diagHudOpen && liveTelemetry ? (
-                  <aside
-                    className="comp-stage-diag-pop"
-                    data-testid="computer-stage-diagnostics-pop"
-                    data-computer-swipe-lock="true"
-                    aria-label={t("computer.settings.advanced.telemetry")}
+                <div className="comp-viewer-zoom viewer-tools">
+                  <ViewerZoom
+                    zoom={zoomPan.zoom}
+                    onStep={(direction) => gestureRef.current?.stepZoom(direction)}
+                    panning={panning}
+                    onPanToggle={() => setPanning((value) => !value)}
+                  />
+                </div>
+                {panning ? (
+                  <ViewerPanSurface
+                    onPan={(dx, dy, done) => gestureRef.current?.panView(dx, dy, done)}
+                    onExit={() => setPanning(false)}
+                  />
+                ) : null}
+              </>
+            ) : null}
+
+            {!recovering && !annotating && diagHudOpen && showDiagnostics ? (
+              <aside
+                className="comp-stage-diag-pop"
+                data-testid="computer-stage-diagnostics-pop"
+                data-computer-swipe-lock="true"
+                aria-label={t("computer.settings.advanced.telemetry")}
+              >
+                <div className="comp-telemetry-head">
+                  <span>{t("computer.settings.advanced.telemetry")}</span>
+                  <button
+                    type="button"
+                    className="ibtn sm"
+                    aria-label={t("common.close")}
+                    onClick={() => setDiagHudOpen(false)}
                   >
-                    <div className="comp-telemetry-head">
-                      <span>{t("computer.settings.advanced.telemetry")}</span>
-                      <button
-                        type="button"
-                        className="ibtn sm"
-                        aria-label={t("common.close")}
-                        onClick={() => setDiagHudOpen(false)}
-                      >
-                        <Icon name="x" cls="xs" />
-                      </button>
-                    </div>
+                    <Icon name="x" cls="xs" />
+                  </button>
+                </div>
+                {hasLiveStats ? <LiveTaskMetrics loop={liveLoop} /> : null}
+                {liveTelemetry ? (
+                  <>
                     <div className="comp-diag-badges">
                       <span className="comp-diag-pill">
                         <small>{t("computer.diagnostics.transport")}</small>
@@ -3569,36 +3936,9 @@ export function ComputerStageView({
                         );
                       })}
                     </div>
-                  </aside>
+                  </>
                 ) : null}
-                {!diagnosticsInMenu ? (
-                  <button
-                    type="button"
-                    className="comp-stage-telemetry"
-                    data-quiet={interactive && !diagHudOpen ? "true" : "false"}
-                    data-open={diagHudOpen ? "true" : "false"}
-                    data-computer-swipe-lock="true"
-                    aria-expanded={diagHudOpen}
-                    aria-label={t("computer.settings.advanced.telemetry")}
-                    onClick={() => setDiagHudOpen((open) => !open)}
-                  >
-                    <span className={`comp-status-dot is-${statusTone}`} aria-hidden="true" />
-                    {streamStatus === "preview" ? (
-                      <span>{t(lease ? "computer.inputPaused" : "computer.previewFrames")}</span>
-                    ) : !useTouchHud ? (
-                      <span>{t(`computer.state.${sessionState}`)}</span>
-                    ) : null}
-                    {isRemoteHost && hostSource?.name ? <span className="comp-tel-meta">{hostSource.name}</span> : null}
-                    {routeLabel ? (
-                      <span className="comp-tel-meta">{[routeLabel, mediaLabel].filter(Boolean).join(" · ")}</span>
-                    ) : null}
-                    {rttLabel ? <span className="comp-tel-meta mono">{rttLabel}</span> : null}
-                    {fpsRounded > 0 ? (
-                      <span className="comp-tel-meta num">{t("computer.fps", { fps: fpsRounded })}</span>
-                    ) : null}
-                  </button>
-                ) : null}
-              </>
+              </aside>
             ) : null}
 
             {annotating ? (
@@ -3617,8 +3957,8 @@ export function ComputerStageView({
               />
             ) : null}
 
-            {/* Live mode keeps voice feedback inside the single Live control capsule. */}
-            {dictation.phase !== "idle" && !isLiveSession && !annotating ? (
+            {/* Keep the keyboard draft mounted under the voice controls. Live feedback stays in the Live capsule. */}
+            {dictation.phase !== "idle" && (!isLiveSession || imePillOpen) && !annotating ? (
               <div className="comp-voice-wrap" data-computer-swipe-lock="true">
                 <VoiceDictationBar voice={dictation} compact />
               </div>
@@ -3742,9 +4082,13 @@ export function ComputerStageView({
                 touchMode={touchMode}
                 stickyModifiers={stickyModifiers}
                 canResetView={canResetView}
-                quiet={interactive}
+                quiet={acceptsGestures}
+                inputEnabled={acceptsGestures}
+                {...(!acceptsGestures && !hasBanner && !busyControl && !lease && canControl && livePicture
+                  ? { onTakeOver: () => void handleTakeOver() }
+                  : {})}
                 recording={recording}
-                showEmergencyStop={useTouchHud}
+                showEmergencyStop={useTouchHud && !showLiveModeBar}
                 {...(remotePlatform ? { remoteOs: remotePlatform } : {})}
                 onToggleExpand={() => {
                   if (diagHudOpen) {
@@ -3772,8 +4116,13 @@ export function ComputerStageView({
 
             <ComputerControlCenter
               open={controlCenterOpen && !annotating}
+              endSession={
+                session && canRecover ? (
+                  <EndSessionButton session={session} className="btn" onOpen={() => setControlCenterOpen(false)} />
+                ) : null
+              }
               canControl={canControl}
-              interactive={interactive}
+              interactive={acceptsGestures}
               busyRecord={busyRecord}
               targetLabel={session?.target.label ?? t("computer.target")}
               touchMode={touchMode}
@@ -3786,7 +4135,7 @@ export function ComputerStageView({
               immersive={immersive}
               onClose={() => setControlCenterOpen(false)}
               onOpenTarget={openTargetPicker}
-              onToggleImmersive={toggleImmersive}
+              onToggleImmersive={isPhoneLandscape ? undefined : toggleImmersive}
               onToggleAudio={handleToggleAudio}
               onTogglePointerLock={() => gestureRef.current?.setPointerLock(!pointerLocked)}
               onToggleClipboard={() =>
@@ -3813,7 +4162,8 @@ export function ComputerStageView({
             />
 
             <ComputerKeyboardSheet
-              open={keyboardSheetOpen && !annotating}
+              open={keyboardSheetOpen && acceptsGestures && !annotating}
+              remoteOs={remotePlatform}
               stickyModifiers={activeStickyModifierList(stickyModifiers)}
               onClose={() => setKeyboardSheetOpen(false)}
               onSendKey={handleSendDockKey}
@@ -3825,13 +4175,15 @@ export function ComputerStageView({
               }
             />
 
+            {/* Keep the requested step and its result visible, including after handback. */}
             {enableTouchInput &&
             !isHidden &&
             !isLiveSession &&
             !stopped &&
-            !activeHandoffId &&
+            !session?.handoff &&
             !annotating &&
             !controlCenterOpen &&
+            !coPilotOpen &&
             !keyboardSheetOpen ? (
               <ComputerTutorialOverlay step={tutorialStep} onStep={setTutorialStep} onClose={dismissHint} />
             ) : null}
@@ -3842,7 +4194,18 @@ export function ComputerStageView({
               {!recovering && !statusUnknown && (!task.canStart || task.agentId || task.model)
                 ? task.modelPicker
                 : null}
-              {liveLaunch}
+              {session?.preempted && !activeHandoffId && !hasBanner ? (
+                <button
+                  type="button"
+                  className="btn sm primary"
+                  disabled={busyControl || !computer.resumeSession}
+                  onClick={() => void handleResumeSession()}
+                >
+                  {t("computer.liveBar.resumeControl")}
+                </button>
+              ) : (
+                liveLaunch
+              )}
               {viewerActions}
             </div>
           ) : null}
@@ -3854,7 +4217,6 @@ export function ComputerStageView({
               data-touch={useTouchHud ? "true" : "false"}
               data-computer-swipe-lock="true"
             >
-              {!diagHudOpen && !recovering ? task.panel : null}
               <div
                 className="comp-live-bar"
                 role="toolbar"
@@ -3865,118 +4227,148 @@ export function ComputerStageView({
                 data-voice-state={voice.phase}
                 data-computer-swipe-lock="true"
               >
-                {liveWarning ? (
-                  <div className="comp-live-whisper" role="alert">
-                    {liveWarning}
+                {taskPanel && (toolsOpen || task.needsRecipient) ? (
+                  <div className="comp-live-options">
+                    {task.modelPicker}
+                    {toolsOpen && showDiagnostics ? (
+                      <button
+                        type="button"
+                        className="pill"
+                        aria-expanded={diagHudOpen}
+                        onClick={() => setDiagHudOpen((value) => !value)}
+                      >
+                        {t("computer.settings.advanced")}
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
-                {!liveWarning && displayedCaption ? (
-                  <button
-                    type="button"
+                {displayedCaption ? (
+                  <div
                     className="comp-live-whisper"
-                    aria-expanded={captionExpanded}
-                    onClick={() => setCaptionExpanded((value) => !value)}
+                    role={captionSource === "warning" ? "alert" : "status"}
+                    data-source={captionSource}
                     data-testid="computer-live-whisper"
-                    title={displayedCaption}
                   >
-                    <span className="comp-live-whisper-dot" aria-hidden="true" />
-                    <span className="comp-live-whisper-text" aria-live="polite">
-                      {displayedCaption}
-                    </span>
-                  </button>
+                    {captionSource !== "status" ? (
+                      <span
+                        className="comp-live-caption-icon"
+                        role="img"
+                        aria-label={captionLabel}
+                        aria-hidden={!captionLabel}
+                      >
+                        <Icon
+                          name={captionSource === "user" ? "user" : captionSource === "assistant" ? "spark" : "info"}
+                          cls="sm"
+                        />
+                      </span>
+                    ) : null}
+                    <div className="comp-live-caption-scroll" key={captionSource}>
+                      <span dir="auto">{displayedCaption}</span>
+                    </div>
+                  </div>
                 ) : null}
                 <div className="comp-live-control-group comp-live-voice-group">
                   <button
                     type="button"
                     className="comp-live-orb"
-                    data-state={liveOrbState}
+                    data-state={micError ? "error" : liveOrbState}
                     data-testid="computer-live-mic"
-                    aria-label={voice.phase === "listening" ? t("chat.dictateDone") : t("sysPerm.item.microphone")}
-                    data-tip={voice.phase === "listening" ? t("chat.dictateDone") : t("sysPerm.item.microphone")}
-                    aria-pressed={voice.phase === "listening"}
-                    aria-busy={voice.phase === "starting" || voice.phase === "transcribing" || undefined}
-                    disabled={
-                      !canUseLiveMic ||
-                      (!task.ready && voice.phase !== "listening") ||
-                      busyLiveLoop ||
-                      busyModeTransfer ||
-                      (realtimeAudio && (!livePicture || !liveLoop?.liveRunId))
-                    }
-                    onClick={() => {
-                      if (voice.phase === "listening") {
-                        voice.cancel();
-                      } else if (voice.phase === "idle" || voice.phase === "error") {
-                        void voice.toggle();
-                      }
-                    }}
-                    style={{ ["--comp-orb-level" as string]: String(capsuleVoiceLevel) }}
+                    aria-label={micLabel}
+                    data-tip={micOpen ? undefined : micLabel}
+                    aria-description={micHint || (task.standard ? task.sharingNotice : undefined)}
+                    aria-pressed={micOpen}
+                    aria-busy={micPending || transcribing || undefined}
+                    disabled={!canToggleMic}
+                    onClick={toggleLiveMic}
                   >
-                    {voice.phase === "listening" ? (
+                    {micPending || transcribing ? (
+                      <>
+                        <span className="spin" aria-hidden="true" />
+                        <Icon name="x" cls="xs" />
+                      </>
+                    ) : micMetered ? (
                       <span className="comp-voice-trace" aria-hidden="true">
-                        {[4, 3, 2, 1, 0].map((offset) => (
+                        {[6, 5, 4, 3, 2, 1, 0].map((offset) => (
                           <i
                             key={offset}
-                            style={{ transform: `scaleY(${0.2 + 0.8 * Math.min(1, levels.at(-1 - offset) ?? 0)})` }}
+                            style={
+                              { "--bar-level": 0.15 + 0.85 * (levels.at(-1 - offset) ?? 0) } as React.CSSProperties
+                            }
                           />
                         ))}
                       </span>
                     ) : (
-                      <Icon name="mic" cls="sm" />
+                      <Icon name={micOpen ? "mic" : micError ? "reload" : "micOff"} />
                     )}
                   </button>
+                  {bufferedVoice ? (
+                    <button
+                      type="button"
+                      className="comp-live-icon-btn"
+                      aria-label={t("computer.liveBar.sendVoice")}
+                      data-tip={t("computer.liveBar.sendVoice")}
+                      onClick={localVoice.finish}
+                    >
+                      <Icon name="up" />
+                    </button>
+                  ) : null}
+                  {realtimeAudio ? (
+                    <button
+                      type="button"
+                      className="comp-live-icon-btn comp-live-speaker"
+                      aria-label={t("computer.liveTask.speaker")}
+                      aria-pressed={audio.speaker}
+                      data-tip={t(audio.speaker ? "preview.mute" : "computer.liveTask.speaker")}
+                      disabled={!canUseLiveMic || !livePicture || !liveLoop?.liveRunId}
+                      onClick={audio.toggleSpeaker}
+                    >
+                      <Icon name={audio.speaker ? "volume" : "mute"} />
+                    </button>
+                  ) : null}
                 </div>
                 <div className="comp-live-control-group comp-live-status-group">
-                  <button
-                    type="button"
-                    className={`comp-live-status-button is-${liveEngineTier}`}
-                    data-testid="computer-live-engine-status"
-                    aria-expanded={!diagHudOpen && Boolean(task.panel)}
-                    aria-label={t("computer.liveTask.placeholder")}
-                    data-tip={t("computer.liveTask.placeholder")}
-                    aria-description={t(
-                      liveEngineTier === "realtime" ? "computer.liveBar.tierRealtime" : "computer.liveBar.tierStandard",
-                    )}
-                    disabled={!canControl || !liveLoop?.running || stopped || session?.preempted}
-                    onClick={() => {
-                      setDiagHudOpen(false);
-                      if (!diagHudOpen || !task.panel) task.toggle();
-                    }}
-                    data-tier={liveEngineTier}
-                    data-runner-state={liveRunnerState}
-                  >
-                    <span
-                      className={`comp-status-dot is-${
-                        liveRunnerState === "error"
-                          ? "err"
-                          : liveRunnerState === "paused"
-                            ? "att"
-                            : liveLoop?.running
-                              ? "run"
-                              : "muted"
-                      }`}
-                      aria-hidden="true"
-                    />
-                    <span className="comp-live-engine-state" aria-live="polite">
-                      {liveStatusLabel}
-                    </span>
-                    <Icon name="chev" cls="xs" />
-                  </button>
-                  {liveRealtimeMeta ? (
-                    <span className="comp-live-realtime" data-testid="computer-live-realtime">
-                      <span className="comp-live-realtime-dot" aria-hidden="true" />
-                      <span className="ell">{liveRealtimeMeta}</span>
-                    </span>
-                  ) : null}
-                  {session?.preempted ? (
-                    <span
-                      className="comp-live-status-pill is-preempted"
-                      data-testid="computer-live-preempted"
-                      title={session.preemptReason ?? undefined}
+                  {resumeControl ? (
+                    <button
+                      type="button"
+                      className="comp-live-status-button is-resume"
+                      data-testid={session?.preempted ? "computer-live-preempted" : "computer-live-release"}
+                      disabled={busyControl || !!(session?.preempted && !computer.resumeSession)}
+                      onClick={() => void (session?.preempted ? handleResumeSession() : handleObserve())}
+                      title={t("computer.liveBar.resumeControl")}
                     >
-                      <Icon name="hand" cls="xs" />
-                      <span>{t("computer.liveBar.preempted")}</span>
+                      {busyControl ? <span className="spin" /> : <Icon name="play" cls="xs" />}
+                      <span className="ell">{t("computer.liveBar.resumeControl")}</span>
+                    </button>
+                  ) : (
+                    <span
+                      className="comp-live-status"
+                      data-testid="computer-live-engine-status"
+                      title={sharedInput ? t("computer.liveBar.sharedHint") : undefined}
+                      aria-description={t(
+                        liveEngineTier === "realtime"
+                          ? "computer.liveBar.tierRealtime"
+                          : "computer.liveBar.tierStandard",
+                      )}
+                      data-tier={liveEngineTier}
+                      data-runner-state={liveRunnerState}
+                    >
+                      <span
+                        className={`comp-status-dot is-${
+                          recovering || liveRunnerState === "error"
+                            ? "err"
+                            : liveRunnerState === "paused"
+                              ? "att"
+                              : liveLoop?.running
+                                ? "run"
+                                : "muted"
+                        }`}
+                        aria-hidden="true"
+                      />
+                      <span className="comp-live-engine-state" aria-live="polite">
+                        {viewerStatus}
+                      </span>
                     </span>
-                  ) : null}
+                  )}
                   {showBargeInBadge && voice.phase !== "listening" ? (
                     <span className="comp-live-status-pill is-barge" data-testid="computer-live-barge-in">
                       <Icon name="mic" cls="xs" />
@@ -3984,13 +4376,31 @@ export function ComputerStageView({
                     </span>
                   ) : null}
                 </div>
-                {liveVoiceStatus ? (
+                {taskPanel}
+                {micError && !liveWarning ? (
+                  <div className="comp-live-voice-readout is-error">
+                    <Icon name="info" cls="sm" />
+                    <span role="alert">{micError}</span>
+                    <button
+                      type="button"
+                      className="comp-live-icon-btn"
+                      aria-label={t("common.close")}
+                      onClick={realtimeAudio ? audio.dismissError : localVoice.dismissError}
+                    >
+                      <Icon name="x" cls="sm" />
+                    </button>
+                  </div>
+                ) : micOpen && !realtimeAudio && localVoice.silenceWarning && !liveSpeech ? (
+                  <span className="comp-live-voice-readout" role="status" data-testid="computer-live-voice-readout">
+                    <Icon name="info" cls="sm" />
+                    {t("chat.dictateSilenceHint")}
+                  </span>
+                ) : micOpen && task.standard && !task.hasDraft && !liveLoop?.instructionsSent && !liveSpeech ? (
                   <span className="comp-live-voice-readout" data-testid="computer-live-voice-readout">
-                    <span className="comp-live-voice-dot" aria-hidden="true" />
-                    <span className="ell">{voice.interimText || liveVoiceStatus}</span>
+                    <Icon name="lock" cls="sm" />
+                    {task.sharingNotice}
                   </span>
                 ) : null}
-                <span className="comp-live-sep" aria-hidden="true" />
                 <div className="comp-live-control-group comp-live-tools-group">
                   <button
                     type="button"
@@ -4016,18 +4426,32 @@ export function ComputerStageView({
                     data-tip={t("computer.hud.moreControls")}
                     aria-expanded={toolsOpen}
                     onClick={() => {
+                      if (toolsOpen) setDiagHudOpen(false);
                       if (!toolsOpen && hudCollapsed) setHudCollapsed(false);
                       setToolsOpen((value) => !value);
                     }}
                   >
                     <Icon name="more" cls="sm" />
                   </button>
+                  {canControl && !showTools ? (
+                    <button
+                      type="button"
+                      className="comp-live-icon-btn comp-viewer-stop"
+                      aria-label={t("computer.mode.emergencyStop")}
+                      data-tip={t("computer.mode.emergencyStop")}
+                      onClick={() => void handleEmergencyStop()}
+                    >
+                      <Icon name="shield" cls="sm" />
+                    </button>
+                  ) : null}
                   {typeof liveClient.stopLiveLoop === "function" ? (
                     <button
                       type="button"
                       className="comp-live-action-btn is-loop-stop"
                       data-testid="computer-live-loop-toggle"
                       data-running="true"
+                      aria-label={t("computer.liveBar.stopLive")}
+                      data-tip={t("computer.liveBar.stopLive")}
                       disabled={busyLiveLoop || !canControl || stopped}
                       aria-busy={busyLiveLoop || undefined}
                       onClick={() => void handleToggleLiveLoop()}
@@ -4062,6 +4486,40 @@ export function ComputerStageView({
           onClose={() => setCoPilotOpen(false)}
         />
       </div>
+    </div>
+  );
+}
+
+function LiveTaskMetrics({ loop }: { loop: ComputerLiveRunnerStatus }) {
+  const t = useT();
+  return (
+    <div className="comp-live-metrics">
+      <div>{t("computer.liveTask.counts", { sent: loop.framesSent, captured: loop.framesCaptured ?? 0 })}</div>
+      <div>
+        {t("computer.liveStats.deliveries", {
+          responses: loop.responsesReceived ?? 0,
+          failures: (loop.captureFailures ?? 0) + (loop.sendFailures ?? 0) + (loop.toolFailures ?? 0),
+          dropped: loop.framesDropped ?? 0,
+        })}
+      </div>
+      {loop.effectiveProvider !== "standard_agent" ? (
+        <div>
+          {t("computer.liveStats.audio", { sent: loop.audioChunksSent, received: loop.audioChunksReturned ?? 0 })}
+        </div>
+      ) : null}
+      <dl className="comp-live-timing-list">
+        {(["capture", "feedback", "tool", "changedFrame", "interrupt"] as const).map((stage) => {
+          const timing = loop.timings?.[stage];
+          return timing ? (
+            <div key={stage}>
+              <dt>{t(`computer.liveStats.${stage}`)}</dt>
+              <dd className="num">
+                P50 {timing.p50Ms} · P95 {timing.p95Ms} ms (n={timing.samples})
+              </dd>
+            </div>
+          ) : null;
+        })}
+      </dl>
     </div>
   );
 }

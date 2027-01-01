@@ -1,6 +1,12 @@
 // Shared multi-Host resolution and capability checks
 // for both the dedicated Computer destination and Workbench split-pane Computer tabs.
-import { type ComputerClient, HostRequestError, type HostSourceSummary, type HostStore } from "@ramulus/client";
+import {
+  type ComputerClient,
+  type ComputerStatus,
+  HostRequestError,
+  type HostSourceSummary,
+  type HostStore,
+} from "@ramulus/client";
 import { type ComputerSession, splitHostScope } from "@ramulus/core";
 import { formatUserError } from "../errors.ts";
 import type { T } from "../i18n.tsx";
@@ -9,6 +15,15 @@ import type { T } from "../i18n.tsx";
 export function computerReadError(err: unknown, t: T) {
   if (err instanceof HostRequestError && [502, 503, 504].includes(err.status)) return t("err.serviceUnavailable");
   return formatUserError(err, t);
+}
+
+/** Recheck these states without trying to start another driver. */
+export function computerStartupHint(status: ComputerStatus | null | undefined) {
+  if (status?.status !== "unavailable") return null;
+  if (status.startupBlocker === "no-display") return "computer.dest.noDisplay";
+  if (status.startupBlocker === "disabled") return "computer.dest.autostartDisabled";
+  if (status.starting) return "computer.dest.serviceStartingBody";
+  return null;
 }
 
 /** Returns a Host-scoped ComputerClient (preserving scoped session IDs in multi-Host directories). */
@@ -44,6 +59,17 @@ export function computerSessionOwnerKey(host: HostStore, session: ComputerSessio
   const { sourceKey } = splitHostScope(session.id);
   if (sourceKey) return host.getState().hostSources?.find((s) => s.reference === sourceKey)?.key ?? null;
   return getHostSourceForSession(host, session)?.key ?? (host.directory ? null : "local");
+}
+
+/** Only the live, authorized owner may service commands for this session. */
+export function computerControlOwnerKey(host: HostStore, session: ComputerSession) {
+  if (session.state === "closed") return null;
+  const key = computerSessionOwnerKey(host, session);
+  if (!key) return null;
+  const state = host.getState();
+  const owner = state.hostSources?.find((source) => source.key === key);
+  if (!owner) return key === "local" && !host.directory && state.connection === "live" ? key : null;
+  return owner.enabled && owner.connection === "live" && hostCanControlComputer(owner) ? key : null;
 }
 
 /** Whether the paired DeviceGrant (or local operator) allows viewing active Computer streams on this Host. */

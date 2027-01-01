@@ -117,10 +117,19 @@ let copilotAllowAll = "off";
 let clineAutoApprove = false;
 let miniMaxPermission = "auto";
 let miniMaxGoal = null;
-let model = process.env.FAKE_ACP_AGY_STYLE ? "gemini-4-neon" : "m1";
-const defaultEffort = process.env.FAKE_ACP_AGY_STYLE ? "high" : process.env.FAKE_ACP_EMPTY_EFFORT ? "" : "low";
+const gatewayModel = process.env.FAKE_ACP_GATEWAY_MODEL;
+let model = gatewayModel ?? (process.env.FAKE_ACP_AGY_STYLE ? "gemini-4-neon" : "m1");
+const defaultEffort = gatewayModel
+  ? "default"
+  : process.env.FAKE_ACP_AGY_STYLE
+    ? "high"
+    : process.env.FAKE_ACP_EMPTY_EFFORT
+      ? ""
+      : "low";
 let effort = defaultEffort;
-const effortId = () => (process.env.FAKE_ACP_AGY_STYLE ? "thought_level" : model === "m1" ? "m1-effort" : "m2-effort");
+const effortId = () =>
+  process.env.FAKE_ACP_EFFORT_ID ??
+  (process.env.FAKE_ACP_AGY_STYLE ? "thought_level" : model === "m1" ? "m1-effort" : "m2-effort");
 const agyAvailableModels = [
   { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
   { modelId: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)" },
@@ -131,7 +140,7 @@ const agyAvailableModels = [
   { modelId: "gemini-4-carbon-medium", name: "Gemini 4 Carbon (Medium)" },
   { modelId: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)" },
 ];
-const configOptions = () =>
+const modelOptions = () =>
   process.env.FAKE_ACP_AGY_STYLE
     ? [
         {
@@ -175,6 +184,7 @@ const configOptions = () =>
           type: "select",
           currentValue: model,
           options: [
+            ...(gatewayModel ? [{ value: gatewayModel, name: "Gateway" }] : []),
             { value: "m1", name: "M1" },
             { value: "m2", name: "M2" },
           ],
@@ -186,18 +196,21 @@ const configOptions = () =>
           type: "select",
           currentValue: effort,
           options:
-            model === "m1"
-              ? [...(defaultEffort === "" ? [{ value: "", name: "Default" }] : []), { value: "low", name: "Low" }]
-              : [
-                  {
-                    group: "m2",
-                    name: "M2",
-                    options: [
-                      { value: "medium", name: "Medium" },
-                      { value: "high", name: "High" },
-                    ],
-                  },
-                ],
+            gatewayModel && model === gatewayModel
+              ? ["default", "high", "xhigh"].map((value) => ({ value, name: value }))
+              : model === "m1"
+                ? [...(defaultEffort === "" ? [{ value: "", name: "Default" }] : []), { value: "low", name: "Low" }]
+                : [
+                    {
+                      group: "m2",
+                      name: "M2",
+                      options: [
+                        ...(process.env.FAKE_ACP_EFFORT_ID ? [{ value: "low", name: "Low" }] : []),
+                        { value: "medium", name: "Medium" },
+                        { value: "high", name: "High" },
+                      ],
+                    },
+                  ],
         },
         ...(process.env.FAKE_MINIMAX
           ? [
@@ -238,6 +251,14 @@ const configOptions = () =>
             ]
           : []),
       ];
+
+const configOptions = () => {
+  if (process.env.FAKE_ACP_FAMILY_ONLY) return modelOptions().filter((entry) => entry.id === "model");
+  if (process.env.FAKE_ACP_EFFORT_ONLY) {
+    return [{ id: effortId(), name: "Thinking", type: "boolean", currentValue: effort === "on" }];
+  }
+  return modelOptions();
+};
 
 if (process.env.DSH_PERMISSION_MODE !== undefined || process.env.OPENCODE_CONFIG_CONTENT !== undefined) {
   log({
@@ -968,6 +989,70 @@ function scenario(text, promptId) {
         }),
       300,
     );
+  } else if (text.startsWith("child-order-")) {
+    const toolCallId = "spawn-1";
+    const subagentSessionId = "native-1";
+    const spawn = () =>
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        title: "Task",
+        kind: "other",
+        status: "in_progress",
+        rawInput: { subagent_type: "review", prompt: "Review A" },
+      });
+    const announce = () =>
+      update({
+        sessionUpdate: "subagent_spawned",
+        subagentSessionId,
+        name: "Reviewer",
+        task: "Review A",
+        _meta: { cursor: { toolCallId } },
+      });
+    const chunk = () =>
+      update({
+        sessionUpdate: "agent_message_chunk",
+        content: { type: "text", text: "Child result" },
+        _meta: { parentToolCallId: toolCallId },
+      });
+    if (text === "child-order-wait") {
+      update({
+        sessionUpdate: "tool_call",
+        toolCallId,
+        title: process.env.FAKE_WAIT_TITLE || "wait",
+        kind: "other",
+        status: "in_progress",
+      });
+      chunk();
+    } else {
+      if (text === "child-order-native") announce();
+      spawn();
+      if (text === "child-order-early-stream") chunk();
+      if (text === "child-order-result") update({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+      if (text !== "child-order-native") announce();
+      if (text !== "child-order-early-stream") chunk();
+      const finish = {
+        sessionUpdate: "subagent_state_update",
+        subagentSessionId,
+        state: "completed",
+        summary: "Child result",
+      };
+      update(finish);
+      update(finish);
+      update({ sessionUpdate: "subagent_update", sessionId: subagentSessionId, description: "A description" });
+      update({ sessionUpdate: "subagent_update", sessionId: subagentSessionId, title: "Final review" });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: subagentSessionId,
+          update: { sessionUpdate: "session_info_update", title: "Title after completion" },
+        },
+      });
+    }
+    if (text !== "child-order-result") update({ sessionUpdate: "tool_call_update", toolCallId, status: "completed" });
+    update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "All done" } });
+    end("end_turn");
   } else if (text === "subagent-acp-all") {
     // 1. Standard ACP subagent_update + child sessionId stream (Devin / ACP v2)
     update({
@@ -1238,6 +1323,10 @@ onFrames((frame) => {
   const { id, method, params } = frame;
   switch (method) {
     case "initialize":
+      if (process.env.FAKE_ACP_CATALOG_DB && process.env.OPENCODE_DB) {
+        writeFileSync(process.env.OPENCODE_DB, "isolated", { flag: "wx" });
+        log({ catalogDb: process.env.OPENCODE_DB });
+      }
       if (process.env.FAKE_ACP_LOG_ENV) {
         log({
           launchEnv: {
@@ -1276,7 +1365,12 @@ onFrames((frame) => {
               }
             : {}),
         },
-        authMethods: [{ id: "login", name: "Login" }],
+        authMethods: process.env.FAKE_ACP_AGY_AUTH
+          ? [
+              { id: "oauth-personal", name: "Continue with Google" },
+              { id: "terminal-login", name: "Log in from the terminal", type: "terminal", args: ["--login"] },
+            ]
+          : [{ id: "login", name: "Login" }],
         agentInfo: {
           name: process.env.FAKE_ACP_NAME ?? (process.env.FAKE_ACP_AGY_STYLE ? "Antigravity ACP Server" : "fake-acp"),
           version: process.env.FAKE_VERSION ?? "1.5.22",
@@ -1509,6 +1603,10 @@ onFrames((frame) => {
     case "session/close":
       if (process.env.FAKE_ACP_CLOSE_ERROR) return error(id, -32603, "Close failed");
       return result(id, {});
+    case "session/set_model":
+      if (!process.env.FAKE_ACP_FAMILY_ONLY || !agyAvailableModels.some((m) => m.modelId === params.modelId))
+        return error(id, -32602, "Unknown variant");
+      return result(id, {});
     case "session/set_mode":
       if (process.env.FAKE_ACP_MODE_ECHO) {
         update({
@@ -1523,7 +1621,13 @@ onFrames((frame) => {
           model = params.value;
           effort = model === "m1" ? defaultEffort : "medium";
         } else if (params.configId === effortId()) {
-          effort = params.value;
+          if (process.env.FAKE_ACP_EFFORT_ONLY) {
+            if (params.type !== "boolean" || typeof params.value !== "boolean")
+              return error(id, -32602, "Expected boolean");
+            effort = params.value ? "on" : "off";
+          } else {
+            effort = params.value;
+          }
         } else if (process.env.FAKE_MINIMAX && params.configId === "permissionMode") {
           miniMaxPermission = params.value;
         } else if (process.env.FAKE_ACP_COPILOT_PERMS && params.configId === "allow_all") {

@@ -2,6 +2,7 @@
 import { networkInterfaces } from "node:os";
 import { encodeHostInvitation, encodeHostInvitationWebLink } from "@ramulus/client/remote-host";
 import {
+  configuredTailscaleOrigin,
   formatHostPublicKeyFingerprint,
   InviteRequest,
   type RemoteAccessStatus,
@@ -15,6 +16,7 @@ import { runHostAccessCommand } from "../host-access.ts";
 import { createHostBindings } from "../host-bindings.ts";
 import { runLocalHostCommand } from "../host-service.ts";
 import { cliText } from "../i18n.ts";
+import { registerTeamCommands } from "./teams.ts";
 
 function lanAddresses(port: string): string[] {
   return Object.values(networkInterfaces())
@@ -24,6 +26,7 @@ function lanAddresses(port: string): string[] {
 }
 
 export function registerHostCommands(registry: CommandRegistry): void {
+  registerTeamCommands(registry);
   // ── host (+ capacity, recommend, peer *, plus existing host-access & host-service) ──
   registry.register({
     family: "host",
@@ -294,10 +297,8 @@ export function registerHostCommands(registry: CommandRegistry): void {
         const remote = await conn.client.getRemoteAccess?.().catch(() => null);
         const origin = localBaseUrl(env);
         const port = new URL(origin).port || "4317";
-        const extraOrigins: string[] = [];
-        if (remote?.config.tailscaleOrigin) {
-          extraOrigins.push(remote.config.tailscaleOrigin);
-        }
+        const tailscale = remote && configuredTailscaleOrigin(remote);
+        const extraOrigins = tailscale ? [tailscale] : [];
         const uniqueOrigins = [...new Set([...extraOrigins, origin, ...lanAddresses(port)])];
         const urls = uniqueOrigins.map((u) => `${u.replace(/\/+$/, "")}/pair#${pair.code}`);
         return { data: { ...pair, urls }, renderText: () => urls.join("\n") };

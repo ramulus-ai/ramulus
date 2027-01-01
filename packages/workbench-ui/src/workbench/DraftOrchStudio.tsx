@@ -2,6 +2,7 @@
 // Sleek Tier-4 frosted-glass panel (auto-upgraded to BottomSheet on mobile) with calibrated
 // micro-proportions, gliding segmented controls, smooth CSS-grid inline preview drawers,
 // directional pane transitions, interruptible height morphing, and full keyboard navigation.
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import "./new-agent-orchestration.css";
 import type {
   ExecutorId,
@@ -28,6 +29,7 @@ import { ExecLogo, Icon } from "../icons.tsx";
 import { ShellContext } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { Collapsible } from "../ui/Collapsible.tsx";
+import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import {
   archetypeIcon,
   type DraftOrchSelection,
@@ -47,6 +49,7 @@ import {
   suiteShortTitle,
 } from "./DraftOrchPickers.tsx";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
+import { usePickerSearch } from "./use-picker-search.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
 
 export type OrchStudioTab = "suite" | "profile";
@@ -275,7 +278,9 @@ function SuiteInlineDrawer({
       </div>
 
       {previewLoading && !preview ? (
-        <div className="suite-pv-loading">{t("draft.orch.suite.previewLoading")}</div>
+        <div className="suite-pv-loading">
+          <SurfacePending variant="lines" labelKey="draft.orch.suite.previewLoading" />
+        </div>
       ) : (
         <div className="suite-inline-roster" data-live={preview ? "true" : "false"}>
           {rosterRows.map((row, index) => {
@@ -390,7 +395,6 @@ function SuiteTabPane({
   const env = useDeviceEnvironment();
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const librarySettings = useOptionalHostTree((s) => s.librarySettings, undefined);
-  const [q, setQ] = useState("");
   const [catFilter, setCatFilter] = useState<SuiteCategory | "all">("all");
   const [filterSeq, setFilterSeq] = useState(0);
   const [expandedSuite, setExpandedSuite] = useState<string | null>(selected);
@@ -399,7 +403,8 @@ function SuiteTabPane({
   const paneRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
-  const rowWrapRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const { query: q, changeQuery: setQ, clearSearch, listHeight } = usePickerSearch(listRef, searchRef);
+  const pendingReveal = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     setExpandedSuite(selected);
@@ -463,8 +468,7 @@ function SuiteTabPane({
     return idx >= 0 ? idx : flatIds.length > 0 ? 0 : -1;
   }, [flatIds, selected]);
 
-  const [focusIdx, setFocusIdx] = useState(selectedIdx);
-  useEffect(() => setFocusIdx(selectedIdx), [selectedIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(selectedIdx, -1);
 
   const hostClient = api?.host?.client;
   const routingKey = JSON.stringify(librarySettings?.capabilityRouting ?? null);
@@ -522,35 +526,20 @@ function SuiteTabPane({
     return () => controller.abort();
   }, [expandedSuite, hostClient, workspaceId, parentExecutor, routingKey]);
 
-  const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const scrollExpandedIntoView = useCallback((suiteName: string | null) => {
-    if (scrollTimerRef.current !== null) {
-      clearTimeout(scrollTimerRef.current);
-      scrollTimerRef.current = null;
-    }
-    if (!suiteName) return;
-    const scrollNow = () => {
-      const wrap = rowWrapRefs.current[suiteName];
-      if (wrap && typeof wrap.scrollIntoView === "function") {
-        wrap.scrollIntoView({ block: "nearest", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-      }
-    };
-    requestAnimationFrame(scrollNow);
-    if (!prefersReducedMotion()) {
-      // Re-align once the 230ms CSS-grid drawer finishes unfolding so bottom links stay fully visible.
-      scrollTimerRef.current = setTimeout(() => {
-        scrollTimerRef.current = null;
-        scrollNow();
-      }, 240);
-    }
-  }, []);
-
-  useEffect(
-    () => () => {
-      if (scrollTimerRef.current !== null) clearTimeout(scrollTimerRef.current);
-    },
-    [],
-  );
+  const cancelReveal = () => {
+    pendingReveal.current = null;
+  };
+  // Only a user-opened drawer gets one reveal. Never move an enclosing sheet or override a newer scroll.
+  const revealDrawer = () => {
+    const row = pendingReveal.current;
+    pendingReveal.current = null;
+    const list = listRef.current;
+    if (!row || !list?.contains(row)) return;
+    const bounds = list.getBoundingClientRect();
+    const { top, bottom } = row.getBoundingClientRect();
+    const delta = Math.min(top - bounds.top, Math.max(0, bottom - bounds.bottom));
+    if (delta) list.scrollBy({ top: delta, behavior: prefersReducedMotion() ? "instant" : "smooth" });
+  };
 
   const { fade, onScroll } = useListScrollFade(
     listRef,
@@ -588,7 +577,7 @@ function SuiteTabPane({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [flatIds, focusIdx, q]);
+  }, [flatIds, focusIdx, setFocusIdx, q, setQ]);
 
   const handleCategoryChange = (next: SuiteCategory | "all") => {
     if (next === catFilter) return;
@@ -612,9 +601,6 @@ function SuiteTabPane({
     return (
       <div
         key={s.name}
-        ref={(node) => {
-          rowWrapRefs.current[s.name] = node;
-        }}
         className={`suite-row-wrap${isExpanded ? " is-expanded" : ""}${checked ? " is-selected" : ""}`}
         data-suite={s.name}
       >
@@ -632,12 +618,10 @@ function SuiteTabPane({
             data-suite={s.name}
             data-active={highlighted ? "true" : undefined}
             data-category={s.category}
-            onMouseEnter={() => setFocusIdx(idx)}
-            onClick={() => {
-              onSelect(s.name);
-              setExpandedSuite(s.name);
-              scrollExpandedIntoView(s.name);
+            onPointerMove={(e) => {
+              if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
             }}
+            onClick={() => onSelect(s.name)}
           >
             <span className={`op-tile${checked ? " is-checked" : ""}`} data-tone="accent">
               <Icon name={suiteEmblemIcon(s)} cls="sm" />
@@ -665,14 +649,14 @@ function SuiteTabPane({
             onClick={(e) => {
               e.stopPropagation();
               const next = expandedSuite === s.name ? null : s.name;
+              pendingReveal.current = next ? e.currentTarget.closest<HTMLElement>(".suite-row-wrap") : null;
               setExpandedSuite(next);
-              if (next) scrollExpandedIntoView(next);
             }}
           >
             <Icon name="chev" cls={`chv xs${isExpanded ? " open" : ""}`} />
           </button>
         </div>
-        <Collapsible open={isExpanded} className="suite-drawer-collapse">
+        <Collapsible open={isExpanded} className="suite-drawer-collapse" onOpened={revealDrawer}>
           <SuiteInlineDrawer
             suite={s}
             preview={cachedPreview}
@@ -704,10 +688,7 @@ function SuiteTabPane({
               type="button"
               className="op-clear"
               aria-label={t("model.clearSearch")}
-              onClick={() => {
-                setQ("");
-                if (!isVirtualKb) searchRef.current?.focus();
-              }}
+              onClick={isVirtualKb ? () => setQ("") : clearSearch}
             >
               <Icon name="x" cls="xs" />
             </button>
@@ -722,9 +703,15 @@ function SuiteTabPane({
       <div
         ref={listRef}
         className="op-list"
+        style={{ height: listHeight }}
         data-fade-top={fade.top ? "true" : "false"}
         data-fade-bottom={fade.bottom ? "true" : "false"}
-        onScroll={onScroll}
+        onWheel={cancelReveal}
+        onTouchMove={cancelReveal}
+        onScroll={() => {
+          cancelReveal();
+          onScroll();
+        }}
       >
         <div key={filterSeq} className={`op-list-flow${filterSeq > 0 ? " is-swapping" : ""}`}>
           {showVanilla
@@ -741,7 +728,9 @@ function SuiteTabPane({
                       aria-checked={checked}
                       title={t("draft.orch.suite.vanillaDesc")}
                       data-active={highlighted ? "true" : undefined}
-                      onMouseEnter={() => setFocusIdx(idx)}
+                      onPointerMove={(e) => {
+                        if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
+                      }}
                       onClick={() => {
                         onSelect(null);
                         setExpandedSuite(null);
@@ -831,10 +820,10 @@ function ProfileTabPane({
   const t = useT();
   const env = useDeviceEnvironment();
   const isVirtualKb = env.input.keyboardMode === "virtual";
-  const [q, setQ] = useState("");
   const paneRef = useRef<HTMLDivElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const { query: q, changeQuery: setQ, clearSearch, listHeight } = usePickerSearch(listRef, searchRef);
 
   const totalCount = profiles.suiteRoles.length + profiles.customProfiles.length + profiles.builtinProfiles.length;
   const showSearch = totalCount >= PROFILE_SEARCH_THRESHOLD;
@@ -883,8 +872,7 @@ function ProfileTabPane({
     return idx >= 0 ? idx : flatItems.length > 0 ? 0 : -1;
   }, [flatItems]);
 
-  const [focusIdx, setFocusIdx] = useState(selectedIdx);
-  useEffect(() => setFocusIdx(selectedIdx), [selectedIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(selectedIdx, -1);
 
   const { fade, onScroll } = useListScrollFade(listRef, `${flatItems.length}:${q}:${loading}`);
 
@@ -920,7 +908,7 @@ function ProfileTabPane({
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [flatItems, focusIdx, q]);
+  }, [flatItems, focusIdx, setFocusIdx, q, setQ]);
 
   let cursor = 0;
 
@@ -940,7 +928,9 @@ function ProfileTabPane({
         role="menuitemradio"
         aria-checked={checked}
         data-active={highlighted ? "true" : undefined}
-        onMouseEnter={() => setFocusIdx(idx)}
+        onPointerMove={(e) => {
+          if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
+        }}
         onClick={() => onSelect(isEntry ? null : p.name)}
       >
         <span className={`op-tile${checked ? " is-checked" : ""}`} data-tone={tone}>
@@ -989,10 +979,7 @@ function ProfileTabPane({
               type="button"
               className="op-clear"
               aria-label={t("model.clearSearch")}
-              onClick={() => {
-                setQ("");
-                if (!isVirtualKb) searchRef.current?.focus();
-              }}
+              onClick={isVirtualKb ? () => setQ("") : clearSearch}
             >
               <Icon name="x" cls="xs" />
             </button>
@@ -1003,6 +990,7 @@ function ProfileTabPane({
       <div
         ref={listRef}
         className="op-list"
+        style={{ height: listHeight }}
         data-fade-top={fade.top ? "true" : "false"}
         data-fade-bottom={fade.bottom ? "true" : "false"}
         onScroll={onScroll}
@@ -1022,7 +1010,9 @@ function ProfileTabPane({
                       aria-checked={checked}
                       title={t("draft.orch.profile.vanillaDesc")}
                       data-active={highlighted ? "true" : undefined}
-                      onMouseEnter={() => setFocusIdx(idx)}
+                      onPointerMove={(e) => {
+                        if (e.pointerType === "mouse" && idx !== focusIdx) setFocusIdx(idx);
+                      }}
                       onClick={() => onSelect(null)}
                     >
                       <span className={`op-tile${checked ? " is-checked" : ""}`} data-tone="default">

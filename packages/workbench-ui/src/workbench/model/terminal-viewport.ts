@@ -28,7 +28,10 @@ function wrappedWidth(buffer: IBuffer, row: number, cols: number) {
 
 // When xterm 6 trims older rows during reflow, even surviving markers can move
 // by the wrong amount. Hard line breaks back from the cursor remain stable.
-function historyAnchor(buffer: IBuffer, cols: number, y: number, x = 0) {
+function historyAnchor(buffer: IBuffer, cols: number, reflow: boolean, y: number, x = 0) {
+  // A height-only fit never rewraps lines. Shrinking a full scrollback
+  // can still trim the front, shifting the cursor and surviving rows alike.
+  if (!reflow) return { distance: buffer.baseY + buffer.cursorY - y, offset: x };
   let breaks = 0;
   for (let row = buffer.baseY + buffer.cursorY; row > y; row--) {
     if (!buffer.getLine(row)?.isWrapped) breaks++;
@@ -40,8 +43,13 @@ function historyAnchor(buffer: IBuffer, cols: number, y: number, x = 0) {
   return { breaks, offset };
 }
 
-function resolveAnchor(buffer: IBuffer, cols: number, { breaks, offset }: ReturnType<typeof historyAnchor>) {
+function resolveAnchor(buffer: IBuffer, cols: number, anchor: ReturnType<typeof historyAnchor>) {
   let row = buffer.baseY + buffer.cursorY;
+  if (anchor.distance !== undefined) {
+    row -= anchor.distance;
+    return row < 0 ? null : { row, col: anchor.offset };
+  }
+  let { breaks, offset } = anchor;
   while (row > 0 && breaks > 0) {
     if (!buffer.getLine(row)?.isWrapped) breaks--;
     row--;
@@ -63,11 +71,12 @@ export function fitTerminalViewport(term: Terminal, size: ITerminalDimensions | 
 
   const buffer = term.buffer.active;
   const previousTop = buffer.viewportY;
-  const anchor = previousTop < buffer.baseY ? historyAnchor(buffer, term.cols, previousTop) : null;
+  const reflow = term.cols !== size.cols;
+  const anchor = previousTop < buffer.baseY ? historyAnchor(buffer, term.cols, reflow, previousTop) : null;
   const selection = keepMatch && buffer.type === "normal" ? term.getSelectionPosition() : undefined;
   const match =
     selection && selection.start.y <= buffer.baseY + buffer.cursorY
-      ? historyAnchor(buffer, term.cols, selection.start.y, selection.start.x)
+      ? historyAnchor(buffer, term.cols, reflow, selection.start.y, selection.start.x)
       : null;
   const previousCols = term.cols;
   term.resize(size.cols, size.rows);

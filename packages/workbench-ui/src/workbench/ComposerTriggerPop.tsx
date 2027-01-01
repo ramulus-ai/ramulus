@@ -1,10 +1,12 @@
 // Unified Tier-4 frosted glass trigger popover for `@` (files / agents / worktrees),
 // `/` (Host actions / linked UI controls / native Agent commands / skills),
 // and `#` (staged / unstaged Git diffs). Shared by Composer and DesignChatPane.
+
 import type { ExecutorInfo } from "@ramulus/core";
 import type { RefObject } from "react";
 import { useT } from "../i18n.tsx";
 import { AgentMark, ExecMark, FileIcon, Icon } from "../icons.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import type { ComposerTrigger, TriggerKind } from "./ComposerEditor.tsx";
 import { InlineTokenIcon } from "./inline-token-icons.tsx";
 import { attentionKey, stateKey } from "./labels.ts";
@@ -34,9 +36,9 @@ export interface ComposerTriggerPopProps {
   onSelect: (cand: TriggerCandidate) => void;
   onHoverIndex: (index: number) => void;
   onSwitchTrigger: (kind: TriggerKind) => void;
-  onInteractStart: () => void;
-  onInteractEnd: () => void;
-  onScrollKeepFocus: () => void;
+  onInteractStart?: () => void;
+  onInteractEnd?: () => void;
+  onScrollKeepFocus?: () => void;
 }
 
 function HighlightText({ text, query }: { text: string; query: string }) {
@@ -116,9 +118,9 @@ export function ComposerTriggerPop({
       data-trigger-kind={trigger.kind}
       role="listbox"
       aria-label={heading}
-      onPointerDown={() => onInteractStart()}
-      onPointerUp={() => onInteractEnd()}
-      onPointerCancel={() => onInteractEnd()}
+      onPointerDown={() => onInteractStart?.()}
+      onPointerUp={() => onInteractEnd?.()}
+      onPointerCancel={() => onInteractEnd?.()}
     >
       {/* Unified header with clickable @ / # switcher and live executor/branch context */}
       <div className="tp-head">
@@ -136,7 +138,7 @@ export function ComposerTriggerPop({
                   if (e.pointerType === "mouse") e.preventDefault();
                 }}
                 onClick={() => {
-                  onInteractEnd();
+                  onInteractEnd?.();
                   if (!active) onSwitchTrigger(k);
                 }}
               >
@@ -169,7 +171,7 @@ export function ComposerTriggerPop({
                     if (e.pointerType === "mouse") e.preventDefault();
                   }}
                   onClick={() => {
-                    onInteractEnd();
+                    onInteractEnd?.();
                     onRefreshSlash();
                   }}
                 >
@@ -193,7 +195,7 @@ export function ComposerTriggerPop({
       </div>
 
       {/* Scrollable candidate list */}
-      <div className="tp-body" onScroll={() => onScrollKeepFocus()}>
+      <div className="tp-body" onScroll={() => onScrollKeepFocus?.()}>
         {showFileStatus ? (
           <div className="mention-group tp-section">
             <div className="mgroup tp-group">{t("composer.trigger.files")}</div>
@@ -206,7 +208,7 @@ export function ComposerTriggerPop({
                     className="link-btn"
                     disabled={!fileSearchLive}
                     onClick={() => {
-                      onInteractEnd();
+                      onInteractEnd?.();
                       onRetryFiles();
                     }}
                   >
@@ -215,7 +217,13 @@ export function ComposerTriggerPop({
                 ) : null}
               </div>
             ) : (
-              <div className="empty-note">{t(fileSearchLive ? "palette.loadingFiles" : "conn.reconnecting")}</div>
+              <div className="empty-note">
+                {fileSearchLive ? (
+                  <SurfacePending variant="inline" labelKey="palette.loadingFiles" />
+                ) : (
+                  t("conn.reconnecting")
+                )}
+              </div>
             )}
           </div>
         ) : null}
@@ -237,7 +245,7 @@ export function ComposerTriggerPop({
                   if (e.pointerType === "mouse") e.preventDefault();
                 }}
                 onClick={() => {
-                  onInteractEnd();
+                  onInteractEnd?.();
                   onOpenLibrary();
                 }}
               >
@@ -272,7 +280,7 @@ export function ComposerTriggerPop({
                     if (i !== safeSel) onHoverIndex(i);
                   }}
                   onClick={() => {
-                    onInteractEnd();
+                    onInteractEnd?.();
                     onSelect(cand);
                   }}
                 >

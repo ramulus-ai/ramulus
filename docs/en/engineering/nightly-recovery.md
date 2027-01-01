@@ -12,15 +12,27 @@ Nightly keeps three evidence stages separate:
 
 ## Scheduled checks
 
-`Nightly` starts at 03:23, 11:23 and 19:23 Singapore time. It runs the full matrix when `main` advances or when build history confirms a missing packaging trigger. Otherwise unchanged source needs only dependency audits. The audit-only marker makes that intentional scope visible to qualification and alerts. A missing marker, unexpected job, absent shard or unknown result is incomplete evidence and raises an alert.
+Eight-hour `Nightly` windows open at 03:23, 11:23 and 19:23 Singapore time. GitHub has three scheduled opportunities per window. The first run created in the window on `main` owns it, with the lower run ID breaking ties. The planner checks the complete window including queued, cancelled and failed runs. Missing or inconsistent history stops selection. Manual runs remain independent.
 
-`Nightly CI Alert` listens for completed Nightly and Nightly Build runs. It also has an independent 08:00, 16:00 and 00:00 SGT schedule. The watchdog checks the corresponding slot (the previous evening at midnight) and opens or updates **Nightly deadline missed** if no known result was recorded by that time. It closes that issue only after a later deadline check finds a clear result. Status API errors and unknown evidence fail the watchdog job.
+Later triggers record `Record duplicate Nightly trigger` in the gate. They skip audits, builds, distribution and retention, and cannot close alerts or replace the first result in the report. To recover a failed run, inspect the original attempt. All three triggers still depend on GitHub scheduling.
+
+The first run selects the full matrix when `main` advances or when build history confirms a missing packaging trigger. Otherwise unchanged source needs only dependency audits. The audit-only marker makes that intentional scope visible to qualification and alerts. A missing marker, unexpected job, absent shard or unknown result is incomplete evidence and raises an alert.
+
+`Nightly CI Alert` handles completed Nightly and Nightly Build runs immediately. When an automatic build skips all jobs, it checks the exact upstream attempt. A manual regression or a failed scheduled regression does not request automatic packaging. Unexpected skips still need investigation.
+
+The watchdog checks the latest elapsed eight-hour slot after another 90 minutes for late starts to finish. Checks are scheduled for 12:53, 20:53 and 04:53 the following day in Singapore. The report assigns each scheduled run to the slot containing its creation time and keeps the original 08:00, 16:00 and midnight punctuality targets. A late result counts as a result even when it failed. The watchdog opens **Nightly deadline missed** for absent runs, missing packaging triggers or unfinished work. It closes that issue when a later check finds a known outcome. Unavailable history or unrecognized evidence fails the watchdog job.
+
+When a late result arrives for the same or a later slot, it closes the missing-result issue immediately. A failed regression or delivery still has its own alert. A successful full regression waits for its automatic build result. Manual runs cannot clear a missing slot.
+
+Issue updates run in sequence. Each category reuses its GitHub Actions issue. Recovery records the result and closes the issue in one update. A recurrence can reopen it only if GitHub Actions closed it as completed and it remains unlocked. A newer failure gets a fresh issue after a manual closure. The issue body records the last run and attempt or scheduled slot so repeated or delayed events cannot overwrite a newer diagnosis. A confirmed retry request defers notification until the next result. If the retry request fails, the original failure is reported immediately.
 
 ## Automatic recovery
 
-The alert workflow retries failed jobs once on the first failed scheduled regression at the current `main` revision when every cause is a known setup or artifact transfer step, or a job cancelled before a runner was assigned. A failed gate check must have a matching upstream failure. A cancelled run, failed test, failed audit or unknown failure needs review. The next attempt still needs complete qualification evidence.
+The alert workflow can retry the first attempt of a scheduled regression once while its commit is still the tip of `main`. Every failure must come from a known setup or artifact transfer step or a confirmed hosted runner acquisition failure. A cancelled job needs an explicit GitHub acquisition error, no assigned runner and no executed steps. A failed gate check needs a matching upstream failure. A cancelled run, failed test, failed audit or unknown failure needs review.
 
-The 14-day report separates successful, failed and incomplete automatic Desktop, Host and Android packaging jobs by target. It excludes skipped jobs and manual builds. A platform build alone does not prove public availability.
+When only the macOS Rust or runtime check missed a runner, the alert retries its **Select macOS runner** job and dependents. This lets the selector try the other hosted pool and reruns the gate. If multiple checks need recovery, one **Re-run failed jobs** request covers them together and retains the original runner selections. The next attempt still needs complete qualification evidence.
+
+The 14-day report separates successful, failed and incomplete automatic Desktop, Host and Android packaging jobs by target. It excludes skipped jobs and manual builds. A platform build alone does not prove public availability. When the public endpoint still serves a valid older manifest, the read-only probe allows up to three minutes of backoff. The exact version, commit, manifest digest and all download and Web checks must still pass.
 
 A failed Nightly Build may be retried automatically up to three total run attempts. Recovery requires all of the following:
 
@@ -33,7 +45,7 @@ Recovery uses GitHub's **Re-run failed jobs** operation. It does not dispatch a 
 
 Recovery stops when the source is superseded, the exact regression evidence is unavailable or invalid, required API evidence is unknown, or the retry limit is reached. A withdrawn or already distributed build is not sent through distribution again. Review the alert and the distribution repository index history before taking any manual recovery action.
 
-Each deadline check also looks back past audit-only runs to the most recent full regression at the current commit. Only failed automatic builds with a known pre-signing failure or a failed public check after verified distribution are eligible. Cancellation, unknown failures, signing failures, and an uncertain index switch require review. A later manual build blocks the scheduled retry. GitHub can omit successful prerequisites on a partial rerun. A missing receipt can be recovered only from an earlier attempt of that same run. A later explicit result takes precedence.
+Each deadline check also looks back past audit-only runs to the most recent full regression at the current commit. Automatic recovery covers known pre-signing failures and failed public checks after verified distribution. It also covers a failed build where every affected job was a hosted Mac packaging job with zero executed steps, no assigned runner and an explicit GitHub acquisition failure annotation. Whole-run cancellation, ambiguous cancellations, mixed failures, signing failures and an uncertain index switch require review. A later manual build blocks the scheduled retry. GitHub can omit successful prerequisites on a partial rerun. A missing receipt can be recovered only from an earlier attempt of that same run. A later explicit result takes precedence.
 
 For an intentional rebuild of the same commit, select protected distribution and enter the exact live version in `replace_version`. Allocation and publication both require that version to match the current index and its highest published version. A competing switch or withdrawal invalidates the request. Leave the input empty for ordinary recovery.
 
@@ -44,5 +56,7 @@ For an intentional rebuild of the same commit, select protected distribution and
 3. For a public-check failure, inspect the public manifest and each probed download/update path. The status report must continue to show the download as unverified until the exact public-check job succeeds.
 4. For a stopped automatic retry, confirm whether `main` advanced, whether the maximum attempt count was reached, and whether the failed evidence was incomplete. Resolve source or workflow failures and rerun qualification.
 5. If a maintainer manually dispatches `Nightly Build`, select the exact successful full Nightly run ID and attempt. Distribution remains opt-in, and the `nightly-distribution` environment, repository setting, signing requirements and protected credentials remain in force. Internal unsigned rehearsals do not count as public downloads.
+
+For a failed dependency audit, check the job summary for the affected versions and advisories. Look for a matching Dependabot security update and verify the lockfile fix with `node scripts/ci/audit-cargo.mjs` or `node scripts/ci/audit-npm.mjs`. If no compatible patch PR exists, trace the dependency and prepare a focused update. Keep the audit enabled and confirm the next full scheduled regression after review and merge.
 
 Use **Re-run failed jobs** only after reviewing the failed attempt and the current source. Avoid **Re-run all jobs** after distribution succeeded, because a successful publication must not be replayed to repair a public probe. Never republish a withdrawn version.

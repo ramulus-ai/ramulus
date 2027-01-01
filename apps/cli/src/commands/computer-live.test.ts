@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { ComputerSession } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { runCli } from "../cli.ts";
-import { EXIT_AUTH, EXIT_CONFLICT, EXIT_OK, EXIT_USAGE } from "../framework/envelope.ts";
+import { EXIT_AUTH, EXIT_CONFLICT, EXIT_OK, EXIT_UNKNOWN, EXIT_USAGE } from "../framework/envelope.ts";
 
 interface MockReply {
   status?: number;
@@ -116,6 +116,7 @@ describe("ramulus computer dual-mode & live CLI commands", () => {
       "live mode",
       "live handoff-bg",
       "live barge-in",
+      "live plan",
       "live frame",
       "live telemetry",
       "live start-loop",
@@ -136,6 +137,78 @@ describe("ramulus computer dual-mode & live CLI commands", () => {
     expect(moveHelp.stdout).toContain("--observe-after");
     expect(moveHelp.stdout).toContain("--observed-frame-seq");
     expect(moveHelp.stdout).toContain("--expected-geometry-epoch");
+  });
+
+  it("sends a pinned Standard Live plan once and preserves partial and uncertain results", async () => {
+    const plan = {
+      liveRunId: "run-1",
+      planId: "plan-1",
+      observedFrameSeq: 23,
+      expectedGeometryEpoch: 4,
+      steps: [
+        { kind: "click_control", role: "button", name: "Search" },
+        { kind: "text", text: "private draft" },
+      ],
+    };
+    const partial = {
+      completedSteps: 1,
+      results: [{ kind: "click_control", status: "sent" }],
+      stopped: "cancelled",
+      verificationPending: true,
+    };
+    let reply: MockReply = { body: partial };
+    const writes: unknown[] = [];
+    const mock = await startMockHost((req, path, _, body) => {
+      writes.push({ auth: req.headers.authorization, method: req.method, path, body });
+      return reply;
+    });
+    const env = { RAMULUS_HOST_URL: mock.baseUrl, RAMULUS_HOME: mock.home, RAMULUS_AGENT_TOKEN: "t".repeat(48) };
+    const args = ["computer", "live", "plan", "cs-live-1", "--input", JSON.stringify(plan)];
+    const submit = () => runCli([...args, "--json"], env);
+    expect((await runCli(args, { RAMULUS_HOME: mock.home })).exitCode).toBe(EXIT_AUTH);
+    expect((await runCli([...args, "--host", "other"], env)).exitCode).toBe(EXIT_AUTH);
+    for (const invalid of [
+      { steps: [] },
+      { steps: Array(9).fill(plan.steps[0]) },
+      { actorId: "viewer" },
+      { planId: "" },
+    ]) {
+      expect((await runCli([...args.slice(0, -1), JSON.stringify({ ...plan, ...invalid })], env)).exitCode).toBe(
+        EXIT_USAGE,
+      );
+    }
+    expect(writes).toHaveLength(0);
+    const sent = await submit();
+    expect(sent.exitCode).toBe(EXIT_OK);
+    expect(JSON.parse(sent.stdout).data).toEqual(partial);
+    expect(writes).toEqual([
+      {
+        auth: `Ramulus-Agent ${env.RAMULUS_AGENT_TOKEN}`,
+        method: "POST",
+        path: "/api/computer/sessions/cs-live-1/input/live-plan",
+        body: plan,
+      },
+    ]);
+    expect((await runCli(args, { ...env, RAMULUS_LOCALE: "zh-CN" })).stdout).toContain("请核查操作效果");
+    for (const [response, code] of [
+      [{ status: 503, body: { error: { code: "input_unknown", message: "Driver disconnected" } } }, "input_unknown"],
+      [{ body: { ...partial, stopped: "input_unknown" } }, "input_unknown"],
+      [{ body: {} }, "outcome_unknown"],
+    ] as const) {
+      reply = response;
+      const before = writes.length;
+      const result = await submit();
+      expect(result.exitCode).toBe(EXIT_UNKNOWN);
+      expect(JSON.parse(result.stdout).error).toMatchObject({
+        code,
+        retryable: false,
+        detail: { sessionId: "cs-live-1", liveRunId: plan.liveRunId, planId: plan.planId },
+      });
+      expect(result.stdout).not.toContain("private draft");
+      expect(writes).toHaveLength(before + 1);
+    }
+    reply = { status: 409, body: { error: { code: "live_loop_not_running", message: "Stopped" } } };
+    expect((await submit()).exitCode).toBe(EXIT_CONFLICT);
   });
 
   it("serializes dual-mode open, live subcommands, and frame-anchored observeAfter payloads via @ramulus/client", async () => {

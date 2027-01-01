@@ -39,7 +39,7 @@ import {
 import { useHostStore } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { copyClientText, saveClientFile } from "../platform-io.ts";
+import { copyClientText } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -67,7 +67,8 @@ export interface CustomAvatarWorkshopProps {
   onSelectPose: (pose: CompanionPoseState) => void;
   onPreviewChange: (preview: CustomAvatarLivePreview | null) => void;
   onApplyCustomAvatar: (customAvatar: CompanionCustomAvatar) => Promise<boolean>;
-  onApplyParametricPatch: (patch: Partial<CompanionAppearance>) => Promise<void>;
+  onApplyParametricPatch: (patch: Partial<CompanionAppearance>) => Promise<boolean>;
+  onExportPack: () => Promise<void>;
   onClearCustom: () => Promise<void>;
   onCraftWithCompanion: (prompt: string) => void;
 }
@@ -173,6 +174,7 @@ export function CustomAvatarWorkshop({
   onPreviewChange,
   onApplyCustomAvatar,
   onApplyParametricPatch,
+  onExportPack,
   onClearCustom,
   onCraftWithCompanion,
 }: CustomAvatarWorkshopProps) {
@@ -181,16 +183,9 @@ export function CustomAvatarWorkshop({
   const t = useT();
 
   const activeCustom = appearance.customAvatar ?? null;
-  const initialTab: WorkshopTab =
-    activeCustom?.kind === "stickers"
-      ? "stickers"
-      : activeCustom?.kind === "spritesheet"
-        ? "spritesheet"
-        : activeCustom?.kind === "layered_svg"
-          ? "pack"
-          : "portrait";
-
-  const [tab, setTab] = useState<WorkshopTab>(initialTab);
+  const [tab, setTab] = useState<WorkshopTab>("portrait");
+  const [methodsOpen, setMethodsOpen] = useState(false);
+  const showMethods = methodsOpen || tab !== "portrait";
   const [frameMode, setFrameMode] = useState<CompanionAvatarFrameMode>(activeCustom?.frameMode ?? "cutout");
   const [crop, setCrop] = useState<CompanionAvatarCrop>(
     activeCustom?.crop ?? { scale: 1, offsetX: 0, offsetY: 0, mask: DEFAULT_COMPANION_AVATAR_STYLE },
@@ -335,6 +330,15 @@ export function CustomAvatarWorkshop({
     (saved.crop.outline === crop.outline || JSON.stringify(saved.crop.outline) === JSON.stringify(crop.outline)) &&
     (saved.kind !== "still" || JSON.stringify(saved.pivots?.portraitEyes) === JSON.stringify(eyes)) &&
     (saved.kind !== "spritesheet" || JSON.stringify(saved.spriteSheet) === JSON.stringify(sheetSpec));
+  const restoreFraming = () => {
+    setTracing(false);
+    setEyes(activeCustom?.pivots?.portraitEyes);
+    setFrameMode(activeCustom?.frameMode ?? "cutout");
+    setCrop(activeCustom?.crop ?? { scale: 1, offsetX: 0, offsetY: 0, mask: DEFAULT_COMPANION_AVATAR_STYLE });
+    setDominantGlow(activeCustom?.dominantGlow ?? null);
+    setShowEffects(activeCustom?.showEffects ?? true);
+    setAllowAccessories(activeCustom?.allowAccessories ?? false);
+  };
   const changed = activeCustom ? !matchesSaved(activeCustom) : false;
   if (previousAvatar !== activeCustom) {
     const previous = previousAvatar;
@@ -346,16 +350,17 @@ export function CustomAvatarWorkshop({
       (!previous || previous.assetId !== activeCustom?.assetId || (!tracing && matchesSaved(previous)))
     ) {
       if (previous?.assetId !== activeCustom?.assetId) setSceneCrop(null);
-      setTracing(false);
-      setEyes(activeCustom?.pivots?.portraitEyes);
-      setFrameMode(activeCustom?.frameMode ?? "cutout");
-      setCrop(activeCustom?.crop ?? { scale: 1, offsetX: 0, offsetY: 0, mask: DEFAULT_COMPANION_AVATAR_STYLE });
-      setDominantGlow(activeCustom?.dominantGlow ?? null);
-      setShowEffects(activeCustom?.showEffects ?? true);
-      setAllowAccessories(activeCustom?.allowAccessories ?? false);
+      restoreFraming();
       if (activeCustom?.spriteSheet) setSheetSpec(activeCustom.spriteSheet);
     }
   }
+
+  const undoPortrait = () => {
+    revokeUrl(portraitFile?.url);
+    setPortraitFile(null);
+    setSceneCrop(null);
+    restoreFraming();
+  };
 
   // Emit live zero-latency preview to Look Studio's Hero stage whenever staged assets or framing change
   useEffect(() => {
@@ -495,13 +500,13 @@ export function CustomAvatarWorkshop({
       try {
         const imported = await hostStore.client.companion.uploadAvatar(companionId, { pack: file, name: file.name });
         if (imported.kind === "parametric") {
-          await onApplyParametricPatch({
+          const applied = await onApplyParametricPatch({
             ...imported.parametric,
             customAvatar: null,
             customImage: null,
             customImageKind: null,
           });
-          api.overlays.toast(t("companion.custom.packAppliedParam"), { kind: "ok" });
+          if (applied) api.overlays.toast(t("companion.custom.packAppliedParam"), { kind: "ok" });
         } else {
           if (!(await onApplyCustomAvatar(imported.customAvatar))) return;
           revokeUrl(portraitFile?.url);
@@ -805,17 +810,6 @@ export function CustomAvatarWorkshop({
     tab,
   ]);
 
-  const handleExportPack = useCallback(async () => {
-    if (!companionId || !hostStore.client.companion?.exportAvatar) return;
-    try {
-      const { blob, filename } = await hostStore.client.companion.exportAvatar(companionId);
-      const ok = await saveClientFile({ blob, filename, mimeType: "application/zip" }, api.platform);
-      if (ok) api.overlays.toast(t("companion.custom.exported", { file: filename }), { kind: "ok" });
-    } catch {
-      api.overlays.toast(t("companion.custom.exportFailed"), { kind: "err" });
-    }
-  }, [api.overlays, api.platform, hostStore.client.companion, companionId, t]);
-
   const handleCopyShareCode = useCallback(async () => {
     const code = encodeCompanionShareCode(appearance);
     const ok = await copyClientText(code, api.platform);
@@ -823,15 +817,21 @@ export function CustomAvatarWorkshop({
   }, [api.overlays, api.platform, appearance, t]);
 
   const handleApplyShareCode = useCallback(async () => {
+    if (saving) return;
     const res = decodeCompanionShareCode(shareCodeInput);
     if (!res.ok) {
       api.overlays.toast(t("companion.custom.shareInvalid"), { kind: "err" });
       return;
     }
-    await onApplyParametricPatch(res.patch);
-    setShareCodeInput("");
-    api.overlays.toast(t("companion.custom.shareApplied"), { kind: "ok" });
-  }, [api.overlays, onApplyParametricPatch, shareCodeInput, t]);
+    setSaving(true);
+    try {
+      if (!(await onApplyParametricPatch(res.patch))) return;
+      setShareCodeInput((current) => (current === shareCodeInput ? "" : current));
+      api.overlays.toast(t("companion.custom.shareApplied"), { kind: "ok" });
+    } finally {
+      setSaving(false);
+    }
+  }, [api.overlays, onApplyParametricPatch, saving, shareCodeInput, t]);
 
   const unsavedArt = Boolean(portraitFile || sheetFile || Object.values(stickerFiles).some(Boolean));
   const refineBlocked = craftStyle === "refine" && (unsavedArt || tracing);
@@ -1078,30 +1078,6 @@ export function CustomAvatarWorkshop({
 
   return (
     <div className="companion-custom-workshop">
-      <div className="companion-custom-bar">
-        <fieldset className="seg" aria-label={t("companion.studio.cat.custom")}>
-          {(
-            [
-              ["portrait", t("companion.custom.tab.portrait")],
-              ["stickers", t("companion.custom.tab.stickers")],
-              ["spritesheet", t("companion.custom.tab.spritesheet")],
-              ["pack", t("companion.custom.tab.pack")],
-            ] as const
-          ).map(([id, label]) => (
-            <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}>
-              {label}
-            </button>
-          ))}
-        </fieldset>
-
-        {activeCustom || appearance.customImage ? (
-          <button type="button" className="btn xs ghost" disabled={saving} onClick={() => void onClearCustom()}>
-            <Icon name="reset" cls="xs" />
-            <span>{t("companion.studio.clearUpload")}</span>
-          </button>
-        ) : null}
-      </div>
-
       {tab === "portrait" ? (
         <div className="companion-custom-panel companion-portrait-panel">
           <div
@@ -1136,36 +1112,83 @@ export function CustomAvatarWorkshop({
                     : t("companion.custom.portraitDesc")}
               </span>
             </div>
-            <button type="button" className="btn sm" onClick={() => portraitInputRef.current?.click()}>
+            <button
+              type="button"
+              disabled={saving}
+              className={portraitAvatar ? "btn sm" : "btn primary"}
+              onClick={() => portraitInputRef.current?.click()}
+            >
               <Icon name={portraitAvatar ? "camera" : "plus"} cls="xs" />
               <span>{portraitAvatar ? t("companion.custom.shape.replace") : t("companion.studio.uploadBtn")}</span>
             </button>
           </div>
 
           {portraitAvatar ? (
-            <>
-              {renderFramingControls()}
-
-              <div className="companion-custom-actions">
-                <button
-                  type="button"
-                  className="btn primary"
-                  disabled={saving || !canSaveCurrentTab || (!portraitFile && !changed && !canPrepare)}
-                  onClick={() => void handleSaveCustom()}
-                >
-                  {saving ? <span className="spin" /> : <Icon name="check" cls="xs" />}
-                  <span>
-                    {!saving && !portraitFile && !changed
-                      ? canPrepare
-                        ? t("companion.custom.shape.optimize")
-                        : t("companion.custom.shape.applied")
-                      : t("companion.custom.saveApply")}
-                  </span>
+            <div className="companion-custom-actions">
+              {portraitFile || changed || tracing ? (
+                <button type="button" className="btn ghost" disabled={saving} onClick={undoPortrait}>
+                  <Icon name="reset" cls="xs" />
+                  {t("common.undo")}
                 </button>
-              </div>
-            </>
+              ) : null}
+              <button
+                type="button"
+                className="btn primary"
+                disabled={saving || !canSaveCurrentTab || (!portraitFile && !changed && !canPrepare)}
+                onClick={() => void handleSaveCustom()}
+              >
+                {saving ? <span className="spin" /> : <Icon name="check" cls="xs" />}
+                <span>
+                  {!saving && !portraitFile && !changed
+                    ? canPrepare
+                      ? t("companion.custom.shape.optimize")
+                      : t("companion.custom.shape.applied")
+                    : t("companion.custom.saveApply")}
+                </span>
+              </button>
+            </div>
           ) : null}
         </div>
+      ) : null}
+
+      <div className="companion-custom-bar">
+        <Disclosure
+          bodyClassName="companion-custom-bar"
+          variant="section"
+          summary={t("companion.custom.moreMethods")}
+          open={showMethods}
+          onToggle={(open) => {
+            setMethodsOpen(open);
+            if (!open) setTab("portrait");
+          }}
+        >
+          {showMethods ? (
+            <fieldset className="seg" aria-label={t("companion.studio.cat.custom")}>
+              {(
+                [
+                  ["portrait", t("companion.custom.tab.portrait")],
+                  ["stickers", t("companion.custom.tab.stickers")],
+                  ["spritesheet", t("companion.custom.tab.spritesheet")],
+                  ["pack", t("companion.custom.tab.pack")],
+                ] as const
+              ).map(([id, label]) => (
+                <button key={id} type="button" aria-pressed={tab === id} onClick={() => setTab(id)}>
+                  {label}
+                </button>
+              ))}
+            </fieldset>
+          ) : null}
+        </Disclosure>
+        {!portraitFile && (activeCustom || appearance.customImage) ? (
+          <button type="button" className="btn xs ghost" disabled={saving} onClick={() => void onClearCustom()}>
+            <Icon name="reset" cls="xs" />
+            <span>{t("companion.studio.clearUpload")}</span>
+          </button>
+        ) : null}
+      </div>
+
+      {tab === "portrait" && portraitAvatar ? (
+        <div className="companion-custom-panel companion-portrait-panel">{renderFramingControls()}</div>
       ) : null}
 
       {tab === "stickers" ? (
@@ -1475,7 +1498,7 @@ export function CustomAvatarWorkshop({
                 <Icon name="importData" cls="xs" />
                 <span>{t("companion.custom.importPack")}</span>
               </button>
-              <button type="button" className="btn sm ghost" disabled={saving} onClick={() => void handleExportPack()}>
+              <button type="button" className="btn sm ghost" disabled={saving} onClick={() => void onExportPack()}>
                 <Icon name="download" cls="xs" />
                 <span>{t("companion.custom.exportPack")}</span>
               </button>
@@ -1520,7 +1543,7 @@ export function CustomAvatarWorkshop({
               <button
                 type="button"
                 className="btn sm"
-                disabled={!shareCodeInput.trim()}
+                disabled={saving || !shareCodeInput.trim()}
                 onClick={() => void handleApplyShareCode()}
               >
                 {t("companion.custom.applyShareCode")}

@@ -151,7 +151,7 @@ impl Tool for TypeTextTool {
         // UIA/WM_CHAR path can't establish on its own, then fall through to the
         // focused-window WM_CHAR path below (which lands once focused). Reuses
         // ClickTool's exact coordinate translation + delivery_mode. Mirrors macOS.
-        {
+        let px_focus = {
             let px = args.get("x").and_then(|v| v.as_f64());
             let py = args.get("y").and_then(|v| v.as_f64());
             if let (Some(cx), Some(cy)) = (px, py) {
@@ -175,22 +175,12 @@ impl Tool for TypeTextTool {
                 {
                     return e;
                 }
-                // elem_idx stays None → the type path below writes to the now-
-                // focused element via the WM_CHAR (key_events) rung.
+                true
+            } else {
+                false
             }
-        }
-
-        // Same no-raise guard as click: a XAML/WPF ValuePattern.SetValue handler
-        // calls UIElement.Focus()→SetForegroundWindow; WS_EX_NOACTIVATE on the
-        // target makes that a no-op while the value still gets set. Safe because
-        // type_text never uses the SendInput foreground-swap path. No-op for
-        // delivery_mode:"foreground" and when no window_id was given.
-        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
-            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(windows::Win32::Foundation::HWND(
-                h as *mut _,
-            ))),
-            _ => None,
         };
+
         let _delay_ms = ramulus_computer_core::type_pacing::delay_from_args(&args);
         let hwnd = match hwnd_opt {
             Some(h) => h,
@@ -209,6 +199,18 @@ impl Tool for TypeTextTool {
                     None => return ToolResult::error(format!("No windows found for pid {pid}. Provide window_id.")),
                 }
             }
+        };
+        if elem_idx.is_none() && delivery.is_background() && !px_focus {
+            if let Some(refusal) = super::impl_::refuse_if_window_unanswered(hwnd, "type_text").await {
+                return refusal;
+            }
+        }
+        // SetWindowLongPtr can block on a hung app. Probe before arming this guard.
+        let _noact = match (delivery != DeliveryMode::Foreground, hwnd_opt) {
+            (true, Some(h)) => Some(crate::input::NoActivateGuard::arm(windows::Win32::Foundation::HWND(
+                h as *mut _,
+            ))),
+            _ => None,
         };
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
@@ -334,19 +336,9 @@ impl Tool for TypeTextTool {
         // duration of the keystrokes (both XAML/UIA and PostMessage paths).
         pin_overlay_above(&cursor_key, hwnd);
 
-        // Glide the agent cursor onto the field being typed into, so the viewer
-        // can see *where* the agent is typing — same visual feedback as a click.
-        // Only when an element_index is supplied (we have its cached center);
-        // the focused-element path has no resolvable position to point at.
+        // Cursor positioning already ran above. Pulse once without replaying the glide.
         if let Some(element) = admitted.as_ref() {
             let (cx, cy) = element.center;
-            overlay_glide_to_target(
-                &cursor_key,
-                cx as f64,
-                cy as f64,
-                element_target_rect(Some(element), (0, 0)),
-            )
-            .await;
             crate::overlay::send_command(
                 cursor_key.clone(),
                 ramulus_computer_overlay::OverlayCommand::ClickPulse {
@@ -404,7 +396,7 @@ impl Tool for TypeTextTool {
                             // text in there, replacing a selection the way a keystroke
                             // would (a Save dialog preselects the file name). When the
                             // selection is unreadable, append, and say so in the result.
-                            let current = vp.CurrentValue().map(|value| value.to_string()).unwrap_or_default();
+                            let current = vp.CurrentValue().ok()?.to_string();
                             let split = read_text_selection_split(&elem);
                             let insertion = plan_value_insertion(
                                 &current,
@@ -414,7 +406,7 @@ impl Tool for TypeTextTool {
                                 &text_for_uia,
                             );
                             let status = vp.SetValue(&BSTR::from(insertion.value.as_str()));
-                            (current, insertion, status)
+                            Some((current, insertion, status))
                         })
                     });
                     std::mem::forget(elem);
@@ -427,12 +419,15 @@ impl Tool for TypeTextTool {
                     "UIA write task failed. The text may have been applied. Take a fresh snapshot before retrying.",
                 );
             };
-            if let Some(ValueWrite {
-                before,
-                insertion,
-                provider_failed,
-            }) = set_result
-            {
+            if let Some(attempt) = set_result {
+                let ValueAttempt::Written(ValueWrite {
+                    before,
+                    insertion,
+                    provider_failed,
+                }) = attempt
+                else {
+                    return crate::input::delivery::background_unavailable_error(hwnd, EventKind::TextInput);
+                };
                 let ValueInsertion {
                     value: expected,
                     insertion_known,
@@ -563,8 +558,31 @@ impl Tool for TypeTextTool {
                     Some(_) => read_cached_element_value(&admitted),
                     None => read_focused_value_uia(verify_pid),
                 };
+                // An element with its own child HWND gets the text directly:
+                // with no active window in the session the frame has no
+                // focused descendant, and text posted to it is dropped (#6104).
+                let exact = verify_idx.and_then(|_| {
+                    let element = admitted.as_ref()?;
+                    exact_background_text_target(
+                        element.native_window_handle(),
+                        hwnd,
+                        |native| {
+                            super::press_key::element_in_embedded_webview(
+                                Some(native),
+                                hwnd,
+                                crate::input::is_chromium_target_window,
+                                super::press_key::native_parent,
+                            )
+                        },
+                        |native| super::press_key::native_target_in_window(native, hwnd, pid),
+                    )
+                });
+                let post = |text: &str, delay: u64| match exact {
+                    Some(target) => crate::input::keyboard::post_type_text_to_hwnd_with_delay(target, text, delay),
+                    None => crate::input::post_type_text_with_delay(hwnd, text, delay),
+                };
                 let before = read(verify_idx);
-                let mut post_res = crate::input::post_type_text_with_delay(hwnd, &text_for_post, delay_ms);
+                let mut post_res = post(&text_for_post, delay_ms);
                 std::thread::sleep(std::time::Duration::from_millis(40));
                 let mut after = read(verify_idx);
                 // Read the field back, wait for it to settle, and retype only
@@ -583,11 +601,7 @@ impl Tool for TypeTextTool {
                         TailPlan::Retype(tail) => {
                             // A target that took only part of the batch gets
                             // the rest one paced key at a time.
-                            post_res = crate::input::post_type_text_with_delay(
-                                hwnd,
-                                &tail,
-                                delay_ms.max(ramulus_computer_core::type_pacing::TAIL_DELAY_MS),
-                            );
+                            post_res = post(&tail, delay_ms.max(ramulus_computer_core::type_pacing::TAIL_DELAY_MS));
                             std::thread::sleep(std::time::Duration::from_millis(40));
                             after = read(verify_idx);
                         }
@@ -668,6 +682,57 @@ impl Tool for TypeTextTool {
             Ok((Err(e), _, _, _)) => ToolResult::error(e.to_string()),
             Err(e) => ToolResult::error(format!("Task error: {e}")),
         }
+    }
+}
+
+/// The HWND that element-addressed background text is posted to, when the
+/// element is a native child control of the admitted window `owner`. `None`
+/// keeps the frame route: windowless elements, the frame itself, embedded
+/// WebView content (which needs its renderer's focused child), and handles
+/// outside the admitted window.
+fn exact_background_text_target(
+    native: Option<u64>,
+    owner: u64,
+    in_webview: impl Fn(u64) -> bool,
+    in_window: impl Fn(u64) -> bool,
+) -> Option<u64> {
+    native.filter(|&target| target != owner && !in_webview(target) && in_window(target))
+}
+
+#[cfg(test)]
+mod exact_text_target_tests {
+    use super::exact_background_text_target;
+
+    const OWNER: u64 = 0x100;
+    const EDIT: u64 = 0x200;
+
+    #[test]
+    fn native_child_control_receives_its_own_text() {
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |h| h == EDIT),
+            Some(EDIT)
+        );
+    }
+
+    #[test]
+    fn other_elements_keep_the_frame_route() {
+        // Windowless element.
+        assert_eq!(exact_background_text_target(None, OWNER, |_| false, |_| true), None);
+        // The element is the frame itself.
+        assert_eq!(
+            exact_background_text_target(Some(OWNER), OWNER, |_| false, |_| true),
+            None
+        );
+        // Embedded WebView content.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| true, |_| true),
+            None
+        );
+        // A handle outside the admitted window.
+        assert_eq!(
+            exact_background_text_target(Some(EDIT), OWNER, |_| false, |_| false),
+            None
+        );
     }
 }
 
@@ -887,12 +952,14 @@ mod tail_retry_tests {
 }
 
 fn post_message_readback_observed(before: Option<&str>, after: Option<&str>, requested_text: &str) -> bool {
+    // Edit controls store Enter as CRLF, so compare with newlines normalized
+    // or a multiline insert that landed reads as dropped (#7712).
     let chars = |s: &str| normalize_newlines(s).chars().collect::<Vec<char>>();
     matches!(
         (before, after),
         (Some(before), Some(after))
             if before != after
-                && (after.contains(requested_text)
+                && (normalize_newlines(after).contains(&normalize_newlines(requested_text))
                     || typed_over(&chars(before), &chars(after), &chars(requested_text)))
     )
 }
@@ -969,6 +1036,27 @@ mod post_message_readback_tests {
         let unchanged = unchanged_post_message_result(2);
         assert_eq!(unchanged["verify"], "unchanged");
         assert_eq!(unchanged["effect"], "unverifiable");
+    }
+
+    #[test]
+    fn crlf_stored_multiline_text_is_observed() {
+        // Issue #7712: classic Notepad's Edit control stores each Enter as CRLF.
+        assert!(post_message_readback_observed(
+            Some(""),
+            Some("hello\r\n你好\r\ntest"),
+            "hello\n你好\ntest"
+        ));
+        // Contained after normalization, though the field also changed elsewhere.
+        assert!(post_message_readback_observed(
+            Some("old"),
+            Some("new hello\r\n你好\r\ntest!"),
+            "hello\n你好\ntest"
+        ));
+        assert!(!post_message_readback_observed(
+            Some("old"),
+            Some("new hello\r\n你好"),
+            "hello\n你好\ntest"
+        ));
     }
 
     #[test]
@@ -1158,15 +1246,27 @@ struct ValueWrite {
     provider_failed: bool,
 }
 
-fn attempt_value_write<Pattern, Failure>(
-    pattern: Option<Pattern>,
-    dispatch: impl FnOnce(Pattern) -> (String, ValueInsertion, Result<(), Failure>),
-) -> Option<ValueWrite> {
-    let (before, insertion, status) = dispatch(pattern?);
-    Some(ValueWrite {
-        before,
-        insertion,
-        provider_failed: status.is_err(),
+enum ValueAttempt {
+    Written(ValueWrite),
+    /// The field's current value could not be read, so nothing was written.
+    Unreadable,
+}
+
+// Only the absence of a writable pattern permits WM_CHAR fallback. A provider
+// can apply the write and then return a COM error, so every attempt needs a
+// fresh read-back. A dispatch that returns None wrote nothing: its field's value
+// was unreadable.
+fn attempt_value_write<P, E>(
+    pattern: Option<P>,
+    dispatch: impl FnOnce(P) -> Option<(String, ValueInsertion, Result<(), E>)>,
+) -> Option<ValueAttempt> {
+    Some(match dispatch(pattern?) {
+        Some((before, insertion, status)) => ValueAttempt::Written(ValueWrite {
+            before,
+            insertion,
+            provider_failed: status.is_err(),
+        }),
+        None => ValueAttempt::Unreadable,
     })
 }
 
@@ -1177,13 +1277,14 @@ mod value_write_readback_tests {
     #[test]
     fn failed_provider_after_write_requires_readback_before_retry() {
         let mut field = String::from("100");
-        let write = super::attempt_value_write(Some(&mut field), |field| {
+        let Some(super::ValueAttempt::Written(write)) = super::attempt_value_write(Some(&mut field), |field| {
             let before = field.clone();
             let insertion = plan_value_insertion(&before, Some(("100", "", "")), "Q");
             field.clone_from(&insertion.value);
-            (before, insertion, Err("E_FAIL"))
-        })
-        .unwrap();
+            Some((before, insertion, Err("E_FAIL")))
+        }) else {
+            panic!("provider attempted SetValue")
+        };
         assert!(write.provider_failed);
         assert_eq!(field, "100Q");
         for (observed, expected) in [
@@ -1202,6 +1303,19 @@ mod value_write_readback_tests {
             );
         }
         assert!(super::attempt_value_write::<(), ()>(None, |_| unreachable!()).is_none());
+    }
+
+    #[test]
+    fn unreadable_value_refuses_without_writing_or_falling_through() {
+        let mut field = String::from("keep");
+        let attempt = super::attempt_value_write::<_, ()>(Some(&mut field), |field| {
+            let current: Option<String> = None;
+            let insertion = plan_value_insertion(&current?, None, "new");
+            field.clone_from(&insertion.value);
+            Some((String::new(), insertion, Ok(())))
+        });
+        assert!(matches!(attempt, Some(super::ValueAttempt::Unreadable)));
+        assert_eq!(field, "keep");
     }
 
     // #7695: a Save dialog opens with the file name selected. Typing replaces

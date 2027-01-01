@@ -7,7 +7,7 @@
   },
   "workspaces": {
     ".": {
-      "entry": ["scripts/*.ts"],
+      "entry": ["scripts/*.ts", "scripts/npm/host/linux-browser.mjs"],
       "ignoreBinaries": ["ffmpeg"],
       "project": ["scripts/*.ts"]
     },
@@ -23,12 +23,15 @@
       "entry": [
         "src/agents/agent-holder-daemon.ts",
         "src/application/library/mcp-code-worker.ts",
+        "src/conversation-page-worker.ts",
+        "src/desktop-plugins.ts",
+        "src/standalone-plugins.ts",
         "src/storage/wal-checkpoint-worker.ts",
         "src/workspace/pty-holder-daemon.ts"
       ],
       "project": ["src/**/*.ts"],
       "ignoreBinaries": ["ffmpeg", "ffprobe"],
-      "ignoreDependencies": ["esbuild"]
+      "ignoreDependencies": ["@jitl/quickjs-wasmfile-release-sync", "bun-types", "quickjs-emscripten-core"]
     },
     "apps/mobile": {
       "entry": ["src/main.ts", "scripts/*.ts"],

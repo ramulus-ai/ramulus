@@ -1,14 +1,16 @@
+import { readComposerMemory } from "../model/host-composer-memory.ts";
 import "./live-model.css";
-import { type ComputerClient, HostRequestError, newCommandId } from "@ramulus/client";
+import { type CacheScope, type ComputerClient, cacheScopeKey, HostRequestError, newCommandId } from "@ramulus/client";
 import {
   type CommandInput,
   type CommandOf,
   type ComputerLiveRunnerStatus,
   type ComputerSession,
   type ExecutorInfo,
+  supportsLiveObservations,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useId, useLayoutEffect, useRef, useState } from "react";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { formatUserError } from "../errors.ts";
 import { runCommand, useConversation, useHostTree } from "../host.tsx";
@@ -19,24 +21,44 @@ import type { ComputerLiveCapsuleSubmission } from "../platform.ts";
 import { useShell } from "../shell/context.ts";
 import { resolvePreferredModelConfig } from "../state/composer-memory.ts";
 import { resolvePermission } from "../state/permissions.ts";
-import { Disclosure } from "../ui/Disclosure.tsx";
 import { openAgentPicker } from "../workbench/AgentPicker.tsx";
 import { agentKey, computerKey } from "../workbench/keys.ts";
 import { ModelChip, type ModelChipProps } from "../workbench/ModelPicker.tsx";
 import { useObserveAgent } from "../workbench/use-observed-agents.ts";
 import { openComputerWizard } from "./ComputerWizard.tsx";
+import { decideLiveSpeech, LIVE_INPUT_LIMIT, sameLiveSpeech } from "./live-speech.ts";
 import { defaultLiveDraft, hasLiveProvider, liveModelSelected, warmLiveAgent } from "./live-warm.ts";
-
-const LIVE_INPUT_LIMIT = 4000;
-// A short rolling phrase is useful context, while a one-word preview creates
-// noisy turns and makes a later correction look like a separate task.
-const LIVE_VOICE_PREVIEW_MIN_CHARS = 18;
-const LIVE_VOICE_PREVIEW_MIN_WORDS = 3;
-const LIVE_VOICE_PREVIEW_DELAY_MS = 420;
 
 type Delivery = ComputerLiveCapsuleSubmission["status"];
 type Draft = { text: string; source: "field" | "voice" | "capsule" };
+// Keep each provisional command tied to its own receipt and utterance.
+// A matching final can wait behind that command using the very same draft.
+type VoiceRevision = { draft: Draft; transcript: string; accepted: boolean };
+type Utterance = {
+  heard: string;
+  catchingUp?: boolean;
+  candidate?: {
+    text: string;
+    mode: ComputerSession["liveSubMode"];
+    targetId: string | undefined;
+    queued: boolean;
+  };
+  timer?: ReturnType<typeof setTimeout> | undefined;
+  revision?: VoiceRevision;
+  firstPreview?: string;
+  frozen?: Promise<boolean>;
+  interruptFailed?: boolean;
+};
+
+function cancelCandidate(speech: Utterance) {
+  clearTimeout(speech.timer);
+  speech.timer = undefined;
+  delete speech.candidate;
+}
+
 type Instruction = {
+  preview?: VoiceRevision;
+  superseded?: boolean;
   draft: Draft;
   previousInput?: { turnId: string; order: number };
   steering: boolean;
@@ -44,6 +66,7 @@ type Instruction = {
   submissionId?: string;
   commandId: string;
   command?: CommandOf<"agent.create" | "agent.send">;
+  scope?: CacheScope;
 };
 
 type TaskContext = {
@@ -53,8 +76,8 @@ type TaskContext = {
   loop: ComputerLiveRunnerStatus | null;
   enabled: boolean;
   followCapsule: boolean;
-  compact: boolean;
   allowDirect: boolean;
+  onInstruction?(): void;
   onStatus(status: ComputerLiveRunnerStatus): void;
 };
 
@@ -67,8 +90,8 @@ export function useLiveTask({
   loop,
   enabled,
   followCapsule,
-  compact,
   allowDirect,
+  onInstruction,
   onStatus,
 }: TaskContext) {
   const api = useShell();
@@ -85,8 +108,12 @@ export function useLiveTask({
       loop?.state !== "connecting",
   );
   const active = running && enabled;
+  const capsuleActive = running && followCapsule;
+  const available = enabled || followCapsule;
   const setup = session?.mode === "live" && !loop?.running;
   const standard = setup || loop?.effectiveProvider === "standard_agent";
+  const follow = loop?.standardFollow === true;
+  const sharingNotice = t(follow ? "computer.liveTask.follow" : "computer.liveTask.saved");
   const draft = useComputerDestStore((s) => (id ? s.liveDrafts[id] : undefined));
   const template = draft && draft.workspaceId === workspaceId ? draft : null;
   const [picked, setPicked] = useState<string | null>(null);
@@ -122,30 +149,29 @@ export function useLiveTask({
   const submissions = useRef(new Set<string>());
   const pickButton = useRef<HTMLButtonElement>(null);
   const [error, setError] = useState("");
-  const [open, setOpen] = useState<boolean | null>(null);
   const permissionPrefs = useHostPermissionPrefs(workspaceId);
   const [configuring, setConfiguring] = useState(false);
   const changes = useRef(Promise.resolve());
   const [busy, setBusy] = useState(false);
   const current = useRef({ run, id });
-  const pending = useRef<string | null>(null);
+  const pending = useRef<Instruction | null>(null);
   // Only consecutive finals from one uninterrupted mic session can follow
   // an acknowledged voice command. Typed edits and receipt recovery stay manual.
   const voiceChain = useRef<"starting" | "sending" | "accepted" | null>(null);
   const onsets = useRef(new Set<Promise<unknown>>());
   const [interrupting, setInterrupting] = useState(false);
   const speaking = useRef(false);
-  const voicePreview = useRef<{
-    sent: string;
-    pending: string;
-    timer: ReturnType<typeof setTimeout> | null;
-    attempts: number;
-  }>({ sent: "", pending: "", timer: null, attempts: 0 });
+  const utterance = useRef<Utterance>({ heard: "" });
+  const resetSpeech = useCallback(() => {
+    cancelCandidate(utterance.current);
+    utterance.current = { heard: "" };
+  }, []);
   // A create receipt and the Agent projection travel independently. Keep
   // listening during that gap, but do not submit to an unverified recipient.
   const [voiceCreate, setVoiceCreate] = useState<{ workspaceId: string; agentId?: string } | null>(null);
   const retry = useRef<Instruction | null>(null);
   const field = useRef<HTMLInputElement>(null);
+  const feedbackId = useId();
   const agents = useHostTree((s) => (standard ? s.agents : null));
   const executorCatalog = useHostTree((s) =>
     standard && workspaceId ? (api.host.executorsForWorkspace?.(workspaceId) ?? s.executors) : null,
@@ -158,7 +184,9 @@ export function useLiveTask({
   const executor = agent?.executor ?? (!selected ? template?.executor : undefined);
   const executorInfo =
     standard && workspaceId && executor ? executorCatalog?.find((item) => item.id === executor) : undefined;
-  const unavailable = Boolean(executor && (!executorInfo || executorInfo.capabilities.imageInput !== true));
+  const unavailable = Boolean(
+    executor && (!executorInfo || !supportsLiveObservations(executor, executorInfo.capabilities)),
+  );
   const missing = !!selected && !agent;
   const model = standard
     ? [agent ? (agent.model ?? agent.executor) : (template?.model ?? executor), agent ? agent.effort : template?.effort]
@@ -176,17 +204,18 @@ export function useLiveTask({
   // remains a draft until the first Live instruction, so opening Live never
   // creates an empty Agent or overwrites a deliberate selection.
   useEffect(() => {
-    if (manualSelection.current || !setup || !enabled || !id || !workspaceId || bound || picked || template) return;
+    if (manualSelection.current || !standard || !available || !id || !workspaceId || bound || picked || template)
+      return;
     if (useComputerDestStore.getState().liveDrafts[id]) return;
     const liveDraft = defaultLiveDraft({
       workspaceId,
       executors: executorCatalog ?? [],
-      prefs: api.ui.getState().prefs.composer,
+      prefs: readComposerMemory(api, workspaceId),
       permissionPrefs,
     });
     if (!liveDraft) return;
     useComputerDestStore.getState().setLiveDraft(id, liveDraft);
-  }, [api, bound, enabled, executorCatalog, id, permissionPrefs, picked, setup, template, workspaceId]);
+  }, [api, bound, available, executorCatalog, id, permissionPrefs, picked, standard, template, workspaceId]);
 
   const [directFor, setDirectFor] = useState<string | null>(null);
   useEffect(() => {
@@ -198,7 +227,22 @@ export function useLiveTask({
     return () => ac.abort();
   }, [setup, enabled, id, recipientReady, allowDirect, computer]);
   const canStart = !configuring && (recipientReady || (allowDirect && directFor === id));
-  const ready = active && !configuring && (standard ? recipientReady : !!computer.sendLiveInstruction);
+  const configured = !configuring && (standard ? recipientReady : !!computer.sendLiveInstruction);
+  const ready = active && configured;
+  const capsuleReady = capsuleActive && configured;
+
+  // Initial setup can precede the Agent projection or the executor catalog.
+  // Retry eligibility on those transitions, not on every level or status tick.
+  const warmed = useRef<string | null>(null);
+  useEffect(() => {
+    if (!available || !run || !bound || !standard) {
+      warmed.current = null;
+      return;
+    }
+    const key = JSON.stringify([id, run, bound]);
+    if (warmed.current !== key && agent && executorInfo && warmLiveAgent(api.host, session, loop, bound))
+      warmed.current = key;
+  }, [api.host, available, run, id, bound, standard, agent, executorInfo, session, loop]);
   const awaitingVoiceAgent = Boolean(
     active &&
       standard &&
@@ -221,11 +265,11 @@ export function useLiveTask({
   }, [voiceCreate, active, standard, agent, awaitingVoiceAgent]);
   // The viewer may be the only open pane for this Agent. Subscribe before
   // sending so the Host forwards the deltas between durable message events.
-  // A visible capsule may follow an accepted answer while the main window
-  // is minimized. It never makes a hidden viewer ready to send or record.
-  const observe = standard && running && (enabled || (followCapsule && !!accepted));
-  useObserveAgent(api.host, observe ? (agent?.id ?? accepted?.agentId) : null);
-  const conversation = useConversation(observe ? accepted?.agentId : null);
+  // The visible desktop capsule can accept its own text and follow a reply.
+  // Field, microphone and remote input still require the visible viewer.
+  const observe = standard && running && available;
+  useObserveAgent(api.host, observe ? (agent?.id ?? accepted?.agentId) : null, followCapsule);
+  const conversation = useConversation(observe ? accepted?.agentId : null, false, followCapsule);
   const turn = accepted?.turnId ? conversation?.turns.find((item) => item.id === accepted.turnId) : undefined;
   // Host order is stable across clock skew and updates to an existing message.
   // A steer shares its turn with the previous response. Only stream when
@@ -267,8 +311,7 @@ export function useLiveTask({
     voiceChain.current = null;
     pending.current = null;
     retry.current = null;
-    if (voicePreview.current.timer) clearTimeout(voicePreview.current.timer);
-    voicePreview.current = { sent: "", pending: "", timer: null, attempts: 0 };
+    resetSpeech();
     setAccepted(null);
     inbox.current = [];
     setDrafts([]);
@@ -276,13 +319,13 @@ export function useLiveTask({
     setError("");
     setBusy(false);
     setConfiguring(false);
-    setOpen(null);
     return () => {
       current.current = { run: undefined, id: undefined };
+      resetSpeech();
       onsets.current.clear();
       pending.current = null;
     };
-  }, [run, id]);
+  }, [run, id, resetSpeech]);
 
   function resolveCapsule(submissionId: string | undefined, status: Delivery) {
     if (!id || !run || !submissionId || current.current.id !== id || current.current.run !== run) return;
@@ -298,22 +341,27 @@ export function useLiveTask({
     resolveCapsule(retry.current?.submissionId, status);
     const tail = inbox.current.slice(1);
     replaceDrafts(tail);
-    setOpen(tail.length > 0);
     setError("");
     retry.current = null;
   }
 
-  const submit = async (
+  const deliver = async (
     raw: string,
     source: Draft["source"],
     submissionId?: string,
     nextVoice?: Draft,
-    provisional = false,
+    preview?: VoiceRevision,
   ): Promise<Delivery> => {
     const instruction = raw.trim();
-    if (!instruction || !run || !id || current.current.run !== run || current.current.id !== id || !active)
+    if (
+      !instruction ||
+      !run ||
+      !id ||
+      current.current.run !== run ||
+      current.current.id !== id ||
+      !(source === "capsule" ? capsuleActive : active)
+    )
       return "rejected";
-    if (source === "voice" && !provisional) speaking.current = false;
     const original = retry.current;
     // Usually the onset was acknowledged long before transcription. On a
     // slow link the final must not overtake that stop and get blocked by it.
@@ -323,13 +371,12 @@ export function useLiveTask({
     }
     if (
       waitingOnSpeech ||
-      (!ready && !(original?.command && api.host.recoverReceipt)) ||
+      (!configured && !(original?.command && api.host.recoverReceipt)) ||
       pending.current ||
-      (!provisional && source === "voice" && (original || error || (inbox.current.length && !nextVoice)))
+      (source === "voice" && (original || error || (inbox.current.length && !nextVoice)))
     ) {
-      if (source === "voice" && !provisional) {
+      if (source === "voice" && !preview) {
         replaceDrafts([...inbox.current.filter((item) => item.text.trim()), { text: instruction, source }]);
-        setOpen(true);
       }
       return "rejected";
     }
@@ -342,21 +389,36 @@ export function useLiveTask({
       nextVoice ?? original?.draft ?? (source === "field" ? inbox.current[0] : { text: instruction, source });
     if (!draft) return "rejected";
     const commandId = original?.commandId ?? newCommandId();
+    if (!original) onInstruction?.();
     const attempt: Instruction = original ?? {
       draft,
+      ...(preview ? { preview } : {}),
       commandId,
       ...(input ? { previousInput: { turnId: input.turnId, order: input.order } } : {}),
       ...(submissionId ? { submissionId } : {}),
       steering: agent?.state === "running" || agent?.state === "waiting",
       sentBefore: loop?.instructionsSent ?? 0,
     };
-    pending.current = commandId;
+    pending.current = attempt;
+    if (!original) delete utterance.current.frozen;
+    if (source !== "voice") cancelCandidate(utterance.current);
     voiceChain.current = standard && source === "voice" && !original ? "sending" : null;
     setBusy(true);
     setError("");
-    const valid = () => current.current.run === run && current.current.id === id && pending.current === commandId;
-    const retain = (status: "unknown" | "rejected", reason: string): Delivery => {
+    const valid = () => current.current.run === run && current.current.id === id && pending.current === attempt;
+    const retain = (status: "unknown" | "rejected", reason: string, code?: string): Delivery => {
       if (!valid()) return "unknown";
+      if (status === "rejected" && attempt.superseded) {
+        // Never put a cancelled preview or coalesced command back in front
+        // of its correction. A denial or a manual recovery breaks the chain.
+        const cancelled = code === "cancelled" || code === "live_input_cancelled";
+        voiceChain.current = cancelled && voiceChain.current === "sending" ? "starting" : null;
+        if (original) advance("rejected");
+        else if (inbox.current.includes(draft)) replaceDrafts(inbox.current.filter((item) => item !== draft));
+        if (!cancelled) setError(reason);
+        setVoiceCreate(null);
+        return status;
+      }
       voiceChain.current = null;
       setVoiceCreate(null);
       if (status === "rejected" && original?.submissionId) {
@@ -369,8 +431,7 @@ export function useLiveTask({
       // A definite capsule rejection restores the input in its own window.
       // Unknown delivery also exposes a way to check the original in Workbench.
       if (status === "unknown" || source !== "capsule") {
-        if (inbox.current[0] !== draft) replaceDrafts([draft, ...inbox.current]);
-        setOpen(true);
+        if (inbox.current[0] !== draft) replaceDrafts([draft, ...inbox.current.filter((item) => item !== draft)]);
       }
       setError(reason);
       return status;
@@ -378,7 +439,16 @@ export function useLiveTask({
     const unknown = () => retain("unknown", t("computer.liveTask.unknown"));
     try {
       if (standard) {
-        const context = { computerSessionId: id, computerLiveRunId: run, text: instruction, mentions: [] };
+        const context = {
+          computerSessionId: id,
+          computerLiveRunId: run,
+          ...(follow ? { computerLiveFollow: true } : {}),
+          ...(source === "voice" && loop?.standardPreview === true
+            ? { computerLiveSpeechPhase: preview ? ("preview" as const) : ("final" as const) }
+            : {}),
+          text: instruction,
+          mentions: [],
+        };
         const command: CommandOf<"agent.send" | "agent.create"> | undefined =
           original?.command ??
           (agent
@@ -388,23 +458,45 @@ export function useLiveTask({
               : undefined);
         if (!command || (original && !original.command)) return unknown();
         attempt.command = command;
+        const currentScope = () =>
+          api.host.scopeForResource?.(command.type === "agent.send" ? command.agentId : command.workspaceId);
+        const before = currentScope();
+        if (!original && before) attempt.scope = before;
+        const originalKey = attempt.scope && cacheScopeKey(attempt.scope);
+        const sameScope = () => {
+          const scope = currentScope();
+          return (scope ? cacheScopeKey(scope) : undefined) === originalKey;
+        };
+        if (!sameScope()) return unknown();
         if (command.type === "agent.create" && voiceChain.current === "sending") {
           setVoiceCreate({ workspaceId: command.workspaceId });
         }
         // Look up the exact original. A later draft can supersede that intent,
         // so a missing receipt is never permission to retransmit it.
-        let receipt = original ? await api.host.recoverReceipt?.(command) : null;
+        let receipt = original ? await api.host.recoverReceipt?.(command, undefined, original.scope) : null;
         if (!valid()) return "unknown";
+        if (!sameScope()) return unknown();
         if (!receipt) {
-          if (original && (inbox.current.length > 1 || api.host.recoverReceipt || original.draft.source === "capsule"))
+          if (
+            original &&
+            (original.preview ||
+              inbox.current.length > 1 ||
+              api.host.recoverReceipt ||
+              original.draft.source === "capsule")
+          )
             return unknown();
           const { type, commandId: cid, ...input } = command;
           receipt = await api.host.command(type, input, cid);
           if (!valid()) return "unknown";
+          if (!sameScope()) return unknown();
         }
         if (!receipt || receipt.commandId !== commandId || receipt.error?.code === "outcome_unknown") return unknown();
         if (receipt.status !== "accepted")
-          return retain("rejected", formatUserError(receipt.error ?? t("host.operation.failed"), t));
+          return retain(
+            "rejected",
+            formatUserError(receipt.error ?? t("host.operation.failed"), t),
+            receipt.error?.code,
+          );
         const agentId = receipt.result?.agentId ?? (command.type === "agent.send" ? command.agentId : undefined);
         if (command.type === "agent.create") {
           setVoiceCreate(
@@ -438,7 +530,9 @@ export function useLiveTask({
         if (!valid() || next.liveRunId !== run || next.sessionId !== id) return unknown();
         onStatus(next);
       }
-      if (!provisional && inbox.current[0] === draft) advance("accepted");
+      if (attempt.preview) attempt.preview.accepted = true;
+      if (inbox.current[0] === draft) advance("accepted");
+      else if (preview && inbox.current.includes(draft)) replaceDrafts(inbox.current.filter((item) => item !== draft));
       return "accepted";
     } catch (err) {
       if (
@@ -447,7 +541,7 @@ export function useLiveTask({
         err.code !== "outcome_unknown" &&
         [400, 401, 403, 404, 409, 413, 422, 429].includes(err.status)
       )
-        return retain("rejected", formatUserError(err, t));
+        return retain("rejected", formatUserError(err, t), err.code);
       return unknown();
     } finally {
       if (valid()) {
@@ -457,77 +551,16 @@ export function useLiveTask({
     }
   };
 
-  /**
-   * Admit a rolling voice phrase before the recognizer emits a final segment.
-   * This remains separate from the visible draft queue. The eventual final
-   * transcript still uses the normal correction path, so the preview can be
-   * replaced without replaying it as a second independent task.
-   */
-  function previewVoice(raw: string) {
-    const phrase = raw.trim();
-    const state = voicePreview.current;
-    if (
-      !phrase ||
-      phrase.length > LIVE_INPUT_LIMIT ||
-      !standard ||
-      !active ||
-      !ready ||
-      retry.current ||
-      error ||
-      voiceBacklogFull
-    ) {
-      if (!phrase || phrase.length > LIVE_INPUT_LIMIT) {
-        state.pending = "";
-        state.attempts = 0;
-        if (state.timer) {
-          clearTimeout(state.timer);
-          state.timer = null;
-        }
-      }
-      return;
-    }
-    const words = phrase.split(/\s+/u).filter(Boolean).length;
-    if (phrase.length < LIVE_VOICE_PREVIEW_MIN_CHARS || words < LIVE_VOICE_PREVIEW_MIN_WORDS) {
-      if (state.pending && phrase.length + 4 < state.pending.length) {
-        state.pending = "";
-        if (state.timer) {
-          clearTimeout(state.timer);
-          state.timer = null;
-        }
-      }
-      return;
-    }
-    if (state.sent && (phrase === state.sent || phrase.length < state.sent.length + 6)) return;
-    if (phrase === state.pending && state.timer) return;
-    state.pending = phrase;
-    if (state.timer) clearTimeout(state.timer);
-    state.attempts = 0;
-    const flush = () => {
-      state.timer = null;
-      const next = state.pending;
-      if (!next || next === state.sent || !active || !ready || retry.current || error || voiceBacklogFull) return;
-      if (pending.current || busy || onsets.current.size) {
-        if (state.attempts++ < 12) state.timer = setTimeout(flush, 120);
-        return;
-      }
-      state.sent = next;
-      state.pending = "";
-      void submit(next, "voice", undefined, { text: next, source: "voice" }, true);
-    };
-    state.timer = setTimeout(flush, LIVE_VOICE_PREVIEW_DELAY_MS);
+  function speechActive() {
+    return standard && active && !!run && !!id && current.current.run === run && current.current.id === id;
   }
 
-  function beginSpeech() {
-    if (!standard || !active || !run || !id || current.current.run !== run || current.current.id !== id) return;
-    voicePreview.current.sent = "";
-    voicePreview.current.pending = "";
-    voicePreview.current.attempts = 0;
-    if (voicePreview.current.timer) {
-      clearTimeout(voicePreview.current.timer);
-      voicePreview.current.timer = null;
-    }
-    speaking.current = true;
-    const pendingCommandId = pending.current ?? retry.current?.commandId;
+  // This notification has its own channel. Do not queue it behind the
+  // previous screenshot, receipt, recognizer endpoint or a debounce.
+  function freezeSpeech() {
+    const speech = utterance.current;
+    if (!run || !id || speech.frozen) return;
+    const pendingCommandId = pending.current?.commandId ?? retry.current?.commandId;
     const onset = computer.triggerBargeIn?.(id, "vad_speech_onset", undefined, {
       liveRunId: run,
       ...(pendingCommandId ? { pendingCommandId } : {}),
@@ -535,32 +568,163 @@ export function useLiveTask({
     if (!onset) return;
     onsets.current.add(onset);
     setInterrupting(true);
-    void onset
-      .catch(() => {})
+    speech.frozen = onset
+      .then((result) => result.ok && result.sessionId === id && !result.paused)
+      .catch(() => false)
+      .then((ok) => {
+        speech.interruptFailed = !ok;
+        return ok;
+      })
       .finally(() => {
         if (onsets.current.delete(onset) && !onsets.current.size) setInterrupting(false);
       });
   }
 
-  function continueVoice(listening: boolean) {
-    if (!listening) {
-      voicePreview.current.pending = "";
-      voicePreview.current.sent = "";
-      voicePreview.current.attempts = 0;
-      if (voicePreview.current.timer) {
-        clearTimeout(voicePreview.current.timer);
-        voicePreview.current.timer = null;
+  function beginSpeech() {
+    if (!speechActive()) return;
+    if (utterance.current.revision && pending.current?.preview === utterance.current.revision)
+      pending.current.superseded = true;
+    resetSpeech();
+    speaking.current = true;
+    freezeSpeech();
+  }
+
+  function recognize(raw: string, phase: "preview" | "final") {
+    const speech = utterance.current;
+    const revision = speech.revision;
+    const decision = decideLiveSpeech({
+      text: raw,
+      phase,
+      mode: session?.liveSubMode,
+      previous: revision?.draft.text,
+      previousTranscript: revision?.transcript,
+      firstPreview: loop?.standardPreview ? speech.firstPreview : undefined,
+      accepted: revision?.accepted ? revision.draft.text : undefined,
+    });
+    if (decision.interrupt) {
+      delete speech.revision;
+      const issued = pending.current ?? retry.current;
+      if (issued?.draft.source === "voice") issued.superseded = true;
+      freezeSpeech();
+      // A stop cancels the voice backlog. In Act, never concatenate
+      // superseded actions with a correction. Keep manual/recovery drafts.
+      const supersedes = decision.action === "stop" || revision || decision.text !== raw.trim();
+      if (voiceChain.current && !retry.current && (supersedes || session?.liveSubMode !== "guide")) {
+        const remaining = inbox.current.filter((item) => item.source !== "voice" || item === pending.current?.draft);
+        if (remaining.length !== inbox.current.length) replaceDrafts(remaining);
       }
     }
-    if (listening && ready && standard && open === null && !inbox.current.length && !error) {
-      setOpen(false);
+    return decision;
+  }
+
+  function flushPreview() {
+    const speech = utterance.current;
+    const { candidate } = speech;
+    if (!candidate || speech.timer || pending.current || onsets.current.size || awaitingVoiceAgent) return;
+    if (
+      !speechActive() ||
+      !ready ||
+      candidate.mode !== session?.liveSubMode ||
+      candidate.targetId !== session?.targetId ||
+      (candidate.queued && !voiceChain.current) ||
+      !computer.triggerBargeIn ||
+      speech.interruptFailed ||
+      retry.current ||
+      error ||
+      inbox.current.length ||
+      (voiceChain.current === "accepted" && (agent?.id !== accepted?.agentId || !accepted?.turnId))
+    ) {
+      cancelCandidate(speech);
+      return;
     }
+    const draft: Draft = { text: candidate.text, source: "voice" };
+    delete speech.candidate;
+    speech.revision = { draft, transcript: speech.heard, accepted: false };
+    if (loop?.standardPreview && candidate.mode === "act") speech.firstPreview ??= draft.text;
+    void deliver(draft.text, "voice", undefined, draft, speech.revision);
+  }
+
+  // A timer runs against the current run, recipient, permissions and draft.
+  // Receipts and onset acknowledgements wake a blocked preview without polling.
+  const flushAfterDelay = useEffectEvent(flushPreview);
+  function previewVoice(raw: string, catchingUp = false) {
+    if (!speechActive()) return;
+    const phrase = raw.trim();
+    // An empty interim can precede a final. Preserve its receipt until a
+    // final or a fresh phrase actually arrives (including VAD-less clients).
+    if (phrase && !utterance.current.heard && utterance.current.revision) beginSpeech();
+    const speech = utterance.current;
+    if (phrase === speech.heard && catchingUp === !!speech.catchingUp) return;
+    speech.heard = phrase;
+    speech.catchingUp = catchingUp;
+    if (!phrase) return cancelCandidate(speech);
+    speaking.current = true;
+    // Keep interruption immediate. A delayed transcript may revoke work,
+    // but it cannot start or queue an action until the current audio agrees.
+    const decision = recognize(phrase, "preview");
+    if (
+      catchingUp ||
+      decision.action !== "submit" ||
+      retry.current ||
+      error ||
+      voiceBacklogFull ||
+      (pending.current && !voiceChain.current) ||
+      (inbox.current.length && !voiceChain.current)
+    )
+      return cancelCandidate(speech);
+    // Harmless recognizer updates must not keep pushing back the deadline.
+    if (speech.candidate && !decision.interrupt && sameLiveSpeech(speech.candidate.text, decision.text)) return;
+    cancelCandidate(speech);
+    speech.candidate = {
+      text: decision.text,
+      mode: session?.liveSubMode,
+      targetId: session?.targetId,
+      queued: !!pending.current,
+    };
+    if (!decision.delayMs) return flushPreview();
+    speech.timer = setTimeout(() => {
+      speech.timer = undefined;
+      if (speech === utterance.current) flushAfterDelay();
+    }, decision.delayMs);
+  }
+
+  async function submit(raw: string, source: Draft["source"], submissionId?: string): Promise<Delivery> {
+    if (source !== "voice") return deliver(raw, source, submissionId);
+    if (!speechActive()) return "rejected";
+    speaking.current = false;
+    const decision = recognize(raw, "final");
+    const { revision, frozen } = utterance.current;
+    resetSpeech();
+    if (decision.action === "stop") {
+      const confirmed = await frozen;
+      if (!confirmed && speechActive() && !retry.current) setError(t("computer.liveTask.deliveryFailed"));
+      return confirmed ? "accepted" : "unknown";
+    }
+    if (decision.action === "duplicate") return "accepted";
+    if (decision.action === "wait") {
+      if (decision.text) replaceDrafts([...inbox.current, { text: decision.text, source }]);
+      return "rejected";
+    }
+    if (revision) {
+      // The final beat the receipt. Retain it for review on rejection or
+      // recovery, but remove only this exact draft on confirmed acceptance.
+      if (!inbox.current.includes(revision.draft)) replaceDrafts([...inbox.current, revision.draft]);
+      return "unknown";
+    }
+    return deliver(decision.text, source);
+  }
+
+  function continueVoice(listening: boolean, finalizing = false) {
     if (!listening || !active || !standard || retry.current || error) {
+      // A mic flush can still yield the final for the last accepted preview.
+      if (!active || !standard || (!listening && !finalizing)) resetSpeech();
+      else cancelCandidate(utterance.current);
       voiceChain.current = null;
       speaking.current = false;
       if (voiceCreate) setVoiceCreate(null);
       return;
     }
+    flushPreview();
     const queued = inbox.current;
     if (
       pending.current ||
@@ -590,7 +754,7 @@ export function useLiveTask({
     }
     const next: Draft = { text, source: "voice" };
     replaceDrafts([next]);
-    void submit(text, "voice", undefined, next);
+    void deliver(text, "voice", undefined, next);
   }
 
   function submitCapsule(raw: string, submissionId?: string) {
@@ -598,11 +762,10 @@ export function useLiveTask({
       if (submissions.current.has(submissionId)) return;
       submissions.current.add(submissionId);
     }
-    void submit(raw, "capsule", submissionId).then((status) => resolveCapsule(submissionId, status));
+    void deliver(raw, "capsule", submissionId).then((status) => resolveCapsule(submissionId, status));
   }
 
   function openTask() {
-    setOpen(true);
     requestAnimationFrame(() => {
       if (current.current.run !== run || current.current.id !== id) return;
       if (standard && !ready && pickButton.current && !pickButton.current.disabled) pickButton.current.focus();
@@ -618,8 +781,8 @@ export function useLiveTask({
 
   function selectAgent(anchor: HTMLElement) {
     if (!workspaceId || !id || !currentRun()) return;
-    const available = (executorCatalog ?? api.host.getState().executors).filter(
-      (e) => e.capabilities.imageInput === true,
+    const available = (executorCatalog ?? api.host.getState().executors).filter((e) =>
+      supportsLiveObservations(e.id, e.capabilities),
     );
     const choices = (agents ?? []).filter(
       (a) =>
@@ -629,6 +792,7 @@ export function useLiveTask({
       if (!currentRun() || !id || !workspaceId) return;
       manualSelection.current = true;
       voiceChain.current = null;
+      cancelCandidate(utterance.current);
       if (bound) {
         // Rebinding a shared task requires fresh consent. Cancellation leaves the original intact.
         openComputerWizard(api, {
@@ -652,7 +816,7 @@ export function useLiveTask({
       setError("");
     }
     const create = (exec: ExecutorInfo) => {
-      const prefs = api.ui.getState().prefs.composer;
+      const prefs = readComposerMemory(api, workspaceId);
       const { model, effort, fast } = resolvePreferredModelConfig({ prefs, exec, workspaceId });
       const permissionMode = resolvePermission({
         prefs: permissionPrefs,
@@ -709,6 +873,7 @@ export function useLiveTask({
   const pickModel: ModelChipProps["onPick"] = (change) => {
     if (!id || !currentRun() || !executorInfo) return;
     voiceChain.current = null;
+    cancelCandidate(utterance.current);
     if (!agent && template && !selected) {
       const store = useComputerDestStore.getState();
       const latest = store.liveDrafts[id];
@@ -741,38 +906,30 @@ export function useLiveTask({
     });
   };
 
-  function toggle() {
-    if (!expanded) requestAnimationFrame(() => field.current?.focus());
-    setOpen(!expanded);
-  }
   const scope = [hostName, session?.target.label].filter(Boolean).join(" · ");
-  const explanation = !run
+  const problem = !run
     ? t("computer.liveTask.update")
-    : standard
-      ? unavailable
-        ? t("computer.liveTask.unsupported")
-        : t("computer.liveTask.saved")
-      : t("computer.liveBar.tierRealtime");
+    : standard && unavailable
+      ? t("computer.liveTask.unsupported")
+      : null;
   const degraded = loop?.degradedReason;
   const fallback =
     degraded === "realtime_connect_failed_using_standard_mode" ||
     degraded === "realtime_direct_disabled_by_policy" ||
     (standard && loop?.requestedProvider !== "auto" && loop?.requestedProvider !== "standard_agent");
-  // Keep a draft, a user-opened field and recovery messages visible across rotation.
-  const expanded =
-    open ??
-    (standard &&
-      !accepted &&
-      !loop?.instructionsSent &&
-      (!compact || !!text || !!error || fallback || unavailable || missing));
   const uncertain = retry.current !== null;
   const checkOnly =
     uncertain &&
     standard &&
-    (drafts.length > 1 || !!api.host.recoverReceipt || retry.current?.draft.source === "capsule");
+    (!!retry.current?.preview ||
+      drafts.length > 1 ||
+      !!api.host.recoverReceipt ||
+      retry.current?.draft.source === "capsule");
   const canSend =
     (ready || (active && checkOnly && !!api.host.recoverReceipt)) &&
     !busy &&
+    (!retry.current?.preview || !!api.host.recoverReceipt) &&
+    text.trim().length <= LIVE_INPUT_LIMIT &&
     !!text.trim() &&
     !(uncertain && !standard && drafts.length > 1);
   const discardLabel = [t("draft.discardSaved"), text].filter(Boolean).join(" · ");
@@ -831,7 +988,7 @@ export function useLiveTask({
     </div>
   );
   const panel =
-    expanded && loop?.running && enabled && !session?.preempted && loop.state !== "paused" ? (
+    loop?.running && enabled && !session?.preempted && loop.state !== "paused" ? (
       <form
         className="comp-live-task"
         data-testid="computer-live-task"
@@ -840,12 +997,11 @@ export function useLiveTask({
           if (canSend) void submit(text, "field");
         }}
       >
-        {modelPicker}
         <div className="comp-live-task-field">
+          <Icon name="keyboard" cls="comp-live-keyboard" />
           <input
             ref={field}
             onFocus={() => {
-              setOpen(true);
               if (ready && !busy && !uncertain) warmLiveAgent(api.host, session, loop, accepted?.agentId);
             }}
             value={text}
@@ -854,10 +1010,11 @@ export function useLiveTask({
             readOnly={uncertain}
             placeholder={t("computer.liveTask.placeholder")}
             aria-label={t("computer.liveTask.placeholder")}
+            aria-describedby={feedbackId}
             onChange={(e) => {
               if (uncertain) return;
               voiceChain.current = null;
-              setOpen(true);
+              cancelCandidate(utterance.current);
               const value = e.currentTarget.value;
               replaceDrafts(
                 !value && inbox.current.length <= 1
@@ -871,7 +1028,7 @@ export function useLiveTask({
               if (e.nativeEvent.isComposing || e.keyCode === 229) return;
               if (e.key === "Escape") {
                 e.preventDefault();
-                setOpen(false);
+                e.currentTarget.blur();
               }
             }}
           />
@@ -905,54 +1062,31 @@ export function useLiveTask({
             )}
           </button>
         </div>
-        {drafts[1] ? (
-          <div className="comp-live-task-head" data-testid="live-held-drafts">
-            <span className="ell" role="status" title={drafts[1].text}>
-              {t("queue.headerHeld", { n: drafts.length - 1 })} · {drafts[1].text}
-            </span>
-          </div>
-        ) : null}
-        {error ? (
-          <div role="alert" className="comp-live-task-error">
-            {error}
-          </div>
-        ) : null}
-        <div className="comp-live-task-info" role="status">
-          {fallback ? `${t("computer.liveTask.fallback")} ` : ""}
-          {explanation}
-        </div>
-        {loop.framesCaptured !== undefined && (loop.framesCaptured > 0 || loop.captureFailures || loop.sendFailures) ? (
-          <Disclosure
-            className="comp-live-metrics"
-            summary={t("computer.liveTask.counts", { sent: loop.framesSent, captured: loop.framesCaptured })}
-          >
-            <div className="comp-live-task-info">
-              {t("computer.liveStats.deliveries", {
-                responses: loop.responsesReceived ?? 0,
-                failures: (loop.captureFailures ?? 0) + (loop.sendFailures ?? 0) + (loop.toolFailures ?? 0),
-                dropped: loop.framesDropped ?? 0,
-              })}
+        <div id={feedbackId} className="comp-live-task-feedback">
+          {drafts[1] ? (
+            <div className="comp-live-task-head" data-testid="live-held-drafts">
+              <span className="ell" role="status" title={drafts[1].text}>
+                {t("queue.headerHeld", { n: drafts.length - 1 })} · {drafts[1].text}
+              </span>
             </div>
-            {!standard ? (
-              <div className="comp-live-task-info">
-                {t("computer.liveStats.audio", { sent: loop.audioChunksSent, received: loop.audioChunksReturned ?? 0 })}
-              </div>
-            ) : null}
-            <dl className="comp-live-timing-list">
-              {(["capture", "feedback", "tool", "changedFrame", "interrupt"] as const).map((stage) => {
-                const timing = loop.timings?.[stage];
-                return (
-                  <div key={stage}>
-                    <dt>{t(`computer.liveStats.${stage}`)}</dt>
-                    <dd className="num">
-                      {timing ? `P50 ${timing.p50Ms} · P95 ${timing.p95Ms} ms (n=${timing.samples})` : "—"}
-                    </dd>
-                  </div>
-                );
-              })}
-            </dl>
-          </Disclosure>
-        ) : null}
+          ) : null}
+          {error ? (
+            <div role="alert" className="comp-live-task-error">
+              {error}
+            </div>
+          ) : null}
+          {problem || fallback ? (
+            <div className="comp-live-task-info" role="status">
+              {problem || t("computer.liveTask.fallback")}
+            </div>
+          ) : null}
+          {standard && !problem && !uncertain && !error && text.trim() ? (
+            <div className="comp-live-sharing-note">
+              <Icon name="lock" cls="sm" />
+              {sharingNotice}
+            </div>
+          ) : null}
+        </div>
       </form>
     ) : null;
   const handoff =
@@ -984,12 +1118,15 @@ export function useLiveTask({
   const progressLabel = progress();
   return {
     ready,
+    capsuleReady,
+    sharingNotice,
     canStart,
     modelPicker,
-    canSelectAgent: active && standard && !ready && !configuring,
+    canSelectAgent: capsuleActive && standard && !configured && !configuring,
     standard,
-    expanded,
-    toggle,
+    needsRecipient: standard && (!recipientReady || unavailable || missing),
+    hasError: Boolean(error),
+    hasDraft: Boolean(text.trim()),
     panel,
     submit,
     submitCapsule,

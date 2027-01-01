@@ -1,14 +1,18 @@
 // First-class Delegation Handoff Card used both in Companion conversation stream
 // and in the flat right panel (Outbound / Inbound delegation sections).
 import type { CompanionDelegation, CompanionSummary } from "@ramulus/core";
-import { DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
-import { useState } from "react";
+import { companionFsWorkspaceId, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
+import { canAnimateStage } from "../shell/stage-motion.ts";
+import { motionTime } from "../ui/gesture-motion.ts";
+import { fileKey } from "../workbench/keys.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { CompanionTabButton } from "./CompanionTabButton.tsx";
 import {
   type CompanionDelegationTarget,
   rawCompanionId,
@@ -108,6 +112,36 @@ export function CompanionDelegationCard({
     delegation.status === "running" ||
     delegation.status === "needs_input";
   const needsInput = delegation.status === "needs_input";
+  const card = useRef<HTMLElement>(null);
+  const pending = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    const finished = pending.current === delegation.delegationId && delegation.status === "completed";
+    pending.current = active ? delegation.delegationId : null;
+    const el = card.current;
+    if (!finished || !el || el.closest("[inert]") || !canAnimateStage()) return;
+    const style = getComputedStyle(el);
+    const duration = motionTime(style, "--motion-overlay", 220);
+    const easing = style.getPropertyValue("--ease-expo").trim() || "ease-out";
+    for (const part of el.querySelectorAll<HTMLElement>(".companion-del-result, .companion-del-artifacts")) {
+      part.animate(
+        [
+          { opacity: 0.55, translate: "0 -6px" },
+          { opacity: 1, translate: "0 0" },
+        ],
+        { duration, easing },
+      );
+    }
+    el.querySelector<HTMLElement>(
+      '.companion-del-av-btn:last-of-type .companion-avatar:not([data-temperament="still"])',
+    )?.animate(
+      [
+        { rotate: "0deg", translate: "0 0" },
+        { rotate: "-6deg", translate: "0 2px" },
+        { rotate: "0deg", translate: "0 0" },
+      ],
+      { duration: motionTime(style, "--motion-sheet", 300), easing },
+    );
+  }, [active, delegation.delegationId, delegation.status]);
 
   const transportLabel =
     delegation.transportMode === "local"
@@ -142,6 +176,7 @@ export function CompanionDelegationCard({
 
   return (
     <section
+      ref={card}
       className={`companion-del-card is-${variant}`}
       data-status={delegation.status}
       data-tone={tone}
@@ -188,7 +223,7 @@ export function CompanionDelegationCard({
           </div>
         </div>
         <span className="companion-del-pill" data-tone={tone}>
-          {active && !needsInput ? <span className="companion-del-dot is-live" aria-hidden="true" /> : null}
+          {tone === "ok" ? <Icon name="check" cls="xs" /> : null}
           <span>{t(`companion.delegate.status.${delegation.status}`)}</span>
         </span>
       </header>
@@ -221,13 +256,20 @@ export function CompanionDelegationCard({
                 type="text"
                 className="input companion-del-reply-input"
                 value={replyText}
-                placeholder={t("companion.delegate.replyPlaceholder")}
+                aria-label={t("companion.delegate.reply")}
+                aria-description={t("companion.delegate.replyPlaceholder")}
+                placeholder={t("companion.delegate.reply")}
                 disabled={replyBusy}
                 onChange={(e) => setReplyText(e.target.value)}
               />
-              <button type="submit" className="btn xs primary" disabled={!replyText.trim() || replyBusy}>
-                {replyBusy ? <span className="spin" /> : <Icon name="arrowUp" cls="xs" />}
-                <span>{t("common.send")}</span>
+              <button
+                type="submit"
+                className="btn primary"
+                aria-label={t("common.send")}
+                data-tip={t("common.send")}
+                disabled={!replyText.trim() || replyBusy}
+              >
+                {replyBusy ? <span className="spin" /> : <Icon name="arrowUp" cls="sm" />}
               </button>
             </form>
           ) : null}
@@ -238,15 +280,20 @@ export function CompanionDelegationCard({
       {delegation.resultArtifacts.length > 0 ? (
         <div className="companion-del-artifacts">
           {delegation.resultArtifacts.map((art) => (
-            <button
+            <CompanionTabButton
               key={`${art.sha256}:${art.name}`}
-              type="button"
+              tabKey={
+                variant === "panel" && onOpenArtifact
+                  ? fileKey(companionFsWorkspaceId(currentCompanionId), art.immutableRelPath)
+                  : undefined
+              }
+              dragTitle={art.name}
               className="companion-ref-pill"
               onClick={() => onOpenArtifact?.(art.immutableRelPath, art.name)}
             >
               <Icon name="file" cls="xs" />
               <span className="ell">{art.name}</span>
-            </button>
+            </CompanionTabButton>
           ))}
         </div>
       ) : null}

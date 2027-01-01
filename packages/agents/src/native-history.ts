@@ -9,6 +9,7 @@ import {
   isExternalBootstrapEnvelope,
   type NativeHistoryToolSummary,
   type NativeHistoryTurn,
+  type RuntimeModel,
   type ScannedNativeSession,
   sanitizeNativeTitle,
   stripInjectedPromptEnvelopes,
@@ -490,9 +491,50 @@ function extractAcpToolContent(content: unknown): { text: string; files: string[
   };
 }
 
-function reconstructPiActiveEntries(rawEntries: readonly JsonObject[]): JsonObject[] {
-  if (rawEntries.length === 0) return [];
+// Pi appends a new user entry for each steer. Only link inputs on an
+// uninterrupted parent chain ending in an explicit assistant outcome. A
+// branch, context edit or missing record must not move a result to a new call.
+function piSteeringEntries(rawEntries: readonly JsonObject[], activeEntries: readonly JsonObject[]) {
+  const steers = new Set<JsonObject>();
+  const active = new Set(activeEntries);
+  const seen = new Set<string>();
+  let previousId = "";
+  let open = false;
+  let pending: JsonObject[] = [];
+  for (const entry of rawEntries) {
+    const id = str(entry.id);
+    if (id && seen.has(id)) return new Set<JsonObject>();
+    if (id) seen.add(id);
+    if (!previousId || str(entry.parentId) !== previousId) {
+      open = false;
+      pending = [];
+    }
+    previousId = id;
+    if (!id || !active.has(entry) || entry.type !== "message") {
+      open = false;
+      pending = [];
+      continue;
+    }
+    const message = obj(entry.message);
+    if (message.role === "user" && extractPlainTextBlocks(message.content, new Set(["text"])).trim()) {
+      if (open) pending.push(entry);
+      open = true;
+      continue;
+    }
+    if (message.role === "toolResult") continue;
+    if (message.role === "assistant") {
+      if (message.stopReason === "toolUse") continue;
+      if (["stop", "aborted", "error"].includes(str(message.stopReason))) {
+        for (const steer of pending) steers.add(steer);
+      }
+    }
+    open = false;
+    pending = [];
+  }
+  return steers;
+}
 
+function reconstructPiActiveEntries(rawEntries: readonly JsonObject[], nativeId?: string) {
   const headerEntries: JsonObject[] = [];
   const treeEntries: JsonObject[] = [];
   const byId = new Map<string, JsonObject>();
@@ -610,7 +652,17 @@ function reconstructPiActiveEntries(rawEntries: readonly JsonObject[]): JsonObje
     if (id && deletedIds.has(id)) continue;
     filtered.push((id && replacedEntries.get(id)) || entry);
   }
-  return filtered;
+  const session = headerEntries.length === 1 ? str(headerEntries[0]?.id) : "";
+  // An unresolved parent at the root also covers a cycle cut by the visited set.
+  const steers =
+    session &&
+    rawEntries[0] === headerEntries[0] &&
+    (!nativeId || session === nativeId) &&
+    hasParentLink &&
+    !str(activeChain[0]?.parentId)
+      ? piSteeringEntries(rawEntries, filtered)
+      : new Set<JsonObject>();
+  return { entries: filtered, steers };
 }
 
 function extractPathsFromObject(input: JsonObject): string[] {
@@ -726,6 +778,25 @@ function formatToolTitle(name: string, kind: ToolKind, input: JsonObject, files:
 // Stateful transcript collector shared by incremental indexing & pagination
 // ---------------------------------------------------------------------------
 
+/** A start item, output preview or parent turn status is not a tool result. */
+export function codexHistoryToolStatus(item: JsonObject): NativeHistoryToolSummary["status"] {
+  const status = str(item.status).toLowerCase();
+  const exitCode = num(item.exit_code ?? item.exitCode);
+  if (
+    status === "failed" ||
+    status === "error" ||
+    status === "declined" ||
+    item.success === false ||
+    item.error ||
+    item.failure ||
+    obj(item.result).isError === true ||
+    (exitCode !== null && exitCode !== 0)
+  )
+    return "failed";
+  if (status && status !== "completed" && status !== "succeeded" && status !== "success") return "unknown";
+  return status || item.success === true || exitCode === 0 || item.result != null ? "completed" : "unknown";
+}
+
 interface MutableTool {
   callId: string;
   toolKind: ToolKind;
@@ -745,6 +816,12 @@ interface MutableError {
 }
 
 interface MutableTurn {
+  nativeTurnId?: string;
+  nativeTurnAnchors?: string[];
+  nativeEntryId?: string;
+  userInputs?: string[];
+  incomplete?: boolean;
+  runtimeModel?: RuntimeModel;
   turnIndex: number;
   isContinuation: boolean;
   userText: string;
@@ -759,6 +836,8 @@ interface MutableTurn {
 }
 
 class NativeTranscriptCollector {
+  private pendingCodexModel: RuntimeModel | null = null;
+  private pendingCodexTurnId = "";
   readonly executor: NativeDiskExecutor;
   nativeId: string;
   cwd: string | null;
@@ -822,10 +901,10 @@ class NativeTranscriptCollector {
   finalize(): void {
     if (this.executor !== "pi" || this.piFinalized || this.piBufferedEntries.length === 0) return;
     this.piFinalized = true;
-    const activeEntries = reconstructPiActiveEntries(this.piBufferedEntries);
+    const { entries, steers } = reconstructPiActiveEntries(this.piBufferedEntries, this.nativeId);
     this.piBufferedEntries = [];
-    for (const entry of activeEntries) {
-      this.applyPiEntry(entry, false);
+    for (const entry of entries) {
+      this.applyPiEntry(entry, false, steers.has(entry));
     }
   }
 
@@ -858,13 +937,17 @@ class NativeTranscriptCollector {
     }
   }
 
-  private startTurn(userText: string, timestamp: number | null): MutableTurn {
+  private startTurn(userText: string, timestamp: number | null, nativeEntryId = ""): MutableTurn {
     const trimmed = userText.trim();
     if (!this.firstUserPrompt && trimmed) this.firstUserPrompt = trimmed;
     this.nextTurnNumber += 1;
+    const observed = this.pendingCodexModel;
+    this.pendingCodexModel = null;
     const turn: MutableTurn = {
       turnIndex: this.nextTurnNumber,
       isContinuation: false,
+      ...(observed ? { runtimeModel: observed } : {}),
+      ...(nativeEntryId ? { nativeEntryId } : {}),
       userText: trimmed,
       assistantParts: [],
       reasoningParts: [],
@@ -872,7 +955,7 @@ class NativeTranscriptCollector {
       toolById: new Map(),
       errors: [],
       model: this.model,
-      status: "completed",
+      status: "unknown",
       timestamp,
     };
     this.turns.push(turn);
@@ -892,7 +975,7 @@ class NativeTranscriptCollector {
       toolById: new Map(),
       errors: [],
       model: this.model,
-      status: "completed",
+      status: "unknown",
       timestamp,
     };
     this.turns.push(turn);
@@ -922,7 +1005,7 @@ class NativeTranscriptCollector {
       callId: tool.callId,
       toolKind: tool.toolKind,
       title: tool.title,
-      status: tool.status ?? "completed",
+      status: tool.status ?? "unknown",
       files: tool.files,
       diffSummary: tool.diffSummary ?? null,
       outputPreview: tool.outputPreview ?? null,
@@ -935,13 +1018,16 @@ class NativeTranscriptCollector {
 
   private findToolById(callId: string): MutableTool | undefined {
     if (!callId) return undefined;
-    const inCurrent = this.currentTurn?.toolById.get(callId);
-    if (inCurrent) return inCurrent;
-    for (let i = this.turns.length - 1; i >= 0; i -= 1) {
-      const found = this.turns[i]?.toolById.get(callId);
-      if (found) return found;
+    // A late result or reused call ID may never close an operation in another turn.
+    return this.currentTurn?.toolById.get(callId);
+  }
+
+  private recordToolResult(tool: MutableTool, status: MutableTool["status"]): void {
+    if (status === "unknown") return;
+    if (tool.status !== "unknown" && tool.status !== status && this.currentTurn) {
+      this.currentTurn.incomplete = true;
     }
-    return undefined;
+    tool.status = status;
   }
 
   ingestLine(line: string, metadataOnly = false): void {
@@ -1020,7 +1106,7 @@ class NativeTranscriptCollector {
       const content = obj(entry.message).content;
       if (typeof content === "string") {
         const trimmed = content.trim();
-        if (trimmed) this.startTurn(trimmed, ts);
+        if (trimmed) this.startTurn(trimmed, ts, str(entry.uuid));
         return;
       }
       if (!Array.isArray(content)) return;
@@ -1039,7 +1125,9 @@ class NativeTranscriptCollector {
           const outText = extractPlainTextBlocks(block.content, new Set(["text"]));
           const tool = this.findToolById(callId);
           if (tool) {
-            tool.status = isError ? "failed" : "completed";
+            if (isError || block.content != null || block.is_error === false) {
+              this.recordToolResult(tool, isError ? "failed" : "completed");
+            }
             if (outText.trim()) tool.outputPreview = capHeadTail(outText.trim(), 8192, 4096);
           }
           if (isError) {
@@ -1059,7 +1147,7 @@ class NativeTranscriptCollector {
       }
 
       if (userParts.length > 0) {
-        this.startTurn(userParts.join("\n"), ts);
+        this.startTurn(userParts.join("\n"), ts, str(entry.uuid));
       }
       return;
     }
@@ -1071,6 +1159,17 @@ class NativeTranscriptCollector {
       const content = msg.content;
       const turn = this.ensureTurn(ts);
       if (model) turn.model = model;
+      // Claude emits a fresh assistant UUID after each tool exchange. The Host
+      // may have disconnected at any one of those native anchors.
+      const uuid = str(entry.uuid);
+      if (uuid && uuid !== turn.nativeTurnId) {
+        if (turn.nativeTurnId) {
+          turn.nativeTurnAnchors ??= [];
+          turn.nativeTurnAnchors.push(turn.nativeTurnId);
+        }
+        turn.nativeTurnId = uuid;
+      }
+      if (turn.status !== "failed") turn.status = msg.stop_reason === "end_turn" ? "completed" : "unknown";
 
       if (typeof content === "string") {
         if (content.trim()) turn.assistantParts.push(content);
@@ -1136,6 +1235,37 @@ class NativeTranscriptCollector {
     }
   }
 
+  private codexUser(source: "event_msg" | "response_item", text: string, ts: number | null, payload: JsonObject): void {
+    if (!text || isCodexBootstrapText(text)) return;
+    const turnId = str(payload.turn_id) || str(payload.turnId) || this.pendingCodexTurnId;
+    const entryId = str(payload.id) || str(payload.item_id);
+    const current = this.currentTurn;
+    const sameTurn = current && current.status === "unknown" && (!turnId || turnId === current.nativeTurnId);
+    // Rollouts often echo a message once in each stream. Consume only one
+    // mirror, so an identical later instruction remains a distinct input.
+    if (
+      sameTurn &&
+      this.lastCodexUserSource &&
+      this.lastCodexUserSource !== source &&
+      (current.userInputs?.at(-1) ?? current.userText) === text
+    ) {
+      if (entryId && !current.userInputs) current.nativeEntryId ??= entryId;
+      this.lastCodexUserSource = null;
+      return;
+    }
+    this.lastCodexUserSource = source;
+    this.lastCodexAssistantSource = null;
+    if (sameTurn && current.nativeTurnId) {
+      current.userInputs ??= [current.userText];
+      current.userInputs.push(text);
+      current.userText += `\n${text}`;
+      return;
+    }
+    const turn = this.startTurn(text, ts, entryId);
+    this.pendingCodexTurnId = "";
+    if (turnId) turn.nativeTurnId = turnId;
+  }
+
   private ingestCodex(entry: JsonObject, metadataOnly: boolean): void {
     const type = str(entry.type);
     const payload = obj(entry.payload);
@@ -1144,6 +1274,7 @@ class NativeTranscriptCollector {
 
     if (type === "session_meta") {
       const id = str(payload.id) || str(payload.session_id);
+      if (id && this.nativeId && id !== this.nativeId) this.malformedLines++;
       if (id && !this.nativeId) this.nativeId = id;
       const cwd = str(payload.cwd);
       if (cwd) this.cwd = cwd;
@@ -1152,8 +1283,26 @@ class NativeTranscriptCollector {
       return;
     }
 
+    const pType = str(payload.type);
+    const turnId = str(payload.turn_id) || str(payload.turnId);
+    if (
+      !metadataOnly &&
+      (type === "turn_context" || (type === "event_msg" && (pType === "task_started" || pType === "turn_started")))
+    ) {
+      if (!turnId || turnId !== this.currentTurn?.nativeTurnId || this.currentTurn.status !== "unknown") {
+        if (this.currentTurn && this.currentTurn.status === "unknown") this.currentTurn.incomplete = true;
+        this.pendingCodexTurnId = turnId || this.pendingCodexTurnId;
+        this.currentTurn = null;
+        this.lastCodexUserSource = null;
+        this.lastCodexAssistantSource = null;
+      }
+      if (type === "event_msg") return;
+    }
     if (type === "turn_context") {
-      const model = str(payload.model);
+      const model = str(payload.model).trim();
+      // The session metadata can outlive a turn. Only the next user turn
+      // consumes this exact record, including when a page lacks a context.
+      this.pendingCodexModel = model ? { model, effort: str(payload.effort).trim() || null } : null;
       if (model) this.model = model;
       const cwd = str(payload.cwd);
       if (cwd && !this.cwd) this.cwd = cwd;
@@ -1162,21 +1311,28 @@ class NativeTranscriptCollector {
 
     if (metadataOnly) return;
 
+    if (type === "response_item" && pType === "message" && payload.role === "user") {
+      this.codexUser("response_item", extractCodexUserMessageText(payload.content).trim(), ts, payload);
+      return;
+    }
+    if (type === "event_msg" && pType === "user_message") {
+      const text = (str(payload.message) || str(payload.text) || extractCodexUserMessageText(payload.content)).trim();
+      this.codexUser("event_msg", text, ts, payload);
+      return;
+    }
+
+    const current = this.currentTurn;
+    if (current && turnId) {
+      if (current.nativeTurnId && current.nativeTurnId !== turnId) {
+        current.incomplete = true;
+        return;
+      }
+      current.nativeTurnId = turnId;
+    }
     if (type === "response_item") {
-      const pType = str(payload.type);
+      this.lastCodexUserSource = null;
       if (pType === "message") {
         const role = str(payload.role);
-        if (role === "user") {
-          const text = extractCodexUserMessageText(payload.content);
-          if (!text) return;
-          if (this.lastCodexUserSource === "event_msg" && this.currentTurn?.userText === text) {
-            return;
-          }
-          this.lastCodexUserSource = "response_item";
-          this.lastCodexAssistantSource = null;
-          this.startTurn(text, ts);
-          return;
-        }
         if (role === "assistant") {
           const text = extractPlainTextBlocks(payload.content, new Set(["output_text", "text"])).trim();
           if (!text) return;
@@ -1257,8 +1413,9 @@ class NativeTranscriptCollector {
             ? payload.output
             : extractPlainTextBlocks(payload.output, new Set(["text", "output_text"]));
         const tool = this.findToolById(callId);
-        let failed = false;
-        const directExitCode = num(payload.exit_code ?? obj(payload.metadata).exit_code);
+        const outcome = codexHistoryToolStatus(payload);
+        let failed = outcome === "failed" || payload.is_error === true;
+        const directExitCode = num(payload.exit_code ?? payload.exitCode ?? obj(payload.metadata).exit_code);
         if (directExitCode !== null && directExitCode !== 0) {
           failed = true;
         } else if (output) {
@@ -1271,7 +1428,17 @@ class NativeTranscriptCollector {
           }
         }
         if (tool) {
-          tool.status = failed ? "failed" : "completed";
+          // A command can yield output while its process is still running.
+          // Wait for a terminal result on this call before certifying it.
+          const partial = /^Process running with session ID \S+/mu.test(output);
+          if (failed) {
+            this.recordToolResult(tool, "failed");
+          } else if (
+            outcome === "completed" ||
+            (payload.status == null && !partial && (payload.output != null || directExitCode === 0))
+          ) {
+            this.recordToolResult(tool, "completed");
+          }
           if (output.trim()) tool.outputPreview = capHeadTail(output.trim(), 8192, 4096);
         }
         if (failed) {
@@ -1304,6 +1471,7 @@ class NativeTranscriptCollector {
         this.addTool(turn, {
           callId: str(payload.call_id) || str(payload.id),
           toolKind: classified.toolKind,
+          status: codexHistoryToolStatus(payload),
           title: cmd ? cleanSingleLine(cmd, 180) : classified.title || "shell",
           files,
           timestamp: ts,
@@ -1337,6 +1505,7 @@ class NativeTranscriptCollector {
           toolKind,
           title,
           files: [],
+          status: codexHistoryToolStatus(payload),
           timestamp: ts,
         });
         return;
@@ -1345,19 +1514,8 @@ class NativeTranscriptCollector {
     }
 
     if (type === "event_msg") {
-      const pType = str(payload.type);
-      if (pType === "user_message") {
-        const text = (str(payload.message) || str(payload.text) || extractCodexUserMessageText(payload.content)).trim();
-        if (!text || isCodexBootstrapText(text)) return;
-        if (this.lastCodexUserSource === "response_item" && this.currentTurn?.userText === text) {
-          return;
-        }
-        this.lastCodexUserSource = "event_msg";
-        this.lastCodexAssistantSource = null;
-        this.startTurn(text, ts);
-        return;
-      }
       if (pType === "agent_message") {
+        this.lastCodexUserSource = null;
         const text = (str(payload.message) || str(payload.text)).trim();
         if (!text) return;
         const turn = this.ensureTurn(ts);
@@ -1377,7 +1535,7 @@ class NativeTranscriptCollector {
         return;
       }
       if (pType === "turn_aborted") {
-        if (this.currentTurn) this.currentTurn.status = "interrupted";
+        if (current) current.status = "interrupted";
         return;
       }
       if (pType === "error") {
@@ -1393,10 +1551,20 @@ class NativeTranscriptCollector {
         });
         return;
       }
-      if (pType === "task_complete") {
-        if (this.currentTurn && this.currentTurn.status === "unknown") {
-          this.currentTurn.status = "completed";
+      if (pType === "task_complete" || pType === "turn_complete" || pType === "turn_completed") {
+        if (current && current.status === "unknown") {
+          if (payload.error || payload.status === "failed") current.status = "failed";
+          else if (payload.status === "interrupted") current.status = "interrupted";
+          else if (payload.status === "completed" || (pType === "task_complete" && payload.status == null)) {
+            current.status = "completed";
+          }
         }
+        return;
+      }
+      if (pType === "exec_command_end" || pType === "patch_apply_end" || pType === "mcp_tool_call_end") {
+        const callId = str(payload.call_id) || str(payload.id);
+        const tool = this.findToolById(callId);
+        if (tool) this.recordToolResult(tool, codexHistoryToolStatus(payload));
         return;
       }
       if (pType === "exec_command_begin") {
@@ -1440,18 +1608,33 @@ class NativeTranscriptCollector {
         }
         return;
       }
-      if (pType === "item_completed") {
-        this.ingestCodexItemCompleted(payload, ts);
+      if (pType === "item_started" || pType === "item_completed") {
+        this.ingestCodexItem(payload, ts, pType === "item_completed");
       }
     }
   }
 
-  private ingestCodexItemCompleted(payload: JsonObject, ts: number | null): void {
+  private ingestCodexItem(payload: JsonObject, ts: number | null, completed: boolean): void {
     const item = obj(payload.item);
     const itemType = str(item.type);
     if (!itemType) return;
     const callId = str(item.call_id) || str(item.id) || str(payload.call_id) || str(payload.item_id);
     const existing = callId ? this.findToolById(callId) : undefined;
+    const status = completed ? codexHistoryToolStatus(item) : "unknown";
+    if (["dynamictoolcall", "collabagenttoolcall", "imagegeneration", "sleep"].includes(itemType.toLowerCase())) {
+      if (existing) this.recordToolResult(existing, status);
+      else
+        this.addTool(this.ensureTurn(ts), {
+          callId,
+          toolKind: "other",
+          title: itemType,
+          files: [],
+          status,
+          timestamp: ts,
+        });
+      return;
+    }
+    const failed = status === "failed";
     const mergeFiles = (target: MutableTool, files: readonly string[]): void => {
       if (files.length === 0) return;
       const seen = new Set(target.files);
@@ -1482,9 +1665,6 @@ class NativeTranscriptCollector {
         str(item.output) ||
         str(item.stdout)
       ).trim();
-      const exitCode = num(item.exit_code ?? item.exitCode);
-      const rawStatus = str(item.status).toLowerCase();
-      const failed = (exitCode !== null && exitCode !== 0) || rawStatus === "failed" || rawStatus === "error";
       const title = cmdStr
         ? cleanSingleLine(cmdStr, 180)
         : classified.title && classified.title !== "Run command"
@@ -1498,7 +1678,7 @@ class NativeTranscriptCollector {
         if (toolKind !== "execute" || existing.toolKind === "other") existing.toolKind = toolKind;
         if (!existing.title || existing.title === "shell") existing.title = title;
         mergeFiles(existing, uniqueFiles);
-        existing.status = failed ? "failed" : "completed";
+        this.recordToolResult(existing, status);
         if (output) existing.outputPreview = capHeadTail(output, 8192, 4096);
       } else {
         this.addTool(turn, {
@@ -1506,7 +1686,7 @@ class NativeTranscriptCollector {
           toolKind,
           title,
           files: uniqueFiles,
-          status: failed ? "failed" : "completed",
+          status,
           outputPreview: output ? capHeadTail(output, 8192, 4096) : null,
           timestamp: ts,
         });
@@ -1545,15 +1725,13 @@ class NativeTranscriptCollector {
       }
       const uniqueFiles = [...new Set(files)];
       const diffSummary = diffParts.length > 0 ? capText(diffParts.join("\n"), 4096) : null;
-      const rawStatus = str(item.status).toLowerCase();
-      const failed = rawStatus === "failed" || rawStatus === "declined" || rawStatus === "error";
       const title = uniqueFiles.length > 0 ? `apply_patch ${uniqueFiles[0]}` : "Edit files";
       const turn = this.ensureTurn(ts);
       if (existing) {
         existing.toolKind = "edit";
         mergeFiles(existing, uniqueFiles);
         if (diffSummary) existing.diffSummary = diffSummary;
-        existing.status = failed ? "failed" : "completed";
+        this.recordToolResult(existing, status);
         this.hasDiff = true;
         this.addModifiedFiles(uniqueFiles);
       } else {
@@ -1563,7 +1741,7 @@ class NativeTranscriptCollector {
           title,
           files: uniqueFiles,
           diffSummary,
-          status: failed ? "failed" : "completed",
+          status,
           timestamp: ts,
         });
       }
@@ -1577,10 +1755,11 @@ class NativeTranscriptCollector {
       const turn = this.ensureTurn(ts);
       if (existing) {
         existing.toolKind = "read";
+        this.recordToolResult(existing, status);
         mergeFiles(existing, files);
         if (!existing.title) existing.title = title;
       } else {
-        this.addTool(turn, { callId, toolKind: "read", title, files, timestamp: ts });
+        this.addTool(turn, { callId, toolKind: "read", title, files, status, timestamp: ts });
       }
       return;
     }
@@ -1592,8 +1771,6 @@ class NativeTranscriptCollector {
       const args = obj(item.arguments);
       const files = extractPathsFromObject(args);
       const errMsg = str(obj(item.error).message) || (typeof item.error === "string" ? item.error.trim() : "");
-      const rawStatus = str(item.status).toLowerCase();
-      const failed = Boolean(errMsg) || rawStatus === "failed" || rawStatus === "error";
       const outText =
         errMsg ||
         extractPlainTextBlocks(obj(item.result).content ?? item.result, new Set(["text", "output_text"])).trim();
@@ -1603,7 +1780,7 @@ class NativeTranscriptCollector {
         existing.toolKind = "mcp";
         if (!existing.title) existing.title = title;
         mergeFiles(existing, files);
-        existing.status = failed ? "failed" : "completed";
+        this.recordToolResult(existing, status);
         if (outText) existing.outputPreview = capHeadTail(outText, 8192, 4096);
       } else {
         this.addTool(turn, {
@@ -1611,7 +1788,7 @@ class NativeTranscriptCollector {
           toolKind: "mcp",
           title,
           files,
-          status: failed ? "failed" : "completed",
+          status,
           outputPreview: outText ? capHeadTail(outText, 8192, 4096) : null,
           timestamp: ts,
         });
@@ -1668,9 +1845,10 @@ class NativeTranscriptCollector {
       const turn = this.ensureTurn(ts);
       if (existing) {
         existing.toolKind = toolKind;
+        this.recordToolResult(existing, status);
         if (label) existing.title = title;
       } else {
-        this.addTool(turn, { callId, toolKind, title, files: [], timestamp: ts });
+        this.addTool(turn, { callId, toolKind, title, files: [], status, timestamp: ts });
       }
     }
   }
@@ -1688,7 +1866,7 @@ class NativeTranscriptCollector {
     this.piFinalized = false;
   }
 
-  private applyPiEntry(entry: JsonObject, metadataOnly: boolean): void {
+  private applyPiEntry(entry: JsonObject, metadataOnly: boolean, steer = false): void {
     const type = str(entry.type);
     const ts = parseTimestamp(entry.timestamp);
     this.recordTimestamp(ts);
@@ -1733,10 +1911,19 @@ class NativeTranscriptCollector {
 
     if (role === "user") {
       const text = extractPlainTextBlocks(msg.content, new Set(["text"])).trim();
-      if (text) this.startTurn(text, msgTs);
+      const turn = this.currentTurn;
+      if (steer && turn?.nativeEntryId && turn.status === "unknown") {
+        turn.userInputs ??= [turn.userText];
+        turn.userInputs.push(text);
+        turn.userText += `\n${text}`;
+      } else if (text) this.startTurn(text, msgTs, str(entry.id));
+      else if (turn) turn.incomplete = true;
       return;
     }
 
+    // A second assistant outcome or a late tool message after the group's
+    // terminal event leaves its boundary ambiguous.
+    if (this.currentTurn?.userInputs && this.currentTurn.status !== "unknown") this.currentTurn.incomplete = true;
     if (role === "bashExecution") {
       const cmd = str(msg.command).trim();
       const outText = (
@@ -1745,14 +1932,14 @@ class NativeTranscriptCollector {
       const exitCode = num(msg.exitCode ?? msg.exit_code);
       const failed = msg.isError === true || msg.cancelled === true || (exitCode !== null && exitCode !== 0);
       const turn = this.ensureTurn(msgTs);
-      const callId = str(entry.id) || `bash-${turn.tools.length + 1}`;
+      const callId = str(entry.id);
       const title = cmd ? cleanSingleLine(cmd, 180) : "bash";
       this.addTool(turn, {
         callId,
         toolKind: "execute",
         title,
         files: [],
-        status: failed ? "failed" : "completed",
+        status: failed ? "failed" : exitCode === 0 ? "completed" : "unknown",
         outputPreview: outText ? capHeadTail(outText, 8192, 4096) : null,
         timestamp: msgTs,
       });
@@ -1815,8 +2002,8 @@ class NativeTranscriptCollector {
         turn.errors.push({ message: errMsg, code: "error", contextLabel: null, timestamp: msgTs });
       } else if (stopReason === "aborted") {
         turn.status = "interrupted";
-      } else if (stopReason === "stop") {
-        turn.status = "completed";
+      } else if (turn.status !== "failed" && turn.status !== "interrupted") {
+        turn.status = stopReason === "stop" ? "completed" : "unknown";
       }
       return;
     }
@@ -1826,8 +2013,11 @@ class NativeTranscriptCollector {
       const isError = msg.isError === true;
       const outText = extractPlainTextBlocks(msg.content, new Set(["text"])).trim();
       const tool = this.findToolById(callId);
+      if (this.currentTurn && (!tool || tool.status !== "unknown")) this.currentTurn.incomplete = true;
       if (tool) {
-        tool.status = isError ? "failed" : "completed";
+        if (isError || msg.content != null || msg.isError === false) {
+          this.recordToolResult(tool, isError ? "failed" : "completed");
+        }
         if (outText) tool.outputPreview = capHeadTail(outText, 8192, 4096);
         // Harvest files touched by nested calls (e.g. Pi `codemode` executing `read`/`edit`/`write`).
         const nestedCalls = arr(obj(msg.nestedCalls).calls);
@@ -1900,7 +2090,7 @@ class NativeTranscriptCollector {
           else if (reason === "refusal" || reason === "error") {
             turn.status = "failed";
             this.hasError = true;
-          } else {
+          } else if (reason === "end_turn") {
             turn.status = "completed";
           }
         }
@@ -1985,7 +2175,16 @@ class NativeTranscriptCollector {
       const title = str(upd.title) || formatToolTitle(rawName, toolKind, args, files);
       const diffSummary =
         extracted.diffSummary ?? (toolKind === "edit" || toolKind === "write" ? extractEditDiffSummary(args) : null);
-      this.addTool(turn, { callId, toolKind, title, files, diffSummary, timestamp: ts });
+      const status = str(upd.status);
+      this.addTool(turn, {
+        callId,
+        toolKind,
+        title,
+        files,
+        diffSummary,
+        status: status === "failed" || status === "completed" ? status : "unknown",
+        timestamp: ts,
+      });
       return;
     }
 
@@ -2012,10 +2211,10 @@ class NativeTranscriptCollector {
         }
         if (updTitle && updTitle.length > tool.title.length) tool.title = updTitle;
         if (rawStatus === "failed" || rawStatus === "error") {
-          tool.status = "failed";
+          this.recordToolResult(tool, "failed");
           this.hasError = true;
         } else if (rawStatus === "completed") {
-          tool.status = "completed";
+          this.recordToolResult(tool, "completed");
         }
         const extracted = extractAcpToolContent(upd.content);
         const updArgs = obj(upd.rawInput);
@@ -2055,6 +2254,7 @@ class NativeTranscriptCollector {
     return source.map((turn, idx): NativeHistoryTurn => {
       const reasoning = turn.reasoningParts.join("\n").trim();
       const tools: NativeHistoryToolSummary[] = turn.tools.map((t) => ({
+        ...(t.callId ? { callId: t.callId } : {}),
         toolKind: t.toolKind,
         title: cleanSingleLine(t.title, 200) || "tool",
         status: t.status,
@@ -2063,11 +2263,22 @@ class NativeTranscriptCollector {
       }));
       return {
         turnIndex: idx + 1,
+        ...(turn.nativeTurnId ? { nativeTurnId: turn.nativeTurnId } : {}),
+        ...(turn.nativeTurnAnchors ? { nativeTurnAnchors: turn.nativeTurnAnchors } : {}),
+        ...(turn.nativeEntryId ? { nativeEntryId: turn.nativeEntryId } : {}),
+        ...(turn.userInputs ? { userInputs: turn.userInputs.map(sanitizeText) } : {}),
+        ...(turn.status !== "unknown" &&
+        !turn.incomplete &&
+        !turn.isContinuation &&
+        (turn !== source.at(-1) || this.currentTurn)
+          ? { nativeTerminal: turn.status }
+          : {}),
         userText: sanitizeText(turn.userText),
         assistantText: sanitizeText(turn.assistantParts.join("\n")),
         ...(reasoning ? { reasoningText: capText(sanitizeText(reasoning), 16_384) } : {}),
         ...(tools.length > 0 ? { tools } : {}),
         ...(turn.model ? { model: turn.model } : {}),
+        ...(turn.runtimeModel ? { runtimeModel: turn.runtimeModel } : {}),
         status: turn.status,
         timestamp: turn.timestamp,
       };
@@ -2776,7 +2987,7 @@ async function discoverPiTarget(
           }
           rawEntries.push(entry);
         }
-        const activeEntries = reconstructPiActiveEntries(rawEntries);
+        const { entries: activeEntries, steers } = reconstructPiActiveEntries(rawEntries);
 
         let nativeId = "";
         let cwd: string | null = null;
@@ -2808,7 +3019,7 @@ async function discoverPiTarget(
             if (role === "user") {
               const text = extractPlainTextBlocks(msg.content, new Set(["text"])).trim();
               if (text) {
-                userTurns += 1;
+                if (!steers.has(entry)) userTurns += 1;
                 if (!firstUserPrompt) firstUserPrompt = text;
               }
             } else if (role === "assistant" && !model) {
@@ -3284,6 +3495,12 @@ export async function readDiskNativeHistoryPage(
       truncatedLargeFile: false,
       sourceBytes: null,
     };
+  }
+
+  // Preview may skip malformed or oversized lines, including tool starts and
+  // later user inputs. Keep display text, but never certify a partial transcript.
+  if (bounded.truncatedLargeFile || bounded.skippedOversizedLines || collector.malformedLines) {
+    for (const turn of bounded.turns) delete turn.nativeTerminal;
   }
 
   let resolvedTitle = sanitizeNativeTitle(collector.resolvedExplicitTitle());

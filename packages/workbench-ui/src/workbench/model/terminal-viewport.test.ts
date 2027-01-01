@@ -79,6 +79,39 @@ it("keeps the active search hit when a wide glyph wraps to the next row", async 
   expect(select).toHaveBeenCalledWith(5, row, 3);
 });
 
+it("tracks a wrapped viewport and a search match without reading history on height-only fits", async () => {
+  await populate();
+  resize(16, 10);
+  term.scrollToLine(43);
+  expect(term.buffer.active.getLine(43)?.isWrapped).toBe(true);
+  const top = topLine();
+  vi.spyOn(term, "getSelectionPosition").mockReturnValue({ start: { x: 1, y: 44 }, end: { x: 6, y: 44 } });
+  const select = vi.spyOn(term, "select").mockImplementation(() => {});
+  const getLine = vi.spyOn(term.buffer.active, "getLine");
+  for (const rows of [5, 20, 10]) fitTerminalViewport(term, { cols: 16, rows }, true);
+  expect(getLine).not.toHaveBeenCalled();
+  expect(select).toHaveBeenCalledTimes(3);
+  expect(select).toHaveBeenLastCalledWith(1, 44, 5);
+  expect(topLine()).toBe(top);
+});
+
+it("adjusts surviving matches and drops trimmed ones when fewer rows fit a full history", async () => {
+  await populate(60);
+  term.scrollToLine(5);
+  const top = topLine();
+  const selection = vi.spyOn(term, "getSelectionPosition");
+  selection.mockReturnValue({ start: { x: 2, y: 6 }, end: { x: 7, y: 6 } });
+  const select = vi.spyOn(term, "select").mockImplementation(() => {});
+  const clear = vi.spyOn(term, "clearSelection").mockImplementation(() => {});
+  fitTerminalViewport(term, { cols: 40, rows: 6 }, true);
+  expect(topLine()).toBe(top);
+  expect(select).toHaveBeenCalledWith(2, 2, 5);
+  selection.mockReturnValue({ start: { x: 2, y: 2 }, end: { x: 7, y: 2 } });
+  fitTerminalViewport(term, { cols: 40, rows: 3 }, true);
+  expect(term.buffer.active.viewportY).toBe(0);
+  expect(clear).toHaveBeenCalledOnce();
+});
+
 it("does not scan history or resize on repeated focus at the same dimensions", async () => {
   await populate();
   term.scrollToTop();
@@ -113,10 +146,21 @@ it("leaves tail following and the alternate screen under xterm control", async (
   expect(register).not.toHaveBeenCalled();
 });
 
-it("uses the same opaque theme surface for styled WebGL cells and the space around the grid", () => {
+it("tints the active terminal pane once, with an opaque reference for xterm", () => {
   const stylesheet = (name: string) => readFileSync(resolve(import.meta.dirname, "../../styles", name), "utf8");
-  const fills = Array.from(stylesheet("base.css").matchAll(/--terminal-fill:\s*([^;]+)/g), (m) => m[1]);
+  const base = stylesheet("base.css");
+  const fills = Array.from(base.matchAll(/--terminal-fill:\s*([^;]+)/g), (m) => m[1]);
   expect(fills.length).toBeGreaterThan(0);
   for (const fill of fills) expect(fill).toMatch(/^var\(--(surface|inset)\)( !important)?$/);
-  expect(stylesheet("workbench.css")).toMatch(/\.term-shell\s*\{[^}]*background:\s*var\(--terminal-fill\)/);
+  const tint = base.match(/--terminal-glass:\s*([^;]+)/)?.[1];
+  expect(tint).toContain("var(--reading-floor,");
+  expect(tint).not.toMatch(/--(?:stage-tl|stage-opacity|draft-density)/);
+  const css = stylesheet("workbench.css");
+  expect(css).toMatch(
+    /\[data-tab-panel\^="term:"\]:not\(\[data-inactive\]\)[^{]*\{[^}]*background:\s*var\(--terminal-glass,/,
+  );
+  expect(css).not.toMatch(/\.term-shell\s*\{[^}]*background:/);
+  expect(css).not.toContain(".xterm-host::before");
+  expect(css).not.toContain(".term-split-bar");
+  expect(css).toMatch(/\.xterm-host \.xterm \.xterm-viewport\s*\{[^}]*background-color:\s*transparent/);
 });

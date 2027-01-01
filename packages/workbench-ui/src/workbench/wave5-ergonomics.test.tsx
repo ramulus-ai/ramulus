@@ -1,6 +1,15 @@
 // @vitest-environment happy-dom
 import { createHostStore, type HostClient } from "@ramulus/client";
-import { type Agent, type Item, type ItemOf, type LocalVoiceStatus, QWEN_TTS_MODEL_ID, type Turn } from "@ramulus/core";
+import {
+  type Agent,
+  type Item,
+  type ItemOf,
+  KOKORO_EN_TTS_MODEL_ID,
+  KOKORO_TTS_MODEL_ID,
+  type LocalVoiceStatus,
+  QWEN_TTS_MODEL_ID,
+  type Turn,
+} from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -8,6 +17,7 @@ import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
+import { getActivePlatform, registerActivePlatform } from "../platform-io.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
@@ -16,7 +26,7 @@ import { Workbench } from "../Workbench.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import { downsampleTo16k, encodeWavPcm16 } from "./audio-wav.ts";
 import { Composer } from "./Composer.tsx";
-import { Conversation, deriveTurnBranches, recordTurn1Sibling } from "./Conversation.tsx";
+import { Conversation } from "./Conversation.tsx";
 import {
   copyRichMarkdown,
   exportConversation,
@@ -25,12 +35,14 @@ import {
   formatChatAsMarkdown,
   markdownToPlainText,
   markdownToRichHtml,
+  readConversationForExport,
   sanitizeExportFilename,
   stripMarkdownForSpeech,
 } from "./export-chat.ts";
 import { workbenchDest } from "./index.tsx";
 import { agentKey } from "./keys.ts";
 import { buildEntries } from "./model/entries.ts";
+import { deriveTurnBranches, recordTurn1Sibling } from "./model/turn-branches.ts";
 import {
   buildReactSandboxDoc,
   compileReactArtifact,
@@ -39,7 +51,13 @@ import {
   REACT_SANDBOX_CSP,
 } from "./rich/react-sandbox.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView, type TurnBranchInfo } from "./Thread.tsx";
-import { detectSpeechLang, pickBestSystemVoice, speakEntryMarkdown } from "./voice-player.ts";
+import {
+  detectSpeechLang,
+  pickBestSystemVoice,
+  speakEntryMarkdown,
+  splitKokoroSpeech,
+  stopSpeechIfActive,
+} from "./voice-player.ts";
 
 afterEach(() => {
   cleanup();
@@ -338,11 +356,14 @@ describe("Rich-text copy & multi-format conversation export (export-chat.ts)", (
       configurable: true,
     });
 
-    const mode = await copyRichMarkdown("**Hello** world");
+    const citation = "\uE200cite\uE202turn1search0\uE202turn2view4\uE201";
+    const mode = await copyRichMarkdown(`**Hello** world${citation}`);
     expect(mode).toBe("rich");
     expect(write).toHaveBeenCalledTimes(1);
     const writtenItem = (write.mock.calls[0] as unknown as [FakeClipboardItem[]])[0]?.[0];
-    expect(await writtenItem?.data["text/html"]?.text()).toContain("<strong>Hello</strong>");
+    const html = await writtenItem?.data["text/html"]?.text();
+    expect(html).toContain("<strong>Hello</strong> world</p>");
+    expect(html).not.toContain("GenUI");
     expect(await writtenItem?.data["text/plain"]?.text()).toBe("**Hello** world");
 
     // Fallback when ClipboardItem is unavailable
@@ -352,9 +373,113 @@ describe("Rich-text copy & multi-format conversation export (export-chat.ts)", (
       value: { writeText },
       configurable: true,
     });
-    const fallbackMode = await copyRichMarkdown("**Fallback** text");
+    const fallbackMode = await copyRichMarkdown(`**Fallback** text${citation}`);
     expect(fallbackMode).toBe("text");
     expect(writeText).toHaveBeenCalledWith("**Fallback** text");
+  });
+
+  it.each([
+    [91, 100],
+    [36, 65],
+  ])("exports the full conversation from turns %i–%i without changing the reader", async (first, last) => {
+    const page = (start: number, end: number) => {
+      const turns = Array.from({ length: end - start + 1 }, (_, offset) =>
+        makeTurn(`t${start + offset}`, start + offset),
+      );
+      const items: Item[] = turns.map((t) => ({
+        kind: "user_message",
+        text: `question-${t.index}.`,
+        id: `u${t.index}`,
+        turnId: t.id,
+        agentId: t.agentId,
+        mentions: [],
+        createdAt: t.startedAt,
+        order: 0,
+      }));
+      return { agentId: sampleAgent.id, turns, items, hasMore: start > 1, hasNewer: end < 100 };
+    };
+    const loaded = { ...page(first, last), status: "ready" as const, error: null };
+    const conversation = vi.fn<HostClient["conversation"]>(async (_agentId, opts) => {
+      const end = opts && "beforeTurn" in opts ? (opts.beforeTurn ?? 101) - 1 : 100;
+      return page(Math.max(1, end - 18), end);
+    });
+    const result = await readConversationForExport({ conversation }, sampleAgent.id, loaded, "en");
+    expect(result.turns.map((t) => t.index)).toEqual(Array.from({ length: 100 }, (_, i) => i + 1));
+    expect(new Set(result.items.map((i) => i.id)).size).toBe(100);
+    expect(loaded.turns.map((t) => t.index)).toEqual(page(first, last).turns.map((t) => t.index));
+    const input = { agent: sampleAgent, ...result };
+    for (const output of [formatChatAsMarkdown(input), formatChatAsHtml(input), formatChatAsJson(input)]) {
+      expect(output).toContain("question-1.");
+      expect(output).toContain("question-100.");
+      expect(output.match(/question-\d+\./g)).toHaveLength(100);
+    }
+  });
+
+  it("rejects a stalled page or failed read instead of exporting a partial conversation", async () => {
+    const current = { status: "ready" as const, error: null, turns: [makeTurn("t5", 5)], items: [], hasMore: true };
+    const conversation = vi
+      .fn<HostClient["conversation"]>()
+      .mockResolvedValueOnce({ ...current, agentId: sampleAgent.id })
+      .mockRejectedValueOnce(new Error("offline"));
+    await expect(readConversationForExport({ conversation }, sampleAgent.id, current, "en")).rejects.toThrow();
+    await expect(readConversationForExport({ conversation }, sampleAgent.id, current, "en")).rejects.toThrow("offline");
+    expect(conversation).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports the actual saved name and distinguishes failure and cancellation", async () => {
+    const input = { agent: sampleAgent, turns: sampleTurns, items: sampleItems };
+    const previous = getActivePlatform();
+    const saveFile = vi
+      .fn()
+      .mockResolvedValueOnce({ saved: true, filename: "chat (2).md" })
+      .mockResolvedValueOnce({ saved: false, canceled: true })
+      .mockResolvedValueOnce({ saved: false });
+    registerActivePlatform({ ...webPlatform(), kind: "desktop", device: { saveFile } });
+    try {
+      await expect(exportConversation("md", input)).resolves.toEqual({ file: "chat (2).md" });
+      await expect(exportConversation("html", input)).rejects.toMatchObject({ name: "AbortError" });
+      await expect(exportConversation("json", input)).rejects.toThrow();
+    } finally {
+      registerActivePlatform(previous);
+    }
+  });
+
+  it.each(["", "Look here"])("retains attachment labels for a user message with text %j", (text) => {
+    const item: ItemOf<"user_message"> = {
+      id: "u1",
+      turnId: "t1",
+      agentId: sampleAgent.id,
+      order: 0,
+      createdAt: 1000,
+      kind: "user_message",
+      text,
+      mentions: [],
+      attachments: [
+        {
+          id: "att1",
+          kind: "image",
+          name: "design.png",
+          mime: "image/png",
+          size: 6,
+          sha256: "0".repeat(64),
+          sourcePath: "private-path",
+        },
+        { id: "att2", kind: "file", name: "<test>`name.txt", mime: "text/plain", size: 4, sha256: "1".repeat(64) },
+      ],
+    };
+    const input = { agent: sampleAgent, turns: sampleTurns, items: [item] };
+    const html = formatChatAsHtml(input);
+    const md = formatChatAsMarkdown(input);
+    for (const output of [html, md]) {
+      expect(output).toContain("design.png");
+      expect(output).toContain("image/png");
+      expect(output).toContain("text/plain");
+      expect(output).toContain("file contents omitted");
+      expect(output).not.toContain("private-path");
+      if (text) expect(output).toContain(text);
+    }
+    expect(html).toContain("&lt;test&gt;`name.txt");
+    expect(md).toContain("`` <test>`name.txt (text/plain) ``");
   });
 
   it("formats Markdown, standalone zero-dependency HTML, structured JSON, and Print/PDF cleanly", async () => {
@@ -380,7 +505,8 @@ describe("Rich-text copy & multi-format conversation export (export-chat.ts)", (
       exportedAt: 1700000000000,
     });
     expect(html).toContain("<!doctype html>");
-    expect(html).toContain("@media (prefers-color-scheme:dark)");
+    expect(html).toContain("@media screen and (prefers-color-scheme:dark)");
+    expect(html).toContain("@media print{:root{color-scheme:light;");
     expect(html).toContain("&lt;script&gt;alert(1)&lt;/script&gt;");
     expect(html).not.toContain("<script>");
     expect(html).toContain("<table>");
@@ -619,6 +745,83 @@ describe("Human-readable risk-tiered Permission Approval cards", () => {
 });
 
 describe("Thread ergonomics: Edit & Resend, < 1 / 2 > Branch Switcher, Unified Copy, and Multi-engine TTS", () => {
+  it("keeps inline terms with Chinese, splits English sentences and lets the Host select a voice", async () => {
+    expect(splitKokoroSpeech("请打开 GitHub。Your report is ready. 谢谢！", 96, 32)).toEqual([
+      "请打开 GitHub。",
+      "Your report is ready.",
+      "谢谢！",
+    ]);
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const synthesizeVoiceSpeech = vi.fn().mockReturnValue(new Promise(() => {}));
+    try {
+      await fixture.downloadTtsModel!(KOKORO_TTS_MODEL_ID, "official");
+      await fixture.downloadTtsModel!(KOKORO_EN_TTS_MODEL_ID, "official");
+      await speakEntryMarkdown({
+        entryId: "pair-test",
+        markdown: "Good morning.",
+        onUnsupported: vi.fn(),
+        client: { getVoiceStatus: fixture.getVoiceStatus!.bind(fixture), synthesizeVoiceSpeech },
+      });
+      expect(synthesizeVoiceSpeech).toHaveBeenCalledWith(
+        { provider: "local_neural", rate: 1, text: "Good morning." },
+        expect.any(AbortSignal),
+      );
+    } finally {
+      stopSpeechIfActive("pair-test");
+      fixture.dispose();
+    }
+  });
+
+  it("skips an unavailable Kokoro download and requests the default voice once installed", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const synthesizeVoiceSpeech = vi.fn().mockReturnValue(new Promise(() => {}));
+    const speak = vi.fn();
+    const device = { name: "Device", lang: "zh-CN", localService: true };
+    const online = { name: "Premium", lang: "zh-CN", localService: false };
+    vi.stubGlobal("SpeechSynthesisUtterance", class {});
+    const voices = [online, device];
+    vi.stubGlobal("speechSynthesis", { getVoices: () => voices, speak, cancel: vi.fn() });
+    const onFallback = vi.fn();
+    const options = {
+      entryId: "test-kokoro",
+      markdown: "你好，世界。",
+      onFallback,
+      onUnsupported: vi.fn(),
+    };
+    try {
+      const status = await fixture.getVoiceStatus!();
+      await speakEntryMarkdown({
+        ...options,
+        client: { getVoiceStatus: async () => status, synthesizeVoiceSpeech },
+      });
+      expect(onFallback).toHaveBeenCalledOnce();
+      expect(speak).toHaveBeenCalledWith(expect.objectContaining({ voice: device }));
+      expect(synthesizeVoiceSpeech).not.toHaveBeenCalled();
+      stopSpeechIfActive(options.entryId);
+      voices.pop();
+      await speakEntryMarkdown({
+        ...options,
+        client: { getVoiceStatus: async () => status, synthesizeVoiceSpeech },
+      });
+      expect(options.onUnsupported).toHaveBeenCalledOnce();
+      expect(speak).toHaveBeenCalledOnce();
+      expect(synthesizeVoiceSpeech).not.toHaveBeenCalled();
+
+      await fixture.downloadTtsModel!(KOKORO_TTS_MODEL_ID, "official");
+      await speakEntryMarkdown({
+        ...options,
+        client: { getVoiceStatus: fixture.getVoiceStatus!.bind(fixture), synthesizeVoiceSpeech },
+      });
+      expect(synthesizeVoiceSpeech).toHaveBeenCalledWith(
+        expect.objectContaining({ provider: "local_neural", modelId: KOKORO_TTS_MODEL_ID, speakerId: 3 }),
+        expect.any(AbortSignal),
+      );
+    } finally {
+      stopSpeechIfActive(options.entryId);
+      fixture.dispose();
+    }
+  });
+
   it("reads the cold Host configuration and surfaces Qwen errors without switching the voice", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     try {
@@ -683,7 +886,11 @@ describe("Thread ergonomics: Edit & Resend, < 1 / 2 > Branch Switcher, Unified C
     }
     vi.stubGlobal("SpeechSynthesisUtterance", FakeUtterance);
     Object.defineProperty(window, "speechSynthesis", {
-      value: { speak: speakSpy, cancel: cancelSpy, getVoices: () => [] },
+      value: {
+        speak: speakSpy,
+        cancel: cancelSpy,
+        getVoices: () => [{ name: "Device", lang: "en-US", localService: true }],
+      },
       configurable: true,
     });
 
@@ -882,6 +1089,7 @@ describe("Composer local-first Voice Dictation", () => {
       ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
       ttsLocalSpeakerId: 3,
       ttsVoice: null,
+      cloudStt: { preset: "volcengine", fallbackToLocal: true },
     },
     models: [
       {
@@ -1013,7 +1221,7 @@ describe("Composer local-first Voice Dictation", () => {
     }
   });
 
-  it("falls back to OS SpeechRecognition when no offline model is installed, and opens Settings > Voice when unavailable", async () => {
+  it("asks before using browser SpeechRecognition and offers Voice settings when unavailable", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     vi.spyOn(client, "getVoiceStatus").mockResolvedValue({
       ...baseVoiceStatus,
@@ -1064,6 +1272,11 @@ describe("Composer local-first Voice Dictation", () => {
 
     try {
       fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
+      const confirm = await screen.findByRole("button", { name: "Confirm" });
+      expect(screen.getByText(/Audio may be sent to the cloud/)).toBeTruthy();
+      await waitFor(() => expect((confirm as HTMLButtonElement).disabled).toBe(false));
+      expect(activeRec).toBeNull();
+      fireEvent.click(confirm);
       await waitFor(() => expect(activeRec).not.toBeNull());
       act(() => {
         activeRec?.onresult?.({
@@ -1071,17 +1284,20 @@ describe("Composer local-first Voice Dictation", () => {
           results: [{ isFinal: true, 0: { transcript: "Native OS dictation" } }],
         });
       });
-      await waitFor(() => expect(ui.getState().drafts["agent:a2"]).toContain("Native OS dictation"));
-      // A native end event resumes dictation after a pause. Finish through the UI instead.
+      await waitFor(() =>
+        expect(document.querySelector(".composer-dictation-preview")?.textContent).toBe("Native OS dictation"),
+      );
+      expect(ui.getState().drafts["agent:a2"] ?? "").toBe("");
       const done = document.querySelector<HTMLButtonElement>(".voice-dock-done");
       expect(done).not.toBeNull();
       fireEvent.click(done!);
+      await waitFor(() => expect(ui.getState().drafts["agent:a2"]).toContain("Native OS dictation"));
 
-      // Now remove OS SpeechRecognition -> unavailable toast offers Settings › Voice action!
+      // No model or browser recognition. The inline error offers Voice settings.
       vi.stubGlobal("webkitSpeechRecognition", undefined);
       vi.stubGlobal("SpeechRecognition", undefined);
       fireEvent.click(screen.getByRole("button", { name: "Voice dictation" }));
-      await waitFor(() => expect(screen.getByText(/Download a local offline voice model/)).toBeTruthy());
+      await screen.findByText(/Download an offline speech model first/);
       fireEvent.click(screen.getByRole("button", { name: "Voice" }));
       expect(ui.getState().settings).toBe("voice");
     } finally {

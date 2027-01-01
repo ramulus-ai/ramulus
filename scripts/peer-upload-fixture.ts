@@ -25,13 +25,15 @@ export async function measureUploads(
   duplex = false,
   previews: readonly { name: string; hash: string }[] = [],
   armDip?: () => void | Promise<void>,
+  fileMiB = 4,
+  uploaders: readonly HostClient[] = [],
 ) {
   const deadline = AbortSignal.timeout(90_000);
   const stop = new AbortController();
   const signal = AbortSignal.any([stop.signal, deadline]);
   const batch = await Promise.all(
     Array.from({ length: parallel }, async (_, index) => {
-      const data = new Uint8Array(4 * 1024 * 1024);
+      const data = new Uint8Array(fileMiB * 1024 * 1024);
       for (let off = 0; off < data.length; off += 65536) crypto.getRandomValues(data.subarray(off, off + 65536));
       const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
       const expected = Array.from(hash, (b) => b.toString(16).padStart(2, "0")).join("");
@@ -133,14 +135,19 @@ export async function measureUploads(
         return file.size;
       }),
     );
+    const completedByStream: number[] = [];
     const uploads = Promise.all(
-      batch.map(async ({ data, name, expected }) => {
-        const ref = await client.uploadAttachment?.(
+      batch.map(async ({ data, name, expected }, index) => {
+        const sender = uploaders.length ? uploaders[index % uploaders.length] : client;
+        if (!sender) throw new Error("Missing upload client");
+        const ref = await sender.uploadAttachment?.(
           workspaceId,
           { kind: "file", mime: "application/octet-stream", data, name },
           signal,
         );
-        ended.push(Math.round(performance.now() - started));
+        const elapsed = Math.round(performance.now() - started);
+        ended.push(elapsed);
+        completedByStream[index] = elapsed;
         if (!ref || ref.size !== data.length || ref.sha256 !== expected || ref.name !== name)
           throw new Error("Upload mismatch");
         return { id: ref.id, expected };
@@ -199,12 +206,15 @@ export async function measureUploads(
       echoes: echoes.length,
       terminal: samples(echoes),
       ...(armDip ? { armMs } : {}),
-      ...(previews.length
+      ...(uploaders.length ? { completedByStream } : {}),
+      ...(previews.length || uploaders.length
         ? { maxCadenceSlipMs: Math.max(0, ...sent.map((at, i) => Math.round(at - started - 250 * (i + 1)))) }
         : {}),
       // Keep the send offsets as well as the delays. A delayed response
       // can arrive well after the network recovers.
-      ...(previews.length ? { probes: sent.map((at, i) => [Math.round(at - started), echoes[i], delays[i]]) } : {}),
+      ...(previews.length || uploaders.length
+        ? { probes: sent.map((at, i) => [Math.round(at - started), echoes[i], delays[i]]) }
+        : {}),
       commandMs,
       eventMs: Math.round(events[0] - issued),
     };

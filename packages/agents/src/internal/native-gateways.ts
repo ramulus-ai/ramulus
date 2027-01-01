@@ -7,7 +7,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import type { ExecutorId } from "@ramulus/core";
+import { type ExecutorId, isLocalMagpieEndpoint } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
 import { parse as parseYaml } from "yaml";
 import { miniMaxConfigDir } from "./acp-discovery.ts";
@@ -38,12 +38,7 @@ export function isLoopbackUrl(rawUrl: string | null | undefined): boolean {
   }
 }
 
-/** A local ACP gateway must not expose credentials or route through a config template. */
-export function isLocalMagpieEndpoint(raw: string): boolean {
-  if (!isLoopbackUrl(raw) || /[{}?#]/.test(raw)) return false;
-  const url = new URL(raw);
-  return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password;
-}
+export { isLocalMagpieEndpoint };
 
 export function safeGatewayOriginLabel(rawUrl: string): string {
   try {
@@ -323,6 +318,8 @@ export function stripJsonProviderSecrets(raw: string): string {
 // ── Claude Code settings.json env block ──
 
 export interface ClaudeSettingsGatewayInfo {
+  model: string | null;
+  effortLevel: string | null;
   baseUrl: string | null;
   hasApiKey: boolean;
   hasAuthToken: boolean;
@@ -359,9 +356,13 @@ export async function readClaudeSettingsEnv(env: NodeJS.ProcessEnv): Promise<Cla
   ]);
   const settingsEnv: Record<string, string> = {};
   let settingsApiKeyHelper = false;
+  let model = "";
+  let effortLevel = "";
   for (const doc of [baseJson, localJson]) {
     if (!doc || typeof doc !== "object" || Array.isArray(doc)) continue;
     const rec = doc as JsonObject;
+    model = str(rec.model).trim() || model;
+    effortLevel = str(rec.effortLevel).trim() || effortLevel;
     if (str(rec.apiKeyHelper).trim().length > 0) settingsApiKeyHelper = true;
     const rawEnv = obj(rec.env);
     for (const [k, v] of Object.entries(rawEnv)) {
@@ -402,6 +403,8 @@ export async function readClaudeSettingsEnv(env: NodeJS.ProcessEnv): Promise<Cla
   const cloudProvider = useBedrock ? "bedrock" : useVertex ? "vertex" : useFoundry ? "foundry" : null;
 
   return {
+    model: env.ANTHROPIC_MODEL?.trim() || settingsEnv.ANTHROPIC_MODEL || model || null,
+    effortLevel: env.CLAUDE_CODE_EFFORT_LEVEL?.trim() || settingsEnv.CLAUDE_CODE_EFFORT_LEVEL || effortLevel || null,
     baseUrl,
     hasApiKey,
     hasAuthToken,

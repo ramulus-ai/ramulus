@@ -1,9 +1,9 @@
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AgentSession, LibraryLaunch } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createAcpAdapter } from "./acp.ts";
+import { type AcpAgentConfig, createAcpAdapter, geminiConfig, opencodeConfig } from "./acp.ts";
 import { additionalAcpAgents } from "./acp-agents.ts";
 import { ACP_REGISTRY_BUILTIN_MAP } from "./acp-registry.ts";
 import { parseMiniMaxGoal } from "./internal/acp-goal.ts";
@@ -71,7 +71,133 @@ function gateway() {
   vi.stubGlobal("fetch", fetcher);
   return fetcher;
 }
+function effortFixture(config: AcpAgentConfig) {
+  const effortIds: Record<string, string> = {
+    grok: "reasoning_effort",
+    copilot: "reasoning_effort",
+    "deepseek-harness": "reasoning_effort",
+    hermes: "reasoning_effort",
+    "minimax-code": "thinkingEffort",
+    kimi: "thinking",
+    omp: "thinking",
+    goose: "thinking_effort",
+    opencode: "effort",
+    kilo: "effort",
+  };
+  const configId = effortIds[config.id] ?? "thought_level";
+  const ask = config.modes.ask;
+  const mode = typeof ask === "string" ? ask : (ask?.[0] ?? "default");
+  const fx = fixtureEnv(config.id, "fake-acp.mjs", {
+    FAKE_ACP_MODES_JSON: modes(mode),
+    FAKE_ACP_EFFORT_ID: configId,
+    FAKE_ACP_COPILOT_PERMS: config.id === "copilot" ? "1" : "",
+    FAKE_ACP_CLINE_PERMS: config.id === "cline" ? "1" : "",
+    FAKE_MINIMAX: config.id === "minimax-code" ? "1" : "",
+  });
+  dirs.push(fx.dir);
+  return { fx, configId };
+}
+
 describe("Built-in ACP integrations", () => {
+  it.each([geminiConfig, opencodeConfig, ...additionalAcpAgents])(
+    "$id applies only confirmed live effort controls",
+    async (config) => {
+      const { fx, configId } = effortFixture(config);
+      const selected = { model: "m2", effort: "medium" };
+      const session = await createAcpAdapter(config, { env: fx.env }).start(startOptions(fx.dir, selected));
+      sessions.push(session);
+      const events = new EventLog(session);
+      expect(session.effortSetting?.()).toEqual({ sent: "medium", reported: "medium" });
+      expect(await session.updateSessionEffort?.("high", selected)).toBe(false);
+      await session.send({ text: "hang", mentions: [] });
+      await events.waitFor("permission.requested");
+      const before = fx.inbound().length;
+      expect(await session.updateSessionEffort?.("max", selected)).toBe(false);
+      const supported = ["opencode", "grok", "copilot", "goose", "deepseek-harness", "codebuddy"].includes(config.id);
+      expect(await session.updateSessionEffort?.("high", selected)).toBe(supported);
+      const level = supported ? "high" : "medium";
+      expect(session.effortSetting?.()).toEqual({ sent: level, reported: level });
+      expect(fx.inbound().slice(before)).toMatchObject(
+        supported
+          ? [
+              {
+                method: "session/set_config_option",
+                params: { sessionId: "sess-1", configId, value: "high" },
+              },
+            ]
+          : [],
+      );
+      await session.cancel();
+      await events.waitFor("turn.done");
+      expect(await session.updateSessionEffort?.("medium", selected)).toBe(false);
+    },
+  );
+  it.each([true, false])("reports the next-turn ACP fallback only with a selector (%s)", async (hasSelector) => {
+    const fx = fixtureEnv(
+      "opencode",
+      "fake-acp.mjs",
+      hasSelector ? { FAKE_ACP_EFFORT_ID: "effort" } : { FAKE_ACP_FAMILY_ONLY: "1" },
+    );
+    dirs.push(fx.dir);
+    const initial = { model: "m2", effort: "medium" };
+    const session = await createAcpAdapter(opencodeConfig, { env: fx.env }).start(startOptions(fx.dir, initial));
+    sessions.push(session);
+    expect(await session.configureModel?.({ ...initial, effort: "max" }, initial)).toBe(true);
+    expect(session.effortSetting?.()).toEqual(hasSelector ? { sent: "high", reported: "high" } : { sent: null });
+  });
+
+  it("binds an explicit Copilot provider at launch and leaves native defaults alone", async () => {
+    for (const model of ["local/m1", null]) {
+      const { agent, fx } = fixture("copilot", { FAKE_ACP_COPILOT_PERMS: "1" });
+      const session = await agent.start(startOptions(fx.dir, { model, effort: "low" }));
+      sessions.push(session);
+      expect(fx.argv()).toEqual(["--acp", "--stdio", ...(model ? ["--model", model] : [])]);
+    }
+  });
+
+  // Exercise the real registration (including launch flags and permission controls) with
+  // a session advertising a selector. A given native account/model may omit that selector.
+  it.each([geminiConfig, opencodeConfig, ...additionalAcpAgents])(
+    "$id applies an advertised effort before each prompt in the same native session",
+    async (config) => {
+      const { fx, configId } = effortFixture(config);
+      const first = { model: "m2", effort: "high" };
+      const adapter = createAcpAdapter(config, { env: fx.env });
+      let session = await adapter.start(startOptions(fx.dir, first));
+      sessions.push(session);
+      let events = new EventLog(session);
+      await session.send({ text: "first", mentions: [] });
+      await events.waitFor("turn.done");
+      const second = { ...first, effort: "low" };
+      const reused = await session.configureModel?.(second, first);
+      expect(reused).toBe(config.id !== "omp");
+      if (!reused) {
+        const ref = session.nativeRef();
+        if (!ref) throw new Error("Missing native session");
+        await session.close();
+        sessions.pop();
+        session = await adapter.resume(ref, startOptions(fx.dir, second));
+        sessions.push(session);
+        expect(session.nativeRef()).toEqual(ref);
+        events = new EventLog(session);
+      }
+      await session.send({ text: "second", mentions: [] });
+      await EventLog.until(() => events.of("turn.done").length === (reused ? 2 : 1));
+      const steps = fx
+        .inbound()
+        .filter(
+          (f) =>
+            f.method === "session/prompt" ||
+            (f.method === "session/set_config_option" && (f.params as { configId: string }).configId === configId),
+        );
+      expect(steps).toMatchObject([
+        { method: "session/set_config_option", params: { sessionId: "sess-1", configId, value: "high" } },
+        { method: "session/prompt", params: { sessionId: "sess-1" } },
+        { method: "session/set_config_option", params: { sessionId: "sess-1", configId, value: "low" } },
+        { method: "session/prompt", params: { sessionId: "sess-1" } },
+      ]);
+    },
+  );
   it.each([
     ["kilo", "kilo", "@kilocode/cli", ["acp"]],
     ["factory-droid", "droid", "droid", ["exec", "--output-format", "acp-daemon"]],
@@ -403,6 +529,7 @@ describe("Explicit local Magpie bindings", () => {
       expect(contents).not.toContain("IGNORED");
       expect(contents).not.toContain("embeddings/vector");
       expect(live.env[MAGPIE_ACP_URL_ENV]).toBeUndefined();
+      expect(live.env[MAGPIE_ACP_BINDING_ENV]).toBeUndefined();
       expect(live.env[MAGPIE_ACP_KEY_ENV]).toBeUndefined();
       const probeDir = join(dir, "probe");
       await mkdir(probeDir);
@@ -421,29 +548,53 @@ describe("Explicit local Magpie bindings", () => {
       await cache(launch, "commands");
       expect(fetcher).toHaveBeenCalledTimes(1);
       expect(await readFile(file, "utf8")).toEqual(contents);
+      fetcher.mockResolvedValueOnce(Response.json({ data: [{ id: "group/new-model" }] }));
+      await cache(launch, "open");
+      expect(fetcher).toHaveBeenCalledTimes(2);
+      expect(await readFile(file, "utf8")).toContain("group/new-model");
+      expect(await readFile(file, "utf8")).not.toContain(route);
       expect(await cache({ env: { HOME: dir }, extraArgs: [] }, "open")).toEqual({ env: { HOME: dir }, extraArgs: [] });
     },
   );
-  it("refuses non-loopback destinations and does not persist private keys or follow redirects", async () => {
+
+  it.each(["kilo", "factory-droid", "minimax-code"])(
+    "rejects a remote Magpie binding for %s before fetching models or creating a profile",
+    async (id) => {
+      const dir = await directory();
+      const fetcher = gateway();
+      const env = {
+        ...bound,
+        [MAGPIE_ACP_URL_ENV]: "https://remote.magpie.example/v1",
+        [MAGPIE_ACP_KEY_ENV]: "remote-magpie-key-fixture",
+      };
+
+      await expect(createMagpieLaunch(id, dir)({ env, extraArgs: [] }, "open")).rejects.toMatchObject({
+        code: "unsupported",
+        message: expect.stringContaining("local Magpie endpoint"),
+      });
+      expect(fetcher).not.toHaveBeenCalled();
+      expect(await readdir(dir)).toEqual([]);
+    },
+  );
+
+  it("passes a local gateway key only to Kilo via the environment and disables redirects", async () => {
     const dir = await directory();
     const fetcher = gateway();
-    const kilo = createMagpieLaunch("kilo", dir);
-    await expect(
-      kilo({ env: { [MAGPIE_ACP_URL_ENV]: "https://example.org" }, extraArgs: [] }, "open"),
-    ).rejects.toMatchObject({ code: "unsupported" });
-    expect(fetcher).not.toHaveBeenCalled();
     const key = "sensitive-gateway-value";
     const launch = { env: { ...bound, [MAGPIE_ACP_KEY_ENV]: key }, extraArgs: [] };
-    const selected = await kilo(launch, "open");
+    const selected = await createMagpieLaunch("kilo", dir)(launch, "open");
+    expect(selected.env.KILO_MAGPIE_TOKEN).toBe(key);
     expect(await readFile(selected.env.KILO_CONFIG!, "utf8")).not.toContain(key);
     expect(fetcher).toHaveBeenCalledWith(
       `${bound[MAGPIE_ACP_URL_ENV]}/models`,
       expect.objectContaining({ redirect: "error" }),
     );
-    await expect(createMagpieLaunch("minimax-code", dir)(launch, "open")).rejects.toMatchObject({
-      code: "unsupported",
-    });
+    for (const id of ["factory-droid", "minimax-code"]) {
+      await expect(createMagpieLaunch(id, dir)(launch, "open")).rejects.toMatchObject({ code: "unsupported" });
+    }
+    expect(fetcher).toHaveBeenCalledTimes(1);
   });
+
   it("preserves MiniMax wire IDs while associating Magpie models with the connected account", async () => {
     gateway();
     const modelId = `custom_provider:magpie/${route}`;
@@ -466,6 +617,7 @@ describe("Explicit local Magpie bindings", () => {
     const fetcher = gateway();
     const base = "http://localhost:3425";
     for (const endpoint of [
+      "https://remote.magpie.example/v1",
       "http://u:k@localhost/v1",
       `${base}/v1?key=test`,
       `${base}/v1#token`,
@@ -504,12 +656,30 @@ describe("Explicit local Magpie bindings", () => {
     expect(await readFile(join(namespace, "auth.json"), "utf8")).toBe("{}");
   });
 
-  it("never copies native keys or hooks to MiniMax discovery", async () => {
+  it("keeps native keys, hooks and private Sync data out of MiniMax discovery", async () => {
     const dir = await directory();
     const data = join(dir, "home");
     await mkdir(data);
+    const privateSyncDir = join(data, "sync");
+    await mkdir(privateSyncDir);
+    const privateSyncContent = "private-sync-content-fixture";
+    await writeFile(join(privateSyncDir, "private.json"), privateSyncContent);
     const raw =
-      "defaultModel: custom_provider:demo/m\nhooks: [{ command: not-for-discovery }]\ncustom_provider:\n  demo:\n    enabled: true\n    options:\n      apiKey: sensitive-original\n    models:\n      m: {}\n";
+      "defaultModel: custom_provider:demo/m\n" +
+      "sync:\n" +
+      "  passphrase: sync-passphrase-fixture\n" +
+      "  storageCredential: sync-storage-credential-fixture\n" +
+      `  privateContent: ${privateSyncContent}\n` +
+      "hooks: [{ command: not-for-discovery }]\n" +
+      "custom_provider:\n" +
+      "  demo:\n" +
+      "    enabled: true\n" +
+      "    options:\n" +
+      "      apiKey: sensitive-original\n" +
+      "      passphrase: provider-passphrase-fixture\n" +
+      "      storageCredential: provider-storage-credential-fixture\n" +
+      "    models:\n" +
+      "      m: {}\n";
     await writeFile(join(data, "config.yaml"), raw);
     await integration("minimax-code").isolateDiscovery!(
       dir,
@@ -518,7 +688,15 @@ describe("Explicit local Magpie bindings", () => {
       "catalog",
     );
     const config = await readFile(join(dir, "mcode", "config.yaml"), "utf8");
-    expect(config).not.toMatch(/sensitive-original|not-for-discovery/);
+    expect(JSON.parse(config)).toMatchObject({
+      defaultModel: "custom_provider:demo/m",
+      custom_provider: { demo: { options: { apiKey: "discovery" }, models: { m: {} } } },
+    });
+    expect(config).not.toMatch(
+      /sensitive-original|not-for-discovery|sync-passphrase-fixture|sync-storage-credential-fixture|provider-passphrase-fixture|provider-storage-credential-fixture|private-sync-content-fixture/,
+    );
+    await expect(readFile(join(dir, "mcode", "sync", "private.json"))).rejects.toMatchObject({ code: "ENOENT" });
     expect(await readFile(join(data, "config.yaml"), "utf8")).toBe(raw);
+    expect(await readFile(join(privateSyncDir, "private.json"), "utf8")).toBe(privateSyncContent);
   });
 });

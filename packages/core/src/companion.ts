@@ -6,12 +6,14 @@ import {
   CompanionWorkspaceAccess,
   defaultCompanionComputerScope,
 } from "./agent-access.ts";
-import type { ExecutorInfo } from "./agent-protocol.ts";
+import { AttachmentKind, type ExecutorInfo } from "./agent-protocol.ts";
 import { ApprovalRiskView } from "./approval.ts";
 import { ComputerScope } from "./computer.ts";
 import { degradeRamulusMarkup } from "./identifiers.ts";
-import { ExecutorId, Id, NativeRef, PermissionMode } from "./model.ts";
-import { ScheduleCadence } from "./scheduling.ts";
+import { EffortDelivery, ExecutorId, Id, NativeRef, PermissionMode, RuntimeModel } from "./model.ts";
+import { type ModelPreferences, preferredModelSelection } from "./model-selection.ts";
+import { rawExecutorKey } from "./permission-settings.ts";
+import { CompanionQuietAction, ScheduleCadence } from "./scheduling.ts";
 import { boundedNonEmptyString, boundedString, boundedTrimmedNullableString } from "./text-bounds.ts";
 
 // ── Appearance, Persona & Library Binding ──────────────────────────────────────
@@ -239,7 +241,7 @@ export const DEFAULT_COMPANION_PERSONA: CompanionPersona = {
   tone: "简短、温和",
   greeting: "嗨，我是 Ramulus。有什么想做的，直接告诉我就行。",
   rules: [
-    "你是日常 Companion——说话简短、温和，不确定时先问。",
+    "你是日常伙伴——说话简短、温和，不确定时先问。",
     "涉及花钱、发消息、删文件，先问我。",
     "多步的事开成事项，汇报回到主对话。",
     "想长期记住的事，按主题记成笔记。",
@@ -377,9 +379,11 @@ export const HostCompanionDefaults = z.object({
   mainExecutor: ExecutorId.nullable().default(null),
   mainModel: z.string().nullable().default(null),
   mainEffort: z.string().nullable().default(null),
+  mainFast: z.boolean().nullable().optional(),
   workerExecutor: ExecutorId.nullable().default(null),
   workerModel: z.string().nullable().default(null),
   workerEffort: z.string().nullable().default(null),
+  workerFast: z.boolean().nullable().optional(),
   permissionMode: PermissionMode.default("full"),
   defaultWorkspacePolicy: CompanionDefaultWorkspacePolicy.default("all_workspaces"),
   quietHours: HostCompanionQuietHours.prefault({}),
@@ -398,40 +402,94 @@ export const HostCompanionDefaults = z.object({
 });
 export type HostCompanionDefaults = z.infer<typeof HostCompanionDefaults>;
 
-function applyExecutorSpec(
-  base: { executor: ExecutorId | null; model: string | null; effort: string | null; fast: boolean },
-  spec?: CompanionExecutorSpec,
-): { executor: ExecutorId | null; model: string | null; effort: string | null; fast: boolean } {
-  if (spec?.mode !== "override") return base;
-  const executorChanged = spec.executor !== null && spec.executor !== base.executor;
+/** Changing the target must not carry a tier or speed from a different model. */
+export function patchCompanionExecutor(
+  current: CompanionExecutorSpec,
+  patch?: CompanionConfigurePatch["mainExec"],
+): CompanionExecutorSpec {
+  if (!patch) return current;
+  const executor = patch.executor === undefined ? current.executor : patch.executor;
+  const model = patch.model === undefined ? (executor === current.executor ? current.model : null) : patch.model;
+  const same = executor === current.executor && model === current.model && current.mode === "override";
+  const fast = patch.fast ?? (same ? current.fast : undefined);
   return {
-    executor: spec.executor ?? base.executor,
-    model: spec.model !== null ? spec.model : executorChanged ? null : base.model,
-    effort: spec.effort !== null ? spec.effort : executorChanged ? null : base.effort,
-    fast: spec.fast ?? base.fast,
+    mode: patch.mode ?? current.mode,
+    executor,
+    model,
+    effort: patch.effort === undefined ? (same ? current.effort : null) : patch.effort,
+    ...(fast !== undefined ? { fast } : {}),
   };
 }
 
-/** Effective settings shared by the Companion settings pickers and Host dispatch. */
+type Selection = Omit<CompanionExecutorSpec, "mode">;
+
+function applyExecutorSpec(base: Selection, spec?: CompanionExecutorSpec): Selection {
+  if (spec?.mode !== "override") return base;
+  const executorChanged = spec.executor !== null && spec.executor !== base.executor;
+  const modelChanged = executorChanged || (spec.model !== null && spec.model !== base.model);
+  return {
+    executor: spec.executor ?? base.executor,
+    model: spec.model ?? (executorChanged ? null : base.model),
+    effort: spec.effort ?? (modelChanged ? null : base.effort),
+    fast: spec.fast ?? (modelChanged ? undefined : base.fast),
+  };
+}
+
+/** Host dispatch and UI previews share the same role, override and pinned-model resolution. */
 export function companionExecutorSettings(
   defaults: HostCompanionDefaults | null,
   companion: Pick<CompanionInstanceConfig, "mainExec" | "workerExec"> | null,
   role: CompanionTurnRole,
+  context?: {
+    executors: readonly ExecutorInfo[];
+    preferences?: ModelPreferences | null;
+    override?: Partial<Selection>;
+  },
 ) {
-  const main = {
+  const main: Selection = {
     executor: defaults?.mainExecutor ?? null,
     model: defaults?.mainModel ?? null,
     effort: defaults?.mainEffort ?? null,
-    fast: false,
+    fast: defaults?.mainFast ?? undefined,
   };
-  if (role !== "worker") return applyExecutorSpec(main, companion?.mainExec);
-  const worker = {
-    executor: defaults?.workerExecutor ?? main.executor,
-    model: defaults?.workerModel ?? (defaults?.workerExecutor ? null : main.model),
-    effort: defaults?.workerEffort ?? (defaults?.workerExecutor ? null : main.effort),
-    fast: false,
+  const worker = role === "worker";
+  const base = worker
+    ? {
+        executor: defaults?.workerExecutor ?? main.executor,
+        model: defaults?.workerModel ?? (defaults?.workerExecutor ? null : main.model),
+        fast: defaults?.workerFast ?? (defaults?.workerExecutor || defaults?.workerModel ? undefined : main.fast),
+        effort: defaults?.workerEffort ?? (defaults?.workerExecutor || defaults?.workerModel ? null : main.effort),
+      }
+    : main;
+  let resolved = applyExecutorSpec(base, companion?.mainExec);
+  if (worker) resolved = applyExecutorSpec(resolved, companion?.workerExec);
+  if (context?.override) {
+    resolved = applyExecutorSpec(resolved, {
+      ...DEFAULT_COMPANION_EXECUTOR_SPEC,
+      ...context.override,
+      mode: "override",
+    });
+  }
+  if (!context) return { ...resolved, fast: resolved.fast ?? false };
+
+  const find = (id: string) => context.executors.find((e) => rawExecutorKey(e.id) === id);
+  if (resolved.executor === "ramulus" && !find("ramulus")) {
+    resolved = { executor: null, model: null, effort: null };
+  }
+  const exec = resolved.executor ? find(resolved.executor) : defaultCompanionExecutor(context.executors);
+  const executor = resolved.executor ?? rawExecutorKey(exec?.id);
+  // Only explicit pins are shared with long-running Companions. Recent drafts on
+  // unrelated workspaces must not reroute a chat, scheduled task, or worker.
+  const pin =
+    !resolved.model && context.preferences
+      ? preferredModelSelection({ ...context.preferences, memoryMode: "off" }, exec)
+      : null;
+  return {
+    executor,
+    model: resolved.model ?? pin?.model ?? null,
+    effort: resolved.effort ?? pin?.effort ?? null,
+    fast: resolved.fast ?? pin?.fast ?? false,
   };
-  return applyExecutorSpec(applyExecutorSpec(worker, companion?.mainExec), companion?.workerExec);
 }
 
 export function defaultCompanionExecutor(executors: readonly ExecutorInfo[]) {
@@ -448,9 +506,11 @@ export const HostCompanionDefaultsPatch = z.object({
   mainExecutor: ExecutorId.nullable().optional(),
   mainModel: z.string().nullable().optional(),
   mainEffort: z.string().nullable().optional(),
+  mainFast: z.boolean().nullable().optional(),
   workerExecutor: ExecutorId.nullable().optional(),
   workerModel: z.string().nullable().optional(),
   workerEffort: z.string().nullable().optional(),
+  workerFast: z.boolean().nullable().optional(),
   permissionMode: PermissionMode.optional(),
   defaultWorkspacePolicy: CompanionDefaultWorkspacePolicy.optional(),
   quietHours: HostCompanionQuietHours.partial().optional(),
@@ -467,6 +527,38 @@ export const HostCompanionDefaultsPatch = z.object({
   libraryBindings: z.array(CompanionLibraryBinding).max(200).optional(),
 });
 export type HostCompanionDefaultsPatch = z.infer<typeof HostCompanionDefaultsPatch>;
+
+/** A null Fast setting follows the pin. An explicit false disables it for that role. */
+export function patchCompanionRoleDefaults(current: HostCompanionDefaults, patch: HostCompanionDefaultsPatch) {
+  const role = (prefix: "main" | "worker") => {
+    const executor = patch[`${prefix}Executor`];
+    const model = patch[`${prefix}Model`];
+    const effort = patch[`${prefix}Effort`];
+    const fast = patch[`${prefix}Fast`];
+    const oldExecutor = current[`${prefix}Executor`];
+    const oldModel = current[`${prefix}Model`];
+    const changedExecutor = executor !== undefined && executor !== oldExecutor;
+    const changedModel = changedExecutor || (model !== undefined && model !== oldModel);
+    return {
+      executor: executor === undefined ? oldExecutor : executor,
+      model: model === undefined ? (changedExecutor ? null : oldModel) : model,
+      effort: effort === undefined ? (changedModel ? null : current[`${prefix}Effort`]) : effort,
+      fast: fast === undefined ? (changedModel ? null : current[`${prefix}Fast`]) : fast,
+    };
+  };
+  const main = role("main");
+  const worker = role("worker");
+  return {
+    mainExecutor: main.executor,
+    mainModel: main.model,
+    mainEffort: main.effort,
+    mainFast: main.fast,
+    workerExecutor: worker.executor,
+    workerModel: worker.model,
+    workerEffort: worker.effort,
+    workerFast: worker.fast,
+  };
+}
 
 export function createDefaultHostCompanionDefaults(hostId: string, now = Date.now()): HostCompanionDefaults {
   return HostCompanionDefaults.parse({
@@ -732,6 +824,8 @@ export type CompanionMessageRef = z.infer<typeof CompanionMessageRef>;
 
 export const CompanionArtifact = z.object({
   artifactId: Id,
+  /** Original user upload kind. Older artifacts only recorded their media type. */
+  attachmentKind: AttachmentKind.optional(),
   companionId: Id,
   turnId: Id,
   messageId: Id,
@@ -855,6 +949,8 @@ export type CompanionSessionContinuity = z.infer<typeof CompanionSessionContinui
 
 export const CompanionPendingPermission = z.object({
   requestId: Id,
+  /** One-shot native confirmation. It cannot grant a persistent permission. */
+  confirmation: z.boolean().optional(),
   companionId: Id,
   turnId: Id,
   action: boundedNonEmptyString(240, "Permission required"),
@@ -890,6 +986,8 @@ export const CompanionTurn = z.object({
   silenceReason: z.string().nullable(),
   executor: ExecutorId.nullable(),
   model: z.string().nullable(),
+  runtimeModel: RuntimeModel.optional(),
+  effortDelivery: EffortDelivery.optional(),
   nativeSessionId: z.string().nullable(),
   sessionResetReason: z.string().nullable(),
   /** How the underlying native executor session was obtained for this turn. */
@@ -934,6 +1032,8 @@ export type CompanionWorkerWorkspaceRef = z.infer<typeof CompanionWorkerWorkspac
 export const CompanionWorkerSession = z.object({
   workerId: Id,
   companionId: Id,
+  /** Public message on the dispatching Main turn. Absent for standalone and legacy Workers. */
+  originMessageId: Id.optional(),
   taskId: Id,
   matterId: Id.nullable(),
   coordinationId: Id.nullable(),
@@ -1085,6 +1185,8 @@ export const CompanionMemoryRun = z.object({
   runId: Id,
   companionId: Id,
   kind: z.enum(["silent_extract", "expiry_sweep", "manual_organize", "write", "archive", "rollback"]),
+  // Describe recovery without retaining a forgotten note in the version list.
+  restoreScope: z.literal("archive_entry").optional(),
   status: z.enum(["applied", "needs_confirmation", "rolled_back", "blocked_secret", "noop"]),
   summary: z.string(),
   changedFiles: z.array(z.string()).default([]),
@@ -1226,6 +1328,9 @@ export const CompanionTriggerRun = z.object({
   companionId: Id,
   eventId: z.string().nullable(),
   outcome: CompanionTriggerRunOutcome,
+  quietAction: CompanionQuietAction.optional(),
+  /** Original trigger receipts grouped into this digest, without copying private event data. */
+  digestOf: z.array(Id).max(200).optional(),
   turnId: Id.nullable(),
   extractedPayload: z.record(z.string(), z.unknown()).nullable(),
   reason: z.string().nullable(),

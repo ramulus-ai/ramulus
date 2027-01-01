@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { PtyHolderClient } from "./pty-holder-client.ts";
+import { parseOsc7Cwd } from "./terminal-osc.ts";
 import {
   TerminalScrollback,
   Terminals,
@@ -39,6 +40,21 @@ it("does not replay a dependency installer locally when its holder spawn respons
   }
 });
 
+describe("terminal OSC 7", () => {
+  it("decodes Windows drive paths and preserves UNC share names", () => {
+    expect(parseOsc7Cwd("file:///D:/Work%20Files/%E6%96%87", "win32")).toBe("D:\\Work Files\\文");
+    expect(parseOsc7Cwd("file://PC/c%3A/Dev", "win32")).toBe("c:\\Dev");
+    expect(parseOsc7Cwd("file://nas/team%20share/dev", "win32")).toBe("\\\\nas\\team share\\dev");
+  });
+
+  it("preserves POSIX hosts' path semantics and ignores invalid updates", () => {
+    expect(parseOsc7Cwd("file://laptop/home/a%20b", "linux")).toBe("/home/a b");
+    for (const bad of ["https://example.org/C:/", "file:///C:/%ZZ", "file:///C:/a%00b"]) {
+      expect(parseOsc7Cwd(bad, "win32")).toBeNull();
+    }
+  });
+});
+
 describe("terminalShell", () => {
   it("preserves the portable Linux tool path without changing other login shells", () => {
     const portable = { RAMULUS_PORTABLE_HOST: "1" };
@@ -46,6 +62,14 @@ describe("terminalShell", () => {
     expect(terminalShellArgs({}, "linux")).toEqual(["-l"]);
     expect(terminalShellArgs(portable, "darwin")).toEqual(["-l"]);
     expect(terminalShellArgs({}, "win32")).toEqual([]);
+  });
+
+  it("ignores an MSYS-only SHELL on Windows and keeps explicit Windows shells", () => {
+    expect(terminalShell({ SHELL: "/usr/bin/bash" }, "win32")).toBe("powershell.exe");
+    expect(terminalShell({ SHELL: '"C:\\Program Files\\Git\\bin\\bash.exe"' }, "win32")).toBe(
+      "C:\\Program Files\\Git\\bin\\bash.exe",
+    );
+    expect(terminalShell({ SHELL: "pwsh.exe" }, "win32")).toBe("pwsh.exe");
   });
 
   it("uses platform defaults when started by a service without SHELL", () => {
@@ -262,4 +286,51 @@ describe("Terminals idempotent resize and ref-counted backpressure", () => {
       }
     },
   );
+});
+
+describe("Windows terminal creation recovery", () => {
+  it("shares one named PTY across simultaneous opens and correlates a lost response", async () => {
+    const terminals = new Terminals();
+    const options = { cols: 80, rows: 24, reuse: true, name: "Shell", createRequestId: "c-1" };
+    try {
+      const [first, second] = await Promise.all([
+        terminals.create("w", process.cwd(), options),
+        terminals.create("w", process.cwd(), { ...options, name: " shell ", createRequestId: "c-2" }),
+      ]);
+      expect(second.id).toBe(first.id);
+      expect(first.createRequestId).toBe("c-1");
+      expect((await terminals.create("w", process.cwd(), { ...options, reuse: false })).id).toBe(first.id);
+      expect(terminals.list("w")).toHaveLength(1);
+    } finally {
+      await terminals.closeAll();
+    }
+  });
+
+  it.each([true, false])("never reruns a command when the holder loses the spawn reply (found=%s)", async (found) => {
+    const terminals = new Terminals({
+      holder: { serviceDir: process.cwd(), hostId: "h", instanceId: "i", dataEpoch: "e" },
+    });
+    vi.spyOn(PtyHolderClient.prototype, "ensureConnected").mockResolvedValue();
+    const spawn = vi.spyOn(PtyHolderClient.prototype, "spawn").mockRejectedValue(new Error("lost reply"));
+    vi.spyOn(PtyHolderClient.prototype, "list").mockImplementation(async () => {
+      const info = spawn.mock.calls[0]![0].info;
+      return [{ info: { ...info, id: found ? info.id : "another" }, pid: 12, startOffset: 0, cursor: 0 }];
+    });
+    vi.spyOn(PtyHolderClient.prototype, "closeTerminal").mockReturnValue(true);
+    try {
+      const result = terminals.create("w", process.cwd(), { cols: 80, rows: 24, command: "echo once" });
+      if (found) {
+        const term = await result;
+        expect(term.id).toBe(spawn.mock.calls[0]![0].info.id);
+        expect(terminals.get(term.id)?.pty).toBeNull();
+      } else {
+        await expect(result).rejects.toThrow("lost reply");
+        expect(terminals.list("w")).toEqual([]);
+      }
+      expect(spawn).toHaveBeenCalledTimes(1);
+    } finally {
+      await terminals.closeAll();
+      vi.restoreAllMocks();
+    }
+  });
 });

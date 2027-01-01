@@ -72,7 +72,7 @@
   height: 6px;
   border-radius: var(--radius-round);
   background: currentColor;
-  animation: orch-pulse 1.5s ease-in-out infinite;
+  animation: var(--live-animation, orch-pulse 1.5s ease-in-out infinite);
 }
 @keyframes orch-pulse {
   0%,
@@ -152,32 +152,18 @@
   border: 1px solid var(--hairline);
 }
 
-/* ── Worktree family cross-tree pills & ProjectDetail concentric family cards ──
-   Reuses the Sidebar's native `TreeRails` cubic-Bézier rail geometry (zero horizontal divider, zero ::before hacks).
-   1:1 pixel-center alignment across desktop/tablet worktree nesting:
-     d=1 Root (30px avatar): pad-left 10px + 15px = 25px (--proj-rail-origin)
-     d=2 Child (20px avatar): rail 25px -> Bezier ends 33px -> 2px breath -> pill left 35px + pad 6px + 10px = 51px (+26)
-     d=3 Grandchild: rail 51px -> Bezier ends 59px -> 2px breath -> pill left 61px + pad 6px + 10px = 77px (+26) */
+/* Worktree families use the shared TreeRails geometry. The root icon is
+   centered at 10 + 15px, with each child another 10 + 6 + 10px in. */
 .proj-ws-family {
-  --proj-rail-origin: 25px;
-  --proj-rail-step: 26px;
-  --proj-rail-offset: 10px;
-  --tree-line: color-mix(in oklab, var(--text) 14%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 11%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 8.5%, transparent);
-  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 42%, transparent);
+  --rail-origin: 25px;
+  --rail-step: 26px;
+  --rail-offset: 10px;
   display: flex;
   flex-direction: column;
   padding: 6px;
   border-radius: var(--radius-card);
   border: 1px solid color-mix(in oklab, var(--border) 76%, transparent);
   background: color-mix(in oklab, var(--raised) 76%, transparent);
-}
-:root[data-appearance="dark"] .proj-ws-family {
-  --tree-line: color-mix(in oklab, var(--text) 16%, transparent);
-  --tree-line-sub: color-mix(in oklab, var(--text) 12%, transparent);
-  --tree-line-deep: color-mix(in oklab, var(--text) 9%, transparent);
-  --tree-line-hover: color-mix(in oklab, var(--brand-accent) 48%, transparent);
 }
 .proj-ws-family-kids {
   display: flex;
@@ -198,53 +184,13 @@
   padding: 8px 10px;
 }
 .proj-wt-node > .proj-ws-row.is-in-family.is-wt-child {
-  margin-left: calc(
-    var(--proj-rail-origin) +
-    (min(var(--d, 2), 5) - 2) *
-    var(--proj-rail-step) +
-    var(--proj-rail-offset)
-  );
+  margin-left: calc(var(--rail-origin) + (var(--d, 2) - 2) * var(--rail-step) + var(--rail-offset));
   gap: 10px;
   border-radius: var(--radius-nav);
   padding: 7px 10px 7px 6px;
 }
 .proj-wt-node > .proj-ws-row.is-in-family.is-wt-child .proj-ws-top b {
   font-weight: 500;
-}
-.proj-ws-family .guide,
-.proj-ws-family .elbow {
-  --tree-rail-x: calc(var(--proj-rail-origin) + (min(var(--g, 2), 5) - 2) * var(--proj-rail-step));
-  --rail-c: var(--tree-line);
-  position: absolute;
-  left: var(--tree-rail-x);
-  pointer-events: none;
-  transition:
-    background-color var(--motion-surface) var(--ease-standard),
-    color var(--motion-surface) var(--ease-standard),
-    opacity var(--motion-surface) var(--ease-standard);
-}
-.proj-ws-family :is(.guide, .elbow)[data-g="3"] {
-  --rail-c: var(--tree-line-sub);
-}
-.proj-ws-family :is(.guide, .elbow)[data-g="4"],
-.proj-ws-family :is(.guide, .elbow)[data-g="5"] {
-  --rail-c: var(--tree-line-deep);
-}
-.proj-ws-family .guide {
-  top: 0;
-  bottom: 0;
-  width: 1px;
-  border: 0;
-  background: var(--rail-c);
-}
-.proj-ws-family .guide.up {
-  bottom: calc(50% + 7px);
-}
-.proj-ws-family .guide.up.end {
-  bottom: calc(50% + 9px);
-}
-.proj-ws-family .guide.tail {
-  top: calc(50% - 7px);
 }
 /* Organic stem emerging cleanly right beneath the parent's avatar */
 .proj-ws-family .proj-wt-node[data-d="1"] > .guide.stem {
@@ -253,38 +199,9 @@
 .proj-ws-family .proj-wt-node:not([data-d="1"]) > .guide.stem {
   top: calc(50% + 13px);
 }
-/* Cubic-Bézier SVG branch elbow (1:1 with sidebar.css viewBox="0 0 9 12") */
-.proj-ws-family svg.elbow {
-  top: calc(50% - 9px);
-  width: 9px;
-  height: 12px;
-  border: 0;
-  color: var(--rail-c);
-  overflow: visible;
-  clip-path: inset(0 -2px -2px -2px);
-}
-.proj-ws-family svg.elbow.mid {
-  clip-path: inset(2px -2px -2px -2px);
-}
-.proj-ws-family svg.elbow path {
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.1;
-  stroke-linecap: round;
-  vector-effect: non-scaling-stroke;
-}
 @media (hover: hover) and (pointer: fine) {
   .proj-ws-family .proj-ws-row.is-in-family:hover {
     background: color-mix(in oklab, var(--text) 5%, transparent);
-  }
-  .proj-ws-family .proj-wt-node:hover > .elbow {
-    --rail-c: var(--tree-line-hover);
-  }
-}
-@media (prefers-reduced-motion: reduce) {
-  .proj-ws-family .guide,
-  .proj-ws-family .elbow {
-    transition: none;
   }
 }
 .proj-hero-card .proj-hero-acts {
@@ -292,36 +209,16 @@
   justify-content: flex-start;
 }
 :root[data-tier="mobile"] .proj-ws-family {
-  --proj-rail-origin: 23px;
-  --proj-rail-step: 24px;
-  --proj-rail-offset: 9px;
-  --proj-elbow-y: 21px;
+  --rail-origin: 23px;
+  --rail-step: 24px;
+  --rail-offset: 9px;
+  --tree-elbow-y: 21px;
 }
 :root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .proj-ws-row.is-in-family {
   padding: 10px 8px;
 }
 :root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .proj-ws-row.is-in-family.is-wt-child {
-  margin-left: calc(
-    var(--proj-rail-origin) +
-    (min(var(--d, 2), 5) - 2) *
-    var(--proj-rail-step) +
-    var(--proj-rail-offset)
-  );
   padding: 10px 8px 10px 5px;
-}
-:root[data-tier="mobile"] .proj-ws-family .guide.up {
-  height: calc(var(--proj-elbow-y) - 7px);
-  bottom: auto;
-}
-:root[data-tier="mobile"] .proj-ws-family .guide.up.end {
-  height: calc(var(--proj-elbow-y) - 9px);
-  bottom: auto;
-}
-:root[data-tier="mobile"] .proj-ws-family .guide.tail {
-  top: calc(var(--proj-elbow-y) - 7px);
-}
-:root[data-tier="mobile"] .proj-ws-family svg.elbow {
-  top: calc(var(--proj-elbow-y) - 9px);
 }
 /* Start mobile parent stems beneath wrapped action pills so rails never cross buttons */
 :root[data-tier="mobile"] .proj-ws-family .proj-wt-node > .guide.stem {
@@ -750,6 +647,16 @@ textarea.input.wt-file-input {
 .sb-orch-pill.is-in {
   color: var(--secondary);
   background: color-mix(in oklab, var(--text) 6%, transparent);
+}
+.sb-orch-pill.is-in:has(.sb-source-avatar) {
+  min-width: 68px;
+  font-family: inherit;
+}
+.sb-orch-pill > .sb-source-avatar {
+  display: grid;
+  flex: none;
+  width: 16px;
+  height: 16px;
 }
 .sb-orch-pill.is-done {
   color: var(--secondary);
@@ -1276,37 +1183,68 @@ textarea.input.wt-file-input {
 .draft-wt-seg {
   border-radius: var(--radius-pill);
 }
-.draft-wt-fields {
+.draft-wt-status {
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
-  gap: 7px 8px;
-  width: 100%;
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
-  border: 1px solid color-mix(in oklab, var(--brand-accent) 22%, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 3.5%, var(--raised));
-  box-shadow: var(--elevation-raised);
-  animation: orch-quick-in 180ms var(--ease-expo) both;
+  gap: 8px;
+  margin: 0 10px 8px;
+  font-size: var(--text-control);
+  color: var(--status-error);
+  overflow-wrap: anywhere;
 }
-.draft-wt-branch {
-  flex: 1 1 270px;
-  min-width: 0;
+.draft-wt-fields {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
+}
+.draft-wt-route {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px;
+  background: var(--control-fill);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--secondary);
+}
+.draft-wt-route > .i {
+  flex: none;
 }
 .draft-wt-from {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
-  max-width: 100%;
-  min-height: 30px;
-  font-size: var(--text-caption);
+  max-width: 45%;
+  min-height: 32px;
+  font-size: var(--text-control);
+  font-weight: var(--weight-medium);
   color: var(--text);
-  padding: 4px 10px;
+  padding-inline: 11px 8px;
   border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--text) 5%, transparent);
+  background: var(--inset);
   transition: background var(--motion-feedback) var(--ease-standard);
+}
+.draft-wt-branch {
+  flex: 1;
+  min-width: 0;
+  min-height: 32px;
+  font-size: var(--text-control);
+  color: var(--text);
+  background: transparent;
+  border: 0;
+  padding-inline: 2px 6px;
+  text-overflow: ellipsis;
+}
+.draft-wt-branch::placeholder {
+  color: var(--secondary);
+}
+.draft-wt-route:has(.draft-wt-branch:focus) {
+  box-shadow: var(--focus-glow);
+  border-color: var(--brand-accent);
+}
+.draft-wt-branch:focus {
+  outline: none;
 }
 .draft-wt-from .i {
   color: var(--secondary);
@@ -1331,33 +1269,46 @@ textarea.input.wt-file-input {
   color: var(--brand-accent);
   background: var(--hover);
 }
-@media (pointer: coarse) {
-  .draft-wt-from,
-  .wt-base-options .mi,
-  .wt-base-pop .tpk-search {
-    min-height: 44px;
-  }
-}
 .draft-wt-carry {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   border-radius: var(--radius-pill);
+}
+.draft-wt-carry button,
+.wt-pop-mode button {
+  padding-inline: 6px;
+  height: auto;
+  min-height: 28px;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
+:root:is([data-pointer="coarse"], [data-tier="mobile"])
+  :is(
+    :where(.wt-pop-body) .draft-wt-from,
+    .draft-wt-branch,
+    :where(.wt-pop-body) .draft-wt-carry button,
+    .wt-base-options .mi,
+    .wt-base-pop .tpk-search,
+    .wt-pop-mode button,
+    .wt-pop-foot .orch-foot-done
+  ) {
+  min-height: 44px;
+}
+
+/* Keep the request visible without placing it over the first readable line. */
 .conv-worker-strip {
-  position: sticky;
-  top: 8px;
-  z-index: var(--z-sticky, 10);
+  flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin: 8px auto 4px;
-  padding: 7px 12px;
-  width: min(var(--reading-width), calc(100% - 24px));
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--glass-border);
-  background: color-mix(in srgb, var(--raised) 70%, var(--glass-pill-bg));
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
-  box-shadow: var(--glass-pill-shadow);
+  gap: 4px 8px;
+  margin: 6px auto 4px;
+  padding: 4px 12px;
+  width: min(var(--reading-width), calc(100% - 32px));
+  border-radius: var(--radius-control);
+  border: 1px solid var(--hairline);
+  background: var(--stage-card);
   font-size: var(--text-caption);
 }
 .conv-worker-strip-dot {
@@ -1374,7 +1325,11 @@ textarea.input.wt-file-input {
 }
 .conv-worker-strip-acts {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
+  max-width: 100%;
+  margin-left: auto;
   gap: 6px;
   flex: none;
 }
@@ -1387,23 +1342,19 @@ textarea.input.wt-file-input {
   background: color-mix(in oklab, var(--text) 6%, transparent);
 }
 .conv-worker-strip.is-mobile {
-  flex-wrap: wrap;
-  row-gap: 6px;
   width: calc(100% - 16px);
-  padding: 8px 12px;
+  padding: 4px 10px;
   border-radius: var(--radius-card);
 }
-.conv-worker-strip.is-mobile .conv-worker-strip-copy {
-  flex: 1 1 calc(100% - 20px);
-}
-.conv-worker-strip.is-mobile .conv-worker-strip-acts {
-  width: 100%;
-  justify-content: flex-end;
+@container pane (max-width: 480px) {
+  .conv-worker-strip-copy {
+    flex-basis: calc(100% - 20px);
+  }
 }
 @media (pointer: coarse) {
-  .conv-worker-strip .conv-stepper-btn {
-    min-width: 36px;
-    min-height: 36px;
+  .conv-worker-strip :is(.conv-stepper-btn, .btn) {
+    min-width: 44px;
+    min-height: 44px;
   }
 }
 
@@ -1436,13 +1387,6 @@ textarea.input.wt-file-input {
 }
 
 /* ── Cross-Host project groups ── */
-.sb-group-mode {
-  padding: 0 0 6px;
-  --seg-h: 24px;
-}
-.sb-group-mode > .seg.lite.sb-seg {
-  margin-top: 0;
-}
 .sb-host-group {
   position: relative;
 }
@@ -1472,7 +1416,7 @@ textarea.input.wt-file-input {
 .sb-host-state {
   margin-inline-start: auto;
   font-weight: var(--weight-medium);
-  color: var(--status-attention);
+  color: var(--secondary);
 }
 .sb-host-head[data-conn="unauthorized"] .sb-host-state {
   color: var(--status-error);

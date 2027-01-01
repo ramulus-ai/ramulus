@@ -1,25 +1,16 @@
 // Singleton pooled background parse worker client with 60s idle auto-termination,
 // request ID correlation, AbortSignal cancellation, and automatic synchronous fallback.
-import Papa from "papaparse";
-import { MAX_TABLE_ROWS, type PreviewSheet, previewSheet, type TableCell } from "./table.ts";
+import { type ParsedCsvResult, parseCsvSync } from "./csv.ts";
 
 export const CSV_WORKER_THRESHOLD = 64_000;
 const WORKER_IDLE_MS = 60_000;
-
-export interface ParsedCsvResult {
-  sheet: PreviewSheet;
-  delimiter: string;
-  hasQuoteWarning: boolean;
-  searchCorpus: string[];
-  colWidths: number[];
-}
 
 export type ParseWorkerRequest = {
   id: number;
   op: "parseCsv";
   text: string;
   path: string;
-  isTsv: boolean;
+  delimiter: string;
 };
 
 export type ParseWorkerResponse =
@@ -41,60 +32,6 @@ function createAbortError(): Error {
   const err = new Error("Aborted");
   err.name = "AbortError";
   return err;
-}
-
-function cellToText(value: TableCell | undefined): string {
-  if (value === null || value === undefined) return "";
-  if (value instanceof Date) return value.toISOString().slice(0, 10);
-  return String(value);
-}
-
-export function buildSearchCorpus(rows: TableCell[][]): string[] {
-  const corpus = new Array<string>(rows.length);
-  for (let r = 0; r < rows.length; r++) {
-    const cells = rows[r];
-    if (!cells) continue;
-    let joined = "";
-    for (let c = 0; c < cells.length; c++) {
-      if (c > 0) joined += "\0";
-      joined += cellToText(cells[c]);
-    }
-    corpus[r] = joined.toLowerCase();
-  }
-  return corpus;
-}
-
-export function estimateColumnWidths(rows: TableCell[][], columns: number): number[] {
-  const sampleCount = Math.min(rows.length, 64);
-  const widths = new Array<number>(columns).fill(104);
-  for (let c = 0; c < columns; c++) {
-    let maxChars = 6;
-    for (let r = 0; r < sampleCount; r++) {
-      const len = cellToText(rows[r]?.[c]).length;
-      if (len > maxChars) maxChars = len;
-    }
-    widths[c] = Math.max(96, Math.min(280, Math.round(maxChars * 7.6 + 34)));
-  }
-  return widths;
-}
-
-/** Synchronous CSV/TSV parse used for small files (<= 64 KB) and non-Worker environments (tests). */
-export function parseCsvSync(text: string, path: string, isTsv: boolean): ParsedCsvResult {
-  const parsed = Papa.parse<string[]>(text, {
-    delimiter: isTsv ? "\t" : "",
-    preview: MAX_TABLE_ROWS + 1,
-    skipEmptyLines: true,
-  });
-  const delimiter = parsed.meta.delimiter || (isTsv ? "\t" : ",");
-  const name = path.split("/").at(-1) ?? "";
-  const sheet = previewSheet(name, parsed.data);
-  return {
-    sheet,
-    delimiter,
-    hasQuoteWarning: parsed.errors.some((error) => error.type === "Quotes"),
-    searchCorpus: buildSearchCorpus(sheet.rows),
-    colWidths: estimateColumnWidths(sheet.rows, sheet.columns),
-  };
 }
 
 function clearIdleTimer(): void {
@@ -174,16 +111,16 @@ function ensureWorker(): Worker | null {
 export function parseCsvInWorker(
   text: string,
   path: string,
-  isTsv: boolean,
+  delimiter: string,
   signal?: AbortSignal,
 ): Promise<ParsedCsvResult> {
   if (signal?.aborted) return Promise.reject(createAbortError());
   if (text.length <= CSV_WORKER_THRESHOLD || typeof Worker === "undefined") {
-    return Promise.resolve(parseCsvSync(text, path, isTsv));
+    return Promise.resolve(parseCsvSync(text, path, delimiter));
   }
   const worker = ensureWorker();
   if (!worker) {
-    return Promise.resolve(parseCsvSync(text, path, isTsv));
+    return Promise.resolve(parseCsvSync(text, path, delimiter));
   }
 
   clearIdleTimer();
@@ -198,7 +135,7 @@ export function parseCsvInWorker(
     if (signal) signal.addEventListener("abort", onAbort, { once: true });
     pending.set(id, { resolve, reject, cleanup });
     try {
-      const req: ParseWorkerRequest = { id, op: "parseCsv", text, path, isTsv };
+      const req: ParseWorkerRequest = { id, op: "parseCsv", text, path, delimiter };
       worker.postMessage(req);
     } catch {
       pending.delete(id);
@@ -207,7 +144,7 @@ export function parseCsvInWorker(
       if (signal?.aborted) {
         reject(createAbortError());
       } else {
-        resolve(parseCsvSync(text, path, isTsv));
+        resolve(parseCsvSync(text, path, delimiter));
       }
     }
   });

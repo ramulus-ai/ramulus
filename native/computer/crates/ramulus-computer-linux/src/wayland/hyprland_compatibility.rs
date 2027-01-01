@@ -71,7 +71,7 @@ const QUIRKS: &[Quirk] = &[
 /// refusal code.
 pub(super) fn admit(pid: u32, address: u64, keyboard: bool) -> Result<Admission, &'static str> {
     let window = super::hyprland::window_for_address(address).ok_or("target_unavailable")?;
-    let user_apps = xdg_config_dir().map(|dir| dir.join(USER_APPS));
+    let user_apps = super::xdg_config_dir().map(|dir| dir.join(USER_APPS));
     admit_target(pid, window.pid, window.xwayland, keyboard, QUIRKS, user_apps.as_deref())
 }
 
@@ -334,15 +334,4 @@ mod tests {
             Ok(Admission::User)
         );
     }
-}
-
-fn xdg_config_dir() -> Option<std::path::PathBuf> {
-    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME") {
-        if !dir.is_empty() {
-            return Some(std::path::PathBuf::from(dir));
-        }
-    }
-    std::env::var_os("HOME")
-        .filter(|h| !h.is_empty())
-        .map(|h| std::path::PathBuf::from(h).join(".config"))
 }

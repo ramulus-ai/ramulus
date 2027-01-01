@@ -1,8 +1,12 @@
 // Typed transport to one Host: commands, reads and SSE observation.
 import {
+  type AccountChange,
+  AccountImpact,
   AccountPool,
   type AccountPoolCreateInput,
   type AccountPoolUpdateInput,
+  AccountReadback,
+  AccountSummary,
   AccountVaultRoutes,
   AcpRegistryCatalogResponse,
   type AcpRegistryInstallRequest,
@@ -12,6 +16,7 @@ import {
   AgentContextView,
   AgentProfile,
   type AgentProfileCreateInput,
+  AgentProfileReferences,
   type AgentProfileUpdateInput,
   AgentReport,
   AgentSearchHit,
@@ -26,10 +31,12 @@ import {
   type AuthSessionStartRequest,
   AuthSessionView,
   AutoResumeSettings,
+  accountWriteReceiptPayload,
   type BackupExportRequest,
   BackupExportResult,
   type BackupRestoreRequest,
   BackupRestoreResult,
+  BackupReview,
   BackupScheduleConfig,
   BackupScheduleRunResult,
   type BackupScheduleUpdate,
@@ -43,6 +50,7 @@ import {
   ChangesCommitResult,
   type ChatImportRequest,
   ChatImportResult,
+  ChatImportReview,
   type CheckpointRevertInput,
   CheckpointRevertResult,
   CheckpointRoutes,
@@ -50,6 +58,7 @@ import {
   type CliInstallInput,
   CliInstallStatus,
   CloudAccountRoutes,
+  CloudBindingGuard,
   CloudBindingStatus,
   type CloudBindRequest,
   CloudDeviceFlowPollResult,
@@ -59,8 +68,13 @@ import {
   type CloudLocalSessionRequest,
   CloudMeshSyncResult,
   CloudProvidersDiscovery,
+  type CloudSttTestRequest,
+  CloudSttTestResult,
   type CloudUnbindRequest,
+  Command,
+  CommandDiscovery,
   type CommandInput,
+  type CommandOf,
   type CommandType,
   CompanionArtifact,
   type CompanionAvatarCrop,
@@ -93,8 +107,10 @@ import {
   CompanionTriggerRunOutcome,
   CompanionTurn,
   CompanionWorkerSession,
+  type ComposioApiKeyInput,
   ComposioConnectAppResult,
   ComposioConnectOAuthResult,
+  type ComposioOAuthInput,
   ComposioStatus,
   ConnectivityRoutes,
   type ContextCarryPreset,
@@ -110,15 +126,19 @@ import {
   CustomAcpProbeResult,
   CustomAcpRoutes,
   type CustomAcpTestRequest,
+  commandReceiptPayload,
   DataPortabilityRoutes,
   DeviceGrant,
   type DictationChunk,
   EffectiveLibraryPreview,
   ExecutorBinding,
+  type ExecutorBindingLaunchUpdate,
+  ExecutorBindingScope,
   type ExecutorBindingUpsertInput,
   type ExecutorId,
   ExecutorInfo,
   ExecutorModelsCatalog,
+  ExecutorSetup,
   FileContent,
   FileCreateResult,
   FileEntry,
@@ -132,6 +152,8 @@ import {
   GitPrStatusResult,
   GlobalAgentFileContent,
   GlobalAgentFileEntry,
+  type GlobalFileChange,
+  GlobalFileResult,
   GraphDag,
   GraphImpact,
   GraphLineage,
@@ -169,12 +191,19 @@ import {
   HostProof,
   HostWorktreeDiscoverySettings,
   type HostWorktreeDiscoverySettingsUpdate,
+  hasSnapshotGroup,
+  type IdentityRequest,
   InstructionSetPreview,
   type InviteRequest,
   Item,
+  type LaunchOptions,
+  LaunchResolution,
+  LibraryConsumers,
   LibraryPluginEntry,
   LibraryPluginProbeResult,
+  LibraryResolution,
   LibraryRevisionItem,
+  LibrarySkillStorage,
   type LibrarySyncKind,
   type LibraryTarget,
   type LocalSttModelId,
@@ -182,14 +211,28 @@ import {
   type LocalTtsModelId,
   LocalTtsModelStatus,
   LocalVoiceStatus,
+  type LoginReview,
   MAX_BUFFERED_DOWNLOAD_BYTES,
   MAX_WORKSPACE_DOWNLOAD_BYTES,
+  MagpieCatalog,
+  MagpieCatalogRequest,
+  MagpieHandoffRequest,
+  MagpieHandoffResult,
+  MagpieObservation,
+  MagpieRoutes,
+  MagpieWebRequest,
+  MagpieWebResponse,
+  MagpieWebSession,
+  type ManagementRequest,
+  ManagementResult,
+  type ManagementReview,
   MarketMcpItem,
   MarketMcpPage,
   MarketPluginItem,
   MarketSkillItem,
   MarketSkillPreview,
   McpHealthReport,
+  McpLoginStatus,
   type McpMarketView,
   McpOAuthAccountSummary,
   McpOAuthStreamEvent,
@@ -199,12 +242,30 @@ import {
   MediaPlaybackInfo,
   MediaStreamTicket,
   ModelEffortOptions,
+  NATIVE_APK_MAX_BYTES,
+  NATIVE_FILE_MAX_BYTES,
+  NATIVE_PREVIEW_TYPE,
+  NATIVE_VIDEO_TYPE,
+  type NativeApkRequest,
+  NativeApps,
+  NativeCliReport,
+  NativeFiles,
   NativeImportBatchResult,
   type NativeImportItemSpec,
+  NativeInventory,
   NativeInventorySnapshot,
   type NativeInventorySource,
+  NativeLogs,
+  type NativeRead,
+  type NativeRequest,
+  NativeResult,
+  NativeRoutes,
   NativeSessionSummary,
+  NativeSnapshots,
+  type NativeSyncResolution,
   NativeSyncStatus,
+  type NativeUpload,
+  type NativeVideoFrame,
   type NotificationClearInput,
   NotificationListResponse,
   type NotificationReadAllInput,
@@ -217,6 +278,9 @@ import {
   PairCode,
   PeerHostRoutes,
   PeerHostSummary,
+  PendingSignIn,
+  type PluginChange,
+  PluginImpact,
   ProfileDiscoverResponse,
   type ProfileImportPreviewRequest,
   ProfileImportPreviewResponse,
@@ -224,12 +288,15 @@ import {
   ProfileImportResult,
   ProfilePackage,
   ProfileProbeResult,
+  type ProjectApplyRequest,
+  ProjectApplyResult,
   ProjectExportBundle,
   type ProjectImportItemSpec,
   ProjectImportResult,
   ProjectMcpPreview,
   type ProjectMcpSelection,
   ProjectNativeStatus,
+  ProjectSkillComparison,
   type ProtocolDecodeIssue,
   type PushTokenRegistration,
   parseConversationResilient,
@@ -237,6 +304,7 @@ import {
   parseSnapshotResilient,
   QWEN_PCM_TYPE,
   QWEN_TTS_MODEL_ID,
+  RECEIPT_MATCH_HEADER,
   RELAY_PATH_HINT,
   RELAY_SPEECH_ACCEPT,
   ReadAnchor,
@@ -250,19 +318,34 @@ import {
   type RuntimeInstallInput,
   RuntimeInstallResult,
   type RuntimeSessionLifecycle,
+  readAccountReviewImpact,
+  requiresExtendedVocabulary,
+  restrictedPluginBuild,
   ScheduleForecast,
   type ScheduleForecastInput,
   SchedulingRecommendation,
+  SessionConfig,
+  SessionIdentity,
+  SettingsMessage,
+  type SettingsQuery,
+  SettingsReply,
+  SettingsRoutes,
+  SettingsTarget,
   SherpaRuntimeStatus,
+  SkillContentReview,
+  type SkillFileChange,
   SkillFileContent,
   SkillFileList,
+  SkillFileResult,
   SkillPackage,
   SkillSourceProbeResult,
   SkillUpdateReport,
   SlashCommandCatalog,
   SlashCommandsStreamEvent,
   type Snapshot,
+  SnapshotDeferredPart,
   SnapshotDeferredSlices,
+  type SnapshotGroup,
   SoftwareStreamEvent,
   Spec,
   SpecFilesResponse,
@@ -279,15 +362,24 @@ import {
   type StreamProfile,
   StudioAsset,
   StudioAssetList,
+  StudioCameraCommand,
+  StudioCameraConfirmation,
   type StudioRequest,
   StudioResult,
+  StudioTimeline,
   SuitePackage,
   SuitePreview,
   SystemDoctorReport,
   SystemDoctorRoutes,
   studioAssetsRoute,
+  studioCaptureLookup,
+  studioCaptureMatches,
   studioRoute,
+  supportsTargetedLogin,
   type TailscaleServeEnableInput,
+  TEAM_SHARING,
+  type TeamSharingInput,
+  TeamSharingStatus,
   TerminalBuffer,
   TerminalInfo,
   TerminalStreamTicket,
@@ -296,6 +388,8 @@ import {
   type UpdateDeviceGrant,
   UsageBudgetConfig,
   UsageExecutorQuota,
+  UsageQuotaRecheckRequest,
+  UsageQuotaRecheckResult,
   type UsageRange,
   UsageRoutes,
   type UsageSummaryQuery,
@@ -303,7 +397,7 @@ import {
   UserPreferencesDocument,
   type UserPreferencesPatch,
   VaultStatus,
-  VOICE_CATALOG_ACCEPT,
+  VOICE_ACCEPT_HEADER,
   VoiceConfig,
   type VoiceConfigUpdate,
   type VoiceDownloadMirror,
@@ -333,11 +427,14 @@ import {
 import { z } from "zod";
 import { type BrowserClient, createBrowserClient } from "./browser-client.ts";
 import { type ComputerClient, createComputerClient } from "./computer-client.ts";
+import { devicePreview } from "./device-preview.ts";
+import { deviceVideo } from "./device-video.ts";
 import {
   CommandOutcomeUnknownError,
   HostEventDecodeError,
   HostProtocolDecodeError,
   HostRequestError,
+  readBindingConflict,
 } from "./errors.ts";
 import {
   computeAdaptiveReadLimit,
@@ -347,7 +444,10 @@ import {
 } from "./link-quality.ts";
 import type { CacheScope, MediaFetchScheduler, MediaPriority } from "./local-cache.ts";
 import { clientPerfEnd, clientPerfStart } from "./perf-instrumentation.ts";
+import { createPluginClient, type PluginClient } from "./plugin-client.ts";
+import { recordResourceCursor } from "./resource-cursor.ts";
 import { readSse } from "./sse.ts";
+import { StorePluginViews } from "./store-plugin-views.ts";
 import { createTerminalInputQueue } from "./terminal-input.ts";
 import {
   connectTerminalSession,
@@ -356,8 +456,11 @@ import {
   type TerminalConnectionOptions,
   type TerminalDuplexHandle,
 } from "./terminal-socket.ts";
+import { applyQuotaEvent, createUsageReads, registerQuotaScope } from "./usage-reads.ts";
 
 export interface HostClientOptions {
+  /** A narrower plugin renderer. Unspecified clients support the full v1 tree. */
+  pluginViewNodes?: readonly import("@ramulus/core").PluginNode["kind"][];
   /** Host origin, e.g. "http://127.0.0.1:4317". Empty string means same origin (Web/H5 served by the Host). */
   baseUrl: string;
   /** Bearer token (Desktop, CLI). Browsers use the paired session cookie instead. */
@@ -365,7 +468,7 @@ export interface HostClientOptions {
   getToken?: () => Promise<string | null>;
   /** Agent-scoped session token (uses `Authorization: Ramulus-Agent <token>`, never operator routes). */
   agentToken?: string | null;
-  device?: { token: string; hostId: string; dataEpoch: string };
+  device?: { token: string; hostId: string; dataEpoch: string; grant?: { id: string } };
   fetch?: typeof fetch;
   /** Report bytes only after the SDK has consumed a complete binary response. */
   onBinaryRead?: (response: Response, bytes: number, blob?: Blob) => void;
@@ -381,6 +484,7 @@ export interface HostClientOptions {
   supportsTerminalDuplex?: () => boolean;
   /** Optional direct origin resolver when the active route is LAN or Tailscale. */
   getDirectBaseUrl?: () => string | null;
+  getLanSocketOrigin?: () => string | null;
   /** Optional live RFC 6298 link-quality telemetry provider (for adaptive concurrency, timeouts & coalescing). */
   getLinkQuality?: () => LinkQualitySummary;
   /** Optional weak-network data-saver preference resolver (`"auto" | "on" | "off"`). */
@@ -390,7 +494,7 @@ export interface HostClientOptions {
   /** Optional external RTT provider (e.g. active route probe RTT from remote-host transport). */
   /** Optional transient retry delays in ms for idempotent GET/HEAD requests (default: `[200, 600]` with jitter). */
   retryDelaysMs?: readonly number[];
-  /** Default deadline per HTTP attempt, including the ordinary response body (30 seconds). */
+  /** Per-attempt deadline including the response body. Defaults to 30 seconds, or 60 for cold plugin discovery. */
   requestTimeoutMs?: number;
   /** Optional terminal keystroke coalescing delay in ms (default: 0 on local Host, 16 on remote Host). */
   terminalInputCoalesceMs?: number;
@@ -610,6 +714,8 @@ export interface ObserveOptions {
   onHeartbeat?: () => void;
   /** Opt into advisory path changes on an authenticated Relay fallback. */
   onPathHint?: () => void;
+  /** Optional operator-only wake-up hint. No plugin payload or event cursor. */
+  onPluginActivity?: (active: boolean) => void;
   /** Invoked when a non-fatal durable event decode issue is quarantined/skipped without dropping the stream. */
   onDecodeIssues?: (issues: readonly ProtocolDecodeIssue[]) => void;
   /** Request combined snapshot + live SSE in 1 RTT (`GET /api/events?includeSnapshot=1`). */
@@ -852,6 +958,7 @@ export interface CompanionClient {
     artifactId: string,
     options?: {
       variant?: "thumb" | "full";
+      expectedSize?: number;
       signal?: AbortSignal;
       scheduler?: MediaFetchScheduler;
       scope?: CacheScope | null;
@@ -913,7 +1020,57 @@ export interface CompanionClient {
   ): Promise<CompanionNotificationDelivery[]>;
 }
 
+export interface AccountActionResult {
+  ok: boolean;
+  executor?: ExecutorInfo;
+  readback?: AccountReadback;
+  actual?: AccountSummary;
+  localOnly?: boolean;
+}
+
+/** The exact login request stays in memory. This reference is sufficient for read-only recovery. */
+export interface LoginActionReference extends CacheScope {
+  commandId: string;
+  executor: string;
+  digest: string;
+}
+
+export interface LoginActionOptions {
+  /** Allocate once with newAccountCommandId(). Never issue a second write to check the first. */
+  commandId?: string;
+  /** Recheck the local authorization partition after asynchronous registration. */
+  isCurrent?: () => boolean;
+  /** Commit the redacted reference before dispatch. A rejection prevents the write. */
+  register?: (reference: LoginActionReference) => Promise<void>;
+}
+
+const LoginRejection = z.enum([
+  "account_changed",
+  "bad_request",
+  "binding_changed",
+  "forbidden",
+  "not_found",
+  "profile_changed",
+  "unsupported",
+]);
+type LoginRejection = z.infer<typeof LoginRejection>;
+
+/** The matched original receipt confirms that the Host rejected the login change before dispatch. */
+export class LoginNotAppliedError extends HostRequestError {
+  readonly commandId: string;
+  readonly reason: LoginRejection;
+  constructor(commandId: string, reason: LoginRejection) {
+    super(409, "login_not_applied", "The Host confirmed that the original login change was not applied");
+    this.name = "LoginNotAppliedError";
+    this.commandId = commandId;
+    this.reason = reason;
+  }
+}
+
 export interface AgentAuthClient {
+  /** Only GET the original receipt. Throws LoginNotAppliedError for a confirmed pre-dispatch rejection. */
+  confirmLogin?(reference: LoginActionReference, signal?: AbortSignal): Promise<AccountActionResult>;
+  pending?(executor: ExecutorId, profile?: string, signal?: AbortSignal): Promise<{ pending: PendingSignIn | null }>;
   start(input: AuthSessionStartRequest, signal?: AbortSignal): Promise<AuthSessionView>;
   get(id: string, signal?: AbortSignal): Promise<AuthSessionView>;
   events(id: string, signal: AbortSignal): AsyncGenerator<AuthSessionEvent>;
@@ -925,29 +1082,48 @@ export interface AgentAuthClient {
     executor: ExecutorId,
     input: {
       accountId: string;
+      expectedActiveAccountId?: string | null;
+      expectedActiveOrganizationId?: string | null;
+      expectedActiveWorkspaceAccountId?: string | null;
+      expectedActiveProvider?: string | null;
+      review?: LoginReview;
+      organizationId?: string | null;
       provider?: string | null;
       workspaceAccountId?: string | null;
       profileId?: string | null;
     },
-  ): Promise<{ ok: boolean; executor?: ExecutorInfo }>;
+    options?: LoginActionOptions,
+  ): Promise<AccountActionResult>;
   logout(
     executor: ExecutorId,
     provider?: string | null,
     accountId?: string | null,
     profileId?: string | null,
-  ): Promise<{ ok: boolean; executor?: ExecutorInfo }>;
+    review?: LoginReview,
+    options?: LoginActionOptions,
+  ): Promise<AccountActionResult>;
 }
 
 export interface VaultClient {
   status(signal?: AbortSignal): Promise<VaultStatus>;
+  recover?(action: "recheck" | "restore"): Promise<VaultStatus>;
   list(signal?: AbortSignal): Promise<HostCredential[]>;
   create(input: HostCredentialInput): Promise<HostCredential>;
   update(id: string, input: HostCredentialUpdate): Promise<HostCredential>;
-  remove(id: string, options?: { force?: boolean }): Promise<void>;
+  remove(id: string, options?: { force?: boolean; referenceVersion?: string | undefined }): Promise<void>;
   verify(id: string, signal?: AbortSignal): Promise<CredentialVerifyResult>;
 }
 
+export interface MagpieClient {
+  models?(input: MagpieCatalogRequest, signal?: AbortSignal): Promise<MagpieCatalog>;
+  web?(signal?: AbortSignal): Promise<MagpieWebSession>;
+  request?(input: MagpieWebRequest, signal?: AbortSignal): Promise<MagpieWebResponse>;
+  status(signal?: AbortSignal): Promise<MagpieObservation>;
+  handoff?(surface: MagpieHandoffRequest["surface"], signal?: AbortSignal): Promise<MagpieHandoffResult>;
+}
+
 export interface AgentProfilesClient {
+  references?(id: string, signal?: AbortSignal): Promise<AgentProfileReferences>;
   list(executor?: ExecutorId, signal?: AbortSignal): Promise<AgentProfile[]>;
   create(input: AgentProfileCreateInput): Promise<AgentProfile>;
   update(id: string, input: AgentProfileUpdateInput): Promise<AgentProfile>;
@@ -958,18 +1134,66 @@ export interface AgentProfilesClient {
   import(input: ProfileImportRequest, signal?: AbortSignal): Promise<ProfileImportResult>;
 }
 
+/** A redacted reference to the exact reviewed write. This can confirm completion, never reconstruct an edit. */
+export type AccountReviewReference = {
+  hostId: string;
+  dataEpoch: string;
+  executor: string;
+  version: string;
+  digest: string;
+} & ({ action: "bind"; scope: ExecutorBindingScope } | { action: "updatePool" | "removePool"; poolId: string });
+
+/** Local recovery partition. No paths, aliases or raw profile IDs go into pending login records. */
+export function loginLocationDigest(scope: CacheScope, executor: string, profileId: string | null): Promise<string> {
+  const location = ["login:v1", scope.hostId, scope.dataEpoch, scope.grantId ?? null, executor, profileId];
+  return deviceFileDigest(new Blob([JSON.stringify(location)]));
+}
+
+/** Hash the same protocol envelope and property order as review(). */
+export function accountReviewDigest(input: AccountChange): Promise<string> {
+  return deviceFileDigest(new Blob([JSON.stringify({ ...input, reviewProtocol: 1 })]));
+}
+
 export interface ExecutorBindingsClient {
+  /** Use newAccountCommandId() across protocol-1 Hosts. An explicit ID is sent and recovered verbatim. */
+  review?(input: AccountChange, signal?: AbortSignal, commandId?: string): Promise<AccountImpact>;
+  /** Read only the original result, checking the complete versioned request. Never applies a change. */
+  recoverReview?(commandId: string, input: AccountChange, signal?: AbortSignal): Promise<AccountImpact>;
+  /** Check a stored digest when the original request contains a native identity or private pool policy. */
+  confirmReview?(commandId: string, reference: AccountReviewReference, signal?: AbortSignal): Promise<void>;
   list(executor?: ExecutorId, signal?: AbortSignal): Promise<ExecutorBinding[]>;
   upsert(input: ExecutorBindingUpsertInput): Promise<ExecutorBinding>;
-  remove(id: string): Promise<void>;
+  /** Requires accountLifecycle.bindingLaunch. Never fall back to a full binding replacement. */
+  updateLaunch?(input: ExecutorBindingLaunchUpdate): Promise<ExecutorBinding>;
+  remove(id: string, expectedRevision?: number): Promise<void>;
+}
+
+/** Only the digest of the serialized creation travels with a read-only receipt lookup. */
+export interface PoolCreateReference extends CacheScope {
+  commandId: string;
+  executor: string;
+  digest: string;
+}
+
+export interface PoolCreateOptions {
+  /** Persist before dispatch. The caller owns recovery after registration. */
+  register(reference: PoolCreateReference): Promise<void>;
+  isCurrent?: () => boolean;
 }
 
 export interface AccountPoolsClient {
   list(executor?: ExecutorId, signal?: AbortSignal): Promise<AccountPool[]>;
-  create(input: AccountPoolCreateInput): Promise<AccountPool>;
+  /** Supply a stable newAccountCommandId() when the caller owns the operation. */
+  create(input: AccountPoolCreateInput, commandId?: string, options?: PoolCreateOptions): Promise<AccountPool>;
+  /** Verify the original creation, even if the pool has since changed or been removed. */
+  confirmCreate?(reference: PoolCreateReference, signal?: AbortSignal): Promise<{ poolId: string; revision: string }>;
   update(id: string, input: AccountPoolUpdateInput): Promise<AccountPool>;
   remove(id: string): Promise<void>;
-  probe(id: string, options?: { force?: boolean }, signal?: AbortSignal): Promise<AccountPool>;
+  probe(
+    id: string,
+    options?: { force?: boolean; memberId?: string | undefined; expectedRevision?: string | undefined },
+    signal?: AbortSignal,
+  ): Promise<AccountPool>;
   clearCooldown(id: string, memberId: string): Promise<AccountPool>;
 }
 
@@ -1006,20 +1230,39 @@ export type GitHubAvatarFetchResult =
   | { status: "not_found" }
   | { status: "error"; retryAfterMs?: number | undefined };
 
+export interface OriginalDownload {
+  size: number;
+  body: ReadableStream<Uint8Array>;
+  /** Alternative to consuming body. Reads up to 1 MiB from the same revision. */
+  readChunk?(offset: number, signal: AbortSignal): Promise<Uint8Array>;
+}
+
 export interface FilePlayback extends MediaPlaybackInfo {
   readPart(index: number, signal: AbortSignal): Promise<ArrayBuffer>;
 }
 
+export type ConditionalBody<T> = { etag: string; value: T; bytes: number };
+
+export const SNAPSHOT_CACHE_WAIT_MS = 60;
+export type RestoringTail = { agentId: string; cacheMiss: () => boolean };
+
+export interface ConditionalRead<T> {
+  initial?: ConditionalBody<T>;
+  onCache?: (body: ConditionalBody<T>) => void;
+}
+
 export interface HostClient {
+  readonly plugins?: PluginClient;
   readonly baseUrl: string;
   /** Updates the target origin (e.g. when the local Host switches ports) and invalidates origin-scoped token/ETag caches. */
   setBaseUrl?(nextUrl: string): void;
   /** Returns the latest Host ID and dataEpoch observed from Host HTTP response headers. */
-  observedIdentity?(): { hostId: string | null; dataEpoch: string | null };
+  observedIdentity?(): { hostId: string | null; dataEpoch: string | null; grantId?: string };
   /** Returns the active route kind (`"lan" | "tailscale" | "relay"`) when managed by a remote Host transport. */
   getRouteKind?(): RouteKind | null;
-  /** Join the remote transport's authenticated route selection before assembling a cache-dependent read. */
-  prepareRoute?(): Promise<void>;
+  /** Join route selection. A confirmed cold tail can be queued during the authenticated snapshot.
+   * Its response is still gated on successful route verification. */
+  prepareRoute?(tail?: RestoringTail): Promise<void>;
   /** Whether the active Relay route requires conservative background and media request budgets. */
   isRelayMetered?(): boolean;
   /** Smoothed time to ordinary HTTP response headers, in milliseconds. */
@@ -1032,11 +1275,11 @@ export interface HostClient {
   probeRttMs?(signal: AbortSignal): Promise<number | null>;
   /** Speculatively pre-warms an idle resumable Agent's native CLI process (best-effort, non-blocking). */
   warmAgent?(agentId: string, signal?: AbortSignal): Promise<void>;
-  /** Available to a local Host operator or remote device with `manage_software`. */
+  /** Software management requires operator access or a device with `admin`. Device inventory reads accept `read`. */
   readonly agentSoftware?: AgentSoftwareClient;
   readonly customAgents?: CustomAgentsClient;
   readonly acpRegistry?: AcpRegistryClient;
-  /** Available to a local Host operator or remote device with `manage_auth`. */
+  /** Account management requires a local operator, an elevated browser session or a device with `admin`. */
   readonly agentAuth?: AgentAuthClient;
   readonly vault?: VaultClient;
   readonly profiles?: AgentProfilesClient;
@@ -1047,9 +1290,13 @@ export interface HostClient {
   readonly specs?: SpecsClient;
   readonly history?: HistoryClient;
   readonly companion?: CompanionClient;
+  /** Local to the selected Host. Paired admins can inspect status without launching a desktop app. */
+  readonly magpie?: MagpieClient;
   /** Machine-specific. Use directory.clientForHost(key), never the default Host of a merged directory. */
   maintenance?(command: HostMaintenanceCommand, signal?: AbortSignal): Promise<HostMaintenanceStatus>;
+  deviceManagement?(input: ManagementRequest, signal?: AbortSignal): Promise<ManagementResult>;
   readonly deviceAccess?: {
+    reviewManagement?(id: string, input: ManagementReview, signal?: AbortSignal): Promise<ManagementResult>;
     invite(request: InviteRequest): Promise<HostInvitation>;
     list(signal?: AbortSignal): Promise<DeviceGrant[]>;
     update?(id: string, input: UpdateDeviceGrant): Promise<DeviceGrant>;
@@ -1092,6 +1339,35 @@ export interface HostClient {
     options?: { overwriteExisting?: boolean },
     signal?: AbortSignal,
   ): Promise<CapabilityRoutingRecommendResponse>;
+  settingsTargets?(signal?: AbortSignal): Promise<SettingsTarget[]>;
+  settingsQuery?(query: SettingsQuery, signal?: AbortSignal): Promise<SettingsReply>;
+  stagePhoto?(target: string, image: Blob): Promise<{ ref: string }>;
+  watchSettings?(
+    target: SettingsTarget,
+    signal: AbortSignal,
+    handler: (
+      message: SettingsMessage,
+      photo: () => Promise<Blob>,
+      authorize: () => Promise<boolean>,
+    ) => Promise<SettingsReply>,
+    onReady?: () => void,
+  ): Promise<void>;
+  resolveLaunch?(
+    workspaceId: string,
+    executor: string,
+    surface: string,
+    options?: LaunchOptions,
+  ): Promise<LaunchResolution>;
+  agentIdentity?(id: string, request: IdentityRequest, signal?: AbortSignal): Promise<SessionIdentity>;
+  agentConfig?(id: string, signal?: AbortSignal): Promise<SessionConfig>;
+  libraryConsumers?(entryId: string, signal?: AbortSignal): Promise<LibraryConsumers>;
+  librarySkillStorage?(signal?: AbortSignal): Promise<LibrarySkillStorage>;
+  libraryResolution?(
+    workspaceId: string,
+    executor: string,
+    agentId?: string,
+    signal?: AbortSignal,
+  ): Promise<LibraryResolution>;
   libraryEffective?(workspaceId: string, executor: ExecutorId, signal?: AbortSignal): Promise<EffectiveLibraryPreview>;
   libraryRevisions?(entryId: string, signal?: AbortSignal): Promise<LibraryRevisionItem[]>;
   getPreferences?(signal?: AbortSignal, options?: { hostId?: string }): Promise<UserPreferencesDocument | null>;
@@ -1131,9 +1407,16 @@ export interface HostClient {
   ): Promise<HostWorktreeDiscoverySettings>;
   libraryNativeStatus?(signal?: AbortSignal): Promise<NativeSyncStatus>;
   libraryNativeSyncRun?(signal?: AbortSignal): Promise<NativeSyncStatus>;
+  librarySkillRevisionExport?(
+    entryId: string,
+    revision: number,
+    parent: string,
+    signal?: AbortSignal,
+  ): Promise<{ path: string; digest: string; count: number; revision: number }>;
+  libraryProjectSkillComparison?(problemId: string, signal?: AbortSignal): Promise<ProjectSkillComparison>;
   libraryNativeSyncResolve?(
     problemId: string,
-    action: "use_ramulus" | "keep_mine" | "import" | "take_edits",
+    action: NativeSyncResolution,
     signal?: AbortSignal,
   ): Promise<NativeSyncStatus>;
   libraryNativeSyncTakeEdits?(problemId: string, signal?: AbortSignal): Promise<NativeSyncStatus>;
@@ -1158,13 +1441,23 @@ export interface HostClient {
     items: ReadonlyArray<{ executor: NativeInventorySource; kind: LibrarySyncKind; name: string }>,
     signal?: AbortSignal,
   ): Promise<{ removed: number; skipped: number }>;
+  libraryGlobalFileChange?(
+    executor: ExecutorId,
+    change: GlobalFileChange,
+    signal?: AbortSignal,
+  ): Promise<GlobalFileResult>;
   libraryGlobalFiles?(signal?: AbortSignal): Promise<GlobalAgentFileEntry[]>;
   libraryGlobalFileRead?(executor: ExecutorId, signal?: AbortSignal): Promise<GlobalAgentFileContent>;
   libraryGlobalFileWrite?(executor: ExecutorId, text: string, signal?: AbortSignal): Promise<GlobalAgentFileContent>;
   libraryGlobalFileWriteBlock?(executor: ExecutorId, signal?: AbortSignal): Promise<GlobalAgentFileContent>;
   libraryMcpHealth?(signal?: AbortSignal): Promise<McpHealthReport[]>;
   libraryProjectMcpPreview?(input: ProjectMcpSelection, signal?: AbortSignal): Promise<ProjectMcpPreview>;
-  libraryInstructionSetPreview?(setId: string, signal?: AbortSignal): Promise<InstructionSetPreview>;
+  libraryCommandDiscovery?(workspaceId: string | null, signal?: AbortSignal): Promise<CommandDiscovery>;
+  libraryInstructionSetPreview?(
+    setId: string,
+    signal?: AbortSignal,
+    composition?: import("@ramulus/core").InstructionComposition,
+  ): Promise<InstructionSetPreview>;
   libraryMcpCheck?(entryIds?: readonly string[], signal?: AbortSignal): Promise<McpHealthReport[]>;
   libraryMcpMarket?(
     query?: string,
@@ -1176,45 +1469,36 @@ export interface HostClient {
     signal?: AbortSignal,
     options?: { view?: McpMarketView | undefined; cursor?: string | undefined },
   ): Promise<MarketMcpPage>;
-  libraryComposioStatus?(options?: { refresh?: boolean; signal?: AbortSignal }): Promise<ComposioStatus>;
-  libraryComposioConnectOAuth?(
-    input?: {
-      label?: string;
-      targets?: LibraryTarget[];
-      replaceGlobalTargets?: boolean;
-      companionId?: string | null;
-      companionTarget?: "host_shared" | "companion_scoped" | "none";
-    },
-    signal?: AbortSignal,
-  ): Promise<ComposioConnectOAuthResult>;
-  libraryComposioConnectApiKey?(
-    input: {
-      apiKey: string;
-      userId?: string;
-      targets?: LibraryTarget[];
-      replaceGlobalTargets?: boolean;
-      companionId?: string | null;
-      companionTarget?: "host_shared" | "companion_scoped" | "none";
-    },
-    signal?: AbortSignal,
-  ): Promise<ComposioStatus>;
+  /** companionId selects the owning Host in the SDK only. The Host returns its operator's account. */
+  libraryComposioStatus?(options?: {
+    companionId?: string | null;
+    refresh?: boolean;
+    signal?: AbortSignal;
+  }): Promise<ComposioStatus>;
+  libraryComposioConnectOAuth?(input?: ComposioOAuthInput, signal?: AbortSignal): Promise<ComposioConnectOAuthResult>;
+  libraryComposioConnectApiKey?(input: ComposioApiKeyInput, signal?: AbortSignal): Promise<ComposioStatus>;
   libraryComposioDisconnect?(input?: { removeEntry?: boolean }, signal?: AbortSignal): Promise<ComposioStatus>;
   libraryComposioAppConnect?(
-    input: { toolkit: string; callbackUrl?: string },
+    input: { toolkit: string; callbackUrl?: string; companionId?: string },
     signal?: AbortSignal,
   ): Promise<ComposioConnectAppResult>;
-  libraryComposioAppRefresh?(input?: { toolkits?: string[] }, signal?: AbortSignal): Promise<ComposioStatus>;
+  libraryComposioAppRefresh?(
+    input?: { toolkits?: string[]; companionId?: string },
+    signal?: AbortSignal,
+  ): Promise<ComposioStatus>;
   libraryMcpRouterStatus?(signal?: AbortSignal): Promise<McpRouterStatus>;
   libraryMcpRouterConnect?(signal?: AbortSignal): Promise<McpRouterConnectInfo>;
   libraryMcpPreinstall?(
     entryId: string,
     signal?: AbortSignal,
   ): Promise<{ ok: boolean; packageSpec: string | null; binPath: string | null; message: string }>;
+  libraryMcpOAuthStatus?(entryId: string, flowId: string, signal?: AbortSignal): Promise<McpLoginStatus>;
+  libraryMcpOAuthCancel?(entryId: string, flowId: string): Promise<{ cancelled: boolean }>;
   libraryMcpOAuthStart?(
     entryId: string,
     label?: string,
     signal?: AbortSignal,
-  ): Promise<{ authUrl: string; state: string; expiresAt: number; redirectUri: string }>;
+  ): Promise<{ authUrl: string; state: string; flowId?: string | undefined; expiresAt: number; redirectUri: string }>;
   libraryMcpOAuthAccounts?(entryId: string, signal?: AbortSignal): Promise<McpOAuthAccountSummary[]>;
   libraryMcpOAuthUseAccount?(
     entryId: string,
@@ -1248,6 +1532,7 @@ export interface HostClient {
       replaceExisting?: boolean;
       linkLocal?: boolean;
       coexistOnConflict?: boolean;
+      reviewVersions?: string[];
       operationId?: string;
     },
     signal?: AbortSignal,
@@ -1255,8 +1540,22 @@ export interface HostClient {
   librarySkillsUpdates?(signal?: AbortSignal): Promise<SkillUpdateReport>;
   librarySkillsUpdate?(
     entryId: string,
-    options?: { replaceEdits?: boolean; operationId?: string; signal?: AbortSignal },
-  ): Promise<{ updated: boolean; reason?: string | undefined }>;
+    options?: {
+      preview?: boolean;
+      reviewVersion?: string;
+      expectedRevision?: number;
+      replaceEdits?: boolean;
+      operationId?: string;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
+    updated: boolean;
+    review?: SkillContentReview | undefined;
+    entryId?: string | undefined;
+    revision?: number | undefined;
+    name?: string | undefined;
+    reason?: string | undefined;
+  }>;
   librarySkillsRemoveGone?(signal?: AbortSignal): Promise<{ removed: Array<{ entryId: string; name: string }> }>;
   librarySkillFiles?(entryId: string, signal?: AbortSignal): Promise<SkillFileList>;
   librarySkillFileRead?(entryId: string, path: string, signal?: AbortSignal): Promise<SkillFileContent>;
@@ -1266,9 +1565,15 @@ export interface HostClient {
     signal?: AbortSignal,
   ): Promise<SkillFileContent>;
   librarySkillFileDelete?(entryId: string, path: string, signal?: AbortSignal): Promise<{ ok: boolean }>;
+  librarySkillFileChange?(entryId: string, change: SkillFileChange, signal?: AbortSignal): Promise<SkillFileResult>;
   libraryProjects?(signal?: AbortSignal): Promise<ProjectNativeStatus[]>;
   libraryProjectSync?(workspaceId: string, signal?: AbortSignal): Promise<ProjectNativeStatus>;
   libraryProjectExport?(workspaceId: string, signal?: AbortSignal): Promise<ProjectExportBundle>;
+  libraryProjectReview?(
+    workspaceId: string,
+    input: ProjectApplyRequest,
+    signal?: AbortSignal,
+  ): Promise<ProjectApplyResult>;
   libraryProjectApply?(
     workspaceId: string,
     bundle: ProjectExportBundle,
@@ -1279,6 +1584,7 @@ export interface HostClient {
     input: { items: readonly ProjectImportItemSpec[]; scope: "workspace" | "global" },
     signal?: AbortSignal,
   ): Promise<ProjectImportResult>;
+  libraryPluginChange?(change: PluginChange, signal?: AbortSignal): Promise<PluginImpact>;
   libraryPlugins?(signal?: AbortSignal): Promise<LibraryPluginEntry[]>;
   libraryPluginsMarket?(signal?: AbortSignal): Promise<MarketPluginItem[]>;
   libraryPluginsProbe?(
@@ -1289,6 +1595,8 @@ export interface HostClient {
     input: {
       source: string;
       names?: string[];
+      reviewVersions?: string[];
+      workspaceId?: string;
       executors?: ExecutorId[];
       replaceExisting?: boolean;
       operationId?: string;
@@ -1427,6 +1735,7 @@ export interface HostClient {
   ): Promise<TerminalBuffer>;
   discoverDevServers?(workspaceId: string, signal?: AbortSignal): Promise<BrowserDiscoveredServer[]>;
   agentContext?(agentId: string, signal?: AbortSignal): Promise<AgentContextView>;
+  agentSkill?(agentId: string, name: string, signal?: AbortSignal): Promise<{ text: string }>;
   agentContextDetail?(agentId: string, signal?: AbortSignal): Promise<AgentContextDetail>;
   readAgentContextBundle?(agentId: string, opts?: ContextBundleQueryOptions): Promise<CarriedContextBundle>;
   graphTree?(options?: {
@@ -1483,8 +1792,36 @@ export interface HostClient {
     },
     signal?: AbortSignal,
   ): Promise<SchedulingRecommendation>;
+  /** Inspection by ID alone is insufficient to reconcile a pending draft. */
   getReceipt?(commandId: string, signal?: AbortSignal): Promise<Receipt | null>;
+  /** Pass the scope saved at submission. A paired client can also use its fixed device binding. */
+  recoverSubmission?(
+    command: CommandOf<"agent.create" | "agent.send">,
+    signal?: AbortSignal,
+    original?: CacheScope,
+  ): Promise<Receipt | null>;
   listHostExtensions?(signal?: AbortSignal): Promise<HostExtensionInfo[]>;
+  getNativeCliTools?(signal?: AbortSignal): Promise<NativeCliReport>;
+  nativeDevices?: {
+    list(signal?: AbortSignal): Promise<NativeInventory>;
+    screen(id: string, signal?: AbortSignal, previous?: Blob): Promise<Blob>;
+    preview?(id: string, signal: AbortSignal): AsyncIterable<Blob>;
+    video?(id: string, avd: string, signal: AbortSignal): AsyncIterable<NativeVideoFrame>;
+    logs(id: string, signal?: AbortSignal): Promise<{ text: string }>;
+    snapshots?(id: string, avd: string, signal?: AbortSignal): Promise<NativeSnapshots>;
+    apps?(id: string, signal?: AbortSignal): Promise<NativeApps>;
+    artwork?(
+      input: Extract<NativeRead, { kind: "appIcon" | "snapshotImage" }>,
+      signal: AbortSignal,
+    ): Promise<Blob | null>;
+    files?(id: string, avd: string, signal: AbortSignal): Promise<NativeFiles>;
+    download?(id: string, avd: string, name: string, signal: AbortSignal): Promise<Blob>;
+    upload?(input: Omit<NativeUpload, "digest">, file: Blob, signal: AbortSignal): Promise<NativeResult>;
+    cancelUpload?(key: Pick<NativeResult, "instance" | "commandId">): Promise<NativeResult>;
+    installApk?(input: NativeApkRequest, file: Blob, signal?: AbortSignal): Promise<NativeResult>;
+    perform(input: NativeRequest, signal?: AbortSignal): Promise<NativeResult>;
+    result(key: Pick<NativeRequest, "instance" | "commandId">, signal?: AbortSignal): Promise<NativeResult>;
+  };
   getSystemDoctor(options?: AbortSignal | { fresh?: boolean; signal?: AbortSignal }): Promise<SystemDoctorReport>;
   installManagedRuntime(input: RuntimeInstallInput, signal?: AbortSignal): Promise<RuntimeInstallResult>;
   getCliInstallStatus?(signal?: AbortSignal): Promise<CliInstallStatus>;
@@ -1493,16 +1830,30 @@ export interface HostClient {
   getRemoteAccess?(signal?: AbortSignal, options?: { fresh?: boolean }): Promise<RemoteAccessStatus>;
   getCloudAccount?(signal?: AbortSignal): Promise<CloudBindingStatus>;
   getCloudAccountProviders?(signal?: AbortSignal): Promise<CloudProvidersDiscovery>;
-  bindCloudAccount?(input: CloudBindRequest, signal?: AbortSignal): Promise<CloudBindingStatus>;
-  unbindCloudAccount?(input?: CloudUnbindRequest, signal?: AbortSignal): Promise<CloudBindingStatus>;
+  bindCloudAccount?(
+    input: CloudBindRequest & { expectedBinding: CloudBindingGuard },
+    signal?: AbortSignal,
+  ): Promise<CloudBindingStatus>;
+  unbindCloudAccount?(
+    input: CloudUnbindRequest & { expectedBinding: CloudBindingGuard },
+    signal?: AbortSignal,
+  ): Promise<CloudBindingStatus>;
+  teamSharing?: {
+    status(signal?: AbortSignal): Promise<TeamSharingStatus>;
+    update(input: TeamSharingInput, signal?: AbortSignal): Promise<TeamSharingStatus>;
+  };
   localCloudAccess?(input: CloudLocalSessionRequest, signal?: AbortSignal): Promise<CloudLocalAccess | null>;
   refreshCloudAccount?(signal?: AbortSignal): Promise<CloudBindingStatus>;
-  listCloudAccountHosts?(signal?: AbortSignal): Promise<CloudHostDirectoryEntry[]>;
+  listCloudAccountHosts?(signal?: AbortSignal, expected?: CloudBindingGuard): Promise<CloudHostDirectoryEntry[]>;
   setCloudMeshOptIn?(
     meshOptIn: boolean,
-    signal?: AbortSignal,
+    signal: AbortSignal | undefined,
+    expectedBinding: CloudBindingGuard,
   ): Promise<{ ok: boolean; hostId: string; meshOptIn: boolean }>;
-  syncCloudMeshPeers?(signal?: AbortSignal): Promise<CloudMeshSyncResult>;
+  syncCloudMeshPeers?(
+    signal: AbortSignal | undefined,
+    expectedBinding: CloudBindingGuard,
+  ): Promise<CloudMeshSyncResult>;
   startCloudDeviceAuth?(signal?: AbortSignal): Promise<CloudDeviceFlowStart>;
   pollCloudDeviceAuth?(
     deviceCode: string,
@@ -1560,8 +1911,10 @@ export interface HostClient {
     input: Omit<DictationChunk, "pcm"> & { pcm: Uint8Array },
     signal: AbortSignal,
   ): Promise<string>;
+  discardVoicePreview?(session: string, signal?: AbortSignal): Promise<{ ok: boolean }>;
   prepareVoiceDictation?(signal?: AbortSignal): Promise<boolean>;
   updateVoiceConfig?(patch: VoiceConfigUpdate, signal?: AbortSignal): Promise<VoiceConfig>;
+  testCloudStt?(input?: CloudSttTestRequest, signal?: AbortSignal): Promise<CloudSttTestResult>;
   installVoiceRuntime?(
     mirror?: VoiceDownloadMirror,
     signal?: AbortSignal,
@@ -1589,8 +1942,13 @@ export interface HostClient {
   ): Promise<{ blob: Blob; mime: string; provider: string; voice: string }>;
   streamQwenSpeech?(input: VoiceSynthesizeRequest, signal: AbortSignal): Promise<ReadableStream<Uint8Array>>;
   getUsageSummary?(query?: UsageRange | UsageSummaryQuery, signal?: AbortSignal): Promise<UsageSummaryReport>;
-  getUsageQuotas?(signal?: AbortSignal): Promise<UsageExecutorQuota[]>;
+  getUsageQuotas?(signal?: AbortSignal, refresh?: boolean): Promise<UsageExecutorQuota[]>;
+  /** Deliberate single-card request. Recover uncertain outcomes by rereading snapshots. */
+  recheckUsageQuota?(request: UsageQuotaRecheckRequest, signal?: AbortSignal): Promise<UsageQuotaRecheckResult>;
   updateUsageBudget?(config: UsageBudgetConfig, signal?: AbortSignal): Promise<UsageBudgetConfig>;
+  previewChats?(input: ChatImportRequest, signal?: AbortSignal): Promise<ChatImportReview>;
+  previewBackup?(input: BackupRestoreRequest, signal?: AbortSignal): Promise<BackupReview>;
+  restoreReviewed?(input: BackupRestoreRequest, version: string, signal?: AbortSignal): Promise<BackupRestoreResult>;
   importChats?(input: ChatImportRequest, signal?: AbortSignal): Promise<ChatImportResult>;
   exportBackup?(input: BackupExportRequest, signal?: AbortSignal): Promise<BackupExportResult>;
   restoreBackup?(input: BackupRestoreRequest, signal?: AbortSignal): Promise<BackupRestoreResult>;
@@ -1603,6 +1961,7 @@ export interface HostClient {
       reports?: "latest" | "all";
       compact?: boolean;
       deferHeavy?: boolean;
+      deferSetup?: boolean;
       archivedLimit?: number;
       initialEtag?: string;
       initialValue?: Snapshot;
@@ -1618,12 +1977,22 @@ export interface HostClient {
   /** Fetch secondary heavy/churny snapshot slices deferred by `?deferHeavy=1` (`GET /api/snapshot/deferred`). */
   snapshotDeferred?(
     signal?: AbortSignal,
-    options?: {
+    options?: ConditionalRead<SnapshotDeferredSlices> & {
       reports?: "latest" | "all";
       onSeq?: (seq: number) => void;
       expectedHost?: Snapshot["host"];
     },
   ): Promise<SnapshotDeferredSlices>;
+  /** Read just the requested groups, accepting a complete reply from older Hosts. */
+  snapshotSections?(
+    groups: readonly SnapshotGroup[],
+    signal?: AbortSignal,
+    options?: ConditionalRead<SnapshotDeferredPart> & {
+      onSeq?: (seq: number) => void;
+      expectedHost?: Snapshot["host"];
+    },
+  ): Promise<SnapshotDeferredPart>;
+  executorSetup?(signal?: AbortSignal, expectedHost?: Snapshot["host"]): Promise<ExecutorSetup[]>;
   /** Fetch the full model catalog for all executors on demand (hydrates `modelsOmitted` compact snapshots). */
   executorModels?(executor?: string, signal?: AbortSignal): Promise<ExecutorModelsCatalog>;
   /** Sends one command. A supplied commandId belongs to this same command and input only. */
@@ -1675,11 +2044,7 @@ export interface HostClient {
     filename: string,
     options?: GenuiReadOptions,
   ): Promise<ResolvedMediaStream | null>;
-  openGenuiAssetDownload?(
-    genuiId: string,
-    assetKey: string,
-    options?: GenuiReadOptions,
-  ): Promise<{ size: number; body: ReadableStream<Uint8Array> }>;
+  openGenuiAssetDownload?(genuiId: string, assetKey: string, options?: GenuiReadOptions): Promise<OriginalDownload>;
   openGenuiAssetPlayback?(
     genuiId: string,
     assetKey: string,
@@ -1707,6 +2072,12 @@ export interface HostClient {
   studioImportAsset(workspaceId: string, file: Blob, name: string, signal?: AbortSignal): Promise<StudioAsset>;
   studioDeleteAsset(workspaceId: string, assetId: string, signal?: AbortSignal): Promise<void>;
   studioWallpaper(workspaceId: string, projectId: string, file: Blob, signal?: AbortSignal): Promise<{ path: string }>;
+  studioCameraChunks?(
+    workspaceId: string,
+    input: StudioCameraCommand,
+    data?: Blob,
+    signal?: AbortSignal,
+  ): Promise<StudioCameraConfirmation>;
   studioCamera(
     workspaceId: string,
     id: string,
@@ -1715,7 +2086,12 @@ export interface HostClient {
     offsetMs: number,
     signal?: AbortSignal,
   ): Promise<StudioResult>;
-  readFile(workspaceId: string, path: string, signal?: AbortSignal): Promise<FileContent>;
+  readFile(
+    workspaceId: string,
+    path: string,
+    signal?: AbortSignal,
+    opts?: { textPreview?: boolean },
+  ): Promise<FileContent>;
   writeFile(
     workspaceId: string,
     path: string,
@@ -1735,14 +2111,10 @@ export interface HostClient {
     path: string,
     signal?: AbortSignal,
     previous?: Blob,
-    opts?: { allowLarge?: boolean; download?: boolean },
+    opts?: { allowLarge?: boolean; download?: boolean; expectedSize?: number; expectedVersion?: string },
   ): Promise<Blob>;
   /** Authenticated, bounded reads for original files when a direct download ticket is unavailable. */
-  openFileDownload?(
-    workspaceId: string,
-    path: string,
-    signal?: AbortSignal,
-  ): Promise<{ size: number; body: ReadableStream<Uint8Array> }>;
+  openFileDownload?(workspaceId: string, path: string, signal?: AbortSignal): Promise<OriginalDownload>;
   openFilePlayback?(
     workspaceId: string,
     path: string,
@@ -1756,7 +2128,7 @@ export interface HostClient {
   createFileStreamTicket?(
     workspaceId: string,
     path: string,
-    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean },
+    signalOrOptions?: AbortSignal | { signal?: AbortSignal; download?: boolean; studioTrack?: boolean },
   ): Promise<ResolvedMediaStream | null>;
   readFilePreviewRange?(
     workspaceId: string,
@@ -1831,7 +2203,7 @@ export interface HostClient {
     mode?: "auto" | "manual",
   ): Promise<ExecutorInfo | null>;
   notifyPowerResume?(signal?: AbortSignal): Promise<{ ok: boolean; woken: number; scheduled: number }>;
-  clearConditionalCaches?(): void;
+  clearConditionalCaches?(reason?: "process-restart"): void;
   listNativeSessions?(
     workspaceId: string,
     executorOrOpts?: ExecutorId | NativeSessionsQueryOptions,
@@ -1896,6 +2268,15 @@ export function newCommandId(): string {
   return `c-${Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("")}`;
 }
 
+/** Allocate once before a reviewed write and retain this exact ID for receipt recovery. */
+export function newAccountCommandId(): string {
+  return `account-${newCommandId()}`;
+}
+
+function isAccountCommandId(id: string): boolean {
+  return /^account-c-(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/i.test(id);
+}
+
 const ErrorBody = z.object({
   error: z.object({
     code: z.string(),
@@ -1936,16 +2317,47 @@ const BackupScheduleRunResultResponse = z.union([
   z.object({ result: BackupScheduleRunResult }).transform((res) => res.result),
   BackupScheduleRunResult,
 ]);
-const AccountActionResponse = z.object({ ok: z.boolean(), executor: ExecutorInfo.optional() });
+const AccountActionResponse = z
+  .object({
+    ok: z.boolean(),
+    executor: ExecutorInfo.optional(),
+    readback: AccountReadback.optional(),
+    localOnly: z.boolean().optional(),
+    actual: AccountSummary.optional(),
+  })
+  .transform(
+    (res): AccountActionResult => ({
+      ok: res.ok && res.readback === "observed",
+      readback: res.readback ?? "unknown",
+      ...(res.executor ? { executor: res.executor } : {}),
+      ...(res.actual ? { actual: res.actual } : {}),
+      ...(res.localOnly ? { localOnly: true } : {}),
+    }),
+  );
 const TerminalExit = z.number().int().nullable();
 type AccessInit = RequestInit & {
   operator?: boolean;
   allowNotModified?: boolean;
+  /** Read-only POSTs can preserve pending quota reads without opting into GET retries. */
+  preserveQuotaReads?: true;
   timeoutMs?: number;
   retry?: boolean;
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+// Initial discovery can include a shared 30-second Host isolation check, plus
+// module loading and transport. Device requests only see the built-in catalog.
+function requestBudget(path: string, device: boolean) {
+  if (
+    !device &&
+    !restrictedPluginBuild &&
+    (path === Routes.pluginCapabilities ||
+      path.startsWith(`${Routes.pluginInstallations}?`) ||
+      path.startsWith(`${Routes.pluginTools}?`))
+  )
+    return 60_000;
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const AGENT_FORK_COMMAND_TIMEOUT_MS = 60_000;
 const GIT_COMMAND_TIMEOUT_MS = 180_000;
@@ -1974,6 +2386,7 @@ function requestsSparseCreation(type: CommandType, input: unknown): boolean {
 }
 
 function commandRequestBudget(type: CommandType, input: unknown): { timeoutMs: number; longOp: boolean } {
+  if (type === "settings.apply") return { timeoutMs: 50000, longOp: true };
   if (type === "workspace.create") {
     const mode = (input as { mode?: { kind?: string } } | null | undefined)?.mode;
     if (mode?.kind === "clone") {
@@ -2164,7 +2577,117 @@ function isValidStreamDeltaBatch(value: unknown): value is StreamDeltaBatch {
   return true;
 }
 
+type AssetKind = "library.add" | "workspace.create" | "companion.create";
+type AssetCommit = (kind: AssetKind, id: string, previousRevision?: number) => Promise<void>;
+type AssetCapture = (hostId?: string) => AssetCommit | null;
+const assetObservers = new WeakMap<HostClient, Set<AssetCapture>>();
+type CompleteAsset = (receipt: Receipt) => Promise<void>;
+const outstandingAssets = new WeakMap<HostClient, Map<string, CompleteAsset>>();
+
+/** Capture local attribution before a command leaves this client. No login data goes to the Host. */
+export function observeAssetCreation(client: HostClient, capture: AssetCapture) {
+  const observers = assetObservers.get(client) ?? new Set<AssetCapture>();
+  assetObservers.set(client, observers);
+  observers.add(capture);
+  return () => {
+    observers.delete(capture);
+    if (!observers.size) outstandingAssets.delete(client);
+  };
+}
+
+function captureAssetWriter(client: HostClient, hostId?: string): AssetCommit | undefined {
+  const pending: AssetCommit[] = [];
+  for (const observer of assetObservers.get(client) ?? []) {
+    try {
+      const commit = observer(hostId);
+      if (commit) pending.push(commit);
+    } catch {
+      // A local storage failure leaves the asset unassigned.
+    }
+  }
+  if (!pending.length) return;
+  return async (...args) => {
+    for (const commit of pending) {
+      try {
+        await commit(...args);
+      } catch {
+        // A local attribution error cannot change a committed Host outcome.
+      }
+    }
+  };
+}
+
+/** Only confirmed additions are eligible. Skip reused workspaces and skipped imports. */
+export function captureAssetCreation(
+  client: HostClient,
+  type: CommandType,
+  hostId?: string,
+  input?: unknown,
+  commandId?: string,
+) {
+  if (
+    type !== "library.add" &&
+    type !== "library.importCommand" &&
+    type !== "library.update" &&
+    type !== "workspace.add" &&
+    type !== "workspace.addBatch" &&
+    type !== "workspace.create" &&
+    type !== "companion.create"
+  )
+    return;
+  const key = JSON.stringify([hostId, commandId]);
+  const pending = outstandingAssets.get(client) ?? new Map<string, CompleteAsset>();
+  if (commandId && pending.has(key)) return pending.get(key);
+  const commit = captureAssetWriter(client, hostId);
+  if (!commit) return;
+  const update = type === "library.update" ? (input as CommandInput<"library.update">) : null;
+  const entry = update?.entryId;
+  const revision = update?.revision;
+  const complete: CompleteAsset = async (receipt) => {
+    if (commandId && commandId !== receipt.commandId) return;
+    pending.delete(key);
+    if (receipt.status !== "accepted") return;
+    const result = receipt.result;
+    if (type === "library.update") {
+      if (entry && revision) await commit("library.add", entry, revision);
+    } else if (type === "workspace.addBatch") {
+      for (const id of result?.createdWorkspaceIds?.split(",") ?? []) if (id) await commit("workspace.create", id);
+    } else if (type === "workspace.add" || type === "workspace.create") {
+      if (result?.workspaceId) await commit("workspace.create", result.workspaceId);
+    } else if (type === "companion.create") {
+      if (result?.companionId) await commit("companion.create", result.companionId);
+    } else if (result?.entryId) await commit("library.add", result.entryId);
+  };
+  if (commandId) {
+    // Retain an interrupted request only for same-client receipt recovery.
+    if (pending.size >= 64) {
+      const first = pending.keys().next();
+      if (!first.done) pending.delete(first.value);
+    }
+    pending.set(key, complete);
+    outstandingAssets.set(client, pending);
+  }
+  return complete;
+}
+
+export async function recoverAssetCreation(client: HostClient, receipt: Receipt, hostId?: string) {
+  const complete = outstandingAssets.get(client)?.get(JSON.stringify([hostId, receipt.commandId]));
+  if (complete) await complete(receipt);
+}
+
+export async function trackLibraryImport<
+  T extends { entryId: string } | { imported: { entryId: string }[] } | { installed: { entryId: string }[] },
+>(client: HostClient, hostId: string | undefined, run: () => Promise<T>) {
+  const commit = captureAssetWriter(client, hostId);
+  const result = await run();
+  const additions =
+    "entryId" in result ? [{ entryId: result.entryId }] : "installed" in result ? result.installed : result.imported;
+  if (commit) for (const { entryId } of additions) await commit("library.add", entryId);
+  return result;
+}
+
 export function createHostClient(options: HostClientOptions): HostClient {
+  let settingsWindowKey: string | undefined;
   let nextExecutorCheck = 0;
   const stripSlashes = (value: string) => {
     let end = value.length;
@@ -2181,6 +2704,41 @@ export function createHostClient(options: HostClientOptions): HostClient {
   let tokenFlight: Promise<string | null> | null = null;
   const etagCache = new Map<string, { etag: string; value: unknown; bytes: number; immutable?: boolean }>();
   let conditionalGeneration = 0;
+  const storeViews = restrictedPluginBuild ? new StorePluginViews() : undefined;
+  const plugins = createPluginClient(json, openStream, options.pluginViewNodes, storeViews);
+  const quotaReads = createUsageReads<UsageExecutorQuota[]>();
+  const summaryReads = createUsageReads<UsageSummaryReport>();
+  const totalsReads = createUsageReads<UsageSummaryReport>();
+  const usageAuthority = () => options.device?.token ?? options.agentToken ?? options.token;
+  function detachQuotaReads() {
+    quotaReads.clear();
+    summaryReads.clear();
+  }
+  function detachUsageReads() {
+    detachQuotaReads();
+    totalsReads.clear();
+  }
+  async function readUsage<S extends z.ZodType<UsageExecutorQuota[] | UsageSummaryReport>>(
+    schema: S,
+    path: string,
+    signal?: AbortSignal,
+  ) {
+    const res = await request(path, operator(signal));
+    const data = parseResponseSchema(schema, path, await measureBody(res, res.json()));
+    const cursor = res.headers.get("x-ramulus-seq");
+    recordResourceCursor(data, cursor);
+    if (!Array.isArray(data)) recordResourceCursor(data.quotas, cursor);
+    return data;
+  }
+  function readQuotas(signal?: AbortSignal, refresh = false) {
+    if (refresh) {
+      detachUsageReads();
+      return readUsage(z.array(UsageExecutorQuota), `${UsageRoutes.quotas}?refresh=1`, signal);
+    }
+    return quotaReads.get(UsageRoutes.quotas, usageAuthority(), signal, (shared) =>
+      readUsage(z.array(UsageExecutorQuota), UsageRoutes.quotas, shared),
+    );
+  }
   let etagBytes = 0;
   let previewEtags = new WeakMap<Blob, { url: string; etag: string }>();
   const responseStarts = new WeakMap<Response, { start: number; headersMs: number }>();
@@ -2204,8 +2762,30 @@ export function createHostClient(options: HostClientOptions): HostClient {
     return `${etagScopePrefix()}${path}`;
   }
 
-  function clearConditionalCaches(): void {
+  let deniedPluginSession: AbortSignal | undefined;
+  function clearConditionalCaches(reason?: "process-restart"): void {
+    deniedPluginSession = undefined;
+    clearResponseCaches();
+    plugins.clear(reason);
+  }
+
+  // Mounted plugin projections read a fresh snapshot when their session is
+  // replaced. Replacing it again on that read's 401 creates a remount loop.
+  // Retire handles once, while still dropping validators on every rejection.
+  function rejectSession(started: AbortSignal): void {
+    if (started !== plugins.session) return;
+    if (deniedPluginSession === started) {
+      clearResponseCaches();
+      return;
+    }
+    clearConditionalCaches();
+    deniedPluginSession = plugins.session;
+  }
+
+  function clearResponseCaches(): void {
     conditionalGeneration++;
+    detachUsageReads();
+    registerQuotaScope(client, detachQuotaReads);
     etagCache.clear();
     etagBytes = 0;
     previewEtags = new WeakMap();
@@ -2259,7 +2839,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
       quality?.lossRate === 0 &&
       (quality.reason === "high_rtt" || quality.reason === "high_jitter") &&
       options.pacingLegacyDownloads?.();
-    return { normal, interactive: allowControl ? 6 : normal };
+    // On a constrained link leave one slot for the next user action.
+    // Keep the total cap even if background reads never return headers.
+    const reserve = mode === "on" || quality?.grade === "poor" || quality?.grade === "degraded";
+    return { normal: reserve ? normal - 1 : normal, interactive: allowControl ? 6 : normal };
   }
 
   function classifyRequestPriority(method: string, path: string, headers: Headers): 0 | 1 | 2 | 3 {
@@ -2294,8 +2877,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
       for (let i = 0; i < readWaiters.length; i++) {
         const waiter = readWaiters[i];
         if (!waiter || (!waiter.interactive && activeReadSlots >= limits.normal)) continue;
-        if (bestIdx < 0 || waiter.priority < (readWaiters[bestIdx]?.priority ?? 3)) bestIdx = i;
-        if (waiter.priority === 1) break;
+        const best = readWaiters[bestIdx];
+        if (!best || waiter.priority < best.priority || (waiter.interactive && !best.interactive)) bestIdx = i;
+        if (waiter.interactive) break;
       }
       if (bestIdx < 0) break;
       const next = readWaiters.splice(bestIdx, 1)[0];
@@ -2376,10 +2960,14 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const {
       operator,
       allowNotModified,
-      timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      preserveQuotaReads,
+      timeoutMs = options.requestTimeoutMs ?? requestBudget(path, !!options.device),
       retry,
       ...requestInit
     } = init;
+    const method = (requestInit.method ?? "GET").toUpperCase();
+    const isRead = method === "GET" || method === "HEAD";
+    if (!isRead && !preserveQuotaReads) detachUsageReads();
     const headers = new Headers(init.headers);
     const hasExplicitAuth = headers.has("authorization");
     let usedToken: string | null = null;
@@ -2407,12 +2995,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const credentials: RequestInit["credentials"] =
       options.agentToken || options.token || options.getToken || options.device ? "omit" : "same-origin";
 
-    const method = (requestInit.method ?? "GET").toUpperCase();
     const isSse = headers.get("accept")?.toLowerCase().includes("text/event-stream") === true;
     const isDuplex = headers.get("accept")?.toLowerCase() === "application/x-ramulus-terminal-v1";
     const isStreamingRead =
-      isSse || isDuplex || headers.get("accept") === QWEN_PCM_TYPE || path.includes("/stream-http");
-    const isRead = method === "GET" || method === "HEAD";
+      isSse ||
+      isDuplex ||
+      headers.get("accept") === NATIVE_PREVIEW_TYPE ||
+      headers.get("accept") === NATIVE_VIDEO_TYPE ||
+      headers.get("accept") === QWEN_PCM_TYPE ||
+      path.includes("/stream-http");
     const canRetry = isRead && retry !== false && !isStreamingRead;
     const priority = isStreamingRead ? 0 : classifyRequestPriority(method, path, headers);
     const linkQuality = options.getLinkQuality?.();
@@ -2425,6 +3016,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       init.timeoutMs === undefined && timeoutMs > 0 ? computeAdaptiveTimeoutMs(timeoutMs, linkQuality) : timeoutMs;
 
     const instanceAtStart = observedInstanceId;
+    const pluginSessionAtStart = plugins.session;
     let res!: Response;
     for (let attempt = 0; ; attempt++) {
       requestInit.signal?.throwIfAborted();
@@ -2434,8 +3026,6 @@ export function createHostClient(options: HostClientOptions): HostClient {
         !path.startsWith("/api/attachments/") &&
         !path.includes("/file-preview");
       const syncSlot = acquireReadSlotSync(priority, interactive);
-      const releaseSlot =
-        syncSlot === "wait" ? await waitForReadSlot(priority as 1 | 2 | 3, interactive, requestInit.signal) : syncSlot;
       let timeoutTimer: ReturnType<typeof setTimeout> | null = null;
       let fetchSignal: AbortSignal | null = requestInit.signal ?? null;
       if (effectiveTimeoutMs > 0 && !isStreamingRead) {
@@ -2454,8 +3044,19 @@ export function createHostClient(options: HostClientOptions): HostClient {
           : timeoutController.signal;
       }
 
+      // A queued read spends the same deadline as the subsequent fetch.
+      // Start measuring transport RTT only once admitted.
+      let releaseSlot =
+        syncSlot === "wait" ? await waitForReadSlot(priority as 1 | 2 | 3, interactive, fetchSignal) : syncSlot;
       const t0 = performance.now();
       try {
+        fetchSignal?.throwIfAborted();
+        if (
+          syncSlot === "wait" &&
+          priority === 3 &&
+          (options.getLowBandwidthMode?.() === "on" || options.getLinkQuality?.()?.grade === "poor")
+        )
+          throw new DOMException("Prefetch deferred in low-bandwidth mode", "AbortError");
         res = await doFetch(base + path, {
           redirect: "error",
           ...requestInit,
@@ -2465,12 +3066,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
         });
       } catch (err) {
         if (timeoutTimer !== null) clearTimeout(timeoutTimer);
-        if (err instanceof HostRequestError && err.status === 401) {
-          clearConditionalCaches();
-        }
+        if (err instanceof HostRequestError && err.status === 401) rejectSession(pluginSessionAtStart);
         const baseDelay = retryDelays[attempt];
         if (canRetry && !requestInit.signal?.aborted && baseDelay !== undefined && isTransientGetError(err)) {
           releaseSlot?.();
+          releaseSlot = null;
           const waitMs = useRetryJitter ? Math.round(baseDelay * (0.8 + Math.random() * 0.4)) : baseDelay;
           await sleepWithAbort(waitMs, requestInit.signal);
           continue;
@@ -2536,7 +3136,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (observedInstanceId !== null && respInstanceId !== observedInstanceId) {
         instanceChanged = true;
         cachedToken = null;
-        clearConditionalCaches();
+        clearConditionalCaches("process-restart");
       }
       observedInstanceId = respInstanceId;
     }
@@ -2546,7 +3146,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     }
 
     if (res.status === 401) {
-      clearConditionalCaches();
+      rejectSession(pluginSessionAtStart);
       const operatorToken = options.getToken && !options.agentToken && !options.device && !hasExplicitAuth;
       // A rejected write invalidates its token without replay. A read (including an
       // unopened SSE stream) can safely reauthenticate once with the original cursor.
@@ -2559,6 +3159,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
         }
       }
     }
+
+    // Only a successful authenticated read on the current session can rearm
+    // invalidation. Public status probes and late replies are not evidence.
+    if (
+      res.ok &&
+      deniedPluginSession === pluginSessionAtStart &&
+      isRead &&
+      !hasExplicitAuth &&
+      (path.startsWith("/api/plugins/") || path.startsWith(`${Routes.events}?`) || path.startsWith(Routes.snapshot))
+    )
+      deniedPluginSession = undefined;
 
     return finishResponse(await requireSuccessfulResponse(res));
   }
@@ -2606,6 +3217,25 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (timing)
         responseTiming = { headersMs: timing.headersMs, totalMs: performance.now() - timing.start, completed };
     }
+  }
+
+  // Full preview requests must not cache a range response as the entire asset. Browsers
+  // transparently decode compressed bodies, whose wire length can differ from the Blob.
+  async function readCompleteBlob(res: Response, expectedSize?: number): Promise<Blob> {
+    const encoding = res.headers.get("content-encoding")?.toLowerCase();
+    const length = !encoding || encoding === "identity" ? res.headers.get("content-length") : null;
+    if (res.status !== 200 || res.headers.has("content-range") || (length !== null && !/^\d+$/.test(length))) {
+      void res.body?.cancel().catch(() => {});
+      throw new HostRequestError(res.status, "invalid_preview", "Expected a complete preview response");
+    }
+    const blob = await measureBody(res, options.readBinaryBlob?.(res) ?? res.blob());
+    if (
+      (length !== null && blob.size !== Number(length)) ||
+      (expectedSize !== undefined && blob.size !== expectedSize)
+    ) {
+      throw new HostRequestError(res.status, "invalid_preview", "Incomplete preview received");
+    }
+    return blob;
   }
 
   const loggedDecodeKeys = new Set<string>();
@@ -2659,15 +3289,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
     schema: S,
     path: string,
     init?: AccessInit & { cacheKeyPath?: string; onSeq?: (seq: number) => void; expectedHost?: Snapshot["host"] },
+    persistence?: ConditionalRead<z.infer<S>>,
   ): Promise<z.infer<S>> {
     const generation = conditionalGeneration;
     const keyPath = init?.cacheKeyPath ?? path;
     const key = etagKey(keyPath);
-    const cached = etagCache.get(key);
-    if (cached?.immutable) {
+    const memory = etagCache.get(key);
+    if (memory?.immutable) {
       touchEtag(key);
-      return cached.value as z.infer<S>;
+      return memory.value as z.infer<S>;
     }
+    const cached = memory ?? persistence?.initial;
     const headers = new Headers(init?.headers);
     if (cached?.etag && !headers.has("if-none-match")) {
       headers.set("if-none-match", cached.etag);
@@ -2691,13 +3323,25 @@ export function createHostClient(options: HostClientOptions): HostClient {
         throw new HostRequestError(409, "snapshot_instance_changed", "Host changed during snapshot hydration");
       }
     }
+    if (
+      res.status === 304 &&
+      persistence?.initial &&
+      cached &&
+      res.headers.has("etag") &&
+      res.headers.get("etag") !== cached.etag
+    ) {
+      dropEtag(key);
+      return jsonConditional(schema, path, init, persistence.onCache ? { onCache: persistence.onCache } : {});
+    }
     if (init?.onSeq) {
       const rawSeq = res.headers.get("x-ramulus-seq");
       const seq = rawSeq ? Number(rawSeq) : Number.NaN;
       if (Number.isSafeInteger(seq) && seq >= 0) init.onSeq(seq);
     }
     if (res.status === 304 && cached) {
-      touchEtag(key);
+      if (memory) touchEtag(key);
+      else if (generation === conditionalGeneration && !init?.signal?.aborted)
+        setEtagCache(key, cached.etag, cached.value, cached.bytes);
       const seqHeader = res.headers.get("x-ramulus-seq");
       const nextSeq = seqHeader !== null ? Number.parseInt(seqHeader, 10) : Number.NaN;
       if (
@@ -2724,6 +3368,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     const immutable = cacheControl.includes("immutable");
     const targetKey = etagKey(keyPath);
     setEtagCache(targetKey, etag, parsed, text.length * 2);
+    persistence?.onCache?.({ etag, value: parsed, bytes: text.length * 2 });
     if (immutable) {
       const saved = etagCache.get(targetKey);
       if (saved) saved.immutable = true;
@@ -2886,6 +3531,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
   }
 
   const q = (path: string) => `?path=${encodeURIComponent(path)}`;
+  const fileUrl = (ws: string, path: string, textPreview = false) =>
+    Routes.file(ws) + q(path) + (textPreview ? "&preview=text" : "");
+  const dropFileEtags = (ws: string, path: string) => {
+    dropEtag(etagKey(fileUrl(ws, path)));
+    dropEtag(etagKey(fileUrl(ws, path, true)));
+  };
   const remoteClient = isRemoteHostOrigin(options, base);
   const terminalInput = createTerminalInputQueue(
     async (id, data) => {
@@ -2969,34 +3620,41 @@ export function createHostClient(options: HostClientOptions): HostClient {
       throw new HostRequestError(400, "invalid_preview", "Invalid file download metadata");
     }
     const size = Number(length);
+    const read = async (offset: number, limit: number, partSignal: AbortSignal) => {
+      if (!Number.isSafeInteger(offset) || offset < 0 || offset >= size)
+        throw new RangeError("Invalid download offset");
+      const readSignal = signal ? AbortSignal.any([signal, partSignal]) : partSignal;
+      const end = Math.min(offset + limit, size) - 1;
+      const res = await request(url, {
+        signal: readSignal,
+        timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
+        headers: { range: `bytes=${offset}-${end}` },
+      });
+      const count = end - offset + 1;
+      if (
+        res.status !== 206 ||
+        res.headers.get("etag") !== etag ||
+        res.headers.get("content-type") !== mime ||
+        res.headers.get("content-length") !== String(count) ||
+        res.headers.get("content-range") !== `bytes ${offset}-${end}/${size}`
+      ) {
+        await res.body?.cancel().catch(() => {});
+        throw new HostRequestError(409, "file_changed", "Invalid range or file changed during download");
+      }
+      const data = await measureBody(res, res.arrayBuffer());
+      if (data.byteLength !== count) throw new HostRequestError(502, "invalid_preview", "Incomplete download");
+
+      return new Uint8Array(data);
+    };
     const abort = new AbortController();
-    const readSignal = signal ? AbortSignal.any([signal, abort.signal]) : abort.signal;
     let offset = 0;
     const body = new ReadableStream<Uint8Array>(
       {
         async pull(controller) {
           if (offset === size) return controller.close();
-          const end = Math.min(offset + 4 * 1024 * 1024, size) - 1;
-          const res = await request(url, {
-            signal: readSignal,
-            timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
-            headers: { range: `bytes=${offset}-${end}` },
-          });
-          const count = end - offset + 1;
-          if (
-            res.status !== 206 ||
-            res.headers.get("etag") !== etag ||
-            res.headers.get("content-type") !== mime ||
-            res.headers.get("content-length") !== String(count) ||
-            res.headers.get("content-range") !== `bytes ${offset}-${end}/${size}`
-          ) {
-            await res.body?.cancel().catch(() => {});
-            throw new HostRequestError(409, "file_changed", "Invalid range or file changed during download");
-          }
-          const data = await measureBody(res, res.arrayBuffer());
-          if (data.byteLength !== count) throw new HostRequestError(502, "invalid_preview", "Incomplete download");
-          offset += count;
-          controller.enqueue(new Uint8Array(data));
+          const bytes = await read(offset, 4 * 1024 * 1024, abort.signal);
+          offset += bytes.byteLength;
+          controller.enqueue(bytes);
           if (offset === size) controller.close();
         },
         cancel() {
@@ -3005,7 +3663,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       },
       { highWaterMark: 0 },
     );
-    return { size, body };
+    return { size, body, readChunk: (start: number, partSignal: AbortSignal) => read(start, 1024 * 1024, partSignal) };
   }
 
   function genuiReadUrl(route: string, opts?: GenuiReadOptions) {
@@ -3015,6 +3673,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
     return params.size ? `${route}?${params}` : route;
   }
 
+  const conserveDeviceBandwidth = () => {
+    const mode = options.getLowBandwidthMode?.() ?? "auto";
+    return mode === "on" || (mode === "auto" && !!options.getLinkQuality?.().constrained);
+  };
+  const frameDigests = new WeakMap<Blob, { id: string; digest: string }>();
   const operatorAvailable = !options.agentToken && (options.token || options.getToken) && isLoopbackOrigin(base);
   const browserStepUpCapable = !options.agentToken && !options.device && !options.token && !options.getToken;
   const adminAvailable = Boolean(!options.agentToken && (operatorAvailable || options.device || browserStepUpCapable));
@@ -3025,14 +3688,455 @@ export function createHostClient(options: HostClientOptions): HostClient {
     ...(method ? { method } : {}),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
   });
+  const accountQuery = (signal: AbortSignal | undefined, body: unknown): AccessInit => ({
+    ...operator(signal, "POST", body),
+    preserveQuotaReads: true,
+  });
+  // A legacy Host may silently ignore a profile or expected identity. Recheck
+  // this connection immediately before a native write, including for CLI callers.
+  async function requireTargetedLogin(executor: string | undefined, signal?: AbortSignal, targetProfileId?: string) {
+    const snapshot = await json(
+      z.object({
+        executors: z.array(
+          z.object({
+            id: z.string(),
+            accountLifecycle: z
+              .object({ targetedLogin: z.boolean().optional(), loginReceipt: z.boolean().optional() })
+              .optional(),
+          }),
+        ),
+        agentProfiles: z.array(AgentProfile.pick({ id: true, executor: true, configRevision: true })).optional(),
+        executorBindings: z.array(ExecutorBinding.pick({ executor: true, scope: true, updatedAt: true })).optional(),
+      }),
+      Routes.snapshot,
+      operator(signal),
+    );
+    // A discovered source has no executor field. Only its exact overwrite target can supply it.
+    const targets = targetProfileId ? snapshot.agentProfiles?.filter((item) => item.id === targetProfileId) : undefined;
+    const owner = targets?.length === 1 ? targets[0]?.executor : undefined;
+    const selected = executor ?? owner;
+    if (!supportsTargetedLogin(snapshot.executors.find((item) => item.id === selected))) {
+      throw new HostRequestError(409, "unsupported", "Update the Host before changing this login");
+    }
+    if (targetProfileId && owner !== selected)
+      throw new HostRequestError(409, "profile_changed", "Review the selected profile again");
+    return snapshot;
+  }
+  function cloudBindingWrite<T extends { expectedBinding: CloudBindingGuard }>(
+    signal: AbortSignal | undefined,
+    body: T,
+  ) {
+    if (!CloudBindingGuard.safeParse(body?.expectedBinding).success)
+      throw new HostRequestError(409, "cloud_binding_required", "Review the current Host account");
+    return { ...operator(signal, "POST", body), retry: false };
+  }
+  // A Host that ignores the precondition can still serve ordinary receipt inspection.
+  // Never use an unacknowledged result to clear a draft or confirm an external effect.
+  async function matchedReceipt(
+    commandId: string,
+    digest: string,
+    expected: { hostId: string | null; dataEpoch: string | null },
+    init: AccessInit,
+  ): Promise<Receipt> {
+    const response = await request(HostAccessRoutes.receipt(commandId), {
+      ...init,
+      headers: { [RECEIPT_MATCH_HEADER]: `v1.${digest}` },
+    });
+    const value = await measureBody(response, response.json());
+    if (value?.requestMatched !== true)
+      throw new CommandOutcomeUnknownError(
+        commandId,
+        new HostRequestError(409, "receipt_verification_unsupported", "Update the Host to verify the original request"),
+      );
+    if (
+      value?.commandId !== commandId ||
+      (expected.hostId &&
+        (expected.hostId !== observedHostId || expected.hostId !== response.headers.get("x-ramulus-host-id"))) ||
+      (expected.dataEpoch &&
+        (expected.dataEpoch !== observedDataEpoch ||
+          expected.dataEpoch !== response.headers.get("x-ramulus-data-epoch")))
+    )
+      throw new CommandOutcomeUnknownError(commandId, null);
+    return Receipt.parse(value);
+  }
+
+  function accountOwnerMatches(scope: CacheScope) {
+    const device = options.device;
+    return Boolean(
+      scope.hostId &&
+        scope.dataEpoch &&
+        (scope.grantId ?? null) === (device?.grant?.id ?? null) &&
+        (!device || (scope.hostId === device.hostId && scope.dataEpoch === device.dataEpoch)) &&
+        (!observedHostId || observedHostId === scope.hostId) &&
+        (!observedDataEpoch || observedDataEpoch === scope.dataEpoch),
+    );
+  }
+
+  async function originalAccountReceipt(expected: LoginActionReference | PoolCreateReference, signal?: AbortSignal) {
+    const { commandId, digest, executor } = expected;
+    if (!isAccountCommandId(commandId) || !executor || !/^[a-f0-9]{64}$/.test(digest) || !accountOwnerMatches(expected))
+      throw new CommandOutcomeUnknownError(commandId, null);
+    try {
+      return await matchedReceipt(commandId, digest, expected, operator(signal));
+    } catch (error) {
+      if (error instanceof CommandOutcomeUnknownError) throw error;
+      throw new CommandOutcomeUnknownError(commandId, error);
+    }
+  }
+
+  async function confirmLogin(reference: LoginActionReference, signal?: AbortSignal): Promise<AccountActionResult> {
+    const expected = { ...reference };
+    const { commandId, executor } = expected;
+    const receipt = await originalAccountReceipt(expected, signal);
+    // A lookup failure can carry the same code as a rejection of the original write.
+    if (!accountOwnerMatches(expected)) throw new CommandOutcomeUnknownError(commandId, null);
+    const result = receipt.result;
+    if (receipt.status === "rejected") {
+      const reason = LoginRejection.safeParse(receipt.error?.code);
+      if (reason.success && (!result || result.executor === executor))
+        throw new LoginNotAppliedError(commandId, reason.data);
+      throw new CommandOutcomeUnknownError(commandId, null);
+    }
+    if (!result || result.executor !== executor) throw new CommandOutcomeUnknownError(commandId, null);
+    const readback = AccountReadback.catch("unknown").parse(result.readback);
+    return { ok: readback === "observed", readback, ...(result.localOnly === "true" ? { localOnly: true } : {}) };
+  }
+
+  // Serialize once. The callback can perform asynchronous storage IO, so do
+  // not let edits to the caller's objects change the bytes after registration.
+  async function writeLogin(executor: string, path: string, body: unknown, action: LoginActionOptions = {}) {
+    const { commandId = newAccountCommandId(), register } = action;
+    if (!isAccountCommandId(commandId)) throw new HostRequestError(400, "bad_request", "Invalid account command ID");
+    const init = operator(undefined, "POST", body);
+    const hostId = observedHostId;
+    const epoch = observedDataEpoch;
+    const grantId = options.device?.grant?.id ?? null;
+    const snapshot = await requireTargetedLogin(executor);
+    const scope = {
+      hostId: hostId ?? observedHostId,
+      dataEpoch: epoch ?? observedDataEpoch,
+      grantId,
+    };
+    if ((hostId && hostId !== observedHostId) || (epoch && epoch !== observedDataEpoch))
+      throw new HostRequestError(409, "account_changed", "Host changed during login review");
+    if (register || action.commandId !== undefined) {
+      if (!snapshot.executors.find((item) => item.id === executor)?.accountLifecycle?.loginReceipt)
+        throw new HostRequestError(409, "unsupported", "Update the Host before registering a login change");
+      if (!scope.hostId || !scope.dataEpoch || typeof init.body !== "string")
+        throw new HostRequestError(409, "unsupported", "Host identity unavailable for login review");
+      const expected = { ...scope, hostId: scope.hostId, dataEpoch: scope.dataEpoch };
+      const digest = await deviceFileDigest(new Blob([accountWriteReceiptPayload("POST", path, undefined, init.body)]));
+      if (!accountOwnerMatches(expected))
+        throw new HostRequestError(409, "account_changed", "Host changed during login review");
+      await register?.({ ...expected, commandId, executor, digest });
+      if (!accountOwnerMatches(expected) || action.isCurrent?.() === false)
+        throw new HostRequestError(409, "account_changed", "Host changed during login review");
+      return accountWrite(AccountActionResponse, path, init, commandId, expected);
+    }
+    return accountWrite(AccountActionResponse, path, init, commandId);
+  }
+
+  async function confirmCreate(reference: PoolCreateReference, signal?: AbortSignal) {
+    const expected = { ...reference };
+    const receipt = await originalAccountReceipt(expected, signal);
+    const result = receipt.result;
+    if (
+      !accountOwnerMatches(expected) ||
+      receipt.status !== "accepted" ||
+      receipt.error ||
+      !result?.poolId?.trim() ||
+      !result.revision?.trim() ||
+      (result.executor !== undefined && result.executor !== expected.executor)
+    )
+      throw new CommandOutcomeUnknownError(expected.commandId, null);
+    return { poolId: result.poolId, revision: result.revision };
+  }
+
+  async function createPool(input: AccountPoolCreateInput, commandId?: string, registration?: PoolCreateOptions) {
+    const path = AccountVaultRoutes.pools;
+    const init = operator(undefined, "POST", input);
+    if (commandId === undefined && !registration) return accountWrite(AccountPool, path, init);
+    commandId ??= newAccountCommandId();
+    if (!isAccountCommandId(commandId)) throw new HostRequestError(400, "bad_request", "Invalid account command ID");
+    // Legacy Hosts silently ignore the query parameter. Never replay a caller's
+    // stable ID to a Host that cannot bind it to the original creation payload.
+    const { executor } = input;
+    const grantId = options.device?.grant?.id ?? null;
+    const hostId = observedHostId;
+    const epoch = observedDataEpoch;
+    const snapshot = await json(
+      z.object({
+        executors: z.array(
+          z.object({
+            id: z.string(),
+            accountLifecycle: z.object({ poolCreateReceipt: z.boolean().optional() }).optional(),
+          }),
+        ),
+      }),
+      Routes.snapshot,
+      operator(),
+    );
+    if (
+      !snapshot.executors.find((item) => item.id === executor)?.accountLifecycle?.poolCreateReceipt ||
+      !observedHostId ||
+      !observedDataEpoch
+    )
+      throw new HostRequestError(409, "unsupported", "Update the Host before using an account pool creation ID");
+    const expected = {
+      hostId: hostId ?? observedHostId,
+      dataEpoch: epoch ?? observedDataEpoch,
+      grantId,
+    };
+    if (!accountOwnerMatches(expected))
+      throw new HostRequestError(409, "account_changed", "Host changed during account pool review");
+    if (!registration) return accountWrite(AccountPool, path, init, commandId, expected);
+    if (typeof init.body !== "string") throw new HostRequestError(400, "bad_request", "Missing pool creation body");
+    const digest = await deviceFileDigest(new Blob([accountWriteReceiptPayload("POST", path, undefined, init.body)]));
+    const current = () => accountOwnerMatches(expected) && registration.isCurrent?.() !== false;
+    if (!current()) throw new HostRequestError(409, "account_changed", "Pool creation authorization changed");
+    await registration.register({ ...expected, commandId, executor, digest });
+    if (!current()) throw new HostRequestError(409, "account_changed", "Pool creation authorization changed");
+    // A recovered receipt must not resume a wizard's optional binding step.
+    const pool = await accountWrite(AccountPool, path, init, commandId, expected, "manual");
+    if (pool.executor !== executor || !pool.configRevision) throw new CommandOutcomeUnknownError(commandId, null);
+    return pool;
+  }
+
+  async function accountWrite<Schema extends z.ZodType>(
+    schema: Schema,
+    path: string,
+    init: AccessInit,
+    commandId = newAccountCommandId(),
+    writeScope?: CacheScope,
+    recovery: "automatic" | "manual" = "automatic",
+  ): Promise<z.infer<Schema>> {
+    const url = `${path}${path.includes("?") ? "&" : "?"}commandId=${encodeURIComponent(commandId)}`;
+    const expected = { hostId: observedHostId, dataEpoch: observedDataEpoch };
+    const requestInit = { ...init, retry: false };
+    try {
+      if (!writeScope) return await json(schema, url, requestInit);
+      const response = await request(url, requestInit);
+      const value = parseResponseSchema(schema, url, await measureBody(response, response.json()));
+      if (
+        !accountOwnerMatches(writeScope) ||
+        response.headers.get("x-ramulus-host-id") !== writeScope.hostId ||
+        response.headers.get("x-ramulus-data-epoch") !== writeScope.dataEpoch
+      )
+        throw new CommandOutcomeUnknownError(commandId, null);
+      return value;
+    } catch (error) {
+      if (recovery === "manual" && writeScope && !accountOwnerMatches(writeScope))
+        throw new CommandOutcomeUnknownError(commandId, error);
+      if (
+        error instanceof HostRequestError &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        ((recovery === "automatic" && path !== AccountVaultRoutes.accountChange) || error.code !== "outcome_unknown")
+      )
+        throw error;
+      if (recovery === "manual" || (writeScope && !accountOwnerMatches(writeScope)))
+        throw new CommandOutcomeUnknownError(commandId, error);
+      if (path === AccountVaultRoutes.accountChange && typeof init.body === "string")
+        return schema.parse(await readReviewReceipt(commandId, init.body, undefined, expected));
+      try {
+        const original = new URL(url, "https://host.invalid");
+        const payload = accountWriteReceiptPayload(
+          init.method ?? "POST",
+          original.pathname,
+          original.searchParams.get("expectedRevision") ?? undefined,
+          typeof init.body === "string" ? init.body : "",
+        );
+        const digest = await deviceFileDigest(new Blob([payload]));
+        const receipt = await matchedReceipt(commandId, digest, expected, operator());
+        if (receipt.status !== "accepted" || (writeScope && !accountOwnerMatches(writeScope))) throw error;
+        const result = receipt.result;
+        if (init.method === "DELETE") return schema.parse({ ok: true });
+        if (result?.bindingId) {
+          const bindings = await json(z.array(ExecutorBinding), AccountVaultRoutes.bindings, operator());
+          return schema.parse(
+            bindings.find((item) => item.id === result.bindingId && String(item.updatedAt) === result.revision),
+          );
+        }
+        if (result?.poolId) {
+          const pools = await json(z.array(AccountPool), AccountVaultRoutes.pools, operator());
+          if (writeScope && !accountOwnerMatches(writeScope)) throw error;
+          return schema.parse(
+            pools.find((item) => item.id === result.poolId && item.configRevision === result.revision),
+          );
+        }
+        if (
+          result?.executor &&
+          (path === AccountVaultRoutes.executorAccountSwitch(result.executor) ||
+            path === AccountVaultRoutes.executorAccountLogout(result.executor))
+        ) {
+          // A fresh catalog is optional. It cannot confirm or contradict an earlier native write.
+          const readback = AccountReadback.catch("unknown").parse(result.readback);
+          const snapshot = await json(
+            z.object({ executors: z.array(ExecutorInfo) }),
+            Routes.snapshot,
+            operator(),
+          ).catch(() => null);
+          if (writeScope && !accountOwnerMatches(writeScope)) throw error;
+          const executor = snapshot?.executors.find((item) => item.id === result.executor);
+          return schema.parse({
+            ok: readback === "observed",
+            readback,
+            localOnly: result.localOnly === "true",
+            executor,
+          });
+        }
+        throw error;
+      } catch (failure) {
+        throw new CommandOutcomeUnknownError(commandId, failure);
+      }
+    }
+  }
+  async function verifiedReview(
+    commandId: string,
+    original: string | Blob,
+    signal?: AbortSignal,
+    expected = { hostId: observedHostId, dataEpoch: observedDataEpoch },
+  ) {
+    try {
+      const digest = typeof original === "string" ? original : await deviceFileDigest(original);
+      const receipt = await matchedReceipt(commandId, digest, expected, operator(signal));
+      const result = receipt.result;
+      if (
+        receipt.commandId !== commandId ||
+        receipt.status !== "accepted" ||
+        !result?.accountImpact ||
+        (observedHostId && result.hostId !== observedHostId) ||
+        (observedDataEpoch && result.dataEpoch !== observedDataEpoch) ||
+        !digest ||
+        result.reviewDigest !== digest
+      )
+        throw new Error("Cannot verify the original account change");
+      return { hostId: result.hostId, dataEpoch: result.dataEpoch, accountImpact: result.accountImpact };
+    } catch (cause) {
+      throw new CommandOutcomeUnknownError(commandId, cause);
+    }
+  }
+  async function readReviewReceipt(
+    commandId: string,
+    payload: string,
+    signal?: AbortSignal,
+    expected?: { hostId: string | null; dataEpoch: string | null },
+  ): Promise<AccountImpact> {
+    const result = await verifiedReview(commandId, new Blob([payload]), signal, expected);
+    try {
+      return readAccountReviewImpact(result.accountImpact, JSON.parse(payload) as AccountChange);
+    } catch (cause) {
+      throw new CommandOutcomeUnknownError(commandId, cause);
+    }
+  }
+  async function confirmReview(commandId: string, reference: AccountReviewReference, signal?: AbortSignal) {
+    const expected = structuredClone(reference);
+    const result = await verifiedReview(commandId, expected.digest, signal);
+    try {
+      // A stored native binding intentionally omits its target. Do not synthesize one or offer undo.
+      const raw = JSON.parse(result.accountImpact);
+      const impact = AccountImpact.pick({
+        reviewProtocol: true,
+        action: true,
+        version: true,
+        status: true,
+        executor: true,
+        poolId: true,
+      }).parse(raw);
+      if (
+        !expected.hostId ||
+        !expected.dataEpoch ||
+        result.hostId !== expected.hostId ||
+        result.dataEpoch !== expected.dataEpoch ||
+        !/^[a-f0-9]{64}$/.test(expected.digest) ||
+        !expected.version ||
+        impact.version !== expected.version ||
+        impact.reviewProtocol !== 1 ||
+        impact.executor !== expected.executor ||
+        impact.action !== expected.action ||
+        (expected.action === "bind"
+          ? JSON.stringify(ExecutorBindingScope.parse(raw.binding?.scope)) !==
+            JSON.stringify(ExecutorBindingScope.parse(expected.scope))
+          : impact.poolId !== expected.poolId) ||
+        (impact.status !== "applied" && (expected.action === "removePool" || impact.status !== "unchanged"))
+      )
+        throw new Error("Cannot verify the original account change");
+    } catch (cause) {
+      throw new CommandOutcomeUnknownError(commandId, cause);
+    }
+  }
+  async function reviewBinding(input: AccountChange, signal?: AbortSignal, commandId?: string) {
+    try {
+      return await sendBindingReview(input, signal, commandId);
+    } catch (error) {
+      if (
+        (input.action !== "bind" && input.action !== "unbind") ||
+        !(error instanceof HostRequestError) ||
+        error.status !== 409 ||
+        error.code !== "command_conflict" ||
+        error.detail === undefined
+      )
+        throw error;
+      // Only expose validated comparison fields. Do not forward free-form text, hints or extensions.
+      const conflict = readBindingConflict(error);
+      const revision = input.action === "bind" ? input.input.expectedRevision : input.expectedRevision;
+      const compatible =
+        conflict &&
+        (conflict.reason === "revision" ? revision !== undefined : !!input.version) &&
+        (conflict.baseline === "unknown" ||
+          (input.version ? conflict.baseline === "preview" : conflict.baseline === "revision" && revision != null));
+      throw new HostRequestError(
+        409,
+        "command_conflict",
+        "Account review conflict. Preview the change again.",
+        undefined,
+        compatible ? conflict : undefined,
+      );
+    }
+  }
+
+  async function sendBindingReview(input: AccountChange, signal?: AbortSignal, commandId?: string) {
+    if (!("version" in input && input.version))
+      return json(
+        AccountImpact,
+        input.action === "resolve"
+          ? AccountVaultRoutes.accountChange
+          : `${AccountVaultRoutes.accountChange}?reviewProtocol=1`,
+        accountQuery(signal, input),
+      );
+    const id = commandId ?? newAccountCommandId();
+    const result = await accountWrite(
+      AccountImpact,
+      AccountVaultRoutes.accountChange,
+      operator(signal, "POST", { ...input, reviewProtocol: 1 }),
+      id,
+    );
+    if (
+      result.reviewProtocol !== 1 ||
+      result.action !== input.action ||
+      result.version !== input.version ||
+      (result.status !== "applied" && result.status !== "unchanged")
+    )
+      throw new CommandOutcomeUnknownError(id, new Error("Unexpected account review result"));
+    return result;
+  }
   const voiceOperator = (signal?: AbortSignal, method?: "POST" | "PUT", body?: unknown) => ({
     ...operator(signal, method, body),
-    headers: { accept: `${VOICE_CATALOG_ACCEPT}, application/json` },
+    headers: {
+      // Stay within the 128-byte CORS safelist limit for older Hosts that do not allow Accept in preflights.
+      accept: VOICE_ACCEPT_HEADER,
+    },
   });
+  let extendedVocabulary = false;
+  const getVoiceStatus = async (signal?: AbortSignal) => {
+    const status = await json(LocalVoiceStatus, VoiceRoutes.status, voiceOperator(signal));
+    extendedVocabulary = status.extendedVocabulary === true;
+    return status;
+  };
   const readConnections = (signal?: AbortSignal) =>
     json(HostConnections, HostAccessRoutes.connections, operator(signal));
 
-  return {
+  const client: HostClient = {
     get baseUrl() {
       return base;
     },
@@ -3045,7 +4149,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
       observedInstanceId = null;
       clearConditionalCaches();
     },
-    observedIdentity: () => ({ hostId: observedHostId, dataEpoch: observedDataEpoch }),
+    observedIdentity: () => ({
+      hostId: observedHostId,
+      dataEpoch: observedDataEpoch,
+      ...(options.device?.grant?.id ? { grantId: options.device.grant.id } : {}),
+    }),
     getRouteKind: () => options.getRouteKind?.() ?? null,
     ...(options.isRelayMetered ? { isRelayMetered: options.isRelayMetered } : {}),
     observedRttMs,
@@ -3094,11 +4202,22 @@ export function createHostClient(options: HostClientOptions): HostClient {
       },
     }),
     ...(options.device && {
+      deviceManagement: (input: ManagementRequest, signal?: AbortSignal) =>
+        json(ManagementResult, HostAccessRoutes.management, {
+          ...operator(signal, "POST", input),
+          retry: false,
+          timeoutMs: 60_000,
+        }),
       deviceGrant: (signal?: AbortSignal) =>
         json(DeviceGrant, HostAccessRoutes.sessionGrant, { signal: signal ?? null }),
     }),
     ...((operatorAvailable || browserStepUpCapable) && {
       deviceAccess: {
+        reviewManagement: (id, input, signal) =>
+          json(ManagementResult, HostAccessRoutes.managementReview(id), {
+            ...operator(signal, "POST", input),
+            retry: false,
+          }),
         invite: (input) => json(HostInvitation, HostAccessRoutes.invitations, operator(undefined, "POST", input)),
         list: (signal) => json(z.array(DeviceGrant), HostAccessRoutes.devices, operator(signal)),
         update: (id, input) => json(DeviceGrant, HostAccessRoutes.device(id), operator(undefined, "PUT", input)),
@@ -3362,37 +4481,45 @@ export function createHostClient(options: HostClientOptions): HostClient {
         }),
       async artifact(companionId, artifactId, opts) {
         const variant = opts?.variant === "thumb" ? "thumb" : "full";
+        const expectedSize = variant === "full" ? opts?.expectedSize : undefined;
         const path = `${CompanionRoutes.companionArtifact(companionId, artifactId)}?variant=${variant}`;
         const fetchBlob = async (sig?: AbortSignal): Promise<Blob> => {
           const cacheKey = etagKey(path);
           const cached = etagCache.get(cacheKey);
           const headers = new Headers();
-          if (cached?.etag) headers.set("if-none-match", cached.etag);
+          const reusable =
+            cached?.value instanceof Blob && (expectedSize === undefined || cached.value.size === expectedSize);
+          if (reusable && cached.etag) headers.set("if-none-match", cached.etag);
           const res = await request(path, {
             headers,
-            allowNotModified: Boolean(cached?.etag),
+            allowNotModified: Boolean(reusable && cached.etag),
             signal: sig ?? null,
             redirect: "error",
             cache: "no-store",
             timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
           });
-          if (res.status === 304 && cached?.value instanceof Blob) {
+          if (res.status === 304 && reusable && cached.value instanceof Blob) {
             touchEtag(cacheKey);
             return cached.value;
           }
-          const blob = await measureBody(res, res.blob());
+          const blob = await readCompleteBlob(res, expectedSize);
           const etag = res.headers.get("etag");
           if (etag) setEtagCache(etagKey(path), etag, blob, blob.size);
           return blob;
         };
         if (opts?.scheduler) {
-          return opts.scheduler.load({
+          const blob = await opts.scheduler.load({
             scope: opts.scope ?? null,
             key: `companion-artifact:${companionId}:${artifactId}:${variant}`,
+            ...(expectedSize !== undefined ? { expectedSize } : {}),
             priority: opts.priority ?? (variant === "thumb" ? 1 : 0),
             fetcher: (sig) => fetchBlob(sig),
             ...(opts.signal ? { signal: opts.signal } : {}),
           });
+          if (expectedSize !== undefined && blob.size !== expectedSize) {
+            throw new HostRequestError(200, "invalid_preview", "Incomplete artifact received");
+          }
+          return blob;
         }
         return fetchBlob(opts?.signal);
       },
@@ -3516,7 +4643,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
             touchEtag(cacheKey);
             return cached.value;
           }
-          const blob = await measureBody(res, res.blob());
+          const blob = await readCompleteBlob(res);
           const etag = res.headers.get("etag");
           if (etag) setEtagCache(cacheKey, etag, blob, blob.size);
           return blob;
@@ -3539,7 +4666,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           cache: "no-store",
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         });
-        const blob = await measureBody(res, res.blob());
+        const blob = await readCompleteBlob(res);
         const filename = parseContentDispositionFilename(res.headers.get("content-disposition"));
         return { blob, filename: filename ?? "companion-avatar.rmcompanion" };
       },
@@ -3612,7 +4739,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           redirect: "error",
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         });
-        return measureBody(res, res.blob());
+        return readCompleteBlob(res);
       },
       async relayDelegationArtifact(delegationId, name, signal) {
         const res = await request(CompanionRoutes.companionRelayDelegationArtifact(delegationId, name), {
@@ -3620,7 +4747,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           redirect: "error",
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         });
-        return measureBody(res, res.blob());
+        return readCompleteBlob(res);
       },
       memory: (companionId, opts) => {
         const qs = new URLSearchParams();
@@ -3715,6 +4842,89 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify({ overwriteExisting: Boolean(opts?.overwriteExisting) }),
         signal: signal ?? null,
       }),
+    settingsTargets: (signal) => json(z.array(SettingsTarget), SettingsRoutes.list, { signal: signal ?? null }),
+    settingsQuery: (query, signal) =>
+      json(SettingsReply, SettingsRoutes.query, {
+        method: "POST",
+        body: JSON.stringify(query),
+        signal: signal ?? null,
+      }),
+    stagePhoto: (target, image) =>
+      json(z.object({ ref: z.string() }), `${SettingsRoutes.photo}?target=${encodeURIComponent(target)}`, {
+        method: "POST",
+        body: image,
+        headers: { "content-type": image.type },
+      }),
+    async watchSettings(target, signal, handler, onReady) {
+      const key = `${newCommandId()}-${newCommandId()}`;
+      const stream = await openStream(SettingsRoutes.stream, signal, {
+        method: "POST",
+        body: JSON.stringify({ key, target }),
+        timeoutMs: 0,
+      });
+      try {
+        for await (const frame of readSse(stream, signal, { readTimeoutMs: 60000 })) {
+          if (frame.data === "ready") {
+            settingsWindowKey = key;
+            onReady?.();
+            continue;
+          }
+          const requestData = SettingsMessage.parse(JSON.parse(frame.data));
+          const { requestId, query } = requestData;
+          const reply = await handler(
+            requestData,
+            async () => {
+              const response = await request(`${SettingsRoutes.photo}/take`, {
+                method: "POST",
+                body: JSON.stringify({ requestId, key, ref: query.ref }),
+                signal,
+              });
+              if (!response.ok) throw new Error("Photo unavailable");
+              return response.blob();
+            },
+            async () =>
+              (
+                await json(z.object({ ok: z.boolean() }), SettingsRoutes.authorize, {
+                  method: "POST",
+                  body: JSON.stringify({ key, requestId }),
+                  signal,
+                })
+              ).ok,
+          ).catch((): SettingsReply => ({ result: "outcome_unknown" }));
+          await json(z.object({ ok: z.boolean() }), SettingsRoutes.reply, {
+            method: "POST",
+            body: JSON.stringify({ requestId, key, reply }),
+            signal,
+          });
+        }
+      } finally {
+        if (settingsWindowKey === key) settingsWindowKey = undefined;
+      }
+    },
+    resolveLaunch: (workspaceId, executor, surface, options) => {
+      const params = new URLSearchParams({ workspaceId, executor, surface });
+      for (const [key, value] of Object.entries(options ?? {})) if (value !== undefined) params.set(key, value);
+      return json(LaunchResolution, `${Routes.launchResolution}?${params}`);
+    },
+    agentIdentity: (id, input, signal) =>
+      json(SessionIdentity, Routes.agentIdentity(id), {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal: signal ?? null,
+      }),
+    agentConfig: (id, signal) => json(SessionConfig, Routes.agentConfig(id), { signal: signal ?? null }),
+    libraryConsumers: (entryId, signal) =>
+      json(LibraryConsumers, Routes.libraryConsumers(entryId), { signal: signal ?? null, cache: "no-store" }),
+    librarySkillStorage: (signal) =>
+      json(LibrarySkillStorage, Routes.librarySkillStorage, { signal: signal ?? null, cache: "no-store" }),
+    libraryResolution: (workspaceId, executor, agentId, signal) =>
+      json(
+        LibraryResolution,
+        Routes.libraryResolution +
+          "?" +
+          new URLSearchParams({ workspaceId, executor, ...(agentId ? { agentId } : {}) }),
+        { signal: signal ?? null },
+      ),
     libraryEffective: (workspaceId, executor, signal) =>
       json(
         EffectiveLibraryPreview,
@@ -3763,6 +4973,18 @@ export function createHostClient(options: HostClientOptions): HostClient {
     libraryNativeStatus: (signal) => json(NativeSyncStatus, Routes.libraryNativeStatus, { signal: signal ?? null }),
     libraryNativeSyncRun: (signal) =>
       json(NativeSyncStatus, Routes.libraryNativeSyncRun, { method: "POST", body: "{}", signal: signal ?? null }),
+    librarySkillRevisionExport: (entryId, revision, parent, signal) =>
+      json(
+        z.object({ path: z.string(), digest: z.string(), count: z.number(), revision: z.number() }),
+        Routes.librarySkillRevisionExport,
+        { method: "POST", body: JSON.stringify({ entryId, revision, parent }), signal: signal ?? null },
+      ),
+    libraryProjectSkillComparison: (problemId, signal) =>
+      json(ProjectSkillComparison, Routes.libraryProjectSkillComparison, {
+        method: "POST",
+        body: JSON.stringify({ problemId }),
+        signal: signal ?? null,
+      }),
     libraryNativeSyncResolve: (problemId, action, signal) =>
       json(NativeSyncStatus, Routes.libraryNativeSyncResolve, {
         method: "POST",
@@ -3784,22 +5006,26 @@ export function createHostClient(options: HostClientOptions): HostClient {
     libraryNativeInventory: (signal) =>
       json(NativeInventorySnapshot, Routes.libraryNativeInventory, { signal: signal ?? null }),
     libraryNativeImport: (executor, kind, name, signal, options) =>
-      json(z.object({ entryId: z.string() }), Routes.libraryNativeImport, {
-        method: "POST",
-        body: JSON.stringify({
-          executor,
-          kind,
-          name,
-          ...(options?.targetExecutors?.length ? { targetExecutors: [...options.targetExecutors] } : {}),
+      trackLibraryImport(client, undefined, () =>
+        json(z.object({ entryId: z.string() }), Routes.libraryNativeImport, {
+          method: "POST",
+          body: JSON.stringify({
+            executor,
+            kind,
+            name,
+            ...(options?.targetExecutors?.length ? { targetExecutors: [...options.targetExecutors] } : {}),
+          }),
+          signal: signal ?? null,
         }),
-        signal: signal ?? null,
-      }),
+      ),
     libraryNativeImportBatch: (items, signal) =>
-      json(NativeImportBatchResult, Routes.libraryNativeImportBatch, {
-        method: "POST",
-        body: JSON.stringify({ items }),
-        signal: signal ?? null,
-      }),
+      trackLibraryImport(client, undefined, () =>
+        json(NativeImportBatchResult, Routes.libraryNativeImportBatch, {
+          method: "POST",
+          body: JSON.stringify({ items }),
+          signal: signal ?? null,
+        }),
+      ),
     libraryNativeHandOver: (items, signal) =>
       json(
         z.object({
@@ -3817,6 +5043,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     libraryGlobalFiles: (signal) =>
       json(z.array(GlobalAgentFileEntry), Routes.libraryGlobalFiles, { signal: signal ?? null }),
+    libraryGlobalFileChange: (executor, change, signal) =>
+      json(GlobalFileResult, Routes.libraryGlobalFileChange(executor), {
+        method: "POST",
+        body: JSON.stringify(change),
+        signal: signal ?? null,
+      }),
     libraryGlobalFileRead: (executor, signal) =>
       json(GlobalAgentFileContent, Routes.libraryGlobalFile(executor), { signal: signal ?? null }),
     libraryGlobalFileWrite: (executor, text, signal) =>
@@ -3839,10 +5071,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
         cache: "no-store",
         signal: signal ?? null,
       }),
-    libraryInstructionSetPreview: (setId, signal) =>
+    libraryCommandDiscovery: (workspaceId, signal) =>
+      json(CommandDiscovery, Routes.libraryCommandDiscovery, {
+        method: "POST",
+        body: JSON.stringify({ workspaceId }),
+        cache: "no-store",
+        signal: signal ?? null,
+      }),
+    libraryInstructionSetPreview: (setId, signal, composition) =>
       json(InstructionSetPreview, Routes.libraryInstructionSetPreview, {
         method: "POST",
-        body: JSON.stringify({ setId }),
+        body: JSON.stringify({ setId, composition }),
         cache: "no-store",
         signal: signal ?? null,
       }),
@@ -3893,7 +5132,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify(input ?? {}),
         signal: signal ?? null,
       }),
-    libraryComposioAppConnect: (input, signal) =>
+    libraryComposioAppConnect: ({ companionId: _owner, ...input }, signal) =>
       json(ComposioConnectAppResult, Routes.libraryComposioAppConnect, {
         method: "POST",
         body: JSON.stringify(input),
@@ -3902,7 +5141,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     libraryComposioAppRefresh: (input, signal) =>
       json(ComposioStatus, Routes.libraryComposioAppRefresh, {
         method: "POST",
-        body: JSON.stringify(input ?? {}),
+        body: JSON.stringify({ toolkits: input?.toolkits }),
         signal: signal ?? null,
       }),
     libraryMcpRouterStatus: (signal) =>
@@ -3920,9 +5159,25 @@ export function createHostClient(options: HostClientOptions): HostClient {
         Routes.libraryMcpPreinstall(entryId),
         { method: "POST", body: "{}", signal: signal ?? null },
       ),
+    libraryMcpOAuthStatus: (entryId, flowId, signal) =>
+      json(McpLoginStatus, Routes.libraryMcpOAuthStatus(entryId, flowId), {
+        signal: signal ?? null,
+        cache: "no-store",
+      }),
+    libraryMcpOAuthCancel: (entryId, flowId) =>
+      json(z.object({ cancelled: z.boolean() }), Routes.libraryMcpOAuthCancel(entryId), {
+        method: "POST",
+        body: JSON.stringify({ flowId }),
+      }),
     libraryMcpOAuthStart: (entryId, label, signal) =>
       json(
-        z.object({ authUrl: z.string(), state: z.string(), expiresAt: z.number(), redirectUri: z.string() }),
+        z.object({
+          authUrl: z.string(),
+          state: z.string(),
+          flowId: z.string().optional(),
+          expiresAt: z.number(),
+          redirectUri: z.string(),
+        }),
         Routes.libraryMcpOAuthStart(entryId),
         { method: "POST", body: JSON.stringify(label ? { label } : {}), signal: signal ?? null },
       ),
@@ -3971,33 +5226,48 @@ export function createHostClient(options: HostClientOptions): HostClient {
       });
     },
     librarySkillsInstall: (input, signal) =>
-      json(
-        z.object({
-          installed: z.array(z.object({ entryId: z.string(), name: z.string() })),
-          skipped: z.array(z.string()),
-        }),
-        Routes.librarySkillsInstall,
-        {
-          method: "POST",
-          headers: LONG_OP_HEADERS,
-          body: JSON.stringify(input),
-          signal: signal ?? null,
-          timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-        },
+      trackLibraryImport(client, undefined, () =>
+        json(
+          z.object({
+            installed: z.array(z.object({ entryId: z.string(), name: z.string() })),
+            skipped: z.array(z.string()),
+          }),
+          Routes.librarySkillsInstall,
+          {
+            method: "POST",
+            headers: LONG_OP_HEADERS,
+            body: JSON.stringify(input),
+            signal: signal ?? null,
+            timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+          },
+        ),
       ),
     librarySkillsUpdates: (signal) => json(SkillUpdateReport, Routes.librarySkillsUpdates, { signal: signal ?? null }),
     librarySkillsUpdate: (entryId, opts) =>
-      json(z.object({ updated: z.boolean(), reason: z.string().optional() }), Routes.librarySkillsUpdate, {
-        method: "POST",
-        headers: LONG_OP_HEADERS,
-        body: JSON.stringify({
-          entryId,
-          ...(opts?.replaceEdits ? { replaceEdits: true } : {}),
-          ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+      json(
+        z.object({
+          updated: z.boolean(),
+          review: SkillContentReview.optional(),
+          entryId: z.string().optional(),
+          revision: z.number().int().optional(),
+          name: z.string().optional(),
+          reason: z.string().optional(),
         }),
-        signal: opts?.signal ?? null,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      }),
+        Routes.librarySkillsUpdate,
+        {
+          method: "POST",
+          headers: LONG_OP_HEADERS,
+          body: JSON.stringify({
+            ...(opts?.preview ? { previewEntryId: entryId } : { entryId }),
+            ...(opts?.reviewVersion ? { reviewVersion: opts.reviewVersion } : {}),
+            ...(opts?.replaceEdits ? { replaceEdits: true } : {}),
+            ...(opts?.expectedRevision ? { expectedRevision: opts.expectedRevision } : {}),
+            ...(opts?.operationId ? { operationId: opts.operationId } : {}),
+          }),
+          signal: opts?.signal ?? null,
+          timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+        },
+      ),
     librarySkillsRemoveGone: (signal) =>
       json(
         z.object({ removed: z.array(z.object({ entryId: z.string(), name: z.string() })) }),
@@ -4008,6 +5278,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       json(SkillFileList, Routes.librarySkillFiles(entryId), { signal: signal ?? null }),
     librarySkillFileRead: (entryId, path, signal) =>
       json(SkillFileContent, `${Routes.librarySkillFile(entryId)}?path=${encodeURIComponent(path)}`, {
+        signal: signal ?? null,
+      }),
+    librarySkillFileChange: (entryId, change, signal) =>
+      json(SkillFileResult, Routes.librarySkillFileChange(entryId), {
+        method: "POST",
+        body: JSON.stringify(change),
         signal: signal ?? null,
       }),
     librarySkillFileWrite: (entryId, input, signal) =>
@@ -4030,6 +5306,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     libraryProjectExport: (workspaceId, signal) =>
       json(ProjectExportBundle, Routes.libraryProjectExport(workspaceId), { signal: signal ?? null }),
+    libraryProjectReview: (workspaceId, input, signal) =>
+      json(ProjectApplyResult, Routes.libraryProjectApply(workspaceId), {
+        method: "POST",
+        body: JSON.stringify(input),
+        signal: signal ?? null,
+      }),
     libraryProjectApply: (workspaceId, bundle, signal) =>
       json(
         z.object({ applied: z.number(), created: z.number(), status: ProjectNativeStatus }),
@@ -4042,56 +5324,69 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify(input),
         signal: signal ?? null,
       }),
+    plugins,
     libraryPlugins: (signal) => json(z.array(LibraryPluginEntry), Routes.libraryPlugins, { signal: signal ?? null }),
-    libraryPluginsMarket: (signal) =>
-      json(z.array(MarketPluginItem), Routes.libraryPluginsMarket, { signal: signal ?? null }),
-    libraryPluginsProbe: (source, options) => {
-      const isSignal = options instanceof AbortSignal;
-      const signal = isSignal ? options : (options?.signal ?? null);
-      const operationId = !isSignal ? options?.operationId : undefined;
-      return json(LibraryPluginProbeResult, Routes.libraryPluginsProbe, {
-        method: "POST",
-        headers: LONG_OP_HEADERS,
-        body: JSON.stringify({ source, ...(operationId ? { operationId } : {}) }),
-        signal,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      });
-    },
-    libraryPluginsInstall: (input, signal) =>
-      json(
-        z.object({ installed: z.array(LibraryPluginEntry), skipped: z.array(z.string()) }),
-        Routes.libraryPluginsInstall,
-        {
-          method: "POST",
-          headers: LONG_OP_HEADERS,
-          body: JSON.stringify(input),
-          signal: signal ?? null,
-          timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-        },
-      ),
-    libraryPluginUpdate: (name, options) => {
-      const isSignal = options instanceof AbortSignal;
-      const signal = isSignal ? options : (options?.signal ?? null);
-      const operationId = !isSignal ? options?.operationId : undefined;
-      return json(LibraryPluginEntry, Routes.libraryPluginUpdate(name), {
-        method: "POST",
-        headers: LONG_OP_HEADERS,
-        body: JSON.stringify(operationId ? { operationId } : {}),
-        signal,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      });
-    },
-    libraryPluginToggle: (name, disabled, signal) =>
-      json(LibraryPluginEntry, Routes.libraryPluginToggle(name), {
-        method: "POST",
-        body: JSON.stringify({ disabled }),
-        signal: signal ?? null,
-      }),
-    libraryPluginRemove: (name, signal) =>
-      json(z.object({ removedEntries: z.number() }), Routes.libraryPluginRemove(name), {
-        method: "DELETE",
-        signal: signal ?? null,
-      }),
+    ...(restrictedPluginBuild
+      ? {}
+      : {
+          libraryPluginChange: (change, signal) =>
+            json(PluginImpact, Routes.libraryPluginChange, {
+              method: "POST",
+              body: JSON.stringify(change),
+              headers: LONG_OP_HEADERS,
+              signal: signal ?? null,
+              timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+            }),
+          libraryPluginsMarket: (signal) =>
+            json(z.array(MarketPluginItem), Routes.libraryPluginsMarket, { signal: signal ?? null }),
+          libraryPluginsProbe: (source, options) => {
+            const isSignal = options instanceof AbortSignal;
+            const signal = isSignal ? options : (options?.signal ?? null);
+            const operationId = !isSignal ? options?.operationId : undefined;
+            return json(LibraryPluginProbeResult, Routes.libraryPluginsProbe, {
+              method: "POST",
+              headers: LONG_OP_HEADERS,
+              body: JSON.stringify({ source, ...(operationId ? { operationId } : {}) }),
+              signal,
+              timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+            });
+          },
+          libraryPluginsInstall: (input, signal) =>
+            json(
+              z.object({ installed: z.array(LibraryPluginEntry), skipped: z.array(z.string()) }),
+              Routes.libraryPluginsInstall,
+              {
+                method: "POST",
+                headers: LONG_OP_HEADERS,
+                body: JSON.stringify(input),
+                signal: signal ?? null,
+                timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+              },
+            ),
+          libraryPluginUpdate: (name, options) => {
+            const isSignal = options instanceof AbortSignal;
+            const signal = isSignal ? options : (options?.signal ?? null);
+            const operationId = !isSignal ? options?.operationId : undefined;
+            return json(LibraryPluginEntry, Routes.libraryPluginUpdate(name), {
+              method: "POST",
+              headers: LONG_OP_HEADERS,
+              body: JSON.stringify(operationId ? { operationId } : {}),
+              signal,
+              timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+            });
+          },
+          libraryPluginToggle: (name, disabled, signal) =>
+            json(LibraryPluginEntry, Routes.libraryPluginToggle(name), {
+              method: "POST",
+              body: JSON.stringify({ disabled }),
+              signal: signal ?? null,
+            }),
+          libraryPluginRemove: (name, signal) =>
+            json(z.object({ removedEntries: z.number() }), Routes.libraryPluginRemove(name), {
+              method: "DELETE",
+              signal: signal ?? null,
+            }),
+        }),
     libraryPackageExport: (entryId, outDir, options) => {
       const isSignal = options instanceof AbortSignal;
       const signal = isSignal ? options : (options?.signal ?? null);
@@ -4321,6 +5616,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
       return res.servers;
     },
     agentContext: (id, signal) => json(AgentContextView, Routes.agentContext(id), { signal: signal ?? null }),
+    agentSkill: (id, name, signal) =>
+      json(z.object({ text: z.string() }), Routes.agentSkill(id, name), { signal: signal ?? null, cache: "no-store" }),
     agentContextDetail: (id, signal) =>
       json(AgentContextDetail, Routes.agentContextDetail(id), { signal: signal ?? null }),
     warmAgent: async (id, signal) => {
@@ -4405,10 +5702,44 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify(input),
         signal: signal ?? null,
       }),
+    async recoverSubmission(command, signal, original) {
+      const { commandId } = command;
+      // The transport learns identities from all responses, including stale reads.
+      // Never adopt a replacement Host or epoch as the owner on a later retry.
+      const device = options.device;
+      const scope =
+        original ??
+        (device && { hostId: device.hostId, dataEpoch: device.dataEpoch, grantId: device.grant?.id ?? null });
+      if (
+        !scope?.hostId ||
+        !scope.dataEpoch ||
+        (scope.grantId ?? null) !== (device?.grant?.id ?? null) ||
+        (device && (scope.hostId !== device.hostId || scope.dataEpoch !== device.dataEpoch)) ||
+        (observedHostId && scope.hostId !== observedHostId) ||
+        (observedDataEpoch && scope.dataEpoch !== observedDataEpoch)
+      )
+        throw new CommandOutcomeUnknownError(commandId, null);
+      const expected = { hostId: scope.hostId, dataEpoch: scope.dataEpoch };
+      try {
+        const parsed = Command.safeParse(command);
+        if (!parsed.success || (parsed.data.type !== "agent.create" && parsed.data.type !== "agent.send"))
+          throw new CommandOutcomeUnknownError(commandId, null);
+        const digest = await deviceFileDigest(new Blob([commandReceiptPayload(parsed.data)]));
+        return await matchedReceipt(commandId, digest, expected, { signal: signal ?? null });
+      } catch (error) {
+        if (error instanceof HostRequestError) {
+          // A 404 can hide another authority's receipt. It cannot prove non-delivery.
+          if (error.code !== "command_conflict" && error.code !== "receipt_not_found") throw error;
+        }
+        if (signal?.aborted || error instanceof CommandOutcomeUnknownError) throw error;
+        throw new CommandOutcomeUnknownError(commandId, error);
+      }
+    },
     async getReceipt(id, signal) {
       try {
         const receipt = await json(Receipt, HostAccessRoutes.receipt(id), { signal: signal ?? null });
         if (receipt.commandId !== id) throw new Error("Host receipt commandId does not match");
+        await recoverAssetCreation(client, receipt);
         return receipt;
       } catch (error) {
         if (error instanceof HostRequestError && error.status === 404 && error.code === "receipt_not_found")
@@ -4421,7 +5752,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const isSignal = opts !== undefined && "aborted" in opts;
       const signal = isSignal ? opts : opts?.signal;
       const fresh = !isSignal && Boolean(opts?.fresh);
-      const url = fresh ? `${SystemDoctorRoutes.doctor}?fresh=1` : SystemDoctorRoutes.doctor;
+      const url = `${SystemDoctorRoutes.doctor}?catalog=2${fresh ? "&fresh=1" : ""}`;
       return json(SystemDoctorReport, url, operator(signal));
     },
     installManagedRuntime: (input, signal) =>
@@ -4429,6 +5760,117 @@ export function createHostClient(options: HostClientOptions): HostClient {
         ...operator(signal, "POST", input),
         timeoutMs: 300_000,
       }),
+    getNativeCliTools: (signal) => json(NativeCliReport, `${SystemDoctorRoutes.nativeCli}?catalog=2`, operator(signal)),
+    nativeDevices: {
+      list: (signal) => json(NativeInventory, `${NativeRoutes.inventory}?apple=1`, operator(signal)),
+      async *video(id, avd, signal) {
+        if (conserveDeviceBandwidth()) return;
+        const frames = deviceVideo(
+          (readSignal) =>
+            request(NativeRoutes.read, {
+              ...operator(readSignal, "POST", { id, avd, kind: "video" }),
+              headers: { accept: NATIVE_VIDEO_TYPE },
+              retry: false,
+            }),
+          signal,
+        );
+        for await (const frame of frames) {
+          if (conserveDeviceBandwidth()) return;
+          yield frame;
+        }
+      },
+      async *preview(id, signal) {
+        if (conserveDeviceBandwidth()) return;
+        const frames = devicePreview(
+          (readSignal) =>
+            request(NativeRoutes.read, {
+              ...operator(readSignal, "POST", { id, kind: "preview" }),
+              headers: { accept: NATIVE_PREVIEW_TYPE },
+              retry: false,
+            }),
+          signal,
+        );
+        for await (const frame of frames) {
+          if (conserveDeviceBandwidth()) return;
+          yield frame;
+        }
+      },
+      screen: async (id, signal, previous) => {
+        const known = previous && frameDigests.get(previous);
+        const match = known?.id === id ? known.digest : undefined;
+        const response = await request(NativeRoutes.read, {
+          ...operator(signal, "POST", { id, kind: "screen", previous: match }),
+          retry: false,
+        });
+        if (response.status === 204 && match && previous) return previous;
+        if (!/^image\/(png|jpeg)\b/.test(response.headers.get("content-type") ?? ""))
+          throw new HostRequestError(502, "invalid_frame", "Invalid device frame");
+        const frame = await measureBody(response, response.blob());
+        const digest = response.headers.get("etag")?.match(/^"([0-9a-f]{64})"$/)?.[1];
+        if (digest) frameDigests.set(frame, { id, digest });
+        return frame;
+      },
+      logs: (id, signal) => json(NativeLogs, NativeRoutes.read, operator(signal, "POST", { id, kind: "logs" })),
+      snapshots: (id, avd, signal) =>
+        json(NativeSnapshots, NativeRoutes.read, operator(signal, "POST", { id, avd, kind: "snapshots" })),
+      async artwork(input, signal) {
+        const response = await request(NativeRoutes.read, { ...operator(signal, "POST", input), retry: false });
+        if (response.status === 204) return null;
+        if (!/^image\/(png|webp|jpeg)\b/.test(response.headers.get("content-type") ?? ""))
+          throw new HostRequestError(502, "invalid_frame", "Invalid device artwork");
+        return measureBody(response, response.blob());
+      },
+      apps: (id, signal) => json(NativeApps, NativeRoutes.read, operator(signal, "POST", { id, kind: "apps" })),
+      files: (id, avd, signal) =>
+        json(NativeFiles, NativeRoutes.read, operator(signal, "POST", { id, avd, kind: "files" })),
+      async download(id, avd, name, signal) {
+        const response = await request(NativeRoutes.read, {
+          ...operator(signal, "POST", { kind: "download", id, avd, name }),
+          retry: false,
+          timeoutMs: 90000,
+        });
+        const blob = await measureBody(response, response.blob());
+        if (
+          blob.type !== "application/octet-stream" ||
+          blob.size > NATIVE_FILE_MAX_BYTES ||
+          response.headers.get("etag") !== `"${await deviceFileDigest(blob)}"`
+        )
+          throw new HostRequestError(502, "invalid_file", "Invalid device file");
+        return blob;
+      },
+      async upload(input, file, signal) {
+        if (file.size > NATIVE_FILE_MAX_BYTES) throw new RangeError("Invalid file size");
+        const digest = await deviceFileDigest(file);
+        signal.throwIfAborted();
+        const body = new FormData();
+        body.set("request", JSON.stringify({ ...input, digest }));
+        body.set("file", file, "upload.bin");
+        return json(NativeResult, NativeRoutes.upload, {
+          ...operator(signal, "POST"),
+          body,
+          retry: false,
+          timeoutMs: 180000,
+        });
+      },
+      cancelUpload: (key) =>
+        json(NativeResult, NativeRoutes.cancelUpload, { ...operator(undefined, "POST", key), retry: false }),
+      installApk: async (input, file, signal) => {
+        if (!file.size || file.size > NATIVE_APK_MAX_BYTES) throw new RangeError("Invalid APK size");
+        const body = new FormData();
+        body.set("request", JSON.stringify(input));
+        body.set("apk", file, "app.apk");
+        return json(NativeResult, NativeRoutes.apk, {
+          ...operator(signal, "POST"),
+          body,
+          retry: false,
+          timeoutMs: 180_000,
+        });
+      },
+      perform: (input, signal) =>
+        json(NativeResult, NativeRoutes.perform, { ...operator(signal, "POST", input), retry: false }),
+      result: ({ instance, commandId }, signal) =>
+        json(NativeResult, NativeRoutes.result, operator(signal, "POST", { instance, commandId })),
+    },
     getCliInstallStatus: (signal) => json(CliInstallStatus, SystemDoctorRoutes.cliStatus, operator(signal)),
     installCliToPath: (input, signal) =>
       json(CliInstallActionResult, SystemDoctorRoutes.cliInstall, operator(signal, "POST", input ?? {})),
@@ -4440,34 +5882,43 @@ export function createHostClient(options: HostClientOptions): HostClient {
         options?.fresh ? `${ConnectivityRoutes.remoteAccess}?fresh=1` : ConnectivityRoutes.remoteAccess,
         operator(signal),
       ),
+    ...((operatorAvailable || browserStepUpCapable) && {
+      teamSharing: {
+        status: (signal?: AbortSignal) => json(TeamSharingStatus, TEAM_SHARING, operator(signal)),
+        update: (input: TeamSharingInput, signal?: AbortSignal) =>
+          json(TeamSharingStatus, TEAM_SHARING, { ...operator(signal, "PUT", input), retry: false }),
+      },
+    }),
     getCloudAccount: (signal) => json(CloudBindingStatus, CloudAccountRoutes.status, operator(signal)),
     getCloudAccountProviders: (signal) => json(CloudProvidersDiscovery, CloudAccountRoutes.providers, operator(signal)),
-    bindCloudAccount: (input, signal) =>
-      json(CloudBindingStatus, CloudAccountRoutes.bind, operator(signal, "POST", input)),
-    unbindCloudAccount: (input, signal) =>
-      json(CloudBindingStatus, CloudAccountRoutes.unbind, operator(signal, "POST", input ?? {})),
+    bindCloudAccount: async (input, signal) =>
+      json(CloudBindingStatus, CloudAccountRoutes.bind, cloudBindingWrite(signal, input)).finally(plugins.clearAuthor),
+    unbindCloudAccount: async (input, signal) =>
+      json(CloudBindingStatus, CloudAccountRoutes.unbind, cloudBindingWrite(signal, input)).finally(
+        plugins.clearAuthor,
+      ),
     ...(operatorAvailable &&
       !options.device && {
         localCloudAccess: (input: CloudLocalSessionRequest, signal?: AbortSignal) =>
           json(CloudLocalAccess.nullable(), CloudAccountRoutes.localAccess, operator(signal, "POST", input)),
       }),
     refreshCloudAccount: (signal) => json(CloudBindingStatus, CloudAccountRoutes.refresh, operator(signal, "POST", {})),
-    listCloudAccountHosts: async (signal) => {
+    listCloudAccountHosts: async (signal, expected) => {
       const payload = await json(
         z.object({ hosts: z.array(CloudHostDirectoryEntry) }),
         CloudAccountRoutes.hosts,
-        operator(signal),
+        expected ? operator(signal, "POST", expected) : operator(signal),
       );
       return payload.hosts;
     },
-    setCloudMeshOptIn: (meshOptIn, signal) =>
+    setCloudMeshOptIn: async (meshOptIn, signal, expectedBinding) =>
       json(
         z.object({ ok: z.boolean(), hostId: z.string(), meshOptIn: z.boolean() }),
         CloudAccountRoutes.mesh,
-        operator(signal, "POST", { meshOptIn }),
+        cloudBindingWrite(signal, { meshOptIn, expectedBinding }),
       ),
-    syncCloudMeshPeers: (signal) =>
-      json(CloudMeshSyncResult, CloudAccountRoutes.meshSync, operator(signal, "POST", {})),
+    syncCloudMeshPeers: async (signal, expectedBinding) =>
+      json(CloudMeshSyncResult, CloudAccountRoutes.meshSync, cloudBindingWrite(signal, { expectedBinding })),
     startCloudDeviceAuth: (signal) =>
       json(CloudDeviceFlowStart, CloudAccountRoutes.deviceStart, operator(signal, "POST", {})),
     pollCloudDeviceAuth: (deviceCode, signal) =>
@@ -4475,7 +5926,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
         z.object({ poll: CloudDeviceFlowPollResult, status: CloudBindingStatus }),
         CloudAccountRoutes.devicePoll,
         operator(signal, "POST", { deviceCode }),
-      ),
+      ).then((result) => {
+        if (result.poll.status === "approved") plugins.clearAuthor();
+        return result;
+      }),
     updateRemoteAccess: (patch, signal) =>
       json(RemoteAccessStatus, ConnectivityRoutes.remoteAccess, operator(signal, "PUT", patch)),
     provisionRelay: (input, signal) =>
@@ -4608,7 +6062,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify(input ?? {}),
         signal: signal ?? null,
       }),
-    getVoiceStatus: (signal) => json(LocalVoiceStatus, VoiceRoutes.status, voiceOperator(signal)),
+    getVoiceStatus,
     previewVoiceDictation: async (input, signal) =>
       (
         await json(z.object({ text: z.string() }), VoiceRoutes.preview, {
@@ -4617,10 +6071,34 @@ export function createHostClient(options: HostClientOptions): HostClient {
           timeoutMs: 30_000,
         })
       ).text,
+    discardVoicePreview: (session, signal) =>
+      json(OkResponse, VoiceRoutes.discardPreview, {
+        ...voiceOperator(signal, "POST", { session }),
+        retry: false,
+        timeoutMs: 10_000,
+      }),
     prepareVoiceDictation: async (signal) =>
       (await json(OkResponse, VoiceRoutes.prepare, operator(signal, "POST", {}))).ok,
-    updateVoiceConfig: (patch, signal) =>
-      json(VoiceConfigResponse, VoiceRoutes.config, voiceOperator(signal, "PUT", patch)),
+    updateVoiceConfig: async (patch, signal) => {
+      // Old Hosts strip unknown alias fields. Check support before writing, including
+      // for SDK callers that have not loaded the settings page.
+      if (patch.terms && requiresExtendedVocabulary(patch.terms) && !extendedVocabulary) {
+        if (!(await getVoiceStatus(signal)).extendedVocabulary) {
+          throw new HostRequestError(
+            409,
+            "voice_vocabulary_upgrade_required",
+            "Update the Host to use this vocabulary",
+          );
+        }
+      }
+      return json(VoiceConfigResponse, VoiceRoutes.config, voiceOperator(signal, "PUT", patch));
+    },
+    testCloudStt: (input, signal) =>
+      json(CloudSttTestResult, VoiceRoutes.testCloudStt, {
+        ...voiceOperator(signal, "POST", input ?? {}),
+        retry: false,
+        timeoutMs: 30_000,
+      }),
     installVoiceRuntime: (mirror, signal, opts) =>
       json(SherpaRuntimeStatus, VoiceRoutes.installRuntime, {
         ...operator(signal, "POST", {
@@ -4735,6 +6213,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const qs = new URLSearchParams();
         if (query.range) qs.set("range", query.range);
         if (query.source) qs.set("source", query.source);
+        if (query.includeQuotas === false) qs.set("includeQuotas", "0");
         if (typeof query.tzOffsetMinutes === "number" && Number.isFinite(query.tzOffsetMinutes)) {
           qs.set("tzOffset", String(Math.trunc(query.tzOffsetMinutes)));
         }
@@ -4742,11 +6221,37 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const encoded = qs.toString();
         if (encoded) url = `${UsageRoutes.summary}?${encoded}`;
       }
-      return json(UsageSummaryReport, url, operator(signal));
+      if (typeof query === "object" && query?.refresh) {
+        detachUsageReads();
+        return readUsage(UsageSummaryReport, url, signal);
+      }
+      const reads = typeof query === "object" && query?.includeQuotas === false ? totalsReads : summaryReads;
+      return reads.get(url, usageAuthority(), signal, (shared) => readUsage(UsageSummaryReport, url, shared));
     },
-    getUsageQuotas: (signal) => json(z.array(UsageExecutorQuota), UsageRoutes.quotas, operator(signal)),
+    getUsageQuotas: readQuotas,
+    recheckUsageQuota: async (request, signal) =>
+      json(UsageQuotaRecheckResult, UsageRoutes.recheckQuota, {
+        ...operator(signal, "POST", UsageQuotaRecheckRequest.parse(request)),
+        retry: false,
+        timeoutMs: 50_000,
+      }),
     updateUsageBudget: (config, signal) =>
       json(UsageBudgetResponse, UsageRoutes.budget, operator(signal, "PUT", config)),
+    previewChats: (input, signal) =>
+      json(ChatImportReview, DataPortabilityRoutes.previewChats, {
+        ...operator(signal, "POST", input),
+        timeoutMs: 120000,
+      }),
+    previewBackup: (input, signal) =>
+      json(BackupReview, DataPortabilityRoutes.previewBackup, {
+        ...operator(signal, "POST", input),
+        timeoutMs: 120000,
+      }),
+    restoreReviewed: (input, version, signal) =>
+      json(BackupRestoreResult, DataPortabilityRoutes.restoreReviewed, {
+        ...operator(signal, "POST", { ...input, version }),
+        timeoutMs: 120000,
+      }),
     importChats: (input, signal) =>
       json(ChatImportResult, DataPortabilityRoutes.importChats, {
         ...operator(signal, "POST", input),
@@ -4778,6 +6283,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       ...(options.getRouteKind ? { getRouteKind: options.getRouteKind } : {}),
       ...(options.onRouteChange ? { onRouteChange: options.onRouteChange } : {}),
       ...(options.getDirectBaseUrl ? { getDirectBaseUrl: options.getDirectBaseUrl } : {}),
+      ...(options.getLanSocketOrigin ? { getLanSocketOrigin: options.getLanSocketOrigin } : {}),
     }),
     browser: createBrowserClient({
       baseUrl: base,
@@ -4787,8 +6293,37 @@ export function createHostClient(options: HostClientOptions): HostClient {
       ...(options.isRelayMetered ? { isRelayMetered: options.isRelayMetered } : {}),
       ...(options.onRouteChange ? { onRouteChange: options.onRouteChange } : {}),
       ...(options.getDirectBaseUrl ? { getDirectBaseUrl: options.getDirectBaseUrl } : {}),
+      ...(options.getLanSocketOrigin ? { getLanSocketOrigin: options.getLanSocketOrigin } : {}),
     }),
     ...(adminAvailable && {
+      magpie: {
+        models: (input, signal) =>
+          json(MagpieCatalog, MagpieRoutes.models, {
+            ...operator(signal, "POST", MagpieCatalogRequest.parse(input)),
+            retry: false,
+            timeoutMs: 8_000,
+          }),
+        web: (signal) =>
+          json(MagpieWebSession, MagpieRoutes.web, {
+            ...operator(signal, "POST", {}),
+            retry: false,
+            timeoutMs: 45_000,
+          }),
+        request: (input, signal) =>
+          json(MagpieWebResponse, MagpieRoutes.request, {
+            ...operator(signal, "POST", MagpieWebRequest.parse(input)),
+            retry: false,
+            timeoutMs: 120_000,
+          }),
+        status: (signal) => json(MagpieObservation, MagpieRoutes.status, operator(signal)),
+        ...(!options.device && {
+          handoff: (surface, signal) =>
+            json(MagpieHandoffResult, MagpieRoutes.handoff, {
+              ...operator(signal, "POST", MagpieHandoffRequest.parse({ surface })),
+              retry: false,
+            }),
+        }),
+      },
       agentSoftware: {
         list: (signal) => json(z.array(AgentSoftwareStatus), AgentSoftwareRoutes.list, operator(signal)),
         checkAll: (signal) =>
@@ -4854,7 +6389,29 @@ export function createHostClient(options: HostClientOptions): HostClient {
           ),
       },
       agentAuth: {
-        start: (input, signal) => json(AuthSessionView, AuthSessionRoutes.create, operator(signal, "POST", input)),
+        pending: (executor, profile, signal) =>
+          json(
+            z.object({ pending: PendingSignIn.nullable() }),
+            `${AuthSessionRoutes.pending}?${new URLSearchParams({ executor, ...(profile ? { profile } : {}) })}`,
+            operator(signal),
+          ),
+        start: async (input, signal) => {
+          const snapshot = await requireTargetedLogin(input.executor, signal);
+          const binding = snapshot.executorBindings?.find(
+            (item) => item.executor === input.executor && item.scope.kind === "executor_default",
+          );
+          const profile = snapshot.agentProfiles?.find(
+            (item) => item.executor === input.executor && item.id === input.profileId,
+          );
+          const expectedLogin = input.expectedLogin ?? {
+            bindingRevision: binding?.updatedAt ?? null,
+            profileRevision: profile?.configRevision ?? null,
+          };
+          return json(AuthSessionView, AuthSessionRoutes.create, {
+            ...operator(signal, "POST", { ...input, expectedLogin }),
+            retry: false,
+          });
+        },
         get: (id, signal) => json(AuthSessionView, AuthSessionRoutes.get(id), operator(signal)),
         async *events(id, signal) {
           const stream = await openStream(AuthSessionRoutes.events(id), signal, operator(signal));
@@ -4881,47 +6438,31 @@ export function createHostClient(options: HostClientOptions): HostClient {
             operator(undefined, "POST", { callbackUrl }),
           ),
         cancel: (id) => json(AuthSessionView, AuthSessionRoutes.cancel(id), operator(undefined, "POST", {})),
-        switchAccount: async (executor, input) => {
-          const payload: {
-            accountId: string;
-            provider?: string | null;
-            workspaceAccountId?: string | null;
-            profileId?: string | null;
-          } = { accountId: input.accountId };
-          if (input.provider !== undefined) payload.provider = input.provider;
-          if (input.workspaceAccountId !== undefined) payload.workspaceAccountId = input.workspaceAccountId;
-          if (input.profileId !== undefined) payload.profileId = input.profileId;
-          const res = await json(
-            AccountActionResponse,
-            AccountVaultRoutes.executorAccountSwitch(executor),
-            operator(undefined, "POST", payload),
-          );
-          return res.executor ? { ok: res.ok, executor: res.executor } : { ok: res.ok };
-        },
-        logout: async (executor, provider, accountId, profileId) => {
-          const payload: { provider?: string; accountId?: string; profileId?: string } = {};
-          if (provider) payload.provider = provider;
-          if (accountId) payload.accountId = accountId;
-          if (profileId) payload.profileId = profileId;
-          const res = await json(
-            AccountActionResponse,
+        confirmLogin,
+        switchAccount: (executor, input, options) =>
+          writeLogin(executor, AccountVaultRoutes.executorAccountSwitch(executor), input, options),
+        logout: (executor, provider, accountId, profileId, review, options) =>
+          writeLogin(
+            executor,
             AccountVaultRoutes.executorAccountLogout(executor),
-            operator(undefined, "POST", payload),
-          );
-          return res.executor ? { ok: res.ok, executor: res.executor } : { ok: res.ok };
-        },
+            { provider, accountId, profileId, review },
+            options,
+          ),
       },
       vault: {
         status: (signal) => json(VaultStatus, AccountVaultRoutes.vaultStatus, operator(signal)),
+        recover: (action) =>
+          json(VaultStatus, AccountVaultRoutes.vaultRecovery, operator(undefined, "POST", { action })),
         list: (signal) => json(z.array(HostCredential), AccountVaultRoutes.vaultCredentials, operator(signal)),
         create: (input) =>
           json(HostCredential, AccountVaultRoutes.vaultCredentials, operator(undefined, "POST", input)),
         update: (id, input) =>
           json(HostCredential, AccountVaultRoutes.vaultCredential(id), operator(undefined, "PUT", input)),
         async remove(id, options) {
-          const path = options?.force
-            ? `${AccountVaultRoutes.vaultCredential(id)}?force=true`
-            : AccountVaultRoutes.vaultCredential(id);
+          const params = new URLSearchParams();
+          if (options?.force) params.set("force", "true");
+          if (options?.referenceVersion) params.set("referenceVersion", options.referenceVersion);
+          const path = AccountVaultRoutes.vaultCredential(id) + (params.size ? `?${params}` : "");
           await request(path, operator(undefined, "DELETE"));
         },
         verify: (id, signal) =>
@@ -4936,6 +6477,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
               : AccountVaultRoutes.profiles,
             operator(signal),
           ),
+        references: (id, signal) =>
+          json(AgentProfileReferences, AccountVaultRoutes.profileReferences(id), operator(signal)),
         create: (input) => json(AgentProfile, AccountVaultRoutes.profiles, operator(undefined, "POST", input)),
         update: (id, input) => json(AgentProfile, AccountVaultRoutes.profile(id), operator(undefined, "PUT", input)),
         async remove(id) {
@@ -4944,13 +6487,47 @@ export function createHostClient(options: HostClientOptions): HostClient {
         probe: (id, signal) =>
           json(ProfileProbeResult, AccountVaultRoutes.profileProbe(id), operator(signal, "POST", {})),
         discover: (signal) =>
-          json(ProfileDiscoverResponse, AccountVaultRoutes.profileDiscover, operator(signal, "POST", {})),
-        previewImport: (input, signal) =>
-          json(ProfileImportPreviewResponse, AccountVaultRoutes.profileImportPreview, operator(signal, "POST", input)),
-        import: (input, signal) =>
-          json(ProfileImportResult, AccountVaultRoutes.profileImport, operator(signal, "POST", input)),
+          json(ProfileDiscoverResponse, AccountVaultRoutes.profileDiscover, accountQuery(signal, {})),
+        previewImport: async (input, signal) => {
+          if (input.targetProfileId)
+            await requireTargetedLogin(
+              input.kind === "payload" ? input.executor : undefined,
+              signal,
+              input.targetProfileId,
+            );
+          return json(
+            ProfileImportPreviewResponse,
+            AccountVaultRoutes.profileImportPreview,
+            accountQuery(signal, input),
+          );
+        },
+        import: async (input, signal) => {
+          if (input.targetProfileId) {
+            if (!input.overwriteVersion?.trim())
+              throw new HostRequestError(
+                409,
+                "profile_changed",
+                "Preview this overwrite and supply its reviewed version",
+              );
+            await requireTargetedLogin(
+              input.kind === "payload" ? input.executor : undefined,
+              signal,
+              input.targetProfileId,
+            );
+          } else if (input.overwriteVersion !== undefined || input.forceOverwrite) {
+            throw new HostRequestError(400, "bad_request", "Choose the profile to overwrite");
+          }
+          return json(ProfileImportResult, AccountVaultRoutes.profileImport, {
+            ...operator(signal, "POST", input),
+            retry: false,
+          });
+        },
       },
       bindings: {
+        review: reviewBinding,
+        confirmReview,
+        recoverReview: (commandId, input, signal) =>
+          readReviewReceipt(commandId, JSON.stringify({ ...input, reviewProtocol: 1 }), signal),
         list: (executor, signal) =>
           json(
             z.array(ExecutorBinding),
@@ -4959,9 +6536,16 @@ export function createHostClient(options: HostClientOptions): HostClient {
               : AccountVaultRoutes.bindings,
             operator(signal),
           ),
-        upsert: (input) => json(ExecutorBinding, AccountVaultRoutes.bindings, operator(undefined, "POST", input)),
-        async remove(id) {
-          await request(AccountVaultRoutes.binding(id), operator(undefined, "DELETE"));
+        upsert: (input) =>
+          accountWrite(ExecutorBinding, AccountVaultRoutes.bindings, operator(undefined, "POST", input)),
+        updateLaunch: (input) =>
+          accountWrite(ExecutorBinding, AccountVaultRoutes.bindingLaunch, operator(undefined, "POST", input)),
+        async remove(id, expectedRevision) {
+          const change = { action: "unbind" as const, id, expectedRevision };
+          const preview = await reviewBinding(change);
+          if (!preview.reviewProtocol || !preview.version)
+            throw new HostRequestError(409, "account_review_unsupported", "Upgrade the Host to restore inheritance");
+          if (preview.status !== "unchanged") await reviewBinding({ ...change, version: preview.version });
         },
       },
       pools: {
@@ -4973,16 +6557,26 @@ export function createHostClient(options: HostClientOptions): HostClient {
               : AccountVaultRoutes.pools,
             operator(signal),
           ),
-        create: (input) => json(AccountPool, AccountVaultRoutes.pools, operator(undefined, "POST", input)),
-        update: (id, input) => json(AccountPool, AccountVaultRoutes.pool(id), operator(undefined, "PUT", input)),
+        create: createPool,
+        confirmCreate,
+        update: (id, input) =>
+          accountWrite(AccountPool, AccountVaultRoutes.pool(id), operator(undefined, "PUT", input)),
         async remove(id) {
-          await request(AccountVaultRoutes.pool(id), operator(undefined, "DELETE"));
+          await accountWrite(OkResponse, AccountVaultRoutes.pool(id), operator(undefined, "DELETE"));
         },
         probe: (id, options, signal) =>
           json(
             AccountPool,
-            options?.force ? `${AccountVaultRoutes.poolProbe(id)}?force=true` : AccountVaultRoutes.poolProbe(id),
-            operator(signal, "POST", {}),
+            options?.memberId !== undefined
+              ? AccountVaultRoutes.poolMemberProbe(id, options.memberId)
+              : options?.force
+                ? `${AccountVaultRoutes.poolProbe(id)}?force=true`
+                : AccountVaultRoutes.poolProbe(id),
+            operator(
+              signal,
+              "POST",
+              options?.memberId !== undefined ? { expectedRevision: options.expectedRevision } : {},
+            ),
           ),
         clearCooldown: (id, memberId) =>
           json(AccountPool, AccountVaultRoutes.poolClearCooldown(id, memberId), operator(undefined, "POST", {})),
@@ -4993,6 +6587,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (opts?.reports === "all") params.set("reports", "all");
       if (opts?.compact) params.set("compact", "1");
       if (opts?.deferHeavy) params.set("deferHeavy", "1");
+      if (opts?.deferSetup) params.set("deferSetup", "1");
       if (opts?.archivedLimit !== undefined) params.set("archivedLimit", String(opts.archivedLimit));
       const qs = params.toString();
       const path = qs ? `${Routes.snapshot}?${qs}` : Routes.snapshot;
@@ -5042,7 +6637,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       // local read a longer bounded window before paying for a second round trip.
       let seed = opts?.initialEtag && opts.initialValue ? { etag: opts.initialEtag, value: opts.initialValue } : null;
       if (!seed && opts?.readInitialSnapshot && earlyResponse?.status !== 200 && generation === conditionalGeneration) {
-        seed = await opts.readInitialSnapshot(earlyResponse?.status === 304 ? 120 : 60);
+        seed = await opts.readInitialSnapshot(earlyResponse?.status === 304 ? 120 : SNAPSHOT_CACHE_WAIT_MS);
       }
       signal?.throwIfAborted();
       const bypassCache = generation !== conditionalGeneration || opts?.isCurrentCacheScope?.() === false;
@@ -5101,12 +6696,33 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     snapshotDeferred: (signal, opts) => {
       const path = opts?.reports === "all" ? `${Routes.snapshotDeferred}?reports=all` : Routes.snapshotDeferred;
-      return jsonConditional(SnapshotDeferredSlices, path, {
-        signal: signal ?? null,
-        ...(opts?.onSeq ? { onSeq: opts.onSeq } : {}),
-        ...(opts?.expectedHost ? { expectedHost: opts.expectedHost } : {}),
-      });
+      return jsonConditional(
+        SnapshotDeferredSlices,
+        path,
+        {
+          signal: signal ?? null,
+          ...(opts?.onSeq ? { onSeq: opts.onSeq } : {}),
+          ...(opts?.expectedHost ? { expectedHost: opts.expectedHost } : {}),
+        },
+        opts,
+      );
     },
+    snapshotSections: (groups, signal, opts) =>
+      jsonConditional(
+        SnapshotDeferredPart.refine((part) => groups.every((group) => hasSnapshotGroup(part, group))),
+        `${Routes.snapshotDeferred}?groups=${groups.join(",")}`,
+        {
+          signal: signal ?? null,
+          ...(opts?.onSeq ? { onSeq: opts.onSeq } : {}),
+          ...(opts?.expectedHost ? { expectedHost: opts.expectedHost } : {}),
+        },
+        opts,
+      ),
+    executorSetup: (signal, expectedHost) =>
+      jsonConditional(ExecutorSetup.array(), `${Routes.snapshotDeferred}?groups=setup`, {
+        signal: signal ?? null,
+        ...(expectedHost ? { expectedHost } : {}),
+      }),
     executorModels: (executor, signal) => {
       const path =
         executor === undefined
@@ -5115,7 +6731,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
       return jsonConditional(ExecutorModelsCatalog, path, { signal: signal ?? null });
     },
     async command(type, input, commandId = newCommandId()) {
+      const asset = captureAssetCreation(client, type, undefined, input, commandId);
       const body = JSON.stringify({ ...input, type, commandId });
+      storeViews?.checkCommand(type, commandId, body);
       // Older Hosts strip unknown command fields. Require a route that knows
       // both the fetch requirement and the optional reviewed sparse commit.
       const refresh = type === "worktree.create" && "refreshBase" in input && input.refreshBase === true;
@@ -5136,14 +6754,30 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error("Host command timed out")), timeoutMs);
       try {
-        const receipt = await json(Receipt, path, {
+        const submission = type === "agent.send" || type === "agent.create";
+        const originalHost = options.device?.hostId ?? observedHostId;
+        const originalEpoch = options.device?.dataEpoch ?? observedDataEpoch;
+        const response = await request(path, {
           method: "POST",
           ...(longOp ? { headers: LONG_OP_HEADERS } : {}),
+          ...(settingsWindowKey && (type === "agent.create" || type === "agent.send")
+            ? { headers: { ...(longOp ? LONG_OP_HEADERS : {}), "x-ramulus-window": settingsWindowKey } }
+            : {}),
           body,
           signal: controller.signal,
           timeoutMs: 0,
         });
+        const receipt = parseResponseSchema(Receipt, path, await measureBody(response, response.json()));
         if (receipt.commandId !== commandId) throw new Error("Host receipt commandId does not match");
+        if (
+          submission &&
+          ((originalHost &&
+            (originalHost !== observedHostId || originalHost !== response.headers.get("x-ramulus-host-id"))) ||
+            (originalEpoch &&
+              (originalEpoch !== observedDataEpoch || originalEpoch !== response.headers.get("x-ramulus-data-epoch"))))
+        )
+          throw new CommandOutcomeUnknownError(commandId, null);
+        if (asset) await asset(receipt);
         return receipt;
       } catch (err) {
         if (err instanceof HostRequestError && err.status === 404 && guardedExpansion) {
@@ -5171,6 +6805,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         if (err instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(err.status)) {
           throw err;
         }
+        if (err instanceof CommandOutcomeUnknownError) throw err;
         throw new CommandOutcomeUnknownError(commandId, err);
       } finally {
         clearTimeout(timer);
@@ -5322,7 +6957,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         cache: "no-store",
         timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
       });
-      return measureBody(res, options.readBinaryBlob?.(res) ?? res.blob());
+      return readCompleteBlob(res);
     },
     async probeAttachment(attachmentId, signal) {
       try {
@@ -5436,7 +7071,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         cache: "no-store",
         timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
       });
-      return measureBody(res, res.blob());
+      return readCompleteBlob(res);
     },
     async openGenuiAssetPlayback(genuiId, assetKey, opts) {
       const params = new URLSearchParams({ playback: "1" });
@@ -5512,13 +7147,97 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     listFiles: (ws, path, signal) => json(z.array(FileEntry), Routes.files(ws) + q(path), { signal: signal ?? null }),
     workspaceTree: (ws, signal) => jsonConditional(WorkspaceTree, Routes.workspaceTree(ws), { signal: signal ?? null }),
-    studio: (ws, input, signal) =>
-      json(StudioResult, studioRoute(ws), {
-        method: "POST",
-        body: JSON.stringify(input),
-        signal: signal ?? null,
-        timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
-      }),
+    async studio(ws, input, signal) {
+      const submit = (payload: StudioRequest) =>
+        json(StudioResult, `${studioRoute(ws)}?cursorEffects=1&fps120=1&timelineV2=1&shortcutHints=1`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+          signal: signal ?? null,
+          timeoutMs:
+            payload.action === "get" && payload.captureOperation
+              ? 5000
+              : "capture" in payload && payload.operationId
+                ? 15000
+                : BINARY_TRANSFER_TIMEOUT_MS,
+        });
+      if (input.action === "get" && input.captureOperation) {
+        const result = await submit(input);
+        if (
+          input.id === studioCaptureLookup(input.captureOperation)?.id &&
+          studioCaptureMatches(result, ws, input.captureOperation)
+        )
+          return result;
+        throw new HostRequestError(409, "studio_version_conflict", "Studio capture did not match");
+      }
+      if ("capture" in input) {
+        const lookup = studioCaptureLookup(input);
+        if (!lookup) return submit(input);
+        try {
+          const result = await submit(input);
+          if (studioCaptureMatches(result, ws, input)) return result;
+        } catch (error) {
+          if (error instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status))
+            throw error;
+          if (signal?.aborted) throw error;
+        }
+        // The capture can already be running. Never send another start or
+        // adopt a similar project from list, even if the first lookup fails.
+        const recovered = await submit(lookup).catch(() => undefined);
+        if (recovered && studioCaptureMatches(recovered, ws, input)) return recovered;
+        throw new HostRequestError(502, "outcome_unknown", "Unable to confirm Studio capture", undefined, {
+          id: lookup.id,
+          operationId: input.operationId,
+        });
+      }
+      const matches = (
+        result: StudioResult,
+        id: string,
+        { action, version, operationId }: NonNullable<Extract<StudioRequest, { action: "get" }>["operation"]>,
+      ) => {
+        const project = result.projects[0];
+        const edit = result.edit;
+        return (
+          result.projects.length === 1 &&
+          project?.id === id &&
+          project.workspaceId === ws &&
+          project.lastOperation?.id === operationId &&
+          (project.version === version + 1 ||
+            (action === "render" &&
+              project.version === version + 2 &&
+              project.outputs?.delivery?.version === project.version)) &&
+          ((!result.capabilities.editOperations && !edit) ||
+            (edit?.id === id &&
+              edit.operationId === operationId &&
+              edit.action === action &&
+              edit.baseVersion === version &&
+              edit.version === version + 1))
+        );
+      };
+      if (input.action === "get" && input.operation) {
+        const result = await submit(input);
+        if (result.capabilities.editOperations && matches(result, input.id, input.operation)) return result;
+        throw new HostRequestError(409, "studio_version_conflict", "Studio operation did not match");
+      }
+      if ((input.action !== "save" && input.action !== "render") || !input.operationId) return submit(input);
+      const { id, action, version, operationId } = input;
+      const operation = { action, version, operationId };
+      const timeline = StudioTimeline.parse(input.timeline);
+      const confirmed = (result: StudioResult) =>
+        matches(result, id, operation) && JSON.stringify(result.projects[0]?.timeline) === JSON.stringify(timeline);
+      try {
+        const result = await submit({ ...input, timeline });
+        if (confirmed(result)) return result;
+      } catch (error) {
+        if (error instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(error.status))
+          throw error;
+        if (signal?.aborted) throw error;
+      }
+      // Studio has its own operation record. A lost acknowledgement permits
+      // one read with the original authority, never a second submission.
+      const recovered = await submit({ action: "get", id, operation }).catch(() => undefined);
+      if (recovered?.capabilities.editOperations && confirmed(recovered)) return recovered;
+      throw new HostRequestError(502, "outcome_unknown", "Unable to confirm Studio edit", undefined, { id, operation });
+    },
     studioAssets: (ws, signal) =>
       json(StudioAssetList, studioAssetsRoute(ws), { signal: signal ?? null }).then((v) => v.assets),
     studioImportAsset: (ws, file, name, signal) => {
@@ -5545,10 +7264,30 @@ export function createHostClient(options: HostClientOptions): HostClient {
         signal: signal ?? null,
         timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
       }),
+    async studioCameraChunks(ws, input, data, signal) {
+      const command = StudioCameraCommand.parse(input);
+      if (command.action === "append" ? command.part.bytes !== data?.size : data !== undefined)
+        throw new HostRequestError(400, "studio_camera_invalid", "Invalid camera payload");
+      const path = `${studioRoute(ws)}/camera/chunks`;
+      const result = await json(StudioCameraConfirmation, path, {
+        method: "POST",
+        ...(data
+          ? {
+              body: data,
+              headers: { "content-type": "application/octet-stream", "x-studio-camera": JSON.stringify(command) },
+            }
+          : { body: JSON.stringify(command) }),
+        signal: signal ?? null,
+        timeoutMs: command.action === "finalize" ? BINARY_TRANSFER_TIMEOUT_MS : LOCAL_BINARY_TRANSFER_TIMEOUT_MS,
+      });
+      if (result.id !== command.id || ("uploadId" in command && result.uploadId !== command.uploadId))
+        throw new HostRequestError(409, "studio_camera_invalid", "Unmatched camera confirmation");
+      return result;
+    },
     studioCamera: (ws, id, takeId, blob, offsetMs, signal) =>
       json(
         StudioResult,
-        `${studioRoute(ws)}/camera?${new URLSearchParams({ id, takeId, offsetMs: String(Math.round(offsetMs)) })}`,
+        `${studioRoute(ws)}/camera?${new URLSearchParams({ id, takeId, cursorEffects: "1", fps120: "1", timelineV2: "1", shortcutHints: "1", offsetMs: String(Math.round(offsetMs)) })}`,
         {
           method: "POST",
           body: blob,
@@ -5557,7 +7296,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
           timeoutMs: BINARY_TRANSFER_TIMEOUT_MS,
         },
       ),
-    readFile: (ws, path, signal) => jsonConditional(FileContent, Routes.file(ws) + q(path), { signal: signal ?? null }),
+    readFile: (ws, path, signal, opts) =>
+      jsonConditional(FileContent, fileUrl(ws, path, opts?.textPreview), {
+        signal: signal ?? null,
+        ...(opts?.textPreview ? { timeoutMs: BINARY_TRANSFER_TIMEOUT_MS } : {}),
+      }),
     async writeFile(ws, path, text, opts) {
       const content = await json(FileContent, Routes.file(ws), {
         method: "PUT",
@@ -5568,7 +7311,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           ...(opts?.expectedVersion !== undefined ? { expectedVersion: opts.expectedVersion } : {}),
         }),
       });
-      dropEtag(etagKey(Routes.file(ws) + q(path)));
+      dropFileEtags(ws, path);
       evictEtagPathPrefix(Routes.changes(ws));
       evictEtagPathPrefix(Routes.diff(ws));
       return content;
@@ -5604,7 +7347,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         method: "DELETE",
         signal: signal ?? null,
       });
-      dropEtag(etagKey(Routes.file(ws) + q(path)));
+      dropFileEtags(ws, path);
       evictEtagPathPrefix(Routes.workspaceTree(ws));
       evictEtagPathPrefix(Routes.changes(ws));
       evictEtagPathPrefix(Routes.diff(ws));
@@ -5621,6 +7364,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         Routes.filePreview(ws) +
         q(path) +
         (opts?.download ? "&download=1" : "") +
+        (opts?.download && opts.expectedVersion ? `&expectedVersion=${encodeURIComponent(opts.expectedVersion)}` : "") +
         (opts?.allowLarge ? "&allowLarge=1" : "");
       const cache = previewEtags;
       const cached = previous && cache.get(previous);
@@ -5632,7 +7376,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
         });
       let res = await read(cached?.url === url ? cached.etag : undefined);
       if (res.status === 304 && previous) {
-        if (cache === previewEtags) return previous;
+        if (cache === previewEtags && (opts?.expectedSize === undefined || previous.size === opts.expectedSize))
+          return previous;
         res = await read();
       }
       const responseCache = previewEtags;
@@ -5646,14 +7391,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
         void res.body?.cancel().catch(() => {});
         throw new HostRequestError(res.status, "invalid_preview", "Host did not return valid preview content");
       }
+      if (opts?.expectedSize !== undefined && Number(length) !== opts.expectedSize) {
+        void res.body?.cancel().catch(() => {});
+        throw new HostRequestError(409, "file_changed", "File changed during preview");
+      }
       if (Number(length) > format.maxBytes) {
         void res.body?.cancel().catch(() => {});
         throw new HostRequestError(413, "file_access", "File exceeds the preview size limit");
       }
-      const blob = await measureBody(res, options.readBinaryBlob?.(res) ?? res.blob());
-      if (blob.size !== Number(length)) {
-        throw new HostRequestError(res.status, "invalid_preview", "Incomplete file preview received");
-      }
+      const blob = await readCompleteBlob(res, Number(length));
       const preview = blob.slice(0, blob.size, format.mime);
       const etag = res.headers.get("etag");
       if (etag) responseCache.set(preview, { url, etag });
@@ -5743,11 +7489,15 @@ export function createHostClient(options: HostClientOptions): HostClient {
     },
     async createFileStreamTicket(ws, path, signalOrOptions) {
       const opts = signalOrOptions instanceof AbortSignal ? { signal: signalOrOptions } : signalOrOptions;
-      return requestMediaTicket(
+      const ticket = await requestMediaTicket(
         Routes.filePreviewTicket(ws),
         opts?.download ? { path, download: true } : { path },
         opts?.signal,
       );
+      if (!ticket || !opts?.studioTrack || opts.download) return ticket;
+      const url = new URL(ticket.url);
+      url.searchParams.set("studioTrack", "1");
+      return { ...ticket, url: url.toString() };
     },
     async readFilePreviewRange(ws, path, range, signal) {
       const format = binaryFilePreview(path);
@@ -5800,15 +7550,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         res = await read();
       }
       const responseCache = previewEtags;
-      const length = res.headers.get("content-length");
-      if (length !== null && !/^\d+$/.test(length)) {
-        void res.body?.cancel().catch(() => {});
-        throw new HostRequestError(res.status, "invalid_preview", "Host did not return valid thumbnail content");
-      }
-      const blob = await measureBody(res, res.blob());
-      if (length !== null && blob.size !== Number(length)) {
-        throw new HostRequestError(res.status, "invalid_preview", "Incomplete thumbnail received");
-      }
+      const blob = await readCompleteBlob(res);
       const headerMime = res.headers.get("x-ramulus-mime")?.split(";", 1)[0]?.trim().toLowerCase();
       const mime = headerMime && /^[a-z0-9.+_-]+\/[a-z0-9.+_-]+$/.test(headerMime) ? headerMime : format.mime;
       const thumb = blob.slice(0, blob.size, mime);
@@ -6012,12 +7754,34 @@ export function createHostClient(options: HostClientOptions): HostClient {
       clearConditionalCaches();
     },
     createPairCode: () => json(PairCode, Routes.pairCodes, { method: "POST", body: "{}" }),
-    createTerminal: (ws, opts, signal) =>
-      json(TerminalInfo, Routes.terminals(ws), {
-        method: "POST",
-        body: JSON.stringify(opts),
-        signal: signal ?? null,
-      }),
+    async createTerminal(ws, opts, signal) {
+      const createRequestId = newCommandId();
+      try {
+        return await json(TerminalInfo, Routes.terminals(ws), {
+          method: "POST",
+          body: JSON.stringify({ ...opts, createRequestId }),
+          signal: signal ?? null,
+          timeoutMs: options.requestTimeoutMs ?? 60_000,
+        });
+      } catch (error) {
+        if (
+          signal?.aborted ||
+          (!(error instanceof Error && error.name === "TimeoutError") && !isTransientGetError(error))
+        ) {
+          throw error;
+        }
+        // A lost response can follow a successful spawn. An old Host ignores
+        // the optional field, so never infer ownership by name or replay POST.
+        const inventory = await json(z.array(TerminalInfo), Routes.terminals(ws), {
+          signal: signal ?? null,
+          timeoutMs: 10_000,
+          retry: false,
+        }).catch(() => []);
+        const found = inventory.filter((item) => item.workspaceId === ws && item.createRequestId === createRequestId);
+        if (!signal?.aborted && found.length === 1 && found[0]) return found[0];
+        throw error;
+      }
+    },
     async closeTerminal(id) {
       const res = await request(Routes.terminal(id), { method: "DELETE" });
       void res.body?.cancel().catch(() => {});
@@ -6208,6 +7972,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         {
           getBaseUrl: () => base,
           ...(options.getDirectBaseUrl ? { getDirectBaseUrl: options.getDirectBaseUrl } : {}),
+          ...(options.getLanSocketOrigin ? { getLanSocketOrigin: options.getLanSocketOrigin } : {}),
           ...(options.getRouteKind ? { getRouteKind: options.getRouteKind } : {}),
           ...(options.onRouteChange ? { onRouteChange: options.onRouteChange } : {}),
           issueTicket,
@@ -6246,6 +8011,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const qs = new URLSearchParams({ since: String(since) });
       if (opts?.streamId) qs.set("streamId", opts.streamId);
       if (opts?.onPathHint) qs.set("pathHints", "1");
+      const authoring =
+        restrictedPluginBuild || options.device || options.agentToken ? undefined : opts?.onPluginActivity;
+      if (authoring) qs.set("pluginHints", "1");
       if (opts?.profile) qs.set("profile", opts.profile);
       if (opts?.focus !== undefined && opts.focus !== null) qs.set("focus", opts.focus.join(","));
       if (opts?.workspaceId) qs.set("workspaceId", opts.workspaceId);
@@ -6279,10 +8047,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
           opts?.readTimeoutMs ??
           (options.getRouteKind?.() === "relay" ? RELAY_SSE_ACTIVITY_TIMEOUT_MS : SSE_ACTIVITY_TIMEOUT_MS),
         ...(opts?.onHeartbeat ? { onHeartbeat: opts.onHeartbeat } : {}),
-        ...(opts?.onPathHint
+        ...(opts?.onPathHint || authoring
           ? {
               onComment: (line: string) => {
-                if (line === RELAY_PATH_HINT) opts.onPathHint?.();
+                if (line === RELAY_PATH_HINT) opts?.onPathHint?.();
+                else if (line === ": plugin-activity 1") authoring?.(true);
+                else if (line === ": plugin-activity 0") authoring?.(false);
               },
             }
           : {}),
@@ -6326,6 +8096,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           if (decoded.issues.length > 0) {
             reportDecodeIssues(decoded.issues, opts?.onDecodeIssues);
           }
+          applyQuotaEvent(client, decoded.event);
           yield decoded.event;
         } else if (m.event === "companion") {
           let data: unknown;
@@ -6434,4 +8205,16 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }
     },
   };
+  registerQuotaScope(client, detachQuotaReads);
+  return client;
+}
+
+async function deviceFileDigest(blob: Blob) {
+  const data = await blob.arrayBuffer();
+  // LAN origins may have random values but no SubtleCrypto. Use the same
+  // SHA-256 over the original bytes in both cases, including receipt recovery.
+  const bytes = globalThis.crypto?.subtle
+    ? new Uint8Array(await crypto.subtle.digest("SHA-256", data))
+    : (await import("@noble/hashes/sha2.js")).sha256(new Uint8Array(data));
+  return Array.from(bytes, (x) => x.toString(16).padStart(2, "0")).join("");
 }

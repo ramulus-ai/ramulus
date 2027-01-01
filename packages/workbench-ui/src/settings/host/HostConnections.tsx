@@ -1,7 +1,8 @@
+import { configuredTailscaleOrigin } from "@ramulus/core";
 import "./host-connections.css";
 import {
   claimHostInvitationByShortCode,
-  createCloudClient,
+  cloudLoginKey,
   encodeHostInvitation,
   encodeHostInvitationDeepLink,
   encodeHostInvitationWebLink,
@@ -22,11 +23,15 @@ import {
   type HostInvitation,
   HostRoute,
   type InvitePreview,
+  isTailscaleIpv4Hostname,
+  type ManagementDomain,
+  mayTrustDevice,
   normalizeShortInviteCode,
   type RemoteAccessStatus,
   type RouteKind,
   type Workspace,
 } from "@ramulus/core";
+import { formatNumber } from "@ramulus/i18n/runtime";
 import {
   type ChangeEvent,
   type ClipboardEvent,
@@ -41,27 +46,34 @@ import {
   useState,
 } from "react";
 import { createPortal } from "react-dom";
+import { AccessButton } from "../../device-management/DevicePanel.tsx";
+import { OwnerReview } from "../../device-management/OwnerReview.tsx";
 import { formatRelayRuntimeError, formatUserError } from "../../errors.ts";
-import { connectionPath, rttQuality } from "../../host/use-connection-state.ts";
+import { DirectStatus } from "../../host/ConnectionHealth.tsx";
+import { hasCloudRoute, pairCloudHostWithReview, recheckCloudHost } from "../../host/cloud-host-setup.ts";
+import { useCloudHostName, useHostLabels } from "../../host/display-names.ts";
+import { connectionPath, directDisplayState, missingLanRoute, rttQuality } from "../../host/use-connection-state.ts";
 import { useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon, type IconName } from "../../icons.tsx";
-import { activeCloudUser, ensureFreshCloudSession, useCloudAccountState } from "../../model/use-cloud-account.ts";
+import { useStoredCloudLogin } from "../../model/cloud-scope.ts";
+import {
+  activeCloudUser,
+  freshDirectorySession,
+  refreshCloudDirectoryAndHeal,
+  useCloudAccountState,
+} from "../../model/use-cloud-account.ts";
 import { useHostResource } from "../../model/use-host-resource.ts";
 import { isRemoteOnlyPlatform, type WorkbenchPlatform } from "../../platform.ts";
 import { canReadClientClipboard, openExternalUrl, readClientText } from "../../platform-io.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
 import { getDefaultDeviceName, triggerHaptic, useDeviceEnvironment } from "../../shell/environment.ts";
+import { useWebAppInstallation } from "../../shell/window-actions.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { QrCode } from "../../ui/QrCode.tsx";
-import {
-  canUseBrowserCameraQrScanner,
-  decodeQrFromFile,
-  decodeQrFromVideoFrame,
-  readQrOrTextFromClipboard,
-} from "../../ui/qr-decode.ts";
+import { canUseBrowserCameraQrScanner, decodeQrFromFile, readQrOrTextFromClipboard } from "../../ui/qr-decode.ts";
 import { usePresence } from "../../ui/use-presence.ts";
 import {
   WizardDone,
@@ -78,11 +90,14 @@ import {
 } from "../../ui/Wizard.tsx";
 import { writeClipboardText } from "../../workbench/actions.tsx";
 import { formatRouteLabel, formatRttMs } from "../../workbench/HostChip.tsx";
+import { mediaPickerError } from "../../workbench/rich/use-media-picker.ts";
 import { Row, SetSection } from "../controls.tsx";
 import { GitHubMark, GoogleMark, openCloudSignInDialog, startCloudOAuthProvider } from "./CloudSignInDialog.tsx";
 import { HostMaintenanceCard } from "./HostMaintenanceCard.tsx";
+import { HostQrCameraViewfinder, useHostQrCamera } from "./HostQrCamera.tsx";
 import {
   buildRelayRoutesJson,
+  canOfferDefaultLan,
   canOfferDefaultRelay,
   generateRelayTokenPair,
   hasRelayRoute,
@@ -92,6 +107,7 @@ import {
   primeRemoteAccessStatus,
   useLocalHostLive,
 } from "./remote-access-resource.ts";
+import { canStartServe, serveNotice } from "./tailscale-status.ts";
 
 type PeerHostsWithInspect = NonNullable<ShellApi["host"]["client"]["peerHosts"]> & {
   inspect?: (invitation: string, signal?: AbortSignal) => Promise<InvitePreview>;
@@ -135,11 +151,6 @@ function formatInvitationRoutes(routes: readonly HostRoute[], t: ReturnType<type
       return host ? `${label} (${host})` : label;
     })
     .join(" · ");
-}
-
-function hostDisplayName(source: HostSourceSummary | undefined): string {
-  if (!source) return "—";
-  return source.alias?.trim() || source.name || source.key || "—";
 }
 
 function formatCountdown(msRemaining: number): string {
@@ -309,13 +320,6 @@ export interface PairHostFlowProps {
   confirmationNotice?: string | undefined;
 }
 
-function isAbortError(err: unknown): boolean {
-  return (
-    (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError") ||
-    (err instanceof Error && err.name === "AbortError")
-  );
-}
-
 const TAILSCALE_DOWNLOAD_URL = "https://tailscale.com/download";
 
 export type HostNetworkGuideTab = "tailscale" | "lan" | "relay";
@@ -468,54 +472,6 @@ export function HostNetworkGuide({
   );
 }
 
-/** Framed inline camera QR scanner with concentric corner reticle and photo-picker fallback. */
-export function HostQrCameraViewfinder({
-  videoRef,
-  onCancel,
-  onPickPhoto,
-}: {
-  videoRef: React.RefObject<HTMLVideoElement | null>;
-  onCancel: () => void;
-  onPickPhoto?: (() => void) | undefined;
-}) {
-  const t = useT();
-  return (
-    <section className="host-cam-box" aria-label={t("host.pair.cameraScanTitle")}>
-      <div className="host-cam-head">
-        <span className="host-cam-title">
-          <Icon name="camera" cls="xs" />
-          <b>{t("host.pair.cameraScanTitle")}</b>
-        </span>
-        <button type="button" className="btn xs ghost" onClick={onCancel}>
-          <Icon name="x" cls="xs" />
-          <span>{t("common.cancel")}</span>
-        </button>
-      </div>
-      <div className="host-cam-stage">
-        <video ref={videoRef} className="host-cam-video" playsInline muted autoPlay />
-        <div className="host-cam-overlay" aria-hidden="true">
-          <div className="host-cam-reticle">
-            <span className="host-cam-corner is-tl" />
-            <span className="host-cam-corner is-tr" />
-            <span className="host-cam-corner is-br" />
-            <span className="host-cam-corner is-bl" />
-            <span className="host-cam-beam" />
-          </div>
-        </div>
-      </div>
-      <div className="host-cam-foot">
-        <span className="help">{t("host.pair.cameraScanHint")}</span>
-        {onPickPhoto ? (
-          <button type="button" className="btn xs" onClick={onPickPhoto}>
-            <Icon name="frame" cls="xs" />
-            <span>{t("host.pair.cameraPickPhoto")}</span>
-          </button>
-        ) : null}
-      </div>
-    </section>
-  );
-}
-
 const QUICK_CLI_CMD = "ramulus host invite --quick";
 const RELAY_CLI_CMD = "ramulus host invite --quick --relay";
 
@@ -532,21 +488,21 @@ export function PairHostFlow({
 }: PairHostFlowProps) {
   const api = useShell();
   const remote = api.platform.remoteHosts;
+  const labels = useHostLabels();
   const hostSources = useHostTree((s) => s.hostSources);
   const env = useDeviceEnvironment();
   const t = useT();
   const locale = useLocale();
   const inputId = useId();
+  const installation = useWebAppInstallation(mode === "dialog" ? onClose : undefined);
   const addressId = useId();
   const shortCodeId = useId();
   const aliasId = useId();
   const formRef = useRef<HTMLFormElement>(null);
+  const errorRef = useRef<HTMLDivElement>(null);
   const shortCodeInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const photoInputRef = useRef<HTMLInputElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const camStreamRef = useRef<MediaStream | null>(null);
-  const camTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const mountedRef = useRef(true);
   const initialHandledRef = useRef<string | null>(null);
 
@@ -557,9 +513,17 @@ export function PairHostFlow({
   const [shortCode, setShortCode] = useState("");
   const [invite, setInvite] = useState(() => initialInvite?.trim() ?? "");
   const [name, setName] = useState(() => getDefaultDeviceName(env.os, env.formFactor));
+  const aliasOwner = cloudLoginKey(useStoredCloudLogin());
   const [alias, setAlias] = useState("");
   const [inspected, setInspected] = useState<InspectedInvitation>();
   const [pairedResult, setPairedResult] = useState<{ key: string; name: string } | null>(null);
+  const lastAliasOwner = useRef(aliasOwner);
+  useLayoutEffect(() => {
+    if (lastAliasOwner.current === aliasOwner) return;
+    lastAliasOwner.current = aliasOwner;
+    setAlias("");
+    setPairedResult(null);
+  }, [aliasOwner]);
   const [operation, setOperation] = useState<"inspect" | "pair" | "decode" | "discard" | null>(null);
   const busy = operation !== null;
   useEffect(() => {
@@ -567,13 +531,10 @@ export function PairHostFlow({
     onPairingChange(true);
     return () => onPairingChange(false);
   }, [operation, onPairingChange]);
-  const [scanning, setScanning] = useState(false);
-  const [cameraOpen, setCameraOpen] = useState(false);
   const [clipboardSuggestion, setClipboardSuggestion] = useState<string | null>(null);
   const [manualOpen, setManualOpen] = useState(() => Boolean(initialInvite?.trim()));
   const [howTab, setHowTab] = useState<"desktop" | "cli">("desktop");
   const [dragging, setDragging] = useState(false);
-  const [cloudHosts, setCloudHosts] = useState<CloudHostDirectoryEntry[]>([]);
   const [cloudConnectingId, setCloudConnectingId] = useState<string | null>(null);
   const [copiedCmd, setCopiedCmd] = useState<string | null>(null);
   const [error, setError] = useState("");
@@ -605,28 +566,26 @@ export function PairHostFlow({
     if (scroller) scroller.scrollTop = 0;
   }, [visualStepKey]);
 
-  const stopCamera = useCallback(() => {
-    if (camTimerRef.current !== null) {
-      clearInterval(camTimerRef.current);
-      camTimerRef.current = null;
-    }
-    if (camStreamRef.current) {
-      for (const track of camStreamRef.current.getTracks()) track.stop();
-      camStreamRef.current = null;
-    }
-    if (videoRef.current) {
-      videoRef.current.srcObject = null;
-    }
-    setCameraOpen(false);
-  }, []);
+  useLayoutEffect(() => {
+    if (!error || env.runtime !== "capacitor-android") return;
+    const notice = errorRef.current;
+    const scroller = notice?.closest<HTMLElement>(".dlg-b, .ob-scroll");
+    if (!notice || !scroller) return;
+    // A sticky footer can hide an alert that is already inside the scrollport.
+    const footer = formRef.current?.querySelector(":scope > .wiz-f");
+    const bounds = scroller.getBoundingClientRect();
+    const bottom = Math.min(bounds.bottom, footer?.getBoundingClientRect().top ?? bounds.bottom);
+    const rect = notice.getBoundingClientRect();
+    const offset = Math.min(rect.bottom - bottom, rect.top - bounds.top);
+    if (offset > 0) scroller.scrollTop += offset;
+  }, [error, env.runtime]);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      stopCamera();
     };
-  }, [stopCamera]);
+  }, []);
 
   const inspectRawInvitation = useCallback(
     async (raw: string) => {
@@ -720,6 +679,16 @@ export function PairHostFlow({
     [inspectRawInvitation],
   );
 
+  const camera = useHostQrCamera({
+    enabled: Boolean(remote) && isTouchFirst && visualStepKey === "invite" && !busy,
+    nativeScan: nativeScanQr,
+    onUnavailable: () => photoInputRef.current?.click(),
+    onScan(value) {
+      triggerHaptic(api.platform, api.ui, "selection");
+      void handleImportedText(value, true);
+    },
+  });
+
   // Auto-inspect initialInvite once (e.g. opened via ramulus://invite#... deep link).
   useEffect(() => {
     const trimmed = initialInvite?.trim();
@@ -734,8 +703,9 @@ export function PairHostFlow({
     }
   }, [initialInvite, inspectRawInvitation, pending, remote]);
 
-  // Gentle opt-in clipboard detection on mount when a native device clipboard bridge exists.
+  // On iOS a clipboard probe can open a system paste menu before the user chooses Paste.
   useEffect(() => {
+    if (env.runtime === "capacitor-ios") return;
     const readNative = api.platform.device?.readClipboardText;
     if (!readNative || initialInvite?.trim() || invite.trim() || pending || inspected || pairedResult) return;
     let cancelled = false;
@@ -753,40 +723,21 @@ export function PairHostFlow({
     return () => {
       cancelled = true;
     };
-  }, [api.platform.device?.readClipboardText, initialInvite, inspected, invite, pairedResult, pending]);
+  }, [api.platform.device?.readClipboardText, env.runtime, initialInvite, inspected, invite, pairedResult, pending]);
 
   // If signed in to Ramulus Account, surface unconnected Hosts for 1-click zero-QR pairing right inside the wizard.
   useEffect(() => {
     if (!remote?.pairCloudHost || pending || inspected || pairedResult) return;
-    const stored = loadStoredCloudSession();
-    if (!stored) return;
-    let cancelled = false;
-    const cloud = createCloudClient();
-    const run = async () => {
-      try {
-        const active = await ensureFreshCloudSession(cloud);
-        if (!active || active.user.id !== stored.user.id) return;
-        const list = await cloud.listHosts(active.accessToken);
-        if (cancelled || !mountedRef.current) return;
-        void api.host.directory?.reconcileCloudHostRoutes?.(list).catch(() => {});
-        setCloudHosts(list);
-      } catch {
-        // Stay silent & local-first if offline
-      }
-    };
-    void run();
-    return () => {
-      cancelled = true;
-    };
-  }, [api.host.directory, inspected, pairedResult, pending, remote?.pairCloudHost]);
+    if (loadStoredCloudSession()) void refreshCloudDirectoryAndHeal(api.host);
+  }, [api.host, inspected, pairedResult, pending, remote?.pairCloudHost]);
 
   const cloudAcct = useCloudAccountState();
   const cloudUser = activeCloudUser(cloudAcct);
+  const cloudName = useCloudHostName(cloudAcct.hosts, hostSources);
   const unconnectedCloudHosts = useMemo(() => {
     const existingIds = new Set((hostSources ?? []).map((s) => s.host?.id ?? s.key));
-    const list = cloudHosts.length > 0 ? cloudHosts : [...cloudAcct.hosts];
-    return list.filter((h) => !existingIds.has(h.hostId) || (repairHostKey && h.hostId === repairHostKey));
-  }, [cloudAcct.hosts, cloudHosts, hostSources, repairHostKey]);
+    return cloudAcct.hosts.filter((h) => !existingIds.has(h.hostId) || (repairHostKey && h.hostId === repairHostKey));
+  }, [cloudAcct.hosts, hostSources, repairHostKey]);
 
   const connectFromCloud = async (entry: CloudHostDirectoryEntry) => {
     if (!remote?.pairCloudHost || busy || cloudConnectingId) return;
@@ -796,15 +747,22 @@ export function PairHostFlow({
     setCloudConnectingId(entry.hostId);
     setOperation("pair");
     try {
-      const active = await ensureFreshCloudSession();
+      if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
+      const active = await freshDirectorySession(cloudAcct, entry);
       if (!active || active.user.id !== stored.user.id) {
         if (mountedRef.current) setError(t("cloudAccount.signInCta"));
         return;
       }
-      const key = await remote.pairCloudHost(entry, active.accessToken, name.trim() || getDefaultDeviceName());
+      const key = await pairCloudHostWithReview(
+        api,
+        remote.pairCloudHost,
+        entry,
+        active.accessToken,
+        name.trim() || getDefaultDeviceName(env.os, env.formFactor),
+      );
       if (!mountedRef.current) return;
       onPaired?.(key);
-      setPairedResult({ key, name: entry.name });
+      setPairedResult({ key, name: cloudName(entry) });
       triggerHaptic(api.platform, api.ui, "success");
     } catch (err) {
       if (mountedRef.current) setError(formatUserError(err, t));
@@ -818,90 +776,14 @@ export function PairHostFlow({
 
   if (!remote) return null;
 
-  const startWebCameraScan = async () => {
-    if (!canUseBrowserCameraQrScanner()) {
-      photoInputRef.current?.click();
-      return;
-    }
+  const handleScanQr = () => {
     setError("");
-    setScanning(true);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
-      if (!mountedRef.current) {
-        for (const tr of stream.getTracks()) tr.stop();
-        return;
-      }
-      camStreamRef.current = stream;
-      setCameraOpen(true);
-      setScanning(false);
-      requestAnimationFrame(() => {
-        const video = videoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play().catch(() => {});
-      });
-      camTimerRef.current = setInterval(() => {
-        const video = videoRef.current;
-        if (!video || video.readyState < 2) return;
-        void decodeQrFromVideoFrame(video)
-          .then((rawValue) => {
-            if (!rawValue || !mountedRef.current) return;
-            stopCamera();
-            triggerHaptic(api.platform, api.ui, "selection");
-            void handleImportedText(rawValue, true);
-          })
-          .catch(() => {});
-      }, 280);
-    } catch (err) {
-      stopCamera();
-      setScanning(false);
-      setError(formatUserError(err, t));
-    }
-  };
-
-  const handleScanQr = async () => {
-    if (busy || scanning) return;
-    if (nativeScanQr) {
-      setScanning(true);
-      setError("");
-      let fellBack = false;
-      try {
-        const scanned = await nativeScanQr();
-        if (!mountedRef.current) return;
-        if (scanned?.trim()) {
-          triggerHaptic(api.platform, api.ui, "selection");
-          await handleImportedText(scanned, true);
-          return;
-        }
-        fellBack = true;
-      } catch (err) {
-        if (!mountedRef.current) return;
-        if (isAbortError(err)) {
-          return;
-        }
-        if (hasWebCameraScan) {
-          fellBack = true;
-        } else {
-          setError(formatUserError(err, t));
-          return;
-        }
-      } finally {
-        if (mountedRef.current) setScanning(false);
-      }
-      if (!fellBack) return;
-    }
-    if (hasWebCameraScan) {
-      await startWebCameraScan();
-    } else {
-      photoInputRef.current?.click();
-    }
+    void camera.start();
   };
 
   const handlePasteClipboard = async () => {
     if (busy) return;
+    camera.stop();
     setError("");
     const hasClipboardBridge = canReadClientClipboard(api.platform);
     if (!hasClipboardBridge) {
@@ -953,20 +835,18 @@ export function PairHostFlow({
 
   const handlePickQrPhoto = async () => {
     if (busy) return;
+    camera.stop();
     setError("");
     if (api.platform.device?.pickMedia) {
       try {
         const files = await api.platform.device.pickMedia("photos");
         const first = files[0];
         if (!mountedRef.current) return;
-        if (first) {
-          await decodeSelectedQrPhoto(first);
-          return;
-        }
+        if (first) await decodeSelectedQrPhoto(first);
       } catch (err) {
-        if (mountedRef.current) setError(formatUserError(err, t));
-        return;
+        if (mountedRef.current) setError(t(mediaPickerError("photos", err)));
       }
+      return;
     }
     photoInputRef.current?.click();
   };
@@ -1089,7 +969,7 @@ export function PairHostFlow({
       setOperation("pair");
       setError("");
       try {
-        const key = await remote.resume();
+        const key = await remote.resume(pending);
         if (!mountedRef.current) return;
         await handleCompletePairing(key, pending.name);
       } catch (err) {
@@ -1109,7 +989,8 @@ export function PairHostFlow({
             : inspected;
         const key = askAiSharing ? await remote.pair(reviewed, name, shareWithAi) : await remote.pair(reviewed, name);
         if (!mountedRef.current) return;
-        const trimmedAlias = alias.trim();
+        const aliasCurrent = () => aliasOwner === cloudLoginKey(loadStoredCloudSession());
+        const trimmedAlias = aliasCurrent() && (!aliasOwner || api.host.directory?.setCloudAliases) ? alias.trim() : "";
         if (trimmedAlias) {
           try {
             if (api.host.directory?.setAlias) {
@@ -1121,7 +1002,7 @@ export function PairHostFlow({
             // Alias persistence is non-fatal after successful pairing.
           }
         }
-        await handleCompletePairing(key, trimmedAlias || inspected.preview.name);
+        await handleCompletePairing(key, (aliasCurrent() && trimmedAlias) || inspected.preview.name);
       } catch (err) {
         if (mountedRef.current) setError(formatUserError(err, t));
       } finally {
@@ -1176,7 +1057,7 @@ export function PairHostFlow({
             <span>{t("host.registrationPending", { name: pending.name })}</span>
           </div>
           {error ? (
-            <div className="notice err" role="alert">
+            <div ref={errorRef} className="notice err" role="alert">
               <Icon name="info" cls="sm" />
               <span>{error}</span>
             </div>
@@ -1200,7 +1081,7 @@ export function PairHostFlow({
                     if (!ok) return;
                     setOperation("discard");
                     try {
-                      await remote.discardPending();
+                      await remote.discardPending(pending);
                       setInspected(undefined);
                       setInvite("");
                       setError("");
@@ -1228,6 +1109,7 @@ export function PairHostFlow({
 
   // Step 3 · Connected completion view
   if (pairedResult) {
+    const installLabel = api.platform.kind === "web" && isRemoteOnlyPlatform(api.platform) && installation.offerLabel;
     const liveSource = hostSources?.find((s) => s.key === pairedResult.key);
     const liveConnected = liveSource
       ? liveSource.enabled && liveSource.connection === "live"
@@ -1254,12 +1136,26 @@ export function PairHostFlow({
               : "host.pair.doneSubReady",
           )}
           detail={
-            <WizardFacts
-              items={[
-                { label: t("host.fact.host"), value: liveSource ? hostDisplayName(liveSource) : pairedResult.name },
-                { label: t("host.runStatus"), value: [statusLabel, routeText, rttText].filter(Boolean).join(" · ") },
-              ]}
-            />
+            <>
+              <WizardFacts
+                items={[
+                  { label: t("host.fact.host"), value: liveSource ? labels.name(liveSource) : pairedResult.name },
+                  { label: t("host.runStatus"), value: [statusLabel, routeText, rttText].filter(Boolean).join(" · ") },
+                ]}
+              />
+              {installLabel && (
+                <button
+                  type="button"
+                  className="btn host-pair-install"
+                  data-act="install-web-app"
+                  disabled={installation.state === "prompting"}
+                  onClick={installation.install}
+                >
+                  <Icon name="download" cls="sm" />
+                  <span>{installLabel}</span>
+                </button>
+              )}
+            </>
           }
           actions={
             <>
@@ -1565,7 +1461,9 @@ export function PairHostFlow({
 
           <div className="host-confirm-names">
             <div className="field">
-              <label htmlFor={aliasId}>{t("host.pair.aliasOptional")}</label>
+              <label htmlFor={aliasId}>
+                {t(aliasOwner ? "cloudLifecycle.aliasOptional" : "host.pair.aliasOptional")}
+              </label>
               <input
                 id={aliasId}
                 className="input"
@@ -1574,7 +1472,7 @@ export function PairHostFlow({
                 onChange={(event) => setAlias(event.target.value)}
                 maxLength={80}
               />
-              <span className="help">{t("host.pair.aliasOptionalHint")}</span>
+              <span className="help">{t(aliasOwner ? "cloudLifecycle.aliasHint" : "host.pair.aliasOptionalHint")}</span>
             </div>
             <div className="field">
               <label htmlFor={inputId}>{t("host.deviceName")}</label>
@@ -1667,11 +1565,13 @@ export function PairHostFlow({
                     onClick={() => void connectFromCloud(entry)}
                   >
                     <Icon name="server" cls="xs" />
-                    <span className="ell">{entry.name}</span>
+                    <span className="ell">{cloudName(entry)}</span>
                     <span className="mono host-nearby-chip-addr">
                       {cloudConnectingId === entry.hostId
-                        ? t("cloudAccount.hostConnecting")
-                        : entry.relayEdge || t(entry.online ? "cloudAccount.hostOnline" : "cloudAccount.hostOffline")}
+                        ? t(hasCloudRoute(entry) ? "cloudAccount.hostConnecting" : "cloudAccount.checkingHost")
+                        : !hasCloudRoute(entry)
+                          ? t("cloudAccount.checkHost")
+                          : entry.relayEdge || t(entry.online ? "cloudAccount.hostOnline" : "cloudAccount.hostOffline")}
                     </span>
                   </button>
                 ))}
@@ -1725,16 +1625,18 @@ export function PairHostFlow({
 
           {isTouchFirst ? (
             <>
-              {canScanQr ? (
+              {camera.state ? (
+                <HostQrCameraViewfinder camera={camera} />
+              ) : canScanQr ? (
                 <button
                   type="button"
                   className="host-scan-hero"
                   aria-label={t("qr.scan")}
-                  disabled={busy || scanning}
-                  onClick={() => void handleScanQr()}
+                  disabled={busy || camera.scanning}
+                  onClick={handleScanQr}
                 >
                   <span className="host-scan-hero-ic" aria-hidden="true">
-                    {scanning ? <span className="spin" /> : <Icon name="camera" cls="md" />}
+                    {camera.scanning ? <span className="spin" /> : <Icon name="camera" cls="md" />}
                   </span>
                   <span className="host-scan-hero-copy">
                     <b>{t("qr.scan")}</b>
@@ -1750,17 +1652,6 @@ export function PairHostFlow({
                   <span>{t("host.pair.httpCameraHint")}</span>
                 </div>
               )}
-
-              {cameraOpen ? (
-                <HostQrCameraViewfinder
-                  videoRef={videoRef}
-                  onCancel={stopCamera}
-                  onPickPhoto={() => {
-                    stopCamera();
-                    void handlePickQrPhoto();
-                  }}
-                />
-              ) : null}
 
               <fieldset className="host-touch-secondary" aria-label={t("host.pair.otherMethods")}>
                 <button
@@ -1788,7 +1679,10 @@ export function PairHostFlow({
                 variant="pill"
                 className="host-manual-disc"
                 open={manualOpen}
-                onToggle={setManualOpen}
+                onToggle={(open) => {
+                  if (open) camera.stop();
+                  setManualOpen(open);
+                }}
               >
                 {entryModeTabs}
 
@@ -1964,7 +1858,7 @@ export function PairHostFlow({
       )}
 
       {error ? (
-        <div className="notice err" role="alert">
+        <div ref={errorRef} className="notice err" role="alert">
           <Icon name="info" cls="sm" />
           <span>{error}</span>
         </div>
@@ -2126,6 +2020,31 @@ function hostStatusBadge(
   }
 }
 
+function MissingRouteCard({ kind, status, hint }: { kind: "lan" | "tailscale"; status: string; hint: string }) {
+  const t = useT();
+  return (
+    <div className="host-route-card" data-route={kind} data-status="missing">
+      <Disclosure
+        variant="card"
+        summary={
+          <span className="host-route-card-top">
+            <span className="host-chip-route" data-route={kind}>
+              {t(`host.path.${kind}`)}
+            </span>
+            <span className="set-status">{status}</span>
+          </span>
+        }
+        bodyClassName="host-route-details"
+      >
+        <div className="host-route-guidance">
+          <Icon name="info" cls="sm" />
+          <span>{hint}</span>
+        </div>
+      </Disclosure>
+    </div>
+  );
+}
+
 interface RouteMatrixRow {
   kind: RouteKind;
   origins: string[];
@@ -2188,8 +2107,10 @@ function HostNetcheckStrip({ source }: { source: HostSourceSummary }) {
   const lq = source.linkQuality;
   const dDiag = source.directDiagnostics;
   const natProfile = dDiag?.natProfile;
-  const jitterMs = dDiag?.jitterMs ?? lq?.jitterMs ?? null;
-  const lossPct = Math.round((lq?.lossRate ?? dDiag?.discoLossRate ?? 0) * 100);
+  const jitterMs = (source.directState === "active" ? dDiag?.jitterMs : undefined) ?? lq?.jitterMs ?? null;
+  const locale = useLocale();
+  const lossPct =
+    lq && (lq.jitterMs != null || lq.lossRate > 0) ? formatNumber(lq.lossRate, locale, { style: "percent" }) : "—";
   const hedgedCount = dDiag?.hedgedFallbackCount ?? lq?.hedgedFallbacks ?? 0;
 
   if (!source.enabled || (source.connection !== "live" && !natProfile && !lq)) return null;
@@ -2207,10 +2128,10 @@ function HostNetcheckStrip({ source }: { source: HostSourceSummary }) {
         ) : null}
         <div className="host-netcheck-cell">
           <small>
-            {t("conn.netcheck.jitter")} / {t("conn.netcheck.loss")}
+            {t("conn.netcheck.jitter")} / {t("conn.requestFailures")}
           </small>
           <b className="num">
-            {jitterMs !== null ? `±${jitterMs}ms` : "—"} · {lossPct}%
+            {jitterMs !== null ? `±${jitterMs}ms` : "—"} · {lossPct}
           </b>
         </div>
         <div className="host-netcheck-cell host-netcheck-bw">
@@ -2272,18 +2193,20 @@ function HostDetailSheet({
   const remote = api.platform.remoteHosts;
   const closeBtnRef = useRef<HTMLButtonElement>(null);
   const aliasInputId = useId();
+  const aliasOwner = cloudLoginKey(useStoredCloudLogin());
   const [aliasDraft, setAliasDraft] = useState(source.alias ?? "");
   const [pendingScope, setPendingScope] = useState<string | null>(null);
   const [savingAlias, setSavingAlias] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const copyTimerRef = useRef<number | null>(null);
 
-  const prevAliasSourceRef = useRef({ key: source.key, alias: source.alias });
-  useEffect(() => {
-    if (prevAliasSourceRef.current.key === source.key && prevAliasSourceRef.current.alias === source.alias) return;
-    prevAliasSourceRef.current = { key: source.key, alias: source.alias };
-    setAliasDraft(source.alias ?? "");
-  }, [source.key, source.alias]);
+  const prevAliasSourceRef = useRef({ key: source.key, alias: source.alias, aliasOwner });
+  useLayoutEffect(() => {
+    const previous = prevAliasSourceRef.current;
+    prevAliasSourceRef.current = { key: source.key, alias: source.alias, aliasOwner };
+    // A draft can outlive an account switch even if both accounts have no alias.
+    setAliasDraft(previous.aliasOwner !== aliasOwner && previous.alias === source.alias ? "" : (source.alias ?? ""));
+  }, [source.key, source.alias, aliasOwner]);
 
   useEffect(
     () => () => {
@@ -2317,15 +2240,16 @@ function HostDetailSheet({
   }, [api.overlays, onClose, open]);
 
   const badge = hostStatusBadge(source, t);
-  const displayName = hostDisplayName(source);
+  const displayName = useHostLabels().name(source);
   const repairRoutes = () =>
     openPairRemoteHostDialog(api, {
       repairHostKey: source.key,
       repairHostName: displayName,
       onPaired: onSelectHost,
     });
-  const canSetAlias = Boolean(dir?.setAlias || remote?.setAlias);
+  const canSetAlias = Boolean((!aliasOwner || dir?.setCloudAliases) && (dir?.setAlias || remote?.setAlias));
   const routes = useMemo(() => buildRouteDiagnostics(source), [source]);
+  const missingLan = missingLanRoute(source, t);
 
   const hostWorkspaces = useMemo(
     () => workspaces.filter((w) => !w.archived && dir?.sourceForWorkspace(w.id)?.key === source.key),
@@ -2360,7 +2284,7 @@ function HostDetailSheet({
 
   const saveAlias = async (nextRaw: string | null) => {
     const clean = nextRaw?.trim() || null;
-    if (!canSetAlias || savingAlias) return;
+    if (!canSetAlias || savingAlias || aliasOwner !== cloudLoginKey(loadStoredCloudSession())) return;
     setSavingAlias(true);
     try {
       if (dir?.setAlias) {
@@ -2368,11 +2292,12 @@ function HostDetailSheet({
       } else if (remote?.setAlias) {
         await remote.setAlias(source.key, clean);
       }
+      if (aliasOwner !== cloudLoginKey(loadStoredCloudSession())) return;
       setAliasDraft(clean ?? "");
       triggerHaptic(api.platform, api.ui, "selection");
       api.overlays.toast(t(clean ? "host.detail.aliasSaved" : "host.detail.aliasCleared"), { kind: "ok" });
     } catch (err) {
-      api.overlays.toast(message(err), { kind: "err" });
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setSavingAlias(false);
     }
@@ -2386,6 +2311,11 @@ function HostDetailSheet({
     source.enabled && source.connection === "live" && typeof source.rttMs === "number" && Number.isFinite(source.rttMs)
       ? Math.max(0, Math.round(source.rttMs))
       : null;
+
+  const directState = directDisplayState(source);
+  const { directRttMs, relayRttMs, transportMode } = source.directDiagnostics ?? {};
+  const directRtt = directRttMs == null ? activeRttMs : Math.round(directRttMs);
+  const compareDirect = directRttMs != null && relayRttMs != null;
 
   const grantExpiryInfo = useMemo(() => {
     if (!source.authorization) return null;
@@ -2559,6 +2489,7 @@ function HostDetailSheet({
             />
           )}
 
+          {!source.local ? <AccessButton hostId={source.key} /> : null}
           {/* 3. Route Control & Live Diagnostics Matrix */}
           <div className="set-section host-sheet-sec">
             <div className="sec-h">
@@ -2590,6 +2521,18 @@ function HostDetailSheet({
                   >
                     {t("host.path.auto")}
                   </button>
+                  {missingLan ? (
+                    <button
+                      className="host-route-missing"
+                      type="button"
+                      aria-pressed={false}
+                      disabled
+                      title={missingLan.status}
+                    >
+                      <Icon name={source.lanAccess === "not_granted" ? "lock" : "info"} cls="xs" />
+                      {t("host.path.lan")}
+                    </button>
+                  ) : null}
                   {source.paths.map((path: RouteKind) => (
                     <button
                       key={path}
@@ -2604,17 +2547,7 @@ function HostDetailSheet({
                 </fieldset>
                 {source.mode === "auto" && source.allowNatTraversal !== undefined && setNatTraversal ? (
                   <div className="set-group" style={{ marginTop: 10 }}>
-                    <Row
-                      title={t("remoteAccess.natTraversal")}
-                      sub={t("host.path.directHint")}
-                      extra={
-                        source.directState && source.directState !== "active" ? (
-                          <span className="set-sub" role="status">
-                            {t(`host.direct.${source.directState}`)}
-                          </span>
-                        ) : null
-                      }
-                    >
+                    <Row title={t("remoteAccess.natTraversal")} sub={t("host.path.directHint")}>
                       <button
                         className="switch"
                         type="button"
@@ -2634,111 +2567,45 @@ function HostDetailSheet({
 
             <HostNetcheckStrip source={source} />
             <div className="host-route-matrix">
-              {source.paths.includes("relay") && source.allowNatTraversal !== false && source.directState
-                ? (() => {
-                    const dState = source.directState;
-                    const dDiag = source.directDiagnostics;
-                    const directActive = source.enabled && dState === "active";
-                    const directRtt =
-                      typeof dDiag?.directRttMs === "number"
-                        ? Math.round(dDiag.directRttMs)
-                        : directActive && typeof source.rttMs === "number" && Number.isFinite(source.rttMs)
-                          ? Math.round(source.rttMs)
-                          : null;
-                    const directStatusInfo =
-                      dState === "active"
-                        ? {
-                            label: t(
-                              dDiag?.transportMode === "dtls-bound"
-                                ? "conn.directActiveFast"
-                                : "host.detail.routeActiveBadge",
-                            ),
-                            tone: "ok",
-                          }
-                        : dState === "checking"
-                          ? { label: t("conn.directChecking"), tone: "att" }
-                          : { label: t("conn.directRetrying"), tone: "" };
-                    const directSummary = (
-                      <span className="host-route-card-top">
-                        <span className="host-route-badges">
-                          <span className="host-chip-route" data-route="direct">
-                            {t("host.path.direct")}
-                          </span>
-                          {directActive ? (
-                            <span className="set-status ok host-route-active-pill">
-                              <span className="host-route-live-dot" aria-hidden="true" />
-                              <span>{directStatusInfo.label}</span>
-                            </span>
-                          ) : null}
+              {directState ? (
+                <div
+                  className={`host-route-card${directState === "active" ? " is-active" : ""}`}
+                  data-route="direct"
+                  data-status={directState}
+                >
+                  {directState === "active" ? (
+                    <span className="host-route-card-top">
+                      <span className="host-route-badges">
+                        <span className="host-chip-route" data-route="direct">
+                          {t("host.path.direct")}
                         </span>
-                        <span className="host-route-right">
-                          {directRtt !== null ? (
-                            <span className="host-chip-rtt num" data-quality={rttQuality(directRtt)}>
-                              {directRtt}ms
-                            </span>
-                          ) : null}
-                          {!directActive ? (
-                            <span className={`set-status ${directStatusInfo.tone}`}>{directStatusInfo.label}</span>
-                          ) : null}
+                        <span className="set-status ok host-route-active-pill">
+                          <span className="host-route-live-dot" aria-hidden="true" />
+                          {t("host.detail.routeActiveBadge")}
                         </span>
                       </span>
-                    );
-                    const hasDirectDetails = Boolean(
-                      dDiag?.reason ||
-                        typeof dDiag?.relayRttMs === "number" ||
-                        (dState !== "active" && dir?.retryDirect),
-                    );
-                    return (
-                      <div
-                        className={`host-route-card${directActive ? " is-active" : ""}`}
-                        data-route="direct"
-                        data-status={dState}
-                      >
-                        {hasDirectDetails ? (
-                          <Disclosure
-                            variant="card"
-                            summary={directSummary}
-                            open={directActive || dState === "unavailable" || dState === "retrying"}
-                            bodyClassName="host-route-details"
-                          >
-                            {dDiag?.reason ? (
-                              <div className="host-route-meta">
-                                <span>{t(`conn.directReason.${dDiag.reason}`)}</span>
-                              </div>
-                            ) : null}
-                            {typeof dDiag?.directRttMs === "number" && typeof dDiag?.relayRttMs === "number" ? (
-                              <div className="host-route-meta num">
-                                <span>
-                                  {t("host.path.direct")}: {Math.round(dDiag.directRttMs)}ms · {t("host.path.relay")}:{" "}
-                                  {Math.round(dDiag.relayRttMs)}ms
-                                </span>
-                              </div>
-                            ) : null}
-                            {dState !== "active" && dir?.retryDirect ? (
-                              <div className="host-route-meta">
-                                <button
-                                  type="button"
-                                  className="btn xs ghost"
-                                  disabled={working}
-                                  onClick={() =>
-                                    runForHost(source.key, async () => {
-                                      await dir.retryDirect?.(source.key);
-                                    })
-                                  }
-                                >
-                                  <Icon name="reload" cls="xs" />
-                                  <span>{t("conn.directRetryNow")}</span>
-                                </button>
-                              </div>
-                            ) : null}
-                          </Disclosure>
-                        ) : (
-                          directSummary
-                        )}
-                      </div>
-                    );
-                  })()
-                : null}
+                      {compareDirect ? (
+                        <span className="set-sub">
+                          {transportMode === "dtls-bound" ? "DTLS" : transportMode === "noise" ? "Noise" : null}
+                        </span>
+                      ) : directRtt !== null ? (
+                        <span className="host-chip-rtt num" data-quality={rttQuality(directRtt)}>
+                          {directRtt}ms
+                        </span>
+                      ) : null}
+                    </span>
+                  ) : null}
+                  {directState !== "active" || compareDirect ? (
+                    <DirectStatus
+                      key={source.key}
+                      source={source}
+                      directory={dir}
+                      disabled={working || source.connection !== "live"}
+                    />
+                  ) : null}
+                </div>
+              ) : null}
+              {missingLan && dir ? <MissingRouteCard kind="lan" {...missingLan} /> : null}
               {routes.map((row) => {
                 const obs = row.observation;
                 const rttText = obs ? formatRttMs(obs.rttMs) : null;
@@ -2746,11 +2613,13 @@ function HostDetailSheet({
                   row.kind === "relay" && source.enabled && source.directState === "active" && source.path === "relay";
                 const statusInfo = !obs
                   ? { label: t("host.detail.routeStatusUntested"), tone: "" }
-                  : obs.status === "reachable"
-                    ? { label: t("host.detail.routeStatusReachable"), tone: "ok" }
-                    : obs.status === "rejected"
-                      ? { label: t("host.detail.routeStatusRejected"), tone: "err" }
-                      : { label: t("host.detail.routeStatusUnavailable"), tone: "att" };
+                  : obs.localNetworkDenied
+                    ? { label: t("sysPerm.status.denied"), tone: "att" }
+                    : obs.status === "reachable"
+                      ? { label: t("host.detail.routeStatusReachable"), tone: "ok" }
+                      : obs.status === "rejected"
+                        ? { label: t("host.detail.routeStatusRejected"), tone: "err" }
+                        : { label: t("host.detail.routeStatusUnavailable"), tone: "att" };
                 const summary = (
                   <span className="host-route-card-top">
                     <span className="host-route-badges">
@@ -2821,7 +2690,16 @@ function HostDetailSheet({
                             </time>
                           </div>
                         ) : null}
-                        {obs?.error ? <div className="host-route-err">{formatUserError(obs.error, t)}</div> : null}
+                        {row.kind === "lan" && obs?.status === "unavailable" ? (
+                          <div className="host-route-guidance">
+                            <Icon name="info" cls="sm" />
+                            <span>
+                              {t(obs.localNetworkDenied ? "mobile.localNetworkDenied" : "host.detail.lanUnreachable")}
+                            </span>
+                          </div>
+                        ) : obs?.error ? (
+                          <div className="host-route-err">{formatUserError(obs.error, t)}</div>
+                        ) : null}
                       </Disclosure>
                     ) : (
                       summary
@@ -2834,25 +2712,11 @@ function HostDetailSheet({
               source.connection === "live" &&
               !source.local &&
               !routes.some((row) => row.kind === "tailscale") ? (
-                <div className="host-route-card" data-route="tailscale" data-status="missing">
-                  <Disclosure
-                    variant="card"
-                    summary={
-                      <span className="host-route-card-top">
-                        <span className="host-chip-route" data-route="tailscale">
-                          {t("host.path.tailscale")}
-                        </span>
-                        <span className="set-status">{t("host.detail.routeMissing")}</span>
-                      </span>
-                    }
-                    bodyClassName="host-route-details"
-                  >
-                    <div className="host-route-guidance">
-                      <Icon name="info" cls="sm" />
-                      <span>{t("host.detail.addTailscale")}</span>
-                    </div>
-                  </Disclosure>
-                </div>
+                <MissingRouteCard
+                  kind="tailscale"
+                  status={t("host.detail.routeMissing")}
+                  hint={t("host.detail.addTailscale")}
+                />
               ) : null}
             </div>
           </div>
@@ -2956,7 +2820,7 @@ function HostDetailSheet({
                 <div className="set-row host-alias-row">
                   <div className="rt">
                     <label htmlFor={aliasInputId} className="host-alias-lbl">
-                      {t("host.detail.aliasLabel")}
+                      {t(aliasOwner ? "cloudLifecycle.aliasLabel" : "host.detail.aliasLabel")}
                     </label>
                     <div className="host-alias-controls">
                       <input
@@ -3111,6 +2975,7 @@ export function HostConnections({
   const [error, setError] = useState("");
   const [, forceRefresh] = useState(0);
 
+  const labels = useHostLabels();
   const remoteSources = useMemo(() => sources.filter((s) => !s.local), [sources]);
 
   const peerByHostId = useMemo(() => {
@@ -3288,7 +3153,7 @@ export function HostConnections({
             {remoteSources.map((source) => {
               const badge = hostStatusBadge(source, t);
               const rowWorking = isWorking(source.key);
-              const displayName = hostDisplayName(source);
+              const displayName = labels.name(source);
               const hasAlias = Boolean(source.alias?.trim() && source.name && source.alias.trim() !== source.name);
               const matchedPeer = peerByHostId.get(source.host?.id ?? source.key) ?? peerByHostId.get(source.key);
               const canDispatch = Boolean(source.capabilities?.includes("dispatch") || matchedPeer);
@@ -3590,6 +3455,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
   const [routesExpanded, setRoutesExpanded] = useState(false);
   const [includeRelay, setIncludeRelay] = useState(true);
   const [allowCrossNetwork, setAllowCrossNetwork] = useState(true);
+  const [allowLan, setAllowLan] = useState(true);
   const [loadingRoutes, setLoadingRoutes] = useState(Boolean(api.host.client.getRemoteAccess));
   const [remoteStatus, setRemoteStatus] = useState<RemoteAccessStatus | null>(() => peekRemoteAccessStatus(api.host));
   const [enablingLan, setEnablingLan] = useState(false);
@@ -3722,7 +3588,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
       else lanList.push(clean);
     };
     classifyAndPush(remoteStatus.config.lanOrigin, "lan");
-    classifyAndPush(remoteStatus.config.tailscaleOrigin, "tailscale");
+    classifyAndPush(configuredTailscaleOrigin(remoteStatus), "tailscale");
     if (remoteStatus.config.lanEnabled && lanActive) {
       for (const u of remoteStatus.lan.suggestedHttpUrls) classifyAndPush(u);
     }
@@ -3740,6 +3606,8 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
   const relayLocked = Boolean(remoteStatus?.envLocked.relay);
   const canAutoProvisionRelay = Boolean(api.host.client.provisionRelay);
   const tsDiscovery = remoteStatus?.tailscale ?? null;
+  const tsNotice = serveNotice(remoteStatus, t);
+  const tsIp = remoteStatus?.lan.lanIps.find(isTailscaleIpv4Hostname);
   const canEnableTailscale = Boolean(
     tailscaleOrigins.length === 0 &&
       tsDiscovery?.running &&
@@ -3748,19 +3616,19 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
       api.host.client.updateRemoteAccess,
   );
   const canEnableTailscaleServe = Boolean(
-    tailscaleOrigins.length === 0 &&
-      tsDiscovery?.running &&
-      tsDiscovery.dnsName &&
-      !tsDiscovery.httpsServeActive &&
+    (tailscaleOrigins.length === 0 || tsDiscovery?.serveIssue === "repairable") &&
+      canStartServe(tsDiscovery) &&
       !remoteStatus?.envLocked.tailscaleOrigin &&
       api.host.client.enableTailscaleServe,
   );
   const tailscaleNeedsServe = Boolean(
-    tailscaleOrigins.length === 0 && tsDiscovery?.running && tsDiscovery.dnsName && !tsDiscovery.httpsServeActive,
+    (tailscaleOrigins.length === 0 || tsDiscovery?.serveIssue === "repairable") && canStartServe(tsDiscovery),
   );
 
-  const offerDefaultRelay = target === "phone" && canOfferDefaultRelay(api.host, remoteStatus);
-  const setupOnSubmit = offerDefaultRelay && allowCrossNetwork && !relaySetupOpen;
+  const offerDefaultRelay = !relaySetupOpen && target === "phone" && canOfferDefaultRelay(api.host, remoteStatus);
+  const offerDefaultLan = !relaySetupOpen && target !== "guest" && canOfferDefaultLan(api.host, remoteStatus);
+  const setupRelay = offerDefaultRelay && allowCrossNetwork;
+  const setupOnSubmit = setupRelay || (offerDefaultLan && allowLan);
 
   // Live-poll Relay status while transitioning so 1-click setup reflects Connected immediately.
   const pollRouteStatus = relayConfigured && relayState === "connecting";
@@ -3888,6 +3756,10 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
         const next = await enableServe();
         primeRemoteAccessStatus(api.host, next);
         setRemoteStatus(next);
+        if (!next.tailscale.httpsServeActive) {
+          setError(serveNotice(next, t) ?? t("remoteAccess.serveUnknown"));
+          return;
+        }
         triggerHaptic(api.platform, api.ui, "success");
         api.overlays.toast(t("remoteAccess.tailscaleServeEnabledToast"), { kind: "ok" });
       } catch (err) {
@@ -4098,17 +3970,26 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
     setBusy(true);
     setError("");
     setCopiedKind(null);
+    const client = api.host.client;
+    const lanChoice = offerDefaultLan ? { setupLan: allowLan } : {};
+    let next: RemoteAccessStatus | undefined;
     try {
-      const client = api.host.client;
-      if (setupOnSubmit || retryRelay) {
+      if (setupRelay || retryRelay) {
         // Check the saved route on retry. Registering again would conflict with the saved choice.
-        const next = retryRelay
+        next = retryRelay
           ? await client.getRemoteAccess?.()
-          : await client.provisionRelay?.({ relayMode: "official", onlyIfPending: true });
-        if (next) {
-          primeRemoteAccessStatus(api.host, next);
-          setRemoteStatus(next);
-        }
+          : await client.provisionRelay?.({ relayMode: "official", onlyIfPending: true, ...lanChoice });
+      } else if ((offerDefaultLan || offerDefaultRelay) && client.updateRemoteAccess) {
+        next = await client.updateRemoteAccess({
+          ...lanChoice,
+          ...(offerDefaultRelay ? { declineRelaySetup: true } : {}),
+        });
+      }
+      if (next) {
+        primeRemoteAccessStatus(api.host, next);
+        setRemoteStatus(next);
+      }
+      if (setupRelay || retryRelay) {
         const sameRoute = retryRelay
           ? next?.config.relayMode === remoteStatus?.config.relayMode &&
             next?.config.relayUrl === remoteStatus?.config.relayUrl
@@ -4120,10 +4001,17 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
           setRoutesExpanded(true);
           return;
         }
-      } else if (offerDefaultRelay && !allowCrossNetwork && client.updateRemoteAccess) {
-        const next = await client.updateRemoteAccess({ declineRelaySetup: true });
-        primeRemoteAccessStatus(api.host, next);
-        setRemoteStatus(next);
+      }
+      // A Relay-only invitation would omit the LAN grant. Show the failed bind
+      // before the user decides whether to retry LAN or continue with Relay.
+      if (
+        lanChoice.setupLan &&
+        !extraOrigins.length &&
+        (!next?.config.lanEnabled || !next.lan.lanActive || !next.lan.lanIps.length)
+      ) {
+        setError(t("host.invite.lanNoInterface"));
+        setRoutesExpanded(true);
+        return;
       }
       const effectiveCapabilities = scopeMode === "full" ? capabilities : capabilities.filter((cap) => cap !== "admin");
       const narrowedIds =
@@ -4135,7 +4023,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
         workspaceIds: scopeMode === "selected_workspaces" ? selected : [],
         capabilities: effectiveCapabilities,
         ...(narrowedIds.length ? { agentDispatchWorkspaceIds: narrowedIds } : {}),
-        relay: effectiveRelayEnabled || setupOnSubmit || retryRelay,
+        relay: effectiveRelayEnabled || setupRelay || retryRelay,
         ...(extraOrigins.length ? { extraOrigins } : {}),
       });
       setInvite(created);
@@ -4143,6 +4031,14 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
       setStep(1);
       setHighest(1);
     } catch (err) {
+      // Reconcile a lost response or a concurrent change before offering another registration.
+      if (!next && (offerDefaultLan || offerDefaultRelay)) {
+        const current = await client.getRemoteAccess?.().catch(() => null);
+        if (current) {
+          primeRemoteAccessStatus(api.host, current);
+          setRemoteStatus(current);
+        }
+      }
       setError(formatUserError(err, t));
     } finally {
       setBusy(false);
@@ -4327,19 +4223,34 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
             </WizardOptionGroup>
           </div>
 
-          {offerDefaultRelay && !relaySetupOpen ? (
+          {offerDefaultLan || offerDefaultRelay ? (
             <WizardToggleList>
-              <WizardToggleRow
-                icon="globe"
-                title={t("host.invite.crossNetwork")}
-                description={t("host.invite.crossNetworkHint")}
-                checked={allowCrossNetwork}
-                disabled={busy || savingRelay || loadingRoutes}
-                onChange={(next) => {
-                  setAllowCrossNetwork(next);
-                  setError("");
-                }}
-              />
+              {offerDefaultLan ? (
+                <WizardToggleRow
+                  icon="server"
+                  title={t("remoteAccess.lanEnabled")}
+                  description={t("remoteAccess.setupLanHint")}
+                  checked={allowLan}
+                  disabled={busy || savingRelay || loadingRoutes}
+                  onChange={(next) => {
+                    setAllowLan(next);
+                    setError("");
+                  }}
+                />
+              ) : null}
+              {offerDefaultRelay ? (
+                <WizardToggleRow
+                  icon="globe"
+                  title={t("host.invite.crossNetwork")}
+                  description={t("host.invite.crossNetworkHint")}
+                  checked={allowCrossNetwork}
+                  disabled={busy || savingRelay || loadingRoutes}
+                  onChange={(next) => {
+                    setAllowCrossNetwork(next);
+                    setError("");
+                  }}
+                />
+              ) : null}
             </WizardToggleList>
           ) : null}
 
@@ -4547,7 +4458,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                         <span className="host-ladder-sub">{t("host.invite.routeLanSubOff")}</span>
                       )}
                     </div>
-                    {lanOrigins.length === 0 && api.host.client.updateRemoteAccess ? (
+                    {!offerDefaultLan && lanOrigins.length === 0 && api.host.client.updateRemoteAccess ? (
                       <div className="host-ladder-ctl">
                         <button
                           type="button"
@@ -4571,7 +4482,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
 
                   {/* Tier 2: Tailscale (HTTPS Serve + CGNAT 100.x auto-bundled) */}
                   <div
-                    className={`host-ladder-row${tailscaleOrigins.length > 0 ? " is-ready" : canEnableTailscale || tailscaleNeedsServe ? "" : " is-muted"}`}
+                    className={`host-ladder-row${tailscaleOrigins.length > 0 ? " is-ready" : tsIp || canEnableTailscale || tailscaleNeedsServe ? "" : " is-muted"}`}
                   >
                     <span className="host-ladder-ic" aria-hidden="true">
                       <Icon name="link" cls="sm" />
@@ -4582,7 +4493,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                         <span className={`set-status${tailscaleOrigins.length > 0 ? " ok" : ""}`}>
                           {tailscaleOrigins.length > 0
                             ? t("host.invite.routeReady")
-                            : canEnableTailscale || tailscaleNeedsServe
+                            : tsIp || canEnableTailscale || tailscaleNeedsServe
                               ? t("host.invite.routeOff")
                               : t("host.invite.routeNotDetected")}
                         </span>
@@ -4595,7 +4506,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                             </span>
                           ))}
                         </div>
-                      ) : canEnableTailscale && tsDiscovery?.dnsName ? (
+                      ) : tsNotice ? null : canEnableTailscale && tsDiscovery?.dnsName ? (
                         <span className="host-ladder-sub">
                           {t("host.invite.routeTsSubDetected", { dnsName: tsDiscovery.dnsName })}
                         </span>
@@ -4603,9 +4514,16 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                         <span className="host-ladder-sub">
                           {t("host.invite.routeTsSubNeedServe", { dnsName: tsDiscovery.dnsName })}
                         </span>
+                      ) : tsIp ? (
+                        <span className="host-ladder-sub">{t("remoteAccess.tailscaleIpFound", { ip: tsIp })}</span>
                       ) : (
                         <span className="host-ladder-sub">{t("host.invite.routeTsSubNone")}</span>
                       )}
+                      {tsNotice ? (
+                        <span className="host-ladder-sub" role="status">
+                          {tsNotice}
+                        </span>
+                      ) : null}
                     </div>
                     {canEnableTailscale || canEnableTailscaleServe ? (
                       <div className="host-ladder-ctl">
@@ -4626,7 +4544,11 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
                               ? t("host.invite.routeTsEnabling")
                               : canEnableTailscale
                                 ? t("host.invite.routeTsEnableOneClick")
-                                : t("host.invite.routeTsEnableServe")}
+                                : t(
+                                    tsDiscovery?.serveIssue === "repairable"
+                                      ? "remoteAccess.serveRepair"
+                                      : "host.invite.routeTsEnableServe",
+                                  )}
                           </span>
                         </button>
                       </div>
@@ -5331,7 +5253,7 @@ function InviteBody({ close, initialTarget = "phone" }: { close: () => void; ini
           stepLabel={t("wizard.stepOf", { current: step + 1, total: steps.length })}
           onCancel={close}
           cancelDisabled={busy}
-          primaryLabel={busy && setupOnSubmit ? t("remoteAccess.relayProvisioning") : t("host.createInvite")}
+          primaryLabel={busy && setupRelay ? t("remoteAccess.relayProvisioning") : t("host.createInvite")}
           primaryDisabled={cannotIssue}
         />
       )}
@@ -5393,6 +5315,13 @@ function EditDeviceGrant({ grant, close, saved }: { grant: DeviceGrant; close: (
   const workspaces = useHostTree((s) => s.workspaces);
   const [capabilities, setCapabilities] = useState<DeviceCapability[]>(grant.capabilities);
   const [maintenance, setMaintenance] = useState(grant.hostMaintenance === true);
+  const [domains, setDomains] = useState<ManagementDomain[]>(() =>
+    grant.management && grant.management.expiresAt > Date.now() ? grant.management.domains : [],
+  );
+  const eligible = mayTrustDevice(grant.scope, capabilities);
+  useEffect(() => {
+    if (!eligible) setDomains([]);
+  }, [eligible]);
   const [addTailscale, setAddTailscale] = useState(false);
   const [narrowDispatch, setNarrowDispatch] = useState(() => Boolean(grant.agentDispatchWorkspaceIds?.length));
   const [dispatch, setDispatch] = useState(grant.agentDispatchWorkspaceIds ?? []);
@@ -5422,6 +5351,9 @@ function EditDeviceGrant({ grant, close, saved }: { grant: DeviceGrant; close: (
         void access
           .update(grant.id, {
             capabilities: effectiveCaps,
+            ...(grant.management !== undefined && {
+              management: { domains: eligible ? domains : [], expectedRevision: grant.management?.revision ?? null },
+            }),
             ...(addTailscale && { addTailscale: true as const }),
             ...(grant.hostMaintenance !== undefined
               ? { hostMaintenance: maintenance && effectiveCaps.includes("admin") }
@@ -5522,6 +5454,7 @@ function EditDeviceGrant({ grant, close, saved }: { grant: DeviceGrant; close: (
             />
           ) : null}
         </WizardToggleList>
+        <OwnerReview grant={grant} domains={domains} change={setDomains} eligible={eligible} busy={busy} />
         {capabilities.includes("dispatch") && narrowDispatch && targets.length > 0 && (
           <WizardSection title={t("host.dispatchWorkspaces")}>
             <DispatchWorkspaceToggles workspaces={targets} selected={dispatch} change={setDispatch} />

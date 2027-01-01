@@ -44,6 +44,7 @@ describe("Studio timed subtitle sidecars", () => {
     `${simple}\ud800`,
     `${simple}\u202e`,
     `${simple}<script>run()</script>`,
+    `${simple}--!>`,
     `${simple}{\\an8}`,
     "WEBVTT\nX-TIMESTAMP-MAP=LOCAL:00:00.000\n\n00:00.000 --> 00:01.000\nHi",
     "WEBVTT\n\nSTYLE\n::cue {color:red}\n\n00:00.000 --> 00:01.000\nHi",

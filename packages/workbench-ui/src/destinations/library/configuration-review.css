@@ -134,3 +134,30 @@
     flex-basis: 100%;
   }
 }
+
+.lib-config-impact pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-block-size: 32dvh;
+  overflow: auto;
+  padding: 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface);
+}
+
+.lib-import-choice.btn {
+  inline-size: 100%;
+  min-block-size: 44px;
+  height: auto;
+  white-space: normal;
+  text-align: start;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  overflow-wrap: anywhere;
+  gap: 6px;
+  padding: 10px 14px;
+}
+.lib-import-choice[aria-pressed="true"] {
+  background: var(--selection);
+  color: var(--brand-accent);
+}

@@ -2,7 +2,7 @@
 // for Workbench & Companion file/diff/tab opening. Eliminates serial lazy-chunk waterfalls,
 // React 19's 300ms Suspense fallback stalls, late HTTP fetches, and frame-0 FileSession churn.
 import type { HostStore } from "@ramulus/client";
-import { binaryFilePreview, type ChangeArea, type FileContent } from "@ramulus/core";
+import { binaryFilePreview, type ChangeArea, type FileContent, textFilePreviewKind } from "@ramulus/core";
 import { diffTarget, keyType, wsAndRest } from "../keys.ts";
 import { preloadComposerEditor } from "../LazyComposerEditor.tsx";
 import {
@@ -10,11 +10,13 @@ import {
   ComputerTabView,
   ContextInspector,
   Conversation,
+  DevicesView,
   DiffView,
   FileView,
   GoalEditorView,
   GraphView,
   NewAgentDraft,
+  PluginTab,
   ProjectDetail,
   TerminalView,
   WorktreeDiffView,
@@ -29,6 +31,7 @@ import {
   PdfPreview,
   SourcePreview,
 } from "../preview/lazy-previews.ts";
+import { cachedLocalPreview } from "../preview/local-media.ts";
 import { warmPreviewImageBlob } from "../rich/image-decode-cache.ts";
 import { prepareSvgTextBlob } from "../rich/svg-utils.ts";
 import { type FileViewMode, getFileViewMode, hydrateFileSession } from "./file-sessions.ts";
@@ -47,6 +50,7 @@ interface PrefetchedStreamTicket {
   url: string;
   size: number;
   mime: string;
+  etag?: string;
   expiresAt?: number;
 }
 
@@ -68,7 +72,28 @@ const prefetchedStreamTickets = new Map<string, { ticket: PrefetchedStreamTicket
 const inFlightStreamTickets = new Map<string, Promise<PrefetchedStreamTicket | null>>();
 
 export function fileResourceBytes(resource: FileContent | Blob): number {
-  return resource instanceof Blob ? resource.size : (resource.text?.length ?? 0) * 2;
+  return resource instanceof Blob
+    ? resource.size
+    : ((resource.text?.length ?? 0) + (resource.previewTail?.length ?? 0)) * 2;
+}
+
+/** Never hand an editor prefix to a parser, image decoder or script engine. */
+export function completePreviewText(file: FileContent): string | null {
+  if (!file.truncated || file.text === null) return file.text;
+  return file.previewTail ? file.text + file.previewTail : null;
+}
+
+export function readFileForView(host: HostStore, ws: string, path: string, signal: AbortSignal, mode?: FileViewMode) {
+  const kind = textFilePreviewKind(path);
+  if (kind) {
+    // A Source-mode revalidation must not replace a complete preview with just the editor prefix.
+    const cached = host.resources?.peek<FileContent>(`file:${ws}:${path}`);
+    const wantsPreview = mode ? mode !== "source" : kind !== "json";
+    if (wantsPreview || cached?.data.previewTail !== undefined) {
+      return host.client.readFile(ws, path, signal, { textPreview: true });
+    }
+  }
+  return host.client.readFile(ws, path, signal);
 }
 
 function getHighlightModule(): Promise<HighlightModule> {
@@ -122,10 +147,7 @@ export function preloadPreviewRendererForPath(path: string, explicitMode?: FileV
     return;
   }
 
-  const markdown = /\.(md|markdown|mdx)$/i.test(path);
-  const markup = /\.html?$/i.test(path);
-  const delimited = /\.(csv|tsv)$/i.test(path);
-  const jsonFile = /\.json$/i.test(path);
+  const kind = textFilePreviewKind(path);
 
   if (svg) {
     void MediaPreview.preload();
@@ -136,7 +158,7 @@ export function preloadPreviewRendererForPath(path: string, explicitMode?: FileV
     return;
   }
 
-  if (markdown) {
+  if (kind === "markdown") {
     if (explicitMode === "source") {
       void SourcePreview.preload();
       void preloadLanguageForPath(path);
@@ -150,7 +172,7 @@ export function preloadPreviewRendererForPath(path: string, explicitMode?: FileV
     return;
   }
 
-  if (markup) {
+  if (kind === "html") {
     if (explicitMode === "source") {
       void SourcePreview.preload();
       void preloadLanguageForPath(path);
@@ -164,7 +186,7 @@ export function preloadPreviewRendererForPath(path: string, explicitMode?: FileV
     return;
   }
 
-  if (delimited) {
+  if (kind === "delimited") {
     if (explicitMode === "source") {
       void SourcePreview.preload();
     } else {
@@ -173,7 +195,7 @@ export function preloadPreviewRendererForPath(path: string, explicitMode?: FileV
     return;
   }
 
-  if (jsonFile) {
+  if (kind === "json") {
     if (explicitMode === "preview") {
       void JsonPreview.preload();
     } else {
@@ -229,6 +251,9 @@ function preloadWorkbenchTabSurface(tabKey: string): void {
     case "browser":
       void BrowserView.preload();
       break;
+    case "devices":
+      void DevicesView.preload();
+      break;
     case "computer":
       void ComputerTabView.preload();
       break;
@@ -240,6 +265,9 @@ function preloadWorkbenchTabSurface(tabKey: string): void {
       break;
     case "graph":
       void GraphView.preload();
+      break;
+    case "plugin":
+      void PluginTab?.preload();
       break;
     case "project":
       void ProjectDetail.preload();
@@ -313,7 +341,7 @@ export function prefetchWorkspaceFile(
 
   if (isStreamableBinary) {
     // Only mint Host stream tickets on explicit press/open intent (never on casual hover).
-    if (priority !== "commit") return;
+    if (priority !== "commit" || cachedLocalPreview(host, ws, path)) return;
     const streamClient = host.client as unknown as StreamCapableClient;
     if (typeof streamClient.createFileStreamTicket !== "function") return;
     const sKey = streamCacheKey(ws, path);
@@ -351,7 +379,7 @@ export function prefetchWorkspaceFile(
     if (!(cached.data instanceof Blob) && cached.data.text !== null) {
       hydrateFileSession(ws, cached.data);
       if (svg) {
-        const svgBlob = prepareSvgTextBlob(cached.data.text);
+        const svgBlob = prepareSvgTextBlob(completePreviewText(cached.data) ?? "");
         if (svgBlob) void warmPreviewImageBlob("file-preview", `${ws}:${path}`, svgBlob);
       }
     } else if (format?.kind === "image" && cached.data instanceof Blob) {
@@ -361,6 +389,8 @@ export function prefetchWorkspaceFile(
   }
 
   if (priority === "hover") {
+    // Do not speculatively transfer a multi-MiB document before the user opens it.
+    if (textFilePreviewKind(path)) return;
     // Bound concurrent speculative hover fetches, skip heavy office binaries on hover,
     // and never speculatively pull binary files on casual hover over Relay routes.
     if (format && (format.kind === "docx" || format.kind === "xlsx" || format.kind === "pptx")) return;
@@ -374,7 +404,7 @@ export function prefetchWorkspaceFile(
     resourceKey,
     async (signal) => {
       if (svg) {
-        const content = await host.client.readFile(ws, path, signal);
+        const content = await readFileForView(host, ws, path, signal, resolvedMode);
         if (content.text !== null) return content;
         return await host.client.readFilePreview(ws, path, signal);
       }
@@ -382,7 +412,7 @@ export function prefetchWorkspaceFile(
         const previous = host.resources?.peek<FileContent | Blob>(resourceKey)?.data;
         return await host.client.readFilePreview(ws, path, signal, previous instanceof Blob ? previous : undefined);
       }
-      return await host.client.readFile(ws, path, signal);
+      return await readFileForView(host, ws, path, signal, resolvedMode);
     },
     {
       staleTimeMs: FILE_RESOURCE_STALE_MS,
@@ -396,7 +426,7 @@ export function prefetchWorkspaceFile(
       if (!(data instanceof Blob) && data.text !== null) {
         hydrateFileSession(ws, data);
         if (svg) {
-          const svgBlob = prepareSvgTextBlob(data.text);
+          const svgBlob = prepareSvgTextBlob(completePreviewText(data) ?? "");
           if (svgBlob) void warmPreviewImageBlob("file-preview", `${ws}:${path}`, svgBlob);
         }
       } else if (format?.kind === "image" && data instanceof Blob) {

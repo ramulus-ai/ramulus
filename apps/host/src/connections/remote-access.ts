@@ -16,6 +16,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { registerSecretRedactor } from "@ramulus/agents";
 import {
+  type HostIdentity,
   HostRoute,
   isLoopbackHostname,
   isPrivateOrLocalHostname,
@@ -40,9 +41,24 @@ import {
   relayPublicKey,
   signRelayProvisionRequest,
 } from "@ramulus/relay-transport";
-import { z } from "zod";
+
 import type { Db } from "../storage/db.ts";
 import { loadOrCreateRelayKey } from "./relay-key.ts";
+import { relayRequestMetered } from "./relay-regions.ts";
+import { verifyServeIdentity } from "./tailscale-proof.ts";
+
+import {
+  canManage,
+  describeServe,
+  type ExecCommandFn,
+  type ManagedServe,
+  managedServeSchema,
+  mapsHost,
+  probeTailscale,
+  type TailscaleProbe,
+} from "./tailscale-serve.ts";
+
+export { detectTailscaleStatus } from "./tailscale-serve.ts";
 
 const execFileAsync = promisify(execFileCb);
 const TAILSCALE_CACHE_TTL_MS = 15_000;
@@ -78,8 +94,11 @@ export class RemoteAccessError extends Error {
 interface StoredRemoteAccessConfig {
   // Without an explicit preference, the listen address and LAN origin supply the default.
   lanEnabled: boolean | null;
+  // First-use setup never binds public interfaces, including after a network change.
+  lanPrivateOnly: boolean;
   lanOrigin: string | null;
   tailscaleOrigin: string | null;
+  managedServe?: ManagedServe;
   relayMode: RelayMode;
   relayChoiceMade: boolean;
   allowNatTraversal: boolean;
@@ -94,118 +113,9 @@ export interface StoredRelayTokens {
   accessToken: string | null;
 }
 
-type ExecCommandFn = (
-  file: string,
-  args: readonly string[],
-  options: { timeout: number; windowsHide: boolean; env?: NodeJS.ProcessEnv },
-) => Promise<{ stdout: string; stderr: string }>;
-
-export interface DetectTailscaleOptions {
-  exec?: ExecCommandFn;
-  timeoutMs?: number;
-  env?: NodeJS.ProcessEnv;
-  hostPort?: number;
-}
-
-const TailscaleServeConfig = z.object({
-  TCP: z.record(z.string(), z.object({ HTTPS: z.boolean().optional() })).optional(),
-  AllowFunnel: z.record(z.string(), z.boolean()).optional(),
-  Web: z
-    .record(
-      z.string(),
-      z.object({
-        Handlers: z.record(z.string(), z.object({ Proxy: z.string().optional() })).optional(),
-      }),
-    )
-    .optional(),
-});
-
-function collectUsedServePorts(raw: unknown): Set<number> {
-  const used = new Set<number>();
-  const serve = TailscaleServeConfig.extend({
-    Foreground: z.record(z.string(), TailscaleServeConfig).optional(),
-  }).safeParse(raw);
-  if (!serve.success) return used;
-  for (const config of [serve.data, ...Object.values(serve.data.Foreground ?? {})]) {
-    for (const rawPort of Object.keys(config.TCP ?? {})) {
-      const parsed = Number.parseInt(rawPort, 10);
-      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) used.add(parsed);
-    }
-    for (const address of Object.keys(config.Web ?? {})) {
-      const origin = URL.parse(`https://${address}`);
-      if (!origin) continue;
-      const parsed = Number.parseInt(origin.port || "443", 10);
-      if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535) used.add(parsed);
-    }
-  }
-  return used;
-}
-
-function chooseAvailableServePort(usedPorts: ReadonlySet<number>, preferredPort?: number): number {
-  if (
-    preferredPort !== undefined &&
-    Number.isInteger(preferredPort) &&
-    preferredPort >= 1 &&
-    preferredPort <= 65535 &&
-    !usedPorts.has(preferredPort)
-  ) {
-    return preferredPort;
-  }
-  for (let port = 8443; port <= 8599; port += 1) {
-    if (!usedPorts.has(port)) return port;
-  }
-  return 8443;
-}
-
 function stripAnsiText(raw: string): string {
   // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape codes from CLI error output
   return raw.replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").trim();
-}
-
-function findTailscaleOrigin(raw: unknown, dnsName: string, hostPort: number): string | null {
-  const serve = TailscaleServeConfig.extend({
-    Foreground: z.record(z.string(), TailscaleServeConfig).optional(),
-  }).safeParse(raw);
-  if (!serve.success) return null;
-  for (const config of [serve.data, ...Object.values(serve.data.Foreground ?? {})]) {
-    const origin = findServedHostOrigin(config, dnsName, hostPort);
-    if (origin) return origin;
-  }
-  return null;
-}
-
-function findServedHostOrigin(
-  serve: z.infer<typeof TailscaleServeConfig>,
-  dnsName: string,
-  hostPort: number,
-): string | null {
-  const origins: URL[] = [];
-  for (const [address, config] of Object.entries(serve.Web ?? {})) {
-    const origin = URL.parse(`https://${address}`);
-    const proxy = URL.parse(config.Handlers?.["/"]?.Proxy ?? "");
-    if (
-      origin?.hostname !== dnsName ||
-      origin.pathname !== "/" ||
-      origin.username ||
-      origin.password ||
-      origin.search ||
-      origin.hash ||
-      !serve.TCP?.[origin.port || "443"]?.HTTPS ||
-      serve.AllowFunnel?.[address] ||
-      proxy?.protocol !== "http:" ||
-      !isLoopbackHostname(proxy.hostname) ||
-      Number(proxy.port || "80") !== hostPort ||
-      proxy.pathname !== "/" ||
-      proxy.search ||
-      proxy.hash ||
-      proxy.username ||
-      proxy.password
-    )
-      continue;
-    origins.push(origin);
-  }
-  origins.sort((a, b) => Number(a.port || "443") - Number(b.port || "443"));
-  return origins[0]?.origin ?? null;
 }
 
 function isLoopbackBindHost(host: string): boolean {
@@ -236,113 +146,29 @@ function isNonReachableVirtualIp(ip: string): boolean {
 
 /** Enumerates non-internal IPv4 addresses on this machine, prioritizing RFC1918 LAN addresses. */
 export function listLanIps(ifaces: ReturnType<typeof networkInterfaces> = networkInterfaces()): string[] {
-  const seen = new Set<string>();
-  for (const entries of Object.values(ifaces)) {
+  const priorities = new Map<string, number>();
+  for (const [name, entries] of Object.entries(ifaces)) {
     if (!entries) continue;
+    // Automatic invitations only have room for three LAN addresses. Prefer
+    // Wi-Fi/Ethernet over known guest-only bridges and tunnels, but keep
+    // virtual networks usable when they are the only way to reach the Host.
+    const virtual =
+      /^(?:docker\d+|br-[a-f0-9]+|veth\w+|vmnet\d+|vboxnet\d+|utun\d+|tun\d+|tap\d+|vEthernet\b|VMware\b|VirtualBox\b)/i.test(
+        name,
+      );
     for (const entry of entries) {
       const family = String(entry.family);
       if (family !== "IPv4" && family !== "4") continue;
       if (entry.internal) continue;
       if (!entry.address || isNonReachableVirtualIp(entry.address)) continue;
-      seen.add(entry.address);
+      const rank = ipSortPriority(entry.address);
+      const priority = rank < 3 && !virtual ? rank : rank + 3;
+      priorities.set(entry.address, Math.min(priority, priorities.get(entry.address) ?? Infinity));
     }
   }
-  return [...seen].sort((a, b) => ipSortPriority(a) - ipSortPriority(b) || a.localeCompare(b));
-}
-
-/** Bounds each CLI call while discovering the Tailscale DNS name and local Serve routes. */
-export async function detectTailscaleStatus(options: DetectTailscaleOptions = {}): Promise<TailscaleDiscovery> {
-  const timeoutMs = Math.max(100, Math.min(5000, options.timeoutMs ?? 3000));
-  const exec: ExecCommandFn =
-    options.exec ??
-    ((file, args, opts) =>
-      execFileAsync(file, [...args], {
-        timeout: opts.timeout,
-        windowsHide: opts.windowsHide,
-        ...(opts.env ? { env: opts.env } : {}),
-        maxBuffer: 1024 * 1024,
-      }));
-  const fallback: TailscaleDiscovery = {
-    installed: false,
-    running: false,
-    dnsName: null,
-    suggestedOrigin: null,
-    httpsServeActive: false,
-  };
-
-  let rawStdout: string;
-  try {
-    const res = await exec("tailscale", ["status", "--json"], {
-      timeout: timeoutMs,
-      windowsHide: true,
-      ...(options.env ? { env: options.env } : {}),
-    });
-    rawStdout = res.stdout;
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException & { code?: string | number })?.code;
-    if (code === "ENOENT") return fallback;
-    // Tailscale CLI exists, but daemon may be stopped or logged out.
-    const stderr = typeof (err as { stderr?: unknown })?.stderr === "string" ? (err as { stderr: string }).stderr : "";
-    const stdout = typeof (err as { stdout?: unknown })?.stdout === "string" ? (err as { stdout: string }).stdout : "";
-    if (!stdout.trim()) {
-      return {
-        ...fallback,
-        installed: !/not found|enoent/i.test(stderr),
-      };
-    }
-    rawStdout = stdout;
-  }
-
-  let parsed: Record<string, unknown>;
-  try {
-    const obj = JSON.parse(rawStdout) as unknown;
-    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
-      return { ...fallback, installed: true };
-    }
-    parsed = obj as Record<string, unknown>;
-  } catch {
-    return { ...fallback, installed: true };
-  }
-
-  const backendState = typeof parsed.BackendState === "string" ? parsed.BackendState : "";
-  const selfObj =
-    parsed.Self && typeof parsed.Self === "object" && !Array.isArray(parsed.Self)
-      ? (parsed.Self as Record<string, unknown>)
-      : null;
-  const rawDns = typeof selfObj?.DNSName === "string" ? selfObj.DNSName.trim().replace(/\.+$/, "") : "";
-  const dnsName = rawDns || null;
-  const running = backendState === "Running" && selfObj?.Online !== false;
-  let suggestedOrigin: string | null = null;
-  let recommendedServePort: number | null = null;
-  let recommendedServeCommand: string | null = null;
-  if (running && dnsName && options.hostPort) {
-    let serveJson: unknown = null;
-    try {
-      const serveRes = await exec("tailscale", ["serve", "status", "--json"], {
-        timeout: timeoutMs,
-        windowsHide: true,
-        ...(options.env ? { env: options.env } : {}),
-      });
-      serveJson = JSON.parse(serveRes.stdout);
-      suggestedOrigin = findTailscaleOrigin(serveJson, dnsName.toLowerCase(), options.hostPort);
-    } catch {
-      // Serve is optional and can be unavailable while Tailscale itself is running.
-    }
-    if (suggestedOrigin === null) {
-      recommendedServePort = chooseAvailableServePort(collectUsedServePorts(serveJson));
-      recommendedServeCommand = `tailscale serve --bg --https=${recommendedServePort} http://127.0.0.1:${options.hostPort}`;
-    }
-  }
-
-  return {
-    installed: true,
-    running,
-    dnsName,
-    suggestedOrigin,
-    httpsServeActive: suggestedOrigin !== null,
-    ...(recommendedServePort !== null ? { recommendedServePort } : {}),
-    ...(recommendedServeCommand !== null ? { recommendedServeCommand } : {}),
-  };
+  return [...priorities]
+    .sort(([a, rankA], [b, rankB]) => rankA - rankB || a.localeCompare(b))
+    .map(([address]) => address);
 }
 
 function normalizeHttpOrigin(raw: string | null, fieldName: string, requireHttps: boolean): string | null {
@@ -476,6 +302,7 @@ export interface RemoteAccessServiceOptions {
   port: number;
   env?: NodeJS.ProcessEnv;
   now?: () => number;
+  identity?: HostIdentity;
   detectTailscale?: () => Promise<TailscaleDiscovery>;
   execTailscale?: ExecCommandFn;
   listLanIps?: () => string[];
@@ -496,7 +323,8 @@ export class RemoteAccessService {
   private boundPort: number;
   private readonly env: NodeJS.ProcessEnv;
   private readonly now: () => number;
-  private readonly detectTailscaleFn: () => Promise<TailscaleDiscovery>;
+  private readonly identity: HostIdentity | undefined;
+  private readonly detectTailscaleFn: () => Promise<TailscaleProbe>;
   private readonly execTailscaleFn: ExecCommandFn;
   private readonly listLanIpsFn: () => string[];
   private readonly provisionFetchFn: typeof fetch;
@@ -508,10 +336,12 @@ export class RemoteAccessService {
   private onRelayConfigChanged: (() => Promise<void> | void) | undefined;
   private onRelayPowerWake: (() => Promise<void> | void) | undefined;
   private lanListenerActive: boolean;
+  private boundLanIps: readonly string[] | undefined;
   private natTraversal = new AbortController();
   private readonly pathWatchers = new Set<() => void>();
   private nextPathHintAt = 0;
   private relayStatus: {
+    regions?: RelayRuntimeStatus["regions"];
     state: RelayRuntimeState;
     connected: boolean;
     error: string | null;
@@ -537,21 +367,28 @@ export class RemoteAccessService {
   private tokens: StoredRelayTokens;
   private cachedSecretValues: string[] | null = null;
   private unregisterRedactor: (() => void) | null = null;
-  private tailscaleCache: { value: TailscaleDiscovery; updatedAt: number } | null = null;
-  private tailscaleInFlight: { gen: number; promise: Promise<TailscaleDiscovery> } | null = null;
+  private tailscaleCache: { value: TailscaleProbe; updatedAt: number } | null = null;
+  private tailscaleInFlight: { gen: number; promise: Promise<TailscaleProbe> } | null = null;
   private tailscaleGen = 0;
+  private serveWrite = false;
+  private closed = false;
+  private bindingVersion = 0;
+  private serveBlocked = false;
+  private serveRetry: ReturnType<typeof setTimeout> | null = null;
 
   constructor(options: RemoteAccessServiceOptions) {
     this.db = options.db;
     this.dataDir = options.dataDir;
     this.hostId = options.hostId;
+    this.identity = options.identity;
     this.listenHost = options.listenHost;
     this.boundPort = options.port;
     this.lanListenerActive = !isLoopbackBindHost(options.listenHost);
     this.env = options.env ?? process.env;
     this.now = options.now ?? Date.now;
     this.detectTailscaleFn =
-      options.detectTailscale ?? (() => detectTailscaleStatus({ env: this.env, hostPort: this.boundPort }));
+      options.detectTailscale ??
+      (() => probeTailscale({ env: this.env, hostPort: this.boundPort, exec: this.execTailscaleFn }));
     this.execTailscaleFn =
       options.execTailscale ??
       ((file, args, opts) =>
@@ -570,6 +407,7 @@ export class RemoteAccessService {
     this.onLanEnabledChanged = options.onLanEnabledChanged;
     this.onRelayConfigChanged = options.onRelayConfigChanged;
     this.tokens = readStoredRelayTokens(this.dataDir);
+    this.serveBlocked = this.needsServeCheck(this.readStored());
     if (!this.readStored().allowNatTraversal) this.natTraversal.abort();
     this.unregisterRedactor = registerSecretRedactor(() => this.allSecretValues());
   }
@@ -598,6 +436,7 @@ export class RemoteAccessService {
 
   /** Re-syncs secondary LAN listeners, pokes outbound Relay WS for fast dead-socket recovery, and publishes fresh routes after OS power-wake or network switch. */
   refreshRuntimeOnPowerWake(): void {
+    this.checkServeAfterBind();
     if (this.getConfig().lanEnabled && isLoopbackBindHost(this.listenHost)) {
       void Promise.resolve(this.onLanEnabledChanged?.(true)).catch(() => {});
     }
@@ -620,15 +459,17 @@ export class RemoteAccessService {
     }
   }
 
-  setLanActive(active: boolean): void {
+  setLanActive(active: boolean, boundIps?: readonly string[]): void {
     const next = Boolean(active) || !isLoopbackBindHost(this.listenHost);
-    if (this.lanListenerActive === next) return;
+    if (this.lanListenerActive === next && this.boundLanIps?.join(",") === boundIps?.join(",")) return;
+    this.boundLanIps = boundIps?.slice();
     this.lanListenerActive = next;
     this.onRoutesChanged?.(this.effectiveDirectRoutes());
   }
 
   setRelayStatus(
     next: Partial<{
+      regions: RelayRuntimeStatus["regions"];
       state: RelayRuntimeState;
       connected: boolean;
       error: string | null;
@@ -643,6 +484,17 @@ export class RemoteAccessService {
   ): void {
     this.relayStatus = {
       ...this.relayStatus,
+      ...(next.hostPublicKey === null
+        ? {
+            regions: [],
+            edgeRegion: null,
+            edgeRttMs: null,
+            webAppUrl: null,
+            tier: null,
+            quotaState: null,
+            quotaResetAt: null,
+          }
+        : {}),
       ...next,
     };
   }
@@ -696,6 +548,7 @@ export class RemoteAccessService {
         : this.relayStatus.state;
     return {
       state: effectiveState,
+      ...(this.relayStatus.regions ? { regions: this.relayStatus.regions } : {}),
       connected: this.relayStatus.connected,
       error: this.relayStatus.error,
       hostId: this.hostId,
@@ -710,7 +563,11 @@ export class RemoteAccessService {
   }
 
   /** True when the Host is connected via a free-tier Relay (e.g. official Cloudflare Free Tier) requiring bandwidth/frame guardrails. */
-  isFreeRelayTier(): boolean {
+  isFreeRelayTier(request?: Request): boolean {
+    // An authenticated registration's current policy wins over a cached
+    // account entitlement. A grant does not change the carrier's quota.
+    const metered = request && relayRequestMetered(request);
+    if (metered !== undefined) return metered;
     if (this.isProRelayEntitledFn?.()) return false;
     if (this.relayStatus.tier) return this.relayStatus.tier === "free";
     return this.getConfig().relayMode === "official";
@@ -730,6 +587,7 @@ export class RemoteAccessService {
   private defaultStored(): StoredRemoteAccessConfig {
     return {
       lanEnabled: null,
+      lanPrivateOnly: false,
       lanOrigin: null,
       tailscaleOrigin: null,
       relayMode: "off",
@@ -748,13 +606,16 @@ export class RemoteAccessService {
     try {
       const parsed = JSON.parse(row.data) as Partial<StoredRemoteAccessConfig>;
       const defaults = this.defaultStored();
+      const managed = managedServeSchema.safeParse(parsed.managedServe);
       const relayMode: RelayMode =
         parsed.relayMode === "official" || parsed.relayMode === "self_hosted" || parsed.relayMode === "off"
           ? parsed.relayMode
           : defaults.relayMode;
       return {
         lanEnabled: typeof parsed.lanEnabled === "boolean" ? parsed.lanEnabled : defaults.lanEnabled,
+        lanPrivateOnly: parsed.lanPrivateOnly === true,
         lanOrigin: typeof parsed.lanOrigin === "string" ? parsed.lanOrigin : null,
+        ...(managed.success && managed.data.origin === parsed.tailscaleOrigin ? { managedServe: managed.data } : {}),
         tailscaleOrigin: typeof parsed.tailscaleOrigin === "string" ? parsed.tailscaleOrigin : null,
         relayMode,
         // Older records cannot distinguish an explicit opt-out from the old default.
@@ -931,12 +792,12 @@ export class RemoteAccessService {
       const parsed = HostRoute.safeParse({ kind: "lan", origin: cfg.lanOrigin });
       if (parsed.success) pushUnique(lanRoutes, parsed.data);
     }
-    if (cfg.tailscaleOrigin) {
+    if (cfg.tailscaleOrigin && !this.serveBlocked) {
       const parsed = HostRoute.safeParse({ kind: "tailscale", origin: cfg.tailscaleOrigin });
       if (parsed.success) pushUnique(tailscaleRoutes, parsed.data);
     }
     if (this.lanListenerActive && cfg.lanEnabled && this.boundPort > 0) {
-      const ips = this.listLanIpsFn();
+      const ips = this.boundLanIps ?? this.lanListenerIps();
       let addedAutoLan = 0;
       let addedAutoTs = 0;
       for (const ip of ips) {
@@ -964,16 +825,22 @@ export class RemoteAccessService {
   setBoundPort(port: number): void {
     if (!Number.isInteger(port) || port < 0 || port > 65535) return;
     if (this.boundPort !== port) {
-      this.tailscaleCache = null;
-      this.tailscaleInFlight = null;
-      this.tailscaleGen += 1;
+      this.invalidateServe();
+      this.bindingVersion++;
+      this.boundPort = port;
+      this.serveBlocked = this.needsServeCheck(this.readStored());
     }
-    this.boundPort = port;
+    this.checkServeAfterBind();
     this.onRoutesChanged?.(this.effectiveDirectRoutes());
   }
 
+  lanListenerIps(): string[] {
+    const ips = this.listLanIpsFn();
+    return this.readStored().lanPrivateOnly ? ips.filter(isPrivateOrLocalHostname) : ips;
+  }
+
   private lanInfo(): LanHostInfo {
-    const lanIps = this.listLanIpsFn();
+    const lanIps = this.boundLanIps?.slice() ?? this.lanListenerIps();
     const port = this.boundPort;
     const suggestedHttpUrls = port > 0 ? lanIps.map((ip) => `http://${ip}:${port}`) : [];
     return {
@@ -985,42 +852,123 @@ export class RemoteAccessService {
     };
   }
 
-  private async readTailscale(fresh = false): Promise<TailscaleDiscovery> {
-    const fallback: TailscaleDiscovery = {
-      installed: false,
-      running: false,
-      dnsName: null,
-      suggestedOrigin: null,
-      httpsServeActive: false,
-    };
-    const now = this.now();
-    if (!fresh && this.tailscaleCache && now - this.tailscaleCache.updatedAt < TAILSCALE_CACHE_TTL_MS) {
+  private invalidateServe(): void {
+    this.tailscaleCache = null;
+    this.tailscaleInFlight = null;
+    this.tailscaleGen++;
+  }
+
+  private setServeBlocked(blocked: boolean): void {
+    if (this.serveBlocked === blocked) return;
+    this.serveBlocked = blocked;
+    this.onRoutesChanged?.(this.effectiveDirectRoutes());
+  }
+
+  private needsServeCheck(stored: StoredRemoteAccessConfig): boolean {
+    // Embedded Hosts may never bind a local listener. Preserve operator-provided
+    // routes there, but always withhold a managed rule until it is verified.
+    return Boolean(
+      !this.envLocked().tailscaleOrigin &&
+        stored.tailscaleOrigin &&
+        (stored.managedServe ||
+          (this.boundPort > 0 && URL.parse(stored.tailscaleOrigin)?.hostname.endsWith(".ts.net"))),
+    );
+  }
+
+  private cancelServeRetry(): void {
+    if (this.serveRetry) clearTimeout(this.serveRetry);
+    this.serveRetry = null;
+  }
+
+  /** Only startup, a port change or wake may repair an existing Host-owned mapping in the background. */
+  private checkServeAfterBind(attempt = 0): void {
+    this.cancelServeRetry();
+    if (this.closed || this.serveWrite || !this.boundPort) return;
+    const stored = this.readStored();
+    if (!this.needsServeCheck(stored)) return;
+    const generation = this.bindingVersion;
+    void this.readTailscale(true)
+      .then(async (status) => {
+        if (generation !== this.bindingVersion || this.closed || this.serveWrite) return;
+        // The daemon or its certificate may still be starting. Retry only reads
+        // with unknown outcomes, never replay a failed Serve write blindly.
+        if (stored.managedServe && status.serveIssue === "unknown" && attempt < 2 && !this.serveRetry) {
+          this.serveRetry = setTimeout(() => this.checkServeAfterBind(attempt + 1), attempt ? 60_000 : 15_000);
+          this.serveRetry.unref();
+        }
+        if (status.serveIssue === "repairable") await this.runServeChange(undefined, true);
+      })
+      .catch(() => {
+        /* Keep the saved rule and expose the pending repair on the next status read. */
+      });
+  }
+
+  private async confirmServe(probe: TailscaleProbe, origin: string): Promise<boolean> {
+    const selfIp = probe.inventory?.selfIp;
+    // Older CLIs may omit Self.TailscaleIPs. Keep their config-only discovery.
+    if (!this.identity || !selfIp || !probe.dnsName?.toLowerCase().endsWith(".ts.net")) return true;
+    return (
+      new URL(origin).hostname === probe.dnsName.toLowerCase() && verifyServeIdentity(origin, selfIp, this.identity)
+    );
+  }
+
+  private async readTailscale(fresh = false): Promise<TailscaleProbe> {
+    if (!fresh && this.tailscaleCache && this.now() - this.tailscaleCache.updatedAt < TAILSCALE_CACHE_TTL_MS) {
       return this.tailscaleCache.value;
     }
-    if (!fresh && this.tailscaleInFlight) {
-      return this.tailscaleInFlight.promise;
-    }
+    if (this.tailscaleInFlight) return this.tailscaleInFlight.promise;
     const gen = ++this.tailscaleGen;
     const promise = Promise.resolve()
       .then(() => this.detectTailscaleFn())
-      .then((value) => {
-        if (gen >= this.tailscaleGen) {
-          this.tailscaleCache = { value, updatedAt: this.now() };
+      .catch(
+        (): TailscaleProbe => ({
+          installed: false,
+          running: false,
+          dnsName: null,
+          suggestedOrigin: null,
+          httpsServeActive: false,
+          serveIssue: "unknown",
+        }),
+      )
+      .then(async (probe) => {
+        if (gen !== this.tailscaleGen || this.closed)
+          throw new RemoteAccessError("tailscale_changed", "Tailscale settings changed. Check again.", 409);
+        const stored = this.readStored();
+        let value = this.envLocked().tailscaleOrigin
+          ? probe
+          : describeServe(probe, stored.tailscaleOrigin, stored.managedServe, this.hostId, this.boundPort);
+        if (value.suggestedOrigin && !(await this.confirmServe(value, value.suggestedOrigin))) {
+          value = { ...value, suggestedOrigin: null, httpsServeActive: false, serveIssue: "unknown" };
+        }
+        if (gen !== this.tailscaleGen || this.closed)
+          throw new RemoteAccessError("tailscale_changed", "Tailscale settings changed. Check again.", 409);
+        this.tailscaleCache = { value, updatedAt: this.now() };
+        if (value.serveIssue === "mismatch" || value.serveIssue === "missing" || value.serveIssue === "repairable")
+          this.setServeBlocked(true);
+        else if (
+          !this.serveWrite &&
+          !value.serveIssue &&
+          (!stored.managedServe || stored.tailscaleOrigin === value.suggestedOrigin)
+        ) {
+          this.cancelServeRetry();
+          this.setServeBlocked(false);
         }
         return value;
       })
-      .catch(() => fallback)
       .finally(() => {
-        if (this.tailscaleInFlight?.gen === gen) {
-          this.tailscaleInFlight = null;
-        }
+        if (this.tailscaleInFlight?.gen === gen) this.tailscaleInFlight = null;
       });
     this.tailscaleInFlight = { gen, promise };
     return promise;
   }
 
   async getStatus(options?: { fresh?: boolean }): Promise<RemoteAccessStatus> {
-    const tailscale = await this.readTailscale(options?.fresh === true);
+    const { inventory: _inventory, ...tailscale } = await this.readTailscale(options?.fresh === true);
+    return this.statusFrom(tailscale);
+  }
+
+  private statusFrom(tailscale: TailscaleDiscovery): RemoteAccessStatus {
+    const stored = this.readStored();
     return {
       config: this.getConfig(),
       envLocked: this.envLocked(),
@@ -1028,27 +976,54 @@ export class RemoteAccessService {
       lan: this.lanInfo(),
       relay: this.getRelayStatus(),
       officialRelayAvailable: isOfficialRelayAvailable(this.env),
-      relaySetupPending: this.relaySetupPending(),
+      relaySetupPending: this.relaySetupPending(stored),
+      lanSetupPending: this.lanSetupPending(stored),
     };
   }
 
-  private relaySetupPending(): boolean {
-    const stored = this.readStored();
+  private lanSetupPending(stored: StoredRemoteAccessConfig): boolean {
+    const locked = this.envLocked();
+    return (
+      isLoopbackBindHost(this.listenHost) &&
+      stored.lanEnabled === null &&
+      !stored.lanOrigin &&
+      !stored.tailscaleOrigin &&
+      !locked.lanOrigin &&
+      !locked.tailscaleOrigin &&
+      this.relayUnconfigured(stored)
+    );
+  }
+
+  private assertLanSetupPending(stored: StoredRemoteAccessConfig): void {
+    if (!this.lanSetupPending(stored)) {
+      throw new RemoteAccessError("lan_setup_changed", "Network settings changed. Review the current routes.", 409);
+    }
+  }
+
+  private relaySetupPending(stored = this.readStored()): boolean {
+    return isOfficialRelayAvailable(this.env) && this.relayUnconfigured(stored);
+  }
+
+  private relayUnconfigured(stored: StoredRemoteAccessConfig): boolean {
     return (
       !stored.relayChoiceMade &&
       stored.relayMode === "off" &&
       !stored.relayUrl &&
       !this.tokens.accessToken &&
       !this.tokens.registrationToken &&
-      !this.envLocked().relay &&
-      isOfficialRelayAvailable(this.env)
+      !this.envLocked().relay
     );
   }
 
-  private assertPendingSetup(input: RelayProvisionInput): void {
+  private assertPendingSetup(input: RelayProvisionInput, stored = this.readStored()): void {
+    if (input.setupLan !== undefined) {
+      if (!input.onlyIfPending)
+        throw new RemoteAccessError("invalid_lan_setup", "LAN setup requires first-use enrollment.");
+      this.assertLanSetupPending(stored);
+    }
     if (
       input.onlyIfPending &&
-      (input.relayMode !== "official" || input.relayUrl || input.enrollmentKey || !this.relaySetupPending())
+      (input.relayMode !== "official" || input.relayUrl || input.enrollmentKey || !this.relaySetupPending(stored))
     ) {
       throw new RemoteAccessError(
         "relay_setup_changed",
@@ -1182,8 +1157,8 @@ export class RemoteAccessService {
     }
 
     // Registration awaits the network. A later opt-out or manual setup wins.
-    this.assertPendingSetup(parsed);
     const current = this.readStored();
+    this.assertPendingSetup(parsed, current);
     const nextTokens: StoredRelayTokens = { registrationToken, accessToken };
     writeStoredRelayTokens(this.dataDir, nextTokens);
     this.tokens = nextTokens;
@@ -1191,6 +1166,7 @@ export class RemoteAccessService {
 
     const next: StoredRemoteAccessConfig = {
       ...current,
+      ...(parsed.setupLan !== undefined ? { lanEnabled: parsed.setupLan, lanPrivateOnly: parsed.setupLan } : {}),
       relayMode: parsed.relayMode,
       relayChoiceMade: true,
       relayUrl,
@@ -1209,6 +1185,7 @@ export class RemoteAccessService {
       quotaState: "ok",
       quotaResetAt: null,
     });
+    if (parsed.setupLan) await this.onLanEnabledChanged?.(true);
     if (this.onRelayConfigChanged) {
       await this.onRelayConfigChanged();
     }
@@ -1216,80 +1193,161 @@ export class RemoteAccessService {
   }
 
   async enableTailscaleServe(rawInput?: TailscaleServeEnableInput): Promise<RemoteAccessStatus> {
-    const locked = this.envLocked();
-    if (locked.tailscaleOrigin) {
+    const { port } = TailscaleServeEnableInput.parse(rawInput ?? {});
+    return this.runServeChange(port, false);
+  }
+
+  private async runServeChange(port: number | undefined, auto: boolean): Promise<RemoteAccessStatus> {
+    if (this.serveWrite) throw new RemoteAccessError("tailscale_busy", "A Serve update is already in progress", 409);
+    const version = this.bindingVersion;
+    this.cancelServeRetry();
+    this.serveWrite = true;
+    try {
+      return await this.applyServe(port, auto);
+    } finally {
+      this.serveWrite = false;
+      if (version !== this.bindingVersion) this.checkServeAfterBind();
+    }
+  }
+
+  private async applyServe(requested: number | undefined, auto: boolean): Promise<RemoteAccessStatus> {
+    if (this.envLocked().tailscaleOrigin) {
       throw new RemoteAccessError(
         "env_locked",
         "Tailscale origin is locked by environment variables on this Host",
         409,
       );
     }
-    if (this.boundPort <= 0) {
-      throw new RemoteAccessError("host_port_unavailable", "Host HTTP port is not ready yet", 503);
-    }
-    const parsed = TailscaleServeEnableInput.parse(rawInput ?? {});
+    const port = this.boundPort;
+    const version = this.bindingVersion;
+    const checkCurrent = () => {
+      if (this.closed || version !== this.bindingVersion || this.envLocked().tailscaleOrigin)
+        throw new RemoteAccessError("tailscale_changed", "Host port or network settings changed. Check again.", 409);
+    };
+    checkCurrent();
+    if (!port) throw new RemoteAccessError("host_port_unavailable", "Host HTTP port is not ready yet", 503);
     const ts = await this.readTailscale(true);
-    if (!ts.installed) {
+    checkCurrent();
+    if (ts.serveIssue === "unknown")
+      throw new RemoteAccessError(
+        "tailscale_serve_unknown",
+        "Cannot read Serve configuration. Check again before making changes.",
+        503,
+      );
+    if (!ts.installed)
       throw new RemoteAccessError("tailscale_not_installed", "Tailscale CLI is not installed on this Host", 400);
-    }
-    if (!ts.running || !ts.dnsName) {
+    if (!ts.running || !ts.dnsName)
       throw new RemoteAccessError("tailscale_not_running", "Tailscale is not running or signed in on this Host", 400);
-    }
-
-    let origin: string;
-    if (ts.httpsServeActive && ts.suggestedOrigin && parsed.port === undefined) {
-      origin = ts.suggestedOrigin;
-    } else {
-      const targetPort = parsed.port ?? ts.recommendedServePort ?? 8443;
-      try {
-        await this.execTailscaleFn(
-          "tailscale",
-          ["serve", "--bg", `--https=${targetPort}`, `http://127.0.0.1:${this.boundPort}`],
-          {
-            timeout: 15_000,
-            windowsHide: true,
-            env: this.env,
-          },
-        );
-      } catch (err) {
-        const stderr =
-          typeof (err as { stderr?: unknown })?.stderr === "string"
-            ? stripAnsiText((err as { stderr: string }).stderr)
-            : "";
-        const stdout =
-          typeof (err as { stdout?: unknown })?.stdout === "string"
-            ? stripAnsiText((err as { stdout: string }).stdout)
-            : "";
-        const raw = stderr || stdout || (err instanceof Error ? err.message : String(err));
-        const concise = raw.replace(/\s+/g, " ").trim().slice(0, 280);
-        throw new RemoteAccessError("tailscale_serve_failed", concise || "Failed to enable Tailscale HTTPS Serve", 503);
-      }
-      this.tailscaleCache = null;
-      const refreshed = await this.readTailscale(true);
-      origin =
-        refreshed.suggestedOrigin ??
-        (targetPort === 443 ? `https://${ts.dnsName}` : `https://${ts.dnsName}:${targetPort}`);
-    }
-
-    const normalized = normalizeHttpOrigin(origin, "Tailscale origin", true);
     const current = this.readStored();
-    this.writeStored({ ...current, tailscaleOrigin: normalized });
-    this.tailscaleCache = null;
+    const repair = ts.serveIssue === "repairable" && requested === undefined;
+    if (auto && !repair) return this.getStatus();
+    const existing = requested === undefined && ts.httpsServeActive ? ts.suggestedOrigin : null;
+    const reuse = repair ? current.tailscaleOrigin : existing;
+    const target = reuse ? Number(new URL(reuse).port || 443) : (requested ?? ts.recommendedServePort);
+    if (!target)
+      throw new RemoteAccessError(
+        "tailscale_serve_unavailable",
+        "No unused Serve port is available. Check the existing mappings.",
+        409,
+      );
+    const origin = normalizeHttpOrigin(`https://${ts.dnsName}:${target}`, "Tailscale origin", true);
+    if (!origin) throw new RemoteAccessError("tailscale_serve_unknown", "Invalid Serve origin", 503);
+    let checked = ts;
+    const matched = mapsHost(ts, origin, port);
+    if (!matched) {
+      if (!repair && (ts.inventory ? ts.inventory.used.has(target) : ts.recommendedServePort !== target))
+        throw new RemoteAccessError("tailscale_serve_busy", "The requested Serve port is already in use", 409);
+      try {
+        await this.execTailscaleFn("tailscale", ["serve", "--bg", `--https=${target}`, `http://127.0.0.1:${port}`], {
+          timeout: 15_000,
+          windowsHide: true,
+          env: this.env,
+        });
+      } catch (err) {
+        const { stderr, stdout } = err as { stderr?: unknown; stdout?: unknown };
+        const message = [stderr, stdout].find((x): x is string => typeof x === "string" && x.trim() !== "");
+        const concise = message ? stripAnsiText(message).replace(/\s+/g, " ").trim().slice(0, 280) : "";
+        throw new RemoteAccessError("tailscale_serve_failed", concise || "Failed to enable Tailscale HTTPS Serve", 503);
+      } finally {
+        this.invalidateServe();
+      }
+      checkCurrent();
+      checked = await this.readTailscale(true);
+      checkCurrent();
+      if (
+        !mapsHost(checked, origin, port) ||
+        checked.inventory?.nodeId !== ts.inventory?.nodeId ||
+        (repair && !canManage(checked, origin, port))
+      )
+        throw new RemoteAccessError(
+          "tailscale_serve_unverified",
+          "Serve did not confirm the requested Host and port. Check the mapping.",
+          503,
+        );
+    }
+    if (
+      checked.serveIssue === "unknown" ||
+      (checked.suggestedOrigin !== origin && !(await this.confirmServe(checked, origin)))
+    ) {
+      throw new RemoteAccessError(
+        "tailscale_serve_unverified",
+        "Cannot confirm the Host behind this HTTPS address",
+        503,
+      );
+    }
+    checkCurrent();
+    const next = this.readStored();
+    const owned =
+      !matched ||
+      (next.managedServe?.hostId === this.hostId &&
+        next.managedServe.origin === origin &&
+        next.managedServe.nodeId === checked.inventory?.nodeId);
+    next.tailscaleOrigin = origin;
+    if (owned && checked.inventory?.nodeId && canManage(checked, origin, port)) {
+      next.managedServe = {
+        origin,
+        hostId: this.hostId,
+        nodeId: checked.inventory.nodeId,
+        targetPort: port,
+        verifiedAt: this.now(),
+      };
+    } else delete next.managedServe;
+    this.writeStored(next);
+    this.serveBlocked = false;
+    this.invalidateServe();
     this.onRoutesChanged?.(this.effectiveDirectRoutes());
-    return this.getStatus({ fresh: true });
+    return this.statusFrom({
+      installed: true,
+      running: true,
+      dnsName: ts.dnsName,
+      httpsServeActive: true,
+      suggestedOrigin: origin,
+    });
   }
 
   async update(rawInput: RemoteAccessConfigUpdate): Promise<RemoteAccessStatus> {
     const patch = RemoteAccessConfigUpdate.parse(rawInput);
     const current = this.readStored();
     const locked = this.envLocked();
-    const updatesLan = patch.lanEnabled !== undefined || (patch.lanOrigin !== undefined && !locked.lanOrigin);
+    if (patch.setupLan !== undefined) {
+      if (patch.lanEnabled !== undefined || patch.lanOrigin !== undefined) {
+        throw new RemoteAccessError("invalid_lan_setup", "Choose either first-use or manual LAN settings.");
+      }
+      this.assertLanSetupPending(current);
+    }
+    const updatesLan =
+      patch.setupLan !== undefined ||
+      patch.lanEnabled !== undefined ||
+      (patch.lanOrigin !== undefined && !locked.lanOrigin);
     const wasLanEnabled = updatesLan ? this.getConfig().lanEnabled : undefined;
 
     const next: StoredRemoteAccessConfig = { ...current };
     let relayChanged = false;
 
-    if (patch.lanEnabled !== undefined) {
+    if (patch.setupLan !== undefined) {
+      next.lanEnabled = patch.setupLan;
+      next.lanPrivateOnly = patch.setupLan;
+    } else if (patch.lanEnabled !== undefined) {
       next.lanEnabled = patch.lanEnabled;
     }
     if (patch.allowNatTraversal !== undefined) next.allowNatTraversal = patch.allowNatTraversal;
@@ -1297,7 +1355,9 @@ export class RemoteAccessService {
       next.lanOrigin = normalizeHttpOrigin(patch.lanOrigin, "LAN origin", false);
     }
     if (patch.tailscaleOrigin !== undefined && !locked.tailscaleOrigin) {
+      if (this.serveWrite) throw new RemoteAccessError("tailscale_busy", "A Serve update is already in progress", 409);
       next.tailscaleOrigin = normalizeHttpOrigin(patch.tailscaleOrigin, "Tailscale origin", true);
+      delete next.managedServe;
     }
     if (!locked.relay) {
       if (patch.relayMode !== undefined) {
@@ -1371,6 +1431,12 @@ export class RemoteAccessService {
     }
 
     this.writeStored(next);
+    if (patch.tailscaleOrigin !== undefined && !locked.tailscaleOrigin) {
+      this.bindingVersion++;
+      this.cancelServeRetry();
+      this.serveBlocked = this.needsServeCheck(next);
+      this.invalidateServe();
+    }
     const traversalWasAllowed = !this.natTraversal.signal.aborted;
     if (next.allowNatTraversal !== traversalWasAllowed) {
       if (next.allowNatTraversal) this.natTraversal = new AbortController();
@@ -1387,13 +1453,12 @@ export class RemoteAccessService {
     if (relayChanged && this.onRelayConfigChanged) {
       await this.onRelayConfigChanged();
     }
-    if (patch.tailscaleOrigin !== undefined) {
-      this.tailscaleCache = null;
-    }
     return this.getStatus(patch.tailscaleOrigin !== undefined ? { fresh: true } : undefined);
   }
 
   close(): void {
+    this.closed = true;
+    this.cancelServeRetry();
     this.natTraversal.abort();
     this.tailscaleCache = null;
     this.tailscaleInFlight = null;

@@ -183,11 +183,12 @@ export class WorkspaceServiceProxy {
     } = {},
   ) {
     this.now = options.now ?? Date.now;
-    this.publicBaseDomain =
-      options.publicBaseDomain
-        ?.trim()
-        .toLowerCase()
-        .replace(/^\.+|\.+$/g, "") || null;
+    const domain = options.publicBaseDomain?.trim().toLowerCase() ?? "";
+    let start = 0;
+    let end = domain.length;
+    while (domain[start] === ".") start++;
+    while (end > start && domain[end - 1] === ".") end--;
+    this.publicBaseDomain = domain.slice(start, end) || null;
     this.isReservedPort = options.isReservedPort ?? (() => false);
   }
 

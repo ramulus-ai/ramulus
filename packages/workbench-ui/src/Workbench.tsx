@@ -1,6 +1,12 @@
 // <Workbench store platform />: the shared Workbench mounted by Desktop, Mobile and Web/H5.
 
-import { consumePendingOAuthPkce, createCloudClient, type HostStore, loadStoredCloudSession } from "@ramulus/client";
+import {
+  cloudLoginKey,
+  consumePendingOAuthPkce,
+  createCloudClient,
+  type HostStore,
+  loadStoredCloudSession,
+} from "@ramulus/client";
 import {
   type CompanionMessageRef,
   companionPreviewText,
@@ -28,23 +34,30 @@ import {
 } from "react";
 import { createRoot } from "react-dom/client";
 import { resolveCompanionFromList, toCompanionRef } from "./companion/companion-ref.ts";
-import { openCompanionViewTab } from "./companion/keys.ts";
+import { openCompanionNotification, openCompanionViewTab } from "./companion/keys.ts";
 import { findDeepLinkAgent, openCompanionMessageRef } from "./companion/open-ref.ts";
 import { pairCodeFromLocation, reconnectPairedHost } from "./connection-helpers.ts";
 import { companionDestination } from "./destinations/companion.tsx";
 import { computerDestination } from "./destinations/computer/index.tsx";
 import { historyDestination } from "./destinations/history.tsx";
 import { libraryDestination } from "./destinations/library.tsx";
+import { magpieDestination } from "./destinations/magpie.tsx";
 import { plansDestination } from "./destinations/plans.tsx";
+import { pluginsDestination } from "./destinations/plugins.tsx";
 import { specDestination } from "./destinations/spec.tsx";
 import { HostProvider, runCommand, useHostStore, useHostTree } from "./host.tsx";
 import { I18nProvider, useResolvedLocale, useT } from "./i18n.tsx";
 import { useStableAgents } from "./model/agent-projection.ts";
+import { cloudDistribution } from "./model/cloud-scope.ts";
+import { isVirtualFileRoot } from "./model/file-reference.ts";
 import { purgeGitHubAvatars } from "./model/github-avatar.ts";
+import { quickEntryCatalog, quickEntryCompanions, quickEntryConfig, quickEntryWorkspace } from "./model/quick-entry.ts";
 import { findDeepLinkCompanion, findDeepLinkSchedule, openRamulusUri } from "./model/ramulus-navigation.ts";
+import { useSettingsControl } from "./model/settings-control.ts";
 import {
   bindLocalHostToCloudOnce,
   broadcastCloudAuthUpdated,
+  publishCloudLogin,
   refreshCloudDirectoryAndHeal,
   useCloudDirectoryRouteHealing,
 } from "./model/use-cloud-account.ts";
@@ -64,6 +77,7 @@ import {
   type WorkbenchPlatform,
 } from "./platform.ts";
 import { registerActivePlatform } from "./platform-io.ts";
+import { pluginPreview, storeBuild } from "./plugins/channel.ts";
 import { SettingsPending } from "./settings/SettingsPending.tsx";
 import { createShellApi, DRAFT_PREFIX, draftKey, observeArchivedAgentTabs, type ShellApi } from "./shell/api.ts";
 import { resolveDisplayScale, ShellContext, setActiveCssZoom, syncViewportNow, useFormTier } from "./shell/context.ts";
@@ -90,6 +104,7 @@ import {
   resolveUiFontStack,
 } from "./state/typography.ts";
 import {
+  composerOf,
   createUiStore,
   type DestId,
   deriveCustomThemeTokens,
@@ -111,6 +126,7 @@ import {
   registerSystemChromeBridge,
   resolveEffectivePalette,
   syncSystemChromeColor,
+  withPluginThemes,
 } from "./theme-transition.ts";
 import { BackdropPhoto } from "./ui/BackdropPhoto.tsx";
 import { ErrorBoundary } from "./ui/errors.tsx";
@@ -123,6 +139,7 @@ import { clearFileSessions } from "./workbench/model/file-sessions.ts";
 import { ImageLightboxProvider } from "./workbench/rich/ImageLightbox.tsx";
 import { MediaPreviewProvider } from "./workbench/rich/MediaPreviewOverlay.tsx";
 import { mediaUrlPool } from "./workbench/rich/media-pool.ts";
+import { useTeamDevices } from "./workbench/teams/sessions.ts";
 import { isWindowInactive, subscribeWindowInactive } from "./workbench/use-now.ts";
 
 export interface WorkbenchProps {
@@ -142,11 +159,14 @@ export interface WorkbenchProps {
   autoOnboard?: boolean;
 }
 
-const Onboarding = deferredSurface(() =>
-  import("./onboarding/Onboarding.tsx").then((m) => ({ default: m.Onboarding })),
+const Onboarding = deferredSurface(
+  () => import("./onboarding/Onboarding.tsx").then((m) => ({ default: m.Onboarding })),
+  null,
 );
-const NightlyFirstRun = deferredSurface(() =>
-  import("./onboarding/NightlyFirstRun.tsx").then((m) => ({ default: m.NightlyFirstRun })),
+// This only opens a dialog. A full-height Suspense fallback would push the shell below the viewport.
+const NightlyFirstRun = deferredSurface(
+  () => import("./onboarding/NightlyFirstRun.tsx").then((m) => ({ default: m.NightlyFirstRun })),
+  null,
 );
 const PairingScreen = deferredSurface(() => import("./connection.tsx").then((m) => ({ default: m.PairingScreen })));
 const PairRoute = deferredSurface(() => import("./connection.tsx").then((m) => ({ default: m.PairRoute })));
@@ -163,12 +183,14 @@ export const preloadSettings = (): Promise<void> => Settings.preload();
 
 const destinations = {
   workbench: workbenchDest(),
+  plugins: pluginsDestination,
   computer: computerDestination,
   companion: companionDestination,
   history: historyDestination,
   plans: plansDestination,
   spec: specDestination,
   library: libraryDestination,
+  magpie: magpieDestination,
 } satisfies Record<DestId, DestDef>;
 
 function contrastTextForHex(hex: string): string {
@@ -192,9 +214,22 @@ function headerHeightForDensity(density: "compact" | "standard" | "comfortable")
   return density === "compact" ? 40 : density === "comfortable" ? 48 : 44;
 }
 
+const PluginThemeSync = storeBuild
+  ? null
+  : deferredSurface(() => import("./plugins/PluginThemes.tsx").then((m) => ({ default: m.PluginThemeSync })), null);
+
+function ThemeCatalog() {
+  const needed = useUi((s) =>
+    Boolean(s.settings === "appearance" || s.dest === "plugins" || s.prefs.pluginThemeId || s.prefs.darkPluginThemeId),
+  );
+  return needed && PluginThemeSync ? <PluginThemeSync /> : null;
+}
+
 /** Applies palette, dual dark palette, accent tint, 4-role typography, density, display scale, reading width, and system chrome to :root. */
 function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform; persistBootCache: boolean }) {
-  const prefs = useUi((s) => s.prefs);
+  const personal = useUi((s) => s.prefs);
+  const pluginThemes = useUi((s) => s.pluginThemes);
+  const prefs = useMemo(() => withPluginThemes(personal, pluginThemes), [personal, pluginThemes]);
   const theme = prefs.theme;
   const darkTheme = prefs.darkTheme;
   const customThemes = prefs.customThemes;
@@ -212,7 +247,8 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
   const mobile = useFormTier() === "mobile";
   const stageGlass = mobile ? null : prefs.stageGlass;
   const darkStageGlass = mobile ? null : prefs.darkStageGlass;
-  const backdrop = prefs.backdrop;
+  const setMica = platform.window?.setMica;
+  const backdrop = prefs.backdrop === "mica" && !setMica ? "none" : prefs.backdrop;
   const stageScale = prefs.stageScale;
   const { appearance: observedAppearance } = useResolvedTheme();
   const resolvedAppearance: "light" | "dark" =
@@ -301,6 +337,30 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
   const nativeActive = translucency && (surfaceGlass > 0 || stageGlassUnit > 0);
   const backdropActive =
     !reducedTransparency && !nativeActive && backdrop !== "none" && (surfaceGlass > 0 || stageGlassUnit > 0);
+  const requestMica = backdropActive && backdrop === "mica";
+  const windowBackground =
+    activeCustomTokens?.sidebar ??
+    PALETTE_CHROME_COLORS[resolveEffectivePalette(theme, darkTheme, resolvedAppearance)][resolvedAppearance].sidebar;
+
+  // Keep the fallback canvas until DWM is ready. A late acknowledgement
+  // must never reveal the desktop behind a different preset or an opaque frame.
+  useLayoutEffect(() => {
+    if (!setMica) return;
+    const root = document.documentElement;
+    let current = true;
+    void setMica(requestMica, windowBackground).then(
+      (active) => {
+        if (current) root.toggleAttribute("data-mica", requestMica && active);
+      },
+      () => {
+        if (current) root.removeAttribute("data-mica");
+      },
+    );
+    return () => {
+      current = false;
+      root.removeAttribute("data-mica");
+    };
+  }, [setMica, requestMica, windowBackground]);
 
   useLayoutEffect(() => {
     const root = document.documentElement;
@@ -353,41 +413,26 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
     root.dataset.readingWidth = typography.readingWidth;
     root.dataset.codeLigatures = typography.codeLigatures ? "on" : "off";
     root.dataset.fontSmoothing = fontSmoothing;
-    if (activeCustomTokens) {
-      delete root.dataset.accentCustom;
-      root.style.removeProperty("--accent-custom");
-      root.style.removeProperty("--accent-custom-text");
-      if (activeCustomTokens.isAchromaticAccent) {
-        root.dataset.accentMono = "true";
-      } else {
-        delete root.dataset.accentMono;
-      }
-    } else if (accentColor) {
-      root.dataset.accentCustom = "true";
-      if (isAchromaticHex(accentColor)) {
-        root.dataset.accentMono = "true";
-      } else {
-        delete root.dataset.accentMono;
-      }
+  }, [textScale, stageScale, typography, locale, editorFontSize, editorLineHeight, fontSmoothing]);
+
+  const customAccentMono = activeCustomTokens?.isAchromaticAccent;
+  useLayoutEffect(() => {
+    const root = document.documentElement;
+    if (customAccentMono === undefined && accentColor) {
+      if (root.dataset.accentCustom !== "true") root.dataset.accentCustom = "true";
       root.style.setProperty("--accent-custom", accentColor);
       root.style.setProperty("--accent-custom-text", contrastTextForHex(accentColor));
     } else {
       delete root.dataset.accentCustom;
-      delete root.dataset.accentMono;
       root.style.removeProperty("--accent-custom");
       root.style.removeProperty("--accent-custom-text");
     }
-  }, [
-    textScale,
-    stageScale,
-    typography,
-    locale,
-    editorFontSize,
-    editorLineHeight,
-    fontSmoothing,
-    accentColor,
-    activeCustomTokens,
-  ]);
+    if (customAccentMono ?? (accentColor && isAchromaticHex(accentColor))) {
+      if (root.dataset.accentMono !== "true") root.dataset.accentMono = "true";
+    } else {
+      delete root.dataset.accentMono;
+    }
+  }, [accentColor, customAccentMono]);
 
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
@@ -434,11 +479,35 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
 
   useLayoutEffect(() => {
     const root = document.documentElement;
-    const customChrome = applyCustomThemeToDocument(root, prefsRef.current, resolvedAppearance);
+    const customChrome = applyCustomThemeToDocument(
+      root,
+      { customThemes, customThemeId, darkCustomThemeId, darkTheme },
+      resolvedAppearance,
+    );
     const effective = resolveEffectivePalette(theme, darkTheme, resolvedAppearance);
     syncSystemChromeColor(root, effective, resolvedAppearance, customChrome);
-    if (persistBootCache) syncCustomThemeBootCache(lightCustomPreset, darkCustomPreset);
-  }, [resolvedAppearance, lightCustomPreset, darkCustomPreset, theme, darkTheme, persistBootCache]);
+  }, [resolvedAppearance, customThemes, customThemeId, darkCustomThemeId, theme, darkTheme]);
+
+  // Never cache plugin colors across authorization or Host changes.
+  useLayoutEffect(() => {
+    if (!persistBootCache) return;
+    syncCustomThemeBootCache(
+      resolveActiveCustomThemePreset(
+        personal.customThemes,
+        personal.customThemeId,
+        personal.darkCustomThemeId,
+        dualPalette,
+        "light",
+      ),
+      resolveActiveCustomThemePreset(
+        personal.customThemes,
+        personal.customThemeId,
+        personal.darkCustomThemeId,
+        dualPalette,
+        "dark",
+      ),
+    );
+  }, [personal.customThemes, personal.customThemeId, personal.darkCustomThemeId, dualPalette, persistBootCache]);
 
   // Lazy-load only the bundled variable fonts actively selected in typography preferences.
   const bundledFontKey = requiredBundledFonts(typography).join(",");
@@ -450,8 +519,7 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
   // Request the matching native material in the same commit as the CSS tints.
   useLayoutEffect(() => {
     if (!setWindowTranslucency || !translucency) return;
-    const effective = resolveEffectivePalette(theme, darkTheme, resolvedAppearance);
-    const bgColor = activeCustomTokens?.sidebar ?? PALETTE_CHROME_COLORS[effective][resolvedAppearance].sidebar;
+    const bgColor = windowBackground;
     const prev = lastTranslucencySyncRef.current;
     if (prev && prev.enabled === nativeActive && prev.bgColor === bgColor) return;
     const request = { enabled: nativeActive, bgColor };
@@ -459,7 +527,7 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
     void Promise.resolve(setWindowTranslucency(nativeActive, bgColor)).catch(() => {
       if (lastTranslucencySyncRef.current === request) lastTranslucencySyncRef.current = null;
     });
-  }, [setWindowTranslucency, translucency, nativeActive, theme, darkTheme, resolvedAppearance, activeCustomTokens]);
+  }, [setWindowTranslucency, translucency, nativeActive, windowBackground]);
 
   useEffect(() => {
     if (!setWindowAppearance) return;
@@ -514,7 +582,9 @@ function ThemeSync({ platform, persistBootCache }: { platform: WorkbenchPlatform
     };
   }, []);
 
-  return (nativeActive || backdropActive) && backdrop === "custom" ? <BackdropPhoto native={nativeActive} /> : null;
+  return (nativeActive || backdropActive) && backdrop === "custom" ? (
+    <BackdropPhoto native={nativeActive} cacheBlur={platform.kind === "desktop" && !translucency} />
+  ) : null;
 }
 
 type DeepLinkDetail = {
@@ -524,6 +594,8 @@ type DeepLinkDetail = {
   hostId?: string;
   agentId?: string;
   companionId?: string;
+  matterId?: string;
+  matterSlug?: string;
   scheduleId?: string;
   notificationId?: string;
   cloudAuthCode?: string;
@@ -539,7 +611,7 @@ export function normalizeDeepLink(detail: DeepLinkDetail): DeepLinkDetail {
     detail.agentId ||
     detail.companionId ||
     detail.scheduleId ||
-    detail.hostId ||
+    (detail.hostId && !detail.notificationId) ||
     detail.pairCode ||
     !detail.url
   ) {
@@ -547,6 +619,21 @@ export function normalizeDeepLink(detail: DeepLinkDetail): DeepLinkDetail {
   }
   const parsed = parseRamulusUri(detail.url);
   if (!parsed) return detail;
+  // A notification can carry the Companion only in its matter link. Plain
+  // matter links still go through the regular navigator to the Matters page.
+  if (
+    detail.notificationId &&
+    (parsed.kind === "matter" || parsed.kind === "companion") &&
+    parsed.companionId &&
+    (!detail.hostId || !parsed.hostId || detail.hostId === parsed.hostId)
+  ) {
+    return {
+      ...detail,
+      companionId: parsed.companionId,
+      ...(parsed.hostId ? { hostId: parsed.hostId } : {}),
+    };
+  }
+  if (detail.hostId) return detail;
   switch (parsed.kind) {
     case "pair":
       return { ...detail, pairCode: parsed.code };
@@ -668,8 +755,8 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
     });
   }, [api, pendingAgentDeepLinkRef, store]);
 
-  // Desktop shows individual tray items. Only mobile and web publish an app icon count.
-  const setBadge = platform.kind === "desktop" ? undefined : platform.notifications?.setBadgeCount;
+  // Demo and fixture data must never set or clear the real app icon, even on unmount.
+  const setBadge = api.synthetic || platform.kind === "desktop" ? undefined : platform.notifications?.setBadgeCount;
   const updateTrayState = platform.desktop?.updateTrayState;
   const trayProjects = useHostTree((s) => (updateTrayState ? s.projects : undefined));
   const setDesktopLocale = platform.desktop?.setLocale;
@@ -679,14 +766,21 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   const companionTurns = useHostTree((s) => s.companionTurns);
   const notifications = useHostTree((s) => s.notifications);
   const host = useHostTree((s) => s.host);
+  useSettingsControl(api);
+  useTeamDevices(api);
   const localePref = useUi((s) => s.prefs.locale);
   const locale = useResolvedLocale(localePref);
   const notifPrefs = useUi((s) => s.prefs.notifications);
   const trayTheme = useUi((s) => s.prefs.theme);
   const trayDarkTheme = useUi((s) => s.prefs.darkTheme);
-  const trayCustomThemes = useUi((s) => s.prefs.customThemes);
-  const trayCustomThemeId = useUi((s) => s.prefs.customThemeId);
-  const trayDarkCustomThemeId = useUi((s) => s.prefs.darkCustomThemeId);
+  const trayPersonalThemes = useUi((s) => s.prefs.customThemes);
+  const trayPluginThemes = useUi((s) => s.pluginThemes);
+  const trayCustomThemes = useMemo(
+    () => [...trayPersonalThemes, ...trayPluginThemes],
+    [trayPersonalThemes, trayPluginThemes],
+  );
+  const trayCustomThemeId = useUi((s) => withPluginThemes(s.prefs, s.pluginThemes).customThemeId);
+  const trayDarkCustomThemeId = useUi((s) => withPluginThemes(s.prefs, s.pluginThemes).darkCustomThemeId);
   const trayGlass = useUi((s) => s.prefs.glass);
   const trayDarkGlass = useUi((s) => s.prefs.darkGlass);
   const trayVoiceShortcut = useShortcutChord("voice-dictate");
@@ -1026,7 +1120,7 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
   // Sync portable preferences with Host, run independent Layer 1 Cloud Host route self-healing,
   // run optional Layer 2 Zero-Knowledge E2EE Cloud Sync, and dispatch notifications.
   usePreferencesSync(store, ui, platform);
-  useCloudDirectoryRouteHealing(store, isRemoteOnlyPlatform(platform), platform.distribution === "nightly");
+  useCloudDirectoryRouteHealing(store, isRemoteOnlyPlatform(platform), cloudDistribution(platform));
   useCloudE2eeSync(store, ui, platform);
   useAgentNotifications(
     platform,
@@ -1035,17 +1129,13 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
       const matched = findDeepLinkAgent(store, agentId, hostId);
       api.openTab(`agent:${matched?.id ?? agentId}`, { dest: "workbench" });
     },
-    (companion) => {
-      const matched =
-        "dataEpoch" in companion
-          ? companion
-          : companion.companionId && findDeepLinkCompanion(store, companion.companionId, companion.hostId);
+    (target) => {
+      const matched = target.companionId && findDeepLinkCompanion(store, target.companionId, target.hostId);
       if (!matched) {
         api.go("companion");
         return;
       }
-      ui.getState().set(() => ({ selectedCompanionRef: toCompanionRef(matched) }));
-      openCompanionViewTab(api, "talk", { companionId: matched.companionId });
+      openCompanionNotification(api, matched, target);
     },
     (scheduleId) => {
       if (scheduleId) {
@@ -1071,12 +1161,14 @@ const WorkbenchEffects = memo(function WorkbenchEffects({
       hostSources?.some((src) => src.enabled && (src.connection === "connecting" || src.connection === "reconnecting")),
     );
     if (s.ws && !matched && anySourceConnecting) return;
-    // Keep an explicitly opened archived-workspace conversation/file tab intact (e.g. from History or Show archived).
-    if (matched?.archived && s.dest === "workbench") {
+    // A file link can open before the first workspace snapshot. Choosing a default workspace
+    // then would hide the preview, as it would for an explicitly opened archived workspace.
+    if (s.dest === "workbench") {
       const currentTab = activeKey(api.group(s, "workbench"));
+      if (currentTab?.startsWith("team:")) return;
       if (currentTab && !currentTab.startsWith(DRAFT_PREFIX)) {
         const currentTabWs = destinations.workbench.tabs?.wsOf?.(currentTab, store.getState(), s) ?? null;
-        if (currentTabWs === matched.id) return;
+        if (isVirtualFileRoot(currentTabWs) || (matched?.archived && currentTabWs === matched.id)) return;
       }
     }
     if (workspaces.length && (connection !== "connecting" || workspaces.some((w) => !w.archived && !w.unavailable))) {
@@ -1262,7 +1354,11 @@ function Root({
           });
           return;
         }
-        const cloud = createCloudClient(platform.distribution === "nightly" ? { distribution: "nightly" } : undefined);
+        const priorLogin = cloudLoginKey(loadStoredCloudSession());
+        const cloud = createCloudClient({
+          ...(platform.distribution === "nightly" && { distribution: "nightly" as const }),
+          ...(pkce.controlPlaneUrl && { controlPlaneUrl: pkce.controlPlaneUrl }),
+        });
         const deviceLabel =
           platform.kind === "desktop"
             ? "Ramulus Desktop"
@@ -1277,10 +1373,12 @@ function Root({
             deviceName: deviceLabel,
           })
           .then(async (session) => {
-            broadcastCloudAuthUpdated({ session });
-            if (!isRemoteOnlyPlatform(platform) && store.client.bindCloudAccount) {
+            if (!(await publishCloudLogin(priorLogin, { ...session, controlPlaneUrl: cloud.controlPlaneUrl }))) return;
+            const signedIn = cloudLoginKey(loadStoredCloudSession());
+            let bound = false;
+            if (!isRemoteOnlyPlatform(platform) && store.client.localCloudAccess && store.client.bindCloudAccount) {
               try {
-                await bindLocalHostToCloudOnce(store.client, session, cloud.controlPlaneUrl);
+                bound = Boolean(await bindLocalHostToCloudOnce(store.client, session, cloud.controlPlaneUrl));
               } catch {
                 // User can retry binding explicitly in Account settings
               }
@@ -1290,13 +1388,14 @@ function Root({
               alsoProbeVault: true,
               ...(platform.distribution === "nightly" ? { distribution: "nightly" as const } : {}),
             });
+            if (!signedIn || signedIn !== cloudLoginKey(loadStoredCloudSession())) return;
             api.overlays.toast(tRef.current("cloudAccount.signedInToast", { name: session.user.displayName }), {
               kind: "ok",
             });
             if (!wasOnboarding) {
               api.openSettings(isRemoteOnlyPlatform(platform) ? "host" : "account");
             }
-            if (!isRemoteOnlyPlatform(platform)) {
+            if (bound) {
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             }
           })
@@ -1321,6 +1420,10 @@ function Root({
           api.openSettings("host");
         }
         return;
+      }
+      if (detail.companionId !== undefined && !detail.agentId && !ui.getState().companionPreviewAccepted) {
+        autoOnboardAttempted.current = true;
+        return api.requestCompanionPreview(() => handleDeepLink(rawDetail));
       }
       if (detail.notificationId) {
         void store.client.markNotificationRead?.(detail.notificationId).catch(() => {});
@@ -1362,8 +1465,7 @@ function Root({
             ? null
             : resolveCompanionFromList(companions, null, st.primaryCompanionId));
         if (matched) {
-          ui.getState().set(() => ({ selectedCompanionRef: toCompanionRef(matched) }));
-          openCompanionViewTab(api, "talk", { companionId: matched.companionId });
+          openCompanionNotification(api, matched, detail);
           void platform.notifications?.dismissByTag?.(`ramulus:companion:${matched.companionId}`).catch(() => {});
         } else {
           api.go("companion");
@@ -1475,13 +1577,25 @@ function Root({
       api.overlays.toast(tRef.current("desktop.openFile.attached", { name: fileName }), { kind: "ok" });
     };
 
-    const handleQuickEntrySubmit = (payload: DesktopQuickEntryPayload | null | undefined) => {
-      if (!payload) return;
+    const handleQuickEntrySubmit = (payload: DesktopQuickEntryPayload | null | undefined): boolean => {
+      if (!payload) return false;
       const text = payload.text ?? "";
       const hasImage = Boolean(payload.imageDataUrl?.startsWith("data:image/"));
-      if (!text.trim() && !hasImage && payload.target !== "companion") return;
+      if (!text.trim() && !hasImage && payload.target !== "companion") return false;
 
+      const ref = payload.companionRef;
+      const companions = payload.target === "companion" ? quickEntryCompanions(api) : [];
+      const companion = ref
+        ? companions.find(
+            (p) => p.companionId === ref.companionId && p.hostId === ref.hostId && p.dataEpoch === ref.dataEpoch,
+          )
+        : resolveCompanionFromList(companions, null, store.getState().primaryCompanionId);
+      if (ref && !companion) return false;
       autoOnboardAttempted.current = true;
+      if (payload.target === "companion" && !ui.getState().companionPreviewAccepted) {
+        api.requestCompanionPreview(() => handleQuickEntrySubmit(payload));
+        return true;
+      }
       if (ui.getState().onboarding) api.closeOnboarding(false);
 
       const imageMat: DraftMaterial | undefined = hasImage
@@ -1501,74 +1615,50 @@ function Root({
         : undefined;
 
       if (payload.target === "companion") {
-        const st = store.getState();
-        const primaryCompanion = resolveCompanionFromList(
-          st.allCompanions ?? st.companions ?? [],
-          null,
-          st.primaryCompanionId,
-        );
-        const companionTarget = primaryCompanion
-          ? `companion-main:${primaryCompanion.companionId}`
-          : "companion-main:draft";
-        const currentText = ui.getState().drafts[companionTarget] ?? "";
-        const nextDraftText = !text.trim()
-          ? currentText
-          : currentText.trim()
-            ? `${currentText.trimEnd()}\n\n${text}`
-            : text;
-
-        ui.getState().set((s) => {
-          const existing = s.drafts[companionTarget] ?? "";
-          const nextText = !text.trim() ? existing : existing.trim() ? `${existing.trimEnd()}\n\n${text}` : text;
-          const prevMats = s.draftMaterials[companionTarget] ?? [];
-          return {
-            ...(primaryCompanion ? { selectedCompanionRef: toCompanionRef(primaryCompanion) } : {}),
-            companionView: "talk",
-            ...(primaryCompanion
-              ? { companionTalkTargets: { ...s.companionTalkTargets, [primaryCompanion.companionId]: null } }
-              : {}),
-            ...(nextText !== existing ? { drafts: { ...s.drafts, [companionTarget]: nextText } } : {}),
-            ...(imageMat
-              ? { draftMaterials: { ...s.draftMaterials, [companionTarget]: [...prevMats, imageMat] } }
-              : {}),
-          };
-        });
-        if (primaryCompanion && text.trim()) {
-          void store.saveCompanionDraft?.(primaryCompanion.companionId, {
-            text: nextDraftText,
-            matterId: null,
-            mode: "queue",
-          });
-        }
-        if (primaryCompanion) {
-          openCompanionViewTab(api, "talk", { companionId: primaryCompanion.companionId });
-        } else {
+        if (!companion) {
           api.go("companion");
+          return false;
         }
+        const { companionId } = companion;
+        const key = `companion-main:${companionId}`;
+        const existing = ui.getState().drafts[key] ?? "";
+        const nextText = !text.trim() ? existing : existing.trim() ? `${existing.trimEnd()}\n\n${text}` : text;
+        ui.getState().set((s) => ({
+          selectedCompanionRef: toCompanionRef(companion),
+          companionView: "talk",
+          companionTalkTargets: { ...s.companionTalkTargets, [companionId]: null },
+          drafts: { ...s.drafts, [key]: nextText },
+          ...(imageMat
+            ? { draftMaterials: { ...s.draftMaterials, [key]: [...(s.draftMaterials[key] ?? []), imageMat] } }
+            : {}),
+        }));
+        if (!platform.desktop?.windows && text.trim()) {
+          void store.saveCompanionDraft?.(companionId, { text: nextText, matterId: null, mode: "queue" });
+        }
+        openCompanionViewTab(api, "talk", { companionId });
         requestAnimationFrame(() => api.focusComposer());
-        return;
+        return true;
       }
 
-      // Route to a fresh New Agent draft in the active or personal workspace.
-      const st = store.getState();
-      const personalProjectIds = new Set(st.projects.filter((p) => p.personal).map((p) => p.id));
-      const targetWsId =
-        currentWs(api) ??
-        st.workspaces.find((w) => !w.archived && personalProjectIds.has(w.projectId))?.id ??
-        st.workspaces.find((w) => !w.archived)?.id ??
-        null;
+      const targetWsId = quickEntryWorkspace(api, payload);
       if (!targetWsId) {
+        if (payload.workspaceId) return false;
         api.overlays.toast(tRef.current("desktop.quickEntry.noWorkspace"), { kind: "info" });
         api.actions.addWorkspace();
-        return;
+        return false;
       }
+      const config = quickEntryConfig(api, targetWsId, payload);
+      if (!config) return false;
       const key = draftKey(targetWsId);
       ui.getState().set((s) => ({
+        inspectedWorktree: null,
+        comp: { ...s.comp, [key]: { ...composerOf(s, key), ...config, workspaceId: targetWsId } },
         drafts: text ? { ...s.drafts, [key]: text } : s.drafts,
         ...(imageMat ? { draftMaterials: { ...s.draftMaterials, [key]: [imageMat] } } : {}),
       }));
-      api.openTab(key, { dest: "workbench" });
+      api.openTab(key, { dest: "workbench", forceWorkspace: true });
       requestAnimationFrame(() => api.focusComposer());
+      return true;
     };
 
     const handleNotificationClick = (payload: DesktopNotificationClickPayload | null | undefined) => {
@@ -1655,7 +1745,8 @@ function Root({
         const stored = loadStoredCloudSession();
         if (stored) {
           void bindLocalHostToCloudOnce(store.client, stored)
-            .then(() => {
+            .then((bound) => {
+              if (!bound) return;
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             })
             .catch(() => {});
@@ -1695,7 +1786,8 @@ function Root({
         const stored = loadStoredCloudSession();
         if (stored && !isRemoteOnlyPlatform(platform) && store.client.bindCloudAccount) {
           void bindLocalHostToCloudOnce(store.client, stored)
-            .then(() => {
+            .then((bound) => {
+              if (!bound) return;
               void import("./settings/host/CloudSignInDialog.tsx").then((m) => m.maybePromptPostBindReachability(api));
             })
             .catch(() => {});
@@ -1717,6 +1809,19 @@ function Root({
     });
     const unsubDesktopOpenFile = platform.desktopEvents?.onOpenFile?.((payload) => {
       handleOpenFile(payload);
+    });
+    const unsubQuickEntryRequest = platform.desktopEvents?.onQuickEntryRequest?.(async (request) => {
+      if (request.kind === "catalog") return quickEntryCatalog(api, request);
+      if (request.kind === "companionPreview") {
+        return new Promise<boolean>((resolve) =>
+          api.requestCompanionPreview(
+            () => resolve(true),
+            () => resolve(false),
+          ),
+        );
+      }
+      if (request.payload.target === "companion" && !ui.getState().companionPreviewAccepted) return false;
+      return handleQuickEntrySubmit(request.payload);
     });
     const unsubDesktopQuickEntry = platform.desktopEvents?.onQuickEntrySubmit?.((payload) => {
       handleQuickEntrySubmit(payload);
@@ -1804,6 +1909,7 @@ function Root({
       unsubDesktopNotifyClick?.();
       unsubDesktopTrayAction?.();
       unsubDesktopOpenFile?.();
+      unsubQuickEntryRequest?.();
       unsubDesktopQuickEntry?.();
     };
   }, [api, platform, store, ui]);
@@ -1860,6 +1966,7 @@ function Root({
       <ThemeSync platform={platform} persistBootCache={persistBootCache} />
       {pairingScreen ?? (
         <DeviceEnvironmentContext.Provider value={deviceEnv}>
+          {pluginPreview && !storeBuild ? <ThemeCatalog /> : null}
           <WorkbenchEffects
             platform={platform}
             api={api}
@@ -1869,7 +1976,9 @@ function Root({
             pendingAgentDeepLinkRef={pendingAgentDeepLinkRef}
           />
           {platform.distribution === "nightly" ? <NightlyFirstRun /> : null}
-          <Shell synthetic={synthetic} settings={settingsNode} />
+          <ErrorBoundary label={surfaceErrorLabel} retry={retryLabel}>
+            <Shell synthetic={synthetic} settings={settingsNode} />
+          </ErrorBoundary>
           {onboardingOpen ? (
             <ErrorBoundary label={surfaceErrorLabel} retry={retryLabel}>
               <Onboarding />
@@ -2019,7 +2128,7 @@ function OutboxAnswerDrainer({ desktop }: { desktop: boolean }) {
   return null;
 }
 
-import { checkWindowOwners, flushWindow, restoreWindow } from "./state/window-transfer.ts";
+import { checkWindowOwners, deferWindowRestore, flushWindow, restoreWindow } from "./state/window-transfer.ts";
 import { collectWindowBlobKeys } from "./windows.ts";
 
 function WindowRecovery({ retry, open, locked }: { retry: () => void; open: () => void; locked: boolean }) {
@@ -2050,14 +2159,19 @@ export function Workbench({
   const windows = platform.desktop?.windows;
   const desktopStore = windows ? store : undefined;
   const { ui, blocked } = useMemo(() => {
-    const ui = createUiStore(storageKey, { seedPrefsFromKey, desktopWindow: !!windows });
+    const ui = createUiStore(storageKey, {
+      seedPrefsFromKey,
+      desktopWindow: !!windows,
+      preferencesFrom: windows?.identity.preferencesFrom,
+      nativeGlass: platform.kind === "desktop" && !!platform.window?.translucency,
+    });
     try {
       if (windows) restoreWindow(ui, windows.identity.id, desktopStore);
       return { ui, blocked: false };
     } catch {
       return { ui, blocked: true };
     }
-  }, [seedPrefsFromKey, storageKey, windows, desktopStore]);
+  }, [seedPrefsFromKey, storageKey, windows, desktopStore, platform.kind, platform.window?.translucency]);
   const [recovery, setRecovery] = useState({ ui, blocked });
   const needsRecovery = recovery.ui === ui ? recovery.blocked : blocked;
   const retry = useMemo(
@@ -2229,9 +2343,24 @@ export function Workbench({
 }
 
 /** Mounts the Workbench into an element; returns an unmount function. */
-export function mountWorkbench(el: Element, props: WorkbenchProps, wrap?: (node: ReactNode) => ReactNode): () => void {
+export function mountWorkbench(
+  el: Element,
+  { initialHostBindings, ...props }: WorkbenchProps & { initialHostBindings?: Promise<void> },
+  wrap?: (node: ReactNode) => ReactNode,
+): () => void {
   const root = createRoot(el);
   const node = <Workbench {...props} />;
-  root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
-  return () => root.unmount();
+  const render = () => root.render(<StrictMode>{wrap ? wrap(node) : node}</StrictMode>);
+  // Desktop starts its directory before mounting. Keep the launch screen until the first
+  // ownership check can distinguish a missing Host from one that is still loading.
+  const windows = props.platform.desktop?.windows;
+  const cancel =
+    windows && props.manageStore === false
+      ? deferWindowRestore(windows.identity.id, props.store, initialHostBindings, render)
+      : undefined;
+  if (!cancel) render();
+  return () => {
+    cancel?.();
+    root.unmount();
+  };
 }

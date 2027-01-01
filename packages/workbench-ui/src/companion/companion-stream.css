@@ -4,7 +4,9 @@
 
 /* ── 1. Talk Stage, Matter Context Banner & Reconnect Notices ─────────────── */
 .companion-talk-stage {
-  --companion-col-width: var(--reading-width, 780px);
+  --companion-measure: var(--reading-width, 780px);
+  --companion-col-width: var(--companion-measure);
+  --companion-bubble-width: min(74%, 604px);
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -13,6 +15,23 @@
   height: 100%;
   position: relative;
   isolation: isolate;
+}
+
+/* The stream can reserve two scrollbar gutters while the dock has none.
+   Measure both against the same pane, including in a narrow desktop split. */
+.app:not([data-tier="mobile"]) .companion-talk-stage {
+  --companion-gutter: clamp(16px, 5cqi - 14px, 28px);
+  --companion-col-width: min(var(--companion-measure), 100cqi - 2 * var(--companion-gutter));
+}
+
+/* Keep the standard chat a little tighter than a document. Other reading
+   widths retain their configured limit, including the full-width option. */
+:root[data-reading-width="standard"] .app:not([data-tier="mobile"]) .companion-talk-stage {
+  --companion-measure: 816px;
+}
+
+:root:is([data-reading-width="wide"], [data-reading-width="full"]) .companion-talk-stage {
+  --companion-bubble-width: min(76%, 760px);
 }
 
 .companion-talk-stage > :not(.companion-backdrop-layer):not(.companion-stage-drop-overlay) {
@@ -29,22 +48,6 @@
   background: color-mix(in oklab, var(--brand-accent) 6%, var(--raised));
   flex: none;
   animation: companion-doc-fade var(--motion-surface) var(--ease-expo);
-}
-
-.companion-matter-banner-dot {
-  width: 8px;
-  height: 8px;
-  border-radius: var(--radius-round);
-  background: var(--brand-accent);
-  flex: none;
-}
-
-.companion-matter-banner-dot[data-status="blocked"] {
-  background: var(--status-attention);
-}
-
-.companion-matter-banner-dot[data-status="resolved"] {
-  background: var(--status-accepted);
 }
 
 .companion-matter-banner-copy {
@@ -64,7 +67,10 @@
 .companion-matter-banner-slug {
   font-size: var(--text-micro);
   color: var(--secondary);
-  flex: none;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .companion-matter-banner-acts {
@@ -80,8 +86,8 @@
   justify-content: space-between;
   gap: 10px;
   margin: 12px auto 0;
-  max-width: min(var(--companion-col-width), calc(100% - 56px));
-  width: calc(100% - 56px);
+  max-width: var(--companion-col-width);
+  width: calc(100% - 2 * var(--companion-gutter, 28px));
   padding: 9px 14px;
   border-radius: var(--radius-control);
   border: 1px solid color-mix(in oklab, var(--status-attention) 34%, var(--border));
@@ -103,6 +109,8 @@
 
 /* ── 2. Virtualized Stream, Ambient Backdrops & Empty Companion Sanctuary ─ */
 .companion-stream-host {
+  --talk-capsule-height: 34px;
+  --talk-capsule-gap: 8px;
   position: relative;
   flex: 1;
   min-height: 0;
@@ -182,9 +190,7 @@
   opacity: 1;
 }
 
-/* On desktop & tablet stages (solid, translucent glass, or ambient backdrop), use a
-   perceptually eased alpha mask anchored behind the floating composer dock so cards glide
-   cleanly behind the capsule's top rim without an ugly fade band hovering above it. */
+/* Fade the transcript itself so the stage and any backdrop stay continuous. */
 :root:not([data-tier="mobile"]) .companion-stream-wrap::before,
 :root:not([data-tier="mobile"]) .companion-stream-wrap::after,
 .companion-stream-wrap.has-backdrop::before,
@@ -192,9 +198,17 @@
   display: none;
 }
 
-:root:not([data-tier="mobile"]) .companion-stream-wrap[data-scroll-top="true"] > .companion-stream-scroll,
-.companion-stream-wrap.has-backdrop[data-scroll-top="true"] > .companion-stream-scroll {
-  --companion-mask-top: 14px;
+.companion-stream-host:not([data-talk-in-tab])
+  .companion-stream-wrap[data-scroll-top="true"]
+  > .companion-stream-scroll {
+  --companion-top-fade: rgb(0 0 0 / 0.28) 4px, rgb(0 0 0 / 0.72) 9px, #000 14px;
+}
+
+/* The desktop and tablet dock overlaps the last 12px of the scroller. */
+:root:not([data-tier="mobile"]) .companion-stream-wrap[data-scroll-bottom="true"] > .companion-stream-scroll {
+  --thread-dock-fade:
+    #000 calc(100% - 40px), rgb(0 0 0 / 0.8) calc(100% - 30px), rgb(0 0 0 / 0.24) calc(100% - 18px),
+    transparent calc(100% - 8px);
 }
 
 :root:not([data-tier="mobile"])
@@ -205,13 +219,51 @@
   --stream-mask: linear-gradient(
     to bottom,
     transparent 0px,
-    rgb(0 0 0 / 0.28) calc(var(--companion-mask-top, 0px) * 0.28),
-    rgb(0 0 0 / 0.72) calc(var(--companion-mask-top, 0px) * 0.62),
-    #000 var(--companion-mask-top, 0px),
+    var(--companion-top-fade, #000 0px),
     var(--thread-dock-fade, #000 100%)
   );
   -webkit-mask-image: var(--stream-mask);
   mask-image: var(--stream-mask);
+}
+
+/* Scroll behind the name without moving the first row or the scroll limits.
+   When a reconnect or error banner comes first, keep it below the capsule. */
+:root:not([data-tier="mobile"]) .companion-talk-capsule + .companion-stream-wrap {
+  --capsule-edge: calc(var(--talk-capsule-gap) + var(--talk-capsule-height));
+
+  & > .companion-stream-scroll:first-child {
+    margin-top: calc(-1 * var(--capsule-edge));
+    padding-top: calc(var(--capsule-edge) + var(--talk-capsule-gap));
+    scroll-padding-top: var(--capsule-edge);
+  }
+
+  &[data-scroll-top="true"] > .companion-stream-scroll:first-child {
+    --companion-top-fade:
+      rgb(0 0 0 / 0.1) calc(var(--capsule-edge) * 0.3), rgb(0 0 0 / 0.4) calc(var(--capsule-edge) * 0.65),
+      #000 calc(var(--capsule-edge) + 4px);
+  }
+
+  /* Soften text next to the floating controls without dimming the whole row. */
+  @supports (mask-composite: intersect) {
+    &[data-scroll-top="true"] > .companion-stream-scroll:first-child {
+      --capsule-mask:
+        var(--stream-mask),
+        radial-gradient(
+          ellipse 10em var(--talk-capsule-height) at 50% calc(var(--capsule-edge) - var(--talk-capsule-height) / 2),
+          transparent 48%,
+          #000
+        );
+      mask-image: var(--capsule-mask);
+      mask-composite: intersect;
+    }
+
+    &[data-scroll-bottom="true"] > .companion-stream-scroll:has(+ .jump-dock[data-visible="true"]) {
+      mask-image:
+        var(--capsule-mask, var(--stream-mask)),
+        radial-gradient(ellipse 8.5em 32px at 50% calc(100% - 36px), transparent 48%, #000);
+      mask-composite: intersect;
+    }
+  }
 }
 
 :root[data-appearance="dark"] .companion-stream-wrap {
@@ -326,7 +378,7 @@
   overflow-x: hidden;
   overflow-anchor: none;
   overscroll-behavior: contain;
-  padding: 20px 28px 36px;
+  padding-block: 12px 46px;
 }
 @media (hover: hover) and (pointer: fine) {
   .companion-stream-scroll {
@@ -339,11 +391,15 @@
   flex-direction: column;
 }
 
-.companion-stream-inner {
+.companion-stream-inner,
+.dock.companion-composer-dock > .dock-in {
   width: 100%;
   min-width: 0;
   max-width: var(--companion-col-width);
   margin: 0 auto;
+}
+
+.companion-stream-inner {
   position: relative;
 }
 
@@ -382,14 +438,6 @@
 
 .companion-stream-pager-rail::after {
   background: linear-gradient(270deg, transparent, var(--hairline));
-}
-
-.companion-stream-pager[data-state="loading"] .companion-stream-pager-rail::before {
-  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--brand-accent) 26%, var(--hairline)));
-}
-
-.companion-stream-pager[data-state="loading"] .companion-stream-pager-rail::after {
-  background: linear-gradient(270deg, transparent, color-mix(in oklab, var(--brand-accent) 26%, var(--hairline)));
 }
 
 .companion-stream-pager-pill {
@@ -450,28 +498,36 @@
 }
 
 .companion-stream-pager[data-state="loading"] .companion-stream-pager-pill {
-  background: color-mix(in oklab, var(--brand-accent) 6%, var(--raised));
-  border-color: color-mix(in oklab, var(--brand-accent) 20%, var(--hairline));
-  color: var(--secondary);
+  position: relative;
+  background: transparent;
+  border-color: transparent;
+  > :not(.companion-stream-dots) {
+    visibility: hidden;
+  }
+  > .companion-stream-dots {
+    position: absolute;
+  }
 }
 
 .companion-talk-capsule {
+  position: relative;
+  z-index: 1;
   flex: none;
   align-self: center;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   max-width: calc(100% - 32px);
-  min-height: 32px;
-  margin: 8px 0 0;
-  padding: 1px 6px 1px 3px;
+  min-height: var(--talk-capsule-height);
+  margin: var(--talk-capsule-gap) 0 0;
+  padding: 0 8px 0 3px;
   border: 1px solid var(--glass-border);
   border-radius: var(--radius-pill);
   background: var(--glass-sheen-pop), var(--glass-pill-bg);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
   color: var(--text);
-  font-size: var(--text-caption);
+  font-size: var(--text-nav);
   font-weight: var(--weight-medium);
   cursor: pointer;
   transition:
@@ -480,12 +536,18 @@
     transform var(--motion-feedback) var(--ease-spring);
   box-shadow: var(--glass-pill-shadow);
 }
+/* Extend the hit area into the two gaps without pushing the transcript down. */
+.companion-talk-capsule::before {
+  content: "";
+  position: absolute;
+  inset-inline: 0;
+  height: 44px;
+}
 .companion-talk-capsule .companion-activity-label {
   display: inline-flex;
   align-items: center;
   min-height: 28px;
   max-width: min(100%, 8em);
-  padding: 2px 2px;
   border-radius: var(--radius-pill);
   background: transparent;
 }
@@ -495,13 +557,11 @@
 }
 .companion-talk-chevron {
   flex: none;
-  margin-inline-start: -2px;
-  padding-inline-end: 2px;
   color: var(--secondary);
   transform: rotate(90deg);
 }
-.companion-mobile-identity .companion-talk-chevron {
-  margin-inline-start: 5px;
+:is(.companion-talk-capsule, .companion-mobile-identity)[aria-expanded="true"] .companion-talk-chevron {
+  transform: rotate(270deg);
 }
 @media (hover: hover) and (pointer: fine) {
   .companion-talk-capsule:hover {
@@ -516,17 +576,27 @@
   outline-offset: 2px;
 }
 @media (prefers-reduced-motion: no-preference) {
+  .companion-talk-chevron {
+    transition: transform var(--motion-surface) var(--ease-standard);
+  }
+  [data-stage-active="true"] [data-tab-panel]:not([data-inactive="true"]) .companion-talk-capsule {
+    animation: companion-capsule-in var(--motion-overlay) var(--ease-expo);
+  }
+  [data-stage-active="true"]
+    [data-tab-panel]:not([data-inactive="true"])
+    .companion-talk-capsule
+    > .companion-avatar:not([data-temperament="still"]) {
+    animation: companion-select var(--motion-sheet) var(--ease-standard);
+  }
   .companion-talk-capsule:active {
     transform: scale(var(--press-scale-pill));
   }
 }
-@media (pointer: coarse) {
-  .companion-talk-capsule {
-    min-height: 44px;
+@keyframes companion-capsule-in {
+  from {
+    opacity: 0.55;
+    translate: 0 -5px;
   }
-}
-:root[data-pointer="coarse"] .companion-talk-capsule {
-  min-height: 44px;
 }
 
 .companion-reply-status {
@@ -566,57 +636,8 @@
 }
 
 .companion-reply-status .companion-stream-dots {
+  --loading-dot-size: 6px;
   color: color-mix(in oklab, var(--brand-accent) 60%, var(--text));
-  flex: none;
-  gap: 4px;
-  height: 18px;
-}
-
-.companion-reply-status .companion-stream-dots > span {
-  width: 6px;
-  height: 6px;
-  background: currentColor;
-}
-
-.companion-stream-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 12px;
-  padding-inline: 1px;
-}
-
-.companion-stream-dots > span {
-  width: 4px;
-  height: 4px;
-  border-radius: var(--radius-round);
-  background: color-mix(in oklab, var(--brand-accent) 72%, var(--secondary));
-  animation: companion-stream-dot var(--motion-activity) var(--ease-standard) infinite;
-}
-
-.companion-stream-dots > span:nth-child(2) {
-  animation-delay: 160ms;
-}
-
-.companion-stream-dots > span:nth-child(3) {
-  animation-delay: 320ms;
-}
-
-:root[data-page-hidden="true"] .companion-stream-dots > span {
-  animation-play-state: paused;
-}
-
-@keyframes companion-stream-dot {
-  0%,
-  80%,
-  100% {
-    opacity: 0.3;
-    transform: scale(0.84);
-  }
-  40% {
-    opacity: 1;
-    transform: translateY(-2px) scale(1);
-  }
 }
 
 .app:not([data-tier="mobile"]) .companion-talk-stage:not([data-empty="true"]) .jump-dock {
@@ -630,7 +651,52 @@
   text-align: center;
   gap: 14px;
   padding: 12px 12px 18px;
-  animation: companion-doc-fade 280ms var(--ease-expo);
+}
+
+/* Keep the greeting legible on arrival. The phone header owns its own
+   translation and zoom as the keyboard moves. */
+@media (prefers-reduced-motion: no-preference) {
+  .companion-empty-stage:not(:has([data-temperament="still"])) .companion-sanctuary-avatar,
+  .companion-talk-stage[data-empty]
+    .companion-mobile-portrait:not(:has([data-temperament="still"]))
+    > .companion-avatar {
+    animation: companion-welcome var(--motion-sheet) var(--ease-spring);
+  }
+  .companion-empty-aura {
+    animation: companion-aura-in var(--motion-sheet) var(--ease-standard);
+  }
+  .companion-empty-copy > * {
+    animation: companion-greeting-in var(--motion-overlay) var(--ease-expo) backwards;
+  }
+  .companion-empty-greeting {
+    animation-delay: calc(var(--motion-feedback) / 3);
+  }
+  .companion-empty-tone {
+    animation-delay: calc(var(--motion-feedback) * 2 / 3);
+  }
+}
+
+@keyframes companion-welcome {
+  from {
+    opacity: 0.45;
+    translate: 0 9px;
+    scale: 0.9;
+    rotate: -4deg;
+  }
+}
+
+@keyframes companion-aura-in {
+  from {
+    opacity: 0;
+    scale: 0.65;
+  }
+}
+
+@keyframes companion-greeting-in {
+  from {
+    opacity: 0.45;
+    translate: 0 6px;
+  }
 }
 
 .companion-empty-stage {
@@ -758,7 +824,7 @@
 
 .app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] .companion-stream-scroll.is-empty {
   overflow: visible;
-  padding: 24px 28px 18px;
+  padding-block: 24px 18px;
 }
 
 .app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] .companion-empty-chat {
@@ -768,16 +834,12 @@
 .app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] > .dock.companion-composer-dock {
   margin-top: 0;
   margin-bottom: auto;
-  padding: 8px 28px clamp(28px, 8dvh, 80px);
-}
-
-.app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] > .dock.companion-composer-dock > .dock-in {
-  max-width: var(--companion-col-width);
+  padding-block: 8px clamp(28px, 8dvh, 80px);
 }
 
 @media (max-height: 560px) {
   .app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] .companion-stream-scroll.is-empty {
-    padding: 12px 24px 10px;
+    padding-block: 12px 10px;
   }
   .app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] .companion-empty-chat {
     gap: 10px;
@@ -794,6 +856,10 @@
   width: 100%;
 }
 
+:where(:root[data-tier="mobile"]) :is(.companion-vrow, .companion-outbox-entry) {
+  padding-block: 10px;
+}
+
 .companion-vrow:focus-within {
   z-index: 4;
 }
@@ -804,27 +870,69 @@
   }
 }
 
-.companion-vrow.is-date {
-  padding: 20px 0 10px;
+:root[data-tier="mobile"] .companion-vrow.is-date {
+  padding-top: 20px;
 }
 
-.companion-vrow[data-group-prev="true"] {
-  padding-top: 2px;
+/* The entire row already enters together. Avoid fading its embedded
+   surface from transparent a second time. */
+.companion-stream-scroll .genui-shell {
+  animation: none;
+}
+.companion-stream-scroll .genui-frame {
+  transition-duration: var(--motion-feedback);
 }
 
-.companion-vrow[data-group-next="true"] {
-  padding-bottom: 2px;
+/* Animate the local insertion once. The Host echo takes over at rest. */
+@media (prefers-reduced-motion: no-preference) {
+  .companion-vrow[data-fresh="true"] .companion-msg.is-companion,
+  .companion-outbox-entry {
+    animation: companion-msg-arrive var(--motion-feedback) var(--ease-expo);
+  }
+  .companion-outbox-entry[data-sending] :is(.companion-msg-user-bubble, .companion-artifacts-grid) {
+    animation: companion-send-in var(--motion-overlay) var(--ease-expo);
+  }
+  /* Grow only the tint from the typing indicator. Text and links are
+     immediately available, with no intermediate transcript layout. */
+  :where(.companion-vrow:not(.is-search-current))
+    .companion-msg[data-from-typing]
+    .companion-msg-bubble:not([data-has-genui], [data-intent="alert"]) {
+    isolation: isolate;
+    position: relative;
+    background: transparent;
+
+    &::before {
+      content: "";
+      position: absolute;
+      z-index: -1;
+      pointer-events: none;
+      inset: 0;
+      border-radius: inherit;
+      background: color-mix(in srgb, var(--companion-reply-bg) var(--message-density), transparent);
+      animation: companion-answer-in var(--motion-overlay) var(--ease-expo);
+    }
+  }
 }
 
-/* Never park a reply on an invisible first frame while the app is in the background. */
-:root:not([data-page-hidden="true"]) .companion-vrow[data-fresh="true"] .companion-msg.is-companion {
-  animation: companion-msg-arrive var(--motion-surface) var(--ease-expo);
+@keyframes companion-send-in {
+  from {
+    translate: var(--send-origin, 0 10px);
+    opacity: 0.62;
+  }
+}
+
+@keyframes companion-answer-in {
+  from {
+    clip-path: inset(0 max(0px, 100% - 56px) max(0px, 100% - 38px) 0 round var(--radius-message));
+  }
+  to {
+    clip-path: inset(0 0 0 0 round var(--radius-message));
+  }
 }
 
 @keyframes companion-msg-arrive {
   from {
-    opacity: 0.85;
-    transform: translateY(4px);
+    opacity: 0.92;
   }
 }
 
@@ -874,6 +982,143 @@
 
 .companion-msg.is-system {
   align-items: center;
+}
+
+/* A background task belongs to the message that launched it. */
+.companion-worker-card {
+  --worker-size: 32px;
+  max-width: var(--companion-bubble-width);
+  display: flex;
+  align-items: center;
+  width: fit-content;
+  min-width: 0;
+  margin: 10px 0 0;
+  padding: 2px;
+  border: 0;
+  border-radius: var(--radius-pill);
+  color: var(--secondary);
+  background: color-mix(in oklab, var(--text) 4%, var(--stage-card));
+  font-size: var(--text-nav);
+  transition: background var(--motion-surface) var(--ease-standard);
+}
+.companion-worker-card[data-state="running"] {
+  background: color-mix(in oklab, var(--status-running) 8%, var(--stage-card));
+}
+.companion-worker-main,
+div.companion-worker-card {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  min-height: var(--worker-size);
+  padding: 1px 4px 1px 2px;
+  text-align: start;
+}
+.companion-worker-main {
+  color: inherit;
+  border-radius: var(--radius-pill);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .companion-worker-main:hover {
+    background: var(--hover);
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .companion-worker-main:active {
+    transform: scale(var(--press-scale-pill));
+  }
+}
+.companion-worker-copy {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 6px;
+  min-width: 0;
+}
+.companion-worker-name {
+  color: var(--text);
+  font-size: var(--text-meta);
+  font-weight: var(--weight-medium);
+}
+.companion-worker-state {
+  font-size: var(--text-caption);
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+div.companion-worker-card {
+  background: transparent;
+}
+div.companion-worker-card .companion-worker-name {
+  color: inherit;
+}
+.companion-worker-card .companion-worker-more {
+  width: var(--worker-size);
+  height: var(--worker-size);
+}
+/* This button already has a full touch target. Keep it clear of the title action. */
+.companion-worker-card .companion-worker-more::after {
+  display: none;
+}
+.companion-worker-more::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  height: 14px;
+  width: 1px;
+  background: var(--border);
+}
+.pop.companion-worker-pop {
+  width: min(340px, calc(var(--vp-w) - 24px));
+}
+.companion-worker-actions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+  padding: 8px;
+}
+.companion-worker-actions:focus {
+  outline: none;
+}
+.companion-worker-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 0 2px;
+}
+.companion-worker-head strong {
+  display: block;
+  color: var(--text);
+  font-size: var(--text-nav);
+  overflow-wrap: anywhere;
+  font-weight: var(--weight-semibold);
+}
+.companion-worker-head .companion-worker-state {
+  color: var(--secondary);
+}
+.companion-worker-actions .input-wrap .ibtn:enabled {
+  background: var(--button);
+  color: var(--button-text);
+}
+:is(:root[data-pointer="coarse"], .pop.is-sheet) .companion-worker-actions .input-wrap {
+  min-height: 52px;
+}
+:is(:root[data-pointer="coarse"], .pop.is-sheet) .companion-worker-actions .ibtn {
+  width: 44px;
+  height: 44px;
+}
+:is(:root[data-pointer="coarse"], .pop.is-sheet) .companion-worker-actions .btn {
+  min-height: 44px;
+}
+:is(:root[data-pointer="coarse"], .app[data-tier="mobile"]) .companion-worker-card {
+  --worker-size: 44px;
+}
+@media (pointer: coarse) {
+  .companion-worker-card {
+    --worker-size: 44px;
+  }
 }
 
 .companion-msg-companion-col {
@@ -958,10 +1203,8 @@
   display: flex;
   flex-direction: column;
   align-items: flex-start;
-  gap: 2px;
   flex: 0 1 auto;
   min-width: 0;
-  padding-bottom: 4px;
   opacity: 0;
   transform: translateX(-3px);
   pointer-events: none;
@@ -974,6 +1217,18 @@
   display: inline-flex;
   align-items: center;
   gap: 2px;
+}
+
+/* Short replies leave room for a single line of actions. Let the activity
+   link wrap beside longer replies without pushing the bubble off its edge. */
+@container pane (width > 540px) {
+  .companion-msg-row.is-companion:not([data-has-genui]) > .companion-msg-side-meta {
+    flex: 1 1 0;
+    min-width: min-content;
+    flex-flow: row wrap;
+    align-items: center;
+    gap: 0 8px;
+  }
 }
 
 .companion-msg-icon-btn {
@@ -1056,11 +1311,30 @@
   }
 }
 
-.companion-msg-touch-meta {
+.companion-msg-touch-meta,
+.btn.companion-msg-actions-toggle {
   display: none;
 }
 
-@media (hover: none) {
+.btn.companion-msg-actions-toggle:focus-visible {
+  height: auto;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.companion-msg-actions-toggle:not(:focus-visible) {
+  position: absolute;
+  width: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  pointer-events: none;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .btn.companion-msg-actions-toggle {
+    display: inline-flex;
+  }
   .companion-msg-side-tools,
   .companion-msg-side-meta {
     display: none;
@@ -1096,6 +1370,10 @@
     padding-right: 4px;
     opacity: 0.85;
   }
+}
+
+:root[data-pointer="coarse"] .companion-msg-actions-toggle {
+  display: inline-flex;
 }
 
 :root[data-pointer="coarse"] .companion-msg-side-tools,
@@ -1140,9 +1418,36 @@
   opacity: 0.85;
 }
 
-/* User bubble: airy, sunlit colorway/theme wash with crisp concentric rim and harmonized ink */
+.companion-msg-touch-pill {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.companion-msg-touch-pill .companion-msg-foot-btn {
+  min-height: 44px;
+  min-width: min(44px, 100%);
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+/* Center one line in 36px at the default type size. Keep at least 5px of
+   space above and below larger text, including the reply's 1px border. */
+:root:not([data-tier="mobile"]) :is(.companion-msg-user-bubble, .companion-msg-bubble) {
+  font-size: var(--text-body);
+  line-height: var(--leading-prose);
+  padding: calc(max(5px, 18px - 0.5lh) - var(--bubble-rim, 0px)) calc(12px - var(--bubble-rim, 0px));
+}
+
+:root:not([data-tier="mobile"]) .companion-msg-bubble {
+  --bubble-rim: 1px;
+}
+
+:root:not([data-tier="mobile"]) .companion-msg-body {
+  line-height: inherit;
+}
+
 .companion-msg-user-bubble {
-  max-width: min(68%, 520px);
+  max-width: var(--companion-bubble-width);
   min-width: 0;
   padding: 9px 15px;
   border-radius: var(--radius-message);
@@ -1166,11 +1471,6 @@
   box-shadow:
     inset 0 0 0 1px color-mix(in oklab, var(--companion-user-border) 68%, transparent),
     inset 0 1px 0 color-mix(in oklab, var(--companion-user-ink) 7%, transparent);
-}
-
-.companion-msg-user-bubble ::selection {
-  background: color-mix(in oklab, var(--companion-user-accent) 24%, transparent);
-  color: var(--companion-user-ink);
 }
 
 /* Harmonized ink & inline-token styling inside soft-tinted Companion user bubbles */
@@ -1255,7 +1555,7 @@
 
 .companion-msg-user-bubble.is-pending[data-state="sending"],
 .companion-msg-user-bubble.is-pending[data-state="queued_offline"] {
-  opacity: 0.78;
+  opacity: 0.94;
 }
 
 .companion-msg-user-bubble.is-pending[data-state="unconfirmed"] {
@@ -1297,8 +1597,8 @@
 
 /* Companion bubble: clean, borderless soft-surface pebble matching Ramulbot rhythm in Ramulus tones */
 .companion-msg-bubble {
-  max-width: min(72%, 580px);
-  padding: 11px 16px;
+  max-width: var(--companion-bubble-width);
+  padding: 10px 14px;
   border-radius: var(--radius-message);
   background: color-mix(in srgb, var(--companion-reply-bg) var(--message-density), transparent);
   color: var(--text);
@@ -1356,8 +1656,18 @@
   gap: 6px;
   padding-left: 6px;
   font-size: var(--text-micro);
-  font-weight: 500;
+  font-weight: var(--weight-medium);
   color: var(--draft-label, var(--secondary));
+}
+
+:root:not([data-tier="mobile"]) .companion-msg-overline {
+  padding-left: 12px;
+  font-size: var(--text-caption);
+}
+
+/* Separate a new source from the preceding bubble in a group. */
+:root:not([data-tier="mobile"]) .companion-vrow[data-group-prev="true"] .companion-msg-overline {
+  margin-top: 6px;
 }
 
 .companion-msg-overline > span + span::before {
@@ -1442,7 +1752,7 @@
 
 .companion-choice-pill {
   min-height: 34px;
-  padding: 5px 15px;
+  padding: 5px 15px 5px 10px;
   border-radius: var(--radius-pill);
   border: 1px solid color-mix(in srgb, var(--border) 92%, transparent);
   background: var(--glass-composer);
@@ -1460,6 +1770,7 @@
     background var(--motion-feedback) var(--ease-standard),
     border-color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
+    opacity var(--motion-surface) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-spring);
 }
 
@@ -1481,7 +1792,7 @@
   box-shadow: none;
 }
 
-.companion-choice-pill:disabled:not([aria-pressed="true"]) {
+.companion-choice-pill:disabled:not([aria-pressed="true"], :has(.spin)) {
   opacity: 0.56;
   box-shadow: none;
 }
@@ -1493,48 +1804,111 @@
   place-items: center;
   flex: none;
 }
+.companion-choice-mark:empty::before {
+  content: "";
+  width: 9px;
+  height: 9px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-round);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .companion-choice-mark > .i,
+  .companion-del-pill > .i,
+  .companion-work-done {
+    transition:
+      scale var(--motion-overlay) var(--ease-spring),
+      opacity var(--motion-feedback);
+    @starting-style {
+      opacity: 0;
+      scale: 0.5;
+    }
+  }
+}
 
 .companion-artifacts-grid {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  max-width: min(74%, 600px);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  width: min(100%, 360px);
+  max-width: var(--companion-bubble-width);
+  gap: 6px;
+  min-width: 0;
 }
 
+.companion-artifacts-grid:has(.companion-artifact-media ~ .companion-artifact-media) {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  width: min(100%, 480px);
+}
+.companion-artifacts-grid:has(:nth-child(5 of .companion-artifact-media)) {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  width: min(100%, 540px);
+}
 .companion-artifacts-grid.is-user {
-  justify-content: flex-end;
+  justify-items: end;
 }
-
+/* A strip of three would make phone thumbnails hard to inspect. */
+.companion-artifacts-grid:has(> .companion-artifact-media:nth-child(3):last-child):not(:has(.companion-artifact-file))
+  > .companion-artifact-media:first-child {
+  grid-column: 1 / -1;
+}
+.companion-artifacts-grid:has(> .companion-artifact-media:nth-child(3):last-child):not(:has(.companion-artifact-file))
+  > .companion-artifact-media:first-child
+  .companion-artifact-thumb-btn {
+  aspect-ratio: 2 / 1;
+}
 .companion-artifact-media {
   display: flex;
   flex-direction: column;
   gap: 5px;
-  max-width: 300px;
+  min-width: 0;
+  width: 100%;
 }
-
 .companion-artifact-thumb-btn {
-  display: block;
+  position: relative;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  display: grid;
+  place-items: center;
   border-radius: var(--radius-card);
   overflow: hidden;
-  border: 1px solid var(--border);
-  background: var(--raised);
-  min-width: 180px;
-  min-height: 135px;
-  max-height: 210px;
+  border: 1px solid var(--hairline);
+  background: var(--inset);
+  padding: 0;
+  width: 100%;
+  min-width: 0;
+  min-height: 0;
+  aspect-ratio: var(--image-ratio, 4 / 3);
+  max-height: 340px;
   cursor: zoom-in;
 }
-.companion-artifact-thumb-btn.is-placeholder {
-  width: 220px;
+.companion-artifacts-grid:has(.companion-artifact-media ~ .companion-artifact-media) .companion-artifact-thumb-btn {
   aspect-ratio: 4 / 3;
+  border-radius: var(--radius-nav);
+}
+.companion-artifact-thumb-btn.is-placeholder:not(button) {
   cursor: default;
 }
-
 .companion-artifact-thumb {
   display: block;
   width: 100%;
-  max-height: 210px;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
   object-fit: cover;
-  transition: transform 280ms var(--ease-expo);
+  transition: transform var(--motion-surface) var(--ease-expo);
+}
+.companion-artifact-media[data-tall] .companion-artifact-thumb {
+  object-position: top;
+}
+.companion-msg-user-group:empty {
+  display: none;
+}
+.companion-vrow[data-group-prev="true"],
+.companion-outbox-entry[data-group-prev="true"] {
+  padding-top: 2px;
+}
+.companion-vrow[data-group-next="true"],
+.companion-outbox-entry[data-group-next="true"] {
+  padding-bottom: 2px;
 }
 
 @media (hover: hover) and (pointer: fine) {
@@ -1543,14 +1917,169 @@
   }
 }
 
-.companion-artifact-caption {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding-inline: 6px;
-  font-size: var(--text-micro);
-  color: var(--secondary);
+/* The message sets the measure before the player or SVG has intrinsic dimensions. */
+.companion-msg-bubble:has(.companion-artifacts-grid, .rich-mermaid) {
+  width: 100%;
+}
+:root .companion-msg-bubble .companion-msg-body .companion-artifacts-grid {
+  width: 100%;
+  max-width: 100%;
+  margin-block: 10px;
+}
+.companion-inline-card {
+  grid-column: 1 / -1;
+  container-type: inline-size;
   min-width: 0;
+  background: var(--stage-panel);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  overflow: hidden;
+}
+.companion-inline-frame {
+  display: flex;
+  position: relative;
+  min-width: 0;
+  background: var(--inset);
+}
+.companion-inline-frame > .btn,
+.companion-media-error {
+  margin: auto;
+}
+.companion-media-error {
+  display: grid;
+  justify-items: center;
+  gap: 10px;
+  padding: 12px;
+  text-align: center;
+  font-size: var(--text-nav);
+  color: var(--secondary);
+}
+.companion-inline-card[data-kind="video"] .companion-inline-frame {
+  /* The shared player places its seek and transport rows below the picture. */
+  height: calc(56.25cqi + 72px);
+}
+.companion-inline-frame .preview-media-video {
+  padding: 0;
+}
+.companion-inline-frame .preview-video-shell:not(.is-fullscreen) {
+  border-radius: 0;
+  box-shadow: none;
+}
+.companion-inline-card > .companion-artifact-file[data-kind] {
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  box-shadow: none;
+  transform: none;
+  padding: 2px 6px;
+  max-width: none;
+  min-height: 46px;
+}
+.companion-inline-card .companion-artifact-file-ic {
+  display: none;
+}
+.companion-inline-card .companion-artifact-file-copy {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+}
+.companion-inline-card .companion-artifact-file-sub {
+  flex: none;
+}
+.companion-inline-card .companion-artifact-file-sub > span:not(.num) {
+  display: none;
+}
+.companion-artifact-thumb-btn.is-placeholder {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 8px;
+}
+.companion-media-pending {
+  position: absolute;
+  inset: 0;
+  height: auto;
+  pointer-events: none;
+  border-radius: inherit;
+}
+.companion-msg-body .companion-artifact-thumb-btn {
+  max-height: min(340px, 42svh);
+  border-radius: var(--radius-control);
+}
+.companion-msg-body .companion-artifact-thumb-btn .companion-artifact-thumb {
+  object-fit: contain;
+  transition: opacity var(--motion-surface) var(--ease-standard);
+  transform: none;
+}
+.companion-artifact-thumb-btn[aria-busy="true"] img {
+  opacity: 0;
+}
+.companion-msg-body .rich-mermaid {
+  container-type: inline-size;
+  --diagram-head: 44px;
+  --mermaid-loading-min: 0px;
+}
+.companion-msg-body .rich-mermaid > .rich-card-head {
+  height: var(--diagram-head);
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.companion-msg-body .rich-mermaid > .rich-card-head > :not(.rich-card-lang, .sp) {
+  flex-shrink: 0;
+}
+.companion-msg-body .rich-mermaid > :is(.rich-loading, .rich-mermaid-stage) {
+  height: clamp(180px, 50cqi, 340px);
+  min-height: 0;
+}
+@container (max-width: 410px) {
+  .companion-msg-body .rich-mermaid > .rich-card-head:has(.rich-seg) > :is(.rich-card-lang, .sp) {
+    display: none;
+  }
+  .companion-msg-body .rich-mermaid .rich-seg {
+    margin-inline-end: auto;
+  }
+}
+.companion-msg-body .rich-mermaid-stage svg {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+}
+.companion-msg-body .rich-mermaid-stage {
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+}
+.companion-inline-card[data-kind="mermaid"] .companion-inline-frame {
+  height: calc(clamp(180px, 50cqi, 340px) + 44px);
+}
+.companion-inline-frame > .rich-mermaid > :is(.rich-code, .rich-mermaid-err) {
+  margin-block: 0;
+  max-height: calc(100% - var(--diagram-head));
+  overflow: auto;
+}
+.companion-inline-frame > .rich-mermaid {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+@media (pointer: coarse) {
+  .companion-msg-body .rich-mermaid > .rich-card-head {
+    padding-block: 0;
+  }
+  .companion-msg-body .rich-mermaid > .rich-card-head :is(.ibtn, .btn),
+  .companion-inline-card .companion-artifact-file :is(.ibtn, .companion-artifact-file-main),
+  .companion-inline-frame > .btn,
+  .companion-media-error .btn {
+    min-height: 44px;
+    min-width: 44px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .companion-msg-body .companion-artifact-thumb-btn .companion-artifact-thumb {
+    transition: none;
+  }
 }
 
 /* Concentric 22px (--radius-card) artifact card matching bubble corners & ramulbot ArtifactCard */
@@ -1558,7 +2087,9 @@
   display: flex;
   align-items: center;
   gap: 8px;
-  min-width: 240px;
+  grid-column: 1 / -1;
+  width: 100%;
+  min-width: 0;
   max-width: 380px;
   padding: 6px 8px 6px 6px;
   border-radius: var(--radius-card);
@@ -1582,6 +2113,9 @@
   }
 }
 
+.companion-outbox-entry .companion-artifact-file-main {
+  cursor: default;
+}
 .companion-artifact-file-main {
   flex: 1;
   min-width: 0;
@@ -1630,11 +2164,6 @@
 .companion-artifact-file-copy span {
   font-size: var(--text-micro);
   color: var(--secondary);
-}
-
-.companion-artifact-size {
-  font-variant-numeric: tabular-nums;
-  opacity: 0.85;
 }
 
 .companion-artifact-dl {
@@ -1733,7 +2262,7 @@
 .companion-outbox-recovery {
   --tone: var(--status-attention);
   align-self: flex-end;
-  max-width: min(68%, 520px);
+  max-width: var(--companion-bubble-width);
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1777,6 +2306,20 @@
 }
 
 /* ── 7. Shared Workbench Composer Dock (top fade + recovery notices) ──────── */
+.companion-access-summary {
+  align-self: center;
+  max-width: 100%;
+  margin-block-end: 6px;
+  white-space: normal;
+  line-height: 1.4;
+  text-wrap: balance;
+}
+
+.companion-access-summary > span:last-child {
+  color: var(--brand-accent);
+  white-space: nowrap;
+}
+
 .companion-composer-notices {
   display: flex;
   flex-direction: column;
@@ -1842,7 +2385,7 @@
 }
 
 .app:not([data-tier="mobile"]) .dock.companion-composer-dock {
-  padding: 8px 28px 20px;
+  padding-inline: 0;
 }
 
 /* Tuck the floating composer capsule directly over the bottom alpha-dissolve zone of active
@@ -1850,7 +2393,7 @@
    either a ghostly fade gap above it or hard-clipped text lines hitting its border. */
 .app:not([data-tier="mobile"]) .companion-talk-stage:not([data-empty="true"]) > .dock.companion-composer-dock {
   margin-top: -12px;
-  padding: 0 28px 20px;
+  padding-top: 0;
   pointer-events: none;
 }
 
@@ -1869,11 +2412,7 @@
   pointer-events: auto;
 }
 
-/* Keep the composer aligned with the conversation stream. */
 .dock.companion-composer-dock > .dock-in {
-  width: 100%;
-  max-width: var(--companion-col-width);
-  margin: 0 auto;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -1883,13 +2422,9 @@
   width: 100%;
 }
 
-/* Desktop & Tablet Companion floating capsule: generous reading-column width at rest
-   (aligned flush with the conversation stream axis and balanced in the empty sanctuary),
-   sculpted with a crisp hairline rim, luminous top highlight, and whisper-tight neutral elevation
-   (no muddy edge fog), smoothly blooming into the full composer on focus, attachments, quote, or voice. */
+/* The desktop capsule fills the dock at rest and as it expands for longer drafts. */
 .composer.companion-composer[data-companion-capsule="true"] {
   --companion-capsule-ctl: 32px;
-  --companion-capsule-max-w: 840px;
   --companion-capsule-shadow: 0 1px 2px rgb(15 20 30 / 0.045), 0 4px 12px -5px rgb(15 20 30 / 0.08);
   --companion-capsule-shadow-hover: 0 1px 3px rgb(15 20 30 / 0.06), 0 6px 16px -5px rgb(15 20 30 / 0.11);
   --companion-capsule-shadow-expanded: 0 1px 2px rgb(15 20 30 / 0.05), 0 8px 20px -10px rgb(15 20 30 / 0.095);
@@ -1948,54 +2483,19 @@
   display: none;
 }
 
-.composer.companion-composer .companion-model-chip {
-  max-width: 12ch;
-  min-width: 0;
-  padding-inline: 7px 6px;
-}
-
-.composer.companion-composer .companion-model-chip .mn {
-  max-width: 12ch;
-}
-
-.composer.companion-composer .companion-model-chip .ef {
-  width: 7px;
-  padding: 0;
-  gap: 0;
-  background: transparent;
-}
-
-.composer.companion-composer .companion-model-chip .ef-txt {
-  display: none;
-}
-
-.composer.companion-composer .companion-model-chip .ef::after {
-  content: none;
-  display: none;
-}
-
-.composer.companion-composer .companion-model-chip .ef-dot {
-  width: 6px;
-  height: 6px;
-}
-
 .composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"] {
   max-width: 100%;
   padding: 10px 12px 8px 14px;
   border-radius: var(--radius-composer);
 }
 
-.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"] .composer-editor {
-  min-height: 44px;
+/* Start the two-row layout with one line of text above the toolbar. */
+.app:not([data-tier="mobile"]) .companion-composer:not(.is-tall) .composer-editor {
+  min-height: 30px;
 }
 
 .composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"][data-empty="true"] {
   padding: 12px 13px 9px 15px;
-}
-
-.composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"][data-empty="true"]
-  .composer-editor {
-  min-height: 48px;
 }
 
 .composer.companion-composer[data-companion-capsule="true"][data-companion-expanded="true"]:focus-within {
@@ -2011,18 +2511,25 @@
 }
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) {
-  /* Share the stream column's exact inline edges. The capsule's surface still
-     supplies its own rim, so an extra inset here would make the composer drift
-     away from the conversation text on both sides. */
-  width: 100%;
-  max-width: var(--companion-capsule-max-w);
   display: grid;
+  grid-template-areas: "add editor actions";
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  column-gap: 6px;
-  padding: 5px 6px;
+  column-gap: 5px;
+  padding: var(--companion-capsule-pad, 4px);
   border-radius: var(--radius-pill);
   cursor: text;
+}
+
+/* In a narrow desktop split, leave a full line for typing. Keep the same
+   editor and buttons mounted as the pane resizes or a longer draft unfolds. */
+@container pane (max-width: 520px) {
+  .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) {
+    grid-template-areas: "editor editor" "add actions";
+    grid-template-columns: auto minmax(0, 1fr);
+    padding: 6px 10px 8px;
+    border-radius: var(--radius-composer);
+  }
 }
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) > .composer-surface {
@@ -2055,8 +2562,7 @@
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
   > .composer-editor-wrap {
-  grid-column: 2;
-  grid-row: 1;
+  grid-area: editor;
   height: var(--companion-capsule-ctl);
   min-height: 0;
   max-height: var(--companion-capsule-ctl);
@@ -2106,14 +2612,12 @@
 }
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) > .cbar > .l {
-  grid-column: 1;
-  grid-row: 1;
+  grid-area: add;
   margin-left: 0;
 }
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"]) > .cbar > .r {
-  grid-column: 3;
-  grid-row: 1;
+  grid-area: actions;
   margin: 0;
   gap: 5px;
 }
@@ -2125,18 +2629,18 @@
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
   .cbar
   .r
-  > :is(.voice-btn, .send:not(.queue-send), .stopb) {
+  > :is(.voice-btn, .send, .stopb) {
   width: var(--companion-capsule-ctl);
   height: var(--companion-capsule-ctl);
   min-width: var(--companion-capsule-ctl);
   min-height: var(--companion-capsule-ctl);
-}
 
-.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
-  .cbar
-  .r
-  > .send.queue-send {
-  height: var(--companion-capsule-ctl);
+  /* Touch controls already measure 44px. Keep their shared hit padding
+     inside the capsule and clear of the adjacent action. */
+  &[data-composer-add]::before,
+  &:is(.voice-btn, .send, .stopb)::after {
+    inset: 0;
+  }
 }
 
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
@@ -2184,20 +2688,6 @@
   color: var(--tertiary);
 }
 
-.composer.companion-composer[data-companion-capsule="true"][data-has-draft="true"]:not([data-companion-expanded="true"])
-  .cbar
-  .chip.icon[data-composer-add]::after {
-  content: "";
-  position: absolute;
-  top: 5px;
-  right: 5px;
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-round);
-  background: var(--brand-accent);
-  box-shadow: 0 0 0 1.5px var(--raised);
-}
-
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
   .cbar
   .l
@@ -2205,7 +2695,7 @@
 .composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
   .cbar
   .r
-  > :not(.voice-btn, .send, .send-split, .stopb) {
+  > :not(.voice-btn, .send, .stopb) {
   display: none;
 }
 
@@ -2220,18 +2710,11 @@
   .composer.companion-composer .companion-exec-chip {
     width: 44px;
     min-width: 44px;
-    min-height: 40px;
+    min-height: 44px;
   }
 
   .composer.companion-composer .companion-model-chip {
-    min-height: 40px;
-  }
-}
-
-@container composer (max-width: 520px) {
-  .composer.companion-composer .companion-model-chip,
-  .composer.companion-composer .companion-model-chip .mn {
-    max-width: 10ch;
+    min-height: 44px;
   }
 }
 
@@ -2258,7 +2741,7 @@
   display: flex;
   align-items: stretch;
   gap: 8px;
-  max-width: min(68%, 500px);
+  max-width: var(--companion-bubble-width);
   padding: 7px 12px 7px 9px;
   border-radius: var(--radius-control);
   border: 1px solid color-mix(in srgb, var(--hairline) 85%, transparent);
@@ -2283,7 +2766,6 @@
 }
 
 .companion-msg-quote-chip.is-companion {
-  max-width: min(72%, 560px);
   border-bottom-left-radius: var(--radius-mark);
 }
 
@@ -2319,6 +2801,19 @@
   color: var(--secondary);
 }
 
+.companion-quote-fold {
+  min-width: 0;
+  flex: none;
+}
+
+/* When the whole composer folds back to one line it owns the exit.
+   A retained quote would otherwise become an extra grid cell. */
+.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])
+  > .companion-quote-fold[inert],
+.composer.companion-composer[data-compact="auto"]:not([data-expanded]) > .companion-quote-fold[inert] {
+  display: none;
+}
+
 .companion-quote-bar {
   display: flex;
   align-items: center;
@@ -2329,7 +2824,14 @@
   border: 1px solid var(--hairline);
   background: color-mix(in oklab, var(--text) 3.6%, var(--glass-composer));
   box-shadow: none;
-  animation: rise var(--motion-surface) var(--ease-spring);
+  animation: companion-quote-in var(--motion-overlay) var(--ease-expo);
+}
+
+@keyframes companion-quote-in {
+  from {
+    translate: 0 6px;
+    opacity: 0.4;
+  }
 }
 
 .companion-quote-bar-accent {
@@ -2392,6 +2894,21 @@
   flex-direction: column;
   gap: 10px;
   margin: 12px 0 4px;
+}
+
+.companion-confirmation :is(h5, p) {
+  -webkit-user-select: text;
+  user-select: text;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.companion-confirmation p {
+  margin: 8px 0 0;
+  font-size: var(--text-nav);
+  line-height: 1.5;
+}
+.companion-confirmation .approval-acts {
+  margin-inline-start: 0;
 }
 
 .companion-failure-card {
@@ -2591,33 +3108,17 @@
 }
 
 /* ── 8. Responsive Tiers, Reduced Transparency & Motion Safety ────────────── */
-/* Compact panes (dual-sidebar desktop / tablet): tighten horizontal gutters while keeping side controls beside bubbles */
+/* Compact panes (dual-sidebar desktop / tablet): trim the dock and auxiliary cards. */
 @container pane (max-width: 680px) {
-  .companion-stream-scroll {
-    padding: 18px 16px 34px;
-  }
   .app:not([data-tier="mobile"]) .dock.companion-composer-dock {
-    padding: 6px 16px 14px;
-  }
-  .app:not([data-tier="mobile"]) .companion-talk-stage:not([data-empty="true"]) > .dock.companion-composer-dock {
-    padding: 0 16px 14px;
+    padding-bottom: 14px;
   }
   .app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] .companion-stream-scroll.is-empty {
-    padding: 18px 16px 14px;
+    padding-block: 18px 14px;
   }
   .app:not([data-tier="mobile"]) .companion-talk-stage[data-empty="true"] > .dock.companion-composer-dock {
-    padding: 4px 16px clamp(20px, 6dvh, 56px);
+    padding-block: 4px clamp(20px, 6dvh, 56px);
   }
-  .dock.companion-composer-dock > .dock-in {
-    max-width: 100%;
-  }
-  .companion-msg-user-bubble,
-  .companion-msg-quote-chip.is-user,
-  .companion-outbox-recovery {
-    max-width: 66%;
-  }
-  .companion-msg-bubble,
-  .companion-msg-quote-chip.is-companion,
   .companion-choice-row,
   .companion-artifacts-grid,
   .companion-refs-row,
@@ -2632,6 +3133,7 @@
     .companion-msg-user-bubble,
     .companion-msg-quote-chip.is-user,
     .companion-outbox-recovery,
+    .companion-worker-card,
     .companion-msg-bubble,
     .companion-msg-quote-chip.is-companion,
     .companion-choice-row,
@@ -2647,6 +3149,7 @@
     .companion-msg-user-bubble,
     .companion-msg-quote-chip.is-user,
     .companion-outbox-recovery,
+    .companion-worker-card,
     .companion-msg-bubble,
     .companion-msg-quote-chip.is-companion,
     .companion-choice-row,
@@ -2667,6 +3170,7 @@
   .companion-outbox-recovery {
     max-width: 86%;
   }
+  .companion-worker-card,
   .companion-msg-bubble,
   .companion-msg-quote-chip.is-companion,
   .companion-choice-row,
@@ -2691,7 +3195,7 @@
   .companion-msg-side-tools {
     order: 10;
     align-self: flex-end;
-    min-height: 22px;
+    min-height: 24px;
     padding: 0 2px;
     margin-top: -4px;
     transform: translateY(2px);
@@ -2776,10 +3280,12 @@
     .companion-outbox-entry {
       padding: 6px 0 2px;
     }
-    .companion-vrow[data-group-prev="true"] {
+    .companion-vrow[data-group-prev="true"],
+    .companion-outbox-entry[data-group-prev="true"] {
       padding-top: 2px;
     }
-    .companion-vrow[data-group-next="true"] {
+    .companion-vrow[data-group-next="true"],
+    .companion-outbox-entry[data-group-next="true"] {
       padding-bottom: 0;
     }
     .companion-reply-status[data-continuing="true"] {
@@ -2789,7 +3295,7 @@
 }
 
 :root[data-tier="mobile"] .companion-stream-scroll {
-  padding: 18px calc(12px + var(--sar)) 28px calc(12px + var(--sal));
+  padding: 18px calc(12px + var(--sar)) 36px calc(12px + var(--sal));
   -webkit-mask-image: linear-gradient(to bottom, transparent 0, black 14px, black 100%);
   mask-image: linear-gradient(to bottom, transparent 0, black 14px, black 100%);
 }
@@ -2898,6 +3404,15 @@
   gap: 6px;
   flex-wrap: wrap;
   flex: none;
+}
+
+.companion-search-slot {
+  flex: none;
+}
+
+.companion-search-slot > .sb-collapse-inner {
+  overflow: clip;
+  overflow-clip-margin: 6px;
 }
 
 .companion-search-bar {
@@ -3055,6 +3570,7 @@
   max-width: 82%;
 }
 
+:root[data-tier="mobile"] .companion-worker-card,
 :root[data-tier="mobile"] .companion-msg-bubble,
 :root[data-tier="mobile"] .companion-msg-quote-chip.is-companion,
 :root[data-tier="mobile"] .companion-choice-row,
@@ -3102,7 +3618,8 @@
 
 @media (pointer: coarse) {
   .composer.companion-composer[data-companion-capsule="true"] {
-    --companion-capsule-ctl: 36px;
+    --companion-capsule-ctl: 44px;
+    --companion-capsule-pad: 2px;
   }
   .companion-choice-pill,
   .companion-ref-pill,
@@ -3112,7 +3629,8 @@
 }
 
 :root[data-pointer="coarse"] .composer.companion-composer[data-companion-capsule="true"] {
-  --companion-capsule-ctl: 36px;
+  --companion-capsule-ctl: 44px;
+  --companion-capsule-pad: 2px;
 }
 
 :root[data-pointer="coarse"] .companion-choice-pill,
@@ -3152,8 +3670,8 @@
 }
 
 .companion-del-card[data-tone="attention"] {
-  border-color: color-mix(in oklab, var(--status-attention) 52%, var(--border));
-  background: color-mix(in oklab, var(--status-attention) 6%, var(--raised));
+  border-color: color-mix(in oklab, var(--status-attention) 18%, var(--border));
+  background: color-mix(in oklab, var(--status-attention) 4%, var(--raised));
 }
 
 .companion-del-card[data-tone="working"] {
@@ -3162,6 +3680,7 @@
 
 .companion-del-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -3170,6 +3689,7 @@
 
 .companion-del-pair {
   display: flex;
+  flex: 1 1 10em;
   align-items: center;
   gap: 6px;
   min-width: 0;
@@ -3208,6 +3728,12 @@
   font-size: var(--text-nav);
   font-weight: 600;
   color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  text-wrap: balance;
+  overflow-wrap: anywhere;
 }
 
 .companion-del-host {
@@ -3219,46 +3745,36 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 3px 9px;
-  border-radius: var(--radius-pill);
   font-size: var(--text-micro);
   font-weight: 500;
   flex: none;
-  background: var(--inset);
+  max-width: 100%;
+  overflow-wrap: anywhere;
   color: var(--secondary);
+  transition: color var(--motion-surface) var(--ease-standard);
 }
 
 .companion-del-pill[data-tone="working"] {
-  background: color-mix(in oklab, var(--status-running) 14%, transparent);
   color: var(--status-running);
 }
 
 .companion-del-pill[data-tone="attention"] {
-  background: color-mix(in oklab, var(--status-attention) 16%, transparent);
   color: var(--status-attention);
 }
 
 .companion-del-pill[data-tone="ok"] {
-  background: color-mix(in oklab, var(--status-accepted) 14%, transparent);
   color: var(--status-accepted);
 }
 
 .companion-del-pill[data-tone="error"] {
-  background: color-mix(in oklab, var(--status-error) 14%, transparent);
   color: var(--status-error);
-}
-
-.companion-del-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: var(--radius-round);
-  background: currentColor;
 }
 
 .companion-del-body {
   display: flex;
   flex-direction: column;
   gap: 4px;
+  overflow-wrap: anywhere;
 }
 
 .companion-del-title {
@@ -3282,9 +3798,7 @@
   display: flex;
   align-items: flex-start;
   gap: 6px;
-  padding: 7px 10px;
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--status-accepted) 8%, var(--stage-panel));
+  overflow-wrap: anywhere;
   font-size: var(--text-caption);
   color: var(--text);
   line-height: 1.48;
@@ -3300,10 +3814,6 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 9px 10px;
-  border-radius: var(--radius-control);
-  background: color-mix(in oklab, var(--status-attention) 9%, var(--surface));
-  border: 1px solid color-mix(in oklab, var(--status-attention) 28%, transparent);
 }
 
 .companion-del-needs-prompt {
@@ -3311,12 +3821,21 @@
   font-size: var(--text-caption);
   color: var(--text);
   line-height: 1.45;
+  overflow-wrap: anywhere;
 }
 
 .companion-del-reply-form {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 6px;
+}
+
+.companion-del-reply-form > .btn {
+  flex: none;
+  aspect-ratio: 1;
+  padding: 0;
+  height: var(--input-h);
+  border-radius: var(--radius-round);
 }
 
 .companion-del-reply-input {
@@ -3360,14 +3879,8 @@
   .companion-computer-live-dot,
   .companion-computer-live-dot::after,
   .companion-empty-chat,
-  .companion-empty-aura,
-  :root:not([data-page-hidden="true"]) .companion-vrow[data-fresh="true"] .companion-msg.is-companion,
-  .companion-stream-dots > span {
+  .companion-empty-aura {
     animation: none;
-  }
-  .companion-stream-dots > span {
-    opacity: 0.65;
-    transform: none;
   }
   .companion-choice-pill,
   .companion-artifact-thumb,

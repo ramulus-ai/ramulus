@@ -19,6 +19,7 @@ import { writeClipboardText } from "../actions.tsx";
 import { observeNonZeroElementRect } from "./Controls.tsx";
 import { PreviewHeaderControls, usePreviewHeaderMenu } from "./header-slot.tsx";
 import { type JsonValidation, validateJson } from "./json-model.ts";
+import { usePreviewPosition } from "./preview-position.ts";
 
 function formatJsonPath(parent: string, key: string | number): string {
   if (typeof key === "number") return `${parent}[${key}]`;
@@ -401,11 +402,17 @@ export default function JsonPreview({
   }
 
   const shouldVirtualize = rows.length > VIRTUALIZE_THRESHOLD;
+  const saved = usePreviewPosition(scrollRef, {
+    ready: parsed.valid,
+    remember: !needle && expandDepth === 2 && overrides.size === 0,
+  });
+  const getItemKey = useCallback((index: number) => rows[index]?.path ?? index, [rows]);
   const virtualizer = useVirtualizer({
     count: shouldVirtualize ? rows.length : 0,
     getScrollElement: () => scrollRef.current,
+    initialOffset: () => scrollRef.current?.scrollTop ?? saved?.top ?? 0,
     estimateSize: () => JSON_ROW_HEIGHT,
-    getItemKey: (index) => rows[index]?.path ?? index,
+    getItemKey,
     overscan: 20,
     initialRect: DEFAULT_VIRTUAL_RECT,
     observeElementRect: observeNonZeroElementRect,
@@ -519,6 +526,8 @@ export default function JsonPreview({
     );
   }
 
+  // Keep the focused disclosure mounted when the tree crosses the threshold.
+  const visibleRows = shouldVirtualize ? virtualizer.getVirtualItems() : rows.map((_, index) => ({ index, start: 0 }));
   return (
     <div className="preview-body json-viewer">
       <PreviewHeaderControls standaloneMenu={buildJsonMenu}>
@@ -626,17 +635,24 @@ export default function JsonPreview({
       >
         {rows.length === 0 ? (
           <div className="empty-note">{t("preview.jsonEmpty")}</div>
-        ) : shouldVirtualize ? (
-          <div className="json-virt-canvas" style={{ height: virtualizer.getTotalSize() }}>
-            {virtualizer.getVirtualItems().map((vRow) => {
-              const row = rows[vRow.index];
+        ) : (
+          <div
+            className={shouldVirtualize ? "json-virt-canvas" : undefined}
+            style={shouldVirtualize ? { height: virtualizer.getTotalSize() } : undefined}
+          >
+            {visibleRows.map(({ index, start }) => {
+              const row = rows[index];
               if (!row) return null;
               return (
-                <div key={vRow.key} className="json-virt-item" style={{ transform: `translateY(${vRow.start}px)` }}>
+                <div
+                  key={row.path}
+                  className={shouldVirtualize ? "json-virt-item" : undefined}
+                  style={shouldVirtualize ? { transform: `translateY(${start}px)` } : undefined}
+                >
                   <JsonTreeRow
                     row={row}
                     selected={row.path === selectedRow?.path}
-                    isActiveMatch={vRow.index === activeMatchRowIdx}
+                    isActiveMatch={index === activeMatchRowIdx}
                     onSelect={setSelectedPath}
                     onToggle={handleToggle}
                     onCopyPath={handleCopyPath}
@@ -647,20 +663,6 @@ export default function JsonPreview({
               );
             })}
           </div>
-        ) : (
-          rows.map((row, idx) => (
-            <JsonTreeRow
-              key={row.path}
-              row={row}
-              selected={row.path === selectedRow?.path}
-              isActiveMatch={idx === activeMatchRowIdx}
-              onSelect={setSelectedPath}
-              onToggle={handleToggle}
-              onCopyPath={handleCopyPath}
-              onCopyValue={handleCopyValue}
-              onSendNode={onSendNode}
-            />
-          ))
         )}
         {truncated ? (
           <div className="json-row preview-meta">{t("preview.jsonMoreItems", { n: MAX_FLAT_ROWS })}</div>

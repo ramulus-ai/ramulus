@@ -46,6 +46,7 @@ export function AgentActionPill({
   preferUpdate = false,
   onSoftwareRequest,
   onSignIn,
+  signInLabel,
   onOpenChat,
   onRetryProbe,
 }: {
@@ -57,6 +58,7 @@ export function AgentActionPill({
   preferUpdate?: boolean;
   onSoftwareRequest?: (req: AgentSoftwareRequest) => void;
   onSignIn?: () => void;
+  signInLabel?: string;
   onOpenChat?: () => void;
   onRetryProbe?: () => void;
 }) {
@@ -250,7 +252,7 @@ export function AgentActionPill({
     probing: t("agents.store.probing"),
     get: t("agents.store.pill.get"),
     update: t("agents.store.pill.update"),
-    sign_in: t("agents.store.pill.signIn"),
+    sign_in: signInLabel ?? t("agents.store.pill.signIn"),
     open: t("agents.store.pill.use"),
     queued: t("agents.store.pill.queued"),
     retry: t("agents.store.pill.retry"),
@@ -265,11 +267,13 @@ export function AgentActionPill({
       type="button"
       className="ag-pill"
       data-state={state}
+      aria-busy={state === "probing" || undefined}
+      aria-label={state === "probing" ? labelMap.probing : undefined}
       disabled={disabled}
       onClick={handleClick}
       data-tip={status?.stepLabel ?? undefined}
     >
-      {labelMap[state]}
+      {state === "probing" ? null : labelMap[state]}
     </button>
   );
 }

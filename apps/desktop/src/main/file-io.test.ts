@@ -2,6 +2,7 @@ import { mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncat
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { hostFsLocation } from "@ramulus/core";
 import type { BrowserWindow } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
@@ -77,19 +78,24 @@ describe("Desktop native file-io controller", () => {
       return new Response("not found", { status: 404 });
     });
 
+    const openHtmlInBrowser = vi.fn(async (_path: string) => {});
+    const isWindowValid = vi.fn(() => true);
     const controller = createDesktopFileIoController({
       desktopData,
       getDownloadsDir: () => downloads,
       getLocalHostContext: async () => ({
         hostId: "local-host",
         baseUrl: "http://127.0.0.1:4317",
-        workspacePaths: [workspace],
-        companionWorkspacePaths: [companionDir],
+        workspaceRoots: new Map([
+          ["w1", workspace],
+          ["companion", companionDir],
+        ]),
         profileDirs: [],
         agentConfigPaths: [],
       }),
       getAllowedStreamOrigins: async () => new Set(["http://127.0.0.1:4317", "https://peer.example.ts.net:4317"]),
-      isWindowValid: () => true,
+      isWindowValid,
+      openHtmlInBrowser,
       clipboard: { write: clipboardWrite } as unknown as typeof import("electron").clipboard,
       ClipboardItemCtor: FakeClipboardItem as unknown as typeof import("electron").ClipboardItem,
       nativeImage: {
@@ -109,6 +115,9 @@ describe("Desktop native file-io controller", () => {
 
     return {
       root,
+      outside,
+      openHtmlInBrowser,
+      isWindowValid,
       downloads,
       workspace,
       wsImage,
@@ -124,6 +133,66 @@ describe("Desktop native file-io controller", () => {
       win: {} as BrowserWindow,
     };
   }
+
+  it("opens a local HTML file in place, including an explicit Host file outside any workspace", async () => {
+    const f = await setupFixture();
+    const name = "Report #1 中文.HTM";
+    const report = join(f.workspace, name);
+    const outside = join(f.outside, "other.html");
+    await writeFile(report, "<p>Report</p>");
+    await writeFile(outside, "<p>Outside</p>");
+    const local = { kind: "local", hostId: "local-host", workspaceId: "w1", path: name };
+    expect(await f.controller.openHtmlFile(f.win, local)).toBe(true);
+    expect(f.openHtmlInBrowser).toHaveBeenCalledExactlyOnceWith(report);
+    const hostFile = hostFsLocation(outside)!;
+    expect(await f.controller.openHtmlFile(f.win, { ...local, ...hostFile })).toBe(true);
+    expect(f.openHtmlInBrowser).toHaveBeenLastCalledWith(outside);
+    expect(await f.controller.revealPath(f.win, outside)).toBe(false);
+    f.isWindowValid.mockReturnValue(false);
+    expect(await f.controller.openHtmlFile(f.win, local)).toBe(false);
+    expect(f.openHtmlInBrowser).toHaveBeenCalledTimes(2);
+  });
+
+  it("rejects remote origins, non-HTML targets, directories, traversal and redirected files", async () => {
+    const f = await setupFixture();
+    const local = { kind: "local", hostId: "local-host", workspaceId: "w1", path: "index.html" };
+    await writeFile(join(f.workspace, local.path), "Hello");
+    await mkdir(join(f.workspace, "folder.html"));
+    await symlink(f.outsideSecret, join(f.workspace, "link.html"));
+    for (const change of [
+      { hostId: "remote" },
+      { workspaceId: "peer~hostfs_root" },
+      { workspaceId: "missing" },
+      ...[
+        "assets/hero.png",
+        "missing.html",
+        "folder.html",
+        "link.html",
+        "../index.html",
+        "/index.html",
+        "file:///index.html",
+        "https://example.org/index.html",
+        "index.html\0.html",
+        "C:/report.html",
+      ].map((path) => ({ path })),
+    ]) {
+      expect(await f.controller.openHtmlFile(f.win, { ...local, ...change })).toBe(false);
+    }
+    expect(f.openHtmlInBrowser).not.toHaveBeenCalled();
+  });
+
+  it("opens drafts in a sandboxed private copy, ignoring a supplied path", async () => {
+    const f = await setupFixture();
+    const html = `"></iframe><script>test()</script>&lt;`;
+    await f.controller.openHtmlFile(f.win, { kind: "snapshot", html, path: f.outsideSecret });
+    const copy = f.openHtmlInBrowser.mock.calls[0]![0];
+    expect(copy.startsWith(f.controller._stageRoot)).toBe(true);
+    const doc = await readFile(copy, "utf8");
+    expect(doc).toContain('sandbox="allow-scripts"');
+    expect(doc).toContain("&quot;>&lt;/iframe>&lt;script>test()&lt;/script>&amp;lt;");
+    expect(doc).not.toContain("<script>");
+    expect(await readFile(f.outsideSecret, "utf8")).toBe("TOP_SECRET");
+  });
 
   it("sanitizes filenames and preserves compound extensions", () => {
     expect(sanitizeDownloadFilename("../../evil/photo:1.png")).toBe("photo_1.png");
@@ -150,7 +219,10 @@ describe("Desktop native file-io controller", () => {
     expect(isAuthorizedMediaStreamUrl("file:///etc/passwd", origins)).toBeNull();
   });
 
-  it("copies a local video above the IPC limit and rejects files above the stream limit", async () => {
+  // Hosted macOS runners can materialize every byte of the sparse file during copy.
+  it("copies a local video above the former 512 MiB limit and rejects files above the stream limit", {
+    timeout: 30_000,
+  }, async () => {
     const f = await setupFixture();
     const localPath = join(f.workspace, "clip.mp4");
     await writeFile(localPath, "video");
@@ -162,6 +234,7 @@ describe("Desktop native file-io controller", () => {
     expect(f.fetchImpl).not.toHaveBeenCalled();
     await truncate(localPath, MAX_STREAM_SAVE_BYTES + 1);
     await expect(f.controller.saveFile(f.win, input)).rejects.toThrow("File exceeds size limit");
+    expect(await readdir(f.downloads)).toEqual(["clip.mp4"]);
   });
 
   it("does not publish a partial, oversized or truncated download", async () => {

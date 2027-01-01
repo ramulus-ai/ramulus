@@ -36,6 +36,32 @@ export function openExternalUrl(url: string, platform?: Pick<WorkbenchPlatform, 
   globalThis.open?.(target, "_blank", "noopener,noreferrer");
 }
 
+/** Keep the app-owned document separate from the opaque frame running file content. */
+export function openHtmlPreviewTab(name: string, html: string): boolean {
+  const tab = globalThis.open?.("about:blank", "_blank");
+  if (!tab) return false;
+  try {
+    tab.opener = null;
+    const doc = tab.document;
+    doc.title = name;
+    const viewport = doc.createElement("meta");
+    viewport.name = "viewport";
+    viewport.content = "width=device-width, initial-scale=1";
+    doc.head.append(viewport);
+    const frame = doc.createElement("iframe");
+    frame.title = name;
+    frame.setAttribute("sandbox", "allow-scripts");
+    frame.referrerPolicy = "no-referrer";
+    frame.style.cssText = "position:fixed;inset:0;width:100%;height:100%;border:0";
+    frame.srcdoc = html;
+    doc.body.replaceChildren(frame);
+    return true;
+  } catch (err) {
+    tab.close();
+    throw err;
+  }
+}
+
 /** Clipboard bridge baked into a standalone HTML export running outside the Workbench. */
 export const standaloneClipboardCopy =
   "async function(text){try{await navigator.clipboard.writeText(text);return true}catch{return false}}";

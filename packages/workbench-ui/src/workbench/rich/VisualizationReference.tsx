@@ -1,14 +1,28 @@
 import { HostRequestError } from "@ramulus/client";
-import { hostFsLocation } from "@ramulus/core";
+import { hostFsLocation, isCompanionFsWorkspaceId } from "@ramulus/core";
 import type { TokenizerExtension } from "marked";
+import { useContext } from "react";
 import { useHostStore } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
+import { ShellContext } from "../../shell/context.ts";
 import { deferredSurface } from "../../ui/lazy-chunk.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
+import { fileKey } from "../keys.ts";
+import { formatImageBytes } from "./image-format.ts";
 import { resolveFileTarget, type WorkspacePathCandidate } from "./workspace-href.ts";
 
-const LazyInlineHtmlCard = deferredSurface(() =>
-  import("./InlineHtmlCard.tsx").then((m) => ({ default: m.InlineHtmlCard })),
+function VisualizationPending() {
+  return (
+    <div className="rich-loading" style={{ minHeight: 320 }}>
+      <SurfacePending variant="inline" labelKey="file.loading" />
+    </div>
+  );
+}
+
+const LazyInlineHtmlCard = deferredSurface(
+  () => import("./InlineHtmlCard.tsx").then((m) => ({ default: m.InlineHtmlCard })),
+  <VisualizationPending />,
 );
 
 // Codex emits a private-use delimited JSON object on its own line in the reply.
@@ -47,7 +61,8 @@ function parseReference(raw: string) {
   }
 }
 
-const htmlSize = (text: string) => text.length * 2;
+type VisualizationContent = string | { size: number };
+const htmlSize = (content: VisualizationContent) => (typeof content === "string" ? content.length * 2 : 0);
 
 export function VisualizationReference({
   raw,
@@ -64,6 +79,7 @@ export function VisualizationReference({
 }) {
   const t = useT();
   const host = useHostStore();
+  const shell = useContext(ShellContext);
   const ref = parseReference(raw);
   const file =
     ref && workspaceId
@@ -80,7 +96,7 @@ export function VisualizationReference({
       : file?.kind === "workspace"
         ? file
         : null;
-  const resource = useHostResource(
+  const resource = useHostResource<VisualizationContent>(
     host,
     target && !streaming ? `visualization:${target.workspaceId}:${target.path}` : null,
     async (signal) => {
@@ -93,26 +109,47 @@ export function VisualizationReference({
         }
         throw error;
       });
-      if (!file.text?.trim() || file.truncated || file.size > 1024 * 1024)
-        throw new Error(t("rich.visualization.unreadable"));
+      // Keep automatic chat reads bounded. Open larger pages in the file viewer on demand.
+      if (file.truncated || file.size > 1024 * 1024) return { size: file.size };
+      if (!file.text?.trim()) throw new Error(t("rich.visualization.unreadable"));
       return file.text;
     },
     { sizeOf: htmlSize, staleTimeMs: 30_000, gcTimeMs: 300_000, tags: target ? [`files:${target.workspaceId}`] : [] },
   );
-  if (streaming || resource.loading)
-    return (
-      <div className="rich-loading" role="status" style={{ minHeight: 320 }}>
-        {t("file.loading")}
-      </div>
-    );
+  if (streaming || resource.loading) return <VisualizationPending />;
   if (!ref || !target || resource.error || !resource.data) {
     return (
       <div className="rich-card rich-err-banner" role="status">
         <span>{resource.error || t("rich.visualization.unavailable")}</span>
-        {target && (
+        {target ? (
           <button type="button" className="btn xs" onClick={() => void resource.refresh()}>
             {t("common.retry")}
           </button>
+        ) : null}
+      </div>
+    );
+  }
+  if (typeof resource.data !== "string") {
+    return (
+      <div className="rich-card rich-card-head" role="status">
+        <span className="rich-card-lang">{target.path.split("/").at(-1)}</span>
+        <span className="rich-card-meta">{formatImageBytes(resource.data.size)}</span>
+        <span className="sp" />
+        {shell ? (
+          <button
+            type="button"
+            className="btn sm"
+            onClick={() =>
+              shell.openTab(fileKey(target.workspaceId, target.path), {
+                dest: isCompanionFsWorkspaceId(target.workspaceId) ? "companion" : "workbench",
+                beside: true,
+              })
+            }
+          >
+            {t("context.drawer.openFile")}
+          </button>
+        ) : (
+          <span>{t("rich.visualization.unreadable")}</span>
         )}
       </div>
     );

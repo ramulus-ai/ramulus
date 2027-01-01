@@ -690,6 +690,7 @@ mod tests {
 
     #[test]
     fn every_registered_tool_schema_matches_the_dispatch_argument_check() {
+        let _runtime_test = TEST_RUNTIME_LOCK.blocking_lock();
         let registry = build_registry(&RuntimeOptions::embedded(false));
         // These schemas declare `additionalProperties: true`.
         let open = [
@@ -709,6 +710,23 @@ mod tests {
         ];
         let violations = registry.input_conformance_violations(&open);
         assert!(violations.is_empty(), "{violations:#?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ending_a_session_without_browser_grants_releases_idle_registry_hooks_immediately() {
+        use ramulus_computer_core::session::{fire_session_end, session_end_hook_count};
+
+        let _runtime_test = TEST_RUNTIME_LOCK.lock().await;
+        let baseline = session_end_hook_count();
+        let mut options = RuntimeOptions::embedded(false);
+        options.prepare_desktop_environment = false;
+        let registries = [build_registry(&options), build_registry(&options)];
+        assert!(session_end_hook_count() > baseline);
+        assert!(fire_session_end("idle-registry-hooks"));
+        // Do not yield. Dropping the registries must not depend on a cleanup
+        // task getting a turn when neither browser has a socket to release.
+        drop(registries);
+        assert_eq!(session_end_hook_count(), baseline);
     }
 
     #[tokio::test]
@@ -757,19 +775,14 @@ mod tests {
         let public = "runtime-recording-idle";
         let internal = runtime.compatibility_context.runtime_session_key(public);
         let prefix = format!("__cua_runtime_{}:", runtime.compatibility_context.runtime_scope_key());
-        runtime
-            .invoke(
-                "start_session",
-                serde_json::json!({"session": public, "capture_scope": "auto"}),
-            )
-            .await
-            .unwrap();
+        // Like Studio's direct agent.tool path, start without start_session.
         let output = tempfile::tempdir().unwrap();
         let started = runtime
-            .invoke(
+            .invoke_from_trusted_adapter(
                 "start_recording",
                 serde_json::json!({
                     "session": public,
+                    "_input_origin": "agent",
                     "output_dir": output.path(),
                     "record_video": false,
                 }),
@@ -778,6 +791,27 @@ mod tests {
             .unwrap();
         assert_ne!(started.is_error, Some(true));
         assert!(runtime.registry.recording.current_state().enabled);
+
+        // A read under the same public label must refresh both clocks.
+        assert_eq!(
+            runtime.registry.recording.current_state().owner.as_deref(),
+            Some(internal.as_str())
+        );
+        let check_started = std::time::Instant::now();
+        let before = now_unix_secs();
+        runtime.last_activity.store(before - 1, Ordering::Relaxed);
+        let state = runtime
+            .invoke_from_trusted_adapter(
+                "get_recording_state",
+                serde_json::json!({"session": public, "_input_origin": "agent"}),
+            )
+            .await
+            .unwrap();
+        assert_ne!(state.is_error, Some(true));
+        assert_eq!(state.structured_content.unwrap()["recording"], true);
+        assert!(runtime.last_activity.load(Ordering::Relaxed) >= before);
+        assert!(ramulus_computer_core::session::session_idle_duration(&internal).unwrap() <= check_started.elapsed());
+        assert!(!ramulus_computer_core::session::has_session_activity(public));
 
         let evicted = ramulus_computer_core::session::evict_idle_with_prefix(Duration::ZERO, &prefix);
         assert!(evicted.contains(&internal));

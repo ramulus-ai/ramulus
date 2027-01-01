@@ -577,6 +577,7 @@ describe("@ramulus/engine Wave 2 generalization", () => {
     };
 
     const adapter = createEngineAdapter({
+      toolMode: "direct",
       dataDir,
       env: {},
       resolveProviders: async () => [
@@ -723,6 +724,7 @@ describe("@ramulus/engine Wave 2 generalization", () => {
 
     const adapter = createEngineAdapter({
       dataDir,
+      toolMode: "direct",
       env: {},
       resolveProviders: async () => [
         {
@@ -870,7 +872,7 @@ describe("@ramulus/engine Wave 2 generalization", () => {
   it.each(["coding", "general"] as const)(
     "keeps visual prompts and tools aligned with adopted Skills in %s mode",
     (assistantMode) => {
-      const opts = { cwd: tmpdir(), assistantMode };
+      const opts = { cwd: tmpdir(), assistantMode, toolMode: "direct" as const, hasGenuiPublisher: true };
       const visual = {
         kind: "skill",
         name: "ramulus-genui",
@@ -958,7 +960,7 @@ describe("@ramulus/engine Wave 2 generalization", () => {
     // L0 instructions are always included.
     expect(prompt).toContain("Ramulus L0 Environment Guidance: workspace demo (git:main).");
     // Built-in skills render in compact progressive catalog mode — NEVER dumped inline.
-    expect(prompt).toContain("## Ramulus Environment Skills (call `load_skill` on demand)");
+    expect(prompt).toContain("## Ramulus Environment Skills (call `tools.load_skill` on demand)");
     expect(prompt).toContain("- `ramulus-core`: Ramulus identity and CLI recovery [references: exit-codes.md]");
     expect(prompt).not.toContain("SECRET_BUILTIN_CORE_BODY_NEVER_INLINED");
     expect(prompt).not.toContain("SECRET_BUILTIN_WORKTREE_BODY_NEVER_INLINED");
@@ -989,9 +991,9 @@ describe("@ramulus/engine Wave 2 generalization", () => {
         ],
       },
     });
-    expect(routedPrompt).toContain("## Ramulus Environment Skills (call `load_skill` on demand)");
+    expect(routedPrompt).toContain("## Ramulus Environment Skills (call `tools.load_skill` on demand)");
     expect(routedPrompt).toContain(
-      "## Available Skills (call `load_skill` on demand before applying a matching skill)",
+      "## Available Skills (call `tools.load_skill` on demand before applying a matching skill)",
     );
     expect(routedPrompt).not.toContain("ALWAYS_INLINE_SMALL_USER_SKILL_BODY");
     expect(routedPrompt).toContain("PINNED_DIRECT_USER_BODY");
@@ -1037,13 +1039,12 @@ describe("@ramulus/engine Wave 2 generalization", () => {
                       index: 0,
                       id: "call_load_env_router",
                       type: "function",
-                      function: { name: "load_skill", arguments: '{"name":"ramulus-env"}' },
-                    },
-                    {
-                      index: 1,
-                      id: "call_load_builtin",
-                      type: "function",
-                      function: { name: "load_skill", arguments: '{"name":"ramulus-core"}' },
+                      function: {
+                        name: "codemode",
+                        arguments: JSON.stringify({
+                          code: 'text(await tools.load_skill({name:"ramulus-env"})); return await tools.load_skill({name:"ramulus-core"})',
+                        }),
+                      },
                     },
                   ],
                 },
@@ -1103,8 +1104,7 @@ describe("@ramulus/engine Wave 2 generalization", () => {
     expect(systemContent).not.toContain("ramulus-computer");
 
     const toolNames = (capturedRequests[0]?.tools ?? []).map((t) => t.function?.name);
-    expect(toolNames).toContain("load_skill");
-    expect(toolNames).not.toContain("create_genui");
+    expect(toolNames).toEqual(["codemode"]);
     expect(systemContent).not.toMatch(/\bgenui\b|create_genui/i);
     const finalText = events
       .filter((e): e is Extract<AgentEvent, { type: "text.done" }> => e.type === "text.done")

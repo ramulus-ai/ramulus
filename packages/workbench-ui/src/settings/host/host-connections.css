@@ -58,6 +58,29 @@
   white-space: nowrap;
 }
 
+.host-pair-flow .host-pair-install {
+  width: 100%;
+  margin-top: 10px;
+}
+
+/* Keep the confirmation and all actions together in short landscape sheets. */
+@media (max-height: 500px) and (min-width: 560px) {
+  .host-pair-flow .wiz-rail:has(+ .wiz-done),
+  .host-pair-flow .wiz-done-halo {
+    display: none;
+  }
+  .host-pair-flow .wiz-done {
+    padding-top: 0;
+    gap: 6px;
+  }
+  .host-pair-flow .wiz-done .wiz-facts > div {
+    padding-block: 5px;
+  }
+  .host-pair-flow .wiz-done-acts {
+    margin-top: 2px;
+  }
+}
+
 /* The wizard body has no bottom padding to offset when the footer sticks. */
 .dlg.wiz .dlg-b > .host-pair-flow > .dlg-f.wiz-f {
   bottom: 0;
@@ -272,6 +295,8 @@
 .host-cam-box {
   display: flex;
   flex-direction: column;
+  flex-shrink: 0;
+  scroll-margin-block: 8px;
   gap: 10px;
   padding: 12px;
   border-radius: var(--radius-card);
@@ -303,10 +328,10 @@
   position: relative;
   width: 100%;
   aspect-ratio: 4 / 3;
-  max-height: 270px;
+  max-height: min(270px, 40dvh);
   border-radius: var(--radius-control);
   overflow: hidden;
-  background: #0b0e0d;
+  background: var(--inset);
 }
 
 .host-cam-video {
@@ -314,6 +339,30 @@
   height: 100%;
   display: block;
   object-fit: cover;
+}
+
+.host-cam-status {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  background: var(--inset);
+  color: var(--secondary);
+  font-size: var(--text-control);
+}
+
+.host-cam-status > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.host-cam-box > .help {
+  margin: 0;
+}
+
+.host-cam-box .btn {
+  min-height: 44px;
 }
 
 .host-cam-overlay {
@@ -327,18 +376,25 @@
 
 .host-cam-reticle {
   position: relative;
-  width: min(176px, 56%);
+  container-type: size;
+  width: min(176px, 56%, 34dvh);
   aspect-ratio: 1 / 1;
-  border-radius: 18px;
+  border-radius: var(--radius-menu);
+  color: var(--brand-accent);
   box-shadow: 0 0 0 999px rgb(0 0 0 / 0.24);
   overflow: hidden;
+}
+
+:root[data-appearance="light"] .host-cam-reticle {
+  color: var(--button-text);
 }
 
 .host-cam-corner {
   position: absolute;
   width: 24px;
   height: 24px;
-  border-color: var(--brand-accent);
+  border-color: currentColor;
+  filter: drop-shadow(0 1px 2px var(--overlay-backdrop));
   border-style: solid;
   border-width: 0;
 }
@@ -348,7 +404,7 @@
   left: 0;
   border-top-width: 3px;
   border-left-width: 3px;
-  border-top-left-radius: 16px;
+  border-top-left-radius: var(--radius-control);
 }
 
 .host-cam-corner.is-tr {
@@ -356,7 +412,7 @@
   right: 0;
   border-top-width: 3px;
   border-right-width: 3px;
-  border-top-right-radius: 16px;
+  border-top-right-radius: var(--radius-control);
 }
 
 .host-cam-corner.is-br {
@@ -364,7 +420,7 @@
   right: 0;
   border-bottom-width: 3px;
   border-right-width: 3px;
-  border-bottom-right-radius: 16px;
+  border-bottom-right-radius: var(--radius-control);
 }
 
 .host-cam-corner.is-bl {
@@ -372,7 +428,7 @@
   left: 0;
   border-bottom-width: 3px;
   border-left-width: 3px;
-  border-bottom-left-radius: 16px;
+  border-bottom-left-radius: var(--radius-control);
 }
 
 .host-cam-beam {
@@ -382,8 +438,8 @@
   top: 10px;
   height: 2px;
   border-radius: var(--radius-pill);
-  background: linear-gradient(90deg, transparent, var(--brand-accent), transparent);
-  box-shadow: 0 0 10px var(--brand-accent);
+  background: linear-gradient(90deg, transparent, currentColor, transparent);
+  box-shadow: 0 0 10px currentColor;
   animation: host-cam-scan 2.2s ease-in-out infinite alternate;
   will-change: transform;
 }
@@ -393,7 +449,7 @@
     transform: translate3d(0, 0, 0);
   }
   to {
-    transform: translate3d(0, 148px, 0);
+    transform: translate3d(0, calc(100cqh - 22px), 0);
   }
 }
 
@@ -401,6 +457,17 @@
   .host-cam-beam {
     animation: none;
     top: 50%;
+  }
+}
+
+@media (max-height: 500px) {
+  /* Leave the whole short scrollport available for the viewfinder. */
+  .dlg.wiz .dlg-b > .host-pair-flow:has(.host-cam-stage) > .dlg-f.wiz-f {
+    position: static;
+  }
+  .host-cam-box {
+    padding-block: 6px;
+    gap: 6px;
   }
 }
 
@@ -415,6 +482,40 @@
 .host-cam-foot > .help {
   margin: 0;
   flex: 1 1 160px;
+}
+
+.host-cam-slow-hint {
+  display: inline-flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 0;
+  color: var(--secondary);
+  font-size: var(--text-meta);
+  line-height: 1.4;
+  animation: host-cam-hint-in var(--motion-sheet) var(--ease-standard) both;
+}
+
+.host-cam-slow-hint > .i {
+  flex: 0 0 auto;
+  color: var(--brand-accent);
+  margin-top: 2px;
+}
+
+@keyframes host-cam-hint-in {
+  from {
+    opacity: 0;
+    transform: translateY(-3px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .host-cam-slow-hint {
+    animation: none;
+  }
 }
 
 /* ── Network & Tailscale Connection Guide (.host-net-guide) ───────────────── */
@@ -1061,6 +1162,14 @@
   white-space: nowrap;
 }
 
+.host-route-seg button.host-route-missing {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--tertiary);
+  cursor: not-allowed;
+}
+
 /* Route Diagnostics Matrix (Flex column prevents CSS Grid min-content horizontal blowout) */
 .host-route-matrix {
   display: flex;
@@ -1108,6 +1217,13 @@
 }
 .host-route-card > .host-route-card-top {
   padding: 12px 14px;
+}
+.host-route-card > .conn-pop-direct {
+  margin: 8px 14px;
+}
+.host-route-card-top + .conn-pop-direct {
+  margin-top: 0;
+  border-top: 1px solid var(--hairline);
 }
 .host-route-details {
   display: flex;
@@ -2243,13 +2359,22 @@
 
 .host-invite-qr {
   align-self: center;
-  width: min(232px, 100%);
+  width: min(272px, 100%);
   padding: 12px;
   border-radius: var(--radius-control);
   background: color-mix(in oklab, var(--text) 2.5%, var(--surface));
   color: var(--text);
   border: 1px solid var(--border);
   box-shadow: none;
+}
+
+.host-invite-qr .remote-qr-frame {
+  max-width: 100%;
+}
+
+.host-invite-qr .remote-qr-frame .qr-svg {
+  width: min(240px, 100%);
+  height: auto;
 }
 
 .host-invite-qr .qr-caption {
@@ -2685,6 +2810,7 @@
 
 @media (pointer: coarse) {
   .host-pair-flow .wiz-f .btn,
+  .host-pair-flow .wiz-done .btn,
   .host-pair-flow .host-manual-disc > summary,
   .host-quick-grid .input,
   .host-confirm-names .input,
@@ -2732,6 +2858,7 @@
 }
 
 :root[data-pointer="coarse"] .host-pair-flow .wiz-f .btn,
+:root[data-pointer="coarse"] .host-pair-flow .wiz-done .btn,
 :root[data-pointer="coarse"] .host-pair-flow .host-manual-disc > summary,
 :root[data-pointer="coarse"] .host-quick-grid .input,
 :root[data-pointer="coarse"] .host-confirm-names .input,

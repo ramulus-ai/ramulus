@@ -5,10 +5,12 @@ import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
+import { RELEASE_POLICY_PUBLIC_KEY } from "@ramulus/core/release-policy";
 import { ramulusWorkbenchBootPlugin } from "@ramulus/workbench-ui/vite-boot";
 import { workbenchBuildLimit } from "@ramulus/workbench-ui/vite-build-limit";
 import { ramulusAssetPerfPlugin, ramulusManualChunks } from "@ramulus/workbench-ui/vite-perf";
 import react from "@vitejs/plugin-react";
+import { build as bundleWorker } from "esbuild";
 import { defineConfig, type Plugin, transformWithEsbuild } from "vite";
 
 const nightlyDev = process.env.VITE_RAMULUS_DISTRIBUTION === "nightly";
@@ -77,13 +79,13 @@ function shellServiceWorker(): Plugin {
           .filter((path) => path !== undefined);
         if (!initialPaths.some((path) => path.endsWith(".js"))) throw new Error("Missing Web entry module");
         const startup = new Set<string>();
-        const visit = (name: string) => {
-          if (startup.has(name)) return;
-          startup.add(name);
+        const visit = (name: string, graph = startup) => {
+          if (graph.has(name)) return;
+          graph.add(name);
           const chunk = bundle[name];
           if (chunk?.type !== "chunk") return;
-          for (const path of chunk.viteMetadata?.importedCss ?? []) startup.add(path);
-          for (const path of chunk.imports) visit(path);
+          for (const path of chunk.viteMetadata?.importedCss ?? []) graph.add(path);
+          for (const path of chunk.imports) visit(path, graph);
         };
         for (const path of initialPaths) {
           const name = path.slice(1);
@@ -92,8 +94,6 @@ function shellServiceWorker(): Plugin {
           const boot = bundle[name];
           if (boot?.type === "chunk" && boot.isEntry) for (const path of boot.dynamicImports) visit(path);
         }
-        // Keep SW precache lean: lazy locale packs (`i18n-*`) and `Onboarding` remain in `assets`
-        // and are cached on demand when requested instead of forcing ~1.17 MB into install precache.
         const entry = [...startup].map((name) => `/${name}`);
         // Cache the remote shell for offline starts without parsing it on every local visit.
         const remoteShell = Object.values(bundle).find(
@@ -101,27 +101,46 @@ function shellServiceWorker(): Plugin {
         );
         if (remoteShell) visit(remoteShell.fileName);
         const remote = [...startup].map((name) => `/${name}`).filter((path) => !entry.includes(path));
-        // Existing conversations must still open offline after an upgrade.
-        const conversation = Object.values(bundle).find(
-          (chunk) => chunk.type === "chunk" && chunk.facadeModuleId?.endsWith("/workbench/Conversation.tsx"),
-        );
-        if (conversation) visit(conversation.fileName);
+        // These lazy boundaries can mount before any interaction, including on an offline upgrade.
+        // Walk their static imports and CSS without adding them to the HTML module preloader.
+        const offlineRoots = [
+          "/workbench/Conversation.tsx",
+          "/shell/MobileShell.tsx",
+          "/shell/keyboard-motion.ts",
+          "/host/RemoteStartSurface.tsx",
+          "/onboarding/WelcomeMascot.tsx",
+          "/workbench-ui/src/connection.tsx",
+        ];
+        if (nightly) offlineRoots.push("/onboarding/NightlyFirstRun.tsx");
+        for (const chunk of Object.values(bundle)) {
+          if (chunk.type === "chunk" && chunk.moduleIds.some((id) => offlineRoots.some((root) => id.endsWith(root)))) {
+            visit(chunk.fileName);
+          }
+        }
         const offline = [...startup].map((name) => `/${name}`).filter((path) => !entry.includes(path));
         // Inject an early non-blocking HTML boot preloader so the browser fetches the deferred main JS/vendor
         // chunks, active locale catalog, and same-origin `/api/snapshot` (with cached ETag) in 1 parallel wave.
         const preloadJs = entry.filter((path) => path.endsWith(".js") && !initialPaths.includes(path));
         const i18nChunks: Record<string, string> = {};
+        const catalogImports: Record<string, string[]> = {};
         const installed = new Set(startup);
         for (const assetPath of assets) {
-          const i18nMatch = assetPath.match(/^\/assets\/i18n-([A-Za-z-]+)-[^/]+\.js$/);
-          if (i18nMatch?.[1]) i18nChunks[i18nMatch[1]] = assetPath;
-          else if (/^\/assets\/(?:ComposerEditor|NewAgent)-[^/]+\.(?:js|css)$/.test(assetPath)) {
+          const chunk = bundle[assetPath.slice(1)];
+          // Use the chunk name since the hash can itself contain a hyphen.
+          const locale = chunk?.type === "chunk" && /^i18n-([a-z]{2}(?:-[A-Z]{2})?)$/.exec(chunk.name)?.[1];
+          if (locale) {
+            i18nChunks[locale] = assetPath;
+            const graph = new Set<string>();
+            visit(assetPath.slice(1), graph);
+            const imports = [...graph].filter((name) => !installed.has(name) && name !== assetPath.slice(1));
+            if (imports.length) catalogImports[locale] = imports.map((name) => `/${name}`);
+          } else if (/^\/assets\/(?:ComposerEditor|NewAgent)-[^/]+\.(?:js|css)$/.test(assetPath)) {
             visit(assetPath.slice(1));
           }
         }
         // A cached editor entry alone cannot resolve its static imports on the first offline reload.
         const warmShared = [...startup].filter((name) => !installed.has(name)).map((name) => `/${name}`);
-        const warm = { shared: warmShared, i18n: i18nChunks };
+        const warm = { shared: warmShared, i18n: i18nChunks, catalogImports };
         const preloadSource = readFileSync(resolve(import.meta.dirname, "src/early-preload.js"), "utf8");
         const preloadManifest = {
           entry: preloadJs,
@@ -177,7 +196,22 @@ function shellServiceWorker(): Plugin {
         const nextSource = identifiedSource.includes("</head>")
           ? identifiedSource.replace("</head>", () => `${earlyPreloadScript}\n  </head>`)
           : identifiedSource;
-        const template = readFileSync(resolve(import.meta.dirname, "public/sw.js"), "utf8");
+        let template = readFileSync(resolve(import.meta.dirname, "public/sw.js"), "utf8");
+        if (remoteMode && RELEASE_POLICY_PUBLIC_KEY) {
+          const bundle = await bundleWorker({
+            entryPoints: [resolve(import.meta.dirname, "src/worker-policy.ts")],
+            bundle: true,
+            write: false,
+            minify: true,
+            platform: "browser",
+            format: "iife",
+            globalName: "RamulusPolicy",
+            target: "es2022",
+          });
+          const compiled = bundle.outputFiles[0]?.text;
+          if (!compiled) throw Error("Missing signed Web rollout verifier");
+          template = `${compiled}\n${template.replace("/* SIGNED_ROLLOUT */ null", "RamulusPolicy")}`;
+        }
         const release = {
           version: process.env.VITE_RAMULUS_RELEASE_VERSION ?? "",
           summary: process.env.VITE_RAMULUS_BUILD_SUMMARY ?? process.env.RAMULUS_RELEASE_SUMMARY ?? "",
@@ -312,6 +346,15 @@ export default defineConfig(({ command, mode }) => ({
     shellServiceWorker(),
   ],
   resolve: { dedupe: ["react", "react-dom"] },
+  // Discover the lazy Worker dependencies up front. Otherwise Vite reloads
+  // the entire Workbench when the first sample page opens in development.
+  optimizeDeps: {
+    include: [
+      "@jitl/quickjs-wasmfile-release-sync/emscripten-module",
+      "@jitl/quickjs-wasmfile-release-sync/ffi",
+      "quickjs-emscripten-core",
+    ],
+  },
   // Vite normally inherits server.proxy in preview. The production shell pairs on the Host itself.
   preview: { proxy: {} },
   server: {

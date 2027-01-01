@@ -16,7 +16,7 @@ afterEach(async () => {
   while (tempDirs.length) rmSync(tempDirs.pop()!, { recursive: true, force: true });
 });
 
-function config(terms: Array<{ term: string; pronunciation?: string }>) {
+function config(terms: Array<{ term: string; aliases?: string[]; pronunciation?: string }>) {
   return {
     sttProvider: "auto",
     terms,
@@ -33,9 +33,10 @@ function config(terms: Array<{ term: string; pronunciation?: string }>) {
   };
 }
 
-function status(terms: Array<{ term: string; pronunciation?: string }>) {
+function status(terms: Array<{ term: string; aliases?: string[]; pronunciation?: string }>) {
   return {
     config: config(terms),
+    extendedVocabulary: true,
     models: [],
     ttsModels: [],
     sherpaRuntime: {
@@ -53,6 +54,17 @@ function status(terms: Array<{ term: string; pronunciation?: string }>) {
     sherpaAvailable: true,
     sherpaTtsAvailable: true,
     modelsDir: "/tmp/models",
+    cloudStt: {
+      supported: true,
+      configured: true,
+      ready: true,
+      apiKeyHint: "pk-…1234",
+      appIdConfigured: false,
+      configuredPresets: ["volcengine"],
+      effectivePreset: "volcengine",
+      effectiveBaseUrl: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime",
+      effectiveModel: "seed-asr-realtime-2.5-261225",
+    },
   };
 }
 
@@ -61,7 +73,7 @@ async function startVoiceHost() {
   tempDirs.push(home);
   mkdirSync(join(home, "host"), { recursive: true });
   writeFileSync(join(home, "host", "token"), "operator-token\n", "utf8");
-  let terms: Array<{ term: string; pronunciation?: string }> = [{ term: "Ramulus" }];
+  let terms: Array<{ term: string; aliases?: string[]; pronunciation?: string }> = [{ term: "Ramulus" }];
   const requests: Array<{ method: string; path: string; body: unknown }> = [];
   const server = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -79,6 +91,20 @@ async function startVoiceHost() {
       terms = (body as { terms?: typeof terms }).terms ?? [];
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify(config(terms)));
+      return;
+    }
+    if (url.pathname === "/api/voice/cloud/test" && req.method === "POST") {
+      const reqBody = (body ?? {}) as { preset?: string; model?: string };
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          ok: true,
+          latencyMs: 88,
+          preset: reqBody.preset ?? "volcengine",
+          model: reqBody.model ?? "seed-asr-realtime-2.5-261225",
+          message: "Connected (88 ms).",
+        }),
+      );
       return;
     }
     res.writeHead(404, { "content-type": "application/json" });
@@ -116,6 +142,23 @@ describe("voice CLI vocabulary maintenance", () => {
     expect(reset.exitCode).toBe(EXIT_OK);
     expect(JSON.parse(reset.stdout).data.terms).toEqual(DEFAULT_VOICE_TERMS);
     expect(host.requests.filter((request) => request.path === "/api/voice/config")).toHaveLength(4);
+
+    const st = await runCli(["voice", "status"], env);
+    expect(st.exitCode).toBe(EXIT_OK);
+    expect(st.stdout).toContain("Cloud:    ready (volcengine · seed-asr-realtime-2.5-261225)");
+    expect(st.stdout).toContain("API Key:  pk-…1234");
+
+    const test = await runCli(
+      ["voice", "cloud", "test", "--preset", "openai", "--model", "gpt-live-transcribe", "--json"],
+      env,
+    );
+    expect(test.exitCode).toBe(EXIT_OK);
+    expect(JSON.parse(test.stdout).data).toMatchObject({
+      ok: true,
+      preset: "openai",
+      model: "gpt-live-transcribe",
+      latencyMs: 88,
+    });
   });
 
   it("rejects voice vocabulary commands in Pinned Agent Mode", async () => {
@@ -127,5 +170,40 @@ describe("voice CLI vocabulary maintenance", () => {
     });
     expect(result.exitCode).toBe(EXIT_AUTH);
     expect(JSON.parse(result.stdout).error.code).toBe("operator_required");
+  });
+
+  it("adds comma-separated aliases and renders them while keeping JSON typed", async () => {
+    const host = await startVoiceHost();
+    const env = { RAMULUS_HOME: host.home, RAMULUS_HOST_URL: host.baseUrl, RAMULUS_LOCALE: "en" };
+    const add = await runCli(
+      [
+        "voice",
+        "terms",
+        "add",
+        "Magpie",
+        "--alias",
+        "Mac泰, Megpie，麦派",
+        "--alias",
+        "Mac Pie",
+        "--pronunciation",
+        "Mag pie",
+      ],
+      env,
+    );
+    expect(add.exitCode).toBe(EXIT_OK);
+    expect(add.stdout).toContain("Magpie [Mac泰, Megpie, 麦派, Mac Pie] = Mag pie");
+    const json = await runCli(["voice", "terms", "--json"], env);
+    expect(JSON.parse(json.stdout).data.terms).toEqual([
+      { term: "Ramulus" },
+      { term: "Magpie", aliases: ["Mac泰", "Megpie", "麦派", "Mac Pie"], pronunciation: "Mag pie" },
+    ]);
+  });
+
+  it("omits aliases when the alias flag contains no values", async () => {
+    const host = await startVoiceHost();
+    const env = { RAMULUS_HOME: host.home, RAMULUS_HOST_URL: host.baseUrl, RAMULUS_LOCALE: "en" };
+    const add = await runCli(["voice", "terms", "add", "OAuth", "--alias", " , ，", "--json"], env);
+    expect(add.exitCode).toBe(EXIT_OK);
+    expect(JSON.parse(add.stdout).data.added).toEqual({ term: "OAuth" });
   });
 });

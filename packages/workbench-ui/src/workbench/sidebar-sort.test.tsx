@@ -5,10 +5,13 @@ import { act, cleanup, fireEvent, render, screen } from "@testing-library/react"
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
+import * as icons from "../icons.tsx";
 import { webPlatform } from "../platform.ts";
 import { createShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { chooseWorkbenchView } from "../state/workbench-view.ts";
+import * as avatars from "../ui/EntityAvatar.tsx";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
 import { RECENT_SORT_HOVER_RELEASE_MS, RECENT_SORT_REFRESH_MS } from "./use-settled-recent.ts";
@@ -113,6 +116,7 @@ function createReactiveHostStore(seed: {
       return () => listeners.delete(fn);
     },
     command: vi.fn(),
+    loadConversation: vi.fn(),
     stop: vi.fn(),
   } as unknown as HostStore;
 
@@ -134,6 +138,7 @@ function renderSidebar(
   seedBrowsers: BrowserSession[] = [],
   workspaces = (root: Workspace) => [root],
   terminals: TerminalInfo[] = [],
+  onMount?: (list: HTMLDivElement | null) => void,
 ) {
   const project: Project = { id: "p-1", name: "Ramulus", personal: false, createdAt: 10 };
   const workspace: Workspace = {
@@ -158,8 +163,11 @@ function renderSidebar(
     terminals,
   });
   const ui = createUiStore(null);
+  chooseWorkbenchView(ui, "worktrees");
   const i18n = createI18n("zh-CN");
   const platform = webPlatform();
+  const newAgent = vi.fn();
+  const addWorkspace = vi.fn();
 
   function Harness() {
     const overlays = useOverlays();
@@ -172,8 +180,8 @@ function renderSidebar(
       t: (k, v) => translate(i18n, k, v),
       actions: () => ({
         createProject: vi.fn(),
-        addWorkspace: vi.fn(),
-        newAgent: vi.fn(),
+        addWorkspace,
+        newAgent,
         newTerminal: vi.fn(),
         newBrowser: vi.fn(),
       }),
@@ -182,7 +190,9 @@ function renderSidebar(
       <ShellContext.Provider value={api}>
         <div id="destination-sidebar">
           <WorkbenchSidebarTop />
-          <WorkbenchSidebarBody />
+          <div className="sbb" ref={onMount}>
+            <WorkbenchSidebarBody />
+          </div>
         </div>
       </ShellContext.Provider>
     );
@@ -211,7 +221,17 @@ function renderSidebar(
       el.dataset.node?.replace(/^sessitem:/, ""),
     );
 
-  return { ...view, ui, store, setAgents, setBrowserSessions, rootAgentIds, liveSessionTabKeys };
+  return {
+    ...view,
+    ui,
+    store,
+    setAgents,
+    setBrowserSessions,
+    rootAgentIds,
+    liveSessionTabKeys,
+    newAgent,
+    addWorkspace,
+  };
 }
 
 afterEach(() => {
@@ -220,18 +240,119 @@ afterEach(() => {
 });
 
 describe("Workbench sidebar connectors", () => {
+  it("prefetches once on real hover and on primary press, skipping scroll, swipes and row actions", () => {
+    vi.useFakeTimers();
+    const { container, store, unmount } = renderSidebar([makeAgent({ id: "a", title: "Review" })]);
+    const row = container.querySelector<HTMLElement>(".row.agent")!;
+    const list = container.querySelector<HTMLElement>(".sbb")!;
+    const action = row.querySelector<HTMLElement>(".hov button")!;
+    const move = (target = row, buttons = 0) => fireEvent.pointerMove(target, { pointerType: "mouse", buttons });
+    const dwell = () =>
+      act(() => {
+        vi.advanceTimersByTime(100);
+      });
+    move();
+    fireEvent.scroll(list);
+    dwell();
+    fireEvent.pointerOver(row, { pointerType: "mouse" });
+    dwell();
+    move(row, 1);
+    dwell();
+    move();
+    fireEvent.pointerLeave(row);
+    dwell();
+    fireEvent.pointerDown(row, { pointerType: "touch", button: 0 });
+    fireEvent.pointerCancel(row, { pointerType: "touch" });
+    fireEvent.pointerDown(row, { pointerType: "mouse", button: 2 });
+    move();
+    move(action);
+    fireEvent.pointerDown(action, { pointerType: "mouse", button: 0 });
+    dwell();
+    expect(store.loadConversation).not.toHaveBeenCalled();
+
+    move();
+    move();
+    dwell();
+    move();
+    dwell();
+    expect(store.loadConversation).toHaveBeenCalledTimes(1);
+    expect(store.loadConversation).toHaveBeenCalledWith("a", { silent: true, prefetch: true, intent: "hover" });
+    fireEvent.pointerLeave(row);
+    move();
+    fireEvent.pointerDown(row, { pointerType: "mouse", button: 0 });
+    expect(store.loadConversation).toHaveBeenLastCalledWith("a", { silent: true, prefetch: true, intent: "commit" });
+    dwell();
+    move();
+    unmount();
+    dwell();
+    expect(store.loadConversation).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps workspace rows stable on an unread update and refreshes the affected count and disclosure", () => {
+    const agent = makeAgent({ id: "a", title: "Review" });
+    const avatar = vi.spyOn(avatars, "WorkspaceAvatar");
+    try {
+      const { container, setAgents } = renderSidebar([agent], [], (root) => [
+        root,
+        { ...root, id: "w-2", name: "Two", path: "/other" },
+      ]);
+      const first = container.querySelector<HTMLElement>('[data-node="w:w-1"]')!;
+      expect(first.querySelector(".ws-count")?.textContent).toBe("1");
+      avatar.mockClear();
+      act(() => setAgents([{ ...agent, unread: true }]));
+      expect(avatar).not.toHaveBeenCalled();
+      act(() => setAgents([agent, makeAgent({ id: "b", title: "Second" })]));
+      expect(avatar.mock.calls.map(([props]) => props.workspace.id)).toEqual(["w-1"]);
+      expect(first.querySelector(".ws-count")?.textContent).toBe("2");
+      fireEvent.click(first.querySelector(".row-chev")!);
+      expect(first.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(first.querySelector(".row-chev")!);
+      expect(first.getAttribute("aria-expanded")).toBe("true");
+    } finally {
+      avatar.mockRestore();
+    }
+  });
+
+  it("returns to the unfiltered project list position after a short search", () => {
+    const { container, ui } = renderSidebar([makeAgent({ id: "a", title: "Review" })]);
+    const list = container.querySelector<HTMLElement>(".sbb")!;
+    list.scrollTop = 360;
+    fireEvent.scroll(list);
+    act(() => ui.getState().set(() => ({ filter: { workbench: "Review" } })));
+    expect(list.scrollTop).toBe(0);
+    fireEvent.scroll(list);
+    act(() => ui.getState().set(() => ({ filter: { workbench: "" } })));
+    expect(list.scrollTop).toBe(360);
+  });
+
+  it("starts each thread's rails at its own icon without continuing a trunk between roots", () => {
+    const { container, ui } = renderSidebar([
+      makeAgent({ id: "root", title: "First", updatedAt: 300 }),
+      makeAgent({ id: "child", title: "Child", parentId: "root", updatedAt: 200 }),
+      makeAgent({ id: "other", title: "Second", updatedAt: 100 }),
+    ]);
+    act(() => chooseWorkbenchView(ui, "threads"));
+    fireEvent.click(container.querySelector('[data-node="a:root"] .row-chev')!);
+    const child = container.querySelector('[data-node="a:child"]');
+    expect(child?.querySelector('.elbow.end[data-g="2"]')).toBeTruthy();
+    expect(child?.querySelector('.guide[data-g="1"]')).toBeNull();
+  });
+
   it("continues the last visible column through deep agents and stops at the leaf", () => {
     const agents = Array.from({ length: 6 }, (_, i) =>
       makeAgent({ id: `child-${i}`, title: `Child ${i}`, parentId: i ? `child-${i - 1}` : null }),
     );
     const { container } = renderSidebar(agents);
+    fireEvent.click(container.querySelector(".sb-proj-head [aria-label=更多操作]")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "全部展开" }));
     const rows = [...container.querySelectorAll(".row.agent")];
     expect(rows).toHaveLength(6);
-    for (const row of rows.slice(3, 5)) {
-      expect(row.querySelectorAll('.guide.tail[data-g="5"]')).toHaveLength(1);
-      expect(row.querySelector(".guide.stem")).toBeNull();
-    }
-    expect(rows[5]?.querySelector('.guide.up.end[data-g="5"]')).toBeTruthy();
+    expect(rows[3]?.querySelector('.guide.stem[data-g="6"]')).toBeTruthy();
+    expect(rows[4]?.querySelectorAll('.guide.tail[data-g="6"]')).toHaveLength(1);
+    expect(rows[4]?.querySelector(".guide.stem")).toBeNull();
+    expect(rows[4]?.querySelector(".apath")).toBeNull();
+    expect(rows[5]?.querySelector(".apath")?.textContent).toContain("Child 4");
+    expect(rows[5]?.querySelector('.guide.up.end[data-g="6"]')).toBeTruthy();
     expect(rows[5]?.querySelector(".guide.tail")).toBeNull();
   });
 
@@ -271,6 +392,52 @@ describe("Workbench sidebar connectors", () => {
     expect(rows()[1]?.querySelector('.guide.up.end[data-g="2"]')).toBeTruthy();
   });
 
+  it("lights later worktree siblings through a nested branch and clears the path at the next family", () => {
+    const { container } = renderSidebar(
+      [
+        makeAgent({ id: "a", title: "Review", workspaceId: "right" }),
+        makeAgent({ id: "b", title: "Other", workspaceId: "other" }),
+      ],
+      [],
+      (root) => {
+        const git = {
+          repoKey: "family",
+          gitCommonDir: "/repo/.git",
+          primaryPath: root.path,
+          headCommit: "abc1234",
+          detached: false,
+        };
+        const child = (id: string, parent: string) => ({
+          ...root,
+          id,
+          name: id,
+          git,
+          primary: false,
+          worktree: true,
+          path: `/${id}`,
+          originWorkspaceId: parent,
+        });
+        return [
+          { ...root, git },
+          child("left", root.id),
+          child("nested", "left"),
+          child("right", root.id),
+          { ...root, id: "other", path: "/other" },
+        ];
+      },
+    );
+    const guide = (id: string) => container.querySelector(`[data-node="w:${id}"] .guide[data-g="2"][data-path]`);
+    fireEvent.click(container.querySelector('[data-node="a:a"]')!);
+    expect(guide("left")).toBeTruthy();
+    expect(guide("nested")).toBeTruthy();
+    expect(guide("right")).toBeTruthy();
+    fireEvent.click(container.querySelector('[data-node="a:b"]')!);
+    expect(guide("left")).toBeNull();
+    expect(guide("nested")).toBeNull();
+    expect(guide("right")).toBeNull();
+    expect(container.querySelector('[data-node="w:nested"] .guide[data-g="2"]')).toBeTruthy();
+  });
+
   it("keeps an unavailable workspace's notice connected to its remaining session", () => {
     const browser = makeBrowserSession({ id: "br-live", name: "Preview", ownerKind: "user", agentId: null });
     const { container } = renderSidebar([], [browser], (root) => [{ ...root, unavailable: "Offline" }]);
@@ -280,7 +447,235 @@ describe("Workbench sidebar connectors", () => {
 });
 
 describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () => {
-  it("defaults to created sort order (newest created first) and lists created first in the sort menu", async () => {
+  it("redraws only the changed row and keeps keyboard moves bound to the latest siblings", () => {
+    const first = makeAgent({ id: "first", title: "First", createdAt: 3, pinned: true });
+    const middle = makeAgent({ id: "middle", title: "Middle", createdAt: 2 });
+    const last = makeAgent({ id: "last", title: "Last", createdAt: 1 });
+    const mark = vi.spyOn(icons, "AgentMark");
+    try {
+      const { container, setAgents, rootAgentIds } = renderSidebar([first, middle, last]);
+      const row = container.querySelector<HTMLElement>('[data-node="a:middle"]')!;
+      mark.mockClear();
+      const unread = { ...last, unread: true, state: "done" as const };
+      act(() => setAgents([first, middle, unread]));
+      expect(container.querySelector('[data-node="a:last"]')?.classList.contains("is-unread")).toBe(true);
+      expect(mark.mock.calls.map(([props]) => props.agent)).toEqual([unread]);
+
+      // Replacing the following sibling leaves the middle row in the same position.
+      const replacement = makeAgent({ id: "replacement", title: "Replacement", createdAt: 1 });
+      mark.mockClear();
+      act(() => setAgents([first, middle, replacement]));
+      expect(mark.mock.calls.map(([props]) => props.agent)).toEqual([replacement]);
+      fireEvent.keyDown(row, { key: "ArrowDown", altKey: true });
+      expect(rootAgentIds()).toEqual(["first", "replacement", "middle"]);
+    } finally {
+      mark.mockRestore();
+    }
+  });
+
+  it("windows long branches without losing disclosures, titles, focus or the active ordering", () => {
+    const agents = Array.from({ length: 64 }, (_, i) =>
+      makeAgent({ id: String(i), title: `Task ${i}`, createdAt: 100 - i }),
+    );
+    agents.push(makeAgent({ id: "child", title: "Child", parentId: "62" }));
+    const onMount = vi.fn((list: HTMLDivElement | null) => {
+      if (!list) return;
+      const rows = list.querySelectorAll(".row.agent");
+      expect(rows.length).toBeLessThan(32);
+      expect(list.querySelector("[data-tree-gap]")).toBeTruthy();
+      expect(list.querySelector('[data-node="a:0"] .amark')).toBeTruthy();
+      expect(list.querySelector('[data-node="a:62"] .row-chev')).toBeTruthy();
+      const tail = list.querySelector<HTMLElement>('[data-node="a:63"]')!;
+      expect(tail.querySelector(".amark")).toBeTruthy();
+      expect(tail.getAttribute("aria-posinset")).toBe("64");
+      expect(tail.getAttribute("aria-setsize")).toBe("64");
+      expect(tail.getAttribute("aria-label")).toContain("Task 63");
+      expect(tail.querySelector(".lbl .t")?.textContent).toBe("Task 63");
+      tail.tabIndex = 0;
+      tail.focus();
+    });
+    const { container, setAgents, rootAgentIds } = renderSidebar(agents, [], undefined, [], onMount);
+    expect(onMount).toHaveBeenCalled();
+    const tail = container.querySelector<HTMLElement>('[data-node="a:63"]')!;
+    expect(tail.querySelector(".amark")).toBeTruthy();
+    expect(tail.querySelector(".hov button")).toBeTruthy();
+    expect(document.activeElement).toBe(tail);
+    expect(tail.tabIndex).toBe(0);
+    act(() => setAgents(agents.map((a) => (a.id === "63" ? { ...a, pinned: true } : a))));
+    expect(rootAgentIds()[0]).toBe("63");
+    expect(tail.getAttribute("aria-posinset")).toBe("1");
+    expect(container.querySelector('[data-node="a:63"]')).toBe(tail);
+    expect(document.activeElement).toBe(tail);
+  });
+
+  it("keeps unaffected sibling rows mounted and memoized when a late conversation is pinned", () => {
+    const agents = Array.from({ length: 30 }, (_, i) =>
+      makeAgent({ id: String(i), title: String(i), createdAt: 100 - i }),
+    );
+    const mark = vi.spyOn(icons, "AgentMark");
+    try {
+      const { setAgents, rootAgentIds } = renderSidebar(agents);
+      mark.mockClear();
+      act(() => setAgents(agents.map((a) => (a.id === "24" ? { ...a, pinned: true } : a))));
+      expect(rootAgentIds()[0]).toBe("24");
+      expect(mark.mock.calls.map(([props]) => props.agent)).toEqual([expect.objectContaining({ id: "24" })]);
+    } finally {
+      mark.mockRestore();
+    }
+  });
+
+  it("opens a Threads draft on the project primary from another project, then follows the selected worktree", () => {
+    const { container, ui, newAgent, addWorkspace } = renderSidebar([], [], (root) => [
+      { ...root, id: "w-2", name: "Review", branch: "review", primary: false, worktree: true },
+      { ...root, branch: "trunk" },
+    ]);
+    act(() => {
+      chooseWorkbenchView(ui, "threads");
+      ui.getState().set(() => ({ ws: "outside" }));
+    });
+    const plus = () => fireEvent.click(container.querySelector(".sb-project-create")!);
+    plus();
+    expect(newAgent).toHaveBeenCalledWith("w-1");
+    expect(screen.queryByRole("menu")).toBeNull();
+    fireEvent.click(container.querySelector(".sb-inline-cta")!);
+    expect(newAgent).toHaveBeenNthCalledWith(2, "w-1");
+
+    act(() => ui.getState().set(() => ({ ws: "w-2" })));
+    plus();
+    expect(newAgent).toHaveBeenNthCalledWith(3, "w-2");
+    expect(addWorkspace).not.toHaveBeenCalled();
+  });
+
+  it("uses the available project default even when a filter only shows an unavailable checkout", () => {
+    const { container, ui, newAgent } = renderSidebar([], [], (root) => [
+      { ...root, name: "offline", unavailable: "Missing folder" },
+      { ...root, id: "archived", archived: true },
+      { ...root, id: "w-2", name: "Review", primary: false, worktree: true },
+    ]);
+    act(() => {
+      chooseWorkbenchView(ui, "threads");
+      ui.getState().set(() => ({ filter: { workbench: "offline" } }));
+    });
+    fireEvent.click(container.querySelector(".sb-project-create")!);
+    expect(newAgent).toHaveBeenCalledWith("w-2");
+  });
+
+  it("adds a workspace from the Worktrees project plus and uses Agent wording in empty directories", () => {
+    const { container, newAgent, addWorkspace } = renderSidebar([]);
+    fireEvent.click(container.querySelector(".sb-project-create")!);
+    expect(newAgent).not.toHaveBeenCalled();
+    expect(addWorkspace).toHaveBeenCalledWith("p-1");
+    expect(screen.getByText("还没有 Agent")).toBeTruthy();
+    fireEvent.click(screen.getByText("新建"));
+    expect(newAgent).toHaveBeenCalledWith("w-1");
+  });
+
+  it("keeps distinct counts, creation targets, row styles and disclosures in each view", () => {
+    const { container, ui, newAgent, addWorkspace } = renderSidebar(
+      [
+        makeAgent({ id: "root", title: "Review" }),
+        makeAgent({ id: "child", title: "Subtask", parentId: "root" }),
+        makeAgent({ id: "other", title: "Other" }),
+        makeAgent({ id: "running", title: "Running agent", state: "running" }),
+      ],
+      [],
+      (root) => [
+        root,
+        {
+          ...root,
+          id: "w-2",
+          name: "Lab",
+          path: "/lab",
+          primary: false,
+          worktree: true,
+          branch: "lab",
+          createdByAgentId: "root",
+        },
+      ],
+    );
+    const row = (node: string) => container.querySelector<HTMLElement>(`[data-node="${node}"]`)!;
+    act(() => ui.getState().set(() => ({ ws: "w-1" })));
+    expect(container.querySelector(".sb-create .act-t")?.textContent).toBe("新建 Agent");
+    expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("2");
+    expect(row("a:running").classList.contains("sb-thread")).toBe(false);
+    expect(row("a:running").querySelector(".sb-thread-time")).toBeNull();
+    expect(row("a:root").getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(row("a:root").querySelector(".row-chev")!);
+    fireEvent.click(row("p:p-1").querySelector('[aria-label="添加工作区"]')!);
+    expect(addWorkspace).toHaveBeenCalledWith("p-1");
+    fireEvent.click(row("w:w-2").querySelector('[aria-label="在「Lab」新建 Agent"]')!);
+    expect(newAgent).toHaveBeenLastCalledWith("w-2");
+    act(() => chooseWorkbenchView(ui, "threads"));
+    expect(container.querySelector(".sb-create .act-t")?.textContent).toBe("开始新对话");
+    expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("3");
+    expect(row("a:running").querySelector(".sb-thread-time")?.textContent).toBe("运行中");
+    fireEvent.click(row("p:p-1").querySelector('[aria-label="开始新对话"]')!);
+    expect(newAgent).toHaveBeenLastCalledWith("w-1");
+    expect(row("a:root").getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(row("a:root").querySelector(".row-chev")!);
+    act(() => chooseWorkbenchView(ui, "worktrees"));
+    expect(row("a:root").getAttribute("aria-expanded")).toBe("false");
+    act(() => chooseWorkbenchView(ui, "threads"));
+    expect(row("a:root").getAttribute("aria-expanded")).toBe("true");
+    act(() => ui.getState().set(() => ({ filter: { workbench: "Review" } })));
+    expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("1");
+    act(() => chooseWorkbenchView(ui, "worktrees"));
+    expect(row("p:p-1").querySelector(".ws-count")?.textContent).toBe("1");
+  });
+
+  it("keeps manual ranks and resets local to the chosen list, without crossing pinned boundaries", () => {
+    const { container, ui, rootAgentIds } = renderSidebar(
+      [
+        makeAgent({ id: "pinned", title: "Pinned", pinned: true }),
+        makeAgent({ id: "a", title: "A", updatedAt: 300 }),
+        makeAgent({ id: "b", title: "B", updatedAt: 200 }),
+        makeAgent({ id: "c", title: "C", workspaceId: "w-2", updatedAt: 100 }),
+      ],
+      [],
+      (root) => [root, { ...root, id: "w-2", name: "Lab", path: "/lab", primary: false }],
+    );
+    const up = (id: string) =>
+      fireEvent.keyDown(container.querySelector(`[data-node="a:${id}"]`)!, { key: "ArrowUp", altKey: true });
+    act(() => chooseWorkbenchView(ui, "threads"));
+    expect(rootAgentIds()).toEqual(["pinned", "a", "b", "c"]);
+    up("a");
+    expect(ui.getState().threadSort).toBe("recent");
+    up("c");
+    expect(ui.getState()).toMatchObject({ threadSort: "manual", wbSort: "created" });
+    expect(rootAgentIds()).toEqual(["pinned", "a", "c", "b"]);
+    act(() => chooseWorkbenchView(ui, "worktrees"));
+    expect(rootAgentIds()).toEqual(["pinned", "a", "b", "c"]);
+    up("b");
+    expect(rootAgentIds()).toEqual(["pinned", "b", "a", "c"]);
+    act(() => chooseWorkbenchView(ui, "threads"));
+    expect(rootAgentIds()).toEqual(["pinned", "a", "c", "b"]);
+    fireEvent.click(screen.getByRole("button", { name: "排序方式 · 手动排序" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "重置自定义顺序" }));
+    expect(rootAgentIds()).toEqual(["pinned", "a", "b", "c"]);
+    expect(ui.getState()).toMatchObject({ threadSort: "recent", wbSort: "manual" });
+    act(() => chooseWorkbenchView(ui, "worktrees"));
+    expect(rootAgentIds()).toEqual(["pinned", "b", "a", "c"]);
+  });
+
+  it("does not import a workspace's pinned order into Threads when reordering ordinary threads", () => {
+    const { container, ui, rootAgentIds } = renderSidebar([
+      makeAgent({ id: "older", title: "Older", pinned: true, createdAt: 10 }),
+      makeAgent({ id: "newer", title: "Newer", pinned: true, createdAt: 20 }),
+      makeAgent({ id: "a", title: "A" }),
+      makeAgent({ id: "b", title: "B" }),
+    ]);
+    const up = (id: string) =>
+      fireEvent.keyDown(container.querySelector(`[data-node="a:${id}"]`)!, { key: "ArrowUp", altKey: true });
+    up("older");
+    expect(rootAgentIds()).toEqual(["older", "newer", "a", "b"]);
+    act(() => chooseWorkbenchView(ui, "threads"));
+    up("b");
+    expect(rootAgentIds()).toEqual(["newer", "older", "b", "a"]);
+    act(() => chooseWorkbenchView(ui, "worktrees"));
+    expect(rootAgentIds()).toEqual(["older", "newer", "a", "b"]);
+  });
+
+  it("defaults to creation time in Worktrees and offers all five sort choices", async () => {
     const { rootAgentIds } = renderSidebar([
       makeAgent({ id: "a-old-hot", title: "Old Hot", createdAt: 100, updatedAt: 9_000 }),
       makeAgent({ id: "a-mid", title: "Mid", createdAt: 200, updatedAt: 200 }),
@@ -312,7 +707,8 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     ];
     const { container, setAgents, rootAgentIds } = renderSidebar(initial);
 
-    // Default created order: a3, a2, a1
+    fireEvent.click(screen.getByRole("button", { name: /排序方式/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "创建时间" }));
     expect(rootAgentIds()).toEqual(["a3", "a2", "a1"]);
 
     // Switch to "最近活跃" -> immediately sorts by latest updatedAt: a1, a2, a3
@@ -377,7 +773,7 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     expect(rootAgentIds()).toEqual(["a2", "a4", "a3", "a1"]);
   });
 
-  it("restores default created sort when resetting custom manual order", async () => {
+  it("restores creation time when resetting manual order in Worktrees", async () => {
     const { ui, rootAgentIds } = renderSidebar([
       makeAgent({ id: "a1", title: "One", createdAt: 100, updatedAt: 5_000 }),
       makeAgent({ id: "a2", title: "Two", createdAt: 200, updatedAt: 1_000 }),
@@ -490,6 +886,44 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     expect(liveSessionTabKeys()).toEqual(["browser:br-user-1", "browser:br-old", "browser:br-mid", "browser:br-new"]);
   });
 
+  it("distinguishes native briefs across pages without shortening user titles or accessible names", () => {
+    const parent = makeAgent({ id: "parent", title: "Parent" });
+    const intro = "请并行检查以下模块并分别报告。分工 ";
+    const child = (id: string, title: string, createdAt: number, overrides: Partial<Agent> = {}) =>
+      makeAgent({
+        id,
+        title,
+        parentId: parent.id,
+        createdAt,
+        state: "done",
+        nativeSubagent: { nativeId: id, ownerAgentId: parent.id },
+        ...overrides,
+      });
+    const { container } = renderSidebar([
+      parent,
+      child("one", `${intro}#10。存储`, 1),
+      child("renamed", `${intro}自定义`, 2, { titleSource: "user" }),
+      child("dup1", "Identical assignment", 3),
+      child("dup2", "Identical assignment", 4, { pinned: true }),
+      child("single", "Short", 5),
+      child("two", `${intro}#11。网络`, 6),
+      child("delegated", `${intro}委派`, 7, { nativeSubagent: null }),
+    ]);
+    const row = (id: string) => container.querySelector(`[data-node="a:${id}"]`);
+    const label = (id: string) => row(id)?.querySelector(".t")?.textContent;
+    expect(label("one")).toBe("#10 存储");
+    expect(row("one")?.getAttribute("aria-label")).toContain(intro);
+    expect(label("renamed")).toBe(`${intro}自定义`);
+    expect(label("dup1")).toBe("1 · Identical assignment");
+    expect(label("dup2")).toBe("2 · Identical assignment");
+    expect(label("single")).toBe("Short");
+    expect(label("delegated")).toBe(`${intro}委派`);
+    expect(row("two")).toBeNull();
+    fireEvent.click(container.querySelector(".sb-subagent-pager")!);
+    expect(label("one")).toBe("#10 存储");
+    expect(label("two")).toBe("#11 网络");
+  });
+
   it("pages native siblings in fives without hiding selected, actionable or delegated rows", () => {
     const parent = makeAgent({ id: "parent", title: "Parent" });
     const child = (id: string, createdAt: number, overrides: Partial<Agent> = {}) =>
@@ -537,6 +971,26 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     act(() => setAgents([parent, ...done, ...priority, child("delegated", 16, { nativeSubagent: null })]));
     for (const agent of priority) expect(shown()).toContain(`a:${agent.id}`);
     expect(container.querySelector('[data-node="a:delegated"]')).toBeTruthy();
+  });
+
+  it("updates a collapsed session badge only when its summary changes", () => {
+    const agent = makeAgent({ id: "a-1", title: "Review" });
+    const browser = makeBrowserSession({ id: "b-1", name: "Preview" });
+    const { container, setBrowserSessions } = renderSidebar([agent], [browser]);
+    const row = container.querySelector(".row.agent")!;
+    expect(row.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(row.querySelector(".row-chev")!);
+    expect(row.getAttribute("aria-expanded")).toBe("false");
+    expect(row.querySelector(".sb-agent-sess-badge")?.textContent).toBe("1");
+    const mark = vi.spyOn(icons, "AgentMark");
+    try {
+      act(() => setBrowserSessions([{ ...browser, title: "New page" }]));
+      expect(mark).not.toHaveBeenCalled();
+      act(() => setBrowserSessions([browser, { ...browser, id: "b-2" }]));
+      expect(row.querySelector(".sb-agent-sess-badge")?.textContent).toBe("2");
+    } finally {
+      mark.mockRestore();
+    }
   });
 
   it("keeps a manually closed branch closed when native work starts", () => {
@@ -616,6 +1070,8 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
       makeAgent({ id: "a-2", title: "Worker B", createdAt: 500, updatedAt: 2_000, state: "running" }),
     ]);
 
+    fireEvent.click(screen.getByRole("button", { name: /排序方式/ }));
+    fireEvent.click(screen.getByRole("menuitemradio", { name: "创建时间" }));
     // Created sort breaks same-ms ties by id (never volatile updatedAt)
     expect(rootAgentIds()).toEqual(["a-1", "a-2"]);
     act(() => {
@@ -694,6 +1150,8 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
     const visibleAgentIds = () =>
       [...container.querySelectorAll<HTMLElement>(".row.agent")].map((el) => el.dataset.node?.slice(2));
 
+    fireEvent.click(container.querySelector(".sb-proj-head [aria-label=更多操作]")!);
+    fireEvent.click(screen.getByRole("menuitem", { name: "全部展开" }));
     // Unfiltered view still renders the full level-1 -> level-2 -> level-3 tree.
     expect(visibleAgentIds()).toEqual(["l1-run", "l2-needs", "l3-done", "l1-done", "l1-idle", "l2-run", "l3-needs"]);
 

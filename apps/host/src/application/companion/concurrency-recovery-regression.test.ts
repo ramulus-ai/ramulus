@@ -10,7 +10,7 @@ import {
   type RemoteHostBinding,
   redeemHostInvitation,
 } from "@ramulus/client";
-import { Command, CompanionRoutes, type HostRoute, Routes } from "@ramulus/core";
+import { AgentFailure, Command, CompanionRoutes, CompanionTokenPrincipal, type HostRoute, Routes } from "@ramulus/core";
 import Database from "better-sqlite3";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { PeerHostManagerOptions } from "../../connections/peers.ts";
@@ -228,6 +228,206 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     expect(adapter.sessions[1]?.sent[0]?.text).toBe("follow-up");
     adapter.sessions[1]!.emit({ type: "turn.done", status: "completed", message: null });
     await waitFor(() => host.repo.companionTurn(next.result!.turnId!)?.status === "completed");
+  });
+
+  it("attributes a delegated workspace Agent to the authenticated Companion, including legacy receipts", async () => {
+    const { host, cmd } = await setupHost("source");
+    const snapshot = host.snapshot();
+    const companionId = snapshot.primaryCompanionId!;
+    const turnId = "cturn-delegation";
+    const authority = {
+      id: `companion:${companionId}:${turnId}`,
+      companionPrincipal: CompanionTokenPrincipal.parse({
+        actorKind: "companion_turn",
+        companionId,
+        turnId,
+        role: "main",
+      }),
+    };
+    const result = await cmd(
+      "agent.delegate",
+      {
+        targetWorkspaceId: snapshot.workspaces[0]!.id,
+        executor: "claude",
+        title: "Review",
+        permissionMode: "auto",
+        gate: "human",
+        dependsOn: [],
+        mentions: [],
+        context: {
+          objective: "Inspect",
+          background: "",
+          decisions: [],
+          constraints: [],
+          acceptanceCriteria: [],
+          refs: [],
+        },
+      },
+      "cmd-from-companion",
+      authority,
+    );
+    expect(result.error).toBeNull();
+    const assignment = host.repo.assignment(result.result!.assignmentId!)!;
+    expect(assignment.fromAgent.agentId).toBe("operator");
+    expect(assignment.fromCompanionId).toBe(companionId);
+    const { fromCompanionId: _, ...legacy } = assignment;
+    host.repo.write(() => host.repo.saveAssignment(legacy));
+    expect(host.snapshot().assignments?.find((a) => a.id === assignment.id)?.fromCompanionId).toBe(companionId);
+    expect(
+      host.repo.snapshotAssignments("other", "epoch").find((a) => a.id === assignment.id)?.fromCompanionId,
+    ).toBeUndefined();
+  });
+
+  it("keeps the Companion effort setting separate from the native turn observation", async () => {
+    const adapter = createControlledAdapter("claude");
+    const open = adapter.start;
+    adapter.start = async (options) => {
+      const session = await open(options);
+      session.effortSetting = () => ({ sent: "high" });
+      return session;
+    };
+    const { host, cmd } = await setupHost("effort", { adapters: [adapter] });
+    const companionId = host.snapshot().primaryCompanionId!;
+    const first = await cmd("companion.send", { companionId, text: "Review", mode: "steer" });
+    const id = first.result!.turnId!;
+    const main = await adapter.waitForSend(1);
+    const runtimeModel = { model: "observed", effort: "medium" };
+    main.emit({ type: "turn.nativeAnchor", nativeTurnId: "effort", runtimeModel });
+    main.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(id)?.status === "completed");
+    expect(host.repo.companionTurn(id)).toMatchObject({
+      effortDelivery: { requested: main.options.effort, sent: "high" },
+      runtimeModel,
+    });
+  });
+
+  it.each(["done", "failed", "blocked"] as const)(
+    "privately wakes the issuing Main once for a %s workspace report",
+    async (status) => {
+      const { host, cmd, adapter, agentApp } = await setupHost(`report-${status}`);
+      const snapshot = host.snapshot();
+      const companionId = snapshot.primaryCompanionId!;
+      const first = await cmd("companion.send", { companionId, text: "Review this", mode: "steer" });
+      const turnId = first.result!.turnId!;
+      const main = await adapter.waitForSend(1);
+      const runtimeModel = { model: "runtime/observed", effort: "high" };
+      main.emit({ type: "turn.nativeAnchor", nativeTurnId: "native-review", runtimeModel });
+      await waitFor(() => host.repo.companionTurn(turnId)?.runtimeModel?.model === runtimeModel.model);
+      const authority = {
+        id: `companion:${companionId}:${turnId}`,
+        companionPrincipal: CompanionTokenPrincipal.parse({
+          actorKind: "companion_turn",
+          companionId,
+          turnId,
+          role: "main",
+        }),
+      };
+      const result = await cmd(
+        "agent.delegate",
+        {
+          targetWorkspaceId: snapshot.workspaces[0]!.id,
+          executor: "claude",
+          title: "Review",
+          permissionMode: "auto",
+          gate: "auto",
+          dependsOn: [],
+          mentions: [],
+          context: {
+            objective: "Inspect",
+            background: "",
+            decisions: [],
+            constraints: [],
+            acceptanceCriteria: [],
+            refs: [],
+          },
+        },
+        "cmd-from-companion",
+        authority,
+      );
+      expect(result.error).toBeNull();
+      const assignment = host.repo.assignment(result.result!.assignmentId!)!;
+      const agentId = assignment.toAgent!.agentId;
+      await waitFor(() => Boolean(host.repo.latestTurn(agentId)));
+      const wakes = () =>
+        host.repo.companionTurns(companionId).filter((t) => t.turnId !== turnId && t.sourceKind === "internal_wake");
+      const payload = {
+        agentId,
+        assignmentId: assignment.id,
+        status,
+        summary: "private evidence",
+        findings: [],
+        artifacts: [],
+      };
+      if (status === "done") {
+        const { fromCompanionId: _, ...legacy } = assignment;
+        host.repo.write(() => host.repo.saveAssignment(legacy));
+      }
+      const receipt = await cmd("agent.report", payload, "cmd-report");
+      expect(receipt.error).toBeNull();
+      await cmd("agent.report", payload, "cmd-report");
+      await cmd("agent.report", payload, "cmd-report-repeated");
+      expect(wakes()).toHaveLength(1);
+      expect(wakes()[0]).toMatchObject({ priority: "P2", status: "queued", companionId });
+      expect(wakes()[0]!.inputPreview).toContain(receipt.result!.reportId);
+      expect(wakes()[0]!.inputPreview).not.toContain(payload.summary);
+      expect(JSON.stringify(host.repo.companionMessages(companionId))).not.toContain(payload.summary);
+      main.emit({ type: "turn.done", status: "completed", message: null });
+      await waitFor(() => wakes()[0]?.status === "running");
+      const original = host.repo.companionTurn(turnId)!;
+      expect(original.runtimeModel).toEqual(runtimeModel);
+      await adapter.waitForSend(1, 2);
+      const read = await agentApp.request(`${Routes.orchestrationReports}?reportId=${receipt.result!.reportId}`, {
+        headers: { authorization: `Ramulus-Agent ${main.options.env!.RAMULUS_AGENT_TOKEN!}` },
+      });
+      expect(read.status).toBe(200);
+      expect(await read.json()).toMatchObject([{ id: receipt.result!.reportId, summary: payload.summary }]);
+      host.repo.write(() => host.repo.saveCompanionTurn({ ...original, sourceKind: "internal_wake" }));
+      await cmd("agent.report", { ...payload, summary: "recursive" }, "cmd-loop");
+      expect(wakes()).toHaveLength(1);
+      host.repo.write(() => host.repo.saveCompanionTurn(original));
+      host.repo.write(() =>
+        host.repo.saveAssignment({ ...host.repo.assignment(assignment.id)!, fromCompanionId: "different-pet" }),
+      );
+      await cmd("agent.report", { ...payload, summary: "forged" }, "cmd-forged");
+      expect(wakes()).toHaveLength(1);
+      host.repo.write(() =>
+        host.repo.saveAssignment({ ...host.repo.assignment(assignment.id)!, fromCompanionId: companionId }),
+      );
+      await cmd("companion.defaults.update", { patch: { defaultWorkspacePolicy: "deny_all" } });
+      await cmd("agent.report", { ...payload, summary: "revoked" }, "cmd-revoked");
+      expect(wakes()).toHaveLength(1);
+      await cmd("companion.defaults.update", { patch: { defaultWorkspacePolicy: "all_workspaces" } });
+      await cmd(
+        "agent.report",
+        { ...payload, summary: "revoked", nextAction: "Recheck the new evidence" },
+        "cmd-new-evidence",
+      );
+      expect(wakes()).toHaveLength(2);
+    },
+  );
+
+  it("waits for steering acknowledgement, only falling back on a definite refusal", async () => {
+    const { host, cmd, adapter } = await setupHost("steer-ack");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const first = await cmd("companion.send", { companionId, text: "start", mode: "steer" });
+    const session = await adapter.waitForSend(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    let reject!: (error: Error) => void;
+    const gate = new Promise<void>((_, r) => {
+      reject = r;
+    });
+    const steering = vi.spyOn(session, "steer").mockImplementationOnce(() => gate);
+    const pending = cmd("companion.send", { companionId, text: "adjust", mode: "steer" }, "cmd-steer-unknown");
+    await waitFor(() => steering.mock.calls.length === 1);
+    expect(host.repo.receipt("cmd-steer-unknown")?.status).not.toBe("accepted");
+    reject(new Error("connection lost"));
+    expect((await pending).error?.code).toBe("outcome_unknown");
+    steering.mockRejectedValueOnce(new AgentFailure("unsupported", "No active turn"));
+    const next = await cmd("companion.send", { companionId, text: "continue", mode: "steer" });
+    expect(next.status).toBe("accepted");
+    expect(next.result?.turnId).not.toBe(first.result?.turnId);
+    expect(next.result?.queued).toBe("true");
+    session.emit({ type: "turn.done", status: "completed", message: null });
   });
 
   it("keeps a follow-up after a published answer out of the winding-down native turn", async () => {
@@ -757,10 +957,14 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     const { host, cmd } = await setupHost("idle-close-extract", { adapters: [adapter] });
     const companionId = host.snapshot().primaryCompanionId!;
 
-    await cmd("companion.defaults.update", { patch: { idleCloseMs: 10_000, autoMemoryExtract: true } });
+    await cmd("companion.defaults.update", {
+      patch: { idleCloseMs: 10_000, autoMemoryExtract: true, autoMemoryEveryNTurns: 2 },
+    });
 
-    // 2 substantive chat turns satisfy idle_close threshold (count >= 2)
-    const r1 = await cmd("companion.send", { companionId, text: "chat turn 1" });
+    await cmd("companion.memory.write", { companionId, topic: "full", content: "x".repeat(14_336) });
+    const text =
+      "For future reports use our existing template with a short summary, a separate action list and due dates for each item.";
+    const r1 = await cmd("companion.send", { companionId, text });
     const s1 = await base.waitForSend(1, 1);
     s1.emit({ type: "turn.done", status: "completed", message: null });
     await waitFor(() => host.repo.companionTurn(r1.result!.turnId!)?.status === "completed");
@@ -770,16 +974,22 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     s1.emit({ type: "turn.done", status: "completed", message: null });
     await waitFor(() => host.repo.companionTurn(r2.result!.turnId!)?.status === "completed");
 
-    // Advance past idleCloseMs: silent P4 idle_close consolidation starts on the warm session
+    expect(s1.sent).toHaveLength(2);
+    expect(host.repo.companionTurns(companionId, 10).some((t) => t.priority === "P4")).toBe(false);
+
+    // Capacity pressure starts a single review only when the conversation goes idle.
     await vi.advanceTimersByTimeAsync(10_500);
     await base.waitForSend(1, 3);
     expect(s1.closed).toBe(false);
-    expect(s1.sent[2]?.text).toContain("trigger: idle_close");
+    expect(s1.sent[2]?.text).toContain("trigger: capacity");
 
     const extractTurn = host.repo
       .companionTurns(companionId, 10)
       .find((t) => t.sourceKind === "internal_wake" && t.priority === "P4");
     expect(extractTurn).toBeDefined();
+    expect(extractTurn?.inputPreview).not.toContain(text);
+    expect(s1.sent[2]?.text).not.toContain(text);
+    expect(s1.sent[2]?.text).toContain("only this Companion's existing private memory");
     expect(extractTurn?.status).toBe("running");
     expect(extractTurn?.error).toBeNull();
 
@@ -791,6 +1001,236 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     await vi.advanceTimersByTimeAsync(10_500);
     expect(s1.closed).toBe(true);
     expect(host.companion.getCompanion(companionId)?.nativeSessionState).toBe("dormant");
+  });
+
+  it("leaves chat length, context pressure, compaction and matter resolution out of idle review scheduling", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { host, cmd, adapter } = await setupHost("private-idle");
+    const companionId = host.snapshot().primaryCompanionId!;
+    await cmd("companion.defaults.update", { patch: { idleCloseMs: 10_000, autoMemoryEveryNTurns: 2 } });
+    const chat = async (text: string, session: number, send: number, forget = false) => {
+      const receipt = await cmd("companion.send", { companionId, text });
+      const s = await adapter.waitForSend(session, send);
+      if (send === 1) {
+        s.emit({ type: "usage", contextWindow: 10000, inputTokens: 9200, outputTokens: 100 });
+        s.emit({ type: "context.compacted", summary: null, tokensBefore: 4000, tokensAfter: 1000 });
+      }
+      if (forget) await cmd("companion.memory.delete", { companionId, relPath: "memory/draft.md" });
+      s.emit({ type: "turn.done", status: "completed", message: null });
+      await waitFor(() => host.repo.companionTurn(receipt.result!.turnId!)?.status === "completed");
+      return s;
+    };
+    const matter = await cmd("companion.matter.create", { companionId, title: "Finish a calculation" });
+    const done = await cmd("companion.matter.resolve", { companionId, matterId: matter.result!.matterId });
+    expect(done.status).toBe("accepted");
+    expect(host.repo.latestCompanionMemoryReview(companionId)).toBeNull();
+    await chat("This temporary calculation should stay in the conversation. ".repeat(30), 1, 1);
+    await chat("好", 1, 2);
+    const short = await chat(`Bearer abcdefghijklmnopqrstuvwxyz123456 ${"private ".repeat(30)}`, 1, 3);
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(short.closed).toBe(true);
+    await cmd("companion.memory.write", { companionId, topic: "draft", content: "- Temporary information" });
+    await chat(
+      "This was a long description of an unfinished draft to use as the default when planning all upcoming weekly meetings.",
+      2,
+      1,
+    );
+    const forgot = await chat("Forget the draft", 2, 2, true);
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(forgot.closed).toBe(true);
+    await cmd("companion.defaults.update", { patch: { autoMemoryExtract: false } });
+    await cmd("companion.memory.write", { companionId, tier: "hot", content: "x".repeat(3600) });
+    const off = await chat("Please use my usual settings.", 3, 1);
+    expect(off.options.library?.l0Bootstrap).toContain("Automatic memory off");
+    expect(off.sent[0]?.text).toContain("Never add other facts from earlier chat");
+    const explicit = await chat("Remember only the date format", 3, 2);
+    expect(explicit.sent[1]?.text).toContain("Automatic memory off");
+    expect(explicit.sent[1]?.text).toContain("Remember only the date format");
+    await vi.advanceTimersByTimeAsync(10_500);
+    expect(host.repo.companionTurns(companionId, 20).filter((t) => t.priority === "P4")).toEqual([]);
+  });
+
+  it("reviews only changed, near-capacity memory at most once per 24 hours across idle checks and reloads", async () => {
+    let now = Date.UTC(2026, 0, 10, 12);
+    const day = 24 * 60 * 60_000;
+    const { host, cmd, agentCmd, adapter } = await setupHost("review-interval", { now: () => now });
+    const companionId = host.snapshot().primaryCompanionId!;
+    const memory = host.companion.memory;
+    const check = () => memory.onIdle(companionId);
+    const latest = () => host.repo.latestCompanionMemoryReview(companionId);
+    const write = async (length: number) => {
+      const result = await cmd("companion.memory.write", { companionId, tier: "hot", content: "x".repeat(length - 1) });
+      expect(result.status).toBe("accepted");
+    };
+
+    await write(3583);
+    check();
+    expect(latest()).toBeNull();
+    await write(3584);
+    check();
+    const session = await adapter.waitForSend(1, 1);
+    const first = latest()!;
+    expect(first.queuedAt).toBe(now);
+    // The review itself can change memory without making more work for the next review.
+    const output = await agentCmd(session.options.env!.RAMULUS_AGENT_TOKEN!, "companion.memory.write", {
+      companionId,
+      tier: "hot",
+      content: "y".repeat(3584),
+    });
+    expect(await output.json()).toMatchObject({ status: "accepted" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => latest()?.status === "completed");
+    expect(latest()?.memoryRevision).toBe(host.repo.companion(companionId)?.memoryRevision);
+    expect(latest()?.memoryRevision).not.toBe(first.memoryRevision);
+
+    // Drop the in-process cache. Crossing midnight alone does not reset the 24-hour interval.
+    memory.clearIdleCheck(companionId);
+    now += day - 1;
+    await write(3600);
+    check();
+    expect(latest()?.turnId).toBe(first.turnId);
+    now++;
+    check();
+    // The previous turn token has expired after a day, so a fresh session receives this review.
+    const next = await adapter.waitForSend(2, 1);
+    const second = latest()!;
+    expect(second.turnId).not.toBe(first.turnId);
+    next.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => latest()?.status === "completed");
+
+    now += 2 * day;
+    memory.clearIdleCheck(companionId);
+    check();
+    expect(latest()?.turnId).toBe(second.turnId);
+    const manual = await cmd("companion.memory.organize", { companionId, mode: "extract", force: true });
+    expect(manual.result!.queuedTurnId).toBeTruthy();
+    const forced = await adapter.waitForSend(3, 1);
+    expect(forced.sent[0]?.text).toContain("manual_organize");
+    forced.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => latest()?.status === "completed");
+  });
+
+  it("sweeps expired notes locally and skips pinned, sensitive and already checked memory", async () => {
+    let now = Date.UTC(2026, 0, 10, 12);
+    const { host, cmd } = await setupHost("quiet-expiry", { now: () => now });
+    const companionId = host.snapshot().primaryCompanionId!;
+    const memory = host.companion.memory;
+    for (const topic of ["pinned", "expires"]) {
+      await cmd("companion.memory.write", {
+        companionId,
+        topic,
+        content: "x".repeat(topic === "pinned" ? 14_400 : 30),
+        pinned: topic === "pinned",
+        expires: "2026-01-10",
+      });
+    }
+    const directory = host.repo.companion(companionId)!.workspacePath;
+    writeFileSync(
+      join(directory, "memory", "sensitive.md"),
+      `Bearer abcdefghijklmnopqrstuvwxyz123456 ${"x".repeat(14_400)}`,
+    );
+    const read = vi.spyOn(host.companion.sync, "readSafeHotMemory");
+    memory.onIdle(companionId);
+    memory.onIdle(companionId);
+    expect(read).toHaveBeenCalledTimes(1);
+    now += 24 * 60 * 60_000;
+    memory.onIdle(companionId);
+    expect(read).toHaveBeenCalledTimes(2);
+    read.mockRestore();
+    expect(host.repo.latestCompanionMemoryReview(companionId)).toBeNull();
+    expect(existsSync(join(directory, "memory", "expires.md"))).toBe(false);
+    expect(existsSync(join(directory, "memory", "pinned.md"))).toBe(true);
+    expect(memory.listRuns(companionId)[0]?.archivedFiles).toEqual(["memory/expires.md"]);
+  });
+
+  it("protects memory during a private review and gives the returning user the Main slot", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { host, cmd, adapter, agentCmd } = await setupHost("review-preemption");
+    const companionId = host.snapshot().primaryCompanionId!;
+    await cmd("companion.defaults.update", { patch: { idleCloseMs: 10_000 } });
+    const original = "- Leave these details in place.\n".repeat(12);
+    for (const topic of ["pinned", "long"]) {
+      await cmd("companion.memory.write", { companionId, topic, content: original, pinned: topic === "pinned" });
+    }
+    await cmd("companion.memory.write", { companionId, tier: "hot", content: "x".repeat(3600) });
+    const initial = await cmd("companion.send", { companionId, text: "Use our current team defaults" });
+    const s = await adapter.waitForSend(1, 1);
+    s.emit({ type: "usage", contextWindow: 10000, inputTokens: 9200, outputTokens: 100 });
+    s.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(initial.result!.turnId!)?.status === "completed");
+    await vi.advanceTimersByTimeAsync(10_500);
+    await adapter.waitForSend(1, 2);
+    expect(s.sent[1]?.text).toContain("trigger: capacity");
+    const review = host.repo.companionTurns(companionId, 10).find((t) => t.priority === "P4")!;
+    const token = s.options.env!.RAMULUS_AGENT_TOKEN!;
+    const duringReview = async (type: string, input: Record<string, unknown>) => {
+      const response = await agentCmd(token, type, { companionId, ...input });
+      const receipt = (await response.json()) as { status: string; error?: { code: string } };
+      expect(receipt.status).toBe("rejected");
+      return receipt.error?.code;
+    };
+    expect(await duringReview("companion.memory.write", { topic: "pinned", content: "replacement" })).toBe(
+      "pinned_edit",
+    );
+    expect(await duringReview("companion.memory.write", { topic: "long", content: "replacement" })).toBe("mass_delete");
+    expect(await duringReview("companion.memory.archive", { relPath: "memory/pinned.md" })).toBe("pinned_edit");
+    const forbidden = await agentCmd(token, "companion.memory.delete", { companionId, relPath: "memory/long.md" });
+    expect(forbidden.status).toBe(403);
+    const publication = await agentCmd(token, "companion.publish", {
+      companionId,
+      opId: "review-do-not-ask",
+      intent: "answer",
+      text: "Confirm this conflict",
+    });
+    expect(publication.status).toBe(403);
+    expect(host.companion.memory.overview(companionId).pendingConflicts).toEqual([]);
+    expect(host.companion.memory.readFile(companionId, "memory/long.md").body).toBe(original.trim());
+    const user = await cmd("companion.send", { companionId, text: "Please continue" });
+    const next = await adapter.waitForSend(2, 1);
+    expect(next.sent[0]?.text).toBe("Please continue");
+    expect(host.repo.companionTurn(review.turnId)?.status).toBe("cancelled");
+    next.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(user.result!.turnId!)?.status === "completed");
+  });
+
+  it("stops automatic reviews when turned off and invalidates a review after a newer edit", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const { host, cmd, adapter, agentCmd } = await setupHost("stale-review");
+    const companionId = host.snapshot().primaryCompanionId!;
+    await cmd("companion.defaults.update", { patch: { idleCloseMs: 10_000 } });
+    await cmd("companion.memory.write", { companionId, tier: "hot", content: "x".repeat(3600) });
+    const msg = await cmd("companion.send", { companionId, text: "Use the agreed defaults." });
+    const first = await adapter.waitForSend(1, 1);
+    first.emit({ type: "context.compacted", summary: null, tokensBefore: 4000, tokensAfter: 1000 });
+    first.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(msg.result!.turnId!)?.status === "completed");
+    await vi.advanceTimersByTimeAsync(10_500);
+    await adapter.waitForSend(1, 2);
+    const automatic = host.repo.companionTurns(companionId, 10).find((t) => t.priority === "P4")!;
+    await cmd("companion.defaults.update", { patch: { autoMemoryExtract: false } });
+    await waitFor(() => host.repo.companionTurn(automatic.turnId)?.status === "cancelled");
+
+    // Explicit maintenance remains available. Each successful write advances its own base.
+    const manual = await cmd("companion.memory.organize", { companionId, mode: "extract", force: true });
+    const s = await adapter.waitForSend(2, 1);
+    const token = s.options.env!.RAMULUS_AGENT_TOKEN!;
+    const update = async (content: string) => {
+      const response = await agentCmd(token, "companion.memory.write", { companionId, topic: "draft", content });
+      return (await response.json()) as { status: string; error?: { code: string } };
+    };
+    expect((await update("Earlier note")).status).toBe("accepted");
+    expect((await update("New note")).status).toBe("accepted");
+    const file = join(host.companion.getCompanion(companionId)!.workspacePath, "memory", "draft.md");
+    writeFileSync(file, "Edited outside the conversation", "utf8");
+    expect((await update("Stale overwrite")).error?.code).toBe("invalid_state");
+    await waitFor(() => host.repo.companionTurn(manual.result!.queuedTurnId!)?.status === "cancelled");
+    expect(readFileSync(file, "utf8")).toBe("Edited outside the conversation");
+
+    const again = await cmd("companion.memory.organize", { companionId, mode: "extract", force: true });
+    await adapter.waitForSend(3, 1);
+    await cmd("companion.memory.delete", { companionId, relPath: "memory/draft.md" });
+    await waitFor(() => host.repo.companionTurn(again.result!.queuedTurnId!)?.status === "cancelled");
+    expect(existsSync(file)).toBe(false);
   });
 
   // ── 3. Cross-Host Delegation (peer_direct & client_relay) ──

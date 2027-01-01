@@ -19,6 +19,7 @@ import {
   discardFileDraft,
   fileWindowState,
   getFileSession,
+  getFileViewState,
   hydrateFileSession,
   releaseClosedSnapshots,
   requestFileLine,
@@ -26,6 +27,7 @@ import {
   restoreFileWindowState,
   saveFileSession,
   setFileDraft,
+  setFileViewState,
   toggleFileLock,
   useFileSession,
   windowFileWorkspaces,
@@ -39,8 +41,9 @@ import JsonPreview from "./JsonPreview.tsx";
 import { formatParsedJson, validateJson } from "./json-model.ts";
 import MediaPreview from "./MediaPreview.tsx";
 import { parseMarkdownDocument, toggleMarkdownTask } from "./markdown-doc.ts";
+import { PreviewFileContext } from "./preview-position.ts";
 import { highlightCodeToHtml, highlightDiffLineHtml, loadLanguageForPath } from "./source-highlight.ts";
-import { TablePreview } from "./TablePreview.tsx";
+import { CsvPreview, TablePreview } from "./TablePreview.tsx";
 import { VirtualizedDiff } from "./VirtualizedDiff.tsx";
 
 const platform: WorkbenchPlatform = { kind: "web" };
@@ -148,6 +151,10 @@ describe("json helpers", () => {
     const invalid = validateJson('{\n  "a": 1,\n}');
     expect(invalid).toMatchObject({ valid: false, line: 3 });
     expect(formatParsedJson(invalid)).toBeNull();
+    const bom = validateJson('\ufeff{"ok":true}');
+    expect(formatParsedJson(bom)).toBe('\ufeff{\n  "ok": true\n}\n');
+    expect(formatParsedJson(bom, true)).toBe('\ufeff{"ok":true}\n');
+    expect(validateJson("\ufeff\ufeff{}").valid).toBe(false);
     const parsed = validateJson('{"a":1,"b":[2,3]}');
     expect(formatParsedJson(parsed)).toBe('{\n  "a": 1,\n  "b": [\n    2,\n    3\n  ]\n}\n');
     expect(formatParsedJson(parsed, true)).toBe('{"a":1,"b":[2,3]}\n');
@@ -478,6 +485,158 @@ function createMinimalShellApi(): ShellApi {
 }
 
 describe("performance & virtualization regressions", () => {
+  it("copies all matching table rows beyond 500 and prevents rewriting invalid CSV", async () => {
+    const shell = createMinimalShellApi();
+    const i18n = createI18n("en");
+    const view = (text: string) => (
+      <I18nProvider i18n={i18n}>
+        <ShellContext.Provider value={shell}>
+          <CsvPreview text={text} path="data.csv" editable onChange={vi.fn()} />
+        </ShellContext.Provider>
+      </I18nProvider>
+    );
+    const { rerender } = render(view(`id,name\n${"1,a\n".repeat(500)}501,last`));
+    const menu = () => {
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("common.more") }));
+      return vi.mocked(shell.overlays.menu).mock.calls.at(-1)?.[1] as Array<{
+        label?: string;
+        sub?: string;
+        run?: () => void;
+      }>;
+    };
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue(undefined);
+    try {
+      const copy = menu().find((item) => item.label?.startsWith(i18n.t("preview.copyMarkdown")));
+      expect(copy?.sub).toBe(i18n.t("preview.tableSize", { rows: 501, cols: 2 }));
+      copy?.run?.();
+      expect(write.mock.calls[0]?.[0].split("\n")).toHaveLength(503);
+      expect(write.mock.calls[0]?.[0]).toMatch(/\| 501 \| last \|$/);
+      rerender(view('id,name\n1,"broken'));
+      const labels = menu().map((item) => item.label);
+      expect(labels).not.toContain(i18n.t("preview.addRow"));
+      expect(labels).not.toContain(i18n.t("preview.downloadCsv"));
+    } finally {
+      write.mockRestore();
+    }
+  });
+
+  it("keeps header choice and file row numbers across pages without carrying over scroll or enabling partial writes", async () => {
+    const shell = createMinimalShellApi();
+    const i18n = createI18n("en");
+    const file = { ws: "w-main", path: "pages.csv", version: "one" };
+    setFileViewState(file.ws, file.path, { scrollTop: 0, preview: { version: file.version, top: 1234, left: 48 } });
+    const text = `Name,ID\n${"a,1\n".repeat(9999)}Final,2\n`;
+    const { container } = render(
+      <I18nProvider i18n={i18n}>
+        <ShellContext.Provider value={shell}>
+          <PreviewFileContext.Provider value={file}>
+            <CsvPreview text={text} path={file.path} editable onChange={vi.fn()} />
+          </PreviewFileContext.Provider>
+        </ShellContext.Provider>
+      </I18nProvider>,
+    );
+    const menu = () => {
+      fireEvent.click(screen.getByRole("button", { name: i18n.t("common.more") }));
+      return vi.mocked(shell.overlays.menu).mock.calls.at(-1)?.[1] as Array<{
+        label?: string;
+        checked?: boolean;
+        run?: () => void;
+      }>;
+    };
+    const first = menu();
+    expect(first.map((item) => item.label)).not.toContain(i18n.t("preview.addRow"));
+    expect(first.map((item) => item.label)).not.toContain(i18n.t("preview.downloadCsv"));
+    act(() => first.find((item) => item.label === i18n.t("preview.headerRow"))?.run?.());
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("preview.next") }));
+    await waitFor(() => expect(container.textContent).toContain("Final"));
+    expect(container.querySelector(".preview-scroll")?.scrollTop).toBe(0);
+    expect(container.querySelector("tbody th")?.textContent).toBe("10001");
+    expect(container.querySelectorAll("tbody tr")).toHaveLength(1);
+    expect(menu().find((item) => item.label === i18n.t("preview.headerRow"))?.checked).toBe(false);
+  });
+
+  it.each(["json", "csv"])("restores a virtual %s preview independently of the editor and file revisions", (kind) => {
+    const shell = createMinimalShellApi();
+    const file = { ws: "w-main", path: `data.${kind}`, version: "one" };
+    const source = { scrollTop: 321, cursorOffset: 17 };
+    setFileViewState(file.ws, file.path, source);
+    const rows = Array.from({ length: 200 }, (_, i) => [String(i), "example"]);
+    const open = (version: string) => {
+      const view = render(
+        <I18nProvider i18n={createI18n("en")}>
+          <ShellContext.Provider value={shell}>
+            <PreviewFileContext.Provider value={{ ...file, version }}>
+              {kind === "json" ? (
+                <JsonPreview text={JSON.stringify(rows)} />
+              ) : (
+                <TablePreview sheets={[{ name: "Data", rows, columns: 2, limited: false }]} />
+              )}
+            </PreviewFileContext.Provider>
+          </ShellContext.Provider>
+        </I18nProvider>,
+      );
+      return { ...view, scroller: view.container.querySelector<HTMLElement>(".preview-scroll")! };
+    };
+    const first = open("one");
+    first.scroller.scrollTop = 2350;
+    first.scroller.scrollLeft = 48;
+    fireEvent.scroll(first.scroller);
+    first.unmount();
+    expect(getFileViewState(file.ws, file.path)).toMatchObject(source);
+    const restored = open("one");
+    expect(restored.scroller.scrollTop).toBe(2350);
+    expect(restored.scroller.scrollLeft).toBe(48);
+    restored.unmount();
+    expect(open("two").scroller.scrollTop).toBe(0);
+  });
+
+  it("locates a late Markdown section without reading every heading on scroll", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const host = createHostStore(client);
+    const ui = createUiStore(null);
+    const html = Array.from({ length: 170 }, (_, i) => `<h2>Section ${i}</h2>`).join("");
+    const { container, unmount } = render(
+      <I18nProvider i18n={createI18n("en")}>
+        <UiContext.Provider value={ui}>
+          <HostProvider store={host}>
+            <ShellContext.Provider value={{ ...createMinimalShellApi(), host, ui }}>
+              <PreviewFileContext.Provider value={{ ws: "w-main", path: "Notes.md", version: "one" }}>
+                <DocumentPreview html={html} ws="w-main" path="Notes.md" canSendSelection={false} />
+              </PreviewFileContext.Provider>
+            </ShellContext.Provider>
+          </HostProvider>
+        </UiContext.Provider>
+      </I18nProvider>,
+    );
+    try {
+      let reads = 0;
+      container.querySelectorAll(".doc-content-body h2").forEach((heading) => {
+        Object.defineProperty(heading, "offsetTop", {
+          get: () => {
+            reads++;
+            return Number(heading.textContent?.split(" ")[1]) * 100;
+          },
+        });
+      });
+      fireEvent.click(container.querySelector(".preview-tools button[aria-pressed]")!);
+      const scroller = container.querySelector<HTMLElement>(".doc-scroll")!;
+      reads = 0;
+      scroller.scrollTop = 16536;
+      fireEvent.scroll(scroller);
+      await waitFor(() => expect(container.querySelector(".doc-toc [aria-current]")?.textContent).toBe("Section 166"));
+      expect(reads).toBeLessThanOrEqual(8);
+      unmount();
+      expect(getFileViewState("w-main", "Notes.md")?.preview).toMatchObject({
+        top: 16536,
+        section: { offset: 64 },
+      });
+    } finally {
+      cleanup();
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("isolates per-file session subscriptions so editing file A never re-renders file B", () => {
     hydrateFileSession("w-main", {
       path: "src/a.ts",
@@ -586,6 +745,56 @@ describe("performance & virtualization regressions", () => {
     expect(jump).toHaveBeenCalledWith(3);
   });
 
+  it("keeps a nested JSON branch in place when expanding into a virtual tree", () => {
+    const config = { ...Array.from({ length: 38 }, (_, i) => i), nested: Array.from({ length: 45 }, (_, i) => i) };
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <ShellContext.Provider value={createMinimalShellApi()}>
+          <JsonPreview text={JSON.stringify({ config })} />
+        </ShellContext.Provider>
+      </I18nProvider>,
+    );
+    const list = screen.getByRole("tree");
+    expect(list.querySelector(".json-virt-canvas")).toBeNull();
+    list.scrollTop = 640;
+    const toggle = screen.getByRole("button", { name: /nested:/ });
+    toggle.focus();
+    fireEvent.click(toggle);
+    expect(list.querySelector(".json-virt-canvas")).toBeTruthy();
+    expect(list.scrollTop).toBe(640);
+    expect(document.activeElement).toBe(toggle);
+    fireEvent.keyDown(toggle, { key: "ArrowLeft" });
+    expect(list.querySelector(".json-virt-canvas")).toBeNull();
+    expect(list.scrollTop).toBe(640);
+  });
+
+  it("keeps both grid offsets when a sheet grows beyond the row and column thresholds", () => {
+    const shell = createMinimalShellApi();
+    const grid = (size: number) => (
+      <I18nProvider i18n={createI18n("en")}>
+        <ShellContext.Provider value={shell}>
+          <TablePreview
+            sheets={[
+              {
+                name: "Data",
+                rows: Array.from({ length: size }, () => Array<string>(size).fill("a")),
+                columns: size,
+                limited: false,
+              },
+            ]}
+          />
+        </ShellContext.Provider>
+      </I18nProvider>
+    );
+    const { rerender } = render(grid(24));
+    const list = document.querySelector<HTMLElement>(".preview-grid")!;
+    list.scrollTop = 175;
+    list.scrollLeft = 375;
+    rerender(grid(65));
+    expect(list.scrollTop).toBe(175);
+    expect(list.scrollLeft).toBe(375);
+  });
+
   it("virtualizes large JSON trees (>100 nodes), updates match counts, and populates JSONPath inspector", async () => {
     const i18n = createI18n("en");
     const shell = createMinimalShellApi();
@@ -644,13 +853,27 @@ describe("performance & virtualization regressions", () => {
     expect(document.querySelector(".preview-grid-spacer")).toBeTruthy();
 
     const grid = document.querySelector<HTMLElement>(".preview-grid")!;
+    const body = grid.querySelector("tbody")!;
+    const secondCol = grid.querySelectorAll<HTMLElement>(".preview-col-th")[1]!;
+    const secondCell = body.querySelector<HTMLElement>("td:nth-child(3)")!;
+    const start = grid.querySelectorAll("col")[1]!.style.width;
+    expect(secondCol.style.getPropertyValue("--column-start")).toBe(start);
+    expect(secondCell.style.getPropertyValue("--column-start")).toBe(start);
     grid.scrollLeft = 50;
     fireEvent.scroll(grid);
     expect(grid.hasAttribute("data-scrolled-x")).toBe(true);
-    expect(grid.hasAttribute("data-scrolled-y")).toBe(false);
+    expect(grid.style.getPropertyValue("--grid-scroll-x")).toBe("50px");
+    expect(body.style.clipPath).toBe("");
+    grid.scrollTop = 36;
+    fireEvent.scroll(grid);
+    expect(body.style.clipPath).toBe("inset(36px 0 0)");
     grid.scrollLeft = 0;
     fireEvent.scroll(grid);
     expect(grid.hasAttribute("data-scrolled-x")).toBe(false);
+    expect(body.style.clipPath).toBe("inset(36px 0 0)");
+    grid.scrollTop = 0;
+    fireEvent.scroll(grid);
+    expect(body.style.clipPath).toBe("");
 
     // Select a cell in numeric column B -> bottom status bar displays Count / Sum / Avg / Min / Max.
     const numCell = document.querySelector<HTMLButtonElement>('.preview-grid td[data-number="true"] .preview-cell-btn');
@@ -671,7 +894,9 @@ describe("performance & virtualization regressions", () => {
     await waitFor(() => expect(document.querySelectorAll(".preview-grid tbody tr").length).toBeGreaterThan(5));
   });
 
-  it("virtualizes multi-hunk diffs, collapses hunks, supports split layout, and highlights search matches", async () => {
+  it("virtualizes multi-hunk diffs, collapses hunks, supports split layout, and highlights search matches", async ({
+    onTestFinished,
+  }) => {
     const i18n = createI18n("en");
     const hunkLines = Array.from({ length: 45 }, (_, i) =>
       i % 5 === 0
@@ -691,6 +916,16 @@ describe("performance & virtualization regressions", () => {
     const parsed = parseUnifiedDiff(patch);
     const onMatchesChange = vi.fn();
     const ui = createUiStore(null);
+    const { fontSize, lineHeight } = ui.getState().prefs.editor;
+    // Give remounted diff rows the same metrics as their first render in happy-dom.
+    const metrics = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      if (this.classList.contains("is-hunk")) return 48;
+      if (this.classList.contains("is-collapsed")) return 30;
+      return this.classList.contains("diff-virt-item") ? Math.max(20, Math.round(fontSize * lineHeight)) : 0;
+    });
+    onTestFinished(() => metrics.mockRestore());
     function DiffHarness({ layout, wrap = false }: { layout: "unified" | "split"; wrap?: boolean }) {
       const scrollEl = useRef<HTMLDivElement>(null);
       return (
@@ -711,10 +946,12 @@ describe("performance & virtualization regressions", () => {
       );
     }
 
-    const view = (layout: "unified" | "split", wrap = false) => (
+    const view = (layout: "unified" | "split", wrap = false, hidden = false) => (
       <I18nProvider i18n={i18n}>
         <UiContext.Provider value={ui}>
-          <DiffHarness layout={layout} wrap={wrap} />
+          <TabVisibilityContext.Provider value={hidden}>
+            <DiffHarness layout={layout} wrap={wrap} />
+          </TabVisibilityContext.Provider>
         </UiContext.Provider>
       </I18nProvider>
     );
@@ -731,10 +968,31 @@ describe("performance & virtualization regressions", () => {
     expect(collapseBtn).toBeTruthy();
     fireEvent.click(collapseBtn!);
     expect(document.querySelector(".diff-collapsed-bar")).toBeTruthy();
+    expect(document.querySelector(".diff-virt-canvas")).toBeTruthy();
+    const scroller = document.querySelector<HTMLElement>(".change-diff")!;
+    scroller.scrollTop = 120;
+    fireEvent.scroll(scroller);
 
     // Expand again so the split view stays virtualized. The longest line is
     // offscreen on the right, and it should only widen unwrapped rows.
     fireEvent.click(document.querySelector<HTMLButtonElement>(".diff-collapsed-bar")!);
+    expect(scroller.scrollTop).toBe(120);
+    const canvas = document.querySelector<HTMLElement>(".diff-virt-canvas")!;
+    const height = canvas.style.height;
+    const firstRow = canvas.firstElementChild;
+    expect(firstRow).not.toBeNull();
+    rerender(view("unified", false, true));
+    expect(canvas.style.height).toBe(height);
+    expect(canvas.firstElementChild).toBe(firstRow);
+    rerender(view("unified"));
+    expect(scroller.scrollTop).toBe(120);
+    expect(canvas.firstElementChild).toBe(firstRow);
+    // A final trackpad delta can arrive without its scroll event.
+    Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 420 });
+    scroller.scrollTop = 77;
+    rerender(view("unified", false, true));
+    rerender(view("unified"));
+    expect(scroller.scrollTop).toBe(77);
     rerender(view("split"));
     expect(document.querySelector(".diff-split-row")).toBeTruthy();
     expect(lineWidth()).toBe("120ch");
@@ -800,13 +1058,30 @@ describe("performance & virtualization regressions", () => {
       });
 
       const scroller = editorHost.querySelector<HTMLElement>(".cm-scroller")!;
-      expect(scroller.querySelector(".cm-gutters")).toBeTruthy();
+      const gutter = scroller.querySelector<HTMLElement>(".cm-gutters")!;
+      const content = scroller.querySelector<HTMLElement>(".cm-content")!;
+      // happy-dom has no text geometry, so supply the rectangle drawSelection would paint.
+      const editor = scroller.closest<HTMLElement>(".cm-editor")!;
+      const marker = document.createElement("div");
+      marker.className = "cm-selectionBackground";
+      scroller.querySelector(".cm-selectionLayer")!.append(marker);
+      editor.style.setProperty("--text-selection-bg", "rgb(69, 92, 124)");
+      editor.classList.add("cm-focused");
+      expect(getComputedStyle(marker).backgroundColor).toBe("rgb(69, 92, 124)");
+      editor.classList.remove("cm-focused");
+      marker.remove();
+      expect(getComputedStyle(gutter).backgroundColor).toBe("transparent");
       scroller.scrollTop = 40;
       fireEvent.scroll(scroller);
       expect(scroller.hasAttribute("data-scrolled-x")).toBe(false);
       scroller.scrollLeft = 80;
       fireEvent.scroll(scroller);
       expect(scroller.hasAttribute("data-scrolled-x")).toBe(true);
+      expect(getComputedStyle(gutter).backgroundColor).toBe("transparent");
+      expect(getComputedStyle(content).clipPath).toBe("inset(0 0 0 80px)");
+      scroller.scrollLeft = 24;
+      fireEvent.scroll(scroller);
+      expect(getComputedStyle(content).clipPath).toBe("inset(0 0 0 24px)");
       scroller.scrollLeft = 0;
       fireEvent.scroll(scroller);
       expect(scroller.hasAttribute("data-scrolled-x")).toBe(false);
@@ -831,6 +1106,7 @@ describe("performance & virtualization regressions", () => {
         <ShellContext.Provider value={shell}>
           <TabVisibilityContext.Provider value={false}>
             <MediaPreview
+              hasAudioHint
               streamUrl="http://127.0.0.1:4312/media-stream/test-ticket"
               streamSize={4_194_304}
               mime="video/mp4"
@@ -857,6 +1133,7 @@ describe("performance & virtualization regressions", () => {
         <ShellContext.Provider value={shell}>
           <TabVisibilityContext.Provider value={true}>
             <MediaPreview
+              hasAudioHint
               streamUrl="http://127.0.0.1:4312/media-stream/test-ticket"
               streamSize={4_194_304}
               mime="video/mp4"
@@ -1004,6 +1281,53 @@ describe("performance & virtualization regressions", () => {
     }
   });
 
+  it("starts local Desktop attachment reads at open and cancels a superseded read before the modal mounts", () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const host = createHostStore(client);
+    const calls: { id: string; signal: AbortSignal }[] = [];
+    function Trigger() {
+      const media = useMediaPreview()!;
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            for (const id of ["local-video", "remote-pdf", "local-audio"]) {
+              media.open({
+                id,
+                resourceId: id,
+                kind: id === "local-video" ? "video" : id === "local-audio" ? "audio" : "pdf",
+                title: id,
+                async load(signal) {
+                  calls.push({ id, signal });
+                  return { kind: "blob", blob: new Blob() };
+                },
+              });
+            }
+            media.close();
+          }}
+        >
+          Open and close
+        </button>
+      );
+    }
+    try {
+      render(
+        <HostProvider store={{ ...host, isLocalResource: (id) => !!id?.startsWith("local-") }}>
+          <MediaPreviewProvider platform={{ kind: "desktop" }}>
+            <Trigger />
+          </MediaPreviewProvider>
+        </HostProvider>,
+      );
+      expect(calls).toHaveLength(0);
+      fireEvent.click(screen.getByRole("button", { name: "Open and close" }));
+      expect(calls.map(({ id }) => id)).toEqual(["local-video", "local-audio"]);
+      expect(calls.every(({ signal }) => signal.aborted)).toBe(true);
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("hides unused mute/volume controls on silent videos, honors playback handoff props, and opens the global MediaPreviewProvider modal", async () => {
     const i18n = createI18n("en");
     const shell = createMinimalShellApi();
@@ -1052,13 +1376,27 @@ describe("performance & virtualization regressions", () => {
     expect(pause).toHaveBeenCalledTimes(1);
     expect(document.querySelector(".preview-scrub-tip")?.textContent).toBe("0:10");
     fireEvent.pointerMove(seek, { pointerId: 2, clientX: 14 });
-    expect(video.currentTime).toBe(10);
+    expect(video.currentTime).toBe(9);
+    fireEvent.pointerMove(seek, { pointerId: 1, clientX: 120 });
+    expect(document.querySelector(".preview-scrub-tip")?.textContent).toBe("0:12");
+    fireEvent.timeUpdate(video);
+    expect(seek.querySelector<HTMLElement>(".preview-scrub-fill")?.style.width).toBe("60%");
+    expect(video.currentTime).toBe(9);
     fireEvent.pointerUp(seek, { pointerId: 1, clientX: 140 });
     expect(video.currentTime).toBe(14);
     expect(writeRate).not.toHaveBeenCalled();
     expect(play).toHaveBeenCalledTimes(1);
     fireEvent.pointerDown(seek, { pointerId: 2, button: 0, clientX: 120 });
     fireEvent.pointerCancel(seek, { pointerId: 2 });
+    expect(play).toHaveBeenCalledTimes(1);
+    fireEvent.pointerDown(seek, { pointerId: 3, button: 0, clientX: 65 });
+    fireEvent(window, new Event("blur"));
+    fireEvent.pointerUp(seek, { pointerId: 3, clientX: 10 });
+    expect(video.currentTime).toBe(14);
+    expect(document.querySelector(".preview-scrub-tip")).toBeNull();
+    fireEvent.pointerDown(seek, { pointerId: 4, button: 0, clientX: 120 });
+    fireEvent.pointerUp(seek, { pointerId: 4, clientX: 250 });
+    expect(video.currentTime).toBe(20);
     expect(play).toHaveBeenCalledTimes(1);
     fireEvent.click(document.querySelector(".preview-hud-pill")!);
     fireEvent.click(screen.getByRole("button", { name: "1.25×" }));

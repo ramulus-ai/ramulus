@@ -4,6 +4,93 @@
 
 Cloudflare WSS 443 负责配对、信令和兜底。第一条通过验证的路径可立即使用。自动模式下，已配对的设备随后可将日常业务切换到直连，无需安装 Tailscale。视频和托管 TURN 单独控制。下文的区域中继和媒体试点指标仍是 2026-12-12 设计评审的建议。
 
+## 注册连接试验
+
+备用地址与主区共用凭据，必须属于同一管理域。主区的 webhook、UDP 入口或邀请地址探测不可用时，在线备用区仍可处理普通请求。排查差异时逐区检查连接代次和计量档。反复被取代的备用区暂停重试，恢复前先确认两个域名是否指向同一注册表。
+
+| 负责人 | 隔离试验设置 | 恢复操作 |
+| --- | --- | --- |
+| Host 运维 | `RAMULUS_RELAY_EGRESS=observe`、`fair`、`pace` 或 `adaptive` | 先调用连接器的 `withdrawEgress("pacing")`，再调用 `withdrawEgress("all")`。下次重启 Host 前清除设置。现有邀请和 SQLite 数据无需迁移。 |
+| 对等 Host 运维 | `RAMULUS_RELAY_UPLOAD_PACING=1` | 调用 `host.peers.withdrawUploadPacing()`，重启前清除设置。按回执和摘要复查上传。 |
+| 客户端或对等 Host 运维 | `setRelayStandby(true)` 或 `RAMULUS_RELAY_STANDBY=1` | 移除路由前先调用 `setRelayStandby(false)` 或 `host.peers.withdrawRelayStandby()`，核对剩余路径与最后已应用的事件游标。 |
+| 自托管 Relay 运维 | `RAMULUS_RELAY_FAIR_INGRESS=1`，可配 `RAMULUS_RELAY_INGRESS_MBPS` | 在服务进程内调用 `withdrawIngress()` 取消限速。已有队列按序排空，新注册直接转发。重启前清除两项设置。 |
+| 原生 Host 运维 | `RAMULUS_RUST_RELAY_MUX=1` | 停用试验并确认旧注册已停止，再用 Node 重连。 |
+
+对同一运营方的额外注册，Host 运行时可按诊断索引读取 `regionEgressStats()` 并调用 `withdrawSecondary(index)`。索引 0 保留给主区。撤回后，新邀请移除该备用区，连接停止至运行时重启。若需持续停用，请在重启前删除对应配置地址。唤醒时并行探测剩余注册，首个有效回复即可完成探测。
+
+试验默认均关闭。硬断可能打断响应。重新提交相同载荷前先用原命令 ID 查询回执。外部效果无法确认时保留待确认状态。事件从最后已应用的游标继续。仅满足已验证的范围恢复契约时可续传，否则从头读取文件。计量未知或额度紧张时保持保守的信用与媒体设置。未启用跨运营方凭据交换、QUIC 传输或托管服务变更。
+
+以下命令需在使用全新身份的临时环境中运行。共享出口基准模拟有序 TCP 的传播和序列化延迟。已知容量仅作实验对照。真实丢包、独立物理出口、服务商休眠与计费需要分别验证。
+
+```sh
+pnpm exec node scripts/bench-relay-liveness.ts
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --modes=off,observe,fair,pace,adaptive,known
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --files=0 --devices=1 --layouts=same --modes=off,adaptive
+pnpm exec node scripts/bench-peer-relay.ts --bidirectional --duplex --parallel=3 --delay=60 --mbps=30 --egress=adaptive --payload-windows --withdraw-upload
+pnpm exec node scripts/bench-peer-relay.ts --bidirectional --duplex --parallel=3 --delay=35 --mbps=30 --host-delay=25 --host-mbps=20 --host-down-mbps=16 --dip-location=host --dip-mbps=4 --egress=adaptive
+pnpm exec node scripts/bench-relay-shared.ts --upload --layouts=other,split --fair-ingress --ingress-mbps=7.6
+pnpm exec node scripts/bench-relay-soak.ts --mode=adaptive --seconds=1800 --idle=300
+pnpm exec node scripts/check-relay-registrations.ts --hold-ms=61000 --policy-switch
+pnpm exec node scripts/bench-relay-regions.ts --startup --runs=50
+pnpm exec node scripts/bench-relay-regions.ts --startup --cold-backup --runs=50
+pnpm exec node scripts/bench-relay-regions.ts --fault=hard --runs=100
+pnpm exec node scripts/bench-relay-regions.ts --withdraw
+pnpm exec node scripts/check-relay-compat.ts --release-dir="$RELEASE_CHECKOUT"
+```
+
+混合版本试验需将 `RELEASE_CHECKOUT` 指向已备好依赖的可信发行版。八种组合各用新身份。分别加 `--cut=before`、`--cut=commit`、`--cut=body` 和 `--cut=file` 注入不同断点。用 `--cut=event` 在事件解码后、应用前中断，用 `--cut=effect` 模拟受控执行器丢失确认。后者重开 SQLite 后仍须保留 `outcome_unknown`，适配器执行次数必须为一次。附加 `--check-scope` 可检查 HTTP 410 后的重新同步，在隔离 Host 停机时更改临时库的数据代次，验证旧绑定失效以及媒体内存缓存按代次与授权隔离。派发前断线时，旧 Host 在关闭后返回 503。可另加 `--reject-on-close` 复现旧版未处理的异常。可选的 `--row=7 --test-rust-socket=...` 会重新配置隔离测试守护进程，切断控制连接并核对恢复，再通过 Node 重开 Host，验证回执、冲突、文件内容及撤权。测试还会同时暂停两个已认证密钥下的三个 HTTP 响应，取消其中一个，核对另两个文件内容以及预约释放情况。
+
+在 POSIX Host 上加 `--check-terminal`，关停前和关闭出站试验并重开 Host 后各用已配对的 SDK 检查一次。临时终端禁用本地回显并运行 `cat`。等就绪行出现后依次发两条不同的输入。每次都要通过一条双向流按序收到两条回显。夹具在 Host 端统计双向流打开次数，出现 SSE 或单独的 HTTP 输入就判定失败。此项报告只保留传输计数、模式和回显耗时。
+
+混合版本夹具可选加 `--check-handshakes`。每行使用独立的临时身份，先用 XX 建连，再由另一连接使用 Node 签发的缓存 IK 公告。分别记录真实 WebSocket 升级数与认证后的 Host 回显时间。单区 Rust 仅支持 XX，首次使用缓存公告应失败，随后在同一适配器上显式重拨一次并验证 XX。切回 Node 后再次验证两条路径。此项不会发送早期业务请求或重试写入。
+
+使用 `--policy-switch` 在两个独立 Relay 进程间交换计量档并复原。每区的 SDK 保持同一条已配对连接，三轮分别检查 1 MiB 附件的上传信用、返回的计量标记、回读内容和旧权限失效。两个进程仍共用同一台机器及 Host。
+
+在 `bench-relay-shared.ts` 中加 `--host-process`，单独在子进程运行合成 Host 处理器，以进程 CPU 时间对照活跃传输和空闲阶段。计数不含整形器、Relay 和设备开销。`threadCpuMs` 单列主线程耗时，开销复核仍以整个 Host 子进程的 `cpuMs` 为准。用 `--idle-ms=3000` 增加空闲观察时间，核对发送消息、处理器调用、读取和调度唤醒。
+
+用 `pnpm exec node scripts/bench-relay-shared.ts --workspace-host --layouts=split --runs=5 --modes=off,adaptive --trace-files --idle-ms=1000` 验证磁盘文件。子进程启动临时 Host 并使用配置的 Relay 注册连接。每个受整形的客户端验证 Host 身份，分别兑换仅限该工作区的只读邀请并核对自己的授权。夹具在 Relay 端统计 Host 与设备的 WebSocket 升级次数，和整形器接受的 TCP 连接数逐项核对，单列 Host 访问 `/v1/info` 的发现连接。出现第二条注册连接即判失败。计时期间，每次探针都读取当前授权，文件通过授权下载接口传输。Host 统计成功的授权响应数、文件响应数和文件声明字节数，由客户端逐字节核验。夹具没有给文件系统读操作加计数，因此 `pulls` 为 null。真实工作区、合成处理器和计量组（`--metered`）须分别汇总。受控回环试验无法覆盖广域网丢包和设备耗电。
+
+计量工作区试验使用自动下载。夹具无法交互确认大文件传输，因此在启动前按 Host 的自动下载上限（当前为每份 5 MiB）检查文件大小。在上面的磁盘文件命令中追加 `--metered --mbps=30 --mib=5 --probes=30` 可运行三份文件的短测。该组结果与 30 Mbps 延长组分开报告。
+
+共享试验记录 `probeIntervalMs` 和带正负号的发起偏移。`shared` 和 `fairness` 报表中，`probeCoverage.byPendingFiles[n]` 表示恰有 n 个文件请求尚未结束时发起的探针数，包含暂停读取的请求。刻意延后的文件从发起请求时才计入。`duringCommonInterval` 统计最后一份文件开始收到有效负载后、第一份文件完成前发起的探针数，不含完成时刻。这两个计数只用来判断重叠情况，延迟分位数仍包含全部样本。没有文件或没有记录探针间隔时省略该项。不同间隔的试验和旧版记录分别对照。
+
+Node 双向试验默认在设备端整形。单独加 `--host-leg` 可将同一限速移至共享注册连接。若要同时控制两端，在设备整形参数外加 `--host-mbps`，并可用 `--host-down-mbps` 和 `--host-delay` 指定 Host 侧的下行速率与单程时延。方向以设备为准。`--dip-location=device|host|both` 选择受影响的链路，`--dip-leg=up|down|both` 单独指定方向。分别记录两段排队峰值与每秒字节，禁止相加后当成文件吞吐。
+
+在单进程 Node 双向试验中，用 `--stall-ms=32` 模拟本机调度延迟。夹具在计时开始后 600、1200、1800 和 2400 毫秒各暂停当前进程 32 毫秒。两个端点、探针和两段整形器同时暂停。仅使用持续时间足以覆盖四次暂停的负载。查看 `interruptions` 中的实际起始时刻，只比较暂停配置相同的配对。此场景无法模拟单端故障或网络丢包。
+
+用 `--jitter=60 --jitter-seed=17` 为每个方向分别加入最长 60 毫秒的突发延迟。同一 150 毫秒区间共用延迟，字节顺序保持不变。指定降速时可加 `--saw-count=3 --dip-duration=1200`，连续三个周期从低谷分八步恢复，每个周期 1200 毫秒。单独报告每次恢复周期，勿与单次降速或真实丢包合并。
+
+多设备上传试验使用 `--upload-devices=1` 让单台设备上传三个文件，使用 `--upload-devices=3` 让三台独立配对的设备各上传一个文件。另一台设备负责双工终端、命令和事件订阅。默认分别限制每台设备的链路。附加 `--host-leg` 后将瓶颈移至 Relay 与 Host 之间的共享连接。用 `--pause-upload-ms=2000` 让首个附件处理器暂停两秒，再比较单独使用 `--fair-ingress` 以及叠加实验限速 `--ingress-mbps=7.6` 的效果。每种组合单独保存为一个 JSONL 文件。`uploads` 报告核对已校验的文件大小、回显、读取和信用计数。`receivedByStream` 从上传开始逐秒统计应用收到的文件字节。Jain 指数只计算所有流首字节到齐至最早一条流收到末字节之间的完整秒。重叠时间过短或有接收方暂停时，不能据此判断是否达到 30 秒公平性要求。原始 4 MiB 延迟组和 `--mib=16` 延长组分开统计。
+
+离线双区配额演练使用同一时钟和单一计量单位。每行包含非递减的整数 `at`、区域序号 `region`（0 或 1）和 `action`。`offline`、`online` 只切换账本连接状态。`issue` 增加整数分配号 `lease`、额度 `units` 和到期时刻 `until`。`spend` 按该分配号记录本次增量，`report` 和 `close` 记录累计值，均使用 `units`。过期且对账完成后才释放剩余额度。演练要求两区都发生消费且全部分配已结清。此工具只复核合成记录，不能证明运营方账本、故障恢复或计费准确。
+
+在上述三设备共享出口试验中，另用 `--fair-ingress --ingress-mbps=2.5 --withdraw-ingress`。命令到达时撤回限速，检查排空耗时、原连接、回执、事件和文件校验。回退试验单独汇总。
+
+原生调度试验使用专属空闲测试守护进程，执行 `scripts/bench-relay-shared.ts --test-rust-socket=... --modes=off,rust --layouts=split --devices=9 --shared-sessions=8 --mib=18 --probes=360 --delay=40 --mbps=8`。八条文件会话共用一个已认证密钥，第九条使用第二个密钥，另设一台设备发起交互读取。按密钥报告共同饱和时段的公平性。该夹具使用合成 HTTP 源，Host 授权及 SQLite 恢复另用混合版本夹具验证。
+
+共享试验附加 `--idle-ms=5000` 后，在最后一次读取校验完成后再记录一段静默期。`nodeUsage` 统计同一 Node 进程内的收发端、整形、校验和 Relay，不包含原生守护进程。记录 CPU 时间、事件循环活跃与空闲时间、上下文切换及区间结束时的内存占用。上下文切换次数不能衡量设备唤醒次数。`idleWindow.traffic` 减去 `traffic` 即为静默期会话流量。`egress.timerFires` 统计调度器定时器回调次数，包括未发放预约的回调。
+
+**解读试验结果。** 每个 JSONL 文件只保留一种负载，保存失败记录及原始样本顺序。对照组使用 `off`，与试验组交替运行。报告使用最近秩分位数，按运行顺序配对吞吐，分开列出逐轮和合并时延。回环有序代理不包含真实 TCP 重传。双向报告单列降速首秒的终端回显。线路计数包含封装与控制流量。
+
+要检查持续恢复，给两组 Node 双向试验都加上 `--payload-windows --mib=16`。保持时延、链路速率、并发度与模式相同，仅在恢复组启用降速。将交替运行的配对数据存成 `stable.jsonl` 和 `recovery.jsonl`。接收端只统计文件字节，并与完成校验的总字节核对。`payloadBins` 的第 0 项汇总恢复前的字节数，后续每项对应从恢复时刻起的一秒，稳定组从传输开始计时。各方向的目标取相同模式下稳定有效吞吐中位数的 85%。恢复后五秒内须有连续两秒达到目标。两个方向在恢复后前十秒的每一秒都须交付文件数据，十秒后也要有实际交付。扣除启动时实测的计时偏移和取整误差，若某一方向完成后才开始的窗口里仍有数据，报表将拒绝该记录。另查持续负载和整段吞吐保留比例。
+
+单独核对共同传输期时，在试验前指定 `--probe-offset-ms=1000`。第一个探针计划在文件请求开始后 1,100 毫秒发出，后续仍每 100 毫秒发起一次，不等待前一条响应。配对各轮和稳定参照必须使用相同偏移。用 `probeCoverage.duringCommonInterval` 核对实际有多少探针在最后一份文件开始返回字节后、第一份完成前发出。所有探针都计入延迟统计。原工作负载仍使用默认的零偏移。
+
+共享下载可用 `bench-relay-shared.ts --workspace-host --layouts=split --modes=off,adaptive --runs=5 --mbps=30 --delay=60 --mib=18 --probes=165 --payload-windows --trace-files`。第二组追加 `--dip-leg=down --dip-mbps=4 --dip-from=1000 --dip-until=4000`。把第一组作为稳定参照，执行 `report-relay-trials.ts shared --stable=stable.jsonl < recovery.jsonl`。各模式保持拓扑、文件、采样及设置一致。报表按查询实际发起时间分段，即使在非整秒恢复也从恢复时刻开始统计接收字节。下载沿用 85% 门槛，恢复后前十秒每秒和十秒后均须有文件数据。另查共同传输区间。此项只测共享下载和授权读取，同时上传与终端回显使用双向试验。
+
+费用输入按 UTC 已结束的自然日汇总，每天为 `control` 与 `trial` 各提供一行，至少连续七天。字段仅有 `day`（YYYY-MM-DD）、`arm`、`activeSeconds`、`eligibleSeconds`、`hotSeconds`、`messages`、`billableUnits` 和 `totalMicros`。同一设备和 Host 在前台的重叠时间在本地去重。币种与计费单位须一致，费用包含闲置和热备。未试用热备的组将合格秒数填零。绝对预算覆盖整个试验期。无法比较单位费用、单位增幅超过 10%、合格热备覆盖低于 90% 或总支出超预算时停止扩量。费用检查通过后仍需独立运营复核。
+
+```sh
+pnpm exec node scripts/bench-relay-shared.ts --runs=5 --modes=off,adaptive --layouts=split > shared.jsonl
+pnpm exec node scripts/report-relay-trials.ts shared < shared.jsonl
+pnpm exec node scripts/report-relay-trials.ts quota --quota-units=100 < exercise.jsonl
+pnpm exec node scripts/bench-peer-relay.ts --upload --duplex --parallel=3 --upload-devices=3 --delay=40 --mbps=8 --host-leg --egress=adaptive > uploads.jsonl
+pnpm exec node scripts/report-relay-trials.ts uploads < uploads.jsonl
+pnpm exec node scripts/report-relay-trials.ts duplex < duplex.jsonl
+pnpm exec node scripts/report-relay-trials.ts duplex --stable=stable.jsonl < recovery.jsonl
+pnpm exec node scripts/report-relay-trials.ts costs --budget-micros="$TRIAL_BUDGET_MICROS" < daily.jsonl
+```
+
 ## 工作树验证结果
 
 后文的部署观察与对照实验记录改造起点。授权和切换见 [Viewer 实施状态](viewer-streaming.md)。
@@ -169,9 +256,15 @@ Peer Relay 是独立的数据面能力。它不能把普通 Host 变成任意设
 5. **撤销与故障。** grant 撤销、Host 重启、Peer Relay 丢失、token 过期和身份变化都会关闭两条腿。客户端回到温连接的区域 Relay，不重放请求。中继按源、目标和设备限制流数量，暴露队列年龄与字节数，并在消费者卡死时只关闭对应流。
 6. **传输顺序。** Native 客户端可以使用已认证的 UDP 或 QUIC Peer Relay。浏览器 H5 在可用时使用 WebRTC 或 WebTransport candidate，最后回退到 WSS。Peer Relay 是 Direct 与区域 Relay 之间的高吞吐 fallback，不替代区域 Relay control path。
 
-**Node Host 直连。** 两台已配对的 Node Host 在现有的认证 Relay 会话上交换提议和应答。直连无需 UDP Relay。发起方提供有序数据通道、现有 Relay 密钥和可中止的本地穿透策略。SDK 复用浏览器的验证和选路逻辑。参考 [magicsock 持续探测路径的方式](https://github.com/tailscale/tailscale/blob/main/wgengine/magicsock/endpoint.go)，当 ICE 一直处于初始或检查状态且 UDP 中继已在承载请求时，SDK 每分钟最多提前刷新一次候选。慢请求期间 Host 回显正常时，保持原备用读取时限。回显也停滞时，可以提前发起一次备用 GET 或 HEAD。写入保留原始提交。
+**Node Host 直连。** 两台已配对的 Node Host 在现有的认证 Relay 会话上交换提议和应答。直连无需 UDP Relay。发起方提供有序数据通道、现有 Relay 密钥和可中止的本地穿透策略。SDK 复用浏览器的验证和选路逻辑。参考 [magicsock 持续探测路径的方式](https://github.com/tailscale/tailscale/blob/main/wgengine/magicsock/endpoint.go)，当 ICE 一直处于初始或检查状态时，SDK 最多每分钟提前刷新一次候选。已验证的 UDP 中继可以支持这次重试。只有 WebSocket 时，双方须完成增量候选交换，存在同一地址族的映射或公网 IPv6 候选，并且至少 2.5 秒没有新候选。重试至少等待 3.2 秒和八个参考往返时间，且须复核授权。慢请求期间 Host 回显正常时，保持原备用读取时限。回显也停滞时，可以提前发起一次备用 GET 或 HEAD。写入保留原始提交。
 
 运行 `pnpm exec node scripts/bench-peer-relay.ts --hosts --nat --direct-only`，用关闭 UDP 的 Relay 配对两台隔离 Node Host。测试仅在自身进程中替换 STUN 列表，只保留本地服务返回的映射候选。每个回环映射向对应端口发出数据后才接受该端口的回包。将 `--direct-only` 替换为 `--reclaim` 可测试初始直连受阻，替换为 `--outage` 可测试直连中途断流。测试覆盖实际对等 Host 管理器、事件流切换、两端的穿透开关、命令计数和撤权。映射不随目标变化，入站按地址和端口过滤。
+
+使用 `pnpm exec node scripts/bench-peer-relay.ts --hosts --nat --direct-only --silent-stun --sustain-direct --direct-blip` 模拟一个 STUN 服务不应答。连续 320 秒检查直连和事件流，跨过五分钟签名复核后再中断直连 1.8 秒。用 `--stale-mapping` 替换最后三个选项，可以使首次提议中的映射在信令途中失效，检查无换网通知时的重试。
+
+**降级与恢复。** 已认证的 WebSocket 始终可以承载首批请求。直连优先窗口随 WebSocket 往返时间缩短，超过 200 毫秒后每多 1 毫秒缩短 2 毫秒，最短 450 毫秒。对等中继仍需获准并通过三轮配对测速。即使增量候选迟于首次检查窗口到达，SDK 也会在双方完成交换后，根据最后一批已确认的候选重新计算停滞时间。缺少会话标识或候选接口返回 404、405、501 时，先让原始地址继续尝试。若停滞，仍按每分钟一次的限额改用非增量提议，重新验证授权。401、403 或 409 会终止本次直连，不触发兼容回退。
+
+在 `--hosts --nat --direct-only --stale-mapping` 后加 `--delayed-ice` 可让前三次候选轮询各延迟 1.2 秒，改加 `--no-trickle` 可模拟候选接口返回 405。另用 `--hosts --nat --reclaim --relay-chain` 验证直连受阻时先由对等中继承载，再中断 UDP 验证 WebSocket 上的读取和事件流，最后恢复直连。
 
 **换网恢复。** SDK 参考 [Tailscale netcheck](https://github.com/tailscale/tailscale/blob/main/net/netcheck/netcheck.go#L681-L696) 的映射比较方法安排探测。ICE 可能省略探测目标或去掉重复映射，因此只比较组件、本地关联地址和有效关联端口相同的 UDP 候选。原生通配套接字还要求 ICE 基础标识一致。若双方在 SDP 或增量候选中各自出现不同映射，立即启动符合条件的 Peer Relay 协商，保留原 ICE 搜索直到正常时限，跳过推测性重试。只有一侧受限时，仍可能通过对端实际发包的地址建立直连。
 
@@ -183,7 +276,7 @@ SDK 将连续换网或唤醒通知合并到 150 毫秒的窗口，取消尚未�
 
 **Node Host 间的 UDP 中继。** 双方配置相同的 IPv4 UDP 入口并允许穿透时，自动模式在已认证的 WebSocket 上协商。Relay 在注册连接上公布进程公钥，用签名挑战核对两端的地址与角色。两端只向自己的回环 ICE 套接字转交数据，SCTP 在 DTLS 上恢复丢包并按序交付。Noise 再次核对设备和 Host 的身份。60 秒的绑定在到期前约 15 秒通过原控制连接续签。旧绑定独立到期，续签不重建 SCTP。Rust 试运行版本保留原有路径。
 
-**浏览器试点。** [显式启用](../../../apps/relay/README.zh-CN.md#端点一览)并验证 Host 身份后，SDK 优先尝试直连，1.2 秒后可开启第二路协商，直连提前失败或两端映射均出现变化时立即尝试。专用 WebRTC 连接指向单个 IPv4 UDP 地址。双方在本地替换远端候选，专用连接不使用公共 STUN 服务器。Host 通过已认证的控制连接为该设备会话注册双方的短期 ICE 用户名和密码。Relay 分别验证两个地址的 STUN 消息完整性和反向事务，成功后才转发 STUN 和 DTLS。Relay 能看到这些临时凭据和端点元数据。SDP、DTLS 密钥、Noise 私钥和应用凭据由端点持有。注册每 40 秒续期，60 秒到期，会话关闭时立即移除。参考 [Tailscale 的路径选择逻辑](https://github.com/tailscale/tailscale/blob/main/wgengine/magicsock/endpoint.go)，中继承载请求时继续探测直连。UDP 实际可用时清除因缺少 STUN 应答而推断的阻断状态。浏览器网速估计变化只触发限频探测，正常连接保持打开。
+**浏览器试点。** [显式启用](../../../apps/relay/README.zh-CN.md#端点一览)并验证 Host 身份后，SDK 依据 WebSocket 往返耗时给直连 450 至 1,200 毫秒的优先窗口。直连失败、两端映射均随目标变化、增量候选交换不可用或结束后没有可匹配的公网候选时，可立即启动第二路协商。专用 WebRTC 连接指向单个 IPv4 UDP 地址。双方在本地替换远端候选，专用连接不使用公共 STUN 服务器。Host 通过已认证的控制连接为该设备会话注册双方的短期 ICE 用户名和密码。Relay 分别验证两个地址的 STUN 消息完整性和反向事务，成功后才转发 STUN 和 DTLS。Relay 能看到这些临时凭据和端点元数据。SDP、DTLS 密钥、Noise 私钥和应用凭据由端点持有。注册每 40 秒续期，60 秒到期，会话关闭时立即移除。参考 [Tailscale 的路径选择逻辑](https://github.com/tailscale/tailscale/blob/main/wgengine/magicsock/endpoint.go)，中继承载请求时继续探测直连。UDP 实际可用时清除因缺少 STUN 应答而推断的阻断状态。浏览器网速估计变化只触发限频探测，正常连接保持打开。
 
 运行 `pnpm exec node scripts/bench-peer-relay.ts --browser`，用新的浏览器会话打开一次输出的回环地址。默认测试拒绝直连，验证中继路径、文件完整性、丢包、恢复和撤权。测试前台路径发现时保持标签页可见。添加 `--renew` 检查网速变化并跨过首次注册期限，`--resume` 验证 SDK 在后台暂停探测并在前台恢复，`--direct` 验证直连读写 48,000 字节，`--direct --roam` 在健康通道上注入换网通知，`--reclaim` 在中继下载过半时暂停，恢复直连并写入一次，最后校验两次传输的内容，`--reclaim --remote-wake` 靠目标端的提示在该传输中自动恢复直连，`--equal` 验证无额外延迟的 WebSocket 基线。
 
@@ -199,11 +292,14 @@ SDK 将连续换网或唤醒通知合并到 150 毫秒的窗口，取消尚未�
 - **地址可见性。** 配对后，仅当处于前台的客户端使用已认证的 Relay 路径且收到 Host 明确支持的答复，才会启动 ICE。[配置的 STUN 服务](../../../packages/core/src/connectivity.ts)由 Cloudflare 和 Google 提供，能收到源地址。配对双方可能通过 [WebRTC](https://www.w3.org/TR/webrtc/#revealing-ip-addresses) 看到彼此的公网或内网 IP 地址。候选地址通过加密会话交换，不写入保存的路由。遇到旧版 Host、缺少 WebRTC 支持或 UDP 受限时继续使用 WSS。此过程不会申请 TURN 凭据。
 - **原生 Rust 媒体与 RelayMux 隐私强制。** 原生 Rust `IceDriver`（`ramulus-media-rtc/src/stun_turn.rs`）取代旧版 `werift` 后，`IcePolicy::LanOnly` 仅枚举私网 LAN/Tailscale 接口且零公网 STUN 探测，`IcePolicy::PublicDirect` 仅在双向同意后查询 STUN，`IcePolicy::ManagedTurnRelayOnly` 仅产出 TURN 中继候选（已通过零 host/srflx 泄露单测）。Host 侧 Relay 复用由 `ramulus-relay-core`（`RAMULUS_RUST_RELAY_MUX=1`）执行 Noise XX 与 9 字节 `RelayMux` 及 4 级加密前优先级调度（24 KiB 大流分片），完整保留 Cloudflare DO Hibernation 保活与 Node.js Hono 权威鉴权。 [WebRTC 策略](https://www.w3.org/TR/webrtc/)
 - **接入。** [Host](../../../apps/host/src/connections/direct.ts) 仅通过 Relay 设备会话接收数据通道提议。新通道以相同的双方密钥执行 Noise XX，或使用明确协商的 DTLS 通道绑定，每次请求沿用原 Relay 授权及检查规则。关闭 Host 开关、修改授权或轮换令牌会断开通道。[SDK](../../../packages/client/src/direct-path.ts) 验证同一运行实例的签名响应。参考 [Tailscale 的路径测量](https://github.com/tailscale/tailscale/blob/main/wgengine/magicsock/endpoint.go#L1875-L1918)，SDK 可以使用已认证通道的回显计时。签名请求和 100 毫秒后的多路复用回显都应满足可用参考耗时的 95% 门槛，门槛最低为 15 毫秒。只有签名请求偏慢时，100 毫秒后再做一次回显，要求两次回显都通过。缺少回显能力时仍间隔 350 毫秒检查两次签名。等待已发出的写请求返回响应头后，新请求一同切换，SSE 从最后应用的游标继续。命令响应丢失时仍须使用原 ID 恢复回执。
-- **恢复。** 通道关闭后新请求回到 Relay。若已验证的直连意外中断，前台可在约 2.5 秒后快速重试一次，每分钟最多一次。一般失败按 15 秒、1 分钟、5 分钟退避，附加最高 20% 的随机延迟。网络变化会重置探测。Trickle ICE 在信令失败后重试原候选批次，Host 会保留候选，直到客户端确认已经应用。
-- **主动复查。** 前台直连每 15 秒检查一次。普通请求迟迟收不到响应头时，可提前发起独立的签名探测，五秒内只触发一组。两次签名探测均慢，或原请求和独立探测同时停滞时，SDK 会验证备用路径。只有确认 Relay 当前可用且更快，才会从仍可用的直连切换过去。
-- **流式输出。** 参考 [Tailscale 按会话活跃度调整心跳的方式](https://github.com/tailscale/tailscale/blob/main/wgengine/magicsock/endpoint.go)，SDK 也会关注应用事件突然停顿的情况。停顿两秒后可在直连通道上发起签名检查。持续输出会推迟检查，距离上次事件八秒后停止额外检查。探测无响应时可验证备用路径，期间恢复输出则取消这次提前切换。切到后台后停止监测停顿。
+- **地址发现。** 支持增量交换候选时，Node 对等端最多等待 1.5 秒收集初始候选。首个映射或可匹配的公网 IPv6 地址可提前启动连通性检查。这段时间包括最多 500 毫秒的系统 DNS 并行预解析。各套接字在本轮共用已解析的 STUN 服务 IPv4 地址，未解析的服务仍使用原网址。每个 STUN 查询从启动起最多等 3 秒，在原套接字上接收迟到的映射。旧版协商仍保留 1.5 秒的 STUN 窗口。缺少 STUN 映射可能与解析、代理或网络限制有关，不能据此断定 UDP 全部被阻断。SDK 使用协商好的媒体标识处理迟到的候选。在原有的 15 秒握手时限内，SDK 根据 Relay 延迟为每轮候选交换预留 2 至 4 秒。候选交换超时或暂时不可用时，按 150、300、600、1,200、2,400 毫秒逐步退避，在最后一级保持间隔，并遵守当前交换的 `Retry-After`。迟到的候选在本批次之后发送。Host 会保留候选，直到客户端确认已经应用。
+- **恢复。** ICE 短暂断开时，新请求和事件流转到备用路径。客户端给原通道六秒恢复，Host 等待 6.5 秒，明确失败或关闭立即生效。忙碌通道的回显停滞时，若已确认备用路径更快，也可先切换并保留原连接。切回前重新验证签名，确认速度并等待在途写入响应头。若签名请求受重传积压影响，须连续两次新回显达标。若已验证的直连意外中断，前台可在约 2.5 秒后快速重试一次，每分钟最多一次。首次收集到本地地址却缺少 STUN 映射和公网 IPv6 地址时，约 30 秒后复查一次。再次缺失或确认映射随目标变化时，退避十分钟。容易穿透的网络按 8、25、90 秒退避，其他网络按 15 秒、1 分钟、5 分钟退避。各级附加最高 20% 的随机延迟。网络变化会重置探测。
+- **主动复查。** 前台直连每 15 秒检查一次，每五分钟复核签名。单次空闲回显超时后可发起一次签名检查。普通请求迟迟收不到响应头时，可提前发起独立探测，五秒内只触发一组。两次探测均慢，或原请求和独立探测同时停滞时，SDK 会验证备用路径。只有确认 Relay 当前可用且更快，才会从仍可用的直连切换过去。
+- **流式输出。** 参考 [Tailscale 按会话活跃度调整心跳的方式](https://github.com/tailscale/tailscale/blob/main/wgengine/magicsock/endpoint.go)，SDK 也会关注应用事件突然停顿的情况。停顿两秒后可在直连通道上发起健康检查。持续输出会推迟检查，距离上次事件八秒后停止额外检查。探测无响应时可验证备用路径，期间恢复输出则取消这次提前切换。切到后台后停止监测停顿。
 - **连接建立与恢复。** 对于唯一剩余的 Relay 路径，快照或事件流可与身份验证合并。旧 Host 仍返回独立的身份响应。客户端挂起时可保留空闲的 WebSocket 至多 60 秒，恢复时复核身份与授权。延迟读数从已认证通道提交请求开始，覆盖到 Host 的整个往返。单独记录建连和首个可用事件的耗时。
 - 验证家庭 NAT、移动网络、双重 NAT、IPv6、封 UDP 办公网与网络切换。试点只统计合资格且同意的会话，记录成功比例、直连持续占比、回退时间及节省的计费量。
+
+运行 `pnpm exec node scripts/bench-peer-relay.ts --browser --nat --direct --direct-only --answer-stun-delay=1850 --delay=300 --roam`，打开一次输出的本机地址，即可重复验证弱网场景。测试将应答 Host 的 STUN 回包延迟 1,850 毫秒，让映射在初始描述发出后才到达。WebSocket 两个方向各延迟 300 毫秒，只放行经过地址转换的候选。测试检查网络变化通知是否保留健康连接，以及文件是否只写入一次。加上 `--silent-stun --direct-delay=35 --direct-blip` 可使一个 STUN 服务不应答，给直连每个方向增加 35 毫秒延迟，并中断直连 1.8 秒。浏览器报告的恢复时间包含检查前的等待，直到成功完成一次直连读取。直连流量留在测试机内，测得的时延无法预测蜂窝网络表现。
 
 ### 分别检查初次选路和大文件读取
 

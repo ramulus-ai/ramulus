@@ -15,7 +15,7 @@
   display: inline-block;
   width: 12px;
   height: 12px;
-  margin-inline-end: 5px;
+  flex: none;
   border: 1px solid var(--border);
   border-radius: var(--radius-round);
   vertical-align: middle;
@@ -125,14 +125,17 @@
   }
   .library-page .lib-skill-group-head .lib-group-toggle {
     gap: 4px;
-    padding-inline: 4px;
+    padding-inline: 2px;
     margin-inline-start: 0;
-    overflow-wrap: anywhere;
-    flex: 1 1 108px;
+    flex: 1 1 128px;
+    height: auto;
   }
   .library-page .lib-skill-group-head .lib-group-toggle > strong {
-    min-width: 0;
     white-space: normal;
+    text-wrap: balance;
+  }
+  .library-page .lib-skill-group-head .lib-group-toggle > .lib-chev {
+    flex: none;
   }
   .library-page .lib-skill-group-head .lib-group-coverage {
     flex: 0 1 auto;
@@ -141,31 +144,15 @@
     text-wrap: balance;
     min-height: 44px;
     height: auto;
-    font-size: var(--text-meta);
+    font-size: var(--text-caption);
     white-space: normal;
     line-height: 1.35;
     text-align: start;
-    padding-inline: 8px;
+    padding-inline: 4px;
   }
   .library-page .lib-skill-group-head > .ibtn {
     min-height: 44px;
     min-width: 44px;
-  }
-}
-
-@container pane (max-width: 560px) {
-  .library-page .lib-skill-group-head .lib-group-toggle {
-    flex-wrap: wrap;
-    row-gap: 2px;
-    align-content: center;
-    height: auto;
-  }
-  .library-page .lib-skill-group-head .lib-group-toggle > strong {
-    max-width: calc(100% - 20px);
-    text-wrap: balance;
-  }
-  .lib-mixed-mark {
-    flex: none;
   }
   .library-page .lib-chrome-right:has(.lib-select-start) .lib-ac-batch {
     min-width: 0;
@@ -185,8 +172,6 @@
   .library-page .lib-chrome-right:has(.lib-select-start) .lib-ac-anchor {
     flex: 1 1 72px;
   }
-}
-@container pane (max-width: 560px) {
   .library-page .lib-chrome-right .lib-ac-anchor .lib-ac-trigger:not([data-active]) {
     height: auto;
     min-height: 44px;

@@ -5,6 +5,7 @@
 
 // The production build supplies exactly the files it can serve. Development never registers this worker.
 const build = /* BUILD_MANIFEST */ null;
+const rollout = /* SIGNED_ROLLOUT */ null;
 const CACHE_PREFIX = build?.release?.channel === "nightly" ? "ramulus-nightly-shell-" : "ramulus-shell-";
 const CACHE_NAME = CACHE_PREFIX + (build?.id ?? "dev");
 const assets = new Set(build?.assets ?? []);
@@ -25,6 +26,7 @@ const SHELL_PRECACHE = [
 
 function isBypassPath(pathname) {
   return (
+    pathname === "/robots.txt" ||
     pathname === "/api" ||
     pathname.startsWith("/api/") ||
     pathname.startsWith("/legal/") ||
@@ -61,7 +63,17 @@ async function installAssets(cache) {
   const names = await caches.keys();
   const previousName = names.reverse().find((name) => name.startsWith(CACHE_PREFIX) && name !== CACHE_NAME);
   const previous = previousName ? await caches.open(previousName) : null;
-  const paths = [...new Set([...build.entry, ...build.offline])];
+  // Carry forward only locales the previous shell actually used, with this build's hashes.
+  const required = new Set([...build.entry, ...build.offline]);
+  if (previous && build.warm?.i18n) {
+    for (const request of await previous.keys()) {
+      const locale = /^\/assets\/i18n-([a-z]{2}(?:-[A-Z]{2})?)-[\w-]+\.js$/.exec(new URL(request.url).pathname)?.[1];
+      if (!locale || !build.warm.i18n[locale]) continue;
+      required.add(build.warm.i18n[locale]);
+      for (const path of build.warm.catalogImports?.[locale] ?? []) required.add(path);
+    }
+  }
+  const paths = [...required];
   if (paths.some((path) => !assets.has(path))) throw new Error("Missing asset in Web manifest");
   const install = async (path) => {
     let response = await previous?.match(path);
@@ -82,6 +94,7 @@ async function installAssets(cache) {
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
+      if (rollout) await rollout.authorize(build.release, self.registration.active);
       // Activate only after the offline document and its actual first-paint dependencies are present.
       const page = await fetch("/", { cache: "no-cache" });
       if (!page.ok || !page.headers.get("content-type")?.includes("text/html")) throw new Error("Missing Web shell");
@@ -209,6 +222,14 @@ self.addEventListener("fetch", (event) => {
   );
 });
 
+async function activateFromWindow(clientId) {
+  // Check the live browser client again. A queued message may outlive its page.
+  const client = await self.clients.get(clientId);
+  if (client?.type !== "window" || new URL(client.url).origin !== self.location.origin) return;
+  if (rollout) await rollout.authorize(build.release, self.registration.active);
+  await self.skipWaiting();
+}
+
 self.addEventListener("message", (event) => {
   if (event.origin && event.origin !== self.location.origin) return;
   const data = event.data;
@@ -218,7 +239,9 @@ self.addEventListener("message", (event) => {
     return;
   }
   if (data.type === "ramulus:activate-update") {
-    if (event.source?.type === "window") event.waitUntil(self.skipWaiting());
+    if (event.origin === self.location.origin && event.source?.type === "window" && event.source.id) {
+      event.waitUntil(activateFromWindow(event.source.id));
+    }
     return;
   }
   if (data.type !== "ramulus:prewarm") return;
@@ -227,7 +250,7 @@ self.addEventListener("message", (event) => {
   const targets = Array.isArray(warm.shared) ? warm.shared.slice() : [];
   const locale = typeof data.locale === "string" ? data.locale : "";
   if (locale && warm.i18n && typeof warm.i18n[locale] === "string") {
-    targets.push(warm.i18n[locale]);
+    targets.push(warm.i18n[locale], ...(warm.catalogImports?.[locale] ?? []));
   }
   if (targets.length === 0) return;
   event.waitUntil(

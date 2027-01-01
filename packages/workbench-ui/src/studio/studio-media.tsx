@@ -7,7 +7,11 @@ import { saveMediaFile } from "../workbench/rich/media-actions.ts";
 
 // Prefer the Host's Range ticket so seeking does not download the whole recording.
 // Object URLs live only while this exact scoped media resource is mounted.
-export function useStudioMedia(workspace: string, path: string | undefined, mode: "stream" | "thumbnail" = "stream") {
+export function useStudioMedia(
+  workspace: string,
+  path: string | undefined,
+  mode: "stream" | "track" | "thumbnail" = "stream",
+) {
   const { host } = useShell();
   const t = useT();
   const [attempt, setAttempt] = useState(0);
@@ -32,8 +36,12 @@ export function useStudioMedia(workspace: string, path: string | undefined, mode
     };
     const ready = (url: string) => setMedia({ source, url, fail: () => fail(t("studio.previewFailed")) });
     async function load(path: string) {
-      if (mode === "stream") {
-        const ticket = await host.client.createFileStreamTicket?.(workspace, path, ac.signal);
+      if (mode !== "thumbnail") {
+        const ticket = await host.client.createFileStreamTicket?.(
+          workspace,
+          path,
+          mode === "track" ? { studioTrack: true, signal: ac.signal } : ac.signal,
+        );
         if (ac.signal.aborted) return;
         if (ticket?.url) return ready(ticket.url);
       }
@@ -46,7 +54,10 @@ export function useStudioMedia(workspace: string, path: string | undefined, mode
       objectUrl = URL.createObjectURL(blob);
       ready(objectUrl);
     }
-    void load(path).catch((err) => fail(formatUserError(err, t)));
+    // A superseded view or a development remount must not mint a ticket.
+    void Promise.resolve()
+      .then(() => (ac.signal.aborted ? undefined : load(path)))
+      .catch((err) => fail(formatUserError(err, t)));
     return () => {
       ac.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
@@ -60,7 +71,7 @@ export function MediaRetry({
   label,
 }: {
   label?: string;
-  media: NonNullable<ReturnType<typeof useStudioMedia>>;
+  media: { error?: string | undefined; retry?: (() => void) | undefined };
 }) {
   const t = useT();
   return (

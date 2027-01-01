@@ -5,9 +5,12 @@
    Workbench startup only parses and matches active rules. */
 @import "./palettes.css";
 @import "./base.css";
+@import "./loading-dots.css";
 @import "./shell.css";
 @import "./sidebar.css";
+@import "./effort-tiers.css";
 @import "./thread.css";
+@import "./turn-navigation.css";
 @import "./rich.css";
 @import "./workbench.css";
 @import "./empty-state.css";

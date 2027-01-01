@@ -1,3 +1,4 @@
+import { linuxInstaller } from "./linux-install.mjs";
 import { githubDownloads } from "./nightly-github.mjs";
 // Cloudflare Worker for `releases.ramulus.dev`.
 // Phase 1: serves `channels.json` / `stable.json` / `beta.json` from Cloudflare KV (falling back
@@ -129,8 +130,10 @@ function nightlyLanding(request, url) {
   });
 }
 
+const downloads = githubDownloads();
+
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === "OPTIONS") {
       return new Response(null, {
         status: 204,
@@ -149,7 +152,26 @@ export default {
     }
     if (path === "/download/stable" || path === "/download/stable/") return Response.redirect("https://ramulus.dev/download/", 302);
     if (path === "/download/beta" || path === "/download/beta/") return Response.redirect("https://ramulus.dev/download/beta/", 302);
-    if (path === "/nightly" || path.startsWith("/nightly/")) return serveNightly(request, env.NIGHTLY_STORE ?? githubDownloads());
+    if (path === "/nightly" || path.startsWith("/nightly/")) return serveNightly(request, env.NIGHTLY_STORE ?? downloads, ctx);
+
+    const frontend = /^\/frontend\/v1\/(desktop|android)\/(stable|beta|nightly)\/(\d{1,9}\.\d{1,9}\.\d{1,9}(?:-(?:beta|nightly)\.\d{1,9})?)\/index\.json$/.test(path);
+    const archive = /^\/frontend\/v1\/assets\/[a-f0-9]{64}\.gz$/.test(path);
+    if (frontend || archive) {
+      const bytes = await env.RELEASES_KV?.get(path.slice(1), "arrayBuffer");
+      if (!bytes) return new Response(null, {status:404,headers:{"cache-control":"no-store"}});
+      return new Response(request.method==="HEAD"?null:bytes, {headers:{
+        "content-type":archive?"application/octet-stream":"application/json; charset=utf-8",
+        "x-content-type-options":"nosniff",
+        "cache-control":archive?"public, max-age=31536000, immutable":"no-store",
+      }});
+    }
+
+    if (path === "/policy-v1.json") {
+      const policy = await env.RELEASES_KV?.get("policy-v1.json");
+      const headers = { ...JSON_HEADERS, "cache-control": "public, max-age=60, must-revalidate" };
+      if (!policy) return new Response(null, { status: 404, headers });
+      return new Response(request.method === "HEAD" ? null : policy, { headers });
+    }
 
     if (path === "/channels.json" || path === "/stable.json" || path === "/beta.json") {
       const manifest = await readChannels(env);
@@ -164,6 +186,17 @@ export default {
         JSON.stringify({ schema: 1, updatedAt: manifest.updatedAt, channel, ...data }, null, 2),
         { status: 200, headers: JSON_HEADERS },
       );
+    }
+
+    if (path === "/install.sh") {
+      const channel = url.searchParams.get("channel") ?? "stable";
+      if (!["stable", "beta"].includes(channel)) return new Response("Unknown channel", { status: 400 });
+      const manifest = await readChannels(env);
+      const script = linuxInstaller(manifest?.channels?.[channel], channel);
+      if (!script) return new Response("Linux installer unavailable", { status: 503 });
+      return new Response(request.method === "HEAD" ? null : script, {
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=60" },
+      });
     }
 
     if (path === "/install.ps1") {

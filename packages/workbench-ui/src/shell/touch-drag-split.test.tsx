@@ -349,7 +349,7 @@ describe("Touch drag, foldable/tablet 4-way split & mobile top/bottom split", ()
     },
   );
 
-  it("supports phone (390×844) dragging from Inspector sheet into top/bottom split, swap, and drag-to-edge close", async () => {
+  it("supports phone (390×844) dragging from Inspector sheet into top/bottom split, swap, and drag-to-edge merge", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -416,7 +416,9 @@ describe("Touch drag, foldable/tablet 4-way split & mobile top/bottom split", ()
         expect(swappedBars[0]).toContain("README.md");
       });
 
-      // Drag the mobile pill divider to top edge (<12%) -> shows snap-close pill and closes top pane on release
+      // Releasing at the top edge moves the file into the other pane and keeps its live panel.
+      const file = document.querySelector('.stage [data-tab-panel$=":README.md"]');
+      expect(file).toBeTruthy();
       const splitEl = document.querySelector<HTMLElement>(".split.is-mobile-pair");
       const divider = document.querySelector<HTMLElement>(".divider.is-mobile-pair");
       expect(splitEl).toBeTruthy();
@@ -435,6 +437,11 @@ describe("Touch drag, foldable/tablet 4-way split & mobile top/bottom split", ()
       await waitFor(() => {
         expect(document.querySelector(".stage .grp[data-mobile-pair]")).toBeNull();
         expect(document.querySelectorAll(".stage .pane.is-mobile-pair").length).toBe(0);
+        expect(file?.isConnected).toBe(true);
+        expect(file?.getAttribute("data-inactive")).toBe("true");
+        expect(
+          file?.closest(".pane-body")?.querySelector('[data-tab-panel^="agent:"]:not([data-inactive])'),
+        ).toBeTruthy();
       });
     } finally {
       setViewport(prevW, prevH);
@@ -560,6 +567,16 @@ describe("Touch drag, foldable/tablet 4-way split & mobile top/bottom split", ()
         expect(document.querySelector(".mob-pane-folded")).toBeNull();
         expect(document.querySelectorAll(".mob-pane-bar").length).toBe(2);
       });
+
+      const closeFile = document.querySelector<HTMLButtonElement>(
+        '.pane[data-focus="false"] .mob-pane-acts [aria-label="关闭窗组"]',
+      )!;
+      fireEvent.pointerDown(closeFile, { pointerType: "touch", pointerId: 5 });
+      expect(agentPane?.getAttribute("data-focus")).toBe("true");
+      fireEvent.click(closeFile);
+      await waitFor(() => expect(document.querySelectorAll(".stage .pane")).toHaveLength(1));
+      expect(document.querySelector('.stage .tab[data-key$=":README.md"]')).toBeNull();
+      expect(editor.isConnected).toBe(true);
     } finally {
       dispatchNativeKeyboardEvent({ height: 0, phase: "closed" });
       setViewport(prevW, prevH);

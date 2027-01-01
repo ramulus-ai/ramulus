@@ -1,3 +1,4 @@
+import { type CompanionUpload, SILENT_RECONNECT_GRACE_MS } from "@ramulus/client";
 import "./companion-dest-styles.ts";
 import { resolveCompanionPalette } from "@ramulus/companion";
 import type {
@@ -8,13 +9,14 @@ import type {
   ComputerSession,
   PermissionMode,
 } from "@ramulus/core";
-import { DEFAULT_COMPANION_PERMISSION_MODE, splitHostScope } from "@ramulus/core";
+import { splitHostScope } from "@ramulus/core";
 import {
   type CSSProperties,
   type DragEvent,
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useMemo,
   useRef,
   useState,
@@ -24,19 +26,27 @@ import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { MobileCompanionBack, useShell, useTabHidden } from "../shell/context.ts";
+import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
+import { canAnimateStage } from "../shell/stage-motion.ts";
 import { panes } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
+import { motionTime } from "../ui/gesture-motion.ts";
+import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { writeClipboardText } from "../workbench/actions.tsx";
 import { computerKey } from "../workbench/keys.ts";
-import { CompanionComposer } from "./CompanionComposer.tsx";
+import { CompanionBackdropLayer } from "./CompanionBackdropLayer.tsx";
+import { CompanionComposer, type CompanionDraftRestore } from "./CompanionComposer.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
-import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
-import { useCompanionBackdrop } from "./companion-backdrop.ts";
+import { CompanionTalkCapsule, openTalkMenu } from "./CompanionTalkCapsule.tsx";
+import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
 import { deriveStageContextRef } from "./companion-composer-refs.ts";
+import { companionActionError } from "./companion-failure.ts";
 import type { CompanionReplyQuote } from "./companion-reply-quote.ts";
 import { findCompanionMessageMatches } from "./companion-transcript.ts";
 import { companionTalkKey, isBorrowedWorkbenchTabKey } from "./keys.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
+import { TALK_TAB_MENU, useTalkInTab } from "./talk-tab.ts";
 
 const EMPTY_COMPUTER_SESSIONS: readonly ComputerSession[] = [];
 
@@ -57,6 +67,20 @@ import {
   useCompanionVoice,
   useSelectedCompanionConfig,
 } from "./use-companion.ts";
+
+function CompanionConfigNotice({ error, retry }: { error: string | null; retry: () => void }) {
+  const t = useT();
+  const slow = useDelayedPending(!error, SILENT_RECONNECT_GRACE_MS);
+  if (!error && !slow) return t("common.loading");
+  return (
+    <>
+      <span>{error ?? t("conn.directStage.signaling")}</span>
+      <button type="button" className="btn xs" onClick={retry}>
+        {t("common.retry")}
+      </button>
+    </>
+  );
+}
 
 export interface CompanionTalkViewProps {
   companionRef?: CompanionRef | null;
@@ -80,14 +104,17 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const dragDepthRef = useRef(0);
   const dropIngestRef = useRef<((files: FileList | readonly File[]) => void) | null>(null);
-  const jumpToLatestRef = useRef<(() => void) | null>(null);
+  const followOnSendRef = useRef<(() => void) | null>(null);
+  const restoreRef = useRef<CompanionDraftRestore>(null);
+  const withdrawing = useRef(new Set<string>());
 
   const backToInbox = useContext(MobileCompanionBack);
   const hidden = useTabHidden();
   const mobileHeader = !!backToInbox && !hidden;
+  const talkInTab = useTalkInTab();
   const { allCompanions, primaryCompanion, connectionForHost } = useCompanionsDirectory();
   const summaryState = useCompanionSummary(companionRef);
-  const { setView, resumeCompanion, openMatter, configure } = useCompanionActions();
+  const { setView, resumeCompanion, openMatter, configure, checkTurn } = useCompanionActions();
 
   const companion = useMemo(
     () =>
@@ -130,10 +157,11 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const activeMatter = useMemo(() => {
     if (!companionActiveMatterSlug) return null;
     return (
-      activeMatters.find((m) => m.slug === companionActiveMatterSlug || m.matterId === companionActiveMatterSlug) ??
+      activeMatters.find((m) => m.companionId === companionId && m.matterId === companionActiveMatterSlug) ??
+      activeMatters.find((m) => m.companionId === companionId && m.slug === companionActiveMatterSlug) ??
       null
     );
-  }, [activeMatters, companionActiveMatterSlug]);
+  }, [activeMatters, companionActiveMatterSlug, companionId]);
 
   const stream = useCompanionStream(companionId, activeMatter?.matterId ?? null, { includeDraft: false });
   const target = `companion-main:${companionId}`;
@@ -157,7 +185,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const { turns } = useCompanionTurns(companionId, 40);
   const { permissions, answerPermission } = useCompanionPermissions(companionId);
   const voice = useCompanionVoice(selectedConfig.config, selectedConfig.hostDefaults);
-  const backdrop = useCompanionBackdrop(companionId ?? "", companion?.appearance.backdropPreset);
+  const backdrop = companion?.appearance.backdropPreset ?? "none";
   const companionPalette = useMemo(
     () => (companion ? resolveCompanionPalette(companion.appearance) : null),
     [companion],
@@ -165,7 +193,26 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   // The SDK already orders and deduplicates public messages, including progress.
   const visibleMessages = stream.messages;
 
-  const effectivePhase = summaryState.phase;
+  const activeMatterId = activeMatter?.matterId ?? null;
+  const missingMatter = !!companionActiveMatterSlug && !activeMatter;
+  const matterTitles = useMemo(() => new Map(matters.map((m) => [m.matterId, m.title])), [matters]);
+  const currentTurn = turns.find(
+    (turn) =>
+      turn.turnId === summaryState.phase?.turnId && turn.companionId === companionId && turn.status === "running",
+  );
+  const origin = currentTurn?.originMessageId
+    ? visibleMessages.find((message) => message.messageId === currentTurn.originMessageId)
+    : null;
+  // The main timeline can show messages from several matters. Only a proven
+  // match may steer or stop the foreground turn from this composer.
+  const activeTurnId =
+    !missingMatter &&
+    origin?.role === "user" &&
+    origin.companionId === companionId &&
+    origin.matterId === activeMatterId
+      ? (currentTurn?.turnId ?? null)
+      : null;
+  const effectivePhase = activeTurnId ? summaryState.phase : null;
 
   const historyPrompts = useMemo(() => {
     const out: string[] = [];
@@ -179,8 +226,6 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const isPaused = companion?.status === "paused";
   const isWorkspaceUnavailable = companion?.status === "workspace_unavailable";
   const resolvedCompanionId = companion?.companionId ?? null;
-  const activeMatterId = activeMatter?.matterId ?? null;
-  const activeTurnId = effectivePhase?.turnId ?? null;
   const isEmptyChat =
     visibleMessages.length === 0 &&
     stream.outbox.length === 0 &&
@@ -218,10 +263,31 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const openSearchBar = useCallback(() => {
     setSearchOpen(true);
     requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
+      const input = searchInputRef.current;
+      if (!input || input.closest("[inert]")) return;
+      input.focus({ preventScroll: true });
+      input.select();
     });
   }, []);
+
+  const showTabMenu = useEffectEvent((anchor: HTMLElement) => {
+    if (!companion) return;
+    return openTalkMenu(api, anchor, companion.companionId, effectivePhase, openSearchBar, "start");
+  });
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || !talkInTab || hidden || !resolvedCompanionId) return;
+    let close: (() => void) | undefined;
+    const open = (event: Event) => {
+      close = showTabMenu((event as CustomEvent<HTMLElement>).detail);
+    };
+    stage.addEventListener(TALK_TAB_MENU, open);
+    return () => {
+      stage.removeEventListener(TALK_TAB_MENU, open);
+      // The tab itself stays mounted when rotation restores the floating capsule.
+      close?.();
+    };
+  }, [talkInTab, hidden, resolvedCompanionId]);
 
   const closeSearchBar = useCallback(() => {
     setSearchOpen(false);
@@ -239,6 +305,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
 
   // Intercept Cmd+F / Ctrl+F when focus is inside the Companion talk stage (or no dialog is blocking)
   useEffect(() => {
+    if (hidden) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "f") {
         const stage = stageRef.current;
@@ -252,13 +319,13 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [openSearchBar]);
+  }, [hidden, openSearchBar]);
 
   const registerDropIngest = useCallback((fn: ((files: FileList | readonly File[]) => void) | null) => {
     dropIngestRef.current = fn;
   }, []);
-  const registerJumpToLatest = useCallback((fn: (() => void) | null) => {
-    jumpToLatestRef.current = fn;
+  const registerFollowOnSend = useCallback((fn: (() => void) | null) => {
+    followOnSendRef.current = fn;
   }, []);
 
   const handleStageDragEnter = useCallback((e: DragEvent<HTMLDivElement>) => {
@@ -284,6 +351,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const handleStageDrop = useCallback((e: DragEvent<HTMLDivElement>) => {
     dragDepthRef.current = 0;
     setStageDragging(false);
+    if (e.defaultPrevented) return;
     const files = e.dataTransfer?.files;
     if (!files || files.length === 0) return;
     e.preventDefault();
@@ -331,28 +399,71 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     [api.overlays, stream.retryTurn],
   );
   const handleCheckTurn = useCallback(
-    async (turnId: string) => {
-      const res = await stream.checkTurn(turnId);
-      if (res.error) api.overlays.toast(res.error, { kind: "err" });
-      return res;
-    },
-    [api.overlays, stream.checkTurn],
+    async (turnId: string) => (companionId ? checkTurn(companionId, turnId) : null),
+    [companionId, checkTurn],
   );
   const handleWithdrawQueued = useCallback(
-    async (turnId: string, restoreText: string) => {
-      const res = await stream.cancelTurn(turnId, { withdrawMessage: true });
-      if (res.error) {
-        api.overlays.toast(res.error, { kind: "err" });
-        return res;
+    async (turnId: string, restoreText: string, matterId: string | null) => {
+      if (withdrawing.current.has(turnId)) return;
+      withdrawing.current.add(turnId);
+      try {
+        const res = await stream.cancelTurn(turnId, { withdrawMessage: true });
+        const receipt = res.receipt;
+        const result = receipt?.result?.turnId === turnId ? receipt.result : null;
+        if (res.transportUnknown || receipt?.error?.code === "outcome_unknown") {
+          api.overlays.toast(t("err.outcomeUnknown"), { kind: "err" });
+          return;
+        }
+        if (result?.status === "running" && receipt?.error?.code === "invalid_state") {
+          api.overlays.toast(t("companion.stream.withdrawStarted"), {
+            kind: "info",
+            action: {
+              label: t("companion.turn.stop"),
+              run: async () => {
+                const stopped = await stream.cancelTurn(turnId);
+                if (stopped.error) api.overlays.toast(stopped.error, { kind: "err" });
+              },
+            },
+          });
+          return;
+        }
+        if (receipt?.status !== "accepted" || result?.withdrawn !== "true") {
+          const ended = result && ["completed", "failed", "cancelled"].includes(result.status ?? "");
+          api.overlays.toast(ended ? t("companion.stream.withdrawEnded") : companionActionError(res, t), {
+            kind: "err",
+          });
+          return;
+        }
+        const emptyComposer = () => {
+          const current = restoreRef.current;
+          return current && current.companionId === companionId && current.matterId === matterId && current.isEmpty()
+            ? current
+            : null;
+        };
+        const copy = {
+          label: t("ctx.copyRaw"),
+          run: async () => {
+            const ok = await writeClipboardText(restoreText);
+            api.overlays.toast(t(ok ? "msg.copied" : "common.copyFailed"), { kind: ok ? "ok" : "err" });
+          },
+        };
+        const restore = {
+          label: t("queue.putBack"),
+          run: () => {
+            const composer = emptyComposer();
+            if (composer) composer.restore(restoreText);
+            else api.overlays.toast(t("companion.stream.withdrawnToast"), { action: copy });
+          },
+        };
+        api.overlays.toast(t("companion.stream.withdrawnToast"), {
+          kind: "info",
+          ...(restoreText.trim() ? { action: emptyComposer() ? restore : copy, ms: 8000 } : {}),
+        });
+      } finally {
+        withdrawing.current.delete(turnId);
       }
-      if (restoreText.trim()) {
-        setDraft(restoreText, { matterId: activeMatterId, mode: "queue", immediate: true });
-        requestAnimationFrame(() => api.focusComposer());
-      }
-      api.overlays.toast(t("companion.stream.withdrawnToast"), { kind: "info" });
-      return res;
     },
-    [activeMatterId, api, stream.cancelTurn, setDraft, t],
+    [api.overlays, companionId, stream.cancelTurn, t],
   );
   const handleOpenProviders = useCallback(() => {
     api.openSettings("providers");
@@ -361,6 +472,20 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     setView("settings");
   }, [setView]);
   const handleClearReplyQuote = useCallback(() => setReplyQuote(null), []);
+  const handleQuote = useCallback((quote: CompanionReplyQuote) => {
+    setReplyQuote(quote);
+    if (!canAnimateStage()) return;
+    const source = stageRef.current?.querySelector<HTMLElement>(
+      `[data-companion-msg-id="${CSS.escape(quote.messageId)}"]`,
+    );
+    const bubble = source?.querySelector<HTMLElement>(".companion-msg-bubble, .companion-msg-user-bubble");
+    if (!bubble) return;
+    const style = getComputedStyle(bubble);
+    bubble.animate([{ boxShadow: "inset 0 0 0 2px var(--brand-accent)" }, { boxShadow: style.boxShadow }], {
+      duration: motionTime(style, "--motion-sheet", 300),
+      easing: style.getPropertyValue("--ease-standard").trim() || "ease-out",
+    });
+  }, []);
   const handleUsePrompt = useCallback(
     (promptText: string) => {
       setDraft(promptText, {
@@ -372,10 +497,14 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     },
     [activeMatterId, api, setDraft],
   );
+  const pendingExec = useRef(Promise.resolve<unknown>(undefined));
   const handleConfigureExec = useCallback(
     (mainExec: NonNullable<CompanionConfigurePatch["mainExec"]>) => {
       if (!resolvedCompanionId) return Promise.resolve();
-      return configure(resolvedCompanionId, { mainExec });
+      // Keep a model pick and subsequent tier edits in order even on a slow connection.
+      const save = () => configure(resolvedCompanionId, { mainExec });
+      pendingExec.current = pendingExec.current.then(save, save);
+      return pendingExec.current;
     },
     [configure, resolvedCompanionId],
   );
@@ -386,56 +515,60 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     },
     [configure, resolvedCompanionId],
   );
-  const currentCompanionPerm: PermissionMode =
-    selectedConfig.config?.permissionMode ??
-    selectedConfig.hostDefaults?.permissionMode ??
-    DEFAULT_COMPANION_PERMISSION_MODE;
-  const handleUpgradePermissionAndApprove = useCallback(
-    async (turnId: string, requestId: string) => {
-      if (!resolvedCompanionId) return;
-      await configure(resolvedCompanionId, { permissionMode: "full" });
-      await answerPermission(turnId, requestId, "allow_always");
-      api.overlays.toast(t("approval.upgradeDone", { mode: t("perm.full") }), { kind: "ok" });
-    },
-    [answerPermission, api.overlays, configure, resolvedCompanionId, t],
-  );
   const handleClearMatter = useCallback(() => openMatter(null, companionId), [openMatter, companionId]);
   const handleSend = useCallback(
     ({
       text,
       matterId,
       mode,
+      upload,
       attachments,
       refs,
     }: {
       text: string;
       matterId: string | null;
       mode: "queue" | "steer";
+      upload?: CompanionUpload;
       attachments: AttachmentRef[];
       refs: CompanionMessageRef[];
     }) => {
-      // Focus may be a follow-up about an older turn. Only a send opts back into following.
-      jumpToLatestRef.current?.();
-      return stream.sendMessage({
-        text,
-        matterId: matterId ?? undefined,
-        mode,
-        attachments: attachments.length > 0 ? attachments : undefined,
-        refs: refs.length > 0 ? refs : undefined,
-      });
+      if (missingMatter || matterId !== activeMatterId) throw new Error(t("companion.matters.unavailable"));
+      const expectedTurnId = mode === "steer" ? activeTurnId : null;
+      // Arm following before the outbox publishes. The stream measures the committed DOM.
+      followOnSendRef.current?.();
+      return stream.sendMessage(
+        {
+          text,
+          matterId: matterId ?? undefined,
+          mode: expectedTurnId ? "steer" : "queue",
+          ...(expectedTurnId ? { expectedTurnId } : {}),
+          attachments: attachments.length > 0 ? attachments : undefined,
+          refs: refs.length > 0 ? refs : undefined,
+        },
+        undefined,
+        upload,
+      );
     },
-    [stream.sendMessage],
+    [activeMatterId, activeTurnId, missingMatter, stream.sendMessage, t],
   );
 
   // The device can lose Internet access while its loopback Host is still live.
   const deviceOffline = conn.phase === "device_offline";
-  const hasNotices = deviceOffline || isPaused || isWorkspaceUnavailable;
+  const hasNotices = deviceOffline || isPaused || isWorkspaceUnavailable || missingMatter;
   const notices = useMemo(() => {
     if (!hasNotices || !resolvedCompanionId) return null;
     return (
       <>
         {deviceOffline ? (
           <CompanionOfflineBanner message={conn.tipText || conn.statusText || t("companion.hostOfflineBanner")} />
+        ) : null}
+        {missingMatter ? (
+          <div className="companion-notice" data-tone="attention" role="status">
+            <span className="companion-notice-copy">{t("companion.matters.unavailable")}</span>
+            <button type="button" className="btn xs" onClick={handleClearMatter}>
+              {t("companion.matters.addressBack")}
+            </button>
+          </div>
         ) : null}
         {isWorkspaceUnavailable ? (
           <div className="companion-notice" data-tone="error" role="alert">
@@ -468,6 +601,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     conn.statusText,
     conn.tipText,
     hasNotices,
+    missingMatter,
+    handleClearMatter,
     isPaused,
     isWorkspaceUnavailable,
     resolvedCompanionId,
@@ -488,47 +623,34 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     permissions.length === 0 &&
     effectivePhase &&
     effectivePhase.phase !== "queued" &&
-    effectivePhase.phase !== "waiting" &&
-    (!activeMatterId || stream.messages.some((m) => m.turnId === effectivePhase.turnId))
+    effectivePhase.phase !== "waiting"
       ? effectivePhase.phase
       : null;
 
   return (
     <section
       ref={stageRef}
-      className={`companion-talk-stage${stageDragging ? " is-stage-drag" : ""}${backdrop.preset !== "none" ? " has-backdrop" : ""}`}
+      className={`companion-talk-stage${stageDragging ? " is-stage-drag" : ""}${backdrop !== "none" ? " has-backdrop" : ""}`}
       data-empty={isEmptyChat ? "true" : undefined}
       data-phone-talk={mobileHeader || undefined}
       data-has-banner={Boolean(liveComputerSession || activeMatter || searchOpen) || undefined}
-      data-backdrop={backdrop.preset}
+      data-backdrop={backdrop}
       data-companion-space={companion.companionId}
       aria-label={companion.name}
       style={
-        {
-          ...(companionPalette
-            ? { "--companion-tint": companionPalette.coat, "--companion-tint-2": companionPalette.accent }
-            : {}),
-          "--companion-bg-opacity": backdrop.style.opacity,
-          "--companion-bg-blur": `${backdrop.style.blur}px`,
-        } as CSSProperties
+        companionPalette
+          ? ({
+              "--companion-tint": companionPalette.coat,
+              "--companion-tint-2": companionPalette.accent,
+            } as CSSProperties)
+          : undefined
       }
       onDragEnter={handleStageDragEnter}
       onDragOver={handleStageDragOver}
       onDragLeave={handleStageDragLeave}
       onDrop={handleStageDrop}
     >
-      {backdrop.preset !== "none" ? (
-        <div
-          className="companion-backdrop-layer"
-          data-preset={backdrop.preset}
-          aria-hidden="true"
-          style={
-            backdrop.preset === "custom" && backdrop.customUrl
-              ? { backgroundImage: `url("${backdrop.customUrl}")` }
-              : undefined
-          }
-        />
-      ) : null}
+      <CompanionBackdropLayer companionId={companion.companionId} preset={backdrop} />
       {mobileHeader && backToInbox ? (
         <MobileCompanionHeader
           key={companion.companionId}
@@ -593,7 +715,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
 
       {activeMatter ? (
         <section className="companion-matter-banner" aria-label={activeMatter.title}>
-          <span className="companion-matter-banner-dot" data-status={activeMatter.status} aria-hidden="true" />
+          <CompanionWorkAvatar companion={companion} status={activeMatter.status} />
           <span className="companion-matter-banner-copy">
             <b className="ell">{activeMatter.title}</b>
             <span className="mono companion-matter-banner-slug">@{activeMatter.slug}</span>
@@ -620,7 +742,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         </section>
       ) : null}
 
-      {searchOpen ? (
+      <SidebarCollapse open={searchOpen} className="companion-search-slot">
         <search className="companion-search-bar" aria-label={t("companion.search.label")}>
           <Icon name="search" cls="xs" />
           <input
@@ -680,10 +802,10 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
             </button>
           </div>
         </search>
-      ) : null}
+      </SidebarCollapse>
 
-      <div className="companion-stream-host">
-        {!backToInbox && !isEmptyChat ? (
+      <div className="companion-stream-host" data-talk-in-tab={talkInTab || undefined}>
+        {!backToInbox && !talkInTab && !isEmptyChat ? (
           <CompanionTalkCapsule
             companion={companion}
             turns={turns}
@@ -700,6 +822,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           greeting={selectedConfig.config?.persona.greeting ?? null}
           tone={selectedConfig.config?.persona.tone ?? null}
           messages={visibleMessages}
+          matterTitles={matterTitles}
           turns={turns}
           permissions={permissions}
           status={stream.status}
@@ -717,18 +840,15 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           replyTurnId={activeTurnId}
           mobileHeader={mobileHeader}
           outbox={stream.outbox}
-          disconnectNoticeVisible={stream.disconnectNoticeVisible}
+          disconnectNoticeVisible={!deviceOffline && !stream.error && stream.disconnectNoticeVisible}
           voice={voice}
           onAnswerChoice={stream.answerChoice}
           onAnswerPermission={answerPermission}
-          onUpgradePermissionAndApprove={
-            currentCompanionPerm !== "full" ? handleUpgradePermissionAndApprove : undefined
-          }
           onRetryTurn={handleRetryTurn}
           onCheckTurn={handleCheckTurn}
           onWithdrawQueued={handleWithdrawQueued}
           onMarkRead={stream.markRead}
-          onQuoteReply={setReplyQuote}
+          onQuoteReply={handleQuote}
           onOpenProviders={handleOpenProviders}
           onOpenSettings={handleOpenCompanionSettings}
           onReconcileOutbox={stream.reconcileOutbox}
@@ -738,11 +858,12 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           searchMatchIds={searchMatches}
           activeSearchMsgId={activeSearchMsgId}
           stageHandlesBackdrop
-          onRegisterJumpToLatest={registerJumpToLatest}
+          onRegisterFollowOnSend={registerFollowOnSend}
         />
       </div>
 
       <CompanionComposer
+        restoreRef={restoreRef}
         companion={companion}
         companions={allCompanions}
         matters={matters}
@@ -750,6 +871,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         config={selectedConfig.config}
         hostDefaults={selectedConfig.hostDefaults}
         runningTurnId={activeTurnId}
+        observed={activeTurnId ? currentTurn?.runtimeModel : undefined}
+        effortDelivery={activeTurnId ? currentTurn?.effortDelivery : undefined}
         pendingApprovals={permissions.length}
         isEmpty={isEmptyChat}
         onStop={activeTurnId ? handleStop : undefined}
@@ -772,8 +895,20 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         setDraft={setDraft}
         clearDraft={isolated ? async () => saveText("") : stream.clearDraft}
         voice={voice}
-        disabled={isPaused}
-        notices={notices}
+        disabled={isPaused || missingMatter}
+        notices={
+          isEmptyChat && !selectedConfig.config && !notices ? (
+            <div className="companion-notice" role="status">
+              <CompanionConfigNotice
+                key={selectedConfig.pendingRequest}
+                error={selectedConfig.error}
+                retry={() => void selectedConfig.refresh()}
+              />
+            </div>
+          ) : (
+            notices
+          )
+        }
         replyQuote={replyQuote}
         onClearReplyQuote={handleClearReplyQuote}
         onClearMatter={handleClearMatter}

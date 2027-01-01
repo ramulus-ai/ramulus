@@ -60,6 +60,7 @@ export interface TerminalDuplexHandle {
 export interface ConnectTerminalDeps {
   getBaseUrl: () => string;
   getDirectBaseUrl?: () => string | null;
+  getLanSocketOrigin?: () => string | null;
   getRouteKind?: () => "local" | "lan" | "tailscale" | "relay" | null;
   onRouteChange?: (listener: () => void, signal: AbortSignal) => void;
   issueTicket: (terminalId: string, signal?: AbortSignal) => Promise<TerminalStreamTicket>;
@@ -117,14 +118,7 @@ export function connectTerminalSession(
   let pendingResize: { cols: number; rows: number; claim: boolean } | null = null;
   let lastActivityAt = Date.now();
   let lastCursor = options.since;
-  let closeNotified = false;
   let duplexUnsupported = false;
-
-  const notifyClose = (error?: unknown) => {
-    if (closeNotified || closed || exited) return;
-    closeNotified = true;
-    callbacks.onClose?.(error);
-  };
 
   const clearTimers = () => {
     if (openTimer !== null) {
@@ -217,6 +211,13 @@ export function connectTerminalSession(
     pendingResize = null;
     teardownActiveTransport("closed");
     lifetime.abort();
+  };
+
+  const notifyClose = (error?: unknown) => {
+    if (closed || exited) return;
+    // Retire route listeners before the owner can start a replacement connection.
+    close();
+    callbacks.onClose?.(error);
   };
 
   const onParentAbort = () => close();
@@ -348,7 +349,7 @@ export function connectTerminalSession(
     const WsCtor = options.WebSocketImpl ?? (typeof WebSocket !== "undefined" ? WebSocket : undefined);
     const isRelay = deps.getRouteKind?.() === "relay";
     const directBase = deps.getDirectBaseUrl?.() ?? deps.getBaseUrl() ?? "";
-    const streamBase = viewerSocketBase(directBase || globalThis.location?.origin || "");
+    const streamBase = viewerSocketBase(directBase || globalThis.location?.origin || "", deps.getLanSocketOrigin?.());
 
     if (!WsCtor || isRelay || !streamBase) {
       // Over Relay (or WebRTC Direct DataChannel), prefer full-duplex binary stream over RelayMux!
@@ -370,6 +371,13 @@ export function connectTerminalSession(
       return;
     }
     if (closed || generation !== gen || attemptSignal.aborted) return;
+
+    // Earlier Hosts sliced sanitized replay into frames and guessed the intermediate
+    // cursors. SSE sends the entire replay with its correct final PTY cursor.
+    if (!ticket.rawReplayCursors) {
+      startSseFallback(gen, attemptSignal);
+      return;
+    }
 
     let wsUrl: URL;
     try {
@@ -427,7 +435,7 @@ export function connectTerminalSession(
           } catch {
             /* ignore */
           }
-          notifyClose(new Error("Terminal stream timed out"));
+          notifyClose(new DOMException("Terminal stream timed out", "TimeoutError"));
           return;
         }
         if (silentMs >= WS_IDLE_PING_MS) {

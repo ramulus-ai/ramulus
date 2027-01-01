@@ -23,7 +23,6 @@ import {
   type NativeRef,
   PERMISSION_MODE_RANK,
   type PendingNativeFork,
-  permissionModeAvailable,
   type Schedule,
   type StartOptions,
   type Turn,
@@ -34,11 +33,14 @@ import type { ToolOutputStore } from "../../storage/tool-outputs.ts";
 import { newId } from "../../util/ids.ts";
 import { CommandError } from "../command-error.ts";
 import type { LibraryCatalogService } from "../library/catalog.ts";
+import type { CommandStore } from "../ports.ts";
 import type { AgentAccessService, AgentPrincipal } from "./access.ts";
+import { assertForkIdentity } from "./account-handoff.ts";
 import { buildCarriedContextBundle } from "./context-bundle.ts";
 import { collectWorkspaceEnvContext, type EnvContextStore } from "./env-context.ts";
 import { readComposerMemory, resolveSuitePreview } from "./execution-defaults.ts";
 import type { Executors } from "./executors.ts";
+import { transferPermission } from "./launch-permission.ts";
 import { RuntimeError } from "./runtime.ts";
 
 type ForkRequestMode = "auto" | "native" | "context_carry";
@@ -55,7 +57,9 @@ export interface ForkRequest {
   targetModel?: string | null | undefined;
 }
 
-interface ForkStore extends EnvContextStore {
+interface ForkStore
+  extends EnvContextStore,
+    Partial<Pick<CommandStore, "executorBindings" | "accountPool" | "agentProfile" | "vaultCredential">> {
   write<T>(operation: () => T): T;
   agent(id: string): Agent | null;
   saveAgent(agent: Agent): void;
@@ -82,8 +86,9 @@ interface ForkRuntimeAdapter {
     agentId: string,
     ref: NativeRef,
     opts: { cwd: string; fromNativeTurnId?: string; fromNativeEntryId?: string; fromTurnIndex?: number },
+    recheck?: () => void,
   ): Promise<NativeRef | null>;
-  closeDetachedSession?(session: AgentSession): void;
+  releaseDetachedFork(opening: Promise<AgentSession>): Promise<NativeRef | null>;
   items(agentId: string): Item[];
   flushLiveState(): void;
   buildStartOptions(agent: Agent): StartOptions;
@@ -452,24 +457,6 @@ export function resolveForkPlan(params: ResolveForkPlanParams): ForkPlan {
   };
 }
 
-function resolvePermissionModeForTarget(
-  src: Agent,
-  targetInfo: ExecutorInfo | null | undefined,
-): Agent["permissionMode"] {
-  if (!targetInfo) return src.permissionMode;
-  if (permissionModeAvailable(targetInfo.capabilities, src.permissionMode)) {
-    return src.permissionMode;
-  }
-  if (src.permissionMode === "read-only") {
-    throw new CommandError("unsupported", `${targetInfo.name} does not support read-only permission mode`);
-  }
-  const order = ["auto", "ask", "full", "read-only"] as const;
-  for (const fallback of order) {
-    if (permissionModeAvailable(targetInfo.capabilities, fallback)) return fallback;
-  }
-  return targetInfo.capabilities.permissionModes[0] ?? "ask";
-}
-
 function isSessionExpiredError(err: unknown): boolean {
   return (err instanceof AgentFailure || err instanceof RuntimeError) && err.code === "session_expired";
 }
@@ -525,6 +512,63 @@ export async function executeAgentFork(
     hasAdapterFork: Boolean(srcAdapter?.fork),
   });
 
+  const rawPermissionMode =
+    plan.effectiveExecutor !== src.executor
+      ? transferPermission(src.permissionMode, targetExecutorInfo)
+      : src.permissionMode;
+  const effectivePermissionMode =
+    callerPrincipal && PERMISSION_MODE_RANK[rawPermissionMode] > PERMISSION_MODE_RANK[callerPrincipal.permissionMode]
+      ? callerPrincipal.permissionMode
+      : rawPermissionMode;
+
+  // Native forks may copy opaque history even before the child exists. Bind the
+  // source and destination before either fork path and after each asynchronous gap.
+  const nativeRequested = plan.forkMode === "native";
+  const checkIdentity = () => {
+    const current = repo.agent(src.id);
+    const principal = callerPrincipal && agentAccess?.principalForAgent(callerPrincipal.agentId);
+    if (
+      !current ||
+      current.archived ||
+      current.executor !== src.executor ||
+      current.workspaceId !== src.workspaceId ||
+      current.nativeRef?.nativeId !== src.nativeRef?.nativeId ||
+      current.permissionMode !== src.permissionMode ||
+      JSON.stringify(current.allowedPeerHostIds) !== JSON.stringify(src.allowedPeerHostIds) ||
+      (callerPrincipal &&
+        (!principal ||
+          PERMISSION_MODE_RANK[principal.permissionMode] < PERMISSION_MODE_RANK[effectivePermissionMode] ||
+          !agentAccess?.agentVisible(principal, src.id) ||
+          !agentAccess.workspaceVisible(principal, targetWs.id)))
+    ) {
+      throw new CommandError("handoff_blocked", "The fork source or authorization changed.");
+    }
+    if (!plan.targetTurn && plan.forkMode === "context_carry") return null;
+    const target = {
+      ...current,
+      workspaceId: targetWs.id,
+      executor: effectiveExecutor,
+      model: cmd.targetModel !== undefined ? cmd.targetModel : effectiveExecutor === src.executor ? src.model : null,
+      permissionMode: effectivePermissionMode,
+      authBindingOverride: effectiveExecutor === current.executor ? current.authBindingOverride : null,
+      poolLease: effectiveExecutor === current.executor ? current.poolLease : null,
+    };
+    return assertForkIdentity(
+      repo,
+      executors,
+      executors.info(effectiveExecutor),
+      current,
+      target,
+      plan.targetTurn?.id ?? null,
+      nativeRequested,
+      principal ? (id) => agentAccess?.agentVisible(principal, id) === true : undefined,
+    );
+  };
+  const approvedTarget = checkIdentity();
+  const recheck = () => {
+    if (checkIdentity() !== approvedTarget) throw new CommandError("account_changed", "The fork destination changed.");
+  };
+
   // Perform eager native protocol fork outside the SQLite write transaction.
   let forkedRef: NativeRef | null = null;
   if (plan.strategy === "native_head" || plan.strategy === "native_turn") {
@@ -541,39 +585,41 @@ export async function executeAgentFork(
         : {}),
     };
     try {
-      // Fast-path: reuse an already-warm (or prewarming) idle native session process with zero cold spawn.
       if (!crossWorkspace && runtime.tryWarmFork) {
-        forkedRef = await runtime.tryWarmFork(src.id, plan.sourceNativeRef, {
-          cwd: targetWs.path,
-          ...(plan.strategy === "native_turn" && plan.fromNativeTurnId
-            ? { fromNativeTurnId: plan.fromNativeTurnId }
-            : {}),
-          ...(plan.strategy === "native_turn" && plan.fromNativeEntryId
-            ? { fromNativeEntryId: plan.fromNativeEntryId }
-            : {}),
-          ...(plan.strategy === "native_turn" && plan.fromTurnIndex !== undefined
-            ? { fromTurnIndex: plan.fromTurnIndex }
-            : {}),
-        });
+        forkedRef = await runtime.tryWarmFork(
+          src.id,
+          plan.sourceNativeRef,
+          {
+            cwd: targetWs.path,
+            ...turnForkAnchors,
+          },
+          () => {
+            // Prewarming can outlive a login change or a revoked vault dependency.
+            recheck();
+            runtime.buildStartOptions(src);
+          },
+        );
       }
       if (!forkedRef) {
+        runtime.assertOpen();
+        recheck();
+        if (runtime.isActive(src.id)) throw new RuntimeError("busy", "Source Agent started running during fork");
         const startOpts = runtime.buildStartOptions(crossWorkspace ? { ...src, workspaceId: targetWs.id } : src);
         const forkOpts = {
           ...startOpts,
+          permissionMode: effectivePermissionMode,
           ...(crossWorkspace ? { cwd: targetWs.path } : {}),
           ...turnForkAnchors,
           forkOnly: true,
         };
-        const forkedSession = await srcAdapter.fork(plan.sourceNativeRef, forkOpts);
-        forkedRef = forkedSession.nativeRef();
-        if (runtime.closeDetachedSession) {
-          runtime.closeDetachedSession(forkedSession);
-        } else {
-          await forkedSession.close().catch(() => {});
-        }
+        forkedRef = await runtime.releaseDetachedFork(srcAdapter.fork(plan.sourceNativeRef, forkOpts));
       }
       // Hard invariant: native fork MUST yield a distinct new session ID to protect parent isolation.
-      if (!forkedRef || !forkedRef.nativeId || forkedRef.nativeId === plan.sourceNativeRef.nativeId) {
+      if (
+        !forkedRef?.nativeId?.trim() ||
+        forkedRef.executor !== plan.sourceNativeRef.executor ||
+        forkedRef.nativeId.trim() === plan.sourceNativeRef.nativeId.trim()
+      ) {
         throw new RuntimeError("protocol_error", "Native session fork did not return a distinct new session reference");
       }
     } catch (err) {
@@ -588,12 +634,20 @@ export async function executeAgentFork(
           targetIdx: plan.targetIdx,
           isHead: plan.isHead,
         };
-      } else {
+      } else if (err instanceof AgentFailure || err instanceof RuntimeError || err instanceof CommandError) {
         throw err;
+      } else {
+        const failure = new AgentFailure(
+          "protocol_error",
+          "Native fork failed. Check the executor or use context carry.",
+        );
+        failure.cause = err;
+        throw failure;
       }
     }
   }
 
+  runtime.assertOpen();
   // Flush spilled tool outputs in parallel before entering the SQLite write transaction for native copies.
   if (plan.forkMode === "native" && toolOutputs) {
     const cutoffIdx = plan.targetTurn.index;
@@ -609,6 +663,7 @@ export async function executeAgentFork(
         .map((item) => toolOutputs.flushItem(src.id, item.id));
       if (flushTasks.length > 0) {
         await Promise.all(flushTasks);
+        runtime.assertOpen();
       }
     }
   }
@@ -628,13 +683,6 @@ export async function executeAgentFork(
         : null;
   const effectiveFast = !crossExecutor && effectiveModel === src.model ? src.fast : undefined;
   const effectiveAuthBindingOverride = crossExecutor ? null : src.authBindingOverride;
-  const rawPermissionMode = crossExecutor
-    ? resolvePermissionModeForTarget(src, targetExecutorInfo)
-    : src.permissionMode;
-  const effectivePermissionMode =
-    callerPrincipal && PERMISSION_MODE_RANK[rawPermissionMode] > PERMISSION_MODE_RANK[callerPrincipal.permissionMode]
-      ? callerPrincipal.permissionMode
-      : rawPermissionMode;
   const forkedAllowedPeers =
     effectivePermissionMode === "read-only"
       ? undefined
@@ -645,6 +693,7 @@ export async function executeAgentFork(
   const finalPlan = plan;
 
   return repo.write(() => {
+    recheck();
     const allSourceTurns = repo.turns(src.id);
     const sourceRealTurns = allSourceTurns.filter((t) => t.index > 0).sort((a, b) => a.index - b.index);
     const cutoffIndex = finalPlan.targetTurn?.index ?? null;
@@ -677,7 +726,11 @@ export async function executeAgentFork(
       effort: effectiveEffort,
       ...(effectiveFast !== undefined ? { fast: effectiveFast } : { fast: undefined }),
       ...(effectiveAuthBindingOverride !== undefined ? { authBindingOverride: effectiveAuthBindingOverride } : {}),
-      poolLease: finalPlan.forkMode === "native" && !crossExecutor ? (src.poolLease ?? null) : null,
+      // A context fork has no sends yet. Its source cutoff is checked via the
+      // pending bundle, which may precede the parent's latest account attempt.
+      accountHistory: finalPlan.forkMode === "native" ? src.accountHistory : undefined,
+      accountTransfer: null,
+      poolLease: !crossExecutor && finalPlan.targetTurn ? (src.poolLease ?? null) : null,
       permissionMode: effectivePermissionMode,
       allowedPeerHostIds: forkedAllowedPeers && forkedAllowedPeers.length > 0 ? forkedAllowedPeers : undefined,
       parentId: crossWorkspace || isNativeSubagent(src) ? null : src.parentId,
@@ -939,6 +992,7 @@ export async function executeAgentFork(
           ...(forked.graphLaunchMode ? { graphLaunchMode: forked.graphLaunchMode } : {}),
           ...(resolvedRosterSummary ? { resolvedRosterSummary } : {}),
           activeInstructionSetId: settings.activeInstructionSetId,
+          instructionSets: settings.instructionSets,
           resolveRevision: (entryId, rev) => repo.libraryEntryRevision?.(entryId, rev) ?? null,
           ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
           ...(forked.builtinSkills ? { builtinSkillsPolicy: forked.builtinSkills } : {}),

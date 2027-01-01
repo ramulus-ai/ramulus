@@ -36,8 +36,22 @@ export function classifyAdvisory(detail, pkgName) {
   const matchedAffected =
     (detail.affected ?? []).find((entry) => entry.package?.name === pkgName) ?? detail.affected?.[0];
   const informational = matchedAffected?.database_specific?.informational ?? null;
+  // One advisory can cover several release lines. Report the stated fixes
+  // without guessing which one resolves in the workspace's dependency graph.
+  const fixedVersions = new Set();
+  for (const entry of detail.affected ?? []) {
+    if (entry.package?.name !== pkgName || entry.package.ecosystem !== "crates.io") continue;
+    for (const range of entry.ranges ?? []) {
+      if (range.type !== "SEMVER" && range.type !== "ECOSYSTEM") continue;
+      for (const { fixed } of range.events ?? []) {
+        if (typeof fixed === "string" && /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/.test(fixed))
+          fixedVersions.add(fixed);
+      }
+    }
+  }
   return {
     id: detail.id,
+    fixedVersions: [...fixedVersions],
     informational: typeof informational === "string" && informational.length > 0 ? informational : null,
     summary: detail.summary ?? "",
     aliases: Array.isArray(detail.aliases) ? detail.aliases : [],
@@ -52,10 +66,11 @@ export function formatCargoAuditSummary(report) {
     "",
   ];
   if (report.vulnerabilities.length > 0) {
-    lines.push("| Crate | Advisory | Summary |", "| --- | --- | --- |");
+    lines.push("| Crate | Advisory | Fixes listed by OSV | Summary |", "| --- | --- | --- | --- |");
     for (const vuln of report.vulnerabilities) {
       const aliases = vuln.aliases.length > 0 ? ` (${vuln.aliases.join(", ")})` : "";
-      lines.push(`| \`${vuln.crate}@${vuln.version}\` | \`${vuln.id}\`${aliases} | ${vuln.summary} |`);
+      const fixes = vuln.fixedVersions.join(", ") || "None listed";
+      lines.push(`| \`${vuln.crate}@${vuln.version}\` | \`${vuln.id}\`${aliases} | ${fixes} | ${vuln.summary} |`);
     }
     lines.push("");
   }
@@ -155,6 +170,7 @@ if (import.meta.main) {
     for (const vuln of report.vulnerabilities) {
       const aliases = vuln.aliases.length > 0 ? ` (${vuln.aliases.join(", ")})` : "";
       console.error(`  - ${vuln.crate}@${vuln.version} ${vuln.id}${aliases}: ${vuln.summary}`);
+      console.error(`    Fixes listed by OSV: ${vuln.fixedVersions.join(", ") || "None listed"}`);
     }
     process.exitCode = 1;
   }

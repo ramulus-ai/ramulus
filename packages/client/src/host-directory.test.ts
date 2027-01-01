@@ -6,19 +6,219 @@ import {
   HostAccessRoutes,
   hostProofPayload,
   type Item,
+  lanRoutesPayload,
   type RemoteHostBinding,
   type Snapshot,
   type StreamDelta,
   type Turn,
   tailscaleRoutePayload,
+  UsageRoutes,
 } from "@ramulus/core";
 import { afterEach, expect, it, vi } from "vitest";
-import { createHostClient } from "./host-client.ts";
+import { projectRows, withRow } from "./conversation-rows.ts";
+import { createHostClient, type HostClient, HostRequestError } from "./host-client.ts";
 import { createHostDirectoryStore } from "./host-directory.ts";
+import * as remoteHost from "./remote-host.ts";
+import { conversationLayout } from "./store.ts";
 
 const cleanup: (() => void)[] = [];
 afterEach(() => {
   while (cleanup.length) cleanup.pop()?.();
+});
+
+it("keeps passive reads separate from a single explicit quota recheck on the primary Host", async () => {
+  const local = source("quota-primary");
+  const queries: string[] = [];
+  const rechecks: unknown[] = [];
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4317",
+    token: "local",
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/snapshot") return Response.json({ ...local.cached.tree, seq: 1, library: [] });
+      if (url.pathname === "/api/events") {
+        return new Response(new ReadableStream<Uint8Array>(), { headers: { "content-type": "text/event-stream" } });
+      }
+      if (url.pathname === UsageRoutes.quotas) {
+        queries.push(url.search);
+        return Response.json([
+          {
+            id: "card",
+            executor: "codex",
+            executorLabel: "Codex",
+            source: "gateway_live",
+            gateway: { key: "gateway", origin: "http://localhost", ...(url.search ? { recheckId: "approval" } : {}) },
+          },
+        ]);
+      }
+      if (url.pathname === UsageRoutes.recheckQuota) {
+        rechecks.push([init?.method, url.search, JSON.parse(String(init?.body))]);
+        return rechecks.length === 1 ? Response.json({ status: "requested" }) : new Response(null, { status: 503 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  const store = createHostDirectoryStore(client, () => async () => new Response(null, { status: 404 }));
+  cleanup.push(() => store.dispose?.());
+  store.start();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  expect((await store.client.getUsageQuotas!())[0]?.gateway?.recheckId).toBeUndefined();
+  expect((await store.client.getUsageQuotas!(undefined, true))[0]?.gateway?.recheckId).toBe("approval");
+  expect(queries).toEqual(["", "?refresh=1"]);
+  expect(rechecks).toEqual([]);
+  const target = { gatewayKey: "gateway", quotaId: "card", recheckId: "approval" };
+  const forged = { ...target, user: "forged" };
+  await expect(store.client.recheckUsageQuota!(forged)).rejects.toThrow();
+  await expect(store.client.recheckUsageQuota!(target)).resolves.toEqual({ status: "requested" });
+  expect(rechecks).toEqual([["POST", "", target]]);
+  await expect(store.client.recheckUsageQuota!(target)).rejects.toMatchObject({ status: 503 });
+  expect(rechecks).toHaveLength(2);
+});
+
+it("projects only a single edited row from the exact previous array, checking all positions after skipped edits", () => {
+  const rows = Array.from({ length: 50_000 }, (_, index) => ({ index }));
+  const project = vi.fn((row: { index: number }) => ({ ...row }));
+  const previous = rows.map((row) => ({ ...row }));
+  const first = withRow(rows, 1, { index: -1 });
+  const last = withRow(first, rows.length - 1, { index: -2 });
+  const prefix = rows[0];
+  const readPrefix = vi.fn(() => prefix);
+  Object.defineProperty(rows, 0, { get: readPrefix });
+  const result = projectRows(first, rows, previous, project);
+  expect(readPrefix).not.toHaveBeenCalled();
+  expect(project).toHaveBeenCalledTimes(1);
+  expect(result[0]).toBe(previous[0]);
+  expect(result[1]).toEqual({ index: -1 });
+  expect(result.at(-1)).toBe(previous.at(-1));
+  const skipped = projectRows(last, rows, previous, project);
+  expect(skipped[1]).toEqual({ index: -1 });
+  expect(skipped.at(-1)).toEqual({ index: -2 });
+  expect(skipped[2]).toBe(previous[2]);
+});
+
+it("projects every tool in a delta batch and every message when jumping to an equally sized search window", async () => {
+  const local = source("history");
+  local.cached.tree.agents = [
+    {
+      id: "a",
+      workspaceId: "same-workspace",
+      title: "History",
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      forkOf: null,
+      state: "running",
+      attention: null,
+      unread: false,
+      archived: false,
+      pinned: false,
+      nativeRef: null,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+  ];
+  const page = (start: number) => {
+    const turns = Array.from({ length: 30 }, (_, i) => ({
+      id: `turn-${start + i}`,
+      index: start + i,
+      agentId: "a",
+      status: start + i === 60 ? "running" : "completed",
+      startedAt: start + i,
+      endedAt: start + i === 60 ? null : start + i + 1,
+      message: null,
+    }));
+    const items = turns.flatMap((turn) =>
+      [0, 1].map((order) => ({
+        id: `${turn.id}-${order}`,
+        turnId: turn.id,
+        agentId: "a",
+        order,
+        createdAt: turn.index * 2 + order,
+        ...(turn.index === 60
+          ? {
+              kind: "tool_call",
+              callId: `call-${order}`,
+              toolKind: "execute",
+              title: "command",
+              input: {},
+              output: "",
+              status: "running",
+              exitCode: null,
+              locations: [],
+              diffs: [],
+            }
+          : order === 0
+            ? { kind: "user_message", text: `question ${turn.index}`, mentions: [] }
+            : { kind: "agent_message", text: `answer ${turn.index}`, streaming: false }),
+      })),
+    );
+    return { agentId: "a", seq: 1, turns, items, hasMore: start > 1, hasNewer: start === 1 };
+  };
+  let events!: ReadableStreamDefaultController<Uint8Array>;
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4317",
+    token: "local",
+    fetch: async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/api/snapshot") return Response.json({ ...local.cached.tree, seq: 1, library: [] });
+      if (url.pathname === "/api/events") {
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              events = controller;
+            },
+          }),
+          {
+            headers: { "content-type": "text/event-stream" },
+          },
+        );
+      }
+      if (url.pathname === "/api/agents/a/conversation") {
+        return Response.json(page(url.searchParams.get("aroundTurn") === "15" ? 1 : 31));
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  const store = createHostDirectoryStore(client, () => async () => new Response(null, { status: 404 }));
+  cleanup.push(() => {
+    events?.close();
+    store.dispose?.();
+  });
+  store.start();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  const agentId = store.getState().agents[0]!.id;
+  const current = () => store.getConversation!(agentId)!;
+  await store.loadConversation(agentId);
+  const tail = current();
+  expect(tail.items).toHaveLength(60);
+  const deltas = ["first", "second"].map((delta, i) => ({
+    type: "item.delta",
+    agentId: "a",
+    itemId: `turn-60-${i}`,
+    field: "output",
+    offset: 0,
+    delta,
+  }));
+  events.enqueue(
+    new TextEncoder().encode(`event: deltas\ndata: ${JSON.stringify({ type: "item.deltas", deltas })}\n\n`),
+  );
+  await vi.waitFor(() => expect(current().items.slice(-2)).toMatchObject([{ output: "first" }, { output: "second" }]));
+  expect(current().items[0]).toBe(tail.items[0]);
+  expect(conversationLayout(current())).toBe(conversationLayout(tail));
+  await store.loadConversationAroundTurn!(agentId, 15);
+  const history = current();
+  expect(history.items.map((item) => item.id)).toEqual(page(1).items.map((item) => item.id));
+  expect(history.items.filter((item) => item.turnId === "turn-15")).toMatchObject([
+    { text: "question 15" },
+    { text: "answer 15" },
+  ]);
+  expect(history.items.every((item) => item.agentId === agentId)).toBe(true);
+  expect(history.turns.map((turn) => turn.id)).toEqual(page(1).turns.map((turn) => turn.id));
+  expect(conversationLayout(history)).toBe(history);
+  await store.returnToLatestTurns!(agentId);
+  expect(current().items.map((item) => item.id)).toEqual(page(31).items.map((item) => item.id));
 });
 
 it("preserves scoped Companion message prefixes across incremental tail projection", async () => {
@@ -71,6 +271,105 @@ it("preserves scoped Companion message prefixes across incremental tail projecti
   expect(secondProjected?.messages).toHaveLength(2);
   expect(secondProjected?.messages[0]).toBe(firstProjectedMessage);
   expect(secondProjected?.messages[1]?.companionId).toContain("c1");
+
+  // An unchanged former tail doesn't imply that the rest of the prefix is intact.
+  const third = makeProjectionMessage(3);
+  const messages = vi.spyOn(client.companion!, "messages");
+  messages.mockResolvedValueOnce({
+    messages: [{ ...first, text: "edited" }, third],
+    incremental: true,
+    hasMore: false,
+    hasNewer: false,
+    oldestSeq: 1,
+    newestSeq: 3,
+    seq: 3,
+  });
+  await store.loadCompanionMessages!(scopedCompanionId);
+  const extended = store.getCompanionConversation!(scopedCompanionId)!.messages;
+  expect(extended.map((m) => m.text)).toEqual(["edited", appended.text, third.text]);
+  expect(extended[1]).toBe(secondProjected?.messages[1]);
+
+  messages.mockResolvedValueOnce({
+    messages: [
+      { ...first, text: "first" },
+      { ...third, text: "last" },
+    ],
+    incremental: true,
+    hasMore: false,
+    hasNewer: false,
+    oldestSeq: 1,
+    newestSeq: 3,
+    seq: 4,
+  });
+  await store.loadCompanionMessages!(scopedCompanionId);
+  const changed = store.getCompanionConversation!(scopedCompanionId)!.messages;
+  expect(changed.map((m) => m.text)).toEqual(["first", appended.text, "last"]);
+  expect(changed[1]).toBe(extended[1]);
+  expect(changed.every((m) => m.companionId === scopedCompanionId)).toBe(true);
+});
+
+it("keeps local workspace availability stable during a silent Host reconnect", async () => {
+  const { tree } = source("local-reconnect").cached;
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1",
+    fetch: async () => new Response(null, { status: 404 }),
+  });
+  client.snapshot = async () => ({ ...tree, library: [], seq: 1 });
+  client.observe = async function* (_since, signal, open) {
+    open?.();
+    await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+  };
+  const store = createHostDirectoryStore(client, () => fetch);
+  cleanup.push(() => store.dispose?.());
+  store.start();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  const workspace = store.getState().workspaces[0];
+  expect(workspace?.unavailable).toBeNull();
+  store.directory.suspend?.();
+  expect(store.getState().connection).toBe("reconnecting");
+  expect(store.getState().workspaces[0]).toBe(workspace);
+  store.directory.resume?.();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  expect(store.getState().workspaces[0]).toBe(workspace);
+});
+
+it("reports a sustained local stream outage once without turning every workspace into an error", async () => {
+  const { tree } = source("local-outage").cached;
+  const client = createHostClient({ baseUrl: "http://127.0.0.1" });
+  const ws = tree.workspaces[0]!;
+  client.snapshot = async () => ({
+    ...tree,
+    library: [],
+    seq: 1,
+    workspaces: [ws, { ...ws, id: "missing", unavailable: "Directory missing" }],
+  });
+  let drop!: () => void;
+  const dropped = new Promise<void>((resolve) => {
+    drop = resolve;
+  });
+  client.observe = async function* (_since, _signal, open) {
+    open?.();
+    await dropped;
+    yield* [];
+    throw new TypeError("Failed to fetch");
+  };
+  const store = createHostDirectoryStore(client, () => fetch);
+  try {
+    store.start();
+    await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+    const workspaces = store.getState().workspaces;
+    vi.useFakeTimers();
+    drop();
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(store.getState().connection).toBe("reconnecting");
+    expect(store.getState().disconnectNoticeVisible).toBe(true);
+    expect(store.getState().workspaces[0]).toBe(workspaces[0]);
+    expect(store.getState().workspaces[1]?.unavailable).toBe("Directory missing");
+    expect(store.connectionForWorkspace?.(workspaces[0]!.id)).toBe("reconnecting");
+  } finally {
+    store.dispose?.();
+    vi.useRealTimers();
+  }
 });
 
 it("reports the local Host probe latency separately from slow application responses", async () => {
@@ -259,6 +558,70 @@ function source(hostId: string, grantId = "grant") {
   return { binding, cached, enabled: false };
 }
 
+it.each(["scoped", "raw", "expired"] as const)("prioritizes the saved Host in the first batch (%s)", async (kind) => {
+  const rows = ["one", "two", "three", "four"].map((id) => ({ ...source(id), enabled: true }));
+  const launched: string[] = [];
+  const store = createHostDirectoryStore(createHostClient({ baseUrl: "https://local.invalid" }), () => fetch, {
+    remoteOnly: true,
+    initialHosts: rows,
+  });
+  cleanup.push(() => store.dispose?.());
+  for (const { binding } of rows) {
+    store.directory.clientForHost!(binding.hostId)!.snapshot = async () => {
+      launched.push(binding.hostId);
+      return new Promise<never>(() => {});
+    };
+  }
+  const saved = store.getState().workspaces.find((ws) => ws.hostId === "four")!;
+  const scope = saved.id.split("~")[0]!;
+  store.directory.setPriorityHostKey?.(
+    kind === "raw" ? "four" : kind === "expired" ? scope.replace("grant", "old") : scope,
+  );
+  store.start();
+  expect(launched).toEqual(kind === "expired" ? ["one", "two", "three"] : ["four", "one", "two"]);
+});
+
+it("wakes just the requested sibling for a fresh idle window before a Direct retry", async () => {
+  vi.useFakeTimers();
+  const create = remoteHost.createRemoteHostConnection;
+  const events: string[] = [];
+  const spy = vi.spyOn(remoteHost, "createRemoteHostConnection").mockImplementation((...args) => {
+    const conn = create(...args);
+    const key = args[0].hostId;
+    conn.setBackgroundIdle = (idle) => events.push(`${key}:${idle ? "idle" : "wake"}`);
+    conn.retryDirect = async () => {
+      events.push(`${key}:retry`);
+    };
+    return conn;
+  });
+  const store = createHostDirectoryStore(createHostClient({ baseUrl: "https://local.invalid" }), () => fetch, {
+    remoteOnly: true,
+    initialHosts: ["a", "b"].map((key) => {
+      const row = source(key);
+      row.binding.grant.expiresAt += 600_000;
+      return { ...row, enabled: true };
+    }),
+  });
+  try {
+    store.directory.setActiveHostKeys!([]);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(events).toEqual(["a:idle", "b:idle"]);
+    events.length = 0;
+    await store.directory.retryDirect!("b");
+    expect(events).toEqual(["b:wake", "b:retry"]);
+    await vi.advanceTimersByTimeAsync(59_999);
+    expect(events).toHaveLength(2);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(events.at(-1)).toBe("b:idle");
+    store.directory.setActiveHostKeys!(["b"]);
+    expect(events.at(-1)).toBe("b:wake");
+  } finally {
+    store.dispose?.();
+    spy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
 it("rejects cancelled reviews before sending, including commands through a remote Host client", async () => {
   const row = { ...source("review"), enabled: true };
   const network = vi.fn(async () => new Response(null, { status: 401 }));
@@ -281,6 +644,118 @@ it("rejects cancelled reviews before sending, including commands through a remot
     }),
   );
   expect(network).not.toHaveBeenCalled();
+});
+
+const emptyAccounts = { agentProfiles: [], vaultCredentials: [], executorBindings: [], accountPools: [] };
+
+async function accountDirectory() {
+  vi.stubGlobal("navigator", { onLine: true, connection: { saveData: true } });
+  cleanup.push(() => vi.unstubAllGlobals());
+  const rows = ["accounts-a", "accounts-b", "viewer"].map((id) => ({ ...source(id), enabled: true }));
+  for (const { binding } of rows) {
+    if (binding.hostId !== "viewer") binding.grant.capabilities.push("admin");
+  }
+  const network = vi.fn(async () => {
+    throw new Error("Unexpected network request");
+  });
+  const store = createHostDirectoryStore(
+    createHostClient({ baseUrl: "https://local.invalid", fetch: network }),
+    () => network,
+    {
+      remoteOnly: true,
+      initialHosts: rows,
+    },
+  );
+  cleanup.push(() => store.dispose?.());
+  const other = vi.fn<NonNullable<HostClient["snapshotSections"]>>().mockResolvedValue(emptyAccounts);
+  const selected = vi.fn<NonNullable<HostClient["snapshotSections"]>>().mockResolvedValue(emptyAccounts);
+  for (const { binding, cached } of rows) {
+    const client = store.directory.clientForHost!(binding.hostId)!;
+    client.snapshot = async () => ({ ...cached.tree, seq: 1, library: [], deferredSlices: true });
+    client.snapshotSections = binding.hostId === "accounts-b" ? selected : other;
+    client.observe = async function* (_since, signal, open) {
+      open?.();
+      await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+    };
+    client.updateEventFocus = async () => {};
+  }
+  store.start();
+  await vi.waitFor(() => expect(store.getState().hostSources?.filter((s) => s.connection === "live")).toHaveLength(3));
+  return { store, directory: store.directory, selected, other, network };
+}
+
+it("joins account reads on just the owning Host under Save Data and publishes its readiness independently", async () => {
+  const { store, directory, selected, other, network } = await accountDirectory();
+  const binding = {
+    id: "only-b",
+    executor: "codex",
+    scope: { kind: "workspace", workspaceId: "same-workspace" },
+    target: { kind: "native_default" },
+    envOverrides: {},
+    customBinary: null,
+    updatedAt: 1,
+  } as const;
+  selected.mockResolvedValue({ ...emptyAccounts, executorBindings: [binding] });
+  const ready = vi.fn();
+  cleanup.push(
+    store.subscribeTree!(() => {
+      if (directory.hostState!("accounts-b")?.accountsHydrated) ready();
+    }),
+  );
+  const load = () => directory.ensureHostAccounts!("accounts-b");
+  await Promise.all([load(), load()]);
+  await load();
+  expect(selected.mock.calls.map(([groups]) => groups)).toEqual([["accounts"]]);
+  expect(ready).toHaveBeenCalled();
+  expect(directory.hostState!("accounts-b")).toMatchObject({
+    accountsHydrated: true,
+    deferredSlicesHydrated: false,
+    executorBindings: [binding],
+  });
+  expect(directory.hostState!("accounts-a")).toMatchObject({ accountsHydrated: false, executorBindings: [] });
+  expect(store.getState()).toMatchObject({ accountsHydrated: false, executorBindings: [] });
+  expect(other).not.toHaveBeenCalled();
+  expect(network).not.toHaveBeenCalled();
+});
+
+it("keeps failed or incomplete account reads retryable and caches a confirmed empty group", async () => {
+  const { directory, selected, other } = await accountDirectory();
+  const failed = new HostRequestError(503, "busy", "busy");
+  selected.mockRejectedValueOnce(failed).mockResolvedValueOnce({ agentProfiles: [] });
+  const load = () => directory.ensureHostAccounts!("accounts-b");
+  await expect(load()).rejects.toBe(failed);
+  await expect(load()).rejects.toMatchObject({ code: "snapshot_unavailable" });
+  expect(directory.hostState!("accounts-b")?.accountsHydrated).toBe(false);
+  await load();
+  await load();
+  expect(directory.hostState!("accounts-b")).toMatchObject({ ...emptyAccounts, accountsHydrated: true });
+  expect(selected).toHaveBeenCalledTimes(3);
+  await expect(directory.ensureHostAccounts!("missing")).rejects.toMatchObject({ status: 404 });
+  await expect(directory.ensureHostAccounts!("viewer")).rejects.toMatchObject({ status: 403 });
+  await directory.connect("accounts-b", false);
+  await expect(load()).rejects.toMatchObject({ code: "host_disconnected" });
+  expect(other).not.toHaveBeenCalled();
+});
+
+it("rejects a pending account read when the same Host key is paired again under a different grant", async () => {
+  const { directory, selected, other } = await accountDirectory();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  selected.mockImplementationOnce(async () => {
+    await gate;
+    return emptyAccounts;
+  });
+  const rejected = expect(directory.ensureHostAccounts!("accounts-b")).rejects.toMatchObject({
+    code: "host_resource_missing",
+  });
+  await vi.waitFor(() => expect(selected).toHaveBeenCalledOnce());
+  await directory.replaceBindings!([source("accounts-b", "replacement")]);
+  release();
+  await rejected;
+  expect(directory.hostState!("accounts-b")?.accountsHydrated).toBe(false);
+  expect(other).not.toHaveBeenCalled();
 });
 
 it("refreshes only the owning Host when two catalogs share an executor ID", async () => {
@@ -380,6 +855,132 @@ function pairedLibraryDirectory() {
     second: scope(b.id, "lib-2"),
   };
 }
+
+it("sends only local Companion executors to the selected Host and rejects mixed sources", async () => {
+  const { store, commands, workspace, other, network } = pairedLibraryDirectory();
+  const id = (value: string) => workspace.replace(/~same-workspace$/, `~${encodeURIComponent(value)}`);
+  const mainExec = { mode: "override" as const, executor: id("codex"), model: "auto/test", effort: "high" };
+  const workerExec = { mode: "override" as const, executor: id("custom:worker") };
+  const roles = { mainExec, workerExec };
+  const local = {
+    mainExec: { ...mainExec, executor: "codex" },
+    workerExec: { ...workerExec, executor: "custom:worker" },
+  };
+  await store.directory.commandOn("library-b", "companion.create", { name: "Cat", ...roles }, "create");
+  await store.command("companion.configure", { companionId: id("cat"), patch: roles }, "edit");
+  await store.directory.commandOn(
+    "library-b",
+    "companion.defaults.update",
+    { patch: { mainExecutor: null, workerExecutor: workerExec.executor } },
+    "defaults",
+  );
+  expect(commands).toEqual([
+    { type: "companion.create", input: { name: "Cat", ...local }, id: "create" },
+    { type: "companion.configure", input: { companionId: "cat", patch: local }, id: "edit" },
+    {
+      type: "companion.defaults.update",
+      input: { patch: { mainExecutor: null, workerExecutor: "custom:worker" } },
+      id: "defaults",
+    },
+  ]);
+  await expect(
+    store.command("companion.configure", { companionId: id("cat"), patch: { mainExec: { executor: other } } }),
+  ).rejects.toMatchObject({ code: "cross_host_resource" });
+  expect(commands).toHaveLength(3);
+  expect(network).not.toHaveBeenCalled();
+});
+
+it("reconciles a scoped draft using the same local agent, mentions and text as dispatch", async () => {
+  const { store, client, commands, network, workspace, entry, second, other } = pairedLibraryDirectory();
+  const where = store.directory.sourceForWorkspace(workspace)!;
+  const command = {
+    type: "agent.send" as const,
+    commandId: "c-draft-receipt",
+    agentId: entry,
+    text: `Reply to @${second}`,
+    mode: "queue" as const,
+    mentions: [{ kind: "agent" as const, ref: second, label: "Second" }],
+  };
+  const { type, commandId, ...input } = command;
+  await store.command(type, input, commandId);
+  const recover = vi.fn(async () => ({
+    commandId,
+    at: 1,
+    status: "accepted" as const,
+    result: { agentId: "lib-1" },
+    error: null,
+  }));
+  client.recoverSubmission = recover;
+  client.getReceipt = vi.fn(async () => null);
+  const onSource = (id: string) => store.directory.recoverOn(where.key, where.reference!, id, command);
+  await expect(onSource("other")).rejects.toMatchObject({ code: "command_conflict" });
+  await expect(onSource(commandId)).resolves.toMatchObject({ result: { agentId: entry } });
+  await expect(store.recoverReceipt!(command)).resolves.toMatchObject({ result: { agentId: entry } });
+  const original = { hostId: "library-b", dataEpoch: "epoch", grantId: "grant" };
+  await expect(store.client.recoverSubmission!(command, undefined, original)).resolves.toMatchObject({
+    result: { agentId: entry },
+  });
+  await expect(
+    store.client.recoverSubmission!(command, undefined, { ...original, grantId: "changed" }),
+  ).rejects.toMatchObject({ code: "host_resource_missing" });
+  for (const ref of [other.replace("lib-1", "lib-2"), "missing~lib-2"]) {
+    const edited = { ...input, text: `Reply to @${ref}`, mentions: [{ kind: "agent" as const, ref, label: "Second" }] };
+    await expect(store.command(type, edited, commandId)).rejects.toMatchObject({
+      code: ref === "missing~lib-2" ? "host_resource_missing" : "cross_host_resource",
+    });
+    await expect(
+      store.directory.recoverOn(where.key, where.reference!, commandId, { type, commandId, ...edited }),
+    ).rejects.toMatchObject({ code: ref === "missing~lib-2" ? "host_resource_missing" : "cross_host_resource" });
+  }
+  const local = {
+    ...command,
+    agentId: "lib-1",
+    text: "Reply to @lib-2",
+    mentions: [{ kind: "agent", ref: "lib-2", label: "Second" }],
+  };
+  const { type: _type, commandId: _id, ...sent } = local;
+  expect(commands).toEqual([{ type, input: sent, id: commandId }]);
+  expect(recover.mock.calls).toEqual([
+    [local, undefined, original],
+    [local, undefined, original],
+    [local, undefined, original],
+  ]);
+  expect(client.getReceipt).not.toHaveBeenCalled();
+  expect(network).not.toHaveBeenCalled();
+});
+
+it("reads Library project data from the selected source and reviews on the destination even when local IDs coincide", async () => {
+  const { store, client, workspace, network } = pairedLibraryDirectory();
+  const source = store.directory.clientForHost!("library-a")!;
+  const sourceId = store.getState().workspaces[0]!.id;
+  const bundle = {
+    formatVersion: 2 as const,
+    workspaceName: "A",
+    exportedAt: 1,
+    entries: [],
+    globalDisableOverrides: [],
+  };
+  const get = vi.fn(async () => bundle);
+  const review = vi.fn(async () => ({
+    version: "preview",
+    committed: false,
+    applied: 0,
+    created: 0,
+    updated: 0,
+    skipped: 0,
+    missing: 0,
+    conflicts: 0,
+    changes: [],
+  }));
+  source.libraryProjectExport = get;
+  client.libraryProjectReview = review;
+  const read = await store.client.libraryProjectExport!(sourceId);
+  const plan = await store.client.libraryProjectReview!(workspace, { bundle: read, mode: "merge" });
+  expect(get).toHaveBeenCalledWith("same-workspace", undefined);
+  expect(review).toHaveBeenCalledWith("same-workspace", { bundle, mode: "merge" }, undefined);
+  expect(plan.committed).toBe(false);
+  expect(network).not.toHaveBeenCalled();
+});
 
 it("routes Library metadata, removals and receipt recovery by their nested entry IDs, including global scope", async () => {
   const { store, client, commands, network, workspace, entry, second } = pairedLibraryDirectory();
@@ -492,6 +1093,86 @@ it("rejects mixed Library Hosts before transport even for scoped revision maps a
   await expect(store.client.libraryHookTest!(other, workspace)).rejects.toMatchObject(mismatch);
   expect(client.getReceipt).not.toHaveBeenCalled();
   expect(commands).toEqual([]);
+  expect(network).not.toHaveBeenCalled();
+});
+
+it("keeps adoption, launch and session reads on the owning Host with overlapping raw IDs", async () => {
+  const { store, client, network, workspace, entry, other } = pairedLibraryDirectory();
+  const id = (s: string) => workspace.replace(/~same-workspace$/, `~${s}`);
+  client.libraryConsumers = vi.fn(async () => ({
+    entryId: "lib-1",
+    head: 4,
+    sessions: [
+      {
+        agentId: "a",
+        workspaceId: "same-workspace",
+        executor: "codex",
+        archived: false,
+        delegated: false,
+        capturedRevision: 2,
+        accountScoped: false,
+        adoptedAt: 20,
+        refreshPending: true,
+      },
+    ],
+    companions: [{ companionId: "c", source: "local" as const, enabled: true, revision: 4 }],
+    schedules: [{ id: "s", enabled: false, target: "agent" as const, revision: 2, source: "capture" as const }],
+  }));
+  expect(await store.client.libraryConsumers!(entry)).toMatchObject({
+    entryId: entry,
+    sessions: [{ agentId: id("a"), workspaceId: workspace, executor: id("codex") }],
+    companions: [{ companionId: id("c") }],
+    schedules: [{ id: id("s") }],
+  });
+  expect(client.libraryConsumers).toHaveBeenCalledWith("lib-1", undefined);
+  client.libraryResolution = vi.fn(async () => ({
+    workspaceId: "same-workspace",
+    executor: "codex",
+    entries: [],
+    adopted: null,
+    pendingRefresh: false,
+  }));
+  expect(await store.client.libraryResolution!(workspace, id("codex"), id("a"))).toMatchObject({
+    workspaceId: workspace,
+    executor: id("codex"),
+  });
+  expect(client.libraryResolution).toHaveBeenCalledWith("same-workspace", "codex", "a", undefined);
+  await expect(store.client.libraryResolution!(workspace, "codex", other)).rejects.toMatchObject({
+    code: "cross_host_resource",
+  });
+  await expect(store.client.resolveLaunch!(workspace, "codex", "fork", { fromAgent: other })).rejects.toMatchObject({
+    code: "cross_host_resource",
+  });
+  expect(client.libraryResolution).toHaveBeenCalledTimes(1);
+  const layer = {
+    source: "native_default" as const,
+    kind: "native_default" as const,
+    status: "native" as const,
+    reference: null,
+    selectedMemberId: null,
+    recoveryAt: null,
+  };
+  client.agentIdentity = vi.fn(async () => ({
+    agentId: "a",
+    workspaceId: "same-workspace",
+    executor: "codex",
+    busy: false,
+    archived: false,
+    version: "v1",
+    current: layer,
+    inherited: layer,
+    proposed: layer,
+    bindingId: null,
+    customBinary: false,
+    environmentKeys: [],
+    lease: null,
+  }));
+  expect(await store.client.agentIdentity!(id("a"), {})).toMatchObject({
+    agentId: id("a"),
+    workspaceId: workspace,
+    executor: id("codex"),
+  });
+  expect(client.agentIdentity).toHaveBeenCalledWith("a", {}, undefined);
   expect(network).not.toHaveBeenCalled();
 });
 
@@ -1835,6 +2516,10 @@ it("routes multi-Host Computer sessions, computerForHost, sourceForComputerSessi
       });
       return Response.json({ ok: true, sessionId: remoteSession.id, paused: false });
     }
+    if (url.pathname === "/api/computer/sessions/cs-remote-1/input/live-plan" && init?.method === "POST") {
+      expect(JSON.parse(String(init.body))).toEqual(plan);
+      return Response.json({ error: { code: "agent_scope_forbidden", message: "Agent only" } }, { status: 403 });
+    }
     if (url.pathname === "/api/computer/sessions/cs-remote-1/live-loop/instruction" && init?.method === "POST") {
       const body = JSON.parse(String(init.body));
       expect(body).toMatchObject({ liveRunId: "run-remote", commandId: "instruction-remote", text: "Explain" });
@@ -1974,11 +2659,21 @@ it("routes multi-Host Computer sessions, computerForHost, sourceForComputerSessi
   expect(remoteCalls).toContain("GET /api/computer/sessions/cs-remote-1/clipboard");
   expect(localCalls).not.toContain("/api/computer/sessions/cs-remote-1/clipboard");
   const input = { liveRunId: "run-remote", commandId: "instruction-remote", text: "Explain" };
+  const plan = {
+    liveRunId: "run-remote",
+    planId: "plan-remote",
+    observedFrameSeq: 8,
+    expectedGeometryEpoch: 1,
+    steps: [{ kind: "pointer_move", nx: 0.5, ny: 0.5 }],
+  };
   for (const target of [scopedComp!, store.client.computer]) {
     const sent = await target.sendLiveInstruction!(scopedSess.id, input);
     expect(sent).toMatchObject({ sessionId: scopedSess.id, liveRunId: input.liveRunId, instructionsSent: 1 });
+    await expect(target.executeLivePlan!(scopedSess.id, plan)).rejects.toMatchObject({ code: "agent_scope_forbidden" });
   }
   expect(localCalls.some((path) => path.includes("/live-loop/instruction"))).toBe(false);
+  expect(localCalls.some((path) => path.includes("/input/live-plan"))).toBe(false);
+  expect(remoteCalls.filter((call) => call.endsWith("/input/live-plan"))).toHaveLength(2);
 });
 
 it("supports remoteOnly mode without local 401 leakage, routes fallbacks to primary remote, exposes safe summary fields, and manages aliases across re-pairs", async () => {
@@ -2171,6 +2866,27 @@ it("supports remoteOnly mode without local 401 leakage, routes fallbacks to prim
   await store.directory.setAlias("host-remote-mobile", "  Studio Pro  ");
   expect(store.getState().hostSources![0]?.alias).toBe("Studio Pro");
   expect(notifications).toBeGreaterThanOrEqual(1);
+
+  // Old versions stored an unowned alias in this binding. Even an empty
+  // signed-in partition must hide it, and edits must not reach saveBindings.
+  const saved = savedRowsHistory.length;
+  const edit = vi.fn();
+  store.directory.setCloudAliases?.({}, edit);
+  expect(store.getState().hostSources![0]?.alias).toBeUndefined();
+  await store.directory.setAlias("host-remote-mobile", "  Alice  ");
+  expect(edit).toHaveBeenCalledWith("host-remote-mobile", "Alice");
+  store.directory.setCloudAliases?.({ "host-remote-mobile": "Alice" }, edit);
+  expect(store.getState().hostSources![0]).toMatchObject({ alias: "Alice", cloudAlias: true });
+  await store.directory.setAlias("host-remote-mobile", " ");
+  expect(edit).toHaveBeenLastCalledWith("host-remote-mobile", null);
+  store.directory.setCloudAliases?.({});
+  expect(store.getState().hostSources![0]?.alias).toBeUndefined();
+  await expect(store.directory.setAlias("host-remote-mobile", "Bob")).rejects.toMatchObject({
+    code: "cloud_session_changed",
+  });
+  expect(savedRowsHistory).toHaveLength(saved);
+  store.directory.setCloudAliases?.(null);
+  expect(store.getState().hostSources![0]?.alias).toBe("Studio Pro");
 
   // Re-pairing (directory.add replacing same hostId) preserves alias & valid mode!
   const repairedBinding: RemoteHostBinding = {
@@ -2493,6 +3209,11 @@ it("keeps other Hosts responsive and resumes the live cursor when manually switc
   const states: string[] = [];
   const stop = store.subscribe(() => states.push(first()?.connection ?? "absent"));
   cleanup.push(stop);
+  // Mobile scopes its periodic check to a single Host. A keyed check should
+  // still reuse recent activity and respect the user's LAN-only preference.
+  const count = records.length;
+  await store.directory.recheck("switch-b", { reason: "periodic" });
+  expect(records).toHaveLength(count);
   const switching = store.directory.setMode("switch-a", "tailscale");
   await vi.waitFor(() => expect(records).toContain("switch-a:proof:tailscale"));
   await store.directory.setAlias("switch-b", "Other");
@@ -2573,6 +3294,15 @@ it("hard-evicts only the invalidated remote Host's cached resources while preser
   store.resources.prime("files:local-w1", ["local.ts"], { tags: ["workspace:local-w1"] });
   store.resources.prime(`files:${scopedRemoteWsId}`, ["secret.ts"], { tags: [`workspace:${scopedRemoteWsId}`] });
   store.resources.prime("agentSoftware:host-revoked", ["codex"]);
+  const scope = store.getState().hostSources?.find((s) => s.key === "host-revoked")?.reference;
+  if (!scope) throw new Error("Missing remote Host reference");
+  const remoteUsage = `usageSummary:${scope}:30d:ramulus:0`;
+  for (const prefix of ["accountQuotas:", "vault:status:"]) {
+    store.resources.prime(`${prefix}${scope}:account`, ["remote"]);
+    store.resources.prime(`${prefix}local:account`, ["local"]);
+  }
+  store.resources.prime(remoteUsage, {}, { tags: [scope] });
+  store.resources.prime("usageSummary:local:30d:ramulus:0", {}, { tags: ["local"] });
 
   let localNotified = 0;
   const unsubLocal = store.resources.subscribe("host:authorizedDevices", () => localNotified++);
@@ -2587,6 +3317,12 @@ it("hard-evicts only the invalidated remote Host's cached resources while preser
   // Revoked remote Host's cached resources must be purged, while local Host resources remain intact.
   expect(store.resources.peek(`files:${scopedRemoteWsId}`)).toBeNull();
   expect(store.resources.peek("agentSoftware:host-revoked")).toBeNull();
+  expect(store.resources.peek(remoteUsage)).toBeNull();
+  for (const prefix of ["accountQuotas:", "vault:status:"]) {
+    expect(store.resources.peek(`${prefix}${scope}:account`)).toBeNull();
+    expect(store.resources.peek(`${prefix}local:account`)?.data).toEqual(["local"]);
+  }
+  expect(store.resources.peek("usageSummary:local:30d:ramulus:0")?.data).toEqual({});
   expect(store.resources.peek("files:local-w1")?.data).toEqual(["local.ts"]);
   expect(store.resources.peek("host:authorizedDevices")?.data).toEqual([{ id: "dev-local" }]);
   expect(store.resources.peek("host:remoteAccess")?.data).toEqual({ ok: true });
@@ -3332,6 +4068,66 @@ it.each([1, 4, 8])(
   },
 );
 
+it("refreshes the primary package list once per release and keeps it cached on target edits", async () => {
+  const local = source("plugin-changes");
+  let stream: ReadableStreamDefaultController<Uint8Array> | undefined;
+  const fetch: typeof globalThis.fetch = async (input) => {
+    const url = new URL(String(input));
+    if (url.pathname === "/api/snapshot") return Response.json({ ...local.cached.tree, seq: 1, library: [] });
+    if (url.pathname === "/api/events")
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            stream = controller;
+          },
+        }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    return new Response(null, { status: 404 });
+  };
+  const client = createHostClient({ baseUrl: "http://127.0.0.1:4317", token: "local", fetch });
+  const store = createHostDirectoryStore(client, () => fetch);
+  cleanup.push(() => store.dispose?.());
+  store.start();
+  await vi.waitFor(() => expect(store.getState().connection).toBe("live"));
+  const key = "library:plugins";
+  const apply = async (seq: number, event: object, stale: boolean) => {
+    store.resources.prime(key, [], { staleTimeMs: 30000 });
+    stream?.enqueue(new TextEncoder().encode(`event: host\ndata: ${JSON.stringify({ ...event, seq })}\n\n`));
+    await vi.waitFor(() => expect(store.getState().seq).toBe(seq));
+    if (stale) await vi.waitFor(() => expect(store.resources.peek(key)?.stale).toBe(true));
+    else expect(store.resources.peek(key)?.stale).toBe(false);
+  };
+  const entry = {
+    id: "skill-a",
+    revision: 1,
+    createdAt: 2,
+    updatedAt: 2,
+    pluginBundle: "demo",
+    origin: { kind: "plugin", pluginName: "demo", version: "1.0.0", importedAt: 2 },
+    targets: [],
+    resource: { kind: "skill", name: "demo", description: "Demo", text: "Test" },
+  };
+  const upsert = (change: object) => ({ type: "library.upserted", entry: { ...entry, ...change } });
+  await apply(2, upsert({}), true);
+  await apply(3, upsert({ revision: 2, updatedAt: 3, targets: [{ workspaceId: null, executor: "codex" }] }), false);
+  const release = { revision: 3, updatedAt: 4, origin: { ...entry.origin, version: "1.1.0", importedAt: 4 } };
+  await apply(4, upsert(release), true);
+  await apply(5, upsert({ ...release, disabled: true, updatedAt: 5 }), true);
+  await apply(6, { type: "library.removed", entryId: entry.id }, true);
+  await apply(7, upsert({ id: "manual", pluginBundle: undefined, origin: { kind: "manual" } }), false);
+  const invalidated = vi.fn();
+  const off = store.resources.subscribe(key, invalidated);
+  for (let seq = 8; seq <= 20; seq++) {
+    const event = { seq, ...upsert({ id: `member-${seq}` }) };
+    stream?.enqueue(new TextEncoder().encode(`event: host\ndata: ${JSON.stringify(event)}\n\n`));
+  }
+  await vi.waitFor(() => expect(store.getState().seq).toBe(20));
+  await vi.waitFor(() => expect(store.resources.peek(key)?.stale).toBe(true));
+  off();
+  expect(invalidated).toHaveBeenCalledTimes(1);
+});
+
 it.each(["auto", "relay"] as const)(
   "learns a signed Tailscale address through a stale Relay-only directory in %s mode",
   async (mode) => {
@@ -3470,3 +4266,188 @@ it.each(["auto", "relay"] as const)(
     expect(live()?.connection).toBe("live");
   },
 );
+
+const tabletLan = { kind: "lan", origin: "http://192.168.41.8:24880" } as const;
+const tabletRelay = {
+  kind: "relay",
+  origin: "wss://relay.example.invalid",
+  hostPublicKey: "K".repeat(43),
+  accessToken: "T".repeat(43),
+} as const;
+
+async function tabletDirectory(
+  options: { saved?: boolean; allowed?: boolean; pinned?: boolean; vpn?: boolean; origins?: string[] | null } = {},
+) {
+  vi.stubGlobal("document", Object.assign(new EventTarget(), { visibilityState: "visible" }));
+  cleanup.push(() => vi.unstubAllGlobals());
+  const row = source("nightly-host");
+  row.enabled = true;
+  const { binding } = row;
+  const keys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+  const encode = (bytes: ArrayBuffer) =>
+    btoa(String.fromCharCode(...new Uint8Array(bytes)))
+      .replaceAll("+", "-")
+      .replaceAll("/", "_")
+      .replace(/=+$/, "");
+  const sign = async (bytes: Uint8Array<ArrayBuffer>) =>
+    encode(await crypto.subtle.sign("Ed25519", keys.privateKey, bytes));
+  binding.publicKey = encode(await crypto.subtle.exportKey("spki", keys.publicKey));
+  const fallback = options.vpn ? { kind: "tailscale" as const, origin: "http://100.88.23.1:24880" } : tabletRelay;
+  binding.routes = options.saved ? [tabletLan, fallback] : [fallback];
+  binding.mode = options.pinned ? "relay" : "auto";
+  binding.grant.paths = options.allowed === false ? [fallback.kind] : ["lan", fallback.kind];
+  const identity = {
+    hostId: binding.hostId,
+    dataEpoch: binding.dataEpoch,
+    instanceId: "instance-one",
+    publicKey: binding.publicKey,
+  };
+  const probes: string[] = [];
+  const writes: RemoteHostBinding[] = [];
+  const net = { up: true, origins: options.origins, wrongGrant: false, failSave: false };
+  const store = createHostDirectoryStore(
+    createHostClient({ baseUrl: "https://local.invalid" }),
+    (route) => async (input, init) => {
+      const url = new URL(String(input));
+      if (url.pathname === HostAccessRoutes.proof) {
+        const auth = new Headers(init?.headers).has("authorization");
+        probes.push(route.kind + (auth ? "-auth" : "-check"));
+        if (route.kind === "lan" && !net.up) throw new TypeError("offline");
+        const nonce = url.searchParams.get("nonce")!;
+        const signature = await sign(hostProofPayload(identity, nonce));
+        const origins = net.origins;
+        const lan =
+          auth && origins !== undefined && url.searchParams.get("routes") === "1"
+            ? {
+                origins,
+                signature: await sign(
+                  lanRoutesPayload(identity, nonce, net.wrongGrant ? "other" : binding.grant.id, origins),
+                ),
+              }
+            : undefined;
+        return Response.json({ ...identity, nonce, signature, ...(auth && { sessionOk: true, lan }) });
+      }
+      if (url.pathname === "/api/snapshot") return Response.json({ ...row.cached.tree, seq: 1, library: [] });
+      if (url.pathname === "/api/events")
+        return new Response(new ReadableStream(), { headers: { "content-type": "text/event-stream" } });
+      return Response.json({ ok: true });
+    },
+    {
+      remoteOnly: true,
+      initialHosts: [row],
+      async saveBinding(_, update) {
+        if (net.failSave) throw new Error("storage full");
+        if (update) writes.push(update.binding);
+      },
+    },
+  );
+  cleanup.push(() => store.dispose?.());
+  const active = () => store.getState().hostSources![0]!;
+  const heal = (withAddress = true, online = true, hostId = binding.hostId) =>
+    store.directory.reconcileCloudHostRoutes!([
+      {
+        hostId,
+        hostPublicKey: binding.publicKey,
+        dataEpoch: identity.dataEpoch,
+        name: "This Mac",
+        platform: "darwin",
+        version: null,
+        routes: withAddress ? [tabletLan, fallback] : [fallback],
+        relayEdge: null,
+        online,
+        lastSeenAt: 1,
+        boundAt: 1,
+      },
+    ]);
+  const recheck = (reason: "manual" | "network" = "manual") => store.directory.recheck(binding.hostId, { reason });
+  store.directory.setNetworkType?.("wifi");
+  store.start();
+  await vi.waitFor(() => expect(active().connection).toBe("live"), { timeout: 3500 });
+  return { active, recheck, heal, probes, writes, net, store };
+}
+
+it.each([false, true])("learns LAN on Wi-Fi and verifies it twice before handoff (VPN %s)", async (vpn) => {
+  const d = await tabletDirectory({ vpn });
+  expect(d.active().path).toBe(vpn ? "tailscale" : "relay");
+  expect(await d.heal(true, true, "other-host")).toBe(0);
+  vi.stubGlobal("navigator", { onLine: false });
+  d.net.origins = [tabletLan.origin, tabletLan.origin];
+  await d.recheck("network");
+  await vi.waitFor(() => expect(d.active().path).toBe("lan"), { timeout: 3500 });
+  expect(d.writes).toHaveLength(1);
+  expect(d.writes[0]).toMatchObject({ syncedLanOrigins: [tabletLan.origin], mode: "auto" });
+  expect(d.probes.filter((p) => p.startsWith("lan"))).toEqual(["lan-check", "lan-auth", "lan-check", "lan-auth"]);
+  expect(await d.heal(false)).toBe(0);
+});
+
+it("bounds LAN updates without evicting the fallback or rewriting the same truncated list", async () => {
+  const d = await tabletDirectory({ pinned: true });
+  d.net.origins = Array.from({ length: 8 }, (_, idx) => `http://192.168.41.${10 + idx}`);
+  await d.recheck();
+  await vi.waitFor(() => expect(d.writes).toHaveLength(1));
+  expect(d.writes[0]?.syncedLanOrigins).toEqual(d.net.origins.slice(0, 7));
+  expect(d.active().routeEndpoints).toHaveLength(8);
+  expect(d.active().path).toBe("relay");
+  await d.recheck();
+  d.net.origins = [tabletLan.origin];
+  await d.recheck();
+  await vi.waitFor(() => expect(d.active().routeEndpoints).toHaveLength(2));
+  expect(d.writes).toHaveLength(2);
+});
+
+it("keeps a known LAN address when a directory heartbeat omits it, even with an older Host", async () => {
+  const d = await tabletDirectory({ saved: true });
+  expect(await d.heal(false, false)).toBe(0);
+  expect(await d.heal(false)).toBe(0);
+  expect(d.active().paths).toEqual(["lan", "relay"]);
+  expect(d.writes).toHaveLength(0);
+});
+
+it("does not infer LAN authorization from a signed address or cloud listing", async () => {
+  const d = await tabletDirectory({ allowed: false, origins: [tabletLan.origin] });
+  await d.recheck();
+  expect(await d.heal()).toBe(0);
+  expect(d.active()).toMatchObject({ lanAccess: "not_granted", paths: ["relay"] });
+  expect(d.writes).toHaveLength(0);
+  expect(d.probes).not.toContain("lan-check");
+});
+
+it("keeps pinned Relay and accepts only valid, persisted LAN changes scoped to this grant", async () => {
+  const d = await tabletDirectory({ pinned: true });
+  d.net.origins = [tabletLan.origin];
+  d.net.wrongGrant = true;
+  await d.recheck();
+  d.net.wrongGrant = false;
+  d.net.origins = ["http://public.example.org"];
+  await d.recheck();
+  expect(d.writes).toHaveLength(0);
+  d.net.origins = [tabletLan.origin];
+  d.net.failSave = true;
+  await d.recheck();
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(d.active().paths).toEqual(["relay"]);
+  d.net.failSave = false;
+  await d.recheck();
+  await vi.waitFor(() => expect(d.active().paths).toContain("lan"));
+  expect(d.probes).not.toContain("lan-auth");
+  const changed = "https://new-address.local";
+  d.net.origins = [changed];
+  d.net.up = false;
+  await d.recheck();
+  await vi.waitFor(() => expect(d.active().routeEndpoints?.[0]?.origin).toBe(changed));
+  expect(await d.heal()).toBe(0);
+  d.probes.length = 0;
+  await d.recheck();
+  expect(d.probes).toContain("lan-check");
+  expect(d.probes).not.toContain("lan-auth");
+  expect(d.active().observations.find((o) => o.kind === "lan")?.status).toBe("unavailable");
+  d.net.origins = null;
+  await d.recheck();
+  await vi.waitFor(() => expect(d.active().paths).toEqual(["relay"]));
+  expect(d.active()).toMatchObject({ mode: "relay", path: "relay", connection: "live", lanAccess: "disabled" });
+  expect(await d.heal()).toBe(0);
+  d.net.origins = [tabletLan.origin];
+  await d.recheck();
+  await vi.waitFor(() => expect(d.active().paths).toContain("lan"));
+  expect(d.active().mode).toBe("relay");
+});

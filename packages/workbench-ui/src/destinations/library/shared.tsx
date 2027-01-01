@@ -18,12 +18,14 @@ import {
 } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n";
 import { type KeyboardEvent, useMemo, useRef, useState } from "react";
+import { useDeviceAccess } from "../../device-management/access.ts";
 import { formatUserError } from "../../errors.ts";
 import { runCommand, useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { ExecLogo, Icon, type IconName } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
 import { useFormTier, useShell } from "../../shell/context.ts";
+import { NATIVE_EXECUTOR_NAMES } from "../../state/executor-names.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { usePanelVisible } from "../../ui/KeepAlivePanels.tsx";
 import { type MenuItem, useOverlays } from "../../ui/overlays.tsx";
@@ -32,7 +34,7 @@ import { type Assignment, AssignmentQueue } from "./assignments.ts";
 import { extractGitHubOwner, type LibraryItemIconProps } from "./LibraryItemIcon.tsx";
 import { TargetPicker, type TargetPickerOption } from "./TargetPicker.tsx";
 import { useTargetCatalog } from "./TargetSelection.tsx";
-import { inheritsParentTarget, readsSharedSkill, targetDetails } from "./target-catalog.ts";
+import { assignedWorkspaceCount, inheritsParentTarget, readsSharedSkill, targetDetails } from "./target-catalog.ts";
 
 export { useTargetExecutors } from "./TargetSelection.tsx";
 export const SECTIONS = [
@@ -111,8 +113,8 @@ export const SECTIONS = [
   {
     id: "plugins",
     icon: "puzzle",
-    titleKey: "library.section.plugins",
-    shortTitleKey: "library.section.short.plugins",
+    titleKey: "library.plugins.title",
+    shortTitleKey: "library.plugins.title",
     leadKey: "library.lead.plugins",
     kind: null,
     group: "assets",
@@ -180,30 +182,7 @@ export type NativeStatusSummary = {
 };
 
 export const ALL_LIBRARY_EXECUTORS = EXECUTOR_DISPLAY_ORDER;
-export const EXECUTOR_NAMES: Record<string, string> = {
-  ramulus: "Ramulus",
-  codex: "Codex",
-  claude: "Claude Code",
-  opencode: "OpenCode",
-  gemini: "Gemini CLI",
-  pi: "Pi",
-  copilot: "GitHub Copilot",
-  kiro: "Kiro",
-  kimi: "Kimi Code",
-  codebuddy: "CodeBuddy",
-  hermes: "Hermes Agent",
-  cline: "Cline",
-  grok: "Grok Build",
-  qoder: "Qoder",
-  goose: "Goose",
-  omp: "Oh My Pi",
-  "deepseek-harness": "DeepSeek Harness",
-  kilo: "Kilo",
-  "factory-droid": "Factory Droid",
-  "minimax-code": "MiniMax Code",
-  devin: "Devin",
-  agy: "Antigravity",
-};
+export const EXECUTOR_NAMES: Record<string, string> = { ramulus: "Ramulus", ...NATIVE_EXECUTOR_NAMES };
 
 export type LibraryMutationCommand = CommandOf<
   | "library.add"
@@ -217,6 +196,7 @@ export type LibraryMutationCommand = CommandOf<
   | "library.assign"
   | "library.targetBatch"
   | "library.settings.update"
+  | "library.importCommand"
   | "library.switchInstructionSet"
 >;
 
@@ -296,6 +276,17 @@ export function estimateTokens(text: string): number {
 
 export function useLibraryMutation(workspaceId?: string | null) {
   const host = useHostStore();
+  const target = useDeviceAccess();
+  const source = useHostTree(() => (workspaceId ? host.directory?.sourceForWorkspace(workspaceId) : target.source));
+  const restricted = source ? !source.local : target.remote;
+  const canWrite =
+    !restricted ||
+    !!(
+      source && source.key !== target.source?.key
+        ? source.capabilities
+        : (target.grant?.capabilities ?? source?.capabilities)
+    )?.includes("operate");
+  const t = useT();
   const live = useHostTree(
     (state) =>
       (workspaceId ? (host.connectionForWorkspace?.(workspaceId) ?? state.connection) : state.connection) === "live",
@@ -309,11 +300,30 @@ export function useLibraryMutation(workspaceId?: string | null) {
   const queues = useRef(new Map<string, AssignmentQueue>());
   const [intents, setIntents] = useState(new Map<string, Map<string, Assignment>>());
   const unresolved = useRef<LibraryMutationCommand | null>(null);
+  const authorized = (command: LibraryMutationCommand) => {
+    const allowed =
+      canWrite &&
+      (!restricted ||
+        ![
+          "library.settings.update",
+          "library.editBatch",
+          "library.importCommand",
+          "library.switchInstructionSet",
+          "library.setOffHere",
+        ].includes(command.type));
+    if (!allowed)
+      setProblem({
+        message: t(canWrite ? "management.local" : "management.scope", { host: source?.name ?? target.name }),
+        unresolved: null,
+      });
+    return allowed;
+  };
   const perform = async (
     command: LibraryMutationCommand,
     onAccepted?: (result: Record<string, string> | null) => void,
   ) => {
     if (inFlight.current || !live || (problem?.unresolved && problem.unresolved !== command)) return false;
+    if (!authorized(command)) return false;
     inFlight.current = true;
     setBusy(true);
     // Query the original owning Host first. If no receipt exists, only the same
@@ -346,7 +356,7 @@ export function useLibraryMutation(workspaceId?: string | null) {
   };
 
   const performItem = async (itemKey: string, command: LibraryMutationCommand) => {
-    if (inFlightKeys.current.has(itemKey) || !live || unresolved.current) return false;
+    if (inFlightKeys.current.has(itemKey) || !live || unresolved.current || !authorized(command)) return false;
     inFlightKeys.current.add(itemKey);
     setPendingKeys((prev) => new Set(prev).add(itemKey));
     try {
@@ -372,7 +382,7 @@ export function useLibraryMutation(workspaceId?: string | null) {
 
   const rowKey = (entryId: string) => JSON.stringify([workspaceId ?? null, entryId]);
   const assign = (entryId: string, changes: Assignment[], atomic: boolean) => {
-    if (!changes.length || !live || unresolved.current) return;
+    if (!canWrite || !changes.length || !live || unresolved.current) return;
     const key = rowKey(entryId);
     setIntents((prev) => {
       const row = new Map(prev.get(key));
@@ -438,12 +448,13 @@ export function useLibraryMutation(workspaceId?: string | null) {
     intentsFor: (id: string) => intents.get(rowKey(id)),
     busy,
     pendingKeys,
+    canWrite,
     live,
     problem,
     clearRejected: () => setProblem((prev) => (prev?.unresolved ? prev : null)),
     perform,
     performItem,
-    locked: busy || !live || !!problem?.unresolved,
+    locked: !canWrite || busy || !live || !!problem?.unresolved,
   };
 }
 
@@ -732,6 +743,7 @@ export function TargetChipMatrix({
   const t = useT();
   const api = useShell();
   const agents = useTargetCatalog(nativeStatus, scopeWorkspaceId);
+  const quick = useUi((state) => state.filter["library:quickTargets"] !== "off");
   const current = mutation.projected?.(entry) ?? entry;
   const pending = mutation.intentsFor?.(entry.id);
   // Historical assignments are removable only on their own resource.
@@ -790,6 +802,8 @@ export function TargetChipMatrix({
   return (
     <TargetPicker
       resourceRow
+      workspaceCount={scopeWorkspaceId === null ? assignedWorkspaceCount(current) : 0}
+      quick={quick || (entry.resource.kind !== "skill" && entry.resource.kind !== "mcp")}
       label={t("library.targets", { name: entry.resource.name })}
       disabled={mutation.locked || entry.disabled || entry.offHere}
       options={options}
@@ -886,6 +900,8 @@ export function LibraryScopeButton({
 
 export function LibraryTopChrome({
   query,
+  searchPlaceholder,
+  sourceAction,
   onQueryChange,
   onClearSearch,
   searchAll,
@@ -906,6 +922,8 @@ export function LibraryTopChrome({
   extraMenuItems,
 }: {
   query?: string;
+  searchPlaceholder?: string | undefined;
+  sourceAction?: (() => void) | undefined;
   onQueryChange?: ((q: string) => void) | undefined;
   onClearSearch?: (() => void) | undefined;
   searchAll?: boolean;
@@ -1037,13 +1055,19 @@ export function LibraryTopChrome({
               className="lib-search-input"
               ref={searchInput}
               onKeyDown={(event) => {
-                if (event.key !== "Escape" || !query || event.nativeEvent.isComposing) return;
+                if (event.nativeEvent.isComposing) return;
+                if (event.key === "Enter" && sourceAction) {
+                  event.preventDefault();
+                  sourceAction();
+                  return;
+                }
+                if (event.key !== "Escape" || !query) return;
                 event.preventDefault();
                 event.stopPropagation();
                 clearQuery();
               }}
               aria-label={searchAll ? t("library.searchAll") : t("library.filter")}
-              placeholder={searchAll ? t("library.searchAllPlaceholder") : t("library.filter")}
+              placeholder={searchAll ? t("library.searchAllPlaceholder") : (searchPlaceholder ?? t("library.filter"))}
               value={query ?? ""}
               onChange={(event) => onQueryChange(event.target.value)}
             />

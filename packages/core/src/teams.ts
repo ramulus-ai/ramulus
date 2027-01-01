@@ -1,0 +1,260 @@
+// Public team protocol. Personal pairing and the ordinary Host command surface stay separate.
+import { z } from "zod";
+import { PermissionOption, QuestionSpec, RequestAnswer } from "./agent-protocol.ts";
+import { HostIdentity, isLoopbackHostname } from "./host-access.ts";
+
+export const TEAM_PROTOCOL = "team.v1";
+export const TEAM_POLICY_SECONDS = 900;
+export const TEAM_REFRESH_SECONDS = 300;
+export const TEAM_SHARING = "/api/team/sharing";
+export const TEAM_ENDPOINT = "/api/team";
+export const TeamId = z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/);
+export const TeamOrigin = z
+  .string()
+  .max(500)
+  .refine((value) => {
+    try {
+      const url = new URL(value);
+      return (
+        url.origin === value &&
+        (url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHostname(url.hostname)))
+      );
+    } catch {
+      return false;
+    }
+  });
+export const TeamName = z
+  .string()
+  .trim()
+  .min(1)
+  .max(100)
+  .regex(/^[^\p{Cc}]+$/u);
+const Revision = z.number().int().nonnegative();
+export const TeamLevel = z.enum(["none", "read", "collaborate"]);
+export type TeamLevel = z.infer<typeof TeamLevel>;
+export const TeamKey = z.strictObject({
+  kty: z.literal("OKP"),
+  crv: z.literal("Ed25519"),
+  x: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+});
+export type TeamKey = z.infer<typeof TeamKey>;
+export const TeamMember = z.object({ memberId: TeamId, name: TeamName, role: z.enum(["admin", "member"]) });
+export type TeamMember = z.infer<typeof TeamMember>;
+export const TeamHostIdentity = HostIdentity.omit({ instanceId: true }).extend({ name: TeamName });
+export type TeamHostIdentity = z.infer<typeof TeamHostIdentity>;
+// A team only advertises reviewed direct paths. Personal Relay credentials
+// and pairing grants have no representation in its directory.
+export const TeamRoute = z.strictObject({ kind: z.enum(["lan", "tailscale"]), origin: TeamOrigin });
+export type TeamRoute = z.infer<typeof TeamRoute>;
+const TeamConnectionInfo = z.strictObject({ origin: TeamOrigin, routes: z.array(TeamRoute).max(16).optional() });
+export const TeamAddress = TeamHostIdentity.extend(TeamConnectionInfo.shape);
+export const TeamRegistration = TeamAddress.extend({
+  issuer: TeamOrigin,
+  signer: TeamKey,
+  teamId: TeamId,
+  teamName: TeamName,
+  enrollmentId: TeamId,
+});
+export type TeamRegistration = z.infer<typeof TeamRegistration>;
+export const TeamHostRequest = TeamRegistration.omit({ origin: true, routes: true }).extend({ expiresAt: Revision });
+export type TeamHostRequest = z.infer<typeof TeamHostRequest>;
+export const TeamHostEntry = TeamRegistration.extend({
+  confirmed: z.boolean(),
+  revision: Revision,
+  applied: Revision,
+  level: TeamLevel,
+});
+export type TeamHostEntry = z.infer<typeof TeamHostEntry>;
+export const TeamDevice = z.object({ deviceId: TeamId, name: TeamName, memberId: TeamId, publicKey: TeamKey });
+export type TeamDevice = z.infer<typeof TeamDevice>;
+export const TeamAccess = z.object({ memberId: TeamId, enrollmentId: TeamId, level: TeamLevel });
+export const TeamDirectory = z.object({
+  protocol: z.literal(TEAM_PROTOCOL),
+  teamId: TeamId,
+  name: TeamName,
+  revision: Revision,
+  me: TeamMember,
+  members: z.array(TeamMember),
+  devices: z.array(TeamDevice),
+  hosts: z.array(TeamHostEntry),
+  requests: z.array(TeamHostRequest).optional(),
+  access: z.array(TeamAccess),
+  invites: z.array(z.object({ id: TeamId, account: TeamName, expiresAt: Revision })),
+});
+export type TeamDirectory = z.infer<typeof TeamDirectory>;
+export const TeamList = z.object({ account: TeamName, teams: z.array(z.object({ teamId: TeamId, name: TeamName })) });
+export const TeamChange = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("invite"), account: TeamName }),
+  z.strictObject({ type: z.literal("cancelInvite"), id: TeamId }),
+  z.strictObject({ type: z.literal("requestHost"), host: TeamHostIdentity }),
+  z.strictObject({ type: z.literal("enroll"), host: TeamAddress }),
+  z.strictObject({ type: z.literal("removeHost"), enrollmentId: TeamId }),
+  z.strictObject({ type: z.literal("grant"), ...TeamAccess.shape }),
+  z.strictObject({ type: z.literal("role"), memberId: TeamId, role: TeamMember.shape.role }),
+  z.strictObject({ type: z.literal("remove"), memberId: TeamId }),
+  z.strictObject({ type: z.literal("device"), name: TeamName, publicKey: TeamKey }),
+  z.strictObject({ type: z.literal("revokeDevice"), deviceId: TeamId }),
+  z.strictObject({ type: z.literal("dissolve") }),
+]);
+export type TeamChange = z.infer<typeof TeamChange>;
+export const TeamUpdate = z.strictObject({ revision: Revision, commandId: TeamId, change: TeamChange });
+export const TeamPolicyV1 = z.object({
+  protocol: z.literal(TEAM_PROTOCOL),
+  iss: TeamOrigin,
+  aud: TeamId,
+  iat: Revision,
+  exp: Revision,
+  teamId: TeamId,
+  enrollmentId: TeamId,
+  hostKeyId: TeamId,
+  dataEpoch: TeamId,
+  revision: Revision,
+  status: z.enum(["active", "revoked"]),
+  members: z.array(
+    z.object({
+      memberId: TeamId,
+      name: TeamName,
+      accessId: TeamId,
+      level: z.enum(["read", "collaborate"]),
+      devices: z.array(TeamDevice.omit({ memberId: true, name: true })),
+    }),
+  ),
+});
+export type TeamPolicyV1 = z.infer<typeof TeamPolicyV1>;
+export const TeamSync = z.strictObject({
+  type: z.enum(["confirm", "policy", "leave"]),
+  nonce: TeamId,
+  time: Revision,
+  applied: Revision,
+  wait: z.boolean(),
+  connection: TeamConnectionInfo.optional(),
+});
+export function teamSyncPayload(issuer: string, teamId: string, enrollmentId: string, sync: z.infer<typeof TeamSync>) {
+  return new TextEncoder().encode(
+    JSON.stringify([
+      "ramulus-team-host-v1",
+      issuer,
+      teamId,
+      enrollmentId,
+      sync.type,
+      sync.nonce,
+      sync.time,
+      sync.applied,
+      sync.wait,
+      // Existing single-origin registrations keep the original signed payload.
+      ...(sync.connection
+        ? [sync.connection.origin, sync.connection.routes?.map((r) => [r.kind, r.origin]) ?? null]
+        : []),
+    ]),
+  );
+}
+export const TeamShareScope = z.strictObject({
+  workspaceIds: z.array(TeamId).max(100),
+  ceiling: z.enum(["read", "collaborate"]),
+  enabled: z.boolean(),
+});
+export const TeamSharingInput = z.strictObject({
+  revision: Revision,
+  registration: TeamRegistration.nullable(),
+  confirmRoots: z.record(TeamId, TeamId).optional(),
+  ...TeamShareScope.shape,
+});
+export type TeamSharingInput = z.infer<typeof TeamSharingInput>;
+export const TeamSpace = z.object({ id: TeamId, name: z.string(), createdByMemberId: TeamId.optional() });
+export const TeamSharingStatus = TeamSharingInput.extend({
+  host: TeamHostIdentity,
+  routes: z.array(TeamRoute).optional(),
+  workspaceOptions: z.array(TeamSpace.extend({ replacement: TeamId.optional() })),
+  runner: z.boolean(),
+  expiresAt: Revision,
+  applied: Revision,
+});
+export type TeamSharingStatus = z.infer<typeof TeamSharingStatus>;
+export const TeamLogin = z.strictObject({
+  protocol: z.literal(TEAM_PROTOCOL),
+  teamId: TeamId,
+  enrollmentId: TeamId,
+  deviceId: TeamId,
+  nonce: TeamId,
+});
+export const TeamSession = z.object({
+  token: TeamId,
+  expiresAt: Revision,
+  authorityId: TeamId,
+  memberId: TeamId,
+  level: TeamLevel,
+  sharingRevision: Revision,
+});
+export type TeamSession = z.infer<typeof TeamSession>;
+const Message = z.string().trim().min(1).max(32000);
+const ThreadId = { threadId: TeamId };
+const Turn = { ...ThreadId, expectedTurnId: TeamId };
+export const TeamCommand = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("agent.create"), workspaceId: TeamId, text: Message }),
+  z.strictObject({ type: z.literal("agent.send"), ...ThreadId, text: Message }),
+  z.strictObject({ type: z.literal("agent.followUp.edit"), ...Turn, text: Message }),
+  z.strictObject({ type: z.literal("agent.followUp.withdraw"), ...Turn }),
+  z.strictObject({ type: z.literal("agent.stop"), ...Turn }),
+  z.strictObject({
+    type: z.literal("agent.answer"),
+    ...Turn,
+    requestId: z.string().min(1).max(512),
+    answer: RequestAnswer,
+  }),
+]);
+export type TeamCommand = z.infer<typeof TeamCommand>;
+export const TeamRequest = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("permission"),
+    requestId: z.string(),
+    title: z.string(),
+    detail: z.string().nullable(),
+    options: z.array(PermissionOption),
+  }),
+  z.object({ kind: z.literal("question"), requestId: z.string(), questions: z.array(QuestionSpec) }),
+]);
+export type TeamRequest = z.infer<typeof TeamRequest>;
+export const TeamTurn = z.object({
+  turnId: TeamId,
+  authorMemberId: TeamId,
+  startedByMemberId: TeamId,
+  text: Message,
+  reply: z.string(),
+  at: Revision,
+  status: z.enum(["queued", "running", "stopping", "completed", "failed", "interrupted", "unknown"]),
+  requests: z.array(TeamRequest),
+});
+export type TeamTurn = z.infer<typeof TeamTurn>;
+export const TeamThread = z.object({
+  ...ThreadId,
+  workspaceId: TeamId,
+  createdByMemberId: TeamId,
+  createdAt: Revision,
+  turns: z.array(TeamTurn),
+});
+export type TeamThread = z.infer<typeof TeamThread>;
+export const TeamSnapshot = z.object({
+  protocol: z.literal(TEAM_PROTOCOL),
+  authorityId: TeamId,
+  memberId: TeamId,
+  level: TeamLevel,
+  sharingRevision: Revision,
+  expiresAt: Revision,
+  version: TeamId,
+  workspaces: z.array(TeamSpace),
+  members: z.array(TeamMember.pick({ memberId: true, name: true })),
+  threads: z.array(TeamThread),
+});
+export type TeamSnapshot = z.infer<typeof TeamSnapshot>;
+export const TeamFiles = z.object({
+  entries: z.array(z.object({ name: z.string(), directory: z.boolean() })),
+  text: z.string().nullable(),
+});
+export const TeamReceipt = z.object({ commandId: TeamId, threadId: TeamId, turnId: TeamId });
+export type TeamReceipt = z.infer<typeof TeamReceipt>;
+export const TeamRead = z.discriminatedUnion("type", [
+  z.strictObject({ type: z.literal("snapshot"), after: TeamId.optional() }),
+  z.strictObject({ type: z.literal("files"), workspaceId: TeamId, path: z.string().max(2048) }),
+  z.strictObject({ type: z.literal("receipt"), commandId: TeamId }),
+  z.strictObject({ type: z.literal("command"), commandId: TeamId, command: TeamCommand }),
+]);

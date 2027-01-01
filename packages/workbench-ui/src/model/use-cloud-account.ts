@@ -2,16 +2,21 @@
 // Strictly optional & Local-first: zero outbound network traffic when signed out and unbound.
 import {
   type CloudClient,
+  cloudLoginKey,
   createCloudClient,
   type HostClient,
   type HostStore,
   loadLocalSyncState,
   loadStoredCloudSession,
   loadStoredSyncKey,
+  normalizeCloudOrigin,
+  type StoredCloudSession,
   saveStoredCloudSession,
   saveStoredSyncKey,
+  withCloudStorageWrite,
 } from "@ramulus/client";
 import {
+  type CloudBindingGuard,
   type CloudBindingStatus,
   type CloudHostDirectoryEntry,
   type CloudSessionTokens,
@@ -20,13 +25,16 @@ import {
   RAMULUS_URLS,
 } from "@ramulus/core";
 import { useEffect, useSyncExternalStore } from "react";
+import { cloudDistribution, isCurrentCloudLogin } from "./cloud-scope.ts";
 
 export type CloudSyncOverviewState = "signed_out" | "not_configured" | "locked" | "unlocked" | "error";
 
 export interface CloudAccountSnapshot {
-  session: CloudSessionTokens | null;
+  session: StoredCloudSession | null;
   hostStatus: CloudBindingStatus | null;
   hosts: readonly CloudHostDirectoryEntry[];
+  /** Only an account-authenticated directory may populate a team's own-Host picker. */
+  hostsAccountId?: string | null;
   loadingHosts: boolean;
   lastHostsError: string | null;
   vaultConfigured: boolean | null;
@@ -53,10 +61,10 @@ function readSessionStorageOnce(key: string, remove = false): string | null {
 
 // Each Workbench window runs a single distribution. Scope its reactive summary
 // to the same local consent and cursors as the sync worker.
-let nightlyAccount = false;
+let accountDistribution = cloudDistribution();
 
 function computeSyncDerived(
-  session: CloudSessionTokens | null,
+  session: StoredCloudSession | null,
   vaultConfigured: boolean | null,
   syncError: string | null,
 ): Pick<CloudAccountSnapshot, "syncState" | "syncLastAt" | "syncMode"> {
@@ -64,17 +72,21 @@ function computeSyncDerived(
     return { syncState: "signed_out", syncLastAt: null, syncMode: null };
   }
   const accountId = session.user.id;
-  const stateOptions = nightlyAccount ? { distribution: "nightly" as const } : undefined;
+  const stateOptions = {
+    distribution: accountDistribution,
+    controlPlaneUrl: session.controlPlaneUrl,
+  };
   const keyRec = loadStoredSyncKey(accountId, stateOptions);
   const localState = loadLocalSyncState(accountId, stateOptions);
   const syncLastAt = localState.lastSyncedAt ?? null;
-  const syncMode = !nightlyAccount
-    ? null
-    : !localState.syncEnabled
-      ? "paused"
-      : localState.pushEnabled
-        ? "twoWay"
-        : "pull";
+  const syncMode =
+    accountDistribution !== "nightly"
+      ? null
+      : !localState.syncEnabled
+        ? "paused"
+        : localState.pushEnabled
+          ? "twoWay"
+          : "pull";
   if (syncError) {
     return { syncState: "error", syncLastAt, syncMode };
   }
@@ -120,9 +132,13 @@ function createInitialSnapshot(): CloudAccountSnapshot {
 let snapshot: CloudAccountSnapshot = createInitialSnapshot();
 const listeners = new Set<() => void>();
 let localSessionHost: HostClient | undefined;
-let hostBindInFlight: Promise<CloudBindingStatus | null> | null = null;
-let directoryRefreshInFlight: Promise<CloudHostDirectoryEntry[]> | null = null;
+const hostBinds = new Map<string, Promise<CloudBindingStatus | null>>();
+let directoryRefreshInFlight: { key: string; promise: Promise<CloudHostDirectoryEntry[]> } | null = null;
+let statusRead = 0;
 let lastDirectoryRefreshAt = 0;
+// Keep a browser logout from immediately rehydrating its directory through
+// an old Host snapshot while revocation is pending (or failed offline).
+let withdrawnDirectoryRevision: string | undefined;
 
 function emitChange(): void {
   for (const listener of listeners) {
@@ -147,6 +163,7 @@ export function getCloudAccountSnapshot(): CloudAccountSnapshot {
 
 /** Returns cached Cloud Host Directory entries if refreshed within `maxAgeMs`, avoiding duplicate `listHosts` RTTs. */
 export function getRecentCloudDirectoryHosts(maxAgeMs = 30_000): readonly CloudHostDirectoryEntry[] | null {
+  if (cloudLoginKey(snapshot.session) !== cloudLoginKey(loadStoredCloudSession())) return null;
   if (lastDirectoryRefreshAt > 0 && Date.now() - lastDirectoryRefreshAt <= maxAgeMs) {
     return snapshot.hosts;
   }
@@ -200,17 +217,30 @@ export function isCloudE2eePreferencesActive(nightly = false): boolean {
   const session = loadStoredCloudSession();
   if (!session) return false;
   // Locking the vault does not transfer an authorized category back to a Host.
-  if (!nightly && !loadStoredSyncKey(session.user.id)) return false;
-  const localState = loadLocalSyncState(session.user.id, nightly ? { distribution: "nightly" } : undefined);
+  const scope = {
+    distribution: nightly ? ("nightly" as const) : accountDistribution,
+    controlPlaneUrl: session.controlPlaneUrl,
+  };
+  if (!nightly && !loadStoredSyncKey(session.user.id, scope)) return false;
+  const localState = loadLocalSyncState(session.user.id, scope);
   return localState.syncEnabled && localState.enabledNamespaces.preferences !== false;
 }
 
 export interface BroadcastCloudAuthDetail {
-  session?: CloudSessionTokens | null | undefined;
+  session?: StoredCloudSession | null | undefined;
   error?: string | undefined;
   linked?: string | undefined;
   /** Internal flag to avoid double-dispatching when called from a window event listener. */
   silentEvent?: boolean | undefined;
+}
+
+/** Check the previous login and publish its replacement inside the same cross-window write. */
+export function publishCloudLogin(prior: string | null, session: StoredCloudSession) {
+  return withCloudStorageWrite("ramulus.cloud.login", () => {
+    if (prior !== cloudLoginKey(loadStoredCloudSession())) return false;
+    broadcastCloudAuthUpdated({ session });
+    return true;
+  });
 }
 
 /**
@@ -221,16 +251,22 @@ export function broadcastCloudAuthUpdated(detail: BroadcastCloudAuthDetail = {})
   if (detail.session !== undefined) {
     saveStoredCloudSession(detail.session);
   }
-  const nextSession = detail.session !== undefined ? detail.session : loadStoredCloudSession();
+  const nextSession = loadStoredCloudSession();
   setSnapshot((prev) => {
-    const accountChanged = prev.session?.user.id !== nextSession?.user.id;
-    if (accountChanged) lastDirectoryRefreshAt = 0;
+    const accountChanged = cloudLoginKey(prev.session) !== cloudLoginKey(nextSession);
+    if (accountChanged) {
+      withdrawnDirectoryRevision = nextSession ? undefined : prev.hostStatus?.binding?.revision;
+      directoryRefreshInFlight = null;
+      lastDirectoryRefreshAt = 0;
+    }
     const vaultConfigured = !nextSession ? null : accountChanged ? null : prev.vaultConfigured;
     const syncError = !nextSession ? null : accountChanged ? null : prev.syncError;
     const sync = computeSyncDerived(nextSession, vaultConfigured, syncError);
     return {
       ...prev,
       session: nextSession,
+      ...(accountChanged && { loadingHosts: false, lastHostsError: null }),
+      hostsAccountId: accountChanged ? null : (prev.hostsAccountId ?? null),
       hosts: accountChanged || (!nextSession && !prev.hostStatus?.bound) ? [] : prev.hosts,
       vaultConfigured,
       ...sync,
@@ -240,7 +276,11 @@ export function broadcastCloudAuthUpdated(detail: BroadcastCloudAuthDetail = {})
     };
   });
   if (!detail.silentEvent && typeof window !== "undefined") {
-    window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail }));
+    window.dispatchEvent(
+      new CustomEvent("ramulus:cloud-auth-updated", {
+        detail: { ...detail, ...(detail.session !== undefined && { session: nextSession }) },
+      }),
+    );
   }
 }
 
@@ -258,14 +298,21 @@ export function clearPendingCloudAuthNotices(): void {
 }
 
 export function setCloudHostStatusSnapshot(hostStatus: CloudBindingStatus | null): void {
-  if (hostStatus && !hostStatus.bound && loadStoredCloudSession()?.hostManaged) {
-    broadcastCloudAuthUpdated({ session: null });
+  ++statusRead;
+  const changed =
+    snapshot.hostStatus?.binding?.revision !== hostStatus?.binding?.revision ||
+    snapshot.hostStatus?.controlPlaneUrl !== hostStatus?.controlPlaneUrl ||
+    snapshot.hostStatus?.user?.id !== hostStatus?.user?.id;
+  if (changed) {
+    lastDirectoryRefreshAt = 0;
+    directoryRefreshInFlight = null;
   }
   setSnapshot((prev) => {
     if (
       prev.hostStatus === hostStatus ||
       (prev.hostStatus &&
         hostStatus &&
+        !changed &&
         prev.hostStatus.enabled === hostStatus.enabled &&
         prev.hostStatus.bound === hostStatus.bound &&
         prev.hostStatus.controlPlaneUrl === hostStatus.controlPlaneUrl &&
@@ -280,22 +327,59 @@ export function setCloudHostStatusSnapshot(hostStatus: CloudBindingStatus | null
     return {
       ...prev,
       hostStatus,
-      hosts: !prev.session && !hostStatus?.bound ? [] : prev.hosts,
+      ...(changed && { hostsAccountId: null, loadingHosts: false, lastHostsError: null }),
+      hosts: changed || (!prev.session && !hostStatus?.bound) ? [] : prev.hosts,
     };
   });
+}
+
+export async function readCloudHostStatus(client: Pick<HostClient, "getCloudAccount">, current = () => true) {
+  const id = ++statusRead;
+  const status = await client.getCloudAccount?.();
+  if (status && id === statusRead && current()) setCloudHostStatusSnapshot(status);
+}
+
+export function matchingCloudBinding(
+  status: CloudBindingStatus | null,
+  session: StoredCloudSession | null,
+): CloudBindingGuard | undefined {
+  const expected = status?.binding;
+  if (
+    !expected ||
+    !status.bound ||
+    !status.user ||
+    expected.accountId !== status.user.id ||
+    expected.controlPlaneUrl !== status.controlPlaneUrl
+  )
+    return;
+  if (session && (session.user.id !== expected.accountId || session.controlPlaneUrl !== expected.controlPlaneUrl))
+    return;
+  return expected;
 }
 
 export function setCloudDirectoryHostsSnapshot(
   hosts: readonly CloudHostDirectoryEntry[],
   error: string | null = null,
+  hostsAccountId: string | null = null,
 ): void {
+  if (cloudLoginKey(snapshot.session) !== cloudLoginKey(loadStoredCloudSession())) {
+    broadcastCloudAuthUpdated({ silentEvent: true });
+    return;
+  }
   setSnapshot((prev) => {
-    if (!prev.loadingHosts && prev.lastHostsError === error && prev.hosts.length === 0 && hosts.length === 0) {
+    if (
+      !prev.loadingHosts &&
+      prev.lastHostsError === error &&
+      prev.hostsAccountId === hostsAccountId &&
+      prev.hosts.length === 0 &&
+      hosts.length === 0
+    ) {
       return prev;
     }
     return {
       ...prev,
       hosts,
+      hostsAccountId,
       loadingHosts: false,
       lastHostsError: error,
     };
@@ -308,6 +392,7 @@ export function setCloudSyncSnapshot(patch: {
 }): void {
   setSnapshot((prev) => {
     const session = loadStoredCloudSession();
+    if (cloudLoginKey(session) !== cloudLoginKey(prev.session)) return prev;
     const vaultConfigured = patch.vaultConfigured !== undefined ? patch.vaultConfigured : prev.vaultConfigured;
     const syncError = patch.syncError !== undefined ? patch.syncError : prev.syncError;
     const sync = computeSyncDerived(session, vaultConfigured, syncError);
@@ -325,20 +410,21 @@ export function setCloudSyncSnapshot(patch: {
 export async function ensureFreshCloudSession(
   cloudClient?: CloudClient,
   signal?: AbortSignal,
-): Promise<CloudSessionTokens | null> {
+): Promise<StoredCloudSession | null> {
   const cur = loadStoredCloudSession();
-  if (!cur) return null;
+  if (!cur || (cloudClient && cur.controlPlaneUrl !== cloudClient.controlPlaneUrl)) return null;
   if (cur.expiresAt > Date.now() + 60_000) return cur;
-  const controlPlaneUrl = snapshot.hostStatus?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
   const cloud =
     cloudClient ??
     createCloudClient({
-      controlPlaneUrl,
-      ...(nightlyAccount ? { distribution: "nightly" as const } : {}),
+      controlPlaneUrl: normalizeCloudOrigin(cur.controlPlaneUrl),
+      ...(accountDistribution === "nightly" ? { distribution: "nightly" as const } : {}),
     });
+  const latestLogin = () => {
+    const latest = loadStoredCloudSession();
+    return cloudLoginKey(latest) === cloudLoginKey(cur) ? latest : null;
+  };
   try {
-    // Bound Desktop and its Host share one rotating login. Only the Host may spend
-    // its refresh token. An unrelated browser / mobile login rotates independently.
     const local = localSessionHost?.localCloudAccess;
     const access =
       cur.sessionId && local
@@ -352,32 +438,70 @@ export async function ensureFreshCloudSession(
             signal,
           )
         : null;
-    if (!access && cur.hostManaged) return null;
-    if (access && access.sessionId !== cur.sessionId) return null;
+    const before = latestLogin();
+    if (!before || (!access && before.hostManaged)) return null;
+    if (before.refreshRevision !== cur.refreshRevision || before.refreshToken !== cur.refreshToken)
+      return before.expiresAt > Date.now() ? before : null;
     const refreshed = access
       ? { ...access, refreshToken: cur.refreshToken, hostManaged: true as const }
       : await cloud.refreshSession(cur.refreshToken, signal);
-    const latest = loadStoredCloudSession();
-    if (!latest || latest.user.id !== cur.user.id || refreshed.user.id !== cur.user.id) return null;
-    // The SDK may already have persisted its own successful rotation.
-    if (latest.refreshToken !== cur.refreshToken && latest.refreshToken !== refreshed.refreshToken) {
-      return cur.sessionId && cur.sessionId === latest.sessionId && latest.expiresAt > Date.now() ? latest : null;
+    const latest = latestLogin();
+    if (
+      !latest ||
+      refreshed.user.id !== cur.user.id ||
+      refreshed.entitlements.accountId !== cur.user.id ||
+      (cur.sessionId && refreshed.sessionId !== cur.sessionId)
+    )
+      return null;
+    if (latest.refreshRevision !== cur.refreshRevision || latest.refreshToken !== cur.refreshToken) {
+      broadcastCloudAuthUpdated({ silentEvent: true });
+      return latest.expiresAt > Date.now() ? latest : null;
     }
-    broadcastCloudAuthUpdated({ session: refreshed, silentEvent: true });
-    return refreshed;
+    if (!access && latest.hostManaged) return null;
+    broadcastCloudAuthUpdated({
+      session: {
+        ...refreshed,
+        controlPlaneUrl: cloud.controlPlaneUrl,
+        loginId: cur.loginId,
+        refreshRevision: (cur.refreshRevision ?? 0) + 1,
+      },
+      silentEvent: true,
+    });
+    return loadStoredCloudSession();
   } catch (error) {
-    const latest = loadStoredCloudSession();
-    if (!latest || latest.user.id !== cur.user.id) return null;
-    if (latest.refreshToken !== cur.refreshToken) {
-      return cur.sessionId && cur.sessionId === latest.sessionId && latest.expiresAt > Date.now() ? latest : null;
-    }
+    const latest = latestLogin();
+    if (!latest) return null;
+    if (latest.refreshRevision !== cur.refreshRevision || latest.refreshToken !== cur.refreshToken)
+      return latest.expiresAt > Date.now() ? latest : null;
     if (error instanceof Error && "status" in error && error.status === 401) {
-      if ("code" in error && error.code === "unauthorized" && localSessionHost?.localCloudAccess) return null;
-      broadcastCloudAuthUpdated({ session: null });
+      // An uncertain rotation is fenced in storage. Do not erase another tab's result.
+      if (!latest.refreshPending && !latest.hostManaged && !localSessionHost?.localCloudAccess)
+        broadcastCloudAuthUpdated({ session: null });
       return null;
     }
     return latest.expiresAt > Date.now() ? latest : null;
   }
+}
+
+/** Pair only a directory entry still owned by the login that rendered it. */
+export async function freshDirectorySession(
+  viewed: CloudAccountSnapshot,
+  entry: CloudHostDirectoryEntry,
+  cloud?: CloudClient,
+) {
+  const current = () =>
+    isCurrentCloudLogin(viewed.session, cloud?.controlPlaneUrl) &&
+    snapshot.hostStatus?.binding?.revision === viewed.hostStatus?.binding?.revision &&
+    snapshot.hosts.some(
+      (row) =>
+        row.hostId === entry.hostId &&
+        row.dataEpoch === entry.dataEpoch &&
+        row.hostPublicKey === entry.hostPublicKey &&
+        row.boundAt === entry.boundAt,
+    );
+  if (!current()) return null;
+  const fresh = await ensureFreshCloudSession(cloud);
+  return current() ? fresh : null;
 }
 
 /**
@@ -385,42 +509,72 @@ export async function ensureFreshCloudSession(
  * Eliminates duplicate bind races between OAuth deep-link handlers and Settings cards.
  */
 export async function bindLocalHostToCloudOnce(
-  hostClient: Pick<HostClient, "bindCloudAccount" | "localCloudAccess">,
+  hostClient: Pick<HostClient, "bindCloudAccount" | "localCloudAccess" | "getCloudAccount">,
   session: CloudSessionTokens,
   controlPlaneUrl?: string | null,
 ): Promise<CloudBindingStatus | null> {
-  if (!hostClient.bindCloudAccount) return null;
-  if (hostBindInFlight) return hostBindInFlight;
+  // Web and mobile keep independent logins. Only a trusted local client can
+  // delegate the refresh credential and later prove ownership to that Host.
+  const bind = hostClient.bindCloudAccount;
   const stored = loadStoredCloudSession();
-  if (stored?.hostManaged && stored.refreshToken === session.refreshToken) return snapshot.hostStatus;
-  const origin = controlPlaneUrl ?? snapshot.hostStatus?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
-  hostBindInFlight = hostClient
-    .bindCloudAccount({
-      controlPlaneUrl: origin,
-      accessToken: session.accessToken,
-      refreshToken: session.refreshToken,
-      expiresAt: session.expiresAt,
-      user: session.user,
-      entitlements: session.entitlements,
-      entitlementsJwt: session.entitlementsJwt,
-    })
-    .then((status) => {
+  if (
+    !bind ||
+    !hostClient.localCloudAccess ||
+    !stored?.sessionId ||
+    stored.sessionId !== session.sessionId ||
+    stored.user.id !== session.user.id ||
+    stored.refreshToken !== session.refreshToken ||
+    stored.refreshPending ||
+    (controlPlaneUrl && normalizeCloudOrigin(controlPlaneUrl) !== stored.controlPlaneUrl)
+  )
+    return null;
+  const key = cloudLoginKey(stored);
+  if (!key) return null;
+  const pending = hostBinds.get(key);
+  if (pending) return pending;
+  if (stored.hostManaged) return matchingCloudBinding(snapshot.hostStatus, stored) ? snapshot.hostStatus : null;
+  const work = (async () => {
+    const status = snapshot.hostStatus ?? (await hostClient.getCloudAccount?.());
+    const expectedBinding = status?.binding;
+    if (!expectedBinding) return null;
+    const saved = await withCloudStorageWrite(`ramulus.cloud.rotation:${key}`, () => {
       const latest = loadStoredCloudSession();
       if (
-        status.bound &&
-        hostClient.localCloudAccess &&
-        session.sessionId &&
-        latest?.refreshToken === session.refreshToken
-      ) {
-        saveStoredCloudSession({ ...latest, hostManaged: true });
-      }
-      setCloudHostStatusSnapshot(status);
-      return status;
-    })
-    .finally(() => {
-      hostBindInFlight = null;
+        !latest ||
+        cloudLoginKey(latest) !== key ||
+        latest.refreshToken !== stored.refreshToken ||
+        latest.hostManaged ||
+        latest.refreshPending ||
+        (status.bound && !matchingCloudBinding(status, latest))
+      )
+        return null;
+      // Transfer ownership *before* the request. A lost response is never a reason
+      // for the renderer to try the same credential at the public token endpoint.
+      saveStoredCloudSession({ ...latest, hostManaged: true });
+      return loadStoredCloudSession();
     });
-  return hostBindInFlight;
+    if (!saved?.hostManaged || cloudLoginKey(saved) !== key || !isCurrentCloudLogin(saved)) return null;
+    const result = await bind({
+      expectedBinding,
+      controlPlaneUrl: saved.controlPlaneUrl,
+      accessToken: saved.accessToken,
+      refreshToken: saved.refreshToken,
+      expiresAt: saved.expiresAt,
+      user: saved.user,
+      entitlements: saved.entitlements,
+      entitlementsJwt: saved.entitlementsJwt,
+    });
+    if (
+      !isCurrentCloudLogin(saved) ||
+      !matchingCloudBinding(result, saved) ||
+      (snapshot.hostStatus?.binding && snapshot.hostStatus.binding.revision !== expectedBinding.revision)
+    )
+      return null;
+    setCloudHostStatusSnapshot(result);
+    return result;
+  })().finally(() => hostBinds.delete(key));
+  hostBinds.set(key, work);
+  return work;
 }
 
 /**
@@ -437,91 +591,279 @@ export async function refreshCloudDirectoryAndHeal(
     distribution?: "nightly" | undefined;
   } = {},
 ): Promise<CloudHostDirectoryEntry[]> {
-  if (directoryRefreshInFlight) return directoryRefreshInFlight;
-  const curSession = loadStoredCloudSession();
-  const boundOnHost = Boolean(snapshot.hostStatus?.bound);
-  if (!curSession && !boundOnHost) {
+  const login = loadStoredCloudSession();
+  const loginKey = cloudLoginKey(login);
+  if (loginKey !== cloudLoginKey(snapshot.session)) broadcastCloudAuthUpdated({ silentEvent: true });
+  const guarded = matchingCloudBinding(snapshot.hostStatus, login);
+  const binding = !login && guarded?.revision === withdrawnDirectoryRevision ? undefined : guarded;
+  const origin = login?.controlPlaneUrl ?? binding?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
+  if ((!login && !binding) || (options.cloudClient && login && options.cloudClient.controlPlaneUrl !== origin)) {
     setCloudDirectoryHostsSnapshot([], null);
     return [];
   }
-
-  const controlPlaneUrl = snapshot.hostStatus?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
-  const distribution = options.distribution ?? (nightlyAccount ? "nightly" : undefined);
+  const revision = snapshot.hostStatus?.binding?.revision;
+  const key = JSON.stringify([origin, loginKey, revision]);
+  if (directoryRefreshInFlight?.key === key) return directoryRefreshInFlight.promise;
+  const current = () =>
+    cloudLoginKey(loadStoredCloudSession()) === loginKey &&
+    snapshot.hostStatus?.binding?.revision === revision &&
+    !options.signal?.aborted;
+  const distribution = options.distribution ?? (accountDistribution === "nightly" ? "nightly" : undefined);
   const cloud =
-    options.cloudClient ?? createCloudClient({ controlPlaneUrl, ...(distribution ? { distribution } : {}) });
-
+    options.cloudClient ?? createCloudClient({ controlPlaneUrl: origin, ...(distribution && { distribution }) });
   setSnapshot((prev) => ({ ...prev, loadingHosts: true }));
-  directoryRefreshInFlight = (async () => {
+  const promise = (async () => {
     try {
       let list: CloudHostDirectoryEntry[] | null = null;
-      if (curSession) {
+      let directoryOwner: string | null = null;
+      if (login) {
         const fresh = await ensureFreshCloudSession(cloud, options.signal);
+        if (!current()) return [];
         if (fresh) {
           list = await cloud.listHosts(fresh.accessToken, options.signal);
+          if (!current()) return [];
+          directoryOwner = fresh.user.id;
           if (
             options.alsoProbeVault &&
-            !loadStoredSyncKey(fresh.user.id, distribution ? { distribution } : undefined)
+            !loadStoredSyncKey(fresh.user.id, {
+              distribution: distribution ?? accountDistribution,
+              controlPlaneUrl: origin,
+            })
           ) {
             void cloud
               .getSyncVault(fresh.accessToken, options.signal)
               .then((st) => {
-                if (loadStoredCloudSession()?.user.id === fresh.user.id)
-                  setCloudSyncSnapshot({ vaultConfigured: Boolean(st.configured && st.vault) });
+                if (current()) setCloudSyncSnapshot({ vaultConfigured: Boolean(st.configured && st.vault) });
               })
               .catch(() => {});
           }
         }
       }
-      if (!list && boundOnHost && hostStore.client.listCloudAccountHosts) {
-        list = await hostStore.client.listCloudAccountHosts(options.signal);
+      if (!list && binding && hostStore.client.listCloudAccountHosts && current()) {
+        list = await hostStore.client.listCloudAccountHosts(options.signal, binding);
       }
-      if (curSession?.user.id !== loadStoredCloudSession()?.user.id) {
-        setSnapshot((prev) => ({ ...prev, loadingHosts: false }));
-        return [];
-      }
+      if (!current()) return [];
       const resolved = list ?? [];
       lastDirectoryRefreshAt = Date.now();
-      setCloudDirectoryHostsSnapshot(resolved, null);
-      if (resolved.length > 0) {
-        void hostStore.directory?.reconcileCloudHostRoutes?.(resolved).catch(() => {});
-      }
+      setCloudDirectoryHostsSnapshot(resolved, null, directoryOwner);
+      if (resolved.length) void hostStore.directory?.reconcileCloudHostRoutes?.(resolved, current).catch(() => {});
       return resolved;
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setSnapshot((prev) => ({ ...prev, loadingHosts: false, lastHostsError: msg }));
+      if (!current()) return [];
+      const conflict = err instanceof Error && "code" in err && err.code === "cloud_binding_changed";
+      const message = err instanceof Error ? err.message : String(err);
+      if (conflict) {
+        lastDirectoryRefreshAt = 0;
+        setCloudDirectoryHostsSnapshot([], message);
+      } else {
+        setSnapshot((prev) => ({ ...prev, loadingHosts: false, lastHostsError: message }));
+      }
       return [...snapshot.hosts];
-    } finally {
-      directoryRefreshInFlight = null;
     }
-  })();
-  return directoryRefreshInFlight;
+  })().finally(() => {
+    if (directoryRefreshInFlight?.promise === promise) {
+      directoryRefreshInFlight = null;
+      if (snapshot.loadingHosts) setSnapshot((prev) => ({ ...prev, loadingHosts: false }));
+    }
+  });
+  directoryRefreshInFlight = { key, promise };
+  return promise;
 }
 
-/** Signs out of Ramulus Cloud on this device, clearing sync key + revoking cloud session + optionally unbinding local Host. */
+export interface CloudActionResult {
+  cloud: "confirmed" | "unknown" | "skipped" | "changed";
+  local: "confirmed" | "unknown" | "skipped";
+  host: "confirmed" | "unknown" | "skipped";
+  directory: "confirmed" | "unknown" | "skipped";
+}
+function actionResult(cloud: CloudActionResult["cloud"]): CloudActionResult {
+  return { cloud, local: "skipped", host: "skipped", directory: "skipped" };
+}
+
+/** Neither the tokens nor a mutable reference to the session belong in confirmation state. */
+export function captureCloudTarget(
+  cloud: CloudClient,
+  status: CloudBindingStatus | null,
+  login: StoredCloudSession | null,
+) {
+  return {
+    origin: cloud.controlPlaneUrl,
+    accountId: login?.user.id,
+    login: cloudLoginKey(login),
+    revision: status?.binding?.revision,
+    binding: matchingCloudBinding(status, login),
+  };
+}
+type CloudTarget = ReturnType<typeof captureCloudTarget>;
+
+export function cloudTargetCurrent(target: CloudTarget, cloud: CloudClient): boolean {
+  const session = loadStoredCloudSession();
+  return (
+    target.origin === cloud.controlPlaneUrl &&
+    (!session || session.controlPlaneUrl === target.origin) &&
+    target.login === cloudLoginKey(session) &&
+    target.revision === snapshot.hostStatus?.binding?.revision
+  );
+}
+
+type ActionHost = Pick<HostClient, "unbindCloudAccount" | "getCloudAccount">;
+
+function clearConfirmedLogin(
+  target: CloudTarget,
+  result: CloudActionResult,
+  distribution?: "stable" | "beta" | "nightly",
+) {
+  return withCloudStorageWrite("ramulus.cloud.login", () => {
+    const login = loadStoredCloudSession();
+    if (!login || target.login !== cloudLoginKey(login)) return;
+    saveStoredSyncKey(login.user.id, null, {
+      distribution: distribution ?? accountDistribution,
+      controlPlaneUrl: target.origin,
+    });
+    if (target.login !== cloudLoginKey(loadStoredCloudSession())) return;
+    broadcastCloudAuthUpdated({ session: null });
+    result.local = loadStoredCloudSession() ? "unknown" : "confirmed";
+  }).catch(() => {
+    result.local = "unknown";
+  });
+}
+
+async function finishCloudSignOut(
+  target: CloudTarget,
+  cloud: CloudClient,
+  host: ActionHost | undefined,
+  result: CloudActionResult,
+  revokeRemote: boolean,
+  distribution?: "stable" | "beta" | "nightly",
+) {
+  if (result.local === "skipped") await clearConfirmedLogin(target, result, distribution);
+  const current = () =>
+    target.origin === cloud.controlPlaneUrl &&
+    target.revision === snapshot.hostStatus?.binding?.revision &&
+    (result.local === "confirmed"
+      ? !loadStoredCloudSession()
+      : target.login === cloudLoginKey(loadStoredCloudSession()));
+  if (target.binding && host?.unbindCloudAccount && current()) {
+    try {
+      const status = await host.unbindCloudAccount({ expectedBinding: target.binding, revokeRemote });
+      result.host = !status.bound ? "confirmed" : "unknown";
+      result.directory = status.remoteRevocation ?? (revokeRemote ? "unknown" : "skipped");
+      if (current()) setCloudHostStatusSnapshot(status);
+    } catch {
+      result.host = "unknown";
+      if (revokeRemote) result.directory = "unknown";
+    }
+  }
+  return result;
+}
+
 export async function signOutCloudAccount(
-  hostClient?: Pick<HostClient, "unbindCloudAccount">,
+  host?: ActionHost,
   options: {
-    revokeRemoteHost?: boolean | undefined;
-    cloudClient?: CloudClient | undefined;
-    distribution?: "nightly" | undefined;
+    target?: CloudTarget;
+    revokeRemoteHost?: boolean;
+    cloudClient?: CloudClient;
+    distribution?: "stable" | "beta" | "nightly";
   } = {},
-): Promise<void> {
-  const cur = loadStoredCloudSession();
-  const controlPlaneUrl = snapshot.hostStatus?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL;
-  const distribution = options.distribution ?? (nightlyAccount ? "nightly" : undefined);
+): Promise<CloudActionResult> {
+  const login = loadStoredCloudSession();
   const cloud =
-    options.cloudClient ?? createCloudClient({ controlPlaneUrl, ...(distribution ? { distribution } : {}) });
-  if (cur) {
-    saveStoredSyncKey(cur.user.id, null, distribution ? { distribution } : undefined);
-    await cloud.logout(cur.accessToken, cur.hostManaged ? undefined : cur.refreshToken).catch(() => {});
+    options.cloudClient ??
+    createCloudClient({
+      controlPlaneUrl:
+        login?.controlPlaneUrl ?? snapshot.hostStatus?.controlPlaneUrl ?? DEFAULT_CLOUD_CONTROL_PLANE_URL,
+    });
+  const target = options.target ?? captureCloudTarget(cloud, snapshot.hostStatus, login);
+  if (!cloudTargetCurrent(target, cloud)) return actionResult("changed");
+  const result = actionResult("skipped");
+  if (login) {
+    // Revoke this window's authority immediately, even if Cloud is offline.
+    await clearConfirmedLogin(target, result, options.distribution);
+    try {
+      await cloud.logout(login.accessToken, login.hostManaged || login.refreshPending ? undefined : login.refreshToken);
+      result.cloud = "confirmed";
+    } catch {
+      result.cloud = "unknown";
+    }
   }
-  if (snapshot.hostStatus?.bound && hostClient?.unbindCloudAccount) {
-    const st = await hostClient
-      .unbindCloudAccount({ revokeRemote: options.revokeRemoteHost ?? true })
-      .catch(() => null);
-    if (st) setCloudHostStatusSnapshot(st);
+  return finishCloudSignOut(target, cloud, host, result, options.revokeRemoteHost ?? true, options.distribution);
+}
+
+const pendingDeletionPrefix = "ramulus.cloud.delete.pending:";
+
+function subscribePendingDeletion(listener: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key === null || event.key.startsWith(pendingDeletionPrefix)) listener();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
+}
+
+// A sibling window can start a deletion without changing the current login.
+export function useCloudDeletePending(target: CloudTarget) {
+  return useSyncExternalStore(
+    subscribePendingDeletion,
+    () => cloudDeletePending(target),
+    () => false,
+  );
+}
+
+export function cloudDeletePending(target: CloudTarget) {
+  try {
+    return !!target.login && !!globalThis.localStorage?.getItem(pendingDeletionPrefix + target.login);
+  } catch {
+    return true;
   }
-  broadcastCloudAuthUpdated({ session: null });
+}
+
+export async function deleteConfirmedCloudAccount(
+  target: CloudTarget,
+  cloud: CloudClient,
+  host?: ActionHost,
+  distribution?: "stable" | "beta" | "nightly",
+): Promise<CloudActionResult> {
+  const changed = () => actionResult("changed");
+  if (!target.accountId || !target.login || !cloudTargetCurrent(target, cloud)) return changed();
+  const pendingKey = pendingDeletionPrefix + target.login;
+  if (cloudDeletePending(target)) return actionResult("unknown");
+  const fresh = await ensureFreshCloudSession(cloud);
+  const current = () =>
+    cloudTargetCurrent(target, cloud) && loadStoredCloudSession()?.accessToken === fresh?.accessToken;
+  if (!fresh || !current()) return changed();
+  // Verify the exact bearer at the selected service before issuing a self-delete.
+  // Older services which cannot prove its subject fail closed here.
+  const verified = await cloud.getAccount(fresh.accessToken);
+  if (verified.user.id !== target.accountId || verified.entitlements.accountId !== target.accountId || !current())
+    return changed();
+  if (target.revision && host?.getCloudAccount) {
+    const status = await host.getCloudAccount();
+    if (!current() || status.binding?.revision !== target.revision) return changed();
+  }
+  const blocked = await withCloudStorageWrite(pendingKey, () => {
+    if (cloudDeletePending(target)) return actionResult("unknown");
+    if (!current()) return changed();
+    globalThis.localStorage?.setItem(pendingKey, "1");
+    if (globalThis.localStorage?.getItem(pendingKey) !== "1") return changed();
+    if (!current()) {
+      globalThis.localStorage?.removeItem(pendingKey);
+      return changed();
+    }
+    return null;
+  });
+  if (blocked) return blocked;
+  if (!current()) {
+    globalThis.localStorage?.removeItem(pendingKey);
+    return changed();
+  }
+  try {
+    const response = await cloud.deleteAccount(fresh.accessToken, undefined, target.accountId);
+    if (response.ok !== true || response.deletedAccountId !== target.accountId) return actionResult("unknown");
+  } catch {
+    return actionResult("unknown");
+  }
+  const result = await finishCloudSignOut(target, cloud, host, actionResult("confirmed"), false, distribution);
+  if (result.local !== "unknown") globalThis.localStorage?.removeItem(pendingKey);
+  return result;
 }
 
 /**
@@ -531,10 +873,15 @@ export async function signOutCloudAccount(
  * 3. Keeps reactive store synced across cross-tab `storage` events and `ramulus:cloud-auth-updated` / `ramulus:cloud-sync-updated`.
  * Strictly zero outbound traffic when signed out and unbound.
  */
-export function useCloudDirectoryRouteHealing(hostStore: HostStore, isRemoteOnly: boolean, nightly = false): void {
+export function useCloudDirectoryRouteHealing(
+  hostStore: HostStore,
+  isRemoteOnly: boolean,
+  distribution = cloudDistribution(),
+): void {
   useEffect(() => {
-    if (nightlyAccount !== nightly) {
-      nightlyAccount = nightly;
+    const nightly = distribution === "nightly";
+    if (accountDistribution !== distribution) {
+      accountDistribution = distribution;
       setCloudSyncSnapshot({});
     }
     let disposed = false;
@@ -543,10 +890,9 @@ export function useCloudDirectoryRouteHealing(hostStore: HostStore, isRemoteOnly
     const hydrateHostBinding = async () => {
       if (isRemoteOnly || !hostStore.client.getCloudAccount) return;
       try {
-        const st = await hostStore.client.getCloudAccount();
+        await readCloudHostStatus(hostStore.client, () => !disposed);
         if (!disposed) {
-          setCloudHostStatusSnapshot(st);
-          if (st.bound || loadStoredCloudSession()) {
+          if (snapshot.hostStatus?.bound || loadStoredCloudSession()) {
             void refreshCloudDirectoryAndHeal(hostStore, {
               alsoProbeVault: true,
               ...(nightly ? { distribution: "nightly" as const } : {}),
@@ -573,6 +919,13 @@ export function useCloudDirectoryRouteHealing(hostStore: HostStore, isRemoteOnly
       if (disposed) return;
       void hydrateHostBinding();
       if (isRemoteOnly && loadStoredCloudSession()) {
+        // Opening Account from a device link may finish both reads before the deferred boot.
+        if (
+          getRecentCloudDirectoryHosts(2500) &&
+          !snapshot.lastHostsError &&
+          (snapshot.vaultConfigured !== null || snapshot.syncState === "unlocked")
+        )
+          return;
         void refreshCloudDirectoryAndHeal(hostStore, {
           alsoProbeVault: true,
           ...(nightly ? { distribution: "nightly" as const } : {}),
@@ -587,7 +940,7 @@ export function useCloudDirectoryRouteHealing(hostStore: HostStore, isRemoteOnly
 
     const onAuthUpdated = (ev: Event) => {
       const detail = (ev as CustomEvent<BroadcastCloudAuthDetail>).detail ?? {};
-      broadcastCloudAuthUpdated({ ...detail, silentEvent: true });
+      broadcastCloudAuthUpdated({ error: detail.error, linked: detail.linked, silentEvent: true });
       if (loadStoredCloudSession() || snapshot.hostStatus?.bound) {
         void refreshCloudDirectoryAndHeal(hostStore, {
           alsoProbeVault: true,
@@ -602,7 +955,7 @@ export function useCloudDirectoryRouteHealing(hostStore: HostStore, isRemoteOnly
 
     const onStorage = (ev: StorageEvent) => {
       if (!ev.key || ev.key.startsWith("ramulus.cloud.")) {
-        broadcastCloudAuthUpdated({ session: loadStoredCloudSession(), silentEvent: true });
+        broadcastCloudAuthUpdated({ silentEvent: true });
       }
     };
 
@@ -634,14 +987,16 @@ export function useCloudDirectoryRouteHealing(hostStore: HostStore, isRemoteOnly
         document.removeEventListener("visibilitychange", onVisibility);
       }
     };
-  }, [hostStore, isRemoteOnly, nightly]);
+  }, [hostStore, isRemoteOnly, distribution]);
 }
 
 /** Test-only helper to reset module state cleanly between vitest cases. */
 export function resetCloudAccountStateForTest(): void {
-  nightlyAccount = false;
+  accountDistribution = cloudDistribution();
   localSessionHost = undefined;
-  hostBindInFlight = null;
+  hostBinds.clear();
+  withdrawnDirectoryRevision = undefined;
+  ++statusRead;
   directoryRefreshInFlight = null;
   lastDirectoryRefreshAt = 0;
   snapshot = createInitialSnapshot();

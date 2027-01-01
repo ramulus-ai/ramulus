@@ -1,57 +1,61 @@
-// Thin Companion adapter over the shared `<ApprovalRequestCard>` primitive (zero duplicate approval chrome).
-import { type ApprovalRiskTier, type CompanionPendingPermission, classifyApprovalRisk } from "@ramulus/core";
+// Tool approvals use the shared card. Native confirmations only acknowledge the user's own action.
+import {
+  type ApprovalRiskTier,
+  type CompanionPendingPermission,
+  classifyApprovalRisk,
+  redactApprovalText,
+} from "@ramulus/core";
 import { useMemo, useState } from "react";
 import { formatUserError } from "../errors.ts";
+import type { CommandOutcome } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { type ApprovalActionOption, ApprovalRequestCard } from "../ui/ApprovalRequestCard.tsx";
-import type { MenuItem } from "../ui/overlays.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
-import { approvalGuidanceKey } from "../workbench/model/approval-guidance.ts";
+import { approvalGuidanceKey, approvalReason, approvalSummary } from "../workbench/model/approval-guidance.ts";
+import { companionActionError } from "./companion-failure.ts";
 
 export interface CompanionPermissionCardProps {
   permission: CompanionPendingPermission;
   compact?: boolean;
-  onAnswer: (turnId: string, requestId: string, decision: "allow" | "allow_always" | "deny") => Promise<unknown>;
-  onUpgradeAndApprove?: ((turnId: string, requestId: string) => Promise<unknown>) | undefined;
+  onAnswer: (turnId: string, requestId: string, decision: "allow" | "deny") => Promise<CommandOutcome | void>;
 }
 
 const VALID_TIERS = new Set<ApprovalRiskTier>(["read", "write", "execute", "high_risk"]);
 
-export function CompanionPermissionCard({
-  permission,
-  compact = false,
-  onAnswer,
-  onUpgradeAndApprove,
-}: CompanionPermissionCardProps) {
+export function CompanionPermissionCard({ permission, compact = false, onAnswer }: CompanionPermissionCardProps) {
   const t = useT();
   const api = useShell();
-  const [busy, setBusy] = useState<"allow" | "allow_always" | "deny" | "upgrade_full" | null>(null);
+  const [busy, setBusy] = useState<"allow" | "deny" | null>(null);
 
   const risk = useMemo(
     () =>
-      permission.risk ??
-      classifyApprovalRisk({
-        title: permission.action,
-        detail: permission.command || permission.detail || undefined,
-      }),
-    [permission.action, permission.command, permission.detail, permission.risk],
+      permission.confirmation
+        ? null
+        : (permission.risk ??
+          classifyApprovalRisk({
+            title: permission.action,
+            command: permission.command,
+            detail: permission.detail,
+          })),
+    [permission.action, permission.command, permission.confirmation, permission.detail, permission.risk],
   );
 
-  const riskTier: ApprovalRiskTier = VALID_TIERS.has(risk.riskTier as ApprovalRiskTier)
-    ? (risk.riskTier as ApprovalRiskTier)
-    : "execute";
-  const summaryText = risk.summaryFallback || permission.action;
-  const command = permission.command || risk.command || null;
-  const techDetail = permission.detail || risk.technicalDetail || null;
-
-  const submit = async (decision: "allow" | "allow_always" | "deny") => {
+  const submit = async (decision: "allow" | "deny") => {
     if (busy) return;
     setBusy(decision);
     triggerHaptic(api.platform, api.ui, decision === "deny" ? "warning" : "selection");
     try {
-      await onAnswer(permission.turnId, permission.requestId, decision);
+      const outcome = await onAnswer(permission.turnId, permission.requestId, decision);
+      if (outcome && outcome.receipt?.status !== "accepted") {
+        const code = outcome.receipt?.error?.code;
+        const message =
+          code === "not_found" || code === "invalid_state"
+            ? t("companion.permission.unavailable")
+            : companionActionError(outcome, t);
+        api.overlays.toast(message, { kind: "err" });
+      }
     } catch (err) {
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
@@ -59,20 +63,46 @@ export function CompanionPermissionCard({
     }
   };
 
-  const submitUpgrade = async () => {
-    if (busy || !onUpgradeAndApprove) return;
-    setBusy("upgrade_full");
-    triggerHaptic(api.platform, api.ui, "success");
-    try {
-      await onUpgradeAndApprove(permission.turnId, permission.requestId);
-    } catch (err) {
-      api.overlays.toast(formatUserError(err, t), { kind: "err" });
-    } finally {
-      setBusy(null);
-    }
-  };
+  // Native confirmations may contain a one-time URL. Keep it selectable as plain
+  // text and separate the user's completion signal from tool permission grants.
+  if (!risk) {
+    const acceptLabel = /https?:\/\//iu.test(permission.detail ?? "") ? t("question.urlAccept") : t("common.confirm");
+    const target = permission.command || permission.risk?.command || permission.risk?.targetPaths?.join("\n");
+    return (
+      <section
+        className={`card ask approval-card companion-confirmation${compact ? " is-compact" : ""}`}
+        aria-label={t("companion.permission.title")}
+      >
+        <h5>{permission.action}</h5>
+        {permission.detail ? <p>{permission.detail}</p> : null}
+        {target && !permission.action.includes(target) && !permission.detail?.includes(target) ? (
+          <p className="mono">{redactApprovalText(target)}</p>
+        ) : null}
+        <div className="acts approval-acts">
+          {(["allow", "deny"] as const).map((decision) => (
+            <button
+              key={decision}
+              type="button"
+              className={`btn ${decision === "allow" ? "primary" : "approval-reject-btn"} ${compact ? "xs" : "sm"}`}
+              disabled={busy !== null}
+              aria-busy={busy === decision || undefined}
+              onClick={() => void submit(decision)}
+            >
+              {busy === decision ? <span className="spin" /> : null}
+              {decision === "allow" ? acceptLabel : t("question.urlDecline")}
+            </button>
+          ))}
+        </div>
+      </section>
+    );
+  }
 
-  const isHighRisk = riskTier === "high_risk";
+  const riskTier: ApprovalRiskTier = VALID_TIERS.has(risk.riskTier as ApprovalRiskTier)
+    ? (risk.riskTier as ApprovalRiskTier)
+    : "execute";
+  const summaryText = approvalSummary(risk, permission.action, t);
+  const command = risk.command || permission.command || null;
+  const techDetail = permission.detail || risk.technicalDetail || null;
   const actions: ApprovalActionOption[] = [
     {
       id: "allow",
@@ -94,52 +124,13 @@ export function CompanionPermissionCard({
       disabled: busy !== null,
       onClick: () => void submit("deny"),
     },
-    ...(permission.allowAlways
-      ? [
-          {
-            id: "allow_always",
-            label: t("companion.permission.allowAlways"),
-            hint: t("approval.optHint.allowAlways"),
-            icon: "checks" as const,
-            variant: "default" as const,
-            busy: busy === "allow_always",
-            disabled: busy !== null,
-            onClick: () => void submit("allow_always"),
-          },
-        ]
-      : []),
-    ...(onUpgradeAndApprove && !isHighRisk
-      ? [
-          {
-            id: "upgrade_full",
-            label: t("approval.upgradeFull"),
-            hint: t("approval.optHint.upgradeFull"),
-            icon: "unlock" as const,
-            variant: "default" as const,
-            busy: busy === "upgrade_full",
-            disabled: busy !== null,
-            onClick: () => void submitUpgrade(),
-          },
-        ]
-      : []),
   ];
-
-  const overflowActions: MenuItem[] =
-    onUpgradeAndApprove && isHighRisk
-      ? [
-          {
-            label: t("approval.upgradeFull"),
-            sub: t("approval.optHint.upgradeFull"),
-            icon: "unlock",
-            run: () => void submitUpgrade(),
-          },
-        ]
-      : [];
 
   return (
     <ApprovalRequestCard
       riskTier={riskTier}
       summary={summaryText}
+      reason={approvalReason(permission.detail, command)}
       guide={t(approvalGuidanceKey(riskTier))}
       command={command}
       targetPaths={risk.targetPaths}
@@ -147,7 +138,6 @@ export function CompanionPermissionCard({
       technicalDetail={techDetail !== command ? techDetail : null}
       compact={compact}
       actions={actions}
-      overflowActions={overflowActions.length > 0 ? overflowActions : undefined}
       onCopy={(text) => {
         void writeClipboardText(text).then((ok) => {
           if (ok) api.overlays.toast(t("msg.copied"));

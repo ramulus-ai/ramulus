@@ -1,7 +1,7 @@
 // High-performance virtualized PDF viewer with HTTP Range streaming, continuous & single-page modes,
 // LRU rendered page bitmap cache with zero-spinner progressive zoom/resize, smooth trackpad pinch preview,
 // concurrency-bounded priority render & thumbnail queues, deferred TextLayer, CSS.highlights search, and paper tint.
-import { useVirtualizer } from "@tanstack/react-virtual";
+import { observeElementOffset, useVirtualizer } from "@tanstack/react-virtual";
 import {
   GlobalWorkerOptions,
   getDocument,
@@ -12,6 +12,7 @@ import {
   TextLayer,
 } from "pdfjs-dist";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import "pdfjs-dist/web/pdf_viewer.css";
 import {
   type CSSProperties,
@@ -19,6 +20,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -33,6 +35,7 @@ import { isShellResizing, subscribeShellResizing } from "../../shell/resize-phas
 import { foldSubmenu, type MenuItem } from "../../ui/overlays.tsx";
 import { useViewportZoomPan } from "../../ui/use-viewport-zoom-pan.ts";
 import { useWheelSwipe } from "../../ui/use-wheel-swipe.ts";
+import { getFileViewState, setFileViewState } from "../model/file-sessions.ts";
 import { usePageHidden } from "../use-now.ts";
 import {
   observeNonZeroElementRect,
@@ -65,12 +68,15 @@ interface OutlineNode {
 }
 
 type PdfLayoutMode = "continuous" | "single";
+type WorkspaceFile = { ws: string; path: string };
 type PdfPaperTint = "original" | "sepia" | "dark";
 type PdfSidebarTab = "thumbs" | "outline";
 
 const PAGE_CACHE_LIMIT = 18;
 const THUMB_CACHE_LIMIT = 48;
 const PAGE_GAP_PX = 20;
+const PAGE_INSET_PX = 20;
+const READING_LINE = 0.42;
 const TEXT_LAYER_DELAY_MS = 110;
 const MAX_CONCURRENT_RENDERS = 2;
 const MAX_CONCURRENT_THUMBS = 1;
@@ -80,6 +86,11 @@ const MAX_CONTINUOUS_SCALE = 3.5;
 const docBitmapCache = new PdfBitmapCache(96 * 1024 * 1024, PAGE_CACHE_LIMIT);
 const docThumbCache = new WeakMap<PDFDocumentProxy, Map<string, string>>();
 const docTextCache = new WeakMap<PDFDocumentProxy, Map<number, string>>();
+
+function pageViewport(page: PDFPageProxy, scale: number, userRotation = 0) {
+  const rotation = ((((page.rotate ?? 0) + userRotation) % 360) + 360) % 360;
+  return page.getViewport({ scale, rotation });
+}
 
 /** Returns the closest cached bitmap for `(pageNumber, rotation)` at any scale so zooming never flashes blank/spinners. */
 function findNearestCachedBitmap(
@@ -303,37 +314,75 @@ class PdfRenderScheduler {
 export type PdfRangeReader = (
   range: { start: number; end: number },
   signal: AbortSignal,
-) => Promise<{ bytes: Uint8Array; totalSize: number }>;
+) => Promise<{ bytes: Uint8Array; totalSize: number; etag: string | null }>;
+
+class PdfChangedError extends Error {}
+
+// A signed ticket authorizes the path. The file at that path can still
+// change between GETs. Check the headers before buffering any response.
+function ticketRangeReader(url: string, length: number, etag: string): PdfRangeReader {
+  return async ({ start, end }, signal) => {
+    const response = await fetch(url, {
+      headers: { Range: `bytes=${start}-${end}` },
+      cache: "no-store",
+      redirect: "error",
+      signal,
+    });
+    const range = /^bytes (\d+)-(\d+)\/(\d+)$/i.exec(response.headers.get("content-range") ?? "");
+    if (
+      response.status !== 206 ||
+      !range ||
+      Number(range[1]) !== start ||
+      Number(range[2]) !== end ||
+      Number(range[3]) !== length ||
+      response.headers.get("etag") !== etag ||
+      Number(response.headers.get("content-length")) !== end - start + 1
+    ) {
+      void response.body?.cancel().catch(() => {});
+      if (response.status === 416 || (range && (Number(range[3]) !== length || response.headers.get("etag") !== etag)))
+        throw new PdfChangedError();
+      throw new Error("Invalid PDF range response");
+    }
+    return { bytes: new Uint8Array(await response.arrayBuffer()), totalSize: length, etag };
+  };
+}
 
 class CallbackPdfRangeTransport extends PDFDataRangeTransport {
   private readonly reader: PdfRangeReader;
-  private readonly onFailure: ((err: unknown) => void) | undefined;
+  private readonly onFailure: (err: unknown) => void;
+  private etag: string | null;
   private readonly controllers = new Set<AbortController>();
   private aborted = false;
 
-  constructor(length: number, reader: PdfRangeReader, onFailure?: (err: unknown) => void) {
+  constructor(length: number, etag: string | null, reader: PdfRangeReader, onFailure: (err: unknown) => void) {
     super(length, null, false);
+    this.etag = etag;
     this.reader = reader;
     this.onFailure = onFailure;
   }
 
-  override requestDataRange(begin: number, end: number): void {
+  override async requestDataRange(begin: number, end: number): Promise<void> {
     if (this.aborted) return;
     const ac = new AbortController();
     this.controllers.add(ac);
-    const inclusiveEnd = Math.max(begin, end - 1);
-    void this.reader({ start: begin, end: inclusiveEnd }, ac.signal)
-      .then((res) => {
-        if (!ac.signal.aborted && !this.aborted) this.onDataRange(begin, res.bytes);
-      })
-      .catch((err) => {
-        if (ac.signal.aborted || this.aborted) return;
-        this.abort();
-        this.onFailure?.(err);
-      })
-      .finally(() => {
-        this.controllers.delete(ac);
-      });
+    try {
+      if (!Number.isSafeInteger(begin) || !Number.isSafeInteger(end) || begin < 0 || end <= begin || end > this.length)
+        throw new Error("Invalid PDF range");
+      const res = await this.reader({ start: begin, end: end - 1 }, ac.signal);
+      if (ac.signal.aborted || this.aborted) return;
+      // Immutable attachments and artifacts may have no HEAD probe. Pin
+      // their first response too, before passing any bytes to PDF.js.
+      this.etag ??= res.etag;
+      if (!this.etag || res.etag !== this.etag || res.totalSize !== this.length) throw new PdfChangedError();
+      if (res.bytes.byteLength !== end - begin) throw new Error("Incomplete PDF range");
+      this.onDataRange(begin, res.bytes);
+    } catch (err) {
+      if (ac.signal.aborted || this.aborted) return;
+      this.abort();
+      this.onFailure(err);
+    } finally {
+      this.controllers.delete(ac);
+    }
   }
 
   override abort(): void {
@@ -347,8 +396,10 @@ class CallbackPdfRangeTransport extends PDFDataRangeTransport {
 
 export default function PdfPreview({
   file,
+  workspaceFile,
   streamUrl,
   streamSize,
+  streamEtag,
   readRange,
   name = "document.pdf",
   retry,
@@ -356,8 +407,10 @@ export default function PdfPreview({
   keyboardActive,
 }: {
   file?: Blob | null | undefined;
+  workspaceFile?: WorkspaceFile | undefined;
   streamUrl?: string | null | undefined;
   streamSize?: number | null | undefined;
+  streamEtag?: string | null | undefined;
   readRange?: PdfRangeReader | undefined;
   name?: string;
   retry?: (() => void) | undefined;
@@ -367,39 +420,66 @@ export default function PdfPreview({
   const t = useT();
   const [doc, setDoc] = useState<PDFDocumentProxy | null>(null);
   const [password, setPassword] = useState<PasswordRequest | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failure, setFailure] = useState<"changed" | "failed" | null>(null);
+  // An immutable artifact can be reopened with the very same reader and
+  // size. Its parent has no new probe or ticket to trigger a fresh open.
+  const [rangeAttempt, setRangeAttempt] = useState(0);
+  const retrySource =
+    readRange && !streamEtag && !workspaceFile
+      ? () => {
+          setRangeAttempt((n) => n + 1);
+          retry?.();
+        }
+      : retry;
 
+  // biome-ignore lint/correctness/useExhaustiveDependencies: rangeAttempt explicitly reopens an unchanged source
   useEffect(() => {
     let current = true;
     let loading: ReturnType<typeof getDocument> | undefined;
+    let range: CallbackPdfRangeTransport | undefined;
     let loadedDoc: PDFDocumentProxy | null = null;
     setDoc(null);
-    setFailed(false);
+    setFailure(null);
     setPassword(null);
 
+    const close = () => {
+      if (!current) return;
+      current = false;
+      range?.abort();
+      if (loadedDoc) {
+        docBitmapCache.clear(loadedDoc);
+        releaseDocThumbs(loadedDoc);
+      }
+      void loading?.destroy().catch(() => {});
+    };
+    const fail = (error: unknown) => {
+      if (!current) return;
+      close();
+      setDoc(null);
+      setPassword(null);
+      setFailure(error instanceof PdfChangedError ? "changed" : "failed");
+    };
+
     const openTask = async () => {
-      if (streamUrl) {
-        loading = getDocument({
-          url: streamUrl,
-          rangeChunkSize: 256 * 1024,
-          disableAutoFetch: true,
-          disableStream: false,
-          BinaryDataFactory: PdfAssets,
-          maxImageSize: 24_000_000,
-          enableXfa: false,
-        });
-      } else if (readRange && streamSize && streamSize > 0) {
-        const range = new CallbackPdfRangeTransport(streamSize, readRange, () => {
-          if (!current) return;
-          setFailed(true);
-          void loading?.destroy().catch(() => {});
-        });
+      const reader =
+        streamUrl && streamSize && streamEtag ? ticketRangeReader(streamUrl, streamSize, streamEtag) : readRange;
+      if (reader && streamSize && streamSize > 0) {
+        range = new CallbackPdfRangeTransport(streamSize, streamEtag ?? null, reader, fail);
         loading = getDocument({
           range,
           rangeChunkSize: 256 * 1024,
           disableAutoFetch: true,
           disableStream: true,
           useWorkerFetch: false,
+          BinaryDataFactory: PdfAssets,
+          maxImageSize: 24_000_000,
+          enableXfa: false,
+        });
+      } else if (streamUrl) {
+        // A legacy URL without a version can safely stream one response.
+        loading = getDocument({
+          url: streamUrl,
+          disableRange: true,
           BinaryDataFactory: PdfAssets,
           maxImageSize: 24_000_000,
           enableXfa: false,
@@ -425,29 +505,32 @@ export default function PdfPreview({
       if (current) {
         loadedDoc = pdf;
         setDoc(pdf);
-      } else {
-        void loading.destroy().catch(() => {});
       }
     };
 
-    void openTask().catch(() => {
-      if (current) setFailed(true);
-    });
-    return () => {
-      current = false;
-      if (loadedDoc) {
-        docBitmapCache.clear(loadedDoc);
-        releaseDocThumbs(loadedDoc);
-      }
-      void loading?.destroy().catch(() => {});
-    };
-  }, [file, readRange, streamSize, streamUrl]);
+    void openTask().catch(fail);
+    return close;
+  }, [file, rangeAttempt, readRange, streamEtag, streamSize, streamUrl]);
 
-  if (failed) return <PreviewStatus error={t("preview.pdfError")} retry={retry} />;
+  if (failure === "changed")
+    return (
+      <PreviewStatus
+        error={t("spec.conflictReload")}
+        extraActions={
+          retrySource && (
+            <button type="button" className="btn sm primary" onClick={retrySource}>
+              {t("file.reload")}
+            </button>
+          )
+        }
+      />
+    );
+  if (failure) return <PreviewStatus error={t("preview.pdfError")} retry={retrySource} />;
   if (doc) {
     return (
       <PdfReader
         doc={doc}
+        workspaceFile={workspaceFile}
         file={file}
         streamUrl={streamUrl}
         name={name}
@@ -483,6 +566,7 @@ export default function PdfPreview({
 
 function PdfReader({
   doc,
+  workspaceFile,
   file,
   streamUrl,
   name,
@@ -490,6 +574,7 @@ function PdfReader({
   keyboardActive,
 }: {
   doc: PDFDocumentProxy;
+  workspaceFile?: WorkspaceFile | undefined;
   file?: Blob | null | undefined;
   streamUrl?: string | null | undefined;
   name: string;
@@ -502,11 +587,19 @@ function PdfReader({
   const pageHidden = usePageHidden();
   const paused = tabHidden || pageHidden;
   const shell = useContext(ShellContext);
-  const [pageNumber, setPageNumber] = useState(1);
-  const [zoom, setZoom] = useState<PreviewZoom>("fit-width");
-  const [customScale, setCustomScale] = useState<number | null>(null);
-  const [rotation, setRotation] = useState(0);
-  const [layout, setLayout] = useState<PdfLayoutMode>("continuous");
+  // The keep-alive pool is intentionally small. Recover only the reading
+  // coordinates, and only if the PDF at this workspace path still matches.
+  const fingerprint = doc.fingerprints[1] ?? doc.fingerprints[0];
+  const [saved] = useState(() => {
+    if (!workspaceFile || !fingerprint) return;
+    const state = getFileViewState(workspaceFile.ws, workspaceFile.path)?.pdf;
+    if (state?.fingerprint === fingerprint && state.page >= 1 && state.page <= doc.numPages) return state;
+  });
+  const [pageNumber, setPageNumber] = useState(saved?.page ?? 1);
+  const [zoom, setZoom] = useState<PreviewZoom>(typeof saved?.zoom === "string" ? saved.zoom : "fit-width");
+  const [customScale, setCustomScale] = useState<number | null>(typeof saved?.zoom === "number" ? saved.zoom : null);
+  const [rotation, setRotation] = useState(saved?.rotation ?? 0);
+  const [layout, setLayout] = useState<PdfLayoutMode>(saved?.layout ?? "continuous");
   const [paper, setPaper] = useState<PdfPaperTint>("original");
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarTab, setSidebarTab] = useState<PdfSidebarTab>("thumbs");
@@ -523,7 +616,7 @@ function PdfReader({
   const scrollRef = useRef<HTMLDivElement>(null);
   const stackRef = useRef<HTMLDivElement>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const schedulerRef = useRef<PdfRenderScheduler>(new PdfRenderScheduler());
+  const [scheduler] = useState(() => new PdfRenderScheduler());
   const pageDimsRef = useRef<Map<number, { width: number; height: number }>>(new Map());
   const scaleRef = useRef(1);
   const pinchFactorRef = useRef(1);
@@ -531,9 +624,9 @@ function PdfReader({
   const lastKeyRepeatAtRef = useRef(0);
 
   useLayoutEffect(() => {
-    schedulerRef.current.setPaused(paused);
+    scheduler.setPaused(paused);
     if (paused) docBitmapCache.clear(doc);
-  }, [doc, paused]);
+  }, [doc, paused, scheduler]);
 
   const hasSidebar = doc.numPages > 1 || outline.length > 0;
 
@@ -541,7 +634,7 @@ function PdfReader({
   // deferring mid-drag shell split/sidebar resizes until pointerup so PDF pages never thrash.
   useLayoutEffect(() => {
     const node = scrollRef.current;
-    if (!node) return;
+    if (!node || paused) return;
     let timer: ReturnType<typeof setTimeout> | null = null;
     let pendingAfterResize = false;
     const update = () => {
@@ -552,6 +645,7 @@ function PdfReader({
       pendingAfterResize = false;
       const nextW = node.clientWidth;
       const nextH = node.clientHeight;
+      if (!nextW || !nextH) return;
       setViewport((prev) => (prev.width === nextW && prev.height === nextH ? prev : { width: nextW, height: nextH }));
     };
     update();
@@ -579,9 +673,10 @@ function PdfReader({
       observer.disconnect();
       stopShellResize();
     };
-  }, []);
+  }, [paused]);
 
-  // Reset cached dimensions and measure first page dimensions for base aspect ratio & fit-width calculation.
+  // Cache dimensions in each page's authored orientation. The persisted
+  // rotation is the user's additional turn, common to the whole document.
   useEffect(() => {
     pageDimsRef.current.clear();
     let active = true;
@@ -589,7 +684,7 @@ function PdfReader({
       .getPage(1)
       .then((page) => {
         if (!active) return;
-        const vp = page.getViewport({ scale: 1, rotation });
+        const vp = pageViewport(page, 1);
         const dims = { width: vp.width, height: vp.height };
         pageDimsRef.current.set(1, dims);
         setFirstPageSize(dims);
@@ -598,7 +693,7 @@ function PdfReader({
     return () => {
       active = false;
     };
-  }, [doc, rotation]);
+  }, [doc]);
 
   // Load PDF bookmarks/outline once.
   useEffect(() => {
@@ -641,95 +736,188 @@ function PdfReader({
     };
   }, [doc]);
 
-  const scale = useMemo(() => {
-    if (customScale !== null) return Math.max(MIN_CONTINUOUS_SCALE, Math.min(MAX_CONTINUOUS_SCALE, customScale));
-    const base = firstPageSize ?? { width: 612, height: 792 };
-    const availW = Math.max(200, viewport.width - 40);
-    const availH = Math.max(200, viewport.height - 40);
-    if (zoom === "fit-width") {
-      return Math.max(0.25, Math.min(2.2, availW / base.width));
-    }
-    if (zoom === "fit") {
-      return Math.max(0.2, Math.min(2.0, availW / base.width, availH / base.height));
-    }
-    return Number(zoom) / 100;
-  }, [customScale, firstPageSize, viewport.width, viewport.height, zoom]);
+  const sideways = rotation % 180 !== 0;
+  const baseWidth = firstPageSize?.width ?? 612;
+  const baseHeight = firstPageSize?.height ?? 792;
+  const estimatedBaseWidth = sideways ? baseHeight : baseWidth;
+  const estimatedBaseHeight = sideways ? baseWidth : baseHeight;
+  const pageBox = useCallback(
+    (known?: { width: number; height: number }) => {
+      const width = (sideways ? known?.height : known?.width) ?? estimatedBaseWidth;
+      const height = (sideways ? known?.width : known?.height) ?? estimatedBaseHeight;
+      const availW = Math.max(200, viewport.width - 2 * PAGE_INSET_PX);
+      const availH = Math.max(200, viewport.height - 2 * PAGE_INSET_PX);
+      const scale =
+        customScale !== null
+          ? Math.max(MIN_CONTINUOUS_SCALE, Math.min(MAX_CONTINUOUS_SCALE, customScale))
+          : zoom === "fit-width"
+            ? Math.max(0.25, Math.min(2.2, availW / width))
+            : zoom === "fit"
+              ? Math.max(0.2, Math.min(2, availW / width, availH / height))
+              : Number(zoom) / 100;
+      return { width: Math.round(width * scale), height: Math.round(height * scale), scale };
+    },
+    [customScale, estimatedBaseWidth, estimatedBaseHeight, sideways, viewport.width, viewport.height, zoom],
+  );
 
   const handleZoomPreset = useCallback((next: PreviewZoom) => {
     setCustomScale(null);
     setZoom(next);
   }, []);
 
-  scaleRef.current = scale;
+  const getEstimatedPageBox = useCallback((num: number) => pageBox(pageDimsRef.current.get(num)), [pageBox]);
+  const singleBox = getEstimatedPageBox(pageNumber);
+  scaleRef.current = singleBox.scale;
 
-  const estimatedBaseWidth = firstPageSize?.width ?? 612;
-  const estimatedBaseHeight = firstPageSize?.height ?? 792;
-
-  const getEstimatedPageBox = useCallback(
-    (num: number) => {
-      const known = pageDimsRef.current.get(num);
-      const w = (known?.width ?? estimatedBaseWidth) * scale;
-      const h = (known?.height ?? estimatedBaseHeight) * scale;
-      return { width: Math.round(w), height: Math.round(h) };
-    },
-    [estimatedBaseWidth, estimatedBaseHeight, scale],
-  );
-
+  const reading = useRef({ page: pageNumber, fraction: saved?.fraction ?? 0 });
+  const horizontalCenter = useRef(saved?.center ?? 0.5);
+  const savePosition = useEffectEvent(() => {
+    if (!workspaceFile || !fingerprint) return;
+    setFileViewState(workspaceFile.ws, workspaceFile.path, {
+      scrollTop: virtualizer.scrollOffset ?? 0,
+      pdf: {
+        fingerprint,
+        ...reading.current,
+        center: horizontalCenter.current,
+        zoom: customScale ?? (zoom === "fit" || zoom === "fit-width" ? zoom : Number(zoom) / 100),
+        rotation,
+        layout,
+      },
+    });
+  });
+  useLayoutEffect(() => () => savePosition(), []);
+  const syncOffset = useRef<((offset: number, scrolling: boolean) => void) | null>(null);
+  const observeOffset = useCallback<typeof observeElementOffset>((instance, notify) => {
+    syncOffset.current = notify;
+    const stop = observeElementOffset(instance, notify);
+    return () => {
+      syncOffset.current = null;
+      stop?.();
+    };
+  }, []);
+  const hasViewport = viewport.width > 0 && viewport.height > 0;
   const virtualizer = useVirtualizer({
-    count: layout === "continuous" && viewport.width > 0 ? doc.numPages : 0,
+    count: layout === "continuous" && hasViewport ? doc.numPages : 0,
     getScrollElement: () => scrollRef.current,
     estimateSize: (index) => getEstimatedPageBox(index + 1).height + PAGE_GAP_PX,
     overscan: 2,
     initialRect: { width: 800, height: 900 },
     observeElementRect: observeNonZeroElementRect,
+    observeElementOffset: observeOffset,
   });
 
-  // Re-measure virtual page heights & clear pinch CSS transform atomically before paint when scale commits.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure virtualizer when scale, rotation, or base page dimensions change
+  const virtualItems = virtualizer.getVirtualItems();
+  const visibleRange = virtualizer.range;
+  const prepareText = !paused && (!virtualizer.isScrolling || searchOpen);
+  // Absolutely positioned rows cannot widen their parent. Give the stack
+  // a real scroll range so centering a zoomed page never hides its left edge.
+  const stackWidth =
+    layout === "single"
+      ? getEstimatedPageBox(pageNumber).width
+      : virtualItems.reduce((max, item) => Math.max(max, getEstimatedPageBox(item.index + 1).width), 0);
+  const availableWidth = Math.max(0, viewport.width - PAGE_INSET_PX * 2);
+  const canPan = stackWidth > availableWidth + 2;
+  const touchOrigin = useRef("0 0");
+  useLayoutEffect(() => {
+    const node = scrollRef.current;
+    if (node && stackWidth && availableWidth) {
+      node.scrollLeft = Math.max(0, stackWidth * horizontalCenter.current - availableWidth / 2);
+    }
+  }, [stackWidth, availableWidth]);
+
+  // Measure relative to the page under the reading line, not the top of
+  // the entire file. The visible range can stay unchanged across a page turn.
+  const rememberPosition = (scroller: HTMLDivElement) => {
+    if (paused || !viewport.height) return;
+    const top = scroller.scrollTop;
+    const line = top + viewport.height * READING_LINE - PAGE_INSET_PX;
+    const item = layout === "continuous" ? virtualizer.getVirtualItemForOffset(line) : null;
+    const page = item ? item.index + 1 : pageNumber;
+    const start = item?.start ?? 0;
+    const height = item ? item.size - PAGE_GAP_PX : getEstimatedPageBox(page).height;
+    const fraction = Math.abs(top - start) < 1 ? 0 : Math.max(0, Math.min(1, (line - start) / height));
+    reading.current = { page, fraction };
+    horizontalCenter.current = canPan ? (scroller.scrollLeft + availableWidth / 2) / stackWidth : 0.5;
+    if (page !== pageNumber) {
+      scheduler.setPriorityPage(page);
+      setPageNumber(page);
+    }
+  };
+
+  // The virtualizer needs the target before it selects rows for the new
+  // scale. The DOM needs the new extent before it can accept the same offset.
+  const pendingTop = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (pendingTop.current === null || !scrollRef.current) return;
+    scrollRef.current.scrollTop = pendingTop.current;
+    pendingTop.current = null;
+  });
+  // biome-ignore lint/correctness/useExhaustiveDependencies: only page geometry changes invalidate the measured heights
   useLayoutEffect(() => {
     if (stackRef.current && stackRef.current.style.transform) {
       stackRef.current.style.transform = "";
       stackRef.current.style.willChange = "";
     }
-    if (layout === "continuous") virtualizer.measure();
-  }, [layout, scale, rotation, firstPageSize, virtualizer]);
+    const node = scrollRef.current;
+    if (!node || !hasViewport) return;
+    const { page, fraction } = reading.current;
+    const within = fraction
+      ? PAGE_INSET_PX + fraction * getEstimatedPageBox(page).height - viewport.height * READING_LINE
+      : 0;
+    if (layout === "single") {
+      node.scrollTop = Math.max(0, within);
+      return;
+    }
+    virtualizer.cancelScroll();
+    virtualizer.measure();
+    // getTotalSize rebuilds measurements. getOffsetForIndex would clamp to
+    // the old DOM height here, losing the last pages when zooming in.
+    const max = virtualizer.getTotalSize() + 2 * PAGE_INSET_PX - viewport.height;
+    const item = virtualizer.measurementsCache[page - 1];
+    if (!item) return;
+    pendingTop.current = Math.max(0, Math.min(max, item.start + within));
+    syncOffset.current?.(pendingTop.current, false);
+  }, [layout, getEstimatedPageBox, virtualizer, hasViewport]);
 
+  const [, refreshPageBoxes] = useState(0);
   const handlePageDims = useCallback(
     (num: number, widthAt1: number, heightAt1: number) => {
       const prev = pageDimsRef.current.get(num);
       if (prev && Math.abs(prev.width - widthAt1) < 0.5 && Math.abs(prev.height - heightAt1) < 0.5) return;
-      pageDimsRef.current.set(num, { width: widthAt1, height: heightAt1 });
-      if (layout === "continuous") virtualizer.measure();
-    },
-    [layout, virtualizer],
-  );
-
-  // Derive active page directly from virtualized items closest to viewport midpoint (zero DOM observer churn).
-  const virtualItems = virtualizer.getVirtualItems();
-  useEffect(() => {
-    const firstItem = virtualItems[0];
-    if (layout !== "continuous" || !firstItem) return;
-    const scroller = scrollRef.current;
-    if (!scroller) return;
-    const mid = scroller.scrollTop + scroller.clientHeight * 0.42;
-    let bestPage = firstItem.index + 1;
-    let bestDist = Number.POSITIVE_INFINITY;
-    for (const item of virtualItems) {
-      const center = item.start + item.size * 0.5;
-      const dist = Math.abs(center - mid);
-      if (dist < bestDist) {
-        bestDist = dist;
-        bestPage = item.index + 1;
+      // The virtualizer already used the first page's aspect ratio. Loading
+      // another standard page must not invalidate the entire document.
+      const previousBox = pageBox(prev);
+      const dims = { width: widthAt1, height: heightAt1 };
+      const nextBox = pageBox(dims);
+      pageDimsRef.current.set(num, dims);
+      if (
+        nextBox.height === previousBox.height &&
+        nextBox.width === previousBox.width &&
+        nextBox.scale === previousBox.scale
+      )
+        return;
+      if (layout === "continuous" && nextBox.height !== previousBox.height) {
+        virtualizer.resizeItem(num - 1, nextBox.height + PAGE_GAP_PX);
       }
-    }
-    schedulerRef.current.setPriorityPage(bestPage);
-    setPageNumber((cur) => (cur === bestPage ? cur : bestPage));
-  }, [layout, virtualItems]);
+      // A restored position may have been estimated before this page loaded.
+      const { page, fraction } = reading.current;
+      if (num === page && fraction && scrollRef.current) {
+        const start = layout === "continuous" ? (virtualizer.measurementsCache[num - 1]?.start ?? 0) : 0;
+        pendingTop.current = Math.max(
+          0,
+          start + PAGE_INSET_PX + fraction * nextBox.height - scrollRef.current.clientHeight * READING_LINE,
+        );
+      }
+      refreshPageBoxes((n) => n + 1);
+    },
+    [layout, pageBox, virtualizer],
+  );
 
   const jumpToPage = useCallback(
     (target: number) => {
       const clamped = Math.max(1, Math.min(doc.numPages, target));
-      schedulerRef.current.setPriorityPage(clamped);
+      reading.current = { page: clamped, fraction: 0 };
+      scheduler.setPriorityPage(clamped);
       setPageNumber(clamped);
       if (layout === "continuous") {
         virtualizer.scrollToIndex(clamped - 1, { align: "start", behavior: "auto" });
@@ -737,7 +925,7 @@ function PdfReader({
         scrollRef.current.scrollTop = 0;
       }
     },
-    [doc.numPages, layout, virtualizer],
+    [doc.numPages, layout, virtualizer, scheduler],
   );
 
   // Non-passive native wheel zoom (Ctrl/Meta + wheel & macOS trackpad pinch):
@@ -760,7 +948,11 @@ function PdfReader({
       pinchFactorRef.current = nextFactor;
       const stack = stackRef.current;
       if (stack) {
-        stack.style.transformOrigin = "top center";
+        if (pinchCommitTimerRef.current === null) {
+          const x = scroller.scrollLeft + scroller.clientWidth / 2 - PAGE_INSET_PX;
+          const y = scroller.scrollTop + scroller.clientHeight * READING_LINE - PAGE_INSET_PX;
+          stack.style.transformOrigin = `${x}px ${y}px`;
+        }
         stack.style.transform = `scale(${nextFactor})`;
         stack.style.willChange = "transform";
       }
@@ -816,7 +1008,7 @@ function PdfReader({
     doubleTapScale: 2,
     allowPanAtBase: false,
     enableMousePan: false,
-    ...(doc.numPages > 1
+    ...(doc.numPages > 1 && !canPan
       ? {
           onSwipe: (dir: -1 | 1) => {
             triggerHaptic(shell?.platform, shell?.ui, "selection");
@@ -828,12 +1020,7 @@ function PdfReader({
   });
 
   useWheelSwipe(scrollRef, {
-    enabled: doc.numPages > 1 && gesture.transform.scale <= 1.02,
-    canSwipe: () => {
-      const scroller = scrollRef.current;
-      if (!scroller) return false;
-      return layout === "single" || scroller.scrollWidth <= scroller.clientWidth + 2;
-    },
+    enabled: doc.numPages > 1 && !canPan && gesture.transform.scale <= 1.02,
     onProgress: (offsetPx, interacting) => applyPdfSwipeOffset(offsetPx / 0.4, interacting),
     onSwipe: (dir) => {
       triggerHaptic(shell?.platform, shell?.ui, "selection");
@@ -975,7 +1162,7 @@ function PdfReader({
   useEffect(() => () => clearPdfSearchHighlights(), []);
 
   const handleTextLayerReady = useCallback(() => {
-    setTextLayerEpoch((n) => n + 1);
+    if (searchInputRef.current?.value.trim()) setTextLayerEpoch((n) => n + 1);
   }, []);
 
   const handleDownloadPdf = () => {
@@ -1047,8 +1234,7 @@ function PdfReader({
 
   usePreviewHeaderMenu("pdf", buildPdfMenu);
 
-  const scaleBucket = Math.round(scale * 100);
-  const singleBox = getEstimatedPageBox(pageNumber);
+  const scaleBucket = Math.round(singleBox.scale * 100);
 
   return (
     <div ref={rootRef} className="preview-body" tabIndex={-1}>
@@ -1110,13 +1296,17 @@ function PdfReader({
             />
           </label>
           <span className="preview-meta num">
-            {searching
-              ? t("preview.searching")
-              : searchQuery.trim()
-                ? searchMatches.length
-                  ? t("preview.pdfMatches", { current: searchIdx + 1, total: searchMatches.length })
-                  : t("right.noMatch")
-                : ""}
+            {searching ? (
+              <SurfacePending variant="inline" labelKey="preview.searching" />
+            ) : searchQuery.trim() ? (
+              searchMatches.length ? (
+                t("preview.pdfMatches", { current: searchIdx + 1, total: searchMatches.length })
+              ) : (
+                t("right.noMatch")
+              )
+            ) : (
+              ""
+            )}
           </span>
           <button
             type="button"
@@ -1201,7 +1391,7 @@ function PdfReader({
                 rotation={rotation}
                 activePage={pageNumber}
                 searchMatches={searchMatchesSet}
-                scheduler={schedulerRef.current}
+                scheduler={scheduler}
                 onSelect={(p) => {
                   jumpToPage(p);
                   if (tier === "mobile" || viewport.width < 720) {
@@ -1217,11 +1407,18 @@ function PdfReader({
           className="preview-scroll preview-pdf"
           data-paper={paper}
           ref={scrollRef}
-          style={
-            gesture.transform.scale > 1.02 || gesture.pinching ? { touchAction: "none" } : { touchAction: "pan-y" }
-          }
+          onScroll={(event) => rememberPosition(event.currentTarget)}
+          style={{
+            touchAction: gesture.transform.scale > 1.02 || gesture.pinching ? "none" : canPan ? "pan-x pan-y" : "pan-y",
+          }}
           data-gesture-lock="all"
-          onPointerDown={gesture.onPointerDown}
+          onPointerDown={(event) => {
+            const node = event.currentTarget;
+            if (event.pointerType !== "mouse" && gesture.transform.scale === 1) {
+              touchOrigin.current = `${node.scrollLeft - PAGE_INSET_PX}px ${node.scrollTop - PAGE_INSET_PX}px`;
+            }
+            gesture.onPointerDown(event);
+          }}
           onPointerMove={gesture.onPointerMove}
           onPointerUp={gesture.onPointerUp}
           onPointerCancel={gesture.onPointerCancel}
@@ -1229,15 +1426,16 @@ function PdfReader({
           <div
             ref={stackRef}
             className="preview-pdf-stack"
-            style={
-              gesture.transform.scale !== 1 || gesture.transform.x !== 0 || gesture.transform.y !== 0
+            style={{
+              minWidth: stackWidth,
+              ...(gesture.transform.scale !== 1 || gesture.transform.x !== 0 || gesture.transform.y !== 0
                 ? {
                     transform: `translate3d(${gesture.transform.x}px, ${gesture.transform.y}px, 0) scale(${gesture.transform.scale})`,
-                    transformOrigin: "0 0",
+                    transformOrigin: touchOrigin.current,
                     willChange: "transform",
                   }
-                : undefined
-            }
+                : undefined),
+            }}
           >
             {viewport.width > 0 ? (
               layout === "continuous" ? (
@@ -1254,13 +1452,19 @@ function PdfReader({
                         <PdfPageSlot
                           doc={doc}
                           pageNumber={num}
-                          scale={scale}
-                          scaleBucket={scaleBucket}
+                          scale={box.scale}
+                          scaleBucket={Math.round(box.scale * 100)}
                           rotation={rotation}
                           estimatedWidth={box.width}
                           estimatedHeight={box.height}
                           highlight={searchMatchesSet.has(num)}
-                          scheduler={schedulerRef.current}
+                          scheduler={scheduler}
+                          prepareText={
+                            prepareText &&
+                            !!visibleRange &&
+                            item.index >= visibleRange.startIndex &&
+                            item.index <= visibleRange.endIndex
+                          }
                           onMeasure={handlePageDims}
                           onTextLayerReady={handleTextLayerReady}
                         />
@@ -1273,13 +1477,14 @@ function PdfReader({
                   key={pageNumber}
                   doc={doc}
                   pageNumber={pageNumber}
-                  scale={scale}
+                  scale={singleBox.scale}
                   scaleBucket={scaleBucket}
                   rotation={rotation}
                   estimatedWidth={singleBox.width}
                   estimatedHeight={singleBox.height}
                   highlight={searchMatchesSet.has(pageNumber)}
-                  scheduler={schedulerRef.current}
+                  scheduler={scheduler}
+                  prepareText={!paused}
                   onMeasure={handlePageDims}
                   onTextLayerReady={handleTextLayerReady}
                 />
@@ -1384,10 +1589,10 @@ const PdfThumbItem = memo(function PdfThumbItem({
       try {
         const page = await doc.getPage(pageNumber);
         if (cancelled) return;
-        const base = page.getViewport({ scale: 1, rotation });
+        const base = pageViewport(page, 1, rotation);
         const targetW = 128;
         const s = Math.max(0.12, Math.min(0.4, targetW / Math.max(1, base.width)));
-        const vp = page.getViewport({ scale: s, rotation });
+        const vp = pageViewport(page, s, rotation);
         const off = document.createElement("canvas");
         off.width = Math.max(1, Math.round(vp.width));
         off.height = Math.max(1, Math.round(vp.height));
@@ -1445,6 +1650,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
   estimatedHeight,
   highlight,
   scheduler,
+  prepareText,
   onMeasure,
   onTextLayerReady,
 }: {
@@ -1457,11 +1663,16 @@ const PdfPageSlot = memo(function PdfPageSlot({
   estimatedHeight: number;
   highlight: boolean;
   scheduler: PdfRenderScheduler;
+  prepareText: boolean;
   onMeasure: (pageNumber: number, widthAt1: number, heightAt1: number) => void;
   onTextLayerReady: () => void;
 }) {
   const [page, setPage] = useState<PDFPageProxy | null>(null);
   const [failed, setFailed] = useState(false);
+  const measurePage = useEffectEvent((loaded: PDFPageProxy) => {
+    const base = pageViewport(loaded, 1);
+    onMeasure(pageNumber, base.width, base.height);
+  });
 
   useEffect(() => {
     let active = true;
@@ -1469,8 +1680,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
     void doc.getPage(pageNumber).then(
       (loaded) => {
         if (!active) return;
-        const base = loaded.getViewport({ scale: 1, rotation });
-        onMeasure(pageNumber, base.width, base.height);
+        measurePage(loaded);
         setPage(loaded);
       },
       () => {
@@ -1480,7 +1690,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
     return () => {
       active = false;
     };
-  }, [doc, pageNumber, rotation, onMeasure]);
+  }, [doc, pageNumber]);
 
   return (
     <div
@@ -1499,6 +1709,7 @@ const PdfPageSlot = memo(function PdfPageSlot({
           scaleBucket={scaleBucket}
           rotation={rotation}
           scheduler={scheduler}
+          prepareText={prepareText}
           onTextLayerReady={onTextLayerReady}
         />
       ) : failed ? (
@@ -1519,6 +1730,7 @@ const PdfPage = memo(function PdfPage({
   scaleBucket,
   rotation,
   scheduler,
+  prepareText,
   onTextLayerReady,
 }: {
   doc: PDFDocumentProxy;
@@ -1527,10 +1739,11 @@ const PdfPage = memo(function PdfPage({
   scaleBucket: number;
   rotation: number;
   scheduler: PdfRenderScheduler;
+  prepareText: boolean;
   onTextLayerReady: () => void;
 }) {
   const t = useT();
-  const viewport = page.getViewport({ scale, rotation });
+  const viewport = pageViewport(page, scale, rotation);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const textRef = useRef<HTMLDivElement>(null);
   const hasPaintedRef = useRef(false);
@@ -1606,7 +1819,7 @@ const PdfPage = memo(function PdfPage({
 
     const cancelQueued = scheduler.enqueue(page.pageNumber, async () => {
       if (cancelled) return;
-      const view = page.getViewport({ scale, rotation });
+      const view = pageViewport(page, scale, rotation);
       const pixelRatio = Math.min(
         devicePixelRatio || 1,
         2,
@@ -1658,25 +1871,32 @@ const PdfPage = memo(function PdfPage({
     };
   }, [doc, page, scale, scaleBucket, rotation, cacheKey, scheduler]);
 
-  // 2. Defer TextLayer construction until canvas paint settles so fast scrolling never stalls on DOM text spans.
+  // Prefetch canvases, but only build selectable text on pages the reader
+  // stops on. Preserve a finished layer (and its selection) across scrolling.
   useEffect(() => {
-    if (status !== "ready") return;
+    if (!prepareText || status !== "ready") return;
     const layer = textRef.current;
-    if (!layer) return;
+    if (!layer || layer.firstChild) return;
     let cancelled = false;
     let textLayer: TextLayer | null = null;
     const timer = setTimeout(() => {
       if (cancelled) return;
-      const view = page.getViewport({ scale, rotation });
+      const view = pageViewport(page, scale, rotation);
+      // PDF.js alternates appending spans with measuring the next run on
+      // a document canvas. Build off-DOM to avoid a layout per text run.
+      const container = document.createElement("div");
+      container.className = "textLayer";
       textLayer = new TextLayer({
         textContentSource: page.streamTextContent(),
-        container: layer,
+        container,
         viewport: view,
       });
       void textLayer
         .render()
         .then(() => {
-          if (!cancelled) onTextLayerReady();
+          if (cancelled) return;
+          layer.replaceChildren(container);
+          onTextLayerReady();
         })
         .catch(() => {});
     }, TEXT_LAYER_DELAY_MS);
@@ -1684,10 +1904,9 @@ const PdfPage = memo(function PdfPage({
     return () => {
       cancelled = true;
       clearTimeout(timer);
-      textLayer?.cancel();
-      layer.replaceChildren();
+      if (!layer.firstChild) textLayer?.cancel();
     };
-  }, [status, page, scale, rotation, onTextLayerReady]);
+  }, [prepareText, status, page, scale, rotation, onTextLayerReady]);
 
   return (
     <div
@@ -1705,7 +1924,7 @@ const PdfPage = memo(function PdfPage({
       }
     >
       <canvas ref={canvasRef} aria-label={t("preview.pdfPage", { n: page.pageNumber })} />
-      <div className="textLayer" ref={textRef} />
+      <div key={`${page.pageNumber}:${scale}:${rotation}`} className="preview-pdf-text" ref={textRef} />
       <span className="preview-pdf-badge num" aria-hidden="true">
         {page.pageNumber}
       </span>

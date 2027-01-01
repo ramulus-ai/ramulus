@@ -66,9 +66,11 @@ pnpm pr:visual check --pr "$PR"
 
 | 触发时机 | 执行内容与证据 |
 | --- | --- |
-| [向 `main` 或 `release/*` 提交 PR](../../../.github/workflows/ci.yml) | 先运行无需 `pnpm install` 的轻量 `plan` 任务，随后并行展开策略校验（`check`：PR 增量 gitleaks 密钥扫描、全仓零警告类型感知 Biome、架构边界、Knip 死代码与依赖审计、许可证、CI/发布/本地验证/运行时钉死契约和双语链接）、受影响包验证（只读恢复 Turbo 缓存）、Host（×3）与 Workbench（×4）分片测试（输出 GitHub Actions 注解并在失败时上传 JUnit 报告）、受影响的 Linux 产物构建与体积预算门禁、Linux Xvfb Electron 启动与 preload 冒烟（触及桌面端时）、隔离 Host/H5 恢复 + 无头浏览器挂载 + 独立 CDP 平板几何巡检 + 多 Host/Relay 冒烟（保留脱敏结果和所选 H5 截图）、自动发现 15 crate 的 Rust `cargo-nextest` 检查、命中的移动原生专项检查；当改动触及 Host 存储/启动、CLI、Desktop 主进程/打包、`host-service`、npm launcher 或锁文件时自动触发 [Windows 运行时与迁移防线](../../../.github/workflows/ci-platform.yml)（为 PR 贴 `test-cross-platform` 标签可按需同时启用 Windows 与 macOS）。新版本取代上次 PR 检查。 |
+| [向 `main` 或 `release/*` 提交 PR](../../../.github/workflows/ci.yml) | 先运行无需 `pnpm install` 的轻量 `plan` 任务，随后并行展开策略校验（`check`：PR 增量 gitleaks 密钥扫描、Biome 类型感知 lint、架构边界、Knip 依赖审计、许可证、CI/发布/本地验证/运行时钉死契约和双语链接）、受影响包验证（只读恢复 Turbo 缓存）、Host（×3）与 Workbench（×4）分片测试（输出 GitHub Actions 注解并在失败时上传 JUnit 报告）、受影响的 Linux 产物构建与体积报告、Linux Xvfb Electron 启动与 preload 冒烟（触及桌面端时）、隔离 Host/H5 恢复 + 无头浏览器挂载 + 独立 CDP 平板几何巡检 + 多 Host/Relay 冒烟（保留脱敏结果和所选 H5 截图）、自动发现 15 crate 的 Rust `cargo-nextest` 检查、命中的移动原生专项检查；当改动触及 Host 存储/启动、CLI、Desktop 主进程/打包、`host-service`、npm launcher 或锁文件时自动触发 [Windows 运行时与迁移防线](../../../.github/workflows/ci-platform.yml)（为 PR 贴 `test-cross-platform` 标签可按需同时启用 Windows 与 macOS）。新版本取代上次 PR 检查。 |
 | 推送 `main` 或 `release/*` | 执行全历史密钥扫描、全工作区回归（并回写共享 Turbo 缓存）、三端构建与体积门禁 + Linux Xvfb Electron 冒烟、完整 Host/H5/平板/多 Host 冒烟以及适用的 Rust/移动原生检查。凡在 `main` 或 `release/*` 上通过 `CI gate` 的提交均可供 `release.yml` 发版，不受后续新提交打断。 |
-| [独立 Nightly](../../../.github/workflows/nightly.yml) 每日新加坡时间 03:23、11:23、19:23 或手动触发 | 源码未变时，`scripts/ci/nightly-plan.mjs` 通常仅选择 npm 与 RustSec/OSV 依赖审计。主线有新提交、确认漏触发打包或指定 `force=true` 时执行完整回归。覆盖冷缓存工作区测试、三端构建与体积预算、Linux Xvfb Electron 启动、隔离 Dev-H5、**Prod-H5 `/pair#<code>` 配对 Cookie 与刷新持久化**、平板 CDP、多 Host/Relay 冒烟、媒体性能基准、Linux/macOS/Windows `cargo-nextest`、[Windows 与 macOS 运行时、SQLite 迁移与 Desktop 打包预检](../../../.github/workflows/ci-platform.yml)和 Android。macOS 运行时检查与 Rust 检查并行。手动回归在客户端构建成功后启动 iOS 检查，通过后才有打包资格。定时完整回归通过后，[Nightly iOS](../../../.github/workflows/nightly-ios.yml) 与打包并行。[Nightly 告警](../../../.github/workflows/ci-nightly-alert.yml)跟踪 `main` 上的回归和打包结果，并独立检查交付期限。每周 [CodeQL](../../../.github/workflows/codeql.yml) 与 [Dependabot](../../../.github/dependabot.yml)（7 天冷静期）覆盖静态分析与分组依赖更新。 |
+| [独立 Nightly](../../../.github/workflows/nightly.yml) 每日新加坡时间 03:23、11:23、19:23 开始的时段各运行一次，也可手动触发 | 源码未变时，`scripts/ci/nightly-plan.mjs` 通常仅选择 npm 与 RustSec/OSV 依赖审计。主线有新提交、确认漏触发打包或指定 `force=true` 时执行完整回归。覆盖冷缓存工作区测试、三端构建与体积预算、Linux Xvfb Electron 启动、隔离 Dev-H5、**Prod-H5 `/pair#<code>` 配对 Cookie 与刷新持久化**、平板 CDP、多 Host/Relay 冒烟、媒体性能基准、Linux/macOS/Windows `cargo-nextest`、[Windows 与 macOS 运行时、SQLite 迁移与 Desktop 打包预检](../../../.github/workflows/ci-platform.yml)和 Android。macOS 运行时检查与 Rust 检查并行。手动回归在客户端构建成功后启动 iOS 检查，通过后才有打包资格。定时完整回归通过后，[Nightly iOS](../../../.github/workflows/nightly-ios.yml) 与打包并行。[Nightly 告警](../../../.github/workflows/ci-nightly-alert.yml)跟踪 `main` 上的回归和打包结果，并独立检查交付期限。每周 [CodeQL](../../../.github/workflows/codeql.yml) 与 [Dependabot](../../../.github/dependabot.yml)（7 天冷静期）覆盖静态分析与分组依赖更新。 |
+
+向 `main` 提交 PR 时，`CI gate` 无需等待 `PR advisory`。该任务检查格式、导入排序、未使用的文件与导出，并按计划采集 H5 外壳和资源库的画面。Biome 的 lint 警告和构建产物体积超限也只作提示。lint 错误、依赖问题、构建失败和平板布局回归仍会阻止合并。需要的视觉证据须单独审查，缺少截图时视觉验收仍待完成。向 `release/*` 提交的 PR、受保护分支推送、手动 CI 和 Nightly 保持严格检查，未解决的警告仍可能影响发版资格。
 
 [验证范围计算脚本](../../../scripts/ci/plan.mjs)无需安装依赖即可对 PR 使用基准 SHA、对主干推送使用推送前的提交，同时检查文件重命名的新旧路径，并直接基于 `package.json` 清单解析受影响包及传递依赖方（与 Turbo 的 `transit` 测试/README 边界保持一致）。共享 Core、包清单、测试夹具、内置资源或未分类的根目录输入变化时，扩大到整个工作区。无法确定差异时运行全部检查。只改文档或 CI/本地验证规则测试时，仅运行范围计算、基础检查和最终门禁。只改 Web 时执行 Web 测试、Web 构建和 Host/H5 + 平板 CDP 冒烟；修改 Workbench 还会构建其他消费端并跑 Electron Xvfb 启动冒烟；改动 Relay 或 `relay-transport` 自动触发多 Host/Relay 冒烟。可运行 `pnpm verify:changed --dry=json` 查看本地任务选择。
 
@@ -76,15 +78,39 @@ pnpm pr:visual check --pr "$PR"
 
 平台专属改动分别触发 [iOS 模拟器启动](../../../.github/workflows/ci-ios.yml)或 [Android 调试 APK 检查](../../../.github/workflows/ci-android.yml)。共享移动端工具或 Capacitor 配置变化时，两端使用同一份移动端资源包并行验证。iOS 模拟器冷启动最多等待六分钟，安装、启动和关闭都使用启动时返回的同一设备标识。PR 检查不接入签名密钥、个人运行器或真实模型凭据。界面渲染、平台交互手感、外部 Agent、升级与持久化恢复仍按[验收分级](#验收分级)在本地另行验证。
 
-[运行器选择任务](../../../.github/workflows/ci-macos-runner.yml)通常使用 Apple 芯片（`macos-15`）。Nightly 默认将运行时检查分配到 Intel（`macos-15-intel`），与 Rust 并行。首次手动运行 Nightly 时，如果本轮只有一个资源池存在等待至少一分钟的任务，iOS 会选择另一个池。其余情况下，选择任务会从最近十次失败记录中筛选本仓库的 CI 和 Nightly 任务，同一分支回看两小时，其他分支回看一小时。如果 macOS 任务被取消、没有分配运行器且没执行任何步骤，下次检查会改用另一个池。重试时查询上一次尝试。查询失败时使用 Apple 芯片。Intel 检查只覆盖 x86_64，打包仍覆盖两种架构。
+[运行器选择任务](../../../.github/workflows/ci-macos-runner.yml)通常使用 Apple 芯片（`macos-15`）。Nightly 默认将运行时检查分配到 Intel（`macos-15-intel`），与 Rust 并行。首次手动运行 Nightly 时，如果本轮只有一个资源池存在等待至少一分钟的任务，iOS 会选择另一个池。其余情况下，选择任务会从最近十次失败记录中筛选本仓库的 CI、Nightly 回归、iOS 和打包任务，以及手动触发的正式发布和移动端发布任务。Nightly 打包只看 `main`，发布工作流只看 `main` 或 `release/*`。同一分支回看两小时，其他分支回看一小时。如果 macOS 任务在分配运行器和执行任何步骤前就被取消，下次检查会改用另一个池。如果同一次运行中两个池都出现这种情况，Nightly 的运行时和 Rust 检查仍按默认分工使用不同的池。重试时查询上一次尝试。如果 GitHub 将部分重跑标记为已取消，只有在门禁失败且所有取消记录都来自更早的尝试时，才会根据这些未分配任务选择资源池。查询失败时使用 Apple 芯片。Intel 检查只覆盖 x86_64，打包仍覆盖两种架构。
 
 Nightly 将 Linux 构建的同源 Web 和 Desktop 前端交给 Windows 和 macOS 做打包预检。各平台先核对提交、Web 模式和文件摘要，再在本机准备原生资源。缺少产物时在本机构建，校验失败则终止任务。iOS 任务在编译期间启动模拟器，等两者都成功后再安装应用。
 
 如果本次检查也未分配到机器，重跑对应的 **Select macOS runner** 任务及其下游任务。选择任务会读取上一次尝试的记录。单独重跑失败的 macOS 任务会沿用之前的选择。
 
+### 维护者 Mac 补跑
+
+如果托管资源仍不可用，先核对上次运行结果和已预留的版本，再用 `macos_fallback` **手动发起新运行**。原运行保留原结果。PR、定时运行和重试继续使用 GitHub 托管运行器。托管 Linux 任务会核对上游仓库、受保护分支、工作流，以及发起人当前是否具有 **Maintain** 或 **Admin** 角色。默认选项为 `hosted`。
+
+| 工作流 | 选项 | 范围 |
+| --- | --- | --- |
+| Nightly | `ios`、`runtime`、`rust` 或 `all` | 在 `main` 完整回归中选择由维护者 Mac 执行的检查 |
+| Nightly iOS | `ios` | 在 `main` 指定完整 Nightly 的运行编号和成功的尝试次数，复查原移动端产物 |
+| Nightly Build 或 Release | `arm64` 或 `x64` | 仅接管对应原生架构的 Desktop 和 Host 任务。Release 也支持受保护的 `release/*` 分支 |
+
+例如，独立模拟器检查使用的产物保留一天。在产物有效时，将 `RUN_ID` 和 `ATTEMPT` 设为**上游 Nightly** 的运行编号和尝试次数，执行以下命令。
+
+```sh
+gh workflow run nightly-ios.yml --repo ramulus-ai/ramulus --ref main \
+  -f regression_id="$RUN_ID" -f attempt="$ATTEMPT" -f macos_fallback=ios
+```
+
+1. 在新运行的 **Maintainer Mac** 摘要中核对发起人、工作流提交和源码提交，等对应任务进入队列。产物过期时重新发起完整 Nightly。
+2. 每个排队任务使用可信硬件上的全新一次性 macOS 虚拟机，安装 Xcode 及对应的 SDK 或模拟器运行时。虚拟机不接入个人账户、共享目录或内网。阅读 [GitHub 对公开仓库的安全建议](https://docs.github.com/en/actions/reference/security/secure-use#hardening-for-self-hosted-runners)。仅使用受信任且适合构建相应产物的机器。
+3. 在虚拟机中解压官方 GitHub Actions 运行器。从已审核的工作流提交复制[启动脚本](../../../scripts/ci/run-maintainer-mac.sh)，放到运行器目录之外。在运行器目录执行摘要中的命令，将路径替换为脚本的实际位置。由仓库管理员在提示时提供[短期注册令牌](https://docs.github.com/en/rest/actions/self-hosted-runners#create-a-registration-token-for-a-repository)。凭据不得写入日志或工作流输入。遇到替换已有运行器的提示时拒绝。
+4. 脚本注册只执行一个任务的临时运行器，只添加本次运行对应的目标标签。[任务前置脚本](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts)在检出前核对任务身份。标签公开，其他工作流可能占用本次名额。到 Actions 查看结果，无论成败都销毁虚拟机，并清理本目标残留的运行器注册。中断后先检查哪些任务已经完成，再发起新运行。
+
+签名打包还要求仓库变量 `MAINTAINER_MACOS_SIGNING=enabled` 和现有签名环境。仅为获准签名的机器开启，恢复后删除变量。原有打包、签名、公证和发布检查全部保留。
+
 ### 合并规则与故障恢复
 
-[主干规则集](../../../.github/rulesets/main-ci.json)与[热修分支规则集](../../../.github/rulesets/release-branches.json)要求通过 PR 合并，分支须同步最新目标分支、解决审查对话并通过唯一必需的 GitHub Actions 检查 `CI gate`；[发布标签规则集](../../../.github/rulesets/release-tags.json)防止删除或篡改已公开的 `v*` 标签。该检查逐项对照计划与结果，缺少证据、取消、失败或意外跳过都会阻止合并。默认无需人工批准。授权、存储迁移、工作流和发布相关变更请熟悉该领域的维护者复核。首次贡献者的 fork PR 可能需要维护者先核对工作流和构建脚本，才能运行只读 CI。签名和发布另走[发版指南](releases.md)。
+[主干规则集](../../../.github/rulesets/main-ci.json)与[热修分支规则集](../../../.github/rulesets/release-branches.json)要求通过 PR 合并，分支须同步最新目标分支、解决审查对话并通过唯一必需的 GitHub Actions 检查 `CI gate`；[发布标签规则集](../../../.github/rulesets/release-tags.json)防止删除或篡改已公开的 `v*` 标签。该检查逐项对照计划与必需任务的结果。必需任务缺少结果、取消、失败或意外跳过都会阻止合并。默认无需人工批准。授权、存储迁移、工作流和发布相关变更请熟悉该领域的维护者复核。首次贡献者的 fork PR 可能需要维护者先核对工作流和构建脚本，才能运行只读 CI。签名和发布另走[发版指南](releases.md)。
 
 按[生效的主干规则](https://github.com/ramulus-ai/ramulus/rules/29388277)核对 PR 提交和必需检查。如果主干前进，在 GitHub 更新分支或在本地合并最新主干并重新推送。重新审核新提交并等待检查通过。获准压缩合并后，将 `PR` 设为编号，`SHA` 设为审核过的完整分支提交。
 

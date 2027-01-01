@@ -135,6 +135,14 @@ test("unified release workflows enforce Draft -> Publish OIDC flow, SLSA attesta
   assert.match(packageWorkflow, /if: matrix\.target == 'darwin-arm64'\s+uses: dtolnay\/rust-toolchain@stable/);
   assert.match(
     packageWorkflow,
+    /name: Build Linux Computer driver\s+if: runner\.os == 'Linux'[\s\S]*?cargo build --locked --release --manifest-path native\/computer\/Cargo\.toml --bin ramulus-computer/,
+  );
+  assert.match(
+    packageWorkflow,
+    /RAMULUS_COMPUTER_BINARY: \$\{\{ runner\.os == 'Linux' && format\('\{0\}\/native\/computer\/target\/release\/ramulus-computer', github\.workspace\) \|\| '' \}\}/,
+  );
+  assert.match(
+    packageWorkflow,
     /MACOSX_DEPLOYMENT_TARGET: \$\{\{ matrix\.target == 'darwin-arm64' && '13\.0' \|\| '' \}\}/,
   );
   assert.match(
@@ -203,6 +211,44 @@ test("unified release workflows enforce Draft -> Publish OIDC flow, SLSA attesta
   assert.doesNotMatch(mobile, /<<'JS'\n[ \t]+[\s\S]*?\n[ \t]+JS\b/);
 });
 
+test("iOS releases check both signed targets before export and use the same Xcode for TestFlight", {
+  skip: process.platform === "win32",
+}, () => {
+  const { parse } = createRequire(new URL("../../apps/desktop/package.json", import.meta.url))("yaml");
+  const { ios, testflight } = parse(
+    readFileSync(new URL("../../.github/workflows/release-mobile.yml", import.meta.url), "utf8"),
+  ).jobs;
+  assert.match(ios.env.DEVELOPER_DIR, /^\/Applications\/Xcode_26\.3\.app\/Contents\/Developer$/);
+  assert.equal(testflight.env.DEVELOPER_DIR, ios.env.DEVELOPER_DIR);
+  const check = ios.steps.find((step) => step.run?.includes("plutil -extract DTSDKName"));
+  assert.equal(check.if, "env.IOS_SIGNING_READY == 'true'");
+  assert.ok(ios.steps.indexOf(check) < ios.steps.findIndex((step) => step.id === "export"));
+  const probe = `
+    plutil() {
+      case "$6" in
+        */ShareExtension.appex/Info.plist) echo "$EXTENSION_SDK" ;;
+        */App.app/Info.plist) echo "$APP_SDK" ;;
+        *) return 2 ;;
+      esac
+    }
+  `;
+  for (const [app, extension, expected] of [
+    ["iphoneos26.2", "iphoneos26.0", 0],
+    ["iphoneos27.0", "iphoneos27.0", 0],
+    ["iphoneos18.5", "iphoneos26.2", 1],
+    ["iphoneos26.2", "iphoneos18.5", 1],
+    ["iphoneos26.2", "iphonesimulator26.2", 1],
+    ["", "iphoneos26.2", 1],
+  ]) {
+    const result = spawnSync("bash", ["-c", probe + check.run], {
+      encoding: "utf8",
+      env: { PATH: process.env.PATH, RUNNER_TEMP: tmpdir(), APP_SDK: app, EXTENSION_SDK: extension },
+    });
+    assert.equal(result.status, expected, `${app} / ${extension}\n${result.stdout}${result.stderr}`);
+    if (expected) assert.match(result.stdout, /::error::/);
+  }
+});
+
 test("post-release waits for both independent checks and reports skipped or failed channels", {
   skip: process.platform === "win32",
 }, (t) => {
@@ -268,7 +314,7 @@ test("post-release waits for both independent checks and reports skipped or fail
 test("every bash run step in release workflows passes bash -n syntax check", {
   skip: process.platform === "win32",
 }, () => {
-  for (const wfName of ["package.yml", "release.yml", "post-release.yml", "release-mobile.yml"]) {
+  for (const wfName of ["package.yml", "release.yml", "post-release.yml", "release-mobile.yml", "frontend-patch.yml"]) {
     const raw = readFileSync(new URL(`../../.github/workflows/${wfName}`, import.meta.url), "utf8");
     const lines = raw.split(/\r?\n/);
     for (let i = 0; i < lines.length; i++) {

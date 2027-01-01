@@ -6,6 +6,7 @@ export interface DesktopRuntimeIdentity {
   distribution: DesktopDistribution;
   appId: string;
   appName: string;
+  bonjourService: "_ramulus._tcp" | "_ramulus-nightly._tcp";
   protocolScheme: string;
   cliCommand: string;
   homeName: string;
@@ -13,6 +14,43 @@ export interface DesktopRuntimeIdentity {
 
 const OFFICIAL_APP_ID = "dev.ramulus.desktop";
 const NIGHTLY_APP_ID = "dev.ramulus.desktop.nightly";
+export const PLUGIN_PREVIEW_NAME = "Ramulus Plugins";
+export const PLUGIN_PREVIEW_ID = "dev.ramulus.desktop.plugins";
+
+/** Only the explicit local macOS bundle carries this product identity. The
+ * preview neither joins an installed service nor follows its update channel. */
+export function pluginPreviewRuntime(
+  build: { packaged: boolean; mas: boolean; platform: string; arch: string; name: string },
+  resources: string,
+  userHome: string,
+  env: NodeJS.ProcessEnv,
+) {
+  if (
+    !build.packaged ||
+    build.mas ||
+    build.platform !== "darwin" ||
+    build.arch !== "arm64" ||
+    build.name !== PLUGIN_PREVIEW_NAME
+  )
+    return;
+  const home = env.RAMULUS_PLUGINS_HOME?.trim() || join(userHome, ".ramulus-plugins");
+  const spaces = join(home, "spaces");
+  return {
+    node: join(resources, "plugin-runtime", "node"),
+    environment: {
+      RAMULUS_LOCAL_PREVIEW: "1",
+      RAMULUS_PLUGIN_PREVIEW: "1",
+      RAMULUS_HOME: home,
+      RAMULUS_SPACES_DIR: spaces,
+      RAMULUS_PERSONAL_DIR: join(spaces, "Personal"),
+      RAMULUS_HOST_ENTRY: join(resources, "host", "main.mjs"),
+      RAMULUS_HOST_NAME: PLUGIN_PREVIEW_NAME,
+      RAMULUS_HOST_LISTEN: "127.0.0.1",
+      RAMULUS_HOST_URL: "http://127.0.0.1:15323",
+      RAMULUS_HOST_PORT: "15323",
+    },
+  };
+}
 const NIGHTLY_VERSION = /^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})-nightly\.([1-9]\d{0,8})$/;
 const BETA_VERSION = /^\d+\.\d+\.\d+-beta\.(0|[1-9]\d*)(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -41,6 +79,7 @@ export function desktopRuntimeIdentity(distribution: DesktopDistribution): Deskt
       distribution,
       appId: NIGHTLY_APP_ID,
       appName: "Ramulus Nightly",
+      bonjourService: "_ramulus-nightly._tcp",
       protocolScheme: "ramulus-nightly",
       cliCommand: "ramulus-nightly",
       homeName: ".ramulus-nightly",
@@ -50,6 +89,7 @@ export function desktopRuntimeIdentity(distribution: DesktopDistribution): Deskt
     distribution,
     appId: OFFICIAL_APP_ID,
     appName: "Ramulus",
+    bonjourService: "_ramulus._tcp",
     protocolScheme: "ramulus",
     cliCommand: "ramulus",
     homeName: ".ramulus",

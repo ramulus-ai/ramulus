@@ -35,6 +35,8 @@ if (existsSync(failOncePath)) {
   process.exit(1);
 }
 
+const coldStart = readJson<{ bootMs: number; confirmMs: number }>(join(home, "cold-start.json"));
+if (coldStart) await delay(coldStart.bootMs);
 const slowMigrationPath = join(home, "slow-migration-ms");
 if (existsSync(slowMigrationPath)) {
   const totalMs = Math.max(100, Number(readFileSync(slowMigrationPath, "utf8").trim()) || 1_200);
@@ -83,6 +85,10 @@ const server = createServer((request, response) => {
     return;
   }
   if (url.pathname === localObservationPath && targetsThisInstance("hang-observation")) return;
+  if (url.pathname === localObservationPath && Date.now() < confirmAfter) {
+    response.writeHead(503).end();
+    return;
+  }
   if (url.pathname === localObservationPath && targetsThisInstance("exit-on-observation")) process.exit(1);
   const activity = readJson<{
     activeAgents?: number;
@@ -102,6 +108,7 @@ const server = createServer((request, response) => {
   response.writeHead(hello.status, Object.fromEntries(hello.headers));
   void hello.text().then((text) => response.end(text));
 });
+const confirmAfter = Date.now() + (coldStart?.confirmMs ?? 0);
 server.listen(port, "127.0.0.1");
 await once(server, "listening");
 let closing = false;

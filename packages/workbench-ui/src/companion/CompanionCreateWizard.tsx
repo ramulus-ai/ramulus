@@ -1,24 +1,32 @@
 // Guided Companion Creation / Adoption Wizard (.dlg.wiz) with open directory binding & offline recovery banner.
 import "./companion-dest-styles.ts";
-import { COMPANION_SPECIES, defaultPersonaForSpecies, getCompanionSpecies } from "@ramulus/companion";
+import {
+  COMPANION_SPECIES,
+  defaultPersonaForSpecies,
+  getCompanionSpecies,
+  sanitizeCompanionSlug,
+} from "@ramulus/companion";
 import type {
   CompanionAlertPace,
   CompanionAppearance,
   CompanionBackdropPreset,
-  ExecutorInfo,
+  CompanionExecutorSpec,
   PermissionMode,
 } from "@ramulus/core";
-import { DEFAULT_COMPANION_PERMISSION_MODE } from "@ramulus/core";
+import { companionExecutorSettings, DEFAULT_COMPANION_EXECUTOR_SPEC } from "@ramulus/core";
+import { formatNumber } from "@ramulus/i18n/runtime";
 import { useId, useState } from "react";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useLocalHostControl } from "../host/use-local-host.ts";
 import { useHostTree } from "../host.tsx";
-import { useT } from "../i18n.tsx";
+import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { useCompanionModelPreferences } from "../model/host-composer-memory.ts";
 import { openPairRemoteHostDialog } from "../settings/host/HostConnections.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import { RemoteDirBrowser } from "../ui/RemoteDirBrowser.tsx";
 import {
   WizardDone,
@@ -35,9 +43,11 @@ import {
 } from "../ui/Wizard.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionEmptyEmblem } from "./CompanionEmptyArt.tsx";
+import { CompanionExecutorSettings } from "./CompanionExecutorSettings.tsx";
+import { resolveCompanionAccess, useCompanionHost } from "./companion-access.ts";
 import { COMPANION_BACKDROP_PRESETS } from "./companion-backdrop.ts";
 import { openCompanionViewTab } from "./keys.ts";
-import { useCompanionActions, useCompanionSummary, useCompanionsDirectory, usePatReaction } from "./use-companion.ts";
+import { useCompanionActions, useCompanionsDirectory, usePatReaction } from "./use-companion.ts";
 
 const PERM_OPTIONS: readonly PermissionMode[] = ["read-only", "ask", "auto", "full"];
 const PACE_OPTIONS: readonly CompanionAlertPace[] = ["urgent", "normal", "all"];
@@ -109,16 +119,6 @@ const COMPANION_STARTER_TEMPLATES: readonly CompanionStarterTemplate[] = [
   },
 ];
 
-function slugifyName(raw: string): string {
-  const cleaned = raw
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 48);
-  return cleaned || `companion-${Math.random().toString(36).slice(2, 6)}`;
-}
-
 export function CompanionOfflineBanner({ message, className = "" }: { message: string; className?: string }) {
   const api = useShell();
   const t = useT();
@@ -175,7 +175,7 @@ function CompanionCreateWizard({
   const slugInputId = useId();
   const dirInputId = useId();
   const { hostGroups } = useCompanionsDirectory();
-  const { locale, executors, readyExecutors, defaultExecutor, defaults } = useCompanionSummary();
+  const locale = useLocale();
   const { createCompanion, selectCompanion, setView } = useCompanionActions();
 
   const defaultHostId = initialHostId ?? hostGroups.find((g) => g.local)?.hostId ?? hostGroups[0]?.hostId ?? "";
@@ -188,6 +188,7 @@ function CompanionCreateWizard({
     companionId: string;
     hostId: string;
     name: string;
+    slug?: string;
   } | null>(null);
 
   const initialSpecies = getCompanionSpecies(initialAppearance?.speciesId ?? "ramulus");
@@ -200,48 +201,75 @@ function CompanionCreateWizard({
   const [backdropPreset, setBackdropPreset] = useState<CompanionBackdropPreset>(
     initialAppearance?.backdropPreset ?? "none",
   );
-  const [name, setName] = useState(initialName ?? initialSpecies.defaultPersona[locale].name);
+  const [name, setName] = useState(initialName ?? null);
+  const [more, setMore] = useState(false);
+  const [showLook, setShowLook] = useState(false);
+  const [customizedLook, setCustomizedLook] = useState(Boolean(initialAppearance));
   const [slug, setSlug] = useState("");
   const [dirMode, setDirMode] = useState<"managed" | "custom">("managed");
   const [customPath, setCustomPath] = useState("");
   const [browsingDir, setBrowsingDir] = useState(false);
-  const [execMode, setExecMode] = useState<"inherit" | "override">("inherit");
-  const [mainExecutor, setMainExecutor] = useState<string>(
-    defaults?.mainExecutor ?? defaultExecutor?.id ?? readyExecutors[0]?.id ?? "",
-  );
+  const [mainExec, setMainExec] = useState<CompanionExecutorSpec>(DEFAULT_COMPANION_EXECUTOR_SPEC);
   const [permissionOverride, setPermissionOverride] = useState<PermissionMode | null>(null);
-  const [paceOverride, setPaceOverride] = useState<CompanionAlertPace | null>(null);
+  const [paceChoice, setPaceChoice] = useState<CompanionAlertPace | null>();
   const [makePrimary, setMakePrimary] = useState(false);
   const [pinCompanion, setPinCompanion] = useState(false);
 
   const selectedSpecies = getCompanionSpecies(speciesId);
-  const resolvedName = name.trim() || selectedSpecies.defaultPersona[locale].name;
-  const resolvedSlug = slug.trim() ? slugifyName(slug) : slugifyName(resolvedName);
+  const targetHostGroup = hostGroups.find((g) => g.hostId === hostId) ?? (!hostId ? hostGroups[0] : null);
+  const targetHostId = targetHostGroup?.hostId ?? "";
+  const { hostDefaults, executors } = useCompanionHost(targetHostId);
+  const { preferences } = useCompanionModelPreferences(targetHostId);
+  const workspace = useHostTree((s) =>
+    s.workspaces.find((ws) => (!ws.hostId || ws.hostId === targetHostId) && !ws.archived && !ws.unavailable),
+  );
+  const directoryClient =
+    targetHostGroup && api.host.directory
+      ? api.host.directory.clientForHost?.(targetHostGroup.hostKey)
+      : api.host.client;
+  const existingNames = new Set(
+    targetHostGroup?.companions.filter((c) => c.status !== "archived").map((c) => c.name.trim().toLowerCase()),
+  );
+  const baseName = name?.trim() || selectedSpecies.defaultPersona[locale].name;
+  let suggestion = baseName;
+  for (let i = 2; existingNames.has(suggestion.toLowerCase()); i++) {
+    const suffix = ` ${formatNumber(i, locale)}`;
+    suggestion = baseName.slice(0, 40 - suffix.length).trimEnd() + suffix;
+  }
+  const resolvedName = name?.trim() || suggestion;
+  const selectedTemplate = COMPANION_STARTER_TEMPLATES.find((tpl) => tpl.id === templateId);
+  const paceOverride = paceChoice === undefined ? (selectedTemplate?.paceOverride ?? null) : paceChoice;
+  const execConfig = { mainExec, workerExec: DEFAULT_COMPANION_EXECUTOR_SPEC };
+  const access = resolveCompanionAccess(t, hostDefaults, executors, {
+    ...execConfig,
+    permissionMode: permissionOverride,
+    workspaceGrants: [],
+  });
+  const execution = companionExecutorSettings(hostDefaults, execConfig, "main", { executors, preferences });
+  // Only the Host knows which managed names are available at creation time.
+  const resolvedSlug = sanitizeCompanionSlug(slug, "");
+  const invalidSlug = Boolean(slug.trim() && !resolvedSlug);
+  const missingDirectory = dirMode === "custom" && !customPath.trim();
   const previewAppearance: CompanionAppearance = {
-    speciesId: selectedSpecies.id,
-    colorwayId,
-    accessoryId,
     customCoatColor: null,
     customImage: null,
     customImageKind: null,
+    ...(speciesId === initialSpecies.id &&
+    colorwayId === (initialAppearance?.colorwayId ?? initialSpecies.defaultColorwayId)
+      ? initialAppearance
+      : {}),
+    speciesId: selectedSpecies.id,
+    colorwayId,
+    accessoryId,
     backdropPreset,
   };
   const { patted, patTier, squished, bubble, pat, pressHandlers } = usePatReaction(selectedSpecies.id, locale);
-  const targetHostGroup = hostGroups.find((g) => g.hostId === hostId) ?? hostGroups[0] ?? null;
-  const targetDefaults = useHostTree((s) =>
-    targetHostGroup && api.host.directory?.hostState
-      ? api.host.directory.hostState(targetHostGroup.hostKey)?.companionDefaults
-      : s.companionDefaults,
-  );
-  const permissionMode = permissionOverride ?? targetDefaults?.permissionMode ?? DEFAULT_COMPANION_PERMISSION_MODE;
   const targetHostLive = targetHostGroup ? targetHostGroup.connection === "live" : false;
   const hasActiveCompanionsOnHost = (targetHostGroup?.companions ?? []).some((p) => p.status !== "archived");
   const willBePrimary = !hasActiveCompanionsOnHost || makePrimary;
 
   const steps = [
     { id: "identity", label: t("companion.create.stepIdentity") },
-    { id: "directory", label: t("companion.create.stepDirectory") },
-    { id: "executors", label: t("companion.create.stepExecutors") },
     { id: "review", label: t("companion.create.stepReview") },
   ] as const;
 
@@ -253,7 +281,7 @@ function CompanionCreateWizard({
   };
 
   const pickNativeFolder = async () => {
-    if (!api.platform.pickFolder) {
+    if (!targetHostGroup?.local || !api.platform.pickFolder) {
       setBrowsingDir((v) => !v);
       return;
     }
@@ -262,7 +290,7 @@ function CompanionCreateWizard({
   };
 
   const submitCreate = async () => {
-    if (saving) return;
+    if (saving || !targetHostLive || !hostDefaults || invalidSlug) return;
     if (dirMode === "custom" && !customPath.trim()) {
       setError(t("companion.dir.path"));
       return;
@@ -271,12 +299,11 @@ function CompanionCreateWizard({
     setError(null);
     try {
       const basePersona = defaultPersonaForSpecies(selectedSpecies.id, locale);
-      const selectedTemplate = COMPANION_STARTER_TEMPLATES.find((tpl) => tpl.id === templateId);
       const templateRules = selectedTemplate?.ruleKeys ? selectedTemplate.ruleKeys.map((k) => t(k)) : basePersona.rules;
       const outcome = await createCompanion(
         {
           name: resolvedName,
-          slug: resolvedSlug,
+          ...(resolvedSlug ? { slug: resolvedSlug } : {}),
           isPrimary: willBePrimary,
           ...(pinCompanion ? { pinned: true } : {}),
           workspacePath: dirMode === "custom" ? customPath.trim() : null,
@@ -287,17 +314,8 @@ function CompanionCreateWizard({
             greeting: basePersona.greeting.replace(basePersona.name, resolvedName),
             rules: templateRules,
           },
-          ...(execMode === "override" && mainExecutor
-            ? {
-                mainExec: {
-                  mode: "override" as const,
-                  executor: mainExecutor,
-                  model: null,
-                  effort: null,
-                },
-                ...(permissionOverride ? { permissionMode: permissionOverride } : {}),
-              }
-            : {}),
+          ...(mainExec.mode === "override" ? { mainExec } : {}),
+          ...(permissionOverride ? { permissionMode: permissionOverride } : {}),
           ...(paceOverride ? { paceOverride } : {}),
         },
         { hostId: targetHostGroup?.hostId ?? null, silent: true },
@@ -305,13 +323,17 @@ function CompanionCreateWizard({
 
       if (outcome.error) {
         triggerHaptic(api.platform, api.ui, "error");
-        setError(outcome.error);
+        setError(
+          resolvedSlug && outcome.receipt?.error?.code === "conflict"
+            ? t("companion.create.slugTaken", { slug: resolvedSlug })
+            : outcome.receipt?.error?.code === "path_collision"
+              ? t("companion.dir.collision")
+              : outcome.error,
+        );
         return;
       }
 
-      const result = outcome.receipt?.result as
-        | { companionId?: string; hostId?: string; dataEpoch?: string }
-        | undefined;
+      const result = outcome.receipt?.result;
       const newCompanionId = result?.companionId ?? "";
       const newHostId = result?.hostId ?? targetHostGroup?.hostId ?? "";
       const newEpoch = result?.dataEpoch ?? "";
@@ -319,8 +341,12 @@ function CompanionCreateWizard({
         selectCompanion({ hostId: newHostId, dataEpoch: newEpoch, companionId: newCompanionId });
       }
       triggerHaptic(api.platform, api.ui, "success");
-      setCreatedCompanion({ companionId: newCompanionId, hostId: newHostId, name: resolvedName });
-      api.overlays.toast(t("companion.create.created", { name: resolvedName }), { kind: "ok" });
+      setCreatedCompanion({
+        companionId: newCompanionId,
+        hostId: newHostId,
+        name: resolvedName,
+        ...(result?.slug ? { slug: result.slug } : {}),
+      });
     } finally {
       setSaving(false);
     }
@@ -336,7 +362,10 @@ function CompanionCreateWizard({
           targetHostGroup?.hostName ? (
             <span className="companion-create-done-host">
               <Icon name="server" cls="xs" />
-              <span>{targetHostGroup.hostName}</span>
+              <span>
+                {targetHostGroup.hostName}
+                {createdCompanion.slug ? ` · ${createdCompanion.slug}` : null}
+              </span>
             </span>
           ) : null
         }
@@ -384,7 +413,7 @@ function CompanionCreateWizard({
         current={step}
         highest={highest}
         onSelect={goStep}
-        disabled={saving}
+        disabled={saving || invalidSlug || missingDirectory}
         label={t("companion.create.title")}
       />
 
@@ -393,156 +422,65 @@ function CompanionCreateWizard({
       <WizardStep stepKey={step}>
         {step === 0 ? (
           <>
-            <WizardHead title={t("companion.wizard.step1Head")} sub={t("companion.wizard.step1Sub")} />
-
-            <WizardSection title={t("companion.template.sectionTitle")}>
-              <WizardOptionGroup mode="radio" label={t("companion.template.sectionTitle")}>
-                {COMPANION_STARTER_TEMPLATES.map((tpl) => {
-                  const sp = getCompanionSpecies(tpl.speciesId);
-                  return (
-                    <WizardOptionCard
-                      key={tpl.id}
-                      mode="radio"
-                      compact
-                      selected={templateId === tpl.id}
-                      onSelect={() => {
-                        setTemplateId(tpl.id);
-                        if (tpl.id !== "custom") {
-                          setSpeciesId(sp.id);
-                          setColorwayId(tpl.colorwayId ?? sp.defaultColorwayId);
-                          setAccessoryId(tpl.accessoryId ?? sp.defaultAccessoryId);
-                          if (!initialName) setName(sp.defaultPersona[locale].name);
-                          if (tpl.paceOverride !== undefined) setPaceOverride(tpl.paceOverride);
-                        }
-                      }}
-                      leading={
-                        <CompanionAvatar
-                          appearance={{
-                            speciesId: sp.id,
-                            colorwayId: tpl.colorwayId ?? sp.defaultColorwayId,
-                            accessoryId: tpl.accessoryId ?? sp.defaultAccessoryId,
-                            customCoatColor: null,
-                            customImage: null,
-                            customImageKind: null,
-                          }}
-                          size={30}
-                        />
-                      }
-                      title={t(tpl.titleKey)}
-                      description={t(tpl.descKey)}
-                    />
-                  );
-                })}
-              </WizardOptionGroup>
-            </WizardSection>
-
-            <div
-              className="companion-wiz-hero-stage"
-              data-backdrop={backdropPreset !== "none" ? backdropPreset : undefined}
-            >
-              <button
-                type="button"
-                className="companion-stage-companion-btn"
-                {...pressHandlers}
-                onClick={pat}
-                aria-label={`${resolvedName} · ${t("companion.pat")}`}
-              >
-                <CompanionAvatar
-                  appearance={previewAppearance}
-                  state={patted ? "wave" : "idle"}
-                  size={92}
-                  glow
-                  patted={patted}
-                  patTier={patTier}
-                  squished={squished}
-                  motion="hero"
-                />
-              </button>
-              {bubble ? (
-                <span className="companion-pat-bubble" role="status" aria-live="polite">
-                  {bubble}
-                </span>
-              ) : (
-                <span className="dim">{selectedSpecies.tagline[locale]}</span>
-              )}
-              <fieldset
-                className="companion-wiz-swatches"
-                aria-label={t("companion.studio.colorwayTitle")}
-                style={{ border: 0, margin: 0, padding: 0 }}
-              >
-                {selectedSpecies.colorways.map((cw) => (
-                  <button
-                    key={cw.id}
-                    type="button"
-                    className="companion-wiz-swatch"
-                    aria-label={cw.name[locale]}
-                    aria-pressed={colorwayId === cw.id}
-                    style={{ background: `linear-gradient(135deg, ${cw.swatch[0]} 0 54%, ${cw.swatch[1]} 54% 100%)` }}
-                    onClick={() => setColorwayId(cw.id)}
-                  >
-                    {colorwayId === cw.id ? <Icon name="check" cls="xs" /> : null}
-                  </button>
-                ))}
-              </fieldset>
-            </div>
-
-            <fieldset
-              className="companion-wiz-species-grid"
-              aria-label={t("companion.studio.speciesTitle")}
-              style={{ border: 0, margin: 0, padding: 0 }}
-            >
-              {COMPANION_SPECIES.map((sp) => (
-                <button
-                  key={sp.id}
-                  type="button"
-                  className="companion-wiz-species-item"
-                  aria-pressed={speciesId === sp.id}
-                  onClick={() => {
-                    setSpeciesId(sp.id);
-                    setColorwayId(sp.defaultColorwayId);
-                    setAccessoryId(sp.defaultAccessoryId);
-                    if (!initialName) setName(sp.defaultPersona[locale].name);
-                  }}
-                >
-                  <CompanionAvatar
-                    appearance={{
-                      speciesId: sp.id,
-                      colorwayId: sp.defaultColorwayId,
-                      accessoryId: sp.defaultAccessoryId,
-                      customCoatColor: null,
-                      customImage: null,
-                      customImageKind: null,
-                    }}
-                    size={46}
-                  />
-                  <b>{sp.name[locale]}</b>
-                </button>
-              ))}
-            </fieldset>
-
-            <div className="field-row">
+            <div className="companion-wiz-name">
+              <CompanionAvatar appearance={previewAppearance} size={56} />
               <div className="field">
                 <label htmlFor={nameInputId}>{t("companion.create.name")}</label>
                 <input
                   id={nameInputId}
                   className="input"
-                  value={name}
+                  value={name ?? suggestion}
+                  placeholder={suggestion}
                   maxLength={40}
                   onChange={(e) => setName(e.target.value)}
                 />
-              </div>
-              <div className="field">
-                <label htmlFor={slugInputId}>{t("companion.create.slug")}</label>
-                <input
-                  id={slugInputId}
-                  className="input mono"
-                  value={slug}
-                  placeholder={resolvedSlug}
-                  maxLength={64}
-                  onChange={(e) => setSlug(e.target.value)}
-                />
+                {resolvedName !== suggestion ? (
+                  <button type="button" className="link-btn" onClick={() => setName(suggestion)}>
+                    {t("companion.create.suggestName", { name: suggestion })}
+                  </button>
+                ) : null}
               </div>
             </div>
+            <WizardHead title={t("companion.template.sectionTitle")} />
+            <WizardOptionGroup mode="radio" layout="grid" label={t("companion.template.sectionTitle")}>
+              {COMPANION_STARTER_TEMPLATES.map((tpl) => {
+                const sp = getCompanionSpecies(tpl.speciesId);
+                return (
+                  <WizardOptionCard
+                    key={tpl.id}
+                    mode="radio"
+                    compact
+                    selected={templateId === tpl.id}
+                    onSelect={() => {
+                      setTemplateId(tpl.id);
+                      if (tpl.id === "custom") {
+                        setMore(true);
+                        setShowLook(true);
+                      } else if (!customizedLook) {
+                        setSpeciesId(sp.id);
+                        setColorwayId(tpl.colorwayId ?? sp.defaultColorwayId);
+                        setAccessoryId(tpl.accessoryId ?? sp.defaultAccessoryId);
+                      }
+                    }}
+                    leading={
+                      <CompanionAvatar
+                        appearance={{
+                          speciesId: sp.id,
+                          colorwayId: tpl.colorwayId ?? sp.defaultColorwayId,
+                          accessoryId: tpl.accessoryId ?? sp.defaultAccessoryId,
+                          customCoatColor: null,
+                          customImage: null,
+                          customImageKind: null,
+                        }}
+                        size={30}
+                      />
+                    }
+                    title={t(tpl.titleKey)}
+                    description={templateId === tpl.id ? t(tpl.descKey) : undefined}
+                  />
+                );
+              })}
+            </WizardOptionGroup>
 
             {hostGroups.length > 1 ? (
               <WizardSection title={t("companion.create.host")}>
@@ -553,12 +491,20 @@ function CompanionCreateWizard({
                       mode="radio"
                       compact
                       icon="server"
-                      selected={hostId === hg.hostId}
+                      selected={targetHostId === hg.hostId}
                       title={hg.hostName}
                       badge={hg.route ? t(`companion.route.${hg.route}`) : undefined}
-                      meta={hg.companions.length > 0 ? `${hg.companions.length} Companions` : undefined}
+                      meta={
+                        hg.companions.length > 0
+                          ? t("companion.create.hostCount", { n: hg.companions.length })
+                          : undefined
+                      }
                       onSelect={() => {
-                        if (hostId !== hg.hostId) setPermissionOverride(null);
+                        if (targetHostId === hg.hostId) return;
+                        setMainExec(DEFAULT_COMPANION_EXECUTOR_SPEC);
+                        setCustomPath("");
+                        setBrowsingDir(false);
+                        setMakePrimary(false);
                         setHostId(hg.hostId);
                       }}
                     />
@@ -566,207 +512,329 @@ function CompanionCreateWizard({
                 </WizardOptionGroup>
               </WizardSection>
             ) : null}
-          </>
-        ) : step === 1 ? (
-          <>
-            <WizardHead
-              title={t("companion.create.stepDirectory")}
-              sub={t("companion.dir.unbindBody", { path: "<companionDir>" })}
-            />
-            <WizardOptionGroup mode="radio" label={t("companion.create.stepDirectory")}>
-              <WizardOptionCard
-                mode="radio"
-                icon="folder"
-                selected={dirMode === "managed"}
-                title={t("companion.dir.defaultMode")}
-                description={`~/.ramulus/companions/${resolvedSlug}/`}
-                onSelect={() => setDirMode("managed")}
-              />
-              <WizardOptionCard
-                mode="radio"
-                icon="link"
-                selected={dirMode === "custom"}
-                title={t("companion.dir.customMode")}
-                description={t("companion.dir.collision")}
-                onSelect={() => setDirMode("custom")}
-              />
-            </WizardOptionGroup>
 
-            {dirMode === "custom" ? (
-              <div className="companion-wiz-dir-box">
-                <label htmlFor={dirInputId} className="lbl">
-                  {t("companion.dir.path")}
-                </label>
-                <div className="companion-wiz-dir-row">
-                  <input
-                    id={dirInputId}
-                    className="input mono"
-                    value={customPath}
-                    placeholder="/path/to/workspace"
-                    onChange={(e) => setCustomPath(e.target.value)}
-                  />
-                  <button type="button" className="btn sm" onClick={() => void pickNativeFolder()}>
-                    <Icon name="folderOpen" cls="xs" />
-                    <span>{t("companion.dir.browse")}</span>
+            <WizardSection
+              title={t("perm.pickerTitle")}
+              aside={
+                permissionOverride && hostDefaults ? (
+                  <button type="button" className="btn xs ghost" onClick={() => setPermissionOverride(null)}>
+                    <Icon name="reset" cls="xs" />
+                    {access.inheritLabel}
                   </button>
-                </div>
-                {browsingDir && api.host.client ? (
-                  <RemoteDirBrowser
-                    client={api.host.client}
-                    value={customPath}
-                    onChange={setCustomPath}
-                    onSelect={(p) => {
-                      setCustomPath(p);
-                      setBrowsingDir(false);
-                    }}
-                  />
-                ) : null}
-              </div>
-            ) : null}
-          </>
-        ) : step === 2 ? (
-          <>
-            <WizardHead title={t("companion.create.stepExecutors")} sub={t("companion.cfg.executors")} />
-            <WizardOptionGroup mode="radio" label={t("companion.create.stepExecutors")}>
-              <WizardOptionCard
-                mode="radio"
-                icon="sparkles"
-                selected={execMode === "inherit"}
-                title={t("set.companion.inheritHost")}
-                description={targetDefaults?.mainExecutor ?? defaultExecutor?.name ?? t("companion.cfg.autoExec")}
-                onSelect={() => setExecMode("inherit")}
-              />
-              <WizardOptionCard
-                mode="radio"
-                icon="agent"
-                selected={execMode === "override"}
-                title={t("companion.cfg.mainExec")}
-                description={t("companion.cfg.mainExecSub")}
-                onSelect={() => setExecMode("override")}
-              />
-            </WizardOptionGroup>
-
-            {execMode === "override" ? (
-              <WizardSection title={t("companion.cfg.executors")}>
-                <WizardOptionGroup mode="radio" layout="grid" label={t("companion.cfg.mainExec")}>
-                  {executors.map((ex: ExecutorInfo) => (
-                    <WizardOptionCard
-                      key={ex.id}
-                      mode="radio"
-                      compact
-                      icon="agent"
-                      selected={mainExecutor === ex.id}
-                      title={ex.name}
-                      meta={ex.readiness.status}
-                      onSelect={() => setMainExecutor(ex.id)}
-                    />
-                  ))}
-                </WizardOptionGroup>
-                <div className="field" style={{ marginTop: 10 }}>
-                  <span className="lbl">{t("companion.cfg.permission")}</span>
-                  <fieldset className="seg" aria-label={t("companion.cfg.permission")}>
+                ) : hostDefaults ? (
+                  t("set.companion.inheritHost")
+                ) : undefined
+              }
+            >
+              {hostDefaults ? (
+                <>
+                  <fieldset className="seg" aria-label={t("perm.pickerTitle")}>
                     {PERM_OPTIONS.map((mode) => (
                       <button
                         key={mode}
                         type="button"
-                        aria-pressed={permissionMode === mode}
+                        aria-pressed={access.effectiveMode === mode}
+                        disabled={access.supportedModes && !access.supportedModes.includes(mode)}
                         onClick={() => setPermissionOverride(mode)}
                       >
                         {t(`perm.${mode}`)}
                       </button>
                     ))}
                   </fieldset>
-                </div>
-              </WizardSection>
-            ) : null}
-
-            <WizardSection title={t("companion.cfg.pace")}>
-              <fieldset className="seg" aria-label={t("companion.cfg.pace")}>
-                <button type="button" aria-pressed={paceOverride === null} onClick={() => setPaceOverride(null)}>
-                  {t("set.companion.inheritHost")}
-                </button>
-                {PACE_OPTIONS.map((p) => (
-                  <button key={p} type="button" aria-pressed={paceOverride === p} onClick={() => setPaceOverride(p)}>
-                    {t(`companion.cfg.pace.${p}`)}
-                  </button>
-                ))}
-              </fieldset>
+                  {access.adjustment ? <span className="perm-native-note">{access.adjustment}</span> : null}
+                  <span className="dim">
+                    {t("companion.wsAccess.title")} · {access.workspaceLabel}
+                  </span>
+                </>
+              ) : (
+                <span className="dim">{t("common.loading")}</span>
+              )}
             </WizardSection>
+            <Disclosure
+              variant="section"
+              summary={t("companion.create.more")}
+              open={more}
+              onToggle={setMore}
+              bodyClassName="companion-wiz-more"
+            >
+              {more ? (
+                <>
+                  <Disclosure
+                    variant="section"
+                    summary={t("ob.companion.species")}
+                    open={showLook}
+                    onToggle={setShowLook}
+                    bodyClassName="companion-wiz-more"
+                  >
+                    {showLook ? (
+                      <>
+                        <div
+                          className="companion-wiz-hero-stage"
+                          data-backdrop={backdropPreset !== "none" ? backdropPreset : undefined}
+                        >
+                          <button
+                            type="button"
+                            className="companion-stage-companion-btn"
+                            {...pressHandlers}
+                            onClick={pat}
+                            aria-label={`${resolvedName} · ${t("companion.pat")}`}
+                          >
+                            <CompanionAvatar
+                              appearance={previewAppearance}
+                              state={patted ? "wave" : "idle"}
+                              size={92}
+                              glow
+                              patted={patted}
+                              patTier={patTier}
+                              squished={squished}
+                              motion="hero"
+                            />
+                          </button>
+                          {bubble ? (
+                            <span className="companion-pat-bubble" role="status" aria-live="polite">
+                              {bubble}
+                            </span>
+                          ) : (
+                            <span className="dim">{selectedSpecies.name[locale]}</span>
+                          )}
+                          <fieldset
+                            className="companion-wiz-swatches"
+                            aria-label={t("companion.studio.colorwayTitle")}
+                            style={{ border: 0, margin: 0, padding: 0 }}
+                          >
+                            {selectedSpecies.colorways.map((cw) => (
+                              <button
+                                key={cw.id}
+                                type="button"
+                                className="companion-wiz-swatch"
+                                aria-label={cw.name[locale]}
+                                aria-pressed={colorwayId === cw.id}
+                                style={{
+                                  background: `linear-gradient(135deg, ${cw.swatch[0]} 0 54%, ${cw.swatch[1]} 54% 100%)`,
+                                }}
+                                onClick={() => {
+                                  setCustomizedLook(true);
+                                  setColorwayId(cw.id);
+                                }}
+                              >
+                                {colorwayId === cw.id ? <Icon name="check" cls="xs" /> : null}
+                              </button>
+                            ))}
+                          </fieldset>
+                        </div>
 
-            <WizardSection title={t("companion.backdrop.sectionTitle")}>
-              <div className="companion-backdrop-grid is-compact">
-                {COMPANION_BACKDROP_PRESETS.filter((p) => p.id !== "custom").map((preset) => {
-                  const selected = backdropPreset === preset.id;
-                  return (
-                    <button
-                      key={preset.id}
-                      type="button"
-                      className={`companion-backdrop-card${selected ? " is-selected" : ""}`}
-                      aria-pressed={selected}
-                      onClick={() => setBackdropPreset(preset.id)}
-                    >
-                      <span className="companion-backdrop-swatch" data-preset={preset.id} />
-                      <span className="companion-backdrop-label ell">
-                        {t(preset.labelKey as Parameters<typeof t>[0])}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </WizardSection>
+                        <fieldset
+                          className="companion-wiz-species-grid"
+                          aria-label={t("companion.studio.speciesTitle")}
+                          style={{ border: 0, margin: 0, padding: 0 }}
+                        >
+                          {COMPANION_SPECIES.map((sp) => (
+                            <button
+                              key={sp.id}
+                              type="button"
+                              className="companion-wiz-species-item"
+                              aria-pressed={speciesId === sp.id}
+                              onClick={() => {
+                                setCustomizedLook(true);
+                                setSpeciesId(sp.id);
+                                setColorwayId(sp.defaultColorwayId);
+                                setAccessoryId(sp.defaultAccessoryId);
+                              }}
+                            >
+                              <CompanionAvatar
+                                appearance={{
+                                  speciesId: sp.id,
+                                  colorwayId: sp.defaultColorwayId,
+                                  accessoryId: sp.defaultAccessoryId,
+                                  customCoatColor: null,
+                                  customImage: null,
+                                  customImageKind: null,
+                                }}
+                                size={46}
+                              />
+                              <b>{sp.name[locale]}</b>
+                            </button>
+                          ))}
+                        </fieldset>
+                      </>
+                    ) : null}
+                  </Disclosure>
+                  <CompanionExecutorSettings
+                    key={targetHostId}
+                    mainOnly
+                    hostId={targetHostId}
+                    defaults={hostDefaults}
+                    config={execConfig}
+                    executors={executors}
+                    workspaceId={workspace?.id ?? ""}
+                    disabled={!targetHostLive}
+                    onSave={async (_role, spec) => setMainExec(spec)}
+                  />
+                  <WizardSection title={t("companion.create.stepDirectory")}>
+                    <WizardOptionGroup mode="radio" layout="grid" label={t("companion.create.stepDirectory")}>
+                      <WizardOptionCard
+                        mode="radio"
+                        icon="folder"
+                        selected={dirMode === "managed"}
+                        title={t("companion.dir.defaultMode")}
+                        description={t("companion.create.managed")}
+                        onSelect={() => setDirMode("managed")}
+                      />
+                      <WizardOptionCard
+                        mode="radio"
+                        icon="link"
+                        selected={dirMode === "custom"}
+                        title={t("companion.dir.customMode")}
+                        onSelect={() => setDirMode("custom")}
+                      />
+                    </WizardOptionGroup>
 
-            <WizardToggleList>
-              <WizardToggleRow
-                icon="pin"
-                title={t("companion.list.pin")}
-                description={t("companion.create.pinDesc")}
-                checked={pinCompanion}
-                onChange={setPinCompanion}
-              />
-              {hasActiveCompanionsOnHost ? (
-                <WizardToggleRow
-                  icon="spark"
-                  title={t("companion.primary.set")}
-                  description={t("companion.primary.transferBody")}
-                  checked={makePrimary}
-                  onChange={setMakePrimary}
-                />
+                    {dirMode === "custom" ? (
+                      <div className="companion-wiz-dir-box">
+                        <span className="dim">{t("companion.create.folderWrites")}</span>
+                        <label htmlFor={dirInputId} className="lbl">
+                          {t("companion.dir.path")}
+                        </label>
+                        <div className="companion-wiz-dir-row">
+                          <input
+                            id={dirInputId}
+                            className="input mono"
+                            value={customPath}
+                            onChange={(e) => setCustomPath(e.target.value)}
+                          />
+                          <button type="button" className="btn sm" onClick={() => void pickNativeFolder()}>
+                            <Icon name="folderOpen" cls="xs" />
+                            <span>{t("companion.dir.browse")}</span>
+                          </button>
+                        </div>
+                        {browsingDir && directoryClient ? (
+                          <RemoteDirBrowser
+                            client={directoryClient}
+                            value={customPath}
+                            onChange={setCustomPath}
+                            onSelect={(p) => {
+                              setCustomPath(p);
+                              setBrowsingDir(false);
+                            }}
+                          />
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    <div className="field">
+                      <label htmlFor={slugInputId}>{t("companion.create.slug")}</label>
+                      <input
+                        id={slugInputId}
+                        className="input mono"
+                        value={slug}
+                        placeholder={t("host.path.auto")}
+                        aria-invalid={invalidSlug || undefined}
+                        maxLength={64}
+                        onChange={(e) => setSlug(e.target.value)}
+                      />
+                    </div>
+                  </WizardSection>
+                  <WizardSection title={t("companion.cfg.pace")}>
+                    <fieldset className="seg" aria-label={t("companion.cfg.pace")}>
+                      <button type="button" aria-pressed={paceOverride === null} onClick={() => setPaceChoice(null)}>
+                        {t("set.companion.inheritHost")}
+                      </button>
+                      {PACE_OPTIONS.map((p) => (
+                        <button
+                          key={p}
+                          type="button"
+                          aria-pressed={paceOverride === p}
+                          onClick={() => setPaceChoice(p)}
+                        >
+                          {t(`companion.cfg.pace.${p}`)}
+                        </button>
+                      ))}
+                    </fieldset>
+                  </WizardSection>
+
+                  <WizardSection title={t("companion.backdrop.sectionTitle")}>
+                    <div className="companion-backdrop-grid is-compact">
+                      {COMPANION_BACKDROP_PRESETS.filter((p) => p.id !== "custom").map((preset) => {
+                        const selected = backdropPreset === preset.id;
+                        return (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            className={`companion-backdrop-card${selected ? " is-selected" : ""}`}
+                            aria-pressed={selected}
+                            onClick={() => setBackdropPreset(preset.id)}
+                          >
+                            <span className="companion-backdrop-swatch" data-preset={preset.id} />
+                            <span className="companion-backdrop-label ell">
+                              {t(preset.labelKey as Parameters<typeof t>[0])}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </WizardSection>
+
+                  <WizardToggleList>
+                    <WizardToggleRow
+                      icon="pin"
+                      title={t("companion.list.pin")}
+                      description={t("companion.create.pinDesc")}
+                      checked={pinCompanion}
+                      onChange={setPinCompanion}
+                    />
+                    {hasActiveCompanionsOnHost ? (
+                      <WizardToggleRow
+                        icon="spark"
+                        title={t("companion.primary.set")}
+                        description={t("companion.primary.transferBody")}
+                        checked={makePrimary}
+                        onChange={setMakePrimary}
+                      />
+                    ) : null}
+                  </WizardToggleList>
+                </>
               ) : null}
-            </WizardToggleList>
+            </Disclosure>
           </>
         ) : (
           <>
-            <WizardHead title={t("companion.create.stepReview")} sub={resolvedName} />
+            <WizardHead title={resolvedName} badge={selectedTemplate ? t(selectedTemplate.titleKey) : undefined} />
             <WizardFacts
               items={[
-                { label: t("companion.create.name"), value: resolvedName },
-                { label: t("companion.create.slug"), value: resolvedSlug, mono: true },
-                { label: t("companion.create.host"), value: targetHostGroup?.hostName || "-" },
                 {
-                  label: t("companion.create.stepDirectory"),
-                  value: dirMode === "custom" ? customPath.trim() : `~/.ramulus/companions/${resolvedSlug}/`,
-                  mono: true,
+                  label: t("perm.pickerTitle"),
+                  value: hostDefaults ? t(`perm.${access.effectiveMode}`) : t("common.loading"),
                 },
+                { label: t("companion.wsAccess.title"), value: access.workspaceLabel },
+                { label: t("companion.create.host"), value: targetHostGroup?.hostName },
                 {
                   label: t("companion.cfg.mainExec"),
-                  value:
-                    execMode === "inherit"
-                      ? t("set.companion.inheritHost")
-                      : (executors.find((e) => e.id === mainExecutor)?.name ?? mainExecutor),
+                  value: [
+                    access.executor?.name ?? execution.executor ?? t("companion.cfg.autoExec"),
+                    execution.model,
+                    execution.effort,
+                  ]
+                    .filter(Boolean)
+                    .join(" · "),
                 },
                 {
-                  label: t("companion.primary.badge"),
-                  value: willBePrimary ? t("companion.switcher.primaryBadge") : "-",
+                  label: t("companion.create.stepDirectory"),
+                  value: dirMode === "custom" ? customPath.trim() : t("companion.create.managed"),
+                  mono: dirMode === "custom",
                 },
+                ...(resolvedSlug ? [{ label: t("companion.create.slug"), value: resolvedSlug, mono: true }] : []),
+                ...(willBePrimary ? [{ label: t("companion.primary.badge"), value: resolvedName }] : []),
               ]}
             />
+            {access.adjustment ? <p className="perm-native-note">{access.adjustment}</p> : null}
+            {dirMode === "custom" ? <span className="dim">{t("companion.create.folderWrites")}</span> : null}
           </>
         )}
 
-        {error ? (
+        {invalidSlug || error || (missingDirectory && !more) ? (
           <p className="inline-err" role="alert">
             <Icon name="info" cls="xs" />
-            <span>{error}</span>
+            <span>{invalidSlug ? t("library.nameHelp") : (error ?? t("companion.dir.path"))}</span>
           </p>
         ) : null}
       </WizardStep>
@@ -781,7 +849,10 @@ function CompanionCreateWizard({
         primaryType="button"
         primaryLabel={step < steps.length - 1 ? t("companion.wizard.next") : t("companion.create.finish")}
         primaryArrow={step < steps.length - 1}
-        primaryDisabled={saving || (step === steps.length - 1 && !targetHostLive)}
+        primaryBusy={saving}
+        primaryDisabled={
+          invalidSlug || missingDirectory || (step === steps.length - 1 && (!targetHostLive || !hostDefaults))
+        }
         onPrimary={step < steps.length - 1 ? () => goStep(step + 1) : () => void submitCreate()}
       />
     </div>

@@ -85,7 +85,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(frame).toContain("var(--glass-chrome)");
     expect(frame).toMatch(/\[data-settings="on"\]::before\s*\{\s*grid-column-end: -1/);
     expect(shell).toMatch(/\.pane\s*\{[^}]*background: var\(--pane-fill, var\(--stage-fill\)\)/);
-    expect(settings).toMatch(/\.set-main\s*\{[^}]*background: var\(--pane-fill, var\(--stage-fill\)\)/);
+    expect(shell).toMatch(/\.set-main\s*\{[^}]*background: var\(--pane-fill, var\(--stage-fill\)\)/);
     expect(settings).toMatch(/\.set-veil\[data-state="closing"\]\s*\{\s*display: none/);
     const miniature = preview.slice(
       preview.indexOf(".disp-prev-wrap {"),
@@ -104,8 +104,25 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(miniature).not.toMatch(/\.disp-prev-pane\s*\{[^}]*transition:[^;]*background/);
     expect(preview).toMatch(/\.glass-label::before\s*\{[^}]*content: attr\(data-reserve\);[^}]*visibility: hidden/);
     expect(shell).toMatch(
-      /(?:^|\})\s*\.stage\s*>\s*\[data-mode-layer\]\[data-stage-active="false"\]\s*\{[^}]*content-visibility: hidden;[^}]*opacity: 0;/,
+      /^\s*\.stage\s*>\s*\[data-mode-layer\]\[data-stage-active="false"\]\s*\{[^}]*content-visibility: hidden;[^}]*opacity: 0;/m,
     );
+  });
+
+  it("joins adjacent queue, goal, preview and plan rows on the flat edge of the composer", () => {
+    const thread = readFileSync(resolve(STYLES_DIR, "thread.css"), "utf8");
+    expect(thread).toContain("--shelf-inset: var(--radius-composer)");
+    const rows = thread.split(".dock-in > :is(.queue-strip, .goal-dock, .plan-dock) {")[1]?.split("\n}")[0];
+    expect(rows).toContain("margin-inline: var(--shelf-inset)");
+    const joined = rows?.split("&:has(+ :is(.goal-dock, .plan-dock, .composer)) {")[1]?.split("}")[0];
+    expect(joined).toContain("margin-bottom: 0");
+    expect(joined).toContain("border-bottom: 0");
+    const following = rows?.split("& + :is(.goal-dock, .plan-dock) {")[1];
+    expect(following).toContain("opacity: 1");
+    expect(following).toContain("border-top: 0");
+    for (const side of ["start", "end"]) {
+      expect(joined).toContain(`border-end-${side}-radius: 0`);
+      expect(following).toContain(`border-start-${side}-radius: 0`);
+    }
   });
 
   it("uses one reading tint for drafts, replies and edits without stacking the tray under the editor", () => {
@@ -129,16 +146,10 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(baseCss).toMatch(/--glass-composer: color-mix\([^;]*var\(--draft-density\)/);
     expect(thread).toMatch(/\.composer\s*\{[^}]*background: var\(--glass-composer/);
     expect(thread).toMatch(/\.composer-surface\s*\{[^}]*background: var\(--glass-composer/);
-    const shelf = thread.split(".dock-in:has(> [data-activity] + .composer) > [data-activity] {")[1]?.split("\n}")[0];
-    expect(shelf).toContain("--shelf-inset: calc(var(--space-5) - var(--space-1))");
-    const compactShelf = thread.split(
-      '.dock-in:has(> [data-activity] + .composer[data-compact="auto"]) > [data-activity] {',
-    )[1];
-    expect(compactShelf?.split("}")[0]).toContain("--shelf-inset: var(--space-5)");
-    expect(shelf).toContain("var(--glass-composer)");
-    expect(shelf).toContain("--goal-bg: var(--shelf-bg)");
-    expect(shelf).toContain("--plan-bg: var(--shelf-bg)");
-    expect(thread).not.toMatch(/\.queue-strip:has\(\+ \.composer[^}]*margin:[^;]* -/);
+    const glass = thread.split(':root:not([data-stage-glass="off"]) .dock-in {')[1]?.split("}")[0];
+    expect(glass).toContain("--shelf-bg: var(--glass-composer)");
+    for (const row of ["queue", "goal", "plan"]) expect(thread).toContain(`--${row}-bg: var(--shelf-bg)`);
+    expect(thread).toMatch(/\.queue-strip \.queue-list\s*\{\s*--queue-bg: transparent;/);
     for (const [file, selector] of [
       ["rich", ".q-edit-composer"],
       ["workbench", ".user-edit-box"],
@@ -148,7 +159,12 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
     expect(thread).toMatch(/\.new-target-location\s*\{[^}]*background: var\(--draft-control,/);
     expect(tray).toMatch(/\.new-composer-tray\s*\{[^}]*background: var\(--draft-control,/);
-    expect(mobile).toMatch(/\.new-composer-tray\s*\{[^}]*max-width: calc\(var\(--new-measure\) - /);
+    expect(tray).toContain("width: calc(min(100%, var(--new-measure)) - 2 * var(--tray-inset))");
+    expect(mobile).toMatch(/\.new-composer-tray\s*\{\s*--tray-inset:/);
+    const corners = tray.split(".new-composer-tray::after {")[1]?.split("}")[0];
+    expect(corners).toContain("width: calc(var(--radius-composer) - var(--tray-inset))");
+    expect(corners).toContain("mask-image: radial-gradient(");
+    expect(corners).toContain("pointer-events: none");
     for (const css of [tray, mobile]) expect(css).not.toMatch(/\.new-composer-tray\s*\{[^}]*margin-top:\s*-/);
   });
 
@@ -206,7 +222,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
       [".companion-msg-user-bubble", "--companion-user-bg"],
       [".companion-msg-bubble", "--companion-reply-bg"],
     ] as const) {
-      const rule = companion.split(`${selector} {`)[1]?.split("}")[0];
+      const rule = companion.split(`\n${selector} {`)[1]?.split("}")[0];
       expect(rule).toContain(`var(${tone}) var(--message-density)`);
       expect(rule).not.toMatch(/backdrop-filter:|\bopacity:/);
     }
@@ -219,7 +235,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
   it("keeps the window tint between rounded panes and paints each stage edge once", () => {
     const shell = readFileSync(resolve(STYLES_DIR, "shell.css"), "utf8");
     expect(shell).toMatch(
-      /:not\(\[data-settings="on"\]\):has\([^)]*\[data-stage-active="true"\] > \[data-split-layout\]\)::before\s*\{[^}]*background: transparent/,
+      /:not\(\[data-settings="on"\]\)\[data-stage-split\]::before\s*\{[^}]*background: transparent/,
     );
     expect(shell).toMatch(/\.pane-slot > \.pane-tint\s*\{[^}]*overflow: clip/);
     expect(shell).toMatch(/\.pane-tint::before\s*\{[^}]*var\(--stage-fill\)[^}]*var\(--glass-chrome\)/);
@@ -301,6 +317,29 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     )?.[1];
     expect(header).toContain("var(--mob-status-fade)");
     expect(header).not.toContain("inset 0 1px");
+
+    // iOS standalone PWAs preserve full top safe-area clearance and expose a >10px real DOM fixed
+    // sampler strip with opaque background-color + background-clip: text so WebKit's top-edge hit-test
+    // suppresses the iOS 26+ scroll-edge blur over .mob-top without painting over floating glass pills.
+    expect(mobile).toMatch(
+      /:root\[data-tier="mobile"\]:is\(\[data-os="ios"\], \[data-os="ipados"\]\)\[data-runtime="pwa-standalone"\]\s*\{[^}]*--mob-top-pad-t:\s*max\(6px,\s*var\(--sat-eff\)\);/,
+    );
+    const shield = /\.mob-ios-status-shield\s*\{([^}]+)\}/.exec(mobile)?.[1];
+    expect(shield).toContain("position: fixed;");
+    expect(shield).toContain("height: calc(12px / var(--css-zoom, 1));");
+    expect(shield).toContain("background-color: var(--surface);");
+    expect(shield).toContain("background-clip: text;");
+    expect(shield).toContain("pointer-events: none;");
+
+    // Floating bottom nav keeps a consistent ~6.55:1 aspect ratio across portrait phone widths,
+    // iOS scales bottom clearance proportionally with the pill height (~0.54x), and iOS standalone
+    // PWAs pin .app to bottom: 0 while the soft keyboard is closed to prevent a blank chin.
+    expect(mobile).toContain("--mob-bnav-h: clamp(56px, calc(min(420px, var(--vp-w, 100vw) - 16px) / 6.55), 64px);");
+    expect(mobile).toContain("--mob-bottom-pad: max(calc(10px + var(--sab)), calc(4px + var(--sab-corner)));");
+    expect(mobile).toMatch(/:root\[data-tier="mobile"\]\[data-os="ios"\]\s*\{[^}]*--mob-bottom-pad:\s*max\(/);
+    expect(mobile).toMatch(
+      /:root:is\(\[data-os="ios"\], \[data-os="ipados"\]\)\[data-runtime="pwa-standalone"\]:not\(\[data-kb-open="true"\]\)\s+\.app\[data-tier="mobile"\]\[data-keyboard-viewport\]\s*\{[^}]*bottom:\s*0;[^}]*height:\s*auto;/,
+    );
   });
 
   it("wires Capacitor SystemBars --safe-area-inset-* into base.css and forbids direct env(safe-area-inset-*) elsewhere", () => {
@@ -496,7 +535,7 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     const cases = [
       { prefs: {}, native: false, reduce: false, preset: "none", active: undefined },
       { prefs: { backdrop: "constructor" }, native: false, reduce: false, preset: "none", active: undefined },
-      { prefs: { backdrop: "palette" }, native: false, reduce: false, preset: "palette", active: "true" },
+      { prefs: { backdrop: "palette" }, native: false, reduce: false, preset: "palette", active: undefined },
       { prefs: { glass: 30, backdrop: "aurora" }, native: false, reduce: false, preset: "aurora", active: "true" },
       { prefs: { glass: 30, backdrop: "none" }, native: false, reduce: false, preset: "none", active: undefined },
       { prefs: { glass: 0, backdrop: "dusk" }, native: false, reduce: false, preset: "dusk", active: undefined },
@@ -523,16 +562,16 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     }
   });
 
-  it("defaults both appearances to 75% and preserves saved values including opaque", () => {
+  it("defaults both appearances to opaque and preserves legacy and per-appearance values", () => {
     const cases = [
-      { prefs: { appearance: "dark" }, expected: "0.75", stage: "0.4" },
+      { prefs: { appearance: "dark" }, expected: "0", stage: "0" },
       { prefs: { appearance: "dark", darkGlass: 80 }, expected: "0.8", stage: "0.45" },
       { prefs: { appearance: "dark", glass: 45 }, expected: "0.45" },
       { prefs: { appearance: "dark", glass: 75 }, expected: "0.75" },
-      { prefs: { appearance: "dark", glass: 95 }, expected: String(DEFAULT_DARK_SURFACE_GLASS) },
+      { prefs: { appearance: "dark", glass: 95 }, expected: "0.75" },
       { prefs: { appearance: "dark", glass: 0 }, expected: "0" },
       { prefs: { appearance: "dark", glass: 45, darkGlass: 25 }, expected: "0.25" },
-      { prefs: { appearance: "light" }, expected: "0.75", stage: "0.4" },
+      { prefs: { appearance: "light" }, expected: "0", stage: "0" },
       { prefs: { appearance: "light", glass: 80 }, expected: "0.8", stage: "0.45" },
       { prefs: { appearance: "light", glass: 30 }, expected: "0.3" },
       { prefs: { appearance: "light", glass: 50 }, expected: "0.5" },
@@ -732,6 +771,11 @@ describe("Mobile/H5 parity & anti-drift static audit", () => {
     expect(threadCss).toMatch(/\.prose-a :not\(\.rich-table-scroll\) > table th\s*\{[^}]*white-space:\s*nowrap;/);
     expect(threadCss).toMatch(/\.prose-a th,\s*\n\.prose-a td\s*\{[^}]*overflow-wrap:\s*break-word;/);
     expect(richCss).toMatch(/\.rich-table tbody td\s*\{[^}]*overflow-wrap:\s*break-word;/);
+    expect(richCss).toMatch(/\.rich-table :is\(th, td\) code\s*\{[^}]*overflow-wrap:\s*break-word;/);
+    expect(richCss).toContain("container-name: richtable;");
+    expect(richCss).toMatch(/@container richtable \(max-width:\s*560px\)/);
+    expect(richCss).toContain('.rich-table-frame[data-fade-right="true"]::after');
+    expect(richCss).toMatch(/:where\(:root\[data-tier="mobile"\]\) \.rich-table-scroll\s*\{[^}]*max-height:\s*clamp\(/);
     expect(richCss).toMatch(/\.prose-u :not\(\.rich-table-scroll\) > table\s*\{[^}]*overflow-x:\s*auto;/);
     expect(richCss).toMatch(/\.prose-u :not\(\.rich-table-scroll\) > table th\s*\{[^}]*white-space:\s*nowrap;/);
     expect(richCss).toMatch(

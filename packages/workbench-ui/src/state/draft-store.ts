@@ -1,6 +1,6 @@
 // Dedicated high-frequency draft persistence (300ms debounced localStorage) + IndexedDB DraftBlobStore
 // so typing never triggers synchronous full-UiState serialization, and pending image/file attachments survive reload.
-import type { AttachmentRef, ContextCarryPreset, Mention } from "@ramulus/core";
+import { AgentAuthOverride, type AttachmentRef, type ContextCarryPreset, type Mention } from "@ramulus/core";
 
 export type DraftMaterial =
   | {
@@ -107,7 +107,32 @@ function newDraftStashStorageKey(baseKey: string): string {
   return `${baseKey}.newDraftStash`;
 }
 
-export interface StashedNewDraft {
+export interface DraftAccountState {
+  accountChoice?: { executor: string; hostKey: string; scope: string; target: AgentAuthOverride } | null;
+  reviewedDefault?: string | null;
+}
+
+export function readDraftAccount(row: DraftAccountState): DraftAccountState {
+  const choice = row.accountChoice;
+  if (choice == null) {
+    if (row.reviewedDefault == null) return {};
+    return { reviewedDefault: typeof row.reviewedDefault === "string" ? row.reviewedDefault : "unverified" };
+  }
+  const target = AgentAuthOverride.safeParse(choice.target);
+  if (!target.success || typeof choice.executor !== "string" || typeof choice.hostKey !== "string") {
+    return { reviewedDefault: "unverified" };
+  }
+  return {
+    accountChoice: {
+      executor: choice.executor,
+      hostKey: choice.hostKey,
+      scope: typeof choice.scope === "string" ? choice.scope : "",
+      target: target.data,
+    },
+  };
+}
+
+export interface StashedNewDraft extends DraftAccountState {
   text: string;
   materials: DraftMaterial[];
   suite?: string | null;
@@ -419,6 +444,7 @@ export function loadPersistedNewDraftStash(baseKey: string | null): Record<strin
       out[wsId] = {
         text,
         materials,
+        ...readDraftAccount(rec),
         ...(typeof rec.suite === "string" && rec.suite.trim() ? { suite: rec.suite.trim() } : {}),
         ...(typeof rec.profile === "string" && rec.profile.trim() ? { profile: rec.profile.trim() } : {}),
         ...(rec.requirePrompt === true ? { requirePrompt: true } : {}),

@@ -8,12 +8,16 @@ export function browserLiveFrames(
   subscribe: (push: (frame: BrowserScreencastFrame) => boolean, signal: AbortSignal) => Promise<() => void>,
   registerClose: (close: () => void) => () => void,
   canStream: () => boolean,
+  relay = true,
 ): ReadableStream<Uint8Array> {
   const lifetime = new AbortController();
   let next: BrowserScreencastFrame | null = null;
   let readerWaiting = false;
   let cancelled = false;
-  let lastWrite = Date.now();
+  // Keep the older Relay cadence. Paired direct HTTP can detect a dead
+  // connection in ten seconds even on a completely static page.
+  const idleMs = relay ? 15_000 : 3_000;
+  let lastWrite = performance.now();
   let controller: ReadableStreamDefaultController<Uint8Array>;
   let unsubscribe: (() => void) | undefined;
   let unregister: (() => void) | undefined;
@@ -31,7 +35,7 @@ export function browserLiveFrames(
   };
 
   const flush = () => {
-    if (lifetime.signal.aborted || !readerWaiting || (!next && Date.now() - lastWrite < 15_000)) return;
+    if (lifetime.signal.aborted || !readerWaiting || (!next && performance.now() - lastWrite < idleMs)) return;
     if (!canStream()) return close();
     if (
       next &&
@@ -42,9 +46,10 @@ export function browserLiveFrames(
     const jpeg = next ? (next.jpeg ?? Buffer.from(next.dataBase64, "base64")) : new Uint8Array();
     if (jpeg.length > BROWSER_FRAME_LIMIT) return close();
     readerWaiting = false;
-    lastWrite = Date.now();
+    lastWrite = performance.now();
     controller.enqueue(
-      encodeBrowserFrame(jpeg, next?.viewportWidth ?? next?.width ?? 0, next?.viewportHeight ?? next?.height ?? 0),
+      next?.jpegPacket ??
+        encodeBrowserFrame(jpeg, next?.viewportWidth ?? next?.width ?? 0, next?.viewportHeight ?? next?.height ?? 0),
     );
     next = null;
   };
@@ -56,7 +61,7 @@ export function browserLiveFrames(
         if (signal.aborted) return close();
         signal.addEventListener("abort", close, { once: true });
         unregister = registerClose(close);
-        heartbeat = setInterval(flush, 10_000);
+        heartbeat = setInterval(flush, relay ? 10_000 : idleMs);
         heartbeat.unref();
         void subscribe((frame) => {
           const replaced = next !== null;

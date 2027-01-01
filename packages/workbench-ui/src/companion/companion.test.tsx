@@ -4,13 +4,15 @@
 // Plans All/Workbench/Companion source filter, Companion list, right sidebar panel,
 // Outbox & silent reconnect grace, CompanionStream virtualizer & published progress, and Settings registry boundaries.
 import type { CompanionLocalDraft, CompanionOutboxItem } from "@ramulus/client";
-import { createHostStore } from "@ramulus/client";
+import { CommandOutcomeUnknownError, cacheScopeKey, createHostStore, SILENT_RECONNECT_GRACE_MS } from "@ramulus/client";
 import { COMPANION_ACCESSORIES, COMPANION_SPECIES } from "@ramulus/companion";
 import {
   CompanionPublicMessage,
   type CompanionStreamPhase,
   type CompanionTurn,
+  companionFsWorkspaceId,
   DEFAULT_COMPANION_APPEARANCE,
+  DEFAULT_COMPANION_PERSONA,
 } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -19,41 +21,57 @@ import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { companionDestination } from "../destinations/companion.tsx";
 import { plansDestination } from "../destinations/plans.tsx";
-import { createFixtureClient, type FixtureClient } from "../fixtures/index.ts";
+import { createFixtureClient, createFixtureState, type FixtureClient } from "../fixtures/index.ts";
 import { HostProvider, useHostTree } from "../host.tsx";
 import { I18nProvider, type T } from "../i18n.tsx";
 import { isSettingPageId, searchSettings } from "../settings/registry.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { FormTierContext, ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { primaryModifier } from "../shell/navigation.test-support.ts";
+import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
 import { defaultShortcutPrefs, setShortcutChords } from "../state/shortcuts.ts";
 import { createUiStore, UiContext, useUi } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
+import { takePreloadLine } from "../workbench/model/file-sessions.ts";
+import { mediaUrlPool } from "../workbench/rich/media-pool.ts";
 import { compactActivity } from "./CompanionActivityLabel.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionCapabilitiesView } from "./CompanionCapabilitiesView.tsx";
 import { CompanionComposer } from "./CompanionComposer.tsx";
+import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
 import { CompanionList } from "./CompanionList.tsx";
 import { CompanionMattersView, matterBody } from "./CompanionMattersView.tsx";
 import { CompanionPanel } from "./CompanionPanel.tsx";
+import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import { CompanionSettingsView } from "./CompanionSettingsView.tsx";
 import { CompanionStream } from "./CompanionStream.tsx";
 import { CompanionTalkCapsule } from "./CompanionTalkCapsule.tsx";
 import { CompanionTurnDetailView } from "./CompanionTurnDetailView.tsx";
+import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
+import { CompanionWorkspaceMemoryView } from "./CompanionWorkspaceMemoryView.tsx";
+import { nextDefault } from "./companion-lifecycle.tsx";
+import { createTailMotion } from "./companion-tail-motion.ts";
 import { normalizeCompanionTraceEntries } from "./companion-trace.ts";
-import { companionProgressLabel, companionReplyKey, findCompanionMessageMatches } from "./companion-transcript.ts";
+import {
+  companionOpening,
+  companionProgressLabel,
+  companionReplyKey,
+  findCompanionMessageMatches,
+} from "./companion-transcript.ts";
 import {
   foregroundCompanionTurn,
   resolveCompanionDisplayStatus,
   resolveForegroundPhase,
   turnActionKey,
+  workerDisplayStatus,
 } from "./display-status.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
 import {
   useCompanionActions,
   useCompanionPendingQuestions,
   useCompanionStream,
+  useCompanionTurns,
   useCompanionVoice,
 } from "./use-companion.ts";
 
@@ -79,7 +97,7 @@ function mountWithShell(
   const host = createHostStore(fixture, { reconnectDelayMs: 50, treeCacheKey: null });
   host.start();
   const ui = createUiStore(null);
-  ui.getState().set((s) => ({ prefs: { ...s.prefs, locale } }));
+  ui.getState().set((s) => ({ prefs: { ...s.prefs, locale }, companionPreviewAccepted: true }));
   const i18n = createI18n(locale);
   const openTab = vi.fn();
   const setRtab = vi.fn();
@@ -138,13 +156,627 @@ function mountWithShell(
     fixture.dispose();
   });
 
-  return { ...utils, host, ui, fixture, go, openTab, openExternal, setRight, openSettings };
+  return { ...utils, host, ui, fixture, go, openTab, openExternal, setRight, setRtab, openSettings };
 }
+
+describe("Companion memory", () => {
+  const companionId = "companion-ramulus";
+
+  it("does not fetch or count legacy proposals in Overview, while keeping permissions, questions and delegation", async () => {
+    function Overview() {
+      const count = companionDestination.right!.useCount!("overview");
+      return (
+        <>
+          <output>{count}</output>
+          <CompanionPanel tab="overview" />
+        </>
+      );
+    }
+    const ctx = mountWithShell(
+      () => <Overview />,
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "memory");
+        vi.spyOn(fixture.companion!, "permissions").mockResolvedValue([
+          {
+            requestId: "approval",
+            companionId,
+            turnId: "pt-ram-1",
+            action: "Write file",
+            detail: null,
+            toolName: null,
+            command: null,
+            allowAlways: false,
+            createdAt: 1,
+          },
+        ]);
+      },
+    );
+    const needs = await screen.findByRole("region", { name: "Needs you" });
+    await act(async () => {
+      await ctx.host.loadCompanionMessages!(companionId);
+    });
+    await within(needs).findByText("审阅发布前中英文文档对齐");
+    expect(within(needs).getByText(/w-renderer/)).toBeTruthy();
+    expect(within(needs).getByText("Allow once")).toBeTruthy();
+    expect(ctx.fixture.companion!.memory).not.toHaveBeenCalled();
+    const before = ctx.container.querySelector("output")!.textContent;
+    await act(async () => {
+      const old = await ctx.host.loadCompanionHotMemory!(companionId);
+      expect(old?.pendingConflicts).toHaveLength(1);
+    });
+    expect(ctx.container.querySelector("output")!.textContent).toBe(before);
+    await within(needs).findByText("Tablet ARM64 E2E 超时排查");
+    expect(within(needs).getByText("4 items need your attention")).toBeTruthy();
+    expect(ctx.container.textContent).not.toMatch(/Memory needs confirmation|发布窗口规则存在冲突/);
+    const link = screen.getByRole("button", { name: "Memory" });
+    expect(link.textContent).toBe("Memory");
+  });
+
+  it("stages dropped and picked files locally, cancels without uploading and submits one reviewed message", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "en");
+    await screen.findByText("发布窗口约定");
+    fireEvent.click(screen.getByText("More actions").closest("summary")!);
+    const area = screen.getByRole("region", { name: "Send files to Companion" });
+    const input = area.querySelector("input")!;
+    const fileA = new File(["draft"], "report.txt", { type: "text/plain" });
+    const fileB = new File(["private"], "notes.txt", { type: "text/plain" });
+    const upload = vi.spyOn(ctx.fixture.companion!, "uploadAttachment");
+    const outbox = vi.spyOn(ctx.host, "sendCompanionOutbox");
+    const command = vi.spyOn(ctx.fixture, "command");
+    const stage = () => {
+      fireEvent.drop(area.querySelector(".companion-dropzone")!, { dataTransfer: { files: [fileA] } });
+      fireEvent.change(input, { target: { files: [fileB] } });
+    };
+    stage();
+    expect(area.textContent).toContain("Ramulus");
+    expect(area.textContent).toContain("report.txt");
+    expect(area.textContent).toContain("notes.txt");
+    fireEvent.click(within(area).getByText("Cancel"));
+    expect(area.textContent).not.toContain("notes.txt");
+    expect(upload).not.toHaveBeenCalled();
+    expect(outbox).not.toHaveBeenCalled();
+    stage();
+    const send = within(area).getByRole("button", { name: "Send" });
+    fireEvent.click(send);
+    fireEvent.click(send);
+    await within(area).findByText("Files sent to Ramulus");
+    expect(outbox).toHaveBeenCalledTimes(1);
+    expect(upload.mock.calls.map(([id, payload]) => [id, payload.name])).toEqual([
+      [companionId, "report.txt"],
+      [companionId, "notes.txt"],
+    ]);
+    const sends = command.mock.calls.filter(([type]) => type === "companion.send");
+    expect(sends).toHaveLength(1);
+    expect(sends[0]?.[1]).toMatchObject({
+      companionId,
+      mode: "queue",
+      attachments: [{ name: "report.txt" }, { name: "notes.txt" }],
+    });
+  });
+
+  it("keeps the full selection when it exceeds the limit or cannot enter the outbox", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "en");
+    await screen.findByText("发布窗口约定");
+    fireEvent.click(screen.getByText("More actions").closest("summary")!);
+    const area = screen.getByRole("region", { name: "Send files to Companion" });
+    const upload = vi.spyOn(ctx.fixture.companion!, "uploadAttachment");
+    const outbox = vi.spyOn(ctx.host, "sendCompanionOutbox").mockRejectedValueOnce(new Error("Offline"));
+    const files = Array.from({ length: 17 }, (_, i) => new File(["draft"], `report-${i}.txt`));
+    fireEvent.drop(within(area).getByRole("button", { name: "Choose file" }), { dataTransfer: { files } });
+    const send = within(area).getByRole("button", { name: "Send" });
+    expect(send.matches(":disabled")).toBe(true);
+    expect(area.textContent).toContain("16 files");
+    expect(area.textContent).toContain("report-16.txt");
+    expect(outbox).not.toHaveBeenCalled();
+    fireEvent.click(within(area).getByLabelText(/report-16\.txt/));
+    fireEvent.click(send);
+    await within(area).findByRole("status");
+    expect(area.textContent).toContain("report-15.txt");
+    expect(upload).not.toHaveBeenCalled();
+    expect(outbox).toHaveBeenCalledTimes(1);
+    fireEvent.click(within(area).getByText("Cancel"));
+    expect(within(area).queryByRole("status")).toBeNull();
+  });
+
+  it("keeps a failed attachment batch together in the chat outbox and never sends a partial message", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "en");
+    await screen.findByText("发布窗口约定");
+    fireEvent.click(screen.getByText("More actions").closest("summary")!);
+    const area = screen.getByRole("region", { name: "Send files to Companion" });
+    const command = vi.spyOn(ctx.fixture, "command");
+    const client = ctx.fixture.companion!;
+    const uploadFile = client.uploadAttachment.bind(client);
+    const upload = vi
+      .spyOn(client, "uploadAttachment")
+      .mockImplementationOnce(uploadFile)
+      .mockRejectedValueOnce(new Error("Upload failed"));
+    const files = ["a.txt", "b.txt", "c.txt"].map((name) => new File(["x"], name));
+    fireEvent.change(area.querySelector("input")!, { target: { files } });
+    fireEvent.click(within(area).getByLabelText(/c\.txt/));
+    fireEvent.click(within(area).getByText("Send"));
+    await within(area).findByText("View in chat");
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(command.mock.calls.some(([type]) => type === "companion.send")).toBe(false);
+    const item = ctx.host.getState().companionOutbox?.[companionId]?.[0];
+    expect(item).toMatchObject({ status: "rejected", errorCode: "attachment_upload" });
+    await act(async () => {
+      await ctx.host.retryCompanionOutboxItem!(companionId, item!.commandId, { resubmitRejected: true });
+    });
+    expect(upload.mock.calls.map(([, payload]) => payload.name)).toEqual(["a.txt", "b.txt", "b.txt"]);
+    expect(command.mock.calls.filter(([type]) => type === "companion.send")).toHaveLength(1);
+  });
+
+  const month = "memory/.archive/2026-11.md";
+  const version = "sha256:0123456789abcdef01234567";
+  const archiveText =
+    "# Memory Archive (2026-11)\n\n## Voice\n_source: `memory/voice.md`_\n\nBe brief\n\n## Meeting\n_source: `memory/meeting.md`_\n\nFriday\nOlder budget\n";
+  function memoryFixture(fixture: FixtureClient) {
+    return vi.spyOn(fixture.companion!, "files").mockImplementation(async (_id, path = "") => {
+      const text =
+        path === month
+          ? archiveText
+          : path.endsWith("release-policy.md")
+            ? `First line\nMonthly budget\n${"x".repeat(3000)}end marker`
+            : "Other";
+      return { kind: "file", path, file: { path, text, size: text.length, version, truncated: false } };
+    });
+  }
+
+  it("searches second lines, long tails and individual archived notes together without a read per keystroke", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "en", memoryFixture);
+    await screen.findByText("发布窗口约定");
+    const files = ctx.fixture.companion!.files;
+    expect(files).not.toHaveBeenCalled();
+    const search = (value: string) => fireEvent.change(screen.getByRole("searchbox"), { target: { value } });
+    search("budget");
+    await screen.findByText(/Monthly budget/);
+    const archived = screen.getByRole("article", { name: "Meeting" });
+    expect(archived.textContent).toContain("Older budget");
+    expect(archived.textContent).not.toContain("_source");
+    fireEvent.click(within(archived).getByRole("button", { name: "Open file" }));
+    expect(takePreloadLine(companionFsWorkspaceId(companionId), month)?.line).toBe(12);
+    expect(screen.queryByRole("article", { name: "Voice" })).toBeNull();
+    expect(files).toHaveBeenCalledTimes(3);
+    search("end marker");
+    expect(screen.getByText(/end marker/).textContent!.length).toBeLessThan(140);
+    search("absent");
+    expect(screen.getByText(/No matches in current or archived/)).toBeTruthy();
+    expect(files).toHaveBeenCalledTimes(3);
+  });
+
+  it("does not present incomplete searches as empty or let an unparsed archive be forgotten", async () => {
+    const ctx = mountWithShell(
+      () => <CompanionWorkspaceMemoryView />,
+      "en",
+      (fixture) => {
+        memoryFixture(fixture).mockRejectedValue(new Error("Offline"));
+      },
+    );
+    await screen.findByText("发布窗口约定");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "unavailable" } });
+    await screen.findByText(/Results may be incomplete/);
+    expect(screen.queryByText(/No matches/)).toBeNull();
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "" } });
+    fireEvent.click(screen.getByText("Archived"));
+    await screen.findByText(/Results may be incomplete/);
+    expect(screen.queryByText("Forget")).toBeNull();
+    expect(ctx.fixture.companion!.files).toHaveBeenCalled();
+  });
+
+  it("confirms only the selected archive entry and binds undo to its own receipt", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "en", memoryFixture);
+    await screen.findByText("发布窗口约定");
+    fireEvent.click(screen.getByText("Archived"));
+    const note = await screen.findByRole("article", { name: "Meeting" });
+    expect(screen.getByRole("article", { name: "Voice" })).toBeTruthy();
+    const command = vi.spyOn(ctx.host, "command").mockResolvedValueOnce({
+      status: "accepted",
+      commandId: "deleted",
+      at: 2,
+      error: null,
+      result: { runId: "only-this-change" },
+    });
+    fireEvent.click(within(note).getByText("Forget"));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Meeting");
+    expect(dialog.textContent).toContain("Friday");
+    expect(dialog.textContent).toContain("2 archived notes");
+    expect(dialog.textContent).toContain("Version history");
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByText("Forget"));
+    fireEvent.click(await screen.findByText("Undo"));
+    expect(command.mock.calls[0]?.slice(0, 2)).toEqual([
+      "companion.memory.delete",
+      { companionId, relPath: `${month}#entry-1@${version}` },
+    ]);
+    const restore = await screen.findByRole("dialog", { name: "Restore the previous version?" });
+    expect(restore.textContent).toContain(month);
+    expect(restore.textContent).toContain("Only “Meeting”");
+    expect(restore.textContent).toContain("Other notes stay as they are");
+    fireEvent.click(within(restore).getByText("Restore"));
+    await waitFor(() =>
+      expect(command.mock.calls[1]?.slice(0, 2)).toEqual([
+        "companion.memory.rollback",
+        { companionId, runId: "only-this-change" },
+      ]),
+    );
+  });
+
+  it("explains single-note recovery in version history after the Undo toast is gone", async () => {
+    mountWithShell(
+      () => <CompanionWorkspaceMemoryView />,
+      "en",
+      (fixture) => {
+        const client = fixture.companion!;
+        const memory = client.memory.bind(client);
+        vi.spyOn(client, "memory").mockImplementation(async (id) => {
+          const data = await memory(id);
+          return {
+            ...data,
+            recentRuns: data.recentRuns.map((run) => ({
+              ...run,
+              restoreScope: "archive_entry" as const,
+              changedFiles: [month],
+            })),
+          };
+        });
+      },
+    );
+    const history = (await screen.findByText("Version history")).closest("details")!;
+    fireEvent.click(history.querySelector("summary")!);
+    expect(within(history).getByText("Forgot one archived note")).toBeTruthy();
+    fireEvent.click(within(history).getByText("Restore"));
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("Only the forgotten note");
+    expect(dialog.textContent).toContain(month);
+    expect(dialog.textContent).toContain("Other notes stay as they are");
+  });
+
+  it("shows active notes first, keeps legacy proposals out of history and restores an applied snapshot", async () => {
+    const ctx = mountWithShell(
+      () => <CompanionWorkspaceMemoryView />,
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "memory");
+      },
+    );
+    const note = await screen.findByRole("article", { name: "发布窗口约定" });
+    expect(note.textContent).toContain("周五晚间");
+    expect(note.textContent).not.toMatch(/release-policy\.md|9×|\d+ B/);
+    expect(ctx.container.textContent).not.toMatch(/发布窗口规则存在冲突|需确认后再覆盖|needs_confirmation|Hot memory/);
+    expect(screen.queryByText(/Memory Archive/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Archived" }));
+    expect(screen.getByText(/Memory Archive/)).toBeTruthy();
+    expect(screen.queryByText("发布窗口约定")).toBeNull();
+    expect(ctx.fixture.companion!.memory).toHaveBeenCalledTimes(1);
+    const history = screen.getByText("Version history").closest("details")!;
+    expect(history.open).toBe(false);
+    fireEvent.click(history.querySelector("summary")!);
+    const command = vi.spyOn(ctx.host, "command");
+    fireEvent.click(within(history).getByText("Restore"));
+    await screen.findByText("Restore the previous version?");
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("Restore"));
+    await waitFor(() => expect(screen.queryByText("Version history")).toBeNull());
+    expect(command.mock.calls[0]?.slice(0, 2)).toEqual([
+      "companion.memory.rollback",
+      { companionId, runId: "mrun-ram-silent-1" },
+    ]);
+  });
+
+  it("recovers after a failed read without listing empty core templates or credential previews", async () => {
+    const ctx = mountWithShell(
+      () => <CompanionWorkspaceMemoryView />,
+      "en",
+      (fixture) => {
+        const client = fixture.companion!;
+        const memory = client.memory.bind(client);
+        vi.spyOn(client, "memory")
+          .mockRejectedValueOnce(new Error("Failed to fetch"))
+          .mockImplementationOnce(async (id) => {
+            const data = await memory(id);
+            const core = data.files.find((file) => file.tier === "hot")!;
+            return {
+              ...data,
+              hotContent: "# Memory\n## Topics\n- [Example](memory/example.md) — Sample",
+              files: [core],
+            };
+          })
+          .mockImplementationOnce(async (id) => {
+            const data = await memory(id);
+            const note = data.files.find((file) => file.tier === "warm")!;
+            return {
+              ...data,
+              files: [{ ...note, secretWarning: "redacted", title: "Private title", summary: "Private preview" }],
+            };
+          });
+      },
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+    await screen.findByText(/Try saying/);
+    expect(screen.queryByRole("article")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    await screen.findByRole("article", { name: "This note may contain credentials" });
+    expect(ctx.container.textContent).not.toMatch(/Private title|Private preview/);
+    const read = vi.spyOn(ctx.fixture.companion!, "files");
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "Private" } });
+    await screen.findByText(/Results may be incomplete/);
+    expect(ctx.container.textContent).not.toMatch(/Private title|Private preview|No matches/);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("edits just the core preferences and leaves the topic index intact", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "en");
+    const note = await screen.findByRole("article", { name: "Core preferences" });
+    expect(note.textContent).toContain("回复直接给结论");
+    expect(note.textContent).not.toContain("release-policy.md");
+    fireEvent.click(within(note).getByRole("button", { name: "Edit" }));
+    const content = await screen.findByRole("textbox", { name: "Content" });
+    expect((content as HTMLTextAreaElement).value).toContain("09:00");
+    expect((content as HTMLTextAreaElement).value).not.toMatch(/##|\.md/);
+    fireEvent.change(content, { target: { value: "- Brief replies" } });
+    const command = vi.spyOn(ctx.host, "command");
+    fireEvent.click(screen.getByRole("button", { name: "Save" }));
+    await screen.findByText("Memory saved");
+    expect(command.mock.calls[0]?.[1]).toMatchObject({
+      relPath: "MEMORY.md",
+      content: expect.stringMatching(/- Brief replies[\s\S]*memory\/release-policy\.md/),
+    });
+  });
+
+  it("keeps edits in the dialog until the Host applies them, even after a legacy accepted proposal", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "en");
+    const note = await screen.findByRole("article", { name: "发布窗口约定" });
+    fireEvent.click(within(note).getByRole("button", { name: "Edit" }));
+    const content = await screen.findByRole("textbox", { name: "Content" });
+    expect((content as HTMLTextAreaElement).value).toContain("周五晚间");
+    fireEvent.change(screen.getByDisplayValue("发布窗口约定"), { target: { value: "Morning releases" } });
+    fireEvent.change(content, { target: { value: "Prefer morning releases." } });
+    const command = vi.spyOn(ctx.host, "command").mockResolvedValueOnce({
+      commandId: "legacy",
+      status: "accepted",
+      result: { status: "needs_confirmation", runId: "legacy" },
+      error: null,
+      at: 1,
+    });
+    const save = screen.getByRole("button", { name: "Save" });
+    fireEvent.click(save);
+    expect((await screen.findByRole("alert")).textContent).toContain("wasn’t saved");
+    expect(screen.queryByText("Memory saved")).toBeNull();
+    expect(screen.getByDisplayValue("Prefer morning releases.")).toBe(content);
+    fireEvent.click(save);
+    await screen.findByText("Memory saved");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(within(note).getByText("Prefer morning releases.")).toBeTruthy();
+    expect(command.mock.calls.map(([type]) => type)).toEqual(["companion.memory.write", "companion.memory.write"]);
+    expect(command.mock.calls[1]?.[1]).toMatchObject({
+      companionId,
+      relPath: "memory/release-policy.md",
+      title: "Morning releases",
+      indexSummary: "Morning releases",
+      pinned: true,
+    });
+  });
+
+  it("cancels a late editor on tab switch and accepts an unchanged save without refetching", async () => {
+    function MemoryTab() {
+      const [hidden, setHidden] = useState(false);
+      return (
+        <>
+          <button type="button" onClick={() => setHidden(!hidden)}>
+            Switch
+          </button>
+          <TabVisibilityContext.Provider value={hidden}>
+            <CompanionWorkspaceMemoryView />
+          </TabVisibilityContext.Provider>
+        </>
+      );
+    }
+    const ctx = mountWithShell(() => <MemoryTab />, "en");
+    const note = await screen.findByRole("article", { name: "发布窗口约定" });
+    const client = ctx.fixture.companion!;
+    const file = await client.memoryFile(companionId, "memory/release-policy.md");
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const read = vi.spyOn(client, "memoryFile").mockImplementationOnce(async () => {
+      await pending;
+      return file;
+    });
+    const edit = within(note).getByRole("button", { name: "Edit" });
+    fireEvent.click(edit);
+    fireEvent.click(screen.getByText("Switch"));
+    expect(read.mock.calls[0]?.[2]?.aborted).toBe(true);
+    await act(async () => finish());
+    expect(screen.queryByRole("dialog")).toBeNull();
+    fireEvent.click(screen.getByText("Switch"));
+    await waitFor(() => expect(edit.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(edit);
+    const save = await screen.findByRole("button", { name: "Save" });
+    const memory = vi.spyOn(client, "memory");
+    vi.spyOn(ctx.host, "command").mockResolvedValueOnce({
+      commandId: "unchanged",
+      status: "accepted",
+      result: { status: "noop" },
+      error: null,
+      at: 1,
+    });
+    fireEvent.click(save);
+    await screen.findByText("Memory saved");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(memory).not.toHaveBeenCalled();
+  });
+
+  it("shares a manual refresh with an arriving memory revision and reloads same-revision archive changes", async () => {
+    let update!: () => void;
+    let archive!: () => void;
+    const edited = new Promise<void>((resolve) => {
+      update = resolve;
+    });
+    const removed = new Promise<void>((resolve) => {
+      archive = resolve;
+    });
+    const ctx = mountWithShell(
+      () => <CompanionWorkspaceMemoryView />,
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture, "observe").mockImplementation(async function* (since, signal, open) {
+          open?.();
+          await edited;
+          yield {
+            type: "companion.memory.updated" as const,
+            seq: since + 1,
+            companionId,
+            memoryRevision: "new",
+            changedFiles: ["memory/release-policy.md"],
+          };
+          await removed;
+          yield {
+            type: "companion.memory.updated" as const,
+            seq: since + 2,
+            companionId,
+            memoryRevision: "new",
+            changedFiles: ["memory/.archive/2026-12.md"],
+          };
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        });
+      },
+    );
+    await screen.findByRole("article", { name: "发布窗口约定" });
+    const current = ctx.host.getState().companionHotMemory![companionId]!.overview!;
+    const next = { ...current, memoryRevision: "new" };
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const memory = vi
+      .spyOn(ctx.fixture.companion!, "memory")
+      .mockImplementationOnce(async () => {
+        await pending;
+        return next;
+      })
+      .mockResolvedValue({ ...next, files: next.files.filter((f) => f.tier !== "archive") });
+    fireEvent.click(screen.getByRole("button", { name: "Refresh" }));
+    update();
+    await waitFor(() => expect(ctx.host.getState().companionMemoryUpdates?.[companionId]?.archiveChanged).toBe(false));
+    await act(async () => finish());
+    expect(memory).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole("button", { name: "Archived" }));
+    expect(screen.getByText(/Memory Archive/)).toBeTruthy();
+    archive();
+    await waitFor(() => expect(screen.queryByText(/Memory Archive/)).toBeNull());
+    expect(memory).toHaveBeenCalledTimes(2);
+  });
+
+  it("localizes failed saves, keeps the draft and supports adding and forgetting one note", async () => {
+    const ctx = mountWithShell(() => <CompanionWorkspaceMemoryView />, "zh-CN");
+    await screen.findByText("发布窗口约定");
+    fireEvent.click(screen.getByRole("button", { name: "添加记忆" }));
+    const content = await screen.findByRole("textbox", { name: "内容" });
+    const title = screen.getByRole("textbox", { name: "名称" });
+    fireEvent.change(title, { target: { value: "发布窗口约定" } });
+    fireEvent.change(content, { target: { value: "简短回答" } });
+    const command = vi.spyOn(ctx.host, "command").mockResolvedValueOnce({
+      commandId: "rejected",
+      status: "rejected",
+      result: null,
+      error: { code: "secret_rejected", message: "raw warning" },
+      at: 1,
+    });
+    const save = screen.getByRole("button", { name: "保存" });
+    fireEvent.click(save);
+    expect((await screen.findByRole("alert")).textContent).toContain("已有同名记忆");
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.change(title, { target: { value: "写作偏好" } });
+    fireEvent.click(save);
+    await screen.findByText(/请移除密码/);
+    expect(screen.getByDisplayValue("简短回答")).toBe(content);
+    fireEvent.click(save);
+    const note = await screen.findByRole("article", { name: "写作偏好" });
+    expect(note.textContent).toContain("简短回答");
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(within(note).getByText("遗忘"));
+    await screen.findByText("忘记「写作偏好」？");
+    expect(command.mock.calls).toHaveLength(2);
+    fireEvent.click(within(screen.getByRole("dialog")).getByText("遗忘"));
+    await waitFor(() => expect(screen.queryByRole("article", { name: "写作偏好" })).toBeNull());
+    expect(screen.getByText("发布窗口约定")).toBeTruthy();
+    expect(command.mock.calls[2]?.slice(0, 2)).toEqual([
+      "companion.memory.delete",
+      { companionId, relPath: "memory/写作偏好.md" },
+    ]);
+  });
+});
+
+it("localizes the default opening without replacing custom greetings or addressing renamed companions as Ramulus", () => {
+  const { name, greeting, tone } = DEFAULT_COMPANION_PERSONA;
+  expect(companionOpening("en", name, greeting, tone)).toEqual({
+    greeting: "Hi, I'm Ramulus. Tell me what you'd like to do whenever you're ready.",
+    tone: "Brief, warm",
+  });
+  expect(companionOpening("zh-TW", name, greeting, "Custom")).toMatchObject({ tone: "Custom" });
+  expect(companionOpening("en", "Mimi", greeting, tone).greeting).toBeUndefined();
+  expect(companionOpening("en", name, "你好呀", "亲切")).toEqual({ greeting: "你好呀", tone: "亲切" });
+});
+
+it("keeps the newly created Companion's own chat while its catalog event is pending", async () => {
+  const ctx = mountWithShell(() => null);
+  await waitFor(() => expect(ctx.host.getState().companions?.length).toBeGreaterThan(0));
+  const state = ctx.host.getState();
+  expect(companionDestination.tabs?.seed(state, "just-created")).toEqual(["companion-talk:just-created"]);
+  expect(companionDestination.tabs?.fill?.(state, "just-created")).toBe("companion-talk:just-created");
+});
+
+it("shares warm turn reads across Talk and Overview while retaining explicit refresh", async () => {
+  function Reader({ id }: { id: string }) {
+    const { refresh } = useCompanionTurns(id);
+    return (
+      <button type="button" onClick={() => void refresh()}>
+        Refresh
+      </button>
+    );
+  }
+  function Pair() {
+    const [id, setId] = useState("companion-owl");
+    return (
+      <>
+        <button type="button" onClick={() => setId(id === "companion-owl" ? "companion-otter" : "companion-owl")}>
+          Switch
+        </button>
+        <Reader id={id} />
+        <Reader id={id} />
+      </>
+    );
+  }
+  const reads = vi.fn();
+  const ctx = mountWithShell(
+    () => <Pair />,
+    "en",
+    (fixture) => {
+      const original = fixture.companion!.turns.bind(fixture.companion);
+      fixture.companion!.turns = (id, options) => {
+        reads(id);
+        return original(id, options);
+      };
+    },
+  );
+  await waitFor(() => expect(ctx.host.getState().companionTurns?.["companion-owl"]).toBeDefined());
+  fireEvent.click(screen.getByText("Switch"));
+  await waitFor(() => expect(ctx.host.getState().companionTurns?.["companion-otter"]).toBeDefined());
+  await act(async () => {
+    fireEvent.click(screen.getByText("Switch"));
+  });
+  expect(reads.mock.calls).toEqual([["companion-owl"], ["companion-otter"]]);
+  fireEvent.click(screen.getAllByText("Refresh")[0]!);
+  await waitFor(() => expect(reads).toHaveBeenCalledTimes(3));
+});
 
 it("keeps capability selection local to the open Companion", async () => {
   const ctx = mountWithShell(() => <CompanionCapabilitiesView />);
 
-  await screen.findByRole("heading", { name: "能力" });
+  await screen.findByRole("heading", { name: /的能力$/ });
   const playwright = await screen.findByRole("switch", { name: "playwright" });
   expect(playwright.getAttribute("aria-checked")).toBe("true");
   fireEvent.click(playwright);
@@ -210,6 +842,306 @@ describe("Companion hidden subscriptions", () => {
   });
 });
 
+describe("Companion matter handoff", () => {
+  const companionId = "companion-ramulus";
+  const title = "Q4 周报";
+  const notes = "请把本周进展整理成一页提纲";
+  const rejected = (code: string) => ({
+    commandId: "rejected",
+    status: "rejected" as const,
+    at: 1,
+    result: null,
+    error: { code, message: "Internal Host detail" },
+  });
+  async function openNew(locale: "en" | "zh-CN" = "zh-CN") {
+    const ctx = mountWithShell(() => <CompanionMattersView />, locale);
+    await waitFor(() => expect(ctx.container.querySelector(".companion-matter-item")).toBeTruthy());
+    fireEvent.click(screen.getByRole("button", { name: locale === "en" ? "New matter" : "新建事项" }));
+    const dialog = await screen.findByRole("dialog");
+    const fields = within(dialog);
+    const [name, instructions] = fields.getAllByRole("textbox");
+    fireEvent.change(name!, { target: { value: title } });
+    fireEvent.change(instructions!, { target: { value: notes } });
+    const command = vi.spyOn(ctx.host, "command");
+    return { ...ctx, dialog, fields, command };
+  }
+
+  it.each(["zh-CN", "en"] as const)(
+    "saves only, leaves the slug to the Host and clears inline conflicts in %s",
+    async (locale) => {
+      const { fields, dialog, command, container } = await openNew(locale);
+      command.mockResolvedValueOnce(rejected("conflict"));
+      const save = fields.getByRole("button", { name: locale === "en" ? "Save matter" : "保存事项" });
+      fireEvent.click(save);
+      const alert = await fields.findByRole("alert");
+      expect(alert.textContent).toContain(locale === "en" ? "name is taken" : "名称已被占用");
+      expect(document.body.textContent).not.toContain("Internal Host detail");
+      const [name, instructions] = fields.getAllByRole("textbox");
+      expect((instructions as HTMLTextAreaElement).value).toBe(notes);
+      fireEvent.change(name!, { target: { value: "Q4 预算" } });
+      fireEvent.click(save);
+      await waitFor(() => expect(dialog.isConnected).toBe(false));
+      const selected = () => container.querySelector('.companion-matter-item[aria-current="true"]');
+      await waitFor(() => expect(selected()?.textContent).toContain("Q4 预算"));
+      expect(selected()?.textContent).toContain(locale === "en" ? "Not started" : "未开始");
+      expect(command.mock.calls.map(([type, input]) => [type, input])).toEqual([
+        ["companion.matter.create", { companionId, title, notes }],
+        ["companion.matter.create", { companionId, title: "Q4 预算", notes }],
+      ]);
+      expect(document.querySelector(".notice.err")).toBeNull();
+    },
+  );
+
+  it("prefills saved instructions and starts work on the selected matter without creating another", async () => {
+    const { fields, dialog, command, host, fixture } = await openNew();
+    const client = fixture.companion!;
+    const files = client.files.bind(client);
+    let release!: () => void;
+    const delay = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.spyOn(client, "files").mockImplementationOnce(async (...args) => {
+      await delay;
+      return files(...args);
+    });
+    fireEvent.click(fields.getByRole("button", { name: "保存事项" }));
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    const assign = await screen.findByRole<HTMLButtonElement>("button", { name: "交给伙伴处理" });
+    expect(assign.disabled).toBe(true);
+    await act(async () => release());
+    await screen.findByText(notes);
+    const matter = host.getState().companionMatters?.[companionId]?.find((m) => m.title === title);
+    expect(matter?.matterId).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "交给伙伴处理" }));
+    const work = within(await screen.findByRole("dialog"));
+    expect((work.getByLabelText("事项说明") as HTMLTextAreaElement).value).toBe(notes);
+    fireEvent.click(work.getByRole("button", { name: "交给伙伴处理" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(command.mock.calls.map(([type]) => type)).toEqual(["companion.matter.create", "companion.worker.start"]);
+    expect(command.mock.calls[1]?.[1]).toEqual({ companionId, matterId: matter!.matterId, title, brief: notes });
+  });
+
+  it("keeps the saved matter and retries only its failed assignment", async () => {
+    const { fields, dialog, command, host, container } = await openNew();
+    command.mockImplementationOnce(command.getMockImplementation()!).mockResolvedValueOnce(rejected("slot_limit"));
+    fireEvent.click(fields.getByRole("button", { name: "交给伙伴处理" }));
+    const alert = await fields.findByRole("alert");
+    expect(alert.textContent).toContain("事项已保存。后台任务已满");
+    expect((fields.getByLabelText("事项说明") as HTMLTextAreaElement).value).toBe(notes);
+    expect(fields.queryByRole("button", { name: "保存事项" })).toBeNull();
+    const matter = host.getState().companionMatters?.[companionId]?.find((m) => m.title === title);
+    expect(matter?.matterId).toBeTruthy();
+    fireEvent.click(fields.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(command.mock.calls.map(([type]) => type)).toEqual([
+      "companion.matter.create",
+      "companion.worker.start",
+      "companion.worker.start",
+    ]);
+    const input = { companionId, matterId: matter!.matterId, title, brief: notes };
+    expect(command.mock.calls[1]?.[1]).toEqual(input);
+    expect(command.mock.calls[2]?.[1]).toEqual(input);
+    expect(command.mock.calls[1]?.[2]).not.toEqual(command.mock.calls[2]?.[2]);
+    await waitFor(() =>
+      expect(container.querySelector('.companion-matter-item[aria-current="true"]')?.textContent).toContain("运行中"),
+    );
+    expect(
+      host.getState().companionWorkers?.[companionId]?.filter((w) => w.matterId === matter!.matterId),
+    ).toHaveLength(1);
+  });
+
+  it("recovers a lost save or start receipt with the original command ID and payload", async () => {
+    const { fields, command, dialog } = await openNew();
+    fireEvent.click(fields.getByRole("button", { name: "不关联工作区" }));
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: /渲染器实验/ }));
+    const lost = new CommandOutcomeUnknownError("lost", null);
+    command
+      .mockRejectedValueOnce(lost)
+      .mockResolvedValueOnce({
+        status: "accepted",
+        commandId: "saved",
+        result: { matterId: "original-matter" },
+        at: 1,
+        error: null,
+      })
+      .mockRejectedValueOnce(lost);
+    fireEvent.click(fields.getByRole("button", { name: "交给伙伴处理" }));
+    await fields.findByRole("alert");
+    expect((fields.getByLabelText("名称") as HTMLInputElement).readOnly).toBe(true);
+    fireEvent.click(fields.getByRole("button", { name: "重试" }));
+    await fields.findByText(/事项已保存/);
+    fireEvent.click(fields.getByRole("button", { name: "重试" }));
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    const [save, retrySave, start, retryStart] = command.mock.calls;
+    expect(save).toEqual(["companion.matter.create", { companionId, title, notes }, expect.any(String)]);
+    expect(retrySave).toEqual(save);
+    expect(start).toEqual([
+      "companion.worker.start",
+      {
+        companionId,
+        matterId: "original-matter",
+        title,
+        brief: notes,
+        workspaceRef: { workspaceId: "w-renderer", branch: "rebuild-desktop-renderer" },
+      },
+      expect.any(String),
+    ]);
+    expect(retryStart).toEqual(start);
+    expect(start?.[2]).not.toBe(save?.[2]);
+  });
+
+  it("opens the form from the Work panel in one click and keeps cancel free of side effects", async () => {
+    const { host } = mountWithShell(() => <CompanionPanel tab="work" />, "en");
+    const command = vi.spyOn(host, "command");
+    fireEvent.click(await screen.findByRole("button", { name: "New matter" }));
+    const dialog = within(await screen.findByRole("dialog"));
+    expect(dialog.getAllByRole("textbox")).toHaveLength(2);
+    expect(dialog.getByRole("button", { name: "Save matter" })).toBeTruthy();
+    expect(dialog.getByRole("button", { name: "Assign to Companion" })).toBeTruthy();
+    fireEvent.click(dialog.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it("shows a lone blocked matter on cold Overview and clears it only after a successful resolution", async () => {
+    const { host } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "zh-CN",
+      (fixture) => {
+        const client = fixture.companion!;
+        const matters = client.matters.bind(client);
+        vi.spyOn(client, "matters")
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockImplementation(async (id) => (await matters(id)).filter((m) => m.matterId === "mat-tablet"));
+        vi.spyOn(client, "workers").mockResolvedValue([]);
+        vi.spyOn(client, "delegations").mockResolvedValue([]);
+        vi.spyOn(client, "turns").mockResolvedValue([]);
+        vi.spyOn(client, "permissions").mockResolvedValue([]);
+      },
+    );
+    const allClear = "一切就绪，暂无待办";
+    const failure = await screen.findByRole("alert");
+    expect(screen.queryByText(allClear)).toBeNull();
+    fireEvent.click(within(failure).getByRole("button", { name: "重试" }));
+    await screen.findByText("1 件事需要你处理");
+    expect(screen.queryByText(allClear)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /Tablet ARM64 E2E 超时排查.*受阻/ }));
+    const resolve = await screen.findByRole("button", { name: "标记已解决" });
+    const command = vi.spyOn(host, "command").mockResolvedValueOnce(rejected("forbidden"));
+    fireEvent.click(resolve);
+    const rejection = await screen.findByRole("alert");
+    expect(rejection.textContent).not.toContain("Internal Host detail");
+    expect(screen.queryByText(allClear)).toBeNull();
+    fireEvent.click(resolve);
+    expect(await screen.findByText(allClear)).toBeTruthy();
+    expect(command).toHaveBeenLastCalledWith(
+      "companion.matter.resolve",
+      { companionId, matterId: "mat-tablet" },
+      undefined,
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "新建事项" }));
+    const form = within(await screen.findByRole("dialog"));
+    expect(form.getByRole("button", { name: "保存事项" })).toBeTruthy();
+    expect(form.getByRole("button", { name: "交给伙伴处理" })).toBeTruthy();
+  });
+
+  it("keeps a provisional recipient unconfirmed and requires a new choice if eligibility changes", async () => {
+    const { host, fixture } = mountWithShell(() => <CompanionMattersView />);
+    const open = await screen.findByRole("button", { name: "委派给其他伙伴" });
+    const client = fixture.companion!;
+    const list = await client.delegationTargets();
+    let release!: (targets: typeof list) => void;
+    const delay = new Promise<typeof list>((resolve) => {
+      release = resolve;
+    });
+    const read = vi.spyOn(client, "delegationTargets").mockReturnValue(delay);
+    const command = vi.spyOn(host, "command");
+    fireEvent.click(open);
+    const fields = within(await screen.findByRole("dialog"));
+    fireEvent.click(await fields.findByRole("radio", { name: /Owl/ }));
+    fireEvent.change(fields.getByLabelText("任务说明"), { target: { value: notes } });
+    expect(fields.getByRole<HTMLButtonElement>("button", { name: /委派给Owl/ }).disabled).toBe(true);
+    await act(async () =>
+      release(list.map((c) => (c.companionId === "companion-owl" ? { ...c, eligible: false } : c))),
+    );
+    expect((await fields.findByRole("alert")).textContent).toContain("重新选择");
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(fields.getByRole<HTMLButtonElement>("button", { name: "委派给其他伙伴" }).disabled).toBe(true);
+    expect(fields.queryByRole("radio", { checked: true })).toBeNull();
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(fields.getByRole("radio", { name: /Otter/ }));
+    fireEvent.click(fields.getByRole("button", { name: /委派给Otter/ }));
+    expect(command).toHaveBeenCalledWith(
+      "companion.delegate.start",
+      expect.objectContaining({
+        fromCompanionId: companionId,
+        matterId: "mat-release",
+        brief: notes,
+        toCompanion: { hostId: "local", dataEpoch: "epoch-fixture", companionId: "companion-otter" },
+      }),
+      expect.any(String),
+    );
+  });
+
+  it("keeps the brief through failed and empty target reads and a revoked selection at submit", async () => {
+    const { host, fixture } = mountWithShell(() => <CompanionMattersView />);
+    const open = await screen.findByRole("button", { name: "委派给其他伙伴" });
+    const client = fixture.companion!;
+    const list = await client.delegationTargets();
+    const read = vi
+      .spyOn(client, "delegationTargets")
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce(list)
+      .mockResolvedValue(list.filter((c) => c.companionId !== "companion-owl"));
+    const command = vi.spyOn(host, "command").mockResolvedValueOnce(rejected("invalid_state"));
+    fireEvent.click(open);
+    const fields = within(await screen.findByRole("dialog"));
+    expect((await fields.findByRole("alert")).textContent).toContain("暂时无法确认");
+    const brief = fields.getByLabelText<HTMLTextAreaElement>("任务说明");
+    fireEvent.change(brief, { target: { value: notes } });
+    fireEvent.click(fields.getByRole("button", { name: "重试" }));
+    await fields.findByText("暂无可接收委派的伙伴。");
+    expect(fields.queryByRole("radio")).toBeNull();
+    fireEvent.click(fields.getByRole("button", { name: "重试" }));
+    fireEvent.click(await fields.findByRole("radio", { name: /Owl/ }));
+    fireEvent.click(fields.getByRole("button", { name: /委派给Owl/ }));
+    expect((await fields.findByRole("alert")).textContent).toContain("重新选择");
+    await waitFor(() => expect(fields.queryByRole("radio", { name: /Owl/ })).toBeNull());
+    expect(brief.value).toBe(notes);
+    expect(fields.queryByRole("radio", { checked: true })).toBeNull();
+    expect(fields.getByRole<HTMLButtonElement>("button", { name: "委派给其他伙伴" }).disabled).toBe(true);
+    expect(read).toHaveBeenCalledTimes(4);
+    expect(command).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["matters", "work"])(
+    "continues an idle standalone worker from %s and retains a rejected draft",
+    async (view) => {
+      const { host } = mountWithShell(() =>
+        view === "work" ? <CompanionPanel tab="work" /> : <CompanionMattersView />,
+      );
+      const workerTitle = await screen.findByText("工作区 Diff 归纳");
+      const row = workerTitle.closest<HTMLElement>(".companion-orow, .companion-linked-card")!;
+      fireEvent.click(within(row).getByRole("button", { name: "补充要求" }));
+      const input = await screen.findByRole<HTMLInputElement>("textbox", { name: "发送要求" });
+      const send = within(input.form!).getByRole("button", { name: "发送" });
+      const command = vi.spyOn(host, "command").mockResolvedValueOnce(rejected("slot_limit"));
+      const text = "再加上风险提示";
+      fireEvent.change(input, { target: { value: text } });
+      fireEvent.click(send);
+      expect((await screen.findByRole("alert")).textContent).toContain("后台任务已满");
+      expect(input.value).toBe(text);
+      fireEvent.click(send);
+      await waitFor(() => expect(input.isConnected).toBe(false));
+      expect(command.mock.calls.map(([type, payload]) => [type, payload])).toEqual([
+        ["companion.worker.send", { companionId, workerId: "wrk-diff-digest", text }],
+        ["companion.worker.send", { companionId, workerId: "wrk-diff-digest", text }],
+      ]);
+    },
+  );
+});
+
 describe("Companion note ownership", () => {
   it("keeps the body, including user dividers, and removes only the generated header", () => {
     const body = "# One\n\n---\n\nTwo\n";
@@ -230,6 +1162,12 @@ describe("Companion note ownership", () => {
     fireEvent.click(edit);
     const area = () => container.querySelector<HTMLTextAreaElement>(".companion-note-editor textarea");
     const choices = () => container.querySelectorAll<HTMLButtonElement>(".companion-matter-item");
+    expect(choices()[0]?.querySelector('.companion-work-avatar[data-status="active"] .companion-avatar')).toBeTruthy();
+    expect(
+      choices()[1]?.querySelector(
+        '.companion-work-avatar[data-status="blocked"] .companion-avatar[data-state="waiting"]',
+      ),
+    ).toBeTruthy();
     fireEvent.change(area()!, { target: { value: "Only for A" } });
     fireEvent.click(choices()[0]!);
     expect(area()?.value).toBe("Only for A");
@@ -258,12 +1196,50 @@ describe("Companion note ownership", () => {
 });
 
 describe("Companion executor settings", () => {
+  it("uses a Host pin for inherited roles without materializing a Companion override", async () => {
+    const { host } = mountWithShell(
+      () => <CompanionSettingsView />,
+      "en",
+      (fixture) => {
+        const snapshot = fixture.snapshot;
+        fixture.snapshot = async (...args) => {
+          const snap = await snapshot(...args);
+          snap.host.compatibility = {
+            protocol: 1,
+            minClientProtocol: 1,
+            features: ["preferences-v1", "companion-model-pins-v1"],
+          };
+          return snap;
+        };
+      },
+    );
+    const worker = await screen.findByRole("group", { name: "New matters executor" });
+    await within(worker).findByRole("button", { name: /GPT-5-Codex/ });
+    await act(async () => {
+      await host.client.patchPreferences?.({
+        version: 1,
+        updatedAt: 1,
+        data: {
+          composer: { executorDefaults: { codex: { model: "gpt-5", effort: "high", fast: false, updatedAt: 1 } } },
+        },
+      });
+    });
+    await waitFor(() => expect(worker.querySelector(".chip.model .mn")?.textContent).toBe("GPT-5"));
+    expect(within(worker).queryByRole("button", { name: "Use defaults" })).toBeNull();
+    expect(host.getState().companionConfigs?.["companion-ramulus"]?.workerExec.mode).toBe("inherit");
+    await act(async () => {
+      await host.client.patchPreferences?.({ version: 1, updatedAt: 2, data: { composer: { executorDefaults: {} } } });
+    });
+    await waitFor(() => expect(worker.querySelector(".chip.model .mn")?.textContent).toBe("GPT-5-Codex"));
+  });
+
   it("saves a worker model independently and restores its inherited selection", async () => {
     const { host } = mountWithShell(() => <CompanionSettingsView />, "en");
     const worker = await screen.findByRole("group", { name: "New matters executor" });
     const model = await within(worker).findByRole("button", { name: /GPT-5-Codex/ });
     await waitFor(() => expect(model.matches(":disabled")).toBe(false));
     fireEvent.click(model);
+    fireEvent.click(await screen.findByRole("button", { name: /^Switch model/ }));
     fireEvent.click(await screen.findByRole("menuitemradio", { name: /^GPT-5 gpt-5$/i }));
     const config = () => host.getState().companionConfigs?.["companion-ramulus"];
     await waitFor(() =>
@@ -272,7 +1248,7 @@ describe("Companion executor settings", () => {
     expect(config()?.mainExec.mode).toBe("inherit");
     expect(host.getState().companionDefaults?.workerModel).toBeNull();
     fireEvent.keyDown(window, { key: "Escape" });
-    const reset = within(worker).getByRole("button", { name: "Inherit Host default" });
+    const reset = within(worker).getByRole("button", { name: "Use defaults" });
     await waitFor(() => expect(reset.matches(":disabled")).toBe(false));
     fireEvent.click(reset);
     await waitFor(() =>
@@ -311,6 +1287,63 @@ describe("CompanionAvatar layered SVG engine", () => {
   });
 });
 
+it("reveals results once for the same live delegation, never on history or a failed handoff", () => {
+  const task = createFixtureState().companionDelegations["companion-ramulus"]!.find((d) => d.status === "completed")!;
+  const original = Element.prototype.animate;
+  const animated: string[] = [];
+  Element.prototype.animate = function () {
+    if (this instanceof HTMLElement && this.closest(".companion-del-card")) animated.push(this.className);
+    return { cancel: () => {}, finished: Promise.resolve() } as unknown as Animation;
+  };
+  try {
+    function Card() {
+      const [status, setStatus] = useState(task.status);
+      return (
+        <>
+          {(["running", "failed", "completed"] as const).map((next) => (
+            <button type="button" key={next} onClick={() => setStatus(next)}>
+              {next}
+            </button>
+          ))}
+          <CompanionDelegationCard
+            currentCompanionId="companion-ramulus"
+            delegation={status === "completed" ? task : { ...task, status, resultSummary: null, resultArtifacts: [] }}
+          />
+        </>
+      );
+    }
+    mountWithShell(() => <Card />);
+    const change = (label: string) => fireEvent.click(screen.getByRole("button", { name: label }));
+    expect(animated).toEqual([]);
+    change("running");
+    change("failed");
+    expect(animated).toEqual([]);
+    change("running");
+    change("completed");
+    expect(animated.filter((name) => name === "companion-del-result")).toHaveLength(1);
+    expect(animated.filter((name) => name === "companion-del-artifacts")).toHaveLength(1);
+    expect(animated.some((name) => name.includes("companion-avatar"))).toBe(true);
+  } finally {
+    Element.prototype.animate = original;
+  }
+});
+
+it("keeps the owner's portrait while each task follows its own state", () => {
+  const companion = {
+    companionId: "companion-owl",
+    appearance: { ...DEFAULT_COMPANION_APPEARANCE, speciesId: "owl", colorwayId: "pinecone" },
+  };
+  const { container, rerender } = render(<CompanionWorkAvatar companion={companion} status="failed" />);
+  const portrait = () => container.querySelector('.companion-avatar[data-species="owl"]');
+  expect(portrait()?.getAttribute("data-state")).toBe("failed");
+  rerender(<CompanionWorkAvatar companion={companion} status="unreported" />);
+  expect(portrait()?.getAttribute("data-state")).toBe("waiting");
+  expect(container.querySelector(".companion-work-done")).toBeNull();
+  rerender(<CompanionWorkAvatar companion={companion} status="idle" />);
+  expect(portrait()?.getAttribute("data-state")).toBe("idle");
+  expect(container.querySelector(".companion-work-done")).toBeTruthy();
+});
+
 describe("Plans destination All / Workbench / Companion source filter", () => {
   it("renders Companion schedules and filters between All, Workbench, and Companion cleanly", async () => {
     // Load the lazy Plans module before mounting the source-filter interaction.
@@ -339,7 +1372,7 @@ describe("Plans destination All / Workbench / Companion source filter", () => {
     expect(within(main).getByText("Ramulus 每日晨报简报")).toBeTruthy();
 
     // Filter to Companion only
-    fireEvent.click(within(main).getByRole("button", { name: "Companion" }));
+    fireEvent.click(within(main).getByRole("button", { name: "伙伴" }));
     expect(ctx.ui.getState().plansSourceFilter).toBe("companion");
     expect(within(main).getByText("Ramulus 每日晨报简报")).toBeTruthy();
     expect(within(main).queryByText("夜间主分支回归巡检")).toBeNull();
@@ -354,6 +1387,179 @@ describe("Plans destination All / Workbench / Companion source filter", () => {
     fireEvent.click(within(main).getByRole("button", { name: "全部" }));
     expect(within(main).getByText("夜间主分支回归巡检")).toBeTruthy();
     expect(within(main).getByText("Ramulus 每日晨报简报")).toBeTruthy();
+  });
+});
+
+describe("Companion lifecycle", () => {
+  const companionId = "companion-ramulus";
+
+  async function lifecycleSettings() {
+    const ctx = mountWithShell(
+      () => <CompanionSettingsView companionRef={{ companionId, hostId: "local", dataEpoch: "epoch-fixture" }} />,
+      "en",
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Lifecycle" }));
+    await screen.findByRole("button", { name: "Pause Companion" });
+    const [first] = await ctx.fixture.companion!.turns(companionId);
+    const active: CompanionTurn = {
+      ...first!,
+      status: "running",
+      originMessageId: "message-a",
+      inputPreview: "Process report.txt",
+    };
+    const turns = vi.spyOn(ctx.fixture.companion!, "turns").mockResolvedValue([active]);
+    const command = vi.spyOn(ctx.host, "command");
+    return { ctx, active, turns, command };
+  }
+
+  it("pauses updates separately and keeps an idle pause to a single click", async () => {
+    const { turns, command } = await lifecycleSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Pause updates" }));
+    await screen.findByRole("button", { name: "Resume updates" });
+    expect(command.mock.calls[0]?.slice(0, 2)).toEqual([
+      "companion.configure",
+      { companionId, patch: { quiet: true } },
+    ]);
+    turns.mockResolvedValue([]);
+    const pause = screen.getByRole("button", { name: "Pause Companion" });
+    await waitFor(() => expect(pause.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(pause);
+    await screen.findByRole("button", { name: "Resume Companion" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(command.mock.calls.map(([type]) => type)).toEqual(["companion.configure", "companion.pause"]);
+  });
+
+  it("never offers an unrelated cancelled request after an idle pause", async () => {
+    const { active, turns, command } = await lifecycleSettings();
+    turns.mockResolvedValue([{ ...active, status: "cancelled" }]);
+    fireEvent.click(screen.getByRole("button", { name: "Pause Companion" }));
+    const resume = await screen.findByRole("button", { name: "Resume Companion" });
+    await waitFor(() => expect(resume.matches(":disabled")).toBe(false));
+    fireEvent.click(resume);
+    await screen.findByText(/Resumed. Submit any interrupted/);
+    expect(screen.queryByText("Continue")).toBeNull();
+    expect(command.mock.calls.map(([type]) => type)).toEqual(["companion.pause", "companion.resume"]);
+  });
+
+  it("rejects a stale pause when a different request starts while the dialog is open", async () => {
+    const { ctx, active, turns, command } = await lifecycleSettings();
+    fireEvent.click(screen.getByRole("button", { name: "Pause Companion" }));
+    const dialog = await screen.findByRole("dialog");
+    turns.mockResolvedValue([{ ...active, turnId: "next", inputPreview: "Another request" }]);
+    await act(async () => {
+      await ctx.host.loadCompanionTurns!(companionId, 200);
+    });
+    fireEvent.click(within(dialog).getByText("Pause Companion"));
+    await screen.findByText(/Things have changed/);
+    expect(command).not.toHaveBeenCalled();
+  });
+
+  it("only predicts an eligible successor on this Host and epoch, preferring pinned companions", async () => {
+    const { ctx } = await lifecycleSettings();
+    const primary = ctx.host.getState().companions.find((item) => item.isPrimary)!;
+    const pinned = { ...primary, companionId: "ours", pinned: true, isPrimary: false, updatedAt: 1 };
+    const other = { ...pinned, companionId: "other", pinned: false, updatedAt: 2 };
+    const excluded = [
+      primary,
+      { ...pinned, companionId: "remote", hostId: "elsewhere", updatedAt: 4 },
+      { ...pinned, companionId: "stale", dataEpoch: "old", updatedAt: 5 },
+      { ...pinned, companionId: "gone", status: "archived" as const, updatedAt: 6 },
+    ];
+    expect(nextDefault(primary, excluded)).toBeUndefined();
+    expect(nextDefault(primary, [...excluded, other, pinned])).toBe(pinned);
+  });
+
+  it("leaves active work alone on cancel, then resumes without replaying until the original request is confirmed", async () => {
+    const { active, turns, command } = await lifecycleSettings();
+    const pause = screen.getByRole("button", { name: "Pause Companion" });
+    fireEvent.click(pause);
+    const dialog = await screen.findByRole("dialog", { name: "Pause Ramulus?" });
+    expect(dialog.textContent).toContain("Process report.txt");
+    expect(dialog.textContent).toContain("interrupts");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(pause.hasAttribute("disabled")).toBe(false));
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(pause);
+    fireEvent.click(within(await screen.findByRole("dialog")).getByText("Pause Companion"));
+    const resume = await screen.findByRole("button", { name: "Resume Companion" });
+    turns.mockResolvedValue([{ ...active, status: "cancelled" }]);
+    await waitFor(() => expect(resume.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(resume);
+    fireEvent.click(await screen.findByText("Continue"));
+    const retry = await screen.findByRole("dialog", { name: "Resubmit the last request?" });
+    expect(retry.textContent).toContain("Process report.txt");
+    expect(retry.textContent).toContain("attachments");
+    expect(command.mock.calls.map(([type]) => type)).toEqual(["companion.pause", "companion.resume"]);
+    command.mockResolvedValueOnce({ status: "accepted", commandId: "retry", at: 0, result: null, error: null });
+    fireEvent.click(within(retry).getByText("Resubmit"));
+    await waitFor(() =>
+      expect(command.mock.calls[2]?.slice(0, 2)).toEqual([
+        "companion.turn.retry",
+        { companionId, turnId: active.turnId },
+      ]),
+    );
+  });
+
+  it("previews running, queued and background work and default succession before archiving, then allows restore", async () => {
+    const { ctx, active, turns, command } = await lifecycleSettings();
+    turns.mockResolvedValue([{ ...active, status: "queued", turnId: "queued", inputPreview: "Queued" }, active]);
+    const archive = screen.getByRole("button", { name: "Archive" });
+    fireEvent.click(archive);
+    const dialog = await screen.findByRole("dialog", { name: "Archive Ramulus?" });
+    expect(dialog.textContent).toContain("Process report.txt");
+    expect(dialog.textContent).toContain("1 item is queued");
+    expect(dialog.textContent).toContain("Queued request “Queued”");
+    expect(dialog.textContent).toContain("background tasks");
+    expect(dialog.textContent).toContain("Owl · 代码审阅");
+    expect(dialog.textContent).toContain("Chats and files are kept");
+    fireEvent.click(within(dialog).getByText("Cancel"));
+    await waitFor(() => expect(archive.hasAttribute("disabled")).toBe(false));
+    expect(command).not.toHaveBeenCalled();
+    expect(ctx.host.getState().companionTurns?.[companionId]?.map((t) => t.status)).toEqual(["queued", "running"]);
+    fireEvent.click(archive);
+    const again = await screen.findByRole("dialog");
+    fireEvent.click(within(again).getByText("Archive"));
+    const restore = await screen.findByRole("button", { name: "Restore Companion" });
+    expect(screen.queryByRole("button", { name: "Pause Companion" })).toBeNull();
+    await waitFor(() => expect(restore.hasAttribute("disabled")).toBe(false));
+    fireEvent.click(restore);
+    await waitFor(() =>
+      expect(command.mock.calls.map((row) => row.slice(0, 2))).toEqual([
+        ["companion.archive", { companionId, archived: true }],
+        ["companion.archive", { companionId, archived: false }],
+      ]),
+    );
+  });
+
+  it("explains private history loss and preserves a custom directory on cancel and on confirmed deletion", async () => {
+    const ctx = mountWithShell(
+      () => (
+        <CompanionSettingsView
+          companionRef={{ companionId: "companion-owl", hostId: "local", dataEpoch: "epoch-fixture" }}
+        />
+      ),
+      "en",
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Lifecycle" }));
+    const remove = await screen.findByRole("button", { name: "Delete" });
+    const command = vi.spyOn(ctx.host, "command");
+    fireEvent.click(remove);
+    const dialog = await screen.findByRole("dialog");
+    expect(dialog.textContent).toContain("memory recovery history");
+    expect(dialog.textContent).toContain("custom folder");
+    expect(dialog.textContent).toContain("~/Notes/OwlReviewer");
+    expect(within(dialog).getByRole("button", { name: "Copy path" })).toBeTruthy();
+    fireEvent.click(within(dialog).getByText("Cancel"));
+    await waitFor(() => expect(remove.hasAttribute("disabled")).toBe(false));
+    expect(command).not.toHaveBeenCalled();
+    fireEvent.click(remove);
+    fireEvent.click(within(await screen.findByRole("dialog")).getByText("Delete"));
+    await waitFor(() =>
+      expect(command.mock.calls[0]?.slice(0, 2)).toEqual([
+        "companion.delete",
+        { companionId: "companion-owl", deleteFiles: false },
+      ]),
+    );
   });
 });
 
@@ -511,7 +1717,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     const capsule = await screen.findByRole("button", { name: /Ramulus/ });
     expect(capsule.getAttribute("aria-haspopup")).toBe("menu");
     expect(capsule.textContent).toContain("Ramulus");
-    expect(capsule.querySelector(".companion-avatar")?.getAttribute("style")).toContain("--pw: 26px");
+    expect(capsule.querySelector<HTMLElement>(".companion-avatar")?.style.getPropertyValue("--pw")).toBe("28px");
     fireEvent.click(capsule.querySelector(".companion-avatar")!);
     const find = await screen.findByRole("menuitem", { name: "搜索对话" });
     expect(screen.queryByRole("menuitem", { name: /查看进度/ })).toBeNull();
@@ -571,7 +1777,8 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     const pill = ctx.container.querySelector(".companion-mobile-identity")!;
     expect(pill.textContent).toBe("思考中");
     expect(ctx.container.textContent).not.toMatch(/Private detail|A tool label/);
-    expect(ctx.container.querySelector(".companion-mobile-portrait .companion-avatar")).not.toBeNull();
+    const portrait = ctx.container.querySelector<HTMLElement>(".companion-mobile-portrait .companion-avatar");
+    expect(portrait?.style.getPropertyValue("--pw")).toBe("80px");
     const back = screen.getByRole("button", { name: "返回" });
     expect(back.querySelector('svg[data-ic="back"]')).toBeTruthy();
     expect(back.getAttribute("aria-haspopup")).toBeNull();
@@ -706,6 +1913,7 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(rowCount()).toBe(1);
     const name = shelf.querySelectorAll(".companion-pin-name")[1]!.textContent;
     const search = screen.getByRole("textbox", { name: "搜索伙伴" });
+    expect(search.closest(".sb-filter.lead")).toBeNull();
     fireEvent.change(search, { target: { value: name } });
     expect(screen.queryByRole("list", { name: "已置顶" })).toBeNull();
     expect(rowCount()).toBe(1);
@@ -740,6 +1948,51 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     await waitFor(() => expect(ctx.container.querySelectorAll(".companion-pin-item")).toHaveLength(2));
     expect(ctx.openTab).not.toHaveBeenCalled();
   });
+
+  it.each(["only-A", undefined])(
+    "keeps Talk ready and reuses the available tail when a trace opens (matter %s)",
+    async (matter) => {
+      const id = "companion-ramulus";
+      const turn = createFixtureState().companionTurns[id]![0]!;
+      function Split() {
+        const stream = useCompanionStream(id, matter, { includeDraft: false });
+        const [detail, show] = useState(false);
+        return (
+          <>
+            <button type="button" onClick={() => show(true)}>
+              Open trace
+            </button>
+            <output>{stream.status}</output>
+            {detail && <CompanionTurnDetailView companionId={id} turn={{ ...turn, publicDelivery: "published" }} />}
+          </>
+        );
+      }
+      const ctx = mountWithShell(
+        () => <Split />,
+        "en",
+        (fixture) => {
+          vi.spyOn(fixture.companion!, "messages");
+        },
+      );
+      await screen.findByText("ready");
+      const active = () => ctx.host.getCompanionConversation?.(id);
+      expect(active()?.matterId ?? undefined).toBe(matter);
+      const messages = vi.mocked(ctx.fixture.companion!.messages);
+      fireEvent.click(screen.getByRole("button", { name: "Open trace" }));
+      await screen.findByRole("region", { name: "Execution trace" });
+      if (matter) {
+        await waitFor(() => expect(messages).toHaveBeenCalledTimes(2));
+        await act(async () => {
+          await messages.mock.results[1]!.value;
+        });
+      }
+      expect(screen.getByText("ready")).toBeTruthy();
+      expect(active()?.matterId ?? undefined).toBe(matter);
+      expect(messages.mock.calls.map(([, query]) => query?.matterId)).toEqual(
+        matter ? [matter, undefined] : [undefined],
+      );
+    },
+  );
 
   it("lists Companions by Host with status and previews, switches Companions, renders Workbench-native Crumb/TopActions, and reuses Workbench FilesPanel in CompanionPanel", async () => {
     const Crumb = companionDestination.Crumb;
@@ -789,54 +2042,99 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     // Switching Companions clears stale peeked turn IDs.
     const owlRowAgain = await screen.findByRole("button", { name: "Owl · 代码审阅 · 处理中" });
     const pinnedRamulus = await screen.findByRole("button", { name: /^Ramulus · 已置顶/ });
+    const list = owlRowAgain.closest<HTMLElement>(".companion-list")!;
+    const highlight = list.querySelector<HTMLElement>(".companion-selection")!;
+    vi.spyOn(list, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 40, 280, 400));
+    vi.spyOn(owlRowAgain.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(10, 240, 280, 56));
+    vi.spyOn(pinnedRamulus.parentElement!, "getBoundingClientRect").mockReturnValue(new DOMRect(99, 90, 102, 118));
     ctx.ui.getState().set(() => ({ companionPeekRunId: "pt-ram-1" }));
     fireEvent.click(owlRowAgain);
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-owl"));
     expect(ctx.ui.getState().companionPeekRunId).toBeNull();
     expect(owlRowAgain.getAttribute("aria-current")).toBe("page");
+    expect(highlight.dataset.ready).toBe("true");
+    expect(highlight.dataset.pinned).toBeUndefined();
+    expect(highlight.style.getPropertyValue("--ty")).toBe("200px");
+    expect(highlight.style.getPropertyValue("--tw")).toBe("280px");
     expect(owlRowAgain.querySelector('[data-state="running"] .companion-puppet-rig')).not.toBeNull();
     fireEvent.click(pinnedRamulus);
     await waitFor(() => expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-ramulus"));
+    expect(list.querySelector(".companion-selection")).toBe(highlight);
+    expect(list.dataset.animated).toBe("true");
+    expect(highlight.dataset.pinned).toBe("true");
+    expect(highlight.style.getPropertyValue("--tx")).toBe("89px");
+    expect(highlight.style.getPropertyValue("--th")).toBe("118px");
     expect(owlRowAgain.querySelector(".companion-puppet-rig")).toBeNull();
+    const filter = within(list).getByRole("textbox");
+    fireEvent.change(filter, { target: { value: "no-match" } });
+    expect(highlight.dataset.ready).toBeUndefined();
+    fireEvent.change(filter, { target: { value: "" } });
 
     // TopActions open Look Studio and Settings as real Companion Stage tabs.
     const studioBtn = screen.getAllByRole("button", { name: "形象工坊" })[0]!;
     fireEvent.click(studioBtn);
     expect(ctx.openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
 
-    // Extra details use the Overview stack rather than adding more tabs.
+    // Projects has a direct entry, while Memory stays under Overview.
     expect(companionDestination.right?.tabs.map((tab) => tab.id)).toEqual([
       "overview",
+      "workspaces",
       "work",
       "files",
       "capabilities",
     ]);
 
     // Overview: Compact Companion header + Needs you leads (with live Delegation Handoff Card), then In progress with Workers.
-    await screen.findByText("需要你");
+    await screen.findByRole("region", { name: "需要你" });
     await screen.findByText("审阅发布前中英文文档对齐");
     expect(await screen.findByText("E2E 日志分诊")).toBeTruthy();
 
     // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
     await screen.findByText("发出的委派");
+    const attachment = await screen.findByRole("button", { name: "scroll-bench.json" });
+    const transfer = new DataTransfer();
+    fireEvent.dragStart(attachment, { dataTransfer: transfer });
+    expect(transfer.getData(TAB_DRAG_TYPE)).toBe("file:companionfs_companion-ramulus:artifacts/scroll-bench.json");
+    fireEvent.dragEnd(attachment);
+    const report = await ctx.fixture.readFile("companionfs_companion-ramulus", "artifacts/scroll-bench.json");
+    expect(JSON.parse(report.text ?? "{}")).toMatchObject({ messages: 1200 });
 
-    // Memory & Watches tab exposes strictly private Memory + 4 KiB budget + friendly Watches directly.
+    // The Memory panel previews private notes without a storage meter or legacy confirmation prompts.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "memory" } }));
     await screen.findByText("仅此伙伴私有");
+    const memories = await screen.findByRole("region", { name: "记忆" });
+    await within(memories).findByText("发布窗口约定");
+    expect(memories.textContent).not.toMatch(/MEMORY\.md|记忆变动需确认|发布窗口规则存在冲突|9×/);
 
     // Files: reuses Workbench `<FilesPanel>` directly on virtual `companionfs_<companionId>` and opens files into Companion Stage tabs.
-    ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "files" } }));
-    await screen.findByText("AGENTS.md");
-    await screen.findByText("SOUL.md");
-    const filterInput = screen.getByLabelText("搜索工作区");
-    fireEvent.change(filterInput, { target: { value: "SOUL" } });
-    await waitFor(() => {
-      expect(screen.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
-      expect(screen.queryByRole("treeitem", { name: "AGENTS.md" })).toBeNull();
+    const listFiles = vi.spyOn(ctx.fixture, "listFiles");
+    await act(async () => {
+      ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "files" } }));
     });
+    const rootRead = listFiles.mock.calls.findIndex(
+      ([id, path]) => id === "companionfs_companion-ramulus" && path === "",
+    );
+    expect(rootRead).toBeGreaterThanOrEqual(0);
+    await act(async () => {
+      await listFiles.mock.results[rootRead]!.value;
+    });
+    const files = within(screen.getByRole("tree"));
+    expect(files.getByRole("treeitem", { name: "AGENTS.md" })).toBeTruthy();
+    expect(files.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
+    const filterInput = screen.getByLabelText("搜索工作区");
+    // Search loads a separate file index. Wait for the actual read as for
+    // the directory above, then inspect only this inspector's tree.
+    const index = vi.spyOn(ctx.host, "workspaceFiles");
+    fireEvent.change(filterInput, { target: { value: "SOUL" } });
+    await waitFor(() => expect(index).toHaveBeenCalledWith("companionfs_companion-ramulus", false));
+    await act(async () => {
+      await index.mock.results[0]!.value;
+    });
+    expect(files.getByRole("treeitem", { name: "SOUL.md" })).toBeTruthy();
+    expect(files.queryByRole("treeitem", { name: "AGENTS.md" })).toBeNull();
     fireEvent.change(filterInput, { target: { value: "" } });
-    const agentsRow = await screen.findByRole("treeitem", { name: "AGENTS.md" });
+    const agentsRow = await files.findByRole("treeitem", { name: "AGENTS.md" });
     fireEvent.click(agentsRow);
     expect(ctx.openTab).toHaveBeenCalledWith(
       "file:companionfs_companion-ramulus:AGENTS.md",
@@ -868,9 +2166,12 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
 
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThanOrEqual(3));
 
-    // Sidebar list should not render the redundant bottom `+ 创建新 Companion` button (header `+` and Host section `+` already exist).
+    const filter = await screen.findByRole("textbox", { name: "筛选伙伴…" });
+    expect(filter.closest(".sb-filter.lead")).toBeTruthy();
+
+    // Sidebar list should not render the redundant bottom `+ 创建新伙伴` button (header `+` and Host section `+` already exist).
     expect(document.querySelector(".companion-list-add-btn")).toBeNull();
-    expect(screen.queryByRole("button", { name: "创建新 Companion" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "创建新伙伴" })).toBeNull();
 
     // Default Companion (Ramulus) menu allows direct deletion without blocking.
     fireEvent.click(screen.getByRole("button", { name: "Ramulus · 更多操作" }));
@@ -884,7 +2185,11 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
 
     // Confirmation dialog explains auto-transfer of Default Companion status and deletes on confirm.
     const defaultDialog = await screen.findByRole("dialog", { name: "删除「Ramulus」？" });
-    expect(defaultDialog.textContent).toContain("默认 Companion 身份将自动顺延");
+    expect(defaultDialog.textContent).toContain("「Owl · 代码审阅」将成为这台 Host 的默认伙伴");
+    expect(defaultDialog.textContent).toContain("记忆恢复历史");
+    expect(defaultDialog.textContent).toContain("仍保存在原文件夹");
+    expect(defaultDialog.textContent).toContain(ctx.host.getState().companions.find((c) => c.isPrimary)!.workspacePath);
+    const command = vi.spyOn(ctx.host, "command");
     fireEvent.click(within(defaultDialog).getByRole("button", { name: "删除" }));
 
     await waitFor(() =>
@@ -894,6 +2199,10 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     expect(ctx.ui.getState().selectedCompanionRef?.companionId).toBe("companion-owl");
     expect(ctx.ui.getState().groups["companion@companion-ramulus"]).toBeUndefined();
     expect(await screen.findByText("已删除「Ramulus」")).toBeTruthy();
+    expect(command.mock.calls[0]?.slice(0, 2)).toEqual([
+      "companion.delete",
+      { companionId: "companion-ramulus", deleteFiles: false },
+    ]);
 
     // Delete remaining Companions down to 0 -> primaryCompanionId and selectedCompanionRef both clear cleanly.
     for (const remaining of [...ctx.host.getState().companions]) {
@@ -925,6 +2234,12 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
 });
 
 describe("CompanionStream virtualizer, published progress & Outbox / silent reconnect grace", () => {
+  it("distinguishes a missing final report from a reported result without changing slot state", () => {
+    expect(workerDisplayStatus({ status: "idle", reportSummary: null })).toBe("unreported");
+    expect(workerDisplayStatus({ status: "idle", reportSummary: "Done" })).toBe("idle");
+    expect(workerDisplayStatus({ status: "running", reportSummary: "Partial" })).toBe("running");
+  });
+
   it("renders virtualized public rows, keeps each update and restarts the dots for its next reply, and displays Outbox & silent reconnect grace banner", async () => {
     const origRect = HTMLElement.prototype.getBoundingClientRect;
     const origClientH = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "clientHeight");
@@ -1040,7 +2355,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
           errorCode: null,
           errorMessage: "Connection interrupted",
           receipt: null,
-          reconciledAt: null,
+          reconciledAt: Date.now(),
           canExplicitRetry: true,
         },
       ];
@@ -1110,6 +2425,64 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       expect(document.querySelector(".companion-milestones")).toBeNull();
       expect(document.querySelector(".companion-milestones-toggle")).toBeNull();
       await waitFor(() => expect(document.querySelector('[data-row-key="pm-ram-2"]')).toBeTruthy());
+      const card = await screen.findByRole("group", { name: "E2E 日志分诊" });
+      expect(card.querySelector('.companion-avatar[data-species="ramulus"][data-state="running"]')).toBeTruthy();
+      expect(card.closest(".companion-vrow")?.getAttribute("data-row-key")).toBe("pm-ram-2");
+      expect(document.querySelectorAll(".companion-worker-card")).toHaveLength(1);
+      expect(card.textContent).not.toContain("超时日志");
+      expect(card.textContent).not.toContain("滚动延迟样本");
+      expect(within(card).getByRole("status").textContent).toBe("Running");
+      fireEvent.click(within(card).getByRole("button", { name: /E2E 日志分诊/ }));
+      expect(ctx.setRtab).toHaveBeenCalledWith("work");
+      expect(ctx.ui.getState().companionWorkerTarget).toEqual({
+        companionId: "companion-ramulus",
+        workerId: "wrk-e2e-triage",
+      });
+      const command = vi.spyOn(ctx.host, "command");
+      expect(within(card).queryByRole("button", { name: "Stop task" })).toBeNull();
+      const more = within(card).getByRole("button", { name: "More actions" });
+      fireEvent.click(more);
+      const instruction = await screen.findByLabelText("Send instruction");
+      expect(instruction.closest("form")?.textContent).toContain("Running in background");
+      expect(instruction.closest("form")?.querySelector('.companion-avatar[data-state="running"]')).toBeTruthy();
+      expect(document.activeElement).toBe(instruction);
+      const submit = screen.getByRole("button", { name: "Send" });
+      expect(submit.hasAttribute("disabled")).toBe(true);
+      fireEvent.change(instruction, { target: { value: "  " } });
+      expect(submit.hasAttribute("disabled")).toBe(true);
+      fireEvent.change(instruction, { target: { value: "Check the last batch" } });
+      fireEvent.keyDown(instruction, { key: "Enter", isComposing: true, keyCode: 229 });
+      expect(command).not.toHaveBeenCalledWith("companion.worker.send", expect.anything(), expect.anything());
+      fireEvent.keyDown(instruction, { key: "Enter" });
+      await waitFor(() =>
+        expect(command).toHaveBeenCalledWith(
+          "companion.worker.send",
+          {
+            companionId: "companion-ramulus",
+            workerId: "wrk-e2e-triage",
+            text: "Check the last batch",
+          },
+          expect.any(String),
+        ),
+      );
+      await waitFor(() => expect(instruction.isConnected).toBe(false));
+      fireEvent.click(more);
+      fireEvent.click(await screen.findByRole("button", { name: "Stop task" }));
+      const stopped = await screen.findByText("Stopped");
+      expect(
+        stopped.closest(".companion-worker-card")?.querySelector('.companion-avatar[data-state="sleeping"]'),
+      ).toBeTruthy();
+      expect(stopped.closest(".companion-vrow")?.getAttribute("data-row-key")).toBe("pm-ram-2");
+      expect(stopped.closest(".companion-worker-card")?.querySelector("button")).toBeNull();
+      expect(command).toHaveBeenCalledWith(
+        "companion.worker.stop",
+        {
+          companionId: "companion-ramulus",
+          workerId: "wrk-e2e-triage",
+        },
+        undefined,
+      );
+      command.mockRestore();
       expect(document.querySelector('[data-row-key="pm-ram-3"]')).toBeTruthy();
       expect(screen.getByText(/已完成主工作区巡检|Workspace looks clean/)).toBeTruthy();
       for (const selector of [".companion-msg-user-bubble", ".companion-msg-body"]) {
@@ -1150,7 +2523,11 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       fireEvent.click(screen.getByRole("button", { name: "Check receipt" }));
       expect(onReconcile).toHaveBeenCalledWith("cmd-outbox-1");
       fireEvent.click(screen.getByRole("button", { name: "Retry send" }));
-      expect(onRetry).toHaveBeenCalledWith("cmd-outbox-1");
+      expect(onRetry).not.toHaveBeenCalled();
+      const confirmation = await screen.findByRole("dialog");
+      expect(confirmation.textContent).toContain("twice");
+      fireEvent.click(within(confirmation).getByRole("button", { name: "Retry send" }));
+      await waitFor(() => expect(onRetry).toHaveBeenCalledWith("cmd-outbox-1"));
       fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
       expect(onDismiss).toHaveBeenCalledWith("cmd-outbox-1");
 
@@ -1165,8 +2542,12 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       const initialDots = document.querySelector(".companion-typing-bubble")!;
       tick(1999);
       expect(initialDots.textContent).toBe("");
+      expect(initialDots.querySelector(".shine")).toBeNull();
       tick(1);
       expect(initialDots.textContent).toBe("Thinking");
+      const label = initialDots.querySelector(".companion-typing-label .shine");
+      expect(label?.textContent).toBe("Thinking");
+      expect(label?.childElementCount).toBe(0);
       fireEvent.click(switchPhase);
       tick(500);
       fireEvent.click(switchPhase);
@@ -1175,6 +2556,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       fireEvent.click(switchPhase);
       tick(800);
       expect(initialDots.textContent).toBe("Reading memory");
+      expect(label?.textContent).toBe("Reading memory");
       expect(document.querySelector(".companion-typing-bubble")).toBe(initialDots);
       fireEvent.click(advance);
       vi.useRealTimers();
@@ -1277,8 +2659,8 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     fireEvent.click(document.querySelector(".composer .send.morph")!);
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(editor.textContent).toBe(""));
-    expect(document.querySelector(".composer .voice-btn")).toBeNull();
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "下一条消息" }));
+    expect(document.querySelector<HTMLButtonElement>(".composer .send.morph")?.disabled).toBe(false);
     confirm();
     await waitFor(() => expect(document.querySelector(".composer .send.morph .spin")).toBeNull());
     expect(editor.textContent).toBe("下一条消息");
@@ -1368,15 +2750,22 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     expect(stop).toHaveBeenCalledOnce();
     expect(send).not.toHaveBeenCalled();
     fireEvent.click(model);
+    await waitFor(() => expect(document.querySelector(".model-pop .mv-trigger")).toBeTruthy());
+    expect(document.querySelector(".model-pop .mv-pin")).toBeTruthy();
+    fireEvent.click(document.querySelector(".model-pop .mv-trigger")!);
     await waitFor(() => expect(document.querySelector('.model-pop .mv-row[aria-checked="true"]')).toBeTruthy());
     expect(document.querySelector(".model-pop .mv-search")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "使用 Agent 默认模型" })).toBeNull();
+    expect(document.querySelector(".model-pop .mv-exec-count")).toBeTruthy();
     fireEvent.click(add);
     expect(await screen.findByRole("menuitem", { name: "选择执行器" })).toBeTruthy();
     expect(screen.queryByRole("menuitem", { name: "执行权限" })).toBeNull();
-    expect(screen.getByRole("menuitem", { name: "模型" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "模型" }));
+    await waitFor(() => expect(document.querySelector(".model-pop .mv-trigger")).toBeTruthy());
+    expect(document.querySelector(".model-pop .mv-trigger-sub")?.textContent).not.toContain("原生");
   });
 
-  it("starts the empty tablet Companion composer in regular multiline mode", async () => {
+  it("keeps the tablet Companion toolbar in tall panes and folds it in short panes", async () => {
     function TabletComposer() {
       const companions = useHostTree((s) => s.companions);
       const voice = useCompanionVoice();
@@ -1402,7 +2791,13 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       );
     }
 
-    const ctx = mountWithShell(() => <TabletComposer />);
+    const ctx = mountWithShell(() => (
+      <div className="app" data-tier="medium-sheet">
+        <div className="pane-body">
+          <TabletComposer />
+        </div>
+      </div>
+    ));
     const composer = await waitFor(() => {
       const el = ctx.container.querySelector<HTMLElement>(".companion-composer");
       if (!el) throw new Error("Expected Companion composer");
@@ -1414,9 +2809,31 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     expect(composer.querySelector(".composer-editor")).not.toBeNull();
     expect(composer.querySelector(".companion-exec-chip")).not.toBeNull();
     expect(composer.querySelector(".companion-model-chip")).not.toBeNull();
+    const mention = composer.querySelector<HTMLElement>("[data-composer-mention]")!;
+    vi.spyOn(mention, "getBoundingClientRect").mockReturnValue(new DOMRect(44, 0, 44, 44));
+    vi.spyOn(mention.closest(".l")!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 180, 44));
+    fireEvent.click(composer.querySelector("[data-composer-add]")!);
+    expect(await screen.findByRole("menu")).toBeTruthy();
+    expect(document.querySelector('[data-attach-act="mention"]')).toBeNull();
+    expect(document.querySelector('[data-attach-act="tools"]')).toBeNull();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    const editor = composer.querySelector<HTMLElement>(".composer-editor")!;
+    const model = composer.querySelector(".companion-model-chip");
+    Object.defineProperty(composer, "clientWidth", { configurable: true, value: 650 });
+    Object.defineProperty(pane, "clientHeight", { configurable: true, value: 523 });
+    composer.closest<HTMLElement>(".app")!.dataset.tier = "medium-dock";
+    await waitFor(() => expect(composer.dataset.compact).toBe("auto"));
+    act(() => editor.focus());
+    expect(composer.dataset.expanded).toBe("true");
+    expect(composer.querySelector(".companion-model-chip")).toBe(model);
+    act(() => editor.blur());
+    await waitFor(() => expect(composer.dataset.expanded).toBeUndefined());
   });
 
-  it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and running send-split + stopb", async () => {
+  it("reuses Workbench ComposerEditor, ComposerTriggerPop, Exec/Model chips, and a single steer action while running", async () => {
     const onSend = vi.fn(async () => true);
     const onStop = vi.fn(async () => true);
     const onConfigureExec = vi.fn(async () => true);
@@ -1479,17 +2896,25 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
 
     act(() => {
       ctx.ui.getState().set((state) => ({
-        prefs: { ...state.prefs, shortcuts: setShortcutChords(state.prefs.shortcuts, "cycle-effort", ["F8"]) },
+        prefs: { ...state.prefs, shortcuts: setShortcutChords(state.prefs.shortcuts, "increase-effort", ["F8"]) },
       }));
     });
-    expect(document.querySelector(".composer .chip.model")?.getAttribute("data-kbd")).toBe("F8");
+    expect(document.querySelector(".composer .chip.model")?.getAttribute("data-kbd")).toBe("F8 · ⌥⌘ArrowDown");
     const editor = document.querySelector<HTMLElement>(".composer .composer-editor")!;
     await act(async () => {
       fireEvent.keyDown(editor, { key: "F8" });
     });
     expect(onConfigureExec).toHaveBeenCalledWith(expect.objectContaining({ mode: "override", effort: "high" }));
+    // A second press at the highest level is a no-op.
     fireEvent.keyDown(editor, { key: "F8" });
-    expect(onConfigureExec).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "override", effort: "low" }));
+    expect(onConfigureExec).toHaveBeenCalledTimes(1);
+    const down = new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, ...primaryModifier() });
+    // happy-dom treats every Alt press as AltGraph.
+    vi.spyOn(down, "getModifierState").mockImplementation((name) => name === "Alt");
+    await act(async () => {
+      fireEvent(editor, down);
+    });
+    expect(onConfigureExec).toHaveBeenLastCalledWith(expect.objectContaining({ mode: "override", effort: "medium" }));
 
     // Clicking @ opens shared ComposerTriggerPop with Matters, Workspaces & sibling Companions
     fireEvent.click(document.querySelector(".composer .chip.mention-toggle")!);
@@ -1514,18 +2939,15 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
       }),
     );
 
-    // Running state: empty shows .stopb (no .send-split); typing reveals .send-split.has-alt (steer + queue)
+    // Running state retains Stop until there is content to send.
     fireEvent.click(screen.getByRole("button", { name: "toggle-running" }));
     await waitFor(() => expect(document.querySelector(".composer .stopb")).not.toBeNull());
     expect(document.querySelector(".composer .send-split")).toBeNull();
 
     fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "先聚焦移动端断点" }));
-    await waitFor(() => {
-      expect(document.querySelector(".composer .send-split.has-alt")).not.toBeNull();
-      expect(document.querySelector('.composer .send.queue-send[data-how="steer"]')).not.toBeNull();
-      expect(document.querySelector('.composer .send-alt[data-how="queue"]')).not.toBeNull();
-    });
-    fireEvent.click(document.querySelector('.composer .send.queue-send[data-how="steer"]')!);
+    await waitFor(() => expect(document.querySelector(".composer .send.morph")).toBeTruthy());
+    expect(document.querySelector(".composer .send-split, .composer .send-alt")).toBeNull();
+    fireEvent.keyDown(editor, { key: "Enter", ctrlKey: true, metaKey: true });
     await waitFor(() =>
       expect(onSend).toHaveBeenLastCalledWith(expect.objectContaining({ text: "先聚焦移动端断点", mode: "steer" })),
     );
@@ -1750,8 +3172,6 @@ describe("Companion mode UX overhaul regressions", () => {
       steps: semanticNorm.steps,
       usage: semanticNorm.usage,
       companionWorkspacePath: "/Users/dev/.ramulus/companions/shiba",
-      includePrompt: true,
-      isLive: false,
     });
     const toolEntries = built.flatMap((e) =>
       e.k === "tool" ? [e.item] : e.k === "process" ? e.steps.flatMap((s) => (s.k === "tool" ? [s.item] : [])) : [],
@@ -1761,6 +3181,10 @@ describe("Companion mode UX overhaul regressions", () => {
     expect(toolEntries[0]?.locations?.[0]?.path).toBe("SOUL.md");
     expect(toolEntries[1]?.title).toBe("ramulus companion status --json");
 
+    let releasePage!: () => void;
+    const nextPage = new Promise<void>((resolve) => {
+      releasePage = resolve;
+    });
     // Mount CompanionTurnDetailView against fixture client (turn-1)
     const ctx = mountWithShell(
       () => (
@@ -1795,6 +3219,15 @@ describe("Companion mode UX overhaul regressions", () => {
         />
       ),
       "en",
+      (fixture) => {
+        const client = fixture.companion!;
+        const read = client.turnTrace.bind(client);
+        vi.spyOn(client, "turnTrace").mockImplementation(async (id, turn, options) => {
+          const page = await read(id, turn, options);
+          if (options?.offset) await nextPage;
+          return { ...page, hasMore: !options?.offset };
+        });
+      },
     );
     await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
     const streamRegion = await screen.findByRole("region", { name: "Execution trace" });
@@ -1803,6 +3236,15 @@ describe("Companion mode UX overhaul regressions", () => {
       expect(streamRegion.querySelector(".m.user")).not.toBeNull();
       expect(streamRegion.querySelector(".tool-wrap, .act-line, .m.prose")).not.toBeNull();
     });
+
+    const more = await screen.findByRole("button", { name: "Load more trace entries" });
+    fireEvent.click(more);
+    await waitFor(() => expect(more.querySelector(".loading-dots")).toBeTruthy());
+    expect(streamRegion.querySelector(".m.user")).not.toBeNull();
+    expect(document.querySelector(".surface-pending")).toBeNull();
+    expect(screen.getByRole("button", { name: "Refresh" }).querySelector(".spin")).toBeNull();
+    await act(async () => releasePage());
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Load more trace entries" })).toBeNull());
 
     // Raw JSON is off by default
     expect(screen.queryByRole("region", { name: "Raw JSON" })).toBeNull();
@@ -1973,6 +3415,45 @@ describe("Companion mode UX overhaul regressions", () => {
     }
   });
 
+  it("keeps the overview scroller while inspecting recent turns and releases the detail on Back", async () => {
+    const { container } = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
+    const history = await waitFor(() => {
+      const link = container.querySelector<HTMLButtonElement>(".companion-turns-card .companion-panel-card-link");
+      expect(link).toBeTruthy();
+      return link!;
+    });
+    const overview = history.closest<HTMLElement>(".companion-activity")!;
+    overview.scrollTop = 120;
+    fireEvent.click(history);
+    expect(overview.closest("[inert]")).not.toBeNull();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    expect(container.querySelector(".companion-page")).toBeNull();
+    expect(container.querySelector(".companion-activity")).toBe(overview);
+    expect(overview.closest("[inert]")).toBeNull();
+    expect(overview.scrollTop).toBe(120);
+  });
+
+  it("keeps pat text through exit and cancels dismissal when the portrait is tapped again", () => {
+    vi.useFakeTimers();
+    try {
+      const { rerender, container } = render(<CompanionPatBubble line="First" />);
+      const bubble = screen.getByRole("status");
+      rerender(<CompanionPatBubble line={null} />);
+      expect(bubble.dataset.state).toBe("closing");
+      expect(bubble.textContent).toBe("First");
+      expect(screen.queryByRole("status")).toBeNull();
+      rerender(<CompanionPatBubble line="Second" />);
+      act(() => vi.advanceTimersByTime(300));
+      expect(screen.getByRole("status")).toBe(bubble);
+      expect(bubble.textContent).toBe("Second");
+      rerender(<CompanionPatBubble line={null} />);
+      act(() => vi.advanceTimersByTime(300));
+      expect(container.childElementCount).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("renders CompanionPanel (compact header, zero 2x2 Bento, live Delegation card, inline Recent Turns) and redesigned CompanionSettingsView with tone presets, standing rules, Library bindings, and Host Defaults switches", async () => {
     const ctx = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
     await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
@@ -2105,9 +3586,64 @@ describe("Companion mode UX overhaul regressions", () => {
     fireEvent.click(within(card!).getByRole("button", { name: "仅允许本次" }));
     await waitFor(() => expect(onAnswerPerm).toHaveBeenCalledWith("turn-1", "req-1", "allow"));
 
-    // Permission changes stay in Companion settings and approval cards, keeping the Composer row focused on editing.
-    expect(screen.queryByRole("button", { name: /^权限：/ })).toBeNull();
+    // A one-time approval never changes the composer's permission setting.
     expect(onConfigPerm).not.toHaveBeenCalled();
+  });
+
+  it("offers a retry for a slow first config read and keeps the unsent draft", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    let release!: () => void;
+    const firstRead = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    vi.useFakeTimers();
+    try {
+      const ctx = mountWithShell(
+        () => <CompanionTalkView />,
+        "en",
+        (fixture) => {
+          const api = fixture.companion!;
+          vi.spyOn(api, "messages").mockResolvedValue({
+            messages: [],
+            oldestSeq: null,
+            newestSeq: null,
+            hasMore: false,
+            hasNewer: false,
+          });
+          vi.spyOn(api, "permissions").mockResolvedValue([]);
+          vi.spyOn(api, "turns").mockResolvedValue([]);
+          vi.spyOn(api, "get").mockImplementationOnce(async () => {
+            await firstRead;
+            throw new Error("Stale config failure");
+          });
+        },
+      );
+      const advance = (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      await advance(100);
+      await advance(100);
+      const notice = () => ctx.container.querySelector(".companion-notice");
+      const editor = ctx.container.querySelector<HTMLElement>(".composer-editor")!;
+      const send = () => ctx.container.querySelector<HTMLButtonElement>(".composer .send.morph")!;
+      expect(notice()?.textContent).toContain("Loading");
+      expect(notice()?.querySelector("button")).toBeNull();
+      fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "test" }));
+      expect(send().disabled).toBe(true);
+      await advance(SILENT_RECONNECT_GRACE_MS);
+      expect(notice()?.textContent).toContain("Waiting for the Host");
+      fireEvent.click(within(notice() as HTMLElement).getByRole("button", { name: "Retry" }));
+      expect(notice()?.querySelector("button")).toBeNull();
+      release();
+      await advance(100);
+      expect(ctx.fixture.companion!.get).toHaveBeenCalledTimes(2);
+      expect(notice()).toBeNull();
+      expect(editor.textContent).toBe("test");
+      expect(send().disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("stays in Companion history on phone focus and follows the new message on send", async () => {
@@ -2207,11 +3743,39 @@ describe("Companion mode UX overhaul regressions", () => {
     await waitFor(() => expect(scroll.dataset.pin).toBe("latest"));
     expect(scroll.scrollTop).toBe(800);
     expect(jump.disabled).toBe(true);
+
+    // The reply may arrive within the programmatic scroll guard. A small
+    // manual upward move still takes precedence over the next commit.
+    top = 790;
+    fireEvent.scroll(scroll);
+    expect(scroll.dataset.pin).toBe("reading");
+    fireEvent.click(jump);
+    expect(scroll.scrollTop).toBe(800);
+    expect(scroll.dataset.pin).toBe("latest");
+  });
+
+  it("ingests a file dropped inside the composer only once as it bubbles to the stage", async () => {
+    const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
+    const { host, container } = mountWithShell(() => <CompanionTalkView />);
+    await waitFor(() => expect(host.getState().companionConversations?.["companion-ramulus"]?.status).toBe("ready"));
+    const upload = vi.spyOn(host.client.companion!, "uploadAttachment");
+    const file = new File(["sample"], "notes.txt", { type: "text/plain" });
+    fireEvent.drop(container.querySelector(".companion-composer")!, {
+      dataTransfer: { files: [file], types: ["Files"] },
+    });
+    await waitFor(() => expect(upload).toHaveBeenCalledTimes(1));
   });
 
   it("omits the floating top-right search/export toolbar in CompanionTalkView while preserving Cmd+F search", async () => {
     const { CompanionTalkView } = await import("./CompanionTalkView.tsx");
-    const ctx = mountWithShell(() => <CompanionTalkView />, "zh-CN");
+    const ctx = mountWithShell(() => (
+      <>
+        <CompanionTalkView />
+        <TabVisibilityContext.Provider value={true}>
+          <CompanionTalkView />
+        </TabVisibilityContext.Provider>
+      </>
+    ));
 
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThan(0));
     await waitFor(() => {
@@ -2228,7 +3792,18 @@ describe("Companion mode UX overhaul regressions", () => {
 
     // Keyboard Cmd+F still opens the in-conversation search bar cleanly.
     fireEvent.keyDown(window, { key: "f", ...primaryModifier() });
-    await waitFor(() => expect(document.querySelector(".companion-search-bar")).not.toBeNull());
+    await waitFor(() => expect(document.querySelectorAll(".companion-search-bar")).toHaveLength(1));
+    const input = screen.getByRole("searchbox");
+    await waitFor(() => expect(document.activeElement).toBe(input));
+    fireEvent.change(input, { target: { value: "Ramulus" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input.closest("[inert]")).not.toBeNull();
+    fireEvent.keyDown(window, { key: "f", ...primaryModifier() });
+    expect(screen.getByRole("searchbox")).toBe(input);
+    expect((input as HTMLInputElement).value).toBe("");
+    expect(input.closest("[inert]")).toBeNull();
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => expect(document.querySelector(".companion-search-bar")).toBeNull());
   });
 
   it("places turn footer on the published Companion reply instead of pre-tool commentary, prevents duplicate tool-arg previews, and handles multi-step usage & keyless deltas", async () => {
@@ -2375,10 +3950,28 @@ describe("Companion mode UX overhaul regressions", () => {
       execSummary: null,
       createdAt: 2550,
     };
+    const echo = rawTrace.map((e) => (e.type === "text.done" && e.key === "msg_2" ? { ...e, text: pubMsg.text } : e));
+    const reconciled = normalizeCompanionTraceEntries(echo, baseTurn, [pubMsg]);
+    expect(reconciled.counts.replies).toBe(2); // earlier narration and the published answer
+    expect(reconciled.steps.filter((s) => s.text === pubMsg.text).map((s) => s.id)).toEqual(["pub:cmsg-1"]);
+    expect(echo.some((e) => e.type === "text.done" && e.text === pubMsg.text)).toBe(true);
+    const other = { ...pubMsg, messageId: "cmsg-other" };
+    expect(normalizeCompanionTraceEntries(echo, baseTurn, [other]).counts.replies).toBe(3);
+    expect(normalizeCompanionTraceEntries(echo, baseTurn, [{ ...other, seq: 1 }, pubMsg]).counts.replies).toBe(3);
+    expect(
+      normalizeCompanionTraceEntries(echo, { ...baseTurn, publicDelivery: "fallback_published" }, [pubMsg]).counts
+        .replies,
+    ).toBe(2);
+    const filtered = buildCompanionTurnThreadEntries({
+      turn: baseTurn,
+      steps: reconciled.steps,
+      filterKind: "replies",
+      query: pubMsg.text,
+    });
+    expect(filtered).toHaveLength(1);
     const withPub = buildCompanionTurnThreadEntries({
       turn: baseTurn,
-      steps: norm.steps,
-      publishedMessages: [pubMsg],
+      steps: normalizeCompanionTraceEntries(rawTrace, baseTurn, [pubMsg]).steps,
       usage: norm.usage,
       companionWorkspacePath: "/Users/dev/.ramulus/companions/companion-apii",
     });
@@ -2429,7 +4022,7 @@ describe("Companion mode UX overhaul regressions", () => {
   });
 });
 
-describe("CompanionStream auto markRead gating", () => {
+describe("CompanionStream live updates", () => {
   afterEach(() => {
     vi.restoreAllMocks();
   });
@@ -2457,14 +4050,10 @@ describe("CompanionStream auto markRead gating", () => {
     };
   }
 
-  it("suppresses onMarkRead while window is unfocused or hidden and fires immediately upon focus/visibility recovery", async () => {
-    let focused = false;
-    let visibility: DocumentVisibilityState = "visible";
-    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
-    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
-
+  function liveStream() {
     const onMarkRead = vi.fn(async () => {});
-    let pushNextMessage: ((msg: CompanionPublicMessage) => void) | null = null;
+    let pushNextMessage!: (msg: CompanionPublicMessage) => void;
+    let replaceMessages!: (messages: CompanionPublicMessage[]) => void;
 
     function Harness() {
       const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
@@ -2474,7 +4063,8 @@ describe("CompanionStream auto markRead gating", () => {
         makeCompanionMessage(1, "First reply"),
         makeCompanionMessage(2, "Second unread reply"),
       ]);
-      pushNextMessage = (msg) => setMsgs((prev) => [...prev, msg]);
+      pushNextMessage = (msg) => setMsgs((prev) => [...prev.filter((m) => m.messageId !== msg.messageId), msg]);
+      replaceMessages = setMsgs;
       if (!summary) return null;
       return (
         <CompanionStream
@@ -2505,6 +4095,322 @@ describe("CompanionStream auto markRead gating", () => {
       );
     }
 
+    return {
+      Harness,
+      onMarkRead,
+      pushNextMessage: (msg: CompanionPublicMessage) => pushNextMessage(msg),
+      replaceMessages: (messages: CompanionPublicMessage[]) => replaceMessages(messages),
+    };
+  }
+
+  it("renders separated replacements in a batch that edits or appends the tail", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, replaceMessages } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const middle = makeCompanionMessage(2, "Stable middle");
+    const tail = makeCompanionMessage(3, "Updated tail");
+    act(() => replaceMessages([makeCompanionMessage(1, "Original head"), middle, makeCompanionMessage(3, "Tail")]));
+    expect(container.textContent).toContain("Original head");
+    act(() => replaceMessages([makeCompanionMessage(1, "Revised head"), middle, tail]));
+    expect(container.textContent).toContain("Revised head");
+    expect(container.textContent).toContain("Updated tail");
+    act(() =>
+      replaceMessages([makeCompanionMessage(1, "Final head"), middle, tail, makeCompanionMessage(4, "New tail")]),
+    );
+    expect(container.textContent).toContain("Final head");
+    expect(container.textContent).toContain("New tail");
+  });
+
+  function mediaFile(name: string, sizeBytes = 128) {
+    return {
+      artifactId: `cart-${name}`,
+      companionId: "companion-ramulus",
+      messageId: "cmsg-3",
+      turnId: "cturn-3",
+      name,
+      sizeBytes,
+      mime: "application/octet-stream",
+      sourceRelPath: null,
+      immutableRelPath: `artifacts/${name}`,
+      sha256: "0".repeat(64),
+      createdAt: 1_700_000_000_000,
+    };
+  }
+
+  it("places local media once at its own link, retaining prose, code, other files and download actions", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const msg = makeCompanionMessage(
+      3,
+      [
+        "See [report](artifact:report.pdf) and [movie](artifact:clip.mp4).",
+        "[Watch](ramulus://artifact/clip.mp4)",
+        "Between",
+        "![cover](artifact:my%20cover.png)",
+        "After",
+        "",
+        "```text",
+        "[example](artifact:workflow.mmd)",
+        "```",
+      ].join("\n"),
+    );
+    msg.artifacts = ["clip.mp4", "my cover.png", "report.pdf", "workflow.mmd"].map((name) => mediaFile(name));
+    act(() => pushNextMessage(msg));
+    const bubble = container.querySelector(".companion-inline-card")?.closest(".companion-msg-bubble");
+    expect(bubble).toBeTruthy();
+    expect(bubble?.querySelectorAll('[data-kind="video"].companion-inline-card')).toHaveLength(1);
+    expect(bubble?.querySelectorAll(".companion-artifact-media")).toHaveLength(1);
+    expect(bubble?.querySelectorAll(".companion-inline-card[data-kind=mermaid]")).toHaveLength(1);
+    expect(bubble?.textContent).toMatch(/movie.*clip\.mp4.*Between.*After.*example.*workflow\.mmd/s);
+    expect(bubble?.querySelector('[aria-label="Download clip.mp4"]')).toBeTruthy();
+    expect(bubble?.querySelector(".companion-artifact-file[data-kind=pdf]")).toBeNull();
+    expect(container.querySelector(".companion-artifact-file[data-kind=pdf]")).toBeTruthy();
+  });
+
+  it("replaces a partial pooled image before exposing the original in the stream", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, pushNextMessage } = liveStream();
+    const full = new Blob(["complete"]);
+    const load = vi.fn().mockResolvedValue(full);
+    const { container, host } = mountWithShell(
+      () => <Harness />,
+      "en",
+      (client) => {
+        if (client.companion) client.companion.artifact = load;
+      },
+    );
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const file = mediaFile("recovered.png", full.size);
+    const scope = host.scopeForResource?.(file.companionId);
+    const key = `companion-art:${file.companionId}:${file.artifactId}:full`;
+    const partial = mediaUrlPool.acquire(scope ? cacheScopeKey(scope) : "anon", key, new Blob(["part"]));
+    try {
+      // Happy DOM never intersects the inline media frame. Use the visible fallback.
+      vi.stubGlobal("IntersectionObserver", undefined);
+      const msg = makeCompanionMessage(3, "Result");
+      msg.artifacts = [file];
+      act(() => pushNextMessage(msg));
+      const image = await screen.findByAltText(file.name);
+      expect(load).toHaveBeenCalledWith(
+        file.companionId,
+        file.artifactId,
+        expect.objectContaining({ expectedSize: full.size, variant: "full" }),
+      );
+      expect(mediaUrlPool.leasedBlob(image.getAttribute("src") ?? "")).toBe(full);
+      expect(mediaUrlPool.leasedBlob(partial)).toBeDefined();
+    } finally {
+      vi.unstubAllGlobals();
+      mediaUrlPool.release(partial);
+    }
+  });
+
+  it("defers large movies until play and keeps the original file accessible on failure", async () => {
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(600);
+    const { Harness, pushNextMessage } = liveStream();
+    const load = vi.fn().mockRejectedValue(new Error("offline"));
+    const { container } = mountWithShell(
+      () => <Harness />,
+      "en",
+      (client) => {
+        if (client.companion) client.companion.artifact = load;
+      },
+    );
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const msg = makeCompanionMessage(3, "[Other](ramulus://artifact/clip.mp4?companion=other)");
+    msg.artifacts = [mediaFile("clip.mp4", 40 * 1024 * 1024), mediaFile("large.mmd", 90_000)];
+    act(() => pushNextMessage(msg));
+    expect(load).not.toHaveBeenCalled();
+    expect(container.querySelector(".companion-inline-card[data-kind=mermaid]")).toBeNull();
+    expect(container.querySelector(".companion-msg-bubble a")?.textContent).toContain("Other");
+    fireEvent.click(screen.getByRole("button", { name: "Play clip.mp4" }));
+    const retry = await screen.findByRole("button", { name: "Retry" });
+    expect(load).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole("button", { name: "Download clip.mp4" })).toBeTruthy();
+    fireEvent.click(retry);
+    await waitFor(() => expect(load).toHaveBeenCalledTimes(2));
+  });
+
+  it("keeps the velocity of interrupted line growth and settles without overshoot at either refresh rate", () => {
+    let now = 0;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    let tick!: FrameRequestCallback;
+    const schedule = vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      tick = cb;
+      return 1;
+    });
+    const inner = document.createElement("div");
+    for (const step of [1000 / 60, 1000 / 120]) {
+      const motion = createTailMotion();
+      motion.grow(inner, 20, false);
+      now += 32;
+      tick(now);
+      const moving = motion.offset;
+      const count = schedule.mock.calls.length;
+      motion.grow(inner, 12, false);
+      expect(schedule).toHaveBeenCalledTimes(count);
+      expect(motion.offset).toBeCloseTo(moving + 12);
+      // A new ease from rest would barely move during the next millisecond.
+      now += 1;
+      tick(now);
+      expect(moving + 12 - motion.offset).toBeGreaterThan(0.2);
+      for (let i = 0; i < 40 && motion.offset; i++) {
+        const previous = motion.offset;
+        now += step;
+        tick(now);
+        expect(motion.offset).toBeLessThan(previous);
+        expect(motion.offset).toBeGreaterThanOrEqual(0);
+      }
+      expect(motion.offset).toBe(0);
+      expect(inner.style.translate).toBe("");
+      motion.grow(inner, 400, true);
+      expect(motion.offset).toBe(26);
+      motion.cancel();
+      expect(inner.style.translate).toBe("");
+    }
+  });
+
+  it("uses only the available gap above a new bubble and releases prior virtual rows on interruption", () => {
+    const inner = document.createElement("div");
+    const previous = document.createElement("div");
+    const incoming = document.createElement("div");
+    previous.className = "companion-vrow";
+    incoming.className = "companion-outbox-entry";
+    previous.style.paddingBottom = incoming.style.paddingTop = "10px";
+    inner.append(previous, incoming);
+    document.body.append(inner);
+    const motion = createTailMotion();
+    try {
+      motion.grow(inner, 56, false, incoming);
+      expect(motion.offset).toBe(36);
+      expect(previous.style.translate).toBe("0 14px");
+      expect(incoming.style.translate).toBe("");
+      motion.cancel();
+      expect(previous.style.translate).toBe("");
+      previous.style.paddingBottom = incoming.style.paddingTop = "2px";
+      motion.grow(inner, 56, false, incoming);
+      expect(previous.style.translate).toBe("");
+    } finally {
+      motion.cancel();
+      inner.remove();
+    }
+  });
+
+  it("reattaches a kept transcript after layout and preserves a reader's position across interruptions", async () => {
+    const { Harness, pushNextMessage } = liveStream();
+    let hide!: (next: boolean) => void;
+    function Panel() {
+      const [hidden, setHidden] = useState(false);
+      hide = setHidden;
+      return (
+        <TabVisibilityContext.Provider value={hidden}>
+          <Harness />
+        </TabVisibilityContext.Provider>
+      );
+    }
+
+    const { container } = mountWithShell(() => <Panel />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const width = vi.fn(() => 600);
+    Object.defineProperties(scroll, {
+      clientWidth: { get: width },
+      clientHeight: { value: 400 },
+      scrollHeight: { value: 1200 },
+      scrollTop: { value: 500, writable: true },
+    });
+    fireEvent.wheel(scroll, { deltaY: -15 });
+    expect(scroll.dataset.pin).toBe("reading");
+    const original = globalThis.ResizeObserver;
+    const callbacks = new Set<() => void>();
+    globalThis.ResizeObserver = class extends original {
+      notify: () => void;
+      constructor(cb: ResizeObserverCallback) {
+        super(cb);
+        this.notify = () => cb([], this);
+        callbacks.add(this.notify);
+      }
+      override disconnect() {
+        callbacks.delete(this.notify);
+        super.disconnect();
+      }
+    };
+    try {
+      act(() => hide(true));
+      act(() => pushNextMessage(makeCompanionMessage(3, "While away")));
+      width.mockClear();
+      act(() => hide(false));
+      act(() => hide(true));
+      act(() => hide(false));
+      expect(width).not.toHaveBeenCalled();
+      act(() => {
+        for (const notify of [...callbacks]) notify();
+      });
+      expect(width).toHaveBeenCalled();
+      expect(scroll.scrollTop).toBe(500);
+      expect(scroll.dataset.pin).toBe("reading");
+    } finally {
+      globalThis.ResizeObserver = original;
+    }
+  });
+
+  it("eases only live growth, cancels on scroll and skips reduced motion", async () => {
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const inner = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    let height = 1200;
+
+    Object.defineProperties(scroll, {
+      clientHeight: { value: 400 },
+      scrollHeight: { get: () => height },
+      scrollTop: { value: 800, writable: true },
+    });
+    fireEvent.scroll(scroll);
+    const update = (text: string) => act(() => pushNextMessage(makeCompanionMessage(2, text)));
+    // The browser may clamp the offset while a multiline composer folds.
+    scroll.scrollTop = 720;
+    height += 25;
+    update("A longer second line");
+    expect(scroll.scrollTop).toBe(825);
+    expect(inner.style.translate).toBe("0 25px");
+    update("A longer second line");
+    expect(inner.style.translate).toBe("0 25px");
+    height += 25;
+    update("New final line");
+    const offset = Number.parseFloat(inner.style.translate.split(" ")[1]!);
+    expect(offset).toBeGreaterThanOrEqual(25);
+    expect(offset).toBeLessThanOrEqual(36);
+    expect(scroll.scrollTop).toBe(850);
+    fireEvent.wheel(scroll, { deltaY: -15 });
+    expect(inner.style.translate).toBe("");
+    expect(scroll.scrollTop).toBeCloseTo(850 - offset);
+    scroll.scrollTop = 795;
+    fireEvent.scroll(scroll);
+    height += 25;
+    update("While reading");
+    expect(scroll.scrollTop).toBe(795);
+    scroll.scrollTop = 875;
+    fireEvent.scroll(scroll);
+    const query = window.matchMedia.bind(window);
+    vi.spyOn(window, "matchMedia").mockImplementation((s) =>
+      s.includes("reduced-motion") ? ({ ...query(s), matches: true } as MediaQueryList) : query(s),
+    );
+    height += 25;
+    update("Reduced motion");
+    expect(scroll.scrollTop).toBe(900);
+    expect(inner.style.translate).toBe("");
+  });
+  it("suppresses onMarkRead while window is unfocused or hidden and fires immediately upon focus/visibility recovery", async () => {
+    let focused = false;
+    let visibility: DocumentVisibilityState = "visible";
+    vi.spyOn(document, "hasFocus").mockImplementation(() => focused);
+    vi.spyOn(document, "visibilityState", "get").mockImplementation(() => visibility);
+
+    const { Harness, onMarkRead, pushNextMessage } = liveStream();
     const ctx = mountWithShell(() => <Harness />, "en");
     await waitFor(() => expect(ctx.host.getState().connection).toBe("live"));
     await waitFor(() => expect(ctx.host.getState().companions.length).toBeGreaterThan(0));
@@ -2529,7 +4435,7 @@ describe("CompanionStream auto markRead gating", () => {
       document.dispatchEvent(new Event("visibilitychange"));
     });
     act(() => {
-      pushNextMessage?.(makeCompanionMessage(3, "Arrived while hidden"));
+      pushNextMessage(makeCompanionMessage(3, "Arrived while hidden"));
     });
     await act(async () => {
       await Promise.resolve();
@@ -2548,48 +4454,7 @@ describe("CompanionStream auto markRead gating", () => {
     vi.spyOn(document, "hasFocus").mockReturnValue(true);
     vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
 
-    const onMarkRead = vi.fn(async () => {});
-    let pushNextMessage: ((msg: CompanionPublicMessage) => void) | null = null;
-
-    function Harness() {
-      const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
-      const stream = useCompanionStream("companion-ramulus");
-      const voice = useCompanionVoice();
-      const [msgs, setMsgs] = useState<CompanionPublicMessage[]>(() => [
-        makeCompanionMessage(1, "Already read"),
-        makeCompanionMessage(2, "Unread while settings open"),
-      ]);
-      pushNextMessage = (msg) => setMsgs((prev) => [...prev, msg]);
-      if (!summary) return null;
-      return (
-        <CompanionStream
-          hostId="local"
-          companion={{ ...summary, lastReadSeq: 1 }}
-          messages={msgs}
-          status="ready"
-          error={null}
-          hasOlder={false}
-          hasNewer={false}
-          loadingOlder={false}
-          loadingNewer={false}
-          loadOlder={stream.loadOlder}
-          loadNewer={stream.loadNewer}
-          reload={stream.reload}
-          scrollAnchorSeq={null}
-          setScrollAnchorSeq={stream.setScrollAnchorSeq}
-          outbox={[]}
-          disconnectNoticeVisible={false}
-          voice={voice}
-          onAnswerChoice={stream.answerChoice}
-          onMarkRead={onMarkRead}
-          onReconcileOutbox={stream.reconcileOutbox}
-          onRetryOutbox={stream.retryOutbox}
-          onDismissOutbox={stream.dismissOutbox}
-          onUsePrompt={() => {}}
-        />
-      );
-    }
-
+    const { Harness, onMarkRead, pushNextMessage } = liveStream();
     let seededSettings = false;
     const ctx = mountWithShell(({ ui }) => {
       if (!seededSettings) {
@@ -2617,7 +4482,7 @@ describe("CompanionStream auto markRead gating", () => {
       ctx.ui.getState().set(() => ({ onboarding: true }));
     });
     act(() => {
-      pushNextMessage?.(makeCompanionMessage(3, "Unread during onboarding"));
+      pushNextMessage(makeCompanionMessage(3, "Unread during onboarding"));
     });
     await act(async () => {
       await Promise.resolve();

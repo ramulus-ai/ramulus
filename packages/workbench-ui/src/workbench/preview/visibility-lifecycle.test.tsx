@@ -49,6 +49,35 @@ it.each([2, 3, 4])("only asks the Host for compatible playback after a decode fa
   expect(recover).toHaveBeenCalledTimes(code === 4 ? 1 : 0);
 });
 
+it("reveals the source from the header and menu even while a video attachment is loading", () => {
+  const menu = vi.fn();
+  const revealPath = vi.fn();
+  const source = "/workspace/demo.mp4";
+  const api = { ...shell, platform: { kind: "desktop" as const, revealPath }, overlays: { ...shell.overlays, menu } };
+  const view = render(
+    <I18nProvider i18n={i18n}>
+      <ShellContext.Provider value={api}>
+        <MediaPreviewOverlayModal
+          request={{
+            id: "attachment",
+            kind: "video",
+            title: "demo.mp4",
+            revealPath: source,
+            load: () => new Promise(() => {}),
+          }}
+          onClose={() => {}}
+        />
+      </ShellContext.Provider>
+    </I18nProvider>,
+  );
+  fireEvent.click(view.getByRole("button", { name: /Show in Finder|Reveal in file manager/ }));
+  fireEvent.click(view.getByRole("button", { name: i18n.t("common.more") }));
+  const items = menu.mock.calls[0]?.[1] as Array<{ label?: string; run?: () => void }>;
+  items.find((item) => item.label === i18n.t("ws.reveal"))?.run?.();
+  expect(revealPath.mock.calls).toEqual([[source], [source]]);
+  expect(view.queryByRole("button", { name: i18n.t("preview.download") })).toBeNull();
+});
+
 it("keeps the same player through request wrapper changes and short buffering gaps", async () => {
   let resolveTicket!: (value: { kind: "stream"; url: string }) => void;
   const ticket = new Promise<{ kind: "stream"; url: string }>((resolve) => {
@@ -64,7 +93,9 @@ it("keeps the same player through request wrapper changes and short buffering ga
     </I18nProvider>
   );
   const { container, rerender, findByLabelText } = render(view("Opening"));
-  expect(container.querySelector(".preview-video-status-pill")).toBeTruthy();
+  const opening = container.querySelector(".preview-video-status-pill");
+  expect(opening?.getAttribute("aria-label")).toBe(i18n.t("genui.kit.loadingMedia"));
+  expect(opening?.textContent).toBe("");
   expect(container.querySelector(".preview-skel-bar")).toBeNull();
   rerender(view("Reading"));
   resolveTicket({ kind: "stream", url: "/media-stream/one" });
@@ -93,7 +124,8 @@ it("keeps the same player through request wrapper changes and short buffering ga
   act(() => {
     vi.advanceTimersByTime(350);
   });
-  expect(status()?.textContent).toBe(i18n.t("preview.buffering"));
+  expect(status()?.getAttribute("aria-label")).toBe(i18n.t("preview.buffering"));
+  expect(status()?.textContent).toBe("");
   fireEvent.playing(video);
   expect(status()).toBeNull();
   expect(container.querySelector("video")).toBe(video);
@@ -226,6 +258,7 @@ it.each(["video", "audio"] as const)(
               kind={kind}
               streamUrl={url}
               streamSize={4096}
+              hasAudioHint
               mime={kind === "video" ? "video/mp4" : "audio/mpeg"}
               name="clip"
             />
@@ -255,7 +288,20 @@ it.each(["video", "audio"] as const)(
       vi.advanceTimersByTime(30_000);
     });
     expect(load).not.toHaveBeenCalled();
+    const seek = container.querySelector<HTMLElement>(".preview-scrub")!;
+    if (kind === "video") {
+      Object.defineProperty(media, "duration", { value: 60, configurable: true });
+      fireEvent.loadedMetadata(media);
+      vi.spyOn(seek, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 44));
+      fireEvent.pointerDown(seek, { pointerId: 2, button: 0, clientX: 80 });
+      expect(seek.classList.contains("is-scrubbing")).toBe(true);
+    }
     rerender(view(true));
+    if (kind === "video") {
+      expect(seek.classList.contains("is-scrubbing")).toBe(false);
+      fireEvent.pointerUp(seek, { pointerId: 2, clientX: 10 });
+      expect(media.currentTime).toBe(43);
+    }
     act(() => {
       vi.advanceTimersByTime(30_000);
     });

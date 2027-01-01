@@ -32,6 +32,7 @@ main.controls{gap:3px;padding:5px 7px;border-radius:var(--radius-pill)}
 .controls button[data-action=stop]{color:var(--status-err);background:color-mix(in srgb,currentColor 10%,transparent);width:auto;font-size:12px;font-weight:600;gap:6px;padding:0 10px;font-variant-numeric:tabular-nums}
 .controls button[data-action=workbench]{width:auto;padding:0 9px;color:var(--p-accent);background:var(--p-selection);font-size:12px;font-weight:550}
 .controls button[data-action=save]{color:var(--p-secondary)}
+.controls button[data-camera-warning=true]{color:var(--status-err);background:color-mix(in srgb,currentColor 10%,transparent)}
 .controls button[data-action=stop] i{display:grid;place-items:center;border:1.8px solid currentColor;border-radius:50%;height:18px;width:18px}
 .controls button[data-action=stop] i:after{content:"";width:8px;height:8px;border-radius:2px;background:currentColor}
 .controls .sep{height:21px;margin:0 2px;background:color-mix(in srgb,var(--p-text) 18%,transparent)}
@@ -65,7 +66,7 @@ export function studioDocument(kind: Panel, locale: Locale) {
         resume: "继续",
         stop: "停录并剪辑",
         save: "保存并关闭",
-        workbench: "工作台",
+        workbench: "工作室",
         end: "停止",
         portrait: "人物抠像",
         togglePreview: "人像",
@@ -82,7 +83,7 @@ export function studioDocument(kind: Panel, locale: Locale) {
         resume: "Resume",
         stop: "Stop & edit",
         save: "Save & close",
-        workbench: "Workbench",
+        workbench: "Studio",
         end: "Stop",
         portrait: "Person cutout",
         togglePreview: "Camera",
@@ -102,8 +103,8 @@ export function studioDocument(kind: Panel, locale: Locale) {
     size: "fullscreen",
     hide: "x",
     mirror: "frame",
-    save: "x",
-    workbench: "panels",
+    save: "download",
+    workbench: "film",
     portrait: "user",
   } as const;
   const button = (action: keyof typeof icons) => {
@@ -111,7 +112,11 @@ export function studioDocument(kind: Panel, locale: Locale) {
       action === "mirror"
         ? symbol("frame").replace(/d="M[^"]*"/, 'd="M12 3v18M9 5v14H2zM15 5v14h7z"')
         : symbol(icons[action]);
-    return `<button data-action="${action}" title="${titles[action]}" aria-label="${titles[action]}"${action === "more" || action === "size" ? ' aria-haspopup="menu"' : action === "mirror" || action === "portrait" || action === "shape" ? ' aria-pressed="false"' : action === "resume" ? " hidden" : ""}>${icon}${action === "workbench" ? titles.workbench : ""}${action === "mark" ? "<small hidden></small>" : ""}</button>`;
+    const alerts =
+      action === "workbench"
+        ? ` data-storage="${cn ? "空间少" : "Disk!"}" data-storage-hint="${cn ? "存储空间即将用完，请尽快暂停并释放空间。" : "Storage is running low. Pause soon and free up space."}" data-camera="${cn ? "人像!" : "Camera!"}"`
+        : "";
+    return `<button data-action="${action}"${alerts} title="${titles[action]}" aria-label="${titles[action]}"${action === "more" || action === "size" ? ' aria-haspopup="menu"' : action === "mirror" || action === "portrait" || action === "shape" ? ' aria-pressed="false"' : action === "resume" ? " hidden" : ""}>${icon}${action === "workbench" ? titles.workbench : ""}${action === "mark" ? "<small hidden></small>" : ""}</button>`;
   };
   const tools = (["pause", "resume", "mark", "more", "workbench", "save"] as const).map(button).join("");
   const body =
@@ -151,6 +156,13 @@ export function createStudioWindows(opts: {
   let controls: BrowserWindow | null = null;
   let notes: BrowserWindow | null = null;
   let script: { text: string; speed: number } | null = null;
+  // Finalization removes the controls, and the subsequent project read
+  // omits the capture target. Keep only the placement for this window and
+  // project. Never restore an old session or a display exclusion.
+  const pausedTargets = new WeakMap<
+    BrowserWindow,
+    { id: string; window: boolean; displayId: number | undefined; camera: boolean; showControls: boolean }
+  >();
   let active: {
     id: string;
     sessionId?: string | undefined;
@@ -159,6 +171,9 @@ export function createStudioWindows(opts: {
     elapsed: number;
     displayId?: number | undefined;
     camera: boolean;
+    cameraStatus: string;
+    cameraWarning: boolean;
+    lowSpace: boolean;
     cameraWindowId?: number | undefined;
     notesWindowId?: number | undefined;
     window: boolean;
@@ -524,13 +539,21 @@ export function createStudioWindows(opts: {
       }
       return false;
     },
+    ownsCapture: (win: BrowserWindow, id: unknown, session: unknown) =>
+      !lost &&
+      owner === win &&
+      !!active &&
+      !active.paused &&
+      active.id === id &&
+      !!active.sessionId &&
+      active.sessionId === session,
     recordingIn: (win: BrowserWindow) => owner === win && !!active,
     stopIn(win: BrowserWindow) {
       if (owner === win && active) send("stop");
     },
     controlsId,
     cancelControls(win: BrowserWindow) {
-      if (win === owner && !active) controls?.destroy();
+      if (win === owner && (!active || active.paused)) controls?.destroy();
     },
     previewId,
     notesId,
@@ -563,8 +586,14 @@ export function createStudioWindows(opts: {
       controls?.destroy();
       return picker.prepare(win, state);
     },
-    conceal(win: BrowserWindow) {
-      if (win === owner) picker.close();
+    conceal(win: BrowserWindow, reveal = false) {
+      if (win !== owner) return;
+      picker.close();
+      if (reveal && !win.isDestroyed()) {
+        if (win.isMinimized()) win.restore();
+        win.show();
+        win.focus();
+      }
     },
     leave(win: BrowserWindow, reveal: boolean) {
       if (win === owner && !active) clear();
@@ -668,6 +697,20 @@ export function createStudioWindows(opts: {
       const v = value as Record<string, unknown>;
       if (typeof v.id !== "string" || !/^vs-[0-9a-f-]{36}$/.test(v.id)) return;
       const paused = v.status === "paused";
+      // A durable paused take needs a camera decision in the Workbench.
+      // Do not offer resume/stop actions while that decision is pending.
+      if (paused && v.cameraPending === true) {
+        if (owner === win && active?.id === v.id) {
+          const { id, window, displayId, camera } = active;
+          const showControls = !!controls?.isVisible();
+          pausedTargets.set(win, { id, window, displayId, camera, showControls });
+          clear();
+        }
+        return;
+      }
+      const pending = pausedTargets.get(win);
+      const target = paused && pending?.id === v.id && !active && v.window === undefined ? pending : undefined;
+      pausedTargets.delete(win);
       if (!paused && v.status !== "recording") {
         if (
           owner === win &&
@@ -687,7 +730,7 @@ export function createStudioWindows(opts: {
         sessionId: typeof v.sessionId === "string" && /^cs-[a-zA-Z0-9-]+$/.test(v.sessionId) ? v.sessionId : undefined,
         since: typeof v.since === "number" ? v.since : same && active && !active.paused ? active.since : Date.now(),
         elapsed: typeof v.elapsed === "number" && Number.isFinite(v.elapsed) ? v.elapsed : 0,
-        displayId: typeof v.displayId === "number" ? v.displayId : same ? active?.displayId : undefined,
+        displayId: typeof v.displayId === "number" ? v.displayId : same ? active?.displayId : target?.displayId,
         count: typeof v.count === "number" ? v.count : 0,
         notesWindowId:
           typeof v.notesWindowId === "number"
@@ -701,8 +744,18 @@ export function createStudioWindows(opts: {
             : same && v.camera === undefined
               ? active?.cameraWindowId
               : undefined,
-        camera: typeof v.camera === "boolean" ? v.camera : same && !!active?.camera,
-        window: typeof v.window === "boolean" ? v.window : same && !!active?.window,
+        camera: typeof v.camera === "boolean" ? v.camera : same ? !!active?.camera : !!target?.camera,
+        cameraStatus:
+          typeof v.cameraStatus === "string"
+            ? v.cameraStatus.slice(0, 180)
+            : same && v.camera === undefined
+              ? (active?.cameraStatus ?? "")
+              : "",
+        lowSpace: v.lowSpace === true,
+        cameraWarning:
+          v.cameraWarning === true ||
+          (v.cameraWarning === undefined && same && v.camera === undefined && !!active?.cameraWarning),
+        window: typeof v.window === "boolean" ? v.window : same ? !!active?.window : !!target?.window,
       };
       if ((paused || !active.camera) && camera) {
         camera.destroy();
@@ -711,14 +764,21 @@ export function createStudioWindows(opts: {
       if (notes?.isVisible()) notes.webContents.send("studio:rolling", !paused);
       // Poll results lack capture options. Only renew the exemption for the
       // same native panel on a new take, never from an arbitrary window ID.
-      if (v.window !== undefined || !same) {
+      if (paused) controlsExcluded = false;
+      else if (v.window !== undefined || !same) {
         controlsExcluded =
           !!controls && typeof v.controlsWindowId === "number" && v.controlsWindowId === windowId(win, controls, false);
       }
       let area: Rectangle | undefined;
       if (!active.window) {
         if (!active.notesWindowId) notes?.hide();
-        if (controls && controlsExcluded) {
+        // While the screen is stopped, a replacement on the same display
+        // is safe. A subsequent recording must exclude its own window ID.
+        if (paused && target?.showControls && !controls) {
+          controls = spawn("controls", win);
+          return;
+        }
+        if (controls && (paused || controlsExcluded)) {
           controls.webContents.send("studio:state", active);
           return;
         }

@@ -1,6 +1,8 @@
 import type { HostedWebRelease, WebUpdateStatus, WebUpdates } from "@ramulus/workbench-ui";
 
-const DEFERRED_BUILD = "ramulus.web.deferredUpdate";
+// Earlier clients stored Later permanently. Preserve those choices as skips.
+const SKIPPED_BUILD = "ramulus.web.deferredUpdate";
+const PAUSED_BUILD = "ramulus.web.pausedUpdate";
 const RESUME_CHECK_INTERVAL = 5 * 60 * 1000;
 const RETRY_CHECK_INTERVAL = 60 * 1000;
 const POLL_INTERVAL = 60 * 60 * 1000;
@@ -102,7 +104,6 @@ export function createWebUpdates(
   let registration: ServiceWorkerRegistration | undefined;
   let controller = workers.controller;
   let candidate: ServiceWorker | undefined;
-  let buildId = "";
   let state: WebUpdateStatus = { state: "idle" };
   let deadline: ReturnType<typeof setTimeout> | undefined;
   let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -167,7 +168,6 @@ export function createWebUpdates(
   function present(worker: ServiceWorker, preloaded?: BuildInfo) {
     if (disposed || candidate === worker) return;
     candidate = worker;
-    buildId = "";
     clearRetryState();
     clearTimeout(deadline);
     canReload = undefined;
@@ -175,19 +175,23 @@ export function createWebUpdates(
       if (disposed || candidate !== worker) return;
       if (!matchesDistribution(release.channel)) {
         candidate = undefined;
-        buildId = "";
         clearRetryState();
         publish({ state: "checkFailed" });
         return;
       }
-      buildId = id;
-      let deferred = false;
+      let skipped = false;
+      let paused = false;
       try {
-        deferred = !!id && localStorage.getItem(DEFERRED_BUILD) === id;
+        skipped = !!id && localStorage.getItem(SKIPPED_BUILD) === id;
       } catch {
-        // In restricted storage contexts Later still works for this page.
+        // A blocked local store must not prevent a one-tab pause.
       }
-      publish({ state: "ready", release, deferred });
+      try {
+        paused = !!id && sessionStorage.getItem(PAUSED_BUILD) === id;
+      } catch {
+        // Later can still hide the reminder in memory.
+      }
+      publish({ state: "ready", release, buildId: id, deferred: paused || skipped, skipped });
     };
     if (preloaded) {
       commit(preloaded);
@@ -216,7 +220,11 @@ export function createWebUpdates(
     const current = workers.controller;
     controller = current;
     if (!current || disposed) return true;
-    if (current === candidate && canReload) finishActivation();
+    if (current === candidate) {
+      if (canReload) finishActivation();
+      else if (state.state === "applyFailed") publish({ ...state, state: "ready" });
+      return true;
+    }
     const settled = () => registration?.waiting || current === candidate || current === verifiedController;
     if (settled()) return true;
     const shellId = documentShellId();
@@ -317,32 +325,58 @@ export function createWebUpdates(
     },
     getState: () => state,
     check,
-    defer() {
-      if (!state.release || state.state === "applying") return;
-      publish({ ...state, deferred: true });
+    defer(buildId = state.buildId) {
+      if (disposed || !state.release || state.state === "applying" || state.skipped || state.buildId !== buildId)
+        return false;
       try {
-        if (buildId) localStorage.setItem(DEFERRED_BUILD, buildId);
+        if (buildId) sessionStorage.setItem(PAUSED_BUILD, buildId);
       } catch {
         // The in-memory state is sufficient for this tab.
       }
+      publish({ ...state, deferred: true });
+      return true;
+    },
+    skip(buildId) {
+      if (disposed || !buildId || !state.release || state.state === "applying" || state.buildId !== buildId)
+        return false;
+      try {
+        localStorage.setItem(SKIPPED_BUILD, buildId);
+      } catch {
+        return false;
+      }
+      publish({ ...state, deferred: true, skipped: true });
+      return true;
     },
     apply(allowed) {
-      if (!candidate || !state.release || state.state === "applying" || !allowed()) return;
+      if (disposed || !candidate || !state.release || state.state === "applying" || !allowed()) return;
+      const requested = candidate;
+      inspect();
+      if (candidate !== requested) return;
       canReload = allowed;
       publish({ ...state, state: "applying" });
       if (workers.controller === candidate) {
         finishActivation();
         return;
       }
-      const fail = () => {
+      const settle = () => {
+        if (disposed || candidate !== requested || !canReload) return;
+        // The browser can switch controllers while this tab is suspended and
+        // deliver the timer before controllerchange. Recheck both identities.
+        inspect();
+        if (candidate !== requested) return;
+        if (workers.controller === requested) {
+          finishActivation();
+          return;
+        }
         canReload = undefined;
         publish({ ...state, state: "applyFailed" });
       };
       try {
-        candidate.postMessage({ type: "ramulus:activate-update" });
-        deadline = setTimeout(fail, 10_000);
+        deadline = setTimeout(settle, 10_000);
+        requested.postMessage({ type: "ramulus:activate-update" });
       } catch {
-        fail();
+        clearTimeout(deadline);
+        settle();
       }
     },
   };
@@ -367,8 +401,8 @@ export function createWebUpdates(
   }
 
   function onStorage(event: StorageEvent) {
-    if (event.key === DEFERRED_BUILD && buildId && event.newValue === buildId && state.state === "ready") {
-      publish({ ...state, deferred: true });
+    if (event.key === SKIPPED_BUILD && state.buildId && event.newValue === state.buildId && !state.skipped) {
+      publish({ ...state, deferred: true, skipped: true });
     }
   }
 

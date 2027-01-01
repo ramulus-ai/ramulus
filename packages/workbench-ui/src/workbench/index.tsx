@@ -14,24 +14,29 @@ import {
 } from "@ramulus/core";
 import { formatList, resolveLocalePreference } from "@ramulus/i18n/runtime";
 import { Suspense, useEffect } from "react";
+import { EndSessionButton } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
+import { useHostLabels } from "../host/display-names.ts";
 import { useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { AgentMark, FileIcon, Icon, SafeFavicon, syncCustomExecutorIcons } from "../icons.tsx";
-import { useStableAgents } from "../model/agent-projection.ts";
+import { useStableAgent } from "../model/agent-projection.ts";
 import { agentCopyItems, entityCopyItems, fileCopyItems } from "../model/entity-copy.ts";
-import { absoluteFilePath } from "../model/file-reference.ts";
+import { fileRevealItems } from "../model/file-reveal.ts";
 import { buildWorktreeForest, findWorktreeParent, formatWorkspacePath } from "../model/tree.ts";
 import { draftKey, type ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
-import type { DestDef, PaletteItem, TabInfo } from "../shell/types.ts";
+import type { DestDef, PaletteItem, RightDef, TabInfo } from "../shell/types.ts";
 import { activeKey, allKeys, findPane } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { type UiState, useShortcutChord, useUi } from "../state/ui-store.ts";
+import { workbenchView } from "../state/workbench-view.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
+import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import {
   agentMenuItems,
   archiveBlockReason,
@@ -46,8 +51,10 @@ import {
   terminalMenuItems,
   toggleArchive,
 } from "./actions.tsx";
+import { deviceHostKey, tabletDevice } from "./device-selection.ts";
 import {
   agentKey,
+  devicesKey,
   diffTarget,
   FLEX_TYPES,
   keyArg,
@@ -64,12 +71,16 @@ import {
   ComputerTabView,
   ContextInspector,
   Conversation,
+  DevicesView,
   DiffView,
   FileView,
   GoalEditorView,
   GraphView,
   NewAgentDraft,
+  PluginTab,
   ProjectDetail,
+  TeamInspector,
+  TeamTab,
   TerminalView,
   WorkbenchRight,
   WorktreeDiffView,
@@ -87,9 +98,9 @@ import {
   computerSessionTitle,
   terminalSessionTitle,
 } from "./model/runtime-sessions.ts";
-import { workspaceStudio } from "./model/studio-entry.ts";
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
+import { canStartThread, newTeamTab, teamDirectoryFor, teamTarget, useTeamSource } from "./teams/sessions.ts";
 
 function seedFor(host: HostState, ws: string | null): string[] {
   if (!ws) return [];
@@ -112,7 +123,7 @@ function wsOfKey(key: string, host: HostState, ui?: UiState): string | null {
     return asgn?.rootAgent.workspaceId ?? asgn?.targetWorkspaceId ?? null;
   }
   if (type === "new") return ui?.comp[key]?.workspaceId ?? wsAndRest(key).ws;
-  if (type === "file" || type === "diff") return wsAndRest(key).ws;
+  if (type === "file" || type === "diff" || type === "plugin") return wsAndRest(key).ws;
   if (type === "wtdiff") return wtDiffTarget(key).targetWs || wtDiffTarget(key).baseWs || null;
   if (type === "browser")
     return (
@@ -136,6 +147,7 @@ function terminalMarkState(runtime: TerminalRuntime): TerminalMarkState {
     case "exited":
       return runtime.status.code ? "error" : "exited";
     case "disconnected":
+      return runtime.status.message ? "attention" : "starting";
     case "gone":
       return "attention";
     case "error":
@@ -145,7 +157,13 @@ function terminalMarkState(runtime: TerminalRuntime): TerminalMarkState {
 
 function TerminalMark({ state, label }: { state: TerminalMarkState; label: string }) {
   return (
-    <span className="tmark" data-state={state} role="img" aria-label={label}>
+    <span
+      ref={state === "starting" || state === "working" ? trackMotionVisibility : undefined}
+      className="tmark"
+      data-state={state}
+      role="img"
+      aria-label={label}
+    >
       <Icon name="term" cls="sm" />
       {state !== "idle" && state !== "exited" ? <span className="tdot" aria-hidden="true" /> : null}
     </span>
@@ -176,13 +194,25 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   const t = useT();
   const type = keyType(key);
   const arg = keyArg(key);
+  const team = useTeamSource(key);
+  // The focused workspace is already named in the Workbench header.
+  const teamContext = useUi((s) => {
+    if (type !== "team") return null;
+    const target = teamTarget(key);
+    const focused = teamTarget(activeKey(api.group(s)));
+    if (focused.id !== target.id) return "host";
+    return focused.workspace !== target.workspace ? "workspace" : null;
+  });
   const label = useAgentLabel();
-  const stableAgents = useStableAgents();
-  const agent = type === "agent" ? stableAgents.find((a) => a.id === arg) : undefined;
+  const agent = useStableAgent(type === "agent" ? arg : undefined);
   const awaitingAgentSnapshot = useHostTree(
     (s) => type === "agent" && s.connection === "connecting" && s.host === null && s.projects.length === 0,
   );
   const project = useHostTree((s) => (type === "project" ? s.projects.find((p) => p.id === arg) : undefined));
+  const projectLabels = useHostLabels(Boolean(project?.personal));
+  const projectTitle = project?.personal
+    ? projectLabels.personal(project, api.host.directory?.sourceForProject(project.id))
+    : undefined;
   const projectWorkspaces = useHostTree((s) => (type === "project" ? s.workspaces : EMPTY_WORKSPACES));
   const agentWs = useHostTree((s) =>
     type === "agent" && agent ? s.workspaces.find((w) => w.id === agent.workspaceId) : undefined,
@@ -196,14 +226,13 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   );
   const term = useUi((s) => (type === "term" ? s.terms[arg] : undefined));
   const hostTerm = useHostTree((s) =>
-    type === "term"
-      ? (s.terminals?.find((item) => item.id === (term?.terminalId ?? arg)) ??
-        s.terminals?.find((item) => item.id === arg))
-      : undefined,
+    type === "term" ? s.terminals?.find((item) => item.id === (term ? term.terminalId : arg)) : undefined,
   );
   const termWsId = term?.workspaceId ?? hostTerm?.workspaceId;
   const termWs = useHostTree((s) => (termWsId ? s.workspaces.find((w) => w.id === termWsId) : undefined));
   const termRuntime = useTerminalRuntime(type === "term" ? arg : null);
+  const pluginTitle = useUi((s) => (type === "plugin" ? s.pluginTabs[key]?.title : undefined));
+  const deviceTab = useUi((s) => (type === "devices" ? s.deviceTabs[key] : undefined));
   const browserTab = useUi((s) => (type === "browser" ? s.browsers[key] : undefined));
   const hostBrowser = useHostTree((s) =>
     type === "browser" ? s.browserSessions?.find((sess) => sess.id === arg) : undefined,
@@ -274,6 +303,58 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
     return owner ? agentCopyItems(api, owner) : [];
   };
   switch (type) {
+    case "plugin":
+      return { title: pluginTitle ?? t("library.section.plugins"), icon: "puzzle" };
+    case "team": {
+      const { workspace, item, file } = teamTarget(key);
+      const session = team?.session;
+      const ws = session?.view.workspaces.find((w) => w.id === workspace);
+      const thread = ws && session?.view.threads.find((th) => th.workspaceId === ws.id && th.threadId === item);
+      const title = file
+        ? session?.paths.get(key)?.split("/").at(-1)
+        : thread?.turns[0]?.text
+          ? titleFromText(thread.turns[0].text)
+          : ws && !item
+            ? session?.view.level === "read"
+              ? ws.name
+              : t("team.thread")
+            : team?.host.name;
+      return {
+        title: title || t(file ? "right.files" : "team.title"),
+        icon: file ? "file" : "agent",
+        badge:
+          teamContext === "host" && title !== team?.host.name
+            ? team?.host.name
+            : teamContext === "workspace" && title !== ws?.name
+              ? ws?.name
+              : undefined,
+        location: [
+          team?.connecting
+            ? t("team.loading")
+            : session && !team?.offline
+              ? t(`team.${session.view.level}`)
+              : t("team.disconnected"),
+          team?.team ?? t("team.title"),
+          team?.host.name,
+          ws?.name === title ? undefined : ws?.name,
+        ]
+          .filter(Boolean)
+          .join(" · "),
+        menu: (shell) => [
+          { label: t("team.title"), icon: "sliders", run: () => shell.openSettings("teams") },
+          ...(team && session
+            ? [
+                {
+                  label: t("team.disconnect"),
+                  icon: "x" as const,
+                  run: () => teamDirectoryFor(shell).disconnect(team.id),
+                },
+              ]
+            : []),
+        ],
+        tip: [team?.team, team?.host.name, ws?.name, title].filter(Boolean).join(" · "),
+      };
+    }
     case "agent": {
       if (agent) {
         const wsSrc = api.host.directory?.sourceForWorkspace(agent.workspaceId);
@@ -319,7 +400,6 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           ),
           menu: (api, paneId) => {
             const draftWs = hostFsDraftWorkspace(api, ws);
-            const reveal = api.host.isLocalWorkspace?.(ws) === false ? undefined : api.platform.revealPath;
             return [
               {
                 label: t("file.giveToAgent"),
@@ -337,9 +417,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
                 },
               },
               ...fileCopyItems(api, { kind: "file", workspaceId: ws, path: rest }),
-              ...(reveal
-                ? [{ label: t("ws.reveal"), icon: "revealFolder" as const, run: () => reveal(hostFsPath) }]
-                : []),
+              ...fileRevealItems(api, ws, rest),
             ];
           },
         };
@@ -365,8 +443,6 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         menu: (api, paneId) => {
           const allWs = api.host.getState().workspaces;
           const workspace = allWs.find((w) => w.id === ws);
-          const fullPath = absoluteFilePath(ws, workspace?.path, rest);
-          const reveal = api.host.isLocalWorkspace?.(ws) === false ? undefined : api.platform.revealPath;
           const sibs = findWorktreeFamily(workspace, allWs).filter((sib) => sib.id !== ws);
           return [
             {
@@ -399,15 +475,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
               : []),
             { sep: true },
             ...fileCopyItems(api, { kind: "file", workspaceId: ws, path: rest }, workspace?.path),
-            ...(reveal && fullPath
-              ? [
-                  {
-                    label: t("ws.reveal"),
-                    icon: "revealFolder" as const,
-                    run: () => reveal(fullPath),
-                  },
-                ]
-              : []),
+            ...fileRevealItems(api, ws, rest),
           ];
         },
       };
@@ -429,7 +497,16 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           .join(" · "),
         icon: "commit",
         ...(!commit
-          ? { menu: (api: ShellApi) => fileCopyItems(api, { kind: "diff", workspaceId: ws, path, area }, wsObj?.path) }
+          ? {
+              menu: (api: ShellApi) => [
+                ...fileCopyItems(api, { kind: "diff", workspaceId: ws, path, area }, wsObj?.path),
+                ...(api.host
+                  .getState()
+                  .changesByWorkspace[ws]?.data?.files.some((file) => file.path === path && file.status === "D")
+                  ? []
+                  : fileRevealItems(api, ws, path)),
+              ],
+            }
           : {}),
       };
     }
@@ -491,7 +568,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
             : !termRuntime.controller && hostTerm && !hostTerm.running
               ? t("term.exited", { code: hostTerm.exitCode ?? "—" })
               : termRuntime.status.kind === "disconnected"
-                ? t("term.offline")
+                ? t(termRuntime.status.message ? "term.offline" : "term.reconnecting")
                 : termRuntime.status.kind === "gone"
                   ? t("term.closed")
                   : termRuntime.status.kind === "error"
@@ -511,7 +588,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         title,
         tip,
         mark: <TerminalMark state={markState} label={statusText ? `${title} · ${statusText}` : title} />,
-        menu: (api) => terminalMenuItems(api, arg, { surface: "tab" }),
+        menu: (api, paneId) => terminalMenuItems(api, arg, { surface: "tab", paneId }),
         onDoubleClick: (api) => renameTerminal(api, arg),
       };
     }
@@ -535,6 +612,13 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           : {}),
       };
     }
+    case "devices":
+      return {
+        title:
+          deviceTab?.device.name ??
+          t(key === devicesKey(deviceHostKey(key)) ? "mobileTools.title" : "mobileTools.choose"),
+        icon: deviceTab && tabletDevice(deviceTab.device) ? "tablet" : "phone",
+      };
     case "computer": {
       const compTitle = computerSession ? computerSessionTitle(computerSession, t("tab.computer")) : t("tab.computer");
       const compTip = [compTitle, sessionOwnerTitle ? t("sessions.ownerBy", { name: sessionOwnerTitle }) : null]
@@ -578,7 +662,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
       };
     case "project":
       return {
-        title: t("tab.project", { name: project?.name ?? "" }),
+        title: t("tab.project", { name: projectTitle ?? project?.name ?? "" }),
         menu: (api) => (project ? entityCopyItems(api, { kind: "project", projectId: project.id }) : []),
         ...(project
           ? { mark: <ProjectAvatar project={project} workspaces={projectWorkspaces} size="xs" /> }
@@ -593,11 +677,14 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   const t = useT();
   const type = keyType(tabKey);
   const arg = keyArg(tabKey);
-  const stableAgents = useStableAgents();
-  const contextAgent = type === "context" ? stableAgents.find((a) => a.id === arg) : undefined;
+  const contextAgent = useStableAgent(type === "context" ? arg : undefined);
   const contextDirectWs = useHostTree((s) => (type === "context" ? s.workspaces.find((w) => w.id === arg) : undefined));
   const activeUiWs = useUi((s) => (type === "context" ? s.ws : null));
   switch (type) {
+    case "plugin":
+      return PluginTab ? <PluginTab key={tabKey} tabKey={tabKey} /> : null;
+    case "team":
+      return <TeamTab key={tabKey} tabKey={tabKey} />;
     case "agent":
       return <Conversation agentId={arg} paneId={paneId} />;
     case "new":
@@ -620,7 +707,7 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
         <Suspense
           fallback={
             <div className="term term-loading" role="status">
-              {t("term.starting")}
+              <SurfacePending variant="inline" labelKey="term.starting" />
             </div>
           }
         >
@@ -629,6 +716,10 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
       );
     case "browser":
       return <BrowserView tabKey={tabKey} hidden={!!hidden} paneId={paneId} />;
+    case "devices":
+      return (
+        <DevicesView key={tabKey} tabKey={tabKey} hostKey={deviceHostKey(tabKey)} hidden={!!hidden} paneId={paneId} />
+      );
     case "computer":
       return <ComputerTabView sessionId={arg} hidden={!!hidden} paneId={paneId} />;
     case "context": {
@@ -664,6 +755,7 @@ export function workbenchTabSlotFamily(key: string): string | null {
 
 function Crumb({ tabKey }: { tabKey: string | null }) {
   const api = useShell();
+  const tier = useFormTier();
   const t = useT();
   const executors = useHostTree((s) => s.executors);
   useEffect(() => {
@@ -679,11 +771,13 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
   const ws = useHostTree((s) => s.workspaces.find((w) => w.id === wsId));
   const workspaces = useHostTree((s) => s.workspaces);
   const project = useHostTree((s) => s.projects.find((p) => p.id === ws?.projectId));
+  const labels = useHostLabels();
   const wsSource = ws ? api.host.directory?.sourceForWorkspace(ws.id) : undefined;
   const tabProject = useHostTree((s) =>
     tabKey && keyType(tabKey) === "project" ? s.projects.find((p) => p.id === keyArg(tabKey)) : undefined,
   );
   if (!tabKey) return null;
+  if (keyType(tabKey) === "team") return <TeamCrumb tabKey={tabKey} />;
   if (keyType(tabKey) === "project") {
     return (
       <span className="cur crumb-cur-with-av" title={info.title}>
@@ -699,10 +793,28 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
       </span>
     );
   }
-  const crumb = resolveWorkbenchCrumb(project, ws, workspaces);
+  const personalName = labels.personal(project, wsSource);
+  const wsName = labels.workspace(ws);
+  const crumb = resolveWorkbenchCrumb(
+    project && personalName ? { ...project, name: personalName } : project,
+    wsName === ws.name ? ws : { ...ws, name: wsName },
+    workspaces,
+  );
   const wsPathTip = formatWorkspacePath(ws.path) || ws.path;
   const hideDupWsAvatar = crumb.duplicateWorkspaceAvatar && !crumb.foldBranchIntoWorkspace;
   const revealWs = () => {
+    if (tier !== "mobile" && workbenchView(api.ui.getState()) === "threads" && project) {
+      api.ui.getState().set((s) => ({
+        ...(tier === "medium-sheet"
+          ? { sheet: true, rightSheet: false }
+          : { left: true, dockPriority: "left" as const }),
+        open: { ...s.open, [`threads:p:${project.id}`]: true },
+      }));
+      requestAnimationFrame(() =>
+        document.querySelector<HTMLElement>(`.sbb .row[data-node="p:${CSS.escape(project.id)}"]`)?.focus(),
+      );
+      return;
+    }
     api.ui.getState().set((s) => ({
       left: true,
       sheet: true,
@@ -718,11 +830,12 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
             type="button"
             className="crumb-btn crumb-with-av"
             data-act="crumb-project"
+            data-personal-host={personalName && ws.role === "home" ? "true" : undefined}
             data-tip={t("project.detail")}
             onClick={() => api.openTab(`project:${project.id}`, { dest: "workbench", beside: true })}
           >
             <ProjectAvatar project={project} workspaces={workspaces} size="xs" />
-            <span className="crumb-label">{project.name}</span>
+            <span className="crumb-label">{personalName ?? project.name}</span>
           </button>
           <span className="sep" data-sep="project" aria-hidden="true">
             <Icon name="chev" />
@@ -743,7 +856,7 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
         ) : (
           <WorkspaceAvatar workspace={ws} size="xs" className={hideDupWsAvatar ? "crumb-av-dup" : ""} />
         )}
-        <span className="crumb-label">{ws.name}</span>
+        <span className="crumb-label">{wsName}</span>
       </button>
       {crumb.showBranchPill && ws.branch ? (
         <button
@@ -809,14 +922,34 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
   );
 }
 
+function TeamCrumb({ tabKey }: { tabKey: string }) {
+  const t = useT();
+  const source = useTeamSource(tabKey);
+  const { workspace } = teamTarget(tabKey);
+  const name = source?.session?.view.workspaces.find((w) => w.id === workspace)?.name;
+  return (
+    <span className="cur crumb-cur-with-av" title={source?.host.origin}>
+      <Icon name="server" cls="sm" />
+      <span className="crumb-label">
+        {[source?.team ?? t("team.title"), source?.host.name, name].filter(Boolean).join(" / ")}
+      </span>
+      {source?.session ? <span className="tag">{t(`team.${source.session.view.level}`)}</span> : null}
+    </span>
+  );
+}
+
 function TerminalTopActions({ localId }: { localId: string }) {
   const api = useShell();
   const t = useT();
   const tier = useFormTier();
   const isMobile = tier === "mobile";
   const term = useUi((s) => s.terms[localId]);
-  const ws = useHostTree((s) => (term ? s.workspaces.find((w) => w.id === term.workspaceId) : undefined));
-  const runtime = useTerminalRuntime(localId);
+  const paneId = useUi((s) => api.group(s, "workbench").focus);
+  const ws = useHostTree((s) => {
+    const workspaceId = term?.workspaceId ?? s.terminals?.find((item) => item.id === localId)?.workspaceId;
+    return s.workspaces.find((w) => w.id === workspaceId);
+  });
+  const runtime = useTerminalRuntime(localId, paneId);
   const ctrl = runtime.controller;
   const canGive = !!ctrl && (runtime.hasSelection || runtime.hasOutput) && !!ws && !ws.archived;
   const giveTip = runtime.hasSelection ? t("term.giveSelection") : t("term.giveOutput");
@@ -867,6 +1000,7 @@ function TerminalTopActions({ localId }: { localId: string }) {
           api.overlays.menu(
             e.currentTarget,
             terminalMenuItems(api, localId, {
+              paneId,
               includeClipboard: true,
               surface: "topbar",
               hideGive: !isMobile,
@@ -928,19 +1062,7 @@ function ComputerInlineTopActions({ sessionId }: { sessionId: string }) {
   if (!session) return null;
   return (
     <>
-      <button
-        type="button"
-        className="ibtn"
-        aria-label={t("sessions.endSession")}
-        data-tip={t("sessions.endSession")}
-        onClick={() =>
-          void api.host.client.computer
-            ?.closeSession(session.id)
-            .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }))
-        }
-      >
-        <Icon name="stop" cls="sm" />
-      </button>
+      {session.state !== "stopped" && session.state !== "closed" ? <EndSessionButton session={session} /> : null}
       <button
         type="button"
         className="ibtn"
@@ -961,11 +1083,8 @@ function ComputerInlineTopActions({ sessionId }: { sessionId: string }) {
 function TopActions({ tabKey }: { tabKey: string | null }) {
   const api = useShell();
   const t = useT();
-  const tier = useFormTier();
-  const hideInlineArchive = tier === "mobile" || tier === "medium-sheet";
   const archiveKbd = useShortcutChord("archive-agent");
-  const stableAgents = useStableAgents();
-  const agent = tabKey && keyType(tabKey) === "agent" ? stableAgents.find((a) => a.id === keyArg(tabKey)) : undefined;
+  const agent = useStableAgent(tabKey && keyType(tabKey) === "agent" ? keyArg(tabKey) : undefined);
   const archiveWhy = useHostTree((s) => (agent ? archiveBlockReason(t, agent, s) : false));
   const archiveWillStop = useHostTree((s) => (agent && !agent.archived ? agentArchiveHasActiveWork(agent, s) : false));
   if (tabKey && keyType(tabKey) === "term") return <TerminalTopActions localId={keyArg(tabKey)} />;
@@ -977,30 +1096,31 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
     archiveWhy || (archiveWillStop ? `${archiveLabel} · ${t("agent.archiveSubActive")}` : archiveLabel);
   return (
     <>
-      {!hideInlineArchive ? (
-        <button
-          type="button"
-          className="ibtn"
-          data-act="agent-archive"
-          aria-label={archiveLabel}
-          data-tip={archiveTip}
-          data-kbd={agent.archived || archiveWhy ? undefined : archiveKbd}
-          aria-disabled={archiveWhy ? true : undefined}
-          onClick={() => {
-            triggerHaptic(api.platform, api.ui, agent.archived ? "light" : "warning");
-            void toggleArchive(api, agent);
-          }}
-        >
-          <Icon name={agent.archived ? "reset" : "archive"} cls="sm" />
-        </button>
-      ) : null}
+      <button
+        type="button"
+        className="ibtn"
+        data-act="agent-archive"
+        aria-label={archiveLabel}
+        data-tip={archiveTip}
+        data-kbd={agent.archived || archiveWhy ? undefined : archiveKbd}
+        aria-disabled={archiveWhy ? true : undefined}
+        onClick={() => {
+          triggerHaptic(api.platform, api.ui, agent.archived ? "light" : "warning");
+          void toggleArchive(api, agent);
+        }}
+      >
+        <Icon name={agent.archived ? "reset" : "archive"} cls="sm" />
+      </button>
       <button
         type="button"
         className="ibtn"
         aria-label={t("agent.actions")}
         aria-haspopup="menu"
         onClick={(e) =>
-          api.overlays.menu(e.currentTarget, agentMenuItems(api, agent, { surface: "topbar" }), { align: "end" })
+          api.overlays.menu(e.currentTarget, agentMenuItems(api, agent, { surface: "topbar" }), {
+            align: "end",
+            toggle: true,
+          })
         }
       >
         <Icon name="more" cls="sm" />
@@ -1061,7 +1181,7 @@ function useTerminalCommands() {
   const curTab = useUi((s) => activeKey(api.group(s)));
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
-  const agents = useStableAgents();
+  const activeAgent = useStableAgent(curTab?.startsWith("agent:") ? curTab.slice(6) : undefined);
   const hostTerminals = useHostTree((s) => s.terminals);
   const browserSessions = useHostTree((s) => s.browserSessions);
   const computerSessions = useHostTree((s) => s.computerSessions);
@@ -1086,7 +1206,6 @@ function useTerminalCommands() {
     };
   });
 
-  const activeAgent = curTab?.startsWith("agent:") ? agents.find((a) => a.id === curTab.slice(6)) : undefined;
   const activeWs = workspaces.find((w) => w.id === (activeAgent?.workspaceId ?? workspaceId));
   const activeProject = curTab?.startsWith("project:")
     ? projects.find((p) => p.id === curTab.slice(8))
@@ -1181,6 +1300,10 @@ function useTerminalCommands() {
   return [...sessionItems, ...wtCommands];
 }
 
+const sharedInspector: RightDef = {
+  tabs: [{ id: "shared-files", title: "right.files", icon: "file" }],
+  Render: TeamInspector,
+};
 export function workbenchDest(): DestDef {
   return {
     id: "workbench",
@@ -1188,6 +1311,7 @@ export function workbenchDest(): DestDef {
     railLabel: "rail.workbench.short",
     icon: "panels",
     tree: "rails",
+    rightForTab: (key) => (key?.startsWith("team:") ? sharedInspector : undefined),
     SidebarTop: WorkbenchSidebarTop,
     SidebarBody: WorkbenchSidebarBody,
     tabs: {
@@ -1225,12 +1349,32 @@ export function workbenchDest(): DestDef {
       },
       newTabItems: (api: ShellApi, paneId: string) => {
         const t = api.t;
-        const ui = api.ui.getState();
-        const shortcuts = ui.prefs.shortcuts;
-        const pane = findPane(api.group(ui, "workbench"), paneId);
-        const key = pane?.tabs[pane.act];
-        const workspace = (key && wsOfKey(key, api.host.getState(), ui)) || ui.ws;
-        const studio = workspaceStudio(api, workspace, key && keyType(key) === "agent" ? keyArg(key) : undefined);
+        const shortcuts = api.ui.getState().prefs.shortcuts;
+        const activePane = findPane(api.group(api.ui.getState(), "workbench"), paneId);
+        const active = activePane?.tabs[activePane.act];
+        if (active?.startsWith("team:")) {
+          const source = teamDirectoryFor(api)
+            .store.getState()
+            .find((r) => r.id === teamTarget(active).id);
+          return [
+            ...(canStartThread(source, active)
+              ? [
+                  {
+                    label: t("team.thread"),
+                    icon: "edit" as const,
+                    run: () => {
+                      newTeamTab(api, active, paneId);
+                    },
+                  },
+                ]
+              : []),
+            ...(source?.session
+              ? [{ label: t("right.files"), icon: "file" as const, run: () => api.setRight(true) }]
+              : []),
+            { label: t("team.title"), icon: "sliders", run: () => api.openSettings("teams") },
+          ];
+        }
+        // Also used by the phone tab switcher. Each action opens content in this pane.
         return [
           {
             label: t("wb.newAgent"),
@@ -1249,7 +1393,22 @@ export function workbenchDest(): DestDef {
             icon: "monitor",
             run: () => void import("../computer/ComputerWizard.tsx").then((m) => m.openComputerWizard(api, { paneId })),
           },
-          ...(studio ? [studio] : []),
+          {
+            label: t("mobileTools.title"),
+            icon: "phone",
+            run: () => {
+              const ui = api.ui.getState();
+              const pane = findPane(api.group(ui, "workbench"), paneId);
+              const key = pane?.tabs[pane.act];
+              const host = api.host.getState();
+              const workspace = (key && wsOfKey(key, host, ui)) || ui.ws;
+              const source = workspace ? api.host.directory?.sourceForWorkspace(workspace) : null;
+              api.openTab(devicesKey(source?.key ?? host.hostSources?.[0]?.key ?? "local"), {
+                paneId,
+                dest: "workbench",
+              });
+            },
+          },
           {
             label: t("wb.newTerminal"),
             icon: "term",
@@ -1262,20 +1421,6 @@ export function workbenchDest(): DestDef {
             icon: "file",
             kbd: primaryChord("quick-open", shortcuts),
             run: () => api.openPalette("file", { paneId }),
-          },
-          { label: t("wb.viewChanges"), icon: "commit", run: () => api.setRtab("changes") },
-          { sep: true },
-          {
-            label: t("wb.newProject"),
-            icon: "tree",
-            kbd: primaryChord("new-project", shortcuts),
-            run: () => api.actions.createProject(),
-          },
-          {
-            label: t("wb.openFolder"),
-            icon: "folder",
-            kbd: primaryChord("open-folder", shortcuts),
-            run: () => api.actions.addWorkspace(),
           },
         ];
       },

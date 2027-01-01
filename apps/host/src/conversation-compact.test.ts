@@ -15,12 +15,14 @@ import type {
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
+import * as conversationPage from "./conversation-page.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createApp } from "./server.ts";
 import { type ControlledAdapter, createControlledAdapter } from "./testing/controlled-adapter.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const f of cleanup.splice(0).reverse()) await f();
 });
 
@@ -157,6 +159,17 @@ describe("Compact conversation projection, incremental delta sync, on-demand hyd
     const compactText = await compactRes.text();
     expect(compactText.length).toBeLessThan(4_000);
     const compactBody = JSON.parse(compactText) as Conversation;
+    const budgeted = await app.request(`/api/agents/${agentId}/conversation?compact=1&afterTurn=0&maxBytes=8192`, {
+      headers,
+    });
+    const page = (await budgeted.json()) as Conversation;
+    expect(page.turns).toEqual(compactBody.turns);
+    expect(page.hasNewer).toBe(false);
+    // The unpaged SQL read has no ordering guarantee. Match full items by ID
+    // and check the budgeted page's turn order independently.
+    const byId = (a: Item, b: Item) => a.id.localeCompare(b.id);
+    expect(page.items.toSorted(byId)).toEqual(compactBody.items.toSorted(byId));
+    expect(page.items.map((item) => item.turnId)).toEqual(page.turns.map((turn) => turn.id));
     const compactItem = compactBody.items.find((it) => it.id === editItem.id)!;
     expect(compactItem).toBeTruthy();
     expect(compactItem.kind).toBe("tool_call");
@@ -205,6 +218,270 @@ describe("Compact conversation projection, incremental delta sync, on-demand hyd
     // 4. Missing item returns 404.
     const missingRes = await app.request(`/api/agents/${agentId}/items/does-not-exist`, { headers });
     expect(missingRes.status).toBe(404);
+  });
+
+  it("stops reading oversized neighbors and preserves the live anchor, page cursors and pending queue", async () => {
+    const h = setup();
+    const { agentId } = await seedWorkspaceAndAgent(h);
+    const labels: string[] = [];
+    const app = createApp(h.host, {
+      hangWatchdog: {
+        withBlockingCall(label, run) {
+          labels.push(label);
+          return run();
+        },
+      },
+    });
+    const read = async (query: string) => {
+      const response = await app.request(`/api/agents/${agentId}/conversation?compact=1&${query}`, {
+        headers: { authorization: `Bearer ${h.host.token}` },
+      });
+      expect(response.status).toBe(200);
+      return (await response.json()) as Conversation;
+    };
+    const message = (index: number, text: string): Item => ({
+      id: `message-${index}`,
+      agentId,
+      turnId: `turn-${index}`,
+      order: 1,
+      createdAt: 1,
+      kind: "agent_message",
+      text,
+      streaming: false,
+    });
+    h.host.repo.write(() => {
+      for (const index of [2, 3, 4]) {
+        const id = `turn-${index}`;
+        h.host.repo.saveTurn({ id, agentId, index, status: "completed", startedAt: 1, endedAt: 2, message: null });
+        h.host.repo.saveItem(message(index, index === 2 ? "字".repeat(2_000) : "stored"));
+      }
+      h.host.repo.saveItem({ ...message(2, "skip"), id: "extra", order: 2 });
+      h.host.repo.saveItem({
+        id: "pending",
+        agentId,
+        turnId: "turn-2",
+        order: 3,
+        createdAt: 1,
+        kind: "follow_up",
+        text: "queued",
+        mentions: [],
+        position: 0,
+        revision: 0,
+        status: "pending",
+        afterTurnId: null,
+        admittedTurnId: null,
+      });
+    });
+    vi.spyOn(h.host, "runtimeLiveItems").mockReturnValue([message(3, "live")]);
+    vi.spyOn(h.host.runtime, "hasLiveConversationState").mockReturnValue(true);
+    const visited: string[] = [];
+    const iterate = h.host.repo.iterateTurnItems.bind(h.host.repo);
+    vi.spyOn(h.host.repo, "iterateTurnItems").mockImplementation(function* (id, turnId) {
+      for (const item of iterate(id, turnId)) {
+        visited.push(item.id);
+        yield item;
+      }
+    });
+
+    const worker = await read("aroundTurn=3&maxBytes=4096");
+    expect(visited).toEqual([]);
+    expect(worker.items).toMatchObject([{ text: "live" }, { id: "message-4" }, { id: "pending" }]);
+    expect(labels).toEqual(["host.conversation.compactPage"]);
+    labels.length = 0;
+    vi.spyOn(conversationPage, "compactConversationPageInWorker").mockRejectedValue(new Error("reader unavailable"));
+    const page = await read("aroundTurn=3&maxBytes=4096");
+    expect(page).toEqual(worker);
+    expect(labels).toEqual(["host.conversation.compactPage", "host.conversation.compactPage"]);
+    expect(visited).toEqual(["message-3", "message-2", "message-4"]);
+    expect(page).toMatchObject({ oldestTurnIndex: 3, newestTurnIndex: 4, hasMore: true, hasNewer: false });
+    expect(page.items).toMatchObject([{ text: "live" }, { id: "message-4" }, { id: "pending" }]);
+
+    visited.length = 0;
+    const history = await read("beforeTurn=4&maxBytes=1");
+    expect(visited).toEqual(["message-3"]);
+    expect(history).toMatchObject({ oldestTurnIndex: 3, newestTurnIndex: 3, hasMore: true, hasNewer: true });
+    expect(history.items).toMatchObject([{ text: "live" }]);
+    const forward = await read("afterTurn=1&maxBytes=1");
+    expect(forward.items.map((item) => item.id)).toEqual(["message-2", "extra", "pending"]);
+    expect(forward.hasNewer).toBe(true);
+  });
+
+  it("offloads large compact projections and keeps pending follow-ups inside the byte budget", async () => {
+    const h = setup();
+    const { agentId } = await seedWorkspaceAndAgent(h);
+    const app = createApp(h.host);
+    const { oldText, newText } = makeBigLines(8_000, 4_000);
+    const workerTurn: Turn = {
+      id: "worker-turn",
+      agentId,
+      index: 2,
+      status: "completed",
+      startedAt: 1_000,
+      endedAt: 2_000,
+      message: null,
+    };
+    const workerItem: Item = {
+      id: "worker-tool",
+      agentId,
+      turnId: workerTurn.id,
+      order: 1,
+      createdAt: 1_100,
+      completedAt: 1_500,
+      kind: "tool_call",
+      callId: "worker-call",
+      toolKind: "edit",
+      title: "Edit large.ts",
+      status: "completed",
+      input: { path: "large.ts", old_string: "x".repeat(2_000), new_string: "y".repeat(2_000) },
+      output: "O".repeat(4_000),
+      exitCode: 0,
+      locations: [{ path: "large.ts", line: 4_001 }],
+      diffs: [{ path: "large.ts", changeKind: "edit", oldText, newText }],
+    };
+    const tailTurn: Turn = {
+      id: "worker-tail",
+      agentId,
+      index: 3,
+      status: "completed",
+      startedAt: 2_000,
+      endedAt: 3_000,
+      message: null,
+    };
+    const tailItem: Item = {
+      id: "worker-tail-item",
+      agentId,
+      turnId: tailTurn.id,
+      order: 1,
+      createdAt: 2_100,
+      kind: "agent_message",
+      text: "tail",
+      streaming: false,
+    };
+    h.host.repo.write(() => {
+      h.host.repo.saveTurn(workerTurn);
+      h.host.repo.saveItem(workerItem);
+      h.host.repo.saveTurn(tailTurn);
+      h.host.repo.saveItem(tailItem);
+    });
+
+    const syncItems = vi.spyOn(h.host, "runtimeItems");
+    const syncWindow = vi.spyOn(h.host.repo, "turnsWindow");
+    const full = await app.request(`/api/agents/${agentId}/conversation?compact=1`, {
+      headers: { authorization: `Bearer ${h.host.token}` },
+    });
+    expect(full.status).toBe(200);
+    expect(syncItems).not.toHaveBeenCalled();
+    const fullBody = (await full.json()) as Conversation;
+    expect(fullBody.items.find((item) => item.id === workerItem.id)).toMatchObject({ detailOmitted: true });
+
+    const pendingTurn: Turn = {
+      id: "pending-turn",
+      agentId,
+      index: 0,
+      status: "completed",
+      startedAt: 0,
+      endedAt: 1,
+      message: "P".repeat(10_000),
+    };
+    h.host.repo.write(() => {
+      h.host.repo.saveTurn(pendingTurn);
+      for (let i = 0; i < 8; i++) {
+        h.host.repo.saveItem({
+          id: `budget-pending-${i}`,
+          agentId,
+          turnId: pendingTurn.id,
+          order: i + 1,
+          createdAt: 10 + i,
+          kind: "follow_up",
+          text: "Q".repeat(400),
+          mentions: [],
+          position: i,
+          revision: 0,
+          status: "pending",
+          afterTurnId: null,
+          admittedTurnId: null,
+        });
+      }
+    });
+
+    const budgetedRes = await app.request(`/api/agents/${agentId}/conversation?compact=1&aroundTurn=3&maxBytes=2048`, {
+      headers: { authorization: `Bearer ${h.host.token}` },
+    });
+    expect(budgetedRes.status).toBe(200);
+    expect(syncWindow).not.toHaveBeenCalled();
+    const budgeted = (await budgetedRes.json()) as Conversation;
+    const selectedBytes =
+      budgeted.turns.reduce((sum, turn) => sum + Buffer.byteLength(JSON.stringify(turn)), 0) +
+      budgeted.items.reduce((sum, item) => sum + Buffer.byteLength(JSON.stringify(item)), 0);
+    expect(selectedBytes).toBeLessThanOrEqual(2_048);
+    expect(budgeted.items.filter((item) => item.id.startsWith("budget-pending-")).length).toBeLessThan(8);
+  });
+
+  it("isolates concurrent operator and Agent pages even without an Agent envelope", async () => {
+    const h = setup();
+    const { agentId } = await seedWorkspaceAndAgent(h);
+    const app = createApp(h.host);
+    const turn = h.host.repo.latestTurn(agentId)!;
+    h.host.repo.write(() =>
+      h.host.repo.saveTurn({ ...turn, accountAttempts: [{ accountId: "operator-only" }] } as unknown as Turn),
+    );
+    const token = h.host.agentAccess.issueSessionToken(agentId);
+    expect(token).toBeTruthy();
+    const read = (authorization: string) =>
+      app.fetch(
+        new Request(`http://127.0.0.1/api/agents/${agentId}/conversation?compact=1&limit=4`, {
+          headers: { authorization },
+        }),
+        { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
+      );
+    const [operator, scoped] = await Promise.all([read(`Bearer ${h.host.token}`), read(`Ramulus-Agent ${token}`)]);
+    expect(operator.status).toBe(200);
+    expect(scoped.status, scoped.ok ? undefined : await scoped.clone().text()).toBe(200);
+    expect(operator.headers.get("etag")).not.toBe(scoped.headers.get("etag"));
+    expect(await operator.text()).toContain("operator-only");
+    expect(await scoped.text()).not.toContain("operator-only");
+  });
+
+  it("rebuilds the Agent, cursor and validator on a write race and on fallback", async () => {
+    const h = setup();
+    const { agentId } = await seedWorkspaceAndAgent(h);
+    const app = createApp(h.host);
+    const url = `/api/agents/${agentId}/conversation?compact=1&includeAgent=1&limit=4`;
+    const read = (etag?: string) =>
+      app.request(url, {
+        headers: { authorization: `Bearer ${h.host.token}`, ...(etag ? { "if-none-match": etag } : {}) },
+      });
+    const original = await read();
+    const originalTag = original.headers.get("etag");
+    expect(originalTag).toBeTruthy();
+    const rename = (title: string) =>
+      h.host.repo.write(() => h.host.repo.saveAgent({ ...h.host.repo.agent(agentId)!, title }));
+    const realWorker = conversationPage.compactConversationPageInWorker;
+    const worker = vi.spyOn(conversationPage, "compactConversationPageInWorker");
+    worker.mockImplementationOnce(async (host, plan) => {
+      const result = await realWorker(host, plan);
+      rename("changed once");
+      return result;
+    });
+    const retry = await read();
+    expect(worker).toHaveBeenCalledTimes(2);
+    expect(retry.headers.get("etag")).not.toBe(originalTag);
+    expect(await retry.json()).toMatchObject({ agent: { title: "changed once" }, seq: h.host.repo.lastSeq() });
+    expect((await read(retry.headers.get("etag")!)).status).toBe(304);
+    worker
+      .mockImplementationOnce(async () => {
+        rename("changed twice");
+        return { stale: true };
+      })
+      .mockImplementationOnce(async () => {
+        rename("after retry");
+        return { stale: true };
+      });
+    const fallback = await read();
+    expect(worker).toHaveBeenCalledTimes(4);
+    expect(fallback.headers.get("etag")).not.toBe(retry.headers.get("etag"));
+    expect(await fallback.json()).toMatchObject({ agent: { title: "after retry" }, seq: h.host.repo.lastSeq() });
+    expect((await read(fallback.headers.get("etag")!)).status).toBe(304);
   });
 
   it("supports true ?sinceSeq=&incremental=1 delta sync including item removals and unchanged fast path", async () => {

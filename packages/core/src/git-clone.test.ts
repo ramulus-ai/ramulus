@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { normalizeGitCloneInput, redactGitUrlCredentials } from "./worktree.ts";
 
 describe("normalizeGitCloneInput & redactGitUrlCredentials", () => {
+  it("strips query, fragment and trailing separators before cleaning the last segment", () => {
+    const url = `https://git.example/team/---app---.git${"/".repeat(4096)}`;
+    expect(normalizeGitCloneInput(`${url}?ref=x#part`)).toMatchObject({ url, repoName: "app" });
+    expect(normalizeGitCloneInput(`file:///tmp/${"-".repeat(4096)}`).repoName).toBe("repo");
+  });
   it("normalizes GitHub shorthands, github: prefix, and @branch suffixes", () => {
     expect(normalizeGitCloneInput("acme/web")).toEqual({
       url: "https://github.com/acme/web.git",
@@ -73,6 +78,22 @@ describe("normalizeGitCloneInput & redactGitUrlCredentials", () => {
     expect(redactGitUrlCredentials("fatal: could not read https://user:topsecret@example.com/r.git")).toBe(
       "fatal: could not read https://example.com/r.git",
     );
+  });
+
+  it("extracts Windows git.exe and PowerShell clone commands with drive or UNC sources", () => {
+    expect(normalizeGitCloneInput('git.exe clone --depth 2 "D:\\Team Repos\\app.git\\"')).toMatchObject({
+      url: "D:\\Team Repos\\app.git\\",
+      repoName: "app",
+      depth: 2,
+    });
+    expect(
+      normalizeGitCloneInput('& "C:\\Program Files\\Git\\cmd\\git.exe" clone -b next "\\\\server\\share\\my repo.git"'),
+    ).toMatchObject({
+      url: "\\\\server\\share\\my repo.git",
+      repoName: "my-repo",
+      branch: "next",
+    });
+    expect(normalizeGitCloneInput('"C:\\Program Files\\Git\\bin\\git.exe" clone "acme/demo"').slug).toBe("acme/demo");
   });
 
   it("preserves local paths and file:// URLs without rewriting", () => {

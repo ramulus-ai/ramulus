@@ -2,6 +2,7 @@
 // Keeps 60–120 FPS H.264 / HEVC decoding and 2D blit completely off the React UI thread,
 // posting back exact post-paint `presented` receipts for dual-ack BWE & latency telemetry.
 import type { ComputerFrameCodec } from "@ramulus/core";
+import { ViewerFrameQueue } from "../viewer-frame-queue.ts";
 import { streamCodecString } from "./stream-codec.ts";
 
 export type DecodeWorkerInbound =
@@ -14,9 +15,10 @@ export type DecodeWorkerInbound =
       frameSeq: number;
       geometryEpoch: number;
       captureTsUs: number;
+      displayIntervalMs?: number;
       isKey: boolean;
       isConfigChange: boolean;
-      payload: ArrayBuffer;
+      payload: Uint8Array<ArrayBuffer>;
     }
   | { type: "reset"; generation: number }
   | { type: "dispose" };
@@ -29,6 +31,8 @@ export type DecodeWorkerOutbound =
       width: number;
       height: number;
       decodeMs: number;
+      presentWaitMs: number;
+      coalesced: number;
       codec: string;
       decoderMode: "hardware" | "software";
       queueSize: number;
@@ -39,6 +43,7 @@ export type DecodeWorkerOutbound =
 
 const MAX_WORKER_QUEUE = 8;
 const WORKER_RECOVERY_QUEUE = 2;
+const IDR_RETRY_MS = 350;
 
 function codecCandidates(codec: ComputerFrameCodec, codecString?: string): string[] {
   if (codecString?.startsWith("hev1.")) return [codecString, codecString.replace("hev1.", "hvc1.")];
@@ -70,16 +75,26 @@ function bootstrapWorkerScope(): void {
   let decoderProfile: string | undefined;
   let decoderMode: "hardware" | "software" = "hardware";
   let waitKey = true;
+  let recoveryTimer: ReturnType<typeof setTimeout> | undefined;
   let lastTsUs = -1;
   let lastIdrAt = -Infinity;
   let activeCodec: ComputerFrameCodec = "h264_annexb";
-  let pendingPaint: {
+  let displayInterval = 1000 / 120;
+  type Paint = {
     frame: VideoFrame;
+    mediaTimeMs: number;
     frameSeq: number;
     geometryEpoch: number;
     decodeMs: number;
-  } | null = null;
-  let paintScheduled = false;
+    readyAt: number;
+  };
+  const paints = new ViewerFrameQueue<Paint>(
+    ({ frame }) => frame.close(),
+    (a, b) =>
+      a.geometryEpoch === b.geometryEpoch &&
+      a.frame.displayWidth === b.frame.displayWidth &&
+      a.frame.displayHeight === b.frame.displayHeight,
+  );
 
   const samples = new Map<number, { startedAt: number; frameSeq: number; geometryEpoch: number }>();
 
@@ -90,19 +105,42 @@ function bootstrapWorkerScope(): void {
   const requestKey = (reason: "loss" | "reconnect" = "loss") => {
     waitKey = true;
     const now = performance.now();
-    if (now - lastIdrAt >= 350) {
+    if (now - lastIdrAt >= IDR_RETRY_MS) {
       lastIdrAt = now;
       post({ type: "requestIdr", reason });
     }
   };
 
+  const clearRecovery = () => {
+    if (decoder) decoder.ondequeue = null;
+    if (recoveryTimer !== undefined) clearTimeout(recoveryTimer);
+    recoveryTimer = undefined;
+  };
+
+  // The last update before a static scene may overflow the queue. Recover as
+  // soon as it drains, even if the sender does not produce another delta.
+  const recoverWhenDrained = (dec: VideoDecoder) => {
+    if (dec.ondequeue || recoveryTimer !== undefined) return;
+    const recover = () => {
+      if (decoder !== dec || !waitKey) return;
+      recoveryTimer = undefined;
+      if (dec.decodeQueueSize > WORKER_RECOVERY_QUEUE) {
+        dec.ondequeue = recover;
+        return;
+      }
+      dec.ondequeue = null;
+      const remaining = IDR_RETRY_MS - (performance.now() - lastIdrAt);
+      if (remaining > 0) recoveryTimer = setTimeout(recover, Math.ceil(remaining));
+      else requestKey();
+    };
+    recover();
+  };
+
   const closeDecoder = () => {
     decoderGeneration++;
+    clearRecovery();
     initPromise = null;
-    if (pendingPaint) {
-      pendingPaint.frame.close();
-      pendingPaint = null;
-    }
+    paints.clear();
     samples.clear();
     if (decoder) {
       try {
@@ -117,12 +155,8 @@ function bootstrapWorkerScope(): void {
     waitKey = true;
   };
 
-  const flushPaint = () => {
-    paintScheduled = false;
-    const item = pendingPaint;
-    pendingPaint = null;
-    if (!item) return;
-    const { frame, frameSeq, geometryEpoch, decodeMs } = item;
+  const present = (item: Paint, coalesced: number) => {
+    const { frame, frameSeq, geometryEpoch, decodeMs, readyAt } = item;
     try {
       const w = frame.displayWidth || frame.codedWidth;
       const h = frame.displayHeight || frame.codedHeight;
@@ -144,6 +178,8 @@ function bootstrapWorkerScope(): void {
           width: w,
           height: h,
           decodeMs,
+          presentWaitMs: performance.now() - readyAt,
+          coalesced,
           codec: activeCodec,
           decoderMode,
           queueSize: decoder?.decodeQueueSize ?? 0,
@@ -151,16 +187,6 @@ function bootstrapWorkerScope(): void {
       }
     } finally {
       frame.close();
-    }
-  };
-
-  const schedulePaint = () => {
-    if (paintScheduled) return;
-    paintScheduled = true;
-    if (typeof requestAnimationFrame === "function") {
-      requestAnimationFrame(flushPaint);
-    } else {
-      queueMicrotask(flushPaint);
     }
   };
 
@@ -226,18 +252,16 @@ function bootstrapWorkerScope(): void {
           return;
         }
         samples.delete(frame.timestamp);
-        const decodeMs = Math.max(0, performance.now() - info.startedAt);
-        if (pendingPaint) {
-          pendingPaint.frame.close();
-          post({ type: "dropped", count: 1 });
-        }
-        pendingPaint = {
+        const readyAt = performance.now();
+        const item = {
           frame,
+          mediaTimeMs: frame.timestamp / 1000,
           frameSeq: info.frameSeq,
           geometryEpoch: info.geometryEpoch,
-          decodeMs,
+          decodeMs: Math.max(0, readyAt - info.startedAt),
+          readyAt,
         };
-        schedulePaint();
+        paints.push(item, displayInterval, present);
       },
       error: () => {
         if (decoder !== next) return;
@@ -277,7 +301,8 @@ function bootstrapWorkerScope(): void {
       return;
     }
     if (msg.type === "frame") {
-      const payload = new Uint8Array(msg.payload);
+      displayInterval = msg.displayIntervalMs ?? 1000 / 120;
+      const payload = msg.payload;
       const codecString = msg.isKey ? streamCodecString(msg.codec, payload) : undefined;
       const submit = (dec: VideoDecoder | null) => {
         if (!dec || dec !== decoder || dec.state !== "configured") return;
@@ -285,15 +310,18 @@ function bootstrapWorkerScope(): void {
         if (dec.decodeQueueSize >= MAX_WORKER_QUEUE) {
           post({ type: "dropped", count: 1 });
           waitKey = true;
+          recoverWhenDrained(dec);
           return;
         }
         if (waitKey) {
           if (!msg.isKey) {
             post({ type: "dropped", count: 1 });
-            if (dec.decodeQueueSize <= WORKER_RECOVERY_QUEUE) requestKey("loss");
+            if (!dec.ondequeue && recoveryTimer === undefined && dec.decodeQueueSize <= WORKER_RECOVERY_QUEUE)
+              requestKey();
             return;
           }
           waitKey = false;
+          clearRecovery();
         }
         const tsUs = Math.max(msg.captureTsUs || msg.frameSeq * 16_667, lastTsUs + 1);
         lastTsUs = tsUs;
@@ -364,9 +392,11 @@ export interface OffscreenDecodeBridge {
     frameSeq: number;
     geometryEpoch: number;
     captureTsUs: number;
+    displayIntervalMs?: number;
     isKey: boolean;
     isConfigChange: boolean;
     payload: Uint8Array;
+    transferable?: boolean;
   }): void;
   reset(): void;
   dispose(): void;
@@ -400,7 +430,13 @@ export function createOffscreenDecodeBridge(
     worker.postMessage({ type: "init", canvas: offscreen } satisfies DecodeWorkerInbound, [offscreen]);
     return {
       pushVideoFrame(input) {
-        const copy = input.payload.slice().buffer;
+        const { payload } = input;
+        // A transferred view keeps its byte offset past the RMC2 header. Never detach a
+        // pooled receive buffer, including a subarray returned by a fragmented relay read.
+        const bytes =
+          input.transferable && payload.buffer instanceof ArrayBuffer
+            ? new Uint8Array(payload.buffer, payload.byteOffset, payload.byteLength)
+            : new Uint8Array(payload);
         worker.postMessage(
           {
             type: "frame",
@@ -410,11 +446,12 @@ export function createOffscreenDecodeBridge(
             frameSeq: input.frameSeq,
             geometryEpoch: input.geometryEpoch,
             captureTsUs: input.captureTsUs,
+            ...(input.displayIntervalMs !== undefined && { displayIntervalMs: input.displayIntervalMs }),
             isKey: input.isKey,
             isConfigChange: input.isConfigChange,
-            payload: copy,
+            payload: bytes,
           } satisfies DecodeWorkerInbound,
-          [copy],
+          [bytes.buffer],
         );
       },
       reset() {

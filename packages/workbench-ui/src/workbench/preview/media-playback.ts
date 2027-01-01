@@ -10,45 +10,52 @@ export function playbackSource(kind: "audio" | "video", hasAudio = true) {
   return Source?.isTypeSupported?.(mime) ? { Source, mime, managed: Source === managed } : null;
 }
 
-// Both functions are also embedded in the offline GenUI frame. Keep them self-contained.
-// Native timeupdate is too sparse for short clips. Only move the rail between
-// updates, leaving React, labels and buffered-range reads at the native cadence.
+// Also embedded in the GenUI frame. Keep the runtime functions self-contained.
+// Labels and buffered ranges stay at native cadence. Paint the exact final
+// position before stopping the animation, including while stalled or seeking.
 export function followVideoProgress(video: HTMLVideoElement, rail: HTMLElement) {
+  const events = new AbortController();
+  const { signal } = events;
   let frame: number | undefined;
+  function sync() {
+    const { currentTime, duration } = video;
+    if (Number.isFinite(duration) && duration > 0 && Number.isFinite(currentTime)) {
+      rail.style.setProperty("--playing-position", `${Math.max(0, Math.min(100, (100 * currentTime) / duration))}%`);
+    } else rail.style.removeProperty("--playing-position");
+  }
   function stop() {
     if (frame !== undefined) cancelAnimationFrame(frame);
     frame = undefined;
-    rail.style.removeProperty("--playing-position");
+    sync();
   }
   function paint() {
-    if (!video.isConnected || video.paused || video.ended || video.seeking) {
-      stop();
-      return;
-    }
-    if (Number.isFinite(video.duration) && video.duration > 0) {
-      rail.style.setProperty("--playing-position", `${(100 * video.currentTime) / video.duration}%`);
-    }
-    frame = requestAnimationFrame(paint);
+    frame = undefined;
+    sync();
+    if (video.isConnected && !video.paused && !video.ended && !video.seeking) frame = requestAnimationFrame(paint);
   }
   function start() {
     if (frame === undefined) paint();
   }
-  video.addEventListener("playing", start);
-  video.addEventListener("pause", stop);
-  video.addEventListener("waiting", stop);
-  video.addEventListener("seeking", stop);
-  if (!video.paused) start();
+  for (const event of ["playing", "seeked"]) video.addEventListener(event, start, { signal });
+  for (const event of ["pause", "waiting", "seeking", "ended", "emptied", "error"])
+    video.addEventListener(event, stop, { signal });
+  for (const event of ["timeupdate", "durationchange"]) video.addEventListener(event, sync, { signal });
+  start();
   return () => {
+    events.abort();
     stop();
-    video.removeEventListener("playing", start);
-    video.removeEventListener("pause", stop);
-    video.removeEventListener("waiting", stop);
-    video.removeEventListener("seeking", stop);
+    rail.style.removeProperty("--playing-position");
   };
 }
 
+export interface VideoPreviewParts {
+  partSeconds: number;
+  duration: number;
+  read(index: number, signal: AbortSignal): Promise<ArrayBuffer | undefined>;
+}
+
 export function attachMediaParts(
-  media: HTMLMediaElement,
+  media: HTMLMediaElement & { previewParts?: VideoPreviewParts },
   source: MediaSource,
   mime: string,
   playback: FilePlayback,
@@ -70,7 +77,34 @@ export function attachMediaParts(
   const cacheLimit = 4;
   let buffer: SourceBuffer | undefined;
   let stopped = false;
-  let ended = false;
+
+  // A single dropped response should not tear down the decoder or invalidate
+  // already buffered parts. Backoff belongs to the seek window too.
+  const read = async (index: number, signal: AbortSignal) => {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await playback.readPart(index, signal);
+      } catch (err) {
+        const status = (err as { status?: number } | null)?.status;
+        if (
+          signal.aborted ||
+          attempt >= 2 ||
+          (status && status >= 400 && status < 500 && status !== 408 && status !== 429)
+        )
+          throw err;
+        await new Promise<void>((resolve) => {
+          const done = () => {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", done);
+            resolve();
+          };
+          const timer = setTimeout(done, 250 * (attempt + 1));
+          signal.addEventListener("abort", done, { once: true });
+        });
+        signal.throwIfAborted();
+      }
+    }
+  };
   const pending = new Map<number, AbortController>();
   const ready = new Map<number, ArrayBuffer>();
   const cache = new Map<number, ArrayBuffer>();
@@ -86,7 +120,35 @@ export function attachMediaParts(
       cache.delete(oldest.value);
     }
   };
+  // A thumbnail may use a spare read slot, but must never queue ahead
+  // of playback or cancel a part requested by the primary decoder.
+  let thumbnail: AbortController | undefined;
+  const previewParts: VideoPreviewParts = {
+    partSeconds,
+    duration,
+    async read(index, signal) {
+      if (stopped || signal.aborted || index < 0 || index > last) return;
+      const cached = cache.get(index);
+      if (cached) return cached;
+      if (pending.has(index) || pending.size >= maxConcurrentReads || thumbnail) return;
+      const controller = new AbortController();
+      thumbnail = controller;
+      const abort = () => controller.abort();
+      signal.addEventListener("abort", abort, { once: true });
+      try {
+        const bytes = await playback.readPart(index, controller.signal);
+        if (controller.signal.aborted || stopped) return;
+        remember(index, bytes);
+        return bytes;
+      } finally {
+        signal.removeEventListener("abort", abort);
+        if (thumbnail === controller) thumbnail = undefined;
+      }
+    },
+  };
+  if (mime.startsWith("video/")) media.previewParts = previewParts;
   const cancel = () => {
+    thumbnail?.abort();
     for (const controller of pending.values()) controller.abort();
     pending.clear();
     ready.clear();
@@ -104,6 +166,7 @@ export function attachMediaParts(
   };
   const stop = () => {
     stopped = true;
+    if (media.previewParts === previewParts) delete media.previewParts;
     cancel();
     source.removeEventListener("sourceopen", open);
     source.removeEventListener("startstreaming", pump);
@@ -152,9 +215,10 @@ export function attachMediaParts(
           }
         }
         if (firstMissing < 0) {
-          if (!ended && end === last && contains(ranges, probeTime(last)) && pending.size === 0 && ready.size === 0) {
-            ended = true;
-            if (source.readyState === "open") source.endOfStream();
+          // Evicting old ranges can reopen a previously ended MediaSource. Use
+          // its current state so playback still finishes after the last trim.
+          if (source.readyState === "open" && end === last && pending.size === 0 && ready.size === 0) {
+            source.endOfStream();
           }
           continue;
         }
@@ -174,7 +238,6 @@ export function attachMediaParts(
             buffer.appendWindowStart = 0;
             buffer.appendWindowEnd = start + partSeconds + 0.001;
             buffer.appendWindowStart = Math.max(0, start - 0.001);
-            ended = false;
             buffer.appendBuffer(next);
           } catch {
             decodeError();
@@ -189,9 +252,10 @@ export function attachMediaParts(
             ready.set(index, cachedPart);
             continue;
           }
+          thumbnail?.abort();
           const controller = new AbortController();
           pending.set(index, controller);
-          void playback.readPart(index, controller.signal).then(
+          void read(index, controller.signal).then(
             (bytes) => {
               if (controller.signal.aborted || stopped) return;
               pending.delete(index);
@@ -226,7 +290,7 @@ export function attachMediaParts(
       decodeError();
     }
   };
-  const events = ["play", "pause", "seeking", "timeupdate", "waiting"];
+  const events = ["play", "pause", "seeking", "timeupdate", "waiting", "ratechange"];
   for (const event of events) media.addEventListener(event, pump);
   source.addEventListener("sourceopen", open);
   source.addEventListener("startstreaming", pump);

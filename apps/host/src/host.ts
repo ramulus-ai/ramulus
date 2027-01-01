@@ -1,3 +1,4 @@
+import { materializePinnedSkill, skillHistory } from "./application/library/skill-history.ts";
 // Host composition: storage, vault, profiles, auth sessions, executors, built-in engine, runtime, terminals and access.
 
 import { existsSync, mkdirSync } from "node:fs";
@@ -11,6 +12,7 @@ import {
   stripNativeSyncPathEnv,
 } from "@ramulus/agents";
 import {
+  type AccountPool,
   type Agent,
   type AgentAdapter,
   type AttentionKind,
@@ -26,15 +28,19 @@ import {
   HostConnections,
   type HostRoute,
   type Item,
+  instructionSetOrder,
   isAllBuiltinSkillsEnabled,
   isBlockingQuestion,
   type LibraryMcp,
   libraryProfileExecutor,
   type NativeSessionSummary,
   normalizePersistedHostConnections,
+  PLUGIN_HOME,
   resolveLibraryTarget,
   type Snapshot,
+  type SnapshotGroup,
   sortByExecutorOrder,
+  verifiedNativePin,
   type Workspace,
   type WorkspaceTree,
 } from "@ramulus/core";
@@ -56,7 +62,7 @@ import {
   type PtyHolderStatus,
   parsePtyHolderMode,
 } from "@ramulus/host-service/pty-holder";
-import { ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
+import { formatPluginActionHints, ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
 import { AccountPoolService } from "./agents/account-pools.ts";
 import { AgentHolderClient } from "./agents/agent-holder-client.ts";
 import { CommandOutputHub } from "./agents/command-output-hub.ts";
@@ -69,6 +75,7 @@ import { AgentAccessService } from "./application/agents/access.ts";
 import { AuthResolver } from "./application/agents/auth-resolver.ts";
 import { AgentAuthService } from "./application/agents/auth-service.ts";
 import { AutoResumeCoordinator, type AutoResumeOverrides } from "./application/agents/auto-resume.ts";
+import { repairCodexSubagents } from "./application/agents/codex-subagent-repair.ts";
 import { collectWorkspaceEnvContext } from "./application/agents/env-context.ts";
 import { Executors } from "./application/agents/executors.ts";
 import { OrchestrationService } from "./application/agents/orchestration.ts";
@@ -81,7 +88,7 @@ import { DataPortabilityService } from "./application/data-portability.ts";
 import { ConversationSearchIndexer } from "./application/history/indexer.ts";
 import { HistoryService } from "./application/history/service.ts";
 import { LibraryCatalogService, resolveEntryResource, resolveInstructionText } from "./application/library/catalog.ts";
-import { ComposioService } from "./application/library/composio.ts";
+import { COMPOSIO_PROXY_ORIGINS, ComposioService } from "./application/library/composio.ts";
 import { McpHealthService } from "./application/library/mcp-health.ts";
 import { McpMarketService } from "./application/library/mcp-market.ts";
 import { McpOAuthService } from "./application/library/mcp-oauth.ts";
@@ -93,6 +100,9 @@ import { LibraryPluginService } from "./application/library/plugins.ts";
 import { SkillStoreService } from "./application/library/skill-store.ts";
 import { SkillsSourceService } from "./application/library/skills-source.ts";
 import { NotificationService, type RecordNotificationInput } from "./application/notifications.ts";
+import { agentPluginSource, resolvePluginFollowUp } from "./application/plugins/agent-source.ts";
+import { pluginPreview } from "./application/plugins/preview.ts";
+import { PluginService } from "./application/plugins/service.ts";
 import type { GitCloneRunner, WorkspaceDirectory } from "./application/ports.ts";
 import { Scheduler, type SchedulerOptions } from "./application/scheduling/scheduler.ts";
 import { SpecService } from "./application/spec/service.ts";
@@ -102,7 +112,7 @@ import { WorktreeDiscoveryService } from "./application/worktree-discovery.ts";
 import { Auth, loadToken } from "./auth.ts";
 import { BrowserCoordinator } from "./browser/coordinator.ts";
 import type { BrowserDriver } from "./browser/driver.ts";
-import { ComputerCoordinator } from "./computer/coordinator.ts";
+import { ComputerCoordinator, type ComputerCoordinatorOptions } from "./computer/coordinator.ts";
 import { PersistentIpcClient } from "./computer/ipc-client.ts";
 import { MediaBroker } from "./computer/media-broker.ts";
 import { type HostConfig, type ResolvedHostConfig, resolveHostConfig } from "./config.ts";
@@ -112,8 +122,13 @@ import { createHostIdentity } from "./connections/identity.ts";
 import { PeerHostManager, type PeerHostManagerOptions } from "./connections/peers.ts";
 import { buildRedactedNotificationCopy, PushNotificationService } from "./connections/push.ts";
 import { RemoteAccessService, type RemoteAccessServiceOptions } from "./connections/remote-access.ts";
-import { workspaceInRepoFamily } from "./connections/scope.ts";
+import { allowsPeerDispatchWorkspace, workspaceInRepoFamily } from "./connections/scope.ts";
 import { HostExtensions } from "./extensions/registry.ts";
+import { type MagpieBridgeOptions, MagpieBridgeService } from "./magpie-bridge.ts";
+import { createPluginMeasurements } from "./plugins/measurements.ts";
+import { createPortableBuilder } from "./plugins/portable-builder.ts";
+import { verifyPluginSource } from "./plugins/source-policy.ts";
+import type { applyStagedEdit, stagedPluginFile } from "./plugins/staged-file.ts";
 import {
   type CliInstallServiceOptions,
   inspectCliInstallStatus,
@@ -132,13 +147,15 @@ import { SecretVault } from "./security/vault.ts";
 import { AttachmentStore } from "./storage/attachments.ts";
 import { compactLegacyToolItemsBatch } from "./storage/compaction.ts";
 import {
+  canRunRoutineFtsMaintenance,
   countPendingAgents,
   type MigrationProgressEvent,
   openDb,
-  repairFtsIndexIfCorrupt,
+  prepareFtsRepair,
   runFtsAndVacuumMaintenance,
 } from "./storage/db.ts";
 import { DocumentExtractor } from "./storage/document-extractor.ts";
+import { createHistoryCountReader, historyIndexHint, probeFtsIndexes } from "./storage/fts-integrity.ts";
 import { GenuiStore } from "./storage/genui.ts";
 import { pruneAgedPreMigrationBackups } from "./storage/migrations.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
@@ -147,11 +164,14 @@ import { SchedulingRepo } from "./storage/scheduling.ts";
 import { ToolOutputStore } from "./storage/tool-outputs.ts";
 import { runMaintenanceCheckpoint, startWalCheckpoints } from "./storage/wal-checkpoints.ts";
 import { studioRuntime } from "./studio/runtime.ts";
+import { type TeamHost, teamHost } from "./teams/host.ts";
+import type { TeamRunner } from "./teams/runner.ts";
 import { CachedFetcher } from "./util/cached-fetcher.ts";
 import { ensureHostCliShim, resolveCliEntry } from "./util/cli-shim.ts";
 import { newId } from "./util/ids.ts";
 import { LocalVoiceManager, type VoiceExecFileFn } from "./voice/stt-manager.ts";
 import type { EdgeSynthesizeFn } from "./voice/tts-service.ts";
+import type { readChanges } from "./workspace/changes.ts";
 import { invalidateChangesCache } from "./workspace/changes-cache.ts";
 import { CheckpointService } from "./workspace/checkpoints.ts";
 import {
@@ -162,6 +182,7 @@ import {
 import { GitCloneTracker, runGitClone } from "./workspace/git-clone.ts";
 import { hostGitLimiter } from "./workspace/git-limiter.ts";
 import { GitHubAvatarService } from "./workspace/github-avatar.ts";
+import { createProxyAwareFetch } from "./workspace/proxy-fetch.ts";
 import { WorkspaceServiceProxy } from "./workspace/service-proxy.ts";
 import { type ResolveHostFn, SiteIconService } from "./workspace/site-icon.ts";
 import { TerminalWsGateway } from "./workspace/terminal-ws.ts";
@@ -201,6 +222,7 @@ interface HostCaches {
 }
 
 export interface HostInstance {
+  team: TeamHost;
   config: ResolvedHostConfig;
   health: HostHealthRegistry;
   hostId: string;
@@ -230,7 +252,15 @@ export interface HostInstance {
   skillStore: SkillStoreService;
   projectSync: ProjectSyncService;
   libraryPlugins: LibraryPluginService;
+  pluginService: PluginService;
+  bindPluginWorkspace(handlers: {
+    readChanges: typeof readChanges;
+    stagedPluginFile: typeof stagedPluginFile;
+    applyStagedEdit: typeof applyStagedEdit;
+    fileOps?: import("./application/plugins/ports.ts").PluginFileOperations;
+  }): void;
   nativeSync: NativeSyncService;
+  magpie: MagpieBridgeService;
   mcpOAuth: McpOAuthService;
   mcpHealth: McpHealthService;
   mcpRouter: McpRouterService;
@@ -241,7 +271,6 @@ export interface HostInstance {
   usage: UsageAnalyticsService;
   dataPortability: DataPortabilityService;
   onLibraryChanged: () => void;
-  onLibrarySkillSaved: (entryId: string) => void;
   onLibrarySkillRemoved: (entry: import("@ramulus/core").LibraryEntry, putBack: boolean) => void;
   worktrees: WorktreeService;
   gitClones: GitCloneTracker;
@@ -309,6 +338,7 @@ export interface HostInstance {
       archivedLimit?: number;
       deferHeavy?: boolean;
       onlyDeferred?: "operator" | "scoped";
+      groups?: readonly SnapshotGroup[] | "setup";
       notificationsLimit?: number;
     },
   ): Snapshot;
@@ -330,7 +360,32 @@ export interface HostInstance {
   close(): Promise<void>;
 }
 
-export interface HostOptions {
+/** The private entry supplies these adapters together after qualification. */
+export interface PrivatePluginAdapters {
+  pluginPersonalGithub?: import("./application/plugins/sync-port.ts").PersonalGithub;
+  pluginDirectory?: import("./application/plugins/directory-port.ts").PluginDirectory;
+  pluginOperations?: import("./application/plugins/operations.ts").RegisteredOperations;
+  pluginMeasurements?: import("./application/plugins/operations.ts").PluginMeasurements;
+  pluginRegistry?: (dataDir: string) => import("./application/plugins/registry-port.ts").SourceRegistry | undefined;
+  pluginGithubSource?: import("./application/plugins/source-transfers.ts").ReadPluginGithub;
+  pluginBunRepair?: "desktop" | "self-managed";
+  pluginBun?: (options: {
+    failures: import("./application/plugins/trusted-runtime.ts").TrustedFailures;
+    dataDirectory: (installation: string, group: string) => string;
+    root: string;
+    workspace: (id: string) => string;
+  }) => import("./application/plugins/trusted-runtime.ts").TrustedRuntime;
+  pluginScripts?: import("./application/plugins/scripts.ts").PluginScriptRuntime;
+  pluginModels?: (vault: SecretVault) => import("./application/plugins/model-review.ts").ModelConnector;
+  pluginDrafts?: (
+    vault: SecretVault,
+    root: (workspace: string) => string,
+  ) => import("./application/plugins/pulls.ts").DraftConnector;
+}
+
+export interface HostOptions extends PrivatePluginAdapters {
+  loadPrivatePlugins?: (signal: AbortSignal) => Promise<PrivatePluginAdapters | undefined>;
+  teamRunner?: TeamRunner;
   loginSessionId?: string | undefined;
   adapters: AgentAdapter[];
   /** Environment for Vault, ProfileService, AuthService, and built-in engine. */
@@ -343,6 +398,8 @@ export interface HostOptions {
   runtimeManager?: RuntimeManager;
   runtimeManagerOptions?: Omit<RuntimeManagerOptions, "runtimesDir" | "env">;
   runtime?: RuntimeOptions;
+  /** Synchronous maintenance work only. Labels must never contain user data. */
+  withBlockingCall?: <T>(label: string, fn: () => T) => T;
   /** Optional overrides for Host-authoritative disconnect/restart auto-resume (e.g. deterministic tests). */
   autoResume?: AutoResumeOverrides;
   agentSoftware?: AgentSoftwareOptions;
@@ -350,12 +407,15 @@ export interface HostOptions {
     | readonly ComputerExtension[]
     | ((deps: { ipcClient: PersistentIpcClient }) => readonly ComputerExtension[]);
   computerIpc?: PersistentIpcClient;
+  /** Optional adapter factory for isolated Live transport checks. */
+  computerLiveAdapterFactory?: ComputerCoordinatorOptions["liveAdapterFactory"];
   /** Optional resolved control socket path for the native `ramulus-computer` daemon. */
   computerSocketPath?: string | null;
   /** Optional resolved media socket path for the native `ramulus-computer` daemon. */
   computerMediaSocketPath?: string | null;
   /** Optional callback to start/ensure the local `ramulus-computer` daemon on demand. */
   ensureComputerDaemon?: (signal?: AbortSignal) => Promise<boolean>;
+  isComputerDaemonStarting?: () => boolean;
   /** Optional custom Browser drivers for deterministic tests. */
   browserDrivers?: {
     desktopBridge?: BrowserDriver | null;
@@ -381,6 +441,8 @@ export interface HostOptions {
   >;
   /** Optional custom fetch for redacted push gateway delivery (used in deterministic tests). */
   pushFetch?: typeof fetch;
+  /** Injection points for the local Magpie CLI and native launcher. */
+  magpie?: MagpieBridgeOptions;
   /** Optional persistent PTY Execution Holder configuration. */
   ptyHolder?: {
     mode?: PtyHolderConfiguredMode;
@@ -519,6 +581,17 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   }
   const workspaceMetaCache = createWorkspaceMetadataCache(15_000, options.runtime?.now, 1_500);
   const repo = new Repo(db, workspaceMetaCache.read, reportCorruptRow, workspaceMetaCache.invalidate);
+  if (pluginPreview) {
+    repo.plugins.protectRestores(hostId, config.dataDir, () =>
+      health.record({
+        subsystem: "storage",
+        code: "plugin_deletion_uncertain",
+        severity: "warn",
+        repaired: false,
+        detail: "Saved plugin values are locked. Keep the Host database and its plugin deletion markers together.",
+      }),
+    );
+  }
   repo.migrateLegacyPermissionSettings();
 
   // O(1) RAM scope cache for SSE event filtering & cache invalidation without SQLite/.git I/O.
@@ -638,6 +711,11 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   let runtimeRef: AgentRuntime | null = null;
   const lastExecutorSlashFingerprint = new Map<string, string>();
   const lastExecutorAuthFingerprint = new Map<string, string>();
+  // Rotation, cooldowns and usage are observations. They must not reopen a
+  // concurrent native session after it has already claimed an eligible member.
+  const poolConfiguration = (pools: AccountPool[]) =>
+    JSON.stringify(pools.map(({ health: _health, modelCooldowns: _cooldowns, ...configuration }) => configuration));
+  let lastPoolConfiguration = poolConfiguration(repo.accountPools());
   let mcpHealthRef: McpHealthService | null = null;
   const workspaceWatcher = new WorkspaceChangesWatcher({
     resolveWorkspace: (workspaceId) => repo.workspace(workspaceId),
@@ -739,6 +817,11 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       case "bindings.updated":
       case "pools.updated":
       case "vault.updated":
+        if (ev.type === "pools.updated") {
+          const configuration = poolConfiguration(ev.pools);
+          if (configuration === lastPoolConfiguration) break;
+          lastPoolConfiguration = configuration;
+        }
         slashCommandsRef?.invalidateWorkspace();
         mcpHealthRef?.invalidate();
         runtimeRef?.invalidateAllIdleSessions();
@@ -789,8 +872,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       ...options.runtimeManagerOptions,
     });
   const getRuntimeEnv = () => runtimeManager.resolveEnv(env);
+  const vault = new SecretVault(config.dataDir, hostId, repo, env);
   const voice = new LocalVoiceManager({
     repo,
+    vault,
     modelsDir: join(config.modelsDir, "stt"),
     getEnv: getRuntimeEnv,
     ...(options.voiceFetch ? { fetchFn: options.voiceFetch } : {}),
@@ -833,7 +918,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const toolOutputs = new ToolOutputStore(config.dataDir);
   const token = loadToken(config.dataDir);
   const auth = new Auth(token, db, identity.identity);
-  const vault = new SecretVault(config.dataDir, hostId, repo, env);
   const authResolver = new AuthResolver(repo, vault);
   const runtimeEnv = getRuntimeEnv();
   const distribution = config.distribution ?? resolveRamulusDistribution(runtimeEnv);
@@ -892,6 +976,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   let cloudAccountRef: CloudAccountService | null = null;
   const remoteAccess = new RemoteAccessService({
     db,
+    identity: identity.identity,
     dataDir: config.dataDir,
     hostId,
     hostName: config.hostName,
@@ -915,6 +1000,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     return relayRoutes.length ? [...direct, ...relayRoutes] : direct;
   };
   const devices = new DeviceAccess(db, identity.identity, config.hostName, effectiveAllRoutes);
+  const team = teamHost({
+    repo,
+    identity,
+    config,
+    routes: effectiveDirectRoutes,
+    socket: env.RAMULUS_TEAM_SOCKET,
+    runner: options.teamRunner,
+  });
   const cloudAccount = new CloudAccountService({
     db,
     vault,
@@ -969,11 +1062,21 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.pushFetch ? { fetch: options.pushFetch } : {}),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
+  type ActivityNotification = Omit<RecordNotificationInput, "title" | "body" | "kind"> & {
+    kind: Exclude<RecordNotificationInput["kind"], "companion.message" | "host.alert">;
+  };
+  const recordNotification = (input: RecordNotificationInput | ActivityNotification) => {
+    // Shared native logins and delegated questions can lack an account or Agent reference.
+    // Keep the first prompt, titles and request details on their authorized surfaces.
+    if ("title" in input && (input.kind === "companion.message" || input.kind === "host.alert"))
+      return notifications.record(input);
+    return notifications.record({ ...input, ...buildRedactedNotificationCopy(input.kind) });
+  };
   const publishNotification = (
-    input: RecordNotificationInput,
+    input: ActivityNotification | (RecordNotificationInput & { kind: "companion.message" | "host.alert" }),
     opts?: { hasChoices?: boolean | undefined; skipCloudPush?: boolean | undefined },
   ) => {
-    const saved = notifications.record(input);
+    const saved = recordNotification(input);
     health.runIsolatedAsync("push", "dispatch_notification", () =>
       push.dispatchNotification(saved, { hasChoices: opts?.hasChoices }),
     );
@@ -1016,7 +1119,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
           ? repo.vaultCredential(target.credentialId)?.configRevision
           : target?.kind === "isolated_profile"
             ? repo.agentProfile(target.profileId)?.configRevision
-            : undefined;
+            : target?.kind === "account_pool"
+              ? repo.accountPool(target.poolId)?.configRevision
+              : undefined;
       return JSON.stringify([custom?.updatedAt, binding?.id, binding?.updatedAt, revision]);
     },
     managedRoot: agentSoftwareRoot(config.dataDir),
@@ -1033,12 +1138,13 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
     }),
     resolveProbeOptions: (id) => {
-      const launch = authResolver.resolveForTarget({ workspaceId: "", executor: id }, null);
+      const launch = authResolver.resolveForProbe(id);
       const env = Object.keys(launch.env).length > 0 ? { ...getRuntimeEnv(), ...launch.env } : undefined;
       const extraArgs = launch.extraArgs.length > 0 ? launch.extraArgs : undefined;
       const binaryOverride = launch.binaryOverride ?? undefined;
-      if (!env && !extraArgs && !binaryOverride) return undefined;
+      if (!env && !extraArgs && !binaryOverride && !launch.resolvedProfileId) return undefined;
       return {
+        ...(launch.resolvedProfileId ? { isolatedProfile: true } : {}),
         ...(env ? { env } : {}),
         ...(extraArgs ? { extraArgs } : {}),
         ...(binaryOverride ? { binaryOverride } : {}),
@@ -1065,6 +1171,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   customAgentsRef = customAgents;
+  authResolver.setExecutorInfo((id) => executors.info(id));
   authResolver.setCustomApiKeyEnvVarResolver((id) => customAgents.getCustomApiKeyEnvVar(id));
   health.runIsolated("startup", "custom_agents_hydrate", () => customAgents.hydrateOnStart());
   const profileCatalog = new ProfileCatalog();
@@ -1088,6 +1195,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const getLocalHostBaseUrl = () =>
     boundPort > 0 ? `http://${config.host === "0.0.0.0" ? "127.0.0.1" : config.host}:${boundPort}` : null;
   const skillStore = new SkillStoreService(config.dataDir);
+  repo.skillHistory = skillHistory(skillStore);
   const gitClones = new GitCloneTracker({
     emit: (ev) => repo.delta(ev),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
@@ -1121,12 +1229,19 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     getHostBaseUrl: getLocalHostBaseUrl,
   });
+  const stopPluginTurns = nativeSync.watchPluginTurns();
   const projectSync = nativeSync.projectSync;
-  const mcpOAuth = new McpOAuthService(repo, vault, options.runtime?.now, getRuntimeEnv, () => "system");
+  const magpie = new MagpieBridgeService({ env: getRuntimeEnv, ...options.magpie });
+  const mcpFetch = createProxyAwareFetch({
+    getEnv: getRuntimeEnv,
+    proxyOrigins: COMPOSIO_PROXY_ORIGINS,
+  });
+  const mcpOAuth = new McpOAuthService(repo, vault, options.runtime?.now, getRuntimeEnv, () => "system", mcpFetch);
   const mcpHealth = new McpHealthService({
     repo,
     vault,
     oauth: mcpOAuth,
+    httpFetch: mcpFetch,
     env: getRuntimeEnv,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
@@ -1140,16 +1255,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       }
     });
   };
-  const onLibrarySkillSaved = (entryId: string) => {
-    const saved = repo.libraryEntry(entryId);
-    if (saved && saved.resource.kind === "skill") {
-      try {
-        skillStore.syncFromResource(saved.resource);
-      } catch {
-        // non-fatal disk sync
-      }
-    }
-  };
   const onLibrarySkillRemoved = (entry: import("@ramulus/core").LibraryEntry, putBack: boolean) => {
     void nativeSync.putBackSkillOnRemove(entry, putBack).catch(() => undefined);
   };
@@ -1157,6 +1262,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     repo,
     vault,
     oauth: mcpOAuth,
+    httpFetch: mcpFetch,
     mcpHealth,
     getHostBaseUrl: getLocalHostBaseUrl,
     dataDir: config.dataDir,
@@ -1166,7 +1272,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     env: getRuntimeEnv,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
-  const mcpMarket = new McpMarketService(repo);
+  const mcpMarket = new McpMarketService(repo, { getEnv: getRuntimeEnv });
   const skillsSource = new SkillsSourceService(
     repo,
     options.runtime?.now,
@@ -1213,6 +1319,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const agentAccess = new AgentAccessService({
     repo,
     hostId,
+    dataEpoch,
     hostName: config.hostName,
     hostOrigin,
     agentSocketPath: () => agentSocketPath,
@@ -1248,6 +1355,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   const composio = new ComposioService({
+    fetchImpl: mcpFetch,
     repo,
     vault,
     mcpOAuth,
@@ -1317,8 +1425,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         {
           cachePath: join(config.dataDir, "software-check-cache.json"),
           activeRunsFor: (id) => runtime.activeRunCountForExecutor(id),
-          resolveBinaryOverride: (id) =>
-            authResolver.resolveForTarget({ workspaceId: "", executor: id }, null).binaryOverride ?? null,
+          resolveBinaryOverride: (id) => authResolver.resolveForProbe(id).binaryOverride ?? null,
           onEvent: (ev) => repo.delta(ev),
           ...agentSoftwareOptions,
           env: runtimeManager.resolveEnv(agentSoftwareOptions.env),
@@ -1334,17 +1441,33 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       )
     : null;
 
-  const profiles = new ProfileService(config.dataDir, repo, executors, getRuntimeEnv, vault);
+  const profiles = new ProfileService(config.dataDir, repo, executors, getRuntimeEnv, vault, (id) =>
+    usage.beginProfileQuotaProbe(id),
+  );
   const accountPools = new AccountPoolService({
     repo,
     profiles,
     vault,
     executors,
-    onNativeRateLimit: (executor, rateLimits) => usage.seedExecutorRateLimit(executor, rateLimits),
-    onProbeComplete: () => usage.invalidateQuotas(),
+    beginNativeQuotaProbe: (executor) => usage.beginNativeQuotaProbe(executor),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
   authResolver.setAccountPoolService(accountPools);
+  authResolver.setSharedLoginResolver((executor) => {
+    const accounts = executors
+      .info(executor)
+      ?.auth?.accounts.filter((account) => account.source === "native_store" && account.isActive);
+    return accounts?.length === 1 ? accounts[0] : undefined;
+  });
+  authResolver.setNativePinResolver((executor) => {
+    const auth = executors.adapter(executor)?.auth;
+    if (!auth?.pinAccount) return undefined;
+    return (target) => {
+      const match = verifiedNativePin(executors.info(executor), target, Date.now());
+      if (!match || match.status === "rate_limited") return null;
+      return auth.pinAccount?.(target) ?? null;
+    };
+  });
   const profileDiscovery = new ProfileDiscoveryService({
     repo,
     baseEnv: getRuntimeEnv,
@@ -1529,9 +1652,30 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const computer = new ComputerCoordinator({
     repo,
     ipc: computerIpc,
+    liveAdapterFactory: options.computerLiveAdapterFactory,
     isAgentWorkspaceVisible: (principal, workspaceId) => agentAccess.workspaceVisible(principal, workspaceId),
+    canContinueLiveAction: (prior) => {
+      const current = agentAccess.principalForAgent(prior.agentId);
+      return (
+        !!current &&
+        current.permissionMode === prior.permissionMode &&
+        current.workspaceId === prior.workspaceId &&
+        current.rootAgentId === prior.rootAgentId &&
+        agentAccess.canActComputer(current)
+      );
+    },
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     ...(options.ensureComputerDaemon ? { ensureDaemon: options.ensureComputerDaemon } : {}),
+    ...(options.isComputerDaemonStarting ? { isDaemonStarting: options.isComputerDaemonStarting } : {}),
+    ...(process.platform === "linux" && env.RAMULUS_COMPUTER_AUTOSTART === "0"
+      ? {
+          startupBlocker:
+            /^(?:unix)?:\d+(?:\.\d+)?$/.test(env.DISPLAY ?? "") ||
+            (env.RAMULUS_COMPUTER_ENABLE_WAYLAND === "1" && env.WAYLAND_DISPLAY?.trim())
+              ? "disabled"
+              : "no-display",
+        }
+      : {}),
     probeFallback: async (signal, opts) => {
       const ext = extensions.computer();
       if (!ext) {
@@ -1602,10 +1746,258 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     void browser.closeByAgent(agentId, { taskOnly: true }).catch(() => {});
     void computer.closeByAgent(agentId, { taskOnly: true }).catch(() => {});
   };
+  // These stateless workspace handlers are replaced with the HTTP application.
+  // Keep live jobs, leases, storage and authorization in the stable Host kernel.
+  let activeWorkspaceHandlers: Parameters<HostInstance["bindPluginWorkspace"]>[0] | undefined;
+  const workspaceHandlers = () => {
+    if (!activeWorkspaceHandlers) throw Error("scope_changed");
+    return activeWorkspaceHandlers;
+  };
   const schedulingRepo = new SchedulingRepo(db, repo, reportCorruptRow);
+  const workspaceRoot = (workspace: string) => {
+    const ws = repo.workspace(workspace);
+    if (!ws || ws.hostId !== hostId || ws.archived) throw Error("scope_changed");
+    const dir = resolveWorkspaceDirectory(ws.path);
+    if (dir.status !== "available") throw Error("scope_changed");
+    return dir.path;
+  };
+  type PluginOptions = import("./application/plugins/context.ts").PluginOptions;
+  const pluginAdapters = (adapters: PrivatePluginAdapters): Partial<PluginOptions> & Pick<PluginOptions, "build"> => {
+    const build = createPortableBuilder(adapters.pluginScripts?.runtime);
+    if (!adapters.pluginScripts) return { build };
+    const strictWorkspaceRoot = (workspace: string) => {
+      const path = workspaceRoot(workspace);
+      if (repo.workspace(workspace)?.path !== path) throw Error("scope_changed");
+      return path;
+    };
+    return {
+      build,
+      scripts: adapters.pluginScripts,
+      workspaceRoot,
+      ...(adapters.pluginDirectory ? { directory: adapters.pluginDirectory } : {}),
+      measurements: adapters.pluginMeasurements ?? createPluginMeasurements(browser, computer),
+      ...(adapters.pluginOperations ? { operations: adapters.pluginOperations } : {}),
+      ...(adapters.pluginPersonalGithub ? { personalGithub: adapters.pluginPersonalGithub } : {}),
+      ...(adapters.pluginGithubSource ? { readGithub: adapters.pluginGithubSource } : {}),
+      registry: adapters.pluginRegistry?.(config.dataDir),
+      ...(adapters.pluginModels ? { models: adapters.pluginModels(vault) } : {}),
+      ...(adapters.pluginDrafts ? { pulls: adapters.pluginDrafts(vault, strictWorkspaceRoot) } : {}),
+      ...(adapters.pluginBunRepair && !adapters.pluginBun ? { pluginBunRepair: adapters.pluginBunRepair } : {}),
+      ...(adapters.pluginBun
+        ? {
+            trusted: adapters.pluginBun({
+              failures: {
+                read(workspace, id) {
+                  const row = repo.plugins.record(workspace, "hostBudget", id);
+                  if (!row) return [];
+                  if (
+                    !Array.isArray(row.data) ||
+                    row.data.length > 3 ||
+                    !row.data.every((n) => Number.isSafeInteger(n))
+                  )
+                    throw Error("isolation_unavailable");
+                  return row.data as number[];
+                },
+                save(workspace, id, data) {
+                  repo.write(() => repo.plugins.saveRecord({ workspace, id, kind: "hostBudget", owner: "*", data }));
+                },
+              },
+              dataDirectory: (installation, group) => repo.plugins.runtimeDirectory(installation, group),
+              root: join(config.dataDir, "plugin-runtimes", "bun"),
+              workspace: workspaceRoot,
+            }),
+          }
+        : {}),
+      gitStage: true,
+      async applySelectedEdit(workspace, patch, diff, check, signal, offerStage) {
+        const path = strictWorkspaceRoot(workspace);
+        const plan = await workspaceHandlers().applyStagedEdit(
+          path,
+          patch,
+          diff,
+          () => {
+            if (repo.workspace(workspace)?.path !== path) throw Error("scope_changed");
+            check();
+          },
+          signal,
+          offerStage,
+        );
+        invalidateWorkspaceCaches(path);
+        invalidateChangesCache(path);
+        const paths = [patch.path];
+        const affected = workspaceWatcher.acknowledgeMutation(workspace, paths, "file_api");
+        specs.syncInRepoSpecsForWorkspace(workspace, paths);
+        repo.delta({
+          type: "workspace.changes.dirty",
+          workspaceId: workspace,
+          reason: "file_api",
+          ...(affected ? { paths: affected } : {}),
+          at: Date.now(),
+        });
+        if (!plan) return;
+        return {
+          ...plan,
+          async apply(verify, signal) {
+            await plan.apply(() => {
+              if (strictWorkspaceRoot(workspace) !== path) throw Error("scope_changed");
+              verify();
+            }, signal);
+            invalidateWorkspaceCaches(path);
+            invalidateChangesCache(path);
+            repo.delta({
+              type: "workspace.changes.dirty",
+              workspaceId: workspace,
+              reason: "git",
+              paths,
+              at: Date.now(),
+            });
+          },
+        };
+      },
+      async readSelectedFile(workspace, path, scope, signal) {
+        return workspaceHandlers().stagedPluginFile(strictWorkspaceRoot(workspace), path, scope, signal);
+      },
+    };
+  };
+  const pluginOptions: PluginOptions = {
+    ...(pluginPreview
+      ? {
+          scheduling: schedulingRepo,
+          isolateTurnHook: (task: () => void) => health.runIsolated("plugins", "turn_hook_changed", task),
+        }
+      : {}),
+    repo,
+    hostId,
+    dataEpoch,
+    watchAgent: (id, check) => agentAccess.watchSession(id, check),
+    watchBrowser: (hash, stop) => auth.watchBrowserSession(hash, stop),
+    watchDevice(id, stop) {
+      const grant = devices.liveGrant(id);
+      if (grant) return devices.watch(grant, stop);
+      stop();
+      return () => {};
+    },
+    recoveryWarning: () =>
+      health.record({
+        subsystem: "storage",
+        code: "plugin_recovery_failed",
+        severity: "warn",
+        repaired: false,
+        detail: "Could not verify a private plugin installation during startup.",
+      }),
+    verifySource: verifyPluginSource,
+    ...pluginAdapters(pluginPreview ? options : {}),
+    ...(options.runtime?.now ? { now: options.runtime.now } : {}),
+    resolve(id, workspace) {
+      if (!pluginPreview) return null;
+      if (workspace !== PLUGIN_HOME) {
+        const ws = repo.workspace(workspace);
+        if (!ws || ws.hostId !== hostId || ws.archived) return null;
+      }
+      if (
+        id === "local-operator" ||
+        (id.startsWith("browser:") && auth.checkSessionHash(id.slice("browser:".length)))
+      ) {
+        return {
+          id,
+          kind: "operator",
+          readOnly: false,
+          session: id,
+          ...(id.startsWith("browser:") ? { browserSession: id.slice(8) } : {}),
+        };
+      }
+      if (workspace === PLUGIN_HOME) return null;
+      if (id.startsWith("agent:")) {
+        const agentId = id.slice("agent:".length);
+        const principal = agentAccess.principalForAgent(agentId);
+        const session = agentAccess.liveSessionId(agentId);
+        if (!session || !principal || principal.scopeFence || !agentAccess.workspaceVisible(principal, workspace))
+          return null;
+        const source = agentPluginSource(repo, agentId, workspace, {
+          browser: (hash) => auth.checkSessionHash(hash),
+          agent: (caller) => agentAccess.liveSessionId(caller),
+          device: (grantId, target, input) => {
+            const grant = devices.liveGrant(grantId);
+            if (!grant?.capabilities.includes("read")) return false;
+            if (input !== "dispatch" && !grant.capabilities.includes("operate")) return false;
+            if (input === "operate")
+              return grant.scope !== "selected_workspaces" || grant.workspaceIds.includes(target);
+            return allowsPeerDispatchWorkspace({ hostId, scopeCache, resolveWorkspaceDirectory }, grant, target);
+          },
+        });
+        if (!source) return null;
+        return {
+          id,
+          session: `${session}:${source.turn}:${source.origin}`,
+          ...(source.upstream ? { upstream: source.upstream, delegation: source.origin } : {}),
+          ...(source.channel === "web" ? { browserSession: source.browserSession } : {}),
+          kind: "agent",
+          readOnly: principal.readOnly || source.readOnly,
+          ...(source.channel === "device" ? { deviceGrant: source.grant } : { channel: source.channel }),
+        };
+      }
+      const grant = devices.liveGrant(id);
+      if (
+        !grant?.capabilities.includes("read") ||
+        (grant.scope === "selected_workspaces" && !grant.workspaceIds.includes(workspace))
+      )
+        return null;
+      return { id, session: id, kind: "device", readOnly: true };
+    },
+    async readChanges(workspace, signal) {
+      const ws = repo.workspace(workspace);
+      if (!ws || ws.hostId !== hostId || ws.archived) throw new Error("Workspace unavailable");
+      const root = resolveWorkspaceDirectory(ws.path);
+      if (root.status !== "available" || root.path !== ws.path) throw new Error("Workspace unavailable");
+      return (
+        await workspaceHandlers().readChanges(ws.path, signal, caches.workspaceMutationEpoch(ws.path), {
+          fresh: true,
+          env: runtimeManager.resolveEnv(),
+        })
+      ).files;
+    },
+  };
+  const load = options.loadPrivatePlugins;
+  if (pluginPreview && load && !options.pluginScripts) {
+    pluginOptions.prepareRuntime = async (signal) => {
+      try {
+        const adapters = await load(signal);
+        if (!signal.aborted && adapters?.pluginScripts) {
+          const qualified = pluginAdapters(adapters);
+          pluginOptions.build.close?.();
+          Object.assign(pluginOptions, qualified);
+        }
+      } catch {
+        if (!signal.aborted)
+          health.record({
+            subsystem: "plugins",
+            code: "plugin_runtime_unavailable",
+            severity: "warn",
+            detail: "Private plugin runtime unavailable.",
+          });
+      }
+    };
+  }
+  const pluginService = new PluginService(pluginOptions);
+  if (pluginPreview) pluginService.recover();
+  if (pluginPreview) {
+    runtime.attachPluginActionHints((agent, promptText) => {
+      try {
+        return formatPluginActionHints(
+          promptText,
+          pluginService.agentTools(`agent:${agent.id}`, agent.workspaceId, false),
+        );
+      } catch {
+        // Discovery is advisory. A transient catalog or authorization failure
+        // must never prevent the native Agent turn from being dispatched.
+        return "";
+      }
+    });
+  }
   const scheduler = new Scheduler(
     schedulingRepo,
     {
+      policyProvider: options.policyProvider,
       repo,
       runtime,
       executors,
@@ -1677,6 +2069,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       onCompanionTriggerFire: (companionId, triggerId, scheduledAt) =>
         companion.onScheduleTriggerFire?.(companionId, triggerId, scheduledAt),
       ...options.scheduling,
+      onAutomaticCompletion: (runId) => {
+        if (!pluginPreview) return;
+        health.runIsolated("plugins", "plan_completed", () => pluginService.automations.completed(runId));
+      },
+      onScheduleChanged: (workspace, schedule) => {
+        if (!pluginPreview) return;
+        health.runIsolated("plugins", "plan_changed", () => pluginService.automations.changed(workspace, schedule));
+      },
     },
   );
   const worktrees = new WorktreeService({
@@ -1759,7 +2159,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtime,
     scheduler,
     executors,
-    notifications,
+    notifications: { record: recordNotification },
     hostId,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     ...(options.autoResume ? { overrides: options.autoResume } : {}),
@@ -1815,6 +2215,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   });
   let orchestrationRef: OrchestrationService | null = null;
   const peers = new PeerHostManager({
+    relayStandby: env.RAMULUS_RELAY_STANDBY === "1",
+    responsiveDuplex: env.RAMULUS_RELAY_UPLOAD_PACING === "1",
     traversal: { endpoint: env.RAMULUS_RELAY_PEER_UDP_ENDPOINT, policy: () => remoteAccess.natTraversalSignal },
     repo,
     executors,
@@ -1844,9 +2246,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         companion.onRemoteCompanionDelegationEvent(peerHostId, delegation),
       );
     },
-    onRemoteCompanionCatalogChanged: (peerHostId) => {
-      companion.onPeerOnline(peerHostId);
-    },
+    onRemoteCompanionCatalogChanged: (peerHostId) => companion.onRemoteCompanionCatalogChanged(peerHostId),
+    onPeerOnline: (peerHostId) => companion.onPeerOnline(peerHostId),
     ...(options.peerRouteFetch ? { routeFetch: options.peerRouteFetch } : {}),
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
   });
@@ -1861,6 +2262,24 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.pushFetch ? { fetchImpl: options.pushFetch } : {}),
   });
   const orchestration = new OrchestrationService({
+    admitMessage: (agentId, text, authorityId, origin, accountAdmission) =>
+      scheduler.admitInteractive(
+        {
+          type: "agent.send",
+          commandId: newId("c"),
+          agentId,
+          mode: "queue",
+          text,
+          mentions: [],
+        },
+        authorityId,
+        null,
+        { ...(origin ? { origin } : {}), ...(accountAdmission ? { accountAdmission } : {}) },
+      ),
+    wakeCompanion: (companionId, promptText) => {
+      companion.dispatcher.enqueueMainTurn({ companionId, promptText, sourceKind: "internal_wake", priority: "P2" });
+    },
+    policyProvider: options.policyProvider,
     repo,
     executors,
     runtime,
@@ -1885,6 +2304,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   orchestrationRef = orchestration;
   health.runIsolated("startup", "peers_start", () => {
     peers.start();
+    // Locked storage gives no evidence that the operator removed any peers.
+    if (!vault.available) return;
     const pairedConnections = vault.readInternalSecret("host-connections", "state");
     if (pairedConnections) {
       const normalized = normalizePersistedHostConnections(JSON.parse(pairedConnections));
@@ -1911,21 +2332,25 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     }
   });
 
+  const hasInteractiveWork = () => runtime.hasInteractiveWork() || companion.dispatcher.getCapacityCounts().active > 0;
+  let lastMemoryPressure: MemoryPressureLevel = "normal";
+  const withBlockingCall: NonNullable<HostOptions["withBlockingCall"]> = options.withBlockingCall ?? ((_, fn) => fn());
+  const deferHistoryMaintenance = () => lastMemoryPressure !== "normal" || hasInteractiveWork();
   const historyIndexer = new ConversationSearchIndexer({
     db,
     repo,
+    hasInteractiveWork: deferHistoryMaintenance,
+    withBlockingCall,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
-    repairFts: () => {
-      const primary = repairFtsIndexIfCorrupt(db, "conv_fts");
-      const aux = repairFtsIndexIfCorrupt(db, "conv_fts_aux");
-      const needsReindex = Boolean(primary.needsReindex || aux.needsReindex);
-      const status = primary.status !== "ok" ? primary.status : aux.status !== "ok" ? aux.status : "ok";
-      const error = [primary.error, aux.error].filter(Boolean).join("; ") || undefined;
-      return { status, needsReindex, ...(error ? { error } : {}) };
+    fts: {
+      hint: () => historyIndexHint(db),
+      canRunRoutineMaintenance: () => canRunRoutineFtsMaintenance(db),
+      probe: async (signal) => prepareFtsRepair(db, await probeFtsIndexes(dbPath, signal)),
     },
     onIndexHealth(event) {
       if (event.code === "fts_repaired") {
         health.resolve("fts", "conv_fts_error");
+        health.resolve("fts", "conv_fts_repair_failed");
         health.record({
           subsystem: "fts",
           code: "conv_fts_repaired",
@@ -1950,6 +2375,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     executors,
     agentAccess,
     indexer: historyIndexer,
+    readIndexCounts: createHistoryCountReader(db),
     hostId,
     hostName: config.hostName,
     getRuntimeItems: (id) => runtime.items(id),
@@ -1969,7 +2395,21 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
 
   const lastAgentAttention = new Map<string, AttentionKind | null>();
   runtime.attachAgentHooks({
-    envForAgent: (agentId) => agentAccess.envForAgent(agentId),
+    agentAccess,
+    handoffAccess: {
+      queuedAuthority: (id) => schedulingRepo.followUpAuthority(id),
+      liveGrant: (id) => devices.liveGrant(id),
+      activeBrowser: (hash) => auth.checkSessionHash(hash),
+    },
+    envForAgent: (agentId) => {
+      const env = agentAccess.envForAgent(agentId);
+      if (pluginPreview && load && env?.RAMULUS_WORKSPACE_ID) {
+        // A slow or failed probe must never delay the Agent. Dispatch checks
+        // live availability again, including any intervening revocation.
+        void pluginService.warmAgentTools(`agent:${agentId}`, env.RAMULUS_WORKSPACE_ID).catch(() => {});
+      }
+      return env;
+    },
     launchAuthForAgent: (agent, adoption) => {
       const auth = authResolver.resolveForAgent(agent, adoption);
       const assets = repo.librarySettings().nativeAssets;
@@ -2005,6 +2445,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
           computerReady: computer.capacityTags().length > 0,
         }),
         activeInstructionSetId: settings.activeInstructionSetId,
+        instructionSets: settings.instructionSets,
         resolveRevision: (entryId, rev) => repo.libraryEntryRevision(entryId, rev),
         ...(settings.skillRouter.enabled ? { skillRouter: settings.skillRouter } : {}),
         builtinSkillsPolicy: settings.builtinSkills,
@@ -2027,7 +2468,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         if (!target.enabled) continue;
         const { resource } = resolveEntryResource(repo, entry, target);
         if (resource.kind !== "instruction" || !resource.linkedFile) continue;
-        if ((resource.setId ?? "default") !== settings.activeInstructionSetId) continue;
+        if (!instructionSetOrder(settings, agent.executor).includes(resource)) continue;
         const liveText = resolveInstructionText(resource).trim();
         const storedText = resource.text.trim();
         if (!liveText || liveText === storedText) continue;
@@ -2039,12 +2480,26 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         resolvedAdoption = { ...adoption, instructions: nextInstructions };
       }
 
-      const deduped = profileId
+      const prepared = profileId
         ? resolvedAdoption
         : nativeSync.deduplicateLaunchAdoption(agent.executor, agent.workspaceId, resolvedAdoption, {
             settings,
             entries: libraryEntries,
           }).adoption;
+      const skillDirectories: Record<string, string> = Object.create(null);
+      for (const [id, rev] of Object.entries(prepared.entryRevisions ?? {})) {
+        const saved = repo.libraryEntryRevision(id, rev);
+        if (
+          saved?.kind !== "skill" ||
+          !prepared.skills.some((s) => s.name === saved.name && s.text === saved.text && s.source !== "builtin")
+        )
+          continue;
+        if (repo.skillRevision(id, rev))
+          skillDirectories[saved.name] = materializePinnedSkill(skillStore, repo, id, rev);
+        else if (saved.assetFiles?.length || saved.hasCode)
+          throw new Error("Complete Skill files unavailable for the adopted revision");
+      }
+      const deduped = Object.keys(skillDirectories).length ? { ...prepared, skillDirectories } : prepared;
       if (deduped.servers.length === 0) return deduped;
 
       const byName = new Map(
@@ -2056,9 +2511,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       }));
 
       const baseUrl = getLocalHostBaseUrl();
-      if (!baseUrl) {
-        return { ...deduped, servers: effectiveServers };
-      }
+      // Direct launches still need local overrides and active header accounts
+      // resolved before the optional HTTP router path is considered.
+      if (!baseUrl) return { ...deduped, servers: effectiveServers };
 
       const rewriteOAuthProxy = (item: (typeof effectiveServers)[number]): (typeof effectiveServers)[number] => {
         const match = byName.get(item.name);
@@ -2123,9 +2578,18 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     onCommandsUpdated: (agent, commands) => {
       repo.delta(slashCommands.recordLive(agent, commands));
     },
+    onFollowUpAdmission: (agentId, itemId, mode, command) => {
+      if (pluginPreview)
+        resolvePluginFollowUp(repo, agentId, itemId, mode, command, (id) => agentAccess.liveSessionId(id));
+      if (mode !== "remove") repo.afterCommit(() => agentAccess.sessionChanged(agentId));
+    },
     onTurnStarted: (agentId) => {
       agentAccess.renewSession(agentId);
       orchestration.onTurnStarted(agentId);
+    },
+    onTurnSuccess: (agentId, turnId) => {
+      if (!pluginPreview) return;
+      health.runIsolated("plugins", "turn_completed", () => pluginService.automations.turnEnded(agentId, turnId));
     },
     onTurnFinished: (agentId, turn) => {
       orchestration.onTurnFinished(agentId, turn);
@@ -2137,11 +2601,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         const ag = repo.agent(agentId);
         if (ag && !ag.archived) {
           const isFailed = turn.status === "failed";
+          if (isFailed && turn.poolRecovery && scheduler.runRecordForTurn(turn.id)?.run.scheduleId) return;
           publishNotification({
             kind: isFailed ? "agent.failed" : "agent.completed",
             priority: isFailed ? "urgent" : "normal",
-            title: ag.title || "Ramulus",
-            body: isFailed ? turn.message || "" : "",
             workspaceId: ag.workspaceId,
             agentId,
             deepLink: `ramulus://agent/${encodeURIComponent(hostId)}/${encodeURIComponent(agentId)}`,
@@ -2165,28 +2628,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         if (prevAttention === "approval" || prevAttention === "question") {
           notifications.markAllRead({ agentId, groupKey: `agent.${prevAttention}:${agentId}` });
         }
-        const blockerSummary = orchestration.describeAgentBlocker(agentId);
-        if (agent.attention === "approval") {
+        if (agent.attention === "approval" || agent.attention === "question") {
           publishNotification({
-            kind: "agent.approval",
+            kind: agent.attention === "approval" ? "agent.approval" : "agent.question",
             priority: "urgent",
-            title: agent.title || "Ramulus",
-            body: blockerSummary,
             workspaceId: agent.workspaceId,
             agentId,
             deepLink: `ramulus://agent/${encodeURIComponent(hostId)}/${encodeURIComponent(agentId)}`,
-            groupKey: `agent.approval:${agentId}`,
-          });
-        } else if (agent.attention === "question") {
-          publishNotification({
-            kind: "agent.question",
-            priority: "urgent",
-            title: agent.title || "Ramulus",
-            body: blockerSummary,
-            workspaceId: agent.workspaceId,
-            agentId,
-            deepLink: `ramulus://agent/${encodeURIComponent(hostId)}/${encodeURIComponent(agentId)}`,
-            groupKey: `agent.question:${agentId}`,
+            groupKey: `agent.${agent.attention}:${agentId}`,
           });
         }
       }
@@ -2225,8 +2674,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         publishNotification({
           kind: "agent.question",
           priority: "normal",
-          title: agent.title || "Ramulus",
-          body: item.questions[0]?.prompt.slice(0, 260) ?? "",
           workspaceId: agent.workspaceId,
           agentId: agent.id,
           deepLink: `ramulus://agent/${encodeURIComponent(hostId)}/${encodeURIComponent(agent.id)}`,
@@ -2240,8 +2687,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       publishNotification({
         kind: "agent.approval",
         priority: "urgent",
-        title: session?.customTitle || session?.target.label || "Computer Session",
-        body: ev.handoff.reason,
         workspaceId: session?.workspaceId ?? null,
         agentId: session?.agentId ?? null,
         deepLink: `ramulus://computer/${encodeURIComponent(ev.sessionId)}`,
@@ -2254,8 +2699,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       publishNotification({
         kind: "agent.approval",
         priority: "urgent",
-        title: session?.customTitle || session?.title || "Browser Session",
-        body: ev.handoff.reason,
         workspaceId: session?.workspaceId ?? null,
         agentId: session?.agentId ?? null,
         deepLink: `ramulus://browser/${encodeURIComponent(ev.sessionId)}`,
@@ -2275,8 +2718,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         publishNotification({
           kind: "agent.approval",
           priority: "urgent",
-          title: asgn.title,
-          body: asgn.blockerDetail?.summary || `Awaiting ${asgn.gate} gate approval before launch`,
           workspaceId: asgn.targetHostId === hostId ? asgn.targetWorkspaceId : asgn.fromAgent.workspaceId,
           agentId: parentAgentId,
           deepLink: parentAgentId
@@ -2304,8 +2745,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
           publishNotification({
             kind: "agent.question",
             priority: "urgent",
-            title: fromAg?.title || "Delegated Agent Question",
-            body: q.question.slice(0, 260),
             workspaceId: fromAg?.workspaceId ?? q.fromAgent.workspaceId,
             agentId: fromAg?.id ?? null,
             deepLink: fromAg ? `ramulus://agent/${encodeURIComponent(hostId)}/${encodeURIComponent(fromAg.id)}` : null,
@@ -2355,12 +2794,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
           const first = recordedFailedRuns.values().next().value;
           if (first) recordedFailedRuns.delete(first);
         }
-        const sched = scheduler.schedules().find((s) => s.id === run.scheduleId);
         publishNotification({
           kind: "plan.failed",
           priority: "urgent",
-          title: sched?.title || run.title || "Scheduled Plan",
-          body: run.reason || "",
           workspaceId: run.workspaceId,
           agentId: run.agentId,
           scheduleId: run.scheduleId,
@@ -2379,7 +2815,12 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   health.runIsolated("startup", "companion_recover", () => companion.recover());
   health.runIsolated("startup", "companion_stage3", () => companion.startStage3());
   health.runIsolated("startup", "data_portability_scheduler", () => dataPortability.startScheduler());
-  health.runIsolated("startup", "runtime_recover", () => runtime.recover());
+  let wasCleanShutdown = false;
+  health.runIsolated("startup", "runtime_recover", () => {
+    wasCleanShutdown = runtime.recover().wasCleanShutdown;
+  });
+  health.runIsolated("startup", "native_plugin_delivery", () => nativeSync.recoverPluginDeliveries());
+  health.runIsolated("startup", "codex_subagent_repair", () => repairCodexSubagents(repo));
   health.runIsolated("startup", "orchestration_recover", () => orchestration.recover());
   health.runIsolated("startup", "worktrees_recover", () => worktrees.recover());
   health.runIsolated("startup", "worktrees_reconcile_missing", () => worktrees.reconcileMissingWorktrees());
@@ -2406,42 +2847,17 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       }
     }
   });
-  health.runIsolated("startup", "history_post_migration_reindex", () =>
-    historyIndexer.scheduleBackgroundReindexIfNeeded(),
-  );
+  health.runIsolated("startup", "history_maintenance", () => historyIndexer.startMaintenance(wasCleanShutdown));
   const pruneToolOutputs = () => {
     void toolOutputs
       .pruneScheduledOutputs()
       .catch((error: unknown) => console.error("[host] tool output cleanup failed:", error));
   };
-  // Stagger startup maintenance (fast FTS5 integrity checks, retention pruning, orphan GC) across separate
-  // event-loop ticks so startup never causes a multi-hundred-millisecond synchronous freeze.
+  // Keep retention and orphan cleanup independent of the background FTS scan.
   let startupGcTimer: ReturnType<typeof setTimeout> | null = null;
-  let convNeedsReindex = false;
   const startupSteps: Array<() => void> = [
-    ...(["conv_fts", "conv_fts_aux"] as const).map((ftsTable) => () => {
-      health.runIsolated("maintenance", `startup_fts_check_${ftsTable}`, () => {
-        const res = repairFtsIndexIfCorrupt(db, ftsTable, { fast: true });
-        if (res.status !== "ok") {
-          health.record({
-            subsystem: "fts",
-            code: `${ftsTable}_auto_repaired`,
-            severity: "warn",
-            repaired: true,
-            detail: `${ftsTable} ${res.status} on startup${res.error ? ` (${res.error})` : ""}`,
-          });
-        }
-        if (res.needsReindex && (ftsTable === "conv_fts" || ftsTable === "conv_fts_aux")) {
-          convNeedsReindex = true;
-        }
-      });
-    }),
     () => {
-      if (convNeedsReindex) {
-        void historyIndexer
-          .reindexAll()
-          .catch((error: unknown) => console.error("[host] startup conv_fts reindex failed:", error));
-      }
+      void historyIndexer.checkIntegrity("maintenance");
     },
     () => {
       health.runIsolated("maintenance", "startup_prune", () => {
@@ -2544,14 +2960,15 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       async () => {
         try {
-          await browser.pruneInactiveProfileCaches();
+          await browser.pruneInactiveProfileCaches({ signal: maintenanceAbort.signal });
         } catch (error) {
           console.error("[host] browser profile cache prune failed:", error);
         }
       },
       () => {
         health.runIsolated("maintenance", "compact_legacy_tool_items", () => {
-          compactLegacyToolItemsBatch(db);
+          if (!deferHistoryMaintenance() && !historyIndexer.isReindexing())
+            withBlockingCall("maintenance.compactLegacyToolItems", () => compactLegacyToolItemsBatch(db));
         });
       },
       async () => {
@@ -2560,13 +2977,15 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       () => {
         health.runIsolated("maintenance", "fts_and_vacuum", () => {
-          runFtsAndVacuumMaintenance(db);
+          if (!deferHistoryMaintenance() && !historyIndexer.isReindexing())
+            withBlockingCall("maintenance.ftsAndVacuum", () => runFtsAndVacuumMaintenance(db));
         });
+        void historyIndexer.checkIntegrity("maintenance");
       },
       () => {
         if (!walCheckpoints?.active) {
           health.runIsolated("maintenance", "wal_checkpoint", () => {
-            runMaintenanceCheckpoint(db, dbPath);
+            withBlockingCall("maintenance.walCheckpoint", () => runMaintenanceCheckpoint(db, dbPath));
           });
         }
         pruneToolOutputs();
@@ -2598,11 +3017,11 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   };
   const prune = setInterval(runStaggeredMaintenance, 10 * 60_000);
   prune.unref();
-  let lastMemoryPressure: MemoryPressureLevel = "normal";
   let memoryPressureProbeInFlight = false;
   const checkMemoryPressure = () => {
     if (memoryPressureProbeInFlight) return;
-    if (runtime.warmIdleSessionCount() === 0 && lastMemoryPressure === "normal") return;
+    if (!historyIndexer.isReindexing() && runtime.warmIdleSessionCount() === 0 && lastMemoryPressure === "normal")
+      return;
     memoryPressureProbeInFlight = true;
     void probeMemoryPressure()
       .then((snap) => {
@@ -2643,7 +3062,18 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     kind: "local",
     status: "online",
     version: HOST_VERSION,
-    compatibility: { protocol: 1, minClientProtocol: 1, features: ["preferences-v1"] },
+    compatibility: {
+      protocol: 1,
+      minClientProtocol: 1,
+      features: [
+        "preferences-v1",
+        "companion-model-pins-v1",
+        "settings-v1",
+        ...(pluginPreview ? ["plugins-v1", "plugin-activity-hints-v1"] : []),
+        // Discovery only. Runtime readiness and caller access still come from plugin capabilities.
+        ...(pluginPreview && (load || options.pluginScripts) ? ["plugin-script-loader-v1"] : []),
+      ],
+    },
     ...(config.buildSha ? { buildSha: config.buildSha } : {}),
   };
 
@@ -2724,12 +3154,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     getWatcher: () => workspaceWatcher.getDiagnostics(),
     getMemoryPressure: () => probeMemoryPressure().catch(() => null),
   });
-  eventLoopMonitor.start(
-    () =>
-      resourceTelemetry.isSampling ||
-      runtime.hasInteractiveWork() ||
-      companion.dispatcher.getCapacityCounts().active > 0,
-  );
+  eventLoopMonitor.start(() => resourceTelemetry.isSampling || hasInteractiveWork());
 
   return {
     config,
@@ -2753,6 +3178,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtimeManager,
     identity,
     devices,
+    team,
     remoteAccess,
     cloudAccount,
     push,
@@ -2769,7 +3195,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     skillStore,
     projectSync,
     libraryPlugins,
+    pluginService,
+    bindPluginWorkspace(handlers) {
+      if (!pluginPreview) return;
+      activeWorkspaceHandlers = handlers;
+      if (handlers.fileOps) pluginOptions.fileOps = handlers.fileOps;
+    },
     nativeSync,
+    magpie,
     mcpOAuth,
     mcpHealth,
     mcpRouter,
@@ -2780,7 +3213,6 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     usage,
     dataPortability,
     onLibraryChanged,
-    onLibrarySkillSaved,
     onLibrarySkillRemoved,
     worktrees,
     gitClones,
@@ -2858,6 +3290,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         archivedLimit?: number;
         deferHeavy?: boolean;
         onlyDeferred?: "operator" | "scoped";
+        groups?: readonly SnapshotGroup[] | "setup";
         notificationsLimit?: number;
       },
     ) {
@@ -2866,29 +3299,38 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       const archivedLimit = Math.max(0, Math.min(200, Math.trunc(options?.archivedLimit ?? 200)));
       const deferHeavy = options?.deferHeavy === true;
       const onlyDeferred = !deferHeavy && !!options?.onlyDeferred;
+      const groups = onlyDeferred ? options?.groups : undefined;
+      const included = (group: SnapshotGroup) => !groups || (groups !== "setup" && groups.includes(group));
+      const activity = included("activity");
+      const accounts = !deferHeavy && included("accounts");
       const notificationsLimit = options?.notificationsLimit;
       return db.transaction(() => {
         const projects = repo.projects();
         const workspaces = repo.workspaces();
-        const library = deferHeavy
+        // Credential usage references require the Library even if its body is omitted on the wire.
+        const library =
+          deferHeavy || (!included("library") && !accounts)
+            ? []
+            : health.safeSlice(
+                "library",
+                () => repo.library(),
+                () => [],
+              );
+        const assignments = !activity
           ? []
           : health.safeSlice(
-              "library",
-              () => repo.library(),
+              "assignments",
+              () => repo.snapshotAssignments(hostId, dataEpoch),
               () => [],
             );
-        const assignments = health.safeSlice(
-          "assignments",
-          () => repo.assignments(),
-          () => [],
-        );
-        const reports = deferHeavy
-          ? []
-          : health.safeSlice(
-              "reports",
-              () => (reportProjection === "all" ? repo.reports() : repo.snapshotReports(assignments)),
-              () => [],
-            );
+        const reports =
+          deferHeavy || !activity
+            ? []
+            : health.safeSlice(
+                "reports",
+                () => (reportProjection === "all" ? repo.reports() : repo.snapshotReports(assignments)),
+                () => [],
+              );
         // The only deferred consumers of the Agent list are the assignment and
         // report visibility predicates. Preserve all related IDs in the same read.
         const scopedIds = new Set<string>();
@@ -2902,7 +3344,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         const agentSlice = onlyDeferred
           ? { agents: repo.activeAgentsById(scopedIds) }
           : repo.snapshotAgents(archivedLimit);
-        const executorBindings = deferHeavy
+        const executorBindings = !accounts
           ? []
           : health.safeSlice(
               "executorBindings",
@@ -2933,13 +3375,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         return {
           seq: repo.lastSeq(),
           host,
-          executors: onlyDeferred
-            ? []
-            : health.safeSlice(
-                "executors",
-                () => executors.list(),
-                () => [],
-              ),
+          executors:
+            onlyDeferred && groups !== "setup"
+              ? []
+              : health.safeSlice(
+                  "executors",
+                  () => executors.list(),
+                  () => [],
+                ),
           projects,
           workspaces,
           ...agentSlice,
@@ -2958,13 +3401,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => scheduler.schedules(),
                 () => [],
               ),
-          runs: deferHeavy
-            ? []
-            : health.safeSlice(
-                "runs",
-                () => scheduler.recentRuns(),
-                () => [],
-              ),
+          runs:
+            deferHeavy || !activity
+              ? []
+              : health.safeSlice(
+                  "runs",
+                  () => scheduler.recentRuns(),
+                  () => [],
+                ),
           ...companionSlice,
           assignments,
           reportProjection,
@@ -3018,14 +3462,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => repo.computerSettings(),
                 () => DEFAULT_COMPUTER_SETTINGS,
               ),
-          vaultCredentials: deferHeavy
+          vaultCredentials: !accounts
             ? []
             : health.safeSlice(
                 "vaultCredentials",
                 () => vault.list({ projects, workspaces, library, executorBindings }),
                 () => [],
               ),
-          agentProfiles: deferHeavy
+          agentProfiles: !accounts
             ? []
             : health.safeSlice(
                 "agentProfiles",
@@ -3033,40 +3477,43 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
                 () => [],
               ),
           executorBindings,
-          accountPools: deferHeavy
+          accountPools: !accounts
             ? []
             : health.safeSlice(
                 "accountPools",
                 () => accountPools.list(),
                 () => [],
               ),
-          specs: deferHeavy
+          specs:
+            deferHeavy || !activity
+              ? []
+              : health.safeSlice(
+                  "specs",
+                  () => repo.specs(),
+                  () => [],
+                ),
+          notifications: !activity
             ? []
             : health.safeSlice(
-                "specs",
-                () => repo.specs(),
+                "notifications",
+                () => {
+                  if (deferHeavy && notificationsLimit !== undefined && notificationsLimit > 0) {
+                    const unread = notifications.list({ unreadOnly: true, limit: notificationsLimit }).notifications;
+                    if (unread.length >= notificationsLimit) return unread.slice(0, notificationsLimit);
+                    const recent = notifications.list({ limit: notificationsLimit }).notifications;
+                    const seen = new Set(unread.map((n) => n.id));
+                    const merged = [...unread];
+                    for (const item of recent) {
+                      if (seen.has(item.id)) continue;
+                      merged.push(item);
+                      if (merged.length >= notificationsLimit) break;
+                    }
+                    return merged;
+                  }
+                  return notifications.list({ limit: 150 }).notifications;
+                },
                 () => [],
               ),
-          notifications: health.safeSlice(
-            "notifications",
-            () => {
-              if (deferHeavy && notificationsLimit !== undefined && notificationsLimit > 0) {
-                const unread = notifications.list({ unreadOnly: true, limit: notificationsLimit }).notifications;
-                if (unread.length >= notificationsLimit) return unread.slice(0, notificationsLimit);
-                const recent = notifications.list({ limit: notificationsLimit }).notifications;
-                const seen = new Set(unread.map((n) => n.id));
-                const merged = [...unread];
-                for (const item of recent) {
-                  if (seen.has(item.id)) continue;
-                  merged.push(item);
-                  if (merged.length >= notificationsLimit) break;
-                }
-                return merged;
-              }
-              return notifications.list({ limit: 150 }).notifications;
-            },
-            () => [],
-          ),
           userPreferences: onlyDeferred
             ? null
             : health.safeSlice(
@@ -3212,6 +3659,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     runtimeItem: (agentId, itemId) => runtime.getItem(agentId, itemId),
     runtimeLiveItems: (agentId) => runtime.liveItems(agentId),
     async close() {
+      team.close();
+      magpie.web.shutdown();
       await studioRuntime(this).shutdown();
       if (startupGcTimer) {
         clearTimeout(startupGcTimer);
@@ -3227,7 +3676,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       clearInterval(memoryPressureTimer);
       stopLinkedFileWatcher?.();
       skillsSource.stop();
+      stopPluginTurns();
       libraryPlugins.stop();
+      pluginService.close();
+      auth.close();
       gitClones.cancelAll();
       await dataPortability.stopScheduler();
       unsubscribeNotificationFeed();
@@ -3278,9 +3730,11 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
         await extensions.close();
       } finally {
         try {
-          db.close();
-        } finally {
+          // A short-lived Host can shut down while the worker is still opening
+          // its WAL connection. Keep the writer alive until the worker exits.
           await walCheckpoints?.close();
+        } finally {
+          db.close();
         }
       }
       const failures = results.flatMap((result) => (result.status === "rejected" ? [result.reason] : []));

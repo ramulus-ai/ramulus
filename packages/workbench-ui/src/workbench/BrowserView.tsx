@@ -41,7 +41,7 @@ import {
 } from "./browser/BrowserDialogs.tsx";
 import { BrowserFindBar } from "./browser/BrowserFindBar.tsx";
 import { BrowserMenu } from "./browser/BrowserMenu.tsx";
-import { BrowserRemoteCanvas } from "./browser/BrowserRemoteCanvas.tsx";
+import { BrowserRemoteCanvas, type BrowserViewportHandle } from "./browser/BrowserRemoteCanvas.tsx";
 import { BrowserStartPage, type BrowserStartPageProps } from "./browser/BrowserStartPage.tsx";
 import { BrowserSurface } from "./browser/BrowserSurface.tsx";
 import { BrowserToolbar } from "./browser/BrowserToolbar.tsx";
@@ -177,7 +177,10 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
     return base;
   }, [storedTab, browserSettings, hostSession, tabKey]);
 
-  const wsId = hostSession?.workspaceId ?? wsAndRest(tabKey).ws;
+  // Only local fallback keys encode a workspace. A restored browser:<sessionId>
+  // can render before the Host has supplied its session and owning workspace.
+  const localTab = sessionId.includes(":");
+  const wsId = hostSession?.workspaceId ?? (localTab ? wsAndRest(tabKey).ws : "");
   const workspace = useVisibleHostTree((s) => s.workspaces.find((w) => w.id === wsId));
   const hasSnapshot = useVisibleHostTree((s) => s.host !== null || s.connection === "live" || s.workspaces.length > 0);
   const canSendToAgent = !!workspace && !workspace.archived;
@@ -207,6 +210,8 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
   }, []);
   const splitRef = useRef<HTMLDivElement>(null);
   const omniboxRef = useRef<HTMLInputElement>(null);
+  const [streamTools, setStreamTools] = useState<HTMLDivElement | null>(null);
+  const remoteViewport = useRef<BrowserViewportHandle>(null);
   const surfaceRef = useRef<BrowserSurfaceHandle>(null);
   const captureDockRef = useRef<BrowserCaptureDockHandle>(null);
 
@@ -458,6 +463,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
   // Discover live local dev servers through ResourceCache SWR (Host-authoritative first, Desktop local fallback)
   const discoverEnabled =
     browserSettings.discoverLocalServers &&
+    (localTab || !!hostSession) &&
     Boolean((api.host.client.discoverDevServers && wsId) || (adapter?.discoverServers && isLocalWorkspace));
   const discoverPath = isLocalWorkspace ? (workspace?.path ?? null) : null;
   const serverTags = useMemo(() => ["browser:servers"], []);
@@ -675,37 +681,25 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
     webFallback,
   ]);
 
-  // Sync Host-managed named Browser profiles into Workbench browserData so Desktop/Headless/Web/Mobile share profiles
+  // Named profiles belong to the primary Host, shared by every browser pane.
+  const listProfiles = host.client.browser?.listProfiles;
+  const profileKey = useVisibleHostTree((s) => (s.host ? `browser:profiles:${s.host.id}:${s.host.dataEpoch}` : null));
+  const { data: hostProfiles } = useHostResource(
+    host,
+    hidden || !listProfiles ? null : profileKey,
+    (signal) => listProfiles?.(signal) ?? Promise.resolve([]),
+    { staleTimeMs: 20_000 },
+  );
   useEffect(() => {
-    const listProfiles = api.host.client.browser?.listProfiles;
-    if (hidden || !listProfiles) return;
-    let cancelled = false;
-    void listProfiles()
-      .then((hostProfiles) => {
-        if (cancelled || !hostProfiles.length) return;
-        api.ui.getState().set((s) => {
-          const existingIds = new Set(s.browserData.profiles.map((p) => p.id));
-          const additions = hostProfiles
-            .filter((p) => !existingIds.has(p.id))
-            .map((p) => ({
-              id: p.id,
-              name: p.name,
-              createdAt: p.createdAt ?? Date.now(),
-            }));
-          if (!additions.length) return {};
-          return {
-            browserData: {
-              ...s.browserData,
-              profiles: [...s.browserData.profiles, ...additions],
-            },
-          };
-        });
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [api.host.client.browser?.listProfiles, api.ui, hidden]);
+    if (!hostProfiles?.length) return;
+    const { browserData, set } = api.ui.getState();
+    const existingIds = new Set(browserData.profiles.map((p) => p.id));
+    const additions = hostProfiles
+      .filter((p) => !existingIds.has(p.id))
+      .map((p) => ({ id: p.id, name: p.name, createdAt: p.createdAt ?? Date.now() }));
+    if (!additions.length) return;
+    set(() => ({ browserData: { ...browserData, profiles: [...browserData.profiles, ...additions] } }));
+  }, [api.ui, hostProfiles]);
 
   // On Web/Mobile fallback, pull a live Host screenshot only when connectStream is unavailable
   const hasRemoteLiveStream = Boolean(webFallback && hostSession && api.host.client.browser?.connectStream);
@@ -847,7 +841,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
   useEffect(() => {
     if (hidden || tab.url) return;
     const el = omniboxRef.current;
-    if (el?.closest('.pane[data-focus="true"]') && globalThis.matchMedia?.("(pointer: fine)").matches) {
+    if (el?.closest('[data-pane][data-focus="true"]') && globalThis.matchMedia?.("(pointer: fine)").matches) {
       el.focus({ preventScroll: true });
     }
   }, [hidden, tab.url]);
@@ -1347,6 +1341,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
   // Zoom, viewport, appearance, profile helpers
   const stepZoom = useCallback(
     (dir: -1 | 0 | 1) => {
+      if (remoteViewport.current) return remoteViewport.current.step(dir);
       updateTab((cur) => {
         const next = stepBrowserZoom(cur.zoom, dir);
         surfaceRef.current?.setZoom(next);
@@ -1739,7 +1734,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
       if (st.settings !== null || st.palette || st.onboarding || st.cheatsheet) return;
       if (api.overlays.hasOverlay()) return;
       const root = rootRef.current;
-      if (!root?.closest('.pane[data-focus="true"]')) return;
+      if (!root?.closest('[data-pane][data-focus="true"]')) return;
       const stageWrap = root.closest<HTMLElement>("[data-stage-active]");
       if (stageWrap && stageWrap.dataset.stageActive !== "true") return;
 
@@ -1854,7 +1849,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
     const stage = root?.closest<HTMLElement>("[data-stage-active]");
     return (
       !hidden &&
-      !!root?.closest('.pane[data-focus="true"]') &&
+      !!root?.closest('[data-pane][data-focus="true"]') &&
       (!stage || stage.dataset.stageActive === "true") &&
       state.settings === null &&
       !state.palette &&
@@ -1928,7 +1923,8 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
             nativeDesktop={nativeDesktop}
             webFallback={webFallback}
             captureMode={captureMode}
-            zoom={tab.zoom}
+            zoom={remoteViewport.current?.zoom() ?? tab.zoom}
+            streamZoom={!!remoteViewport.current}
             viewport={tab.viewport}
             {...(tab.customViewport ? { customViewport: tab.customViewport } : {})}
             rotated={!!tab.rotated}
@@ -2073,6 +2069,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
   return (
     <div ref={rootRef} className="wb-browser" data-has-page={String(!!tab.url)}>
       <BrowserToolbar
+        streamToolsRef={hasRemoteLiveStream && tab.url ? setStreamTools : undefined}
         profileId={tab.profileId}
         url={tab.url}
         favicon={tab.favicon}
@@ -2084,7 +2081,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
         devToolsErrorCount={devToolsErrorCount}
         copilotOpen={copilotOpen}
         webFallback={webFallback}
-        zoom={tab.zoom}
+        zoom={hasRemoteLiveStream ? 1 : tab.zoom}
         viewportLabel={viewportLabel}
         servers={servers}
         searchEngine={browserSettings.searchEngine}
@@ -2177,11 +2174,7 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
         </div>
       ) : null}
 
-      <div
-        ref={setBodyNode}
-        className="wbb-body"
-        data-copilot-open={canSendToAgent && copilotOpen && !isPhone ? "true" : undefined}
-      >
+      <div ref={setBodyNode} className="wbb-body">
         {!tab.url ? (
           <ConnectedBrowserStartPage
             profileId={tab.profileId}
@@ -2206,6 +2199,8 @@ export function BrowserView({ tabKey, hidden = false, paneId }: { tabKey: string
             <div className="wbb-split-main">
               {hasRemoteLiveStream && hostSession ? (
                 <BrowserRemoteCanvas
+                  toolbarHost={streamTools}
+                  viewportRef={remoteViewport}
                   session={hostSession}
                   hidden={hidden}
                   onWakeSession={() => {

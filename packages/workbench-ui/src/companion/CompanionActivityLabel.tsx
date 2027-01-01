@@ -3,6 +3,7 @@ import { useLayoutEffect } from "react";
 import { useT } from "../i18n.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
+import { MotionLabel } from "../ui/MotionLabel.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { refreshCompanionAttention } from "./companion-attention.ts";
@@ -53,9 +54,9 @@ export function CompanionActivityLabel({
       data-phase={displayPhase}
       title={milestone || undefined}
     >
-      <span key={activity || name} className="companion-activity-word ell">
+      <MotionLabel value={activity || name} className="companion-activity-word ell">
         {activity ? <ActivityLabel active={busy}>{activity}</ActivityLabel> : name}
-      </span>
+      </MotionLabel>
     </span>
   );
 }

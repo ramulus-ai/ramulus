@@ -4,6 +4,7 @@
 // chat backdrops, and full Custom Avatar Workshop (still/animated, expression packs, sprite sheet
 // grid slicer, `.rmcompanion` import/export, share codes, and Agent co-creation).
 import "./companion-dest-styles.ts";
+import { HostRequestError } from "@ramulus/client";
 import {
   COMPANION_ACCESSORIES,
   COMPANION_ACCESSORY_SLOTS,
@@ -27,6 +28,7 @@ import type {
   CompanionBackdropPreset,
   CompanionCustomAvatar,
   CompanionEyeStyle,
+  CompanionPersona,
 } from "@ramulus/core";
 import { DEFAULT_COMPANION_AVATAR_STYLE } from "@ramulus/core";
 import {
@@ -47,9 +49,12 @@ import { copyClientText, saveClientFile } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { useColorInput } from "../ui/use-color-input.ts";
+import { WizardFacts } from "../ui/Wizard.tsx";
 import { AvatarFrames } from "./AvatarFrames.tsx";
 import { CompanionAvatar, type CompanionAvatarProps, type CompanionPoseState } from "./CompanionAvatar.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
+import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
 import {
   type CustomAvatarLivePreview,
   CustomAvatarWorkshop,
@@ -77,6 +82,25 @@ const QUICK_CUSTOM_TINTS = [
 ] as const;
 
 type StudioCategory = "all" | CompanionSpeciesCategory | "custom";
+
+function DetailColorPicker({
+  label,
+  value,
+  onCommit,
+}: {
+  label: string;
+  value: string;
+  onCommit: (hex: string) => void;
+}) {
+  const picker = useColorInput(value, onCommit);
+  return (
+    <label className="companion-colorway-btn is-picker">
+      <span className="companion-swatch-circle" style={{ background: picker.value }} />
+      <span>{label}</span>
+      <input {...picker} />
+    </label>
+  );
+}
 
 // Preserve memoized portraits across gesture, name and pose changes.
 const speciesCards = COMPANION_SPECIES.map((item) => ({
@@ -152,7 +176,9 @@ function StudioCharacter({
   locale,
   previewAppearance,
   previewUrls,
+  compact,
 }: {
+  compact: boolean;
   companionId: string;
   name: string;
   locale: CompanionLocale;
@@ -167,6 +193,25 @@ function StudioCharacter({
     species.id,
     locale,
     previewAppearance.customAvatar?.patLines,
+  );
+  const poses = (
+    <fieldset className="companion-pose-bar" aria-label={t("companion.studio.title")}>
+      {POSES.map((pose) => (
+        <button
+          key={pose.id}
+          type="button"
+          className="companion-pose-pill"
+          aria-pressed={previewPose === pose.id}
+          onClick={() => setPreviewPose(pose.id)}
+        >
+          {t(pose.labelKey)}
+        </button>
+      ))}
+      <button type="button" className="companion-pose-pill is-pat" onClick={pat}>
+        <Icon name="spark" cls="xs" />
+        {t("companion.pat")}
+      </button>
+    </fieldset>
   );
   return (
     <>
@@ -187,7 +232,7 @@ function StudioCharacter({
             appearance={previewAppearance}
             previewUrls={previewUrls}
             state={previewPose}
-            size={176}
+            size={compact ? 128 : 176}
             glow
             patted={patted}
             patTier={patTier}
@@ -195,31 +240,21 @@ function StudioCharacter({
             motion="hero"
           />
         </button>
-        {bubble ? (
-          <div className="companion-pat-bubble" role="status" aria-live="polite">
-            {bubble}
-          </div>
-        ) : null}
+        <CompanionPatBubble line={bubble} />
       </div>
-      <fieldset className="companion-pose-bar" aria-label={t("companion.studio.title")}>
-        {POSES.map((pose) => (
-          <button
-            key={pose.id}
-            type="button"
-            className="companion-pose-pill"
-            aria-pressed={previewPose === pose.id}
-            onClick={() => setPreviewPose(pose.id)}
-          >
-            {t(pose.labelKey)}
-          </button>
-        ))}
-        <button type="button" className="companion-pose-pill is-pat" onClick={pat}>
-          <Icon name="spark" cls="xs" />
-          {t("companion.pat")}
-        </button>
-      </fieldset>
+      {compact ? <Disclosure summary={t("companion.custom.shape.preview")}>{poses}</Disclosure> : poses}
     </>
   );
+}
+
+type PersonaText = Pick<CompanionPersona, "name" | "tone" | "greeting">;
+
+function personaText({ name, tone, greeting }: CompanionPersona): PersonaText {
+  return { name, tone, greeting };
+}
+
+function matchesPersona(current: PersonaText | undefined, expected: PersonaText) {
+  return current?.name === expected.name && current.tone === expected.tone && current.greeting === expected.greeting;
 }
 
 export function LookStudio({ onBack }: { onBack?: () => void }) {
@@ -244,6 +279,13 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
   const [category, setCategory] = useState<StudioCategory>(hasCustomLook ? "custom" : "all");
   const [accSlotFilter, setAccSlotFilter] = useState<"all" | CompanionAccessorySlot>("all");
   const [nameInput, setNameInput] = useState(persona.name);
+  const [savingPersona, setSavingPersona] = useState(false);
+  const [reset, setReset] = useState<{
+    companionId: string;
+    species: string;
+    before: PersonaText;
+    after: PersonaText;
+  } | null>(null);
   const [customColorDraft, setCustomColorDraft] = useState<string | null | undefined>(undefined);
   const [liveCustomPreview, setLiveCustomPreview] = useState<CustomAvatarLivePreview | null>(null);
   const [optimisticAppearance, setOptimisticAppearance] = useState<{
@@ -370,16 +412,15 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
   };
 
   const applyOptimisticAppearance = useCallback(
-    (patch: Partial<CompanionAppearance>, extra?: { persona?: Partial<typeof persona> }) => {
+    (patch: Partial<CompanionAppearance>) => {
       if (!companionId) return Promise.resolve();
       const seq = ++appearanceSeqRef.current;
       setOptimisticAppearance((prev) => ({ seq, patch: { ...prev?.patch, ...patch } }));
       return configure(companionId, {
         configured: true,
         appearance: patch,
-        ...(extra?.persona ? { persona: extra.persona } : {}),
       }).then((outcome) => {
-        if (outcome.error) {
+        if (outcome.receipt?.status !== "accepted") {
           setOptimisticAppearance((cur) => (cur?.seq === seq ? null : cur));
         }
         return outcome;
@@ -412,38 +453,19 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
   const selectSpecies = (next: CompanionSpeciesDef) => {
     cancelPendingColor();
     setLiveCustomPreview(null);
-    const currentDefaultZh = species.defaultPersona["zh-CN"].name;
-    const currentDefaultEn = species.defaultPersona.en.name;
-    const isDefaultName =
-      !persona.name.trim() ||
-      persona.name === currentDefaultZh ||
-      persona.name === currentDefaultEn ||
-      persona.name === species.name["zh-CN"] ||
-      persona.name === species.name.en;
-    const isDefaultGreeting =
-      !persona.greeting.trim() ||
-      persona.greeting === species.defaultPersona["zh-CN"].greeting ||
-      persona.greeting === species.defaultPersona.en.greeting;
-    const nextPersona = next.defaultPersona[locale];
-    const personaPatch: Partial<typeof persona> = {};
-    if (isDefaultName) personaPatch.name = nextPersona.name;
-    if (isDefaultGreeting) personaPatch.greeting = nextPersona.greeting;
     const nextAccessories = next.defaultAccessoryId === "none" ? [] : [next.defaultAccessoryId];
-    void applyOptimisticAppearance(
-      {
-        speciesId: next.id,
-        colorwayId: next.defaultColorwayId,
-        accessoryId: next.defaultAccessoryId,
-        accessoryIds: nextAccessories,
-        customCoatColor: null,
-        customAccentColor: null,
-        customEyeColor: null,
-        customAvatar: null,
-        customImage: null,
-        customImageKind: null,
-      },
-      Object.keys(personaPatch).length ? { persona: personaPatch } : undefined,
-    );
+    void applyOptimisticAppearance({
+      speciesId: next.id,
+      colorwayId: next.defaultColorwayId,
+      accessoryId: next.defaultAccessoryId,
+      accessoryIds: nextAccessories,
+      customCoatColor: null,
+      customAccentColor: null,
+      customEyeColor: null,
+      customAvatar: null,
+      customImage: null,
+      customImageKind: null,
+    });
   };
 
   const selectColorway = (colorwayId: string) => {
@@ -482,14 +504,49 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
     void applyOptimisticAppearance({ backdropPreset });
   };
 
-  const applySpeciesPersona = () => {
-    if (!companionId) return;
-    const next = defaultPersonaForSpecies(species.id, locale);
-    void configure(companionId, { configured: true, persona: next }).then((outcome) => {
-      if (!outcome.error) {
-        api.overlays.toast(t("companion.studio.personaApplied", { species: species.name[locale] }), { kind: "ok" });
+  const templatePersona = personaText(defaultPersonaForSpecies(species.id, locale));
+
+  // Reset and undo only the previewed fields. Standing rules stay Host-owned
+  // even when they are edited on another device between these two actions.
+  const applySpeciesPersona = async (undo = false) => {
+    if (!companionId || !config || savingPersona) return;
+    const before = personaText(config.persona);
+    const after = undo && reset ? reset.before : templatePersona;
+    if (matchesPersona(before, after)) return;
+    if (
+      !undo &&
+      !(await api.overlays.confirm({
+        title: t("companion.studio.applyPersona", { species: species.name[locale] }),
+        body: (
+          <>
+            <WizardFacts
+              items={[
+                { label: t("companion.studio.nameLabel"), value: after.name },
+                { label: t("companion.rules.tone"), value: after.tone },
+                { label: t("companion.rules.greeting"), value: after.greeting },
+              ]}
+            />
+            <p>{t("companion.studio.keepRules")}</p>
+          </>
+        ),
+        ok: t("companion.studio.resetPersona"),
+        focusCancel: true,
+      }))
+    )
+      return;
+    if (!matchesPersona(hostStore.getState().companionConfigs?.[companionId]?.persona, before)) {
+      api.overlays.toast(t("err.conflict"), { kind: "err" });
+      return;
+    }
+    setSavingPersona(true);
+    try {
+      const outcome = await configure(companionId, { persona: after });
+      if (outcome.receipt?.status === "accepted") {
+        setReset(undo ? null : { companionId, species: species.name[locale], before, after });
       }
-    });
+    } finally {
+      setSavingPersona(false);
+    }
   };
 
   const commitName = (raw: string) => {
@@ -508,7 +565,7 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
         customImage: null,
         customImageKind: null,
       });
-      if (!outcome || outcome.error) return false;
+      if (!outcome || outcome.receipt?.status !== "accepted") return false;
       setLiveCustomPreview(null);
       return true;
     },
@@ -517,8 +574,10 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
 
   const handleApplyParametricPatch = useCallback(
     async (patch: Partial<CompanionAppearance>) => {
+      const outcome = await applyOptimisticAppearance(patch);
+      if (!outcome || outcome.receipt?.status !== "accepted") return false;
       setLiveCustomPreview(null);
-      await applyOptimisticAppearance(patch);
+      return true;
     },
     [applyOptimisticAppearance],
   );
@@ -563,13 +622,19 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
   };
 
   const handleQuickExport = async () => {
-    if (!companionId || !hostStore.client.companion?.exportAvatar) return;
+    if (!companionId || !hostStore.client.companion?.exportAvatar) {
+      api.overlays.toast(t("companion.custom.exportFailed"), { kind: "err" });
+      return;
+    }
     try {
       const { blob, filename } = await hostStore.client.companion.exportAvatar(companionId);
       const ok = await saveClientFile({ blob, filename, mimeType: "application/zip" }, api.platform);
       if (ok) api.overlays.toast(t("companion.custom.exported", { file: filename }), { kind: "ok" });
-    } catch {
-      api.overlays.toast(t("companion.custom.exportFailed"), { kind: "err" });
+    } catch (error) {
+      const missingSource = error instanceof HostRequestError && ["not_found", "invalid_input"].includes(error.code);
+      api.overlays.toast(t(missingSource ? "companion.custom.exportIncomplete" : "companion.custom.exportFailed"), {
+        kind: "err",
+      });
     }
   };
 
@@ -578,6 +643,27 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
     previewAppearance.customAvatar?.motionStyle ?? previewAppearance.motionStyle ?? "poised";
   const showAccessoriesSection =
     category !== "custom" && (!isCustomActive || Boolean(previewAppearance.customAvatar?.allowAccessories));
+
+  const motionControls = (
+    <div className="companion-motion-row">
+      <span className="companion-motion-label">{t("companion.studio.motionTitle")}</span>
+      <fieldset className="seg" aria-label={t("companion.studio.motionTitle")}>
+        {MOTION_STYLES.map((m) => (
+          <button
+            key={m.id}
+            type="button"
+            aria-pressed={activeMotionStyle === m.id}
+            onClick={() => {
+              triggerHaptic(api.platform, api.ui, "selection");
+              selectMotionStyle(m.id);
+            }}
+          >
+            {t(m.labelKey as Parameters<typeof t>[0])}
+          </button>
+        ))}
+      </fieldset>
+    </div>
+  );
 
   return (
     <StudioPose>
@@ -609,6 +695,20 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
 
       {!localLive ? <CompanionOfflineBanner message={t("companion.hostOfflineBanner")} /> : null}
 
+      {category !== "custom" && reset?.companionId === companionId && matchesPersona(config?.persona, reset.after) ? (
+        <div className="companion-studio-footer-bar" role="status">
+          <span>{t("companion.studio.personaApplied", { species: reset.species })}</span>
+          <button
+            type="button"
+            className="btn sm"
+            disabled={savingPersona}
+            onClick={() => void applySpeciesPersona(true)}
+          >
+            <Icon name="reset" cls="xs" />
+            {t("common.undo")}
+          </button>
+        </div>
+      ) : null}
       <div className="companion-studio-layout" data-custom={category === "custom" || undefined} style={stageStyle}>
         <section className="companion-studio-hero">
           <div
@@ -632,6 +732,7 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
             ) : null}
             <div className="companion-studio-spotlight" aria-hidden="true" />
             <StudioCharacter
+              compact={category === "custom"}
               companionId={companionId}
               name={persona.name}
               locale={locale}
@@ -640,99 +741,87 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
             />
           </div>
 
-          <div className="companion-studio-summary">
-            <div className="companion-studio-identity">
-              <div className="companion-studio-badges">
-                {isCustomActive ? (
-                  <span className="pill">
-                    <Icon name="sparkles" cls="xs" />
-                    {previewAppearance.customAvatar?.label || t("companion.studio.cat.custom")}
-                  </span>
-                ) : (
-                  <>
-                    <span className="pill">{species.name[locale]}</span>
+          {category !== "custom" ? (
+            <div className="companion-studio-summary">
+              <div className="companion-studio-identity">
+                <div className="companion-studio-badges">
+                  {isCustomActive ? (
                     <span className="pill">
-                      <span
-                        className="companion-swatch-dot-xs"
-                        style={{ background: previewAppearance.customCoatColor ?? colorway.swatch[0] }}
-                      />
-                      {previewAppearance.customCoatColor ? t("companion.studio.customColor") : colorway.name[locale]}
+                      <Icon name="sparkles" cls="xs" />
+                      {previewAppearance.customAvatar?.label || t("companion.studio.cat.custom")}
                     </span>
-                  </>
-                )}
-                {activeAccessories.length > 0 &&
-                (!isCustomActive || previewAppearance.customAvatar?.allowAccessories) ? (
-                  <span className="pill num">+{activeAccessories.length}</span>
-                ) : null}
+                  ) : (
+                    <>
+                      <span className="pill">{species.name[locale]}</span>
+                      <span className="pill">
+                        <span
+                          className="companion-swatch-dot-xs"
+                          style={{ background: previewAppearance.customCoatColor ?? colorway.swatch[0] }}
+                        />
+                        {previewAppearance.customCoatColor ? t("companion.studio.customColor") : colorway.name[locale]}
+                      </span>
+                    </>
+                  )}
+                  {activeAccessories.length > 0 &&
+                  (!isCustomActive || previewAppearance.customAvatar?.allowAccessories) ? (
+                    <span className="pill num">+{activeAccessories.length}</span>
+                  ) : null}
+                </div>
               </div>
-              {!isCustomActive ? <p className="companion-studio-desc">{species.desc[locale]}</p> : null}
-            </div>
 
-            <label className="companion-inline-name">
-              <span>{t("companion.studio.nameLabel")}</span>
-              <input
-                className="input"
-                value={nameInput}
-                maxLength={40}
-                onChange={(e) => setNameInput(e.target.value)}
-                onBlur={() => commitName(nameInput)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") e.currentTarget.blur();
-                }}
-              />
-            </label>
+              <label className="companion-inline-name">
+                <span>{t("companion.studio.nameLabel")}</span>
+                <input
+                  className="input"
+                  value={nameInput}
+                  maxLength={40}
+                  onChange={(e) => setNameInput(e.target.value)}
+                  onBlur={() => commitName(nameInput)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") e.currentTarget.blur();
+                  }}
+                />
+              </label>
 
-            <div className="companion-motion-row">
-              <span className="companion-motion-label">{t("companion.studio.motionTitle")}</span>
-              <fieldset className="seg" aria-label={t("companion.studio.motionTitle")}>
-                {MOTION_STYLES.map((m) => (
-                  <button
-                    key={m.id}
-                    type="button"
-                    aria-pressed={activeMotionStyle === m.id}
-                    onClick={() => {
-                      triggerHaptic(api.platform, api.ui, "selection");
-                      selectMotionStyle(m.id);
-                    }}
-                  >
-                    {t(m.labelKey as Parameters<typeof t>[0])}
+              {motionControls}
+              <div className="companion-studio-footer-bar">
+                <div className="companion-rail-preview-chip">
+                  <span className="companion-rail-preview-box">
+                    <PosePreview
+                      companionId={companionId}
+                      appearance={previewAppearance}
+                      previewUrls={liveCustomPreview?.previewUrls}
+                      size={28}
+                    />
+                  </span>
+                  <span>{t("companion.studio.railPreview")}</span>
+                </div>
+                <div className="companion-studio-footer-acts">
+                  {!isCustomActive ? (
+                    <button type="button" className="btn xs ghost" onClick={() => void handleQuickShareCopy()}>
+                      <Icon name="copy" cls="xs" />
+                      <span>{t("companion.custom.copyShareCode")}</span>
+                    </button>
+                  ) : null}
+                  <button type="button" className="btn xs ghost" onClick={() => void handleQuickExport()}>
+                    <Icon name="download" cls="xs" />
+                    <span>.rmcompanion</span>
                   </button>
-                ))}
-              </fieldset>
-            </div>
-
-            <div className="companion-studio-footer-bar">
-              <div className="companion-rail-preview-chip">
-                <span className="companion-rail-preview-box">
-                  <PosePreview
-                    companionId={companionId}
-                    appearance={previewAppearance}
-                    previewUrls={liveCustomPreview?.previewUrls}
-                    size={28}
-                  />
-                </span>
-                <span>{t("companion.studio.railPreview")}</span>
-              </div>
-              <div className="companion-studio-footer-acts">
-                {!isCustomActive ? (
-                  <button type="button" className="btn xs ghost" onClick={() => void handleQuickShareCopy()}>
-                    <Icon name="copy" cls="xs" />
-                    <span>{t("companion.custom.copyShareCode")}</span>
-                  </button>
-                ) : null}
-                <button type="button" className="btn xs ghost" onClick={() => void handleQuickExport()}>
-                  <Icon name="download" cls="xs" />
-                  <span>.rmcompanion</span>
-                </button>
-                {!isCustomActive ? (
-                  <button type="button" className="btn sm" onClick={applySpeciesPersona}>
-                    <Icon name="spark" cls="xs" />
-                    {t("companion.studio.applyPersona", { species: species.name[locale] })}
-                  </button>
-                ) : null}
+                  {!isCustomActive ? (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={!config || savingPersona || matchesPersona(config.persona, templatePersona)}
+                      onClick={() => void applySpeciesPersona()}
+                    >
+                      <Icon name="reset" cls="xs" />
+                      {t("companion.studio.resetPersona")}
+                    </button>
+                  ) : null}
+                </div>
               </div>
             </div>
-          </div>
+          ) : null}
         </section>
 
         <div className="companion-studio-tools">
@@ -858,31 +947,17 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
                       ))}
                     </fieldset>
                   </div>
-                  <div className="companion-finetune-colors">
-                    <label className="companion-colorway-btn is-picker">
-                      <span
-                        className="companion-swatch-circle"
-                        style={{ background: previewAppearance.customAccentColor ?? palette.accent }}
-                      />
-                      <span>{t("companion.studio.accentColor")}</span>
-                      <input
-                        type="color"
-                        value={previewAppearance.customAccentColor ?? palette.accent}
-                        onChange={(e) => void applyOptimisticAppearance({ customAccentColor: e.target.value })}
-                      />
-                    </label>
-                    <label className="companion-colorway-btn is-picker">
-                      <span
-                        className="companion-swatch-circle"
-                        style={{ background: previewAppearance.customEyeColor ?? palette.eye }}
-                      />
-                      <span>{t("companion.studio.eyeColor")}</span>
-                      <input
-                        type="color"
-                        value={previewAppearance.customEyeColor ?? palette.eye}
-                        onChange={(e) => void applyOptimisticAppearance({ customEyeColor: e.target.value })}
-                      />
-                    </label>
+                  <div className="companion-finetune-colors" key={companionId}>
+                    <DetailColorPicker
+                      label={t("companion.studio.accentColor")}
+                      value={previewAppearance.customAccentColor ?? palette.accent}
+                      onCommit={(customAccentColor) => void applyOptimisticAppearance({ customAccentColor })}
+                    />
+                    <DetailColorPicker
+                      label={t("companion.studio.eyeColor")}
+                      value={previewAppearance.customEyeColor ?? palette.eye}
+                      onCommit={(customEyeColor) => void applyOptimisticAppearance({ customEyeColor })}
+                    />
                     {previewAppearance.customAccentColor ||
                     previewAppearance.customEyeColor ||
                     (previewAppearance.eyeStyle && previewAppearance.eyeStyle !== "default") ? (
@@ -952,6 +1027,7 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
                 onPreviewChange={setLiveCustomPreview}
                 onApplyCustomAvatar={handleApplyCustomAvatar}
                 onApplyParametricPatch={handleApplyParametricPatch}
+                onExportPack={handleQuickExport}
                 onClearCustom={handleClearCustom}
                 onCraftWithCompanion={handleCraftWithCompanion}
               />
@@ -988,6 +1064,8 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
                 })}
               </fieldset>
             )}
+
+            {category === "custom" ? motionControls : null}
 
             {showAccessoriesSection ? (
               <section className="companion-studio-section">
@@ -1086,35 +1164,6 @@ export function LookStudio({ onBack }: { onBack?: () => void }) {
                 )}
               </div>
             </section>
-
-            {category !== "custom" ? (
-              <div className="companion-upload-card">
-                <div className="companion-upload-preview">
-                  {isCustomActive ? (
-                    <PosePreview companionId={companionId} appearance={previewAppearance} size={64} />
-                  ) : (
-                    <Icon name="sparkles" />
-                  )}
-                </div>
-                <div className="companion-upload-copy">
-                  <b>{t("companion.studio.uploadTitle")}</b>
-                  <span>{t("companion.studio.uploadDesc")}</span>
-                </div>
-                <div className="companion-upload-acts">
-                  <button
-                    type="button"
-                    className="btn sm"
-                    onClick={() => {
-                      triggerHaptic(api.platform, api.ui, "selection");
-                      setCategory("custom");
-                    }}
-                  >
-                    <Icon name="sparkles" cls="xs" />
-                    <span>{t("companion.custom.openWorkshop")}</span>
-                  </button>
-                </div>
-              </div>
-            ) : null}
           </section>
         </div>
       </div>

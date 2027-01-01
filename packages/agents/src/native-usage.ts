@@ -6,12 +6,12 @@ import { existsSync } from "node:fs";
 import { access, readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { UsageQuotaWindow } from "@ramulus/core";
-import { parseAgyDirArgs } from "./internal/acp-discovery.ts";
+import { parseAgyDirArgs, parseAgyWorkspaceUris } from "./internal/acp-discovery.ts";
 import { nativeAcpDb } from "./internal/acp-session-db.ts";
 import { MAX_LINE_BYTES, readJsonlHead, readJsonlTail, streamJsonlLines } from "./internal/bounded-jsonl.ts";
 import { arr, type JsonObject, num, obj, parseLine, redact, str } from "./internal/json.ts";
+import { codexQuotaScope, quotaModels } from "./internal/quota.ts";
 import { stripAnsi } from "./software/progress.ts";
 
 export type NativeUsageSourceId =
@@ -439,11 +439,14 @@ async function parseClaudeUsageFile(
 function parseCodexRateLimitObj(raw: unknown, ts: number): NativeRateLimitSnapshot | null {
   const rl = obj(raw);
   if (Object.keys(rl).length === 0) return null;
+  const key = str(rl.limit_id ?? rl.limitId) || "codex";
+  const scope = codexQuotaScope(rl, key);
   const windows: UsageQuotaWindow[] = [];
   const push = (id: string, fallback: string, val: unknown) => {
     const w = obj(val);
     const used = num(w.used_percent ?? w.usedPercent);
-    if (used === null) return;
+    if (used === null || used < 0 || used > 100) return;
+    const modelIds = quotaModels(w);
     const mins = num(w.window_minutes ?? w.windowDurationMins);
     const label =
       mins === 300
@@ -469,8 +472,9 @@ function parseCodexRateLimitObj(raw: unknown, ts: number): NativeRateLimitSnapsh
     windows.push({
       id,
       label,
-      group: null,
-      usedPercent: Math.max(0, Math.min(100, used)),
+      group: key === "codex" ? null : str(rl.limit_name ?? rl.limitName) || key,
+      ...(modelIds ? { modelIds } : scope),
+      usedPercent: used,
       resetsAt,
       displayValue: null,
       textOnly: false,
@@ -479,13 +483,8 @@ function parseCodexRateLimitObj(raw: unknown, ts: number): NativeRateLimitSnapsh
   push("primary", "Primary window", rl.primary);
   push("secondary", "Weekly window", rl.secondary);
   if (windows.length === 0) return null;
-  const credits = obj(rl.credits);
-  const unlimited = credits.unlimited === true;
-  const hasCredits = typeof credits.has_credits === "boolean" ? credits.has_credits : null;
-  const anyFull = windows.some((w) => w.usedPercent >= 100);
-  const ordinaryUsageAllowed = typeof rl.allowed === "boolean" ? rl.allowed : unlimited || !anyFull;
-  const spendControlReached =
-    typeof rl.spend_control_reached === "boolean" ? rl.spend_control_reached : hasCredits === false && anyFull;
+  const ordinaryUsageAllowed = key === "codex" && typeof rl.allowed === "boolean" ? rl.allowed : null;
+  const spendControlReached = typeof rl.spend_control_reached === "boolean" ? rl.spend_control_reached : null;
   return {
     executor: "codex",
     windows,
@@ -1249,34 +1248,6 @@ interface DiscoveredAgyTranscript extends DiscoveredFile {
   brainRoot: string;
 }
 
-function parseAgyWorkspaceUri(raw: unknown): string | null {
-  if (typeof raw !== "string" || !raw.trim()) return null;
-  const trimmed = raw.trim();
-  let firstUri: string | null = null;
-  if (trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (Array.isArray(parsed)) {
-        const hit = parsed.find((v): v is string => typeof v === "string" && v.trim().length > 0);
-        if (hit) firstUri = hit.trim();
-      }
-    } catch {
-      return null;
-    }
-  } else {
-    firstUri = trimmed;
-  }
-  if (!firstUri) return null;
-  if (firstUri.startsWith("file://")) {
-    try {
-      return fileURLToPath(firstUri);
-    } catch {
-      return null;
-    }
-  }
-  return firstUri;
-}
-
 function extractAgyUserRequestSnippet(raw: unknown): string | null {
   if (typeof raw !== "string" || !raw.trim()) return null;
   const match = /<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/u.exec(raw);
@@ -1305,7 +1276,7 @@ async function loadAgySummaryMeta(
       const id = typeof row.conversation_id === "string" ? row.conversation_id.trim() : "";
       if (!id) continue;
       const title = typeof row.title === "string" ? cleanTitle(row.title) : null;
-      const cwd = parseAgyWorkspaceUri(row.workspace_uris);
+      const cwd = parseAgyWorkspaceUris(row.workspace_uris)[0] ?? null;
       if (title || cwd) map.set(id, { title, cwd });
     }
   } catch {

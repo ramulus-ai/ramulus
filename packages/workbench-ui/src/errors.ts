@@ -241,6 +241,17 @@ function formatMissingRuntimeError(missing: MissingRuntimeHint, t: T): Formatted
   };
 }
 
+/** Older Hosts expose these two local admission failures through the generic invalid code. */
+export function accountDispatchGuidance(message: string): MessageKey | null {
+  if (message === "The account or carried history changed. Review the destination before sending.") {
+    return "accountChoice.historyChanged";
+  }
+  if (message === "Account changed before dispatch. Review the selection before sending.") {
+    return "accountChoice.drift";
+  }
+  return null;
+}
+
 /**
  * Classifies any thrown error, HostRequestError, Receipt error, or raw error string into
  * a calm, localized, user-facing error description.
@@ -249,6 +260,31 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
   const t = translator ?? fallbackTranslator();
   const msg = rawErrorMessage(err);
 
+  if (
+    msg === "Confirm the account handoff before sending this message." ||
+    msg === "The pending account handoff requires an interactive message." ||
+    msg === "The account handoff changed. Review the selection again."
+  ) {
+    return { kind: "domain", message: t("accountChoice.confirmAgain"), retryable: false };
+  }
+  if (
+    msg === "Account history cannot be verified. Start an empty conversation." ||
+    msg === "The previous account cannot be verified. Start an empty conversation."
+  ) {
+    return { kind: "domain", message: t("accountChoice.noTransfer"), retryable: false };
+  }
+  const dispatchGuidance = accountDispatchGuidance(msg);
+  if (dispatchGuidance) {
+    return { kind: "domain", message: t(dispatchGuidance), retryable: false };
+  }
+
+  if (
+    err instanceof CommandOutcomeUnknownError &&
+    err.cause instanceof HostRequestError &&
+    err.cause.code === "receipt_verification_unsupported"
+  ) {
+    return { kind: "protocol_mismatch", message: t("err.protocolMismatch"), retryable: false };
+  }
   if (
     err instanceof CommandOutcomeUnknownError ||
     /^\u65e0\u6cd5\u786e\u8ba4\u547d\u4ee4\s+\S+\s+\u7684\u7ed3\u679c$/.test(msg)
@@ -269,12 +305,50 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
     };
   }
 
+  // Account changes can arrive in a rejected command receipt or an HTTP error.
+  if (err && typeof err === "object" && "code" in err) {
+    switch (err.code) {
+      case "account_referenced":
+        return { kind: "domain", message: t("accountChoice.referenced"), retryable: false };
+      case "binding_changed":
+      case "target_changed":
+      case "account_changed":
+      case "pool_changed":
+      case "credential_changed":
+        return { kind: "domain", message: t("accountChoice.drift"), retryable: false };
+    }
+  }
+
   if (err instanceof HostRequestError) {
     switch (err.code) {
       case "sparse_checkout_unavailable":
         return { kind: "domain", message: t("wt.scope.unavailable"), retryable: false };
       case "worktree_refresh_unavailable":
         return { kind: "domain", message: t("wt.base.updateHost"), retryable: false };
+      case "file_changed":
+        return { kind: "conflict", message: t("err.conflict"), retryable: true };
+      case "invalid_preview":
+        return { kind: "domain", message: t("file.error"), retryable: true };
+      case "studio_invalid_timeline":
+        return { kind: "invalid_input", message: t("studio.invalid"), retryable: false };
+      case "studio_busy":
+        return { kind: "invalid_input", message: t("studio.effects.inUse"), retryable: true };
+      case "studio_protection_review":
+        return { kind: "invalid_input", message: t("studio.effects.reviewInfo"), retryable: false };
+      case "studio_locked":
+        return { kind: "invalid_input", message: t("studio.effects.locked"), retryable: false };
+      case "studio_version_conflict":
+        return { kind: "invalid_input", message: t("studio.effects.conflict"), retryable: false };
+      case "studio_upgrade_required":
+        return { kind: "invalid_input", message: t("studio.effects.requiresUpdate"), retryable: false };
+      case "studio_mic_unavailable":
+        return { kind: "domain", message: t("studio.micLost"), retryable: true };
+      case "studio_audio_unavailable":
+        return { kind: "domain", message: t("studio.mix.unavailable"), retryable: true };
+      case "studio_input_stop_unknown":
+        return { kind: "domain", message: t("studio.input.stopUnknown"), retryable: false };
+      case "studio_input_unavailable":
+        return { kind: "domain", message: t("studio.input.unavailable"), retryable: true };
       case "studio_invalid_media":
         return { kind: "invalid_input", message: t("studio.invalidMedia"), retryable: false };
       case "ai_sharing_disabled":
@@ -294,6 +368,25 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
         return { kind: "payload_too_large", message: t("err.payloadTooLarge"), retryable: false };
       case "relay_large_media":
         return { kind: "payload_too_large", message: t("preview.relayLargeMediaBody"), retryable: false };
+      case "cloud_claim_not_issued":
+        return { kind: "domain", message: t("cloudLifecycle.unissued"), retryable: false };
+      case "cloud_claim_ended":
+        return { kind: "domain", message: t("cloudLifecycle.ended"), retryable: false };
+      case "cloud_claim_inactive":
+        return { kind: "domain", message: t("cloudLifecycle.inactive"), retryable: false };
+      case "cloud_storage_unavailable":
+        return { kind: "domain", message: t("cloudLifecycle.storage"), retryable: false };
+      case "cloud_claim_pending":
+      case "cloud_claim_changed":
+        return { kind: "outcome_unknown", message: t("cloudLifecycle.recover"), retryable: false };
+      case "cloud_claim_storage_required":
+      case "cloud_binding_required":
+        return { kind: "domain", message: t("cloudLifecycle.bindingUnavailable"), retryable: false };
+      case "cloud_session_changed":
+      case "cloud_binding_changed":
+        return { kind: "domain", message: t("cloudLifecycle.changed"), retryable: false };
+      case "no_routes":
+        return { kind: "domain", message: t("cloudAccount.setupOther"), retryable: false };
       case "no_reachable_routes":
       case "invitation_unavailable":
         return { kind: "domain", message: t("err.noReachableRoutes"), retryable: false };
@@ -434,6 +527,11 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
 
   if (msg === "\u4e0e Host \u7684\u8fde\u63a5\u5df2\u65ad\u5f00" || msg === "\u6b64 Host \u5df2\u65ad\u5f00") {
     return { kind: "host_disconnected", message: t("err.hostDisconnected"), retryable: true };
+  }
+
+  // A desktop bridge can forward just the message from claimCloudHost.
+  if (msg === "This Host has not published any reachable routes yet") {
+    return { kind: "domain", message: t("cloudAccount.setupOther"), retryable: false };
   }
 
   const hostBindingKey = matchHostBindingMessage(msg);

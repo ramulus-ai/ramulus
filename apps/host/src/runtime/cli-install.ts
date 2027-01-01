@@ -13,12 +13,14 @@ import {
   readlinkSync,
   realpathSync,
   renameSync,
+  statSync,
   symlinkSync,
   unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
+import { normalizeWindowsEnv } from "@ramulus/agents/launch";
 import type {
   BuiltinCatalogSummary,
   CliBinaryStatus,
@@ -26,10 +28,22 @@ import type {
   CliInstallInput,
   CliInstallStatus,
 } from "@ramulus/core";
-import { type RamulusDistribution, ramulusCliName, resolveRamulusDistribution } from "@ramulus/host-service/paths";
+import {
+  type RamulusDistribution,
+  ramulusCliName,
+  ramulusComputerCliName,
+  ramulusProductName,
+  resolveRamulusDistribution,
+} from "@ramulus/host-service/paths";
 import { loadHelpTopics, type ProfileCatalog } from "@ramulus/profile";
 import { defaultBinaryCandidates } from "../extensions/computer.ts";
-import { detectHardcodedNodeShim, isElectronAsNode, renderHostCliShim, resolveCliEntry } from "../util/cli-shim.ts";
+import {
+  batchTarget,
+  detectHardcodedNodeShim,
+  isElectronAsNode,
+  renderHostCliShim,
+  resolveCliEntry,
+} from "../util/cli-shim.ts";
 
 export const CLI_SHIM_MARKER = "ramulus-managed-cli-shim";
 const COMPUTER_SHIM_MARKER = "ramulus-managed-computer-shim";
@@ -40,12 +54,8 @@ function computerShimChannel(distribution: RamulusDistribution): ComputerShimCha
   return distribution === "nightly" ? "nightly" : "official";
 }
 
-function computerCommandName(distribution: RamulusDistribution): "ramulus-computer" | "ramulus-computer-nightly" {
-  return distribution === "nightly" ? "ramulus-computer-nightly" : "ramulus-computer";
-}
-
 function computerCommandFilename(distribution: RamulusDistribution, platform: NodeJS.Platform): string {
-  const command = computerCommandName(distribution);
+  const command = ramulusComputerCliName(distribution);
   return platform === "win32" ? `${command}.cmd` : command;
 }
 
@@ -65,10 +75,19 @@ export interface CliInstallServiceOptions {
   computerCandidates?: readonly string[];
 }
 
+function installEnvironment(options: CliInstallServiceOptions) {
+  const platform = options.platform ?? process.platform;
+  const source = options.env ?? process.env;
+  const env = platform === "win32" ? normalizeWindowsEnv(source) : source;
+  const profile = platform === "win32" ? env.USERPROFILE?.trim() : undefined;
+  const home = options.home ?? (profile || env.HOME?.trim() || homedir());
+  return { platform, env, home };
+}
+
 function isExecutable(filePath: string, platform: NodeJS.Platform): boolean {
   try {
-    accessSync(filePath, platform === "win32" ? constants.F_OK : constants.X_OK);
-    return true;
+    if (platform !== "win32") accessSync(filePath, constants.X_OK);
+    return statSync(filePath).isFile();
   } catch {
     return false;
   }
@@ -101,7 +120,7 @@ function defaultCliInstallDir(
   if (override) return resolve(override);
   if (platform === "win32") {
     const localAppData = env.LOCALAPPDATA?.trim() || join(home, "AppData", "Local");
-    const productDir = distribution === "nightly" ? "Ramulus Nightly" : "Ramulus";
+    const productDir = ramulusProductName(distribution);
     return join(localAppData, productDir, "bin");
   }
   return join(home, ".local", "bin");
@@ -130,6 +149,13 @@ function isHostInternalRamulusShim(filePath: string, command: string): boolean {
   return text.includes("_ramulus_cli=") || /^set "RAMULUS_CLI=/imu.test(text);
 }
 
+function windowsCommandExtensions(env: NodeJS.ProcessEnv): string[] {
+  return (env.PATHEXT?.trim() || ".COM;.EXE;.BAT;.CMD")
+    .split(";")
+    .map((ext) => ext.trim().toLowerCase())
+    .filter((ext) => /^\.(?:com|exe|bat|cmd)$/.test(ext));
+}
+
 function findCommandOnPath(
   command: string,
   env: NodeJS.ProcessEnv,
@@ -138,7 +164,8 @@ function findCommandOnPath(
   excludeDirs: readonly string[] = [],
 ): string | null {
   const excluded = new Set(excludeDirs.map((dir) => normalizeDir(dir, home, platform)));
-  const candidates = platform === "win32" ? [`${command}.cmd`, `${command}.exe`, `${command}.bat`, command] : [command];
+  // Match shell lookup within a directory, including a native executable shadowing our .cmd.
+  const candidates = platform === "win32" ? windowsCommandExtensions(env).map((ext) => command + ext) : [command];
   for (const segment of splitPathEnv(env, platform)) {
     const expanded =
       platform !== "win32" && (segment === "~" || segment.startsWith("~/")) ? join(home, segment.slice(2)) : segment;
@@ -156,7 +183,7 @@ function findCommandOnPath(
 
 function buildPathHint(installDir: string, platform: NodeJS.Platform, home: string): string {
   if (platform === "win32") {
-    return `$env:Path = "${installDir};$env:Path"`;
+    return `$env:Path = '${installDir.replaceAll("'", "''")};' + $env:Path`;
   }
   const tildePath = installDir.startsWith(`${home}/`) ? `$HOME/${installDir.slice(home.length + 1)}` : installDir;
   return `export PATH="${tildePath}:$PATH"`;
@@ -191,7 +218,7 @@ function renderManagedComputerWrapper(
   if (platform === "win32") {
     return {
       filename,
-      content: `@echo off\r\nREM ${CLI_SHIM_MARKER}\r\nREM ${channelMarker}\r\n"${sourcePath}" %*\r\n`,
+      content: `@echo off\r\nREM ${CLI_SHIM_MARKER}\r\nREM ${channelMarker}\r\nsetlocal DisableDelayedExpansion\r\n${batchTarget(sourcePath)} %*\r\n`,
     };
   }
   return {
@@ -219,7 +246,7 @@ function extractShimCliEntry(content: string): string | null {
   const posix = /^_ramulus_cli='([^']+)'$/mu.exec(content);
   if (posix?.[1]) return posix[1].replaceAll("'\\''", "'");
   const win = /^set "RAMULUS_CLI=([^"]+)"$/imu.exec(content);
-  if (win?.[1]) return win[1];
+  if (win?.[1]) return win[1].replaceAll("%%", "%");
   return null;
 }
 
@@ -234,8 +261,10 @@ function isHealthyPackagedRamulusShim(content: string): boolean {
 function extractComputerWrapperTarget(content: string): string | null {
   const posix = /^exec\s+'([^']+)'\s+"\$@"$/mu.exec(content);
   if (posix?.[1]) return posix[1].replaceAll("'\\''", "'");
+  const assigned = /^set "_ramulus_target=([^"]+)"$/imu.exec(content);
+  if (assigned?.[1]) return assigned[1].replaceAll("%%", "%");
   const win = /^"([^"]+)"\s+%\*$/imu.exec(content);
-  if (win?.[1]) return win[1];
+  if (win?.[1]) return win[1].replaceAll("%%", "%");
   return null;
 }
 
@@ -255,9 +284,11 @@ function packagedComputerChannel(filePath: string): ComputerShimChannel | null {
   ) {
     return null;
   }
-  const appParts = parts.slice(0, resourceIndex);
-  if (appParts.includes("ramulus nightly") || appParts.includes("ramulus nightly.app")) return "nightly";
-  if (appParts.includes("ramulus") || appParts.includes("ramulus.app")) return "official";
+  // A source checkout may itself live under ~/Ramulus/Worktrees.
+  const parent = parts[resourceIndex - 1];
+  const app = parent === "contents" ? parts[resourceIndex - 2] : parent;
+  if (app === "ramulus nightly" || app === "ramulus nightly.app") return "nightly";
+  if (app === "ramulus" || app === "ramulus.app") return "official";
   return null;
 }
 
@@ -361,19 +392,22 @@ function resolveComputerSourceBinary(
   const cliDir = dirname(cliEntry);
   candidates.push(join(resolve(cliDir, ".."), "bin", exe));
   if (platform === "darwin") {
-    const appName = distribution === "nightly" ? "Ramulus Nightly" : "Ramulus";
+    const appName = ramulusProductName(distribution);
     candidates.push(`/Applications/${appName}.app/Contents/Resources/bin/ramulus-computer`);
   }
-  candidates.push(...defaultBinaryCandidates(platform));
+  candidates.push(...defaultBinaryCandidates(platform, env));
 
   const seen = new Set<string>();
   for (const candidate of candidates) {
     const resolved = resolve(candidate);
     if (seen.has(resolved)) continue;
     seen.add(resolved);
-    if (existsSync(resolved) && isExecutable(resolved, platform)) {
-      return resolved;
-    }
+    if (!existsSync(resolved) || !isExecutable(resolved, platform)) continue;
+    const source = safeRealpath(resolved);
+    const channel = packagedComputerChannel(source);
+    if (channel && channel !== computerShimChannel(distribution)) continue;
+    // An explicit override can be the very shim being repaired.
+    return lstatSync(resolved).isSymbolicLink() ? source : resolved;
   }
   return null;
 }
@@ -435,15 +469,15 @@ function isSamePath(a: string, b: string, platform: NodeJS.Platform): boolean {
 }
 
 export function inspectCliInstallStatus(options: CliInstallServiceOptions): CliInstallStatus {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const home = options.home ?? env.HOME?.trim() ?? homedir();
+  const { platform, env, home } = installEnvironment(options);
   const distribution = options.distribution ?? resolveRamulusDistribution(env);
   const cliCommand = ramulusCliName(distribution);
   const installDir = options.installDir
     ? resolve(options.installDir)
     : defaultCliInstallDir(platform, home, env, distribution);
   const installDirOnPath = isDirOnPath(installDir, env, platform, home);
+  const cmdEnabled = platform !== "win32" || windowsCommandExtensions(env).includes(".cmd");
+  const shimOnPath = installDirOnPath && cmdEnabled;
   const pathHint = installDirOnPath ? null : buildPathHint(installDir, platform, home);
 
   const cliEntry = options.cliEntry ?? resolveCliEntry(env);
@@ -588,18 +622,22 @@ export function inspectCliInstallStatus(options: CliInstallServiceOptions): CliI
       command: cliCommand,
       status: "installed",
       targetPath: ramulusTarget,
-      resolvedPath: ramulusResolved ?? (installDirOnPath ? ramulusTarget : null),
+      resolvedPath: ramulusResolved ?? (shimOnPath ? ramulusTarget : null),
       sourcePath: cliEntry,
       managedByRamulus: true,
-      onPath: installDirOnPath,
+      onPath: shimOnPath,
       version: null,
-      detail: installDirOnPath ? null : `Installed at ${ramulusTarget}, but ${installDir} is not in PATH`,
+      detail: shimOnPath
+        ? null
+        : installDirOnPath
+          ? "PATHEXT does not include .CMD"
+          : `Installed at ${ramulusTarget}, but ${installDir} is not in PATH`,
     };
   }
 
   // 2. Inspect the channel-specific Computer command. The bundled executable keeps its
   // `ramulus-computer` name; only the user-installed shim is channel-specific.
-  const computerCommand = computerCommandName(distribution);
+  const computerCommand = ramulusComputerCliName(distribution);
   const computerSource = resolveComputerSourceBinary(env, platform, cliEntry, options.computerCandidates, distribution);
   const computerTarget = join(installDir, computerCommandFilename(distribution, platform));
   const computerResolved = findCommandOnPath(computerCommand, env, platform, home, pathExcludeDirs);
@@ -683,12 +721,16 @@ export function inspectCliInstallStatus(options: CliInstallServiceOptions): CliI
         command: computerCommand,
         status: "installed",
         targetPath: computerTarget,
-        resolvedPath: computerResolved ?? (installDirOnPath ? computerTarget : null),
+        resolvedPath: computerResolved ?? (shimOnPath ? computerTarget : null),
         sourcePath: computerSource,
         managedByRamulus: true,
-        onPath: installDirOnPath,
+        onPath: shimOnPath,
         version: null,
-        detail: installDirOnPath ? null : `Installed at ${computerTarget}, but ${installDir} is not in PATH`,
+        detail: shimOnPath
+          ? null
+          : installDirOnPath
+            ? "PATHEXT does not include .CMD"
+            : `Installed at ${computerTarget}, but ${installDir} is not in PATH`,
       };
     }
   }
@@ -700,7 +742,9 @@ export function inspectCliInstallStatus(options: CliInstallServiceOptions): CliI
   return {
     installDir,
     installDirOnPath,
-    pathHint: effectivePathHint,
+    pathHint: cmdEnabled
+      ? effectivePathHint
+      : [effectivePathHint, '$env:PATHEXT += ";.CMD"'].filter(Boolean).join("\n"),
     ramulus: ramulusStatus,
     computer: computerStatus,
     builtins: readBuiltinSummary(options.profileCatalog, builtinsDir),
@@ -718,9 +762,7 @@ export interface CliReconcileResult {
  * Strictly opt-in: never installs new shims when absent and never overwrites foreign `conflict` files.
  */
 export function reconcileManagedCliShims(options: CliInstallServiceOptions): CliReconcileResult {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const home = options.home ?? env.HOME?.trim() ?? homedir();
+  const { platform, env, home } = installEnvironment(options);
   const cliEntry = options.cliEntry ?? resolveCliEntry(env);
   const before = inspectCliInstallStatus({ ...options, home, env, platform, cliEntry });
 
@@ -789,9 +831,7 @@ export function installCliToPath(
   options: CliInstallServiceOptions,
   input: CliInstallInput = {},
 ): CliInstallActionResult {
-  const platform = options.platform ?? process.platform;
-  const env = options.env ?? process.env;
-  const home = options.home ?? env.HOME?.trim() ?? homedir();
+  const { platform, env, home } = installEnvironment(options);
   const force = Boolean(input.force);
   const includeComputer = input.includeComputer !== false;
 

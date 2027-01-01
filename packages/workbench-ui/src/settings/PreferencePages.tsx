@@ -6,6 +6,8 @@ import { useShallow } from "zustand/react/shallow";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { usePrefersReducedTransparency, useResolvedTheme } from "../model/use-resolved-theme.ts";
+import { storeBuild } from "../plugins/channel.ts";
+import { PluginThemeCards } from "../plugins/PluginThemes.tsx";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import {
@@ -16,6 +18,7 @@ import {
   defaultBackdropOpacity,
   MAX_BACKDROP_BLUR,
   MAX_WORKBENCH_BACKDROP_BYTES,
+  MICA_BACKDROP_META,
   NATIVE_BACKDROP_META,
   saveWorkbenchCustomBackdrop,
   useWorkbenchCustomBackdropUrl,
@@ -35,8 +38,9 @@ import {
   type RailPresetId,
   useUi,
 } from "../state/ui-store.ts";
-import { GLASS_DARK_DEFAULT, GLASS_DEFAULT } from "../theme-chrome.ts";
-import { transitionThemePrefs } from "../theme-transition.ts";
+import { chooseWorkbenchView, savedWorkbenchView } from "../state/workbench-view.ts";
+import { glassPatch, glassPreset } from "../theme-chrome.ts";
+import { transitionThemePrefs, withPluginThemes } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { LanguagePickerSheet, LanguagePickerTrigger } from "../ui/LanguagePicker.tsx";
@@ -44,8 +48,9 @@ import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
 import { StageTranslucencySlider } from "../ui/StageTranslucencySlider.tsx";
 import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
+import { useColorInput } from "../ui/use-color-input.ts";
 import { CustomThemesSection } from "./CustomThemeStudio.tsx";
-import { PageHead, Row, Seg, SetSection, useSavedFlash } from "./controls.tsx";
+import { PageHead, Row, Seg, SetSection } from "./controls.tsx";
 import { DesktopSettingsSection } from "./DesktopSettingsSection.tsx";
 import { DisplayAppearancePreview, GlassLabel } from "./DisplayAppearancePreview.tsx";
 import { FullscreenSetting, WebAppInstallSetting } from "./WebAppSettings.tsx";
@@ -70,6 +75,26 @@ function useAppearancePrefs(): [AppearancePrefs, (p: Partial<Prefs>) => void] {
   return [prefs, (p) => api.ui.getState().set((s) => ({ prefs: { ...s.prefs, ...p } }))];
 }
 
+function CustomAccentPicker({ color, onCommit }: { color: string | null; onCommit: (hex: string) => void }) {
+  const t = useT();
+  const initial = color ?? "#276952";
+  const picker = useColorInput(initial, onCommit);
+  const custom = color !== null || picker.value !== initial;
+  const active = custom && !ACCENT_SWATCHES.some((s) => s.hex === picker.value);
+  return (
+    <label className="accent-custom-pick" data-tip={t("set.appearance.accentCustom")}>
+      <input {...picker} aria-label={t("set.appearance.accentCustom")} />
+      <span
+        className={`accent-swatch is-custom${active ? " is-active" : ""}`}
+        style={custom ? { backgroundColor: picker.value } : undefined}
+        aria-hidden="true"
+      >
+        <Icon name="plus" cls="xs" />
+      </span>
+    </label>
+  );
+}
+
 function BackdropAdjustments({ hasPhoto, defaultOpacity }: { hasPhoto: boolean; defaultOpacity: number }) {
   const api = useShell();
   const t = useT();
@@ -79,9 +104,7 @@ function BackdropAdjustments({ hasPhoto, defaultOpacity }: { hasPhoto: boolean; 
       backdropBlur: s.prefs.backdropBlur,
     })),
   );
-  const [saved, markSaved] = useSavedFlash();
   const patchRef = useRef<Partial<Prefs> | null>(null);
-  const patchKeyRef = useRef<"backdropOpacity" | "backdropBlur" | null>(null);
   const frameRef = useRef<number | null>(null);
 
   useEffect(
@@ -95,16 +118,12 @@ function BackdropAdjustments({ hasPhoto, defaultOpacity }: { hasPhoto: boolean; 
 
   const queue = (key: "backdropOpacity" | "backdropBlur", value: number) => {
     patchRef.current = { ...(patchRef.current ?? {}), [key]: value };
-    patchKeyRef.current = key;
     if (frameRef.current !== null) return;
     frameRef.current = window.requestAnimationFrame(() => {
       const patch = patchRef.current;
-      const keyToFlash = patchKeyRef.current;
       patchRef.current = null;
-      patchKeyRef.current = null;
       frameRef.current = null;
       if (patch) api.ui.getState().set((s) => ({ prefs: { ...s.prefs, ...patch } }));
-      if (keyToFlash) markSaved(keyToFlash);
     });
   };
 
@@ -130,7 +149,7 @@ function BackdropAdjustments({ hasPhoto, defaultOpacity }: { hasPhoto: boolean; 
   ];
 
   return rows.map(({ key, label, value, initial, max, step, unit }) => (
-    <Row key={key} title={label} saved={saved === key}>
+    <Row key={key} title={label}>
       <RangeSlider
         label={label}
         min={0}
@@ -153,7 +172,6 @@ function BackdropAdjustments({ hasPhoto, defaultOpacity }: { hasPhoto: boolean; 
               ...(key === "backdropOpacity" ? { backdropOpacity: null } : { backdropBlur: initial }),
             },
           }));
-          markSaved(key);
         }}
       >
         {t("set.appearance.reset")}
@@ -168,7 +186,6 @@ export function General() {
   const env = useDeviceEnvironment();
   const resolvedLocale = useLocale();
   const [prefs, set] = usePrefs();
-  const [saved, markSaved] = useSavedFlash();
   const [langSheetOpen, setLangSheetOpen] = useState(false);
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const showTouchPrefs = env.formFactor !== "desktop";
@@ -192,7 +209,6 @@ export function General() {
                 })
               : t("set.general.languageSub")
           }
-          saved={saved === "language"}
         >
           <LanguagePickerTrigger
             pref={prefs.locale}
@@ -209,10 +225,7 @@ export function General() {
           <LanguagePickerSheet
             pref={prefs.locale}
             resolvedLocale={resolvedLocale}
-            onSelect={(v) => {
-              set({ locale: v });
-              markSaved("language");
-            }}
+            onSelect={(v) => set({ locale: v })}
             onClose={() => setLangSheetOpen(false)}
           />
         ) : null}
@@ -226,7 +239,6 @@ export function General() {
                 ? "links.mobileHelp"
                 : "links.desktopHelp",
           )}
-          saved={saved === "webLinks"}
         >
           <Seg
             label={t("set.general.webLinks")}
@@ -236,10 +248,7 @@ export function General() {
               ["internal", t("links.internal")],
               ["external", t("links.external")],
             ]}
-            onChange={(v) => {
-              set({ webLinks: v });
-              markSaved("webLinks");
-            }}
+            onChange={(v) => set({ webLinks: v })}
           />
         </Row>
         {showOpenMode ? (
@@ -247,7 +256,6 @@ export function General() {
             setting="set.general.openMode"
             title={t("set.general.openMode")}
             sub={prefs.openMode === "split" ? t("set.general.openModeSplitSub") : t("set.general.openModeTabSub")}
-            saved={saved === "openMode"}
           >
             <Seg
               label={t("set.general.openMode")}
@@ -256,19 +264,22 @@ export function General() {
                 ["split", t("set.general.openModeSplit")],
                 ["tab", t("set.general.openModeTab")],
               ]}
-              onChange={(v) => {
-                set({ openMode: v });
-                markSaved("openMode");
-              }}
+              onChange={(v) => set({ openMode: v })}
             />
           </Row>
         ) : null}
-        <Row
-          setting="set.general.tabRows"
-          title={t("set.general.tabRows")}
-          sub={t("set.general.tabRowsSub")}
-          saved={saved === "tabRows"}
-        >
+        <Row setting="wb.view" title={t("wb.view")}>
+          <Seg
+            label={t("wb.view")}
+            value={savedWorkbenchView(prefs)}
+            options={[
+              ["threads", t("wb.view.threads")],
+              ["worktrees", t("wb.view.worktrees")],
+            ]}
+            onChange={(view) => chooseWorkbenchView(api.ui, view)}
+          />
+        </Row>
+        <Row setting="set.general.tabRows" title={t("set.general.tabRows")} sub={t("set.general.tabRowsSub")}>
           <Seg
             label={t("set.general.tabRows")}
             value={prefs.tabRows}
@@ -277,20 +288,12 @@ export function General() {
               [2, t("set.general.tabRowsTwo")],
               [3, t("set.general.tabRowsThree")],
             ]}
-            onChange={(tabRows) => {
-              set({ tabRows });
-              markSaved("tabRows");
-            }}
+            onChange={(tabRows) => set({ tabRows })}
           />
         </Row>
         {showTouchPrefs ? (
           <>
-            <Row
-              setting="set.cornerFit"
-              title={t("set.cornerFit")}
-              sub={t("set.cornerFit.sub")}
-              saved={saved === "cornerFit"}
-            >
+            <Row setting="set.cornerFit" title={t("set.cornerFit")} sub={t("set.cornerFit.sub")}>
               <Seg
                 label={t("set.cornerFit")}
                 value={prefs.cornerFit}
@@ -303,11 +306,10 @@ export function General() {
                 onChange={(cornerFit) => {
                   set({ cornerFit });
                   triggerHaptic(api.platform, api.ui, "selection");
-                  markSaved("cornerFit");
                 }}
               />
             </Row>
-            <Row setting="set.haptics" title={t("set.haptics")} sub={t("set.haptics.sub")} saved={saved === "haptics"}>
+            <Row setting="set.haptics" title={t("set.haptics")} sub={t("set.haptics.sub")}>
               <button
                 type="button"
                 className="switch"
@@ -318,16 +320,10 @@ export function General() {
                   const next = !prefs.hapticsEnabled;
                   set({ hapticsEnabled: next });
                   if (next) triggerHaptic(api.platform, api.ui, "selection");
-                  markSaved("haptics");
                 }}
               />
             </Row>
-            <Row
-              setting="set.scrollDismissKb"
-              title={t("set.scrollDismissKb")}
-              sub={t("set.scrollDismissKb.sub")}
-              saved={saved === "scrollDismissKb"}
-            >
+            <Row setting="set.scrollDismissKb" title={t("set.scrollDismissKb")} sub={t("set.scrollDismissKb.sub")}>
               <button
                 type="button"
                 className="switch"
@@ -337,7 +333,6 @@ export function General() {
                 onClick={() => {
                   set({ scrollDismissKeyboard: !prefs.scrollDismissKeyboard });
                   triggerHaptic(api.platform, api.ui, "selection");
-                  markSaved("scrollDismissKb");
                 }}
               />
             </Row>
@@ -351,10 +346,43 @@ export function General() {
 
       <SetSection setting="set.general.conversation" title={t("set.general.conversation")}>
         <Row
+          setting="set.general.autoExpandToolGroups"
+          title={t("set.general.autoExpandToolGroups")}
+          sub={t("set.general.autoExpandToolGroupsSub")}
+        >
+          <button
+            type="button"
+            className="switch"
+            role="switch"
+            aria-checked={prefs.autoExpandToolGroups}
+            aria-label={t("set.general.autoExpandToolGroups")}
+            onClick={() => {
+              set({ autoExpandToolGroups: !prefs.autoExpandToolGroups });
+              triggerHaptic(api.platform, api.ui, "selection");
+            }}
+          />
+        </Row>
+        <Row
+          setting="set.general.collapseCompletedWork"
+          title={t("set.general.collapseCompletedWork")}
+          sub={t("set.general.collapseCompletedWorkSub")}
+        >
+          <button
+            type="button"
+            className="switch"
+            role="switch"
+            aria-checked={prefs.collapseCompletedWork}
+            aria-label={t("set.general.collapseCompletedWork")}
+            onClick={() => {
+              set({ collapseCompletedWork: !prefs.collapseCompletedWork });
+              triggerHaptic(api.platform, api.ui, "selection");
+            }}
+          />
+        </Row>
+        <Row
           setting="set.general.closeTabsOnArchive"
           title={t("set.general.closeTabsOnArchive")}
           sub={t("set.general.closeTabsOnArchiveSub")}
-          saved={saved === "closeTabsOnArchive"}
         >
           <button
             type="button"
@@ -365,7 +393,6 @@ export function General() {
             onClick={() => {
               set({ closeTabsOnArchive: !prefs.closeTabsOnArchive });
               triggerHaptic(api.platform, api.ui, "selection");
-              markSaved("closeTabsOnArchive");
             }}
           />
         </Row>
@@ -373,7 +400,6 @@ export function General() {
           setting="set.general.busy"
           title={t("set.general.busy")}
           sub={prefs.sendBusy === "queue" ? t("set.general.busyQueue") : t("set.general.busySteer")}
-          saved={saved === "busy"}
         >
           <Seg
             label={t("set.general.busy")}
@@ -382,10 +408,7 @@ export function General() {
               ["queue", t("composer.queue")],
               ["steer", t("composer.steer")],
             ]}
-            onChange={(v) => {
-              set({ sendBusy: v });
-              markSaved("busy");
-            }}
+            onChange={(v) => set({ sendBusy: v })}
           />
         </Row>
         {isVirtualKb ? (
@@ -395,7 +418,6 @@ export function General() {
             setting="set.general.sendKey"
             title={t("set.general.sendKey")}
             sub={prefs.sendKey === "mod-enter" ? t("set.general.sendKeyMod") : t("set.general.sendKeyEnter")}
-            saved={saved === "sendKey"}
           >
             <Seg
               label={t("set.general.sendKey")}
@@ -404,10 +426,7 @@ export function General() {
                 ["enter", "Enter"],
                 ["mod-enter", formatChordText("⌘Enter", mac)],
               ]}
-              onChange={(v) => {
-                set({ sendKey: v });
-                markSaved("sendKey");
-              }}
+              onChange={(v) => set({ sendKey: v })}
             />
           </Row>
         )}
@@ -429,10 +448,12 @@ export function Appearance() {
   const [prefs, set] = useAppearancePrefs();
   const isDarkGlass = resolvedAppearance === "dark";
   const activeGlass = isDarkGlass ? prefs.darkGlass : prefs.glass;
-  const activeGlassDefault = isDarkGlass ? GLASS_DARK_DEFAULT : GLASS_DEFAULT;
+  const defaults = glassPreset(
+    api.platform.kind === "desktop" && api.platform.window?.translucency ? "soft" : "solid",
+    isDarkGlass,
+  );
   const activeStageGlassOverride = isDarkGlass ? prefs.darkStageGlass : prefs.stageGlass;
   const isStageGlassOverridden = activeStageGlassOverride !== null;
-  const [saved, markSaved] = useSavedFlash();
   const backdropFileRef = useRef<HTMLInputElement>(null);
   const hasNativeTranslucency = Boolean(api.platform.window?.translucency);
   const modeLabel = (follow: string, custom: string) => (
@@ -440,9 +461,16 @@ export function Appearance() {
       {isStageGlassOverridden ? custom : follow}
     </GlassLabel>
   );
-  const backdrops = hasNativeTranslucency ? NATIVE_BACKDROP_META : AMBIENT_BACKDROP_META;
+  const backdrops = hasNativeTranslucency
+    ? NATIVE_BACKDROP_META
+    : api.platform.window?.setMica
+      ? MICA_BACKDROP_META
+      : AMBIENT_BACKDROP_META;
   // Older macOS profiles used "palette" for the untinted system desktop.
   const selectedBackdrop = backdrops.find(({ id }) => id === prefs.backdrop)?.id ?? DEFAULT_AMBIENT_BACKDROP;
+  const suggestion = glassPreset(selectedBackdrop === "custom" ? "photo" : "soft", isDarkGlass, isMobileTier);
+  const hiddenBackdrop =
+    !reducedTransparency && !activeGlass && (isMobileTier || !activeStageGlassOverride) && selectedBackdrop !== "none";
   const customBackdropUrl = useWorkbenchCustomBackdropUrl();
   const [editingPhoto, setEditingPhoto] = useState(false);
   const defaultOpacity = defaultBackdropOpacity(hasNativeTranslucency);
@@ -470,7 +498,6 @@ export function Appearance() {
         await clearWorkbenchCustomBackdrop();
         set({ backdrop: DEFAULT_AMBIENT_BACKDROP, backdropOpacity: null, backdropBlur: DEFAULT_BACKDROP_BLUR });
       }
-      markSaved("backdrop");
     } catch {
       api.overlays.toast(t("set.appearance.backdropFailed"), { kind: "err" });
     } finally {
@@ -487,13 +514,17 @@ export function Appearance() {
   const dualPalette = prefs.darkTheme !== null;
   const activeEditingSlot: "light" | "dark" = dualPalette ? paletteSlot : "light";
   const selectedPalette: Palette = activeEditingSlot === "dark" ? (prefs.darkTheme ?? prefs.theme) : prefs.theme;
+  const effective = withPluginThemes(
+    prefs,
+    useUi((s) => s.pluginThemes),
+  );
   const activeSlotCustomId =
-    activeEditingSlot === "dark" && dualPalette ? prefs.darkCustomThemeId : prefs.customThemeId;
-  const lightCustomName = prefs.customThemeId
-    ? prefs.customThemes.find((ct) => ct.id === prefs.customThemeId)?.name
+    activeEditingSlot === "dark" && dualPalette ? effective.darkCustomThemeId : effective.customThemeId;
+  const lightCustomName = effective.customThemeId
+    ? effective.customThemes.find((ct) => ct.id === effective.customThemeId)?.name
     : undefined;
-  const darkCustomName = prefs.darkCustomThemeId
-    ? prefs.customThemes.find((ct) => ct.id === prefs.darkCustomThemeId)?.name
+  const darkCustomName = effective.darkCustomThemeId
+    ? effective.customThemes.find((ct) => ct.id === effective.darkCustomThemeId)?.name
     : undefined;
 
   const railCustomized = isRailCustomized(prefs.rail);
@@ -501,22 +532,18 @@ export function Appearance() {
 
   const toggleRailVisible = () => {
     set({ rail: { ...prefs.rail, visible: !prefs.rail.visible } });
-    markSaved("rail");
   };
 
   const selectRailPreset = (preset: RailPresetId) => {
     set({ rail: applyRailPreset(preset, prefs.rail) });
-    markSaved("rail");
   };
 
   const toggleRailCompanion = () => {
     set({ rail: { ...prefs.rail, showCompanion: !prefs.rail.showCompanion } });
-    markSaved("rail");
   };
 
   const toggleRailGuide = () => {
     set({ rail: { ...prefs.rail, showGuide: !prefs.rail.showGuide } });
-    markSaved("rail");
   };
 
   const toggleRailHidden = (dest: RailDest) => {
@@ -524,7 +551,6 @@ export function Appearance() {
     const isHidden = prefs.rail.hidden.includes(dest);
     const hidden = isHidden ? prefs.rail.hidden.filter((d) => d !== dest) : [...prefs.rail.hidden, dest];
     set({ rail: { ...prefs.rail, hidden } });
-    markSaved("rail");
   };
 
   const moveRailDest = (dest: RailDest, dir: -1 | 1) => {
@@ -537,30 +563,14 @@ export function Appearance() {
     if (current === undefined || next === undefined) return;
     [order[idx], order[target]] = [next, current];
     set({ rail: { ...prefs.rail, order } });
-    markSaved("rail");
   };
 
   return (
     <>
       <PageHead title={t("set.appearance")} />
 
-      <SetSection
-        setting="appearance.theme"
-        title={t("appearance.theme")}
-        actions={
-          saved === "theme" ? (
-            <span className="set-save" role="status" aria-live="polite">
-              {t("set.saved")}
-            </span>
-          ) : undefined
-        }
-      >
-        <Row
-          setting="appearance.mode"
-          title={t("appearance.mode")}
-          sub={t("set.appearance.modeSub")}
-          saved={saved === "mode"}
-        >
+      <SetSection setting="appearance.theme" title={t("appearance.theme")}>
+        <Row setting="appearance.mode" title={t("appearance.mode")} sub={t("set.appearance.modeSub")}>
           <Seg
             label={t("appearance.mode")}
             value={prefs.appearance}
@@ -573,7 +583,6 @@ export function Appearance() {
               transitionThemePrefs(api.ui, { appearance: v }, e, {
                 setWindowAppearance: api.platform.window?.setAppearance,
               });
-              markSaved("mode");
             }}
           />
         </Row>
@@ -594,9 +603,16 @@ export function Appearance() {
                 setPaletteSlot("light");
               } else {
                 const defaultDark: Palette = prefs.theme === "paper" ? "slate" : prefs.theme;
-                transitionThemePrefs(api.ui, { darkTheme: defaultDark, darkCustomThemeId: prefs.customThemeId }, e);
+                transitionThemePrefs(
+                  api.ui,
+                  {
+                    darkTheme: defaultDark,
+                    darkCustomThemeId: prefs.customThemeId,
+                    darkPluginThemeId: prefs.pluginThemeId,
+                  },
+                  e,
+                );
               }
-              markSaved("theme");
             }}
           />
         </Row>
@@ -650,7 +666,6 @@ export function Appearance() {
                       patch,
                       pt ? { x: pt.x, y: pt.y } : e.currentTarget.closest(".theme-card"),
                     );
-                    markSaved("theme");
                   }}
                 />
                 <span className="theme-prev" data-tv={v} aria-hidden="true">
@@ -671,19 +686,19 @@ export function Appearance() {
             ))}
           </div>
         </div>
+        {!storeBuild && (
+          <PluginThemeCards
+            darkSlot={activeEditingSlot === "dark"}
+            mode={dualPalette ? activeEditingSlot : resolvedAppearance}
+          />
+        )}
         <CustomThemesSection
           dualPalette={dualPalette}
           activeEditingSlot={activeEditingSlot}
           selectedBuiltInPalette={selectedPalette}
-          onSaved={markSaved}
         />
         {!activeSlotCustomId ? (
-          <Row
-            setting="set.appearance.accent"
-            title={t("set.appearance.accent")}
-            sub={t("set.appearance.accentSub")}
-            saved={saved === "accent"}
-          >
+          <Row setting="set.appearance.accent" title={t("set.appearance.accent")} sub={t("set.appearance.accentSub")}>
             <fieldset className="accent-swatches" aria-label={t("set.appearance.accent")}>
               {ACCENT_SWATCHES.map((sw) => {
                 const active = prefs.accentColor === sw.hex;
@@ -696,10 +711,7 @@ export function Appearance() {
                     aria-pressed={active}
                     data-tip={sw.hex === null ? t("set.appearance.accentDefault") : sw.hex}
                     aria-label={sw.hex === null ? t("set.appearance.accentDefault") : sw.id}
-                    onClick={() => {
-                      set({ accentColor: sw.hex });
-                      markSaved("accent");
-                    }}
+                    onClick={() => !active && set({ accentColor: sw.hex })}
                   >
                     {sw.hex === null ? (
                       <Icon name="palette" cls="xs" />
@@ -709,26 +721,7 @@ export function Appearance() {
                   </button>
                 );
               })}
-              <label className="accent-custom-pick" data-tip={t("set.appearance.accentCustom")}>
-                <input
-                  type="color"
-                  aria-label={t("set.appearance.accentCustom")}
-                  value={prefs.accentColor ?? "#276952"}
-                  onChange={(e) => {
-                    set({ accentColor: e.target.value });
-                    markSaved("accent");
-                  }}
-                />
-                <span
-                  className={`accent-swatch is-custom${
-                    prefs.accentColor && !ACCENT_SWATCHES.some((s) => s.hex === prefs.accentColor) ? " is-active" : ""
-                  }`}
-                  style={prefs.accentColor ? { backgroundColor: prefs.accentColor } : undefined}
-                  aria-hidden="true"
-                >
-                  <Icon name="plus" cls="xs" />
-                </span>
-              </label>
+              <CustomAccentPicker color={prefs.accentColor} onCommit={(accentColor) => set({ accentColor })} />
             </fieldset>
           </Row>
         ) : null}
@@ -753,18 +746,14 @@ export function Appearance() {
                   t("set.appearance.frameGlassSub"),
                 )
           }
-          saved={saved === "glass"}
         >
-          <TranslucencySlider onChange={() => markSaved("glass")} />
+          <TranslucencySlider />
           <button
             type="button"
             className="btn xs"
             aria-label={`${t("set.appearance.reset")} · ${t("appearance.glass")}`}
-            disabled={activeGlass === activeGlassDefault}
-            onClick={() => {
-              set(isDarkGlass ? { darkGlass: GLASS_DARK_DEFAULT } : { glass: GLASS_DEFAULT });
-              markSaved("glass");
-            }}
+            disabled={activeGlass === defaults.frame && (isMobileTier || activeStageGlassOverride === defaults.stage)}
+            onClick={() => set(glassPatch(isDarkGlass, isMobileTier, defaults))}
           >
             {t("set.appearance.reset")}
           </button>
@@ -774,18 +763,14 @@ export function Appearance() {
             setting="appearance.stageGlass"
             title={t("appearance.stageGlass")}
             sub={modeLabel(t("set.appearance.stageGlassFollowSub"), t("set.appearance.stageGlassCustomSub"))}
-            saved={saved === "stageGlass"}
           >
-            <StageTranslucencySlider onChange={() => markSaved("stageGlass")} />
+            <StageTranslucencySlider />
             <button
               type="button"
               className="btn xs"
               disabled={!isStageGlassOverridden}
               aria-label={`${t(isStageGlassOverridden ? "set.appearance.stageGlassFollowAction" : "set.appearance.stageGlassFollowing")} · ${t("appearance.stageGlass")}`}
-              onClick={() => {
-                set(isDarkGlass ? { darkStageGlass: null } : { stageGlass: null });
-                markSaved("stageGlass");
-              }}
+              onClick={() => set(isDarkGlass ? { darkStageGlass: null } : { stageGlass: null })}
             >
               {modeLabel(t("set.appearance.stageGlassFollowing"), t("set.appearance.stageGlassFollowAction"))}
             </button>
@@ -794,13 +779,21 @@ export function Appearance() {
         <Row
           setting="appearance.backdrop"
           title={t("appearance.backdrop")}
-          sub={t(hasNativeTranslucency ? "set.appearance.nativeBackdropSub" : "set.appearance.backdropSub")}
-          saved={saved === "backdrop"}
+          sub={t(
+            hiddenBackdrop
+              ? "set.appearance.backdropOff"
+              : selectedBackdrop === "mica"
+                ? "set.appearance.micaSub"
+                : hasNativeTranslucency
+                  ? "set.appearance.nativeBackdropSub"
+                  : "set.appearance.backdropSub",
+          )}
           cls="set-row-backdrop"
           extra={
             <>
               <fieldset
                 className="backdrop-grid"
+                data-mica={api.platform.window?.setMica ? "" : undefined}
                 data-native={hasNativeTranslucency || undefined}
                 disabled={editingPhoto}
                 aria-busy={editingPhoto || customBackdropUrl === undefined}
@@ -822,7 +815,6 @@ export function Appearance() {
                           return;
                         }
                         set({ backdrop: preset.id });
-                        markSaved("backdrop");
                       }}
                     >
                       <span
@@ -846,6 +838,15 @@ export function Appearance() {
                   );
                 })}
               </fieldset>
+              {hiddenBackdrop && !editingPhoto && (selectedBackdrop !== "custom" || hasPhoto) ? (
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => set(glassPatch(isDarkGlass, isMobileTier, suggestion))}
+                >
+                  {t("ob.atmo.soft")} · {suggestion.frame}%{isMobileTier ? null : ` / ${suggestion.stage}%`}
+                </button>
+              ) : null}
               <input
                 ref={backdropFileRef}
                 type="file"
@@ -863,13 +864,16 @@ export function Appearance() {
                     type="button"
                     className="btn sm"
                     disabled={editingPhoto || customBackdropUrl === undefined}
+                    aria-busy={editingPhoto || customBackdropUrl === undefined}
                     onClick={() => backdropFileRef.current?.click()}
                   >
-                    <Icon name="camera" cls="xs" />
+                    {editingPhoto || customBackdropUrl === undefined ? (
+                      <span className="spin" aria-hidden="true" />
+                    ) : (
+                      <Icon name="camera" cls="xs" />
+                    )}
                     <span>
-                      {editingPhoto || customBackdropUrl === undefined
-                        ? t("common.loading")
-                        : t(customBackdropUrl ? "set.appearance.backdropReplace" : "set.appearance.backdropUpload")}
+                      {t(customBackdropUrl ? "set.appearance.backdropReplace" : "set.appearance.backdropUpload")}
                     </span>
                   </button>
                   {hasPhoto ? (
@@ -882,31 +886,22 @@ export function Appearance() {
                       {t("set.appearance.backdropClear")}
                     </button>
                   ) : null}
-                  {!reducedTransparency ? (
-                    <span className="backdrop-off-hint set-sub">{t("set.appearance.backdropOff")}</span>
-                  ) : null}
                 </div>
               ) : null}
             </>
           }
         />
         <BackdropAdjustments hasPhoto={hasPhoto} defaultOpacity={defaultOpacity} />
-        <Row
-          setting="appearance.zoom"
-          title={t("appearance.zoom")}
-          sub={t("set.appearance.zoomSub")}
-          saved={saved === "zoom"}
-        >
-          <DisplayZoomControl onChange={() => markSaved("zoom")} />
+        <Row setting="appearance.zoom" title={t("appearance.zoom")} sub={t("set.appearance.zoomSub")}>
+          <DisplayZoomControl />
         </Row>
         {!isMobileTier ? (
           <Row
             setting="appearance.stageScale"
             title={t("appearance.stageScale")}
             sub={t("set.appearance.stageScaleSub")}
-            saved={saved === "stageScale"}
           >
-            <StageScaleControl onChange={() => markSaved("stageScale")} />
+            <StageScaleControl />
           </Row>
         ) : null}
       </SetSection>
@@ -917,21 +912,14 @@ export function Appearance() {
           title={t("set.rail.section")}
           actions={
             railCustomized ? (
-              <button
-                type="button"
-                className="btn xs ghost"
-                onClick={() => {
-                  set({ rail: defaultRailPrefs() });
-                  markSaved("rail");
-                }}
-              >
+              <button type="button" className="btn xs ghost" onClick={() => set({ rail: defaultRailPrefs() })}>
                 <Icon name="reset" cls="xs" />
                 {t("set.rail.reset")}
               </button>
             ) : undefined
           }
         >
-          <Row setting="set.rail.show" title={t("set.rail.show")} sub={t("set.rail.showSub")} saved={saved === "rail"}>
+          <Row setting="set.rail.show" title={t("set.rail.show")} sub={t("set.rail.showSub")}>
             <button
               type="button"
               className="switch"
@@ -1112,7 +1100,6 @@ function MobileBiometricLockSection() {
       return false;
     }
   });
-  const [saved, setSaved] = useState(false);
 
   const toggle = () => {
     const next = !enabled;
@@ -1122,18 +1109,11 @@ function MobileBiometricLockSection() {
     } catch {
       // Ignore storage restrictions
     }
-    setSaved(true);
-    setTimeout(() => setSaved(false), 1600);
   };
 
   return (
     <SetSection setting="set.security.biometric" title={t("set.security.biometric")}>
-      <Row
-        setting="set.security.biometric"
-        title={t("set.security.biometric")}
-        sub={t("set.security.biometricSub")}
-        saved={saved}
-      >
+      <Row setting="set.security.biometric" title={t("set.security.biometric")} sub={t("set.security.biometricSub")}>
         <button
           type="button"
           className="switch"

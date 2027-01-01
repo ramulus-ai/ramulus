@@ -1,4 +1,5 @@
 import {
+  BindingReviewConflict,
   type CredentialUsageRef,
   formatZodErrorConcise,
   type ProtocolDecodeIssue,
@@ -11,6 +12,22 @@ export interface HostErrorNextAction {
   summary?: string | undefined;
   retryable?: boolean | undefined;
   [key: string]: unknown;
+}
+
+/** The Host accepted a video read and closed it without sending any bytes. */
+export class DeviceVideoEmptyStream extends Error {
+  constructor() {
+    super("Missing device keyframe");
+    this.name = "DeviceVideoEmptyStream";
+  }
+}
+
+/** A connected device video stream missed its first complete keyframe deadline. */
+export class DeviceVideoKeyframeTimeout extends Error {
+  constructor() {
+    super("Device video keyframe timed out");
+    this.name = "DeviceVideoKeyframeTimeout";
+  }
 }
 
 export class HostRequestError extends Error {
@@ -35,6 +52,12 @@ export class HostRequestError extends Error {
     this.detail = detail;
     this.nextAction = nextAction;
   }
+}
+
+export function readBindingConflict(error: unknown) {
+  if (!(error instanceof HostRequestError) || error.status !== 409 || error.code !== "command_conflict") return;
+  const parsed = BindingReviewConflict.safeParse(error.detail);
+  return parsed.success ? parsed.data : undefined;
 }
 
 /** No matching receipt was obtained. The Host may already have applied the command. */

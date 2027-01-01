@@ -1,5 +1,14 @@
 import type { LibraryEntry, SkillFileContent, SkillFileList, SkillFileSummary } from "@ramulus/core";
-import { type RefObject, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useHostStore } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -7,6 +16,7 @@ import { Markdown } from "../../markdown.tsx";
 import { copyClientText } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
 import { useDialogDismiss, useOverlays } from "../../ui/overlays.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { estimateTokens } from "./shared.tsx";
 
 export function ReaderPath({ path }: { path: string }) {
@@ -96,6 +106,7 @@ export function SkillFilesModal({
   entry,
   close,
   embedded = false,
+  renderMetadata,
   dismiss,
   onLock,
   onSaved,
@@ -104,6 +115,7 @@ export function SkillFilesModal({
   entry: LibraryEntry;
   close: () => void;
   embedded?: boolean;
+  renderMetadata?: (directory?: string) => ReactNode;
   dismiss?: RefObject<(() => boolean) | null>;
   onLock?: (busy: boolean) => void;
   onSaved?: () => void;
@@ -380,9 +392,10 @@ export function SkillFilesModal({
 
   return (
     <div className={embedded ? "lr-files" : "lib-modal-shell"}>
+      {renderMetadata?.(fileList?.linkedDir ?? fileList?.dirPath)}
       <div className={embedded ? "lr-inner" : "lib-modal-scroll"}>
         {loadingList && !fileList ? (
-          <p className="empty-note">{t("library.loading")}</p>
+          <SurfacePending variant="lines" labelKey="library.loading" />
         ) : (
           <div className="lib-multifile-editor">
             {!embedded || (fileList?.files.length ?? 0) > 1 ? (
@@ -503,7 +516,7 @@ export function SkillFilesModal({
                     <span className="orch-pill is-run lib-inline-pill mono">{t("library.skill.hasCodeTag")}</span>
                   ) : null}
                 </div>
-                <div className="acts">
+                <div className="acts lib-file-actions">
                   {!activeSummary?.binary ? (
                     <span className="lib-subhead-meta num">{t("library.tokens", { count: tokens })}</span>
                   ) : null}
@@ -544,9 +557,9 @@ export function SkillFilesModal({
                 </div>
               </div>
 
-              {fileList ? <ReaderPath path={fileList.linkedDir ?? fileList.dirPath} /> : null}
+              {fileList && !renderMetadata ? <ReaderPath path={fileList.linkedDir ?? fileList.dirPath} /> : null}
               {loadingFile ? (
-                <p className="empty-note">{t("library.loading")}</p>
+                <SurfacePending variant="lines" labelKey="file.loading" />
               ) : activeSummary?.binary ? (
                 <div className="notice">{t("library.skill.binaryNote", { size: activeSummary.size })}</div>
               ) : (

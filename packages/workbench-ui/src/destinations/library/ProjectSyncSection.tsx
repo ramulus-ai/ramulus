@@ -18,6 +18,7 @@ import { type AggregatedProjectOwnItem, aggregateProjectOwnItems, canonicalAsset
 import { entryChunks } from "./bulk.ts";
 import { ProjectWriteScope } from "./InstructionProtection.tsx";
 import { LibraryItemIcon } from "./LibraryItemIcon.tsx";
+import { ProjectImportReview } from "./ProjectImportReview.tsx";
 import { AgentSourceCluster, LibrarySegmentedTabs, nativeItemIconProps, useLibrarySettings } from "./shared.tsx";
 import { rawLibraryId } from "./target-catalog.ts";
 
@@ -78,7 +79,15 @@ export function ProjectSyncSection({
     return set;
   }, [entries]);
 
-  const primaryId = useHostTree((state) => state.host?.id);
+  const primaryHost = useHostTree((state) => state.host);
+  const primaryId = primaryHost?.id;
+  const sources = useHostTree((state) => state.hostSources);
+  const hostLabel = (id: string) => {
+    const source = sources?.find((s) => s.host?.id === id || s.key === id);
+    return (
+      source?.alias ?? source?.name ?? source?.host?.name ?? (id === primaryId ? primaryHost?.name : undefined) ?? id
+    );
+  };
   const workspaces = useHostTree((state) => state.workspaces);
   const visible = useMemo(() => {
     if (!projects) return [];
@@ -194,23 +203,71 @@ export function ProjectSyncSection({
     }
   };
 
+  // Keep the receiving Host fixed even if the user switches Hosts while reviewing.
+  const destinationId = (target: ProjectNativeStatus) =>
+    workspaces.find(
+      (w) => w.hostId === primaryId && rawLibraryId(w.id) === target.workspaceId && w.path === target.path,
+    )?.id ?? target.workspaceId;
+  const reviewImport = (target: ProjectNativeStatus, bundle: ProjectExportBundle, source = bundle.workspaceName) => {
+    api.overlays.dialog(
+      (close) => (
+        <ProjectImportReview
+          workspaceId={destinationId(target)}
+          bundle={bundle}
+          close={close}
+          changed={() => {
+            if (!primary || !onChanged) void load();
+            onChanged?.();
+          }}
+        />
+      ),
+      { title: t("library.projects.apply"), sub: [source, target.name].join(" → "), cls: "wiz" },
+    );
+  };
+
+  const copyFrom = async (target: ProjectNativeStatus, from: (typeof workspaces)[number]) => {
+    if (!host.client.libraryProjectExport || !primaryId) return;
+    const cross = from.hostId !== primaryId;
+    const label = cross ? [hostLabel(from.hostId), from.name].join(" · ") : from.name;
+    if (
+      cross &&
+      !(await api.overlays.confirm({
+        title: t("library.transfer.crossTitle", { host: hostLabel(primaryId) }),
+        body: t("library.transfer.crossBody", {
+          source: label,
+          destination: [hostLabel(primaryId), target.name].join(" · "),
+        }),
+        ok: t("library.transfer.preview"),
+      }))
+    )
+      return;
+    setBusyId(target.workspaceId);
+    try {
+      const bundle = await host.client.libraryProjectExport(from.id);
+      if (bundle.formatVersion !== 2) throw Error(t("library.organize.upgrade"));
+      reviewImport(target, bundle, label);
+    } catch (err) {
+      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleApplyFile = async (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = "";
     const wsId = applyTargetWs;
     setApplyTargetWs(null);
-    if (!file || !wsId || !host.client.libraryProjectApply) return;
+    if (!file || !wsId) return;
     try {
       const parsed = ProjectExportBundle.safeParse(JSON.parse(await file.text()));
       if (!parsed.success) {
         api.overlays.toast(t("set.backup.importInvalid"), { kind: "err" });
         return;
       }
-      setBusyId(wsId);
-      const res = await host.client.libraryProjectApply(wsId, parsed.data);
-      if (!primary || !onChanged) void load();
-      api.overlays.toast(t("library.projects.applied", { count: res.applied + res.created }), { kind: "ok" });
-      onChanged?.();
+      const workspace = projects?.find((p) => p.workspaceId === wsId);
+      if (!workspace) throw Error(t("library.organize.unconfirmed"));
+      reviewImport(workspace, parsed.data);
     } catch (err) {
       api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
     } finally {
@@ -222,9 +279,11 @@ export function ProjectSyncSection({
     return (
       <div role="alert" className="notice err">
         {loadError}
-        <button type="button" className="btn sm" disabled={loading} onClick={() => void load()}>
-          {t("common.retry")}
-        </button>
+        {query.retryable ? (
+          <button type="button" className="btn sm" disabled={loading} onClick={() => void load()}>
+            {t("common.retry")}
+          </button>
+        ) : null}
       </div>
     );
   if ((!loading && visible.length === 0) || (filterKind && visible.length === 0)) return null;
@@ -282,7 +341,13 @@ export function ProjectSyncSection({
                 {own.paths[0]}
               </code>
               {canBringIn && own.kind !== "hook" ? (
-                inLib ? (
+                inLib && (own.kind === "skill" || own.kind === "mcp") ? (
+                  <span className={`lib-project-comparison${own.comparison === "same" ? " is-match" : ""}`}>
+                    <Icon name={own.comparison === "same" ? "check" : "info"} cls="xs" />
+                    {t(`library.organize.${own.comparison ?? "unknown"}`)}
+                    {own.changedFiles?.length ? <small>{own.changedFiles.join(" · ")}</small> : null}
+                  </span>
+                ) : inLib ? (
                   <span className="orch-pill is-run lib-inline-pill">{t("library.files.inLibrary")}</span>
                 ) : (
                   <button
@@ -381,7 +446,26 @@ export function ProjectSyncSection({
           const actions: MenuItem[] = [];
           if (host.client.libraryProjectExport)
             actions.push({ label: t("library.projects.export"), icon: "download", run: () => void exportProject(p) });
-          if (host.client.libraryProjectApply)
+          if (primaryId && host.client.libraryProjectReview && host.client.libraryProjectExport) {
+            const choices = workspaces.filter(
+              (w) =>
+                !w.archived &&
+                !w.unavailable &&
+                (w.hostId === primaryId ? rawLibraryId(w.id) !== p.workspaceId : w.id.includes("~")),
+            );
+            if (choices.length)
+              actions.push({
+                label: t("library.transfer.fromWorkspace"),
+                icon: "copy",
+                submenu: () =>
+                  choices.map((w) => ({
+                    label: w.name,
+                    sub: [hostLabel(w.hostId), w.path.replaceAll("\\", "/").split("/").slice(-2).join("/")].join(" · "),
+                    run: () => void copyFrom(p, w),
+                  })),
+              });
+          }
+          if (host.client.libraryProjectReview)
             actions.push({
               label: t("library.projects.apply"),
               icon: "importData",

@@ -181,3 +181,63 @@ it("writes native files, protects user edits, reports conflicts and resolves ref
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it("reviews command variants, skips links, rechecks bytes, and imports a paused copy without claiming files", async () => {
+  const root = mkdtempSync(join(tmpdir(), "command-review-"));
+  const home = join(root, "home");
+  const ws = join(root, "workspace");
+  const host = createHost(
+    {
+      home,
+      personalDir: ws,
+      dataDir: join(root, "data"),
+      host: "127.0.0.1",
+      port: 0,
+      webDist: null,
+      hostName: "Commands",
+    },
+    {
+      adapters: [createControlledAdapter("claude")],
+      env: { HOME: home, PATH: "" },
+      probeOnStart: false,
+      nativeSyncHome: home,
+    },
+  );
+  try {
+    const workspaceId = host.repo.workspaces()[0]?.id ?? "";
+    const a = join(ws, ".claude", "commands"),
+      b = join(ws, ".pi", "prompts"),
+      c = join(ws, ".gemini", "commands");
+    for (const dir of [a, b, c]) mkdirSync(dir, { recursive: true });
+    writeFileSync(join(a, "brief.md"), "Summarize $ARGUMENTS[0]");
+    writeFileSync(join(b, "brief.md"), "Different");
+    writeFileSync(join(b, "unsafe.md"), "---\nmodel: large\n---\nhello");
+    writeFileSync(join(c, "hello.toml"), 'description = "Hello"\nprompt = "Hello {{args}}"');
+    symlinkSync(join(a, "brief.md"), join(b, "other.md"));
+    const read = () => host.nativeSync.discoverCommands(workspaceId);
+    const scan = read();
+    expect(scan.partial).toBe(true);
+    expect(scan.items.map((i) => i.state).sort()).toEqual(["available", "conflict", "conflict", "unsupported"]);
+    expect(scan.items.find((i) => i.executor === "gemini")?.candidate?.text).toBe("Hello $ARGUMENTS");
+    expect(scan.items.find((i) => i.executor === "claude")?.candidate?.text).toBe("Summarize $1");
+    const command = (version: string, commandId: string) =>
+      executeCommand(host, { type: "library.importCommand", workspaceId, commandId, version });
+    const version = scan.items.find((i) => i.executor === "claude")?.version ?? "";
+    writeFileSync(join(a, "brief.md"), "New instructions");
+    expect((await command(version, "changed")).error?.code).toBe("library_changed");
+    const latest = read().items.find((i) => i.executor === "claude")?.version ?? "";
+    const done = await command(latest, "copy");
+    expect(done.status).toBe("accepted");
+    expect(await command(latest, "copy")).toEqual(done);
+    expect((await command(latest, "duplicate")).error?.code).toBe("invalid");
+    expect(host.repo.librarySettings().nativeAssets).toMatchObject([
+      { name: "brief", disabled: true, executors: [], text: "New instructions" },
+    ]);
+    await host.nativeSync.syncNow();
+    expect(readFileSync(join(a, "brief.md"), "utf8")).toBe("New instructions");
+    expect(host.repo.nativeApplied().some((item) => item.path === join(a, "brief.md"))).toBe(false);
+  } finally {
+    await host.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});

@@ -1,4 +1,9 @@
-import { type BrowserVideoPlayback, createHostDirectoryStore, createHostStore } from "@ramulus/client";
+import {
+  type BrowserVideoPlayback,
+  createHostDirectoryStore,
+  createHostStore,
+  HostRequestError,
+} from "@ramulus/client";
 import { type BrowserCursorEvent, BrowserSession, buildBrowserActScript } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -13,7 +18,7 @@ import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { Workbench } from "../../Workbench.tsx";
 import { BrowserView } from "../lazy-surfaces.ts";
 import { BrowserAgentCursor } from "./BrowserAgentCursor.tsx";
-import { BrowserRemoteCanvas } from "./BrowserRemoteCanvas.tsx";
+import { BrowserRemoteCanvas, type BrowserViewportHandle } from "./BrowserRemoteCanvas.tsx";
 import { BrowserSurface } from "./BrowserSurface.tsx";
 import { BrowserToolbar } from "./BrowserToolbar.tsx";
 import type { BrowserSurfaceHandle } from "./types.ts";
@@ -283,17 +288,71 @@ describe("BrowserView end-to-end interactions", () => {
     }
   });
 
+  it.each(["iframe", "webview"])(
+    "dismisses browser lists when focus enters the %s without a parent click",
+    async (tag) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client, { reconnectDelayMs: 50 });
+      const browser = { ...makeMockAdapter(), nativeWebview: tag === "webview" };
+      const { container } = render(
+        <Workbench store={store} platform={{ ...webPlatform(), browser }} storageKey={null} synthetic />,
+      );
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
+        fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s/ }));
+        const input = await screen.findByRole("combobox", { name: "搜索或输入网址" });
+        fireEvent.change(input, { target: { value: "http://localhost:5173" } });
+        fireEvent.submit(input.closest("form")!);
+        const page = await waitFor(() => {
+          const el = container.querySelector<HTMLElement>(`.wbb-${tag}`);
+          if (!el) throw new Error("Expected embedded page");
+          return el;
+        });
+        page.tabIndex = 0;
+        const enterPage = () => {
+          act(() => page.focus());
+          if (tag === "iframe") fireEvent(window, new Event("blur"));
+          expect(document.activeElement).toBe(page);
+        };
+        const menu = screen.getByRole("button", { name: "浏览器菜单" });
+        menu.focus();
+        fireEvent.click(menu);
+        fireEvent(window, new Event("blur"));
+        expect(document.querySelector(".wbb-menu")).toBeTruthy();
+        enterPage();
+        expect(document.querySelector(".wbb-menu")).toBeNull();
+
+        act(() => input.focus());
+        expect(input.getAttribute("aria-expanded")).toBe("true");
+        enterPage();
+        expect(input.getAttribute("aria-expanded")).toBe("false");
+      } finally {
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("opens a browser tab, discovers workspace servers, navigates, toggles capture dock, and opens the overflow menu", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     const adapter = makeMockAdapter();
 
-    render(<Workbench store={store} platform={{ ...webPlatform(), browser: adapter }} storageKey={null} synthetic />);
+    const openExternal = vi.fn();
+    render(
+      <Workbench
+        store={store}
+        platform={{ ...webPlatform(), browser: adapter, openExternal }}
+        storageKey={null}
+        synthetic
+      />,
+    );
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     // Open a new Browser tab via the pane "+" menu
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     await act(async () => BrowserView.preload());
 
     // Start page shows discovered workspace servers & Import browser data button
@@ -301,11 +360,17 @@ describe("BrowserView end-to-end interactions", () => {
     expect(screen.getByRole("button", { name: /127\.0\.0\.1:5173/ }).textContent).toContain("Ramulus Workbench");
     expect(screen.getByRole("button", { name: "导入浏览器数据" })).toBeTruthy();
     expect(screen.queryByRole("button", { name: "选择浏览器" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "在默认浏览器中打开" })).toBeNull();
 
     // Navigate via clicking the workspace server row
     fireEvent.click(screen.getByRole("button", { name: /127\.0\.0\.1:5173/ }));
     const omnibox = screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement;
     await waitFor(() => expect(omnibox.value).toBe("http://127.0.0.1:5173"), { timeout: 5000 });
+
+    fireEvent.click(screen.getByRole("button", { name: "在默认浏览器中打开" }));
+    expect(openExternal).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "在外部浏览器打开" }));
+    await waitFor(() => expect(openExternal).toHaveBeenCalledExactlyOnceWith(omnibox.value));
 
     // Toggle Grab capture dock from toolbar button
     const grabToggle = screen.getByRole("button", { name: "抓取页面元素" });
@@ -413,7 +478,7 @@ describe("BrowserView end-to-end interactions", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     const choose = await screen.findByRole("button", { name: "选择浏览器" }, { timeout: 5000 });
     expect(adapter.detectLocalBrowsers).not.toHaveBeenCalled();
     return { client, store, choose, adapter, importFromLocalBrowser };
@@ -568,7 +633,7 @@ describe("BrowserView end-to-end interactions", () => {
     await waitFor(() => expect(store.getState().connection).toBe("live"));
 
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     await waitFor(
       () => {
         const btn = screen.getByRole("button", { name: /127\.0\.0\.1:5173/ });
@@ -712,6 +777,7 @@ describe("BrowserView end-to-end interactions", () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const hostStore = createHostStore(client, { reconnectDelayMs: 50 });
     const sentInputs: unknown[] = [];
+    const prepareInput = vi.fn();
     let frameHandler:
       | ((frame: { mime: string; dataBase64?: string; jpeg?: Uint8Array; width: number; height: number }) => void)
       | null = null;
@@ -725,6 +791,7 @@ describe("BrowserView end-to-end interactions", () => {
               frameHandler = cbs.onFrame ?? null;
               cbs.onReady?.();
               return {
+                prepareInput,
                 sendInput: async (action: unknown) => {
                   sentInputs.push(action);
                 },
@@ -743,6 +810,23 @@ describe("BrowserView end-to-end interactions", () => {
     const origRaf = globalThis.requestAnimationFrame;
     const origCancelRaf = globalThis.cancelAnimationFrame;
     const rafQueue: FrameRequestCallback[] = [];
+    const origResizeObserver = globalThis.ResizeObserver;
+    const observers = new Set<(entries: { contentRect: DOMRect }[]) => void>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        readonly resize: (entries: { contentRect: DOMRect }[]) => void;
+        constructor(resize: (entries: { contentRect: DOMRect }[]) => void) {
+          this.resize = resize;
+        }
+        observe(target: Element) {
+          if (target instanceof HTMLCanvasElement) observers.add(this.resize);
+        }
+        disconnect() {
+          observers.delete(this.resize);
+        }
+      },
+    );
     const closeSpy = vi.fn();
     vi.stubGlobal(
       "createImageBitmap",
@@ -823,8 +907,51 @@ describe("BrowserView end-to-end interactions", () => {
       expect(canvas.width).toBe(1280);
       expect(canvas.height).toBe(800);
 
+      // A static stream has no later frame to restore a discarded compositor layer.
+      const draw = canvas.getContext("2d")!.drawImage;
+      const resize = (width: number) => {
+        for (const observer of observers) observer([{ contentRect: new DOMRect(0, 0, width, 400) }]);
+      };
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        act(() => {
+          resize(800);
+          vi.advanceTimersByTime(100);
+          expect(draw).toHaveBeenCalledTimes(1);
+          resize(680);
+          vi.advanceTimersByTime(50);
+          resize(640);
+          vi.advanceTimersByTime(50);
+          expect(draw).toHaveBeenCalledTimes(1);
+          vi.advanceTimersByTime(100);
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+      expect(draw).toHaveBeenCalledTimes(2);
+      expect(draw).toHaveBeenLastCalledWith(canvas, 0, 0, 1, 1, 0, 0, 1, 1);
+      expect(createImageBitmap).toHaveBeenCalledOnce();
+
       // Push 10 subsequent frames -> ZERO additional React re-renders!
       const rendersAfterFirstFrame = renders;
+      const burstClock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 100);
+      const decodedBeforeBurst = vi.mocked(createImageBitmap).mock.calls.length;
+      try {
+        await act(async () => {
+          for (let i = 0; i < 10; i++) {
+            frameHandler?.({ mime: "image/jpeg", jpeg: new Uint8Array([i]), width: 1280, height: 800 });
+            await Promise.resolve();
+          }
+          expect(vi.mocked(createImageBitmap).mock.calls.length - decodedBeforeBurst).toBe(1);
+          flushRaf();
+          await Promise.resolve();
+        });
+        const decoded = vi.mocked(createImageBitmap).mock.calls.slice(decodedBeforeBurst);
+        expect(decoded).toHaveLength(2);
+        expect(new Uint8Array(await (decoded[1]![0] as Blob).arrayBuffer())).toEqual(new Uint8Array([9]));
+      } finally {
+        burstClock.mockRestore();
+      }
       await act(async () => {
         for (let i = 2; i <= 11; i += 1) {
           frameHandler?.({ mime: "image/jpeg", dataBase64: btoa(`f${i}`), width: 1280, height: 800 });
@@ -834,6 +961,13 @@ describe("BrowserView end-to-end interactions", () => {
       });
       expect(renders).toBe(rendersAfterFirstFrame);
       expect(closeSpy).toHaveBeenCalled();
+      const decoded = vi.mocked(createImageBitmap).mock.calls.length;
+      await act(async () => {
+        frameHandler?.({ mime: "image/jpeg", dataBase64: btoa("f11"), width: 1280, height: 800 });
+        await Promise.resolve();
+        flushRaf();
+      });
+      expect(createImageBitmap).toHaveBeenCalledTimes(decoded);
 
       // Native non-passive wheel coalesces multiple rapid deltas into 1 wheel action per rAF and calls preventDefault()
       vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({
@@ -868,13 +1002,84 @@ describe("BrowserView end-to-end interactions", () => {
       expect(sentInputs).toEqual([{ kind: "wheel", nx: 0.5, ny: 0.5, deltaX: 0, deltaY: 75 }]);
       const finger = (clientY: number) => ({ clientX: 640, clientY, identifier: 77 });
       expect(stage.getAttribute("data-gesture-lock")).toBe("all");
+      // Browser-generated dblclick and contextmenu notifications accompany
+      // real presses. Neither should generate a third remote press.
+      sentInputs.length = 0;
+      const mouse = { pointerType: "mouse", pointerId: 1, button: 0, clientX: 640, clientY: 400 };
+      await act(async () => {
+        stage.dispatchEvent(makeWheel(40));
+        for (let i = 0; i < 2; i++) {
+          fireEvent.pointerDown(stage, mouse);
+          fireEvent.pointerUp(stage, mouse);
+        }
+        fireEvent.doubleClick(stage, mouse);
+        const right = { ...mouse, button: 2 };
+        fireEvent.pointerDown(stage, right);
+        fireEvent.contextMenu(stage, right);
+        fireEvent.pointerUp(stage, right);
+        flushRaf();
+      });
+      expect(sentInputs).toEqual([
+        expect.objectContaining({ kind: "wheel", deltaY: 40 }),
+        ...[1, 2, 1].flatMap((clicks, index) =>
+          ["pointer_down", "pointer_up"].map((kind) =>
+            expect.objectContaining({ kind, clicks, button: index === 2 ? "right" : "left" }),
+          ),
+        ),
+      ]);
+      sentInputs.length = 0;
+      expect(prepareInput).not.toHaveBeenCalled();
+      await act(async () => {
+        for (let i = 0; i < 2; i++) {
+          fireEvent.touchStart(stage, { touches: [finger(400)] });
+          expect(prepareInput).toHaveBeenCalledTimes(i + 1);
+          fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(400)] });
+        }
+        fireEvent.doubleClick(stage, mouse);
+      });
+      expect(sentInputs).toEqual([
+        expect.objectContaining({ kind: "click", clicks: 1 }),
+        expect.objectContaining({ kind: "pointer_down", clicks: 2 }),
+        expect.objectContaining({ kind: "pointer_up", clicks: 2 }),
+      ]);
+      fireEvent.touchCancel(stage, { touches: [], changedTouches: [finger(400)] });
+      const touchClock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 100);
+      try {
+        // Adjacent refreshes can both deliver input before the next rAF.
+        // Forward the first immediately, combining faster samples only.
+        sentInputs.length = 0;
+        fireEvent.touchStart(stage, { touches: [finger(400)] });
+        fireEvent.touchMove(stage, { touches: [finger(380)] });
+        await Promise.resolve();
+        expect(sentInputs).toEqual([expect.objectContaining({ kind: "wheel", deltaY: 28 })]);
+        touchClock.mockReturnValue(performance.now() + 2);
+        fireEvent.touchMove(stage, { touches: [finger(375)] });
+        flushRaf();
+        expect(sentInputs).toHaveLength(1);
+        touchClock.mockReturnValue(performance.now() + 15);
+        fireEvent.touchMove(stage, { touches: [finger(370)] });
+        await Promise.resolve();
+        expect(sentInputs).toHaveLength(2);
+        expect(sentInputs.at(-1)).toMatchObject({ kind: "wheel", deltaY: 14 });
+        fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(370)] });
+        flushRaf();
+        expect(sentInputs).toHaveLength(2);
+      } finally {
+        touchClock.mockRestore();
+      }
       for (const moves of [[], [350, 300, 250], [380, 350, 300, 250, 400]]) {
         sentInputs.length = 0;
         fireEvent.touchStart(stage, { touches: [finger(400)] });
-        for (const y of moves) {
-          fireEvent.touchMove(stage, { touches: [finger(y)] });
-          flushRaf();
-          await Promise.resolve();
+        const clock = vi.spyOn(performance, "now");
+        try {
+          for (const y of moves) {
+            clock.mockReturnValue(performance.now() + 17);
+            fireEvent.touchMove(stage, { touches: [finger(y)] });
+            flushRaf();
+            await Promise.resolve();
+          }
+        } finally {
+          clock.mockRestore();
         }
         fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(moves.at(-1) ?? 400)] });
         flushRaf();
@@ -885,9 +1090,27 @@ describe("BrowserView end-to-end interactions", () => {
             : [expect.objectContaining({ kind: "click" })],
         );
       }
+      // The same gesture can arrive as fractional moves, a coalesced
+      // frame or only the release. It should always travel 20 * 1.4.
+      for (const samples of [[], [390, 385], Array.from({ length: 26 }, (_, i) => 390 - i / 5)]) {
+        sentInputs.length = 0;
+        fireEvent.touchStart(stage, { touches: [finger(400)] });
+        for (const y of samples) {
+          fireEvent.touchMove(stage, { touches: [finger(y)] });
+          if (samples.length > 2) flushRaf();
+          await Promise.resolve();
+        }
+        fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(380)] });
+        await Promise.resolve();
+        const distance = () =>
+          sentInputs.reduce<number>((total, input) => total + (input as { deltaY: number }).deltaY, 0);
+        expect(distance()).toBe(28);
+        flushRaf();
+        expect(distance()).toBe(28);
+      }
       sentInputs.length = 0;
       fireEvent.touchStart(stage, { touches: [finger(400)] });
-      fireEvent.touchCancel(stage, { touches: [], changedTouches: [finger(400)] });
+      fireEvent.touchCancel(stage, { touches: [], changedTouches: [finger(380)] });
       fireEvent.touchStart(stage, { touches: [finger(400), finger(500)] });
       fireEvent.touchEnd(stage, { touches: [finger(400)], changedTouches: [finger(500)] });
       fireEvent.touchEnd(stage, { touches: [], changedTouches: [finger(400)] });
@@ -906,6 +1129,7 @@ describe("BrowserView end-to-end interactions", () => {
       hostStore.stop();
       client.dispose();
       context.mockRestore();
+      vi.stubGlobal("ResizeObserver", origResizeObserver);
       vi.stubGlobal("createImageBitmap", origBitmap);
       vi.stubGlobal("requestAnimationFrame", origRaf);
       vi.stubGlobal("cancelAnimationFrame", origCancelRaf);
@@ -927,7 +1151,7 @@ describe("BrowserView end-to-end interactions", () => {
 
     // Open a Host-backed Browser tab so Host <-> Renderer sync is active.
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
 
     const omnibox = await waitFor(() => screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement);
 
@@ -1140,6 +1364,12 @@ describe("BrowserView end-to-end interactions", () => {
       act(() => streamCbs?.onStreamMode?.({ mode: "dynamic_h264", fps: 60 }));
       expect(container.querySelector('[data-testid="browser-stream-codec"]')).toBeNull();
 
+      const canvas = container.querySelector<HTMLCanvasElement>("canvas.wbb-remote-frame")!;
+      // Happy DOM drops container units when serializing width. Observe
+      // the CSS writes to catch any refit on a decoder resolution change.
+      const styles = vi.spyOn(canvas.style, "setProperty");
+      const widths = () => styles.mock.calls.filter(([name]) => name === "width").map(([, value]) => value);
+
       // 1. Escalate to H.264 video stream: decodes IDR + delta and lights up subtle H.264 badge
       await act(async () => {
         streamCbs?.onStreamMode?.({ mode: "dynamic_h264", fps: 60 });
@@ -1156,9 +1386,9 @@ describe("BrowserView end-to-end interactions", () => {
         flushRaf();
       });
 
-      const canvas = container.querySelector<HTMLCanvasElement>("canvas.wbb-remote-frame")!;
       expect(canvas.dataset.ready).toBe("true");
       expect(canvas.dataset.streamMode).toBe("dynamic_h264");
+      expect(widths()).toEqual([expect.stringContaining("1280px")]);
       expect(container.querySelector('[data-testid="browser-stream-codec"]')?.textContent).toBe("H.264");
       expect(decodedCount).toBe(1);
       expect(vfClose).toHaveBeenCalledTimes(1);
@@ -1204,6 +1434,7 @@ describe("BrowserView end-to-end interactions", () => {
         expect(canvas.dataset.streamMode).toBe("webrtc");
         expect(canvas.style.aspectRatio).toBe("1280 / 720");
         expect(canvas.width).toBe(640);
+        expect(widths()).toHaveLength(1);
         expect(presented).toHaveBeenCalledOnce();
         expect(failed).not.toHaveBeenCalled();
       } finally {
@@ -1213,6 +1444,66 @@ describe("BrowserView end-to-end interactions", () => {
       }
       expect(cancel).toHaveBeenCalledWith(1);
       expect(video.srcObject).toBeNull();
+
+      // A decoded WebRTC frame must survive the last in-flight JPEG. Only
+      // an actual draw confirms the upgrade. Aborting releases pending frames.
+      const processorLifetime = new AbortController();
+      const cancelRead = vi.fn();
+      let push!: (image: VideoFrame) => void;
+      const source = new ReadableStream<VideoFrame>({
+        start(controller) {
+          push = (image) => controller.enqueue(image);
+        },
+        cancel: cancelRead,
+      });
+      const processor = class {
+        readable = source;
+      };
+      const originalProcessor = Reflect.get(window, "MediaStreamTrackProcessor");
+      vi.stubGlobal("MediaStreamTrackProcessor", processor);
+      const first = { displayWidth: 800, displayHeight: 450, close: vi.fn() };
+      const pending = { ...first, close: vi.fn() };
+      const late = { ...first, close: vi.fn() };
+      presented.mockClear();
+      try {
+        await act(async () => {
+          streamCbs?.onVideoTrack({
+            track: {} as MediaStreamTrack,
+            width: 1280,
+            height: 720,
+            signal: processorLifetime.signal,
+            presented,
+            failed,
+          });
+          push(first as unknown as VideoFrame);
+          await Promise.resolve();
+          streamCbs?.onFrame({ mime: "image/jpeg", jpeg: new Uint8Array([1]), width: 640, height: 360 });
+        });
+        expect(presented).not.toHaveBeenCalled();
+        expect(first.close).not.toHaveBeenCalled();
+        act(flushRaf);
+        expect(canvas.width).toBe(800);
+        expect(widths()).toHaveLength(1);
+        expect(canvas.style.aspectRatio).toBe("1280 / 720");
+        expect(first.close).toHaveBeenCalledOnce();
+        expect(presented).toHaveBeenCalledOnce();
+        await act(async () => {
+          push(pending as unknown as VideoFrame);
+          await Promise.resolve();
+          push(late as unknown as VideoFrame);
+          processorLifetime.abort();
+        });
+        act(flushRaf);
+        expect(pending.close).toHaveBeenCalledOnce();
+        expect(late.close).toHaveBeenCalledOnce();
+        styles.mockRestore();
+        expect(cancelRead).toHaveBeenCalledOnce();
+        expect(presented).toHaveBeenCalledOnce();
+        expect(failed).not.toHaveBeenCalled();
+      } finally {
+        processorLifetime.abort();
+        vi.stubGlobal("MediaStreamTrackProcessor", originalProcessor);
+      }
 
       // 2. De-escalate to crisp static JPEG settle frame on the exact same canvas (zero blanking)
       await act(async () => {
@@ -1389,7 +1680,7 @@ describe("BrowserView end-to-end interactions", () => {
 
     // Open that browser tab via UI by clicking new browser or opening through Host session list.
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     const omnibox = await waitFor(() => screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement);
     fireEvent.focus(omnibox);
     fireEvent.change(omnibox, { target: { value: "http://127.0.0.1:5173" } });
@@ -1430,6 +1721,71 @@ describe("BrowserView end-to-end interactions", () => {
     nowSpy.mockRestore();
     store.stop();
     client.dispose();
+  });
+
+  it("shares the Host profile list across browser tabs and revalidates after invalidation", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const browser = client.browser!;
+    const list = vi.spyOn(browser, "listProfiles").mockResolvedValue([]);
+    const workspaceId = (await client.snapshot()).workspaces[0]!.id;
+    const page = { workspaceId, url: "https://example.com/", lazy: true };
+    const first = await browser.openSession({ ...page, name: "Preview A" });
+    const second = await browser.openSession({ ...page, name: "Preview B" });
+    const platform = { ...webPlatform(), browser: { ...makeMockAdapter(), nativeWebview: true } };
+    const { container } = render(<Workbench store={store} platform={platform} storageKey={null} />);
+    try {
+      const open = async ({ name, id }: BrowserSession) => {
+        fireEvent.keyDown(await screen.findByRole("treeitem", { name: name! }), { key: "Enter" });
+        await waitFor(() => {
+          expect(container.querySelector(`[data-tab-panel="browser:${id}"]:not([inert]) .wbb-webview`)).toBeTruthy();
+        });
+      };
+      await open(first);
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+      await open(second);
+      await open(first);
+      expect(list).toHaveBeenCalledTimes(1);
+      act(() => store.resources.invalidate("browser:profiles:", { hard: true }));
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(2));
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("waits for a restored session before discovering servers and still handles local workspace keys", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const host = createHostStore(client);
+    const ui = createUiStore(null);
+    const browser = { ...makeMockAdapter(), nativeWebview: true };
+    const discover = vi.spyOn(client, "discoverDevServers").mockResolvedValue([]);
+    const shell = { ui, host, platform: { ...webPlatform(), browser }, overlays: {} };
+    const view = (tabKey: string) => (
+      <I18nProvider i18n={createI18n("en")}>
+        <HostProvider store={host}>
+          <UiContext.Provider value={ui}>
+            <ShellContext.Provider value={shell as never}>
+              <BrowserView tabKey={tabKey} paneId="p1" />
+            </ShellContext.Provider>
+          </UiContext.Provider>
+        </HostProvider>
+      </I18nProvider>
+    );
+    try {
+      await host.start();
+      await waitFor(() => expect(host.getState().connection).toBe("live"));
+      const { rerender } = render(view("browser:br-pending"));
+      await screen.findByRole("combobox");
+      expect(discover).not.toHaveBeenCalled();
+      expect(browser.discoverServers).not.toHaveBeenCalled();
+      const ws = host.getState().workspaces[0]!.id;
+      rerender(view(`browser:${ws}:local`));
+      await waitFor(() => expect(discover).toHaveBeenCalledWith(ws));
+    } finally {
+      host.stop();
+      client.dispose();
+    }
   });
 
   it("retains unstored Host-backed BrowserView webview across transient Host session absence and cross-tab profile changes", async () => {
@@ -1502,20 +1858,107 @@ describe("BrowserView end-to-end interactions", () => {
     }
   });
 
+  it.each(["restart", "idle", "grant", "epoch", "page", "agent", "hidden", "cold"])(
+    "only resumes the same previously painted foreground page after a verified Host restart (%s)",
+    async (scenario) => {
+      const context = mockRemoteCanvas();
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const store = createHostStore(client);
+      const i18n = createI18n("en");
+      const host = {
+        id: "host",
+        kind: "remote" as const,
+        name: "Test",
+        status: "online" as const,
+        dataEpoch: "epoch",
+        instanceId: "first",
+        version: "1.0.0",
+      };
+      let grantId = "device";
+      const state = store.getState();
+      store.getState = () => ({ ...state, host });
+      store.scopeForResource = () => ({ hostId: host.id, dataEpoch: host.dataEpoch, grantId });
+      const session = BrowserSession.parse({
+        id: "session",
+        workspaceId: "workspace",
+        agentId: null,
+        backend: "headless_cdp",
+        ownerKind: scenario === "agent" ? "agent" : "user",
+        url: "https://example.com/",
+        createdAt: 1,
+        updatedAt: 1,
+        lastActivityAt: 1,
+        state: "ready",
+      });
+      const close = vi.fn();
+      const wake = vi.fn();
+      let paint!: () => void;
+      const connectStream = vi.fn((_id: string, callbacks: { onFrame: (frame: unknown) => void }) => {
+        paint = () => callbacks.onFrame({ mime: "image/jpeg", jpeg: Uint8Array.of(1), width: 800, height: 600 });
+        return { close };
+      });
+      const shell = { host: { client: { browser: { connectStream } } }, platform: webPlatform() };
+      const tree = (page: BrowserSession, hidden = false) => (
+        <I18nProvider i18n={i18n}>
+          <HostProvider store={store}>
+            <ShellContext.Provider value={shell as never}>
+              <BrowserRemoteCanvas session={page} hidden={hidden} onWakeSession={wake} />
+            </ShellContext.Provider>
+          </HostProvider>
+        </I18nProvider>
+      );
+      vi.stubGlobal("ImageDecoder", undefined);
+      vi.stubGlobal("createImageBitmap", async () => ({ width: 800, height: 600, close: vi.fn() }));
+      try {
+        const { container, rerender } = render(tree(session));
+        if (scenario !== "cold") {
+          await act(async () => paint());
+          await waitFor(() => expect(container.querySelector(".wbb-remote-pill.is-live")).toBeTruthy());
+        }
+        if (scenario === "hidden") rerender(tree(session, true));
+        if (scenario === "grant") grantId = "other";
+        if (scenario === "epoch") host.dataEpoch = "other";
+        if (scenario !== "idle") host.instanceId = "second";
+        const restored = { ...session, state: "hibernated" as const };
+        if (scenario === "page") restored.url += "other";
+        rerender(tree(restored));
+        expect(wake).not.toHaveBeenCalled();
+        if (scenario === "restart") {
+          expect(container.querySelector(".wbb-remote-frame")).toBeTruthy();
+          rerender(tree(session));
+          expect(container.querySelector(".wbb-remote-frame")).toBeTruthy();
+        } else {
+          expect(container.querySelector(".wbb-remote-frame")).toBeNull();
+          expect(close).toHaveBeenCalledOnce();
+        }
+      } finally {
+        context.mockRestore();
+        vi.unstubAllGlobals();
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
   it("BrowserRemoteCanvas holds the last painted frame across hide/reveal and auto-reconnects on transient close", async () => {
     const context = mockRemoteCanvas();
     vi.useFakeTimers();
     const i18n = createI18n("en");
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const hostStore = createHostStore(client, { reconnectDelayMs: 50 });
+    const origImageDecoder = globalThis.ImageDecoder;
     let connectCount = 0;
     let latestCbs: {
       onReady?: () => void;
       onReconnecting?: () => void;
+      onInputError?: (error: Error) => void;
       onFrame?: (frame: { mime: string; jpeg?: Uint8Array; width: number; height: number }) => void;
       onClose?: () => void;
     } | null = null;
     const sentInputs: unknown[] = [];
+    const takeControl = vi.fn(async () => ({ id: "lease-1" }));
+    const releaseControl = vi.fn(async () => {});
+    const toast = vi.fn();
 
     const fakeShell = {
       platform: webPlatform(),
@@ -1524,6 +1967,7 @@ describe("BrowserView end-to-end interactions", () => {
           browser: {
             connectStream: (_sid: string, cbs: NonNullable<typeof latestCbs>) => {
               connectCount += 1;
+              if (connectCount === 4) throw new HostRequestError(404, "host_resource_missing", "Host is restoring");
               latestCbs = cbs;
               return {
                 sendInput: async (action: unknown) => {
@@ -1532,12 +1976,12 @@ describe("BrowserView end-to-end interactions", () => {
                 close: () => {},
               };
             },
-            takeControl: async () => ({ id: "lease-1" }),
-            releaseControl: async () => {},
+            takeControl,
+            releaseControl,
           },
         },
       },
-      overlays: { toast: () => {} },
+      overlays: { toast },
     };
 
     const origBitmap = globalThis.createImageBitmap;
@@ -1590,12 +2034,20 @@ describe("BrowserView end-to-end interactions", () => {
       updatedAt: 1,
     } as never;
 
+    const viewport = createRef<BrowserViewportHandle>();
+    const toolbar = createRef<HTMLDivElement>();
     try {
       const renderTree = (hidden: boolean) => (
         <I18nProvider i18n={i18n}>
           <HostProvider store={hostStore}>
             <ShellContext.Provider value={fakeShell as never}>
-              <BrowserRemoteCanvas session={session} hidden={hidden} />
+              <div ref={toolbar} />
+              <BrowserRemoteCanvas
+                session={session}
+                toolbarHost={toolbar.current}
+                viewportRef={viewport}
+                hidden={hidden}
+              />
             </ShellContext.Provider>
           </HostProvider>
         </I18nProvider>
@@ -1613,8 +2065,105 @@ describe("BrowserView end-to-end interactions", () => {
       const canvas = container.querySelector<HTMLCanvasElement>("canvas.wbb-remote-frame")!;
       expect(canvas.dataset.ready).toBe("true");
 
-      // 1. Hiding and unhiding keeps data-ready="true" (zero blank loading screen flash!).
+      // A newly mounted toolbar can adopt the controls without replacing the live stream.
+      rerender(renderTree(false));
+      expect(toolbar.current?.querySelector(".wbb-remote-pill.is-live")).toBeTruthy();
+      expect(container.querySelectorAll(".wbb-remote-bar")).toHaveLength(1);
+      const toggle = within(toolbar.current!).getByRole("button", { name: /Expand toolbar.*Live/ });
+      const controls = toolbar.current!.querySelector<HTMLElement>(".wbb-remote-bar")!;
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(toggle.getAttribute("aria-controls")).toBe(controls.id);
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.keyDown(screen.getByRole("button", { name: "Zoom in" }), { key: "Escape" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(document.activeElement).toBe(toggle);
+      expect(toolbar.current?.querySelector(".wbb-remote-bar")).toBe(controls);
+      expect(container.querySelector(".wbb-remote-frame")).toBe(canvas);
+      expect(connectCount).toBe(1);
+
+      // A decode can overlap the previous paint. Never present a stale result after hide.
+      const decoded = () => ({ displayWidth: 1280, displayHeight: 800, close: vi.fn() });
+      const first = decoded();
+      const second = decoded();
+      const delayed = decoded();
+      const newest = decoded();
+      const superseded = decoded();
+      const pending = decoded();
+      const stale = decoded();
+      let finishLate!: (value: { image: typeof stale }) => void;
+      const late = new Promise<{ image: typeof stale }>((resolve) => {
+        finishLate = resolve;
+      });
+      const closeDecoder = vi.fn();
+      const decode = vi
+        .fn()
+        .mockResolvedValueOnce({ image: first })
+        .mockResolvedValueOnce({ image: second })
+        .mockResolvedValueOnce({ image: delayed })
+        .mockResolvedValueOnce({ image: newest })
+        .mockResolvedValueOnce({ image: superseded })
+        .mockResolvedValueOnce({ image: pending })
+        .mockReturnValueOnce(late)
+        .mockRejectedValueOnce(new Error("JPEG unsupported"));
+      const bytes = new Uint8Array([1, 2, 3, 4]).subarray(2);
+      vi.stubGlobal(
+        "ImageDecoder",
+        class {
+          constructor(init: ImageDecoderInit) {
+            expect(init.data).toBe(bytes);
+          }
+          decode = decode;
+          close = closeDecoder;
+        },
+      );
+      const sendJpeg = () => latestCbs?.onFrame?.({ mime: "image/jpeg", jpeg: bytes, width: 1280, height: 800 });
+      const draw = canvas.getContext("2d")!.drawImage;
+      const adjacent = async () => {
+        sendJpeg();
+        await Promise.resolve();
+        vi.advanceTimersByTime(5);
+        sendJpeg();
+        await Promise.resolve();
+      };
+      // Adjacent images straddling a refresh are consumed on consecutive ticks.
+      await act(adjacent);
+      act(flushRaf);
+      expect(draw).toHaveBeenLastCalledWith(first, 0, 0, 1280, 800);
+      expect(first.close).toHaveBeenCalledOnce();
+      expect(second.close).not.toHaveBeenCalled();
+      act(flushRaf);
+      expect(draw).toHaveBeenLastCalledWith(second, 0, 0, 1280, 800);
+      expect(second.close).toHaveBeenCalledOnce();
+
+      // A stalled renderer catches up without painting the old image first.
+      await act(adjacent);
+      vi.advanceTimersByTime(50);
+      act(flushRaf);
+      expect(draw).toHaveBeenLastCalledWith(newest, 0, 0, 1280, 800);
+      expect(delayed.close).toHaveBeenCalledOnce();
+      expect(newest.close).toHaveBeenCalledOnce();
+      const draws = vi.mocked(draw).mock.calls.length;
+      await act(async () => {
+        for (let i = 0; i < 3; i++) {
+          vi.advanceTimersByTime(17);
+          sendJpeg();
+          await Promise.resolve();
+        }
+      });
+      expect(decode).toHaveBeenCalledTimes(7);
+      expect(superseded.close).toHaveBeenCalledOnce();
+      expect(pending.close).not.toHaveBeenCalled();
       rerender(renderTree(true));
+      expect(pending.close).toHaveBeenCalledOnce();
+      expect(closeDecoder).toHaveBeenCalledTimes(7);
+      await act(async () => {
+        finishLate({ image: stale });
+        await Promise.resolve();
+        flushRaf();
+      });
+      expect(stale.close).toHaveBeenCalledOnce();
+      expect(draw).toHaveBeenCalledTimes(draws);
       expect(canvas.dataset.ready).toBe("true");
       rerender(renderTree(false));
       expect(canvas.dataset.ready).toBe("true");
@@ -1624,8 +2173,13 @@ describe("BrowserView end-to-end interactions", () => {
       await act(async () => {
         latestCbs?.onReady?.();
         fireEvent.keyDown(stage, { key: "Enter" });
-        latestCbs?.onFrame?.({ mime: "image/jpeg", jpeg: new Uint8Array([3]), width: 1280, height: 800 });
+        // Unsupported WebCodecs must retry the original view through createImageBitmap.
+        sendJpeg();
         await Promise.resolve();
+        await Promise.resolve();
+        expect(closeDecoder).toHaveBeenCalledTimes(8);
+        const blob = vi.mocked(createImageBitmap).mock.calls.at(-1)?.[0] as Blob;
+        expect(new Uint8Array(await blob.arrayBuffer())).toEqual(bytes);
         fireEvent.keyDown(stage, { key: "Enter" });
       });
       expect(sentInputs).toHaveLength(0);
@@ -1638,6 +2192,49 @@ describe("BrowserView end-to-end interactions", () => {
       expect(sentInputs).toHaveLength(1);
       sentInputs.length = 0;
 
+      // A rejected burst retires the grant and any unfinished gesture, but
+      // the next deliberate action can take control on the same picture.
+      const pendingTap = { clientX: 50, clientY: 50 };
+      vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 400, 250));
+      fireEvent.touchStart(stage, { touches: [pendingTap] });
+      act(() => {
+        latestCbs?.onInputError?.(new Error("busy"));
+        latestCbs?.onInputError?.(new Error("busy"));
+      });
+      expect(toast).toHaveBeenCalledOnce();
+      expect(releaseControl).toHaveBeenCalledOnce();
+      await act(async () => {
+        fireEvent.touchEnd(stage, { touches: [], changedTouches: [pendingTap] });
+      });
+      expect(sentInputs).toHaveLength(0);
+      await act(async () => {
+        fireEvent.keyDown(stage, { key: "Enter" });
+      });
+      expect(takeControl).toHaveBeenCalledTimes(2);
+      expect(sentInputs).toHaveLength(1);
+      sentInputs.length = 0;
+
+      const group = within(screen.getByRole("group", { name: "Stream zoom" }));
+      expect(group.getByRole<HTMLButtonElement>("button", { name: "Zoom out" }).disabled).toBe(true);
+      Object.defineProperties(stage, { clientWidth: { value: 400 }, clientHeight: { value: 600 } });
+      Object.defineProperties(canvas, { clientWidth: { value: 400 }, clientHeight: { value: 250 } });
+      fireEvent.click(group.getByRole("button", { name: "Zoom in" }));
+      expect(viewport.current?.zoom()).toBe(1.25);
+      act(() => viewport.current?.step(1));
+      expect(group.getByText("150%")).toBeTruthy();
+      fireEvent.click(group.getByRole("button", { name: "Drag to pan the view" }));
+      const local = screen.getByRole("application", { name: "Drag to pan the view" });
+      for (let index = 0; index < 4; index++) fireEvent.keyDown(local, { key: "ArrowRight" });
+      fireEvent.keyDown(local, { key: "ArrowDown" });
+      expect(canvas.style.transform).toBe("translate3d(-100px, 0px, 0) scale(1.5)");
+      fireEvent.keyDown(local, { key: "Escape" });
+      expect(local.isConnected).toBe(false);
+      fireEvent.click(group.getByText("150%"));
+      expect(viewport.current?.zoom()).toBe(1);
+      expect(canvas.style.transform).toBe("");
+      expect(sentInputs).toHaveLength(0);
+      expect(connectCount).toBe(2);
+
       await act(async () => {
         latestCbs?.onReconnecting?.();
         fireEvent.keyDown(stage, { key: "Enter" });
@@ -1645,6 +2242,12 @@ describe("BrowserView end-to-end interactions", () => {
       expect(sentInputs).toHaveLength(0);
       expect(canvas.dataset.ready).toBe("true");
       expect(container.querySelector(".wbb-remote-pill.is-live")).toBeNull();
+      expect(toolbar.current?.querySelector<HTMLButtonElement>(".voice-btn")?.disabled).toBe(true);
+      expect(screen.getByText("Last frame · Input paused")).toBeTruthy();
+      expect(screen.getByText("Reconnecting…")).toBeTruthy();
+      // A touch that starts on the frozen picture must not click after recovery.
+      fireEvent.touchStart(stage, { touches: [pendingTap] });
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Keyboard & IME" }).disabled).toBe(true);
       await act(async () => {
         latestCbs?.onFrame?.({ mime: "image/jpeg", jpeg: new Uint8Array([4]), width: 1280, height: 800 });
         await Promise.resolve();
@@ -1652,6 +2255,11 @@ describe("BrowserView end-to-end interactions", () => {
       });
       expect(container.querySelector(".wbb-remote-pill.is-live")).toBeTruthy();
 
+      expect(toolbar.current?.querySelector<HTMLButtonElement>(".voice-btn")?.disabled).toBe(false);
+      fireEvent.touchEnd(stage, { touches: [], changedTouches: [pendingTap] });
+      expect(sentInputs).toHaveLength(0);
+      expect(screen.queryByText("Last frame · Input paused")).toBeNull();
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "Keyboard & IME" }).disabled).toBe(false);
       // 2. Transient onClose holds the last frame and automatically retries after 800ms backoff.
       act(() => {
         latestCbs?.onClose?.();
@@ -1675,9 +2283,8 @@ describe("BrowserView end-to-end interactions", () => {
         vi.advanceTimersByTime(1650);
       });
       expect(connectCount).toBe(4);
-      act(() => {
-        latestCbs?.onClose?.();
-      });
+      expect(canvas.dataset.ready).toBe("true");
+      // A synchronous directory miss retains the frame and schedules its own retry.
       act(() => {
         vi.advanceTimersByTime(3250);
       });
@@ -1686,11 +2293,16 @@ describe("BrowserView end-to-end interactions", () => {
         latestCbs?.onClose?.();
       });
       expect(canvas.dataset.ready).toBe("true");
-      expect(
-        within(container.querySelector<HTMLElement>(".wbb-remote-bar")!).getByRole("button", { name: "Retry" }),
-      ).toBeTruthy();
+      // A failed stream exposes Retry directly, including in a previously collapsed pane.
+      expect(toolbar.current?.querySelector(".wbb-stream-toggle")).toBeNull();
+      const retry = within(controls).getByRole("button", { name: "Retry" });
+      fireEvent.focus(retry);
+      fireEvent.click(retry);
+      expect(toolbar.current?.querySelector(".wbb-stream-toggle")?.getAttribute("aria-expanded")).toBe("false");
+      expect(container.querySelector(".wbb-remote-frame")).toBe(canvas);
     } finally {
       context.mockRestore();
+      vi.stubGlobal("ImageDecoder", origImageDecoder);
       vi.useRealTimers();
       hostStore.stop();
       client.dispose();
@@ -1712,7 +2324,7 @@ describe("BrowserView end-to-end interactions", () => {
 
     // Open a Browser tab in Workbench and navigate so a live <webview> is mounted.
     fireEvent.click(await screen.findByRole("button", { name: "新建标签" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘\/|Ctrl\+Alt\+\/)/ }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: /^浏览器\s+(?:⌥⌘T|Ctrl\+Alt\+T)/ }));
     const omnibox = await waitFor(() => screen.getByRole("combobox", { name: "搜索或输入网址" }) as HTMLInputElement);
     fireEvent.focus(omnibox);
     fireEvent.change(omnibox, { target: { value: "https://example.com/keepalive" } });

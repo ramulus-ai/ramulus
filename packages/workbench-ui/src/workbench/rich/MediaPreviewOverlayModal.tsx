@@ -1,7 +1,17 @@
 // Lazy-loaded global Tier-4 frosted glass modal for video, audio, and PDF previews.
 // Shared across GenUI media cards, Thread attachments, and any Workbench surface via `useMediaPreview()`.
 import "../preview/preview.css";
-import { Suspense, useCallback, useContext, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
+import {
+  Suspense,
+  useCallback,
+  useContext,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { formatUserError } from "../../errors.ts";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -12,6 +22,8 @@ import { type MenuItem, useOptionalOverlays } from "../../ui/overlays.tsx";
 import { PreviewStatus } from "../preview/Controls.tsx";
 import { PreviewHeaderProvider, usePreviewHeaderHost } from "../preview/header-slot.tsx";
 import { MediaPreview, PdfPreview } from "../preview/lazy-previews.ts";
+import { useVideoTransfer, VideoDownload } from "../preview/VideoDownload.tsx";
+import { fullscreenElement } from "../preview/video-fullscreen.ts";
 import { FileActions } from "./FileActions.tsx";
 import { readRamulusVisualSnapshot } from "./genui-kit.ts";
 import { formatImageBytes } from "./image-format.ts";
@@ -24,6 +36,7 @@ import {
   saveMediaFile,
 } from "./media-actions.ts";
 import { usePreviewBackdrop } from "./use-preview-backdrop.ts";
+import { bindVideoPull, videoOriginTransform } from "./video-preview-motion.ts";
 
 const CLOSE_ANIMATION_MS = 140;
 
@@ -52,6 +65,8 @@ export function MediaPreviewOverlayModal({
   const modalRef = useRef<HTMLDivElement>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [closing, setClosing] = useState(false);
+  const expandedVideo = request.kind === "video";
+  const bodyRef = useRef<HTMLDivElement>(null);
 
   const immediateSource = useMemo<LoadedMediaPreviewSource | null>(() => {
     if (request.streamUrl) {
@@ -88,13 +103,40 @@ export function MediaPreviewOverlayModal({
       onClose();
       return;
     }
+    let duration = CLOSE_ANIMATION_MS;
+    const body = bodyRef.current;
+    if (expandedVideo && body) {
+      const target = videoOriginTransform(body, request.videoOrigin?.() ?? null);
+      if (target) body.style.setProperty("--video-origin", target);
+      duration = Number.parseFloat(getComputedStyle(body).getPropertyValue("--motion-sheet-exit")) || duration;
+    }
     setClosing(true);
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null;
       onClose();
-    }, CLOSE_ANIMATION_MS);
-  }, [closing, onClose, request]);
+    }, duration);
+  }, [closing, expandedVideo, onClose, request]);
   const backdrop = usePreviewBackdrop(requestClose);
+
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    if (!expandedVideo || !body) return;
+    const rect = request.videoOrigin?.();
+    if (rect && rect.width && rect.height) body.style.setProperty("--video-ratio", String(rect.width / rect.height));
+    if (prefersReducedMotion()) return;
+    const origin = videoOriginTransform(body, rect ?? null);
+    if (origin) body.style.setProperty("--video-origin", origin);
+    body.setAttribute("data-opening", "");
+    // Resolve the source pose before transitioning to the centered picture.
+    body.getBoundingClientRect();
+    body.removeAttribute("data-opening");
+    body.style.removeProperty("--video-origin");
+  }, [expandedVideo, request.videoOrigin]);
+
+  useEffect(() => {
+    const veil = modalRef.current?.parentElement;
+    if (expandedVideo && !closing && veil) return bindVideoPull(veil, requestClose);
+  }, [expandedVideo, closing, requestClose]);
 
   useEffect(
     () => () => {
@@ -161,7 +203,8 @@ export function MediaPreviewOverlayModal({
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== "Escape") return;
-      if (e.defaultPrevented || overlays?.hasOverlay() || document.fullscreenElement) return;
+      if (e.defaultPrevented || overlays?.hasOverlay() || fullscreenElement(document)?.matches(".preview-video-shell"))
+        return;
       e.preventDefault();
       requestClose();
     };
@@ -169,8 +212,12 @@ export function MediaPreviewOverlayModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [overlays, requestClose]);
 
-  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+  const retry = useCallback(() => {
+    if (!immediateSource) setLoaded(null);
+    setAttempt((n) => n + 1);
+  }, [immediateSource]);
 
+  const transfer = useVideoTransfer(request.kind === "video" ? request.id : null);
   const original = useMemo(
     () => ({
       filename: resolveDownloadFilename({
@@ -185,11 +232,12 @@ export function MediaPreviewOverlayModal({
       loadStreamUrl: request.loadOriginalUrl ?? (loaded?.kind === "stream" ? async () => loaded.url : undefined),
       loadBlob: request.loadOriginalBlob,
       openDownload: request.openDownload,
+      transfer,
       platform: effectivePlatform,
       overlays: overlays ?? undefined,
       t,
     }),
-    [request, loaded, effectivePlatform, overlays, t],
+    [request, loaded, effectivePlatform, overlays, t, transfer],
   );
   const hasOriginal = Boolean(
     original.localPath || original.blob || original.loadStreamUrl || original.loadBlob || original.openDownload,
@@ -222,7 +270,10 @@ export function MediaPreviewOverlayModal({
   const subtitleText = subtitleParts.join(" · ");
 
   const canDownload = Boolean(request.onDownload || hasOriginal);
+  const revealPath = request.revealPath ?? request.localPath;
+  const canReveal = Boolean(revealPath && effectivePlatform?.revealPath);
   const showMore =
+    canReveal ||
     headerHost.hasMenuItems ||
     (canDownload && (!hasOriginal || canCopyFileNatively(effectivePlatform) || canSaveAsNatively(effectivePlatform)));
 
@@ -231,8 +282,14 @@ export function MediaPreviewOverlayModal({
     const viewerItems = headerHost.getMenuItems();
     const items: MenuItem[] = [
       ...viewerItems,
-      ...(viewerItems.length > 0 && canDownload ? [{ sep: true as const }] : []),
+      ...(viewerItems.length > 0 && (canDownload || canReveal) ? [{ sep: true as const }] : []),
     ];
+    if (revealPath && effectivePlatform?.revealPath)
+      items.push({
+        label: t("ws.reveal"),
+        icon: "revealFolder",
+        run: () => effectivePlatform.revealPath?.(revealPath),
+      });
     if (hasOriginal && canCopyFileNatively(effectivePlatform))
       items.push({ label: t("media.copyFile"), icon: "copy", run: () => void copyMediaFile(original) });
     if (canDownload)
@@ -248,6 +305,7 @@ export function MediaPreviewOverlayModal({
       <div
         className={`att-preview-backdrop${closing ? " is-closing" : ""}`}
         data-media-preview-modal="true"
+        data-expanded-video={expandedVideo || undefined}
         data-traffic-lights={hasTrafficLights ? "true" : undefined}
         role="presentation"
         onPointerDownCapture={(e) => backdrop.press(e.button === 0 && e.target === e.currentTarget)}
@@ -268,9 +326,11 @@ export function MediaPreviewOverlayModal({
           tabIndex={-1}
         >
           <div className="att-preview-head">
-            <span className="att-preview-ic" aria-hidden="true">
-              <Icon name={iconName} cls="sm" />
-            </span>
+            {!expandedVideo && (
+              <span className="att-preview-ic" aria-hidden="true">
+                <Icon name={iconName} cls="sm" />
+              </span>
+            )}
             <div className="att-preview-title-group">
               <span
                 className="att-preview-title ell"
@@ -278,15 +338,11 @@ export function MediaPreviewOverlayModal({
               >
                 {request.title}
               </span>
-              {subtitleText || (kind === "video" && !loaded && !error) ? (
-                <span className="att-preview-sub ell">{subtitleText}</span>
-              ) : null}
+              {subtitleText ? <span className="att-preview-sub ell">{subtitleText}</span> : null}
             </div>
             <span className="preview-tools-spacer" />
             <div className="fv-slot" ref={headerHost.slotRef} />
-            {hasOriginal ? (
-              <FileActions source={original} revealPath={request.revealPath ?? request.localPath} />
-            ) : null}
+            <FileActions source={original} revealPath={revealPath} canDownload={hasOriginal} />
             {request.onOpenFile ? (
               <button
                 type="button"
@@ -323,11 +379,27 @@ export function MediaPreviewOverlayModal({
             </button>
           </div>
 
-          <div className="att-preview-body">
+          <div
+            ref={bodyRef}
+            className="att-preview-body"
+            onLoadedMetadataCapture={(event) => {
+              const video = event.target;
+              if (expandedVideo && video instanceof HTMLVideoElement && video.videoWidth && video.videoHeight) {
+                event.currentTarget.style.setProperty("--video-ratio", String(video.videoWidth / video.videoHeight));
+              }
+            }}
+          >
             {error ? (
-              <PreviewStatus error={error} retry={retry} />
+              <PreviewStatus
+                error={error}
+                retry={retry}
+                extraActions={transfer && <VideoDownload transfer={transfer} inline />}
+              />
             ) : !loaded ? (
-              <PreviewStatus skeletonKind={kind} />
+              <>
+                <PreviewStatus skeletonKind={kind} />
+                {transfer && <VideoDownload transfer={transfer} inline />}
+              </>
             ) : (
               <Suspense key={immediateSource ? attempt : undefined} fallback={<PreviewStatus skeletonKind={kind} />}>
                 {kind === "pdf" ? (
@@ -335,7 +407,7 @@ export function MediaPreviewOverlayModal({
                     <PdfPreview
                       streamUrl={loaded.url}
                       streamSize={loaded.size ?? request.size ?? undefined}
-                      readRange={request.readPdfRange}
+                      streamEtag={loaded.etag}
                       name={request.title}
                       retry={retry}
                       onDownload={handleDownload}
@@ -344,6 +416,7 @@ export function MediaPreviewOverlayModal({
                   ) : loaded.kind === "range" ? (
                     <PdfPreview
                       streamSize={loaded.size}
+                      streamEtag={loaded.etag}
                       readRange={request.readPdfRange}
                       name={request.title}
                       retry={retry}
@@ -365,6 +438,7 @@ export function MediaPreviewOverlayModal({
                     streamUrl={loaded.kind === "stream" ? loaded.url : undefined}
                     streamSize={loaded.kind === "blob" ? loaded.blob.size : (loaded.size ?? request.size ?? undefined)}
                     playback={loaded.kind === "playback" ? loaded.playback : undefined}
+                    transfer={transfer}
                     onDownload={canDownload ? handleDownload : undefined}
                     initialMuted={request.initialMuted}
                     initialVolume={request.initialVolume}

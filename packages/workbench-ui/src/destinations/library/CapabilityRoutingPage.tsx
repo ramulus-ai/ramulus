@@ -15,10 +15,10 @@ import { type KeyboardEvent, useMemo, useRef, useState } from "react";
 import { useEnsureExecutorModels, useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { ExecLogo, Icon } from "../../icons.tsx";
+import { useComposerMemory } from "../../model/host-composer-memory.ts";
 import { useHostResource } from "../../model/use-host-resource.ts";
 import { useShell } from "../../shell/context.ts";
 import { rawExecutorKey } from "../../state/permissions.ts";
-import { useUi } from "../../state/ui-store.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { useOverlays } from "../../ui/overlays.tsx";
 import { WizardToggleList, WizardToggleRow } from "../../ui/Wizard.tsx";
@@ -641,7 +641,9 @@ export function CapabilityRoutingPage({
   useEnsureExecutorModels(true);
   const executors = useMemo(() => getOrderedExternalExecutors(executorsRaw), [executorsRaw]);
   const library = useHostTree((s) => s.library);
-  const mutation = useLibraryMutation(null);
+  const baseMutation = useLibraryMutation(null);
+  const supportsSettings = !!host.client.libraryNativeStatus;
+  const mutation = { ...baseMutation, locked: baseMutation.locked || !supportsSettings };
   const [recommending, setRecommending] = useState(false);
   const [expandedRefs, setExpandedRefs] = useState<Set<RoleArchetype>>(() => new Set());
   const [previewSuiteName, setPreviewSuiteName] = useState<string | null>(null);
@@ -683,8 +685,8 @@ export function CapabilityRoutingPage({
     return allSuites.find((s) => s.name === "parallel-fanout") ?? allSuites[0] ?? null;
   }, [allSuites, previewSuiteName]);
 
-  const composerMemory = useUi((s) => s.prefs.composer);
   const activeWs = currentWs(api);
+  const composerMemory = useComposerMemory(activeWs);
   const parentExecutor = useMemo<ExecutorId | null>(
     () => resolvePreviewParentExecutor({ executors: executorsRaw, composerMemory, workspaceId: activeWs }),
     [activeWs, composerMemory, executorsRaw],

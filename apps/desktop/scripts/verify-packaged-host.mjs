@@ -266,7 +266,7 @@ export function detectRuntimeShim(filePath) {
   if (
     /Contents\/Resources\/runtimes\//u.test(normalized) ||
     /\/\.ramulus[^/\s'"]*\/runtimes\/bin\//u.test(normalized) ||
-    /\/runtimes\/bin\/(?:bun|bunx|npx|uv|uvx|rg|git|ffmpeg)(?:['"\s]|$)/u.test(normalized)
+    /\/runtimes\/bin\/(?:bun|bunx|npx|uv|uvx|rg|jq|git|ffmpeg)(?:['"\s]|$)/u.test(normalized)
   ) {
     return {
       isShim: true,
@@ -412,6 +412,18 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
       hint: "Resources/host/mcp-code-worker.mjs must be fully self-contained",
     });
   }
+  const conversationPageWorkerEntry = join(hostDir, "conversation-page-worker.mjs");
+  const conversationPageWorkerStat = statSync(conversationPageWorkerEntry, { throwIfNoEntry: false });
+  if (!conversationPageWorkerStat?.isFile() || conversationPageWorkerStat.size === 0) {
+    throw new Error(
+      `Packaged Ramulus Host conversation compact worker entry is missing or empty at ${conversationPageWorkerEntry}`,
+    );
+  }
+  verifySelfContainedJsBundle(conversationPageWorkerEntry, {
+    label: "Packaged conversation compact worker bundle",
+    allowedExternals: ["better-sqlite3"],
+    hint: "Resources/host/conversation-page-worker.mjs must bundle Host code and may keep only better-sqlite3 external",
+  });
   const walWorkerEntry = join(hostDir, "wal-checkpoint-worker.mjs");
   const walWorkerStat = statSync(walWorkerEntry, { throwIfNoEntry: false });
   if (!walWorkerStat?.isFile() || walWorkerStat.size === 0) {
@@ -450,6 +462,46 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
   }
 
   const hostModules = join(hostDir, "node_modules");
+  const hostBuild = JSON.parse(readFileSync(join(hostDir, "build-manifest.json"), "utf8"));
+  const pluginRuntime = join(root, "plugin-runtime");
+  // The standalone builder verifies its fresh npm stage before adding the
+  // compiler and guest files. Only the matching entry marker belongs here.
+  const standaloneStage = options.standalonePluginStage === true;
+  const experimental =
+    hostBuild.experimentalPlugins === true &&
+    hostBuild.privatePlugins === undefined &&
+    /^\d+\.\d+\.\d+-nightly\.\d+$/.test(hostBuild.releaseVersion) &&
+    /^[a-f0-9]{40}$/.test(hostBuild.buildSha);
+  if (
+    standaloneStage &&
+    (options.localPluginPreview ||
+      platform !== "darwin" ||
+      arch !== "arm64" ||
+      hostBuild.distribution !== "npm" ||
+      (!experimental && (hostBuild.privatePlugins !== true || hostBuild.experimentalPlugins !== undefined)))
+  )
+    throw new Error("Expected a script-capable macOS ARM64 standalone Host stage");
+  if (options.localPluginPreview) {
+    if (
+      platform !== "darwin" ||
+      arch !== "arm64" ||
+      hostBuild.distribution !== "desktop" ||
+      hostBuild.experimentalPlugins !== undefined ||
+      hostBuild.privatePlugins !== true
+    )
+      throw new Error("Expected a private macOS ARM64 Desktop Host");
+    for (const tool of ["node", "bun"]) {
+      const binary = validateNativeBinaryForTarget(join(pluginRuntime, tool), platform, arch);
+      if (!binary.ok) throw new Error(`Invalid private plugin runtime ${tool}: ${binary.reason}`);
+    }
+  } else if (
+    (!standaloneStage && (hostBuild.privatePlugins !== undefined || hostBuild.experimentalPlugins !== undefined)) ||
+    existsSync(pluginRuntime) ||
+    existsSync(join(hostDir, "plugin-registry")) ||
+    existsSync(join(hostModules, "@jitl"))
+  ) {
+    throw new Error("Private plugin runtimes cannot be included in this package");
+  }
   for (const [name, addon] of NATIVE_ADDONS) {
     const moduleDir = join(hostModules, name);
     const manifest = statSync(join(moduleDir, "package.json"), { throwIfNoEntry: false });
@@ -539,14 +591,16 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
     }
   }
 
-  const allowedFiles = platform === "win32" ? ["uv.exe", "uvx.exe", "uvx.cmd", "rg.exe"] : ["uv", "uvx", "rg"];
+  const binaryName = (id) => (platform === "win32" ? `${id}.exe` : id);
+  const allowedFiles = [...Object.keys(toolVersions).map(binaryName), binaryName("uvx")];
+  if (platform === "win32") allowedFiles.push("uvx.cmd");
   const binDir = join(runtimesRoot, "bin");
   for (const name of existsSync(binDir) ? readdirSync(binDir) : []) {
     if (!allowedFiles.includes(name)) throw new Error(`Unreviewed packaged runtime: ${name}`);
   }
   for (const [id, entry] of Object.entries(manifest.runtimes)) {
     if (!Object.hasOwn(toolVersions, id)) throw new Error(`Unreviewed packaged runtime: ${id}`);
-    if (!entry || typeof entry.file !== "string" || typeof entry.sha256 !== "string") {
+    if (!entry || entry.file !== `bin/${binaryName(id)}` || typeof entry.sha256 !== "string") {
       throw new Error(`Packaged managed runtime entry "${id}" is malformed in ${manifestPath}`);
     }
     const targetPath = join(runtimesRoot, entry.file);

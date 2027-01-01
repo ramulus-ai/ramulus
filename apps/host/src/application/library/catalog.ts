@@ -11,13 +11,16 @@ import {
   type ExecutorId,
   estimateTokens,
   type HostCompanionDefaults,
+  instructionSetOrder,
   isBuiltinSkillEnabled,
   type LibraryEntry,
   type LibraryInstruction,
   type LibraryMcp,
+  type LibraryResolution,
   type LibraryResource,
   libraryNativeHookEvent,
   libraryProfileAddress,
+  libraryProfileExecutor,
   type ProfilePackage,
   resolveLibraryTarget,
   type SkillPackage,
@@ -146,6 +149,7 @@ export function resolveCompanionLibraryAdoption(input: {
     const { resource, revision } = resolveEntryResource(repo, entry, {
       pinnedRevision: explicit?.pinnedRevision ?? 0,
     });
+    if (explicit?.pinnedRevision && revision !== explicit.pinnedRevision) continue;
     if (resource.kind === "instruction") {
       const baseText = resolveInstructionText(resource);
       const addendum = resource.executorAddenda?.[executor]?.trim();
@@ -161,6 +165,7 @@ export function resolveCompanionLibraryAdoption(input: {
         description: resource.description,
         domain: "custom",
         entryMarkdown: resource.text,
+        ...(resource.nativeTools?.length ? { nativeTools: resource.nativeTools } : {}),
         references: resource.references ?? {},
         readOnly: false,
       };
@@ -204,7 +209,7 @@ export class LibraryCatalogService {
   }
 
   private activeEntries(): LibraryEntry[] {
-    return this.#repo.library().filter((e) => !e.disabled);
+    return this.#repo.library().filter((e) => !e.disabled && !e.offHere);
   }
 
   listSkills(): SkillPackage[] {
@@ -302,6 +307,98 @@ export class LibraryCatalogService {
       companion,
       executor,
     });
+  }
+
+  /** Resolve catalog metadata without opening linked instructions, native files or account profiles. */
+  resolution(
+    workspaceId: string,
+    executor: string,
+    adoption?: Record<string, number>,
+    profileId?: string,
+  ): LibraryResolution["entries"] {
+    const settings = this.#repo.librarySettings();
+    const spec = getNativeSyncSpec(executor);
+    const applied = new Map<string, number>();
+    const collect = (scope: "global" | "workspace", key: string) => {
+      for (const record of this.#repo.nativeApplied(key)) {
+        if (!record.entryId || record.entryKey.startsWith("disable:")) continue;
+        const id = `${scope}:${record.kind}:${record.entryId}`;
+        applied.set(id, Math.max(applied.get(id) ?? 0, record.syncedAt));
+      }
+    };
+    if (settings.nativeSync.enabled) {
+      collect("global", executor);
+      if (settings.nativeSync.sharedAgentsSkillsDir && spec?.readsSharedSkillsDir) collect("global", "shared-agents");
+      if (settings.nativeSync.projectSync) {
+        collect("workspace", `ws:${workspaceId}:${executor}`);
+        if (spec?.project?.readsSharedProjectSkills) collect("workspace", `ws:${workspaceId}:shared-agents`);
+      }
+    }
+    return this.#repo
+      .library()
+      .filter(
+        (entry) =>
+          !entry.targets.length || entry.targets.some((t) => t.workspaceId === null || t.workspaceId === workspaceId),
+      )
+      .map((entry): LibraryResolution["entries"][number] => {
+        const ordinary = resolveLibraryTarget(entry, workspaceId, executor);
+        const account =
+          profileId && !ordinary.enabled
+            ? resolveLibraryTarget(entry, workspaceId, libraryProfileExecutor(executor, profileId))
+            : null;
+        const target = account?.enabled ? account : ordinary;
+        const { resource, revision } = resolveEntryResource(this.#repo, entry, target);
+        const reason = entry.disabled
+          ? "paused"
+          : entry.offHere
+            ? "disabled_here"
+            : resource.kind === "suite"
+              ? "launch_only"
+              : !target.enabled
+                ? target.source === "workspace-disabled"
+                  ? "workspace_disabled"
+                  : "unassigned"
+                : target.pinnedRevision && revision !== target.pinnedRevision
+                  ? "missing_pin"
+                  : resource.kind === "instruction" && !instructionSetOrder(settings, executor).includes(resource)
+                    ? "inactive_set"
+                    : (resource.kind === "hook" && !libraryNativeHookEvent(executor, resource.event)) ||
+                        (resource.kind === "profile" && resource.nativeSubagentEligible === false)
+                      ? "unsupported"
+                      : "assigned";
+        const nativeScope = target.source === "global" ? "global" : "workspace";
+        const lastNativeWrite =
+          reason === "assigned" && !account?.enabled
+            ? applied.get(`${nativeScope}:${resource.kind}:${entry.id}`)
+            : undefined;
+        const adoptedRevision = adoption?.[entry.id] ?? null;
+        const comparison =
+          adoption === undefined || reason === "missing_pin" || reason === "launch_only"
+            ? "unknown"
+            : reason === "assigned"
+              ? adoptedRevision === null
+                ? "next_only"
+                : adoptedRevision === revision
+                  ? "same"
+                  : "different"
+              : adoptedRevision === null
+                ? "absent"
+                : "session_only";
+        return {
+          entryId: entry.id,
+          name: resource.name,
+          kind: resource.kind,
+          source: target.source,
+          revision,
+          head: entry.revision,
+          reason,
+          pinnedRevision: target.pinnedRevision || null,
+          adoptedRevision,
+          comparison,
+          native: lastNativeWrite === undefined ? "unknown" : "managed",
+          ...(lastNativeWrite !== undefined ? { lastNativeWrite, nativeScope } : {}),
+        };
+      });
   }
 
   /** Builds a read-only preview of effective instructions, skills, MCP, hooks & subagents for (workspaceId, executor). */
@@ -427,9 +524,10 @@ export class LibraryCatalogService {
       const target = account && !assigned.enabled ? resolveLibraryTarget(entry, workspaceId, executor) : assigned;
       if (!target.enabled) continue;
       const { resource, revision } = resolveEntryResource(this.#repo, entry, target);
+      if (target.pinnedRevision && target.pinnedRevision !== revision) continue;
       const identity = { entryId: entry.id, revision };
       if (resource.kind === "instruction") {
-        if ((resource.setId ?? "default") !== activeSetId) continue;
+        if (!instructionSetOrder(settings, parent).includes(resource)) continue;
         activeInstrs.push({
           entry,
           revision,
@@ -474,7 +572,8 @@ export class LibraryCatalogService {
       }
     }
 
-    activeInstrs.sort((a, b) => a.resource.order - b.resource.order);
+    const order = instructionSetOrder(settings, parent);
+    activeInstrs.sort((a, b) => order.compare(a.resource, b.resource));
     const mergedParts: string[] = [];
     for (const item of activeInstrs) {
       const baseText = resolveInstructionText(item.resource);

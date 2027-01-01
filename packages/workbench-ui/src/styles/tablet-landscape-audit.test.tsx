@@ -149,17 +149,18 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
 
   it("keeps the picker compact and aligns a single row of non-wrapping stop labels with the slider", () => {
     const threadCss = readFileSync(resolve(SRC_ROOT, "styles/thread.css"), "utf8");
-    const stops = /^\.effort-stops\s*\{[^}]*\}/m.exec(threadCss)?.[0];
-    const stop = /^\.effort-stop\s*\{[^}]*\}/m.exec(threadCss)?.[0];
-    const stopLbl = /^\.effort-stop-lbl\s*\{[^}]*\}/m.exec(threadCss)?.[0];
+    const effortCss = readFileSync(resolve(SRC_ROOT, "styles/effort-tiers.css"), "utf8");
+    const stops = /^\.effort-stops\s*\{[^}]*\}/m.exec(effortCss)?.[0];
+    const stop = /^\.effort-stop\s*\{[^}]*\}/m.exec(effortCss)?.[0];
+    const stopLbl = /^\.effort-stop-lbl\s*\{[^}]*\}/m.exec(effortCss)?.[0];
     expect(threadCss).toContain("calc(28 * var(--effort-label-size) + 24px)");
     expect(stops).toContain("display: none");
-    expect(threadCss).toContain("@container effort (min-width: 26em)");
+    expect(effortCss).toContain("@container effort (min-width: 26em)");
     expect(stop).toContain("min-height: var(--effort-stop-height, var(--effort-target))");
     expect(stop).not.toMatch(/position:\s*absolute|translateX|\bleft:/);
     expect(stopLbl).toContain("white-space: nowrap;");
     expect(stopLbl).toContain("text-overflow: ellipsis;");
-    expect(threadCss).toContain("grid-template-columns: repeat(var(--effort-count), var(--effort-cell))");
+    expect(effortCss).toContain("grid-template-columns: repeat(var(--effort-count), var(--effort-cell))");
   });
 
   it("keeps .pstep/.display-zoom out of lazy settings.css and preserves tight landscape AvatarMenu & footer wrap CSS", () => {
@@ -356,7 +357,7 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(fitStage(group, 640, 640, new Map()).root).toMatchObject({ kind: "split", dir: "row" });
     expect(shellCss).not.toContain("@container stage (max-width: 600px) and (min-height: 460px)");
     // Right Inspector sheet track must avoid <fieldset> Chromium overflow bug and Settings must hide dest HeaderAction
-    expect(shellTsx).toContain('role="toolbar" className="rtab-track"');
+    expect(shellTsx).toMatch(/<div\b[^>]*\brole="toolbar"\s+className="rtab-track"/);
     expect(shellTsx).toContain("!settingsOpen && dest.HeaderAction");
     // Tab strip actions must stay full-opacity on touch (fixing [data-act="new-tab"] typo -> tab-new)
     expect(shellCss).toContain('[data-act="tab-new"]');
@@ -385,7 +386,10 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(browserCanvasTsx).not.toContain("comp-status-dot");
     expect(browserCss).toContain(".wbb-remote-dot");
 
-    // 6. Computer & Browser Co-Pilot drawers overlay on tablet panes rather than crushing canvases to <300px
+    // 6. A transient side conversation must not reflow either viewport, even on wide panes.
+    expect(computerCss).toMatch(/\.comp-workspace-row > \.comp-copilot-drawer\s*\{\s*position: absolute;/);
+    expect(browserCss).toMatch(/\.wbb-copilot-drawer\s*\{\s*position: absolute;/);
+    expect(browserCss).not.toContain("[data-copilot-open");
     expect(computerCss).toContain("@container comp-pane (max-width: 820px)");
     expect(browserCss).toContain("@container (max-width: 820px)");
     expect(computerStageTsx).toContain("data-touch-input={enableTouchInput");
@@ -437,6 +441,22 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(siblingSpinner).toMatch(/margin-block-start:\s*-5px/);
   });
 
+  it("keeps the same stroke through a tree branch on hover and during live sessions", () => {
+    const sidebarCss = readFileSync(resolve(SRC_ROOT, "styles/sidebar.css"), "utf8");
+    const projectCss = readFileSync(resolve(SRC_ROOT, "styles/orchestration.css"), "utf8");
+
+    expect(sidebarCss).toMatch(
+      /\.guide\s*\{[^}]*background: var\(--rail-c\);[^}]*scale: var\(--tree-stroke-width\) 1;/,
+    );
+    expect(sidebarCss).toMatch(/svg\.elbow\s*\{[^}]*color: var\(--rail-c\);/);
+    expect(sidebarCss).toContain("stroke-width: var(--tree-stroke-width);");
+    expect(sidebarCss).toContain("scale: var(--tree-path-width) 1;");
+    expect(sidebarCss).toContain("stroke-width: var(--tree-path-width);");
+    for (const css of [sidebarCss, projectCss]) {
+      expect(css).not.toMatch(/(?::hover|\.is-acting|\.is-forking)[^{]*\.elbow[^{]*\{[^}]*(?:--rail-c|color|stroke):/);
+    }
+  });
+
   it("keeps docked tablet seams distinct and connector rails legible on high-density screens", () => {
     const sidebarCss = readFileSync(resolve(SRC_ROOT, "styles/sidebar.css"), "utf8");
 
@@ -447,9 +467,9 @@ describe("Landscape & Portrait Tablet H5/PWA contract audit", () => {
     expect(shellCss).toContain(':root[data-form-factor="tablet"] .app[data-left-seat="dock"] .sb');
     expect(shellCss).toContain("box-shadow: inset -1px 0 var(--glass-divider);");
 
-    expect(sidebarCss).toContain(':root[data-form-factor="tablet"] .sbb[data-tree="rails"]');
+    expect(sidebarCss).toContain(':root[data-form-factor="tablet"] [data-tree="rails"]');
     expect(sidebarCss).toContain("--tree-line: color-mix(in oklab, var(--text) 18%, transparent);");
-    expect(sidebarCss).toContain("stroke-width: 1.2;");
+    expect(sidebarCss).toContain("--tree-stroke-width: 1.2;");
     expect(sidebarCss).toContain('.sbb[data-tree="rails"] .row > .row-pill');
     expect(sidebarCss).toContain(':root[data-form-factor="tablet"][data-pointer="coarse"]');
     expect(sidebarCss).toContain("max-width: 34%;");

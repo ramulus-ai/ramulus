@@ -23,6 +23,7 @@ import {
   HostAccessRoutes,
   type HostInvitation,
   type MediaStreamTicket,
+  RELAY_FREE_AUTO_PREVIEW_MAX_BYTES,
   type RedeemInvite,
   Routes,
 } from "@ramulus/core";
@@ -37,6 +38,7 @@ import {
   FileAccessError,
   inspectRasterHeader,
   listDir,
+  MAX_TEXT_BYTES,
   openPreviewRange,
   readImageThumbnail,
   readText,
@@ -60,6 +62,48 @@ function makeRoot() {
 }
 
 describe("workspace file mutations", () => {
+  it("keeps text preview data bounded and separate from the text editor and ordinary reads", async () => {
+    const { root } = makeRoot();
+    const preview = { textPreview: true };
+    const path = "page.HTM";
+    const data = Buffer.alloc(RELAY_FREE_AUTO_PREVIEW_MAX_BYTES, 0x61);
+    data.write("下一站", MAX_TEXT_BYTES - 1);
+    writeFileSync(join(root, path), data);
+    const file = await readText(root, path, preview);
+    expect(file.truncated).toBe(true);
+    expect(file.text?.length).toBe(MAX_TEXT_BYTES - 1);
+    expect(file.previewTail?.startsWith("下一站")).toBe(true);
+    expect(`${file.text}${file.previewTail}` === data.toString()).toBe(true);
+    const prefix = await readText(root, path);
+    expect(prefix.previewTail).toBeUndefined();
+    expect(prefix.text === file.text).toBe(true);
+    await expect(writeText(root, path, data.toString(), file.version)).rejects.toMatchObject({ status: 413 });
+    writeFileSync(join(root, "page.txt"), data);
+    expect((await readText(root, "page.txt", preview)).previewTail).toBeUndefined();
+    writeFileSync(join(root, path), Buffer.concat([data, Buffer.of(1)]));
+    expect((await readText(root, path, preview)).previewTail).toBeUndefined();
+    data[0] = 0;
+    writeFileSync(join(root, path), data);
+    const binary = await readText(root, path, preview);
+    expect(binary.text).toBeNull();
+    expect(binary.previewTail).toBeUndefined();
+  });
+
+  it.each(["html", "svg", "md", "markdown", "MDX", "json", "CSV", "tsv"])(
+    "returns the whole .%s document only when requested for preview",
+    async (ext) => {
+      const { root } = makeRoot();
+      const path = `file.${ext}`;
+      const start = " ".repeat(MAX_TEXT_BYTES - 2);
+      writeFileSync(join(root, path), `${start}🚆 end`);
+      const file = await readText(root, path, { textPreview: true });
+      expect(file.truncated).toBe(true);
+      expect(file.text === start).toBe(true);
+      expect(file.previewTail).toBe("🚆 end");
+      expect((await readText(root, path)).previewTail).toBeUndefined();
+    },
+  );
+
   it("reads content with deterministic version, saves atomically, and rejects stale expectedVersion with 409", async () => {
     const { root } = makeRoot();
     writeFileSync(join(root, "notes.md"), "# Initial\n");
@@ -184,6 +228,30 @@ describe("workspace file mutations", () => {
     const wsId = add.result?.workspaceId as string;
     const opHeaders = { authorization: `Bearer ${host.token}`, "content-type": "application/json" };
 
+    // A cached editor prefix must never satisfy an HTML preview (or vice versa).
+    const client = createHostClient({ baseUrl: url, token: host.token });
+    const markup = `${" ".repeat(MAX_TEXT_BYTES)}<script>init()</script>`;
+    writeFileSync(join(allowed, "page.html"), markup);
+    const prefix = await client.readFile(wsId, "page.html");
+    expect(prefix.previewTail).toBeUndefined();
+    const full = await client.readFile(wsId, "page.html", undefined, { textPreview: true });
+    expect(full.previewTail).toBe("<script>init()</script>");
+    expect((await client.readFile(wsId, "page.html")).previewTail).toBeUndefined();
+
+    // The original may have been replaced between reading the prefix and opening Preview.
+    const download = () =>
+      client.readFilePreview(wsId, "page.html", undefined, undefined, {
+        download: true,
+        expectedSize: prefix.size,
+        expectedVersion: prefix.version,
+      });
+    expect(await (await download()).text()).toBe(markup);
+    writeFileSync(join(allowed, "page.html"), markup.replace("init", "next"));
+    await expect(download()).rejects.toMatchObject({ status: 409, code: "file_changed" });
+    const updatedPage = await client.readFile(wsId, "page.html", undefined, { textPreview: true });
+    expect(updatedPage.version).not.toBe(prefix.version);
+    expect(updatedPage.previewTail).toBe("<script>next()</script>");
+
     // Operator can read, create, write, rename, delete over HTTP.
     const created = await fetch(`${url}/api/workspaces/${wsId}/files/create`, {
       method: "POST",
@@ -240,6 +308,9 @@ describe("workspace file mutations", () => {
       "x-ramulus-epoch": invite.dataEpoch,
     };
     expect((await fetch(`${url}/api/workspaces/${wsId}/file?path=hello.txt`, { headers: roHeaders })).status).toBe(200);
+    const page = await fetch(`${url}/api/workspaces/${wsId}/file?path=page.html&preview=text`, { headers: roHeaders });
+    expect(page.status).toBe(200);
+    expect((await page.json()).previewTail).toBe(updatedPage.previewTail);
     expect(
       (
         await fetch(`${url}/api/workspaces/${wsId}/file`, {
@@ -332,6 +403,26 @@ describe("HTTP Range 206, thumbnails, and signed media streaming", () => {
     expect(parseByteRange("bytes=0-0", 0)).toEqual({ ok: false });
     expect(parseByteRange("items=0-5", 5000)).toEqual({ ok: false });
     expect(parseByteRange(null, 5000)).toEqual({ ok: false });
+  });
+
+  it("keeps a versioned text preview intact when an in-place rewrite races a slow reader", async () => {
+    const { root } = makeRoot();
+    const path = "presentation.html";
+    const source = `${" ".repeat(RELAY_FREE_AUTO_PREVIEW_MAX_BYTES)}<script>first()</script>`;
+    writeFileSync(join(root, path), source);
+    const prefix = await readText(root, path);
+    const options = { allowAnyFormat: true, expectedVersion: prefix.version };
+    const response = await openPreviewRange(root, path, new AbortController().signal, options);
+    expect(response.status).toBe(200);
+    // The response headers already describe the original. Delay consuming the body until after the rewrite.
+    writeFileSync(join(root, path), source.replace("first", "later"));
+    const text = await readStreamText(response.body);
+    expect(text.length).toBe(source.length);
+    expect(text.slice(-28)).toBe(source.slice(-28));
+    await expect(openPreviewRange(root, path, new AbortController().signal, options)).rejects.toMatchObject({
+      status: 409,
+      code: "file_changed",
+    });
   });
 
   it("supports 200, 206 (explicit/open/suffix), 416, 304 ETag, and symlink escape rejection in openPreviewRange", async () => {
@@ -510,6 +601,31 @@ describe("HTTP Range 206, thumbnails, and signed media streaming", () => {
     const r416 = await svc.serveRequest(wsTicket.ticket, "GET", "bytes=100-200", null, ac.signal);
     expect(r416.status).toBe(416);
     expect(r416.headers["content-range"]).toBe("bytes */32");
+
+    const blockSize = 2 * 1024 * 1024;
+    writeFileSync(join(root, "aux.wav"), Buffer.alloc(blockSize + 16));
+    const aux = svc.issueWorkspaceTicket({
+      root,
+      rel: "aux.wav",
+      mime: "audio/wav",
+      maxBytes: binaryFileStreamMaxBytes("audio"),
+      size: blockSize + 16,
+      etag: '"aux"',
+      grantId: null,
+    });
+    for (const [range, options, expected] of [
+      ["bytes=0-", { studioTrack: true }, blockSize],
+      [`bytes=${blockSize}-`, { studioTrack: true }, 16],
+      ["bytes=0-", { studioTrack: true, download: true }, blockSize + 16],
+      ["bytes=0-", {}, blockSize + 16],
+      ["bytes=0-2097158", { studioTrack: true }, blockSize + 7],
+      ["bytes=-8", { studioTrack: true }, 8],
+    ] as const) {
+      const part = await svc.serveRequest(aux.ticket, "GET", range, null, ac.signal, options);
+      expect(part.status).toBe(206);
+      expect(part.headers["content-length"]).toBe(String(expected));
+      expect((await new Response(part.body).arrayBuffer()).byteLength).toBe(expected);
+    }
 
     // SVG stays image/svg+xml with strict sandbox CSP.
     const rSvg = await svc.serveRequest(svgTicket.ticket, "GET", null, null, ac.signal);

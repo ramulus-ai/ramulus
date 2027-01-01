@@ -12,7 +12,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { AgentSession, LibraryLaunch, ResolvedAttachment } from "@ramulus/core";
+import { AgentEvent, type AgentSession, type LibraryLaunch, type ResolvedAttachment } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   claudeArgs,
@@ -23,6 +23,7 @@ import {
   toClaudeModels,
 } from "./claude.ts";
 import { ClaudeShells } from "./internal/claude-shells.ts";
+import { ClaudeSubscriptionObservation } from "./internal/claude-subscription.ts";
 import { ClaudeTaskPlan } from "./internal/claude-tasks.ts";
 import { binaryOverrideVar } from "./internal/process.ts";
 import { EventLog, fixtureEnv, startOptions } from "./testing/harness.ts";
@@ -44,7 +45,228 @@ async function open(mode: "ask" | "auto" | "full" = "ask") {
 
 const text = (t: string) => ({ text: t, mentions: [] });
 
+describe("Claude subscription measurements", () => {
+  const model = "claude-opus-4-6";
+  const now = 1_800_000_000_000;
+  const info = {
+    status: "allowed",
+    rateLimitType: "seven_day_opus",
+    isUsingOverage: false,
+    utilization: 0.125,
+    resetsAt: now / 1000 + 500_000,
+  };
+  const result = {
+    type: "result",
+    session_id: "s",
+    subtype: "success",
+    is_error: false,
+    stop_reason: "end_turn",
+    modelUsage: { [model]: { outputTokens: 1 } },
+  };
+  const assistant = { type: "assistant", uuid: "reply", session_id: "s", message: { model } };
+  const sample = { type: "rate_limit_event", session_id: "s", rate_limit_info: info };
+  function read(frames: object[], changes: object = {}, apiKeySource = "none") {
+    const observation = new ClaudeSubscriptionObservation();
+    observation.observe({ type: "system", subtype: "init", session_id: "s", apiKeySource, model }, "s", now);
+    for (const frame of frames) observation.observe({ ...frame }, "s", now);
+    return observation.completed({ ...result, ...changes }, now + 1);
+  }
+
+  it("requires measured, non-overage headroom with one unambiguous reset and category", () => {
+    expect(read([sample, assistant])).toMatchObject({
+      rateLimitStatus: "allowed",
+      usedPercent: 12.5,
+      claudeSubscription: { model, nativeTurnId: "reply", resetsAt: now + 500_000_000, isUsingOverage: false },
+    });
+    for (const patch of [
+      { status: "allowed_warning" },
+      { status: "rejected" },
+      { status: "success" },
+      { rateLimitType: "seven_day" },
+      { rateLimitType: undefined },
+      { rate_limit_type: "seven_day_sonnet" },
+      { isUsingOverage: true },
+      { isUsingOverage: undefined },
+      { is_using_overage: true },
+      { utilization: undefined },
+      { utilization: "0.2" },
+      { utilization: -0.1 },
+      { utilization: Number.NaN },
+      { utilization: 1 },
+      { resetsAt: undefined, retryAfter: 60 },
+      { resetsAt: now },
+      { resets_at: now + 10 },
+      { resetsAt: now + 8 * 86_400_000 },
+    ]) {
+      expect(
+        read([{ ...sample, rate_limit_info: { ...info, ...patch } }, assistant]),
+        JSON.stringify(patch),
+      ).toBeNull();
+    }
+  });
+
+  it("discards partial, retried, mixed, child, wrong-session and key-billed responses", () => {
+    for (const frames of [
+      [assistant],
+      [sample],
+      [assistant, sample, sample],
+      [assistant, assistant, sample],
+      [assistant, { ...sample, session_id: "other" }],
+      [assistant, { ...sample, parent_tool_use_id: "child" }],
+      [sample, { ...assistant, message: { model: "other" } }],
+      [sample, { type: "system", subtype: "model_fallback" }, assistant],
+      [sample, { type: "system", subtype: "api_retry" }, assistant],
+      [sample, { ...assistant, error: "rate_limit" }],
+    ])
+      expect(read(frames)).toBeNull();
+    for (const patch of [
+      { session_id: "other" },
+      { subtype: "error" },
+      { is_error: true },
+      { is_error: undefined },
+      { errors: ["error"] },
+      { stop_reason: "max_tokens" },
+      { permission_denials: [{}] },
+      { modelUsage: {} },
+      { modelUsage: { [model]: { outputTokens: 1 }, other: { outputTokens: 1 } } },
+      { modelUsage: { [model]: { outputTokens: -1 } } },
+      { modelUsage: { [model]: { outputTokens: 0 } } },
+    ])
+      expect(read([sample, assistant], patch)).toBeNull();
+    expect(read([sample, assistant], {}, "user")).toBeNull();
+  });
+
+  it("passes a weekly denial and a later absolute reading through the native process only at successful completion", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "claude-weekly-"));
+    tempDirs.push(dir);
+    const binary = join(dir, "fixture.mjs");
+    const resetsAt = Date.now() + 5 * 86_400_000;
+    writeFileSync(
+      binary,
+      `#!${process.execPath}
+import { createInterface } from "node:readline";
+const send = frame => console.log(JSON.stringify(frame));
+createInterface({input:process.stdin}).on("line", line => {
+  const input = JSON.parse(line);
+  if (input.type === "control_request") {
+    send({type: "control_response", response:{subtype:"success", request_id:input.request_id, response:{commands:[]}}});
+    return;
+  }
+  if (input.type !== "user") return;
+  const session_id = input.session_id;
+  const prompt = input.message.content[0].text;
+  const model = "${model}";
+  send({type:"system",subtype:"init",model,session_id,apiKeySource:"none"});
+  const status = prompt === "deny" ? "rejected" : "allowed";
+  send({type:"rate_limit_event",session_id,rate_limit_info:{status,rateLimitType:"seven_day_opus",utilization:0.25,isUsingOverage:false,resetsAt:${resetsAt}}});
+  if (prompt !== "deny") send({type:"assistant",session_id,uuid:"response",message:{id:"m",role:"assistant",model,content:[{type:"text",text:"reply"}]}});
+  if (prompt !== "ok") send({type:"result",session_id,subtype:"error_during_execution",is_error:true,api_error_status:429,errors:["Account rate limit"]});
+  else send({type:"result",session_id,subtype:"success",is_error:false,stop_reason:"end_turn",modelUsage:{[model]:{outputTokens:2}}});
+});
+`,
+      { mode: 0o700 },
+    );
+    const adapter = createClaudeAdapter({
+      env: { HOME: dir, CLAUDE_CONFIG_DIR: dir, PATH: "", [binaryOverrideVar("claude")]: binary },
+    });
+    const session = await adapter.start(startOptions(dir, { model }));
+    sessions.push(session);
+    const events = new EventLog(session);
+    await session.send(text("deny"));
+    await events.waitFor("error");
+    expect(events.of("status.notice")).toContainEqual(
+      expect.objectContaining({
+        rateLimitStatus: "rejected",
+        claudeSubscription: expect.objectContaining({ model, resetsAt }),
+      }),
+    );
+    events.events.length = 0;
+    await session.send(text("failed"));
+    await events.waitFor("error");
+    expect(events.of("status.notice").some((item) => item.rateLimitStatus === "allowed")).toBe(false);
+    events.events.length = 0;
+    await session.send(text("ok"));
+    await events.waitFor("turn.done");
+    expect(events.of("status.notice")).toEqual([
+      expect.objectContaining({
+        rateLimitStatus: "allowed",
+        usedPercent: 25,
+        claudeSubscription: expect.objectContaining({ model, resetsAt, nativeTurnId: "response" }),
+      }),
+    ]);
+  });
+});
+
 describe("claude adapter", () => {
+  it("distinguishes missing effort capabilities from explicitly disabled ones", () => {
+    const models = toClaudeModels([
+      { value: "auto/m" },
+      { value: "legacy", supportsEffort: true },
+      { value: "disabled", supportsEffort: false },
+      { value: "empty", supportedEffortLevels: [] },
+    ]);
+    expect(models.map((m) => m.effortsKnown)).toEqual([undefined, undefined, true, true]);
+  });
+
+  it.each([
+    ["default", "high"],
+    ["remote/auto/route", "xhigh"],
+    ["auto/missing", "max"],
+    ["haiku", null],
+  ] as const)("records the negotiated level on resume, live edits and reuse for %s", async (model, level) => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_CLAUDE_GATEWAY: "1" });
+    tempDirs.push(fx.dir);
+    const selection = { model, effort: "max" };
+    const session = await createClaudeAdapter({ env: fx.env }).resume(
+      { executor: "claude", nativeId: "session-1" },
+      startOptions(fx.dir, selection),
+    );
+    sessions.push(session);
+    expect(session.effortSetting?.()).toEqual({ sent: level });
+    const events = new EventLog(session);
+    await session.send(text("hang"));
+    await events.waitFor("permission.requested");
+    const before = fx.inbound().length;
+    expect(await session.updateSessionEffort?.("maximum", selection)).toEqual(
+      !level ? false : level === "max" ? true : { sent: level },
+    );
+    if (level) expect(fx.inbound().at(-1)).toMatchObject({ request: { settings: { effortLevel: level } } });
+    else expect(fx.inbound()).toHaveLength(before);
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.configureModel?.({ model: "auto/unknown", effort: "max" }, selection)).toBe(true);
+    expect(session.effortSetting?.()).toEqual({ sent: "max" });
+    expect(
+      await session.configureModel?.({ model: "auto/unknown", effort: null }, { model: "auto/unknown", effort: "max" }),
+    ).toBe(false);
+  });
+
+  it("publishes only effort during a prompt and declines changes after interruption", async () => {
+    const { fx, session, events } = await open();
+    const current = { model: "sonnet", effort: "high", fast: true };
+    expect(await session.updateSessionEffort?.("low", current)).toBe(false);
+    await session.send(text("hang"));
+    await events.waitFor("permission.requested");
+    expect(await session.updateSessionEffort?.("low", current)).toBe(true);
+    expect(fx.inbound().at(-1)?.request).toEqual({ subtype: "apply_flag_settings", settings: { effortLevel: "low" } });
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.updateSessionEffort?.("high", current)).toBe(false);
+  });
+
+  it("reconciles xhigh with the initialized catalog and preserves Fast on later effort edits", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_CLAUDE_XHIGH: "1" });
+    tempDirs.push(fx.dir);
+    const initial = { model: null, effort: "xhigh", fast: true };
+    const session = await createClaudeAdapter({ env: fx.env }).start(startOptions(fx.dir, initial));
+    sessions.push(session);
+    expect(fx.inbound().at(-1)).toMatchObject({
+      request: { subtype: "apply_flag_settings", settings: { effortLevel: "xhigh", fastMode: true } },
+    });
+    expect(await session.configureModel?.({ ...initial, effort: "max" }, initial)).toBe(true);
+    expect(fx.inbound().at(-1)?.request).toEqual({ subtype: "apply_flag_settings", settings: { effortLevel: "max" } });
+  });
+
   it("updates model and effort in the native flag settings of its existing session", async () => {
     const { fx, session } = await open();
     const native = session.nativeRef();
@@ -73,6 +295,54 @@ describe("claude adapter", () => {
     expect((await createClaudeAdapter({ env: { ...fx.env, FAKE_LOGGED_OUT: "1" } }).probe()).status).toBe(
       "needs-login",
     );
+  });
+
+  it("reports the advertised gateway default and only its supported native effort", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_CLAUDE_GATEWAY: "1" });
+    tempDirs.push(fx.dir);
+    const dir = join(fx.dir, ".claude");
+    mkdirSync(dir);
+    const settings = JSON.stringify({ model: "remote/auto/route", effortLevel: "xhigh" });
+    writeFileSync(join(dir, "settings.json"), settings);
+    const adapter = createClaudeAdapter({ env: fx.env });
+    const probe = await adapter.probe();
+    expect(probe.models.filter((entry) => entry.isDefault)).toMatchObject([
+      { id: "remote/auto/route", defaultEffort: null, nativeDefaultEffort: "xhigh" },
+    ]);
+    expect(probe.models.find((entry) => entry.id === "default")?.defaultEffort).toBeNull();
+    const session = await adapter.start(startOptions(fx.dir, { model: "haiku", effort: null }));
+    sessions.push(session);
+    const selection = { model: null, effort: "high" };
+    await session.configureModel?.(selection, { model: "haiku", effort: null });
+    expect(fx.inbound().slice(-2)).toMatchObject([
+      { request: { subtype: "set_model", model: "remote/auto/route" } },
+      { request: { subtype: "apply_flag_settings", settings: { effortLevel: "high" } } },
+    ]);
+    await session.configureModel?.({ model: null, effort: null }, selection);
+    expect(fx.inbound().at(-1)?.request).toEqual({
+      subtype: "apply_flag_settings",
+      settings: { effortLevel: "xhigh" },
+    });
+    writeFileSync(join(dir, "settings.local.json"), JSON.stringify({ effortLevel: "high" }));
+    expect((await adapter.probe()).models.find((m) => m.isDefault)?.nativeDefaultEffort).toBe("high");
+    const override = await adapter.probe(undefined, { ANTHROPIC_MODEL: "haiku", CLAUDE_CODE_EFFORT_LEVEL: "high" });
+    expect(override.models.filter((entry) => entry.isDefault)).toMatchObject([{ id: "haiku", defaultEffort: null }]);
+    expect(override.models.some((entry) => entry.nativeDefaultEffort)).toBe(false);
+    expect(toClaudeModels([{ value: "default" }], { model: "unlisted", effortLevel: "high" })[0]?.isDefault).toBe(
+      false,
+    );
+    expect(readFileSync(join(dir, "settings.json"), "utf8")).toBe(settings);
+  });
+
+  it("requests a reopen before resetting to an unlisted Claude gateway model", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { ANTHROPIC_MODEL: "remote/unlisted" });
+    tempDirs.push(fx.dir);
+    const previous = { model: "haiku", effort: null };
+    const session = await createClaudeAdapter({ env: fx.env }).start(startOptions(fx.dir, previous));
+    sessions.push(session);
+    const before = fx.inbound();
+    expect(await session.configureModel?.({ model: null, effort: null }, previous)).toBe(false);
+    expect(fx.inbound()).toEqual(before);
   });
 
   it("resolves the concrete model name for Claude's default alias from description or resolvedModel", () => {
@@ -614,6 +884,31 @@ describe("claude adapter", () => {
     expect(events.of("subagent.started")).toEqual([]);
   });
 
+  it("keeps concurrent identical tasks separate until Claude supplies the links", async () => {
+    const { session, events } = await open();
+    await session.send(text("parallel-agent-tasks"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started").map((e) => e.subagentId)).toEqual(["a", "b"]);
+    expect(events.of("subagent.done").map((e) => [e.subagentId, e.summary])).toEqual([
+      ["b", "one"],
+      ["a", "two"],
+    ]);
+  });
+
+  it("links a task_started missing its tool_use_id when task_progress provides both IDs", async () => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_LATE_TASK_LINK: "1" });
+    const session = await createClaudeAdapter({ env: fx.env }).start(startOptions(fx.dir));
+    sessions.push(session);
+    const events = new EventLog(session);
+    await session.send(text("subagent-flow"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started").map((e) => e.subagentId)).toEqual(["tu_agent_1"]);
+    expect(events.of("subagent.updated")).toContainEqual(
+      expect.objectContaining({ subagentId: "tu_agent_1", summary: "Verified token TTL" }),
+    );
+    expect(events.of("subagent.done")).toHaveLength(1);
+  });
+
   it("streams enriched native subagent lifecycle (started, child text, task_progress, done)", async () => {
     const { session, events } = await open();
     await session.send(text("subagent-flow"));
@@ -761,6 +1056,25 @@ describe("claude adapter", () => {
     }
     expect(addDirs).toEqual(["/repo/.git", "/extra/shared"]);
     expect(args.slice(-2)).toEqual(["--session-id", "sess-1"]);
+  });
+
+  it.each(["unparseable", "{}"])("keeps unverified login separate from a working catalog (%s)", async (output) => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", {
+      FAKE_CLAUDE_STATUS_OUTPUT: output,
+      CLAUDE_CODE_OAUTH_TOKEN: undefined,
+    });
+    tempDirs.push(fx.dir);
+    const readiness = await createClaudeAdapter({ env: fx.env }).probe();
+    expect(readiness).toMatchObject({
+      status: "error",
+      probeFailure: "handshake",
+      auth: { state: "unknown", accounts: [] },
+      models: [],
+    });
+    expect(readiness.message).not.toContain(output);
+    const cloud = await createClaudeAdapter({ env: { ...fx.env, CLAUDE_CODE_USE_VERTEX: "1" } }).probe();
+    expect(cloud.status).toBe("ready");
+    expect(cloud.auth?.accounts[0]?.authKind).toBe("cloud_iam");
   });
 
   it("handles cloud auth env truthiness consistently", async () => {
@@ -951,9 +1265,11 @@ rl.on("line", (line) => {
     expect(events.of("usage")).toEqual([
       {
         type: "usage",
-        inputTokens: 3200,
+        scope: "turn",
+        contextTokens: 3260,
+        inputTokens: 4700,
         outputTokens: 460,
-        cacheReadTokens: 1800,
+        cacheReadTokens: 2300,
         cacheWriteTokens: 200,
         contextWindow: 200000,
       },
@@ -1513,7 +1829,9 @@ rl.on("line", (line) => {
     );
     chmodSync(fakeClaude, 0o755);
 
-    const adapter = createClaudeAdapter({ env: { ...process.env, [binaryOverrideVar("claude")]: fakeClaude } });
+    const adapter = createClaudeAdapter({
+      env: { PATH: process.env.PATH, HOME: dir, [binaryOverrideVar("claude")]: fakeClaude },
+    });
     // Launch with fast: true -> applies fastMode: true on open!
     const session = await adapter.start(startOptions(dir, { permissionMode: "auto", fast: true }));
     sessions.push(session);
@@ -1561,6 +1879,7 @@ rl.on("line", (line) => {
     await session.answer(qReq.requestId, { kind: "question", answers: { env: ["prod"], replicas: ["3"] } });
 
     const pReq = await events.waitFor("permission.requested");
+    expect(pReq.options[0]?.requiresUserInput).toBe(true);
     expect(pReq).toMatchObject({
       requestId: "el-url-1",
       title: "stripe-mcp: Authorize billing",
@@ -2027,18 +2346,35 @@ rl.on("line", (line) => {
     expect(err.code).toBe("rate_limited");
     expect(err.retryAfterSec).toBeGreaterThan(0);
 
-    const notices = events.of("status.notice");
+    const notices = events.of("status.notice").map((event) => {
+      const parsed = AgentEvent.parse(event);
+      if (parsed.type !== "status.notice") throw new Error("Unexpected event type");
+      return parsed;
+    });
     expect(notices).toHaveLength(2);
     expect(notices[0]).toMatchObject({
       level: "warning",
       title: "Rate limit warning",
       code: "rate_limited",
+      rateLimitStatus: "allowed_warning",
+      rateLimitType: "five_hour",
+      usedPercent: 85,
       message: expect.stringMatching(/Approaching Claude Code 5-hour rate limit \(85% used\), resets in /),
     });
+    expect(notices[0]).not.toHaveProperty("retryDelayMs");
+    const legacy = AgentEvent.parse({
+      type: "status.notice",
+      level: "warning",
+      code: "rate_limited",
+      message: "Warning",
+    });
+    expect(legacy.type === "status.notice" && legacy.rateLimitStatus).toBeUndefined();
     expect(notices[1]).toMatchObject({
       level: "warning",
       title: "Rate limit reached",
       code: "rate_limited",
+      rateLimitStatus: "rejected",
+      retryDelayMs: expect.any(Number),
       message: expect.stringMatching(/Claude Code 5-hour rate limit reached \(resets in /),
     });
     expect(notices.some((n) => n.title === "Permission denied")).toBe(false);

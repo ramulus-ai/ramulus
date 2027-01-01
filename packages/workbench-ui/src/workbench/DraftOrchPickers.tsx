@@ -11,7 +11,7 @@ import { Icon, type IconName } from "../icons.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
-import { deferredSurface } from "../ui/lazy-chunk.tsx";
+import { deferredSurface, SurfacePending } from "../ui/lazy-chunk.tsx";
 import type { OrchStudioTab } from "./DraftOrchStudio.tsx";
 import {
   type DraftOrchSelection,
@@ -25,8 +25,11 @@ import {
   suiteShortTitle,
 } from "./draft-orch-model.ts";
 
-const LazySessionOrchStudio = deferredSurface(() =>
-  import("./DraftOrchStudio.tsx").then((m) => ({ default: m.SessionOrchStudio })),
+const LazySessionOrchStudio = deferredSurface(
+  () => import("./DraftOrchStudio.tsx").then((m) => ({ default: m.SessionOrchStudio })),
+  <div className="orch-studio-pending">
+    <SurfacePending variant="list" />
+  </div>,
 );
 
 export {
@@ -220,6 +223,8 @@ export function DraftOrchBar(p: DraftOrchBarProps) {
             aria-haspopup="dialog"
             aria-label={primaryAriaLabel}
             data-tip={suiteTip}
+            onPointerEnter={LazySessionOrchStudio.preload}
+            onFocus={LazySessionOrchStudio.preload}
             onClick={(e) => openStudio(e.currentTarget, primaryTab)}
           >
             <span className="orch-chip-ic" aria-hidden="true">
@@ -480,6 +485,8 @@ export function ComposerOrchChip(p: ComposerOrchChipProps) {
       aria-expanded={open}
       aria-label={primaryAriaLabel}
       data-tip={suiteTip}
+      onPointerEnter={LazySessionOrchStudio.preload}
+      onFocus={LazySessionOrchStudio.preload}
       onClick={(e) => openStudio(e.currentTarget)}
     >
       <Icon name={primaryIcon} cls="orch-chip-svg" />

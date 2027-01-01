@@ -10,10 +10,13 @@ import {
 } from "../companion/keys.ts";
 import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
+import { isVirtualFileRoot } from "../model/file-reference.ts";
 import type { WorkbenchPlatform } from "../platform.ts";
+import { pluginPreview } from "../plugins/channel.ts";
 import type { SettingPageId } from "../settings/registry.ts";
 import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
 import { revokeDraftMaterialUrls } from "../state/draft-store.ts";
+import type { NativeExecutor } from "../state/executor-names.ts";
 import {
   activeKey,
   adjacentPanes,
@@ -57,6 +60,8 @@ import {
   type UiStore,
 } from "../state/ui-store.ts";
 import type { Overlays } from "../ui/overlays.tsx";
+import { exitFullscreen, fullscreenElement } from "../workbench/preview/video-fullscreen.ts";
+import { CompanionPreviewMark } from "./CompanionPreview.tsx";
 import {
   computeSeats,
   currentFormTier,
@@ -82,6 +87,7 @@ export interface ShellApi {
   group(s?: UiState, dest?: DestId): Group;
   updateGroup(fn: (g: Group) => Group, dest?: DestId): void;
   activeKey(): string | null;
+  requestCompanionPreview(enter: () => void, cancel?: () => void): void;
   go(dest: DestId): void;
   splitPane(side: Side, paneId?: string): void;
   openTab(
@@ -117,8 +123,19 @@ export interface ShellApi {
   actions: WorkbenchActions;
 }
 
+export interface AddWorkspaceOptions {
+  /** Account-originated registrations stay on this Host and return to its workspace picker. */
+  accountSource?: { key: string; reference: string };
+  initialPath?: string | null;
+  initialMode?: "local" | "scan" | "clone" | "empty";
+  initialCloneUrl?: string | null;
+  initialCloneBranch?: string | null;
+  /** For setup flows that should resume in place after registering a workspace. */
+  returnLabel?: string;
+}
+
 export interface WorkbenchActions {
-  newAgent(ws?: string | null, opts?: { paneId?: string }): void;
+  newAgent(ws?: string | null, opts?: { paneId?: string; executor?: NativeExecutor; blank?: boolean }): void;
   newTerminal(ws?: string | null, opts?: { paneId?: string }): void;
   newBrowser(
     ws?: string | null,
@@ -132,15 +149,7 @@ export interface WorkbenchActions {
     },
   ): void;
   createProject(): void;
-  addWorkspace(
-    projectId?: string | null,
-    opts?: {
-      initialPath?: string | null;
-      initialMode?: "local" | "scan" | "clone" | "empty";
-      initialCloneUrl?: string | null;
-      initialCloneBranch?: string | null;
-    },
-  ): void;
+  addWorkspace(projectId?: string | null, opts?: AddWorkspaceOptions): void;
 }
 
 /**
@@ -277,6 +286,8 @@ function stashClosedNewDrafts(
     nextStash[wsId] = {
       text,
       materials,
+      ...(comp?.accountChoice ? { accountChoice: comp.accountChoice } : {}),
+      ...(comp?.reviewedDefault != null ? { reviewedDefault: comp.reviewedDefault } : {}),
       ...(comp?.suite ? { suite: comp.suite } : {}),
       ...(comp?.profile ? { profile: comp.profile } : {}),
       ...(replacedByFill ? { requirePrompt: true } : {}),
@@ -297,9 +308,14 @@ function pruneOrphanedTabState(
   for (const g of Object.values(nextGroups)) {
     for (const key of allKeys(g)) liveKeys.add(key);
   }
+  const patch: Partial<UiState> = {};
+  // A reopened device tab must ask for a selection again.
+  const deviceTabs = pruneRecord(st.deviceTabs, (k) => liveKeys.has(k));
+  if (deviceTabs) patch.deviceTabs = deviceTabs;
+  const pluginTabs = pruneRecord(st.pluginTabs, (k) => liveKeys.has(k));
+  if (pluginTabs) patch.pluginTabs = pluginTabs;
   for (const entry of nextClosed) liveKeys.add(entry.key);
 
-  const patch: Partial<UiState> = {};
   const browsers = pruneRecord(st.browsers, (k) => liveKeys.has(k));
   if (browsers) patch.browsers = browsers;
   const terms = pruneRecord(st.terms, (id) => liveKeys.has(`term:${id}`));
@@ -341,7 +357,7 @@ function tabBelongsToArchivedWorkspace(
     const wsId = sep < 0 ? rest : rest.slice(0, sep);
     return archivedWsIds.has(wsId);
   }
-  if (key.startsWith("file:") || key.startsWith("diff:")) {
+  if (key.startsWith("file:") || key.startsWith("diff:") || key.startsWith("plugin:")) {
     const rest = key.slice(key.indexOf(":") + 1);
     const sep = rest.indexOf(":");
     const wsId = sep < 0 ? rest : rest.slice(0, sep);
@@ -392,6 +408,9 @@ export function observeArchivedAgentTabs(
   let previousProjects = host.getState().projects;
   let previousAgents = host.getState().agents;
   let previousWorkspaces = host.getState().workspaces;
+  // A grant update can restart one directory connection with an empty tree. Remember
+  // only the scoped ID and archive flag until that source can confirm a removal.
+  const pendingWorkspaces = new Map<string, boolean>();
   let previousTerminals = host.getState().terminals ?? [];
   let previousBrowsers = host.getState().browserSessions ?? [];
   let previousComputers = host.getState().computerSessions ?? [];
@@ -405,6 +424,7 @@ export function observeArchivedAgentTabs(
       state.projects === previousProjects &&
       state.agents === previousAgents &&
       state.workspaces === previousWorkspaces &&
+      !pendingWorkspaces.size &&
       curTerminals === previousTerminals &&
       curBrowsers === previousBrowsers &&
       curComputers === previousComputers
@@ -437,11 +457,32 @@ export function observeArchivedAgentTabs(
         }
       }
     }
-    if (state.workspaces !== beforeWorkspaces && beforeWorkspaces.length > 0) {
-      const liveWsIds = new Set(state.workspaces.map((w) => w.id));
-      for (const old of beforeWorkspaces) {
-        if (!liveWsIds.has(old.id)) deletedWsIds.add(old.id);
-      }
+    const newlyArchivedWsIds = new Set<string>();
+    if (state.workspaces !== beforeWorkspaces || pendingWorkspaces.size) {
+      const current = new Map(state.workspaces.map((ws) => [ws.id, ws]));
+      const reconcileWorkspace = (id: string, wasArchived: boolean) => {
+        const ws = current.get(id);
+        if (!ws) {
+          // sourceForWorkspace resolves the original Host, data epoch and device grant.
+          const source = host.directory?.sourceForWorkspace(id);
+          if (
+            source?.enabled &&
+            !source.local &&
+            source.capabilities?.includes("read") &&
+            (source.connection === "connecting" || source.connection === "reconnecting")
+          ) {
+            pendingWorkspaces.set(id, wasArchived);
+            return;
+          }
+          deletedWsIds.add(id);
+          newlyArchivedWsIds.add(id);
+        } else if (s.prefs.closeTabsOnArchive && !wasArchived && ws.archived) {
+          newlyArchivedWsIds.add(id);
+        }
+        pendingWorkspaces.delete(id);
+      };
+      for (const [id, wasArchived] of pendingWorkspaces) reconcileWorkspace(id, wasArchived);
+      for (const old of beforeWorkspaces) reconcileWorkspace(old.id, Boolean(old.archived));
     }
     if (state.agents !== beforeAgents && beforeAgents.length > 0) {
       const liveAgentIds = new Set(state.agents.map((a) => a.id));
@@ -472,7 +513,6 @@ export function observeArchivedAgentTabs(
     }
 
     const archivedKeys = new Set<string>(removedSessionKeys);
-    const newlyArchivedWsIds = new Set<string>(deletedWsIds);
     if (s.prefs.closeTabsOnArchive) {
       const previousArchiveTimes = new Map(beforeAgents.map((agent) => [agent.id, agent.archivedAt ?? null]));
       for (const agent of state.agents) {
@@ -482,13 +522,6 @@ export function observeArchivedAgentTabs(
         }
       }
 
-      const previousWsArchived = new Map(beforeWorkspaces.map((ws) => [ws.id, Boolean(ws.archived)]));
-      for (const ws of state.workspaces) {
-        const wasArchived = previousWsArchived.get(ws.id);
-        if (wasArchived === false && ws.archived) {
-          newlyArchivedWsIds.add(ws.id);
-        }
-      }
       if (newlyArchivedWsIds.size > 0) {
         for (const agent of state.agents) {
           if (newlyArchivedWsIds.has(agent.workspaceId)) {
@@ -597,10 +630,14 @@ export function observeArchivedAgentTabs(
       if (nextStash) stashPatch.newDraftStash = nextStash;
     }
     const openPatch: Partial<UiState> = {};
+    if (s.mobileScopeId && deletedWsIds.has(s.mobileScopeId)) openPatch.mobileScopeId = null;
     if (deletedWsIds.size > 0 || deletedProjectIds.size > 0) {
       const nextOpen = pruneRecord(s.open, (foldKey) => {
         if (foldKey.startsWith("workbench:w:")) return !deletedWsIds.has(foldKey.slice("workbench:w:".length));
         if (foldKey.startsWith("workbench:p:")) return !deletedProjectIds.has(foldKey.slice("workbench:p:".length));
+        if (foldKey.startsWith("mobile:w:")) return !deletedWsIds.has(foldKey.slice("mobile:w:".length));
+        if (foldKey.startsWith("mobile:p:")) return !deletedProjectIds.has(foldKey.slice("mobile:p:".length));
+        if (foldKey.startsWith("threads:p:")) return !deletedProjectIds.has(foldKey.slice("threads:p:".length));
         return true;
       });
       if (nextOpen) openPatch.open = nextOpen;
@@ -627,6 +664,7 @@ export function observeArchivedAgentTabs(
       !closedChanged &&
       !stashPatch.newDraftStash &&
       !openPatch.open &&
+      openPatch.mobileScopeId === undefined &&
       Object.keys(orphanPatch).length === 0
     ) {
       return;
@@ -690,6 +728,7 @@ export function createShellApi(o: {
     });
   };
 
+  let confirmingCompanion = false;
   const api: ShellApi = {
     ...o,
     actions: undefined as unknown as WorkbenchActions,
@@ -697,7 +736,30 @@ export function createShellApi(o: {
     group,
     updateGroup,
     activeKey: () => (dests[get().dest].Single ? null : activeKey(group())),
+    requestCompanionPreview(enter, cancel) {
+      if (get().companionPreviewAccepted) return enter();
+      if (confirmingCompanion) return cancel?.();
+      confirmingCompanion = true;
+      // A cold launch can request the preview during mount. Let StrictMode finish
+      // replaying effects before registering the confirmation with the overlay.
+      queueMicrotask(async () => {
+        const accepted = await o.overlays.confirm({
+          title: o.t("companion.preview.title"),
+          illustration: CompanionPreviewMark,
+          body: o.t("companion.preview.prompt"),
+          ok: o.t("companion.preview.try"),
+        });
+        confirmingCompanion = false;
+        if (!accepted) return cancel?.();
+        get().set(() => ({ companionPreviewAccepted: true }));
+        enter();
+      });
+    },
     go(dest) {
+      if (dest === "plugins" && !pluginPreview) return;
+      if (dest === "companion" && !get().companionPreviewAccepted) {
+        return api.requestCompanionPreview(() => api.go(dest));
+      }
       const mtab = mobileTabForDest(dest);
       get().set(() => ({
         dest,
@@ -723,6 +785,9 @@ export function createShellApi(o: {
     },
     openTab(key, opt = {}) {
       const dest = opt.dest ?? (key.includes(":") ? destOfKey(key) : get().dest);
+      if (dest === "companion" && !get().companionPreviewAccepted) {
+        return api.requestCompanionPreview(() => api.openTab(key, opt));
+      }
       const def = dests[dest];
       if (def.Single && !def.tabs) {
         api.go(dest);
@@ -762,7 +827,7 @@ export function createShellApi(o: {
       const tabCompanionId = dest === "companion" ? companionIdOfTabKey(key) : null;
       const currentCompanionId = dest === "companion" ? companionScopeId(current) : null;
       const matchedCompanion =
-        tabCompanionId && tabCompanionId !== currentCompanionId
+        tabCompanionId && tabCompanionId !== current.selectedCompanionRef?.companionId
           ? (host.getState().allCompanions ?? host.getState().companions ?? []).find(
               (p) => p.companionId === tabCompanionId,
             )
@@ -780,7 +845,8 @@ export function createShellApi(o: {
           allowBeside ||
           manualTarget ||
           Boolean(besideOpt && ws && ws === focusedWorkspace));
-      const nextWs = ws && ws !== current.ws && !keepCurrentGroup ? ws : current.ws;
+      // Keep the file's virtual root in its tab key, never in the workspace selection.
+      const nextWs = ws && !keepCurrentGroup && !isVirtualFileRoot(ws) ? ws : current.ws;
       const sameMountedStage =
         current.dest === dest &&
         (dest !== "workbench" || nextWs === current.ws) &&
@@ -870,7 +936,7 @@ export function createShellApi(o: {
                     : null,
               }
             : {}),
-          ...(ws && ws !== s.ws && !keepCurrentGroup ? { ws, inspectedWorktreeId: null } : {}),
+          ...(nextWs !== s.ws ? { ws: nextWs, inspectedWorktree: null } : {}),
           ...(matchedCompanion
             ? {
                 selectedCompanionRef: {
@@ -1187,6 +1253,9 @@ export function createShellApi(o: {
           s.set(() => ({ nav: { stack, i: cursor } }));
           return;
         }
+        if (to.dest === "companion" && !s.companionPreviewAccepted) {
+          return api.requestCompanionPreview(() => api.navigateHistory(dir));
+        }
         const st = host.getState();
         const patch: Partial<UiState> = {
           dest: to.dest,
@@ -1202,7 +1271,7 @@ export function createShellApi(o: {
           const ws = to.scope.slice("workbench@".length);
           valid = ws === "-" || st.workspaces.some((w) => w.id === ws && !w.archived);
           patch.ws = ws === "-" ? null : ws;
-          patch.inspectedWorktreeId = null;
+          patch.inspectedWorktree = null;
         } else if (to.scope?.startsWith("companion@")) {
           const id = to.scope.slice("companion@".length);
           const match = (st.allCompanions ?? st.companions ?? []).find(
@@ -1214,12 +1283,14 @@ export function createShellApi(o: {
             if (to.key && isCompanionViewTabKey(to.key)) patch.companionView = companionViewOfTabKey(to.key);
           }
         }
-        if (s.dest !== to.dest && currentFormTier(undefined, api) === "mobile") {
+        // Plugins must still open as a More detail when a desktop history jump is followed by a resize.
+        if (s.dest !== to.dest && (to.dest === "plugins" || currentFormTier(undefined, api) === "mobile")) {
           const tab = mobileTabForDest(to.dest);
           patch.mobileTab = tab;
           patch.mobileReturnTab = null;
           patch.mobileView = tab === "more" ? "detail" : "hub";
         }
+        if (to.dest === "plugins" && !pluginPreview) valid = false;
         if (valid && !dests[to.dest].Single) {
           const g = group({ ...s, ...patch }, to.dest);
           const p = to.paneId ? findPane(g, to.paneId) : focusedPane(g);
@@ -1269,7 +1340,7 @@ export function createShellApi(o: {
       });
     },
     setWs(ws) {
-      get().set((s) => (s.ws === ws && s.inspectedWorktreeId === null ? {} : { ws, inspectedWorktreeId: null }));
+      get().set((s) => (s.ws === ws && s.inspectedWorktree === null ? {} : { ws, inspectedWorktree: null }));
     },
     setRight(open) {
       const tier = currentFormTier(undefined, api);
@@ -1280,8 +1351,11 @@ export function createShellApi(o: {
           ...(open ? { dockPriority: "right" as const, sheet: false, browsing: null } : {}),
         }));
       } else {
-        get().set(() => ({
+        get().set((s) => ({
           rightSheet: open,
+          ...(open && tier === "mobile" && s.mobileView === "hub" && s.mobileTab === "workbench" && s.mobileScopeId
+            ? { ws: s.mobileScopeId, inspectedWorktree: null }
+            : {}),
           ...(open ? { sheet: false, browsing: null } : {}),
         }));
       }
@@ -1517,10 +1591,19 @@ export function createShellApi(o: {
       return true;
     },
     handleBackNavigation() {
-      // 1. Lightbox or custom fullscreen overlay
+      // 1. Leave video fullscreen before dismissing its viewer or navigating the underlying conversation.
       if (typeof document !== "undefined") {
-        const lightbox = document.querySelector(".img-lightbox");
-        if (lightbox) {
+        if (
+          fullscreenElement(document)?.matches(".preview-video-shell, iframe.genui-frame, iframe.genui-modal-frame")
+        ) {
+          void exitFullscreen(document).catch(() => o.overlays.toast(o.t("fullscreen.failed"), { kind: "err" }));
+          return true;
+        }
+        if (
+          document.querySelector(
+            ".preview-video-shell[popover], .img-lightbox, .att-preview-backdrop, [data-media-preview-modal=true], .genui-modal",
+          )
+        ) {
           document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
           return true;
         }
@@ -1789,7 +1872,21 @@ function destOfKey(key: string): DestId {
   }
   if (t.startsWith("companion-")) return "companion";
   if (
-    ["agent", "new", "diff", "wtdiff", "term", "browser", "computer", "graph", "context", "goal", "project"].includes(t)
+    [
+      "agent",
+      "new",
+      "diff",
+      "wtdiff",
+      "term",
+      "browser",
+      "computer",
+      "devices",
+      "graph",
+      "context",
+      "goal",
+      "project",
+      "plugin",
+    ].includes(t)
   ) {
     return "workbench";
   }

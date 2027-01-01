@@ -1,19 +1,22 @@
+import { createHash } from "node:crypto";
 import { NATIVE_SYNC_SPECS } from "@ramulus/agents";
 import {
   type CommandOf,
   changeLibraryTarget,
   editLibraryEntry,
+  KNOWN_EXECUTOR_IDS,
   type LibraryEntry,
   type LibraryResource,
   type LibraryTarget,
   libraryNativeHookEvent,
   libraryProfileAddress,
   normalizeBuiltinSkillsPolicy,
-  resolveLibraryTarget,
   sameLibraryHook,
+  validLibraryTargetChange,
 } from "@ramulus/core";
 import { newId } from "../util/ids.ts";
 import { CommandError } from "./command-error.ts";
+import { matchesSkillRevision, prepareSkillCommand } from "./library/skill-history.ts";
 import { restoresGlobalTarget } from "./library/target-policy.ts";
 import type { CommandStore } from "./ports.ts";
 
@@ -43,8 +46,14 @@ function checkName(repo: CommandStore, resource: LibraryResource, id?: string) {
   }
 }
 
-function checkProfileTarget(repo: CommandStore, id: string) {
-  if (!id.startsWith("@profile/")) return;
+type RegisteredExecutor = (id: string) => boolean;
+
+function checkExecutor(repo: CommandStore, registered: RegisteredExecutor, id: string) {
+  if (!id.startsWith("@profile/")) {
+    // Built-in executors can be configured ahead of installation. Custom IDs must be registered.
+    if (!registered(id) && !KNOWN_EXECUTOR_IDS.has(id)) throw new CommandError("not_found", "Executor not found");
+    return;
+  }
   const profile = libraryProfileAddress(id);
   if (!profile || repo.agentProfile(profile.profileId)?.executor !== profile.executor) {
     throw new CommandError("not_found", "Agent profile unavailable");
@@ -53,6 +62,7 @@ function checkProfileTarget(repo: CommandStore, id: string) {
 
 function applyTargetChange(
   repo: CommandStore,
+  registered: RegisteredExecutor,
   entry: LibraryEntry,
   target: LibraryTarget,
   enabled: boolean,
@@ -60,7 +70,11 @@ function applyTargetChange(
   revision: number | undefined,
 ): LibraryTarget[] | null {
   const { workspaceId, executor } = target;
+  if (!validLibraryTargetChange(target, enabled, inherit))
+    throw new CommandError("invalid", "Invalid assignment scope or action");
   const enabling = enabled || (inherit && restoresGlobalTarget(entry, workspaceId, executor));
+  if (enabling && entry.resource.kind === "suite")
+    throw new CommandError("unsupported", "Suites are selected at launch");
   if (enabling && entry.resource.kind === "hook" && entry.revision !== revision) {
     throw new CommandError("library_changed", "Entry was modified; reopen before saving");
   }
@@ -68,7 +82,7 @@ function applyTargetChange(
     const ws = repo.workspace(workspaceId);
     if (!ws || (enabling && ws.archived)) throw new CommandError("not_found", "Available workspace not found");
   }
-  if (enabling) checkProfileTarget(repo, executor);
+  if (enabling) checkExecutor(repo, registered, executor);
   if (
     enabling &&
     entry.resource.kind === "hook" &&
@@ -78,8 +92,7 @@ function applyTargetChange(
   }
 
   const nextTargets = changeLibraryTarget(entry.targets, target, enabled, inherit);
-  if (JSON.stringify(nextTargets) === JSON.stringify(entry.targets)) return null;
-  return nextTargets;
+  return nextTargets === entry.targets ? null : nextTargets;
 }
 
 /** Check the entire selection before writes invalidate the repository's Library cache. */
@@ -105,9 +118,20 @@ function readBatch(
   return entries;
 }
 
-export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () => number) {
+export function changeLibrary(
+  repo: CommandStore,
+  cmd: LibraryCommand,
+  now: () => number,
+  registered: RegisteredExecutor,
+  store?: import("./library/skill-store.ts").SkillStoreService,
+) {
   if (cmd.type === "library.settings.update") {
     const prior = repo.librarySettings();
+    if (
+      cmd.expectedVersion !== undefined &&
+      createHash("sha256").update(JSON.stringify(prior)).digest("hex") !== cmd.expectedVersion
+    )
+      throw new CommandError("library_changed", "Library settings changed");
     if (
       cmd.expectedActiveSetId !== undefined &&
       (prior.activeInstructionSetId !== cmd.expectedActiveSetId ||
@@ -173,6 +197,13 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     const sets = cmd.settings.instructionSets.some((s) => s.id === "default")
       ? cmd.settings.instructionSets
       : [{ id: "default", name: "Default" }, ...cmd.settings.instructionSets];
+    if (sets.length > 32 || new Set(sets.map((s) => s.id)).size !== sets.length)
+      throw new CommandError("invalid", "Instruction set IDs must be unique");
+    // Reject stale settings writes that would drop or silently reorder active overlays.
+    const overlays = (items: typeof sets) =>
+      items.filter((s) => s.executors?.length && s.id !== cmd.removeEmptySetId).map((s) => [s.id, s.executors]);
+    if (JSON.stringify(overlays(sets)) !== JSON.stringify(overlays(prior.instructionSets)))
+      throw new CommandError("library_changed", "Review instruction composition before changing it");
     const activeId = sets.some((s) => s.id === cmd.settings.activeInstructionSetId)
       ? cmd.settings.activeInstructionSetId
       : (sets[0]?.id ?? "default");
@@ -197,16 +228,24 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     // Security invariant: Hook entries ALWAYS start with zero targets and require explicit approval via library.target.
     const initialTargets: LibraryTarget[] = [];
     if (cmd.targets?.length && cmd.resource.kind !== "hook") {
+      if (cmd.resource.kind === "suite") throw new CommandError("unsupported", "Suites are selected at launch");
+      const seen = new Set<string>();
       for (const target of cmd.targets) {
+        const slot = JSON.stringify([target.workspaceId, target.executor]);
+        if (seen.has(slot)) throw new CommandError("invalid", "Repeated assignment target");
+        seen.add(slot);
+        if ((target.pinnedRevision ?? 0) > 1 || !validLibraryTargetChange(target, target.mode !== "disable"))
+          throw new CommandError("invalid_revision", "Invalid initial Library revision");
         if (target.workspaceId !== null) {
           const ws = repo.workspace(target.workspaceId);
           if (!ws || ws.archived) throw new CommandError("not_found", "Available workspace not found");
         }
-        checkProfileTarget(repo, target.executor);
+        checkExecutor(repo, registered, target.executor);
         initialTargets.push(target);
       }
     }
     const ts = now();
+    if (store && cmd.resource.kind === "skill") prepareSkillCommand(store, repo, cmd.resource);
     repo.saveLibraryEntry({
       id,
       resource: cmd.resource,
@@ -253,6 +292,7 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     for (const entry of entries) {
       const nextTargets = applyTargetChange(
         repo,
+        registered,
         entry,
         { workspaceId: cmd.workspaceId, executor: cmd.executor },
         cmd.enabled,
@@ -260,12 +300,6 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
         cmd.revisions?.[entry.id],
       );
       if (!nextTargets) continue;
-      // A batch toggles availability. Preserve the current pin and ordering for already-matching rows.
-      if (
-        !cmd.inherit &&
-        resolveLibraryTarget({ targets: entry.targets }, cmd.workspaceId, cmd.executor).enabled === cmd.enabled
-      )
-        continue;
       repo.saveLibraryEntry({ ...entry, targets: nextTargets, revision: entry.revision + 1, updatedAt: ts });
       updatedCount += 1;
     }
@@ -275,6 +309,43 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
   const entry = repo.libraryEntry(cmd.entryId);
   if (!entry) throw new CommandError("not_found", "Library entry not found");
 
+  if (
+    (cmd.type === "library.target" ||
+      cmd.type === "library.assign" ||
+      cmd.type === "library.setDisabled" ||
+      cmd.type === "library.setOffHere") &&
+    cmd.revision !== undefined &&
+    entry.revision !== cmd.revision
+  )
+    throw new CommandError("library_changed", "Refresh the Library entry before saving");
+  if (
+    cmd.type === "library.target" &&
+    cmd.target.pinnedRevision &&
+    cmd.target.pinnedRevision !== entry.revision &&
+    !repo.libraryEntryRevision(entry.id, cmd.target.pinnedRevision)
+  )
+    throw new CommandError("invalid_revision", "Unknown Library revision");
+  if (
+    cmd.type === "library.target" &&
+    entry.resource.kind === "skill" &&
+    cmd.enabled &&
+    !cmd.inherit &&
+    cmd.target.pinnedRevision &&
+    store &&
+    !matchesSkillRevision(store, repo.skillRevision?.(entry.id, cmd.target.pinnedRevision))
+  )
+    throw new CommandError("invalid_revision", "Complete Skill files required to pin this revision");
+  if (
+    cmd.type === "library.target" &&
+    entry.resource.kind === "hook" &&
+    cmd.enabled &&
+    cmd.target.pinnedRevision &&
+    cmd.target.pinnedRevision !== entry.revision
+  ) {
+    const pinned = repo.libraryEntryRevision(entry.id, cmd.target.pinnedRevision);
+    if (!pinned || pinned.kind !== "hook" || !sameLibraryHook(entry.resource, pinned))
+      throw new CommandError("library_changed", "Restore and review the Hook before enabling it");
+  }
   if (cmd.type === "library.assign") {
     if (entry.resource.kind === "hook" || entry.resource.kind === "suite")
       throw new CommandError("unsupported", "This resource cannot be assigned in bulk");
@@ -285,6 +356,7 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
       seen.add(change.executor);
       const next = applyTargetChange(
         repo,
+        registered,
         { ...entry, targets },
         { workspaceId: cmd.workspaceId, executor: change.executor },
         change.enabled,
@@ -293,9 +365,9 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
       );
       if (next) targets = next;
     }
-    if (targets !== entry.targets)
-      repo.saveLibraryEntry({ ...entry, targets, revision: entry.revision + 1, updatedAt: now() });
-    return null;
+    if (targets === entry.targets) return { updatedCount: "0" };
+    repo.saveLibraryEntry({ ...entry, targets, revision: entry.revision + 1, updatedAt: now() });
+    return { updatedCount: "1" };
   }
 
   if (cmd.type === "library.setDisabled" || cmd.type === "library.setOffHere") {
@@ -305,8 +377,9 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
         ? { kind: "disabled", value: cmd.disabled }
         : { kind: "offHere", value: cmd.offHere },
     );
-    if (next !== entry) repo.saveLibraryEntry({ ...next, revision: entry.revision + 1, updatedAt: now() });
-    return null;
+    if (next === entry) return { updatedCount: "0" };
+    repo.saveLibraryEntry({ ...next, revision: entry.revision + 1, updatedAt: now() });
+    return { updatedCount: "1" };
   }
 
   if (cmd.type !== "library.target" && entry.revision !== cmd.revision) {
@@ -320,7 +393,18 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
 
   if (cmd.type === "library.update") {
     if (entry.resource.kind !== cmd.resource.kind) throw new CommandError("invalid", "Cannot change entry kind");
-    checkName(repo, cmd.resource, entry.id);
+    const restore = cmd.restoreRevision;
+    const files = restore ? repo.skillRevision?.(entry.id, restore) : null;
+    let resource = cmd.resource;
+    if (restore) {
+      const saved = repo.libraryEntryRevision(entry.id, restore);
+      if (!store || !files || !saved || saved.kind !== "skill" || saved.name !== resource.name)
+        throw new CommandError("invalid_revision", "Complete Skill files required for restore");
+      const { linkedDir: _detach, ...snapshot } = saved;
+      resource = snapshot;
+    }
+    checkName(repo, resource, entry.id);
+    if (store && resource.kind === "skill") prepareSkillCommand(store, repo, resource, entry, restore);
     const hookChanged =
       entry.resource.kind === "hook" && cmd.resource.kind === "hook" && !sameLibraryHook(entry.resource, cmd.resource);
     const {
@@ -335,7 +419,7 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     } = entry;
     const nextNote = cmd.note === null ? undefined : (cmd.note ?? prevNote);
     const nextGroup = cmd.group === null ? undefined : (cmd.group ?? prevGroup);
-    const nextOrigin = cmd.origin ?? prevOrigin;
+    const nextOrigin = restore ? files?.origin : (cmd.origin ?? prevOrigin);
     const nextOffHere = cmd.offHere !== undefined ? (cmd.offHere ? true : undefined) : prevOffHere;
     const nextLocalOnly = cmd.localOnly !== undefined ? (cmd.localOnly ? true : undefined) : prevLocalOnly;
     const nextRemovedUpstream =
@@ -343,7 +427,7 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
     const nextHomeOrigin = cmd.homeOrigin === null ? undefined : (cmd.homeOrigin ?? prevHomeOrigin);
     repo.saveLibraryEntry({
       ...base,
-      resource: cmd.resource,
+      resource,
       targets: hookChanged ? [] : entry.targets,
       ...(nextNote ? { note: nextNote } : {}),
       ...(nextGroup ? { group: nextGroup } : {}),
@@ -359,13 +443,13 @@ export function changeLibrary(repo: CommandStore, cmd: LibraryCommand, now: () =
   }
 
   // library.target
-  const nextTargets = applyTargetChange(repo, entry, cmd.target, cmd.enabled, cmd.inherit, cmd.revision);
-  if (!nextTargets) return null;
+  const nextTargets = applyTargetChange(repo, registered, entry, cmd.target, cmd.enabled, cmd.inherit, cmd.revision);
+  if (!nextTargets) return { updatedCount: "0" };
   repo.saveLibraryEntry({
     ...entry,
     targets: nextTargets,
     revision: entry.revision + 1,
     updatedAt: now(),
   });
-  return null;
+  return { updatedCount: "1" };
 }

@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { distributionNotices, npmNotices, toolVersions } from "./distribution-notices.mjs";
+import { distributionNotices, matchesToolVersion, npmNotices, toolVersions } from "./distribution-notices.mjs";
 
 import { isExpressionAllowed, reviewedException } from "./license-policy.mjs";
 
@@ -41,6 +41,18 @@ test("npm bundles include only the chosen workspaces' closure and verify both li
   assert.throws(() => npmNotices(output, ["../.."]), /Invalid npm notice source/);
   writeFileSync(join(output, "LICENSE"), "stale");
   assert.throws(() => npmNotices(output, sources, true), /stale distribution notice/);
+});
+
+test("Host notices include the pinned provider dependency closure", (t) => {
+  const output = mkdtempSync(join(tmpdir(), "host-notices-"));
+  t.after(() => rmSync(output, { recursive: true, force: true }));
+  npmNotices(output, ["host"]);
+  const notices = readFileSync(join(output, "legal/dependencies.txt"), "utf8");
+  for (const name of ["@earendil-works/pi-ai", "proxy-agent-negotiate", "data-uri-to-buffer"])
+    assert.ok(notices.includes(`npm ${name}@`), name);
+  assert.match(notices, /Copyright \(c\) 2026 Earendil Inc\./);
+  assert.match(notices, /Copyright \(c\) 2026 Nathan Rajlich/);
+  assert.match(notices, /Copyright \(c\) 2014 Nathan Rajlich/);
 });
 
 test("Linux source archive retains its native license path and has no dangling links", (t) => {
@@ -93,7 +105,9 @@ test("Desktop rejects runtimes without a reviewed version and carries the accomp
   assert.throws(() => distributionNotices("desktop", root), /Unreviewed runtime bun/);
   manifest({ uv: { version: "uv 7.0.0" } });
   assert.throws(() => distributionNotices("desktop", root), /Unreviewed runtime uv/);
-  manifest({ uv: { version: "uv 0.8.3 (build)" }, rg: { version: "ripgrep 14.1.1" } });
+  manifest({ jq: { version: "jq-1.8.2-dev" } });
+  assert.throws(() => distributionNotices("desktop", root), /Unreviewed runtime jq/);
+  manifest({ uv: { version: "uv 0.8.3 (build)" }, rg: { version: "ripgrep 14.1.1" }, jq: { version: "jq-1.8.2" } });
   // The lint job has a frozen install but no Electron binaries. Packaging resolves them.
   if (!existsSync(join(import.meta.dirname, "../apps/desktop/node_modules/electron/dist/version"))) {
     assert.throws(() => distributionNotices("desktop", root), /Install Electron/);
@@ -104,6 +118,8 @@ test("Desktop rejects runtimes without a reviewed version and carries the accomp
   const deps = readFileSync(join(root, "legal/dependencies.txt"), "utf8");
   assert.match(deps, /Copyright \(c\) 2025 Astral Software Inc/);
   assert.match(deps, /Copyright \(c\) 2015 Andrew Gallant/);
+  assert.match(deps, /jq is copyright \(C\) 2012 Stephen Dolan/);
+  assert.match(deps, /Oniguruma LICENSE/);
   assert.match(deps, /Copyright \(c\) 1997-2024 University of Cambridge/);
   assert.match(deps, /https:\/\/registry\.npmjs\.org\/mediabunny\/-\/mediabunny-\d+\.\d+\.\d+\.tgz/);
   assert.match(deps, /npm node-pty@/);
@@ -146,10 +162,15 @@ test("runtime-pins.json stays aligned with distribution notices and license supp
   const pins = JSON.parse(readFileSync(new URL("./runtime-pins.json", import.meta.url), "utf8"));
   assert.equal(pins.uv.version, toolVersions.uv);
   assert.equal(pins.rg.version, toolVersions.rg);
+  assert.equal(pins.jq.version, toolVersions.jq);
+  assert.ok(matchesToolVersion("jq", `jq-${pins.jq.version}`));
+  assert.ok(!matchesToolVersion("jq", `other ${pins.jq.version}`));
+  const jqNotice = readFileSync(new URL(`./licenses/jq-${pins.jq.version}.txt`, import.meta.url), "utf8");
+  for (const credit of ["Stephen Dolan", "decNumber", "Oniguruma LICENSE"]) assert.ok(jqNotice.includes(credit));
   assert.ok(existsSync(new URL(`./licenses/uv-${pins.uv.version}.txt`, import.meta.url)));
   assert.ok(existsSync(new URL(`./licenses/ripgrep-${pins.rg.version}.txt`, import.meta.url)));
   const expectedTargets = ["darwin-arm64", "darwin-x64", "linux-arm64-gnu", "linux-x64-gnu", "win32-x64"];
-  for (const tool of ["uv", "rg"]) {
+  for (const tool of ["uv", "rg", "jq"]) {
     assert.deepEqual(Object.keys(pins[tool].targets).sort(), expectedTargets);
     for (const target of expectedTargets) {
       const entry = pins[tool].targets[target];

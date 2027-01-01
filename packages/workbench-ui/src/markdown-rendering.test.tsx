@@ -10,6 +10,7 @@ import { createFixtureClient } from "./fixtures/index.ts";
 import { HostProvider } from "./host.tsx";
 import { I18nProvider } from "./i18n.tsx";
 import {
+  hasClosingFence,
   Markdown,
   parseMarkdown,
   stabilizeStreamingMarkdown,
@@ -36,6 +37,37 @@ afterEach(() => {
 function wrap(ui: React.ReactNode, locale: "zh-CN" | "en" = "zh-CN") {
   return <I18nProvider i18n={createI18n(locale)}>{ui}</I18nProvider>;
 }
+
+describe("long Markdown and streaming completion", () => {
+  it("checks only matching final fence lines across newline styles and trailing blanks", () => {
+    for (const newline of ["\n", "\r", "\r\n"]) {
+      for (const marker of ["````", "~~~"]) {
+        const body = `  ${marker}ts${newline}${`code${newline}`.repeat(1_000)}`;
+        expect(hasClosingFence(`${body}${marker}`)).toBe(true);
+        expect(hasClosingFence(`${body}   ${marker}${marker}\t${newline}   ${newline}`)).toBe(true);
+        expect(hasClosingFence(`${body}    ${marker}`)).toBe(false);
+        expect(hasClosingFence(`${body}${marker.slice(1)}`)).toBe(false);
+        expect(hasClosingFence(`${body}${marker}${newline}more`)).toBe(false);
+        expect(hasClosingFence(`${body}${marker.startsWith("~") ? "```" : "~~~~"}`)).toBe(false);
+        expect(hasClosingFence(marker)).toBe(false);
+      }
+    }
+    expect(hasClosingFence("    indented code")).toBe(true);
+    expect(hasClosingFence("")).toBe(false);
+  });
+
+  it("places attachments once without repeating settled paragraphs after a stream", () => {
+    const text = "First line.\n\nSecond line.\n\n[Preview](result.png)";
+    const view = render(wrap(<Markdown text={text} streaming />));
+    const media = {
+      ids: ["result"],
+      resolve: (href: string) => (href === "result.png" ? "result" : undefined),
+      render: (ids: readonly string[]) => <span key="media">{ids.join(",")}</span>,
+    };
+    view.rerender(wrap(<Markdown text={text} media={media} />));
+    expect(view.container.textContent?.trim().split(/\n+/)).toEqual(["First line.", "Second line.", "result"]);
+  });
+});
 
 describe("CJK-friendly Markdown emphasis, strikethrough & inline math", () => {
   it("renders Chinese bold/italic/strikethrough adjacent to punctuation, inline code, links, and symbols without leaking ** or inverting spans", () => {
@@ -261,6 +293,24 @@ describe("Hardened stabilizeStreamingMarkdown across soft wraps, multi-backticks
     expect(stabilizeStreamingMarkdown(literal)).toBe(`${literal}\n${fence}`);
     const indented = `${body}    ${fence[0]}`;
     expect(stabilizeStreamingMarkdown(indented)).toBe(`${indented}\n${fence}`);
+  });
+
+  it("keeps interleaved code and math literal while completing the live suffix", () => {
+    const prefix = "用 `a*b` 对照 $x*y$，再看 ``x`~~y`` 和 \\(a*b\\)。".repeat(120);
+    for (const [tail, expected] of [
+      ["**结果", "**结果**"],
+      ["~~旧值", "~~旧值~~"],
+      ["[说明](docs/intro", "[说明](docs/intro)"],
+      ["`[说明](docs/intro", "`[说明](docs/intro`"],
+      ["**检查 `a*b` 与 $a*b$ \t", "**检查 `a*b` 与 $a*b$** \t"],
+    ] as const) {
+      expect(stabilizeStreamingMarkdown(prefix + tail)).toBe(prefix + expected);
+    }
+  });
+
+  it("preserves internal and trailing whitespace when closing emphasis", () => {
+    const body = `**前${" ".repeat(4096)}后`;
+    expect(stabilizeStreamingMarkdown(`${body} \t\n`)).toBe(`${body}** \t\n`);
   });
 
   it("stabilizes multi-line bold, triple-star emphasis, multi-backtick code spans, asterisk bullets, and table cells", () => {

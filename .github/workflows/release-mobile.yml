@@ -100,6 +100,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_BRANCH: ${{ github.ref_name }}
         run: node scripts/ci/release.mjs
+      - name: Allow build-only capacity recovery
+        if: ${{ !inputs.upload_testflight && !inputs.attach_to_draft }}
+        run: echo "This request does not upload to TestFlight or update a Draft."
       - name: Resolve unified mobile version
         id: version
         env:
@@ -144,6 +147,7 @@ jobs:
 
       - name: Build @ramulus/mobile web bundle
         env:
+          RAMULUS_DIRECT_APK: "0"
           NODE_OPTIONS: --max-old-space-size=5120
         run: pnpm --filter @ramulus/mobile build
 
@@ -199,6 +203,17 @@ jobs:
           name: ramulus-mobile-web-dist
           path: apps/mobile/dist
 
+      - name: Build isolated direct APK assets before signing
+        if: inputs.require_signing
+        working-directory: apps/mobile
+        env:
+          NODE_OPTIONS: --max-old-space-size=5120
+          VITE_RAMULUS_RELEASE_VERSION: ${{ needs.web-bundle.outputs.version }}
+          RAMULUS_DIRECT_APK: "1"
+        run: |
+          pnpm exec vite build --outDir dist-direct
+          node ../../scripts/distribution-notices.mjs mobile dist-direct
+
       - name: Setup Java 21
         uses: actions/setup-java@v6
         with:
@@ -219,6 +234,16 @@ jobs:
         run: |
           set -euo pipefail
           pnpm exec cap sync android
+          if [ -d dist-direct ]; then
+            mv android/app/src/main/assets/public "$RUNNER_TEMP/ramulus-store-public"
+            mv dist dist-store
+            mv dist-direct dist
+            pnpm exec cap copy android
+            mv android/app/src/main/assets/public "$RUNNER_TEMP/ramulus-direct-public"
+            mv "$RUNNER_TEMP/ramulus-store-public" android/app/src/main/assets/public
+            mv dist dist-direct
+            mv dist-store dist
+          fi
 
       - name: Configure optional Firebase google-services.json (FCM)
         shell: bash
@@ -279,7 +304,13 @@ jobs:
             exit 1
           fi
           if [ "${ANDROID_SIGNING_READY}" = "true" ]; then
-            "${GRADLE_CMD}" assembleRelease bundleRelease --no-daemon
+            "${GRADLE_CMD}" bundleRelease --no-daemon
+            node ../scripts/verify-package.mjs app/build/outputs/bundle/release/*.aab
+            mv ../dist ../dist-store
+            mv ../dist-direct ../dist
+            mv app/src/main/assets/public "$RUNNER_TEMP/ramulus-store-public"
+            mv "$RUNNER_TEMP/ramulus-direct-public" app/src/main/assets/public
+            "${GRADLE_CMD}" assembleRelease -PramulusDirectApk=true --no-daemon
           else
             echo "::notice::Building debug and unsigned release APKs (unsigned fallback mode)."
             "${GRADLE_CMD}" assembleDebug assembleRelease --no-daemon
@@ -304,7 +335,11 @@ jobs:
               jarsigner -J-Duser.language=en -verify "${file}" | grep -F 'jar verified.'
             done
           fi
-          node scripts/verify-package.mjs android/app/build/outputs/{apk/**/*.apk,bundle/**/*.aab}
+          if [ "${ANDROID_SIGNING_READY}" = "true" ]; then
+            node scripts/verify-package.mjs android/app/build/outputs/apk/**/*.apk
+          else
+            node scripts/verify-package.mjs --store-apk android/app/build/outputs/apk/**/*.apk
+          fi
           if [ "${ANDROID_SIGNING_READY}" = "true" ] && [ "${{ needs.web-bundle.outputs.version }}" != "0.0.0-dev" ]; then
             rel_dir="android/app/build/outputs/release-named"
             mkdir -p "${rel_dir}"
@@ -340,8 +375,16 @@ jobs:
     needs: web-bundle
     if: inputs.platform == 'all' || inputs.platform == 'ios'
     runs-on: macos-15
+    # The runner's default Xcode 16.4 still builds archives with the iOS 18.5 SDK.
+    env: &ios_toolchain
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     timeout-minutes: 45
     steps:
+      - name: Report the iOS release toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -454,6 +497,8 @@ jobs:
           else
             PROJECT_ARGS+=(-project "App.xcodeproj")
           fi
+          # Use the same Swift pins as the notices in the Web bundle for both builds.
+          PROJECT_ARGS+=(-onlyUsePackageVersionsFromResolvedFile -skipPackageUpdates)
 
           if [ "${IOS_SIGNING_READY}" = "true" ]; then
             # Switch APNs entitlement from development to production for signed archives.
@@ -495,6 +540,21 @@ jobs:
             APP="${OUT_DIR}/DerivedData/Build/Products/Debug-iphonesimulator/App.app"
           fi
           node scripts/verify-package.mjs "${APP}"
+
+      - name: Check the App Store SDK in the signed archive
+        if: env.IOS_SIGNING_READY == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="$RUNNER_TEMP/ios-out/Ramulus.xcarchive/Products/Applications/App.app"
+          for bundle in "$app" "$app/PlugIns/ShareExtension.appex"; do
+            sdk=$(plutil -extract DTSDKName raw -o - "$bundle/Info.plist")
+            echo "$(basename "$bundle") was built with $sdk"
+            if [[ ! "$sdk" =~ ^iphoneos([0-9]+)(\.[0-9]+)*$ ]] || (( BASH_REMATCH[1] < 26 )); then
+              echo "::error::$(basename "$bundle") requires the iOS 26 SDK or later for App Store Connect."
+              exit 1
+            fi
+          done
 
       - name: Export requested TestFlight IPA
         id: export
@@ -561,6 +621,7 @@ jobs:
     if: inputs.upload_testflight && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/')) && github.repository == 'ramulus-ai/ramulus'
     environment: mobile-store
     runs-on: macos-15
+    env: *ios_toolchain
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7

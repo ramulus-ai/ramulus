@@ -3,11 +3,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createAgentAdapters, createFakeAdapter } from "@ramulus/agents";
 import type { Command, CommandInput, CommandType } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { repairCodexSubagents } from "./application/agents/codex-subagent-repair.ts";
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createControlledAdapter } from "./testing/controlled-adapter.ts";
+import { createHandoffAdapter, handoffAccount } from "./testing/handoff-account.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -108,7 +110,9 @@ describe("Host native subagent child-Agent projection", () => {
   });
 
   it("projects multi-level native subagents into child Agents, isolates streaming, and enforces command guards + context-carry fork", async () => {
-    const h = setupHost();
+    const adapter = createHandoffAdapter();
+    const owner = handoffAccount(adapter.id);
+    const h = setupHost(undefined, adapter);
     const { parentId, session } = await createParentAgent(h);
 
     // 1. Spawn primary native subagent and stream reasoning + tool + text + plan into it.
@@ -272,6 +276,16 @@ describe("Host native subagent child-Agent projection", () => {
     expect(nativeFork.status).toBe("rejected");
     expect(nativeFork.error?.code).toBe("unsupported");
 
+    // The parent's verified login alone cannot establish ownership of the projected child's transcript.
+    const unverified = await h.cmd("agent.fork", { agentId: sub1.id });
+    expect(unverified).toMatchObject({ status: "rejected", error: { code: "handoff_blocked" } });
+    expect(h.host.repo.agents().some((a) => a.forkOf === sub1.id)).toBe(false);
+
+    // Model a child with its own matching account and submitted turn evidence.
+    h.host.repo.write(() => {
+      h.host.repo.saveAgent({ ...h.host.repo.agent(sub1.id)!, accountHistory: owner.accountHistory });
+      h.host.repo.saveTurn({ ...h.host.repo.latestTurn(sub1.id)!, ...owner.turn });
+    });
     const autoFork = await h.cmd("agent.fork", { agentId: sub1.id, title: "Continue auth audit" });
     expect(autoFork.status).toBe("accepted");
     expect(autoFork.result?.forkMode).toBe("context_carry");
@@ -279,6 +293,157 @@ describe("Host native subagent child-Agent projection", () => {
     expect(forkedAgent.nativeSubagent).toBeNull();
     expect(forkedAgent.parentId).toBeNull();
     expect(forkedAgent.forkOf).toBe(sub1.id);
+    expect(h.host.repo.pendingCarriedContext(forkedAgent.id)?.bundle.sourceAgentId).toBe(sub1.id);
+  });
+
+  it("promotes the exact provisional child without splitting a live transcript or merging siblings", async () => {
+    const h = setupHost();
+    const { parentId, session } = await createParentAgent(h);
+    for (const id of ["tool-a", "tool-b"]) {
+      session.emit({
+        type: "subagent.started",
+        subagentId: id,
+        parentToolCallId: id,
+        title: "Reviewer",
+        prompt: "Inspect",
+      });
+      session.emit({ type: "text.done", key: "first", text: id, subagentId: id });
+    }
+    await until(() => Boolean(h.host.repo.nativeSubagentAgent(parentId, "tool-b")));
+    const before = h.host.repo.nativeSubagentAgent(parentId, "tool-a")!;
+    const firstCard = h.host.repo.items(parentId).find((i) => i.kind === "subagent" && i.childAgentId === before.id)!;
+    session.emit({
+      type: "subagent.started",
+      subagentId: "session-a",
+      parentToolCallId: "tool-a",
+      title: "Reviewer",
+      prompt: "Inspect",
+    });
+    session.emit({ type: "text.done", key: "next", text: "Answer", subagentId: "session-a" });
+    session.emit({ type: "subagent.done", subagentId: "session-a", status: "completed", summary: "Answer" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => h.host.repo.agent(parentId)?.state === "idle");
+    await h.host.close();
+    const after = createHost(h.config, { adapters: [createControlledAdapter()], probeOnStart: false });
+    cleanup.push(() => after.close());
+    expect(after.repo.nativeSubagentAgent(parentId, "session-a")?.id).toBe(before.id);
+    expect(after.repo.nativeSubagentAgent(parentId, "tool-a")).toBeNull();
+    expect(after.repo.nativeSubagentAgent(parentId, "tool-b")?.id).not.toBe(before.id);
+    expect(after.repo.item(firstCard.id)).toMatchObject({
+      subagentId: "session-a",
+      childAgentId: before.id,
+      status: "completed",
+    });
+    expect(after.repo.items(parentId).filter((i) => i.kind === "subagent")).toHaveLength(2);
+    expect(after.repo.turns(before.id)).toHaveLength(1);
+    expect(after.repo.items(before.id).sort((a, b) => a.order - b.order)).toMatchObject([
+      { text: "Inspect" },
+      { text: "tool-a" },
+      { text: "Answer" },
+    ]);
+  });
+
+  it("keeps the original Codex child name on resume and honors manual names on late updates", async () => {
+    const h = setupHost(undefined, createControlledAdapter("codex"));
+    const { parentId, session } = await createParentAgent(h);
+    const subagentId = "thread";
+    const child = () => h.host.repo.nativeSubagentAgent(parentId, subagentId);
+    const card = () => h.host.runtime.items(parentId).find((i) => i.kind === "subagent");
+    session.emit({ type: "subagent.started", subagentId, parentToolCallId: "launch", title: "Review" });
+    session.emit({ type: "subagent.done", subagentId, status: "completed", summary: "First" });
+    await until(() => child()?.state === "done");
+    session.emit({
+      type: "subagent.started",
+      subagentId,
+      parentToolCallId: null,
+      title: "Subagent",
+      prompt: "Continue",
+    });
+    await until(() => child()?.state === "running");
+    expect(child()?.title).toBe("Review");
+    expect(card()?.title).toBe("Review");
+    h.host.repo.write(() => h.host.repo.saveAgent({ ...child()!, title: "Custom", titleSource: "user" }));
+    session.emit({ type: "subagent.updated", subagentId, title: "Native", summary: "Second" });
+    await until(() => card()?.summary === "Second");
+    expect(card()?.title).toBe("Custom");
+    session.emit({ type: "subagent.done", subagentId, title: "Native", status: "completed", summary: "Finish" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => h.host.repo.agent(parentId)?.state === "idle");
+    expect(card()?.title).toBe("Custom");
+    expect(child()?.title).toBe("Custom");
+  });
+
+  it("repairs only proven Codex spawn placeholders on restart and preserves real transcripts and manual names", async () => {
+    const h = setupHost(undefined, createControlledAdapter("codex"));
+    const { parentId, session } = await createParentAgent(h);
+    for (const key of ["linked", "reopened", "renamed", "different", "output", "pinned", "unlinked"]) {
+      const callId = `exec-${key}`;
+      const prompt = `Review ${key}`;
+      session.emit({ type: "subagent.started", subagentId: callId, parentToolCallId: callId, title: prompt, prompt });
+      if (key === "output") session.emit({ type: "text.done", subagentId: callId, key: "msg", text: "Keep me" });
+      session.emit({ type: "subagent.done", subagentId: callId, status: "completed", summary: null });
+      session.emit({
+        type: "tool.started",
+        callId,
+        title: key === "unlinked" ? "resumeAgent" : "spawnAgent",
+        toolKind: "agent",
+        input: { prompt, receiverThreadIds: [] },
+        locations: [],
+      });
+      session.emit({ type: "tool.done", callId, status: "completed", output: null, diffs: null, exitCode: null });
+      const subagentId = `thread-${key}`;
+      session.emit({
+        type: "subagent.started",
+        subagentId,
+        parentToolCallId: key === "reopened" || key === "unlinked" ? "later-call" : callId,
+        title: "wait",
+        prompt: key === "different" ? "Another task" : prompt,
+      });
+      session.emit({ type: "text.done", subagentId, key: "answer", text: `Result ${key}` });
+      session.emit({ type: "subagent.done", subagentId, status: "completed", summary: `Result ${key}` });
+    }
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => h.host.repo.agent(parentId)?.state === "idle");
+    const find = (id: string) => h.host.repo.nativeSubagentAgent(parentId, id)!;
+    const real = find("thread-linked");
+    const transcript = h.host.repo.items(real.id);
+    h.host.repo.write(() => {
+      h.host.repo.saveAgent({ ...find("thread-renamed"), title: "My review", titleSource: "user" });
+      h.host.repo.saveAgent({ ...find("exec-pinned"), pinned: true });
+    });
+    const removal = vi.spyOn(h.host.repo, "deleteItem").mockReturnValueOnce(false);
+    expect(() => repairCodexSubagents(h.host.repo)).toThrow("Missing Codex placeholder card");
+    removal.mockRestore();
+    expect(find("thread-linked").title).toBe("wait");
+    expect(h.host.repo.items(parentId).filter((i) => i.kind === "subagent")).toHaveLength(14);
+    await h.host.close();
+
+    const after = createHost(h.config, { adapters: [createControlledAdapter("codex")], probeOnStart: false });
+    cleanup.push(() => after.close());
+    const child = (id: string) => after.repo.nativeSubagentAgent(parentId, id)!;
+    const cards = () => after.repo.items(parentId).filter((i) => i.kind === "subagent");
+    expect(cards()).toHaveLength(11);
+    for (const key of ["linked", "reopened", "renamed"]) {
+      const title = key === "renamed" ? "My review" : `Review ${key}`;
+      expect(child(`exec-${key}`).archived).toBe(true);
+      expect(child(`thread-${key}`)).toMatchObject({
+        title,
+        archived: false,
+        nativeSubagent: { parentToolCallId: `exec-${key}` },
+      });
+      expect(cards().find((c) => c.subagentId === `thread-${key}`)).toMatchObject({
+        title,
+        summary: `Result ${key}`,
+        parentToolCallId: `exec-${key}`,
+      });
+    }
+    for (const key of ["different", "output", "pinned", "unlinked"]) expect(child(`exec-${key}`).archived).toBe(false);
+    expect(after.repo.items(real.id).sort((a, b) => a.order - b.order)).toEqual(
+      transcript.sort((a, b) => a.order - b.order),
+    );
+    const before = cards();
+    repairCodexSubagents(after.repo);
+    expect(cards()).toEqual(before);
   });
 
   it("keeps background native subagents alive past parent turn.done and recovers cleanly as interrupted after Host restart", async () => {
@@ -323,6 +488,190 @@ describe("Host native subagent child-Agent projection", () => {
     expect(recovered.state).toBe("interrupted");
     expect(recovered.nativeSubagent?.nativeId).toBe("bg-sub-1");
     expect(restarted.repo.items(bgSub.id).some((i) => i.kind === "agent_message")).toBe(true);
+  });
+
+  const startWorker = {
+    type: "subagent.started",
+    subagentId: "worker",
+    parentToolCallId: "launch",
+    title: "Worker",
+    background: true,
+  } as const;
+
+  it.each(["agent.archive", "agent.archiveBatch"] as const)(
+    "%s interrupts nested background work and closes its idle owner's session",
+    async (command) => {
+      const h = setupHost();
+      const { repo, runtime } = h.host;
+      const { parentId, session } = await createParentAgent(h);
+      session.emit(startWorker);
+      session.emit({
+        type: "subagent.started",
+        subagentId: "nested",
+        parentSubagentId: "worker",
+        parentToolCallId: "review",
+        title: "Reviewer",
+        background: true,
+      });
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await until(() => repo.agent(parentId)?.state === "idle");
+      const worker = repo.agents().find((a) => a.parentId === parentId)!;
+      const nested = repo.agents().find((a) => a.parentId === worker.id)!;
+      session.emit({
+        type: "tool.started",
+        subagentId: "worker",
+        callId: "read",
+        toolKind: "read",
+        title: "Read file",
+        input: {},
+        locations: [],
+      });
+      session.emit({ type: "text.delta", subagentId: "worker", key: "partial", delta: "Progress" });
+      session.emit({
+        type: "permission.requested",
+        subagentId: "nested",
+        requestId: "approval",
+        toolCallId: null,
+        title: "Review",
+        detail: null,
+        options: [{ id: "allow", label: "Allow", kind: "allow_once" }],
+      });
+      await until(() => repo.agent(nested.id)?.attention === "approval");
+      expect(session.closed).toBe(false);
+
+      const receipt =
+        command === "agent.archive"
+          ? await h.cmd(command, { agentId: parentId, archived: true })
+          : await h.cmd(command, { agentIds: [parentId], archived: true });
+      expect(receipt.status).toBe("accepted");
+      expect(receipt.result?.affectedCount).toBe("3");
+      expect(receipt.result?.stoppedCount).toBe("1");
+      expect(session.closed).toBe(true);
+      expect(repo.agent(parentId)?.archived).toBe(true);
+      expect(repo.latestTurn(parentId)?.status).toBe("completed");
+      for (const child of [worker, nested]) {
+        expect(runtime.isActive(child.id)).toBe(false);
+        expect(runtime.hasLiveConversationState(child.id)).toBe(false);
+        expect(repo.latestTurn(child.id)?.status).toBe("interrupted");
+        expect(repo.agent(child.id)).toMatchObject({
+          archived: true,
+          state: "interrupted",
+          attention: null,
+          unread: false,
+        });
+        expect(repo.items(child.parentId!).find((i) => i.kind === "subagent")).toMatchObject({ status: "interrupted" });
+      }
+      expect(repo.items(worker.id).find((i) => i.kind === "agent_message")).toMatchObject({
+        text: "Progress",
+        streaming: false,
+      });
+      expect(repo.items(worker.id).find((i) => i.kind === "tool_call")).toMatchObject({ status: "failed" });
+      expect(repo.items(nested.id).find((i) => i.kind === "permission_request")).toMatchObject({ status: "expired" });
+      expect(runtime.openRequestKind(parentId)).toBeNull();
+    },
+  );
+
+  it("releases background work when the parent completes during archive cancellation", async () => {
+    const h = setupHost();
+    const { repo, runtime } = h.host;
+    const { parentId, session } = await createParentAgent(h);
+    session.emit(startWorker);
+    await until(() => repo.agents().some((a) => a.parentId === parentId));
+    const child = repo.agents().find((a) => a.parentId === parentId)!;
+    const cancel = vi.spyOn(session, "cancel").mockImplementationOnce(async () => {
+      session.emit({ type: "turn.done", status: "completed", message: null });
+    });
+    const close = vi.spyOn(session, "close");
+    const receipt = await h.cmd("agent.archive", { agentId: parentId, archived: true });
+    expect(receipt.status).toBe("accepted");
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(repo.latestTurn(parentId)?.status).toBe("completed");
+    expect(repo.latestTurn(child.id)?.status).toBe("interrupted");
+    expect(runtime.isActive(child.id)).toBe(false);
+  });
+
+  it("releases the owner's session even if its background child was archived separately", async () => {
+    const h = setupHost();
+    const { repo, runtime } = h.host;
+    const { parentId, session } = await createParentAgent(h);
+    session.emit(startWorker);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => repo.agent(parentId)?.state === "idle");
+    const child = repo.agents().find((a) => a.parentId === parentId)!;
+    expect((await h.cmd("agent.archive", { agentId: child.id, archived: true })).status).toBe("accepted");
+    expect(session.closed).toBe(false);
+    const receipt = await h.cmd("agent.archiveBatch", { agentIds: [parentId], archived: true });
+    expect(receipt.result?.affectedCount).toBe("1");
+    expect(session.closed).toBe(true);
+    expect(runtime.isActive(child.id)).toBe(false);
+    expect(repo.latestTurn(child.id)?.status).toBe("interrupted");
+    expect(repo.agent(child.id)).toMatchObject({ archived: true, unread: false });
+  });
+
+  it("detaches the archived owner during compaction before late events can reopen children", async () => {
+    const h = setupHost();
+    const { repo } = h.host;
+    const { parentId, session } = await createParentAgent(h);
+    session.emit(startWorker);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => repo.agent(parentId)?.state === "idle");
+    const child = repo.agents().find((a) => a.parentId === parentId)!;
+    const compact = vi.spyOn(session, "compact").mockResolvedValueOnce(undefined);
+    const compacting = h.cmd("agent.compact", { agentId: parentId });
+    await until(() => compact.mock.calls.length > 0);
+    const receipt = await h.cmd("agent.archive", { agentId: parentId, archived: true });
+    session.emit(startWorker);
+    expect(receipt.status).toBe("accepted");
+    expect(session.closed).toBe(true);
+    expect((await compacting).status).toBe("rejected");
+    expect(repo.agent(child.id)).toMatchObject({ archived: true, state: "interrupted" });
+    expect(repo.latestTurn(child.id)?.status).toBe("interrupted");
+  });
+
+  it("detaches late child events on archive even when a delta reopened the child after the parent finished", async () => {
+    const h = setupHost();
+    const { repo, runtime } = h.host;
+    const { parentId, session } = await createParentAgent(h);
+    const start = {
+      type: "subagent.started",
+      subagentId: "child",
+      parentToolCallId: "launch",
+      title: "Child",
+    } as const;
+    session.emit(start);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => repo.agent(parentId)?.state === "idle");
+    const child = repo.agents().find((a) => a.parentId === parentId)!;
+    expect(repo.latestTurn(child.id)?.status).toBe("completed");
+    session.emit({ type: "text.delta", subagentId: "child", key: "message", delta: "Before" });
+    await until(() => runtime.isActive(child.id));
+    const close = session.close.bind(session);
+    const closing = vi.spyOn(session, "close").mockImplementationOnce(async () => {
+      // Simulate a native transport with buffered output during shutdown.
+      session.emit(start);
+      session.emit({ type: "text.delta", subagentId: "child", key: "message", delta: "After" });
+      await close();
+    });
+    const receipt = await h.cmd("agent.archive", { agentId: parentId, archived: true });
+    expect(receipt.status).toBe("accepted");
+    expect(closing).toHaveBeenCalledTimes(1);
+    expect(repo.agent(child.id)).toMatchObject({ archived: true, state: "interrupted" });
+    expect(repo.turns(child.id).map((turn) => turn.status)).toEqual(["completed", "interrupted"]);
+    expect(repo.items(child.id).find((item) => item.kind === "agent_message")).toMatchObject({
+      text: "Before",
+      streaming: false,
+    });
+    expect(runtime.isActive(child.id)).toBe(false);
+
+    expect((await h.cmd("agent.archive", { agentId: child.id, archived: false })).result?.affectedCount).toBe("2");
+    await h.cmd("agent.send", { agentId: parentId, text: "Resume", mentions: [], mode: "queue" });
+    const resumed = await h.adapter.waitForSend(2);
+    resumed.emit(start);
+    await until(() => runtime.isActive(child.id));
+    expect(repo.turns(child.id).map((turn) => turn.status)).toEqual(["completed", "interrupted", "running"]);
+    resumed.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !runtime.isActive(child.id));
   });
 
   it("projects Antigravity async invoke_subagent transcripts end-to-end through createAcpAdapter and survives Host restart", async () => {
@@ -593,8 +942,14 @@ describe("Host native subagent child-Agent projection", () => {
           .some((i) => i.kind === "tool_call" && i.callId === "cm-2" && (i.nestedCalls?.length ?? 0) === 1),
       5_000,
     );
-    await cmd("agent.stop", { agentId });
-    await until(() => host.repo.agent(agentId)?.state === "interrupted", 5_000);
+    expect((await cmd("agent.stop", { agentId })).status).toBe("accepted");
+    // The nested call is cancelled, but the outer tool never reported its outcome.
+    await until(() => host.repo.agent(agentId)?.state === "unknown", 5_000);
+    expect(host.repo.latestTurn(agentId)).toMatchObject({
+      status: "unknown",
+      interruptionKind: "user_stop",
+      interruptedWithOpenTool: true,
+    });
     const tc2 = host.runtime.items(agentId).find((i) => i.kind === "tool_call" && i.callId === "cm-2");
     expect(tc2?.kind === "tool_call" && tc2.nestedCalls?.[0]?.status).toBe("cancelled");
 

@@ -1,6 +1,8 @@
 // Unified scope-aware in-memory resource cache with synchronous peek(), single-flight dedupe,
 // stale-while-revalidate (SWR), LRU eviction, tag/prefix invalidation, and granular subscriptions.
 
+import { coversEvent } from "./resource-cursor.ts";
+
 export interface ResourcePolicy<T = unknown> {
   /** Retained payload bytes for records that wrap large text or binary content. Raw Blobs are measured automatically. */
   sizeOf?: (data: T) => number;
@@ -26,6 +28,8 @@ export interface ResourceInvalidationOptions {
   hard?: boolean;
   /** Match the complete cache key or tag. */
   exact?: boolean;
+  /** For observation events only. Keep a read that proves it already includes this sequence. */
+  observedSeq?: number;
 }
 
 export interface ResourceCache {
@@ -74,6 +78,7 @@ interface FlightWaiter {
 interface InFlight {
   controller: AbortController;
   generation: number;
+  requiredSeq?: number;
   detached: boolean;
   tags: readonly string[];
   tagSet: ReadonlySet<string>;
@@ -219,7 +224,11 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
     if (inFlight.get(key) !== flight) return false;
     inFlight.delete(key);
     const entry = entries.get(key);
-    if (entry) scheduleGc(key, entry);
+    if (entry) {
+      // A failed or cancelled refresh must not leave the pre-event value fresh.
+      if (flight.requiredSeq !== undefined && !coversEvent(entry.data, flight.requiredSeq)) entry.invalidated = true;
+      scheduleGc(key, entry);
+    }
     return true;
   }
 
@@ -257,6 +266,12 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
       (data) => {
         // The current request owns the cache write. Older requests retain their original waiters.
         if (releaseFlight(key, flight)) {
+          if (flight.requiredSeq !== undefined && !coversEvent(data, flight.requiredSeq)) {
+            abortFlight(flight, "Projection predates observation");
+            removeEntry(key);
+            notify(key);
+            return;
+          }
           if (!flight.controller.signal.aborted) {
             writeEntry(
               key,
@@ -342,9 +357,24 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
 
   function invalidateMatching(
     matches: (key: string, tags: ReadonlySet<string>) => boolean,
-    invOptions?: { hard?: boolean },
+    invOptions?: ResourceInvalidationOptions,
   ): void {
     const hard = invOptions?.hard ?? false;
+    const seq = invOptions?.observedSeq;
+    // A read may publish the observation over SSE before the HTTP body arrives.
+    // Avoid notifying subscribers here, as that would cancel their own request.
+    const keep = seq === undefined ? undefined : new Set<string>();
+    if (keep && seq !== undefined) {
+      for (const [key, flight] of inFlight) {
+        const entry = entries.get(key);
+        if (!matches(key, flight.tagSet) && !(entry && matches(key, entry.tags))) continue;
+        flight.requiredSeq = Math.max(seq, flight.requiredSeq ?? 0);
+        keep.add(key);
+      }
+      for (const [key, entry] of entries) {
+        if (matches(key, entry.tags) && coversEvent(entry.data, seq)) keep.add(key);
+      }
+    }
     const toNotify = new Set<string>();
     if (hard) {
       for (const [flight, key] of superseded) {
@@ -353,7 +383,7 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
     }
 
     for (const [key, entry] of entries) {
-      if (matches(key, entry.tags)) {
+      if (!keep?.has(key) && matches(key, entry.tags)) {
         const flight = inFlight.get(key);
         if (flight) retireFlight(key, flight, hard);
         if (hard) {
@@ -369,14 +399,14 @@ export function createResourceCache(options?: ResourceCacheOptions): ResourceCac
     }
 
     for (const [key, flight] of inFlight) {
-      if (matches(key, flight.tagSet)) {
+      if (!keep?.has(key) && matches(key, flight.tagSet)) {
         retireFlight(key, flight, hard);
         toNotify.add(key);
       }
     }
 
     for (const key of listeners.keys()) {
-      if (matches(key, EMPTY_TAGS)) {
+      if (!keep?.has(key) && matches(key, EMPTY_TAGS)) {
         toNotify.add(key);
       }
     }

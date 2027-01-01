@@ -3,21 +3,11 @@
 // with instant human preemption, Agent safety fence (origin policy + password auto-handoff + rate limit),
 // structured DOM/AX snapshots with incremental diffs, console/network logs, and workspace dev-server discovery.
 import { createHash, randomBytes } from "node:crypto";
-import {
-  type Dirent,
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  readlinkSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { readdir, rm, stat } from "node:fs/promises";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { IncomingMessage } from "node:http";
-import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Duplex } from "node:stream";
+import { setTimeout as delay } from "node:timers/promises";
 import {
   agentCursorLabel,
   BROWSER_DEESCALATE_IDLE_MS,
@@ -29,6 +19,7 @@ import {
   type BrowserBatchStep,
   type BrowserBatchStepResult,
   type BrowserConsoleEntry,
+  type BrowserControlReceipt,
   BrowserCursorEvent,
   type BrowserCustomViewport,
   type BrowserDiscoveredServer,
@@ -40,19 +31,20 @@ import {
   BrowserMotionEscalator,
   type BrowserNetworkEntry,
   type BrowserProfileInfo,
-  BrowserRawInputAction,
+  type BrowserRawInputAction,
   BrowserRoutes,
   type BrowserSession,
   type BrowserSnapshotNode,
   type BrowserSnapshotResult,
   type BrowserStatus,
+  BrowserStreamInput,
   type BrowserStreamTicket,
   type BrowserViewportPreset,
   type BrowserWaitInput,
   type BrowserWaitResult,
+  type BrowserWheelPosition,
   type CompanionTokenPrincipal,
   type DeviceGrant,
-  encodeBrowserFrame,
   encodeBrowserVideoFrame,
   isCompanionPrincipalReadOnly,
   probeImageDimensionsFromBytes,
@@ -74,13 +66,18 @@ import {
   type BrowserDriverNavResult,
   type BrowserDriverViewportSpec,
   type BrowserScreencastFrame,
+  browserProfileDirectoryName,
   DesktopBrowserBridgeDriver,
+  FirefoxRequestError,
   HeadlessCdpDriver,
+  HeadlessLaunchError,
   type HeadlessProcessLauncher,
-  isSameLocalHostname,
+  raceAbort,
 } from "./driver.ts";
 import { browserLiveFrames } from "./live-frames.ts";
+import { BrowserProfileCache, type ProfileCacheLimits } from "./profile-cache.ts";
 import { buildBrowserSettleScript } from "./snapshot-script.ts";
+import { BrowserSocketFrames } from "./socket-frames.ts";
 import { BrowserVideo, browserVideoRoute } from "./video.ts";
 
 export class BrowserError extends Error {
@@ -103,6 +100,10 @@ export class BrowserError extends Error {
     this.detail = detail;
     this.nextAction = nextAction;
   }
+}
+
+function inactiveWheelStream() {
+  return new BrowserError(409, "stream_inactive", "Browser scroll stream is inactive");
 }
 
 export interface BrowserActor {
@@ -143,61 +144,6 @@ const NAV_PATCH_ACTIVITY_DEBOUNCE_MS = 10_000;
 const DEFAULT_BROWSER_IDLE_HIBERNATE_MS = 5 * 60_000;
 const DEFAULT_BROWSER_TASK_IDLE_CLOSE_MS = 10 * 60_000;
 const DEFAULT_BROWSER_UNOWNED_TASK_IDLE_CLOSE_MS = 5 * 60_000;
-const DEFAULT_MAX_PROFILE_CACHE_BYTES = 256 * 1024 * 1024;
-const DISPOSABLE_PROFILE_CACHE_DIRS = [
-  join("Default", "Cache"),
-  join("Default", "Code Cache"),
-  join("Default", "GPUCache"),
-  join("Default", "DawnGraphiteCache"),
-  join("Default", "DawnWebGPUCache"),
-  "ShaderCache",
-  "GrShaderCache",
-  "GraphiteDawnCache",
-] as const;
-
-function hasLiveChromiumSingletonLock(profileDir: string): boolean {
-  if (process.platform === "win32") return false;
-  const lockPath = join(profileDir, "SingletonLock");
-  try {
-    const target = readlinkSync(lockPath);
-    const dash = target.lastIndexOf("-");
-    if (dash <= 0) return false;
-    const lockHost = target.slice(0, dash);
-    const pid = Number.parseInt(target.slice(dash + 1), 10);
-    if (!Number.isInteger(pid) || pid <= 0 || !isSameLocalHostname(lockHost, hostname())) return false;
-    try {
-      process.kill(pid, 0);
-      return true;
-    } catch (err) {
-      return (err as NodeJS.ErrnoException | null)?.code !== "ESRCH";
-    }
-  } catch {
-    return false;
-  }
-}
-
-async function dirSizeBytesAsync(dirPath: string): Promise<number> {
-  let total = 0;
-  let entries: Dirent[];
-  try {
-    entries = await readdir(dirPath, { withFileTypes: true });
-  } catch {
-    return 0;
-  }
-  for (const entry of entries) {
-    const full = join(dirPath, entry.name);
-    if (entry.isDirectory()) {
-      total += await dirSizeBytesAsync(full);
-    } else if (entry.isFile()) {
-      try {
-        total += (await stat(full)).size;
-      } catch {
-        // Ignore concurrently removed cache entry.
-      }
-    }
-  }
-  return total;
-}
 
 function isBackendUnavailableError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
@@ -321,7 +267,13 @@ export class BrowserCoordinator {
   private readonly isAgentWorkspaceVisibleFn: ((principal: AgentPrincipal, workspaceId: string) => boolean) | undefined;
 
   private readonly leases = new Map<string, ActiveBrowserLease>();
+  private readonly profileCache = new BrowserProfileCache();
   private readonly activeBackends = new Map<string, BrowserDriver>();
+  private readonly attaching = new Map<
+    string,
+    { ready: Promise<BrowserDriver>; controller: AbortController; users: number }
+  >();
+  private readonly viewportScopes = new Map<string, { nonce: string; stop: AbortController }>();
   private readonly snapshotRevisions = new Map<string, { revision: number; nodes: BrowserSnapshotNode[] }>();
   private readonly agentActionTimestamps = new Map<string, number[]>();
   private readonly streamTickets = new Map<
@@ -330,11 +282,23 @@ export class BrowserCoordinator {
   >();
   private readonly streamWss = new WebSocketServer({ noServer: true });
   private readonly activeStreamSockets = new Set<WebSocket>();
+  private readonly controlStreams = new Map<
+    string,
+    {
+      sessionId: string;
+      actor: BrowserActor;
+      signal: AbortSignal;
+      send(message: unknown): void;
+      last?: { position: BrowserWheelPosition; dispatched: Promise<void> };
+      applied?: Pick<BrowserWheelPosition, "start" | "x" | "y">;
+    }
+  >();
   private readonly streamCleanupsBySession = new Map<string, Set<() => void>>();
   private readonly lastActivityBySession = new Map<string, number>();
   private readonly closingSessions = new Set<string>();
   private lastDesktopReady = false;
   private lastHeadlessReady = false;
+  private startBridge?: (signal?: AbortSignal) => Promise<boolean>;
 
   constructor(options: BrowserCoordinatorOptions) {
     this.watchDevice = options.watchDevice;
@@ -364,6 +328,10 @@ export class BrowserCoordinator {
     }
   }
 
+  setBridgeStarter(start: () => Promise<boolean>): void {
+    this.startBridge = (signal) => raceAbort(start(), signal);
+  }
+
   /** Fast O(1) cached readiness hint for L0 RamulusEnvContext & HostCapacitySnapshot. */
   cachedReadiness(): {
     ready: boolean;
@@ -371,15 +339,17 @@ export class BrowserCoordinator {
     desktopBridge: boolean;
     headless: boolean;
   } {
+    const headless =
+      this.lastHeadlessReady && !(this.headlessDriver instanceof HeadlessCdpDriver && this.headlessDriver.launchFailed);
     if (this.lastDesktopReady) {
       return {
         ready: true,
         backend: "desktop_bridge",
         desktopBridge: true,
-        headless: this.lastHeadlessReady,
+        headless,
       };
     }
-    if (this.lastHeadlessReady) {
+    if (headless) {
       return {
         ready: true,
         backend: "headless_cdp",
@@ -391,9 +361,13 @@ export class BrowserCoordinator {
   }
 
   async status(signal?: AbortSignal): Promise<BrowserStatus> {
+    const headlessExecutable =
+      this.headlessDriver instanceof HeadlessCdpDriver ? this.headlessDriver.executablePath(true) : null;
     const [desktopConnected, headlessAvailable] = await Promise.all([
       this.desktopBridge.isAvailable(signal).catch(() => false),
-      this.headlessDriver.isAvailable(signal).catch(() => false),
+      this.headlessDriver instanceof HeadlessCdpDriver
+        ? headlessExecutable !== null && !this.headlessDriver.launchFailed
+        : this.headlessDriver.isAvailable(signal).catch(() => false),
     ]);
     this.lastDesktopReady = desktopConnected;
     this.lastHeadlessReady = headlessAvailable;
@@ -403,8 +377,6 @@ export class BrowserCoordinator {
         ? "headless_cdp"
         : "unavailable";
     const activeSessions = this.repo.browserSessions().length;
-    const headlessExecutable =
-      this.headlessDriver instanceof HeadlessCdpDriver ? this.headlessDriver.executablePath() : null;
     return {
       ready: backend !== "unavailable",
       backend,
@@ -414,7 +386,9 @@ export class BrowserCoordinator {
       activeSessions,
       message:
         backend === "unavailable"
-          ? "Open Ramulus Desktop or install Chrome/Chromium/Edge for headless Browser automation."
+          ? headlessExecutable
+            ? "The headless browser failed to start. Check its dependencies and sandbox support, then retry opening a page."
+            : "Open Ramulus Desktop or install Chrome/Chromium/Edge for headless Browser automation."
           : null,
     };
   }
@@ -482,7 +456,7 @@ export class BrowserCoordinator {
     let hibernated = 0;
     let closed = 0;
     for (const s of this.repo.browserSessions()) {
-      if (this.closingSessions.has(s.id)) continue;
+      if (this.closingSessions.has(s.id) || this.attaching.has(s.id)) continue;
       if (this.leases.has(s.id)) continue;
       if ((this.streamCleanupsBySession.get(s.id)?.size ?? 0) > 0) continue;
       if (s.state === "handoff_waiting") continue;
@@ -517,58 +491,26 @@ export class BrowserCoordinator {
     return { hibernated, closed };
   }
 
-  /**
-   * Prunes oversized disposable Chromium cache folders (`Cache`, `Code Cache`, `GPUCache`, shader caches)
-   * under `<dataDir>/browser-profiles/*` for profiles with NO active browser session or live Chrome lock.
-   * Never touches cookies, logins, history, local storage, or IndexedDB.
-   */
-  async pruneInactiveProfileCaches(
-    options: { maxProfileCacheBytes?: number } = {},
+  pruneInactiveProfileCaches(
+    options: ProfileCacheLimits = {},
   ): Promise<{ prunedProfiles: string[]; bytesFreed: number }> {
-    const maxBytes = Math.max(0, options.maxProfileCacheBytes ?? DEFAULT_MAX_PROFILE_CACHE_BYTES);
-    const profilesRoot = join(this.dataDir, "browser-profiles");
-    let entries: Dirent[];
-    try {
-      entries = await readdir(profilesRoot, { withFileTypes: true });
-    } catch {
-      return { prunedProfiles: [], bytesFreed: 0 };
-    }
-    const activeProfileIds = new Set<string>();
+    const busy = new Set<string>();
     for (const s of this.repo.browserSessions()) {
-      if (this.activeBackends.has(s.id) || (s.state !== "hibernated" && s.state !== "idle")) {
-        const safe = (s.profileId || "default").replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "default";
-        activeProfileIds.add(safe);
+      if (
+        this.activeBackends.has(s.id) ||
+        this.closingSessions.has(s.id) ||
+        this.leases.has(s.id) ||
+        (s.state !== "hibernated" && s.state !== "idle")
+      ) {
+        busy.add(browserProfileDirectoryName(s.profileId));
       }
     }
-    const prunedProfiles: string[] = [];
-    let bytesFreed = 0;
-    for (const entry of entries) {
-      if (!entry.isDirectory()) continue;
-      if (activeProfileIds.has(entry.name)) continue;
-      const profileDir = join(profilesRoot, entry.name);
-      if (hasLiveChromiumSingletonLock(profileDir)) continue;
-      const cacheTargets: Array<{ dir: string; bytes: number }> = [];
-      let profileCacheBytes = 0;
-      for (const rel of DISPOSABLE_PROFILE_CACHE_DIRS) {
-        const candidate = join(profileDir, rel);
-        const bytes = await dirSizeBytesAsync(candidate);
-        if (bytes > 0) {
-          cacheTargets.push({ dir: candidate, bytes });
-          profileCacheBytes += bytes;
-        }
-      }
-      if (profileCacheBytes <= maxBytes) continue;
-      for (const target of cacheTargets) {
-        try {
-          await rm(target.dir, { recursive: true, force: true });
-          bytesFreed += target.bytes;
-        } catch {
-          // Ignore individual busy cache files.
-        }
-      }
-      prunedProfiles.push(entry.name);
-    }
-    return { prunedProfiles, bytesFreed };
+    return this.profileCache.prune(
+      join(this.dataDir, "browser-profiles"),
+      (id) =>
+        busy.has(id) || (this.headlessDriver instanceof HeadlessCdpDriver && this.headlessDriver.hasProfileProcess(id)),
+      options,
+    );
   }
 
   private async selectDriver(
@@ -638,6 +580,8 @@ export class BrowserCoordinator {
     preferred?: BrowserBackendKind | "auto",
   ): Promise<{ driver: BrowserDriver; nav: BrowserDriverNavResult }> {
     const driver = await this.selectDriver(session, signal, preferred);
+    const pending = this.profileCache.beforeOpen(browserProfileDirectoryName(session.profileId));
+    if (pending) await pending;
     const nav = await driver.ensureSession(
       session.id,
       {
@@ -669,12 +613,25 @@ export class BrowserCoordinator {
       if (failedDriver?.kind === "desktop_bridge") {
         this.lastDesktopReady = false;
       }
+      if (
+        !explicitBackend &&
+        !signal?.aborted &&
+        this.startBridge &&
+        (primaryErr instanceof HeadlessLaunchError ||
+          (!failedDriver && primaryErr instanceof BrowserError && primaryErr.code === "browser_unavailable"))
+      ) {
+        const ready = await this.startBridge(signal).catch(() => false);
+        signal?.throwIfAborted();
+        if (ready) return this.ensureLiveDriverWithNav(session, signal, "desktop_bridge");
+      }
       // Under automatic routing, if the Desktop Live Bridge fails (without caller cancellation),
       // transparently fall back to Headless CDP instead of stranding the session.
       if (
         !explicitBackend &&
         !signal?.aborted &&
+        !(primaryErr instanceof FirefoxRequestError) &&
         failedDriver?.kind === "desktop_bridge" &&
+        !(this.headlessDriver instanceof HeadlessCdpDriver && this.headlessDriver.launchFailed) &&
         (await this.headlessDriver.isAvailable(signal).catch(() => false))
       ) {
         try {
@@ -694,6 +651,7 @@ export class BrowserCoordinator {
   }
 
   private async releaseActiveDriver(sessionId: string): Promise<void> {
+    this.retireViewport(sessionId);
     const driver = this.activeBackends.get(sessionId);
     this.activeBackends.delete(sessionId);
     if (driver) {
@@ -701,16 +659,54 @@ export class BrowserCoordinator {
     }
   }
 
-  private async ensureLiveDriver(session: BrowserSession, signal?: AbortSignal): Promise<BrowserDriver> {
+  private warmDriver(session: BrowserSession): BrowserDriver | undefined {
+    if (session.state === "hibernated" || this.attaching.has(session.id)) return;
     const existing = this.activeBackends.get(session.id);
-    if (existing && session.state !== "hibernated" && existing.hasLiveSession?.(session.id)) {
-      return existing;
+    return existing?.hasLiveSession?.(session.id) ? existing : undefined;
+  }
+
+  private async ensureLiveDriver(session: BrowserSession, signal?: AbortSignal): Promise<BrowserDriver> {
+    signal?.throwIfAborted();
+    const id = session.id;
+    if (this.closingSessions.has(id)) throw new BrowserError(404, "not_found", "Browser session closed");
+    const warm = this.warmDriver(session);
+    if (warm) return warm;
+    // A preview, a socket retry and a second viewer can all arrive during
+    // one cold launch. Share only the attachment, never the caller's action.
+    let task = this.attaching.get(id);
+    if (task?.controller.signal.aborted) {
+      await raceAbort(
+        task.ready.catch(() => {}),
+        signal,
+      );
+      return this.ensureLiveDriver(this.getSession(id), signal);
     }
-    const { driver } = await this.ensureLiveDriverWithFallback(session, signal);
-    if (driver.kind !== session.backend) {
-      this.applyNavPatch(session.id, { backend: driver.kind });
+    if (!task) {
+      const controller = new AbortController();
+      const ready = this.ensureLiveDriverWithFallback(session, controller.signal)
+        .then(async ({ driver, nav }) => {
+          if (controller.signal.aborted) {
+            await this.releaseActiveDriver(id);
+            controller.signal.throwIfAborted();
+          }
+          const current = this.getSession(id);
+          if (current.state === "hibernated" && session.url && current.url === session.url) {
+            this.applyNavPatch(id, { ...nav, backend: driver.kind, state: "ready" });
+          } else if (current.backend !== driver.kind) {
+            this.applyNavPatch(id, { backend: driver.kind });
+          }
+          return driver;
+        })
+        .finally(() => this.attaching.delete(id));
+      task = { ready, controller, users: 0 };
+      this.attaching.set(id, task);
     }
-    return driver;
+    task.users++;
+    try {
+      return await raceAbort(task.ready, signal);
+    } finally {
+      if (--task.users === 0 && this.attaching.get(id) === task) task.controller.abort();
+    }
   }
 
   private async runWithLiveDriver<T>(
@@ -718,30 +714,132 @@ export class BrowserCoordinator {
     signal: AbortSignal | undefined,
     fn: (driver: BrowserDriver) => Promise<T>,
   ): Promise<{ driver: BrowserDriver; result: T }> {
-    const existing = this.activeBackends.get(session.id);
-    if (existing && session.state !== "hibernated" && existing.hasLiveSession?.(session.id)) {
+    const existing = this.warmDriver(session);
+    if (existing) {
       try {
         const result = await fn(existing);
         return { driver: existing, result };
       } catch (err) {
         if (signal?.aborted || !isDetachedSessionError(err)) throw err;
         // Backend session disappeared (e.g. Desktop offscreen LRU eviction, Desktop exit, or CDP drop) — re-attach once.
-        this.activeBackends.delete(session.id);
+        if (!this.attaching.has(session.id)) this.activeBackends.delete(session.id);
         if (existing === this.desktopBridge) {
           this.lastDesktopReady = false;
         }
       }
     }
-    const { driver } = await this.ensureLiveDriverWithFallback(session, signal);
-    if (driver.kind !== session.backend) {
-      this.applyNavPatch(session.id, { backend: driver.kind });
-    }
+    const driver = await this.ensureLiveDriver(session, signal);
     const result = await fn(driver);
     return { driver, result };
   }
 
   private touchActivity(sessionId: string): void {
     this.lastActivityBySession.set(sessionId, this.now());
+  }
+
+  private retireViewport(id: string): void {
+    const scope = this.viewportScopes.get(id);
+    this.viewportScopes.delete(id);
+    scope?.stop.abort();
+  }
+
+  private viewportCandidate(workspace: string, session: BrowserSession | null | undefined) {
+    if (
+      !workspace ||
+      !session ||
+      session.workspaceId !== workspace ||
+      session.ownerKind !== "user" ||
+      session.agentId !== null ||
+      session.state !== "ready" ||
+      session.loading ||
+      session.lastError ||
+      session.controller.kind !== "none" ||
+      session.controller.leaseId ||
+      session.handoff?.status === "waiting" ||
+      session.handoff?.status === "human_taking_over" ||
+      this.closingSessions.has(session.id) ||
+      this.leases.has(session.id)
+    )
+      return;
+    const actor: BrowserActor = { kind: "local-operator", actorId: "local-operator" };
+    this.assertSessionVisible(session, actor);
+    const driver = this.activeBackends.get(session.id);
+    if (!driver || driver.kind !== session.backend) return;
+    const reader = driver.viewportReader?.(session.id);
+    if (!reader) return;
+    let url: URL;
+    try {
+      url = new URL(sanitizeBrowserUrl(session.url));
+      if (url.origin.length > 320) return;
+    } catch {
+      return;
+    }
+    const id = session.id;
+    let scope = this.viewportScopes.get(id);
+    if (!scope) {
+      scope = { nonce: randomBytes(16).toString("hex"), stop: new AbortController() };
+      this.viewportScopes.set(id, scope);
+    }
+    // The UI sees only the origin and exact ID. Bind the complete URL privately
+    // so even navigation within the approved site invalidates this selection.
+    const revision = createHash("sha256")
+      .update(
+        JSON.stringify([
+          scope.nonce,
+          workspace,
+          id,
+          session.createdAt,
+          session.updatedAt,
+          session.backend,
+          session.profileId,
+          url.href,
+          reader.binding,
+        ]),
+      )
+      .digest("hex");
+    const target = { kind: "browser" as const, targetId: id, label: url.origin, revision };
+    return { target, url: url.href, reader, stop: scope.stop.signal };
+  }
+
+  viewportTargets(workspace: string) {
+    return this.repo.browserSessions().flatMap((session) => {
+      const candidate = this.viewportCandidate(workspace, session);
+      return candidate ? [candidate.target] : [];
+    });
+  }
+
+  async readViewport(
+    workspace: string,
+    target: { targetId: string; label: string; revision: string },
+    dimension: "width" | "height",
+    signal: AbortSignal,
+  ): Promise<number> {
+    // Do not use getSession's name resolution or the regular driver's
+    // ensure/retry path. A detached or replaced session ends this approval.
+    const current = () => {
+      const candidate = this.viewportCandidate(workspace, this.repo.browserSession(target.targetId));
+      if (
+        !candidate ||
+        candidate.target.targetId !== target.targetId ||
+        candidate.target.revision !== target.revision ||
+        candidate.target.label !== target.label
+      )
+        throw Error("target_lost");
+      return candidate;
+    };
+    const { reader, url, stop } = current();
+    const bounded = AbortSignal.any([signal, stop]);
+    bounded.throwIfAborted();
+    try {
+      const result = await reader.read(bounded);
+      bounded.throwIfAborted();
+      current();
+      if (result.url !== url) throw Error("target_lost");
+      return result.viewport[dimension];
+    } catch {
+      // Browser transport errors may include the private URL or page title.
+      throw Error("target_lost");
+    }
   }
 
   listSessions(actor?: BrowserActor, workspaceId?: string | null): BrowserSession[] {
@@ -927,7 +1025,10 @@ export class BrowserCoordinator {
     };
     this.repo.write(() => this.repo.saveBrowserSession(updated));
     // Viewers must authorize against the new workspace before seeing more frames.
-    if (session.workspaceId !== updated.workspaceId) this.closeSessionStreams(session.id, "workspace_changed");
+    if (session.workspaceId !== updated.workspaceId) {
+      this.retireViewport(session.id);
+      this.closeSessionStreams(session.id, "workspace_changed");
+    }
     return updated;
   }
 
@@ -974,6 +1075,7 @@ export class BrowserCoordinator {
             : nextUrl
               ? "ready"
               : "idle";
+    if (nextUrl !== session.url || patch.loading || patch.lastError) this.retireViewport(session.id);
     const updated: BrowserSession = {
       ...session,
       ...patch,
@@ -1002,7 +1104,12 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
-    const { driver, result: nav } = await this.runWithLiveDriver(session, signal, (d) => d.navigate(sid, url, signal));
+    this.retireViewport(sid);
+    // A cold target must not first visit the saved URL and then navigate
+    // again. The requested navigation owns the first load, including Wake.
+    const { driver, result: nav } = await this.runWithLiveDriver({ ...session, url: "" }, signal, (d) =>
+      d.navigate(sid, url, signal),
+    );
     return this.applyNavPatch(sid, {
       ...nav,
       backend: driver.kind,
@@ -1019,6 +1126,7 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
+    this.retireViewport(sid);
     const { driver, result: nav } = await this.runWithLiveDriver(session, signal, (d) => d.back(sid, signal));
     return this.applyNavPatch(sid, { ...nav, backend: driver.kind });
   }
@@ -1031,6 +1139,7 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
+    this.retireViewport(sid);
     const { driver, result: nav } = await this.runWithLiveDriver(session, signal, (d) => d.forward(sid, signal));
     return this.applyNavPatch(sid, { ...nav, backend: driver.kind });
   }
@@ -1048,6 +1157,7 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
+    this.retireViewport(sid);
     const { driver, result: nav } = await this.runWithLiveDriver(session, signal, (d) =>
       d.reload(sid, options, signal),
     );
@@ -1247,9 +1357,8 @@ export class BrowserCoordinator {
         return await fn(driver);
       } catch (err) {
         if (signal?.aborted || !isDetachedSessionError(err)) throw err;
-        this.activeBackends.delete(sid);
-        const latestSession = this.repo.browserSession(sid) ?? session;
-        driver = (await this.ensureLiveDriverWithNav(latestSession, signal)).driver;
+        if (!this.attaching.has(sid)) this.activeBackends.delete(sid);
+        driver = await this.ensureLiveDriver(this.getSession(sid), signal);
         return await fn(driver);
       }
     };
@@ -1463,15 +1572,104 @@ export class BrowserCoordinator {
     };
   }
 
+  private controlStream(streamId: string, sessionId: string, actor: BrowserActor) {
+    const stream = this.controlStreams.get(streamId);
+    if (
+      stream?.sessionId === sessionId &&
+      stream.actor.kind === actor.kind &&
+      stream.actor.actorId === actor.actorId &&
+      stream.actor.deviceGrant?.id === actor.deviceGrant?.id
+    )
+      return stream;
+  }
+
+  // The HTTP endpoint has already authorized and completed the write. A
+  // missing or superseded return path must not change its HTTP outcome.
+  confirmControl(
+    sessionId: string,
+    actor: BrowserActor,
+    receipt: BrowserControlReceipt,
+    result: BrowserInputLease | { ok: true },
+  ): void {
+    this.controlStream(receipt.streamId, sessionId, actor)?.send({ type: "control_ack", id: receipt.id, result });
+  }
+
   async dispatchRawInput(
     sessionId: string,
-    action: BrowserRawInputAction,
+    input: BrowserStreamInput,
     actor: BrowserActor,
     signal?: AbortSignal,
   ): Promise<{ ok: true }> {
     const session = this.getSession(sessionId, actor);
-    const sid = session.id;
     this.assertCanAct(actor);
+    if (input.kind !== "wheel_position") {
+      await this.applyRawInput(session, input, actor, signal);
+      return { ok: true };
+    }
+
+    const stream = this.controlStream(input.streamId, session.id, actor);
+    if (!stream) throw inactiveWheelStream();
+    const { seq, start, samples } = input;
+    const last = stream.last?.position;
+    if (last && seq <= last.seq) {
+      // An HTTP correction can overtake the socket receipt. A reservation
+      // alone cannot confirm a pending or rejected driver call.
+      if (seq === last.seq) await stream.last?.dispatched;
+      return { ok: true };
+    }
+    if (start > seq - (samples?.length ?? 0) || (last && start !== last.start && start <= last.seq)) {
+      throw new BrowserError(400, "bad_request", "Invalid browser scroll sequence");
+    }
+    // An HTTP correction can still be waiting for the next paint when
+    // its socket closes, even if other viewers keep the page alive.
+    const active = signal ? AbortSignal.any([signal, stream.signal]) : stream.signal;
+    const apply = ({ nx, ny, x, y }: Pick<BrowserWheelPosition, "nx" | "ny" | "x" | "y">) => {
+      const previous = stream.applied;
+      const deltaX = x - (previous?.start === start ? previous.x : 0);
+      const deltaY = y - (previous?.start === start ? previous.y : 0);
+      stream.applied = { start, x, y };
+      return deltaX || deltaY
+        ? this.applyRawInput(session, { kind: "wheel", nx, ny, deltaX, deltaY }, actor, active)
+        : Promise.resolve();
+    };
+    const dispatch = async () => {
+      if (samples?.length) {
+        let due = performance.now();
+        let id = seq - samples.length;
+        for (const sample of samples) {
+          if (id++ <= (last?.seq ?? 0)) continue;
+          due += sample.intervalMs;
+          await apply(sample);
+          const remaining = due - performance.now();
+          if (remaining > 0) await delay(remaining, undefined, { signal: active });
+          active.throwIfAborted();
+          // A newer cumulative position already covers the unsent tail.
+          if (stream.last?.position !== input) return;
+        }
+      }
+      await apply(input);
+      stream.send({ type: "wheel_ack", seq });
+    };
+    // Reserve the entire sequence before yielding. A duplicate shares the
+    // result even during a delay, while a newer write starts at the last
+    // position handed to the driver.
+    const dispatched = dispatch().catch((err) => {
+      // A generic AbortError maps to HTTP 204, including for duplicates.
+      if (stream.signal.aborted) throw inactiveWheelStream();
+      throw err;
+    });
+    stream.last = { position: input, dispatched };
+    await dispatched;
+    return { ok: true };
+  }
+
+  private async applyRawInput(
+    session: BrowserSession,
+    action: BrowserRawInputAction,
+    actor: BrowserActor,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const sid = session.id;
     if (isAutonomousBrowserActor(actor)) {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
@@ -1541,7 +1739,6 @@ export class BrowserCoordinator {
       }
     });
     if ("nx" in action) this.publishCursor(session, actor, action.kind, action);
-    return { ok: true };
   }
 
   private profilesRegistryPath(): string {
@@ -1659,6 +1856,7 @@ export class BrowserCoordinator {
     }
     const session = this.getSession(sessionId, actor);
     const sid = session.id;
+    this.retireViewport(sid);
     this.revokeLeaseInternal(sid, session);
     const nextHandoff =
       session.handoff && (session.handoff.status === "waiting" || session.handoff.status === "human_taking_over")
@@ -1731,12 +1929,13 @@ export class BrowserCoordinator {
     return true;
   }
 
-  async openRelayStream(
+  async openHttpStream(
     sessionId: string,
     actor: BrowserActor,
     signal: AbortSignal,
     allowed: () => boolean,
     release: () => void,
+    relay: boolean,
   ) {
     const session = this.getSession(sessionId, actor);
     this.assertCanObserve(actor);
@@ -1748,7 +1947,7 @@ export class BrowserCoordinator {
     this.touchActivity(sid);
     return browserLiveFrames(
       signal,
-      (push, lifetime) => subscribe(sid, { quality: 78 }, push, lifetime),
+      (push, lifetime) => subscribe(sid, { quality: 78, remote: true }, push, lifetime),
       (close) => {
         const cleanups = this.streamCleanupsBySession.get(sid) ?? new Set<() => void>();
         this.streamCleanupsBySession.set(sid, cleanups);
@@ -1760,6 +1959,7 @@ export class BrowserCoordinator {
         };
       },
       allowed,
+      relay,
     );
   }
 
@@ -1782,6 +1982,9 @@ export class BrowserCoordinator {
     route: ReturnType<typeof browserVideoRoute>,
   ): void {
     this.activeStreamSockets.add(ws);
+    const wheelStream = isAutonomousBrowserActor(actor) ? undefined : newId("bw");
+    const lifetime = new AbortController();
+    const images = new BrowserSocketFrames(ws, actor.kind === "device");
     let unsub: (() => void) | null = null;
     let unwatch: (() => void) | undefined;
     let closed = false;
@@ -1790,9 +1993,12 @@ export class BrowserCoordinator {
       if (closed) return;
       closed = true;
       unwatch?.();
+      lifetime.abort();
+      images.close();
       video.stop();
       cancelSettle();
       this.activeStreamSockets.delete(ws);
+      if (wheelStream) this.controlStreams.delete(wheelStream);
       const set = this.streamCleanupsBySession.get(sessionId);
       if (set) {
         set.delete(forceClose);
@@ -1825,9 +2031,19 @@ export class BrowserCoordinator {
       return ws.bufferedAmount < 512 * 1024;
     };
 
-    let lastVideoImage: { jpeg: Uint8Array; width: number; height: number } | null = null;
+    if (wheelStream) {
+      this.controlStreams.set(wheelStream, {
+        sessionId,
+        actor,
+        signal: lifetime.signal,
+        send: sendJson,
+      });
+    }
+
+    let lastVideoImage: BrowserScreencastFrame | null = null;
     const video = new BrowserVideo(route, sendJson);
     let clientSupportsH264 = false;
+    let displayHz: 60 | 90 | 120 = 60;
     const escalator = new BrowserMotionEscalator();
     let settleTimer: ReturnType<typeof setTimeout> | null = null;
     let settleCapture: AbortController | null = null;
@@ -1840,11 +2056,16 @@ export class BrowserCoordinator {
         settleTimer = null;
       }
     };
-    let sendBinaryRef: ((packet: Uint8Array) => boolean) | null = null;
 
     const scheduleIdleSettle = () => {
+      if (escalator.currentMode !== "dynamic_h264" || closed) return cancelSettle();
+      // Motion can reset this deadline 120 times a second. Keep a single
+      // timeout per stream, and still cancel an in-flight still capture.
+      if (settleTimer) {
+        settleTimer.refresh();
+        return;
+      }
       cancelSettle();
-      if (escalator.currentMode !== "dynamic_h264" || closed) return;
       settleTimer = setTimeout(() => {
         settleTimer = null;
         if (closed) return;
@@ -1852,26 +2073,23 @@ export class BrowserCoordinator {
         if (settled.mode === "dynamic_h264") return scheduleIdleSettle();
         video.stop();
         if (lastVideoImage) {
-          const { jpeg, width, height } = lastVideoImage;
+          images.push(lastVideoImage);
           lastVideoImage = null;
-          sendBinaryRef?.(encodeBrowserFrame(jpeg, width, height));
         }
         if (settled.changed) {
           sendJson({ type: "stream_mode", mode: settled.mode, fps: settled.fps });
         }
-        if (settled.needsCrispSettleFrame && activeDriver && sendBinaryRef) {
+        if (settled.needsCrispSettleFrame && activeDriver) {
           const driverRef = activeDriver;
-          const emitBin = sendBinaryRef;
           const capture = new AbortController();
           settleCapture = capture;
           void driverRef
             .screenshot(sessionId, { format: "jpeg", quality: 92, maxWidth: 1600, maxHeight: 1000 }, capture.signal)
             .then((shot) => {
               if (closed || capture.signal.aborted || !shot.base64) return;
-              const bytes = Buffer.from(shot.base64, "base64");
               const vw = shot.viewportWidth || shot.width || 0;
               const vh = shot.viewportHeight || shot.height || 0;
-              emitBin(encodeBrowserFrame(bytes, vw, vh));
+              images.push({ dataBase64: shot.base64, width: vw, height: vh, mime: shot.mime, timestamp: Date.now() });
             })
             .catch(() => {})
             .finally(() => {
@@ -1884,16 +2102,10 @@ export class BrowserCoordinator {
     const startStream = async () => {
       try {
         const session = this.getSession(sessionId, actor);
-        const driver = await this.ensureLiveDriver(session);
+        const driver = await this.ensureLiveDriver(session, lifetime.signal);
         activeDriver = driver;
         if (closed || ws.readyState !== WebSocket.OPEN) return;
-        const sendBinary = (packet: Uint8Array): boolean => {
-          if (closed || ws.readyState !== WebSocket.OPEN) return false;
-          if (ws.bufferedAmount > 1.5 * 1024 * 1024) return false;
-          ws.send(packet, { binary: true }, () => {});
-          return ws.bufferedAmount < 512 * 1024;
-        };
-        sendBinaryRef = sendBinary;
+        images.setRate(driver.kind === "headless_cdp" ? displayHz : null);
         const pushFrame = (frame: BrowserScreencastFrame): boolean => {
           if (closed || ws.readyState !== WebSocket.OPEN) return false;
           lastVideoImage = null;
@@ -1907,18 +2119,29 @@ export class BrowserCoordinator {
           const vh = frame.viewportHeight || frame.height || 0;
           if (clientSupportsH264 && frame.h264 && frame.h264.byteLength > 0) {
             video.stop();
-            return sendBinary(encodeBrowserVideoFrame(frame.h264, vw, vh, Boolean(frame.isKeyframe)));
+            // H.264 references must never enter the independently droppable JPEG queue.
+            images.discardPending();
+            if (ws.bufferedAmount > 1.5 * 1024 * 1024) return false;
+            ws.send(encodeBrowserVideoFrame(frame.h264, vw, vh, Boolean(frame.isKeyframe)), { binary: true }, () => {});
+            return ws.bufferedAmount < 512 * 1024;
           }
-          const rawBytes = frame.jpeg ?? (frame.dataBase64 ? Buffer.from(frame.dataBase64, "base64") : null);
-          if (!rawBytes || rawBytes.byteLength === 0) return false;
-          if (transition.mode === "dynamic_h264" && video.push(rawBytes, vw, vh, nowMs)) {
-            lastVideoImage = { jpeg: rawBytes, width: vw, height: vh };
-            return true;
+          if (transition.mode === "dynamic_h264" && video.available) {
+            const jpeg = frame.jpeg ?? Buffer.from(frame.dataBase64, "base64");
+            if (jpeg.length && video.push(jpeg, vw, vh, nowMs, frame.timestamp)) {
+              images.discardPending();
+              lastVideoImage = frame;
+              return true;
+            }
           }
-          return sendBinary(encodeBrowserFrame(rawBytes, vw, vh));
+          return images.push(frame);
         };
         if (driver.subscribeScreencast) {
-          const nextUnsub = await driver.subscribeScreencast(sessionId, { quality: 78 }, pushFrame);
+          const nextUnsub = await driver.subscribeScreencast(
+            sessionId,
+            { quality: 78, displayHz: () => displayHz, remote: actor.kind === "device" },
+            pushFrame,
+            lifetime.signal,
+          );
           if (closed || ws.readyState !== WebSocket.OPEN) {
             nextUnsub();
             return;
@@ -1948,7 +2171,14 @@ export class BrowserCoordinator {
             // ignore transient capture failure
           }
         }
-        sendJson({ type: "ready", sessionId, backend: driver.kind });
+        sendJson({
+          type: "ready",
+          sessionId,
+          backend: driver.kind,
+          wheelStream,
+          wheelSamples: !!wheelStream,
+          controlReceipts: !!wheelStream,
+        });
       } catch (err) {
         if (closed) return;
         sendJson({ type: "error", message: err instanceof Error ? err.message : "Failed to start browser stream" });
@@ -1975,6 +2205,13 @@ export class BrowserCoordinator {
           sendJson({ type: "pong", id: msg.id ?? 0 });
           return;
         }
+        if (msg?.type === "display" || msg?.type === "rtc_playing") {
+          if (msg.displayHz === 60 || msg.displayHz === 90 || msg.displayHz === 120) {
+            displayHz = msg.displayHz;
+            if (activeDriver?.kind === "headless_cdp") images.setRate(displayHz);
+          }
+          if (msg.type === "display") return;
+        }
         if (msg?.type === "capabilities") {
           clientSupportsH264 = Boolean(msg.h264);
           video.enable(msg.webrtc === true);
@@ -1991,18 +2228,40 @@ export class BrowserCoordinator {
           return;
         }
         if (msg?.type === "input") {
-          const parsedAction = BrowserRawInputAction.safeParse(msg.action);
+          const parsedAction = BrowserStreamInput.safeParse(msg.action);
           if (!parsedAction.success) return;
+          const action = parsedAction.data;
+          if (action.kind === "wheel_position") {
+            if (action.streamId !== wheelStream || action.samples) return;
+            // The original dispatch owns the socket receipt. A delayed
+            // duplicate must not turn a cancelled HTTP correction into an
+            // input error that ends the newer gesture.
+            const last = this.controlStreams.get(action.streamId)?.last;
+            if (last && action.seq <= last.position.seq) return;
+          }
           lastVideoImage = null;
-          if (parsedAction.data.kind === "wheel") {
-            escalator.recordWheel(Date.now());
-            scheduleIdleSettle();
+          if (action.kind === "wheel" || action.kind === "wheel_position") {
+            // The encoder fixes its output size from the first JPEG. Let the
+            // paired CDP capture pick its motion size during the normal
+            // escalation window instead of starting a full-size encoder on
+            // the second scroll packet. JPEG feedback remains immediate.
+            const sampling =
+              actor.kind === "device" &&
+              activeDriver?.kind === "headless_cdp" &&
+              video.available &&
+              escalator.currentMode === "still_jpeg";
+            if (sampling) cancelSettle();
+            else {
+              escalator.recordWheel(Date.now());
+              scheduleIdleSettle();
+            }
           } else {
             settleCapture?.abort();
           }
-          void this.dispatchRawInput(sessionId, parsedAction.data, actor).catch((err) => {
-            sendJson({ type: "input_error", message: err instanceof Error ? err.message : "Input failed" });
-          });
+          const signal = action.kind === "wheel" ? lifetime.signal : undefined;
+          void this.dispatchRawInput(sessionId, action, actor, signal).catch((err) =>
+            sendJson({ type: "input_error", message: err instanceof Error ? err.message : "Input failed" }),
+          );
           return;
         }
         if (["navigate", "back", "forward", "reload"].includes(msg?.type)) {
@@ -2229,6 +2488,7 @@ export class BrowserCoordinator {
       }
     }, ttlMs);
     timer.unref?.();
+    this.retireViewport(sid);
     this.leases.set(sid, { lease, timer });
     this.lastActivityBySession.set(sid, now);
     const nextHandoff =
@@ -2294,6 +2554,7 @@ export class BrowserCoordinator {
     const session = this.getSession(sessionId, actor);
     const sid = session.id;
     this.assertCanAct(actor);
+    this.retireViewport(sid);
     const active = this.leases.get(sid);
     if (active) {
       clearTimeout(active.timer);
@@ -2407,12 +2668,18 @@ export class BrowserCoordinator {
 
   private async cleanupSessionRuntime(session: BrowserSession): Promise<void> {
     const sid = session.id;
+    this.retireViewport(sid);
     const active = this.leases.get(sid);
     if (active) {
       clearTimeout(active.timer);
       this.leases.delete(sid);
     }
     this.closeSessionStreams(sid, "Browser session closed");
+    const attaching = this.attaching.get(sid);
+    if (attaching) {
+      attaching.controller.abort();
+      await attaching.ready.catch(() => {});
+    }
     const driver = this.activeBackends.get(sid);
     this.activeBackends.delete(sid);
     this.snapshotRevisions.delete(sid);
@@ -2504,6 +2771,8 @@ export class BrowserCoordinator {
   }
 
   async shutdown(): Promise<void> {
+    for (const task of this.attaching.values()) task.controller.abort();
+    for (const id of this.viewportScopes.keys()) this.retireViewport(id);
     for (const sid of [...this.streamCleanupsBySession.keys()]) {
       this.closeSessionStreams(sid, "Host shutting down");
     }
@@ -2513,6 +2782,7 @@ export class BrowserCoordinator {
       } catch {}
     }
     this.activeStreamSockets.clear();
+    await Promise.allSettled([...this.attaching.values()].map((task) => task.ready));
     this.streamCleanupsBySession.clear();
     this.streamTickets.clear();
     try {

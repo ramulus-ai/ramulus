@@ -1,8 +1,10 @@
 import { rm } from "node:fs/promises";
 import { basename } from "node:path";
+import type { CheckRollout } from "@ramulus/core";
 import type { Locale } from "@ramulus/i18n/runtime";
 import type {
   DesktopShellPreferences,
+  DesktopUpdateReminder,
   DesktopUpdateStatus,
   DesktopUpgradeAttempt,
   DesktopUpgradeHostHealth,
@@ -23,7 +25,12 @@ import {
   validateOfficialUpdateInfo,
 } from "./official-updates.ts";
 import { downloadUpdatePackage, UpdateDownloadError } from "./update-download.ts";
-import { classifyDesktopUpgradeAttempt, isSafeDesktopBuildSha, isSafeDesktopUpdateDigest } from "./update-install.ts";
+import {
+  classifyDesktopUpgradeAttempt,
+  desktopUpgradeAttemptFailed,
+  isSafeDesktopBuildSha,
+  isSafeDesktopUpdateDigest,
+} from "./update-install.ts";
 import {
   type DesktopUpdateTarget,
   resolveDesktopUpdateTarget,
@@ -78,6 +85,7 @@ export interface DesktopUpdaterOptions {
   hasUpdateFeed?: boolean;
   currentVersion: string;
   initialPolicy?: UpdatePolicy;
+  checkRollout?: CheckRollout | undefined;
   platform?: NodeJS.Platform;
   arch?: string;
   isArm64Mac?: boolean;
@@ -164,15 +172,35 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
   const compareVersions = distribution === "nightly" ? compareNightlyVersions : compareOfficialVersions;
   async function readManifest(): Promise<UpdateManifest | null> {
     if (!target) throw new Error("Unsupported update target");
-    return distribution === "nightly"
+    const next = await (distribution === "nightly"
       ? (options.fetchNightlyManifest ?? fetchManifest)(target)
-      : (options.fetchOfficialManifest ?? fetchOfficialManifest)(target, policy.updateChannel, currentVersion);
+      : (options.fetchOfficialManifest ?? fetchOfficialManifest)(target, policy.updateChannel, currentVersion));
+    if (next && !(await eligible(next))) return null;
+    return next;
+  }
+  async function eligible(next: UpdateManifest) {
+    if (!options.checkRollout) return true;
+    if (!target || (platform !== "darwin" && platform !== "win32" && platform !== "linux")) return false;
+    const asset = selectDesktopAsset(next, target);
+    return (
+      (await options.checkRollout({
+        component: "desktop",
+        installed: currentVersion,
+        platform,
+        version: next.version,
+        channel: next.channel,
+        revision: next.sha,
+        sha256: asset.sha256,
+      })) !== "hold"
+    );
   }
   // The executing slice identifies this installation. Rosetta may target a different slice on restart.
   const currentArchitecture = resolveDesktopUpdateTarget(platform, arch, glibc)?.target;
   let startupAttemptNeedsHostHealth = false;
-  if (history.installAttempt?.result === "pending") {
-    startupAttemptNeedsHostHealth = true;
+  if (
+    history.installAttempt &&
+    (history.installAttempt.result === "pending" || desktopUpgradeAttemptFailed(history.installAttempt))
+  ) {
     const attempt = classifyDesktopUpgradeAttempt(
       history.installAttempt,
       isSafeDesktopBuildSha(options.buildSha) && currentArchitecture
@@ -184,15 +212,22 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
           }
         : {},
     );
-    history.installAttempt = attempt;
-    if (attempt.result === "success") {
-      delete history.pending;
-      delete history.reviewed;
-    } else {
-      // Do not let scheduled checks restart a package that failed to take effect.
-      history.reviewed = `${history.channel ?? attempt.target.channel}:${attempt.target.version}`;
+    // Older versions and interrupted probes may have recorded a failure before
+    // the swap finished. Only a later exact match can correct that outcome.
+    if (history.installAttempt.result === "pending" || attempt.result === "success") {
+      startupAttemptNeedsHostHealth = true;
+      delete attempt.hostHealth;
+      history.installAttempt = attempt;
+      const key = `${history.channel ?? attempt.target.channel}:${attempt.target.version}`;
+      if (attempt.result === "success") {
+        if (history.pending === key) delete history.pending;
+        if (history.reviewed === key) delete history.reviewed;
+      } else {
+        // Do not let scheduled checks restart a package that failed to take effect.
+        history.reviewed = key;
+      }
+      options.saveHistory?.(history);
     }
-    options.saveHistory?.(history);
   }
   let state: DesktopRuntimeUpdateStatus = {
     state: canUpdate ? "idle" : "unsupported",
@@ -220,42 +255,72 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
   let validating = false;
   let restorePending = history.pending?.startsWith(`${channel()}:`) ?? false;
   let manualRequest = false;
-  let quietTransfer = false;
+  let backgroundTransfer = false;
   let installing = false;
   let startedAt: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Shared by all windows for the lifetime of this Desktop process only.
+  let deferred: string | undefined;
 
   const pausedUntil = () => policy.updatePausedUntil ?? 0;
   const mode = () => policy.updateMode ?? "notify";
   const autoInstall = () => mode() === "auto" && pausedUntil() <= Date.now();
   const candidateKey = () => `${state.channel}:${state.availableVersion}`;
-  const dismissed = () => history.dismissed === `${candidateKey()}:${state.urgency}`;
-  const installWhenQuitting = () => state.state === "downloaded" && autoInstall() && !dismissed() && !installing;
+  const reminderKey = () => `${candidateKey()}:${state.urgency}`;
+  function reminder(): DesktopUpdateStatus["reminder"] {
+    if (!state.availableVersion) return;
+    const key = reminderKey();
+    if (history.dismissed === key) return "skip";
+    if (deferred === key) return "later";
+  }
+  const installWhenQuitting = () =>
+    state.state === "downloaded" && state.urgency !== "important" && autoInstall() && !reminder() && !installing;
 
   function status(): DesktopRuntimeUpdateStatus {
+    let attempt = history.installAttempt;
+    if (attempt && desktopUpgradeAttemptFailed(attempt)) {
+      try {
+        if (compareVersions(currentVersion, attempt.target.version) === 1) attempt = undefined;
+      } catch {
+        // A malformed historical version must not prevent startup.
+        attempt = undefined;
+      }
+    }
+    // Keep routine background patches in Settings. Show errors and important updates in the shell.
+    const quiet =
+      backgroundTransfer &&
+      autoInstall() &&
+      state.urgency === "normal" &&
+      (state.state === "downloading" ||
+        (state.state === "downloaded" &&
+          !state.message &&
+          state.availableVersion?.split(".").slice(0, 2).join(".") ===
+            currentVersion.split(".").slice(0, 2).join(".")));
+    const choice = reminder();
     const shouldNotify =
       (state.state === "available" || state.state === "downloaded" || state.state === "downloading") &&
-      !(state.state === "downloading" && quietTransfer) &&
-      !dismissed() &&
+      !quiet &&
+      !choice &&
       mode() !== "manual" &&
       pausedUntil() <= Date.now();
     return {
       ...state,
-      ...(history.installAttempt
+      ...(attempt
         ? {
             upgradeAttempt: {
-              ...history.installAttempt,
-              ...(history.installAttempt.result === "unchanged"
+              ...attempt,
+              ...(attempt.result === "unchanged"
                 ? { message: copy().updaterInstallUnchanged }
-                : history.installAttempt.result === "unexpected"
+                : attempt.result === "unexpected"
                   ? { message: copy().updaterInstallUnexpected }
-                  : history.installAttempt.result === "unknown"
+                  : attempt.result === "unknown"
                     ? { message: copy().updaterInstallUnknown }
                     : {}),
             },
           }
         : {}),
       shouldNotify,
+      ...(choice ? { reminder: choice } : {}),
       ...(installWhenQuitting() ? { installOnQuit: true } : {}),
       ...(history.checkedAt && history.channel === channel() ? { checkedAt: history.checkedAt } : {}),
     };
@@ -387,9 +452,11 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
           downloadBytes: asset.size,
           ...(releaseSummary ? { releaseSummary } : {}),
           availableBuildSha: manifest.sha,
-          urgency: hasImportantReleaseMarker(info.releaseName, info.ramulusSummary, manifest.summary)
-            ? "important"
-            : "normal",
+          urgency:
+            info.version.split(".")[0] !== currentVersion.split(".")[0] ||
+            hasImportantReleaseMarker(info.releaseName, info.ramulusSummary, manifest.summary)
+              ? "important"
+              : "normal",
         };
       } catch (error) {
         offerError = error;
@@ -450,7 +517,6 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         work = null;
         activeGeneration = undefined;
         manualRequest = false;
-        quietTransfer = false;
         schedule();
       });
     return work;
@@ -513,8 +579,14 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
     });
   }
 
-  async function transfer(loaded: ElectronAutoUpdaterLike) {
+  async function transfer(loaded: ElectronAutoUpdaterLike, background = false) {
     if (activeGeneration !== generation || !state.availableVersion) return;
+    if (!background && options.checkRollout && (!manifest || !(await eligible(manifest)))) {
+      if (activeGeneration === generation) setStatus("not_available", { message: copy().updaterWithdrawn });
+      return;
+    }
+    if (activeGeneration !== generation) return;
+    backgroundTransfer = background;
     validatedInstallVersion = undefined;
     downloadedUpdateFiles = [];
     downloadedUpdateAsset = undefined;
@@ -577,8 +649,11 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
       version !== state.availableVersion
     )
       return Promise.resolve(status() as DesktopUpdateStatus);
-    delete history.dismissed;
-    options.saveHistory?.(history);
+    if (deferred === reminderKey()) deferred = undefined;
+    if (history.dismissed === reminderKey()) {
+      delete history.dismissed;
+      options.saveHistory?.(history);
+    }
     return run(() => transfer(loaded)) as Promise<DesktopUpdateStatus>;
   }
 
@@ -696,9 +771,8 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         ...found,
         ...(partial?.bytes ? { transfer: savedTransfer() } : {}),
       };
-      if (!manualRequest && autoInstall() && !dismissed() && history.reviewed !== key) {
-        quietTransfer = distribution === "nightly" && state.urgency !== "important";
-        await transfer(loaded);
+      if (!manualRequest && autoInstall() && !reminder() && history.reviewed !== key) {
+        await transfer(loaded, true);
       } else publish();
     }) as Promise<DesktopUpdateStatus>;
   }
@@ -803,10 +877,12 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         return false;
       }
       history.installAttempt = attempt;
+      startupAttemptNeedsHostHealth = false;
       installing = true;
       validatedInstallVersion = undefined;
       validatedInstallUntil = 0;
       updater.autoRunAppAfterInstall = relaunch;
+      publish();
       options.onBeforeInstall?.();
       updater.quitAndInstall(platform === "win32", relaunch);
       return installing;
@@ -814,6 +890,32 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
       reportError(error);
       return false;
     }
+  }
+
+  function setReminder(request: DesktopUpdateReminder): DesktopUpdateStatus {
+    // A different window or background check may already have replaced this offer.
+    if (
+      installing ||
+      (state.state !== "available" && state.state !== "downloaded") ||
+      !state.availableVersion ||
+      request?.channel !== state.channel ||
+      request.version !== state.availableVersion ||
+      request.urgency !== state.urgency ||
+      (request.action === "later" && reminder() === "skip") ||
+      (request.action !== "later" && request.action !== "skip")
+    )
+      throw new Error("Invalid or stale update reminder");
+    const key = reminderKey();
+    if (request.action === "skip") {
+      if (options.saveHistory?.({ ...history, dismissed: key }) === false) {
+        throw new Error("Could not save the update reminder");
+      }
+      history.dismissed = key;
+    } else {
+      deferred = key;
+    }
+    publish();
+    return status();
   }
 
   return {
@@ -851,12 +953,17 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         setStatus("idle");
       } else setStatus(state.state, { ...state, channel: channel() });
     },
+    setReminder,
+    // Signed frontend patches can still use the original persistent dismissal.
     dismiss() {
-      if (state.state !== "downloaded" && state.state !== "available") return status() as DesktopUpdateStatus;
-      history.dismissed = `${candidateKey()}:${state.urgency}`;
-      options.saveHistory?.(history);
-      publish();
-      return status() as DesktopUpdateStatus;
+      if (!state.availableVersion || !state.urgency || (state.state !== "downloaded" && state.state !== "available"))
+        return status();
+      return setReminder({
+        action: "skip",
+        channel: state.channel,
+        version: state.availableVersion,
+        urgency: state.urgency,
+      });
     },
     revalidateForInstall,
     install: () => install(true),

@@ -2,26 +2,50 @@
 // Put local startup alongside the existing-device path. Phone and tablet users
 // can install the client and pair without being asked to run a terminal.
 import "./remote-start.css";
-import { officialWebAppChannel, RAMULUS_URLS, ramulusSiteUrl } from "@ramulus/core";
+import { DEFAULT_COMPANION_APPEARANCE, officialWebAppChannel, RAMULUS_URLS, ramulusSiteUrl } from "@ramulus/core";
 import { useEffect, useState } from "react";
+import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
 import { BrandMark, Icon } from "../icons.tsx";
-import { activeCloudUser, ensureFreshCloudSession, useCloudAccountState } from "../model/use-cloud-account.ts";
+import { activeCloudUser, freshDirectorySession, useCloudAccountState } from "../model/use-cloud-account.ts";
+import { WelcomeSignIn } from "../onboarding/WelcomeSignIn.tsx";
 import { copyClientText, openExternalUrl } from "../platform-io.ts";
 import { GitHubMark, openCloudSignInDialog } from "../settings/host/cloud-signin-lazy.tsx";
 import { useShell } from "../shell/context.ts";
 import { getDefaultDeviceName, triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { useWebAppInstallation } from "../shell/window-actions.ts";
+import { deferredSurface, isChunkLoadError } from "../ui/lazy-chunk.tsx";
 import { CloudSandboxCard } from "./CloudSandboxCard.tsx";
+import { hasCloudRoute, pairCloudHostWithReview, recheckCloudHost } from "./cloud-host-setup.ts";
+import { useCloudHostName } from "./display-names.ts";
 import { RemoteStartIcon } from "./RemoteStartIcon.tsx";
 
-// `web --pair` re-pairs the current browser even when the launcher previously opened a different profile.
+function RemoteBrand() {
+  const api = useShell();
+  return <BrandMark size={72} nightly={api.platform.distribution === "nightly"} />;
+}
+
+// The cached connection page must still work offline before the artwork has loaded once.
+const RemoteMascot = deferredSurface(
+  async () => {
+    try {
+      const { WelcomeMascot } = await import("../onboarding/WelcomeMascot.tsx");
+      return { default: WelcomeMascot };
+    } catch (error) {
+      if (!isChunkLoadError(error)) throw error;
+      return { default: RemoteBrand };
+    }
+  },
+  <RemoteBrand />,
+);
+
+// `pwa --pair` re-pairs the current browser even when the launcher previously opened a different profile.
 // Default to the stable npm package (`ramulus-ai`); switch to `@beta` on official preview origins (`beta.ramulus.app`).
 function localStartCommand(): string {
   const channel = typeof window !== "undefined" ? officialWebAppChannel(window.location?.hostname) : null;
   return channel === "beta"
-    ? "npx --yes --ignore-scripts ramulus-ai@beta web --pair"
-    : "npx --yes --ignore-scripts ramulus-ai web --pair";
+    ? "npx --yes --ignore-scripts ramulus-ai@beta pwa --pair"
+    : "npx --yes --ignore-scripts ramulus-ai pwa --pair";
 }
 
 function LocalStart({ guide }: { guide: string }) {
@@ -100,6 +124,7 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
   const pairCloudHost = api.platform.remoteHosts?.pairCloudHost;
   const canScanQr = typeof api.platform.device?.scanQrCode === "function";
   const demoMode = api.platform.demoMode;
+  const cloudName = useCloudHostName(cloudAcct.hosts);
   const onlineCloudHosts = cloudUser ? cloudAcct.hosts.filter((h) => h.online) : [];
   const quickCloudHosts = onlineCloudHosts.length > 0 ? onlineCloudHosts : cloudUser ? cloudAcct.hosts : [];
 
@@ -117,15 +142,22 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
     triggerHaptic(api.platform, api.ui, "selection");
     setCloudConnectingId(entry.hostId);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
+      const fresh = await freshDirectorySession(cloudAcct, entry);
       if (!fresh) {
         openCloudSignInDialog(api);
         return;
       }
-      await pairCloudHost(entry, fresh.accessToken, variant === "mobile" ? "Ramulus Mobile" : getDefaultDeviceName());
-      api.overlays.toast(t("cloudAccount.connectedHostToast", { name: entry.name }), { kind: "ok" });
+      await pairCloudHostWithReview(
+        api,
+        pairCloudHost,
+        entry,
+        fresh.accessToken,
+        getDefaultDeviceName(env.os, env.formFactor),
+      );
+      api.overlays.toast(t("cloudAccount.connectedHostToast", { name: cloudName(entry) }), { kind: "ok" });
     } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      api.overlays.toast(formatUserError(err, t), { kind: "err" });
     } finally {
       setCloudConnectingId(null);
     }
@@ -167,23 +199,33 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
   );
 
   const localStart = !isMobileForm && !nightly ? <LocalStart guide={`${quickstartUrl}#npm`} /> : null;
-  const installLabel = t(
-    installation.state === "prompting" ? "webApp.installing" : nightly ? "webApp.installNightly" : "webApp.install",
-  );
-  const install =
-    installation.state && installation.state !== "installed" && installation.state !== "insecure" ? (
-      <button
-        type="button"
-        className="btn"
-        data-act="install-web-app"
-        aria-label={installLabel}
-        disabled={installation.state === "prompting"}
-        onClick={installation.install}
-      >
-        <Icon name="download" cls="sm" />
-        <ActionLabel full={installLabel} short={t("webApp.installAction")} />
-      </button>
-    ) : null;
+  const installLabel = installation.offerLabel;
+  const installInList = variant !== "onboarding" && !cloudUser;
+  const install = installLabel ? (
+    <button
+      type="button"
+      className={installInList ? "rs-option" : "btn"}
+      data-act="install-web-app"
+      aria-label={installLabel}
+      disabled={installation.state === "prompting"}
+      onClick={installation.install}
+    >
+      {installInList ? (
+        <>
+          <span className="rs-tile">
+            <Icon name="download" />
+          </span>
+          <span>{installLabel}</span>
+          <Icon name="arrowR" cls="sm" />
+        </>
+      ) : (
+        <>
+          <Icon name="download" cls="sm" />
+          <ActionLabel full={installLabel} short={t("webApp.installAction")} />
+        </>
+      )}
+    </button>
+  ) : null;
 
   // Compact variant embedded inside Onboarding's ConnectStep disclosure for visitors without a computer Host yet.
   if (variant === "onboarding") {
@@ -239,46 +281,40 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
   const isMobileVariant = variant === "mobile";
   const welcome = t(nightly ? "nightly.firstRun.title" : "remoteStart.heroTitle");
   const Title = isMobileVariant ? "h2" : "h3";
-  const content = (
-    <>
-      <header className="rs-hero">
-        <BrandMark className="rs-mark" size={72} nightly={nightly} />
-        <Title>{welcome}</Title>
-        <p>{t("remoteStart.heroBody")}</p>
-        <div className="rs-connect" data-remote-path="existing">
+  const hero = (
+    <header className="rs-hero" data-remote-path="existing">
+      <div className="rs-portrait">
+        <RemoteMascot appearance={DEFAULT_COMPANION_APPEARANCE} />
+      </div>
+      <Title>{welcome}</Title>
+      <p>{t("remoteStart.heroBody")}</p>
+      {cloudUser ? (
+        <div className="rs-connect">
           {install}
-          {!cloudUser ? (
-            <button
-              type="button"
-              className="btn primary"
-              aria-label={t("cloudAccount.signInCta")}
-              data-act={isMobileVariant ? "mob-ramulus-account" : "stage-ramulus-account"}
-              onClick={() => {
-                triggerHaptic(api.platform, api.ui, "selection");
-                openCloudSignInDialog(api);
-              }}
-            >
-              <Icon name="user" cls="sm" />
-              <ActionLabel full={t("cloudAccount.signInCta")} short={t("cloudAccount.signInShort")} />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className="btn ghost"
-              data-act={isMobileVariant ? "mob-ramulus-account" : "stage-ramulus-account"}
-              onClick={() => {
-                triggerHaptic(api.platform, api.ui, "selection");
-                api.openSettings("account");
-              }}
-            >
-              <Icon name="user" cls="sm" />
-              <span>{t("cloudAccount.manageAccount")}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            className="btn ghost"
+            data-act={isMobileVariant ? "mob-ramulus-account" : "stage-ramulus-account"}
+            onClick={() => {
+              triggerHaptic(api.platform, api.ui, "selection");
+              api.openSettings("account");
+            }}
+          >
+            <Icon name="user" cls="sm" />
+            <span>{t("cloudAccount.manageAccount")}</span>
+          </button>
         </div>
-      </header>
+      ) : cloudAcct.hostStatus?.enabled !== false ? (
+        <WelcomeSignIn
+          controlPlaneUrl={cloudAcct.hostStatus?.controlPlaneUrl}
+          hint={t(canPairRemote ? "remoteStart.accountHint" : "ob.welcome.accountHint")}
+        />
+      ) : null}
+    </header>
+  );
 
-      {localStart}
+  const paths = (
+    <div className="rs-paths">
       <div className="rs-options">
         {canPairRemote ? (
           <button
@@ -306,16 +342,28 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
               onClick={() => void connectCloudHost(entry)}
             >
               <span className="rs-tile is-link">
-                <Icon name="bolt" cls="sm" />
+                <Icon name={hasCloudRoute(entry) ? "bolt" : "reload"} cls="sm" />
               </span>
               <span>
                 {cloudConnectingId === entry.hostId
-                  ? t("cloudAccount.hostConnecting")
-                  : t("cloudAccount.connectNamed", { name: entry.name })}
+                  ? t(hasCloudRoute(entry) ? "cloudAccount.hostConnecting" : "cloudAccount.checkingHost")
+                  : t(hasCloudRoute(entry) ? "cloudAccount.connectNamed" : "cloudAccount.checkNamed", {
+                      name: cloudName(entry),
+                    })}
               </span>
               <Icon name="arrowR" cls="sm" />
             </button>
           ))}
+        {demoMode && !demoMode.active ? (
+          <button type="button" className="rs-option" data-act="remote-enter-demo" onClick={handleEnterDemo}>
+            <span className="rs-tile">
+              <RemoteStartIcon name="sample" />
+            </span>
+            <span>{t("remoteStart.sampleProject")}</span>
+            <Icon name="arrowR" cls="sm" />
+          </button>
+        ) : null}
+        {installInList ? install : null}
         <button
           type="button"
           className="rs-option"
@@ -343,17 +391,9 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
             <Icon name="copy" cls="sm" />
           </button>
         ) : null}
-        {demoMode && !demoMode.active ? (
-          <button type="button" className="rs-option" data-act="remote-enter-demo" onClick={handleEnterDemo}>
-            <span className="rs-tile">
-              <RemoteStartIcon name="sample" />
-            </span>
-            <span>{t("remoteStart.sampleProject")}</span>
-            <Icon name="arrowR" cls="sm" />
-          </button>
-        ) : null}
         <CloudSandboxCard />
       </div>
+      {localStart}
 
       <footer className="rs-links">
         <button
@@ -392,7 +432,13 @@ export function RemoteStartSurface({ variant }: RemoteStartSurfaceProps) {
           </button>
         ) : null}
       </footer>
-    </>
+    </div>
+  );
+  const content = (
+    <div className="rs-layout">
+      {hero}
+      {paths}
+    </div>
   );
 
   if (isMobileVariant) {

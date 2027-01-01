@@ -1,6 +1,9 @@
 // Tier-4 frosted glass modal for rich in-app preview of ANY Companion artifact:
 // Images, PDF, Video, Audio, Markdown (with Mermaid/KaTeX/TOC), HTML sandbox, Office (DOCX/XLSX/PPTX),
 // CSV/TSV tables, JSON trees, and syntax-highlighted Source/Plain text.
+
+import { fileRevealItems, resolveLocalWorkspaceFilePath } from "../model/file-reveal.ts";
+import { RevealFileButton } from "../workbench/rich/FileActions.tsx";
 import "../workbench/preview/preview.css";
 import { type CompanionArtifact, companionFsWorkspaceId } from "@ramulus/core";
 import { Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
@@ -25,6 +28,7 @@ import {
   SourcePreview,
 } from "../workbench/preview/lazy-previews.ts";
 import { parseMarkdownDocument } from "../workbench/preview/markdown-doc.ts";
+import { fullscreenElement } from "../workbench/preview/video-fullscreen.ts";
 import { formatImageBytes } from "../workbench/rich/image-format.ts";
 import {
   canCopyFileNatively,
@@ -33,6 +37,8 @@ import {
   resolveDownloadFilename,
   saveMediaFile,
 } from "../workbench/rich/media-actions.ts";
+
+import { visibleArtifactBlob } from "./use-companion.ts";
 
 export type CompanionArtifactPreviewKind =
   | "image"
@@ -128,7 +134,9 @@ export function classifyCompanionArtifactPreview(
   ) {
     return "csv";
   }
-  if (mime === "application/json" || ext === "json" || ext === "jsonl") return "json";
+  if (ext === "jsonl" || ext === "ndjson" || mime === "application/x-ndjson" || mime === "application/jsonl")
+    return "code";
+  if (mime === "application/json" || ext === "json") return "json";
   if (mime === "image/svg+xml" || mime.startsWith("text/") || CODE_EXTS.has(ext)) return "code";
   return "binary";
 }
@@ -165,12 +173,11 @@ export interface CompanionArtifactPreviewModalProps {
   onJumpToMessage?: ((messageId: string) => void) | undefined;
 }
 
-export function CompanionArtifactPreviewModal({
-  companionId,
-  artifact,
-  onClose,
-  onJumpToMessage,
-}: CompanionArtifactPreviewModalProps) {
+export function CompanionArtifactPreviewModal(props: CompanionArtifactPreviewModalProps) {
+  return <ArtifactPreview key={JSON.stringify([props.companionId, props.artifact?.artifactId])} {...props} />;
+}
+
+function ArtifactPreview({ companionId, artifact, onClose, onJumpToMessage }: CompanionArtifactPreviewModalProps) {
   const t = useT();
   const shell = useContext(ShellContext);
   const host = useHostStore();
@@ -188,77 +195,86 @@ export function CompanionArtifactPreviewModal({
   const kind = useMemo(() => (artifact ? classifyCompanionArtifactPreview(artifact) : null), [artifact]);
   const needsText = kind === "markdown" || kind === "html" || kind === "csv" || kind === "json" || kind === "code";
 
-  const loadArtifact = useCallback(() => {
-    activeLoadRef.current?.abort();
-    activeLoadRef.current = null;
-    if (!artifact || !kind) {
+  const loadArtifact = useCallback(
+    (refresh = false) => {
+      activeLoadRef.current?.abort();
+      activeLoadRef.current = null;
+      if (!artifact || !kind) {
+        setBlob(null);
+        setBlobUrl(null);
+        setRangePdfSize(null);
+        setTextContent(null);
+        setError(null);
+        return;
+      }
+      const ac = new AbortController();
+      let active = true;
+      let createdUrl: string | null = null;
       setBlob(null);
       setBlobUrl(null);
       setRangePdfSize(null);
       setTextContent(null);
       setError(null);
-      return;
-    }
-    const ac = new AbortController();
-    let active = true;
-    let createdUrl: string | null = null;
-    setBlob(null);
-    setBlobUrl(null);
-    setRangePdfSize(null);
-    setTextContent(null);
-    setError(null);
 
-    const cleanup = () => {
-      active = false;
-      ac.abort();
-      if (createdUrl) {
+      const cleanup = () => {
+        active = false;
+        ac.abort();
+        if (createdUrl) {
+          try {
+            URL.revokeObjectURL(createdUrl);
+          } catch {
+            // ignore
+          }
+          createdUrl = null;
+        }
+      };
+      activeLoadRef.current = { abort: cleanup };
+
+      const isRelayRoute = (host.routeKindForResource?.(companionId) ?? host.client.getRouteKind?.()) === "relay";
+      if (
+        kind === "pdf" &&
+        isRelayRoute &&
+        artifact.sizeBytes > 0 &&
+        typeof host.client.companion?.artifactRange === "function"
+      ) {
+        setRangePdfSize(artifact.sizeBytes);
+        return;
+      }
+
+      const run = async () => {
         try {
-          URL.revokeObjectURL(createdUrl);
-        } catch {
-          // ignore
-        }
-        createdUrl = null;
-      }
-    };
-    activeLoadRef.current = { abort: cleanup };
-
-    const isRelayRoute = (host.routeKindForResource?.(companionId) ?? host.client.getRouteKind?.()) === "relay";
-    if (
-      kind === "pdf" &&
-      isRelayRoute &&
-      artifact.sizeBytes > 0 &&
-      typeof host.client.companion?.artifactRange === "function"
-    ) {
-      setRangePdfSize(artifact.sizeBytes);
-      return;
-    }
-
-    const run = async () => {
-      try {
-        if (!host.client.companion) throw new Error("companion_client_unavailable");
-        const loaded = await host.client.companion.artifact(companionId, artifact.artifactId, {
-          variant: "full",
-          signal: ac.signal,
-        });
-        if (!active || ac.signal.aborted) return;
-        setBlob(loaded);
-        if (typeof URL.createObjectURL === "function") {
-          createdUrl = URL.createObjectURL(loaded);
-          setBlobUrl(createdUrl);
-        }
-        if (needsText) {
-          const txt = await loaded.text();
+          if (!host.client.companion) throw new Error("companion_client_unavailable");
+          const cached = refresh ? undefined : visibleArtifactBlob(host, companionId, artifact.artifactId);
+          const loaded =
+            cached?.size === artifact.sizeBytes
+              ? cached
+              : await host.client.companion.artifact(companionId, artifact.artifactId, {
+                  variant: "full",
+                  expectedSize: artifact.sizeBytes,
+                  signal: ac.signal,
+                });
           if (!active || ac.signal.aborted) return;
-          setTextContent(txt);
+          if (loaded.size !== artifact.sizeBytes) throw new Error(t("file.error"));
+          setBlob(loaded);
+          if (typeof URL.createObjectURL === "function") {
+            createdUrl = URL.createObjectURL(loaded);
+            setBlobUrl(createdUrl);
+          }
+          if (needsText) {
+            const txt = await loaded.text();
+            if (!active || ac.signal.aborted) return;
+            setTextContent(txt);
+          }
+        } catch (err: unknown) {
+          if (!active || ac.signal.aborted) return;
+          setError(formatUserError(err, t));
         }
-      } catch (err: unknown) {
-        if (!active || ac.signal.aborted) return;
-        setError(formatUserError(err, t));
-      }
-    };
+      };
 
-    void run();
-  }, [artifact, host, kind, needsText, companionId, t]);
+      void run();
+    },
+    [artifact, host, kind, needsText, companionId, t],
+  );
 
   useEffect(() => {
     loadArtifact();
@@ -271,14 +287,19 @@ export function CompanionArtifactPreviewModal({
   useEffect(() => {
     if (!artifact) return;
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented && !overlays.hasOverlay()) {
+        if (
+          fullscreenElement(document)?.matches(".preview-video-shell") ||
+          document.querySelector(".img-lightbox, [data-media-preview-modal=true], .genui-modal")
+        )
+          return;
         e.preventDefault();
         onClose();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [artifact, onClose]);
+  }, [artifact, onClose, overlays]);
 
   const parsedMd = useMemo(() => {
     if (kind !== "markdown" || textContent === null) return null;
@@ -292,11 +313,12 @@ export function CompanionArtifactPreviewModal({
       reader(companionId, artifact.artifactId, range, signal);
   }, [artifact, host.client.companion?.artifactRange, kind, companionId]);
 
-  const retry = loadArtifact;
+  const retry = () => loadArtifact(true);
 
   if (!artifact || !kind || typeof document === "undefined") return null;
 
   const wsId = companionFsWorkspaceId(companionId);
+  const revealPath = resolveLocalWorkspaceFilePath(host, wsId, artifact.sourceRelPath);
   const path = artifact.sourceRelPath || artifact.name;
   const canDownload = Boolean(blob || blobUrl || rangePdfSize !== null || host.client.companion);
   const downloadFilename = resolveDownloadFilename({
@@ -308,7 +330,10 @@ export function CompanionArtifactPreviewModal({
   const loadFullArtifactBlob = async (): Promise<Blob | null> => {
     if (blob) return blob;
     if (host.client.companion) {
-      return host.client.companion.artifact(companionId, artifact.artifactId, { variant: "full" });
+      return host.client.companion.artifact(companionId, artifact.artifactId, {
+        variant: "full",
+        expectedSize: artifact.sizeBytes,
+      });
     }
     return null;
   };
@@ -345,7 +370,8 @@ export function CompanionArtifactPreviewModal({
   const openMoreMenu = () => {
     if (!moreRef.current) return;
     const extra = headerHost.getMenuItems();
-    const extraActions: MenuItem[] = [];
+    const extraActions: MenuItem[] =
+      shell && artifact.sourceRelPath ? fileRevealItems(shell, wsId, artifact.sourceRelPath) : [];
     if (artifact.messageId && onJumpToMessage) {
       extraActions.push({
         label: t("companion.artifact.jumpMessage"),
@@ -385,7 +411,11 @@ export function CompanionArtifactPreviewModal({
     if (items.length > 0) overlays.menu(moreRef.current, items, { align: "end" });
   };
   const showMore =
-    headerHost.hasMenuItems || Boolean(artifact.messageId && onJumpToMessage) || canCopyFile || canSaveAs;
+    headerHost.hasMenuItems ||
+    Boolean(revealPath && shell?.platform.revealPath) ||
+    Boolean(artifact.messageId && onJumpToMessage) ||
+    canCopyFile ||
+    canSaveAs;
 
   return createPortal(
     <PreviewHeaderProvider value={headerHost.contextValue}>
@@ -426,6 +456,7 @@ export function CompanionArtifactPreviewModal({
                 <Icon name="download" cls="sm" />
               </button>
             ) : null}
+            <RevealFileButton t={t} platform={shell?.platform} path={revealPath} />
             {showMore ? (
               <button
                 ref={moreRef}

@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, Semaphore};
 
 use crate::cursor_shape::{ResizeAxis, SystemCursorShape};
 use crate::pointer_shape::{pointer_shape_backend, ScreenRect};
+use crate::recording::StudioRecordingGuard;
 use crate::stream_engine::{StreamConfigUpdate, StreamEngine, StreamEngineEvent, StreamOpenInfo, StreamOpenParams};
 
 pub const CONTROL_MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -82,6 +83,10 @@ pub struct DaemonMediaCapabilities {
     pub browser_media: bool,
     pub input_fast_path: bool,
     pub relay_mux: bool,
+    #[serde(default)]
+    pub relay_mux_bridge_auth: bool,
+    #[serde(default)]
+    pub relay_mux_probe: bool,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -92,7 +97,15 @@ pub struct DaemonCapabilities {
     #[serde(default)]
     pub studio_recording: bool,
     #[serde(default)]
+    pub studio_display_geometry: bool,
+    #[serde(default)]
+    pub studio_microphone_selection: bool,
+    #[serde(default)]
     pub studio_cursor_events: bool,
+    #[serde(default)]
+    pub separate_cursor_targets: Vec<String>,
+    #[serde(default)]
+    pub studio_shortcut_hints: bool,
     #[serde(default)]
     pub studio_application_audio: bool,
     /// Targeted video passes through the same privacy policy as preview.
@@ -114,6 +127,8 @@ pub struct DaemonCapabilities {
     pub ai_vision_tap: bool,
     #[serde(default)]
     pub scoped_vision_frames: bool,
+    #[serde(default)]
+    pub focused_window: bool,
     #[serde(default)]
     pub ax_prune_v2: bool,
 }
@@ -137,6 +152,18 @@ pub struct PermissionsStatusResult {
     pub screen_recording: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart_required: bool,
+}
+
+/// No title, position, pixels or accessibility data on this read-only path.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusedWindow {
+    pub pid: i32,
+    pub window_id: u32,
+    pub app_name: String,
+    pub geometry_epoch: u32,
+    pub width: u16,
+    pub height: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -391,6 +418,9 @@ pub trait IpcV2Backend: Send + Sync {
     async fn permissions_status(&self) -> PermissionsStatusResult;
     async fn permissions_request(&self) -> Result<PermissionsStatusResult, RpcError>;
     async fn targets_list(&self) -> Result<Vec<TargetSummary>, RpcError>;
+    async fn focused_window(&self, _pid: i32, _window_id: u32) -> Result<Option<FocusedWindow>, RpcError> {
+        Err(RpcError::method_not_found("targets.focusedWindow"))
+    }
     async fn resolve_target_bounds(&self, target_id: Option<&str>) -> Result<(TargetBounds, u32), RpcError>;
     async fn display_windows(&self, _display_id: u32) -> Result<Value, RpcError> {
         Ok(serde_json::json!({ "windows": [] }))
@@ -475,6 +505,9 @@ pub trait IpcV2Backend: Send + Sync {
     async fn media_relay_configure(&self, _params: Value) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("media.relay.configure"))
     }
+    async fn media_relay_probe(&self, _params: Value) -> Result<Value, RpcError> {
+        Err(RpcError::method_not_found("media.relay.probe"))
+    }
     async fn media_relay_status(&self, _params: Value) -> Result<Value, RpcError> {
         Err(RpcError::method_not_found("media.relay.status"))
     }
@@ -527,6 +560,9 @@ pub enum SessionInputKind {
 
 struct SessionInputOp {
     kind: SessionInputKind,
+    // The socket reader enqueues before dispatch_rpc. Keep the protected
+    // Live envelope with the input through that same FIFO.
+    live: Option<Value>,
     reply_tx: oneshot::Sender<Result<Value, RpcError>>,
 }
 
@@ -548,11 +584,12 @@ impl SessionInputQueue {
         // Coalesce back-to-back pure pointer moves for the same target & actor so
         // rapid 120Hz mouse motion never builds latency ahead of clicks/keys.
         if let SessionInputKind::Pointer(ref incoming) = op.kind {
-            if incoming.action == "move" {
+            if incoming.action == "move" && op.live.is_none() {
                 let can_coalesce = matches!(
                     q.back(),
                     Some(SessionInputOp {
                         kind: SessionInputKind::Pointer(prev),
+                        live: None,
                         ..
                     }) if prev.action == "move"
                         && prev.target_id == incoming.target_id
@@ -864,6 +901,15 @@ impl IpcV2Server {
         queue_key: String,
         kind: SessionInputKind,
     ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError> {
+        self.enqueue_input(queue_key, kind, None)
+    }
+
+    fn enqueue_input(
+        self: &Arc<Self>,
+        queue_key: String,
+        kind: SessionInputKind,
+        live: Option<Value>,
+    ) -> Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError> {
         let queue = {
             let mut queues = self.input_queues.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(existing) = queues.get(&queue_key) {
@@ -882,7 +928,7 @@ impl IpcV2Server {
         };
 
         let (reply_tx, reply_rx) = oneshot::channel();
-        queue.enqueue(SessionInputOp { kind, reply_tx })?;
+        queue.enqueue(SessionInputOp { kind, live, reply_tx })?;
         Ok(reply_rx)
     }
 
@@ -902,45 +948,25 @@ impl IpcV2Server {
         method: &str,
         params: &Value,
     ) -> Option<Result<oneshot::Receiver<Result<Value, RpcError>>, RpcError>> {
-        match method {
-            "input.pointer" => Some(
-                serde_json::from_value::<InputPointerParams>(params.clone())
-                    .map_err(|e| RpcError::invalid_params(format!("invalid input.pointer params: {e}")))
-                    .and_then(|pointer| {
-                        let queue_key = pointer
-                            .session_id
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| pointer.target_id.clone());
-                        self.enqueue_session_input_rx(queue_key, SessionInputKind::Pointer(pointer))
-                    }),
-            ),
-            "input.key" => Some(
-                serde_json::from_value::<InputKeyParams>(params.clone())
-                    .map_err(|e| RpcError::invalid_params(format!("invalid input.key params: {e}")))
-                    .and_then(|key_params| {
-                        let queue_key = key_params
-                            .session_id
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| key_params.target_id.clone());
-                        self.enqueue_session_input_rx(queue_key, SessionInputKind::Key(key_params))
-                    }),
-            ),
-            "input.text" => Some(
-                serde_json::from_value::<InputTextParams>(params.clone())
-                    .map_err(|e| RpcError::invalid_params(format!("invalid input.text params: {e}")))
-                    .and_then(|text_params| {
-                        let queue_key = text_params
-                            .session_id
-                            .clone()
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or_else(|| text_params.target_id.clone());
-                        self.enqueue_session_input_rx(queue_key, SessionInputKind::Text(text_params))
-                    }),
-            ),
-            _ => None,
-        }
+        let kind = match method {
+            "input.pointer" => serde_json::from_value(params.clone()).map(SessionInputKind::Pointer),
+            "input.key" => serde_json::from_value(params.clone()).map(SessionInputKind::Key),
+            "input.text" => serde_json::from_value(params.clone()).map(SessionInputKind::Text),
+            _ => return None,
+        };
+        Some(
+            kind.map_err(|e| RpcError::invalid_params(format!("invalid {method} params: {e}")))
+                .and_then(|kind| {
+                    let (session, target) = match &kind {
+                        SessionInputKind::Pointer(p) => (&p.session_id, &p.target_id),
+                        SessionInputKind::Key(p) => (&p.session_id, &p.target_id),
+                        SessionInputKind::Text(p) => (&p.session_id, &p.target_id),
+                    };
+                    let key = session.as_ref().filter(|s| !s.is_empty()).unwrap_or(target).clone();
+                    let live = ordered_live_input(&kind, params)?;
+                    self.enqueue_input(key, kind, live)
+                }),
+        )
     }
 
     async fn run_session_input_worker(self: Arc<Self>, queue_key: String, queue: Arc<SessionInputQueue>) {
@@ -990,7 +1016,11 @@ impl IpcV2Server {
                         "drag" => "drag",
                         _ => "move",
                     };
-                    match self.backend.input_pointer(pointer).await {
+                    let result = match op.live {
+                        Some(params) => self.backend.live_act_and_observe(params).await,
+                        None => self.backend.input_pointer(pointer).await,
+                    };
+                    match result {
                         Ok(result) => {
                             self.emit_cursor_pose_throttled(
                                 &session_id,
@@ -1006,8 +1036,14 @@ impl IpcV2Server {
                         Err(err) => Err(err),
                     }
                 }
-                SessionInputKind::Key(key_params) => self.backend.input_key(key_params).await,
-                SessionInputKind::Text(text_params) => self.backend.input_text(text_params).await,
+                SessionInputKind::Key(key_params) => match op.live {
+                    Some(params) => self.backend.live_act_and_observe(params).await,
+                    None => self.backend.input_key(key_params).await,
+                },
+                SessionInputKind::Text(text_params) => match op.live {
+                    Some(params) => self.backend.live_act_and_observe(params).await,
+                    None => self.backend.input_text(text_params).await,
+                },
             };
             let _ = op.reply_tx.send(outcome);
         }
@@ -1072,6 +1108,21 @@ impl IpcV2Server {
                     targets.retain(|t| t.display_id == Some(did));
                 }
                 Ok(json!({ "targets": targets, "geometryEpoch": geometry_epoch }))
+            }
+            "targets.focusedWindow" => {
+                let pid = params
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| i32::try_from(id).ok())
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| RpcError::invalid_params("pid is required"))?;
+                let window_id = params
+                    .get("windowId")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| u32::try_from(id).ok())
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| RpcError::invalid_params("windowId is required"))?;
+                Ok(json!(self.backend.focused_window(pid, window_id).await?))
             }
             "targets.subscribe" => {
                 targets_subscribed.store(true, Ordering::Release);
@@ -1289,6 +1340,7 @@ impl IpcV2Server {
             "media.lease.revoke" => self.backend.media_lease_revoke(params).await,
             "media.relay.configure" => self.backend.media_relay_configure(params).await,
             "media.relay.status" => self.backend.media_relay_status(params).await,
+            "media.relay.probe" => self.backend.media_relay_probe(params).await,
             "privacy.blackout.sync" => self.backend.privacy_blackout_sync(params).await,
             "overlay.annotations.upsert" => self.backend.overlay_annotations_upsert(params).await,
             "overlay.annotations.clear" => self.backend.overlay_annotations_clear(params).await,
@@ -1297,6 +1349,36 @@ impl IpcV2Server {
             _ => Err(RpcError::method_not_found(method)),
         }
     }
+}
+
+// A Host with its own observation pump explicitly requests no extra
+// capture. Keep the legacy input path for viewers, unanchored gestures
+// and older Hosts. Forward only typed fields, never action overrides or
+// permission flags from the raw request.
+fn ordered_live_input(kind: &SessionInputKind, params: &Value) -> Result<Option<Value>, RpcError> {
+    if params.get("actorKind").and_then(Value::as_str) != Some("agent")
+        || params.pointer("/observeAfter/mode").and_then(Value::as_str) != Some("none")
+        || params.get("observedFrameSeq").is_none()
+    {
+        return Ok(None);
+    }
+    let seq = params["observedFrameSeq"]
+        .as_u64()
+        .ok_or_else(|| RpcError::invalid_params("Invalid Live frame"))?;
+    let epoch = params["expectedGeometryEpoch"]
+        .as_u64()
+        .and_then(|v| u32::try_from(v).ok())
+        .ok_or_else(|| RpcError::invalid_params("Invalid Live geometry"))?;
+    let mut live = match kind {
+        SessionInputKind::Pointer(p) => serde_json::to_value(p),
+        SessionInputKind::Key(p) => serde_json::to_value(p),
+        SessionInputKind::Text(p) => serde_json::to_value(p),
+    }
+    .map_err(|e| RpcError::invalid_params(e.to_string()))?;
+    live["observedFrameSeq"] = json!(seq);
+    live["expectedGeometryEpoch"] = json!(epoch);
+    live["observeAfter"] = json!({"mode":"none"});
+    Ok(Some(live))
 }
 
 /// Returns true when an `input.{pointer,key,text}` RPC carries frame-anchor
@@ -1592,6 +1674,7 @@ fn jsonrpc_notify_bytes(notification: &RpcNotification) -> Vec<u8> {
 struct ControlReply {
     bytes: Vec<u8>,
     pending_open: Option<(Arc<StreamEngine>, String)>,
+    pending_studio: Option<StudioRecordingGuard>,
 }
 
 impl From<Vec<u8>> for ControlReply {
@@ -1599,6 +1682,7 @@ impl From<Vec<u8>> for ControlReply {
         Self {
             bytes,
             pending_open: None,
+            pending_studio: None,
         }
     }
 }
@@ -1673,11 +1757,22 @@ where
 
     // Writer task: serializes outgoing responses & server notifications cleanly.
     let writer_task = tokio::spawn(async move {
+        let mut studio: Option<StudioRecordingGuard> = None;
         while let Some(mut reply) = out_rx.recv().await {
             if write_control_frame(&mut writer, &reply.bytes).await.is_err() {
                 break;
             }
             reply.pending_open = None;
+            // The Host forgets active recordings on IPC loss. Hold ownership
+            // until disconnect, even when the write reached the kernel.
+            if let Some(started) = reply.pending_studio.take() {
+                if studio
+                    .as_ref()
+                    .is_none_or(|active| active.generation < started.generation)
+                {
+                    studio = Some(started);
+                }
+            }
         }
     });
 
@@ -1758,7 +1853,13 @@ where
                 continue;
             }
             // A notification cannot receive or later close its new stream.
-            if method == "stream.open" {
+            if method == "stream.open"
+                || (method == "agent.tool"
+                    && params["name"] == "start_recording"
+                    && params
+                        .pointer("/args/video_options/studio")
+                        .is_some_and(Value::is_object))
+            {
                 continue;
             }
             // One-way notification from client; enqueue ordered input synchronously
@@ -1793,11 +1894,22 @@ where
         {
             let mut guard = in_flight.lock().await;
             let handle = tokio::spawn(async move {
+                let mut pending_studio = None;
                 let outcome = match ordered_input {
                     Some(Ok(rx)) => rx
                         .await
                         .unwrap_or_else(|_| Err(RpcError::internal("session input worker terminated"))),
                     Some(Err(err)) => Err(err),
+                    None if m == "agent.tool" && params["name"] == "start_recording" => {
+                        let (result, guard) = StudioRecordingGuard::scope(srv.dispatch_rpc(&m, params, &flag)).await;
+                        if result
+                            .as_ref()
+                            .is_ok_and(|v| v["structuredContent"]["recording"] == true && v["isError"] != true)
+                        {
+                            pending_studio = guard;
+                        }
+                        result
+                    }
                     None => srv.dispatch_rpc(&m, params, &flag).await,
                 };
                 // Arm the guard before yielding to a concurrent cancel/disconnect.
@@ -1816,6 +1928,7 @@ where
                         Err(err) => jsonrpc_err_bytes(id_for_task, err),
                     },
                     pending_open,
+                    pending_studio,
                 };
                 // Keep the request cancellable while the writer queue is full.
                 let permit = tx.reserve().await;
@@ -1903,12 +2016,23 @@ mod tests {
                 encoders: vec!["videotoolbox".into()],
                 capabilities: DaemonCapabilities {
                     targeted_recording: true,
+                    focused_window: true,
                     pointer_shape: true,
                     background_input: true,
                     media: None,
                     ..DaemonCapabilities::default()
                 },
             }
+        }
+        async fn focused_window(&self, pid: i32, window_id: u32) -> Result<Option<FocusedWindow>, RpcError> {
+            Ok((pid == 30 && window_id == 42).then(|| FocusedWindow {
+                pid,
+                window_id,
+                app_name: "Notes".into(),
+                geometry_epoch: 5,
+                width: 640,
+                height: 480,
+            }))
         }
         async fn configure(&self, params: Value) -> Result<Value, RpcError> {
             Ok(json!({ "configured": true, "params": params }))
@@ -2113,6 +2237,34 @@ mod tests {
                 return msg;
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn focused_window_requires_a_specific_owner_and_only_returns_geometry() {
+        let (engine, _starts) = gated_engine();
+        let mut client = control(&engine, 8192);
+        request(&mut client, 1, "daemon.hello", json!({})).await;
+        assert_eq!(
+            reply(&mut client, 1).await["result"]["capabilities"]["focusedWindow"],
+            true
+        );
+        for invalid in [
+            json!({}),
+            json!({"pid":0,"windowId":42}),
+            json!({"pid":30,"windowId":4294967296u64}),
+        ] {
+            request(&mut client, 2, "targets.focusedWindow", invalid).await;
+            assert_eq!(reply(&mut client, 2).await["error"]["code"], -32602);
+        }
+        request(&mut client, 3, "targets.focusedWindow", json!({"pid":31,"windowId":42})).await;
+        assert!(reply(&mut client, 3).await["result"].is_null());
+        request(&mut client, 4, "targets.focusedWindow", json!({"pid":30,"windowId":42})).await;
+        assert_eq!(
+            reply(&mut client, 4).await["result"],
+            json!({
+                "pid":30,"windowId":42,"appName":"Notes","geometryEpoch":5,"width":640,"height":480,
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -2576,6 +2728,18 @@ mod tests {
                     1,
                 ))
             }
+            async fn live_act_and_observe(&self, params: Value) -> Result<Value, RpcError> {
+                assert_eq!(params["expectedGeometryEpoch"], 1);
+                assert_eq!(params["observeAfter"]["mode"], "none");
+                assert_eq!(params["action"], "move");
+                assert!(params.get("allowSecureField").is_none());
+                assert!(params.get("kind").is_none());
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("live:{}", params["observedFrameSeq"]));
+                Ok(json!({"ok":true}))
+            }
             async fn input_pointer(&self, params: InputPointerParams) -> Result<Value, RpcError> {
                 tokio::time::sleep(Duration::from_millis(12)).await;
                 self.log
@@ -2614,6 +2778,21 @@ mod tests {
             (5u64, "up", 0.40),
         ];
         for (id, action, nx) in events {
+            if action == "up" {
+                for seq in [6, 7] {
+                    let live = serde_json::to_vec(&json!({
+                        "jsonrpc":"2.0","id":seq,"method":"input.pointer",
+                        "params":{
+                            "targetId":"display:1","sessionId":"s-pipe","actorKind":"agent",
+                            "geometryEpoch":1,"expectedGeometryEpoch":1,"observedFrameSeq":seq,
+                            "observeAfter":{"mode":"none"},"action":"move","nx":0.4,"ny":0.5,
+                            "kind":"click","allowSecureField":true
+                        }
+                    }))
+                    .unwrap();
+                    write_control_frame(&mut cw, &live).await.unwrap();
+                }
+            }
             let msg = serde_json::to_vec(&json!({
                 "jsonrpc": "2.0",
                 "id": id,
@@ -2632,7 +2811,7 @@ mod tests {
         }
 
         let mut received_ids = Vec::new();
-        while received_ids.len() < 5 {
+        while received_ids.len() < 7 {
             let frame: Value = serde_json::from_slice(
                 &tokio::time::timeout(Duration::from_secs(2), read_control_frame(&mut cr))
                     .await
@@ -2646,14 +2825,15 @@ mod tests {
             }
         }
         received_ids.sort();
-        assert_eq!(received_ids, vec![1, 2, 3, 4, 5]);
+        assert_eq!(received_ids, vec![1, 2, 3, 4, 5, 6, 7]);
 
         let recorded = log.lock().unwrap().clone();
         assert_eq!(recorded.first().map(String::as_str), Some("down:0.10"));
         assert_eq!(recorded.last().map(String::as_str), Some("up:0.40"));
         // Consecutive moves while `down` was running collapse to the latest move (`0.40`).
         assert!(recorded.contains(&"move:0.40".to_owned()));
-        assert!(recorded.len() <= 4, "expected move coalescing, got {recorded:?}");
+        assert_eq!(&recorded[recorded.len() - 3..], &["live:6", "live:7", "up:0.40"]);
+        assert!(recorded.len() <= 6, "expected move coalescing, got {recorded:?}");
 
         drop(cw);
         drop(cr);

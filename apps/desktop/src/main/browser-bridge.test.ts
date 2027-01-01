@@ -1,3 +1,5 @@
+import { EventEmitter, once } from "node:events";
+import type { WebContents } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 interface FakeWindowRecord {
@@ -12,6 +14,7 @@ interface FakeWindowRecord {
   width: number;
   height: number;
   destroyCalls: number;
+  paintWhenInitiallyHidden: boolean;
   initialBackgroundThrottling: boolean | undefined;
   backgroundThrottling: boolean;
   throttlingHistory: boolean[];
@@ -26,6 +29,7 @@ const mockState = vi.hoisted(() => {
   let hangDebuggerBeforeNav = true;
   let hangDebuggerAlways = false;
   let blockLoadUrl: ((url: string) => Promise<void>) | null = null;
+  let repaint: (() => Promise<void>) | null = null;
   const webRequestCounters = {
     onBeforeRequest: 0,
     onSendHeaders: 0,
@@ -138,6 +142,11 @@ const mockState = vi.hoisted(() => {
 
     setZoomFactor(): void {}
 
+    getBackgroundThrottling(): boolean {
+      this.rec.events.push("getBackgroundThrottling");
+      return this.rec.backgroundThrottling;
+    }
+
     setBackgroundThrottling(allowed: boolean): void {
       this.rec.backgroundThrottling = allowed;
       this.rec.throttlingHistory.push(allowed);
@@ -170,12 +179,13 @@ const mockState = vi.hoisted(() => {
       this.rec.insertedTexts.push(text);
     }
 
-    async capturePage(): Promise<{
+    async capturePage(rect?: { width: number; height: number }): Promise<{
       getSize: () => { width: number; height: number };
       resize: (opts: { width?: number; height?: number }) => unknown;
       toJPEG: () => Buffer;
       toPNG: () => Buffer;
     }> {
+      this.rec.events.push(rect ? `readback:${rect.width}x${rect.height}` : "capturePage");
       const makeImg = (w: number, h: number) => ({
         getSize: () => ({ width: w, height: h }),
         resize: (opts: { width?: number; height?: number }) => {
@@ -191,6 +201,10 @@ const mockState = vi.hoisted(() => {
     async executeJavaScriptInIsolatedWorld(_worldId: number, scripts: Array<{ code: string }>): Promise<unknown> {
       const code = scripts[0]?.code ?? "";
       this.rec.events.push("executeJavaScriptInIsolatedWorld");
+      if (code.includes("requestAnimationFrame")) {
+        this.rec.events.push("repaint");
+        await repaint?.();
+      }
       const m = /colorScheme = "([^"]*)"/.exec(code);
       if (m) this.rec.colorSchemeFallback = m[1] ?? "";
       return null;
@@ -201,7 +215,14 @@ const mockState = vi.hoisted(() => {
     readonly webContents: FakeWebContents;
     private readonly rec: FakeWindowRecord;
 
-    constructor(opts: { width?: number; height?: number; webPreferences?: { backgroundThrottling?: boolean } } = {}) {
+    constructor(
+      opts: {
+        width?: number;
+        height?: number;
+        paintWhenInitiallyHidden?: boolean;
+        webPreferences?: { backgroundThrottling?: boolean };
+      } = {},
+    ) {
       super();
       const initialThrottling = opts.webPreferences?.backgroundThrottling;
       const rec: FakeWindowRecord = {
@@ -216,6 +237,7 @@ const mockState = vi.hoisted(() => {
         width: opts.width ?? 1280,
         height: opts.height ?? 800,
         destroyCalls: 0,
+        paintWhenInitiallyHidden: opts.paintWhenInitiallyHidden ?? true,
         initialBackgroundThrottling: initialThrottling,
         backgroundThrottling: initialThrottling ?? true,
         throttlingHistory: [],
@@ -250,14 +272,20 @@ const mockState = vi.hoisted(() => {
   return {
     windows,
     FakeBrowserWindow,
+    registerPreloadScript: vi.fn(),
     webRequestCounters,
     reset() {
+      this.registerPreloadScript.mockClear();
       windows.length = 0;
       hangDebuggerBeforeNav = true;
       hangDebuggerAlways = false;
       blockLoadUrl = null;
+      repaint = null;
       webRequestCounters.onBeforeRequest = 0;
       webRequestCounters.onSendHeaders = 0;
+    },
+    onRepaint(callback: () => Promise<void>) {
+      repaint = callback;
     },
     setHangDebuggerAlways(v: boolean) {
       hangDebuggerAlways = v;
@@ -272,6 +300,7 @@ vi.mock("electron", () => ({
   BrowserWindow: mockState.FakeBrowserWindow,
   session: {
     fromPartition: () => ({
+      registerPreloadScript: mockState.registerPreloadScript,
       webRequest: {
         onBeforeRequest: () => {
           mockState.webRequestCounters.onBeforeRequest += 1;
@@ -316,6 +345,49 @@ async function postBridge(
 }
 
 describe("Desktop Browser Live Bridge", () => {
+  it("releases a quiet subscription before first paint and after repeated reconnects", async () => {
+    const image = { getSize: () => ({ width: 1280, height: 800 }), toJPEG: () => Buffer.from("frame") };
+    const wc = Object.assign(new EventEmitter(), {
+      id: 91,
+      isDestroyed: () => false,
+      isOffscreen: () => true,
+      setFrameRate: vi.fn(),
+      startPainting: vi.fn(),
+      stopPainting: () => wc.emit("stopped"),
+      invalidate: vi.fn(),
+      capturePage: vi.fn(async () => image),
+    });
+    wc.capturePage.mockImplementationOnce(() => new Promise(() => {}));
+    activeBridge = await startDesktopBrowserBridge({ getBoundGuest: () => wc as unknown as WebContents });
+    const body = { sessionId: "br-quiet" };
+    for (let cycle = 0; cycle < 12; cycle++) {
+      const controller = new AbortController();
+      const response = await postBridge(activeBridge, "/session/stream", body, controller.signal);
+      expect(response.status).toBe(200);
+      const reader = response.body!.getReader();
+      if (cycle) expect((await reader.read()).value?.length).toBeGreaterThan(0);
+      const stopped = once(wc, "stopped");
+      controller.abort();
+      await reader.cancel().catch(() => {});
+      await stopped;
+      expect(wc.listenerCount("destroyed")).toBe(1); // The page instrumentation survives.
+      expect(wc.listenerCount("paint")).toBe(0);
+    }
+  });
+
+  it("redacts internal exceptions while retaining the detached-session recovery signal", async () => {
+    const guest = vi
+      .fn()
+      .mockImplementationOnce(() => {
+        throw new Error("private driver details");
+      })
+      .mockReturnValue(null);
+    activeBridge = await startDesktopBrowserBridge({ getBoundGuest: guest });
+    const snapshot = () => postBridge(activeBridge!, "/session/snapshot", { sessionId: "br-private" });
+    expect(await (await snapshot()).json()).toEqual({ error: "Browser operation failed" });
+    expect(await (await snapshot()).json()).toEqual({ error: "Browser session is not attached" });
+  });
+
   it("initializes about:blank before Emulation.setEmulatedMedia on fresh offscreen BrowserWindow with appearance=light", async () => {
     activeBridge = await startDesktopBrowserBridge({ getBoundGuest: () => null });
 
@@ -341,6 +413,7 @@ describe("Desktop Browser Live Bridge", () => {
     expect(blankIdx).toBeGreaterThanOrEqual(0);
     expect(emuIdx).toBeGreaterThan(blankIdx);
     expect(targetIdx).toBeGreaterThan(emuIdx);
+    expect(rec!.events.some((event) => event.startsWith("readback:"))).toBe(false);
     // Re-applied after target navigation settles to survive cross-process renderer swaps.
     expect(rec!.events.lastIndexOf("debugger.sendCommand:Emulation.setEmulatedMedia")).toBeGreaterThan(targetIdx);
     expect(rec!.emulatedFeatures).toEqual([{ name: "prefers-color-scheme", value: "light" }]);
@@ -491,6 +564,7 @@ describe("Desktop Browser Live Bridge", () => {
     });
     expect(res.status).toBe(200);
     const rec = mockState.windows[0]!;
+    expect(rec.paintWhenInitiallyHidden).toBe(false);
     expect(rec.initialBackgroundThrottling).toBe(true);
     // Unthrottled while /session/ensure ran.
     expect(rec.throttlingHistory[0]).toBe(false);
@@ -508,6 +582,62 @@ describe("Desktop Browser Live Bridge", () => {
     expect(rec.throttlingHistory.filter((v) => v === false).length).toBeGreaterThanOrEqual(2);
     await new Promise((r) => setTimeout(r, 60));
     expect(rec.backgroundThrottling).toBe(true);
+  });
+
+  it("shares the first repaint on wake and falls back to native capture across navigation", async () => {
+    activeBridge = await startDesktopBrowserBridge({ getBoundGuest: () => null, offscreenActiveCooldownMs: 100 });
+    const body = { sessionId: "br-resume", url: "http://127.0.0.1:54262/app" };
+    await postBridge(activeBridge, "/session/ensure", body);
+    const rec = mockState.windows[0]!;
+    await vi.waitFor(() => expect(rec.backgroundThrottling).toBe(true));
+
+    let paint!: () => void;
+    const frame = new Promise<void>((resolve) => {
+      paint = resolve;
+    });
+    mockState.onRepaint(() => frame);
+    const shot = postBridge(activeBridge, "/session/screenshot", body);
+    await vi.waitFor(() => expect(rec.events).toContain("repaint"));
+    const wakeChecks = () => rec.events.filter((e) => e === "getBackgroundThrottling").length;
+    const initialChecks = wakeChecks();
+    const nextShot = postBridge(activeBridge, "/session/screenshot", body);
+    await vi.waitFor(() => expect(wakeChecks()).toBeGreaterThan(initialChecks));
+    expect(rec.throttlingHistory).toEqual([false, true, false]);
+    expect(rec.backgroundThrottling).toBe(false);
+    expect(rec.events.filter((event) => event.startsWith("readback:"))).toEqual(["readback:1x1"]);
+    expect(rec.events).not.toContain("capturePage");
+    paint();
+    expect((await shot).status).toBe(200);
+    expect((await nextShot).status).toBe(200);
+    expect(rec.events.filter((e) => e === "repaint" || e === "capturePage")).toEqual([
+      "repaint",
+      "capturePage",
+      "capturePage",
+    ]);
+
+    await vi.waitFor(() => expect(rec.backgroundThrottling).toBe(true));
+    mockState.onRepaint(async () => {
+      throw new Error("Execution context destroyed");
+    });
+    const snapshot = await postBridge(activeBridge, "/session/snapshot", { ...body, screenshot: "jpeg" });
+    expect(snapshot.status).toBe(200);
+    expect(rec.events.filter((event) => event === "repaint")).toHaveLength(2);
+    expect(rec.events.at(-1)).toBe("capturePage");
+  });
+
+  it("isolates the application badge before navigating an offscreen browser", async () => {
+    activeBridge = await startDesktopBrowserBridge({ getBoundGuest: () => null });
+    const response = await postBridge(activeBridge, "/session/ensure", {
+      sessionId: "br-badge",
+      profileId: "badge",
+      url: "http://127.0.0.1:54262/fixtures.html",
+    });
+    expect(response.status).toBe(200);
+    const filePath = expect.stringMatching(/browser-badging\.cjs$/);
+    expect(mockState.registerPreloadScript.mock.calls).toEqual([
+      [{ type: "frame", filePath }],
+      [{ type: "service-worker", filePath }],
+    ]);
   });
 
   it("uses non-blocking onSendHeaders (never blocking onBeforeRequest), supports native /session/input, and downscales + hashes /session/screenshot", async () => {

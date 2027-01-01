@@ -1159,21 +1159,22 @@ button.pill:active:not(:disabled) {
 }
 
 /* ── 8. Living 9-State Status Glyphs (.st) ───────────────────────────────── */
-/* Rotate the badge and offset one HTML layer. The two fixed strokes overlap
-   throughout the cycle so the combined arc length changes smoothly. */
+/* Rotate the badge and offset one HTML layer. The fixed SVG strokes overlap
+   throughout each turn. Keep the arc distinct when motion is disabled. */
 .st[data-s="running"] {
   contain: strict;
 }
 .st > .arc-tail {
+  transform: rotate(-96deg);
   position: absolute;
   inset: 0;
 }
 @media (prefers-reduced-motion: no-preference) {
   .st[data-s="running"] {
-    animation: st-orbit var(--motion-activity) linear infinite;
+    animation: var(--live-animation, st-orbit var(--motion-activity) linear infinite);
   }
   .st[data-s="running"] > .arc-tail {
-    animation: st-pursuit var(--motion-activity) ease-in-out infinite alternate;
+    animation: var(--live-animation, st-pursuit var(--motion-activity) ease-in-out infinite alternate);
   }
 }
 
@@ -1208,7 +1209,6 @@ button.pill:active:not(:disabled) {
     opacity: 0;
     pointer-events: none;
     animation: st-wait-pulse 2.2s cubic-bezier(0.22, 1, 0.36, 1) 3;
-    will-change: transform, opacity;
   }
 }
 
@@ -1236,7 +1236,7 @@ button.pill:active:not(:disabled) {
 .st[data-s="done"] .ink.chk {
   stroke-dasharray: 9;
   stroke-dashoffset: 0;
-  animation: st-chk-draw 260ms var(--ic-ease-out) both;
+  animation: st-chk-draw 260ms var(--ic-ease-out);
 }
 
 @keyframes st-chk-draw {

@@ -35,14 +35,14 @@ Phase 1 delivers three pillars across all client surfaces:
 
 ### Shell and destinations
 
-- Customizable destination rail (`Workbench`, `Computer`, `History`, `Plans`, `Spec`, `Library`), plus `Companion` item and account/host menu; ⌘1–⌘6 (and customizable shortcuts).
+- On desktop and tablet, open **Plugins** from the upper-left menu or the optional rail. Both use Workbench, Computer, History, Plans, Spec, Library and Plugins as the default order and preserve custom ordering. The sidebar switch offers Workbench and Companion. The Plugins shortcut is unbound by default. Existing ⌘1–⌘7 shortcuts retain their destinations.
 - Destination sidebar, title bar with crumb and Host chip, back/forward, sidebar toggles ⌘B / ⌘L.
 - Window groups: tabs, split right/down ⌘D / ⇧⌘D, drag to reorder/split, close group ⇧⌘W, reopen closed tabs.
 - Command palette ⌘K (with paste-any-ID/URI jump and bilingual language switching) and file mode ⌘P.
 - Four-tier responsive shell (`wide`, `medium-dock`, `medium-sheet`, `mobile` Master–Detail with draggable `BottomSheet`) across Desktop (`1440×900`), Tablet (`820×1180`), and Phone (`390×844`).
 - Six curated palettes (`neutral`, `ramulus`, `paper`, `rose`, `iris`, `slate`) plus Custom Theme Studio (OKLCH generator & share codes), light/dark/system appearances, radial View Transitions, and four-tier translucency.
 - Full Settings pages grouped under Preferences (General, Appearance, Typography, Voice, Editor & Terminal, Shortcuts), Device & Connections (Host & Connections, Pairing & Peers), AI & Capabilities (Accounts, Agents, Agent Permissions, Usage, Computer), System & Maintenance (System Doctor & Data, System Permissions), and About.
-- All destinations shipped end to end: `Workbench`, `Computer`, `History`, `Plans`, `Spec`, `Library` (Instructions, MCP servers, Skills, Profiles, Suites, Hooks, Native Sync), and `Companion`.
+- [Plugins](../architecture/plugins.md) manages a single catalog and shared installations on each Host. Workspace permissions still apply to each run. Library manages Agent plugin bundles, Instructions, MCP servers, Skills, Profiles, Suites, Hooks and Native Sync.
 
 ### Clients and i18n
 

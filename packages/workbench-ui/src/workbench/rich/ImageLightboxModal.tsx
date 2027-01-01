@@ -18,15 +18,19 @@ import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import type { SaveClientFileMode, WorkbenchPlatform } from "../../platform.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../../shell/environment.ts";
+import { canAnimateStage } from "../../shell/stage-motion.ts";
 import { resolveShortcutEvent } from "../../state/shortcuts.ts";
 import { UiContext } from "../../state/ui-store.ts";
+import { motionTime } from "../../ui/gesture-motion.ts";
 import { type MenuItem, useOverlays } from "../../ui/overlays.tsx";
 import { useHoldRepeat } from "../../ui/use-hold-repeat.ts";
 import { CopyActionButton, type PreviewZoom, stepZoom, useCopyFeedback } from "../preview/Controls.tsx";
 import type { ImageSelection, LightboxImageItem } from "./ImageLightbox.tsx";
+import { MarkupLayer, MarkupTools, markedPng, useImageMarkup } from "./ImageMarkup.tsx";
 import { ImageStage } from "./ImageStage.tsx";
 import { isUrlDecoded, markUrlDecoded, predecodeImageUrl } from "./image-decode-cache.ts";
 import { formatAspectRatio, formatImageBytes, type ImageBackdrop, type ImageSlideDirection } from "./image-format.ts";
+import { imageOriginTransform } from "./image-origin.ts";
 import {
   canCopyFileNatively,
   canSaveAsNatively,
@@ -116,7 +120,10 @@ export function ImageLightboxModal({
   const loadedBlobsRef = useRef(new Map<LightboxImageItem, { blob: Blob; url: string }>());
   const loadedRawBlobsRef = useRef(new WeakMap<LightboxImageItem, Blob>());
   const warmLeasesRef = useRef(new Map<LightboxImageItem, string>());
-  const [busyAction, setBusyAction] = useState<"copy" | "download" | null>(null);
+  const [busyAction, setBusyAction] = useState<"copy" | "download" | "quote" | null>(null);
+  const markup = useImageMarkup(index);
+  const { editing, setEditing, history, move, exported, dirty, marked } = markup;
+  const [confirming, setConfirming] = useState(false);
   const [media, setMedia] = useState<{ item: LightboxImageItem; blob?: Blob; url?: string; failed?: boolean } | null>(
     () => {
       const warmUrl = item.blob && mediaUrlPool.peekBlob("lightbox", item.id, item.blob);
@@ -139,6 +146,30 @@ export function ImageLightboxModal({
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastKeyRepeatAtRef = useRef(0);
   const { copied, markCopied } = useCopyFeedback(item.id);
+  const initialSlide = useRef(item);
+  const entry = useRef<Animation | null>(null);
+  const opened = useRef(false);
+  const enterFromThumbnail = useCallback(
+    (mat: HTMLElement) => {
+      if (opened.current || closingRef.current) return;
+      opened.current = true;
+      if (!item.thumbnail || item !== initialSlide.current || !canAnimateStage()) return;
+      const stage = mat.closest<HTMLElement>(".preview-image");
+      if (!stage) return;
+      const transform = imageOriginTransform(stage, mat, item.thumbnail);
+      if (!transform) return;
+      const style = getComputedStyle(stage);
+      entry.current = stage.animate([{ transform }, { transform: "none" }], {
+        duration: motionTime(style, "--motion-sheet", 300),
+        easing: style.getPropertyValue("--ease-expo").trim() || "ease-out",
+      });
+    },
+    [item],
+  );
+  useLayoutEffect(() => {
+    if (item !== initialSlide.current) return;
+    return () => entry.current?.cancel();
+  }, [item]);
 
   // Synchronously lock directional transition cue on the exact render `index` changes.
   if (trackedIndex !== index) {
@@ -160,19 +191,54 @@ export function ImageLightboxModal({
     });
   }, [items]);
 
-  const requestClose = useCallback(() => {
+  const finishClose = useCallback(() => {
     if (closingRef.current) return;
     closingRef.current = true;
     if (prefersReducedMotion()) {
       onClose();
       return;
     }
+    const stage = dialogRef.current?.querySelector<HTMLElement>(
+      '.preview-image[data-fit="true"]:not([data-transitioning])',
+    );
+    const mat = stage?.querySelector<HTMLElement>('.preview-image-mat[data-loaded="true"]');
+    let duration = CLOSE_ANIMATION_MS;
+    if (item.thumbnail && stage && mat && canAnimateStage()) {
+      const from = getComputedStyle(stage).transform;
+      entry.current?.cancel();
+      const transform = imageOriginTransform(stage, mat, item.thumbnail);
+      if (transform) {
+        const style = getComputedStyle(stage);
+        duration = motionTime(style, "--motion-sheet-exit", 220);
+        stage.animate([{ transform: from }, { transform }], {
+          duration,
+          easing: style.getPropertyValue("--ease-standard").trim() || "ease-out",
+          fill: "forwards",
+        });
+      }
+    }
     setClosing(true);
     closeTimerRef.current = setTimeout(() => {
       closeTimerRef.current = null;
       onClose();
-    }, CLOSE_ANIMATION_MS);
-  }, [onClose]);
+    }, duration);
+  }, [item, onClose]);
+  const requestClose = useCallback(() => {
+    if (confirming || busyAction === "quote") return;
+    if (!dirty) return finishClose();
+    setConfirming(true);
+    void overlays
+      .confirm({
+        title: t("media.lightbox.discard"),
+        ok: t("file.discardChanges"),
+        focusCancel: true,
+        danger: true,
+      })
+      .then((discard) => {
+        setConfirming(false);
+        if (discard) finishClose();
+      });
+  }, [busyAction, confirming, dirty, finishClose, overlays, t]);
   const backdrop = usePreviewBackdrop(requestClose);
 
   useEffect(
@@ -234,6 +300,7 @@ export function ImageLightboxModal({
   }, [index, items.length]);
 
   useLayoutEffect(() => {
+    setEditing(false);
     setZoom("fit");
     setFitPercent(undefined);
     setEffectivePercent(undefined);
@@ -258,7 +325,7 @@ export function ImageLightboxModal({
     } else {
       setMedia(null);
     }
-  }, [item]);
+  }, [item, setEditing]);
 
   // Tie the full-resolution result to its slide, lease via mediaUrlPool (30s grace),
   // and pre-decode offscreen before swapping so thumbnail -> full-res never flickers.
@@ -467,13 +534,14 @@ export function ImageLightboxModal({
   // Global keyboard shortcuts & focus trap while Lightbox is open.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229 || e.defaultPrevented || busyAction === "quote") return;
       // Yield to any open overlay menu (e.g. long-press / context menu) so Escape/Arrows control it first.
       if (overlays.hasOverlay()) return;
       if (e.key === "Escape") {
         e.preventDefault();
         e.stopPropagation();
-        requestClose();
+        if (editing) setEditing(false);
+        else requestClose();
         return;
       }
       const hasModifier = e.metaKey || e.ctrlKey || e.altKey;
@@ -501,6 +569,12 @@ export function ImageLightboxModal({
         return;
       }
       const action = resolveShortcutEvent(e, ui?.getState().prefs.shortcuts, { scopes: ["tabs"] });
+      if ((editing || marked) && (e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "z") {
+        e.preventDefault();
+        e.stopPropagation();
+        move(e.shiftKey ? 1 : -1);
+        return;
+      }
       if ((!hasModifier && e.key === "ArrowLeft") || action === "prev-tab") {
         e.preventDefault();
         e.stopPropagation();
@@ -582,6 +656,11 @@ export function ImageLightboxModal({
     return () => window.removeEventListener("keydown", onKey, true);
   }, [
     applyPresetZoom,
+    busyAction,
+    editing,
+    setEditing,
+    marked,
+    move,
     handleZoomIn,
     handleZoomOut,
     items.length,
@@ -651,11 +730,36 @@ export function ImageLightboxModal({
   const hasMeta = Boolean(dimText || sizeText);
   const loadingOriginal = loadingFull && Boolean(displaySrc);
   const pendingMeta = loadingOriginal ? (
-    <span className="img-lb-pending-meta" role="status">
+    <span className="img-lb-pending-meta" role="status" aria-label={t("file.loading")}>
       <span className="spin" aria-hidden="true" />
-      {t("file.loading")}
     </span>
   ) : null;
+
+  const pngName = `${downloadFilename.replace(/\.[^.]+$/, "")}-marked.png`;
+  const renderMarkup = useCallback(async () => {
+    const image = dialogRef.current?.querySelector<HTMLImageElement>('.preview-image-mat[data-loaded="true"] > img');
+    if (!image || loadingFull || currentMedia?.failed) throw new Error("Original unavailable");
+    return markedPng(image, history, normalizedDeg);
+  }, [currentMedia?.failed, history, loadingFull, normalizedDeg]);
+  const quote = async () => {
+    if (!marked) {
+      item.onQuote?.();
+      requestClose();
+      return;
+    }
+    if (!item.onQuoteMarkup || busyAction) return;
+    setBusyAction("quote");
+    try {
+      await item.onQuoteMarkup(await renderMarkup(), pngName);
+      exported();
+      if (markup.otherDirty) setEditing(false);
+      else finishClose();
+    } catch {
+      overlays.toast(t("media.lightbox.quoteFailed"), { kind: "err" });
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   // Always prefer unmodified full-resolution bytes; wait for `loadRawFull` / `loadFull` instead of
   // silently copying or saving a low-resolution thumbnail or LQIP while the full image is loading.
@@ -688,23 +792,34 @@ export function ImageLightboxModal({
 
   const handleCopy = useCallback(
     async (mode: "auto" | "image" | "file" | "svg-source" = "auto") => {
-      if (busyAction === "copy") return;
+      if (busyAction) return;
       setBusyAction("copy");
       try {
+        const copyMarked = marked && (mode === "image" || mode === "auto");
         const ok = await copyMediaImage({
-          mode,
-          filename: downloadFilename,
-          mimeType: effectiveMime,
-          localPath: item.localPath,
-          loadStreamUrl: item.loadStreamUrl,
-          blob: rawFullBlob ?? (!item.loadRawFull ? fullBlob : null),
-          displayBlob: fullBlob,
-          loadBlob: ensureRawBlob,
+          ...(copyMarked
+            ? {
+                mode: "image" as const,
+                filename: pngName,
+                mimeType: "image/png",
+                loadBlob: renderMarkup,
+              }
+            : {
+                mode,
+                filename: downloadFilename,
+                mimeType: effectiveMime,
+                localPath: item.localPath,
+                loadStreamUrl: item.loadStreamUrl,
+                blob: rawFullBlob ?? (!item.loadRawFull ? fullBlob : null),
+                displayBlob: fullBlob,
+                loadBlob: ensureRawBlob,
+              }),
           platform,
           overlays,
           t,
         });
         if (ok) {
+          if (copyMarked) exported();
           triggerHaptic(platform, ui ?? undefined, "light");
           markCopied();
         }
@@ -722,6 +837,10 @@ export function ImageLightboxModal({
       item.loadStreamUrl,
       item.localPath,
       markCopied,
+      marked,
+      pngName,
+      renderMarkup,
+      exported,
       overlays,
       platform,
       rawFullBlob,
@@ -732,7 +851,7 @@ export function ImageLightboxModal({
 
   const handleDownload = useCallback(
     async (mode: SaveClientFileMode = "downloads") => {
-      if (busyAction === "download") return;
+      if (busyAction) return;
       setBusyAction("download");
       try {
         const directUrlOnly =
@@ -742,19 +861,28 @@ export function ImageLightboxModal({
           !fullBlob &&
           Boolean(displaySrc) &&
           Boolean(platform?.device?.saveFile);
-        await saveMediaFile({
-          filename: downloadFilename,
-          mimeType: effectiveMime,
+        const result = await saveMediaFile({
+          ...(marked
+            ? {
+                filename: pngName,
+                mimeType: "image/png",
+                loadBlob: renderMarkup,
+              }
+            : {
+                filename: downloadFilename,
+                mimeType: effectiveMime,
+                localPath: item.localPath,
+                loadStreamUrl: item.loadStreamUrl,
+                blob: rawFullBlob ?? (!item.loadRawFull ? fullBlob : null),
+                loadBlob: directUrlOnly ? undefined : ensureRawBlob,
+                url: !item.loadRawFull && !item.loadFull ? displaySrc || null : null,
+              }),
           mode,
-          localPath: item.localPath,
-          loadStreamUrl: item.loadStreamUrl,
-          blob: rawFullBlob ?? (!item.loadRawFull ? fullBlob : null),
-          loadBlob: directUrlOnly ? undefined : ensureRawBlob,
-          url: !item.loadRawFull && !item.loadFull ? displaySrc || null : null,
           platform,
           overlays,
           t,
         });
+        if (marked && result.saved) exported();
       } finally {
         setBusyAction((cur) => (cur === "download" ? null : cur));
       }
@@ -762,6 +890,10 @@ export function ImageLightboxModal({
     [
       busyAction,
       displaySrc,
+      marked,
+      pngName,
+      renderMarkup,
+      exported,
       downloadFilename,
       effectiveMime,
       ensureRawBlob,
@@ -789,7 +921,12 @@ export function ImageLightboxModal({
       typeof navigator !== "undefined" && /mac|iphone|ipad/i.test(navigator.platform || navigator.userAgent);
     const mod = isMac ? "⌘" : "Ctrl+";
     const menuItems: MenuItem[] = [
-      { label: t("media.lightbox.copy"), icon: "copy", kbd: `${mod}C`, run: () => void handleCopy("image") },
+      {
+        label: t(marked ? "browser.dockCopyImage" : "media.lightbox.copy"),
+        icon: "copy",
+        kbd: `${mod}C`,
+        run: () => void handleCopy("image"),
+      },
     ];
     if (canCopyFileNatively(platform)) {
       menuItems.push({
@@ -806,7 +943,7 @@ export function ImageLightboxModal({
       });
     }
     menuItems.push({
-      label: t("media.lightbox.download"),
+      label: t(marked ? "browser.drawSave" : "media.lightbox.download"),
       icon: "download",
       kbd: `${mod}S`,
       run: () => void handleDownload("downloads"),
@@ -826,14 +963,11 @@ export function ImageLightboxModal({
         run: () => revealHandler(),
       });
     }
-    if (item.onQuote) {
+    if (marked ? item.onQuoteMarkup : item.onQuote) {
       menuItems.push({
         label: t("media.lightbox.quote"),
         icon: "reply",
-        run: () => {
-          item.onQuote?.();
-          requestClose();
-        },
+        run: () => void quote(),
       });
     }
     if (item.onLocate) {
@@ -888,6 +1022,9 @@ export function ImageLightboxModal({
       data-gallery={isGallery ? "true" : "false"}
       data-has-error={showFullError ? "true" : undefined}
       data-pulling={pullY > 0 ? "true" : undefined}
+      data-markup={editing || undefined}
+      data-confirming={confirming || undefined}
+      inert={confirming || busyAction === "quote"}
       style={rootStyle}
       onPointerDownCapture={(event) => backdrop.press(event.button === 0)}
       role="dialog"
@@ -912,18 +1049,28 @@ export function ImageLightboxModal({
 
         <div className="img-lb-top-r">
           <div className="img-lb-actions">
-            {item.onQuote ? (
+            <button
+              type="button"
+              className="img-lb-pill-btn img-markup-toggle"
+              disabled={!displaySrc || loadingFull || showFullError || !dimensions || busyAction === "quote"}
+              aria-pressed={editing}
+              aria-label={t(editing ? "wizard.done" : "media.lightbox.markup")}
+              data-tip={t(editing ? "wizard.done" : "media.lightbox.markup")}
+              onClick={() => setEditing(!editing)}
+            >
+              <Icon name={editing ? "check" : "pen"} cls="sm" />
+              <span className="img-lb-pill-lbl">{t(editing ? "wizard.done" : "media.lightbox.markup")}</span>
+            </button>
+            {(marked ? item.onQuoteMarkup : item.onQuote) ? (
               <button
                 type="button"
                 className="img-lb-pill-btn"
                 aria-label={t("media.lightbox.quote")}
                 data-tip={t("media.lightbox.quote")}
-                onClick={() => {
-                  item.onQuote?.();
-                  requestClose();
-                }}
+                disabled={!!busyAction}
+                onClick={() => void quote()}
               >
-                <Icon name="reply" cls="sm" />
+                {busyAction === "quote" ? <span className="spin" /> : <Icon name="reply" cls="sm" />}
                 <span className="img-lb-pill-lbl">{t("media.lightbox.quote")}</span>
               </button>
             ) : null}
@@ -954,8 +1101,8 @@ export function ImageLightboxModal({
             ) : null}
             <CopyActionButton
               copied={copied}
-              disabled={busyAction === "copy"}
-              label={t("media.lightbox.copy")}
+              disabled={!!busyAction}
+              label={t(marked ? "browser.dockCopyImage" : "media.lightbox.copy")}
               copiedLabel={t("media.lightbox.copied")}
               cls="img-lb-btn"
               onClick={() => void handleCopy("auto")}
@@ -963,9 +1110,9 @@ export function ImageLightboxModal({
             <button
               type="button"
               className="img-lb-btn"
-              disabled={busyAction === "download"}
-              aria-label={t("media.lightbox.download")}
-              data-tip={t("media.lightbox.download")}
+              disabled={!!busyAction}
+              aria-label={t(marked ? "browser.drawSave" : "media.lightbox.download")}
+              data-tip={t(marked ? "browser.drawSave" : "media.lightbox.download")}
               onClick={(ev) => void handleDownload(ev.altKey && canSaveAsNatively(platform) ? "save-as" : "downloads")}
             >
               {busyAction === "download" ? <span className="spin" /> : <Icon name="download" cls="sm" />}
@@ -1002,7 +1149,7 @@ export function ImageLightboxModal({
         </div>
       ) : null}
 
-      <div className="img-lb-body" aria-busy={loadingFull}>
+      <div className="img-lb-body" aria-busy={loadingFull} data-thumbnail={!!item.thumbnail || undefined}>
         {loadingFull && !displaySrc ? (
           <div className="img-lb-wait" role="status" aria-label={t("file.loading")}>
             <span className="spin" aria-hidden="true" />
@@ -1034,15 +1181,27 @@ export function ImageLightboxModal({
           bg={bg}
           pixelated={pixelated}
           variant="lightbox"
+          overlay={
+            dimensions && !loadingFull && !showFullError && (editing || marked) ? (
+              <MarkupLayer
+                key={index}
+                markup={markup}
+                width={dimensions.width}
+                height={dimensions.height}
+                rotation={normalizedDeg}
+              />
+            ) : null
+          }
           resetToken={resetToken}
           transitionDirection={slideDir}
           onZoomChange={setZoom}
           onNaturalSize={setNatural}
+          onFitted={enterFromThumbnail}
           onFitPercentChange={setFitPercent}
           onEffectivePercentChange={setEffectivePercent}
           onGestureScaleChange={setGestureScale}
           onPullProgress={setPullY}
-          onBackdropClick={backdrop.dismiss}
+          onBackdropClick={editing ? undefined : backdrop.dismiss}
           onError={() => {
             if (!loadingFull && displaySrc && !currentMedia?.failed) {
               loadedBlobsRef.current.delete(item);
@@ -1051,14 +1210,14 @@ export function ImageLightboxModal({
             }
           }}
           onSwipe={
-            isGallery
+            isGallery && !editing
               ? (dir) => {
                   triggerHaptic(platform, ui ?? undefined, "selection");
                   step(dir);
                 }
               : undefined
           }
-          onPullDismiss={requestClose}
+          onPullDismiss={editing ? undefined : requestClose}
           onLongPress={openLightboxMenu}
           onContextMenu={openLightboxMenu}
           onLongPressHaptic={() => triggerHaptic(platform, ui ?? undefined, "medium")}
@@ -1078,152 +1237,158 @@ export function ImageLightboxModal({
       </div>
 
       <div className="img-lb-dock-wrap">
-        {isGallery ? (
-          <div className="img-lb-strip-wrap">
-            <div
-              className="img-lb-strip"
-              role="tablist"
-              aria-label={t("media.lightbox.thumbnails")}
-              data-warm-seq={warmThumbSeq}
-            >
-              {keyedItems.map(({ key: thumbKey, entry, pos }) => {
-                const thumbUrl = entry.previewUrl ?? mediaUrlPool.peek("lightbox", entry.id);
-                return (
-                  <button
-                    key={thumbKey}
-                    ref={pos === index ? activeThumbRef : undefined}
-                    type="button"
-                    role="tab"
-                    aria-selected={pos === index}
-                    aria-label={entry.name}
-                    className={`img-lb-thumb${pos === index ? " is-on is-active" : ""}`}
-                    onClick={() => selectIndex(pos)}
-                  >
-                    {thumbUrl ? (
-                      <img
-                        key={thumbUrl}
-                        src={thumbUrl}
-                        alt=""
-                        loading="lazy"
-                        onError={(event) => {
-                          event.currentTarget.hidden = true;
-                        }}
-                      />
-                    ) : null}
-                    <span className="num">{pos + 1}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-        ) : null}
-
-        <div className="img-lb-meta-pill num" aria-hidden="true">
-          {hasMeta ? (
-            <>
-              {dimText}
-              {dimText && sizeText ? " · " : ""}
-              {sizeText}
-            </>
-          ) : (
-            pendingMeta
-          )}
-        </div>
-
-        <div className="img-lb-dock" role="toolbar" aria-label={t("media.lightbox.controls")}>
-          <div className="img-lb-group">
-            <button
-              type="button"
-              className="img-lb-btn"
-              aria-label={t("media.lightbox.zoomOut")}
-              data-tip={`${t("media.lightbox.zoomOut")} (-)`}
-              disabled={zoom === "50" && (currentPct ?? 50) <= 50}
-              {...zoomOutHold.bind}
-            >
-              <Icon name="minus" cls="sm" />
-            </button>
-            <button
-              type="button"
-              className={`img-lb-zoom-pill num${isZoomed ? " is-zoomed" : ""}`}
-              aria-label={zoomTip}
-              data-tip={zoomTip}
-              onClick={handleToggleZoom}
-            >
-              {zoomLabel}
-            </button>
-            <button
-              type="button"
-              className="img-lb-btn"
-              aria-label={t("media.lightbox.zoomIn")}
-              data-tip={`${t("media.lightbox.zoomIn")} (+)`}
-              disabled={zoom === "300" && (currentPct ?? 300) >= 300}
-              {...zoomInHold.bind}
-            >
-              <Icon name="plus" cls="sm" />
-            </button>
-          </div>
-
-          <span className="img-lb-sep" aria-hidden="true" />
-
-          <button
-            type="button"
-            className={`img-lb-btn img-lb-rot-btn${normalizedDeg !== 0 ? " is-active" : ""}`}
-            aria-label={t("media.lightbox.rotate")}
-            data-tip={`${t("media.lightbox.rotate")} (R)`}
-            onClick={() => setRotationTurns((n) => n + 1)}
-          >
-            <Icon name="rotate" cls="sm" />
-            {normalizedDeg !== 0 ? <span className="img-lb-rot-deg num">{normalizedDeg}°</span> : null}
-          </button>
-
-          <button
-            type="button"
-            className={`img-lb-btn img-lb-pixel-btn${pixelated ? " is-active" : ""}`}
-            aria-pressed={pixelated}
-            aria-label={t("preview.pixelated")}
-            aria-keyshortcuts="p"
-            data-tip={`${t("preview.pixelated")} (P)`}
-            onClick={() => setPixelated((v) => !v)}
-          >
-            <svg className="i sm" viewBox="0 0 24 24" aria-hidden="true">
-              <rect x="4" y="4" width="6.5" height="6.5" rx="1.2" />
-              <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.2" />
-              <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.2" />
-              <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.2" />
-            </svg>
-          </button>
-
-          <span className="img-lb-sep" aria-hidden="true" />
-
-          <fieldset className="img-lb-bg-group" aria-label={t("media.lightbox.bg")}>
-            {BG_OPTIONS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                className="img-lb-bg-btn"
-                data-swatch={opt.value}
-                aria-pressed={bg === opt.value}
-                aria-label={t(opt.key)}
-                data-tip={`${t(opt.key)} (B)`}
-                onClick={() => setBg(opt.value)}
-              >
-                <span className="img-lb-swatch" aria-hidden="true" />
-              </button>
-            ))}
-          </fieldset>
-
-          {hasMeta || loadingFull ? (
-            <>
-              <span className="img-lb-sep img-lb-meta-sep" aria-hidden="true" />
-              <div className="img-lb-meta num">
-                {!hasMeta ? pendingMeta : null}
-                {dimText ? <span>{dimText}</span> : null}
-                {ratioText ? <span className="img-lb-meta-ratio">· {ratioText}</span> : null}
-                {sizeText ? <span>{dimText ? `· ${sizeText}` : sizeText}</span> : null}
+        {editing ? (
+          <MarkupTools markup={markup} />
+        ) : (
+          <>
+            {isGallery ? (
+              <div className="img-lb-strip-wrap">
+                <div
+                  className="img-lb-strip"
+                  role="tablist"
+                  aria-label={t("media.lightbox.thumbnails")}
+                  data-warm-seq={warmThumbSeq}
+                >
+                  {keyedItems.map(({ key: thumbKey, entry, pos }) => {
+                    const thumbUrl = entry.previewUrl ?? mediaUrlPool.peek("lightbox", entry.id);
+                    return (
+                      <button
+                        key={thumbKey}
+                        ref={pos === index ? activeThumbRef : undefined}
+                        type="button"
+                        role="tab"
+                        aria-selected={pos === index}
+                        aria-label={entry.name}
+                        className={`img-lb-thumb${pos === index ? " is-on is-active" : ""}`}
+                        onClick={() => selectIndex(pos)}
+                      >
+                        {thumbUrl ? (
+                          <img
+                            key={thumbUrl}
+                            src={thumbUrl}
+                            alt=""
+                            loading="lazy"
+                            onError={(event) => {
+                              event.currentTarget.hidden = true;
+                            }}
+                          />
+                        ) : null}
+                        <span className="num">{pos + 1}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            </>
-          ) : null}
-        </div>
+            ) : null}
+
+            <div className="img-lb-meta-pill num" aria-hidden="true">
+              {hasMeta ? (
+                <>
+                  {dimText}
+                  {dimText && sizeText ? " · " : ""}
+                  {sizeText}
+                </>
+              ) : (
+                pendingMeta
+              )}
+            </div>
+
+            <div className="img-lb-dock" role="toolbar" aria-label={t("media.lightbox.controls")}>
+              <div className="img-lb-group">
+                <button
+                  type="button"
+                  className="img-lb-btn"
+                  aria-label={t("media.lightbox.zoomOut")}
+                  data-tip={`${t("media.lightbox.zoomOut")} (-)`}
+                  disabled={zoom === "50" && (currentPct ?? 50) <= 50}
+                  {...zoomOutHold.bind}
+                >
+                  <Icon name="minus" cls="sm" />
+                </button>
+                <button
+                  type="button"
+                  className={`img-lb-zoom-pill num${isZoomed ? " is-zoomed" : ""}`}
+                  aria-label={zoomTip}
+                  data-tip={zoomTip}
+                  onClick={handleToggleZoom}
+                >
+                  {zoomLabel}
+                </button>
+                <button
+                  type="button"
+                  className="img-lb-btn"
+                  aria-label={t("media.lightbox.zoomIn")}
+                  data-tip={`${t("media.lightbox.zoomIn")} (+)`}
+                  disabled={zoom === "300" && (currentPct ?? 300) >= 300}
+                  {...zoomInHold.bind}
+                >
+                  <Icon name="plus" cls="sm" />
+                </button>
+              </div>
+
+              <span className="img-lb-sep" aria-hidden="true" />
+
+              <button
+                type="button"
+                className={`img-lb-btn img-lb-rot-btn${normalizedDeg !== 0 ? " is-active" : ""}`}
+                aria-label={t("media.lightbox.rotate")}
+                data-tip={`${t("media.lightbox.rotate")} (R)`}
+                onClick={() => setRotationTurns((n) => n + 1)}
+              >
+                <Icon name="rotate" cls="sm" />
+                {normalizedDeg !== 0 ? <span className="img-lb-rot-deg num">{normalizedDeg}°</span> : null}
+              </button>
+
+              <button
+                type="button"
+                className={`img-lb-btn img-lb-pixel-btn${pixelated ? " is-active" : ""}`}
+                aria-pressed={pixelated}
+                aria-label={t("preview.pixelated")}
+                aria-keyshortcuts="p"
+                data-tip={`${t("preview.pixelated")} (P)`}
+                onClick={() => setPixelated((v) => !v)}
+              >
+                <svg className="i sm" viewBox="0 0 24 24" aria-hidden="true">
+                  <rect x="4" y="4" width="6.5" height="6.5" rx="1.2" />
+                  <rect x="13.5" y="4" width="6.5" height="6.5" rx="1.2" />
+                  <rect x="4" y="13.5" width="6.5" height="6.5" rx="1.2" />
+                  <rect x="13.5" y="13.5" width="6.5" height="6.5" rx="1.2" />
+                </svg>
+              </button>
+
+              <span className="img-lb-sep" aria-hidden="true" />
+
+              <fieldset className="img-lb-bg-group" aria-label={t("media.lightbox.bg")}>
+                {BG_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className="img-lb-bg-btn"
+                    data-swatch={opt.value}
+                    aria-pressed={bg === opt.value}
+                    aria-label={t(opt.key)}
+                    data-tip={`${t(opt.key)} (B)`}
+                    onClick={() => setBg(opt.value)}
+                  >
+                    <span className="img-lb-swatch" aria-hidden="true" />
+                  </button>
+                ))}
+              </fieldset>
+
+              {hasMeta || loadingFull ? (
+                <>
+                  <span className="img-lb-sep img-lb-meta-sep" aria-hidden="true" />
+                  <div className="img-lb-meta num">
+                    {!hasMeta ? pendingMeta : null}
+                    {dimText ? <span>{dimText}</span> : null}
+                    {ratioText ? <span className="img-lb-meta-ratio">· {ratioText}</span> : null}
+                    {sizeText ? <span>{dimText ? `· ${sizeText}` : sizeText}</span> : null}
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </>
+        )}
       </div>
     </div>
   );

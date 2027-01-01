@@ -40,9 +40,10 @@ import { type AgentSocketServer, resolveAgentSocketPath, startAgentSocketServer 
 import { agentSoftwareRoot } from "./agents/software.ts";
 import { createHostComputerDaemonManager } from "./computer/daemon-manager.ts";
 import { loadConfig } from "./config.ts";
+import { createLanListeners } from "./connections/lan-listeners.ts";
 import { watchHostNetwork } from "./connections/network-watch.ts";
 import { configuredDirectRoutes, startConfiguredRelay } from "./connections/relay-runtime.ts";
-import { listLanIps } from "./connections/remote-access.ts";
+import { warmCompactConversationWorker } from "./conversation-page.ts";
 import type { DevChildMessage, DevParentMessage } from "./dev/protocol.ts";
 import { createComputerExtension } from "./extensions/computer.ts";
 import {
@@ -51,6 +52,7 @@ import {
   loadManagedBootstrapFile,
 } from "./extensions/managed-bootstrap.ts";
 import { createHost, HOST_VERSION } from "./host.ts";
+import { takePluginOptions } from "./plugins/launch.ts";
 import { RuntimeManager } from "./runtime/manager.ts";
 import { formatHostError, HostHealthRegistry, installProcessGuards } from "./runtime/resilience.ts";
 import { attachServerUpgrade, createApp } from "./server.ts";
@@ -203,7 +205,9 @@ const server = serve({
       }
       let activity: ReturnType<typeof host.observeLocalActivity>;
       try {
-        activity = host.observeLocalActivity();
+        activity = hangWatchdog
+          ? hangWatchdog.withBlockingCall("host.localObservation", () => host.observeLocalActivity())
+          : host.observeLocalActivity();
       } catch {
         return new Response(null, { status: 503 });
       }
@@ -299,6 +303,8 @@ try {
 }
 let settleUpgrade: (() => void) | undefined;
 const host = createHost(config, {
+  ...takePluginOptions(),
+  withBlockingCall: (label, fn) => (hangWatchdog ? hangWatchdog.withBlockingCall(label, fn) : fn()),
   onUpgradeValidated(settle) {
     settleUpgrade = settle;
   },
@@ -346,6 +352,7 @@ const host = createHost(config, {
   computerSocketPath: computerDaemon.socketPath,
   computerMediaSocketPath: computerDaemon.mediaSocketPath,
   ensureComputerDaemon: (signal) => computerDaemon.ensureRunning(signal),
+  isComputerDaemonStarting: computerDaemon.isStarting,
   computerExtensions: ({ ipcClient }) => [
     createComputerExtension({
       env: computerEnv,
@@ -363,6 +370,11 @@ const host = createHost(config, {
     serviceDir: join(config.home, "host-service"),
   },
 });
+// The standalone package owns the optional helper and its launch policy.
+export function setBrowserBridgeStarter(start: () => Promise<boolean>) {
+  host.browser.setBridgeStarter(start);
+}
+
 await Promise.all([host.waitForPtyHolderReady(), host.waitForAgentHolderReady()]);
 hangWatchdog = installHangWatchdog({
   role: "host",
@@ -409,10 +421,15 @@ function reserveActivity(limit: typeof idleLimit, expiresAt: number) {
   return true;
 }
 const maintenance = connectMaintenance(managed, HOST_VERSION, reserveActivity);
-app = createApp(host, { maintenance, ...(managed ? { previousAsset: previousDesktopWebAssets(config.home) } : {}) });
+app = createApp(host, {
+  maintenance,
+  hangWatchdog,
+  ...(managed ? { previousAsset: previousDesktopWebAssets(config.home) } : {}),
+});
+warmCompactConversationWorker();
 const resolvedAgentSocketPath = resolveAgentSocketPath(config.dataDir);
 if (resolvedAgentSocketPath) {
-  agentApp = createApp(host, { agentSocket: true });
+  agentApp = createApp(host, { agentSocket: true, hangWatchdog });
   try {
     agentSocket = await startAgentSocketServer(resolvedAgentSocketPath, (request, context) => {
       const current = agentApp;
@@ -445,101 +462,34 @@ const isPrimaryLoopback =
   config.host === "127.0.0.1" || config.host === "localhost" || config.host === "::1" || config.host === "[::1]";
 const boundPort = boundAddress && typeof boundAddress !== "string" ? boundAddress.port : config.port;
 
-// Dynamic secondary LAN listeners: allow toggling "Allow LAN connections" without restarting
-// or dropping loopback Desktop SSE connections.
-interface LanListenerEntry {
-  server: ReturnType<typeof serve>;
-  detachUpgrade: () => void;
-}
-const lanListeners = new Map<string, LanListenerEntry>();
-let lanSyncChain: Promise<void> = Promise.resolve();
-
-async function closeLanServer(entry: LanListenerEntry): Promise<void> {
-  entry.detachUpgrade();
-  if ("closeAllConnections" in entry.server) entry.server.closeAllConnections();
-  await new Promise<void>((resolve) => {
-    entry.server.close(() => resolve());
-  });
-}
-
-function syncLanListeners(enabled: boolean): Promise<void> {
-  lanSyncChain = lanSyncChain
-    .catch(() => {})
-    .then(async () => {
-      if (closing) return;
-      if (!isPrimaryLoopback) {
-        host.remoteAccess.setLanActive(true);
-        return;
-      }
-      if (!enabled || boundPort <= 0) {
-        const entries = [...lanListeners.values()];
-        lanListeners.clear();
-        await Promise.allSettled(entries.map((entry) => closeLanServer(entry)));
-        host.remoteAccess.setLanActive(false);
-        return;
-      }
-      const targetIps = new Set(listLanIps());
-      for (const [ip, entry] of [...lanListeners.entries()]) {
-        if (!targetIps.has(ip)) {
-          lanListeners.delete(ip);
-          await closeLanServer(entry);
-        }
-      }
-      for (const ip of targetIps) {
-        if (lanListeners.has(ip) || closing) continue;
-        const lanServer = serve({
-          fetch(request, context) {
-            if (!app) return new Response("Host is starting", { status: 503 });
-            const current = app;
-            return dispatch(request, () => current.fetch(request, context));
-          },
-          hostname: ip,
-          port: boundPort,
-        });
-        try {
-          await new Promise<void>((resolve, reject) => {
-            const onListening = () => {
-              lanServer.off("error", onError);
-              resolve();
-            };
-            const onError = (err: Error) => {
-              lanServer.off("listening", onListening);
-              reject(err);
-            };
-            lanServer.once("listening", onListening);
-            lanServer.once("error", onError);
-          });
-          if (closing) {
-            await new Promise<void>((resolve) => lanServer.close(() => resolve()));
-            break;
-          }
-          configureHttpServerTimeouts(lanServer);
-          lanServer.on("error", (err) => {
-            health.record({
-              subsystem: "transport",
-              code: "lan_server_error",
-              severity: "warn",
-              detail: `${ip}:${boundPort} — ${formatHostError(err)}`,
-            });
-          });
-          const lanDetach = attachServerUpgrade(lanServer as Parameters<typeof attachServerUpgrade>[0], host);
-          lanListeners.set(ip, { server: lanServer, detachUpgrade: lanDetach });
-        } catch (err) {
-          console.warn(`[host] Could not bind LAN listener on ${ip}:${boundPort}:`, err);
-          lanServer.close();
-        }
-      }
-      host.remoteAccess.setLanActive(lanListeners.size > 0);
+const lanListeners = createLanListeners({
+  port: boundPort,
+  enabled: () => host.remoteAccess.getConfig().lanEnabled,
+  listIps: () => host.remoteAccess.lanListenerIps(),
+  listen: (ip) =>
+    serve({
+      fetch(request, context) {
+        if (!app) return new Response("Host is starting", { status: 503 });
+        const current = app;
+        return dispatch(request, () => current.fetch(request, context));
+      },
+      hostname: ip,
+      port: boundPort,
+    }),
+  attach(lanServer, ip) {
+    configureHttpServerTimeouts(lanServer);
+    lanServer.on("error", (err) => {
+      health.record({
+        subsystem: "transport",
+        code: "lan_server_error",
+        severity: "warn",
+        detail: `${ip}:${boundPort} — ${formatHostError(err)}`,
+      });
     });
-  return lanSyncChain;
-}
-
-async function closeAllLanListeners(): Promise<void> {
-  await lanSyncChain.catch(() => {});
-  const entries = [...lanListeners.values()];
-  lanListeners.clear();
-  await Promise.allSettled(entries.map((entry) => closeLanServer(entry)));
-}
+    return attachServerUpgrade(lanServer as Parameters<typeof attachServerUpgrade>[0], host);
+  },
+  publish: (ips) => host.remoteAccess.setLanActive(Boolean(ips?.length), ips),
+});
 
 type RelayHandle = Awaited<ReturnType<typeof startConfiguredRelay>>;
 let relay: RelayHandle = null;
@@ -603,7 +553,7 @@ function syncRelayRuntime(): Promise<void> {
       }
 
       try {
-        relayApp = createApp(host, { relay: true, maintenance });
+        relayApp = createApp(host, { relay: true, maintenance, hangWatchdog });
         const connector = await startConfiguredRelay(host, env, (request, relayPeer) => {
           const current = relayApp;
           return current
@@ -640,7 +590,8 @@ function syncRelayRuntime(): Promise<void> {
 }
 
 host.remoteAccess.setRuntimeHooks({
-  onLanEnabledChanged: (enabled) => syncLanListeners(enabled),
+  onLanEnabledChanged: (enabled) =>
+    isPrimaryLoopback ? lanListeners.sync(enabled) : host.remoteAccess.setLanActive(true),
   onRelayConfigChanged: () => syncRelayRuntime(),
   onRelayPowerWake: () => {
     void relay?.probeNow(3_000).catch(() => {});
@@ -654,7 +605,7 @@ const stopNetworkWatch = watchHostNetwork(
 
 // Restore persisted LAN listener & Relay runtimes in the background after local HTTP is mounted.
 if (host.remoteAccess.getConfig().lanEnabled && isPrimaryLoopback) {
-  void syncLanListeners(true);
+  void lanListeners.sync(true);
 }
 void syncRelayRuntime();
 
@@ -696,6 +647,7 @@ async function shutdown(signal: string, fatal = false) {
   stopSelfHotWatcher?.();
   stopSelfHotWatcher = null;
   stopNetworkWatch();
+  const lanClosed = lanListeners.close();
   detachUpgrade();
   app = undefined;
   relayApp = undefined;
@@ -709,7 +661,7 @@ async function shutdown(signal: string, fatal = false) {
   if ("closeAllConnections" in server) server.closeAllConnections();
   try {
     await hangWatchdog?.stop();
-    const results = await Promise.allSettled([listenerClosed, closeAllLanListeners(), agentSocketClosed, closeRelay()]);
+    const results = await Promise.allSettled([listenerClosed, lanClosed, agentSocketClosed, closeRelay()]);
     await host.close();
     await computerDaemon.stop().catch(() => {});
     const failures = results.filter((result) => result.status === "rejected");

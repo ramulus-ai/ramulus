@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { promisify } from "node:util";
 import { createFakeAdapter, fakeText } from "@ramulus/agents";
 import { IpcEndpointOccupiedError, probeUnixSocketLiveness } from "@ramulus/host-service/ipc-endpoint";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { resolveAgentSocketPath, startAgentSocketServer } from "./agent-socket.ts";
 import { createHost } from "./host.ts";
 import { createApp } from "./server.ts";
@@ -63,6 +63,21 @@ function udsHttpRequest(
 }
 
 describe("Host Agent Unix socket & CLI UDS transport", () => {
+  it.skipIf(process.platform === "win32")("uses the owner-only short Agent path under Linux PRoot", () => {
+    const dir = `/tmp/${"x".repeat(48)}`;
+    try {
+      vi.stubEnv("PROOT_LOADER", "/usr/lib/proot/loader");
+      vi.stubEnv("PROOT_TMP_DIR", "/tmp/proot");
+      const path = resolveAgentSocketPath(dir, "linux");
+      expect(path).toMatch(/^\/tmp\/ramulus-host-\d+\/a-[0-9a-f]{12}\.sock$/);
+      expect(resolveAgentSocketPath(dir, "linux")).toBe(path);
+      expect(resolveAgentSocketPath(`${dir}-other`, "linux")).not.toBe(path);
+      expect(resolveAgentSocketPath(dir, "darwin")).toBe(join(dir, "agent.sock"));
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("resolves short dataDir directly, hashes long paths below sun_path limit, and returns null on win32", () => {
     expect(resolveAgentSocketPath("/tmp/ramulus-short", "darwin")).toBe("/tmp/ramulus-short/agent.sock");
     expect(resolveAgentSocketPath("C:\\ramulus", "win32")).toBeNull();

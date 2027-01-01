@@ -5,6 +5,7 @@ import { stat } from "node:fs/promises";
 import { availableParallelism, loadavg } from "node:os";
 import { findAgentBinary, getAgentManifest, toManifestSummary, withDiscoveryPriority } from "@ramulus/agents";
 import {
+  type AccountSummary,
   type AgentAdapter,
   AgentFailure,
   type AgentManifestSummary,
@@ -14,24 +15,30 @@ import {
   type ModelEffortOptions,
   type ModelOption,
   projectCompactExecutor,
+  type RateLimitSummary,
   type Readiness,
   sortByExecutorOrder,
 } from "@ramulus/core";
+import { hostText } from "../../i18n.ts";
 import type { ExecutorEventStore } from "../ports.ts";
 import { binaryMatches, ExecutorCache } from "./executor-cache.ts";
 
 const PROBE_TIMEOUT_MS = 45_000;
+const MAX_PROBE_TIMEOUT_MS = 75_000;
 // A probe may start both a version process and a protocol session, plus auth helpers.
 const DEFAULT_PROBE_CONCURRENCY = 3;
 const MAX_PROBE_CONCURRENCY = 4;
 const MAX_PREWARM_CONCURRENCY = 1;
 const PREWARM_MODEL_LIMIT = 8;
 
-function probeCapacity(): number {
+function probeCapacity(coldStart = false): number {
   // A slow handshake can spend most of its deadline waiting for I/O. Keep a
   // second slot on loaded multicore hosts so one CLI can't block all peers.
   const cores = availableParallelism();
   const load = loadavg()[0] ?? 0;
+  // Windows reports zero load even when every core is busy. Each installed
+  // CLI can launch a version check and a login process at the same time.
+  if (process.platform === "win32" && cores <= 4) return coldStart ? 1 : Math.min(cores, 2);
   if (cores >= 8 && load <= cores / 2) return MAX_PROBE_CONCURRENCY;
   return Math.min(cores, load > cores ? 2 : DEFAULT_PROBE_CONCURRENCY);
 }
@@ -50,7 +57,15 @@ const DEFAULT_PUBLISH_DEBOUNCE_MS = 150;
 const PREWARM_PUBLISH_DEBOUNCE_MS = 600;
 const REMOTE_REFRESH_COOLDOWN_MS = 2_000;
 
+export interface ExecutorQuotaUpdate {
+  account: AccountSummary;
+  rateLimits: RateLimitSummary;
+  status: "active" | "available" | "rate_limited";
+}
+
 export interface ExecutorProbeOptions {
+  /** The adapter sees a native store inside the selected profile directory. */
+  isolatedProfile?: boolean;
   env?: NodeJS.ProcessEnv;
   extraArgs?: string[];
   binaryOverride?: string | null;
@@ -173,16 +188,41 @@ function buildInfo(
   const { auth, environment, capabilities: probedCaps, ...slimReadiness } = readiness;
   const caps = probedCaps ?? adapter.capabilities();
   return {
+    accountRoutingVersion: 1,
+    accountLifecycle: {
+      carriedCreate: true,
+      pooledReadiness: true,
+      reviewedBindings: true,
+      bindingLaunch: true,
+      targetedLogin: true,
+      loginReceipt: true,
+      memberProbe: true,
+      poolModelPreview: true,
+      poolCreateReceipt: true,
+    },
     id: adapter.id,
     name: adapter.name,
     kind: adapter.kind ?? (adapter.id === "ramulus" ? "builtin" : "external"),
     protocol: adapter.protocol,
     ...(manifest ? { manifest } : {}),
     readiness: slimReadiness,
-    ...(auth ? { auth } : {}),
+    ...(auth
+      ? {
+          auth: {
+            ...auth,
+            canPinAccount:
+              Boolean(adapter.auth?.pinAccount) && !auth.accounts.some((item) => item.source === "isolated_profile"),
+          },
+        }
+      : {}),
     ...(environment !== undefined ? { environment } : {}),
     capabilities: caps,
   };
+}
+
+interface PendingRecovery {
+  observed: ExecutorInfo;
+  scope: string | undefined;
 }
 
 export class Executors {
@@ -203,9 +243,14 @@ export class Executors {
   private readonly now: () => number;
   private readonly effortOptions = new Map<string, { expires: number; result: Promise<ModelEffortOptions> }>();
   private readonly singleRefreshes = new Map<AgentAdapter, Promise<void>>();
-  private readonly probes = new Map<AgentAdapter, { controller: AbortController; result: Promise<boolean> }>();
+  private readonly probes = new Map<
+    AgentAdapter,
+    { controller: AbortController; result: Promise<boolean>; background: boolean; scope: string | undefined }
+  >();
   private readonly locateBinary: ExecutorsOptions["locateBinary"];
-  private readonly recoveries = new Map<AgentAdapter, ReturnType<typeof setTimeout>>();
+  private readonly recoveryTimers = new Map<AgentAdapter, ReturnType<typeof setTimeout>>();
+  private readonly loginQueue = new Map<AgentAdapter, PendingRecovery>();
+  private readonly catalogQueue = new Map<AgentAdapter, PendingRecovery>();
   private readonly automaticAfter = new Map<AgentAdapter, number>();
   private readonly loginCheckAfter = new Map<AgentAdapter, number>();
   private inventory: Promise<void> | null = null;
@@ -283,6 +328,25 @@ export class Executors {
     return sortByExecutorOrder([...this.infos.values()]);
   }
 
+  /** Only replace the observed account object. Preserve the login, readiness and model cache. */
+  publishQuotaObservations(updates: ReadonlyMap<string, ExecutorQuotaUpdate>, notify: boolean) {
+    const replaced = new Map<NonNullable<ExecutorInfo["auth"]>, NonNullable<ExecutorInfo["auth"]>>();
+    if (this.closed) return replaced;
+    for (const [id, update] of updates) {
+      const info = this.infos.get(id);
+      const auth = info?.auth;
+      if (!info || !auth?.accounts.includes(update.account)) continue;
+      const accounts = auth.accounts.map((account) =>
+        account === update.account ? { ...account, rateLimits: update.rateLimits, status: update.status } : account,
+      );
+      const next = { ...auth, accounts };
+      replaced.set(auth, next);
+      this.infos.set(id, { ...info, auth: next });
+    }
+    if (replaced.size && notify) this.publish({ quotaObservation: true });
+    return replaced;
+  }
+
   /** Synchronously registers an adapter during Host startup hydration (before initial probe). */
   registerAdapterSync(adapter: AgentAdapter): void {
     if (this.closed) return;
@@ -326,6 +390,7 @@ export class Executors {
   }
 
   private resolveAdapterProbe(id: ExecutorId): {
+    isolatedProfile: boolean;
     env: NodeJS.ProcessEnv | undefined;
     probeOptions: { extraArgs?: string[]; binaryOverride?: string | null } | undefined;
     extraArgs: string[] | undefined;
@@ -342,7 +407,7 @@ export class Executors {
             ...(binaryOverride !== undefined ? { binaryOverride } : {}),
           }
         : undefined;
-    return { env, probeOptions, extraArgs, binaryOverride };
+    return { env, probeOptions, extraArgs, binaryOverride, isolatedProfile: resolved?.isolatedProfile === true };
   }
 
   async modelEffortOptions(
@@ -428,8 +493,7 @@ export class Executors {
     if (this.closed) return Promise.resolve();
     if (!options.startup) {
       this.retries.clear();
-      for (const timer of this.recoveries.values()) clearTimeout(timer);
-      this.recoveries.clear();
+      this.clearCatalogRecoveries();
       if (this.retryTimer) clearTimeout(this.retryTimer);
       this.retryTimer = null;
       this.forcePublish = true;
@@ -455,9 +519,17 @@ export class Executors {
     return this.refresh();
   }
 
+  private clearCatalogRecoveries() {
+    for (const timer of this.recoveryTimers.values()) clearTimeout(timer);
+    this.recoveryTimers.clear();
+    this.catalogQueue.clear();
+  }
+
   private cancelRetry(adapter: AgentAdapter) {
-    clearTimeout(this.recoveries.get(adapter));
-    this.recoveries.delete(adapter);
+    clearTimeout(this.recoveryTimers.get(adapter));
+    this.recoveryTimers.delete(adapter);
+    this.catalogQueue.delete(adapter);
+    this.loginQueue.delete(adapter);
     if (this.retries.delete(adapter) && !this.retries.size && this.retryTimer) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -515,45 +587,148 @@ export class Executors {
     if (!keepCatalog) this.cache.forget(id);
   }
 
-  /** One native operation and one commit per adapter, shared by startup, recovery and manual refresh. */
-  private probeOnce(adapter: AgentAdapter): Promise<boolean> {
+  /** Share one deadline and one commit across startup, recovery and manual refresh. */
+  private probeOnce(adapter: AgentAdapter, background = false, retryTimeout?: () => boolean): Promise<boolean> {
     const existing = this.probes.get(adapter);
-    if (existing) return existing.result;
+    if (existing) {
+      if (!existing.background || background) return existing.result;
+      // A user selection needs the full catalog even if a local check is still in flight.
+      existing.controller.abort();
+    }
     if (this.closed || this.adapters.get(adapter.id) !== adapter) return Promise.resolve(false);
     const controller = new AbortController();
-    const result = this.runProbe(adapter, controller).finally(() => {
+    const probe = (background && adapter.probeBackground) || adapter.probe;
+    const scope = this.cacheScope(adapter.id);
+    const result = this.runProbe(adapter, controller, probe, scope, retryTimeout).finally(() => {
       if (this.probes.get(adapter)?.controller === controller) this.probes.delete(adapter);
+      this.drainRecoveries();
     });
-    this.probes.set(adapter, { controller, result });
+    this.probes.set(adapter, { controller, result, background: probe !== adapter.probe, scope });
     return result;
   }
 
-  private async runProbe(adapter: AgentAdapter, controller: AbortController): Promise<boolean> {
+  // Resolving the default login can fail before we even call the adapter.
+  // Keep an independently verified installation available for explicit logins
+  // without probing another account or carrying over the default's catalog.
+  private async blockedDefault(id: ExecutorId): Promise<Readiness | null> {
+    const previous = this.infos.get(id)?.readiness;
+    if (previous?.status === "unsupported") return previous;
+    let binary: string;
+    if (this.locateBinary) {
+      const path = await this.locateBinary(id);
+      if (path === undefined) return null;
+      if (path === null) {
+        return {
+          ...errorReadiness(hostText("Install the executor to continue.", "请先安装执行器。")),
+          status: "not-installed",
+        };
+      }
+      binary = path;
+    } else {
+      // Embedded adapters can supply a virtual path. If a real executable was
+      // observed, its fingerprint must still match the successful probe.
+      if (previous?.status === "not-installed") return previous;
+      const cached = this.cache.get(id);
+      if (
+        !previous?.binary ||
+        !["ready", "partial", "needs-login"].includes(previous.status) ||
+        previous.catalogFallback ||
+        previous.probeFailure ||
+        !cached ||
+        cached.readiness.binary !== previous.binary ||
+        (cached.binaryMtimeMs !== null && !binaryMatches(cached))
+      )
+        return null;
+      binary = previous.binary;
+    }
+    return {
+      ...errorReadiness(
+        hostText("Check the default account or select another account.", "请检查默认账号或选择其他账号。"),
+      ),
+      status: "needs-login",
+      binary,
+    };
+  }
+
+  private async runProbe(
+    adapter: AgentAdapter,
+    controller: AbortController,
+    probe: AgentAdapter["probe"],
+    scope: string | undefined,
+    retryTimeout?: () => boolean,
+  ): Promise<boolean> {
     const { signal } = controller;
-    const scope = this.cacheScope(adapter.id);
     const stopped = new Promise<null>((resolve) => {
       signal.addEventListener("abort", () => resolve(null), { once: true });
     });
     let timedOut = false;
-    const timer = setTimeout(
-      () => {
-        timedOut = true;
-        controller.abort();
-      },
-      Math.min(75_000, Math.max(PROBE_TIMEOUT_MS, adapter.probeTimeoutMs ?? 0)),
-    );
-    timer.unref();
+    const budget = Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(PROBE_TIMEOUT_MS, adapter.probeTimeoutMs ?? 0));
+    const deadline = performance.now() + MAX_PROBE_TIMEOUT_MS;
+    const expire = () => {
+      timedOut = true;
+      controller.abort();
+    };
+    let timer = setTimeout(expire, budget).unref();
+    let confirmedBinary: string | null = null;
     let readiness: Readiness | null;
+    let resolving = true;
     try {
-      const { env, probeOptions } = this.resolveAdapterProbe(adapter.id);
-      readiness = await Promise.race([adapter.probe(signal, env, probeOptions), stopped]);
-    } catch {
+      const { env, probeOptions, isolatedProfile } = this.resolveAdapterProbe(adapter.id);
+      resolving = false;
+      const attempt = () => Promise.race([probe.call(adapter, signal, env, probeOptions), stopped]);
+      readiness = await attempt();
+      if (
+        readiness?.status === "error" &&
+        readiness.binary &&
+        (readiness.probeFailure === "version-timeout" || readiness.probeFailure === "timeout") &&
+        !signal.aborted &&
+        !this.closed &&
+        this.probes.get(adapter)?.controller === controller &&
+        scope === this.cacheScope(adapter.id) &&
+        performance.now() < deadline &&
+        retryTimeout?.()
+      ) {
+        // Keep the first timeout private and give the warmed CLI one more
+        // attempt within the hard cap. Never reuse its account or catalog.
+        confirmedBinary = readiness.binary;
+        clearTimeout(timer);
+        timer = setTimeout(expire, Math.min(budget, deadline - performance.now())).unref();
+        // Only a timed-out Windows handshake gets a normal-priority retry.
+        // Keep the same cancellation signal, account and absolute deadline.
+        readiness = await (readiness.probeFailure === "timeout"
+          ? withDiscoveryPriority(attempt, "timeout-retry")
+          : attempt());
+      }
+      if (isolatedProfile && readiness?.auth) {
+        readiness = {
+          ...readiness,
+          auth: {
+            ...readiness.auth,
+            accounts: readiness.auth.accounts.map((account) =>
+              account.source === "native_store" ? { ...account, source: "isolated_profile" } : account,
+            ),
+          },
+        };
+      }
+    } catch (error) {
       readiness = { ...errorReadiness("Agent discovery failed"), probeFailure: "handshake" };
+      if (
+        resolving &&
+        error instanceof AgentFailure &&
+        (error.code === "auth_required" || error.code === "rate_limited")
+      ) {
+        readiness = (await Promise.race([this.blockedDefault(adapter.id), stopped]).catch(() => null)) ?? readiness;
+      }
     } finally {
       clearTimeout(timer);
     }
     if (this.closed || this.adapters.get(adapter.id) !== adapter || (signal.aborted && !timedOut)) return false;
-    if (timedOut) readiness = { ...errorReadiness("Check timed out; retry shortly"), probeFailure: "timeout" };
+    if (timedOut)
+      readiness = {
+        ...errorReadiness("Check timed out; retry shortly"),
+        binary: confirmedBinary,
+        probeFailure: "timeout",
+      };
     if (!readiness) return false;
     const binary = await statBinaryAsync(readiness.binary);
     if (this.closed || this.probes.get(adapter)?.controller !== controller || scope !== this.cacheScope(adapter.id))
@@ -679,10 +854,14 @@ export class Executors {
       else if (info.readiness.status === "needs-login" && this.now() >= (this.loginCheckAfter.get(adapter) ?? 0))
         signedOut.push(adapter);
     }
-    await this.runProbeQueue([...changed, ...signedOut], before, (adapter) => {
+    await this.runProbeQueue([...changed, ...signedOut], before, async (adapter) => {
       if (before.get(adapter.id)?.readiness.status === "needs-login")
         this.loginCheckAfter.set(adapter, this.now() + MINUTE);
-      return this.refreshOne(adapter.id, { recover: true });
+      if (!adapter.probeBackground) return this.refreshOne(adapter.id, { recover: true });
+      if (await this.probeOnce(adapter, true)) {
+        await this.cache.flush();
+        this.publish();
+      }
     });
   }
 
@@ -693,30 +872,61 @@ export class Executors {
     if (!adapter || !info || this.closed) return;
     const pending = this.singleRefreshes.get(adapter);
     if (pending) return pending;
-    if (!executorCatalogNeedsRefresh(info, this.now()) || this.now() < (this.automaticAfter.get(adapter) ?? 0)) return;
-    this.automaticAfter.set(adapter, this.now() + MINUTE);
+    const now = this.now();
+    if (now < (this.automaticAfter.get(adapter) ?? 0)) return;
+    if (!executorCatalogNeedsRefresh(info, now)) {
+      // A visible selection can recheck a healthy catalog well before its cold-start
+      // cache expires. Bound native launches across windows and leave turns alone.
+      if (
+        !info.capabilities.modelCatalog ||
+        info.auth?.state === "unauthenticated" ||
+        (info.readiness.status !== "ready" && info.readiness.status !== "partial") ||
+        this.hasInteractiveWork() ||
+        now - (this.cache.get(id)?.probedAt ?? -Infinity) < MINUTE
+      )
+        return;
+    }
+    this.automaticAfter.set(adapter, now + MINUTE);
     await this.refreshOne(id, { recover: true });
   }
 
   private scheduleRecovery(adapter: AgentAdapter, observed: ExecutorInfo) {
-    if (this.closed || !executorCatalogNeedsRefresh(observed, this.now())) return;
+    if (this.closed || adapter.probeBackground || !executorCatalogNeedsRefresh(observed, this.now())) return;
     if (observed.readiness.status === "probing" || observed.readiness.catalogFallback?.reason === "reduced") return;
     // One short follow-up after activation or selection. No recursive retry or fleet scan.
+    const scope = this.cacheScope(adapter.id);
     const timer = setTimeout(() => {
-      this.recoveries.delete(adapter);
-      if (
-        this.closed ||
-        this.hasInteractiveWork() ||
-        this.infos.get(adapter.id) !== observed ||
-        this.adapters.get(adapter.id) !== adapter
-      )
-        return;
-      void withDiscoveryPriority(() => this.refreshOne(adapter.id)).catch((error: unknown) =>
-        console.error("[executors] catalog recovery failed:", error),
-      );
+      this.recoveryTimers.delete(adapter);
+      this.catalogQueue.set(adapter, { observed, scope });
+      this.drainRecoveries();
     }, 5_000);
     timer.unref();
-    this.recoveries.set(adapter, timer);
+    this.recoveryTimers.set(adapter, timer);
+  }
+
+  // A deadline or a released probe slot wakes the queues. Start the native timeout
+  // only on dispatch. A failed turn gets the next free slot before optional work.
+  private drainRecoveries() {
+    if (this.closed || (!this.loginQueue.size && !this.catalogQueue.size)) return;
+    const busy = this.hasInteractiveWork();
+    if (busy) this.catalogQueue.clear();
+    const capacity = busy ? 1 : probeCapacity();
+    for (const queue of [this.loginQueue, this.catalogQueue]) {
+      for (const [adapter, pending] of queue) {
+        if (this.probes.size >= capacity) return;
+        queue.delete(adapter);
+        const { id } = adapter;
+        if (
+          this.adapters.get(id) !== adapter ||
+          this.infos.get(id) !== pending.observed ||
+          this.cacheScope(id) !== pending.scope
+        )
+          continue;
+        void withDiscoveryPriority(() => this.refreshOne(id)).catch((error: unknown) =>
+          console.error("[executors] recovery failed:", error),
+        );
+      }
+    }
   }
 
   /** A targeted refresh never waits for unrelated adapters in the background sweep. */
@@ -756,10 +966,20 @@ export class Executors {
 
   /** Immediately marks an executor as `needs-login` on live 401/auth_required and schedules a fresh probe. */
   markNeedsLoginAndRefresh(id: ExecutorId, message?: string | null): void {
-    if (this.closed) return;
-    this.cancelProbe(id);
+    const adapter = this.adapters.get(id);
     const prev = this.infos.get(id);
-    if (prev && prev.readiness.status !== "needs-login") {
+    if (this.closed || !adapter || !prev) return;
+    const scope = this.cacheScope(id);
+    if (prev.readiness.status === "needs-login") {
+      // Parallel turns can all fail with the same expired default credential.
+      const pending = this.loginQueue.get(adapter);
+      const probe = this.probes.get(adapter);
+      if (pending?.observed === prev && pending.scope === scope) return;
+      if (probe && !probe.background && probe.scope === scope) return;
+    }
+    this.cancelProbe(id);
+    let observed = prev;
+    if (prev.readiness.status !== "needs-login") {
       const nextReadiness: Readiness = {
         ...prev.readiness,
         status: "needs-login",
@@ -770,17 +990,19 @@ export class Executors {
       delete nextReadiness.probeFailure;
       delete nextReadiness.modelRevision;
       delete nextReadiness.catalogFallback;
-      this.infos.set(id, {
+      observed = {
         ...prev,
         readiness: nextReadiness,
         ...(prev.auth ? { auth: { ...prev.auth, state: "unauthenticated", accounts: [], activeAccountId: null } } : {}),
-      });
+      };
+      this.infos.set(id, observed);
       this.publish();
     }
     this.abortPrewarm(id);
     this.evictEffortOptions(id);
     void this.cache.flush();
-    void this.refreshOne(id).catch(() => {});
+    this.loginQueue.set(adapter, { observed, scope });
+    this.drainRecoveries();
   }
 
   /** A probe already in flight may have opened the previous binary. */
@@ -805,8 +1027,8 @@ export class Executors {
     this.startGap?.release();
     for (const { controller } of this.probes.values()) controller.abort();
     this.probes.clear();
-    for (const timer of this.recoveries.values()) clearTimeout(timer);
-    this.recoveries.clear();
+    this.clearCatalogRecoveries();
+    this.loginQueue.clear();
     this.automaticAfter.clear();
     this.loginCheckAfter.clear();
     this.retries.clear();
@@ -1057,12 +1279,12 @@ export class Executors {
     this.infos.set(adapter.id, info);
   }
 
-  private publish() {
+  private publish(origin?: { quotaObservation: true }) {
     if (this.closed) return;
     // Persist compact events once for all transports. A single Pi catalog can contain
     // hundreds of models, most of which do not change during other Agents' probes.
     const executors = this.list().map((info) => projectCompactExecutor(info));
-    this.repo.write(() => this.repo.executorsChanged({ type: "executors.updated", executors }));
+    this.repo.write(() => this.repo.executorsChanged({ type: "executors.updated", executors, ...origin }));
   }
 
   // Only pace native startup work during an interactive turn.
@@ -1102,7 +1324,8 @@ export class Executors {
           continue;
         }
         const busy = this.hasInteractiveWork();
-        if (this.probes.size >= (busy ? 1 : probeCapacity()) && !this.probes.has(adapter)) {
+        const capacity = busy ? 1 : probeCapacity(!!startupPaths && !this.forcePublish);
+        if (this.probes.size >= capacity && !this.probes.has(adapter)) {
           await Promise.race([...this.probes.values()].map(({ result }) => result));
           continue;
         }
@@ -1155,9 +1378,26 @@ export class Executors {
     // A startup pass is a one-shot reconciliation. No periodic or post-start fleet scan.
     const atStart = new Map(this.infos);
     const checked = new Set<string>();
+    const skipped: AgentAdapter[] = [];
     const check = async (adapter: AgentAdapter) => {
       checked.add(adapter.id);
-      const changed = await this.probeOnce(adapter);
+      const background = startup && !this.forcePublish;
+      let retried = false;
+      const retryTimeout = () => {
+        if (
+          process.platform !== "win32" ||
+          !background ||
+          adapter.probeBackground ||
+          this.forcePublish ||
+          this.singleRefreshes.has(adapter) ||
+          this.hasInteractiveWork() ||
+          this.infos.get(adapter.id)?.readiness.status !== "probing"
+        )
+          return false;
+        retried = true;
+        return true;
+      };
+      const changed = await this.probeOnce(adapter, background, retryTimeout);
       const result = this.infos.get(adapter.id);
       if (changed && result) {
         dirty = true;
@@ -1165,11 +1405,21 @@ export class Executors {
         const status = result.readiness.status;
         const initialMiss = before === "probing" && (status === "not-installed" || status === "unsupported");
         schedulePublish(status !== before && !initialMiss);
+        // A full refresh joining startup still needs the deferred catalog. Skip it
+        // if a targeted selection has already replaced this observation.
+        if (background && adapter.probeBackground && executorCatalogNeedsRefresh(result, this.now())) {
+          atStart.set(adapter.id, result);
+          skipped.push(adapter);
+        }
       }
       if (
         startup &&
         !this.forcePublish &&
-        !this.recoveries.has(adapter) &&
+        !retried &&
+        !adapter.probeBackground &&
+        !this.recoveryTimers.has(adapter) &&
+        !this.catalogQueue.has(adapter) &&
+        !this.loginQueue.has(adapter) &&
         !this.singleRefreshes.has(adapter) &&
         result?.readiness.probeFailure &&
         !result.readiness.models.length
@@ -1188,7 +1438,7 @@ export class Executors {
         info.readiness.models.length ||
         this.infos.get(adapter.id) !== info ||
         this.hasInteractiveWork() ||
-        this.probes.size >= probeCapacity()
+        this.probes.size >= probeCapacity(!this.forcePublish)
       )
         return;
       const task = withDiscoveryPriority(() => check(adapter));
@@ -1198,7 +1448,6 @@ export class Executors {
     };
     const paths =
       startup && this.locateBinary ? await this.installations(onInstalled) : new Map<AgentAdapter, string | null>();
-    const skipped: AgentAdapter[] = [];
     const queue = [...this.adapters.values()]
       .filter((adapter) => {
         const info = this.infos.get(adapter.id);

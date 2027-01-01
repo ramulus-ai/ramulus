@@ -4,13 +4,14 @@
 import { createHostDirectoryStore, createHostStore } from "@ramulus/client";
 import type { Assignment, Item, Turn } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { chooseDestinationMenuItem } from "../shell/navigation.test-support.ts";
+import { beginShellResize } from "../shell/resize-phase.ts";
 import { Workbench } from "../Workbench.tsx";
 import { buildEntries, sameEntry } from "./model/entries.ts";
 import { AgentReportCard, DelegationCard, SubagentCard } from "./OrchestrationCards.tsx";
@@ -285,14 +286,19 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
         const sum = builtinDetails.querySelector("summary");
         fireEvent.click(sum ?? builtinLabel);
       }
-      await waitFor(
+      const skillTargets = await waitFor(
         () => {
           const builtin = document.querySelector<HTMLElement>('[data-builtin-skill="ramulus-orchestration"]');
           expect(builtin && within(builtin).getByRole("button", { name: /ramulus-orchestration/ })).toBeTruthy();
-          expect(screen.getByRole("switch", { name: "release-checklist" })).toBeTruthy();
+          return screen.getByRole("button", { name: /^release-checklist 的 Agent ·/ });
         },
         { timeout: 10_000 },
       );
+      fireEvent.click(skillTargets);
+      const picker = within(await screen.findByRole("dialog", { name: "release-checklist 的 Agent" }));
+      expect(picker.getByRole("button", { name: /^全部启用/ })).toBeTruthy();
+      expect(picker.getByRole("button", { name: /^全部关闭/ })).toBeTruthy();
+      fireEvent.click(picker.getByRole("button", { name: "关闭" }));
 
       // Agent files lives inside the Instructions section via the segmented tab.
       fireEvent.click(within(sidebar).getByText("指令"));
@@ -303,6 +309,127 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
         expect(screen.getByText("AGENTS.md")).toBeTruthy();
       });
     } finally {
+      store.stop();
+      client.dispose();
+    }
+  }, 20_000);
+
+  it("keeps a failed node readable on selection and routes alternate retries through More", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const snapshot = client.snapshot.bind(client);
+    const reason = "Permission denied for two commands";
+    const constraint = `Only read files under ${"long-directory/".repeat(12)}`;
+    client.snapshot = async () => {
+      const state = await snapshot();
+      const failed = state.assignments?.find((a) => a.id === "asgn-scroll");
+      if (!failed) throw new Error("Missing worktree assignment");
+      failed.status = "failed";
+      failed.reason = reason;
+      failed.context.constraints = [constraint];
+      return state;
+    };
+    const command = vi.spyOn(client, "command");
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      fireEvent.click(await screen.findByRole("button", { name: "查看图谱" }));
+      const stage = await waitFor(() => {
+        const el = document.querySelector<HTMLElement>(".graph-stage");
+        if (!el) throw new Error("Graph not loaded");
+        return el;
+      });
+      const failedNode = within(stage).getByRole("button", { name: /验证虚拟列表滚动修复/ });
+      const tap = { pointerType: "touch", pointerId: 1, clientX: 80, clientY: 110 };
+      fireEvent.pointerDown(failedNode, tap);
+      fireEvent.pointerUp(stage.querySelector(".graph-canvas-viewport")!, tap);
+      const panel = within(stage).getByRole("complementary", { name: "节点详情" });
+      const inspector = within(panel);
+      expect(inspector.getByText(reason)).toBeTruthy();
+      expect(inspector.getByRole("button", { name: "重试" })).toBeTruthy();
+      expect(inspector.getByRole("button", { name: "打开对话" })).toBeTruthy();
+      expect(inspector.queryByText("对比变更")).toBeNull();
+      expect(panel.closest(".graph-canvas-viewport")).toBeNull();
+
+      const details = inspector.getByText("任务详情").closest("details")!;
+      expect(details.open).toBe(false);
+      fireEvent.click(details.querySelector("summary")!);
+      expect(details.open).toBe(true);
+      expect(within(details).getByText(constraint)).toBeTruthy();
+      fireEvent.click(inspector.getByText("上下游脉络"));
+      fireEvent.click(inspector.getByRole("button", { name: "双语链接对齐" }));
+      expect(inspector.getByText("双语链接对齐")).toBeTruthy();
+      fireEvent.click(failedNode);
+      expect(inspector.getByText("任务详情").closest("details")?.open).toBe(false);
+
+      fireEvent.click(inspector.getByRole("button", { name: "更多操作" }));
+      expect(await screen.findByRole("menuitem", { name: "对比变更" })).toBeTruthy();
+      fireEvent.click(screen.getByRole("menuitem", { name: "切换重试…" }));
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: "Claude Code" }));
+      await waitFor(() => {
+        expect(
+          command.mock.calls.filter(([type]) => type === "assignment.retry").map(([, payload]) => payload),
+        ).toEqual([{ assignmentId: "asgn-scroll", executor: "claude" }]);
+        expect(inspector.queryByText(reason)).toBeNull();
+      });
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  }, 20_000);
+
+  it("previews phone tasks, keeps a draft across sheet gestures, and resets on a new selection", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      fireEvent.click(await screen.findByRole("button", { name: "查看图谱" }));
+      await waitFor(() => expect(document.querySelector(".graph-stage")).toBeTruthy());
+      vi.stubGlobal("innerWidth", 390);
+      vi.stubGlobal("innerHeight", 844);
+      fireEvent(window, new Event("resize"));
+      await waitFor(() => expect(document.documentElement.dataset.tier).toBe("mobile"));
+      const stage = document.querySelector<HTMLElement>(".graph-stage")!;
+      const cite = within(stage).getByRole("button", { name: /源码引用校验/ });
+      const done = within(stage).getByRole("button", { name: /双语链接对齐/ });
+      const viewport = stage.querySelector<HTMLElement>(".graph-canvas-viewport")!;
+      const touch = { pointerType: "touch", pointerId: 1, button: 0, clientX: 90, clientY: 160 };
+      fireEvent.pointerDown(cite, touch);
+      fireEvent.pointerUp(viewport, touch);
+      const panel = within(stage).getByRole("complementary", { name: "节点详情" });
+      const preview = within(panel);
+      const handle = preview.getByRole("button", { name: "详情" });
+      expect(handle.getAttribute("aria-expanded")).toBe("false");
+      expect(preview.queryByRole("textbox")).toBeNull();
+      fireEvent.click(preview.getByRole("button", { name: "回复" }));
+      fireEvent.change(preview.getByRole("textbox"), { target: { value: "Keep this draft" } });
+
+      const swipe = (dy: number, cancel = false) => {
+        const end = { ...touch, clientY: touch.clientY + dy };
+        fireEvent.pointerDown(handle, touch);
+        fireEvent.pointerMove(handle, end);
+        if (cancel) fireEvent.pointerCancel(handle, end);
+        else fireEvent.pointerUp(handle, end);
+      };
+      swipe(70, true);
+      expect(handle.getAttribute("aria-expanded")).toBe("true");
+      swipe(70);
+      expect(handle.getAttribute("aria-expanded")).toBe("false");
+      swipe(-60);
+      expect(preview.getByDisplayValue("Keep this draft")).toBeTruthy();
+      fireEvent.click(done);
+      expect(handle.getAttribute("aria-expanded")).toBe("false");
+      expect(preview.queryByDisplayValue("Keep this draft")).toBeNull();
+      expect(panel.querySelectorAll(".graph-ins-scroll")).toHaveLength(1);
+      fireEvent.click(done);
+      expect(handle.getAttribute("aria-expanded")).toBe("true");
+      swipe(70);
+      swipe(70);
+      expect(stage.contains(panel)).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+      fireEvent(window, new Event("resize"));
       store.stop();
       client.dispose();
     }
@@ -393,6 +520,10 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
       const standbyBtn = screen.getByRole("button", { name: /Standby Coordinator/ });
       expect(finishedBtn.className).not.toContain("is-dim");
       expect(standbyBtn.className).toContain("is-dim");
+      fireEvent.click(finishedBtn);
+      const panel = screen.getByRole("complementary", { name: "节点详情" });
+      expect(within(panel).getByText("Committed implementation")).toBeTruthy();
+      expect(panel.querySelector(".orch-findings")).toBeNull();
     } finally {
       store.stop();
       client.dispose();
@@ -566,11 +697,186 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
       // Clicking file:line routes to the reporting worker's workspace (cross-worktree/cross-workspace safe)
       fireEvent.click(screen.getByRole("button", { name: "src/app.ts:42" }));
       expect(openFile).toHaveBeenCalledWith("src/app.ts", 42, { workspaceId: "w-main" });
+      const findings = screen.getByRole("button", { name: "1 条发现" });
+      expect(findings.getAttribute("aria-expanded")).toBe("true");
+      fireEvent.click(findings);
+      expect(findings.getAttribute("aria-expanded")).toBe("false");
+      expect(findings.textContent).toContain("错误 ×1");
+      fireEvent.click(findings);
+      expect(findings.textContent).toBe("1 条发现");
     } finally {
       store.stop();
       client.dispose();
     }
   });
+
+  it("renders report Markdown, keeps links in the reporting workspace and handles each artifact kind", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    const openFile = vi.fn();
+    const openDiff = vi.fn();
+    const openWorkspace = vi.fn();
+    const copy = vi.fn();
+    const onLink = vi.fn();
+    const actions = {
+      agent: { id: "a-wiki", workspaceId: "w-renderer" },
+      openFile,
+      openDiff,
+      openWorkspace,
+      copy,
+      onLink,
+    } as unknown as ThreadActions;
+    try {
+      store.start();
+      await waitFor(() => expect(store.getState().assignments?.some((a) => a.id === "asgn-zh")).toBe(true));
+      const item = {
+        id: "i-report",
+        agentId: "a-wiki",
+        turnId: "turn",
+        order: 0,
+        createdAt: 1000,
+        kind: "agent_report",
+        reportId: "r-1",
+        assignmentId: "asgn-zh",
+        status: "partial",
+        summary: "**Review**\n\n- Fix `scope`\n- [Guide](docs/guide.md#L18)\n\n[Unsafe](javascript:alert(1))",
+        findings: [
+          { severity: "warn", title: "Check `api`", detail: "Use **both** guards", location: "src/api.ts:24:7" },
+        ],
+        artifacts: [
+          { kind: "file", label: "Source", ref: "src/code.ts#L3-L6" },
+          { kind: "diff", label: "Patch", ref: "src/code.ts" },
+          { kind: "branch", label: "Branch", ref: "w-renderer" },
+          { kind: "commit", label: "Revision", ref: "e3ac7c1" },
+          { kind: "command", label: "Test", ref: "pnpm test" },
+          { kind: "link", label: "Docs", ref: "https://example.test/docs" },
+        ],
+        nextAction: "Run `pnpm test`",
+      } satisfies Extract<Item, { kind: "agent_report" }>;
+      const view = render(
+        <HostProvider store={store}>
+          <I18nProvider i18n={createI18n("en")}>
+            <AgentReportCard item={item} actions={actions} fresh={false} />
+          </I18nProvider>
+        </HostProvider>,
+      );
+      const { container } = view;
+      expect(container.querySelector(".orch-report-summary strong")?.textContent).toBe("Review");
+      expect(container.querySelectorAll(".orch-report-summary li")).toHaveLength(2);
+      expect(container.querySelector('.orch-report a[href^="javascript:"]')).toBeNull();
+      expect(container.querySelector(".orch-next code")?.textContent).toBe("pnpm test");
+      fireEvent.click(screen.getByRole("link", { name: "Guide" }));
+      expect(onLink).toHaveBeenCalledWith("docs/guide.md#L18", "w-main");
+      const toggle = screen.getByRole("button", { name: "1 finding" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(toggle);
+      expect(container.querySelector(".orch-finding-title code")?.textContent).toBe("api");
+      expect(container.querySelector(".orch-finding-detail strong")?.textContent).toBe("both");
+      expect(screen.getByText("Warning")).toBeTruthy();
+      fireEvent.click(screen.getByRole("button", { name: "src/api.ts:24:7" }));
+      expect(openFile).toHaveBeenCalledWith("src/api.ts", 24, { workspaceId: "w-main", col: 7 });
+      for (const art of item.artifacts) fireEvent.click(screen.getByRole("button", { name: art.label }));
+      expect(openFile).toHaveBeenCalledWith("src/code.ts", 3, { workspaceId: "w-main", endLine: 6 });
+      expect(openDiff).toHaveBeenCalledWith("src/code.ts", "w-main");
+      expect(openWorkspace).toHaveBeenCalledWith("w-renderer");
+      expect(copy.mock.calls).toEqual([["e3ac7c1"], ["pnpm test"]]);
+      expect(onLink).toHaveBeenCalledWith("https://example.test/docs", "w-main");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["failed", "partial"] as const)(
+    "shows the failed report once alongside the %s task in the inspector",
+    async (taskStatus) => {
+      const client = createFixtureClient({ latencyMs: 0, script: false });
+      const snapshot = client.snapshot.bind(client);
+      client.snapshot = async () => {
+        const state = await snapshot();
+        const report = state.reports?.find((r) => r.id === "rep-zh-1");
+        const task = state.assignments?.find((a) => a.id === "asgn-zh");
+        if (!task || !report) throw new Error("Missing bilingual report fixture");
+        report.summary = `**Missing anchor** in \`docs\`\n\n${"Check the link. ".repeat(20)}`;
+        report.status = "failed";
+        task.status = taskStatus;
+        task.reason = report.summary.slice(0, 200);
+        return state;
+      };
+      const store = createHostStore(client);
+      try {
+        render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+        fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+        fireEvent.click(await screen.findByRole("button", { name: "查看图谱" }));
+        const node = await waitFor(() => {
+          const n = document.querySelector<HTMLElement>(".graph-node .is-report");
+          if (!n) throw new Error("Waiting for report");
+          return n;
+        });
+        expect(node.textContent).toBe("Missing anchor in docs");
+        expect(node.querySelector('[data-ic="x"]')).toBeTruthy();
+        fireEvent.click(node);
+        const panel = screen.getByRole("complementary", { name: "节点详情" });
+        const details = within(panel).queryByRole("button", { name: "详情", expanded: false });
+        if (details) fireEvent.click(details);
+        expect(
+          await within(panel).findByText("Missing anchor", { selector: ".orch-report-summary strong" }),
+        ).toBeTruthy();
+        expect(panel.querySelector(".graph-ins-reason")).toBeNull();
+        expect(within(panel).getAllByText("失败")).toHaveLength(1);
+        expect(within(panel).queryByText("部分完成") !== null).toBe(taskStatus === "partial");
+        expect(panel.querySelectorAll(".orch-finding")).toHaveLength(2);
+        expect(within(panel).getByText("警告")).toBeTruthy();
+      } finally {
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
+
+  it("keeps manual zoom and pan through split resizing and inspector dismissal until explicit Fit", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      fireEvent.click(await screen.findByRole("button", { name: "查看图谱" }));
+      await waitFor(() => expect(document.querySelector(".graph-hud")).toBeTruthy());
+      const stage = document.querySelector<HTMLElement>(".graph-stage")!;
+      const viewport = stage.querySelector<HTMLElement>(".graph-canvas-viewport")!;
+      const canvas = stage.querySelector<HTMLElement>(".graph-canvas")!;
+      const resize = (width: number) => {
+        const end = beginShellResize();
+        for (const el of [stage, viewport]) {
+          Object.defineProperty(el, "clientWidth", { value: width, configurable: true });
+          Object.defineProperty(el, "clientHeight", { value: 762, configurable: true });
+        }
+        act(() => end());
+      };
+      resize(1239);
+      const initial = canvas.style.transform;
+      fireEvent.click(within(stage).getByRole("button", { name: "放大" }));
+      const zoomed = canvas.style.transform;
+      expect(zoomed).not.toBe(initial);
+      resize(1240);
+      expect(canvas.style.transform).toBe(zoomed);
+      fireEvent.click(within(stage).getByRole("button", { name: /源码引用校验/ }));
+      const panel = within(stage).getByRole("complementary");
+      fireEvent.wheel(viewport, { deltaX: 170 });
+      const panned = canvas.style.transform;
+      expect(panned).not.toBe(zoomed);
+      fireEvent.click(within(panel).getByRole("button", { name: "关闭" }));
+      expect(canvas.style.transform).toBe(panned);
+      fireEvent.click(stage.querySelector(".graph-hud-pct")!);
+      expect(canvas.style.transform).not.toBe(panned);
+      const fitted = canvas.style.transform;
+      resize(1000);
+      expect(canvas.style.transform).not.toBe(fitted);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  }, 20_000);
 
   it("supports GraphView LR/TB layout switch, critical-path spotlight, minimap toggle, and inline CrossAgentQuestion reply inside Inspector", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
@@ -753,7 +1059,14 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
     ];
 
     const entries = buildEntries([turn], items);
-    // tc1 + tc2 merged into one tools entry, d1 + d2 coalesced into one delegation batch BEFORE note, d3 kept separate AFTER note
+    // Adding a sibling grows the existing card without moving it past tc2 or merging the tools across it.
+    const workIds = (stream: Item[]) =>
+      buildEntries([turn], stream)
+        .filter((e) => e.k === "tool" || e.k === "process" || e.k === "delegation")
+        .map((e) => e.id);
+    expect(workIds(items.slice(0, 4))).toEqual(["tc1", "d1", "tc2"]);
+    expect(workIds(items.slice(0, 5))).toEqual(["tc1", "d1", "tc2"]);
+    expect(workIds(items)).toEqual(["tc1", "d1", "tc2", "d3"]);
     const delegEntries = entries.filter((e) => e.k === "delegation");
     expect(delegEntries).toHaveLength(2);
     expect(delegEntries[0]?.k === "delegation" && delegEntries[0].items.map((x) => x.assignmentId)).toEqual([
@@ -761,9 +1074,6 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
       "asgn-2",
     ]);
     expect(delegEntries[1]?.k === "delegation" && delegEntries[1].items.map((x) => x.assignmentId)).toEqual(["asgn-3"]);
-    const procEntries = entries.filter((e) => e.k === "process");
-    expect(procEntries).toHaveLength(1);
-    expect(procEntries[0]?.k === "process" && procEntries[0].steps).toHaveLength(2);
 
     // Render the 2-task batch card: verifies model+effort chips on batch rows AND "全部中止" cancels all running tasks
     const client = createFixtureClient({ latencyMs: 0, script: false });
@@ -815,7 +1125,7 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
     }
   });
 
-  it("renders Right Inspector scenario + L0 tokens, collapsible ramulus-env built-ins, peer access, and built-in skills in Library", async () => {
+  it("shows inspector guidance and peer access, expands session skills and opens a built-in guide in Library", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const store = createHostStore(client);
     try {
@@ -847,8 +1157,8 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
           expect(within(rightSidebar).getByText("环境与能力")).toBeTruthy();
           expect(within(rightSidebar).getByText("编排")).toBeTruthy();
           expect(within(rightSidebar).getByText("约 248 tokens")).toBeTruthy();
-          expect(within(rightSidebar).getByText("release-checklist")).toBeTruthy();
-          expect(within(rightSidebar).getByRole("button", { name: /内置环境能力\s*\d+/ })).toBeTruthy();
+          expect(within(rightSidebar).getByText("使用记录不可用")).toBeTruthy();
+          expect(within(rightSidebar).getByText(/已注入 \d+/)).toBeTruthy();
           const peers = within(rightSidebar).getByText("跨主机派发 · 2");
           expect(peers.closest(".struct-runtime-card")).toBeTruthy();
           expect(within(rightSidebar).queryByText("访问权限与配额")).toBeNull();
@@ -856,16 +1166,19 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
         { timeout: 10_000 },
       );
 
-      // Built-in skills start collapsed; expanding reveals clickable built-in skill pills
-      expect(within(rightSidebar).queryByRole("button", { name: "ramulus-genui" })).toBeNull();
-      const routerBtn = within(rightSidebar).getByRole("button", { name: /内置环境能力\s*\d+/ });
-      fireEvent.click(routerBtn);
-      expect(routerBtn.getAttribute("aria-expanded")).toBe("true");
-      const genuiBtn = within(rightSidebar).getByRole("button", { name: "ramulus-genui" });
-      expect(genuiBtn).toBeTruthy();
-      expect(within(rightSidebar).getByRole("button", { name: "ramulus-core" })).toBeTruthy();
+      // A legacy Host supplies the adopted catalog without activity records.
+      const sidebar = within(rightSidebar);
+      const toggle = sidebar.getByRole("button", { name: /全部技能\s*\d+/ });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(sidebar.queryByText("release-checklist")).toBeNull();
+      expect(sidebar.queryByText("ramulus-genui")).toBeNull();
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(await sidebar.findByRole("button", { name: /release-checklist.*资源库/ })).toBeTruthy();
+      const genuiBtn = sidebar.getByRole("button", { name: /ramulus-genui.*内置/ });
+      expect(sidebar.getByRole("button", { name: /ramulus-core.*内置/ })).toBeTruthy();
 
-      // Click a built-in skill pill -> inspect dialog -> "在资源库中查看" jumps directly to Library › Skills
+      // The detail dialog links directly to Library › Skills.
       fireEvent.click(genuiBtn);
       const openInLibBtn = await screen.findByRole("button", { name: "在资源库中查看" }, { timeout: 10_000 });
       fireEvent.click(openInLibBtn);
@@ -1322,7 +1635,7 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
             requestId: "req-unopened-1",
             toolCallId: null,
             title: "Run npm test",
-            detail: "npm test",
+            detail: "command: /bin/zsh -lc 'export PATH=/opt/bin:$PATH; npm test > /tmp/test.log'",
             options: [
               { id: "allow_once", label: "Allow once", kind: "allow_once" as const },
               { id: "reject_once", label: "Deny", kind: "reject_once" as const },
@@ -1383,6 +1696,7 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
         </HostProvider>,
       );
       const allowBtn = await screen.findByRole("button", { name: "Allow once" });
+      expect(screen.getByText(/PATH=…; npm test > \/tmp\/test.log/)).toBeTruthy();
       fireEvent.click(allowBtn);
       await waitFor(() => {
         expect(answerChildPermission).toHaveBeenCalledWith("a-unopened-child", "req-unopened-1", "allow_once");

@@ -6,6 +6,7 @@ import { availableParallelism, homedir, loadavg } from "node:os";
 import { join } from "node:path";
 import { Readable, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
+import { aborted } from "node:util";
 import type * as acp from "@agentclientprotocol/sdk";
 import { client, ndJsonStream, PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import {
@@ -18,6 +19,7 @@ import {
   type AuthMethodDescriptor,
   canonicalizeEffort,
   compactFileDiff,
+  type EffortSetting,
   type ExecutorAuthInfo,
   type ExecutorId,
   type FileDiff,
@@ -40,12 +42,14 @@ import {
   type SkillInjectionMode,
   type SlashCommand,
   type StartOptions,
+  sameLoginIdentity,
   sanitizeNativeTitle,
   splitFastEffortToken,
   stripInjectedPromptEnvelopes,
   type ToolKind,
   type TurnInput,
   type TurnOrigin,
+  uniqueActiveAccount,
 } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
 import {
@@ -53,12 +57,14 @@ import {
   acpCatalogWithDetails,
   type BooleanConfigOption,
   extractThoughtLevelOptions,
+  familyEffortSuffixes,
   fastSiblingBaseId,
   findFastConfig,
   findFastSiblingModelId,
   findThinkingSiblingModelId,
   findThoughtConfig,
   nativeEffortValue,
+  openCodeDefaultEffort,
   type SelectConfigOption,
   selectChoices,
   selectConfig,
@@ -66,7 +72,8 @@ import {
   thoughtOptionHasFastVariants,
 } from "./internal/acp-catalog.ts";
 import {
-  AGY_API_KEY_MODE_ENV,
+  agyUsesApiKey,
+  agyUsesFileStore,
   discoverAgyDiskSessions,
   type IsolateAcpDiscovery,
   parseAgyDirArgs,
@@ -113,6 +120,7 @@ import { buildElicitationContent, type ElicitationFieldMeta, parseElicitationFor
 import { AgentError, buildAgentError, classifyFailure, errorMessage, transportLost } from "./internal/errors.ts";
 import { GrokTasks } from "./internal/grok-tasks.ts";
 import { hermesTasks } from "./internal/hermes-tasks.ts";
+import { IsolationError, isolationFailure } from "./internal/isolation-links.ts";
 import { arr, type JsonObject, num, obj, parseLine, redact, str } from "./internal/json.ts";
 import { kimiTasks } from "./internal/kimi-tasks.ts";
 import {
@@ -135,7 +143,7 @@ import {
   writeAgyHooksJson,
 } from "./internal/library.ts";
 import { formatPromptText } from "./internal/mentions.ts";
-import { matchWireModelId } from "./internal/model-match.ts";
+import { clampCanonicalEffort, matchWireModelId } from "./internal/model-match.ts";
 import {
   isMeaningfulGatewaySecret,
   readCodebuddySharedAuthSessionSync,
@@ -147,16 +155,23 @@ import { type ProbeLoginReport, parseVersion, probeCli } from "./internal/probe.
 import {
   AgentProcess,
   binaryOverrideVar,
+  captureInstallationDirs,
   resolveAgentLaunch,
   resolveSafeTempDir,
   runCommand,
   withDiscoveryPriority,
   withTimeout,
 } from "./internal/process.ts";
+import { applyAccountQuota } from "./internal/quota.ts";
 import { SessionCore } from "./internal/session.ts";
 import { sessionEnv } from "./internal/session-env.ts";
 import { type ParsedAcpCommands, parseAcpCommandsWithSkills } from "./internal/slash-commands.ts";
-import { compactSubagentSummary, detectSubagentToolCall, isNonSpawnToolName } from "./internal/subagent-detect.ts";
+import {
+  compactSubagentSummary,
+  type DetectedSubagentTool,
+  detectSubagentToolCall,
+  isNonSpawnToolName,
+} from "./internal/subagent-detect.ts";
 import { TaskFiles } from "./internal/task-files.ts";
 import {
   discoverDiskNativeSessions,
@@ -231,6 +246,8 @@ export interface AcpAgentConfig {
   catalogTimeoutMs?: number;
   loginTimeoutMs?: number;
   modelEffortOptions?: boolean;
+  /** Verified to read a changed thought selector between steps of one session/prompt. */
+  liveEffort?: boolean;
   /** Enable `modelEffortOptions` dynamically on probe when ACP advertises `thought_level` and clean probe teardown. */
   dynamicModelEffortOptions?: boolean;
   /**
@@ -248,7 +265,7 @@ export interface AcpAgentConfig {
     signal?: AbortSignal,
     extraArgs?: readonly string[],
   ) => Promise<Record<string, ModelEffortOptions> | null>;
-  /** Overlap `probeLogin` CLI checks with ACP catalog discovery to avoid sequential cold-start stalls. */
+  /** Overlap `probeLogin` with ACP initialization. Only open a session if the login report needs a catalog. */
   parallelLoginAndCatalog?: boolean;
   /**
    * True when the Agent exposes session-level `thought_level` over ACP without a `model` selector
@@ -399,11 +416,146 @@ const mergeOpenCodeAskPermission = (env: NodeJS.ProcessEnv) =>
   mergeOpenCodePermissionConfig(env, OPENCODE_ASK_PERMISSION);
 const mergeOpenCodeAllowPermission = (env: NodeJS.ProcessEnv) => mergeOpenCodePermissionConfig(env, "allow");
 
+// Both sources describe the same connections. Never manufacture a principal from
+// list order, a display name, or an API key supplied by the environment.
+function openCodeAccounts(groups: unknown[], root: JsonObject, disk: boolean): AccountSummary[] {
+  const rows: { account: AccountSummary; flag: boolean | undefined }[] = [];
+  let conflict = false;
+  let omittedConnection = false;
+  const activeIds = (entry: JsonObject) =>
+    [entry.activeAccountId, entry.activeConnectionId, entry.selectedAccountId, entry.selectedConnectionId]
+      .map((v) => str(v).trim())
+      .filter(Boolean);
+  const rootIds = new Set(activeIds(root));
+  // Connection IDs are local to a provider. All group selections must name
+  // the same pair, even when different providers reuse the same native ID.
+  const connectionKey = (provider: string, id: string) => JSON.stringify([provider, id]);
+  const groupSelections = new Set<string>();
+  const providerHint = str(root.activeProvider).trim() || str(root.activeProviderId).trim();
+  if (root.activeProvider && root.activeProviderId && root.activeProvider !== root.activeProviderId) conflict = true;
+  for (const raw of groups) {
+    const item = obj(raw);
+    const nested = Array.isArray(item.connections) || Array.isArray(item.accounts);
+    const provider = str(item.provider).trim() || (nested ? str(item.id).trim() : "");
+    const label = str(item.name) || provider;
+    if (item.declaredProvider && item.declaredProvider !== provider) conflict = true;
+    if (!provider && !label) {
+      if (nested || item.active === true || item.isActive === true) conflict = true;
+      continue;
+    }
+    const connections = nested ? arr(item.connections ?? item.accounts) : [item];
+    const ids = activeIds(item);
+    const providerFlags = nested
+      ? [item.active, item.isActive, item.selected, item.isSelected].filter((flag) => flag !== undefined)
+      : [];
+    const inactive = providerFlags.includes(false);
+    if (
+      providerFlags.some((flag) => typeof flag !== "boolean" || flag !== providerFlags[0]) ||
+      (inactive && (ids.length > 0 || providerHint === provider))
+    )
+      conflict = true;
+    for (const id of ids) {
+      groupSelections.add(connectionKey(provider, id));
+      if (!provider || !connections.some((connection) => str(obj(connection).id).trim() === id)) conflict = true;
+    }
+    for (const rawConnection of connections) {
+      const conn = obj(rawConnection);
+      const flags = [conn.active, conn.isActive, conn.selected, conn.isSelected].filter((v) => v !== undefined);
+      if (inactive && flags.includes(true)) conflict = true;
+      if (flags.some((v) => typeof v !== "boolean" || v !== flags[0]) || (conn.provider && conn.provider !== provider))
+        conflict = true;
+      const id = str(conn.id).trim();
+      if (disk && !conn.key && !conn.access && !conn.refresh && !conn.token) {
+        // Filtering login material must not turn a different connection into the sole active account.
+        if (nested || id || flags.length) omittedConnection = true;
+        const selectedAtRoot = rootIds.has(id) && (!providerHint || providerHint === provider);
+        if (flags.includes(true) || ids.includes(id) || selectedAtRoot) conflict = true;
+        continue;
+      }
+      const email = str(conn.email) || str(item.email) || null;
+      const method = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
+      const workspace = str(conn.workspaceAccountId);
+      const organization = str(conn.organizationId);
+      rows.push({
+        flag: inactive ? false : typeof flags[0] === "boolean" ? flags[0] : undefined,
+        account: {
+          id: id || `opencode:${provider}:${rows.length}`,
+          stableIdentity: Boolean(provider && id && id !== provider && !id.startsWith("opencode:")),
+          provider: provider || label,
+          source: "native_store",
+          authKind: method.includes("oauth") ? "subscription_oauth" : "api_key",
+          status: "active",
+          email,
+          displayName: email || str(conn.label) || label,
+          orgOrWorkspace: null,
+          ...(workspace ? { workspaceAccountId: workspace } : {}),
+          ...(organization ? { organizationId: organization } : {}),
+          plan: str(conn.plan) || str(item.plan) || null,
+          endpoint: null,
+          expiresAt: typeof conn.expires === "number" ? conn.expires : null,
+          rateLimits: null,
+          isActive: false,
+        },
+      });
+    }
+  }
+
+  const marked = rows.filter(({ flag }) => flag);
+  const matching = rows.filter(
+    ({ account }) =>
+      (!providerHint || providerHint === account.provider) &&
+      (!rootIds.size || rootIds.has(account.id)) &&
+      (!groupSelections.size || groupSelections.has(connectionKey(account.provider, account.id))),
+  );
+  // Check uniqueness before excluding inactive rows. An unqualified ID alone
+  // cannot establish that a different provider's unmarked connection is active.
+  const selectedById = (rootIds.size > 0 || groupSelections.size > 0) && matching.length === 1;
+  const soleConnection = rows.length === 1 && !omittedConnection;
+  const candidates = matching.filter(
+    ({ flag }) => flag === true || (flag === undefined && (selectedById || soleConnection)),
+  );
+  const active = candidates.length === 1 ? candidates[0] : undefined;
+  const keys = new Set(rows.map(({ account }) => connectionKey(account.provider, account.id)));
+  if (
+    conflict ||
+    keys.size !== rows.length ||
+    rootIds.size > 1 ||
+    groupSelections.size > 1 ||
+    marked.length > 1 ||
+    !active?.account.stableIdentity ||
+    (marked.length && active !== marked[0])
+  ) {
+    for (const { account } of rows) account.stableIdentity = false;
+  } else {
+    active.account.isActive = true;
+  }
+  return rows.map(({ account }) => account);
+}
+
+function openCodeAuth(accounts: AccountSummary[], now: number): ExecutorAuthInfo {
+  const active = accounts.find((account) => account.isActive && account.stableIdentity);
+  return {
+    topology: "multi-provider",
+    state: accounts.length ? "authenticated" : "unauthenticated",
+    accounts,
+    activeAccountId: active?.id ?? null,
+    canSwitchAccount: !!active && accounts.some((account) => !account.isActive && account.stableIdentity),
+    canPinAccount: false,
+    canLogout: !!active,
+    supportsIsolatedProfiles: true,
+    methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
+    manualCommand: "opencode auth login",
+    lastCheckedAt: now,
+  };
+}
+
 export const opencodeConfig: AcpAgentConfig = {
   id: "opencode",
+  liveEffort: true,
   name: "OpenCode",
   command: "opencode",
   args: ["acp"],
+  preferHandshakeVersion: true,
   loginCommand: "opencode auth login",
   supportsCompactSlash: true,
   authTopology: "multi-provider",
@@ -424,7 +576,9 @@ export const opencodeConfig: AcpAgentConfig = {
     ],
   }),
   switchAccount: async (binary, { accountId, provider }, env, extraArgs) => {
-    const args = provider ? ["auth", "switch", provider, accountId] : ["auth", "switch", accountId];
+    if (!provider || !accountId || accountId.startsWith("opencode:") || accountId === provider)
+      throw new AgentError("unsupported", "Select a specific OpenCode connection");
+    const args = ["auth", "switch", provider, accountId];
     if (extraArgs?.length) args.push(...extraArgs);
     const res = await runCommand(binary, args, { env, timeoutMs: 12_000 });
     if (!res.ok) {
@@ -432,12 +586,9 @@ export const opencodeConfig: AcpAgentConfig = {
     }
   },
   logout: async (binary, { provider, accountId }, env, extraArgs) => {
-    const args = ["auth", "logout"];
-    if (provider) args.push(provider);
-    // Preserve real credential IDs for logout; omit synthetic disk placeholders (`opencode:*`).
-    if (provider && accountId && !accountId.startsWith("opencode:") && accountId !== provider) {
-      args.push(accountId);
-    }
+    if (!provider || !accountId || accountId.startsWith("opencode:") || accountId === provider)
+      throw new AgentError("unsupported", "Select a specific OpenCode connection");
+    const args = ["auth", "logout", provider, accountId];
     if (extraArgs?.length) args.push(...extraArgs);
     const res = await runCommand(binary, args, { env, timeoutMs: 12_000 });
     if (!res.ok) {
@@ -488,6 +639,7 @@ export const opencodeConfig: AcpAgentConfig = {
         seen.add(provider);
         added.push({
           id: `opencode:env:${provider}`,
+          stableIdentity: false,
           provider,
           source: "host_env",
           authKind: "api_key",
@@ -524,76 +676,20 @@ export const opencodeConfig: AcpAgentConfig = {
         env.OPENCODE_CONFIG_CONTENT?.trim() || cfgCandidateRaws.find((content) => Boolean(content?.trim())) || null;
       const diskAccounts: AccountSummary[] = [];
       const seenProviders = new Set<string>();
-      let realSwitchableAccountCount = 0;
       if (authRaw) {
         try {
-          const parsed = JSON.parse(authRaw) as Record<string, unknown>;
-          for (const [provider, rawVal] of Object.entries(parsed)) {
-            if (!provider || !rawVal || typeof rawVal !== "object") continue;
-            const entry = rawVal as Record<string, unknown>;
-            const rawConnections = Array.isArray(rawVal)
-              ? rawVal
-              : Array.isArray(entry.connections)
-                ? entry.connections
-                : Array.isArray(entry.accounts)
-                  ? entry.accounts
-                  : null;
-            if (rawConnections && rawConnections.length > 0) {
-              for (const [cIdx, rawConn] of rawConnections.entries()) {
-                const conn = obj(rawConn);
-                if (!conn.key && !conn.access && !conn.refresh && !conn.token) continue;
-                seenProviders.add(provider);
-                const realId = str(conn.id).trim();
-                if (realId) realSwitchableAccountCount += 1;
-                const connType = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
-                const email = str(conn.email) || str(entry.email) || null;
-                const explicitActive = conn.active === true || conn.isActive === true || conn.selected === true;
-                diskAccounts.push({
-                  id: realId || `opencode:${provider}:${cIdx}`,
-                  provider,
-                  source: "native_store",
-                  authKind: connType.includes("oauth") ? "subscription_oauth" : "api_key",
-                  status: "active",
-                  email,
-                  displayName: email || str(conn.label) || provider,
-                  orgOrWorkspace: null,
-                  plan: str(conn.plan) || null,
-                  endpoint: null,
-                  expiresAt: typeof conn.expires === "number" ? conn.expires : null,
-                  rateLimits: null,
-                  isActive: explicitActive,
-                });
-              }
-              continue;
-            }
-            const type = str(entry.type).toLowerCase();
-            if (!entry.key && !entry.access && !entry.refresh && !entry.token) continue;
-            seenProviders.add(provider);
-            const realId = str(entry.id).trim();
-            if (realId) realSwitchableAccountCount += 1;
-            const explicitActive = entry.active === true || entry.isActive === true || entry.selected === true;
-            diskAccounts.push({
-              id: realId || `opencode:${provider}`,
-              provider,
-              source: "native_store",
-              authKind: type.includes("oauth") ? "subscription_oauth" : "api_key",
-              status: "active",
-              email: str(entry.email) || null,
-              displayName: str(entry.email) || str(entry.label) || provider,
-              orgOrWorkspace: null,
-              plan: str(entry.plan) || null,
-              endpoint: null,
-              expiresAt: typeof entry.expires === "number" ? entry.expires : null,
-              rateLimits: null,
-              isActive: explicitActive || diskAccounts.length === 0,
-            });
-          }
-          const firstAccount = diskAccounts[0];
-          if (firstAccount && !diskAccounts.some((a) => a.isActive)) {
-            firstAccount.isActive = true;
-          }
+          const parsed = obj(JSON.parse(authRaw));
+          const groups = Array.isArray(parsed.providers)
+            ? parsed.providers
+            : Object.entries(parsed).map(([provider, entry]) =>
+                Array.isArray(entry)
+                  ? { provider, connections: entry }
+                  : { ...obj(entry), provider, declaredProvider: obj(entry).provider },
+              );
+          diskAccounts.push(...openCodeAccounts(groups, parsed, true));
+          for (const account of diskAccounts) seenProviders.add(account.provider);
         } catch {
-          // ignore malformed auth.json and fall back below
+          // A malformed file cannot establish a login. Try the native list below.
         }
       }
       if (cfgRaw) {
@@ -617,6 +713,7 @@ export const opencodeConfig: AcpAgentConfig = {
               null;
             cfgAccounts.push({
               id: `opencode:cfg:${provider}`,
+              stableIdentity: false,
               provider,
               source: "native_store",
               authKind: "custom_gateway",
@@ -631,8 +728,7 @@ export const opencodeConfig: AcpAgentConfig = {
               isActive: Boolean(defaultProvider && provider.toLowerCase() === defaultProvider),
             });
           }
-          if (defaultProvider && cfgAccounts.some((a) => a.isActive)) {
-            for (const existing of diskAccounts) existing.isActive = false;
+          if (!diskAccounts.length && defaultProvider && cfgAccounts.some((a) => a.isActive)) {
             cfgAccounts.sort((a, b) => Number(b.isActive) - Number(a.isActive));
             diskAccounts.unshift(...cfgAccounts);
           } else {
@@ -645,26 +741,9 @@ export const opencodeConfig: AcpAgentConfig = {
           // ignore malformed opencode.json
         }
       }
-      const hasStoredAccounts = diskAccounts.length > 0;
       diskAccounts.push(...collectEnvAccounts(seenProviders, diskAccounts.length));
       if (diskAccounts.length > 0) {
-        const activeAccount = diskAccounts.find((acct) => acct.isActive) ?? diskAccounts[0] ?? null;
-        return {
-          state: "ready",
-          auth: {
-            topology: "multi-provider",
-            state: "authenticated",
-            accounts: diskAccounts,
-            activeAccountId: activeAccount?.id ?? null,
-            // Enable account switching only when real multi-account credential IDs exist on disk.
-            canSwitchAccount: realSwitchableAccountCount > 1,
-            canLogout: hasStoredAccounts,
-            supportsIsolatedProfiles: true,
-            methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
-            manualCommand: "opencode auth login",
-            lastCheckedAt: now,
-          },
-        };
+        return { state: "ready", auth: openCodeAuth(diskAccounts, now) };
       }
     }
 
@@ -679,82 +758,15 @@ export const opencodeConfig: AcpAgentConfig = {
         const list = Array.isArray(parsed)
           ? parsed
           : arr(obj(parsed).providers ?? obj(parsed).credentials ?? obj(parsed).accounts);
-        const accounts: AccountSummary[] = [];
-        list.forEach((raw, idx) => {
-          const item = obj(raw);
-          const provider = str(item.provider) || str(item.id) || str(item.name);
-          if (!provider) return;
-          const providerLabel = str(item.name) || provider;
-          const connections = arr(item.connections);
-          if (connections.length > 0) {
-            connections.forEach((connRaw, cIdx) => {
-              const conn = obj(connRaw);
-              const method = (str(conn.method) || str(conn.type) || str(conn.label)).toLowerCase();
-              const isOAuth = method.includes("oauth");
-              const email = str(conn.email) || str(item.email) || null;
-              const connLabel = str(conn.label);
-              const display =
-                email ||
-                (connLabel && connLabel.toLowerCase() !== providerLabel.toLowerCase()
-                  ? `${providerLabel} (${connLabel})`
-                  : providerLabel);
-              const explicitActive = conn.active === true || conn.isActive === true || conn.selected === true;
-              accounts.push({
-                id: str(conn.id) || `${provider}-${idx}-${cIdx}`,
-                provider,
-                source: "native_store",
-                authKind: isOAuth ? "subscription_oauth" : "api_key",
-                status: "active",
-                email,
-                displayName: display,
-                orgOrWorkspace: null,
-                plan: str(conn.plan) || str(item.plan) || null,
-                endpoint: null,
-                expiresAt: null,
-                rateLimits: null,
-                isActive: explicitActive,
-              });
-            });
-            return;
-          }
-          const explicitActive = item.active === true || item.isActive === true || item.selected === true;
-          accounts.push({
-            id: str(item.id) || `${provider}-${idx}`,
-            provider,
-            source: "native_store",
-            authKind: str(item.type).toLowerCase().includes("oauth") ? "subscription_oauth" : "api_key",
-            status: "active",
-            email: str(item.email) || null,
-            displayName: str(item.label) || str(item.email) || providerLabel,
-            orgOrWorkspace: null,
-            plan: str(item.plan) || null,
-            endpoint: null,
-            expiresAt: null,
-            rateLimits: null,
-            isActive: explicitActive,
-          });
-        });
-        const cliAccountCount = accounts.length;
-        const seenCliProviders = new Set(accounts.map((acct) => acct.provider));
-        accounts.push(...collectEnvAccounts(seenCliProviders, accounts.length));
-        const activeAccount = accounts.find((acct) => acct.isActive) ?? accounts[0] ?? null;
-        if (activeAccount) activeAccount.isActive = true;
-        if (accounts.length > 0) {
-          return {
-            state: "ready",
-            auth: {
-              topology: "multi-provider",
-              state: "authenticated",
-              accounts,
-              activeAccountId: activeAccount?.id ?? null,
-              canSwitchAccount: cliAccountCount > 1,
-              canLogout: cliAccountCount > 0,
-              supportsIsolatedProfiles: true,
-              methods: opencodeConfig.authMethods ? [...opencodeConfig.authMethods] : [],
-              manualCommand: "opencode auth login",
-              lastCheckedAt: now,
-            },
-          };
+        const accounts = openCodeAccounts(list, obj(parsed), false);
+        const seen = new Set(accounts.map((account) => account.provider));
+        accounts.push(...collectEnvAccounts(seen, accounts.length));
+        if (
+          accounts.length ||
+          Array.isArray(parsed) ||
+          ["providers", "credentials", "accounts"].some((k) => Array.isArray(obj(parsed)[k]))
+        ) {
+          return { state: accounts.length ? "ready" : "needs-login", auth: openCodeAuth(accounts, now) };
         }
       } catch {
         // non-JSON output (e.g. fixture) — fall through to ACP catalog probe
@@ -815,7 +827,8 @@ export const geminiConfig: AcpAgentConfig = {
         // optional metadata file absent
       }
       accounts.push({
-        id: activeEmail ? `gemini:${activeEmail}` : "gemini-oauth",
+        id: "gemini-oauth",
+        stableIdentity: false,
         provider: "google",
         source: env.GEMINI_CLI_HOME ? "isolated_profile" : "native_store",
         authKind: endpoint ? "custom_gateway" : "subscription_oauth",
@@ -1197,20 +1210,23 @@ function diffsOf(content: unknown, cwd = ""): FileDiff[] {
         oldText,
         newText: str(c.newText),
       });
-    });
+    })
+    .filter((diff) => diff.path);
 }
 
 function locationsOf(value: unknown, cwd = ""): { path: string; line: number | null; external?: boolean }[] {
-  return arr(value).map((l) => {
-    const loc = obj(l);
-    const norm = normalizeWorkspacePath(str(loc.path), cwd);
-    const line = num(loc.line);
-    return {
-      path: norm.path,
-      line: line === null ? null : Math.trunc(line),
-      ...(norm.external ? { external: true } : {}),
-    };
-  });
+  return arr(value)
+    .map((l) => {
+      const loc = obj(l);
+      const norm = normalizeWorkspacePath(str(loc.path), cwd);
+      const line = num(loc.line);
+      return {
+        path: norm.path,
+        line: line === null ? null : Math.trunc(line),
+        ...(norm.external ? { external: true } : {}),
+      };
+    })
+    .filter((location) => location.path);
 }
 
 type Pending =
@@ -1466,6 +1482,10 @@ export function normalizeAcpPromptUsage(rawUsage: unknown, executor?: string): N
   };
 }
 
+function grokTokenCount(value: unknown): number | null {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0 ? value : null;
+}
+
 const GEMINI_DOTENV_LAUNCH_KEYS = new Set([
   "GEMINI_API_KEY",
   "GOOGLE_API_KEY",
@@ -1612,7 +1632,10 @@ export function withDefaultAgentEnv(
       if (merged[key] === undefined) merged[key] = value;
     }
   }
-  if (config.id === "gemini") {
+  if (config.id === "omp" && !config.custom && merged.OMP_AGENT_DIR?.trim()) {
+    // OMP 19 reads Pi's directory variable even for an explicitly selected OMP profile.
+    merged.PI_CODING_AGENT_DIR = merged.OMP_AGENT_DIR;
+  } else if (config.id === "gemini") {
     hydrateGeminiDotEnv(merged);
   } else if (config.id === "codebuddy" && !opts?.skipCodebuddyModelsHydration) {
     hydrateCodebuddyModelsApiKey(merged);
@@ -1687,6 +1710,11 @@ function addHermesGatewayGoal({ commands }: ParsedAcpCommands, raw: unknown[]) {
   });
 }
 
+interface AgyCompaction {
+  usage?: { used: number; size: number | null; costUsd: number | null };
+  boundary?: { summary: string | null; before: number | null; after: number | null };
+}
+
 interface AcpCatalogDiscovery {
   models: ModelOption[];
   /** Some CLIs offer plan only in newer versions. Older builds use manual approval. */
@@ -1737,6 +1765,9 @@ class AcpSession implements AgentSession {
   #taskFiles?: TaskFiles;
   #grokTasks: GrokTasks | null = null;
   #grokTurnUsage: NormalizedAcpPromptUsage | null = null;
+  #grokWindows?: Map<string, number>;
+  #grokWindowModel = "";
+  #grokCompact: { method: string; before: number | null; after?: number | null } | null = null;
   readonly #env: NodeJS.ProcessEnv;
   #cancelling = false;
   #startedTools = new Set<string>();
@@ -1774,6 +1805,14 @@ class AcpSession implements AgentSession {
   >();
   /** Maps spawning parentToolCallId → owning session-level subagentId to avoid duplicate tool-call subagents. */
   #toolCallSubagentOwner = new Map<string, string>();
+  #pendingSubagentTools = new Map<
+    string,
+    DetectedSubagentTool & {
+      parentSubagentId: string | null;
+      result?: { status: "completed" | "failed"; output: string | null };
+    }
+  >();
+  #childSessions = false;
   /** Incremental disk-transcript subagent hydrator for Antigravity (`agy`). */
   readonly #agySubagents: AgySubagentTracker | null;
   readonly #turnTasks = new NativeTaskList(
@@ -1788,6 +1827,9 @@ class AcpSession implements AgentSession {
   #legacyModels: JsonObject = {};
   #defaultModel: string | null = null;
   #defaultEffort: string | null = null;
+  #selectedEffort: string | null = null;
+  #resumeOnEffortChange = false;
+  #canReloadMagpie = false;
   #supportsImages = false;
   #supportsEmbeddedContext = false;
   #supportsSystemPrompt = false;
@@ -1825,16 +1867,18 @@ class AcpSession implements AgentSession {
   #compactions = new Map<string, { summary: string; error: string; terminal: boolean }>();
   #compacting: {
     pendingId: string | null;
+    agy: AgyCompaction | null;
     completed: boolean;
     tokensBefore: number | null;
     tokensAfter: number | null;
     textParts: string[];
     failure: AgentError | null;
+    grokResult: { summary: string | null } | null;
   } | null = null;
   /** Wake command discovery only after a non-empty snapshot for the new session. */
   #commandsListener: ((sessionId: string) => void) | null = null;
   /** First-turn compact instructions + staged skills fallback (and post-compaction reminder) for ACP agents without native config flags. */
-  #pendingPromptContext: string | null = null;
+  #pendingPromptContext: (() => string | null) | null = null;
   /** True when the session uses native systemPrompt injection (ACP `systemPrompt`, agy `_meta`, grok `_meta.rules`, or CLI `--append-system-prompt`). */
   #usesNativeSystemPrompt = false;
   /** Suppresses premature intermediate `session.mode` / `session.model` notifications pushed while Ramulus is applying a multi-step config sequence (e.g. model + effort). */
@@ -1901,6 +1945,15 @@ class AcpSession implements AgentSession {
       ...preLaunchArgs,
       ...baseConfigArgs,
       ...postLaunchArgs,
+      // Copilot can echo a provider/model as current in ACP before its inference engine
+      // has selected the provider. Bind an explicit BYOK model at process launch as well.
+      ...(!config.custom &&
+      config.id === "copilot" &&
+      options.model &&
+      /^[\w.][\w.-]*\//.test(options.model) &&
+      !options.extraArgs?.some((arg) => arg === "--model" || arg.startsWith("--model="))
+        ? ["--model", options.model]
+        : []),
       ...writableRootArgs,
       ...(options.extraArgs ?? []),
       ...(this.#scheduledOmpRead ? ["--no-tools", "--tools=read,grep,glob,ask"] : []),
@@ -1972,21 +2025,22 @@ class AcpSession implements AgentSession {
       ) {
         this.#grokTasks.update(obj(msg.params));
       }
-      if (msg.method === "_x.ai/session/update" && msg.id === undefined) {
+      if (this.executor === "grok" && msg.id === undefined && !this.#core.closing) {
         const params = obj(msg.params);
-        const upd = obj(params.update);
-        const kind = str(upd.sessionUpdate);
-        if (kind === "turn_completed") {
-          const normalized = normalizeAcpPromptUsage(upd.usage, this.executor);
-          if (normalized) this.#grokTurnUsage = normalized;
-        } else if (kind === "goal_updated") {
-          const sid = str(params.sessionId) || this.#sessionId;
-          if (sid) {
-            const parsed = parseGrokGoalUpdate(upd, sid, this.#goal ?? null);
-            if (parsed !== undefined) this.#recordNativeGoal(sid, parsed);
+        if (msg.method === "_x.ai/models/update") {
+          if (
+            !this.#replaying &&
+            this.#sessionId &&
+            (params.sessionId === undefined || params.sessionId === this.#sessionId)
+          ) {
+            this.#readGrokWindows(params);
           }
+          return;
         }
-        return;
+        if (msg.method === "_x.ai/session/update" || msg.method === "_x.ai/session_notification") {
+          this.#onGrokNotificationUpdate(msg.method, params);
+          return;
+        }
       }
       controller.enqueue(message);
     };
@@ -2075,6 +2129,9 @@ class AcpSession implements AgentSession {
     const agentCapabilities = init.agentCapabilities ?? {};
     const capsMeta = obj(obj(agentCapabilities)._meta);
     const sessionCapsObj = obj(agentCapabilities.sessionCapabilities);
+    this.#childSessions =
+      this.executor === "opencode" ||
+      Boolean(obj(agentCapabilities).subagents || sessionCapsObj.subagents || capsMeta.cursor);
     const initMeta = obj(obj(init)._meta);
     this.#supportsImages = Boolean(agentCapabilities.promptCapabilities?.image);
     const supportsEmbeddedContext = Boolean(agentCapabilities.promptCapabilities?.embeddedContext);
@@ -2163,7 +2220,7 @@ class AcpSession implements AgentSession {
       return { results, complete: true };
     }
     const available = new Set(selectChoices(modelOption).map((c) => c.value));
-    const currentId = modelOption.currentValue;
+    const initialEfforts = extractThoughtLevelOptions(this.#configOptions);
     const deadline = Date.now() + options.maxBudgetMs;
     const batch: Record<string, ModelEffortOptions> = {};
     let batchCount = 0;
@@ -2184,10 +2241,10 @@ class AcpSession implements AgentSession {
         break;
       }
       if (!available.has(modelId)) continue;
-      if (modelId === currentId) {
-        const cur = extractThoughtLevelOptions(this.#configOptions);
-        results[modelId] = cur;
-        batch[modelId] = cur;
+      if (modelId === modelOption.currentValue) {
+        // An earlier iteration may already have moved the session to another model.
+        results[modelId] = initialEfforts;
+        batch[modelId] = initialEfforts;
         batchCount += 1;
         continue;
       }
@@ -2202,7 +2259,11 @@ class AcpSession implements AgentSession {
           remaining,
           `${this.#config.name} sweep ${modelId}`,
         );
-        if (res.configOptions) this.#configOptions = res.configOptions;
+        if (!res.configOptions || selectConfig(res.configOptions, "model")?.currentValue !== modelId) {
+          complete = false;
+          continue;
+        }
+        this.#configOptions = res.configOptions;
         const extracted = extractThoughtLevelOptions(this.#configOptions);
         results[modelId] = extracted;
         batch[modelId] = extracted;
@@ -2219,6 +2280,14 @@ class AcpSession implements AgentSession {
     return { results, complete };
   }
 
+  async #canProbeEfforts(caps: acp.AgentCapabilities, isolated: boolean): Promise<boolean> {
+    if (isolated || caps.sessionCapabilities?.delete) return true;
+    // Only proceed if OpenCode actually opened the private OPENCODE_DB
+    // during initialize. Older binaries may ignore the environment override.
+    const db = this.executor === "opencode" && !this.#config.custom && this.#env.OPENCODE_DB;
+    return db ? (await stat(db).catch(() => null))?.isFile() === true : false;
+  }
+
   async discoverCatalog(
     init: AcpInitSnapshot,
     isolated: boolean,
@@ -2227,7 +2296,7 @@ class AcpSession implements AgentSession {
   ): Promise<AcpCatalogDiscovery> {
     try {
       const caps = init.agentCapabilities;
-      const canProbeEfforts = Boolean(isolated || caps.sessionCapabilities?.delete);
+      const canProbeEfforts = await this.#canProbeEfforts(caps, isolated);
       await this.#checkDiscoveryAuth(init);
       if (!model && init.modelState && arr(init.modelState.availableModels).length > 0) {
         const catalog = acpCatalogWithDetails([], init.modelState);
@@ -2264,6 +2333,13 @@ class AcpSession implements AgentSession {
         }
         const catalog = acpCatalogWithDetails(this.#configOptions, this.#legacyModels);
         let models = catalog.models;
+        if (this.executor === "opencode") {
+          const selected = models.find((entry) => entry.isDefault);
+          if (selected?.defaultEffort === "auto") {
+            const level = await openCodeDefaultEffort(this.#env, selected.id, selected.efforts);
+            if (level) selected.nativeDefaultEffort = level;
+          }
+        }
         let allEffortsPopulated = catalog.derivedFamilyEfforts;
         let hasFastTier = catalog.hasFastTier;
 
@@ -2309,10 +2385,10 @@ class AcpSession implements AgentSession {
         } else if (!model && !hasModelSelector && catalog.sessionEfforts && models.length === 0) {
           // Session-level `thought_level` without an ACP `model` switcher (e.g. Hermes 0.23.x):
           // expose the configured default model with its session efforts pre-populated.
-          if (this.#config.sessionOnlyModel) {
+          if (this.#config.sessionOnlyModel || this.#config.custom) {
             const resolved = (await this.#config.resolveSessionModel?.(this.#env).catch(() => null)) ?? {
               id: "default",
-              label: "Default",
+              label: this.#config.custom ? this.#config.name : "Default",
             };
             if (catalog.sessionEfforts.supportsFast) hasFastTier = true;
             models = [
@@ -2365,7 +2441,7 @@ class AcpSession implements AgentSession {
   ): Promise<{ complete: boolean }> {
     const caps = init.agentCapabilities;
     await this.#checkDiscoveryAuth(init);
-    const canProbeEfforts = Boolean(isolated || caps.sessionCapabilities?.delete);
+    const canProbeEfforts = await this.#canProbeEfforts(caps, isolated);
     if (!canProbeEfforts || targetModels.length === 0) return { complete: false };
     const result = await withTimeout(
       this.#conn.agent.request("session/new", { cwd: this.#options.cwd, mcpServers: [] }),
@@ -2494,7 +2570,8 @@ class AcpSession implements AgentSession {
       await this.#initialize(10_000);
       await withTimeout(
         this.#conn.agent.request("authenticate", { methodId }),
-        30_000,
+        // Interactive browser approval can take the entire Host sign-in session.
+        10 * 60_000,
         `${this.#config.name} authenticate`,
       );
     } finally {
@@ -2615,6 +2692,16 @@ class AcpSession implements AgentSession {
       const init = await this.#initialize(30_000);
       const { agentCapabilities: caps } = init;
       initCaps = caps;
+      // OMP 19.8.14 acknowledges thinking changes but reuses the first prompt's effort
+      // on the provider request. Only recycle when the same native session can be restored.
+      this.#canReloadMagpie =
+        !this.#config.custom &&
+        Boolean(this.#options.env?.[MAGPIE_ACP_URL_ENV]) &&
+        Boolean(caps.loadSession || caps.sessionCapabilities?.resume);
+      this.#resumeOnEffortChange =
+        !this.#config.custom &&
+        this.executor === "omp" &&
+        Boolean(caps.loadSession || caps.sessionCapabilities?.resume);
       const lightweightFork = Boolean(forkFromId && forkOnly);
       const mcpServers: acp.McpServer[] =
         lightweightFork || this.#scheduledOmpRead
@@ -2718,15 +2805,13 @@ class AcpSession implements AgentSession {
         !usesCliNativeLibrary &&
         this.#options.library
       ) {
-        if (this.#config.id === "copilot") {
-          const instr = this.#options.library.instructions.trim();
-          this.#pendingPromptContext = instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
-        } else {
-          this.#pendingPromptContext = buildGenericAcpPromptContext(
-            this.#options.library,
-            join(this.#options.library.directory, "skills"),
-          );
-        }
+        const library = this.#options.library;
+        this.#pendingPromptContext = () => {
+          if (this.#config.id !== "copilot")
+            return buildGenericAcpPromptContext(library, join(library.directory, "skills"));
+          const instr = library.instructions.trim();
+          return instr ? `<ramulus-library-context>\n${instr}\n</ramulus-library-context>` : null;
+        };
       } else {
         this.#pendingPromptContext = null;
       }
@@ -2884,6 +2969,10 @@ class AcpSession implements AgentSession {
       }
       this.#configOptions = configOptions ?? [];
       this.#legacyModels = models;
+      if (this.executor === "grok") {
+        if (init.modelState) this.#readGrokWindows(init.modelState);
+        this.#readGrokWindows(models);
+      }
       const advertisedModes = (modes?.availableModes ?? []).map((m) => m.id);
       if (advertisedModes.length > 0) {
         this.#modes = advertisedModes;
@@ -3201,6 +3290,11 @@ class AcpSession implements AgentSession {
     );
   }
 
+  effortSetting(): EffortSetting {
+    const reported = extractThoughtLevelOptions(this.#configOptions).defaultEffort;
+    return { sent: this.#selectedEffort, ...(reported ? { reported } : {}) };
+  }
+
   async #applyModel({ model, effort, fast }: ModelSelection, resetEffort: boolean): Promise<void> {
     const option = selectConfig(this.#configOptions, "model");
     const wireModelChoices = option
@@ -3210,13 +3304,30 @@ class AcpSession implements AgentSession {
           name: str(obj(m).name),
         }));
     const previousModel = option?.currentValue ?? str(this.#legacyModels.currentModelId);
+    // A session-only selector has no native model setter. Its synthetic default must never
+    // look like a model change or reset the remembered effort on each edit.
+    const sessionOnly =
+      !option &&
+      !Array.isArray(this.#legacyModels.availableModels) &&
+      (this.#config.sessionOnlyModel ||
+        (this.#config.custom && model === "default" && findThoughtConfig(this.#configOptions)));
     const matchCandidates = [...wireModelChoices.map((c) => c.value), ...(previousModel ? [previousModel] : [])];
-    const resolvedModel = model ? (matchWireModelId(model, matchCandidates) ?? model) : null;
+    // A native default can itself be one half of a base/thinking pair. Resolve an effort-only
+    // edit against that pair without turning the default into a persistent model override.
+    let resolvedModel = model && !sessionOnly ? (matchWireModelId(model, matchCandidates) ?? model) : null;
+    if (!sessionOnly && !model && this.#defaultModel && (resetEffort || effort || fast !== undefined)) {
+      resolvedModel = this.#defaultModel;
+      const base = thinkingSiblingBaseId(resolvedModel);
+      if (base && effort && canonicalizeEffort(effort) === "off" && wireModelChoices.some((c) => c.value === base)) {
+        resolvedModel = base;
+      }
+    }
 
     // Map canonical `(model, effort, fast)` onto sibling wire model IDs when the Agent separates
     // thinking (`<base>-thinking`) or Fast tier (`<base>-fast` / `<base>-highspeed`) as sibling models.
     let targetWireModel = resolvedModel;
     let thinkingSiblingHandled = false;
+    let selectedEffort: string | null = null;
     let fastSiblingHandled = false;
     if (resolvedModel) {
       const thinkingSibling = findThinkingSiblingModelId(wireModelChoices, resolvedModel);
@@ -3225,6 +3336,7 @@ class AcpSession implements AgentSession {
         if (canonical && canonical !== "auto") {
           targetWireModel = canonical === "off" ? resolvedModel : thinkingSibling;
           thinkingSiblingHandled = canonical !== "off";
+          selectedEffort = thinkingSiblingHandled ? "on" : "off";
         }
       }
       if (!thinkingSiblingHandled) {
@@ -3268,31 +3380,62 @@ class AcpSession implements AgentSession {
     const modelSwitched = Boolean(targetWireModel && targetWireModel !== previousModel);
     const thinking = findThoughtConfig(this.#configOptions);
     const extractedThought = thinking ? extractThoughtLevelOptions([thinking]) : null;
+    const family = !thinking && option ? (targetWireModel ?? previousModel) : null;
+    const variants =
+      family && Array.isArray(this.#legacyModels.availableModels)
+        ? familyEffortSuffixes(
+            family,
+            new Set(this.#legacyModels.availableModels.map((m) => str(obj(m).modelId))),
+            new Set(wireModelChoices.map((choice) => choice.value)),
+          )
+        : [];
     if (!resetEffort || modelSwitched) {
-      this.#defaultEffort = extractedThought?.defaultEffort ?? null;
+      this.#defaultEffort =
+        extractedThought?.defaultEffort ??
+        variants.find((level) => `${family}-${level}` === this.#legacyModels.currentModelId) ??
+        null;
     }
 
     const thoughtHasFast = Boolean(thinking && thinking.type === "select" && thoughtOptionHasFastVariants(thinking));
     let targetEffort = effort ?? (resetEffort ? this.#defaultEffort : null);
+    if (this.executor === "opencode" && !model && !effort && this.#defaultEffort === "auto" && extractedThought) {
+      // Some releases ignore variants.default. Select the advertised level
+      // directly, keeping the catalog recommendation for explicit model picks.
+      targetEffort =
+        (await openCodeDefaultEffort(this.#env, targetWireModel ?? previousModel, extractedThought.efforts)) ??
+        targetEffort;
+    }
     if (targetEffort === null && thoughtHasFast && fast !== undefined && extractedThought) {
       targetEffort = extractedThought.defaultEffort;
     }
 
     if (targetEffort !== null) {
       if (!thinking) {
-        // Target model/adapter exposes no `thought_level` config option (e.g. inherited effort on
-        // cross-executor switch or non-thinking model); degrade gracefully without failing open.
+        // Some servers expose only a family selector plus concrete legacy model IDs.
+        // Never manufacture a model or apply an inherited effort to an unrelated model.
+        const level = clampCanonicalEffort(targetEffort, variants);
+        if (family && level) {
+          const modelId = `${family}-${level}`;
+          if (modelSwitched || modelId !== this.#legacyModels.currentModelId) {
+            await this.#conn.agent.request("session/set_model", { sessionId: this.#sessionId, modelId });
+            this.#legacyModels = { ...this.#legacyModels, currentModelId: modelId };
+          }
+          selectedEffort = level;
+        }
       } else if (thinking.type === "boolean") {
         const canonical = canonicalizeEffort(targetEffort);
         if (canonical && canonical !== "auto") {
           await this.#setBooleanConfig(thinking, canonical !== "off", "unsupported");
+          selectedEffort = canonical === "off" ? "off" : "on";
         }
-      } else {
-        await this.#setConfig(
+      } else if (extractedThought?.efforts.length) {
+        const value = nativeEffortValue(
           thinking,
-          nativeEffortValue(thinking, targetEffort, thoughtHasFast ? fast : undefined),
-          "unsupported",
+          targetEffort,
+          thoughtHasFast ? (fast ?? (splitFastEffortToken(thinking.currentValue).fast || undefined)) : undefined,
         );
+        await this.#setConfig(thinking, value, "unsupported");
+        selectedEffort = extractThoughtLevelOptions([{ ...thinking, currentValue: value }]).defaultEffort;
       }
     }
 
@@ -3306,6 +3449,13 @@ class AcpSession implements AgentSession {
           await this.#setConfig(fastBinding.option, String(targetFastValue), "unsupported");
         }
       }
+    }
+
+    this.#selectedEffort = selectedEffort;
+    if (this.executor === "grok") {
+      const current =
+        selectConfig(this.#configOptions, "model")?.currentValue ?? str(this.#legacyModels.currentModelId);
+      if (current) this.#selectGrokWindow(current);
     }
   }
 
@@ -3322,14 +3472,13 @@ class AcpSession implements AgentSession {
       value,
     });
     if (
-      result.configOptions &&
-      !result.configOptions.some(
+      !result.configOptions?.some(
         (entry) => entry.id === option.id && entry.type === "boolean" && entry.currentValue === value,
       )
     ) {
       throw new AgentError(code, `${this.#config.name} did not apply option ${option.name}=${String(value)}`);
     }
-    if (result.configOptions) this.#configOptions = result.configOptions;
+    this.#configOptions = result.configOptions;
   }
 
   async #setConfig(
@@ -3388,9 +3537,12 @@ class AcpSession implements AgentSession {
     this.#turnContextUsed = null;
     this.#turnUsageCostUsd = null;
     this.#grokTurnUsage = null;
+    this.#grokCompact = null;
     this.#turn++;
     this.#startedTools.clear();
     this.#toolMeta.clear();
+    this.#pendingSubagentTools.clear();
+    this.#toolCallSubagentOwner.clear();
     this.#toolOutput.clear();
     this.#childPromptText.clear();
     const turn = this.#turn;
@@ -3436,7 +3588,7 @@ class AcpSession implements AgentSession {
       const normalized = normalizePromptComparisonText(baseText);
       if (normalized) this.#firstUserPrompt = normalized;
     }
-    const pendingContext = isCommand ? null : this.#pendingPromptContext;
+    const pendingContext = isCommand ? null : this.#pendingPromptContext?.();
     if (!isCommand) this.#pendingPromptContext = null;
     // Place user text ahead of fallback `<ramulus-library-context>` / `<ramulus-env-reminder>` so
     // ACP agents that derive titles from the opening of Turn 1 never surface injected guidance.
@@ -3469,12 +3621,15 @@ class AcpSession implements AgentSession {
     const commandText = trimmed ? `${compactCmd} ${trimmed}` : compactCmd;
     const state = {
       pendingId: null as string | null,
+      agy: this.executor === "agy" ? ({} as AgyCompaction) : null,
       completed: false,
       tokensBefore: this.#lastContextUsed,
       tokensAfter: null as number | null,
       textParts: [] as string[],
       failure: null as AgentError | null,
+      grokResult: null as { summary: string | null } | null,
     };
+    this.#grokCompact = null;
     this.#compacting = state;
     try {
       const result = await withTimeout(
@@ -3499,6 +3654,22 @@ class AcpSession implements AgentSession {
           defaultMessage: `${this.#config.name} failed to compact context`,
         });
       }
+      if (state.grokResult) {
+        // A notification can precede a cancelled or rejected prompt. Publish
+        // manual completion only after the matching response has succeeded.
+        const meta = obj(rawResult._meta);
+        if (
+          stopReason !== "end_turn" ||
+          rawResult.error ||
+          meta.error ||
+          meta.errorMessage ||
+          (meta.sessionId !== undefined && meta.sessionId !== this.#sessionId)
+        ) {
+          throw new AgentError("protocol_error", `${this.#config.name} did not confirm context compaction`);
+        }
+        this.#recordCompaction(state.grokResult.summary, state.tokensBefore, state.tokensAfter);
+        return;
+      }
       if (
         !state.completed &&
         text &&
@@ -3507,6 +3678,49 @@ class AcpSession implements AgentSession {
         )
       ) {
         throw new AgentError("invalid_request", text);
+      }
+      if (state.agy) {
+        const { boundary, usage } = state.agy;
+        const request = obj(rawResult.usage);
+        const meta = obj(rawResult._meta);
+        // A silent end_turn may report the summarizer's own request as usage.
+        // Only a matching, non-empty result can confirm it without a native boundary.
+        const summarizer = usage && usage.used === num(request.totalTokens);
+        const silentSummary = summarizer && !text && (num(request.outputTokens) ?? 0) > 0;
+        const sample = summarizer ? undefined : usage;
+        const reduced = sample && state.tokensBefore !== null && sample.used < state.tokensBefore;
+        if (
+          stopReason !== "end_turn" ||
+          rawResult.error ||
+          meta.error ||
+          meta.errorMessage ||
+          (!boundary && (state.pendingId || (!reduced && !silentSummary)))
+        ) {
+          throw new AgentError("protocol_error", `${this.#config.name} did not confirm context compaction`);
+        }
+
+        // A native count supersedes earlier samples. Only a later usage_update can follow it.
+        if (boundary?.after != null) this.#recordCompaction(boundary.summary, boundary.before, boundary.after);
+        if (sample) {
+          this.#lastContextUsed = sample.used;
+          this.#lastContextWindow = sample.size ?? this.#lastContextWindow;
+          this.#core.emit({
+            type: "usage",
+            scope: "context",
+            inputTokens: sample.used,
+            outputTokens: 0,
+            contextTokens: sample.used,
+            contextWindow: this.#lastContextWindow,
+            ...(sample.costUsd !== null ? { costUsd: sample.costUsd } : {}),
+          });
+        }
+        if (boundary?.after == null) {
+          // Keep the boundary last so the Host retains it even when usage arrived first.
+          this.#lastContextUsed = sample?.used ?? null;
+          const summary = boundary ? boundary.summary : silentSummary ? null : compactSubagentSummary(text);
+          this.#recordCompaction(summary, boundary?.before ?? state.tokensBefore, this.#lastContextUsed);
+        }
+        return;
       }
       if (!state.completed) {
         // Some slash implementations emit only usage_update. A normal prompt
@@ -3706,6 +3920,25 @@ class AcpSession implements AgentSession {
     const promptUsage =
       normalizeAcpPromptUsage(rawResult.usage ?? obj(rawResult._meta).usage, this.executor) ?? this.#grokTurnUsage;
     this.#grokTurnUsage = null;
+    if (this.executor === "grok") {
+      // The turn may include multiple model calls. Only the final request measures occupancy.
+      const meta = obj(rawResult._meta);
+      const used = grokTokenCount(meta.totalTokens ?? meta.total_tokens);
+      if (used !== null && (meta.sessionId === undefined || meta.sessionId === this.#sessionId)) {
+        this.#lastContextUsed = used;
+        this.#turnContextUsed = used;
+        if (!promptUsage) {
+          this.#core.emit({
+            type: "usage",
+            scope: "context",
+            inputTokens: used,
+            outputTokens: 0,
+            contextTokens: used,
+            contextWindow: this.#lastContextWindow,
+          });
+        }
+      }
+    }
     if (promptUsage) {
       const costUsd = promptUsage.costUsd ?? this.#turnUsageCostUsd;
       const contextTokens =
@@ -3965,12 +4198,67 @@ class AcpSession implements AgentSession {
     }
   }
 
+  async updateSessionEffort(effort: string): Promise<boolean> {
+    // A successful ACP write alone does not prove the running prompt reads the new setting.
+    // Do not switch models, variants or permission modes during a prompt.
+    if (
+      !this.#config.liveEffort ||
+      !this.#core.turnActive ||
+      this.#core.closing ||
+      this.#cancelling ||
+      this.#compacting ||
+      this.#applyingConfigCount
+    )
+      return false;
+    const option = findThoughtConfig(this.#configOptions);
+    if (!option || option.type !== "select") return false;
+    const target = splitFastEffortToken(effort).effort;
+    const fast = splitFastEffortToken(option.currentValue).fast;
+    const value = nativeEffortValue(option, target, fast);
+    // Match the catalog's handling of empty defaults and graded "enabled" options. The
+    // next-turn path can negotiate a fallback, but a live acknowledgement must be exact.
+    const resolved = extractThoughtLevelOptions([{ ...option, currentValue: value }]);
+    if (splitFastEffortToken(value).fast !== fast || resolved.defaultEffort !== target) return false;
+    this.#applyingConfigCount++;
+    try {
+      await withTimeout(this.#setConfig(option, value, "unsupported"), 4_000, "live reasoning effort");
+      this.#selectedEffort = target;
+      return true;
+    } finally {
+      this.#applyingConfigCount--;
+    }
+  }
+
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
-    if (!selection.model && previous.model && !this.#defaultModel) return false;
+    // An ACP process reads its isolated profile at startup. Ask the Host to resume
+    // the same session with a fresh profile before sending a newly added route.
+    if (
+      this.#canReloadMagpie &&
+      selection.model &&
+      selection.model !== previous.model &&
+      /^(?:custom:|custom_provider:)?magpie\//.test(selection.model)
+    ) {
+      const option = selectConfig(this.#configOptions, "model");
+      const ids = option
+        ? selectChoices(option).map((c) => c.value)
+        : arr(this.#legacyModels.availableModels).map((m) => str(obj(m).modelId));
+      if (!ids.includes(selection.model)) return false;
+    }
+    const resumeForEffort = this.#resumeOnEffortChange && this.#turn > 0 && selection.effort !== previous.effort;
+    if (resumeForEffort && selection.effort) return false;
+    if (
+      !selection.model &&
+      previous.model &&
+      !this.#defaultModel &&
+      !this.#config.sessionOnlyModel &&
+      !(this.#config.custom && previous.model === "default" && findThoughtConfig(this.#configOptions))
+    )
+      return false;
     this.#applyingConfigCount += 1;
     try {
-      await this.#applyModel({ ...selection, model: selection.model ?? this.#defaultModel }, true);
-      return true;
+      await this.#applyModel(selection, true);
+      // A reset has to restore the saved default before closing the old process.
+      return !resumeForEffort;
     } catch (error) {
       if (this.#proc.hasExited || this.#conn.signal.aborted) {
         throw transportLost(this.#config.name, this.#proc.stderrTail(300) || errorMessage(error));
@@ -4417,7 +4705,47 @@ class AcpSession implements AgentSession {
     }
   }
 
+  #observeSubagentTool(
+    callId: string,
+    meta: { name: string | null; title: string | null; kind: string | null; rawInput: unknown },
+    parentSubagentId: string | null,
+    refined: boolean,
+  ): boolean {
+    if (this.#toolCallSubagentOwner.has(callId) || this.#pendingSubagentTools.get(callId)?.result) return true;
+    const existing = this.#subagents.get(callId);
+    if (existing && (!existing.fromToolCall || !existing.active || !refined)) return true;
+    const detected = detectSubagentToolCall(this.executor, { ...meta, input: meta.rawInput });
+    if (!detected) return false;
+    const asyncToolLaunch = this.executor === "agy" && !parentSubagentId;
+    // Session-aware agents can announce a real child after its launch tool.
+    // Keep the tool visible while waiting for an identity or actual child traffic.
+    if (this.#childSessions && !asyncToolLaunch && !existing) {
+      this.#pendingSubagentTools.set(callId, { ...detected, parentSubagentId });
+    } else {
+      this.#ensureAcpSubagent(callId, {
+        ...detected,
+        parentToolCallId: callId,
+        parentSubagentId,
+        fromToolCall: true,
+        asyncToolLaunch,
+      });
+      if (asyncToolLaunch) this.#agySubagents?.registerSpawn({ ...detected, subagentId: callId, callId });
+    }
+    return true;
+  }
+
+  #materializeToolChild(callId: string) {
+    const pending = this.#pendingSubagentTools.get(callId);
+    if (!pending) return;
+    this.#pendingSubagentTools.delete(callId);
+    this.#ensureAcpSubagent(callId, { ...pending, parentToolCallId: callId, fromToolCall: true });
+  }
+
   #finalizeActiveToolSubagents(status: "completed" | "failed" | "interrupted") {
+    for (const [callId, pending] of this.#pendingSubagentTools) {
+      this.#materializeToolChild(callId);
+      if (pending.result) this.#finishAcpSubagent(callId, pending.result.status, pending.result.output);
+    }
     for (const [subId, entry] of this.#subagents.entries()) {
       if (!entry.active) continue;
       // Keep bound AGY background subagents running past a normally completed parent turn so
@@ -4442,11 +4770,47 @@ class AcpSession implements AgentSession {
       fromToolCall: boolean;
       background?: boolean;
       asyncToolLaunch?: boolean;
+      metadataOnly?: boolean;
     },
   ) {
+    if (!subId || subId === this.#sessionId) return;
     const existing = this.#subagents.get(subId);
-    if (opts.parentToolCallId && !opts.fromToolCall) {
-      this.#toolCallSubagentOwner.set(opts.parentToolCallId, subId);
+    const callId = opts.parentToolCallId;
+    if (callId && !opts.fromToolCall) {
+      this.#toolCallSubagentOwner.set(callId, subId);
+      const pending = this.#pendingSubagentTools.get(callId);
+      if (pending) {
+        this.#pendingSubagentTools.delete(callId);
+        opts = {
+          ...opts,
+          title: opts.title || pending.title,
+          role: opts.role ?? pending.role,
+          prompt: opts.prompt ?? pending.prompt,
+          model: opts.model ?? pending.model,
+          parentSubagentId: opts.parentSubagentId ?? pending.parentSubagentId,
+          background: opts.background ?? pending.background,
+        };
+      }
+      // A child may have streamed under the call ID before it acquired a
+      // session. Close its segment before the Host rekeys the live card.
+      if (callId !== subId && this.#subagents.get(callId)?.fromToolCall) {
+        this.#closeSegment(callId);
+        this.#childPromptText.delete(callId);
+        this.#subagents.delete(callId);
+      }
+    }
+    if (existing && opts.metadataOnly) {
+      const title = opts.title?.trim();
+      if (title) existing.title = title;
+      if (opts.role) existing.role = opts.role;
+      if (title || opts.role)
+        this.#core.emit({
+          type: "subagent.updated",
+          subagentId: subId,
+          ...(title ? { title } : {}),
+          ...(opts.role ? { role: opts.role } : {}),
+        });
+      return;
     }
     const nextTitle = opts.title?.trim() || existing?.title || opts.role?.trim() || "Subagent";
     const nextRole = opts.role ?? existing?.role ?? null;
@@ -4479,7 +4843,9 @@ class AcpSession implements AgentSession {
       return;
     }
     const reopened = !existing.active;
-    const newlySuppliedPrompt = Boolean(opts.prompt?.trim()) && !existing.promptEmitted;
+    const enriched =
+      (Boolean(opts.prompt?.trim()) && !existing.promptEmitted) ||
+      (!existing.parentToolCallId && Boolean(nextParentToolCallId));
     existing.title = nextTitle;
     existing.role = nextRole;
     existing.model = nextModel;
@@ -4488,7 +4854,7 @@ class AcpSession implements AgentSession {
     if (opts.asyncToolLaunch) existing.asyncToolLaunch = true;
     if (opts.prompt?.trim()) existing.promptEmitted = true;
     existing.active = true;
-    if (reopened || newlySuppliedPrompt) {
+    if (reopened || enriched) {
       this.#core.emit({
         type: "subagent.started",
         subagentId: subId,
@@ -4541,7 +4907,7 @@ class AcpSession implements AgentSession {
         title: title?.trim() || "Subagent",
       });
     } else {
-      if (!existing.active && !rawOutput) return;
+      if (!existing.active) return;
       existing.active = false;
     }
     this.#core.emit({
@@ -4603,6 +4969,88 @@ class AcpSession implements AgentSession {
     );
   }
 
+  // Window notifications can be partial. They must never replace the session's model selector.
+  #readGrokWindows(models: JsonObject): void {
+    this.#grokWindows ??= new Map();
+    for (const entry of arr(models.availableModels)) {
+      const model = obj(entry);
+      const id = str(model.modelId).trim();
+      const size = grokTokenCount(obj(model._meta).totalContextTokens);
+      if (id && size !== null) this.#grokWindows.set(id, size);
+    }
+    this.#selectGrokWindow(str(models.currentModelId).trim() || this.#grokWindowModel);
+  }
+
+  #selectGrokWindow(model: string): void {
+    this.#grokWindowModel = model;
+    this.#lastContextWindow = this.#grokWindows?.get(model) ?? null;
+  }
+
+  #onGrokNotificationUpdate(method: string, params: JsonObject): void {
+    const upd = obj(params.update);
+    const kind = str(upd.sessionUpdate);
+    if (kind === "goal_updated" && method === "_x.ai/session/update") {
+      const sid = str(params.sessionId) || this.#sessionId;
+      if (sid) {
+        const parsed = parseGrokGoalUpdate(upd, sid, this.#goal ?? null);
+        if (parsed !== undefined) this.#recordNativeGoal(sid, parsed);
+      }
+      return;
+    }
+    if (!this.#sessionId || this.#replaying || params.sessionId !== this.#sessionId) return;
+    if (kind === "turn_completed" && this.#core.turnActive) {
+      const normalized = normalizeAcpPromptUsage(upd.usage, this.executor);
+      if (normalized) this.#grokTurnUsage = normalized;
+      return;
+    }
+    if ((!this.#core.turnActive && !this.#compacting) || this.#compacting?.completed || this.#compacting?.failure)
+      return;
+    const last = this.#grokCompact;
+    if (kind === "auto_compact_started") {
+      const tokens = grokTokenCount(upd.tokens_used ?? upd.tokensUsed);
+      // Grok can mirror an entire lifecycle on the other method after it finished.
+      // A new start on the original method still begins a distinct compaction.
+      if (last && (last.after === undefined || (last.method !== method && last.before === tokens))) return;
+      this.#grokCompact = { method, before: tokens };
+      const window = grokTokenCount(upd.context_window ?? upd.contextWindow);
+      if (window !== null) this.#lastContextWindow = window;
+      if (tokens !== null) {
+        this.#lastContextUsed = tokens;
+        if (this.#core.turnActive) this.#turnContextUsed = tokens;
+        if (this.#compacting) this.#compacting.tokensBefore = tokens;
+        this.#core.emit({
+          type: "usage",
+          scope: "context",
+          inputTokens: tokens,
+          outputTokens: 0,
+          contextTokens: tokens,
+          contextWindow: this.#lastContextWindow,
+        });
+      }
+      return;
+    }
+    if (kind === "auto_compact_completed") {
+      const before = upd.tokens_before ?? upd.tokensBefore;
+      const after = upd.tokens_after ?? upd.tokensAfter;
+      const tokensBefore = grokTokenCount(before) ?? this.#compacting?.tokensBefore ?? this.#lastContextUsed;
+      const tokensAfter = after === 0 ? 0 : grokTokenCount(after);
+      if ((before != null && grokTokenCount(before) === null) || (after != null && tokensAfter === null) || upd.error)
+        return;
+      if ((!last || last.after !== undefined) && tokensAfter === null) return;
+      if (last && last.after === tokensAfter && (before == null || last.before === tokensBefore)) return;
+      this.#grokCompact = { method, before: tokensBefore, after: tokensAfter };
+      const summary = str(upd.summary_preview ?? upd.summaryPreview).trim() || null;
+      if (this.#compacting) {
+        this.#compacting.completed = true;
+        if (tokensBefore !== null) this.#compacting.tokensBefore = tokensBefore;
+        this.#compacting.tokensAfter = tokensAfter;
+        this.#compacting.grokResult = { summary };
+        return;
+      }
+      this.#recordCompaction(summary, tokensBefore, tokensAfter);
+    }
+  }
+
   #publishCommands({ commands, discoveredSkills }: ParsedAcpCommands) {
     this.#discoveredSkills = discoveredSkills;
     const compactCmd = findCompactSlashCommand(commands);
@@ -4627,10 +5075,10 @@ class AcpSession implements AgentSession {
       this.executor !== "codebuddy" &&
       this.#options.library
     ) {
-      this.#pendingPromptContext = buildGenericAcpCompactionReminder(
-        this.#options.library,
-        join(this.#options.library.directory, "skills"),
-      );
+      // The Host can refresh trusted Companion guidance between compaction
+      // and the next non-command prompt. Do not capture an obsolete snapshot.
+      const library = this.#options.library;
+      this.#pendingPromptContext = () => buildGenericAcpCompactionReminder(library, join(library.directory, "skills"));
     }
     this.#core.emit({ type: "context.compacted", summary, tokensBefore, tokensAfter });
   }
@@ -4640,6 +5088,16 @@ class AcpSession implements AgentSession {
     const active = this.#compacting;
     const before = num(update.tokensBefore) ?? active?.tokensBefore ?? null;
     const after = num(update.tokensAfter) ?? active?.tokensAfter ?? null;
+    const complete = (summary: string | null, manual: typeof active) => {
+      if (manual) manual.completed = true;
+      if (manual?.agy) {
+        // Wait for the prompt response to distinguish request usage from occupancy.
+        manual.agy.boundary = { summary, before, after };
+        if (after !== null) delete manual.agy.usage;
+        return;
+      }
+      this.#recordCompaction(summary, before, after);
+    };
     if (!id) {
       // Some agents report a single token boundary without the ACP lifecycle.
       if (
@@ -4653,8 +5111,7 @@ class AcpSession implements AgentSession {
         num(update.tokensAfter) === null
       )
         return;
-      if (active) active.completed = true;
-      this.#recordCompaction(extractAcpContentText(update.summary) || null, before, after);
+      complete(extractAcpContentText(update.summary) || null, active);
       return;
     }
     const entry = this.#compactions.get(id) ?? { summary: "", error: "", terminal: false };
@@ -4677,8 +5134,7 @@ class AcpSession implements AgentSession {
     entry.terminal = true;
     const manual = active?.pendingId === id ? active : null;
     if (status === "completed") {
-      if (manual) manual.completed = true;
-      this.#recordCompaction(entry.summary || null, before, after);
+      complete(entry.summary || null, manual);
     } else if (manual) {
       manual.failure = new AgentError("internal", entry.error || `${this.#config.name} context compaction ${status}`);
     }
@@ -4736,6 +5192,7 @@ class AcpSession implements AgentSession {
           return;
         this.#ensureAcpSubagent(openCodeChildIdEarly, {
           title: cleanTitle,
+          metadataOnly: true,
           fromToolCall: false,
         });
         return;
@@ -4743,6 +5200,7 @@ class AcpSession implements AgentSession {
       if (this.#sessionId && params.sessionId !== this.#sessionId && this.#subagents.has(params.sessionId)) {
         this.#ensureAcpSubagent(params.sessionId, {
           title: cleanTitle,
+          metadataOnly: true,
           fromToolCall: false,
         });
         return;
@@ -4871,7 +5329,11 @@ class AcpSession implements AgentSession {
         str(rawUpdate.subagentId);
       if (explicitSub && explicitSub !== this.#sessionId) {
         const tool = this.#toolMeta.get(explicitSub);
-        if (!tool || !isNonSpawnToolName(tool.name)) {
+        const owner = this.#toolCallSubagentOwner.get(explicitSub);
+        if (owner) {
+          routeSubagentId = owner;
+        } else if (!tool || !isNonSpawnToolName(tool.name, tool.title)) {
+          this.#materializeToolChild(explicitSub);
           if (!this.#subagents.has(explicitSub)) {
             this.#ensureAcpSubagent(explicitSub, {
               title: tool?.title || tool?.name || "Subagent",
@@ -4910,6 +5372,12 @@ class AcpSession implements AgentSession {
               this.#core.emit({ type: "session.mode", mode: nextPerm });
             }
             const nextModel = extractConfigModelSnapshot(nextOptions);
+            if (nextModel.model !== prevModel.model || nextModel.effort !== prevModel.effort) {
+              this.#selectedEffort = null;
+            }
+            if (this.executor === "grok" && nextModel.model !== prevModel.model) {
+              this.#selectGrokWindow(nextModel.model ?? "");
+            }
             if (
               nextModel.model !== prevModel.model ||
               nextModel.effort !== prevModel.effort ||
@@ -4918,7 +5386,9 @@ class AcpSession implements AgentSession {
               this.#core.emit({
                 type: "session.model",
                 model: nextModel.model,
-                effort: nextModel.effort,
+                ...(nextModel.model !== prevModel.model || nextModel.effort !== prevModel.effort
+                  ? { effort: nextModel.effort }
+                  : {}),
                 ...(nextModel.fast !== undefined ? { fast: nextModel.fast } : {}),
               });
             }
@@ -5097,42 +5567,13 @@ class AcpSession implements AgentSession {
           locationsRefined: prev?.locationsRefined ?? false,
         };
         this.#toolMeta.set(tc.toolCallId, nextMeta);
-        const existingToolSub = this.#subagents.get(tc.toolCallId);
-        const shouldDetectSub =
-          !this.#toolCallSubagentOwner.has(tc.toolCallId) &&
-          (!existingToolSub || (existingToolSub.fromToolCall && tc.rawInput !== undefined));
-        const detectedSub = shouldDetectSub
-          ? detectSubagentToolCall(this.executor, {
-              name: nextMeta.name,
-              title: nextMeta.title,
-              kind: nextMeta.kind,
-              input: nextMeta.rawInput,
-            })
-          : null;
-        if (detectedSub) {
-          const asyncToolLaunch = this.executor === "agy" && !routeSubagentId;
-          this.#ensureAcpSubagent(tc.toolCallId, {
-            title: detectedSub.title,
-            role: detectedSub.role,
-            prompt: detectedSub.prompt,
-            model: detectedSub.model,
-            parentToolCallId: tc.toolCallId,
-            parentSubagentId: routeSubagentId,
-            fromToolCall: true,
-            background: detectedSub.background,
-            asyncToolLaunch,
-          });
-          if (asyncToolLaunch) {
-            this.#agySubagents?.registerSpawn({
-              subagentId: tc.toolCallId,
-              callId: tc.toolCallId,
-              title: detectedSub.title,
-              role: detectedSub.role,
-              prompt: detectedSub.prompt,
-              model: detectedSub.model,
-            });
-          }
-        } else if (this.executor === "agy" && !routeSubagentId) {
+        const isSubagent = this.#observeSubagentTool(
+          tc.toolCallId,
+          nextMeta,
+          routeSubagentId,
+          tc.rawInput !== undefined,
+        );
+        if (!isSubagent && this.executor === "agy" && !routeSubagentId) {
           this.#observeAgyRootTool(tc.toolCallId, nextMeta, prev?.rawInput);
         }
         const resolvedKind = classifyAcpToolKind({
@@ -5140,7 +5581,7 @@ class AcpSession implements AgentSession {
           title: nextMeta.title,
           name: nextMeta.name,
           rawInput: nextMeta.rawInput,
-          isSubagent: Boolean(detectedSub || this.#subagents.has(tc.toolCallId)),
+          isSubagent,
         });
         const resolvedTitle = this.#toolTitle(nextMeta);
         if (!this.#startedTools.has(tc.toolCallId)) {
@@ -5181,42 +5622,13 @@ class AcpSession implements AgentSession {
           locationsRefined: prev?.locationsRefined ?? false,
         };
         this.#toolMeta.set(tc.toolCallId, nextMeta);
-        const existingToolSub = this.#subagents.get(tc.toolCallId);
-        const shouldDetectSub =
-          !this.#toolCallSubagentOwner.has(tc.toolCallId) &&
-          (!existingToolSub || (existingToolSub.fromToolCall && tc.rawInput !== undefined));
-        const detectedSub = shouldDetectSub
-          ? detectSubagentToolCall(this.executor, {
-              name: nextMeta.name,
-              title: nextMeta.title,
-              kind: nextMeta.kind,
-              input: nextMeta.rawInput,
-            })
-          : null;
-        if (detectedSub) {
-          const asyncToolLaunch = this.executor === "agy" && !routeSubagentId;
-          this.#ensureAcpSubagent(tc.toolCallId, {
-            title: detectedSub.title,
-            role: detectedSub.role,
-            prompt: detectedSub.prompt,
-            model: detectedSub.model,
-            parentToolCallId: tc.toolCallId,
-            parentSubagentId: routeSubagentId,
-            fromToolCall: true,
-            background: detectedSub.background,
-            asyncToolLaunch,
-          });
-          if (asyncToolLaunch) {
-            this.#agySubagents?.registerSpawn({
-              subagentId: tc.toolCallId,
-              callId: tc.toolCallId,
-              title: detectedSub.title,
-              role: detectedSub.role,
-              prompt: detectedSub.prompt,
-              model: detectedSub.model,
-            });
-          }
-        } else if (this.executor === "agy" && !routeSubagentId) {
+        const isSubagent = this.#observeSubagentTool(
+          tc.toolCallId,
+          nextMeta,
+          routeSubagentId,
+          tc.rawInput !== undefined,
+        );
+        if (!isSubagent && this.executor === "agy" && !routeSubagentId) {
           this.#observeAgyRootTool(tc.toolCallId, nextMeta, prev?.rawInput);
         }
         const resolvedKind = classifyAcpToolKind({
@@ -5224,7 +5636,7 @@ class AcpSession implements AgentSession {
           title: nextMeta.title,
           name: nextMeta.name,
           rawInput: nextMeta.rawInput,
-          isSubagent: Boolean(detectedSub || this.#subagents.has(tc.toolCallId)),
+          isSubagent,
         });
         const resolvedTitle = this.#toolTitle(nextMeta);
         const alreadyStarted = this.#startedTools.has(tc.toolCallId);
@@ -5319,6 +5731,12 @@ class AcpSession implements AgentSession {
         const size = Number.isFinite(uu.size) && Math.trunc(uu.size) > 0 ? Math.trunc(uu.size) : null;
         const costObj = obj(rawUpdate.cost);
         const costUsd = num(costObj.amount);
+        if (this.#compacting?.agy) {
+          // Stage the sample until the prompt succeeds. Never publish request
+          // usage or let a cancelled command change the next turn's baseline.
+          if (Number.isSafeInteger(uu.used) && used > 0) this.#compacting.agy.usage = { used, size, costUsd };
+          return;
+        }
         if (size !== null) this.#lastContextWindow = size;
         if (used > 0 || this.#core.turnActive || this.#compacting) this.#lastContextUsed = used;
         if (this.#compacting && used > 0) this.#compacting.tokensAfter = used;
@@ -5359,7 +5777,10 @@ class AcpSession implements AgentSession {
         const stateObj = obj(rawUpdate.state ?? subObj.state);
         const stateVal = str(stateObj.state).toLowerCase();
         const title =
-          str(rawUpdate.title) || str(subObj.title) || str(rawUpdate.description) || str(subObj.description) || null;
+          str(rawUpdate.title) ||
+          str(subObj.title) ||
+          (!this.#subagents.has(subId) && (str(rawUpdate.description) || str(subObj.description))) ||
+          null;
         const role = str(rawUpdate.role) || str(subObj.role) || null;
         const summary =
           str(rawUpdate.summary) ||
@@ -5408,7 +5829,7 @@ class AcpSession implements AgentSession {
         }
         if (stateVal === "unknown") {
           const existing = this.#subagents.get(subId);
-          if (existing) {
+          if (existing?.active) {
             if (title) existing.title = title;
             this.#core.emit({
               type: "subagent.updated",
@@ -5425,6 +5846,7 @@ class AcpSession implements AgentSession {
           role,
           parentToolCallId,
           parentSubagentId: routeSubagentId,
+          metadataOnly: !stateVal && !legacyStatus,
           fromToolCall: false,
         });
         if (stateVal === "requires_action") {
@@ -5559,6 +5981,10 @@ class AcpSession implements AgentSession {
       const output = frameOutput || prevStreamed;
       const rawOut = obj(rawOutput);
       const exitCode = num(rawOut.exitCode) ?? num(rawOut.exit_code) ?? null;
+      // A session announcement can even follow the tool result. Retain
+      // the fallback until the parent settles or a child claims this call.
+      const pending = this.#pendingSubagentTools.get(callId);
+      if (pending) pending.result = { status, output: output || null };
       const toolSub = this.#subagents.get(callId);
       if (toolSub?.fromToolCall && toolSub.active) {
         if (toolSub.asyncToolLaunch) {
@@ -5690,6 +6116,7 @@ const ACP_SECONDARY_ENTERPRISE_RE =
 function mergeAcpAuthMethods(
   existing: readonly AuthMethodDescriptor[],
   acpAuthMethods: readonly JsonObject[],
+  preferNativeTerminal: boolean,
 ): AuthMethodDescriptor[] {
   const result: AuthMethodDescriptor[] = existing.map((m) => ({ ...m }));
   const hasBuiltinApiKey = result.some((m) => m.channel === "api_key");
@@ -5718,7 +6145,8 @@ function mergeAcpAuthMethods(
     if (isTerminal) {
       const existingPty = result.find((m) => m.id === "auth_pty" && m.channel === "auth_pty");
       if (existingPty) {
-        if (!existingPty.terminalArgs?.length && terminalArgs?.length) {
+        // agy advertises ["--login"] relative to "agy acp". Its built-in command owns that prefix.
+        if (!preferNativeTerminal && !existingPty.terminalArgs?.length && terminalArgs?.length) {
           existingPty.terminalArgs = terminalArgs;
         }
         continue;
@@ -5735,7 +6163,8 @@ function mergeAcpAuthMethods(
       continue;
     }
 
-    const isPrimaryPersonalOAuth = !isTerminal && ACP_PRIMARY_OAUTH_METHOD_RE.test(normalizedId);
+    const isPrimaryPersonalOAuth =
+      !preferNativeTerminal && !isTerminal && ACP_PRIMARY_OAUTH_METHOD_RE.test(normalizedId);
     const isSecondaryEnterprise = !isTerminal && ACP_SECONDARY_ENTERPRISE_RE.test(normalizedId);
     const descriptor: AuthMethodDescriptor = {
       id,
@@ -5778,12 +6207,14 @@ async function readDroidGatewayCatalog(env: NodeJS.ProcessEnv) {
   return droidGatewayModels(text ? parseLine(text) : null);
 }
 
-export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions): AgentAdapter {
+export function createAcpAdapter(config: AcpAgentConfig, base: AdapterOptions): AgentAdapter {
+  const options = captureInstallationDirs(base);
   const baseCapabilities = acpCapabilities(config);
   const prepareGateway = createMagpieLaunch(config.custom ? "custom" : config.id, options.gatewayProfileRoot);
   // Keep cancellation and cleanup inside the Host deadline, including cold local gateways.
   const loginBudgetMs = Math.max(config.modelCatalog ? 43_000 : 26_000, config.loginTimeoutMs ?? 0);
   const { switchAccount, readRateLimits: readRateLimitsFn } = config;
+  const preferNativeTerminal = !config.custom && config.id === "agy";
   const defaultMethods = config.authMethods
     ? [...config.authMethods]
     : buildDefaultAcpAuthMethods(config.id, config.name, config.loginCommand);
@@ -5840,10 +6271,7 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
       }
     }
     const agyNeedsApiKeyHome =
-      config.id === "agy" &&
-      env[AGY_API_KEY_MODE_ENV] === "1" &&
-      Boolean(env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim()) &&
-      !parseAgyDirArgs(env, extraArgs, opts.cwd).hasExplicitArgs;
+      config.id === "agy" && agyUsesApiKey(env) && !parseAgyDirArgs(env, extraArgs, opts.cwd).hasExplicitArgs;
     if (agyNeedsApiKeyHome) {
       const origParsed = parseAgyDirArgs(env, extraArgs, opts.cwd);
       let rootDir: string;
@@ -5911,21 +6339,28 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
     const geminiDiscovery = config.id === "gemini";
     const openCodeDiscovery = config.id === "opencode";
     const isolated = Boolean(config.isolateDiscovery) || geminiDiscovery;
-    const directory = await mkdtemp(join(resolveSafeTempDir(env), "ramulus-acp-discovery-"));
+    const directory = await mkdtemp(join(resolveSafeTempDir(env), "ramulus-acp-discovery-")).catch((error) =>
+      isolationFailure("temporary directory", error),
+    );
     const cwd = options.cwd ?? directory;
     let session: AcpSession | undefined;
     let cleanupLaunch: (() => Promise<void>) | undefined;
     const onAbort = () => void session?.close().catch(() => {});
     try {
-      const launch = config.isolateDiscovery
-        ? await config.isolateDiscovery(directory, cwd, { env, extraArgs }, purpose, options.nativeId)
-        : {
-            env:
-              purpose === "catalog" || geminiDiscovery || openCodeDiscovery
-                ? await acpCatalogEnvironment(config.id, directory, env, purpose)
-                : env,
-            extraArgs,
-          };
+      const prepareIsolation = async () =>
+        config.isolateDiscovery
+          ? await config.isolateDiscovery(directory, cwd, { env, extraArgs }, purpose, options.nativeId)
+          : {
+              env:
+                purpose === "catalog" || geminiDiscovery || openCodeDiscovery
+                  ? await acpCatalogEnvironment(config.id, directory, env, purpose)
+                  : env,
+              extraArgs,
+            };
+      const launch = await prepareIsolation().catch((error: unknown) => {
+        if (error instanceof Error && !("code" in error) && !(error instanceof SyntaxError)) throw error;
+        return isolationFailure("discovery configuration", error);
+      });
       cleanupLaunch = launch.cleanup;
       signal?.throwIfAborted();
       const skipCodebuddyModelsHydration =
@@ -5953,9 +6388,40 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
         await session?.close(300);
       } finally {
         await cleanupLaunch?.().catch(() => {});
-        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch(() => {});
+        await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 80 }).catch((error) =>
+          isolationFailure("temporary directory cleanup", error),
+        );
       }
     }
+  };
+
+  // Both ACP initialization and `agy usage` can refresh an expired native token and
+  // ask macOS to store it. Keep unattended inventory local until the Agent is selected.
+  const nativeAgyOnMac = !config.custom && config.id === "agy" && process.platform === "darwin";
+  const deferNativeAgy = (env: NodeJS.ProcessEnv, extraArgs?: string[]) =>
+    nativeAgyOnMac && !agyUsesApiKey(env) && !agyUsesFileStore(env, parseAgyDirArgs(env, extraArgs));
+  const probeBackground: AgentAdapter["probe"] = async (signal, envOverride, probeOptions) => {
+    const env = { ...options.env, ...envOverride };
+    if (!deferNativeAgy(env, probeOptions?.extraArgs)) return adapter.probe(signal, envOverride, probeOptions);
+    const inventory = await probeCli({
+      ...options,
+      env,
+      executor: config.id,
+      name: config.name,
+      command: config.command,
+      loginCommand: config.loginCommand,
+      skipVersionCommand: true,
+      ...(probeOptions?.binaryOverride !== undefined ? { explicitBinary: probeOptions.binaryOverride } : {}),
+      ...(signal ? { signal } : {}),
+      login: async (binary, localEnv, sig) =>
+        config.probeLogin?.(binary, localEnv, sig, probeOptions?.extraArgs) ?? "unknown",
+    });
+    // Credential presence alone cannot confirm a working login or runtime.
+    if (inventory.status === "ready") {
+      inventory.status = "partial";
+      if (inventory.auth) inventory.auth.state = "unknown";
+    }
+    return inventory;
   };
 
   const adapter: AgentAdapter = {
@@ -5963,6 +6429,7 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
     name: config.name,
     protocol: "ACP",
     probeTimeoutMs: loginBudgetMs + 2_000,
+    ...(nativeAgyOnMac ? { probeBackground } : {}),
     capabilities: () => baseCapabilities,
     ...(config.modelEffortOptions || config.dynamicModelEffortOptions
       ? {
@@ -6013,6 +6480,7 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
           }) => {
             if (prewarmOpts.models.length === 0 || prewarmOpts.signal?.aborted) return { complete: true };
             const mergedEnv = prewarmOpts.env ? { ...options.env, ...prewarmOpts.env } : options.env;
+            if (deferNativeAgy(mergedEnv, prewarmOpts.extraArgs)) return { complete: false };
             const launch = await resolveAgentLaunch(
               config.id,
               config.command,
@@ -6091,123 +6559,99 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
           const catalogBudgetMs = config.catalogTimeoutMs ?? 12_000;
           const busy = (loadavg()[0] ?? 0) > availableParallelism();
           const discoverBudgetMs = Math.min(loginBudgetMs - 3_000, 2 * catalogBudgetMs + (busy ? 16_000 : 6_000));
-          let parallelDiscoverCtrl: AbortController | null = null;
-          let parallelDiscoverTimer: ReturnType<typeof setTimeout> | null = null;
-          let parallelOnParentAbort: (() => void) | null = null;
-          let parallelDiscoverPromise: Promise<{ init: AcpInitSnapshot; catalog: AcpCatalogDiscovery }> | null = null;
-          let parallelEnrichPromise: Promise<Record<string, ModelEffortOptions> | null> | null = null;
+          const discoverCtrl = new AbortController();
+          const discoverySignal = sig ? AbortSignal.any([sig, discoverCtrl.signal]) : discoverCtrl.signal;
+          const check: Promise<ProbeLoginReport> = config.probeLogin
+            ? config.probeLogin(binary, env, sig, probeOptions?.extraArgs)
+            : Promise.resolve({ state: "unknown" });
+          // Release a handshake waiting on a login helper even if that helper ignores cancellation.
+          const login =
+            runParallelDiscovery && sig
+              ? Promise.race([
+                  check,
+                  aborted(sig, discoverCtrl).then(() => {
+                    throw sig.reason;
+                  }),
+                ])
+              : check;
+          const needsCatalog = (report: ProbeLoginReport) =>
+            config.modelCatalog && !report.models?.length && report.state !== "needs-login" && !sig?.aborted;
+
           let lastInit: AcpInitSnapshot | null = null;
-
-          const startCatalogDiscovery = (ctrl: AbortController) =>
-            discover(
-              binary,
-              "catalog",
-              {
-                env: gateway.env,
-                extraArgs: [...gateway.extraArgs],
-                signal: ctrl.signal,
-              },
-              async (session, isolated) => {
-                // Slow native launches may spend most of the discovery budget importing
-                // the runtime. The enclosing discovery timer still bounds the whole session.
-                const init = await session.probeInitialize(discoverBudgetMs);
-                lastInit = init;
-                const sweepOpts =
-                  config.inlineEffortSweep && !busy ? { ...config.inlineEffortSweep, signal: ctrl.signal } : undefined;
-                const catalog = await withTimeout(
-                  session.discoverCatalog(init, isolated, undefined, sweepOpts),
-                  catalogBudgetMs + (config.inlineEffortSweep?.maxBudgetMs ?? 0),
-                  "acp catalog",
-                );
-                return { init, catalog };
-              },
-            );
-
-          if (runParallelDiscovery) {
-            parallelDiscoverCtrl = new AbortController();
-            parallelOnParentAbort = () => parallelDiscoverCtrl?.abort(sig?.reason);
-            sig?.addEventListener("abort", parallelOnParentAbort, { once: true });
-            parallelDiscoverTimer = setTimeout(() => {
-              parallelDiscoverCtrl?.abort(new Error(`acp discovery timed out after ${discoverBudgetMs}ms`));
-            }, discoverBudgetMs);
-            parallelDiscoverTimer.unref?.();
-            parallelDiscoverPromise = startCatalogDiscovery(parallelDiscoverCtrl);
-            // Attach a no-op rejection handler while `probeLogin` is in flight so early ACP failures never trigger unhandledRejection.
-            parallelDiscoverPromise.catch(() => {});
-            if (config.enrichCatalogEfforts) {
-              parallelEnrichPromise = config
-                .enrichCatalogEfforts(binary, env, parallelDiscoverCtrl.signal, probeOptions?.extraArgs)
-                .catch(() => null);
+          const startDiscovery = async (budget: number) => {
+            const timer = setTimeout(() => {
+              discoverCtrl.abort(new Error(`acp discovery timed out after ${budget}ms`));
+            }, budget);
+            timer.unref?.();
+            try {
+              return await discover(
+                binary,
+                "catalog",
+                { env: gateway.env, extraArgs: [...gateway.extraArgs], signal: discoverySignal },
+                async (session, isolated) => {
+                  const init = await session.probeInitialize(budget);
+                  lastInit = init;
+                  // Overlap the cold launch with login. A signed-out or already populated
+                  // profile needs this handshake, but must not create a native session.
+                  if (!needsCatalog(await login)) return { init, catalog: null };
+                  discoverySignal.throwIfAborted();
+                  const sweepOpts =
+                    config.inlineEffortSweep && !busy
+                      ? { ...config.inlineEffortSweep, signal: discoverySignal }
+                      : undefined;
+                  const catalog = await withTimeout(
+                    session.discoverCatalog(init, isolated, undefined, sweepOpts),
+                    catalogBudgetMs + (config.inlineEffortSweep?.maxBudgetMs ?? 0),
+                    "acp catalog",
+                  );
+                  return { init, catalog };
+                },
+              );
+            } finally {
+              clearTimeout(timer);
             }
-          }
+          };
 
-          let report: ProbeLoginReport = config.probeLogin
-            ? await config.probeLogin(binary, env, sig, probeOptions?.extraArgs)
-            : { state: "unknown" };
+          const parallel = runParallelDiscovery ? startDiscovery(discoverBudgetMs) : null;
+          // Observe an early handshake rejection while the native login command is in flight.
+          parallel?.catch(() => {});
+          let report: ProbeLoginReport;
+          try {
+            report = await login;
+          } catch (error) {
+            discoverCtrl.abort();
+            await parallel?.catch(() => {});
+            throw error;
+          }
+          if (sig?.aborted) {
+            await parallel?.catch(() => {});
+            return report;
+          }
 
           if (!report.auth) {
             report = { ...report, auth: buildDefaultAuth(report.state) };
           }
 
-          const applyRateLimits = (
-            accounts: AccountSummary[],
-            liveRateLimits: RateLimitSummary | null,
-          ): AccountSummary[] => {
-            if (!liveRateLimits || accounts.length === 0) return accounts;
-            return accounts.map((acct, index) =>
-              index === 0 && !acct.rateLimits
-                ? {
-                    ...acct,
-                    rateLimits: liveRateLimits,
-                    ...(liveRateLimits.ordinaryUsageAllowed === false ? { status: "rate_limited" as const } : {}),
-                  }
-                : acct,
-            );
-          };
+          const applyRateLimits = (accounts: AccountSummary[], liveRateLimits: RateLimitSummary | null) =>
+            applyAccountQuota(accounts, liveRateLimits, report.auth?.activeAccountId);
 
           const rateLimitPromise =
             config.readRateLimits && report.state !== "needs-login" && !sig?.aborted
               ? config.readRateLimits(binary, env, sig, probeOptions?.extraArgs).catch(() => null)
               : Promise.resolve(null);
 
-          const shouldRunCatalog =
-            config.modelCatalog && !report.models?.length && report.state !== "needs-login" && !sig?.aborted;
-
-          if (!shouldRunCatalog && parallelDiscoverCtrl) {
-            if (parallelDiscoverTimer) clearTimeout(parallelDiscoverTimer);
-            if (parallelOnParentAbort) sig?.removeEventListener("abort", parallelOnParentAbort);
-            parallelDiscoverCtrl.abort();
-            parallelDiscoverCtrl = null;
-            parallelDiscoverPromise = null;
-            parallelEnrichPromise = null;
-          }
-
-          if (shouldRunCatalog) {
-            const discoverCtrl = parallelDiscoverCtrl ?? new AbortController();
-            const onParentAbort = parallelOnParentAbort ?? (() => discoverCtrl.abort(sig?.reason));
-            if (!parallelDiscoverCtrl) {
-              sig?.addEventListener("abort", onParentAbort, { once: true });
-            }
-            const discoverTimer =
-              parallelDiscoverTimer ??
-              setTimeout(() => {
-                discoverCtrl.abort(new Error(`acp discovery timed out after ${discoverBudgetMs}ms`));
-              }, discoverBudgetMs);
-            discoverTimer.unref?.();
+          if (needsCatalog(report)) {
+            const discovery = parallel ?? startDiscovery(discoverBudgetMs);
+            const enrich = config.enrichCatalogEfforts
+              ? config.enrichCatalogEfforts(binary, env, discoverySignal, probeOptions?.extraArgs).catch(() => null)
+              : Promise.resolve(null);
             try {
-              const discoverPromise = parallelDiscoverPromise ?? startCatalogDiscovery(discoverCtrl);
-              const enrichPromise =
-                parallelEnrichPromise ??
-                (config.enrichCatalogEfforts
-                  ? config
-                      .enrichCatalogEfforts(binary, env, discoverCtrl.signal, probeOptions?.extraArgs)
-                      .catch(() => null)
-                  : Promise.resolve(null));
               const [{ init, catalog }, enrichedEfforts, liveRateLimits] = await Promise.all([
-                discoverPromise,
-                enrichPromise,
+                discovery,
+                enrich,
                 rateLimitPromise,
               ]);
+              if (!catalog) return report;
               report = {
                 ...report,
                 ...(init.agentVersion ? { version: init.agentVersion } : {}),
@@ -6218,8 +6662,8 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
                   ? {
                       auth: {
                         ...report.auth,
-                        methods: mergeAcpAuthMethods(report.auth.methods, init.authMethods),
-                        ...(init.supportsLogout ? { canLogout: true } : {}),
+                        methods: mergeAcpAuthMethods(report.auth.methods, init.authMethods, preferNativeTerminal),
+                        ...(init.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                       },
                     }
                   : {}),
@@ -6281,6 +6725,7 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
                 accounts = [
                   {
                     id: gatewayId,
+                    stableIdentity: true,
                     provider: "magpie",
                     source: "host_vault",
                     authKind: "custom_gateway",
@@ -6301,35 +6746,32 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
                   accounts = [
                     {
                       id: "agy-account",
+                      stableIdentity: false,
                       provider: "google",
                       source: "native_store",
                       authKind: "subscription_oauth",
-                      status: liveRateLimits?.ordinaryUsageAllowed === false ? "rate_limited" : "active",
+                      status: "active",
                       email: null,
                       displayName: "Antigravity Account",
                       orgOrWorkspace: null,
                       plan: catalog.tierPlan,
                       endpoint: null,
                       expiresAt: null,
-                      rateLimits: liveRateLimits,
+                      rateLimits: null,
                       isActive: true,
                     },
                   ];
                 } else {
                   accounts = accounts.map((acct, index) => {
                     if (index !== 0) return acct;
-                    const nextRl = acct.rateLimits ?? liveRateLimits;
                     return {
                       ...acct,
                       ...(catalog.tierPlan && !acct.plan ? { plan: catalog.tierPlan } : {}),
-                      ...(nextRl ? { rateLimits: nextRl } : {}),
-                      ...(nextRl?.ordinaryUsageAllowed === false ? { status: "rate_limited" as const } : {}),
                     };
                   });
                 }
-              } else {
-                accounts = applyRateLimits(accounts, liveRateLimits);
               }
+              accounts = applyRateLimits(accounts, liveRateLimits);
               report = {
                 ...report,
                 ...(capabilities ? { capabilities } : {}),
@@ -6338,12 +6780,16 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
                 auth: {
                   ...prevAuth,
                   accounts,
-                  activeAccountId: gatewayId ?? prevAuth.activeAccountId ?? accounts[0]?.id ?? null,
+                  activeAccountId:
+                    gatewayId ??
+                    prevAuth.activeAccountId ??
+                    (config.id === "opencode" ? null : (accounts[0]?.id ?? null)),
                   ...(gatewayId ? { canLogout: true, canSwitchAccount: false } : {}),
                   state: prevAuth.state === "unknown" ? "authenticated" : prevAuth.state,
                 },
               };
             } catch (error) {
+              if (error instanceof IsolationError) throw error;
               const failedInit = lastInit as AcpInitSnapshot | null;
               if (failedInit) {
                 report = {
@@ -6354,8 +6800,12 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
                     ? {
                         auth: {
                           ...report.auth,
-                          methods: mergeAcpAuthMethods(report.auth.methods, failedInit.authMethods),
-                          ...(failedInit.supportsLogout ? { canLogout: true } : {}),
+                          methods: mergeAcpAuthMethods(
+                            report.auth.methods,
+                            failedInit.authMethods,
+                            preferNativeTerminal,
+                          ),
+                          ...(failedInit.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                         },
                       }
                     : {}),
@@ -6409,32 +6859,27 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
                   ...report,
                   state: failedInit && signedIn ? "partial" : "error",
                   probeFailure: failedInit ? "catalog" : "handshake",
-                  message: errorMessage(discoverCtrl.signal.reason ?? error) || `${config.name} discovery failed`,
+                  message: errorMessage(discoverySignal.reason ?? error) || `${config.name} discovery failed`,
                 };
               }
             } finally {
-              clearTimeout(discoverTimer);
-              sig?.removeEventListener("abort", onParentAbort);
+              discoverCtrl.abort();
+              await Promise.allSettled([discovery, enrich]);
             }
-          } else if (!sig?.aborted) {
-            // A signed-out CLI can still report its version and auth methods.
-            // Keep even this initialize-only path in the same disposable home.
-            const initPromise = discover(
-              binary,
-              "catalog",
-              {
-                env: gateway.env,
-                extraArgs: [...gateway.extraArgs],
-                ...(sig ? { signal: sig } : {}),
-              },
-              (session) => session.probeInitialize(catalogBudgetMs),
-            ).catch(() => null);
+          } else {
+            // Keep native version and login methods even without a model catalog.
+            const initPromise = (parallel ?? startDiscovery(catalogBudgetMs))
+              .then(({ init }) => init)
+              .catch((error: unknown) => {
+                if (error instanceof IsolationError) throw error;
+                return null;
+              });
 
             const [init, liveRateLimits] = await Promise.all([initPromise, rateLimitPromise]);
             const prevAuth = report.auth as ExecutorAuthInfo;
             const accounts = applyRateLimits(prevAuth.accounts, liveRateLimits);
             if (init) {
-              const mergedMethods = mergeAcpAuthMethods(prevAuth.methods, init.authMethods);
+              const mergedMethods = mergeAcpAuthMethods(prevAuth.methods, init.authMethods, preferNativeTerminal);
               report = {
                 ...report,
                 ...(init.agentVersion ? { version: init.agentVersion } : {}),
@@ -6443,7 +6888,7 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
                   ...prevAuth,
                   accounts,
                   methods: mergedMethods,
-                  ...(init.supportsLogout ? { canLogout: true } : {}),
+                  ...(init.supportsLogout && config.id !== "opencode" ? { canLogout: true } : {}),
                 },
               };
             } else if (accounts !== prevAuth.accounts) {
@@ -6460,6 +6905,8 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
         },
       }),
     auth: {
+      // agy currently exposes file presence and quota, but no stable Google principal.
+      ...(config.id === "agy" ? { canVerifyProfileIdentity: false } : {}),
       async startProtocolLogin({ methodId, env, extraArgs }): Promise<AgentProtocolLoginHandle> {
         const launch = await resolveAgentLaunch(config.id, config.command, { ...options, env });
         if (!launch) throw new AgentError("unsupported", `${config.name} (${config.command}) was not found`);
@@ -6521,6 +6968,7 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
             timeoutMs: 10_000,
           });
           if (res.ok) return;
+          throw new AgentError("internal", "Check the native login before trying to sign out again");
         }
         const session = new AcpSession(
           config,
@@ -6538,9 +6986,10 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
       },
       ...(readRateLimitsFn
         ? {
-            async readRateLimits(env, extraArgs, signal) {
+            async readRateLimits(env, extraArgs, signal, request) {
               if (signal?.aborted) return null;
               const mergedInput = { ...options.env, ...env };
+              if (request?.background && deferNativeAgy(mergedInput, extraArgs)) return null;
               const launch = await resolveAgentLaunch(config.id, config.command, { ...options, env: mergedInput });
               if (!launch) return null;
               return readRateLimitsFn(launch.binary, { ...launch.env, ...mergedInput }, signal, extraArgs).catch(
@@ -6564,7 +7013,24 @@ export function createAcpAdapter(config: AcpAgentConfig, options: AdapterOptions
         if (!launch) return { state: "unknown", account: null };
         const merged = { ...launch.env, ...mergedInput };
         const report = await config.probeLogin(launch.binary, merged, signal, extraArgs);
-        let account = report.auth?.accounts[0] ?? null;
+        let account =
+          config.id === "opencode" || config.id === "agy"
+            ? uniqueActiveAccount(report.auth)
+            : (report.auth?.accounts.find((item) => item.isActive) ?? null);
+        if (config.id === "agy") {
+          // A file or placeholder cannot identify a profile. Even a named
+          // login can be stale, so require ACP to confirm it in the same home.
+          if (report.state === "needs-login") return { state: "unauthenticated", account: null };
+          if (!account?.stableIdentity || account.id === "agy-account") return { state: "unknown", account: null };
+          if (!config.custom) {
+            const checked = await adapter.probe(signal, env, extraArgs ? { extraArgs } : {});
+            if (checked.status === "needs-login") return { state: "unauthenticated", account: null };
+            const confirmed = uniqueActiveAccount(checked.auth);
+            if (checked.status !== "ready" || !confirmed || !sameLoginIdentity(account, confirmed))
+              return { state: "unknown", account: null };
+            return { state: "authenticated", account: confirmed };
+          }
+        }
         if (config.readRateLimits && account && !account.rateLimits && report.state !== "needs-login") {
           const rl = await config.readRateLimits(launch.binary, merged, signal, extraArgs).catch(() => null);
           if (rl) {

@@ -113,7 +113,8 @@ export function extractHostIdFromScopeKey(sourceKey: string | null | undefined):
 export function splitHostScope(id: string): ScopedIdentifierParts {
   let working = id;
   let tilde = working.indexOf("~");
-  if (tilde <= 0 && /%(?:5b|255b)[\s\S]*(?:~|%7e)/i.test(working)) {
+  const bracket = tilde <= 0 ? working.search(/%(?:5b|255b)/i) : -1;
+  if (bracket >= 0 && /~|%7e/i.test(working.slice(bracket))) {
     const decoded = safeDecodeComponent(working);
     const decodedTilde = decoded.indexOf("~");
     if (decodedTilde > 0) {
@@ -1304,6 +1305,7 @@ const ENVELOPE_RULES: readonly EnvelopeRule[] = [
   // Hidden bootstrap / system wrappers
   { tag: "ramulus-library-context", policy: "hide", defaultLabel: "Ramulus Library Context" },
   { tag: "ramulus-env-reminder", policy: "hide", defaultLabel: "Ramulus Environment Reminder" },
+  { tag: "ramulus-plugin-action-hints", policy: "hide", defaultLabel: "Ramulus Plugin Action Hints" },
   { tag: "environment_context", policy: "hide", defaultLabel: "Environment Context" },
   { tag: "permissions instructions", policy: "hide", defaultLabel: "Permissions Instructions" },
   { tag: "INSTRUCTIONS", policy: "hide", defaultLabel: "Instructions" },
@@ -1332,7 +1334,7 @@ const HUMAN_START_LINE_RE = /^[ \t]*<!--\s*ramulus:human:start(?::([a-zA-Z0-9_-]
 const HUMAN_END_LINE_RE = /^[ \t]*<!--\s*ramulus:human:end\s*-->[ \t]*$/i;
 
 const OPEN_XML_ENVELOPE_RE =
-  /^[ \t]*<(ramulus-library-context|ramulus-env-reminder|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)([ \t][^>\r\n]*)?>/i;
+  /^[ \t]*<(ramulus-library-context|ramulus-env-reminder|ramulus-plugin-action-hints|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)([ \t][^>\r\n]*)?>/i;
 
 function parseXmlTagAttrs(rawAttrs: string): Record<string, string> {
   const attrs: Record<string, string> = {};
@@ -1407,7 +1409,7 @@ export function extractProtocolEnvelopes(src: string): ProtocolEnvelopeSegment[]
   }
   const hasKnownTag =
     src.includes("ramulus:human:start") ||
-    /<(?:ramulus-library-context|ramulus-env-reminder|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)\b/i.test(
+    /<(?:ramulus-library-context|ramulus-env-reminder|ramulus-plugin-action-hints|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)\b/i.test(
       src,
     );
   if (!hasKnownTag) {
@@ -1598,7 +1600,53 @@ export function extractProtocolEnvelopes(src: string): ProtocolEnvelopeSegment[]
 export type RamulusDegradeMode = "plain" | "speech" | "preview" | "rich-markdown";
 
 const CODEX_VIS_PREFIX = "\uE200visualize\uE202";
-const CODEX_PUA_BLOCK_RE = /\uE200[^\uE201]*\uE201/g;
+const CODEX_CITATION = /^\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201$/;
+const CODEX_CITATION_TAIL = /^\uE200(?:c|ci|cit|cite(?:\uE202[a-z0-9]*)*)?$/;
+// Match fences, blank lines, escaped delimiters, inline code and private-use
+// markers in source order. An unfinished marker cannot consume the next one.
+const CODEX_MARKUP =
+  /^[ \t]{0,3}(`{3,}|~{3,})(.*)$|\n[ \t]*(?=\r?\n)|\\[\\`]|`+| ?\uE200[^\uE200\uE201\r\n]*(?:\uE201|$)/gm;
+
+/**
+ * A Codex web citation carries opaque result IDs. Without a source map they
+ * cannot be turned into links. Keep the original transcript and literal code
+ * intact, and withhold a possible marker at the end of a streamed reply.
+ */
+export function normalizeCodexMarkers(markdown: string, mode: RamulusDegradeMode | "display"): string {
+  if (!markdown.includes("\uE200")) return markdown;
+  let fence = "";
+  let ticks = 0;
+  return markdown.replace(
+    CODEX_MARKUP,
+    (raw, delimiter: string | undefined, info: string | undefined, offset: number) => {
+      if (delimiter) {
+        if (fence) {
+          if (delimiter.startsWith(fence) && !info?.trim()) fence = "";
+        } else if (delimiter[0] === "~" || !info?.includes("`")) {
+          fence = delimiter;
+          ticks = 0;
+        }
+        return raw;
+      }
+      if (fence) return raw;
+      if (raw[0] === "\n") ticks = 0;
+      if (raw[0] === "`") {
+        if (!ticks) ticks = raw.length;
+        else if (ticks === raw.length) ticks = 0;
+      }
+      if (ticks) return raw;
+      const marker = raw.trimStart();
+      if (!marker.startsWith("\uE200")) return raw;
+      const space = raw[0] === " " ? " " : "";
+      if (CODEX_CITATION.test(marker) || CODEX_CITATION_TAIL.test(marker)) {
+        const next = markdown[offset + raw.length];
+        return next && !/[\s.,!?:;。，！？：；]/.test(next) ? space : "";
+      }
+      if (mode === "display" || !marker.endsWith("\uE201")) return raw;
+      return space + formatVisualPlaceholder(extractCodexVisualizationTitle(marker), mode);
+    },
+  );
+}
 
 function extractCodexVisualizationTitle(line: string): string | null {
   const trimmed = line.trim();
@@ -1687,13 +1735,6 @@ function formatRamulusUriFallbackLabel(rawUri: string, mode: RamulusDegradeMode)
 
 function degradeInlineReferencesOutsideCode(line: string, mode: RamulusDegradeMode): string {
   let out = line;
-  // Strip any stray PUA markers (e.g. Codex private-use tokens) safely.
-  if (out.includes("\uE200")) {
-    out = out.replace(CODEX_PUA_BLOCK_RE, (full) => {
-      const title = extractCodexVisualizationTitle(full);
-      return formatVisualPlaceholder(title, mode);
-    });
-  }
   // Convert `[[target|label]]` wikilinks into clean readable text.
   if (out.includes("[[")) {
     out = out.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target: string, label?: string) =>
@@ -1743,7 +1784,7 @@ export function degradeRamulusMarkup(markdown: string, mode: RamulusDegradeMode)
       continue;
     }
 
-    const lines = seg.text.replace(/\r\n?/g, "\n").split("\n");
+    const lines = normalizeCodexMarkers(seg.text, mode).replace(/\r\n?/g, "\n").split("\n");
     const out: string[] = [];
     let openFenceChar: "`" | "~" | null = null;
     let openFenceLen = 0;
@@ -1796,14 +1837,6 @@ export function degradeRamulusMarkup(markdown: string, mode: RamulusDegradeMode)
           }
           continue;
         }
-      }
-
-      // Codex standalone visualization marker
-      if (trimmed.startsWith(CODEX_VIS_PREFIX) && trimmed.endsWith("\uE201")) {
-        const title = extractCodexVisualizationTitle(trimmed);
-        const placeholder = formatVisualPlaceholder(title, mode);
-        if (placeholder) out.push(placeholder);
-        continue;
       }
 
       // `::genui{...}` directive

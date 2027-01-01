@@ -20,7 +20,9 @@ import {
 } from "../agents-auth-vault.ts";
 import { flagBool, type ParsedArgs } from "../framework/args.ts";
 import { resolveSingleTarget } from "../framework/client.ts";
+import { formatErrorEnvelope } from "../framework/envelope.ts";
 import { cliList, cliText, isCliZh } from "../i18n.ts";
+import { loginHost } from "../login-receipt.ts";
 import { terminalText } from "../terminal-text.ts";
 
 function vaultHelp(): string {
@@ -28,17 +30,21 @@ function vaultHelp(): string {
     `Usage: ramulus [--host <alias|local>] vault <subcommand>
 
   vault status                   Inspect credential Vault security level and local services
+  vault recheck                  Recheck vault access and pending changes
+  vault restore                  Restore the matching encrypted backup after review
   vault list                     List credential summaries (never prints plaintext secrets)
   vault add --label <name> --provider <p> [--kind <k>] [--base-url <url>] [--region <r>] --secret-stdin  Add a credential securely
   vault verify <id>              Test credential connectivity
-  vault remove <id> [--force]    Remove a credential and unbind references`,
+  vault remove <id> [--force --review-version <version>]    Remove a credential and unbind references`,
     `用法：ramulus [--host <名称|local>] vault <子命令>
 
   vault status                   查看凭据保险库安全等级与本机发现服务
+  vault recheck                  重新检查凭据库与未决提交
+  vault restore                  复核后恢复同版本的加密备份
   vault list                     列出凭据摘要（永不输出明文密钥）
   vault add --label <名> --provider <商> [--kind <类>] [--base-url <址>] [--region <区>] --secret-stdin  安全添加凭据
   vault verify <id>              测试凭据连通性
-  vault remove <id> [--force]    删除凭据并解除绑定`,
+  vault remove <id> [--force --review-version <version>]    删除凭据并解除绑定`,
   );
 }
 
@@ -175,6 +181,14 @@ async function runAgentSoftwareExtension(action: string, args: string[], client:
     },
   });
   const [inputId, version, ...rest] = positionals;
+  if (
+    (action !== "install" && (values.strategy !== undefined || values.yes || values["confirm-external"])) ||
+    (values["when-idle"] && (!inputId || (action !== "update" && action !== "upgrade")))
+  ) {
+    console.error(cliText("Check the action, executor and flags.", "请检查操作、执行器和参数。"));
+    process.exitCode = 2;
+    return;
+  }
   const software = client.agentSoftware;
   if (!software) {
     throw new Error(
@@ -291,6 +305,17 @@ export async function maybeRunAuthVaultOrSoftwareCommand(
 ): Promise<boolean> {
   const [cmd, sub, ...restPos] = parsed.positionals;
   const wantsHelp = flagBool(parsed, "help") || flagBool(parsed, "h");
+  // These text extensions predate the registry. Let structured callers get the
+  // same typed results and flag checks as in-process and pinned-session clients.
+  if (
+    flagBool(parsed, "json") &&
+    sub &&
+    !wantsHelp &&
+    (cmd === "vault" ||
+      ((cmd === "agents" || cmd === "executors") &&
+        ["refresh", "check", "install", "upgrade", "update", "rollback", "uninstall"].includes(sub)))
+  )
+    return false;
 
   if (cmd === "vault") {
     if (wantsHelp || sub === "help") {
@@ -307,6 +332,33 @@ export async function maybeRunAuthVaultOrSoftwareCommand(
   }
 
   if ((cmd === "agents" || cmd === "executors") && sub && !wantsHelp) {
+    if (sub === "logout" || sub === "switch-account") {
+      // Global options may precede the family. Keep their values out of the positional account selectors.
+      try {
+        const host = loginHost(parsed, process.env);
+        const options: string[] = [];
+        for (const [name, entries] of parsed.flags) {
+          if (name === "host") continue;
+          for (const v of entries) {
+            if (name === "command-id" && v === true) options.push("--command-id=");
+            else options.push(v === true ? `--${name}` : `--${name}=${v}`);
+          }
+        }
+        const target = await resolveSingleTarget(parsed, process.env);
+        try {
+          const run = sub === "logout" ? runAgentsLogoutCommand : runAgentsSwitchAccountCommand;
+          await run([...options, "--", ...restPos], target.client, { ...cliIo, host });
+        } finally {
+          target.close();
+        }
+      } catch (error) {
+        if (!flagBool(parsed, "json")) throw error;
+        const { exitCode, envelope } = formatErrorEnvelope(`${cmd} ${sub}`, error);
+        cliIo.log(JSON.stringify(envelope, null, 2));
+        cliIo.setExitCode(exitCode);
+      }
+      return true;
+    }
     const subArgs = extractSubArgs(argv, 2);
     if (sub === "accounts") {
       const target = await resolveSingleTarget(parsed, process.env);
@@ -323,24 +375,6 @@ export async function maybeRunAuthVaultOrSoftwareCommand(
       const target = await resolveSingleTarget(loginParsed, process.env);
       try {
         await runAgentsLoginCommand(loginArgs, target.client, cliIo);
-      } finally {
-        target.close();
-      }
-      return true;
-    }
-    if (sub === "logout") {
-      const target = await resolveSingleTarget(parsed, process.env);
-      try {
-        await runAgentsLogoutCommand(subArgs, target.client, cliIo);
-      } finally {
-        target.close();
-      }
-      return true;
-    }
-    if (sub === "switch-account") {
-      const target = await resolveSingleTarget(parsed, process.env);
-      try {
-        await runAgentsSwitchAccountCommand(subArgs, target.client, cliIo);
       } finally {
         target.close();
       }

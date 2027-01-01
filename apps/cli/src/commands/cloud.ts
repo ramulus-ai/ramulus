@@ -4,6 +4,7 @@ import { flagBool, flagStr } from "../framework/args.ts";
 import { isAgentMode, resolveSingleTarget } from "../framework/client.ts";
 import { CliError, EXIT_AUTH, EXIT_ERROR } from "../framework/envelope.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
+import { cliText } from "../i18n.ts";
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -73,6 +74,7 @@ export function registerCloudCommands(registry: CommandRegistry): void {
             message: "Device code login is not supported by this Host",
           });
         }
+        const t = (en: string, zh: string) => cliText(en, zh, env);
         const noWait = flagBool(parsed, "no-wait");
         const timeoutRaw = Number.parseInt(flagStr(parsed, "timeout") ?? "300", 10);
         const timeoutMs = (Number.isFinite(timeoutRaw) ? Math.max(15, Math.min(900, timeoutRaw)) : 300) * 1000;
@@ -82,16 +84,19 @@ export function registerCloudCommands(registry: CommandRegistry): void {
             data: started,
             renderText: () =>
               [
-                `Open: ${started.verificationUriComplete}`,
-                `Code: ${started.userCode}`,
-                `Expires in ${started.expiresIn}s.`,
+                t(`Open: ${started.verificationUriComplete}`, `打开 ${started.verificationUriComplete}`),
+                t(`Code: ${started.userCode}`, `登录码 ${started.userCode}`),
+                t(`Expires in ${started.expiresIn}s.`, `${started.expiresIn} 秒后过期。`),
               ].join("\n"),
           };
         }
 
         if (!flagBool(parsed, "json") && !flagBool(parsed, "quiet")) {
           process.stderr.write(
-            `\nOpen ${started.verificationUriComplete}\nEnter device code: ${started.userCode}\nWaiting for approval…\n`,
+            t(
+              `\nOpen ${started.verificationUriComplete}\nCheck the sign-in code: ${started.userCode}\nYou can also enter this code in Settings → Ramulus Account → Approve sign-in on another computer.\nWaiting for approval…\n`,
+              `\n打开 ${started.verificationUriComplete}\n核对登录码 ${started.userCode}\n也可以在已登录的设备上打开「设置 → Ramulus 账号 → 用登录码授权另一台电脑」，输入上面的登录码。\n等待你在另一台设备上允许登录…\n`,
+            ),
           );
         }
 
@@ -103,8 +108,15 @@ export function registerCloudCommands(registry: CommandRegistry): void {
           if (res.poll.status === "approved") {
             return {
               data: res.status,
-              renderText: () =>
-                `Linked Host to Ramulus Account ${res.status.user?.displayName ?? ""} (${res.status.user?.email ?? res.status.user?.id ?? ""}) · Plan: ${res.status.user?.plan ?? "free"}`,
+              renderText: () => {
+                const user = res.status.user;
+                const name = `${user?.displayName ?? ""} (${user?.email ?? user?.id ?? ""})`;
+                const plan = user?.plan ?? "free";
+                return t(
+                  `Linked Host to Ramulus Account ${name} · Plan: ${plan}`,
+                  `这台主机已登录 Ramulus 账号 ${name} · 套餐 ${plan}`,
+                );
+              },
             };
           }
           if (res.poll.status === "denied") {
@@ -148,7 +160,14 @@ export function registerCloudCommands(registry: CommandRegistry): void {
             message: "Cloud Host directory is not supported by this Host",
           });
         }
-        const hosts = await target.client.listCloudAccountHosts();
+        const expectedBinding = (await target.client.getCloudAccount?.())?.binding;
+        if (!expectedBinding)
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: "unsupported",
+            message: cliText("Update the Host to verify the current account", "请更新主机以核对当前账号", env),
+          });
+        const hosts = await target.client.listCloudAccountHosts(undefined, expectedBinding);
         return {
           data: { hosts },
           renderText: () => {
@@ -235,6 +254,13 @@ export function registerCloudCommands(registry: CommandRegistry): void {
       }
       const target = await resolveSingleTarget(parsed, env);
       try {
+        const expectedBinding = (await target.client.getCloudAccount?.())?.binding;
+        if (!expectedBinding)
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: "unsupported",
+            message: cliText("Update the Host to verify the current account", "请更新主机以核对当前账号", env),
+          });
         let optInResult: { ok: boolean; hostId: string; meshOptIn: boolean } | null = null;
         if (enable || disable) {
           if (!target.client.setCloudMeshOptIn) {
@@ -244,7 +270,7 @@ export function registerCloudCommands(registry: CommandRegistry): void {
               message: "Cloud Peer Mesh opt-in is not supported by this Host",
             });
           }
-          optInResult = await target.client.setCloudMeshOptIn(enable);
+          optInResult = await target.client.setCloudMeshOptIn(enable, undefined, expectedBinding);
         }
         let syncResult: Awaited<ReturnType<NonNullable<typeof target.client.syncCloudMeshPeers>>> | null = null;
         if (sync) {
@@ -255,7 +281,7 @@ export function registerCloudCommands(registry: CommandRegistry): void {
               message: "Cloud Peer Mesh sync is not supported by this Host",
             });
           }
-          syncResult = await target.client.syncCloudMeshPeers();
+          syncResult = await target.client.syncCloudMeshPeers(undefined, expectedBinding);
         }
         return {
           data: {
@@ -307,11 +333,25 @@ export function registerCloudCommands(registry: CommandRegistry): void {
             message: "Cloud unbind is not supported by this Host",
           });
         }
+        const t = (en: string, zh: string) => cliText(en, zh, env);
         const keepRemote = flagBool(parsed, "keep-remote");
-        const status = await target.client.unbindCloudAccount({ revokeRemote: !keepRemote });
+        const expectedBinding = (await target.client.getCloudAccount?.())?.binding;
+        if (!expectedBinding)
+          throw new CliError({
+            exitCode: EXIT_ERROR,
+            code: "unsupported",
+            message: t("Update the Host to verify its account before unbinding", "请更新主机以在解绑前核对账号"),
+          });
+        const status = await target.client.unbindCloudAccount({ revokeRemote: !keepRemote, expectedBinding });
         return {
           data: status,
-          renderText: () => "Unbound this Host from Ramulus Cloud Account.",
+          renderText: () =>
+            status.remoteRevocation === "unknown"
+              ? t(
+                  "Host unbound locally. Check the Cloud directory to confirm removal.",
+                  "主机已在本地解绑。请在云端目录核对移除结果。",
+                )
+              : t("Unbound this Host from Ramulus Cloud Account.", "已解除此主机与 Ramulus 账号的绑定。"),
         };
       } finally {
         target.close();

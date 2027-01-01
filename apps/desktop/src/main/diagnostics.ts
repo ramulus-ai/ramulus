@@ -37,8 +37,66 @@ export interface ExportDiagnosticsOptions extends CollectDiagnosticsOptions {
  */
 export function redactDiagnosticsText(raw: string): string {
   if (!raw) return "";
+  const trimmed = raw.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    const structured = redactRecord(trimmed, 0);
+    if (structured !== null) return structured + (raw.endsWith("\n") ? "\n" : "");
+  }
+  const scrubbed = raw.replace(/[^\r\n]+/gu, (line) => {
+    const start = line.indexOf("{");
+    if (start < 0) return line;
+    const end = line.lastIndexOf("}");
+    if (end < start) return line;
+    const record = redactRecord(line.slice(start, end + 1), 0);
+    return record === null ? line : line.slice(0, start) + record + line.slice(end + 1);
+  });
+  return redactText(scrubbed);
+}
+
+const privateField =
+  /^(?:triedidentities|accountid|workspaceaccountid|organizationid|orgorworkspace|email|displayname|accountlabel|profilename|conversationtitle|prompt|usermessage|messages|content|attachments|filecontents?|toolinput|tooloutput|toolresult|cookies?)$/iu;
+
+function redactRecord(raw: string, depth: number): string | null {
+  let record: unknown;
+  try {
+    record = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  try {
+    return JSON.stringify(
+      record,
+      (key, value: unknown) => {
+        const field = key.replace(/[-_]/gu, "");
+        if (
+          privateField.test(field) ||
+          /token|secret|apikey|password|passwd|authorization|credential|privatekey|vault/iu.test(field)
+        )
+          return "[REDACTED]";
+        if (typeof value !== "string") return value;
+        if (value.trimStart().startsWith("{") || value.trimStart().startsWith("[")) {
+          if (depth >= 2) return "[REDACTED]";
+          return redactRecord(value, depth + 1) ?? redactText(value);
+        }
+        return redactText(value);
+      },
+      raw.includes("\n") ? 2 : undefined,
+    );
+  } catch {
+    return '"[REDACTED]"';
+  }
+}
+
+function redactText(raw: string): string {
   return (
     raw
+      // Legacy Host builds appended raw provider text to late account errors.
+      .replace(/(\[runtime\] [^:\r\n]+: (?:auth_required|rate_limited|billing_required)):[^\r\n]*/giu, "$1")
+      .replace(
+        /("(?:accountId|workspaceAccountId|organizationId|orgOrWorkspace|email|displayName|accountLabel|profileName|conversationTitle|prompt|userMessage|fileContents?|toolOutput)"\s*:\s*)"(?:[^"\\]|\\.)*"/giu,
+        '$1"[REDACTED]"',
+      )
+      .replace(/\b[\w.%+-]+@[\w.-]+\.[a-z]{2,}\b/giu, "[REDACTED]")
       // 1. PEM private keys
       .replace(
         /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gu,
@@ -63,12 +121,12 @@ export function redactDiagnosticsText(raw: string): string {
       )
       // 6. RAMULUS_*_TOKEN and general *_TOKEN / *_SECRET / *_API_KEY / *_PASSWORD assignments
       .replace(
-        /\b(RAMULUS_[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|COOKIE)[A-Z0-9_]*|[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|PASSWORD)[A-Z0-9_]*)\s*[:=]\s*(?:"[^"]*"|'[^']*'|\S+)/gu,
+        /\b(RAMULUS_[A-Z0-9_]*(?:TOKEN|SECRET|KEY|PASSWORD|COOKIE)[A-Z0-9_]*|[A-Z0-9_]*(?:TOKEN|SECRET|API_KEY|PASSWORD)[A-Z0-9_]*)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'[^']*'|[^\s"'&]+)/giu,
         "$1=[REDACTED]",
       )
       // 7. JSON secret fields
       .replace(
-        /("(?:[a-z0-9_.-]*(?:token|secret|api[_-]?key|password|passwd|authorization|credential|private[_-]?key|vault(?:[_-]?key)?)[a-z0-9_.-]*)"\s*:\s*)"[^"]*"/giu,
+        /("(?:[a-z0-9_.-]*(?:token|secret|api[_-]?key|password|passwd|authorization|credential|private[_-]?key|vault(?:[_-]?key)?)[a-z0-9_.-]*)"\s*:\s*)"(?:[^"\\]|\\.)*"/giu,
         '$1"[REDACTED]"',
       )
       // 8. Secret URL query params
@@ -196,8 +254,10 @@ async function readTailRedacted(filePath: string, maxBytes = MAX_LOG_TAIL_BYTES)
     if (length > 0) {
       await fh.read(buf, 0, length, position);
     }
-    const prefix = position > 0 ? `[... truncated first ${position} bytes ...]\n` : "";
-    return redactDiagnosticsText(`${prefix}${buf.toString("utf8")}`);
+    const firstLineEnd = position > 0 ? buf.indexOf(10) : -1;
+    const start = position === 0 ? 0 : firstLineEnd < 0 ? length : firstLineEnd + 1;
+    const prefix = position > 0 ? `[... truncated first ${position + start} bytes ...]\n` : "";
+    return prefix + redactDiagnosticsText(buf.toString("utf8", start));
   } catch {
     return null;
   } finally {
@@ -320,11 +380,10 @@ export async function collectDiagnosticsEntries(options: CollectDiagnosticsOptio
           mtime: now,
         });
       }
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : String(error);
+    } catch {
       entries.push({
         name: "doctor-error.json",
-        data: redactDiagnosticsText(`${JSON.stringify({ error: msg }, null, 2)}\n`),
+        data: `${JSON.stringify({ error: "doctor_unavailable" }, null, 2)}\n`,
         mtime: now,
       });
     }

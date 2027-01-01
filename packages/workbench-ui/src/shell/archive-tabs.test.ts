@@ -1,4 +1,4 @@
-import { createHostStore } from "@ramulus/client";
+import { createHostStore, type HostDirectory, type HostSourceSummary } from "@ramulus/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient, FIXTURE_SHOWCASE_AGENT } from "../fixtures/index.ts";
 import { createGroup, focusPane, openTab, splitWith } from "../state/layout.ts";
@@ -171,6 +171,92 @@ describe("Workbench tabs on Agent archive", () => {
       syncViewportNow();
     }
   });
+
+  it.each(["return", "deleted", "unpaired", "unreadable", "unauthorized", "archived"] as const)(
+    "reconciles a draft only after its own readable Host refreshes (%s)",
+    (outcome) => {
+      unsubscribe();
+      const initial = host.getState();
+      const ws = initial.workspaces.find((w) => w.id === "w-book")!;
+      const draft = "new:w-book:reconnect";
+      const scope = "workbench@w-book";
+      const group = createGroup([draft]);
+      ui.setState({
+        ws: ws.id,
+        prefs: { ...ui.getState().prefs, closeTabsOnArchive: true },
+        groups: { [scope]: group },
+        drafts: { [draft]: "unsent" },
+        newDraftStash: { [ws.id]: { text: "another draft", materials: [], savedAt: Date.now() } },
+      });
+      let source: HostSourceSummary | undefined = {
+        key: "paired",
+        reference: "original",
+        name: "First",
+        host: null,
+        local: false,
+        enabled: true,
+        path: null,
+        observations: [],
+        observedAt: null,
+        capabilities: ["read"],
+        authorization: null,
+        paths: [],
+        mode: "auto",
+        connection: "connecting",
+        error: null,
+      };
+      let view = initial;
+      let publish = () => {};
+      const directory = { sourceForWorkspace: (id: string) => (id === ws.id ? source : undefined) } as HostDirectory;
+      unsubscribe = observeArchivedAgentTabs(
+        {
+          ...host,
+          directory,
+          getState: () => view,
+          subscribeTree: (listener) => {
+            publish = listener;
+            return () => {};
+          },
+        },
+        ui,
+        () => null,
+      );
+      view = { ...initial, workspaces: initial.workspaces.filter((w) => w.id !== ws.id) };
+      publish();
+      source = { ...source, connection: "reconnecting" };
+      publish();
+      expect(ui.getState().ws).toBe(ws.id);
+      expect(ui.getState().groups[scope]).toBe(group);
+      expect(ui.getState().drafts[draft]).toBe("unsent");
+      expect(ui.getState().newDraftStash[ws.id]?.text).toBe("another draft");
+
+      if (outcome === "unpaired") source = undefined;
+      else if (outcome === "unreadable") source = { ...source, capabilities: [] };
+      else source = { ...source, connection: outcome === "unauthorized" ? "unauthorized" : "live" };
+      if (outcome === "return") view = initial;
+      if (outcome === "archived") {
+        view = {
+          ...initial,
+          workspaces: initial.workspaces.map((w) => (w.id === ws.id ? { ...w, archived: true } : w)),
+        };
+      }
+      // A terminal connection update can reuse the same empty workspace array.
+      publish();
+      if (outcome === "return") {
+        expect(ui.getState().groups[scope]).toBe(group);
+        expect(ui.getState().drafts[draft]).toBe("unsent");
+        expect(ui.getState().newDraftStash[ws.id]?.text).toBe("another draft");
+      } else if (outcome === "archived") {
+        expect(ui.getState().groups[scope]).not.toBe(group);
+        expect(ui.getState().closed).toContainEqual({ scope, key: draft });
+      } else {
+        expect(ui.getState().groups[scope]).toBeUndefined();
+        expect(ui.getState().ws).not.toBe(ws.id);
+        expect(ui.getState().drafts[draft]).toBeUndefined();
+        expect(ui.getState().newDraftStash[ws.id]).toBeUndefined();
+      }
+    },
+  );
 
   it("closes project, workspace, context, and agent tabs and prunes dead groups, reopen stack, and drafts on permanent deletion", async () => {
     const bookProjectId = host.getState().workspaces.find((w) => w.id === "w-book")?.projectId ?? "";

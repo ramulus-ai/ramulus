@@ -1,13 +1,15 @@
 import { createHostStore } from "@ramulus/client";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { createShellApi } from "../shell/api.ts";
+import { selectWorktrees } from "../shell/navigation.test-support.ts";
 import type { DestDef } from "../shell/types.ts";
 import { createGroup, panes } from "../state/layout.ts";
-import { createUiStore } from "../state/ui-store.ts";
+import { composerOf, createUiStore } from "../state/ui-store.ts";
 import type { Overlays } from "../ui/overlays.tsx";
 import { Workbench } from "../Workbench.tsx";
 import { createWorkbenchActions, switchWorkspace } from "./actions.tsx";
@@ -46,12 +48,14 @@ function makeMultiWorkspaceApi() {
   });
   const dests: Record<DestDef["id"], DestDef> = {
     workbench: workbenchDest(),
+    plugins: singleDest("plugins"),
     computer: singleDest("computer"),
     companion: singleDest("companion"),
     history: singleDest("history"),
     plans: singleDest("plans"),
     spec: singleDest("spec"),
     library: singleDest("library"),
+    magpie: singleDest("magpie"),
   };
   const api = createShellApi({
     ui,
@@ -71,6 +75,56 @@ afterEach(() => {
 });
 
 describe("workspace switching reliability and performance", () => {
+  it("keeps both the current and stashed draft separate from a blank handoff recovery tab", async () => {
+    const { api, ui, host, client } = makeMultiWorkspaceApi();
+    try {
+      host.start();
+      await waitFor(() => expect(host.getState().connection).toBe("live"));
+      const workspaceId = "w-main";
+      api.actions.newAgent(workspaceId);
+      const original = api.activeKey()!;
+      const materials = [
+        { id: "attached", kind: "snippet" as const, content: "review later", name: "Note", lineCount: 1 },
+      ];
+      const accountChoice = {
+        hostKey: "local",
+        scope: "prior",
+        executor: "codex",
+        target: { kind: "isolated_profile" as const, profileId: "prior-login" },
+      };
+      const stash = { text: "closed draft", accountChoice, materials, savedAt: Date.now() };
+      ui.getState().set((s) => ({
+        comp: { ...s.comp, [original]: { ...composerOf(s, original), accountChoice, reviewedDefault: "previous" } },
+        drafts: { [original]: "still editing" },
+        draftMaterials: { [original]: materials },
+        draftTokens: { [original]: [{ kind: "file", ref: "notes", label: "Notes" }] },
+        newDraftStash: { [workspaceId]: stash },
+      }));
+      const command = vi.spyOn(host, "command");
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const previous = api.activeKey();
+        api.actions.newAgent(workspaceId, { blank: true });
+        const blank = api.activeKey()!;
+        const state = ui.getState();
+        expect(blank).not.toBe(previous);
+        expect(blank).not.toBe(original);
+        expect(state.drafts[blank]).toBeUndefined();
+        expect(state.draftTokens[blank]).toBeUndefined();
+        expect(state.draftMaterials[blank]).toBeUndefined();
+        expect(state.submissions[blank]).toBeUndefined();
+        expect(state.comp[blank]).toMatchObject({ workspaceId, accountChoice: null, reviewedDefault: null });
+        expect(state.newDraftStash[workspaceId]).toBe(stash);
+        expect(state.drafts[original]).toBe("still editing");
+        expect(state.comp[original]?.accountChoice).toEqual(accountChoice);
+        expect(state.draftMaterials[original]).toEqual(materials);
+      }
+      expect(command).not.toHaveBeenCalled();
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("switches repeatedly into a workspace whose saved group holds an empty New Agent draft (and across destinations)", async () => {
     setViewport(1440, 900);
     const { api, ui, host, client } = makeMultiWorkspaceApi();
@@ -111,6 +165,44 @@ describe("workspace switching reliability and performance", () => {
       expect(ui.getState().dest).toBe("workbench");
       expect(ui.getState().ws).toBe("w-empty");
       expect(api.activeKey()).toBe(firstDraftKey);
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("scopes Agent shortcuts to the workspace and leaves unsent and stashed prompts alone", async () => {
+    const { api, ui, host, client } = makeMultiWorkspaceApi();
+    try {
+      host.start();
+      await waitFor(() => expect(host.getState().connection).toBe("live"));
+      const codex = host.getState().executors.find((e) => e.id === "codex")!;
+      host.executorsForWorkspace = (id) => (id === "w-main" ? [{ ...codex, id: "remote~codex" }] : []);
+      const toast = vi.spyOn(api.overlays, "toast");
+      const stash = { text: "restore later", materials: [], savedAt: Date.now() };
+      ui.getState().set(() => ({
+        ws: "w-main",
+        dest: "workbench",
+        onboarded: true,
+        newDraftStash: { "w-main": stash },
+      }));
+      api.actions.newAgent(undefined, { executor: "codex" });
+      const first = api.activeKey()!;
+      expect(ui.getState().comp[first]).toMatchObject({
+        workspaceId: "w-main",
+        executor: "remote~codex",
+        executorTouched: true,
+      });
+      expect(ui.getState().drafts[first]).toBeUndefined();
+      ui.getState().set((s) => ({ drafts: { ...s.drafts, [first]: "still editing" } }));
+      api.actions.newAgent(undefined, { executor: "codex" });
+      const next = api.activeKey();
+      expect(next).not.toBe(first);
+      expect(ui.getState().drafts[first]).toBe("still editing");
+      expect(ui.getState().newDraftStash["w-main"]).toBe(stash);
+      api.actions.newAgent(undefined, { executor: "claude" });
+      expect(api.activeKey()).toBe(next);
+      expect(toast).toHaveBeenCalledWith(expect.stringContaining("Claude Code"), { kind: "err" });
     } finally {
       host.stop();
       client.dispose();
@@ -166,6 +258,59 @@ describe("workspace switching reliability and performance", () => {
     }
   });
 
+  it("follows the conversation tree in Files without moving the Agent or leaking a manual preview to another tab", async () => {
+    setViewport(1440, 900);
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const files = vi.spyOn(client, "listFiles");
+    try {
+      render(
+        <StrictMode>
+          <Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />
+        </StrictMode>,
+      );
+      await selectWorktrees();
+      await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
+      fireEvent.click(document.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-right"]')!);
+      const right = document.getElementById("right-sidebar")!;
+      const title = () => right.querySelector(".rctx-top b")?.textContent;
+      const select = (id: string) =>
+        fireEvent.click(document.querySelector<HTMLElement>(`#destination-sidebar .row.agent[data-node="a:${id}"]`)!);
+      await waitFor(() => expect(right.querySelector(".fpanel")).toBeTruthy());
+      const panel = right.querySelector(".fpanel");
+      await waitFor(() => expect(files).toHaveBeenCalledTimes(1));
+      select("a-theme");
+      expect(title()).toBe("主检出");
+      select("a-review");
+      expect(title()).toBe("渲染器实验");
+      expect(document.querySelector('[data-stage-active="true"]')?.getAttribute("data-stage-scope")).toBe(
+        "workbench@w-main",
+      );
+      expect(store.getState().agents.find((a) => a.id === "a-review")?.workspaceId).toBe("w-main");
+      expect(
+        document.querySelector('#destination-sidebar [data-node="a:a-review"]')?.getAttribute("aria-expanded"),
+      ).toBe("true");
+      select("a-sub2");
+      expect(title()).toBe("渲染器实验");
+      fireEvent.click(right.querySelector<HTMLButtonElement>(".rctx-wt-btn")!);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /主检出/ }));
+      expect(title()).toBe("主检出");
+      expect(right.querySelector(".rctx-wt-banner")).toBeTruthy();
+      // Parent and child share both the runtime workspace and linked worktree.
+      select("a-review");
+      expect(title()).toBe("渲染器实验");
+      expect(right.querySelector(".rctx-wt-banner")).toBeNull();
+      select("a-sub2");
+      expect(title()).toBe("渲染器实验");
+      expect(right.querySelector(".fpanel")).toBe(panel);
+      select("a-theme");
+      expect(title()).toBe("主检出");
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  }, 15_000);
+
   it("handles repeated sidebar clicks on an agent-created empty worktree, reuses right-sidebar panels in place, and avoids eager worktree telemetry storms", async () => {
     setViewport(1440, 900);
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -174,6 +319,7 @@ describe("workspace switching reliability and performance", () => {
 
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await selectWorktrees();
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });
 
@@ -220,6 +366,7 @@ describe("workspace switching reliability and performance", () => {
       fireEvent.change(filterInput, { target: { value: "stale-search" } });
       expect(filterInput.value).toBe("stale-search");
 
+      const originalStage = document.querySelector<HTMLElement>('[data-stage-active="true"]')!;
       // 1st click on agent-created empty worktree -> switches to it and keeps FilesPanel mounted in place.
       fireEvent.click(emptyWtRow);
       await waitFor(() => {
@@ -227,6 +374,10 @@ describe("workspace switching reliability and performance", () => {
       });
       expect(right.querySelector(".fpanel")).toBe(filesPanelBefore);
       expect(filterInput.value).toBe("");
+      expect(originalStage.hasAttribute("data-still")).toBe(true);
+      const draftStage = document.querySelector<HTMLElement>('[data-stage-active="true"]')!;
+      const tab = draftStage.querySelector(".tab")!;
+      tab.dispatchEvent(new Event("animationstart", { bubbles: true }));
 
       // Clicking anywhere on an expandable workspace row body toggles expand/collapse without hijacking workspace focus.
       const mainLabel = mainWsRow.querySelector<HTMLElement>(".ws-two")!;
@@ -248,6 +399,8 @@ describe("workspace switching reliability and performance", () => {
       });
       expect(right.querySelector(".fpanel")).toBe(filesPanelBefore);
 
+      expect(originalStage.hasAttribute("data-still")).toBe(false);
+      expect(draftStage.hasAttribute("data-still")).toBe(false);
       // 2nd click on agent-created empty worktree -> MUST switch back cleanly (previously a silent no-op!).
       fireEvent.click(emptyWtRow);
       await waitFor(() => {

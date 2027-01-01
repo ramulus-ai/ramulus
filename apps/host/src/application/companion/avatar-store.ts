@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, posix } from "node:path";
 import {
+  avatarFrame,
   isAllowedAvatarSlot,
   LEGACY_8X11_SPRITESHEET_SPEC,
   MAX_AVATAR_FILE_BYTES,
@@ -138,6 +139,28 @@ function normalizeZipPath(raw: string): string | null {
   const normalized = posix.normalize(raw.replace(/\\/g, "/")).replace(/^\/+/, "");
   if (!normalized || normalized.startsWith("..") || normalized.includes("/../")) return null;
   return normalized;
+}
+
+// Export the pre-asset-store data URL directly into a v1 pack. Export is a
+// read, so it must not provision a new Host asset or fetch a remote URL.
+function legacyImage(dataUrl: string | null) {
+  const match = /^data:image\/[\w.+-]+(?:;charset=[\w-]+)?(;base64)?,(.+)$/is.exec(dataUrl ?? "");
+  if (!match?.[2]) throw new CommandError("invalid_input", "Missing or unsupported inline avatar image");
+  let bytes: Buffer;
+  try {
+    const data = decodeURIComponent(match[2]);
+    bytes = match[1] ? Buffer.from(atob(data), "latin1") : Buffer.from(data);
+  } catch {
+    throw new CommandError("invalid_input", "Invalid inline avatar encoding");
+  }
+  const format = sniffImageFormat(bytes);
+  if (!format) throw new CommandError("invalid_input", "Invalid inline avatar image");
+  if (format.ext === "svg") {
+    const sanitized = sanitizeAvatarSvg(bytes.toString("utf8"));
+    if (!sanitized.ok) throw new CommandError("invalid_input", "Invalid inline SVG avatar");
+    bytes = Buffer.from(sanitized.svg);
+  }
+  return { bytes, ext: format.ext };
 }
 
 export class CompanionAvatarAssetStore {
@@ -469,31 +492,37 @@ export class CompanionAvatarAssetStore {
     return { kind: "custom", customAvatar };
   }
 
-  readSlot(
-    assetId: string,
-    rawSlot: string,
-  ): { filePath: string; mime: string; sha256: string; etag: string; sizeBytes: number } {
-    const slot = rawSlot.trim().toLowerCase();
-    if (!isAllowedAvatarSlot(slot)) {
-      throw new CommandError("invalid_input", `Invalid avatar slot: ${rawSlot}`);
-    }
-    const dir = this.assetDir(assetId);
-    const manifestPath = join(dir, "manifest.json");
+  private readManifest(assetId: string): StoredAvatarManifest {
+    const manifestPath = join(this.assetDir(assetId), "manifest.json");
     if (!existsSync(manifestPath)) {
       throw new CommandError("not_found", `Companion avatar asset not found: ${assetId}`);
     }
-    let stored: StoredAvatarManifest;
     try {
-      stored = JSON.parse(readFileSync(manifestPath, "utf8")) as StoredAvatarManifest;
+      const stored = JSON.parse(readFileSync(manifestPath, "utf8")) as StoredAvatarManifest;
+      if (
+        stored?.version === 1 &&
+        stored.files &&
+        typeof stored.files === "object" &&
+        Array.isArray(stored.customAvatar?.slots)
+      ) {
+        return stored;
+      }
     } catch {
-      throw new CommandError("not_found", `Corrupt avatar manifest for ${assetId}`);
+      // Treat unreadable and malformed manifests alike without exposing local paths.
     }
-    const meta = stored.files?.[slot];
-    if (!meta) {
+    throw new CommandError("not_found", `Corrupt avatar manifest for ${assetId}`);
+  }
+
+  private storedSlot(assetId: string, slot: string, stored?: StoredAvatarManifest) {
+    if (!isAllowedAvatarSlot(slot)) {
+      throw new CommandError("invalid_input", `Invalid avatar slot: ${slot}`);
+    }
+    const meta = (stored ?? this.readManifest(assetId)).files[slot];
+    if (!meta || typeof meta.filename !== "string" || typeof meta.sha256 !== "string") {
       throw new CommandError("not_found", `Avatar slot "${slot}" not found in asset ${assetId}`);
     }
     const safeFilename = basename(meta.filename);
-    const filePath = join(dir, safeFilename);
+    const filePath = join(this.assetDir(assetId), safeFilename);
     if (!existsSync(filePath)) {
       throw new CommandError("not_found", `Avatar file missing on disk for ${assetId}/${slot}`);
     }
@@ -506,45 +535,73 @@ export class CompanionAvatarAssetStore {
     };
   }
 
+  readSlot(assetId: string, rawSlot: string) {
+    return this.storedSlot(assetId, rawSlot.trim().toLowerCase());
+  }
+
   exportPack(companion: CompanionInstanceConfig): { bytes: Uint8Array; filename: string } {
     const slug = companion.slug || "companion";
-    const ca = companion.appearance.customAvatar;
-    if (ca && SAFE_ASSET_ID_RE.test(ca.assetId)) {
-      const dir = this.assetDir(ca.assetId);
-      const manifestPath = join(dir, "manifest.json");
-      if (existsSync(manifestPath)) {
-        const stored = JSON.parse(readFileSync(manifestPath, "utf8")) as StoredAvatarManifest;
-        const zipEntries: Record<string, Uint8Array> = {};
-        const filesMap: Record<string, string> = {};
-        for (const [slot, meta] of Object.entries(stored.files)) {
-          const safeName = basename(meta.filename);
-          const full = join(dir, safeName);
-          if (!existsSync(full)) continue;
-          const rel = `assets/${safeName}`;
-          filesMap[slot] = rel;
-          zipEntries[rel] = new Uint8Array(readFileSync(full));
+    const { customAvatar: ca, customImage, customImageKind, frameStyle, motionStyle } = companion.appearance;
+    if (ca || customImage != null || customImageKind) {
+      const zipEntries: Record<string, Uint8Array> = {};
+      const files: Record<string, string> = {};
+      const atlas = !ca && customImageKind === "atlas";
+      if (ca) {
+        const stored = this.readManifest(ca.assetId);
+        // Both the active appearance and the original pack describe required
+        // assets. A missing expression must not disappear from the backup.
+        const slots = new Set([...ca.slots, ...stored.customAvatar.slots, ...Object.keys(stored.files)]);
+        if (ca.hasThumb || stored.customAvatar.hasThumb) slots.add("thumb");
+        if (ca.kind === "layered_svg") {
+          if (!slots.has("body") && !slots.has("head"))
+            throw new CommandError("not_found", "Missing SVG avatar layers");
+        } else {
+          slots.add(ca.kind === "spritesheet" ? "sheet" : "idle");
         }
-        const exportManifest: CompanionAvatarPackManifest = {
-          version: 1,
-          kind: ca.kind,
-          ...(ca.label ? { label: ca.label } : { label: companion.persona.name }),
-          frameMode: ca.frameMode,
-          crop: ca.crop,
-          motionStyle: ca.motionStyle,
-          dominantGlow: ca.dominantGlow,
-          showEffects: ca.showEffects,
-          allowAccessories: ca.allowAccessories,
-          ...(ca.spriteSheet ? { spriteSheet: ca.spriteSheet } : {}),
-          ...(ca.pivots ? { pivots: ca.pivots } : {}),
-          ...(ca.patLines ? { patLines: ca.patLines } : {}),
-          files: filesMap,
-        };
-        zipEntries["manifest.json"] = new TextEncoder().encode(JSON.stringify(exportManifest, null, 2));
-        return {
-          bytes: zipSync(zipEntries, { level: 6 }),
-          filename: `${slug}-avatar.rmcompanion`,
-        };
+        for (const slot of slots) {
+          const { filePath, sizeBytes, sha256 } = this.storedSlot(ca.assetId, slot, stored);
+          let bytes: Buffer;
+          try {
+            bytes = readFileSync(filePath);
+          } catch {
+            throw new CommandError("not_found", `Cannot read avatar slot "${slot}"`);
+          }
+          if (bytes.length !== sizeBytes || sha256Hex(bytes) !== sha256) {
+            throw new CommandError("invalid_input", `Corrupt avatar slot "${slot}"`);
+          }
+          const path = `assets/${basename(filePath)}`;
+          files[slot] = path;
+          zipEntries[path] = bytes;
+        }
+      } else {
+        const { bytes, ext } = legacyImage(customImage);
+        const slot = atlas ? "sheet" : "idle";
+        const path = `assets/${slot}.${ext}`;
+        files[slot] = path;
+        zipEntries[path] = bytes;
       }
+      const spriteSheet = atlas ? LEGACY_8X11_SPRITESHEET_SPEC : ca?.spriteSheet;
+      const exportManifest: CompanionAvatarPackManifest = {
+        version: 1,
+        kind: ca?.kind ?? (atlas ? "spritesheet" : "still"),
+        label: ca?.label ?? companion.persona.name,
+        ...(ca
+          ? { frameMode: ca.frameMode, crop: ca.crop }
+          : avatarFrame(frameStyle ?? DEFAULT_COMPANION_AVATAR_STYLE, { scale: 1, offsetX: 0, offsetY: 0 })),
+        motionStyle: ca?.motionStyle ?? motionStyle ?? "poised",
+        dominantGlow: ca?.dominantGlow ?? null,
+        showEffects: ca?.showEffects ?? true,
+        allowAccessories: ca?.allowAccessories ?? false,
+        ...(spriteSheet ? { spriteSheet } : {}),
+        ...(ca?.pivots ? { pivots: ca.pivots } : {}),
+        ...(ca?.patLines ? { patLines: ca.patLines } : {}),
+        files,
+      };
+      zipEntries["manifest.json"] = new TextEncoder().encode(JSON.stringify(exportManifest, null, 2));
+      const bytes = zipSync(zipEntries, { level: 6 });
+      if (bytes.length > MAX_AVATAR_PACK_BYTES)
+        throw new CommandError("payload_too_large", "Avatar archive exceeds import limit");
+      return { bytes, filename: `${slug}-avatar.rmcompanion` };
     }
 
     // Export parametric appearance as a clean `.rmcompanion` pack.

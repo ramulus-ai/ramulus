@@ -1,11 +1,13 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { type AccountSummary, quotaHeadroom, RateLimitSummary } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAcpAdapter, geminiConfig, opencodeConfig } from "./acp.ts";
 import { additionalAcpAgents, parseAgyUsageOutput } from "./acp-agents.ts";
 import { createClaudeAdapter } from "./claude.ts";
 import { createCodexAdapter } from "./codex.ts";
+import { applyAccountQuota, quotaSubject } from "./internal/quota.ts";
 import { createPiAdapter } from "./pi.ts";
 
 const cleanups: string[] = [];
@@ -31,6 +33,36 @@ afterEach(() => {
 });
 
 describe("native Agent quota and account probing", () => {
+  it("attaches a probe to the unique current subject and drops conflicting identity claims", () => {
+    const account = (id: string, isActive: boolean): AccountSummary => ({
+      id,
+      isActive,
+      provider: "openai",
+      source: "native_store",
+      status: isActive ? "active" : "available",
+      authKind: "subscription_oauth",
+      displayName: null,
+      email: null,
+      orgOrWorkspace: null,
+      organizationId: "org",
+      plan: null,
+      endpoint: null,
+      expiresAt: null,
+      rateLimits: null,
+    });
+    const accounts = [account("A", false), account("B", true)];
+    const limits = { windows: [], ordinaryUsageAllowed: false, spendControlReached: null, updatedAt: 1 };
+    expect(applyAccountQuota(accounts, limits, "B")).toMatchObject([
+      { id: "A", rateLimits: null, status: "available" },
+      { id: "B", rateLimits: limits, status: "rate_limited" },
+    ]);
+    expect(applyAccountQuota(accounts, { ...limits, accountId: "A" })).toBe(accounts);
+    expect(applyAccountQuota(accounts, { ...limits, organizationId: "different" })).toBe(accounts);
+    expect(applyAccountQuota(accounts, limits, "A")).toBe(accounts);
+    accounts[0]!.isActive = true;
+    expect(applyAccountQuota(accounts, limits)).toBe(accounts);
+    expect(quotaSubject({ account_id: "A" }, { accountId: "B" })).toBeNull();
+  });
   it("parses agy usage --json into grouped windows and strips epoch-zero reset_time", () => {
     const fixedNow = Date.UTC(2026, 11, 4, 10, 56, 0);
     const parsed = parseAgyUsageOutput(
@@ -86,7 +118,10 @@ describe("native Agent quota and account probing", () => {
     );
 
     expect(parsed).not.toBeNull();
-    expect(parsed?.ordinaryUsageAllowed).toBe(true);
+    expect(parsed?.ordinaryUsageAllowed).toBeNull();
+    expect(quotaHeadroom(parsed, fixedNow, "gemini-pro").remaining).toBeCloseTo(18.5);
+    expect(quotaHeadroom(parsed, fixedNow, "claude-sonnet").remaining).toBeCloseTo(99.87);
+    expect(quotaHeadroom(parsed, fixedNow, "other").remaining).toBeNull();
     expect(parsed?.windows).toHaveLength(4);
     expect(parsed?.windows[0]).toMatchObject({
       id: "gemini-weekly",
@@ -99,8 +134,9 @@ describe("native Agent quota and account probing", () => {
       id: "gemini-5h",
       group: "Gemini Models",
       label: "5-hour window",
-      usedPercent: 27.4,
+      modelFamily: "gemini",
     });
+    expect(parsed?.windows[1]?.usedPercent).toBeCloseTo(27.4);
     // Untouched bucket with 1970-01-01T00:00:00Z MUST normalize resetsAt to null (never "Resets soon").
     expect(parsed?.windows[3]).toMatchObject({
       id: "3p-5h",
@@ -111,14 +147,15 @@ describe("native Agent quota and account probing", () => {
     });
   });
 
-  it("marks agy ordinaryUsageAllowed false only when every model group is exhausted", () => {
+  it("keeps agy groups separate even when every known model is exhausted", () => {
     const partial = parseAgyUsageOutput({
       groups: [
         { name: "Gemini Models", buckets: [{ id: "g-5h", window: "5h", remaining_fraction: 0 }] },
         { name: "Claude and GPT models", buckets: [{ id: "c-5h", window: "5h", remaining_fraction: 0.9 }] },
       ],
     });
-    expect(partial?.ordinaryUsageAllowed).toBe(true);
+    expect(quotaHeadroom(partial, 0, "gemini-3").exhausted).toBe(true);
+    expect(quotaHeadroom(partial, 0, "gpt-5").remaining).toBeCloseTo(90);
 
     const allLimited = parseAgyUsageOutput({
       groups: [
@@ -126,7 +163,24 @@ describe("native Agent quota and account probing", () => {
         { name: "Claude and GPT models", buckets: [{ id: "c-5h", window: "5h", remaining_fraction: 0 }] },
       ],
     });
-    expect(allLimited?.ordinaryUsageAllowed).toBe(false);
+    expect(allLimited?.ordinaryUsageAllowed).toBeNull();
+    expect(quotaHeadroom(allLimited, 0, "claude-opus").exhausted).toBe(true);
+    expect(quotaHeadroom(allLimited, 0, "gemini-pro").exhausted).toBe(true);
+    expect(quotaHeadroom(allLimited, 0, "new-model")).toMatchObject({ remaining: null, exhausted: false });
+  });
+
+  it("respects explicit model ids, fractional remaining amounts and global denials from agy", () => {
+    const groups = [
+      { name: "Special", model_ids: ["special"], buckets: [{ remaining_fraction: 0.0004 }] },
+      { name: "Other", buckets: [{ used_fraction: 1 }] },
+    ];
+    const limited = parseAgyUsageOutput({ groups, account_id: "one" });
+    expect(limited?.accountId).toBe("one");
+    expect(quotaHeadroom(limited, 0, "special").remaining).toBeCloseTo(0.04);
+    expect(quotaHeadroom(limited, 0, "unclassified").remaining).toBeNull();
+    expect(quotaHeadroom(parseAgyUsageOutput({ groups, ordinaryUsageAllowed: false }), 0, "special").exhausted).toBe(
+      true,
+    );
   });
 
   it("exposes agy auth.readRateLimits calling `agy usage --json`", async () => {
@@ -440,7 +494,7 @@ describe("native Agent quota and account probing", () => {
             process.stdout.write(JSON.stringify({
               jsonrpc: "2.0",
               id: msg.id,
-              result: {
+              result: process.env.FAKE_CODEX_LIMITS ? JSON.parse(process.env.FAKE_CODEX_LIMITS) : {
                 ordinaryUsageAllowed: true,
                 rateLimits: {
                   limitId: "codex",
@@ -452,7 +506,7 @@ describe("native Agent quota and account probing", () => {
                 },
                 rateLimitsByLimitId: {
                   codex: { limitId: "codex", primary: { usedPercent: 12, windowDurationMins: 10080, resetsAt: 1796931420 } },
-                  spark: { limitId: "spark", limitName: "Spark Fast", primary: { usedPercent: 45, windowDurationMins: 300, resetsAt: 0 } }
+                  spark: { limitId: "spark", limitName: "Spark Fast", primary: { usedPercent: 100, windowDurationMins: 300, resetsAt: 0 } }
                 },
                 rateLimitResetCredits: { availableCount: 2 }
               }
@@ -480,9 +534,35 @@ describe("native Agent quota and account probing", () => {
     expect(rl?.windows[1]).toMatchObject({
       id: "spark:primary",
       group: "Spark Fast",
+      modelFamily: "spark",
       label: "5-hour window",
-      usedPercent: 45,
+      usedPercent: 100,
       resetsAt: null,
     });
+    const parsed = RateLimitSummary.parse(rl);
+    expect(quotaHeadroom(parsed, 1, "standard")).toMatchObject({ remaining: 88, exhausted: false });
+    expect(quotaHeadroom(parsed, 1, "gpt-5.3-codex-spark")).toMatchObject({ remaining: 0, exhausted: true });
+    const read = async (payload: object) =>
+      RateLimitSummary.parse(
+        await adapter.auth?.readRateLimits?.({ HOME: dir, FAKE_CODEX_LIMITS: JSON.stringify(payload) }),
+      );
+    const reversed = await read({
+      rate_limits: { primary: { used_percent: 100 } },
+      rate_limits_by_limit_id: {
+        spark: { primary: { used_percent: 12 } },
+        unclassified: { primary: { used_percent: 100 } },
+      },
+    });
+    expect(quotaHeadroom(reversed, 1, "standard").exhausted).toBe(true);
+    expect(quotaHeadroom(reversed, 1, "spark")).toMatchObject({ remaining: 88, exhausted: false });
+    for (const envelope of [
+      { rateLimits: { primary: { usedPercent: 12 } } },
+      { rate_limits: { primary: { used_percent: 12 } } },
+    ]) {
+      const denied = await read({ ...envelope, allowed: false });
+      expect(denied.ordinaryUsageAllowed).toBe(false);
+      expect(quotaHeadroom(denied, 1, "standard").exhausted).toBe(true);
+      expect(quotaHeadroom(denied, 1, "spark").exhausted).toBe(true);
+    }
   });
 });

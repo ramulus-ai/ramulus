@@ -9,6 +9,7 @@
     "./desktop-main": "./src/desktop-main.ts",
     "./errors": "./src/errors.ts",
     "./host-client": "./src/host-client.ts",
+    "./release-policy": "./src/release-policy.ts",
     "./remote-host": "./src/remote-host.ts"
   },
   "scripts": {
@@ -16,8 +17,10 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@noble/hashes": "catalog:",
     "@ramulus/core": "workspace:*",
     "@ramulus/relay-transport": "workspace:*",
+    "jose": "catalog:",
     "zod": "catalog:"
   }
 }

@@ -269,6 +269,22 @@ fn on_screen_descriptions() -> Vec<WindowDescription> {
     descriptions(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements)
 }
 
+/// Include the desktop so an empty part of the selected display still has
+/// a verifiable owner. A broken row must never remove a recording exclusion.
+pub(crate) fn recording_surfaces() -> Option<Vec<WindowDescription>> {
+    use core_foundation::{
+        array::CFArray,
+        base::{CFTypeRef, TCFType},
+    };
+    // SAFETY: CFArray takes ownership of the non-null Copy result.
+    let raw = unsafe { CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly, kCGNullWindowID) };
+    if raw.is_null() {
+        return None;
+    }
+    let rows: CFArray<CFTypeRef> = unsafe { CFArray::wrap_under_create_rule(raw as _) };
+    rows.iter().map(|item| parse_description(*item)).collect()
+}
+
 /// Every window `options` selects, as WindowServer describes it.
 fn descriptions(options: u32) -> Vec<WindowDescription> {
     use core_foundation::{
@@ -664,7 +680,9 @@ fn parse_description(item: core_foundation::base::CFTypeRef) -> Option<WindowDes
             .and_then(|v| unsafe {
                 let v = *v;
                 if CFGetTypeID(v) == CFString::type_id() {
-                    Some(CFString::wrap_under_get_rule(v as _).to_string())
+                    Some(crate::ax::bindings::lossy_string(&CFString::wrap_under_get_rule(
+                        v as _,
+                    )))
                 } else {
                     None
                 }
@@ -955,6 +973,52 @@ pub fn window_info_by_id(window_id: u32) -> Option<WindowInfo> {
     all_windows_any_layer().into_iter().find(|w| w.window_id == window_id)
 }
 
+/// Read one exact, already-focused window without waking or activating an
+/// app, asking for permissions or capturing any image.
+pub fn focused_window_size(pid: i32, id: u32, blocked: &[String]) -> Option<(String, u16, u16)> {
+    let allowed = || {
+        crate::permissions::status::accessibility_granted()
+            && crate::permissions::status::screen_recording_granted()
+            && !crate::session::screen_locked()
+            && crate::security_prompt::safe_window_focus(pid, id)
+    };
+    if !allowed() || crate::security_prompt::security_prompt_on_screen() {
+        return None;
+    }
+    let window = describe_window(id)?;
+    if window_on_current_space_by_id(id) != Some(true) || !allowed() {
+        return None;
+    }
+    checked_window_size(window, pid, id, blocked)
+}
+
+fn checked_window_size(window: WindowDescription, pid: i32, id: u32, blocked: &[String]) -> Option<(String, u16, u16)> {
+    if window.window_id != id
+        || window.pid != pid
+        || window.layer != 0
+        || !window.is_on_screen
+        || !window.alpha.is_finite()
+        || window.alpha <= 0.
+        || window.app_name.trim().is_empty()
+    {
+        return None;
+    }
+    let app = window.app_name.to_lowercase();
+    let title = window.title.to_lowercase();
+    if blocked.iter().any(|pattern| {
+        let pattern = pattern.trim().to_lowercase();
+        !pattern.is_empty() && (app.contains(&pattern) || title.contains(&pattern))
+    }) {
+        return None;
+    }
+    let dimension = |n: f64| ((1.0..=65535.0).contains(&n) && n.fract() == 0.).then_some(n as u16);
+    Some((
+        window.app_name,
+        dimension(window.bounds.width)?,
+        dimension(window.bounds.height)?,
+    ))
+}
+
 /// The live owner and logical bounds of an addressable top-level window.
 pub fn window_input_geometry(window_id: u32) -> Option<(i32, WindowBounds)> {
     let window = describe_window(window_id)?;
@@ -1116,6 +1180,32 @@ fn poll_until_no_menu(mut open_menus: impl FnMut() -> Option<usize>, timeout: st
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_title_with_half_an_emoji_still_parses() {
+        use core_foundation::{
+            base::{CFType, TCFType},
+            dictionary::CFDictionary,
+            number::CFNumber,
+            string::{CFString, CFStringCreateWithCharacters},
+        };
+
+        let cut = [0x48u16, 0x69, 0xD83D];
+        let title = unsafe {
+            CFString::wrap_under_create_rule(CFStringCreateWithCharacters(
+                std::ptr::null(),
+                cut.as_ptr(),
+                cut.len() as _,
+            ))
+        };
+        let window: CFDictionary<CFString, CFType> = CFDictionary::from_CFType_pairs(&[
+            (CFString::new("kCGWindowNumber"), CFNumber::from(7i64).as_CFType()),
+            (CFString::new("kCGWindowName"), title.as_CFType()),
+        ]);
+
+        let parsed = parse_description(window.as_CFTypeRef()).unwrap();
+        assert_eq!((parsed.window_id, parsed.title.as_str()), (7, "Hi\u{FFFD}"));
+    }
 
     #[test]
     fn the_window_list_admits_modal_panels_and_no_other_accessory_layer() {
@@ -1338,6 +1428,28 @@ mod tests {
             layer,
             is_on_screen: true,
             alpha: 1.0,
+        }
+    }
+
+    #[test]
+    fn focused_window_size_rejects_changed_owner_protected_title_and_hidden_or_invalid_bounds() {
+        let sample = || surface(42, 30, "My private note", 0, 1., 2.);
+        let mut window = sample();
+        window.app_name = "Notes".into();
+        assert_eq!(
+            checked_window_size(window, 30, 42, &[]),
+            Some(("Notes".into(), 200, 100))
+        );
+        assert_eq!(checked_window_size(sample(), 31, 42, &[]), None);
+        assert_eq!(checked_window_size(sample(), 30, 43, &[]), None);
+        assert_eq!(checked_window_size(sample(), 30, 42, &["PRIVATE".into()]), None);
+        let mut hidden = sample();
+        hidden.is_on_screen = false;
+        assert_eq!(checked_window_size(hidden, 30, 42, &[]), None);
+        for width in [0., 0.5, 65536., f64::NAN] {
+            let mut invalid = sample();
+            invalid.bounds.width = width;
+            assert_eq!(checked_window_size(invalid, 30, 42, &[]), None);
         }
     }
 

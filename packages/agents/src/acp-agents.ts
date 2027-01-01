@@ -1,8 +1,8 @@
 // Additional ACP v1 Agents with native login probes,
 // accurate auth methods, and zero fake-ready states.
-import { access, mkdtemp, readdir, readFile, rm, stat, symlink } from "node:fs/promises";
+import { access, mkdtemp, readdir, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import {
   type AccountSummary,
   type AuthMethodDescriptor,
@@ -17,6 +17,8 @@ import { type AcpAgentConfig, buildDefaultAcpAuthMethods } from "./acp.ts";
 import { normalizeEffortOptions } from "./internal/acp-catalog.ts";
 import {
   AGY_API_KEY_MODE_ENV,
+  agyHome,
+  agyUsesFileStore,
   isolateAgyDiscovery,
   isolateClineDiscovery,
   isolateCodebuddyDiscovery,
@@ -50,6 +52,7 @@ import {
 } from "./internal/native-gateways.ts";
 import type { ProbeLoginReport } from "./internal/probe.ts";
 import { runCommand, signalAgentGroup, spawnAgentProcess } from "./internal/process.ts";
+import { quotaModels, quotaSubject } from "./internal/quota.ts";
 
 const DEVIN_EFFORT_SUFFIX_RE =
   /^-(off|none|minimal|low|medium|high|xhigh|max|ultra)(?:-(lightning|fast|priority))?(?:-(?:1m|200k))?$/i;
@@ -1039,31 +1042,22 @@ export function parseAgyUsageOutput(raw: JsonObject | null, now = Date.now()): R
   if (!raw) return null;
   const commandData = obj(obj(raw.command).data);
   const rawGroups = arr(commandData.groups ?? raw.groups);
-  if (rawGroups.length === 0) return null;
-
   const windows: RateLimitSummary["windows"] = [];
-  const groupExhausted: boolean[] = [];
 
   for (let gIdx = 0; gIdx < rawGroups.length; gIdx++) {
     const group = obj(rawGroups[gIdx]);
     const groupName = str(group.name) || null;
     const buckets = arr(group.buckets);
-    let anyBucket = false;
-    let thisGroupExhausted = false;
+    const family =
+      groupName === "Gemini Models" ? "gemini" : groupName === "Claude and GPT models" ? "claude_gpt" : null;
     for (let bIdx = 0; bIdx < buckets.length; bIdx++) {
       const bucket = obj(buckets[bIdx]);
       const rem = num(bucket.remaining_fraction ?? bucket.remainingFraction);
       const usedFrac = num(bucket.used_fraction ?? bucket.usedFraction);
-      let usedPercent: number | null = null;
-      if (rem !== null) {
-        const clampedRem = Math.max(0, Math.min(1, rem));
-        usedPercent = Math.round((1 - clampedRem) * 1000) / 10;
-      } else if (usedFrac !== null) {
-        usedPercent = Math.round(Math.max(0, Math.min(1, usedFrac)) * 1000) / 10;
-      }
-      if (usedPercent === null) continue;
-      anyBucket = true;
-      if (usedPercent >= 100) thisGroupExhausted = true;
+      const fraction = rem ?? usedFrac;
+      if (fraction === null || fraction < 0 || fraction > 1) continue;
+      const usedPercent = rem !== null ? 100 - rem * 100 : fraction * 100;
+      const modelIds = quotaModels(bucket) ?? quotaModels(group);
       const winKind = str(bucket.window).toLowerCase();
       const label =
         winKind === "5h"
@@ -1076,17 +1070,19 @@ export function parseAgyUsageOutput(raw: JsonObject | null, now = Date.now()): R
         id: str(bucket.id) || `agy-${gIdx}-${bIdx}`,
         label,
         ...(groupName ? { group: groupName } : {}),
-        usedPercent: Math.max(0, Math.min(100, usedPercent)),
+        ...(modelIds ? { modelIds } : family ? { modelFamily: family } : { scope: "unknown" as const }),
+        usedPercent,
         resetsAt,
       });
     }
-    if (anyBucket) groupExhausted.push(thisGroupExhausted);
   }
 
-  if (windows.length === 0) return null;
-  const allGroupsExhausted = groupExhausted.length > 0 && groupExhausted.every(Boolean);
+  const allowed = commandData.ordinaryUsageAllowed ?? raw.ordinaryUsageAllowed;
+  const subject = quotaSubject(raw, commandData);
+  if (!subject || (!windows.length && typeof allowed !== "boolean")) return null;
   return {
-    ordinaryUsageAllowed: !allGroupsExhausted,
+    ...subject,
+    ordinaryUsageAllowed: typeof allowed === "boolean" ? allowed : null,
     windows,
     spendControlReached: null,
     updatedAt: now,
@@ -1327,6 +1323,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "copilot",
+    liveEffort: true,
     name: "GitHub Copilot CLI",
     command: "copilot",
     args: ["--acp", "--stdio"],
@@ -1658,6 +1655,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "grok",
+    liveEffort: true,
     name: "Grok Build",
     command: "grok",
     args: ["agent", "--no-leader", "stdio"],
@@ -1821,6 +1819,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
     id: "qoder",
     name: "Qoder",
     command: "qodercli",
+    preferHandshakeVersion: true,
     args: ["--acp"],
     loginCommand: "qodercli login",
     authTopology: "single-account",
@@ -1918,6 +1917,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "goose",
+    liveEffort: true,
     name: "Goose",
     command: "goose",
     args: ["acp"],
@@ -2065,16 +2065,10 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
     probeLogin: async (_binary, env): Promise<ProbeLoginReport> => {
       const home = env.HOME || homedir();
       const configRoot = env.XDG_CONFIG_HOME || join(home, ".config");
-      const explicitOmpDir = env.OMP_AGENT_DIR?.trim();
-      const explicitPiDir = env.PI_CODING_AGENT_DIR?.trim();
+      const explicitOmpDir = env.OMP_AGENT_DIR?.trim() || env.PI_CODING_AGENT_DIR?.trim();
       const candidateDirs = explicitOmpDir
         ? [explicitOmpDir]
-        : [
-            ...(explicitPiDir ? [explicitPiDir] : []),
-            join(home, ".omp", "agent"),
-            join(home, ".omp"),
-            join(configRoot, "omp"),
-          ];
+        : [join(home, ".omp", "agent"), join(home, ".omp"), join(configRoot, "omp")];
 
       let defaultProvider: string | null = null;
       for (const dir of candidateDirs) {
@@ -2229,6 +2223,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "deepseek-harness",
+    liveEffort: true,
     name: "DeepSeek Harness",
     command: "dsh",
     args: ["--profile", "acp"],
@@ -2332,6 +2327,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
     id: "devin",
     name: "Devin",
     command: "devin",
+    preferHandshakeVersion: true,
     args: ["acp"],
     loginCommand: "devin auth login",
     supportsCompactSlash: true,
@@ -2444,39 +2440,27 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
       }
       // `agy usage` accepts only `--json` / `--output-format` (rejects `--gemini-dir` / `--app-data-dir`
       // both before and after `usage`, and ignores `ANTIGRAVITY_APP_DATA_DIR`). For isolated profiles
-      // that actually hold stored OAuth files, isolate via a disposable shim HOME with `.gemini` linked
-      // strictly to the profile's `geminiHome` so `agy usage --json` never reads host credentials.
-      const effectiveHomeAppData = resolve(env.HOME || env.USERPROFILE || homedir(), ".gemini", "antigravity-cli");
-      const hostHomeAppData = resolve(homedir(), ".gemini", "antigravity-cli");
-      const resolvedAppData = resolve(parsedDirs.appDataPath);
-      const isIsolatedDir =
-        (parsedDirs.hasExplicitArgs && resolvedAppData !== effectiveHomeAppData) ||
-        (Boolean(env.ANTIGRAVITY_APP_DATA_DIR?.trim()) &&
-          resolvedAppData !== effectiveHomeAppData &&
-          resolvedAppData !== hostHomeAppData);
-
-      if (isIsolatedDir) {
+      // with stored OAuth files, use the same private view as discovery.
+      if (agyUsesFileStore(env, parsedDirs)) {
         const hasIsolatedFiles =
           (await nonEmptyFileExists(join(parsedDirs.appDataPath, "antigravity-oauth-token"))) ||
           (await nonEmptyFileExists(join(parsedDirs.geminiHome, "jetski-standalone-oauth-token"))) ||
           (await nonEmptyFileExists(join(parsedDirs.appDataPath, "auth.json"))) ||
           (await nonEmptyFileExists(join(parsedDirs.geminiHome, "oauth_creds.json"))) ||
-          (await nonEmptyFileExists(join(parsedDirs.appDataPath, "user_settings.pb")));
+          (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true" &&
+            (await nonEmptyFileExists(join(parsedDirs.appDataPath, "user_settings.pb"))));
         if (!hasIsolatedFiles) return null;
 
         let shimHome: string | null = null;
         try {
           shimHome = await mkdtemp(join(tmpdir(), "ramulus-agy-usage-"));
-          await symlink(
-            parsedDirs.geminiHome,
-            join(shimHome, ".gemini"),
-            process.platform === "win32" ? "junction" : "dir",
+          const view = await isolateAgyDiscovery(
+            shimHome,
+            process.cwd(),
+            { env, extraArgs: extraArgs ?? [] },
+            "catalog",
           );
-          const isolatedEnv: NodeJS.ProcessEnv = {
-            ...sanitizeAgyChildEnv(env),
-            HOME: shimHome,
-            USERPROFILE: shimHome,
-          };
+          const isolatedEnv: NodeJS.ProcessEnv = { ...view.env, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "true" };
           delete isolatedEnv.ANTIGRAVITY_APP_DATA_DIR;
           const res = await runJsonStatusCommand(binary, ["usage", "--json"], {
             env: isolatedEnv,
@@ -2487,7 +2471,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         } catch {
           return null;
         } finally {
-          if (shimHome) await rm(shimHome, { recursive: true, force: true }).catch(() => {});
+          if (shimHome) await rm(shimHome, { recursive: true, force: true, maxRetries: 5 }).catch(() => {});
         }
       }
       const res = await runJsonStatusCommand(binary, ["usage", "--json"], {
@@ -2502,9 +2486,8 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
       const agyDir = parsedDirs.appDataPath;
       const geminiHome = parsedDirs.geminiHome;
       const defaultHome = resolve(homedir());
-      const effectiveHome = resolve(env.HOME || env.USERPROFILE || defaultHome);
-      const isCustomHome =
-        parsedDirs.hasExplicitArgs || Boolean(env.ANTIGRAVITY_APP_DATA_DIR?.trim()) || effectiveHome !== defaultHome;
+      const effectiveHome = resolve(agyHome(env));
+      const isCustomHome = agyUsesFileStore(env, parsedDirs) || relative(defaultHome, effectiveHome) !== "";
 
       const hasApiKey = Boolean(env.GEMINI_API_KEY?.trim() || env.GOOGLE_API_KEY?.trim());
       const explicitApiKey = env[AGY_API_KEY_MODE_ENV] === "1" && hasApiKey;
@@ -2522,10 +2505,16 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         (await nonEmptyFileExists(join(geminiHome, "jetski-standalone-oauth-token"))) ||
         (await nonEmptyFileExists(join(agyDir, "auth.json"))) ||
         (await nonEmptyFileExists(join(geminiHome, "oauth_creds.json"))) ||
-        (await nonEmptyFileExists(join(agyDir, "user_settings.pb")));
+        (env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE !== "true" &&
+          (await nonEmptyFileExists(join(agyDir, "user_settings.pb"))));
 
       const forcesFileStore = Boolean(
-        env.SSH_TTY || env.SSH_CLIENT || env.SSH_CONNECTION || env.WSL_DISTRO_NAME || env.WSL_INTEROP,
+        env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE === "true" ||
+          env.SSH_TTY ||
+          env.SSH_CLIENT ||
+          env.SSH_CONNECTION ||
+          env.WSL_DISTRO_NAME ||
+          env.WSL_INTEROP,
       );
       let keychainPresence: "present" | "absent" | "unknown" = "absent";
       if (!usesApiKey && !hasStoredFiles && !isCustomHome && !forcesFileStore) {
@@ -2553,6 +2542,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         const apiKeyAuth = usesApiKey;
         const account: AccountSummary = {
           id: "agy-account",
+          stableIdentity: false,
           provider: "google",
           source: apiKeyAuth ? "host_env" : "native_store",
           authKind: apiKeyAuth ? "api_key" : "subscription_oauth",
@@ -2985,6 +2975,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
   },
   {
     id: "codebuddy",
+    liveEffort: true,
     name: "CodeBuddy",
     command: "codebuddy",
     args: ["--acp"],

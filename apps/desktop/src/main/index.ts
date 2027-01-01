@@ -1,25 +1,31 @@
 // Electron main process: window, navigation lockdown, narrow IPC capabilities, local Host,
 // system tray residency, Quick Entry companion, deep links, screen snap, updater, and diagnostics.
+import { execFile } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { rename, stat, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { homedir, release } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { createDesktopHostClient } from "@ramulus/client/desktop-main";
-import { parseRamulusUri, RAMULUS_URLS } from "@ramulus/core";
+import { companionFsWorkspaceId, parseRamulusUri, RAMULUS_URLS, RELEASE_POLICY_PUBLIC_KEY } from "@ramulus/core";
 import type { LocalHostOperation, LocalHostStatus } from "@ramulus/host-service";
 import { createLocalHostControl } from "@ramulus/host-service/client";
 import { installHangWatchdog } from "@ramulus/host-service/hang-watchdog";
 import { claimRamulusProfile, resolveRamulusPaths } from "@ramulus/host-service/paths";
+import { nodeRollout } from "@ramulus/host-service/rollout";
 import { isLocale, type Locale, negotiateLocale } from "@ramulus/i18n/locales";
 import type {
   DesktopDeepLinkPayload,
   DesktopMenuAction,
   DesktopNotificationClickPayload,
   DesktopOpenFilePayload,
+  DesktopQuickEntryCatalog,
   DesktopQuickEntryPayload,
+  DesktopQuickEntryRequest,
   DesktopTrayAction,
   DesktopTrayState,
+  DesktopUpdateReminder,
   DesktopUpgradeHostHealth,
   SystemPermissionGuideOpenOptions,
   SystemPermissionGuideState,
@@ -38,6 +44,7 @@ import {
   Menu,
   Notification,
   nativeTheme,
+  net,
   powerMonitor,
   powerSaveBlocker,
   protocol,
@@ -46,7 +53,7 @@ import {
   systemPreferences,
   type WebContents,
 } from "electron";
-import { createDesktopBrowserController } from "./browser.ts";
+import { createDesktopBrowserController, guardBrowserSubframeBadges } from "./browser.ts";
 import { type DesktopBrowserBridgeHandle, startDesktopBrowserBridge } from "./browser-bridge.ts";
 import { configureBrowserWebAuthn } from "./browser-webauthn.ts";
 import { createEmbeddedComputerController } from "./computer.ts";
@@ -59,13 +66,18 @@ import { contentWindows, matchesTab } from "./content-windows.ts";
 import { createDesktopDeepLinkManager, extractDeepLinksAndFilesFromArgv } from "./deep-links.ts";
 import {
   desktopRuntimeIdentity,
+  PLUGIN_PREVIEW_ID,
+  PLUGIN_PREVIEW_NAME,
+  pluginPreviewRuntime,
   resolveDesktopDistribution,
   resolveDesktopRuntimeEnvironment,
+  resolveDesktopUpdateTarget,
 } from "./distribution.ts";
 import { createDesktopFileIoController, type LocalHostFileContext } from "./file-io.ts";
+import { frontendPatches } from "./frontend-patch.ts";
 import { loadHostBindings, saveHostBindings } from "./host-bindings.ts";
 import { resolveBundledBuiltinsDir, resolveBundledRuntimesDir, resolveLocalHostEntry } from "./host-entry.ts";
-import { DESKTOP_MISC_COPY, normalizeDesktopLocale } from "./i18n.ts";
+import { DESKTOP_MISC_COPY, normalizeDesktopLocale, PLUGIN_PROFILE_ERROR } from "./i18n.ts";
 import { attachRendererLifecycle } from "./lifecycle.ts";
 import {
   createLiveCapsuleController,
@@ -74,9 +86,11 @@ import {
   type LiveCapsuleSubmission,
 } from "./live-capsule.ts";
 import { invokeDesktopStop, liveTarget } from "./live-stop.ts";
-import { buildDesktopMenuTemplate } from "./menu.ts";
+import { magpieApp } from "./magpie-app.ts";
+import { buildDesktopMenuTemplate, resolveAppMenuItem, serializeMenuItems } from "./menu.ts";
 import { createMacPermissionGuideController, resolvePermissionGuideBinaryPath } from "./permission-guide.ts";
 import {
+  defaultDesktopShellPreferences,
   loadDesktopShellPreferences,
   loadDesktopUpdateHistory,
   mergeDesktopShellPreferences,
@@ -84,7 +98,12 @@ import {
   saveDesktopUpdateHistory,
   validateQuickEntryShortcut,
 } from "./preferences.ts";
-import type { QuickEntryController, QuickEntryThemeState, QuickEntryVoiceResult } from "./quick-entry.ts";
+import type {
+  QuickEntryController,
+  QuickEntryThemeState,
+  QuickEntryVoiceInput,
+  QuickEntryVoiceResult,
+} from "./quick-entry.ts";
 import { developmentRendererUrl, matchesRenderer, webLink } from "./renderer-url.ts";
 import { createDesktopRuntimePowerController } from "./runtime-power.ts";
 import { createSandboxFrameStore, SANDBOX_FRAME_SCHEME } from "./sandbox-frame.ts";
@@ -98,15 +117,33 @@ import {
   isSystemPermissionId,
   MACOS_SYSTEM_PRIVACY_URLS,
 } from "./system-permissions.ts";
+import { installOverlayMenu, titleBarOverlay } from "./title-bar-overlay.ts";
 import { createDesktopTrayController, type DesktopTrayController, type DesktopTrayLocalHostNotice } from "./tray.ts";
 import type { TrayPanelController, TrayPanelHostCommand } from "./tray-panel.ts";
+import { shouldYieldToInstaller } from "./update-handoff.ts";
 import { createDesktopUpdaterController } from "./updater.ts";
-import { createWindowMaterial, MAC_WINDOW_VIBRANCY } from "./window-material.ts";
+import { createMicaMaterial, createWindowMaterial, MAC_WINDOW_VIBRANCY, supportsMica } from "./window-material.ts";
 import { newRecord, visibleBounds, windowSession } from "./window-session.ts";
 
-// A locally packaged preview shares the app identity, but must leave the
-// installed app's URL handler, login item and updater alone.
+const userHome = typeof app.getPath === "function" ? app.getPath("home") : homedir();
+const pluginPreview = pluginPreviewRuntime(
+  {
+    packaged: Boolean(app.isPackaged),
+    mas: Boolean(process.mas),
+    platform: process.platform,
+    arch: process.arch,
+    name: app.getName?.() ?? "",
+  },
+  process.resourcesPath,
+  userHome,
+  process.env,
+);
+if (pluginPreview) Object.assign(process.env, pluginPreview.environment);
+else delete process.env.RAMULUS_PLUGIN_PREVIEW;
+// Local previews must leave the installed URL handler, login item and updater alone.
 const localPreview = process.env.RAMULUS_LOCAL_PREVIEW === "1";
+const useTitleBarOverlay = process.platform === "win32" || process.platform === "linux";
+const micaSupported = supportsMica(process.platform, release());
 // Resolve the installation identity before resolving paths or acquiring Electron's instance lock.
 const APP_VERSION = typeof app.getVersion === "function" ? app.getVersion() : "0.0.0";
 const DESKTOP_DISTRIBUTION = resolveDesktopDistribution({
@@ -116,29 +153,33 @@ const DESKTOP_DISTRIBUTION = resolveDesktopDistribution({
 });
 const DESKTOP_IDENTITY = desktopRuntimeIdentity(DESKTOP_DISTRIBUTION);
 const sourceEnvironment: NodeJS.ProcessEnv = { ...process.env };
-const userHome = typeof app.getPath === "function" ? app.getPath("home") : homedir();
 const desktopRuntimeEnv = resolveDesktopRuntimeEnvironment(sourceEnvironment, DESKTOP_IDENTITY, userHome);
 Object.assign(process.env, desktopRuntimeEnv);
 
 let ramulusPaths: ReturnType<typeof resolveRamulusPaths>;
 try {
-  ramulusPaths = resolveRamulusPaths(desktopRuntimeEnv);
+  ramulusPaths = resolveRamulusPaths(desktopRuntimeEnv, pluginPreview ? userHome : undefined);
   claimRamulusProfile(ramulusPaths.home, DESKTOP_DISTRIBUTION);
 } catch (error) {
-  if (DESKTOP_DISTRIBUTION === "nightly") {
-    const message = error instanceof Error ? error.message : "Nightly could not safely resolve its data paths.";
+  if (pluginPreview || DESKTOP_DISTRIBUTION === "nightly") {
+    const message = pluginPreview
+      ? PLUGIN_PROFILE_ERROR[detectDesktopSystemLocale()]
+      : error instanceof Error
+        ? error.message
+        : "Nightly could not safely resolve its data paths.";
     try {
-      dialog.showErrorBox(DESKTOP_IDENTITY.appName, message);
+      dialog.showErrorBox(pluginPreview ? PLUGIN_PREVIEW_NAME : DESKTOP_IDENTITY.appName, message);
     } catch {
       // Electron may not expose native dialogs in headless startup checks.
     }
-    app.quit?.();
+    if (pluginPreview) app.exit(1);
+    else app.quit?.();
   }
   throw error;
 }
 const { home: ramulusHome, desktopDir: desktopData } = ramulusPaths;
-const DESKTOP_APP_ID = DESKTOP_IDENTITY.appId;
-const APP_NAME = DESKTOP_IDENTITY.appName;
+const DESKTOP_APP_ID = pluginPreview ? PLUGIN_PREVIEW_ID : DESKTOP_IDENTITY.appId;
+const APP_NAME = pluginPreview ? PLUGIN_PREVIEW_NAME : DESKTOP_IDENTITY.appName;
 const createdDesktopData = mkdirSync(desktopData, { recursive: true, mode: 0o700 }) !== undefined;
 app.setName(APP_NAME);
 if (typeof app.setAboutPanelOptions === "function") {
@@ -175,12 +216,28 @@ if (typeof crashReporter?.start === "function") {
   }
 }
 
-const gotSingleInstanceLock =
-  typeof app.requestSingleInstanceLock === "function" ? app.requestSingleInstanceLock() : true;
-if (!gotSingleInstanceLock) {
+const ownsInstance = typeof app.requestSingleInstanceLock === "function" ? app.requestSingleInstanceLock() : true;
+// A second launch can arrive before the first process exits or while the native
+// installer is still replacing it. Neither may consume the pending restart check.
+const updateHistory =
+  ownsInstance && app.isPackaged && !localPreview && !process.mas && !process.windowsStore
+    ? loadDesktopUpdateHistory(desktopData)
+    : {};
+const shouldStartDesktop =
+  ownsInstance &&
+  !shouldYieldToInstaller(updateHistory.installAttempt, {
+    version: APP_VERSION,
+    sha: import.meta.env.VITE_RAMULUS_BUILD_SHA || "",
+    channel: DESKTOP_DISTRIBUTION,
+    architecture: resolveDesktopUpdateTarget(process.platform, process.arch) ?? "",
+  });
+if (ownsInstance && !shouldStartDesktop) {
+  // No windows or services have started. Release the old bundle immediately.
+  app.exit(0);
+} else if (!ownsInstance) {
   app.quit?.();
 }
-const desktopHangWatchdog = gotSingleInstanceLock
+const desktopHangWatchdog = shouldStartDesktop
   ? installHangWatchdog({
       role: "desktop-main",
       reportDir: join(desktopData, "diagnostics", "hang-reports"),
@@ -223,7 +280,7 @@ if (typeof protocol?.registerSchemesAsPrivileged === "function") {
 }
 const sandboxFrames = createSandboxFrameStore();
 
-if (!localPreview && gotSingleInstanceLock && typeof app.setAsDefaultProtocolClient === "function") {
+if (!localPreview && shouldStartDesktop && typeof app.setAsDefaultProtocolClient === "function") {
   try {
     if (process.defaultApp && process.argv.length >= 2 && process.argv[1]) {
       const entry = resolve(process.argv[1]);
@@ -272,6 +329,8 @@ const renderers = new WeakMap<WebContents, number>();
 const shutdown = new AbortController();
 const embeddedComputer = createEmbeddedComputerController({
   desktopData,
+  // The development runner launches stock Electron.app, even with Nightly data paths.
+  hostBundleId: process.platform === "darwin" && !app.isPackaged ? "com.github.Electron" : DESKTOP_APP_ID,
   appPath: app.getAppPath(),
   resourcesPath: process.resourcesPath,
   isPackaged: app.isPackaged,
@@ -286,6 +345,7 @@ const bundledBuiltinsDir = resolveBundledBuiltinsDir({
 });
 const localHostEnv: NodeJS.ProcessEnv = {
   ...process.env,
+  ...(pluginPreview ? { npm_node_execpath: pluginPreview.node } : {}),
   ...(bundledRuntimesDir ? { RAMULUS_BUNDLED_RUNTIMES_DIR: bundledRuntimesDir } : {}),
   ...(bundledBuiltinsDir ? { RAMULUS_BUILTINS_DIR: bundledBuiltinsDir } : {}),
   ...(DEV_URL ? { RAMULUS_HOST_HOT_SWAP: process.env.RAMULUS_HOST_HOT_SWAP ?? "1" } : {}),
@@ -302,8 +362,57 @@ let shellPrefs = loadDesktopShellPreferences(
   createdDesktopData && app.isPackaged && !localPreview ? DESKTOP_DISTRIBUTION : undefined,
 );
 if (DESKTOP_DISTRIBUTION === "nightly") shellPrefs = { ...shellPrefs, updateChannel: "stable" };
+// The store builds and dev servers never run downloaded renderer code.
+declare const __RAMULUS_FRONTEND_KEYS__: Record<string, string>;
+const rendererKey =
+  typeof __RAMULUS_FRONTEND_KEYS__ === "undefined" ? "" : __RAMULUS_FRONTEND_KEYS__[DESKTOP_DISTRIBUTION];
+let rendererPatches: ReturnType<typeof frontendPatches> | undefined;
+let rendererDeadline: ReturnType<typeof setTimeout> | undefined;
+function startRendererPatches() {
+  if (!app.isPackaged || process.mas || process.windowsStore || localPreview || !rendererKey) return;
+  try {
+    const patches = frontendPatches({
+      target: "desktop",
+      channel: DESKTOP_DISTRIBUTION,
+      shell: APP_VERSION,
+      home: desktopData,
+      entry: RENDERER_FILE,
+      key: rendererKey,
+      enabled: () => !quitting && shellPrefs.updateMode === "auto" && (shellPrefs.updatePausedUntil ?? 0) <= Date.now(),
+    });
+    rendererPatches = patches;
+    const serve = patches.boot();
+    if (!serve) return;
+    protocol.handle("file", (req) => serve(req) ?? net.fetch(req, { bypassCustomProtocolHandlers: true }));
+    if (patches.testing()) {
+      rendererDeadline = setTimeout(() => {
+        if (!patches.testing() || quitting) return;
+        protocol.unhandle("file");
+        try {
+          patches.finish(false);
+        } catch {
+          /* The trial marker still prevents a second attempt. */
+        }
+        for (const { win } of content.ordered()) if (!win.isDestroyed()) win.webContents.reloadIgnoringCache();
+      }, 30000);
+      rendererDeadline.unref();
+    }
+  } catch (error) {
+    console.warn("[desktop:frontend] Using bundled renderer", error);
+  }
+}
+function pollRendererPatches() {
+  if (!rendererPatches || quitting) return;
+  void rendererPatches.check().catch(() => {
+    /* An unavailable feed leaves the running renderer intact. */
+  });
+  setTimeout(pollRendererPatches, 15 * 60_000).unref();
+}
+
 const autoUpgradeEligible = () =>
-  (app.isPackaged || process.env.RAMULUS_HOST_AUTO_UPGRADE === "1") && shellPrefs.autoUpgradeLocalHost !== false;
+  !pluginPreview &&
+  (app.isPackaged || process.env.RAMULUS_HOST_AUTO_UPGRADE === "1") &&
+  shellPrefs.autoUpgradeLocalHost !== false;
 const localHostEntry = resolveLocalHostEntry({
   isPackaged: app.isPackaged,
   appPath: app.getAppPath(),
@@ -311,7 +420,7 @@ const localHostEntry = resolveLocalHostEntry({
 });
 const localHost = createLocalHostControl(localHostEntry, localHostEnv, {
   autoUpgradeWatch: autoUpgradeEligible(),
-  preferBundledNode: app.isPackaged,
+  preferBundledNode: app.isPackaged && !pluginPreview,
 });
 
 let quitting = false;
@@ -326,7 +435,7 @@ function sessionStore() {
 }
 const content = contentWindows({
   session: sessionStore,
-  create: (record) => createWindow(record),
+  create: (record, preferencesFrom) => createWindow(record, false, preferencesFrom),
   changed: () => {
     rebuildAppMenu();
     refreshSystemTray();
@@ -430,11 +539,7 @@ function quickEntryThemePatchFromTray(state: DesktopTrayState): Partial<QuickEnt
   };
 }
 
-async function transcribeQuickEntryAudio(input: {
-  audio: Uint8Array;
-  mime: string;
-  fileName: string;
-}): Promise<QuickEntryVoiceResult> {
+async function transcribeQuickEntryAudio(input: QuickEntryVoiceInput): Promise<QuickEntryVoiceResult> {
   try {
     const [connection, status] = await Promise.all([localHost.connection(true), localHost.status()]);
     if (!connection.token || status.connection !== "connected") {
@@ -445,14 +550,29 @@ async function transcribeQuickEntryAudio(input: {
       return { ok: false, code: "host_offline" };
     }
     const voiceStatus = await client.getVoiceStatus(AbortSignal.any([shutdown.signal, AbortSignal.timeout(5_000)]));
-    if (!voiceStatus.sherpaRuntime?.installed) {
-      return { ok: false, code: "no_engine" };
-    }
     const activeModel =
       voiceStatus.models.find((m) => m.installed && (m.active || m.id === voiceStatus.config.activeModelId)) ??
       voiceStatus.models.find((m) => m.installed);
-    if (!activeModel) {
-      return { ok: false, code: "no_model" };
+    const localReady = Boolean(
+      activeModel &&
+        (activeModel.engine === "sherpa_onnx"
+          ? voiceStatus.sherpaRuntime?.installed || voiceStatus.sherpaAvailable
+          : voiceStatus.whisperCliAvailable),
+    );
+    const cloudReady = Boolean(voiceStatus.cloudStt?.ready);
+    const provider = voiceStatus.config.sttProvider;
+    const canFallbackLocal = voiceStatus.config.cloudStt?.fallbackToLocal !== false;
+
+    if (provider === "os_dictation" || (provider === "cloud_api" && !cloudReady && !(canFallbackLocal && localReady))) {
+      return { ok: false, code: "provider_unavailable" };
+    }
+    if (provider === "auto" && !activeModel && cloudReady) {
+      // The Host can select a service when no local model is installed.
+      // Re-check the service on every attempt, including retries.
+      const service = voiceStatus.cloudStt?.effectivePreset ?? voiceStatus.config.cloudStt.preset;
+      if (input.confirmedService !== service) return { ok: false, confirmService: service };
+    } else if (provider !== "cloud_api" && !localReady) {
+      return { ok: false, code: activeModel ? "no_engine" : "no_model" };
     }
     const result = await client.transcribeVoiceAudio(
       {
@@ -465,7 +585,11 @@ async function transcribeQuickEntryAudio(input: {
     );
     const text = typeof result.text === "string" ? result.text.trim() : "";
     if (!text) return { ok: false, code: "empty_transcript" };
-    return { ok: true, text, modelLabel: activeModel.id };
+    return {
+      ok: true,
+      text,
+      modelLabel: result.cloudModel ?? activeModel?.id ?? voiceStatus.cloudStt?.effectiveModel ?? "cloud",
+    };
   } catch (err) {
     return {
       ok: false,
@@ -473,6 +597,37 @@ async function transcribeQuickEntryAudio(input: {
       message: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+// Reply only to the originating Workbench. Model discovery can finish after a window switch.
+let quickEntrySequence = 0;
+const pendingQuickEntries = new Map<
+  number,
+  {
+    owner: BrowserWindow;
+    resolve: (result: DesktopQuickEntryCatalog | boolean) => void;
+  }
+>();
+handle("ramulus:quick-entry-result", (win, id: number, result: DesktopQuickEntryCatalog | boolean) => {
+  const pending = pendingQuickEntries.get(id);
+  if (pending?.owner === win) pending.resolve(result);
+});
+
+function requestQuickEntry(win: BrowserWindow, request: DesktopQuickEntryRequest) {
+  return new Promise<DesktopQuickEntryCatalog | boolean>((resolve) => {
+    const id = ++quickEntrySequence;
+    const cancel = () => finish(false);
+    const timer = setTimeout(cancel, request.kind === "companionPreview" ? 300_000 : 10_000);
+    win.once("closed", cancel);
+    const finish = (result: DesktopQuickEntryCatalog | boolean) => {
+      clearTimeout(timer);
+      win.removeListener("closed", cancel);
+      pendingQuickEntries.delete(id);
+      resolve(result);
+    };
+    pendingQuickEntries.set(id, { owner: win, resolve: finish });
+    sendWorkbenchEvent(win, "ramulus:quick-entry-request", { id, request });
+  });
 }
 
 async function ensureQuickEntry(): Promise<QuickEntryController | null> {
@@ -494,8 +649,40 @@ async function ensureQuickEntry(): Promise<QuickEntryController | null> {
           }
           sendWorkbenchEvent(focusMainWindow(), "ramulus:menu-action", "open-voice");
         },
-        onSubmit: (payload: DesktopQuickEntryPayload) => {
-          sendWorkbenchEvent(focusMainWindow(), "ramulus:quick-entry-submit", payload);
+        catalog: async (request) => {
+          const owner =
+            getMainWindow() ??
+            createWindow(
+              sessionStore().session.recent.find((row) => row.kind === "workbench"),
+              true,
+            );
+          const result = await requestQuickEntry(owner, request);
+          return typeof result === "object" && owner === getMainWindow() ? result : null;
+        },
+        onSubmit: async (payload) => {
+          const owner = getMainWindow();
+          if (!owner || !rendererReady.has(owner.webContents)) {
+            if (payload.workspaceId || payload.companionRef || payload.executor) return false;
+            sendWorkbenchEvent(focusMainWindow(), "ramulus:quick-entry-submit", payload);
+            return true;
+          }
+          // Confirm in the owning window before handing off any content. A dismissed
+          // or expired preview leaves the original text and screenshot in Quick Entry.
+          if (payload.target === "companion" || !payload.workspaceId) {
+            if (owner.isMinimized()) owner.restore();
+            owner.show();
+            owner.focus();
+          }
+          if (payload.target === "companion") {
+            const confirmed = await requestQuickEntry(owner, { kind: "companionPreview" });
+            if (confirmed !== true || owner.isDestroyed() || owner !== getMainWindow()) return false;
+          }
+          const accepted = await requestQuickEntry(owner, { kind: "draft", payload });
+          if (accepted !== true || owner.isDestroyed()) return false;
+          if (owner.isMinimized()) owner.restore();
+          owner.show();
+          owner.focus();
+          return true;
         },
       });
       ctrl.updateState(quickEntryThemePatchFromTray(lastTrayState));
@@ -738,6 +925,7 @@ type WorkbenchEvent =
   | ["ramulus:menu-action", DesktopMenuAction]
   | ["ramulus:tray-action", DesktopTrayAction]
   | ["ramulus:notification-click", DesktopNotificationClickPayload]
+  | ["ramulus:quick-entry-request", { id: number; request: DesktopQuickEntryRequest }]
   | ["ramulus:quick-entry-submit", DesktopQuickEntryPayload]
   | ["ramulus:system-permissions-guide-state", SystemPermissionGuideState]
   | ["ramulus:system-permissions-updated", SystemPermissionsSnapshot];
@@ -759,6 +947,7 @@ function sendWorkbenchEvent(win: BrowserWindow | null, ...event: WorkbenchEvent)
 let updateQuitValidationPending = false;
 let updateQuitResolved = false;
 const updaterController = createDesktopUpdaterController({
+  checkRollout: nodeRollout(desktopData),
   isPackaged: Boolean(app.isPackaged),
   distribution: DESKTOP_DISTRIBUTION,
   platform: process.platform,
@@ -777,9 +966,9 @@ const updaterController = createDesktopUpdaterController({
       existsSync(join(process.resourcesPath, "app-update.yml")) &&
       (process.platform !== "linux" || isAbsolute(process.env.APPIMAGE ?? "")),
   ),
-  currentVersion: typeof app.getVersion === "function" ? app.getVersion() : "0.0.0",
+  currentVersion: APP_VERSION,
   initialPolicy: shellPrefs,
-  history: loadDesktopUpdateHistory(desktopData),
+  history: shouldStartDesktop ? updateHistory : {},
   saveHistory: (history) => saveDesktopUpdateHistory(desktopData, history),
   getLocale: () => currentLocale,
   onStatusChange: (status) => {
@@ -815,7 +1004,7 @@ function rebuildAppMenu(): void {
     onStudio: openStudio,
     windows: {
       newWindowChord: content.ordered()[0]?.summary.newWindowChord,
-      create: () => createWindow(),
+      create: () => content.newWorkbench(),
       close: () => getMainWindow()?.close(),
       reopen: () => {
         const recent = sessionStore().session.recent[0];
@@ -953,7 +1142,7 @@ function enqueueArgvItems(argv: readonly string[], skipScriptArg: boolean, inclu
   }
 }
 
-if (gotSingleInstanceLock) {
+if (shouldStartDesktop) {
   enqueueArgvItems(process.argv, !app.isPackaged || Boolean(process.defaultApp), Boolean(process.versions.electron));
 
   app.on?.("second-instance", (_event, argv) => {
@@ -995,7 +1184,7 @@ const systemPermissionsController = createSystemPermissionsController({
   canRelaunch: typeof app.relaunch === "function",
   isPackaged: Boolean(app.isPackaged),
   appVersion: typeof app.getVersion === "function" ? app.getVersion() : undefined,
-  bundleId: DESKTOP_APP_ID,
+  identity: DESKTOP_IDENTITY,
   execPath: process.execPath,
   probeLiveTcc,
   ...(process.platform === "darwin" && app.isPackaged
@@ -1112,15 +1301,26 @@ if (process.platform === "darwin") {
 }
 handle("studio:prepare", (win, state) => studioWindows.prepare(win, state));
 handle("studio:claim-capture", (win) => studioWindows.claimCapture(win));
+handle("studio:owns-capture", (win, id: unknown, session: unknown) => studioWindows.ownsCapture(win, id, session));
 handle("studio:notes-id", (win, canExclude) => studioWindows.notesId(win, canExclude === true));
 handle("studio:cancel-controls", (win) => studioWindows.cancelControls(win));
 handle("studio:controls-id", (win) => studioWindows.controlsId(win));
 handle("studio:preview-id", (win) => studioWindows.previewId(win));
-handle("studio:conceal", (win) => studioWindows.conceal(win));
+handle("studio:conceal", (win, reveal) => studioWindows.conceal(win, reveal === true));
 handle("studio:leave", (win, reveal) => studioWindows.leave(win, reveal === true));
 handle("studio:highlight", () => {
   if (!studioWindows.highlight()) focusMainWindow();
 });
+ipcMain.on("ramulus:frontend-mounted", (e) => {
+  if (!rendererPatches?.testing() || !trustedRendererWindow(e)) return;
+  clearTimeout(rendererDeadline);
+  try {
+    rendererPatches.finish(true);
+  } catch {
+    /* Recover to the embedded renderer next launch. */
+  }
+});
+
 ipcMain.on("studio:meter", (e, value: unknown) => {
   const win = trustedRendererWindow(e);
   if (win) studioWindows.meter(win, value);
@@ -1259,6 +1459,14 @@ handle("ramulus:open-external", (_win, url: unknown) => {
   const link = webLink(url);
   if (link) return shell.openExternal(link);
 });
+
+handle("ramulus:magpie-app", (_win, action: unknown) =>
+  magpieApp(action, {
+    platform: process.platform,
+    applicationForProtocol: (protocol) => app.getApplicationInfoForProtocol(protocol),
+    openPath: (path) => shell.openPath(path),
+  }),
+);
 
 handle("ramulus:windows", (win, action: WindowAction) => {
   if (action?.type === "suspend") {
@@ -1404,6 +1612,16 @@ handle(LIVE_CAPSULE_RENDERER_CHANNELS.update, (win, rawPatch: unknown) => {
 const fileIo = createDesktopFileIoController({
   desktopData,
   getDownloadsDir: () => app.getPath("downloads"),
+  openHtmlInBrowser: async (path) => {
+    if (process.platform === "darwin") {
+      // The default .html editor may differ from the user's browser.
+      const browser = await app.getApplicationInfoForProtocol("https:");
+      if (!isAbsolute(browser.path) || !browser.path.endsWith(".app")) throw new Error("Browser unavailable");
+      await promisify(execFile)("/usr/bin/open", ["-a", browser.path, path], { timeout: 10000 });
+      return;
+    }
+    await shell.openExternal(pathToFileURL(path).href);
+  },
   getLocalHostContext: async (): Promise<LocalHostFileContext | null> => {
     const [connection, status] = await Promise.all([localHost.connection(), localHost.status()]);
     if (!connection.token) return null;
@@ -1411,17 +1629,17 @@ const fileIo = createDesktopFileIoController({
     const client = createDesktopHostClient(connection);
     const snapshot = await client.snapshot(AbortSignal.any([shutdown.signal, AbortSignal.timeout(3000)]));
     if (snapshot.host.id !== status.instance.hostId || snapshot.host.instanceId !== status.instance.id) return null;
-    const workspacePaths = (snapshot.workspaces ?? [])
-      .filter((workspace) => workspace.hostId === snapshot.host.id && typeof workspace.path === "string")
-      .map((workspace) => workspace.path);
-    const companionWorkspacePaths = (snapshot.companions ?? [])
-      .filter(
-        (companion) =>
-          (!companion.hostId || companion.hostId === snapshot.host.id) &&
-          typeof companion.workspacePath === "string" &&
-          companion.workspacePath.length > 0,
-      )
-      .map((companion) => companion.workspacePath as string);
+    const workspaceRoots = new Map<string, string>();
+    for (const workspace of snapshot.workspaces ?? []) {
+      if (workspace.hostId === snapshot.host.id && typeof workspace.path === "string") {
+        workspaceRoots.set(workspace.id, workspace.path);
+      }
+    }
+    for (const companion of snapshot.companions ?? []) {
+      if ((!companion.hostId || companion.hostId === snapshot.host.id) && companion.workspacePath) {
+        workspaceRoots.set(companionFsWorkspaceId(companion.companionId), companion.workspacePath);
+      }
+    }
     const profileDirs = (snapshot.agentProfiles ?? [])
       .map((profile) => profile.directory)
       .filter((dir): dir is string => typeof dir === "string" && dir.length > 0);
@@ -1433,8 +1651,7 @@ const fileIo = createDesktopFileIoController({
     return {
       hostId: snapshot.host.id,
       baseUrl: connection.baseUrl,
-      workspacePaths,
-      companionWorkspacePaths,
+      workspaceRoots,
       profileDirs,
       agentConfigPaths,
     };
@@ -1486,6 +1703,8 @@ handle("ramulus:reveal-path", async (win, path: unknown) => {
   await fileIo.revealPath(win, path);
 });
 
+handle("ramulus:open-html-file", (win, input: unknown) => fileIo.openHtmlFile(win, input));
+
 handle("ramulus:save-file", async (win, payload: unknown) => fileIo.saveFile(win, payload));
 
 handle("ramulus:copy-file", async (_win, payload: unknown) => fileIo.copyFileToClipboard(payload));
@@ -1502,6 +1721,7 @@ interface WindowChromePrefs {
 let windowChromeLoaded = false;
 let savedWindowChrome: WindowChromePrefs | null = null;
 const windowMaterials = new WeakMap<BrowserWindow, ReturnType<typeof createWindowMaterial>>();
+const micaMaterials = new WeakMap<BrowserWindow, ReturnType<typeof createMicaMaterial>>();
 const lastWindowButtonY = new WeakMap<BrowserWindow, number>();
 const lastWindowBgColor = new WeakMap<BrowserWindow, string>();
 
@@ -1532,7 +1752,7 @@ function readWindowChrome(): WindowChromePrefs | null {
       return {
         appearance: parsed.appearance,
         bgColor,
-        translucency: typeof parsed.translucency === "boolean" ? parsed.translucency : true,
+        translucency: parsed.translucency === true,
         ...(locale ? { locale } : {}),
       };
     }
@@ -1570,6 +1790,26 @@ function persistWindowChrome(next: WindowChromePrefs): void {
   flush();
 }
 
+function showApplicationMenu(win: BrowserWindow) {
+  Menu.getApplicationMenu()?.popup({ window: win, x: 0, y: 0 });
+}
+
+if (process.platform === "win32") {
+  handle("ramulus:show-app-menu", showApplicationMenu);
+  handle("ramulus:get-app-menu", () => {
+    const menu = Menu.getApplicationMenu();
+    return menu ? serializeMenuItems(menu.items) : [];
+  });
+
+  handle("ramulus:run-app-menu-item", (win, path: unknown) => {
+    const menu = Menu.getApplicationMenu();
+    const item = menu && resolveAppMenuItem(menu, path);
+    if (!item) throw new Error("Application menu changed");
+    // Use Electron's MenuItem wrapper so built-in roles target this window's web contents.
+    item.click({}, win, win.webContents);
+  });
+}
+
 handle("ramulus:set-appearance", (win, mode: unknown, bgColor?: unknown) => {
   if (mode !== "system" && mode !== "light" && mode !== "dark") throw new Error("Invalid window appearance");
   if (nativeTheme.themeSource !== mode) {
@@ -1577,9 +1817,17 @@ handle("ramulus:set-appearance", (win, mode: unknown, bgColor?: unknown) => {
   }
   const resolved = nativeTheme.shouldUseDarkColors ? "dark" : "light";
   const material = windowMaterials.get(win);
-  const nextBg = validHexColor(bgColor) ?? material?.background ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor();
-  const translucency = savedWindowChrome?.translucency ?? true;
-  if (process.platform !== "darwin") {
+  const mica = micaMaterials.get(win);
+  const nextBg =
+    validHexColor(bgColor) ??
+    mica?.background ??
+    material?.background ??
+    savedWindowChrome?.bgColor ??
+    defaultWindowBgColor();
+  const translucency = savedWindowChrome?.translucency ?? false;
+  if (mica) {
+    mica.update(nextBg);
+  } else if (process.platform !== "darwin") {
     if (lastWindowBgColor.get(win) !== nextBg) {
       lastWindowBgColor.set(win, nextBg);
       win.setBackgroundColor?.(nextBg);
@@ -1611,6 +1859,13 @@ handle("ramulus:toggle-window-fullscreen", (win) => {
 handle("ramulus:set-translucency", (win, enabled: unknown, bgColor?: unknown) => {
   if (typeof enabled !== "boolean") throw new Error("Invalid window translucency");
   if (bgColor !== undefined && !validHexColor(bgColor)) throw new Error("Invalid window background color");
+  const mica = micaMaterials.get(win);
+  if (mica) {
+    return mica.update(
+      validHexColor(bgColor) ?? mica.background,
+      enabled && !nativeTheme.prefersReducedTransparency && !nativeTheme.shouldUseHighContrastColors,
+    );
+  }
   const material = windowMaterials.get(win);
   const nextBg = validHexColor(bgColor) ?? material?.background ?? savedWindowChrome?.bgColor ?? defaultWindowBgColor();
   const appearance = savedWindowChrome?.appearance ?? nativeTheme.themeSource ?? "system";
@@ -1638,6 +1893,9 @@ handle("ramulus:set-window-zoom", (win, factor: unknown, headerHeight?: unknown)
     typeof headerHeight === "number" && Number.isFinite(headerHeight)
       ? Math.max(32, Math.min(72, Math.round(headerHeight)))
       : 44;
+  if (useTitleBarOverlay && !win.isDestroyed()) {
+    win.setTitleBarOverlay({ height: Math.round(hdr * clamped) });
+  }
   if (process.platform === "darwin" && !win.isDestroyed()) {
     const y = Math.max(8, Math.min(28, Math.round((hdr * clamped - 12) / 2)));
     if (lastWindowButtonY.get(win) !== y) {
@@ -1758,12 +2016,41 @@ handle("ramulus:notify-dismiss", (_win, tag: unknown) => {
 });
 
 // Desktop OS built-ins IPC handlers
-handle("ramulus:desktop-get-prefs", () => ({ ...shellPrefs }));
+const supportsSilentPatches = Boolean(
+  RELEASE_POLICY_PUBLIC_KEY && !localPreview && !process.env.RAMULUS_HOST_ENTRY && (app.isPackaged || DEV_URL),
+);
+function visibleShellPreferences() {
+  const { silentHostPatches, ...prefs } = shellPrefs;
+  return supportsSilentPatches ? { ...prefs, silentHostPatches: silentHostPatches === true } : prefs;
+}
+handle("ramulus:desktop-get-prefs", visibleShellPreferences);
+handle("ramulus:desktop-pref-status", (_win, shortcut: unknown) => {
+  let launchAtLogin: boolean | null = null;
+  if (!localPreview && (process.platform === "darwin" || process.platform === "win32")) {
+    try {
+      launchAtLogin = app.getLoginItemSettings().openAtLogin;
+    } catch {
+      /* Keep unknown OS state distinct from disabled. */
+    }
+  }
+  const shortcutValue = typeof shortcut === "string" ? validateQuickEntryShortcut(shortcut, currentLocale) : null;
+  return {
+    launchAtLogin,
+    quickEntryShortcut: registeredQuickEntryAccelerator,
+    validatedShortcut: shortcutValue?.ok ? shortcutValue.accelerator : null,
+    defaults: defaultDesktopShellPreferences(
+      process.platform,
+      app.isPackaged && !localPreview ? DESKTOP_DISTRIBUTION : undefined,
+    ),
+    channelLocked: DESKTOP_DISTRIBUTION === "nightly",
+  };
+});
 
 handle("ramulus:desktop-set-prefs", async (_win, patch: unknown) => {
   const prev = shellPrefs;
   const merged = mergeDesktopShellPreferences(prev, patch);
   const next = merged.prefs;
+  if (!supportsSilentPatches && prev.silentHostPatches !== true) delete next.silentHostPatches;
   let shortcutRegistered: boolean | undefined;
   let shortcutError: string | null | undefined = merged.shortcutError;
 
@@ -1817,7 +2104,7 @@ handle("ramulus:desktop-set-prefs", async (_win, patch: unknown) => {
   if (next.closeToTray !== prev.closeToTray) rebuildAppMenu();
   await saveDesktopShellPreferences(desktopData, shellPrefs);
   return {
-    prefs: { ...shellPrefs },
+    prefs: visibleShellPreferences(),
     ...(shortcutRegistered !== undefined ? { shortcutRegistered } : {}),
     ...(shortcutError !== undefined ? { shortcutError } : {}),
   };
@@ -1845,7 +2132,7 @@ function persistWindowLocale(locale: Locale): void {
   persistWindowChrome({
     appearance,
     bgColor: savedWindowChrome?.bgColor ?? defaultWindowBgColor(resolvedDark),
-    translucency: savedWindowChrome?.translucency ?? true,
+    translucency: savedWindowChrome?.translucency ?? false,
     locale,
   });
 }
@@ -2023,7 +2310,16 @@ handle("ramulus:desktop-updater-check", () => updaterController.check());
 handle("ramulus:desktop-updater-download", (_win, channel: string, version: string) =>
   updaterController.download(channel, version),
 );
-handle("ramulus:desktop-updater-install", async () => {
+let installRequest: Promise<boolean> | undefined;
+handle("ramulus:desktop-updater-install", () => {
+  // The floating notice and Settings can request installation from different windows.
+  installRequest ??= installDesktopUpdate().finally(() => {
+    installRequest = undefined;
+  });
+  return installRequest;
+});
+async function installDesktopUpdate() {
+  if (quitting || updaterController.status().state !== "downloaded") return false;
   if (
     !(await new Promise<boolean>((resolve) => {
       if (!content.requestQuit(resolve)) resolve(true);
@@ -2051,20 +2347,25 @@ handle("ramulus:desktop-updater-install", async () => {
     computerStopped = true;
     stoppedForInstall = true;
   }
+  if (quitting) return false;
   if (!(await updaterController.revalidateForInstall())) {
-    if (stoppedForInstall) {
+    if (stoppedForInstall && !quitting) {
       computerStopped = false;
       embeddedComputer.start();
     }
     return false;
   }
+  if (quitting) return false;
   const started = updaterController.install();
   if (!started && stoppedForInstall) {
     computerStopped = false;
     embeddedComputer.start();
   }
   return started;
-});
+}
+handle("ramulus:desktop-updater-reminder", (_win, request: DesktopUpdateReminder) =>
+  updaterController.setReminder(request),
+);
 handle("ramulus:desktop-updater-dismiss", () => updaterController.dismiss());
 
 handle("ramulus:consume-pending-deep-links", (win) => {
@@ -2084,9 +2385,10 @@ handle("ramulus:consume-pending-deep-links", (win) => {
   });
 });
 
+app.on("web-contents-created", (_event, contents) => guardBrowserSubframeBadges(contents));
 browserController.registerHandlers();
 
-function createWindow(record = newRecord("workbench"), background = false): BrowserWindow {
+function createWindow(record = newRecord("workbench"), background = false, preferencesFrom?: string): BrowserWindow {
   if (!windowChromeLoaded) {
     windowChromeLoaded = true;
     savedWindowChrome = readWindowChrome();
@@ -2102,11 +2404,10 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
   const savedBounds = visibleBounds(record.bounds, displays);
   const { id, kind, parent, compact, pinned } = record;
   const initialBg = savedWindowChrome?.bgColor ?? defaultWindowBgColor(nativeTheme.shouldUseDarkColors);
-  const requested = savedWindowChrome?.translucency ?? true;
+  const requested = savedWindowChrome?.translucency ?? process.platform === "darwin";
   const reduced = nativeTheme.prefersReducedTransparency;
   const initialTranslucency = requested && !reduced;
   const isMac = process.platform === "darwin";
-  const isWin = process.platform === "win32";
   const baseWindowOptions: Electron.BrowserWindowConstructorOptions = {
     width: savedBounds.width,
     height: savedBounds.height,
@@ -2114,7 +2415,8 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
     minWidth: 390,
     minHeight: 560,
     show: false,
-    titleBarStyle: isMac ? "hiddenInset" : "default",
+    titleBarStyle: isMac ? "hiddenInset" : useTitleBarOverlay ? "hidden" : "default",
+    ...(useTitleBarOverlay ? { titleBarOverlay: titleBarOverlay(nativeTheme.shouldUseDarkColors) } : {}),
     trafficLightPosition: { x: 14, y: 16 },
     ...(isMac
       ? {
@@ -2129,7 +2431,10 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
     webPreferences: {
       preload: PRELOAD_PATH,
       zoomMode: "isolated",
-      additionalArguments: [`--ramulus-window=${JSON.stringify({ id, kind, parent, compact, pinned })}`],
+      additionalArguments: [
+        `--ramulus-window=${JSON.stringify({ id, kind, parent, compact, pinned, preferencesFrom })}`,
+        ...(micaSupported ? ["--ramulus-mica"] : []),
+      ],
       contextIsolation: true,
       sandbox: true,
       nodeIntegration: false,
@@ -2138,17 +2443,12 @@ function createWindow(record = newRecord("workbench"), background = false): Brow
       spellcheck: false,
     },
   };
-  let win: BrowserWindow;
-  if (isWin) {
-    try {
-      win = new BrowserWindow({ ...baseWindowOptions, backgroundMaterial: "mica" });
-    } catch {
-      win = new BrowserWindow(baseWindowOptions);
-    }
-  } else {
-    win = new BrowserWindow(baseWindowOptions);
-  }
+  const win = new BrowserWindow(baseWindowOptions);
+  if (micaSupported) micaMaterials.set(win, createMicaMaterial(win, initialBg));
   const contents = win.webContents;
+  if (useTitleBarOverlay) {
+    installOverlayMenu(win, () => showApplicationMenu(win));
+  }
   const registration = content.attach(win, record);
   const tokens = new Set<string>();
   frameTokens.set(contents, tokens);
@@ -2791,15 +3091,23 @@ function kickLocalHostBootstrap(mode: "startup" | "session" = "startup") {
   })();
 }
 
-if (gotSingleInstanceLock) {
-  const webAuthnReady = configureBrowserWebAuthn(app);
+if (shouldStartDesktop) {
+  const webAuthnReady = configureBrowserWebAuthn(app, DESKTOP_APP_ID);
   app.whenReady().then(async () => {
     await webAuthnReady;
     if (quitting) return;
     if (process.platform === "darwin") {
+      // Reset both Electron's numeric count and the Dock label left by older builds.
+      app.setBadgeCount(0);
+      app.on("activate", () => app.setBadgeCount(0));
       nativeTheme.on("updated", () => {
         const reduced = nativeTheme.prefersReducedTransparency;
         for (const { win } of content.ordered()) windowMaterials.get(win)?.update(reduced);
+      });
+    } else if (useTitleBarOverlay) {
+      nativeTheme.on("updated", () => {
+        const { symbolColor } = titleBarOverlay(nativeTheme.shouldUseDarkColors);
+        for (const { win } of content.ordered()) win.setTitleBarOverlay({ symbolColor });
       });
     }
     if (typeof protocol?.handle === "function") {
@@ -2809,6 +3117,7 @@ if (gotSingleInstanceLock) {
         // Ignore duplicate handler registration in test harnesses.
       }
     }
+    startRendererPatches();
     // Create the main window first so Chromium starts loading the renderer immediately; defer heavy
     // OS/disk/subprocess startup onto the next tick so boot IPCs (`ramulus:host`, chrome) stay uncontended.
     const restored = getMainWindow() ? [] : sessionStore().launch();
@@ -2821,6 +3130,7 @@ if (gotSingleInstanceLock) {
     }
     const initialWin = restored.length ? createWindow(restored[0]) : (getMainWindow() ?? createWindow());
     if (!localPreview) updaterController.start();
+    if (rendererPatches) setTimeout(pollRendererPatches, 35_000).unref();
     powerMonitor?.on("suspend", () => {
       desktopHangWatchdog?.suspend();
       notifyPowerSuspend();

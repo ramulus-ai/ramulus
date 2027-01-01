@@ -234,6 +234,8 @@
   --brand-mark-fg: var(--surface);
   --hover: color-mix(in oklab, var(--text) 6%, transparent);
   --hover-strong: color-mix(in oklab, var(--text) 8%, transparent);
+  /* Text ranges need more separation from code and message surfaces than selected controls. */
+  --text-selection-bg: color-mix(in oklab, var(--token-mention) 36%, var(--surface));
   --hairline: color-mix(in oklab, var(--border) 70%, transparent);
   --muted: var(--secondary);
   --tertiary: color-mix(in oklab, var(--secondary) 78%, transparent);
@@ -254,9 +256,9 @@
      Tier 4 (float):   popovers, menus, toasts, pills (.pop, .toast, .jump) and porcelain-crisp dialogs (.dlg) */
   --tl: 0;
   --tl-curve: calc(var(--tl) * (2 - var(--tl)));
-  --glass-surface: 0.75;
+  --glass-surface: 0;
   --glass-surface-curve: calc(var(--glass-surface) * (2 - var(--glass-surface)));
-  --stage-tl: 0.4;
+  --stage-tl: 0;
   --stage-tl-curve: calc(var(--stage-tl) * (2 - var(--stage-tl)));
   --message-density: 100%;
   --message-fill: color-mix(in srgb, var(--surface-user-message) var(--message-density), transparent);
@@ -366,9 +368,15 @@
   --stage-rim: color-mix(in srgb, #ffffff calc(var(--stage-tl-curve) * 65%), transparent);
   --window-fill: linear-gradient(var(--glass-chrome), var(--glass-chrome)), var(--wallpaper);
   --stage-fill: color-mix(in srgb, var(--surface) var(--stage-opacity), transparent);
-  /* WebGL paints default-background cells with SGR attributes (dim, italic,
-     underline) as opaque rectangles. Use one solid color for the whole grid. */
+  /* Keep an opaque reference for xterm contrast, inverse video and WebGL. */
   --terminal-fill: var(--surface);
+  /* The stage already applies the transparency curve. Use the same tint
+     over a solid surface at zero and over the stage as it shows through. */
+  --terminal-glass: color-mix(
+    in srgb,
+    var(--terminal-fill) var(--reading-floor, 20%),
+    var(--terminal-base, var(--surface))
+  );
   /* Harmonious editorial OKLCH palette for context-window composition bars (ContextRing & ContextInspector). */
   --ctx-seg-instructions: color-mix(in oklab, var(--brand-accent) 76%, var(--surface));
   --ctx-seg-conversation: color-mix(in oklab, oklch(0.63 0.082 248) 86%, var(--surface));
@@ -388,11 +396,12 @@
 }
 :root[data-appearance="dark"] {
   --tl: 0;
-  --glass-surface: 0.75;
-  --stage-tl: 0.4;
+  --glass-surface: 0;
+  --stage-tl: 0;
   --stage-opacity: calc(100% - var(--stage-tl-curve) * 26%);
   --overlay-stage-lift: calc(var(--stage-tl-curve) * 3%);
   --brand-mark-fg: var(--button-text);
+  --text-selection-bg: color-mix(in oklab, var(--token-mention) 46%, var(--surface));
   --focus-glow: 0 0 0 3px color-mix(in oklab, var(--focus) 22%, transparent);
   --focus-glow-err: 0 0 0 3px color-mix(in oklab, var(--status-error) 22%, transparent);
   --scrollbar-thumb: color-mix(in oklab, var(--text) 18%, transparent);
@@ -1038,6 +1047,14 @@ html[data-native-translucency][data-appearance="dark"] {
   --stage-opacity: calc(100% - var(--stage-tl-curve) * 70%);
   --stage-border: color-mix(in oklab, #ffffff calc(8.5% + var(--stage-tl-curve) * 3.5%), transparent);
 }
+/* Use the stationary reading surface beneath the terminal, including
+   when the frame has no wallpaper. Keep the RGB stable across zero. */
+:root:is([data-native-translucency], [data-backdrop-active="true"], [data-backdrop="none"]):not(
+  [data-stage-glass="off"]
+) {
+  --terminal-fill: var(--inset);
+  --terminal-base: transparent;
+}
 /* Inline messages and editors share the reading tint. Only their backgrounds
    fade. Keep enough pigment for colored bubbles and a stronger base over photos. */
 :root:is([data-native-translucency], [data-backdrop-active="true"]):not([data-stage-glass="off"]) {
@@ -1116,7 +1133,8 @@ html[data-backdrop-active="true"][data-backdrop="palette"][data-theme="neutral"]
     radial-gradient(56% 62% at 14% 92%, rgba(104, 76, 36, 0.32) 0%, transparent 58%),
     linear-gradient(145deg, #0c1018, #14131e);
 }
-html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"] {
+html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"],
+[data-aurora-preview] {
   --ambient-tint:
     radial-gradient(
       66% 76% at 12% 10%,
@@ -1140,7 +1158,8 @@ html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop
     );
   --wallpaper: var(--ambient-tint), linear-gradient(145deg, #dfe9f6, #eae6f5);
 }
-html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"][data-appearance="dark"] {
+html:is([data-backdrop-active="true"], [data-native-translucency])[data-backdrop="aurora"][data-appearance="dark"],
+html[data-appearance="dark"] [data-aurora-preview] {
   --ambient-tint:
     radial-gradient(66% 76% at 12% 10%, rgba(34, 86, 166, calc(0.62 * var(--ambient-strength, 1))) 0%, transparent 62%),
     radial-gradient(58% 68% at 88% 14%, rgba(92, 46, 140, calc(0.52 * var(--ambient-strength, 1))) 0%, transparent 60%),
@@ -1307,6 +1326,69 @@ html[data-backdrop-active="true"][data-tier="mobile"]:not([data-backdrop="custom
 .rm-backdrop-img ~ .app {
   --secondary: var(--photo-secondary);
 }
+.rm-backdrop-img > canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+/* The small backing canvas already contains the blur. A second full-window
+   filter would process every pixel again when the window changes size. */
+:root[data-appearance] .rm-backdrop-img[data-unfiltered] {
+  filter: none;
+}
+:root[data-appearance="dark"] .rm-backdrop-img[data-unfiltered]::after {
+  background: color-mix(in srgb, var(--surface) 48%, transparent);
+}
+
+/* Desktop canvases stay local to this window. Use a denser reading tint on
+   arbitrary photos, and keep label contrast independent of the wallpaper. */
+:root[data-runtime="electron"]:is([data-os="windows"], [data-os="linux"]) {
+  &[data-backdrop="none"],
+  &[data-backdrop="custom"],
+  &[data-backdrop="mica"],
+  &[data-glass="off"][data-stage-glass="off"] {
+    background-image: none;
+  }
+  &[data-backdrop="mica"][data-mica][data-backdrop-active="true"] {
+    background-color: transparent;
+    --glass-opacity: calc(100% - var(--glass-surface-curve) * 70%);
+    --stage-opacity: calc(100% - var(--stage-tl-curve) * 48%);
+  }
+  &[data-backdrop-active="true"][data-backdrop="custom"]:not([data-tier="mobile"]) {
+    --glass-opacity: calc(100% - var(--glass-surface-curve) * 51%);
+    --stage-opacity: calc(100% - var(--stage-tl-curve) * 28%);
+    &[data-appearance="dark"] {
+      --glass-opacity: calc(100% - var(--glass-surface-curve) * 48%);
+      --stage-opacity: calc(100% - var(--stage-tl-curve) * 25%);
+    }
+  }
+  &[data-backdrop-active="true"]:not([data-tier="mobile"]) {
+    --chrome-secondary: color-mix(in oklab, var(--text) calc(var(--glass-surface-curve) * 32%), var(--secondary));
+    --stage-secondary: color-mix(in oklab, var(--text) calc(var(--stage-tl-curve) * 24%), var(--secondary));
+  }
+  /* Soft, bounded blurs only on open overlays. The stronger base keeps
+     text legible over other text without a large saturated blur kernel. */
+  &[data-appearance]:not([data-glass="off"], [data-tier="mobile"], [data-native-reduced-transparency="true"]) {
+    --glass-blur: blur(16px) saturate(1.22);
+    --glass-blur-sheet: blur(16px) saturate(1.16);
+    --glass-pop: color-mix(
+      in srgb,
+      var(--raised) min(100%, 100% + var(--overlay-stage-lift) - var(--glass-surface-curve) * 19%),
+      transparent
+    );
+    --glass-sheet: color-mix(
+      in srgb,
+      var(--sidebar) min(100%, 100% + var(--overlay-stage-lift) - var(--glass-surface-curve) * 17%),
+      transparent
+    );
+    --glass-dialog: color-mix(
+      in srgb,
+      var(--raised) min(100%, 100% + var(--overlay-stage-lift) - var(--glass-surface-curve) * 12%),
+      transparent
+    );
+  }
+}
 :root:is([data-glass="off"][data-stage-glass="off"], [data-native-reduced-transparency="true"]) .rm-backdrop-img {
   display: none;
 }
@@ -1389,7 +1471,7 @@ button:disabled {
   outline-offset: var(--focus-ring-offset);
 }
 ::selection {
-  background: var(--selection);
+  background-color: var(--text-selection-bg);
   color: var(--selection-text);
 }
 h1,
@@ -1464,6 +1546,10 @@ code {
   width: 12px;
   height: 12px;
 }
+.i[data-ic="magpie"] {
+  background-color: currentColor;
+  mask: url("../assets/providers/magpie.svg") center / contain no-repeat;
+}
 .hr {
   height: 1px;
   background: var(--border);
@@ -1525,7 +1611,8 @@ code {
     border-color: transparent;
   }
 }
-.btn.ghost {
+.btn.ghost,
+.btn.page-load[data-loading] {
   background: transparent;
   border-color: transparent;
   box-shadow: none;
@@ -1578,6 +1665,18 @@ code {
 .btn:disabled,
 .btn[aria-disabled="true"] {
   opacity: 0.5;
+}
+/* Pagination stays the same size even while the localized label is hidden. */
+.btn.page-load[aria-busy="true"] {
+  position: relative;
+  opacity: 1;
+  cursor: wait;
+}
+.btn.page-load[data-loading] > :not(.loading-dots) {
+  visibility: hidden;
+}
+.btn.page-load > .loading-dots {
+  position: absolute;
 }
 .btn.pending {
   pointer-events: none;
@@ -2903,16 +3002,21 @@ select.input.sm {
   }
 }
 
-/* Move a fixed mask across the label. The equal, opposite translation keeps
-   the highlighted glyphs in place, including the ellipsis on long commands. */
-.shine > [data-label] {
-  display: none;
+/* Keep one stationary text layer through theme pauses and visibility changes.
+   Counter-translating a second set of glyphs requires frame-perfect alignment. */
+@keyframes activity-pulse {
+  0%,
+  100% {
+    opacity: 0.74;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 @media (prefers-reduced-motion: no-preference) and (not (forced-colors: active)) and (
     not (prefers-reduced-transparency: reduce)
   ) {
   .shine {
-    position: relative;
     display: block;
     width: fit-content;
     max-width: 100%;
@@ -2920,24 +3024,8 @@ select.input.sm {
     text-overflow: ellipsis;
     white-space: nowrap;
     contain: style paint;
-    color: var(--secondary);
-  }
-  .shine > [data-label] {
-    display: block;
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    user-select: none;
-    mask-image: linear-gradient(105deg, transparent 15%, black 46% 54%, transparent 85%);
-    animation: shimmer calc(2 * var(--motion-activity)) linear infinite;
-  }
-  .shine > [data-label]::before {
-    content: attr(data-label);
-    display: block;
-    overflow: hidden;
-    text-overflow: ellipsis;
     color: color-mix(in oklab, var(--text) 80%, var(--status-running));
-    animation: shimmer calc(2 * var(--motion-activity)) linear infinite reverse;
+    animation: var(--live-animation, activity-pulse calc(2 * var(--motion-activity)) ease-in-out infinite);
   }
 }
 
@@ -3629,6 +3717,71 @@ fieldset {
 .dlg.confirm .dlg-f .btn {
   min-width: 76px;
 }
+.dlg.confirm.illustrated {
+  --dlg-max-w: 388px;
+  --dlg-scale: 1;
+  text-align: center;
+}
+.dlg.illustrated .dlg-h {
+  flex-direction: column;
+  padding: 26px var(--dlg-px) 0;
+  gap: 14px;
+}
+.dlg.illustrated .dlg-h .ibtn {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+}
+.dlg.illustrated .dlg-illustration {
+  display: grid;
+  grid-template-rows: minmax(0, 1fr);
+  place-items: center;
+  height: 92px;
+}
+.dlg.illustrated .dlg-illustration > .i {
+  width: 48px;
+  height: 48px;
+  color: var(--secondary);
+}
+.dlg.confirm.illustrated .dlg-h h3 {
+  font-size: var(--text-heading);
+  font-weight: var(--weight-semibold);
+  text-wrap: balance;
+}
+.dlg.confirm.illustrated .dlg-b {
+  scrollbar-gutter: auto;
+  padding: 10px 26px 12px;
+  white-space: pre-line;
+  text-wrap: balance;
+}
+.dlg.confirm.illustrated .dlg-f {
+  padding: 12px var(--dlg-px) var(--dlg-px);
+  justify-content: center;
+  gap: 10px;
+}
+.dlg.confirm.illustrated .dlg-f .btn {
+  flex: 1;
+  min-height: 44px;
+  padding-inline: 8px;
+}
+:where(.dlg.illustrated) .btn.ghost {
+  background: var(--hover);
+}
+@media (max-height: 440px) {
+  .veil.centered:has(> .dlg.illustrated) {
+    --veil-pt: calc(10px + var(--sat-eff));
+  }
+  .dlg.illustrated .dlg-h {
+    padding-top: 16px;
+    gap: 8px;
+  }
+  .dlg.illustrated .dlg-illustration {
+    height: 60px;
+  }
+  .dlg.illustrated .dlg-illustration > * {
+    scale: 0.65;
+  }
+}
 .pal .dlg {
   --dlg-max-w: 600px;
 }
@@ -3638,6 +3791,10 @@ fieldset {
   padding: 0 12px 0 14px;
   border-color: color-mix(in oklab, var(--border) 80%, transparent);
   background: color-mix(in oklab, var(--text) 3.5%, var(--raised));
+}
+.pal-search-wrap > .spin {
+  width: var(--icon-sm);
+  height: var(--icon-sm);
 }
 .pal-list {
   flex: 1 1 auto;
@@ -4569,23 +4726,21 @@ fieldset {
     transform: none;
   }
 }
+.pop:where([role="menu"]) {
+  /* Leave room for shortcuts when users enlarge text. The popover's max-width still respects safe areas. */
+  --menu-width: 264px;
+  width: calc(var(--menu-width) * max(1, var(--text-scale)));
+}
 .pop.wide {
   width: min(348px, calc(var(--vp-w) - 24px));
 }
-/* The tab-strip creation menu is a compact command surface, not a second settings panel. */
+.pop.create-menu,
+.pop.attach-pop {
+  --menu-width: 248px;
+}
 .pop.create-menu {
-  width: min(260px, calc(var(--vp-w) - 24px));
-  padding: 6px;
-  border-radius: var(--radius-menu);
   transform-origin: calc(100% - 20px) -4px;
   animation: create-menu-in 180ms var(--ease-standard);
-}
-.create-menu .mi {
-  min-height: var(--row-menu, 35px);
-  padding: 5px 9px;
-  gap: 9px;
-  border-radius: var(--radius-nav);
-  font-size: var(--text-nav);
 }
 .create-menu .mi .i {
   width: 15px;
@@ -4674,10 +4829,15 @@ fieldset {
 .mi .i {
   color: var(--secondary);
 }
-.mi.opt > .mi-icon-slot,
-.mi.has-preview > .mi-icon-slot {
-  align-self: flex-start;
-  margin-top: 2px;
+/* Keep one icon column across mixed actions. Center it against the whole
+   label and description, even when the copy wraps or a shortcut follows. */
+:where(.mi.opt, .m-body:has(> .mi:is(.opt, .has-preview)) > .mi) > .mi-icon-slot {
+  --mi-icon-slot-size: 24px;
+  & > .i {
+    width: var(--icon-md);
+    height: var(--icon-md);
+    color: color-mix(in oklab, currentColor 70%, var(--secondary));
+  }
 }
 @media (hover: hover) and (pointer: fine) {
   .mi:hover:not([aria-disabled="true"]) .i {
@@ -4773,6 +4933,18 @@ fieldset {
   display: flex;
   flex-direction: column;
 }
+.m-filter {
+  display: flow-root;
+}
+.m-filter > .input-wrap {
+  margin: 4px 4px 8px;
+  min-height: 44px;
+  color: var(--secondary);
+}
+.m-filter > .input-wrap input {
+  color: var(--text);
+  padding-right: 10px;
+}
 .m-body.is-sub {
   animation: m-sub-in var(--motion-feedback) var(--ease-expo);
 }
@@ -4832,15 +5004,20 @@ fieldset {
   /* Let the list scroll instead of squeezing labels and descriptions out of their hit areas. */
   flex-shrink: 0;
   align-items: center;
-  min-height: 36px;
+}
+/* Tighten floating lists across density presets without resizing inline actions. */
+:where(.pop, .pal-list, .create-menu) .mi {
+  min-height: calc(var(--row-menu) - 3px);
+  padding: var(--space-1) 9px;
+  gap: 9px;
 }
 .mi.opt:has(small) {
-  align-items: flex-start;
   min-height: 44px;
 }
 .mi.opt .ot {
   flex: 1;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 .mi.opt .ot b {
   display: block;
@@ -5897,7 +6074,7 @@ fieldset {
     align-items: center;
     gap: 10px;
   }
-  .avm-theme-block:has(.theme-color-form) :is(.avm-sub-head, .dots button:not(.dot-add)) {
+  .avm-theme-block:has(.theme-color-form) :is(.avm-sub-head, .dots [data-tv], .dots .dot-custom) {
     display: none;
   }
   .avm-theme-block .theme-color-form {
@@ -6232,16 +6409,17 @@ fieldset {
   z-index: var(--z-tooltip, 99);
   display: inline-flex;
   align-items: center;
-  max-width: min(320px, calc(var(--vp-w) - 16px));
-  padding: 5px 10px;
+  width: max-content;
+  max-width: min(320px, calc(var(--vp-w) - 16px - var(--sal) - var(--sar)));
+  overflow-wrap: anywhere;
+  padding: 6px 10px;
   border-radius: var(--radius-nav);
-  background: color-mix(in srgb, var(--text) calc(100% - var(--glass-surface-curve) * 10%), transparent);
+  border: 1px solid var(--glass-border);
+  background: var(--glass-sheen-pop), var(--glass-pop);
   -webkit-backdrop-filter: var(--glass-tip-blur);
   backdrop-filter: var(--glass-tip-blur);
-  box-shadow:
-    var(--elevation-overlay),
-    inset 0 1px 0 color-mix(in srgb, var(--surface) 14%, transparent);
-  color: var(--surface);
+  box-shadow: var(--elevation-overlay), var(--glass-highlight);
+  color: var(--text);
   font-size: var(--text-caption);
   line-height: 1.4;
   pointer-events: none;
@@ -6260,17 +6438,13 @@ fieldset {
 }
 .tip-file {
   gap: 8px;
-  width: max-content;
   max-width: min(
     var(--tip-file-width, 372px),
     var(--tip-space, 100vw),
     calc(var(--vp-w) - 16px - var(--sal) - var(--sar))
   );
   padding: 7px 12px 7px 8px;
-  background: var(--glass-sheen-pop), var(--glass-pop);
-  border: 1px solid var(--glass-border);
   border-radius: var(--radius-control);
-  box-shadow: var(--elevation-overlay), var(--glass-highlight);
   color: var(--secondary);
 }
 .tip-file-icon {
@@ -6344,12 +6518,12 @@ fieldset {
 }
 .tip .kbd {
   color: inherit;
-  margin-left: 7px;
+  margin-inline-start: 9px;
 }
-.tip .kbd-k {
-  background: color-mix(in oklab, var(--surface) 16%, transparent);
-  color: inherit;
-  border-color: color-mix(in oklab, var(--surface) 24%, transparent);
+/* Keycaps follow the tooltip ink even when the surrounding theme is dark. */
+:root .tip .kbd-k {
+  background: color-mix(in oklab, currentColor 9%, transparent);
+  border-color: color-mix(in oklab, currentColor 18%, transparent);
   box-shadow: none;
 }
 .tip .kbd-sep {
@@ -6507,9 +6681,9 @@ fieldset {
 }
 .host-chip[data-conn="connecting"],
 .host-chip[data-conn="reconnecting"] {
-  background: color-mix(in oklab, var(--status-attention) 11%, var(--raised));
-  border-color: color-mix(in oklab, var(--status-attention) 30%, var(--border));
-  color: var(--status-attention);
+  background: var(--raised);
+  border-color: var(--border);
+  color: var(--secondary);
 }
 .host-chip[data-conn="unauthorized"],
 .host-chip[data-conn="offline"] {
@@ -6545,7 +6719,7 @@ fieldset {
 }
 .host-chip-dot[data-conn="connecting"],
 .host-chip-dot[data-conn="reconnecting"] {
-  background: var(--status-attention);
+  background: var(--secondary);
 }
 .host-chip-dot[data-conn="unauthorized"] {
   background: var(--status-error);
@@ -6848,6 +7022,9 @@ fieldset {
 /* Web snapshots already include the ambient canvas. Keep its tints and photo
    stable and suspend only the filters that sample moving foreground content. */
 :root[data-theme-transition="radial"] {
+  /* Set after capturing the old theme. Leave the new page out of the snapshot
+     so its controls can still receive input during the reveal. */
+  view-transition-name: none;
   --glass-pop: var(--raised) !important;
   --glass-sheet: var(--sidebar) !important;
   --glass-dialog: var(--raised) !important;
@@ -6865,16 +7042,12 @@ fieldset {
   transition: none !important;
   animation-play-state: paused !important;
 }
-:root[data-theme-transition="radial"]::view-transition-old(root),
-:root[data-theme-transition="radial"]::view-transition-new(root) {
-  animation: none;
-  mix-blend-mode: normal;
+:root[data-theme-transition="radial"]::view-transition {
+  pointer-events: none;
 }
 :root[data-theme-transition="radial"]::view-transition-old(root) {
-  z-index: 1;
-}
-:root[data-theme-transition="radial"]::view-transition-new(root) {
-  z-index: 2;
+  animation: none;
+  mix-blend-mode: normal;
 }
 /* Shared Lezer syntax palette (global across Markdown code blocks, inline diffs, tool JSON & CodeMirror) */
 :root {

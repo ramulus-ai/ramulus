@@ -2,15 +2,7 @@
 // shared `<PermissionModeCards>`, `<CompanionExecutorSettings>`, and `<Disclosure>` with zero duplicate controls.
 import "./companion-dest-styles.ts";
 import { COMPANION_TONE_PRESETS, getCompanionColorway } from "@ramulus/companion";
-import {
-  type CompanionBackdropPreset,
-  type CompanionRef,
-  companionExecutorSettings,
-  DEFAULT_COMPANION_PERMISSION_MODE,
-  defaultCompanionExecutor,
-  type HostCompanionDefaults,
-  type PermissionMode,
-} from "@ramulus/core";
+import type { CompanionBackdropPreset, CompanionRef, HostCompanionDefaults, PermissionMode } from "@ramulus/core";
 import { type ChangeEvent, type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
@@ -22,18 +14,17 @@ import { formatWorkspacePath } from "../model/tree.ts";
 import type { DesktopKeepAwakeMode } from "../platform.ts";
 import { copyClientText } from "../platform-io.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
-import { findExecutorByRawKey } from "../state/composer-memory.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { SurfacePending } from "../ui/lazy-chunk.tsx";
 import { RemoteDirBrowser } from "../ui/RemoteDirBrowser.tsx";
 import { WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { SessionIdBadge } from "../workbench/EntityIdChip.tsx";
-import { effectivePermission } from "../workbench/model/composer.ts";
 import { PermissionModeCards } from "../workbench/PermPicker.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { CompanionOfflineBanner } from "./CompanionCreateWizard.tsx";
 import { CompanionExecutorSettings } from "./CompanionExecutorSettings.tsx";
 import { PinStarIcon } from "./CompanionList.tsx";
+import { resolveCompanionAccess, useCompanionAccess } from "./companion-access.ts";
 import { COMPANION_BACKDROP_PRESETS, useCompanionBackdrop } from "./companion-backdrop.ts";
 import { resolveCompanionDisplayStatus } from "./display-status.ts";
 import { openCompanionViewTab } from "./keys.ts";
@@ -130,12 +121,8 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
     setRelocateDraft(config.workspacePath ?? "");
   }, [config]);
 
-  const directory = api.host.directory;
-  const source = useHostTree((s) => s.hostSources?.find((item) => item.host?.id === companion?.hostId));
-  const hostDefaults = useHostTree((s) =>
-    source && directory?.hostState ? (directory.hostState(source.key)?.companionDefaults ?? null) : s.companionDefaults,
-  );
-  const executors = useHostTree((s) => (source && directory ? directory.executors(source.key) : s.executors));
+  const access = useCompanionAccess(companion?.hostId, scope === "companion" ? config : null);
+  const { source, hostDefaults, executors } = access;
   const workspaces = useHostTree((s) => s.workspaces);
 
   const hostWorkspaces = useMemo(
@@ -153,19 +140,6 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
   if (!companion) return null;
 
   const hostOnline = source ? source.enabled && source.connection === "live" : conn.online;
-  const permissionSelection = companionExecutorSettings(hostDefaults, scope === "companion" ? config : null, "main");
-  const permissionExecutor =
-    (permissionSelection.executor ? findExecutorByRawKey(executors, permissionSelection.executor) : undefined) ??
-    defaultCompanionExecutor(executors);
-  const storedPermissionMode: PermissionMode =
-    (scope === "companion" ? config?.permissionMode : null) ??
-    hostDefaults?.permissionMode ??
-    DEFAULT_COMPANION_PERMISSION_MODE;
-  const effectivePermissionMode = permissionExecutor
-    ? effectivePermission(permissionExecutor, storedPermissionMode)
-    : storedPermissionMode;
-  const supportedPermissionModes = permissionExecutor?.capabilities.permissionModes;
-  const permissionWasClamped = effectivePermissionMode !== storedPermissionMode;
   const colorway = getCompanionColorway(companion.appearance.speciesId, companion.appearance.colorwayId);
   const tintColor = companion.appearance.customCoatColor ?? colorway.palette.coat;
   const displayStatus = resolveCompanionDisplayStatus(companion, {
@@ -191,6 +165,21 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
     }
   };
 
+  const lifecycle = async (promise: Promise<{ error: string | null } | null>, deleted = false) => {
+    setSaving(true);
+    setErrorMsg(null);
+    try {
+      const outcome = await promise;
+      if (!outcome) return;
+      if (outcome.error) setErrorMsg(outcome.error);
+      else if (!deleted) await refresh();
+    } catch (error) {
+      setErrorMsg(formatUserError(error, t));
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const confirmFullAccess = (scopeKey: string) =>
     confirmHostFullAccess(api, t, permissionHostKey(api.host, { hostId: companion?.hostId ?? null }), scopeKey);
 
@@ -198,13 +187,8 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
   const activeBackdropPreset: CompanionBackdropPreset = config?.appearance.backdropPreset ?? "none";
   const activeBackdropEntry = COMPANION_BACKDROP_PRESETS.find((p) => p.id === activeBackdropPreset);
 
-  const handleSelectCompanionPerm = async (mode: PermissionMode) => {
-    if (saving || !hostOnline) return;
-    if (supportedPermissionModes && !supportedPermissionModes.includes(mode)) return;
-    if (mode === "full" && effectivePermissionMode !== "full") {
-      const ok = await confirmFullAccess(`companion:${rawCompanionId(companion.companionId)}`);
-      if (!ok) return;
-    }
+  const handleSelectCompanionPerm = async (mode: PermissionMode | null) => {
+    if (saving || !hostOnline || mode === permOverride || !(await access.confirmChange(mode))) return;
     await saveOutcome(configure(companion.companionId, { permissionMode: mode }));
   };
 
@@ -251,13 +235,26 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
 
   const executorSettings = (
     <CompanionExecutorSettings
+      hostId={companion.hostId}
       key={`${companion.companionId}:${scope}`}
       defaults={hostDefaults}
       config={scope === "companion" ? config : null}
       executors={executors}
       workspaceId={workspace?.id ?? ""}
-      disabled={saving || !hostOnline || (scope === "companion" && !config)}
-      onSave={(role, spec) => {
+      disabled={saving || !hostOnline || !hostDefaults || (scope === "companion" && !access.ready)}
+      onSave={async (role, spec) => {
+        // Switching away from a restricted executor can also restore Full access.
+        if (role === "main" && access.effectiveMode !== "full" && hostDefaults) {
+          const next =
+            scope === "companion" && config
+              ? resolveCompanionAccess(t, hostDefaults, executors, { ...config, mainExec: spec })
+              : resolveCompanionAccess(t, { ...hostDefaults, mainExecutor: spec.executor }, executors, null);
+          const key =
+            scope === "companion"
+              ? `companion:${rawCompanionId(companion.companionId)}`
+              : `companion-host:${companion.hostId}`;
+          if (next.effectiveMode === "full" && !(await confirmFullAccess(key))) return;
+        }
         if (scope === "companion") {
           return saveOutcome(
             configure(
@@ -270,11 +267,12 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
           );
         }
         const { executor, model, effort } = spec;
+        const fast = spec.fast ?? null;
         return saveOutcome(
           updateHostDefaults(
             role === "main"
-              ? { mainExecutor: executor, mainModel: model, mainEffort: effort }
-              : { workerExecutor: executor, workerModel: model, workerEffort: effort },
+              ? { mainExecutor: executor, mainModel: model, mainEffort: effort, mainFast: fast }
+              : { workerExecutor: executor, workerModel: model, workerEffort: effort, workerFast: fast },
             companion.hostId,
           ),
         );
@@ -370,7 +368,7 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
               </button>
             </div>
           ) : (
-            <SurfacePending />
+            <SurfacePending variant="list" />
           )
         ) : scope === "companion" ? (
           <>
@@ -726,27 +724,30 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                           {permOverride ? t("set.companion.scopePerCompanion") : t("set.companion.inheritHost")}
                         </span>
                       </b>
+                      <span>{access.workspaceLabel}</span>
                     </div>
                     {permOverride ? (
                       <button
                         type="button"
                         className="btn xs ghost"
-                        disabled={saving || !hostOnline}
-                        onClick={() => void saveOutcome(configure(companion.companionId, { permissionMode: null }))}
+                        disabled={saving || !hostOnline || !access.ready}
+                        onClick={() => void handleSelectCompanionPerm(null)}
                       >
                         <Icon name="reset" cls="xs" />
-                        <span>{t("set.companion.inheritHost")}</span>
+                        <span>{access.ready ? access.inheritLabel : t("common.loading")}</span>
                       </button>
                     ) : null}
                   </div>
-                  <PermissionModeCards
-                    value={effectivePermissionMode}
-                    label={t("companion.cfg.permission")}
-                    disabled={saving || !hostOnline}
-                    supportedModes={supportedPermissionModes}
-                    onSelect={(mode) => void handleSelectCompanionPerm(mode)}
-                  />
-                  {permissionWasClamped ? <p className="perm-native-note">{t("perm.source.clamped")}</p> : null}
+                  {access.ready ? (
+                    <PermissionModeCards
+                      value={access.effectiveMode}
+                      label={t("companion.cfg.permission")}
+                      disabled={saving || !hostOnline}
+                      supportedModes={access.supportedModes}
+                      onSelect={(mode) => void handleSelectCompanionPerm(mode)}
+                    />
+                  ) : null}
+                  {access.ready && access.adjustment ? <p className="perm-native-note">{access.adjustment}</p> : null}
                 </div>
 
                 <div className="companion-cfg-row is-wrap">
@@ -933,37 +934,58 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                   </div>
                 ) : null}
 
-                <div className="companion-cfg-row">
-                  <div className="companion-cfg-copy">
-                    <b>
-                      {companion.status === "paused" ? t("companion.cfg.resumeAction") : t("companion.cfg.pauseAction")}
-                    </b>
-                    <span>
-                      {companion.status === "paused" ? t("companion.cfg.resumeDesc") : t("companion.cfg.pauseDesc")}
-                    </span>
-                  </div>
-                  {companion.status === "paused" ? (
-                    <button
-                      type="button"
-                      className="btn sm primary"
-                      disabled={saving || !hostOnline}
-                      onClick={() => void saveOutcome(resumeCompanion(companion.companionId))}
-                    >
-                      <Icon name="play" cls="xs" />
-                      <span>{t("companion.cfg.resumeAction")}</span>
-                    </button>
-                  ) : (
+                {companion.status === "active" && config ? (
+                  <div className="companion-cfg-row">
+                    <div className="companion-cfg-copy">
+                      <b>{t("companion.cfg.quiet")}</b>
+                      <span>{t("companion.cfg.quietImpact")}</span>
+                    </div>
                     <button
                       type="button"
                       className="btn sm"
                       disabled={saving || !hostOnline}
-                      onClick={() => void saveOutcome(pauseCompanion(companion.companionId))}
+                      onClick={() =>
+                        void saveOutcome(
+                          configure(companion.companionId, { quiet: !config.quiet }),
+                          t(config.quiet ? "companion.companion.quietOff" : "companion.companion.quietOn"),
+                        )
+                      }
                     >
-                      <Icon name="pause" cls="xs" />
-                      <span>{t("companion.cfg.pauseAction")}</span>
+                      {t(config.quiet ? "companion.companion.resumeQuiet" : "companion.companion.pauseQuiet")}
                     </button>
-                  )}
-                </div>
+                  </div>
+                ) : null}
+                {companion.status !== "archived" ? (
+                  <div className="companion-cfg-row">
+                    <div className="companion-cfg-copy">
+                      <b>
+                        {companion.status === "paused"
+                          ? t("companion.cfg.resumeAction")
+                          : t("companion.cfg.pauseAction")}
+                      </b>
+                      <span>
+                        {companion.status === "paused" ? t("companion.cfg.resumeDesc") : t("companion.cfg.pauseDesc")}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className={`btn sm${companion.status === "paused" ? " primary" : ""}`}
+                      disabled={saving || !hostOnline}
+                      onClick={() =>
+                        void lifecycle(
+                          companion.status === "paused"
+                            ? resumeCompanion(companion.companionId)
+                            : pauseCompanion(companion.companionId),
+                        )
+                      }
+                    >
+                      <Icon name={companion.status === "paused" ? "play" : "pause"} cls="xs" />
+                      <span>
+                        {t(companion.status === "paused" ? "companion.cfg.resumeAction" : "companion.cfg.pauseAction")}
+                      </span>
+                    </button>
+                  </div>
+                ) : null}
 
                 <div className="companion-cfg-row">
                   <div className="companion-cfg-copy">
@@ -982,18 +1004,9 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                     type="button"
                     className={`btn sm${companion.status === "archived" ? " primary" : ""}`}
                     disabled={saving || !hostOnline}
-                    onClick={async () => {
-                      if (companion.status === "archived") {
-                        void saveOutcome(archiveCompanion(companion.companionId, false));
-                        return;
-                      }
-                      const ok = await api.overlays.confirm({
-                        title: t("companion.matters.archive"),
-                        body: companion.name,
-                        ok: t("companion.matters.archive"),
-                      });
-                      if (ok) void saveOutcome(archiveCompanion(companion.companionId, true));
-                    }}
+                    onClick={() =>
+                      void lifecycle(archiveCompanion(companion.companionId, companion.status !== "archived"))
+                    }
                   >
                     <Icon name={companion.status === "archived" ? "play" : "archive"} cls="xs" />
                     <span>
@@ -1013,27 +1026,7 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
                     type="button"
                     className="btn sm danger"
                     disabled={saving || !hostOnline}
-                    onClick={async () => {
-                      const ok = await api.overlays.confirm({
-                        title: t("companion.dir.deleteTitle", { name: companion.name }),
-                        body: t(companion.isPrimary ? "companion.dir.deletePrimaryBody" : "companion.dir.deleteBody"),
-                        ok: t("common.delete"),
-                        danger: true,
-                      });
-                      if (!ok) return;
-                      setSaving(true);
-                      setErrorMsg(null);
-                      try {
-                        const res = await deleteCompanion(companion.companionId, false, {
-                          successToast: t("companion.dir.deleted", { name: companion.name }),
-                        });
-                        if (res.error) setErrorMsg(res.error);
-                      } catch (error) {
-                        setErrorMsg(formatUserError(error, t));
-                      } finally {
-                        setSaving(false);
-                      }
-                    }}
+                    onClick={() => void lifecycle(deleteCompanion(companion.companionId), true)}
                   >
                     <Icon name="trash" cls="xs" />
                     <span>{t("common.delete")}</span>
@@ -1046,9 +1039,7 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
           <HostDefaultsSections
             defaults={hostDefaults}
             executorSettings={executorSettings}
-            effectivePermissionMode={effectivePermissionMode}
-            supportedPermissionModes={supportedPermissionModes}
-            permissionWasClamped={permissionWasClamped}
+            access={access}
             saving={saving || !hostOnline}
             onConfirmFull={() => confirmFullAccess(`companion-host:${companion.hostId}`)}
             onSave={(patch) => void saveOutcome(updateHostDefaults(patch, companion.hostId))}
@@ -1067,9 +1058,7 @@ export function CompanionSettingsView({ companionRef }: CompanionSettingsViewPro
 function HostDefaultsSections({
   defaults,
   executorSettings,
-  effectivePermissionMode,
-  supportedPermissionModes,
-  permissionWasClamped,
+  access,
   saving,
   onConfirmFull,
   onSave,
@@ -1077,9 +1066,7 @@ function HostDefaultsSections({
 }: {
   defaults: HostCompanionDefaults | null;
   executorSettings: ReactNode;
-  effectivePermissionMode: PermissionMode;
-  supportedPermissionModes?: readonly PermissionMode[] | undefined;
-  permissionWasClamped: boolean;
+  access: ReturnType<typeof useCompanionAccess>;
   saving: boolean;
   onConfirmFull: () => Promise<boolean>;
   onSave: (patch: Parameters<ReturnType<typeof useCompanionActions>["updateHostDefaults"]>[0]) => void;
@@ -1129,11 +1116,11 @@ function HostDefaultsSections({
       .finally(() => setKeepAwakeBusy(false));
   };
 
-  const perm: PermissionMode = effectivePermissionMode;
+  const { effectiveMode: perm, supportedModes: supportedPermissionModes } = access;
   const handleSelectHostPerm = async (mode: PermissionMode) => {
-    if (saving || mode === perm) return;
+    if (saving || !defaults || mode === defaults.permissionMode) return;
     if (supportedPermissionModes && !supportedPermissionModes.includes(mode)) return;
-    if (mode === "full") {
+    if (mode === "full" && perm !== "full") {
       const ok = await onConfirmFull();
       if (!ok) return;
     }
@@ -1162,16 +1149,19 @@ function HostDefaultsSections({
             <div className="companion-cfg-perm-head">
               <div className="companion-cfg-copy">
                 <b>{t("companion.cfg.permission")}</b>
+                <span>{access.workspaceLabel}</span>
               </div>
             </div>
-            <PermissionModeCards
-              value={perm}
-              label={t("companion.cfg.permission")}
-              disabled={saving}
-              supportedModes={supportedPermissionModes}
-              onSelect={(mode) => void handleSelectHostPerm(mode)}
-            />
-            {permissionWasClamped ? <p className="perm-native-note">{t("perm.source.clamped")}</p> : null}
+            {defaults ? (
+              <PermissionModeCards
+                value={perm}
+                label={t("companion.cfg.permission")}
+                disabled={saving}
+                supportedModes={supportedPermissionModes}
+                onSelect={(mode) => void handleSelectHostPerm(mode)}
+              />
+            ) : null}
+            {defaults && access.adjustment ? <p className="perm-native-note">{access.adjustment}</p> : null}
           </div>
 
           <WizardToggleList>

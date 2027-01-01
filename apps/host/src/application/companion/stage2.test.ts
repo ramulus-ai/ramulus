@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { renderMemoryFrontmatter } from "@ramulus/companion";
+import {
+  memoryArchiveEntries,
+  memoryArchiveEntryTarget,
+  normalizeMemoryFilePath,
+  renderMemoryFrontmatter,
+} from "@ramulus/companion";
 import { Command, CompanionRoutes, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { createHost } from "../../host.ts";
@@ -144,35 +149,21 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(overBudget.status).toBe("rejected");
     expect(overBudget.error?.code).toBe("hot_budget_exceeded");
 
-    // 6. Contradiction hold + explicit conflict resolution
-    const baseRule = await cmd("companion.memory.write", {
-      companionId: primaryId,
-      tier: "warm",
-      topic: "style-rule",
+    // 6. Explicit corrections are applied immediately, with the original recoverable.
+    const baseRule = { companionId: primaryId, tier: "warm", topic: "style-rule" };
+    await cmd("companion.memory.write", {
+      ...baseRule,
       content: "- Always run pnpm typecheck locally before committing.",
     });
-    expect(baseRule.status).toBe("accepted");
-    const contradicting = await cmd("companion.memory.write", {
-      companionId: primaryId,
-      tier: "warm",
-      topic: "style-rule",
+    const correction = await cmd("companion.memory.write", {
+      ...baseRule,
       content: "- Never run pnpm typecheck locally before committing.",
     });
-    expect(contradicting.status).toBe("accepted");
-    expect(contradicting.result!.status).toBe("needs_confirmation");
-    const conflictRunId = contradicting.result!.runId!;
-    const conflictId = contradicting.result!.conflictId!;
-    // Existing file stays untouched until user confirms
-    expect(readFileSync(join(companionDir, "memory", "style-rule.md"), "utf8")).toContain("Always run pnpm typecheck");
-
-    const resolved = await cmd("companion.memory.resolve_conflict", {
-      companionId: primaryId,
-      runId: conflictRunId,
-      conflictId,
-      decision: "accept_proposed",
-    });
-    expect(resolved.status).toBe("accepted");
-    expect(readFileSync(join(companionDir, "memory", "style-rule.md"), "utf8")).toContain("Never run pnpm typecheck");
+    expect(correction.result?.status).toBe("applied");
+    const ruleFile = join(companionDir, "memory", "style-rule.md");
+    expect(readFileSync(ruleFile, "utf8")).toContain("Never run pnpm typecheck");
+    await cmd("companion.memory.rollback", { companionId: primaryId, runId: correction.result!.runId });
+    expect(readFileSync(ruleFile, "utf8")).toContain("Always run pnpm typecheck");
 
     // 7. Symlink escaping Companion workspace boundary inside memory/ is blocked on read/list
     const outsideFile = join(dir, "outside-secret.md");
@@ -203,6 +194,192 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     writeFileSync(join(companionDir, "SOUL.md"), "# Soul\nToken: ghp_abcdefghijklmnopqrstuvwxyz0123456789\n", "utf8");
     const companionCfg = host.companion.getCompanion(primaryId)!;
     expect(() => host.companion.sync.syncWorkspace(companionCfg, host.companion.getDefaults())).toThrow(/secret/i);
+  });
+
+  it("saves overlapping rules, rejects sensitive index metadata and retires old proposals without applying stale content", async () => {
+    const { host, cmd, http } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    const input = { companionId, topic: "reports", tier: "warm" };
+    const first = "- Always make a backup before sending reports.";
+    const second = "- Never include passwords when sending logs, even if they make debugging easier.";
+    const relPath = "memory/reports.md";
+    const read = () => host.companion.memory.readFile(companionId, relPath);
+    await cmd("companion.memory.write", { ...input, content: first });
+    const appended = await cmd("companion.memory.write", { ...input, content: second, mode: "append" });
+    expect(appended.result?.status).toBe("applied");
+    const before = read();
+    expect(before.body).toBe(`${first}\n\n${second}`);
+    const repeat = await cmd("companion.memory.write", { ...input, content: before.body });
+    expect(repeat.result?.status).toBe("noop");
+    const rejected = await cmd("companion.memory.write", {
+      ...input,
+      content: "Changed",
+      indexSummary: "Bearer abcdefghijklmnopqrstuvwxyz123456",
+    });
+    expect(rejected.error?.code).toBe("secret_rejected");
+    expect(read().content).toBe(before.content);
+    expect(JSON.stringify(host.companion.memory.overview(companionId))).not.toContain(
+      "abcdefghijklmnopqrstuvwxyz123456",
+    );
+
+    const ids = { companionId, runId: "legacy-run", conflictId: "legacy-proposal" };
+    host.repo.write(() =>
+      host.repo.saveCompanionMemoryRun({
+        companionId,
+        runId: ids.runId,
+        status: "needs_confirmation",
+        kind: "write",
+        createdAt: Date.now(),
+        summary: "Old conflict",
+        snapshotId: null,
+        changedFiles: [],
+        archivedFiles: [],
+        conflicts: [
+          {
+            conflictId: ids.conflictId,
+            kind: "contradiction",
+            title: "Old conflict",
+            summary: "Old conflict",
+            status: "pending",
+            relPath,
+            existingSnippet: first,
+            proposedSnippet: second,
+            proposedContent: before.content,
+          },
+        ],
+      }),
+    );
+    await cmd("companion.memory.write", { ...input, mode: "append", content: "- Timezone is UTC." });
+    const overview = await (await http(CompanionRoutes.companionMemory(companionId))).json();
+    expect(overview).toMatchObject({ pendingConflicts: [] });
+    for (const view of [overview, await (await http(CompanionRoutes.companionMemoryRuns(companionId))).json()]) {
+      expect(JSON.stringify(view)).not.toMatch(/needs_confirmation|proposedContent/);
+    }
+    const stale = await cmd("companion.memory.resolve_conflict", { ...ids, decision: "accept_proposed" });
+    expect(stale.error?.code).toBe("invalid_state");
+    expect(read().body).toContain("Timezone is UTC");
+    const keep = await cmd("companion.memory.resolve_conflict", { ...ids, decision: "keep_existing" });
+    expect(keep.result?.status).toBe("noop");
+    expect(read().body).toContain("Timezone is UTC");
+  });
+
+  it("drops stale index hints on replacement and checks the whole snapshot before restoring it", async () => {
+    const { dir, host, cmd } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    const note = { companionId, topic: "morning" };
+    const memory = host.companion.memory;
+    const overview = () => memory.overview(companionId);
+    await cmd("companion.memory.write", {
+      ...note,
+      content: "Use Japanese.\nShow three points.",
+      indexSummary: "Use Japanese",
+    });
+    const forget = await cmd("companion.memory.write", { ...note, content: "Show three points." });
+    expect(overview().hotContent).toContain("Show three points.");
+    expect(overview().hotContent).not.toContain("Japanese");
+    const { runId, snapshotId } = forget.result!;
+    const folder = join(dir, "host", "state", "companions", companionId, "memory-snapshots", snapshotId!);
+    rmSync(join(folder, "file-1.md"));
+    const failed = await cmd("companion.memory.rollback", { companionId, runId });
+    expect(failed.error?.code).toBe("not_found");
+    expect(memory.readFile(companionId, "memory/morning.md").body).toBe("Show three points.");
+    expect(overview().recentRuns.find((run) => run.runId === runId)?.status).toBe("applied");
+    // Deleting an unindexed file used to snapshot the index too. Never replace unrelated edits.
+    await cmd("companion.memory.write", { companionId, topic: "local", content: "Draft" });
+    const removed = await cmd("companion.memory.delete", { companionId, relPath: "memory/local.md" });
+    await cmd("companion.memory.write", { companionId, tier: "hot", mode: "append", content: "Another preference" });
+    await cmd("companion.memory.rollback", { companionId, runId: removed.result!.runId });
+    expect(overview().hotContent).toContain("Another preference");
+    expect(memory.readFile(companionId, "memory/local.md").body).toBe("Draft");
+  });
+
+  it("forgets one versioned archive entry, rejects stale or ambiguous targets and restores the exact month", async () => {
+    const { host, cmd } = await setup({ now: () => Date.UTC(2026, 11, 4) });
+    const { companionId, workspacePath } = host.repo.primaryCompanion()!;
+    const path = "memory/.archive/2026-12.md";
+    const read = () => readFileSync(join(workspacePath, path), "utf8");
+    const target = (index: number) => {
+      const result = host.companion.sync.inspectFiles(workspacePath, path);
+      if (result.kind !== "file") throw new Error("Expected archive file");
+      return memoryArchiveEntryTarget(path, index, result.file.version);
+    };
+    const forget = (relPath: string) => cmd("companion.memory.delete", { companionId, relPath });
+    for (const [topic, content] of [
+      ["style", "Be concise"],
+      ["meeting", "Friday\nBudget review"],
+    ] as const) {
+      await cmd("companion.memory.write", { companionId, topic, title: "Notes", content });
+      await cmd("companion.memory.archive", { companionId, relPath: `memory/${topic}.md` });
+    }
+    const original = read();
+    expect(memoryArchiveEntries(original)).toHaveLength(2);
+    const first = target(0);
+    expect(normalizeMemoryFilePath(first)).toBeNull(); // Older Hosts fail closed.
+    expect((await forget(target(2))).status).toBe("rejected");
+    const deleted = await forget(first);
+    expect(deleted.status).toBe("accepted");
+    expect(host.repo.companionMemoryRun(deleted.result!.runId!)?.restoreScope).toBe("archive_entry");
+    const survivor = read();
+    expect(survivor).not.toContain("Be concise");
+    expect(survivor).toContain("Friday\nBudget review");
+    expect((await forget(first)).status).toBe("rejected");
+    expect(read()).toBe(survivor);
+    const rollback = (runId: string) => cmd("companion.memory.rollback", { companionId, runId });
+    expect((await rollback(deleted.result!.runId!)).status).toBe("accepted");
+    expect(read()).toBe(original);
+    const second = await forget(target(1));
+    expect(read()).toContain("Be concise");
+    expect(read()).not.toContain("Budget review");
+    const last = await forget(target(0));
+    expect(existsSync(join(workspacePath, path))).toBe(false);
+    await rollback(last.result!.runId!);
+    await rollback(second.result!.runId!);
+    expect(read()).toBe(original);
+    const edited = original.replace("_source:", "Edited source:");
+    writeFileSync(join(workspacePath, path), edited);
+    expect((await forget(target(1))).status).toBe("rejected");
+    expect(read()).toBe(edited);
+    // Explicit whole-file requests still have their original meaning.
+    expect((await forget(path)).status).toBe("accepted");
+    expect(existsSync(join(workspacePath, path))).toBe(false);
+  });
+
+  it("undoes one forgotten entry without reverting later edits, additions or removals in its month", async () => {
+    const { host, cmd } = await setup({ now: () => Date.UTC(2026, 11, 4) });
+    const { companionId, workspacePath } = host.repo.primaryCompanion()!;
+    const path = "memory/.archive/2026-12.md";
+    const archive = async (topic: string) => {
+      await cmd("companion.memory.write", { companionId, topic, content: `Body of ${topic}` });
+      await cmd("companion.memory.archive", { companionId, relPath: `memory/${topic}.md` });
+    };
+    const remove = async (index: number) => {
+      const result = host.companion.sync.inspectFiles(workspacePath, path);
+      if (result.kind !== "file") throw new Error("Expected archive file");
+      const relPath = memoryArchiveEntryTarget(path, index, result.file.version);
+      const deletion = await cmd("companion.memory.delete", { companionId, relPath });
+      return deletion.result!.runId!;
+    };
+    const fullPath = join(workspacePath, path);
+    const read = () => readFileSync(fullPath, "utf8");
+    await archive("first");
+    await archive("second");
+    const runId = await remove(0);
+    await archive("third");
+    writeFileSync(fullPath, read().replace("Body of second", "Edited second"));
+    const newer = read();
+    const restored = await cmd("companion.memory.rollback", { companionId, runId });
+    expect(restored.status).toBe("accepted");
+    expect(read().startsWith(newer)).toBe(true);
+    expect(memoryArchiveEntries(read()).map((entry) => entry.body)).toEqual([
+      "Edited second",
+      "Body of third",
+      "Body of first",
+    ]);
+
+    const second = await remove(0);
+    await remove(0);
+    await cmd("companion.memory.rollback", { companionId, runId: second });
+    expect(memoryArchiveEntries(read()).map((entry) => entry.body)).toEqual(["Body of first", "Edited second"]);
   });
 
   it("executes deterministic hard-expiry sweep + silent organize + atomic memory-snapshots rollback without changing runtimeRevision", async () => {
@@ -269,7 +446,7 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(afterOrganize.runtimeRevision).toBe(runtimeRevBefore);
     expect(afterOrganize.memoryRevision).not.toBe(memoryRevBefore);
 
-    // Memory run appears in /memory/runs API (with pinned_edit confirmation hold for expired pinned audit.md)
+    // Expired pinned notes stay put without creating a confirmation task.
     const runsRes = await http(CompanionRoutes.companionMemoryRuns(primaryId));
     expect(runsRes.status).toBe(200);
     const runs = (await runsRes.json()) as Array<{
@@ -279,8 +456,8 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
       conflicts: Array<{ kind: string; relPath: string }>;
     }>;
     const foundRun = runs.find((r) => r.runId === runId);
-    expect(foundRun?.status).toBe("needs_confirmation");
-    expect(foundRun?.conflicts.some((c) => c.kind === "pinned_edit" && c.relPath === "memory/audit.md")).toBe(true);
+    expect(foundRun?.status).toBe("applied");
+    expect(foundRun?.conflicts).toEqual([]);
 
     // 1-click Rollback restores expired file cleanly and preserves runtimeRevision
     const rbRes = await cmd("companion.memory.rollback", { companionId: primaryId, runId });
@@ -396,6 +573,80 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     caps = (await capRes.json()) as typeof caps;
     expect(caps.discoveredSkills.find((s) => s.name === "custom-deploy")?.level).toBe("recently_used");
     expect(caps.discoveredSkills.find((s) => s.name === "user-extra-skill")?.level).toBe("native_discovered");
+  });
+
+  it("allocates distinct matter files for mixed and all-Chinese titles without starting work", async () => {
+    const { host, adapter, cmd } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    const root = host.repo.companion(companionId)!.workspacePath;
+    const save = (title: string) => cmd("companion.matter.create", { companionId, title, notes: `Notes for ${title}` });
+    const titles = ["Q4 周报", "Q4 预算", "整理周报", "整理预算", `${"x".repeat(63)} 预算 a`];
+    const ids = new Set<string>();
+    for (const title of titles) {
+      const saved = await save(title);
+      expect(saved.status).toBe("accepted");
+      ids.add(saved.result!.matterId!);
+      expect(saved.result!.slug).toMatch(/^[a-z0-9]+(?:-[a-z0-9]+)*$/);
+    }
+    expect(ids.size).toBe(titles.length);
+    const conflict = await cmd("companion.matter.create", { companionId, title: "Explicit", slug: "q4" });
+    expect(conflict.error?.code).toBe("conflict");
+    const matters = host.repo.companionMatters(companionId);
+    expect(new Set(matters.map((m) => m.slug)).size).toBe(titles.length);
+    for (const m of matters) {
+      expect(readFileSync(join(root, m.fileRelPath), "utf8")).toContain(`Notes for ${m.title}`);
+      expect(m.linkedWorkerIds).toEqual([]);
+    }
+    expect(host.repo.companionTurns(companionId)).toEqual([]);
+    expect(adapter.sessions).toHaveLength(0);
+
+    const matterId = matters[0]!.matterId;
+    const blockingCount = () => host.repo.companionSummary(companionId)?.blockingCount;
+    expect(blockingCount()).toBe(0);
+    await cmd("companion.matter.update", { companionId, matterId, status: "blocked" });
+    expect(blockingCount()).toBe(1);
+    await cmd("companion.matter.resolve", { companionId, matterId });
+    expect(blockingCount()).toBe(0);
+
+    const recovered = join(root, "matters", "q4-3");
+    mkdirSync(recovered, { recursive: true });
+    writeFileSync(join(recovered, "MATTER.md"), "Keep these notes");
+    expect((await save("Q4 计划")).result?.slug).toBe("q4-4");
+    expect(readFileSync(join(recovered, "MATTER.md"), "utf8")).toBe("Keep these notes");
+  });
+
+  it("starts one manual task for a saved matter and continues that same idle task", async () => {
+    const { host, adapter, cmd, agentApp } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    const title = "整理周报";
+    const brief = "请把本周进展整理成一页提纲";
+    const saved = await cmd("companion.matter.create", { companionId, title, notes: brief });
+    const matterId = saved.result!.matterId!;
+    const start = () => cmd("companion.worker.start", { companionId, matterId, title, brief }, "assign-once");
+    const workerId = (await start()).result!.workerId!;
+    expect((await start()).result?.workerId).toBe(workerId);
+    const first = await adapter.waitForSend(1);
+    expect(first.sent[0]!.text).toContain(brief);
+    expect(host.repo.companionWorker(workerId)).toMatchObject({ matterId, title, brief });
+    expect(host.repo.companionWorker(workerId)?.originMessageId).toBeUndefined();
+    expect(host.repo.companionMatter(matterId)?.linkedWorkerIds).toEqual([workerId]);
+    const done = await appFetchCmd(host, agentApp, first.options.env!.RAMULUS_AGENT_TOKEN!, "companion.worker.report", {
+      companionId,
+      workerId,
+      status: "done",
+      summary: "Draft complete",
+    });
+    expect(done.status).toBe(200);
+    first.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => host.repo.companionWorker(workerId)?.status).toBe("idle");
+    const text = "再加上风险提示";
+    const followUp = await cmd("companion.worker.send", { companionId, workerId, text });
+    expect(followUp.result?.workerId).toBe(workerId);
+    expect(host.repo.companionTurn(followUp.result!.turnId!)?.inputPreview).toBe(text);
+    await adapter.waitForSend(1, 2);
+    expect(first.sent[1]!.text).toContain(text);
+    expect(host.repo.companionWorker(workerId)?.matterId).toBe(matterId);
+    expect(host.repo.companionMatter(matterId)?.linkedWorkerIds).toEqual([workerId]);
   });
 
   it("runs >= 2 concurrent Workers in isolated scratch/ dirs, coalesces P2 private_wake, and surfaces Companion nodes in coordinationId DAG", async () => {
@@ -522,6 +773,122 @@ describe("Stage 2 Companion Subsystems (M2A)", () => {
     expect(host.repo.companionSummary(primaryId)?.activeWorkerCount).toBe(0);
     failureWake.emit({ type: "turn.done", status: "completed", message: null });
     void createHash;
+  });
+
+  it("pins Workers to their dispatching turn across queued questions, reports and stops", async () => {
+    const { host, cmd, adapter, agentApp, http } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    const request = await cmd("companion.send", { companionId, text: "Check the entire batch" });
+    const main = await adapter.waitForSend(1);
+    const token = main.options.env!.RAMULUS_AGENT_TOKEN!;
+    const start = async (title: string) => {
+      const response = await appFetchCmd(host, agentApp, token, "companion.worker.start", {
+        companionId,
+        title,
+        brief: "Private input",
+        originMessageId: "forged",
+      });
+      const receipt = (await response.json()) as { status: string; result: { workerId: string } };
+      expect(receipt.status).toBe("accepted");
+      return receipt.result.workerId;
+    };
+    const first = await start("Batch A");
+    const firstSession = await adapter.waitForSend(2);
+    expect(host.repo.companionWorker(first)?.originMessageId).toBe(request.result!.messageId);
+    const progress = await appFetchCmd(host, agentApp, token, "companion.publish", {
+      companionId,
+      opId: "batch-progress",
+      intent: "progress",
+      text: "Checking the second batch",
+    });
+    const { result } = (await progress.json()) as { result: { messageId: string } };
+    await cmd("companion.send", { companionId, text: "Unrelated question", mode: "queue" });
+    const second = await start("Batch B");
+    await adapter.waitForSend(3);
+    const partial = await appFetchCmd(
+      host,
+      agentApp,
+      firstSession.options.env!.RAMULUS_AGENT_TOKEN!,
+      "companion.worker.report",
+      {
+        companionId,
+        workerId: first,
+        status: "partial",
+        summary: "One row checked",
+      },
+    );
+    expect(await partial.json()).toMatchObject({ status: "accepted" });
+    firstSession.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => host.repo.companionWorker(first)?.status).toBe("idle");
+    await cmd("companion.worker.stop", { companionId, workerId: second });
+    const standalone = await cmd("companion.worker.start", { companionId, title: "Manual", brief: "Standalone" });
+    expect(host.repo.companionWorker(standalone.result!.workerId!)?.originMessageId).toBeUndefined();
+    const workers = await http(CompanionRoutes.companionWorkers(companionId));
+    expect(await workers.json()).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ workerId: second, originMessageId: result.messageId, status: "stopped" }),
+        expect.objectContaining({
+          workerId: first,
+          originMessageId: request.result!.messageId,
+          latestProgress: "One row checked",
+          reportSummary: null,
+        }),
+      ]),
+    );
+    expect(host.repo.companionMessages(companionId).messages).toHaveLength(3);
+  });
+
+  it("keeps distinct chat follow-ups attached to their own evidence in a private wake", async () => {
+    const { host, cmd, adapter, agentApp } = await setup();
+    const companionId = host.snapshot().primaryCompanionId!;
+    await cmd("companion.send", { companionId, text: "Watch registrations" });
+    const main = await adapter.waitForSend(1);
+    const launch = await appFetchCmd(host, agentApp, main.options.env!.RAMULUS_AGENT_TOKEN!, "companion.worker.start", {
+      companionId,
+      title: "Registrations",
+      brief: "Private assignment",
+    });
+    const {
+      result: { workerId },
+    } = (await launch.json()) as { result: { workerId: string } };
+    const worker = await adapter.waitForSend(2);
+    const handoff = await appFetchCmd(host, agentApp, main.options.env!.RAMULUS_AGENT_TOKEN!, "companion.publish", {
+      companionId,
+      opId: "watch-started",
+      intent: "answer",
+      text: "Watching registrations",
+    });
+    expect(await handoff.json()).toMatchObject({ status: "accepted" });
+    const questions = ["Morning total?", "Afternoon total?"];
+    for (const text of questions) await cmd("companion.worker.send", { companionId, workerId, text });
+    for (let n = 1; n <= 3; n++) {
+      await adapter.waitForSend(2, n);
+      const reply = await appFetchCmd(
+        host,
+        agentApp,
+        worker.options.env!.RAMULUS_AGENT_TOKEN!,
+        "companion.worker.report",
+        {
+          companionId,
+          workerId,
+          status: "done",
+          summary: "18",
+        },
+      );
+      expect(await reply.json()).toMatchObject({ status: "accepted" });
+      worker.emit({ type: "turn.done", status: "completed", message: null });
+    }
+    main.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 2);
+    const prompt = main.sent[1]!.text;
+    const reports = JSON.parse(prompt.split("\n")[1]!);
+    expect(reports.map((r: { followUp?: string }) => r.followUp)).toEqual([undefined, ...questions]);
+    expect(prompt).not.toContain("Private assignment");
+    expect(host.repo.companionTurns(companionId).find((t) => t.priority === "P2")?.inputPreview).toBe("Registrations");
+    expect(host.repo.companionMessages(companionId).messages.map((m) => m.text)).toEqual([
+      "Watch registrations",
+      "Watching registrations",
+    ]);
   });
 
   it("batches late Worker findings behind a foreground turn without mixing them into the chat prompt", async () => {

@@ -39,6 +39,8 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
     expect(classifyCompanionArtifactPreview({ name: "deck.pptx", mime: "application/octet-stream" })).toBe("pptx");
     expect(classifyCompanionArtifactPreview({ name: "metrics.csv", mime: "text/csv" })).toBe("csv");
     expect(classifyCompanionArtifactPreview({ name: "config.json", mime: "application/json" })).toBe("json");
+    expect(classifyCompanionArtifactPreview({ name: "logs.jsonl", mime: "application/json" })).toBe("code");
+    expect(classifyCompanionArtifactPreview({ name: "events", mime: "application/x-ndjson" })).toBe("code");
     expect(classifyCompanionArtifactPreview({ name: "index.ts", mime: "text/plain" })).toBe("code");
     expect(classifyCompanionArtifactPreview({ name: "archive.bin", mime: "application/octet-stream" })).toBe("binary");
 
@@ -60,7 +62,7 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
 
     const unknownView = buildCompanionFailureView({ status: "unknown", errorText: "Host restarted" });
     expect(unknownView.canCheck).toBe(true);
-    expect(unknownView.canRetry).toBe(true);
+    expect(unknownView.canRetry).toBe(false);
   });
 
   it("finds in-conversation search matches across text, artifacts, and refs", () => {
@@ -188,19 +190,28 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
       /\.dock\.companion-composer-dock\s*>\s*\.dock-in\s*\{[^}]*align-items:\s*stretch;/,
     );
 
-    // 3. Companion composer always defaults to capsule form across Desktop, Tablet, and Mobile (pure-GPU FLIP bloom/fold)
+    // Phones always use the shared compact composer. Tablets fold by height.
     expect(companionComposerTsx).toContain('data-companion-capsule={companionCapsuleEnabled ? "true" : undefined}');
-    expect(companionComposerTsx).toContain("alwaysCompact: true");
+    expect(companionComposerTsx).toContain("alwaysCompact: isMobile");
     expect(companionComposerTsx).toContain("expandOnFocus: false");
     expect(companionComposerTsx).toContain("overflowTarget.scrollWidth > overflowTarget.clientWidth + 1");
     expect(companionStreamCss).toContain(
       '.composer.companion-composer[data-companion-capsule="true"]:not([data-companion-expanded="true"])',
     );
     expect(companionStreamCss).toContain("border-radius: var(--radius-pill);");
-    expect(companionStreamCss).toContain("--companion-col-width: var(--reading-width, 780px);");
     expect(companionStreamCss).toContain('.companion-talk-stage[data-empty="true"]');
+    // The dock and transcript share the pane's measure even for wide/full reading
+    // preferences. A separate resting width would move both edges on expansion.
     expect(companionStreamCss).toMatch(
-      /\.composer\.companion-composer\[data-companion-capsule="true"\]:not\(\[data-companion-expanded="true"\]\)\s*\{[^}]*width:\s*100%;[^}]*max-width:\s*var\(--companion-capsule-max-w\);/,
+      /\.companion-stream-inner,\s*\.dock\.companion-composer-dock > \.dock-in\s*\{[^}]*max-width: var\(--companion-col-width\);/,
+    );
+    expect(companionStreamCss).toContain("--companion-measure: var(--reading-width, 780px)");
+    expect(companionStreamCss).toContain("--companion-col-width: min(var(--companion-measure), 100cqi");
+    expect(companionStreamCss).not.toMatch(
+      /\.companion-composer\[data-companion-capsule="true"\](?::not\(\[data-companion-expanded="true"\]\))?\s*\{[^}]*max-width:/,
+    );
+    expect(companionStreamCss).toMatch(
+      /@container pane \(max-width: 520px\)\s*\{\s*\.composer\.companion-composer[^}]*grid-template-areas:\s*"editor editor"\s*"add actions"/,
     );
     expect(companionCapsuleMotionTs).toContain("translate3d(");
     expect(companionCapsuleMotionTs).not.toContain("borderRadius:");
@@ -210,6 +221,30 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
       /\.companion-msg-side-tools,\s*\.companion-msg-side-meta\s*\{[^}]*position:\s*absolute;/,
     );
     expect(companionStreamCss).toContain("@container pane (max-width: 540px)");
+  });
+
+  it("keeps the compact draft marker exclusive to Workbench", () => {
+    const shared = readFileSync(resolve(import.meta.dirname, "../styles/rich.css"), "utf8");
+    const companion = readFileSync(resolve(import.meta.dirname, "companion-stream.css"), "utf8");
+    expect(shared).toContain(".composer:where(:not(.companion-composer))");
+    expect(companion).not.toMatch(/data-has-draft[^{}]*data-composer-add[^{}]*::after/);
+    expect(shared).toContain(".attach-badge");
+  });
+
+  it("shares a bubble width across speakers, quoted replies and recovery actions", () => {
+    const css = readFileSync(resolve(import.meta.dirname, "companion-stream.css"), "utf8");
+    for (const selector of [
+      "companion-msg-user-bubble",
+      "companion-msg-bubble",
+      "companion-msg-quote-chip",
+      "companion-outbox-recovery",
+    ]) {
+      const rule = new RegExp(`^\\.${selector}\\s*\\{([^}]*)\\}`, "m").exec(css)?.[1];
+      expect(rule, selector).toContain("max-width: var(--companion-bubble-width)");
+    }
+    expect(css).toContain("--companion-measure: 816px");
+    expect(css).toContain("--companion-bubble-width: min(74%, 604px)");
+    expect(css).toContain("--companion-bubble-width: min(76%, 760px)");
   });
 
   it("keeps the Companion file sub-tabs balanced when only Files and Artifacts are present", () => {

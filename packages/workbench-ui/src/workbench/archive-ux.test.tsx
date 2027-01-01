@@ -1,10 +1,11 @@
 import { createHostStore } from "@ramulus/client";
 import type { Agent, ExecutorInfo } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient, FIXTURE_SHOWCASE_AGENT } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
+import { selectWorktrees } from "../shell/navigation.test-support.ts";
 import { formatChordText, isMacPlatform } from "../state/shortcuts.ts";
 import { Workbench } from "../Workbench.tsx";
 import { agentMenuItems } from "./actions.tsx";
@@ -101,6 +102,11 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
     const exportChat = runningItems.find((it) => it.label === i18n.t("agent.menu.exportCopy"));
     expect(runningItems.some((it) => it.label === i18n.t("agent.stop"))).toBe(false);
     expect(archiveIdx).toBeGreaterThan(-1);
+    for (const surface of ["sidebar", "hub", "tab", "topbar"] as const) {
+      const items = agentMenuItems(fakeApi, running, { surface });
+      expect(items.filter((item) => item.icon === "archive")).toHaveLength(1);
+      expect(items.findIndex((item) => item.icon === "archive")).toBeLessThan(items.findIndex((item) => item.preview));
+    }
     expect(runningItems[archiveIdx]?.disabled).toBeFalsy();
     expect(runningItems[archiveIdx]?.sub).toBe(i18n.t("agent.archiveSubActive"));
     // Identity actions stay directly available while work is running.
@@ -140,6 +146,7 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       await waitFor(() => expect(document.querySelectorAll(".mob-agent-card").length).toBeGreaterThan(0));
 
+      await selectWorktrees();
       // 1. Mobile Workbench Hub keeps cards minimal (no inline archive button clutter), exposing Archive via card context menu / swipe tray
       expect(document.querySelector('.mob-agent-card [data-act="agent-archive"]')).toBeNull();
       const firstCardMain = document.querySelector<HTMLButtonElement>(".mob-agent-card .mob-agent-main");
@@ -157,7 +164,10 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
       if (hubScrim) fireEvent.click(hubScrim);
       await waitFor(() => expect(document.querySelector('[role="menuitem"]')).toBeNull());
 
-      // 2. Open the running showcase Agent into Mobile Detail view
+      // 2. Check the same Agent in Threads, which offers one-tap Archive in the detail header.
+      fireEvent.click(screen.getByRole("button", { name: "工作台视图 · 工作树" }));
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /^对话/ }));
+      await screen.findByRole("button", { name: "工作台视图 · 对话" });
       const showcaseAgent = store.getState().agents.find((a) => a.id === FIXTURE_SHOWCASE_AGENT);
       expect(showcaseAgent?.state).toBe("running");
       const showcaseCardMain = [...document.querySelectorAll<HTMLButtonElement>(".mob-agent-main")].find((btn) =>
@@ -166,9 +176,11 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
       expect(showcaseCardMain).toBeTruthy();
       if (showcaseCardMain) fireEvent.click(showcaseCardMain);
 
-      // 3. Mobile Detail topbar stays minimal (Archive lives inside the "..." action menu and title long-press)
+      // 3. Threads puts Archive next to More and keeps it in both accessible menus.
       await waitFor(() => expect(document.querySelector('.mob-top[data-mode="detail"]')).not.toBeNull());
-      expect(document.querySelector('.mob-top[data-mode="detail"] [data-act="agent-archive"]')).toBeNull();
+      const quickArchive = document.querySelector('.mob-top[data-mode="detail"] [data-act="agent-archive"]');
+      expect(quickArchive?.getAttribute("aria-label")).toBe("归档");
+      expect(quickArchive?.getAttribute("data-tip")).toContain("会先停止");
       const detailMoreBtn = document.querySelector<HTMLButtonElement>(
         '.mob-top[data-mode="detail"] .mob-top-actions [aria-haspopup="menu"]',
       );
@@ -240,6 +252,7 @@ describe("Agent archive UX across Mobile H5, tabs, and conversation window", () 
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await selectWorktrees();
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       await waitFor(() => expect(document.querySelector(".conv")).not.toBeNull());
 

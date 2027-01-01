@@ -11,8 +11,10 @@ import {
 import { inspectBinaryProvenanceAndVersion, inspectNativeEnvironment } from "../software/provenance.ts";
 import type { AdapterOptions } from "../types.ts";
 import { AgentError, errorMessage } from "./errors.ts";
+import { IsolationError } from "./isolation-links.ts";
 import { redact } from "./json.ts";
-import { resolveAgentLaunch, runCommand } from "./process.ts";
+import { RpcTimeoutError } from "./jsonrpc.ts";
+import { nativeStartupTimeoutMs, resolveAgentLaunch, runCommand } from "./process.ts";
 
 type LoginState = "ready" | "partial" | "needs-login" | "unknown" | "error";
 
@@ -40,12 +42,19 @@ export interface ProbeSpec extends AdapterOptions {
   login?: (binary: string, env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<LoginState | ProbeLoginReport>;
   /** Explicit version override (skips `<binary> --version`, e.g. for `npx`/`uvx` wrappers). */
   staticVersion?: string | null;
+  /** Inventory may use installed metadata but must not start the CLI just for its version. */
+  skipVersionCommand?: boolean;
   /** Defer an expensive second cold start if the protocol reports the installed CLI version. */
   preferHandshakeVersion?: boolean;
   versionTimeoutMs?: number;
   loginTimeoutMs?: number;
   /** Read the model catalog (handshake only, no model calls). */
   models?: (binary: string, env: NodeJS.ProcessEnv, signal?: AbortSignal) => Promise<ModelOption[]>;
+}
+
+export function probeLoginTimeoutMs(requested?: number): number {
+  const base = requested ?? 12_000;
+  return Math.max(base, nativeStartupTimeoutMs(base));
 }
 
 const VERSION_PATTERN = /(?<!\d)\d+\.\d+(?:\.\d+)?(?:[-+][\w.]+)?/;
@@ -83,6 +92,8 @@ function discoveryFailure(executor: ExecutorId, detail: string): string {
   return redact(stripAnsiEscapes(detail)).slice(0, 240);
 }
 
+class ProbeTimeout extends Error {}
+
 function withScopedTimeout<T>(
   fn: (signal: AbortSignal) => Promise<T>,
   ms: number,
@@ -97,8 +108,8 @@ function withScopedTimeout<T>(
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<never>((_, fail) => {
     timer = setTimeout(() => {
+      fail(new ProbeTimeout(`${what} timed out after ${ms} ms`));
       controller.abort();
-      fail(new Error(`${what} timed out after ${ms} ms`));
     }, ms);
     timer.unref?.();
   });
@@ -165,10 +176,12 @@ export async function probeCli(spec: ProbeSpec): Promise<Readiness> {
     spec.staticVersion !== undefined
       ? spec.staticVersion
       : (metadataVersion ?? (launch.source === "managed" && launch.version ? launch.version : null));
-  const needsVersionExec = spec.staticVersion === undefined && !knownVersion;
+  const needsVersionExec = !spec.skipVersionCommand && spec.staticVersion === undefined && !knownVersion;
 
   const versionTimeoutMs = spec.versionTimeoutMs ?? 15_000;
-  const loginTimeoutMs = spec.loginTimeoutMs ?? 12_000;
+  // An adapter may have captured its timeout before the Windows retry scope.
+  // Re-evaluate the outer cap so the native handshake can use the retry budget.
+  const loginTimeoutMs = probeLoginTimeoutMs(spec.loginTimeoutMs);
   const deadline = Date.now() + Math.max(versionTimeoutMs, loginTimeoutMs);
   const checkVersion = (timeoutMs: number) =>
     runCommand(binary, ["--version"], { env, timeoutMs, ...(signal ? { signal } : {}) });
@@ -179,10 +192,13 @@ export async function probeCli(spec: ProbeSpec): Promise<Readiness> {
     ? await withScopedTimeout((stepSignal) => loginFn(binary, env, stepSignal), loginTimeoutMs, "login status", signal)
         .then(normalizeLoginReport)
         .catch((error: unknown): ProbeLoginReport => {
+          // Older clients validate a closed probeFailure enum. Like a binary
+          // lookup failure, preflight has no protocol failure to report.
+          if (error instanceof IsolationError) return { state: "error", message: error.message };
           if (error instanceof AgentError && error.code === "auth_required") return { state: "needs-login" };
           return {
             state: "error",
-            probeFailure: "handshake",
+            probeFailure: error instanceof ProbeTimeout || error instanceof RpcTimeoutError ? "timeout" : "handshake",
             message: `${spec.name} readiness handshake failed: ${redact(errorMessage(error)).slice(0, 240)}`,
           };
         })
@@ -193,7 +209,13 @@ export async function probeCli(spec: ProbeSpec): Promise<Readiness> {
   const handshakeVersion = report.version ? parseVersion(report.version) : null;
   const remaining = Math.min(versionTimeoutMs, deadline - Date.now());
   const fallback =
-    needsVersionExec && spec.preferHandshakeVersion && !handshakeVersion && !report.probeFailure && remaining > 0;
+    needsVersionExec &&
+    spec.preferHandshakeVersion &&
+    !handshakeVersion &&
+    !signal?.aborted &&
+    report.state !== "error" &&
+    !report.probeFailure &&
+    remaining > 0;
   const versionResult = await (concurrentVersion ?? (fallback ? checkVersion(remaining) : null));
 
   if (signal?.aborted) return { ...base, status: "error", binary, provenance, message: "Probe cancelled" };
@@ -204,7 +226,11 @@ export async function probeCli(spec: ProbeSpec): Promise<Readiness> {
       const timedOut = versionResult.failure === "timed out";
       if (
         timedOut &&
-        (handshakeVersion || report.capabilities || report.models?.length || report.state === "needs-login")
+        (handshakeVersion ||
+          report.capabilities ||
+          report.models?.length ||
+          report.state === "needs-login" ||
+          (spec.preferHandshakeVersion && report.state === "ready" && report.auth?.state === "authenticated"))
       ) {
         // The protocol itself proved that the binary runs. Keep its auth and catalog.
         parsedVersion = null;

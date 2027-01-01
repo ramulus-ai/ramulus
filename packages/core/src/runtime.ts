@@ -3,10 +3,10 @@
 import { z } from "zod";
 import { VaultSecurityLevel } from "./accounts.ts";
 
-export const ManagedRuntimeId = z.enum(["bun", "uv", "rg", "git", "ffmpeg"]);
+export const ManagedRuntimeId = z.enum(["bun", "uv", "rg", "jq", "git", "ffmpeg"]);
 export type ManagedRuntimeId = z.infer<typeof ManagedRuntimeId>;
 
-export const MANAGED_RUNTIME_IDS: readonly ManagedRuntimeId[] = ["bun", "uv", "rg", "git", "ffmpeg"] as const;
+export const MANAGED_RUNTIME_IDS: readonly ManagedRuntimeId[] = ManagedRuntimeId.options;
 
 export const RuntimeSource = z.enum(["bundled", "managed", "system", "override", "missing"]);
 export type RuntimeSource = z.infer<typeof RuntimeSource>;
@@ -19,7 +19,7 @@ export type RuntimeMirrorPreset = z.infer<typeof RuntimeMirrorPreset>;
 
 export const RuntimeStatusEntry = z.object({
   id: ManagedRuntimeId,
-  /** Primary executable name (e.g. "bun", "uv", "rg", "git", "ffmpeg"). */
+  /** Primary executable name (e.g. "bun", "uv", "rg", "jq", "git", "ffmpeg"). */
   command: z.string().min(1),
   /** Secondary shim aliases exposed in `<dataDir>/runtimes/bin` (e.g. `["bunx", "npx"]`, `["uvx"]`). */
   aliases: z.array(z.string()).default([]),
@@ -124,6 +124,8 @@ export type SystemDoctorReport = z.infer<typeof SystemDoctorReport>;
 
 export const RuntimeInstallInput = z.object({
   runtimeId: ManagedRuntimeId,
+  /** Skip a queued install if another source has become usable since discovery. */
+  ifNeeded: z.boolean().optional(),
   mirror: RuntimeMirrorPreset.optional(),
   force: z.boolean().optional(),
 });
@@ -169,6 +171,8 @@ export function inferManagedRuntimeForCommand(command: string): ManagedRuntimeId
     case "rg":
     case "ripgrep":
       return "rg";
+    case "jq":
+      return "jq";
     case "git":
       return "git";
     case "ffmpeg":
@@ -183,6 +187,7 @@ export const SystemDoctorRoutes = {
   doctor: "/api/system/doctor",
   installRuntime: "/api/system/runtime/install",
   cliStatus: "/api/system/cli",
+  nativeCli: "/api/system/cli/native",
   cliInstall: "/api/system/cli/install",
   cliUninstall: "/api/system/cli/uninstall",
 } as const;

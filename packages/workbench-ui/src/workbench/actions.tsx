@@ -25,11 +25,18 @@ import {
   type WorkspaceArchiveBlocker,
 } from "@ramulus/core";
 import { resolveLocalePreference } from "@ramulus/i18n/runtime";
+import { canEndComputerSession, endSession } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
 import { agentCopyItems, agentNativeCopyItem, entityCopyItems, entityUri } from "../model/entity-copy.ts";
-import { findWorktreeParent, resolveLatestCoordinationId, resolveParentAgentId } from "../model/tree.ts";
+import { readComposerMemory } from "../model/host-composer-memory.ts";
+import {
+  findWorktreeParent,
+  resolveLatestCoordinationId,
+  resolveParentAgentId,
+  subagentOrderKey,
+} from "../model/tree.ts";
 import { copyClientText } from "../platform-io.ts";
 import {
   DRAFT_PREFIX,
@@ -40,22 +47,38 @@ import {
 } from "../shell/api.ts";
 import { currentFormTier, currentStageSplitCapability, getShellFormTier } from "../shell/context.ts";
 import { buildDeviceEnvironment, getInputModality } from "../shell/environment.ts";
+import { findExecutorByRawKey, resolvePreferredModelConfig } from "../state/composer-memory.ts";
 import { type DraftMaterial, revokeDraftMaterialUrls } from "../state/draft-store.ts";
+import { NATIVE_EXECUTOR_NAMES } from "../state/executor-names.ts";
 import { allKeys, findPane, focusedPane, panes } from "../state/layout.ts";
 import { primaryChord } from "../state/shortcuts.ts";
 import { composerOf, defaultBrowserTab, newId } from "../state/ui-store.ts";
+import { workbenchView } from "../state/workbench-view.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "./AgentPicker.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
 import type { ChatExportFormat } from "./export-chat.ts";
-import { agentKey, browserKey, computerKey, contextKey, graphKey, termKey, wsAndRest, wtDiffKey } from "./keys.ts";
+import {
+  agentKey,
+  browserKey,
+  computerKey,
+  contextKey,
+  devicesKey,
+  graphKey,
+  termKey,
+  wsAndRest,
+  wtDiffKey,
+} from "./keys.ts";
 import { openLinkProjectDialog } from "./LinkProjectDialog.tsx";
-import { buildAgentAuthMenuItems, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
+import { agentAccountMenuItem, resolveAgentAuthFromApi } from "./model/agent-auth.ts";
+import { sidebarAgentWorktrees } from "./model/agent-ownership.ts";
+import { requestConversationJump } from "./model/conversation-jump.ts";
 import { usePendingForks } from "./model/pending-forks.ts";
-import { agentContainerKey, promoteIdInOrder } from "./model/sidebar-order.ts";
-import { displayTerminalTitle, getTerminalRuntime } from "./model/terminal.ts";
+import { promoteIdInOrder } from "./model/sidebar-order.ts";
+import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
 import { browserLocation } from "./model/web-links.ts";
+import { newTeamTab } from "./teams/sessions.ts";
 
 // Per-entity in-flight guards prevent duplicate menu/shortcut mutations on high-RTT remote links.
 const inFlightAgentStop = new Set<string>();
@@ -88,6 +111,17 @@ export function currentWs(api: ShellApi, paneId?: string): string | null {
   return work.find((w) => w.primary)?.id ?? work[0]?.id ?? usable[0]?.id ?? s.workspaces[0]?.id ?? null;
 }
 
+/** Opening a session from a list starts at the latest reply. Tab focus keeps the reader's place. */
+export function openListedTab(api: ShellApi, key: string, options?: { paneId?: string; forceWorkspace?: boolean }) {
+  const enter =
+    key.startsWith("agent:") &&
+    (api.activeKey() !== key || (getShellFormTier(api) === "mobile" && api.ui.getState().mobileView === "hub"));
+  api.openTab(key, { dest: "workbench", ...options });
+  // openTab resolves workspace and split routing synchronously. Only the
+  // destination pane should consume this request if both show the same chat.
+  if (enter) requestConversationJump({ agentId: key.slice(6), latestInPane: api.group().focus });
+}
+
 /**
  * Deterministically switches the Workbench to `workspaceId`:
  * 1. Restores the workspace's focused (or first) usable tab belonging to `workspaceId`,
@@ -111,20 +145,20 @@ export function switchWorkspace(api: ShellApi, workspaceId: string): void {
     return true;
   };
 
-  if (uiState.inspectedWorktreeId !== null) {
-    api.ui.getState().set(() => ({ inspectedWorktreeId: null }));
+  if (uiState.inspectedWorktree !== null) {
+    api.ui.getState().set(() => ({ inspectedWorktree: null }));
   }
 
   if (storedGroup) {
     const focused = focusedPane(storedGroup);
     const focusedKey = focused.tabs[focused.act] ?? null;
     if (isUsableTabForTarget(focusedKey)) {
-      api.openTab(focusedKey, { dest: "workbench", forceWorkspace: true });
+      openListedTab(api, focusedKey, { forceWorkspace: true });
       return;
     }
     const ownTab = allKeys(storedGroup).find(isUsableTabForTarget);
     if (ownTab) {
-      api.openTab(ownTab, { dest: "workbench", forceWorkspace: true });
+      openListedTab(api, ownTab, { forceWorkspace: true });
       return;
     }
   }
@@ -133,7 +167,7 @@ export function switchWorkspace(api: ShellApi, workspaceId: string): void {
     .filter((a) => a.workspaceId === workspaceId && !a.archived && !a.parentId)
     .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt - a.updatedAt)[0];
   if (primaryAgent) {
-    api.openTab(agentKey(primaryAgent.id), { dest: "workbench", forceWorkspace: true });
+    openListedTab(api, agentKey(primaryAgent.id), { forceWorkspace: true });
     return;
   }
 
@@ -154,6 +188,10 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
   return {
     newAgent(ws, opts) {
       const explicitPaneId = opts?.paneId;
+      if (ws === undefined && api.ui.getState().dest === "workbench") {
+        const pane = explicitPaneId ? findPane(api.group(), explicitPaneId) : undefined;
+        if (newTeamTab(api, pane ? (pane.tabs[pane.act] ?? null) : api.activeKey(), explicitPaneId)) return;
+      }
       const target = ws ?? currentWs(api, explicitPaneId);
       if (!target) {
         api.actions.addWorkspace();
@@ -184,6 +222,19 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
         stayInMountedGroup && targetPane
           ? { dest: "workbench" as const, paneId: targetPane.id }
           : { dest: "workbench" as const, forceWorkspace: true };
+      if (opts?.blank) {
+        // Handoff recovery must not focus another draft or consume its workspace stash.
+        const key = draftKey(target);
+        uiState.set((s) => ({
+          comp: {
+            ...s.comp,
+            [key]: { ...composerOf(s, key), workspaceId: target, accountChoice: null, reviewedDefault: null },
+          },
+        }));
+        api.openTab(key, openOpts);
+        focusOpenedDraft(key);
+        return;
+      }
       const isNonEmptyNewDraft = (key: string) =>
         key.startsWith(DRAFT_PREFIX) &&
         ((uiState.drafts[key] ?? "").trim().length > 0 ||
@@ -198,6 +249,49 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
       // to a different split pane or clone another pane's draft key into an empty split pane.
       const paneNewTabs = targetPane ? targetPane.tabs.filter(matchesTargetDraft) : [];
       const groupNewTabs = existingGroup ? allKeys(existingGroup).filter(matchesTargetDraft) : [];
+
+      if (opts?.executor) {
+        const exec = findExecutorByRawKey(
+          api.host.executorsForWorkspace?.(target) ?? hostState.executors,
+          opts.executor,
+        );
+        if (!exec) {
+          api.overlays.toast(t("keys.agentUnavailable", { name: NATIVE_EXECUTOR_NAMES[opts.executor] }), {
+            kind: "err",
+          });
+          return;
+        }
+        // Never retarget another draft or restore an unrelated stashed prompt into this one.
+        const existing = paneNewTabs.find((key) => uiState.comp[key]?.executor === exec.id && !isNonEmptyNewDraft(key));
+        if (existing) {
+          api.openTab(existing, openOpts);
+          focusOpenedDraft(existing);
+          return;
+        }
+        const key = draftKey(target);
+        const { model, effort, fast } = resolvePreferredModelConfig({
+          prefs: readComposerMemory(api, target),
+          exec,
+          workspaceId: target,
+        });
+        uiState.set((s) => ({
+          comp: {
+            ...s.comp,
+            [key]: {
+              ...composerOf(s, key),
+              workspaceId: target,
+              executor: exec.id,
+              executorTouched: true,
+              model,
+              effort,
+              fast,
+            },
+          },
+        }));
+        api.openTab(key, openOpts);
+        focusOpenedDraft(key);
+        return;
+      }
 
       // Already focused on an empty New Agent draft in the target pane -> focus composer instead of spawning clutter.
       // When switching from another workspace or destination (`!stayInMountedGroup`), always commit `openTab` so `ws`/`dest` actually switch.
@@ -239,6 +333,8 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
               [key]: {
                 ...composerOf(s, key),
                 workspaceId: target,
+                accountChoice: stash.accountChoice ?? null,
+                reviewedDefault: stash.reviewedDefault ?? null,
                 suite: stash.suite ?? null,
                 profile: stash.profile ?? null,
                 orchTouched: Boolean(stash.suite || stash.profile),
@@ -267,6 +363,8 @@ export function createWorkbenchActions(api: ShellApi): WorkbenchActions {
                     [key]: {
                       ...curComp,
                       mode: "agent",
+                      accountChoice: null,
+                      reviewedDefault: null,
                       suite: null,
                       profile: null,
                       orchTouched: false,
@@ -549,17 +647,20 @@ async function exportAgentConversation(api: ShellApi, agent: Agent, format: Chat
   const t = api.t;
   try {
     let hostState = api.host.getState();
-    let conv = hostState.conversations[agent.id];
-    if (!conv || conv.status !== "ready") {
+    let loaded = hostState.conversations[agent.id];
+    if (!loaded || loaded.status !== "ready") {
       await api.host.loadConversation(agent.id);
       hostState = api.host.getState();
-      conv = hostState.conversations[agent.id];
+      loaded = hostState.conversations[agent.id];
     }
-    if (!conv || conv.status !== "ready") {
-      const msg = conv?.error ?? t("error.generic");
+    if (!loaded || loaded.status !== "ready") {
+      const msg = loaded?.error ?? t("error.generic");
       api.overlays.toast(t("chat.exportFailed", { message: msg }), { kind: "err" });
       return false;
     }
+    const { exportConversation, readConversationForExport } = await import("./export-chat.ts");
+    const locale = resolveLocalePreference(api.ui.getState().prefs.locale);
+    const conv = await readConversationForExport(api.host.client, agent.id, loaded, locale);
     const latestAgent = hostState.agents.find((x) => x.id === agent.id) ?? agent;
     const ws = hostState.workspaces.find((w) => w.id === latestAgent.workspaceId);
     const genuiDocs = new Map<string, GenuiSurfaceDocument>();
@@ -590,18 +691,18 @@ async function exportAgentConversation(api: ShellApi, agent: Agent, format: Chat
         );
       }
     }
-    const { exportConversation } = await import("./export-chat.ts");
     const { file } = await exportConversation(format, {
       agent: latestAgent,
       workspaceName: ws?.name ?? null,
       turns: conv.turns,
       items: conv.items,
-      locale: resolveLocalePreference(api.ui.getState().prefs.locale),
+      locale,
       ...(genuiDocs.size > 0 ? { genuiDocs } : {}),
     });
     api.overlays.toast(t("chat.exportDone", { file }), { kind: "ok" });
     return true;
   } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") return false;
     api.overlays.toast(t("chat.exportFailed", { message: formatUserError(err, t) }), { kind: "err" });
     return false;
   }
@@ -769,6 +870,7 @@ export function openAgentDraftWithContext(
     paneId?: string;
     forceNew?: boolean;
     stayInPlace?: boolean;
+    pluginCreation?: { hostId: string; dataEpoch: string } | undefined;
     focus?: boolean;
     guidanceScenario?: GuidanceScenario | null;
     browserSessionId?: string | null;
@@ -798,6 +900,7 @@ export function openAgentDraftWithContext(
         }
       : s.draftMaterials;
     const hasBinding =
+      opts?.pluginCreation !== undefined ||
       opts?.guidanceScenario !== undefined ||
       opts?.browserSessionId !== undefined ||
       opts?.computerSessionId !== undefined;
@@ -807,6 +910,9 @@ export function openAgentDraftWithContext(
           [key]: {
             ...composerOf(s, key),
             workspaceId,
+            ...(opts?.pluginCreation
+              ? { pluginCreation: { ...opts.pluginCreation, tab: key, address: workspaceId } }
+              : {}),
             ...(opts?.guidanceScenario !== undefined ? { guidanceScenario: opts.guidanceScenario } : {}),
             ...(opts?.browserSessionId !== undefined ? { browserSessionId: opts.browserSessionId } : {}),
             ...(opts?.computerSessionId !== undefined ? { computerSessionId: opts.computerSessionId } : {}),
@@ -1093,7 +1199,7 @@ function bringToCompanionMenuItems(
       {
         label: `${api.t("companion.ws.mention")} · ${only.name}`,
         icon: "companion",
-        run: () => opts.onPick(only.companionId),
+        run: () => api.requestCompanionPreview(() => opts.onPick(only.companionId)),
       },
     ];
   }
@@ -1103,7 +1209,7 @@ function bringToCompanionMenuItems(
     sorted.map((c) => ({
       label: c.name,
       icon: "companion" as const,
-      run: () => opts.onPick(c.companionId),
+      run: () => api.requestCompanionPreview(() => opts.onPick(c.companionId)),
     })),
   );
 }
@@ -1163,6 +1269,7 @@ export function agentMenuItems(
       if (inFlightAgentPin.has(a.id)) return;
       inFlightAgentPin.add(a.id);
       const nextPinned = !a.pinned;
+      const view = workbenchView(api.ui.getState());
       void runCommand(api.host, "agent.pin", { agentId: a.id, pinned: nextPinned })
         .then((r) => {
           if (r.error) {
@@ -1170,9 +1277,13 @@ export function agentMenuItems(
             return;
           }
           if (nextPinned) {
-            const allAgents = api.host.getState().agents;
-            const hasParentInTree = Boolean(a.parentId && allAgents.some((x) => x.id === a.parentId));
-            const ck = agentContainerKey(a.workspaceId, a.parentId, hasParentInTree);
+            const { agents, workspaces } = api.host.getState();
+            const ck =
+              a.parentId && agents.some((x) => x.id === a.parentId)
+                ? subagentOrderKey(view, a.parentId)
+                : view === "threads" && ws
+                  ? `p:${ws.projectId}`
+                  : `w:${sidebarAgentWorktrees(agents, workspaces).get(a.id) ?? a.workspaceId}`;
             api.ui.getState().set((s) => {
               const promoted = promoteIdInOrder(s.prefs.sidebarOrder.agents[ck], a.id);
               if (!promoted) return {};
@@ -1282,15 +1393,8 @@ export function agentMenuItems(
       }
     : null;
 
-  const agentAuth = !isSubagent ? resolveAgentAuthFromApi(api, a) : null;
-  const authItem: MenuItem | null = agentAuth?.canSwitch
-    ? {
-        label: t("newAgent.authOverride"),
-        icon: "key",
-        r: agentAuth.menuSummary,
-        submenu: () => buildAgentAuthMenuItems(api, a, agentAuth),
-      }
-    : null;
+  const authItem =
+    isDetailedSurface && !isSubagent ? agentAccountMenuItem(api, a, resolveAgentAuthFromApi(api, a)) : null;
 
   const stopItem: MenuItem | null =
     !isSidebar && !isSubagent && isActiveAgentState(a.state)
@@ -1329,6 +1433,7 @@ export function agentMenuItems(
       ...(parentItem ? [parentItem] : []),
       renameItem,
       pinItem,
+      archiveItem,
       { sep: true },
       ...identity,
       { sep: true },
@@ -1340,9 +1445,7 @@ export function agentMenuItems(
         run: () => void copyAgentContext(api, a),
       },
       agentExportMenuItem(api, a),
-      { sep: true },
-      ...(stopItem ? [stopItem] : []),
-      archiveItem,
+      ...(stopItem ? [{ sep: true as const }, stopItem] : []),
     ];
   }
 
@@ -1380,12 +1483,13 @@ export function agentMenuItems(
     ...(parentItem ? [parentItem] : []),
     pinItem,
     renameItem,
+    archiveItem,
     { sep: true },
     ...identity,
     { sep: true },
     forkItem,
     ...collaborateEntry,
-    ...(isDetailedSurface && authItem ? [authItem] : []),
+    ...(authItem ? [authItem] : []),
     ...(isDetailedSurface && autoResumeItem ? [autoResumeItem] : []),
     ...bringToCompanionEntry,
     { sep: true },
@@ -1393,9 +1497,7 @@ export function agentMenuItems(
       ...(from?.paneId ? { paneId: from.paneId } : {}),
       foldedNativeAction: isSidebar ? agentNativeCopyItem(api, a) : undefined,
     }),
-    { sep: true },
-    ...(stopItem ? [stopItem] : []),
-    archiveItem,
+    ...(stopItem ? [{ sep: true as const }, stopItem] : []),
   ];
 }
 
@@ -1581,6 +1683,12 @@ export function workspaceMenuItems(api: ShellApi, w: Workspace): MenuItem[] {
           },
         ]
       : []),
+    { sep: true },
+    {
+      label: t("mobileTools.title"),
+      icon: "phone",
+      run: () => api.openTab(devicesKey(source?.key ?? "local"), { dest: "workbench" }),
+    },
     ...(mentionWsInCompanion.length ? [{ sep: true as const }, ...mentionWsInCompanion] : []),
     ...(isDerivedWorktree && archiveRow ? [{ sep: true as const }, archiveRow] : []),
   ]);
@@ -1793,10 +1901,44 @@ export function deviceCapabilityReason(
     : false;
 }
 
+export function hostAliasEditor(api: ShellApi, source: HostSourceSummary | undefined) {
+  if (!source || source.local) return null;
+  const t = api.t;
+  const setAlias =
+    api.host.directory?.setAlias?.bind(api.host.directory) ??
+    api.platform.remoteHosts?.setAlias?.bind(api.platform.remoteHosts);
+  if (!setAlias) return null;
+  return () =>
+    formDialog(api.overlays, {
+      title: t("host.detail.editAlias"),
+      sub: source.name,
+      ok: t("common.save"),
+      fields: [
+        {
+          id: "alias",
+          label: t("host.detail.aliasLabel"),
+          placeholder: t("host.detail.aliasPlaceholder"),
+          value: source.alias ?? "",
+          maxLength: 80,
+          optional: true,
+          help: t("host.detail.aliasResetHint"),
+        },
+      ],
+      submit: async ({ alias }) => {
+        const next = alias?.trim() || null;
+        if (next === (source.alias ?? null)) return null;
+        await setAlias(source.key, next);
+        api.overlays.toast(t(next ? "host.detail.aliasSaved" : "host.detail.aliasCleared"), { kind: "ok" });
+        return null;
+      },
+    });
+}
+
 export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: readonly Project[]): MenuItem[] {
   const t = api.t;
   const source = api.host.directory?.sourceForProject(p.id);
   const noManagement = deviceCapabilityReason(t, source, requiredDeviceManagementCapability("project.rename"));
+  const editAlias = p.personal && hostAliasEditor(api, source);
   const deleteTargets = (memberProjects?.length ? memberProjects : [p]).filter((mp) => !mp.personal);
   const deleteBlocked =
     deleteTargets
@@ -1828,10 +1970,11 @@ export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: rea
       icon: "info",
       run: () => api.openTab(`project:${p.id}`, { dest: "workbench", beside: true }),
     },
+    ...(editAlias ? [{ label: t("host.detail.editAlias"), icon: "server" as const, run: editAlias }] : []),
     { sep: true },
     ...entityCopyItems(api, { kind: "project", projectId: p.id }),
     { sep: true },
-    ...(!p.personal
+    ...(!p.personal && workbenchView(api.ui.getState()) === "worktrees"
       ? [
           {
             label: t("wt.disc.menu"),
@@ -1860,7 +2003,7 @@ export function projectMenuItems(api: ShellApi, p: Project, memberProjects?: rea
       },
     },
     {
-      label: t("common.rename"),
+      label: t(p.personal ? "project.renameTitle" : "common.rename"),
       icon: "edit",
       disabled: noManagement,
       run: () =>
@@ -1899,8 +2042,7 @@ function resolveTerminalRecord(
 } {
   const tab = api.ui.getState().terms[localId];
   const hostTerms = api.host.getState().terminals ?? [];
-  const hostTerm =
-    hostTerms.find((x) => x.id === (tab?.terminalId ?? localId)) ?? hostTerms.find((x) => x.id === localId);
+  const hostTerm = hostTerms.find((x) => x.id === (tab ? tab.terminalId : localId));
   const terminalId = tab?.terminalId ?? hostTerm?.id ?? null;
   const workspaceId = tab?.workspaceId ?? hostTerm?.workspaceId ?? null;
   return { tab, hostTerm, terminalId, workspaceId };
@@ -1943,7 +2085,7 @@ export function renameTerminal(api: ShellApi, localId: string) {
   });
 }
 
-function splitNewTerminal(api: ShellApi, workspaceId?: string | null) {
+function splitNewTerminal(api: ShellApi, workspaceId?: string | null, paneId?: string) {
   const target = workspaceId ?? currentWs(api);
   if (!target) {
     api.actions.addWorkspace();
@@ -1958,34 +2100,43 @@ function splitNewTerminal(api: ShellApi, workspaceId?: string | null) {
   api.ui
     .getState()
     .set((s) => ({ terms: { ...s.terms, [id]: { workspaceId: target, title: null, terminalId: null } } }));
-  api.openTab(`term:${id}`, { dest: "workbench", split: "right" });
+  api.openTab(`term:${id}`, { dest: "workbench", split: "right", ...(paneId ? { paneId } : {}) });
 }
 
-export function restartTerminalTab(api: ShellApi, localId: string) {
-  const { tab, terminalId } = resolveTerminalRecord(api, localId);
+const restartingTerminals = new WeakMap<ShellApi["ui"], Set<string>>();
+
+export async function restartTerminalTab(api: ShellApi, localId: string) {
+  const { terminalId, hostTerm, tab } = resolveTerminalRecord(api, localId);
   if (terminalId && api.host.client.restartTerminal) {
-    void api.host.client
-      .restartTerminal(terminalId)
-      .then(() => {
-        if (tab) {
-          api.ui.getState().set((s) => {
-            const cur = s.terms[localId];
-            return cur
-              ? { terms: { ...s.terms, [localId]: { ...cur, oscTitle: null, generation: (cur.generation ?? 0) + 1 } } }
-              : {};
-          });
-        }
-      })
-      .catch((err) => {
-        api.overlays.toast(formatUserError(err, api.t), { kind: "err" });
-      });
+    const pending = restartingTerminals.get(api.ui) ?? new Set<string>();
+    if (pending.has(terminalId)) return;
+    restartingTerminals.set(api.ui, pending);
+    pending.add(terminalId);
+    try {
+      const info = await api.host.client.restartTerminal(terminalId);
+      notifyTerminalRestart(api.ui, terminalId, info.generation);
+      if (tab?.oscTitle && api.ui.getState().terms[localId] === tab) {
+        api.ui.getState().set((s) => ({ terms: { ...s.terms, [localId]: { ...tab, oscTitle: null } } }));
+      }
+    } catch (err) {
+      api.overlays.toast(formatUserError(err, api.t), { kind: "err" });
+    } finally {
+      pending.delete(terminalId);
+    }
     return;
   }
   if (terminalId) {
     void api.host.client.closeTerminal(terminalId).catch(() => {});
   }
   api.ui.getState().set((s) => {
-    const cur = s.terms[localId];
+    const cur =
+      s.terms[localId] ??
+      (hostTerm && {
+        workspaceId: hostTerm.workspaceId,
+        title: hostTerm.title,
+        customTitle: hostTerm.customTitle ?? null,
+        generation: 0,
+      });
     return cur
       ? {
           terms: {
@@ -2080,7 +2231,7 @@ export function terminalMenuItems(
   const t = api.t;
   const surface = opts?.surface ?? "canvas";
   const { tab, hostTerm, terminalId, workspaceId } = resolveTerminalRecord(api, localId);
-  const runtime = getTerminalRuntime(localId);
+  const runtime = getTerminalRuntime(localId, opts?.paneId);
   const ws = workspaceId ? api.host.getState().workspaces.find((w) => w.id === workspaceId) : undefined;
   const ctrl = runtime.controller;
   const running = ctrl ? runtime.status.kind === "running" : Boolean(hostTerm?.running);
@@ -2138,14 +2289,14 @@ export function terminalMenuItems(
           label: t("term.splitNew"),
           icon: splitCap.allowRow ? "splitR" : "splitD",
           disabled: !workspaceId || !!ws?.unavailable,
-          run: () => splitNewTerminal(api, workspaceId),
+          run: () => splitNewTerminal(api, workspaceId, opts?.paneId),
         }
       : null;
   const restartItem: MenuItem = {
     label: t("term.restartSession"),
     icon: "play",
     disabled: !tab && !hostTerm,
-    run: () => (ctrl ? ctrl.restart() : restartTerminalTab(api, localId)),
+    run: () => (ctrl ? ctrl.restart() : void restartTerminalTab(api, localId)),
   };
   const killItem: MenuItem = {
     label: t("sessions.endSession"),
@@ -2486,11 +2637,8 @@ export function computerSessionMenuItems(
       label: t("sessions.endSession"),
       icon: "stop",
       danger: true,
-      run: () => {
-        void api.host.client.computer
-          ?.closeSession(session.id)
-          .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
-      },
+      disabled: !canEndComputerSession(api.host, session),
+      run: () => void endSession(api, session),
     },
   ];
 }

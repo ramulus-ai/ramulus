@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+在 `SKILL.md` 中使用可选的 `nativeTools: [gh, adb]` 声明工具。加载器校验标识，将其纳入摘要并在导出时保留。已采用的能力库 Skill 在私有副本中提供配置提示，不增加启动检测，也不授予权限。
+
 `accountAdditions` 快照为每个指定的账号配置冻结额外的 Library 资源。身份验证选定账号后，Host 仅合并该账号的资源，移除内部映射后再启动适配器。没有该字段的旧会话快照仍可使用。
 
 自包含的 Skill、Profile（角色包）、Suite（编排模式包）以及离线 L3 帮助主题的加载器、注册表、校验器与 L0–L3 采纳解析器，由仓库根目录统一的 [`builtins/`](../../builtins/README.zh-CN.md) 目录驱动。
@@ -26,6 +28,8 @@
 
 ## Frontmatter 往返、校验与 `unknown_profile_ref` 警告
 
+导入时调用 `loadValidatedPackageDirectory()`，只使用通过校验的 `pkg`。该函数与 `validatePackageDirectory()` 共用一次目录读取和解析流程。允许省略 `manifest.json`。若存在，清单必须是 JSON 对象，其中声明的摘要须与内容一致。校验失败时返回问题列表和空包。
+
 Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估算 token，或单个参考文件超过 4,000 个估算 token 时，校验器会发出警告。启用的 Profile 和 Suite 正文会直接进入会话指令，各自的建议上限仍为 900 个 token。入口文件的 YAML 前置元数据不计入正文。警告会保留全文，内置包须通过零警告校验。
 
 - **确定性 YAML 子集（`src/frontmatter.ts`）：** `parseFrontmatter`、`parseYaml` 与 `renderFrontmatter` 在不引入外部 YAML 依赖的前提下解析并序列化标量、数组以及嵌套对象数组（例如 `starters: [{ label, prompt }]`）。
@@ -40,7 +44,7 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 
 `resolveBuiltinsDir()` 按顺序定位统一目录：`RAMULUS_BUILTINS_DIR` 环境变量覆盖 → 打包应用的同级/上级资源目录（`Contents/Resources/builtins`）→ 仓库根目录 `builtins/`：
 
-- **`builtins/skills/` 下的 17 个内置 Skill**：14 个通用内置 Skill（`ramulus-browser`、`ramulus-computer`、`ramulus-computer-live`（按可用性提供）、`ramulus-video-studio`、`ramulus-core`、`ramulus-genui`、`ramulus-help`、`ramulus-history`、`ramulus-library`、`ramulus-orchestration`、`ramulus-plans`、`ramulus-spec`、`ramulus-workspace-ops`、`ramulus-worktree`）加上 3 个角色互斥的 Companion Skill（`ramulus-companion-main`、`ramulus-companion-worker`、`ramulus-companion-delegate`）。
+- **`builtins/skills/` 下的 20 个内置 Skill**：17 个通用内置 Skill（`ramulus-browser`、`ramulus-computer`、`ramulus-computer-live`（按可用性提供）、`ramulus-video-studio`、`ramulus-core`、`ramulus-genui`、`ramulus-help`、`ramulus-history`、`ramulus-library`、`ramulus-native-cli`、`ramulus-orchestration`、`ramulus-plans`、`ramulus-plugin`、`ramulus-settings`、`ramulus-spec`、`ramulus-workspace-ops`、`ramulus-worktree`）加上 3 个角色互斥的 Companion Skill（`ramulus-companion-main`、`ramulus-companion-worker`、`ramulus-companion-delegate`）。
 - **`builtins/profiles/` 下的 5 个独立内置 Profile**：与全部 5 种 `RoleArchetype` 一一对应，覆盖日常知识工作与软件工程：`coordinator`、`researcher`、`builder`、`reviewer`、`writer`。
 - **`builtins/suites/` 下的 7 个通用范式内置 Suite**（以引用优先方式从 5 个独立 Profile 组合每套 3–4 个角色，零套件私有角色副本）：
   - `delivery`：`goal-driven`（`hub-spoke`）、`spec-driven`（`pipeline-dag`，`requiresSkills: [ramulus-spec]`）、`parallel-fanout`（`worktree-fanout`）、`pipeline`（`pipeline-dag`）
@@ -51,7 +55,15 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 
 ## 引导优先采纳、L0 团队摘要与 `ramulus-env`
 
+采纳指令时，按顺序使用当前执行器适用的指令集。未配置组合时沿用原先的活动集合。构造启动数据时保留已选资源的修订。文件路径由 Host 在采纳之后解析，可迁移角色中不写入本机路径。
+
 `resolveAgentAdoption()` 根据 `GuidanceScenario` 和内存中的 `RamulusEnvContext` 生成 L0 环境引导。`buildL0Bootstrap()` 的预算为 350 个估算 token，Companion 主会话为 700 个。 支持原生发现的执行器逐项展示启用的通用 Skill。模型按任务直接读取完整指南和引用，`ramulus-env` 提供备用索引。每项简短描述都会占用上下文。用户 Library 的同名 Skill 优先，可选的 `ramulus-skills` 路由独立运行。
+
+会话启用通用内置 Skill 后，工作台 Agent 及其编排派出的子任务会收到统一的读取指引。Suite 映射出的原生子 Agent 也会在运行时角色指令中收到这份指引。使用 Ramulus 命令前，可从 `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` 读取对应指南，或使用原生加载工具。无法确定名称或读取失败时，可查阅 `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"`。即使适配器逐个传入文件，没有为每项 Skill 提供顶层目录，这条路径也有效。
+
+普通会话和编排会话根据角色类型及当前工作区状态，优先提示与任务相关的内置 Skill。例如，研究员可以用 `ramulus-history` 追溯决策，审查员可以用 `ramulus-worktree` 比较工作树。提示只引用会话实际采用的内置 Skill，不改变技能集合、角色包内容或权限。预算不足时，优先保留操作目标、只读要求和审批流程。
+
+Host 可以在普通 Agent 回合前追加一条有界且仅存于当前回合的插件动作提示。提示来自该 Agent 和工作区的实时 `plugin tools` 投影，最多保留四个经过校验的动作 ID，并且只使用固定的能力标签进行任务匹配。插件标题、描述、schema、安装标识和插件提供的文本不会进入提示。Agent 应先读取 `ramulus-plugin`，再重新查询 `plugin tools --json` 并检查动作后调用。撤销或过期的动作会在下一回合消失，发现失败时原始回合保持不变。
 
 `BuiltinSkillsPolicy` 决定全局及会话启用范围，专用入口保留必需的领域 Skill，Live 还需 `ComputerSettings.live.enabled`。Companion 仅挂载当前角色的私有指南。仅当 `ramulus-genui` 生效时，才为图表、流程、多方案比较和界面证据提示使用一次可视化。简单回复保持简短。 在可写的 Git 工作区中，`worktree create` 隔离并行修改，`worktree transfer` 迁移会话。只读会话仅提示查看和比较。
 
@@ -65,7 +77,7 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 - 一条委派指令，引导 Agent 在调用 `"$RAMULUS_CLI_BIN" assignment apply` 或 `agent delegate` 时传入 `--profile <role>` 并省略 `--executor`/`--model`/`--effort`，从而交由 Host 能力路由与用户默认值决定子任务派发；
 - 对于声明了 `requiresSkills: [ramulus-spec]` 的 Suite（如 `spec-driven`），L0 编排引导还会强调 `ramulus-spec`、人工审批前的 Planning Boundary 以及 `ramulus spec task check`。
 
-Companion 主会话的 L0 指示把首次回复目标设为 3–5 秒。超过一次快速查询的工作，主会话先发布简短进度，随即异步派发给 Companion Worker，逐一核对已接受的 Worker ID 后结束当前对话轮次。若派发受阻，主会话说明原因和下一步，不轮询或中断其他任务。Worker 争取在 30 秒内回报初步证据，主会话争取在第一分钟内给出已核实的发现或具体阻碍。这些是行为目标，实际耗时取决于执行器和可用名额。
+Companion 主会话的首次回复目标是 3–5 秒。日常查询、多个文件的小规模对比、计算和追问由主会话直接完成。发布进度后仍可继续处理。耗时不明时先核实工作量，仅在确认需要长时间等待或大规模处理时才启动一个后台 Worker。主会话核对 Host 接受的 Worker ID 后向用户确认，并在收到私有回报后核实和发布结果。Worker 争取在 30 秒内提供初步证据，主会话争取在第一分钟内给出已核实的发现或具体阻碍。实际耗时取决于执行器和可用名额。
 
 确定性裁剪链（`withoutCustom` → `withConciseDelegation` → `withoutRoster` → `withoutEnv` → 最小形态）让大型角色阵容的提示也保持在对应场景的预算内。仅用于 Companion 回合内部的 `ramulus-companion-{main,worker,delegate}` Skill 会从非 Companion 会话中排除，并按 `companionRole` 严格互斥。用户的 Workspace Library、Profile 与 Suite Skill 会以覆盖优先级合并在内置 Skill 之前；`summary` 会上报 `guidanceScenario` 与 `systemRouter`。
 

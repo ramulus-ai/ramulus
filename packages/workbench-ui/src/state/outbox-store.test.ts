@@ -14,6 +14,43 @@ afterEach(() => {
 });
 
 describe("outboxStore (offline send queue)", () => {
+  it("keeps the submitted upload order across reload and rejects a late upload for the old attempt", () => {
+    const box = outboxStore.getState();
+    const files = ["first", "second"].map((name) => ({ kind: "file" as const, name, mime: "text/plain" }));
+    const refs = files.map((file) => ({ ...file, id: file.name, size: 1, sha256: "a".repeat(64) }));
+    const { id, agentId } = box.enqueue({
+      agentId: "original",
+      text: "",
+      mentions: [],
+      pendingBlobs: files.map((file) => ({ ...file, workspaceId: "workspace", blobKey: file.name })),
+    });
+    box.setMessageStatus(agentId, id, "sending", undefined, "host|epoch|grant");
+    const sending = box.listForAgent(agentId)[0]!;
+    expect(box.recordUploads(sending, refs.slice(1))).toBeNull();
+    const setItem = vi.fn(() => {
+      throw new Error("full");
+    });
+    vi.stubGlobal("localStorage", { setItem });
+    try {
+      expect(() => box.recordUploads(sending, refs)).toThrow("full");
+      expect(setItem).toHaveBeenCalledOnce();
+      expect(box.listForAgent(agentId)[0]).toBe(sending);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(box.recordUploads(sending, refs)).toMatchObject({ uploadedAttachments: refs });
+    box.reloadFromStorage();
+    expect(box.recordUploads(sending, [...refs].reverse())).toBeNull();
+    expect(box.listForAgent(agentId)).toMatchObject([
+      {
+        id,
+        status: "unconfirmed",
+        scopeKey: "host|epoch|grant",
+        uploadedAttachments: refs,
+      },
+    ]);
+  });
+
   it("allows a fresh answer only after a definitive rejection of the interrupted command", async () => {
     const input = {
       agentId: "agent-1",
@@ -163,6 +200,31 @@ describe("outboxStore (offline send queue)", () => {
       status: "failed",
       error: "Workspace is read-only",
     });
+  });
+
+  it.each([
+    { status: "queued", resendOf: { turnId: "failed", accountRevision: null } },
+    { status: "failed", accountTransferConsent: { reviewCommandId: "original" } },
+  ])("restores guarded $status sends as receipt-only", (previous) => {
+    const row = { id: "c-original", agentId: "agent-1", text: "Reviewed", mentions: [], ...previous };
+    localStorage.setItem(OUTBOX_STORAGE_KEY, JSON.stringify({ "agent-1": [row] }));
+    outboxStore.getState().reloadFromStorage();
+    expect(outboxStore.getState().listForAgent("agent-1")).toMatchObject([{ ...row, status: "unconfirmed" }]);
+  });
+
+  it("never restores incomplete review data as an ordinary send", () => {
+    const row = { agentId: "agent-1", text: "Reviewed", mentions: [], status: "queued" };
+    localStorage.setItem(
+      OUTBOX_STORAGE_KEY,
+      JSON.stringify({
+        "agent-1": [
+          { ...row, id: "missing-revision", resendOf: { turnId: "failed" } },
+          { ...row, id: "missing-review", accountTransferConsent: {} },
+        ],
+      }),
+    );
+    outboxStore.getState().reloadFromStorage();
+    expect(outboxStore.getState().listForAgent("agent-1")).toEqual([]);
   });
 
   it("supports explicit retry and cancellation and removes empty storage cleanly", () => {

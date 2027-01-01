@@ -38,25 +38,34 @@ base64 = "0.23"
 uuid = { version = "1", features = ["v4"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 # Keep fresh resolution on the last zune-core compatible with zune-jpeg 0.5.15.
-zune-core = "=0.5.4"
+zune-core = "=0.5.5"
 postcard = { version = "1", features = ["alloc"] }
 sha2 = "0.10"
 libloading = "0.9"
 zstd = "0.13"
 chacha20poly1305 = { version = "0.11", features = ["rand_core", "zeroize"] }
-hkdf = "0.12"
+hkdf = "0.13"
 zeroize = { version = "1", features = ["derive"] }
 coset = "0.4.2"
 ciborium = "0.2.2"
 time = { version = "0.3", features = ["formatting", "parsing"] }
 getrandom = "0.4"
 fs2 = "0.4"
-hmac = "0.12"
+hmac = "0.13"
 rusty-opus = "1.2"
 
 # Keep the screenshot resizer and codecs optimized when debugging the driver.
 # A Retina window can cross the resize threshold by just a few pixels.
 [profile.dev.package.image]
+opt-level = 3
+
+# The generic JPEG writer is instantiated by the caller in image_utils.
+# Keep its per-pixel loop optimized for changed frames in development.
+[profile.dev.package.ramulus-computer-core]
+opt-level = 1
+
+# A debug hash of a full protected RGBA frame can cost more than JPEG.
+[profile.dev.package."sha2@0.10"]
 opt-level = 3
 
 [profile.release]

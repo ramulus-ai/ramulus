@@ -1,23 +1,19 @@
-// Companion right-sidebar "Projects / Worktrees" territory tab (`CompanionPanel` tab `"workspaces"`):
-// Centers Companion as the subject while giving direct access to this Host's Projects and Git Worktree families,
-// with live Agents, Files, and Changes. This is a Workbench-style browsing surface. Companion already has the
-// Host's full workspace context, so the sidebar does not expose per-workspace attachment or access tiers.
-
+// Projects and their worktree families in the Companion inspector. The same workspace
+// detail can also open as an independent Companion tab.
+import "./companion-dest-styles.ts";
 import { type Agent, type CompanionSummary, type FileEntry, unscopeIdentifier, type Workspace } from "@ramulus/core";
-import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { AgentMark, Icon } from "../icons.tsx";
 import { agentCopyItems, entityCopyItems } from "../model/entity-copy.ts";
-import { agentForList, agentStatusFilter, compareAgents, formatWorkspacePath } from "../model/tree.ts";
+import { agentForList, agentStatusFilter, formatWorkspacePath } from "../model/tree.ts";
 import { draftKey, keyType } from "../shell/api.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
-import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
-import { SidebarFilter } from "../shell/TreeRow.tsx";
 import { useUi } from "../state/ui-store.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
-import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
+import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { KeepAlivePanels } from "../ui/KeepAlivePanels.tsx";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
@@ -25,16 +21,18 @@ import { writeClipboardText } from "../workbench/actions.tsx";
 import { agentKey, wsAndRest } from "../workbench/keys.ts";
 import { useAgentLabel } from "../workbench/labels.ts";
 import { ChangesPanel } from "../workbench/lazy-surfaces.ts";
-import { sidebarAgentWorktrees } from "../workbench/model/agent-ownership.ts";
 import { findWorktreeFamily } from "../workbench/model/file-navigation.ts";
 import { FilesPanel } from "../workbench/Right.tsx";
+import { newMatterFromPanel } from "./CompanionMatterDialog.tsx";
+import { CompanionProjectTree } from "./CompanionProjectTree.tsx";
+import { CompanionTabButton } from "./CompanionTabButton.tsx";
+import { CompanionWorkAvatar } from "./CompanionWorkAvatar.tsx";
+import { workerDestination } from "./CompanionWorkerWorkspace.tsx";
 import { attachRefToCompanionComposer } from "./companion-composer-refs.ts";
-import {
-  buildCompanionWorkspacesModel,
-  type CompanionProjectBucket,
-  type CompanionWorkspaceEntry,
-} from "./companion-workspaces-model.ts";
-import { useCompanionActions } from "./use-companion.ts";
+import { buildCompanionWorkspacesModel, type CompanionWorkspaceEntry } from "./companion-workspaces-model.ts";
+import { workerDisplayStatus } from "./display-status.ts";
+import { companionWorkspaceKey } from "./keys.ts";
+import { useCompanionMatters, useCompanionWorkers } from "./use-companion.ts";
 
 const WS_DETAIL_TABS = ["agents", "files", "changes"] as const;
 type WsDetailTab = (typeof WS_DETAIL_TABS)[number];
@@ -42,7 +40,7 @@ type WsDetailTab = (typeof WS_DETAIL_TABS)[number];
 const REVEAL_REVALIDATE_DELAY_MS = 180;
 
 export interface CompanionWorkspacesPaneProps {
-  listHeader?: ReactNode;
+  workspaceId?: string;
   companion: CompanionSummary;
   activeKey?: string | null | undefined;
   overlay: boolean;
@@ -50,7 +48,7 @@ export interface CompanionWorkspacesPaneProps {
 }
 
 export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
-  listHeader,
+  workspaceId,
   companion,
   activeKey,
   overlay,
@@ -60,7 +58,18 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
   const host = useHostStore();
   const t = useT();
   const agentLabel = useAgentLabel();
-  const { setView } = useCompanionActions();
+  const { workers, startWorker } = useCompanionWorkers(companion.companionId);
+  const { matters, createMatter } = useCompanionMatters(companion.companionId, {
+    visible:
+      visible &&
+      !workspaceId &&
+      workers.some((w) => w.workspaceRef && w.matterId && w.status !== "archived" && w.status !== "stopped"),
+  });
+  const canAssign = companion.status !== "archived" && companion.status !== "paused";
+  const startTask = useCallback(
+    (ws: Workspace) => newMatterFromPanel(api, companion, { createMatter }, startWorker, ws),
+    [api, companion, createMatter, startWorker],
+  );
 
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
@@ -70,82 +79,43 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
 
   const [selectedWsId, setSelectedWsId] = useState<string | null>(null);
   const [subTab, setSubTab] = useState<WsDetailTab>("agents");
-  const [query, setQuery] = useState("");
-  const displayWorktrees = useMemo(() => sidebarAgentWorktrees(agents, workspaces), [agents, workspaces]);
-
-  const prevCompanionIdRef = useRef(companion.companionId);
-  // Reset drill-in selection when switching Companions
-  useEffect(() => {
-    if (prevCompanionIdRef.current === companion.companionId) return;
-    prevCompanionIdRef.current = companion.companionId;
-    setSelectedWsId(null);
-    setSubTab("agents");
-    setQuery("");
-  }, [companion.companionId]);
-
   const model = useMemo(
     () =>
       buildCompanionWorkspacesModel({
         companionHostId: companion.hostId,
+        companionId: companion.companionId,
+        workers,
         projects,
         workspaces,
         agents,
         changesByWorkspace,
         projectOrder: sidebarOrder.projects,
         workspaceOrder: sidebarOrder.workspaces,
-        query,
       }),
     [
       agents,
       changesByWorkspace,
       companion.hostId,
+      companion.companionId,
+      workers,
       projects,
-      query,
       sidebarOrder.projects,
       sidebarOrder.workspaces,
       workspaces,
     ],
   );
 
-  const projectBuckets = useMemo<CompanionProjectBucket[]>(() => {
-    const byProject = new Map<string, CompanionProjectBucket>();
+  const targetId = workspaceId ?? selectedWsId;
+  const selectedEntry = useMemo(() => {
+    if (!targetId) return null;
     for (const group of model.groups) {
-      for (const bucket of group.projects) {
-        const current = byProject.get(bucket.project.id);
-        if (current) current.workspaces.push(...bucket.workspaces);
-        else byProject.set(bucket.project.id, { project: bucket.project, workspaces: [...bucket.workspaces] });
-      }
-    }
-    return [...byProject.values()];
-  }, [model.groups]);
-
-  const selectedEntry = useMemo<CompanionWorkspaceEntry | null>(() => {
-    if (!selectedWsId) return null;
-    for (const grp of model.groups) {
-      for (const bucket of grp.projects) {
-        const hit = bucket.workspaces.find((w) => w.ws.id === selectedWsId);
-        if (hit) return hit;
-      }
-    }
-    // Fallback if filtered out by query while drilled in
-    const directWs = workspaces.find((w) => w.id === selectedWsId && !w.archived);
-    if (!directWs) return null;
-    const full = buildCompanionWorkspacesModel({
-      companionHostId: companion.hostId,
-      projects,
-      workspaces,
-      agents,
-      changesByWorkspace,
-    });
-    for (const grp of full.groups) {
-      for (const bucket of grp.projects) {
-        const hit = bucket.workspaces.find((w) => w.ws.id === selectedWsId);
+      for (const project of group.projects) {
+        const hit = project.workspaces.find(({ ws }) => ws.id === targetId);
         if (hit) return hit;
       }
     }
     return null;
-  }, [agents, changesByWorkspace, model.groups, companion.hostId, projects, selectedWsId, workspaces]);
-
+  }, [model, targetId]);
   const selectedWs = selectedEntry?.ws ?? null;
   const selectedWsConnection = useHostTree(
     (s) => (selectedWs ? host.connectionForWorkspace?.(selectedWs.id) : null) ?? s.connection,
@@ -210,20 +180,42 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
     [api, overlay, companion.hostId, companion.companionId, t],
   );
 
-  const openAgentInCompanionStage = useCallback(
-    (agent: Agent) => {
+  const openTab = useCallback(
+    (key: string) => {
       triggerHaptic(api.platform, api.ui, "selection");
-      api.openTab(agentKey(agent.id), { dest: "companion", beside: true });
+      api.openTab(key, { dest: "companion", beside: true });
       if (overlay) api.setRight(false);
     },
     [api, overlay],
   );
 
+  const openAgentMenu = (anchor: HTMLElement, agent: Agent, ws: Workspace, point?: { x: number; y: number }) => {
+    api.overlays.menu(
+      anchor,
+      [
+        { label: t("companion.ws.openSplit"), icon: "splitR", run: () => openTab(agentKey(agent.id)) },
+        {
+          label: t("companion.ws.askSummary", { name: companion.name }),
+          icon: "comment",
+          disabled: companion.status === "archived",
+          run: () => mentionAgent(agent, ws, true),
+        },
+        { sep: true },
+        ...agentCopyItems(api, agent),
+        { sep: true },
+        {
+          label: t("companion.ws.openInWorkbench"),
+          icon: "panels",
+          run: () => api.openTab(agentKey(agent.id), { dest: "workbench" }),
+        },
+      ],
+      point ? { point } : { align: "end" },
+    );
+  };
+
   const openWorkspaceInWorkbench = useCallback(
     (ws: Workspace) => {
-      const targetAgent = agents.find(
-        (a) => (displayWorktrees.get(a.id) ?? a.workspaceId) === ws.id && !a.archived && !a.parentId,
-      );
+      const targetAgent = model.agentIndex.roots.get(ws.id)?.[0];
       if (targetAgent) {
         api.openTab(agentKey(targetAgent.id), { dest: "workbench" });
       } else {
@@ -232,22 +224,22 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
       }
       if (overlay) api.setRight(false);
     },
-    [agents, api, displayWorktrees, overlay],
-  );
-
-  const openNewAgentInCompanionStage = useCallback(
-    (ws: Workspace) => {
-      triggerHaptic(api.platform, api.ui, "selection");
-      api.openTab(draftKey(ws.id), { dest: "companion", beside: true });
-      if (overlay) api.setRight(false);
-    },
-    [api, overlay],
+    [api, model.agentIndex, overlay],
   );
 
   const openWorkspaceMenu = useCallback(
     (anchor: HTMLElement, entry: CompanionWorkspaceEntry, point?: { x: number; y: number }) => {
       const { ws } = entry;
       const items: MenuItem[] = [
+        ...(!workspaceId
+          ? [
+              {
+                label: t("companion.ws.openSplit"),
+                icon: "splitR" as const,
+                run: () => openTab(companionWorkspaceKey(companion.companionId, ws.id)),
+              },
+            ]
+          : []),
         {
           label: t("companion.ws.mention"),
           icon: "comment",
@@ -259,7 +251,13 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
           label: t("companion.ws.newAgent"),
           icon: "edit",
           disabled: Boolean(ws.unavailable),
-          run: () => openNewAgentInCompanionStage(ws),
+          run: () => openTab(draftKey(ws.id)),
+        },
+        {
+          label: t("companion.worker.start"),
+          icon: "goal",
+          disabled: !canAssign || Boolean(ws.unavailable),
+          run: () => startTask(ws),
         },
         ...(ws.git && !ws.unavailable
           ? [
@@ -289,16 +287,27 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
       ];
       api.overlays.menu(anchor, items, point ? { point } : { align: "end" });
     },
-    [api, mentionWorkspace, openNewAgentInCompanionStage, openWorkspaceInWorkbench, companion.status, t],
+    [
+      api,
+      canAssign,
+      startTask,
+      mentionWorkspace,
+      openTab,
+      openWorkspaceInWorkbench,
+      companion.companionId,
+      companion.status,
+      t,
+      workspaceId,
+    ],
   );
 
-  // ── Level 2: Drilled-In Workspace Detail ──────────────────────────────────
-  if (selectedEntry && selectedWs) {
+  function detail() {
+    if (!selectedEntry || !selectedWs) {
+      return <EmptyState surface="rail" scene="files" title={t("right.unavailableTitle")} />;
+    }
     const ws = selectedWs;
     const wtFamily = findWorktreeFamily(ws, workspaces);
-    const wsAgents = agents
-      .filter((a) => (displayWorktrees.get(a.id) ?? a.workspaceId) === ws.id && !a.archived && !a.parentId)
-      .sort((a, b) => compareAgents(a, b, "attention"));
+    const wsAgents = model.agentIndex.roots.get(ws.id) ?? [];
     const activeWsFilePath =
       activeKey && keyType(activeKey) === "file" && wsAndRest(activeKey).ws === ws.id
         ? wsAndRest(activeKey).rest
@@ -333,19 +342,23 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
     return (
       <div className="companion-page companion-ws-drill">
         <div className="companion-page-bar companion-ws-drill-bar">
-          <button
-            type="button"
-            className="ibtn sm"
-            aria-label={t("companion.panel.back")}
-            data-tip={t("companion.panel.back")}
-            onClick={() => setSelectedWsId(null)}
-          >
-            <Icon name="left" cls="sm" />
-          </button>
+          {!workspaceId && (
+            <button
+              type="button"
+              className="ibtn sm"
+              aria-label={t("companion.panel.back")}
+              data-tip={t("companion.panel.back")}
+              onClick={() => setSelectedWsId(null)}
+            >
+              <Icon name="left" cls="sm" />
+            </button>
+          )}
           <div className="companion-ws-drill-id">
-            <b className="ell" title={ws.name}>
-              {ws.name}
-            </b>
+            {!workspaceId || !ws.branch ? (
+              <b className="ell" title={ws.name}>
+                {ws.name}
+              </b>
+            ) : null}
             {ws.branch ? (
               wtFamily.length > 1 ? (
                 <button
@@ -359,7 +372,10 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
                       sub: formatWorkspacePath(sib.path) || sib.path,
                       mark: <WorkspaceAvatar workspace={sib} size="sm" worktreeBadge />,
                       checked: sib.id === ws.id,
-                      run: () => setSelectedWsId(sib.id),
+                      run: () =>
+                        workspaceId
+                          ? api.openTab(companionWorkspaceKey(companion.companionId, sib.id), { dest: "companion" })
+                          : setSelectedWsId(sib.id),
                     }));
                     api.overlays.menu(e.currentTarget, items, { align: "start" });
                   }}
@@ -404,6 +420,7 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
           subTab={subTab}
           visible={visible}
           agentsCount={wsAgents.length}
+          withWorkers={selectedEntry.workers.length > 0}
           changesCount={changedCount}
           onChange={setSubTab}
         />
@@ -420,10 +437,48 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
               className: "companion-activity companion-ws-agents-pane",
               render: () => (
                 <div className="companion-activity-body">
-                  {wsAgents.length === 0 ? (
+                  {selectedEntry.workers.length > 0 ? (
+                    <div className="companion-ws-agent-list">
+                      <div className="companion-ws-worker-heading">
+                        <b>{t("companion.worker.title")}</b>
+                        <span>{t("companion.worker.readonlyWorkspace")}</span>
+                      </div>
+                      {selectedEntry.workers.map((worker) => {
+                        const { tabKey, open } = workerDestination(api, worker, overlay);
+                        const status = workerDisplayStatus(worker);
+                        return (
+                          <CompanionTabButton
+                            key={worker.workerId}
+                            className="companion-ws-agent-row companion-ws-worker-row"
+                            tabKey={tabKey}
+                            dragTitle={worker.title}
+                            onClick={open}
+                          >
+                            <CompanionWorkAvatar companion={companion} status={status} showMark={false} size={26} />
+                            <span className="companion-ws-agent-copy">
+                              <span className="companion-ws-agent-title ell">{worker.title}</span>
+                              <span className="companion-ws-agent-sub ell">
+                                {[t(`companion.worker.status.${status}`), worker.reportSummary || worker.latestProgress]
+                                  .filter(Boolean)
+                                  .join(" · ")}
+                              </span>
+                            </span>
+                            <Icon name="chev" cls="xs" />
+                          </CompanionTabButton>
+                        );
+                      })}
+                    </div>
+                  ) : null}
+                  {wsAgents.length === 0 && selectedEntry.workers.length === 0 ? (
                     <EmptyState surface="rail" scene="agent-tree" title={t("companion.ws.noAgents")} />
                   ) : (
                     <div className="companion-ws-agent-list">
+                      {selectedEntry.workers.length > 0 && wsAgents.length > 0 ? (
+                        <div className="companion-ws-worker-heading">
+                          <b>{t("companion.ws.tab.agents")}</b>
+                          <span className="num">{wsAgents.length}</span>
+                        </div>
+                      ) : null}
                       {wsAgents.map((rawAgent) => {
                         const ag = agentForList(rawAgent);
                         const isNeeds = agentStatusFilter(rawAgent) === "needs";
@@ -433,10 +488,11 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
                             key={rawAgent.id}
                             className={`companion-ws-agent-row${isActiveTab ? " is-active" : ""}${isNeeds ? " is-needs" : ""}`}
                           >
-                            <button
-                              type="button"
+                            <CompanionTabButton
+                              tabKey={agentKey(rawAgent.id)}
+                              dragTitle={rawAgent.title}
                               className="companion-ws-agent-main"
-                              onClick={() => openAgentInCompanionStage(rawAgent)}
+                              onClick={() => openTab(agentKey(rawAgent.id))}
                               title={`${rawAgent.title} · ${agentLabel.state(ag)}`}
                             >
                               <span className="companion-ws-agent-mark" aria-hidden="true">
@@ -446,7 +502,7 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
                                 <span className="companion-ws-agent-title ell">{rawAgent.title}</span>
                                 <span className="companion-ws-agent-sub ell">{agentLabel.state(ag)}</span>
                               </span>
-                            </button>
+                            </CompanionTabButton>
                             <div className="companion-ws-agent-acts">
                               <button
                                 type="button"
@@ -468,31 +524,7 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
                                 aria-haspopup="menu"
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  api.overlays.menu(
-                                    e.currentTarget,
-                                    [
-                                      {
-                                        label: t("companion.ws.openSplit"),
-                                        icon: "splitR",
-                                        run: () => openAgentInCompanionStage(rawAgent),
-                                      },
-                                      {
-                                        label: t("companion.ws.askSummary", { name: companion.name }),
-                                        icon: "comment",
-                                        disabled: companion.status === "archived",
-                                        run: () => mentionAgent(rawAgent, ws, true),
-                                      },
-                                      { sep: true },
-                                      ...agentCopyItems(api, rawAgent),
-                                      { sep: true },
-                                      {
-                                        label: t("companion.ws.openInWorkbench"),
-                                        icon: "panels",
-                                        run: () => api.openTab(agentKey(rawAgent.id), { dest: "workbench" }),
-                                      },
-                                    ],
-                                    { align: "end" },
-                                  );
+                                  openAgentMenu(e.currentTarget, rawAgent, ws);
                                 }}
                               >
                                 <Icon name="more" cls="xs" />
@@ -504,25 +536,36 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
                     </div>
                   )}
 
-                  <div className="companion-ws-drill-footer">
+                  <div className="companion-ws-drill-footer companion-action-grid">
                     <button
                       type="button"
-                      className={wsAgents.length === 0 ? "btn xs primary" : "btn xs"}
+                      className={wsAgents.length === 0 ? "btn sm primary" : "btn sm"}
                       disabled={Boolean(ws.unavailable)}
-                      onClick={() => openNewAgentInCompanionStage(ws)}
+                      onClick={() => openTab(draftKey(ws.id))}
                     >
-                      <Icon name="edit" cls="xs" />
+                      <Icon name="edit" />
                       <span>{t("companion.ws.newAgent")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      aria-label={t("companion.worker.start")}
+                      data-tip={t("companion.worker.start")}
+                      disabled={!canAssign || Boolean(ws.unavailable)}
+                      onClick={() => startTask(ws)}
+                    >
+                      <Icon name="goal" />
+                      <span>{t("companion.ws.newTask")}</span>
                     </button>
                     {ws.git && !ws.unavailable ? (
                       <button
                         type="button"
-                        className="btn xs"
+                        className="btn sm"
                         onClick={() =>
                           void import("../workbench/WorktreeWizard.tsx").then((m) => m.openWorktreeWizard(api, ws))
                         }
                       >
-                        <Icon name="branch" cls="xs" />
+                        <Icon name="branch" />
                         <span>{t("companion.ws.newWorktree")}</span>
                       </button>
                     ) : null}
@@ -588,311 +631,75 @@ export const CompanionWorkspacesPane = memo(function CompanionWorkspacesPane({
     );
   }
 
-  // ── Level 1: Territory Overview ────────────────────────────────────────────
+  if (workspaceId) return detail();
   return (
-    <div className="companion-activity companion-ws-pane">
-      {listHeader}
-      <div className="companion-activity-body">
-        <section className="companion-panel-card companion-ws-policy-card" aria-label={t("companion.panel.workspaces")}>
-          <div className="companion-ws-policy-head">
-            <span className="companion-ws-policy-ic" aria-hidden="true">
-              <Icon name="branch" cls="sm" />
-            </span>
-            <div className="companion-ws-policy-copy">
-              <b className="ell">{t("companion.panel.workspaces")}</b>
-              <span className="companion-ws-policy-sub ell">
-                {t("companion.inspector.wsCount", { n: model.totalWorkspaces })}
-              </span>
-            </div>
-            <div className="companion-ws-policy-acts">
-              <button
-                type="button"
-                className="ibtn sm"
-                aria-label={t("companion.ws.addWorkspace")}
-                data-tip={t("companion.ws.addWorkspace")}
-                onClick={() => api.actions.addWorkspace()}
-              >
-                <Icon name="plus" cls="xs" />
-              </button>
-              <button
-                type="button"
-                className="ibtn sm"
-                aria-label={t("companion.view.settings")}
-                data-tip={t("companion.view.settings")}
-                onClick={() => setView("settings", { companionId: companion.companionId })}
-              >
-                <Icon name="sliders" cls="xs" />
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {model.totalWorkspaces >= 4 || query ? (
-          <SidebarFilter label={t("companion.ws.filterPlaceholder")} value={query} onChange={setQuery} />
-        ) : null}
-
-        {model.attentionAgents.length > 0 && !query.trim() ? (
-          <section className="companion-panel-card is-attention" aria-label={t("companion.ws.needsAttention")}>
-            <div className="companion-panel-card-head">
-              <span className="companion-panel-card-title">
-                <span className="companion-panel-dot is-attention" aria-hidden="true" />
-                <span>{t("companion.ws.needsAttention")}</span>
-              </span>
-              <span className="companion-sec-count num">{model.attentionAgents.length}</span>
-            </div>
-            <div className="companion-sec-body">
-              {model.attentionAgents.slice(0, 4).map(({ agent: rawAgent, workspace: ws }) => {
-                const ag = agentForList(rawAgent);
-                return (
-                  <div key={rawAgent.id} className="companion-ws-agent-row is-needs">
-                    <button
-                      type="button"
-                      className="companion-ws-agent-main"
-                      onClick={() => openAgentInCompanionStage(rawAgent)}
-                      title={`${rawAgent.title} · ${ws.name}`}
-                    >
-                      <span className="companion-ws-agent-mark" aria-hidden="true">
-                        <AgentMark agent={ag} label={agentLabel.mark(ag)} stateLabel={agentLabel.state(ag)} />
-                      </span>
-                      <span className="companion-ws-agent-copy">
-                        <span className="companion-ws-agent-title ell">{rawAgent.title}</span>
-                        <span className="companion-ws-agent-sub ell">
-                          {ws.branch ? `${ws.name} · ${ws.branch}` : ws.name}
-                        </span>
-                      </span>
-                    </button>
-                    <div className="companion-ws-agent-acts">
-                      <button
-                        type="button"
-                        className="ibtn sm"
-                        aria-label={t("companion.ws.askSummary", { name: companion.name })}
-                        data-tip={t("companion.ws.askSummary", { name: companion.name })}
-                        disabled={companion.status === "archived"}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          mentionAgent(rawAgent, ws, true);
-                        }}
-                      >
-                        <Icon name="comment" cls="xs" />
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        ) : null}
-
-        {model.totalWorkspaces === 0 ? (
-          <EmptyState
-            surface="rail"
-            scene="files"
-            title={t("companion.ws.emptyTitle")}
-            body={t("companion.ws.emptyBody", { name: companion.name })}
-            actions={
-              <button type="button" className="btn sm primary" onClick={() => api.actions.addWorkspace()}>
-                <Icon name="folder" cls="xs" />
-                <span>{t("companion.ws.addWorkspace")}</span>
-              </button>
-            }
-          />
-        ) : model.groups.length === 0 ? (
-          <div className="companion-ws-no-match">
-            <p className="companion-quiet-note">{t("companion.ws.noFilterMatches")}</p>
-            <button type="button" className="btn xs ghost" onClick={() => setQuery("")}>
-              {t("wb.clearFilter")}
-            </button>
-          </div>
-        ) : (
-          <CompanionProjectsGroupCard
-            projects={projectBuckets}
-            defaultOpen
-            allWorkspaces={workspaces}
-            companionArchived={companion.status === "archived"}
-            onSelectWs={(wsId) => {
-              setSelectedWsId(wsId);
-              setSubTab("agents");
-            }}
-            onMentionWs={mentionWorkspace}
-            onOpenWsMenu={openWorkspaceMenu}
-          />
-        )}
-      </div>
-    </div>
+    <KeepAlivePanels
+      activeKey={selectedWs ? "detail" : "projects"}
+      visible={visible}
+      order={["projects", "detail"]}
+      className="rb-pane-stack"
+      motion="horizontal"
+      entries={[
+        {
+          key: "projects",
+          className: "companion-activity companion-ws-pane",
+          render: () =>
+            model.totalWorkspaces === 0 ? (
+              <EmptyState
+                surface="rail"
+                scene="files"
+                title={t("companion.ws.emptyTitle")}
+                body={t("companion.ws.emptyBody", { name: companion.name })}
+                actions={
+                  <button type="button" className="btn sm primary" onClick={() => api.actions.addWorkspace()}>
+                    <Icon name="folder" cls="xs" />
+                    <span>{t("companion.ws.addWorkspace")}</span>
+                  </button>
+                }
+              />
+            ) : (
+              <CompanionProjectTree
+                companion={companion}
+                overlay={overlay}
+                matters={matters}
+                model={model}
+                workspaces={workspaces}
+                activeKey={activeKey ?? null}
+                onOpenTab={openTab}
+                onSelectWs={(id) => {
+                  setSelectedWsId(id);
+                  setSubTab("agents");
+                }}
+                onOpenWsMenu={openWorkspaceMenu}
+                onOpenAgentMenu={openAgentMenu}
+              />
+            ),
+        },
+        { key: "detail", className: "companion-files-pane", render: () => (selectedWs ? detail() : null) },
+      ]}
+    />
   );
 });
-
-function CompanionProjectsGroupCard({
-  projects,
-  defaultOpen,
-  allWorkspaces,
-  companionArchived,
-  onSelectWs,
-  onMentionWs,
-  onOpenWsMenu,
-}: {
-  projects: readonly CompanionProjectBucket[];
-  defaultOpen: boolean;
-  allWorkspaces: readonly Workspace[];
-  companionArchived: boolean;
-  onSelectWs: (wsId: string) => void;
-  onMentionWs: (ws: Workspace) => void;
-  onOpenWsMenu: (anchor: HTMLElement, entry: CompanionWorkspaceEntry, point?: { x: number; y: number }) => void;
-}) {
-  const t = useT();
-  const [open, setOpen] = useState(defaultOpen);
-
-  useEffect(() => {
-    if (defaultOpen) setOpen(true);
-  }, [defaultOpen]);
-
-  return (
-    <section className="companion-panel-card companion-ws-group" aria-label={t("companion.panel.workspaces")}>
-      <button type="button" className="companion-ws-group-head" aria-expanded={open} onClick={() => setOpen((v) => !v)}>
-        <Icon name="branch" cls="xs" />
-        <span className="companion-ws-group-title">{t("companion.panel.workspaces")}</span>
-        <span className="companion-sec-count num">
-          {projects.reduce((count, project) => count + project.workspaces.length, 0)}
-        </span>
-        <span className="companion-sec-chev" data-open={open ? "true" : undefined} aria-hidden="true">
-          <Icon name="chev" cls="xs" />
-        </span>
-      </button>
-
-      <SidebarCollapse open={open}>
-        <div className="companion-ws-group-body">
-          {projects.map(({ project, workspaces }) => (
-            <div key={project.id} className="companion-ws-proj">
-              <div className="companion-ws-proj-head">
-                <ProjectAvatar project={project} workspaces={allWorkspaces} size="xs" />
-                <span className="companion-ws-proj-name ell">{project.name}</span>
-              </div>
-              <div className="companion-ws-list">
-                {workspaces.map((entry) => {
-                  const { ws } = entry;
-                  const hasParentInGroup =
-                    entry.isFamilyChild &&
-                    workspaces.some(
-                      (other) =>
-                        other.ws.id !== ws.id &&
-                        (other.ws.id === ws.originWorkspaceId ||
-                          (!other.isFamilyChild &&
-                            Boolean(ws.git?.repoKey) &&
-                            other.ws.git?.repoKey === ws.git?.repoKey)),
-                    );
-                  const metaParts: string[] = [];
-                  if (entry.agentCount > 0) {
-                    metaParts.push(
-                      entry.agentCount === 1
-                        ? t("companion.ws.agentOne")
-                        : t("companion.ws.agentsCount", { n: entry.agentCount }),
-                    );
-                  }
-                  if (entry.changedFilesCount > 0) {
-                    metaParts.push(
-                      entry.changedFilesCount === 1
-                        ? t("companion.ws.changeOne")
-                        : t("companion.ws.changesCount", { n: entry.changedFilesCount }),
-                    );
-                  }
-                  const showBranch = Boolean(ws.branch && ws.branch !== ws.name);
-                  const hasSubRow = showBranch || metaParts.length > 0;
-                  return (
-                    <div
-                      key={ws.id}
-                      className={`companion-ws-row${hasParentInGroup ? " is-child" : ""}${ws.unavailable ? " is-unav" : ""}`}
-                    >
-                      <button
-                        type="button"
-                        className="companion-ws-row-main"
-                        onClick={() => onSelectWs(ws.id)}
-                        onContextMenu={(e) => {
-                          e.preventDefault();
-                          onOpenWsMenu(e.currentTarget, entry, { x: e.clientX, y: e.clientY });
-                        }}
-                        title={ws.path}
-                      >
-                        <span className="companion-ws-row-ic" aria-hidden="true">
-                          {entry.isFamilyChild ? (
-                            <Icon name="branch" cls="xs" />
-                          ) : (
-                            <WorkspaceAvatar workspace={ws} size="xs" />
-                          )}
-                        </span>
-                        <span className="companion-ws-row-copy">
-                          <span className="companion-ws-row-top">
-                            <span className="companion-ws-row-name ell">{ws.name}</span>
-                          </span>
-                          {hasSubRow ? (
-                            <span className="companion-ws-row-meta">
-                              {showBranch ? <span className="companion-ws-row-branch ell">{ws.branch}</span> : null}
-                              {entry.attentionCount > 0 ? (
-                                <span className="companion-ws-sig is-att" aria-hidden="true" />
-                              ) : entry.runningCount > 0 ? (
-                                <span className="companion-ws-sig is-run" aria-hidden="true" />
-                              ) : null}
-                              {metaParts.length > 0 ? <span className="ell">{metaParts.join(" · ")}</span> : null}
-                            </span>
-                          ) : null}
-                        </span>
-                      </button>
-
-                      <div className="companion-ws-row-acts">
-                        <button
-                          type="button"
-                          className="ibtn sm companion-ws-mention-btn"
-                          aria-label={t("companion.ws.mention")}
-                          data-tip={t("companion.ws.mention")}
-                          disabled={companionArchived}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onMentionWs(ws);
-                          }}
-                        >
-                          <Icon name="comment" cls="xs" />
-                        </button>
-                        <button
-                          type="button"
-                          className="ibtn sm companion-ws-more-btn"
-                          aria-label={t("common.more")}
-                          aria-haspopup="menu"
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            onOpenWsMenu(e.currentTarget, entry);
-                          }}
-                        >
-                          <Icon name="more" cls="xs" />
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          ))}
-        </div>
-      </SidebarCollapse>
-    </section>
-  );
-}
 
 function CompanionWsDetailSubtabs({
   subTab,
   visible,
   agentsCount,
+  withWorkers,
   changesCount,
   onChange,
 }: {
   subTab: WsDetailTab;
   visible: boolean;
   agentsCount: number;
+  withWorkers: boolean;
   changesCount: number;
   onChange: (next: WsDetailTab) => void;
 }) {
   const t = useT();
   const thumb = useSlidingThumb<HTMLFieldSetElement>(subTab, {
     active: visible,
-    measureDeps: `${agentsCount}:${changesCount}`,
+    measureDeps: `${agentsCount}:${changesCount}:${withWorkers}`,
   });
 
   return (
@@ -909,9 +716,9 @@ function CompanionWsDetailSubtabs({
           aria-pressed={subTab === "agents"}
           onClick={() => onChange("agents")}
         >
-          <Icon name="agent" cls="xs" />
-          <span>{t("companion.ws.tab.agents")}</span>
-          {agentsCount > 0 ? <span className="companion-seg-count num">{agentsCount}</span> : null}
+          <Icon name={withWorkers ? "goal" : "agent"} cls="xs" />
+          <span className="ell">{t(withWorkers ? "companion.ws.tab.work" : "companion.ws.tab.agents")}</span>
+          {!withWorkers && agentsCount > 0 ? <span className="companion-seg-count num">{agentsCount}</span> : null}
         </button>
         <button
           ref={thumb.setItemRef("files")}
@@ -920,7 +727,7 @@ function CompanionWsDetailSubtabs({
           onClick={() => onChange("files")}
         >
           <Icon name="folder" cls="xs" />
-          <span>{t("companion.ws.tab.files")}</span>
+          <span className="ell">{t("companion.ws.tab.files")}</span>
         </button>
         <button
           ref={thumb.setItemRef("changes")}
@@ -929,7 +736,7 @@ function CompanionWsDetailSubtabs({
           onClick={() => onChange("changes")}
         >
           <Icon name="commit" cls="xs" />
-          <span>{t("companion.ws.tab.changes")}</span>
+          <span className="ell">{t("companion.ws.tab.changes")}</span>
           {changesCount > 0 ? <span className="companion-seg-count num">{changesCount}</span> : null}
         </button>
       </fieldset>

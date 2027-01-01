@@ -18,13 +18,15 @@ import {
   type LibraryAdoption,
   type LibraryEntry,
   type LibraryMcp,
-  type LibrarySkill,
+  LibrarySkill,
   type PermissionMode,
   type ProfilePackage,
   type RamulusEnvContext,
+  type RoleArchetype,
   type SkillPackage,
   type SuitePackage,
 } from "@ramulus/core";
+import { builtinDiscovery, builtinTaskHints } from "./builtin-guidance.ts";
 import { computeTreeDigest } from "./digest.ts";
 import { defaultProfileCatalog, type ProfileCatalog } from "./registry.ts";
 
@@ -93,6 +95,7 @@ export interface ResolveAdoptionInput {
   extraSkills?: readonly SkillPackage[];
   /** Active instruction set ID (default: "default"). */
   activeInstructionSetId?: string;
+  instructionSets?: readonly import("@ramulus/core").LibraryInstructionSet[];
   /** Optional historical revision lookup for pinnedRevision targets. */
   resolveRevision?: AdoptLibraryOptions["resolveRevision"];
   /** Optional Skill Router configuration from Host LibrarySettings. */
@@ -133,6 +136,7 @@ function skillToLibrarySkill(pkg: SkillPackage): LibrarySkill {
     name: pkg.name,
     description: pkg.description,
     text: pkg.entryMarkdown,
+    ...(pkg.nativeTools?.length ? { nativeTools: pkg.nativeTools } : {}),
     ...(Object.keys(pkg.references).length ? { references: pkg.references } : {}),
     version: pkg.version,
     digest: pkg.digest,
@@ -155,6 +159,7 @@ export function librarySkillToPackage(entry: LibraryEntry): SkillPackage | null 
     })),
     description: r.description.slice(0, 256),
     domain: r.domain ?? "custom",
+    ...(r.nativeTools?.length ? { nativeTools: r.nativeTools } : {}),
     entryMarkdown: r.text,
     references: r.references ?? {},
     readOnly: false,
@@ -176,6 +181,7 @@ export function libraryProfileToPackage(entry: LibraryEntry): ProfilePackage | n
     })),
     description: s.description.slice(0, 256),
     domain: s.domain ?? "custom",
+    ...(s.nativeTools?.length ? { nativeTools: s.nativeTools } : {}),
     entryMarkdown: s.text,
     references: s.references ?? {},
     readOnly: false,
@@ -241,6 +247,7 @@ export function librarySuiteToPackage(entry: LibraryEntry): SuitePackage | null 
       })),
       description: s.description.slice(0, 256),
       domain: s.domain ?? "custom",
+      ...(s.nativeTools?.length ? { nativeTools: s.nativeTools } : {}),
       entryMarkdown: s.text,
       references: s.references ?? {},
       readOnly: false,
@@ -269,6 +276,7 @@ export function librarySuiteToPackage(entry: LibraryEntry): SuitePackage | null 
     })),
     description: s.description,
     domain: s.domain ?? "custom",
+    ...(s.nativeTools?.length ? { nativeTools: s.nativeTools } : {}),
     entryMarkdown: s.text,
     references: s.references ?? {},
     readOnly: false,
@@ -311,6 +319,7 @@ export interface L0BootstrapOptions {
   isReadOnly?: boolean | undefined;
   suiteName?: string | null | undefined;
   profileName?: string | null | undefined;
+  archetype?: RoleArchetype | undefined;
   companionRole?: CompanionTurnRole | null | undefined;
   graphLaunchMode?: GraphLaunchMode | undefined;
   usesSpecSkill?: boolean | undefined;
@@ -408,34 +417,19 @@ const liveOptIn =
   "Start `ramulus-computer-live` only for explicit “Go Live” or Live mode by name. “Show me the button in real time”, demos and recording never start Live.";
 const actionGuidance = "For actions, inspect, act and verify to completion.";
 
-function scenarioGuidanceLine(
-  scenario: GuidanceScenario,
-  companionRole?: CompanionTurnRole | null,
-  usesSpecSkill?: boolean,
-  envContext?: RamulusEnvContext | null,
-  readOnly = false,
-  capabilities: { hasAnyGeneralBuiltin: boolean; hasBuiltin: (name: string) => boolean } = {
-    hasAnyGeneralBuiltin: true,
-    hasBuiltin: () => true,
-  },
-): string | null {
+function scenarioGuidanceLine(options: L0BootstrapOptions, hasBuiltin: (name: string) => boolean): string | null {
+  const { scenario, companionRole, usesSpecSkill, envContext, isReadOnly: readOnly } = options;
   const action = readOnly ? "Observe only." : `${actionGuidance} Recover stale controls yourself.`;
-  const liveReminder =
-    capabilities.hasBuiltin("ramulus-computer-live") && envContext?.computerLiveReady ? `\n- ${liveOptIn}` : "";
+  const liveReminder = hasBuiltin("ramulus-computer-live") && envContext?.computerLiveReady ? `\n- ${liveOptIn}` : "";
   switch (scenario) {
-    case "default": {
-      const native = "- Use native tools first for edits, search and routine Git.";
-      if (!capabilities.hasAnyGeneralBuiltin) return native;
-      const discovery =
-        ' Read `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` or `load_skill`. Index `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"`.';
-      return native + discovery;
-    }
+    case "default":
+      return "- Use native tools first for edits, search and single-tree Git.";
     case "spec":
-      return `- Spec session: ${capabilities.hasBuiltin("ramulus-spec") ? "load `ramulus-spec` directly. " : ""}Honor any active Planning Boundary (\`allowCodeWrite=false\`) before editing code.`;
+      return `- Spec session: ${hasBuiltin("ramulus-spec") ? "load `ramulus-spec` directly. " : ""}Honor any active Planning Boundary (\`allowCodeWrite=false\`) before editing code.`;
     case "orchestration": {
       const guides = [
-        usesSpecSkill && capabilities.hasBuiltin("ramulus-spec") && "`ramulus-spec`",
-        capabilities.hasBuiltin("ramulus-orchestration") && "`ramulus-orchestration`",
+        usesSpecSkill && hasBuiltin("ramulus-spec") && "`ramulus-spec`",
+        hasBuiltin("ramulus-orchestration") && "`ramulus-orchestration`",
       ].filter(Boolean);
       const lines = [
         usesSpecSkill
@@ -443,19 +437,19 @@ function scenarioGuidanceLine(
           : "- Orchestration session.",
       ];
       if (guides.length) lines.push(`Load ${guides.join(" and ")} directly.`);
-      if (capabilities.hasBuiltin("ramulus-worktree") && envContext?.isGit !== false && !readOnly) {
+      if (hasBuiltin("ramulus-worktree") && envContext?.isGit !== false && !readOnly) {
         lines.push(
           "Read `ramulus-worktree` for parallel writes or missing inputs. Use `worktree ensure --file` or `--package` in place. For pnpm use `worktree deps prepare`.",
         );
       }
-      if (usesSpecSkill && capabilities.hasBuiltin("ramulus-spec") && !readOnly)
-        lines.push("Update verified tasks via `ramulus spec task check`.");
+      if (usesSpecSkill && hasBuiltin("ramulus-spec") && !readOnly)
+        lines.push("After verification → `ramulus spec task check`.");
       return lines.join(" ");
     }
     case "browser": {
-      if (!capabilities.hasBuiltin("ramulus-browser")) return null;
+      if (!hasBuiltin("ramulus-browser")) return null;
       const bound = envContext?.boundBrowserSession?.id;
-      const hasComputer = capabilities.hasBuiltin("ramulus-computer");
+      const hasComputer = hasBuiltin("ramulus-computer");
       const session = bound ? `Keep bound session \`${bound}\` for matching work.` : "Reuse the matching task session.";
       const dialogs = hasComputer
         ? " OS dialogs → background `ramulus-computer`, then verify in the same tab. No automatic foreground fallback."
@@ -463,37 +457,37 @@ function scenarioGuidanceLine(
       return `- Browser Co-Pilot: ${browserTargetGuidance(true, hasComputer)} ${session} ${action} Keep forms and in-page dialogs here. Use snapshot/batch/console/network and human handoff for sign-in.${dialogs}${liveReminder}`;
     }
     case "computer": {
-      if (!capabilities.hasBuiltin("ramulus-computer")) return null;
+      if (!hasBuiltin("ramulus-computer")) return null;
       const bound = envContext?.boundComputerSession?.id;
       const target = bound
         ? `keep bound session \`${bound}\` for matching work`
         : "verify an existing window in `targets`";
-      const browser = capabilities.hasBuiltin("ramulus-browser");
+      const browser = hasBuiltin("ramulus-browser");
       const check =
         browser && envContext?.browserReady === false ? " Check `ramulus browser status` once if needed." : "";
       return `- Computer Co-Pilot: ${browserTargetGuidance(browser, true)}${check} Apps/OS dialogs and pointing out buttons → \`ramulus-computer\` (background input first), ${target}. ${action} Recheck tab after dialogs. Hand off sign-in. No automatic foreground fallback or display substitution.${liveReminder}`;
     }
     case "computer_live": {
-      if (!capabilities.hasBuiltin("ramulus-computer-live") || !envContext?.computerLiveReady) return null;
+      if (!hasBuiltin("ramulus-computer-live") || !envContext?.computerLiveReady) return null;
       const bound = envContext.boundComputerSession;
       if (!bound?.id || bound.mode !== "live") {
         return `- ${liveOptIn} No Live session is bound. Never join another session or switch modes on your own.`;
       }
-      const hasComputer = capabilities.hasBuiltin("ramulus-computer");
+      const hasComputer = hasBuiltin("ramulus-computer");
       const handoff = hasComputer
         ? " Hand off long/unattended tasks to `ramulus-computer` only with operator approval."
         : "";
-      return `- Computer Live: Verify bound Live session \`${bound.id}\` is still active before continuing with \`ramulus-computer-live\`. Never restart a stopped session. Use fresh frames, yield on takeover and respect session permissions (\`guide\` only annotates, \`act\` allows requested actions). Yield immediately on \`physical_preempt\`/\`stale_frame_nack\`.${handoff}`;
+      return `- Computer Live: Verify bound Live session \`${bound.id}\` is still active via shell \`"$RAMULUS_CLI_BIN" computer session list --json\`. Use \`ramulus-computer-live\` and fresh frames. \`guide\` only annotates, \`act\` allows requested actions. After \`stale_frame_nack\` or a brief \`controller.liveGesture\` clears, re-observe and continue unfinished work. Yield on takeover or \`physical_preempt\`. Never restart a stopped session.${handoff}`;
     }
     case "companion": {
       const companionSkill = companionRole ? COMPANION_SKILL_BY_ROLE[companionRole] : "ramulus-companion-*";
-      if (companionRole === "main" && capabilities.hasBuiltin(companionSkill)) {
+      if (companionRole === "main" && hasBuiltin(companionSkill)) {
         return [
           "- **Companion Main** — aim for 3–5 seconds in the user’s language. Skip setup and probes. Keep reasoning and logs private. Plain text is for Host recovery only.",
-          '- **Known answer** — run `"$RAMULUS_CLI_BIN" companion publish --intent answer --text "…"` now. **One lookup** — read first. Publish only the result.',
-          '- **Beyond one quick check** — first run `"$RAMULUS_CLI_BIN" companion publish --intent progress --text "…"` as a standalone call. Name the next step before reading files or drafting Worker briefs.',
+          '- **Do it yourself by default**, including follow-ups, several lookups, calculations and small comparisons. Publish only the result via `"$RAMULUS_CLI_BIN" companion publish --intent answer --text "…"`.',
+          '- If work takes time, send `"$RAMULUS_CLI_BIN" companion publish --intent progress --text "…"` as a standalone call and continue yourself. If unsure, check scope first.',
           '- Recover missing context via `"$RAMULUS_CLI_BIN" companion chat history --limit 8 --json`. Latest instructions override history. Ask if scope is unclear. Check operand order and signs for every subtotal.',
-          '- **Dispatch slow work asynchronously now** via `"$RAMULUS_CLI_BIN" companion worker start --title "…" --brief "…" --json`. Never use native subagents for checks. Parallelize within grants and capacity. Specify exact inputs, scope, method and first evidence within 30 seconds.',
+          '- **Only for confirmed long-running work** (large batches, sustained waits) within grants, start one Worker via `"$RAMULUS_CLI_BIN" companion worker start --title "…" --brief "…" --json`. Use a public title. Request evidence within 30 seconds. Never use native subagents.',
           "- **Handoff** — check accepted `workerId` receipts privately, then confirm via `--intent answer`. If blocked, publish the reason and next step immediately. End this turn. Never poll, take over or stop other work.",
           "- **Brief updates and handoffs** — one short sentence without jargon, rules or file lists.",
           "- **Within 60 seconds** deliver a verified finding or blocker beyond the handoff. On wake, verify and publish each result immediately even if others are blocked. Combine related updates. Finish with a complete, self-contained answer.",
@@ -504,8 +498,8 @@ function scenarioGuidanceLine(
       if (companionRole === "worker") {
         return [
           '- **Worker** — first run `"$RAMULUS_CLI_BIN" companion turn context --json`. Do the assigned work yourself within grants. Never delegate or reply to users.',
-          '- Read only assigned inputs. Report unclear scope as blocked. Never guess. Use scratch. Report privately via `"$RAMULUS_CLI_BIN" companion worker report --status <done|failed> --summary "…"`.',
-          "- Within 30 seconds send verified evidence or a blocker. Use `--status partial` only if still working, then finish. Never report plans.",
+          '- Read only assigned files. Keep inputs read-only. Write only in scratch unless explicitly authorized. Report unclear scope as blocked. Report privately via `"$RAMULUS_CLI_BIN" companion worker report --status <done|failed> --summary "…"`.',
+          "- Use the default working directory. Within 30 seconds send evidence or a blocker. Use `--status partial` only while working. Verify final report acceptance on every turn, including follow-ups. Never report plans.",
           '- Skip setup and help. If needed, read `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/ramulus-companion-worker/SKILL.md"` or `load_skill`.',
         ].join("\n");
       }
@@ -534,6 +528,16 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     : true;
   const hasAnyBuiltin = enabledBuiltinSet ? enabledBuiltinSet.size > 0 : true;
 
+  const discovery = hasAnyGeneralBuiltin && options.scenario !== "companion";
+  const hints =
+    discovery && enabledBuiltinSet && (options.scenario === "default" || options.scenario === "orchestration")
+      ? builtinTaskHints(enabledBuiltinSet, {
+          profileName: options.profileName,
+          archetype: options.archetype,
+          readOnly: options.isReadOnly,
+          envContext: options.envContext,
+        })
+      : [];
   const heading = "## Ramulus Environment";
   const readyOptions = {
     allowBrowserReady: hasBuiltin("ramulus-browser"),
@@ -541,14 +545,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     allowComputerLiveReady: hasBuiltin("ramulus-computer-live"),
   };
   const envLine = formatEnvContextLine(options.envContext, readyOptions);
-  const guidance = scenarioGuidanceLine(
-    options.scenario,
-    options.companionRole,
-    options.usesSpecSkill,
-    options.envContext,
-    options.isReadOnly,
-    { hasAnyGeneralBuiltin, hasBuiltin },
-  );
+  const guidance = scenarioGuidanceLine(options, hasBuiltin);
   // A Studio ID is a Host resource; searching the filesystem can pick unrelated footage.
   const studioHint =
     enabledBuiltinSet?.has("ramulus-video-studio") &&
@@ -594,7 +591,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     ? '- When delegating, pass `--profile <role>` on `"$RAMULUS_CLI_BIN" agent delegate` (or `"profile": "<role>"` per node in `assignment apply` JSON) and omit `--executor`/`--model`/`--effort` so Host applies Capability Routing and user defaults.'
     : null;
   const conciseDelegationLine = options.suiteName
-    ? '- Delegate with `--profile <role>` (`"profile"` per node in `assignment apply` JSON) and omit `--executor`/`--model`/`--effort` for Capability Routing.'
+    ? '- Delegate via `--profile <role>` (node `"profile"`). Omit `--executor`/`--model`/`--effort`.'
     : null;
   const hasGenui = hasBuiltin("ramulus-genui");
   const isOrchestrationCoordinator =
@@ -611,11 +608,11 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
           : null;
   const conciseOrchFastPathLine =
     isConfirmGraph && hasBuiltin("ramulus-orchestration") && !isOrchestrationWorker
-      ? "- **Confirm-graph mode:** Stage the task DAG via `assignment apply --input dag.json --confirm-graph --json` (omit `--wait`), summarize briefly, and end your turn so the user can edit & confirm before running."
+      ? "- `assignment apply --input dag.json --confirm-graph --json` (omit `--wait`). Stop for user review."
       : isOrchestrationCoordinator && hasBuiltin("ramulus-orchestration")
         ? "- Use `--wait --json` when supported. Check inline reports and pending decisions."
         : isOrchestrationWorker && hasBuiltin("ramulus-orchestration")
-          ? "- Report once via a final `ramulus-report` JSON block or `agent report`. Include evidence and any outstanding decisions."
+          ? "- Report evidence and open decisions once via a final `ramulus-report` JSON block or `agent report`."
           : null;
   const visualCue =
     !hasGenui || (options.scenario === "companion" && options.companionRole && options.companionRole !== "main")
@@ -694,7 +691,11 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const preferredGenui = studioHint && options.scenario === "default" ? visualCue : fullGenuiLine;
   const verbose = [envLine, scenarioLine, orchFastPathLine, fullAutomationLine, preferredGenui];
   const role = [readOnlyLine, profileLine, rosterLine];
-  const compactRoutes = [conciseOrchFastPathLine, conciseAutomationLine, visualCue];
+  const conciseVisualCue =
+    visualCue && options.scenario === "orchestration"
+      ? "- Use `ramulus-genui` for visual evidence in complex reports. Bare refs, no fence."
+      : visualCue;
+  const compactRoutes = [conciseOrchFastPathLine, conciseAutomationLine, conciseVisualCue];
   const compact = [scenarioLine, ...compactRoutes];
   const compactGuidance =
     options.scenario === "default" && hasAnyGeneralBuiltin
@@ -713,12 +714,14 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     },
     readyOptions,
   );
-  const variants = [
+  const verboseVariants = [
     [...verbose, refsLine, ...role, fullDelegationLine, customSkillsLine],
     [...verbose, refsLine, ...role, fullDelegationLine],
     [...verbose, ...role, fullDelegationLine],
     [envLine, scenarioLine, orchFastPathLine, fullAutomationLine, visualCue, ...role, fullDelegationLine],
     [envLine, ...compact, ...role, fullDelegationLine],
+  ];
+  const compactVariants = [
     [envLine, ...compact, refsLine, ...role, conciseDelegationLine],
     [envLine, ...compact, readOnlyLine, profileLine, conciseDelegationLine],
     // Shorten the Skill lookup instructions before dropping live Host, Spec
@@ -740,14 +743,40 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     [compactEnv, worktreeHint, compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [compactEnv, worktreeGuidance(true), compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [...compact, readOnlyLine, conciseDelegationLine],
-    [worktreeGuidance(true), compactGuidance, ...compactRoutes, readOnlyLine],
-    [guidance, conciseOrchFastPathLine, visualCue, readOnlyLine],
+    [worktreeGuidance(true), guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
   ];
-  for (const lines of variants) {
-    const prompt = assemble(...lines, cliLine);
-    if (estimateTokens(prompt) <= tokenBudget) return prompt;
+  const conciseCli = discovery
+    ? '- CLI `"$RAMULUS_CLI_BIN"`. Exit 6 → `receipt get <command-id> --json` before retry.'
+    : cliLine;
+  for (const [variants, short, cli] of [
+    [verboseVariants, false, cliLine],
+    [compactVariants, true, conciseCli],
+  ] as const) {
+    for (const lines of variants) {
+      // A concrete example replaces the generic path only when it fits alongside the existing guidance.
+      const context = lines.join("\n");
+      const hint = hints.find(({ name }) => !context.includes(`\`${name}\``));
+      if (hint) {
+        const example = assemble(...lines, builtinDiscovery(short, hint.example), cli);
+        if (estimateTokens(example) <= tokenBudget) return example;
+      }
+      const prompt = assemble(...lines, discovery ? builtinDiscovery(short) : null, cli);
+      if (estimateTokens(prompt) <= tokenBudget) return prompt;
+    }
   }
-  return assemble(guidance, conciseOrchFastPathLine, readOnlyLine, cliLine);
+  // Even a crowded confirmation session must keep the target, Live opt-in and review gate.
+  const essential = [
+    guidance,
+    conciseOrchFastPathLine,
+    conciseAutomationLine,
+    readOnlyLine && "- Read-only role. Observe and report only.",
+    conciseDelegationLine,
+    discovery ? builtinDiscovery(true) : null,
+    conciseCli,
+  ];
+  const minimal = assemble(...essential, visualCue && "- Visuals → `ramulus-genui`.");
+  if (estimateTokens(minimal) <= tokenBudget) return minimal;
+  return assemble(...essential);
 }
 
 // Add cross-skill delivery cues to the effective snapshot only. Portable packages
@@ -782,10 +811,12 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   const catalog = input.catalog ?? defaultProfileCatalog;
   const now = input.now ?? Date.now();
   const base = adoptLibrary(input.libraryEntries, input.workspaceId, input.executor, {
+    ...(input.instructionSets ? { instructionSets: input.instructionSets } : {}),
     ...(input.activeInstructionSetId ? { activeInstructionSetId: input.activeInstructionSetId } : {}),
     ...(input.resolveRevision ? { resolveRevision: input.resolveRevision } : {}),
   });
-  const activeEntries = input.libraryEntries.filter((e) => !e.disabled);
+  const revisions = { ...base.entryRevisions };
+  const activeEntries = input.libraryEntries.filter((e) => !e.disabled && !e.offHere);
 
   // Map library skill resource objects back to their LibraryEntry for stable revision-keyed digest caching.
   const skillEntryByResource = new Map<LibrarySkill, LibraryEntry>();
@@ -810,6 +841,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   let suite: SuitePackage | null = null;
   if (input.suiteName) {
     const libSuiteEntry = activeEntries.find((e) => e.resource.kind === "suite" && e.resource.name === input.suiteName);
+    if (libSuiteEntry) revisions[libSuiteEntry.id] = libSuiteEntry.revision;
     suite = (libSuiteEntry ? librarySuiteToPackage(libSuiteEntry) : null) ?? catalog.getSuite(input.suiteName);
   }
 
@@ -822,6 +854,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
       const libProfEntry = activeEntries.find(
         (e) => e.resource.kind === "profile" && e.resource.name === effectiveProfileName,
       );
+      if (libProfEntry) revisions[libProfEntry.id] = libProfEntry.revision;
       profile =
         (libProfEntry ? libraryProfileToPackage(libProfEntry) : null) ?? catalog.getProfile(effectiveProfileName);
     }
@@ -838,6 +871,25 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
     const key = s.name.toLowerCase();
     if (seenSkills.has(key)) return;
     seenSkills.add(key);
+    if (s.nativeTools?.length && s.source !== "builtin") {
+      // Keep setup advice local to the selected Skill. Never mutate the Library entry.
+      const cue = `Optional native tools: ${[...new Set(s.nativeTools)].join(", ")}. Check only tools this task needs on its Host. If unavailable, suggest Settings → Native CLI tools. This declaration grants no permissions.`;
+      const text = `${s.text.trimEnd()}\n\n${cue}`;
+      // A maximum-size Skill must still fit the adoption snapshot intact.
+      if (LibrarySkill.shape.text.safeParse(text).success) {
+        skills.push({
+          ...s,
+          text,
+          digest: cachedDigest(s.digest ? `native-tools:${s.digest}:${cue}` : null, undefined, () => ({
+            "SKILL.md": text,
+            ...Object.fromEntries(
+              Object.entries(s.references ?? {}).map(([name, body]) => [`references/${name}`, body]),
+            ),
+          })),
+        });
+        return;
+      }
+    }
     skills.push(s);
   };
 
@@ -855,6 +907,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   for (const slug of profile?.optionalLibrarySkills ?? []) {
     const entry = activeEntries.find((e) => e.resource.kind === "skill" && e.resource.name === slug);
     if (entry && entry.resource.kind === "skill") {
+      if (!seenSkills.has(entry.resource.name.toLowerCase())) revisions[entry.id] = entry.revision;
       addSkill({
         ...entry.resource,
         source: entry.resource.source ?? "library",
@@ -867,6 +920,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   for (const slug of suite?.requiresSkills ?? []) {
     const entry = activeEntries.find((e) => e.resource.kind === "skill" && e.resource.name === slug);
     if (entry && entry.resource.kind === "skill") {
+      if (!seenSkills.has(entry.resource.name.toLowerCase())) revisions[entry.id] = entry.revision;
       addSkill({
         ...entry.resource,
         source: entry.resource.source ?? "library",
@@ -922,6 +976,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
       const qualified = `ramulus-${entry.resource.name}`;
       if (!seenMcp.has(qualified)) {
         seenMcp.add(qualified);
+        revisions[entry.id] = entry.revision;
         servers.push({ name: qualified, server: entry.resource.server });
       }
     }
@@ -935,6 +990,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
     isReadOnly,
     suiteName: suite?.name ?? null,
     profileName: profile?.name ?? null,
+    archetype: profile?.archetype,
     companionRole: activeCompanionRole,
     usesSpecSkill,
     resolvedRosterSummary: input.resolvedRosterSummary,
@@ -977,6 +1033,9 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
       return catalog.getProfile(slug, suite.name);
     };
 
+    const enabled = new Set(
+      skills.filter((s) => s.source === "builtin" && !COMPANION_ROLE_SKILLS.has(s.name)).map((s) => s.name),
+    );
     const seenSub = new Set(subagents.map((s) => s.name));
     for (const slug of candidateSlugs) {
       if (slug === profile.name) continue;
@@ -985,10 +1044,23 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
       const candidate = resolveRoleProfile(slug);
       if (!candidate || !candidate.nativeSubagentEligible) continue;
       seenSub.add(candidate.name);
+      const roleText = [candidate.entryMarkdown];
+      if (enabled.size && !activeCompanionRole) {
+        const roleHints = builtinTaskHints(enabled, {
+          profileName: candidate.name,
+          archetype: candidate.archetype,
+          readOnly: isReadOnly || candidate.access === "read-only",
+          envContext: input.envContext,
+        })
+          .slice(0, 2)
+          .map(({ hint }) => hint);
+        roleText.push(builtinDiscovery(false));
+        if (roleHints.length) roleText.push(`- ${roleHints.join(" · ")}`);
+      }
       subagents.push({
         name: candidate.name,
         description: candidate.description,
-        text: candidate.entryMarkdown,
+        text: roleText.join("\n\n"),
         ...(candidate.model !== undefined ? { model: candidate.model } : {}),
         ...(candidate.effort !== undefined ? { effort: candidate.effort } : {}),
         ...(candidate.bundledSkills.length || candidate.optionalLibrarySkills.length
@@ -1009,6 +1081,7 @@ export function resolveAgentAdoption(input: ResolveAdoptionInput): ResolvedAdopt
   }
 
   const adoption: LibraryAdoption = {
+    entryRevisions: revisions,
     instructions,
     skills,
     servers,

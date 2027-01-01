@@ -62,6 +62,10 @@ describe("Companion v2.0 i18n parity and ICU messages", () => {
   it("formats Companion v2.0 ICU templates cleanly in zh-CN and en", () => {
     const zh = createI18n("zh-CN");
     const en = createI18n("en");
+    expect(translate(zh, "companion.create.hostCount", { n: 2 })).toBe("2 位伙伴");
+    expect(translate(en, "companion.create.hostCount", { n: 1 })).toBe("1 companion");
+    expect(translate(en, "companion.create.hostCount", { n: 2 })).toBe("2 companions");
+    expect(translate(zh, "sel.target.companion", { name: "My Companion" })).toBe("伙伴 · My Companion");
     expect(translate(zh, "companion.budget.warn_80", { pct: 84 })).toContain("84%");
     expect(translate(en, "companion.budget.warn_80", { pct: 84 })).toContain("84%");
     expect(translate(zh, "companion.capacity.slots", { used: 2, limit: 4 })).toContain("2/4");
@@ -72,5 +76,26 @@ describe("Companion v2.0 i18n parity and ICU messages", () => {
     expect(translate(en, "plans.capacityActive", { used: 5 })).toContain("5");
     expect(translate(zh, "peers.testOkActive", { ms: 12, active: 2 })).toContain("12ms");
     expect(translate(en, "peers.testOkActive", { ms: 12, active: 2 })).toContain("12ms");
+  });
+
+  it("localizes DashScope realtime capability and sample-rate notes", () => {
+    const zh = createI18n("zh-CN");
+    const en = createI18n("en");
+    expect(
+      translate(zh, "voice.cloud.modelNote.qwenAsr", {
+        regions: translate(zh, "voice.cloud.modelRegion.beijingSingapore"),
+      }),
+    ).toContain("8 / 16 kHz");
+    expect(
+      translate(zh, "voice.cloud.modelNote.runTask8k", { regions: translate(zh, "voice.cloud.modelRegion.beijing") }),
+    ).toContain("8 kHz");
+    expect(
+      translate(en, "voice.cloud.modelNote.runTask16k", {
+        regions: translate(en, "voice.cloud.modelRegion.beijingSingapore"),
+      }),
+    ).toContain("live captions enabled");
+    expect(catalogs["zh-CN"]["voice.cloud.modelRegion.beijingSingapore"]).not.toBe(
+      catalogs.en["voice.cloud.modelRegion.beijingSingapore"],
+    );
   });
 });

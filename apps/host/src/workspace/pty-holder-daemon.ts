@@ -4,10 +4,8 @@
 // Survives Host restarts, independent upgrades, and `pnpm dev:host` L2 reloads across macOS, Linux,
 // Portable Linux, and Windows.
 import { randomBytes } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync, unlinkSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
+import { existsSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type Socket } from "node:net";
-import { dirname, join } from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import type { TerminalInfo } from "@ramulus/core";
 import { IpcEndpointOccupiedError, listenAtomicIpcServer } from "@ramulus/host-service/ipc-endpoint";
@@ -31,8 +29,9 @@ import {
 import { EXITED_TERMINAL_TTL_MS, TerminalScrollback } from "@ramulus/host-service/pty-vt";
 import type { IPty } from "node-pty";
 import { createHolderIdleTimer } from "../runtime/holder-idle.ts";
+import { ensureSpawnHelper, releaseWindowsPtyOnExit, signalPty, windowsPtyOptions } from "../util/pty-spawn.ts";
+import { cleanOscTitle, parseOsc7Cwd } from "./terminal-osc.ts";
 
-const require = createRequire(import.meta.url);
 const MAX_HELD_TERMINALS = 32;
 const OSC_TAIL_LIMIT = 512;
 const OUTPUT_COALESCE_MS = 4;
@@ -55,39 +54,6 @@ interface HeldTerminal {
   paused: boolean;
   exited: Promise<void>;
   disposePty: (() => void) | null;
-}
-
-function ensureSpawnHelper(): void {
-  const root = dirname(require.resolve("node-pty/package.json"));
-  for (const arch of ["darwin-arm64", "darwin-x64"]) {
-    const helper = join(root, "prebuilds", arch, "spawn-helper");
-    if (!existsSync(helper)) continue;
-    try {
-      accessSync(helper, constants.X_OK);
-    } catch {
-      chmodSync(helper, 0o755);
-    }
-  }
-}
-
-function cleanOscTitle(raw: string): string | null {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: strip non-printable control bytes from OSC title
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
-  if (!cleaned) return null;
-  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
-}
-
-function parseOsc7Cwd(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== "file:") return null;
-    const decoded = decodeURIComponent(url.pathname);
-    return decoded || null;
-  } catch {
-    return null;
-  }
 }
 
 function writeFrame(socket: Socket | null, msg: PtyHolderServerMessage): void {
@@ -125,7 +91,6 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
   const terms = new Map<string, HeldTerminal>();
   const closing = new Set<HeldTerminal>();
 
-  let helperChecked = false;
   let boundTimeline: { hostId: string; dataEpoch: string } | null = null;
   let activeClient: Socket | null = null;
   let clientSubscribed = false;
@@ -199,7 +164,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
           nextTitle = cleaned;
         }
       } else if (code === "7") {
-        const parsed = parseOsc7Cwd(payload);
+        const parsed = parseOsc7Cwd(payload, options.platform);
         if (parsed && parsed !== term.info.cwd) {
           term.info = { ...term.info, cwd: parsed, updatedAt: now() };
           nextCwd = parsed;
@@ -262,19 +227,18 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
   ): Promise<void> {
     const { spawn } = (await import("node-pty")) as typeof import("node-pty");
     if (closed) throw new Error("PTY holder is shutting down");
-    if (!helperChecked) {
-      ensureSpawnHelper();
-      helperChecked = true;
-    }
+    ensureSpawnHelper();
     const cols = Math.max(2, Math.min(1000, Math.round(params.cols)));
     const rows = Math.max(1, Math.min(1000, Math.round(params.rows)));
     const pty = spawn(params.shell, [...params.args], {
+      ...windowsPtyOptions(),
       name: "xterm-256color",
       cwd: params.cwd,
       cols,
       rows,
       env: params.env,
     });
+    releaseWindowsPtyOnExit(pty);
     const ts = now();
     term.pty = pty;
     term.pid = typeof pty.pid === "number" && pty.pid > 0 ? pty.pid : null;
@@ -518,16 +482,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
         const { id, signal } = params as { id: string; signal: "SIGINT" | "SIGTERM" | "SIGKILL" };
         const term = terms.get(id);
         if (!term?.pty) return false;
-        if (signal === "SIGINT") {
-          term.pty.write("\x03");
-          return true;
-        }
-        try {
-          term.pty.kill(signal);
-          return true;
-        } catch {
-          return false;
-        }
+        return signalPty(term.pty, signal, options.platform);
       }
       case "pause": {
         const { id } = params as { id: string };
@@ -593,6 +548,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
         clearPendingOutput(term);
         term.scrollback.reset();
         await spawnPtyInto(term, p);
+        term.info = { ...term.info, generation: (term.info.generation ?? 0) + 1, oscTitle: null, activity: null };
         return snapshotOf(term);
       }
       case "close": {

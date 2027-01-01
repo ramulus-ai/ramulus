@@ -1,4 +1,4 @@
-import { CommandOutcomeUnknownError, createHostStore, type HostClient } from "@ramulus/client";
+import { CommandOutcomeUnknownError, createHostStore, type HostClient, HostRequestError } from "@ramulus/client";
 import type { Receipt } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -8,7 +8,7 @@ import { PairRoute, pairCodeFromLocation, reconnectPairedHost } from "./connecti
 import { createFixtureClient } from "./fixtures/index.ts";
 import { I18nProvider } from "./i18n.tsx";
 import { webPlatform } from "./platform.ts";
-import { chooseDestinationMenuItem } from "./shell/navigation.test-support.ts";
+import { chooseDestinationMenuItem, selectWorktrees } from "./shell/navigation.test-support.ts";
 import { formatChordText } from "./state/shortcuts.ts";
 import { preloadSettings, Workbench } from "./Workbench.tsx";
 
@@ -42,6 +42,25 @@ it("exchanges a one-time pairing code once under StrictMode", async () => {
   );
   await waitFor(() => expect(onDone).toHaveBeenCalledOnce());
   expect(pair).toHaveBeenCalledExactlyOnceWith("one-time-code");
+  fixture.dispose();
+});
+
+it("localizes a rejected pairing link without exchanging the one-time code again", async () => {
+  const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+  const pair = vi.fn().mockRejectedValue(new HostRequestError(401, "invalid_pair_code", "expired"));
+  const client = { ...fixture, pair };
+  const onDone = vi.fn();
+  const route = (locale: "en" | "zh-CN") => (
+    <I18nProvider i18n={createI18n(locale)}>
+      <PairRoute client={client} code="expired-code" onDone={onDone} />
+    </I18nProvider>
+  );
+  const view = render(route("en"));
+  expect((await screen.findByRole("alert")).textContent).toContain("Pairing code is invalid or expired");
+  view.rerender(route("zh-CN"));
+  expect(screen.getByRole("alert").textContent).toContain("配对码无效或已过期");
+  expect(pair).toHaveBeenCalledOnce();
+  expect(onDone).not.toHaveBeenCalled();
   fixture.dispose();
 });
 
@@ -92,6 +111,27 @@ it("restarts a stopped unauthorized Host observation after pairing", async () =>
 });
 
 describe("<Workbench> with the fixture client", () => {
+  it("keeps the shell in the viewport while the Nightly setup dialog module loads", () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      const { container } = render(
+        <Workbench
+          store={store}
+          platform={{ ...webPlatform(), distribution: "nightly" }}
+          storageKey={null}
+          manageStore={false}
+        />,
+      );
+      expect(container.querySelector(".app")).toBeTruthy();
+      expect(container.querySelector(".surface-pending ~ .app")).toBeNull();
+    } finally {
+      cleanup();
+      store.dispose?.();
+      client.dispose();
+    }
+  });
+
   it("keeps motion active across a long blur and resumes on visibility without focus", () => {
     vi.useFakeTimers();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -197,6 +237,7 @@ describe("<Workbench> with the fixture client", () => {
       },
     });
     render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
+    await selectWorktrees();
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       fireEvent.click(await screen.findByRole("button", { name: `新建 Agent ${formatChordText("⌘T")}` }));
@@ -233,6 +274,7 @@ describe("<Workbench> with the fixture client", () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const command = deferred();
     const projection = deferred();
+    const row = deferred();
     const submitted = deferred<string>();
     const client: HostClient = {
       ...fixture,
@@ -241,6 +283,12 @@ describe("<Workbench> with the fixture client", () => {
         const receipt = await fixture.command(type, input, id);
         if (type === "agent.create" && receipt.result?.agentId) submitted.resolve(receipt.result.agentId);
         return receipt;
+      },
+      async *observe(...args) {
+        for await (const event of fixture.observe(...args)) {
+          if (event.type === "agent.upserted") await row.promise;
+          yield event;
+        }
       },
       async conversation(...args) {
         await projection.promise;
@@ -252,7 +300,7 @@ describe("<Workbench> with the fixture client", () => {
     const text = "Keep this first message visible";
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
-      fireEvent.click(await screen.findByRole("button", { name: `新建 Agent ${formatChordText("⌘T")}` }));
+      fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
       fireEvent(
         await screen.findByRole("textbox", { name: "消息输入" }),
         new CustomEvent("ramulus:set-value", { detail: text }),
@@ -261,19 +309,26 @@ describe("<Workbench> with the fixture client", () => {
       expect(container.querySelector('.conv .col .m.user[data-optimistic="true"]')?.textContent).toContain(text);
       expect(container.querySelectorAll(".conv .live")).toHaveLength(1);
 
+      const draft = container.querySelector<HTMLElement>(".conv .composer-editor")!;
+      act(() => draft.focus());
       command.resolve();
-      const agentId = await submitted.promise;
+      const agentId = await act(async () => submitted.promise);
+      expect(container.querySelector(".conv .composer-editor")).toBe(draft);
+      row.resolve();
       const panel = `[data-tab-panel="agent:${agentId}"]`;
       await waitFor(() => expect(container.querySelector(`${panel} .m.user`)?.textContent).toContain(text));
       const bubble = container.querySelector(`${panel} .m.user`);
       expect(bubble?.getAttribute("data-optimistic")).toBe("true");
+      await waitFor(() => expect(document.activeElement).toBe(container.querySelector(`${panel} .composer-editor`)));
 
       projection.resolve();
       await waitFor(() => expect(bubble?.hasAttribute("data-optimistic")).toBe(false));
       expect(container.querySelector(`${panel} .m.user`)).toBe(bubble);
+      expect(bubble?.closest(".scroll")?.hasAttribute("data-align-tail")).toBe(false);
       expect(container.querySelectorAll(`${panel} .m.user`)).toHaveLength(1);
     } finally {
       command.resolve();
+      row.resolve();
       projection.resolve();
       store.stop();
       fixture.dispose();
@@ -285,14 +340,15 @@ describe("<Workbench> with the fixture client", () => {
     const submissions: { id: string; input: object }[] = [];
     let accepted: Receipt | null = null;
     const release = deferred();
-    const lookup = vi.fn(async (id: string) => {
-      if (!accepted || accepted.commandId !== id) return null;
+    const lookup = vi.fn<NonNullable<HostClient["recoverSubmission"]>>(async ({ commandId }) => {
+      if (!accepted || accepted.commandId !== commandId) return null;
       await release.promise;
       return accepted;
     });
     const client: HostClient = {
       ...fixture,
-      getReceipt: lookup,
+      getReceipt: vi.fn(async () => null),
+      recoverSubmission: lookup,
       async command(type, input, id) {
         const receipt = await fixture.command(type, input, id);
         if (type === "agent.create" && id) {
@@ -311,7 +367,7 @@ describe("<Workbench> with the fixture client", () => {
     try {
       const first = mount();
       await waitFor(() => expect(first.store.getState().connection).toBe("live"));
-      fireEvent.click(await screen.findByRole("button", { name: `新建 Agent ${formatChordText("⌘T")}` }));
+      fireEvent.click(await screen.findByRole("button", { name: `开始新对话 ${formatChordText("⌘T")}` }));
       const input = await screen.findByRole("textbox", { name: "消息输入" });
       fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "Original first send" }));
       fireEvent.click(screen.getByRole("button", { name: "发送" }));
@@ -331,7 +387,9 @@ describe("<Workbench> with the fixture client", () => {
       await act(async () => release.resolve());
       await waitFor(() => expect(screen.queryByText("正在确认是否已发送")).toBeNull());
       expect(submissions).toHaveLength(1);
-      expect(lookup.mock.calls.map(([id]) => id)).toEqual([submissions[0]?.id, submissions[0]?.id]);
+      const original = { ...submissions[0]?.input, type: "agent.create", commandId: submissions[0]?.id };
+      expect(lookup.mock.calls.map(([command]) => command)).toEqual([original, original]);
+      expect(client.getReceipt).not.toHaveBeenCalled();
       expect(screen.getByRole("textbox", { name: "消息输入" }).textContent).toBe("Next local draft");
     } finally {
       cleanup();
@@ -394,13 +452,129 @@ describe("<Workbench> with the fixture client", () => {
     }
   });
 
+  it.each(["local", "remote", "restored"])("leaves sibling messages in the thread after a %s skip", async (source) => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const receipt = deferred<Receipt>();
+    const answer = vi.fn((_input: unknown) => receipt.promise);
+    const skip = {
+      agentId: "a-wiki",
+      requestId: "req-wiki-legacy",
+      answer: { kind: "question" as const, answers: null },
+    };
+    const store = createHostStore({
+      ...fixture,
+      async *observe(...args) {
+        for await (const event of fixture.observe(...args)) {
+          if (
+            event.type === "item.upserted" &&
+            event.item.kind === "question" &&
+            event.item.requestId === skip.requestId
+          ) {
+            yield { ...event, item: { ...event.item, mode: "message" as const } };
+          } else yield event;
+        }
+      },
+      async conversation(agentId, options) {
+        const conv = await fixture.conversation(agentId, options);
+        const first = conv.items.find((it) => it.kind === "question" && it.status === "pending");
+        if (first?.kind !== "question") return conv;
+        first.mode = "message";
+        for (const prompt of ["Second?", "Third?"]) {
+          conv.items.push({
+            ...first,
+            id: prompt,
+            requestId: prompt,
+            order: conv.items.length + 1,
+            questions: [{ ...first.questions[0]!, prompt }],
+          });
+        }
+        if (source === "restored") {
+          first.status = "cancelled";
+          first.skipped = true;
+        }
+        return conv;
+      },
+      command(type, input, id) {
+        return type === "agent.answer" ? answer(input) : fixture.command(type, input, id);
+      },
+    });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ }));
+      if (source !== "restored") {
+        await screen.findByRole("button", { name: "收起问题卡" });
+        if (source === "remote") {
+          // Only the Host event reaches this window. It has no local disclosure or pending submission.
+          await act(async () => {
+            await fixture.command("agent.answer", skip, "skip-on-another-device");
+          });
+        } else {
+          fireEvent.click(document.querySelector(".qdock-close")!);
+          expect(answer).toHaveBeenCalledExactlyOnceWith(skip);
+        }
+      }
+      const third = await screen.findByRole("button", { name: "Third?" });
+      expect(document.querySelector(".qdock")).toBeNull();
+      expect(document.querySelectorAll(".q-placeholder")).toHaveLength(2);
+      fireEvent.click(third);
+      // A late receipt for the first request must not take focus from the selected one.
+      await act(async () => {
+        receipt.resolve({ commandId: "skip-first", status: "accepted", at: Date.now(), error: null, result: null });
+      });
+      expect(document.querySelector(".qdock-prompt")?.textContent).toBe("Third?");
+      fireEvent.change(document.querySelector(".qdock-other-input")!, { target: { value: "Keep my draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Second?" }));
+      expect(document.querySelector(".qdock-prompt")?.textContent).toBe("Second?");
+      fireEvent.click(screen.getByRole("button", { name: "Third?" }));
+      expect(screen.getByDisplayValue("Keep my draft")).toBeTruthy();
+      expect(answer).toHaveBeenCalledTimes(source === "local" ? 1 : 0);
+    } finally {
+      store.stop();
+      fixture.dispose();
+    }
+  });
+
+  it("quietly dismisses a collapsed question when another client already handled it", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const reply = deferred<Receipt>();
+    const store = createHostStore({
+      ...fixture,
+      command(type, input, id) {
+        if (type === "agent.answer") return reply.promise;
+        return fixture.command(type, input, id);
+      },
+    });
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ }));
+      fireEvent.click(await screen.findByRole("button", { name: "收起问题卡" }));
+      fireEvent.click(within(document.querySelector<HTMLElement>(".qdock")!).getByRole("button", { name: "取消" }));
+      expect(document.querySelector(".qdock")).toBeNull();
+      const message = "This request has already been handled or closed";
+      await act(async () => {
+        reply.resolve({
+          commandId: "closed-question",
+          status: "rejected",
+          error: { code: "request_closed", message },
+          at: Date.now(),
+          result: null,
+        });
+      });
+      expect(document.querySelector(".qdock")).toBeNull();
+      expect(screen.queryByText(message)).toBeNull();
+    } finally {
+      store.stop();
+      fixture.dispose();
+    }
+  });
+
   it("renders the shell, the project tree and a conversation from the fixture", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
     await waitFor(() => expect(store.getState().connection).toBe("live"));
     // Header navigation, synthetic badge and the Workbench tree
-    expect(screen.getByRole("button", { name: "Companion" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "伙伴" })).toBeTruthy();
     expect(screen.getByText("合成数据")).toBeTruthy();
     await waitFor(() => expect(screen.getAllByText("主检出").length).toBeGreaterThan(0));
     const row = await screen.findByRole("treeitem", { name: /完善仓库 Wiki 工作台，Codex/ });

@@ -20,13 +20,20 @@ export function usePanelVisible(): boolean {
 
 const activePanelAnimations = new WeakMap<HTMLElement, Animation>();
 
+export function cancelPanelReveal(el: HTMLElement): void {
+  const animation = activePanelAnimations.get(el);
+  if (!animation) return;
+  activePanelAnimations.delete(el);
+  animation.cancel();
+}
+
 function hasEmbeddedSurface(el: HTMLElement): boolean {
   return Boolean(el.querySelector("webview, iframe, canvas"));
 }
 
 export function animatePanelReveal(el: HTMLElement | null, motion: PanelRevealMotion, direction: -1 | 0 | 1): void {
   if (!el || motion === "none" || !canAnimateStage()) return;
-  activePanelAnimations.get(el)?.cancel();
+  cancelPanelReveal(el);
   cancelStageMotion(el);
 
   // Embedded webview/iframe/canvas surfaces must stay transform-free to avoid blur or stacking issues.
@@ -64,6 +71,39 @@ export function animatePanelReveal(el: HTMLElement | null, motion: PanelRevealMo
   } catch {
     // Ignore non-WAAPI environments
   }
+}
+
+/**
+ * A new identity inside the same surface. Move only the incoming content,
+ * leaving composers, tabs, glass backdrops and the outgoing tree untouched.
+ * A null key disables the effect while a surface is hidden or being opened.
+ */
+export function useSelectionReveal(
+  ref: RefObject<HTMLElement | null>,
+  key: string | null | undefined,
+  reader?: string,
+) {
+  const previous = useRef({ key, reader, target: null as HTMLElement | null });
+  useLayoutEffect(() => {
+    const before = previous.current;
+    const root = ref.current;
+    const target = root && key ? (reader ? root.querySelector<HTMLElement>(reader) : root) : null;
+    previous.current = { key, reader, target };
+    if (!before.key || before.key === key || before.reader !== reader || !target || !canAnimateStage()) return;
+    // Moving focus between two already visible split panes is not navigation.
+    if (reader && before.target?.isConnected && !before.target.closest("[inert]")) return;
+    if (hasEmbeddedSurface(target)) return;
+    // Do not fade a warm transcript or create a ghost copy of its text.
+    const slide = target.animate(
+      [
+        { transform: "translate3d(0, 10px, 0)", opacity: reader ? 1 : 0.84 },
+        { transform: "translate3d(0, 0, 0)", opacity: 1 },
+      ],
+      { duration: REVEAL_MS_SLIDE, easing: EASE_EXPO },
+    );
+    slide.finished?.catch?.(() => {});
+    return () => slide.cancel();
+  }, [key, reader, ref]);
 }
 
 export interface KeepAlivePanelEntry<K extends string = string> {
@@ -190,7 +230,7 @@ export function KeepAlivePanels<K extends string>({
     if (!stackVisible) return;
     const panel = panelRefs.current.get(activeKey);
     if (!panel) return;
-    return () => activePanelAnimations.get(panel)?.cancel();
+    return () => cancelPanelReveal(panel);
   }, [activeKey, stackVisible]);
 
   const entryByKey = new Map(entries.map((e) => [e.key, e]));

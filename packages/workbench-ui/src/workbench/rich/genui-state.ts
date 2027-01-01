@@ -67,10 +67,14 @@ function readStorageBag(): PersistedStateBag {
   }
 }
 
+function entryBytes(key: string, value: string): number {
+  return (key.length + value.length) * 2 + 8;
+}
+
 function estimateEntriesBytes(entries: Record<string, string>): number {
   let bytes = 2;
   for (const [k, v] of Object.entries(entries)) {
-    bytes += k.length * 2 + v.length * 2 + 8;
+    bytes += entryBytes(k, v);
   }
   return bytes;
 }
@@ -157,42 +161,42 @@ export function readGenuiSurfaceState(surfaceKey: string): Record<string, string
   return { ...hit.entries };
 }
 
-/** Applies an atomic patch to `surfaceKey` (enforcing per-surface byte cap) and returns the resulting snapshot. */
+/** Apply the same key and size limits to in-flight and persisted surface state. */
+export function mergeGenuiStatePatch(
+  prev: Record<string, string> | undefined,
+  patch: GenuiStatePatch,
+): Record<string, string> {
+  const next = new Map<string, string>(patch.clear || !prev ? [] : Object.entries(prev));
+  for (const key of patch.remove ?? []) next.delete(key);
+
+  // A replacement pays only the size difference. Do not copy and rescan the
+  // entire record on every write from the sandbox.
+  let bytes = 2;
+  for (const [key, value] of next) bytes += entryBytes(key, value);
+  for (const [key, value] of Object.entries(patch.set ?? {})) {
+    if (!isSafeStateKey(key) || typeof value !== "string") continue;
+    const old = next.get(key);
+    const size = bytes + entryBytes(key, value) - (old === undefined ? 0 : entryBytes(key, old));
+    if (size > MAX_SURFACE_BYTES) continue;
+    next.set(key, value);
+    bytes = size;
+  }
+
+  return Object.fromEntries(next);
+}
+
+/** Applies an atomic patch to `surfaceKey` and returns the resulting snapshot. */
 export function patchGenuiSurfaceState(surfaceKey: string, patch: GenuiStatePatch): Record<string, string> {
   if (!isSafeStateKey(surfaceKey)) return {};
   const bag = readStorageBag();
-  const prev = bag.surfaces[surfaceKey]?.entries;
-  const next = createEmptyRecord<string>();
-  if (!patch.clear && prev) {
-    for (const [k, v] of Object.entries(prev)) {
-      if (isSafeStateKey(k) && typeof v === "string") next[k] = v;
-    }
-  }
-
-  if (patch.remove) {
-    for (const k of patch.remove) {
-      if (isSafeStateKey(k)) delete next[k];
-    }
-  }
-  if (patch.set) {
-    for (const [k, v] of Object.entries(patch.set)) {
-      if (!isSafeStateKey(k)) continue;
-      if (typeof v !== "string") continue;
-      const candidate = Object.assign(createEmptyRecord<string>(), next);
-      candidate[k] = v;
-      if (estimateEntriesBytes(candidate) <= MAX_SURFACE_BYTES) {
-        next[k] = v;
-      }
-    }
-  }
-
-  if (Object.keys(next).length === 0) {
+  const entries = mergeGenuiStatePatch(bag.surfaces[surfaceKey]?.entries, patch);
+  if (Object.keys(entries).length === 0) {
     delete bag.surfaces[surfaceKey];
   } else {
-    bag.surfaces[surfaceKey] = { updatedAt: Date.now(), entries: next };
+    bag.surfaces[surfaceKey] = { updatedAt: Date.now(), entries };
   }
   flushStorageBag(bag);
-  return { ...next };
+  return { ...entries };
 }
 
 /** Test-only reset helper. */

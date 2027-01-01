@@ -12,7 +12,8 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { createRef, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useHistoryUi } from "../destinations/history/store.ts";
-import { createFixtureClient } from "../fixtures/index.ts";
+import { pluginsDestination } from "../destinations/plugins.tsx";
+import { createFixtureClient, FIXTURE_SHOWCASE_AGENT } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
@@ -44,7 +45,7 @@ import {
 } from "./model/conversation-jump.ts";
 import { buildEntries } from "./model/entries.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView, type ThreadViewHandle } from "./Thread.tsx";
-import { clearScrollMemoryForTests } from "./use-thread-scroll.ts";
+import { clearScrollMemoryForTests, readScrollMemory, saveScrollMemory } from "./use-thread-scroll.ts";
 
 const ORIGINAL_CSS_DESC = Object.getOwnPropertyDescriptor(globalThis, "CSS");
 
@@ -309,7 +310,7 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
                     const before = Number.parseFloat(list.paddingTop) + Number.parseFloat(first.style.marginTop || "0");
                     const after = Number.parseFloat(list.paddingBottom);
                     const content = before + rows.reduce((height, row) => height + row.offsetHeight, 0) + after;
-                    return Math.max(Number.parseFloat(list.minHeight), content);
+                    return Math.max(Number.parseFloat(list.minHeight || "0"), content);
                   },
                 });
                 Object.defineProperty(node, "offsetHeight", { value: 400, configurable: true });
@@ -406,6 +407,30 @@ describe("ThreadViewHandle virtualized scrollToEntry, find attributes & auto-exp
       expect(stackTool).toBeTruthy();
       expect(stackTool?.getAttribute("data-find-hit")).toBe("active");
       expect(stackTool?.textContent).toContain("stack-needle-output");
+
+      // A turn selected from the navigator must clear the floating header
+      // immediately when the virtualizer mounts its estimated row.
+      scrollIntoViewSpy.mockClear();
+      expect(container.querySelector('[data-find-entry="u-12"]')).toBeNull();
+      act(() => {
+        expect(threadRef.current?.scrollToEntry("u-12", { align: "start" })).toBe(true);
+      });
+      act(() => {
+        while (rafQueue.length) rafQueue.shift()?.(performance.now());
+      });
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: "start", behavior: "auto" });
+      // A new history window can mount the requested row before its first
+      // measurement. Never start a smooth scroll against that estimate.
+      scrollIntoViewSpy.mockClear();
+      expect(container.querySelector('[data-find-entry="u-12"]')).toBeTruthy();
+      act(() => {
+        threadRef.current?.scrollToEntry("u-12", { align: "start", instant: true });
+      });
+      expect(scrollIntoViewSpy).not.toHaveBeenCalled();
+      act(() => {
+        while (rafQueue.length) rafQueue.shift()?.(performance.now());
+      });
+      expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: "start", behavior: "auto" });
     } finally {
       if (origOffsetHeight) Object.defineProperty(HTMLElement.prototype, "offsetHeight", origOffsetHeight);
       store.stop();
@@ -762,7 +787,7 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       store,
       ui,
       i18n,
-      async mount() {
+      async mount(reactStrictMode = false) {
         await waitFor(() => expect(store.getState().connection).toBe("live"));
         if (!capturedAgentId) {
           const firstAgent = store.getState().agents[0];
@@ -777,6 +802,7 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
               </OverlayProvider>
             </UiContext.Provider>
           </I18nProvider>,
+          { reactStrictMode },
         );
         return { ...rendered, agentId: capturedAgentId };
       },
@@ -786,6 +812,147 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       },
     };
   }
+
+  it("dismisses turn navigation on compact screens and restores it closed on a wide screen", async () => {
+    const harness = mountConversationWithClient((base) => base, { agentId: FIXTURE_SHOWCASE_AGENT });
+    const resize = (width: number, height: number) => {
+      vi.stubGlobal("innerWidth", width);
+      vi.stubGlobal("innerHeight", height);
+      fireEvent.resize(window);
+    };
+    try {
+      resize(1440, 900);
+      const { container } = await harness.mount();
+      const handle = await screen.findByRole("button", { name: "Conversation navigation" });
+      fireEvent.click(handle);
+      expect(container.querySelector(".turn-preview")).toBeTruthy();
+      for (const [w, h] of [
+        [1024, 640],
+        [860, 640],
+        [820, 1180],
+        [390, 844],
+        [844, 390],
+      ] as const) {
+        resize(w, h);
+        expect(container.querySelector(".turn-nav")).toBeNull();
+      }
+      resize(1440, 900);
+      expect(container.querySelector(".turn-handle")?.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
+      fireEvent.resize(window);
+    }
+  });
+
+  it("follows a short final turn without losing jump feedback, but reads a long one from its prompt", async () => {
+    vi.stubGlobal("innerWidth", 1440);
+    fireEvent.resize(window);
+    const harness = mountConversationWithClient((base) => ({
+      ...base,
+      async conversation(agentId): Promise<CoreConversation> {
+        return {
+          agentId,
+          turns: [1, 2].map((index) => ({
+            id: `t${index}`,
+            agentId,
+            index,
+            status: "completed",
+            startedAt: index * 1000,
+            endedAt: index * 1000 + 500,
+            message: null,
+          })),
+          items: [1, 2].map((index) => ({
+            id: `u${index}`,
+            agentId,
+            turnId: `t${index}`,
+            order: 0,
+            createdAt: index * 1000,
+            kind: "user_message",
+            text: index === 1 ? "Long prompt\n".repeat(56) : `Prompt ${index}`,
+            mentions: [],
+          })),
+          hasMore: false,
+          oldestTurnIndex: 1,
+          hasNewer: false,
+          newestTurnIndex: 2,
+          seq: 10,
+        };
+      },
+    }));
+    try {
+      const { container } = await harness.mount();
+      await screen.findByText("Prompt 2");
+      const scroller = container.querySelector<HTMLElement>(".scroll")!;
+      const target = scroller.querySelector<HTMLElement>('[data-find-entry="u2"]')!;
+      const tick = container.querySelector<HTMLElement>('.turn-tick[data-index="2"]')!;
+      const bounds = vi.spyOn(target, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 120, 300, 50));
+      const scroll = vi.fn();
+      target.scrollIntoView = scroll;
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 400 });
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1200 });
+      scroller.scrollTop = 800;
+      fireEvent.wheel(scroller, { deltaY: -120 });
+      expect(scroller.dataset.pin).toBe("reading");
+      fireEvent.click(tick);
+      await waitFor(() => expect(scroller.dataset.pin).toBe("latest"));
+      expect(target.dataset.findHit).toBe("active");
+      expect(scroll).not.toHaveBeenCalled();
+      fireEvent.wheel(scroller, { deltaY: -120 });
+      expect(target.dataset.findHit).toBeUndefined();
+      bounds.mockReturnValue(new DOMRect(0, -300, 300, 50));
+      fireEvent.click(tick);
+      await waitFor(() => expect(scroll).toHaveBeenCalledWith(expect.objectContaining({ block: "start" })));
+      expect(scroller.dataset.pin).toBe("reading");
+      fireEvent.click(container.querySelector('.turn-tick[data-index="1"]')!);
+      const first = scroller.querySelector<HTMLElement>('[data-find-entry="u1"]')!;
+      await waitFor(() => expect(first.dataset.findHit).toBe("active"));
+      expect(first.querySelector(".user-fold-btn")?.getAttribute("aria-expanded")).toBe("false");
+    } finally {
+      harness.dispose();
+      vi.unstubAllGlobals();
+      fireEvent.resize(window);
+    }
+  });
+
+  it("opens list selections at the real tail on mount and on reuse without reloading a current page", async () => {
+    const agentId = FIXTURE_SHOWCASE_AGENT;
+    const harness = mountConversationWithClient((base) => base, { agentId });
+    try {
+      saveScrollMemory(agentId, { pinned: false, scrollTop: 190 }, "p-1");
+      requestConversationJump({ agentId, latestInPane: "p-1" });
+      const { container } = await harness.mount(true);
+      await waitFor(() => expect(container.querySelector(".scroll [data-find-entry]")).toBeTruthy());
+      const scroller = container.querySelector<HTMLElement>(".scroll")!;
+      expect(scroller.dataset.pin).toBe("latest");
+      expect(readScrollMemory(agentId, "p-1")?.pinned).toBe(true);
+      const read = vi.spyOn(harness.store, "returnToLatestTurns");
+      Object.defineProperty(scroller, "clientHeight", { configurable: true, value: 420 });
+      Object.defineProperty(scroller, "scrollHeight", { configurable: true, value: 1620 });
+      scroller.scrollTop = 1200;
+      fireEvent.wheel(scroller, { deltaY: -800 });
+      scroller.scrollTop = 400;
+      fireEvent.scroll(scroller);
+      expect(scroller.dataset.pin).toBe("reading");
+      const previousDock = container.querySelector('.jump-dock[data-visible="true"]');
+      expect(previousDock).toBeTruthy();
+      act(() => {
+        requestConversationJump({ agentId, latestInPane: "p-2" });
+      });
+      expect(scroller.scrollTop).toBe(400);
+      expect(scroller.dataset.pin).toBe("reading");
+      act(() => {
+        requestConversationJump({ agentId, latestInPane: "p-1" });
+      });
+      expect(scroller.scrollTop).toBe(1200);
+      expect(scroller.dataset.pin).toBe("latest");
+      expect(previousDock?.isConnected).toBe(false);
+      expect(container.querySelector('.jump-dock[data-visible="true"]')).toBeNull();
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      harness.dispose();
+    }
+  });
 
   it("pins a native transcript selection exactly once until cleared or unmounted", async () => {
     const harness = mountConversationWithClient((base) => base);
@@ -857,6 +1024,10 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
 
     const convCalls: Array<Record<string, unknown>> = [];
     let failNewerPage = true;
+    let finishNewer!: () => void;
+    const pendingNewer = new Promise<void>((resolve) => {
+      finishNewer = resolve;
+    });
     const harness = mountConversationWithClient((base) => ({
       ...base,
       searchConversation: searchSpy,
@@ -890,7 +1061,10 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
           };
         }
         if (opts.afterTurn === 20) {
-          if (failNewerPage) throw new Error("Simulated next page failure");
+          if (failNewerPage) {
+            await pendingNewer;
+            throw new Error("Simulated next page failure");
+          }
           return {
             agentId,
             turns: [
@@ -950,7 +1124,7 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
     }));
 
     try {
-      const { container } = await harness.mount();
+      const { container, agentId } = await harness.mount();
       await waitFor(() => expect(container.textContent).toContain("Latest sqlite hit"));
 
       // Open find bar via ⌘F
@@ -995,10 +1169,18 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       expect(container.textContent).toContain("Viewing turns 2–20");
 
       // Load newer turns
-      fireEvent.click(screen.getByRole("button", { name: "Load newer turns" }));
+      const loadNewer = screen.getByRole("button", { name: "Load newer turns" });
+      fireEvent.click(loadNewer);
+      expect(loadNewer.getAttribute("aria-busy")).toBe("true");
+      expect(loadNewer.querySelector(".loading-dots")).toBeNull();
       await waitFor(() => expect(convCalls.some((c) => c.afterTurn === 20)).toBe(true));
+      await waitFor(() => expect(loadNewer.querySelector(".loading-dots")).toBeTruthy());
+      expect(screen.getByRole("button", { name: "Load newer turns" })).toBe(loadNewer);
+      expect(loadNewer.querySelector(".spin")).toBeNull();
+      finishNewer();
       await waitFor(() => expect(container.textContent).toContain("Couldn’t load newer turns"));
       expect(container.textContent).toContain("Viewing turns 2–20");
+      expect(loadNewer.querySelector(".loading-dots")).toBeNull();
       failNewerPage = false;
       fireEvent.click(screen.getByRole("button", { name: "Retry" }));
       await waitFor(() => expect(container.textContent).toContain("Viewing turns 2–35"));
@@ -1007,6 +1189,18 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       fireEvent.click(screen.getByRole("button", { name: "Return to latest" }));
       await waitFor(() => expect(container.querySelector(".conv-history-bar")).toBeNull());
       expect(container.textContent).toContain("Latest sqlite hit");
+
+      // A fresh list selection must leave the historical window, not just
+      // scroll to the last row of that window.
+      await act(async () => harness.store.loadConversationAroundTurn?.(agentId, 2));
+      await waitFor(() => expect(container.textContent).toContain("Viewing turns 2–20"));
+      act(() => {
+        requestConversationJump({ agentId, latestInPane: "p-1" });
+      });
+      expect(container.querySelector(".conv-history-bar")).toBeNull();
+      await waitFor(() => expect(container.textContent).toContain("Latest sqlite hit"));
+      expect(container.querySelector(".scroll")?.getAttribute("data-pin")).toBe("latest");
+      expect(container.querySelector(".conv-findbar")).toBeNull();
     } finally {
       harness.dispose();
     }
@@ -1357,7 +1551,10 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       await waitFor(() =>
         expect(container.querySelector(".thread-older-bar")?.getAttribute("data-state")).toBe("loading"),
       );
-      expect(container.textContent).toContain("Loading earlier turns…");
+      const busy = screen.getByRole("button", { name: "Loading earlier turns…" });
+      expect(busy.getAttribute("aria-busy")).toBe("true");
+      expect(busy.querySelector(".thread-older-dots")).toBeTruthy();
+      expect(busy.textContent).not.toContain("Loading earlier turns…");
 
       resolvePendingOlder();
       await waitFor(() => expect(container.textContent).toContain("Manual earlier turn 29"));
@@ -1447,6 +1644,7 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       await waitFor(() => {
         expect(highlightMap.has("ramulus-find")).toBe(true);
         expect(highlightMap.has("ramulus-find-active")).toBe(true);
+        expect(convEl.querySelector("[data-thread-find] [data-find-entry]")).toBeTruthy();
       });
 
       // Closing find cleans up both CSS highlights
@@ -1454,6 +1652,7 @@ describe("Conversation full-history find, aroundTurn window, jump & CSS.highligh
       await waitFor(() => {
         expect(highlightMap.has("ramulus-find")).toBe(false);
         expect(highlightMap.has("ramulus-find-active")).toBe(false);
+        expect(convEl.querySelector("[data-thread-find]")).toBeNull();
       });
 
       // Cross-destination jump while already mounted opens find with query and focuses `p1`
@@ -1748,8 +1947,10 @@ describe("Command Palette ⌘K async History search", () => {
           plans: workbenchDest(),
           spec: workbenchDest(),
           library: workbenchDest(),
+          magpie: workbenchDest(),
+          plugins: pluginsDestination,
           companion: workbenchDest(),
-        } as ShellApi["dests"],
+        },
         t: (k, v) => translate(i18n, k, v),
         actions: createWorkbenchActions,
       });

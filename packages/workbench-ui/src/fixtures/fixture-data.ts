@@ -215,7 +215,7 @@ const acpAdditions = [
 
 function executors(now: number): ExecutorInfo[] {
   const external = { permissionRequests: true, cancel: true, resume: true, modelCatalog: true, slashCommands: true };
-  return sortByExecutorOrder([
+  return sortByExecutorOrder<ExecutorInfo>([
     {
       id: "codex",
       name: "Codex",
@@ -264,8 +264,8 @@ function executors(now: number): ExecutorInfo[] {
                 ordinaryUsageAllowed: true,
                 spendControlReached: false,
                 windows: [
-                  { id: "5h", label: "5 小时窗口", usedPercent: 32, resetsAt: now + 3 * 3600_000 },
-                  { id: "7d", label: "7 天窗口", usedPercent: 18, resetsAt: now + 4 * 86400_000 },
+                  { id: "5h", label: "5-hour window", usedPercent: 32, resetsAt: now + 3 * 3600_000 },
+                  { id: "7d", label: "7-day window", usedPercent: 18, resetsAt: now + 4 * 86400_000 },
                 ],
                 updatedAt: now - 30_000,
               },
@@ -278,21 +278,21 @@ function executors(now: number): ExecutorInfo[] {
           supportsIsolatedProfiles: true,
           methods: [
             {
-              id: "codex_oauth",
+              id: "chatgpt_oauth",
               channel: "protocol_oauth",
-              label: "浏览器登录 ChatGPT / OpenAI",
-              description: "调用原生 app-server OAuth 流程完成登录",
+              label: "ChatGPT Subscription Sign-In",
+              description: null,
               provider: "openai",
-              remoteCompatible: true,
+              remoteCompatible: false,
               recommendedForLocal: true,
               recommendedForRemote: false,
               fields: [],
             },
             {
-              id: "codex_device",
+              id: "chatgpt_device_code",
               channel: "protocol_device_code",
-              label: "设备码登录（适合远程或手机）",
-              description: "生成一次性设备码，在任意浏览器完成授权",
+              label: "ChatGPT Device Code Sign-In",
+              description: null,
               provider: "openai",
               remoteCompatible: true,
               recommendedForLocal: false,
@@ -300,10 +300,10 @@ function executors(now: number): ExecutorInfo[] {
               fields: [],
             },
             {
-              id: "codex_apikey",
+              id: "api_key",
               channel: "api_key",
-              label: "使用 OpenAI API Key",
-              description: "将密钥安全存入 Host 密钥库并注入",
+              label: "OpenAI API Key / Compatible Gateway",
+              description: null,
               provider: "openai",
               remoteCompatible: true,
               recommendedForLocal: false,
@@ -891,7 +891,7 @@ function executors(now: number): ExecutorInfo[] {
         cancel: true,
       }),
     },
-  ]);
+  ]).map((executor) => ({ ...executor, accountRoutingVersion: 1 }));
 }
 
 function fixtureAccountFixtures(
@@ -958,6 +958,7 @@ function fixtureAccountFixtures(
     agentProfiles: [
       {
         id: "prof-codex-work",
+        configRevision: "profile-work-1",
         executor: "codex",
         name: "公司团队号 · Codex",
         mode: "managed",
@@ -966,6 +967,8 @@ function fixtureAccountFixtures(
         envOverrides: {},
         lastAccountSummary: {
           id: "acct-codex-work",
+          stableIdentity: true,
+          organizationId: "acme",
           provider: "openai",
           source: "isolated_profile",
           authKind: "subscription_oauth",
@@ -976,7 +979,15 @@ function fixtureAccountFixtures(
           plan: "Team",
           endpoint: null,
           expiresAt: null,
-          rateLimits: null,
+          rateLimits: {
+            ordinaryUsageAllowed: true,
+            spendControlReached: false,
+            updatedAt: now,
+            windows: [
+              { id: "hour", label: "5-hour window", usedPercent: 61, resetsAt: now + 7200000 },
+              { id: "week", label: "7-day window", usedPercent: 28, resetsAt: now + 172800000 },
+            ],
+          },
           isActive: false,
         },
         createdAt: now - 120 * MIN,
@@ -4305,6 +4316,10 @@ export function createFixtureState(now: number = Date.now()): FixtureState {
   };
 }
 
+export function fixtureArtifactSvg(artifactId: string) {
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="22" fill="#2f6b55"/><rect x="24" y="24" width="592" height="272" rx="14" fill="#fcfcf9" fill-opacity="0.94"/><text x="48" y="84" font-family="system-ui,sans-serif" font-size="22" font-weight="600" fill="#1e2420">Companion Artifact · ${artifactId}</text><text x="48" y="122" font-family="system-ui,sans-serif" font-size="14" fill="#4f5953">Synthetic SVG preview served via Fixture CompanionClient</text></svg>`;
+}
+
 function fixtureCompanionEcosystem(
   now: number,
   primaryCompanion: CompanionInstanceConfig,
@@ -4334,6 +4349,9 @@ function fixtureCompanionEcosystem(
   const otterId = otterCompanion.companionId;
   const sha = "a".repeat(64);
 
+  const scrollReport = JSON.stringify({ messages: 1200, averageFrameMs: 4.2, memoryLeak: false }, null, 2);
+  const topology = fixtureArtifactSvg("art-ram-summary-svg");
+  const tabletMatter = "# Tablet ARM64 E2E 超时排查\n\n- Linked worker: `wrk-e2e-triage`\n- Viewport: 820 × 1180\n";
   const companionMessages: Record<string, CompanionPublicMessage[]> = {
     [ramId]: [
       {
@@ -4687,6 +4705,8 @@ function fixtureCompanionEcosystem(
     [ramId]: [
       {
         workerId: "wrk-e2e-triage",
+        workspaceRef: { workspaceId: "w-renderer", branch: "rebuild-desktop-renderer" },
+        originMessageId: "pm-ram-2",
         companionId: ramId,
         taskId: "task-release-1",
         matterId: "mat-release",
@@ -4790,7 +4810,7 @@ function fixtureCompanionEcosystem(
           {
             name: "scroll-bench.json",
             mime: "application/json",
-            sizeBytes: 860,
+            sizeBytes: scrollReport.length,
             sha256: sha,
             immutableRelPath: "artifacts/scroll-bench.json",
           },
@@ -5332,6 +5352,13 @@ function fixtureCompanionEcosystem(
         size: 280,
         text: "# Matter: v2.0 发布巡检与视觉验收\n\n- Coordination: `coord-companion-release`\n- Linked Workers: `wrk-e2e-triage`, `wrk-diff-digest`\n",
       },
+      {
+        path: "matters/tablet-e2e-timeout/MATTER.md",
+        size: new TextEncoder().encode(tabletMatter).length,
+        text: tabletMatter,
+      },
+      { path: "artifacts/scroll-bench.json", size: scrollReport.length, text: scrollReport },
+      { path: "outputs/companion-v2-topology.svg", size: new TextEncoder().encode(topology).length, text: topology },
       {
         path: "triggers/morning-brief.yaml",
         size: 190,

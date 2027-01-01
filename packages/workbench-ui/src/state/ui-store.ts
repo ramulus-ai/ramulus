@@ -14,20 +14,26 @@ import {
   type GuidanceScenario,
   isPermissionMode,
   type Mention,
+  type NativeDevice,
   normalizeBuiltinSkillsPolicy,
   type PermissionMode,
+  PluginEditReference,
   parseQuietMinutes,
   type QuietHoursSchedule,
+  restrictedPluginBuild,
   sanitizeAutoResumeSettings,
   type UserPreferencesDocument,
 } from "@ramulus/core";
 import { DEFAULT_LOCALE_PREFERENCE, isLocalePreference, type LocalePreference } from "@ramulus/i18n/runtime";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { createStore, type StoreApi, useStore } from "zustand";
+import { pluginPreview } from "../plugins/channel.ts";
+import type { PluginTabState } from "../plugins/tab.ts";
 import {
   CORNER_FIT_DEFAULT,
   GLASS_DARK_DEFAULT,
   GLASS_DEFAULT,
+  LEGACY_DARK_GLASS_CAP,
   STAGE_SCALE_DEFAULT,
   STAGE_SCALE_MAX,
   STAGE_SCALE_MIN,
@@ -50,14 +56,16 @@ import {
   DebouncedDraftWriter,
   DebouncedMaterialsWriter,
   DebouncedNewDraftStashWriter,
+  type DraftAccountState,
   type DraftMaterial,
   loadPersistedDrafts,
   loadPersistedDraftTokens,
   loadPersistedMaterials,
   loadPersistedNewDraftStash,
+  readDraftAccount,
   type StashedNewDraft,
 } from "./draft-store.ts";
-import { createGroup, type Group, restoreGroup } from "./layout.ts";
+import { closeTab, createGroup, type Group, panes, replaceKey, restoreGroup } from "./layout.ts";
 import {
   defaultShortcutPrefs,
   primaryChord,
@@ -82,8 +90,18 @@ import { type DraftWorktreeTarget, restoreWorktreeTarget } from "./worktree-draf
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
 
-export const DESTS = ["workbench", "computer", "history", "plans", "spec", "library"] as const;
-export type RailDest = (typeof DESTS)[number];
+const RAIL_DESTINATIONS = [
+  "workbench",
+  "computer",
+  "history",
+  "plans",
+  "spec",
+  "library",
+  "magpie",
+  "plugins",
+] as const;
+export type RailDest = (typeof RAIL_DESTINATIONS)[number];
+export const DESTS = RAIL_DESTINATIONS.filter((id) => id !== "plugins" || pluginPreview);
 export type DestId = RailDest | "companion";
 export const PALETTES = ["ramulus", "paper", "rose", "iris", "slate", "neutral"] as const;
 export type Palette = (typeof PALETTES)[number];
@@ -121,11 +139,14 @@ function isLowBandwidthMode(v: unknown): v is LowBandwidthMode {
   return typeof v === "string" && (LOW_BANDWIDTH_MODES as readonly string[]).includes(v);
 }
 export const AGENT_SORTS = ["created", "recent", "attention", "name", "manual"] as const;
+export type WorkbenchView = "threads" | "worktrees";
 export type AgentSort = (typeof AGENT_SORTS)[number];
 export const DEFAULT_AGENT_SORT: AgentSort = "created";
 function isAgentSort(v: unknown): v is AgentSort {
   return typeof v === "string" && (AGENT_SORTS as readonly string[]).includes(v);
 }
+
+export const DEFAULT_THREAD_SORT: AgentSort = "recent";
 
 export const DISPLAY_ZOOM_MIN = 0.5;
 export const DISPLAY_ZOOM_MAX = 2.5;
@@ -169,7 +190,7 @@ export const RAIL_PRESETS = ["full", "focused", "none"] as const;
 export type RailPresetId = (typeof RAIL_PRESETS)[number];
 
 /** Essential destinations kept visible in the Focused rail preset (`workbench` stays pinned). */
-const RAIL_FOCUSED_DESTS: readonly RailDest[] = ["workbench", "history", "plans", "library"];
+const RAIL_FOCUSED_DESTS = DESTS.filter((id) => id !== "computer" && id !== "spec");
 
 export interface RailPrefs {
   /** Whether the vertical destination rail is shown on desktop & tablet (`false` switches to header navigation). */
@@ -189,7 +210,7 @@ export interface SidebarOrderPrefs {
   projects: string[];
   /** Custom display order of Workspace IDs keyed by Project ID. */
   workspaces: Record<string, string[]>;
-  /** Custom display order of sibling Agent IDs keyed by container (`w:<workspaceId>` or `a:<parentId>`). */
+  /** Threads use p:project and t:parent. Worktrees use w:workspace and a:parent. */
   agents: Record<string, string[]>;
 }
 
@@ -306,7 +327,7 @@ export function defaultEditorPrefs(): EditorPrefs {
     indent: 2,
     lineNumbers: true,
     showWhitespace: false,
-    diffLayout: "split",
+    diffLayout: "unified",
   };
 }
 
@@ -430,7 +451,7 @@ function sanitizeEditorPrefs(raw: unknown): EditorPrefs {
     indent: rec.indent === 4 ? 4 : rec.indent === "tab" ? "tab" : 2,
     lineNumbers: typeof rec.lineNumbers === "boolean" ? rec.lineNumbers : base.lineNumbers,
     showWhitespace: typeof rec.showWhitespace === "boolean" ? rec.showWhitespace : base.showWhitespace,
-    diffLayout: rec.diffLayout === "unified" ? "unified" : "split",
+    diffLayout: rec.diffLayout === "split" || rec.diffLayout === "unified" ? rec.diffLayout : base.diffLayout,
   };
 }
 
@@ -519,6 +540,9 @@ export interface Prefs {
   customThemes: CustomThemePreset[];
   /** Active custom theme ID for light / unified mode (`null` = built-in `theme`). */
   customThemeId: string | null;
+  /** Device-local overrides. Keep portable light and dark preferences as fallbacks. */
+  pluginThemeId: string | null;
+  darkPluginThemeId: string | null;
   /** Active custom theme ID for dark mode when dual-palette mode (`darkTheme !== null`) is enabled. */
   darkCustomThemeId: string | null;
   appearance: Appearance;
@@ -571,8 +595,12 @@ export interface Prefs {
   webLinks: "auto" | "internal" | "external";
   /** Maximum visible rows in each pane's tab strip on this device. */
   tabRows: 1 | 2 | 3;
+  /** Device-local across layouts and windows. An unset choice follows the default. */
+  workbenchView: WorkbenchView | null;
   /** Close Workbench conversation tabs when their Agent is archived. */
   closeTabsOnArchive: boolean;
+  autoExpandToolGroups: boolean;
+  collapseCompletedWork: boolean;
   /** Default action of the send key while an Agent is running (Settings › General). */
   sendBusy: BusySend;
   /** Which keyboard chord sends a message (`enter` vs `mod-enter`). */
@@ -605,7 +633,11 @@ export interface Prefs {
 }
 
 /** Per-composer target (a draft tab key or `agent:<id>`): settings chosen before sending. */
-export interface ComposerPrefs {
+export interface ComposerPrefs extends DraftAccountState {
+  /** Local composer intent. Never sent as a grant or inferred from conversation text. */
+  pluginCreation?: { tab: string; address: string; hostId: string; dataEpoch: string } | undefined;
+  /** Only this new conversation can send the selected source reference. */
+  pluginEdit?: { tab: string; address: string; title: string; reference: PluginEditReference } | undefined;
   /** Explicit per-draft permission pick; null inherits dynamically from global defaults & preference memory. */
   perm: PermissionMode | null;
   executor: string | null;
@@ -632,6 +664,8 @@ export interface ComposerPrefs {
   graphLaunchMode?: "direct" | "confirm";
   /** True once the user explicitly picked an executor in this draft (switching workspace maps across Hosts instead of overriding). */
   executorTouched?: boolean;
+  /** Preserve explicit draft choices, including a manual return to the native default. */
+  modelTouched?: boolean;
   /** True once the user explicitly changed Suite/Profile in this draft (prevents workspace defaults from clobbering manual resets). */
   orchTouched?: boolean;
   /** Optional per-draft built-in capability skills override (`null`/omitted follows live Host global default). */
@@ -876,7 +910,7 @@ export interface ComputerLocalPrefs {
   clipboardSync: boolean;
   /** Canvas display scaling: fit whole screen, fill viewport, or 1:1 native pixels. */
   scaleMode: ComputerScaleModePref;
-  /** Automatically tuck the top HUD into a quiet Whisper Pill during active input in immersive mode. */
+  /** Tuck the floating controls on remote input without changing the saved toolbar preference. */
   autoHideHud: boolean;
   /** Horizontal dock anchor for the top HUD pill so users can keep remote macOS menus clear. */
   hudAnchor: ComputerHudAnchor;
@@ -975,6 +1009,8 @@ export function mobileTabForDest(dest: DestId): MobileTabId {
 }
 
 export interface UiState {
+  /** Live, authorized catalog for this window only. */
+  pluginThemes: CustomThemePreset[];
   prefs: Prefs;
   dest: DestId;
   left: boolean;
@@ -982,7 +1018,8 @@ export interface UiState {
   sbw: number;
   rbw: number;
   rtab: Partial<Record<DestId, string>>;
-  inspectedWorktreeId: string | null;
+  /** A temporary sibling preview belongs only to the tab and checkout that opened it. */
+  inspectedWorktree: { tabKey: string | null; source: string; target: string } | null;
   /** Current Workspace of the Workbench destination (window groups are per Workspace). */
   ws: string | null;
   groups: Record<string, Group>;
@@ -990,8 +1027,11 @@ export interface UiState {
   open: Record<string, boolean>;
   filter: Record<string, string>;
   changeTab: Record<string, "changes" | "commits">;
+  /** Local presentation only. One opaque panel identity per authorized workspace. */
+  changePlugin: Record<string, string>;
   wbStatus: StatusFilter;
   wbSort: AgentSort;
+  threadSort: AgentSort;
   showArchived: boolean;
   drafts: Record<string, string>;
   /** Persisted inline mention tokens keyed by composer target so atomic pills survive tab switches & reloads. */
@@ -1008,6 +1048,10 @@ export interface UiState {
   terms: Record<string, TerminalTab>;
   /** Open browser tabs keyed by tabKey. */
   browsers: Record<string, BrowserTab>;
+  /** Titles and one-shot launch requests only exist in this window. */
+  pluginTabs: Record<string, PluginTabState>;
+  /** Only explicit selections in this window may start device reads. */
+  deviceTabs: Record<string, { scope: string; device: NativeDevice }>;
   transferring?: boolean;
   browserLanding?: {
     group: Group;
@@ -1018,11 +1062,15 @@ export interface UiState {
   browserData: BrowserData;
   /** Local per-device Computer V2 gesture & dock preferences. */
   computerPrefs: ComputerLocalPrefs;
+  /** Explicit opt-in for this window only. Never restore or sync it. */
+  companionPreviewAccepted: boolean;
   /** Companion v2.0 destination navigation state. */
   companionView: CompanionViewId;
   selectedCompanionRef: CompanionRef | null;
   /** Session-only: turn whose detail page is open in the Companion right sidebar. */
   companionPeekRunId: string | null;
+  /** Reveal a Worker once, in its matter when specified or in the Work inspector. */
+  companionWorkerTarget: { companionId: string; workerId: string; matterId?: string } | null;
   /** Addressed by the same Host-scoped companion ID as its conversation draft. */
   companionTalkTargets: Record<string, string | null>;
   /** Browsing the notes never retargets a conversation. */
@@ -1049,8 +1097,13 @@ export interface UiState {
   mobileReturnTab: MobileTabId | null;
   /** Session-only: mobile Master–Detail depth (`hub` list vs `detail` stage). */
   mobileView: MobileViewMode;
-  /** Session-only: show all Workspaces in Mobile Workbench Hub vs active Workspace only. */
-  mobileScopeAll: boolean;
+  /** Session-only Hub filter. Opening a linked conversation can change ws without changing this scope. */
+  mobileScopeId: string | null;
+  magpieHostKey: string | null;
+  /** Only the visible, authorized Magpie page may expose a desktop launch in the top bar. */
+  magpieDesktopScope: string | null;
+  /** The empty state, top bar and Connections share one pending desktop request. */
+  magpieOpeningScope: string | null;
   /** Session-only: open Settings page id. */
   settings: string | null;
   /** Session-only: optional target `data-setting` anchor to scroll & highlight inside Settings. */
@@ -1071,12 +1124,14 @@ export interface UiState {
 let seq = 0;
 export const newId = (prefix: string) => `${prefix}${Date.now().toString(36)}${(seq++).toString(36)}`;
 
-export function defaultPrefs(): Prefs {
+export function defaultPrefs(nativeGlass = false): Prefs {
   return {
     theme: "neutral",
     darkTheme: null,
     customThemes: [],
     customThemeId: null,
+    pluginThemeId: null,
+    darkPluginThemeId: null,
     darkCustomThemeId: null,
     appearance: "light",
     accentColor: null,
@@ -1089,6 +1144,7 @@ export function defaultPrefs(): Prefs {
     darkGlass: GLASS_DARK_DEFAULT,
     stageGlass: null,
     darkStageGlass: null,
+    ...(nativeGlass ? softGlass : {}),
     backdrop: DEFAULT_AMBIENT_BACKDROP,
     backdropOpacity: null,
     backdropBlur: DEFAULT_BACKDROP_BLUR,
@@ -1105,7 +1161,10 @@ export function defaultPrefs(): Prefs {
     openMode: "split",
     webLinks: "auto",
     tabRows: 2,
+    workbenchView: null,
     closeTabsOnArchive: true,
+    autoExpandToolGroups: false,
+    collapseCompletedWork: true,
     sendBusy: "steer",
     sendKey: "enter",
     shortcuts: defaultShortcutPrefs(),
@@ -1187,9 +1246,13 @@ function belongsToSyncScope(id: string, scope?: SyncHostScope): boolean {
   return id.startsWith(`${scope.hostPrefix}~`);
 }
 
+function isAgentOrderKey(key: string): boolean {
+  return /^[pwta]:/.test(key);
+}
+
 function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string | null {
   if (!scope) return key;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (isAgentOrderKey(key)) {
     const raw = stripIdForSyncScope(key.slice(2), scope);
     return raw ? `${key.slice(0, 2)}${raw}` : null;
   }
@@ -1198,7 +1261,7 @@ function stripContainerKeyForSyncScope(key: string, scope?: SyncHostScope): stri
 
 function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): string {
   if (!scope || scope.hostPrefix === null) return key;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (isAgentOrderKey(key)) {
     return `${key.slice(0, 2)}${qualifyIdForSyncScope(key.slice(2), scope)}`;
   }
   return qualifyIdForSyncScope(key, scope);
@@ -1206,13 +1269,13 @@ function qualifyContainerKeyForSyncScope(key: string, scope?: SyncHostScope): st
 
 function containerKeyBelongsToSyncScope(key: string, scope?: SyncHostScope): boolean {
   if (!scope) return true;
-  if (key.startsWith("w:") || key.startsWith("a:")) {
+  if (isAgentOrderKey(key)) {
     return belongsToSyncScope(key.slice(2), scope);
   }
   return belongsToSyncScope(key, scope);
 }
 
-function filterRecordForSyncScope<T>(map: Record<string, T>, scope?: SyncHostScope): Record<string, T> {
+export function filterRecordForSyncScope<T>(map: Record<string, T>, scope?: SyncHostScope): Record<string, T> {
   const out: Record<string, T> = {};
   for (const [key, value] of Object.entries(map)) {
     const rawKey = stripIdForSyncScope(key, scope);
@@ -1221,7 +1284,7 @@ function filterRecordForSyncScope<T>(map: Record<string, T>, scope?: SyncHostSco
   return out;
 }
 
-function mergeScopedRecord<T>(
+export function mergeScopedRecord<T>(
   localMap: Record<string, T>,
   incomingMap: Record<string, T>,
   scope?: SyncHostScope,
@@ -1300,12 +1363,14 @@ export const SYNCED_PREF_KEYS = [
   "sidebarOrder",
   "sendBusy",
   "closeTabsOnArchive",
+  "autoExpandToolGroups",
+  "collapseCompletedWork",
   "composer",
   "editor",
   "terminal",
 ] as const;
 
-function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
+export function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return fallback;
   const p = raw as Partial<Prefs>;
   const appearance: Appearance =
@@ -1319,8 +1384,8 @@ function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
   const sanitizedDarkGlass =
     typeof p.darkGlass === "number" && Number.isFinite(p.darkGlass)
       ? Math.max(0, Math.min(100, Math.round(p.darkGlass)))
-      : rawGlass !== null && sanitizedGlass < fallback.darkGlass
-        ? sanitizedGlass
+      : rawGlass !== null
+        ? Math.min(sanitizedGlass, LEGACY_DARK_GLASS_CAP)
         : fallback.darkGlass;
   const sanitizedStageGlass =
     p.stageGlass === null
@@ -1364,6 +1429,9 @@ function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
     darkTheme: p.darkTheme === null ? null : isPalette(p.darkTheme) ? p.darkTheme : fallback.darkTheme,
     customThemes: sanitizedCustomThemes,
     customThemeId: sanitizedCustomThemeId,
+    pluginThemeId: typeof p.pluginThemeId === "string" && p.pluginThemeId.length <= 1024 ? p.pluginThemeId : null,
+    darkPluginThemeId:
+      typeof p.darkPluginThemeId === "string" && p.darkPluginThemeId.length <= 1024 ? p.darkPluginThemeId : null,
     darkCustomThemeId: sanitizedDarkCustomThemeId,
     appearance,
     accentColor: p.accentColor === null ? null : isValidHexColor(p.accentColor) ? p.accentColor : fallback.accentColor,
@@ -1405,8 +1473,18 @@ function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): Prefs {
     locale,
     openMode: isOpenMode(p.openMode) ? p.openMode : fallback.openMode,
     webLinks: p.webLinks === "external" || p.webLinks === "internal" ? p.webLinks : "auto",
+    workbenchView:
+      p.workbenchView === undefined
+        ? fallback.workbenchView
+        : p.workbenchView === "threads" || p.workbenchView === "worktrees"
+          ? p.workbenchView
+          : null,
     tabRows: p.tabRows === 1 || p.tabRows === 2 || p.tabRows === 3 ? p.tabRows : fallback.tabRows,
     closeTabsOnArchive: typeof p.closeTabsOnArchive === "boolean" ? p.closeTabsOnArchive : fallback.closeTabsOnArchive,
+    autoExpandToolGroups:
+      typeof p.autoExpandToolGroups === "boolean" ? p.autoExpandToolGroups : fallback.autoExpandToolGroups,
+    collapseCompletedWork:
+      typeof p.collapseCompletedWork === "boolean" ? p.collapseCompletedWork : fallback.collapseCompletedWork,
     sendBusy,
     sendKey: p.sendKey === "mod-enter" ? "mod-enter" : p.sendKey === "enter" ? "enter" : fallback.sendKey,
     shortcuts: p.shortcuts !== undefined ? sanitizeShortcutPrefs(p.shortcuts) : fallback.shortcuts,
@@ -1534,6 +1612,8 @@ export function extractSyncedPrefs(
     typography: portableTypography,
     rail: portableRail,
     sidebarOrder: extractPortableSidebarOrder(prefs.sidebarOrder, scope),
+    autoExpandToolGroups: prefs.autoExpandToolGroups,
+    collapseCompletedWork: prefs.collapseCompletedWork,
     sendBusy: prefs.sendBusy,
     closeTabsOnArchive: prefs.closeTabsOnArchive,
     composer: portableComposer,
@@ -1683,6 +1763,10 @@ export function applySyncedPrefs(local: Prefs, doc: UserPreferencesDocument, sco
     typography: mergedTypography,
     rail: mergedRail,
     sidebarOrder: mergedSidebarOrder,
+    autoExpandToolGroups:
+      raw.autoExpandToolGroups !== undefined ? incoming.autoExpandToolGroups : local.autoExpandToolGroups,
+    collapseCompletedWork:
+      raw.collapseCompletedWork !== undefined ? incoming.collapseCompletedWork : local.collapseCompletedWork,
     sendBusy: raw.sendBusy !== undefined ? incoming.sendBusy : local.sendBusy,
     closeTabsOnArchive: raw.closeTabsOnArchive !== undefined ? incoming.closeTabsOnArchive : local.closeTabsOnArchive,
     composer: mergedComposer,
@@ -1821,7 +1905,7 @@ function defaultComposer(): ComposerPrefs {
   };
 }
 
-import { sharedPrefs, sharedWindowKey } from "../windows.ts";
+import { sharedPrefs, sharedWindowKey, softGlass, windowPreferenceSeed, windowStorageKey } from "../windows.ts";
 export interface UiStore extends StoreApi<UiState> {
   flush?(): boolean;
   /** Synchronously flushes any pending debounced persistence writes and cleans up listeners/timers. */
@@ -1832,22 +1916,30 @@ export interface UiStore extends StoreApi<UiState> {
 
 type ExcludedUiKeys =
   | "browserLanding"
+  | "pluginThemes"
+  | "deviceTabs"
+  | "pluginTabs"
   | "transferring"
   | "drafts"
   | "draftTokens"
   | "draftMaterials"
   | "newDraftStash"
+  | "companionPreviewAccepted"
   | "companionPeekRunId"
+  | "companionWorkerTarget"
   | "nav"
   | "sheet"
   | "rightSheet"
-  | "inspectedWorktreeId"
+  | "inspectedWorktree"
   | "dockPriority"
   | "browsing"
   | "mobileTab"
   | "mobileReturnTab"
   | "mobileView"
-  | "mobileScopeAll"
+  | "mobileScopeId"
+  | "magpieHostKey"
+  | "magpieDesktopScope"
+  | "magpieOpeningScope"
   | "settings"
   | "settingsTarget"
   | "palette"
@@ -1874,8 +1966,10 @@ const PERSISTED_KEY_MAP: Record<PersistedKey, true> = {
   open: true,
   filter: true,
   changeTab: true,
+  changePlugin: true,
   wbStatus: true,
   wbSort: true,
+  threadSort: true,
   showArchived: true,
   submissions: true,
   planSubmissions: true,
@@ -1965,11 +2059,26 @@ function restoreTalkTargets(saved: Partial<UiState>): UiState["companionTalkTarg
   return typeof legacy === "string" ? { [saved.selectedCompanionRef?.companionId ?? "-"]: legacy } : {};
 }
 
+function initialMobileView(zoom = 1): UiState["mobileView"] {
+  if (typeof window === "undefined") return "detail";
+  const width = window.innerWidth / zoom;
+  return width < 720 || (width <= 900 && window.innerHeight / zoom <= 500) ? "hub" : "detail";
+}
+
+// Back reveals More without changing the Plugins destination underneath it.
+function showingMoreOverPlugins(state: UiState) {
+  return state.dest === "plugins" && state.mobileTab === "more" && state.mobileView === "hub";
+}
+
 function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiState): UiState {
   if (!persisted) return current;
   const p = Object.fromEntries(
     PERSISTED_KEYS.filter((key) => Object.hasOwn(persisted, key)).map((key) => [key, persisted[key]]),
   ) as Partial<PersistedUiState>;
+  // Builds with a shared sort saved only wbSort. Restore the Worktrees default
+  // for the shared default, and retain non-default choices in both views.
+  const sharedSort = !("threadSort" in p) && isAgentSort(p.wbSort);
+  const threadSort = sharedSort ? p.wbSort : p.threadSort;
   const rawBrowserData = p.browserData;
   const { portraitTrackpad, ...computerPrefs } = (p.computerPrefs ?? {}) as Partial<ComputerLocalPrefs> & {
     portraitTrackpad?: boolean;
@@ -2028,12 +2137,45 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       setup?.success && (setup.data.type === "worktree.deps.install" || setup.data.type === "worktree.deps.prepare")
         ? setup.data
         : null;
+    const edit = !pluginPreview || restrictedPluginBuild ? undefined : row.pluginEdit;
+    const creation = !pluginPreview || restrictedPluginBuild || edit ? undefined : row.pluginCreation;
+    const reference =
+      edit &&
+      key.startsWith("new:") &&
+      edit.tab === key &&
+      typeof edit.title === "string" &&
+      typeof edit.address === "string" &&
+      edit.address === row.workspaceId
+        ? PluginEditReference.safeParse(edit.reference)
+        : null;
     comp[key] = {
+      ...(creation &&
+      key.startsWith("new:") &&
+      creation.tab === key &&
+      typeof creation.address === "string" &&
+      creation.address === row.workspaceId &&
+      typeof creation.hostId === "string" &&
+      typeof creation.dataEpoch === "string"
+        ? {
+            pluginCreation: {
+              tab: key,
+              address: creation.address,
+              hostId: creation.hostId,
+              dataEpoch: creation.dataEpoch,
+            },
+          }
+        : {}),
+      ...(edit && reference?.success
+        ? {
+            pluginEdit: { tab: key, title: edit.title, address: edit.address, reference: reference.data },
+          }
+        : {}),
       ...defaultComposer(),
       ...(draftWorktree ? { draftWorktree } : {}),
       ...(checkout?.success && checkout.data.type === "worktree.create" && attempt
         ? { pendingWorktree: { command: checkout.data, scope: attempt.scope, ...(install ? { install } : {}) } }
         : {}),
+      ...readDraftAccount(row),
       perm: isPermissionMode(row.perm) ? row.perm : null,
       executor: typeof row.executor === "string" ? row.executor : null,
       model: typeof row.model === "string" ? row.model : null,
@@ -2044,6 +2186,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       profile: typeof row.profile === "string" && row.profile.trim() ? row.profile.trim() : null,
       graphLaunchMode: row.graphLaunchMode === "confirm" ? "confirm" : "direct",
       executorTouched: Boolean(row.executorTouched),
+      modelTouched: Boolean(row.modelTouched),
       orchTouched: Boolean(row.orchTouched),
       builtinSkills: (() => {
         if (!row.builtinSkills || typeof row.builtinSkills !== "object") return null;
@@ -2058,11 +2201,32 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
       ([k]) => !k.startsWith("goals:") && !k.startsWith("goalx:") && !k.startsWith("wiki:"),
     ),
   );
+  if (sharedSort) {
+    for (const [key, expanded] of Object.entries(cleanedOpen)) {
+      if (key.startsWith("workbench:a:") || key.startsWith("workbench:asess:")) {
+        cleanedOpen[`threads:${key.slice("workbench:".length)}`] ??= expanded;
+      }
+    }
+  }
   const rawGroups = p.groups && typeof p.groups === "object" && !Array.isArray(p.groups) ? p.groups : current.groups;
   const groups = Object.fromEntries(
     Object.entries(rawGroups).flatMap(([scope, raw]) => {
       if (scope === "goals" || scope === "wiki") return [];
-      const group = restoreGroup(raw);
+      let group = restoreGroup(raw);
+      if (group && (!pluginPreview || restrictedPluginBuild)) {
+        for (const pane of panes(group.root))
+          for (const key of pane.tabs) if (key.startsWith("plugin:")) group = closeTab(group, key, pane.id);
+      }
+      // Older clients could seed a new Companion's group with the primary
+      // thread before its catalog update arrived. Preserve panes and drafts.
+      if (group && scope.startsWith("companion@") && scope !== "companion@-") {
+        const owner = `companion-talk:${scope.slice("companion@".length)}`;
+        for (const pane of panes(group.root)) {
+          for (const tab of pane.tabs) {
+            if (tab.startsWith("companion-talk:") && tab !== owner) group = replaceKey(group, tab, owner);
+          }
+        }
+      }
       return group ? [[scope, group] as const] : [];
     }),
   );
@@ -2080,12 +2244,14 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           typeof entry.key === "string" &&
           entry.scope !== "goals" &&
           entry.scope !== "wiki" &&
+          ((pluginPreview && !restrictedPluginBuild) || !entry.key.startsWith("plugin:")) &&
           !entry.key.startsWith("goal:") &&
           !entry.key.startsWith("goals:") &&
           !entry.key.startsWith("wiki:"),
       )
     : current.closed;
-  const dest = p.dest && (p.dest === "companion" || DESTS.some((id) => id === p.dest)) ? p.dest : current.dest;
+  // Keep saved Companion groups and drafts, but don't treat a saved destination as consent.
+  const dest = p.dest && DESTS.some((id) => id === p.dest) ? p.dest : current.dest;
   return {
     ...current,
     ...p,
@@ -2095,11 +2261,23 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     closed,
     comp,
     open: boundOpenMap(cleanedOpen),
+    changePlugin:
+      p.changePlugin && typeof p.changePlugin === "object" && !Array.isArray(p.changePlugin)
+        ? Object.fromEntries(
+            Object.entries(p.changePlugin)
+              .filter(
+                ([k, v]) =>
+                  k.startsWith("plugin-panel/") && k.length <= 1024 && typeof v === "string" && v.length <= 256,
+              )
+              .slice(-64),
+          )
+        : current.changePlugin,
     changeTab:
       p.changeTab && typeof p.changeTab === "object" && !Array.isArray(p.changeTab)
         ? Object.fromEntries(Object.entries(p.changeTab).filter(([, v]) => v === "changes" || v === "commits"))
         : current.changeTab,
-    wbSort: isAgentSort(p.wbSort) ? p.wbSort : current.wbSort,
+    wbSort: isAgentSort(p.wbSort) && !(sharedSort && p.wbSort === DEFAULT_THREAD_SORT) ? p.wbSort : current.wbSort,
+    threadSort: isAgentSort(threadSort) ? threadSort : current.threadSort,
     sbw: typeof p.sbw === "number" && Number.isFinite(p.sbw) ? Math.max(232, p.sbw) : current.sbw,
     rbw: typeof p.rbw === "number" && Number.isFinite(p.rbw) ? Math.max(248, p.rbw) : current.rbw,
     dest,
@@ -2117,10 +2295,13 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     workspaceRegistration: p.workspaceRegistration ? { ...p.workspaceRegistration, sending: false } : null,
     prefs: sanitizePrefs(p.prefs, current.prefs),
     drafts: { ...(persisted.drafts ?? {}), ...current.drafts },
+    pluginTabs: current.pluginTabs,
+    deviceTabs: current.deviceTabs,
     draftTokens: current.draftTokens,
     draftMaterials: current.draftMaterials,
     newDraftStash: current.newDraftStash,
     nav: current.nav,
+    companionPreviewAccepted: current.companionPreviewAccepted,
     companionView:
       typeof p.companionView === "string" && (COMPANION_VIEW_IDS as readonly string[]).includes(p.companionView)
         ? (p.companionView as CompanionViewId)
@@ -2139,6 +2320,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           }
         : null,
     companionPeekRunId: null,
+    companionWorkerTarget: null,
     matterPreview: Object.fromEntries(
       Object.entries(p.matterPreview ?? {}).filter(([, v]) => typeof v === "string" || v === null),
     ),
@@ -2158,8 +2340,8 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     browsing: null,
     mobileTab: mobileTabForDest(dest),
     mobileReturnTab: null,
-    mobileView: current.mobileView,
-    mobileScopeAll: true,
+    mobileView: dest === "plugins" && persisted.mobileView !== "hub" ? "detail" : current.mobileView,
+    mobileScopeId: null,
     settings: null,
     settingsTarget: null,
     palette: null,
@@ -2207,25 +2389,33 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
 
 export function createUiStore(
   storageKey: string | null = "ramulus.workbench.v1",
-  options?: { seedPrefsFromKey?: string | null; desktopWindow?: boolean },
+  options?: {
+    seedPrefsFromKey?: string | null;
+    desktopWindow?: boolean;
+    nativeGlass?: boolean;
+    preferencesFrom?: string | undefined;
+  },
 ): UiStore {
   const init = (set: StoreApi<UiState>["setState"]): UiState => ({
-    prefs: defaultPrefs(),
+    pluginThemes: [],
+    prefs: defaultPrefs(!storageKey && options?.nativeGlass),
     dest: "workbench",
     left: true,
     right: false,
     sbw: 296,
     rbw: 316,
     rtab: {},
-    inspectedWorktreeId: null,
+    inspectedWorktree: null,
     ws: null,
     groups: {},
     closed: [],
     open: {},
     filter: {},
     changeTab: {},
+    changePlugin: {},
     wbStatus: "all",
     wbSort: DEFAULT_AGENT_SORT,
+    threadSort: DEFAULT_THREAD_SORT,
     showArchived: false,
     drafts: loadPersistedDrafts(storageKey),
     draftTokens: loadPersistedDraftTokens(storageKey),
@@ -2238,11 +2428,15 @@ export function createUiStore(
     fileSrc: {},
     terms: {},
     browsers: {},
+    pluginTabs: {},
+    deviceTabs: {},
     browserData: defaultBrowserData(),
     computerPrefs: defaultComputerLocalPrefs(),
+    companionPreviewAccepted: false,
     companionView: "talk",
     selectedCompanionRef: null,
     companionPeekRunId: null,
+    companionWorkerTarget: null,
     companionTalkTargets: {},
     matterPreview: {},
     plansSourceFilter: "all",
@@ -2255,12 +2449,11 @@ export function createUiStore(
     browsing: null,
     mobileTab: "workbench",
     mobileReturnTab: null,
-    mobileView:
-      typeof window !== "undefined" &&
-      (window.innerWidth < 720 || (window.innerWidth <= 900 && window.innerHeight <= 500))
-        ? "hub"
-        : "detail",
-    mobileScopeAll: true,
+    mobileView: initialMobileView(),
+    mobileScopeId: null,
+    magpieHostKey: null,
+    magpieDesktopScope: null,
+    magpieOpeningScope: null,
     settings: null,
     settingsTarget: null,
     palette: null,
@@ -2298,10 +2491,39 @@ export function createUiStore(
 
   const persisted = readPersistedUiState(storageKey);
   const desktop = options?.desktopWindow;
+  const shared = desktop ? readPersistedUiState(sharedWindowKey) : null;
+  // Older profiles kept views per window and stored the old phone default even on desktops.
+  // Prefer the initial window when adopting that choice into the shared Desktop profile.
+  const adoptWindowView = desktop && shared && shared.prefs?.workbenchView === undefined;
+  const legacyPhoneView =
+    persisted?.prefs && typeof persisted.prefs === "object" && "mobileWorkbenchView" in persisted.prefs
+      ? persisted.prefs.mobileWorkbenchView
+      : undefined;
+  const seed = persisted
+    ? undefined
+    : (windowPreferenceSeed(safeLocalStorage(), options?.preferencesFrom) ??
+      (!shared && options?.nativeGlass ? softGlass : undefined));
   const store = createStore<UiState>()((set) => {
     const local = mergePersistedUiState(persisted, init(set));
-    if (!desktop) return local;
-    const shared = readPersistedUiState(sharedWindowKey);
+    if (seed) local.prefs = sanitizePrefs(seed, local.prefs);
+    if (!desktop) {
+      // A tablet may use the phone shell once its saved CSS zoom is applied.
+      if (local.dest === "plugins" && persisted?.mobileView === "hub") {
+        local.mobileView = initialMobileView(local.prefs.zoom);
+      }
+      if (
+        local.mobileView === "hub" &&
+        local.prefs.workbenchView === null &&
+        (legacyPhoneView === "threads" || legacyPhoneView === "worktrees")
+      ) {
+        local.prefs.workbenchView = legacyPhoneView;
+      }
+      return local;
+    }
+    if (adoptWindowView && storageKey !== windowStorageKey()) {
+      const initialView = readPersistedUiState(windowStorageKey())?.prefs?.workbenchView;
+      if (initialView === "threads" || initialView === "worktrees") local.prefs.workbenchView = initialView;
+    }
     if (!shared) {
       try {
         safeLocalStorage()?.setItem(
@@ -2335,6 +2557,7 @@ export function createUiStore(
   const newDraftStashWriter = new DebouncedNewDraftStashWriter(storageKey, PERSIST_DEBOUNCE_MS);
 
   const initialState = store.getState();
+  let wasShowingMore = showingMoreOverPlugins(initialState);
   const lastSeen = {} as Record<PersistedKey, unknown>;
   for (const k of PERSISTED_KEYS) lastSeen[k] = initialState[k];
   let prevDrafts = initialState.drafts;
@@ -2365,12 +2588,20 @@ export function createUiStore(
       const basePayload: Record<string, unknown> = existing
         ? { ...extractPersistedUiState(state), ...existing }
         : { ...extractPersistedUiState(state) };
+      if (existing && !("threadSort" in existing)) {
+        basePayload.wbSort = state.wbSort;
+        basePayload.open = boundOpenMap(state.open);
+      }
       for (const k of keysToWrite) {
         if (k === "prefs") {
           basePayload.prefs = { ...sanitizePrefs(existing?.prefs, state.prefs), ...pendingPrefs };
         } else {
           basePayload[k] = k === "open" ? boundOpenMap(state.open) : state[k];
         }
+      }
+      if (dirtyKeys.has("dest")) {
+        if (showingMoreOverPlugins(state)) basePayload.mobileView = "hub";
+        else delete basePayload.mobileView;
       }
       storage.setItem(storageKey, JSON.stringify({ state: basePayload, version: PERSIST_VERSION }));
       if (desktop && (dirtyKeys.has("prefs") || dirtyKeys.has("browserData") || dirtyKeys.has("onboarded"))) {
@@ -2433,7 +2664,10 @@ export function createUiStore(
         }
       }
     }
-    let changed = false;
+    const showingMore = showingMoreOverPlugins(state);
+    let changed = showingMore !== wasShowingMore;
+    if (changed) dirtyKeys.add("dest");
+    wasShowingMore = showingMore;
     for (const k of PERSISTED_KEYS) {
       if (!Object.is(state[k], lastSeen[k])) {
         lastSeen[k] = state[k];
@@ -2524,7 +2758,23 @@ export function createUiStore(
     }
   };
 
+  // Keep the snapshot even when the window closes before its first edit.
+  if (seed) {
+    const storage = safeLocalStorage();
+    try {
+      if (storage && storage.getItem(storageKey) === null) {
+        storage.setItem(storageKey, JSON.stringify({ version: PERSIST_VERSION, state: { prefs: initialState.prefs } }));
+      }
+    } catch {
+      // Keep the in-memory preferences if the profile is read-only or full.
+    }
+  }
   attach();
+  if (adoptWindowView || (!desktop && legacyPhoneView !== undefined)) {
+    pendingPrefs.workbenchView = initialState.prefs.workbenchView;
+    dirtyKeys.add("prefs");
+    flushUi();
+  }
   return Object.assign(store, { dispose, attach, flush: flushNow });
 }
 

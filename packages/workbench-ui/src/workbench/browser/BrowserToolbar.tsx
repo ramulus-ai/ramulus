@@ -11,6 +11,7 @@ import {
   useShortcutChord,
   useUi,
 } from "../../state/ui-store.ts";
+import { watchEmbeddedFocus } from "../../ui/embedded-focus.ts";
 import { buildOmniboxSuggestions, SEARCH_ENGINES } from "./model.ts";
 import type { CaptureMode, OmniboxSuggestion } from "./types.ts";
 
@@ -18,6 +19,7 @@ const EMPTY_HISTORY: BrowserHistoryItem[] = [];
 const EMPTY_BOOKMARKS: BrowserBookmark[] = [];
 
 export interface BrowserToolbarProps {
+  streamToolsRef?: React.RefCallback<HTMLDivElement> | undefined;
   profileId?: string;
   url: string;
   favicon: string | null;
@@ -98,16 +100,22 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
 
   useEffect(() => {
     if (!dropdownOpen) return;
-    const onOutsidePointer = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target || formRef.current?.contains(target)) return;
+    const dismissOutside = (target: Node) => {
+      if (formRef.current?.contains(target)) return;
       dropInteractingRef.current = false;
       dirtyRef.current = false;
       setDropdownOpen(false);
       setEditing(false);
     };
+    const onOutsidePointer = (e: PointerEvent) => {
+      if (e.target instanceof Node) dismissOutside(e.target);
+    };
+    const stopWatching = watchEmbeddedFocus(dismissOutside);
     window.addEventListener("pointerdown", onOutsidePointer, true);
-    return () => window.removeEventListener("pointerdown", onOutsidePointer, true);
+    return () => {
+      stopWatching();
+      window.removeEventListener("pointerdown", onOutsidePointer, true);
+    };
   }, [dropdownOpen]);
 
   useEffect(
@@ -149,6 +157,9 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
   };
 
   const showFavicon = !!p.url && !!p.favicon && failedFavicon !== p.favicon && !editing;
+  const externalLabel = t(
+    p.webFallback ? (env.runtime === "browser" ? "links.newTab" : "browser.openSystem") : "browser.openExternal",
+  );
   const captureActive = p.captureMode !== "off";
 
   return (
@@ -428,23 +439,23 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
             {Math.round(p.zoom * 100)}%
           </button>
         ) : null}
-        {p.webFallback ? (
-          p.url && p.onOpenExternal ? (
-            <button
-              type="button"
-              className="ibtn wbb-nav-btn"
-              aria-label={t(env.runtime === "browser" ? "links.newTab" : "browser.openSystem")}
-              data-tip={t(env.runtime === "browser" ? "links.newTab" : "browser.openSystem")}
-              data-kbd={isVirtualKb ? undefined : externalKbd}
-              onClick={p.onOpenExternal}
-            >
-              <Icon name="externalLink" cls="sm" />
-            </button>
-          ) : null
-        ) : (
+        {p.url && p.onOpenExternal ? (
           <button
             type="button"
-            className={`wbb-inspect-btn${captureActive ? " is-active" : ""}`}
+            className="wbb-tool-btn"
+            data-wbb-act="open-external"
+            aria-label={externalLabel}
+            data-tip={externalLabel}
+            data-kbd={isVirtualKb ? undefined : externalKbd}
+            onClick={p.onOpenExternal}
+          >
+            <Icon name="externalLink" cls="sm" />
+          </button>
+        ) : null}
+        {!p.webFallback ? (
+          <button
+            type="button"
+            className={`wbb-tool-btn${captureActive ? " is-active" : ""}`}
             aria-label={t("browser.grabElement")}
             aria-pressed={captureActive}
             data-tip={t("browser.grabElement")}
@@ -454,11 +465,11 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
           >
             <Icon name="inspect" cls="sm" />
           </button>
-        )}
+        ) : null}
         {p.onToggleDevTools ? (
           <button
             type="button"
-            className={`wbb-inspect-btn wbb-dt-btn${p.devToolsOpen ? " is-active" : ""}`}
+            className={`wbb-tool-btn wbb-dt-btn${p.devToolsOpen ? " is-active" : ""}`}
             aria-label={p.devToolsOpen ? t("browser.devtoolsClose") : t("browser.devtools")}
             aria-pressed={Boolean(p.devToolsOpen)}
             data-tip={p.devToolsOpen ? t("browser.devtoolsClose") : t("browser.devtools")}
@@ -477,7 +488,8 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
         {p.onToggleCopilot ? (
           <button
             type="button"
-            className={`wbb-inspect-btn${p.copilotOpen ? " is-active" : ""}`}
+            className={`wbb-tool-btn${p.copilotOpen ? " is-active" : ""}`}
+            data-wbb-act="copilot"
             aria-label={t("browser.copilot.title")}
             aria-pressed={Boolean(p.copilotOpen)}
             data-tip={t("browser.copilot.title")}
@@ -497,6 +509,7 @@ export const BrowserToolbar = memo(function BrowserToolbar(p: BrowserToolbarProp
           <Icon name="more" cls="sm" />
         </button>
       </div>
+      {p.streamToolsRef ? <div className="wbb-stream-tools" ref={p.streamToolsRef} /> : null}
     </nav>
   );
 });

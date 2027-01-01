@@ -11,14 +11,15 @@ import {
   PEEK_EXIT_UNMOUNT_MS,
   PEEK_RAIL_EDGE_OPEN_DELAY_MS,
   PEEK_RECATCH_DELAY_MS,
-  PEEK_RIGHT_EDGE_OPEN_DELAY_MS,
-  PEEK_RIGHT_SEAM_OPEN_DELAY_MS,
+  PEEK_RIGHT_OPEN_DELAY_MS,
   PEEK_TOGGLE_OPEN_DELAY_MS,
   PEEK_WHEEL_QUIET_MS,
 } from "./use-sidebar-peek.ts";
 
 afterEach(() => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   cleanup();
 });
 
@@ -28,11 +29,11 @@ function setViewport(width: number, height: number) {
   window.dispatchEvent(new Event("resize"));
 }
 
-async function mountWorkbench(width = 1440, height = 900) {
+async function mountWorkbench(width = 1440, height = 900, kind: "desktop" | "web" = "web") {
   setViewport(width, height);
   const client = createFixtureClient({ script: false, latencyMs: 0 });
   const store = createHostStore(client, { reconnectDelayMs: 50 });
-  render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+  render(<Workbench store={store} platform={{ ...webPlatform(), kind }} storageKey={null} synthetic />);
   await waitFor(() => expect(store.getState().connection).toBe("live"));
   const app = document.querySelector<HTMLElement>(".app");
   if (!app) throw new Error("Expected .app shell root");
@@ -50,7 +51,7 @@ const leftEdge = '.sidebar-peek-zone[data-side="left"]';
 function mockEdge(side: "left" | "right") {
   const edge = document.querySelector<HTMLElement>(`.sidebar-peek-zone[data-side="${side}"]`);
   if (!edge) throw new Error(`Expected ${side} hover band`);
-  const width = side === "left" ? 28 : 12;
+  const width = side === "left" ? 28 : 4;
   const x = side === "left" ? 54 : window.innerWidth - width;
   edge.getBoundingClientRect = () => new DOMRect(x, 60, width, window.innerHeight - 76);
   return edge;
@@ -63,8 +64,7 @@ function moveInStage(clientX: number, pointerType: string) {
 }
 
 function hoverEdge(side: "left" | "right" = "left", pointerType = "mouse") {
-  // Aim within the hover band but outside the outermost seam.
-  moveInStage(side === "left" ? 74 : window.innerWidth - 9, pointerType);
+  moveInStage(side === "left" ? 74 : window.innerWidth - 2, pointerType);
 }
 
 function moveOffEdge() {
@@ -72,6 +72,165 @@ function moveOffEdge() {
 }
 
 describe("sidebar hover-peek when collapsed", () => {
+  it.each([
+    ["desktop", "Win32", ".topbar", false],
+    ["desktop", "Linux x86_64", ".hd-right", false],
+    ["desktop", "MacIntel", ".hd-right", true],
+    ["web", "Win32", ".hd-right", true],
+    ["web", "Linux x86_64", ".hd-right", true],
+  ] as const)("places the docked inspector controls on %s / %s", async (kind, platform, selector, hasClose) => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0");
+    const { app, dispose } = await mountWorkbench(1440, 900, kind);
+    try {
+      const toggle = app.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-right"]');
+      if (!toggle) throw new Error("Expected the right sidebar toggle");
+      fireEvent.click(toggle);
+      const head = app.querySelector(selector);
+      if (!head) throw new Error("Expected the inspector header");
+      expect(head.querySelectorAll('[data-act="rtab"]')).toHaveLength(4);
+      expect(app.querySelectorAll(".rtab-track")).toHaveLength(1);
+      expect(!!head.querySelector(".rclose")).toBe(hasClose);
+      if (selector === ".topbar") {
+        expect(head.querySelector(".tb-util + .rtab-track")).toBeTruthy();
+        expect(head.querySelector(".rtitle")).toBeNull();
+        expect(app.querySelector(".rb-dock-tabs")).toBeNull();
+        for (const button of head.querySelectorAll('[data-act="rtab"]')) {
+          expect(button.getAttribute("aria-label")).toBeTruthy();
+          expect(button.getAttribute("data-tip")).toBe(button.getAttribute("aria-label"));
+        }
+      }
+      expect(app.querySelectorAll('[data-act="toggle-right"]')).toHaveLength(hasClose ? 2 : 1);
+      if (hasClose) return;
+
+      const changes = head.querySelectorAll<HTMLButtonElement>('[data-act="rtab"]')[1];
+      if (!changes) throw new Error("Expected the Changes tab");
+      fireEvent.click(changes);
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-pressed")).toBe("true");
+      expect(changes.getAttribute("aria-pressed")).toBe("true");
+      await act(async () => setViewport(820, 1180));
+      fireEvent.click(toggle);
+      const close = app.querySelector<HTMLButtonElement>("#right-sidebar .rb-tabs .rclose");
+      if (!close) throw new Error("Expected a close button on the sheet");
+      fireEvent.click(close);
+      expect(app.dataset.right).toBe("off");
+      await act(async () => setViewport(1440, 900));
+      expect(app.querySelector(`${selector} .rclose`)).toBeNull();
+      expect(app.querySelector(`${selector} [data-act="rtab"][aria-pressed="true"]`)?.getAttribute("aria-label")).toBe(
+        changes.getAttribute("aria-label"),
+      );
+      vi.useFakeTimers();
+      fireEvent.click(toggle);
+      act(() => vi.advanceTimersByTime(PEEK_COLLAPSE_COOLDOWN_MS + 20));
+      mockEdge("right");
+      hoverEdge("right");
+      act(() => vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS));
+      const pin = app.querySelector<HTMLButtonElement>('.rb-peek-tabs [data-act="pin-right"]');
+      if (!pin) throw new Error("Expected a pin button on the preview");
+      fireEvent.click(pin);
+      expect(app.dataset.right).toBe("on");
+      expect(app.querySelectorAll(`${selector} .rtab-track`)).toHaveLength(1);
+    } finally {
+      vi.useRealTimers();
+      setViewport(prevW, prevH);
+      dispose();
+    }
+  });
+
+  it.each(["Win32", "MacIntel"])(
+    "keeps the account in the left dock until the dock is hidden on %s",
+    async (platform) => {
+      const prevW = window.innerWidth;
+      const prevH = window.innerHeight;
+      vi.spyOn(navigator, "platform", "get").mockReturnValue(platform);
+      vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0");
+      const { app, dispose } = await mountWorkbench(1440, 900, "desktop");
+      try {
+        const expectAccount = (selector: string) => {
+          expect(app.querySelectorAll("[data-avatar-trigger]")).toHaveLength(1);
+          expect(app.querySelector(selector)).toBeTruthy();
+        };
+        fireEvent.click(app.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-right"]')!);
+        expectAccount(".sb-dock .avatar.is-dock");
+        fireEvent.click(app.querySelector<HTMLButtonElement>('.hd-left [data-act="toggle-left"]')!);
+        expectAccount(".topbar > .tb-util + .avatar.is-topbar");
+        fireEvent.click(app.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-left"]')!);
+        expectAccount(".sb-dock .avatar.is-dock");
+        await act(async () => setViewport(820, 1180));
+        expectAccount(".topbar > .tb-util + .avatar.is-topbar");
+      } finally {
+        setViewport(prevW, prevH);
+        dispose();
+      }
+    },
+  );
+
+  it("moves Windows tabs between rows without losing selection or focus as space changes", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0");
+    let available = 320;
+    const width = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "offsetWidth")?.get;
+    vi.spyOn(HTMLElement.prototype, "offsetWidth", "get").mockImplementation(function (this: HTMLElement) {
+      if (this.matches(".topbar > .crumb"))
+        return available - (this.parentElement?.querySelector(".rtab-track") ? 179 : 0);
+      if (this.matches(".rtab-track")) return 171;
+      return width?.call(this) ?? 0;
+    });
+    let resize: () => void;
+    const Observer = window.ResizeObserver;
+    vi.stubGlobal(
+      "ResizeObserver",
+      class extends Observer {
+        private readonly notify: () => void;
+        constructor(callback: ResizeObserverCallback) {
+          super(callback);
+          this.notify = () => callback([], this);
+        }
+        override observe(target: Element, options?: ResizeObserverOptions) {
+          if (target.matches(".topbar > .crumb")) resize = this.notify;
+          super.observe(target, options);
+        }
+      },
+    );
+    const { app, dispose } = await mountWorkbench(1024, 640, "desktop");
+    try {
+      fireEvent.click(app.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-right"]')!);
+      const bar = app.querySelector(".topbar")!;
+      expect(bar.querySelector(".tb-util + .avatar.is-topbar")).toBeTruthy();
+      expect(app.querySelectorAll("[data-avatar-trigger]")).toHaveLength(1);
+      const changes = app.querySelectorAll<HTMLButtonElement>(".rb-dock-tabs .rtab-btn")[1]!;
+      fireEvent.click(changes);
+      changes.focus();
+      expect(app.querySelector(".rb-dock-tabs .rtitle")).toBeNull();
+      for (const [space, parent] of [
+        [342, ".rb-dock-tabs"],
+        [438, ".topbar"],
+        [356, ".topbar"],
+        [342, ".topbar"],
+        [338, ".rb-dock-tabs"],
+      ] as const) {
+        available = space;
+        act(() => resize());
+        if (parent === ".topbar") {
+          expect(bar.lastElementChild?.matches(".avatar.is-topbar + .rtab-track")).toBe(true);
+        }
+        expect(app.querySelectorAll(".rtab-track")).toHaveLength(1);
+        expect(app.querySelector(`${parent} .rtab-btn[aria-pressed="true"]`)).toBe(document.activeElement);
+        expect(document.activeElement?.getAttribute("aria-label")).toBe(changes.getAttribute("aria-label"));
+      }
+    } finally {
+      setViewport(prevW, prevH);
+      dispose();
+    }
+  });
+
   it("keeps idle hover targets out of sheet transitions and allows immediate reopening", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
@@ -349,12 +508,12 @@ describe("sidebar hover-peek when collapsed", () => {
       hoverEdge("right");
       expect(edge.dataset.armed).toBe("true");
       fireEvent.pointerDown(stage, { pointerType: "mouse" });
-      act(() => vi.advanceTimersByTime(PEEK_RIGHT_EDGE_OPEN_DELAY_MS));
+      act(() => vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS));
       expect(app.dataset.rightPeek).toBe("off");
 
       moveOffEdge();
       hoverEdge("right");
-      act(() => vi.advanceTimersByTime(PEEK_RIGHT_EDGE_OPEN_DELAY_MS));
+      act(() => vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS));
       expect(app.dataset.rightPeek).toBe("on");
       expect(app.dataset.right).toBe("off");
       expect(app.dataset.left).toBe("on");
@@ -405,7 +564,7 @@ describe("sidebar hover-peek when collapsed", () => {
       const stage = document.querySelector<HTMLElement>(".stage") as HTMLElement;
 
       // Approaching within 64px of the right edge wakes magnetic proximity and tracks cursor Y.
-      fireEvent.pointerMove(stage, { clientX: 1380, clientY: 220, pointerType: "mouse", buttons: 0 });
+      fireEvent.pointerMove(stage, { clientX: 1390, clientY: 220, pointerType: "mouse", buttons: 0 });
       expect(rightZone.dataset.near).toBe("true");
       expect(rightZone.dataset.armed).toBeUndefined();
       expect(Number.parseFloat(rightZone.style.getPropertyValue("--peek-dy"))).toBeLessThan(0);
@@ -421,19 +580,18 @@ describe("sidebar hover-peek when collapsed", () => {
       hoverEdge("right");
       expect(rightZone.dataset.armed).toBeUndefined();
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_EDGE_OPEN_DELAY_MS + 20);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS + 20);
       });
       expect(app.dataset.rightPeek).toBe("off");
 
-      // After wheel quiet window elapses, nudging inside the edge WITHOUT leaving it re-arms cleanly,
-      // and pushing into the outermost seam opens with the faster seam dwell.
+      // After the wheel quiet window, nudging inside the edge re-arms without leaving it.
       act(() => {
         vi.advanceTimersByTime(PEEK_WHEEL_QUIET_MS);
       });
       fireEvent.pointerMove(stage, { clientX: 1436, clientY: 240, pointerType: "mouse", buttons: 0 });
       expect(rightZone.dataset.armed).toBe("true");
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_SEAM_OPEN_DELAY_MS + 10);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS + 10);
       });
       expect(app.dataset.rightPeek).toBe("on");
       expect(right.dataset.peekSource).toBe("edge");
@@ -489,6 +647,49 @@ describe("sidebar hover-peek when collapsed", () => {
     }
   });
 
+  it("requires a settled right hover even on the toggle and cancels pending previews on press", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const { app, dispose } = await mountWorkbench();
+    try {
+      vi.useFakeTimers();
+      const toggle = app.querySelector<HTMLElement>('.topbar [data-act="toggle-right"]')!;
+      const edge = mockEdge("right");
+      const trigger = edge.querySelector<HTMLElement>(".sidebar-peek-trigger")!;
+
+      // Crossing straight into the browser produces no further stage pointer moves.
+      hoverEdge("right");
+      fireEvent.pointerLeave(edge, { pointerType: "mouse", relatedTarget: document.createElement("iframe") });
+      act(() => vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS));
+      expect(app.dataset.rightPeek).toBe("off");
+
+      hoverEdge("right");
+      act(() => vi.advanceTimersByTime(400));
+      expect(app.dataset.rightPeek).toBe("off");
+      fireEvent.pointerDown(trigger, { pointerType: "mouse", buttons: 1 });
+      act(() => vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS));
+      expect(app.dataset.rightPeek).toBe("off");
+      fireEvent.pointerUp(trigger, { pointerType: "mouse" });
+
+      fireEvent.pointerEnter(toggle, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(400));
+      expect(app.dataset.rightPeek).toBe("off");
+      fireEvent.pointerLeave(toggle, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS));
+      expect(app.dataset.rightPeek).toBe("off");
+      fireEvent.pointerEnter(toggle, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS));
+      expect(app.dataset.rightPeek).toBe("on");
+      fireEvent.click(toggle);
+      expect(app.dataset.rightPeek).toBe("off");
+      expect(app.dataset.right).toBe("on");
+    } finally {
+      vi.useRealTimers();
+      setViewport(prevW, prevH);
+      dispose();
+    }
+  });
+
   it("keeps the right edge calm against scrollbar hovers, brief brushes, vertical edge travel, and drag releases", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
@@ -498,12 +699,12 @@ describe("sidebar hover-peek when collapsed", () => {
       const rightZone = mockEdge("right");
       const stage = document.querySelector<HTMLElement>(".stage") as HTMLElement;
 
-      // Resting on the stage scrollbar (15px from the right edge) wakes proximity subtly but never arms or opens peek.
-      fireEvent.pointerMove(stage, { clientX: 1425, clientY: 360, pointerType: "mouse", buttons: 0 });
+      // Resting on the stage scrollbar (8px from the right edge) wakes proximity subtly but never arms or opens peek.
+      fireEvent.pointerMove(stage, { clientX: 1432, clientY: 360, pointerType: "mouse", buttons: 0 });
       expect(rightZone.dataset.near).toBe("true");
       expect(rightZone.dataset.armed).toBeUndefined();
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_EDGE_OPEN_DELAY_MS + 100);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS + 100);
       });
       expect(app.dataset.rightPeek).toBe("off");
 
@@ -511,12 +712,12 @@ describe("sidebar hover-peek when collapsed", () => {
       fireEvent.pointerMove(stage, { clientX: 1437, clientY: 360, pointerType: "mouse", buttons: 0 });
       expect(rightZone.dataset.armed).toBe("true");
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_SEAM_OPEN_DELAY_MS - 40);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS - 40);
       });
       expect(app.dataset.rightPeek).toBe("off");
       moveOffEdge();
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_EDGE_OPEN_DELAY_MS);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS);
       });
       expect(app.dataset.rightPeek).toBe("off");
 
@@ -524,11 +725,11 @@ describe("sidebar hover-peek when collapsed", () => {
       fireEvent.pointerMove(stage, { clientX: 1437, clientY: 500, pointerType: "mouse", buttons: 0 });
       expect(rightZone.dataset.armed).toBe("true");
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_SEAM_OPEN_DELAY_MS - 30);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS - 30);
       });
-      fireEvent.pointerMove(stage, { clientX: 1437, clientY: 420, pointerType: "mouse", buttons: 0 });
+      fireEvent.pointerMove(stage, { clientX: 1437, clientY: 490, pointerType: "mouse", buttons: 0 });
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_SEAM_OPEN_DELAY_MS - 30);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS - 30);
       });
       expect(app.dataset.rightPeek).toBe("off");
       act(() => {
@@ -547,7 +748,7 @@ describe("sidebar hover-peek when collapsed", () => {
       fireEvent.pointerMove(stage, { clientX: 1436, clientY: 442, pointerType: "mouse", buttons: 0 });
       expect(rightZone.dataset.armed).toBeUndefined();
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_SEAM_OPEN_DELAY_MS + 20);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS + 20);
       });
       expect(app.dataset.rightPeek).toBe("off");
 
@@ -558,7 +759,7 @@ describe("sidebar hover-peek when collapsed", () => {
       fireEvent.pointerMove(stage, { clientX: 1436, clientY: 444, pointerType: "mouse", buttons: 0 });
       expect(rightZone.dataset.armed).toBe("true");
       act(() => {
-        vi.advanceTimersByTime(PEEK_RIGHT_SEAM_OPEN_DELAY_MS + 10);
+        vi.advanceTimersByTime(PEEK_RIGHT_OPEN_DELAY_MS + 10);
       });
       expect(app.dataset.rightPeek).toBe("on");
     } finally {

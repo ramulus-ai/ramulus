@@ -1,0 +1,59 @@
+.team-conv {
+  flex: 1;
+}
+.team-conv .user-foot {
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+.team-conv .user-foot .msg-acts {
+  gap: var(--space-2);
+}
+.team-conv .user-foot time {
+  white-space: nowrap;
+}
+.team-author {
+  display: flex;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  max-width: 100%;
+  color: var(--secondary);
+  font-size: var(--text-caption);
+  overflow-wrap: anywhere;
+}
+.team-conv .m > .team-author {
+  gap: var(--space-2);
+  margin-bottom: var(--space-1);
+  white-space: nowrap;
+}
+.team-author > b {
+  color: var(--text);
+  font-weight: var(--weight-medium);
+}
+.team-author > .eav {
+  border-radius: var(--radius-round);
+}
+.team-approval {
+  display: grid;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.team-approval pre {
+  white-space: pre-wrap;
+}
+.team-approval .acts {
+  display: flex;
+  gap: var(--space-2);
+  flex-wrap: wrap;
+}
+.team-conv .team-audience {
+  min-width: 0;
+  color: var(--secondary);
+}
+.team-conv .cbar .r {
+  flex-shrink: 0;
+}
+/* An already queued turn can mount in a background tab with motion paused at frame zero. */
+.team-conv .send.queue-send {
+  animation: none;
+}

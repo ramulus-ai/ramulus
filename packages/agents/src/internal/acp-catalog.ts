@@ -1,9 +1,10 @@
-import { mkdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { SessionConfigOption } from "@agentclientprotocol/sdk";
-import { type ModelOption, normalizeCanonicalEfforts, splitFastEffortToken } from "@ramulus/core";
+import { canonicalizeEffort, type ModelOption, normalizeCanonicalEfforts, splitFastEffortToken } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
+import { linkDirIfPresent, linkFileIfPresent, stageInputs } from "./isolation-links.ts";
 import { arr, type JsonObject, obj, str } from "./json.ts";
 import { clampCanonicalEffort } from "./model-match.ts";
 
@@ -31,6 +32,7 @@ export function selectChoices(option: SelectConfigOption) {
 function normalizeConfigId(id: string): string {
   return id
     .trim()
+    .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .toLowerCase()
     .replace(/[\s-]+/g, "_");
 }
@@ -57,26 +59,38 @@ const THOUGHT_BOOLEAN_IDS = new Set([
   "thought_enabled",
 ]);
 
-const RESERVED_NON_THOUGHT_CATEGORIES = new Set(["model", "mode", "permissions", "_provider"]);
+const RESERVED_NON_THOUGHT_CATEGORIES = new Set([
+  "model",
+  "mode",
+  "permissions",
+  "permission",
+  "_permission",
+  "_provider",
+  "sandbox",
+]);
 
 /**
  * Locates an ACP reasoning/thinking configOption even when an Agent places it outside
  * `category: "thought_level"` (e.g. under `model_config`, uncategorized, or as a boolean toggle).
  */
 export function findThoughtConfig(options: SessionConfigOption[]): ThoughtConfigOption | undefined {
-  const byCategory = selectConfig(options, "thought_level");
-  if (byCategory) return byCategory;
-  const bySelectId = options.find(
-    (option): option is SelectConfigOption =>
-      option.type === "select" &&
-      !RESERVED_NON_THOUGHT_CATEGORIES.has(option.category ?? "") &&
-      THOUGHT_SELECT_IDS.has(normalizeConfigId(option.id)),
+  const controls = options.filter(
+    (option): option is ThoughtConfigOption =>
+      (option.type === "select" || option.type === "boolean") &&
+      !RESERVED_NON_THOUGHT_CATEGORIES.has(normalizeConfigId(option.category ?? "")),
   );
-  if (bySelectId) return bySelectId;
-  return options.find(
-    (option): option is BooleanConfigOption =>
-      option.type === "boolean" &&
-      (option.category === "thought_level" || THOUGHT_BOOLEAN_IDS.has(normalizeConfigId(option.id))),
+  // Prefer the standard category over names. Keep the original ID for writes.
+  return (
+    controls.find(
+      (option) => option.type === "select" && normalizeConfigId(option.category ?? "") === "thought_level",
+    ) ??
+    controls.find((option) => option.type === "select" && THOUGHT_SELECT_IDS.has(normalizeConfigId(option.id))) ??
+    controls.find(
+      (option) =>
+        option.type === "boolean" &&
+        (normalizeConfigId(option.category ?? "") === "thought_level" ||
+          THOUGHT_BOOLEAN_IDS.has(normalizeConfigId(option.id))),
+    )
   );
 }
 
@@ -405,6 +419,13 @@ const DERIVED_FAMILY_EFFORT_SUFFIXES = [
   "ultra",
 ] as const;
 
+/** Only IDs advertised behind a family are variants. Top-level models remain independent. */
+export function familyEffortSuffixes(family: string, legacyIds: ReadonlySet<string>, choices: ReadonlySet<string>) {
+  return DERIVED_FAMILY_EFFORT_SUFFIXES.filter(
+    (level) => legacyIds.has(`${family}-${level}`) && !choices.has(`${family}-${level}`),
+  );
+}
+
 export interface AcpCatalogResult {
   models: ModelOption[];
   /** True when per-model effort options were derived from `<family>-<level>` entries in `availableModels`. */
@@ -458,7 +479,7 @@ export function acpCatalogWithDetails(options: SessionConfigOption[], legacy: Js
     let defaultEffort: string | null = null;
     for (const item of rawEfforts) {
       const e = obj(item);
-      const val = str(e.value) || str(e.id);
+      const val = typeof item === "string" ? item : str(e.value) || str(e.id);
       if (!val || efforts.includes(val)) continue;
       efforts.push(val);
       if (e.default === true && defaultEffort === null) defaultEffort = val;
@@ -503,19 +524,15 @@ export function acpCatalogWithDetails(options: SessionConfigOption[], legacy: Js
       // and enumerate every `<family>-<level>` combination only in `models.availableModels`
       // (not as standalone choices in `configOptions[model]`). Exclude sibling models that are
       // already top-level choices (e.g. `gpt-oss-120b` alongside `gpt-oss-120b-medium`).
-      const rawDerived =
-        model && legacyModelIds.size > 0
-          ? DERIVED_FAMILY_EFFORT_SUFFIXES.filter(
-              (level) => legacyModelIds.has(`${value}-${level}`) && !choiceIds.has(`${value}-${level}`),
-            )
-          : [];
-      const derived = rawDerived.length > 0 ? normalizeCanonicalEfforts(rawDerived, null).efforts : [];
-      if (derived.length > 0) derivedFamilyEfforts = true;
+      const rawDerived = model && legacyModelIds.size > 0 ? familyEffortSuffixes(value, legacyModelIds, choiceIds) : [];
+      const active = rawDerived.find((level) => `${value}-${level}` === legacy.currentModelId);
+      const derived = normalizeCanonicalEfforts(rawDerived, active ?? null);
+      if (derived.efforts.length > 0) derivedFamilyEfforts = true;
       return {
         id: value,
         label: name || value,
-        efforts: derived,
-        defaultEffort: null,
+        efforts: derived.efforts,
+        defaultEffort: derived.defaultEffort,
         isDefault: value === current,
       };
     });
@@ -539,37 +556,56 @@ async function readOptional(path: string): Promise<string | null> {
   });
 }
 
-async function linkIfPresent(source: string, destination: string): Promise<void> {
-  let isDir = false;
-  try {
-    isDir = (await stat(source)).isDirectory();
-  } catch {
-    return;
+async function openCodeConfigLayers(env: NodeJS.ProcessEnv): Promise<JsonObject[]> {
+  const home = env.HOME || env.USERPROFILE || homedir();
+  const configHome = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
+  const dir = env.OPENCODE_CONFIG_DIR?.trim() || join(configHome, "opencode");
+  const paths = ["config.json", "opencode.json", "opencode.jsonc"].map((file) => join(dir, file));
+  if (env.OPENCODE_CONFIG?.trim()) paths.push(env.OPENCODE_CONFIG.trim());
+  const contents = await Promise.all(paths.map((file) => readOptional(file).catch(() => null)));
+  const layers: JsonObject[] = [];
+  for (const raw of [...contents, env.OPENCODE_CONFIG_CONTENT]) {
+    if (!raw) continue;
+    try {
+      layers.push(obj(JSON.parse(stripJsonComments(raw, { trailingCommas: true }))));
+    } catch {
+      // Leave syntax diagnostics to the native CLI.
+    }
   }
-  try {
-    await symlink(source, destination, isDir && process.platform === "win32" ? "junction" : undefined);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+  return layers;
+}
+
+/** ACP's "default" variant does not always carry the model's configured reasoning effort. */
+export async function openCodeDefaultEffort(
+  env: NodeJS.ProcessEnv,
+  model: string,
+  efforts: readonly string[],
+): Promise<string | null> {
+  const slash = model.indexOf("/");
+  if (slash <= 0 || !efforts.length) return null;
+  const provider = model.slice(0, slash);
+  const id = model.slice(slash + 1);
+  let selected = "";
+  let option = "";
+  let variant = "";
+  for (const layer of await openCodeConfigLayers(env)) {
+    selected = str(layer.model).trim() || selected;
+    const providerConfig = obj(obj(layer.provider ?? layer.providers)[provider]);
+    const entry = obj(obj(providerConfig.models)[id]);
+    option = str(obj(entry.options).reasoningEffort) || option;
+    variant = str(obj(obj(entry.variants).default).reasoningEffort) || variant;
   }
+  // Match the complete provider and model, including any nested routing path.
+  const [base, suffix] = selected.split("#");
+  if (base !== model) return null;
+  const level = canonicalizeEffort(suffix || option || variant);
+  return level && level !== "auto" && efforts.includes(level) ? level : null;
 }
 
 async function buildOpenCodeDiscoveryEnv(env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
   const baseEnv: NodeJS.ProcessEnv = { ...env, OPENCODE_DISABLE_AUTOUPDATE: "true" };
-  const home = env.HOME || env.USERPROFILE || homedir();
-  const configHome = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
-  const configDir = join(configHome, "opencode");
-  const rawCfg =
-    (await readOptional(join(configDir, "opencode.json")).catch(() => null)) ??
-    (await readOptional(join(configDir, "opencode.jsonc")).catch(() => null)) ??
-    (await readOptional(join(configDir, "config.json")).catch(() => null));
-  if (!rawCfg) return baseEnv;
-  let userMcpKeys: string[] = [];
-  try {
-    const parsed = obj(JSON.parse(stripJsonComments(rawCfg)));
-    userMcpKeys = Object.keys(obj(parsed.mcp)).filter(Boolean);
-  } catch {
-    return baseEnv;
-  }
+  const layers = await openCodeConfigLayers(env);
+  const userMcpKeys = layers.flatMap((layer) => Object.keys(obj(layer.mcp))).filter(Boolean);
   if (userMcpKeys.length === 0) return baseEnv;
   let overrides: Record<string, unknown> = {};
   if (env.OPENCODE_CONFIG_CONTENT) {
@@ -599,41 +635,58 @@ export async function acpCatalogEnvironment(
   env: NodeJS.ProcessEnv,
   purpose: "catalog" | "commands" | "history" = "catalog",
 ) {
-  if (id === "opencode") return buildOpenCodeDiscoveryEnv(env);
+  if (id === "opencode") {
+    // The native 1.x client cannot delete a probe session. Keep its catalog
+    // database inside the disposable discovery directory, never in history.
+    return buildOpenCodeDiscoveryEnv(
+      purpose === "catalog" ? { ...env, OPENCODE_DB: join(directory, "catalog.db") } : env,
+    );
+  }
   if (id !== "gemini") return env;
 
   // Gemini has no session/delete in ACP. Its disposable 0o700 home owns session and login-cache writes.
   // Security invariant: NEVER copy plaintext credential files (oauth_creds.json, .env) into temp directories;
   // symlink them directly to the user's own config directory so secrets are never duplicated on disk.
-  const sourceHome = env.GEMINI_CLI_HOME || env.HOME || homedir();
+  const sourceHome = env.GEMINI_CLI_HOME || env.HOME || env.USERPROFILE || homedir();
   const source = join(sourceHome, ".gemini");
   const target = join(directory, ".gemini");
-  const [raw] = await Promise.all([
+  const [raw] = await stageInputs([
     readOptional(join(source, "settings.json")),
     mkdir(target, { recursive: true, mode: 0o700 }),
   ]);
   const settings = raw ? obj(JSON.parse(stripJsonComments(raw))) : {};
-  await Promise.all([
+  const selectedType = str(obj(obj(settings.security).auth).selectedType);
+  const model = str(obj(settings.model).name);
+  await stageInputs([
     writeFile(
       join(target, "settings.json"),
       JSON.stringify({
-        ...settings,
-        hooksConfig: { ...obj(settings.hooksConfig), enabled: false },
+        ...(selectedType ? { security: { auth: { selectedType } } } : {}),
+        ...(model ? { model: { name: model } } : {}),
+        hooksConfig: { enabled: false },
         mcpServers: {},
       }),
       { mode: 0o600 },
     ),
     ...[".env", "google_accounts.json", "oauth_creds.json"].map((name) =>
-      linkIfPresent(join(source, name), join(target, name)),
+      linkFileIfPresent(join(source, name), join(target, name)),
     ),
     ...(purpose === "commands"
       ? [
-          ...["commands", "skills", "extensions"].map((name) => linkIfPresent(join(source, name), join(target, name))),
-          linkIfPresent(join(sourceHome, ".agents"), join(directory, ".agents")),
+          ...["commands", "skills", "extensions"].map((name) =>
+            linkDirIfPresent(join(source, name), join(target, name)),
+          ),
+          linkDirIfPresent(join(sourceHome, ".agents"), join(directory, ".agents")),
         ]
       : purpose === "history"
-        ? ["tmp", "history"].map((name) => linkIfPresent(join(source, name), join(target, name)))
+        ? ["tmp", "history"].map((name) => linkDirIfPresent(join(source, name), join(target, name)))
         : []),
   ]);
-  return { ...env, GEMINI_CLI_HOME: directory, GEMINI_TELEMETRY_ENABLED: "false" };
+  return {
+    ...env,
+    HOME: directory,
+    USERPROFILE: directory,
+    GEMINI_CLI_HOME: directory,
+    GEMINI_TELEMETRY_ENABLED: "false",
+  };
 }

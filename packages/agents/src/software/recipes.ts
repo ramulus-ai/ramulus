@@ -3,6 +3,7 @@ import { delimiter } from "node:path";
 import type { ExecutorId, InstallProvenance, InstallStrategy } from "@ramulus/core";
 import { AgentVersion } from "@ramulus/core";
 import { findNpmAsync, npmRegistry } from "../distribution/npm.ts";
+import { compareAgentVersions } from "../distribution/version.ts";
 import { agentDistributionSupported, supportedPlatform } from "../distribution.ts";
 import { parseVersion } from "../internal/probe.ts";
 import {
@@ -13,7 +14,9 @@ import {
   readPathEnv,
   runCommand,
 } from "../internal/process.ts";
+import { windowsEnv } from "../internal/windows-launch.ts";
 import { type AgentManifestEntry, getAgentManifest } from "../registry.ts";
+import { fetchRelease } from "./release-fetch.ts";
 
 export interface DetectedToolchains {
   brew: string | null;
@@ -32,10 +35,11 @@ const toolchainInFlight = new Map<string, Promise<DetectedToolchains>>();
 export async function detectToolchains(env: NodeJS.ProcessEnv): Promise<DetectedToolchains> {
   const epoch = getBinaryCacheEpoch();
   const pathEnv = readPathEnv(env);
-  const pathext = process.platform === "win32" ? (env.PATHEXT ?? "") : "";
+  const pathext = process.platform === "win32" ? (windowsEnv(env, "PATHEXT") ?? "") : "";
   const extraDirs = collectExtraUserBinDirs(env);
   const key = [
     pathEnv,
+    ...extraDirs,
     pathext,
     env.HOME ?? "",
     env.USERPROFILE ?? "",
@@ -183,9 +187,6 @@ export function describeUpdateStrategy(
       }
       return null;
     case "custom_override":
-      if (inst.selfUpdateArgs?.length && manifest.command) {
-        return `${manifest.command} ${inst.selfUpdateArgs.join(" ")} (custom path)`;
-      }
       return null;
   }
 }
@@ -279,8 +280,9 @@ export function resolveSoftwareCapabilities(
         canUninstall = Boolean(inst.uninstallArgs?.length);
         break;
       }
-      case "standalone_binary":
       case "custom_override":
+        break;
+      case "standalone_binary":
         canUpdate = Boolean(inst.selfUpdateArgs?.length);
         canRollback = Boolean(inst.rollbackArgs?.length);
         canUninstall = Boolean(inst.uninstallArgs?.length);
@@ -301,7 +303,7 @@ export function resolveSoftwareCapabilities(
 }
 
 function resolveRegistryBase(env: NodeJS.ProcessEnv): string {
-  const candidate = env.npm_config_registry?.trim();
+  const candidate = (env.npm_config_registry ?? env.NPM_CONFIG_REGISTRY)?.trim();
   if (candidate) {
     try {
       const parsed = new URL(candidate);
@@ -313,15 +315,56 @@ function resolveRegistryBase(env: NodeJS.ProcessEnv): string {
   return npmRegistry;
 }
 
-async function fetchNpmLatestFromRegistry(
-  base: string,
+// Leave time for a fallback within the 12s lookup deadline even if the
+// preferred endpoint stalls before sending response headers.
+function primaryLookup(signal: AbortSignal): AbortSignal {
+  return AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+}
+
+// npm accepts a package with an unsatisfied engines.bun. Check the interpreter
+// the launcher's /usr/bin/env shebang will use before replacing a working CLI.
+export async function checkOmpRuntime(
   packageName: string,
+  version: string | undefined,
+  env: NodeJS.ProcessEnv,
   signal: AbortSignal,
-): Promise<string | null> {
-  const url = `${base}/${encodeURIComponent(packageName)}/latest`;
-  const response = await fetch(url, {
+): Promise<void> {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
+  const base = resolveRegistryBase(env);
+  const path = `/${encodeURIComponent(packageName)}/${encodeURIComponent(version || "latest")}`;
+  const mirror = base !== npmRegistry && packageName === getAgentManifest("omp")?.installer?.npmPackage;
+  const primary = mirror
+    ? await fetchRelease(base + path, { signal: primaryLookup(deadline) }).catch(() => null)
+    : null;
+  if (primary && !primary.ok) await primary.body?.cancel();
+  const response = primary?.ok
+    ? primary
+    : await fetchRelease((mirror ? npmRegistry : base) + path, { signal: deadline });
+  if (!response.ok) {
+    await response.body?.cancel();
+    throw new Error(`Could not check Oh My Pi's Bun requirement (HTTP ${response.status})`);
+  }
+  const metadata = (await response.json()) as { engines?: { bun?: unknown } };
+  const range = metadata.engines?.bun;
+  if (typeof range !== "string" || !range.trim()) return;
+  const binary = await findExecutableOnPath("bun", readPathEnv(env).split(delimiter).filter(Boolean), env, {
+    fresh: true,
+  });
+  const result = binary ? await runCommand(binary, ["--version"], { env, signal: deadline, timeoutMs: 5000 }) : null;
+  deadline.throwIfAborted();
+  const installed = result?.ok ? AgentVersion.safeParse(parseVersion(result.stdout)).data : null;
+  const minimum = /^>=\s*(\d+\.\d+\.\d+)$/.exec(range.trim())?.[1];
+  if (!installed || (minimum && (compareAgentVersions(installed, minimum) ?? -1) < 0)) {
+    throw new Error(
+      `Oh My Pi requires Bun${minimum ? ` >=${minimum}` : ""} on PATH (found ${installed ?? "none"}). Install a compatible Bun before continuing.`,
+    );
+  }
+}
+
+async function fetchVersionJson(url: string, signal: AbortSignal, accept = "application/json"): Promise<string | null> {
+  const response = await fetchRelease(url, {
     signal,
-    headers: { Accept: "application/vnd.npm.install-v1+json, application/json" },
+    headers: { Accept: accept },
   });
   if (!response.ok) {
     await response.body?.cancel();
@@ -338,10 +381,12 @@ async function fetchNpmLatestVersion(
   signal: AbortSignal,
 ): Promise<string | null> {
   const base = resolveRegistryBase(env);
-  const primary = await fetchNpmLatestFromRegistry(base, packageName, signal).catch(() => null);
+  const path = `/${encodeURIComponent(packageName)}/latest`;
+  const accept = "application/vnd.npm.install-v1+json, application/json";
+  const primary = await fetchVersionJson(base + path, signal, accept).catch(() => null);
   if (primary) return primary;
   if (base !== npmRegistry) {
-    return fetchNpmLatestFromRegistry(npmRegistry, packageName, signal).catch(() => null);
+    return fetchVersionJson(npmRegistry + path, signal, accept).catch(() => null);
   }
   return null;
 }
@@ -354,7 +399,7 @@ async function fetchHomebrewLatestVersion(
   const endpoint = isCask
     ? `https://formulae.brew.sh/api/cask/${encodeURIComponent(formula)}.json`
     : `https://formulae.brew.sh/api/formula/${encodeURIComponent(formula)}.json`;
-  const response = await fetch(endpoint, {
+  const response = await fetchRelease(endpoint, {
     signal,
     headers: { Accept: "application/json", "User-Agent": "Ramulus-Host" },
   });
@@ -381,7 +426,7 @@ function parseGithubTagVersion(tag: string): string | null {
 async function fetchGithubLatestViaRedirect(repo: string, signal: AbortSignal): Promise<string | null> {
   let currentUrl = `https://github.com/${repo}/releases/latest`;
   for (let hop = 0; hop < MAX_GITHUB_REDIRECT_HOPS; hop += 1) {
-    const response = await fetch(currentUrl, {
+    const response = await fetchRelease(currentUrl, {
       method: "HEAD",
       redirect: "manual",
       signal,
@@ -421,7 +466,7 @@ async function fetchGithubLatestViaApi(
     "User-Agent": "Ramulus-Host",
   };
   if (token) headers.Authorization = `Bearer ${token}`;
-  const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
+  const response = await fetchRelease(`https://api.github.com/repos/${repo}/releases/latest`, {
     signal,
     headers,
   });
@@ -441,12 +486,12 @@ async function fetchGithubLatestVersion(
 ): Promise<string | null> {
   const token = env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim() || null;
   if (token) {
-    const fromApi = await fetchGithubLatestViaApi(repo, token, signal).catch(() => null);
+    const fromApi = await fetchGithubLatestViaApi(repo, token, primaryLookup(signal)).catch(() => null);
     if (fromApi) return fromApi;
     return fetchGithubLatestViaRedirect(repo, signal).catch(() => null);
   }
   // Prefer lightweight HEAD redirect when unauthenticated to avoid burning GitHub's 60 req/hr API quota.
-  const fromRedirect = await fetchGithubLatestViaRedirect(repo, signal).catch(() => null);
+  const fromRedirect = await fetchGithubLatestViaRedirect(repo, primaryLookup(signal)).catch(() => null);
   if (fromRedirect) return fromRedirect;
   return fetchGithubLatestViaApi(repo, null, signal).catch(() => null);
 }
@@ -460,6 +505,7 @@ export async function checkLatestAgentVersion(
   options: {
     env: NodeJS.ProcessEnv;
     binary?: string | null;
+    provenance?: InstallProvenance | null;
     signal?: AbortSignal;
   },
 ): Promise<string | null> {
@@ -470,9 +516,25 @@ export async function checkLatestAgentVersion(
   const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
 
   try {
+    // Different channels can publish at different times. An in-place updater
+    // cannot install a release that is only available on another channel.
+    const source = options.provenance;
+    if (source?.kind === "homebrew") {
+      return await fetchHomebrewLatestVersion(source.formula, source.isCask, signal);
+    }
+    if (inst.nativeVersionUrl && (source?.kind === "native_self_managed" || (!source && !inst.npmPackage))) {
+      const os = process.platform === "win32" ? "windows" : process.platform;
+      const arch = process.arch === "x64" ? "amd64" : process.arch;
+      const url = inst.nativeVersionUrl.replace("{platform}", `${os}_${arch}`);
+      if (source || !inst.homebrewCask) return await fetchVersionJson(url, signal);
+      // A missing CLI can use the vendor feed before the Homebrew fallback.
+      // Installed copies must stay on their own channel.
+      const version = await fetchVersionJson(url, primaryLookup(signal)).catch(() => null);
+      if (version) return version;
+    }
     if (inst.npmPackage) {
       const fromNpm = await fetchNpmLatestVersion(inst.npmPackage, options.env, signal);
-      if (fromNpm) return fromNpm;
+      if (fromNpm || source?.kind === "package_manager" || source?.kind === "ramulus_managed") return fromNpm;
     }
     if (inst.githubRepo) {
       const fromGh = await fetchGithubLatestVersion(inst.githubRepo, options.env, signal);

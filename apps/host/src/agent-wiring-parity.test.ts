@@ -13,6 +13,7 @@ import {
   type ReviewTarget,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
+import { sessionConfig } from "./application/agents/configuration.ts";
 import { resolveInstructionDelivery } from "./application/agents/context-detail.ts";
 import { resolveExecutionWithRouting } from "./application/agents/execution-defaults.ts";
 import type { Executors } from "./application/agents/executors.ts";
@@ -160,6 +161,11 @@ describe("Host agent wiring parity regressions", () => {
       diffs: [{ path: "a.ts", changeKind: "edit", oldText: "const x = 1;", newText: "const x = 2;" }],
     });
 
+    // Settle both tools so the final turn has no unconfirmed side effects.
+    for (const callId of ["c-dup", "c-edit"]) {
+      session.emit({ type: "tool.done", callId, status: "completed", output: null, exitCode: 0, diffs: null });
+    }
+
     // 3. tool.done preserves non-empty cur.title when details.title is "" and clears stale spill truncation when final output is short
     session.emit({
       type: "tool.started",
@@ -169,12 +175,12 @@ describe("Host agent wiring parity regressions", () => {
       input: { command: "pnpm test" },
       locations: [],
     });
-    // Spill > 40 KiB during streaming
+    // Spill > 8 KiB during streaming
     session.emit({
       type: "tool.updated",
       callId: "c-spill",
       title: null,
-      outputDelta: "L".repeat(50_000),
+      outputDelta: "L".repeat(8193),
       diffs: null,
     });
     await until(() => {
@@ -282,6 +288,237 @@ describe("Host agent wiring parity regressions", () => {
       effort: "low",
       fast: true,
     });
+  });
+
+  it("reports unconfirmed effort during startup and rechecks the setting before dispatch", async () => {
+    const adapter = createControlledAdapter("acp-demo", fullCaps);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const start = adapter.start;
+    const efforts: (string | null)[] = [];
+    adapter.start = async (options) => {
+      const session = await start(options);
+      session.configureModel = async (selection) => {
+        efforts.push(selection.effort);
+        return true;
+      };
+      await gate;
+      return session;
+    };
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: "model-a", effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      parentId: null,
+      executor: "acp-demo",
+      ...initial,
+      text: "First",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    try {
+      await until(() => adapter.sessions.length === 1);
+      const receipt = await cmd("agent.configure", { agentId, ...initial, effort: "high" });
+      expect(receipt.result?.effortEffect).toBe("unknown");
+    } finally {
+      release();
+    }
+    const session = await adapter.waitForSend(1);
+    expect(efforts).toEqual(["high"]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+  });
+
+  it.each(["codex", "pi"])(
+    "keeps %s requested, negotiated and native efforts separate across a live edit",
+    async (executor) => {
+      const adapter = createControlledAdapter(executor, fullCaps);
+      const open = adapter.start;
+      adapter.start = async (options) => {
+        const session = await open(options);
+        session.effortSetting = () => ({ sent: "low" });
+        if (executor === "codex") session.updateTurnEffort = async () => ({ sent: "high" });
+        else session.updateSessionEffort = async () => ({ sent: "high", reported: "medium" });
+        return session;
+      };
+      const { host, cmd, workspaceId } = await setupHost([adapter]);
+      const initial = { model: "model-a", effort: "low", permissionMode: "ask" as const };
+      const created = await cmd("agent.create", {
+        workspaceId,
+        executor,
+        ...initial,
+        parentId: null,
+        text: "Start",
+        mentions: [],
+      });
+      const agentId = created.result?.agentId ?? "";
+      const session = await adapter.waitForSend(1);
+      const native = { model: "model-a", effort: "low" };
+      if (executor === "codex") session.emit({ type: "turn.nativeAnchor", nativeTurnId: "one", runtimeModel: native });
+      await until(() =>
+        executor === "codex"
+          ? host.repo.latestTurn(agentId)?.nativeTurnId === "one"
+          : !!host.repo.latestTurn(agentId)?.effortDelivery,
+      );
+      const receipt = await cmd("agent.configure", { agentId, ...initial, effort: "max" });
+      expect(receipt.result).toEqual({
+        effortEffect: "adjusted",
+        sentEffort: "high",
+        ...(executor === "pi" ? { reportedEffort: "medium" } : {}),
+      });
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await until(() => host.repo.agent(agentId)?.state === "idle");
+      const config = sessionConfig(host.repo, host.repo.agent(agentId)!, false);
+      expect(config.stored.effort).toBe("max");
+      expect(config.observedTurn?.model).toEqual(executor === "codex" ? native : null);
+      expect(config.observedTurn?.effortDelivery).toEqual({
+        requested: "low",
+        sent: "low",
+        update: { requested: "max", sent: "high", ...(executor === "pi" ? { reported: "medium" } : {}) },
+      });
+    },
+  );
+
+  it("serializes live session writes and reuses the last confirmed selection without a native turn ID", async () => {
+    const adapter = createControlledAdapter("pi", fullCaps);
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: null, effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      executor: "pi",
+      parentId: null,
+      ...initial,
+      text: "Start",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await adapter.waitForSend(1);
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const writes: unknown[] = [];
+    session.updateSessionEffort = async (effort, previous) => {
+      writes.push([previous.effort, effort]);
+      await gate;
+      session.effortSetting = () => ({ sent: effort, reported: effort });
+      return true;
+    };
+    const change = (effort: string) => cmd("agent.configure", { agentId, ...initial, effort });
+    const first = change("high");
+    await until(() => writes.length === 1);
+    const second = change("medium");
+    await until(() => host.repo.agent(agentId)?.effort === "medium");
+    expect(writes).toEqual([["low", "high"]]);
+    release();
+    expect((await first).result?.effortEffect).toBe("applied");
+    expect((await second).result).toMatchObject({
+      effortEffect: "applied",
+      sentEffort: "medium",
+      reportedEffort: "medium",
+    });
+    expect(writes).toEqual([
+      ["low", "high"],
+      ["high", "medium"],
+    ]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+    await cmd("agent.send", { agentId, mode: "queue", text: "Next", mentions: [] });
+    await until(() => session.sent.length === 2);
+    expect(adapter.sessions).toHaveLength(1);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it.each([false, true])("drains a late effort acknowledgement before the next prompt (lost=%s)", async (lost) => {
+    const adapter = createControlledAdapter("claude", fullCaps);
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: "m", effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      executor: "claude",
+      parentId: null,
+      ...initial,
+      text: "Start",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await adapter.waitForSend(1);
+    let release!: () => void;
+    const writes: string[] = [];
+    session.updateSessionEffort = async (effort) => {
+      writes.push(effort);
+      await new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      if (lost) throw new Error("Lost acknowledgement");
+      return true;
+    };
+    const changes: unknown[] = [];
+    session.configureModel = async (next, previous) => {
+      changes.push([previous.effort, next.effort]);
+      return true;
+    };
+    const pending = cmd("agent.configure", { agentId, ...initial, effort: "high" });
+    await until(() => writes.length === 1);
+    const reverted = cmd("agent.configure", { agentId, ...initial });
+    await until(() => host.repo.agent(agentId)?.effort === "low");
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+    await cmd("agent.send", { agentId, mode: "queue", text: "Next", mentions: [] });
+    expect(session.sent).toHaveLength(1);
+    release();
+    expect((await pending).result?.effortEffect).toBe("unknown");
+    expect((await reverted).result?.effortEffect).toBe("deferred_to_next_turn");
+    await until(() => adapter.sessions.some((s) => s.sent.some((input) => input.text === "Next")));
+    expect(writes).toEqual(["high"]);
+    expect(changes).toEqual(lost ? [] : [["high", "low"]]);
+    if (lost) {
+      expect(session.closed).toBe(true);
+      expect(adapter.sessions[1]?.resumedFrom).toEqual(session.nativeRef());
+      expect(adapter.sessions[1]?.options.effort).toBe("low");
+    }
+    adapter.sessions.at(-1)?.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it("preserves pending effort across late ACP settings and applies it before dispatch", async () => {
+    const adapter = createControlledAdapter("acp-demo", fullCaps);
+    const { host, cmd, workspaceId } = await setupHost([adapter]);
+    const initial = { model: "model-a", effort: "low", permissionMode: "ask" as const };
+    const created = await cmd("agent.create", {
+      workspaceId,
+      parentId: null,
+      executor: "acp-demo",
+      ...initial,
+      text: "First",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await adapter.waitForSend(1, 1);
+    const changes: unknown[] = [];
+    session.configureModel = async (selection, previous) => {
+      changes.push({ selection, previous });
+      return true;
+    };
+    for (const effort of ["medium", null, "high"]) {
+      const receipt = await cmd("agent.configure", { agentId, ...initial, effort });
+      expect(receipt.result?.effortEffect).toBe("deferred_to_next_turn");
+    }
+    session.emit({ type: "session.model", model: "model-a", effort: "medium" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => host.repo.agent(agentId)?.state === "idle");
+    expect(host.repo.agent(agentId)?.effort).toBe("high");
+    expect(changes).toEqual([]);
+    await cmd("agent.send", { agentId, mode: "queue", text: "Second", mentions: [] });
+    await adapter.waitForSend(1, 2);
+    expect(changes).toMatchObject([
+      {
+        selection: { model: "model-a", effort: "high" },
+        previous: { model: "model-a", effort: "medium" },
+      },
+    ]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
   });
 
   it("routes background subagent permission.requested, question.requested, and request.cancelled after parent turn completes", async () => {
@@ -509,6 +746,7 @@ describe("Host agent wiring parity regressions", () => {
     const noHttpServerNames = (noHttpSession.options.library?.servers ?? []).map((s) => s.name);
     // Because probed mcpCapabilities.http === false, HTTP router "ramulus" must NOT be injected; direct stdio server stays!
     expect(noHttpServerNames).not.toContain("ramulus");
+    expect(noHttpServerNames).not.toContain("ramulus-plugins");
     expect(noHttpServerNames).toContain("ramulus-local-tools");
 
     await cmd("agent.create", {
@@ -526,6 +764,7 @@ describe("Host agent wiring parity regressions", () => {
     // Control check: executor with probed mcpCapabilities.http === true DOES receive the HTTP router!
     expect(withHttpServerNames).toContain("ramulus");
     expect(withHttpServerNames).not.toContain("ramulus-local-tools");
+    expect(withHttpServerNames).not.toContain("ramulus-plugins");
   });
 
   it("propagates remembered fast mode across executor switch in execution-defaults and derives instructionDelivery from skillInjectionMode", () => {

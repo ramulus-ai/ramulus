@@ -122,6 +122,113 @@ function nightlyPlatform(
 }
 
 describe("Desktop Nightly update notice", () => {
+  it.each(["later", "skip"] as const)("sends %s for the visible offer and confirms the duration", async (action) => {
+    const fixture = nightlyPlatform({ result: "success" });
+    const updater = fixture.platform.desktop.updater;
+    const offer = { ...(await fixture.check()), shouldNotify: true };
+    vi.mocked(updater.status).mockResolvedValue(offer);
+    updater.setReminder = vi.fn(async () => ({ ...offer, reminder: action, shouldNotify: false }));
+    render(<UpdateHarness locale="en" platform={fixture.platform} />);
+    const later = await screen.findByRole("button", { name: "Later" });
+    const skip = screen.getByRole("button", { name: "Skip this version" });
+    await act(async () => {
+      fireEvent.click(action === "later" ? later : skip);
+    });
+    expect(updater.setReminder).toHaveBeenCalledWith({
+      action,
+      channel: "nightly",
+      version: "1.2.3-nightly.4",
+      urgency: "normal",
+    });
+    expect(updater.dismiss).not.toHaveBeenCalled();
+    expect(updater.download).not.toHaveBeenCalled();
+    expect(screen.queryByRole("region", { name: "New version" })).toBeNull();
+    expect(
+      screen.getByText(
+        action === "later" ? "Reminders paused until you restart Ramulus" : "Reminders off for this release",
+      ),
+    ).toBeTruthy();
+  });
+
+  it("keeps the offer actionable when saving a skip fails", async () => {
+    const fixture = nightlyPlatform({ result: "success" });
+    const updater = fixture.platform.desktop.updater;
+    const offer = { ...(await fixture.check()), shouldNotify: true };
+    vi.mocked(updater.status).mockResolvedValue(offer);
+    updater.setReminder = vi.fn().mockRejectedValueOnce(new Error("disk full"));
+    render(<UpdateHarness locale="zh-CN" platform={fixture.platform} />);
+    fireEvent.click(await screen.findByRole("button", { name: "跳过此版本" }));
+    await screen.findByText("未能保存提醒设置，请重试。");
+    expect(screen.queryByText("已关闭此版本提醒")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "下载" }));
+    expect(updater.download).toHaveBeenCalledWith("nightly", offer.availableVersion);
+  });
+
+  it("only offers a persistent skip on older Desktop bridges", async () => {
+    const fixture = nightlyPlatform({ result: "success" });
+    const updater = fixture.platform.desktop.updater;
+    const offer = { ...(await fixture.check()), shouldNotify: true };
+    vi.mocked(updater.status).mockResolvedValue(offer);
+    vi.mocked(updater.dismiss!).mockResolvedValue({ ...offer, shouldNotify: false });
+    render(<UpdateHarness locale="zh-CN" platform={fixture.platform} />);
+    const skip = await screen.findByRole("button", { name: "跳过此版本" });
+    expect(screen.queryByRole("button", { name: "稍后" })).toBeNull();
+    fireEvent.click(skip);
+    await screen.findByText("已关闭此版本提醒");
+    expect(updater.dismiss).toHaveBeenCalledOnce();
+  });
+
+  it("shows a pending handoff across windows and never attaches an old failure to another offer", async () => {
+    const fixture = nightlyPlatform();
+    const updater = fixture.platform.desktop.updater;
+    let publish: (status: DesktopUpdateStatus) => void = () => {};
+    updater.onStatus = (listener) => {
+      publish = listener;
+      return () => {};
+    };
+    const offer = { ...(await fixture.check()), shouldNotify: true };
+    render(<UpdateHarness locale="en" platform={fixture.platform} />);
+    act(() => publish({ ...offer, availableVersion: "1.2.3-nightly.5" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Download" })).toBeTruthy();
+    act(() => publish({ ...offer, availableBuildSha: "d".repeat(40) }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => publish({ ...offer, state: "downloaded" }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    act(() => publish({ ...offer, state: "downloaded", upgradeAttempt: { ...fixture.attempt, result: "pending" } }));
+    expect(screen.getByRole("status").textContent).toBe("Updating…");
+    expect(screen.getByText(/leave Ramulus closed/)).toBeTruthy();
+    expect(screen.queryByRole("button")).toBeNull();
+    expect(updater.install).not.toHaveBeenCalled();
+    act(() => publish({ ...offer, state: "error", availableVersion: null }));
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    act(() => publish({ ...offer, state: "not_available", availableVersion: null }));
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
+  it("keeps a rejected restart retryable until a fresh package arrives", async () => {
+    const fixture = nightlyPlatform();
+    const updater = fixture.platform.desktop.updater;
+    let publish: (status: DesktopUpdateStatus) => void = () => {};
+    updater.onStatus = (listener) => {
+      publish = listener;
+      return () => {};
+    };
+    vi.mocked(updater.install).mockResolvedValue(false);
+    const ready = { ...(await fixture.check()), state: "downloaded" as const, shouldNotify: true };
+    render(<UpdateHarness locale="en" platform={fixture.platform} />);
+    act(() => publish(ready));
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Restart to update" }));
+    });
+    expect(screen.getByRole("status").textContent).toBe("Software updates");
+    expect(screen.getByRole("alert").textContent).toContain("Couldn’t apply");
+    expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
+    act(() => publish({ ...ready, availableBuildSha: "c".repeat(40) }));
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(screen.getByRole("button", { name: "Restart to update" })).toBeTruthy();
+  });
+
   it("keeps progress on reconnect and offers a fresh check after verification fails", async () => {
     const fixture = nightlyPlatform();
     const updater = fixture.platform.desktop.updater;

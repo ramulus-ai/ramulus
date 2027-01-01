@@ -1,14 +1,16 @@
-// External spill storage for large tool_call outputs (> 40 KiB) with append-only async writes,
-// bounded 50 MiB per-item cap, 16 KiB head + 24 KiB rolling tail previews, paginated UTF-8 reads,
+// External spill storage for large tool_call outputs (> 8 KiB) with append-only async writes,
+// bounded 50 MiB per-item cap, 8 KiB head/tail previews, paginated UTF-8 reads,
 // and retention cleanup.
 import { chmodSync, copyFileSync, existsSync, mkdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { type FileHandle, mkdir, open, opendir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { ToolOutputChunk } from "@ramulus/core";
 
-export const INLINE_TOOL_OUTPUT_MAX_BYTES = 40 * 1024;
-const TOOL_OUTPUT_HEAD_BYTES = 16 * 1024;
-const TOOL_OUTPUT_TAIL_BYTES = 24 * 1024;
+export const INLINE_TOOL_OUTPUT_MAX_BYTES = 8 * 1024;
+const TOOL_OUTPUT_HEAD_BYTES = 4 * 1024;
+// Leave room for the omission notice even when the input is only one byte over budget.
+const TOOL_OUTPUT_TAIL_BYTES = INLINE_TOOL_OUTPUT_MAX_BYTES - TOOL_OUTPUT_HEAD_BYTES - 80;
+const PREVIEW = { inline: INLINE_TOOL_OUTPUT_MAX_BYTES, head: TOOL_OUTPUT_HEAD_BYTES, tail: TOOL_OUTPUT_TAIL_BYTES };
 const MAX_TOOL_OUTPUT_SPILL_BYTES = 50 * 1024 * 1024;
 const DEFAULT_PAGE_LIMIT = 64 * 1024;
 const MAX_PAGE_LIMIT = 128 * 1024;
@@ -21,6 +23,10 @@ function safeSegment(id: string): string {
   return id.replace(/[^A-Za-z0-9_.-]/g, "_");
 }
 
+function utf8Width(lead: number): number {
+  return lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4;
+}
+
 function trimUtf8End(buf: Buffer): Buffer {
   let end = buf.length;
   let cont = 0;
@@ -30,7 +36,7 @@ function trimUtf8End(buf: Buffer): Buffer {
   }
   if (end > 0) {
     const lead = buf[end - 1] ?? 0;
-    const expected = lead < 0x80 ? 1 : (lead & 0xe0) === 0xc0 ? 2 : (lead & 0xf0) === 0xe0 ? 3 : 4;
+    const expected = utf8Width(lead);
     if (buf.length - (end - 1) < expected) {
       return buf.subarray(0, end - 1);
     }
@@ -46,28 +52,63 @@ function trimUtf8Start(buf: Buffer): Buffer {
   return buf.subarray(start);
 }
 
+function pageRange(offsetRaw: number, limitRaw: number) {
+  const offset = Math.max(0, Math.trunc(Number.isFinite(offsetRaw) ? offsetRaw : 0));
+  const limit = Math.min(
+    MAX_PAGE_LIMIT,
+    Math.max(1, Math.trunc(Number.isFinite(limitRaw) ? limitRaw : DEFAULT_PAGE_LIMIT)),
+  );
+  return { offset, limit };
+}
+
+function decodePage(
+  itemId: string,
+  { offset, limit }: ReturnType<typeof pageRange>,
+  bytes: Buffer,
+  totalBytes: number,
+): ToolOutputChunk {
+  // A caller can resume inside a character. Skip just its continuation bytes,
+  // then allow one full code point even if it exceeds a tiny requested limit.
+  const aligned = trimUtf8Start(bytes);
+  const skipped = bytes.length - aligned.length;
+  const window = aligned.subarray(0, Math.max(limit - skipped, utf8Width(aligned[0] ?? 0)));
+  const complete = trimUtf8End(window);
+  // A hard spill cap can itself cut off a character at EOF.
+  const atEnd = offset + skipped + window.length >= totalBytes;
+  const nextOffset = offset + skipped + (atEnd ? window.length : complete.length);
+  return { itemId, offset, nextOffset, totalBytes, text: complete.toString("utf8"), hasMore: nextOffset < totalBytes };
+}
+
+export function readInlineToolOutput(itemId: string, text: string, offset: number, limit: number): ToolOutputChunk {
+  const range = pageRange(offset, limit);
+  const bytes = Buffer.from(text, "utf8");
+  return decodePage(itemId, range, bytes.subarray(range.offset), bytes.length);
+}
+
 function formatToolOutputPreview(head: Buffer, tail: Buffer, totalBytes: number): string {
-  const headStr = trimUtf8End(head).toString("utf8");
-  const tailStr = trimUtf8Start(tail).toString("utf8");
-  const omitted = Math.max(0, totalBytes - head.length - tail.length);
+  const first = trimUtf8End(head);
+  const last = trimUtf8Start(tail);
+  const headStr = first.toString("utf8");
+  const tailStr = last.toString("utf8");
+  const omitted = Math.max(0, totalBytes - first.length - last.length);
   return `${headStr}\n\n… [${omitted} bytes omitted — load full output to inspect] …\n\n${tailStr}`;
 }
 
-/**
- * Truncate a large tool output to a 16 KiB head + 24 KiB tail preview while preserving
- * UTF-8 boundaries cleanly.
- */
-export function truncateToolOutput(full: string): {
+/** Bound both ends of a preview without splitting UTF-8 code points. */
+export function truncateToolOutput(
+  full: string,
+  limits = PREVIEW,
+): {
   preview: string;
   truncated: boolean;
   totalBytes: number;
 } {
   const totalBytes = Buffer.byteLength(full);
-  if (totalBytes <= INLINE_TOOL_OUTPUT_MAX_BYTES) {
+  if (totalBytes <= limits.inline) {
     return { preview: full, truncated: false, totalBytes };
   }
-  const head = Buffer.from(full.slice(0, TOOL_OUTPUT_HEAD_BYTES)).subarray(0, TOOL_OUTPUT_HEAD_BYTES);
-  const tail = Buffer.from(full.slice(-TOOL_OUTPUT_TAIL_BYTES)).subarray(-TOOL_OUTPUT_TAIL_BYTES);
+  const head = Buffer.from(full.slice(0, limits.head)).subarray(0, limits.head);
+  const tail = Buffer.from(full.slice(-limits.tail)).subarray(-limits.tail);
   return {
     preview: formatToolOutputPreview(head, tail, totalBytes),
     truncated: true,
@@ -368,44 +409,29 @@ export class ToolOutputStore {
     fallbackText?: string,
   ): Promise<ToolOutputChunk> {
     await this.flushItem(agentId, itemId);
-    const offset = Math.max(0, Math.trunc(Number.isFinite(offsetRaw) ? offsetRaw : 0));
-    const limit = Math.min(
-      MAX_PAGE_LIMIT,
-      Math.max(1, Math.trunc(Number.isFinite(limitRaw) ? limitRaw : DEFAULT_PAGE_LIMIT)),
-    );
     let fh: FileHandle | undefined;
     try {
       fh = await open(this.logPath(agentId, itemId), "r");
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
-    if (fh) {
-      try {
-        const { size: totalBytes } = await fh.stat();
-        const length = Math.min(limit, Math.max(0, totalBytes - offset));
-        if (!length) return { itemId, offset, totalBytes, text: "", hasMore: false };
-        const buf = Buffer.allocUnsafe(length);
-        const { bytesRead } = await fh.read(buf, 0, length, offset);
-        return {
-          itemId,
-          offset,
-          totalBytes,
-          text: buf.toString("utf8", 0, bytesRead),
-          hasMore: offset + bytesRead < totalBytes,
-        };
-      } finally {
-        await fh.close();
+    if (!fh) return readInlineToolOutput(itemId, fallbackText ?? "", offsetRaw, limitRaw);
+    try {
+      const range = pageRange(offsetRaw, limitRaw);
+      const { size } = await fh.stat();
+      // Up to three continuation bytes followed by one four-byte code point.
+      const length = Math.min(Math.max(7, range.limit), Math.max(0, size - range.offset));
+      const buf = Buffer.allocUnsafe(length);
+      let filled = 0;
+      while (filled < length) {
+        const { bytesRead } = await fh.read(buf, filled, length - filled, range.offset + filled);
+        if (!bytesRead) break;
+        filled += bytesRead;
       }
+      return decodePage(itemId, range, buf.subarray(0, filled), filled < length ? range.offset + filled : size);
+    } finally {
+      await fh.close();
     }
-    const buf = Buffer.from(fallbackText ?? "", "utf8");
-    const slice = buf.subarray(offset, offset + limit);
-    return {
-      itemId,
-      offset,
-      totalBytes: buf.length,
-      text: slice.toString("utf8"),
-      hasMore: offset + slice.length < buf.length,
-    };
   }
 
   private invalidateScan(): void {

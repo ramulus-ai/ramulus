@@ -52,9 +52,17 @@ test("doctor explains on-demand startup without masking service failures or fetc
     };
     return execFileSync(process.execPath, [main, ...args], {
       encoding: "utf8",
+      stdio: "pipe",
       env: { HOME: dir, USERPROFILE: dir, LANG: "en_US.UTF-8", TEST_STATUS: JSON.stringify(state) },
     });
   }
+  assert.match(run({}, ["--help"]), /serve \[--virtual-desktop\]/);
+  assert.throws(
+    () => run({ state: "running", connection: "connected" }, ["serve", "--virtual-desktop"]),
+    /Stop the running Host/,
+  );
+  assert.throws(() => run({}, ["setup", "--json", "--install"]), /setup \[--browser\]/);
+  assert.throws(() => run({}, ["web", "--virtual-desktop"]), /web \[--pair\]/);
   assert.match(run({}), /ramulus-ai --port 14317 serve/);
   assert.match(run({}, ["--port", "15317", "doctor"]), /ramulus-ai --port 15317 serve/);
   assert.equal(existsSync(join(dir, ".ramulus-ai")), false);
@@ -108,6 +116,27 @@ test("checks the actual bytes before use, repairs corrupted cache and never fall
   assert.equal(await fetchAsset(entry, cache, dir), file);
 });
 
+test("only the matching standalone Nightly archive can carry the experimental runtime", () => {
+  const pkg = {
+    name: "@ramulus-ai/host-darwin-arm64",
+    bin: { "ramulus-host-nightly": "./start.mjs" },
+    private: true,
+    experimentalPlugins: true,
+    version: "0.1.7-nightly.12",
+    buildSha: "a".repeat(40),
+  };
+  assert.equal(distributionTarget(pkg), "github");
+  for (const wrong of [
+    { version: "0.1.7" },
+    { version: "0.1.7-beta.3" },
+    { name: "@ramulus-ai/host-darwin-x64" },
+    { bin: { "ramulus-host": "./start.mjs" } },
+    { buildSha: "" },
+    { experimentalPlugins: false },
+  ])
+    assert.throws(() => distributionTarget({ ...pkg, ...wrong }), /experimental plugin/);
+});
+
 test("rejects missing files and renamed platform packages, collects desktop installers dynamically, and recovers partial installs", async (t) => {
   const dir = fixture(t);
   const cache = join(dir, "cache");
@@ -118,10 +147,16 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   const name = `@ramulus-ai/host-${platform}`;
   const tarballName = `ramulus-ai-host-${platform}-${version}.tgz`;
   const folder = join(dir, "package");
-  function createPackage(pkg, privateArchive = true) {
+  function createPackage(pkg, privateArchive = true, privatePlugins = undefined) {
     writeFileSync(
       join(folder, "package.json"),
-      JSON.stringify({ name: pkg, version, private: privateArchive, bin: { "ramulus-host": "./start.mjs" } }),
+      JSON.stringify({
+        name: pkg,
+        version,
+        private: privateArchive,
+        privatePlugins,
+        bin: { "ramulus-host": "./start.mjs" },
+      }),
     );
     execFileSync("tar", ["-czf", tarballName, "package"], { cwd: dir });
   }
@@ -130,12 +165,16 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   assert.throws(() => releaseAssets(dir, version, desktopDir), /metadata/);
   createPackage(name, false);
   assert.throws(() => releaseAssets(dir, version, desktopDir), /metadata/);
+  createPackage(name, true, true);
+  assert.throws(() => releaseAssets(dir, version, desktopDir), /metadata/);
+  assert.throws(() => distributionTarget({ name, private: true, privatePlugins: true }), /Local plugin/);
   createPackage(name);
   assert.throws(() => releaseAssets(dir, version, desktopDir), /Missing/);
   for (const file of [
     "start.mjs",
     "cli/main.mjs",
     "host/main.mjs",
+    "host/build-manifest.json",
     "host/supervisor.mjs",
     "host/web/index.html",
     "legal/dependencies.txt",
@@ -145,6 +184,22 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   ]) {
     mkdirSync(join(folder, file, ".."), { recursive: true });
     writeFileSync(join(folder, file), "{}");
+  }
+  const build = join(folder, "host/build-manifest.json");
+  writeFileSync(build, JSON.stringify({ experimentalPlugins: true }));
+  createPackage(name);
+  assert.throws(() => releaseAssets(dir, version), /Private plugin/);
+  writeFileSync(build, JSON.stringify({ privatePlugins: true }));
+  createPackage(name);
+  assert.throws(() => releaseAssets(dir, version), /Private plugin/);
+  writeFileSync(build, "{}");
+  for (const item of ["plugin-runtime/bun", "host/node_modules/@jitl/guest.wasm", "host/plugin-registry/index.json"]) {
+    const path = join(folder, item);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "fixture");
+    createPackage(name);
+    assert.throws(() => releaseAssets(dir, version), /Private plugin/);
+    rmSync(join(path, ".."), { recursive: true });
   }
   createPackage(name);
   const entries = releaseAssets(dir, version, desktopDir);
@@ -157,6 +212,33 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   rmSync(join(dest, "host/web/index.html"));
   await installHost(entry, name, version, cache);
   assert.equal(readFileSync(join(dest, "host/web/index.html"), "utf8"), "{}");
+
+  if (process.platform === "win32") return;
+  const linuxName = "@ramulus-ai/host-linux-arm64-gnu";
+  const linuxArchive = `ramulus-ai-host-linux-arm64-gnu-${version}.tgz`;
+  writeFileSync(
+    join(folder, "package.json"),
+    JSON.stringify({
+      name: linuxName,
+      version,
+      private: true,
+      bin: { "ramulus-host": "./start.mjs" },
+      files: ["bin", "virtual-desktop.mjs", "linux-setup.mjs"],
+    }),
+  );
+  mkdirSync(join(folder, "bin"));
+  writeFileSync(join(folder, "bin/ramulus-computer"), "driver", { mode: 0o755 });
+  writeFileSync(join(folder, "virtual-desktop.mjs"), "helper");
+  writeFileSync(join(folder, "linux-setup.mjs"), "setup");
+  execFileSync("tar", ["-czf", linuxArchive, "package"], { cwd: dir });
+  const linux = releaseAssets(dir, version).find((a) => a.name === linuxArchive);
+  await fetchAsset(linux, cache, dir);
+  const installed = await installHost(linux, linuxName, version, cache);
+  for (const file of ["bin/ramulus-computer", "virtual-desktop.mjs", "linux-setup.mjs"]) {
+    rmSync(join(installed, file));
+    await installHost(linux, linuxName, version, cache);
+    assert.ok(existsSync(join(installed, file)));
+  }
 });
 
 test("update selects unified v* releases from channels.json and GitHub fallback while respecting channels", () => {

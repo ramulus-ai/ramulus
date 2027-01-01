@@ -10,6 +10,16 @@ export type FileViewMode = "preview" | "split" | "source";
 export interface FileViewState {
   scrollTop: number;
   cursorOffset?: number | undefined;
+  preview?: { version: string; top: number; left: number; section?: { index: number; offset: number } };
+  pdf?: {
+    fingerprint: string;
+    page: number;
+    fraction: number;
+    center: number;
+    zoom: "fit" | "fit-width" | number;
+    rotation: number;
+    layout: "continuous" | "single";
+  };
 }
 
 export interface FileJumpRequest {
@@ -401,7 +411,7 @@ export function reloadFileSession(ws: string, content: FileContent): FileSession
 export function setFileDraft(ws: string, path: string, text: string, options?: { syncEditor?: boolean }) {
   const key = fileKey(ws, path);
   const existing = sessions.get(key);
-  if (!existing || existing.snapshot) return;
+  if (!existing || existing.snapshot || existing.truncated) return;
   if (existing.draftText === text && !options?.syncEditor) return;
   const nextDirty = text !== existing.diskText;
   const dirtyChanged = nextDirty !== existing.dirty;
@@ -518,7 +528,8 @@ export async function saveFileSession(
 ): Promise<{ ok: true; content: FileContent } | { ok: false; conflict: boolean; error: string }> {
   const key = fileKey(ws, path);
   const current = sessions.get(key);
-  if (!current || current.snapshot) return { ok: false, conflict: false, error: "File session unavailable" };
+  if (!current || current.snapshot || current.truncated)
+    return { ok: false, conflict: false, error: "File session unavailable" };
   if (current.saving) return { ok: false, conflict: false, error: "Save already in progress" };
 
   const textToSave = current.draftText;

@@ -7,7 +7,12 @@ import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { isCloudE2eePreferencesActive, useCloudAccountState } from "../model/use-cloud-account.ts";
 import { isNightlyDistribution } from "../model/use-cloud-e2ee-sync.ts";
-import { pauseForReview, resolvePreferencesSyncTarget, syncPreferencesNow } from "../model/use-prefs-sync.ts";
+import {
+  applyPortablePrefs,
+  pauseForReview,
+  resolvePreferencesSyncTarget,
+  syncPreferencesNow,
+} from "../model/use-prefs-sync.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
 import { saveClientFile } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
@@ -23,7 +28,7 @@ import {
 } from "../state/ui-store.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { CloudSyncCard } from "./CloudSyncCard.tsx";
-import { PageHead, Row, Seg, SetSection, useSavedFlash } from "./controls.tsx";
+import { PageHead, Row, Seg, SetSection } from "./controls.tsx";
 import { DataSettingsSection } from "./DataSettingsSection.tsx";
 import {
   applyPreferenceImport,
@@ -33,6 +38,7 @@ import {
   previewPreferences,
   undoPreferenceImport,
 } from "./preference-import.ts";
+import { SettingsAccessSection } from "./SettingsAccessSection.tsx";
 
 function displayChange(value: unknown) {
   const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
@@ -44,7 +50,6 @@ export function DataPage() {
   const t = useT();
   const locale = useLocale();
   const prefs = useUi((s) => s.prefs);
-  const [saved, markSaved] = useSavedFlash();
   const connection = useHostTree((s) => s.connection);
   const hostInfo = useHostTree((s) => s.host);
   const hostSources = useHostTree((s) => s.hostSources);
@@ -86,7 +91,7 @@ export function DataPage() {
       const before = api.ui.getState().prefs;
       const read = () => getPreferences(undefined, { hostId });
       const remote = await read();
-      const incoming = remote ? applySyncedPrefs(before, remote, syncTarget.scope) : before;
+      const incoming = remote ? applyPortablePrefs(before, remote, syncTarget.scope) : before;
       const changed = previewPreferences(api.ui, syncHostLabel, incoming, null);
       const selected = new Intl.ListFormat(locale).format(changed.selected.map((key) => t(groupTitles[key])));
       const accepted = await api.overlays.confirm({
@@ -131,7 +136,6 @@ export function DataPage() {
         prefsUpdatedAt: stamp,
         prefsSyncNeedsReview: false,
       });
-      markSaved("sync");
     } catch (err) {
       api.overlays.toast(t("set.sync.failed", { message: formatUserError(err, t) }), { kind: "err" });
     } finally {
@@ -252,7 +256,12 @@ export function DataPage() {
       danger: true,
     });
     if (!ok) return;
-    api.ui.getState().set(() => ({ prefs: { ...defaultPrefs(), prefsUpdatedAt: Date.now() } }));
+    api.ui.getState().set(() => ({
+      prefs: {
+        ...defaultPrefs(api.platform.kind === "desktop" && !!api.platform.window?.translucency),
+        prefsUpdatedAt: Date.now(),
+      },
+    }));
     api.overlays.toast(t("set.backup.resetAllDone"), { kind: "ok" });
   };
 
@@ -264,6 +273,7 @@ export function DataPage() {
         <CloudSyncCard />
       </div>
 
+      <SettingsAccessSection />
       <SetSection setting="set.sync.section" title={t("set.sync.section")}>
         {e2eePrefsManaged ? (
           <Row setting="set.sync.enable" title={t("set.sync.enable")} sub={t("set.sync.managedByCloudSub")}>
@@ -287,7 +297,6 @@ export function DataPage() {
                         }`
                       : t("set.sync.enableSub")
               }
-              saved={saved === "sync"}
             >
               {prefs.syncEnabled && syncTarget.supportsContinuousSync ? (
                 <button
@@ -328,7 +337,6 @@ export function DataPage() {
                       ? { syncHostId: syncTarget.shouldPinHostId }
                       : {}),
                   });
-                  markSaved("sync");
                 }}
               />
             </Row>
@@ -353,12 +361,7 @@ export function DataPage() {
             (nightly &&
               remoteSyncCandidates.length > 0 &&
               !remoteSyncCandidates.some((s) => (s.host?.id ?? s.key) === syncTarget.hostId)) ? (
-              <Row
-                setting="set.sync.host"
-                title={t("set.sync.host")}
-                sub={t("set.sync.hostSub")}
-                saved={saved === "syncHost"}
-              >
+              <Row setting="set.sync.host" title={t("set.sync.host")} sub={t("set.sync.hostSub")}>
                 <Seg<string>
                   label={t("set.sync.host")}
                   value={syncTarget.hostId ?? ""}
@@ -377,7 +380,6 @@ export function DataPage() {
                         ? { syncEnabled: false, prefsSyncAcknowledgedAt: 0, prefsSyncNeedsReview: false }
                         : {}),
                     });
-                    markSaved("syncHost");
                   }}
                 />
               </Row>

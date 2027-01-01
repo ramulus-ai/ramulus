@@ -19,16 +19,20 @@ const writeClaudeAuth = (next) => {
 };
 
 if (args[0] === "auth" && args[1] === "status") {
+  if (process.env.FAKE_CLAUDE_STATUS_OUTPUT) {
+    process.stdout.write(process.env.FAKE_CLAUDE_STATUS_OUTPUT);
+    process.exit(0);
+  }
   const st = readClaudeAuth();
   const loggedIn = st ? Boolean(st.loggedIn) : !process.env.FAKE_LOGGED_OUT;
   process.stdout.write(
     JSON.stringify({
       loggedIn,
-      authMethod: st?.authMethod ?? "oauth_token",
+      authMethod: loggedIn ? (st?.authMethod ?? "oauth_token") : "none",
       ...(st?.email ? { email: st.email } : {}),
     }),
   );
-  process.exit(0);
+  process.exit(Number(process.env.FAKE_STATUS_EXIT ?? (loggedIn ? 0 : 1)));
 }
 if (args[0] === "auth" && args[1] === "login") {
   log({ cmd: "claude-auth-login", argv: args });
@@ -414,6 +418,30 @@ function scenario(text) {
       message: { id: "msg_main_2", content: [{ type: "text", text: "Final answer" }] },
     });
     result();
+  } else if (text === "parallel-agent-tasks") {
+    const input = { subagent_type: "explore", description: "Same reviewer", prompt: "Identical task" };
+    send({
+      type: "assistant",
+      session_id: sessionId,
+      message: { id: "parallel", content: ["a", "b"].map((id) => ({ type: "tool_use", id, name: "Agent", input })) },
+    });
+    for (const task_id of ["one", "two"])
+      send({ type: "system", subtype: "task_started", session_id: sessionId, task_id, ...input });
+    for (const [task_id, tool_use_id] of [
+      ["one", "b"],
+      ["two", "a"],
+    ]) {
+      send({ type: "system", subtype: "task_progress", session_id: sessionId, task_id, tool_use_id, summary: task_id });
+      send({
+        type: "system",
+        subtype: "task_notification",
+        session_id: sessionId,
+        task_id,
+        status: "completed",
+        summary: task_id,
+      });
+    }
+    result();
   } else if (text === "subagent-flow") {
     send({
       type: "assistant",
@@ -441,7 +469,7 @@ function scenario(text) {
       type: "system",
       subtype: "task_started",
       task_id: "task-bg-1",
-      tool_use_id: "tu_agent_1",
+      ...(process.env.FAKE_LATE_TASK_LINK ? { subagent_type: "explore" } : { tool_use_id: "tu_agent_1" }),
       description: "Explore auth module",
       task_type: "explore",
       prompt: "Check auth token expiry",
@@ -533,9 +561,12 @@ onFrames((frame) => {
             displayName: "Default (recommended)",
             description: "",
             supportsEffort: true,
-            supportedEffortLevels: ["low", "high"],
+            supportedEffortLevels: process.env.FAKE_CLAUDE_XHIGH ? ["low", "high", "xhigh", "max"] : ["low", "high"],
           },
           { value: "haiku", displayName: "Haiku", description: "", supportsEffort: false },
+          ...(process.env.FAKE_CLAUDE_GATEWAY
+            ? [{ value: "remote/auto/route", supportedEffortLevels: ["high", "xhigh"] }]
+            : []),
         ],
         current_permission_mode: "default",
       });
@@ -571,7 +602,7 @@ onFrames((frame) => {
       return ok({ title: process.env.FAKE_CLAUDE_GENERATED_TITLE ?? "Optimize OAuth Token Refresh" });
     }
     if (req.subtype === "set_permission_mode") return ok({ mode: req.mode });
-    if (req.subtype === "apply_flag_settings") return ok({});
+    if (req.subtype === "apply_flag_settings" || req.subtype === "set_model") return ok({});
     if (req.subtype === "interrupt") {
       ok({});
       if (pending) send({ type: "control_cancel_request", request_id: pending.requestId });

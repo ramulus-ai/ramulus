@@ -14,7 +14,7 @@ import {
 } from "@ramulus/core";
 import type { Context, Hono } from "hono";
 import { z } from "zod";
-import type { AgentPrincipal } from "./application/agents/access.ts";
+import { type AgentPrincipal, agentWithoutAccounts } from "./application/agents/access.ts";
 import { CommandError } from "./application/command-error.ts";
 import type { HistoryActor, HistoryListParams } from "./application/history/service.ts";
 import { visibleWorkspace } from "./connections/scope.ts";
@@ -248,7 +248,7 @@ export function registerHistoryRoutes<E extends { Variables: Record<string, unkn
     }
   });
 
-  app.get(HistoryRoutes.historyStatus, (c) => {
+  app.get(HistoryRoutes.historyStatus, async (c) => {
     try {
       const ap = agentPrincipalOf(c);
       const pp = helpers.companionPrincipalOf?.(c);
@@ -257,7 +257,7 @@ export function registerHistoryRoutes<E extends { Variables: Record<string, unkn
       if (dg && !dg.capabilities.includes("read")) {
         return fail(c, 403, "forbidden", "Device grant does not include history read capability");
       }
-      return jsonWithEtag(c, host.history.status());
+      return jsonWithEtag(c, await host.history.status());
     } catch (err) {
       return handleHistoryError(c, err, fail);
     }
@@ -333,6 +333,6 @@ export function registerHistoryRoutes<E extends { Variables: Record<string, unkn
         return fail(c, 404, "not_found", "Agent not found");
       }
     }
-    return c.json(agent);
+    return c.json(ap || pp ? agentWithoutAccounts(agent) : agent);
   });
 }

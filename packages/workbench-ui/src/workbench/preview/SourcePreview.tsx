@@ -50,8 +50,10 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
+import { useOptionalHostStore } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
+import { storeBuild } from "../../plugins/channel.ts";
 import { ShellContext, useCssZoom } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { useKeyboardValue } from "../../shell/keyboard.ts";
@@ -75,6 +77,7 @@ import {
   SelectionHandoffBar,
   selectionCopyItems,
 } from "./SelectionHandoffBar.tsx";
+import { SelectionTools, type ToolMenu } from "./SelectionTools.tsx";
 import {
   getLoadedLanguageForPath,
   matchLanguageForPath,
@@ -196,8 +199,13 @@ const editorTheme = EditorView.theme({
     userSelect: "none",
   },
   ".cm-scroller[data-scrolled-x] .cm-gutters": {
-    backgroundColor: "var(--surface)",
     boxShadow: "inset -1px 0 var(--hairline)",
+  },
+  ".cm-scroller[data-scrolled-x] .cm-content": {
+    clipPath: "inset(0 0 0 var(--source-scroll-x))",
+  },
+  ".cm-scroller[data-scrolled-x] .cm-layer": {
+    clipPath: "var(--source-layer-clip)",
   },
   ".cm-lineNumbers .cm-gutterElement": {
     paddingInline: "14px 10px",
@@ -215,8 +223,12 @@ const editorTheme = EditorView.theme({
   },
   ".cm-activeLineGutter": { color: "var(--text)", fontWeight: "var(--weight-semibold)" },
   ".cm-cursor, .cm-dropCursor": { borderLeftColor: "var(--brand-accent)", borderLeftWidth: "2px" },
-  ".cm-selectionBackground, &.cm-focused .cm-selectionBackground, ::selection": {
-    backgroundColor: "var(--selection)",
+  ".cm-selectionBackground": {
+    backgroundColor: "color-mix(in oklab, var(--text-selection-bg) 65%, var(--surface))",
+  },
+  // Match drawSelection's focused selector. Native selections (including iOS) use base.css.
+  "&.cm-focused > .cm-scroller > .cm-selectionLayer .cm-selectionBackground": {
+    backgroundColor: "var(--text-selection-bg)",
   },
   ".cm-selectionMatch": {
     backgroundColor: "color-mix(in oklab, var(--brand-accent) 16%, transparent)",
@@ -243,8 +255,10 @@ const editorTheme = EditorView.theme({
     borderRadius: "4px",
   },
   ".cm-searchMatch.cm-searchMatch-selected": {
-    backgroundColor: "var(--brand-accent)",
-    color: "var(--button-text)",
+    backgroundColor: "var(--text-selection-bg)",
+    color: "var(--selection-text)",
+    "& span": { color: "inherit" },
+    outline: "1px solid var(--status-attention)",
     borderRadius: "4px",
   },
   ".cm-jump-flash": {
@@ -315,6 +329,10 @@ export default function SourcePreview({
   const sourceRootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<EditorView | null>(null);
+  const hostStore = useOptionalHostStore();
+  const selectionVersion = useRef(0);
+  const tools = useRef<ToolMenu | null>(null);
+  const textItems = useCallback(() => tools.current?.() ?? [], []);
   const pointerDraggingRef = useRef(false);
   const lineNumbersCompartment = useRef(new Compartment());
   const wrapCompartment = useRef(new Compartment());
@@ -344,6 +362,7 @@ export default function SourcePreview({
   const emittedDirtyRef = useRef(dirty);
   const suppressChangeRef = useRef(false);
   const lastEmittedTextRef = useRef<string>(text);
+  const lineBreakRef = useRef("\n");
   const lastSyncSeqRef = useRef<number>(syncSeq);
   const pendingDraftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -441,19 +460,23 @@ export default function SourcePreview({
     [t],
   );
 
-  const flushPendingDraft = useCallback(() => {
-    if (pendingDraftTimerRef.current !== null) {
-      clearTimeout(pendingDraftTimerRef.current);
-      pendingDraftTimerRef.current = null;
-    }
-    const view = viewRef.current;
-    if (!view || suppressChangeRef.current) return;
-    const next = view.state.doc.toString();
-    if (next !== lastEmittedTextRef.current) {
-      lastEmittedTextRef.current = next;
-      onChangeRef.current?.(next);
-    }
+  const emitDraft = useCallback((view: EditorView) => {
+    const { doc } = view.state;
+    const next = doc.sliceString(0, doc.length, lineBreakRef.current);
+    if (next === lastEmittedTextRef.current) return;
+    lastEmittedTextRef.current = next;
+    emittedDirtyRef.current = true;
+    onChangeRef.current?.(next);
   }, []);
+
+  const flushPendingDraft = useCallback(() => {
+    // CodeMirror normalizes line breaks on input, so a blur alone is never an edit.
+    if (pendingDraftTimerRef.current === null) return;
+    clearTimeout(pendingDraftTimerRef.current);
+    pendingDraftTimerRef.current = null;
+    const view = viewRef.current;
+    if (view && !suppressChangeRef.current) emitDraft(view);
+  }, [emitDraft]);
 
   const jumpToLine = useCallback((rawLine: number, rawCol = 1, rawEndLine?: number) => {
     const view = viewRef.current;
@@ -600,6 +623,7 @@ export default function SourcePreview({
     if (!parent) return;
     const initial = mountConfigRef.current;
     lastEmittedTextRef.current = initial.text;
+    lineBreakRef.current = initial.text.match(/\r\n?|\n/)?.[0] ?? "\n";
     lastSyncSeqRef.current = initial.syncSeq;
     const initialSpec = indentSpec(detectIndent(initial.text, editorIndentChoice(initial.editorPrefs.indent)));
     const syncSupport = getLoadedLanguageForPath(path);
@@ -674,27 +698,17 @@ export default function SourcePreview({
             if (!transitioningToDirty && docLen >= DRAFT_COALESCE_THRESHOLD) {
               const delayMs = docLen >= LARGE_DRAFT_COALESCE_THRESHOLD ? LARGE_DRAFT_COALESCE_MS : DRAFT_COALESCE_MS;
               if (pendingDraftTimerRef.current !== null) clearTimeout(pendingDraftTimerRef.current);
-              pendingDraftTimerRef.current = setTimeout(() => {
-                pendingDraftTimerRef.current = null;
-                if (viewRef.current === update.view) {
-                  const next = update.view.state.doc.toString();
-                  lastEmittedTextRef.current = next;
-                  emittedDirtyRef.current = true;
-                  onChangeRef.current?.(next);
-                }
-              }, delayMs);
+              pendingDraftTimerRef.current = setTimeout(flushPendingDraft, delayMs);
             } else {
               if (pendingDraftTimerRef.current !== null) {
                 clearTimeout(pendingDraftTimerRef.current);
                 pendingDraftTimerRef.current = null;
               }
-              const next = update.state.doc.toString();
-              lastEmittedTextRef.current = next;
-              emittedDirtyRef.current = true;
-              onChangeRef.current?.(next);
+              emitDraft(update.view);
             }
           }
           if (update.docChanged || update.selectionSet) {
+            selectionVersion.current++;
             scheduleMetricsSync(update.view);
           }
         }),
@@ -704,6 +718,18 @@ export default function SourcePreview({
     syncMetricsNow(view);
 
     const scroller = view.scrollDOM;
+    // The text starts after the sticky gutter. CodeMirror's zero-size cursor and
+    // selection layers start at the scroll origin and paint outside their boxes.
+    const clipObserver = new ResizeObserver(() => {
+      scroller.style.setProperty(
+        "--source-layer-clip",
+        `inset(0 -${scroller.scrollWidth}px -${scroller.scrollHeight}px calc(var(--source-scroll-x) + ${view.contentDOM.offsetLeft}px))`,
+      );
+    });
+    clipObserver.observe(view.contentDOM, { box: "border-box" });
+    const gutter = scroller.querySelector(".cm-gutters");
+    if (gutter) clipObserver.observe(gutter);
+    let lastScrollLeft = 0;
     let lastScrollTop =
       !initial.hasPendingLine && initial.initialViewState && initial.initialViewState.scrollTop > 0
         ? initial.initialViewState.scrollTop
@@ -724,8 +750,13 @@ export default function SourcePreview({
     }
     const onScroll = () => {
       lastScrollTop = scroller.scrollTop;
-      // Only mask the sticky gutter when source can slide underneath it.
-      scroller.toggleAttribute("data-scrolled-x", scroller.scrollLeft !== 0);
+      // Clip the moving content instead of painting over the reading surface.
+      const left = Math.max(0, scroller.scrollLeft);
+      if (left !== lastScrollLeft) {
+        lastScrollLeft = left;
+        scroller.toggleAttribute("data-scrolled-x", left > 0);
+        scroller.style.setProperty("--source-scroll-x", `${left}px`);
+      }
       if (scrollRafRef.current !== null) return;
       scrollRafRef.current = requestAnimationFrame(() => {
         scrollRafRef.current = null;
@@ -794,6 +825,7 @@ export default function SourcePreview({
         cancelAnimationFrame(scrollRafRef.current);
         scrollRafRef.current = null;
       }
+      clipObserver.disconnect();
       scroller.removeEventListener("scroll", onScroll);
       view.dom.removeEventListener("pointerdown", onPointerDown);
       window.removeEventListener("pointerup", onPointerUp);
@@ -801,7 +833,7 @@ export default function SourcePreview({
       viewRef.current = null;
       view.destroy();
     };
-  }, [path, syncMetricsNow, scheduleMetricsSync, flushPendingDraft, measureSelectionRect]);
+  }, [path, syncMetricsNow, scheduleMetricsSync, emitDraft, flushPendingDraft, measureSelectionRect]);
 
   // Synchronize external document reloads / discards / formatting into the mounted EditorView.
   // Skips echo updates from our own typing so keystrokes never trigger an extra O(N) doc.toString().
@@ -814,20 +846,21 @@ export default function SourcePreview({
     lastSyncSeqRef.current = syncSeq;
     // Initial FileSession hydration transitions syncSeq 0 -> 1 with identical text; skip O(N) doc.toString().
     if (prevSeq === 0 && syncSeq === 1 && text === lastEmittedTextRef.current) return;
-    const current = view.state.doc.toString();
+    const next = view.state.toText(text);
+    lineBreakRef.current = text.match(/\r\n?|\n/)?.[0] ?? "\n";
     lastEmittedTextRef.current = text;
-    if (current === text) return;
     if (pendingDraftTimerRef.current !== null) {
       clearTimeout(pendingDraftTimerRef.current);
       pendingDraftTimerRef.current = null;
     }
+    if (view.state.doc.eq(next)) return;
     suppressChangeRef.current = true;
     try {
       const sel = view.state.selection.main;
-      const nextAnchor = Math.min(sel.anchor, text.length);
-      const nextHead = Math.min(sel.head, text.length);
+      const nextAnchor = Math.min(sel.anchor, next.length);
+      const nextHead = Math.min(sel.head, next.length);
       view.dispatch({
-        changes: { from: 0, to: current.length, insert: text },
+        changes: { from: 0, to: view.state.doc.length, insert: next },
         selection: EditorSelection.range(nextAnchor, nextHead),
       });
       syncMetricsNow(view);
@@ -1056,7 +1089,14 @@ export default function SourcePreview({
     (e: React.MouseEvent<HTMLDivElement>) => {
       if (!useSmartHandoff || !shell || !selectionPayload) return;
       const resolved = resolveHandoffTargets(shell, selectionPayload.sourceWorkspaceId, paneId);
-      if (!resolved.defaultTarget) return;
+      const actions = textItems();
+      if (!resolved.defaultTarget) {
+        if (actions.length) {
+          e.preventDefault();
+          shell.overlays.menu(e.currentTarget, actions, { point: { x: e.clientX, y: e.clientY } });
+        }
+        return;
+      }
       e.preventDefault();
       const copyRef = formatSelectionCopyRef(selectionPayload);
       const targetItems = buildSelectionTargetMenuItems({
@@ -1088,6 +1128,7 @@ export default function SourcePreview({
           },
         },
         ...selectionCopyItems(shell, selectionPayload),
+        ...actions,
         { sep: true },
         {
           label: t("sel.addTo", { target: shortTargetLabel(defTarget, t) }),
@@ -1109,7 +1150,7 @@ export default function SourcePreview({
       ];
       shell.overlays.menu(e.currentTarget, items, { point: { x: e.clientX, y: e.clientY } });
     },
-    [isVirtualKb, paneId, selectionPayload, shell, t, useSmartHandoff],
+    [isVirtualKb, paneId, selectionPayload, shell, t, useSmartHandoff, textItems],
   );
 
   return (
@@ -1220,8 +1261,18 @@ export default function SourcePreview({
         }
       />
 
+      {!storeBuild && hostStore && shell && selectionPayload ? (
+        <SelectionTools
+          workspace={selectionPayload.sourceWorkspaceId}
+          view={viewRef}
+          version={selectionVersion}
+          menu={tools}
+          overlays={shell.overlays}
+        />
+      ) : null}
       {useSmartHandoff ? (
         <SelectionHandoffBar
+          textItems={textItems}
           selection={selectionPayload}
           anchorRect={selectionRect}
           containerRef={sourceRootRef}

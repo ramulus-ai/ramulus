@@ -3,7 +3,8 @@
 // ChatGPT/Claude import, AES-256-GCM encrypted backup/restore, and approval riskView persistence.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import type { Server } from "node:http";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { serve } from "@hono/node-server";
@@ -11,14 +12,24 @@ import {
   DataPortabilityRoutes,
   deviceProofPayload,
   type HostInvitation,
+  KOKORO_EN_TTS_MODEL_ID,
+  KOKORO_TTS_MODEL_ID,
   LOCAL_STT_MODELS,
+  LocalVoiceStatus,
+  previewAccountPool,
   QWEN_TTS_MODEL_ID,
   Routes,
   UsageRoutes,
+  VOICE_ACCEPT_HEADER,
   VOICE_CATALOG_ACCEPT,
+  VOICE_KOKORO_ACCEPT,
+  VOICE_TERMS_MAX,
+  VOICE_VOCABULARY_ACCEPT,
   VoiceRoutes,
+  VoiceTranscribeResult,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocketServer } from "ws";
 import { executeCommand } from "./application/commands.ts";
 import { createHost, type HostInstance, type HostOptions } from "./host.ts";
 import { createApp } from "./server.ts";
@@ -36,6 +47,55 @@ interface Harness {
 }
 
 const harnesses: Harness[] = [];
+const cleanupCallbacks: Array<() => Promise<void> | void> = [];
+
+async function startMockCloudSttServer(options: { runTaskEmptyAudio?: boolean } = {}) {
+  const server = createServer();
+  const wss = new WebSocketServer({ noServer: true });
+  const sockets = new Set<import("ws").WebSocket>();
+  server.on("upgrade", (request, socket, head) => {
+    wss.handleUpgrade(request, socket, head, (ws) => {
+      sockets.add(ws);
+      ws.on("close", () => sockets.delete(ws));
+      ws.on("message", (raw, isBinary) => {
+        if (isBinary) return;
+        const message = JSON.parse(raw.toString("utf8")) as Record<string, unknown>;
+        const action =
+          message.header && typeof message.header === "object"
+            ? (message.header as Record<string, unknown>).action
+            : undefined;
+        if (options.runTaskEmptyAudio && action === "run-task") {
+          ws.send(JSON.stringify({ header: { name: "task-started" } }));
+          return;
+        }
+        if (options.runTaskEmptyAudio && action === "finish-task") {
+          ws.send(
+            JSON.stringify({
+              header: { name: "task-failed", code: "EmptyAudio", message: "The audio data is empty." },
+            }),
+          );
+          return;
+        }
+        if (message.type !== "input_audio_buffer.commit") return;
+        ws.send(
+          JSON.stringify({
+            type: "conversation.item.input_audio_transcription.completed",
+            transcript: "cloud transcript ok",
+          }),
+        );
+      });
+    });
+  });
+  await new Promise<void>((resolvePromise) => server.listen(0, "127.0.0.1", resolvePromise));
+  const port = (server.address() as AddressInfo).port;
+  const close = async () => {
+    for (const ws of sockets) ws.close();
+    await new Promise<void>((resolvePromise) => wss.close(() => resolvePromise()));
+    await new Promise<void>((resolvePromise) => server.close(() => resolvePromise()));
+  };
+  cleanupCallbacks.push(close);
+  return { baseUrl: `ws://127.0.0.1:${port}/v1` };
+}
 
 async function startHarness(opts: { hostOptions?: Partial<HostOptions>; now?: () => number } = {}): Promise<Harness> {
   const dir = mkdtempSync(join(tmpdir(), "ramulus-wave5-"));
@@ -96,6 +156,10 @@ afterEach(async () => {
     const h = harnesses.pop();
     if (h) await h.close().catch(() => {});
   }
+  while (cleanupCallbacks.length > 0) {
+    const cleanup = cleanupCallbacks.pop();
+    if (cleanup) await Promise.resolve(cleanup()).catch(() => {});
+  }
 });
 
 async function redeemDevice(
@@ -123,6 +187,73 @@ async function redeemDevice(
 
 describe("Wave 5 Host Backend", () => {
   describe("2. Local Offline STT & Multi-Engine TTS Manager (Sherpa-ONNX + Edge Neural)", () => {
+    it.each(["whisper-tiny", "whisper-base", "whisper-turbo", "fun-asr-nano"])(
+      "migrates %s without resetting voice preferences or deleting its files",
+      async (retiredId) => {
+        const h = await startHarness({ hostOptions: { voiceAutoInstallRuntime: false } });
+        const status = h.host.voice.getStatus();
+        const legacyDir = join(
+          status.modelsDir,
+          retiredId === "fun-asr-nano" ? "sherpa-onnx-funasr-nano-int8-2025-12-30" : `sherpa-onnx-${retiredId}`,
+        );
+        mkdirSync(legacyDir, { recursive: true });
+        writeFileSync(join(legacyDir, "model.onnx"), "preserve");
+        const stored = {
+          ...h.host.voice.getConfig(),
+          activeModelId: retiredId,
+          sttProvider: "local_model",
+          language: "zh",
+          mirror: "cn_mirror",
+          terms: [{ term: "Codex" }],
+          ttsProvider: "edge_neural",
+          ttsRate: 1.25,
+          ttsEdgeVoice: "zh-CN-YunxiNeural",
+        };
+        h.host.repo.setKv("voice_config", stored, Date.now());
+
+        expect(h.host.voice.getConfig()).toEqual({ ...stored, activeModelId: "sensevoice-small-int8" });
+        expect(h.host.voice.getStatus().models.map((model) => model.id)).not.toContain(retiredId);
+        const fromOlderHost = LocalVoiceStatus.parse({
+          ...status,
+          config: stored,
+          models: [...status.models, { ...status.models[0], id: retiredId, installed: true, active: true }],
+        });
+        expect(fromOlderHost.models).toEqual(status.models);
+        expect(fromOlderHost.config).toEqual({ ...stored, activeModelId: null });
+        expect(
+          VoiceTranscribeResult.parse({
+            engine: "sherpa_onnx",
+            modelId: retiredId,
+            text: "test",
+            language: "en",
+            durationMs: 100,
+          }),
+        ).toMatchObject({ modelId: null, text: "test" });
+
+        const select = await fetch(h.origin + VoiceRoutes.config, {
+          method: "PUT",
+          headers: { ...h.operator, "content-type": "application/json" },
+          body: JSON.stringify({ activeModelId: retiredId }),
+        });
+        expect(select.status).toBe(400);
+
+        const response = await fetch(h.origin + VoiceRoutes.downloadModel(retiredId), {
+          method: "POST",
+          headers: { ...h.operator, "content-type": "application/json" },
+          body: "{}",
+        });
+        expect(response.status).toBe(404);
+        expect((await response.json()).error.code).toBe("unknown_model");
+        expect(readFileSync(join(legacyDir, "model.onnx"), "utf8")).toBe("preserve");
+        h.host.voice.updateConfig({ language: "en" });
+        expect(h.host.repo.getKv("voice_config")).toEqual({
+          ...stored,
+          language: "en",
+          activeModelId: "sensevoice-small-int8",
+        });
+      },
+    );
+
     it("advertises MLX only from Apple Silicon Hosts and rejects explicit unavailable models", async () => {
       const h = await startHarness();
       for (const [platform, arch, osRelease, available] of [
@@ -141,7 +272,8 @@ describe("Wave 5 Host Backend", () => {
         const { ttsModels } = manager.getStatus();
         expect(ttsModels.some((model) => model.id === QWEN_TTS_MODEL_ID)).toBe(available);
         expect(ttsModels.filter((model) => model.recommended).map((model) => model.id)).toEqual([
-          available ? QWEN_TTS_MODEL_ID : "kokoro-int8-multi-lang-v1_1",
+          KOKORO_TTS_MODEL_ID,
+          KOKORO_EN_TTS_MODEL_ID,
         ]);
         if (!available) {
           await expect(manager.downloadTtsModel(QWEN_TTS_MODEL_ID)).rejects.toMatchObject({ code: "unknown_model" });
@@ -190,19 +322,50 @@ describe("Wave 5 Host Backend", () => {
         },
       });
 
+      // Older Desktop renderers send a 133-byte Accept value, which triggers a browser preflight.
+      const preflight = await fetch(h.origin + VoiceRoutes.status, {
+        method: "OPTIONS",
+        headers: {
+          origin: "http://localhost:5173",
+          "access-control-request-method": "GET",
+          "access-control-request-headers": "accept,authorization",
+        },
+      });
+      expect(preflight.status).toBe(204);
+      expect(preflight.headers.get("access-control-allow-headers")?.split(/,\s*/)).toEqual(
+        expect.arrayContaining(["accept", "authorization"]),
+      );
+      expect(preflight.headers.get("access-control-allow-origin")).toBe("*");
+      expect(preflight.headers.get("access-control-allow-credentials")).toBeNull();
+
       // Initially no models are installed; transcription returns clean structured 503 error.
       const statusBefore = h.host.voice.getStatus();
       const legacy = (await (await fetch(h.origin + VoiceRoutes.status, { headers: h.operator })).json()) as {
         models: unknown[];
         config: object;
       };
-      expect(legacy.models).toHaveLength(4);
+      expect(legacy.models).toEqual([expect.objectContaining({ id: "sensevoice-small-int8" })]);
       expect(legacy.config).not.toHaveProperty("terms");
       const current = (await (
         await fetch(h.origin + VoiceRoutes.status, { headers: { ...h.operator, accept: VOICE_CATALOG_ACCEPT } })
       ).json()) as { models: unknown[]; config: object };
-      expect(current.models).toHaveLength(LOCAL_STT_MODELS.length);
+      expect(current.models).toEqual(
+        ["sensevoice-small-int8", "x-asr-160ms", "qwen3-asr-0.6b"].map((id) => expect.objectContaining({ id })),
+      );
       expect(current.config).toHaveProperty("terms");
+      const latest = await (
+        await fetch(h.origin + VoiceRoutes.status, {
+          headers: { ...h.operator, accept: VOICE_KOKORO_ACCEPT },
+        })
+      ).json();
+      expect(latest.ttsModels).toContainEqual(
+        expect.objectContaining({ id: KOKORO_EN_TTS_MODEL_ID, defaultSpeakerId: 3 }),
+      );
+      for (const previous of [legacy, current]) {
+        expect(previous).not.toMatchObject({
+          ttsModels: expect.arrayContaining([expect.objectContaining({ id: KOKORO_EN_TTS_MODEL_ID })]),
+        });
+      }
       const badChunk = await fetch(h.origin + VoiceRoutes.preview, {
         method: "POST",
         headers: { ...h.operator, "content-type": "application/json" },
@@ -215,7 +378,23 @@ describe("Wave 5 Host Backend", () => {
         h.host.voice.transcribeAudio({ bytes: Buffer.from("RIFF....WAVE"), mime: "audio/wav", fileName: "test.wav" }),
       ).rejects.toThrow(VoiceError);
 
-      // Edge Neural TTS synthesizes mixed Chinese+English text with automatic Chinese neural voice selection
+      // Without a local download, never disclose the text to an online provider by default.
+      expect(current.config).toMatchObject({
+        ttsProvider: "local_neural",
+        ttsLocalModelId: KOKORO_TTS_MODEL_ID,
+        ttsLocalSpeakerId: 3,
+      });
+      const notInstalled = await fetch(h.origin + VoiceRoutes.synthesize, {
+        method: "POST",
+        headers: { ...h.operator, "content-type": "application/json" },
+        body: JSON.stringify({ text: "离线测试" }),
+      });
+      expect(notInstalled.status).toBe(503);
+      expect((await notInstalled.json()).error.code).toBe("tts_model_not_installed");
+      expect(synthCalls).toHaveLength(0);
+
+      // Explicitly selected Edge remains available and survives unrelated settings updates.
+      h.host.voice.updateConfig({ ttsProvider: "edge_neural" });
       const ttsRes = await fetch(h.origin + VoiceRoutes.synthesize, {
         method: "POST",
         headers: { ...h.operator, "content-type": "application/json" },
@@ -305,6 +484,7 @@ describe("Wave 5 Host Backend", () => {
       const updatedCfg = await cfgRes.json();
       expect(updatedCfg.sttProvider).toBe("local_model");
       expect(updatedCfg.ttsRate).toBe(1.25);
+      expect(updatedCfg.ttsProvider).toBe("edge_neural");
       expect(updatedCfg.ttsEdgeVoice).toBe("zh-CN-YunxiNeural");
       const switchEngine = await fetch(h.origin + VoiceRoutes.config, {
         method: "PUT",
@@ -349,7 +529,15 @@ describe("Wave 5 Host Backend", () => {
       expect(h.host.voice.getConfig().activeModelId).toBeNull();
 
       // Local neural TTS model download + deletion via HTTP routes
-      const ttsDl = await fetch(h.origin + VoiceRoutes.downloadTtsModel("kokoro-int8-multi-lang-v1_1"), {
+      const corrupt = await fetch(h.origin + VoiceRoutes.downloadTtsModel(KOKORO_TTS_MODEL_ID), {
+        method: "POST",
+        headers: h.operator,
+      });
+      expect(corrupt.status).toBe(400);
+      expect((await corrupt.json()).error.code).toBe("checksum_mismatch");
+      expect(h.host.voice.getStatus().ttsModels.find((m) => m.id === KOKORO_TTS_MODEL_ID)?.installed).toBe(false);
+
+      const ttsDl = await fetch(h.origin + VoiceRoutes.downloadTtsModel("vits-melo-tts-zh_en"), {
         method: "POST",
         headers: { ...h.operator, "content-type": "application/json" },
         body: JSON.stringify({ mirror: "official" }),
@@ -357,13 +545,13 @@ describe("Wave 5 Host Backend", () => {
       expect(ttsDl.status).toBe(200);
       expect((await ttsDl.json()).installed).toBe(true);
 
-      const ttsDel = await fetch(h.origin + VoiceRoutes.deleteTtsModel("kokoro-int8-multi-lang-v1_1"), {
+      const ttsDel = await fetch(h.origin + VoiceRoutes.deleteTtsModel("vits-melo-tts-zh_en"), {
         method: "DELETE",
         headers: h.operator,
       });
       expect(ttsDel.status).toBe(200);
       expect((await ttsDel.json()).deleted).toBe(true);
-      expect(() => h.host.voice.updateConfig({ ttsLocalModelId: "kokoro-int8-multi-lang-v1_1" })).toThrow(VoiceError);
+      expect(() => h.host.voice.updateConfig({ ttsLocalModelId: "vits-melo-tts-zh_en" })).toThrow(VoiceError);
       expect(h.host.voice.getConfig().ttsLocalModelId).toBeNull();
 
       // DocumentExtractor audio extraction gracefully succeeds with metadata when no local STT is ready
@@ -381,10 +569,8 @@ describe("Wave 5 Host Backend", () => {
       const resumeDir = join(h.dir, "resume-models");
       mkdirSync(resumeDir, { recursive: true });
       const resumeSpec = {
-        ...LOCAL_STT_MODELS.find((model) => model.id === "whisper-tiny")!,
-        engine: "whisper_cpp" as const,
-        modelKind: "whisper_ggml" as const,
-        fileName: "ggml-tiny.bin",
+        ...pinnedSpec,
+        fileName: "model.onnx",
         dirName: null,
         sha256: fullSha,
       };
@@ -407,7 +593,7 @@ describe("Wave 5 Host Backend", () => {
           });
         }) as typeof fetch,
       });
-      const resumedStatus = await resumeMgr.downloadModel("whisper-tiny");
+      const resumedStatus = await resumeMgr.downloadModel(resumeSpec.id);
       expect(sawRangeHeader).toBe("bytes=10-");
       expect(resumedStatus.installed).toBe(true);
       expect(readFileSync(join(resumeDir, resumeSpec.fileName)).equals(fullData)).toBe(true);
@@ -420,8 +606,229 @@ describe("Wave 5 Host Backend", () => {
         autoInstallRuntime: false,
         fetchFn: (async () => new Response(Buffer.from("corrupted-bytes"), { status: 200 })) as typeof fetch,
       });
-      await expect(badShaMgr.downloadModel("whisper-tiny")).rejects.toThrow(/SHA-256/i);
+      await expect(badShaMgr.downloadModel(resumeSpec.id)).rejects.toThrow(/SHA-256/i);
     });
+  });
+
+  it("persists aliases through the operator HTTP config route and rejects more than 500 terms", async () => {
+    const h = await startHarness();
+    const headers = { ...h.operator, accept: VOICE_VOCABULARY_ACCEPT, "content-type": "application/json" };
+    const terms = [{ term: "Magpie", aliases: ["Mac泰", "Megpie"] }];
+    const update = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({ terms }),
+    });
+    expect(update.status).toBe(200);
+    expect((await update.json()).terms).toEqual(terms);
+    expect(h.host.voice.getConfig().terms).toEqual(terms);
+
+    const legacy = { ...headers, accept: VOICE_KOKORO_ACCEPT };
+    const oldStatus = await (await fetch(h.origin + VoiceRoutes.status, { headers: legacy })).json();
+    expect(oldStatus.config).not.toHaveProperty("terms");
+    const replace = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers: legacy,
+      body: JSON.stringify({ terms: [] }),
+    });
+    expect(replace.status).toBe(409);
+    const other = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers: legacy,
+      body: JSON.stringify({ language: "en" }),
+    });
+    expect(other.status).toBe(200);
+    expect(h.host.voice.getConfig()).toMatchObject({ terms, language: "en" });
+
+    const large = Array.from({ length: VOICE_TERMS_MAX }, (_, i) => ({
+      term: "词".repeat(61) + String(i).padStart(3, "0"),
+      pronunciation: "音".repeat(64),
+      aliases: Array.from({ length: 10 }, (_, j) => "别".repeat(60) + String(i).padStart(3, "0") + j),
+    }));
+    const body = JSON.stringify({ terms: large });
+    expect(Buffer.byteLength(body)).toBeGreaterThan(1024 * 1024);
+    const saved = await fetch(h.origin + VoiceRoutes.config, { method: "PUT", headers, body });
+    expect(saved.status).toBe(200);
+    expect((await saved.json()).terms).toEqual(large);
+    const status = await (await fetch(h.origin + VoiceRoutes.status, { headers })).json();
+    expect(status.extendedVocabulary).toBe(true);
+    expect(status.config.terms).toEqual(large);
+
+    const tooMany = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        terms: Array.from({ length: VOICE_TERMS_MAX + 1 }, (_, index) => ({ term: `Term-${index}` })),
+      }),
+    });
+    expect(tooMany.status).toBe(400);
+    expect(h.host.voice.getConfig().terms).toEqual(large);
+  });
+
+  it("discards a preview through the authenticated owner route", async () => {
+    const h = await startHarness();
+    const session = crypto.randomUUID();
+    const discard = vi.spyOn(h.host.voice, "discardPreview").mockImplementation(() => {});
+    const response = await fetch(h.origin + VoiceRoutes.discardPreview, {
+      method: "POST",
+      headers: { ...h.operator, "content-type": "application/json" },
+      body: JSON.stringify({ session }),
+    });
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    expect(await response.json()).toEqual({ ok: true });
+    expect(discard).toHaveBeenCalledOnce();
+    expect(discard).toHaveBeenCalledWith("local-operator", session);
+  });
+
+  it("serves Cloud STT config/test routes with no-store, read-only redaction, and v4 Accept downgrade", async () => {
+    const cloud = await startMockCloudSttServer();
+    const h = await startHarness();
+    const v5Headers = { ...h.operator, accept: VOICE_ACCEPT_HEADER, "content-type": "application/json" };
+    const v4Headers = { ...h.operator, accept: VOICE_VOCABULARY_ACCEPT, "content-type": "application/json" };
+
+    const putRes = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers: v5Headers,
+      body: JSON.stringify({
+        sttProvider: "cloud_api",
+        cloudStt: {
+          preset: "openai",
+          presets: {
+            openai: { baseUrl: cloud.baseUrl, model: "gpt-live-transcribe" },
+          },
+        },
+        cloudSttApiKey: "pk-secret-route-key-8899",
+      }),
+    });
+    expect(putRes.status).toBe(200);
+    expect(putRes.headers.get("cache-control")).toBe("no-store");
+    const putJson = await putRes.json();
+    expect(JSON.stringify(putJson)).not.toContain("pk-secret-route-key-8899");
+
+    // Operator v5 status exposes masked hint & effective private baseUrl.
+    const statusV5 = await fetch(h.origin + VoiceRoutes.status, { headers: v5Headers });
+    expect(statusV5.status).toBe(200);
+    expect(statusV5.headers.get("cache-control")).toBe("no-store");
+    const statusV5Json = LocalVoiceStatus.parse(await statusV5.json());
+    expect(statusV5Json.config.sttProvider).toBe("cloud_api");
+    expect(statusV5Json.cloudStt?.ready).toBe(true);
+    expect(statusV5Json.cloudStt?.apiKeyHint).toBe("pk-…8899");
+    expect(statusV5Json.cloudStt?.effectiveBaseUrl).toBe(cloud.baseUrl);
+
+    // Malformed input must never start a probe using stored credentials.
+    const invalid = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers: v5Headers,
+      body: "{",
+    });
+    expect(invalid.status).toBe(400);
+
+    // Operator testCloudStt succeeds with no-store.
+    const testRes = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers: v5Headers,
+      body: JSON.stringify({}),
+    });
+    expect(testRes.status).toBe(200);
+    expect(testRes.headers.get("cache-control")).toBe("no-store");
+    const testJson = (await testRes.json()) as { ok: boolean; preset: string; model: string };
+    expect(testJson.ok).toBe(true);
+    expect(testJson.preset).toBe("openai");
+
+    // Read-only device grant redacts key hint & custom baseUrl and cannot run cloud test.
+    const ws = h.host.repo.workspaces()[0]!;
+    const invite = h.host.devices.issue({
+      scope: "selected_workspaces",
+      workspaceIds: [ws.id],
+      capabilities: ["read"],
+      relay: false,
+    });
+    const deviceToken = await redeemDevice(h.host.devices, invite, "Voice Reader");
+    const roHeaders = {
+      authorization: `Ramulus-Device ${deviceToken}`,
+      "x-ramulus-host": h.host.hostId,
+      "x-ramulus-epoch": h.host.identity.identity.dataEpoch,
+      accept: VOICE_ACCEPT_HEADER,
+      "content-type": "application/json",
+    };
+    const roStatus = await (await fetch(h.origin + VoiceRoutes.status, { headers: roHeaders })).json();
+    expect(roStatus.cloudStt?.apiKeyHint).toBeNull();
+    expect(roStatus.cloudStt?.effectiveBaseUrl).toBe("wss://api.openai.com/v1/realtime?intent=transcription");
+    expect(roStatus.config?.cloudStt?.presets).toBeUndefined();
+    const roTest = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers: roHeaders,
+      body: JSON.stringify({}),
+    });
+    expect(roTest.status).toBe(403);
+
+    // Legacy v4 client receives downgraded sttProvider, no cloudStt block, and downgraded transcribe engine.
+    const statusV4 = await (await fetch(h.origin + VoiceRoutes.status, { headers: v4Headers })).json();
+    expect(statusV4.config.sttProvider).toBe("auto");
+    expect(statusV4.config.cloudStt).toBeUndefined();
+    expect(statusV4.cloudStt).toBeUndefined();
+
+    const silentWav = Buffer.alloc(44 + 3200);
+    silentWav.write("RIFF", 0, "ascii");
+    silentWav.writeUInt32LE(36 + 3200, 4);
+    silentWav.write("WAVEfmt ", 8, "ascii");
+    silentWav.writeUInt32LE(16, 16);
+    silentWav.writeUInt16LE(1, 20);
+    silentWav.writeUInt16LE(1, 22);
+    silentWav.writeUInt32LE(16_000, 24);
+    silentWav.writeUInt32LE(32_000, 28);
+    silentWav.writeUInt16LE(2, 32);
+    silentWav.writeUInt16LE(16, 34);
+    silentWav.write("data", 36, "ascii");
+    silentWav.writeUInt32LE(3200, 40);
+
+    const transcribeV4 = await (
+      await fetch(h.origin + VoiceRoutes.transcribe, {
+        method: "POST",
+        headers: v4Headers,
+        body: JSON.stringify({ audioBase64: silentWav.toString("base64"), mime: "audio/wav" }),
+      })
+    ).json();
+    expect(transcribeV4.engine).toBe("sherpa_onnx");
+    expect(transcribeV4.modelId).toBeNull();
+    expect(transcribeV4.text).toBe("cloud transcript ok");
+  });
+
+  it("reports an authenticated DashScope run-task EmptyAudio probe as a redacted connection success over HTTP", async () => {
+    const cloud = await startMockCloudSttServer({ runTaskEmptyAudio: true });
+    const h = await startHarness();
+    const key = "sk-ws-http-empty-audio-secret-4455";
+    const headers = { ...h.operator, accept: VOICE_ACCEPT_HEADER, "content-type": "application/json" };
+
+    const putRes = await fetch(h.origin + VoiceRoutes.config, {
+      method: "PUT",
+      headers,
+      body: JSON.stringify({
+        sttProvider: "cloud_api",
+        cloudStt: {
+          preset: "dashscope",
+          presets: { dashscope: { baseUrl: cloud.baseUrl, model: "fun-asr-realtime" } },
+        },
+        cloudSttApiKey: key,
+      }),
+    });
+    expect(putRes.status).toBe(200);
+
+    const response = await fetch(h.origin + VoiceRoutes.testCloudStt, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({}),
+    });
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const result = (await response.json()) as { ok: boolean; message: string };
+    expect(result.ok).toBe(true);
+    expect(result.message).toContain("Connected and authenticated");
+    expect(result.message).toContain("EmptyAudio");
+    expect(result.message).toContain("Composer microphone");
+    expect(result.message).not.toContain(key);
   });
 
   describe("4. Usage Analytics & Monthly Budget Alerts", () => {
@@ -484,11 +891,12 @@ describe("Wave 5 Host Backend", () => {
           startedAt: fixedNow - 1000,
           endedAt: fixedNow,
           message: null,
+          runtimeModel: { model: "gpt-6-luna", effort: null },
           usage: {
             turnId: t2Id,
             agentId: a1Id,
             executor: "codex",
-            model: "gpt-6-luna",
+            model: "configured-default",
             inputTokens: 5_000,
             outputTokens: 1_000,
             cacheReadTokens: 50_000,
@@ -518,6 +926,7 @@ describe("Wave 5 Host Backend", () => {
 
       const summaryRes = await fetch(`${h.origin}${UsageRoutes.summary}?range=30d`, { headers: h.operator });
       expect(summaryRes.status).toBe(200);
+      expect(summaryRes.headers.get("x-ramulus-seq")).toMatch(/^\d+$/);
       const report = (await summaryRes.json()) as {
         totals: {
           turns: number;
@@ -551,45 +960,197 @@ describe("Wave 5 Host Backend", () => {
       // Lower monthly limit to $8 -> triggers "exceeded"
       h.host.usage.updateBudget({ monthlyLimitUsd: 8, warnAtPercent: 80 });
       expect((await h.host.usage.getSummary("30d")).budgetAlert).toBe("exceeded");
+
+      // 7 local calendar days at UTC+8 begin on Dec 9 at 00:00, even for a noon query.
+      const start = Date.UTC(2026, 11, 8, 16);
+      const move = h.host.repo.db.prepare("UPDATE turn_usage SET recorded_at = ? WHERE turn_id = ?");
+      move.run(start - 1, t1Id);
+      move.run(start, t2Id);
+      const week = await h.host.usage.getSummary("7d", { tzOffsetMinutes: 480, includeQuotas: false });
+      expect(week.byDay.map((b) => b.day)).toEqual(["2026-12-09"]);
+      expect(week.totals).toMatchObject({ turns: 1, inputTokens: 5_000, outputTokens: 1_000 });
+      expect(week.currentMonthTokens).toBe(18_000);
     });
 
     it("shares live quota refreshes and keeps the probe joinable after one request disconnects", async () => {
       const adapter = createControlledAdapter("codex");
-      let markStarted!: () => void;
-      let finish!: () => void;
-      const started = new Promise<void>((resolve) => {
-        markStarted = resolve;
+      const ready = await adapter.probe();
+      adapter.probe = async () => ({
+        ...ready,
+        auth: {
+          topology: "single-account",
+          state: "authenticated",
+          activeAccountId: "quota-owner",
+          accounts: [
+            {
+              id: "quota-owner",
+              stableIdentity: true,
+              isActive: true,
+              provider: "openai",
+              source: "native_store",
+              authKind: "subscription_oauth",
+              status: "active",
+              email: null,
+              displayName: null,
+              orgOrWorkspace: null,
+              plan: null,
+              endpoint: null,
+              expiresAt: null,
+              rateLimits: null,
+            },
+          ],
+          canSwitchAccount: false,
+          canLogout: false,
+          supportsIsolatedProfiles: false,
+          methods: [],
+          manualCommand: null,
+          lastCheckedAt: Date.now(),
+        },
       });
+      let finish!: () => void;
       const pending = new Promise<null>((resolve) => {
         finish = () => resolve(null);
       });
-      const readRateLimits = vi.fn(() => {
-        markStarted();
-        return pending;
-      });
+      const readRateLimits = vi.fn(() => pending);
       adapter.auth = { readRateLimits };
-      const { host } = await startHarness({ hostOptions: { adapters: [adapter] } });
+      const { host, origin, operator } = await startHarness({
+        hostOptions: {
+          adapters: [adapter],
+          env: { RAMULUS_DISABLE_LOCAL_DISCOVERY: "1", RAMULUS_VAULT_FILE_ONLY: "1", PATH: "" },
+        },
+      });
       const workspaces = vi.spyOn(host.repo, "workspaces").mockReturnValue([]);
+
+      const fast = await fetch(`${origin}${UsageRoutes.summary}?includeQuotas=0`, { headers: operator });
+      expect(await fast.json()).toMatchObject({ quotas: [], totals: { turns: 0 } });
+      expect(readRateLimits).not.toHaveBeenCalled();
+      expect(workspaces).not.toHaveBeenCalled();
 
       const caller = new AbortController();
       const disconnected = host.usage.getSummary("30d", { source: "ramulus", refresh: true, signal: caller.signal });
-      await started;
-      expect(readRateLimits).toHaveBeenCalledTimes(1);
-      caller.abort();
-      await expect(disconnected).rejects.toThrow();
-
-      const reads = [
-        host.usage.getSummary("30d", { source: "ramulus", refresh: true }),
-        host.usage.getSummary("30d", { source: "ramulus" }),
-      ];
       try {
-        await Promise.resolve();
+        await vi.waitFor(() => expect(readRateLimits).toHaveBeenCalledTimes(1));
+        caller.abort();
+        await expect(disconnected).rejects.toThrow();
+
+        const reads = [
+          host.usage.getSummary("30d", { source: "ramulus", refresh: true }),
+          host.usage.getSummary("30d", { source: "ramulus" }),
+        ];
+        finish();
+        for (const result of await Promise.all(reads))
+          expect(result.quotas).toMatchObject([{ nativeAccountId: "quota-owner", readError: "unavailable" }]);
         expect(readRateLimits).toHaveBeenCalledTimes(1);
       } finally {
         finish();
         workspaces.mockRestore();
       }
-      await Promise.all(reads);
+    });
+
+    it("uses a fresh quota check for both the pool preview and the next dispatch, including recovery", async () => {
+      const adapter = createControlledAdapter("codex");
+      const { host, origin, operator } = await startHarness({
+        hostOptions: {
+          adapters: [adapter],
+          env: { RAMULUS_DISABLE_LOCAL_DISCOVERY: "1", RAMULUS_VAULT_FILE_ONLY: "1", PATH: "" },
+        },
+      });
+      const workspaceId = host.repo.workspaces()[0]!.id;
+      const profiles = await Promise.all(
+        ["First", "Second"].map((name) =>
+          host.profiles.create({ name, mode: "managed", executor: "codex", cloneBaseConfig: false }),
+        ),
+      );
+      const limits = (accountId: string, usedPercent: number) => ({
+        accountId,
+        updatedAt: Date.now(),
+        ordinaryUsageAllowed: true,
+        spendControlReached: false,
+        windows: [{ id: "hour", label: "Hour", usedPercent, resetsAt: null }],
+      });
+      host.repo.write(() => {
+        for (const profile of profiles)
+          host.repo.saveAgentProfile({
+            ...profile,
+            lastAccountSummary: {
+              id: profile.id,
+              provider: "openai",
+              source: "isolated_profile",
+              authKind: "subscription_oauth",
+              status: "active",
+              stableIdentity: true,
+              isActive: true,
+              organizationId: "team",
+              displayName: profile.name,
+              email: null,
+              plan: "Team",
+              orgOrWorkspace: null,
+              endpoint: null,
+              expiresAt: null,
+              rateLimits: limits(profile.id, 61),
+            },
+          });
+      });
+      const pool = host.accountPools.create({
+        executor: "codex",
+        name: "Quota dispatch",
+        strategy: "priority",
+        members: profiles.map((profile, priority) => ({
+          priority,
+          target: { kind: "isolated_profile", profileId: profile.id },
+        })),
+      });
+      let used = 100;
+      adapter.auth = {
+        readRateLimits: async (env) => {
+          const profile = profiles.find((candidate) => candidate.directory === env.CODEX_HOME);
+          return profile ? limits(profile.id, profile === profiles[0] ? used : 61) : null;
+        },
+      };
+      const events = vi.spyOn(host.repo, "emitProfilesUpdated");
+      for (const [index, expected] of [profiles[1]!, profiles[0]!].entries()) {
+        const beforeRead = host.repo.lastSeq();
+        const response = await fetch(`${origin}${UsageRoutes.quotas}?refresh=1`, { headers: operator });
+        expect(response.status).toBe(200);
+        const publishedAt = host.repo.eventsSince(beforeRead).find((e) => e.type === "profiles.updated");
+        expect(publishedAt).toMatchObject({ quotaObservation: true });
+        expect(Number(response.headers.get("x-ramulus-seq"))).toBeGreaterThanOrEqual(publishedAt!.seq);
+        expect(await response.json()).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              profileId: profiles[0]!.id,
+              windows: [expect.objectContaining({ usedPercent: used })],
+            }),
+          ]),
+        );
+        const published = host.repo.agentProfiles();
+        const preview = previewAccountPool(pool, {
+          now: Date.now(),
+          workspaceId,
+          profile: (id) => published.find((profile) => profile.id === id),
+          credential: () => null,
+        });
+        expect(preview.selected?.targetKey).toBe(`profile:${expected.id}`);
+        expect(events).toHaveBeenCalledTimes(index + 1);
+        const receipt = await executeCommand(host, {
+          type: "agent.create",
+          commandId: `quota-dispatch-${index}`,
+          workspaceId,
+          executor: "codex",
+          model: null,
+          effort: null,
+          permissionMode: "ask",
+          parentId: null,
+          authBindingOverride: { kind: "account_pool", poolId: pool.id },
+          text: "Check allocation",
+          mentions: [],
+        });
+        expect(receipt.status).toBe("accepted");
+        await vi.waitFor(() => expect(adapter.sessions[index]?.sent).toHaveLength(1));
+        expect(adapter.sessions[index]?.options.env?.CODEX_HOME).toBe(expected.directory);
+        adapter.sessions[index]!.emit({ type: "turn.done", status: "completed", message: null });
+        used = 12;
+      }
     });
 
     it("estimates cost for unpriced turns, merges native CLI telemetry without double-counting, and respects workspace grants", async () => {
@@ -856,7 +1417,7 @@ describe("Wave 5 Host Backend", () => {
           contextWindow: 1_048_576,
         });
 
-        // 2. Context-only fallback when an older ACP agent never emits PromptResponse.usage
+        // 2. Older ACP agents may only report window occupancy. Keep it out of turn I/O.
         const createdFallback = await executeCommand(cmdCtx, {
           commandId: "cmd-agy-usage-fallback",
           type: "agent.create",
@@ -883,11 +1444,13 @@ describe("Wave 5 Host Backend", () => {
         });
         sess2.emit({ type: "turn.done", status: "completed", message: null });
         await vi.waitFor(() => expect(h.host.repo.agent(fallbackAgentId)?.state).toBe("idle"));
-        expect(h.host.repo.turns(fallbackAgentId)[0]?.usage).toMatchObject({
-          inputTokens: 12_000,
-          outputTokens: 0,
+        expect(h.host.repo.agent(fallbackAgentId)?.lastContextUsage).toMatchObject({
+          contextTokens: 12_000,
+          breakdownAvailable: false,
           costUsd: 0.02,
         });
+        expect(h.host.repo.turns(fallbackAgentId)[0]?.usage).toBeFalsy();
+        expect(h.host.repo.turnUsageForAgent(fallbackAgentId)).toEqual([]);
 
         // 3. Legacy pre-fix agy session in host.db (out=0, cache=0, cost=null) gets cleanly upgraded
         //    from native agy transcript in `all` mode, while fresh rich session deduplicates native log.
@@ -975,11 +1538,10 @@ describe("Wave 5 Host Backend", () => {
 
         const summary = await h.host.usage.getSummary("30d", { source: "all", refresh: true });
         // Expect: fresh Ramulus turn (12,054,748 in / 52,654 out / 11,909,372 cache / 38,000 reasoning)
-        //       + fallback Ramulus turn (12,000 in / 0 out)
         //       + legacy upgraded from native transcript (600,000 in / 6,500 out / 500,000 cache)
         //       with fresh native transcript deduplicated (not double-counted!).
-        expect(summary.totals.turns).toBe(3);
-        expect(summary.totals.inputTokens).toBe(12_054_748 + 12_000 + 600_000);
+        expect(summary.totals.turns).toBe(2);
+        expect(summary.totals.inputTokens).toBe(12_054_748 + 600_000);
         expect(summary.totals.outputTokens).toBe(52_654 + 6_500);
         expect(summary.totals.cacheReadTokens).toBe(11_909_372 + 500_000);
         expect(summary.totals.reasoningTokens).toBe(38_000);
@@ -1089,6 +1651,17 @@ describe("Wave 5 Host Backend", () => {
           ],
         },
       ];
+      const beforeCount = h.host.repo.agentCount();
+      const preview = await fetch(h.origin + DataPortabilityRoutes.previewChats, {
+        method: "POST",
+        headers: { ...h.operator, "content-type": "application/json" },
+        body: JSON.stringify({ source: "claude", jsonText: JSON.stringify(claudeExport) }),
+      });
+      expect(preview.status).toBe(200);
+      const parsed = await preview.json();
+      expect(parsed).toMatchObject({ conversations: 1, messages: 2 });
+      expect(JSON.stringify(parsed)).not.toContain("Ownership");
+      expect(h.host.repo.agentCount()).toBe(beforeCount);
       const clRes = await fetch(h.origin + DataPortabilityRoutes.importChats, {
         method: "POST",
         headers: { ...h.operator, "content-type": "application/json" },
@@ -1189,6 +1762,69 @@ describe("Wave 5 Host Backend", () => {
       });
       expect(secondRestore.restored).toEqual({ preferencesRestored: false, budgetRestored: false });
       expect(settingsWrites).toHaveBeenCalledTimes(1);
+    });
+
+    it("checks the reviewed destination, keeps later writes and strips prior Hook approvals on overwrite", async () => {
+      const from = await startHarness();
+      const to = await startHarness();
+      const hook = {
+        kind: "hook" as const,
+        event: "before-tool" as const,
+        matcher: "Shell",
+        timeout: 10,
+        name: "test",
+        command: "printf updated",
+      };
+      const skill = { kind: "skill" as const, name: "backup-demo", description: "Demo", text: "incoming" };
+      const now = Date.now();
+      from.host.repo.write(() => {
+        from.host.repo.saveLibraryEntry({ id: "hook-a", createdAt: now, revision: 1, resource: hook, targets: [] });
+        from.host.repo.saveLibraryEntry({ id: "skill-a", createdAt: now, revision: 1, resource: skill, targets: [] });
+      });
+      to.host.repo.write(() => {
+        to.host.repo.saveLibraryEntry({
+          id: "hook-b",
+          createdAt: now,
+          revision: 1,
+          resource: { ...hook, command: "printf old" },
+          targets: [{ workspaceId: null, executor: "codex" }],
+        });
+        to.host.repo.saveLibraryEntry({
+          id: "skill-b",
+          createdAt: now,
+          revision: 1,
+          resource: { ...skill, text: "local" },
+          targets: [],
+        });
+      });
+      const local = to.host.skillStore.syncFromResource({ ...skill, text: "local" }).dirPath;
+      const path = join(local, "SKILL.md");
+      const untouched = join(local, "untouched.md");
+      writeFileSync(untouched, "unrelated user file");
+      const passphrase = "fixture-backup-passphrase";
+      const { archiveBase64 } = await from.host.dataPortability.exportBackup({ passphrase });
+      const body = { archiveBase64, passphrase, mergeMode: "overwrite_settings" as const };
+      const review = await to.host.dataPortability.previewRestore(body);
+      expect(review).toMatchObject({ verified: true, replaced: 2, untargetedHooks: 1, skillDirectories: 1 });
+      expect(JSON.stringify(review)).not.toMatch(/printf|incoming|fixture-backup/);
+      expect(to.host.repo.libraryEntry("hook-b")?.targets).toHaveLength(1);
+      writeFileSync(path, "later");
+      await expect(to.host.dataPortability.restoreReviewed(body, review.version)).rejects.toMatchObject({
+        code: "command_conflict",
+      });
+      expect(readFileSync(path, "utf8")).toBe("later");
+      const current = await to.host.dataPortability.previewRestore(body);
+      const fail = vi.spyOn(to.host.repo, "saveLibraryEntry").mockImplementationOnce(() => {
+        throw new Error("restore failed");
+      });
+      await expect(to.host.dataPortability.restoreReviewed(body, current.version)).rejects.toThrow("restore failed");
+      fail.mockRestore();
+      expect(readFileSync(path, "utf8")).toBe("later");
+      expect(to.host.repo.libraryEntry("hook-b")?.targets).toHaveLength(1);
+      await to.host.dataPortability.restoreReviewed(body, current.version);
+      expect(to.host.repo.libraryEntry("hook-b")?.targets).toEqual([]);
+      expect(readFileSync(path, "utf8")).toContain("incoming");
+      expect(readFileSync(untouched, "utf8")).toBe("unrelated user file");
     });
 
     it("bounds concurrent archive work and releases the slot after a failed restore", async () => {
@@ -1511,6 +2147,63 @@ describe("Wave 5 Host Backend", () => {
   });
 
   describe("7. HTTP route access boundaries", () => {
+    it("binds quota reads and deliberate rechecks to the live human grant", async () => {
+      const h = await startHarness();
+      const headersFor = async (operate: boolean) => {
+        const invite = h.host.devices.issue({
+          scope: "selected_workspaces",
+          workspaceIds: [h.host.repo.workspaces()[0]!.id],
+          capabilities: operate ? ["read", "operate"] : ["read"],
+          relay: false,
+        });
+        const token = await redeemDevice(h.host.devices, invite, "Quota fixture");
+        return {
+          authorization: `Ramulus-Device ${token}`,
+          "x-ramulus-host": h.host.hostId,
+          "x-ramulus-epoch": h.host.identity.identity.dataEpoch,
+          "content-type": "application/json",
+        };
+      };
+      const reader = await headersFor(false);
+      const writer = await headersFor(true);
+      const quotas = vi.spyOn(h.host.usage, "getQuotas").mockResolvedValue([]);
+      const summary = vi.spyOn(h.host.usage, "getSummary");
+      const recheck = vi.spyOn(h.host.usage, "recheckGatewayQuota").mockResolvedValue("requested");
+      const selection = { gatewayKey: "gateway", quotaId: "one", recheckId: "approval" };
+      const post = (headers: Record<string, string>, body: unknown = selection) =>
+        fetch(h.origin + UsageRoutes.recheckQuota, { headers, method: "POST", body: JSON.stringify(body) });
+      for (const headers of [reader, writer]) {
+        expect((await fetch(h.origin + UsageRoutes.quotas, { headers })).status).toBe(200);
+        expect((await fetch(`${h.origin}${UsageRoutes.summary}?includeQuotas=0`, { headers })).status).toBe(200);
+        const options = summary.mock.calls.at(-1)?.[1];
+        const key = quotas.mock.calls.at(-1)?.[2];
+        expect(key).toBeTruthy();
+        expect(options?.quotaAuthorizationKey).toBe(key);
+        expect(options?.allowQuotaRecheck).toBe(headers === writer);
+        expect(quotas.mock.calls.at(-1)?.[3]).toBe(headers === writer);
+        expect(options?.allowedWorkspaceIds?.size).toBe(1);
+      }
+      expect(quotas.mock.calls[0]?.[2]).not.toBe(quotas.mock.calls[1]?.[2]);
+      expect((await post(reader)).status).toBe(403);
+      expect((await post(writer, { ...selection, provider: "forged" })).status).toBe(400);
+      expect(recheck).not.toHaveBeenCalled();
+      expect(await (await post(writer)).json()).toEqual({ status: "requested" });
+      expect(recheck.mock.calls[0]?.[2]).toBe(quotas.mock.calls[1]?.[2]);
+      const grant = h.host.devices.check(writer.authorization, false)!;
+      recheck.mockImplementationOnce(async (request) => {
+        expect(await request.authorize(selection.gatewayKey, undefined)).toBe(true);
+        h.host.devices.revoke(grant.id);
+        expect(await request.authorize(selection.gatewayKey, undefined)).toBe(false);
+        return "requested";
+      });
+      expect((await post(writer)).status).toBe(403);
+      quotas.mockImplementationOnce(async () => {
+        h.host.devices.revoke(h.host.devices.check(reader.authorization, false)!.id);
+        return [];
+      });
+      expect((await fetch(h.origin + UsageRoutes.quotas, { headers: reader })).status).toBe(403);
+    });
+
     it("returns 404 for removed personalization routes", async () => {
       const h = await startHarness();
       const project = h.host.repo.projects().find((p) => p.personal)!;

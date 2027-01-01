@@ -1,4 +1,4 @@
-import { findGitCloneProgress, newCommandId } from "@ramulus/client";
+import { findGitCloneProgress, HostRequestError, newCommandId } from "@ramulus/client";
 import type {
   LibraryEntry,
   LibraryPluginEntry,
@@ -6,34 +6,42 @@ import type {
   MarketPluginItem,
   NativeInventorySnapshot,
   NativePluginInventoryItem,
+  PluginChange,
+  PluginImpact,
 } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useHostResource } from "../../model/use-host-resource.ts";
+import { pluginPreview, storeBuild } from "../../plugins/channel.ts";
 import { useShell } from "../../shell/context.ts";
 import { CloneProgressCard } from "../../ui/CloneProgressCard.tsx";
-import { EmptyState } from "../../ui/EmptyState.tsx";
 import { useOverlays } from "../../ui/overlays.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { WizardOptionCard, WizardOptionGroup } from "../../ui/Wizard.tsx";
+import { openLibraryPluginCatalog } from "../../workbench/model/plugin-workspace.ts";
 import { isNativePluginManaged, useUnmanagedNativeSummary } from "./bring-in.ts";
 import { useInitialCatalog } from "./InitialTargets.tsx";
 import { LibraryItemIcon, libraryEntryIconProps } from "./LibraryItemIcon.tsx";
+import { PluginComponents, pluginApprovals, pluginAvailable } from "./PluginComponents.tsx";
 import { AgentSourceCluster, LibraryTopChrome, type NativeStatusSummary, useLibraryScope } from "./shared.tsx";
-import { TargetSelection } from "./TargetSelection.tsx";
-import { targetEligibility } from "./target-catalog.ts";
+import { TargetSelection, useLibraryEntries, useLibraryOwner, useTargetCatalog } from "./TargetSelection.tsx";
+import { pluginSkillDeliveries, targetEligibility } from "./target-catalog.ts";
 
 function PluginImportModal({ onDone, close }: { onDone: () => void; close: () => void }) {
   const t = useT();
   const locale = useLocale();
   const api = useShell();
   const host = useHostStore();
-  const { catalog, status, initialAgent } = useInitialCatalog();
+  const { catalog, status, initialAgent, workspaceId, workspaceName } = useInitialCatalog();
   const [executors, setExecutors] = useState<string[]>(() =>
     initialAgent && catalog.has(initialAgent) ? [initialAgent] : [],
   );
-  const valid = executors.length > 0 && executors.every((id) => !targetEligibility(catalog.get(id)));
+  const valid =
+    (!workspaceId || !!status?.supportsScopedPlugins) &&
+    executors.length > 0 &&
+    executors.every((id) => !targetEligibility(catalog.get(id)));
   const gitCloneProgress = useHostTree((s) => s.gitCloneProgress);
   const [tab, setTab] = useState<"source" | "market">("source");
   const [sourceInput, setSourceInput] = useState("");
@@ -68,18 +76,18 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
     setLoadingMarket(true);
     try {
       setMarket(await host.client.libraryPluginsMarket());
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } catch {
+      api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
     } finally {
       setLoadingMarket(false);
     }
-  }, [host.client, api.overlays]);
+  }, [host.client, api.overlays, t]);
 
   useEffect(() => {
     if (tab === "market" && market.length === 0) void loadMarket();
   }, [tab, market.length, loadMarket]);
 
-  const runProbe = async (overrideSource?: string) => {
+  const runProbe = async (overrideSource?: string, onlyName?: string) => {
     const src = (overrideSource ?? sourceInput).trim();
     if (!host.client.libraryPluginsProbe || !src) return;
     const opId = `gitcl-${newCommandId()}`;
@@ -92,12 +100,16 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
     try {
       const res = await host.client.libraryPluginsProbe(src, { operationId: opId, signal: ac.signal });
       setProbe(res);
-      setSelectedNames(new Set(res.candidates.filter((c) => !c.alreadyInstalled).map((c) => c.name)));
-    } catch (err) {
+      setSelectedNames(
+        new Set(
+          res.candidates.filter((c) => pluginAvailable(c) && (!onlyName || c.name === onlyName)).map((c) => c.name),
+        ),
+      );
+    } catch {
       if (ac.signal.aborted) {
         api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
       } else {
-        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+        api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
       }
     } finally {
       if (activeAbortRef.current === ac) activeAbortRef.current = null;
@@ -110,6 +122,15 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
   const installProbed = async () => {
     if (!valid || !host.client.libraryPluginsInstall || !probe || selectedNames.size === 0) return;
     const src = sourceInput.trim();
+    const reviewVersions = pluginApprovals(probe.candidates, selectedNames, executors);
+    if (probe.candidates.some((c) => selectedNames.has(c.name) && !pluginAvailable(c, executors))) {
+      api.overlays.toast(t("library.component.unsuitable"), { kind: "err" });
+      return;
+    }
+    if (!reviewVersions || src !== probe.source) {
+      api.overlays.toast(t("library.organize.unconfirmed"), { kind: "err" });
+      return;
+    }
     const opId = `gitcl-${newCommandId()}`;
     const ac = new AbortController();
     activeAbortRef.current = ac;
@@ -121,23 +142,30 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
         {
           source: src,
           names: [...selectedNames],
+          reviewVersions,
+          ...(workspaceId ? { workspaceId } : {}),
           executors,
-          replaceExisting: true,
+          replaceExisting: false,
           operationId: opId,
         },
         ac.signal,
       );
-      api.overlays.toast(
-        t("library.plugins.installed", { name: res.installed.map((p) => p.name).join(", ") || probe.label }),
-        { kind: "ok" },
-      );
+      if (!res.installed.length) {
+        api.overlays.toast(t("library.market.alreadyInstalled", { name: res.skipped.join(", ") || probe.label }), {
+          kind: "info",
+        });
+        return;
+      }
+      api.overlays.toast(t("library.plugins.installed", { name: res.installed.map((p) => p.name).join(", ") }), {
+        kind: "ok",
+      });
       onDone();
       close();
-    } catch (err) {
+    } catch {
       if (ac.signal.aborted) {
         api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
       } else {
-        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+        api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
       }
     } finally {
       if (activeAbortRef.current === ac) activeAbortRef.current = null;
@@ -148,33 +176,9 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
   };
 
   const installMarketItem = async (item: MarketPluginItem) => {
-    if (!valid || !host.client.libraryPluginsInstall) return;
-    const opId = `gitcl-${newCommandId()}`;
-    const ac = new AbortController();
-    activeAbortRef.current = ac;
-    setInstalling(item.id);
-    setCancellingOp(false);
-    setActiveOp({ id: opId, label: item.source, startedAt: Date.now() });
-    try {
-      const res = await host.client.libraryPluginsInstall(
-        { source: item.source, names: [item.name], operationId: opId, executors },
-        ac.signal,
-      );
-      api.overlays.toast(t("library.plugins.installed", { name: res.installed[0]?.name ?? item.name }), { kind: "ok" });
-      onDone();
-      void loadMarket();
-    } catch (err) {
-      if (ac.signal.aborted) {
-        api.overlays.toast(t("clone.cancelledNotice"), { kind: "info" });
-      } else {
-        api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-      }
-    } finally {
-      if (activeAbortRef.current === ac) activeAbortRef.current = null;
-      setInstalling(null);
-      setActiveOp(null);
-      setCancellingOp(false);
-    }
+    setTab("source");
+    setSourceInput(item.source);
+    await runProbe(item.source, item.name);
   };
 
   const activeCloneProgress = findGitCloneProgress(gitCloneProgress, activeOp?.id);
@@ -208,7 +212,7 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
 
       <div className="lib-modal-scroll">
         <div className="lib-initial-targets">
-          <span className="lbl">{valid ? t("library.scope.global") : t("library.market.pluginScope")}</span>
+          <span className="lbl">{workspaceId ? workspaceName : t("library.scope.global")}</span>
           <TargetSelection
             label={t("library.byAgent.agentsAria")}
             executors={Array.from(new Set([...catalog.keys(), ...executors]))}
@@ -289,7 +293,8 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
                       cand.counts.mcp +
                       cand.counts.hooks +
                       cand.counts.profiles +
-                      cand.counts.instructions;
+                      cand.counts.instructions +
+                      (cand.counts.commands ?? 0);
                     const selected = selectedNames.has(cand.name);
                     return (
                       <WizardOptionCard
@@ -308,7 +313,13 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
                           />
                         }
                         title={`${cand.title} (${cand.format})`}
-                        description={cand.description || cand.subpath}
+                        description={
+                          <>
+                            <span>{cand.description || cand.subpath}</span>
+                            <PluginComponents components={cand.components} executors={executors} />
+                          </>
+                        }
+                        disabled={!pluginAvailable(cand)}
                         badge={cand.alreadyInstalled ? t("library.nativeSync.inLibraryTag") : undefined}
                         meta={t("library.plugins.itemsCount", { count: total })}
                         onSelect={() =>
@@ -328,7 +339,9 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
           </div>
         ) : (
           <div className="lib-market-grid">
-            {loadingMarket && market.length === 0 ? <p className="empty-note">{t("library.loading")}</p> : null}
+            {loadingMarket && market.length === 0 ? (
+              <SurfacePending variant="lines" labelKey="library.loading" />
+            ) : null}
             {market.map((item) => {
               const title = locale === "zh-CN" && item.titleZh ? item.titleZh : item.title;
               const desc = locale === "zh-CN" && item.descriptionZh ? item.descriptionZh : item.description;
@@ -399,7 +412,7 @@ function PluginImportModal({ onDone, close }: { onDone: () => void; close: () =>
   );
 }
 
-function sectionForEntryKind(kind: LibraryEntry["resource"]["kind"]): string {
+function sectionForEntryKind(kind: LibraryEntry["resource"]["kind"]) {
   switch (kind) {
     case "skill":
       return "skills";
@@ -416,7 +429,76 @@ function sectionForEntryKind(kind: LibraryEntry["resource"]["kind"]): string {
   }
 }
 
+function PluginChangeSummary({
+  impact,
+  entry,
+  scope,
+}: {
+  impact: PluginImpact;
+  entry: LibraryPluginEntry;
+  scope: string;
+}) {
+  const t = useT();
+  const { changes, commandChanges } = impact;
+  return (
+    <div className="lib-plugin-review">
+      <div className="lib-plugin-review-head">
+        <strong>{impact.name}</strong>
+        {impact.before || impact.after ? (
+          <span className="mono">
+            {impact.before}
+            {impact.before && impact.after && impact.before !== impact.after ? " → " : ""}
+            {impact.before !== impact.after ? impact.after : null}
+          </span>
+        ) : null}
+      </div>
+      <span>{[scope, ...(entry.executors ?? [])].join(" · ")}</span>
+      {impact.bundleEdited ? <span className="plugin-warning">{t("plugins.reviewLocal")}</span> : null}
+      {changes.length || commandChanges?.length ? (
+        <ul>
+          {changes.map((change, index) => (
+            <li key={change.id ?? index}>
+              <span>
+                <strong>{change.name}</strong>
+                <span className="dim">{t(`library.section.short.${sectionForEntryKind(change.kind)}`)}</span>
+              </span>
+              <span>
+                {t(`library.component.${change.action}`)}
+                {change.edited ? <strong className="plugin-warning">{t("plugins.reviewLocal")}</strong> : null}
+                {change.approvalReset ? <strong className="plugin-warning">{t("plugins.reviewReset")}</strong> : null}
+              </span>
+            </li>
+          ))}
+          {commandChanges?.map((change) => (
+            <li key={`command:${change.name}`}>
+              <strong>/{change.name}</strong>
+              <span>
+                {t(`library.component.${change.action}`)}
+                {change.edited ? <strong className="plugin-warning">{t("plugins.reviewLocal")}</strong> : null}
+              </span>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <PluginComponents components={entry.components} />
+      {impact.nativeSync ? <span>{t("plugins.reviewSync")}</span> : null}
+    </div>
+  );
+}
+
 /** Dedicated Plugins Library page managing Claude Code, Codex, and Pi plugin bundles. */
+export function LibraryPluginLink() {
+  const api = useShell();
+  const t = useT();
+  const { primary } = useLibraryOwner();
+  if (!pluginPreview) return null;
+  return (
+    <button type="button" className="btn sm" onClick={() => openLibraryPluginCatalog(api, primary)}>
+      <Icon name="puzzle" cls="sm" /> {t("plugins.workspace")} <Icon name="arrowR" cls="sm" />
+    </button>
+  );
+}
+
 export function PluginsSection({
   title,
   nativeStatus,
@@ -434,20 +516,24 @@ export function PluginsSection({
   const host = useHostStore();
   const overlays = useOverlays();
   const scope = useLibraryScope();
-  const library = useHostTree((s) => s.library);
+  const library = useLibraryEntries(null);
+  const workspaces = useHostTree((s) => s.workspaces);
   const [busyName, setBusyName] = useState<string | null>(null);
   const [expandedPlugin, setExpandedPlugin] = useState<string | null>(null);
   const [query, setQuery] = useState("");
   const unmanagedSummary = useUnmanagedNativeSummary();
+  const { primary } = useLibraryOwner();
+  const targets = useTargetCatalog(nativeStatus?.full);
 
-  const pluginsFn = host.client.libraryPlugins;
+  const pluginScopeBlocked = !scope.isGlobal && !nativeStatus?.full?.supportsScopedPlugins;
+  const pluginsFn = storeBuild ? undefined : host.client.libraryPlugins;
   const pluginsRes = useHostResource<LibraryPluginEntry[]>(
     host,
     pluginsFn ? "library:plugins" : null,
     (signal) => (pluginsFn ? pluginsFn(signal) : Promise.resolve([])),
     { staleTimeMs: 30_000, tags: ["library:plugins"], enabled: Boolean(pluginsFn) },
   );
-  const invFn = host.client.libraryNativeInventory;
+  const invFn = storeBuild ? undefined : host.client.libraryNativeInventory;
   const invRes = useHostResource<NativeInventorySnapshot>(
     host,
     invFn ? "library:nativeInventory" : null,
@@ -489,6 +575,15 @@ export function PluginsSection({
     }));
   };
 
+  if (storeBuild)
+    return (
+      <section className="doc library-page">
+        <div className="head-row">
+          <h1>{title}</h1>
+          <LibraryPluginLink />
+        </div>
+      </section>
+    );
   const jumpToPluginItem = (entry: LibraryEntry) => {
     const sec = sectionForEntryKind(entry.resource.kind);
     api.ui.getState().set((s) => ({
@@ -514,8 +609,8 @@ export function PluginsSection({
       api.overlays.toast(t("library.plugins.installed", { name: res.installed[0]?.name ?? np.name }), { kind: "ok" });
       await loadAll();
       onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+    } catch {
+      api.overlays.toast(t("plugins.unavailable"), { kind: "err" });
     } finally {
       setBusyName(null);
     }
@@ -536,8 +631,8 @@ export function PluginsSection({
         try {
           const res = await host.client.libraryPluginsInstall({ source: np.importSource, executors: [np.format] });
           count += res.installed.length;
-        } catch (err) {
-          errors.push(`${np.name}: ${err instanceof Error ? err.message : String(err)}`);
+        } catch {
+          errors.push(`${np.name} · ${t("library.plugins.importFailed")}`);
         }
       }
       if (count > 0) {
@@ -568,52 +663,99 @@ export function PluginsSection({
     );
   };
 
-  const togglePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginToggle) return;
-    setBusyName(p.name);
+  const changePlugin = async (p: LibraryPluginEntry, action: PluginChange["action"]) => {
+    if (busyName !== null) return;
+    const remove = action === "remove";
+    const update = action === "update";
+    if (update && !p.generation) return;
+    setBusyName((remove ? "rm:" : update ? "upd:" : "") + p.name);
+    let submitted = false;
+    let delivery: PluginImpact["delivery"];
     try {
-      await host.client.libraryPluginToggle(p.name, !p.disabled);
-      await loadAll();
-      onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+      // A stale or declined review must never fall back to a legacy write.
+      if (!remove || p.generation || p.components || nativeStatus?.full?.supportsScopedPlugins) {
+        const review = host.client.libraryPluginChange;
+        if (!review) {
+          api.overlays.toast(t("library.organize.upgrade"), { kind: "info" });
+          return;
+        }
+        const input = { name: p.name, action };
+        const impact = await review(input);
+        if (impact.status === "unchanged") {
+          await loadAll();
+          api.overlays.toast(t("updater.upToDate"), { kind: "ok" });
+          return;
+        }
+        if (impact.name !== p.name || impact.action !== action || impact.status !== "preview") {
+          api.overlays.toast(t("plugins.reviewStale"), { kind: "err" });
+          return;
+        }
+        const replaceLocal =
+          (update || remove) &&
+          (impact.bundleEdited || [...impact.changes, ...(impact.commandChanges ?? [])].some((c) => c.edited));
+        const scopeLabel = p.workspaceId
+          ? (workspaces.find((w) => w.id === p.workspaceId || w.id.endsWith(`~${p.workspaceId}`))?.name ??
+            p.workspaceId)
+          : t("library.scope.global");
+        const ok = await overlays.confirm({
+          title: t(remove ? "plugins.reviewRemoval" : update ? "plugins.reviewUpdate" : "library.component.review"),
+          body: <PluginChangeSummary impact={impact} entry={p} scope={scopeLabel} />,
+          danger: remove || replaceLocal,
+          ok: replaceLocal
+            ? t(remove ? "plugins.reviewDelete" : "plugins.reviewReplace")
+            : t(`library.component.${action}`),
+        });
+        if (!ok) return;
+        submitted = true;
+        const result = await review({ ...input, version: impact.version, replaceLocal });
+        if (
+          result.name !== p.name ||
+          result.action !== action ||
+          result.version !== impact.version ||
+          result.status !== "applied"
+        ) {
+          api.overlays.toast(t("plugins.reviewStale"), { kind: "err" });
+          return;
+        }
+        delivery = result.delivery;
+      } else {
+        // Only an explicit uninstall is safe on a Host without package review.
+        if (!host.client.libraryPluginRemove) return;
+        if (!(await overlays.confirm({ title: t("library.remove"), body: p.name, danger: true }))) return;
+        submitted = true;
+        await host.client.libraryPluginRemove(p.name);
+      }
+      if (delivery) {
+        api.overlays.toast(t(delivery === "pending" ? "plugins.filesPending" : "plugins.filesBlocked"), {
+          kind: delivery === "pending" ? "info" : "err",
+        });
+        return;
+      }
+      api.overlays.toast(
+        update || remove
+          ? t(remove ? "library.plugins.removed" : "library.plugins.updated", { name: p.name })
+          : t("set.saved"),
+        {
+          kind: "ok",
+        },
+      );
+    } catch (error) {
+      const stale = error instanceof HostRequestError && error.code === "command_conflict";
+      api.overlays.toast(
+        t(
+          stale
+            ? "plugins.reviewStale"
+            : update && p.recovery === "needsRepair"
+              ? "plugins.bundleRepairFailed"
+              : "plugins.unavailable",
+        ),
+        { kind: "err" },
+      );
     } finally {
-      setBusyName(null);
-    }
-  };
-
-  const updatePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginUpdate) return;
-    setBusyName(`upd:${p.name}`);
-    try {
-      await host.client.libraryPluginUpdate(p.name);
-      api.overlays.toast(t("library.plugins.updated", { name: p.name }), { kind: "ok" });
-      await loadAll();
-      onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
-      setBusyName(null);
-    }
-  };
-
-  const removePlugin = async (p: LibraryPluginEntry) => {
-    if (!host.client.libraryPluginRemove) return;
-    const ok = await overlays.confirm({
-      title: t("library.remove"),
-      body: p.name,
-      danger: true,
-    });
-    if (!ok) return;
-    setBusyName(`rm:${p.name}`);
-    try {
-      await host.client.libraryPluginRemove(p.name);
-      api.overlays.toast(t("library.plugins.removed", { name: p.name }), { kind: "ok" });
-      await loadAll();
-      onRefreshNative();
-    } catch (err) {
-      api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
-    } finally {
+      if (submitted) {
+        await loadAll();
+        onRefreshNative();
+      }
       setBusyName(null);
     }
   };
@@ -628,37 +770,12 @@ export function PluginsSection({
       <div className="head-row">
         <div className="lib-head-title-group">
           <h1>{title}</h1>
-          {plugins.length > 0 ? <span className="orch-pill is-muted num">{plugins.length}</span> : null}
-          {nativePlugins.length > 0 ? (
-            <span className="orch-pill is-muted lib-header-hint-pill">
-              {t("library.count.discoveredHint", { count: nativePlugins.length })}
-            </span>
-          ) : null}
-        </div>
-        <div className="acts">
-          <button type="button" className="btn sm" onClick={openPluginsMarket}>
-            <Icon name="globe" cls="xs" />
-            <span>{t("library.section.market")}</span>
-          </button>
-          <button type="button" className="btn primary" onClick={openImport} disabled={!scope.isGlobal}>
-            <Icon name="plus" cls="sm" />
-            <span>{t("library.plugins.import")}</span>
-          </button>
         </div>
       </div>
-
-      {!scope.isGlobal ? (
-        <div className="notice" role="status">
-          {t("library.market.pluginScope")}{" "}
-          <button type="button" className="btn xs" onClick={() => scope.setScope("global")}>
-            {t("library.scope.global")}
-          </button>
-        </div>
-      ) : null}
       <LibraryTopChrome
         query={query}
         onQueryChange={setQuery}
-        showScope={false}
+        showScope
         nativeStatus={nativeStatus}
         unmanagedCount={unmanagedSummary.totalActionable}
         onOpenBringIn={() => onOpenNativeSync("inventory")}
@@ -666,16 +783,93 @@ export function PluginsSection({
         onOpenBackups={() => onOpenNativeSync("conflicts")}
       />
 
+      <LibraryPluginLink />
+      <section className="lib-empty-compact" aria-label={t("library.plugins.agentBundles")}>
+        <div className="lib-empty-compact-lead">
+          <span className="library-tile" aria-hidden="true">
+            <Icon name="puzzle" cls="sm" />
+          </span>
+          <div className="lib-empty-compact-copy">
+            <div className="lib-inline-title">
+              <strong>{t("library.plugins.agentBundles")}</strong>
+              {plugins.length > 0 ? <span className="orch-pill is-muted num">{plugins.length}</span> : null}
+              {nativePlugins.length > 0 ? (
+                <span className="orch-pill is-muted lib-header-hint-pill">
+                  {t("library.count.discoveredHint", { count: nativePlugins.length })}
+                </span>
+              ) : null}
+            </div>
+            {!loading && !shown.length ? (
+              q ? (
+                <p>{t("library.noMatches")}</p>
+              ) : importableNativePlugins.length > 0 ? (
+                <p>{t("library.empty.foundTitle", { count: importableNativePlugins.length })}</p>
+              ) : (
+                <p>{t("library.plugins.emptyBody")}</p>
+              )
+            ) : null}
+          </div>
+        </div>
+        <div className="acts lib-empty-compact-acts">
+          {q && !shown.length ? (
+            <button type="button" className="btn sm" onClick={() => setQuery("")}>
+              {t("right.clearFilter")}
+            </button>
+          ) : null}
+          {!q && !plugins.length && importableNativePlugins.length > 0 ? (
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={busyName !== null || !scope.isGlobal}
+              onClick={() => void bringAllNativePlugins()}
+            >
+              {busyName === "native:all" ? <span className="spin" /> : <Icon name="importData" cls="xs" />}
+              <span>{t("library.found.emptyBringIn", { count: importableNativePlugins.length })}</span>
+            </button>
+          ) : null}
+          <button type="button" className="btn sm" onClick={openPluginsMarket}>
+            <Icon name="globe" cls="xs" />
+            <span>{t("library.section.market")}</span>
+          </button>
+          <button type="button" className="btn sm" onClick={openImport} disabled={pluginScopeBlocked}>
+            <Icon name="plus" cls="sm" />
+            <span>{t("library.plugins.import")}</span>
+          </button>
+        </div>
+      </section>
+      {pluginScopeBlocked ? (
+        <div className="notice" role="status">
+          {t("library.market.pluginScope")}{" "}
+          <button type="button" className="btn xs" onClick={() => scope.setScope("global")}>
+            {t("library.scope.global")}
+          </button>
+        </div>
+      ) : null}
+      {shown.some((p) => !p.generation && !p.delivery) ? (
+        <div className="notice" role="status">
+          {t("library.config.upgrade")}
+        </div>
+      ) : null}
       {loading && plugins.length === 0 ? (
-        <p className="empty-note">{t("library.loading")}</p>
+        <SurfacePending variant="lines" labelKey="library.loading" />
       ) : shown.length > 0 ? (
         <ul className="library-rows">
           {shown.map((p) => {
-            const total = p.counts.skills + p.counts.mcp + p.counts.hooks + p.counts.profiles + p.counts.instructions;
+            const total =
+              (p.counts.commands ?? 0) +
+              p.counts.skills +
+              p.counts.mcp +
+              p.counts.hooks +
+              p.counts.profiles +
+              p.counts.instructions;
             const bundledEntries = entriesByPlugin.get(p.name) ?? [];
             const expanded = expandedPlugin === p.name;
+            const deliveries = p.disabled
+              ? []
+              : [...pluginSkillDeliveries(bundledEntries, nativeStatus?.full, primary)];
             const countSummary = [
               p.description,
+              p.counts.commands ? t("library.component.commands", { count: p.counts.commands }) : null,
               p.counts.skills ? t("library.plugins.countSkills", { count: p.counts.skills }) : null,
               p.counts.mcp ? t("library.plugins.countMcp", { count: p.counts.mcp }) : null,
               p.counts.profiles ? t("library.plugins.countProfiles", { count: p.counts.profiles }) : null,
@@ -685,7 +879,10 @@ export function PluginsSection({
               .filter(Boolean)
               .join(" · ");
             return (
-              <li key={p.name} className={`lib-expandable-item${p.disabled ? " is-paused" : ""}`}>
+              <li
+                key={p.name}
+                className={`lib-expandable-item${p.disabled && p.recovery !== "needsRepair" ? " is-paused" : ""}`}
+              >
                 <div className="lib-expandable-row">
                   <div className="lib-row-lead">
                     <button
@@ -694,15 +891,15 @@ export function PluginsSection({
                       aria-checked={!p.disabled}
                       aria-label={p.title}
                       className={`switch lib-row-switch${!p.disabled ? " on" : ""}`}
-                      disabled={busyName !== null}
-                      onClick={() => void togglePlugin(p)}
+                      disabled={busyName !== null || (p.disabled && p.recovery === "needsRepair")}
+                      onClick={() => void changePlugin(p, p.disabled ? "enable" : "disable")}
                     />
                     <button
                       type="button"
                       className="library-entry"
-                      aria-expanded={bundledEntries.length > 0 ? expanded : undefined}
+                      aria-expanded={total > 0 ? expanded : undefined}
                       onClick={() => {
-                        if (bundledEntries.length > 0) setExpandedPlugin(expanded ? null : p.name);
+                        if (total > 0) setExpandedPlugin(expanded ? null : p.name);
                       }}
                     >
                       <LibraryItemIcon
@@ -730,11 +927,21 @@ export function PluginsSection({
                           ) : null}
                         </strong>
                         <small>{countSummary}</small>
+                        {p.recovery ? (
+                          <small className="lib-plugin-recovery" role="status">
+                            {t(p.recovery === "needsRepair" ? "plugins.bundleRepair" : "plugins.bundleRestored")}
+                          </small>
+                        ) : null}
+                        {p.delivery && p.recovery !== "needsRepair" ? (
+                          <small className="lib-plugin-recovery" role="status">
+                            {t(p.delivery === "pending" ? "plugins.filesPending" : "plugins.filesBlocked")}
+                          </small>
+                        ) : null}
                       </span>
                     </button>
                   </div>
                   <div className="acts lib-row-actions">
-                    {bundledEntries.length > 0 ? (
+                    {total > 0 ? (
                       <button
                         type="button"
                         className="btn xs ghost"
@@ -750,8 +957,8 @@ export function PluginsSection({
                     <button
                       type="button"
                       className="btn xs"
-                      disabled={busyName !== null}
-                      onClick={() => void updatePlugin(p)}
+                      disabled={busyName !== null || !p.generation}
+                      onClick={() => void changePlugin(p, "update")}
                     >
                       {busyName === `upd:${p.name}` ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
                       <span>{t("library.plugins.update")}</span>
@@ -761,19 +968,52 @@ export function PluginsSection({
                       className="btn xs ghost"
                       disabled={busyName !== null}
                       aria-label={t("library.remove")}
-                      onClick={() => void removePlugin(p)}
+                      onClick={() => void changePlugin(p, "remove")}
                     >
                       {busyName === `rm:${p.name}` ? <span className="spin" /> : <Icon name="trash" cls="xs" />}
                     </button>
                   </div>
                 </div>
 
-                {expanded && bundledEntries.length > 0 ? (
+                {deliveries.some(([, state]) => expanded || state !== "written") ? (
+                  <div className="lib-plugin-contents-list lib-plugin-deliveries">
+                    {deliveries.map(([key, state]) => {
+                      const name =
+                        key === "shared-agents" ? t("plugins.sharedFolder") : (targets.get(key)?.name ?? key);
+                      return (
+                        <button
+                          type="button"
+                          key={key}
+                          className="btn xs ghost"
+                          title={state === "waiting" || state === "written" ? t("library.delivery.session") : undefined}
+                          onClick={() => onOpenNativeSync(state === "conflict" ? "conflicts" : "sync")}
+                        >
+                          <Icon name={state === "written" ? "check" : "work"} cls="xs" />
+                          <bdi className="ell">{name}</bdi>
+                          <span>
+                            {t(
+                              state === "conflict"
+                                ? "library.delivery.reviewIssues"
+                                : state === "waiting"
+                                  ? "library.delivery.afterTurn"
+                                  : state === "pending"
+                                    ? "library.delivery.pending"
+                                    : "library.delivery.written",
+                            )}
+                          </span>
+                          <Icon name="chev" cls="xs" />
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
+                {expanded && total > 0 ? (
                   <div className="lib-detail-drawer lib-plugin-contents">
                     <div className="lib-subhead">
                       <span className="dim">{t("library.plugins.inspectContents")}</span>
-                      <span className="orch-pill is-muted num">{bundledEntries.length}</span>
+                      <span className="orch-pill is-muted num">{total}</span>
                     </div>
+                    <PluginComponents components={p.components} />
                     <div className="lib-plugin-contents-list">
                       {bundledEntries.map((entry) => (
                         <button
@@ -794,59 +1034,7 @@ export function PluginsSection({
             );
           })}
         </ul>
-      ) : !q && importableNativePlugins.length > 0 ? (
-        <div className="lib-empty-compact">
-          <div className="lib-empty-compact-lead">
-            <span className="library-tile" aria-hidden="true">
-              <Icon name="puzzle" cls="sm" />
-            </span>
-            <div className="lib-empty-compact-copy">
-              <strong>{t("library.empty.foundTitle", { count: importableNativePlugins.length })}</strong>
-              <p>{t("library.empty.foundBody")}</p>
-            </div>
-          </div>
-          <div className="acts lib-empty-compact-acts">
-            <button
-              type="button"
-              className="btn sm primary"
-              disabled={busyName !== null}
-              onClick={() => void bringAllNativePlugins()}
-            >
-              {busyName === "native:all" ? <span className="spin" /> : <Icon name="importData" cls="xs" />}
-              <span>{t("library.found.emptyBringIn", { count: importableNativePlugins.length })}</span>
-            </button>
-            <button type="button" className="btn sm" onClick={openPluginsMarket}>
-              <Icon name="globe" cls="xs" />
-              <span>{t("library.market.browseCta")}</span>
-            </button>
-            <button type="button" className="btn sm ghost" onClick={openImport}>
-              <Icon name="plus" cls="xs" />
-              <span>{t("library.plugins.import")}</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <EmptyState
-          surface="doc"
-          scene={q ? "search" : "library"}
-          title={q ? t("library.noMatches") : t("library.plugins.emptyTitle")}
-          body={q ? undefined : t("library.plugins.emptyBody")}
-          actions={
-            q ? (
-              <button type="button" className="btn sm" onClick={() => setQuery("")}>
-                {t("right.clearFilter")}
-              </button>
-            ) : (
-              <div className="acts">
-                <button type="button" className="btn primary" onClick={openImport}>
-                  <Icon name="plus" cls="sm" />
-                  <span>{t("library.plugins.import")}</span>
-                </button>
-              </div>
-            )
-          }
-        />
-      )}
+      ) : null}
 
       {nativePlugins.length > 0 ? (
         <section className="lib-found-section">

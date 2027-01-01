@@ -389,6 +389,33 @@ describe("ClientCacheStorage & MediaFetchScheduler", () => {
     cache2.close();
   });
 
+  it("claims a preopened Web cache once and releases it on version changes", async () => {
+    const fake = createFakeIndexedDb();
+    vi.stubGlobal("indexedDB", fake.indexedDB);
+    const name = "ramulus-tree-v1";
+    const db = {
+      name,
+      version: 1,
+      close: vi.fn(),
+      onversionchange: null as (() => void) | null,
+      transaction: vi.fn(() => {
+        throw Error("storage unavailable");
+      }),
+    };
+    const ready = new Map([[name, db]]);
+    vi.stubGlobal("__ramulusPreopenedCache", ready);
+    const cache = createClientCacheStorage();
+    expect(await cache.getTree("tree:web")).toBeNull();
+    expect(db.transaction).toHaveBeenCalledWith("trees", "readonly");
+    expect(ready.size).toBe(0);
+    expect(fake.getOpenCalls()).toBe(0);
+    db.onversionchange?.();
+    expect(db.close).toHaveBeenCalledOnce();
+    await cache.getTree("tree:web");
+    expect(fake.getOpenCalls()).toBe(1);
+    cache.close();
+  });
+
   it("recovers from transient openIdb() errors instead of permanently disabling IDB", async () => {
     const fake = createFakeIndexedDb({ failFirstOpens: 1 });
     vi.stubGlobal("indexedDB", fake.indexedDB);

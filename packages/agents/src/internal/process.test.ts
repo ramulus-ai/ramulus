@@ -1,27 +1,92 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { access, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { expect, it } from "vitest";
+import { delimiter, dirname, join } from "node:path";
+import { expect, it, vi } from "vitest";
 import {
   AgentProcess,
   findAgentBinary,
+  findExecutableOnPath,
   readPathEnv,
   resolveAgentLaunch,
   resolveSafeTempDir,
   runCommand,
   sanitizeChildTempEnv,
+  signalAgentGroup,
   stripHostInternalEnv,
   withTimeout,
 } from "./process.ts";
 
+vi.mock(import("node:fs/promises"), async (original) => {
+  const fs = await original();
+  return { ...fs, access: vi.fn(fs.access), open: vi.fn(fs.open) };
+});
+
+it("bounds cold PATH checks, preserves precedence and skips aliases and later batches", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-path-"));
+  const dirs = Array.from({ length: 32 }, (_, i) => join(root, String(i)));
+  const command = "example-agent.exe";
+  const first = dirs[1]!;
+  const later = dirs[3]!;
+  try {
+    for (const dir of [first, later]) {
+      mkdirSync(dir);
+      writeFileSync(join(dir, command), "", { mode: 0o700 });
+    }
+    const paths = [first, first, later, ...dirs];
+    vi.mocked(access).mockClear();
+    const hits = await Promise.all(Array.from({ length: 32 }, () => findExecutableOnPath(command, paths)));
+    expect(hits.every((path) => path === join(first, command))).toBe(true);
+    expect(vi.mocked(access).mock.calls.length).toBeLessThan(dirs.length);
+    expect(vi.mocked(access).mock.calls.filter(([path]) => path === join(first, command))).toHaveLength(1);
+    vi.mocked(access).mockClear();
+    expect(await findExecutableOnPath("missing.exe", paths)).toBeNull();
+    expect(access).toHaveBeenCalledTimes(dirs.length);
+    rmSync(join(first, command));
+    expect(await findExecutableOnPath(command, paths, {}, { fresh: true })).toBe(join(later, command));
+  } finally {
+    findAgentBinary.invalidateCache();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(process.platform === "win32")(
-  "drains final frames and closes when a descendant inherits the pipe",
+  "shares a managed script read until invalidated and retries read errors",
   async () => {
-    const proc = new AgentProcess(
-      process.execPath,
-      [
-        "-e",
-        `
+    const root = mkdtempSync(join(tmpdir(), "agent-script-"));
+    const release = join(root, "codex", "version-test");
+    const script = join(release, "codex");
+    const env = { PATH: root };
+    const launch = () => resolveAgentLaunch("codex", "codex", { env, managedRoot: root });
+    try {
+      mkdirSync(release, { recursive: true });
+      writeFileSync(script, "#!/usr/bin/env node\n", { mode: 0o700 });
+      writeFileSync(
+        join(root, "codex", "current.json"),
+        JSON.stringify({ version: "1.0.0", entry: "version-test/codex" }),
+      );
+      vi.mocked(open).mockClear().mockRejectedValueOnce(new Error("read failed"));
+      await expect(launch()).rejects.toThrow("read failed");
+      const launches = await Promise.all(Array.from({ length: 32 }, launch));
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(launches.every((item) => item?.env.PATH === root + delimiter + dirname(process.execPath))).toBe(true);
+      writeFileSync(script, "#!/bin/sh\n");
+      findAgentBinary.invalidateCache();
+      expect((await launch())?.env).toBe(env);
+      expect(open).toHaveBeenCalledTimes(3);
+    } finally {
+      findAgentBinary.invalidateCache();
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+);
+
+it("drains final frames and closes when a descendant inherits the pipe", async () => {
+  const proc = new AgentProcess(
+    process.execPath,
+    [
+      "-e",
+      `
       const { spawn } = require("node:child_process");
       const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], {
         stdio: ["ignore", "inherit", "ignore"],
@@ -30,19 +95,18 @@ it.skipIf(process.platform === "win32")(
       console.log(JSON.stringify({ final: true }));
       process.exitCode = 3;
       `,
-      ],
-      { cwd: tmpdir(), env: process.env },
-    );
-    const frames: unknown[] = [];
-    proc.onFrame((frame) => frames.push(frame));
-    try {
-      expect(await withTimeout(proc.exited, 2_000, "process group close")).toMatchObject({ code: 3 });
-      expect(frames).toEqual([{ final: true }]);
-    } finally {
-      await proc.terminate(0);
-    }
-  },
-);
+    ],
+    { cwd: tmpdir(), env: process.env },
+  );
+  const frames: unknown[] = [];
+  proc.onFrame((frame) => frames.push(frame));
+  try {
+    expect(await withTimeout(proc.exited, 2_000, "process group close")).toMatchObject({ code: 3 });
+    expect(frames).toEqual([{ final: true }]);
+  } finally {
+    await proc.terminate(0);
+  }
+});
 
 it("never exposes ACP binding markers or the Host gateway secret to CLI version probes", async () => {
   const env = {
@@ -61,6 +125,42 @@ it("never exposes ACP binding markers or the Host gateway secret to CLI version 
   expect(env.RAMULUS_MAGPIE_API_KEY).toBe("gateway-secret");
 });
 
+it("uses a working Windows temp directory for all stale aliases, even after a cached directory disappears", () => {
+  const root = mkdtempSync(join(tmpdir(), "Windows temp "));
+  try {
+    if (process.platform !== "win32")
+      vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    const old = join(root, "old");
+    mkdirSync(old);
+    const env = { Temp: old, tMp: root, TMPDIR: old };
+    expect(resolveSafeTempDir(env)).toBe(old);
+    rmSync(old, { recursive: true });
+    expect(resolveSafeTempDir(env)).toBe(root);
+    expect(sanitizeChildTempEnv(env)).toEqual({ Temp: root, tMp: root, TMPDIR: root });
+    expect(env.Temp).toBe(old);
+  } finally {
+    vi.unstubAllGlobals();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it.skipIf(process.platform === "win32")("rechecks a replaced temp directory on every launch", () => {
+  const root = mkdtempSync(join(tmpdir(), "agent-temp-"));
+  const preferred = join(root, "scratch");
+  const env = { TMPDIR: preferred, TMP: root };
+  try {
+    mkdirSync(preferred);
+    expect(resolveSafeTempDir(env)).toBe(preferred);
+    rmSync(preferred, { recursive: true });
+    expect(sanitizeChildTempEnv(env).TMPDIR).toBe(root);
+    mkdirSync(preferred);
+    expect(resolveSafeTempDir(env)).toBe(preferred);
+    expect(env.TMPDIR).toBe(preferred);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("repairs missing TMPDIR/TMP/TEMP before spawning child processes", async () => {
   const missing = join(tmpdir(), `ramulus-missing-tmp-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const brokenEnv: NodeJS.ProcessEnv = { ...process.env, TMPDIR: missing, TMP: missing, TEMP: missing };
@@ -70,11 +170,9 @@ it("repairs missing TMPDIR/TMP/TEMP before spawning child processes", async () =
   expect(safe).not.toBe(missing);
 
   const sanitized = sanitizeChildTempEnv(brokenEnv);
-  expect(sanitized.TMP).toBeUndefined();
-  expect(sanitized.TEMP).toBeUndefined();
-  if (process.platform !== "win32") {
-    expect(sanitized.TMPDIR).toBe(safe);
-  }
+  expect(sanitized.TMPDIR).toBe(safe);
+  expect(sanitized.TMP).toBe(process.platform === "win32" ? safe : undefined);
+  expect(sanitized.TEMP).toBe(process.platform === "win32" ? safe : undefined);
 
   const res = await runCommand(process.execPath, ["-e", "process.stdout.write(process.env.TMPDIR ?? '')"], {
     env: brokenEnv,
@@ -135,6 +233,50 @@ it.skipIf(process.platform === "win32")(
     expect(drained.stdout.trim()).toBe("1.2.3");
     expect(Date.now() - t1).toBeLessThan(2_000);
   },
+);
+
+it("Windows command cleanup delegates broker handles to their owning launcher", () => {
+  vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+  try {
+    const kill = vi.fn();
+    signalAgentGroup({ pid: 12345, kill }, "SIGKILL");
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.runIf(process.platform === "win32")(
+  "Windows command cleanup terminates the wrapper and its owned child",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cleanup "));
+    const marker = join(dir, "ready");
+    const controller = new AbortController();
+    const result = runCommand(
+      process.execPath,
+      [
+        "-e",
+        `
+    const child=require("node:child_process").spawn(process.execPath,["-e","setTimeout(()=>{},30000)"],{stdio:"inherit"});
+    child.once("spawn",()=>require("node:fs").writeFileSync(process.argv[1],String(child.pid)));
+  `,
+        marker,
+      ],
+      { env: { SystemRoot: process.env.SystemRoot }, signal: controller.signal, timeoutMs: 15000 },
+    );
+    try {
+      await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 8000 });
+      const pid = Number(readFileSync(marker, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      controller.abort();
+      expect((await result).failure).toBe("aborted");
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
+    } finally {
+      controller.abort();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  },
+  20000,
 );
 
 it("reads Path/path fallback env vars and discovers binaries in extraUserBins using HOME or USERPROFILE", async () => {

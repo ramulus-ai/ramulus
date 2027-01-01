@@ -2,11 +2,12 @@
 // Copyright (c) 2026 Ramulus
 
 use std::path::{Path, PathBuf};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use ramulus_computer_core::video::{VideoBackend, VideoMetadata, VideoOptions, VideoStats, VideoTarget};
+use screencapturekit::audio_devices::AudioInputDevice;
 use screencapturekit::cm::SCFrameStatus;
 use screencapturekit::prelude::{
     CMSampleBuffer, CMSampleBufferExt, CMSampleBufferSCExt, CMTime, ErrorHandler, PixelFormat, SCContentFilter,
@@ -15,7 +16,7 @@ use screencapturekit::prelude::{
 use screencapturekit::stream::configuration::SCCaptureResolutionType;
 use screencapturekit::CVPixelBuffer;
 
-use super::studio::{ApplicationAudio, Studio};
+use super::studio::{ApplicationAudio, Interruption, Studio, Tracks};
 use super::writer::Writer;
 use crate::stream_source::{
     blackout_generation, build_recording_display_filter, global_blackout_masker, CapturePacer, CapturePrivacy,
@@ -26,6 +27,7 @@ use screencapturekit::cg::CGRect;
 pub(super) struct TargetedRecording {
     stream: Arc<SCStream>,
     watchdog: Option<Watchdog>,
+    interruption: Arc<OnceLock<Interruption>>,
     output_path: PathBuf,
     capture: Arc<Mutex<Option<Capture>>>,
 }
@@ -39,6 +41,25 @@ struct Watchdog {
 }
 
 impl Watchdog {
+    fn stalled_audio(mic: Option<Instant>, system: Option<Instant>) -> Option<Interruption> {
+        if mic.is_some_and(|last| last.elapsed() > Duration::from_secs(1)) {
+            Some(Interruption::Microphone)
+        } else if system.is_some_and(|last| last.elapsed() >= Duration::from_secs(5)) {
+            // System/app audio allows gaps up to the WAV discontinuity limit.
+            Some(Interruption::Audio)
+        } else {
+            None
+        }
+    }
+
+    fn target_available(target: VideoTarget) -> bool {
+        match target {
+            VideoTarget::Window { window_id, pid } => crate::windows::describe_window(window_id)
+                .is_some_and(|window| window.pid == pid && window.is_on_screen),
+            VideoTarget::Display { display_id } => crate::display::input_display_geometry(Some(display_id)).is_some(),
+        }
+    }
+
     fn start(stream: Arc<SCStream>, capture: Arc<Mutex<Option<Capture>>>, target: VideoTarget) -> Result<Self> {
         let (stop, rx) = mpsc::channel();
         let worker = std::thread::Builder::new().name("studio-guard".into()).spawn(move || {
@@ -46,37 +67,31 @@ impl Watchdog {
                 rx.recv_timeout(Duration::from_millis(180)),
                 Err(mpsc::RecvTimeoutError::Timeout)
             ) {
-                let visible = match target {
-                    VideoTarget::Window { window_id, pid } => crate::windows::describe_window(window_id)
-                        .is_some_and(|window| window.pid == pid && window.is_on_screen),
-                    VideoTarget::Display { display_id } => {
-                        crate::display::input_display_geometry(Some(display_id)).is_some()
-                    }
-                };
+                let visible = Self::target_available(target);
                 {
                     let mut state = capture.lock().unwrap_or_else(|e| e.into_inner());
                     let Some(active) = state.as_mut() else { return };
                     if !visible {
-                        active.fail("Studio recording target unavailable".into());
+                        active.fail_track(Interruption::Target, "Studio recording target unavailable".into());
                     }
-                    if let Some(last) = active.last_mic {
-                        if last.elapsed() > Duration::from_secs(1) {
-                            active.fail("microphone stopped delivering samples".into());
+                    if let Some(reason) = Self::stalled_audio(active.last_mic, active.last_system) {
+                        active.fail_track(reason, format!("{reason:?} stopped delivering samples"));
+                    }
+                    if active.verify_scope() {
+                        match active.checkpoint_idle(Instant::now()) {
+                            Ok(()) => continue,
+                            Err(error) => active.fail(error.to_string()),
                         }
-                    }
-                    if let Some(studio) = &active.studio {
-                        if let Err(error) = studio.verify_scope() {
-                            active.fail(error.to_string());
-                        }
-                    }
-                    if active.error.is_none() {
-                        continue;
                     }
                     if let Some(studio) = &mut active.studio {
                         let _ = studio.stop_cursor();
                     }
                 }
-                let _ = stream.stop_capture();
+                if stream.stop_capture().is_ok() {
+                    if let Some(active) = capture.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        active.stopping = true;
+                    }
+                }
                 return;
             }
         })?;
@@ -96,17 +111,72 @@ impl Drop for Watchdog {
     }
 }
 
+// ScreenCaptureKit delivers changes, not a fixed-rate movie. Give each
+// Studio sample one presentation slot on the same clock as export. A late
+// callback must not move every later frame, and an idle period must not
+// produce a burst of copies. Ordinary targeted MP4s keep source PTS.
+enum RecordingClock {
+    Source(CapturePacer),
+    Studio { fps: f64, next: u64 },
+}
+
+impl RecordingClock {
+    fn interval(&self) -> f64 {
+        match self {
+            Self::Source(pacer) => pacer.interval(),
+            Self::Studio { fps, .. } => 1.0 / fps,
+        }
+    }
+
+    fn deadline(&self) -> f64 {
+        match self {
+            Self::Source(pacer) => pacer.next_deadline().unwrap_or_default(),
+            Self::Studio { fps, next } => *next as f64 / fps,
+        }
+    }
+
+    fn select(&mut self, seconds: f64) -> Option<f64> {
+        let deadline = self.deadline();
+        let tolerance = (self.interval() / 3.0).min(0.004);
+        match self {
+            Self::Source(pacer) => pacer.accepts(seconds).then_some(seconds),
+            Self::Studio { fps, next } => {
+                if seconds + tolerance < deadline {
+                    return None;
+                }
+                // At high rates, skip only fully missed slots. Rounding
+                // e.g. slot 2.7 up to 3 after slot 0 makes a two-refresh
+                // gap last three refreshes. Re-sync after a longer pause.
+                let position = seconds * *fps;
+                if position >= *next as f64 + 1.0 {
+                    if *fps >= 60.0 && position < *next as f64 + 2.0 {
+                        *next += 1;
+                    } else {
+                        *next = position.round() as u64;
+                    }
+                }
+                let pts = *next as f64 / *fps;
+                *next += 1;
+                Some(pts)
+            }
+        }
+    }
+}
+
 struct Capture {
     last_mic: Option<Instant>,
+    last_system: Option<Instant>,
     writer: Writer,
     studio: Option<Studio>,
-    pacer: CapturePacer,
+    clock: RecordingClock,
     source_frames: u64,
     origin: Option<(f64, Instant)>,
     deferred: Option<(CVPixelBuffer, f64, u64)>,
     privacy: CapturePrivacy,
     first_frame: Option<mpsc::Sender<Result<()>>>,
-    error: Option<String>,
+    error: Option<(String, Instant)>,
+    interruption: Arc<OnceLock<Interruption>>,
+    stopping: bool,
 }
 
 impl Capture {
@@ -116,20 +186,82 @@ impl Capture {
             writer,
             studio: None,
             last_mic: None,
-            pacer: CapturePacer::new(fps),
+            last_system: None,
+            clock: RecordingClock::Source(CapturePacer::new(fps)),
             source_frames: 0,
             origin: None,
             deferred: None,
             first_frame: Some(first_frame),
             error: None,
+            interruption: Arc::default(),
+            stopping: false,
         }
     }
 
     fn fail(&mut self, message: String) {
+        self.fail_track(Interruption::Screen, message);
+    }
+
+    fn fail_track(&mut self, reason: Interruption, message: String) {
+        if self.error.is_some() {
+            return;
+        }
+        let failed_at = Instant::now();
         if let Some(first) = self.first_frame.take() {
             let _ = first.send(Err(anyhow!(message.clone())));
+        } else if let Some(studio) = &self.studio {
+            // A full or disconnected volume can reject even an empty marker.
+            // Publish the reason before any filesystem work.
+            let _ = self.interruption.set(reason);
+            studio.interrupt(reason);
         }
-        self.error.get_or_insert(message);
+        self.error = Some((message, failed_at));
+    }
+
+    fn begin_stop(&mut self, cursor: Result<Option<Tracks>>) -> (Option<Tracks>, bool) {
+        let stopped = std::mem::replace(&mut self.stopping, true);
+        // On a still frame the operator can stop before the watchdog sees
+        // the sampler failure. Publish the same interruption in either order.
+        let tracks = cursor.unwrap_or_else(|err| {
+            self.fail_track(Interruption::Input, err.to_string());
+            None
+        });
+        (tracks, stopped)
+    }
+
+    fn verify_scope(&mut self) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        if let Some(studio) = self.studio.as_mut() {
+            if let Err(err) = studio.verify_scope() {
+                let reason = studio.scope_failure();
+                self.fail_track(reason, err.to_string());
+                return false;
+            }
+        }
+        true
+    }
+
+    fn checkpoint_idle(&mut self, now: Instant) -> Result<()> {
+        let Some((_, start)) = self.origin else {
+            return Ok(());
+        };
+        // Leave room for an in-flight frame and commit the most recent
+        // protected change before extending the stationary image.
+        let until = now.saturating_duration_since(start).as_secs_f64() - 0.2;
+        // A watchdog tick isn't a new image. It must not evict a pending
+        // update while the following presentation slot is still undecided.
+        if until <= 0.0
+            || self
+                .deferred
+                .as_ref()
+                .is_some_and(|(_, deadline, _)| until < deadline + self.clock.interval() * 0.5)
+        {
+            return Ok(());
+        }
+        self.flush_deferred(until)?;
+        self.writer.checkpoint_idle(until)
     }
 
     // A paced-out UI change can be the final change before a long pause.
@@ -139,8 +271,8 @@ impl Capture {
     fn flush_deferred(&mut self, until: f64) -> Result<()> {
         if let Some((buffer, deadline, generation)) = self.deferred.take() {
             if generation == blackout_generation()
-                && until >= deadline + self.pacer.interval() * 0.5
-                && self.pacer.accepts(deadline)
+                && until >= deadline + self.clock.interval() * 0.5
+                && self.clock.select(deadline).is_some()
             {
                 self.writer.push(buffer, deadline)?;
             }
@@ -157,7 +289,7 @@ impl Capture {
     }
 
     fn audio(&mut self, sample: &CMSampleBuffer, ty: SCStreamOutputType) {
-        if self.error.is_some() {
+        if self.stopping || !self.verify_scope() {
             return;
         }
         // Ignore pre-roll. Every track thereafter uses exactly the video PTS origin.
@@ -165,11 +297,15 @@ impl Capture {
             return;
         };
         if let Some(studio) = self.studio.as_mut() {
-            if matches!(ty, SCStreamOutputType::Microphone) {
+            let reason = if matches!(ty, SCStreamOutputType::Microphone) {
                 self.last_mic = Some(Instant::now());
-            }
+                Interruption::Microphone
+            } else {
+                self.last_system = Some(Instant::now());
+                Interruption::Audio
+            };
             if let Err(err) = studio.audio(sample, ty, origin) {
-                self.fail(err.to_string());
+                self.fail_track(reason, err.to_string());
                 return;
             }
             self.ready();
@@ -177,7 +313,16 @@ impl Capture {
     }
 
     fn receive(&mut self, sample: CMSampleBuffer) {
-        if self.error.is_some() || sample.frame_status().is_some_and(|s| s != SCFrameStatus::Complete) {
+        // SCStream may drain queued frames during stop_capture. The camera
+        // has already stopped and these frames must not extend the screen.
+        if self.stopping {
+            return;
+        }
+        let status = sample.frame_status();
+        if status == Some(SCFrameStatus::Stopped) && self.studio.is_some() {
+            self.fail("screen stream stopped".into());
+        }
+        if self.error.is_some() || status.is_some_and(|s| s != SCFrameStatus::Complete) {
             return;
         }
         let generation = blackout_generation();
@@ -185,11 +330,8 @@ impl Capture {
         let Some(pts) = sample.presentation_timestamp().as_seconds().filter(|t| t.is_finite()) else {
             return;
         };
-        if let Some(studio) = self.studio.as_ref() {
-            if let Err(err) = studio.verify_scope() {
-                self.fail(err.to_string());
-                return;
-            }
+        if !self.verify_scope() {
+            return;
         }
         let (start, _) = self.origin.unwrap_or_else(|| (pts, Instant::now()));
         let seconds = pts - start;
@@ -206,17 +348,20 @@ impl Capture {
             self.fail(error.to_string());
             return;
         }
-        if !self.pacer.accepts(seconds) {
-            self.deferred = Some((buffer, self.pacer.next_deadline().unwrap_or(seconds), generation));
+        let Some(presentation) = self.clock.select(seconds) else {
+            self.deferred = Some((buffer, self.clock.deadline(), generation));
             return;
-        }
+        };
         if generation != blackout_generation() {
             return;
         }
-        if let Err(error) = self.writer.push(buffer, seconds) {
+        if let Err(error) = self.writer.push(buffer, presentation) {
             self.fail(error.to_string());
         } else if self.origin.is_none() {
-            let now = Instant::now();
+            let now = match self.studio.as_ref().map(|studio| studio.origin(start)).transpose() {
+                Ok(origin) => origin.unwrap_or_else(Instant::now),
+                Err(err) => return self.fail(err.to_string()),
+            };
             self.origin = Some((start, now));
             if let Some(studio) = self.studio.as_mut() {
                 if let Err(err) = studio.first_screen(now) {
@@ -240,12 +385,69 @@ fn check_start_deadline(deadline: Instant) -> Result<()> {
     Ok(())
 }
 
+// SCStream::start_capture waits synchronously for a WindowServer completion
+// that may outlive the Host RPC. Ownership transfers only while the caller
+// is still waiting. A late success must stop its own stream.
+fn start_before_deadline(
+    deadline: Instant,
+    start: impl FnOnce() -> Result<()> + Send + 'static,
+    stop_late: impl FnOnce() + Send + 'static,
+) -> Result<()> {
+    check_start_deadline(deadline)?;
+    let (tx, rx) = mpsc::sync_channel(0);
+    std::thread::Builder::new().name("studio-start".into()).spawn(move || {
+        objc2::rc::autoreleasepool(|_| {
+            let result = start();
+            if matches!(tx.send(result), Err(mpsc::SendError(Ok(())))) {
+                stop_late();
+            }
+        });
+    })?;
+    rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+        .map_err(|_| anyhow!("recording startup timed out"))?
+}
+
 fn wait_for_first_frame(rx: mpsc::Receiver<Result<()>>, deadline: Instant) -> Result<()> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     rx.recv_timeout(remaining.min(Duration::from_secs(5)))
         .map_err(|_| anyhow!("no video frame arrived before the recording start timeout"))??;
     // A queued success can be received even after recv_timeout's budget expires.
     check_start_deadline(deadline)
+}
+
+// A 30 Hz SCK timer can drift against the display and produce 33/50 ms
+// gaps. Sample Studio at twice the requested rate for 30 fps, avoiding
+// the cost of every refresh on ProMotion. Zero means native cadence.
+fn capture_limit(options: &VideoOptions) -> u32 {
+    // During startup a single window can deliver multiple samples of
+    // the same refresh. At 120 fps these bursts compete with real changes
+    // for output slots. Allow 20% headroom for jitter without locking a
+    // second 120 Hz timer to the display.
+    if options.fps == 120 && options.studio.is_some() && matches!(options.target, VideoTarget::Window { .. }) {
+        return 144;
+    }
+    if options.fps >= 60 {
+        0
+    } else if options.studio.is_some() {
+        options.fps * 2
+    } else if matches!(options.target, VideoTarget::Window { .. }) {
+        0
+    } else {
+        options.fps
+    }
+}
+
+// A browser's deviceId is origin-scoped and is not an AVCaptureDevice ID.
+// Resolve the opted-in input again on every start and resume. A disappeared
+// or ambiguous device must never fall back to a different microphone.
+fn microphone_id(name: &str, devices: Vec<AudioInputDevice>) -> Result<String> {
+    let mut matches = devices.into_iter().filter(|d| d.name == name);
+    let device = matches.next().ok_or_else(|| anyhow!("studio_mic_unavailable"))?;
+    anyhow::ensure!(
+        matches.next().is_none() && !device.id.is_empty(),
+        "studio_mic_unavailable"
+    );
+    Ok(device.id)
 }
 
 impl TargetedRecording {
@@ -260,7 +462,28 @@ impl TargetedRecording {
             studio.validate(target).map_err(|msg| anyhow!(msg))?;
         }
         let settings = options.studio.as_ref().cloned().unwrap_or_default();
+        if settings.cursor_events || settings.shortcut_hints {
+            anyhow::ensure!(
+                crate::permissions::current_status().all_granted()
+                    && (!settings.shortcut_hints || super::studio::shortcut_access()),
+                "Studio input permission unavailable"
+            );
+        }
         let content = SCShareableContent::get().map_err(|e| anyhow::anyhow!("SCShareableContent::get failed: {e}"))?;
+        let generation = blackout_generation();
+        let policy = global_blackout_masker().config();
+        let blocked = if settings.cursor_events || settings.shortcut_hints {
+            content
+                .applications()
+                .into_iter()
+                .filter(|app| {
+                    policy.matches_app(&app.application_name()) || policy.matches_app(&app.bundle_identifier())
+                })
+                .map(|app| app.process_id())
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut application = None;
         let (filter, mut privacy, display_frame) = match target {
             VideoTarget::Window { window_id, pid } => {
@@ -290,13 +513,8 @@ impl TargetedRecording {
                 )
             }
             VideoTarget::Display { display_id } => {
-                let (filter, rect) = build_recording_display_filter(
-                    &content,
-                    display_id,
-                    true,
-                    &global_blackout_masker().config(),
-                    &settings.excluded_window_ids,
-                )?;
+                let (filter, rect) =
+                    build_recording_display_filter(&content, display_id, true, &policy, &settings.excluded_window_ids)?;
                 (
                     filter,
                     CapturePrivacy::display(
@@ -311,6 +529,12 @@ impl TargetedRecording {
         // projection and the display-change guard need the global display frame.
         let rect = display_frame.unwrap_or_else(|| filter.content_rect());
         let scale = f64::from(filter.point_pixel_scale());
+        if let Some(expected) = settings.expected_display {
+            anyhow::ensure!(
+                expected.matches((rect.origin.x, rect.origin.y, rect.size.width, rect.size.height), scale),
+                "studio_region_changed"
+            );
+        }
         let full_pixels = recording_size(rect.size.width, rect.size.height, scale)?;
         let mut source_rect = None;
         let (pixel_width, pixel_height) =
@@ -344,14 +568,11 @@ impl TargetedRecording {
             } else {
                 full_pixels
             };
-        // A second 30 Hz timer in SCK drifts against window updates. Take
-        // window changes at source cadence and pace once using their PTS.
-        // Keep the lower capture budget for 30 FPS full displays.
-        let native_cadence = fps >= 60 || matches!(target, VideoTarget::Window { .. });
-        let frame_interval = if native_cadence {
+        let limit = capture_limit(&options);
+        let frame_interval = if limit == 0 {
             CMTime::new(0, 1)
         } else {
-            CMTime::new(1, fps as i32)
+            CMTime::new(1, limit as i32)
         };
         let mut config = SCStreamConfiguration::new()
             .with_width(pixel_width)
@@ -362,14 +583,35 @@ impl TargetedRecording {
             .with_capture_resolution_type(SCCaptureResolutionType::Best)
             // Leave room for the writer's pending image, the deferred
             // change and frames still in flight in the hardware encoder.
-            .with_queue_depth(if native_cadence { 6 } else { 4 })
+            .with_queue_depth(if limit == 30 { 4 } else { 6 })
             .with_minimum_frame_interval(&frame_interval)
             .with_shows_cursor(!settings.hide_cursor);
         if let Some(crop) = source_rect {
             config = config.with_source_rect(crop);
         }
+        if settings.hide_cursor {
+            anyhow::ensure!(!config.shows_cursor(), "cannot hide embedded cursor");
+        }
+        if let Some(crop) = source_rect {
+            let actual = config.source_rect();
+            anyhow::ensure!(
+                actual.origin.x == crop.origin.x
+                    && actual.origin.y == crop.origin.y
+                    && actual.size.width == crop.size.width
+                    && actual.size.height == crop.size.height,
+                "studio_region_changed"
+            );
+        }
         if settings.microphone {
             config = config.with_captures_microphone(true);
+            if let Some(name) = &settings.microphone_name {
+                let id = microphone_id(name, AudioInputDevice::list())?;
+                config = config.with_microphone_capture_device_id(&id);
+                anyhow::ensure!(
+                    config.microphone_capture_device_id().as_ref() == Some(&id),
+                    "studio_mic_unavailable"
+                );
+            }
         }
         if settings.system_audio || settings.application_audio {
             config = config
@@ -385,7 +627,7 @@ impl TargetedRecording {
         }
 
         check_start_deadline(deadline)?;
-        let studio = options
+        let mut studio = options
             .studio
             .as_ref()
             .map(|s| {
@@ -396,30 +638,64 @@ impl TargetedRecording {
                     rect,
                     (pixel_width, pixel_height),
                     application,
+                    blocked,
                 )
             })
             .transpose()?;
-        if let Some(s) = &studio {
+        if let Some(s) = &mut studio {
+            anyhow::ensure!(
+                generation == blackout_generation(),
+                "recording protection policy changed"
+            );
             s.verify_scope()?;
         } else {
             super::prepare_output(output_path)?;
         }
-        let (tx, rx) = mpsc::channel();
-        let writer = Writer::new(output_path, pixel_width, pixel_height, options)?;
         let monitoring = studio.is_some();
-        let mut state = Capture::new(writer, fps, tx, privacy);
-        state.studio = studio;
-        let capture = Arc::new(Mutex::new(Some(state)));
+        let capture: Arc<Mutex<Option<Capture>>> = Arc::new(Mutex::new(None));
         let errors = capture.clone();
-        let mut stream = SCStream::new_with_delegate(
-            &filter,
-            &config,
-            ErrorHandler::new(move |error| {
-                if let Some(active) = errors.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-                    active.fail(format!("recording stream failed: {error}"));
-                }
-            }),
-        );
+        let make_stream = || {
+            SCStream::new_with_delegate(
+                &filter,
+                &config,
+                ErrorHandler::new(move |error| {
+                    if let Some(active) = errors.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                        active.fail(format!("recording stream failed: {error}"));
+                    }
+                }),
+            )
+        };
+        let make_writer = move || Writer::new(output_path, pixel_width, pixel_height, options);
+        // A cold encoder and a cold WindowServer lookup can each take
+        // longer than a frame. Overlap them before the stream starts. The
+        // scoped worker cannot outlive this request, even on failure.
+        let (writer, mut stream) = if monitoring && fps >= 60 {
+            std::thread::scope(|scope| -> Result<_> {
+                let worker = std::thread::Builder::new()
+                    .name("studio-writer".into())
+                    .spawn_scoped(scope, move || objc2::rc::autoreleasepool(|_| make_writer()))?;
+                let visible = Watchdog::target_available(target);
+                let stream = make_stream();
+                let writer = worker
+                    .join()
+                    .map_err(|_| anyhow!("MP4 writer initialization failed"))??;
+                anyhow::ensure!(visible, "Studio recording target unavailable");
+                Ok((writer, stream))
+            })?
+        } else {
+            (make_writer()?, make_stream())
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut state = Capture::new(writer, fps, tx, privacy);
+        if monitoring {
+            state.clock = RecordingClock::Studio {
+                fps: f64::from(fps),
+                next: 0,
+            };
+        }
+        state.studio = studio;
+        let interruption = state.interruption.clone();
+        *capture.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
         let frames = capture.clone();
         stream
             .add_output_handler(
@@ -455,16 +731,28 @@ impl TargetedRecording {
                 )
                 .ok_or_else(|| anyhow!("cannot attach requested audio output"))?;
         }
-        check_start_deadline(deadline)?;
-        stream
-            .start_capture()
-            .map_err(|e| anyhow!("cannot start recording: {e}"))?;
+        let stream = Arc::new(stream);
+        let starting = stream.clone();
+        let late = stream.clone();
+        if let Err(err) = start_before_deadline(
+            deadline,
+            move || {
+                starting
+                    .start_capture()
+                    .map_err(|e| anyhow!("cannot start recording: {e}"))
+            },
+            move || {
+                let _ = late.stop_capture();
+            },
+        ) {
+            capture.lock().unwrap_or_else(|e| e.into_inner()).take();
+            return Err(err);
+        }
         if let Err(err) = wait_for_first_frame(rx, deadline) {
             capture.lock().unwrap_or_else(|e| e.into_inner()).take();
             let _ = stream.stop_capture();
             return Err(err);
         }
-        let stream = Arc::new(stream);
         let watchdog = if monitoring {
             match Watchdog::start(stream.clone(), capture.clone(), target) {
                 Ok(guard) => Some(guard),
@@ -479,6 +767,7 @@ impl TargetedRecording {
         Ok(Self {
             stream,
             watchdog,
+            interruption,
             output_path: output_path.to_owned(),
             capture,
         })
@@ -486,6 +775,10 @@ impl TargetedRecording {
 }
 
 impl VideoBackend for TargetedRecording {
+    fn studio_interruption(&self) -> Option<Interruption> {
+        self.interruption.get().copied()
+    }
+
     fn stop(self: Box<Self>) -> Result<VideoMetadata> {
         self.stop_with_stats().map(|(metadata, _)| metadata)
     }
@@ -493,15 +786,17 @@ impl VideoBackend for TargetedRecording {
     fn stop_with_stats(self: Box<Self>) -> Result<(VideoMetadata, Option<VideoStats>)> {
         let stopped_at = Instant::now();
         drop(self.watchdog);
-        let cursor = {
+        let (cursor, already_stopped) = {
             let mut active = self.capture.lock().unwrap_or_else(|e| e.into_inner());
-            active
-                .as_mut()
-                .and_then(|c| c.studio.as_mut())
-                .map(Studio::stop_cursor)
-                .transpose()
+            let c = active.as_mut().ok_or_else(|| anyhow!("recording is already stopped"))?;
+            let cursor = c.studio.as_mut().map(Studio::stop_cursor).transpose();
+            c.begin_stop(cursor)
         };
-        let stopped = self.stream.stop_capture();
+        let stopped = if already_stopped {
+            Ok(())
+        } else {
+            self.stream.stop_capture()
+        };
         // Take exclusive ownership before finalization. Late callbacks only see None.
         let mut capture = self
             .capture
@@ -509,12 +804,21 @@ impl VideoBackend for TargetedRecording {
             .unwrap_or_else(|e| e.into_inner())
             .take()
             .ok_or_else(|| anyhow!("recording is already stopped"))?;
-        if let Some(error) = capture
-            .error
-            .take()
-            .or_else(|| stopped.err().map(|err| format!("cannot stop recording: {err}")))
-        {
-            if let Err(err) = capture.writer.finish_interrupted() {
+        if let Some((error, failed_at)) = capture.error.take().or_else(|| {
+            stopped
+                .err()
+                .map(|err| (format!("cannot stop recording: {err}"), stopped_at))
+        }) {
+            let result = if let (Some(studio), Some((_, start))) = (capture.studio, capture.origin) {
+                // The only frame of a still screen may still be pending. Seal
+                // at the first failure, excluding the Host's polling delay.
+                let duration = failed_at.saturating_duration_since(start);
+                studio.finish_interrupted(duration);
+                capture.writer.finish(duration, capture.source_frames).map(|_| ())
+            } else {
+                capture.writer.finish_interrupted()
+            };
+            if let Err(err) = result {
                 tracing::warn!(target: "recording", %err, "could not finalize interrupted recording");
             }
             anyhow::bail!(error);
@@ -524,7 +828,7 @@ impl VideoBackend for TargetedRecording {
         capture.flush_deferred(elapsed.as_secs_f64())?;
         let (stats, duration) = capture.writer.finish(elapsed, capture.source_frames)?;
         if let Some(studio) = capture.studio {
-            studio.finish(duration, cursor?.unwrap_or(0))?;
+            studio.finish(duration, cursor.unwrap_or_default())?;
         }
         Ok((
             VideoMetadata {
@@ -542,6 +846,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn studio_watches_audio_independently_of_idle_screen_and_input_tracks() {
+        let now = Instant::now();
+        assert_eq!(Watchdog::stalled_audio(None, None), None);
+        assert_eq!(Watchdog::stalled_audio(Some(now), Some(now)), None);
+        assert_eq!(
+            Watchdog::stalled_audio(Some(now - Duration::from_secs(2)), None),
+            Some(Interruption::Microphone)
+        );
+        assert_eq!(
+            Watchdog::stalled_audio(None, Some(now - Duration::from_secs(6))),
+            Some(Interruption::Audio)
+        );
+    }
+
+    #[test]
+    fn selected_input_requires_one_matching_native_device() {
+        let mic = AudioInputDevice {
+            id: "external-input".into(),
+            name: "Studio Mic".into(),
+            is_default: false,
+        };
+        assert_eq!(microphone_id("Studio Mic", vec![mic.clone()]).unwrap(), mic.id);
+        assert!(microphone_id("Other", vec![mic.clone()]).is_err());
+        assert!(microphone_id("Studio Mic", vec![mic.clone(), mic]).is_err());
+    }
+
+    #[test]
+    fn studio_clock_locks_motion_to_output_slots_without_filling_idle_time() {
+        for fps in [30.0, 60.0, 120.0] {
+            let mut clock = RecordingClock::Studio { fps, next: 0 };
+            for n in 0..600 {
+                let expected = n as f64 / fps;
+                let jitter = [0.0, 0.15, -0.06, 0.3][n % 4] / fps;
+                assert_eq!(clock.select(expected + jitter), Some(expected));
+                assert_eq!(clock.select(expected + 0.4 / fps), None);
+            }
+            assert_eq!(clock.select(120.002), Some(120.0));
+            assert_eq!(clock.select(120.003), None);
+            assert_eq!(clock.select(120.0 + 1.0 / fps), Some(120.0 + 1.0 / fps));
+        }
+        let mut source = RecordingClock::Source(CapturePacer::new(30));
+        assert_eq!(source.select(0.0), Some(0.0));
+        assert_eq!(source.select(0.041), Some(0.041));
+    }
+
+    #[test]
+    fn short_high_rate_gaps_do_not_cost_an_extra_refresh() {
+        for fps in [60.0, 120.0] {
+            let mut clock = RecordingClock::Studio { fps, next: 0 };
+            for (position, slot) in [(0.0, 0), (2.7, 2), (3.9, 3), (4.1, 4), (6.6, 6), (7.0, 7), (63.8, 64)] {
+                assert_eq!(clock.select(position / fps), Some(f64::from(slot) / fps));
+            }
+            assert_eq!(clock.select(64.1 / fps), None);
+            assert_eq!(clock.select(65.0 / fps), Some(65.0 / fps));
+        }
+    }
+
+    #[test]
     fn refuses_to_record_a_surface_from_an_outdated_privacy_generation() {
         let pool = screencapturekit::CVPixelBufferPool::create(64, 64, u32::from_be_bytes(*b"420f"), 2).unwrap();
         let buffer = super::super::tests::test_frame(&pool, 0);
@@ -549,6 +911,31 @@ mod tests {
         let generation = blackout_generation();
         assert!(protection.protect(&buffer, generation));
         assert!(!protection.protect(&buffer, generation.wrapping_sub(1)));
+    }
+
+    #[test]
+    fn studio_late_start_stops_only_the_abandoned_stream() {
+        let (release, held) = mpsc::channel();
+        let (stopped, signal) = mpsc::channel();
+        let err = start_before_deadline(
+            Instant::now() + Duration::from_millis(100),
+            move || {
+                held.recv().unwrap();
+                Ok(())
+            },
+            move || stopped.send(()).unwrap(),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "recording startup timed out");
+        release.send(()).unwrap();
+        signal.recv_timeout(Duration::from_secs(2)).unwrap();
+        let err = start_before_deadline(
+            Instant::now() + Duration::from_secs(2),
+            || Err(anyhow!("access denied")),
+            || panic!("no recording to stop"),
+        )
+        .unwrap_err();
+        assert_eq!(err.to_string(), "access denied");
     }
 
     #[test]
@@ -565,6 +952,51 @@ mod tests {
     }
 
     #[test]
+    fn studio_oversamples_30_fps_without_an_unbounded_capture_rate() {
+        use ramulus_computer_core::video::{RecordingRegion, StudioOptions, VideoCodec, VideoQuality};
+
+        let mut options = VideoOptions {
+            target: VideoTarget::Display { display_id: 1 },
+            fps: 30,
+            codec: VideoCodec::H264,
+            quality: VideoQuality::High,
+            studio: None,
+        };
+        assert_eq!(capture_limit(&options), 30);
+        options.studio = Some(StudioOptions::default());
+        assert_eq!(capture_limit(&options), 60);
+        options.studio.as_mut().unwrap().region = Some(RecordingRegion {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 480,
+        });
+        assert_eq!(capture_limit(&options), 60);
+        options.target = VideoTarget::Window { window_id: 1, pid: 1 };
+        assert_eq!(capture_limit(&options), 60);
+        options.fps = 60;
+        assert_eq!(capture_limit(&options), 0);
+    }
+
+    #[test]
+    fn limits_refresh_bursts_only_for_studio_windows_at_120_fps() {
+        use ramulus_computer_core::video::{StudioOptions, VideoCodec, VideoQuality};
+
+        let mut options = VideoOptions {
+            target: VideoTarget::Window { window_id: 1, pid: 1 },
+            fps: 120,
+            codec: VideoCodec::H264,
+            quality: VideoQuality::High,
+            studio: None,
+        };
+        assert_eq!(capture_limit(&options), 0);
+        options.studio = Some(StudioOptions::default());
+        assert_eq!(capture_limit(&options), 144);
+        options.target = VideoTarget::Display { display_id: 1 };
+        assert_eq!(capture_limit(&options), 0);
+    }
+
+    #[test]
     fn chooses_even_backing_pixels_without_truncating_the_content() {
         assert_eq!(recording_size(1280.0, 720.0, 2.0).unwrap(), (2560, 1440));
         assert_eq!(recording_size(1511.0, 949.0, 1.0).unwrap(), (1512, 950));
@@ -572,6 +1004,67 @@ mod tests {
         for invalid in [f64::NAN, f64::INFINITY, -1.0, 0.0, 32768.0] {
             assert!(recording_size(invalid, 720.0, 2.0).is_err());
             assert!(recording_size(1280.0, 720.0, invalid).is_err());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires macOS video encoding hardware"]
+    fn sampler_failure_is_retained_before_or_after_the_watchdog() {
+        use ramulus_computer_core::video::{StudioOptions, VideoCodec, VideoQuality};
+        for (watchdog_first, missing_volume) in [(false, false), (true, false), (true, true)] {
+            let dir = tempfile::tempdir().unwrap();
+            let take = dir.path().join("take");
+            std::fs::create_dir(&take).unwrap();
+            let target = VideoTarget::Window { window_id: 1, pid: 1 };
+            let options = VideoOptions {
+                target,
+                fps: 30,
+                codec: VideoCodec::H264,
+                quality: VideoQuality::High,
+                studio: None,
+            };
+            let path = take.join("recording.mp4");
+            let studio = Studio::prepare(
+                &path,
+                StudioOptions::default(),
+                target,
+                CGRect::new(0., 0., 512., 512.),
+                (512, 512),
+                None,
+                Vec::new(),
+            )
+            .unwrap();
+            let writer = Writer::new(&path, 512, 512, options).unwrap();
+            let (tx, _) = mpsc::channel();
+            let mut capture = Capture::new(writer, 30, tx, CapturePrivacy::window(1, Some(1)));
+            capture.first_frame.take();
+            capture.studio = Some(studio);
+            let notification = capture.interruption.clone();
+            assert!(notification.get().is_none());
+            if missing_volume {
+                std::fs::rename(&take, dir.path().join("offline")).unwrap();
+            }
+            if watchdog_first {
+                capture.fail_track(Interruption::Input, "watchdog".into());
+            }
+            let (tracks, _) = capture.begin_stop(Err(anyhow!("sampler")));
+            assert!(tracks.is_none());
+            assert_eq!(
+                capture.error.as_ref().unwrap().0,
+                if watchdog_first { "watchdog" } else { "sampler" }
+            );
+            capture.fail_track(Interruption::Screen, "later".into());
+            assert_eq!(notification.get(), Some(&Interruption::Input));
+            if missing_volume {
+                assert!(!dir.path().join("offline/studio.interrupted").exists());
+                continue;
+            }
+            let marker = std::fs::read(take.join("studio.interrupted")).unwrap();
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&marker).unwrap()["reason"],
+                "input"
+            );
+            assert!(!take.join("studio.json").exists());
         }
     }
 
@@ -602,6 +1095,15 @@ mod tests {
         }
         rx.try_recv().unwrap().unwrap();
         assert!(capture.error.is_none(), "{:?}", capture.error);
+        let start = capture.origin.unwrap().1;
+        assert!(capture.deferred.is_some());
+        capture.checkpoint_idle(start + Duration::from_millis(298)).unwrap();
+        assert!(capture.deferred.is_some());
+        capture.begin_stop(Ok(None));
+        let late = super::super::tests::test_frame(&pool, 5);
+        capture.receive(
+            CMSampleBuffer::create_for_image_buffer(&late, CMTime::new(500, 1000), CMTime::new(8, 1000)).unwrap(),
+        );
         let elapsed = Duration::from_millis(125);
         capture.flush_deferred(elapsed.as_secs_f64()).unwrap();
         let (stats, _) = capture.writer.finish(elapsed, capture.source_frames).unwrap();
@@ -616,8 +1118,13 @@ mod tests {
         use ramulus_computer_core::video::{VideoCodec, VideoQuality};
 
         let dir = tempfile::tempdir().unwrap();
-        for (codec, fps) in [(VideoCodec::H264, 30), (VideoCodec::H264, 60), (VideoCodec::Hevc, 120)] {
-            let path = dir.path().join(format!("motion-{fps}.mp4"));
+        for (codec, fps) in [
+            (VideoCodec::H264, 30),
+            (VideoCodec::H264, 60),
+            (VideoCodec::H264, 120),
+            (VideoCodec::Hevc, 120),
+        ] {
+            let path = dir.path().join(format!("motion-{codec:?}-{fps}.mp4"));
             let options = VideoOptions {
                 target: VideoTarget::Display { display_id: 1 },
                 fps,
@@ -628,6 +1135,10 @@ mod tests {
             let writer = Writer::new(&path, 1920, 1080, options).unwrap();
             let (tx, rx) = mpsc::channel();
             let mut capture = Capture::new(writer, fps, tx, CapturePrivacy::display(1, (0.0, 0.0, 1920.0, 1080.0)));
+            capture.clock = RecordingClock::Studio {
+                fps: f64::from(fps),
+                next: 0,
+            };
             // Use the same bi-planar, full-range buffers as ScreenCaptureKit.
             let pool =
                 screencapturekit::CVPixelBufferPool::create(1920, 1080, u32::from_be_bytes(*b"420f"), 6).unwrap();

@@ -203,7 +203,7 @@ pub fn probe_portal() -> anyhow::Result<bool> {
             // portal name has an owner. We avoid Screenshot::request() because
             // that would cache a (potentially undesired) consent grant.
             let conn = super::portal::fresh_session_connection().await?;
-            let proxy = zbus::fdo::DBusProxy::new(&conn)
+            let proxy = ashpd::zbus::fdo::DBusProxy::new(&conn)
                 .await
                 .map_err(|e| anyhow::anyhow!("dbus proxy creation failed: {e}"))?;
             let has_owner = proxy

@@ -1,7 +1,7 @@
 import { createHostStore } from "@ramulus/client";
 import type { Item, Turn } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
@@ -108,6 +108,100 @@ describe("Native subagent Workbench UI", () => {
     }
   });
 
+  it("keeps a running subagent's summary slot and elapsed origin when its conversation loads", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+    const item = {
+      id: "sub",
+      agentId: "a-review",
+      turnId: "t1",
+      order: 1,
+      createdAt: now - 761_000,
+      kind: "subagent",
+      subagentId: "toolu_sub_cleanup",
+      childAgentId: "a-sub2",
+      parentToolCallId: null,
+      title: "Cleanup",
+      status: "running",
+      summary: null,
+    } as const;
+    const i18n = createI18n("zh-CN");
+    const card = (child: Extract<Item, { kind: "subagent" }>) => (
+      <HostProvider store={store}>
+        <I18nProvider i18n={i18n}>
+          <SubagentCard fresh={false} items={[child]} />
+        </I18nProvider>
+      </HostProvider>
+    );
+    try {
+      await store.start();
+      const view = render(card(item));
+      const summary = view.container.querySelector(".orch-summary");
+      expect(summary?.getAttribute("aria-hidden")).toBe("true");
+      expect(view.container.querySelector(".orch-elapsed")?.textContent).toBe("12m 41s");
+      await act(async () => {
+        await store.loadConversation("a-sub2");
+      });
+      await waitFor(() => expect(summary?.textContent).toMatch(/pnpm vitest run store/), { timeout: 2000 });
+      expect(view.container.querySelector(".orch-summary")).toBe(summary);
+      expect(summary?.hasAttribute("aria-hidden")).toBe(false);
+      expect(view.container.querySelector(".orch-elapsed")?.textContent).toBe("12m 41s");
+      view.rerender(card({ ...item, childAgentId: null, status: "completed" }));
+      expect(view.container.querySelector(".orch-summary")).toBeNull();
+      expect(view.container.querySelector(".orch-elapsed")).toBeNull();
+    } finally {
+      clock.mockRestore();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("keeps the first five tasks mounted through an interrupted batch disclosure", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const store = createHostStore(client);
+    try {
+      await store.start();
+      const items = Array.from({ length: 8 }, (_, order) => ({
+        kind: "subagent" as const,
+        id: `sub-${order}`,
+        subagentId: `child-${order}`,
+        agentId: "a-review",
+        turnId: "t1",
+        order,
+        createdAt: 1000,
+        parentToolCallId: null,
+        title: `Task ${order + 1}`,
+        status: "completed" as const,
+        summary: null,
+      }));
+      const { container } = render(
+        <HostProvider store={store}>
+          <I18nProvider i18n={createI18n("zh-CN")}>
+            <SubagentCard items={items} fresh={false} />
+          </I18nProvider>
+        </HostProvider>,
+      );
+      const rows = () => [...container.querySelectorAll(".orch-deleg-row")];
+      const first = rows();
+      expect(first).toHaveLength(5);
+      const trigger = container.querySelector<HTMLButtonElement>(".orch-more-btn")!;
+      fireEvent.click(trigger);
+      expect(rows()).toHaveLength(8);
+      fireEvent.click(trigger);
+      fireEvent.click(trigger);
+      expect(trigger.getAttribute("aria-expanded")).toBe("true");
+      expect(rows()).toHaveLength(8);
+      fireEvent.click(trigger);
+      await waitFor(() => expect(rows()).toHaveLength(5));
+      for (const [i, row] of rows().entries()) expect(row).toBe(first[i]);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("renders parallel batch SubagentCard and navigates to childAgentId on click", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const store = createHostStore(client);
@@ -204,6 +298,10 @@ describe("Native subagent Workbench UI", () => {
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
 
+      const parent = await screen.findByRole("treeitem", { name: /^审阅渲染器订阅清理/ });
+      expect(parent.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(parent.querySelector(".row-chev")!);
+
       // Native subagents appear nested in the Left Sidebar with data-native-subagent="true" and role chips.
       const subRow = await screen.findByText("审计事件退订测试");
       const subNode = subRow.closest<HTMLElement>(".sb-agent-node");
@@ -221,7 +319,9 @@ describe("Native subagent Workbench UI", () => {
       expect(activeConv).toBeTruthy();
       expect(activeConv!.querySelector(".composer")).toBeNull();
       expect(document.querySelector('.composer[data-target="agent:a-sub2b"]')).toBeNull();
-      expect(screen.getByText(/来自 审阅渲染器订阅清理 的原生子 Agent/)).toBeTruthy();
+      const parentLink = within(activeConv!).getByRole("button", { name: "来自 审阅渲染器订阅清理 的原生子 Agent" });
+      expect(parentLink.querySelector(".conv-lineage-short")?.textContent).toBe("审阅渲染器订阅清理");
+      expect(parentLink.dataset.tip).toBe(parentLink.getAttribute("aria-label"));
       expect(screen.getByRole("button", { name: "分支继续对话" })).toBeTruthy();
 
       // Sibling subagent stepper (`1/2` on a-sub2b) navigates directly to sibling `a-sub2` (`2/2`).

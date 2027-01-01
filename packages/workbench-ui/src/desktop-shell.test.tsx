@@ -9,10 +9,13 @@ import {
   type DesktopDeepLinkPayload,
   type DesktopMenuAction,
   type DesktopOpenFilePayload,
+  type DesktopQuickEntryCatalog,
   type DesktopQuickEntryPayload,
+  type DesktopQuickEntryRequest,
   type DesktopShellPreferences,
   type DesktopTrayState,
   type DesktopUpdateStatus,
+  type WorkbenchComputerLiveAdapter,
   type WorkbenchPlatform,
   webPlatform,
 } from "./platform.ts";
@@ -54,6 +57,9 @@ function createMockDesktopHarness(opts?: {
   const menuListeners = new Set<(action: DesktopMenuAction) => void>();
   const deepLinkListeners = new Set<(p: DesktopDeepLinkPayload) => void>();
   const openFileListeners = new Set<(p: DesktopOpenFilePayload) => void>();
+  let requestQuickEntry:
+    | ((request: DesktopQuickEntryRequest) => Promise<DesktopQuickEntryCatalog | boolean>)
+    | undefined;
   const quickEntryListeners = new Set<(p: DesktopQuickEntryPayload) => void>();
 
   const setBadgeCount = vi.fn(async (_count: number) => {});
@@ -102,8 +108,8 @@ function createMockDesktopHarness(opts?: {
         check: checkUpdate,
         download: downloadUpdate,
         install: installUpdate,
-        dismiss: async () => {
-          updateStatus = { ...updateStatus, shouldNotify: false };
+        setReminder: async ({ action }) => {
+          updateStatus = { ...updateStatus, reminder: action, shouldNotify: false, installOnQuit: false };
           for (const listener of updateListeners) listener(updateStatus);
           return updateStatus;
         },
@@ -126,6 +132,12 @@ function createMockDesktopHarness(opts?: {
         openFileListeners.add(listener);
         return () => openFileListeners.delete(listener);
       }),
+      onQuickEntryRequest(listener) {
+        requestQuickEntry = listener;
+        return () => {
+          requestQuickEntry = undefined;
+        };
+      },
       onQuickEntrySubmit: vi.fn((listener: (p: DesktopQuickEntryPayload) => void) => {
         quickEntryListeners.add(listener);
         return () => quickEntryListeners.delete(listener);
@@ -172,6 +184,10 @@ function createMockDesktopHarness(opts?: {
     emitOpenFile(payload: DesktopOpenFilePayload) {
       for (const l of openFileListeners) l(payload);
     },
+    requestQuickEntry(request: DesktopQuickEntryRequest) {
+      if (!requestQuickEntry) throw new Error("No Quick Entry listener");
+      return requestQuickEntry(request);
+    },
     emitQuickEntry(payload: DesktopQuickEntryPayload) {
       for (const l of quickEntryListeners) l(payload);
     },
@@ -188,7 +204,11 @@ describe("Desktop Live shortcut", () => {
     });
   });
 
-  function setup(client: ReturnType<typeof createFixtureClient>, group = createGroup(["agent:a-wiki"])) {
+  function setup(
+    client: ReturnType<typeof createFixtureClient>,
+    group = createGroup(["agent:a-wiki"]),
+    computerLive?: WorkbenchComputerLiveAdapter,
+  ) {
     const storageKey = "ramulus.test.desktop-live";
     const ui = createUiStore(storageKey);
     ui.getState().set(() => ({
@@ -198,6 +218,7 @@ describe("Desktop Live shortcut", () => {
     }));
     ui.dispose();
     const harness = createMockDesktopHarness();
+    if (computerLive) harness.platform.computerLive = computerLive;
     const store = createHostStore(client, { treeCacheKey: null });
     const start = vi.spyOn(client.computer, "openSession");
     const loop = vi.spyOn(client.computer, "startLiveLoop");
@@ -337,6 +358,7 @@ describe("Desktop Live shortcut", () => {
       const editor = button.closest(".composer")!.querySelector(".composer-editor")!;
       fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Private draft text" }));
       fireEvent.click(button);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "工具与命令" }, { timeout: 5000 }));
       fireEvent.click(await screen.findByRole("menuitem", { name: "实时协同" }, { timeout: 5000 }));
       fireEvent.click(await screen.findByRole("radio", { name: /Ramulus Preview/ }, { timeout: 5000 }));
       const title = live.store.getState().agents.find((a) => a.id === "a-wiki")?.title;
@@ -388,6 +410,56 @@ describe("Desktop Live shortcut", () => {
       await waitFor(() =>
         expect(useComputerDestStore.getState().route).toEqual({ view: "session", sessionId: session.id }),
       );
+    } finally {
+      live.dispose();
+    }
+  });
+
+  it("keeps the restored capsule across destination changes and eviction of older viewers", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const current = await client.computer.openSession("win:101", {
+      mode: "live",
+      workspaceId: "w-main",
+      agentId: "a-wiki",
+    });
+    const loop = await client.computer.startLiveLoop!(current.id, { provider: "standard_agent" });
+    const others = await Promise.all([1, 2, 3].map(() => client.computer.openSession("display:901")));
+    const show = vi.fn<WorkbenchComputerLiveAdapter["showCapsule"]>();
+    const hide = vi.fn(async () => {});
+    const live = setup(client, undefined, {
+      showCapsule: show,
+      updateCapsuleState: vi.fn(),
+      hideCapsule: hide,
+      setEmergencyShortcut: async () => ({ registered: true, accelerator: null, error: null }),
+      onCapsuleAction: () => () => {},
+      onEmergencyStop: () => () => {},
+    });
+    try {
+      await waitFor(() => expect(live.store.getState().connection).toBe("live"));
+      chooseDestinationMenuItem(/^电脑/);
+      await screen.findByTestId("computer-device-live", {}, { timeout: 5000 });
+      const open = (id: string) => act(() => useComputerDestStore.getState().openSession(id));
+      await open(current.id);
+      await waitFor(() =>
+        expect(show).toHaveBeenCalledWith(
+          expect.objectContaining({ sessionId: current.id, liveRunId: loop.liveRunId }),
+        ),
+      );
+      chooseDestinationMenuItem(/^工作台/);
+      await waitFor(() =>
+        expect(document.querySelector('[data-stage-scope="computer"][data-stage-active="false"]')).toBeTruthy(),
+      );
+      for (const other of others) await open(other.id);
+      const warm = useComputerDestStore.getState().warmSessionIds;
+      expect(warm).toContain(current.id);
+      expect(warm).toHaveLength(3);
+      expect(show).toHaveBeenCalledOnce();
+      expect(hide).not.toHaveBeenCalled();
+      expect(live.loop).not.toHaveBeenCalled();
+      await act(async () => {
+        await client.computer.closeSession(current.id);
+      });
+      await waitFor(() => expect(hide).toHaveBeenCalledExactlyOnceWith(current.id));
     } finally {
       live.dispose();
     }
@@ -541,8 +613,12 @@ describe("Desktop Shell UI: Preferences, Updater, Tray Activity, Deep Links, Ope
       await within(details).findByText("Restore reconnect");
       expect(details.querySelector(".set-nav-about .set-nav-dot")).toBeTruthy();
       fireEvent.click(within(details).getByRole("button", { name: "稍后" }));
-      await within(details).findByText("已关闭此版本提醒");
+      await within(details).findByText("本次运行期间不再提醒此版本");
       expect(details.querySelector(".set-nav-about .set-nav-dot")).toBeNull();
+      expect(within(details).queryByRole("button", { name: "稍后" })).toBeNull();
+      fireEvent.click(within(details).getByRole("button", { name: "跳过此版本" }));
+      await within(details).findByText("已关闭此版本提醒");
+      expect(within(details).queryByRole("button", { name: "跳过此版本" })).toBeNull();
       expect(within(details).getByRole("button", { name: "重启并更新" })).toBeTruthy();
       fireEvent.click(within(details).getByRole("button", { name: "关闭设置" }));
       await waitFor(() => expect(details.isConnected).toBe(false), { timeout: 10_000 });
@@ -550,6 +626,7 @@ describe("Desktop Shell UI: Preferences, Updater, Tray Activity, Deep Links, Ope
       act(() => harness.emitMenu("open-updates"));
       const review = await screen.findByRole("dialog", { name: "设置" });
       await within(review).findByText("Restore reconnect");
+      expect(within(review).getByText("已关闭此版本提醒")).toBeTruthy();
       expect(harness.spies.installUpdate).not.toHaveBeenCalled();
       fireEvent.click(within(review).getByRole("button", { name: "重启并更新" }));
       await waitFor(() => expect(harness.spies.installUpdate).toHaveBeenCalledTimes(1));
@@ -645,6 +722,162 @@ describe("Desktop Shell UI: Preferences, Updater, Tray Activity, Deep Links, Ope
     }
   });
 
+  it("opens a Quick Entry draft in the selected project's checkout and rejects stale destinations", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50, treeCacheKey: null });
+    const harness = createMockDesktopHarness();
+    const rendered = render(<Workbench store={store} platform={harness.platform} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const catalog = await harness.requestQuickEntry({ kind: "catalog", workspaceId: "w-home" });
+      if (typeof catalog === "boolean") throw new Error("Missing catalog");
+      expect(catalog.workspaceId).toBe("w-home");
+      const project = catalog.projects.find((p) => p.id === "p-ramulus")!;
+      expect(project.defaultWorkspaceId).toBe("w-main");
+      const tree = project.workspaces.find((w) => w.scope.workspaceId === "w-renderer")!;
+      expect(tree).toMatchObject({ branch: "rebuild-desktop-renderer", badge: "工作树" });
+      const offline = project.workspaces.find((w) => w.scope.workspaceId === "w-linux")!;
+      expect(offline.disabledReason).toBeTruthy();
+      await expect(harness.requestQuickEntry({ kind: "catalog", ...tree.scope })).resolves.toMatchObject({
+        workspaceId: "w-renderer",
+        projects: expect.arrayContaining([
+          expect.objectContaining({ id: "p-ramulus", defaultWorkspaceId: "w-renderer" }),
+        ]),
+      });
+      const text = "Target this checkout only";
+      for (const scope of [
+        offline.scope,
+        { ...tree.scope, projectId: "p-personal" },
+        { ...tree.scope, hostId: "other" },
+        { ...tree.scope, dataEpoch: "replaced" },
+      ]) {
+        await expect(harness.requestQuickEntry({ kind: "catalog", ...scope })).resolves.toMatchObject({
+          workspaceId: null,
+          executors: [],
+        });
+        await expect(harness.requestQuickEntry({ kind: "draft", payload: { text, ...scope } })).resolves.toBe(false);
+      }
+      expect(document.body.textContent).not.toContain(text);
+      await act(async () => {
+        expect(
+          await harness.requestQuickEntry({ kind: "draft", payload: { text: "Other project", workspaceId: "w-home" } }),
+        ).toBe(true);
+      });
+      await waitFor(() =>
+        expect(document.querySelector('[data-tab-panel^="new:w-home:"]')?.textContent).toContain("Other project"),
+      );
+      await act(async () => {
+        expect(
+          await harness.requestQuickEntry({
+            kind: "draft",
+            payload: { text, ...tree.scope, executor: "codex", model: "gpt-5" },
+          }),
+        ).toBe(true);
+      });
+      await waitFor(() => {
+        const panel = document.querySelector('[data-tab-panel^="new:w-renderer:"]');
+        expect(panel?.textContent).toContain(text);
+        expect(panel?.textContent).toContain("rebuild-desktop-renderer");
+        expect(panel?.querySelector(".composer")?.textContent).toContain("GPT-5");
+      });
+    } finally {
+      rendered.unmount();
+      store.stop();
+      client.dispose();
+    }
+  }, 15_000);
+
+  it("projects scoped Quick Entry choices, opens the selected model, and routes to a nonprimary Companion", async () => {
+    await preloadCompanionSurfaces();
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50, treeCacheKey: null });
+    const harness = createMockDesktopHarness();
+    const rendered = render(<Workbench store={store} platform={harness.platform} storageKey={null} />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const catalog = await harness.requestQuickEntry({
+        kind: "catalog",
+        executor: "codex",
+        hydrate: true,
+        portraits: true,
+      });
+      if (typeof catalog === "boolean" || !catalog.workspaceId) throw new Error("Missing catalog");
+      expect(catalog.models).toContainEqual(
+        expect.objectContaining({ id: "gpt-5", label: "GPT-5", detail: "gpt-5", defaultEffort: "medium" }),
+      );
+      expect(catalog.models.find((m) => m.id === "gpt-5")?.efforts?.map((e) => e.tier)).toEqual([
+        "minimal",
+        "low",
+        "medium",
+        "high",
+      ]);
+      expect(catalog.executors.find((e) => e.id === "codex")).toMatchObject({ group: "ready" });
+      expect(catalog.picker?.agent).toBe("选择 Agent");
+      expect(JSON.stringify(catalog)).not.toContain("alex@example.dev");
+      const payload = {
+        text: "Review a draft",
+        target: "new" as const,
+        workspaceId: catalog.workspaceId,
+        executor: "codex",
+        model: "gpt-5",
+        effort: "high",
+      };
+      await expect(
+        harness.requestQuickEntry({ kind: "draft", payload: { ...payload, effort: "invalid-tier" } }),
+      ).resolves.toBe(false);
+      await expect(
+        harness.requestQuickEntry({ kind: "draft", payload: { ...payload, model: "not-offered" } }),
+      ).resolves.toBe(false);
+      await expect(
+        harness.requestQuickEntry({ kind: "draft", payload: { ...payload, workspaceId: "other" } }),
+      ).resolves.toBe(false);
+      await act(async () => {
+        expect(await harness.requestQuickEntry({ kind: "draft", payload })).toBe(true);
+      });
+      await waitFor(() => expect(document.body.textContent).toContain("Review a draft"));
+      await waitFor(() => expect(document.querySelector(".composer")?.textContent).toContain("GPT-5"));
+      const owl = catalog.companions.find((p) => p.ref.companionId === "companion-owl");
+      if (!owl) throw new Error("Missing Companion");
+      expect(owl.portrait).toMatch(/^data:image\/svg/);
+      const companion = {
+        text: "Review with Owl",
+        target: "companion" as const,
+        companionRef: owl.ref,
+        imageDataUrl: TINY_PNG_DATA_URL,
+      };
+      await expect(harness.requestQuickEntry({ kind: "draft", payload: companion })).resolves.toBe(false);
+      const dismissed = harness.requestQuickEntry({ kind: "companionPreview" });
+      const first = await screen.findByRole("dialog", { name: "伙伴即将开放" });
+      fireEvent.click(within(first).getByRole("button", { name: "取消" }));
+      await expect(dismissed).resolves.toBe(false);
+      expect(document.body.textContent).not.toContain(companion.text);
+      const accepted = harness.requestQuickEntry({ kind: "companionPreview" });
+      const preview = await screen.findByRole("dialog", { name: "伙伴即将开放" });
+      fireEvent.click(within(preview).getByRole("button", { name: "试用实验版" }));
+      await expect(accepted).resolves.toBe(true);
+      await expect(
+        harness.requestQuickEntry({
+          kind: "draft",
+          payload: { ...companion, companionRef: { ...owl.ref, dataEpoch: "old" } },
+        }),
+      ).resolves.toBe(false);
+      await act(async () => {
+        expect(await harness.requestQuickEntry({ kind: "draft", payload: companion })).toBe(true);
+      });
+      await waitFor(() =>
+        expect(document.querySelector('[data-tab-panel="companion-talk:companion-owl"]')).toBeTruthy(),
+      );
+      await waitFor(() => expect(document.body.textContent).toContain("Review with Owl"));
+      await waitFor(() =>
+        expect(document.querySelectorAll(".companion-talk-stage .draft-material.is-image")).toHaveLength(1),
+      );
+    } finally {
+      rendered.unmount();
+      store.stop();
+      client.dispose();
+    }
+  }, 15_000);
+
   it("handles Desktop deep links (agent, host, pair), open-file/folder, and Quick Entry submit (new + companion)", async () => {
     await preloadCompanionSurfaces();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -718,15 +951,17 @@ describe("Desktop Shell UI: Preferences, Updater, Tray Activity, Deep Links, Ope
         expect(document.querySelector('.composer .draft-material.is-image[data-status="ready"]')).not.toBeNull(),
       );
 
-      // 7. Quick Entry submit (target: "companion") -> opens live Companion Talk directly (no Coming Soon gate)
+      // 7. Quick Entry waits for preview consent before opening Companion Talk.
       act(() => {
         harness.emitQuickEntry({
           text: "Hey Companion, remind me at 5pm",
           target: "companion",
         });
       });
+      const preview = await screen.findByRole("dialog", { name: "伙伴即将开放" });
+      expect(document.querySelector(".companion-talk-stage, .companion-sanctuary")).toBeNull();
+      fireEvent.click(within(preview).getByRole("button", { name: "试用实验版" }));
       await waitFor(() => {
-        expect(document.querySelector('[data-companion-coming-soon="true"]')).toBeNull();
         expect(document.querySelector(".companion-talk-stage, .companion-sanctuary")).toBeTruthy();
       });
     } finally {

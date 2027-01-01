@@ -63,7 +63,6 @@
   .plans-cap-pill,
   .rich-seg > button,
   .genui-act-btn,
-  .genui-expand-btn,
   .ccomm-head,
   .preview-sheet-tab,
   .preview-sel-agent,
@@ -180,7 +179,6 @@
   .plans-cap-pill,
   .rich-seg > button,
   .genui-act-btn,
-  .genui-expand-btn,
   .ccomm-head,
   .preview-sheet-tab,
   .preview-sel-agent,
@@ -235,7 +233,6 @@
   .plans-cap-pill,
   .rich-seg > button,
   .genui-act-btn,
-  .genui-expand-btn,
   .ccomm-head,
   .preview-sheet-tab,
   .preview-sel-agent,
@@ -447,6 +444,9 @@
   .mob-title-btn,
   .mob-tab-row,
   .mob-subagent-row,
+  .mob-tree-head,
+  .mob-tree-project-head,
+  .sbb .row,
   .mob-bnav,
   .mob-bnav-wrap,
   .rail,
@@ -597,11 +597,11 @@
 
 :root:is([data-hover="none"], [data-pointer="coarse"])
   .sbb[data-tree]
-  .row
+  .row:not(.sb-thread-inline)
   > .row-pill
   > .hov
   > .hov-in
-  > :not(:last-child) {
+  > :not(:last-child, .sb-project-create) {
   display: none;
 }
 
@@ -855,7 +855,7 @@
   .tab .x::after {
     content: "";
     position: absolute;
-    inset: -10px -6px;
+    inset: -10px var(--tab-close-inset-x, -6px);
   }
 
   /* Switch: preserve crisp 34×20 visual knob (::after) while expanding hit area via ::before */
@@ -1322,7 +1322,7 @@
   .tab .x::after {
     content: "";
     position: absolute;
-    inset: -10px -6px;
+    inset: -10px var(--tab-close-inset-x, -6px);
   }
   .switch {
     position: relative;
@@ -1550,6 +1550,22 @@
   }
 }
 
+/* Reveal submenus as one unit, so longer lists never stagger behind the finger. */
+@media (prefers-reduced-motion: no-preference) {
+  :root[data-form-factor="tablet"] .pop:not(.is-sheet, .create-menu) {
+    animation-duration: var(--motion-surface);
+    animation-timing-function: var(--ease-sheet);
+  }
+  :root:is([data-form-factor="tablet"], [data-tier="mobile"]) .m-body:is(.is-sub, .is-back) {
+    animation-duration: var(--motion-overlay);
+    animation-timing-function: var(--ease-sheet);
+  }
+  :root:is([data-form-factor="tablet"], [data-tier="mobile"]) .mi:active:not([aria-disabled="true"]) .mi-more {
+    transform: translateX(3px);
+    opacity: 1;
+  }
+}
+
 /* ── 6. Unified BottomSheet Primitive (.rsheet) ──────────────────────────── */
 .rsheet-scrim {
   position: fixed;
@@ -1572,6 +1588,12 @@
 .rsheet-scrim[data-open="true"] {
   opacity: 1;
   pointer-events: auto;
+}
+
+@starting-style {
+  .rsheet-scrim.is-on {
+    opacity: 0;
+  }
 }
 
 .rsheet-scrim[data-dragging="true"] {
@@ -1650,9 +1672,27 @@
     visibility 0s linear 0s;
 }
 
+/* Supply the offscreen position only for a sheet that mounts open.
+   Subsequent transitions start at the current rendered position. */
+@starting-style {
+  .rsheet.is-on {
+    --rsheet-y: calc(100% + var(--sheet-float, 0px) + 32px);
+  }
+}
+
 .rsheet[data-kb-glide="true"],
 .rsheet[data-sheet-animating="true"] {
   transition: none;
+}
+
+/* Velocity-driven drag releases own the transform and visibility until finish. */
+.rsheet[data-sheet-animating="true"] {
+  visibility: visible;
+}
+
+.rsheet[data-sliding="true"],
+.rsheet[data-kb-glide="true"],
+.rsheet[data-sheet-animating="true"] {
   will-change: transform;
   background: var(--raised);
   --glass-blur: none;
@@ -2066,7 +2106,7 @@
 :root[data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-f.wiz-f,
 :root[data-corner-fit="off"] .dlg.is-mobile-sheet.wiz .dlg-b .dlg-f.wiz-f {
   margin-inline: calc(-1 * var(--dlg-sheet-px, 16px) - var(--sal)) calc(-1 * var(--dlg-sheet-px, 16px) - var(--sar));
-  padding: 10px calc(var(--dlg-sheet-px, 16px) + var(--sar)) calc(12px + var(--sab))
+  padding: 10px calc(var(--dlg-sheet-px, 16px) + var(--sar)) calc(2px + var(--mob-bottom-pad, calc(10px + var(--sab))))
     calc(var(--dlg-sheet-px, 16px) + var(--sal));
 }
 
@@ -2077,6 +2117,8 @@
   padding-bottom: 12px;
 }
 
+/* A direct footer sits outside the padded body. Keep the action buttons inside the sheet. */
+:root[data-corner-fit="off"] .dlg.is-mobile-sheet > .dlg-f,
 .dlg.is-mobile-sheet > .dlg-f {
   margin-inline: 0;
 }
@@ -2093,6 +2135,10 @@
     2 -
     12px
   );
+}
+
+.dlg.is-mobile-sheet.confirm .dlg-confirm-body {
+  padding-bottom: 12px;
 }
 
 .dlg.is-mobile-sheet.confirm .dlg-f {
@@ -2693,22 +2739,15 @@
   will-change: transform;
 }
 
-/* Only the list content springs. The page edge and its shadow stop at the viewport. */
-.app.is-swiping-back[data-swipe-settle] > :is(.stage, .mob-top[data-mode="detail"], .mob-substrip, .mob-swipe-shadow) {
+/* A single release curve keeps the page edge, chrome and shadow together. */
+.app.is-swiping-back[data-swipe-settle] > :is(.stage, .mob-top, .mob-substrip, .mob-swipe-shadow) {
   transition:
-    translate var(--motion-sheet) var(--ease-sheet),
-    opacity var(--motion-sheet) var(--ease-standard);
+    translate var(--swipe-time) var(--swipe-ease),
+    opacity var(--swipe-time) var(--ease-standard);
 }
-.app.is-swiping-back[data-swipe-settle] > .mob-hub {
-  transition: transform var(--motion-sheet) var(--ease-sheet);
-}
+.app.is-swiping-back[data-swipe-settle] > .mob-hub,
 .app.is-swiping-back[data-swipe-settle] > .mob-hub > .mob-hub-scroll {
-  transition: transform var(--motion-sheet) var(--ease-spring);
-}
-.app.is-swiping-back[data-swipe-settle="return"]
-  > :is(.stage, .mob-top[data-mode="detail"], .mob-substrip, .mob-swipe-shadow, .mob-hub),
-.app.is-swiping-back[data-swipe-settle="return"] > .mob-hub > .mob-hub-scroll {
-  transition-duration: var(--motion-overlay);
+  transition: transform var(--swipe-time) var(--swipe-ease);
 }
 
 .mob-swipe-shadow {
@@ -2924,10 +2963,12 @@
   }
 }
 
+/* The workbench terminal already has a solid pane behind its keys
+   when transparency is reduced. Auth has its own toolbar surface. */
 :root[data-native-reduced-transparency="true"] .rsheet,
 :root[data-native-reduced-transparency="true"] .dlg.is-mobile-sheet .dlg-b[data-scroll-more] .dlg-f,
 :root[data-native-reduced-transparency="true"] .ptr-indicator,
-:root[data-native-reduced-transparency="true"] .term-kb-bar {
+:root[data-native-reduced-transparency="true"] .term-kb-bar.is-auth {
   background: var(--raised);
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
@@ -2937,7 +2978,7 @@
   .rsheet,
   .dlg.is-mobile-sheet .dlg-b[data-scroll-more] .dlg-f,
   .ptr-indicator,
-  .term-kb-bar {
+  .term-kb-bar.is-auth {
     background: var(--raised);
     -webkit-backdrop-filter: none;
     backdrop-filter: none;

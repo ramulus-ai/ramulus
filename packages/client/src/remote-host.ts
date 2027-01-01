@@ -1,10 +1,11 @@
 import {
   type CloudHostDirectoryEntry,
   cloudClaimProofPayload,
+  cloudClaimRefusalPayload,
   DeviceGrant,
   deviceProofPayload,
   HostAccessRoutes,
-  type HostBindingsDocument,
+  HostBindingsDocument,
   HostInvitation,
   HostProof,
   type HostProofDirectCapabilities,
@@ -12,11 +13,14 @@ import {
   HostRoute,
   hostProofPayload,
   InvitePreview,
+  isLoopbackHostname,
   isPrivateOrLocalHostname,
   isTailscaleIpv4Hostname,
+  lanRoutesPayload,
   normalizeShortInviteCode,
   PeerRelayDescriptor,
   type PeerRelayTransport,
+  type PendingCloudClaim,
   type PendingRedemption,
   parseCloudHostRoutes,
   peerIceAddress,
@@ -24,14 +28,15 @@ import {
   RELAY_INITIAL_PROOF,
   RELAY_INITIAL_READ,
   RELAY_RESUME_DIGEST_PREFERENCE,
-  type RemoteHostBinding,
+  RemoteHostBinding,
   type RouteKind,
   Routes,
   supportsDirectTransport,
   tailscaleRoutePayload,
 } from "@ramulus/core";
+import { cloudLoginKey, loadStoredCloudSession, normalizeCloudOrigin } from "./cloud-client.ts";
 import { createDirectPath, type DirectPathDiagnostics, type DirectRtc, type UdpPeerLink } from "./direct-path.ts";
-import { createHostClient, HostRequestError } from "./host-client.ts";
+import { createHostClient, HostRequestError, type RestoringTail, SNAPSHOT_CACHE_WAIT_MS } from "./host-client.ts";
 import {
   computeAdaptiveTimeoutMs,
   computeDirectHedgeDelayMs,
@@ -40,6 +45,7 @@ import {
   type LowBandwidthMode,
 } from "./link-quality.ts";
 import { PeerDownloadHistory, readWithStandby } from "./peer-downloads.ts";
+import { RelayStandby } from "./relay-standby.ts";
 import { SseTimeoutError } from "./sse.ts";
 
 type BoundIdentity = Pick<HostInvitation, "hostId" | "dataEpoch" | "publicKey">;
@@ -70,6 +76,7 @@ export type RouteFetch = ((route: HostRoute, hostId: string) => typeof fetch) & 
   ) =>
     | {
         connected?: () => boolean;
+        lifetime?: () => AbortSignal | undefined;
         pacingLegacyDownloads?: () => boolean;
         probe?: (timeoutMs: number) => Promise<number>;
         idle: () => Promise<void> | undefined;
@@ -89,8 +96,13 @@ export type { LinkQualityGrade, LinkQualitySummary, LowBandwidthMode, WeakNetRea
 const VIRTUAL_ORIGIN = "https://ramulus-host.invalid";
 const ROUTE_GRACE_MS = 120;
 const ROUTE_COOLDOWN_STEPS_MS = [15_000, 60_000, 300_000] as const;
+const DIRECT_DISCOVERY_MS = [2_000, 8_000, 30_000, 60_000] as const;
+const RECENT_DIRECT_RETRY_MS = 5_000;
+const RECENT_DIRECT_WINDOW_MS = 5 * 60_000;
 const ROUTE_PROBE_FRESH_MS = 60_000;
 const PREFERRED_ROUTE_CONFIRM_MIN_MS = 1_500;
+const WIFI_LAN_CONFIRM_MS = 350;
+const NETWORK_RECHECK_COALESCE_MS = 1_000;
 const LATENCY_QUICK_REFRESH_MS = 1_500;
 const LATENCY_SPIKE_CONFIRM_MS = 3_500;
 const LATENCY_DEGRADED_REFRESH_MS = 10_000;
@@ -106,7 +118,12 @@ const LATENCY_CONFIRM_MIN_CHANGE_MS = 100;
 const LATENCY_DEGRADED_THRESHOLD_MS = 300;
 const LATENCY_DEADBAND_MIN_MS = 8;
 const LATENCY_DEADBAND_RATIO = 0.18;
-const LIVE_SSE_ERROR_PROTECT_WINDOW_MS = 12_000;
+// Leave room for a missed HTTP connection between 15s direct or 110s
+// Relay heartbeats. Repeated failures still break through this protection.
+const LIVE_SSE_ERROR_PROTECT_WINDOW_MS = 18_000;
+const RELAY_SSE_ERROR_PROTECT_WINDOW_MS = 125_000;
+const READ_CHECK_MS = 1_500;
+const READ_CHECK_COOLDOWN_MS = 5_000;
 
 /**
  * True only for local-network addresses (`192.168.x.x`, `10.x.x.x`, `172.16-31.x.x`, `.local`, loopback).
@@ -121,6 +138,8 @@ function isPrivateLanRoute(route: HostRoute): boolean {
     return false;
   }
 }
+
+const plainLan = (route: HostRoute) => route.kind === "lan" && route.origin.startsWith("http://");
 
 function routeTimeoutMs(route: HostRoute): number {
   if (route.kind === "relay") return 8_000;
@@ -243,11 +262,54 @@ const decode = (value: string): Uint8Array<ArrayBuffer> =>
   Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
 const secret = () => encode(crypto.getRandomValues(new Uint8Array(32)));
 const originOf = (route: HostRoute) => (route.kind === "relay" ? VIRTUAL_ORIGIN : route.origin);
-const deviceHeaders = (binding: RemoteHostBinding, token = binding.token) => ({
+const deviceHeaders = (binding: Pick<RemoteHostBinding, "token" | "hostId" | "dataEpoch">, token = binding.token) => ({
   authorization: `Ramulus-Device ${token}`,
   "x-ramulus-host": binding.hostId,
   "x-ramulus-epoch": binding.dataEpoch,
 });
+
+/** Compare the device and grant, independently of cached workspace data. */
+export function sameHostDevice(a?: RemoteHostBinding, b?: RemoteHostBinding): boolean {
+  return (
+    a?.token === b?.token &&
+    a?.dataEpoch === b?.dataEpoch &&
+    a?.publicKey === b?.publicKey &&
+    a?.grant.id === b?.grant.id &&
+    a?.grant.revokedAt === b?.grant.revokedAt &&
+    a?.grant.devicePublicKey === b?.grant.devicePublicKey
+  );
+}
+
+type SavedHostRow = HostBindingsDocument["hosts"][number];
+
+/** The caller must read and save under the same local storage lock. */
+export function mergeHostBinding(
+  current: HostBindingsDocument,
+  key: string,
+  known?: SavedHostRow,
+  row?: SavedHostRow,
+): HostBindingsDocument {
+  const stored = current.hosts.find((item) => item.binding.hostId === key);
+  if (
+    (row && row.binding.hostId !== key) ||
+    (known && known.binding.hostId !== key) ||
+    !sameHostDevice(known?.binding, stored?.binding) ||
+    (known &&
+      stored &&
+      (known.enabled !== stored.enabled ||
+        JSON.stringify(RemoteHostBinding.parse(known.binding)) !==
+          JSON.stringify(RemoteHostBinding.parse(stored.binding))))
+  )
+    throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+  const hosts = current.hosts.filter((item) => item !== stored);
+  if (row) {
+    const cached = sameHostDevice(stored?.binding, row.binding) ? stored?.cached : undefined;
+    hosts.push({ binding: row.binding, enabled: row.enabled, ...(cached && { cached }) });
+  }
+  const { pendingRotation, ...rest } = current;
+  const keep = pendingRotation && (pendingRotation.hostId !== key || pendingRotation.grantId === row?.binding.grant.id);
+  return { ...rest, hosts, ...(keep && { pendingRotation }) };
+}
 
 export function prepareHostTokenRotation(
   binding: RemoteHostBinding,
@@ -516,6 +578,8 @@ export function routeUnavailable(error: unknown): boolean {
   while (cur && typeof cur === "object" && !seen.has(cur) && seen.size < 8) {
     seen.add(cur);
     if (cur instanceof Error && cur.name === "RelayIdentityError") return false;
+    // Every route to this Host shares the same authorization policy.
+    if (cur instanceof HostRequestError && cur.code === "team_policy_expired") return false;
     if ("code" in cur && typeof cur.code === "string" && /CERT|TLS|SSL/.test(cur.code)) return false;
     if (
       cur instanceof TypeError ||
@@ -630,6 +694,44 @@ export const defaultRouteFetch: RouteFetch = (route, hostId) => {
   return async (input, init) => (await getRelayTransport(route, hostId))(input, init);
 };
 
+/** Native shell permission checks run before the proof/claim deadline, independently of other routes. */
+export interface LocalNetworkAccess {
+  ensureAccess(interactive: boolean): Promise<void>;
+  allowLanWebSocket: boolean;
+}
+
+const localAccess = new WeakMap<RouteFetch, { transport: RouteFetch; access: LocalNetworkAccess }>();
+
+export function withLocalNetworkAccess(transport: RouteFetch, access: LocalNetworkAccess): RouteFetch {
+  const scoped = Object.assign((route: HostRoute, hostId: string) => transport(route, hostId), transport);
+  localAccess.set(scoped, { transport, access });
+  return scoped;
+}
+
+// Cancelling one probe must leave the system prompt available to other callers.
+function waitForLocalAccess(access: LocalNetworkAccess, interactive: boolean, signal?: AbortSignal | null) {
+  signal?.throwIfAborted();
+  if (!signal) return access.ensureAccess(interactive);
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+    access
+      .ensureAccess(interactive)
+      .then(resolve, reject)
+      .finally(() => signal.removeEventListener("abort", abort));
+  });
+}
+
+function needsLocalNetwork(origin: string): boolean {
+  const { hostname } = new URL(origin);
+  return (
+    isPrivateOrLocalHostname(hostname) &&
+    !isLoopbackHostname(hostname) &&
+    !/^127\.\d+\.\d+\.\d+$/.test(hostname) &&
+    !isTailscaleIpv4Hostname(hostname)
+  );
+}
+
 const verifiedKeyCache = new Map<string, Promise<CryptoKey>>();
 const MAX_VERIFIED_KEYS = 64;
 
@@ -687,13 +789,36 @@ interface InitialRead {
   owner?: HostRoute;
 }
 
+interface LanChallenge {
+  instanceId: string;
+  rttMs: number;
+  network: AbortSignal;
+}
+
+interface OpeningTail extends LanChallenge {
+  path: string;
+  route: HostRoute;
+  controller: AbortController;
+}
+
 async function prove(
   route: HostRoute,
   binding: BoundIdentity,
   fetchRoute: RouteFetch,
   signal?: AbortSignal | null,
-  options?: { headers?: Record<string, string>; timeoutMs?: number; initial?: InitialRead | undefined },
+  options?: {
+    headers?: Record<string, string>;
+    timeoutMs?: number;
+    initial?: InitialRead | undefined;
+    interactive?: boolean;
+    received?: () => void;
+  },
 ) {
+  const access = localAccess.get(fetchRoute)?.access;
+  if (access && route.kind === "lan" && needsLocalNetwork(route.origin)) {
+    await waitForLocalAccess(access, options?.interactive ?? true, signal);
+    signal?.throwIfAborted();
+  }
   const nonce = secret();
   const initial = options?.initial;
   const limit = options?.timeoutMs ?? routeTimeoutMs(route);
@@ -732,6 +857,7 @@ async function prove(
       ...(headers ? { headers } : {}),
       signal: requestSignal,
     });
+    options?.received?.();
     const rawRttMs =
       fetchRoute.relayResponseTime?.(response) ??
       loadedRelay?.getRelayResponseTime(response) ??
@@ -751,14 +877,15 @@ async function prove(
       payload = await response.json().catch(() => null);
     }
     requestSignal.throwIfAborted();
-    const proof = await verifyProof(payload, nonce, binding);
+    const proof = await verifyHostIdentityProof(payload, nonce, binding);
     requestSignal.throwIfAborted();
     if (inline !== null && initial) {
       if (proof.sessionOk !== true)
         throw new HostRequestError(401, "device_unauthorized", "Device authorization required");
       initial.response = response;
     }
-    return { proof, rttMs };
+    const metering = response.headers.get("x-ramulus-relay-metered");
+    return { proof, rttMs, metering, instanceHeader: response.headers.get("x-ramulus-instance-id") };
   } catch (error) {
     initial?.controller.abort(error);
     throw error;
@@ -767,7 +894,7 @@ async function prove(
   }
 }
 
-async function verifyProof(payload: unknown, nonce: string, binding: BoundIdentity) {
+export async function verifyHostIdentityProof(payload: unknown, nonce: string, binding: BoundIdentity) {
   const parsed = HostProof.safeParse(payload);
   if (!parsed.success) throw new HostRequestError(409, "host_identity_changed", "Invalid Host identity proof");
   const proof = parsed.data;
@@ -808,10 +935,27 @@ function readRememberedRouteKey(hostId: string, netType: string): string | null 
   }
 }
 
-function writeRememberedRouteKey(hostId: string, netType: string, key: string): void {
+// Route objects can carry credentials. Only serialize a canonical public
+// endpoint and its transport, even for callers that bypass schema parsing.
+function persistedRouteKey(route: HostRoute): string | null {
+  const url = new URL(route.origin);
+  if (url.username || url.password || url.search || url.hash) return null;
+  if (route.kind === "relay") {
+    if (url.protocol !== "ws:" && url.protocol !== "wss:") return null;
+    if (url.pathname !== "/" && url.pathname !== "/v1/relay") return null;
+    const suffix = url.pathname === "/v1/relay" ? "/v1/relay" : route.origin.endsWith("/") ? "/" : "";
+    return `relay\0${url.origin}${suffix}`;
+  }
+  if (url.pathname !== "/" || (url.protocol !== "http:" && url.protocol !== "https:")) return null;
+  return route.kind === "lan" ? `lan\0${url.origin}` : `tailscale\0${url.origin}`;
+}
+
+function writeRememberedRouteKey(hostId: string, netType: string, route: HostRoute): void {
   try {
     const ls = (globalThis as { localStorage?: Storage }).localStorage;
     if (!ls) return;
+    const key = persistedRouteKey(route);
+    if (!key) return;
     ls.setItem(`${ROUTE_HINT_STORAGE_PREFIX}${hostId}:${netType}`, JSON.stringify({ key, at: Date.now() }));
   } catch {
     /* private mode / quota / non-browser */
@@ -853,11 +997,13 @@ function readRememberedRelayRttHints(hostId: string, netType: string) {
   return hints;
 }
 
-function writeRememberedRelayRttHint(hostId: string, netType: string, key: string, rttMs: number): void {
+function writeRememberedRelayRttHint(hostId: string, netType: string, route: HostRoute, rttMs: number): void {
   if (!Number.isFinite(rttMs) || rttMs <= 0 || rttMs > 60_000) return;
   try {
     const ls = (globalThis as { localStorage?: Storage }).localStorage;
     if (!ls) return;
+    const key = persistedRouteKey(route);
+    if (!key) return;
     const hints = readRememberedRelayRttHints(hostId, netType);
     hints.delete(key);
     hints.set(key, { rttMs: Math.round(rttMs), at: Date.now() });
@@ -866,6 +1012,15 @@ function writeRememberedRelayRttHint(hostId: string, netType: string, key: strin
   } catch {
     /* private mode / quota / non-browser */
   }
+}
+
+function isLocalNetworkDenial(error: unknown): error is HostRequestError {
+  return error instanceof HostRequestError && error.code === "local_network_denied";
+}
+
+function exhaustedRoutes(cause: unknown): Error {
+  if (isLocalNetworkDenial(cause)) return cause;
+  return new Error("Unable to reach any authorized route for this Host", { cause });
 }
 
 /**
@@ -901,7 +1056,7 @@ async function selectRoute<T>(
       return { route: only, result };
     } catch (error) {
       if (!routeUnavailable(error)) throw error;
-      throw new Error("Unable to reach any authorized route for this Host", { cause: error });
+      throw exhaustedRoutes(error);
     } finally {
       signal?.removeEventListener("abort", onParentAbort);
     }
@@ -1057,13 +1212,14 @@ async function selectRoute<T>(
               finishReject(error);
               return;
             }
-            lastCause = error;
+            // A later transport timeout must not hide the permission recovery action.
+            if (!isLocalNetworkDenial(lastCause)) lastCause = error;
             if (best) {
               maybeSettleBest();
               return;
             }
             if (states.every((st) => st === "failed")) {
-              finishReject(new Error("Unable to reach any authorized route for this Host", { cause: lastCause }));
+              finishReject(exhaustedRoutes(lastCause));
               return;
             }
             maybeLaunchNextEarly();
@@ -1083,6 +1239,16 @@ async function selectRoute<T>(
       }
     }
   });
+}
+
+/** Race only identity probes. Each caller supplies its own authorized routes and proof protocol. */
+export function selectAutomaticHostRoute<T>(
+  routes: readonly HostRoute[],
+  probe: (route: HostRoute, signal: AbortSignal) => Promise<T>,
+  signal?: AbortSignal,
+) {
+  const cellular = detectBrowserCellular();
+  return selectRoute(ordered(routes, "auto", cellular), probe, signal, cellular);
 }
 
 export interface InspectedInvitation {
@@ -1174,6 +1340,7 @@ export async function claimHostInvitationByShortCode(
   shortCode: string,
   fetchImpl: typeof fetch = fetch,
   signal?: AbortSignal,
+  access?: LocalNetworkAccess,
 ): Promise<{ invitation: HostInvitation; matchedOrigin: string }> {
   const normalized = normalizeShortInviteCode(shortCode);
   if (!normalized) {
@@ -1187,6 +1354,8 @@ export async function claimHostInvitationByShortCode(
       "Enter a valid Host address (IP, Tailscale name, or HTTPS URL)",
     );
   }
+  const local = access && origins.some(needsLocalNetwork);
+  if (local) await waitForLocalAccess(access, true, signal);
   let lastError: unknown = null;
   for (const origin of origins) {
     if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -1221,7 +1390,7 @@ export async function claimHostInvitationByShortCode(
     }
   }
   const pageIsHttps = typeof globalThis.location?.protocol === "string" && globalThis.location.protocol === "https:";
-  if (pageIsHttps && origins.every((o) => o.startsWith("http://"))) {
+  if (!local && pageIsHttps && origins.every((o) => o.startsWith("http://"))) {
     throw new HostRequestError(
       503,
       "mixed_content_blocked",
@@ -1242,7 +1411,13 @@ export async function inspectHostByShortCode(
   fetchRoute: RouteFetch,
   signal?: AbortSignal,
 ): Promise<InspectedInvitation> {
-  const { invitation, matchedOrigin } = await claimHostInvitationByShortCode(addressInput, shortCode, fetch, signal);
+  const { invitation, matchedOrigin } = await claimHostInvitationByShortCode(
+    addressInput,
+    shortCode,
+    fetch,
+    signal,
+    localAccess.get(fetchRoute)?.access,
+  );
   const hasMatched = invitation.routes.some((r) => r.kind !== "relay" && r.origin === matchedOrigin);
   let effectiveInvitation = invitation;
   if (!hasMatched) {
@@ -1331,12 +1506,75 @@ export async function prepareDeviceRedemption(
   return { ...base, devicePublicKey, proof: encode(signature) };
 }
 
+type PendingRegistration = HostBindingsDocument["pending"];
+
+/** Compare the reviewed invitation, device, routes and consent, including after a storage refresh. */
+export function assertPendingRegistration(current: PendingRegistration, expected: PendingRegistration): void {
+  const canonical = (value: PendingRegistration) => JSON.stringify(HostBindingsDocument.shape.pending.parse(value));
+  if (canonical(current) !== canonical(expected))
+    throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+}
+
+/** The directory serializes adds and calls merge under the platform storage lock before publishing. */
+export function createHostRegistration(
+  load: () => HostBindingsDocument | Promise<HostBindingsDocument>,
+  save: (update: (current: HostBindingsDocument) => HostBindingsDocument) => Promise<void>,
+  add: (binding: RemoteHostBinding) => Promise<void>,
+  fetchRoute: RouteFetch,
+) {
+  let registering: { pending: NonNullable<PendingRegistration>; binding: RemoteHostBinding } | undefined;
+  function finish(current: HostBindingsDocument, pending: NonNullable<PendingRegistration>) {
+    assertPendingRegistration(current.pending, pending);
+    return { ...current, pending: null, aiSharing: current.aiSharing ?? pending.aiSharing };
+  }
+  return {
+    async resume(pending: PendingRegistration) {
+      if (!pending) throw new Error("No pending Host registration to resume");
+      const check = async () => assertPendingRegistration((await load()).pending, pending);
+      await check();
+      const binding = await redeemHostInvitation(
+        pending.invitation,
+        pending.input,
+        fetchRoute,
+        undefined,
+        pending.name,
+        check,
+      );
+      await check();
+      registering = { binding, pending };
+      try {
+        await add(binding);
+        // An older client may already have persisted this grant before it could clear the pending record.
+        if (registering)
+          await save((current) => {
+            const stored = current.hosts.find((row) => row.binding.hostId === binding.hostId);
+            if (!sameHostDevice(stored?.binding, binding))
+              throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+            return finish(current, pending);
+          });
+        return binding.hostId;
+      } finally {
+        registering = undefined;
+      }
+    },
+    merge(current: HostBindingsDocument, key: string, known?: SavedHostRow, row?: SavedHostRow) {
+      const next = mergeHostBinding(current, key, known, row);
+      if (!registering || registering.binding.hostId !== key || !sameHostDevice(row?.binding, registering.binding))
+        return next;
+      const result = finish(next, registering.pending);
+      registering = undefined;
+      return result;
+    },
+  };
+}
+
 export async function redeemHostInvitation(
   invitation: HostInvitation,
   pending: PendingRedemption,
   fetchRoute: RouteFetch,
   signal?: AbortSignal,
   name = invitation.hostId,
+  beforeSubmit?: () => Promise<void>,
 ): Promise<RemoteHostBinding> {
   const { allowNatTraversal, ...input } = pending;
   const { route } = await selectRoute(
@@ -1344,6 +1582,7 @@ export async function redeemHostInvitation(
     (route, probeSignal) => prove(route, invitation, fetchRoute, probeSignal),
     signal,
   );
+  await beforeSubmit?.();
   const response = await requireOk(
     await fetchRoute(route, invitation.hostId)(originOf(route) + HostAccessRoutes.redeem, {
       method: "POST",
@@ -1372,6 +1611,123 @@ export async function redeemHostInvitation(
   };
 }
 
+/** No request was sent, or the verified Host refused the request before issuance.
+ * Only a new explicit Connect after end() can create a different device. */
+export class CloudClaimNotIssuedError extends HostRequestError {
+  readonly reason: "prepared" | "not_issued";
+  readonly end: () => Promise<void>;
+
+  constructor(reason: "prepared" | "not_issued", end: () => Promise<void>) {
+    super(409, "cloud_claim_not_issued", "End the unissued pairing before starting a new one");
+    this.reason = reason;
+    this.end = end;
+  }
+}
+
+function sameCloudClaim(a: PendingCloudClaim | undefined, b: PendingCloudClaim): boolean {
+  return (
+    !!a &&
+    a.phase === b.phase &&
+    a.previousGrantId === b.previousGrantId &&
+    Object.keys(b).every((key) => a[key as keyof PendingCloudClaim] === b[key as keyof PendingCloudClaim])
+  );
+}
+
+type CloudClaimRegistry = Pick<HostBindingsDocument, "hosts" | "pendingCloudClaims">;
+
+/** Retry only the local cleanup after a durable Cloud grant. A directory
+ * refresh can reach connected Hosts that no longer offer Connect. */
+export async function reconcileCloudClaims<T extends CloudClaimRegistry>(
+  known: T | undefined,
+  directory: readonly CloudHostDirectoryEntry[],
+  current: () => boolean,
+  update: (change: (latest: T) => T) => Promise<void>,
+): Promise<void> {
+  if (!known?.pendingCloudClaims?.length || !current()) return;
+  const login = loadStoredCloudSession();
+  if (!login || login.expiresAt <= Date.now()) return;
+  const origin = normalizeCloudOrigin(login.controlPlaneUrl);
+  const completed = new Map<string, { claim: PendingCloudClaim; binding: RemoteHostBinding }>();
+  for (const claim of known.pendingCloudClaims) {
+    if (claim.phase !== "submitted" || claim.accountId !== login.user.id || claim.controlPlaneUrl !== origin) continue;
+    const host = directory.find((entry) => entry.hostId === claim.hostId);
+    const binding = known.hosts.find((row) => row.binding.hostId === claim.hostId)?.binding;
+    if (
+      !host ||
+      host.boundAt !== claim.boundAt ||
+      host.hostPublicKey !== claim.publicKey ||
+      host.dataEpoch !== claim.dataEpoch ||
+      !binding ||
+      binding.publicKey !== claim.publicKey ||
+      binding.dataEpoch !== claim.dataEpoch ||
+      binding.token !== claim.deviceToken ||
+      binding.grant.id === claim.previousGrantId ||
+      binding.grant.origin !== "cloud" ||
+      binding.grant.devicePublicKey !== claim.devicePublicKey ||
+      binding.grant.name !== claim.name ||
+      binding.grant.revokedAt !== null ||
+      binding.grant.expiresAt <= Date.now()
+    )
+      continue;
+    completed.set(claim.hostId, { claim, binding });
+  }
+  if (!completed.size) return;
+
+  // The registry may have changed while waiting for another tab or the
+  // secure store. Never consume a replacement operation or rotated grant.
+  await update((latest) => {
+    const session = loadStoredCloudSession();
+    if (!current() || !session || session.expiresAt <= Date.now() || cloudLoginKey(session) !== cloudLoginKey(login))
+      return latest;
+    const claims = latest.pendingCloudClaims;
+    if (!claims?.length) return latest;
+    const remaining = claims.filter((claim) => {
+      const expected = completed.get(claim.hostId);
+      if (!expected || !sameCloudClaim(claim, expected.claim)) return true;
+      const saved = latest.hosts.find((row) => row.binding.hostId === claim.hostId)?.binding;
+      return (
+        !saved ||
+        !sameHostDevice(saved, expected.binding) ||
+        saved.grant.origin !== "cloud" ||
+        saved.grant.name !== claim.name ||
+        saved.grant.expiresAt !== expected.binding.grant.expiresAt ||
+        saved.grant.expiresAt <= Date.now()
+      );
+    });
+    return remaining.length === claims.length ? latest : { ...latest, pendingCloudClaims: remaining };
+  });
+}
+
+export interface CloudClaimStorage {
+  /** Re-read durable credentials (including on the two sides of each write). */
+  read(): Promise<{ pendingCloudClaims?: PendingCloudClaim[] | undefined; hosts: { binding: RemoteHostBinding }[] }>;
+  /** Apply synchronously to the latest durable list under the registry's write lock. */
+  update(change: (claims: PendingCloudClaim[]) => PendingCloudClaim[]): Promise<void>;
+  commit(binding: RemoteHostBinding): Promise<void>;
+  /** Host mesh has no browser login. Its caller owns the binding check. */
+  owner?: { accountId: string; controlPlaneUrl: string; assertCurrent(): void };
+}
+
+function claimOwner(accessToken: string) {
+  const session = loadStoredCloudSession();
+  if (!session || session.accessToken !== accessToken)
+    throw new HostRequestError(401, "cloud_session_changed", "Check the current Cloud login");
+  return {
+    accountId: session.user.id,
+    controlPlaneUrl: normalizeCloudOrigin(session.controlPlaneUrl),
+    assertCurrent() {
+      const current = loadStoredCloudSession();
+      if (
+        !current ||
+        cloudLoginKey(session) !== cloudLoginKey(current) ||
+        current.accessToken !== accessToken ||
+        current.expiresAt <= Date.now()
+      )
+        throw new HostRequestError(401, "cloud_session_changed", "Check the current Cloud login");
+    },
+  };
+}
+
 /**
  * 1-click zero-QR pairing for a Host discovered in the user's Layer 1 Cloud Host Directory.
  * Verifies the Host's Ed25519 identity over Happy Eyeballs (LAN → Tailscale → Noise XX Relay),
@@ -1382,8 +1738,65 @@ export async function claimCloudHost(
   accessToken: string,
   deviceName: string,
   fetchRoute: RouteFetch = defaultRouteFetch,
-  signal?: AbortSignal,
+  signal: AbortSignal | undefined,
+  storage: CloudClaimStorage,
 ): Promise<RemoteHostBinding> {
+  if (
+    !storage ||
+    typeof storage.read !== "function" ||
+    typeof storage.update !== "function" ||
+    typeof storage.commit !== "function"
+  )
+    throw new HostRequestError(409, "cloud_claim_storage_required", "Save this device before pairing");
+  const owner = storage.owner ?? claimOwner(accessToken);
+  owner.assertCurrent();
+  const conflict = () => new HostRequestError(409, "cloud_claim_changed", "Check the original device grant");
+  const read = async () => {
+    const saved = await storage.read();
+    owner.assertCurrent();
+    const pending = saved.pendingCloudClaims?.find((c) => c.hostId === entry.hostId);
+    const binding = saved.hosts.find((row) => row.binding.hostId === entry.hostId)?.binding;
+    return { pending, binding };
+  };
+  const unissued = (attempt: PendingCloudClaim) => {
+    if (attempt.phase !== "prepared" && attempt.phase !== "not_issued") throw conflict();
+    return new CloudClaimNotIssuedError(attempt.phase, async () => {
+      owner.assertCurrent();
+      await storage.update((claims) => {
+        owner.assertCurrent();
+        const saved = claims.find((c) => c.hostId === attempt.hostId);
+        if (!sameCloudClaim(saved, attempt)) throw conflict();
+        return claims.filter((c) => c !== saved);
+      });
+      if ((await read()).pending) throw conflict();
+    });
+  };
+  const transition = async (attempt: PendingCloudClaim, phase: NonNullable<PendingCloudClaim["phase"]>) => {
+    const next = { ...attempt, phase };
+    await storage.update((claims) => {
+      owner.assertCurrent();
+      const saved = claims.find((c) => c.hostId === attempt.hostId);
+      if (!sameCloudClaim(saved, attempt)) throw conflict();
+      return claims.map((c) => (c === saved ? next : c));
+    });
+    const saved = await read();
+    if (!sameCloudClaim(saved.pending, next) || saved.binding?.token !== previous?.token) throw conflict();
+    return next;
+  };
+  const { pending, binding: previous } = await read();
+  if (pending && (pending.accountId !== owner.accountId || pending.controlPlaneUrl !== owner.controlPlaneUrl))
+    throw conflict();
+  // Can be ended offline. A concurrent submit must first replace 'prepared'
+  // under the same write lock, which invalidates this end action.
+  if (pending?.phase === "prepared" || pending?.phase === "not_issued") throw unissued(pending);
+  if (
+    pending &&
+    (pending.boundAt !== entry.boundAt ||
+      pending.dataEpoch !== entry.dataEpoch ||
+      pending.publicKey !== entry.hostPublicKey)
+  )
+    throw conflict();
+
   const routes = parseCloudHostRoutes(entry.routes);
   if (routes.length === 0) {
     throw new HostRequestError(503, "no_routes", "This Host has not published any reachable routes yet");
@@ -1393,77 +1806,201 @@ export async function claimCloudHost(
     dataEpoch: entry.dataEpoch,
     publicKey: entry.hostPublicKey,
   };
-  const onCellular = detectBrowserCellular();
-  const { route } = await selectRoute(
-    ordered(routes, "auto", onCellular),
+  const { route } = await selectAutomaticHostRoute(
+    routes,
     (candidate, probeSignal) => prove(candidate, boundIdentity, fetchRoute, probeSignal),
     signal,
-    onCellular,
   );
 
-  const cleanName = deviceName.trim() || "Ramulus Web";
-  const deviceToken = secret();
-  let devicePublicKey = "";
-  let proof = "";
-
-  const subtle = globalThis.crypto?.subtle;
-  let signedWithSubtle = false;
-  if (subtle) {
-    try {
-      const key = await subtle.generateKey("Ed25519", false, ["sign", "verify"]);
-      if ("publicKey" in key && "privateKey" in key) {
-        devicePublicKey = encode(new Uint8Array(await subtle.exportKey("spki", key.publicKey)));
-        const sig = await subtle.sign(
-          "Ed25519",
-          key.privateKey,
-          cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken }),
-        );
-        proof = encode(new Uint8Array(sig));
-        signedWithSubtle = true;
-      }
-    } catch (err) {
-      if (!isSubtleEd25519Unavailable(err)) throw err;
-    }
-  }
-  if (!signedWithSubtle) {
-    const { generateAndSignEd25519Spki } = await import("@ramulus/relay-transport");
-    const { signature } = await generateAndSignEd25519Spki((spki) => {
-      devicePublicKey = encode(spki);
-      return cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken });
-    });
-    proof = encode(signature);
-  }
-
-  const response = await requireOk(
-    await fetchRoute(route, entry.hostId)(originOf(route) + HostAccessRoutes.cloudClaim, {
-      method: "POST",
+  const send = (path: string, init: RequestInit) => {
+    signal?.throwIfAborted();
+    owner.assertCurrent();
+    return fetchRoute(route, entry.hostId)(originOf(route) + path, {
+      ...init,
       credentials: "omit",
       redirect: "error",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        accessToken,
+      cache: "no-store",
+      signal: deadline(signal),
+    });
+  };
+  // A second explicit Connect recovers by reading the grant. A 401 is ambiguous
+  // (including expiry or revocation), so it never falls through to issuance.
+  let claim = pending;
+  let response: Response;
+  try {
+    if (
+      previous &&
+      (!previous.grant.origin || previous.publicKey !== entry.hostPublicKey || previous.dataEpoch !== entry.dataEpoch)
+    )
+      throw conflict();
+    if (previous && (previous.grant.revokedAt !== null || previous.grant.expiresAt <= Date.now()))
+      throw new HostRequestError(409, "cloud_claim_inactive", "Request a new invitation for this device");
+    if (claim || previous?.grant.origin === "cloud") {
+      if (claim && previous?.token !== claim.deviceToken && previous?.grant.id !== claim.previousGrantId)
+        throw conflict();
+      const token = claim?.deviceToken ?? previous?.token;
+      if (!token) throw conflict();
+      response = await requireOk(
+        await send(HostAccessRoutes.sessionGrant, {
+          headers: deviceHeaders({ ...boundIdentity, token }),
+        }),
+      );
+    } else {
+      const cleanName = (deviceName.trim() || "Ramulus Web").slice(0, 80);
+
+      const deviceToken = secret();
+      let devicePublicKey = "";
+      let proof = "";
+
+      const subtle = globalThis.crypto?.subtle;
+      let signedWithSubtle = false;
+      if (subtle) {
+        try {
+          const key = await subtle.generateKey("Ed25519", false, ["sign", "verify"]);
+          if ("publicKey" in key && "privateKey" in key) {
+            devicePublicKey = encode(new Uint8Array(await subtle.exportKey("spki", key.publicKey)));
+            const sig = await subtle.sign(
+              "Ed25519",
+              key.privateKey,
+              cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken }),
+            );
+            proof = encode(new Uint8Array(sig));
+            signedWithSubtle = true;
+          }
+        } catch (err) {
+          if (!isSubtleEd25519Unavailable(err)) throw err;
+        }
+      }
+      if (!signedWithSubtle) {
+        const { generateAndSignEd25519Spki } = await import("@ramulus/relay-transport");
+        const { signature } = await generateAndSignEd25519Spki((spki) => {
+          devicePublicKey = encode(spki);
+          return cloudClaimProofPayload(entry.hostId, { name: cleanName, devicePublicKey, deviceToken });
+        });
+        proof = encode(signature);
+      }
+
+      const prepared: PendingCloudClaim = {
+        ...boundIdentity,
+        operationId: secret(),
+        phase: "prepared",
+        ...(previous && { previousGrantId: previous.grant.id }),
+        accountId: owner.accountId,
+        controlPlaneUrl: owner.controlPlaneUrl,
+        boundAt: entry.boundAt,
         name: cleanName,
         devicePublicKey,
         deviceToken,
-        proof,
-      }),
-      signal: deadline(signal),
-    }),
-  );
-  const grant = DeviceGrant.parse(await response.json());
-  if (grant.devicePublicKey !== devicePublicKey) {
-    throw new Error("Device identity returned by Host does not match");
+      };
+      await storage.update((claims) => {
+        owner.assertCurrent();
+        if (claims.some((item) => item.hostId === entry.hostId)) throw conflict();
+        return [...claims, prepared];
+      });
+      const saved = await read();
+      if (!sameCloudClaim(saved.pending, prepared) || saved.binding?.token !== previous?.token) throw conflict();
+      const request = { accessToken, name: cleanName, devicePublicKey, deviceToken, proof };
+      // A restart beyond the dispatch boundary is ambiguous. Only this
+      // invocation can know that it has not called the transport yet.
+      const submitting = { ...prepared, phase: "submitted" as const };
+      claim = submitting;
+      try {
+        signal?.throwIfAborted();
+        await transition(prepared, "submitted");
+        signal?.throwIfAborted();
+      } catch {
+        const latest = (await read()).pending;
+        if (sameCloudClaim(latest, prepared)) throw unissued(prepared);
+        if (!sameCloudClaim(latest, submitting)) throw conflict();
+        // The registry can commit and then lose its write response. Restore
+        // 'prepared' only for this exact operation while it is still unsent.
+        throw unissued(await transition(submitting, "prepared"));
+      }
+      try {
+        response = await requireOk(
+          await send(HostAccessRoutes.cloudClaim, {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify(request),
+          }),
+        );
+      } catch (error) {
+        const refusal = error instanceof HostRequestError && error.detail?.refusal;
+        if (
+          error instanceof HostRequestError &&
+          typeof refusal === "string" &&
+          (await verifyHostEd25519Signature(
+            entry.hostPublicKey,
+            refusal,
+            cloudClaimRefusalPayload(entry.hostId, entry.dataEpoch, request, error.code),
+          ))
+        ) {
+          claim = await transition(claim, "not_issued");
+          throw unissued(claim);
+        }
+        throw error;
+      }
+    }
+    const grant = DeviceGrant.parse(await response.json());
+    const expectedKey = claim?.devicePublicKey ?? previous?.grant.devicePublicKey;
+    const token = claim?.deviceToken ?? previous?.token;
+    if (grant.devicePublicKey === expectedKey && (grant.revokedAt !== null || grant.expiresAt <= Date.now()))
+      throw new HostRequestError(409, "cloud_claim_inactive", "Request a new invitation for this device");
+    if (
+      !token ||
+      grant.devicePublicKey !== expectedKey ||
+      grant.name !== (claim?.name ?? previous?.grant.name) ||
+      grant.revokedAt !== null ||
+      grant.expiresAt <= Date.now() ||
+      grant.origin !== "cloud" ||
+      (!claim && grant.id !== previous?.grant.id) ||
+      !grant.paths.includes(route.kind)
+    )
+      throw conflict();
+    const binding: RemoteHostBinding = {
+      ...boundIdentity,
+      name: entry.name,
+      grant,
+      token,
+      mode: "auto",
+      routes: routes.filter((path) => grant.paths.includes(path.kind)),
+    };
+    const before = await read();
+    if ((claim ? !sameCloudClaim(before.pending, claim) : before.pending) || before.binding?.token !== previous?.token)
+      throw conflict();
+    await storage.commit(binding);
+    const saved = (await read()).binding;
+    if (
+      !saved ||
+      saved.token !== token ||
+      saved.grant.id !== grant.id ||
+      saved.grant.origin !== grant.origin ||
+      saved.grant.name !== grant.name ||
+      saved.grant.expiresAt !== grant.expiresAt ||
+      saved.dataEpoch !== entry.dataEpoch ||
+      saved.publicKey !== entry.hostPublicKey ||
+      saved.grant.devicePublicKey !== expectedKey ||
+      saved.grant.revokedAt !== null ||
+      saved.grant.expiresAt <= Date.now()
+    )
+      throw conflict();
+    const completed = claim;
+    if (completed)
+      await storage.update((claims) => {
+        owner.assertCurrent();
+        return claims.filter((c) => !sameCloudClaim(c, completed));
+      });
+    return saved;
+  } catch (error) {
+    if (
+      (!claim && previous?.grant.origin !== "cloud") ||
+      error instanceof CloudClaimNotIssuedError ||
+      (error instanceof HostRequestError &&
+        ["cloud_claim_changed", "cloud_session_changed", "cloud_claim_inactive"].includes(error.code))
+    )
+      throw error;
+    throw new HostRequestError(409, "cloud_claim_pending", "Check the saved device grant before continuing");
   }
-  return {
-    hostId: entry.hostId,
-    dataEpoch: entry.dataEpoch,
-    publicKey: entry.hostPublicKey,
-    name: entry.name,
-    grant,
-    token: deviceToken,
-    mode: "auto",
-    routes: routes.filter((path) => grant.paths.includes(path.kind)),
-  };
 }
 
 export interface RouteObservation {
@@ -1471,6 +2008,7 @@ export interface RouteObservation {
   checkedAt: number;
   status: "reachable" | "unavailable" | "rejected";
   error?: string;
+  localNetworkDenied?: boolean;
   rttMs?: number | null;
 }
 
@@ -1518,10 +2056,16 @@ export interface RemoteRecheckOptions {
   skipCurrentIfActiveWithinMs?: number;
   /** Reset exponential backoff cooldowns on unreachable higher-priority routes before probing. */
   resetCooldowns?: boolean;
+  /** Refresh signed addresses even when the active route has recent traffic. */
+  refreshRoutes?: boolean;
 }
 
 interface ActiveRoute {
   route: HostRoute;
+  /** After a network change, hold new requests until the old address answers a fresh challenge. */
+  lanCheck?: Promise<LanChallenge | undefined> | null;
+  nextReadRetryAt?: number;
+  pendingReads?: { pending: number; timer?: ReturnType<typeof setTimeout> };
   direct?: ReturnType<typeof createDirectPath> | undefined;
   nativeRelayAvailable?: boolean;
   traversalPolicy?: AbortSignal;
@@ -1679,38 +2223,50 @@ function fetchWithDirectHedge(
 
 export function createRemoteHostConnection(
   binding: RemoteHostBinding,
-  fetchRoute: RouteFetch,
+  scopedFetch: RouteFetch,
   onTailscaleRoute?: (origin: string | null) => void,
+  onLanRoutes?: (origins: string[] | null) => void,
 ) {
+  // Relay capabilities depend on the original transport identity.
+  const local = localAccess.get(scopedFetch);
+  const fetchRoute = local?.transport ?? scopedFetch;
   // Keep the transport's candidate list independent of the directory's persisted binding.
   binding = { ...binding };
   let routeRevision = 0;
   let syncedOrigin = binding.syncedTailscaleOrigin;
   const verifiedOrigins = new WeakSet<HostRoute>();
   function learnRoute(proof: HostProof) {
-    if (!onTailscaleRoute || !proof.sessionOk || !proof.tailscale) return;
-    const { origin, signature } = proof.tailscale;
-    const revision = ++routeRevision;
     const current = active;
-    if (!current) return;
-    // The legacy identity signature alone does not cover optional addresses. Verify separately
-    // off the initial snapshot path, and ignore results from superseded probes or sessions.
-    void verifyHostEd25519Signature(
-      proof.publicKey,
-      signature,
-      tailscaleRoutePayload(proof, proof.nonce, binding.grant.id, origin),
-    )
-      .then((valid) => {
-        if (
-          valid &&
-          revision === routeRevision &&
-          active === current &&
-          !stopped &&
-          current.instanceId === proof.instanceId
-        )
-          onTailscaleRoute(origin);
-      })
-      .catch(() => {});
+    if (!current || !proof.sessionOk || (!proof.tailscale && !proof.lan)) return;
+    const revision = ++routeRevision;
+    const network = networkScope;
+    // Optional addresses have independent signatures. Keep their verification off
+    // the initial snapshot path and discard results from superseded sessions.
+    const verify = (signature: string, payload: Uint8Array<ArrayBuffer>, accept: () => void) => {
+      void verifyHostEd25519Signature(proof.publicKey, signature, payload)
+        .then((valid) => {
+          if (
+            valid &&
+            revision === routeRevision &&
+            active === current &&
+            network === networkScope &&
+            !stopped &&
+            current.instanceId === proof.instanceId
+          )
+            accept();
+        })
+        .catch(() => {});
+    };
+    if (onTailscaleRoute && proof.tailscale) {
+      const { origin, signature } = proof.tailscale;
+      verify(signature, tailscaleRoutePayload(proof, proof.nonce, binding.grant.id, origin), () =>
+        onTailscaleRoute(origin),
+      );
+    }
+    if (onLanRoutes && proof.lan && binding.grant.paths.includes("lan")) {
+      const { origins, signature } = proof.lan;
+      verify(signature, lanRoutesPayload(proof, proof.nonce, binding.grant.id, origins), () => onLanRoutes(origins));
+    }
   }
   let mode = binding.mode;
   let allowNatTraversal = binding.allowNatTraversal !== false;
@@ -1722,10 +2278,18 @@ export function createRemoteHostConnection(
     suspendedRelay = null;
   }
   let failedRoute: Pick<ActiveRoute, "route" | "instanceId"> | null = null;
-  let preferredCandidate: { route: HostRoute; instanceId: string; firstSeenAt: number } | null = null;
+  let preferredCandidate: { route: HostRoute; instanceId: string; firstSeenAt: number; confirmMs: number } | null =
+    null;
   let confirmationTimer: ReturnType<typeof setTimeout> | undefined;
   let networkGeneration = 0;
-  let selecting: Promise<void> | null = null;
+  let networkScope = new AbortController();
+  let lastRoamCheckAt = -Infinity;
+  let selecting: {
+    promise: Promise<void>;
+    attachSnapshot?: (read: InitialRead) => void;
+    offerTail?: (route: HostRoute, challenge: LanChallenge, snapshot: InitialRead) => void;
+    tail?: OpeningTail;
+  } | null = null;
   let checking: Promise<void> | null = null;
   let switching: AbortController | null = null;
   let committingMode: Promise<void> | null = null;
@@ -1733,10 +2297,13 @@ export function createRemoteHostConnection(
   let stopped = false;
   let invalid: HostRequestError | null = null;
   let lastActivityAt = 0;
+  let activityRevision = 0;
+  let nextReadCheck = 0;
   let networkType: "wifi" | "cellular" | "none" | "unknown" = "unknown";
   let lastAllRoutesExhaustedAt = 0;
   let envMonitorCleanup: (() => void) | null = null;
   let latencyTimer: ReturnType<typeof setTimeout> | undefined;
+  let discoveryTimer: ReturnType<typeof setTimeout> | undefined;
   const routeKey = (route: HostRoute) => `${route.kind}\0${route.origin}`;
   const routeObservations = new Map<string, RouteObservation>();
   const prioritizeRelayRoutesByLatency = (routes: readonly HostRoute[]): HostRoute[] => {
@@ -1776,9 +2343,11 @@ export function createRemoteHostConnection(
   const listeners = new Set<(handoff: boolean) => void>();
   const viewers = new Set<() => void>();
   const cooldowns = new Map<string, { until: number; failures: number }>();
+  const lastDirectUse = new Map<string, number>();
   const traversalSupported = new WeakSet<HostRoute>();
   const directCapsByRoute = new WeakMap<HostRoute, HostProofDirectCapabilities>();
   const relayCapsByRoute = new WeakMap<HostRoute, HostProofRelayCapabilities>();
+  const unmeteredRelay = new WeakSet<HostRoute>();
   let backgroundIdle = false;
   let hiddenAt: number | null = null;
   let lowBandwidthMode: LowBandwidthMode = "auto";
@@ -1786,10 +2355,25 @@ export function createRemoteHostConnection(
   const quality = createLinkQualityTracker();
 
   const isRelayMetered = () => active?.direct?.active?.metered ?? active?.relayMetered ?? false;
+  let loopbackOrigin: string | undefined;
+  let loopback = false;
+  const isLoopback = () => {
+    const route = active?.route ?? (binding.routes.length === 1 ? binding.routes[0] : undefined);
+    if (route?.kind !== "lan") return false;
+    if (route.origin !== loopbackOrigin) {
+      loopbackOrigin = route.origin;
+      try {
+        loopback = isLoopbackHostname(new URL(route.origin).hostname);
+      } catch {
+        loopback = false;
+      }
+    }
+    return loopback;
+  };
   const currentLinkQuality = (): LinkQualitySummary => {
     const direct = active?.direct?.active;
     return quality.snapshot({
-      loopback: false,
+      loopback: isLoopback(),
       relayMetered: direct?.metered ?? Boolean(active?.relayMetered && (!direct || active.direct?.usingPeerRelay)),
       lowBandwidthMode,
       externalRttMs: direct ? direct.rttMs : (active?.latency?.ms ?? null),
@@ -1799,6 +2383,20 @@ export function createRemoteHostConnection(
 
   const adaptiveRouteTimeoutMs = (route: HostRoute): number =>
     computeAdaptiveTimeoutMs(routeTimeoutMs(route), currentLinkQuality());
+
+  function recordQuality(sample: number | null) {
+    const previous = currentLinkQuality();
+    if (sample === null) quality.recordOutcome(false);
+    else quality.recordRtt(sample);
+    const next = currentLinkQuality();
+    if (
+      previous.grade !== next.grade ||
+      previous.reason !== next.reason ||
+      previous.lossRate !== next.lossRate ||
+      (previous.jitterMs == null) !== (next.jitterMs == null)
+    )
+      publish();
+  }
 
   const rebuildObservationsSnapshot = () => {
     const byKind = new Map<RouteKind, RouteObservation>();
@@ -1830,6 +2428,7 @@ export function createRemoteHostConnection(
   };
 
   const noteActivity = () => {
+    activityRevision++;
     lastActivityAt = Date.now();
     quality.noteSync(lastActivityAt);
     if (active) {
@@ -1840,13 +2439,27 @@ export function createRemoteHostConnection(
 
   const isCooledDown = (route: HostRoute) => (cooldowns.get(routeKey(route))?.until ?? 0) > Date.now();
 
-  const markRouteCooldown = (route: HostRoute) => {
+  const markRouteCooldown = (route: HostRoute, error?: unknown) => {
     const key = routeKey(route);
     const prev = cooldowns.get(key);
     const failures = (prev?.failures ?? 0) + 1;
-    const step =
-      ROUTE_COOLDOWN_STEPS_MS[Math.min(failures - 1, ROUTE_COOLDOWN_STEPS_MS.length - 1)] ?? ROUTE_COOLDOWN_STEPS_MS[2];
-    cooldowns.set(key, { until: Date.now() + step, failures });
+    // Retry a network still warming up quickly, but don't immediately return to a
+    // path that just dropped a live connection.
+    const steps = route.kind === "relay" ? ROUTE_COOLDOWN_STEPS_MS : DIRECT_DISCOVERY_MS;
+    const step = steps[failures - 1] ?? steps.at(-1) ?? steps[0];
+    let delay: number = step;
+    if (isLocalNetworkDenial(error)) delay = ROUTE_COOLDOWN_STEPS_MS[2];
+    else if (route === active?.route) delay = Math.max(ROUTE_COOLDOWN_STEPS_MS[0], step);
+    else if (
+      route.kind !== "relay" &&
+      lowBandwidthMode !== "on" &&
+      Date.now() - (lastDirectUse.get(key) ?? -Infinity) < RECENT_DIRECT_WINDOW_MS
+    ) {
+      // A known address can recover without a physical interface change.
+      // Only keep it warm briefly. Unused addresses retain normal backoff.
+      delay = Math.min(step, RECENT_DIRECT_RETRY_MS);
+    }
+    cooldowns.set(key, { until: Date.now() + delay, failures });
   };
 
   const clearRouteCooldown = (route: HostRoute) => {
@@ -1858,11 +2471,12 @@ export function createRemoteHostConnection(
     lastAllRoutesExhaustedAt = 0;
   };
 
-  const multiRelay = binding.routes.filter((route) => route.kind === "relay").length > 1;
+  let multiRelay = binding.routes.filter((route) => route.kind === "relay").length > 1;
   let nextRegionCheck = 0;
   let regionHoldUntil = 0;
   let lastRegionCheck = -Infinity;
-  let slowRelayReads: { count: number; since: number } | null = null;
+  let slowReads: { count: number; since: number } | null = null;
+  let lastLanComparison = -Infinity;
   let regionCursor = 0;
 
   function eligibleForRegion(current: ActiveRoute) {
@@ -1892,7 +2506,7 @@ export function createRemoteHostConnection(
       if (route?.kind === "relay" && route.origin !== current.route.origin && !isCooledDown(route)) return route;
     }
   }
-  function regionRtt(route: HostRoute) {
+  function freshRouteRtt(route: HostRoute) {
     const sample = routeObservations.get(routeKey(route));
     if (sample?.status !== "reachable" || sample.rttMs == null || Date.now() - sample.checkedAt >= ROUTE_PROBE_FRESH_MS)
       return Infinity;
@@ -1901,8 +2515,8 @@ export function createRemoteHostConnection(
   function regionWins(current: ActiveRoute, candidate: HostRoute) {
     if (!eligibleForRegion(current) || candidate.kind !== "relay" || current.route.origin === candidate.origin)
       return false;
-    const base = regionRtt(current.route);
-    const alternative = regionRtt(candidate);
+    const base = freshRouteRtt(current.route);
+    const alternative = freshRouteRtt(candidate);
     return materialImprovement(base, alternative);
   }
   function materialImprovement(base: number, alternative: number) {
@@ -1916,31 +2530,51 @@ export function createRemoteHostConnection(
     );
   }
 
-  // Repeated slow reads can wake a comparison early. They never promote a
-  // region on their own, and a single slow snapshot is not a network signal.
-  function observeRelayDelay(current: ActiveRoute, ms: number, now: number) {
+  // Repeated slow reads can wake a comparison early. Only fresh, paired
+  // measurements may move traffic off a working LAN or between regions.
+  function observePathDelay(current: ActiveRoute, ms: number, now: number) {
     const base = current.latency?.ms;
+    const lan = isPrivateLanRoute(current.route);
+    const eligible = lan
+      ? mode === "auto" &&
+        networkType !== "cellular" &&
+        !switching &&
+        !current.pendingWrites &&
+        lowBandwidthMode !== "on" &&
+        canProbeInForeground()
+      : eligibleForRegion(current);
     if (
-      !eligibleForRegion(current) ||
+      !eligible ||
       !envMonitorCleanup ||
       checking ||
+      confirmationTimer ||
       !apiRef ||
       base === undefined ||
-      now - lastRegionCheck < LATENCY_REFRESH_MS ||
-      ms < Math.max(base + 40, base * 1.5)
+      now - (lan ? lastLanComparison : lastRegionCheck) < LATENCY_REFRESH_MS ||
+      ms < (lan ? LATENCY_DEGRADED_THRESHOLD_MS : Math.max(base + 40, base * 1.5))
     ) {
-      slowRelayReads = null;
+      slowReads = null;
       return;
     }
-    if (!slowRelayReads || now - slowRelayReads.since > 10_000) slowRelayReads = { since: now, count: 0 };
-    if (++slowRelayReads.count < 3) return;
-    slowRelayReads = null;
+    if (!slowReads || now - slowReads.since > 10_000) slowReads = { since: now, count: 0 };
+    if (++slowReads.count < 3) return;
+    slowReads = null;
+    if (lan) {
+      const vpn = binding.routes.filter((route) => route.kind === "tailscale" && !isCooledDown(route));
+      if (!vpn.length) return;
+      lastLanComparison = now;
+      void compareRoutes(current, vpn, false);
+      return;
+    }
     nextRegionCheck = 0;
     void apiRef.recheck(false).catch(() => {});
   }
 
   const clearNetworkConfirmation = () => {
-    slowRelayReads = null;
+    lastRoamCheckAt = -Infinity;
+    lastLanComparison = -Infinity;
+    nextReadCheck = 0;
+    slowReads = null;
     lastRegionCheck = -Infinity;
     nextRegionCheck = 0;
     switching?.abort();
@@ -1977,11 +2611,74 @@ export function createRemoteHostConnection(
       checkedAt: observed.at,
     });
     if (current.route.kind === "relay") {
-      writeRememberedRelayRttHint(binding.hostId, networkType, routeKey(current.route), observed.ms);
+      writeRememberedRelayRttHint(binding.hostId, networkType, current.route, observed.ms);
     }
     rebuildObservationsSnapshot();
     if (changed) publish();
     scheduleLatencyRefresh(latencyRefreshInterval(current.route, ms), false);
+  }
+
+  function preferredDirect(route: HostRoute, current: ActiveRoute, cellular: boolean) {
+    return (
+      route.kind !== "relay" &&
+      !(cellular && isPrivateLanRoute(route)) &&
+      routeRank(route, cellular) < routeRank(current.route, cellular)
+    );
+  }
+
+  function nextDiscoveryAt(route: HostRoute) {
+    const key = routeKey(route);
+    const observation = routeObservations.get(key);
+    return cooldowns.get(key)?.until ?? (observation ? observation.checkedAt + LATENCY_REFRESH_MS : 0);
+  }
+
+  // LAN and VPN may become reachable without a browser network event.
+  // Share one discovery timer independent of Relay latency sampling.
+  function schedulePreferredCheck(minDelay = LATENCY_QUICK_REFRESH_MS) {
+    clearTimeout(discoveryTimer);
+    discoveryTimer = undefined;
+    const current = active;
+    if (
+      !current ||
+      !envMonitorCleanup ||
+      mode !== "auto" ||
+      !canProbeInForeground() ||
+      globalThis.document?.visibilityState !== "visible"
+    )
+      return;
+    const cellular = networkType === "cellular";
+    const now = Date.now();
+    let due = Infinity;
+    for (const route of binding.routes) {
+      if (!preferredDirect(route, current, cellular)) continue;
+      // A cancelled cold race gets one early retry. Respect failed attempts
+      // and leave a faster verified data channel alone between comparisons.
+      due = Math.min(due, nextDiscoveryAt(route));
+    }
+    if (!Number.isFinite(due)) return;
+    discoveryTimer = setTimeout(
+      () => {
+        discoveryTimer = undefined;
+        if (active !== current || !canProbeInForeground() || mode !== "auto") return;
+        if (checking || switching || current.confirmAfterWrite || confirmationTimer || roamTimer) {
+          schedulePreferredCheck();
+          return;
+        }
+        // Don't wake the metered Relay just to learn that LAN is still
+        // unreachable. A successful candidate revalidates stale proofs.
+        const ready = ordered(binding.routes, "auto", cellular).filter(
+          (route) => preferredDirect(route, current, cellular) && nextDiscoveryAt(route) <= Date.now(),
+        );
+        if (!ready.length) {
+          schedulePreferredCheck();
+          return;
+        }
+        void compareRoutes(current, ready, true).then(() => {
+          if (active === current) schedulePreferredCheck(RECENT_DIRECT_RETRY_MS);
+        });
+      },
+      Math.max(minDelay, due - now),
+    );
   }
 
   function scheduleLatencyRefresh(delay: number, allowConfirmation = true) {
@@ -1991,6 +2688,7 @@ export function createRemoteHostConnection(
     if (
       !current ||
       !envMonitorCleanup ||
+      backgroundIdle ||
       networkType === "none" ||
       (globalThis.document?.visibilityState !== "visible" &&
         !(multiRelay && fetchRoute.relayResponseTime && !globalThis.document)) ||
@@ -2028,31 +2726,23 @@ export function createRemoteHostConnection(
           useRelayResponse(current, observed);
           return;
         }
-        void checkActiveRoute(current, allowConfirmation)
-          .then(() => {
-            // A healthy Relay can hide a LAN route that became reachable after the
-            // initial Happy Eyeballs race. Reuse this foreground latency refresh as
-            // a platform-independent opportunity to promote a better direct route.
-            const onCellular = mode === "auto" && networkType === "cellular";
-            const hasBetterRoute = binding.routes.some(
-              (route) =>
-                route !== current.route &&
-                routeRank(route, onCellular) < routeRank(current.route, onCellular) &&
-                !isCooledDown(route),
-            );
-            if (active !== current || current.route.kind !== "relay" || mode !== "auto" || checking || !hasBetterRoute)
-              return;
-            void apiRef?.recheck(false).catch(() => {});
-          })
-          .catch((error) => {
-            if (active === current) invalidateForProofError(error);
-          });
+        void checkActiveRoute(current, allowConfirmation).catch((error) => {
+          if (active === current) invalidateForProofError(error);
+        });
       },
       Math.min(delay, untilExpiry),
     );
   }
 
-  const online = () => globalThis.navigator?.onLine !== false;
+  // Native Wi-Fi and a live transport can coexist with an offline WebView.
+  const online = () => globalThis.navigator?.onLine !== false || (networkType === "wifi" && active !== null);
+  const canRefreshLan = (current: ActiveRoute) =>
+    !!onLanRoutes &&
+    binding.grant.paths.includes("lan") &&
+    mode === "auto" &&
+    current.route.kind !== "lan" &&
+    networkType !== "cellular" &&
+    networkType !== "none";
 
   function syncDirect(current: ActiveRoute, resetPath = false) {
     if (active !== current || current.route.kind !== "relay") return;
@@ -2209,6 +2899,7 @@ export function createRemoteHostConnection(
       },
       changed(handoff) {
         if (current !== active) return;
+        standby.update();
         if (handoff) {
           // Keep reads and writes already sent on their original carrier.
           // Only the event stream resumes at the store's applied cursor.
@@ -2225,48 +2916,89 @@ export function createRemoteHostConnection(
   const detachEnvMonitors = () => {
     envMonitorCleanup?.();
     envMonitorCleanup = null;
+    hiddenAt = null;
+    clearTimeout(discoveryTimer);
+    discoveryTimer = undefined;
     clearTimeout(latencyTimer);
     latencyTimer = undefined;
     clearTimeout(roamTimer);
     roamTimer = undefined;
   };
 
+  // Keep a fast failure path on healthy networks without treating ordinary
+  // cellular jitter as a dead socket. Never spend the full cold-dial budget.
+  function pathWakeBudget(current: ActiveRoute, minimumMs: number) {
+    const { srttMs, jitterMs } = currentLinkQuality();
+    const typical = current.latency?.ms ?? srttMs ?? 0;
+    return Math.round(Math.min(4_000, Math.max(minimumMs, typical * 2.5 + 350 + 2 * (jitterMs ?? 0))));
+  }
+
+  function probeStandby(current: ActiveRoute, minimumMs: number) {
+    const standby = relaySession(current.route);
+    if (!standby?.probe || !standby.connected?.()) return;
+    const generation = networkGeneration;
+    const revision = activityRevision;
+    void standby.probe(pathWakeBudget(current, minimumMs)).catch(() => {
+      if (
+        active === current &&
+        generation === networkGeneration &&
+        revision === activityRevision &&
+        !current.direct?.active &&
+        !current.pendingWrites
+      )
+        routeFailed(current);
+    });
+  }
+
   const triggerRoamRecovery = () => {
-    clearTimeout(roamTimer);
-    roamTimer = undefined;
     if (stopped || invalid || !online() || networkType === "none") return;
-    resetCooldowns();
-    quality.resetForRouteChange();
     const cur = active;
     if (!cur) return;
     cur.direct?.roamReset();
     syncDirect(cur);
     cur.direct?.checkActive();
     if (backgroundIdle || globalThis.document?.visibilityState === "hidden") return;
+    lastRoamCheckAt = Date.now();
+    // Recent traffic may belong to the old interface. Check even a preferred
+    // VPN path before waiting for the next user request to expose a dead link.
+    const cellular = networkType === "cellular";
+    const refreshRoutes = canRefreshLan(cur);
+    if (
+      !refreshRoutes &&
+      (isPrivateLanRoute(cur.route) ||
+        (cur.route.kind !== "relay" && !binding.routes.some((route) => preferredDirect(route, cur, cellular))))
+    ) {
+      if (!cur.latency) void checkFallback(cur, "roam");
+      return;
+    }
     // Check the existing WebSocket independently of the data channel.
     // A late failure on an old network cannot retire the new route.
-    const standby = relaySession(cur.route);
-    if (standby?.probe && standby.connected?.()) {
-      const generation = networkGeneration;
-      void standby.probe(1200).catch(() => {
-        if (active === cur && generation === networkGeneration && !cur.direct?.active) routeFailed(cur);
-      });
-    }
-    if (mode === "auto" && cur.route.kind !== "lan" && !checking) {
-      void apiRef?.recheck(false, { skipCurrentIfActiveWithinMs: 25_000 }).catch(() => {});
+    probeStandby(cur, networkType === "cellular" ? 2_000 : 1_200);
+    if (mode === "auto" && !checking) {
+      void apiRef?.recheck(false, { skipCurrentIfActiveWithinMs: 25_000, refreshRoutes }).catch(() => {});
     }
   };
 
   let apiRef: { recheck: (force?: boolean, opts?: RemoteRecheckOptions) => Promise<void> } | null = null;
 
   const notifyNetworkChange = () => {
+    standby.reset();
     releaseSuspended();
     if (stopped || invalid) return;
+    networkScope.abort();
+    networkScope = new AbortController();
+    // Retire only validation work. A live stream, an already submitted
+    // command and a competing cold Relay dial have independent lifetimes.
+    checking = null;
+    if (active && plainLan(active.route)) active.lanCheck = null;
     clearNetworkConfirmation();
     clearTimeout(roamTimer);
     roamTimer = undefined;
     const reachable = online() && networkType !== "none";
     if (active) {
+      active.probe = null;
+      active.probeWithAuth = false;
+      active.confirmAfterWrite = false;
       active.latency = null;
       active.observedRtt = null;
       active.downloads = undefined;
@@ -2278,8 +3010,18 @@ export function createRemoteHostConnection(
     }
     if (reachable) {
       resetCooldowns();
-      roamTimer = setTimeout(triggerRoamRecovery, 150);
+      quality.resetForRouteChange();
+      // Initial network information often arrives just before the first
+      // connection. Its own race already probes the available addresses.
+      const previous = active;
+      if (previous) {
+        roamTimer = setTimeout(() => {
+          roamTimer = undefined;
+          if (active === previous) triggerRoamRecovery();
+        }, 150);
+      }
     }
+    schedulePreferredCheck();
     // A warm Relay gets an immediate liveness check above. Give a new
     // authenticated dial or fresh application response time to supply RTT.
     scheduleLatencyRefresh(
@@ -2345,6 +3087,8 @@ export function createRemoteHostConnection(
     if (typeof globalThis.document !== "undefined" && typeof globalThis.document.addEventListener === "function") {
       const onVisibility = () => {
         if (active) syncDirect(active);
+        schedulePreferredCheck();
+        standby.update();
         if (globalThis.document.visibilityState === "hidden") {
           hiddenAt = Date.now();
           clearNetworkConfirmation();
@@ -2355,17 +3099,11 @@ export function createRemoteHostConnection(
         }
         const awayMs = hiddenAt !== null ? Date.now() - hiddenAt : 0;
         hiddenAt = null;
-        // Happy-Eyeballs Resume: after >= 10s hidden on Relay, fire an immediate lightweight WS edge probe
-        // so dead mobile/NAT sockets recover in <= 1s instead of hanging until the 8s request timeout!
-        if (awayMs >= 10_000 && active?.route.kind === "relay" && fetchRoute === defaultRouteFetch && online()) {
-          const adapter = relayFetchInstances.get(active.route);
-          const cur = active;
-          if (adapter && loadedRelay) {
-            const generation = networkGeneration;
-            void loadedRelay.probeRelayFetch(adapter, awayMs >= 25_000 ? 1_000 : 1_500).catch(() => {
-              if (active === cur && generation === networkGeneration && !cur.direct?.active) routeFailed(cur);
-            });
-          }
+        // A simultaneous network switch already schedules its own wake probe.
+        if (awayMs >= 10_000 && active && !backgroundIdle && !roamTimer && networkType !== "none" && online()) {
+          probeStandby(active, awayMs >= 25_000 ? 1_000 : 1_500);
+          if (canRefreshLan(active) && Date.now() - active.lastAuthCheckedAt >= 10_000)
+            void apiRef?.recheck(false, { refreshRoutes: true }).catch(() => {});
         }
         // Do NOT wipe route cooldowns on ordinary tab/app switches (avoids doomed 1.5s LAN probes on cellular);
         // cooldowns reset on actual network changes or explicit recheck(true).
@@ -2384,6 +3122,7 @@ export function createRemoteHostConnection(
     envMonitorCleanup = () => {
       for (const fn of cleanups) fn();
     };
+    schedulePreferredCheck();
     scheduleLatencyRefresh(LATENCY_QUICK_REFRESH_MS);
   };
 
@@ -2396,6 +3135,7 @@ export function createRemoteHostConnection(
     if (!send || !transport) return;
     return {
       connected: () => transport.getRelayFetchTelemetry(send)?.connected === true,
+      lifetime: () => transport.relaySessionLifetime(send),
       pacingLegacyDownloads: () => transport.getRelayFetchTelemetry(send)?.pacingLegacyDownloads === true,
       probe: (ms: number) => transport.probeRelayFetch(send, ms),
       ping: (timeoutMs: number) => transport.pingRelayHost(send, timeoutMs),
@@ -2403,10 +3143,74 @@ export function createRemoteHostConnection(
       suspend: (ms: number) => transport.suspendRelayFetch(send, ms),
     };
   }
+  const openingProofs = new Map<
+    HostRoute,
+    { lifetime: AbortSignal; instanceId: string; generation: number; at: number }
+  >();
+  const standby = new RelayStandby({
+    openingProof(route) {
+      const proof = openingProofs.get(route);
+      openingProofs.delete(route);
+      if (proof?.generation === networkGeneration && unmeteredRelay.has(route)) return proof;
+    },
+    current: () => active,
+    allowed: () =>
+      Boolean(
+        multiRelay &&
+          active?.route.kind === "relay" &&
+          !active.relayMetered &&
+          !active.direct?.active &&
+          mode === "auto" &&
+          !stopped &&
+          !invalid &&
+          !switching &&
+          !backgroundIdle &&
+          lowBandwidthMode !== "on" &&
+          networkType !== "cellular" &&
+          networkType !== "none" &&
+          online() &&
+          globalThis.document?.visibilityState !== "hidden" &&
+          binding.grant.revokedAt === null &&
+          binding.grant.paths.includes("relay"),
+      ),
+    expires: () => binding.grant.expiresAt,
+    select: (current) =>
+      binding.routes.find(
+        (r): r is Extract<HostRoute, { kind: "relay" }> =>
+          r.kind === "relay" &&
+          current.route.kind === "relay" &&
+          r.hostPublicKey === current.route.hostPublicKey &&
+          new URL(r.origin).origin !== new URL(current.route.origin).origin &&
+          !isCooledDown(r),
+      ),
+    session: relaySession,
+    verify: async (route, signal) => {
+      requireAccess();
+      const proof = await check(route, signal);
+      if (!proof.sessionOk || !unmeteredRelay.has(route)) return;
+      return proof.instanceId;
+    },
+    rejected(error) {
+      // A bad alternate identity or a rejected Relay credential must not
+      // retire a verified primary. A Host denial revokes the grant everywhere.
+      if (error instanceof HostRequestError && error.status === 401 && error.code === "device_unauthorized")
+        invalidateForProofError(error);
+    },
+    promote: (route, instance) => {
+      if (!active) return;
+      markRouteCooldown(active.route);
+      change(route, instance, undefined, true);
+    },
+  });
   function suspendAlternates() {
     if (!multiRelay) return;
     for (const route of binding.routes) {
-      if (route.kind === "relay" && route !== active?.route && route !== suspendedRelay?.route) {
+      if (
+        route.kind === "relay" &&
+        route !== active?.route &&
+        route !== suspendedRelay?.route &&
+        !standby.holds(route)
+      ) {
         // A losing signed proof should not keep a second socket awake for
         // ten minutes. Allow a quick confirmation without another cold dial.
         relaySession(route)?.suspend(8_000);
@@ -2430,10 +3234,13 @@ export function createRemoteHostConnection(
     retiring.add(finish);
     void idle.then(finish, finish);
   }
-  const change = (route: HostRoute | null, instanceId = "", controller?: AbortController) => {
+  const change = (route: HostRoute | null, instanceId = "", controller?: AbortController, hardFailure = false) => {
     if ((active?.route === route && active.instanceId === instanceId) || (!active && !route)) return;
+    standby.reset(route ?? undefined);
     const previous = active;
-    slowRelayReads = null;
+    if (previous && previous.route.kind !== "relay") lastDirectUse.set(routeKey(previous.route), lastActivityAt);
+    nextReadCheck = 0;
+    slowReads = null;
     const priorPath = previous ?? failedRoute;
     if (route) failedRoute = null;
     clearTimeout(confirmationTimer);
@@ -2448,7 +3255,7 @@ export function createRemoteHostConnection(
           controller: controller ?? new AbortController(),
           instanceId,
           observedRtt: null,
-          relayMetered: route.kind === "relay" && relayCapsByRoute.get(route)?.unmeteredReprDigest !== true,
+          relayMetered: route.kind === "relay" && !unmeteredRelay.has(route),
           latency: sample?.rttMs == null ? null : { ms: sample.rttMs, at: sample.checkedAt, warmSamples: [] },
           lastAuthCheckedAt: Date.now(),
           probe: null,
@@ -2464,7 +3271,7 @@ export function createRemoteHostConnection(
       releaseSuspended(route);
       quality.resetForRouteChange();
       noteActivity();
-      writeRememberedRouteKey(binding.hostId, networkType, routeKey(route));
+      writeRememberedRouteKey(binding.hostId, networkType, route);
     }
     previous?.direct?.close();
     if (!route || previous?.instanceId !== instanceId) for (const finish of retiring) finish();
@@ -2475,15 +3282,18 @@ export function createRemoteHostConnection(
       previous.instanceId === instanceId
     ) {
       regionHoldUntil = Date.now() + 30_000;
-      retireRegion(previous);
+      if (hardFailure) previous.controller.abort();
+      else retireRegion(previous);
     } else {
       previous?.controller.abort();
       if (previous?.route.kind === "relay" && previous.route !== route && suspendedRelay?.route !== previous.route) {
         closeRelayRouteTransport(previous.route);
       }
     }
-    suspendAlternates();
     if (active) syncDirect(active);
+    if (active) standby.business();
+    suspendAlternates();
+    schedulePreferredCheck();
     // A slow initial response deserves a warm check before the normal
     // metered Relay interval, including on transports without mux timings.
     scheduleLatencyRefresh(
@@ -2504,6 +3314,7 @@ export function createRemoteHostConnection(
     probes.abort();
     probes = new AbortController();
     selecting = null;
+    openingProofs.clear();
     checking = null;
     invalid = null;
     change(null);
@@ -2511,7 +3322,7 @@ export function createRemoteHostConnection(
   };
 
   const routeFailed = (current: NonNullable<typeof active>) => {
-    if (active !== current) return;
+    if (active !== current || standby.takeover()) return;
     failedRoute = { route: current.route, instanceId: current.instanceId };
     markRouteCooldown(current.route);
     change(null);
@@ -2526,7 +3337,8 @@ export function createRemoteHostConnection(
   };
 
   const observedRttMs = (): number | null => {
-    if (!active || !online()) return null;
+    if (!online()) return null;
+    if (!active) return selecting?.tail?.rttMs ?? null;
     const sample = active.observedRtt;
     if (sample && Date.now() - sample.at < latencySampleMaxAge(active.route)) return Math.round(sample.ms);
     return activeRttMs();
@@ -2557,10 +3369,12 @@ export function createRemoteHostConnection(
       Date.now() - current.lastAuthCheckedAt < LATENCY_AUTH_REVALIDATE_MS;
     const withAuth = !skipAuth;
     let run: Promise<HostProof> | null = null;
+    const signal = AbortSignal.any([current.controller.signal, networkScope.signal]);
     run = (async () => {
       let confirmDelayMs: number | null = null;
       try {
-        const proof = await check(current.route, current.controller.signal, current, { skipAuth });
+        const proof = await check(current.route, signal, current, { skipAuth });
+        signal.throwIfAborted();
         if (active === current && withAuth) learnRoute(proof);
         const recent = current.latency;
         const latest = recent?.warmSamples.at(-1);
@@ -2575,7 +3389,7 @@ export function createRemoteHostConnection(
           current.probe = null;
           current.probeWithAuth = false;
         }
-        if (active === current) {
+        if (active === current && !signal.aborted) {
           const nextDelay = confirmDelayMs ?? latencyRefreshInterval(current.route, current.latency?.ms);
           scheduleLatencyRefresh(nextDelay, confirmDelayMs === null);
         }
@@ -2586,11 +3400,59 @@ export function createRemoteHostConnection(
     return run;
   }
 
+  // Private HTTP addresses are reused across Wi-Fi networks. Challenge
+  // without a device token or an inline read before trusting this address.
+  async function challengeLan(route: HostRoute, signal: AbortSignal, interactive = false) {
+    const network = networkScope;
+    const scope = AbortSignal.any([signal, network.signal]);
+    // Even a credential-free probe requires native LAN access. Preserve the
+    // device's denial separately from errors returned by an unverified address.
+    if (local && route.kind === "lan" && needsLocalNetwork(route.origin)) {
+      await waitForLocalAccess(local.access, interactive, scope);
+      scope.throwIfAborted();
+    }
+    let result: Awaited<ReturnType<typeof prove>>;
+    try {
+      result = await prove(route, binding, fetchRoute, scope);
+      signal.throwIfAborted();
+    } catch (error) {
+      signal.throwIfAborted();
+      // A login portal or another machine at the old IP cannot revoke the
+      // pairing. An authenticated rejection below still stops selection.
+      if (network !== networkScope || error instanceof HostRequestError)
+        throw new HostRequestError(503, "unavailable", "Cannot verify this LAN address");
+      throw error;
+    }
+    if (network !== networkScope) throw new HostRequestError(503, "unavailable", "LAN changed during verification");
+    if (result.instanceHeader === result.proof.instanceId)
+      return { instanceId: result.proof.instanceId, rttMs: result.rttMs, network: network.signal };
+  }
+
+  async function confirmLanNetwork(current: ActiveRoute) {
+    while (current.lanCheck !== undefined) {
+      const network = networkScope;
+      current.lanCheck ??= challengeLan(current.route, current.controller.signal);
+      const pending = current.lanCheck;
+      try {
+        await pending;
+      } catch (error) {
+        if (network !== networkScope) continue;
+        if (current.lanCheck === pending) current.lanCheck = null;
+        throw error;
+      }
+      if (current.lanCheck === pending) delete current.lanCheck;
+    }
+  }
+
   async function check(
     route: HostRoute,
     signal: AbortSignal,
     current?: ActiveRoute,
-    opts?: { skipAuth?: boolean; initial?: (() => InitialRead | undefined) | undefined },
+    opts?: {
+      skipAuth?: boolean;
+      initial?: ((challenge?: LanChallenge) => InitialRead | undefined) | undefined;
+      interactive?: boolean;
+    },
   ): Promise<HostProof> {
     const record = (row: Omit<RouteObservation, "kind" | "checkedAt">) => {
       if (signal.aborted || !binding.routes.some((r) => routeKey(r) === routeKey(route))) return;
@@ -2600,7 +3462,7 @@ export function createRemoteHostConnection(
       const prevLatencyMs = current?.latency?.ms;
       routeObservations.set(key, { kind: route.kind, checkedAt, ...row });
       if (route.kind === "relay" && row.status === "reachable" && row.rttMs != null) {
-        writeRememberedRelayRttHint(binding.hostId, networkType, key, row.rttMs);
+        writeRememberedRelayRttHint(binding.hostId, networkType, route, row.rttMs);
       }
       if (row.status !== "reachable" && preferredCandidate?.route === route) preferredCandidate = null;
       if (current && row.rttMs != null && online()) {
@@ -2610,21 +3472,37 @@ export function createRemoteHostConnection(
         current.latency = { ms, at: checkedAt, warmSamples };
       }
       const nextLatencyMs = current?.latency?.ms;
-      const sameHealth = prevObs !== undefined && prevObs.status === row.status && prevObs.error === row.error;
+      const sameHealth =
+        prevObs !== undefined &&
+        prevObs.status === row.status &&
+        prevObs.error === row.error &&
+        prevObs.localNetworkDenied === row.localNetworkDenied;
       if (sameHealth && prevLatencyMs === nextLatencyMs && (!current || prevObs.rttMs === row.rttMs)) return;
       rebuildObservationsSnapshot();
       // For the active route, avoid waking React subscribers on sub-deadband micro-jitter when displayed RTT is steady.
       if (current && sameHealth && prevLatencyMs === nextLatencyMs) return;
       publish();
     };
-    const timeoutMs = adaptiveRouteTimeoutMs(route);
     const skipAuth = Boolean(opts?.skipAuth && current && route.kind !== "relay");
+    // A dropped read can inflate the application timeout. Keep the small
+    // credential-free LAN liveness check within the local discovery budget.
+    const timeoutMs = skipAuth && isPrivateLanRoute(route) ? routeTimeoutMs(route) : adaptiveRouteTimeoutMs(route);
     try {
+      // A fresh challenge and its authenticated proof share one access decision.
+      const challengeRequired =
+        (plainLan(route) && (!current || current.lanCheck !== undefined)) ||
+        (!current && route.kind === "lan" && !!binding.syncedLanOrigins?.includes(route.origin));
+      let challenge: LanChallenge | undefined;
+      if (challengeRequired) {
+        if (current) await confirmLanNetwork(current);
+        else challenge = await challengeLan(route, signal, opts?.interactive);
+        signal.throwIfAborted();
+      }
       // Serve ports can be reassigned to a different Host. Challenge a newly learned origin
       // without device headers before sending this device's credential for the first time.
       if (route.kind === "tailscale" && route.origin === syncedOrigin && !verifiedOrigins.has(route)) {
         try {
-          const result = await prove(route, binding, fetchRoute, signal, { timeoutMs });
+          const result = await prove(route, binding, scopedFetch, signal, { timeoutMs });
           signal.throwIfAborted();
           if (active) assertMatchingInstance(active, result.proof);
         } catch (error) {
@@ -2641,7 +3519,7 @@ export function createRemoteHostConnection(
       const warm =
         retained && retained.until > Date.now() && adapter && loadedRelay?.getRelayFetchTelemetry(adapter)?.connected;
       let budget = warm ? retained.timeoutMs : timeoutMs;
-      let initial = opts?.initial?.();
+      let initial = opts?.initial?.(challenge);
       if (route.kind === "relay" && opts?.initial && !initial && !warm) {
         // A competing LAN or Tailscale probe may fail during the WebSocket
         // and Noise handshake. Recheck just before sending the first frame,
@@ -2654,14 +3532,32 @@ export function createRemoteHostConnection(
         budget = Math.max(1, Math.ceil(budget - (performance.now() - started)));
         initial = opts.initial();
       }
+      // Don't carry trust in a private IP across interfaces between the two proofs.
+      const authSignal = challenge ? AbortSignal.any([signal, challenge.network]) : signal;
+      const openingRelay = route.kind === "relay" && !active && standby.collecting && !!selecting;
+      const generation = networkGeneration;
+      const attempt = selecting;
+      let socket: AbortSignal | undefined;
+      let proofAt = 0;
       const run = (limit: number, read?: InitialRead) =>
-        prove(route, binding, fetchRoute, signal, {
+        prove(route, binding, challengeRequired ? fetchRoute : scopedFetch, authSignal, {
           ...(skipAuth ? {} : { headers: deviceHeaders(binding) }),
           timeoutMs: limit,
+          interactive: opts?.interactive ?? false,
           initial: read,
+          ...(openingRelay
+            ? {
+                received() {
+                  socket = relaySession(route)?.lifetime?.();
+                  proofAt = Date.now();
+                },
+              }
+            : {}),
         });
-      const { proof, rttMs } = await run(budget, initial).catch((error) => {
+      const { proof, rttMs, metering } = await run(budget, initial).catch((error) => {
         signal.throwIfAborted();
+        if (challenge?.network.aborted)
+          throw new HostRequestError(503, "unavailable", "LAN changed during verification");
         // A cancelled opening read does not cancel another caller's route selection.
         if (initial?.signal?.aborted && error === initial.signal.reason) return run(timeoutMs);
         // A frozen WebView may have lost its socket without a close event.
@@ -2703,6 +3599,14 @@ export function createRemoteHostConnection(
       const instanceChanged = current && current.instanceId !== proof.instanceId;
       if (current?.direct?.active) assertMatchingInstance(current, proof);
       if (route.kind === "relay") {
+        if (
+          proof.sessionOk === true &&
+          (metering === "0" || (metering === null && proof.relayCapabilities?.unmeteredReprDigest))
+        )
+          unmeteredRelay.add(route);
+        else unmeteredRelay.delete(route);
+        if (openingRelay && attempt === selecting && !active && socket && !socket.aborted && unmeteredRelay.has(route))
+          openingProofs.set(route, { instanceId: proof.instanceId, lifetime: socket, generation, at: proofAt });
         if (proof.sessionOk === true && proof.natTraversal === true) traversalSupported.add(route);
         else traversalSupported.delete(route);
       }
@@ -2712,14 +3616,18 @@ export function createRemoteHostConnection(
       }
       if (!proof.relayCapabilities && route.kind === "relay") {
         relayCapsByRoute.delete(route);
-        if (current) current.relayCapabilities = undefined;
+        if (current) {
+          current.relayCapabilities = undefined;
+          current.relayMetered = true;
+          standby.reset();
+        }
       }
       if (proof.relayCapabilities) {
         relayCapsByRoute.set(route, proof.relayCapabilities);
         if (current) {
-          if (proof.relayCapabilities.unmeteredReprDigest) current.relayMetered = false;
-          else if (current.relayCapabilities?.unmeteredReprDigest) current.relayMetered = true;
+          if (route.kind === "relay") current.relayMetered = !unmeteredRelay.has(route);
           current.relayCapabilities = proof.relayCapabilities;
+          if (current.relayMetered) standby.reset();
         }
         if (route.kind === "relay" && proof.relayCapabilities.noiseIkKey && proof.relayCapabilities.noiseIkSig) {
           writeCachedNoiseIk(
@@ -2750,14 +3658,15 @@ export function createRemoteHostConnection(
       if (current) syncDirect(current, instanceChanged);
       return proof;
     } catch (error) {
-      if (signal.aborted) throw error;
+      signal.throwIfAborted();
       const unavailable = routeUnavailable(error);
       record({
         status: unavailable ? "unavailable" : "rejected",
+        ...(isLocalNetworkDenial(error) && { localNetworkDenied: true }),
         error: error instanceof Error ? error.message : String(error),
         rttMs: null,
       });
-      if (unavailable && !current) markRouteCooldown(route);
+      if (unavailable && !current) markRouteCooldown(route, error);
       if (error instanceof Error && error.name === "RelayIdentityError") {
         throw new HostRequestError(409, "host_identity_changed", error.message);
       }
@@ -2790,9 +3699,26 @@ export function createRemoteHostConnection(
     }
   }
 
+  function compareRoutes(current: ActiveRoute, routes: HostRoute[], skipCurrent: boolean) {
+    const attempt = promotePreferredRoute(current, routes, skipCurrent, () => true, networkType === "cellular")
+      .catch((error) => {
+        if (active === current) invalidateForProofError(error);
+      })
+      .finally(() => {
+        if (checking === attempt) {
+          checking = null;
+          suspendAlternates();
+        }
+      });
+    checking = attempt;
+    return attempt;
+  }
+
   function scheduleRouteConfirmation(candidate: NonNullable<typeof preferredCandidate>) {
     const current = active;
-    if (!current || current.route.kind !== "relay" || mode !== "auto" || !envMonitorCleanup) return;
+    if (!current || mode !== "auto" || !envMonitorCleanup || backgroundIdle) return;
+    if (current.route.kind !== "relay" && !isPrivateLanRoute(candidate.route) && candidate.route.kind !== "tailscale")
+      return;
     clearTimeout(confirmationTimer);
     confirmationTimer = setTimeout(() => {
       confirmationTimer = undefined;
@@ -2800,7 +3726,7 @@ export function createRemoteHostConnection(
         preferredCandidate !== candidate ||
         switching ||
         active !== current ||
-        checking ||
+        backgroundIdle ||
         !online() ||
         networkType === "none" ||
         globalThis.document?.visibilityState === "hidden" ||
@@ -2808,6 +3734,10 @@ export function createRemoteHostConnection(
         Date.now() - candidate.firstSeenAt >= ROUTE_PROBE_FRESH_MS
       )
         return;
+      if (checking) {
+        scheduleRouteConfirmation(candidate);
+        return;
+      }
       if (current.pendingWrites) {
         current.confirmAfterWrite = true;
         return;
@@ -2815,24 +3745,12 @@ export function createRemoteHostConnection(
       // Direct candidates may reuse a fresh proof. A regional comparison
       // requires a new signed sample on both paths.
       if (candidate.route.kind === "relay" && !eligibleForRegion(current)) return;
-      const attempt = promotePreferredRoute(
+      void compareRoutes(
         current,
         [candidate.route],
-        candidate.route.kind !== "relay",
-        () => true,
-        networkType === "cellular",
-      )
-        .catch((error) => {
-          if (active === current) invalidateForProofError(error);
-        })
-        .finally(() => {
-          if (checking === attempt) {
-            checking = null;
-            suspendAlternates();
-          }
-        });
-      checking = attempt;
-    }, PREFERRED_ROUTE_CONFIRM_MIN_MS);
+        candidate.route.kind !== "relay" && !isPrivateLanRoute(current.route),
+      );
+    }, candidate.confirmMs);
   }
 
   function preferredRouteConfirmed(route: HostRoute, instanceId: string): boolean {
@@ -2843,6 +3761,20 @@ export function createRemoteHostConnection(
     }
     const direct = active?.direct?.active;
     const candidate = routeObservations.get(routeKey(route));
+    if (active && networkType !== "cellular") {
+      const base = freshRouteRtt(active.route);
+      const next = freshRouteRtt(route);
+      // Do not oscillate back to a slow Wi-Fi address on rank alone.
+      const leavingLan = isPrivateLanRoute(active.route) && route.kind === "tailscale";
+      const returning = active.route.kind === "tailscale" && isPrivateLanRoute(route);
+      if (
+        (leavingLan && (base < LATENCY_DEGRADED_THRESHOLD_MS || !materialImprovement(base, next))) ||
+        (returning && next >= LATENCY_DEGRADED_THRESHOLD_MS && materialImprovement(next, base))
+      ) {
+        preferredCandidate = null;
+        return false;
+      }
+    }
     // A configured WAN origin or a relayed Tailscale path can be slower
     // than the already active peer-to-peer channel.
     if (
@@ -2860,11 +3792,20 @@ export function createRemoteHostConnection(
       previous.instanceId !== instanceId ||
       now - previous.firstSeenAt >= ROUTE_PROBE_FRESH_MS
     ) {
-      preferredCandidate = { route, instanceId, firstSeenAt: now };
+      // Confirm a fast private address promptly on known Wi-Fi. Keep the
+      // full settling interval for WAN, unknown interfaces and slow links.
+      const fastLan =
+        networkType === "wifi" && isPrivateLanRoute(route) && candidate?.rttMs != null && candidate.rttMs <= 80;
+      preferredCandidate = {
+        route,
+        instanceId,
+        firstSeenAt: now,
+        confirmMs: fastLan ? WIFI_LAN_CONFIRM_MS : PREFERRED_ROUTE_CONFIRM_MIN_MS,
+      };
       scheduleRouteConfirmation(preferredCandidate);
       return false;
     }
-    return now - previous.firstSeenAt >= PREFERRED_ROUTE_CONFIRM_MIN_MS;
+    return now - previous.firstSeenAt >= previous.confirmMs;
   }
 
   // The third window uses the authenticated Host mux, never the edge ping.
@@ -2883,7 +3824,7 @@ export function createRemoteHostConnection(
           ? await checkActiveRoute(current, false, true)
           : await check(path, current.controller.signal);
       assertMatchingInstance(current, proof);
-      return regionRtt(path);
+      return freshRouteRtt(path);
     };
     try {
       const [base, candidate] = await Promise.all([measure(current.route), measure(route)]);
@@ -2913,7 +3854,7 @@ export function createRemoteHostConnection(
   ) {
     const generation = networkGeneration;
     const cancelAlternatives = new AbortController();
-    const signal = AbortSignal.any([current.controller.signal, cancelAlternatives.signal]);
+    const signal = AbortSignal.any([current.controller.signal, networkScope.signal, cancelAlternatives.signal]);
     let currentProbe: Promise<boolean> | undefined;
     const verifyCurrent = () => {
       if (!currentProbe) {
@@ -2944,7 +3885,7 @@ export function createRemoteHostConnection(
       signal.throwIfAborted();
       const currentVerified = !currentProbe || (await currentProbe);
       signal.throwIfAborted();
-      if (networkGeneration !== generation) return;
+      if (networkGeneration !== generation || !binding.routes.includes(route)) return;
       if (currentVerified) assertMatchingInstance(current, proof);
       if (currentVerified || recentlyActive()) {
         if (current.instanceId !== proof.instanceId || !preferredRouteConfirmed(route, proof.instanceId)) return;
@@ -2968,46 +3909,234 @@ export function createRemoteHostConnection(
     }
   }
 
+  function canProbeInForeground() {
+    return (
+      !stopped &&
+      !invalid &&
+      !backgroundIdle &&
+      networkType !== "none" &&
+      online() &&
+      globalThis.document?.visibilityState !== "hidden"
+    );
+  }
+
+  // One timer per route. A successful sibling read or SSE heartbeat
+  // postpones the check, but must not strand requests still awaiting headers.
+  function watchPendingRead(current: ActiveRoute) {
+    current.pendingReads ??= { pending: 0 };
+    const reads = current.pendingReads;
+    reads.pending++;
+    function arm(delay: number) {
+      if (reads.timer !== undefined) return;
+      const revision = activityRevision;
+      reads.timer = setTimeout(() => {
+        delete reads.timer;
+        if (!reads.pending || current !== active || current.direct?.active || !canProbeInForeground()) return;
+        const cooldown = nextReadCheck - Date.now();
+        if (
+          (revision !== activityRevision && !standby.ready()) ||
+          current.pendingWrites ||
+          switching ||
+          checking ||
+          cooldown > 0
+        ) {
+          arm(Math.max(2_000, cooldown));
+          return;
+        }
+        const probe = checkFallback(current, "read");
+        // A failed backup may become available before the read times out.
+        // Keep one watch for the whole batch, never one per waiting caller.
+        void probe?.then((retry) => {
+          if (reads.pending && current === active && (retry || activityRevision !== revision) && canProbeInForeground())
+            arm(Math.max(READ_CHECK_MS, nextReadCheck - Date.now()));
+        });
+      }, delay);
+    }
+    arm(standby.ready() ? pathWakeBudget(current, 500) : READ_CHECK_MS);
+    return () => {
+      if (--reads.pending) return;
+      clearTimeout(reads.timer);
+      delete current.pendingReads;
+    };
+  }
+
+  // A network switch can silently strand HTTP or the Relay mux. Start
+  // verifying alternatives if the separate health probe also stalls, but
+  // let the original requests continue until a replacement is verified.
+  function checkFallback(current: ActiveRoute, reason: "read" | "roam") {
+    const generation = networkGeneration;
+    const revision = activityRevision;
+    const stillIdle = () =>
+      active === current &&
+      !current.direct?.active &&
+      networkGeneration === generation &&
+      (activityRevision === revision ||
+        (reason === "read" && (standby.ready() || Date.now() - lastActivityAt >= READ_CHECK_MS))) &&
+      (reason === "roam" || !!current.pendingReads?.pending) &&
+      !current.pendingWrites &&
+      !switching &&
+      canProbeInForeground();
+    if (checking || !stillIdle() || Date.now() < nextReadCheck) return;
+    const cellular = mode === "auto" && networkType === "cellular";
+    const alternatives = ordered(binding.routes, mode, cellular).filter((r) => routeKey(r) !== routeKey(current.route));
+    if (!alternatives.length) return;
+    nextReadCheck = Date.now() + READ_CHECK_COOLDOWN_MS;
+    const alternate = new AbortController();
+    const signal = AbortSignal.any([current.controller.signal, networkScope.signal, alternate.signal]);
+    let retry = false;
+    const attempt = (async () => {
+      const health = current.lanCheck !== undefined ? confirmLanNetwork(current) : checkActiveRoute(current, false);
+      // A slow but responsive route can still win while the backup is
+      // connecting. Never let a late callback affect a replacement stream.
+      const checked = health.then(
+        () => alternate.abort(),
+        (error) => {
+          if (routeUnavailable(error)) return;
+          alternate.abort();
+          if (active === current && generation === networkGeneration) invalidateForProofError(error);
+        },
+      );
+      const privateLan = isPrivateLanRoute(current.route);
+      if (privateLan && !cellular && (networkType !== "wifi" || current.lanCheck !== undefined)) {
+        // Permission decisions may precede a private network challenge.
+        await checked;
+      } else {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          await Promise.race([
+            checked,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, pathWakeBudget(current, standby.ready() ? 500 : privateLan ? 650 : 1_000));
+            }),
+          ]);
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      if (signal.aborted || !stillIdle()) return;
+      if (standby.takeover()) return;
+      const available = alternatives.filter((route) => !isCooledDown(route));
+      const { route, result } = await selectRoute(
+        prioritizeRelayRoutesByLatency(available.length ? available : alternatives),
+        (candidate, signal) => check(candidate, signal),
+        signal,
+        cellular,
+      );
+      if (signal.aborted || !stillIdle() || !binding.routes.includes(route)) return;
+      requireAccess();
+      assertMatchingInstance(current, result);
+      markRouteCooldown(current.route);
+      change(route, result.instanceId);
+    })()
+      .catch((error) => {
+        if (signal.aborted || active !== current || generation !== networkGeneration) return;
+        retry = routeUnavailable(error);
+        if (!retry) invalidateForProofError(error);
+      })
+      .finally(() => {
+        if (checking === attempt) {
+          checking = null;
+          suspendAlternates();
+        }
+      });
+    checking = attempt;
+    return attempt.then(() => retry);
+  }
+
   const ALL_ROUTES_EXHAUSTED_COOLDOWN_MS = 1_500;
 
-  async function ensureActiveRoute(initial?: InitialRead): Promise<NonNullable<typeof active>> {
+  async function ensureActiveRoute(
+    initial?: InitialRead,
+    preparing?: "route" | "restore",
+  ): Promise<NonNullable<typeof active>> {
     if (stopped) throw new Error("Host disconnected");
     requireAccess();
+    if (active?.lanCheck !== undefined) {
+      const current = active;
+      try {
+        await confirmLanNetwork(current);
+      } catch (error) {
+        // A verified handoff aborts the old address challenge. Requests
+        // waiting here have not sent a single byte on either network yet.
+        if (!active || active === current) {
+          if (!routeUnavailable(error) || current.pendingWrites) throw error;
+          routeFailed(current);
+        } else if (active.instanceId !== current.instanceId) throw error;
+      }
+      if (stopped) throw new Error("Host disconnected");
+      requireAccess();
+    }
     const probe = probes.signal;
     if (!active && !selecting) {
       const onCellular = mode === "auto" && networkType === "cellular";
       const candidates = ordered(binding.routes, mode, onCellular);
       const available = candidates.filter((path) => !isCooledDown(path));
       if (available.length === 0 && Date.now() - lastAllRoutesExhaustedAt < ALL_ROUTES_EXHAUSTED_COOLDOWN_MS) {
-        throw new Error("Unable to reach any authorized route for this Host");
+        throw new HostRequestError(503, "unavailable", "Unable to reach any authorized route for this Host");
       }
       const pool = available.length ? available : candidates;
       const rememberedKey = mode === "auto" ? readRememberedRouteKey(binding.hostId, networkType) : null;
       const hintedRoute =
-        rememberedKey && available.length > 0 ? pool.find((r) => routeKey(r) === rememberedKey) : undefined;
+        rememberedKey && available.length > 0
+          ? pool.find((r) => routeKey(r) === rememberedKey && !(onCellular && isPrivateLanRoute(r)))
+          : undefined;
       const latencyOrderedPool = prioritizeRelayRoutesByLatency(pool);
       const orderedPool = hintedRoute
         ? [hintedRoute, ...latencyOrderedPool.filter((r) => r !== hintedRoute)]
         : latencyOrderedPool;
+      // A saved conversation starts the dial while IndexedDB looks up the snapshot validator.
+      // The first snapshot can still join before the authenticated proof leaves the client.
+      const acceptSnapshot = !!preparing && fetchRoute === defaultRouteFetch;
+      let releaseSnapshot: (() => void) | undefined;
       const attempt = selectRoute(
         orderedPool,
-        (route, routeSignal, isOnlyCandidate) =>
-          check(route, routeSignal, undefined, {
+        async (route, routeSignal, isOnlyCandidate) => {
+          // HTTPS can send the authenticated proof immediately, ahead of the
+          // store's validator lookup. Let the queued snapshot join that request.
+          // LAN challenges, Relay handshakes and competing routes start at once.
+          if (
+            acceptSnapshot &&
+            preparing === "restore" &&
+            !initial &&
+            isOnlyCandidate() &&
+            route.kind !== "relay" &&
+            !plainLan(route) &&
+            !(route.kind === "lan" && binding.syncedLanOrigins?.includes(route.origin)) &&
+            !(route.kind === "tailscale" && route.origin === syncedOrigin)
+          ) {
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, SNAPSHOT_CACHE_WAIT_MS);
+              releaseSnapshot = () => {
+                clearTimeout(timer);
+                resolve();
+              };
+            });
+            routeSignal.throwIfAborted();
+            requireAccess();
+          }
+          return check(route, routeSignal, undefined, {
             // Allow piggybacking initial snapshot/SSE on both Relay and Direct routes!
             // For SSE, require `isOnlyCandidate()` so we never open duplicate speculative streams;
             // for idempotent `/api/snapshot`, also allow a remembered Relay (`hintedRoute`) to piggyback
             // immediately instead of stalling 2.5s behind a blackholed LAN route.
-            initial: initial
-              ? () => {
-                  if (initial.owner && initial.owner !== route) return undefined;
-                  if (isOnlyCandidate()) return initial;
-                  if (initial.url.pathname === Routes.snapshot && route === hintedRoute && route.kind === "relay") {
-                    return initial;
+            initial:
+              initial || acceptSnapshot
+                ? (challenge) => {
+                    if (!initial || initial.signal?.aborted) return undefined;
+                    if (initial.owner && initial.owner !== route) return undefined;
+                    if (isOnlyCandidate()) {
+                      if (challenge && initial.url.pathname === Routes.snapshot && selecting?.promise === attempt)
+                        selecting.offerTail?.(route, challenge, initial);
+                      return initial;
+                    }
+                    if (initial.url.pathname === Routes.snapshot && route === hintedRoute && route.kind === "relay") {
+                      return initial;
+                    }
+                    return undefined;
                   }
-                  return undefined;
-                }
-              : undefined,
-          }),
+                : undefined,
+          });
+        },
         probe,
         onCellular,
         hintedRoute ? rememberedKey : null,
@@ -3036,11 +4165,22 @@ export function createRemoteHostConnection(
           throw error;
         })
         .finally(() => {
-          if (selecting === attempt) selecting = null;
+          if (selecting?.promise === attempt) {
+            selecting = null;
+            openingProofs.clear();
+          }
         });
-      selecting = attempt;
+      selecting = { promise: attempt };
+      if (acceptSnapshot) {
+        selecting.attachSnapshot = (read) => {
+          initial ??= read;
+          releaseSnapshot?.();
+        };
+      }
+    } else if (!active && initial?.url.pathname === Routes.snapshot) {
+      selecting?.attachSnapshot?.(initial);
     }
-    if (!active) await selecting;
+    if (!active) await selecting?.promise;
     const current = active;
     if (!current) throw new Error("Host disconnected");
     return current;
@@ -3063,7 +4203,8 @@ export function createRemoteHostConnection(
       streaming ||
       active !== route ||
       route.activeSseCount === 0 ||
-      now - lastActivityAt >= LIVE_SSE_ERROR_PROTECT_WINDOW_MS
+      now - lastActivityAt >=
+        (route.route.kind === "relay" ? RELAY_SSE_ERROR_PROTECT_WINDOW_MS : LIVE_SSE_ERROR_PROTECT_WINDOW_MS)
     )
       return false;
     // Allow a single burst of concurrent resource failures without tearing down a healthy SSE stream,
@@ -3079,6 +4220,15 @@ export function createRemoteHostConnection(
 
   const downloads = new WeakMap<Response, (bytes: number, blob?: Blob) => void>();
   const busyDownloads = new WeakMap<typeof fetch, number>();
+  const relayDownloads = new WeakMap<ActiveRoute, number>();
+  function trackRelayDownload(current: ActiveRoute) {
+    relayDownloads.set(current, (relayDownloads.get(current) ?? 0) + 1);
+    return () => {
+      const left = (relayDownloads.get(current) ?? 1) - 1;
+      if (left) relayDownloads.set(current, left);
+      else relayDownloads.delete(current);
+    };
+  }
   function reserveDownload(send: typeof fetch, route: ActiveRoute, channelMs: number) {
     if (
       route.relayMetered ||
@@ -3094,6 +4244,59 @@ export function createRemoteHostConnection(
       else busyDownloads.delete(send);
     };
   }
+  function openColdTail(url: URL, init: RequestInit | undefined) {
+    const tail = selecting?.tail;
+    if (
+      !tail ||
+      active ||
+      tail.network.aborted ||
+      tail.controller.signal.aborted ||
+      !canProbeInForeground() ||
+      url.pathname !== tail.path ||
+      url.searchParams.get("compact") !== "1" ||
+      ["sinceSeq", "beforeTurn", "afterTurn", "aroundTurn"].some((key) => url.searchParams.has(key)) ||
+      new Headers(init?.headers).has("x-ramulus-prefetch")
+    )
+      return;
+    requireAccess();
+    delete selecting?.tail;
+    const started = performance.now();
+    const signal = AbortSignal.any([tail.controller.signal, tail.network, ...(init?.signal ? [init.signal] : [])]);
+    // Bind the actual GET to the same controller as the proof. Do not let a
+    // fast response (even a 401) affect the client while verification is pending.
+    const pending = fetchRoute(tail.route, binding.hostId)(originOf(tail.route) + url.pathname + url.search, {
+      ...init,
+      credentials: "omit",
+      redirect: "error",
+      signal,
+    }).then(
+      (response) => ({ response, headersMs: performance.now() - started }),
+      (error: unknown) => ({ error }),
+    );
+    return async (current: ActiveRoute, signal: AbortSignal) => {
+      const result = await pending;
+      signal.throwIfAborted();
+      if (tail.network.aborted) throw new HostRequestError(503, "unavailable", "LAN changed during startup");
+      const matches =
+        current.route === tail.route &&
+        current.controller === tail.controller &&
+        current.instanceId === tail.instanceId;
+      if ("error" in result) {
+        if (matches) throw result.error;
+        return;
+      }
+      const { headers } = result.response;
+      if (
+        matches &&
+        headers.get("x-ramulus-host-id") === binding.hostId &&
+        headers.get("x-ramulus-data-epoch") === binding.dataEpoch &&
+        headers.get("x-ramulus-instance-id") === current.instanceId
+      )
+        return result;
+      void result.response.body?.cancel().catch(() => {});
+    };
+  }
+
   const binaryReaders = new WeakMap<Response, () => Promise<Blob>>();
   const routed: typeof fetch = async (input, init) => {
     if (stopped) throw new Error("Host disconnected");
@@ -3111,12 +4314,13 @@ export function createRemoteHostConnection(
       init?.signal?.throwIfAborted();
       const initial: InitialRead | undefined =
         !active &&
-        !selecting &&
+        (!selecting || (selecting.attachSnapshot && url.pathname === Routes.snapshot)) &&
         fetchRoute === defaultRouteFetch &&
         method === "GET" &&
         (url.pathname === Routes.snapshot || url.pathname === Routes.events)
           ? { url, headers: new Headers(init?.headers), signal: init?.signal, controller: new AbortController() }
           : undefined;
+      const openingTail = attempt === 0 && method === "GET" && !isStreaming ? openColdTail(url, init) : undefined;
       let current = await ensureActiveRoute(initial);
       // Only the short persistence step holds new writes. The old route remains
       // fully usable while we verify the requested address.
@@ -3183,7 +4387,31 @@ export function createRemoteHostConnection(
           (resource && current.direct?.usingPeerRelay && live && current.downloads?.preferWebSocket(resource)));
       const link = !useStandby && supportsDirectTransport(url.pathname) ? current.direct?.active : null;
       const wasPeerRelay = !!link && current.direct?.usingPeerRelay;
-      const send = link?.send ?? fetchRoute(current.route, binding.hostId);
+      // Only small, side-effect-free reads use an already authenticated
+      // second WSS. Neither file suffixes nor writes are switched here.
+      const regionalRead =
+        !link &&
+        !live &&
+        attempt === 0 &&
+        canFailoverRetry &&
+        !initial &&
+        !openingTail &&
+        relayDownloads.has(current) &&
+        (url.pathname === HostAccessRoutes.sessionGrant || /^\/api\/receipts\/[^/]+$/.test(url.pathname)) &&
+        !new Headers(init?.headers).has("range")
+          ? standby.readRoute()
+          : undefined;
+      const regionFile =
+        !live &&
+        current.route.kind === "relay" &&
+        method === "GET" &&
+        multiRelay &&
+        !current.relayMetered &&
+        !isStreaming &&
+        /^\/api\/(?:workspaces\/[^/]+\/file-preview|attachments\/[^/]+)$/.test(url.pathname);
+      const destination = regionalRead ?? current.route;
+      const send = link?.send ?? fetchRoute(destination, binding.hostId);
+      const pendingRegionFile = regionFile ? trackRelayDownload(current) : undefined;
       const unwatch = link && !isStreaming && !canFailoverRetry ? current.direct?.watchRequest(link) : undefined;
       // A file response can fill SCTP before its headers have crossed the
       // network. Cover that interval too, using recent latency from this path.
@@ -3198,6 +4426,10 @@ export function createRemoteHostConnection(
             )
           : undefined;
       const t0 = performance.now();
+      const stopReadWatch =
+        attempt === 0 && canFailoverRetry && hasOtherRoute && !live && !regionalRead && url.pathname !== "/api/health"
+          ? watchPendingRead(current)
+          : undefined;
       // The SSE heartbeat watchdog starts after headers arrive.
       const opening = isEventStream ? new AbortController() : null;
       const openingTimer = opening
@@ -3214,17 +4446,16 @@ export function createRemoteHostConnection(
         if (init?.signal) signals.push(init.signal);
         if (opening) signals.push(opening.signal);
         const signal = signals.length === 1 ? control : AbortSignal.any(signals);
-        const targetUrl = originOf(current.route) + url.pathname + url.search;
+        const targetUrl = originOf(destination) + url.pathname + url.search;
         const reqInit: RequestInit = {
           ...init,
           signal,
           redirect: "error",
           credentials: "omit",
         };
-        let response: Response;
-        if (initial?.response) {
-          response = initial.response;
-        } else if (link && canFailoverRetry && current.route.kind === "relay") {
+        const early = openingTail ? await openingTail(current, signal) : undefined;
+        let response = initial?.response ?? early?.response;
+        if (!response && link && canFailoverRetry && current.route.kind === "relay") {
           const hedgeMs = current.direct?.usingPeerRelay
             ? Math.min(
                 2500,
@@ -3252,7 +4483,7 @@ export function createRemoteHostConnection(
           );
           response = hedged.response;
           viaRelayHedge = hedged.viaRelayHedge;
-        } else {
+        } else if (!response) {
           response = await send(targetUrl, reqInit);
         }
         signal.throwIfAborted();
@@ -3267,14 +4498,38 @@ export function createRemoteHostConnection(
           void response.body?.cancel().catch(() => {});
           throw unauthorized;
         }
+        if (regionalRead) {
+          const instance = response.headers.get("x-ramulus-instance-id");
+          if (
+            active !== current ||
+            standby.readRoute() !== regionalRead ||
+            response.headers.get("x-ramulus-host-id") !== binding.hostId ||
+            response.headers.get("x-ramulus-data-epoch") !== binding.dataEpoch ||
+            (instance && instance !== current.instanceId) ||
+            response.status >= 502 ||
+            response.headers.get("x-ramulus-relay-metered") !== "0"
+          ) {
+            void response.body?.cancel().catch(() => {});
+            standby.retire(regionalRead);
+            continue;
+          }
+          if (response.ok) {
+            standby.business();
+            if (instance === current.instanceId) standby.verifiedRead(regionalRead);
+          }
+          return response;
+        }
         const hostAnswered = response.headers.get("x-ramulus-instance-id") === current.instanceId;
         const relayMetered = response.headers.get("x-ramulus-relay-metered");
         if (active === current && current.route.kind === "relay" && (relayMetered === "0" || relayMetered === "1")) {
           if (link && !viaRelayHedge) link.metered = relayMetered === "1";
-          else current.relayMetered = relayMetered === "1";
+          else {
+            current.relayMetered = relayMetered === "1";
+            if (current.relayMetered) standby.reset();
+          }
         }
         if (response.status >= 502 && response.status <= 504 && !hostAnswered) {
-          quality.recordOutcome(false);
+          recordQuality(null);
           if (link && !viaRelayHedge) {
             current.direct?.fail(link);
             if (attempt === 0 && canFailoverRetry && active === current && !init?.signal?.aborted) {
@@ -3304,6 +4559,16 @@ export function createRemoteHostConnection(
             }
           }
           return response;
+        }
+        if (regionFile && response.ok && active === current) {
+          binaryReaders.set(response, async () => {
+            const release = trackRelayDownload(current);
+            try {
+              return await response.blob();
+            } finally {
+              release();
+            }
+          });
         }
         if (resource && response.status === 200 && !viaRelayHedge && active === current) {
           current.downloads ??= new PeerDownloadHistory();
@@ -3398,28 +4663,33 @@ export function createRemoteHostConnection(
           }
         }
         noteActivity();
+        if (active === current && response.ok) standby.business();
         if (
           !isStreaming &&
           (response.ok || response.status === 304) &&
           active === current &&
           !viaRelayHedge &&
+          // The proof already measured this request. Reusing its response takes
+          // almost zero time and would erase the first real weak-link sample.
+          !initial?.response &&
           (link ?? null) === (current.direct?.active ?? null)
         ) {
           const muxSample = fetchRoute.relayResponseTime?.(response) ?? loadedRelay?.getRelayResponseTime(response);
-          const rawSample = muxSample ?? Math.max(0, Math.min(30_000, performance.now() - t0));
+          const rawSample = muxSample ?? Math.max(0, Math.min(30_000, early?.headersMs ?? performance.now() - t0));
           const appDur = parseServerTimingAppMs(response);
           const sample = appDur > 0 && rawSample > appDur ? Math.max(1, rawSample - appDur) : rawSample;
-          const prevGrade = currentLinkQuality().grade;
-          quality.recordRtt(sample);
-          const nextGrade = currentLinkQuality().grade;
+          recordQuality(sample);
           const now = Date.now();
           const previous = current.observedRtt;
           const recent = previous && now - previous.at < latencySampleMaxAge(current.route) ? previous.ms : null;
           current.observedRtt = { ms: recent === null ? sample : recent * 0.7 + sample * 0.3, at: now };
-          if (multiRelay && !link && !writing && muxSample !== undefined && Number.isFinite(muxSample)) {
-            observeRelayDelay(current, Math.max(0, muxSample - appDur), now);
+          if (
+            !link &&
+            !writing &&
+            (current.route.kind === "lan" || (multiRelay && muxSample !== undefined && Number.isFinite(muxSample)))
+          ) {
+            observePathDelay(current, Math.max(0, rawSample - appDur), now);
           }
-          if (prevGrade !== nextGrade) publish();
           // A snapshot can take longer to prepare than an ordinary request.
           // Reuse the first faster response without adding a metered probe.
           if (
@@ -3444,11 +4714,11 @@ export function createRemoteHostConnection(
         }
         return response;
       } catch (error) {
-        if (!init?.signal?.aborted && routeUnavailable(error)) {
-          const prevGrade = currentLinkQuality().grade;
-          quality.recordOutcome(false);
-          if (prevGrade !== currentLinkQuality().grade) publish();
+        if (regionalRead && !init?.signal?.aborted && !invalid && !stopped && routeUnavailable(error)) {
+          standby.retire(regionalRead);
+          continue;
         }
+        if (active === current && !init?.signal?.aborted && routeUnavailable(error)) recordQuality(null);
         if (
           link &&
           !viaRelayHedge &&
@@ -3485,7 +4755,22 @@ export function createRemoteHostConnection(
         )
           continue;
         if (routeUnavailable(error) && !init?.signal?.aborted && !current.direct?.active) {
-          if (!protectStream(current, isStreaming)) {
+          if (protectStream(current, isStreaming)) {
+            // A pooled HTTP connection can go stale while SSE is still
+            // receiving events. Limit a burst to one extra read in total.
+            if (
+              attempt === 0 &&
+              canFailoverRetry &&
+              error instanceof TypeError &&
+              isTransientHostReadError(error) &&
+              current.route.kind !== "relay" &&
+              Date.now() >= (current.nextReadRetryAt ?? 0) &&
+              canProbeInForeground()
+            ) {
+              current.nextReadRetryAt = Date.now() + READ_CHECK_COOLDOWN_MS;
+              continue;
+            }
+          } else {
             routeFailed(current);
             if (
               attempt === 0 &&
@@ -3500,7 +4785,9 @@ export function createRemoteHostConnection(
         }
         throw error;
       } finally {
+        stopReadWatch?.();
         pendingDownload?.();
+        pendingRegionFile?.();
         unwatch?.();
         if (writing && --current.pendingWrites === 0) {
           for (const wake of current.writesDrained ?? []) wake();
@@ -3520,7 +4807,7 @@ export function createRemoteHostConnection(
   const baseClient = createHostClient({
     baseUrl: VIRTUAL_ORIGIN,
     fetch: routed,
-    ...(fetchRoute.peerRelay || fetchRoute.nativeDirect || fetchRoute === defaultRouteFetch
+    ...(fetchRoute.relaySession || fetchRoute.peerRelay || fetchRoute.nativeDirect || fetchRoute === defaultRouteFetch
       ? {
           onBinaryRead: (response: Response, bytes: number, blob?: Blob) => downloads.get(response)?.(bytes, blob),
           readBinaryBlob: (response: Response) => binaryReaders.get(response)?.() ?? response.blob(),
@@ -3534,6 +4821,10 @@ export function createRemoteHostConnection(
     isRelayMetered,
     supportsTerminalDuplex: () => Boolean(active?.relayCapabilities?.terminalDuplex),
     getDirectBaseUrl: activeDirectOrigin,
+    ...(local?.access.allowLanWebSocket && {
+      getLanSocketOrigin: () =>
+        active?.route.kind === "lan" && needsLocalNetwork(active.route.origin) ? active.route.origin : null,
+    }),
     getLinkQuality: currentLinkQuality,
     getLowBandwidthMode: () => lowBandwidthMode,
     onRouteChange(restart, lifetime) {
@@ -3547,8 +4838,35 @@ export function createRemoteHostConnection(
     client: {
       ...baseClient,
       observedRttMs,
-      async prepareRoute() {
-        await ensureActiveRoute();
+      async prepareRoute(tail?: RestoringTail) {
+        const verified = ensureActiveRoute(undefined, tail ? "restore" : "route");
+        const attempt = selecting;
+        if (!tail || !attempt || attempt.offerTail || fetchRoute !== defaultRouteFetch) {
+          await verified;
+          return;
+        }
+        // Only the first saved tab can join the snapshot. The ordinary read still
+        // waits for verified selection before exposing headers, a body or an error.
+        await new Promise<void>((resolve, reject) => {
+          verified.then(() => resolve(), reject);
+          attempt.offerTail = (route, challenge, snapshot) => {
+            if (
+              !plainLan(route) ||
+              !isPrivateLanRoute(route) ||
+              isLoopbackHostname(new URL(route.origin).hostname) ||
+              !canProbeInForeground() ||
+              !tail.cacheMiss()
+            )
+              return;
+            attempt.tail = {
+              ...challenge,
+              path: Routes.conversation(tail.agentId),
+              route,
+              controller: snapshot.controller,
+            };
+            resolve();
+          };
+        });
       },
       async createPeerRelayDescriptor(
         endpoint?: string,
@@ -3664,6 +4982,7 @@ export function createRemoteHostConnection(
           for await (const event of events) {
             if (openedRef.current !== active || signal.aborted) break;
             noteActivity();
+            if (event.type !== "host.cursor") standby.business();
             if (openedRef.direct && event.type !== "host.cursor") active?.direct?.noteEvent(openedRef.direct);
             yield event;
           }
@@ -3701,7 +5020,15 @@ export function createRemoteHostConnection(
     directDiagnostics(): DirectPathDiagnostics | undefined {
       if (active?.nativeRelayAvailable && !fetchRoute.nativeDirect) return undefined;
       if (mode !== "auto" || !allowNatTraversal || active?.route.kind !== "relay") return undefined;
-      if (active.direct) return active.direct.diagnostics();
+      if (active.direct) {
+        const diagnostics = active.direct.diagnostics();
+        if (backgroundIdle && diagnostics.state !== "active") {
+          diagnostics.idle = true;
+          delete diagnostics.retryAt;
+          delete diagnostics.stage;
+        }
+        return diagnostics;
+      }
       return {
         state: "unavailable",
         reason:
@@ -3740,19 +5067,29 @@ export function createRemoteHostConnection(
     supportsTerminalDuplex(): boolean {
       return Boolean(active?.relayCapabilities?.terminalDuplex);
     },
+    setRelayStandby(enabled: boolean) {
+      standby.setEnabled(enabled);
+    },
+    relayStandbyStatus: () => standby.status(),
     setBackgroundIdle(idle: boolean) {
       if (backgroundIdle === idle) return;
       backgroundIdle = idle;
+      standby.update();
       if (active) syncDirect(active);
+      if (active?.direct && active.direct.state !== "active") publish();
+      schedulePreferredCheck();
+      scheduleLatencyRefresh(LATENCY_FOREGROUND_SETTLE_MS);
     },
     setNatTraversal(enabled: boolean) {
       allowNatTraversal = enabled;
       if (active) syncDirect(active);
     },
     linkQuality: currentLinkQuality,
+    isLoopback,
     setLowBandwidthMode(nextMode: LowBandwidthMode) {
       if (lowBandwidthMode === nextMode) return;
       lowBandwidthMode = nextMode;
+      standby.update();
       publish();
     },
     activeRouteKind,
@@ -3774,6 +5111,7 @@ export function createRemoteHostConnection(
       clearNetworkConfirmation();
       const controller = new AbortController();
       switching = controller;
+      standby.reset();
       const generation = networkGeneration;
       const current = active;
       let signal = current ? AbortSignal.any([controller.signal, current.controller.signal]) : controller.signal;
@@ -3788,7 +5126,11 @@ export function createRemoteHostConnection(
       };
       try {
         if (current && next !== "auto" && (current.route.kind !== next || current.direct?.active)) {
-          target = await selectRoute(ordered(binding.routes, next), (route, scope) => check(route, scope), signal);
+          target = await selectRoute(
+            ordered(binding.routes, next),
+            (route, scope) => check(route, scope, undefined, { interactive: true }),
+            signal,
+          );
           signal = deadline(signal, ROUTE_PROBE_FRESH_MS);
           validate();
         }
@@ -3820,33 +5162,58 @@ export function createRemoteHostConnection(
       } finally {
         if (target?.route.kind === "relay" && active?.route !== target.route) closeRelayRouteTransport(target.route);
         if (switching === controller) switching = null;
+        standby.update();
         if (release) {
           committingMode = null;
           release();
         }
       }
+      schedulePreferredCheck();
       if (next === "auto" && active)
         void this.recheck(false, { resetCooldowns: true, skipCurrentIfActiveWithinMs: 25_000 });
     },
-    updateRoutes(nextRoutes: readonly HostRoute[], learnedOrigin?: string) {
+    updateRoutes(nextRoutes: readonly HostRoute[], learnedOrigin?: string, lanOrigins?: string[] | null) {
       if (nextRoutes.length === 0) return;
+      lastRoamCheckAt = -Infinity;
       releaseSuspended();
       switching?.abort();
       syncedOrigin = learnedOrigin;
+      binding.syncedLanOrigins = lanOrigins;
+      standby.reset();
       binding.routes = [...nextRoutes];
+      multiRelay = binding.routes.filter((r) => r.kind === "relay").length > 1;
+      if (active?.route.kind === "relay") {
+        const previous = active.route;
+        if (
+          !nextRoutes.some(
+            (r) =>
+              r.kind === "relay" &&
+              r.origin === previous.origin &&
+              r.accessToken === previous.accessToken &&
+              r.hostPublicKey === previous.hostPublicKey,
+          )
+        ) {
+          change(null);
+        }
+      }
+      standby.update();
       for (const key of routeObservations.keys()) {
-        if (!nextRoutes.some((route) => routeKey(route) === key)) routeObservations.delete(key);
+        if (!nextRoutes.some((route) => routeKey(route) === key)) {
+          routeObservations.delete(key);
+          lastDirectUse.delete(key);
+        }
       }
       rebuildObservationsSnapshot();
       if (active) syncDirect(active);
       lastAllRoutesExhaustedAt = 0;
       resetCooldowns();
+      schedulePreferredCheck();
       if (!active) {
         clearNetworkConfirmation();
       } else if (mode === "auto" && active.route.kind !== "lan" && !stopped) {
         // An authenticated recheck may itself discover the new address. Its candidate list
         // was already frozen, so wait for it to finish before probing the additions.
-        void Promise.resolve(checking ?? selecting)
+        void Promise.resolve(checking ?? selecting?.promise)
           .then(() =>
             this.recheck(false, {
               resetCooldowns: true,
@@ -3859,6 +5226,9 @@ export function createRemoteHostConnection(
     },
     async recheck(force = false, recheckOpts?: RemoteRecheckOptions) {
       if (checking) return checking;
+      // The shell also reports the same interface change after its own
+      // debounce. Preserve the first proof and its scheduled confirmation.
+      if (!force && recheckOpts?.resetCooldowns && Date.now() - lastRoamCheckAt < NETWORK_RECHECK_COALESCE_MS) return;
       if (force || recheckOpts?.resetCooldowns) resetCooldowns();
       if (!force && recheckOpts?.resetCooldowns) clearNetworkConfirmation();
       const current = active;
@@ -3869,29 +5239,29 @@ export function createRemoteHostConnection(
       const activityWindow = force ? 0 : (recheckOpts?.skipCurrentIfActiveWithinMs ?? 0);
       const recentlyActive = () =>
         lastActivityAt > activityAtStart || (lastActivityAt > 0 && Date.now() - lastActivityAt < activityWindow);
-      const skipCurrent = recentlyActive() && Date.now() - lastProbeAt < ROUTE_PROBE_FRESH_MS;
+      const skipCurrent =
+        !(recheckOpts?.refreshRoutes && canRefreshLan(current)) &&
+        recentlyActive() &&
+        Date.now() - lastProbeAt < ROUTE_PROBE_FRESH_MS;
       const onCellular = mode === "auto" && networkType === "cellular";
       const alternatives = force
         ? ordered(binding.routes, "auto", onCellular).filter((path) => path !== current.route)
         : mode === "auto"
           ? ordered(binding.routes, "auto", onCellular).filter(
-              (path) =>
-                !(onCellular && isPrivateLanRoute(path)) &&
-                routeRank(path, onCellular) < routeRank(current.route, onCellular) &&
-                !isCooledDown(path),
+              (path) => preferredDirect(path, current, onCellular) && !isCooledDown(path),
             )
           : [];
       const challenger = force ? undefined : nextRegion(current);
       if (challenger) alternatives.push(challenger);
       if (challenger || (force && multiRelay)) {
-        slowRelayReads = null;
+        slowReads = null;
         lastRegionCheck = Date.now();
         nextRegionCheck = lastRegionCheck + latencyRefreshInterval(current.route, current.latency?.ms);
       }
       if (skipCurrent && alternatives.length === 0) return;
 
       const signal = current.controller.signal;
-      const probeScope = probes.signal;
+      const probeScope = AbortSignal.any([probes.signal, networkScope.signal]);
       const checkCurrent = async (refreshSample = false) => {
         if ((await revalidateActiveRoute(current)) || (refreshSample && recentlyActive())) return true;
         if (networkGeneration === generation) routeFailed(current);
@@ -3919,6 +5289,7 @@ export function createRemoteHostConnection(
               continue;
             }
             const { path, detected } = outcome.value;
+            if (!binding.routes.includes(path)) continue;
             if (currentHealthy && current.instanceId !== detected.instanceId) {
               // A saved proof can predate a restart. Confirm both paths before reporting a conflict.
               currentHealthy = await checkCurrent();
@@ -3936,7 +5307,7 @@ export function createRemoteHostConnection(
                 routeRank(path, onCellular) < routeRank(bestCandidate.route, onCellular) ||
                 (path.kind === "relay" &&
                   bestCandidate.route.kind === "relay" &&
-                  regionRtt(path) < regionRtt(bestCandidate.route)))
+                  freshRouteRtt(path) < freshRouteRtt(bestCandidate.route)))
             ) {
               bestCandidate = { route: path, instanceId: detected.instanceId };
             }
@@ -4000,18 +5371,18 @@ export function createRemoteHostConnection(
     suspend() {
       if (stopped) return;
       stopped = true;
+      standby.reset();
       failedRoute = null;
       detachEnvMonitors();
       const relay =
         active?.route.kind === "relay" && online() && networkType !== "none" && fetchRoute === defaultRouteFetch
           ? active.route
           : null;
-      if (relay) {
-        const typical = active?.latency?.ms ?? 500;
+      if (relay && active) {
         suspendedRelay = {
           route: relay,
           until: Date.now() + RELAY_SUSPEND_GRACE_MS,
-          timeoutMs: Math.round(Math.max(1_200, Math.min(3_000, typical * 2.5 + 350))),
+          timeoutMs: pathWakeBudget(active, 1_200),
         };
       }
       reset();
@@ -4019,11 +5390,13 @@ export function createRemoteHostConnection(
       if (!adapter || !loadedRelay?.suspendRelayFetch(adapter, RELAY_SUSPEND_GRACE_MS)) releaseSuspended();
     },
     stop() {
+      standby.reset();
       releaseSuspended();
       stopped = true;
       failedRoute = null;
       detachEnvMonitors();
       reset();
+      lastDirectUse.clear();
     },
   };
   apiRef = connection;

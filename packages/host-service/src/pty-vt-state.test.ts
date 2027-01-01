@@ -1,13 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
   buildTerminalRehydrateSequences,
+  chunkTerminalData,
   createDefaultTerminalModes,
   stripTerminalDeviceQueries,
+  TERMINAL_MODE_RESET_PREFIX,
   TerminalModeTracker,
   TerminalScrollback,
+  terminalPlainText,
 } from "./pty-vt-state.ts";
 
 describe("pty-vt-state", () => {
+  it("reads Windows PSReadLine redraws, completed lines and Unicode as plain text", () => {
+    expect(terminalPlainText("PS> W\x1b[1DWr\x1b[5GWri\x1b[1;5HWrite-Host 测试💡\r\nOK\r\n")).toBe(
+      "PS> Write-Host 测试💡\nOK\n",
+    );
+    expect(terminalPlainText("12345\x1b[3D\x1b[Kx\r\nprogress\rDone\n💡\b好")).toBe("12x\nDone\n好");
+    expect(terminalPlainText("\x1b]0;title\x07\x1b[31mHi\x1b[0m\x1b[999999999G!\x1b[")).toBe("Hi!");
+    expect(terminalPlainText("\x1b[2;1HOld\x1b[2;1HNew\x1b[3;1Hok\x1b]unfinished")).toBe("New\nok");
+  });
   it("strips DA1/DA2/DSR/DECRQM/OSC/DCS queries while preserving normal ANSI & OSC titles", () => {
     const input = [
       "\x1b]0;vim main.ts\x07",
@@ -128,5 +139,105 @@ describe("pty-vt-state", () => {
     expect(reconnected.truncated).toBe(true);
     expect(reconnected.rehydratePrefix).toContain("\x1b[?1049l");
     expect(reconnected.rehydratePrefix).toContain("\x1b[?2004l");
+  });
+});
+
+describe("resumable PTY frames", () => {
+  const limit = 32 * 1024;
+  const cpr = "\x1b[6n";
+  const osc = "\x1b]4;0;?;1;?\x07";
+  const dcs = "\x1bP+q544e\x1b\\";
+
+  it("resets modes and replays from the new PTY when the old cursor is ahead of the buffer", () => {
+    const history = new TerminalScrollback();
+    history.append("previous terminal");
+    const oldCursor = history.cursor;
+    history.reset();
+    history.append(`NEW${cpr}`);
+    expect(history.readReplay(oldCursor)).toMatchObject({
+      truncated: true,
+      rehydratePrefix: TERMINAL_MODE_RESET_PREFIX,
+      data: "NEW",
+      cursor: history.cursor,
+    });
+    expect([...history.replayChunks(limit, oldCursor)]).toEqual([
+      { data: `${TERMINAL_MODE_RESET_PREFIX}NEW`, cursor: history.cursor },
+    ]);
+    expect([...history.replayChunks(limit, history.cursor)]).toEqual([]);
+  });
+
+  function checkEveryCursor(history: TerminalScrollback, since?: number) {
+    const uninterrupted = history.readReplay(since);
+    const expected = uninterrupted.rehydratePrefix + uninterrupted.data;
+    const frames = [...history.replayChunks(limit, since)];
+    expect(frames.length).toBeGreaterThan(1);
+    expect(frames.at(-1)?.cursor).toBe(history.cursor);
+    const adopted = new TerminalScrollback();
+    adopted.hydrate(history.text(), history.cursor, history.modes);
+    let rendered = "";
+    let previous = since ?? 0;
+    for (const { data, cursor } of frames) {
+      expect(data.length).toBeLessThanOrEqual(limit);
+      expect(Buffer.from(data, "utf8").toString("utf8")).toBe(data);
+      expect(cursor).toBeGreaterThan(previous);
+      previous = cursor;
+      rendered += data;
+      for (const source of [history, adopted]) {
+        const remaining = [...source.replayChunks(limit, cursor)];
+        expect(rendered + remaining.map((frame) => frame.data).join("")).toBe(expected);
+        expect(source.readReplay(cursor).rehydratePrefix).toBe("");
+      }
+    }
+    expect(rendered).toBe(expected);
+    return frames;
+  }
+
+  it("keeps text before a later device query when resuming at 32 Ki UTF-16 units", () => {
+    const history = new TerminalScrollback();
+    history.append(`${"123456\r\n".repeat(4096)}KEEP${cpr}TAIL`);
+    const [first, second] = checkEveryCursor(history);
+    expect(first?.cursor).toBe(limit);
+    expect(second?.data).toBe("KEEPTAIL");
+  });
+
+  it("maps consecutive and trailing queries, split input, and wide glyphs on fresh and incremental reads", () => {
+    const history = new TerminalScrollback();
+    history.append("previous\r\n");
+    const since = history.cursor;
+    history.append(`${"猫".repeat(limit - 1)}\x1b[`);
+    history.append(`6n${osc}🪴${"中".repeat(limit - 2)}${dcs}${"a".repeat(limit)}${cpr}${osc}`);
+    checkEveryCursor(history);
+    const [first, second, third] = checkEveryCursor(history, since);
+    expect(first?.data.length).toBe(limit - 1);
+    expect(second?.data.startsWith("🪴")).toBe(true);
+    expect(third?.cursor).toBe(history.cursor);
+  });
+
+  it("charges no PTY units for mode restoration or a truncated reset before the active screen", () => {
+    const history = new TerminalScrollback(limit * 3);
+    history.append(`${"old".repeat(limit)}\x1b[?2004h\x1b[?1049h`);
+    const start = history.cursor;
+    history.append(`${cpr}${"TUI".repeat(limit - 50)}${osc}END`);
+    expect(history.startOffset).toBeGreaterThan(1);
+    for (const since of [undefined, 1]) {
+      const prefix = history.readReplay(since).rehydratePrefix;
+      expect(prefix).toContain("\x1b[?1049h");
+      expect(prefix.startsWith(TERMINAL_MODE_RESET_PREFIX)).toBe(since === 1);
+      const [first] = checkEveryCursor(history, since);
+      expect(first?.cursor).toBe(start + cpr.length + limit - prefix.length);
+    }
+  });
+
+  it("handles a truncated normal buffer, a query-only replay and unfiltered live output", () => {
+    const history = new TerminalScrollback(limit * 2);
+    history.append(`${"old".repeat(limit)}${"🪴".repeat(limit - 10)}${cpr}TAIL`);
+    checkEveryCursor(history, 1);
+    const since = history.cursor;
+    history.append(osc + cpr);
+    expect([...history.replayChunks(limit, since)]).toEqual([]);
+    const live = `${"x".repeat(limit - 1)}🪴${osc}${cpr}`;
+    const frames = [...chunkTerminalData(live, since + live.length, limit)];
+    expect(frames[0]?.cursor).toBe(since + limit - 1);
+    expect(frames[1]?.data).toBe(`🪴${osc}${cpr}`);
   });
 });

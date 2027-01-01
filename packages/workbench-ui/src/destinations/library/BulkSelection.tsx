@@ -1,12 +1,16 @@
+import { useDeviceAccess } from "../../device-management/access.ts";
+import { openManagement } from "../../device-management/DevicePanel.tsx";
+import { rawLibraryId } from "./target-catalog.ts";
 import "./bulk.css";
 import { newCommandId } from "@ramulus/client";
-import type { CommandOf, LibraryEntry, NativeSyncStatus } from "@ramulus/core";
+import type { CommandOf, LibraryEntry, NativeSyncStatus, SkillUpdateReport } from "@ramulus/core";
 import { type ReactNode, useEffect, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useShell } from "../../shell/context.ts";
 import { type MenuItem, useDialogDismiss } from "../../ui/overlays.tsx";
 import { WizardToggleList, WizardToggleRow } from "../../ui/Wizard.tsx";
+import { type AssignmentShortcuts, ShortcutButtons } from "./AssignmentShortcuts.tsx";
 import {
   type AssignmentAction,
   assignmentPlan,
@@ -41,6 +45,7 @@ type Props = {
   workspaceId: string | null;
   batchEdit: boolean;
   locked: boolean;
+  shortcuts?: AssignmentShortcuts;
   showBatch: (entries: LibraryEntry[], intent?: { targets: string[]; action: AssignmentAction }) => void;
   focused?: LibraryAgent | undefined;
   status?: NativeSyncStatus | null | undefined;
@@ -95,8 +100,10 @@ export function BulkSelection(props: Props) {
   const visible = matches.map((e) => e.id);
   const inFilter = visible.filter((id) => ids.has(id)).length;
   const hidden = selected.filter((e) => !props.filterIds.has(e.id)).length;
+  const management = useDeviceAccess();
   const sharedDir = useLibrarySettings().nativeSync.sharedAgentsSkillsDir;
   const focused = props.focused;
+  const shortcuts = props.shortcuts?.(selected, focused, hidden) ?? [];
   const quick = focused ? assignmentPlan(selected, focused, props.workspaceId, props.status, sharedDir) : null;
   const direct = (action: AssignmentAction) => {
     if (focused) showBatch(selected, { targets: [focused.id], action });
@@ -131,10 +138,12 @@ export function BulkSelection(props: Props) {
         ...(kind === "delete" ? { icon: "trash" as const, danger: true } : {}),
       });
     };
-    action("pause");
-    action("resume");
-    action("offHere");
-    action("onHere");
+    if (!management.remote) {
+      action("pause");
+      action("resume");
+      action("offHere");
+      action("onHere");
+    }
     if (props.batchEdit && selected.every((e) => e.resource.kind === "skill")) {
       commands.push({ sep: true });
       action("group");
@@ -200,14 +209,15 @@ export function BulkSelection(props: Props) {
         ) : null}
       </div>
       <div className="lib-bulk-set">
+        {assignable ? <ShortcutButtons actions={shortcuts} /> : null}
         {quick && focused && assignable ? (
           <div className="lib-focused-actions">
-            {quick.enable.length ? (
+            {!shortcuts.length && quick.enable.length ? (
               <button type="button" className="btn sm primary" disabled={locked} onClick={() => direct("enable")}>
                 {t("library.scope.enableFor", { agent: focused.name, count: quick.enable.length })}
               </button>
             ) : null}
-            {quick.disable.length ? (
+            {!shortcuts.length && quick.disable.length ? (
               <button type="button" className="btn sm" disabled={locked} onClick={() => direct("disable")}>
                 {t("library.scope.disableFor", { agent: focused.name, count: quick.disable.length })}
               </button>
@@ -238,11 +248,13 @@ export function BulkSelection(props: Props) {
           type="button"
           className="btn sm"
           aria-haspopup="menu"
+          aria-label={t("common.more")}
+          title={t("common.more")}
           disabled={!ids.size}
           onClick={(e) => options(e.currentTarget)}
         >
           <Icon name="more" cls="xs" />
-          {t("common.more")}
+          <span>{t("common.more")}</span>
         </button>
       </div>
     </section>
@@ -251,6 +263,7 @@ export function BulkSelection(props: Props) {
 
 export function BulkReview({
   wholeGroup,
+  cleanup,
   action,
   close,
   selected,
@@ -260,6 +273,7 @@ export function BulkReview({
   onComplete,
 }: Pick<Props, "selected" | "workspaceId" | "impact" | "batchEdit" | "onComplete"> & {
   wholeGroup?: string;
+  cleanup?: { modified: ReadonlySet<string>; recheck: () => Promise<SkillUpdateReport["items"]> };
   action: BulkAction;
   close: () => void;
 }) {
@@ -270,7 +284,7 @@ export function BulkReview({
   const [reviewed, setReviewed] = useState(selected);
   const [group, setGroup] = useState(wholeGroup ?? "");
   const [mergeApproved, setMergeApproved] = useState("");
-  const [excluded, setExcluded] = useState(new Set<string>());
+  const [excluded, setExcluded] = useState(() => new Set(cleanup?.modified));
   const [putBack, setPutBack] = useState(true);
   const [busy, setBusy] = useState(false);
   const receipts = useRef(batchCounts());
@@ -305,7 +319,18 @@ export function BulkReview({
   useDialogDismiss(() => blocked);
   const dangerous = action === "delete";
   const local = action === "offHere" || action === "onHere";
+  const management = useDeviceAccess();
+  const grouping = action === "group" || action === "ungroup";
+  const unsupported =
+    management.remote &&
+    (local ||
+      (!dangerous && !grouping) ||
+      (grouping &&
+        (!management.trust?.domains.includes("defaults") ||
+          remaining.length > 128 ||
+          remaining.some((e) => e.id.includes("~") && !e.id.startsWith(`${management.source?.reference}~`)))));
   const canApply =
+    !unsupported &&
     !busy &&
     !mutation.locked &&
     !stale &&
@@ -332,12 +357,51 @@ export function BulkReview({
   };
   const apply = async () => {
     if (!canApply) return;
+    if (management.remote && grouping) {
+      openManagement(api, {
+        task: {
+          kind: "group",
+          entries: remaining.map((e) => ({ entryId: rawLibraryId(e.id), revision: e.revision })),
+          value: action === "group" ? groupName : null,
+        },
+        saved: () => {
+          onComplete(new Set());
+          close();
+        },
+      });
+      return;
+    }
     stop.current = false;
     setStopping(false);
     setBusy(true);
     setStarted(true);
     const handled = new Set(done);
     try {
+      if (cleanup) {
+        try {
+          const gone = await cleanup.recheck();
+          if (!live.current) return;
+          if (
+            !remaining.every((e) =>
+              gone.some(
+                (item) =>
+                  item.entryId === e.id &&
+                  item.removedUpstream &&
+                  (item.revision === undefined || item.revision === e.revision) &&
+                  item.locallyModified === cleanup.modified.has(e.id),
+              ),
+            )
+          ) {
+            close();
+            api.overlays.toast(t("library.bulk.reviewAgain"), { kind: "info" });
+            return;
+          }
+        } catch (error) {
+          setStarted(false);
+          api.overlays.toast(error instanceof Error ? error.message : String(error), { kind: "err" });
+          return;
+        }
+      }
       for (const rows of entryChunks(remaining, batchEdit || dangerous ? 200 : 1)) {
         if (!live.current || stop.current) break;
         const entries = rows.map((e) => ({ entryId: e.id, revision: e.revision }));
@@ -404,6 +468,9 @@ export function BulkReview({
   return (
     <>
       <div className="lib-bulk-body">
+        {unsupported ? (
+          <p>{t(grouping ? "management.single" : "management.local", { host: management.name })}</p>
+        ) : null}
         {action === "group" ? (
           <label className="field">
             <span className="lbl">{t("library.bulk.groupName")}</span>
@@ -450,15 +517,18 @@ export function BulkReview({
             />
           </WizardToggleList>
         ) : null}
-        <p>
-          {wholeGroup
-            ? t("library.scope.groupImpact", { name: wholeGroup, count: displayMembers.length - done.size })
-            : dangerous
-              ? t("library.bulk.deleteConfirm", { count: remaining.length })
-              : local
-                ? t("library.bulk.hereHint")
-                : t("library.preview.scopeAll")}
-        </p>
+        {!cleanup || remaining.length > 0 ? (
+          <p>
+            {wholeGroup
+              ? t("library.scope.groupImpact", { name: wholeGroup, count: displayMembers.length - done.size })
+              : dangerous
+                ? t("library.bulk.deleteConfirm", { count: remaining.length })
+                : local
+                  ? t("library.bulk.hereHint")
+                  : t("library.preview.scopeAll")}
+          </p>
+        ) : null}
+        {cleanup ? <p className="notice">{t("library.skill.cleanupWarning")}</p> : null}
         {!local && action !== "group" && action !== "ungroup" ? impact(remaining) : null}
         <ul className="lib-bulk-checklist" aria-label={t("library.bulk.selection")}>
           {displayMembers
@@ -475,6 +545,7 @@ export function BulkReview({
                   />
                   <LibraryItemIcon {...libraryEntryIconProps(entry)} size={28} />
                   <span>{entry.resource.name}</span>
+                  {cleanup?.modified.has(entry.id) ? <small>{t("library.skill.localModified")}</small> : null}
                   {entry.group ? <small>{entry.group}</small> : null}
                 </label>
               </li>

@@ -1,9 +1,61 @@
 import { expect, it, vi } from "vitest";
 import type { DecodeWorkerInbound, DecodeWorkerOutbound } from "./computer-decode-worker.ts";
 
-it("discards pending codec probes and late decoder callbacks across viewer resets", async () => {
+it("transfers only owned socket buffers and preserves the payload offset beyond the header", async () => {
+  const messages: Uint8Array[] = [];
+  class Canvas {
+    transferControlToOffscreen() {
+      return {};
+    }
+  }
+  class MockWorker {
+    postMessage(msg: DecodeWorkerInbound, transfer: ArrayBuffer[]) {
+      if (msg.type === "frame") messages.push(structuredClone(msg.payload, { transfer }));
+    }
+    terminate() {}
+  }
+  try {
+    vi.stubGlobal("HTMLCanvasElement", Canvas);
+    vi.stubGlobal("OffscreenCanvas", class {});
+    vi.stubGlobal("VideoDecoder", class {});
+    vi.stubGlobal("Worker", MockWorker);
+    const { createOffscreenDecodeBridge } = await import("./computer-decode-worker.ts");
+    const bridge = createOffscreenDecodeBridge(new Canvas() as unknown as HTMLCanvasElement, {
+      onPresented: vi.fn(),
+      onRequestIdr: vi.fn(),
+      onUnavailable: vi.fn(),
+      onDropped: vi.fn(),
+    });
+    for (const transferable of [false, true]) {
+      const bytes = new Uint8Array([42, 42, 1, 2, 3, 42]);
+      bridge!.pushVideoFrame({
+        codec: "h264_annexb",
+        width: 8,
+        height: 8,
+        frameSeq: 1,
+        geometryEpoch: 1,
+        captureTsUs: 123,
+        isKey: true,
+        isConfigChange: false,
+        transferable,
+        payload: bytes.subarray(2, 5),
+      });
+      expect(bytes.byteLength).toBe(transferable ? 0 : 6);
+    }
+    expect(messages.map((m) => Array.from(m))).toEqual([
+      [1, 2, 3],
+      [1, 2, 3],
+    ]);
+    bridge!.dispose();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it("isolates resets and presents on-time frames immediately while coalescing bursts without reporting loss", async () => {
   const posted: DecodeWorkerOutbound[] = [];
   const decoders: VideoDecoderInit[] = [];
+  const instances: Decoder[] = [];
   const drawImage = vi.fn();
   const context = { drawImage, clearRect: vi.fn() };
   const canvas = { width: 4, height: 4, getContext: () => context } as unknown as OffscreenCanvas;
@@ -15,7 +67,9 @@ it("discards pending codec probes and late decoder callbacks across viewer reset
     static isConfigSupported = vi.fn().mockReturnValueOnce(firstProbe).mockResolvedValue({ supported: true });
     state = "configured";
     decodeQueueSize = 0;
+    ondequeue: (() => void) | null = null;
     constructor(init: VideoDecoderInit) {
+      instances.push(this);
       decoders.push(init);
     }
     configure() {}
@@ -42,7 +96,7 @@ it("discards pending codec probes and late decoder callbacks across viewer reset
       geometryEpoch: 1,
       isKey: true,
       isConfigChange: false,
-      payload: new ArrayBuffer(4),
+      payload: new Uint8Array(4),
     });
   const frame = (timestamp: number) => ({ timestamp, displayWidth: 4, displayHeight: 4, close: vi.fn() });
   try {
@@ -71,6 +125,80 @@ it("discards pending codec probes and late decoder callbacks across viewer reset
     await Promise.resolve();
     expect(drawImage).toHaveBeenCalledExactlyOnceWith(current, 0, 0, 4, 4);
     expect(posted).toEqual([expect.objectContaining({ type: "presented", frameSeq: 3, generation: 2 })]);
+
+    // Keep simulated millisecond deltas exact even across a floating-point precision boundary.
+    let now = Math.ceil(performance.now()) + 100;
+    let paint: FrameRequestCallback | undefined;
+    vi.stubGlobal("performance", { now: () => now });
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => {
+      paint = callback;
+      return 1;
+    });
+    vi.stubGlobal("cancelAnimationFrame", () => {
+      paint = undefined;
+    });
+    const output = (seq: number, elapsed: number) => {
+      now += elapsed;
+      push(seq);
+      const next = frame(seq * 100);
+      decoders[1]!.output(next as unknown as VideoFrame);
+      return next;
+    };
+    output(4, 16);
+    output(5, 16);
+    expect(paint).toBeUndefined();
+    expect(drawImage).toHaveBeenCalledTimes(3);
+    const superseded = output(6, 1);
+    const latest = output(7, 1);
+    expect(superseded.close).toHaveBeenCalledOnce();
+    expect(latest.close).not.toHaveBeenCalled();
+    now += 4;
+    paint!(now);
+    expect(drawImage).toHaveBeenLastCalledWith(latest, 0, 0, 4, 4);
+    expect(latest.close).toHaveBeenCalledOnce();
+    expect(posted.at(-1)).toMatchObject({ type: "presented", frameSeq: 7, coalesced: 1, presentWaitMs: 4 });
+    expect(posted.some((msg) => msg.type === "dropped")).toBe(false);
+    // Consecutive outputs either side of a missed tick must not be
+    // collapsed into a single presentation or painted twice on that tick.
+    const first = output(8, 4);
+    const second = output(9, 8);
+    const count = drawImage.mock.calls.length;
+    paint!(now);
+    expect(drawImage).toHaveBeenCalledTimes(count + 1);
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(second.close).not.toHaveBeenCalled();
+    now += 8;
+    paint!(now);
+    expect(drawImage).toHaveBeenLastCalledWith(second, 0, 0, 4, 4);
+    expect(second.close).toHaveBeenCalledOnce();
+
+    // A full decode queue followed by a static window has no more deltas
+    // to trigger recovery. A drain below the watermark requests a keyframe.
+    const dec = instances[1]!;
+    dec.decodeQueueSize = 8;
+    push(10);
+    expect(posted.at(-1)).toMatchObject({ type: "dropped" });
+    dec.decodeQueueSize = 4;
+    dec.ondequeue!();
+    expect(posted.at(-1)).toMatchObject({ type: "dropped" });
+    dec.decodeQueueSize = 2;
+    dec.ondequeue!();
+    expect(posted.at(-1)).toMatchObject({ type: "requestIdr", reason: "loss" });
+    expect(dec.ondequeue).toBeNull();
+    const stale = output(11, 0);
+    const queued = output(12, 8);
+    expect(paint).toBeDefined();
+    dec.decodeQueueSize = 8;
+    push(13);
+    const lateDrain = dec.ondequeue!;
+    const beforeReset = posted.length;
+    send({ type: "reset", generation: 3 });
+    lateDrain();
+    expect(posted).toHaveLength(beforeReset);
+    expect(dec.ondequeue).toBeNull();
+    expect(paint).toBeUndefined();
+    expect(stale.close).toHaveBeenCalledOnce();
+    expect(queued.close).toHaveBeenCalledOnce();
   } finally {
     vi.unstubAllGlobals();
   }

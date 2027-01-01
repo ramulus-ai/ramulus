@@ -5,6 +5,7 @@
 // - Workspace @file:line inline code peeks
 // - Composer collapsed paste & file selection snippet peeks
 // - Right Sidebar Changes mini-diff & Commits detail peeks
+
 import type { ChangeArea, FileDiff, ItemOf, WorkspaceCommit, WorkspaceCommitDetail } from "@ramulus/core";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
@@ -14,6 +15,7 @@ import { FileIcon, Icon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { HoverCardCopyBtn, type HoverCardRenderContext, HoverCardSection, HoverCardShell } from "../ui/HoverCard.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { InlineDiff } from "./InlineDiff.tsx";
 import { formatCompactDuration, formatHumanDuration, verbKey } from "./labels.ts";
@@ -29,11 +31,13 @@ import {
 import { type Entry, formatToolInput, type ToolCallItem } from "./model/entries.ts";
 import { resolveToolPathTarget } from "./model/file-navigation.ts";
 import { DIFF_RESOURCE_STALE_MS } from "./model/file-preload.ts";
+import { toolOutputPage } from "./model/tool-output.ts";
 import { hasAnsiCodes, parseAnsiSegments } from "./rich/ansi.ts";
 import { formatImageBytes } from "./rich/image-format.ts";
 import type { SnippetDraftMaterial } from "./SnippetPopover.tsx";
 import type { ThreadActions } from "./Thread.tsx";
 import { ThreadIcon } from "./ThreadIcons.tsx";
+import { ToolOutputButton } from "./ToolOutputButton.tsx";
 import { useItemDetailHydration } from "./use-item-detail-hydration.ts";
 
 const SPILL_CHUNK_BYTES = 65_536;
@@ -45,8 +49,22 @@ export interface ParsedExecuteInput {
   extraJson: string | null;
 }
 
+// Codex classifies some shell calls by purpose but keeps the original command in the input.
+export function hasShellInput(item: ToolCallItem) {
+  if (item.toolKind === "execute") return true;
+  if (item.toolKind !== "read" && item.toolKind !== "search") return false;
+  const input = item.input;
+  return (
+    !!input &&
+    typeof input === "object" &&
+    "command" in input &&
+    typeof input.command === "string" &&
+    !!input.command.trim()
+  );
+}
+
 /** Extracts the complete untruncated shell command, cwd, and extra options from an `execute` tool_call. */
-export function extractExecuteInput(item: ToolCallItem): ParsedExecuteInput {
+export function extractExecuteInput(item: Pick<ToolCallItem, "input" | "title">): ParsedExecuteInput {
   const raw = item.input;
   if (typeof raw === "string" && raw.trim()) {
     return { command: raw.trim(), cwd: null, extraJson: null };
@@ -216,7 +234,7 @@ function ToolPeekBody({ item: initialItem, actions, onExpandInline, ctx }: ToolP
 
   const running = item.status === "running";
   const failed = item.status === "failed";
-  const isExec = item.toolKind === "execute";
+  const isExec = hasShellInput(item);
   const isCodemode = isCodemodeToolCall(item);
 
   const detail = useItemDetailHydration(item.id, Boolean(item.detailOmitted && !running), actions.loadItemDetail);
@@ -229,14 +247,12 @@ function ToolPeekBody({ item: initialItem, actions, onExpandInline, ctx }: ToolP
     let hasMore = true;
     setFullOut({ text, offset, hasMore: true, loading: true });
     try {
-      const encoder = new TextEncoder();
       const budgetEnd = offset + SPILL_LOAD_ALL_CAP_BYTES;
       while (hasMore && offset < budgetEnd) {
-        const chunk = await actions.readToolOutput(item.id, offset, SPILL_CHUNK_BYTES);
-        text += chunk.text;
-        const step = encoder.encode(chunk.text).length;
-        offset += step;
-        hasMore = chunk.hasMore && step > 0;
+        const page = toolOutputPage(await actions.readToolOutput(item.id, offset, SPILL_CHUNK_BYTES));
+        text += page.text;
+        hasMore = page.hasMore && page.offset > offset;
+        offset = page.offset;
       }
       setFullOut({ text, offset, hasMore, loading: false });
     } catch (err) {
@@ -553,19 +569,9 @@ function ToolPeekBody({ item: initialItem, actions, onExpandInline, ctx }: ToolP
           {showLoadMore ? (
             <div className="tool-out-more" style={{ padding: "6px 8px" }}>
               {outError ? <span className="inline-err">{outError}</span> : null}
-              <button
-                type="button"
-                className="btn xs ghost"
-                disabled={Boolean(fullOut?.loading)}
-                onClick={() => void loadFullOutput()}
-              >
-                {fullOut?.loading ? <span className="spin" /> : null}
-                {fullOut?.loading
-                  ? t("thread.loadingOutput")
-                  : t("thread.loadMoreOutput", {
-                      bytes: outputSize,
-                    })}
-              </button>
+              <ToolOutputButton pending={fullOut?.loading} onClick={() => void loadFullOutput()}>
+                {t("thread.loadMoreOutput", { bytes: outputSize })}
+              </ToolOutputButton>
             </div>
           ) : null}
         </HoverCardSection>
@@ -628,12 +634,13 @@ export const LiveActivityHoverPeek = memo(function LiveActivityHoverPeek({
     );
   }
 
+  const thinking = entry.activity.kind === "working" || entry.activity.kind === "thinking";
   return (
     <HoverCardShell
       ctx={ctx}
-      icon={<ThreadIcon kind="work" live />}
+      icon={<ThreadIcon kind={thinking ? "think" : "work"} live />}
       iconTone="run"
-      title={t("live.working")}
+      title={t(thinking ? "live.thinking" : "live.working")}
       subtitle={t("live.stepsDone", { n: entry.stats.stepCount })}
       badge={<span className="hcard-badge is-run">{t("hover.running")}</span>}
     >
@@ -884,9 +891,8 @@ export const ChangeFileHoverPeek = memo(function ChangeFileHoverPeek({
       }
     >
       {resource.loading && !resource.data ? (
-        <div className="hcard-loading" role="status">
-          <span className="spin" />
-          <span>{t("changes.loading")}</span>
+        <div className="hcard-loading">
+          <SurfacePending variant="lines" labelKey="changes.loading" />
         </div>
       ) : fileDiff ? (
         <div className="hcard-sec">
@@ -960,9 +966,8 @@ export const CommitHoverPeek = memo(function CommitHoverPeek({
         </div>
       ) : null}
       {detail.loading && !detail.data ? (
-        <div className="hcard-loading" role="status">
-          <span className="spin" />
-          <span>{t("changes.loading")}</span>
+        <div className="hcard-loading">
+          <SurfacePending variant="lines" labelKey="changes.loading" />
         </div>
       ) : detail.data?.files.length ? (
         <HoverCardSection

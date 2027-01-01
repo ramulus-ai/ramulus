@@ -68,20 +68,26 @@ describe("ramulus-genui Engine create_genui tool", () => {
     const cwd = mkdtempSync(join(tmpdir(), "ramulus-engine-prompt-"));
     tempDirs.push(cwd);
 
-    const generalPrompt = buildSystemPrompt({
-      cwd,
-      permissionMode: "auto",
-      model: null,
-      effort: null,
-      assistantMode: "general",
-    });
-    const codingPrompt = buildSystemPrompt({
-      cwd,
-      permissionMode: "auto",
-      model: null,
-      effort: null,
-      assistantMode: "coding",
-    });
+    const generalPrompt = buildSystemPrompt(
+      {
+        cwd,
+        permissionMode: "auto",
+        model: null,
+        effort: null,
+        assistantMode: "general",
+      },
+      { toolMode: "direct", hasGenuiPublisher: true },
+    );
+    const codingPrompt = buildSystemPrompt(
+      {
+        cwd,
+        permissionMode: "auto",
+        model: null,
+        effort: null,
+        assistantMode: "coding",
+      },
+      { toolMode: "direct", hasGenuiPublisher: true },
+    );
 
     expect(generalPrompt).toContain("call create_genui and embed its returned");
     expect(generalPrompt).toContain("bare Markdown line outside code fences");

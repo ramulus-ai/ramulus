@@ -1,21 +1,43 @@
 /* Deferred NewAgent sub-tray, Session Setup Studio & Orchestration Pickers CSS — loaded on demand. */
 
+.new-account-notice {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  align-self: center;
+  max-width: min(calc(100% - 32px), var(--new-measure, 600px));
+  margin: 0 0 8px;
+  text-align: center;
+  color: var(--secondary);
+  font-size: var(--text-control);
+  line-height: 1.45;
+  text-wrap: balance;
+  word-break: keep-all;
+  overflow-wrap: anywhere;
+}
+
+@media (max-height: 500px) {
+  .newwrap:has(> .new-account-notice) > .newwrap-mascot {
+    display: none;
+  }
+}
+
 /* The tray starts at the composer edge so its tint never shows through the editor. */
 .new-composer-tray {
+  --tray-inset: 16px;
   position: relative;
   z-index: 1;
   container-type: inline-size;
   container-name: tray;
   display: flex;
   flex-direction: column;
-  width: calc(100% - 32px);
-  max-width: calc(var(--new-measure, 600px) - 32px);
+  width: calc(min(100%, var(--new-measure)) - 2 * var(--tray-inset));
   padding: 4px 8px;
   border-radius: 0 0 var(--radius-control) var(--radius-control);
   border: 1px solid color-mix(in oklab, var(--hairline) 56%, transparent);
   border-top: 0;
   background: var(--draft-control, color-mix(in oklab, var(--text) 2.2%, var(--surface)));
-  box-shadow: inset 0 7px 8px -7px color-mix(in oklab, var(--text) 6.5%, transparent);
   transition:
     background var(--motion-surface) var(--ease-standard),
     border-color var(--motion-surface) var(--ease-standard);
@@ -23,10 +45,35 @@
 :root[data-appearance="dark"] .new-composer-tray {
   background: var(--draft-control, color-mix(in oklab, var(--raised) 44%, var(--surface)));
   border-color: color-mix(in oklab, var(--hairline) 72%, transparent);
-  box-shadow: inset 0 8px 10px -7px rgba(0, 0, 0, 0.18);
 }
 .newwrap .dock:focus-within + .new-composer-tray {
   border-color: color-mix(in oklab, var(--focus) 20%, var(--hairline));
+}
+/* Continue the sides up to the composer's curve. Only paint outside its
+   radius so a translucent editor never picks up a second layer of tint. */
+.new-composer-tray::before,
+.new-composer-tray::after {
+  content: "";
+  position: absolute;
+  pointer-events: none;
+  bottom: 100%;
+  box-sizing: border-box;
+  width: calc(var(--radius-composer) - var(--tray-inset));
+  height: var(--radius-composer);
+  background: inherit;
+  border-left: inherit;
+  mask-image: radial-gradient(
+    circle at top right,
+    transparent calc(var(--radius-composer) - 1px),
+    black var(--radius-composer)
+  );
+}
+.new-composer-tray::before {
+  left: -1px;
+}
+.new-composer-tray::after {
+  right: -1px;
+  transform: scaleX(-1);
 }
 .tray-lbl-short,
 .tray-lbl-tiny {
@@ -71,17 +118,17 @@
 }
 /* When a Suite/Grant override is active on wide trays (> 500px), compact right labels & chevrons so EN/ZH stay crisp single-row with generous center breathing room */
 @container tray (min-width: 501px) {
-  .new-tray-row:has(.new-orch-dock.is-customized) .new-tray-right .tray-lbl-full {
+  .new-tray-row:has(.new-orch-dock.is-customized, .is-account + .is-peer) .new-tray-right .tray-lbl-full {
     display: none;
   }
-  .new-tray-row:has(.new-orch-dock.is-customized) .new-tray-right .tray-lbl-short {
+  .new-tray-row:has(.new-orch-dock.is-customized, .is-account + .is-peer) .new-tray-right .tray-lbl-short {
     display: inline;
   }
-  .new-tray-row:has(.new-orch-dock.is-customized) .orch-chip-chev {
+  .new-tray-row:has(.new-orch-dock.is-customized, .is-account + .is-peer) .orch-chip-chev {
     display: none;
   }
-  .new-tray-row:has(.new-orch-dock.is-customized) .new-orch-chip,
-  .new-tray-row:has(.new-orch-dock.is-customized) .new-orch-aux {
+  .new-tray-row:has(.new-orch-dock.is-customized, .is-account + .is-peer) .new-orch-chip,
+  .new-tray-row:has(.new-orch-dock.is-customized, .is-account + .is-peer) .new-orch-aux {
     padding: 0 5.5px;
     gap: 3.5px;
   }
@@ -101,11 +148,12 @@
   flex: none;
 }
 .new-composer-tray .new-orch-aux {
-  flex: 0 0 auto;
+  flex: 0 1 auto;
   min-width: 0;
 }
-.new-composer-tray .new-orch-aux.is-active {
+.new-composer-tray .new-orch-aux.is-account {
   flex: 0 1 auto;
+  max-width: 30cqi;
 }
 .new-composer-tray .new-orch-aux.is-peer {
   flex: 0 0 auto;
@@ -136,6 +184,13 @@
   background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
   border-color: color-mix(in oklab, var(--brand-accent) 26%, transparent);
 }
+.new-tray-row .tray-lbl-branch {
+  max-width: 72px;
+}
+.dock:has(.send[aria-busy="true"]) + .new-composer-tray .new-target-wt.is-active {
+  opacity: 1;
+  cursor: progress;
+}
 @media (hover: hover) and (pointer: fine) {
   .new-composer-tray .new-target-wt:hover:not(:disabled):not(.is-active),
   .new-composer-tray .new-target-history:hover:not(:disabled) {
@@ -155,7 +210,7 @@
 /* Reclaim horizontal inset on narrow split panes so single-row labels keep a generous center gap */
 @container pane (max-width: 440px) {
   .new-composer-tray {
-    width: calc(100% - 16px);
+    --tray-inset: 8px;
     padding-inline: 6px;
   }
 }
@@ -189,8 +244,7 @@
   .new-tray-row .new-orch-chip .orch-chip-v {
     max-width: 84px;
   }
-  .new-tray-row .new-target-wt .tray-lbl-short,
-  .new-tray-row .new-target-wt .tray-lbl-branch {
+  .new-tray-row .new-target-wt .tray-lbl-short {
     max-width: 72px;
   }
 }
@@ -213,7 +267,7 @@
   .new-tray-row .new-orch-chip.is-compact-mode.is-active .orch-chip-v {
     max-width: 46px;
   }
-  .new-tray-row .new-orch-aux.is-active > span:not(.orch-dock-count) {
+  .new-tray-row .new-orch-aux.is-active > span:not(.orch-dock-count, .tray-account-name) {
     max-width: 52px;
   }
   .new-tray-row .new-orch-aux.is-peer .tray-peer-lbl {
@@ -228,6 +282,28 @@
   }
   .new-tray-row .new-target-wt .tray-lbl-branch {
     max-width: 58px;
+  }
+}
+
+@container tray (max-width: 500px) {
+  /* Reserve room for the selected name. Keep customized controls and counts visible. */
+  .new-tray-row:has(.tray-account-name)
+    :is(
+      .is-compact-mode:not(.is-active),
+      .is-builtins:not(.is-active, .is-off),
+      .new-target-wt:not(.is-active),
+      .new-target-history
+    ) {
+    flex: none;
+    width: clamp(32px, 13cqi, 44px);
+    justify-content: center;
+
+    :is(.orch-chip-v, .tray-lbl-short, .tray-lbl-tiny) {
+      display: none;
+    }
+  }
+  .new-tray-row:has(.tray-account-name) :is(.new-orch-aux-grp, .new-tray-right) {
+    gap: 3px;
   }
 }
 
@@ -247,14 +323,6 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
   width: 100%;
   border-radius: var(--radius-pill);
-}
-.wt-pop-fields {
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-}
-.wt-pop-branch {
-  width: 100%;
 }
 .wt-draft-advanced,
 .wt-draft-setting {
@@ -301,7 +369,7 @@
     min-height: 44px;
   }
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .wt-draft-advanced:hover {
     color: var(--text);
     background: var(--hover);
@@ -322,23 +390,10 @@
   padding-top: 6px;
   border-top: 1px solid var(--glass-divider);
 }
-
-.new-tray-drawer {
-  width: 100%;
-  margin-top: 5px;
-  padding-top: 5px;
-  border-top: 1px solid color-mix(in oklab, var(--hairline) 78%, transparent);
-  animation: orch-quick-in 180ms var(--ease-expo) both;
-}
-.new-tray-drawer .draft-wt-fields {
-  margin-top: 0;
-  padding: 4px 2px 2px;
-  border: 0;
-  background: transparent;
-  box-shadow: none;
-  border-radius: 0;
-  justify-content: flex-start;
-  animation: none;
+.wt-pop-foot .orch-foot-done {
+  min-height: 30px;
+  font-size: var(--text-caption);
+  padding-inline: 16px;
 }
 
 /* ── NewAgent Session Setup Strip Inside Attached Sub-Tray ───────────────── */
@@ -1474,6 +1529,30 @@
 }
 
 /* ── Compact Unified 2-Tab Session Setup Studio Popover (.pop.orch-pop.orch-studio-pop) ── */
+.orch-studio-pop {
+  --orch-list-limit: min(256px, 41dvh);
+  --orch-studio-controls: 104px;
+  --orch-studio-limit: calc(var(--orch-list-limit) + var(--orch-studio-controls));
+}
+.orch-studio-pop.is-sheet {
+  /* The sheet uses intrinsic tab and category heights. */
+  --orch-studio-controls: 96px;
+}
+.orch-studio-pending {
+  /* Reserve the list and the default tabs, category rail and footer while the chunk loads. */
+  height: var(--orch-studio-limit);
+  min-height: 0;
+  display: grid;
+  align-items: center;
+  overflow: hidden;
+}
+.orch-studio-pop .orch-studio {
+  max-height: var(--orch-studio-limit);
+}
+/* When the catalog needs search and categories, only the scrolling list gives up space. */
+.orch-studio-pop :is(.op-search, .suite-cat-bar) {
+  flex: none;
+}
 .pop.orch-pop.orch-studio-pop {
   width: min(348px, calc(var(--vp-w) - 24px));
   max-width: calc(var(--vp-w) - 24px - var(--sal) - var(--sar));
@@ -1735,7 +1814,7 @@
   animation: orch-pane-from-left 220ms var(--ease-expo) both;
 }
 .pop.orch-pop.orch-studio-pop .op-list {
-  max-height: min(256px, 41dvh);
+  max-height: var(--orch-list-limit);
   padding: 1px 1px 2px;
   gap: 0;
 }

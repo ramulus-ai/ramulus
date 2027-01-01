@@ -1,9 +1,13 @@
+import { type HostStore, scheduleBackgroundSuspend } from "@ramulus/client";
+
+// Keep the event cursor and shared stream intact across brief hide/show cycles.
+export const WINDOW_HIDE_GRACE_MS = 5_000;
+
 /** Coordinates native window visibility with the Renderer Host observation lifecycle.
  *
- * Hidden Electron windows keep their DOM and React state, but do not need to
- * decode or project live Host events until they are shown again. Power
- * suspension and native window hiding share one suspend lease so either event
- * can arrive first without prematurely resuming a stream.
+ * Keep a progressing conversation warm while the window is hidden. Power
+ * suspension takes effect immediately and shares the same suspend lease so
+ * showing a window cannot resume a stream while the machine is asleep.
  */
 export interface DesktopActivityLifecycle {
   setWindowInactive(inactive: boolean): void;
@@ -12,17 +16,22 @@ export interface DesktopActivityLifecycle {
   dispose(): void;
 }
 
-export function createDesktopActivityLifecycle(input: {
+interface DesktopActivityOptions extends Pick<HostStore, "activeConversationProgressAt"> {
   suspend: () => void;
   resume: () => boolean | void;
   onWindowInactive?: (inactive: boolean) => void;
-}): DesktopActivityLifecycle {
+}
+
+export function createDesktopActivityLifecycle(input: DesktopActivityOptions): DesktopActivityLifecycle {
   let windowInactive = false;
   let powerSuspended = false;
   let observationSuspended = false;
   let disposed = false;
+  let cancelHide: (() => void) | undefined;
 
   const reconcile = (): boolean => {
+    cancelHide?.();
+    cancelHide = undefined;
     if (disposed) return false;
     const shouldSuspend = windowInactive || powerSuspended;
     if (shouldSuspend) {
@@ -43,6 +52,10 @@ export function createDesktopActivityLifecycle(input: {
       input.onWindowInactive?.(inactive);
       if (windowInactive === inactive) return;
       windowInactive = inactive;
+      if (inactive && !powerSuspended && !observationSuspended) {
+        cancelHide = scheduleBackgroundSuspend(input, reconcile, WINDOW_HIDE_GRACE_MS);
+        return;
+      }
       reconcile();
     },
     setPowerSuspended(suspended) {
@@ -52,6 +65,7 @@ export function createDesktopActivityLifecycle(input: {
     },
     dispose() {
       disposed = true;
+      cancelHide?.();
     },
   };
 }
@@ -68,13 +82,12 @@ export interface ConnectedDesktopActivityLifecycle {
 }
 
 /** Connects native visibility and power events to one shared observation lease. */
-export function connectDesktopActivityLifecycle(input: {
-  bridge: DesktopActivityBridge;
-  suspend: () => void;
-  resume: () => boolean | void;
-  onWindowInactive?: (inactive: boolean) => void;
-  onPowerResume?: (resumed: boolean) => void;
-}): ConnectedDesktopActivityLifecycle {
+export function connectDesktopActivityLifecycle(
+  input: DesktopActivityOptions & {
+    bridge: DesktopActivityBridge;
+    onPowerResume?: (resumed: boolean) => void;
+  },
+): ConnectedDesktopActivityLifecycle {
   const activity = createDesktopActivityLifecycle(input);
   const unsubWindowActivity = input.bridge.onWindowActivity?.((inactive) => {
     activity.setWindowInactive(inactive);

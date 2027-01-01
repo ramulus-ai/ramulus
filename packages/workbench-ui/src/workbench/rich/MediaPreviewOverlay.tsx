@@ -5,10 +5,13 @@ import type { FilePlayback, HostClient } from "@ramulus/client";
 import type { AttachmentRef } from "@ramulus/core";
 import { createContext, type ReactNode, useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
+import { useOptionalHostStore } from "../../host.tsx";
 import type { WorkbenchPlatform } from "../../platform.ts";
 import { saveClientFile } from "../../platform-io.ts";
 import { useWindowTrafficLights } from "../../shell/window-actions.ts";
 import { MediaPreview, PdfPreview } from "../preview/lazy-previews.ts";
+import { isLocalMediaSource } from "../preview/local-media.ts";
+import type { PdfRangeReader } from "../preview/PdfPreview.tsx";
 
 export type GlobalMediaPreviewKind = "video" | "audio" | "pdf";
 
@@ -40,6 +43,7 @@ export function buildAttachmentMediaPreviewRequest(
       : undefined;
   return {
     id: `att:${attachment.id}`,
+    resourceId: attachment.id,
     kind,
     title: attachment.name,
     mime: attachment.mime,
@@ -57,7 +61,7 @@ export function buildAttachmentMediaPreviewRequest(
       if (typeof client.createAttachmentStreamTicket === "function") {
         const ticket = await client.createAttachmentStreamTicket(attachment.id, signal);
         if (ticket?.url) {
-          return { kind: "stream", url: ticket.url, size: ticket.size, mime: ticket.mime };
+          return { kind: "stream", url: ticket.url, size: ticket.size, mime: ticket.mime, etag: ticket.etag };
         }
       }
       if (
@@ -66,16 +70,18 @@ export function buildAttachmentMediaPreviewRequest(
         (attachment.size > 0 || typeof client.probeAttachment === "function")
       ) {
         let totalSize = attachment.size;
+        let etag: string | null = null;
         let acceptRanges = totalSize > 0;
         if (typeof client.probeAttachment === "function") {
           const probed = await client.probeAttachment(attachment.id, signal).catch(() => null);
           if (probed) {
             totalSize = probed.size;
+            etag = probed.etag;
             acceptRanges = probed.acceptRanges;
           }
         }
         if (totalSize > 0 && acceptRanges) {
-          return { kind: "range", size: totalSize, mime: attachment.mime || "application/pdf" };
+          return { kind: "range", size: totalSize, mime: attachment.mime || "application/pdf", etag };
         }
       }
       if (!client.readAttachment) {
@@ -106,15 +112,17 @@ export function buildAttachmentMediaPreviewRequest(
 }
 
 export type LoadedMediaPreviewSource =
-  | { kind: "stream"; url: string; size?: number | null | undefined; mime?: string | null | undefined }
+  | { kind: "stream"; url: string; size?: number | null | undefined; mime?: string | null | undefined; etag?: string }
   | { kind: "playback"; playback: FilePlayback; size: number; mime: string }
-  | { kind: "range"; size: number; mime?: string | null | undefined }
+  | { kind: "range"; size: number; mime?: string | null | undefined; etag?: string | null }
   | { kind: "blob"; blob: Blob; mime?: string | null | undefined };
 
 export type VideoPlaybackState = Pick<HTMLVideoElement, "currentTime" | "playbackRate" | "loop" | "muted" | "volume">;
 
 export interface MediaPreviewRequest {
   id: string;
+  /** Owner used to check the current route before loading a preview. */
+  resourceId?: string | undefined;
   kind: GlobalMediaPreviewKind;
   title: string;
   subtitle?: string | null | undefined;
@@ -131,12 +139,7 @@ export interface MediaPreviewRequest {
   /** Async loader returning stream ticket, range metadata, or Blob (supports retry + AbortSignal). */
   load?: ((signal: AbortSignal) => Promise<LoadedMediaPreviewSource>) | undefined;
   /** Optional Range reader for PDF streaming over Relay. */
-  readPdfRange?:
-    | ((
-        range: { start: number; end: number },
-        signal: AbortSignal,
-      ) => Promise<{ bytes: Uint8Array; totalSize: number }>)
-    | undefined;
+  readPdfRange?: PdfRangeReader | undefined;
   openDownload?: (() => Promise<{ size: number; body: ReadableStream<Uint8Array> }>) | undefined;
   loadOriginalUrl?: (() => Promise<string | null>) | undefined;
   loadOriginalBlob?: (() => Promise<Blob | null>) | undefined;
@@ -146,6 +149,7 @@ export interface MediaPreviewRequest {
   initialMuted?: boolean | undefined;
   initialVolume?: number | undefined;
   onPlaybackReturn?: ((state: VideoPlaybackState) => void) | undefined;
+  videoOrigin?: (() => DOMRect | null) | undefined;
   autoPlay?: boolean | undefined;
   loop?: boolean | undefined;
   posterUrl?: string | undefined;
@@ -194,10 +198,13 @@ export function MediaPreviewProvider({
 }: {
   children: ReactNode;
   platform?:
-    | (Pick<WorkbenchPlatform, "window" | "device"> & Partial<Pick<WorkbenchPlatform, "haptics" | "browser">>)
+    | (Pick<WorkbenchPlatform, "window" | "device"> & Partial<Pick<WorkbenchPlatform, "kind" | "haptics" | "browser">>)
     | undefined;
 }) {
   const nextSessionIdRef = useRef(1);
+  const host = useOptionalHostStore();
+  const pending = useRef<AbortController | null>(null);
+  useEffect(() => () => pending.current?.abort(), []);
   const [ModalImpl, setModalImpl] = useState<ModalComponent | null>(() => loadedModal);
   const [state, setState] = useState<{
     sessionId: number;
@@ -217,15 +224,53 @@ export function MediaPreviewProvider({
     };
   }, [ModalImpl, state]);
 
-  const open = useCallback((request: MediaPreviewRequest) => {
-    // Resolve the same renderer used by FileView in parallel with the modal.
-    void (request.kind === "pdf" ? PdfPreview : MediaPreview).preload().catch(() => {});
-    void preloadMediaPreviewModal().catch(() => {});
-    const sessionId = nextSessionIdRef.current++;
-    setState({ sessionId, request });
-  }, []);
+  const open = useCallback(
+    (request: MediaPreviewRequest) => {
+      pending.current?.abort();
+      pending.current = null;
+      // Resolve the same renderer used by FileView in parallel with the modal.
+      void (request.kind === "pdf" ? PdfPreview : MediaPreview).preload().catch(() => {});
+      const modal = preloadMediaPreviewModal();
+      // Only start on a deliberate open. Overlap the local Host read with
+      // the lazy player import, then hand that exact result to the modal.
+      const load = request.load;
+      let prepared = request;
+      if (
+        load &&
+        !request.blob &&
+        !request.streamUrl &&
+        platform?.kind === "desktop" &&
+        host &&
+        request.resourceId &&
+        isLocalMediaSource(host, request.resourceId)
+      ) {
+        const ac = new AbortController();
+        pending.current = ac;
+        let first: Promise<LoadedMediaPreviewSource> | null = load(ac.signal);
+        // Failure may precede mounting the modal. Its loader owns the error UI.
+        void first.catch(() => {});
+        void modal.catch(() => ac.abort());
+        prepared = {
+          ...request,
+          load(signal) {
+            if (!first || ac.signal.aborted) return load(signal);
+            const result = first;
+            first = null;
+            signal.addEventListener("abort", () => ac.abort(), { once: true });
+            return result;
+          },
+        };
+      } else void modal.catch(() => {});
+      const sessionId = nextSessionIdRef.current++;
+      setState({ sessionId, request: prepared });
+    },
+    [host, platform?.kind],
+  );
 
-  const close = useCallback(() => setState(null), []);
+  const close = useCallback(() => {
+    pending.current?.abort();
+    setState(null);
+  }, []);
   const activeSessionId = state?.sessionId ?? null;
   const closeActiveSession = useCallback(() => {
     if (activeSessionId === null) return;

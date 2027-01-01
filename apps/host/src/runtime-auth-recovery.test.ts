@@ -17,6 +17,7 @@ import { shouldRecycleSessionOnError } from "./application/agents/auth-fingerpri
 import { executeCommand } from "./application/commands.ts";
 import type { HostConfig } from "./config.ts";
 import { createHost } from "./host.ts";
+import { hostText } from "./i18n.ts";
 
 type TestHost = ReturnType<typeof createHost>;
 
@@ -230,7 +231,14 @@ describe("AgentRuntime auth recycling and cross-account recovery", () => {
     expect(shouldRecycleSessionOnError("model_unavailable")).toBe(true);
   });
 
-  it.each(["error", "turn.done", "throw"])("resumes after model_unavailable on a warm session via %s", async (path) => {
+  it.each([
+    ["error", 4],
+    ["turn.done", 4],
+    ["throw", 4],
+    ["throw", 8_000],
+    ["throw", 8_001],
+  ] as const)("resumes after model_unavailable on a warm session via %s (%i characters)", async (path, length) => {
+    const rejectedInput = "next".padStart(length, "x");
     const message = "failed to construct executor: unknown model key MODEL_PLACEHOLDER_M535: model not found";
     const { adapter, sessions } = createScriptedAdapter("agy", ({ sendIndex, emit }) => {
       if (sendIndex === 1) {
@@ -249,19 +257,23 @@ describe("AgentRuntime auth recycling and cross-account recovery", () => {
     const ref = host.repo.agent(agentId)?.nativeRef;
     expect(ref?.nativeId).toBe("agy-sess-1");
 
-    const failed = await sendTurn(host, agentId, "next");
+    const failed = await sendTurn(host, agentId, rejectedInput);
     await waitUntil(() => host.repo.turn(failed)?.status === "failed");
-    expect(sessions).toMatchObject([{ closed: true, sentTexts: ["hello", "next"] }]);
+    expect(sessions).toMatchObject([{ closed: true, sentTexts: ["hello", rejectedInput] }]);
     expect(host.repo.agent(agentId)?.nativeRef).toEqual(ref);
+    const summary = hostText("Selected model unavailable", "所选模型不可用");
+    expect(host.repo.turn(failed)?.message).toBe(summary);
     expect(host.repo.items(agentId).filter((item) => item.kind === "error")).toMatchObject([
-      { code: "model_unavailable", message, recoveryAction: "switch_model" },
+      { code: "model_unavailable", message: summary, recoveryAction: "switch_model" },
     ]);
+    expect(JSON.stringify(host.repo.eventsSinceRaw(0))).not.toContain("MODEL_PLACEHOLDER_M535");
 
     const retry = await sendTurn(host, agentId, "continue");
     await waitUntil(() => host.repo.turn(retry)?.status === "completed");
     expect(sessions).toHaveLength(2);
     // A rejected send also carries the interrupted input into the resumed turn.
-    const retryText = path === "throw" ? expect.stringMatching(/next[\s\S]*continue$/) : "continue";
+    const retryText = path === "throw" ? expect.stringContaining(rejectedInput) : "continue";
+    expect(sessions[1]?.sentTexts[0]).toMatch(/continue$/);
     expect(sessions[1]).toMatchObject({ kind: "resume", ref, sentTexts: [retryText] });
   });
 

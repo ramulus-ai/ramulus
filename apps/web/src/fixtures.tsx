@@ -22,7 +22,12 @@ import { createWebAppInstallation } from "./install.ts";
 const root = document.getElementById("root");
 if (!root) throw new Error("#root missing");
 const params = new URLSearchParams(location.search);
-const client = createFixtureClient({ script: params.get("script") !== "0" });
+const accounts = params.get("accounts");
+const client = createFixtureClient({
+  script: params.get("script") !== "0",
+  accountList: accounts === "32" ? "large" : accounts === "study" ? "study" : "default",
+  ...(accounts === "slow" ? { latencyMs: 850 } : {}),
+});
 const store = createHostStore(client, { reconnectDelayMs: 500 });
 
 const fixtureBrowser: WorkbenchBrowserAdapter = {
@@ -627,7 +632,9 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
     launchAtLogin: false,
     quickEntryShortcut: "Alt+Space",
     updateChannel: "stable",
+    updateMode: "auto",
     autoUpgradeLocalHost: true,
+    silentHostPatches: true,
   };
   const requestedState = params.get("updateState");
   let updateStatus: DesktopUpdateStatus =
@@ -650,7 +657,7 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
             transfer: { transferred: 75600000, total: 180000000, bytesPerSecond: 4530000 },
             channel: prefs.updateChannel,
           }
-        : requestedState === "downloaded"
+        : requestedState === "downloaded" || requestedState === "installing" || requestedState === "unchanged"
           ? {
               state: "downloaded",
               currentVersion: "0.9.0",
@@ -668,6 +675,19 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
                 currentVersion: "0.1.0",
                 channel: prefs.updateChannel,
               };
+  if (requestedState === "installing" || requestedState === "unchanged") {
+    updateStatus = {
+      ...updateStatus,
+      state: requestedState === "installing" ? "downloaded" : "available",
+      upgradeAttempt: {
+        result: requestedState === "installing" ? "pending" : "unchanged",
+        source: { version: "0.9.0", channel: "stable", architecture: "darwin-arm64", sha: "a".repeat(40) },
+        target: { version: "1.0.0", channel: "stable", architecture: "darwin-arm64", sha: "b".repeat(40) },
+        validatedDigest: { sha256: "c".repeat(64), sha512: btoa("d".repeat(64)) },
+        attemptedAt: Date.now(),
+      },
+    };
+  }
   const listeners = new Set<(status: DesktopUpdateStatus) => void>();
   const emit = (next: DesktopUpdateStatus) => {
     updateStatus = next;
@@ -679,6 +699,7 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
     },
     async setPreferences(patch) {
       prefs = { ...prefs, ...patch };
+      if (!prefs.autoUpgradeLocalHost) prefs.silentHostPatches = false;
       if (patch.updateChannel) emit({ ...updateStatus, channel: prefs.updateChannel });
       return { prefs, shortcutRegistered: true, shortcutError: null };
     },
@@ -698,12 +719,15 @@ const createFixtureDesktop = (): NonNullable<WorkbenchPlatform["desktop"]> => {
         return updateStatus;
       },
       async download(channel, version) {
-        if (channel === updateStatus.channel && version === updateStatus.availableVersion)
-          emit({ ...updateStatus, state: "downloaded" });
+        if (channel === updateStatus.channel && version === updateStatus.availableVersion) {
+          const { reminder: _reminder, ...offer } = updateStatus;
+          emit({ ...offer, state: "downloaded", shouldNotify: true });
+        }
         return updateStatus;
       },
-      async dismiss() {
-        emit({ ...updateStatus, shouldNotify: false });
+      async setReminder({ action, channel, version }) {
+        if (channel === updateStatus.channel && version === updateStatus.availableVersion)
+          emit({ ...updateStatus, reminder: action, shouldNotify: false, installOnQuit: false });
         return updateStatus;
       },
       async install() {
@@ -932,6 +956,29 @@ const createFixtureSystemPermissions = (): WorkbenchSystemPermissionsAdapter => 
   };
 };
 
+function nightlyDownloadFixture(): NonNullable<WorkbenchPlatform["mobileUpdates"]> {
+  let state = { currentVersion: "0.1.0-nightly.1", channel: "nightly" as const, state: "current" as const };
+  let enabled = true;
+  const listeners = new Set<() => void>();
+  return {
+    getState: () => state,
+    subscribe(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
+    autoDownload: () => enabled,
+    setAutoDownload(next) {
+      enabled = next;
+      state = { ...state };
+      for (const notify of listeners) notify();
+    },
+    check: async () => state,
+    defer() {},
+    openWebsite() {},
+    async openUpdate() {},
+  };
+}
+
 const platformParam = params.get("platform");
 const fixtureLocalHostCtl = localHostParam ? createFixtureLocalHost(localHostParam) : undefined;
 const fixtureLocalHost = fixtureLocalHostCtl?.manager;
@@ -982,6 +1029,9 @@ const fixturePlatform =
     ? {
         ...webPlatform(),
         kind: "desktop" as const,
+        ...(params.get("magpieRecovery") === "launch-failure"
+          ? { magpieApp: async (action: "check" | "open") => action === "check" }
+          : {}),
         pickFolder: async () => "/Users/demo/dev/ramulus",
         openSystemPrivacySettings: async () => true,
         systemPermissions: createFixtureSystemPermissions(),
@@ -995,6 +1045,16 @@ const fixturePlatform =
       ? {
           ...webPlatform(),
           kind: "mobile" as const,
+          ...(params.get("mobileUpdate") === "nightly"
+            ? {
+                mobileUpdates: nightlyDownloadFixture(),
+                distribution: "nightly" as const,
+                frontendPatches: {
+                  status: async () => ({ enabled: true }),
+                  setEnabled: async ({ enabled }: { enabled: boolean }) => ({ enabled }),
+                },
+              }
+            : {}),
           browser: fixtureBrowser,
           ...(fixtureLocalHost ? { localHost: fixtureLocalHost } : {}),
         }

@@ -13,6 +13,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -20,9 +21,9 @@ import {
   validateNativeBinaryForTarget,
   verifyPackagedResources,
 } from "../../../apps/desktop/scripts/verify-packaged-host.mjs";
-import { npmNotices, toolVersions } from "../../distribution-notices.mjs";
+import { matchesToolVersion, npmNotices, toolVersions } from "../../distribution-notices.mjs";
 import { buildVersion } from "../../release-version.mjs";
-import { resolveBuildSha, standaloneIdentity, target } from "./start.mjs";
+import { nightlyPluginTarget, resolveBuildSha, standaloneIdentity, target } from "./start.mjs";
 
 const read = (file) => readFileSync(file, "utf8");
 const json = (file) => JSON.parse(read(file));
@@ -33,6 +34,7 @@ const entries = {
   hostEntry: "host/main.mjs",
   supervisor: "host/supervisor.mjs",
   mcpWorker: "host/mcp-code-worker.mjs",
+  conversationPageWorker: "host/conversation-page-worker.mjs",
   walCheckpointWorker: "host/wal-checkpoint-worker.mjs",
   ptyHolder: "host/pty-holder.mjs",
   agentHolder: "host/agent-holder.mjs",
@@ -87,20 +89,26 @@ export function verifyHostStamp(dir, version) {
   }
 }
 
-function copyRuntime(source, dir, version) {
+function copyRuntime(source, dir, version, privatePlugins, experimentalPlugins) {
   verifyPackagedResources(source, {
     platform: process.platform,
     arch: process.arch,
     requireRuntimes: true,
     requireWeb: true,
+    standalonePluginStage: privatePlugins || experimentalPlugins,
   });
   const manifest = json(join(source, "host/build-manifest.json"));
+  if (
+    manifest.privatePlugins !== (privatePlugins ? true : undefined) ||
+    manifest.experimentalPlugins !== (experimentalPlugins ? true : undefined)
+  )
+    throw new Error("Host plugin profile does not match the requested build");
   const tools = json(join(source, entries.runtimes));
   if (manifest.schemaVersion !== 1 || tools.platform !== process.platform || tools.arch !== process.arch) {
     throw new Error("Build a Host package on its target platform");
   }
   for (const [id, expected] of Object.entries(toolVersions)) {
-    if (tools.runtimes[id].version?.split(/\s+/)[1] !== expected) throw new Error(`Expected ${id} ${expected}`);
+    if (!matchesToolVersion(id, tools.runtimes[id]?.version)) throw new Error(`Expected ${id} ${expected}`);
   }
   for (const [key, file] of Object.entries(entries)) {
     copy(join(source, file), join(dir, file));
@@ -125,6 +133,31 @@ function nativeFile(src, dst) {
   const check = validateNativeBinaryForTarget(src, process.platform, process.arch);
   if (!check.ok) throw new Error(`Invalid Host native file ${basename(src)}: ${check.reason}`);
   copy(src, dst);
+}
+
+export function bundleLinuxSetup(root, dir) {
+  const esbuild = createRequire(join(root, "apps/host/package.json"))("esbuild");
+  esbuild.buildSync({
+    entryPoints: ["linux-setup.mjs", "linux-onboard.mjs", "linux-browser.mjs"].map((file) =>
+      join(import.meta.dirname, file),
+    ),
+    outdir: dir,
+    outExtension: { ".js": ".mjs" },
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node24",
+  });
+}
+
+export function stageComputerBinary(dir, env = process.env) {
+  const source = env.RAMULUS_COMPUTER_BINARY?.trim();
+  if (!source) return null;
+  const relative = process.platform === "win32" ? "bin/ramulus-computer.exe" : "bin/ramulus-computer";
+  const dest = join(dir, relative);
+  mkdirSync(dirname(dest), { recursive: true });
+  nativeFile(source, dest);
+  return relative;
 }
 
 // Only ship runtime JavaScript, licenses and the current platform's native files. In particular,
@@ -170,18 +203,28 @@ function stageAddon(root, source, dir, name, platform) {
 
 function notices(root, dir) {
   npmNotices(dir, ["host", "cli", "web"]);
-  for (const name of [`uv-${toolVersions.uv}.txt`, `ripgrep-${toolVersions.rg}.txt`, "pcre2-10.43.txt"]) {
+  for (const name of [
+    `uv-${toolVersions.uv}.txt`,
+    `ripgrep-${toolVersions.rg}.txt`,
+    "pcre2-10.43.txt",
+    `jq-${toolVersions.jq}.txt`,
+  ]) {
     copy(join(root, "scripts/licenses", name), join(dir, "legal", name));
   }
   npmNotices(dir, ["host", "cli", "web"], true);
 }
 
-async function stage(root, temp, version) {
+async function stage(root, temp, version, privatePlugins, experimentalPlugins) {
   const { bundleHostRuntime } = await import(pathToFileURL(join(root, "apps/desktop/scripts/bundle-computer.ts")).href);
   const previous = process.env.RAMULUS_RELEASE_VERSION;
   try {
     process.env.RAMULUS_RELEASE_VERSION = version;
-    bundleHostRuntime(temp, { distribution: "npm", managedRuntimes: { requireBundled: true } });
+    bundleHostRuntime(temp, {
+      distribution: "npm",
+      privatePlugins,
+      experimentalPlugins,
+      managedRuntimes: { requireBundled: true },
+    });
   } finally {
     if (previous === undefined) delete process.env.RAMULUS_RELEASE_VERSION;
     else process.env.RAMULUS_RELEASE_VERSION = previous;
@@ -193,18 +236,28 @@ export async function buildHost({
   dir,
   version,
   runtime,
+  privatePlugins = false,
   buildSha: configuredBuildSha = process.env.RAMULUS_BUILD_SHA,
 }) {
   buildVersion(version);
   const buildSha = resolveBuildSha(configuredBuildSha, version);
   const platform = target();
   if (!platform) throw new Error("Unsupported Host platform");
+  const experimentalPlugins = !privatePlugins && nightlyPluginTarget(version, platform.name);
+  if (experimentalPlugins && runtime) throw new Error("Build the experimental Nightly Host from source");
+  if (privatePlugins && (runtime || process.platform !== "darwin" || process.arch !== "arm64"))
+    throw new Error("Build the standalone plugin Host from source on macOS ARM64");
   mkdirSync(dir, { recursive: true });
   if (!lstatSync(dir).isDirectory() || readdirSync(dir).length) throw new Error("Use an empty Host package directory");
   const source = runtime || mkdtempSync(join(tmpdir(), "ramulus-host-build-"));
   try {
-    if (!runtime) await stage(root, source, version);
-    copyRuntime(source, dir, version);
+    if (!runtime) await stage(root, source, version, privatePlugins, experimentalPlugins);
+    copyRuntime(source, dir, version, privatePlugins, experimentalPlugins);
+    if (privatePlugins || experimentalPlugins) {
+      const { stagePluginFiles } = await import("./plugin-files.mjs");
+      // Release builds use the embedded public index, never a checkout's optional snapshot.
+      await stagePluginFiles(root, dir, { includeSnapshot: privatePlugins });
+    }
     const dependencies = {};
     for (const name of ["better-sqlite3", "node-pty"])
       dependencies[name] = stageAddon(root, source, dir, name, platform);
@@ -219,12 +272,38 @@ export async function buildHost({
       write(join(dest, "package.json"), { name, version, license, main: "sherpa-onnx.node" });
       dependencies[voice] = version;
     }
+    const computerFile = stageComputerBinary(dir);
     notices(root, dir);
+    if (computerFile && process.platform === "linux") {
+      // Host-only releases may carry forward an older Desktop source asset.
+      execFileSync("bash", ["scripts/linux-driver-source.sh", join(dir, "legal/Ramulus-computer-source.tar.gz")], {
+        cwd: root,
+      });
+      bundleLinuxSetup(root, dir);
+      copyFileSync(join(import.meta.dirname, "virtual-desktop.mjs"), join(dir, "virtual-desktop.mjs"));
+    }
     for (const name of ["start.mjs", "README.md", "README.zh-CN.md"])
       copyFileSync(join(import.meta.dirname, name), join(dir, name));
+    const files = [
+      "start.mjs",
+      "host",
+      "cli",
+      "builtins",
+      "runtimes",
+      "legal",
+      "LICENSE",
+      "README.md",
+      "README.zh-CN.md",
+      ...(computerFile ? ["bin"] : []),
+      ...(computerFile && process.platform === "linux"
+        ? ["virtual-desktop.mjs", "linux-setup.mjs", "linux-onboard.mjs", "linux-browser.mjs"]
+        : []),
+    ];
     const manifest = {
       ...platform,
       version,
+      ...(privatePlugins ? { privatePlugins: true } : {}),
+      ...(experimentalPlugins ? { experimentalPlugins: true } : {}),
       ...(buildSha ? { buildSha } : {}),
       description: "Local Ramulus Host, browser workbench and CLI",
       license: "Apache-2.0",
@@ -236,7 +315,7 @@ export async function buildHost({
       private: true,
       dependencies,
       bundleDependencies: Object.keys(dependencies),
-      files: ["start.mjs", "host", "cli", "builtins", "runtimes", "legal", "LICENSE", "README.md", "README.zh-CN.md"],
+      files,
     };
     write(join(dir, "package.json"), manifest);
     for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
@@ -246,7 +325,8 @@ export async function buildHost({
         path === join(dir, "start.mjs") ||
         path === join(dir, "cli/main.mjs") ||
         entry.name === "spawn-helper" ||
-        dirname(path) === join(dir, "runtimes/bin");
+        dirname(path) === join(dir, "runtimes/bin") ||
+        (computerFile !== null && path === join(dir, computerFile));
       chmodSync(path, exec ? 0o755 : 0o644);
     }
     // Windows holds a file lock on loaded DLLs. Release both addons before removing the pack tree.

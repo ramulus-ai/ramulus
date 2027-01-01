@@ -3,13 +3,14 @@
 import type { HostSourceSummary, LowBandwidthMode, RouteObservation } from "@ramulus/client";
 import { type CloudHostDirectoryEntry, RAMULUS_URLS, type RouteKind } from "@ramulus/core";
 import type { LocalHostRecoveryOption } from "@ramulus/host-service";
+import { formatNumber, formatTime } from "@ramulus/i18n/runtime";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../errors.ts";
 import { useHostTree } from "../host.tsx";
-import { useT } from "../i18n.tsx";
+import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
-import { activeCloudUser, ensureFreshCloudSession, useCloudAccountState } from "../model/use-cloud-account.ts";
+import { activeCloudUser, freshDirectorySession, useCloudAccountState } from "../model/use-cloud-account.ts";
 import { openExternalUrl } from "../platform-io.ts";
 import { openCloudSignInDialog } from "../settings/host/cloud-signin-lazy.tsx";
 import type { ShellApi } from "../shell/api.ts";
@@ -26,16 +27,20 @@ import {
 import { useUi } from "../state/ui-store.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { agentKey } from "../workbench/keys.ts";
+import { ConnectionMetrics, DirectStatus } from "./ConnectionHealth.tsx";
+import { hasCloudRoute, pairCloudHostWithReview, recheckCloudHost } from "./cloud-host-setup.ts";
+import { useCloudHostName, useHostLabels } from "./display-names.ts";
 import {
   buildConnectionGuidance,
   type ConnectionGuidance,
   type ConnectionPhase,
+  connectionIssue,
   connectionPath,
   type HostDotState,
   isLoopbackUrl,
+  missingLanRoute,
   routeLabelKey,
   rttQuality,
-  sourceDisplayName,
   sourceDotState,
   useConnectionOverview,
 } from "./use-connection-state.ts";
@@ -126,19 +131,13 @@ export function ConnectionTag({ compact = false, inert = false }: { compact?: bo
   if (compact && !isDegraded) return null;
   const inlineStorageIssue =
     phase === "local_failed" && overview.localCtrl.status?.operation?.steps.some((step) => step.failure);
-  const inSilentGrace = Boolean(displaySource?.silentReconnectGrace);
-  const preparing =
-    phase === "local_starting" ||
-    inlineStorageIssue ||
-    (phase === "connecting" && !knownHost) ||
-    ((phase === "connecting" || phase === "reconnecting") && overview.hasCachedContent && inSilentGrace);
+  const pending = phase === "connecting" || phase === "reconnecting";
+  const quiet = pending && !overview.manualRetrying && !graceElapsed;
+  const preparing = phase === "local_starting" || inlineStorageIssue || (phase === "connecting" && !knownHost) || quiet;
   // Keep an existing machine selector stable and usable throughout remote recovery.
   if (preparing && (compact || (!isMultiHost && !isRemoteActive))) return null;
 
-  const needsGrace =
-    (compact || !isRemoteActive) && (phase === "connecting" || phase === "reconnecting") && !overview.manualRetrying;
-  const shouldShow =
-    (!compact && (isRemoteActive || isMultiHost || hasSyncWarnings)) || (isDegraded && (!needsGrace || graceElapsed));
+  const shouldShow = (!compact && (isRemoteActive || isMultiHost || hasSyncWarnings)) || (isDegraded && !quiet);
   if (!shouldShow) return null;
 
   const isLocalDisplay = Boolean(displaySource?.local);
@@ -168,7 +167,7 @@ export function ConnectionTag({ compact = false, inert = false }: { compact?: bo
       aria-label={
         phase === "no_host"
           ? statusText
-          : showSeparateState
+          : showSeparateState || quiet || (!displaySource && isDegraded)
             ? [displayName, statusText].join(" · ")
             : calmSuffix
               ? [displayName, calmSuffix].join(" · ")
@@ -214,9 +213,11 @@ function ConnectionPopover({ close }: { close: () => void }) {
   const api = useShell();
   const t = useT();
   const env = useDeviceEnvironment();
+  const locale = useLocale();
   const host = useHostTree((s) => s.host);
   const connection = useHostTree((s) => s.connection);
   const connectionError = useHostTree((s) => s.connectionError);
+  const labels = useHostLabels();
   const capacityByHost = useHostTree((s) => s.capacityByHost);
   const localCapacity = useHostTree((s) => s.capacity);
   const agents = useStableAgents();
@@ -276,11 +277,13 @@ function ConnectionPopover({ close }: { close: () => void }) {
   const cloudAcct = useCloudAccountState();
   const cloudUser = activeCloudUser(cloudAcct);
   const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<{ key: string; message: string } | null>(null);
   const latchedGuideRef = useRef<{ phase: ConnectionPhase; guidance: ConnectionGuidance } | null>(null);
   const canPairRemote = Boolean(api.platform.remoteHosts);
   const canScanQr = typeof api.platform.device?.scanQrCode === "function";
   const localHostId = host?.id ?? null;
 
+  const cloudName = useCloudHostName(cloudAcct.hosts, hostSources);
   const actionableCloudHosts = useMemo(() => {
     if (!cloudUser || !api.platform.remoteHosts?.pairCloudHost) return [];
     const byId = new Map((hostSources ?? []).map((s) => [s.host?.id ?? s.key, s]));
@@ -296,14 +299,21 @@ function ConnectionPopover({ close }: { close: () => void }) {
     if (!pairCloudHost || busyKey) return;
     setBusyKey(`cloud:${entry.hostId}`);
     try {
-      const fresh = await ensureFreshCloudSession();
+      if (!hasCloudRoute(entry)) return await recheckCloudHost(api, entry);
+      const fresh = await freshDirectorySession(cloudAcct, entry);
       if (!fresh) {
         close();
         openCloudSignInDialog(api);
         return;
       }
-      await pairCloudHost(entry, fresh.accessToken, getDefaultDeviceName());
-      api.overlays.toast(t("cloudAccount.connectedHostToast", { name: entry.name }), { kind: "ok" });
+      await pairCloudHostWithReview(
+        api,
+        pairCloudHost,
+        entry,
+        fresh.accessToken,
+        getDefaultDeviceName(env.os, env.formFactor),
+      );
+      api.overlays.toast(t("cloudAccount.connectedHostToast", { name: cloudName(entry) }), { kind: "ok" });
       close();
     } catch (err) {
       api.overlays.toast(formatUserError(err, t), { kind: "err" });
@@ -319,57 +329,31 @@ function ConnectionPopover({ close }: { close: () => void }) {
     void api.host.directory?.refreshCapacity?.(undefined, undefined, { minIntervalMs: 30_000 }).catch(() => {});
   }, [api.host.directory, localCtrl.localLive, localCtrl.refreshStatus, localCtrl.supported]);
 
-  const runRecheck = async (key?: string) => {
-    const token = key ?? "__all__";
+  const runConnectionAction = async (token: string, key: string, perform: () => Promise<void>, failure?: string) => {
     if (busyKey || localCtrl.starting) return;
     setBusyKey(token);
+    setActionError(null);
     try {
-      await overview.retry(key);
+      await perform();
+    } catch (error) {
+      setActionError({ key, message: failure ?? formatUserError(error, t) });
     } finally {
       setBusyKey(null);
     }
   };
 
-  const runConnectHost = async (key: string, enabled = true) => {
-    if (!api.host.directory || busyKey || localCtrl.starting) return;
-    setBusyKey(key);
-    try {
-      await api.host.directory.connect(key, enabled);
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const runConnectPausedAll = async () => {
-    if (!api.host.directory || busyKey || localCtrl.starting) return;
-    setBusyKey("__connect_all__");
-    try {
-      await overview.connectPausedHosts();
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const runSetMode = async (key: string, mode: HostSourceSummary["mode"]) => {
-    if (!api.host.directory || busyKey || localCtrl.starting) return;
-    setBusyKey(`mode:${key}:${mode}`);
-    try {
-      await api.host.directory.setMode(key, mode);
-    } finally {
-      setBusyKey(null);
-    }
-  };
-
-  const runRetryDirect = async (key: string) => {
-    const retryDirect = api.host.directory?.retryDirect;
-    if (!retryDirect || busyKey || localCtrl.starting) return;
-    setBusyKey(`direct:${key}`);
-    try {
-      await retryDirect(key);
-    } finally {
-      setBusyKey(null);
-    }
-  };
+  const runRecheck = (key?: string) =>
+    runConnectionAction(key ?? "__all__", key ?? "__all__", () => overview.retry(key));
+  const runConnectHost = (key: string, enabled: boolean) =>
+    runConnectionAction(key, key, async () => api.host.directory?.connect(key, enabled));
+  const runConnectPausedAll = () => runConnectionAction("__connect_all__", "__all__", overview.connectPausedHosts);
+  const runSetMode = (key: string, mode: HostSourceSummary["mode"]) =>
+    runConnectionAction(
+      `mode:${key}:${mode}`,
+      key,
+      async () => api.host.directory?.setMode(key, mode),
+      t("conn.switchFailed"),
+    );
 
   const runForgetHost = async (key: string, name: string) => {
     const directory = api.host.directory;
@@ -429,6 +413,15 @@ function ConnectionPopover({ close }: { close: () => void }) {
           );
         })}
       </div>
+      {lowBandwidthMode === "on" ||
+      (lowBandwidthMode === "auto" &&
+        overview.displaySource?.connection === "live" &&
+        overview.linkQuality?.constrained &&
+        overview.linkQuality.reason !== "relay_metered") ? (
+        <small role="status" className="conn-bw-hint">
+          {t("conn.saverLimited")}
+        </small>
+      ) : null}
     </fieldset>
   );
 
@@ -480,12 +473,17 @@ function ConnectionPopover({ close }: { close: () => void }) {
                 disabled={busyKey !== null}
                 onClick={() => void runCloudQuickConnect(entry)}
               >
-                <span className={`rm-acct-dot ${entry.online ? "is-online" : ""}`} aria-hidden="true" />
-                <span className="grow ell">{entry.name}</span>
+                <span
+                  className={`rm-acct-dot ${entry.online && hasCloudRoute(entry) ? "is-online" : ""}`}
+                  aria-hidden="true"
+                />
+                <span className="grow ell">{cloudName(entry)}</span>
                 <span className="r">
                   {busyKey === `cloud:${entry.hostId}`
-                    ? t("cloudAccount.hostConnecting")
-                    : t("cloudAccount.hostConnect")}
+                    ? t(hasCloudRoute(entry) ? "cloudAccount.hostConnecting" : "cloudAccount.checkingHost")
+                    : !hasCloudRoute(entry)
+                      ? t("cloudAccount.checkHost")
+                      : t("cloudAccount.hostConnect")}
                 </span>
               </button>
             ))}
@@ -582,7 +580,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
             cap && src.connection === "live"
               ? [
                   t("sb.hostLoad", { active: cap.slots.hostUsed }),
-                  `${cap.executors.filter((e) => e.status === "ready").length} ready`,
+                  t("composer.exec.readyCount", { count: cap.executors.filter((e) => e.status === "ready").length }),
                   `${cap.platform.os}/${cap.platform.arch}`,
                 ].join(" · ")
               : null;
@@ -605,26 +603,16 @@ function ConnectionPopover({ close }: { close: () => void }) {
                           ? t("conn.reconnecting")
                           : t("host.disconnected");
           const subtitle =
-            status === "live"
+            status === "live" || !src.enabled || status === "unauthorized" || rowOfflineNet
               ? statusLabel
-              : !src.enabled
-                ? t("conn.paused")
-                : src.local && localCtrl.supported
-                  ? phase === "local_failed" || phase === "local_blocked" || phase === "local_stopped"
-                    ? overview.statusText
-                    : localCtrl.describeStatus(src.error)
-                  : status === "unauthorized"
-                    ? t("conn.authExpired")
-                    : rowOfflineNet
-                      ? t("conn.deviceOffline")
-                      : src.error
-                        ? formatUserError(src.error, t)
-                        : statusLabel;
+              : src.local && !overview.isRemoteDisplay && phase.startsWith("local_")
+                ? overview.statusText
+                : (connectionIssue(src.error, t, "popover") ?? statusLabel);
           return {
             key: src.key,
             local: src.local,
             enabled: src.enabled,
-            name: sourceDisplayName(src) || (src.local ? t("host.localService") : src.key),
+            name: labels.name(src) || (src.local ? t("host.localService") : src.key),
             status: rowOfflineNet && status !== "live" && status !== "unauthorized" ? "offline" : status,
             path: connectionPath(src),
             rttMs: typeof src.rttMs === "number" && Number.isFinite(src.rttMs) ? Math.round(src.rttMs) : null,
@@ -656,25 +644,17 @@ function ConnectionPopover({ close }: { close: () => void }) {
               path: null,
               rttMs: null,
               subtitle:
-                connection === "live"
-                  ? t("conn.live")
-                  : localCtrl.supported
-                    ? phase === "local_failed" || phase === "local_blocked" || phase === "local_stopped"
-                      ? overview.statusText
-                      : localCtrl.describeStatus(connectionError)
-                    : !online && !isLoopback
-                      ? t("conn.deviceOffline")
-                      : connectionError
-                        ? formatUserError(connectionError, t)
-                        : phase === "unreachable"
-                          ? t("conn.unreachable")
-                          : t(`conn.${connection}`),
+                phase === "connecting" || phase === "reconnecting" || phase === "unreachable"
+                  ? (connectionIssue(connectionError, t, "popover") ?? overview.statusText)
+                  : overview.statusText,
               canRetry: connection !== "unauthorized",
               capacityMeta:
                 localCapacity && connection === "live"
                   ? [
                       t("sb.hostLoad", { active: localCapacity.slots.hostUsed }),
-                      `${localCapacity.executors.filter((e) => e.status === "ready").length} ready`,
+                      t("composer.exec.readyCount", {
+                        count: localCapacity.executors.filter((e) => e.status === "ready").length,
+                      }),
                       `${localCapacity.platform.os}/${localCapacity.platform.arch}`,
                     ].join(" · ")
                   : null,
@@ -683,7 +663,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
             },
           ];
 
-  const canQuickStart = localCtrl.canStart;
+  const canQuickStart = localCtrl.canStart && phase !== "connecting" && phase !== "reconnecting";
   const startingLocal = localCtrl.starting || localCtrl.recovering;
   const startError = localCtrl.startError;
   const diagnostics = localCtrl.diagnostics;
@@ -790,18 +770,115 @@ function ConnectionPopover({ close }: { close: () => void }) {
             onClick={() => void runRecheck()}
           >
             {busyKey === "__all__" ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
-            <span>{t(busyKey === "__all__" ? "conn.retrying" : "common.retry")}</span>
+            <span>
+              {t(
+                busyKey === "__all__"
+                  ? phase === "live"
+                    ? "peers.testing"
+                    : "conn.retrying"
+                  : phase === "live" && rows.some((row) => !row.local)
+                    ? "host.detail.testAllRoutes"
+                    : "common.retry",
+              )}
+            </span>
           </button>
         ) : null}
       </div>
+      {actionError?.key === "__all__" ? (
+        <span className="conn-pop-err" role="alert">
+          {actionError.message}
+        </span>
+      ) : null}
       <div className="conn-pop-list">
         {rows.map((row) => {
           const rowRetrying = busyKey === row.key || (busyKey === "__all__" && row.canRetry && row.status !== "live");
+          const liveRemote = row.status === "live" && !row.local && !!row.source;
+          const missingLan = row.source ? missingLanRoute(row.source, t) : null;
+          const remoteCard =
+            !!api.host.directory &&
+            !row.local &&
+            row.enabled &&
+            row.status !== "unauthorized" &&
+            !!row.source &&
+            (liveRemote || !isMultiHost);
+          const actions = (
+            <div className="conn-pop-row-acts">
+              {row.status === "unauthorized" && !row.local && canPairRemote ? (
+                <button
+                  type="button"
+                  className="btn xs primary"
+                  disabled={busyKey !== null || startingLocal}
+                  onClick={() => openPair({ repairHostKey: row.key, repairHostName: row.name })}
+                >
+                  <Icon name="key" cls="xs" />
+                  <span>{t("host.repairShort")}</span>
+                </button>
+              ) : row.canConnect ? (
+                <button
+                  type="button"
+                  className="btn xs primary"
+                  disabled={busyKey !== null || startingLocal}
+                  onClick={() => void runConnectHost(row.key, true)}
+                >
+                  {busyKey === row.key ? <span className="spin" /> : null}
+                  <span>{t("host.connect")}</span>
+                </button>
+              ) : row.status === "live" ? (
+                <>
+                  {isMultiHost ? (
+                    <button
+                      type="button"
+                      className="ibtn sm"
+                      aria-label={`${t("common.retry")} · ${row.name}`}
+                      disabled={busyKey !== null || startingLocal}
+                      onClick={() => void runRecheck(hostSources ? row.key : undefined)}
+                    >
+                      {busyKey === row.key ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+                    </button>
+                  ) : null}
+                  {!row.local && api.host.directory ? (
+                    <button
+                      type="button"
+                      className="btn xs ghost"
+                      disabled={busyKey !== null || startingLocal}
+                      onClick={() => void runConnectHost(row.key, false)}
+                    >
+                      <span>{t("host.disconnect")}</span>
+                    </button>
+                  ) : null}
+                </>
+              ) : row.canRetry && isMultiHost ? (
+                <button
+                  type="button"
+                  className="ibtn sm"
+                  aria-label={`${t("common.retry")} · ${row.name}`}
+                  disabled={busyKey !== null || startingLocal}
+                  onClick={() => void runRecheck(hostSources ? row.key : undefined)}
+                >
+                  {busyKey === row.key ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
+                </button>
+              ) : null}
+              {!row.local && api.host.directory ? (
+                <button
+                  type="button"
+                  className={remoteCard ? "btn xs ghost conn-pop-forget" : "ibtn sm conn-pop-forget"}
+                  aria-label={t("host.forgetNamed", { name: row.name })}
+                  data-tip={t("host.forgetNamed", { name: row.name })}
+                  disabled={busyKey !== null || startingLocal}
+                  onClick={() => void runForgetHost(row.key, row.name)}
+                >
+                  {busyKey === `forget:${row.key}` ? <span className="spin" /> : <Icon name="trash" cls="xs" />}
+                  {remoteCard ? t("host.forget") : null}
+                </button>
+              ) : null}
+            </div>
+          );
           const isRowActive = isMultiHost && overview.activeSource?.key === row.key;
           return (
             <div
               key={row.key}
               className="conn-pop-row"
+              data-remote-card={remoteCard || liveRemote || undefined}
               data-conn={row.status}
               data-active={isRowActive ? "true" : undefined}
               data-retrying={rowRetrying ? "true" : undefined}
@@ -811,7 +888,7 @@ function ConnectionPopover({ close }: { close: () => void }) {
                 className="conn-pop-row-main"
                 onClick={() => openHostDetail(row.local ? undefined : row.key)}
               >
-                {rowRetrying ? (
+                {liveRemote ? null : rowRetrying ? (
                   <span className="spin conn-pop-row-spin" aria-hidden="true" />
                 ) : (
                   <span
@@ -821,184 +898,145 @@ function ConnectionPopover({ close }: { close: () => void }) {
                     aria-hidden="true"
                   />
                 )}
-                <div className="conn-pop-title">
+                <span className="conn-pop-title">
                   <b className="ell">{row.name}</b>
-                  {row.path ? (
-                    <span className="host-chip-route" data-route={row.path}>
-                      {t(routeLabelKey(row.path))}
+                  {liveRemote ? (
+                    <span className="conn-live-path">
+                      <span className="host-chip-dot" data-conn="live" aria-hidden="true" />
+                      {row.subtitle}
+                      {row.path ? (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="host-chip-route" data-route={row.path}>
+                            {t(routeLabelKey(row.path))}
+                          </span>
+                        </>
+                      ) : null}
                     </span>
-                  ) : null}
-                  {row.rttMs !== null && row.status === "live" ? (
+                  ) : row.status === "live" && row.rttMs !== null ? (
                     <span className="host-chip-rtt num" data-quality={rttQuality(row.rttMs)}>
                       {row.rttMs}ms
-                      {row.source?.linkQuality?.jitterMs != null && row.source.linkQuality.jitterMs >= 30
-                        ? ` ±${row.source.linkQuality.jitterMs}`
-                        : ""}
                     </span>
                   ) : null}
-                  {!row.local &&
-                  row.status === "live" &&
-                  (row.source?.linkQuality?.grade === "poor" ||
-                    row.source?.linkQuality?.grade === "degraded" ||
-                    lowBandwidthMode === "on") ? (
-                    <span
-                      className="conn-pop-quality-pill"
-                      data-quality={row.source?.linkQuality?.grade ?? (lowBandwidthMode === "on" ? "degraded" : "good")}
-                    >
-                      {row.source?.linkQuality?.grade === "poor" || row.source?.linkQuality?.grade === "degraded"
-                        ? t(`conn.quality.${row.source.linkQuality.grade}`)
-                        : t("conn.saverTag")}
-                    </span>
-                  ) : null}
-                </div>
-              </button>
-              <div className="conn-pop-row-acts">
-                {row.status === "unauthorized" && !row.local && canPairRemote ? (
-                  <button
-                    type="button"
-                    className="btn xs primary"
-                    disabled={busyKey !== null || startingLocal}
-                    onClick={() => openPair({ repairHostKey: row.key, repairHostName: row.name })}
-                  >
-                    <Icon name="key" cls="xs" />
-                    <span>{t("host.repairShort")}</span>
-                  </button>
-                ) : row.canConnect ? (
-                  <button
-                    type="button"
-                    className="btn xs primary"
-                    disabled={busyKey !== null || startingLocal}
-                    onClick={() => void runConnectHost(row.key, true)}
-                  >
-                    {busyKey === row.key ? <span className="spin" /> : null}
-                    <span>{t("host.connect")}</span>
-                  </button>
-                ) : row.status === "live" ? (
-                  <>
-                    {isMultiHost ? (
-                      <button
-                        type="button"
-                        className="ibtn sm"
-                        aria-label={`${t("common.retry")} · ${row.name}`}
-                        disabled={busyKey !== null || startingLocal}
-                        onClick={() => void runRecheck(hostSources ? row.key : undefined)}
-                      >
-                        {busyKey === row.key ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
-                      </button>
-                    ) : null}
-                    {!row.local && api.host.directory ? (
-                      <button
-                        type="button"
-                        className="btn xs ghost"
-                        disabled={busyKey !== null || startingLocal}
-                        onClick={() => void runConnectHost(row.key, false)}
-                      >
-                        <span>{t("host.disconnect")}</span>
-                      </button>
-                    ) : null}
-                  </>
-                ) : row.canRetry && isMultiHost ? (
-                  <button
-                    type="button"
-                    className="ibtn sm"
-                    aria-label={`${t("common.retry")} · ${row.name}`}
-                    disabled={busyKey !== null || startingLocal}
-                    onClick={() => void runRecheck(hostSources ? row.key : undefined)}
-                  >
-                    {busyKey === row.key ? <span className="spin" /> : <Icon name="reload" cls="xs" />}
-                  </button>
-                ) : null}
-                {!row.local && api.host.directory ? (
-                  <button
-                    type="button"
-                    className="ibtn sm conn-pop-forget"
-                    aria-label={t("host.forgetNamed", { name: row.name })}
-                    data-tip={t("host.forgetNamed", { name: row.name })}
-                    disabled={busyKey !== null || startingLocal}
-                    onClick={() => void runForgetHost(row.key, row.name)}
-                  >
-                    {busyKey === `forget:${row.key}` ? <span className="spin" /> : <Icon name="trash" cls="xs" />}
-                  </button>
-                ) : null}
-              </div>
-              <div className="conn-pop-copy">
-                <small>{row.capacityMeta ? `${row.subtitle} · ${row.capacityMeta}` : row.subtitle}</small>
+                </span>
                 {!row.local &&
                 row.status === "live" &&
-                row.source?.directState &&
-                row.source.paths.includes("relay") &&
-                row.source.allowNatTraversal !== false ? (
-                  <div className="conn-pop-direct" data-direct={row.source.directState}>
-                    {row.source.directState === "checking" ? (
-                      <span className="conn-pop-direct-pill">
-                        <span className="spin" aria-hidden="true" />
-                        <span>{t("conn.directChecking")}</span>
-                      </span>
-                    ) : row.source.directState === "active" ? (
-                      <>
-                        <span className="conn-pop-direct-pill is-active">
-                          <span>
-                            {t(
-                              row.source.directDiagnostics?.transportMode === "dtls-bound"
-                                ? "conn.directActiveFast"
-                                : "conn.directActive",
-                            )}
-                          </span>
-                        </span>
-                        {row.source.directDiagnostics?.hedgedFallbackCount ? (
-                          <span className="conn-pop-direct-pill is-muted">
-                            <span>
-                              {t("conn.netcheck.hedged", {
-                                count: row.source.directDiagnostics.hedgedFallbackCount,
-                              })}
-                            </span>
-                          </span>
-                        ) : null}
-                      </>
-                    ) : (
-                      <>
-                        <span className="conn-pop-direct-pill is-muted">
-                          <span>
-                            {row.source.directDiagnostics?.reason
-                              ? t(`conn.directReason.${row.source.directDiagnostics.reason}`)
-                              : t("conn.directRetrying")}
-                          </span>
-                        </span>
-                        {api.host.directory?.retryDirect ? (
-                          <button
-                            type="button"
-                            className="btn xs ghost conn-pop-direct-retry"
-                            disabled={busyKey !== null || startingLocal}
-                            onClick={() => void runRetryDirect(row.key)}
-                          >
-                            {busyKey === `direct:${row.key}` ? <span className="spin" /> : null}
-                            <span>{t("conn.directRetryNow")}</span>
-                          </button>
-                        ) : null}
-                      </>
-                    )}
-                  </div>
+                (row.source?.linkQuality?.grade === "poor" ||
+                  row.source?.linkQuality?.grade === "degraded" ||
+                  lowBandwidthMode === "on") ? (
+                  <span
+                    className="conn-pop-quality-pill"
+                    data-quality={row.source?.linkQuality?.grade ?? (lowBandwidthMode === "on" ? "degraded" : "good")}
+                  >
+                    {row.source?.linkQuality?.grade === "poor" || row.source?.linkQuality?.grade === "degraded"
+                      ? t(`conn.quality.${row.source.linkQuality.grade}`)
+                      : t("conn.saverTag")}
+                  </span>
                 ) : null}
-                {!row.local && row.source && row.source.paths.length > 1 && api.host.directory ? (
-                  <Disclosure variant="pill" className="conn-pop-route-disc" summary={t("conn.switchRoute")}>
-                    <div className="conn-pop-route-modes">
-                      {(["auto", ...row.source.paths] as HostSourceSummary["mode"][]).map((mode) => {
-                        const activeMode = row.source?.mode === mode;
-                        return (
-                          <button
-                            key={mode}
-                            type="button"
-                            className={`conn-pop-mode-pill${activeMode ? " is-active" : ""}`}
-                            aria-pressed={activeMode}
-                            disabled={busyKey !== null || startingLocal}
-                            onClick={() => void runSetMode(row.key, mode)}
-                          >
-                            {mode === "auto" ? t("host.path.auto") : t(routeLabelKey(mode))}
-                          </button>
-                        );
-                      })}
-                    </div>
+                {remoteCard ? <Icon name="chev" cls="xs" /> : null}
+              </button>
+              {!remoteCard ? actions : null}
+              <div className="conn-pop-copy">
+                {liveRemote && row.source ? (
+                  <>
+                    <ConnectionMetrics source={row.source} />
+                    <DirectStatus
+                      source={row.source}
+                      disabled={busyKey !== null || startingLocal}
+                      directory={api.host.directory}
+                    />
+                  </>
+                ) : (
+                  <small>
+                    {!row.local &&
+                    row.enabled &&
+                    row.path &&
+                    (row.status === "reconnecting" || row.status === "connecting") ? (
+                      <>
+                        <span className="host-chip-route" data-route={row.path}>
+                          {t(routeLabelKey(row.path))}
+                        </span>{" "}
+                        ·{" "}
+                      </>
+                    ) : null}
+                    {row.capacityMeta ? `${row.subtitle} · ${row.capacityMeta}` : row.subtitle}
+                  </small>
+                )}
+                {remoteCard && !liveRemote && row.source?.lastSyncedAt ? (
+                  <span className="conn-last-active">
+                    {t("browserSessions.lastSeen", {
+                      time: formatTime(row.source.lastSyncedAt, locale, {
+                        hour: "numeric",
+                        minute: "2-digit",
+                        second: "2-digit",
+                      }),
+                    })}
+                  </span>
+                ) : null}
+                {!row.local && row.source && (remoteCard || row.source.paths.length > 1) && api.host.directory ? (
+                  <Disclosure
+                    variant="pill"
+                    className="conn-pop-route-disc"
+                    summary={t(row.source.paths.length > 1 ? "conn.switchRoute" : "host.detail.routesSection")}
+                    trailing={
+                      row.source.paths.length > 1
+                        ? t(row.source.mode === "auto" ? "host.path.auto" : routeLabelKey(row.source.mode))
+                        : undefined
+                    }
+                  >
+                    {row.source.paths.length > 1 ? (
+                      <div className="conn-pop-route-modes">
+                        {(["auto", ...row.source.paths] as HostSourceSummary["mode"][]).map((mode) => {
+                          const activeMode = row.source?.mode === mode;
+                          const obs = row.source?.observations.find((o) => o.kind === mode);
+                          const activePath = liveRemote && row.path === mode;
+                          const testing = busyKey === `mode:${row.key}:${mode}`;
+                          return (
+                            <button
+                              key={mode}
+                              type="button"
+                              className={`conn-pop-mode-pill${activeMode ? " is-active" : ""}`}
+                              aria-pressed={activeMode}
+                              data-in-use={activePath || undefined}
+                              aria-busy={testing || undefined}
+                              disabled={busyKey !== null || startingLocal}
+                              onClick={() => void runSetMode(row.key, mode)}
+                            >
+                              <span>{mode === "auto" ? t("host.path.auto") : t(routeLabelKey(mode))}</span>
+                              {mode !== "auto" ? (
+                                <small>
+                                  {activePath
+                                    ? t("host.detail.routeActiveBadge")
+                                    : obs?.localNetworkDenied
+                                      ? t("sysPerm.status.denied")
+                                      : obs?.status === "reachable" && obs.rttMs != null
+                                        ? `${formatNumber(Math.round(obs.rttMs), locale)}ms`
+                                        : t(routeStatusLabelKey(obs?.status ?? "untested"))}
+                                </small>
+                              ) : null}
+                              {testing ? <span className="spin" /> : activeMode ? <Icon name="check" cls="xs" /> : null}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : null}
+                    {missingLan ? (
+                      <small className="conn-capacity">
+                        {t("host.path.lan")} · {missingLan.status}
+                        <br />
+                        {missingLan.hint}
+                      </small>
+                    ) : null}
+                    {liveRemote && row.capacityMeta ? (
+                      <small className="conn-capacity">{row.capacityMeta}</small>
+                    ) : null}
+                    {remoteCard ? actions : null}
                   </Disclosure>
+                ) : null}
+                {actionError?.key === row.key ? (
+                  <span className="conn-pop-err" role="alert">
+                    {actionError.message}
+                  </span>
                 ) : null}
                 {!row.local && row.status !== "live" && row.routeChips.length > 0 ? (
                   <div className="conn-pop-routes">
@@ -1019,7 +1057,8 @@ function ConnectionPopover({ close }: { close: () => void }) {
           );
         })}
       </div>
-      {api.platform.kind === "web" &&
+      {showTips &&
+      api.platform.kind === "web" &&
       env.formFactor === "desktop" &&
       overview.activeSource?.path === "relay" &&
       overview.activeSource.directState !== "active" &&
@@ -1047,14 +1086,19 @@ function ConnectionPopover({ close }: { close: () => void }) {
                 disabled={busyKey !== null || startingLocal}
                 onClick={() => void runCloudQuickConnect(entry)}
               >
-                <span className={`rm-acct-dot ${entry.online ? "is-online" : ""}`} aria-hidden="true" />
-                <span className="grow ell">{entry.name}</span>
+                <span
+                  className={`rm-acct-dot ${entry.online && hasCloudRoute(entry) ? "is-online" : ""}`}
+                  aria-hidden="true"
+                />
+                <span className="grow ell">{cloudName(entry)}</span>
                 <span className="r">
                   {busyKey === `cloud:${entry.hostId}`
-                    ? t("cloudAccount.hostConnecting")
-                    : isRepair
-                      ? t("cloudAccount.hostRepairCta")
-                      : t("cloudAccount.hostConnect")}
+                    ? t(hasCloudRoute(entry) ? "cloudAccount.hostConnecting" : "cloudAccount.checkingHost")
+                    : !hasCloudRoute(entry)
+                      ? t("cloudAccount.checkHost")
+                      : isRepair
+                        ? t("cloudAccount.hostRepairCta")
+                        : t("cloudAccount.hostConnect")}
                 </span>
               </button>
             );
@@ -1338,9 +1382,8 @@ function ConnectionPopover({ close }: { close: () => void }) {
 }
 
 /**
- * Floating Tier-4 frosted glass recovery banner anchored inside the desktop/tablet Stage whenever
- * the local Host crashes, fails to start, is blocked by a port/lock conflict, becomes unreachable,
- * or is explicitly stopped while tabs/content remain open.
+ * Reserve the floating recovery banner for confirmed service issues. An
+ * inconclusive observation belongs in the Host control while reading.
  */
 export function LocalHostRecoveryBanner() {
   const api = useShell();
@@ -1370,10 +1413,14 @@ export function LocalHostRecoveryBanner() {
     !localCtrl.localLive &&
     (hasStageContent || overview.fleetSummary.online > 0);
 
+  const issue = localCtrl.diagnostics?.issue;
+  const uncertain =
+    localCtrl.status?.state === "unconfirmed" &&
+    (!issue || issue === "none" || issue === "unresponsive" || issue === "stale_lock");
   const phaseShouldShow =
     phase === "local_failed" ||
-    phase === "local_blocked" ||
-    phase === "unreachable" ||
+    (phase === "local_blocked" && !(uncertain && hasCachedContent && !localCtrl.hasFailure)) ||
+    (phase === "unreachable" && !hasCachedContent) ||
     (phase === "local_stopped" && localCtrl.status?.startup === "suppressed");
   const storageIssue = localCtrl.status?.operation?.steps.some((step) => step.failure);
   const visible = applicable && phaseShouldShow && dismissedSig !== incidentSig && !(storageIssue && hasCachedContent);

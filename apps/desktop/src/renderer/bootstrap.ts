@@ -1,4 +1,5 @@
 import {
+  assertPendingRegistration,
   assertReviewedDeviceGrant,
   claimCloudHost,
   createHostClient,
@@ -9,6 +10,8 @@ import {
   inspectHostInvitation,
   prepareDeviceRedemption,
   prepareHostTokenRotation,
+  RELAY_STALE_IDLE_MS,
+  reconcileCloudClaims,
   redeemHostInvitation,
   rotateHostToken,
 } from "@ramulus/client";
@@ -31,7 +34,6 @@ import "@ramulus/workbench-ui/styles.css";
 
 const FOCUS_RECHECK_COOLDOWN_MS = 15_000;
 const PERIODIC_HEARTBEAT_STALE_MS = 25_000;
-const ROUTE_PRIORITY = { lan: 0, tailscale: 1, relay: 2 } as const;
 const MAX_PENDING_EVENTS = 32;
 
 function readBuildFlag(value: unknown): string | undefined {
@@ -119,6 +121,13 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   const store = createHostDirectoryStore(client, defaultRouteFetch, {
     sharedSse: !!bridge.desktop?.windows,
     initialHosts: legacy?.hosts ?? [],
+    reconcileCloudClaims: (hosts, current) =>
+      reconcileCloudClaims(connections, hosts, current, async (change) => {
+        await registry.update(change);
+        // A concurrent revision may include other devices. Adopt it through
+        // the regular directory refresh after this binding change finishes.
+        void refreshBindingsInBackground();
+      }),
     async saveBinding(key, row) {
       const known = connections?.hosts.find(({ binding }) => binding.hostId === key);
       connections = await registry.update((current) => {
@@ -196,8 +205,8 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     return refreshing;
   }
 
-  function refreshBindingsInBackground(): void {
-    void refreshBindings().catch((error: unknown) => {
+  function refreshBindingsInBackground(): Promise<void> {
+    return refreshBindings().catch((error: unknown) => {
       // The Host connection state already presents this during startup or a deliberate stop.
       if (error instanceof HostRequestError && error.code === "local_host_unavailable") return;
       console.error("[desktop:host-connections] Could not refresh saved Hosts:", error);
@@ -218,7 +227,18 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   function pendingReview() {
     return connections?.reviews[0] ?? null;
   }
-  async function resumePending() {
+  function displayedRegistration() {
+    const review = pendingReview();
+    return review
+      ? { invitation: review.invitation, input: review.input, name: review.preview.name }
+      : (legacy?.pending ?? null);
+  }
+  function assertReview(current: HostConnections, expected: HostConnections["reviews"][number] | null) {
+    if (JSON.stringify(current.reviews[0] ?? null) !== JSON.stringify(expected))
+      throw new HostRequestError(409, "host_connections_changed", "The original Host review is no longer available");
+  }
+  async function resumePending(expected = displayedRegistration()) {
+    assertPendingRegistration(displayedRegistration(), expected);
     const review = pendingReview();
     const pending = review ?? legacy?.pending;
     if (!pending) throw new Error("No pending Host registration to resume");
@@ -228,14 +248,16 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       defaultRouteFetch,
       undefined,
       review?.preview.name ?? legacy?.pending?.name,
+      async () => assertReview(await registry.read(), review),
     );
     if (review) assertReviewedDeviceGrant(binding, review.preview);
     connections = await registry.update((current) => {
       const reviewId = pending.invitation.id;
-      if (current.hosts.some((row) => row.reviewId === reviewId)) return current;
-      if (review && !current.reviews.some(({ invitation }) => invitation.id === reviewId)) {
-        throw new HostRequestError(409, "host_connections_changed", "The original Host review is no longer available");
-      }
+      assertReview(current, review);
+      const installed = current.hosts.find((row) => row.reviewId === reviewId);
+      if (installed && installed.binding.token !== binding.token)
+        throw new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+      if (installed) return current;
       const previous = current.hosts.find((row) => row.binding.hostId === binding.hostId);
       const alias = review?.alias ?? previous?.binding.alias;
       const priorMode = previous?.binding.mode;
@@ -257,7 +279,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
         ...(current.pendingRotation?.hostId === binding.hostId && { pendingRotation: undefined }),
       };
     });
-    if (legacy?.pending) {
+    if (!review && legacy?.pending) {
       legacy = { ...legacy, pending: null };
       await bridge.saveHostBindings(JSON.stringify(legacy));
     }
@@ -346,6 +368,8 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     pickFolder: bridge.pickFolder,
     pickFolders: bridge.pickFolders,
     openExternal: (url) => void bridge.openExternal(url).catch(console.error),
+    ...(bridge.openHtmlFile ? { openHtmlFile: bridge.openHtmlFile } : {}),
+    ...(bridge.platform === "darwin" && bridge.magpieApp ? { magpieApp: bridge.magpieApp } : {}),
     ...(bridge.platform === "darwin"
       ? { openSystemPrivacySettings: (pane) => bridge.openSystemPrivacySettings(pane) }
       : {}),
@@ -415,6 +439,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
           openFileListeners.delete(listener);
         };
       },
+      ...(bridge.onQuickEntryRequest ? { onQuickEntryRequest: bridge.onQuickEntryRequest } : {}),
       onQuickEntrySubmit: quickEntries.subscribe,
     },
     consumePendingDeepLinks: () => {
@@ -450,22 +475,18 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       inspect: (invitation, signal) => inspectHostInvitation(invitation, defaultRouteFetch, signal),
       claimByShortCode: (address, shortCode, signal) =>
         inspectHostByShortCode(address, shortCode, defaultRouteFetch, signal),
-      pending: () => {
-        const review = pendingReview();
-        return review
-          ? { invitation: review.invitation, input: review.input, name: review.preview.name }
-          : (legacy?.pending ?? null);
-      },
+      pending: displayedRegistration,
       pendingRotation: () => connections?.pendingRotation?.hostId ?? null,
-      resume: () => pairOnce(resumePending),
-      discardPending: () =>
+      resume: (expected = displayedRegistration()) => pairOnce(() => resumePending(expected)),
+      discardPending: (expected = displayedRegistration()) =>
         pairOnce(async () => {
-          const reviewId = pendingReview()?.invitation.id;
-          if (reviewId) {
-            connections = await registry.update((current) => ({
-              ...current,
-              reviews: current.reviews.filter(({ invitation }) => invitation.id !== reviewId),
-            }));
+          assertPendingRegistration(displayedRegistration(), expected);
+          const review = pendingReview();
+          if (review) {
+            connections = await registry.update((current) => {
+              assertReview(current, review);
+              return { ...current, reviews: current.reviews.slice(1) };
+            });
           } else if (legacy) {
             legacy = { ...legacy, pending: null };
             await bridge.saveHostBindings(JSON.stringify(legacy));
@@ -491,8 +512,16 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
           if (local?.host?.id === entry.hostId) {
             throw new Error("This Host is already connected locally");
           }
-          const binding = await claimCloudHost(entry, accessToken, deviceName, defaultRouteFetch);
-          await store.directory.add(binding, true);
+          const binding = await claimCloudHost(entry, accessToken, deviceName, defaultRouteFetch, undefined, {
+            read: () => registry.read(),
+            update: async (change) => {
+              connections = await registry.update((current) => ({
+                ...current,
+                pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+              }));
+            },
+            commit: (binding) => store.directory.add(binding, true),
+          });
           return binding.hostId;
         }),
       async rotate(key) {
@@ -546,17 +575,32 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       },
       trafficLights: bridge.platform === "darwin",
       translucency: bridge.platform === "darwin",
+      ...(bridge.micaSupported ? { setMica: bridge.setWindowTranslucency } : {}),
       draggableTitleBar: true,
+      ...(bridge.appMenu ? { appMenu: bridge.appMenu } : {}),
       setAppearance: (appearance, bgColor) => bridge.setWindowAppearance(appearance, bgColor),
       setTranslucency: (enabled, bgColor) => bridge.setWindowTranslucency(enabled, bgColor),
       setZoomFactor: (factor, headerHeight) => bridge.setWindowZoomFactor?.(factor, headerHeight),
     },
   };
 
+  let localLive = false;
+  async function recoverMissingBindings() {
+    // The local stream may open before the startup read reports that the Host was unavailable.
+    // Join that read first so a healthy startup only fetches the registry once.
+    await refreshing?.catch(() => {});
+    if (localLive && !connections) await refreshBindingsInBackground();
+  }
+
   const grantChecks = new Set<string>();
-  const unsubscribeGrantChecks = store.subscribeTree?.(() => {
+  const unsubscribeHostChecks = store.subscribeTree?.(() => {
     for (const source of store.getState().hostSources ?? []) {
-      if (source.local) continue;
+      if (source.local) {
+        const wasLive = localLive;
+        localLive = source.connection === "live";
+        if (localLive && !wasLive && !connections) void recoverMissingBindings();
+        continue;
+      }
       const key = source.key;
       if (source.connection !== "live") {
         grantChecks.delete(key);
@@ -592,11 +636,11 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   if (priorityHost) store.directory.setPriorityHostKey?.(priorityHost);
   store.start();
   preloadSavedConversation(store, storageKey);
-  refreshBindingsInBackground();
   mountWorkbench(root, {
     store,
     platform,
     storageKey,
+    initialHostBindings: refreshBindingsInBackground(),
     autoOnboard: !identity || identity.id === "initial",
     manageStore: false,
   });
@@ -616,7 +660,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
   let lastRecheckAt = Date.now();
   const recheck = (reason: "periodic" | "network" = "periodic") => {
     lastRecheckAt = Date.now();
-    refreshBindingsInBackground();
+    void refreshBindingsInBackground();
     void store.directory.recheck(undefined, { reason }).catch(() => {});
   };
   let networkChangeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -648,11 +692,12 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       .catch(() => {})
       .finally(() => {
         if (!resumed) recheck("network");
-        else refreshBindingsInBackground();
+        else void refreshBindingsInBackground();
       });
   };
   const activityConnection = connectDesktopActivityLifecycle({
     bridge,
+    activeConversationProgressAt: () => store.activeConversationProgressAt?.() ?? null,
     suspend: () => store.directory.suspend?.(),
     resume: () => store.directory.resume?.(),
     onWindowInactive: setWindowInactive,
@@ -669,32 +714,29 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     const keys: string[] = [];
     for (const source of sources) {
       if (!source.enabled || source.connection !== "live") continue;
-      let needs = false;
-      if (!source.local && source.mode === "auto" && source.path) {
-        const currentRank = ROUTE_PRIORITY[source.path];
-        if (source.paths.some((candidate) => ROUTE_PRIORITY[candidate] < currentRank)) {
-          needs = true;
-        }
-      }
-      if (!needs) {
-        const lastAct = store.directory.lastActivityAt?.(source.key) ?? null;
-        if (lastAct === null || now - lastAct >= PERIODIC_HEARTBEAT_STALE_MS) {
-          needs = true;
-        }
-      }
-      if (needs) keys.push(source.key);
+      const last = store.directory.lastActivityAt?.(source.key);
+      const stale = source.path === "relay" ? RELAY_STALE_IDLE_MS : PERIODIC_HEARTBEAT_STALE_MS;
+      if (last == null || now - last >= stale) keys.push(source.key);
     }
     return keys;
   };
   window.addEventListener("online", onNetworkChange);
   const onBindingsChanged = (event: StorageEvent) => {
     if (event.key === bindingsKey && Number(event.newValue) > (connections?.revision ?? -1))
-      refreshBindingsInBackground();
+      void refreshBindingsInBackground();
   };
   if (identity) window.addEventListener("storage", onBindingsChanged);
   window.addEventListener("focus", onFocus);
-  const network = (navigator as Navigator & { connection?: EventTarget }).connection;
-  network?.addEventListener("change", onNetworkChange);
+  // The SDK already handles RTT/downlink estimates. Only a change of
+  // interface warrants refreshing the local bridge and the Host directory.
+  const network = (navigator as Navigator & { connection?: EventTarget & { type?: string } }).connection;
+  let networkType = network?.type;
+  const onInterfaceChange = () => {
+    if (networkType === network?.type) return;
+    networkType = network?.type;
+    onNetworkChange();
+  };
+  network?.addEventListener("change", onInterfaceChange);
   const timer = setInterval(() => {
     if (document.visibilityState !== "visible") return;
     const keys = periodicRecheckKeys();
@@ -708,7 +750,8 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     "pagehide",
     () => {
       activityConnection.dispose();
-      unsubscribeGrantChecks?.();
+      localLive = false;
+      unsubscribeHostChecks?.();
       unsubDeepLink?.();
       unsubOpenFile?.();
       menuActions.dispose?.();
@@ -723,7 +766,7 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
       window.removeEventListener("online", onNetworkChange);
       window.removeEventListener("storage", onBindingsChanged);
       window.removeEventListener("focus", onFocus);
-      network?.removeEventListener("change", onNetworkChange);
+      network?.removeEventListener("change", onInterfaceChange);
       if (networkChangeTimer !== null) {
         clearTimeout(networkChangeTimer);
         networkChangeTimer = null;

@@ -1,9 +1,17 @@
+import type { ViewerRefreshRate } from "@ramulus/core/viewer-timing";
+
+// Allow the Host's 350 ms idle settle and a delayed final JPEG. An established
+// track that silently stops decoding should not hold the canvas for seconds.
+const VIDEO_STALL_MS = 600;
+const SCROLL_STALL_MS = 180;
+const SCROLL_GAP_MS = 100;
+
 export interface BrowserVideoPlayback {
   track: MediaStreamTrack;
   width: number;
   height: number;
   signal: AbortSignal;
-  presented(): void;
+  presented(displayHz?: ViewerRefreshRate): void;
   failed(): void;
 }
 
@@ -18,6 +26,7 @@ export function browserVideoReceiver(
     lifetime: AbortController;
     playing: boolean;
     deadline: ReturnType<typeof setTimeout>;
+    scrollConfirmed?: () => void;
   } | null = null;
 
   const close = () => {
@@ -40,26 +49,50 @@ export function browserVideoReceiver(
     try {
       const peer = new RTCPeerConnection({ iceServers: [] });
       current = { id, peer, lifetime, playing: false, deadline: setTimeout(failed, 4_000) };
-      peer.addTransceiver("video", { direction: "recvonly" });
+      const { receiver } = peer.addTransceiver("video", { direction: "recvonly" });
+      // The canvas already paces decoded frames. Allow the receiver to
+      // minimize playout delay while still adapting to network jitter.
+      try {
+        if ("jitterBufferTarget" in receiver) receiver.jitterBufferTarget = 0;
+      } catch {
+        // Some WebViews expose a read-only receiver setting.
+      }
       peer.onconnectionstatechange = () => {
         if (["failed", "disconnected", "closed"].includes(peer.connectionState)) failed();
       };
       peer.ontrack = ({ track }) => {
-        if (lifetime.signal.aborted || track.kind !== "video") return;
+        if (current?.peer !== peer || track.kind !== "video") return;
         track.addEventListener("ended", failed, { once: true, signal: lifetime.signal });
         let lastReport = -Infinity;
-        const presented = () => {
-          if (!current || current.peer !== peer) return;
+        let lastPaint = -Infinity;
+        let lastScroll = -Infinity;
+        let scrollingSince = 0;
+        // Continuing Host confirmations let us detect frozen video before
+        // the idle timeout. A single burst of queued receipts cannot do so.
+        current.scrollConfirmed = () => {
           const now = performance.now();
-          if (now - lastReport < 500) return;
-          lastReport = now;
-          clearTimeout(current.deadline);
-          current.deadline = setTimeout(failed, 2_000);
+          if (now - lastScroll > SCROLL_GAP_MS) scrollingSince = now;
+          lastScroll = now;
+          if (now - Math.max(lastPaint, scrollingSince) >= SCROLL_STALL_MS) failed();
+        };
+        const checkPlayback = () => {
+          if (current?.peer !== peer) return;
+          const remaining = VIDEO_STALL_MS - (performance.now() - lastPaint);
+          if (remaining <= 0) return failed();
+          current.deadline = setTimeout(checkPlayback, remaining);
+        };
+        const presented = (displayHz?: ViewerRefreshRate) => {
+          if (!current || current.peer !== peer) return;
+          lastPaint = performance.now();
           if (!current.playing) {
             current.playing = true;
-            accepted();
+            clearTimeout(current.deadline);
+            current.deadline = setTimeout(checkPlayback, VIDEO_STALL_MS);
           }
-          send({ type: "rtc_playing", id });
+          if (lastPaint - lastReport < 500) return;
+          lastReport = lastPaint;
+          accepted();
+          send({ type: "rtc_playing", id, ...(displayHz && { displayHz }) });
         };
         try {
           play({ track, width, height, signal: lifetime.signal, presented, failed });
@@ -80,6 +113,9 @@ export function browserVideoReceiver(
     close,
     get playing() {
       return current?.playing === true;
+    },
+    scrollConfirmed() {
+      if (current?.playing && !globalThis.document?.hidden) current.scrollConfirmed?.();
     },
     signal(message: { type: string; id: number; width?: number; height?: number; sdp?: string }) {
       const { id, width, height, sdp } = message;

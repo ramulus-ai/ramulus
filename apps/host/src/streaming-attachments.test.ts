@@ -75,6 +75,34 @@ const until = async (cond: () => boolean, ms = 2000) => {
 };
 
 describe("Host streaming, pagination, tool spill & attachments", () => {
+  it("lists files and uploads local images without probing checkout metadata", async () => {
+    const { host, wsA, app, authHeaders, cmd } = await setup();
+    const workspace = vi.spyOn(host.repo, "workspace");
+    const base = `/api/workspaces/${wsA}`;
+    const listing = await app.request(`${base}/files`, { headers: authHeaders });
+    expect(listing.status).toBe(200);
+    expect(await listing.json()).toEqual([]);
+    const form = new FormData();
+    form.append("file", new Blob([new Uint8Array(PNG_1X1)], { type: "image/png" }), "test.png");
+    const post = () => app.request(`${base}/attachments`, { method: "POST", headers: authHeaders, body: form });
+    const upload = await post();
+    expect(upload.status).toBe(201);
+    const ref = (await upload.json()) as AttachmentRef;
+    const dedupe = await app.request(`${base}/attachments/hash/${ref.sha256}`, { headers: authHeaders });
+    expect(await dedupe.json()).toEqual(ref);
+    expect(workspace).not.toHaveBeenCalledWith(wsA);
+    workspace.mockRestore();
+
+    expect((await cmd("workspace.archive", { workspaceId: wsA, archived: true })).status).toBe("accepted");
+    const archived = await post();
+    expect(archived.status).toBe(400);
+    expect(await archived.json()).toMatchObject({ error: { code: "archived" } });
+    expect((await cmd("workspace.archive", { workspaceId: wsA, archived: false })).status).toBe("accepted");
+    const restored = await post();
+    expect(restored.status).toBe(201);
+    expect(await restored.json()).toMatchObject({ id: ref.id });
+  });
+
   it("supports attachment upload, hash dedupe, ETag 304, SVG sandbox CSP, binding, delivery & orphan GC", async () => {
     let clock = 1_000_000;
     const { host, adapter, cmd, wsA, wsB, app, authHeaders } = await setup(() => clock);
@@ -265,7 +293,7 @@ describe("Host streaming, pagination, tool spill & attachments", () => {
     const perm = host.runtime.items(agentId).find((i) => i.kind === "permission_request");
     expect(perm?.kind === "permission_request" && [perm.decision, perm.decisionId]).toEqual(["拒绝", "decline"]);
 
-    // Tool call exceeding 40 KiB spills to disk and supports paginated read
+    // Tool call exceeding 8 KiB spills to disk and supports paginated read
     s.emit({
       type: "tool.started",
       callId: "tc1",
@@ -384,141 +412,221 @@ describe("Host streaming, pagination, tool spill & attachments", () => {
     expect(unchanged.turns).toEqual([]);
   });
 
-  it("carries interrupted pre-dispatch, pre-wire undelivered, and zero-output multimodal turns into the follow-up turn", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ramulus-carry-att-"));
-    let releaseStart!: () => void;
-    const startGate = new Promise<void>((resolve) => {
-      releaseStart = resolve;
-    });
-    let startCalls = 0;
-    const baseAdapter = createControlledAdapter("codex", { ...fullCaps, imageInput: true, fileAttachment: true });
-    const slowStartAdapter = {
-      ...baseAdapter,
-      async start(opts: Parameters<typeof baseAdapter.start>[0]) {
-        startCalls++;
-        if (startCalls === 1) await startGate;
-        return baseAdapter.start(opts);
-      },
-    };
-    const config: HostConfig = {
-      home: dir,
-      dataDir: join(dir, "host"),
-      personalDir: join(dir, "personal"),
-      host: "127.0.0.1",
-      port: 0,
-      webDist: null,
-      hostName: "TestHost",
-    };
-    const host = createHost(config, {
-      adapters: [slowStartAdapter],
-      probeOnStart: false,
-      runtime: { flushMs: 5, deltaCoalesceMs: 5, stopTimeoutMs: 50 },
-    });
-    cleanup.push(
-      () => rmSync(dir, { recursive: true, force: true }),
-      () => host.close(),
-    );
-    await host.executors.refresh();
+  it.each(["same", "changed", "missing", "excess"])(
+    "only carries complete multimodal input after a pre-dispatch stop on the same route (%s)",
+    async (scenario) => {
+      const dir = mkdtempSync(join(tmpdir(), "ramulus-carry-att-"));
+      let releaseStart!: () => void;
+      const startGate = new Promise<void>((resolve) => {
+        releaseStart = resolve;
+      });
+      let startCalls = 0;
+      const baseAdapter = createControlledAdapter("codex", { ...fullCaps, imageInput: true, fileAttachment: true });
+      let account = "original";
+      const slowStartAdapter: typeof baseAdapter = {
+        ...baseAdapter,
+        async probe(...args) {
+          const status = await baseAdapter.probe(...args);
+          if (scenario !== "changed") return status;
+          return {
+            ...status,
+            auth: {
+              topology: "single-account",
+              state: "authenticated",
+              activeAccountId: account,
+              canSwitchAccount: true,
+              canLogout: true,
+              supportsIsolatedProfiles: false,
+              methods: [],
+              manualCommand: null,
+              lastCheckedAt: 0,
+              accounts: [
+                {
+                  id: account,
+                  provider: "openai",
+                  stableIdentity: true,
+                  source: "native_store",
+                  authKind: "subscription_oauth",
+                  status: "active",
+                  isActive: true,
+                  email: null,
+                  displayName: null,
+                  orgOrWorkspace: null,
+                  plan: null,
+                  endpoint: null,
+                  expiresAt: null,
+                  rateLimits: null,
+                },
+              ],
+            },
+          };
+        },
+        async start(opts: Parameters<typeof baseAdapter.start>[0]) {
+          startCalls++;
+          if (startCalls === 1) await startGate;
+          return baseAdapter.start(opts);
+        },
+      };
+      const config: HostConfig = {
+        home: dir,
+        dataDir: join(dir, "host"),
+        personalDir: join(dir, "personal"),
+        host: "127.0.0.1",
+        port: 0,
+        webDist: null,
+        hostName: "TestHost",
+      };
+      const host = createHost(config, {
+        adapters: [slowStartAdapter],
+        probeOnStart: false,
+        runtime: { flushMs: 5, deltaCoalesceMs: 5, stopTimeoutMs: 50 },
+      });
+      cleanup.push(
+        () => rmSync(dir, { recursive: true, force: true }),
+        () => host.close(),
+      );
+      await host.executors.refresh();
 
-    let seq = 0;
-    const cmd = <T extends CommandType>(type: T, input: CommandInput<T>) =>
-      executeCommand(host, { ...input, type, commandId: `carry-${++seq}` } as unknown as Command);
-    const project = await cmd("project.create", { name: "CarryDemo" });
-    const repo = join(dir, "repo");
-    mkdirSync(repo);
-    const wsId = (await cmd("workspace.add", { projectId: project.result!.projectId!, path: repo, name: "R" })).result!
-      .workspaceId!;
-    const app = createApp(host);
-    const authHeaders = { authorization: `Bearer ${host.token}` };
+      let seq = 0;
+      const cmd = <T extends CommandType>(type: T, input: CommandInput<T>) =>
+        executeCommand(host, { ...input, type, commandId: `carry-${++seq}` } as unknown as Command);
+      const project = await cmd("project.create", { name: "CarryDemo" });
+      const repo = join(dir, "repo");
+      mkdirSync(repo);
+      const wsId = (await cmd("workspace.add", { projectId: project.result!.projectId!, path: repo, name: "R" }))
+        .result!.workspaceId!;
+      const app = createApp(host);
+      const authHeaders = { authorization: `Bearer ${host.token}` };
 
-    const uploadRes = await app.request(`/api/workspaces/${wsId}/attachments`, {
-      method: "POST",
-      headers: { ...authHeaders, "content-type": "application/json" },
-      body: JSON.stringify({
-        kind: "image",
-        name: "mobile-banner.png",
-        mime: "image/png",
-        dataBase64: PNG_1X1.toString("base64"),
-        width: 687,
-        height: 118,
-      }),
-    });
-    expect(uploadRes.status).toBe(201);
-    const imgRef = (await uploadRes.json()) as AttachmentRef;
+      const uploadRes = await app.request(`/api/workspaces/${wsId}/attachments`, {
+        method: "POST",
+        headers: { ...authHeaders, "content-type": "application/json" },
+        body: JSON.stringify({
+          kind: "image",
+          name: "mobile-banner.png",
+          mime: "image/png",
+          dataBase64: PNG_1X1.toString("base64"),
+          width: 687,
+          height: 118,
+        }),
+      });
+      expect(uploadRes.status).toBe(201);
+      const imgRef = (await uploadRes.json()) as AttachmentRef;
 
-    // 1. Send Turn 1 with text + image while native CLI cold-start is still booting, then stop before dispatch.
-    const created = await cmd("agent.create", {
-      workspaceId: wsId,
-      executor: "codex",
-      model: null,
-      effort: null,
-      permissionMode: "ask",
-      text: "我觉得这东西就不要显示了",
-      mentions: [],
-      attachments: [imgRef],
-      parentId: null,
-    });
-    expect(created.status).toBe("accepted");
-    const agentId = created.result!.agentId!;
-    await until(() => startCalls === 1);
+      // 1. Send Turn 1 with text + image while native CLI cold-start is still booting, then stop before dispatch.
+      const created = await cmd("agent.create", {
+        workspaceId: wsId,
+        executor: "codex",
+        model: null,
+        effort: null,
+        permissionMode: "ask",
+        text: "我觉得这东西就不要显示了",
+        mentions: [],
+        attachments: [imgRef],
+        parentId: null,
+      });
+      expect(created.status).toBe("accepted");
+      const agentId = created.result!.agentId!;
+      await until(() => startCalls === 1);
 
-    const stopped = await cmd("agent.stop", { agentId });
-    expect(stopped.status).toBe("accepted");
-    releaseStart();
-    await until(() => host.repo.turns(agentId)[0]?.status === "interrupted");
-    expect(host.repo.turns(agentId)[0]?.nativeDispatched).toBe(false);
-    expect(baseAdapter.sessions[0]?.sent.length ?? 0).toBe(0);
+      const stopped = await cmd("agent.stop", { agentId });
+      expect(stopped.status).toBe("accepted");
+      releaseStart();
+      await until(() => host.repo.turns(agentId)[0]?.status === "interrupted");
+      expect(host.repo.turns(agentId)[0]?.nativeDispatched).toBe(false);
+      expect(baseAdapter.sessions[0]?.sent.length ?? 0).toBe(0);
 
-    // 2. User sends follow-up clarification without re-attaching the screenshot.
-    const followUp = await cmd("agent.send", {
-      agentId,
-      text: "这个是手机h5看到的",
-      mentions: [],
-      mode: "queue",
-    });
-    expect(followUp.status).toBe("accepted");
-    const session = await baseAdapter.waitForSend(1, 1);
-    expect(session.sent[0]?.text).toContain("<interrupted_prior_turns>");
-    expect(session.sent[0]?.text).toContain("我觉得这东西就不要显示了");
-    expect(session.sent[0]?.text).toContain("这个是手机h5看到的");
-    expect(session.sent[0]?.attachments?.map((a) => a.id)).toEqual([imgRef.id]);
-    expect(session.sent[0]?.attachments?.[0]?.filePath).toBeTruthy();
+      expect(host.repo.turns(agentId)[0]?.accountAttempts).toMatchObject([
+        { submitted: false, outcome: "interrupted" },
+      ]);
+      expect(host.repo.agent(agentId)?.accountHistory ?? null).toBeNull();
+      if (scenario === "changed") {
+        account = "replacement";
+        await host.executors.refreshOne("codex", { invalidate: true });
+      }
+      if (scenario === "missing") {
+        vi.spyOn(host.attachments, "resolveWithExtractionForWorkspace").mockRejectedValueOnce(new Error("unavailable"));
+      }
+      const extra: AttachmentRef[] = [];
+      if (scenario === "excess") {
+        for (let index = 0; index < 16; index++)
+          extra.push(
+            await host.attachments.createAsync(wsId, {
+              kind: "file",
+              mime: "text/plain",
+              name: `addition-${index}.txt`,
+              bytes: Buffer.from(String(index)),
+            }),
+          );
+      }
+      // 2. User sends follow-up clarification without re-attaching the screenshot.
+      const followUp = await cmd("agent.send", {
+        agentId,
+        text: "这个是手机h5看到的",
+        mentions: [],
+        ...(extra.length ? { attachments: extra } : {}),
+        mode: "queue",
+      });
+      expect(followUp.status).toBe("accepted");
+      if (scenario === "missing" || scenario === "excess") {
+        await until(() => host.repo.turns(agentId)[1]?.status === "failed");
+        expect(baseAdapter.sessions.flatMap((s) => s.sent)).toEqual([]);
+        expect(host.repo.agent(agentId)?.accountHistory ?? null).toBeNull();
+        return;
+      }
+      if (scenario === "changed") {
+        await until(() => baseAdapter.sessions.some((s) => s.sent.length > 0));
+        const sends = baseAdapter.sessions.flatMap((s) => s.sent);
+        expect(sends).toHaveLength(1);
+        expect(sends[0]?.text).toBe("这个是手机h5看到的");
+        expect(sends[0]?.attachments ?? []).toEqual([]);
+        baseAdapter.sessions.at(-1)?.emit({ type: "turn.done", status: "completed", message: null });
+        await until(() => host.repo.turns(agentId)[1]?.status === "completed");
+        return;
+      }
+      const session = await baseAdapter.waitForSend(1, 1);
+      expect(session.sent[0]?.text).toContain("<interrupted_prior_turns>");
+      expect(session.sent[0]?.text).toContain("我觉得这东西就不要显示了");
+      expect(session.sent[0]?.text).toContain("这个是手机h5看到的");
+      expect(session.sent[0]?.attachments?.map((a) => a.id)).toEqual([imgRef.id]);
+      expect(session.sent[0]?.attachments?.[0]?.filePath).toBeTruthy();
 
-    // Complete Turn 2 so Turn 3 starts from a clean completed boundary.
-    session.emit({ type: "text.delta", key: "m1", delta: "Removed the banner." });
-    session.emit({ type: "turn.done", status: "completed", message: null });
-    await until(() => host.repo.turns(agentId)[1]?.status === "completed");
-    expect(host.repo.turns(agentId)[1]?.nativeDispatched).toBe(true);
+      // Complete Turn 2 so Turn 3 starts from a clean completed boundary.
+      session.emit({ type: "text.delta", key: "m1", delta: "Removed the banner." });
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await until(() => host.repo.turns(agentId)[1]?.status === "completed");
+      expect(host.repo.turns(agentId)[1]?.nativeDispatched).toBe(true);
 
-    // 3. Simulate adapter pre-wire cancel (`turn.done` with `undelivered: true`) on Turn 3.
-    const t3Send = await cmd("agent.send", {
-      agentId,
-      text: "再看下另一张图",
-      mentions: [],
-      attachments: [imgRef],
-      mode: "queue",
-    });
-    expect(t3Send.status).toBe("accepted");
-    await baseAdapter.waitForSend(1, 2);
-    session.emit({ type: "turn.done", status: "interrupted", message: null, undelivered: true });
-    await until(() => host.repo.turns(agentId)[2]?.status === "interrupted");
-    expect(host.repo.turns(agentId)[2]?.nativeDispatched).toBe(false);
+      // 3. Simulate adapter pre-wire cancel (`turn.done` with `undelivered: true`) on Turn 3.
+      const t3Send = await cmd("agent.send", {
+        agentId,
+        text: "再看下另一张图",
+        mentions: [],
+        attachments: [imgRef],
+        mode: "queue",
+      });
+      expect(t3Send.status).toBe("accepted");
+      await baseAdapter.waitForSend(1, 2);
+      session.emit({ type: "turn.done", status: "interrupted", message: null, undelivered: true });
+      await until(() => host.repo.turns(agentId)[2]?.status === "interrupted");
+      expect(host.repo.turns(agentId)[2]?.nativeDispatched).toBe(false);
 
-    // Turn 4 carries Turn 3's text & attachment forward automatically.
-    const t4Send = await cmd("agent.send", {
-      agentId,
-      text: "在平板竖屏上",
-      mentions: [],
-      mode: "queue",
-    });
-    expect(t4Send.status).toBe("accepted");
-    await baseAdapter.waitForSend(1, 3);
-    expect(session.sent[2]?.text).toContain("再看下另一张图");
-    expect(session.sent[2]?.text).toContain("在平板竖屏上");
-    expect(session.sent[2]?.attachments?.map((a) => a.id)).toEqual([imgRef.id]);
-    session.emit({ type: "turn.done", status: "completed", message: null });
-    await until(() => host.repo.turns(agentId)[3]?.status === "completed");
-  });
+      // Turn 4 carries Turn 3's text & attachment forward automatically.
+      const t4Send = await cmd("agent.send", {
+        agentId,
+        text: "在平板竖屏上",
+        mentions: [],
+        mode: "queue",
+      });
+      expect(t4Send.status).toBe("accepted");
+      await baseAdapter.waitForSend(1, 3);
+      expect(session.sent[2]?.text).toContain("再看下另一张图");
+      expect(session.sent[2]?.text).toContain("在平板竖屏上");
+      expect(session.sent[2]?.attachments?.map((a) => a.id)).toEqual([imgRef.id]);
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await until(() => host.repo.turns(agentId)[3]?.status === "completed");
+    },
+  );
 
   it("allows Ramulus-Agent tokens to read bound attachments in visible workspaces while blocking unbound drafts and foreign workspaces", async () => {
     const { host, adapter, cmd, wsA, wsB, app, authHeaders } = await setup();

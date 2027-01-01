@@ -33,6 +33,7 @@ import {
   type HistoryTimeBucket,
   type Item,
   matchingTimeBuckets,
+  mayTrustDevice,
   type Project,
   parseHistoryQuery,
   parseSessionIdentifier,
@@ -160,6 +161,7 @@ export interface HistoryServiceOptions {
   executors: Executors;
   agentAccess: AgentAccessService;
   indexer: ConversationSearchIndexer;
+  readIndexCounts: (signal: AbortSignal) => Promise<{ docs: number; agents: number }>;
   hostId: string;
   hostName: string;
   getRuntimeItems?: (agentId: string) => Item[];
@@ -368,6 +370,8 @@ export class HistoryService {
   private readonly executors: Executors;
   private readonly agentAccess: AgentAccessService;
   private readonly indexer: ConversationSearchIndexer;
+  private readonly readIndexCounts: HistoryServiceOptions["readIndexCounts"];
+  private readonly shutdown = new AbortController();
   private readonly hostId: string;
   private readonly hostName: string;
   private readonly getRuntimeItems: ((agentId: string) => Item[]) | null;
@@ -380,6 +384,7 @@ export class HistoryService {
     this.executors = options.executors;
     this.agentAccess = options.agentAccess;
     this.indexer = options.indexer;
+    this.readIndexCounts = options.readIndexCounts;
     this.hostId = options.hostId;
     this.hostName = options.hostName;
     this.getRuntimeItems = options.getRuntimeItems ?? null;
@@ -412,22 +417,35 @@ export class HistoryService {
     };
   }
 
-  status(): HistoryIndexStatus {
+  async status(): Promise<HistoryIndexStatus> {
+    const { docs, agents } = await this.readIndexCounts(this.shutdown.signal);
     return {
-      ramulusIndexedDocs: this.indexer.docCount(),
-      ramulusIndexedAgents: this.indexer.indexedAgentCount(),
+      ramulusIndexedDocs: docs,
+      ramulusIndexedAgents: agents,
       reindexing: this.indexer.isReindexing(),
       lastReindexAt: this.indexer.getLastReindexAt(),
       lastError: this.indexer.getLastError(),
     };
   }
 
-  async reindex(_opts: { target?: "all" | "ramulus" }, actor: HistoryActor): Promise<HistoryReindexResponse> {
-    if (actor.kind !== "operator") {
+  async reindex(
+    _opts: { target?: "all" | "ramulus" },
+    actor: HistoryActor,
+    authorizeDevice?: () => void,
+  ): Promise<HistoryReindexResponse> {
+    if (
+      actor.kind === "device" &&
+      authorizeDevice &&
+      mayTrustDevice(actor.grant.scope, actor.grant.capabilities) &&
+      actor.grant.management?.domains.includes("history") &&
+      actor.grant.management.expiresAt > Date.now()
+    )
+      authorizeDevice();
+    else if (actor.kind !== "operator") {
       throw new CommandError("forbidden", "Rebuilding the history index requires the local operator");
     }
     await this.indexer.reindexAll();
-    return { started: true, status: this.status() };
+    return { started: true, status: await this.status() };
   }
 
   /**
@@ -792,8 +810,8 @@ export class HistoryService {
               )
               .all(metaExpr, FTS_PRIMARY_SCAN_LIMIT);
             for (const r of rows) convHits.add(r.agent_id);
-          } catch {
-            // ignore FTS syntax edge case
+          } catch (error) {
+            this.indexer.reportSearchError(error);
           }
         }
         for (const r of this.db
@@ -1193,8 +1211,8 @@ export class HistoryService {
               ? this.db.stmt<[string, string], { agent_id: string }>(sql).all(expr, ramJson)
               : this.db.stmt<[string], { agent_id: string }>(sql).all(expr);
             for (const r of rows) excluded.add(`ramulus:${r.agent_id}`);
-          } catch {
-            // ignore
+          } catch (error) {
+            this.indexer.reportSearchError(error);
           }
         }
       }
@@ -1368,8 +1386,8 @@ export class HistoryService {
           )
           .all(tmExpr, FTS_TITLE_META_SCAN_LIMIT, ...params, limit);
         if (tmRows.length > 0) lists.push(tmRows);
-      } catch {
-        // Fallback to full primary pass
+      } catch (error) {
+        this.indexer.reportSearchError(error);
       }
 
       // Pass 2: primary `conv_fts` (`title, meta, content`, no noisy `aux`)
@@ -1395,8 +1413,8 @@ export class HistoryService {
           .all(matchExpr, primaryScan, ...params, limit);
         if (primaryRows.length >= limit) truncated = true;
         if (primaryRows.length > 0) lists.push(primaryRows);
-      } catch {
-        // ignore invalid FTS syntax
+      } catch (error) {
+        this.indexer.reportSearchError(error);
       }
     }
 
@@ -1433,8 +1451,8 @@ export class HistoryService {
           )
           .all(matchExpr, auxScan, ...params, Math.min(limit, 300));
         if (auxRows.length > 0) lists.push(auxRows);
-      } catch {
-        // ignore
+      } catch (error) {
+        this.indexer.reportSearchError(error);
       }
     }
 
@@ -2276,6 +2294,7 @@ export class HistoryService {
   }
 
   dispose(): void {
+    this.shutdown.abort();
     this.indexer.dispose();
   }
 }

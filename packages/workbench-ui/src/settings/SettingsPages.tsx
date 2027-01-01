@@ -2,7 +2,13 @@ import type { ComponentType } from "react";
 import { useEffect } from "react";
 import { useHostTree } from "../host.tsx";
 import { lazyModule, type PreloadableComponent, recoverableLazy } from "../ui/lazy-chunk.tsx";
+import { deviceHostKey } from "../workbench/device-selection.ts";
 import type { SettingPageId as PageId } from "./registry.ts";
+import type { NativeCliState } from "./use-native-cli-tools.ts";
+
+export function settingsHostKey(active: string | null | undefined) {
+  return active?.startsWith("devices:") ? deviceHostKey(active) : "local";
+}
 
 let settingsCssPromise: Promise<unknown> | null = null;
 export function preloadSettingsCss(): Promise<void> {
@@ -47,6 +53,7 @@ const NotificationsPage = settingsPage(() =>
 const DataPage = settingsPage(() => import("./DataPage.tsx").then((m) => ({ default: m.DataPage })));
 
 const hostSettingsPages = settingsModule(() => import("./HostSettingsPages.tsx"));
+const TeamsPage = settingsPage(() => import("./teams/TeamsPage.tsx"));
 const HostPage = hostSettingsPages.pick("HostPage");
 const Peers = hostSettingsPages.pick("Peers");
 
@@ -66,6 +73,7 @@ const PermissionsPage = settingsPage(() =>
   import("./PermissionsPage.tsx").then((m) => ({ default: m.PermissionsPage })),
 );
 const UsagePage = settingsPage(() => import("./UsagePage.tsx").then((m) => ({ default: m.UsagePage })));
+const NativeCliPage = settingsPage(() => import("./NativeCliPage.tsx").then((m) => ({ default: m.NativeCliPage })));
 const SystemDoctorPage = settingsPage(() =>
   import("./SystemDoctorPage.tsx").then((m) => ({ default: m.SystemDoctorPage })),
 );
@@ -90,9 +98,11 @@ const PAGE_PRELOADERS: Record<PageId, () => Promise<void>> = {
   voice: VoiceSettingsPage.preload,
   computer: ComputerPage.preload,
   host: hostSettingsPages.preload,
+  teams: TeamsPage.preload,
   peers: hostSettingsPages.preload,
   systemPermissions: SystemPermissionsPage.preload,
   data: DataPage.preload,
+  nativeCli: NativeCliPage.preload,
   system: SystemDoctorPage.preload,
   about: AboutPage.preload,
 };
@@ -105,6 +115,7 @@ export function SettingsPage({
   onReady,
   page,
   hostKey,
+  nativeCli,
   setHostKey,
   onNavigate,
   target,
@@ -113,12 +124,15 @@ export function SettingsPage({
   onReady: (page: PageId) => void;
   page: PageId;
   hostKey: string;
+  nativeCli: NativeCliState;
   setHostKey: (key: string) => void;
   onNavigate: (id: PageId, key?: string) => void;
   target?: string | undefined;
   onConsumeTarget?: () => void;
 }) {
-  useEffect(() => onReady(page), [onReady, page]);
+  useEffect(() => {
+    if (page !== "system") onReady(page);
+  }, [onReady, page]);
   const hostScope = useHostTree((s) => {
     const source = s.hostSources?.find((row) => row.key === hostKey) ?? s.hostSources?.[0];
     return source?.reference ?? source?.key ?? hostKey;
@@ -140,7 +154,11 @@ export function SettingsPage({
       return <KeysPage />;
     case "agents":
       return (
-        <AgentsPage hostKey={hostKey} setHostKey={setHostKey} onNavigateAccounts={() => onNavigate("providers")} />
+        <AgentsPage
+          hostKey={hostKey}
+          setHostKey={setHostKey}
+          onNavigateAccounts={(section) => onNavigate("providers", section)}
+        />
       );
     case "providers":
       return (
@@ -159,6 +177,8 @@ export function SettingsPage({
       return <VoiceSettingsPage hostKey={hostKey} setHostKey={setHostKey} onNavigate={onNavigate} />;
     case "computer":
       return <ComputerPage hostKey={hostKey} setHostKey={setHostKey} />;
+    case "teams":
+      return <TeamsPage />;
     case "host":
       return <HostPage target={target} onConsumeTarget={onConsumeTarget} />;
     case "peers":
@@ -167,8 +187,10 @@ export function SettingsPage({
       return <SystemPermissionsPage target={target} onConsumeTarget={onConsumeTarget} />;
     case "data":
       return <DataPage />;
+    case "nativeCli":
+      return <NativeCliPage key={nativeCli.cacheKey} state={nativeCli} setHostKey={setHostKey} target={target} />;
     case "system":
-      return <SystemDoctorPage hostKey={hostKey} setHostKey={setHostKey} onNavigate={onNavigate} />;
+      return <SystemDoctorPage onReady={onReady} hostKey={hostKey} setHostKey={setHostKey} onNavigate={onNavigate} />;
     case "about":
       return <AboutPage onNavigate={onNavigate} />;
   }

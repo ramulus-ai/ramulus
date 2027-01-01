@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,6 +82,124 @@ function createRouterHost(root: string) {
   );
 }
 
+it("probes a Windows stdio server with mixed-case env names and separate HOME and USERPROFILE", async () => {
+  const root = mkdtempSync(join(tmpdir(), "MCP health "));
+  const host = createRouterHost(root);
+  try {
+    writeFileSync(join(root, "local.cmd"), '@echo off\r\nnode "%~dp0\\local.cjs" %*\r\n');
+    writeFileSync(
+      join(root, "local.cjs"),
+      [
+        'require("node:readline").createInterface({input:process.stdin}).on("line", line => {',
+        "  const { id } = JSON.parse(line);",
+        "  if (id === undefined) return;",
+        '  const title = [...process.argv.slice(2), process.env.LABEL].join("|");',
+        '  console.log(JSON.stringify({jsonrpc:"2.0", id, result:{serverInfo:{title},tools:[]}}));',
+        "});",
+      ].join("\n"),
+    );
+    const added = await executeCommand(host, {
+      type: "library.add",
+      commandId: "mcp-add-local",
+      resource: {
+        kind: "mcp",
+        name: "local",
+        server: {
+          transport: "stdio",
+          command: "local",
+          args: ["%USERPROFILE%", "$HOME"],
+          env: [{ name: "LABEL", variable: "DEMO_LABEL" }],
+        },
+      },
+      targets: [{ workspaceId: null, executor: "opencode" }],
+    });
+    const health = new McpHealthService({
+      repo: host.repo,
+      vault: host.vault,
+      oauth: host.mcpOAuth,
+      env: { Path: root, HOME: "D:\\home", UserProfile: "C:\\Users\\example", Demo_Label: "ready" },
+    });
+    if (process.platform !== "win32")
+      vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    const report = await health.checkOne(added.result?.entryId ?? "");
+    expect(report.status, report.error ?? "").toBe("ok");
+    expect(report.serverTitle).toBe("C:\\Users\\example|D:\\home|ready");
+  } finally {
+    vi.unstubAllGlobals();
+    await host.close();
+    rmSync(root, { recursive: true, force: true, maxRetries: 3 });
+  }
+});
+
+it("drops live and disk tool inventories when the selected credential changes or is removed", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ramulus-router-rotation-"));
+  const tools = [{ name: "first", description: "before" }];
+  const server = await startMockHttpMcp({ tools, requireAuth: true });
+  const host = createRouterHost(root);
+  try {
+    const key = host.vault.create({
+      label: "router",
+      kind: "mcp_secret",
+      provider: "fixture",
+      secrets: { apiKey: "first" },
+    });
+    const saved = await executeCommand(host, {
+      type: "library.add",
+      commandId: "first",
+      resource: {
+        kind: "mcp",
+        name: "selected",
+        server: { transport: "http", url: server.url, bearerTokenEnv: null, bearerCredentialId: key.id },
+      },
+      targets: [{ workspaceId: null, executor: "opencode" }],
+    });
+    const id = saved.result!.entryId!;
+    await executeCommand(host, {
+      type: "library.settings.update",
+      commandId: "enabled",
+      settings: {
+        ...DEFAULT_LIBRARY_SETTINGS,
+        mcpRouter: { ...DEFAULT_LIBRARY_SETTINGS.mcpRouter, enabled: true, allTools: true },
+      },
+    });
+    const list = async () =>
+      (
+        await host.mcpRouter.handleHttpRequest(
+          new Request("http://localhost/mcp/router/opencode", {
+            method: "POST",
+            body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+          }),
+          { executor: "opencode" },
+        )
+      ).text();
+    expect(await list()).toContain("selected__first");
+    expect((await host.mcpHealth.checkOne(id)).status).toBe("ok");
+    tools[0] = { name: "second", description: "after" };
+    host.vault.update(key.id, { secrets: { apiKey: "second" } });
+    expect(host.mcpRouter.status().toolCount).toBe(0);
+    expect(host.mcpHealth.getAllHealth().find((x) => x.entryId === id)?.status).toBe("unchecked");
+    expect(await list()).toContain("selected__second");
+    expect(() => host.vault.remove(key.id, { force: true })).toThrow(
+      expect.objectContaining({ code: "account_referenced" }),
+    );
+    expect(await list()).toContain("selected__second");
+    const detached = await executeCommand(host, {
+      type: "library.remove",
+      commandId: "detach-router",
+      entryId: id,
+      revision: host.repo.libraryEntry(id)?.revision ?? 0,
+    });
+    expect(detached.status).toBe("accepted");
+    host.vault.remove(key.id);
+    expect(await list()).not.toContain("selected__second");
+    expect(host.mcpRouter.status().activeBackends).toEqual([]);
+  } finally {
+    await host.close();
+    await server.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("prunes only pooled backends and stops the timer after the last one expires", async () => {
   const root = mkdtempSync(join(tmpdir(), "ramulus-mcp-idle-"));
   const server = await startMockHttpMcp({ tools: [{ name: "echo", description: "Echo" }] });
@@ -90,7 +208,11 @@ it("prunes only pooled backends and stops the timer after the last one expires",
     await executeCommand(host, {
       type: "library.add",
       commandId: "idle-add",
-      resource: { kind: "mcp", name: "local", server: { transport: "http", url: server.url, bearerTokenEnv: null } },
+      resource: {
+        kind: "mcp",
+        name: "local",
+        server: { transport: "http", url: server.url, bearerTokenEnv: null, idleTimeoutSec: 30, callTimeoutSec: 7 },
+      },
       targets: [{ workspaceId: null, executor: "opencode" }],
     });
     await executeCommand(host, {
@@ -119,13 +241,17 @@ it("prunes only pooled backends and stops the timer after the last one expires",
       expect(prune).not.toHaveBeenCalled();
       expect(await call("tools/list")).toContain("local__echo");
       scan.mockClear();
-      await vi.advanceTimersByTimeAsync(11 * 60_000);
+      await vi.advanceTimersByTimeAsync(30_000);
       expect(prune).toHaveBeenCalled();
       expect(scan).not.toHaveBeenCalled();
       prune.mockClear();
       vi.advanceTimersByTime(24 * 60 * 60_000);
       expect(prune).not.toHaveBeenCalled();
+      const timeout = vi.spyOn(AbortSignal, "timeout");
       expect(await call("tools/call")).toContain("reconnected");
+      expect(timeout).toHaveBeenCalledWith(7000);
+      timeout.mockRestore();
+      expect(router.status().usage).toMatchObject([{ name: "local", via: "router", calls: 1 }]);
       vi.advanceTimersByTime(15_000);
       expect(prune).toHaveBeenCalledOnce();
     } finally {
@@ -321,6 +447,29 @@ it("probes MCP health, detects 401 needs_auth, aggregates tools via MCP Router w
     expect(codeOut.escaped).toBe(false);
     expect(codeOut.hasDisabled).toBe(false);
     expect(codeOut.keys).toEqual(["toolbox__weather_get", "toolbox__screenshot_take"]);
+
+    const abortCode = new AbortController();
+    const pendingCode = host.mcpRouter.handleHttpRequest(
+      new Request("http://127.0.0.1/mcp/router/opencode", {
+        method: "POST",
+        signal: abortCode.signal,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "run_code", arguments: { code: "await new Promise(r => setTimeout(r, 5000)); return 1;" } },
+        }),
+      }),
+      { executor: "opencode" },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    abortCode.abort();
+    const abortedCode = await pendingCode;
+    const abortedPayload = (await abortedCode.json()) as {
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    expect(abortedPayload.result.isError).toBe(true);
+    expect(abortedPayload.result.content[0]?.text).toBe("MCP request aborted");
 
     // 6. MCP Market featured + custom URL/npx parser
     const featured = await host.mcpMarket.search("context7");

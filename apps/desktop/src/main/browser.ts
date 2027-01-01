@@ -42,13 +42,16 @@ import type {
 } from "@ramulus/workbench-ui";
 import { resolveShortcutEvent, type ShortcutPrefs } from "@ramulus/workbench-ui/shortcuts";
 import {
+  app,
   type BrowserWindow,
   clipboard,
   dialog,
   ClipboardItem as ElectronClipboardItem,
   session,
   type WebContents,
+  webFrameMain,
 } from "electron";
+import { omitBrowserBadging } from "../shared/browser-badging.ts";
 import { createBrowserActivity } from "./browser-activity.ts";
 import { detectLocalBrowsers, importFromLocalBrowser } from "./browser-import.ts";
 import { attachBrowserPage } from "./browser-page.ts";
@@ -124,6 +127,40 @@ export function browserPartition(profileId: unknown): string | null {
 
 export function isAllowedBrowserPartition(partition: unknown): partition is string {
   return typeof partition === "string" && PARTITION_RE.test(partition);
+}
+
+const configuredBrowserSessions = new WeakSet<Electron.Session>();
+const childBadgeScript = `(${omitBrowserBadging.toString()})()`;
+
+/** Visible tabs and offscreen automation share the same persistent browser profiles. */
+export function browserSession(partition: string): Electron.Session {
+  if (!isAllowedBrowserPartition(partition)) throw new Error("Invalid browser partition");
+  const ses = session.fromPartition(partition);
+  if (!configuredBrowserSessions.has(ses)) {
+    const filePath = join(import.meta.dirname, "../preload/browser-badging.cjs");
+    ses.registerPreloadScript({ type: "frame", filePath });
+    ses.registerPreloadScript({ type: "service-worker", filePath });
+    configuredBrowserSessions.add(ses);
+  }
+  return ses;
+}
+
+// Session preloads skip iframes when Node integration in subframes is disabled.
+// Keep it disabled and apply the same page-only script on each child navigation.
+export function guardBrowserSubframeBadges(contents: WebContents) {
+  if (!configuredBrowserSessions.has(contents.session)) return;
+  contents.on("did-frame-navigate", (_event, _url, _code, _status, main, processId, routingId) => {
+    if (main) return;
+    const frame = webFrameMain.fromId(processId, routingId);
+    if (!frame || frame.detached || frame.isDestroyed()) return;
+    void frame
+      .executeJavaScript(childBadgeScript)
+      .then(() => {
+        // An inline script may already have run before the navigation event arrived.
+        if (process.platform === "darwin" && (app.getBadgeCount() || app.dock?.getBadge())) app.setBadgeCount(0);
+      })
+      .catch(() => {}); // The frame may already have closed or navigated.
+  });
 }
 
 export function isDevToolsPartition(partition: unknown): boolean {
@@ -652,6 +689,29 @@ interface StoredExtensionsDoc {
   profiles: Record<string, string[]>;
 }
 
+// Executed in the guest only. Leave silent previews and live call streams alone.
+function pausePlayingMedia() {
+  for (const media of document.querySelectorAll<HTMLMediaElement>("audio, video")) {
+    if (!media.paused && !media.ended && !media.muted && media.volume > 0 && !media.srcObject) media.pause();
+  }
+}
+
+const pauseMediaScript = `(${pausePlayingMedia.toString()})()`;
+
+function pauseBackgroundMedia(guest: WebContents) {
+  const main = guest.mainFrame;
+  for (const frame of main.framesInSubtree) {
+    if (frame.isDestroyed() || frame.detached || !webLink(frame.url)) continue;
+    // Embedded players can live in a cross-origin frame. WebFrameMain only supports
+    // the page world, so the script is constant, takes no data and grants no gesture.
+    const paused =
+      frame === main
+        ? guest.executeJavaScriptInIsolatedWorld(ISOLATED_WORLD_ID, [{ code: pauseMediaScript }])
+        : frame.executeJavaScript(pauseMediaScript);
+    void paused.catch(() => {}); // The frame may have navigated or closed.
+  }
+}
+
 export interface BrowserControllerDeps {
   getShortcuts?: () => ShortcutPrefs;
   desktopData: string;
@@ -663,6 +723,8 @@ export interface BrowserControllerDeps {
 export function createDesktopBrowserController(deps: BrowserControllerDeps) {
   const ownedGuests = new WeakMap<BrowserWindow, Set<WebContents>>();
   const guestOwners = new WeakMap<WebContents, BrowserWindow>();
+  const tabVisibility = new WeakMap<WebContents, boolean>();
+  const playingMedia = new WeakSet<WebContents>();
   const activities = new WeakMap<Electron.Session, ReturnType<typeof createBrowserActivity>>();
   const windows = new Set<BrowserWindow>();
   const attachedDebuggers = new WeakSet<WebContents>();
@@ -772,7 +834,7 @@ export function createDesktopBrowserController(deps: BrowserControllerDeps) {
   function getSessionForProfile(profileId: unknown): { ses: Electron.Session; id: string; partition: string } {
     const partition = browserPartition(profileId);
     if (!partition) throw new Error("Invalid browser profile");
-    const ses = session.fromPartition(partition);
+    const ses = browserSession(partition);
     configureSession(ses, partition);
     return { ses, id: String(profileId).trim().toLowerCase(), partition };
   }
@@ -838,7 +900,7 @@ export function createDesktopBrowserController(deps: BrowserControllerDeps) {
         event.preventDefault();
         return;
       }
-      configureSession(session.fromPartition(params.partition), params.partition);
+      configureSession(browserSession(params.partition), params.partition);
     });
 
     win.webContents.on("did-attach-webview", (_event, guest) => {
@@ -918,6 +980,7 @@ export function createDesktopBrowserController(deps: BrowserControllerDeps) {
         sessionIdByGuest.delete(guest);
       });
       guest.on("did-navigate", () => {
+        playingMedia.delete(guest);
         if (errorCount > 0 || warningCount > 0 || lastEmittedErrors > 0 || lastEmittedWarnings > 0) {
           errorCount = 0;
           warningCount = 0;
@@ -962,6 +1025,7 @@ export function createDesktopBrowserController(deps: BrowserControllerDeps) {
         }
       });
       guest.on("render-process-gone", (_e, details) => {
+        playingMedia.delete(guest);
         if (!deps.isQuitting() && !win.isDestroyed()) {
           win.webContents.send("ramulus:browser-guest-crashed", {
             guestId: guest.id,
@@ -969,14 +1033,17 @@ export function createDesktopBrowserController(deps: BrowserControllerDeps) {
           });
         }
       });
-      guest.on("media-started-playing", () => {
-        if (!deps.isQuitting() && !win.isDestroyed()) {
-          win.webContents.send("ramulus:browser-media-changed", { guestId: guest.id, audible: true });
-        }
-      });
-      guest.on("media-paused", () => {
-        if (!deps.isQuitting() && !win.isDestroyed()) {
-          win.webContents.send("ramulus:browser-media-changed", { guestId: guest.id, audible: false });
+      // A movie can be playing through a quiet passage when another tab starts.
+      // Muted autoplay also counts as playback, so only sound can trigger a pause.
+      guest.on("media-started-playing", () => playingMedia.add(guest));
+      guest.on("media-paused", () => playingMedia.delete(guest));
+      guest.on("audio-state-changed", ({ audible }) => {
+        if (deps.isQuitting() || win.isDestroyed() || guest.isDestroyed()) return;
+        win.webContents.send("ramulus:browser-media-changed", { guestId: guest.id, audible });
+        if (!audible || guest.audioMuted || tabVisibility.get(guest) !== true) return;
+        for (const other of guests) {
+          if (tabVisibility.get(other) !== false || other.isDestroyed() || other.audioMuted) continue;
+          if (playingMedia.has(other) || other.isCurrentlyAudible()) pauseBackgroundMedia(other);
         }
       });
       canDetach.set(
@@ -1610,7 +1677,7 @@ export function createDesktopBrowserController(deps: BrowserControllerDeps) {
       // Chromium would keep swapping frames for the entire window even while minimized/occluded.
       // Always keep background throttling enabled so hidden keep-alive tabs and occluded windows throttle cleanly.
       guest.setBackgroundThrottling?.(true);
-      void visible;
+      if (typeof visible === "boolean") tabVisibility.set(guest, visible);
     });
 
     handle("ramulus:browser-bind-session", (win, guestId: unknown, sessionId: unknown) => {

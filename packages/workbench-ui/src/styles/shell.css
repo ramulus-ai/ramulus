@@ -50,6 +50,24 @@
   > :is(.hd-left, .topbar, .hd-right, .rail, .sb, .rb) {
   --secondary: var(--chrome-secondary);
 }
+:root[data-runtime="electron"]:is([data-os="windows"], [data-os="linux"]):not([data-tier="mobile"]) {
+  /* With a solid canvas the underlying sidebar color already fills every
+     gap. Skip the viewport-sized spread shadow and duplicate gap tints. */
+  &[data-backdrop="none"]:not([data-stage-glass="off"]) .app:not([data-computer-immersive="true"]) {
+    &::before,
+    & .pane-tint::before {
+      box-shadow: none;
+    }
+  }
+  &[data-backdrop-active="true"] .app {
+    & > :is(.hd-left, .topbar, .hd-right, .rail, .sb, .rb) {
+      --secondary: var(--chrome-secondary);
+    }
+    & > :is(.stage, .set-veil) {
+      --secondary: var(--stage-secondary);
+    }
+  }
+}
 /* Paint both tints once, below the moving pages. Explicit end lines matter:
    an absolutely positioned grid item with an auto end extends under the inspector. */
 :root:is(
@@ -75,7 +93,7 @@
   }
   /* A fitted split owns the whole rectangular opening. A shared rounded
      fill here would bridge adjacent corners and tint the divider twice. */
-  &:not([data-settings="on"]):has(> .stage > [data-stage-active="true"] > [data-split-layout])::before {
+  &:not([data-settings="on"])[data-stage-split]::before {
     border-radius: 0;
     background: transparent;
   }
@@ -217,6 +235,99 @@
 .app[data-right="off"] {
   --rbw: 0px;
 }
+/* Windows shares the full usable title bar with the docked inspector switcher. */
+.app[data-runtime="electron"][data-os="windows"] > .topbar {
+  grid-column-end: -1;
+}
+.app[data-right="off"] > .topbar > .rtab-track {
+  display: none;
+}
+.topbar > .rtab-track {
+  margin-inline-start: var(--space-1);
+  -webkit-app-region: no-drag;
+}
+/* Linux can put buttons at either or both ends of the title bar. The
+   reported rectangle is the usable space between the two groups. */
+:root[data-runtime="electron"]:is([data-os="windows"], [data-os="linux"]):not([data-fullscreen]) {
+  --caption-left: env(titlebar-area-x, 0px);
+  --caption-right: max(0px, 100vw - var(--caption-left) - env(titlebar-area-width, 100vw));
+  --caption-height: env(titlebar-area-height, 0px);
+  & :is(.topbar, .float-header, .set-hd, .ob-top, .img-lb-header) {
+    margin-right: var(--caption-right);
+  }
+  & :is(.float-header, .ob-top, .img-lb-header, .hd-left) {
+    margin-left: var(--caption-left);
+  }
+  & .app:is([data-left="off"], [data-left-seat="sheet"]) .topbar,
+  & .app[data-left-seat="sheet"] .set-hd {
+    margin-left: max(0px, var(--caption-left) - var(--rail-w));
+  }
+}
+/* Keep the Linux header aligned to the dock columns. When native buttons
+   leave too little space, let navigation and tabs use the breadcrumb's
+   flexible space without moving the panes below. */
+:root:not([data-fullscreen]) .app[data-runtime="electron"][data-os="linux"] {
+  --nav-min: 188px;
+  --nav-column: var(--sbw-target);
+  --inspector-min: 180px;
+  & .hd-left {
+    container: linux-nav / inline-size;
+  }
+  &[data-left-seat="dock"]:is([data-left="on"], [data-settings="on"]) {
+    --nav-extra: max(0px, var(--caption-left) + var(--nav-min) - var(--rail-w) - var(--nav-column));
+    & .hd-left {
+      margin-right: calc(-1 * var(--nav-extra));
+    }
+    & :is(.topbar, .set-hd) {
+      margin-left: var(--nav-extra);
+    }
+  }
+  &[data-settings="on"] {
+    --nav-min: 134px;
+    --nav-column: var(--setnav);
+  }
+  &[data-right-seat="dock"][data-right="on"] {
+    --inspector-extra: max(0px, var(--caption-right) + var(--inspector-min) - var(--rbw-target));
+    & > .topbar {
+      margin-right: var(--inspector-extra);
+    }
+    & .hd-right {
+      margin-left: calc(-1 * var(--inspector-extra));
+      margin-right: var(--caption-right);
+    }
+    & .hd-right-in {
+      width: 100%;
+    }
+  }
+}
+@container linux-nav (max-width: 218px) {
+  .hd-row .dest-switcher {
+    min-width: 44px;
+    justify-content: center;
+  }
+  .hd-row .dest-switcher > .ell {
+    display: none;
+  }
+}
+/* At phone widths leave a draggable strip above the floating controls. */
+:root[data-runtime="electron"]:is([data-os="windows"], [data-os="linux"])[data-tier="mobile"]:not([data-fullscreen]) {
+  --safe-area-inset-top: var(--caption-height);
+  & :is(.set-hd, .ob-top, .img-lb-header) {
+    margin-inline: 0;
+  }
+  &::before {
+    content: "";
+    position: fixed;
+    inset: 0 0 auto;
+    height: var(--caption-height);
+    z-index: var(--z-chrome);
+    -webkit-app-region: drag;
+  }
+  /* Leave just the Windows menu button out of the compact caption's drag region. */
+  &:has(.app > .app-menu-btn)::before {
+    left: var(--caption-height);
+  }
+}
 .app[data-rail="off"]:not([data-tier="mobile"]) {
   --rail-w: 0px;
 }
@@ -318,6 +429,102 @@
   min-width: 0;
   min-height: 0;
   background: transparent;
+}
+.set-stage {
+  grid-column: 2;
+  grid-row: 2;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  padding: 0 calc(8px + var(--sar)) calc(8px + var(--inset-bottom, max(var(--sab-eff), var(--kb-inset, 0px)))) 0;
+  background: transparent;
+  position: relative;
+}
+.set-main {
+  flex: 1;
+  overflow: auto;
+  min-width: 0;
+  min-height: 0;
+  background: var(--pane-fill, var(--stage-fill));
+  border: 1px solid var(--stage-border);
+  border-radius: var(--radius-menu);
+  box-shadow: var(--stage-shadow);
+  container-type: inline-size;
+  container-name: settings;
+}
+@media (hover: hover) and (pointer: fine) {
+  .set-main {
+    scrollbar-gutter: stable;
+  }
+}
+.set-page {
+  max-width: 852px;
+  margin: 0 auto;
+  padding: 28px 36px 64px;
+  box-sizing: border-box;
+  min-height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+@container settings (max-width: 640px) {
+  .set-page {
+    padding: 26px 24px 64px;
+  }
+}
+.set-veil.is-opening .set-main {
+  overflow: hidden;
+}
+.set-opening-title {
+  grid-area: 1 / 1;
+  align-self: center;
+  padding: var(--sat-eff) calc(56px + var(--sar)) 0 calc(16px + var(--sal));
+  font-size: var(--text-heading);
+  font-weight: var(--weight-semibold);
+}
+.set-nav > .surface-pending[data-variant="list"] {
+  padding: 10px calc(14px + var(--sar)) 0 calc(14px + var(--sal));
+}
+@media (max-height: 500px) {
+  .set-nav .pending-row:nth-child(n + 4) {
+    display: none;
+  }
+}
+.set-veil.is-opening .set-nav .pending-rows::before {
+  display: block;
+  width: 100%;
+  height: var(--filter-h, 32px);
+  margin-block: 0 14px;
+}
+.set-page .surface-pending[data-variant="list"] {
+  padding: 0;
+}
+.set-page .pending-rows {
+  gap: 0;
+}
+.set-page .pending-rows::before {
+  height: 22px;
+  margin-block: 6px 36px;
+}
+.set-page .pending-row {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  border-radius: 0;
+  border-bottom-width: 0;
+}
+.set-page .pending-row:first-child {
+  border-start-start-radius: var(--radius-card);
+  border-start-end-radius: var(--radius-card);
+}
+.set-page .pending-row:last-child {
+  border-end-start-radius: var(--radius-card);
+  border-end-end-radius: var(--radius-card);
+  border-bottom-width: 1px;
+}
+.set-page .pending-tile {
+  width: 12%;
+  height: 24px;
+  border-radius: var(--radius-pill);
 }
 .set-opening-close {
   grid-column: -2 / -1;
@@ -798,6 +1005,89 @@
   padding-top: var(--sat-eff);
 }
 
+.app > .app-menu-btn {
+  position: absolute;
+  top: calc(var(--caption-height) / 2);
+  left: calc(var(--caption-height) / 2);
+  translate: -50% -50%;
+  /* Above the mobile header's status gradient, below settings and dialogs. */
+  z-index: calc(var(--z-chrome) + 1);
+}
+.app-menu-btn {
+  flex: none;
+  -webkit-app-region: no-drag;
+}
+.pop.app-menu-pop-shell {
+  width: max-content;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  overflow: visible;
+}
+.app-menu-pop {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+  min-width: 196px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+.app-menu-col {
+  display: flex;
+  flex-direction: column;
+  min-width: min(184px, 28vw);
+  max-width: 300px;
+  max-height: min(70vh, 520px);
+  overflow-y: auto;
+  padding: 5px;
+  border-radius: var(--radius-menu);
+  background: var(--raised);
+  color: var(--text);
+  border: 1px solid var(--border);
+  box-shadow: var(--elevation-overlay);
+}
+.app-menu-item {
+  flex: none;
+  white-space: nowrap;
+}
+.app-menu-item[data-active="true"]:not(:disabled) {
+  background: var(--hover-strong);
+}
+.app-menu-item:disabled {
+  color: var(--secondary);
+  opacity: 0.5;
+  cursor: default;
+}
+.app-menu-item-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.app-menu-kbd {
+  margin-left: auto;
+  font-size: var(--text-caption, 11.5px);
+  color: var(--secondary);
+  flex: none;
+}
+.app-menu-chev {
+  margin-left: auto;
+  color: var(--secondary);
+  flex: none;
+}
+.app-menu-sep {
+  height: 1px;
+  border: 0;
+  margin: 4px 6px;
+  background: var(--border);
+  flex: none;
+}
+
 /* rail — fixed 54px geometry; never widen for long labels, truncate with ellipsis instead. */
 .rail {
   grid-column: 1;
@@ -1257,11 +1547,8 @@
   }
 }
 
-/* destination sidebar */
-.app,
-.ob-rpv-frame {
-  --mode-fade-duration: calc(var(--motion-overlay) + var(--motion-feedback));
-}
+/* Destination sidebar. One thumb follows the committed mode, so a second
+   click reverses the transition from its current position. */
 .wb-mode-switch {
   --mode-inset: 2px;
   position: relative;
@@ -1276,23 +1563,27 @@
   border-radius: var(--radius-pill);
   background: var(--chrome-track);
 }
-.wb-mode-switch button::before {
+.wb-mode-switch::before {
   content: "";
   position: absolute;
   z-index: -1;
-  inset: 0;
+  inset-block: var(--mode-inset);
+  inset-inline-start: var(--mode-inset);
+  width: calc(50% - var(--mode-inset));
   border-radius: inherit;
   background: var(--chrome-pill);
   box-shadow: var(--chrome-pill-shadow);
   pointer-events: none;
-  opacity: 0;
-  transition: opacity var(--motion-feedback) var(--ease-standard);
 }
-.wb-mode-switch button[aria-pressed="true"]::before {
-  opacity: 1;
+.wb-mode-switch[data-mode="other"]::before {
+  content: none;
 }
-.wb-mode-switch [data-act="enter-companion-mode"]::before {
+.wb-mode-switch[data-mode="companion"]::before {
+  transform: translateX(100%);
   background: color-mix(in oklab, var(--brand-accent) 6%, var(--chrome-pill));
+}
+.wb-mode-switch[data-mode="companion"]:dir(rtl)::before {
+  transform: translateX(-100%);
 }
 .wb-mode-switch button {
   position: relative;
@@ -1376,13 +1667,23 @@
   }
 }
 @media (prefers-reduced-motion: no-preference) {
-  .wb-mode-switch button::before {
-    transition: opacity var(--mode-fade-duration) var(--ease-theme);
+  .wb-mode-switch::before {
+    transition:
+      transform var(--motion-sheet) var(--ease-sheet),
+      background-color var(--motion-surface) var(--ease-standard);
   }
   .wb-mode-switch button {
     transition:
       color var(--motion-feedback) var(--ease-standard),
       background-color var(--motion-feedback) var(--ease-standard);
+  }
+  .wb-mode-switch button > :is(.i, .companion-avatar) {
+    transition:
+      opacity var(--motion-feedback) var(--ease-standard),
+      scale var(--motion-overlay) var(--ease-spring);
+  }
+  .wb-mode-switch button[aria-pressed="true"] > :is(.i, .companion-avatar) {
+    scale: 1.08;
   }
 }
 .sb-dock {
@@ -1404,6 +1705,9 @@
   inset: 0;
   z-index: 0;
   overflow: hidden;
+  /* The Companion selection and touch actions set visibility: visible.
+     Hide the whole panel while content skipping is deferred. */
+  opacity: 0;
   visibility: hidden;
   pointer-events: none;
   content-visibility: hidden;
@@ -1481,10 +1785,10 @@
   --peek-trigger-w: 14px;
 }
 .sidebar-peek-zone[data-side="right"] {
-  --peek-trigger-w: 10px;
+  --peek-trigger-w: 100%;
   top: calc(var(--chrome-header-h, 44px) + var(--sat) + 16px);
   bottom: calc(16px + var(--sab));
-  width: 12px;
+  width: 4px;
   right: var(--sar);
 }
 .sidebar-peek-aura {
@@ -1567,8 +1871,11 @@
     box-shadow var(--motion-surface) var(--ease-standard),
     opacity var(--motion-feedback) var(--ease-standard);
 }
-.sidebar-peek-zone[data-near="true"] .sidebar-peek-handle {
+/* The expanding right hint must never take clicks from the adjacent pane. */
+.sidebar-peek-zone[data-side="left"]:is([data-near="true"], [data-armed="true"]) .sidebar-peek-handle {
   pointer-events: auto;
+}
+.sidebar-peek-zone[data-near="true"] .sidebar-peek-handle {
   transition-duration:
     150ms, var(--motion-surface), var(--motion-surface), var(--motion-feedback), var(--motion-feedback),
     var(--motion-surface), var(--motion-feedback);
@@ -1578,7 +1885,7 @@
 }
 .sidebar-peek-zone[data-side="right"] .sidebar-peek-handle {
   left: auto;
-  right: 50%;
+  right: 3px;
   transform: translate3d(calc(50% + var(--peek-nudge)), calc(-50% + var(--peek-dy)), 0);
 }
 .sidebar-peek-pill {
@@ -1621,7 +1928,6 @@
   --peek-nudge: 6px;
   width: 20px;
   height: 50px;
-  pointer-events: auto;
   background: var(--raised);
   border-color: color-mix(in oklab, var(--brand-accent) 30%, var(--border));
   box-shadow:
@@ -1936,7 +2242,7 @@
   margin: calc((var(--workspace-header-height) - var(--filter-h, 32px)) / 2 - 2px) 0
     calc((var(--workspace-header-height) - var(--filter-h, 32px)) / 2);
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite {
+.sb .sb-top > .seg.lite {
   flex-wrap: wrap;
   padding: 0;
   margin-top: 6px;
@@ -1944,7 +2250,7 @@
   box-shadow: none;
   border-radius: 0;
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+.sb .sb-top > .seg.lite button {
   flex: 0 1 auto;
   height: auto;
   min-height: 24px;
@@ -1955,7 +2261,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.sb :is(.sb-top, .sb-group-mode) > .seg.lite button[aria-pressed="true"] {
+.sb .sb-top > .seg.lite button[aria-pressed="true"] {
   background: color-mix(in oklab, var(--text) 8%, transparent);
   box-shadow: inset 0 1px 0 var(--glass-pill-rim);
 }
@@ -2222,8 +2528,6 @@ html:is(.tab-dragging, .stage-drag-active) .resizer {
   --tree-pad: 6px;
   --tree-identity: 18px;
   --tree-label-gap: 7px;
-  --tree-line: color-mix(in oklab, var(--secondary) 24%, transparent);
-  --tree-path: color-mix(in oklab, var(--brand-accent) 68%, transparent);
 }
 .sbb .row {
   --row-bg: var(--hover);
@@ -2522,58 +2826,6 @@ img.wm {
   object-fit: cover;
   display: block;
 }
-/* connector rails — injected by R.treeRails. Geometry is derived from the row, never fixed:
-   every rail of a level shares one x (the parent icon's centre); the branch is a CSS quarter
-   circle (border-left + border-bottom) whose arm always ends --tree-breath before the identity
-   and whose radius clamps to the arm, so any --indent / identity size / row height keeps a
-   closed curve; the trunk is drawn after the branch and stays straight past it. All strokes are
-   1-px borders in opaque colours, so trunk, branch, stem and through-rails snap to the same
-   device pixels at any zoom and overlapping segments never darken. Rows taller than the
-   default (wrapped notes, larger text) keep branches at their own vertical centre. */
-.sbb[data-tree="rails"] {
-  --tree-breath: 2px;
-  --tree-avail: calc(var(--indent) - var(--tree-identity) / 2);
-  --tree-arm: max(calc(var(--tree-avail) - var(--tree-breath)), min(2px, calc(var(--tree-avail) - 1px)));
-  --tree-r: min(var(--tree-arm), 6px);
-}
-.sbb[data-tree="rails"] .guide,
-.sbb[data-tree="rails"] .elbow {
-  --tree-rail-x: calc(var(--tree-pad) + var(--tree-identity) / 2 + (min(var(--g, 1), 5) - 1) * var(--indent));
-  position: absolute;
-  left: var(--tree-rail-x);
-  pointer-events: none;
-}
-.sbb[data-tree="rails"] .guide {
-  top: 0;
-  bottom: 0;
-  width: 0;
-  background: none;
-  border-left: 1px solid var(--tree-line);
-}
-.sbb[data-tree="rails"] .guide.up {
-  bottom: 50%;
-}
-.sbb[data-tree="rails"] .guide.up.end {
-  bottom: calc(50% + var(--tree-r));
-}
-.sbb[data-tree="rails"] .guide.tail {
-  top: 50%;
-}
-.sbb[data-tree="rails"] .guide.stem {
-  top: calc(50% + var(--tree-identity) / 2 + var(--tree-breath));
-}
-.sbb[data-tree="rails"] .elbow {
-  top: calc(50% - var(--tree-r));
-  height: var(--tree-r);
-  width: var(--tree-arm);
-  border: solid var(--tree-line);
-  border-width: 0 0 1px 1px;
-  border-bottom-left-radius: var(--tree-r) var(--tree-r);
-}
-.sbb[data-tree="rails"] .guide[data-path],
-.sbb[data-tree="rails"] .elbow[data-path] {
-  border-color: var(--tree-path);
-}
 /* a note row has no identity mark: its text takes the identity column, so its branch ends a breath before the words */
 .sbb[data-tree="rails"] .src-note:not([data-d="0"], [data-d="1"]) {
   padding-left: calc(var(--tree-pad) + min(var(--d, 0), 5) * var(--indent));
@@ -2715,6 +2967,9 @@ img.wm {
   transition: var(--defer-content-skip);
   contain-intrinsic-size: auto 800px;
 }
+.stage > [data-stage-scope][data-stage-active="false"][data-still]:not([data-mode-layer]) {
+  transition: none;
+}
 /* Keep-alive scopes holding open Browser tabs preserve their exact viewport box while hidden so
    embedded `<webview>` OOPIFs never collapse/resize or flash when switching workspaces/modes. */
 .stage > [data-stage-scope][data-has-browser="true"][data-stage-active="false"]:not([data-mode-layer]) {
@@ -2722,21 +2977,20 @@ img.wm {
   contain-intrinsic-size: none;
   opacity: 0;
 }
+/* Use the same content box at rest and during motion. With auto end lines
+   an absolute, inactive scope expands into the stage padding, rewrapping
+   messages and clamping scrollTop before the browser can skip the pane. */
+.stage[data-mode-switch="true"] {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  isolation: isolate;
+}
+.stage[data-mode-switch="true"] > [data-stage-scope] {
+  grid-area: 1 / 1 / 2 / 2;
+}
 @media (prefers-reduced-motion: no-preference) {
-  .stage[data-mode-switch="true"] {
-    display: grid;
-    grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-    isolation: isolate;
-  }
-  /* Lock every scope wrapper to grid cell 1/1 so switching away from a mode fade never creates an implicit 2nd column. */
-  .stage[data-mode-switch="true"] > [data-stage-scope] {
-    grid-area: 1 / 1;
-  }
   /* Only the incoming page paints during the reveal. This also prevents
      double text when switching between fully opaque pages. */
-  .stage > [data-mode-layer] {
-    grid-area: 1 / 1;
-  }
   .stage > [data-mode-layer][data-stage-active="false"] {
     pointer-events: none;
     content-visibility: hidden;
@@ -2779,6 +3033,7 @@ img.wm {
   margin: 4px 8px;
 }
 .grp {
+  --pane-gap: 6px;
   position: relative;
   flex: 1;
   display: flex;
@@ -2787,7 +3042,7 @@ img.wm {
   gap: 0;
 }
 /* Flat permanent pane layer for Desktop/non-touch Stages: panes stay stationary in `.grp-panes`
-   positioned via exact `calc()` boxes driven by `--sr-*` ratio variables while `.grp-layout`
+   positioned via `calc()` boxes with drag-only ratio overrides while `.grp-layout`
    renders `.split` + `.divider` handles over the gaps. Splitting, unsplitting, closing a sibling,
    swapping splits, or dragging a browser tab across splits never reparents any live `<webview>`. */
 .grp-stage {
@@ -2799,16 +3054,13 @@ img.wm {
 }
 .grp-panes {
   position: relative;
+  anchor-scope: all;
   flex: 1;
   min-width: 0;
   min-height: 0;
 }
 .grp[data-flat-panes="true"] > .grp-stage > .grp-panes > .pane-host {
   position: absolute;
-  left: var(--p-l, 0px);
-  top: var(--p-t, 0px);
-  width: var(--p-w, 100%);
-  height: var(--p-h, 100%);
   display: flex;
   min-width: 0;
   min-height: 0;
@@ -2831,16 +3083,6 @@ img.wm {
 }
 .grp-layout .divider {
   pointer-events: auto;
-}
-.pane-exit-ghost {
-  position: absolute;
-  z-index: 4;
-  pointer-events: none;
-  background: var(--stage-fill);
-  border: 1px solid var(--stage-border);
-  border-radius: var(--radius-menu);
-  box-shadow: var(--stage-shadow);
-  will-change: transform, opacity;
 }
 .pane-slot {
   display: contents;
@@ -2893,7 +3135,7 @@ img.wm {
   background: color-mix(in oklab, var(--focus) 45%, transparent);
 }
 .divider[data-snap-close]::after {
-  background: color-mix(in oklab, var(--status-error) 55%, transparent);
+  background: color-mix(in oklab, var(--focus) 55%, transparent);
 }
 .divider-grip {
   --grip-thickness: 4px;
@@ -2937,7 +3179,7 @@ img.wm {
   outline-offset: var(--focus-ring-offset);
 }
 .divider[data-snap-close] > .divider-grip {
-  background: var(--status-error);
+  background: var(--focus);
 }
 .divider-snap-pill {
   position: absolute;
@@ -2950,9 +3192,9 @@ img.wm {
   background: var(--glass-sheen-pop), var(--glass-pop);
   -webkit-backdrop-filter: var(--glass-blur);
   backdrop-filter: var(--glass-blur);
-  border: 1px solid color-mix(in oklab, var(--status-error) 55%, var(--glass-border));
+  border: 1px solid color-mix(in oklab, var(--focus) 55%, var(--glass-border));
   box-shadow: var(--elevation-overlay), var(--glass-highlight);
-  color: var(--status-error);
+  color: var(--text);
   font-size: var(--text-caption);
   font-weight: 600;
   white-space: nowrap;
@@ -2994,9 +3236,27 @@ img.wm {
     border-color var(--motion-surface) var(--ease-standard),
     box-shadow var(--motion-surface) var(--ease-standard);
 }
-.grp[data-multi="true"] {
-  --pane-gap: 6px;
-  padding: 0;
+.grp[data-focus-only] .pane {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+.grp[data-focus-only] .pane > .tabs {
+  display: none;
+}
+.pane.single[data-immersive="true"] {
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--stage-fill);
+}
+.stage[data-immersive="true"] {
+  padding: 0 var(--sar) var(--sab-eff) var(--sal);
+}
+.pane.single[data-immersive="true"] > .pane-body {
+  overflow: clip;
+  scrollbar-gutter: auto;
+  background: var(--stage-fill);
 }
 .grp[data-multi="true"] .pane {
   border: 1px solid var(--stage-border);
@@ -3007,7 +3267,7 @@ img.wm {
 }
 @container grp (max-width: 540px) {
   .tabs .tacts [data-act="split"],
-  .tabs .tacts [data-act="close-group"] {
+  .grp[data-multi="false"] .tabs .tacts [data-act="close-group"] {
     display: none;
   }
   .tabs .tacts .pane-more {
@@ -3124,7 +3384,6 @@ img.wm {
   user-select: none;
   transition:
     background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard),
     box-shadow var(--motion-feedback) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-standard);
 }
@@ -3152,6 +3411,17 @@ img.wm {
 }
 :root[data-pointer="coarse"] .tabs {
   --strip-tab-height: max(44px, var(--tab-h));
+}
+/* The first row and the leading sidebar filter share the same footprint,
+   including on tablets using a trackpad. */
+:root[data-form-factor="tablet"] {
+  --tablet-tab-h: max(44px, calc(var(--base-tab-h) * var(--stage-scale)));
+}
+:root[data-form-factor="tablet"] .tabs {
+  --strip-tab-height: var(--tablet-tab-h);
+}
+:root[data-form-factor="tablet"] .tab {
+  font-size: var(--text-nav);
 }
 @media (hover: hover) and (pointer: fine) {
   .tab:hover {
@@ -3206,6 +3476,23 @@ img.wm {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+/* Animate the title locally. Tweening inherited color on the entire tab
+   recalculates the badge, logo and controls on every frame of a switch. */
+@media (prefers-reduced-motion: no-preference) {
+  .tab .tt {
+    transition: color var(--motion-feedback) var(--ease-standard);
+  }
+}
+/* Reading a tab swaps the dot for its close action in the same space.
+   Keep both the title and the next pointer target stationary. */
+.tab-end {
+  display: grid;
+  place-items: center;
+  flex: none;
+}
+.tab-end > * {
+  grid-area: 1 / 1;
+}
 .tab .x {
   width: 18px;
   height: 18px;
@@ -3230,7 +3517,13 @@ img.wm {
   opacity: 0.72;
   pointer-events: auto;
 }
+.tab:focus-within .udot {
+  opacity: 0;
+}
 @media (hover: hover) and (pointer: fine) {
+  .tab:hover .udot {
+    opacity: 0;
+  }
   .tab:hover .x {
     opacity: 0.72;
     pointer-events: auto;
@@ -3263,6 +3556,27 @@ img.wm {
 .tab-content > .i {
   width: 15px;
   height: 15px;
+}
+.tab[aria-haspopup="menu"] {
+  cursor: pointer;
+  /* Keep the close target clear of the menu chevron, including its touch slop. */
+  & .tab-content {
+    padding-inline-end: 10px;
+  }
+  & .x {
+    --tab-close-inset-x: -10px;
+    margin-inline-start: var(--space-2);
+  }
+}
+.tab-content > .tab-chevron {
+  width: 14px;
+  height: 14px;
+  color: var(--secondary);
+  transform: rotate(90deg);
+  transition: transform var(--motion-feedback) var(--ease-standard);
+}
+.tab[aria-expanded="true"] .tab-chevron {
+  transform: rotate(270deg);
 }
 .tab .fmark {
   width: 15px;
@@ -3339,14 +3653,14 @@ img.wm {
 .tmark[data-state="starting"] .tdot,
 .tmark[data-state="working"] .tdot {
   background: var(--status-running);
-  animation: tdot-pulse 1.2s ease-in-out infinite;
+  animation: var(--live-animation, tdot-pulse 1.2s ease-in-out infinite);
 }
 .tmark[data-state="unread"] .tdot {
   background: var(--brand-accent);
 }
 .tmark[data-state="attention"] .tdot {
   background: var(--status-attention);
-  animation: tdot-pulse 1.5s ease-in-out infinite;
+  animation: tdot-pulse 1.5s ease-in-out 3;
 }
 .tmark[data-state="error"] .tdot {
   background: var(--status-error);
@@ -3371,9 +3685,10 @@ img.wm {
 .tab .udot {
   width: 6px;
   height: 6px;
-  border-radius: 50%;
+  border-radius: var(--radius-round);
   background: var(--status-running);
-  flex: none;
+  pointer-events: none;
+  transition: opacity var(--motion-feedback) var(--ease-standard);
 }
 /* tab drag (shell.js stage drag): the lifted tab rides the pointer, neighbours slide aside, then it settles */
 .tabs .strip[data-reorder] .tab::after {
@@ -3539,6 +3854,14 @@ img.wm {
   flex-direction: column;
   overflow: clip;
 }
+.pane-body.native-browser-body {
+  position: absolute;
+  top: anchor(top);
+  left: anchor(left);
+  width: anchor-size(width);
+  height: anchor-size(height);
+  border-radius: 0 0 calc(var(--radius-menu) - 1px) calc(var(--radius-menu) - 1px);
+}
 /* Keep-alive tab panels preserve Blink layout & computed-style caches via
    content-visibility: hidden instead of display: none teardown on tab switch. */
 .pane-body > [data-tab-panel] {
@@ -3554,6 +3877,18 @@ img.wm {
   content-visibility: hidden;
   transition: var(--defer-content-skip);
   contain-intrinsic-size: auto 600px;
+}
+/* Still panels have no keyframes to pause. A retiring pane is already
+   offscreen and should never rewrap behind the visible one either. */
+.pane-body > [data-tab-panel][data-inactive="true"]:not([data-pausing]),
+.pane-body > [data-tab-panel][data-inactive="true"][data-merged] {
+  transition: none;
+}
+/* Chromium can lay out a moved transcript a second time after the merge.
+   Keep the React tree and its reading position, but leave the conversation
+   out of layout until the user selects it. Embedded browser panels stay live. */
+.pane-body > [data-tab-panel][data-inactive="true"][data-merged] > .conv {
+  display: none;
 }
 /* Embedded Browser `<webview>` panels keep their exact pane box while hidden instead of collapsing
    through `content-visibility: hidden` + `contain-intrinsic-size: auto 600px`, eliminating OOPIF
@@ -3622,6 +3957,9 @@ img.wm {
 :root[data-window-inactive="true"] *,
 :root[data-window-inactive="true"] *::before,
 :root[data-window-inactive="true"] *::after {
+  /* Release live loops and their compositor layers. Other animations pause
+     so revealing a panel doesn't replay its entrance or attention cues. */
+  --live-animation: none;
   animation-play-state: paused !important;
   will-change: auto !important;
 }
@@ -3650,6 +3988,17 @@ img.wm {
 .drop-zone.on {
   opacity: 1;
   transform: none;
+}
+/* Only the absolute preview follows changes of edge. Actual pane geometry
+   stays put until the drop commits, including when the drag is cancelled. */
+@media (prefers-reduced-motion: no-preference) {
+  .drop-zone.on {
+    transition-property: opacity, transform, left, top, width, height;
+    transition-duration:
+      var(--motion-feedback), var(--motion-surface), var(--motion-feedback), var(--motion-feedback),
+      var(--motion-feedback), var(--motion-feedback);
+    transition-timing-function: var(--ease-expo);
+  }
 }
 @starting-style {
   .drop-zone.on {
@@ -4485,14 +4834,14 @@ html.touch-dragging * {
   visibility: hidden;
   pointer-events: none;
   transition:
-    transform var(--motion-surface) var(--ease-standard),
-    visibility 0s linear var(--motion-surface);
+    transform var(--motion-sheet-exit) var(--ease-standard),
+    visibility 0s linear var(--motion-sheet-exit);
 }
 .app[data-left-seat="sheet"][data-sheet="on"] .sb {
   transform: none;
   visibility: visible;
   pointer-events: auto;
-  transition-delay: 0s;
+  transition: transform var(--motion-sheet) var(--ease-sheet);
 }
 .app:is([data-left-seat="sheet"], [data-left="off"]) .resizer[data-side="left"] {
   display: none;
@@ -4509,14 +4858,14 @@ html.touch-dragging * {
   visibility: hidden;
   pointer-events: none;
   transition:
-    opacity var(--motion-surface) var(--ease-standard),
-    visibility 0s linear var(--motion-surface);
+    opacity var(--motion-sheet-exit) var(--ease-standard),
+    visibility 0s linear var(--motion-sheet-exit);
 }
 .app:is([data-sheet="on"], [data-right-seat="sheet"][data-right="on"]) .drawer-scrim {
   opacity: 1;
   visibility: visible;
   pointer-events: auto;
-  transition-delay: 0s;
+  transition: opacity var(--motion-overlay) var(--ease-standard);
 }
 .app:is([data-sheet="on"], [data-right-seat="sheet"][data-right="on"]) .topbar {
   position: relative;
@@ -4622,12 +4971,12 @@ html.touch-dragging * {
     var(--elevation-overlay),
     inset 0 1px 0 var(--glass-rim),
     inset 0 0 0 1px var(--glass-edge-glow);
-  transform: translateX(calc(100% + var(--sar) + 20px));
+  transform: translateX(calc(100% + var(--sar) + 16px));
   visibility: hidden;
   pointer-events: none;
   transition:
-    transform var(--motion-surface) var(--ease-standard),
-    visibility 0s linear var(--motion-surface);
+    transform var(--motion-sheet-exit) var(--ease-standard),
+    visibility 0s linear var(--motion-sheet-exit);
 }
 /* The 44px touch tab plus its capsule padding must fit entirely below the status bar. */
 @media (pointer: coarse) {
@@ -4646,11 +4995,18 @@ html.touch-dragging * {
   transform: none;
   visibility: visible;
   pointer-events: auto;
-  transition-delay: 0s;
+  transition: transform var(--motion-sheet) var(--ease-sheet);
 }
 .app[data-right-seat="sheet"] .rb > * {
   visibility: inherit;
 }
+/* Keep the expensive backdrop stationary while a finger owns the drawer. */
+.app[data-tier="medium-sheet"] > :is(.sb, .rb)[data-swiping] {
+  background: var(--raised);
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
 /* The previous dock is not an open drawer. Never slide it across the
    reading surface just because the tablet entered the sheet tier. */
 .app[data-changing-seats][data-sheet="off"] > .sb,
@@ -4851,6 +5207,16 @@ html.touch-dragging * {
     text-overflow: ellipsis;
   }
 }
+/* On Windows, compact the app menu before moving docked inspector tabs to a second row. */
+@container shelltop (max-width: 760px) {
+  .app[data-runtime="electron"][data-os="windows"][data-right-seat="dock"][data-right="on"] > .topbar > .dest-switcher {
+    min-width: 44px;
+    justify-content: center;
+    & > .ell {
+      display: none;
+    }
+  }
+}
 @container shelltop (max-width: 700px) {
   .topbar > .app-name:not(.dest-switcher),
   .topbar > .dest-switcher > .ell,
@@ -4896,6 +5262,18 @@ html.touch-dragging * {
     display: inline-grid;
   }
 }
+/* A built-in home has the same workspace name on every Host. Keep the distinguishing
+   ancestor when only one of the two segments fits. */
+@container crumb (min-width: 240px) and (max-width: 560px) {
+  .crumb > button.crumb-btn[data-personal-host="true"],
+  .crumb > button[data-personal-host="true"] + [data-sep="project"] {
+    display: inline-flex;
+  }
+  .crumb > button[data-personal-host="true"] ~ [data-act="crumb-ws"],
+  .crumb > button[data-personal-host="true"] ~ [data-sep="ws"] {
+    display: none;
+  }
+}
 @container crumb (max-width: 420px) {
   .crumb > button.crumb-btn[data-act="crumb-ws"],
   .crumb > [data-act="crumb-ws"],
@@ -4938,7 +5316,7 @@ html.touch-dragging * {
   .sb-top .act {
     height: 36px;
   }
-  .sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+  .sb .sb-top > .seg.lite button {
     min-height: 30px;
   }
   .sbb .row {
@@ -4964,9 +5342,6 @@ html.touch-dragging * {
   }
   .tabs .tacts .ibtn {
     min-width: 30px;
-    height: 30px;
-  }
-  .tab {
     height: 30px;
   }
   .tab .x {
@@ -4982,7 +5357,7 @@ html.touch-dragging * {
   .sb-top .act {
     height: 36px;
   }
-  .sb :is(.sb-top, .sb-group-mode) > .seg.lite button {
+  .sb .sb-top > .seg.lite button {
     min-height: 30px;
   }
   .sbb .row {
@@ -5010,16 +5385,12 @@ html.touch-dragging * {
     min-width: 30px;
     height: 30px;
   }
-  .tab {
-    height: 30px;
-  }
   .tab .x {
     width: 26px;
     height: 26px;
   }
 }
-/* Without hover, one trailing more button owns the action slot instead of a hover cluster laid over
-   the label; workspace metadata wraps onto its own line instead of competing with titles. */
+/* Compact trees reserve a single action slot. Two-line threads have room for Archive too. */
 @media (hover: none), (pointer: coarse) {
   .sbb .row .hov {
     position: static;
@@ -5029,7 +5400,7 @@ html.touch-dragging * {
     padding: 0;
     background: none;
   }
-  .sbb .row .hov > .hov-in > :not(:last-child) {
+  .sbb .row:not(.sb-thread-inline) .hov > .hov-in > :not(:last-child, .sb-project-create) {
     display: none;
   }
   .sbb[data-tree="folder"] .row.ws {
@@ -5275,6 +5646,20 @@ html.touch-dragging * {
   min-height: 38px;
   padding: 7px 15px;
 }
+.update-notice.is-floating:has(.update-skip) {
+  width: 432px;
+}
+.update-choices:has(.update-skip) {
+  flex: 1 1 auto;
+}
+.update-choices:has(.update-skip) .btn {
+  padding-inline: 11px;
+}
+.update-choices .btn.update-skip {
+  color: var(--secondary);
+  margin-inline-end: auto;
+  padding-inline: 8px;
+}
 .update-choices .update-size {
   font-size: var(--text-nav);
   font-weight: var(--weight-medium);
@@ -5332,6 +5717,9 @@ html.touch-dragging * {
   .update-choices .btn {
     padding-inline: 12px;
   }
+  .update-choices:has(.update-skip) .btn.primary {
+    flex-basis: 100%;
+  }
 }
 @container notice (max-width: 334px) {
   .update-choices {
@@ -5344,10 +5732,16 @@ html.touch-dragging * {
     flex-basis: 100%;
     max-width: none;
   }
+  .update-actions > .btn + .update-transfer {
+    flex-basis: 124px;
+  }
 }
 .app[data-vh-band="tight"] .update-notice.is-floating {
   padding-block: 12px;
   gap: 8px;
+}
+.app[data-platform="mobile"][data-tier="mobile"][data-vh-band="tight"] .update-notice.is-floating {
+  width: 520px;
 }
 .app[data-vh-band="tight"] .update-notice.is-floating .update-copy p {
   margin-top: 4px;
@@ -5363,7 +5757,7 @@ html.touch-dragging * {
   .update-actions {
     min-height: 44px;
   }
-  .update-notice :is(.btn, .ibtn),
+  .app .update-notice :is(.btn, .ibtn),
   .release-notes,
   .btn.update-entry {
     min-height: 44px;

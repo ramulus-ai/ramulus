@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createAcpAdapter, opencodeConfig } from "./acp.ts";
 import { createClaudeAdapter } from "./claude.ts";
 import { codexPermissionMode, codexWireEffort, createCodexAdapter, resolveCodexSelection } from "./codex.ts";
-import { binaryOverrideVar } from "./internal/process.ts";
+import { AgentProcess, binaryOverrideVar } from "./internal/process.ts";
 import {
   discoveredSkillsFromCommands,
   parseAcpCommandsWithSkills,
@@ -33,6 +33,23 @@ async function open(extra: NodeJS.ProcessEnv = {}, mode: "ask" | "auto" | "full"
 const text = (t: string) => ({ text: t, mentions: [] });
 
 describe("codex adapter", () => {
+  it("carries a native default and effort without writing the catalog default to turn/start", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", {
+      FAKE_THREAD_MODEL: "route/observed",
+      FAKE_THREAD_EFFORT: "high",
+    });
+    const session = await createCodexAdapter({ env: fx.env }).start(
+      startOptions(fx.dir, { model: null, effort: null }),
+    );
+    sessions.push(session);
+    const events = new EventLog(session);
+    await session.send(text("hello"));
+    expect(await events.waitFor("turn.nativeAnchor")).toMatchObject({
+      runtimeModel: { model: "route/observed", effort: "high" },
+    });
+    await events.waitFor("turn.done");
+    expect(fx.inbound().find((x) => x.method === "turn/start")?.params).not.toHaveProperty("model");
+  });
   it("does not poll or publish a foreground PTY while exec_command is waiting", async () => {
     const { fx, session, events } = await open();
     await session.send(text("terminals-foreground"));
@@ -171,7 +188,7 @@ describe("codex adapter", () => {
     expect(await events.waitFor("turn.done")).toMatchObject({ status: "interrupted" });
     expect(events.of("text.delta")).toHaveLength(0);
     expect(events.of("goal.updated")).toHaveLength(1);
-    expect(events.of("turn.nativeAnchor")).toEqual([
+    expect(events.of("turn.nativeAnchor")).toMatchObject([
       { type: "turn.nativeAnchor", nativeTurnId: "turn-1", goalContinuation: true },
     ]);
     expect(
@@ -221,6 +238,19 @@ describe("codex adapter", () => {
     });
   });
 
+  it("reconciles goal pause and resume across usage pushes and adopts the next native turn once", async () => {
+    const { session, events, fx } = await open({ FAKE_GOAL_PROGRESS_FIRST: "1" });
+    await session.updateGoal!({ kind: "set", objective: "ship" });
+    await events.waitFor("turn.done");
+    expect(await session.updateGoal!({ kind: "pause" })).toMatchObject({ status: "paused", timeUsedSeconds: 1 });
+    expect(await session.updateGoal!({ kind: "resume" })).toMatchObject({ status: "active", timeUsedSeconds: 2 });
+    await EventLog.until(() => events.of("turn.done").length === 2);
+    expect(events.of("turn.nativeAnchor").map((event) => event.nativeTurnId)).toEqual(["turn-1", "turn-2"]);
+    expect(fx.inbound().filter((frame) => frame.method === "thread/goal/set")).toHaveLength(3);
+    expect(fx.inbound().filter((frame) => frame.method === "thread/goal/get")).toHaveLength(2);
+    expect(fx.inbound().some((frame) => frame.method === "turn/start")).toBe(false);
+  });
+
   it.each(["finish", "continue"])("preserves child hydration at goal turn boundaries (%s)", async (mode) => {
     const { session, events } = await open({ FAKE_GOAL_HYDRATE: mode });
     await session.updateGoal!({ kind: "set", objective: "ship" });
@@ -257,21 +287,51 @@ describe("codex adapter", () => {
     expect(loggedOut.status).toBe("needs-login");
   });
 
+  it("previews the configured native model and effort separately from catalog recommendations", async () => {
+    const probe = async (model: string) =>
+      createCodexAdapter({
+        env: fixtureEnv("codex", "fake-codex.mjs", { FAKE_CONFIG_MODEL: model, FAKE_CONFIG_EFFORT: "low" }).env,
+      }).probe();
+    const selected = (await probe("m-hidden")).models.filter((m) => m.isDefault);
+    expect(selected.map((m) => m.id)).toEqual(["m-hidden"]);
+    expect((await probe("m-a")).models[0]).toMatchObject({
+      defaultEffort: "medium",
+      nativeDefaultEffort: "low",
+      isDefault: true,
+    });
+    expect((await probe("unlisted")).models.some((m) => m.isDefault)).toBe(false);
+  });
+
   it("reports not-installed without throwing", async () => {
     const readiness = await createCodexAdapter({ env: { PATH: "/nonexistent" } }).probe();
     expect(readiness.status).toBe("not-installed");
   });
 
   it("checks an isolated account without querying the model catalog", async () => {
-    const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_PROFILE_ACCOUNT: "profile@example.invalid" });
+    const fx = fixtureEnv("codex", "fake-codex.mjs", {
+      FAKE_PROFILE_ACCOUNT: "profile@example.invalid",
+      FAKE_PROFILE_ACCOUNT_ID: "native-profile-1",
+    });
+    tempDirs.push(fx.dir);
     const adapter = createCodexAdapter({ env: fx.env });
     const probe = adapter.auth!.probeProfile!;
     await expect(probe({}, [])).resolves.toMatchObject({
       state: "authenticated",
-      account: { email: "profile@example.invalid", plan: "pro" },
+      account: { id: "native-profile-1", stableIdentity: true, email: "profile@example.invalid", plan: "pro" },
     });
     expect(fx.inbound().filter(({ method }) => method === "initialize")).toHaveLength(1);
     expect(fx.inbound().filter(({ method }) => method === "account/read")).toHaveLength(1);
+    expect(fx.inbound().some(({ method }) => method === "model/list")).toBe(false);
+  });
+
+  it("does not identify an isolated Codex account by email alone", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", {
+      FAKE_PROFILE_ACCOUNT: "profile@example.invalid",
+      FAKE_PROFILE_ACCOUNT_ID: undefined,
+    });
+    tempDirs.push(fx.dir);
+    const adapter = createCodexAdapter({ env: fx.env });
+    await expect(adapter.auth!.probeProfile!({}, [])).resolves.toEqual({ state: "authenticated", account: null });
     expect(fx.inbound().some(({ method }) => method === "model/list")).toBe(false);
   });
 
@@ -287,6 +347,30 @@ describe("codex adapter", () => {
     expect(readiness).toMatchObject({ status: "ready", version: "0.172.0" });
     expect(readiness.models.map((m) => m.id)).toEqual(["m-a"]);
     expect(readiness.auth?.state).toBe("authenticated");
+  });
+
+  it("diagnoses an invalid explicit CODEX_HOME only after an early exit, without exposing or creating it", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_CODEX_INIT_EXIT: "1" });
+    tempDirs.push(fx.dir);
+    const home = join(fx.dir, "private profile");
+    const adapter = createCodexAdapter({ env: { ...fx.env, CODEX_HOME: home } });
+    const missing = await adapter.probe();
+    expect(missing).toMatchObject({
+      status: "error",
+      probeFailure: "handshake",
+      message: expect.stringContaining("CODEX_HOME"),
+    });
+    expect(missing.message).not.toContain(home);
+    expect(existsSync(home)).toBe(false);
+    expect(fx.inbound().filter((frame) => frame.method === "initialize")).toHaveLength(1);
+
+    writeFileSync(home, "");
+    expect((await adapter.probe()).message).toContain("CODEX_HOME");
+    rmSync(home);
+    mkdirSync(home);
+    const otherFailure = await adapter.probe();
+    expect(otherFailure.status).toBe("error");
+    expect(otherFailure.message).not.toContain("CODEX_HOME");
   });
 
   it("recovers the model catalog via fallback probe when the combined login handshake fails", async () => {
@@ -328,6 +412,149 @@ rl.on("line", (line) => {
     }).probe();
     expect(readiness.status).toBe("ready");
     expect(readiness.models.map((m) => m.id)).toEqual(["gpt-fallback"]);
+  });
+
+  it.each([
+    [{}, "applied"],
+    [{ FAKE_NO_TURN_SETTINGS: "1" }, "deferred_to_next_turn"],
+    [{ FAKE_ENDED_TURN: "1" }, "deferred_to_next_turn"],
+  ] as const)("publishes effort only to a matching running turn (%j)", async (env, expected) => {
+    const { session, fx, events } = await open({ ...env, FAKE_TURN_SETTINGS: "on" });
+    expect(fx.inbound().find((x) => x.method === "thread/start")?.params).toMatchObject({
+      config: { "features.step_model_switching": true },
+    });
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(await session.updateTurnEffort?.("old-turn", "medium")).toBe("deferred_to_next_turn");
+    expect(await session.updateTurnEffort?.("turn-1", "medium")).toBe(expected);
+    expect(
+      fx
+        .inbound()
+        .filter((x) => x.method === "turn/settings/update")
+        .map((x) => x.params),
+    ).toEqual([{ threadId: session.nativeRef()?.nativeId, turnId: "turn-1", effort: "medium" }]);
+  });
+
+  it("updates a native-default turn without promoting the catalog model", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_TURN_SETTINGS: "on", FAKE_THREAD_MODEL: "m-a" });
+    const session = await createCodexAdapter({ env: fx.env }).start(
+      startOptions(fx.dir, { model: null, effort: null }),
+    );
+    sessions.push(session);
+    const events = new EventLog(session);
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(await session.updateTurnEffort?.("turn-1", "medium")).toBe("applied");
+    expect(fx.inbound().find((x) => x.method === "turn/start")?.params).not.toHaveProperty("model");
+    expect(fx.inbound().find((x) => x.method === "turn/settings/update")?.params).toEqual({
+      threadId: session.nativeRef()?.nativeId,
+      turnId: "turn-1",
+      effort: "medium",
+    });
+    expect(
+      resolveCodexSelection({ model: null, effort: "max" }, [
+        { id: "route", label: "Route", isDefault: true, defaultEffort: null, efforts: ["high", "max"] },
+      ]),
+    ).toEqual({ model: null, effort: "max" });
+  });
+
+  it("enables step switching even when native discovery takes longer than a second", async () => {
+    const { fx, session, events } = await open({ FAKE_TURN_SETTINGS: "slow" });
+    expect(fx.inbound().find((x) => x.method === "thread/start")?.params).toMatchObject({
+      config: { "features.step_model_switching": true },
+    });
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(await session.updateTurnEffort?.("turn-1", "medium")).toBe("applied");
+  });
+
+  it.each([
+    ["off", true],
+    ["legacy", true],
+    ["busy", false],
+  ] as const)("only retries inconclusive discovery on the next effort change (%s)", async (feature, reuse) => {
+    const { fx, session, events } = await open({ FAKE_TURN_SETTINGS: feature });
+    const previous = { model: "m-a", effort: "low" };
+    expect(await session.configureModel?.({ ...previous, fast: true }, previous)).toBe(true);
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(await session.updateTurnEffort?.("turn-1", "medium")).toBe("deferred_to_next_turn");
+    expect(fx.inbound().some((x) => x.method === "turn/settings/update")).toBe(false);
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.configureModel?.({ model: "m-a", effort: "medium" }, previous)).toBe(reuse);
+  });
+
+  it("preserves extended efforts when the native model advertises them", () => {
+    const catalog = [
+      {
+        id: "m",
+        label: "M",
+        isDefault: true,
+        efforts: ["high", "xhigh", "max", "ultra", "persistent"],
+        defaultEffort: "high",
+      },
+    ];
+    const another = { ...catalog[0]!, id: "other", isDefault: false, efforts: ["low", "high"] };
+    expect(resolveCodexSelection({ model: null, effort: "max" }, [...catalog, another], "other")).toEqual({
+      model: null,
+      effort: "high",
+    });
+    for (const effort of ["max", "ultra", "persistent"])
+      expect(resolveCodexSelection({ model: "m", effort }, catalog).effort).toBe(effort);
+  });
+
+  it.each([
+    ["start", "auto/m-a", "other-route"],
+    ["resume", "m-a", "busy"],
+    ["start", "m-a", "unknown-efforts"],
+  ] as const)("keeps Max on %s and live updates for %s with a %s catalog", async (mode, model, catalog) => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_TURN_SETTINGS: "on", FAKE_MODEL_LIST: catalog });
+    const adapter = createCodexAdapter({ env: fx.env });
+    const options = startOptions(fx.dir, { model, effort: "max" });
+    const session =
+      mode === "start"
+        ? await adapter.start(options)
+        : await adapter.resume({ executor: "codex", nativeId: "thread-42" }, options);
+    sessions.push(session);
+    const events = new EventLog(session);
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(await session.updateTurnEffort?.("turn-1", "maximum")).toBe("applied");
+    const frames = fx.inbound();
+    expect(frames.find((x) => x.method === `thread/${mode}`)?.params).toMatchObject({
+      model,
+      config: { model_reasoning_effort: "max" },
+    });
+    expect(frames.find((x) => x.method === "turn/start")?.params).toMatchObject({ model, effort: "max" });
+    expect(frames.find((x) => x.method === "turn/settings/update")?.params).toMatchObject({ effort: "max" });
+  });
+
+  it("retries a failed model probe on the next effort edit and honors recovered limits", async () => {
+    const { fx, session, events } = await open({ FAKE_TURN_SETTINGS: "on", FAKE_MODEL_LIST: "busy-once" });
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(fx.inbound().filter((x) => x.method === "model/list")).toHaveLength(1);
+    expect(await session.updateTurnEffort?.("turn-1", "max")).toEqual({ sent: "medium" });
+    expect(fx.inbound().filter((x) => x.method === "model/list")).toHaveLength(2);
+    expect(fx.inbound().find((x) => x.method === "turn/settings/update")?.params).toMatchObject({ effort: "medium" });
+  });
+
+  it.each(["auto/m", "group/m"])("uses only the limits of the selected gateway route %s", (route) => {
+    const direct = { id: "m", label: "M", isDefault: true, efforts: ["high"], defaultEffort: "high" };
+    const selection = { model: route, effort: "max" };
+    expect(resolveCodexSelection(selection, [direct])).toEqual(selection);
+    const wrapped = { ...direct, id: `magpie/${route}`, efforts: ["high", "xhigh"] };
+    expect(resolveCodexSelection(selection, [direct, wrapped])).toEqual({ model: wrapped.id, effort: "xhigh" });
+  });
+
+  it("respects declared effort limits and preserves extended levels when capabilities are unknown", () => {
+    const model = { id: "m", label: "M", isDefault: true, efforts: ["high", "xhigh"], defaultEffort: "high" };
+    const selection = { model: "m", effort: "max-fast" };
+    expect(resolveCodexSelection(selection, [model]).effort).toBe("xhigh");
+    expect(resolveCodexSelection(selection, [{ ...model, efforts: [], effortsKnown: true }]).effort).toBeNull();
+    expect(resolveCodexSelection(selection, [{ ...model, efforts: [] }]).effort).toBe("max");
+    expect(resolveCodexSelection({ model: null, effort: "ultra" }, [])).toEqual({ model: null, effort: "ultra" });
   });
 
   it("sends the updated model and effort on the next turn in the same thread", async () => {
@@ -421,7 +648,7 @@ rl.on("line", (line) => {
       "usage",
       "turn.done",
     ]);
-    expect(events.of("turn.nativeAnchor")).toEqual([{ type: "turn.nativeAnchor", nativeTurnId: "turn-1" }]);
+    expect(events.of("turn.nativeAnchor")).toMatchObject([{ type: "turn.nativeAnchor", nativeTurnId: "turn-1" }]);
     expect(events.of("text.done")[0]).toEqual({ type: "text.done", key: "m1", text: "Hello" });
     expect(events.of("plan.updated")[0]?.entries).toEqual([
       { text: "Read code", status: "completed" },
@@ -626,6 +853,36 @@ rl.on("line", (line) => {
     expect(fx.inbound().some((f) => f.id === 100)).toBe(false);
   });
 
+  it("coalesces process-wide log write failures across sessions only within the same profile and window", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs");
+    tempDirs.push(fx.dir);
+    const adapter = createCodexAdapter({ env: fx.env });
+    const run = async (home = fx.env.CODEX_HOME!) => {
+      const session = await adapter.start(startOptions(fx.dir, { env: { CODEX_HOME: home } }));
+      sessions.push(session);
+      const events = new EventLog(session);
+      await session.send(text("log write failure"));
+      await events.waitFor("turn.done");
+      return events.of("status.notice").map((event) => event.message);
+    };
+    const warning =
+      "Codex couldn't save diagnostic logs to its local database. Use /feedback with logs included before closing Codex, or run `codex doctor` for diagnostics.";
+    const first = [warning, warning, "Another warning"];
+    const now = Date.now;
+    let offset = 0;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now() + offset);
+    try {
+      expect(await run()).toEqual(first);
+      offset = 4 * 60_000;
+      expect(await run()).toEqual([warning, "Another warning"]);
+      expect(await run(join(fx.dir, "other"))).toEqual(first);
+      offset = 5 * 60_000;
+      expect(await run()).toEqual(first);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
   it("keeps non-blocking input on its original RPC and marks secret fields", async () => {
     const { session, events, fx } = await open();
     await session.send(text("nonblocking question"));
@@ -690,6 +947,106 @@ rl.on("line", (line) => {
     await EventLog.until(() => events.of("turn.done").length === 2);
     expect(events.of("question.requested")).toHaveLength(2);
     expect(events.of("question.requested")[1]?.requestId).not.toBe(request.requestId);
+  });
+
+  it.each(["no active turn to steer", "turn mismatch", "unknown outcome: no active turn to steer"])(
+    "distinguishes an explicit native steering refusal from other errors (%s)",
+    async (message) => {
+      const { session, events, fx } = await open({ FAKE_STEER_REFUSAL: message });
+      await session.send(text("hang"));
+      await events.waitFor("permission.requested");
+      const onTurnUnavailable = vi.fn();
+      await expect(session.steer!(text("Update"), { inputItemId: "revision", onTurnUnavailable })).rejects.toThrow(
+        message,
+      );
+      expect(onTurnUnavailable).toHaveBeenCalledTimes(message === "no active turn to steer" ? 1 : 0);
+      expect(fx.inbound().filter((f) => f.method === "turn/steer")).toHaveLength(1);
+      await session.cancel();
+      await events.waitFor("turn.done");
+    },
+  );
+
+  it.each(["FAKE_STEER_BOUNDARY", "FAKE_STEER_CONTENT"])(
+    "attaches passive images to the active Codex turn without claiming an operator echo (%s)",
+    async (echo) => {
+      const { session, events, fx } = await open({ [echo]: "1" });
+      const view = { text: "Live view", image: { mimeType: "image/png" as const, data: "AQID" } };
+      expect(await session.observeLive!(view)).toBe(false);
+      await session.send(text("hang"));
+      await events.waitFor("permission.requested");
+      expect(await session.observeLive!(view)).toBe(true);
+      expect(await session.observeLive!(view)).toBe(true);
+      const frames = fx.inbound().filter((f) => f.method === "turn/steer");
+      expect(frames).toHaveLength(2);
+      expect(frames[0]?.params).toMatchObject({
+        expectedTurnId: expect.any(String),
+        clientUserMessageId: expect.any(String),
+        input: [
+          { type: "text", text: expect.stringContaining(view.text) },
+          { type: "image", url: "data:image/png;base64,AQID" },
+        ],
+      });
+      expect(events.of("turn.steerEcho")).toEqual([]);
+      await session.cancel();
+      await events.waitFor("turn.done");
+      expect(await session.observeLive!(view)).toBe(false);
+    },
+  );
+
+  it.each(["result", "passive", "timeout"])(
+    "joins only an opening Host action result in turn/start (%s)",
+    async (state) => {
+      const { session, fx } = await open();
+      const receipt = vi.fn(async () =>
+        state === "timeout"
+          ? undefined
+          : {
+              hasActionResult: state === "result",
+              text: "Protected result",
+              image: { mimeType: "image/png" as const, data: "AQID" },
+            },
+      );
+      await session.send(text("Scroll"), undefined, receipt);
+      expect(receipt).toHaveBeenCalledOnce();
+      const frames = fx.inbound().filter((f) => f.method === "turn/start" || f.method === "turn/steer");
+      expect(frames).toHaveLength(1);
+      expect(frames[0]).toMatchObject({
+        method: "turn/start",
+        params: {
+          input: [
+            { type: "text", text: "Scroll" },
+            ...(state === "result"
+              ? [
+                  { type: "text", text: "Protected result" },
+                  { type: "image", url: "data:image/png;base64,AQID" },
+                ]
+              : []),
+          ],
+        },
+      });
+    },
+  );
+
+  it("stops before turn/start on cancellation during the opening observation", async () => {
+    const { session, fx, events } = await open();
+    await session.send(text("Scroll"), undefined, async () => {
+      await session.cancel();
+      return undefined;
+    });
+    await events.waitFor("turn.done");
+    expect(fx.inbound().some((f) => f.method === "turn/start")).toBe(false);
+  });
+
+  it("coalesces Codex observations while preserving explicit steering", async () => {
+    const { session, events, fx } = await open();
+    await session.send(text("hang"));
+    await events.waitFor("permission.requested");
+    const view = { text: "Live view", image: { mimeType: "image/png" as const, data: "AQID" } };
+    expect(await session.observeLive!(view)).toBe(true);
+    expect(await session.observeLive!(view)).toBe(false);
+    await session.steer!(text("Operator correction"), { inputItemId: "manual" });
+    expect(fx.inbound().filter((f) => f.method === "turn/steer")).toHaveLength(2);
+    await session.cancel();
   });
 
   it("links only a new message started after the native steer echo, even before the RPC returns", async () => {
@@ -970,6 +1327,27 @@ rl.on("line", (line) => {
     ]);
   });
 
+  it("accumulates unique requests per turn while keeping the latest window separate", async () => {
+    const { session, events } = await open();
+    await session.send(text("multi-step-usage"));
+    await events.waitFor("turn.done");
+    expect(events.of("usage")).toMatchObject([
+      { inputTokens: 1000, outputTokens: 100 },
+      {
+        scope: "turn",
+        inputTokens: 2200,
+        outputTokens: 120,
+        cacheReadTokens: 1700,
+        reasoningTokens: 70,
+        contextTokens: 1220,
+      },
+    ]);
+    events.events.length = 0;
+    await session.send(text("wrong-turn-usage"));
+    await events.waitFor("turn.done");
+    expect(events.of("usage")).toMatchObject([{ inputTokens: 100, outputTokens: 20 }]);
+  });
+
   it("drops stale tokenUsage replays on interrupted turns, wrong turnIds, and unchanged cumulative totals", async () => {
     const fx = fixtureEnv("codex", "fake-codex.mjs");
     const adapter = createCodexAdapter({ env: { ...fx.env, FAKE_REPLAY_USAGE_ON_INTERRUPT: "1" } });
@@ -1106,32 +1484,119 @@ rl.on("line", (line) => {
     const compEvents = new EventLog(compSession);
     await compSession.send(text("other"));
     await compEvents.waitFor("turn.done");
-    expect(compEvents.of("turn.nativeAnchor")).toEqual([{ type: "turn.nativeAnchor", nativeTurnId: "turn-1" }]);
+    expect(compEvents.of("turn.nativeAnchor")).toMatchObject([{ type: "turn.nativeAnchor", nativeTurnId: "turn-1" }]);
   });
 
-  it("supports warm in-session forkSession and lightweight forkOnly skipping skills/list and MCP config", async () => {
-    const warmFx = fixtureEnv("codex", "fake-codex.mjs");
-    const warmAdapter = createCodexAdapter({ env: warmFx.env });
-    const warmSession = await warmAdapter.start(startOptions(warmFx.dir));
-    sessions.push(warmSession);
-    const parentRef = warmSession.nativeRef();
-    expect(parentRef).toBeTruthy();
-    expect(warmSession.forkSession).toBeTypeOf("function");
+  it.skipIf(process.platform === "win32").each([
+    ["read-only", "ramulus_ask", "never"],
+    ["ask", "ramulus_ask", "on-request"],
+    ["auto", "ramulus_auto", "on-request"],
+  ] as const)(
+    "rebuilds the %s socket profile on forkOnly and resume",
+    async (permissionMode, profile, approvalPolicy) => {
+      const fx = fixtureEnv("codex", "fake-codex.mjs");
+      const adapter = createCodexAdapter({ env: fx.env });
+      const socket = join(fx.dir, "host.sock");
+      const git = join(fx.dir, "git-common");
+      const opts = startOptions(fx.dir, {
+        permissionMode,
+        writableRoots: [git],
+        env: { RAMULUS_HOST_SOCKET: socket },
+      });
+      const parent = await adapter.start(opts);
+      sessions.push(parent);
+      const writer = await adapter.fork!(parent.nativeRef()!, { ...opts, forkOnly: true });
+      sessions.push(writer);
+      const child = writer.nativeRef()!;
+      await writer.close();
+      sessions.push(await adapter.resume(child, opts));
+      for (const method of ["thread/start", "thread/fork", "thread/resume"]) {
+        const params = fx.inbound().find((f) => f.method === method)?.params;
+        expect(params).toMatchObject({
+          approvalPolicy,
+          permissions: profile,
+          config: {
+            default_permissions: profile,
+            "features.network_proxy": true,
+            "permissions.ramulus_ask.extends": ":read-only",
+            "permissions.ramulus_ask.network.unix_sockets": { [socket]: "allow" },
+            "permissions.ramulus_auto.extends": ":workspace",
+            "permissions.ramulus_auto.network.unix_sockets": { [socket]: "allow" },
+            "permissions.ramulus_auto.filesystem": { [git]: "write" },
+          },
+        });
+        expect(params).not.toHaveProperty("sandbox");
+        expect(params).not.toHaveProperty(["config", "permissions.ramulus_ask.filesystem"]);
+      }
+    },
+  );
 
-    const warmForked = await warmSession.forkSession!(parentRef!, {
-      cwd: warmFx.dir,
-      fromNativeTurnId: "turn-2",
-    });
-    expect(warmForked.executor).toBe("codex");
-    expect(warmForked.nativeId).toBe(`${parentRef!.nativeId}-fork`);
-    expect(warmFx.inbound().filter((f) => f.method === "initialize")).toHaveLength(1);
-    expect(warmFx.inbound().find((f) => f.method === "thread/fork")?.params).toMatchObject({
-      threadId: parentRef!.nativeId,
+  it("keeps the warm parent separate from a lightweight fork writer and resumes after close", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs");
+    const adapter = createCodexAdapter({ env: fx.env });
+    const opts = startOptions(fx.dir);
+    const parent = await adapter.start(opts);
+    sessions.push(parent);
+    const ref = parent.nativeRef()!;
+    expect(parent.forkSession).toBeUndefined();
+    const writer = await adapter.fork!(ref, { ...opts, fromNativeTurnId: "turn-2", forkOnly: true });
+    sessions.push(writer);
+    const child = writer.nativeRef()!;
+    expect(child).toEqual({ executor: "codex", nativeId: `${ref.nativeId}-fork` });
+    expect(fx.inbound().filter((f) => f.method === "initialize")).toHaveLength(2);
+    expect(fx.inbound().find((f) => f.method === "thread/fork")?.params).toEqual({
+      cwd: fx.dir,
+      sandbox: "read-only",
+      approvalPolicy: "on-request",
+      threadId: ref.nativeId,
       excludeTurns: true,
       deferGoalContinuation: true,
       lastTurnId: "turn-2",
     });
+    await writer.close();
+    const resumed = await adapter.resume(child, opts);
+    sessions.push(resumed);
+    expect(resumed.nativeRef()).toEqual(child);
+    const parentEvents = new EventLog(parent);
+    await parent.send(text("other"));
+    await parentEvents.waitFor("turn.done");
+    expect(fx.inbound().find((f) => f.method === "turn/start")?.params).toMatchObject({ threadId: ref.nativeId });
+  });
 
+  it("keeps an active writer retryable without replacing or expiring the thread", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs");
+    const adapter = createCodexAdapter({ env: fx.env });
+    const ref = { executor: "codex", nativeId: "busy" };
+    await expect(adapter.resume(ref, startOptions(fx.dir))).rejects.toMatchObject({
+      code: "start_failed",
+      retryable: true,
+      message: expect.stringMatching(/retry.*active writer/i),
+    });
+    expect(fx.inbound().filter((f) => f.method === "thread/start")).toHaveLength(0);
+  });
+
+  it("reports unconfirmed fork cleanup even when the original rollout was missing", async () => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs");
+    const adapter = createCodexAdapter({ env: fx.env });
+    const exit = vi.spyOn(AgentProcess.prototype, "exitInfo", "get").mockReturnValue({
+      code: null,
+      signal: null,
+      error: "launcher disconnected",
+    });
+    try {
+      await expect(
+        adapter.fork!({ executor: "codex", nativeId: "missing" }, { ...startOptions(fx.dir), forkOnly: true }),
+      ).rejects.toMatchObject({
+        code: "start_failed",
+        retryable: true,
+        cause: { errors: [expect.objectContaining({ code: "session_expired" }), expect.any(Error)] },
+      });
+    } finally {
+      exit.mockRestore();
+    }
+  });
+
+  it("skips discovery and MCP configuration during forkOnly", async () => {
     const coldFx = fixtureEnv("codex", "fake-codex.mjs");
     const coldAdapter = createCodexAdapter({ env: coldFx.env });
     const coldForked = await coldAdapter.fork!(
@@ -1144,6 +1609,8 @@ rl.on("line", (line) => {
     expect(coldFx.inbound().some((f) => f.method === "skills/extraRoots/set")).toBe(false);
     expect(coldFx.inbound().find((f) => f.method === "thread/fork")?.params).toEqual({
       cwd: coldFx.dir,
+      sandbox: "read-only",
+      approvalPolicy: "on-request",
       threadId: "thread-99",
       excludeTurns: true,
       deferGoalContinuation: true,
@@ -1216,6 +1683,122 @@ rl.on("line", (line) => {
         summary: "All migrations valid.",
       }),
     );
+  });
+
+  it("binds late spawn IDs once and keeps control calls separate from child identity and outcome", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-delayed-ids"));
+    await events.waitFor("turn.done");
+    const starts = events.of("subagent.started");
+    expect(new Set(starts.map((e) => e.subagentId))).toEqual(new Set(["thread-a", "thread-b"]));
+    expect(starts.filter((e) => e.subagentId === "thread-a")).toMatchObject([
+      { title: "Review A", model: "gpt-6-luna", parentToolCallId: "exec-a", prompt: "Review A\nDetails" },
+      { title: "Review A", parentToolCallId: "exec-a" },
+    ]);
+    expect(starts).toContainEqual(
+      expect.objectContaining({
+        subagentId: "thread-b",
+        title: "Review B",
+        prompt: "Review B",
+        parentToolCallId: "exec-b",
+      }),
+    );
+    expect(events.of("subagent.updated").flatMap((e) => e.title ?? [])).not.toContain("More instructions");
+    expect(
+      events
+        .of("subagent.done")
+        .map((e) => [e.subagentId, e.status, e.summary])
+        .sort(),
+    ).toEqual([
+      ["thread-a", "completed", "A again"],
+      ["thread-a", "completed", "A result"],
+      ["thread-b", "completed", "B result"],
+    ]);
+    expect(
+      events
+        .of("tool.done")
+        .filter((e) => e.status === "failed")
+        .map((e) => e.callId),
+    ).toEqual(["exec-fail", "wait-fail"]);
+    expect(
+      events
+        .of("tool.started")
+        .filter((e) => e.title.startsWith("wait"))
+        .map((e) => e.callId),
+    ).toEqual(["wait-fail"]);
+  });
+
+  it("treats sendInput's completed state as the previous result and retains the new brief", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-collab"));
+    await events.waitFor("turn.done");
+    await session.send(text("subagent-followup"));
+    await vi.waitFor(() => expect(events.of("turn.done")).toHaveLength(2));
+    expect(events.of("subagent.started").at(-1)).toMatchObject({
+      parentToolCallId: "collab-1",
+      title: "Migration Auditor",
+      prompt: "Check again",
+    });
+    expect(events.of("subagent.done").map((e) => e.summary)).toEqual(["All migrations valid.", "New result"]);
+  });
+
+  it("reattaches an interrupted child only after a successful resume and follow-up without a fresh state", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-reconnect"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started").map((e) => [e.subagentId, e.prompt])).toEqual([
+      ["interrupted", "Continue interrupted"],
+      ["missing", "Continue missing"],
+    ]);
+    expect(
+      events
+        .of("subagent.done")
+        .map((e) => [e.subagentId, e.status, e.output])
+        .sort(),
+    ).toEqual([
+      ["interrupted", "completed", "Report interrupted"],
+      ["missing", "completed", "Report missing"],
+    ]);
+  });
+
+  it.each(["missing", "same", "late", "fallback"])(
+    "keeps only the new child output with %s history timing",
+    async (mode) => {
+      const { session, events } = await open({
+        FAKE_HISTORY_CLOCK: mode,
+        FAKE_LATE_CHILD_START: mode === "late" ? "1" : "",
+      });
+      await session.send(text("subagent-reattach"));
+      await events.waitFor("turn.done");
+      expect(
+        events
+          .of("text.done")
+          .filter((e) => e.subagentId)
+          .map((e) => e.text),
+      ).toEqual(["New result"]);
+      expect(events.of("subagent.done").map((e) => e.summary)).toEqual(["New result"]);
+    },
+  );
+
+  it("falls back to the wait result if the newest page is still stale", async () => {
+    const { session, events } = await open({ FAKE_HISTORY_CLOCK: "stale" });
+    await session.send(text("subagent-reattach"));
+    await events.waitFor("turn.done");
+    expect(events.of("text.done").filter((e) => e.subagentId)).toEqual([]);
+    expect(events.of("subagent.done").map((e) => e.output)).toEqual(["New result"]);
+  });
+
+  it("does not replay the preview or settled turns when reattaching after restart", async () => {
+    const { session, events } = await open();
+    await session.send(text("subagent-reattach"));
+    await events.waitFor("turn.done");
+    expect(events.of("subagent.started").flatMap((e) => e.prompt ?? [])).toEqual(["New brief"]);
+    expect(
+      events
+        .of("text.done")
+        .filter((e) => e.subagentId)
+        .map((e) => e.text),
+    ).toEqual(["New result"]);
   });
 
   it("reads a reopened child in chronological pages when its new turn has no pushed messages", async () => {
@@ -1895,6 +2478,12 @@ rl.on("line", (line) => {
       },
     });
   } else if (!f.method && f.id === 302) {
+    send({
+      id: 303,
+      method: "mcpServer/elicitation/request",
+      params: { threadId: rootId, mode: "url", serverName: "login", message: "Sign in", url: "https://example.com" },
+    });
+  } else if (!f.method && f.id === 303) {
     send({ method: "turn/completed", params: { threadId: rootId, turn: { id: "turn-1", status: "completed", items: [] } } });
   }
 });
@@ -1914,6 +2503,9 @@ rl.on("line", (line) => {
     await EventLog.until(() => events.of("question.requested").length === 2);
     const second = events.of("question.requested")[1]!;
     await session.answer(second.requestId, { kind: "question", answers: { note: ["only optional"] } });
+    const login = await events.waitFor("permission.requested");
+    expect(login.options[0]).toMatchObject({ id: "accept", requiresUserInput: true });
+    await session.answer(login.requestId, { kind: "permission", optionId: "decline" });
     await events.waitFor("turn.done");
 
     const responses = readFileSync(logFile, "utf8")
@@ -1924,6 +2516,7 @@ rl.on("line", (line) => {
     expect(responses).toEqual([
       { id: 301, result: { action: "accept", content: {}, _meta: null } },
       { id: 302, result: { action: "decline", content: null, _meta: null } },
+      { id: 303, result: { action: "decline", content: null, _meta: null } },
     ]);
   });
 
@@ -1964,11 +2557,22 @@ rl.on("line", (line) => {
             id: f.params.threadId,
             turns: [
               {
+                id: "turn-reading",
                 status: "completed",
                 startedAt: 1700000000,
                 items: [
-                  { type: "userMessage", text: "Hello RPC" },
+                  { type: "userMessage", id: "first", text: "Hello RPC" },
+                  { type: "commandExecution", id: "inspect", status: "completed", command: "ls", exitCode: 0 },
+                  { type: "userMessage", id: "correction", content: [{type: "text", text: "Only docs"}] },
                   { type: "agentMessage", text: "Hi from thread/read" },
+                ],
+              },
+              {
+                id: "turn-in-progress",
+                status: "inProgress",
+                items: [
+                  { type: "userMessage", text: "Partial" },
+                  { type: "commandExecution", id: "unfinished", command: "ls" },
                 ],
               },
             ],
@@ -2028,15 +2632,27 @@ rl.on("line", (line) => {
       env: { ...process.env, CODEX_HOME: join(dir, "empty-codex"), [binaryOverrideVar("codex")]: fakeCodex },
     });
     const turns = await adapter.readNativeHistory?.({ executor: "codex", nativeId: "t-rpc-1" }, dir);
-    expect(turns).toEqual([
+    expect(turns).toMatchObject([
       {
         turnIndex: 1,
-        userText: "Hello RPC",
+        nativeTurnId: "turn-reading",
+        nativeEntryId: "first",
+        userText: "Hello RPC\nOnly docs",
+        userInputs: ["Hello RPC", "Only docs"],
+        nativeTerminal: "completed",
+        tools: [{ callId: "inspect", status: "completed" }],
         assistantText: "Hi from thread/read",
         status: "completed",
         timestamp: 1700000000,
       },
+      {
+        turnIndex: 2,
+        nativeTurnId: "turn-in-progress",
+        status: "unknown",
+        tools: [{ callId: "unfinished", status: "unknown" }],
+      },
     ]);
+    expect(turns?.[1]?.nativeTerminal).toBeUndefined();
 
     // 3. reasoningTokens is preserved on usage events.
     const session = await adapter.start(startOptions(dir, { permissionMode: "ask" }));
@@ -2926,11 +3542,21 @@ rl.on("line", (line) => {
     // 5. guardianWarning -> warning status.notice
     send({ method: "guardianWarning", params: { threadId: rootId, message: "Review elevated file writes carefully" } });
 
-    // 6. account/rateLimits/updated -> handled silently without errors or notices
+    // 6. Ignore low usage, unrelated lanes and stale turns. Only an explicit global denial blocks.
     send({
       method: "account/rateLimits/updated",
       params: { rateLimits: { limitId: "codex", primary: { usedPercent: 12, windowDurationMins: 300, resetsAt: null } } },
     });
+
+    const quota = (params) => send({ method: "account/rateLimits/updated", params });
+    quota({ turnId: "old", ordinaryUsageAllowed: false });
+    quota({ accountId: "a", rateLimits: { accountId: "b" }, allowed: false });
+    quota({ rateLimits: { limitId: "spark", primary: { usedPercent: 100 } } });
+    quota({ rateLimits: { primary: { usedPercent: 99, resetsAt: 1 } } });
+    quota({ rateLimits: { primary: { usedPercent: 85 } } });
+    quota({ rateLimits: { primary: { usedPercent: 85 } } });
+    quota({ rateLimits: { primary: { usedPercent: 100 } } });
+    quota({ rate_limits: { primary: { used_percent: 12 } }, allowed: false });
 
     // 7. exitedReviewMode -> emits text.done summary
     send({ method: "item/completed", params: { ...base, item: { type: "exitedReviewMode", id: "rev-exit-1", review: "No issues found." } } });
@@ -2976,6 +3602,15 @@ rl.on("line", (line) => {
         title: "Guardian warning",
         message: "Review elevated file writes carefully",
       },
+      expect.objectContaining({
+        type: "status.notice",
+        level: "warning",
+        code: "rate_limited",
+        rateLimitStatus: "allowed_warning",
+        usedPercent: 85,
+      }),
+      expect.objectContaining({ rateLimitStatus: "allowed_warning", usedPercent: 100 }),
+      expect.objectContaining({ type: "status.notice", code: "rate_limited", rateLimitStatus: "rejected" }),
     ]);
     expect(events.of("text.done")).toContainEqual({
       type: "text.done",
@@ -2994,8 +3629,8 @@ rl.on("line", (line) => {
     expect(codexWireEffort("low")).toBe("low");
     expect(codexWireEffort("high-fast")).toBe("high");
     expect(codexWireEffort("on")).toBe("medium");
-    expect(codexWireEffort("max")).toBe("xhigh");
-    expect(codexWireEffort("ultra")).toBe("xhigh");
+    expect(codexWireEffort("max")).toBe("max");
+    expect(codexWireEffort("ultra")).toBe("ultra");
 
     const nativeCatalog = [
       {
@@ -3006,6 +3641,10 @@ rl.on("line", (line) => {
         isDefault: true,
       },
     ];
+    expect(resolveCodexSelection({ model: "auto/gpt-6.1-terra", effort: "low" }, nativeCatalog)).toEqual({
+      model: "auto/gpt-6.1-terra",
+      effort: "low",
+    });
     expect(resolveCodexSelection({ model: "codex/gpt-6.1-terra", effort: "low" }, nativeCatalog)).toEqual({
       model: "gpt-6.1-terra",
       effort: "low",

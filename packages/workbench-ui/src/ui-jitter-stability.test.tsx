@@ -6,7 +6,7 @@ import { act, cleanup, render, renderHook } from "@testing-library/react";
 import { marked } from "marked";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown, stabilizeStreamingMarkdown } from "./markdown.tsx";
-import { FlipList } from "./shell/SidebarPrimitives.tsx";
+import { FlipList, SidebarCollapse } from "./shell/SidebarPrimitives.tsx";
 import { place } from "./ui/overlays.tsx";
 import { RangeSlider } from "./ui/RangeSlider.tsx";
 import { useCompactComposer } from "./workbench/use-compact-composer.ts";
@@ -105,7 +105,145 @@ describe("Markdown & streaming stability", () => {
 });
 
 describe("Files, Previews, and Shell UI jitter guards", () => {
+  it("skips idle disclosure timers and reuses the branch while its entrance advances", () => {
+    vi.useFakeTimers();
+    try {
+      const branch = vi.fn(() => <span>Nested</span>);
+      const { container, rerender } = render(<SidebarCollapse open={false}>{branch}</SidebarCollapse>);
+      expect(branch).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
+      rerender(<SidebarCollapse open>{branch}</SidebarCollapse>);
+      act(() => {
+        vi.advanceTimersByTime(80);
+      });
+      expect(container.querySelector(".sb-collapse")?.getAttribute("data-open")).toBe("true");
+      expect(branch).toHaveBeenCalledTimes(1);
+      rerender(<SidebarCollapse open={false}>{branch}</SidebarCollapse>);
+      rerender(<SidebarCollapse open>{branch}</SidebarCollapse>);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toBe("Nested");
+      rerender(<SidebarCollapse open={false}>{branch}</SidebarCollapse>);
+      act(() => {
+        vi.advanceTimersByTime(300);
+      });
+      expect(container.textContent).toBe("");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the last branch inert during exit and picks up new children when the fold is reversed", () => {
+    const pending = vi.fn(() => <span>Pending</span>);
+    const { container, rerender } = render(<SidebarCollapse open>{() => <span>Before</span>}</SidebarCollapse>);
+    rerender(<SidebarCollapse open={false}>{pending}</SidebarCollapse>);
+    expect(pending).not.toHaveBeenCalled();
+    expect(container.textContent).toBe("Before");
+    expect(container.querySelector(".sb-collapse")?.hasAttribute("inert")).toBe(true);
+    rerender(<SidebarCollapse open>{() => <span>After</span>}</SidebarCollapse>);
+    expect(container.textContent).toBe("After");
+    expect(container.querySelector(".sb-collapse")?.hasAttribute("inert")).toBe(false);
+  });
+
+  function stubFlipLayout() {
+    const pending = new Set<ResizeObserverCallback>();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(callback: ResizeObserverCallback) {
+          this.callback = callback;
+        }
+        callback: ResizeObserverCallback;
+        observe() {
+          pending.add(this.callback);
+        }
+        disconnect() {
+          pending.delete(this.callback);
+        }
+      },
+    );
+    const layout = () => {
+      expect(pending.size).toBe(1);
+      for (const callback of pending) callback([], {} as ResizeObserver);
+      expect(pending.size).toBe(0);
+    };
+    return { pending, layout };
+  }
+
+  it("reads FLIP positions only for reorders and animates rows crossing the viewport", () => {
+    const { pending, layout } = stubFlipLayout();
+    const original = Element.prototype.animate;
+    const animate = vi.fn(() => ({ cancel: vi.fn() }) as unknown as Animation);
+    Element.prototype.animate = animate;
+    let spacing = 36;
+    const offsets = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return [...this.parentElement!.children].indexOf(this) * spacing;
+    });
+    const list = (keys: string[]) => (
+      <div className="sbb">
+        <FlipList orderKey={keys.join("|")}>
+          {keys.map((key) => (
+            <div key={key} data-flip-key={key} />
+          ))}
+        </FlipList>
+      </div>
+    );
+    try {
+      const { container, rerender, unmount } = render(list(["a", "b", "c", "d"]));
+      rerender(list(["a", "b", "c", "d"]));
+      expect(offsets).not.toHaveBeenCalled();
+      vi.spyOn(container.querySelector(".sbb")!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 200, 32));
+      for (const node of container.querySelectorAll<HTMLElement>("[data-flip-key]")) {
+        vi.spyOn(node, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, node.offsetTop, 200, 32));
+      }
+      expect(pending.size).toBe(0);
+      rerender(list(["b", "a", "c", "d"]));
+      rerender(list(["b", "a", "d", "c"]));
+      expect(offsets).toHaveBeenCalledTimes(4);
+      expect(animate).not.toHaveBeenCalled();
+      layout();
+      expect(animate).toHaveBeenCalledTimes(2);
+      expect(animate).toHaveBeenCalledWith(
+        [{ transform: "translateY(36px)" }, { transform: "translateY(0)" }],
+        expect.anything(),
+      );
+      expect(animate).toHaveBeenCalledWith(
+        [{ transform: "translateY(-36px)" }, { transform: "translateY(0)" }],
+        expect.anything(),
+      );
+      // An expanded branch changes the pitch without changing order. A
+      // distant item must arrive by fading in, not obscure the old row.
+      spacing = 600;
+      animate.mockClear();
+      rerender(list(["a", "b", "d", "c"]));
+      layout();
+      expect(animate).toHaveBeenCalledTimes(1);
+      expect(animate).toHaveBeenCalledWith(
+        [{ opacity: 0 }, expect.objectContaining({ opacity: 0 }), { opacity: 1 }],
+        expect.anything(),
+      );
+      rerender(list(["b", "a", "d", "c"]));
+      expect(pending.size).toBe(1);
+      unmount();
+      expect(pending.size).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+      Element.prototype.animate = original;
+    }
+  });
+
+  it("limits short split focus rules to pane and draft controls during desktop text updates", () => {
+    const css = read("styles/mobile.css");
+    const split = css.split("@container split-panes (height < 136px) {")[1]?.split("\n}")[0];
+    expect(split).toContain(".composer:focus-within");
+    expect(split).not.toMatch(/>\s*:not\(/);
+  });
+
   it("keeps FlipList deltas scroll-invariant by measuring container-relative offsetTop", () => {
+    const { layout } = stubFlipLayout();
     const animateCalls: Array<{ key: string; keyframes: Keyframe[] }> = [];
     const origAnimate = Element.prototype.animate;
     Element.prototype.animate = function (this: Element, keyframes: Keyframe[] | PropertyIndexedKeyframes | null) {
@@ -135,15 +273,7 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
         }
       };
 
-      // Initial capture at scrollOffset = 0
       stubGeometry({ a: 0, b: 36 });
-      rerender(
-        <FlipList orderKey="a|b|init">
-          <div data-flip-key="a">A</div>
-          <div data-flip-key="b">B</div>
-        </FlipList>,
-      );
-      animateCalls.length = 0;
 
       // User scrolls sidebar 300px down, then only orderKey updates while item 'a' stays at offsetTop 0
       scrollOffset = 300;
@@ -154,9 +284,22 @@ describe("Files, Previews, and Shell UI jitter guards", () => {
           <div data-flip-key="b">B</div>
         </FlipList>,
       );
+      layout();
       // Scroll changed viewport rect by 300px, but offsetTop did not move -> ZERO bogus FLIP leap!
       expect(animateCalls).toHaveLength(0);
+
+      rerender(
+        <FlipList orderKey="b|a">
+          <div data-flip-key="b">B</div>
+          <div data-flip-key="a">A</div>
+        </FlipList>,
+      );
+      expect(animateCalls).toHaveLength(0);
+      stubGeometry({ b: 0, a: 36 });
+      layout();
+      expect(animateCalls.map((call) => call.key)).toEqual(["b", "a"]);
     } finally {
+      vi.unstubAllGlobals();
       Element.prototype.animate = origAnimate;
     }
   });
@@ -323,22 +466,25 @@ describe("Settings, Destinations, Companion & repo-wide visual stability guards"
     expect(Number.parseFloat(wShort)).toBeGreaterThanOrEqual(6.5);
   });
 
-  it("keeps Settings .set-save out of flow, stabilizes .sec-h, fixes .seg active tabs, and prevents cascade races", () => {
+  it("keeps Settings controls and section headers stable without transient save badges", () => {
     const base = read("styles/base.css");
     expect(base).toMatch(/\.seg\s+button\s*\{[\s\S]*?font-weight:\s*500;/);
     expect(base).toContain('.seg button:is([aria-pressed="true"], [aria-selected="true"], .on)');
     expect(base).toMatch(/\.dlg-b\s*\{[\s\S]*?overflow-x:\s*hidden;/);
 
     const settings = read("styles/settings.css");
-    expect(settings).toMatch(/\.set-row\s+\.ctl\s*>\s*\.set-save\s*\{[\s\S]*?position:\s*absolute;/);
+    expect(read("settings/controls.tsx")).not.toContain('t("set.saved")');
+    expect(settings).toMatch(/\.auth-relay-note\s*\{[^}]*color:\s*var\(--status-accepted\)/);
+    expect(read("settings/agents/AuthPtyView.tsx")).toContain('className="auth-relay-note" role="status"');
     expect(settings).toMatch(/\.set-section\s+\.sec-h\s*\{[\s\S]*?min-height:\s*26px;/);
-    expect(settings).not.toContain(".set-row:has(.ctl > :nth-child(2))");
-    expect(settings).toContain(".set-row:has(.ctl > :not(.set-save) ~ :not(.set-save))");
     expect(settings).toMatch(/\.set-veil\s+\.seg\s+button\s*\{[\s\S]*?font-weight:\s*500;/);
     expect(settings).toMatch(/\.kb-cap\.rec\s*\{[\s\S]*?min-height:\s*30px;/);
     expect(settings).toContain(".set-quiet-range");
 
     const settingsPages = read("styles/settings-pages.css");
+    for (const css of [settings, settingsPages, read("settings/typography.css")]) {
+      expect(css).not.toContain(".set-save");
+    }
     expect(settingsPages).not.toMatch(/^\.ag-toolbar\s*\{/m);
     expect(settingsPages).toMatch(/\.usage-chart-meta\s*\{[\s\S]*?min-height:\s*36px;/);
 

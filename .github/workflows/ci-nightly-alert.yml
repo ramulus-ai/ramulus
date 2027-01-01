@@ -2,15 +2,22 @@ name: Nightly CI Alert
 
 on:
   schedule:
-    - cron: "0 0,8,16 * * *"
+    # Inspect a full eight-hour slot plus 90 minutes for a late start to finish.
+    - cron: "53 4,12,20 * * *"
   workflow_run:
     workflows: ["Nightly", "Nightly Build"]
     types: [completed]
 
 permissions:
   actions: write
+  checks: read
   contents: read
   issues: write
+
+# Serialize issue updates without replacing pending completion events.
+concurrency:
+  group: nightly-ci-alert
+  queue: max
 
 jobs:
   notify:

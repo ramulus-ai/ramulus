@@ -1,8 +1,10 @@
 import type { DesktopTrayState } from "@ramulus/workbench-ui";
+import { type HTMLElement, Window } from "happy-dom";
 import { describe, expect, it, vi } from "vitest";
 import { buildTrayMenuTemplate, createDesktopTrayController } from "./tray.ts";
 import { buildTrayPanelHtml, createTrayPanelController } from "./tray-panel.ts";
 
+const panelEvents = vi.hoisted(() => ({ on: vi.fn(), removeListener: vi.fn() }));
 const createWindow = vi.hoisted(() => vi.fn<(options: unknown) => void>());
 const mockTheme = vi.hoisted(() => ({
   shouldUseDarkColors: false,
@@ -41,6 +43,7 @@ const mockTray = vi.hoisted(() => ({
 
 vi.mock("electron", () => ({
   app: {
+    ...panelEvents,
     dock: {
       setBadge: vi.fn(),
       bounce: vi.fn(),
@@ -256,6 +259,75 @@ describe("Desktop tray controller visual state", () => {
     expect(menu.at(-1)?.label).toBe("Quit Ramulus Nightly Desktop");
   });
 
+  it("closes just the alert options on an inside click and dismisses on the transparent edge", async () => {
+    const win = new Window();
+    try {
+      const { document } = win;
+      const html = buildTrayPanelHtml({ dark: false, nonce: "test", transparent: true });
+      const page = new win.DOMParser().parseFromString(html, "text/html");
+      const script = page.querySelector("script")!;
+      script.remove();
+      document.body.append(...page.body.children);
+      const close = vi.fn();
+      const dispatch = vi.fn();
+      Object.assign(win, { ramulusTrayPanel: { close, dispatch } });
+      new Function("window", "document", "requestAnimationFrame", script.textContent)(win, document, vi.fn());
+      const toggle = document.querySelector<HTMLElement>("#dnd-toggle")!;
+      toggle.click();
+      document.querySelector<HTMLElement>("#dnd-caption")!.click();
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      document.querySelector<HTMLElement>("#panel")!.click();
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(close).not.toHaveBeenCalled();
+      toggle.click();
+      document.querySelector<HTMLElement>("#btn-quick")!.click();
+      expect(dispatch).toHaveBeenCalledExactlyOnceWith({ kind: "quick-entry" });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      document.querySelector(".shell")!.dispatchEvent(new win.MouseEvent("click", { bubbles: true }));
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      await win.happyDOM.close();
+    }
+  });
+
+  it("cancels a pending reveal and observes focus changes only while open", () => {
+    mockTrayPanelWin.show.mockClear();
+    mockTrayPanelWin.hide.mockClear();
+    mockTrayPanelWin.webContents.isLoading.mockReturnValueOnce(true);
+    const panel = createTrayPanelController({
+      platform: "win32",
+      preloadPath: "/tmp/preload.cjs",
+      isQuitting: () => false,
+      onCommand: vi.fn(),
+    });
+    try {
+      panel.toggle();
+      const ready = mockTrayPanelWin.once.mock.calls.findLast(([name]) => name === "ready-to-show")![1];
+      panel.toggle();
+      ready();
+      expect(mockTrayPanelWin.show).not.toHaveBeenCalled();
+      expect(createWindow).toHaveBeenLastCalledWith(
+        expect.objectContaining({ transparent: true, backgroundColor: "#00000000" }),
+      );
+      panel.open();
+      expect(mockTrayPanelWin.show).toHaveBeenCalledOnce();
+      const focus = panelEvents.on.mock.calls.findLast(([name]) => name === "browser-window-focus")![1];
+      const ownWindow = mockTrayPanelWin.show.mock.contexts.at(-1);
+      mockTrayPanelWin.hide.mockClear();
+      focus({}, ownWindow);
+      expect(mockTrayPanelWin.hide).not.toHaveBeenCalled();
+      focus({}, { isFocused: () => false });
+      expect(mockTrayPanelWin.hide).not.toHaveBeenCalled();
+      focus({}, { isFocused: () => true });
+      expect(mockTrayPanelWin.hide).toHaveBeenCalledOnce();
+      expect(panelEvents.removeListener).toHaveBeenCalledWith("browser-window-focus", focus);
+      panel.toggle();
+      expect(mockTrayPanelWin.show).toHaveBeenCalledOnce();
+    } finally {
+      panel.dispose();
+    }
+  });
+
   it("sets skipTransformProcessType on macOS tray popover so Electron never hides the Dock icon", () => {
     mockTrayPanelWin.setVisibleOnAllWorkspaces.mockClear();
     const panel = createTrayPanelController({
@@ -313,7 +385,7 @@ describe("Desktop tray controller visual state", () => {
     });
     panel.updateState(makeState({ glass: 0 }), null);
     panel.open({ x: 1200, y: 0, width: 28, height: 24 });
-    panel.updateState(makeState(), null);
+    panel.updateState(makeState({ glass: 65 }), null);
     if (process.platform === "darwin") {
       expect(mockTrayPanelWin.setVibrancy).toHaveBeenLastCalledWith("under-window");
       expect(mockTrayPanelWin.setBackgroundColor).toHaveBeenLastCalledWith("#00000000");

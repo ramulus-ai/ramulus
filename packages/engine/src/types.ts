@@ -1,5 +1,8 @@
 // Shared internal and public types for @ramulus/engine.
-import type { AgentErrorCode, AuthSource, GenuiPublishInput, GenuiSurfaceMeta } from "@ramulus/core";
+import type { Api, Model } from "@earendil-works/pi-ai";
+import type { CodemodeStoreWrites } from "@earendil-works/pi-codemode";
+import type { DiscoveryNamespace } from "@earendil-works/pi-codemode/discovery";
+import type { AgentErrorCode, AuthSource, EffortDelivery, GenuiPublishInput, GenuiSurfaceMeta } from "@ramulus/core";
 
 export type EngineProviderKind = "anthropic" | "openai-compatible" | "gemini";
 
@@ -11,7 +14,15 @@ export interface EngineProviderConfig {
   source: AuthSource;
   apiKey: string;
   baseUrl: string;
+  openAiBaseUrlIsApiRoot?: boolean;
+  modelRoutes?: ReadonlyMap<string, EngineProviderConfig>;
+  catalogOnly?: boolean;
+  piModel?: Model<Api>;
   headers?: Record<string, string> | undefined;
+  /** Optional bounded output budget for direct provider calls. */
+  maxTokens?: number | undefined;
+  /** OpenAI-compatible gateways may use the legacy completion field name. */
+  openAiMaxTokensField?: "max_tokens" | "max_completion_tokens" | undefined;
   /** Optional static fallback model IDs if /models endpoint isn't available. */
   defaultModels?: string[] | undefined;
 }
@@ -48,10 +59,13 @@ export interface DirectComputerTransport {
 }
 
 export interface EngineAdapterOptions {
+  toolMode?: "codemode" | "direct";
+  codeModeStore?: "memory" | "session";
+  pi?: import("./pi.ts").PiImportOptions;
   /** Host-owned data directory where built-in engine sessions are persisted. */
   dataDir: string;
   /** Dynamic provider resolver (combines Host SecretVault, local services, and host env). */
-  resolveProviders: (env?: NodeJS.ProcessEnv) => Promise<EngineProviderConfig[]>;
+  resolveProviders?: (env?: NodeJS.ProcessEnv) => Promise<EngineProviderConfig[]>;
   env?: NodeJS.ProcessEnv | undefined;
   /** Optional hook invoked immediately before built-in tools mutate a file on disk. */
   onBeforeMutateFile?: ((absPath: string, ctx: EngineBeforeMutateContext) => Promise<void> | void) | undefined;
@@ -103,6 +117,7 @@ export type EngineMessage =
       images?: EngineImagePart[] | undefined;
       documents?: EngineDocumentPart[] | undefined;
       isCompactionSummary?: boolean | undefined;
+      codeState?: CodemodeStoreWrites;
       timestamp: number;
       turnIndex?: number | undefined;
     }
@@ -112,6 +127,7 @@ export type EngineMessage =
       reasoning?: string | undefined;
       /** Optional Anthropic extended-thinking block signature for multi-step tool-use replay. */
       reasoningSignature?: string | undefined;
+      responseReasoning?: ResponseReasoning;
       toolCalls?: EngineToolCall[] | undefined;
       timestamp: number;
       turnIndex?: number | undefined;
@@ -120,6 +136,7 @@ export type EngineMessage =
       role: "tool";
       toolCallId: string;
       name: string;
+      codeState?: CodemodeStoreWrites;
       content: string;
       isError?: boolean | undefined;
       /** Optional images returned by read_image or multimodal MCP tools. */
@@ -132,6 +149,7 @@ export interface EngineToolDefinition {
   name: string;
   description: string;
   inputSchema: Record<string, unknown>;
+  namespace?: DiscoveryNamespace;
 }
 
 export interface StreamTurnRequest {
@@ -144,6 +162,8 @@ export interface StreamTurnRequest {
   signal: AbortSignal;
   onTextDelta: (delta: string) => void;
   onReasoningDelta: (delta: string) => void;
+  /** Raw response bytes consumed from the provider stream. */
+  onBytes?: ((bytes: number) => void) | undefined;
   onRetry?:
     | ((info: {
         attempt: number;
@@ -158,12 +178,24 @@ export interface StreamTurnRequest {
   idleTimeoutMs?: number | undefined;
   /** Optional max transient retries before failing (default 2). */
   maxRetries?: number | undefined;
+  /** Prevent compatibility fallbacks from issuing a second provider request. */
+  singleRequest?: boolean | undefined;
+  /** Reject malformed or incomplete native Anthropic and Gemini text streams. */
+  requireCompleteText?: boolean | undefined;
+}
+
+interface ResponseReasoning {
+  provider: string;
+  model: string;
+  signatures: string[];
 }
 
 export interface StreamTurnResult {
+  effortDelivery?: EffortDelivery;
   text: string;
   reasoning: string;
   reasoningSignature?: string | undefined;
+  responseReasoning?: ResponseReasoning;
   toolCalls: EngineToolCall[];
   usage: {
     inputTokens: number;

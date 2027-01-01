@@ -28,16 +28,20 @@ import {
   deviceProofPayload,
   type HostEvent,
   type Item,
+  PluginAgentTools,
   type Receipt,
+  Routes,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RuntimeError } from "./application/agents/runtime.ts";
 import { executeCommand } from "./application/commands.ts";
 import { loadToken, SESSION_MAX_AGE } from "./auth.ts";
 import { type HostConfig, loadConfig } from "./config.ts";
+import { buildRedactedNotificationCopy } from "./connections/push.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createApp } from "./server.ts";
 import { type ControlledAdapter, createControlledAdapter, fullCaps } from "./testing/controlled-adapter.ts";
+import { deferredProvider } from "./testing/deferred-provider.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -273,9 +277,18 @@ describe("native user input", () => {
   it("handles message and nonblocking questions without pausing progress or displacing a blocking RPC", async () => {
     const { h, agentId, session, question, reply } = await start();
     expect(h.host.repo.agent(agentId)).toMatchObject({ state: "running", attention: null });
-    expect(h.host.repo.notifications({ unreadOnly: true })).toContainEqual(
-      expect.objectContaining({ kind: "agent.question", agentId, body: prompt.prompt, priority: "normal" }),
+    expect(question()?.questions).toEqual(request.questions);
+    const unread = h.host.repo.notifications({ unreadOnly: true });
+    expect(unread).toContainEqual(
+      expect.objectContaining({
+        kind: "agent.question",
+        agentId,
+        groupKey: `agent.question:${question()?.id}`,
+        priority: "normal",
+        ...buildRedactedNotificationCopy("agent.question"),
+      }),
     );
+    expect(JSON.stringify(unread)).not.toContain(prompt.prompt);
     expect(h.host.runtime.openRequestKind(agentId)).toBeNull();
     session.emit({
       type: "question.requested",
@@ -444,6 +457,16 @@ describe("native user input", () => {
 });
 
 describe("native session goals", () => {
+  function goalEvents(host: HostInstance, agentId: string) {
+    const rows = items(host, agentId);
+    return host.repo.turns(agentId).flatMap((turn) =>
+      rows
+        .filter((item) => item.turnId === turn.id)
+        .sort((a, b) => a.order - b.order)
+        .flatMap((item) => (item.kind === "note" && item.goalEvent ? [item.goalEvent] : [])),
+    );
+  }
+
   const input = {
     executor: "fake",
     model: null,
@@ -508,6 +531,7 @@ describe("native session goals", () => {
     await until(() => session.cancels === 1);
     expect(h.host.repo.turns(agentId)).toHaveLength(1);
     expect(session.sent).toHaveLength(0);
+    expect(goalEvents(h.host, agentId)).toEqual(kind === "pause" ? ["paused"] : []);
   });
 
   it("bounds a missing native start and restores the last confirmed goal after restart without replay", async () => {
@@ -524,6 +548,7 @@ describe("native session goals", () => {
     await h.host.close();
     const restarted = setup(h.dir, goalAdapter());
     expect(restarted.host.repo.agent(agentId)?.nativeGoal).toEqual(projection(nativeId));
+    expect(goalEvents(restarted.host, agentId)).toEqual([]);
     expect(restarted.adapter.sessions).toHaveLength(0);
     await restarted.host.executors.refresh();
     const cleared = await restarted.cmd(
@@ -634,6 +659,32 @@ describe("native session goals", () => {
     },
   );
 
+  it("records goal controls during a running turn without recording usage, refresh or automatic continuations", async () => {
+    const h = setup(undefined, goalAdapter());
+    const { workspaceId } = await ready(h);
+    const created = await h.cmd("agent.create", { ...input, mentions: [], workspaceId });
+    const agentId = created.result!.agentId!;
+    await until(() => h.host.repo.agent(agentId)?.nativeGoal?.status === "active");
+    const session = h.adapter.sessions[0]!;
+    const nativeId = session.nativeRef()!.nativeId;
+    expect(goalEvents(h.host, agentId)).toEqual([]);
+    session.emit({ type: "turn.nativeAnchor", nativeTurnId: "first", goalContinuation: true });
+    session.emit({ type: "goal.updated", nativeId, goal: { ...projection(nativeId), tokensUsed: 42 } });
+    await until(() => h.host.repo.agent(agentId)?.nativeGoal?.tokensUsed === 42);
+    for (const kind of ["refresh", "pause", "resume"] as const) {
+      expect((await h.cmd("agent.goal", { agentId, nativeId, action: { kind } })).status).toBe("accepted");
+      await until(() => h.host.repo.agent(agentId)?.nativeGoal?.status === (kind === "pause" ? "paused" : "active"));
+    }
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+    session.emit({ type: "turn.nativeAnchor", nativeTurnId: "auto", goalContinuation: true });
+    await until(() => h.host.repo.latestTurn(agentId)?.nativeTurnId === "auto");
+    expect(goalEvents(h.host, agentId)).toEqual(["started", "paused", "resumed"]);
+    expect(items(h.host, agentId).filter((i) => i.kind === "user_message")).toHaveLength(1);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+  });
+
   it("binds goal commands and events to the native thread and adopts continuations exactly once", async () => {
     const adapter = createControlledAdapter("fake", { ...fullCaps, goals: true });
     const start = adapter.start;
@@ -698,9 +749,11 @@ describe("native session goals", () => {
     await until(() => h.host.repo.agent(agentId)?.title === "after stale event");
     expect(h.host.repo.agent(agentId)?.nativeGoal?.status).toBe("paused");
     expect((await h.cmd("agent.goal", { agentId, nativeId, action: { kind: "resume" } })).status).toBe("accepted");
+    expect(goalEvents(h.host, agentId)).toEqual(["started", "paused"]);
     s.emit({ type: "turn.nativeAnchor", nativeTurnId: "continued", goalContinuation: true });
     await until(() => h.host.runtime.isActive(agentId));
     expect(h.host.repo.latestTurn(agentId)).toMatchObject({ index: 2, nativeTurnId: "continued" });
+    expect(goalEvents(h.host, agentId)).toEqual(["started", "paused", "resumed"]);
     s.emit({ type: "turn.done", status: "completed", message: null });
     await until(() => !h.host.runtime.isActive(agentId));
     expect(items(h.host, agentId).filter((i) => i.kind === "user_message")).toHaveLength(1);
@@ -802,6 +855,7 @@ describe("native session goals", () => {
       completedTurnId: resumedTurnId,
     });
     expect(actionsSeen).toEqual(["pause", "resume"]);
+    expect(goalEvents(h.host, agentId)).toEqual(["paused", "resumed"]);
   });
 });
 
@@ -847,6 +901,42 @@ describe("work model", () => {
     expect((await options("first", workspaceId, true, true)).status).toBe(200);
     expect(read).toHaveBeenCalledTimes(4);
   });
+
+  it.each(["m", null])(
+    "publishes an effort change to the anchored turn with model %s and keeps the next-turn preference",
+    async (model) => {
+      const adapter = createControlledAdapter();
+      const open = adapter.start;
+      const update = vi.fn(async () => "applied" as const);
+      adapter.start = async (options) => {
+        const session = await open(options);
+        session.updateTurnEffort = update;
+        return session;
+      };
+      const h = setup(undefined, adapter);
+      const { workspaceId } = await ready(h);
+      const created = await h.cmd("agent.create", {
+        workspaceId,
+        executor: "fake",
+        model,
+        effort: "low",
+        permissionMode: "ask",
+        parentId: null,
+        text: "Start",
+        mentions: [],
+      });
+      const agentId = created.result?.agentId ?? "";
+      const first = await adapter.waitForSend(1);
+      first.emit({ type: "turn.nativeAnchor", nativeTurnId: "native-1" });
+      await until(() => h.host.repo.latestTurn(agentId)?.nativeTurnId === "native-1");
+      const receipt = await h.cmd("agent.configure", { agentId, model, effort: "high", permissionMode: "ask" });
+      expect(receipt.result?.effortEffect).toBe("applied");
+      expect(update).toHaveBeenCalledExactlyOnceWith("native-1", "high");
+      expect(h.host.repo.agent(agentId)).toMatchObject({ model, effort: "high" });
+      await h.cmd("agent.configure", { agentId, model: "other", effort: "low", permissionMode: "ask" });
+      expect(update).toHaveBeenCalledTimes(1);
+    },
+  );
 
   it.each([true, false])(
     "applies model configuration at the next turn boundary (native update %s)",
@@ -1052,6 +1142,59 @@ describe("work model", () => {
 });
 
 describe("agent runtime", () => {
+  it("refreshes bounded plugin hints for ordinary turns and skips fenced origins", async () => {
+    const h = setup();
+    const { workspaceId } = await ready(h);
+    const hints = vi.fn((_agent, prompt: string) => `hint-${prompt}`);
+    h.host.runtime.attachPluginActionHints(hints);
+    const created = await h.cmd("agent.create", {
+      workspaceId,
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "full",
+      parentId: null,
+      text: "first",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await h.adapter.waitForSend(1);
+    expect(session.sent[0]?.text).toContain("<ramulus-plugin-action-hints>");
+    expect(session.sent[0]?.text).toContain("hint-first");
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    expect((await h.cmd("agent.send", { agentId, text: "second", mode: "queue", mentions: [] })).status).toBe(
+      "accepted",
+    );
+    await h.adapter.waitForSend(1, 2);
+    expect(session.sent[1]?.text).toContain("hint-second");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    h.host.runtime.startTurn(agentId, { text: "scheduled", mentions: [] }, { origin: "schedule" });
+    await h.adapter.waitForSend(1, 3);
+    expect(session.sent[2]?.text).toBe("scheduled");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    h.host.repo.write(() => {
+      const current = h.host.repo.agent(agentId)!;
+      h.host.repo.saveAgent({
+        ...current,
+        scopeFence: { kind: "spec", specId: null, allowCodeWrite: false },
+      });
+    });
+    h.host.runtime.startTurn(agentId, { text: "fenced", mentions: [] });
+    await h.adapter.waitForSend(1, 4);
+    expect(session.sent[3]?.text).toBe("fenced");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+  });
+
   it("streams a turn into persisted items", async () => {
     const h = setup();
     const { workspaceId } = await ready(h);
@@ -1442,8 +1585,7 @@ describe("agent runtime", () => {
 });
 
 describe("send receipt replay", () => {
-  async function running() {
-    const h = setup();
+  async function createConversation(h: ReturnType<typeof setup>) {
     const { workspaceId } = await ready(h);
     const created = await h.cmd("agent.create", {
       workspaceId,
@@ -1455,10 +1597,107 @@ describe("send receipt replay", () => {
       text: "initial",
       mentions: [],
     });
-    const agentId = created.result!.agentId!;
+    return created.result!.agentId!;
+  }
+
+  async function running() {
+    const h = setup();
+    const agentId = await createConversation(h);
     const session = await h.adapter.waitForSend(1);
     return { h, agentId, session, input: { agentId, text: "Follow up", mentions: [] } };
   }
+
+  async function starting() {
+    const h = setup();
+    const opening = deferredProvider<void>();
+    const start = h.adapter.start.bind(h.adapter);
+    vi.spyOn(h.adapter, "start").mockImplementationOnce(async (options) => {
+      await opening.promise;
+      return start(options);
+    });
+    const agentId = await createConversation(h);
+    return { h, agentId, opening };
+  }
+
+  it("holds a steer during startup and delivers it once to the opening turn, leaving Queue alone", async () => {
+    const { h, agentId, opening } = await starting();
+    const turnId = h.host.runtime.activeTurnId(agentId);
+    const send = () => h.cmd("agent.send", { agentId, text: "Correct this", mentions: [], mode: "steer" }, "early");
+    try {
+      expect(turnId).toBeTruthy();
+      const receipt = await send();
+      expect(receipt.status, receipt.error?.message).toBe("accepted");
+      expect(await send()).toEqual(receipt);
+      await h.cmd("agent.send", { agentId, text: "Later", mentions: [], mode: "queue" });
+      expect(h.host.repo.pendingFollowUps(agentId)).toMatchObject([
+        { id: receipt.result?.followUpId, text: "Correct this", afterTurnId: turnId },
+        { text: "Later", afterTurnId: turnId },
+      ]);
+      expect(h.adapter.sessions).toHaveLength(0);
+    } finally {
+      opening.resolve();
+    }
+    await until(() => h.host.repo.pendingFollowUps(agentId).length === 1);
+    const session = await h.adapter.waitForSend(1);
+    expect(await send()).toEqual(h.host.repo.receipt("early"));
+    expect(session.steered).toEqual([{ text: "Correct this", mentions: [] }]);
+    expect(h.host.repo.pendingFollowUps(agentId)[0]?.text).toBe("Later");
+    expect(items(h.host, agentId).filter((item) => item.kind === "user_message")).toMatchObject([
+      { turnId, text: "initial" },
+      { turnId, text: "Correct this" },
+    ]);
+  });
+
+  it("keeps a startup steer paused after stop and restart, even on command replay", async () => {
+    const { h, agentId, opening } = await starting();
+    const input = { agentId, text: "Hold this", mentions: [], mode: "steer" as const };
+    const receipt = await h.cmd("agent.send", input, "held");
+    try {
+      expect(receipt.result?.followUpId).toBeTruthy();
+      expect((await h.cmd("agent.stop", { agentId })).status).toBe("accepted");
+    } finally {
+      opening.resolve();
+    }
+    await until(() => !h.host.runtime.isStarting(agentId));
+    expect(h.adapter.sessions.flatMap((session) => session.steered)).toEqual([]);
+    await h.host.close();
+    const reopened = setup(h.dir);
+    expect(await reopened.cmd("agent.send", input, "held")).toEqual(receipt);
+    expect(reopened.host.repo.pendingFollowUps(agentId)).toMatchObject([
+      { id: receipt.result?.followUpId, text: "Hold this", afterTurnId: null },
+    ]);
+    expect(reopened.host.repo.turns(agentId)).toMatchObject([{ status: "interrupted" }]);
+  });
+
+  it("waits for native acceptance and respects withdrawals while the first send is in flight", async () => {
+    const h = setup();
+    const accepted = deferredProvider<void>();
+    const start = h.adapter.start.bind(h.adapter);
+    vi.spyOn(h.adapter, "start").mockImplementationOnce(async (options) => {
+      const session = await start(options);
+      const send = session.send.bind(session);
+      session.send = async (input) => {
+        await send(input);
+        await accepted.promise;
+      };
+      return session;
+    });
+    const agentId = await createConversation(h);
+    const session = await h.adapter.waitForSend(1);
+    const steer = (text: string) => h.cmd("agent.send", { agentId, text, mentions: [], mode: "steer" });
+    try {
+      const first = await steer("Discard");
+      const second = await steer("Keep");
+      expect(session.steered).toEqual([]);
+      expect(second.result?.followUpId).toBeTruthy();
+      const withdrawn = await h.cmd("agent.followUp.withdraw", { agentId, itemId: first.result!.followUpId! });
+      expect(withdrawn.status).toBe("accepted");
+    } finally {
+      accepted.resolve();
+    }
+    await until(() => h.host.repo.pendingFollowUps(agentId).length === 0);
+    expect(session.steered).toEqual([{ text: "Keep", mentions: [] }]);
+  });
 
   it("replays a queue receipt once and rejects a changed payload", async () => {
     const { h, input } = await running();
@@ -1597,6 +1836,90 @@ describe("http", () => {
     ).toBe(403);
   });
 
+  it("binds native plugin tool discovery to the live Agent session", async () => {
+    const h = setup();
+    const { workspaceId } = await ready(h);
+    const created = await h.cmd("agent.create", {
+      workspaceId,
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "full",
+      parentId: null,
+      text: "Discover plugin tools",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    expect(agentId).toBeTruthy();
+    await h.adapter.waitForSend(1);
+    const token = h.host.agentAccess.issueSessionToken(agentId);
+    expect(token).toBeTruthy();
+    const app = createApp(h.host);
+    const request = (authorization?: string, flags = "") =>
+      app.fetch(
+        new Request(`http://127.0.0.1${Routes.pluginTools}?workspaceId=${encodeURIComponent(workspaceId)}${flags}`, {
+          headers: authorization ? { authorization } : {},
+        }),
+        { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
+      );
+    expect((await request()).status).toBe(401);
+    expect((await request(`Bearer ${token}`)).status).toBe(401);
+    const auth = `Ramulus-Agent ${token}`;
+    const response = await request(auth);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const tools = PluginAgentTools.parse(await response.json());
+    expect(tools).toContainEqual(
+      expect.objectContaining({
+        workspaceId,
+        command: expect.objectContaining({ type: "plugin.invoke", actionId: "open" }),
+      }),
+    );
+    expect(tools.every((tool) => !("examples" in tool))).toBe(true);
+    const documented = PluginAgentTools.parse(await (await request(auth, "&actionDocs=1")).json());
+    expect(documented.find((tool) => tool.actionId === "count")).toMatchObject({
+      description: expect.stringContaining("staged"),
+      examples: [{ input: { staged: true } }],
+    });
+    h.host.agentAccess.revokeSession(agentId);
+    expect((await request(auth)).status).toBe(401);
+  });
+
+  it("retires only active browser listeners at absolute expiry without extending the session", () => {
+    const { auth } = setup().host;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const now = Date.now();
+      const start = now - SESSION_MAX_AGE * 1000 + 1000;
+      const cookie = auth.redeem(auth.createPairCode(start)!.code, start)!;
+      const verification = auth.verifySession(cookie);
+      if (!verification.ok) throw Error("Expected a new browser session");
+      const { idHash } = verification;
+      const detached = vi.fn();
+      const stop = vi.fn();
+      const detach = auth.watchBrowserSession(idHash, detached);
+      auth.watchBrowserSession(idHash, () => {
+        throw Error("observer failed");
+      });
+      auth.watchBrowserSession(idHash, stop);
+      detach();
+      vi.advanceTimersByTime(999);
+      expect(auth.checkSession(cookie)).toBe(true);
+      expect(stop).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(detached).not.toHaveBeenCalled();
+      expect(auth.checkSession(cookie)).toBe(false);
+      const late = vi.fn();
+      auth.watchBrowserSession(idHash, late);
+      expect(late).toHaveBeenCalledTimes(1);
+      auth.logoutSession(cookie);
+      expect(stop).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("expires pairing codes and browser sessions at their advertised deadlines", () => {
     const { auth } = setup().host;
     const now = Date.now();
@@ -1649,6 +1972,60 @@ describe("http", () => {
     await reader.cancel();
     expect(text).toContain("event: host");
     expect((await app.request("/api/events?since=999999", { headers: auth })).status).toBe(410);
+  });
+
+  it("streams only live workspace file invalidations for the selected workspace", async () => {
+    const h = setup();
+    const { projectId, workspaceId } = await ready(h);
+    const otherPath = join(h.dir, "other-repo");
+    mkdirSync(otherPath);
+    writeFileSync(join(otherPath, "other.ts"), "export const other = true;\n");
+    const other = await h.cmd("workspace.add", { projectId, path: otherPath, name: "Other" });
+    const otherWorkspaceId = other.result?.workspaceId ?? "";
+    expect(otherWorkspaceId).toBeTruthy();
+
+    const app = createApp(h.host);
+    const auth = { authorization: `Bearer ${h.host.token}` };
+    const ctrl = new AbortController();
+    const res = await app.request(
+      `/api/events?workspaceFiles=1&workspaceId=${encodeURIComponent(workspaceId)}&streamId=workspace-files-test`,
+      { headers: auth, signal: ctrl.signal },
+    );
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    if (!res.body) throw new Error("Missing workspace file SSE body");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+
+    h.host.repo.delta({
+      type: "workspace.changes.dirty",
+      workspaceId: otherWorkspaceId,
+      reason: "fs",
+      paths: ["other.ts"],
+      at: Date.now(),
+    });
+    h.host.repo.delta({
+      type: "workspace.changes.dirty",
+      workspaceId,
+      reason: "fs",
+      paths: ["README.md"],
+      at: Date.now(),
+    });
+
+    let text = "";
+    const deadline = Date.now() + 2000;
+    while (!text.includes('"paths":["README.md"]')) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for workspace file event");
+      const next = await reader.read();
+      if (next.done) break;
+      text += decoder.decode(next.value, { stream: true });
+    }
+    ctrl.abort();
+    await reader.cancel();
+
+    expect(text).toContain("event: workspace");
+    expect(text).toContain(`"workspaceId":"${workspaceId}"`);
+    expect(text).not.toContain(`"workspaceId":"${otherWorkspaceId}"`);
+    expect(text).not.toContain("event: host");
   });
 
   it("keeps HEAD passive and unsubscribes after a Node HTTP disconnect", async () => {
@@ -1955,11 +2332,18 @@ exit 7
     mkdirSync(join(dist, "assets"), { recursive: true });
     writeFileSync(join(dist, "index.html"), "<main>Ramulus</main>");
     writeFileSync(join(dist, "assets", "app.js"), "export {};");
+    writeFileSync(join(dist, "robots.txt"), "User-agent: *");
     writeFileSync(join(dist, "manifest.webmanifest"), '{"name":"Ramulus"}');
     writeFileSync(join(dist, "apple-touch-icon.png"), Buffer.from([0x89, 0x50, 0x4e, 0x47]));
     writeFileSync(join(dist, "favicon.ico"), Buffer.from([0x00, 0x00, 0x01, 0x00]));
     const fallbackPaths = ["/", "/pair", "/pair/host.local", "/workbench/deep-link"];
-    const missingAssetPaths = ["/assets/missing.js", "/assets/DocumentPreview-DU-pBqmP.js", "/assets/", "/missing.css"];
+    const missingAssetPaths = [
+      "/assets/missing.js",
+      "/assets/DocumentPreview-DU-pBqmP.js",
+      "/assets/",
+      "/missing.css",
+      "/missing.txt",
+    ];
     if (process.platform !== "win32") {
       const marker = join(h.dir, "marker.js");
       writeFileSync(marker, "outside the build");
@@ -1985,6 +2369,9 @@ exit 7
     expect(plain.headers.has("content-encoding")).toBe(false);
     expect(plain.headers.get("content-length")).toBe(String(large.length));
     expect(Buffer.from(await plain.arrayBuffer()).equals(large)).toBe(true);
+    const robots = await app.request("/robots.txt");
+    expect(robots.headers.get("content-type")).toContain("text/plain");
+    expect(await robots.text()).toBe("User-agent: *");
     const manifest = await app.request("/manifest.webmanifest");
     expect(manifest.status).toBe(200);
     expect(manifest.headers.get("content-type")).toContain("application/manifest+json");
@@ -1999,6 +2386,7 @@ exit 7
       const page = await app.request(path);
       expect(page.status).toBe(200);
       expect(page.headers.get("cache-control")).toBe("no-cache");
+      expect(page.headers.get("x-robots-tag")).toContain("noindex");
       expect(await page.text()).toBe("<main>Ramulus</main>");
     }
     for (const path of missingAssetPaths) {

@@ -19,14 +19,6 @@
     border-color var(--motion-surface) var(--ease-standard);
 }
 
-/* Stack concentrically above another above-composer shelf (goal preview, auto-resume, etc.). */
-.plan-dock:has(+ :is(.goal-dock, .goal-shortcuts, .queue-strip, .auto-resume-bar, .outbox-bar)) {
-  margin: 0 24px -10px;
-  padding-bottom: 10px;
-  border-bottom: 0;
-  border-radius: var(--radius-control) var(--radius-control) 0 0;
-}
-
 /* Tuck cleanly above a native subagent's managed footer card. */
 .plan-dock[data-embedded="true"] {
   margin: 0 16px -12px;
@@ -35,15 +27,9 @@
   border-radius: var(--radius-menu) var(--radius-menu) 0 0;
 }
 
-:root[data-appearance="dark"] .plan-dock {
+:where(:root[data-appearance="dark"]) .plan-dock {
   --plan-bg: color-mix(in oklab, var(--text) 3.5%, var(--raised));
   border-color: color-mix(in oklab, var(--border) 92%, transparent);
-}
-
-:root[data-tier="mobile"]
-  .plan-dock:has(+ :is(.goal-dock, .goal-shortcuts, .queue-strip, .auto-resume-bar, .outbox-bar)) {
-  margin: 0 16px -8px;
-  padding-bottom: 8px;
 }
 
 .plan-dock[data-complete="true"] {
@@ -123,6 +109,7 @@
 }
 
 .plan-dock-progress {
+  --action-pitch: calc(var(--shelf-action) + var(--shelf-action-gap));
   width: 44px;
   height: 3px;
   border-radius: var(--radius-pill);
@@ -162,6 +149,7 @@
 
 .plan-dock-chev-slot {
   display: inline-grid;
+  order: 2;
   place-items: center;
   flex: none;
   width: var(--shelf-action, 28px);
@@ -218,15 +206,21 @@
    bar so step count still lines up with elapsed time. */
 @container plan-dock (width > 680px) {
   .goal-dock:has(.goal-icon-btn:nth-child(2)) + .plan-dock .plan-dock-progress {
-    --action-pitch: calc(var(--shelf-action) + var(--shelf-action-gap));
     order: 1;
     width: calc(var(--action-pitch) - var(--shelf-gap));
   }
   .goal-dock:has(.goal-icon-btn:nth-child(3)) + .plan-dock .plan-dock-progress {
     width: calc(2 * var(--action-pitch) - var(--shelf-gap));
   }
-  .plan-dock-chev-slot {
-    order: 2;
+}
+
+/* Compact goals keep a second action when Clear follows the toggle or editor.
+   Below the timer breakpoint, leave the space to the step text. */
+@container plan-dock (280px < width <= 680px) {
+  .goal-dock:has(.goal-icon-btn + [data-goal-action="clear"]) + .plan-dock .plan-dock-progress {
+    display: block;
+    order: 1;
+    width: calc(var(--action-pitch) - var(--shelf-gap));
   }
 }
 

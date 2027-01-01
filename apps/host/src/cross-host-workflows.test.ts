@@ -13,7 +13,11 @@ import { serve } from "@hono/node-server";
 import {
   buildCompositeProjects,
   createHostClient,
+  defaultRouteFetch,
   encodeHostInvitation,
+  inspectHostInvitation,
+  prepareDeviceRedemption,
+  redeemHostInvitation,
   suggestCompositeProjectLinks,
 } from "@ramulus/client";
 import { AgentReport, Assignment, type CommandInput } from "@ramulus/core";
@@ -156,7 +160,26 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
       updatedAt: 1,
       completedAt: null,
     });
-    host.repo.write(() => host.repo.saveAssignment(assignment));
+    host.repo.write(() => {
+      host.repo.savePeerHost({
+        hostId: peer.hostId,
+        dataEpoch: peer.dataEpoch,
+        alias: "Worker",
+        name: "Worker",
+        paired: true,
+        enabled: true,
+        connection: "live",
+        activeRoute: null,
+        paths: ["lan"],
+        capabilities: ["read", "dispatch"],
+        scope: "all_workspaces",
+        allowedWorkspaceIds: [],
+        expiresAt: Date.now() + 60_000,
+        capacity: null,
+        error: null,
+      });
+      host.repo.saveAssignment(assignment);
+    });
     const report = AgentReport.parse({
       id: "late",
       coordinationId: assignment.coordinationId,
@@ -177,6 +200,137 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
     expect(host.repo.assignment(assignment.id)).toMatchObject({ status: "running", latestReportId: null });
     expect(fetchReports).toHaveBeenCalledTimes(1);
   });
+
+  it("checks the live destination dispatch grant on each delegated plugin request", async () => {
+    const source = await startRealHost("Source");
+    const destination = await startRealHost("Destination");
+    const { host, origin, workspaceId } = destination;
+    const otherRoot = join(destination.dir, "other");
+    initGitRepo(otherRoot);
+    const other = (
+      await destination.client.command("workspace.add", {
+        path: otherRoot,
+        projectId: null,
+        name: "other",
+      })
+    ).result!.workspaceId!;
+    const invite = await destination.client.deviceAccess!.invite({
+      lanOrigin: origin,
+      capabilities: ["read", "operate", "dispatch"],
+      scope: "selected_workspaces",
+      workspaceIds: [workspaceId, other],
+      agentDispatchWorkspaceIds: [workspaceId],
+    });
+    const reviewed = await inspectHostInvitation(invite, defaultRouteFetch);
+    const input = await prepareDeviceRedemption(reviewed, "Source device");
+    const binding = await redeemHostInvitation(invite, input, defaultRouteFetch, undefined, "Destination");
+    await source.client.hostConnections!.update((current) => ({ ...current, hosts: [{ binding, enabled: true }] }));
+    const { grant } = binding;
+    const remote = source.host.peers.clientForPeer(host.hostId)!;
+    const { receipt } = await source.host.peers.dispatchRemoteAgent(host.hostId, "delegated-worker", {
+      workspaceId,
+      executor: "fake",
+      permissionMode: "ask",
+      coordinationId: "remote-coordination",
+      assignmentId: "remote-assignment",
+      model: null,
+      effort: null,
+      parentId: null,
+      text: "Review this workspace",
+      mentions: [],
+    });
+    expect(receipt.status, receipt.error?.message).toBe("accepted");
+    const agentId = receipt.result!.agentId!;
+    // A dispatch receipt can precede account admission. Surface a rejection before waiting for a send.
+    await expect
+      .poll(
+        () => {
+          const turn = host.repo.latestTurn(agentId);
+          if (turn?.status === "failed") return turn.message ?? "failed";
+          return destination.adapter.sessions[0]?.sent.length;
+        },
+        { timeout: 8000 },
+      )
+      .toBe(1);
+    const agent = createHostClient({
+      baseUrl: origin,
+      agentToken: host.agentAccess.issueSessionToken(agentId),
+      retryDelaysMs: [],
+    });
+    const plugins = agent.plugins!;
+    const available = async () => {
+      expect(await plugins.list(workspaceId)).toMatchObject({
+        canManage: false,
+        items: [{ installationId: "builtin-changes-ranking", actions: ["open"] }],
+      });
+    };
+    await available();
+    // An old preview Host recorded the grant but not the admission path.
+    // Keeping operate enabled must not implicitly authorize such a turn.
+    const record = host.repo.plugins.record(workspaceId, "agentSource", agentId)!;
+    expect(record.data).toMatchObject({ authority: grant.id, deviceInput: "dispatch" });
+    const turn = host.repo.latestTurn(agentId)!.id;
+    host.repo.write(() => host.repo.plugins.saveRecord({ ...record, data: { authority: grant.id, turn } }));
+    await expect(plugins.list(workspaceId)).rejects.toThrow();
+    host.repo.write(() => host.repo.plugins.saveRecord(record));
+    await available();
+    await expect(plugins.list(other)).rejects.toThrow();
+    expect((await agent.command("plugin.draft.create", { workspaceId, title: "Private" })).error?.code).toBe(
+      "permission_denied",
+    );
+    const invoke = {
+      workspaceId,
+      installationId: "builtin-changes-ranking",
+      actionId: "open",
+      generation: 1,
+      input: {},
+      resourceRefs: [],
+    };
+    const opened = await agent.command("plugin.invoke", invoke);
+    const runId = opened.result!.runId!;
+    await expect.poll(async () => (await plugins.run(workspaceId, runId)).status, { timeout: 8000 }).toBe("succeeded");
+    await expect(remote.plugins!.run(workspaceId, runId)).rejects.toThrow();
+    const stream = plugins.events(workspaceId, (await plugins.list(workspaceId)).seq, AbortSignal.timeout(8000));
+    await stream.next();
+    const closing = stream.next();
+    // General device operation survives this change, but the assignment no longer has its destination.
+    expect(
+      host.devices.updateGrant(grant.id, {
+        capabilities: ["read", "operate", "dispatch"],
+        agentDispatchWorkspaceIds: [other],
+      }),
+    ).toBeTruthy();
+    expect((await closing).done).toBe(true);
+    expect(host.pluginService.activeResources()).toMatchObject({ views: 0, jobs: 0, sourceWatches: 0 });
+    await expect(plugins.list(workspaceId)).rejects.toThrow();
+    expect(await agent.getReceipt!(opened.commandId)).toBeNull();
+    expect((await agent.command("plugin.invoke", invoke)).error?.code).toBe("permission_denied");
+    expect((await remote.plugins!.list(workspaceId)).canManage).toBe(false);
+    expect(host.devices.updateGrant(grant.id, { capabilities: ["read", "operate"] })).toBeTruthy();
+    await expect(plugins.list(workspaceId)).rejects.toThrow();
+    // A dispatch grant on its own may use the same read-only builtin, never an old lease.
+    expect(
+      host.devices.updateGrant(grant.id, {
+        capabilities: ["read", "dispatch"],
+        agentDispatchWorkspaceIds: [workspaceId],
+      }),
+    ).toBeTruthy();
+    await available();
+    await expect(plugins.run(workspaceId, runId)).rejects.toThrow();
+    expect(host.devices.updateGrant(grant.id, { capabilities: ["read", "operate", "dispatch"] })).toBeTruthy();
+    expect(
+      (await remote.command("agent.send", { agentId, text: "Narrow further", mentions: [], mode: "steer" })).status,
+    ).toBe("accepted");
+    await available();
+    // The same grant steered an active assignment. It must still satisfy both permissions.
+    expect(host.devices.updateGrant(grant.id, { capabilities: ["read", "dispatch"] })).toBeTruthy();
+    await expect(plugins.list(workspaceId)).rejects.toThrow();
+    expect(host.devices.updateGrant(grant.id, { capabilities: ["read", "operate"] })).toBeTruthy();
+    await expect(plugins.list(workspaceId)).rejects.toThrow();
+    expect(host.devices.revoke(grant.id)).toBe(true);
+    await expect(remote.plugins!.list(workspaceId)).rejects.toThrow();
+    expect((await destination.client.plugins!.list(workspaceId)).canManage).toBe(true);
+  }, 30000);
 
   it("supports capacity limits, ranked recommendations, CompositeProject link suggestions, remote worktree delegation, report/attention reverse sync, cancel, retry, and live reconcile", async () => {
     const hostA = await startRealHost("Mac-Alpha", "https://github.com/acme/ramulus-app.git");

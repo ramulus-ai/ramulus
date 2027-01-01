@@ -59,10 +59,13 @@ pub fn register_browser_tools(engine: &Arc<BrowserEngine>, registry: &mut ToolRe
 
 // ── Shared helpers ───────────────────────────────────────────────────────────
 
-const DOM_CLICK_READBACK: &str = r#"function() {
+const DOM_CLICK_READBACK: &str = r#"function(key, lifetime) {
   const bounded = value => typeof value === 'string' ? value.slice(0, 512) : null;
   const attr = name => bounded(this.getAttribute(name));
-  return {
+  // A click can focus an autofilled input. Keep its secret in the page even
+  // when the click is unrelated to typing.
+  const password = this.tagName === 'INPUT' && String(this.type).toLowerCase() === 'password';
+  const state = {
     ariaPressed: attr('aria-pressed'),
     ariaSelected: attr('aria-selected'),
     ariaChecked: attr('aria-checked'),
@@ -71,12 +74,35 @@ const DOM_CLICK_READBACK: &str = r#"function() {
     ariaDisabled: attr('aria-disabled'),
     disabled: 'disabled' in this ? Boolean(this.disabled) : null,
     checked: 'checked' in this ? Boolean(this.checked) : null,
-    value: 'value' in this ? bounded(String(this.value)) : null,
-    innerText: bounded(this.innerText),
-    href: this.ownerDocument && this.ownerDocument.location
-      ? bounded(this.ownerDocument.location.href)
-      : null
+    value: !password && 'value' in this ? bounded(String(this.value)) : null,
+    innerText: password ? null : bounded(this.innerText)
   };
+  const doc = this.ownerDocument;
+  const href = doc && doc.location ? bounded(doc.location.href) : null;
+  // Keep each click independent without a remote CDP handle or an extra
+  // round trip. A non-enumerable JS property generates no DOM mutation.
+  if (lifetime) {
+    try {
+      const view = doc.defaultView;
+      const watch = { mutated: false };
+      const observer = new view.MutationObserver(() => {
+        watch.mutated = true;
+        observer.disconnect();
+      });
+      // Also clean up on quiet pages, dialogs and interrupted dispatch.
+      view.setTimeout(() => {
+        observer.disconnect();
+        delete this[key];
+      }, lifetime);
+      Object.defineProperty(this, key, { value: watch, configurable: true });
+      for (const scope of new Set([doc, this.getRootNode()])) {
+        observer.observe(scope, {
+          subtree: true, childList: true, attributes: true, characterData: true
+        });
+      }
+    } catch (_) { /* Target readback still works without a watch. */ }
+  }
+  return { state, href, mutated: Boolean(this[key]?.mutated) };
 }"#;
 
 const DOM_CLICK_READBACK_DEADLINE: Duration = Duration::from_millis(400);
@@ -94,8 +120,28 @@ struct DomClickObservation {
     page_changed: bool,
 }
 
-async fn read_dom_click_state(conn: &CdpConnection, cdp: &str, object_id: &str, budget: Duration) -> Option<Value> {
-    tokio::time::timeout(
+struct DomClickRead {
+    state: Value,
+    href: Value,
+    page_mutated: bool,
+}
+
+async fn read_dom_click_state(
+    conn: &CdpConnection,
+    cdp: &str,
+    object_id: &str,
+    key: &str,
+    baseline: bool,
+) -> Option<DomClickRead> {
+    let (budget, lifetime) = if baseline {
+        (
+            DOM_CLICK_BASELINE_DEADLINE,
+            (DOM_CLICK_BASELINE_DEADLINE + DOM_CLICK_READBACK_DEADLINE).as_millis(),
+        )
+    } else {
+        (DOM_CLICK_READBACK_DEADLINE, 0)
+    };
+    let reply = tokio::time::timeout(
         budget,
         conn.call(
             Some(cdp),
@@ -103,29 +149,28 @@ async fn read_dom_click_state(conn: &CdpConnection, cdp: &str, object_id: &str, 
             json!({
                 "objectId": object_id,
                 "functionDeclaration": DOM_CLICK_READBACK,
+                "arguments": [{ "value": key }, { "value": lifetime }],
                 "returnByValue": true,
             }),
         ),
     )
     .await
-    .ok()
-    .and_then(Result::ok)
-    .and_then(|reply| reply.pointer("/result/value").cloned())
-    .filter(Value::is_object)
-}
-
-fn dom_click_state_changed(before: &Value, after: &Value) -> bool {
-    before
-        .as_object()
-        .zip(after.as_object())
-        .is_some_and(|(before, after)| before != after)
+    .ok()?
+    .ok()?;
+    let value = reply.pointer("/result/value")?;
+    Some(DomClickRead {
+        state: value.get("state").filter(|state| state.is_object())?.clone(),
+        href: value["href"].clone(),
+        page_mutated: value["mutated"].as_bool().unwrap_or(false),
+    })
 }
 
 async fn observe_dom_click(
     conn: &CdpConnection,
     cdp: &str,
     object_id: &str,
-    before: Option<Value>,
+    key: &str,
+    before: Option<DomClickRead>,
 ) -> DomClickObservation {
     let Some(before) = before else {
         return DomClickObservation {
@@ -147,10 +192,17 @@ async fn observe_dom_click(
         // keeps a full budget. Clipping an in-flight read to the window's
         // remainder reported a slow-but-answering page as "readback
         // unavailable" instead of "state unchanged".
-        if let Some(after) = read_dom_click_state(conn, cdp, object_id, DOM_CLICK_READBACK_DEADLINE).await {
-            if dom_click_state_changed(&before, &after) {
+        if let Some(after) = read_dom_click_state(conn, cdp, object_id, key, false).await {
+            // A document change can be unrelated to dispatch. It ends
+            // polling but only target evidence confirms in this fallback.
+            let changed = before.state != after.state;
+            if changed || after.page_mutated || before.href != after.href {
                 return DomClickObservation {
-                    effect: effect_from_value_readback(true, true, true),
+                    effect: if changed {
+                        ActionEffect::Confirmed
+                    } else {
+                        ActionEffect::Unverifiable
+                    },
                     readback_available: true,
                     page_changed: false,
                 };
@@ -1715,7 +1767,8 @@ impl BrowserClickTool {
                     .visualize_browser_action(&session, &validated, cdp, x, y, BrowserVisualActionKind::Click)
                     .await;
             }
-            let before = read_dom_click_state(conn, cdp, &object_id, DOM_CLICK_BASELINE_DEADLINE).await;
+            let key = uuid::Uuid::new_v4().to_string();
+            let before = read_dom_click_state(conn, cdp, &object_id, &key, true).await;
             let click = conn.call(
                 Some(cdp),
                 "Runtime.callFunctionOn",
@@ -1746,7 +1799,7 @@ impl BrowserClickTool {
                             page_changed,
                         }
                     } else {
-                        observe_dom_click(conn, cdp, &object_id, before).await
+                        observe_dom_click(conn, cdp, &object_id, &key, before).await
                     };
                     let text = match observation.effect {
                         ActionEffect::Confirmed if observation.page_changed => format!(
@@ -1830,8 +1883,9 @@ impl BrowserClickTool {
                 }),
             None => None,
         };
+        let key = uuid::Uuid::new_v4().to_string();
         let before = match readback_object.as_deref() {
-            Some(object_id) => read_dom_click_state(conn, cdp, object_id, DOM_CLICK_BASELINE_DEADLINE).await,
+            Some(object_id) => read_dom_click_state(conn, cdp, object_id, &key, true).await,
             None => None,
         };
         let ref_targeted = backend_node_id.is_some();
@@ -1948,7 +2002,7 @@ impl BrowserClickTool {
                     .with_action_record(action_record));
             }
             let observation = match readback_object.as_deref() {
-                Some(object_id) => observe_dom_click(conn, cdp, object_id, before).await,
+                Some(object_id) => observe_dom_click(conn, cdp, object_id, &key, before).await,
                 None => DomClickObservation {
                     effect: effect_from_value_readback(false, false, false),
                     readback_available: false,
@@ -2132,20 +2186,43 @@ const EDITABLE_AND_FOCUSED_CHECK: &str = "function() { \
         .includes((this.type || 'text').toLowerCase()); \
 }";
 
+/// Typing readback, evaluated ON the ref's node (`this`): does the field, or
+/// the element inside it that took focus, contain the text? Null when the
+/// field is a password input (never probe a password input's value, so
+/// readback cannot act as a substring oracle against an autofilled secret),
+/// when its content is not the raw typed text (email trims, number drops a
+/// partial entry), or when the element has no value.
+/// A contenteditable's innerText collapses runs of spaces and turns some into
+/// non-breaking spaces, so whitespace runs compare as one space there.
 const TYPED_TEXT_PRESENT: &str = r#"function(text) {
-    if (!this.isConnected) return null;
-    const active = this.getRootNode().activeElement;
-    const field = active && this.contains(active) ? active : this;
-    if (field.tagName === 'TEXTAREA' ||
-        (field.tagName === 'INPUT' && ['text', 'search', 'tel', 'password'].includes(field.type))) {
-        return field.value.includes(text);
-    }
-    if (!field.isContentEditable || typeof field.innerText !== 'string') return null;
-    const normalize = value => value.replace(/[\s\u00a0]+/g, ' ');
-    return normalize(field.innerText).includes(normalize(text));
+  if (this.isConnected === false) return null;
+  const root = this.getRootNode && this.getRootNode();
+  const active = root && root.activeElement;
+  const el = active && (active === this || (this.contains && this.contains(active))) ? active : this;
+  let content = null;
+  let plain = (s) => s;
+  if (el.tagName === 'TEXTAREA') content = el.value;
+  else if (el.tagName === 'INPUT') {
+    const type = typeof el.type === 'string' ? el.type.toLowerCase() : '';
+    if (type === 'password') return null;
+    if (['text', 'search', 'tel'].includes(type)) content = el.value;
+  } else if (el.isContentEditable) {
+    content = el.innerText;
+    plain = (s) => s.replace(/[\s\u00a0]+/g, ' ');
+  }
+  if (typeof content !== 'string') return null;
+  return plain(content).includes(plain(text));
 }"#;
 
-async fn typed_text_present(conn: &CdpConnection, cdp: &str, object_id: &str, text: &str) -> Option<bool> {
+/// Whether the field contains `text`, or None when it cannot say within
+/// `deadline`.
+async fn typed_text_present(
+    conn: &CdpConnection,
+    cdp: &str,
+    object_id: &str,
+    text: &str,
+    deadline: Duration,
+) -> Option<bool> {
     conn.call_with_timeout(
         Some(cdp),
         "Runtime.callFunctionOn",
@@ -2155,11 +2232,11 @@ async fn typed_text_present(conn: &CdpConnection, cdp: &str, object_id: &str, te
             "arguments": [{ "value": text }],
             "returnByValue": true,
         }),
-        Duration::from_millis(300),
+        deadline,
     )
     .await
     .ok()
-    .and_then(|reply| reply["result"]["value"].as_bool())
+    .and_then(|v| v["result"]["value"].as_bool())
 }
 
 /// Whether the element is a single-line field, where a newline cannot be
@@ -2583,8 +2660,11 @@ impl BrowserTypeTool {
             None => (text, false),
         };
 
-        let verify_text =
-            !submit_enter && !text.is_empty() && typed_text_present(conn, cdp, &object_id, &text).await == Some(false);
+        // Check only after focus and selection succeed. A value present
+        // before input tells us nothing about the effect of this call.
+        let should_read_back = !submit_enter && !text.is_empty();
+        let verify_text;
+        const READBACK_LIMIT: Duration = Duration::from_millis(300);
 
         // Give the recording a visual target before text delivery. Keep this
         // best-effort: editability/input semantics never depend on the overlay.
@@ -2627,6 +2707,8 @@ impl BrowserTypeTool {
                     }
                 }
             }
+            verify_text = should_read_back
+                && typed_text_present(conn, cdp, &object_id, &text, READBACK_LIMIT).await == Some(false);
             // An empty insertText is a no-op, so "clear the field" needs an
             // explicit deletion of the selection we just made. Delete keeps the
             // same event path as typing; it is not a value assignment.
@@ -2806,6 +2888,8 @@ impl BrowserTypeTool {
             }
             let mut result = Ok(());
             let mut delivered = 0;
+            verify_text = should_read_back
+                && typed_text_present(conn, cdp, &object_id, &text, READBACK_LIMIT).await == Some(false);
             // No characters to type means the selection has to go away by
             // itself; the loop below would leave the old content selected but
             // present, and "cleared" would be a false report.
@@ -2884,7 +2968,7 @@ impl BrowserTypeTool {
 
         let enter_pressed = enter == EnterDelivery::Pressed;
         let text_present = if typed.is_ok() && verify_text {
-            typed_text_present(conn, cdp, &object_id, &text).await
+            typed_text_present(conn, cdp, &object_id, &text, READBACK_LIMIT).await
         } else {
             None
         };
@@ -4947,5 +5031,154 @@ mod tests {
         assert_eq!(e.store.target_count(sid), 1);
         crate::session::fire_session_end(sid);
         assert_eq!(e.store.target_count(sid), 0, "session end must clean the store");
+    }
+
+    #[cfg(feature = "script")]
+    fn eval_readback_in_js(declaration: &str, body: &str) -> Value {
+        let runtime = rquickjs::Runtime::new().expect("quickjs runtime");
+        let context = rquickjs::Context::full(&runtime).expect("quickjs context");
+        context.with(|ctx| {
+            let script = format!("const check = ({declaration}); JSON.stringify((() => {{ {body} }})())");
+            let encoded: String = ctx.eval(script).expect("evaluate browser readback in QuickJS");
+            serde_json::from_str(&encoded).expect("decode QuickJS JSON result")
+        })
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn click_readback_skips_password_content_and_keeps_control_state() {
+        let result = eval_readback_in_js(
+            DOM_CLICK_READBACK,
+            r#"
+            const el = {
+              tagName: 'INPUT', type: 'Password', checked: true,
+              getAttribute() { return null; },
+              get value() { throw new Error('unexpected value read'); },
+              get innerText() { throw new Error('unexpected text read'); }
+            };
+            const first = check.call(el, 'watch', 0).state;
+            const plain = Object.create(el, {
+              type: {value: 'text'}, value: {value: '0012'}, innerText: {value: ''}
+            });
+            return [first.value, first.innerText, first.checked, check.call(plain, 'watch', 0).state.value];
+            "#,
+        );
+        assert_eq!(result, json!([null, null, true, "0012"]));
+    }
+
+    #[cfg(feature = "script")]
+    #[test]
+    fn typed_text_present_check_skips_password_inputs_and_reads_plain_fields() {
+        let check_input = |type_expr: &str, value: &str, probe: &str| {
+            let value_js = serde_json::to_string(value).unwrap();
+            let probe_js = serde_json::to_string(probe).unwrap();
+            eval_readback_in_js(
+                TYPED_TEXT_PRESENT,
+                &format!(
+                    "let readValue = false; \
+                     const el = {{ tagName: 'INPUT', {type_expr} \
+                     get value() {{ readValue = true; return {value_js}; }} }}; \
+                     return {{ result: check.call(el, {probe_js}), readValue }};"
+                ),
+            )
+        };
+
+        for input_type in ["password", "PASSWORD", "Password"] {
+            let type_expr = format!("type: {},", serde_json::to_string(input_type).unwrap());
+            for probe in ["hunter", "2", "zzz"] {
+                let out = check_input(&type_expr, "hunter2", probe);
+                assert_eq!(
+                    out,
+                    json!({ "result": Value::Null, "readValue": false }),
+                    "type={input_type} probe={probe:?}"
+                );
+            }
+        }
+
+        let nested_password = eval_readback_in_js(
+            TYPED_TEXT_PRESENT,
+            "let readValue = false; \
+             const child = { tagName: 'INPUT', type: 'password', \
+             get value() { readValue = true; return 'hunter2'; } }; \
+             const root = { activeElement: child }; \
+             const host = { tagName: 'DIV', getRootNode: () => root, contains: (n) => n === child }; \
+             return { result: check.call(host, 'hunter'), readValue };",
+        );
+        assert_eq!(nested_password, json!({ "result": Value::Null, "readValue": false }));
+
+        for input_type in ["text", "TEXT", "search", "tel"] {
+            let type_expr = format!("type: {},", serde_json::to_string(input_type).unwrap());
+            assert_eq!(
+                check_input(&type_expr, "hello world", "hello"),
+                json!({ "result": true, "readValue": true }),
+                "type={input_type}"
+            );
+            assert_eq!(
+                check_input(&type_expr, "hello world", "bye"),
+                json!({ "result": false, "readValue": true }),
+                "type={input_type}"
+            );
+        }
+
+        for type_expr in ["type: 'email',", "type: 'number',", "type: null,", ""] {
+            assert_eq!(
+                check_input(type_expr, "value", "val"),
+                json!({ "result": Value::Null, "readValue": false }),
+                "type_expr={type_expr}"
+            );
+        }
+
+        let textarea = eval_readback_in_js(
+            TYPED_TEXT_PRESENT,
+            "const el = { tagName: 'TEXTAREA', value: 'line one' }; \
+             return [check.call(el, 'one'), check.call(el, 'two')];",
+        );
+        assert_eq!(textarea, json!([true, false]));
+
+        let contenteditable = eval_readback_in_js(
+            TYPED_TEXT_PRESENT,
+            "const el = { tagName: 'DIV', isContentEditable: true, innerText: 'a\\u00a0\\u00a0b ' }; \
+             return [check.call(el, 'a  b '), check.call(el, 'a b '), check.call(el, 'c')];",
+        );
+        assert_eq!(contenteditable, json!([true, true, false]));
+    }
+
+    #[tokio::test]
+    async fn typed_text_present_degrades_to_none_on_null_and_timeout() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::browser::mock_cdp::{MockCdpServer, MockReply};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_for_handler = calls.clone();
+        let server = MockCdpServer::start(Arc::new(move |call| {
+            assert_eq!(call.method, "Runtime.callFunctionOn");
+            match calls_for_handler.fetch_add(1, Ordering::SeqCst) {
+                0 => MockReply::ok(json!({ "result": { "value": Value::Null } })),
+                1 => MockReply::hang(),
+                _ => MockReply::ok(json!({ "result": { "value": true } })),
+            }
+        }))
+        .await;
+        let conn = CdpConnection::connect(&server.ws_url()).await.unwrap();
+
+        assert_eq!(
+            typed_text_present(&conn, "tab-sess-1", "obj-1", "hi", Duration::from_secs(1)).await,
+            None
+        );
+
+        let timed_out = tokio::time::timeout(
+            Duration::from_secs(1),
+            typed_text_present(&conn, "tab-sess-1", "obj-1", "hi", Duration::from_millis(50)),
+        )
+        .await
+        .expect("timed-out readback must return within its bounded deadline");
+        assert_eq!(timed_out, None);
+
+        assert_eq!(
+            typed_text_present(&conn, "tab-sess-1", "obj-1", "hi", Duration::from_secs(1)).await,
+            Some(true)
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
     }
 }

@@ -14,12 +14,24 @@ Lightweight edge router serving Ramulus's canonical release manifest and stable 
   - Native Host archives: `host-darwin-arm64`, `host-darwin-x64`, `host-win32-x64`, `host-linux-x64-gnu`, `host-linux-arm64-gnu`
   - Mobile: `android-apk`, `ios-testflight`
 - `GET /download/{stable|beta}/{target}.sha256` — Returns `200 text/plain` (`<sha256>  <filename>`) synthesized directly from `channels.json` with the attachment name `<filename>.sha256`.
+- `GET /install.sh[?channel=stable|beta]` on the releases domain or the exact `ramulus.dev/install.sh` route serves the [Linux installer](linux-install.mjs). It binds both glibc architectures to one manifest revision. A missing or inconsistent release returns 503. Enable the route alongside a release containing the Linux onboarding helper. [Client instructions](../../scripts/npm/host/README.md#guided-installation-and-pairing)
 - `GET /install.ps1[?channel=stable|beta]` — Serves an auditable PowerShell installer script that downloads the Windows installer from `channels.json`, enforces exact size and SHA-256 verification via `Get-FileHash`, and launches the per-user NSIS installer without browser Mark-of-the-Web prompts.
 - `GET /v{version}/{filename}` — Streams from optional `RELEASES_R2` bucket when bound, otherwise `302`-redirects to GitHub Releases.
+- `GET /policy-v1.json` and `HEAD /policy-v1.json` serve the signed [release policy](../../docs/en/engineering/releases.md#signed-release-policy) from its own KV key with a 60-second cache. Missing configuration returns 404. The Worker holds no signing key and never synthesizes a policy from release metadata.
+
+[Direct frontend patches](../../docs/en/engineering/releases.md#direct-frontend-patches) use `GET` or `HEAD` on `/frontend/v1/{desktop|android}/{stable|beta|nightly}/{shell}/index.json` and `/frontend/v1/assets/{sha256}.gz`. Serve the signed pointer uncached and the content-addressed gzip bytes as immutable binary without a content encoding. The Worker only reads KV. Keep each channel's private signing key in the corresponding protected environment.
 
 ## Nightly
 
 The two exact website paths `ramulus.dev/nightly` and `ramulus.dev/nightly/` redirect to the localized Nightly page under `ramulus.dev/download/nightly/`. Other website routes stay on the existing site Worker.
+
+Each Worker instance reuses a validated index only within the current 15-second GitHub URL slot. The next slot requires a fresh read, including after a withdrawal. A failed refresh never extends the slot. Up to ten verified manifests can be reused by digest after checking index membership, version and source revision. The index retry requests the same branch through its explicit Git ref.
+
+The edge cache stores immutable manifests, Web catalogs, Web files and complete desktop feeds by SHA-256 for up to one day. Both Workers verify each cached object against its authorized digest before use. A cache miss or damaged copy requires a fresh verified read. A withdrawal makes the old manifest ineligible as soon as the index changes. Installer downloads and partial responses still stream through the proxy.
+
+Both Workers retry a GitHub read after 250 ms if the connection fails or a 502, 503 or 504 response has no `Retry-After` header or specifies zero seconds. If both raw index paths fail this way, the Worker waits another 250 ms and requests the same file from the GitHub Contents API on `main` in the same slot. This last read is anonymous and subject to API limits. It must pass the same index checks. Assets get only one retry. A positive or unrecognized backoff, unexpected redirect or invalid content stops recovery.
+
+The Nightly and stable/beta public probes retry transient GET failures at most twice per read and three times across the probe. They respect server delays up to 60 seconds. A longer or unrecognized delay fails the probe. Retries preserve the original byte range and redirect policy. They never repeat a distribution step.
 
 Both Workers read the [Nightly distribution repository](https://github.com/ramulus-ai/nightly) without credentials. No R2 or additional Cloudflare write token is required. The publisher reads back each draft asset and checks SHA-256 before publishing an immutable prerelease. It then updates `nightly/index.json` on main using the previous blob SHA as a precondition. The tag belongs to the distribution repository. The manifest and release notes identify the source revision.
 

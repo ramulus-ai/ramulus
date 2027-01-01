@@ -104,7 +104,7 @@ describe("Host automatic disconnect & restart resume", () => {
     expect(reopened.host.repo.agent(agentId)?.autoResumeState ?? null).toBeNull();
   });
 
-  it("handles unknown turns with open tool calls aggressively by default (with read-only check guardrail) and skips in safe mode", async () => {
+  it("keeps an unconfirmed tool paused across restarts in safe and aggressive modes", async () => {
     const cfg = makeConfig();
     const first = await openHost(cfg, {
       runtime: { shutdownCancelTimeoutMs: 50 },
@@ -135,15 +135,100 @@ describe("Host automatic disconnect & restart resume", () => {
     expect(safeHost.adapter.sessions).toHaveLength(0);
     await safeHost.close();
 
-    // Now reopen in default AGGRESSIVE mode: auto-reconciles, releases lock, and resumes with tool-check guardrail!
+    // A synthetic terminal timestamp from shutdown is never a native result.
     const aggressiveHost = await openHost(cfg, {
       autoResume: { mode: "aggressive", graceDelayMs: 20, staggerMs: 0 },
     });
-    const resumed = await aggressiveHost.adapter.waitForSend(1);
-    expect(resumed.resumedFrom).toEqual({ executor: "fake", nativeId: "native-tool-1" });
-    expect(resumed.sent[0]?.text).toContain("Unconfirmed State");
-    expect(resumed.sent[0]?.text).toContain("pnpm test");
-    expect(resumed.sent[0]?.text).toContain("read-only checks");
+    const { host, adapter } = aggressiveHost;
+    const base = { userText: "Implement feature X", assistantText: "Draft", timestamp: null };
+    adapter.readNativeHistory = async () => [{ ...base, status: "interrupted" }];
+    await expect.poll(() => host.repo.agent(agentId)?.autoResumeState?.status).toBe("skipped");
+    expect(host.repo.agent(agentId)?.autoResumeState?.reason).toBe("unconfirmed_side_effects");
+    expect(host.repo.latestTurn(agentId)).toMatchObject({ status: "unknown", interruptedWithOpenTool: true });
+    expect(adapter.sessions).toHaveLength(0);
+    const check = () => host.runtime.reconcileUnknown(agentId, "check");
+    const tool = { callId: "tc-1", title: "pnpm test", status: "completed" as const, files: [] };
+    const complete = {
+      ...base,
+      assistantText: "Draft reply",
+      nativeTerminal: "completed" as const,
+      status: "completed" as const,
+      tools: [tool],
+    };
+    for (const history of [
+      [{ ...base, status: "failed" as const, assistantText: "Draft reply" }],
+      [{ ...base, assistantText: "Draft reply", status: "completed" as const, tools: [tool] }],
+      [{ ...complete, tools: [] }],
+      [{ ...complete, tools: [{ ...tool, callId: "other" }] }],
+      [{ ...complete, tools: [tool, tool] }],
+      [complete, complete],
+      [{ ...complete, userText: "Another task" }],
+    ]) {
+      adapter.readNativeHistory = async () => history;
+      expect((await check()).settledAs).toBe("unknown");
+      expect(host.repo.latestTurn(agentId)?.interruptedWithOpenTool).toBe(true);
+    }
+    adapter.readNativeHistory = async () => [complete];
+    expect((await check()).settledAs).toBe("completed");
+    expect(host.repo.latestTurn(agentId)?.interruptedWithOpenTool).toBe(false);
+    const length = host.repo.items(agentId).length;
+    expect((await check()).settledAs).toBe("completed");
+    expect(host.repo.items(agentId)).toHaveLength(length);
+    expect(host.repo.items(agentId).find((item) => item.kind === "tool_call")).toMatchObject({
+      callId: "tc-1",
+      status: "completed",
+    });
+    expect(adapter.sessions).toHaveLength(0);
+  });
+
+  it("admits only the unchanged follow-up after proving the exact tool completed", async () => {
+    const cfg = makeConfig();
+    const first = await openHost(cfg, {
+      runtime: { shutdownCancelTimeoutMs: 50 },
+      autoResume: { graceDelayMs: 60_000 },
+    });
+    const created = await executeCommand(first.host, first.createCmd("create-verified-tool", "Inspect files"));
+    const agentId = created.result!.agentId!;
+    const session = await first.adapter.waitForSend(1);
+    session.emit({ type: "session.ref", ref: { executor: "fake", nativeId: "native-verified" } });
+    session.emit({
+      type: "tool.started",
+      callId: "inspect",
+      toolKind: "execute",
+      title: "List files",
+      input: null,
+      locations: [],
+    });
+    await expect.poll(() => first.host.repo.items(agentId).some((i) => i.kind === "tool_call")).toBe(true);
+    await executeCommand(first.host, {
+      type: "agent.send",
+      commandId: "verified-queue",
+      agentId,
+      text: "Explain the results",
+      mentions: [],
+      mode: "queue",
+    });
+    await first.close();
+    const reopened = await openHost(cfg, { autoResume: { mode: "safe", graceDelayMs: 60_000, staggerMs: 0 } });
+    const tool = { callId: "inspect", title: "List files", status: "completed" as const, files: [] };
+    reopened.adapter.readNativeHistory = async () => [
+      {
+        userText: "Inspect files",
+        assistantText: "Files listed",
+        nativeTerminal: "completed",
+        status: "completed",
+        timestamp: null,
+        tools: [tool],
+      },
+    ];
+    expect(reopened.host.repo.pendingFollowUps(agentId)).toMatchObject([{ afterTurnId: null }]);
+    expect(reopened.host.autoResume.triggerNow(agentId).triggered).toBe(1);
+    const next = await reopened.adapter.waitForSend(1);
+    expect(next.sent.map((input) => input.text)).toEqual(["Explain the results"]);
+    expect(reopened.host.repo.turns(agentId).map((turn) => turn.status)).toEqual(["completed", "running"]);
+    expect(reopened.host.repo.pendingFollowUps(agentId)).toHaveLength(0);
+    next.emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => reopened.host.repo.agent(agentId)?.state).toBe("idle");
   });
 
   it("backfills completed replies via reconcileUnknown('check') instead of sending a duplicate resume turn", async () => {
@@ -156,6 +241,20 @@ describe("Host automatic disconnect & restart resume", () => {
     const agentId = created.result?.agentId ?? "";
     const session = await first.adapter.waitForSend(1);
     session.emit({ type: "session.ref", ref: { executor: "fake", nativeId: "native-backfill-1" } });
+    await executeCommand(first.host, {
+      type: "agent.send",
+      commandId: "backfill-follow-up",
+      agentId,
+      text: "Check before resending",
+      mentions: [],
+      mode: "queue",
+    });
+    await executeCommand(first.host, {
+      type: "agent.followUp.pause",
+      commandId: "backfill-hold",
+      agentId,
+      paused: true,
+    });
     await first.close();
 
     // Native session actually finished before Host died.
@@ -164,6 +263,7 @@ describe("Host automatic disconnect & restart resume", () => {
       {
         userText: "Summarize README",
         assistantText: "Here is the complete summary.",
+        nativeTerminal: "completed",
         status: "completed",
         timestamp: null,
       },
@@ -175,6 +275,9 @@ describe("Host automatic disconnect & restart resume", () => {
       expect.objectContaining({ kind: "agent_message", text: "Here is the complete summary." }),
     );
     expect(reopened.host.repo.agent(agentId)?.autoResumeState?.reason).toBe("recovered_from_native_history");
+    expect(reopened.host.repo.pendingFollowUps(agentId)).toMatchObject([
+      { text: "Check before resending", afterTurnId: null },
+    ]);
   });
 
   it("never auto-resumes explicit user_stop or turns awaiting human approval", async () => {
@@ -239,6 +342,15 @@ describe("Host automatic disconnect & restart resume", () => {
     const agentId = created.result?.agentId ?? "";
     const s1 = await adapter.waitForSend(1);
     s1.emit({ type: "session.ref", ref: { executor: "fake", nativeId: "native-live-1" } });
+    adapter.readNativeHistory = async () => [
+      {
+        userText: "Long task",
+        assistantText: "",
+        nativeTerminal: "interrupted",
+        status: "interrupted",
+        timestamp: null,
+      },
+    ];
 
     // Simulate live transport loss mid-turn.
     s1.emit({ type: "error", code: "transport_lost", message: "Network sleep drop", retryable: true });
@@ -280,6 +392,15 @@ describe("Host automatic disconnect & restart resume", () => {
     const agentId = created.result?.agentId ?? "";
     const s1 = await adapter.waitForSend(1);
     s1.emit({ type: "session.ref", ref: { executor: "fake", nativeId: "native-loop-1" } });
+    adapter.readNativeHistory = async () => [
+      {
+        userText: "Crashy task",
+        assistantText: "",
+        nativeTerminal: "interrupted",
+        status: "interrupted",
+        timestamp: null,
+      },
+    ];
 
     // Disconnect 1 triggers Attempt 1.
     s1.emit({ type: "error", code: "transport_lost", message: "Drop 1", retryable: true });

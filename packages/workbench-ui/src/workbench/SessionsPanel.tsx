@@ -4,6 +4,7 @@
 import "./sessions-panel.css";
 import type { Agent, BrowserDiscoveredServer, Workspace } from "@ramulus/core";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { endSession as endComputerSession } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -15,6 +16,7 @@ import { activeKey } from "../state/layout.ts";
 import { useUi } from "../state/ui-store.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { EmptyState } from "../ui/EmptyState.tsx";
+import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import {
   browserSessionMenuItems,
@@ -414,9 +416,7 @@ export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }:
           .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
         return;
       }
-      void api.host.client.computer
-        ?.closeSession(item.id)
-        .catch((err) => api.overlays.toast(formatUserError(err, t), { kind: "err" }));
+      if (item.computer) void endComputerSession(api, item.computer);
     },
     [api, t],
   );
@@ -469,7 +469,12 @@ export const SessionsPanel = memo(function SessionsPanel({ ws, visible = true }:
       >
         <div className="sess-item-row">
           <button type="button" className="sess-item-main" onClick={() => openSession(item)}>
-            <span className="sess-item-ic" data-tone={item.tone} aria-hidden="true">
+            <span
+              ref={item.tone === "acting" ? trackMotionVisibility : undefined}
+              className="sess-item-ic"
+              data-tone={item.tone}
+              aria-hidden="true"
+            >
               {item.kind === "browser" && item.browser?.favicon ? (
                 <SafeFavicon src={item.browser.favicon} fallback={item.icon} className="sess-item-fav" />
               ) : (

@@ -33,10 +33,41 @@ export interface QuestionDockProps {
 
 export function QuestionQueue({
   items,
+  queued = items,
+  onAnswer,
+  active = true,
+  queueCount,
   ...props
-}: Pick<QuestionDockProps, "target" | "canAnswer" | "onAnswer"> & { items: ItemOf<"question">[] }) {
-  return items.map((item, index) => (
-    <QuestionDock key={item.id} item={item} active={index === 0} queueCount={items.length} {...props} />
+}: Omit<QuestionDockProps, "item"> & {
+  items: ItemOf<"question">[];
+  /** A question left in the thread keeps its draft but cannot take the dock automatically. */
+  queued?: ItemOf<"question">[] | undefined;
+}) {
+  const t = useT();
+  // Keep the keyed forms mounted for rollback, but give the next request the dock immediately.
+  // Native request IDs can be reused, so only suppress the submitted conversation item.
+  const [submitted, setSubmitted] = useState<string[]>([]);
+  const ready = queued.filter((item) => !item.replyPending && !submitted.includes(item.id));
+  const submit: QuestionDockProps["onAnswer"] = async (item, answers) => {
+    setSubmitted((ids) => [...ids.filter((id) => items.some((entry) => entry.id === id)), item.id]);
+    let error: string | null;
+    try {
+      error = await onAnswer(item, answers);
+    } catch (caught) {
+      error = formatUserError(caught, t);
+    }
+    if (error !== null) setSubmitted((ids) => ids.filter((id) => id !== item.id));
+    return error;
+  };
+  return items.map((item) => (
+    <QuestionRequest
+      key={item.id}
+      item={item}
+      active={active && item.id === ready[0]?.id}
+      queueCount={queueCount ?? ready.length}
+      onAnswer={submit}
+      {...props}
+    />
   ));
 }
 
@@ -86,9 +117,8 @@ function collectAnswers(
   return Object.fromEntries(entries);
 }
 
-export function QuestionDock(props: QuestionDockProps) {
-  // Even when the caller reuses this slot, a new native request starts with an empty history.
-  return <QuestionRequest key={props.item.requestId} {...props} />;
+export function QuestionDock({ item, ...props }: QuestionDockProps) {
+  return <QuestionQueue items={[item]} {...props} />;
 }
 
 function QuestionRequest({
@@ -105,7 +135,7 @@ function QuestionRequest({
   const api = useShell();
   const promptId = useId();
   const online = useOnlineStatus();
-  const canAnswer = enabled && online && !item.replyPending;
+  const disabled = !enabled || !online || !!item.replyPending;
   const collapseKey = variant === "dock" && target ? `qdock:${target}:${item.requestId}` : null;
   const collapsed = useUi((s) => (collapseKey ? !!s.open[collapseKey] : false));
 
@@ -116,13 +146,11 @@ function QuestionRequest({
   const [direction, setDirection] = useState<"fwd" | "back">();
   const [drafts, setDrafts] = useState(() => new Map<string, Draft>());
   const [secretRevealed, setSecretRevealed] = useState(false);
-  const [sending, setSending] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const autoAdvance = useRef<ReturnType<typeof setTimeout> | null>(null);
   const dockRef = useRef<HTMLDivElement>(null);
   const fieldRef = useRef<HTMLInputElement>(null);
   const focusNext = useRef<number | null>(null);
-  const disabled = sending || !canAnswer;
   const question = questions[index];
 
   const cancelAdvance = useCallback(() => {
@@ -155,18 +183,6 @@ function QuestionRequest({
 
   if (!active || !question) return null;
   const q = question;
-  // Keep the drafts mounted until the Host confirms. A rejected answer restores this same step.
-  if (sending || (item.replyPending && !err)) {
-    return (
-      <div className="qdock" data-variant={variant} data-collapsed="true" role="status">
-        <div className="qdock-top">
-          <span className="spin" aria-hidden="true" />
-          <span className="qdock-prompt ell">{q.prompt}</span>
-          <span className="qdock-position">{t("outbox.statusSending")}</span>
-        </div>
-      </div>
-    );
-  }
   const draft = drafts.get(q.id) ?? newDraft(q, isMessage);
   const values = valuesFor(q, draft);
   const instant = !multiple && q.required !== false && !q.multiSelect && !(isMessage && q.options.length);
@@ -212,16 +228,14 @@ function QuestionRequest({
   async function submit(answers: Record<string, string[]> | null) {
     if (disabled) return;
     cancelAdvance();
-    setSending(true);
     setSecretRevealed(false);
     setErr(null);
-    try {
-      setErr(await onAnswer(item, answers));
-    } catch (caught) {
-      setErr(formatUserError(caught, t));
-    } finally {
-      setSending(false);
+    const error = await onAnswer(item, answers);
+    if (error && isMessage && answers === null && collapseKey) {
+      // A failed dismissal still needs a visible retry path without reopening the full form.
+      api.ui.getState().set((s) => ({ open: { ...s.open, [collapseKey]: true } }));
     }
+    setErr(error);
   }
 
   function proceed(byKeyboard: boolean) {
@@ -392,6 +406,10 @@ function QuestionRequest({
     );
   });
   const shortPair = q.options.length === 2 && q.options.every((o) => !o.description && o.label.length <= 12);
+  const shortTrio =
+    variant === "dock" &&
+    q.options.length === 3 &&
+    q.options.every((o) => o.label.length <= 32 && (o.description?.length ?? 0) <= 48);
   const paired =
     q.options.length === 2 &&
     q.options.every((o) => o.label.length <= 32) &&
@@ -404,6 +422,7 @@ function QuestionRequest({
     <div
       ref={dockRef}
       className="qdock"
+      data-request-id={item.requestId}
       data-variant={variant}
       data-mode={item.mode}
       data-collapsed={collapsed || undefined}
@@ -499,6 +518,7 @@ function QuestionRequest({
               aria-label={q.prompt}
               data-compact={shortPair || undefined}
               data-paired={paired || undefined}
+              data-trio={shortTrio || undefined}
             >
               {options}
               {q.allowOther ? field : null}

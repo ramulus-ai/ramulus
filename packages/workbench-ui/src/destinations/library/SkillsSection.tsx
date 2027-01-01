@@ -5,6 +5,7 @@ import {
   isBuiltinSkillEnabled,
   type LibraryEntry,
   LibraryResource,
+  NativeCliId,
   normalizeBuiltinSkillsPolicy,
   type ProfilePackage,
   type SkillPackage,
@@ -14,6 +15,8 @@ import {
   toggleBuiltinSkillInPolicy,
 } from "@ramulus/core";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { useDeviceAccess } from "../../device-management/access.ts";
+import { AccessButton, openManagement } from "../../device-management/DevicePanel.tsx";
 import { useHostStore, useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -28,9 +31,19 @@ import { localizeBuiltinSkillMeta } from "./builtin-l10n.ts";
 import { useInitialTargets } from "./InitialTargets.tsx";
 import { extractSkillEmoji, LibraryItemIcon } from "./LibraryItemIcon.tsx";
 import { SkillFilesModal, SkillMarkdownDocument } from "./SkillFilesModal.tsx";
+import { SkillReviewPanel } from "./SkillReviewPanel.tsx";
 import { estimateTokens, LibraryError, promptPathDialog, useLibraryMutation, useLibrarySettings } from "./shared.tsx";
+import { useBuiltinSkills } from "./use-builtin-skills.ts";
 
-export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateReport | null; onRefresh: () => void }) {
+export function SkillUpdatesStrip({
+  report,
+  onRefresh,
+  onReviewGone,
+}: {
+  report: SkillUpdateReport | null;
+  onRefresh: () => void;
+  onReviewGone: (id: string) => void;
+}) {
   const t = useT();
   const api = useShell();
   const host = useHostStore();
@@ -93,15 +106,73 @@ export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateRe
                 disabled={busyId !== null || (item.locallyModified && !replaceChecked)}
                 onClick={async () => {
                   if (!host.client.librarySkillsUpdate) return;
+                  const target = library.find((e) => e.id === item.entryId);
+                  if (
+                    !target ||
+                    target.resource.name !== item.name ||
+                    item.revision === undefined ||
+                    target.revision !== item.revision
+                  ) {
+                    overlays.toast(
+                      t(item.revision === undefined ? "library.organize.upgrade" : "library.organize.unconfirmed"),
+                      { kind: "err" },
+                    );
+                    onRefresh();
+                    return;
+                  }
+                  const targets = target.targets.filter((dest) => dest.mode !== "disable");
                   setBusyId(item.entryId);
                   try {
-                    await host.client.librarySkillsUpdate(item.entryId, {
+                    const preview = await host.client.librarySkillsUpdate(item.entryId, {
+                      preview: true,
+                      expectedRevision: item.revision,
+                    });
+                    if (!preview.review || preview.entryId !== item.entryId || preview.revision !== item.revision)
+                      throw new Error(t("library.organize.upgrade"));
+                    if (
+                      !(await overlays.confirm({
+                        title: t("library.organize.confirmUpdate", { name: item.name }),
+                        ok: t("library.skill.update"),
+                        body: (
+                          <div className="lib-review-update">
+                            <strong>
+                              {item.name} · {t("library.organize.revision", { rev: item.revision })}
+                            </strong>
+                            <code>{item.repo}</code>
+                            <span>{t("library.organize.updateTargets", { count: targets.length })}</span>
+                            {targets.length ? (
+                              <span>{Array.from(new Set(targets.map((dest) => dest.executor))).join(" · ")}</span>
+                            ) : null}
+                            <SkillReviewPanel review={preview.review} />
+                            {item.locallyModified ? <strong>{t("library.skill.replaceEdits")}</strong> : null}
+                          </div>
+                        ),
+                      }))
+                    )
+                      return;
+                    const result = await host.client.librarySkillsUpdate(item.entryId, {
+                      reviewVersion: preview.review.version,
+                      expectedRevision: item.revision,
                       replaceEdits: replaceChecked,
                     });
-                    api.overlays.toast(t("library.skill.updatedToast", { name: item.name }), { kind: "ok" });
+                    if (
+                      !result.updated ||
+                      result.entryId !== item.entryId ||
+                      result.revision !== item.revision + 1 ||
+                      result.name !== item.name
+                    ) {
+                      throw new Error(result.reason ?? t("library.organize.unconfirmed"));
+                    }
+                    api.overlays.toast(t("library.organize.results", { name: item.name, rev: result.revision }), {
+                      kind: "ok",
+                    });
+                    setReplaceMap({});
                     onRefresh();
                   } catch (err) {
-                    api.overlays.toast(err instanceof Error ? err.message : String(err), { kind: "err" });
+                    api.overlays.toast(err instanceof Error ? err.message : t("library.organize.unconfirmed"), {
+                      kind: "err",
+                    });
+                    onRefresh();
                   } finally {
                     setBusyId(null);
                   }
@@ -124,6 +195,9 @@ export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateRe
               <strong>
                 <span className="mono">{item.name}</span>
                 <span className="orch-pill is-warn lib-inline-pill">{t("library.skill.removedUpstream")}</span>
+                {item.locallyModified ? (
+                  <span className="orch-pill is-warn lib-inline-pill">{t("library.skill.localModified")}</span>
+                ) : null}
               </strong>
               <small className="mono">{item.repo}</small>
             </div>
@@ -133,25 +207,9 @@ export function SkillUpdatesStrip({ report, onRefresh }: { report: SkillUpdateRe
                   type="button"
                   className="btn xs ghost"
                   disabled={busyId !== null || mutation.locked}
-                  onClick={async () => {
-                    if (!(await overlays.confirm({ title: t("library.remove"), body: item.name, danger: true }))) {
-                      return;
-                    }
-                    setBusyId(`rm:${item.entryId}`);
-                    try {
-                      const ok = await mutation.perform({
-                        type: "library.remove",
-                        commandId: newCommandId(),
-                        entryId: matchedEntry.id,
-                        revision: matchedEntry.revision,
-                      });
-                      if (ok) onRefresh();
-                    } finally {
-                      setBusyId(null);
-                    }
-                  }}
+                  onClick={() => onReviewGone(item.entryId)}
                 >
-                  {busyId === `rm:${item.entryId}` ? <span className="spin" /> : <Icon name="trash" cls="xs" />}
+                  <Icon name="trash" cls="xs" />
                   <span>{t("library.remove")}</span>
                 </button>
               ) : null}
@@ -300,6 +358,7 @@ export function SkillEditorModal({ entry, close }: { entry?: LibraryEntry | unde
   const [routerPolicy, setRouterPolicy] = useState<"routed" | "direct">(existing?.routerPolicy ?? "routed");
   const [disableModelInvocation, setDisableModelInvocation] = useState(Boolean(existing?.disableModelInvocation));
   const [argumentHint, setArgumentHint] = useState(existing?.argumentHint ?? "");
+  const [nativeTools, setNativeTools] = useState<NativeCliId[]>(existing?.nativeTools ?? []);
   const [note, setNote] = useState(entry?.note ?? "");
   const [localOnly, setLocalOnly] = useState(Boolean(entry?.localOnly));
   const [offHere, setOffHere] = useState(Boolean(entry?.offHere));
@@ -328,6 +387,7 @@ export function SkillEditorModal({ entry, close }: { entry?: LibraryEntry | unde
       routerPolicy !== (existing?.routerPolicy ?? "routed") ||
       disableModelInvocation !== Boolean(existing?.disableModelInvocation) ||
       argumentHint !== (existing?.argumentHint ?? "") ||
+      NativeCliId.options.some((id) => nativeTools.includes(id) !== Boolean(existing?.nativeTools?.includes(id))) ||
       note !== (entry?.note ?? "") ||
       localOnly !== Boolean(entry?.localOnly) ||
       offHere !== Boolean(entry?.offHere)
@@ -348,6 +408,7 @@ export function SkillEditorModal({ entry, close }: { entry?: LibraryEntry | unde
     initialRefs,
     localOnly,
     name,
+    nativeTools,
     note,
     offHere,
     refs,
@@ -385,6 +446,7 @@ export function SkillEditorModal({ entry, close }: { entry?: LibraryEntry | unde
       ...(routerPolicy !== "routed" ? { routerPolicy } : {}),
       ...(disableModelInvocation ? { disableModelInvocation: true } : {}),
       ...(argumentHint.trim() ? { argumentHint: argumentHint.trim() } : {}),
+      ...(nativeTools.length ? { nativeTools } : {}),
       ...(existing?.version ? { version: existing.version } : {}),
       ...(existing?.linkedDir ? { linkedDir: existing.linkedDir } : {}),
       ...(existing?.hasCode ? { hasCode: true } : {}),
@@ -616,6 +678,29 @@ export function SkillEditorModal({ entry, close }: { entry?: LibraryEntry | unde
             </div>
           </div>
 
+          <div className="lib-builtin-cli-strip lib-skill-tools">
+            <span className="lbl">{t("nativeCli.title")}</span>
+            {NativeCliId.options.map((id) => {
+              const selected = nativeTools.includes(id);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  className={`btn sm mono${selected ? " primary" : ""}`}
+                  aria-pressed={selected}
+                  data-tip={t(`nativeCli.${id}`)}
+                  onClick={() =>
+                    setNativeTools((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]))
+                  }
+                >
+                  {selected ? <Icon name="check" cls="xs" /> : null}
+                  {id}
+                </button>
+              );
+            })}
+            <span className="help">{t("nativeCli.declare")}</span>
+          </div>
+
           <Disclosure variant="section" className="library-hook-options" summary={t("library.hook.options")}>
             <div className="lib-form-grid-2">
               <div className="field">
@@ -788,16 +873,8 @@ function builtinSkillCategory(skill: SkillPackage): Exclude<BuiltinCategory, "al
 }
 
 export function useBuiltinSkillSearch(enabled: boolean, search: string) {
-  const host = useHostStore();
   const t = useT();
-  const list = host.client.listSkills;
-  const { data } = useHostResource<SkillPackage[]>(
-    host,
-    enabled && list ? "library:skills" : null,
-    (signal) => (list ? list(signal) : Promise.resolve([])),
-    { staleTimeMs: 60_000, tags: ["library:skills"] },
-  );
-  const builtins = useMemo(() => (data ?? []).filter((s) => s.source === "builtin"), [data]);
+  const builtins = useBuiltinSkills({ visible: enabled });
   const matches = useMemo(
     () =>
       search
@@ -904,7 +981,7 @@ export function BuiltinSkillsSection({
     return map;
   }, [library, profilesRes.data, suitesRes.data]);
 
-  const [sectionOpen, setSectionOpen] = useState(false);
+  const [sectionOpen, setSectionOpen] = useState<boolean>();
   const [searchOpen, setSearchOpen] = useState(true);
   useEffect(() => {
     if (search) setSearchOpen(true);
@@ -912,14 +989,19 @@ export function BuiltinSkillsSection({
 
   useEffect(() => {
     if (!openBuiltinsFlag || !builtins.length) return;
-    setSectionOpen(true);
+    // Wait for the open disclosure to lay out before measuring its scroll position.
+    if (!sectionOpen) {
+      setSectionOpen(true);
+      return;
+    }
+    sectionRef.current?.querySelector("summary")?.focus({ preventScroll: true });
     sectionRef.current?.scrollIntoView({ block: "start" });
     api.ui.getState().set((s) => {
       const nextFilter = { ...s.filter };
       delete nextFilter["library:openBuiltins"];
       return { filter: nextFilter };
     });
-  }, [api.ui, builtins.length, openBuiltinsFlag]);
+  }, [api.ui, builtins.length, openBuiltinsFlag, sectionOpen]);
 
   useEffect(() => {
     if (!focusSkill || !builtins.length) return;
@@ -948,6 +1030,7 @@ export function BuiltinSkillsSection({
   }, [matches]);
 
   const visible = search || category === "all" ? matches : matches.filter((s) => builtinSkillCategory(s) === category);
+  const management = useDeviceAccess();
   if (!matches.length) return null;
 
   const syncedExternally = Boolean(settings.nativeSync.enabled && settings.nativeSync.includeBuiltinSkills);
@@ -958,7 +1041,13 @@ export function BuiltinSkillsSection({
     });
   };
 
+  const canEditDefaults = !management.remote || management.trust?.domains.includes("defaults");
   const updateBuiltinPolicy = async (nextPolicy: ReturnType<typeof normalizeBuiltinSkillsPolicy>) => {
+    if (management.remote) {
+      if (canEditDefaults)
+        openManagement(api, { task: { kind: "defaults", expected: builtinPolicy, value: nextPolicy } });
+      return;
+    }
     const ok = await mutation.perform({
       type: "library.settings.update",
       commandId: newCommandId(),
@@ -974,7 +1063,11 @@ export function BuiltinSkillsSection({
       <Disclosure
         variant="section"
         className="lib-builtin-disclosure"
-        open={search ? searchOpen : sectionOpen}
+        open={
+          search
+            ? searchOpen
+            : (sectionOpen ?? (management.remote && !library.some((e) => e.resource.kind === "skill")))
+        }
         onToggle={search ? setSearchOpen : setSectionOpen}
         summary={
           <span className="lib-builtin-summary">
@@ -982,13 +1075,16 @@ export function BuiltinSkillsSection({
             <span className={`orch-pill num${!masterOn ? " is-warn" : " is-muted"}`}>
               {search
                 ? matches.length
-                : masterOn
-                  ? t("library.builtin.enabledCount", {
-                      enabled: enabledGeneralCount,
-                      total: generalBuiltinNames.length,
-                    })
-                  : t("library.builtin.allOffTag")}
+                : t("library.organize.general", {
+                    enabled: enabledGeneralCount,
+                    total: generalBuiltinNames.length,
+                  })}
             </span>
+            {!search && builtins.length > generalBuiltinNames.length ? (
+              <span className="dim">
+                {t("library.organize.roles", { count: builtins.length - generalBuiltinNames.length })}
+              </span>
+            ) : null}
             {syncedExternally ? <span className="orch-pill is-run">{t("library.builtin.syncOnTag")}</span> : null}
           </span>
         }
@@ -1023,11 +1119,21 @@ export function BuiltinSkillsSection({
                   aria-checked={masterOn}
                   aria-label={t("draft.builtins.masterAria")}
                   className="switch"
-                  disabled={mutation.locked}
+                  disabled={mutation.locked || !canEditDefaults}
                   onClick={() => void updateBuiltinPolicy(toggleAllBuiltinSkillsInPolicy(!masterOn))}
                 />
               </label>
-              {onOpenNativeSync ? (
+              {!canEditDefaults && (management.state === "ready" || management.state === "unsupported") ? (
+                management.trust ? (
+                  <AccessButton icon="lock" focus="defaults" />
+                ) : (
+                  <span className="lib-defaults-locked">
+                    <Icon name="lock" cls="xs" />
+                    {t("management.readonly")}
+                  </span>
+                )
+              ) : null}
+              {!management.remote && onOpenNativeSync ? (
                 <button
                   type="button"
                   className="btn xs ghost"
@@ -1103,7 +1209,7 @@ export function BuiltinSkillsSection({
                         aria-checked={isEnabled}
                         aria-label={showFriendlyTitle ? `${loc.title} (${skill.name})` : skill.name}
                         className="switch"
-                        disabled={mutation.locked}
+                        disabled={mutation.locked || !canEditDefaults}
                         data-builtin-lib-toggle={skill.name}
                         onClick={() =>
                           void updateBuiltinPolicy(
@@ -1166,6 +1272,23 @@ export function BuiltinSkillsSection({
                         <span>{t("common.copy")}</span>
                       </button>
                     </div>
+                    {skill.nativeTools?.length ? (
+                      <div className="lib-builtin-cli-strip">
+                        <Icon name="term" cls="xs" />
+                        <span className="dim">{t("nativeCli.title")}</span>
+                        {skill.nativeTools.map((id) => (
+                          <button
+                            type="button"
+                            key={id}
+                            className="btn xs mono"
+                            onClick={() => api.openSettings("nativeCli", `nativeCli.${id}`)}
+                          >
+                            {id}
+                            <Icon name="chev" cls="xs" />
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
                     <SkillMarkdownDocument text={skill.entryMarkdown} className="lib-builtin-md" />
                     {refKeys.length > 0 ? (
                       <div className="lib-ref-list">

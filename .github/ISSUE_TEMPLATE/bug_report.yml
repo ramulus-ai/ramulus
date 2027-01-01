@@ -6,7 +6,7 @@ body:
     id: description
     attributes:
       label: What happened?
-      description: Clear description of the bug and expected behavior.
+      description: Include the expected result. This report is public. Remove secrets, pairing links, usernames and private repository details from all fields and images.
     validations:
       required: true
   - type: textarea
@@ -22,7 +22,8 @@ body:
   - type: dropdown
     id: surface
     attributes:
-      label: Affected surface
+      label: Affected components
+      multiple: true
       options:
         - Desktop (macOS)
         - Desktop (Windows)
@@ -31,6 +32,9 @@ body:
         - Mobile (Android)
         - Web / H5
         - CLI
+        - Terminal
+        - Agent integration
+        - Installer or updater
         - Host
         - Relay
         - Native Computer Driver
@@ -39,10 +43,89 @@ body:
   - type: input
     id: version
     attributes:
-      label: Version / commit
-      placeholder: e.g. v0.1.0 or commit SHA
+      label: Ramulus version or commit
+      description: Include the full version from About or the CLI, including any beta or nightly suffix. For an upgrade, give both versions.
+      placeholder: e.g. 0.1.7-nightly.11401
     validations:
       required: true
+  - type: dropdown
+    id: channel
+    attributes:
+      label: Release channel
+      options:
+        - Stable
+        - Beta
+        - Nightly
+        - Development build
+        - Unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: installation
+    attributes:
+      label: How was Ramulus installed?
+      options:
+        - Desktop installer or package
+        - In-app update
+        - npm or npx
+        - Standalone or portable Host
+        - Browser or PWA
+        - Mobile app
+        - Built from source
+        - Other or unknown
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating system where the problem occurs
+      options:
+        - Windows
+        - Windows Server
+        - WSL
+        - macOS
+        - Linux
+        - iOS or iPadOS
+        - Android
+        - Other or unknown
+    validations:
+      required: true
+  - type: input
+    id: os_version
+    attributes:
+      label: OS version and build
+      description: On Windows, run winver. For WSL, include the Windows build and Linux distribution. For Web, add the browser and version.
+      placeholder: e.g. Windows 11 Pro 24H2, build 26100.2605
+    validations:
+      required: true
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: CPU architecture
+      options:
+        - x64 (Intel or AMD)
+        - ARM64 (including Apple silicon)
+        - x64 app on ARM64 (emulation or Rosetta)
+        - Other or unknown
+    validations:
+      required: true
+  - type: input
+    id: remote
+    attributes:
+      label: Other devices involved
+      description: For remote connections, give separate client and Host system, architecture and Ramulus versions. Omit addresses.
+      placeholder: e.g. macOS ARM64 Desktop 0.1.7 → Windows 11 x64 Host 0.1.6
+  - type: textarea
+    id: cli
+    attributes:
+      label: Terminal, CLI or Agent details
+      description: For command-line problems, mention WSL, Git Bash, elevation or non-ASCII paths if relevant.
+      placeholder: |
+        Shell and version (cmd.exe, Windows PowerShell 5.1, pwsh 7, zsh, etc.)
+        CLI or Agent and version
+        Command with sensitive arguments removed
+        Exit code and first error
+      render: text
   - type: textarea
     id: logs
     attributes:

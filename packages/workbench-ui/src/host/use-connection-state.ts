@@ -24,6 +24,9 @@ import { useShell } from "../shell/context.ts";
 import { activeKey as groupActiveKey } from "../state/layout.ts";
 import { useOutboxTotalCount } from "../state/outbox-store.ts";
 import { useUi } from "../state/ui-store.ts";
+import { resolvePluginHost } from "../workbench/model/plugin-workspace.ts";
+import { usePageHidden, useWindowInactive } from "../workbench/use-now.ts";
+import { useHostLabels } from "./display-names.ts";
 import { type LocalHostControlView, useLocalHostControl } from "./use-local-host.ts";
 
 export const ACTIVE_RETRY_WINDOW_MS = 15_000;
@@ -253,7 +256,6 @@ function useConnectionTracker(
   store: HostStore,
   sourceKey: string,
   tryingKind: "connecting" | "reconnecting" | null,
-  displaySource: HostSourceSummary | undefined,
 ): ConnectionTrackerSnapshot {
   const subscribe = useCallback(
     (listener: () => void) => {
@@ -272,25 +274,14 @@ function useConnectionTracker(
     () => getTracker(store, sourceKey).snapshot,
   );
 
+  const pageHidden = usePageHidden();
+  const windowInactive = useWindowInactive();
   useEffect(() => {
-    // An intentionally suspended stream spends no time retrying. Start its
-    // retry window on return and leave an existing outage's timer untouched.
-    if (tryingKind && globalThis.document?.visibilityState === "hidden") {
-      const state = store.getState();
-      const silentReconnectGrace = displaySource
-        ? Boolean(displaySource.silentReconnectGrace)
-        : Boolean(state.silentReconnectGrace);
-      const sourceError = displaySource ? displaySource.error : state.connectionError;
-      if (silentReconnectGrace && !sourceError) {
-        const onShow = () => {
-          if (document.visibilityState === "visible") syncTrackerDegraded(store, sourceKey, tryingKind);
-        };
-        document.addEventListener("visibilitychange", onShow);
-        return () => document.removeEventListener("visibilitychange", onShow);
-      }
-    }
+    // Native hide and document visibility can arrive in either order. Keep
+    // existing outage timers running, but start a new one only on return.
+    if (tryingKind && (pageHidden || windowInactive)) return;
     syncTrackerDegraded(store, sourceKey, tryingKind);
-  }, [displaySource, sourceKey, store, tryingKind]);
+  }, [sourceKey, store, tryingKind, pageHidden, windowInactive]);
 
   return snapshot;
 }
@@ -299,6 +290,20 @@ function useConnectionTracker(
 
 export function connectionPath(source?: HostSourceSummary | null) {
   return source?.directState === "active" ? "direct" : (source?.path ?? null);
+}
+
+export function directDisplayState(source: HostSourceSummary) {
+  if (!source.enabled || source.mode !== "auto" || source.path !== "relay" || source.allowNatTraversal === false)
+    return undefined;
+  if (source.directState !== "active" && source.directDiagnostics?.idle) return "idle";
+  return source.directState;
+}
+
+export function directProgress(t: T, source: HostSourceSummary) {
+  const stage = source.directState === "checking" ? source.directDiagnostics?.stage : undefined;
+  if (stage === "recovering") return [t("conn.directStage.recovering")];
+  const title = t("conn.directChecking");
+  return stage ? [title, t(`conn.directStage.${stage}`)] : [title];
 }
 
 export function routeLabelKey(path: RouteKind | "direct") {
@@ -317,10 +322,7 @@ export interface HostFleetSummary {
   unauthorized: number;
 }
 
-export function sourceDisplayName(source: HostSourceSummary | undefined): string {
-  if (!source) return "";
-  return source.alias?.trim() || source.name || "";
-}
+export { sourceDisplayName } from "./display-names.ts";
 
 export function computeHostFleetSummary(
   hostSources: readonly HostSourceSummary[] | undefined,
@@ -348,10 +350,49 @@ export function computeHostFleetSummary(
   };
 }
 
+export function missingLanRoute(source: HostSourceSummary, t: T) {
+  if (source.local || source.paths.includes("lan") || source.path === "lan") return null;
+  if (source.lanAccess === "not_granted") {
+    return { status: t("host.detail.lanNotGranted"), hint: t("host.detail.lanPair") };
+  }
+  return {
+    status: t(source.lanAccess === "disabled" ? "host.detail.lanOff" : "host.detail.routeMissing"),
+    hint: t("host.detail.lanRefresh"),
+  };
+}
+
 export function sourceDotState(source: HostSourceSummary | undefined, fallback: ConnectionStatus): HostDotState {
   if (!source) return fallback;
   if (!source.enabled) return "offline";
   return source.connection;
+}
+
+/** Keep the Host selector available without adding a retry action to every row. */
+export function isQuietReconnect(source?: HostSourceSummary | null): boolean {
+  return Boolean(
+    source?.enabled &&
+      (source.connection === "connecting" || source.connection === "reconnecting") &&
+      (source.silentReconnectGrace || (source.connection === "connecting" && !source.error)),
+  );
+}
+
+/** Keep timeouts out of the sidebar. Users can inspect the cause in the Host popover. */
+export function connectionIssue(error: string | null, t: T, surface: "sidebar" | "popover"): string | null {
+  if (!error) return null;
+  const issue = classifyUserError(error, t);
+  if (issue.kind === "timeout") return surface === "popover" ? issue.message : null;
+  if (
+    issue.retryable &&
+    ["network", "relay_unavailable", "local_host_unavailable", "host_disconnected"].includes(issue.kind)
+  )
+    return null;
+  if (
+    /^(?:local_host_unavailable|host_disconnected|Host responded 50[0234]|SSE stream received no heartbeat)/i.test(
+      error,
+    )
+  )
+    return null;
+  return issue.message;
 }
 
 export function isLoopbackUrl(url: string | undefined): boolean {
@@ -427,12 +468,14 @@ export function classifyConnectionPhase(input: ClassifyConnectionInput): Connect
     return "unauthorized";
   }
 
-  if (!online && (isRemoteDisplay || !isLoopbackHost)) {
-    return "device_offline";
-  }
-
+  // A WebView can report no internet while this Host's LAN or VPN stream is live.
+  // Use only the active source, just like its row in the connection popover.
   if (displayConn === "live") {
     return "live";
+  }
+
+  if (!online && (isRemoteDisplay || !isLoopbackHost)) {
+    return "device_offline";
   }
 
   if (displayConn === "offline") {
@@ -531,6 +574,8 @@ export function buildConnectionGuidance(
           : hasTailscaleOnly
             ? t("conn.guide.unreachableTailscale")
             : t("conn.guide.unreachableRemote");
+      } else if (localCtrl.diagnostics?.issue === "unresponsive") {
+        body = localCtrl.describeStatus(null);
       } else {
         body = t("conn.guide.unreachableWeb");
       }
@@ -590,7 +635,8 @@ function useActiveHostSource(): {
 } {
   const api = useShell();
   const destId = useUi((s) => s.dest);
-  const ws = useUi((s) => s.ws);
+  const ws = useUi((s) => (s.dest === "plugins" ? s.ws || s.mobileScopeId : s.ws));
+  const pluginHost = useUi((s) => (s.dest === "plugins" ? s.filter["plugins:host"] : undefined));
   const selectedCompanionId = useUi((s) =>
     s.dest === "companion" ? (s.selectedCompanionRef?.companionId ?? null) : null,
   );
@@ -602,9 +648,11 @@ function useActiveHostSource(): {
   const connectionError = useHostTree((s) => s.connectionError);
   const hostName = useHostTree((s) => s.host?.name ?? "");
   const hostSources = useHostTree((s) => s.hostSources);
+  // Changing a draft target updates only the UI store. The tab key and Host tree stay unchanged.
+  const draftWorkspace = useUi((s) => (key?.startsWith("new:") ? s.comp[key]?.workspaceId : undefined));
   const activeWsId = useHostTree((s) => {
     const dest = api.dests[destId];
-    return (key && dest.tabs?.wsOf?.(key, s, api.ui.getState())) || ws;
+    return draftWorkspace || (key && dest.tabs?.wsOf?.(key, s, api.ui.getState())) || ws;
   });
   const compSession = useHostTree((s) =>
     compSessionId ? (s.computerSessions?.find((x) => x.id === compSessionId) ?? null) : null,
@@ -619,6 +667,11 @@ function useActiveHostSource(): {
   });
 
   const activeSource = useMemo(() => {
+    if (destId === "plugins") {
+      const current = activeWsId ? api.host.directory?.sourceForWorkspace(activeWsId) : undefined;
+      const { source } = resolvePluginHost(hostSources, pluginHost, current);
+      if (source) return source;
+    }
     if (destId === "computer" && compSessionId) {
       const matched = getHostSourceForSession(api.host, compSession, compSessionId);
       if (matched) return matched;
@@ -636,7 +689,7 @@ function useActiveHostSource(): {
       if (matched) return matched;
     }
     return hostSources?.find((s) => s.local) ?? hostSources?.find((s) => s.enabled) ?? hostSources?.[0];
-  }, [activeCompanionHostId, activeWsId, api.host, compSession, compSessionId, destId, hostSources, key]);
+  }, [activeCompanionHostId, activeWsId, api.host, compSession, compSessionId, destId, hostSources, key, pluginHost]);
 
   return { activeSource, hostSources, connection, connectionError, hostName };
 }
@@ -681,6 +734,7 @@ export function useConnectionOverview(): ConnectionOverview {
   const t = useT();
   const locale = useLocale();
   const online = useOnlineStatus();
+  const labels = useHostLabels();
   const { activeSource, hostSources, connection, connectionError, hostName } = useActiveHostSource();
   const storeSyncWarnings = useHostTree((s) => s.syncWarnings);
   const hasCachedContent = useHostTree((s) => s.workspaces.length > 0 || s.agents.length > 0);
@@ -688,18 +742,21 @@ export function useConnectionOverview(): ConnectionOverview {
   const pendingOutboxCount = useOutboxTotalCount();
   const isRemoteOnly = isRemoteOnlyPlatform(api.platform);
 
-  const enabledHostCount = useMemo(() => hostSources?.filter((s) => s.enabled).length ?? 0, [hostSources]);
-  const isMultiHost = enabledHostCount > 1;
+  const isMultiHost = labels.multiple;
   const isRemoteActive = !!activeSource && !activeSource.local;
   // A sibling outage belongs to that machine's row, never to the active workspace.
   const displaySource = activeSource;
   const displayConn = sourceDotState(activeSource, connection);
   const isRemoteDisplay = isRemoteOnly || (!!displaySource && !displaySource.local);
 
-  const localStoppedOrDown = !isRemoteDisplay && displayConn !== "live" && (!displaySource || displaySource.local);
+  const localStoppedOrDown =
+    !isRemoteDisplay &&
+    displayConn !== "live" &&
+    displayConn !== "unauthorized" &&
+    (!displaySource || displaySource.local);
   const localCtrl = useLocalHostControl({ enabled: localStoppedOrDown });
-  // A single missed local observation can be reported as a stale lock when a
-  // managed process exists. Keep checking while the SDK establishes the stream.
+  // Recheck an inconclusive observation while the SDK establishes the stream.
+  // An expired retry window alone cannot establish a stale lock.
   const issue = localCtrl.diagnostics?.issue;
   const unconfirmed =
     localStoppedOrDown &&
@@ -710,7 +767,7 @@ export function useConnectionOverview(): ConnectionOverview {
   const localFailed = Boolean(
     localStoppedOrDown && localCtrl.supported && !localCtrl.starting && !localBlocked && localCtrl.hasFailure,
   );
-  const localStoppedCleanly = Boolean(
+  const stopped = Boolean(
     localStoppedOrDown &&
       localCtrl.supported &&
       !localCtrl.starting &&
@@ -719,6 +776,10 @@ export function useConnectionOverview(): ConnectionOverview {
       localCtrl.status &&
       (localCtrl.status.state === "closed" || localCtrl.status.state === "absent"),
   );
+  // A warm window can observe the short gap between two Host processes.
+  // Keep the normal reconnect window unless the user explicitly stopped it.
+  const verifyingStop =
+    stopped && localCtrl.status?.startup === "allowed" && Boolean(displaySource ? displaySource.host : hostName);
 
   // Only count as an active reconnect episode when a real Host is actually being retried.
   const isNoHost = isRemoteOnly && Array.isArray(hostSources) && hostSources.length === 0;
@@ -732,7 +793,7 @@ export function useConnectionOverview(): ConnectionOverview {
     !isNoHost &&
     !isAllPaused &&
     !isDeviceOffline &&
-    !localStoppedCleanly &&
+    (!stopped || verifyingStop) &&
     !localFailed &&
     !localBlocked &&
     !localCtrl.starting &&
@@ -742,10 +803,10 @@ export function useConnectionOverview(): ConnectionOverview {
       : null;
 
   const trackerKey = displaySource?.key ?? DEFAULT_TRACKER_KEY;
-  const tracker = useConnectionTracker(api.host, trackerKey, tryingKind, displaySource);
+  const tracker = useConnectionTracker(api.host, trackerKey, tryingKind);
 
   const { refreshStatus } = localCtrl;
-  const recheckLocalStatus = unconfirmed && tracker.graceElapsed && !tracker.stalled;
+  const recheckLocalStatus = (unconfirmed || verifyingStop) && tracker.graceElapsed && !tracker.stalled;
   useEffect(() => {
     if (!recheckLocalStatus) return;
     // The same Host can be displayed by multiple views during a single outage.
@@ -789,9 +850,9 @@ export function useConnectionOverview(): ConnectionOverview {
     isLoopbackHost,
     localSupported: localCtrl.supported,
     localStarting: localCtrl.starting || localCtrl.recovering,
-    localBlocked: localBlocked || (unconfirmed && tracker.stalled && !tracker.manualRetrying),
+    localBlocked: localBlocked || (unconfirmed && issue === "stale_lock" && tracker.stalled && !tracker.manualRetrying),
     localFailed,
-    localStoppedCleanly,
+    localStoppedCleanly: stopped && (!verifyingStop || (tracker.stalled && !tracker.manualRetrying)),
     stalled: tracker.stalled,
     manualRetrying: tracker.manualRetrying,
   });
@@ -802,7 +863,7 @@ export function useConnectionOverview(): ConnectionOverview {
   const displayName =
     phase === "no_host"
       ? t("conn.noHost")
-      : sourceDisplayName(displaySource) ||
+      : labels.name(displaySource) ||
         (displaySource?.local === false ? displaySource.key : hostName || t("host.localService"));
 
   const fleetSummary = useMemo(() => computeHostFleetSummary(hostSources, connection), [connection, hostSources]);
@@ -893,6 +954,7 @@ export function useConnectionOverview(): ConnectionOverview {
         ? displaySource.error
         : connectionError;
   const activeRoute = connectionPath(displaySource);
+  const direct = displaySource && directDisplayState(displaySource);
   const jitterNote = linkQuality?.jitterMs != null && linkQuality.jitterMs >= 30 ? `±${linkQuality.jitterMs}ms` : null;
   const liveRemoteTip =
     phase === "live" && isRemoteDisplay && activeRoute
@@ -904,14 +966,15 @@ export function useConnectionOverview(): ConnectionOverview {
             ? [t(`conn.quality.${linkQuality.grade}`)]
             : []),
           ...(linkQuality?.constrained && linkQuality.reason !== "relay_metered" ? [t("conn.saverActive")] : []),
-          ...(displaySource?.directState === "checking" ? [t("conn.directChecking")] : []),
+          ...(direct === "idle" ? [t("conn.directIdle")] : []),
+          ...(direct === "checking" && displaySource ? directProgress(t, displaySource) : []),
           ...(pendingOutboxCount > 0 ? [t("conn.outboxPendingBadge", { count: pendingOutboxCount })] : []),
         ].join(" · ")
       : null;
   const tipText =
     phase === "no_host"
       ? t("conn.guide.noHostTitle")
-      : unconfirmed && isBusy
+      : phase === "connecting" || phase === "reconnecting" || phase === "unreachable"
         ? `${displayName} · ${statusText}`
         : localStoppedOrDown && localCtrl.supported
           ? `${displayName} · ${localCtrl.describeStatus(rawError)}`

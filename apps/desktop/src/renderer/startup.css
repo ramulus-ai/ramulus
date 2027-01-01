@@ -1,5 +1,5 @@
-/* Scoped startup surface shown before the shared Workbench mounts.
-   All tokens are --boot-* prefixed and gated on :has(.boot-shell) so zero rules bleed after React mounts. */
+/* Keep startup styles independent of descendant changes in the mounted Workbench.
+   A relational selector on html can invalidate the entire sidebar on each tab switch. */
 :root,
 :root[data-theme="neutral"][data-appearance="light"] {
   --boot-bg: #f4f5f7;
@@ -112,7 +112,7 @@
 }
 
 :root[data-native-translucency] {
-  --boot-tl: var(--tl, 0.75);
+  --boot-tl: var(--tl, 0);
   --boot-tl-curve: calc(var(--boot-tl) * (2 - var(--boot-tl)));
   --boot-fill: color-mix(in srgb, var(--boot-bg) calc(100% - var(--boot-tl-curve) * 90%), transparent);
 }
@@ -127,8 +127,8 @@
   }
 }
 
-html:has(.boot-shell),
-html:has(.boot-shell) body {
+html[data-booting],
+html[data-booting] body {
   margin: 0;
   height: 100%;
   background: var(--boot-fill, var(--boot-bg));
@@ -140,7 +140,7 @@ html:has(.boot-shell) body {
 }
 
 /* Paint the translucent tint once so its density matches the mounted window chrome. */
-html[data-native-translucency]:has(.boot-shell) body {
+html[data-native-translucency][data-booting] body {
   background: transparent;
 }
 
@@ -152,6 +152,37 @@ html[data-native-translucency]:has(.boot-shell) body {
   justify-items: center;
   padding: 44px 24px;
   text-align: center;
+}
+
+/* A quiet preview under the emblem, with the same crop as the mounted wallpaper. */
+html[data-backdrop="custom"][data-booting] {
+  background: var(--boot-bg);
+}
+[data-backdrop="custom"] .boot-shell {
+  isolation: isolate;
+  overflow: clip;
+}
+[data-backdrop="custom"] .boot-shell[data-boot-state="loading"]::before {
+  content: "";
+  position: fixed;
+  z-index: -1;
+  inset: calc(-1 * var(--photo-bleed, 0px));
+  background: var(--boot-photo, none) center / cover no-repeat;
+  filter: blur(var(--photo-blur, 0px));
+  opacity: calc(var(--boot-photo-opacity, 0) * 0.25);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .boot-shell::before {
+    transition: opacity var(--motion-surface, 180ms) var(--ease-standard, ease-out);
+  }
+}
+:root[data-appearance="dark"] .boot-shell::before {
+  filter: blur(var(--photo-blur, 0px)) brightness(0.72);
+}
+@media (prefers-reduced-transparency: reduce) {
+  .boot-shell::before {
+    display: none;
+  }
 }
 
 .boot-drag {

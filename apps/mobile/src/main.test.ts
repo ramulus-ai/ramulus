@@ -1,5 +1,11 @@
 import { Capacitor } from "@capacitor/core";
-import { type HostBindingsDocument, hostProofPayload } from "@ramulus/core";
+import {
+  encodeHostInvitationDeepLink,
+  type HostDirectory,
+  parseHostInvitation,
+  saveStoredCloudSession,
+} from "@ramulus/client";
+import { HostAccessRoutes, type HostBindingsDocument, hostProofPayload } from "@ramulus/core";
 import { saveClientFile } from "@ramulus/workbench-ui";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { MobileNightlyBuildMetadata } from "./build-metadata.ts";
@@ -15,6 +21,15 @@ import {
   syncMobileStatusBar,
   syncMobileSystemChrome,
 } from "./main.ts";
+
+// Mounting the shell also polls release settings. Keep these tests offline
+// without intercepting the real device and directory request paths under test.
+vi.mock("@ramulus/client/release-policy", async (original) => ({
+  ...(await original<typeof import("@ramulus/client/release-policy")>()),
+  readPolicy: async () => {
+    throw new Error("Release policy unavailable offline");
+  },
+}));
 
 type ListenerFn = (...args: unknown[]) => void;
 
@@ -84,6 +99,7 @@ describe("@ramulus/mobile", () => {
     setCapacitorPlugins(undefined);
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
   });
 
   describe("syncMobileSystemChrome & syncMobileStatusBar", () => {
@@ -221,6 +237,19 @@ describe("@ramulus/mobile", () => {
   });
 
   describe("parseMobileDeepLink", () => {
+    it("does not interpret plugin URLs as invite or pairing data", () => {
+      const url = "https://ramulus.app/plugins/p-demo/review?version=1.0.0";
+      expect(parseMobileDeepLink(url, "stable")).toEqual({
+        url,
+      });
+      expect(parseMobileDeepLink(url, "nightly")).toEqual({ url });
+      for (const raw of [
+        `${url}#ramulus-invite:secret`,
+        "https://ramulus.app/plugins/p-demo/pair#code",
+        "https://ramulus.app/plugins/p-demo/%2561",
+      ])
+        expect(parseMobileDeepLink(raw, "stable")).toEqual({ url: raw });
+    });
     it("parses pair, invite, universal link, and agent URLs", () => {
       expect(parseMobileDeepLink("ramulus://pair#code-123")).toEqual({
         url: "ramulus://pair#code-123",
@@ -508,6 +537,37 @@ describe("@ramulus/mobile", () => {
 
       dispose();
       window.removeEventListener("ramulus:deep-link", handler);
+    });
+
+    it.each(["event", "launch"])("delivers a cold OAuth callback once when %s arrives first", async (first) => {
+      const url = "ramulus://auth/callback?code=demo&state=first";
+      const onDeepLink = vi.fn();
+      const close = vi.fn(async () => {});
+      const listeners = new Map<string, ListenerFn>();
+      setCapacitorPlugins({
+        Browser: { close },
+        App: {
+          getLaunchUrl: async () => ({ url }),
+          addListener: (name: string, fn: ListenerFn) => {
+            listeners.set(name, fn);
+            return { remove: vi.fn() };
+          },
+        },
+      });
+      const dispose = installMobileLifecycleHooks({ onDeepLink });
+      try {
+        if (first === "launch") await flushMicrotasks();
+        listeners.get("appUrlOpen")?.({ url });
+        await flushMicrotasks();
+        expect(onDeepLink).toHaveBeenCalledTimes(1);
+        expect(close).toHaveBeenCalledTimes(1);
+        listeners.get("appUrlOpen")?.({ url: "ramulus://auth/callback?error=access_denied&state=second" });
+        listeners.get("appUrlOpen")?.({ url: "ramulus://auth/callback?code=retry&state=third" });
+        expect(onDeepLink.mock.calls.map(([link]) => link.cloudAuthState)).toEqual(["first", "second", "third"]);
+        expect(close).toHaveBeenCalledTimes(3);
+      } finally {
+        dispose();
+      }
     });
 
     it("dispatches cancelable ramulus:back-navigation first and only minimizes when NOT prevented", async () => {
@@ -979,6 +1039,126 @@ describe("@ramulus/mobile", () => {
   });
 
   describe("createMobileRemoteHosts", () => {
+    it("waits for one Android LAN prompt before QR proof or short-code claim, then recovers the saved redemption", async () => {
+      vi.spyOn(Capacitor, "isNativePlatform").mockReturnValue(true);
+      vi.spyOn(Capacitor, "getPlatform").mockReturnValue("android");
+      let deny!: () => void;
+      const prompt = new Promise<{ granted: boolean }>((resolve) => {
+        deny = () => resolve({ granted: false });
+      });
+      const ensureAccess = vi.fn(async () => ({ granted: true })).mockReturnValueOnce(prompt);
+      setCapacitorPlugins({ RamulusLocalNetwork: { ensureAccess } });
+      const keys = await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"]);
+      const { binding } = sampleBindingsDocument().hosts[0]!;
+      const origin = "http://192.168.1.42:4317";
+      const identity = {
+        hostId: binding.hostId,
+        dataEpoch: binding.dataEpoch,
+        instanceId: "instance",
+        publicKey: Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url"),
+      };
+      const invitation = parseHostInvitation(
+        encodeHostInvitationDeepLink({
+          ...identity,
+          id: "invite-1",
+          expiresAt: Date.now() + 60000,
+          code: VALID_TOKEN,
+          routes: [{ kind: "lan", origin }],
+        }),
+      );
+      const add = vi.fn(async (device: typeof binding, enabled = true): Promise<void> => {
+        await restored.saveBinding(device.hostId, { binding: device, enabled });
+        expect((await storage.load()).pending).toBeNull();
+      });
+      const directory = { add } as unknown as Parameters<typeof createMobileRemoteHosts>[0];
+      const storage = createMobileBindingsStorage();
+      const { remoteHosts } = createMobileRemoteHosts(directory, storage);
+      const seen: string[] = [];
+      const send: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        expect(url.origin).toBe(origin);
+        expect(init).toMatchObject({ credentials: "omit", redirect: "error" });
+        expect(new Headers(init?.headers).has("authorization")).toBe(false);
+        seen.push(url.pathname);
+        if (url.pathname === HostAccessRoutes.claim) return Response.json(invitation);
+        if (url.pathname === HostAccessRoutes.proof) {
+          const nonce = url.searchParams.get("nonce")!;
+          const signature = await crypto.subtle.sign("Ed25519", keys.privateKey, hostProofPayload(identity, nonce));
+          return Response.json({ ...identity, nonce, signature: Buffer.from(signature).toString("base64url") });
+        }
+        if (url.pathname === HostAccessRoutes.preview) {
+          return Response.json({ ...binding.grant, hostId: binding.hostId, id: invitation.id });
+        }
+        expect(url.pathname).toBe(HostAccessRoutes.redeem);
+        const body = JSON.parse(String(init?.body));
+        expect(body.deviceToken).toBe((await storage.load()).pending?.input.deviceToken);
+        return Response.json({ ...binding.grant, devicePublicKey: body.devicePublicKey });
+      };
+      vi.stubGlobal("fetch", send);
+      const qr = remoteHosts.inspect(invitation);
+      const manual = remoteHosts.claimByShortCode!("192.168.1.42", "K7M4-9P2X");
+      expect(ensureAccess).toHaveBeenCalledExactlyOnceWith({ interactive: true });
+      expect(seen).toEqual([]);
+      const denied = Promise.all(
+        [qr, manual].map((result) => expect(result).rejects.toMatchObject({ code: "local_network_denied" })),
+      );
+      const cancelled = new AbortController();
+      const other = remoteHosts.inspect(invitation, cancelled.signal);
+      cancelled.abort();
+      await expect(other).rejects.toMatchObject({ name: "AbortError" });
+      expect(ensureAccess).toHaveBeenCalledTimes(1);
+      deny();
+      await denied;
+      expect(seen).toEqual([]);
+      const inspected = await remoteHosts.claimByShortCode!(origin, "K7M4-9P2X");
+      expect(seen).toEqual([HostAccessRoutes.claim, HostAccessRoutes.proof, HostAccessRoutes.preview]);
+      expect(add).not.toHaveBeenCalled();
+      expect((await remoteHosts.inspect(invitation)).preview).toEqual(inspected.preview);
+      ensureAccess.mockResolvedValueOnce({ granted: false });
+      await expect(remoteHosts.pair(inspected, "Android")).rejects.toMatchObject({ code: "local_network_denied" });
+      expect(seen).not.toContain(HostAccessRoutes.redeem);
+      const initialBindings = await storage.load();
+      expect(initialBindings.pending).toBeTruthy();
+      const abandoned = createMobileRemoteHosts(directory, storage, { initialBindings });
+      await remoteHosts.discardPending();
+      const requests = seen.length;
+      await expect(abandoned.remoteHosts.resume()).rejects.toMatchObject({ code: "host_connections_changed" });
+      expect(seen).toHaveLength(requests);
+      expect(add).not.toHaveBeenCalled();
+      await storage.save(initialBindings);
+      const restored = createMobileRemoteHosts(directory, storage, { initialBindings });
+      await expect(restored.remoteHosts.resume()).resolves.toBe(binding.hostId);
+      expect(seen.slice(-2)).toEqual([HostAccessRoutes.proof, HostAccessRoutes.redeem]);
+      expect(add).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ routes: invitation.routes }), true);
+      expect((await storage.load()).pending).toBeNull();
+    });
+
+    it("does not send a cancelled claim after permission, prompt for public HTTP or downgrade explicit HTTPS", async () => {
+      vi.spyOn(Capacitor, "isNativePlatform").mockReturnValue(true);
+      vi.spyOn(Capacitor, "getPlatform").mockReturnValue("android");
+      const ensureAccess = vi.fn(async () => ({ granted: true }));
+      setCapacitorPlugins({ RamulusLocalNetwork: { ensureAccess } });
+      const directory = {} as Parameters<typeof createMobileRemoteHosts>[0];
+      const { remoteHosts } = createMobileRemoteHosts(directory, createMobileBindingsStorage());
+      const send = vi.fn(async () => {
+        throw new TypeError("fetch failed");
+      });
+      vi.stubGlobal("fetch", send);
+      const claim = remoteHosts.claimByShortCode!;
+      await expect(claim("http://public.example", "K7M4-9P2X")).rejects.toMatchObject({ code: "invalid_host_address" });
+      expect(ensureAccess).not.toHaveBeenCalled();
+      const controller = new AbortController();
+      const aborted = claim("studio.local", "K7M4-9P2X", controller.signal);
+      controller.abort();
+      await expect(aborted).rejects.toMatchObject({ name: "AbortError" });
+      expect(send).not.toHaveBeenCalled();
+      await expect(claim("https://studio.local", "K7M4-9P2X")).rejects.toMatchObject({ code: "host_unreachable" });
+      expect(send).toHaveBeenCalledExactlyOnceWith(
+        "https://studio.local/api/host/invitations/claim",
+        expect.anything(),
+      );
+    });
+
     it.each([
       ["ios", true, true],
       ["android", true, false],
@@ -992,6 +1172,149 @@ describe("@ramulus/mobile", () => {
         expected,
       );
     });
+
+    it("retries just the final secure storage write after restarting with an active Cloud grant", async () => {
+      let durable: string | null = null;
+      let failed = false;
+      const set = async ({ value }: { value: string }) => {
+        const doc: HostBindingsDocument = JSON.parse(value);
+        if (!failed && doc.hosts.length && doc.pendingCloudClaims?.length === 0) {
+          failed = true;
+          throw new Error("secure storage unavailable");
+        }
+        durable = value;
+      };
+      setCapacitorPlugins({ SecureStoragePlugin: { get: async () => ({ value: durable }), set } });
+      const accessToken = "synthetic-mobile-session";
+      saveStoredCloudSession({
+        accessToken,
+        controlPlaneUrl: "https://example.invalid",
+        refreshToken: "r".repeat(32),
+        entitlementsJwt: "e".repeat(32),
+        expiresAt: Date.now() + 120_000,
+        user: {
+          id: "owner",
+          email: null,
+          emailVerified: false,
+          displayName: "Owner",
+          avatarUrl: null,
+          plan: "free",
+          createdAt: 1,
+        },
+        entitlements: {
+          accountId: "owner",
+          plan: "free",
+          relayTier: "free",
+          relayDailyFrameLimit: 0,
+          maxOnlineHosts: 1,
+          computerLiveRelay: false,
+          largeMediaRelay: false,
+          cloudSync: false,
+          issuedAt: 1,
+          expiresAt: 2,
+          offlineGraceMs: 0,
+        },
+      });
+      const { hostId, dataEpoch, grant, routes } = sampleBindingsDocument().hosts[0]!.binding;
+      const keys = (await crypto.subtle.generateKey("Ed25519", true, ["sign", "verify"])) as CryptoKeyPair;
+      const publicKey = Buffer.from(await crypto.subtle.exportKey("spki", keys.publicKey)).toString("base64url");
+      const identity = { hostId, dataEpoch, publicKey, instanceId: "instance" };
+      const entry = {
+        hostId,
+        dataEpoch,
+        hostPublicKey: publicKey,
+        name: "Studio",
+        platform: null,
+        version: null,
+        routes,
+        relayEdge: null,
+        online: true,
+        lastSeenAt: 1,
+        boundAt: 1,
+      };
+      const requests: string[] = [];
+      const send: typeof fetch = async (input, init) => {
+        const url = new URL(String(input));
+        requests.push(url.pathname);
+        if (url.pathname === HostAccessRoutes.proof) {
+          const nonce = url.searchParams.get("nonce")!;
+          const signature = await crypto.subtle.sign("Ed25519", keys.privateKey, hostProofPayload(identity, nonce));
+          return Response.json({ ...identity, nonce, signature: Buffer.from(signature).toString("base64url") });
+        }
+        expect(url.pathname).toBe(HostAccessRoutes.cloudClaim);
+        const { devicePublicKey } = JSON.parse(String(init?.body));
+        return Response.json({ ...grant, origin: "cloud", devicePublicKey });
+      };
+      const directory = {
+        add: (binding, enabled = true): Promise<void> => first.saveBinding(hostId, { binding, enabled }),
+      } as HostDirectory;
+      const first = createMobileRemoteHosts(directory, createMobileBindingsStorage(), { fetchRoute: () => send });
+      await expect(first.remoteHosts.pairCloudHost!(entry, accessToken, grant.name)).rejects.toMatchObject({
+        code: "cloud_claim_pending",
+      });
+      expect(failed).toBe(true);
+      const storage = createMobileBindingsStorage();
+      const initialBindings = await storage.load();
+      const row = initialBindings.hosts[0]!;
+      expect(row.binding.token).toBe(initialBindings.pendingCloudClaims![0]!.deviceToken);
+      const restored = createMobileRemoteHosts(directory, storage, { initialBindings, fetchRoute: () => send });
+      for (const change of [
+        { id: "replacement" },
+        { revokedAt: 1 },
+        { expiresAt: 1 },
+        { origin: "invite" as const },
+        { devicePublicKey: "D".repeat(43) },
+        { name: "Different device" },
+      ]) {
+        const binding = { ...row.binding, grant: { ...row.binding.grant, ...change } };
+        const changed = { ...initialBindings, hosts: [{ ...row, binding }] };
+        await storage.save(changed);
+        await restored.reconcileCloudClaims([entry], () => true);
+        expect(await storage.load()).toEqual(changed);
+      }
+      await storage.save(initialBindings);
+      const current = vi.fn(() => false).mockReturnValueOnce(true);
+      await restored.reconcileCloudClaims([entry], current);
+      expect(await storage.load()).toEqual(initialBindings);
+      await restored.reconcileCloudClaims([entry], () => true);
+      expect(await storage.load()).toEqual({ ...initialBindings, pendingCloudClaims: [] });
+      expect(requests).toEqual([HostAccessRoutes.proof, HostAccessRoutes.cloudClaim]);
+      saveStoredCloudSession(null);
+    });
+
+    it("merges mobile Host edits across controllers without reviving old grants or losing an unresolved Cloud pairing", async () => {
+      const doc = sampleBindingsDocument();
+      const directory = {} as Parameters<typeof createMobileRemoteHosts>[0];
+      const storage = createMobileBindingsStorage();
+      const { binding } = doc.hosts[0]!;
+      const claim = {
+        operationId: "op",
+        phase: "submitted" as const,
+        hostId: "awaiting",
+        dataEpoch: "epoch",
+        publicKey: "P".repeat(43),
+        accountId: "owner",
+        controlPlaneUrl: "https://example.invalid",
+        boundAt: 1,
+        name: "Phone",
+        devicePublicKey: "D".repeat(43),
+        deviceToken: "T".repeat(43),
+      };
+      await storage.save({ ...doc, pendingCloudClaims: [claim] });
+      const first = createMobileRemoteHosts(directory, storage, { initialBindings: doc });
+      const old = createMobileRemoteHosts(directory, createMobileBindingsStorage(), { initialBindings: doc });
+      await Promise.all([
+        first.saveBinding(binding.hostId, { binding: { ...binding, token: "z".repeat(43) }, enabled: true }),
+        old.saveBinding("other", { binding: { ...binding, hostId: "other" }, enabled: true }),
+      ]);
+      await expect(old.saveBinding(binding.hostId)).rejects.toMatchObject({ code: "host_connections_changed" });
+      await old.remoteHosts.discardPending();
+      const restored = await storage.load();
+      expect(restored.hosts).toHaveLength(2);
+      expect(restored.hosts.find((item) => item.binding.hostId === binding.hostId)?.binding.token).toBe("z".repeat(43));
+      expect(restored.pendingCloudClaims).toEqual([claim]);
+    });
+
     it("remembers either decision on this device across restarts, Host additions and re-pairing", async () => {
       const directory = {} as Parameters<typeof createMobileRemoteHosts>[0];
       const storage = createMobileBindingsStorage();
@@ -999,15 +1322,17 @@ describe("@ramulus/mobile", () => {
       vi.spyOn(Capacitor, "isNativePlatform").mockReturnValue(true);
       const doc = sampleBindingsDocument();
       const { binding } = doc.hosts[0]!;
+      await storage.save(doc);
       const first = createMobileRemoteHosts(directory, storage, { initialBindings: doc });
       expect(first.remoteHosts.aiSharing!.decision()).toBeUndefined();
       await first.remoteHosts.aiSharing!.setEnabled(true);
-      await first.saveBindings([...doc.hosts, { binding: { ...binding, hostId: "host_beta" }, enabled: true }]);
+      await first.saveBinding("host_beta", { binding: { ...binding, hostId: "host_beta" }, enabled: true });
       const next = createMobileRemoteHosts(directory, storage, { initialBindings: await storage.load() });
       expect(next.remoteHosts.aiSharing!.decision()).toBe(true);
       await next.remoteHosts.aiSharing!.setEnabled(false);
-      await next.saveBindings([]);
-      await next.saveBindings([{ binding: { ...binding, dataEpoch: "epoch_2" }, enabled: true }]);
+      await next.saveBinding(binding.hostId);
+      await next.saveBinding("host_beta");
+      await next.saveBinding(binding.hostId, { binding: { ...binding, dataEpoch: "epoch_2" }, enabled: true });
       expect((await storage.load()).aiSharing).toBe(false);
       expect((await createMobileBindingsStorage({ storageKey: "separate" }).load()).aiSharing).toBeUndefined();
       vi.spyOn(storage, "save").mockRejectedValueOnce(new Error("disk"));
@@ -1045,7 +1370,7 @@ describe("@ramulus/mobile", () => {
         backend: "localStorage",
         error: "Host credentials data is corrupted",
       });
-      await expect(controller.saveBindings([])).rejects.toThrow("Host credentials data is corrupted");
+      await expect(controller.saveBinding("host_alpha")).rejects.toThrow("Host credentials data is corrupted");
 
       await controller.remoteHosts.resetCorruptedStorage?.();
       expect(controller.remoteHosts.storageStatus?.()).toEqual({
@@ -1054,7 +1379,7 @@ describe("@ramulus/mobile", () => {
       });
       expect(localStorage.getItem("ramulus.mobile.bindings.v1")).toBeNull();
       const doc = sampleBindingsDocument();
-      await expect(controller.saveBindings(doc.hosts)).resolves.toBeUndefined();
+      await expect(controller.saveBinding(doc.hosts[0]!.binding.hostId, doc.hosts[0]!)).resolves.toBeUndefined();
       await expect(storage.load()).resolves.toEqual(doc);
 
       await controller.remoteHosts.setAlias?.("host_alpha", "My Studio");
@@ -1063,6 +1388,23 @@ describe("@ramulus/mobile", () => {
   });
 
   describe("startMobileWorkbench", () => {
+    // A mount can check signed release settings even with no Host. Keep these
+    // startup tests offline and catch unexpected plugin downloads at boot.
+    const requests: string[] = [];
+    beforeEach(() => {
+      requests.length = 0;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+        requests.push(url.pathname);
+        return new Response(null, { status: 404 });
+      });
+    });
+    afterEach(() => {
+      expect(requests.filter((path) => path.startsWith("/api/plugins/") || path.startsWith("/v1/catalog/"))).toEqual(
+        [],
+      );
+    });
+
     it("starts the scoped chat before either the Host snapshot or the locale catalog is ready", async () => {
       const doc = sampleBindingsDocument();
       const binding = doc.hosts[0]?.binding;
@@ -1141,7 +1483,11 @@ describe("@ramulus/mobile", () => {
       root.remove();
     });
 
-    it("buffers cold-launch deep links before Workbench mounts and opens remote pairing instead of PairRoute on mobile /pair#", async () => {
+    // Cold transforms of the lazy Workbench modules can exceed the five-second test default.
+    // Keep the separate four-second DOM assertion once those imports have settled.
+    it("buffers cold-launch deep links before Workbench mounts and opens remote pairing instead of PairRoute on mobile /pair#", {
+      timeout: 60_000,
+    }, async () => {
       setCapacitorPlugins({
         App: {
           getLaunchUrl: vi.fn(async () => ({ url: "https://studio.local:4317/pair#AbCdEf123456" })),
@@ -1157,7 +1503,9 @@ describe("@ramulus/mobile", () => {
         autoOnboard: false,
       });
       try {
-        // The cold-launch handler imports the remote pairing dialog asynchronously.
+        // Let the launch event reach the Workbench and its lazy pairing module load before checking the DOM.
+        await flushMicrotasks();
+        await vi.dynamicImportSettled();
         await vi.waitFor(() => expect(document.querySelector(".host-pair-flow")).toBeTruthy(), { timeout: 4_000 });
         expect(root.textContent).not.toContain("正在用一次性配对码换取会话");
         expect(root.textContent).not.toContain("配对没有成功");

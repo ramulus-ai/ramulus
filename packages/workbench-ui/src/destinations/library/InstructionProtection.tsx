@@ -1,5 +1,6 @@
 import { newCommandId } from "@ramulus/client";
 import {
+  instructionSetOrder,
   type NativeSyncProblem,
   type NativeSyncStatus,
   type ProjectNativeStatus,
@@ -70,7 +71,7 @@ function SharedFileAssignments({
       e.resource.kind === "instruction" &&
       !e.disabled &&
       !e.offHere &&
-      (e.resource.setId ?? "default") === settings.activeInstructionSetId,
+      instructionSetOrder(settings).includes(e.resource),
   );
   const pending = mutation.pendingKeys.size > 0;
   return (
@@ -88,41 +89,43 @@ function SharedFileAssignments({
                 <legend>{rule.name}</legend>
                 {rule.text ? <p dir="auto">{rule.text}</p> : null}
                 <div className="lib-protect-actions">
-                  {agents.map((agent) => {
-                    const target = resolveLibraryTarget(current, workspaceId, agent.id);
-                    const assigned = target.source === "workspace" && target.enabled;
-                    const inherited = target.source === "global" && target.enabled;
-                    const unavailable = targetEligibility(agent, rule, workspaceId, status);
-                    const extra = rule.executorAddenda?.[agent.id];
-                    return (
-                      <button
-                        key={agent.id}
-                        className="btn sm"
-                        type="button"
-                        aria-label={`${agent.name} · ${rule.name}`}
-                        aria-pressed={assigned}
-                        aria-busy={mutation.intentsFor(entry.id)?.has(agent.id) || undefined}
-                        title={unavailable ? t(unavailable) : extra || agent.name}
-                        disabled={mutation.locked || inherited || (!assigned && !!unavailable)}
-                        onClick={async () => {
-                          await mutation.assign(
-                            entry.id,
-                            [{ executor: agent.id, enabled: !assigned, inherit: assigned }],
-                            !!status?.supportsAssignment,
-                          );
-                          changed?.();
-                        }}
-                      >
-                        <ExecLogo executor={agent.logo} />
-                        {agent.name}
-                        {inherited ? (
-                          t("library.assignment.inherited")
-                        ) : (
-                          <Icon name={assigned ? "check" : "plus"} cls="xs" />
-                        )}
-                      </button>
-                    );
-                  })}
+                  {agents
+                    .filter((a) => instructionSetOrder(settings, a.id).includes(rule))
+                    .map((agent) => {
+                      const target = resolveLibraryTarget(current, workspaceId, agent.id);
+                      const assigned = target.source === "workspace" && target.enabled;
+                      const inherited = target.source === "global" && target.enabled;
+                      const unavailable = targetEligibility(agent, rule, workspaceId, status);
+                      const extra = rule.executorAddenda?.[agent.id];
+                      return (
+                        <button
+                          key={agent.id}
+                          className="btn sm"
+                          type="button"
+                          aria-label={`${agent.name} · ${rule.name}`}
+                          aria-pressed={assigned}
+                          aria-busy={mutation.intentsFor(entry.id)?.has(agent.id) || undefined}
+                          title={unavailable ? t(unavailable) : extra || agent.name}
+                          disabled={mutation.locked || inherited || (!assigned && !!unavailable)}
+                          onClick={async () => {
+                            await mutation.assign(
+                              entry.id,
+                              [{ executor: agent.id, enabled: !assigned, inherit: assigned }],
+                              !!status?.supportsAssignment,
+                            );
+                            changed?.();
+                          }}
+                        >
+                          <ExecLogo executor={agent.logo} />
+                          {agent.name}
+                          {inherited ? (
+                            t("library.assignment.inherited")
+                          ) : (
+                            <Icon name={assigned ? "check" : "plus"} cls="xs" />
+                          )}
+                        </button>
+                      );
+                    })}
                 </div>
               </fieldset>
             );
@@ -189,7 +192,7 @@ export function InstructionConflict({
         e.disabled ||
         e.offHere ||
         e.resource.kind !== "instruction" ||
-        (e.resource.setId ?? "default") !== settings.activeInstructionSetId
+        !instructionSetOrder(settings).includes(e.resource)
       )
         return false;
       return agents.some((agent) => resolveLibraryTarget(e, workspace.id, agent.id).source === "workspace");

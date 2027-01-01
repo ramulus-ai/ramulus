@@ -5,7 +5,8 @@
 // - Standalone Ramulbot-style artifact cards, compact choice pills, capped ref chips (+N expand)
 // - Hover-revealed (tap-revealed on touch) timestamps & turn-trace links
 // - Warm vertically centered empty state with interactive Companion avatar
-import type { CompanionOutboxItem } from "@ramulus/client";
+
+import { type CompanionOutboxItem, cacheScopeKey } from "@ramulus/client";
 import { isCompanionProgressUpdate, resolveCompanionPalette } from "@ramulus/companion";
 import {
   type CompanionArtifact,
@@ -16,43 +17,62 @@ import {
   type CompanionStreamPhase,
   type CompanionSummary,
   type CompanionTurn,
+  type CompanionWorkerSession,
   companionFsWorkspaceId,
-  DEFAULT_COMPANION_PERSONA,
   isSafeRamulusHref,
+  normalizeCodexMarkers,
   shortenIdentifier,
   unscopeIdentifier,
 } from "@ramulus/core";
-import { elementScroll, useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
+import {
+  defaultRangeExtractor,
+  elementScroll,
+  observeElementOffset,
+  useVirtualizer,
+  type VirtualItem,
+} from "@tanstack/react-virtual";
 import {
   type CSSProperties,
+  type KeyboardEvent,
   memo,
   type PointerEvent,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
   useCallback,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
+import { formatUserError } from "../errors.ts";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
+import type { MarkdownMedia } from "../markdown-media.ts";
+import { fileRevealItems, resolveLocalWorkspaceFilePath } from "../model/file-reveal.ts";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
 import type { SaveClientFileMode } from "../platform.ts";
 import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
+import { markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
+import { canAnimateStage } from "../shell/stage-motion.ts";
 import { useOptionalUi } from "../state/ui-store.ts";
+import { ActivityLabel } from "../ui/ActivityLabel.tsx";
 import { ComposioConnectCards } from "../ui/ComposioConnectCard.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
+import { motionTime } from "../ui/gesture-motion.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
+import { LoadingDots } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
+import { observeReadingOffset } from "../ui/virtual-scroll.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { JumpToLatest } from "../workbench/JumpToLatest.tsx";
 import { openWebLink } from "../workbench/model/web-links.ts";
+import { RevealFileButton } from "../workbench/rich/FileActions.tsx";
 import { type LightboxImageItem, useImageLightbox } from "../workbench/rich/ImageLightbox.tsx";
 import {
   canCopyFileNatively,
@@ -65,6 +85,7 @@ import {
   resolveDownloadFilename,
   saveMediaFile,
 } from "../workbench/rich/media-actions.ts";
+import { mediaUrlPool } from "../workbench/rich/media-pool.ts";
 import { stripMarkdownForSpeech } from "../workbench/rich-copy.ts";
 import {
   attachQuoteToTarget,
@@ -83,28 +104,34 @@ import {
   companionArtifactIcon,
 } from "./CompanionArtifactPreviewModal.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { CompanionBackdropLayer } from "./CompanionBackdropLayer.tsx";
 import { CompanionDelegationCard } from "./CompanionDelegationCard.tsx";
+import { InlinePreview, inlineKind, MediaPending, mediaTarget, useInlineMedia } from "./CompanionInlineMedia.tsx";
 import { useCompanionStatus } from "./CompanionList.tsx";
-import { CompanionPermissionCard } from "./CompanionPermissionCard.tsx";
+import { CompanionPatBubble } from "./CompanionPatBubble.tsx";
+import { CompanionPermissionCard, type CompanionPermissionCardProps } from "./CompanionPermissionCard.tsx";
+import { CompanionWorkerCard } from "./CompanionWorkerCard.tsx";
 import {
   type CompanionSavedScrollAnchor,
   loadCompanionSavedScrollAnchor,
   saveCompanionScrollAnchor,
-  useCompanionBackdrop,
 } from "./companion-backdrop.ts";
 import { resolveCompanionBubbleTone } from "./companion-bubble-tone.ts";
 import { buildCompanionFailureView, extractRawErrorFromNotice } from "./companion-failure.ts";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { buildQuoteExcerpt, type CompanionReplyQuote, parseQuotedMessage } from "./companion-reply-quote.ts";
-import { companionReplyKey } from "./companion-transcript.ts";
+import { createTailMotion } from "./companion-tail-motion.ts";
+import { companionOpening, companionReplyKey } from "./companion-transcript.ts";
 import { formatShortDuration, turnActionKey } from "./display-status.ts";
 import { openCompanionMessageRef } from "./open-ref.ts";
 import {
+  draftImageRatios,
   useCompanionActions,
   useCompanionArtifactUrl,
   useCompanionDelegations,
   useCompanionSlice,
   type useCompanionVoice,
+  useCompanionWorkers,
   usePatReaction,
 } from "./use-companion.ts";
 
@@ -177,6 +204,15 @@ function isOutboxItemSettled(item: CompanionOutboxItem, keys: CompanionMessageSe
   );
 }
 
+// A batch may replace earlier messages and the tail together. Reuse the
+// virtual rows and derived indexes only if every preceding row is unchanged.
+function sameMessagePrefix(previous: readonly CompanionPublicMessage[], messages: readonly CompanionPublicMessage[]) {
+  for (let i = messages.length - 2; i >= 0; i--) {
+    if (previous[i] !== messages[i]) return false;
+  }
+  return true;
+}
+
 function updateMessageSettlementKeys(
   cache: VisibleOutboxCache | null,
   messages: readonly CompanionPublicMessage[],
@@ -187,7 +223,7 @@ function updateMessageSettlementKeys(
   const previousTail = previous.at(-1);
   const nextTail = messages.at(-1);
   if (previous.length > 0 && previousTail && nextTail) {
-    if (messages.length === previous.length + 1 && messages[previous.length - 1] === previousTail) {
+    if (messages.length === previous.length + 1 && sameMessagePrefix(previous, messages)) {
       const keys = cache.keys;
       addMessageSettlementKeys(keys, nextTail);
       return keys;
@@ -195,7 +231,7 @@ function updateMessageSettlementKeys(
     if (
       messages.length === previous.length &&
       previous.length > 1 &&
-      previous[previous.length - 2] === messages[messages.length - 2] &&
+      sameMessagePrefix(previous, messages) &&
       !hasRemovedMessageSettlementKey(previousTail, nextTail, cache.keys)
     ) {
       const keys = cache.keys;
@@ -348,7 +384,113 @@ function withOccurrenceKeys<T>(items: readonly T[], baseKey: (item: T) => string
   });
 }
 
+// A locally selected image spans two projections (outbox and Host message).
+// Lease the same object URL across their handoff, scoped like other media.
+function useSendPreview(companionId: string, key?: string, file?: File) {
+  const { host } = useShell();
+  const scope = host.scopeForResource?.(companionId);
+  const owner = scope ? cacheScopeKey(scope) : "anon";
+  const resource = `companion-send:${companionId}:${key}`;
+  const [preview, setPreview] = useState(() => (key ? mediaUrlPool.peek(owner, resource) : null));
+  useLayoutEffect(() => {
+    if (!key) {
+      setPreview(null);
+      return;
+    }
+    const url = file ? mediaUrlPool.acquire(owner, resource, file) : mediaUrlPool.retain(owner, resource);
+    setPreview(url);
+    return () => {
+      if (url) mediaUrlPool.release(url);
+    };
+  }, [owner, resource, key, file]);
+  return preview;
+}
+
+function imageFrame(ratio = 4 / 3) {
+  return {
+    style: { "--image-ratio": Math.max(0.72, Math.min(2.2, ratio)) } as CSSProperties,
+    "data-tall": ratio < 2 / 3 ? "true" : undefined,
+  };
+}
+
+function FileCaption({
+  name,
+  previewKind,
+  sizeLabel,
+}: {
+  name: string;
+  previewKind: ReturnType<typeof classifyCompanionArtifactPreview>;
+  sizeLabel: string;
+}) {
+  const t = useT();
+  return (
+    <>
+      <span className="companion-artifact-file-ic" data-kind={previewKind} aria-hidden="true">
+        <Icon name={companionArtifactIcon(previewKind)} cls="sm" />
+      </span>
+      <span className="companion-artifact-file-copy">
+        <b className="ell">{name}</b>
+        <span className="companion-artifact-file-sub">
+          {previewKind !== "binary" ? <span>{t(`companion.artifact.kind.${previewKind}`)}</span> : null}
+          {previewKind !== "binary" && sizeLabel ? <span aria-hidden="true">·</span> : null}
+          {sizeLabel ? <span className="num">{sizeLabel}</span> : null}
+        </span>
+      </span>
+    </>
+  );
+}
+
+function PendingAttachment({ file, companionId, previewKey }: { file: File; companionId: string; previewKey: string }) {
+  const kind = classifyCompanionArtifactPreview({ name: file.name, mime: file.type });
+  const image = kind === "image";
+  const lightbox = useImageLightbox();
+  const url = useSendPreview(companionId, previewKey, image ? file : undefined);
+  const [failed, setFailed] = useState(false);
+  const title = [file.name, formatBytes(file.size)].filter(Boolean).join(" · ");
+  if (!image || failed)
+    return (
+      <div className="companion-artifact-file" title={title}>
+        <div className="companion-artifact-file-main">
+          <FileCaption name={file.name} previewKind={kind} sizeLabel={formatBytes(file.size)} />
+        </div>
+      </div>
+    );
+  return (
+    <div className="companion-artifact-media" title={title} {...imageFrame(draftImageRatios.get(file))}>
+      <button
+        type="button"
+        className="companion-artifact-thumb-btn is-placeholder"
+        aria-label={file.name}
+        disabled={!url}
+        onClick={(event) =>
+          lightbox?.open(
+            [
+              {
+                id: previewKey,
+                thumbnail: event.currentTarget,
+                name: file.name,
+                fileName: file.name,
+                previewUrl: url,
+                mime: file.type,
+                size: file.size,
+                loadFull: async () => file,
+              },
+            ],
+            0,
+          )
+        }
+      >
+        {url ? (
+          <img src={url} alt={file.name} className="companion-artifact-thumb" onError={() => setFailed(true)} />
+        ) : null}
+      </button>
+    </div>
+  );
+}
+
 function CompanionArtifactCard({
+  inline = false,
+  previewKey,
   companionId,
   artifact,
   onOpenImage,
@@ -356,17 +498,27 @@ function CompanionArtifactCard({
 }: {
   companionId: string;
   artifact: CompanionArtifact;
+  inline?: boolean;
+  previewKey?: string | undefined;
   onOpenImage: (item: LightboxImageItem) => void;
   onPreviewArtifact: (artifact: CompanionArtifact) => void;
 }) {
   const api = useShell();
   const t = useT();
   const previewKind = classifyCompanionArtifactPreview(artifact);
+  const kind = inline ? inlineKind(artifact) : null;
+  const media = useInlineMedia(kind, artifact, companionId);
+  const frame = useRef<HTMLDivElement>(null);
   const isImage = previewKind === "image";
-  const { url, loading, error, retry } = useCompanionArtifactUrl(companionId, artifact.artifactId, {
+  const [skipLocal, setSkipLocal] = useState(false);
+  const preview = useSendPreview(companionId, isImage && !skipLocal ? previewKey : undefined);
+  const { url, blob, error, retry } = useCompanionArtifactUrl(companionId, artifact.artifactId, {
     variant: "full",
-    enabled: isImage && Boolean(artifact.artifactId),
+    expectedSize: artifact.sizeBytes,
+    enabled: (inline ? media.enabled : isImage) && !preview && Boolean(artifact.artifactId),
+    priority: inline && !media.requested ? 2 : 0,
   });
+  const [readyUrl, setReadyUrl] = useState<string | null>(null);
   const [failedUrl, setFailedUrl] = useState<string | null>(null);
   const [downloading, setDownloading] = useState(false);
   const sizeLabel = formatBytes(artifact.sizeBytes);
@@ -374,20 +526,29 @@ function CompanionArtifactCard({
     artifact.lqip && /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(artifact.lqip)
       ? artifact.lqip
       : null;
-  const imgBroken = Boolean(error) || (url !== null && failedUrl === url);
+  const displayUrl = url ?? preview;
+  const imgBroken = Boolean(error) || (displayUrl !== null && failedUrl === displayUrl);
+  const ws = companionFsWorkspaceId(companionId);
+  const revealPath = resolveLocalWorkspaceFilePath(api.host, ws, artifact.sourceRelPath);
   const downloadFilename = resolveDownloadFilename({
     fileName: artifact.name,
     sourcePath: artifact.sourceRelPath,
     mime: artifact.mime,
     fallbackBase: isImage ? "image" : "artifact",
   });
+  const companionClient = api.host.client.companion;
+  const loadOriginal =
+    companionClient && artifact.artifactId
+      ? (signal?: AbortSignal) =>
+          companionClient.artifact(companionId, artifact.artifactId, {
+            variant: "full",
+            expectedSize: artifact.sizeBytes,
+            ...(signal ? { signal } : {}),
+          })
+      : undefined;
   const loadFullArtifactBlob = async (signal?: AbortSignal): Promise<Blob | null> => {
-    if (artifact.artifactId && api.host.client.companion) {
-      return api.host.client.companion.artifact(companionId, artifact.artifactId, {
-        variant: "full",
-        ...(signal ? { signal } : {}),
-      });
-    }
+    if (blob) return blob;
+    if (loadOriginal) return loadOriginal(signal);
     if (url) {
       const res = await fetch(url, signal ? { signal } : undefined);
       if (res.ok) return res.blob();
@@ -395,29 +556,23 @@ function CompanionArtifactCard({
     return null;
   };
   const buildLightboxItem = (): LightboxImageItem => {
-    const companionClient = api.host.client.companion;
     return {
       id: `companion-art:${companionId}:${artifact.artifactId}`,
       name: artifact.name,
       fileName: downloadFilename,
       mime: artifact.mime,
-      previewUrl: url ?? safeLqip ?? null,
+      previewUrl: displayUrl ?? safeLqip ?? null,
+      ...(blob ? { blob } : {}),
       size: artifact.sizeBytes,
       sourcePath: artifact.sourceRelPath ?? null,
-      ...(artifact.artifactId && companionClient
-        ? {
-            loadFull: (signal: AbortSignal) =>
-              companionClient.artifact(companionId, artifact.artifactId, { variant: "full", signal }),
-            loadRawFull: (signal: AbortSignal) =>
-              companionClient.artifact(companionId, artifact.artifactId, { variant: "full", signal }),
-          }
-        : {}),
+      onReveal: revealPath && api.platform.revealPath ? () => api.platform.revealPath?.(revealPath) : undefined,
+      ...(loadOriginal ? { loadFull: loadOriginal, loadRawFull: loadOriginal } : {}),
     };
   };
 
   if (isImage) {
     const handleImageContextMenu = (e: ReactMouseEvent<HTMLButtonElement>) => {
-      if (!url || imgBroken) return;
+      if (!displayUrl || imgBroken) return;
       e.preventDefault();
       e.stopPropagation();
       const anchor = e.currentTarget;
@@ -499,63 +654,77 @@ function CompanionArtifactCard({
             }),
         });
       }
+      if (artifact.sourceRelPath) items.push(...fileRevealItems(api, ws, artifact.sourceRelPath));
       items.push(
         { sep: true },
         {
           label: t("media.previewAttachment"),
           icon: "read",
-          run: () => onOpenImage(buildLightboxItem()),
+          run: () => onOpenImage({ ...buildLightboxItem(), thumbnail: anchor }),
         },
       );
       api.overlays.menu(anchor, items, { point: { x: e.clientX, y: e.clientY } });
     };
     return (
-      <div className="companion-artifact-media">
-        {url && !imgBroken ? (
+      <div
+        className="companion-artifact-media"
+        ref={inline ? media.observe : undefined}
+        {...imageFrame(artifact.width && artifact.height ? artifact.width / artifact.height : undefined)}
+      >
+        {displayUrl && !imgBroken ? (
           <button
             type="button"
             className="companion-artifact-thumb-btn"
+            title={[artifact.name, sizeLabel].filter(Boolean).join(" · ")}
             aria-label={artifact.name}
-            onClick={() => onOpenImage(buildLightboxItem())}
+            onClick={(event) => onOpenImage({ ...buildLightboxItem(), thumbnail: event.currentTarget })}
             onContextMenu={handleImageContextMenu}
+            aria-busy={readyUrl !== displayUrl}
           >
+            {readyUrl !== displayUrl ? <MediaPending /> : null}
             <img
-              src={url}
+              src={displayUrl}
               alt={artifact.name}
               className="companion-artifact-thumb"
               loading="eager"
-              onError={() => setFailedUrl(url)}
+              decoding="async"
+              onLoad={() => setReadyUrl(displayUrl)}
+              onError={() => setFailedUrl(displayUrl)}
               style={safeLqip ? { backgroundImage: `url("${safeLqip}")`, backgroundSize: "cover" } : undefined}
             />
           </button>
-        ) : imgBroken || !loading ? (
+        ) : imgBroken ? (
           <button
             type="button"
             className="companion-artifact-thumb-btn is-placeholder"
             aria-label={`${t("media.retry")}: ${artifact.name}`}
             title={error ?? t("media.fullLoadFailed")}
             onClick={() => {
+              setSkipLocal(true);
               setFailedUrl(null);
               retry();
             }}
           >
             <Icon name="reload" cls="sm" />
+            <span className="ell">{artifact.name}</span>
           </button>
         ) : (
           <div
             className="companion-artifact-thumb-btn is-placeholder"
             aria-busy="true"
             style={safeLqip ? { backgroundImage: `url("${safeLqip}")`, backgroundSize: "cover" } : undefined}
-          />
+          >
+            <MediaPending />
+          </div>
         )}
-        <span className="companion-artifact-caption">
-          <Icon name="camera" cls="xs" />
-          <span className="ell">{artifact.name}</span>
-          {sizeLabel ? <span className="companion-artifact-size num">{sizeLabel}</span> : null}
-        </span>
       </div>
     );
   }
+
+  const openFilePreview = () => {
+    frame.current?.querySelector("video")?.pause();
+    onPreviewArtifact(artifact);
+  };
 
   const runFileDownload = (mode: SaveClientFileMode = "downloads") => {
     if (!artifact.artifactId || !api.host.client.companion || downloading) return;
@@ -581,7 +750,7 @@ function CompanionArtifactCard({
       {
         label: t("companion.artifact.preview"),
         icon: "read",
-        run: () => onPreviewArtifact(artifact),
+        run: openFilePreview,
       },
       { sep: true },
     ];
@@ -625,30 +794,22 @@ function CompanionArtifactCard({
         run: () => runFileDownload("save-as"),
       });
     }
+    if (artifact.sourceRelPath) items.push(...fileRevealItems(api, ws, artifact.sourceRelPath));
     api.overlays.menu(e.currentTarget, items, { point: { x: e.clientX, y: e.clientY } });
   };
 
-  return (
+  const file = (
     <div className="companion-artifact-file" data-kind={previewKind}>
       <button
         type="button"
         className="companion-artifact-file-main"
         aria-label={`${t("companion.artifact.preview")}: ${artifact.name}`}
-        onClick={() => onPreviewArtifact(artifact)}
+        onClick={openFilePreview}
         onContextMenu={handleFileContextMenu}
       >
-        <span className="companion-artifact-file-ic" data-kind={previewKind} aria-hidden="true">
-          <Icon name={companionArtifactIcon(previewKind)} cls="sm" />
-        </span>
-        <span className="companion-artifact-file-copy">
-          <b className="ell">{artifact.name}</b>
-          <span className="companion-artifact-file-sub">
-            {previewKind !== "binary" ? <span>{t(`companion.artifact.kind.${previewKind}`)}</span> : null}
-            {previewKind !== "binary" && sizeLabel ? <span aria-hidden="true">·</span> : null}
-            {sizeLabel ? <span className="num">{sizeLabel}</span> : null}
-          </span>
-        </span>
+        <FileCaption name={artifact.name} previewKind={previewKind} sizeLabel={sizeLabel} />
       </button>
+      <RevealFileButton t={t} platform={api.platform} path={revealPath} />
       {artifact.artifactId && api.host.client.companion ? (
         <button
           type="button"
@@ -664,6 +825,24 @@ function CompanionArtifactCard({
           <Icon name="download" cls="xs" />
         </button>
       ) : null}
+    </div>
+  );
+  if (kind !== "video" && kind !== "mermaid") return file;
+  return (
+    <div ref={media.observe} className="companion-inline-card" data-kind={kind}>
+      <div className="companion-inline-frame" ref={frame}>
+        <InlinePreview
+          artifact={artifact}
+          kind={kind}
+          url={url}
+          blob={blob}
+          error={error}
+          retry={retry}
+          requested={media.requested}
+          onPlay={media.onPlay}
+        />
+      </div>
+      {file}
     </div>
   );
 }
@@ -699,7 +878,8 @@ function CompanionFailureSystemCard({
   const view = buildCompanionFailureView({
     turn,
     errorText: parsedNotice.rawError ?? msg.text,
-    status: turn?.status ?? (parsedNotice.isMissingReply ? "failed" : null),
+    // The turn can be outside the recent page. Missing context is not a confirmed failure.
+    status: turn?.status ?? (msg.turnId ? "unknown" : null),
     publicDelivery: turn?.publicDelivery ?? msg.execSummary?.publicDelivery ?? null,
   });
 
@@ -796,7 +976,7 @@ function CompanionFailureSystemCard({
             <span>{retryWaitSec > 0 ? t("companion.failure.retryIn", { s: retryWaitSec }) : t("common.retry")}</span>
           </button>
         ) : null}
-        {promptToEdit && onEditPrompt ? (
+        {!view.canCheck && promptToEdit && onEditPrompt ? (
           <button
             type="button"
             className="btn xs"
@@ -868,11 +1048,7 @@ function EmptyPortrait({ companion, turns }: { companion: CompanionSummary; turn
           motion="hero"
         />
       </button>
-      {patBubble ? (
-        <span className="companion-pat-bubble" role="status">
-          {patBubble}
-        </span>
-      ) : null}
+      <CompanionPatBubble line={patBubble} />
     </div>
   );
 }
@@ -891,6 +1067,7 @@ interface StreamItemsCache {
   messages: readonly CompanionPublicMessage[];
   items: VirtualStreamItem[];
   messageItemIndexes: number[];
+  getItemKey: (index: number) => string | number;
 }
 
 interface LinkedDelegationsCacheEntry {
@@ -915,7 +1092,12 @@ function resolveLinkedDelegations(
 }
 
 function messageHasAttachments(message: CompanionPublicMessage | undefined): boolean {
-  return Boolean(message && (message.choices.length > 0 || message.artifacts.length > 0 || message.refs.length > 0));
+  return Boolean(
+    message &&
+      (message.choices.length > 0 ||
+        (message.role !== "user" && message.artifacts.length > 0) ||
+        message.refs.length > 0),
+  );
 }
 
 function buildMessageVirtualItem(
@@ -965,7 +1147,7 @@ function buildStreamItems(messages: readonly CompanionPublicMessage[]): StreamIt
     messageItemIndexes[i] = items.length;
     items.push(buildMessageVirtualItem(messages, i));
   }
-  return { messages, items, messageItemIndexes };
+  return { messages, items, messageItemIndexes, getItemKey: (index) => items[index]?.key ?? index };
 }
 
 function patchTailMessage(
@@ -976,8 +1158,9 @@ function patchTailMessage(
   if (lastIndex < 0 || cache.messages.length !== messages.length) return null;
   const previousTail = cache.messages[lastIndex];
   const nextTail = messages[lastIndex];
-  if (!previousTail || !nextTail || previousTail === nextTail) return null;
-  if (lastIndex > 0 && cache.messages[lastIndex - 1] !== messages[lastIndex - 1]) return null;
+  if (!previousTail || !nextTail || previousTail === nextTail || previousTail.messageId !== nextTail.messageId)
+    return null;
+  if (!sameMessagePrefix(cache.messages, messages)) return null;
   if (dayKey(previousTail.createdAt) !== dayKey(nextTail.createdAt)) return null;
   const itemIndex = cache.messageItemIndexes[lastIndex];
   if (itemIndex === undefined) return null;
@@ -989,7 +1172,9 @@ function patchTailMessage(
       nextItems[previousItemIndex] = buildMessageVirtualItem(messages, lastIndex - 1);
     }
   }
-  return { messages, items: nextItems, messageItemIndexes: cache.messageItemIndexes };
+  // A text delta leaves every key intact. Changing the key function makes
+  // the virtualizer discard measurements for the entire window.
+  return { ...cache, messages, items: nextItems };
 }
 
 function appendTailMessage(
@@ -999,7 +1184,7 @@ function appendTailMessage(
   if (messages.length !== cache.messages.length + 1 || cache.messages.length === 0) return null;
   const previousTail = cache.messages.at(-1);
   const nextTail = messages.at(-1);
-  if (!previousTail || !nextTail || messages[cache.messages.length - 1] !== previousTail) return null;
+  if (!previousTail || !nextTail || !sameMessagePrefix(cache.messages, messages)) return null;
   if (nextTail.seq <= previousTail.seq) return null;
   const nextItems = cache.items.slice();
   const previousItemIndex = cache.messageItemIndexes[cache.messages.length - 1];
@@ -1013,33 +1198,51 @@ function appendTailMessage(
   }
   const messageItemIndexes = [...cache.messageItemIndexes, nextItems.length];
   nextItems.push(buildMessageVirtualItem(messages, messages.length - 1));
-  return { messages, items: nextItems, messageItemIndexes };
-}
-
-function StreamDots() {
-  return (
-    <span className="companion-stream-dots" aria-hidden="true">
-      <span />
-      <span />
-      <span />
-    </span>
-  );
+  return { messages, items: nextItems, messageItemIndexes, getItemKey: (index) => nextItems[index]?.key ?? index };
 }
 
 type ReplyPhase = Exclude<CompanionStreamPhase["phase"], "queued" | "waiting">;
 
 /** Measure only ordinary progress. Links, cards and active search results
  * must stay reachable even when the pane becomes narrow. */
-function ProgressBody({ children, reveal }: { children: ReactNode; reveal: boolean }) {
+function ProgressBody({ children, reveal, onRead }: { children: ReactNode; reveal: boolean; onRead: () => void }) {
   const t = useT();
   const ref = useRef<HTMLDivElement>(null);
   const [expanded, setExpanded] = useState(false);
   const [overflow, setOverflow] = useState(false);
   const open = expanded || reveal;
+  const fromHeight = useRef(0);
+  // Only a reader's toggle animates. Search and direct links must expose
+  // their full target before the scroll anchor is resolved.
+  useLayoutEffect(() => {
+    const el = ref.current;
+    const from = fromHeight.current;
+    fromHeight.current = 0;
+    if (!el || !from || reveal || !canAnimateStage()) return;
+    const to = el.offsetHeight;
+    if (!to || to === from) return;
+    const style = getComputedStyle(el);
+    const animation = el.animate(
+      [
+        { height: `${from}px`, overflow: "clip", display: "block" },
+        { height: `${to}px`, overflow: "clip", display: "block" },
+      ],
+      {
+        duration: open ? motionTime(style, "--motion-overlay", 220) : motionTime(style, "--motion-surface", 180),
+        easing: style.getPropertyValue("--ease-standard").trim() || "ease-out",
+      },
+    );
+    return () => animation.cancel();
+  }, [open, reveal]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || open) return;
-    const measure = () => setOverflow(el.scrollHeight > el.clientHeight + 1);
+    const measure = () => {
+      // A collapsing body is temporarily as tall as the full text. Keep
+      // the toggle mounted and focused until the final clamp is visible.
+      if (el.getAnimations?.().some((a) => a.playState === "running")) return;
+      setOverflow(el.scrollHeight > el.clientHeight + 1);
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
@@ -1052,7 +1255,16 @@ function ProgressBody({ children, reveal }: { children: ReactNode; reveal: boole
         {children}
       </div>
       {overflow && !reveal ? (
-        <button type="button" className="user-fold-btn" aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>
+        <button
+          type="button"
+          className="user-fold-btn"
+          aria-expanded={expanded}
+          onClick={() => {
+            if (!expanded) onRead();
+            fromHeight.current = ref.current?.offsetHeight ?? 0;
+            setExpanded(!expanded);
+          }}
+        >
           <Icon name="chev" cls={`xs user-fold-chev${expanded ? " is-open" : ""}`} />
           <span>{t(expanded ? "thread.collapseMsg" : "thread.expandMsgCompact")}</span>
         </button>
@@ -1075,8 +1287,12 @@ function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
   return (
     <>
       <div className="companion-typing-bubble">
-        <StreamDots />
-        {label ? <span className="companion-typing-label ell">{label}</span> : null}
+        <LoadingDots className="companion-stream-dots" />
+        {label ? (
+          <span className="companion-typing-label ell">
+            <ActivityLabel active>{label}</ActivityLabel>
+          </span>
+        ) : null}
       </div>
       {!label ? <span className="sr-only">{t("companion.typing.label")}</span> : null}
     </>
@@ -1092,6 +1308,7 @@ export interface CompanionStreamProps {
   tone?: string | null;
   /** Public messages in Host sequence order, including progress. */
   messages: readonly CompanionPublicMessage[];
+  matterTitles?: ReadonlyMap<string, string>;
   turns?: readonly CompanionTurn[];
   permissions?: readonly CompanionPendingPermission[];
   status: string;
@@ -1113,13 +1330,10 @@ export interface CompanionStreamProps {
   disconnectNoticeVisible: boolean;
   voice: ReturnType<typeof useCompanionVoice>;
   onAnswerChoice: (messageId: string, choiceId: string, note?: string) => Promise<unknown>;
-  onAnswerPermission?:
-    | ((turnId: string, requestId: string, decision: "allow" | "allow_always" | "deny") => Promise<unknown>)
-    | undefined;
-  onUpgradePermissionAndApprove?: ((turnId: string, requestId: string) => Promise<unknown>) | undefined;
+  onAnswerPermission?: CompanionPermissionCardProps["onAnswer"] | undefined;
   onRetryTurn?: ((turnId: string) => Promise<unknown>) | undefined;
   onCheckTurn?: ((turnId: string) => Promise<unknown>) | undefined;
-  onWithdrawQueued?: ((turnId: string, restoreText: string) => Promise<unknown>) | undefined;
+  onWithdrawQueued?: ((turnId: string, restoreText: string, matterId: string | null) => Promise<unknown>) | undefined;
   onMarkRead?: ((lastReadSeq: number) => Promise<unknown>) | undefined;
   onQuoteReply?: ((quote: CompanionReplyQuote) => void) | undefined;
   onOpenProviders?: (() => void) | undefined;
@@ -1133,7 +1347,7 @@ export interface CompanionStreamProps {
   /** When true, CompanionTalkView renders the shared full-stage ambient backdrop behind both stream and composer. */
   stageHandlesBackdrop?: boolean | undefined;
   /** Resume following the live tail when the user submits a message. */
-  onRegisterJumpToLatest?: ((fn: (() => void) | null) => void) | undefined;
+  onRegisterFollowOnSend?: ((fn: (() => void) | null) => void) | undefined;
 }
 
 export const CompanionStream = memo(function CompanionStream({
@@ -1142,6 +1356,7 @@ export const CompanionStream = memo(function CompanionStream({
   greeting,
   tone,
   messages,
+  matterTitles,
   turns = [],
   permissions = [],
   status,
@@ -1163,7 +1378,6 @@ export const CompanionStream = memo(function CompanionStream({
   voice,
   onAnswerChoice,
   onAnswerPermission,
-  onUpgradePermissionAndApprove,
   onRetryTurn,
   onCheckTurn,
   onWithdrawQueued,
@@ -1178,12 +1392,26 @@ export const CompanionStream = memo(function CompanionStream({
   searchMatchIds,
   activeSearchMsgId = null,
   stageHandlesBackdrop = false,
-  onRegisterJumpToLatest,
+  onRegisterFollowOnSend,
 }: CompanionStreamProps) {
   const api = useShell();
   const t = useT();
   const locale = useLocale();
-  const { peekRun, openFile } = useCompanionActions();
+  const { peekRun, openFile, confirmUnknownRetry } = useCompanionActions();
+  const { workers, sendWorker, stopWorker } = useCompanionWorkers(messages.length ? companion.companionId : null);
+  const workersByMessageId = useMemo(() => {
+    const grouped = new Map<string, CompanionWorkerSession[]>();
+    for (const worker of workers) {
+      if (!worker.originMessageId) continue;
+      const group = grouped.get(worker.originMessageId);
+      if (group) group.push(worker);
+      else grouped.set(worker.originMessageId, [worker]);
+    }
+    // The Work panel sorts by last update. Keep chat controls still when a sibling reports.
+    for (const group of grouped.values())
+      group.sort((a, b) => a.createdAt - b.createdAt || a.workerId.localeCompare(b.workerId));
+    return grouped;
+  }, [workers]);
   const delegationMessageIdsRef = useRef<{
     messages: readonly CompanionPublicMessage[];
     ids: Set<string>;
@@ -1198,7 +1426,7 @@ export const CompanionStream = memo(function CompanionStream({
         delegationMessageIdsRef.current = { messages, ids: previous.ids };
         return previous.ids;
       }
-      if (changedIndex === messages.length - 1) {
+      if (changedIndex === messages.length - 1 && sameMessagePrefix(previous.messages, messages)) {
         const previousTail = previous.messages[changedIndex];
         const nextTail = messages[changedIndex];
         const previousHasRef = previousTail ? messageHasDelegationRef(previousTail) : false;
@@ -1230,7 +1458,7 @@ export const CompanionStream = memo(function CompanionStream({
   const delegationsById = useMemo(() => new Map(delegations.map((d) => [d.delegationId, d])), [delegations]);
   const triggersById = useMemo(() => new Map(triggers?.map((tr) => [tr.triggerId, tr])), [triggers]);
   const lightbox = useImageLightbox();
-  const backdrop = useCompanionBackdrop(companion.companionId, companion.appearance.backdropPreset);
+  const backdrop = companion.appearance.backdropPreset ?? "none";
   const [previewArtifact, setPreviewArtifact] = useState<CompanionArtifact | null>(null);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [unseenCount, setUnseenCount] = useState(0);
@@ -1294,17 +1522,14 @@ export const CompanionStream = memo(function CompanionStream({
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [viewportBucket, setViewportBucket] = useState("wide");
-  const prevFirstKeyRef = useRef<string | null>(null);
-  const prevScrollHeightRef = useRef<number>(0);
+  const viewportWidth = useRef(0);
   const autoReadDoneRef = useRef<Set<string>>(new Set());
   const mountHighWaterRef = useRef<{ companionId: string; seeded: boolean; maxSeq: number }>({
     companionId: companion.companionId,
     seeded: false,
     maxSeq: 0,
   });
-  const [initialMaxSeq, setInitialMaxSeq] = useState<number>(Number.MAX_SAFE_INTEGER);
-  const initialSeqCompanionRef = useRef<string>(companion.companionId);
-  const initialSeqSeededRef = useRef(false);
+  const arrival = useRef<{ id: string; seq: number } | null>(null);
 
   useEffect(
     () => () => {
@@ -1315,7 +1540,8 @@ export const CompanionStream = memo(function CompanionStream({
 
   const handleCopyMessage = useCallback(
     (msg: CompanionPublicMessage) => {
-      void writeClipboardText(msg.text).then((ok) => {
+      const text = msg.role === "companion" ? normalizeCodexMarkers(msg.text, "display") : msg.text;
+      void writeClipboardText(text).then((ok) => {
         if (!ok) {
           api.overlays.toast(t("common.copyFailed"), { kind: "err" });
           return;
@@ -1334,7 +1560,10 @@ export const CompanionStream = memo(function CompanionStream({
     if (!el || typeof ResizeObserver === "undefined") return;
     const update = () => {
       const tier = document.documentElement.dataset.tier || "wide";
-      const bucket = `${tier}:${Math.max(1, Math.round(el.clientWidth / 160))}`;
+      const width = el.clientWidth;
+      if (width <= 0) return;
+      viewportWidth.current = width;
+      const bucket = `${tier}:${Math.max(1, Math.round(width / 160))}`;
       setViewportBucket(bucket);
     };
     update();
@@ -1352,14 +1581,14 @@ export const CompanionStream = memo(function CompanionStream({
   }, [messages, outbox]);
 
   const streamItemsCacheRef = useRef<StreamItemsCache | null>(null);
-  const items = useMemo<VirtualStreamItem[]>(() => {
+  const { items, getItemKey } = useMemo(() => {
     const previous = streamItemsCacheRef.current;
     const next =
       (previous && patchTailMessage(previous, messages)) ??
       (previous && appendTailMessage(previous, messages)) ??
       buildStreamItems(messages);
     streamItemsCacheRef.current = next;
-    return next.items;
+    return next;
   }, [messages]);
 
   const tabHidden = useTabHidden();
@@ -1375,13 +1604,27 @@ export const CompanionStream = memo(function CompanionStream({
   const cssZoomRef = useRef(cssZoom);
   cssZoomRef.current = cssZoom;
   const atBottomRef = useRef(atBottom);
-  atBottomRef.current = atBottom;
+  const [tailMotion] = useState(createTailMotion);
+  const following = atBottom && !hasNewer && scrollAnchorSeq === null;
+  const setFollowing = useCallback(
+    (next: boolean) => {
+      if (!next) tailMotion.cancel();
+      atBottomRef.current = next;
+      setAtBottom(next);
+    },
+    [tailMotion],
+  );
   const listRef = useRef<HTMLDivElement>(null);
+  const readProgress = useCallback(() => {
+    const el = scrollRef.current;
+    // A user opening earlier progress is reading it. Don't pull its first
+    // line out of view just to keep the last line pinned.
+    if (el && el.scrollHeight > el.clientHeight + 1) setFollowing(false);
+  }, [setFollowing]);
   const innerRef = useRef<HTMLDivElement>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
   const marginMeasuredRef = useRef<{ cssZoom: number; hasOlder: boolean } | null>(null);
   const programmaticScrollAtRef = useRef(0);
-  const virtScrollWriteAtRef = useRef(0);
   const prevScrollTopRef = useRef(0);
   const lastAutoOlderAtRef = useRef(0);
   const lastAutoNewerAtRef = useRef(0);
@@ -1413,7 +1656,7 @@ export const CompanionStream = memo(function CompanionStream({
       }
       if (scroller.clientHeight <= 0) return;
       const visualOffset = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-      const next = Math.max(0, Math.round(visualOffset / cssZoomRef.current + scroller.scrollTop));
+      const next = Math.max(0, Math.round(visualOffset / cssZoomRef.current - tailMotion.offset + scroller.scrollTop));
       marginMeasuredRef.current = { cssZoom: cssZoomRef.current, hasOlder };
       setScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
     };
@@ -1444,12 +1687,12 @@ export const CompanionStream = memo(function CompanionStream({
       stopKeyboardAnim();
       ro.disconnect();
     };
-  }, [cssZoom, hasOlder, items.length, tabHidden]);
+  }, [cssZoom, hasOlder, items.length, tabHidden, tailMotion]);
 
   const scrollToFn = useCallback<typeof elementScroll>((offset, options, instance) => {
     const now = Date.now();
     programmaticScrollAtRef.current = now;
-    virtScrollWriteAtRef.current = now;
+
     elementScroll(offset, options, instance);
   }, []);
 
@@ -1460,8 +1703,7 @@ export const CompanionStream = memo(function CompanionStream({
       if (item.kind === "date") return 38;
       const cached = ROW_HEIGHT_CACHE.get(getRowCacheKey(item.key));
       if (cached) return cached;
-      const w =
-        scrollRef.current?.clientWidth || (typeof window !== "undefined" ? Math.min(720, window.innerWidth) : 640);
+      const w = viewportWidth.current || (typeof window !== "undefined" ? Math.min(720, window.innerWidth) : 640);
       const lineW = Math.max(200, Math.min(680, w - 48));
       const text = item.message.text;
       const sampleLen = Math.min(text.length, 200);
@@ -1473,7 +1715,27 @@ export const CompanionStream = memo(function CompanionStream({
       const avgPx = 8.2 + (sampleLen > 0 ? (cjk / sampleLen) * 7.2 : 0);
       const cpl = Math.max(12, Math.floor(lineW / avgPx));
       const lines = Math.min(36, Math.max(1, Math.ceil(text.length / cpl)));
-      return Math.max(56, Math.min(820, 48 + lines * 22));
+      const media = item.message.artifacts.filter((a) => classifyCompanionArtifactPreview(a) === "image").length;
+      const columns = media > 4 ? 3 : Math.min(2, media);
+      const imageHeight = media
+        ? Math.ceil(media / columns) *
+          Math.min(320, (Math.min(lineW * 0.75, media === 1 ? 360 : 480) / columns) * 0.75 + 6)
+        : 0;
+      let extraHeight = 0;
+      if (item.message.role === "companion") {
+        const width = Math.min(574, lineW * 0.75);
+        for (const file of item.message.artifacts) {
+          const kind = inlineKind(file);
+          if (kind === "video") extraHeight += (width * 9) / 16 + 72;
+          if (kind === "mermaid") extraHeight += Math.max(180, width * 0.5) + 44;
+        }
+      }
+      return (
+        Math.max(56, Math.min(820, 48 + lines * 22)) +
+        imageHeight +
+        extraHeight +
+        56 * (item.message.artifacts.length - media)
+      );
     },
     [getRowCacheKey, items],
   );
@@ -1489,11 +1751,26 @@ export const CompanionStream = memo(function CompanionStream({
     return Math.max(0, total - ch);
   }, [estimateCompanionRow, items.length]);
 
+  // On a send from history, the virtual offset still describes the old
+  // viewport. Mount the destination rows before measuring the new bottom.
+  const extractRange = useCallback<typeof defaultRangeExtractor>(
+    (range) => {
+      if (!following || range.endIndex + range.overscan >= range.count - 1) return defaultRangeExtractor(range);
+      const endIndex = range.count - 1;
+      const visible = Math.max(range.endIndex - range.startIndex, range.overscan * 2);
+      return defaultRangeExtractor({ ...range, startIndex: Math.max(0, endIndex - visible), endIndex });
+    },
+    [following],
+  );
+  // A retained list already has a range for the reveal frame. Reattach
+  // the virtualizer from the first resize notification, after normal layout,
+  // so reading clientWidth cannot flush all panes mid-switch.
+  const [observing, setObserving] = useState(true);
   const virtualizer = useVirtualizer({
     count: items.length,
-    enabled: !tabHidden,
-    getScrollElement: () => scrollRef.current,
-    getItemKey: (index) => items[index]?.key ?? index,
+    getScrollElement: () => (tabHidden || !observing ? null : scrollRef.current),
+    getItemKey,
+    observeElementOffset: following ? observeElementOffset : observeReadingOffset,
     measureElement: (el, entry, instance) => {
       const zoom = cssZoomRef.current || 1;
       let h: number;
@@ -1517,7 +1794,8 @@ export const CompanionStream = memo(function CompanionStream({
     initialOffset: initialCompanionOffset,
     scrollMargin,
     overscan: 6,
-    anchorTo: "end",
+    rangeExtractor: extractRange,
+    anchorTo: following ? "start" : "end",
     scrollEndThreshold: -1,
     scrollToFn,
   });
@@ -1528,27 +1806,16 @@ export const CompanionStream = memo(function CompanionStream({
     const scrollOffset = instance.scrollOffset ?? 0;
     const isFirstMeasure = !measuredKeysRef.current.keys.has(item.key);
     measuredKeysRef.current.keys.add(item.key);
-    const shouldAdjust = isFirstMeasure ? item.start < scrollOffset : item.end <= scrollOffset + 1;
-    if (shouldAdjust) {
-      const now = Date.now();
-      programmaticScrollAtRef.current = now;
-      virtScrollWriteAtRef.current = now;
-    }
-    return shouldAdjust;
+    return isFirstMeasure ? item.start < scrollOffset : item.end <= scrollOffset + 1;
   };
 
-  // Seed animation high-water mark so only live post-hydration arrivals animate in.
-  useEffect(() => {
-    if (initialSeqCompanionRef.current !== companion.companionId) {
-      initialSeqCompanionRef.current = companion.companionId;
-      initialSeqSeededRef.current = false;
-      setInitialMaxSeq(Number.MAX_SAFE_INTEGER);
-    }
-    if (!initialSeqSeededRef.current && status !== "loading") {
-      initialSeqSeededRef.current = true;
-      const maxSeq = messages.at(-1)?.seq ?? 0;
-      setInitialMaxSeq(maxSeq);
-    }
+  // A virtual row can mount many times. Only the first visible live commit
+  // may animate, never a history restore or a second mount during streaming.
+  useLayoutEffect(() => {
+    if (status !== "ready") return;
+    const id = companion.companionId;
+    const previous = arrival.current?.id === id ? arrival.current.seq : 0;
+    arrival.current = { id, seq: Math.max(previous, messages.at(-1)?.seq ?? 0) };
   }, [companion.companionId, status, messages]);
 
   // Auto-read ONLY newly arrived post-mount final companion answers when autoReadReplies is enabled
@@ -1577,18 +1844,6 @@ export const CompanionStream = memo(function CompanionStream({
     if (plain.trim()) void voice.speak(last.messageId, plain);
   }, [companion.companionId, status, messages, voice]);
 
-  // Sync scroll baselines after item commits; TanStack Virtual (`anchorTo: "end"`) owns prepend anchoring
-  // and iOS `_holdOffset` so we never double-write `scrollTop` during native touch momentum.
-  useLayoutEffect(() => {
-    if (tabHidden) return;
-    const el = scrollRef.current;
-    prevFirstKeyRef.current = items[0]?.key ?? null;
-    if (el) {
-      prevScrollHeightRef.current = el.scrollHeight;
-      prevScrollTopRef.current = el.scrollTop;
-    }
-  }, [items, tabHidden]);
-
   // Clean up timers on unmount
   useEffect(
     () => () => {
@@ -1610,13 +1865,13 @@ export const CompanionStream = memo(function CompanionStream({
     if (saved && !saved.atBottom && saved.seq !== null) {
       const idx = items.findIndex((it) => it.kind === "message" && it.message.seq === saved.seq);
       if (idx >= 0) {
-        setAtBottom(false);
+        setFollowing(false);
         virtualizer.scrollToIndex(idx, { align: "center" });
         return;
       }
     }
-    setAtBottom(true);
-  }, [items, companion.lastReadSeq, companion.companionId, scrollAnchorSeq, virtualizer, messages]);
+    setFollowing(true);
+  }, [setFollowing, items, companion.lastReadSeq, companion.companionId, scrollAnchorSeq, virtualizer, messages]);
 
   // Preserve last rendered virtual slice across KeepAliveStage hides so message rows, Markdown
   // trees, and GenUI cards never unmount/remount on Workbench <-> Companion switches (mirrors Thread.tsx).
@@ -1648,51 +1903,118 @@ export const CompanionStream = memo(function CompanionStream({
   const after = lastRow ? Math.max(0, totalVirtualSize - (lastRow.end - scrollMargin)) : totalVirtualSize;
   const fullyMounted = firstRow?.index === 0 && lastRow?.index === items.length - 1;
 
-  // Keep pinned to bottom when new tail messages, outbox items, permissions, or measured heights settle
-  const lastPinSnapRef = useRef<{
-    itemsLen: number;
-    outboxLen: number;
-    permsLen: number;
-    totalVirtualSize: number;
+  // The tail flows in normal layout. Never use a stale estimate as a height
+  // floor after a receipt replaces the outbox or a tall row gets shorter.
+  const mountedTail = lastRow?.index === items.length - 1;
+  const lastViewportHeight = useRef(0);
+  const pinCommittedTail = useCallback(
+    (growth?: "line" | "outbox" | "reply") => {
+      const el = scrollRef.current;
+      if (!el || tabHidden || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null || el.clientHeight <= 0)
+        return;
+      const height = el.clientHeight;
+      const folding = height > lastViewportHeight.current && lastViewportHeight.current > 0;
+      lastViewportHeight.current = height;
+      const bottom = Math.max(0, el.scrollHeight - height);
+      const top = el.scrollTop;
+      if (bottom - top > 1) {
+        const now = Date.now();
+        programmaticScrollAtRef.current = now;
+        markThreadScrollWrite(el, now);
+        el.scrollTop = bottom;
+        const inner = innerRef.current;
+        if (growth && inner && !isKeyboardAnimating() && !isComposerMorphing() && !prefersReducedMotion()) {
+          // The browser can clamp scrollTop partway through clearing a tall
+          // editor. Only offset the net displacement since the previous frame.
+          const distance = el.scrollTop - Math.max(top, prevScrollTopRef.current);
+          const inserted =
+            growth === "reply"
+              ? listRef.current?.lastElementChild
+              : growth === "outbox"
+                ? inner.querySelector(".companion-outbox-entry:last-child")
+                : null;
+          if (distance > 0)
+            tailMotion.grow(inner, distance, folding, inserted instanceof HTMLElement ? inserted : null);
+        }
+      }
+      prevScrollTopRef.current = el.scrollTop;
+    },
+    [hasNewer, scrollAnchorSeq, tabHidden, tailMotion],
+  );
+
+  // Measure once after React commits, including same-count streaming edits.
+  // ResizeObserver shares the same idempotent write for later media/dock changes.
+  const replyPhase = activity === "pending" ? null : activity;
+  const showTyping = !!replyPhase && !tabHidden && !hasNewer && !disconnectNoticeVisible && permissions.length === 0;
+  const sendOrigin = useRef<DOMRect | null>(null);
+  const previousTail = useRef<{
+    message: CompanionPublicMessage | undefined;
+    pending: string | undefined;
+    typing: string | null;
   } | null>(null);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: these commits can change the rendered tail
   useLayoutEffect(() => {
-    if (tabHidden) return;
-    if (!atBottom || hasNewer || scrollAnchorSeq !== null) {
-      lastPinSnapRef.current = null;
-      return;
+    const message = messages.at(-1);
+    const pending = visibleOutbox.at(-1)?.commandId;
+    const prev = previousTail.current;
+    let growth: "line" | "outbox" | "reply" | undefined;
+    if (prev && pending && pending !== prev.pending) growth = "outbox";
+    else if (prev && !pending && message?.role === "companion") {
+      if (message.seq > (prev.message?.seq ?? 0)) growth = "reply";
+      else if (message.messageId === prev.message?.messageId && message.text !== prev.message.text) growth = "line";
     }
-    if (isKeyboardAnimating() || isComposerMorphing()) return;
-    const el = scrollRef.current;
-    if (!el) return;
-    const prev = lastPinSnapRef.current;
-    if (
-      prev &&
-      prev.itemsLen === items.length &&
-      prev.outboxLen === visibleOutbox.length &&
-      prev.permsLen === permissions.length &&
-      prev.totalVirtualSize === totalVirtualSize &&
-      el.scrollTop + el.clientHeight >= el.scrollHeight - 2
-    ) {
-      return;
+    if (observing) pinCommittedTail(growth);
+    // The new local bubble owns the send. A receipt replaces it at rest.
+    if (growth && growth !== "line" && following && !tabHidden && !hasNewer && canAnimateStage()) {
+      if (growth === "outbox") {
+        const outbox = innerRef.current?.querySelector<HTMLElement>(".companion-outbox-entry:last-child");
+        if (outbox) {
+          const origin = sendOrigin.current;
+          sendOrigin.current = null;
+          const bubble = outbox.querySelector<HTMLElement>(".companion-msg-user-bubble");
+          if (origin && bubble && !outbox.querySelector(".companion-artifacts-grid")) {
+            const rect = bubble.getBoundingClientRect();
+            const zoom = cssZoomRef.current || 1;
+            // Follow the direction of the draft without sweeping across
+            // earlier messages in wide panes or very short conversations.
+            const x = Math.max(-64, Math.min(0, (origin.left - rect.left) / zoom));
+            const y = Math.max(0, Math.min(24, (origin.top - rect.top) / zoom));
+            bubble.style.setProperty("--send-origin", `${x}px ${y}px`);
+          }
+          outbox.dataset.sending = "true";
+        }
+      } else if (growth === "reply" && prev?.typing && prev.typing === message?.turnId) {
+        // Reuse only the foreground turn's dots, never a background notice.
+        const row = listRef.current?.lastElementChild?.querySelector<HTMLElement>("[data-companion-msg-id]");
+        if (row?.dataset.companionMsgId === message.messageId) row.dataset.fromTyping = "true";
+      }
     }
-    lastPinSnapRef.current = {
-      itemsLen: items.length,
-      outboxLen: visibleOutbox.length,
-      permsLen: permissions.length,
-      totalVirtualSize,
-    };
-    programmaticScrollAtRef.current = Date.now();
-    el.scrollTop = el.scrollHeight;
+    previousTail.current =
+      following && !tabHidden ? { message, pending, typing: showTyping ? (replyTurnId ?? null) : null } : null;
   }, [
-    atBottom,
-    hasNewer,
-    items.length,
-    permissions.length,
-    scrollAnchorSeq,
+    pinCommittedTail,
+    observing,
+    following,
     tabHidden,
+    items,
+    messages,
+    visibleOutbox,
+    permissions,
     totalVirtualSize,
-    visibleOutbox.length,
+    hasNewer,
+    replyTurnId,
+    showTyping,
   ]);
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a hidden or replaced transcript must start at rest
+  useLayoutEffect(
+    () => () => {
+      tailMotion.cancel();
+      sendOrigin.current = null;
+      previousTail.current = null;
+      lastViewportHeight.current = 0;
+    },
+    [companion.companionId, tabHidden, tailMotion],
+  );
 
   const syncScrollEdges = useCallback((el: HTMLDivElement | null) => {
     const wrap = wrapRef.current;
@@ -1715,33 +2037,23 @@ export const CompanionStream = memo(function CompanionStream({
   useLayoutEffect(() => {
     const inner = innerRef.current;
     const el = scrollRef.current;
-    if (!inner || !el || tabHidden || typeof ResizeObserver === "undefined") return;
-    syncScrollEdges(el);
+    if (!inner || !el || typeof ResizeObserver === "undefined") return;
+    if (tabHidden) {
+      setObserving(false);
+      return;
+    }
     const ro = new ResizeObserver(() => {
+      if (!observing) setObserving(true);
       if (canFitTranscript && !atBottomRef.current && el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + 1) {
-        atBottomRef.current = true;
-        setAtBottom(true);
+        setFollowing(true);
       }
-      if (
-        !isKeyboardAnimating() &&
-        !isComposerMorphing() &&
-        atBottomRef.current &&
-        !hasNewer &&
-        scrollAnchorSeq === null &&
-        el.clientHeight > 0
-      ) {
-        const gap = el.scrollHeight - el.scrollTop - el.clientHeight;
-        if (gap > 1) {
-          programmaticScrollAtRef.current = Date.now();
-          el.scrollTop = el.scrollHeight;
-        }
-      }
+      pinCommittedTail();
       syncScrollEdges(el);
     });
     ro.observe(inner);
     ro.observe(el);
     return () => ro.disconnect();
-  }, [canFitTranscript, hasNewer, scrollAnchorSeq, syncScrollEdges, tabHidden]);
+  }, [canFitTranscript, observing, pinCommittedTail, setFollowing, syncScrollEdges, tabHidden]);
 
   // A final page of requested history is still a baseline, even though hasNewer flips to false.
   const pagingRef = useRef(hasNewer);
@@ -1784,16 +2096,21 @@ export const CompanionStream = memo(function CompanionStream({
     windowForeground,
   ]);
 
+  // Updating a single streamed line must not change every memoized row's
+  // navigation callback. Resolve the target against the latest projection.
+  const itemsRef = useRef(items);
+  itemsRef.current = items;
   const jumpToMessageById = useCallback(
     (messageId: string) => {
-      const idx = items.findIndex((it) => it.kind === "message" && it.message.messageId === messageId);
+      const idx = itemsRef.current.findIndex((it) => it.kind === "message" && it.message.messageId === messageId);
       if (idx < 0) return;
+      setFollowing(false);
       virtualizer.scrollToIndex(idx, { align: "center" });
       setHighlightedMsgId(messageId);
       if (highlightTimerRef.current) clearTimeout(highlightTimerRef.current);
       highlightTimerRef.current = setTimeout(() => setHighlightedMsgId(null), 1800);
     },
-    [items, virtualizer],
+    [setFollowing, virtualizer],
   );
 
   // Navigate once per selected result. Streaming edits must not replay an old search jump.
@@ -1807,9 +2124,10 @@ export const CompanionStream = memo(function CompanionStream({
     const idx = items.findIndex((it) => it.kind === "message" && it.message.messageId === activeSearchMsgId);
     if (idx >= 0) {
       navigatedResult.current = activeSearchMsgId;
+      setFollowing(false);
       virtualizer.scrollToIndex(idx, { align: "center" });
     }
-  }, [activeSearchMsgId, items, virtualizer]);
+  }, [activeSearchMsgId, items, setFollowing, virtualizer]);
 
   // Honor scrollAnchorSeq jump requests
   useEffect(() => {
@@ -1818,6 +2136,7 @@ export const CompanionStream = memo(function CompanionStream({
     if (idx >= 0) {
       const found = items[idx];
       const targetMsgId = found?.kind === "message" ? found.message.messageId : null;
+      setFollowing(false);
       virtualizer.scrollToIndex(idx, { align: "center" });
       if (targetMsgId) {
         setHighlightedMsgId(targetMsgId);
@@ -1826,10 +2145,8 @@ export const CompanionStream = memo(function CompanionStream({
       }
       setScrollAnchorSeq(null);
     }
-  }, [items, scrollAnchorSeq, setScrollAnchorSeq, virtualizer]);
+  }, [items, scrollAnchorSeq, setScrollAnchorSeq, setFollowing, virtualizer]);
 
-  const itemsRef = useRef(items);
-  itemsRef.current = items;
   const pendingScrollAnchorRef = useRef<{ companionId: string; anchor: CompanionSavedScrollAnchor } | null>(null);
   const scrollAnchorTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flushPendingScrollAnchor = useCallback(() => {
@@ -1893,39 +2210,49 @@ export const CompanionStream = memo(function CompanionStream({
   useEffect(() => {
     const el = scrollRef.current;
     if (!el || tabHidden) return;
-    return observeThreadTouch(el, {
+    const release = () => {
+      if (!atBottomRef.current || el.scrollTop <= 0) return;
+      // Hand the current visual position to native scrolling before releasing
+      // the offset, otherwise the first upward gesture would move backwards.
+      if (tailMotion.offset > 0) el.scrollTop -= tailMotion.offset;
+      setFollowing(false);
+    };
+    const onWheel = (event: WheelEvent) => {
+      if (event.deltaY < 0 && !event.ctrlKey) release();
+    };
+    el.addEventListener("wheel", onWheel, { passive: true });
+    const stopTouch = observeThreadTouch(el, {
       dismissKeyboard: () => api.ui.getState().prefs.scrollDismissKeyboard,
-      onUp: () => {
-        if (!atBottomRef.current || el.scrollTop <= 0) return;
-        atBottomRef.current = false;
-        setAtBottom(false);
-      },
+      onUp: release,
     });
-  }, [api.ui, tabHidden]);
+    return () => {
+      stopTouch();
+      el.removeEventListener("wheel", onWheel);
+    };
+  }, [api.ui, setFollowing, tabHidden, tailMotion]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
     if (!el) return;
-    const prevSh = prevScrollHeightRef.current;
     const curSh = el.scrollHeight;
     const curTop = el.scrollTop;
     const scrollDelta = curTop - prevScrollTopRef.current;
     prevScrollTopRef.current = curTop;
     const maxTop = Math.max(0, curSh - el.clientHeight);
     const distFromBottom = curSh - curTop - el.clientHeight;
-    const grewWithoutUpwardScroll = atBottomRef.current && prevSh > 0 && curSh > prevSh + 1;
     const kbWriteAt = Number(el.dataset.kbScrollWriteAt || 0);
     const now = Date.now();
     const isProgrammatic = now - programmaticScrollAtRef.current <= 120 || (kbWriteAt > 0 && now - kbWriteAt <= 160);
+    // A resize can open a gap without any reading gesture. Only upward travel
+    // detaches a follower. Returning to the real tail resumes following.
     const nearBottom =
       !hasNewer &&
       (distFromBottom <= 2 ||
         (atBottomRef.current &&
-          (distFromBottom <= 24 || (scrollDelta >= -0.5 && (grewWithoutUpwardScroll || isProgrammatic)))));
-    atBottomRef.current = nearBottom;
-    setAtBottom(nearBottom);
+          scrollDelta >= -0.5 &&
+          (distFromBottom <= 24 || (scrollDelta <= 0.5 && curTop > 0 && isProgrammatic))));
+    setFollowing(nearBottom);
     if (nearBottom) setUnseenCount(0);
-    prevScrollHeightRef.current = curSh;
     syncScrollEdges(el);
 
     // Debounce localStorage scroll anchor writes so scrolling never blocks frames on synchronous I/O.
@@ -1969,6 +2296,7 @@ export const CompanionStream = memo(function CompanionStream({
     }
   }, [
     flushPendingScrollAnchor,
+    setFollowing,
     hasNewer,
     hasOlder,
     loadingNewer,
@@ -1980,54 +2308,32 @@ export const CompanionStream = memo(function CompanionStream({
     virtualizer,
   ]);
 
-  const jumpToLatest = useCallback(
-    (smooth = false) => {
-      const el = scrollRef.current;
-      if (scrollAnchorSeq !== null) setScrollAnchorSeq(null);
-      if (hasNewer) {
-        // The end of the current page is not the tail. Pin once the fresh window arrives.
-        setAtBottom(true);
-        void reload(true);
-        return;
-      }
-      if (
-        smooth &&
-        el &&
-        el.scrollHeight - el.clientHeight - el.scrollTop > 2 &&
-        !prefersReducedMotion() &&
-        !isKeyboardAnimating() &&
-        !isComposerMorphing()
-      ) {
-        el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
-        return;
-      }
-      setAtBottom(true);
-      atBottomRef.current = true;
-      if (!el || el.clientHeight <= 0 || isKeyboardAnimating()) return;
-      programmaticScrollAtRef.current = Date.now();
-      el.scrollTop = el.scrollHeight;
-    },
-    [hasNewer, reload, scrollAnchorSeq, setScrollAnchorSeq],
-  );
+  const followLatest = useCallback(() => {
+    if (scrollAnchorSeq !== null) setScrollAnchorSeq(null);
+    setFollowing(true);
+    if (hasNewer) void reload(true);
+  }, [hasNewer, reload, scrollAnchorSeq, setFollowing, setScrollAnchorSeq]);
 
-  useEffect(() => {
-    if (!onRegisterJumpToLatest) return;
-    onRegisterJumpToLatest(jumpToLatest);
-    return () => onRegisterJumpToLatest(null);
-  }, [jumpToLatest, onRegisterJumpToLatest]);
-
-  useEffect(() => {
-    if (tabHidden) return;
-    return subscribeKeyboardAnimating((animating) => {
-      if (animating || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null) return;
-      const el = scrollRef.current;
-      if (!el || el.clientHeight <= 0) return;
-      if (el.scrollHeight - el.scrollTop - el.clientHeight > 1) {
-        programmaticScrollAtRef.current = Date.now();
-        el.scrollTop = el.scrollHeight;
-      }
+  useLayoutEffect(() => {
+    onRegisterFollowOnSend?.(() => {
+      const editor = scrollRef.current
+        ?.closest(".companion-talk-stage")
+        ?.querySelector<HTMLElement>('.companion-composer [contenteditable="true"]');
+      sendOrigin.current =
+        editor && canAnimateStage() && !isKeyboardAnimating() ? editor.getBoundingClientRect() : null;
+      followLatest();
     });
-  }, [hasNewer, scrollAnchorSeq, tabHidden]);
+    return () => onRegisterFollowOnSend?.(null);
+  }, [followLatest, onRegisterFollowOnSend]);
+
+  useEffect(
+    () =>
+      subscribeKeyboardAnimating((moving) => {
+        if (moving) tailMotion.cancel();
+        else pinCommittedTail();
+      }),
+    [pinCommittedTail, tailMotion],
+  );
 
   const measureEl = virtualizer.measureElement;
 
@@ -2179,7 +2485,7 @@ export const CompanionStream = memo(function CompanionStream({
           menuItems.push({
             label: t("companion.stream.withdrawQueued"),
             icon: "undo",
-            run: () => void onWithdrawQueued(linkedTurn.turnId, cleanBody),
+            run: () => void onWithdrawQueued(linkedTurn.turnId, cleanBody, msg.matterId),
           });
         }
       }
@@ -2238,20 +2544,18 @@ export const CompanionStream = memo(function CompanionStream({
     setRevealedTouchId((cur) => (cur === messageId ? null : messageId));
   }, []);
 
-  const replyPhase = activity === "pending" ? null : activity;
   const replyKey = useMemo(
     () => (replyTurnId ? companionReplyKey(replyTurnId, messages) : null),
     [replyTurnId, messages],
   );
   const tail = messages.at(-1);
+  const firstPending = visibleOutbox[0];
+  const showPendingDay =
+    firstPending && !hasNewer && (!tail || dayKey(firstPending.createdAt) !== dayKey(tail.createdAt));
+  const joinPending = Boolean(
+    firstPending && !hasNewer && !showPendingDay && tail?.role === "user" && !messageHasAttachments(tail),
+  );
   const continuing = tail?.messageId === replyKey && visibleOutbox.length === 0;
-  const trimmedGreeting = greeting?.trim() ?? "";
-  const openingGreeting =
-    trimmedGreeting &&
-    (trimmedGreeting !== DEFAULT_COMPANION_PERSONA.greeting || companion.name === DEFAULT_COMPANION_PERSONA.name)
-      ? trimmedGreeting
-      : t("companion.hello", { name: companion.name });
-  const trimmedTone = tone?.trim() ?? "";
   const palette = resolveCompanionPalette(companion.appearance);
   const bubbleTone = useMemo(() => resolveCompanionBubbleTone(palette), [palette]);
   const isEmpty =
@@ -2260,6 +2564,7 @@ export const CompanionStream = memo(function CompanionStream({
     status !== "loading" &&
     !activity &&
     permissions.length === 0;
+  const opening = isEmpty ? companionOpening(locale, companion.name, greeting, tone) : null;
 
   useLayoutEffect(() => {
     if (isEmpty) {
@@ -2294,8 +2599,8 @@ export const CompanionStream = memo(function CompanionStream({
   return (
     <div
       ref={wrapRef}
-      className={`companion-stream-wrap${backdrop.preset !== "none" ? " has-backdrop" : ""}${isEmpty ? " is-empty" : ""}`}
-      data-backdrop={backdrop.preset}
+      className={`companion-stream-wrap${backdrop !== "none" ? " has-backdrop" : ""}${isEmpty ? " is-empty" : ""}`}
+      data-backdrop={backdrop}
       style={
         {
           "--companion-tint": palette.coat,
@@ -2312,23 +2617,10 @@ export const CompanionStream = memo(function CompanionStream({
                 "--companion-bubble-dark-accent": bubbleTone.dark.accent,
               }
             : {}),
-          "--companion-bg-opacity": backdrop.style.opacity,
-          "--companion-bg-blur": `${backdrop.style.blur}px`,
         } as CSSProperties
       }
     >
-      {!stageHandlesBackdrop && backdrop.preset !== "none" ? (
-        <div
-          className="companion-backdrop-layer"
-          data-preset={backdrop.preset}
-          aria-hidden="true"
-          style={
-            backdrop.preset === "custom" && backdrop.customUrl
-              ? { backgroundImage: `url("${backdrop.customUrl}")` }
-              : undefined
-          }
-        />
-      ) : null}
+      {!stageHandlesBackdrop ? <CompanionBackdropLayer companionId={companion.companionId} preset={backdrop} /> : null}
       {disconnectNoticeVisible ? (
         <div className="companion-reconnect-banner" role="status">
           <span className="companion-reconnect-banner-left">
@@ -2357,7 +2649,7 @@ export const CompanionStream = memo(function CompanionStream({
         ref={scrollRef}
         className={`companion-stream-scroll${isEmpty ? " is-empty" : ""}`}
         data-shell-swipe={mobileHeader ? "reading" : undefined}
-        data-pin={atBottom && !hasNewer && scrollAnchorSeq === null ? "latest" : "reading"}
+        data-pin={following ? "latest" : "reading"}
         onScroll={handleScroll}
       >
         <div ref={innerRef} className={`companion-stream-inner${isEmpty ? " is-empty" : ""}`}>
@@ -2369,10 +2661,12 @@ export const CompanionStream = memo(function CompanionStream({
                   className="companion-stream-pager-pill"
                   disabled={loadingOlder}
                   aria-busy={loadingOlder || undefined}
+                  aria-label={showOlderLoading ? t("conv.loading") : undefined}
                   onClick={() => void triggerLoadOlder(true)}
                 >
-                  {showOlderLoading ? <StreamDots /> : <Icon name="arrowUp" cls="xs" />}
-                  <span>{showOlderLoading ? t("conv.loading") : t("companion.stream.loadOlder")}</span>
+                  <Icon name="arrowUp" cls="xs" />
+                  <span>{t("companion.stream.loadOlder")}</span>
+                  {showOlderLoading ? <LoadingDots className="companion-stream-dots" /> : null}
                 </button>
               </div>
             </div>
@@ -2387,8 +2681,10 @@ export const CompanionStream = memo(function CompanionStream({
               {!mobileHeader ? <EmptyPortrait companion={companion} turns={turns} /> : null}
               <div className="companion-empty-copy">
                 {!mobileHeader ? <h2 className="companion-empty-name">{companion.name}</h2> : null}
-                <p className="companion-empty-greeting">{openingGreeting}</p>
-                {trimmedTone ? <span className="companion-empty-tone">{trimmedTone}</span> : null}
+                <p className="companion-empty-greeting">
+                  {opening?.greeting || t("companion.hello", { name: companion.name })}
+                </p>
+                {opening?.tone ? <span className="companion-empty-tone">{opening.tone}</span> : null}
               </div>
             </section>
           ) : null}
@@ -2397,7 +2693,7 @@ export const CompanionStream = memo(function CompanionStream({
             <div
               ref={listRef}
               style={{
-                minHeight: fullyMounted ? undefined : totalVirtualSize,
+                minHeight: mountedTail ? undefined : totalVirtualSize,
                 paddingTop: Math.max(0, before),
                 paddingBottom: after,
               }}
@@ -2433,7 +2729,11 @@ export const CompanionStream = memo(function CompanionStream({
                     ? answeringChoice.slice(msg.messageId.length + 1)
                     : null;
 
-                const isFresh = msg.seq > initialMaxSeq;
+                const isFresh =
+                  following &&
+                  !tabHidden &&
+                  arrival.current?.id === companion.companionId &&
+                  msg.seq > arrival.current.seq;
                 const linkedDelegations =
                   linkedDelegationsByMessageId.get(msg.messageId)?.value ?? EMPTY_LINKED_DELEGATIONS;
                 return (
@@ -2448,9 +2748,20 @@ export const CompanionStream = memo(function CompanionStream({
                     companionName={companion.name}
                     companionWorkspacePath={companion.workspacePath}
                     groupPrev={groupPrev}
-                    groupNext={groupNext}
+                    groupNext={groupNext || (joinPending && msg === tail)}
                     isFreshArrival={isFresh}
                     linkedDelegations={linkedDelegations}
+                    workerCards={workersByMessageId
+                      .get(msg.messageId)
+                      ?.map((worker) => (
+                        <CompanionWorkerCard
+                          key={worker.workerId}
+                          companion={companion}
+                          worker={worker}
+                          onSend={sendWorker}
+                          onStop={stopWorker}
+                        />
+                      ))}
                     delegationTargets={delegationTargets}
                     companionHostId={companion.hostId}
                     resolvedSourceLabel={
@@ -2466,6 +2777,7 @@ export const CompanionStream = memo(function CompanionStream({
                     isSearchCurrent={activeSearchMsgId === msg.messageId}
                     answeringChoiceId={answeringChoiceId}
                     linkedTurn={linkedTurn}
+                    matterTitle={msg.matterId ? matterTitles?.get(msg.matterId) : undefined}
                     originMsg={originMsg}
                     ttsEnabled={voice.ttsEnabled}
                     isSpeaking={voice.speakingMessageId === msg.messageId}
@@ -2476,6 +2788,7 @@ export const CompanionStream = memo(function CompanionStream({
                     onOpenImage={handleOpenImage}
                     onPreviewArtifact={setPreviewArtifact}
                     onJumpToMessage={jumpToMessageById}
+                    onReadProgress={readProgress}
                     onMarkdownLink={handleMarkdownLink}
                     onOpenCompanionFile={handleOpenCompanionFile}
                     onClipboardCopy={handleClipboardCopy}
@@ -2506,10 +2819,12 @@ export const CompanionStream = memo(function CompanionStream({
                   className="companion-stream-pager-pill"
                   disabled={loadingNewer}
                   aria-busy={loadingNewer || undefined}
+                  aria-label={showNewerLoading ? t("conv.loading") : undefined}
                   onClick={() => void triggerLoadNewer(true)}
                 >
-                  {showNewerLoading ? <StreamDots /> : <Icon name="arrowDown" cls="xs" />}
-                  <span>{showNewerLoading ? t("conv.loading") : t("companion.stream.loadNewer")}</span>
+                  <Icon name="arrowDown" cls="xs" />
+                  <span>{t("companion.stream.loadNewer")}</span>
+                  {showNewerLoading ? <LoadingDots className="companion-stream-dots" /> : null}
                 </button>
               </div>
             </div>
@@ -2517,7 +2832,16 @@ export const CompanionStream = memo(function CompanionStream({
 
           {visibleOutbox.length > 0 ? (
             <div className="companion-outbox-list" aria-live="polite">
-              {visibleOutbox.map((item) => {
+              {showPendingDay && (
+                <div className="companion-vrow is-date">
+                  <div className="companion-date-marker" aria-hidden="true">
+                    {formatDayDivider(firstPending.createdAt, locale, t)}
+                  </div>
+                </div>
+              )}
+              {visibleOutbox.map((item, index) => {
+                const groupPrev = index > 0 || joinPending;
+                const groupNext = index < visibleOutbox.length - 1;
                 const payloadText =
                   typeof item.payload.text === "string"
                     ? item.payload.text
@@ -2530,27 +2854,62 @@ export const CompanionStream = memo(function CompanionStream({
                   <article
                     key={item.commandId}
                     className="companion-msg is-user companion-outbox-entry"
+                    data-group-prev={groupPrev || undefined}
+                    data-group-next={groupNext || undefined}
                     data-state={item.status}
                     aria-busy={item.status === "sending" || undefined}
                   >
-                    <div className="companion-msg-row is-user">
-                      <div className="companion-msg-user-bubble is-pending" data-state={item.status}>
-                        <UserMessageContent
-                          text={payloadText}
-                          workspaceId={companionFsWorkspaceId(companion.companionId)}
-                          workspacePath={companion.workspacePath}
-                          onOpenFile={handleOpenCompanionFile}
-                          onLink={handlePendingLink}
-                          onCopy={handleClipboardCopy}
-                        />
+                    {item.files?.length ? (
+                      <div className="companion-artifacts-grid is-user">
+                        {item.files.map((file, index) => {
+                          const key = `${item.commandId}:${index}`;
+                          return (
+                            <PendingAttachment
+                              key={key}
+                              file={file}
+                              companionId={companion.companionId}
+                              previewKey={key}
+                            />
+                          );
+                        })}
                       </div>
-                    </div>
+                    ) : Array.isArray(item.payload.attachments) ? (
+                      item.payload.attachments.map((att) => (
+                        <span key={att.id} className="companion-artifact-file ell">
+                          {att.name}
+                        </span>
+                      ))
+                    ) : null}
+                    {payloadText ? (
+                      <div className="companion-msg-row is-user">
+                        <div className="companion-msg-side-tools is-user">
+                          <span className="companion-msg-hover-time">{formatShortTime(item.createdAt, locale)}</span>
+                        </div>
+                        <div
+                          className="companion-msg-user-bubble is-pending"
+                          data-group-prev={groupPrev || undefined}
+                          data-group-next={groupNext || undefined}
+                          data-state={item.status}
+                        >
+                          <UserMessageContent
+                            text={payloadText}
+                            workspaceId={companionFsWorkspaceId(companion.companionId)}
+                            workspacePath={companion.workspacePath}
+                            onOpenFile={handleOpenCompanionFile}
+                            onLink={handlePendingLink}
+                            onCopy={handleClipboardCopy}
+                          />
+                        </div>
+                      </div>
+                    ) : null}
                     {needsRecovery ? (
                       <div className="companion-outbox-recovery" data-state={item.status} role="status">
                         <div className="companion-outbox-recovery-copy">
                           <Icon name="info" cls="xs" />
                           <b>{t(`companion.outbox.${item.status}`)}</b>
-                          {item.errorMessage ? <span className="ell">{item.errorMessage}</span> : null}
+                          {item.status !== "unconfirmed" && item.errorMessage ? (
+                            <span className="ell">{item.errorMessage}</span>
+                          ) : null}
                         </div>
                         <div className="companion-outbox-recovery-acts">
                           {item.status === "unconfirmed" ? (
@@ -2562,11 +2921,25 @@ export const CompanionStream = memo(function CompanionStream({
                               {t("companion.outbox.reconcile")}
                             </button>
                           ) : null}
-                          {item.canExplicitRetry ? (
+                          {(item.canExplicitRetry && (item.status !== "unconfirmed" || item.reconciledAt !== null)) ||
+                          (item.commandType === "companion.send" &&
+                            item.status === "rejected" &&
+                            item.errorCode !== "outcome_unknown") ? (
                             <button
                               type="button"
                               className="btn xs primary"
-                              onClick={() => void onRetryOutbox(item.commandId)}
+                              onClick={async () => {
+                                if (
+                                  item.status === "unconfirmed" &&
+                                  !(await confirmUnknownRetry(t("companion.outbox.retry")))
+                                )
+                                  return;
+                                try {
+                                  await onRetryOutbox(item.commandId);
+                                } catch (error) {
+                                  api.overlays.toast(formatUserError(error, t), { kind: "err" });
+                                }
+                              }}
                             >
                               {t("companion.outbox.retry")}
                             </button>
@@ -2592,7 +2965,7 @@ export const CompanionStream = memo(function CompanionStream({
             </div>
           ) : null}
 
-          {replyPhase && !tabHidden && !hasNewer && !disconnectNoticeVisible && permissions.length === 0 ? (
+          {showTyping ? (
             <div
               className="companion-reply-status"
               role="status"
@@ -2610,10 +2983,9 @@ export const CompanionStream = memo(function CompanionStream({
             <div className="companion-perm-stack" aria-live="polite">
               {permissions.map((perm) => (
                 <CompanionPermissionCard
-                  key={perm.requestId}
+                  key={JSON.stringify([perm.companionId, perm.turnId, perm.requestId])}
                   permission={perm}
                   onAnswer={onAnswerPermission}
-                  onUpgradeAndApprove={onUpgradePermissionAndApprove}
                 />
               ))}
             </div>
@@ -2626,7 +2998,7 @@ export const CompanionStream = memo(function CompanionStream({
         executing={!tabHidden && !!replyPhase}
         attention={permissions.length > 0}
         unseen={unseenCount}
-        onJump={() => jumpToLatest(true)}
+        onJump={followLatest}
       />
 
       <ThreadSelectionBar
@@ -2659,6 +3031,7 @@ interface CompanionMessageRowProps {
   groupPrev: boolean;
   groupNext: boolean;
   isFreshArrival: boolean;
+  workerCards?: ReactNode;
   linkedDelegations?: readonly import("@ramulus/core").CompanionDelegation[] | undefined;
   delegationTargets?: readonly import("./use-companion.ts").CompanionDelegationTarget[] | undefined;
   companionHostId: string;
@@ -2673,6 +3046,7 @@ interface CompanionMessageRowProps {
   isSearchCurrent: boolean;
   answeringChoiceId: string | null;
   linkedTurn: CompanionTurn | null;
+  matterTitle?: string | undefined;
   originMsg: CompanionPublicMessage | null;
   ttsEnabled: boolean;
   isSpeaking: boolean;
@@ -2687,6 +3061,7 @@ interface CompanionMessageRowProps {
   onOpenImage: (item: LightboxImageItem) => void;
   onPreviewArtifact: (art: CompanionArtifact) => void;
   onJumpToMessage: (messageId: string) => void;
+  onReadProgress: () => void;
   onMarkdownLink: (href: string, artifacts: readonly CompanionArtifact[]) => void;
   onOpenCompanionFile: (
     path: string,
@@ -2704,7 +3079,7 @@ interface CompanionMessageRowProps {
   onUsePrompt: (text: string) => void;
   onRetryTurn?: ((turnId: string) => Promise<unknown>) | undefined;
   onCheckTurn?: ((turnId: string) => Promise<unknown>) | undefined;
-  onWithdrawQueued?: ((turnId: string, restoreText: string) => Promise<unknown>) | undefined;
+  onWithdrawQueued?: ((turnId: string, restoreText: string, matterId: string | null) => Promise<unknown>) | undefined;
   onOpenProviders?: (() => void) | undefined;
   onOpenSettings?: (() => void) | undefined;
 }
@@ -2721,6 +3096,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   groupPrev,
   groupNext,
   isFreshArrival,
+  workerCards,
   linkedDelegations = [],
   delegationTargets,
   companionHostId,
@@ -2735,6 +3111,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   isSearchCurrent,
   answeringChoiceId,
   linkedTurn,
+  matterTitle,
   originMsg,
   ttsEnabled,
   isSpeaking,
@@ -2745,6 +3122,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   onOpenImage,
   onPreviewArtifact,
   onJumpToMessage,
+  onReadProgress,
   onMarkdownLink,
   onOpenCompanionFile,
   onClipboardCopy,
@@ -2769,6 +3147,31 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   const onPointerUp = (event: PointerEvent<HTMLElement>) => {
     if (event.pointerType === "touch") tap.onRelease(event);
   };
+  const actionsId = useId();
+  const actionsButton = useRef<HTMLButtonElement>(null);
+  const closeActions = (event: KeyboardEvent<HTMLElement>) => {
+    if (!isRevealed || event.key !== "Escape" || event.defaultPrevented) return;
+    event.preventDefault();
+    event.stopPropagation();
+    onToggleTouchMeta(msg.messageId);
+    actionsButton.current?.focus({ preventScroll: true });
+  };
+  // A native button gives non-hovering devices a Tab stop and Enter/Space
+  // activation without turning rich message content into a nested button.
+  const actionsToggle = (
+    <button
+      type="button"
+      ref={actionsButton}
+      className="btn xs ghost companion-msg-actions-toggle"
+      aria-expanded={isRevealed}
+      aria-controls={actionsId}
+      onClick={() => onToggleTouchMeta(msg.messageId)}
+      onKeyDown={closeActions}
+    >
+      <Icon name="more" cls="xs" />
+      {t("msg.actions")}
+    </button>
+  );
 
   const handleLink = useCallback(
     (href: string) => onMarkdownLink(href, msg.artifacts),
@@ -2792,13 +3195,52 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   const traceSummary = traceSummaryParts.join(" · ");
   const traceLabel = traceSummary ? `${traceAction} · ${traceSummary}` : traceAction;
 
+  const animateArrival = useRef(isFreshArrival).current;
   const parsedQuote = parseQuotedMessage(msg.text);
   const msgBodyText = parsedQuote.body;
   const msgHasGenui = msg.role === "companion" && hasInlineGenui(msgBodyText);
+  const inlineMedia = useMemo<MarkdownMedia | undefined>(() => {
+    if (msg.role !== "companion" || !msg.artifacts.length) return;
+    const files = new Map<string, CompanionArtifact>();
+    const targets = new Map<string, string>();
+    for (const art of msg.artifacts) {
+      if (!inlineKind(art)) continue;
+      files.set(art.artifactId, art);
+      targets.set(art.artifactId.toLowerCase(), art.artifactId);
+      const name = art.name.toLowerCase();
+      if (!targets.has(name)) targets.set(name, art.artifactId);
+    }
+    if (!files.size) return;
+    return {
+      ids: [...files.keys()],
+      resolve: (href) => targets.get(mediaTarget(href, companionId) ?? ""),
+      render: (ids) => (
+        <div className="companion-artifacts-grid" key={ids[0]}>
+          {ids.map((id) => {
+            const artifact = files.get(id);
+            return (
+              artifact && (
+                <CompanionArtifactCard
+                  key={id}
+                  inline
+                  companionId={companionId}
+                  artifact={artifact}
+                  onOpenImage={onOpenImage}
+                  onPreviewArtifact={onPreviewArtifact}
+                />
+              )
+            );
+          })}
+        </div>
+      ),
+    };
+  }, [msg.role, msg.artifacts, companionId, onOpenImage, onPreviewArtifact]);
+  const otherFiles = inlineMedia ? msg.artifacts.filter((art) => !inlineKind(art)) : msg.artifacts;
   const companionContent = msg.role === "companion" && (
     <>
       <Markdown
         text={msgBodyText}
+        media={inlineMedia}
         companionId={companionId}
         workspaceId={companionFsWorkspaceId(companionId)}
         workspacePath={companionWorkspacePath}
@@ -2812,6 +3254,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   const isQueuedUserMsg = msg.role === "user" && linkedTurn?.status === "queued";
   const isFailureNotice =
     msg.role === "system" &&
+    !(linkedTurn?.status === "completed" && linkedTurn.publicDelivery !== "missing") &&
     (msg.intent === "alert" ||
       extractRawErrorFromNotice(msg.text).isMissingReply ||
       linkedTurn?.status === "failed" ||
@@ -2825,7 +3268,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
       className={`companion-vrow${isHighlighted ? " is-highlighted" : ""}${isSearchHit ? " is-search-hit" : ""}${isSearchCurrent ? " is-search-current" : ""}`}
       data-group-prev={groupPrev ? "true" : undefined}
       data-group-next={groupNext ? "true" : undefined}
-      data-fresh={isFreshArrival ? "true" : undefined}
+      data-fresh={animateArrival ? "true" : undefined}
       style={topCorrection ? { marginTop: topCorrection } : undefined}
     >
       {msg.role === "user" ? (
@@ -2840,8 +3283,9 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
         >
           {msg.artifacts.length > 0 ? (
             <div className="companion-artifacts-grid is-user">
-              {msg.artifacts.map((art) => (
+              {msg.artifacts.map((art, index) => (
                 <CompanionArtifactCard
+                  previewKey={msg.clientCommandId ? `${msg.clientCommandId}:${index}` : undefined}
                   key={art.artifactId}
                   companionId={companionId}
                   artifact={art}
@@ -2867,7 +3311,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                 </span>
               </button>
             ) : null}
-            {msgBodyText.trim() || !parsedQuote.quote ? (
+            {msgBodyText.trim() || (!parsedQuote.quote && !msg.artifacts.length) ? (
               <div className="companion-msg-row is-user">
                 <div className="companion-msg-side-tools is-user">
                   {isQueuedUserMsg && linkedTurn && onWithdrawQueued ? (
@@ -2876,7 +3320,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                       className="companion-msg-icon-btn"
                       aria-label={t("companion.stream.withdrawQueued")}
                       data-tip={t("companion.stream.withdrawQueued")}
-                      onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text)}
+                      onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text, msg.matterId)}
                     >
                       <Icon name="undo" cls="xs" />
                     </button>
@@ -2946,7 +3390,14 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               </div>
             ) : null}
           </div>
-          <div className="companion-msg-touch-meta is-user" aria-hidden={!isRevealed || undefined}>
+          {actionsToggle}
+          <fieldset
+            id={actionsId}
+            className="companion-msg-touch-meta is-user"
+            aria-label={t("msg.actions")}
+            hidden={!isRevealed}
+            onKeyDown={closeActions}
+          >
             <span className="companion-msg-touch-pill">
               <span className="companion-msg-touch-time">{formatShortTime(msg.createdAt, locale)}</span>
               {onQuoteReply ? (
@@ -2976,7 +3427,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                 <span>{isCopied ? t("msg.copied") : t("common.copy")}</span>
               </button>
             </span>
-          </div>
+          </fieldset>
           {msg.refs.length > 0 ? (
             <div className="companion-refs-row is-user">
               {withOccurrenceKeys(visibleRefs, refIdentity).map(({ item: ref, key }) => (
@@ -2996,15 +3447,19 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               ) : null}
             </div>
           ) : null}
-          {isQueuedUserMsg && isRevealed && linkedTurn ? (
+          {isQueuedUserMsg && linkedTurn ? (
             <div className="companion-msg-delivered is-queued">
               <Icon name="clock" cls="xs" />
-              <span>{t("companion.turn.status.queued")}</span>
-              {onWithdrawQueued ? (
+              <span className="ell">
+                {matterTitle
+                  ? t("companion.stream.queuedMatter", { title: matterTitle })
+                  : t("companion.turn.status.queued")}
+              </span>
+              {isRevealed && onWithdrawQueued ? (
                 <button
                   type="button"
                   className="companion-msg-inline-link"
-                  onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text)}
+                  onClick={() => void onWithdrawQueued(linkedTurn.turnId, msgBodyText || msg.text, msg.matterId)}
                 >
                   {t("companion.stream.withdrawQueued")}
                 </button>
@@ -3030,7 +3485,11 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
           ) : (
             <div className="companion-msg-system-line">
               <Icon name="info" cls="xs" />
-              <span>{msg.text}</span>
+              <span>
+                {linkedTurn?.status === "completed" && extractRawErrorFromNotice(msg.text).isMissingReply
+                  ? t("companion.turn.status.completed")
+                  : msg.text}
+              </span>
               <span className="companion-msg-time">{formatShortTime(msg.createdAt, locale)}</span>
               {msg.turnId ? (
                 <button type="button" className="companion-msg-system-link" onClick={() => onPeekRun(msg.turnId)}>
@@ -3091,8 +3550,12 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                   data-group-prev={groupPrev ? "true" : undefined}
                   data-group-next={groupNext ? "true" : undefined}
                 >
-                  {isCompanionProgressUpdate(msg) && !msgHasGenui && !msg.refs.length && !parsedQuote.quote ? (
-                    <ProgressBody key={msgBodyText} reveal={isSearchCurrent || isHighlighted}>
+                  {isCompanionProgressUpdate(msg) &&
+                  !msgHasGenui &&
+                  !inlineMedia &&
+                  !msg.refs.length &&
+                  !parsedQuote.quote ? (
+                    <ProgressBody key={msgBodyText} reveal={isSearchCurrent || isHighlighted} onRead={onReadProgress}>
                       {companionContent}
                     </ProgressBody>
                   ) : (
@@ -3176,9 +3639,9 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               </div>
             ) : null}
 
-            {msg.artifacts.length > 0 ? (
+            {otherFiles.length > 0 ? (
               <div className="companion-artifacts-grid">
-                {msg.artifacts.map((art) => (
+                {otherFiles.map((art) => (
                   <CompanionArtifactCard
                     key={art.artifactId}
                     companionId={companionId}
@@ -3200,17 +3663,15 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                       type="button"
                       className="companion-choice-pill"
                       aria-pressed={choice.chosen}
-                      disabled={anyChoicePicked || busy}
+                      disabled={anyChoicePicked || !!answeringChoiceId}
                       onClick={() => {
                         triggerHaptic(api.platform, api.ui, "selection");
                         void onPickChoice(msg, choice.id);
                       }}
                     >
-                      {busy || choice.chosen ? (
-                        <span className="companion-choice-mark" aria-hidden="true">
-                          {busy ? <span className="spin" /> : <Icon name="check" cls="xs" />}
-                        </span>
-                      ) : null}
+                      <span className="companion-choice-mark" aria-hidden="true">
+                        {choice.chosen ? <Icon name="check" cls="xs" /> : busy ? <span className="spin" /> : null}
+                      </span>
                       <span>{choice.label}</span>
                     </button>
                   );
@@ -3238,7 +3699,14 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
               </div>
             ) : null}
 
-            <div className="companion-msg-touch-meta is-companion" aria-hidden={!isRevealed || undefined}>
+            {actionsToggle}
+            <fieldset
+              id={actionsId}
+              className="companion-msg-touch-meta is-companion"
+              aria-label={t("msg.actions")}
+              hidden={!isRevealed}
+              onKeyDown={closeActions}
+            >
               <span className="companion-msg-touch-pill">
                 <span className="companion-msg-touch-time">{formatShortTime(msg.createdAt, locale)}</span>
                 {msg.turnId ? (
@@ -3292,10 +3760,11 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
                   </button>
                 ) : null}
               </span>
-            </div>
+            </fieldset>
           </div>
         </article>
       )}
+      {workerCards}
     </div>
   );
 });

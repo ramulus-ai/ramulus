@@ -43,6 +43,23 @@ test("an unassigned macOS job selects the other standard pool for the next run",
   assert.equal(select([cancelled, intel]), "macos-15");
 });
 
+test("flexible checks see recent unassigned runners in Nightly Build and trusted release workflows", () => {
+  const build = { ...run, path: ".github/workflows/nightly-build.yml", head_branch: "main", event: "workflow_run" };
+  const job = { ...cancelled, name: "package / Desktop (mac-arm64)" };
+  assert.equal(select([job], [build]), "macos-15-intel");
+  assert.equal(select([job], [{ ...build, head_branch: "topic" }]), "macos-15");
+  assert.equal(select([{ ...job, runner_id: 123 }], [build]), "macos-15");
+  assert.equal(select([job], [{ ...build, conclusion: "cancelled" }]), "macos-15");
+  for (const name of ["release", "release-mobile"]) {
+    const release = { ...build, path: `.github/workflows/${name}.yml`, event: "workflow_dispatch" };
+    assert.equal(select([job], [release]), "macos-15-intel");
+    assert.equal(select([job], [{ ...release, head_branch: "release/0.1" }]), "macos-15-intel");
+    assert.equal(select([job], [{ ...release, head_branch: "topic" }]), "macos-15");
+    assert.equal(select([job], [{ ...release, event: "pull_request" }]), "macos-15");
+    assert.equal(select([job], [{ ...release, head_repository: { full_name: "fork/repo" } }]), "macos-15");
+  }
+});
+
 test("Nightly splits runtime and Rust, routes iOS around sustained queues and honors capacity failures", () => {
   const queued = { status: "queued", labels: ["macos-15"], created_at: recent };
   const intel = { ...queued, labels: ["macos-15-intel"] };
@@ -72,6 +89,25 @@ test("unrelated test failures do not hide an unassigned job on the same page", (
     return { jobs: path === "runs/7/jobs?per_page=100" ? [cancelled] : [{ ...cancelled, conclusion: "failure" }] };
   };
   assert.equal(chooseMacosRunner(api, { repository, runId: "9", attempt: 1, now }).runner, "macos-15-intel");
+});
+
+test("when both hosted Mac pools fail in one run, keep Nightly runtime and Rust on separate pools", () => {
+  const intel = { ...cancelled, id: 42, labels: ["macos-15-intel"] };
+  for (const later of [intel, cancelled]) {
+    const earlier = later === intel ? cancelled : intel;
+    const jobs = [earlier, { ...later, completed_at: new Date(now).toISOString() }];
+    for (const attempt of [1, 2]) {
+      const api = (path) => {
+        if (path === "runs?status=failure&per_page=10") return { workflow_runs: [run] };
+        if (path === "runs/9/attempts/1") return run;
+        return { jobs };
+      };
+      const choose = (nightlyJob) =>
+        chooseMacosRunner(api, { repository, runId: "9", attempt, nightlyJob, now }).runner;
+      assert.equal(choose("runtime"), "macos-15-intel");
+      assert.equal(choose(""), "macos-15");
+    }
+  }
 });
 
 test("a follow-up push keeps two hours of history only for the same branch", () => {
@@ -122,20 +158,58 @@ test("rerunning the selector reads only the previous attempt, even after the loo
   assert.deepEqual(paths, ["runs/7/attempts/2", "runs/7/attempts/2/jobs?per_page=100"]);
 });
 
-test("all macOS checks retain a single required job on a fixed hosted label", () => {
+test("a partial rerun keeps the capacity signal for a job carried over without a runner ID", () => {
+  const carried = {
+    ...cancelled,
+    run_attempt: 2,
+    runner_id: null,
+    runner_name: null,
+    created_at: new Date(now).toISOString(),
+  };
+  const retry = (jobs, conclusion = "failure") => {
+    const api = (path) => (path.includes("jobs") ? { jobs } : { conclusion });
+    return chooseMacosRunner(api, { repository, runId: "7", attempt: 3, now }).runner;
+  };
+  assert.equal(retry([carried]), "macos-15-intel");
+  assert.equal(retry([{ ...carried, run_attempt: 1 }]), "macos-15");
+  assert.equal(retry([{ ...carried, created_at: old }]), "macos-15");
+  assert.equal(retry([{ ...carried, runner_id: undefined }]), "macos-15");
+  assert.equal(retry([{ ...carried, steps: [{ name: "Checkout" }] }]), "macos-15");
+  assert.equal(retry([{ ...carried, runner_name: "GitHub Actions" }]), "macos-15");
+
+  // GitHub can mark a partial rerun cancelled even though the gate failed.
+  const gate = { name: "CI gate", conclusion: "failure" };
+  assert.equal(retry([carried, gate], "cancelled"), "macos-15-intel");
+  assert.equal(retry([carried, { ...gate, name: "Nightly gate" }], "cancelled"), "macos-15-intel");
+  assert.equal(retry([carried], "cancelled"), "macos-15");
+  assert.equal(retry([carried, gate, cancelled], "cancelled"), "macos-15");
+  assert.equal(retry([carried, gate], "success"), "macos-15");
+});
+
+test("all macOS checks retain a single required hosted job unless explicitly routed by a manual dispatch", () => {
   const workflow = (name) => readFileSync(new URL(`../../.github/workflows/${name}.yml`, import.meta.url), "utf8");
-  for (const name of ["ci-rust", "ci-platform", "ci-ios"]) {
+  for (const [name, target] of [
+    ["ci-rust", "rust"],
+    ["ci-platform", "runtime"],
+    ["ci-ios", "ios"],
+  ]) {
     const source = workflow(name);
     assert.match(source, /uses: \.\/\.github\/workflows\/ci-macos-runner\.yml/);
-    assert.match(
-      source,
-      /needs: macos-runner\s+name: [^\n]+\s+runs-on: \$\{\{ needs\.macos-runner\.outputs\.intel == 'true' && 'macos-15-intel' \|\| 'macos-15' \}\}/,
+    const selection = source.match(/needs: macos-runner\s+name: [^\n]+\s+runs-on: >-\s+(.+?\}\})/s);
+    assert.equal(
+      selection?.[1].replace(/\s+/g, " "),
+      [
+        `\${{ github.event_name == 'workflow_dispatch' && github.run_attempt == 1 && github.ref_protected && inputs.maintainer_mac &&`,
+        `format('ramulus-mac-{0}-${target}', github.run_id) ||`,
+        "needs.macos-runner.outputs.intel == 'true' && 'macos-15-intel' || 'macos-15' }}",
+      ].join(" "),
     );
+    assert.match(source, /maintainer_mac:\s+type: boolean\s+default: false/);
     assert.doesNotMatch(source, /continue-on-error: true|permissions: write-all|: write\s/);
   }
   assert.match(
     workflow("ci-rust"),
-    /rust-macos:[\s\S]*?timeout-minutes: \$\{\{ needs\.macos-runner\.outputs\.intel == 'true' && 45 \|\| 25 \}\}/,
+    /rust-macos:[\s\S]*?timeout-minutes: \$\{\{ \(inputs\.maintainer_mac \|\| needs\.macos-runner\.outputs\.intel == 'true'\) && 45 \|\| 25 \}\}/,
   );
   const selector = workflow("ci-macos-runner");
   assert.match(selector, /NIGHTLY_JOB: \$\{\{ inputs.nightly_job \}\}/);
@@ -144,7 +218,12 @@ test("all macOS checks retain a single required job on a fixed hosted label", ()
   assert.match(selector, /runs-on: ubuntu-24.04/);
   assert.match(selector, /actions: read/);
   assert.doesNotMatch(selector, /self-hosted|: write\s|secrets\./);
-  for (const file of [".github/workflows/ci-macos-runner.yml", "scripts/ci/macos-runner.mjs"]) {
+  for (const file of [
+    ".github/workflows/ci-macos-runner.yml",
+    "scripts/ci/macos-runner.mjs",
+    "scripts/ci/maintainer-mac.mjs",
+    "scripts/ci/run-maintainer-mac.sh",
+  ]) {
     const scope = plan("pull_request", { files: [file], commit: "a".repeat(40) });
     assert.ok(scope.rust && scope.rustMacos && scope.platformMacos && scope.ios);
     assert.ok(!scope.android && !scope.rustWindows && !scope.platformWindows);

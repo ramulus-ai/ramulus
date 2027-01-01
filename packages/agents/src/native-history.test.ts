@@ -1,6 +1,7 @@
 import { appendFile, mkdir, mkdtemp, realpath, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { NativeHistoryToolSummary, NativeHistoryTurn } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { createClaudeAdapter } from "./claude.ts";
 import { createCodexAdapter } from "./codex.ts";
@@ -27,6 +28,148 @@ afterEach(async () => {
 });
 
 describe("native-history", () => {
+  it("requires separate Codex completion and tool evidence across repeated disk reads", async () => {
+    const home = await makeTempDir();
+    await mkdir(join(home, "sessions"));
+    const ref = { executor: "codex", nativeId: "history-fixture" };
+    const path = join(home, "sessions", `${ref.nativeId}.jsonl`);
+    const append = async (type: string, payload: object) => appendFile(path, `${JSON.stringify({ type, payload })}\n`);
+    const read = async () => {
+      const adapter = createCodexAdapter({ env: { PATH: "/nonexistent", CODEX_HOME: home } });
+      const history = await adapter.readNativeHistory?.(ref, home);
+      return NativeHistoryTurn.array().parse(history);
+    };
+    const user = async (text: string, id: string) => {
+      await append("response_item", { type: "message", role: "user", id, content: [{ type: "input_text", text }] });
+      await append("event_msg", { type: "user_message", message: text });
+    };
+    expect(NativeHistoryToolSummary.parse({ title: "start" }).status).toBe("unknown");
+    await append("event_msg", { type: "task_started", turn_id: "turn-a" });
+    await append("turn_context", { turn_id: "turn-a", model: "local" });
+    await user("Inspect", "opening");
+    const [initial] = await read();
+    expect(initial).toMatchObject({ nativeTurnId: "turn-a", nativeEntryId: "opening", status: "unknown" });
+    expect(initial?.nativeTerminal).toBeUndefined();
+
+    await append("response_item", { type: "function_call", name: "shell", call_id: "inspect" });
+    await append("event_msg", { type: "agent_message", message: "Partial" });
+    await user("Only docs", "change-a");
+    await user("Only docs", "change-b");
+    await append("response_item", { type: "function_call_output", call_id: "different", output: "ok" });
+    await append("response_item", { type: "function_call_output", call_id: "inspect" });
+    await append("response_item", {
+      type: "function_call_output",
+      call_id: "inspect",
+      status: "in_progress",
+      output: "Reading",
+    });
+    await append("response_item", {
+      type: "function_call_output",
+      call_id: "inspect",
+      output: "Process running with session ID 42\nOutput:\npartial",
+    });
+    const [partial] = await read();
+    expect(partial).toMatchObject({
+      userInputs: ["Inspect", "Only docs", "Only docs"],
+      assistantText: "Partial",
+      status: "unknown",
+      tools: [{ callId: "inspect", status: "unknown" }],
+    });
+    expect(partial?.nativeTerminal).toBeUndefined();
+
+    await append("response_item", { type: "function_call_output", call_id: "inspect", output: "done" });
+    expect((await read())[0]?.nativeTerminal).toBeUndefined();
+    await append("event_msg", { type: "task_complete", turn_id: "turn-a" });
+    const complete = await read();
+    expect(complete).toMatchObject([
+      {
+        nativeTurnId: "turn-a",
+        nativeEntryId: "opening",
+        nativeTerminal: "completed",
+        status: "completed",
+        tools: [{ callId: "inspect", status: "completed", outputPreview: "done" }],
+      },
+    ]);
+    expect(await read()).toEqual(complete);
+
+    await append("event_msg", { type: "task_started", turn_id: "turn-b" });
+    await user("Inspect", "next");
+    await append("event_msg", { type: "exec_command_begin", call_id: "inspect", command: ["ls"] });
+    await append("event_msg", { type: "task_complete", turn_id: "turn-b" });
+    expect((await read())[1]).toMatchObject({
+      nativeTurnId: "turn-b",
+      nativeTerminal: "completed",
+      tools: [{ callId: "inspect", status: "unknown" }],
+    });
+    await appendFile(path, '{"type":"event_msg"');
+    expect((await read())[1]?.nativeTerminal).toBeUndefined();
+  });
+
+  it("rejects crossed Codex IDs and incomplete results while preserving explicit failure and interruption", async () => {
+    const home = await makeTempDir();
+    const filePath = join(home, "history.jsonl");
+    const entries = [
+      { type: "turn_context", payload: { turn_id: "first" } },
+      { type: "event_msg", payload: { type: "user_message", message: "first" } },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "other" } },
+      { type: "turn_context", payload: { turn_id: "second" } },
+      { type: "event_msg", payload: { type: "user_message", message: "second" } },
+      { type: "event_msg", payload: { type: "item_started", item: { type: "commandExecution", id: "run" } } },
+      {
+        type: "event_msg",
+        payload: { type: "item_completed", item: { type: "commandExecution", id: "run", status: "inProgress" } },
+      },
+      { type: "event_msg", payload: { type: "turn_aborted", turn_id: "second" } },
+      { type: "turn_context", payload: { turn_id: "third" } },
+      { type: "event_msg", payload: { type: "user_message", message: "third" } },
+      { type: "event_msg", payload: { type: "exec_command_begin", call_id: "command" } },
+      { type: "event_msg", payload: { type: "exec_command_end", call_id: "command", exit_code: 2 } },
+      { type: "event_msg", payload: { type: "error", message: "failed" } },
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "third" } },
+    ];
+    await writeFile(filePath, entries.map((entry) => JSON.stringify(entry)).join("\n"));
+    const { turns } = await readDiskNativeHistoryPage({
+      executor: "codex",
+      nativeId: "session",
+      filePath,
+      env: { CODEX_HOME: home },
+    });
+    expect(turns[0]?.nativeTerminal).toBeUndefined();
+    expect(turns[1]).toMatchObject({ nativeTerminal: "interrupted", tools: [{ callId: "run", status: "unknown" }] });
+    expect(turns[2]).toMatchObject({ nativeTerminal: "failed", tools: [{ callId: "command", status: "failed" }] });
+  });
+
+  it("preserves Claude assistant anchors and requires end_turn after a tool result", async () => {
+    const filePath = join(await makeTempDir(), "claude.jsonl");
+    const lines = [
+      { type: "user", uuid: "user", message: { content: "Inspect" } },
+      {
+        type: "assistant",
+        uuid: "start",
+        message: { stop_reason: "tool_use", content: [{ type: "tool_use", id: "read", name: "Read" }] },
+      },
+      { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "read", content: "found" }] } },
+    ];
+    await writeFile(filePath, `${lines.map((line) => JSON.stringify(line)).join("\n")}\n`);
+    const read = async () =>
+      (await readDiskNativeHistoryPage({ executor: "claude", nativeId: "session", filePath })).turns[0];
+    expect(await read()).toMatchObject({
+      nativeTurnId: "start",
+      status: "unknown",
+      tools: [{ callId: "read", status: "completed" }],
+    });
+    await appendFile(
+      filePath,
+      JSON.stringify({ type: "assistant", uuid: "end", message: { content: "Found", stop_reason: "end_turn" } }),
+    );
+    expect(await read()).toMatchObject({
+      nativeTurnId: "end",
+      nativeTurnAnchors: ["start"],
+      nativeEntryId: "user",
+      nativeTerminal: "completed",
+    });
+  });
+
   it("resolves default and overridden native roots from env", () => {
     const defaults = resolveDefaultNativeRoots({ HOME: "/users/alice" });
     expect(defaults).toEqual([
@@ -302,7 +445,7 @@ describe("native-history", () => {
       JSON.stringify({
         timestamp: "2026-11-20T08:00:01.000Z",
         type: "turn_context",
-        payload: { cwd: cwd1, model: "gpt-6-luna" },
+        payload: { cwd: cwd1, model: "gpt-6-luna", effort: "high" },
       }),
       // Bootstrap synthetic AGENTS.md + environment_context message that MUST be skipped.
       JSON.stringify({
@@ -456,6 +599,7 @@ describe("native-history", () => {
       userText: "Add trigram search to history indexer",
       assistantText: "Added conv_fts trigram table in db.ts.",
       reasoningText: "Checking SQLite FTS5 trigram options",
+      runtimeModel: { model: "gpt-6-luna", effort: "high" },
       model: "gpt-6-luna",
     });
     expect(page?.turns[0]?.tools?.[0]).toMatchObject({
@@ -463,6 +607,102 @@ describe("native-history", () => {
       files: ["apps/host/src/storage/db.ts"],
     });
     expect(page?.turns[1]?.userText).toBe("Verify tests after oversized line");
+    expect(page?.turns[1]?.runtimeModel).toBeUndefined();
+  });
+
+  it("keeps Pi steers and tool results on the opening entry only across a proven active branch", async () => {
+    const home = await makeTempDir();
+    const rootDir = join(home, "sessions");
+    await mkdir(rootDir);
+    const ref = { executor: "pi", nativeId: "01a20291-fe26-739c-a4bd-553768bd2c95" };
+    const path = join(rootDir, `${ref.nativeId}.jsonl`);
+    const adapter = createPiAdapter({ env: { PATH: "/nonexistent", PI_CODING_AGENT_DIR: home } });
+    const header = { type: "session", version: 3, id: ref.nativeId, cwd: home };
+    const message = (id: string, parentId: string | null, message: object) => ({
+      type: "message",
+      id,
+      parentId,
+      message,
+    });
+    const user = (text: string) => ({ role: "user", content: [{ type: "text", text }] });
+    const answer = { role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Done" }] };
+    const opening = message("open", "prior-answer", user("Edit"));
+    const call = message("call", "open", {
+      role: "assistant",
+      stopReason: "toolUse",
+      content: [
+        { type: "text", text: "Working" },
+        { type: "toolCall", id: "edit-1", name: "edit", arguments: { path: "report.md" } },
+      ],
+    });
+    const change = message("first", "call", user("Keep the title"));
+    const result = message("result", "first", {
+      role: "toolResult",
+      toolName: "edit",
+      toolCallId: "edit-1",
+      isError: false,
+      content: [{ type: "text", text: "Edited" }],
+    });
+    const repeat = message("second", "result", user("Keep the title"));
+    const end = message("end", "second", answer);
+    const read = async (tail: object[]) => {
+      const entries = [header, message("prior", null, user("Edit")), message("prior-answer", "prior", answer), ...tail];
+      await writeFile(path, `${entries.map((entry) => JSON.stringify(entry)).join("\n")}\n`);
+      return NativeHistoryTurn.array().parse(await adapter.readNativeHistory?.(ref, home));
+    };
+    const complete = await read([opening, call, change, result, repeat, end]);
+    expect(complete).toMatchObject([
+      { nativeEntryId: "prior", userText: "Edit", nativeTerminal: "completed" },
+      {
+        nativeEntryId: "open",
+        userInputs: ["Edit", "Keep the title", "Keep the title"],
+        userText: "Edit\nKeep the title\nKeep the title",
+        assistantText: "Working\nDone",
+        tools: [{ callId: "edit-1", status: "completed", outputPreview: "Edited" }],
+        status: "completed",
+        nativeTerminal: "completed",
+      },
+    ]);
+    expect(await adapter.readNativeHistoryPage?.(ref, home, { limit: 1 })).toMatchObject({
+      totalTurns: 2,
+      turns: [complete[1]],
+    });
+    expect(await discoverDiskNativeSessions([{ executor: "pi", rootDir }])).toMatchObject([{ turnCount: 2 }]);
+
+    for (const tail of [
+      [opening, call, change, result, repeat],
+      [opening, call, change, { ...header, id: "other-session" }, result, repeat, end],
+      [{ ...opening, parentId: "missing" }, call, change, result, repeat, end],
+      [{ ...opening, parentId: "end" }, call, change, result, repeat, end],
+      [opening, call, change, result, { ...repeat, parentId: "missing" }, end],
+      [opening, call, change, result, { ...repeat, parentId: "call" }, end],
+      [opening, call, change, change, result, repeat, end],
+      [opening, call, change, result, repeat, end, message("extra", "end", answer)],
+      [
+        opening,
+        call,
+        change,
+        result,
+        repeat,
+        end,
+        { type: "context_edit", id: "edit", parentId: "end", targetId: "first", text: "Replacement" },
+      ],
+      [
+        opening,
+        call,
+        change,
+        result,
+        message("other-end", "result", answer),
+        { ...repeat, parentId: "other-end" },
+        end,
+      ],
+    ]) {
+      const latest = (await read(tail)).at(-1);
+      expect(latest?.nativeEntryId === "open" && latest.nativeTerminal === "completed").toBe(false);
+    }
+    const duplicate = message("again", "result", result.message);
+    const disputed = await read([opening, call, change, result, duplicate, { ...repeat, parentId: "again" }, end]);
+    expect(disputed.at(-1)?.nativeTerminal).toBeUndefined();
   });
 
   it("discovers, extracts, and paginates Pi sessions without spawning pi --mode rpc", async () => {
@@ -582,6 +822,8 @@ describe("native-history", () => {
     expect(page?.turns[0]).toMatchObject({
       turnIndex: 1,
       userText: "Optimize Pi session discovery",
+      nativeEntryId: "u1",
+      nativeTerminal: "completed",
       assistantText: "Switched Pi history reading to disk-first.",
       reasoningText: "Reading packages/agents/src/pi.ts",
       model: "anthropic/claude-opus-4-6",
@@ -589,12 +831,15 @@ describe("native-history", () => {
     });
     expect(page?.turns[0]?.tools?.[0]).toMatchObject({
       toolKind: "edit",
+      callId: "tc1",
       files: ["packages/agents/src/pi.ts"],
       status: "completed",
     });
     expect(page?.turns[1]).toMatchObject({
       turnIndex: 2,
       userText: "Stop mid-run",
+      nativeEntryId: "u2",
+      nativeTerminal: "interrupted",
       assistantText: "Partial reply",
       status: "interrupted",
     });

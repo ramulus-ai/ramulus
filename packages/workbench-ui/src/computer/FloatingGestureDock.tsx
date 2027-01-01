@@ -7,7 +7,8 @@ import type { ComputerModifierKey, ComputerSessionState, ComputerTouchMode } fro
 import { type CSSProperties, type PointerEvent as RPointerEvent, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { type RemoteOsKind, resolveRemoteOsKind } from "./host-helpers.ts";
+import { resolveRemoteOsKind } from "./host-helpers.ts";
+import { getModifierGlyphs, getQuickKeys } from "./remote-keys.ts";
 
 export type StickyModifierState = "off" | "latched" | "locked";
 export type StickyModifiersMap = Record<ComputerModifierKey, StickyModifierState>;
@@ -19,82 +20,6 @@ export const DEFAULT_STICKY_MODIFIERS: StickyModifiersMap = {
   shift: "off",
 };
 
-interface ModifierGlyphItem {
-  key: ComputerModifierKey;
-  glyph: string;
-  label: string;
-}
-
-interface QuickKeyItem {
-  id: string;
-  label: string;
-  key: string;
-  mods?: ComputerModifierKey[];
-  hotkey?: string[];
-}
-
-function getModifierGlyphs(os: RemoteOsKind): readonly ModifierGlyphItem[] {
-  if (os === "windows") {
-    return [
-      { key: "ctrl", glyph: "Ctrl", label: "Control" },
-      { key: "alt", glyph: "Alt", label: "Alt" },
-      { key: "meta", glyph: "Win", label: "Windows" },
-      { key: "shift", glyph: "⇧", label: "Shift" },
-    ];
-  }
-  if (os === "linux") {
-    return [
-      { key: "ctrl", glyph: "Ctrl", label: "Control" },
-      { key: "alt", glyph: "Alt", label: "Alt" },
-      { key: "meta", glyph: "Super", label: "Super" },
-      { key: "shift", glyph: "⇧", label: "Shift" },
-    ];
-  }
-  return [
-    { key: "meta", glyph: "⌘", label: "Command" },
-    { key: "ctrl", glyph: "⌃", label: "Control" },
-    { key: "alt", glyph: "⌥", label: "Option" },
-    { key: "shift", glyph: "⇧", label: "Shift" },
-  ];
-}
-
-function getQuickKeys(os: RemoteOsKind): readonly QuickKeyItem[] {
-  const baseStart: QuickKeyItem[] = [
-    { id: "esc", label: "Esc", key: "Escape" },
-    { id: "tab", label: "Tab", key: "Tab" },
-    { id: "enter", label: "↩", key: "Enter" },
-    { id: "bs", label: "⌫", key: "Backspace" },
-  ];
-  const editShortcuts: QuickKeyItem[] =
-    os === "macos"
-      ? [
-          { id: "copy", label: "⌘C", key: "c", mods: ["meta"], hotkey: ["Meta", "c"] },
-          { id: "paste", label: "⌘V", key: "v", mods: ["meta"], hotkey: ["Meta", "v"] },
-          { id: "undo", label: "⌘Z", key: "z", mods: ["meta"], hotkey: ["Meta", "z"] },
-          { id: "redo", label: "⌘⇧Z", key: "z", mods: ["meta", "shift"], hotkey: ["Meta", "Shift", "z"] },
-        ]
-      : os === "windows"
-        ? [
-            { id: "copy", label: "Ctrl+C", key: "c", mods: ["ctrl"], hotkey: ["Control", "c"] },
-            { id: "paste", label: "Ctrl+V", key: "v", mods: ["ctrl"], hotkey: ["Control", "v"] },
-            { id: "undo", label: "Ctrl+Z", key: "z", mods: ["ctrl"], hotkey: ["Control", "z"] },
-            { id: "redo", label: "Ctrl+Y", key: "y", mods: ["ctrl"], hotkey: ["Control", "y"] },
-          ]
-        : [
-            { id: "copy", label: "Ctrl+C", key: "c", mods: ["ctrl"], hotkey: ["Control", "c"] },
-            { id: "paste", label: "Ctrl+V", key: "v", mods: ["ctrl"], hotkey: ["Control", "v"] },
-            { id: "undo", label: "Ctrl+Z", key: "z", mods: ["ctrl"], hotkey: ["Control", "z"] },
-            { id: "redo", label: "Ctrl+⇧Z", key: "z", mods: ["ctrl", "shift"], hotkey: ["Control", "Shift", "z"] },
-          ];
-  const navKeys: QuickKeyItem[] = [
-    { id: "left", label: "←", key: "ArrowLeft" },
-    { id: "up", label: "↑", key: "ArrowUp" },
-    { id: "down", label: "↓", key: "ArrowDown" },
-    { id: "right", label: "→", key: "ArrowRight" },
-  ];
-  return [...baseStart, ...editShortcuts, ...navKeys];
-}
-
 export interface FloatingGestureDockProps {
   expanded: boolean;
   side: "left" | "right";
@@ -104,6 +29,8 @@ export interface FloatingGestureDockProps {
   stickyModifiers: StickyModifiersMap;
   canResetView?: boolean;
   quiet?: boolean;
+  inputEnabled?: boolean;
+  onTakeOver?(): void;
   recording?: boolean;
   showEmergencyStop?: boolean;
   /** Remote Host OS platform used to render the remote keyboard shortcuts. */
@@ -183,6 +110,7 @@ export function FloatingGestureDock(p: FloatingGestureDockProps) {
 
   const modeIcon = p.touchMode === "touchpad" ? "cursor" : p.touchMode === "direct" ? "hand" : "search";
   const [keysExpanded, setKeysExpanded] = useState(false);
+  const enabled = p.inputEnabled ?? p.sessionState === "human_control";
 
   const handleModifierTap = (mod: ComputerModifierKey) => {
     const now = Date.now();
@@ -324,7 +252,7 @@ export function FloatingGestureDock(p: FloatingGestureDockProps) {
       <div
         className={`comp-fdock-anchor is-${p.side}${pillDrag ? " is-dragging" : ""}`}
         data-hidden={p.expanded ? "true" : "false"}
-        data-quiet={p.quiet && !p.expanded && !pillDrag ? "true" : "false"}
+        data-quiet={p.quiet && !p.expanded ? "true" : "false"}
         aria-hidden={p.expanded}
         inert={p.expanded ? true : undefined}
         style={pillStyle}
@@ -342,9 +270,9 @@ export function FloatingGestureDock(p: FloatingGestureDockProps) {
           onClick={onPillClick}
         >
           <span className={`comp-status-dot is-${dotTone}`} aria-hidden="true" />
-          <Icon name={modeIcon} cls="xs" />
+          <Icon name={modeIcon} />
           {p.recording ? <span className="comp-rec-pulse" aria-hidden="true" /> : null}
-          <Icon name="up" cls="xs comp-fdock-chev" />
+          <Icon name="down" cls="sm comp-chevron-up comp-fdock-chev" />
         </button>
       </div>
 
@@ -409,8 +337,9 @@ export function FloatingGestureDock(p: FloatingGestureDockProps) {
               <button
                 type="button"
                 className="comp-fdock-icon"
-                aria-label={t("computer.gesture.keyboard")}
-                data-tip={t("computer.gesture.keyboard")}
+                aria-label={t("computer.imeInput")}
+                data-tip={t("computer.imeInput")}
+                disabled={!enabled}
                 onClick={p.onToggleKeyboard}
               >
                 <Icon name="keyboard" cls="sm" />
@@ -451,6 +380,15 @@ export function FloatingGestureDock(p: FloatingGestureDockProps) {
           </div>
           {keysExpanded ? (
             <div className="comp-fdock-keys">
+              {!enabled &&
+                (p.onTakeOver ? (
+                  <button type="button" className="btn primary" onClick={p.onTakeOver}>
+                    <Icon name="cursor" cls="sm" />
+                    {t("computer.mode.takeOver")}
+                  </button>
+                ) : (
+                  <span role="status">{t("computer.inputPaused")}</span>
+                ))}
               <div className="comp-fdock-mods">
                 {modifierGlyphs.map((m) => {
                   const st = p.stickyModifiers[m.key];
@@ -465,6 +403,7 @@ export function FloatingGestureDock(p: FloatingGestureDockProps) {
                       key={m.key}
                       type="button"
                       className={`comp-mod-key is-${st}`}
+                      disabled={!enabled}
                       aria-pressed={st !== "off"}
                       aria-label={`${t("computer.gesture.stickyMod", { key: m.label })}${stateLabel ? ` (${stateLabel})` : ""}`}
                       onClick={() => handleModifierTap(m.key)}
@@ -481,6 +420,9 @@ export function FloatingGestureDock(p: FloatingGestureDockProps) {
                     key={item.id}
                     type="button"
                     className="comp-key-chip"
+                    disabled={!enabled}
+                    aria-label={item.description ? t(item.description) : item.label === "Esc" ? undefined : item.key}
+                    data-tip={item.description ? t(item.description) : undefined}
                     onClick={() => p.onSendKey(item.key, item.mods, item.hotkey)}
                   >
                     {item.label}

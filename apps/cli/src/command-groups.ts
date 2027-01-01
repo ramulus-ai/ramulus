@@ -1,5 +1,10 @@
 import type { CommandGroup } from "./framework/registry.ts";
 
+// Unbundled development includes the preview. Distribution builds replace
+// the constant so launch flags and the connected Host cannot add commands.
+declare const __RAMULUS_PLUGIN_PREVIEW__: boolean;
+const pluginPreview = typeof __RAMULUS_PLUGIN_PREVIEW__ === "undefined" || __RAMULUS_PLUGIN_PREVIEW__;
+
 export const commandGroups: readonly CommandGroup[] = [
   {
     families: [
@@ -177,6 +182,12 @@ export const commandGroups: readonly CommandGroup[] = [
   },
   {
     families: [
+      { name: "settings", category: "domains", summary: "Discover settings and configure a connected workbench" },
+    ],
+    load: async () => (await import("./commands/settings.ts")).registerSettings,
+  },
+  {
+    families: [
       {
         name: "library",
         category: "domains",
@@ -185,8 +196,21 @@ export const commandGroups: readonly CommandGroup[] = [
     ],
     load: async () => (await import("./commands/library.ts")).registerLibraryCommands,
   },
+  ...(pluginPreview
+    ? [
+        {
+          families: [{ name: "plugin", category: "domains", summary: "Create, preview and use Ramulus plugins" }],
+          load: async () => (await import("./commands/plugin.ts")).registerPluginCommands,
+        } satisfies CommandGroup,
+      ]
+    : []),
   {
     families: [
+      {
+        name: "vault",
+        category: "host",
+        summary: "Manage operator credentials and verify configured services",
+      },
       {
         name: "executors",
         aliases: ["agents"],

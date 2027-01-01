@@ -17,6 +17,7 @@ import {
   isIncompleteRamulusDirectiveLine,
   isSafeRamulusHref,
   MAX_GENUI_PER_MESSAGE,
+  normalizeCodexMarkers,
   parseGenuiDirectiveLine,
   parseGenuiFenceHeader,
   parseRamulusUri,
@@ -41,17 +42,20 @@ import {
 } from "react";
 import { type T, useOptionalT } from "./i18n.tsx";
 import { createInlineMathExtension, createRamulusMarked, matchInlineMathAtStart } from "./markdown-extensions.ts";
+import { type MarkdownMedia, placeMarkdownMedia } from "./markdown-media.ts";
 import { copyIdItem, copyUriItem, fileCopyItems, pathCopyItem } from "./model/entity-copy.ts";
 import { fileReferenceUri, referenceRoot, resolveReferenceWorkspace } from "./model/file-reference.ts";
+import { fileRevealItems } from "./model/file-reveal.ts";
 import {
   buildEntityChipHtml,
   computeScopedEntitySignature,
   EMPTY_ENTITY_INDEX,
   extractRamulusEntityCandidates,
-  PROSE_RAMULUS_TOKEN_RE,
+  proseTokenMatches,
   type RamulusEntityIndex,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
+  trimEntityPunctuation,
   useScopedRamulusEntityIndex,
 } from "./model/ramulus-entities.ts";
 import { openRamulusUri } from "./model/ramulus-navigation.ts";
@@ -60,10 +64,12 @@ import { workbenchPerfEnd, workbenchPerfStart } from "./perf-instrumentation.ts"
 import type { ShellApi } from "./shell/api.ts";
 import { ShellContext } from "./shell/context.ts";
 import { hoverCard } from "./ui/HoverCard.tsx";
+import { trackMotionVisibility } from "./ui/motion-visibility.ts";
 import { FileChipHoverPeek } from "./workbench/FileChipPeek.tsx";
 import { renderInlineTokenSvgHtml } from "./workbench/inline-token-icons.tsx";
 import { CodeBlock } from "./workbench/rich/CodeBlock.tsx";
 import { useImageLightbox } from "./workbench/rich/ImageLightbox.tsx";
+import type { OpenDiffHandler } from "./workbench/rich/InlineGenui.tsx";
 import { ImageGallery, InlineImage, type InlineImageSource } from "./workbench/rich/InlineImage.tsx";
 import { ProtocolEnvelopeBlock } from "./workbench/rich/ProtocolEnvelopeBlock.tsx";
 
@@ -73,12 +79,10 @@ const LazyInlineGenui = lazy(() =>
 const LazyInlineHtmlCard = lazy(() =>
   import("./workbench/rich/InlineHtmlCard.tsx").then((m) => ({ default: m.InlineHtmlCard })),
 );
-const LazyInlineMermaid = lazy(() =>
-  import("./workbench/rich/InlineMermaid.tsx").then((m) => ({ default: m.InlineMermaid })),
-);
 
 import { InlineMath, isKatexLoaded, renderKatexSync, useKatexReady } from "./workbench/rich/InlineMath.tsx";
 import { LruCache, textRenderCache } from "./workbench/rich/lru.ts";
+import { MermaidDiagram } from "./workbench/rich/MermaidDiagram.tsx";
 import { RichTable } from "./workbench/rich/RichTable.tsx";
 import { isRenderableReactFence } from "./workbench/rich/react-fence-check.ts";
 import { VisualizationReference, visualizationTokenizer } from "./workbench/rich/VisualizationReference.tsx";
@@ -132,7 +136,15 @@ const inlineMathExt = createInlineMathExtension((tex) => {
   return `${INLINE_MATH_START}${activeInlineMathCollection.passId}:${idx}${INLINE_MATH_END}`;
 });
 
-const marked = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt);
+// The sanitizer strips all form controls. Retain GFM task state as inert text
+// for streamed and completed replies, including the clipboard representation.
+const marked = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt, {
+  renderer: {
+    checkbox({ checked }) {
+      return `<span class="md-task-mark">[${checked ? "x" : " "}]</span> `;
+    },
+  },
+});
 const genuiMarkdown = createRamulusMarked({ gfm: true, breaks: false, async: false }, inlineMathExt, {
   extensions: [genuiTokenizer],
 });
@@ -151,7 +163,15 @@ type MarkdownLinks = TokensList["links"];
 const EMPTY_LINKS: MarkdownLinks = Object.create(null);
 
 const MAX_LIVE_INK_SPANS = 48;
+// Keep a short run during literal appends. Settled spans are transparent
+// to selection and are flattened together instead of editing the prefix
+// and reading native selection on every new fade.
+const INK_COMPACT_BATCH = 12;
 const INK_SETTLE_FALLBACK_MS = 320;
+// Share the very beginning of a fade across adjacent deliveries. The text
+// still updates on every reveal, including on high-refresh-rate displays.
+const INK_JOIN_MS = 40;
+const inkStartedAt = new WeakMap<Node, number>();
 const ALERT_RE = /^\s*\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\][ \t]*(?:\r?\n|$)/i;
 const ALERT_LABELS: Record<string, string> = {
   note: "Note",
@@ -487,12 +507,25 @@ function findActiveInlineStart(out: string): number {
 }
 
 function stabilizeInlineSegment(segment: string): string {
-  if (!segment) return segment;
+  // Only code, links, emphasis and strikethrough can change the suffix.
+  // Inline math only shields delimiters during the scan.
+  const hasEmphasis = segment.includes("*") || segment.includes("~~");
+  const needsProtection = hasEmphasis || segment.includes("](");
+  const hasCode = segment.includes("`");
+  if (!hasCode && !needsProtection) return segment;
+
+  // Code and math may interleave. Index their original UTF-16 positions
+  // once instead of searching every earlier span for every character.
+  let protectedChars: Uint8Array | undefined;
+  function protect(start: number, end: number) {
+    if (!needsProtection) return;
+    protectedChars ??= new Uint8Array(segment.length);
+    protectedChars.fill(1, start, end);
+  }
 
   // 1. Pair multi-backtick inline code spans per CommonMark (respecting `\` escapes outside code).
   let seg = segment;
-  const protectedRanges: Array<[number, number]> = [];
-  {
+  if (hasCode) {
     let i = 0;
     while (i < seg.length) {
       if (seg[i] === "\\") {
@@ -520,7 +553,7 @@ function stabilizeInlineSegment(segment: string): string {
         scan = hit + 1;
       }
       if (closeIdx >= 0) {
-        protectedRanges.push([i, closeIdx + ticks]);
+        protect(i, closeIdx + ticks);
         i = closeIdx + ticks;
       } else {
         // Unclosed inline code span: avoid emitting empty `` (literal backticks in CommonMark).
@@ -537,22 +570,20 @@ function stabilizeInlineSegment(segment: string): string {
           } else {
             seg = `${seg}${closer}`;
           }
-          protectedRanges.push([i, seg.length]);
+          protect(i, seg.length);
         }
         break;
       }
     }
   }
 
-  const findProtectedRange = (idx: number): [number, number] | undefined =>
-    protectedRanges.find(([s, e]) => idx >= s && idx < e);
+  if (!needsProtection) return seg;
 
   // Also protect completed inline `$...$` / `\(...\)` math spans so `*` inside math never trips emphasis balancing.
   if (seg.includes("$") || seg.includes("\\(")) {
     for (let i = 0; i < seg.length; ) {
-      const existing = findProtectedRange(i);
-      if (existing) {
-        i = existing[1];
+      if (protectedChars?.[i]) {
+        i++;
         continue;
       }
       if (seg[i] === "\\") {
@@ -560,7 +591,7 @@ function stabilizeInlineSegment(segment: string): string {
           const prevCh = i > 0 ? (seg[i - 1] ?? "") : "";
           const hit = matchInlineMathAtStart(seg.slice(i), prevCh);
           if (hit) {
-            protectedRanges.push([i, i + hit.raw.length]);
+            protect(i, i + hit.raw.length);
             i += hit.raw.length;
             continue;
           }
@@ -572,7 +603,7 @@ function stabilizeInlineSegment(segment: string): string {
         const prevCh = i > 0 ? (seg[i - 1] ?? "") : "";
         const hit = matchInlineMathAtStart(seg.slice(i), prevCh);
         if (hit) {
-          protectedRanges.push([i, i + hit.raw.length]);
+          protect(i, i + hit.raw.length);
           i += hit.raw.length;
           continue;
         }
@@ -583,11 +614,11 @@ function stabilizeInlineSegment(segment: string): string {
 
   // 2. Incomplete markdown link/image `[label](https://...` outside protected spans -> close paren linearly.
   const openLinkIdx = seg.lastIndexOf("](");
-  if (openLinkIdx > 0 && !findProtectedRange(openLinkIdx)) {
+  if (openLinkIdx > 0 && !protectedChars?.[openLinkIdx]) {
     const openBracket = seg.lastIndexOf("[", openLinkIdx - 1);
     if (
       openBracket >= 0 &&
-      !findProtectedRange(openBracket) &&
+      !protectedChars?.[openBracket] &&
       !seg.slice(openBracket + 1, openLinkIdx).includes("]") &&
       !/[)\s]/.test(seg.slice(openLinkIdx + 2))
     ) {
@@ -595,11 +626,18 @@ function stabilizeInlineSegment(segment: string): string {
     }
   }
 
+  if (!hasEmphasis) return seg;
+
   // 3. Linear delimiter-stack scan for `*` / `**` / `***` and `~~` outside code/math/escapes/list-markers.
   // Preserve trailing whitespace so synthetic closers insert right before spaces/newlines (CommonMark rule).
-  const wsMatch = /([ \t\n]+)$/.exec(seg);
-  const trailingWs = wsMatch?.[1] ?? "";
-  let body = trailingWs ? seg.slice(0, -trailingWs.length) : seg;
+  let bodyEnd = seg.length;
+  while (bodyEnd > 0) {
+    const ch = seg[bodyEnd - 1];
+    if (ch !== " " && ch !== "\t" && ch !== "\n") break;
+    bodyEnd--;
+  }
+  const trailingWs = seg.slice(bodyEnd);
+  let body = seg.slice(0, bodyEnd);
 
   const bulletStarIndices = new Set<number>();
   {
@@ -621,9 +659,8 @@ function stabilizeInlineSegment(segment: string): string {
   let strikeOpenPos = -1;
 
   for (let i = 0; i < body.length; ) {
-    const range = findProtectedRange(i);
-    if (range) {
-      i = range[1];
+    if (protectedChars?.[i]) {
+      i++;
       continue;
     }
     if (body[i] === "\\") {
@@ -755,18 +792,21 @@ function stabilizeInlineSegment(segment: string): string {
  */
 export function hasClosingFence(rawBlock: string): boolean {
   if (!rawBlock) return false;
-  const lines = rawBlock.replace(/\r\n?/g, "\n").split("\n");
-  const first = (lines[0] ?? "").replace(/^[ \t]{0,3}/, "");
-  const open = /^(`{3,}|~{3,})/.exec(first);
+  const open = /^[ \t]{0,3}(`{3,}|~{3,})/.exec(rawBlock);
   if (!open?.[1]) return true;
-  const ch = open[1][0] as "`" | "~";
-  const len = open[1].length;
-  const closeRe = ch === "`" ? /^(`{3,})[ \t]*$/ : /^(~{3,})[ \t]*$/;
-  for (let idx = lines.length - 1; idx >= 1; idx--) {
-    const line = lines[idx] ?? "";
-    if (!line.trim()) continue;
-    const m = closeRe.exec(line.replace(/^[ \t]{0,3}/, ""));
-    return Boolean(m?.[1] && m[1].length >= len);
+  // Only the last nonblank line can close the block. Avoid allocating a
+  // string per line for the entire body just to compare the two delimiters.
+  let end = rawBlock.length;
+  while (end > 0) {
+    let start = end;
+    while (start > 0 && rawBlock[start - 1] !== "\n" && rawBlock[start - 1] !== "\r") start--;
+    if (start === 0) return false;
+    const line = rawBlock.slice(start, end);
+    if (line.trim()) {
+      const close = /^[ \t]{0,3}(`{3,}|~{3,})[ \t]*$/.exec(line);
+      return !!close?.[1] && close[1].startsWith(open[1]);
+    }
+    end = start - 1;
   }
   return false;
 }
@@ -1322,11 +1362,14 @@ export function openEntityChipContextMenu(
       const ws = parsedHref.workspaceId
         ? resolveReferenceWorkspace(state, parsedHref.workspaceId, parsedHref.hostId)
         : activeWorkspaceId;
-      return fileCopyItems(
-        shellApi,
-        ws ? { ...parsedHref, workspaceId: ws } : parsedHref,
-        ws ? referenceRoot(state, ws) : undefined,
-      );
+      return [
+        ...fileCopyItems(
+          shellApi,
+          ws ? { ...parsedHref, workspaceId: ws } : parsedHref,
+          ws ? referenceRoot(state, ws) : undefined,
+        ),
+        ...(ws && parsedHref.path ? fileRevealItems(shellApi, ws, parsedHref.path) : []),
+      ];
     }
     if (parsedHref?.kind === "artifact") {
       return [pathCopyItem(shellApi, parsedHref.target, false, ramulusHref), copyUriItem(shellApi, ramulusHref)];
@@ -1434,7 +1477,16 @@ function normalizeChipForCopy(chip: Element): { plain: string; htmlReplacement: 
   const lbl = chip.querySelector(".im-lbl")?.textContent?.trim() || "";
   if (rawHref) {
     const parsed = parseRamulusUri(rawHref);
-    const cleanHref = parsed ? formatRamulusUri(parsed) : rawHref;
+    // Share and invitation targets retain their original URI. Check the
+    // actual destination before including it in either clipboard format.
+    const url = parsed ? new URL(formatRamulusUri(parsed)) : null;
+    if (!url || url.protocol !== "ramulus:" || url.username || url.password || url.port) {
+      const plain = lbl || chip.textContent?.trim() || rawHref;
+      return { plain, htmlReplacement: doc.createTextNode(plain) };
+    }
+    // Escape HTML and Markdown delimiters left by URL serialization without
+    // double-encoding existing percent escapes or query separators.
+    const cleanHref = url.href.replace(/[<>"'()`\\]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
     const label = lbl || (kind !== "file" && kind !== "diff" ? unscopeIdentifier(rawIdAttr) : rawIdAttr) || cleanHref;
     const a = doc.createElement("a");
     a.setAttribute("href", cleanHref);
@@ -1585,27 +1637,21 @@ function enhanceProseTextSegment(text: string, entityIndex: RamulusEntityIndex):
   if (!text.includes("-") && !text.includes(":") && !text.includes("_") && !text.includes("~") && !text.includes("@")) {
     return text;
   }
-  PROSE_RAMULUS_TOKEN_RE.lastIndex = 0;
-  return text.replace(PROSE_RAMULUS_TOKEN_RE, (rawMatch, offset: number, full: string) => {
-    if (!isProseBoundaryBefore(full, offset)) return rawMatch;
+  let out = "";
+  let cursor = 0;
+  for (const match of proseTokenMatches(text)) {
+    const offset = match.index;
+    if (!isProseBoundaryBefore(text, offset)) continue;
     // Strip trailing sentence punctuation cleanly so `See a-123.` links `a-123` and preserves `.`.
-    let candidate = rawMatch;
-    let suffix = "";
-    while (
-      candidate.length > 0 &&
-      /[.,;:!?)\]'"。，；：！？）】》」』、]/.test(candidate[candidate.length - 1] ?? "")
-    ) {
-      suffix = candidate[candidate.length - 1] + suffix;
-      candidate = candidate.slice(0, -1);
-    }
-    if (!candidate) return rawMatch;
-    const afterCh = suffix ? suffix[0] : full[offset + rawMatch.length];
-    if (!suffix && !isProseBoundaryAfter(afterCh)) return rawMatch;
-
+    const candidate = trimEntityPunctuation(match[0]);
+    const stop = offset + candidate.length;
+    if (!candidate || (candidate === match[0] && !isProseBoundaryAfter(text[stop]))) continue;
     const resolved = resolveInlineRamulusIdentifier(decodeBasicHtmlEntities(candidate), entityIndex);
-    if (!resolved) return rawMatch;
-    return `${buildEntityChipHtml(resolved, renderInlineTokenSvgHtml(resolved.icon))}${suffix}`;
-  });
+    if (!resolved) continue;
+    out += text.slice(cursor, offset) + buildEntityChipHtml(resolved, renderInlineTokenSvgHtml(resolved.icon));
+    cursor = stop;
+  }
+  return cursor ? out + text.slice(cursor) : text;
 }
 
 function enhanceProseOutsideTags(html: string, entityIndex: RamulusEntityIndex): string {
@@ -1727,6 +1773,9 @@ export function enhanceRenderedHtml(
           `data-file-path="${escapeHtmlAttr(target.path)}"`,
           `data-tip-file="${escapeHtmlAttr(target.path)}"`,
         ];
+        // Send encoded references through the same href handler as Markdown
+        // links. The loose path callback would reinterpret decoded delimiters.
+        if (decoded.includes("%")) attrs.push(`data-file-href="${escapeHtmlAttr(decoded)}"`);
         const location = fileTipLocation(target);
         if (location) attrs.push(`data-tip-location="${escapeHtmlAttr(location)}"`);
         if (target.crossWorkspace) {
@@ -1750,9 +1799,11 @@ export function enhanceRenderedHtml(
   // 4. Mark entity chips positioned flush at the start of a block/line so CSS drops their leading inline margin.
   if (out.includes("inline-material")) {
     out = out.replace(
-      /(^|<(?:p|li|br\s*\/?|h[1-6]|td|th|blockquote|div)(?:\s[^>]*)?>)((?:\s|<(?:strong|b|em|i|del|s|mark)(?:\s[^>]*)?>)*)(<a\b[^>]*\bclass=")([^"]*\binline-material\b[^"]*)(")/gi,
+      /(^|<(?:p|li|br|h[1-6]|td|th|blockquote|div)(?:\s[^<>]*)?\/?>)((?:\s|<(?:strong|b|em|i|del|s|mark)(?:\s[^<>]*)?>)*)(<a\b[^<>]*\bclass=")([^"<>]*)(")/gi,
       (full, boundary: string, prefix: string, open: string, cls: string, close: string) =>
-        cls.includes("is-leading") ? full : `${boundary}${prefix}${open}${cls} is-leading${close}`,
+        !/\binline-material\b/.test(cls) || cls.includes("is-leading")
+          ? full
+          : `${boundary}${prefix}${open}${cls} is-leading${close}`,
     );
     // An inline-flex chip is an atomic line break opportunity. Keep its trailing punctuation with it.
     out = out.replace(
@@ -1833,12 +1884,12 @@ function isTextOrInk(node: Node): boolean {
 function createInkSpan(doc: Document, delta: string): HTMLSpanElement {
   const span = doc.createElement("span");
   span.className = "stream-ink";
-  span.dataset.inkAt = String(Date.now());
+  inkStartedAt.set(span, Date.now());
   span.textContent = delta;
   span.addEventListener(
     "animationend",
     (ev) => {
-      if (ev.target === span) span.dataset.settled = "1";
+      if (ev.target === span) inkStartedAt.delete(span);
     },
     { once: true },
   );
@@ -1870,6 +1921,10 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
   const out = run.slice();
   const doc = parent.ownerDocument ?? document;
   const now = Date.now();
+  const settled = (span: HTMLSpanElement) => {
+    const start = inkStartedAt.get(span);
+    return forceSettled || start === undefined || span.dataset.settled === "1" || now - start >= INK_SETTLE_FALLBACK_MS;
+  };
   let selActive: boolean | undefined;
   let inkCount = 0;
   for (const n of out) {
@@ -1883,10 +1938,7 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
       i++;
       continue;
     }
-    const bornAt = Number(node.dataset.inkAt ?? 0);
-    const isSettled =
-      forceSettled || node.dataset.settled === "1" || (bornAt > 0 && now - bornAt >= INK_SETTLE_FALLBACK_MS);
-    if (!isSettled && inkCount <= MAX_LIVE_INK_SPANS) {
+    if (inkCount <= MAX_LIVE_INK_SPANS && !settled(node)) {
       i++;
       continue;
     }
@@ -1899,7 +1951,22 @@ function compactTextRun(parent: Node, run: Node[], forceSettled = false): Node[]
       i++;
       continue;
     }
-    const text = node.textContent ?? "";
+    let text = node.textContent ?? "";
+    // A single characterData mutation on the (potentially long) base
+    // Text is enough for a whole contiguous batch. Leave selected runs
+    // to the per-node budget and endpoint checks above.
+    if (!selActive) {
+      let end = i + 1;
+      while (end < out.length) {
+        const next = out[end];
+        if (!next || !isInkSpan(next) || !settled(next)) break;
+        text += next.textContent ?? "";
+        parent.removeChild(next);
+        end++;
+      }
+      inkCount -= end - i - 1;
+      out.splice(i + 1, end - i - 1);
+    }
     const prev = i > 0 ? out[i - 1] : null;
     if (prev && prev.nodeType === 3) {
       (prev as Text).appendData(text);
@@ -1968,9 +2035,20 @@ export function appendParagraphText(host: HTMLElement, previous: string, html: s
   const paragraph = host.firstElementChild;
   if (host.childElementCount !== 1 || paragraph?.tagName !== "P") return false;
 
+  const last = paragraph.lastChild;
+  const start = last && animate ? inkStartedAt.get(last) : undefined;
+  if (start !== undefined && last && isInkSpan(last) && last.dataset.settled !== "1") {
+    const age = Date.now() - start;
+    const text = last.firstChild;
+    // Keep the existing Text (including any selection endpoints) alive.
+    if (age >= 0 && age < INK_JOIN_MS && text?.nodeType === 3 && text === last.lastChild) {
+      (text as Text).appendData(delta);
+      return true;
+    }
+  }
   const run: Node[] = [];
   for (let node = paragraph.lastChild; node && isTextOrInk(node); node = node.previousSibling) run.push(node);
-  if (run.length) compactTextRun(paragraph, run.reverse());
+  if (run.length >= INK_COMPACT_BATCH) compactTextRun(paragraph, run.reverse());
   appendTextSlice(paragraph, paragraph.lastChild, delta, animate);
   return true;
 }
@@ -2217,6 +2295,13 @@ const UnifiedHtmlBlock = memo(
       prevHtmlRef.current = html;
     }, [html, instant, isLiveTail]);
 
+    // Inline chips in Markdown are HTML, so track the stable block once while
+    // it contains a running entity, even as the streaming tail changes.
+    const hasRunningEntity = !!entityIndex && html.includes('data-tone="run"');
+    useEffect(() => {
+      if (hasRunningEntity) return trackMotionVisibility(hostRef.current);
+    }, [hasRunningEntity]);
+
     useEffect(() => {
       if (isLiveTail || !needsInkFlattenRef.current || !html) return;
       const host = hostRef.current;
@@ -2232,7 +2317,15 @@ const UnifiedHtmlBlock = memo(
 
     const cls = `md-block${isLiveTail ? " md-tail" : ""}${enterOnce.current ? " md-block-enter" : ""}`;
     const isHeading = token.type === "heading" && (token as Tokens.Heading).depth <= 4;
-    return <div ref={hostRef} className={cls} data-heading={isHeading ? "true" : undefined} />;
+    const flowingText = isLiveTail && (token.type === "paragraph" || token.type === "list" || token.type === "text");
+    return (
+      <div
+        ref={hostRef}
+        className={cls}
+        data-heading={isHeading ? "true" : undefined}
+        data-flow-text={flowingText || undefined}
+      />
+    );
   },
   (prev, next) =>
     prev.raw === next.raw &&
@@ -2416,7 +2509,7 @@ interface BlockOptions {
   knownFiles: ReadonlySet<string> | null | undefined;
   allowFileLinks: boolean;
   onOpenFile: ((path: string, line?: number, opts?: FileOpenTargetOptions) => void) | undefined;
-  onOpenDiff: ((path: string) => void) | undefined;
+  onOpenDiff: OpenDiffHandler | undefined;
   onFillComposer: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer: ((text: string) => void) | undefined;
   onRamulusLink: ((href: string) => void) | undefined;
@@ -2429,6 +2522,7 @@ const MarkdownBlock = memo(
   function MarkdownBlock({
     block,
     blockIndex,
+    segmentOffset,
     links,
     linksKey,
     isBlockStreaming,
@@ -2438,6 +2532,7 @@ const MarkdownBlock = memo(
   }: {
     block: MarkdownBlockToken;
     blockIndex: number;
+    segmentOffset?: number;
     links: MarkdownLinks;
     linksKey: string;
     isBlockStreaming: boolean;
@@ -2628,14 +2723,11 @@ const MarkdownBlock = memo(
       if (langId === "mermaid") {
         return (
           <StableMdBlock enter={enter}>
-            <Suspense fallback={<CodeBlock code={codeTok.text} lang={langRaw} streaming onCopy={onCopy} />}>
-              <LazyInlineMermaid
-                code={codeTok.text}
-                streaming={isBlockStreaming}
-                onCopy={onCopy}
-                onOpenLightbox={openRichBlobLightbox}
-              />
-            </Suspense>
+            {isBlockStreaming ? (
+              <CodeBlock code={codeTok.text} lang={langRaw} streaming onCopy={onCopy} />
+            ) : (
+              <MermaidDiagram code={codeTok.text} onCopy={onCopy} onOpenLightbox={openRichBlobLightbox} />
+            )}
           </StableMdBlock>
         );
       }
@@ -2673,7 +2765,13 @@ const MarkdownBlock = memo(
       }
       return (
         <StableMdBlock enter={enter}>
-          <CodeBlock code={codeTok.text} lang={langRaw} streaming={isBlockStreaming} onCopy={onCopy} />
+          <CodeBlock
+            code={codeTok.text}
+            lang={langRaw}
+            streaming={isBlockStreaming}
+            foldKey={`${segmentOffset ?? 0}:${blockIndex}`}
+            onCopy={onCopy}
+          />
         </StableMdBlock>
       );
     }
@@ -2819,6 +2917,7 @@ const MarkdownBlock = memo(
   (prev, next) =>
     prev.options === next.options &&
     prev.blockIndex === next.blockIndex &&
+    prev.segmentOffset === next.segmentOffset &&
     prev.isBlockStreaming === next.isBlockStreaming &&
     prev.fenceClosed === next.fenceClosed &&
     prev.linksKey === next.linksKey &&
@@ -2826,7 +2925,104 @@ const MarkdownBlock = memo(
     prev.enter === next.enter,
 );
 
+// Turn destinations into inert labels before parsing the HTML, including local file links.
+const sharedMarkdown = createRamulusMarked({
+  gfm: true,
+  async: false,
+  renderer: {
+    html: ({ raw }) => escapeHtmlAttr(raw),
+    image: ({ text }) => escapeHtmlAttr(text),
+    link({ tokens }) {
+      return this.parser.parseInline(tokens);
+    },
+    checkbox: ({ checked }) => (checked ? "[x] " : "[ ] "),
+  },
+});
+
+function sanitizeInertHtml(value: string) {
+  return DOMPurify.sanitize(value, {
+    ALLOWED_TAGS: [
+      "p",
+      "pre",
+      "code",
+      "b",
+      "strong",
+      "em",
+      "i",
+      "del",
+      "ul",
+      "ol",
+      "li",
+      "blockquote",
+      "table",
+      "thead",
+      "tbody",
+      "tr",
+      "td",
+      "th",
+      "hr",
+      "br",
+      "h1",
+      "h2",
+      "h3",
+      "h4",
+      "h5",
+      "h6",
+    ],
+    ALLOWED_ATTR: [],
+    ALLOW_DATA_ATTR: false,
+    ALLOW_ARIA_ATTR: false,
+  });
+}
+function inertTableCell(value: string) {
+  return sanitizeInertHtml(sharedMarkdown.parseInline(value, { async: false }));
+}
+
+// Shared conversations get the same block layout, streaming, tables and code cards,
+// with no private workspace resolution, network media or executable previews.
+function InertMarkdownBody({ text, cls = "", streaming, onCopy }: MarkdownProps) {
+  const tokens = sharedMarkdown.lexer(streaming ? stabilizeStreamingMarkdown(text) : text);
+  let offset = 0;
+  return (
+    <div className={`md ${cls}`} dir="auto">
+      {tokens.map((token, i) => {
+        const key = offset;
+        offset += token.raw.length;
+        if (token.type === "space" || token.type === "def") return null;
+        const tail = !!streaming && i === tokens.length - 1;
+        if (token.type === "code") {
+          const code = token as Tokens.Code;
+          return (
+            <StableMdBlock key={key} enter={false}>
+              <CodeBlock code={code.text} lang={code.lang ?? ""} streaming={tail} onCopy={onCopy} />
+            </StableMdBlock>
+          );
+        }
+        if (token.type === "table")
+          return (
+            <StableMdBlock key={key} enter={false}>
+              <RichTable token={token as Tokens.Table} renderCellHtml={inertTableCell} onCopy={onCopy} />
+            </StableMdBlock>
+          );
+        const html = sanitizeInertHtml(sharedMarkdown.parser(Object.assign([token], { links: tokens.links })));
+        return (
+          <div
+            key={key}
+            className={tail ? "md-block md-tail" : "md-block"}
+            // biome-ignore lint/security/noDangerouslySetInnerHtml: restricted to inert formatting by DOMPurify
+            dangerouslySetInnerHTML={{ __html: html }}
+          />
+        );
+      })}
+    </div>
+  );
+}
+
 interface MarkdownProps {
+  /** Render formatting only. Never resolve files, links, embeds or interactive directives. */
+  inert?: boolean;
+  /** Message-local media for static replies. Keep unmatched items in a final gallery. */
+  media?: MarkdownMedia | undefined;
   text: string;
   cls?: string;
   streaming?: boolean;
@@ -2851,7 +3047,7 @@ interface MarkdownProps {
   onLink?: ((href: string) => void) | undefined;
   onRamulusLink?: ((href: string) => void) | undefined;
   onOpenFile?: ((path: string, line?: number, opts?: FileOpenTargetOptions) => void) | undefined;
-  onOpenDiff?: ((path: string) => void) | undefined;
+  onOpenDiff?: OpenDiffHandler | undefined;
   onFillComposer?: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer?: ((text: string) => void) | undefined;
   onCopy?: ((text: string) => void) | undefined;
@@ -2861,24 +3057,32 @@ interface MarkdownProps {
  * Splits static historical Markdown from streaming Markdown so completed history never subscribes
  * to `TabVisibilityContext`, `DeviceEnvironmentContext`, or `prefers-reduced-motion` via `useSmoothStream`.
  */
-export const Markdown = memo(function Markdown(props: MarkdownProps) {
+export const Markdown = memo(function Markdown(input: MarkdownProps) {
+  // Filter before the smooth reveal so a complete reference never flashes in pieces.
+  const text =
+    input.renderVisualizations || input.inert || input.companionId
+      ? normalizeCodexMarkers(input.text, "display")
+      : input.text;
+  const props = text === input.text ? input : { ...input, text };
   const everStreamedRef = useRef(Boolean(props.streaming));
   if (props.streaming) everStreamedRef.current = true;
   if (everStreamedRef.current) return <StreamingMarkdownShell {...props} />;
-  return <MarkdownBody {...props} />;
+  return props.inert ? <InertMarkdownBody {...props} /> : <MarkdownBody {...props} />;
 });
 
 function StreamingMarkdownShell(props: MarkdownProps) {
   const streaming = Boolean(props.streaming);
-  const { text: smoothed, instant } = useSmoothStreamFrame(props.text, streaming);
+  const { text: smoothed, instant } = useSmoothStreamFrame(props.text, streaming, props.animateInitial);
   // Treat the short post-stream smooth-reveal drain as still streaming so fences/Mermaid/HTML/Math/Images
   // never flash broken half-typed markup or churn iframes/fetches while draining.
   const effectiveStreaming = streaming || smoothed !== props.text;
+  if (props.inert) return <InertMarkdownBody {...props} text={smoothed} streaming={effectiveStreaming} />;
   return <MarkdownBody {...props} text={smoothed} streaming={effectiveStreaming} instant={instant} />;
 }
 
 const MarkdownBody = memo(function MarkdownBody({
   text: smoothed,
+  media,
   instant = false,
   streaming: effectiveStreaming = false,
   cls = "",
@@ -2909,35 +3113,24 @@ const MarkdownBody = memo(function MarkdownBody({
   );
   const prefix = useRef<MarkdownPrefix>({ source: "", blocks: [] });
   const blockScan = useRef<StreamingBlockState | null>(null);
-  const envelopeScanRef = useRef<{ source: string; hadEnvelope: boolean } | null>(null);
+  const withoutEnvelopes = useRef<string | null>(null);
 
   const envelopeSplit = useMemo(() => {
-    const raw = smoothed;
-    if (!raw || (!raw.includes("<") && !raw.includes("ramulus:human:"))) {
-      envelopeScanRef.current = { source: raw, hadEnvelope: false };
+    // Both XML and human-note closing delimiters end in ">". Only skip
+    // appends that cannot complete one. A closer can match an arbitrarily
+    // distant opener, so keep the entire prefix including its fence context.
+    const prev = withoutEnvelopes.current;
+    if (effectiveStreaming && prev !== null && smoothed.startsWith(prev) && !smoothed.includes(">", prev.length)) {
+      withoutEnvelopes.current = smoothed;
       return null;
     }
-    const prev = envelopeScanRef.current;
-    // Incremental O(1) check during streaming appends: if the prior prefix had zero protocol envelopes,
-    // only check the newly appended tail (+ 64-char overlap covering all opener tags) before scanning full text.
-    if (prev && !prev.hadEnvelope && raw.length >= prev.source.length && raw.startsWith(prev.source)) {
-      if (raw.length === prev.source.length) return null;
-      const tail = raw.slice(Math.max(0, prev.source.length - 64));
-      if (!tail.includes("<") && !tail.includes("ramulus:human:")) {
-        prev.source = raw;
-        return null;
-      }
-      const tailSegs = extractProtocolEnvelopes(tail);
-      if (!tailSegs.some((s) => s.kind === "envelope")) {
-        prev.source = raw;
-        return null;
-      }
-    }
-    const segs = extractProtocolEnvelopes(raw);
+    // Always run the authoritative scanner on completion, even when the last
+    // streaming frame already contained the entire message.
+    const segs = extractProtocolEnvelopes(smoothed);
     const hasEnvelope = segs.some((s) => s.kind === "envelope");
-    envelopeScanRef.current = { source: raw, hadEnvelope: hasEnvelope };
+    withoutEnvelopes.current = effectiveStreaming && !hasEnvelope ? smoothed : null;
     return hasEnvelope ? segs : null;
-  }, [smoothed]);
+  }, [effectiveStreaming, smoothed]);
 
   const { blocks, links, linksKey, settled, tailFenceSyntheticallyClosed } = useMemo(() => {
     const startedAt = workbenchPerfStart();
@@ -3211,22 +3404,23 @@ const MarkdownBody = memo(function MarkdownBody({
   // Enforce MAX_GENUI_PER_MESSAGE ceiling cleanly so overly noisy replies stay bounded.
   const boundedBlocks = useMemo(() => {
     let genuiCount = 0;
-    let trimmed = false;
-    const out: MarkdownBlockToken[] = [];
-    for (const b of blocks) {
+    let out: MarkdownBlockToken[] | undefined;
+    for (let i = 0; i < blocks.length; i++) {
+      const b = blocks[i];
+      if (!b) continue;
       const isGenuiBlock =
         b.token.type === "genuiDirective" ||
         (b.token.type === "code" && isGenuiFenceLang(((b.token as Tokens.Code).lang ?? "").trim()));
       if (isGenuiBlock) {
         genuiCount++;
         if (genuiCount > MAX_GENUI_PER_MESSAGE) {
-          trimmed = true;
+          out ??= blocks.slice(0, i);
           continue;
         }
       }
-      out.push(b);
+      out?.push(b);
     }
-    return trimmed ? out : blocks;
+    return out ?? blocks;
   }, [blocks]);
 
   const renderBlock = useCallback(
@@ -3248,7 +3442,13 @@ const MarkdownBody = memo(function MarkdownBody({
     },
     [effectiveStreaming, links, linksKey, options],
   );
-  const settledElements = useMemo(() => settled.map((b, i) => renderBlock(b, i, false, false)), [renderBlock, settled]);
+  // Media placement walks the whole message and may split a settled paragraph.
+  // Don't prepend the streaming prefix again when that message completes.
+  const placeMedia = !!media && !effectiveStreaming;
+  const settledElements = useMemo(
+    () => (placeMedia ? [] : settled.map((b, i) => renderBlock(b, i, false, false))),
+    [placeMedia, renderBlock, settled],
+  );
 
   if (envelopeSplit) {
     let genuiCount = 0;
@@ -3311,6 +3511,7 @@ const MarkdownBody = memo(function MarkdownBody({
             key={`seg-${segOffset}-b-${blockOffset}`}
             block={b}
             blockIndex={bIdx}
+            segmentOffset={segOffset}
             links={parsed.links}
             linksKey={parsed.linksKey}
             isBlockStreaming={isLastBlock}
@@ -3336,23 +3537,30 @@ const MarkdownBody = memo(function MarkdownBody({
         }}
       >
         {envelopeChildren}
+        {media?.render(media.ids)}
       </div>
     );
   }
 
   // Keep a flat keyed list when a tail settles so selection and rich-card state survive the boundary.
   const settledCap = boundedBlocks === blocks ? Math.max(0, boundedBlocks.length - 1) : 0;
-  const children = settledElements.slice(0, settledCap);
-  for (let i = children.length; i < boundedBlocks.length; i++) {
-    const isTail = i === boundedBlocks.length - 1;
-    children.push(
-      renderBlock(
-        boundedBlocks[i] as MarkdownBlockToken,
-        i,
-        effectiveStreaming && isTail,
-        effectiveStreaming && isTail && tailFenceSyntheticallyClosed,
-      ),
-    );
+  const children: ReactNode[] = settledElements.slice(0, settledCap);
+  if (placeMedia) {
+    for (const [i, item] of placeMarkdownMedia(boundedBlocks, media).entries()) {
+      children.push("ids" in item ? media.render(item.ids) : renderBlock(item, i, false, false));
+    }
+  } else {
+    for (let i = children.length; i < boundedBlocks.length; i++) {
+      const isTail = i === boundedBlocks.length - 1;
+      children.push(
+        renderBlock(
+          boundedBlocks[i] as MarkdownBlockToken,
+          i,
+          effectiveStreaming && isTail,
+          effectiveStreaming && isTail && tailFenceSyntheticallyClosed,
+        ),
+      );
+    }
   }
   return (
     /* biome-ignore lint/a11y/noStaticElementInteractions: delegates anchor clicks inside rendered markdown */

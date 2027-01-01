@@ -216,7 +216,8 @@ describe("window ownership", () => {
     source.setState({ groups: { [scope]: group }, drafts: { [key]: "selected text" } });
     const selection = { from: 1, to: 9 };
     const bookmark = { pinned: false, scrollTop: 807, anchor: { entryId: "entry-3", offset: -27 } };
-    saveScrollMemory("abc", bookmark);
+    saveScrollMemory("abc", bookmark, group.focus);
+    saveScrollMemory("abc", { pinned: true, scrollTop: 1700 }, "other-pane");
     rememberSelection(key, selection);
     flushWindow(source, main.id);
     const copy = snapshotTransfer(source, host, main, scope, group, true, "ws");
@@ -224,6 +225,7 @@ describe("window ownership", () => {
     expect(copy.extras.bookmarks).toEqual({});
     const transfer = snapshotTransfer(source, host, main, scope, group, false, "ws");
     expect(copy.views[key]).not.toBe(transfer.views[key]);
+    expect(transfer.extras.bookmarks.abc).toEqual(bookmark);
     stageSource("mix", transfer);
     const target = open(floating.id);
     const otherScope = "workbench@other";
@@ -237,7 +239,7 @@ describe("window ownership", () => {
     clearScrollMemoryForTests();
     resolveTransfer(target, floating.id, "mix", host);
     expect(composerSelection(key)).toEqual(selection);
-    expect(readScrollMemory("abc")).toEqual(bookmark);
+    expect(readScrollMemory("abc", into.group.focus)).toEqual(bookmark);
     clearScrollMemoryForTests();
     const restored = open(floating.id);
     expect(readScrollMemory("abc")).toEqual(bookmark);
@@ -261,6 +263,55 @@ describe("window ownership", () => {
     const reopened = open(floating.id);
     expect(reopened.getState().drafts[key]).toBe("still here");
     expect(activeKey(reopened.getState().groups[scope]!)).toBe(key);
+  });
+  it("seeds new windows from their opener once, without taking layout or drafts", () => {
+    const from = createUiStore(windowStorageKey(main.id), { desktopWindow: true, nativeGlass: true });
+    stores.push(from);
+    expect(from.getState().prefs).toMatchObject({ glass: 50, stageGlass: 10, darkGlass: 50, darkStageGlass: 10 });
+    const local = {
+      glass: 0,
+      stageGlass: null,
+      darkGlass: 45,
+      darkStageGlass: 15,
+      zoom: 1.3,
+      stageScale: 1.15,
+      textScale: "large" as const,
+    };
+    from.setState({
+      prefs: {
+        ...from.getState().prefs,
+        ...local,
+        locale: "en",
+        rail: { ...from.getState().prefs.rail, visible: true },
+      },
+      drafts: { [key]: "private" },
+      ws: "ws",
+      groups: { [scope]: group },
+    });
+    from.flush?.();
+    const makeChild = () =>
+      createUiStore(windowStorageKey("child"), { desktopWindow: true, nativeGlass: true, preferencesFrom: main.id });
+    const child = makeChild();
+    stores.push(child);
+    expect(child.getState()).toMatchObject({
+      prefs: { ...local, locale: "en", rail: { visible: true } },
+      drafts: {},
+      groups: {},
+      ws: null,
+    });
+    from.setState({ prefs: { ...from.getState().prefs, locale: "ja", glass: 80, zoom: 1 } });
+    from.flush?.();
+    browser.dispatchEvent(
+      new browser.StorageEvent("storage", {
+        key: sharedWindowKey,
+        newValue: localStorage.getItem(sharedWindowKey) ?? "",
+      }),
+    );
+    expect(child.getState().prefs).toMatchObject({ ...local, locale: "ja" });
+    child.dispose();
+    const reopened = makeChild();
+    stores.push(reopened);
+    expect(reopened.getState().prefs).toMatchObject({ ...local, locale: "ja" });
   });
   it.each([true, false])("keeps independent drafts and outboxes in either close order (%s)", (reverse) => {
     localStorage.setItem("ramulus.workbench.v1.drafts", JSON.stringify({ [key]: "legacy" }));

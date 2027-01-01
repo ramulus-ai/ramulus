@@ -39,6 +39,58 @@ const withoutPiFastExtension = (args: string[]) => {
 };
 
 describe("pi adapter", () => {
+  it("never borrows tiers from a different gateway route or a bare model", () => {
+    const group = { provider: "magpie", id: "auto/m" };
+    expect(resolvePiModelChoice("auto/m", [{ provider: "direct", id: "m" }])).toBeNull();
+    expect(resolvePiModelChoice("m", [group])).toBeNull();
+    expect(resolvePiModelChoice("auto/m", [group])?.modelId).toBe("auto/m");
+    expect(piWireThinkingLevel("max", [])).toBeNull();
+    expect(piWireThinkingLevel("max", null)).toBe("max");
+  });
+
+  it.each([
+    [{}, "", "high"],
+    [{ xhigh: "xhigh" }, "", "xhigh"],
+    [{ max: "max" }, "", "max"],
+    [{ max: "max" }, "medium", "max"],
+  ] as const)("reports Pi's setting and any different readback for %j %s", async (map, echo, sent) => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs", {
+      FAKE_PI_THINKING_MAP: JSON.stringify(map),
+      FAKE_PI_ECHO_LEVEL: echo,
+    });
+    tempDirs.push(fx.dir);
+    const initial = { model: "prov/m1", effort: "max" };
+    const session = await createPiAdapter({ env: fx.env }).resume(
+      { executor: "pi", nativeId: "pi-sess-1" },
+      startOptions(fx.dir, { ...initial, permissionMode: "auto" }),
+    );
+    sessions.push(session);
+    const setting = { sent, reported: echo || sent };
+    expect(session.effortSetting?.()).toEqual(setting);
+    const events = new EventLog(session);
+    await session.send(text("hang"));
+    await events.waitFor("question.requested");
+    expect(await session.updateSessionEffort?.("max", initial)).toEqual(sent === "max" && !echo ? true : setting);
+    expect(fx.inbound().at(-1)).toMatchObject({ type: "set_thinking_level", level: sent });
+    await session.cancel();
+    await events.waitFor("turn.done");
+    await session.configureModel?.({ ...initial, effort: null }, initial);
+    expect(session.effortSetting?.().sent).toBe("medium");
+  });
+
+  it("changes thinking on a running prompt with no model or permission write", async () => {
+    const { fx, session, events } = await open();
+    const current = { model: "prov/m2", effort: "high" };
+    await session.send(text("hang"));
+    await events.waitFor("question.requested");
+    const start = fx.inbound().length;
+    expect(await session.updateSessionEffort?.("low", current)).toBe(true);
+    expect(fx.inbound().slice(start)).toMatchObject([{ type: "set_thinking_level", level: "low" }]);
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.updateSessionEffort?.("high", current)).toBe(false);
+  });
+
   it("keeps discovery independent of local session defaults and applies overrides on resume", async () => {
     const fx = fixtureEnv("pi", "fake-pi.mjs", { FAKE_PI_LOG_PROXY: "1" });
     tempDirs.push(fx.dir);
@@ -315,6 +367,43 @@ describe("pi adapter", () => {
     expect(inbound.find((f) => f.type === "set_thinking_level")).toMatchObject({ level: "high" });
   });
 
+  it("restores each Pi model's native level after overrides and their echoes", async () => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs", { FAKE_PI_M2_DEFAULT: "low" });
+    tempDirs.push(fx.dir);
+    const first = { model: "prov/m1", effort: "high" };
+    const second = { model: "prov/m2", effort: "high" };
+    const session = await createPiAdapter({ env: fx.env }).start(
+      startOptions(fx.dir, { ...first, permissionMode: "auto" }),
+    );
+    sessions.push(session);
+    const reset = { ...first, effort: null };
+    await session.configureModel?.(reset, first);
+    await session.configureModel?.(second, reset);
+    await session.configureModel?.({ ...second, effort: "auto" }, second);
+    expect(
+      fx
+        .inbound()
+        .filter((frame) => frame.type === "set_thinking_level")
+        .map((frame) => frame.level),
+    ).toEqual(["high", "medium", "high", "low"]);
+  });
+
+  it("uses the configured Pi default when a resumed session still reports a previous override", async () => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs");
+    tempDirs.push(fx.dir);
+    const dir = fx.env.PI_CODING_AGENT_DIR!;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "config.yml"), "defaultThinkingLevel: low\n");
+    const initial = { model: "prov/m1", effort: "high" };
+    const session = await createPiAdapter({ env: fx.env }).resume(
+      { executor: "pi", nativeId: "pi-sess-1" },
+      startOptions(fx.dir, { ...initial, permissionMode: "auto" }),
+    );
+    sessions.push(session);
+    await session.configureModel?.({ ...initial, effort: null }, initial);
+    expect(fx.inbound().at(-1)).toMatchObject({ type: "set_thinking_level", level: "low" });
+  });
+
   it("switches a warm session's model and thinking level before prompting", async () => {
     const { fx, session, events } = await open();
     const ref = session.nativeRef();
@@ -326,8 +415,8 @@ describe("pi adapter", () => {
     expect(session.nativeRef()).toEqual(ref);
     expect(fx.inbound().slice(-6)).toMatchObject([
       { type: "set_model", provider: "prov", modelId: "m1" },
-      { type: "set_thinking_level", level: "low" },
       { type: "get_state" },
+      { type: "set_thinking_level", level: "low" },
       { type: "prompt", message: "hello" },
       { type: "get_fork_messages" },
       { type: "get_state" },
@@ -392,47 +481,28 @@ describe("pi adapter", () => {
     expect(events.of("text.done")).toEqual([{ type: "text.done", key: "2:1:1", text: "Hi!" }]);
   });
 
-  it("retries a prompt as a follow-up when Pi is still processing the previous native run", async () => {
-    const fx = fixtureEnv("pi", "fake-pi.mjs", { FAKE_PI_DELAYED_HANDLED_RUN: "1" });
-    const adapter = createPiAdapter({ env: fx.env });
-    const session = await adapter.start(startOptions(fx.dir, { permissionMode: "auto" }));
-    sessions.push(session);
-    const events = new EventLog(session);
-
-    await session.send(text("/handled-delayed"));
-    await events.waitFor("turn.done");
-    await events.waitFor("text.delta");
-
-    await expect(session.send(text("hello"))).resolves.toBeUndefined();
-    expect(
-      fx.inbound().find((frame) => frame.type === "prompt" && frame.streamingBehavior === "followUp"),
-    ).toMatchObject({
-      type: "prompt",
-      message: "hello",
-      streamingBehavior: "followUp",
-    });
-  });
-
-  it("keeps retrying a busy follow-up through a transient Pi processing race", async () => {
+  it.each([0, 2])("queues a prompt as a follow-up after %i busy follow-up responses", async (busyCount) => {
     const fx = fixtureEnv("pi", "fake-pi.mjs", {
       FAKE_PI_DELAYED_HANDLED_RUN: "1",
-      FAKE_PI_BUSY_FOLLOW_UP_COUNT: "2",
+      FAKE_PI_BUSY_FOLLOW_UP_COUNT: String(busyCount),
     });
+    tempDirs.push(fx.dir);
     const adapter = createPiAdapter({ env: fx.env });
     const session = await adapter.start(startOptions(fx.dir, { permissionMode: "auto" }));
     sessions.push(session);
     const events = new EventLog(session);
 
     await session.send(text("/handled-delayed"));
-    await events.waitFor("turn.done");
-    await events.waitFor("text.delta");
+    expect(await events.waitFor("turn.done")).toMatchObject({ status: "completed" });
 
     await expect(session.send(text("hello"))).resolves.toBeUndefined();
+    expect(await events.waitFor("text.delta")).toMatchObject({ delta: "still working" });
+    expect(await events.waitFor("text.done")).toMatchObject({ text: "Hi!" });
     const prompts = fx
       .inbound()
       .filter((frame) => frame.type === "prompt" && frame.message === "hello")
       .map((frame) => frame.streamingBehavior);
-    expect(prompts).toEqual([undefined, "followUp", "followUp", "followUp"]);
+    expect(prompts).toEqual([undefined, ...Array(busyCount + 1).fill("followUp")]);
   });
 
   it.each([
@@ -548,6 +618,56 @@ describe("pi adapter", () => {
         code: "protocol_error",
       },
     );
+  });
+
+  it.each([true, false])(
+    "folds only a committed operator result into the first prompt (receipt=%s)",
+    async (hasActionResult) => {
+      const { fx, session } = await open();
+      const image = { mimeType: "image/jpeg" as const, data: "AQID" };
+      await session.send(text("hello"), undefined, async () => ({ text: "Host receipt", hasActionResult, image }));
+      const prompts = fx.inbound().filter((frame) => frame.type === "prompt" || frame.type === "steer");
+      expect(prompts).toHaveLength(1);
+      if (hasActionResult) {
+        expect(prompts[0]).toMatchObject({
+          type: "prompt",
+          message: "hello\n\nHost receipt",
+          images: [{ type: "image", ...image }],
+        });
+      } else {
+        expect(prompts[0]).toMatchObject({ type: "prompt", message: "hello" });
+        expect(prompts[0]).not.toHaveProperty("images");
+      }
+    },
+  );
+
+  it("delivers in-memory pictures only while Pi is running and waits for their actual message start", async () => {
+    const { fx, session, events } = await open();
+    const image = { mimeType: "image/jpeg" as const, data: "AQID" };
+    expect(await session.observeLive!({ text: "idle", image })).toBe(false);
+    await session.send(text("hang"));
+    await events.waitFor("question.requested");
+    expect(await session.observeLive!({ text: "echo", image })).toBe(true);
+    expect(await session.observeLive!({ text: "queued", image })).toBe(true);
+    expect(await session.observeLive!({ text: "superseded", image })).toBe(false);
+    expect(await session.observeLive!({ text: "receipt", image, hasActionResult: true })).toBe(true);
+    expect(await session.observeLive!({ text: "later", image, hasActionResult: true })).toBe(false);
+    await session.steer!(text("prioritize this"));
+    const frames = fx.inbound().filter((f) => f.type === "steer");
+    expect(frames).toHaveLength(4);
+    expect(frames[0]).toMatchObject({
+      message: expect.stringContaining("echo"),
+      images: [{ type: "image", ...image }],
+    });
+    expect(frames[2]).toMatchObject({ message: expect.stringContaining("receipt") });
+    expect(frames[3]).toMatchObject({ message: "prioritize this" });
+    await session.cancel();
+    expect(
+      fx
+        .inbound()
+        .map((f) => f.type)
+        .filter((type) => type === "abort" || type === "clear_queue"),
+    ).toEqual(["clear_queue", "abort"]);
   });
 
   it("steers a running turn with the native steer command", async () => {
@@ -693,6 +813,8 @@ describe("pi adapter", () => {
     const { session, events } = await open();
     await session.send(text("subagent-flow"));
     await events.waitFor("turn.done");
+    expect(events.of("subagent.started")).toHaveLength(1);
+    expect(events.of("subagent.done")).toHaveLength(1);
     expect(events.of("subagent.started")).toContainEqual(
       expect.objectContaining({
         subagentId: "pi-sub-1",
@@ -1375,6 +1497,21 @@ rl.on("line", (line) => {
     ]);
   });
 
+  it.each(["high", "xhigh"])("reports the effective Pi default %s even when settings request xhigh", async (level) => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs", {
+      FAKE_PI_THINKING_LEVEL: level,
+      ...(level === "xhigh" ? { FAKE_PI_THINKING_MAP: JSON.stringify({ xhigh: "xhigh" }) } : {}),
+    });
+    tempDirs.push(fx.dir);
+    const dir = join(fx.dir, ".pi", "agent");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "auth.json"), JSON.stringify({ prov: { type: "api_key" } }));
+    writeFileSync(join(dir, "settings.json"), JSON.stringify({ defaultThinkingLevel: "xhigh" }));
+    const defaults = (await createPiAdapter({ env: fx.env }).probe()).models.find((m) => m.isDefault);
+    expect(defaults?.defaultEffort).toBe(level);
+    expect(defaults?.efforts.includes("xhigh")).toBe(level === "xhigh");
+  });
+
   it("derives per-model thinking levels from thinkingLevelMap, preserves extension providers, enforces read-only --tools, and fixes configureModel/streaming/multi-step usage", async () => {
     // 1. Unit verification of Pi's thinkingLevelMap algorithm
     expect(PI_THINKING_LEVELS).toEqual(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
@@ -1458,8 +1595,8 @@ rl.on("line", (line) => {
     await roSession.configureModel?.({ model: "prov/m2", effort: "high" }, { model: "prov/m1", effort: "high" });
     expect(fxRo.inbound().slice(beforeCount)).toMatchObject([
       { type: "set_model", provider: "prov", modelId: "m2" },
-      { type: "set_thinking_level", level: "high" },
       { type: "get_state" },
+      { type: "set_thinking_level", level: "high" },
     ]);
     const beforeClear = fxRo.inbound().length;
     await roSession.configureModel?.({ model: "prov/m2", effort: null }, { model: "prov/m2", effort: "high" });
@@ -2104,6 +2241,16 @@ rl.on("line", (line) => {
         costUsd: 0.002,
       },
     ]);
+  });
+
+  it("does not substitute an unrelated Pi model for a requested Magpie group", () => {
+    const catalog = [{ provider: "openai", id: "demo" }];
+    expect(resolvePiModelChoice("auto/demo", catalog)).toBeNull();
+    expect(resolvePiModelChoice("group/openai/demo", catalog)).toBeNull();
+    expect(resolvePiModelChoice("auto/demo", [...catalog, { provider: "magpie", id: "auto/demo" }])).toMatchObject({
+      provider: "magpie",
+      modelId: "auto/demo",
+    });
   });
 
   it("resolves Magpie/bare/prefixed Pi models via cached get_available_models and clamps thinking levels cleanly", async () => {

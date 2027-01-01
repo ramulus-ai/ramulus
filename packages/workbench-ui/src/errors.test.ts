@@ -13,6 +13,31 @@ const zh = (key: MessageKey) => catalogs["zh-CN"][key];
 const en = (key: MessageKey) => catalogs.en[key];
 
 describe("formatUserError & classifyUserError", () => {
+  it("shows local setup guidance when the directory has no usable routes", () => {
+    const err = new HostRequestError(503, "no_routes", "This Host has not published any reachable routes yet");
+    expect(formatUserError(err, zh)).toBe(zh("cloudAccount.setupOther"));
+    expect(formatUserError(err, en)).toBe(en("cloudAccount.setupOther"));
+    const legacy = new Error(
+      "Error invoking remote method 'ramulus:pair': Error: This Host has not published any reachable routes yet",
+    );
+    expect(formatUserError(legacy, zh)).toBe(zh("cloudAccount.setupOther"));
+  });
+
+  it("localizes rejected account selections for both command receipts and HTTP errors", () => {
+    const rejection = { code: "account_changed", message: "The selected account changed. Review it before sending." };
+    for (const error of [rejection, new HostRequestError(409, rejection.code, rejection.message)]) {
+      expect(formatUserError(error, zh)).toBe(zh("accountChoice.drift"));
+      expect(formatUserError(error, en)).toBe(en("accountChoice.drift"));
+      expect(classifyUserError(error, zh).retryable).toBe(false);
+    }
+  });
+
+  it("explains how to renew a handoff from a different client", () => {
+    const message = "Confirm the account handoff before sending this message.";
+    expect(formatUserError(message, zh)).toBe(zh("accountChoice.confirmAgain"));
+    expect(formatUserError(message, en)).toBe(en("accountChoice.confirmAgain"));
+  });
+
   it("identifies unreadable Studio imports without leaking probe details", () => {
     const err = new HostRequestError(400, "studio_invalid_media", "studio_invalid_media");
     expect(classifyUserError(err, en).kind).toBe("invalid_input");

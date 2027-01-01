@@ -43,7 +43,7 @@ pub use mpx_keyboard::{
 
 use anyhow::{anyhow, bail, Context, Result};
 use evdev::uinput::VirtualDevice;
-use evdev::{AttributeSet, EventType, InputEvent, Key, RelativeAxisType};
+use evdev::{AttributeSet, KeyCode, KeyEvent, RelativeAxisCode, RelativeAxisEvent};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -1220,22 +1220,22 @@ fn remove_master_pointer(display: *mut x11::xlib::Display, pointer_id: i32, poin
 
 fn create_uinput_pointer(name: &str) -> Result<VirtualDevice> {
     guarded_uinput_creation(name, |name| {
-        let mut keys = AttributeSet::<Key>::new();
-        keys.insert(Key::BTN_LEFT);
-        keys.insert(Key::BTN_RIGHT);
-        keys.insert(Key::BTN_MIDDLE);
+        let mut keys = AttributeSet::<KeyCode>::new();
+        keys.insert(KeyCode::BTN_LEFT);
+        keys.insert(KeyCode::BTN_RIGHT);
+        keys.insert(KeyCode::BTN_MIDDLE);
 
-        let mut rel_axes = AttributeSet::<RelativeAxisType>::new();
-        rel_axes.insert(RelativeAxisType::REL_X);
-        rel_axes.insert(RelativeAxisType::REL_Y);
+        let mut rel_axes = AttributeSet::<RelativeAxisCode>::new();
+        rel_axes.insert(RelativeAxisCode::REL_X);
+        rel_axes.insert(RelativeAxisCode::REL_Y);
         // REL_WHEEL (vertical) and REL_HWHEEL (horizontal) so the same uinput
         // slave can also drive scroll: libinput turns these into the XI2
         // smooth-scroll events GTK consumes, where synthetic Button4-7
         // XSendEvents are dropped.
-        rel_axes.insert(RelativeAxisType::REL_WHEEL);
-        rel_axes.insert(RelativeAxisType::REL_HWHEEL);
+        rel_axes.insert(RelativeAxisCode::REL_WHEEL);
+        rel_axes.insert(RelativeAxisCode::REL_HWHEEL);
 
-        Ok(evdev::uinput::VirtualDeviceBuilder::new()?
+        Ok(VirtualDevice::builder()?
             .name(name)
             .with_keys(&keys)?
             .with_relative_axes(&rel_axes)?
@@ -1505,7 +1505,7 @@ fn release_stuck_virtual_input(
         let mut keyboard = keyboard.lock().unwrap();
         let mut any = false;
         for code in MODIFIER_EVDEV_CODES {
-            any |= keyboard.emit(&[InputEvent::new(EventType::KEY, code, 0)]).is_ok();
+            any |= keyboard.emit(&[KeyEvent::new(KeyCode(code), 0).into()]).is_ok();
         }
         if any {
             released.push(format!("modifiers(base=0x{:x})", mods.base));
@@ -1692,18 +1692,18 @@ pub fn x11_activate_window_persistent(xid: u64) -> Result<Option<u64>> {
     Ok(prior)
 }
 
-fn button_code(button: u8) -> Result<Key> {
+fn button_code(button: u8) -> Result<KeyCode> {
     match button {
-        1 => Ok(Key::BTN_LEFT),
-        2 => Ok(Key::BTN_MIDDLE),
-        3 => Ok(Key::BTN_RIGHT),
+        1 => Ok(KeyCode::BTN_LEFT),
+        2 => Ok(KeyCode::BTN_MIDDLE),
+        3 => Ok(KeyCode::BTN_RIGHT),
         _ => bail!("unsupported button {button} for uinput pointer"),
     }
 }
 
 fn emit_button(device: &mut VirtualDevice, button: u8, press: bool) -> Result<()> {
     let code = button_code(button)?;
-    device.emit(&[InputEvent::new(EventType::KEY, code.0, if press { 1 } else { 0 })])?;
+    device.emit(&[KeyEvent::new(code, i32::from(press)).into()])?;
     Ok(())
 }
 
@@ -1721,10 +1721,10 @@ fn release_button_best_effort(device: &Arc<Mutex<VirtualDevice>>, button: u8) {
 fn emit_relative_motion(device: &mut VirtualDevice, dx: i32, dy: i32) -> Result<()> {
     let mut events = Vec::with_capacity(2);
     if dx != 0 {
-        events.push(InputEvent::new(EventType::RELATIVE, RelativeAxisType::REL_X.0, dx));
+        events.push(RelativeAxisEvent::new(RelativeAxisCode::REL_X, dx).into());
     }
     if dy != 0 {
-        events.push(InputEvent::new(EventType::RELATIVE, RelativeAxisType::REL_Y.0, dy));
+        events.push(RelativeAxisEvent::new(RelativeAxisCode::REL_Y, dy).into());
     }
     if events.is_empty() {
         return Ok(());
@@ -1738,11 +1738,11 @@ fn emit_relative_motion(device: &mut VirtualDevice, dx: i32, dy: i32) -> Result<
 /// detent count. libinput translates these into the XI2 scroll events GTK reads.
 fn emit_scroll(device: &mut VirtualDevice, horizontal: bool, value: i32) -> Result<()> {
     let axis = if horizontal {
-        RelativeAxisType::REL_HWHEEL
+        RelativeAxisCode::REL_HWHEEL
     } else {
-        RelativeAxisType::REL_WHEEL
+        RelativeAxisCode::REL_WHEEL
     };
-    device.emit(&[InputEvent::new(EventType::RELATIVE, axis.0, value)])?;
+    device.emit(&[RelativeAxisEvent::new(axis, value).into()])?;
     Ok(())
 }
 
@@ -2592,7 +2592,10 @@ pub(crate) fn region_diff_pct(before: &(Vec<u8>, usize, usize), after: &(Vec<u8>
             }
         }
     }
-    (counted > 0).then(|| 100.0 * changed as f64 / counted as f64)
+    if counted == 0 {
+        return None;
+    }
+    Some(100.0 * changed as f64 / counted as f64)
 }
 
 /// Best-effort `_NET_WM_NAME` / `WM_NAME` of a window (or of a child, for a

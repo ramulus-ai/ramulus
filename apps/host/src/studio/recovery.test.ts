@@ -4,10 +4,12 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { StudioProject } from "@ramulus/core";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { HostInstance } from "../host.ts";
 import { focusClicks } from "./analysis.ts";
-import { StudioService } from "./service.ts";
+import { remuxCamera } from "./media.ts";
+import * as handSource from "./pointing-hand.ts";
+import { StudioService, studioResponse } from "./service.ts";
 import { StudioStore } from "./store.ts";
 
 const human = { kind: "local-operator" as const, actorId: "test" };
@@ -140,25 +142,113 @@ it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
       projects: [attached],
     } = await upload();
     expect(attached?.takes[0]?.cameraOffsetMs).toBe(500);
+    expect(attached?.takes[0]?.cameraDurationMs).toBeGreaterThan(1900);
+    expect(attached?.takes[0]?.cameraReceipt).toBeUndefined();
     expect(attached?.timeline.clips[0]?.camera?.layout).toBe("overlay");
     expect(attached?.takes[0]?.camera).toMatch(/seekable\.webm$/);
     await expect(upload()).rejects.toMatchObject({ code: "studio_camera_invalid" });
     await store.save({ ...recovered!, status: "ready", warnings: ["studio_camera_pending"] });
     const mp4 = new Uint8Array(await readFile(path)).buffer;
+    await expect(service.camera("w", root, p.id, "take-1", mp4, 2000)).rejects.toMatchObject({
+      code: "studio_camera_invalid",
+    });
+    expect((await store.get(p.id)).warnings).toContain("studio_camera_pending");
     const result = await service.camera("w", root, p.id, "take-1", mp4, 125);
     expect(result.projects[0]?.takes[0]).toMatchObject({
       camera: expect.stringMatching(/seekable\.mp4$/),
       cameraOffsetMs: 125,
+      cameraDurationMs: 2000,
     });
+    await store.save({ ...recovered!, status: "ready", warnings: ["studio_camera_pending"] });
+    const short = await service.camera("w", root, p.id, "take-1", mp4, -500);
+    expect(short.projects[0]?.warnings).toContain("studio_camera_partial");
     const sub = join(root, "test.srt");
     await writeFile(sub, "1\n00:00:00,000 --> 00:00:01,000\n测试\n");
     const data = await service.request(
       "w",
       root,
-      { action: "import", screen: await store.path(path), subtitles: "test.srt" },
+      { action: "import", screen: await store.path(path), camera: await store.path(path), subtitles: "test.srt" },
       human,
     );
     expect(data.projects[0]?.speech[0]?.text).toBe("测试");
+    expect(data.projects[0]?.takes[0]?.cameraDurationMs).toBe(2000);
+  },
+  20000,
+);
+
+it.runIf(process.env.RAMULUS_STUDIO_MEDIA === "1")(
+  "spreads camera bursts without trimming, re-encoding, or changing decode order",
+  async () => {
+    const packets = (path: string) =>
+      execFileSync(
+        "ffprobe",
+        [
+          "-v",
+          "error",
+          "-select_streams",
+          "v:0",
+          "-show_entries",
+          "packet=pts_time,dts_time,data_hash",
+          "-show_data_hash",
+          "sha256",
+          "-of",
+          "csv=p=0",
+          path,
+        ],
+        { encoding: "utf8" },
+      )
+        .trim()
+        .split("\n")
+        .map((row) => {
+          const [pts, dts, hash] = row.split(",");
+          return { pts: Number(pts), dts: Number(dts), hash };
+        });
+    for (const reordered of [false, true]) {
+      const input = join(root, `camera-${reordered}.mp4`);
+      const final = join(root, `seekable-${reordered}.mp4`);
+      // Delay one picture in every three until just before the next one.
+      execFileSync("ffmpeg", [
+        "-v",
+        "error",
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=120x100:duration=1:rate=30",
+        "-c:v",
+        "libx264",
+        ...(reordered
+          ? ["-bf", "2"]
+          : [
+              "-bf",
+              "0",
+              "-vf",
+              "settb=1/1000,setpts='PTS+if(eq(mod(N,3),1),30,0)'",
+              "-enc_time_base",
+              "1:1000",
+              "-fps_mode",
+              "passthrough",
+            ]),
+        input,
+      ]);
+      await remuxCamera({ cwd: root, signal: undefined }, input, final, 30);
+      const before = packets(input);
+      const after = packets(final);
+      if (reordered) {
+        expect(before.some((p) => p.dts !== p.pts)).toBe(true);
+        expect(after).toEqual(before);
+        continue;
+      }
+      expect(before).toHaveLength(30);
+      expect(after.map((p) => p.hash)).toEqual(before.map((p) => p.hash));
+      expect(after[0]).toEqual(before[0]);
+      expect(after.at(-1)).toEqual(before.at(-1));
+      const slots = (frames: typeof before) => new Set(frames.map((p) => Math.round(p.pts * 30))).size;
+      expect(slots(after)).toBeGreaterThan(slots(before));
+      for (const [i, packet] of after.entries()) {
+        expect(Math.abs(packet.pts - before[i]!.pts)).toBeLessThanOrEqual(1 / 30 + 0.0001);
+        if (i) expect(packet.pts).toBeGreaterThan(after[i - 1]!.pts);
+      }
+    }
   },
   20000,
 );
@@ -178,4 +268,94 @@ it("stores user-selected raster backgrounds in private Studio storage and reject
   expect(path.endsWith(`/wallpaper-${p.id}.png`)).toBe(true);
   expect(new Uint8Array(await readFile(await store.asset(path)))).toEqual(image);
   await expect(service.wallpaper("w", root, "no-such-project", image.buffer)).rejects.toMatchObject({ status: 404 });
+});
+
+it("protects saved pointer edits from older clients that cannot round-trip them", async () => {
+  const clip = { id: "a", take: "t", startMs: 0, endMs: 3000, rate: 1, cursorRaw: true };
+  const timeline = { ...p.timeline, clips: [clip], cursorEffects: { rotate: true, blur: 0.5 } };
+  const saved = await store.save(
+    {
+      ...p,
+      takes: [
+        {
+          id: "t",
+          durationMs: 3000,
+          width: 160,
+          height: 90,
+          screen: "demo.mp4",
+          events: "events",
+          cursorEmbedded: false,
+          markers: [],
+          hasAudio: false,
+        },
+      ],
+      timeline,
+    },
+    true,
+  );
+  const current = await service.request("w", root, { action: "get", id: p.id }, human);
+  expect(current.capabilities.cursorEffects).toBe(true);
+  const old = await studioResponse(current, false);
+  expect(old.capabilities.cursorEffects).toBeUndefined();
+  const reduced = old.projects[0]!.timeline;
+  expect(reduced.cursorEffects).toBeUndefined();
+  expect(reduced.clips[0]).not.toHaveProperty("cursorRaw");
+  const input = { action: "save" as const, id: p.id, version: saved.version, timeline: reduced };
+  await expect(service.request("w", root, input, human, false)).rejects.toMatchObject({ status: 409 });
+  expect((await store.get(p.id)).timeline).toEqual(timeline);
+  expect((await service.request("w", root, input, human, true)).projects[0]?.timeline).toEqual(reduced);
+});
+it("uses the busiest visible click group in this clip and maps timing to output seconds", () => {
+  const clips: StudioProject["timeline"]["clips"] = [
+    {
+      id: "a",
+      take: "t",
+      startMs: 1000,
+      endMs: 11000,
+      rate: 2,
+      masks: [{ kind: "cover", x: 0.45, y: 0.45, width: 0.1, height: 0.1 }],
+    },
+  ];
+  focusClicks(clips, "t", [
+    { ms: 980, x: 0.15, y: 0.5 },
+    { ms: 1500, x: 0.2, y: 0.5 },
+    ...[2000, 2300, 2500].map((ms) => ({ ms, x: 0.5, y: 0.5 })),
+    { ms: 5200, x: 0.8, y: 0.5 },
+    { ms: 5500, x: 0.81, y: 0.48 },
+  ]);
+  expect(clips[0]?.zoom).toEqual({ x: 0.8, y: 0.5, scale: 1.45, startMs: 1650, endMs: 3550 });
+});
+
+it("only supplies the standard hand to a local operator with an independent pointer track", async () => {
+  const hand = { png: "iVBORw0KGgo=", width: 32, height: 32, x: 0.375, y: 0.25 };
+  const read = vi.spyOn(handSource, "pointingHand").mockResolvedValue(hand);
+  try {
+    const base = await service.request("w", root, { action: "list" }, human);
+    const take = {
+      id: "t",
+      durationMs: 3000,
+      width: 160,
+      height: 90,
+      screen: "demo.mp4",
+      events: "events",
+      cursorEmbedded: false,
+      markers: [],
+      hasAudio: false,
+    };
+    const result = { ...base, projects: [{ ...p, takes: [take] }] };
+    expect((await studioResponse(base, true, true)).capabilities.pointingHand).toBeUndefined();
+    expect((await studioResponse(result, true, false)).capabilities.pointingHand).toBeUndefined();
+    expect((await studioResponse(result, false, true)).capabilities.pointingHand).toBeUndefined();
+    expect(
+      (await studioResponse({ ...base, projects: [{ ...p, takes: [{ ...take, cursorEmbedded: true }] }] }, true, true))
+        .capabilities.pointingHand,
+    ).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+    const response = await studioResponse(result, true, true);
+    expect(response.capabilities.pointingHand).toEqual(hand);
+    expect(response.projects).toBe(result.projects);
+    expect(result.capabilities.pointingHand).toBeUndefined();
+  } finally {
+    read.mockRestore();
+  }
 });

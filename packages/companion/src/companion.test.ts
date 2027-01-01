@@ -24,6 +24,7 @@ import {
   getCompanionSpecies,
   getCompanionTemplateIconMeta,
   isMemoryFileExpired,
+  memoryPreferenceSection,
   memoryTitleFromContent,
   normalizeMemoryFilePath,
   normalizeMemoryPath,
@@ -119,6 +120,9 @@ describe("@ramulus/companion workspace files, managed AGENTS.md block & collisio
     expect(inserted.content).toContain("Host recovery only");
     expect(inserted.content).toContain("read first and publish once");
     expect(inserted.content).toContain("Reply within seconds");
+    expect(inserted.content).toContain("Do ordinary work yourself");
+    expect(inserted.content).toContain("Only for confirmed long-running work");
+    expect(inserted.content).not.toContain("Use separate Companion Workers");
     expect(inserted.content).toContain("companion worker start --title");
     expect(inserted.content).toContain("within 60 seconds");
     expect(inserted.content).toContain("Do not wait or poll");
@@ -267,6 +271,11 @@ describe("@ramulus/companion three-tier memory & write gate", () => {
 
     // MEMORY.md topic index upsert & remove
     const baseHot = renderDefaultMemoryMd();
+    expect(memoryPreferenceSection(baseHot)?.content).toBe("");
+    const prefs = memoryPreferenceSection(baseHot)?.replace("- Brief replies");
+    expect(memoryPreferenceSection(prefs ?? "")?.content).toBe("- Brief replies");
+    expect(memoryPreferenceSection(prefs ?? "")?.replace("")).toBe(baseHot);
+    expect(memoryPreferenceSection("# Custom layout\n- User-owned notes")).toBeNull();
     const withTopic = upsertMemoryIndexEntry(baseHot, {
       relPath: "memory/workflow.md",
       topic: "workflow",
@@ -326,15 +335,21 @@ describe("@ramulus/companion three-tier memory & write gate", () => {
       })?.kind,
     ).toBe("mass_delete");
 
-    // High-risk: direct polarity contradiction on core rule
-    expect(
-      detectMemoryChangeRisk({
-        relPath: "MEMORY.md",
-        prevContent: "- Always run pnpm typecheck locally on Mac.\n",
-        nextContent: "- Never run pnpm typecheck locally on Mac.\n",
-        automated: false,
-      })?.kind,
-    ).toBe("contradiction");
+    // The language of the rules never decides whether a file may be saved.
+    const backup = "- Always make a backup before sending reports.";
+    const logs = "- Never include passwords when sending logs, even if they make debugging easier.";
+    const both = `${backup}\n${logs}`;
+    for (const [prevContent, nextContent] of [
+      [backup, both],
+      [both, both],
+      [both, `${both}\n- Timezone is UTC.`],
+      [backup, backup.replace("Always", "Never")],
+      ["- 默认使用中文回复", "- 禁止使用中文回复"],
+    ] as const) {
+      for (const automated of [true, false]) {
+        expect(detectMemoryChangeRisk({ relPath: "MEMORY.md", prevContent, nextContent, automated })).toBeNull();
+      }
+    }
   });
 });
 
@@ -470,6 +485,22 @@ describe("@ramulus/companion multi-slot accessories, share codes & custom avatar
     expect(decodeCompanionShareCode(`${COMPANION_SHARE_CODE_PREFIX}!!!not-base64`).ok).toBe(false);
   });
 
+  it("keeps local SVG references, rejects excessive nesting and checks the UTF-8 byte size", () => {
+    const refs = sanitizeAvatarSvg(
+      '<svg><use href="#eyes"/><image href="data:image/png;base64,YQ=="/><use xlink:href="&#104;ttps://outside.invalid/img"/></svg>',
+    );
+    expect(refs.ok).toBe(true);
+    if (refs.ok) {
+      expect(refs.svg).toContain('href="#eyes"');
+      expect(refs.svg).toContain("data:image/png;base64,YQ==");
+      expect(refs.svg).not.toContain("outside.invalid");
+    }
+    let nested = "<animate/>";
+    for (let i = 0; i < 12; i++) nested = `<ani${nested}mate/>`;
+    expect(sanitizeAvatarSvg(`<svg>${nested}</svg>`).ok).toBe(false);
+    expect(sanitizeAvatarSvg(`<svg><text>${"界".repeat(700_000)}</text></svg>`).ok).toBe(false);
+  });
+
   it("sanitizes custom avatar SVGs, resolves pose fallbacks, and builds Agent craft prompts", () => {
     const dirty =
       '<!DOCTYPE svg><svg viewBox="0 0 192 208" onload="alert(1)"><script>evil()</script><foreignObject><div>x</div></foreignObject><a href="https://evil.example"><circle cx="96" cy="96" r="40" fill="#eee" onclick="pwn()"/></a></svg>';
@@ -518,6 +549,7 @@ describe("@ramulus/companion multi-slot accessories, share codes & custom avatar
       concept: "一只青瓷釉色的小水獭",
     });
     expect(prompt).toContain("ramulus companion avatar import candidate.rmcompanion");
+    expect(prompt).toContain("伙伴形象");
     expect(prompt).toContain("--frame subject");
     expect(prompt).toContain("青瓷釉色");
   });

@@ -12,10 +12,23 @@ const rustLinuxOnly =
   /^(native\/computer\/crates\/ramulus-computer-linux\/|scripts\/(linux-driver-source\.sh|licenses\/linux-driver-rebuild\.txt)$)/;
 const rustMacosOnly = /^native\/computer\/crates\/ramulus-computer-macos\//;
 const rustWindowsOnly = /^native\/computer\/crates\/(ramulus-computer-windows|ramulus-computer-uia)\//;
-const macosRunnerInputs = new Set([".github/workflows/ci-macos-runner.yml", "scripts/ci/macos-runner.mjs"]);
+const macosRunnerInputs = new Set([
+  ".github/workflows/ci-macos-runner.yml",
+  "scripts/ci/macos-runner.mjs",
+  "scripts/ci/maintainer-mac.mjs",
+  "scripts/ci/run-maintainer-mac.sh",
+]);
 const platformWorkflowInputs = /^(\.github\/workflows\/ci-platform\.yml|scripts\/ci\/smoke-platform\.mjs)$/;
-const windowsRuntimeInputs =
-  /^(packages\/host-service\/|apps\/cli\/|apps\/desktop\/(src\/main\/|scripts\/)|apps\/host\/src\/(storage\/|terminal|config\.ts$|main\.ts$|maintenance\.ts$|agent-software\.ts$)|scripts\/npm\/|pnpm-lock\.yaml$)/;
+const windowsRuntimeInputs = [
+  /^scripts\/ci\/smoke-windows-cli\.mjs$/,
+  /^packages\/client\/src\/host-client\./,
+  /^(?:packages\/(?:host-service|agents|mcp-client)\/|apps\/cli\/|apps\/desktop\/(?:src\/main\/|scripts\/)|scripts\/npm\/|pnpm-lock\.yaml$)/,
+  /^packages\/core\/src\/(?:worktree(?:-discovery)?|git-clone)\./,
+  /^apps\/host\/src\/(?:agents\/|(?:agent-auth-vault-profiles|agent-software(?:-matrix)?)\.test\.ts$|storage\/|terminal|(?:config|main|maintenance|agent-software)\.ts$)/,
+  /^apps\/host\/src\/(?:application\/library\/native-sync\/|util\/(?:cli-shim|pty-spawn)\.|runtime\/(?:cli-install|doctor)\.)/,
+  /^apps\/host\/src\/application\/(?:agents\/|library\/mcp-(?:health|market|npx|router)\.|worktree(?:-links)?\.|usage\.ts$)/,
+  /^apps\/host\/src\/(?:workspace\/(?:changes|files|worktree|windows-paths|terminal-osc|terminals|pty-holder-daemon)\.|util\/paths\.|runtime\/(?:runtime\.test|manager)\.ts$)/,
+];
 const crossPlatformRiskInputs = /^(apps\/host\/src\/storage\/|pnpm-lock\.yaml$)/;
 const dependencyLockfiles = /^(pnpm-lock\.yaml|native\/computer\/Cargo\.lock)$/;
 const prodH5Inputs =
@@ -27,7 +40,7 @@ const multiHostRuntimeInputs =
 export const developerDocs =
   /^(?:\.agents\/skills\/ramulus-[\w-]+\/(?:SKILL|references\/[\w-]+)\.md|\.claude\/skills\/ramulus-[\w-]+|(?:scripts|native\/computer)\/README(?:\.zh-CN)?\.md)$/;
 const supporting =
-  /^(\.github\/(dependabot\.yml$|codeql\/|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|nightly(-build|-maintenance|-android|-ios)?|codeql|release|package|post-release|release-mobile)\.yml$)|scripts\/(accept-mobile\.ts$|verify\.ts$|doctor-dev\.mjs$)|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-(plan|gate|qualify|status|alert)|smoke-platform|smoke-electron|verify-plan)\.mjs$|infra\/releases-worker\/)/;
+  /^(\.github\/(dependabot\.yml$|codeql\/|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|nightly(-build|-maintenance|-android|-ios)?|codeql|release|package|post-release|release-mobile)\.yml$)|scripts\/(accept-mobile\.ts$|verify\.ts$|doctor-dev\.mjs$)|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-(plan|gate|qualify|status|alert)|smoke-platform|smoke-electron|smoke-windows-cli|verify-plan)\.mjs$|infra\/releases-worker\/)/;
 const sharedMobile =
   /^(apps\/mobile\/(scripts\/(?!build-android\.ts$)|capacitor\.config\.|package\.json$)|scripts\/accept-mobile\.ts$)/;
 const docs =
@@ -157,7 +170,8 @@ export function plan(event, diff, affected = (_commit, codeFiles) => workspaceAf
     crossPlatformOptIn ||
     platformWorkflow ||
     platformRisk ||
-    (event === "pull_request" && (unknown || files.some((file) => windowsRuntimeInputs.test(file))));
+    (event === "pull_request" &&
+      (unknown || files.some((file) => windowsRuntimeInputs.some((pattern) => pattern.test(file)))));
   const platformMacos = manual || crossPlatformOptIn || platformWorkflow || platformRisk || macosRunner;
   const lockfileAudit = files.some((file) => dependencyLockfiles.test(file));
   const npmAudit = files.includes("pnpm-lock.yaml");

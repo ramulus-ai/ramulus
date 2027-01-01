@@ -2,9 +2,8 @@
 .conv {
   --ease-expo: cubic-bezier(0.16, 1, 0.3, 1);
   --ease-soft: cubic-bezier(0.22, 1, 0.36, 1);
-  --ease-ink: cubic-bezier(0.22, 0.61, 0.36, 1);
   --ease-spring: cubic-bezier(0.22, 1.25, 0.36, 1);
-  --motion-stream-ink: var(--motion-overlay);
+  --motion-stream-ink: var(--motion-sheet);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -19,6 +18,11 @@
   display: flex;
   flex-direction: column;
   overflow: clip;
+}
+/* A short thread has no way to scroll its first message out from under a recovery notice. */
+.conv .scroll-stage[data-scroll-top="false"][data-scroll-bottom="false"] > .conv-history-recovery.thread-cache-banner {
+  top: auto;
+  bottom: 10px;
 }
 .conv-swr-bar {
   position: absolute;
@@ -97,6 +101,12 @@
   scrollbar-width: thin;
   scrollbar-color: color-mix(in oklab, var(--text) 18%, transparent) transparent;
 }
+/* The two spacers belong to the scroller's pseudo-elements. Stop their
+   changing heights from invalidating every message when a split folds. */
+.conv .scroll > .col {
+  --thread-preview-space: initial;
+  --thread-preview-floor: initial;
+}
 /* Keep the last preview edge in the scroll range even between the DOM
    removal and ResizeObserver delivery. This box never sizes the column. */
 .conv .scroll[data-pin="latest"][data-hold-preview]::before {
@@ -170,7 +180,7 @@
     opacity: 1;
   }
 }
-/* Stagger the content on cold-load reveal without moving the measured row. */
+/* Stagger cold-load content with opacity only so the measured reading position stays visually still. */
 .col[data-reveal="fade"] .thread-vrow[data-tail-reveal] > * {
   animation: thread-tail-settle 220ms var(--ease-expo) both;
 }
@@ -188,10 +198,10 @@
 }
 @keyframes thread-tail-settle {
   from {
-    transform: translate3d(0, 6px, 0);
+    opacity: 0.01;
   }
   to {
-    transform: none;
+    opacity: 1;
   }
 }
 /* Pure-opacity unveil for prepended history rows (zero translateY so reading anchor never appears to shift). */
@@ -224,6 +234,24 @@
   height: 1px;
   background: var(--hairline);
 }
+/* Keep a native child's parent, role and sibling controls on a single rail.
+   The parent label yields first. Extra controls can scroll in very narrow panes. */
+.conv-lineage[data-native-subagent] {
+  flex-wrap: nowrap;
+  justify-content: flex-start;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.conv-lineage[data-native-subagent] .conv-lineage-chip {
+  min-width: 7em;
+}
+.conv-lineage[data-native-subagent] .conv-lineage-meta,
+.conv-lineage[data-native-subagent] .conv-lineage-stepper {
+  flex: none;
+}
+.conv-lineage[data-native-subagent] .conv-lineage-meta {
+  max-width: 30%;
+}
 .conv-lineage-chip {
   min-height: 24px;
   max-width: 100%;
@@ -243,6 +271,9 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.conv-lineage-short {
+  display: none;
 }
 .conv-lineage-chip:active {
   transform: scale(0.97);
@@ -481,9 +512,24 @@
 .collapsible[data-open="true"][data-settled="true"] > .collapsible-inner {
   overflow: visible;
 }
-.tail-collapse > .collapsible-inner,
-.peek-collapse > .collapsible-inner {
+/* The preview contracts at the same pace that the log takes its place. */
+.step-collapse {
+  transition:
+    grid-template-rows var(--motion-sheet) var(--ease-theme),
+    opacity var(--motion-overlay) var(--ease-standard);
+}
+.step-collapse > .collapsible-inner {
   transform: none;
+  transition: none;
+}
+/* Swap the running preview and its full detail on the same frame. Delaying
+   either track leaves a dip between the outgoing and incoming heights. */
+@starting-style {
+  :is(.tail-collapse, .peek-collapse)[data-open="true"],
+  .step-collapse[data-open="true"]:not([data-settled]) {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
 }
 .fork-marker {
   display: flex;
@@ -582,7 +628,7 @@
 }
 .m.user[data-fresh="true"] > .bubble,
 .m.user[data-fresh="true"] > .message-materials {
-  animation: bubble-send-in 280ms var(--ease-soft) both;
+  animation: bubble-send-in var(--motion-sheet) var(--ease-standard) both;
 }
 .m.user[data-optimistic="true"] > .bubble,
 .m.user[data-optimistic="true"] > .message-materials {
@@ -590,8 +636,8 @@
 }
 @keyframes bubble-send-in {
   from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.985);
+    opacity: 0.65;
+    transform: translateY(10px) scale(0.985);
   }
   to {
     opacity: 1;
@@ -822,7 +868,7 @@ a.inline-material.is-entity:active {
 }
 .inline-material .im-status-dot[data-tone="run"] {
   background: var(--status-running);
-  animation: rm-entity-pulse var(--motion-activity) ease-in-out infinite;
+  animation: var(--live-animation, rm-entity-pulse var(--motion-activity) ease-in-out infinite);
 }
 .inline-material .im-status-dot[data-tone="ok"] {
   background: var(--status-accepted);
@@ -1318,6 +1364,17 @@ button.inline-material:active {
   width: 64px;
   height: 64px;
 }
+@media (prefers-reduced-motion: no-preference) {
+  .draft-materials > .draft-material:not([data-pulsed="true"], .companion-stage-ctx-chip) {
+    animation: material-in var(--motion-overlay) var(--ease-spring);
+  }
+}
+@keyframes material-in {
+  from {
+    opacity: 0.4;
+    transform: translateY(5px) scale(0.94);
+  }
+}
 .draft-image-open {
   position: relative;
   display: block;
@@ -1639,9 +1696,9 @@ button.inline-material:active {
   .m.prose > .turn-foot {
     transition: opacity var(--motion-feedback) var(--ease-standard);
   }
-}
-.turn-foot[data-fresh-foot="true"] {
-  animation: turn-foot-in 240ms var(--ease-soft) both;
+  .md:not([data-streaming="true"]) ~ .turn-foot[data-fresh-foot="true"] {
+    animation: turn-foot-in var(--motion-overlay) var(--ease-standard);
+  }
 }
 @keyframes turn-foot-in {
   from {
@@ -1811,6 +1868,13 @@ button.inline-material:active {
     height: 16px;
   }
 }
+/* A line wrap changes the height of the row, not the styles of every
+   paragraph and rich block inside it. */
+@property --reply-height {
+  syntax: "<length>";
+  inherits: false;
+  initial-value: 0px;
+}
 /* An answer uses the full column like the activity, plan and cards around it; the document-page
    `.prose` measure would otherwise leave its right edge short of theirs. */
 .m.prose {
@@ -1818,8 +1882,35 @@ button.inline-material:active {
   max-width: 100%;
   contain: layout style;
 }
+@media (prefers-reduced-motion: no-preference) {
+  .scroll[data-pin="latest"] .m.prose[data-line-wrap]:not(:focus-within) {
+    max-height: var(--reply-height);
+    /* Let the leading glyph fade into the existing gap as the row grows. */
+    overflow-y: clip;
+    overflow-clip-margin: 0.85em;
+  }
+  /* The action strip replaces the live strip in one frame. Only the
+     Markdown height glides. Leave extra cards and multi-row footers free. */
+  .scroll[data-pin="latest"] .m.prose[data-line-wrap][data-has-foot]:not(:focus-within) {
+    max-height: none;
+  }
+  .scroll[data-pin="latest"]
+    .m.prose[data-line-wrap]:has(> .md + .turn-foot > .msg-acts:only-child):not(:focus-within) {
+    max-height: calc(var(--reply-height) + var(--thread-live-height, 28px) + 4px);
+  }
+  .scroll[data-pin="latest"] .m.prose[data-line-wrap="glide"]:not(:focus-within) {
+    transition: --reply-height var(--motion-surface) var(--ease-standard);
+  }
+  .scroll[data-pin="latest"] .prose-a > .md-block-enter[data-flow-text]:not(:first-child) {
+    --md-entry-opacity: 0;
+    animation-timing-function: var(--ease-theme);
+  }
+  .m.prose[data-stream-start="true"] > .prose-a {
+    align-self: start;
+  }
+}
 .m.prose[data-fresh="true"]:not([data-streaming="true"]) {
-  animation: md-block-in 260ms var(--ease-expo) both;
+  animation: md-block-in var(--motion-sheet) var(--ease-standard) both;
 }
 .prose-a {
   font-family: var(--font-prose);
@@ -1874,6 +1965,13 @@ button.inline-material:active {
 .prose-a ul,
 .prose-a ol {
   padding-left: 22px;
+}
+.md .md-task-mark {
+  font-family: var(--font-mono);
+  white-space: pre;
+}
+.md ul > li:has(> .md-task-mark:first-child, > p:first-child > .md-task-mark:first-child) {
+  list-style: none;
 }
 .prose-a li + li {
   margin-top: 4px;
@@ -1988,20 +2086,21 @@ button.inline-material:active {
 }
 @keyframes md-block-in {
   from {
-    opacity: 0.55;
+    opacity: var(--md-entry-opacity, 0.55);
   }
   to {
     opacity: 1;
   }
 }
-/* Cursorless soft ink-bloom reveal across newly streamed text slices and inline elements. */
+/* Let the last few glyphs settle in place without moving the baseline or
+   blurring earlier text. The opacity ramp is shared by plain and rich runs. */
 .stream-ink,
 .stream-ink-el {
-  animation: stream-ink-in var(--motion-stream-ink, var(--motion-overlay)) var(--ease-ink, var(--ease-standard));
+  animation: stream-ink-in var(--motion-stream-ink, var(--motion-overlay)) var(--ease-standard);
 }
 @keyframes stream-ink-in {
   from {
-    opacity: 0.48;
+    opacity: 0.18;
   }
   to {
     opacity: 1;
@@ -2268,17 +2367,16 @@ button.compact-pill:active {
 }
 
 .m.tight[data-fresh="true"]:not(.turn-group) {
-  animation: act-row-in 240ms var(--ease-soft) both;
+  animation: act-row-in var(--motion-sheet) var(--ease-soft) both;
 }
-/* A second step promotes the already visible first row into a group.
-   Only its heading is new. Keep the existing log at full opacity. */
-.turn-group[data-fresh="true"] > .work-head {
-  animation: fold-settle 260ms var(--ease-soft) both;
+/* A new summary replaces one row in place. Keep its full height from the first frame. */
+.turn-group[data-fresh="true"]:where(:not([data-work-summary])) > .work-head {
+  animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
 }
 @keyframes act-row-in {
   from {
-    opacity: 0;
-    transform: translateY(3px);
+    opacity: 0.35;
+    transform: translateY(2px);
   }
   to {
     opacity: 1;
@@ -2287,8 +2385,7 @@ button.compact-pill:active {
 }
 @keyframes fold-settle {
   from {
-    opacity: 0;
-    transform: translateY(-2px);
+    opacity: 0.25;
   }
   to {
     opacity: 1;
@@ -2339,11 +2436,70 @@ button.compact-pill:active {
   color: var(--text);
   background: color-mix(in oklab, var(--text) 3.5%, transparent);
 }
+.turn-group[data-active="true"][data-open="true"] > .work-head {
+  background: color-mix(in oklab, var(--status-running) 4%, transparent);
+}
+@media (hover: hover) and (pointer: fine) {
+  .turn-group[data-active="true"][data-open="true"] > .work-head:hover {
+    background: color-mix(in oklab, var(--status-running) 7%, transparent);
+  }
+}
+.work-head .act-ico,
+.work-head .work-dur {
+  transition: color var(--motion-overlay) var(--ease-standard);
+}
 /* Clip a single track. Keep the images and text at full size and move the
    header gap with the body so neither edge jumps on a direction change. */
 .turn-group > .act-collapse {
   opacity: 1;
-  transition: grid-template-rows var(--motion-sheet) var(--ease-theme);
+  transition:
+    grid-template-rows var(--motion-sheet) var(--ease-theme),
+    opacity var(--motion-overlay) var(--ease-standard);
+}
+.turn-group > .proc-auto-closing {
+  opacity: 0;
+  transition-timing-function: var(--ease-theme), var(--ease-theme);
+}
+/* The answer keeps its own layout. Outgoing rows paint above the new
+   history without expanding the scrollable area or handling input. */
+.turn-group > .work-exit {
+  opacity: 1;
+  pointer-events: none;
+}
+.work-exit-rows {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  user-select: none;
+}
+.work-exit-rows[data-pinned] {
+  mask-image: linear-gradient(transparent var(--work-cover), #000 calc(var(--work-cover) + 1lh));
+  mask-size: 100% calc(100% + var(--work-cover));
+  mask-repeat: no-repeat;
+}
+.work-exit[data-replaces-text] .work-exit-rows > :first-child {
+  animation: work-fade-out var(--motion-feedback) var(--ease-theme) both;
+}
+@keyframes work-fade-out {
+  to {
+    opacity: 0;
+    translate: 0 -4px;
+  }
+}
+/* If a paragraph led the run, wait for its first line to clear the title. */
+.turn-group:has(> .work-exit[data-replaces-text]) > .work-head {
+  animation: work-title-in var(--motion-sheet) var(--ease-standard) both;
+}
+@keyframes work-title-in {
+  0%,
+  35% {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .turn-group[data-work-summary][data-fresh] > .work-head :is(.work-dur, .work-digest) {
+    animation: fold-settle var(--motion-sheet) var(--ease-standard) both;
+  }
 }
 .turn-group > .act-collapse:not([data-settled]) {
   overflow: clip;
@@ -2446,7 +2602,7 @@ button.compact-pill:active {
   max-width: 100%;
 }
 .think-wrap[data-fresh="true"] {
-  animation: act-row-in 220ms var(--ease-soft) both;
+  animation: act-row-in var(--motion-sheet) var(--ease-soft) both;
 }
 :root[data-pointer="coarse"] {
   --thread-hit-size: 44px;
@@ -2471,16 +2627,83 @@ button.compact-pill:active {
 }
 .tool-wrap[data-fresh="true"],
 .tool-diff[data-fresh="true"] {
-  animation: tool-row-in 220ms var(--ease-soft) both;
+  animation: act-row-in var(--motion-sheet) var(--ease-soft) both;
 }
-@keyframes tool-row-in {
+/* Open a single line of space under new steps. The previous row doesn't
+   fade again when a second call promotes it into a group. Keep output,
+   attachments, expanded rows and historical groups at their natural size. */
+@media (prefers-reduced-motion: no-preference) {
+  .m.prose[data-stream-start="true"],
+  .proc-body > :is(.tool-wrap, .think-wrap)[data-fresh="true"]:has(> button:only-child),
+  .m.tight[data-fresh="true"]:not(.turn-group):has(> :is(.tool-wrap, .act-line):only-child) {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr);
+    animation: step-arrive var(--motion-sheet) var(--ease-theme);
+  }
+  .m.prose[data-stream-start="true"] {
+    animation: stream-start var(--motion-overlay) var(--ease-theme);
+  }
+  /* Only the transition from one live row to an automatically open group moves the first row. */
+  .turn-group[data-promoting] > .work-head {
+    animation: group-arrive var(--motion-sheet) var(--ease-theme);
+  }
+  .turn-group[data-promoting] .proc-body {
+    animation: group-indent var(--motion-sheet) var(--ease-theme);
+  }
+  .turn-group:not([data-work-summary]):has(> .proc-auto-closing) > .work-head :is(.act-ico, .work-digest) {
+    animation: fold-settle var(--motion-sheet) var(--ease-standard);
+  }
+}
+/* Let the Markdown ink own opacity. The row just makes room for it. */
+@keyframes stream-start {
   from {
-    opacity: 0;
-    transform: translateY(3px);
+    grid-template-rows: minmax(0, 0fr);
+    margin-bottom: 0;
+    overflow-y: clip;
   }
   to {
+    grid-template-rows: minmax(0, 1fr);
+    overflow-y: clip;
+  }
+}
+@keyframes step-arrive {
+  from {
+    grid-template-rows: minmax(0, 0fr);
+    margin-bottom: 0;
+    overflow-y: clip;
+    opacity: 0;
+  }
+  36% {
+    opacity: 0.06;
+  }
+  to {
+    grid-template-rows: minmax(0, 1fr);
+    overflow-y: clip;
     opacity: 1;
-    transform: none;
+  }
+}
+@keyframes group-indent {
+  from {
+    margin-block: 0;
+    gap: 0;
+    transform: translateX(-22px);
+    border-color: transparent;
+  }
+}
+@keyframes group-arrive {
+  from {
+    min-height: 0;
+    padding-block: 0;
+    height: 0;
+    overflow-y: clip;
+    opacity: 0;
+  }
+  to {
+    min-height: 0;
+    height: 32px;
+    overflow-y: clip;
+    opacity: 1;
   }
 }
 .tool-row-shell {
@@ -2489,12 +2712,34 @@ button.compact-pill:active {
   align-items: center;
   min-width: 0;
 }
+/* Match the reserved row to a folded tool even at large text scales.
+   Leave room for the line box's fractional ascent and descent. */
+.proc-pending,
 .tool {
+  min-height: max(28px, calc(1.5 * var(--text-meta)));
+}
+/* The summary replaces a standalone step in place. Nested steps stay compact. */
+.m.tight > .tool-wrap > .tool,
+.m.tight:not(.turn-group) > .act-line {
+  min-height: max(32px, calc(1.5 * var(--text-meta)));
+}
+.proc-pending {
   display: flex;
   align-items: center;
   gap: 8px;
-  min-height: 28px;
+  padding-left: 24px;
+}
+.proc-pending[data-verb]::before {
+  content: attr(data-verb);
+  flex: none;
+  color: var(--text);
+  font: 500 var(--text-meta) var(--font-sans);
+}
+.tool {
   font-size: var(--text-meta);
+  display: flex;
+  align-items: center;
+  gap: 8px;
   flex: none;
   width: calc(100% + 14px);
   min-width: 0;
@@ -2503,8 +2748,8 @@ button.compact-pill:active {
   margin: 0 -7px;
   text-align: left;
   transition:
-    background 220ms var(--ease-standard),
-    box-shadow 220ms var(--ease-standard),
+    background var(--motion-sheet) var(--ease-standard),
+    box-shadow var(--motion-sheet) var(--ease-standard),
     transform var(--motion-feedback) var(--ease-standard);
 }
 @media (hover: hover) and (pointer: fine) {
@@ -2516,8 +2761,8 @@ button.compact-pill:active {
   transform: scale(0.994);
 }
 .tool[data-status="running"] {
-  background: color-mix(in oklab, var(--status-running) 5.5%, transparent);
-  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--status-running) 12%, transparent);
+  background: color-mix(in oklab, var(--status-running) 4%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in oklab, var(--status-running) 7%, transparent);
 }
 @media (hover: hover) and (pointer: fine) {
   .tool[data-status="running"]:hover {
@@ -2561,15 +2806,19 @@ button.compact-pill:active {
   font-weight: 500;
   flex: none;
 }
+.proc-pending,
 .tool .tg {
   font: var(--text-caption) var(--font-mono);
   color: var(--secondary);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1 1 auto;
   min-width: 0;
 }
+.tool .tg {
+  flex: 1 1 auto;
+}
+.proc-pending.is-cmd,
 .tool .tg.is-cmd {
   color: var(--text);
 }
@@ -2611,17 +2860,15 @@ button.compact-pill:active {
 .tool-background[data-live="true"] {
   color: var(--status-running);
 }
-.tool .tm {
+.tool .tool-status {
   font: var(--text-caption) var(--font-mono);
   font-variant-numeric: tabular-nums;
+  white-space: nowrap;
   color: var(--secondary);
   flex: none;
   margin-left: auto;
 }
-.tool .tm.ok {
-  color: var(--status-accepted);
-}
-.tool .tm.bad {
+.tool .tool-status.bad {
   color: var(--status-error);
   font-weight: 500;
 }
@@ -2778,7 +3025,7 @@ button.compact-pill:active {
   background: color-mix(in oklab, var(--status-running) 12%, transparent);
 }
 .cm-row .cm-head-diff,
-.cm-row .tm {
+.cm-row .tool-status {
   margin-left: 0;
 }
 .cm-live-peek {
@@ -3672,26 +3919,20 @@ button.compact-pill:active {
   /* Match the single-line footer including its margins and taller touch actions. */
   min-height: var(--thread-live-height, 28px);
 }
-/* The virtual row wrappers keep adjacent margins from collapsing. Count the
-   preceding message's bottom margin toward the live strip's 10px gap, just
-   as in a short thread, so the reply footer can take over in place. */
-.thread-vrow:has(> .m.prose) + .thread-vrow > .live {
+/* A new reply starts at zero height and zero margin. Keep the previous
+   message's spacing through that handoff, including the separate flow
+   roots around virtual messages and the wrapper around activity steps. */
+.m + .live,
+.col > div:has(> .m.tight) + .live,
+.thread-vrow:has(> .m, > div > .m.tight) + .thread-vrow > .live {
   margin-top: 0;
-}
-.thread-vrow:has(> .turn-group) + .thread-vrow > .live {
-  margin-top: 4px;
 }
 .live b {
   color: var(--text);
   font-weight: 500;
 }
-/* Living execution stage: persistent orbital presence mark, gentle icon crossfade,
-   quiet activity ticker, silk-soft luminance sweep and smooth log-tail disclosure.
-   Offset -4.5px so the 24px halo/beacon centers on the same 7.5px spine as `.act-ico`,
-   `.act-body`, `.proc-body`, `.think-peek` and `.activity-stack` connectors.
-   Under reduced motion, loops pause while keeping crisp static/color state feedback. */
+/* Center the 24px status icon slot on the activity spine at 7.5px. */
 .live-mark {
-  position: relative;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -3701,16 +3942,12 @@ button.compact-pill:active {
   flex: none;
   color: var(--status-running);
 }
-.live-ti-swap {
-  position: relative;
-  z-index: 1;
-  display: inline-grid;
-  place-items: center;
-  animation: live-icon-fade 220ms var(--ease-soft) both;
+.live-glyph {
+  display: grid;
 }
 @keyframes live-icon-fade {
   from {
-    opacity: 0;
+    opacity: 0.45;
     transform: scale(0.96);
   }
   to {
@@ -3718,51 +3955,34 @@ button.compact-pill:active {
     transform: scale(1);
   }
 }
-.live-halo {
-  position: absolute;
-  inset: 0;
-  border-radius: 50%;
-  background: color-mix(in oklab, var(--status-running) 11%, transparent);
-  pointer-events: none;
-}
-.live-ti {
-  position: relative;
-  z-index: 1;
-}
-.live-beacon {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 24px;
-  height: 24px;
-  margin-left: -4.5px;
-  flex: none;
-  border-radius: 50%;
-  color: var(--status-attention);
-  background: color-mix(in oklab, var(--status-attention) 12%, transparent);
-}
 .live .live-activity {
   display: inline-flex;
   align-items: baseline;
   gap: 7px;
-  flex: 0 1 auto;
+  /* Keep the counters at the trailing edge as the current action changes. */
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   white-space: nowrap;
 }
 .live .live-activity > b {
   flex: none;
+  max-width: 100%;
+}
+/* Retire stale nested calls and closing dock content with their owner. */
+.cm-wrap:not([data-status="running"]),
+section[data-activity="closing"] {
+  --live-animation: none;
 }
 /* A cached tool or reasoning row may still carry its last live status. */
-.conv[data-executing="false"] .shine > [data-label],
 .conv[data-executing="false"] .activity-stack[data-live="true"] > .m.tight:not(:last-child)::before {
   display: none;
 }
+.conv[data-executing="false"] .shine,
 .conv[data-executing="false"] .ti.is-live,
 .conv[data-executing="false"] .ti.is-live > .ti-layer,
+.conv[data-executing="false"] .cm-st.is-running::after,
 .conv[data-executing="false"] .tool-ico[data-running="true"]::after,
-.conv[data-executing="false"] .live-halo,
 .conv[data-executing="false"] .todo li.cur .bx-pulse,
 .conv[data-executing="false"] .stopb::before {
   animation: none;
@@ -3786,10 +4006,10 @@ button.compact-pill:active {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex: 0 1 auto;
-  min-width: 0;
-  overflow: hidden;
+  /* Truncate the current action before clipping step counts or diff badges. */
+  flex: none;
   font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
   color: var(--secondary);
   white-space: nowrap;
 }
@@ -3805,30 +4025,20 @@ button.compact-pill:active {
 }
 .live .el {
   flex: none;
+  min-width: 3ch;
+  text-align: end;
   white-space: nowrap;
   color: var(--secondary);
   font-size: var(--text-caption);
   font-variant-numeric: tabular-nums;
   line-height: 16px;
 }
-.live[data-kind="replying"] {
-  gap: 4px;
-  font-size: var(--text-caption);
-}
-.live[data-kind="replying"] b {
-  color: var(--secondary);
-}
+.live[data-s="waiting"] .live-mark,
 .live[data-kind="retrying"] .live-mark {
   color: var(--status-attention);
 }
-.live[data-kind="retrying"] .live-halo {
-  background: color-mix(in oklab, var(--status-attention) 14%, transparent);
-}
 .live[data-kind="retrying"] b {
   color: var(--status-attention);
-}
-.live[data-kind="replying"] .live-halo {
-  display: none;
 }
 @container pane (max-width: 540px) {
   .live-digest,
@@ -3909,43 +4119,45 @@ button.compact-pill:active {
 .ti.is-live {
   contain: strict;
 }
-/* Only move the outer layers. Keep each SVG drawing static. */
+/* Only animate outer layers of active icons. Keep the SVG drawings static. */
 .ti.is-live svg * {
   animation: none;
 }
 @media (prefers-reduced-motion: no-preference) {
   .ti-work.is-live > .ti-chrono-rotor {
-    animation: ti-spin calc(2 * var(--motion-activity)) linear infinite;
+    animation: var(--live-animation, ti-spin calc(2 * var(--motion-activity)) linear infinite);
   }
   .ti-think.is-live > .ti-spark {
-    animation: ti-star-breathe 2.6s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+    animation: var(--live-animation, ti-star-breathe 2.6s cubic-bezier(0.45, 0, 0.55, 1) infinite);
   }
   .ti-think.is-live > .ti-mote-a,
   .ti-think.is-live > .ti-mote-b {
-    animation:
+    animation: var(
+      --live-animation,
       ti-spin 6.4s linear infinite,
-      ti-mote-twinkle calc(2 * var(--motion-activity)) ease-in-out infinite;
+      ti-mote-twinkle calc(2 * var(--motion-activity)) ease-in-out infinite
+    );
   }
   .ti-think.is-live > .ti-mote-b {
     animation-delay: 0s, var(--motion-activity);
   }
   .ti-execute.is-live > .ti-prompt,
   .ti-code.is-live > .ti-prompt {
-    animation: ti-prompt-nudge 1.5s ease-in-out infinite;
+    animation: var(--live-animation, ti-prompt-nudge 1.5s ease-in-out infinite);
   }
   .ti-execute.is-live > .ti-cursor,
   .ti-code.is-live > .ti-cursor {
-    animation: ti-cursor-pulse 1.3s ease-in-out infinite;
+    animation: var(--live-animation, ti-cursor-pulse 1.3s ease-in-out infinite);
   }
   .cm-st.is-running::after {
-    animation: ti-cursor-pulse 1.2s ease-in-out infinite;
+    animation: var(--live-animation, ti-cursor-pulse 1.2s ease-in-out infinite);
   }
   /* Anchor each line to its left edge in the shared 18-unit viewBox. */
   .ti-read.is-live > .ti-scan-1,
   .ti-read.is-live > .ti-scan-2,
   .ti-read.is-live > .ti-scan-3 {
     transform-origin: 34% center;
-    animation: ti-scan-sweep calc(1.5 * var(--motion-activity)) ease-in-out infinite;
+    animation: var(--live-animation, ti-scan-sweep calc(1.5 * var(--motion-activity)) ease-in-out infinite);
   }
   .ti-read.is-live > .ti-scan-2 {
     animation-delay: calc(2 * var(--motion-feedback));
@@ -3957,7 +4169,7 @@ button.compact-pill:active {
   .ti-reply.is-live > .ti-quill-2,
   .ti-reply.is-live > .ti-quill-3 {
     transform-origin: 18% center;
-    animation: ti-scan-sweep 1.45s ease-in-out infinite;
+    animation: var(--live-animation, ti-scan-sweep 1.45s ease-in-out infinite);
   }
   .ti-reply.is-live > .ti-quill-2 {
     animation-delay: var(--motion-overlay);
@@ -3966,24 +4178,24 @@ button.compact-pill:active {
     animation-delay: calc(2 * var(--motion-overlay));
   }
   .ti-search.is-live {
-    animation: ti-lens-sweep 2.4s ease-in-out infinite;
+    animation: var(--live-animation, ti-lens-sweep 2.4s ease-in-out infinite);
   }
   .ti-search.is-live > .ti-lens-dot {
-    animation: ti-mote-twinkle 1.5s ease-in-out infinite;
+    animation: var(--live-animation, ti-mote-twinkle 1.5s ease-in-out infinite);
   }
   .ti-edit.is-live > .ti-nib,
   .ti-write.is-live > .ti-nib {
-    animation: ti-nib-glide 1.75s ease-in-out infinite;
+    animation: var(--live-animation, ti-nib-glide 1.75s ease-in-out infinite);
   }
   .ti-edit.is-live > .ti-inkline,
   .ti-write.is-live > .ti-inkline {
     transform-origin: 16.67% center;
-    animation: ti-ink-draw 1.75s ease-in-out infinite;
+    animation: var(--live-animation, ti-ink-draw 1.75s ease-in-out infinite);
   }
   .ti-fetch.is-live > .ti-wave-1,
   .ti-fetch.is-live > .ti-wave-2 {
     transform-origin: 66.67% 33.33%;
-    animation: ti-wave-ping 1.8s ease-out infinite;
+    animation: var(--live-animation, ti-wave-ping 1.8s ease-out infinite);
   }
   .ti-fetch.is-live > .ti-wave-2 {
     animation-delay: 340ms;
@@ -3991,28 +4203,30 @@ button.compact-pill:active {
   .ti-agent.is-live > .ti-branch {
     stroke-dasharray: 2.2 1.8;
     transform-origin: 29% 42%;
-    animation: ti-dash-flow 1.4s ease-in-out infinite;
+    animation: var(--live-animation, ti-dash-flow 1.4s ease-in-out infinite);
   }
   .ti-agent.is-live > .ti-agent-node {
     transform-origin: 71% 74%;
-    animation: ti-star-breathe 1.8s ease-in-out infinite;
+    animation: var(--live-animation, ti-star-breathe 1.8s ease-in-out infinite);
   }
-  .ti-cluster.is-live > .ti-orbit,
+  .ti-cluster.is-live > .ti-orbit {
+    animation: var(--live-animation, ti-spin calc(4 * var(--motion-activity)) linear infinite);
+  }
   .ti-mcp.is-live > .ti-orbit,
   .ti-other.is-live > .ti-orbit {
-    animation: ti-spin 5.2s linear infinite;
+    animation: var(--live-animation, ti-spin 5.2s linear infinite);
   }
   .ti-cluster.is-live > .ti-core,
   .ti-mcp.is-live > .ti-core,
   .ti-other.is-live > .ti-core {
-    animation: ti-star-breathe calc(2 * var(--motion-activity)) ease-in-out infinite;
+    animation: var(--live-animation, ti-star-breathe calc(2 * var(--motion-activity)) ease-in-out infinite);
   }
   .ti-sending.is-live > .ti-launch {
-    animation: ti-launch-rise 1.45s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+    animation: var(--live-animation, ti-launch-rise 1.45s cubic-bezier(0.45, 0, 0.55, 1) infinite);
   }
   .ti-plan.is-live,
   .ti-waiting.is-live {
-    animation: ti-whole-breathe 2.4s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+    animation: var(--live-animation, ti-whole-breathe 2.4s cubic-bezier(0.45, 0, 0.55, 1) infinite);
   }
   [data-tab-hidden="true"] .ti.is-live,
   [data-tab-hidden="true"] .ti.is-live *,
@@ -4160,7 +4374,7 @@ button.compact-pill:active {
     opacity: 1;
   }
 }
-.tool .tm.run {
+.tool .tool-status.run {
   color: var(--status-running);
 }
 .tool-tail {
@@ -4181,12 +4395,12 @@ button.compact-pill:active {
   white-space: pre;
 }
 @media (prefers-reduced-motion: no-preference) {
-  .live-halo {
-    animation: live-halo-breathe 4.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+  .live[data-s="running"] .live-glyph {
+    animation: live-icon-fade var(--motion-overlay) var(--ease-standard);
   }
-  .live .live-activity,
+  .live[data-s="running"] .live-activity > b,
   .live-digest {
-    animation: live-activity-fade var(--motion-overlay) var(--ease-soft) both;
+    animation: live-activity-fade var(--motion-overlay) var(--ease-standard);
   }
   /* GPU-composited traveling light pulse gliding down the 1px activity spine (zero background-position repaint). */
   .activity-stack[data-live="true"] > .m.tight:not(:last-child)::before {
@@ -4205,13 +4419,14 @@ button.compact-pill:active {
       color-mix(in oklab, var(--status-running) 72%, var(--brand-accent)) 50%,
       transparent 100%
     );
-    animation: spine-pulse 2.2s cubic-bezier(0.45, 0, 0.55, 1) infinite;
+    opacity: 0;
+    animation: var(--live-animation, spine-pulse 2.2s cubic-bezier(0.45, 0, 0.55, 1) infinite);
   }
   .tool-ico[data-running="true"]::after {
-    animation: running-dot-pulse 1.8s ease-in-out infinite;
+    animation: var(--live-animation, running-dot-pulse 1.8s ease-in-out infinite);
   }
-  .todo li.cur .bx-pulse {
-    animation: running-dot-pulse 1.8s ease-in-out infinite;
+  .plan-dock[data-executing="true"] .todo li.cur .bx-pulse {
+    animation: var(--live-animation, running-dot-pulse 1.8s ease-in-out infinite);
   }
   /* A burst can replace every line of the preview at once. Keep the
      retained log readable and accent only its newest line. */
@@ -4228,20 +4443,9 @@ button.compact-pill:active {
     transform: translateY(-1.5px) rotate(2.5deg) scale(1.05);
   }
 }
-@keyframes live-halo-breathe {
-  0%,
-  100% {
-    transform: scale(0.97);
-    opacity: 0.7;
-  }
-  50% {
-    transform: scale(1.02);
-    opacity: 1;
-  }
-}
 @keyframes live-activity-fade {
   from {
-    opacity: 0.3;
+    opacity: 0.62;
   }
   to {
     opacity: 1;
@@ -4481,7 +4685,8 @@ button.compact-pill:active {
 }
 .jump-dock[data-visible="true"] > .jump-target {
   opacity: 1;
-  visibility: visible;
+  /* Inactive tabs hide before content-visibility skips their layout. */
+  visibility: inherit;
   pointer-events: auto;
   transform: none;
   transition-delay: 0s;
@@ -4525,6 +4730,7 @@ button.compact-pill:active {
 .jump-caption {
   overflow: hidden;
   text-overflow: ellipsis;
+  font-variant-numeric: tabular-nums;
 }
 .jump.is-att .jump-pulse {
   background: var(--status-attention);
@@ -4563,10 +4769,10 @@ button.compact-pill:active {
     animation: running-dot-pulse 1.8s ease-in-out 2;
   }
   .jump-dock[data-visible="true"] .jump.is-live .jump-pulse {
-    animation: running-dot-pulse 1.8s ease-in-out infinite;
+    animation: var(--live-animation, running-dot-pulse 1.8s ease-in-out infinite);
   }
   .jump-dock[data-visible="true"] .jump.is-live .i {
-    animation: jump-arrow-bob var(--motion-activity) ease-in-out infinite;
+    animation: var(--live-animation, jump-arrow-bob var(--motion-activity) ease-in-out infinite);
   }
 }
 @keyframes jump-arrow-bob {
@@ -4708,7 +4914,7 @@ button.compact-pill:active {
   flex: none;
   transition: transform var(--motion-feedback) var(--ease-standard);
 }
-@media (hover: hover) and (prefers-reduced-motion: no-preference) {
+@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   .q-placeholder:hover .q-wait {
     transform: translateY(2px);
   }
@@ -4809,7 +5015,7 @@ button.compact-pill:active {
 :root[data-pointer="coarse"] .q-answered-sum {
   min-height: 44px;
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .q-answered[data-compact] .q-answered-sum:hover {
     background: var(--hover-strong);
   }
@@ -4842,10 +5048,12 @@ button.compact-pill:active {
     transform: none;
   }
 }
-/* Goal and Plan share one outline above the composer. Keep a stable inset while
-   the compact capsule grows so both rows travel together during its morph. */
+/* Land the shelf on the flat top edge of the editor. Reserve the resting
+   capsule's extra inset throughout expansion so the rows stay aligned. */
 .dock-in {
-  --shelf-inset: calc(var(--radius-composer) - var(--radius-menu));
+  --shelf-inset: var(--radius-composer);
+  --shelf-bg: color-mix(in oklab, var(--glass-composer) 90%, var(--sidebar));
+  --shelf-border: color-mix(in oklab, var(--stage-border) 75%, transparent);
   --shelf-row: 36px;
   --shelf-action: 28px;
   --shelf-button: 28px;
@@ -4853,7 +5061,11 @@ button.compact-pill:active {
   --shelf-gap: 7px;
 }
 .dock-in:has(> .composer[data-compact="auto"]) {
-  --shelf-inset: 16px;
+  --shelf-inset: calc(var(--radius-composer) + var(--space-2));
+}
+:root:not([data-stage-glass="off"]) .dock-in {
+  --shelf-bg: var(--glass-composer);
+  --shelf-border: var(--stage-border);
 }
 /* Compact the two summaries together while keeping the editor and checklist
    on their own reading scales. The shell tracks touch even on hybrid tablets. */
@@ -4861,15 +5073,13 @@ button.compact-pill:active {
   --shelf-row: 28px;
   --shelf-action: 44px;
   --shelf-button: 24px;
+  --shelf-action-gap: 0px;
+  --shelf-clear-shift: calc((var(--shelf-action) - var(--shelf-button)) / 2);
   --shelf-gap: 5px;
   --shelf-font: calc((var(--text-meta) + var(--text-caption)) / 2);
   --shelf-start: 8px;
   --shelf-end: 3px;
   --shelf-label-gap: 8px;
-  --shelf-inset: 16px;
-  &:has(> .composer[data-compact="auto"]) {
-    --shelf-inset: 20px;
-  }
 
   /* Follow the composer toolbar as its horizontal padding contracts. */
   @container pane (max-width: 760px) {
@@ -4896,9 +5106,14 @@ button.compact-pill:active {
     height: 18px;
     margin-inline-end: calc(var(--shelf-label-gap) - var(--shelf-gap));
   }
-  & :is(.goal-summary .goal-mark .i, .goal-toggle .i, .plan-dock-chev) {
+  & :is(.goal-mark .i, .goal-icon-btn .i, .plan-dock-chev) {
     width: 1em;
     height: 1em;
+  }
+  /* The shelf supplies a 44px hit area independently of the icon's visual size. */
+  & .goal-copy {
+    min-width: var(--shelf-button);
+    min-height: var(--shelf-button);
   }
   /* The list glyph sits slightly below the center of its viewBox. */
   & .plan-dock .plan-dock-ico {
@@ -4919,8 +5134,34 @@ button.compact-pill:active {
     text-align: center;
     background: transparent;
   }
-  /* Center the readings in one column. Let a lone row use its full
-     width, and keep the Plan hit area intact above the composer's rim. */
+  /* The first action's hit padding already separates its icon from the timer. */
+  & .goal-timer:has(+ .goal-icon-acts:not(:empty)) {
+    margin-inline-end: calc(-1 * var(--shelf-gap));
+  }
+  /* Keep the two 44px targets side by side. Move Clear to the inner edge
+     of its target and leave 4px between the two 24px buttons. */
+  @container goal (max-width: 680px) {
+    & .goal-timer {
+      min-inline-size: 0;
+    }
+    & .goal-icon-btn .i {
+      width: var(--icon-sm);
+      height: var(--icon-sm);
+    }
+    & .goal-icon-btn:has(+ [data-goal-action="clear"]) {
+      --button-shift: calc(var(--shelf-clear-shift) - 4px);
+    }
+    & .goal-icon-btn + [data-goal-action="clear"] {
+      --button-shift: calc(-1 * var(--shelf-clear-shift));
+    }
+  }
+  @container plan-dock (max-width: 680px) {
+    & .goal-dock:has(.goal-icon-btn + [data-goal-action="clear"]) + .plan-dock .plan-dock-chev-slot {
+      position: relative;
+      inset-inline-end: var(--shelf-clear-shift);
+    }
+  }
+  /* Center the readings in one column and keep the Plan hit area intact. */
   & .goal-dock:has(+ .plan-dock) .goal-timer,
   & .goal-dock + .plan-dock .plan-dock-count {
     min-inline-size: 3.75em;
@@ -4949,9 +5190,6 @@ button.compact-pill:active {
   --shelf-end: 6px;
   --shelf-label-gap: 9px;
 }
-.dock-in > :is(.goal-dock[data-state], .plan-dock) {
-  font-size: var(--shelf-font, var(--text-nav));
-}
 /* Only the first row can extend into free space above the dock. Otherwise
    clip the hit padding to protect the queue, questions or Goal above it. */
 .dock-in > :is(.goal-dock[data-state], .plan-dock):first-child {
@@ -4960,6 +5198,9 @@ button.compact-pill:active {
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head) {
   position: relative;
 }
+.dock-in .goal-icon-btn {
+  inset-inline-start: var(--button-shift, 0px);
+}
 .dock-in :is(.goal-summary, .goal-icon-btn, .plan-dock-head)::after {
   content: "";
   position: absolute;
@@ -4967,51 +5208,58 @@ button.compact-pill:active {
   height: var(--shelf-action);
 }
 .dock-in .goal-icon-btn::after {
-  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2);
+  width: var(--shelf-action);
+  inset-inline: calc((var(--shelf-button) - var(--shelf-action)) / 2 - var(--button-shift, 0px)) auto;
   bottom: calc((var(--shelf-button) - var(--shelf-row)) / 2);
 }
-/* A resting capsule has 36px controls. Limit their upper hit padding to its
-   4px inset so tapping the bottom of the summary cannot stop a running turn. */
-.dock-in > :is(.goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
-  & :is(.send, .stopb)::after,
+/* Keep the resting capsule's hit padding within its 4px inset so it can't
+   intercept taps along the bottom of Goal or Plan. */
+.dock-in > :is(.queue-strip, .goal-dock, .plan-dock) + .composer[data-compact="auto"]:not([data-expanded]) .cbar {
+  & :is(.voice-btn, .send, .stopb)::after,
   & .chip.icon[data-composer-add]::before {
     top: -4px;
   }
 }
-/* Keep both rows tucked just inside the editor corners without overlapping
-   the translucent fill. The compact capsule has its own horizontal inset. */
-.dock-in:has(> [data-activity] + .composer) > [data-activity] {
-  --shelf-inset: calc(var(--space-5) - var(--space-1));
-  --shelf-bg: color-mix(in oklab, var(--glass-composer) 90%, var(--sidebar));
+/* The queue, live activity and /goal preview can each arrive or leave
+   independently. Join only adjacent rows, leaving notices and recovery
+   controls outside the outline. Each row paints its own area exactly once. */
+.dock-in > :is(.queue-strip, .goal-dock, .plan-dock) {
+  margin-inline: var(--shelf-inset);
+
+  &:has(+ :is(.goal-dock, .plan-dock, .composer)) {
+    margin-bottom: 0;
+    border-bottom: 0;
+    border-end-start-radius: 0;
+    border-end-end-radius: 0;
+  }
+
+  & + :is(.goal-dock, .plan-dock) {
+    /* Fade the activity body only. Fading the whole section would break
+       both side borders while the row is still collapsing or opening. */
+    opacity: 1;
+    border-top: 0;
+    border-start-start-radius: 0;
+    border-start-end-radius: 0;
+
+    &::before {
+      content: "";
+      position: absolute;
+      inset: 0 var(--space-3) auto;
+      border-top: 1px solid var(--hairline);
+      pointer-events: none;
+    }
+  }
+}
+.dock-in > :is(.goal-dock, .plan-dock) {
   --goal-bg: var(--shelf-bg);
   --plan-bg: var(--shelf-bg);
-  border-color: color-mix(in oklab, var(--stage-border) 75%, transparent);
+  border-color: var(--shelf-border);
+  font-size: var(--shelf-font, var(--text-nav));
 
   & :is(.goal-title, .goal-timer, .goal-count),
   &:not([data-complete]) :is(.plan-dock-step, .plan-dock-count) {
     color: var(--draft-label, var(--secondary));
   }
-}
-.dock-in:has(> [data-activity] + .composer[data-compact="auto"]) > [data-activity] {
-  --shelf-inset: var(--space-5);
-}
-.dock-in > :is(.goal-dock, .plan-dock):has(+ .composer),
-.dock-in > .goal-dock:has(+ .plan-dock) {
-  margin: 0 var(--shelf-inset);
-  border-bottom: 0;
-  border-radius: var(--radius-menu) var(--radius-menu) 0 0;
-}
-.dock-in > .goal-dock + .plan-dock {
-  margin-inline: var(--shelf-inset);
-  border-top: 0;
-  border-start-start-radius: 0;
-  border-start-end-radius: 0;
-}
-.dock-in > .goal-dock + .plan-dock::before {
-  content: "";
-  position: absolute;
-  inset: 0 12px auto;
-  border-top: 1px solid var(--hairline);
 }
 
 /* Let incoming activity grow up from the editor and leave along the same
@@ -5086,7 +5334,6 @@ section[data-activity] {
   }
 }
 
-/* Align the queue with the top edge of the composer without painting underneath it. */
 .queue-strip {
   --queue-bg: color-mix(in oklab, var(--sidebar) 46%, var(--stage-card));
   container-type: inline-size;
@@ -5101,19 +5348,22 @@ section[data-activity] {
   transition:
     border-color var(--motion-surface) var(--ease-standard),
     background var(--motion-surface) var(--ease-standard);
-  animation: dock-rise-in 180ms var(--ease-expo) both;
+  animation: fade var(--motion-surface) var(--ease-expo) both;
 }
-.queue-strip:has(+ .composer) {
-  margin: 0 18px;
-  border-bottom: 0;
-  border-radius: var(--radius-menu) var(--radius-menu) 0 0;
-}
-.queue-strip:has(+ .composer[data-compact="auto"]) {
-  margin: 0 22px;
+/* Swipe tracks and rows add only their interaction feedback over the tint. */
+.queue-strip .queue-list {
+  --queue-bg: transparent;
 }
 :root[data-appearance="dark"] .queue-strip {
   --queue-bg: color-mix(in oklab, var(--text) 3.5%, var(--stage-card));
   border-color: color-mix(in oklab, var(--border) 92%, transparent);
+}
+:root:not([data-stage-glass="off"]) .dock-in > .queue-strip {
+  --queue-bg: var(--shelf-bg);
+
+  &:not([data-held="true"]) {
+    border-color: var(--shelf-border);
+  }
 }
 .queue-dock[data-held="true"] {
   border-color: color-mix(in oklab, var(--text) 16%, var(--border));
@@ -5133,8 +5383,8 @@ section[data-activity] {
   border-radius: inherit;
   background: var(--status-running);
   pointer-events: none;
-  animation: queue-dot-pulse 2.2s var(--ease-standard) infinite;
-  will-change: transform, opacity;
+  opacity: 0;
+  animation: var(--live-animation, queue-dot-pulse 2.2s var(--ease-standard) infinite);
 }
 @keyframes queue-dot-pulse {
   0% {
@@ -5260,10 +5510,6 @@ section[data-activity] {
 .q-grip:active {
   cursor: grabbing;
 }
-.qrow.is-editing .q-grip {
-  opacity: 0.25;
-  pointer-events: none;
-}
 @media (hover: hover) and (pointer: fine) {
   .qrow:hover .q-grip,
   .qrow:focus-within .q-grip {
@@ -5320,38 +5566,6 @@ section[data-activity] {
 .q-compact-note {
   color: var(--secondary);
   font-size: var(--text-caption);
-}
-.q-inline-wrap {
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  flex: 1;
-  min-width: 0;
-}
-.q-inline-input {
-  flex: 1;
-  min-width: 0;
-  height: 26px;
-  padding: 1px 10px;
-  font-size: var(--text-meta);
-  border-radius: var(--radius-pill);
-  background: var(--glass-composer);
-}
-.q-inline-save {
-  color: var(--brand-accent);
-  background: color-mix(in oklab, var(--brand-accent) 12%, transparent);
-}
-@media (hover: hover) and (pointer: fine) {
-  .q-inline-save:hover:not(:disabled) {
-    background: color-mix(in oklab, var(--brand-accent) 20%, transparent);
-    color: var(--brand-accent);
-  }
-}
-.q-inline-hint {
-  font-size: var(--text-micro);
-  color: var(--secondary);
-  white-space: nowrap;
-  flex: none;
 }
 .q-text {
   min-width: 0;
@@ -5695,14 +5909,6 @@ section[data-activity] {
     height: 32px;
   }
 }
-.queue-edit-text {
-  width: 100%;
-  min-height: 96px;
-  resize: vertical;
-}
-.queue-edit-footer {
-  margin: 16px -22px -20px;
-}
 .turn-record {
   overflow-wrap: anywhere;
 }
@@ -5785,19 +5991,6 @@ section[data-activity] {
     inset: -8px -2px;
   }
   .q-grip {
-    display: none;
-  }
-}
-@media (max-width: 719px) {
-  .queue-strip {
-    margin-inline: 14px;
-  }
-  .queue-strip:has(+ .composer) {
-    margin: 0 22px;
-  }
-}
-@container queue (max-width: 520px) {
-  .q-inline-hint {
     display: none;
   }
 }
@@ -6035,6 +6228,10 @@ section[data-activity] {
   flex: 1 1 auto;
   justify-content: flex-end;
   min-width: 0;
+}
+/* Let the isolated account label truncate before the running controls cross into it. */
+.cbar:not([data-mobile="true"]):has(.send-split) > .l:has(.profile-warn-pill) + .r {
+  min-width: min-content;
 }
 :where(.cbar .r) .chip:not(.icon) {
   flex: 0 1 auto;
@@ -6459,6 +6656,10 @@ section[data-activity] {
   opacity: 0.4;
   cursor: not-allowed;
 }
+.send[aria-busy="true"] {
+  opacity: 1;
+  cursor: progress;
+}
 @media (hover: hover) and (pointer: fine) {
   .send:disabled:hover {
     background: var(--button);
@@ -6486,10 +6687,33 @@ section[data-activity] {
     opacity var(--motion-feedback),
     padding var(--mode-dur) var(--mode-ease);
 }
-.send.morph .sg {
+.send.morph .sg,
+.send-progress {
   display: grid;
   width: 16px;
   height: 16px;
+}
+/* Keep the preparation indicator inside the arrow's cell so the centered draft never reflows. */
+.send-progress {
+  position: relative;
+  place-items: center;
+  pointer-events: none;
+}
+.send-progress::before {
+  content: "";
+  position: absolute;
+  inset: -5px;
+  border-radius: var(--radius-round);
+  border: 1.5px solid color-mix(in oklab, currentColor 20%, transparent);
+  border-top-color: currentColor;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .send-progress {
+    animation: fade var(--motion-feedback) var(--ease-standard);
+  }
+  .send-progress::before {
+    animation: spin var(--motion-activity) linear infinite;
+  }
 }
 .send.morph .sg .i {
   grid-area: 1 / 1;
@@ -6654,7 +6878,8 @@ section[data-activity] {
   border-radius: var(--radius-round);
   border: 1.5px solid color-mix(in oklab, var(--status-running) 34%, transparent);
   pointer-events: none;
-  animation: stopb-ring-breathe 2.2s var(--ease-standard) infinite;
+  opacity: 0.52;
+  animation: var(--live-animation, stopb-ring-breathe 2.2s var(--ease-standard) infinite);
 }
 @keyframes stopb-ring-breathe {
   0%,
@@ -6712,6 +6937,23 @@ section[data-activity] {
 }
 .blocked-note.err {
   color: var(--status-error);
+}
+.composer .blocked-note > .link-btn {
+  margin-inline-start: auto;
+  flex-shrink: 0;
+  max-width: 50%;
+  font-size: var(--text-control);
+  text-align: center;
+  text-wrap: balance;
+}
+@media (pointer: coarse) {
+  .composer .blocked-note > .link-btn {
+    min-height: 44px;
+    margin-block: 0;
+    margin-inline-end: 0;
+    padding-inline: 10px;
+    background: var(--hover);
+  }
 }
 .pop .ctx-pop {
   padding: 6px 2px 10px;
@@ -7059,8 +7301,10 @@ section[data-activity] {
 }
 
 /* new-agent empty state */
-/* one 560-px column — identity, title, workspace pill, composer, then three
-   quiet leads. The composer is the only raised object on the page. */
+.new-agent-scroll {
+  container-type: size;
+}
+/* One centered column for the identity, workspace, composer and suggestions. */
 .newwrap {
   --new-measure: 600px;
   min-height: 100%;
@@ -7566,8 +7810,8 @@ section[data-activity] {
 .target-picker .mi.opt.tpk-row {
   position: relative;
   align-items: center;
-  gap: 10px;
-  padding: 5.5px 9px 5.5px 7px;
+  gap: 8px;
+  padding: 4px 9px 4px 7px;
   border-radius: var(--radius-nav);
   min-height: 44px;
   text-align: left;
@@ -7821,14 +8065,26 @@ section[data-activity] {
   width: 100%;
   max-width: none;
 }
-/* leads read as quiet, hushed resume lines — clean whitespace without divider lines */
+/* Reserve both lines so a live attention change can't recenter the composer. */
 .starters {
+  --starter-height: max(32px, 1lh + 12px);
   width: 100%;
   max-width: min(100%, calc(var(--new-measure) - 32px));
   margin-top: 20px;
-  display: flex;
-  flex-direction: column;
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  display: grid;
+  grid-template-rows: repeat(2, var(--starter-height));
+  grid-template-columns: minmax(0, 1fr);
   gap: 2px;
+}
+@media (pointer: coarse) {
+  .starters {
+    --starter-height: 44px;
+  }
+}
+:root[data-pointer="coarse"] .starters {
+  --starter-height: 44px;
 }
 .starter {
   display: flex;
@@ -7838,8 +8094,6 @@ section[data-activity] {
   padding: 6px 10px;
   border-radius: var(--radius-control);
   text-align: left;
-  font-size: var(--text-caption);
-  line-height: 1.45;
   color: var(--tertiary);
   transition:
     background var(--motion-feedback),
@@ -7928,7 +8182,7 @@ section[data-activity] {
   .m.prose[data-fresh="true"],
   .m.tight[data-fresh="true"]:not(.turn-group),
   .think-wrap[data-fresh="true"],
-  .turn-group[data-fresh="true"] > .work-head,
+  .turn-group[data-fresh="true"]:where(:not([data-work-summary])) > .work-head,
   .turn-foot[data-fresh-foot="true"],
   .tool-wrap[data-fresh="true"],
   .tool-diff[data-fresh="true"],
@@ -7941,7 +8195,7 @@ section[data-activity] {
   .decided[data-fresh="true"] > .i,
   .live,
   .live-mark,
-  .live-ti-swap,
+  .live-glyph,
   .md-block-enter,
   .stream-ink,
   .stream-ink-el,
@@ -8392,6 +8646,12 @@ button.fv-wt-pill:active {
   }
   .conv-lineage {
     padding-inline: 0;
+  }
+  .conv-lineage-short + span {
+    display: none;
+  }
+  .conv-lineage-short {
+    display: block;
   }
   .dock {
     padding: 0 12px 8px;
@@ -9106,130 +9366,6 @@ button.fv-wt-pill:active {
   }
 }
 
-/* ── Model & reasoning-effort selector ─────────────────────────────────────────────
-   Perceptual OKLCH tier spectrum shared by the composer trigger badge, effort slider,
-   stop detents and model-browser preview pips. Lightning (`effort-fast`) is reserved
-   exclusively for Fast-tier modes (e.g. Codex Fast tier) in the balanced utility footer. */
-[data-tier="off"] {
-  --eff-c: oklch(57% 0.016 250);
-  --eff-fg: oklch(43% 0.016 250);
-  --eff-grad-a: oklch(64% 0.016 250);
-  --eff-grad-b: oklch(54% 0.018 250);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 11%, var(--raised));
-  --eff-glow: color-mix(in oklab, var(--eff-c) 0%, transparent);
-}
-[data-tier="minimal"] {
-  --eff-c: oklch(60% 0.125 215);
-  --eff-fg: oklch(42% 0.115 220);
-  --eff-grad-a: oklch(68% 0.115 208);
-  --eff-grad-b: oklch(57% 0.135 224);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 12%, var(--raised));
-  --eff-glow: color-mix(in oklab, var(--eff-c) 18%, transparent);
-}
-[data-tier="low"] {
-  --eff-c: oklch(59% 0.155 162);
-  --eff-fg: oklch(41% 0.135 162);
-  --eff-grad-a: oklch(66% 0.145 154);
-  --eff-grad-b: oklch(55% 0.16 170);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 12%, var(--raised));
-  --eff-glow: color-mix(in oklab, var(--eff-c) 22%, transparent);
-}
-[data-tier="medium"] {
-  --eff-c: oklch(57% 0.185 256);
-  --eff-fg: oklch(43% 0.175 256);
-  --eff-grad-a: oklch(63% 0.165 242);
-  --eff-grad-b: oklch(54% 0.195 264);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 12%, var(--raised));
-  --eff-glow: color-mix(in oklab, var(--eff-c) 26%, transparent);
-}
-[data-tier="high"] {
-  --eff-c: oklch(55% 0.215 296);
-  --eff-fg: oklch(43% 0.195 296);
-  --eff-grad-a: oklch(58% 0.205 278);
-  --eff-grad-b: oklch(54% 0.225 308);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 12%, var(--raised));
-  --eff-glow: color-mix(in oklab, var(--eff-c) 32%, transparent);
-}
-[data-tier="xhigh"] {
-  --eff-c: oklch(63% 0.2 44);
-  --eff-fg: oklch(45% 0.175 38);
-  --eff-grad-a: oklch(63% 0.205 32);
-  --eff-grad-b: oklch(68% 0.19 60);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 13%, var(--raised));
-  --eff-glow: color-mix(in oklab, var(--eff-c) 36%, transparent);
-}
-[data-tier="max"] {
-  --eff-c: oklch(58% 0.235 352);
-  --eff-fg: oklch(44% 0.215 350);
-  --eff-grad-a: oklch(57% 0.24 342);
-  --eff-grad-m: oklch(62% 0.225 18);
-  --eff-grad-b: oklch(69% 0.195 56);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 13%, var(--raised));
-  --eff-glow: color-mix(in oklab, var(--eff-c) 42%, transparent);
-}
-:root[data-appearance="dark"] [data-tier="off"] {
-  --eff-c: oklch(68% 0.015 250);
-  --eff-fg: oklch(80% 0.014 250);
-  --eff-grad-a: oklch(58% 0.016 250);
-  --eff-grad-b: oklch(66% 0.016 250);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 16%, var(--raised));
-}
-:root[data-appearance="dark"] [data-tier="minimal"] {
-  --eff-c: oklch(75% 0.125 212);
-  --eff-fg: oklch(85% 0.11 210);
-  --eff-grad-a: oklch(66% 0.13 218);
-  --eff-grad-b: oklch(77% 0.125 204);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 17%, var(--raised));
-}
-:root[data-appearance="dark"] [data-tier="low"] {
-  --eff-c: oklch(74% 0.155 160);
-  --eff-fg: oklch(85% 0.135 158);
-  --eff-grad-a: oklch(64% 0.155 166);
-  --eff-grad-b: oklch(76% 0.15 152);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 17%, var(--raised));
-}
-:root[data-appearance="dark"] [data-tier="medium"] {
-  --eff-c: oklch(72% 0.165 252);
-  --eff-fg: oklch(84% 0.135 248);
-  --eff-grad-a: oklch(63% 0.175 262);
-  --eff-grad-b: oklch(74% 0.155 242);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 18%, var(--raised));
-}
-:root[data-appearance="dark"] [data-tier="high"] {
-  --eff-c: oklch(72% 0.195 296);
-  --eff-fg: oklch(85% 0.155 296);
-  --eff-grad-a: oklch(62% 0.21 282);
-  --eff-grad-b: oklch(74% 0.19 306);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 18%, var(--raised));
-}
-:root[data-appearance="dark"] [data-tier="xhigh"] {
-  --eff-c: oklch(75% 0.185 52);
-  --eff-fg: oklch(87% 0.145 58);
-  --eff-grad-a: oklch(67% 0.2 34);
-  --eff-grad-b: oklch(78% 0.175 64);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 18%, var(--raised));
-}
-:root[data-appearance="dark"] [data-tier="max"] {
-  --eff-c: oklch(73% 0.215 352);
-  --eff-fg: oklch(88% 0.16 355);
-  --eff-grad-a: oklch(66% 0.23 340);
-  --eff-grad-m: oklch(70% 0.215 20);
-  --eff-grad-b: oklch(79% 0.18 62);
-  --eff-tint: color-mix(in oklab, var(--eff-c) 19%, var(--raised));
-}
-
-.chip.model[data-fast="true"],
-.pop.model-pop {
-  --fast-c: oklch(66% 0.185 68);
-  --fast-fg: oklch(48% 0.165 56);
-  --fast-tint: color-mix(in oklab, var(--fast-c) 15%, var(--raised));
-}
-:root[data-appearance="dark"] :is(.chip.model[data-fast="true"], .pop.model-pop) {
-  --fast-c: oklch(80% 0.165 80);
-  --fast-fg: oklch(86% 0.14 82);
-  --fast-tint: color-mix(in oklab, var(--fast-c) 18%, var(--raised));
-}
-
 .pop.model-pop {
   /* Budget one compact row of stops plus panel insets so the popover stays in
      proportion with AgentPicker/PermPicker across effort and model-list views. */
@@ -9423,10 +9559,10 @@ button.fv-wt-pill:active {
 }
 .agent-picker .mi.opt.ap-row {
   align-items: center;
-  gap: 10px;
-  padding: 7px 9px 7px 8px;
+  gap: 8px;
+  padding: 5px 9px 5px 8px;
   border-radius: var(--radius-nav);
-  min-height: 48px;
+  min-height: 44px;
   text-align: left;
   transition:
     background var(--motion-feedback) var(--ease-standard),
@@ -9791,16 +9927,16 @@ button.fv-wt-pill:active {
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;
-  gap: 4px;
+  gap: 2px;
   padding: 1px 0;
   scrollbar-width: thin;
 }
 .perm-picker .mi.opt.pp-row {
   align-items: center;
-  gap: 10px;
-  padding: 8px 10px 8px 8px;
+  gap: 8px;
+  padding: 6px 10px 6px 8px;
   border-radius: var(--radius-nav);
-  min-height: 52px;
+  min-height: 48px;
   text-align: left;
   transition:
     background var(--motion-feedback) var(--ease-standard),
@@ -10030,7 +10166,6 @@ button.fv-wt-pill:active {
   }
 }
 .pop.attach-pop {
-  width: min(308px, calc(var(--vp-w) - 24px));
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -10045,7 +10180,7 @@ button.fv-wt-pill:active {
   outline: none;
 }
 .att-view .mi.opt {
-  padding: 7px 10px;
+  padding-block: 5px;
   text-align: start;
 }
 .att-view .mi.opt .ot {
@@ -10054,8 +10189,18 @@ button.fv-wt-pill:active {
 .att-view .mi.opt .ot b {
   line-height: 1.5;
 }
-.att-view .mi.opt:has(small) > .mi-icon-slot {
-  margin-top: calc((1.5em - var(--mi-icon-slot-size, 20px)) / 2);
+:root[data-pointer="coarse"] .att-view .m-subhead-back {
+  min-width: 44px;
+  min-height: 44px;
+}
+@media (pointer: coarse) {
+  .att-view .m-subhead-back {
+    min-width: 44px;
+    min-height: 44px;
+  }
+}
+:root:is([data-page-hidden="true"], [data-window-inactive="true"]) .att-view .m-body {
+  animation: none;
 }
 .att-note {
   display: flex;
@@ -10248,715 +10393,6 @@ button.fv-wt-pill:active {
 }
 
 /* Reasoning effort instrument */
-.effort-panel {
-  container: effort / inline-size;
-  --effort-head-height: 28px;
-  font-size: var(--effort-label-size);
-  display: flex;
-  flex-direction: column;
-  flex: 1 1 auto;
-  min-height: 0;
-  overflow-x: hidden;
-  overflow-y: auto;
-  overscroll-behavior: contain;
-  gap: 2px;
-  padding: 6px 3px 2px;
-}
-.effort-section-head {
-  display: grid;
-  grid-template-columns: fit-content(48%) minmax(0, 1fr) auto;
-  flex: none;
-  align-items: center;
-  min-height: var(--effort-head-height);
-  gap: 6px;
-  padding: 0 3px;
-  overflow-wrap: anywhere;
-}
-.effort-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: var(--text-caption);
-  font-weight: var(--weight-medium);
-  color: var(--secondary);
-}
-.effort-section-head .effort-badge {
-  min-width: 0;
-  justify-self: start;
-}
-.effort-reset,
-.effort-default-tag {
-  grid-column: 3;
-}
-@container effort (width < 23em) {
-  .effort-reset > span,
-  .effort-default-tag > span {
-    display: none;
-  }
-  .effort-section-head .effort-reset {
-    padding: 0;
-    border-radius: var(--radius-round);
-  }
-}
-
-/* 4-bar architectural reasoning-depth meter */
-.effort-meter {
-  display: inline-flex;
-  align-items: flex-end;
-  gap: 2px;
-  height: 13px;
-  padding-bottom: 1px;
-}
-.effort-meter i {
-  display: block;
-  width: 2.5px;
-  border-radius: 2px;
-  background: color-mix(in oklab, var(--text) 16%, transparent);
-  transition:
-    height 210ms cubic-bezier(0.16, 1, 0.3, 1),
-    background 210ms var(--ease-standard),
-    opacity 180ms var(--ease-standard);
-}
-.effort-meter i:nth-child(1) {
-  height: 4px;
-}
-.effort-meter i:nth-child(2) {
-  height: 6.5px;
-}
-.effort-meter i:nth-child(3) {
-  height: 9px;
-}
-.effort-meter i:nth-child(4) {
-  height: 11.5px;
-}
-.effort-meter i[data-on="true"] {
-  background: var(--eff-c);
-}
-.effort-meter[data-level="0"] i {
-  height: 3px;
-  opacity: 0.65;
-}
-/* Animate high-effort meter bars only while the effort popover is open or its trigger is
-   actively hovered/focused, keeping idle composers at 0Hz compositor wakeups. */
-@media (prefers-reduced-motion: no-preference) {
-  .effort-panel .effort-meter[data-level="5"] i[data-on="true"],
-  .effort-trigger:is(:focus-visible, [aria-expanded="true"]) .effort-meter[data-level="5"] i[data-on="true"] {
-    animation: effort-bar-breathe 1.6s ease-in-out infinite;
-    will-change: transform, opacity;
-  }
-  .effort-panel .effort-meter[data-level="6"] i[data-on="true"],
-  .effort-trigger:is(:focus-visible, [aria-expanded="true"]) .effort-meter[data-level="6"] i[data-on="true"] {
-    animation: effort-bar-pulse 1.15s ease-in-out infinite;
-    will-change: transform, opacity;
-  }
-}
-@media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
-  .effort-trigger:hover .effort-meter[data-level="5"] i[data-on="true"] {
-    animation: effort-bar-breathe 1.6s ease-in-out infinite;
-    will-change: transform, opacity;
-  }
-  .effort-trigger:hover .effort-meter[data-level="6"] i[data-on="true"] {
-    animation: effort-bar-pulse 1.15s ease-in-out infinite;
-    will-change: transform, opacity;
-  }
-}
-.effort-meter i:nth-child(2) {
-  animation-delay: 90ms;
-}
-.effort-meter i:nth-child(3) {
-  animation-delay: 180ms;
-}
-.effort-meter i:nth-child(4) {
-  animation-delay: 270ms;
-}
-@keyframes effort-bar-breathe {
-  0%,
-  100% {
-    transform: scaleY(1);
-    opacity: 0.92;
-  }
-  50% {
-    transform: scaleY(1.16);
-    opacity: 1;
-  }
-}
-@keyframes effort-bar-pulse {
-  0%,
-  100% {
-    transform: scaleY(0.92);
-    opacity: 0.78;
-  }
-  50% {
-    transform: scaleY(1.22);
-    opacity: 1;
-  }
-}
-
-/* Active effort value badge with directional roll */
-.effort-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 44px;
-  max-width: 100%;
-  min-height: 22px;
-  padding: 4px 9px;
-  border-radius: var(--radius-pill);
-  background: var(--eff-tint);
-  color: var(--eff-fg);
-  font-size: var(--text-caption);
-  font-weight: 600;
-  line-height: 1;
-  overflow: hidden;
-  transition:
-    background 240ms var(--ease-standard),
-    color 240ms var(--ease-standard),
-    box-shadow 240ms var(--ease-standard);
-}
-.effort-badge[data-tier="xhigh"],
-.effort-badge[data-tier="max"] {
-  box-shadow: 0 1px 6px -1px var(--eff-glow);
-}
-.effort-badge-val {
-  display: inline-block;
-}
-.effort-badge-val[data-dir="up"] {
-  animation: effort-roll-up 210ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-.effort-badge-val[data-dir="down"] {
-  animation: effort-roll-down 210ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-@keyframes effort-roll-up {
-  from {
-    opacity: 0;
-    transform: translateY(7px) scale(0.94);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-@keyframes effort-roll-down {
-  from {
-    opacity: 0;
-    transform: translateY(-7px) scale(0.94);
-  }
-  to {
-    opacity: 1;
-    transform: none;
-  }
-}
-
-/* Tactile multi-color kinetic effort slider */
-.effort-control {
-  --effort-target: 26px;
-  --effort-stop-height: 26px;
-  --effort-track-size: 24px;
-  --effort-thumb-size: 18px;
-  --effort-inset: calc((var(--effort-track-size) - var(--effort-thumb-size)) / 2);
-  --effort-track-pad: max(0px, calc((var(--effort-target) - var(--effort-track-size)) / 2));
-  display: flex;
-  flex: none;
-  flex-direction: column;
-  gap: 2px;
-  padding: 0 1px;
-}
-.effort-slider {
-  --effort-travel: var(--motion-overlay) var(--ease-expo);
-  position: relative;
-  margin-block: var(--effort-track-pad);
-  height: var(--effort-track-size);
-  border-radius: var(--radius-pill);
-  isolation: isolate;
-}
-.effort-panel[data-dragging="true"] .effort-slider {
-  --effort-travel: 120ms cubic-bezier(0.2, 0, 0, 1);
-}
-.effort-track-bg {
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  background: color-mix(in srgb, var(--text) 7.5%, var(--raised));
-  box-shadow:
-    inset 0 1px 2px color-mix(in srgb, var(--text) 10%, transparent),
-    inset 0 0 0 1px color-mix(in srgb, var(--text) 6%, transparent);
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    box-shadow var(--motion-surface) var(--ease-standard);
-  pointer-events: none;
-}
-:root[data-appearance="dark"] .effort-track-bg {
-  background: color-mix(in srgb, var(--text) 9%, var(--inset));
-  box-shadow:
-    inset 0 1px 2px #00000045,
-    inset 0 0 0 1px color-mix(in srgb, var(--text) 8%, transparent);
-}
-@media (hover: hover) and (pointer: fine) {
-  .effort-slider:hover .effort-track-bg {
-    background: color-mix(in srgb, var(--eff-c) 9%, color-mix(in srgb, var(--text) 8%, var(--raised)));
-  }
-}
-@media (hover: hover) and (pointer: fine) {
-  :root[data-appearance="dark"] .effort-slider:hover .effort-track-bg {
-    background: color-mix(in srgb, var(--eff-c) 12%, color-mix(in srgb, var(--text) 10%, var(--inset)));
-  }
-}
-.effort-panel[data-tier="xhigh"] .effort-track-bg,
-.effort-panel[data-tier="max"] .effort-track-bg {
-  box-shadow:
-    inset 0 1px 2px color-mix(in srgb, var(--text) 10%, transparent),
-    inset 0 0 0 1px color-mix(in srgb, var(--eff-c) 24%, transparent);
-}
-.effort-fill {
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: calc(var(--effort-track-size) + (100% - var(--effort-track-size)) * var(--p));
-  border-radius: inherit;
-  overflow: hidden;
-  background: linear-gradient(90deg, var(--eff-grad-a), var(--eff-grad-b));
-  box-shadow:
-    0 2px 10px -2px var(--eff-glow),
-    inset 0 1px 0 color-mix(in oklab, #fff 28%, transparent);
-  transition:
-    width var(--effort-travel),
-    box-shadow 260ms var(--ease-standard),
-    filter 200ms var(--ease-standard);
-  pointer-events: none;
-}
-.effort-panel[data-tier="max"] .effort-fill {
-  background: linear-gradient(90deg, var(--eff-grad-a) 0%, var(--eff-grad-m) 52%, var(--eff-grad-b) 100%);
-  box-shadow:
-    0 3px 14px -2px var(--eff-glow),
-    inset 0 1px 0 color-mix(in oklab, #fff 36%, transparent);
-}
-/* Flowing prismatic band inside max/ultra tier (GPU-composited translateX) */
-.effort-flow {
-  position: absolute;
-  inset: 0;
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 280ms var(--ease-standard);
-}
-.effort-panel[data-tier="max"] .effort-flow {
-  opacity: 1;
-}
-.effort-panel[data-tier="max"] .effort-flow::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  width: 200%;
-  background: linear-gradient(
-    90deg,
-    var(--eff-grad-a) 0%,
-    var(--eff-grad-m) 25%,
-    var(--eff-grad-b) 50%,
-    var(--eff-grad-m) 75%,
-    var(--eff-grad-a) 100%
-  );
-  animation: effort-prismatic-flow 3.4s linear infinite;
-  will-change: transform;
-}
-@keyframes effort-prismatic-flow {
-  from {
-    transform: translateX(0);
-  }
-  to {
-    transform: translateX(-50%);
-  }
-}
-/* Drifting energy flecks inside xhigh / max fills */
-.effort-sparks {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-}
-.effort-sparks i {
-  position: absolute;
-  left: 8%;
-  width: 3px;
-  height: 3px;
-  border-radius: var(--radius-round);
-  background: color-mix(in oklab, #fff 86%, transparent);
-  box-shadow: 0 0 5px color-mix(in oklab, #fff 75%, transparent);
-  opacity: 0;
-  animation: effort-spark-drift 2.1s ease-in-out infinite;
-}
-.effort-sparks i:nth-child(1) {
-  top: 28%;
-  animation-delay: 0ms;
-}
-.effort-sparks i:nth-child(2) {
-  top: 66%;
-  width: 2.5px;
-  height: 2.5px;
-  animation-delay: 680ms;
-  animation-duration: 2.4s;
-}
-.effort-sparks i:nth-child(3) {
-  top: 44%;
-  width: 2px;
-  height: 2px;
-  animation-delay: 1320ms;
-  animation-duration: 1.9s;
-}
-@keyframes effort-spark-drift {
-  0% {
-    opacity: 0;
-    transform: translateX(0) scale(0.5);
-  }
-  20% {
-    opacity: 0.85;
-    transform: translateX(36px) scale(1);
-  }
-  75% {
-    opacity: 0.7;
-    transform: translateX(160px) scale(0.9);
-  }
-  100% {
-    opacity: 0;
-    transform: translateX(220px) scale(0.4);
-  }
-}
-.effort-sheen {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  opacity: 0;
-  transition: opacity 260ms var(--ease-standard);
-}
-.effort-sheen::before {
-  content: "";
-  position: absolute;
-  inset: -4px 0;
-  width: 52%;
-  background: linear-gradient(
-    105deg,
-    transparent 0%,
-    color-mix(in oklab, #fff 28%, transparent) 46%,
-    color-mix(in oklab, #fff 50%, transparent) 52%,
-    color-mix(in oklab, #fff 22%, transparent) 58%,
-    transparent 100%
-  );
-  transform: translateX(-140%);
-  will-change: transform;
-}
-.effort-panel[data-tier="medium"] .effort-sheen {
-  opacity: 0.45;
-}
-.effort-panel[data-tier="medium"] .effort-sheen::before {
-  animation: effort-sheen-sweep 4.2s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-.effort-panel[data-tier="high"] .effort-sheen {
-  opacity: 0.72;
-}
-.effort-panel[data-tier="high"] .effort-sheen::before {
-  animation: effort-sheen-sweep 3s cubic-bezier(0.4, 0, 0.2, 1) infinite;
-}
-.effort-panel[data-tier="xhigh"] .effort-sheen {
-  opacity: 0.88;
-}
-.effort-panel[data-tier="xhigh"] .effort-sheen::before {
-  animation: effort-sheen-sweep 2.2s cubic-bezier(0.35, 0, 0.2, 1) infinite;
-}
-.effort-panel[data-tier="max"] .effort-sheen {
-  opacity: 0.95;
-}
-.effort-panel[data-tier="max"] .effort-sheen::before {
-  width: 58%;
-  background: linear-gradient(
-    105deg,
-    transparent 0%,
-    color-mix(in oklab, oklch(96% 0.08 80) 30%, transparent) 38%,
-    color-mix(in oklab, #fff 68%, transparent) 52%,
-    color-mix(in oklab, oklch(90% 0.16 340) 30%, transparent) 66%,
-    transparent 100%
-  );
-  animation: effort-sheen-sweep 1.85s cubic-bezier(0.35, 0, 0.2, 1) infinite;
-}
-@keyframes effort-sheen-sweep {
-  0% {
-    transform: translateX(-140%);
-  }
-  100% {
-    transform: translateX(310%);
-  }
-}
-
-/* Detent dots inside the track */
-.effort-dots {
-  position: absolute;
-  inset: 0 calc(var(--effort-track-size) / 2);
-  pointer-events: none;
-}
-.effort-dots i {
-  position: absolute;
-  top: 50%;
-  width: 4.5px;
-  height: 4.5px;
-  margin: -2.25px 0 0 -2.25px;
-  border-radius: var(--radius-round);
-  background: color-mix(in oklab, var(--secondary) 48%, transparent);
-  transition:
-    background 200ms var(--ease-standard),
-    transform 200ms var(--ease-standard),
-    opacity 160ms var(--ease-standard);
-}
-.effort-dots i[data-default="true"]:not([data-current="true"]) {
-  width: 5.5px;
-  height: 5.5px;
-  margin: -2.75px 0 0 -2.75px;
-  box-shadow: 0 0 0 2px color-mix(in srgb, var(--text) 16%, transparent);
-}
-.effort-dots i[data-on="true"] {
-  background: color-mix(in srgb, #fff 74%, transparent);
-}
-.effort-dots i[data-default="true"][data-on="true"]:not([data-current="true"]) {
-  background: #fff;
-  box-shadow: 0 0 0 2px color-mix(in srgb, #fff 36%, transparent);
-}
-.effort-dots i[data-current="true"] {
-  opacity: 0;
-  transform: scale(0.4);
-}
-
-/* Clip only the decorative rings. Their transforms must never extend the
-   scroll area, even when the thumb is at the final detent. */
-.effort-ripple {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  overflow: clip;
-  overflow-clip-margin: 6px;
-}
-.effort-ripple::before,
-.effort-ripple[data-tier="max"]::after {
-  content: "";
-  position: absolute;
-  top: var(--effort-inset);
-  left: calc(var(--effort-inset) + (100% - var(--effort-track-size)) * var(--p));
-  width: var(--effort-thumb-size);
-  height: var(--effort-thumb-size);
-  border-radius: var(--radius-round);
-  border: 2px solid var(--eff-c);
-  opacity: 0;
-  animation: effort-ripple-out calc(2 * var(--motion-overlay)) var(--ease-expo);
-}
-.effort-ripple[data-tier="max"]::after {
-  border: 1.5px solid var(--eff-grad-b);
-  animation-delay: var(--motion-feedback);
-}
-@keyframes effort-ripple-out {
-  from {
-    opacity: 0.72;
-    transform: scale(0.85);
-  }
-  to {
-    opacity: 0;
-    transform: scale(1.95);
-  }
-}
-
-/* Raised tactile thumb with tier-colored inner core */
-.effort-thumb {
-  position: absolute;
-  top: var(--effort-inset);
-  left: calc(var(--effort-inset) + (100% - var(--effort-track-size)) * var(--p));
-  width: var(--effort-thumb-size);
-  height: var(--effort-thumb-size);
-  display: grid;
-  place-items: center;
-  border-radius: var(--radius-round);
-  background: var(--raised);
-  box-shadow:
-    0 2px 5px color-mix(in oklab, var(--text) 24%, transparent),
-    0 0 0 0.5px color-mix(in oklab, var(--text) 14%, transparent);
-  pointer-events: none;
-  transition:
-    left var(--effort-travel),
-    transform var(--motion-feedback) cubic-bezier(0.16, 1, 0.3, 1),
-    box-shadow var(--motion-feedback) var(--ease-standard);
-}
-:root[data-appearance="dark"] .effort-thumb {
-  background: oklch(97% 0.005 260);
-  box-shadow:
-    0 2px 6px #00000075,
-    0 0 0 0.5px #ffffff30;
-}
-.effort-panel[data-tier="xhigh"] .effort-thumb {
-  box-shadow:
-    0 2px 7px color-mix(in oklab, var(--eff-c) 38%, transparent),
-    0 0 0 1px color-mix(in oklab, var(--eff-c) 26%, transparent);
-}
-.effort-panel[data-tier="max"] .effort-thumb {
-  box-shadow:
-    0 2px 9px color-mix(in oklab, var(--eff-c) 48%, transparent),
-    0 0 0 1.5px color-mix(in oklab, var(--eff-c) 38%, transparent);
-}
-.effort-thumb-core {
-  display: block;
-  width: 6.5px;
-  height: 6.5px;
-  border-radius: var(--radius-round);
-  background: var(--eff-c);
-  transition:
-    background 220ms var(--ease-standard),
-    transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-.effort-panel[data-tier="off"] .effort-thumb-core {
-  background: transparent;
-  border: 1.5px solid var(--eff-c);
-  transform: scale(0.95);
-  opacity: 0.78;
-}
-.effort-panel[data-tier="xhigh"] .effort-thumb-core {
-  transform: scale(1.12);
-}
-.effort-panel[data-tier="max"] .effort-thumb-core {
-  transform: scale(1.22);
-  background: linear-gradient(135deg, var(--eff-grad-a), var(--eff-grad-b));
-}
-.effort-thumb-core[data-pop="true"] {
-  animation: effort-core-pop 240ms cubic-bezier(0.16, 1, 0.3, 1);
-}
-@keyframes effort-core-pop {
-  0% {
-    transform: scale(0.55);
-  }
-  55% {
-    transform: scale(1.42);
-  }
-  100% {
-    transform: scale(1);
-  }
-}
-@media (hover: hover) and (pointer: fine) {
-  .effort-slider:has(.effort-range:hover) .effort-thumb {
-    transform: scale(1.08);
-  }
-}
-.effort-slider:has(.effort-range:active) .effort-thumb {
-  transform: scale(1.16);
-  box-shadow:
-    0 3px 9px color-mix(in oklab, var(--eff-c) 36%, color-mix(in oklab, var(--text) 24%, transparent)),
-    0 0 0 0.5px color-mix(in oklab, var(--text) 18%, transparent);
-}
-.effort-slider:has(.effort-range:focus-visible) .effort-thumb {
-  box-shadow:
-    0 2px 5px color-mix(in oklab, var(--text) 24%, transparent),
-    0 0 0 2px var(--raised),
-    0 0 0 4px var(--eff-c);
-}
-.effort-range {
-  position: absolute;
-  inset: calc(-1 * var(--effort-track-pad)) 0;
-  width: 100%;
-  height: var(--effort-target);
-  margin: 0;
-  background: transparent;
-  -webkit-appearance: none;
-  appearance: none;
-  cursor: pointer;
-}
-.effort-range:active {
-  cursor: grabbing;
-}
-.effort-range:focus {
-  outline: none;
-}
-.effort-range::-webkit-slider-runnable-track {
-  height: var(--effort-track-size);
-  background: transparent;
-}
-.effort-range::-moz-range-track {
-  background: transparent;
-}
-.effort-range::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  width: var(--effort-track-size);
-  height: var(--effort-track-size);
-  margin-top: 0;
-  background: transparent;
-}
-.effort-range::-moz-range-thumb {
-  width: var(--effort-track-size);
-  height: var(--effort-track-size);
-  border: 0;
-  background: transparent;
-}
-
-/* Labels are useful only while they line up with their detents. A narrower
-   panel or a longer scale keeps the live value and the full-width slider. */
-.effort-stops {
-  display: none;
-}
-@container effort (min-width: 26em) {
-  .effort-control:has(.effort-stops):not(:has(.effort-stop:nth-child(8))) {
-    /* Spread short scales across the track while keeping dense 5–7 stop scales tight. */
-    --effort-cell: min(6em, 100% / var(--effort-count));
-    .effort-slider {
-      margin-inline: max(0px, calc((var(--effort-cell) - var(--effort-track-size)) / 2));
-    }
-    .effort-stops {
-      display: grid;
-      grid-template-columns: repeat(var(--effort-count), var(--effort-cell));
-      justify-content: space-between;
-    }
-  }
-}
-.effort-stop {
-  position: relative;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 0;
-  min-height: var(--effort-stop-height, var(--effort-target));
-  padding: 3px 2px 6px;
-  border-radius: var(--radius-pill);
-  background: transparent;
-  font-size: inherit;
-  font-weight: var(--weight-medium);
-  line-height: 1.2;
-  color: var(--secondary);
-  text-align: center;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard);
-}
-.effort-control[data-dense="true"] .effort-stop {
-  padding-inline: 1px;
-  letter-spacing: -0.015em;
-}
-.effort-stop-lbl {
-  min-width: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-.effort-stop-def {
-  position: absolute;
-  bottom: 2px;
-  left: 50%;
-  width: 3.5px;
-  height: 3.5px;
-  margin-left: -1.75px;
-  border-radius: var(--radius-round);
-  background: color-mix(in oklab, currentColor 65%, transparent);
-}
-@media (hover: hover) and (pointer: fine) {
-  .effort-stop:hover {
-    background: var(--eff-tint);
-    color: var(--eff-fg);
-  }
-}
-.effort-stop[data-active="true"] {
-  font-weight: var(--weight-semibold);
-  color: var(--eff-fg);
-}
-.effort-stop:focus-visible {
-  outline-offset: -2px;
-}
-
 /* Loading skeleton & inline error for dynamic effort options */
 .effort-skeleton {
   display: flex;
@@ -11079,6 +10515,9 @@ button.fv-wt-pill:active {
   min-height: 28px;
   padding: 0 2px 6px;
 }
+.mv-head .mv-retry {
+  color: var(--status-attention);
+}
 .mv-head h3 {
   flex: 1 0 auto;
   max-width: 45%;
@@ -11184,7 +10623,7 @@ button.fv-wt-pill:active {
   flex: none;
   margin-left: auto;
 }
-:root[data-pointer="coarse"] .model-view :is(.mv-search, .mv-catalog-status .link-btn) {
+:root[data-pointer="coarse"] .model-view :is(.mv-search, .mv-catalog-status .link-btn, .mv-empty .link-btn) {
   min-height: 44px;
 }
 :root[data-pointer="coarse"] .mv-clear {
@@ -11192,6 +10631,7 @@ button.fv-wt-pill:active {
   height: 44px;
 }
 .mv-list {
+  height: var(--mv-browse-height, auto);
   scroll-padding-block: 14px;
   display: flex;
   flex-direction: column;
@@ -11217,7 +10657,7 @@ button.fv-wt-pill:active {
 }
 .model-view .mi.opt.mv-row {
   align-items: center;
-  padding: 7px 9px 7px 10px;
+  padding-block: 5px;
   border-radius: var(--radius-nav);
   text-align: left;
   transition: background var(--motion-feedback) var(--ease-standard);
@@ -12592,12 +12032,13 @@ button.switch-divider-pill:active {
   flex: none;
 }
 
-/* Word-level native CSS Custom Highlights */
-::highlight(ramulus-find) {
+/* Bare ::highlight selectors make even unrelated animated controls resolve
+   every find style each frame. Only a searching thread owns these ranges. */
+[data-thread-find] ::highlight(ramulus-find) {
   background-color: color-mix(in oklab, var(--status-attention) 28%, transparent);
   color: var(--text);
 }
-::highlight(ramulus-find-active) {
+[data-thread-find] ::highlight(ramulus-find-active) {
   background-color: var(--brand-accent);
   color: var(--surface);
 }
@@ -12755,14 +12196,6 @@ button.switch-divider-pill:active {
   }
 }
 
-.thread-older-bar[data-state="loading"] .thread-older-rail::before {
-  background: linear-gradient(90deg, transparent, color-mix(in oklab, var(--brand-accent) 26%, var(--hairline)));
-}
-
-.thread-older-bar[data-state="loading"] .thread-older-rail::after {
-  background: linear-gradient(270deg, transparent, color-mix(in oklab, var(--brand-accent) 26%, var(--hairline)));
-}
-
 .thread-older-pill {
   display: inline-flex;
   align-items: center;
@@ -12827,46 +12260,17 @@ button.switch-divider-pill:active {
 }
 
 .thread-older-bar[data-state="loading"] .thread-older-pill {
-  background: color-mix(in oklab, var(--brand-accent) 6%, var(--raised));
-  border-color: color-mix(in oklab, var(--brand-accent) 20%, var(--hairline));
-  color: var(--secondary);
+  position: relative;
+  background: transparent;
+  border-color: transparent;
 }
 
+/* Keep the idle action's footprint while the dots take its place. */
+.thread-older-bar[data-state="loading"] .thread-older-pill > :is(.i, .thread-older-label) {
+  visibility: hidden;
+}
 .thread-older-dots {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  height: 12px;
-  padding-inline: 1px;
-}
-
-.thread-older-dots > span {
-  width: 4px;
-  height: 4px;
-  border-radius: var(--radius-round);
-  background: color-mix(in oklab, var(--brand-accent) 72%, var(--secondary));
-  animation: thread-older-dot var(--motion-activity) var(--ease-standard) infinite;
-}
-
-.thread-older-dots > span:nth-child(2) {
-  animation-delay: 160ms;
-}
-
-.thread-older-dots > span:nth-child(3) {
-  animation-delay: 320ms;
-}
-
-@keyframes thread-older-dot {
-  0%,
-  80%,
-  100% {
-    opacity: 0.3;
-    transform: scale(0.84);
-  }
-  40% {
-    opacity: 1;
-    transform: scale(1);
-  }
+  position: absolute;
 }
 
 .thread-older-err-pill {
@@ -13008,6 +12412,11 @@ button.switch-divider-pill:active {
   justify-content: center;
   text-align: center;
 }
+.conv-history-acts .btn[aria-busy="true"] {
+  position: relative;
+  opacity: 1;
+  cursor: wait;
+}
 .conv-history-acts .btn {
   display: inline-flex;
   align-items: center;
@@ -13120,13 +12529,8 @@ button.switch-divider-pill:active {
   .conv-findbar,
   .conv-history-pill,
   .thread-origin-cap,
-  .thread-older-err-pill,
-  .thread-older-dots > span {
+  .thread-older-err-pill {
     animation: none;
-  }
-  .thread-older-dots > span {
-    opacity: 0.65;
-    transform: none;
   }
   .ctx-card,
   .ctx-card::before,
@@ -13468,6 +12872,40 @@ button.switch-divider-pill:active {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.conv-account-label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  min-width: 0;
+  gap: 1px 8px;
+  text-align: start;
+}
+.conv-account-risk {
+  font-weight: var(--weight-medium);
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--status-attention);
+}
+.conv-account-notice,
+.right-auth-pill:has(.conv-account-risk) {
+  height: auto;
+  border-radius: var(--radius-menu);
+  line-height: 1.4;
+  padding-block: 4px;
+}
+.conv-account-notice {
+  display: flex;
+  width: fit-content;
+  margin-bottom: var(--shelf-gap);
+  min-height: var(--shelf-action);
+  font-size: var(--text-meta);
+  color: var(--text);
+  background: var(--raised);
+  border-color: var(--border);
+}
+.conv-account-notice .conv-auth-logo {
+  flex: none;
 }
 .zero-agent-card {
   width: min(100%, 540px);

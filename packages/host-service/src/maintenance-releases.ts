@@ -4,6 +4,7 @@ import { createWriteStream, existsSync, lstatSync, readdirSync, readFileSync, re
 import { lstat, mkdir, mkdtemp, readFile, realpath, rename, rm } from "node:fs/promises";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type { HostMaintenanceStatus } from "@ramulus/core";
 import { DESKTOP_HOST_PROTOCOL, type LocalHostBuild } from "./index.ts";
@@ -27,6 +28,8 @@ export interface VerifiedBuild {
   treeRevision: string;
   /** Recheck the exact authorized archive after an idle wait, before stopping a working Host. */
   nightlyDigest?: string;
+  /** Commit pinned by the Nightly Desktop feed and the staged Host build manifest. */
+  nightlyDesktopSha?: string;
   /** Only hashed, public Web chunks. A tab may lazy-load them long after the service switches. */
   webAssets?: Record<string, string>;
 }
@@ -74,9 +77,11 @@ interface BuildManifest {
   schemaVersion: number;
   hostEntry: string;
   supervisor: string;
+  conversationPageWorker?: string;
   ptyHolder?: string | null;
   agentHolder?: string | null;
   releaseVersion?: string;
+  buildSha?: string;
   distribution?: "desktop" | "npm";
   desktopHostProtocol?: number;
 }
@@ -153,7 +158,10 @@ function inspectBuild(config: ServiceConfig, entry: string, version: string) {
   const bundled = entry === config.desktopEntry;
   if (
     isNightlyHost(version) !== (config.distribution === "nightly") ||
-    (config.distribution === "nightly" && config.desktopEntry && !bundled)
+    (config.distribution === "nightly" &&
+      config.desktopEntry &&
+      !bundled &&
+      !isNightlyHost(desktopVersion(config.desktopEntry)))
   )
     throw new ReleaseError("integrity");
   if ((bundled ? desktopVersion(entry) : packageVersion(entry)) !== version) throw new ReleaseError("integrity");
@@ -174,6 +182,8 @@ function inspectBuild(config: ServiceConfig, entry: string, version: string) {
         manifest.distribution !== (bundled ? "desktop" : "npm"))) ||
     manifest.hostEntry !== fileRevision(entry) ||
     manifest.supervisor !== supervisorRevision ||
+    (manifest.conversationPageWorker !== undefined &&
+      manifest.conversationPageWorker !== fileRevision(join(root, "host/conversation-page-worker.mjs"))) ||
     (typeof manifest.ptyHolder === "string" &&
       manifest.ptyHolder !== fileRevision(join(root, "host/pty-holder.mjs"))) ||
     (typeof manifest.agentHolder === "string" &&
@@ -220,6 +230,13 @@ export function verifyBuild(config: ServiceConfig, expected: VerifiedBuild, full
       const name = basename(root);
       if (
         dirname(root) !== dir ||
+        (config.distribution === "nightly" &&
+          (!expected.nightlyDesktopSha ||
+            !/^[a-f0-9]{40}$/.test(expected.nightlyDesktopSha) ||
+            manifestOf(actual.build.entry)?.buildSha !== expected.nightlyDesktopSha ||
+            !expected.nightlyDigest ||
+            !/^[a-f0-9]{64}$/.test(expected.nightlyDigest) ||
+            !name.startsWith(`${actual.version}-${expected.nightlyDigest}`))) ||
         !name.startsWith(`${actual.version}-`) ||
         !/^[a-f0-9]{64}(?:-[a-f0-9-]{36})?$/.test(name.slice(actual.version.length + 1))
       )
@@ -373,7 +390,15 @@ async function openArchiveStream(url: string, immutable = false) {
   const signal = AbortSignal.timeout(300_000);
   let current = url;
   for (let hop = 0; hop < 3; hop += 1) {
-    const response = await fetch(current, { redirect: "manual", signal });
+    let response = await fetch(current, { redirect: "manual", signal });
+    // Nightly has no alternate origin. Retry only before streaming and within the original deadline.
+    if (immutable && [502, 503, 504].includes(response.status)) {
+      const retryAfter = response.headers.get("retry-after") ?? "1";
+      await response.body?.cancel();
+      if (!/^\d+$/.test(retryAfter) || Number(retryAfter) > 60) throw new ReleaseError("download");
+      await delay(Number(retryAfter) * 1000, undefined, { signal });
+      response = await fetch(current, { redirect: "manual", signal });
+    }
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       await response.body?.cancel();
       if (immutable) throw new ReleaseError("integrity");
@@ -383,7 +408,10 @@ async function openArchiveStream(url: string, immutable = false) {
       current = location.toString();
       continue;
     }
-    if (!response.ok || !response.body) throw new ReleaseError("download");
+    if (!response.ok || !response.body) {
+      await response.body?.cancel();
+      throw new ReleaseError("download");
+    }
     return response.body;
   }
   throw new ReleaseError("integrity");
@@ -419,8 +447,9 @@ export async function stageHost(
   if (
     nightly !== isNightlyHost(asset.version) ||
     (nightly &&
-      (config.desktopEntry ||
-        config.electronAsNode ||
+      ((config.desktopEntry
+        ? !asset.nightlyDesktopSha
+        : config.electronAsNode || asset.nightlyDesktopSha !== undefined) ||
         asset.fallbackUrl !== undefined ||
         asset.url !== nightlyArchiveUrl(asset.version)))
   ) {
@@ -468,10 +497,13 @@ export async function stageHost(
     await run(tar, ["-xzf", archive], opts);
     const root = join(scratch, "package");
     const staged = snapshotBuild(config, join(root, "host/main.mjs"), asset.version);
+    if (asset.nightlyDesktopSha && manifestOf(staged.build.entry)?.buildSha !== asset.nightlyDesktopSha)
+      throw new ReleaseError("integrity");
     let dest = join(realpathSync(dir), `${asset.version}-${asset.digest}`);
     const target = () => ({
       ...staged,
       ...(nightly ? { nightlyDigest: asset.digest } : {}),
+      ...(asset.nightlyDesktopSha ? { nightlyDesktopSha: asset.nightlyDesktopSha } : {}),
       build: { ...staged.build, entry: join(dest, "host/main.mjs") },
     });
     if (existsSync(dest)) {

@@ -2,13 +2,15 @@
 // Fetches https://cdn.agentclientprotocol.com/registry/v1/latest/registry.json via Host,
 // links built-in Ramulus first-class integrations directly, and installs community/vendor ACP agents in one click.
 import type { HostClient } from "@ramulus/client";
-import type { AcpRegistryAgent, AcpRegistryCatalogResponse, AcpRegistryChannel, CustomAcpAgent } from "@ramulus/core";
+import type { AcpRegistryAgent, AcpRegistryCatalogResponse, AcpRegistryChannel } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { formatUserError } from "../../errors.ts";
 import { useT } from "../../i18n.tsx";
 import { ExecLogo, Icon } from "../../icons.tsx";
 import type { ShellApi } from "../../shell/api.ts";
 import { useDelayedPending } from "../../ui/use-delayed-pending.ts";
+import { BatchInstall } from "../BatchInstall.tsx";
+import { isItemRejection, useInstallBatch } from "../use-install-batch.ts";
 
 const ACP_REGISTRY_CACHE = new WeakMap<HostClient, AcpRegistryCatalogResponse>();
 
@@ -37,7 +39,7 @@ export function AcpRegistrySheet({
   canManage: boolean;
   onClose: () => void;
   onOpenExecutor: (rawExecutorId: string) => void;
-  onInstalled: (agent: CustomAcpAgent) => void;
+  onInstalled: () => void;
 }) {
   const t = useT();
   const [catalog, setCatalog] = useState<AcpRegistryCatalogResponse | null>(
@@ -47,8 +49,10 @@ export function AcpRegistrySheet({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [filter, setFilter] = useState<RegistryFilter>("all");
-  const [busyId, setBusyId] = useState<string | null>(null);
   const [cardErrors, setCardErrors] = useState<Record<string, string>>({});
+  const scope = useMemo(() => (connected && canManage ? { client } : null), [client, connected, canManage]);
+  const installs = useInstallBatch(scope, "batch.registered");
+  const { progress } = installs;
   const closeRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
@@ -119,35 +123,70 @@ export function AcpRegistrySheet({
     });
   }, [catalog, needle, filter]);
 
-  const installItem = async (item: AcpRegistryAgent, channel?: AcpRegistryChannel) => {
-    if (!client.acpRegistry || !canManage || busyId) return;
-    setBusyId(item.id);
-    setCardErrors((prev) => {
-      const next = { ...prev };
-      delete next[item.id];
-      return next;
-    });
-    try {
-      const res = await client.acpRegistry.install({
-        registryId: item.id,
-        ...(channel ? { channel } : {}),
-        ...(item.installedCustomId ? { overwrite: true } : {}),
-      });
-      onInstalled(res.agent);
-      api.overlays.toast(
-        res.updated
-          ? t("agents.registry.updatedToast", { name: res.agent.name, version: item.version })
-          : t("agents.registry.installedToast", { name: res.agent.name }),
-        { kind: "ok" },
-      );
-      await load(false);
-    } catch (err) {
-      const msg = formatUserError(err, t);
-      setCardErrors((prev) => ({ ...prev, [item.id]: msg }));
-    } finally {
-      setBusyId(null);
-    }
+  const choices = items.flatMap((item) => {
+    if (item.installedCustomId || item.builtinExecutorId || !item.installableChannels?.length) return [];
+    const selected = filter === "binary" || filter === "npx" || filter === "uvx" ? filter : item.preferredChannel;
+    const channel = selected ?? item.installableChannels[0];
+    if (!channel || !item.installableChannels.includes(channel)) return [];
+    return [
+      {
+        id: item.id,
+        item,
+        channel,
+        title: item.name,
+        detail: [channelLabel(t, channel), item.version, item.authors[0]].filter(Boolean).join(" · "),
+        leading: (
+          <span className="ag-logo">
+            <ExecLogo executor={item.id} icon={item.icon ?? null} />
+          </span>
+        ),
+      },
+    ];
+  });
+
+  const install = async (
+    targets: { item: AcpRegistryAgent; channel?: AcpRegistryChannel | undefined }[],
+    reviewed = false,
+  ) => {
+    const registry = client.acpRegistry;
+    if (!registry || loading) return;
+    const result = await installs.run(
+      targets.map((target) => ({ ...target, id: target.item.id })),
+      async ({ item, channel }, current) => {
+        setCardErrors((prev) => {
+          const next = { ...prev };
+          delete next[item.id];
+          return next;
+        });
+        try {
+          const res = await registry.install({
+            registryId: item.id,
+            ...(channel ? { channel } : {}),
+            ...(reviewed ? { ifMissingAtVersion: item.version } : item.installedCustomId ? { overwrite: true } : {}),
+          });
+          ACP_REGISTRY_CACHE.delete(client);
+          if (!current()) return "stop";
+          if (targets.length === 1)
+            api.overlays.toast(
+              res.updated
+                ? t("agents.registry.updatedToast", { name: res.agent.name, version: item.version })
+                : t("agents.registry.installedToast", { name: res.agent.name }),
+              { kind: "ok" },
+            );
+          return "ready";
+        } catch (err) {
+          if (!current()) return "stop";
+          const msg = formatUserError(err, t);
+          setCardErrors((prev) => ({ ...prev, [item.id]: msg }));
+          return isItemRejection(err) ? "failed" : "stop";
+        }
+      },
+    );
+    if (!result) return;
+    if (result.done) onInstalled();
+    await load(false);
   };
+  const installItem = (item: AcpRegistryAgent, channel?: AcpRegistryChannel) => install([{ item, channel }]);
 
   const sourceLabel =
     catalog?.source === "live"
@@ -184,7 +223,7 @@ export function AcpRegistrySheet({
                 className="ibtn"
                 aria-label={t("agents.registry.refresh")}
                 data-tip={t("agents.registry.refresh")}
-                disabled={loading || !connected}
+                disabled={loading || !connected || installs.busy}
                 onClick={() => void load(true)}
               >
                 <Icon name="reload" cls={loading ? "sm ag-spin" : "sm"} />
@@ -211,20 +250,44 @@ export function AcpRegistrySheet({
             </div>
           ) : (
             <div className="ag-reg-sheet-body">
-              <label className="set-search ag-reg-search">
-                <Icon name="search" cls="sm" />
-                <input value={query} placeholder={t("set.agents.search")} onChange={(e) => setQuery(e.target.value)} />
-                {query ? (
-                  <button
-                    type="button"
-                    className="set-search-clear"
-                    aria-label={t("common.clear")}
-                    onClick={() => setQuery("")}
-                  >
-                    <Icon name="x" cls="xs" />
-                  </button>
-                ) : null}
-              </label>
+              <div className="ag-reg-toolbar">
+                <label className="set-search ag-reg-search">
+                  <Icon name="search" cls="sm" />
+                  <input
+                    value={query}
+                    placeholder={t("set.agents.search")}
+                    onChange={(e) => setQuery(e.target.value)}
+                  />
+                  {query ? (
+                    <button
+                      type="button"
+                      className="set-search-clear"
+                      aria-label={t("common.clear")}
+                      onClick={() => setQuery("")}
+                    >
+                      <Icon name="x" cls="xs" />
+                    </button>
+                  ) : null}
+                </label>
+                {canManage && connected && (
+                  <BatchInstall
+                    scope={JSON.stringify([client.baseUrl, catalog?.fetchedAt])}
+                    disabled={installs.busy || loading || !!error}
+                    choices={choices}
+                    onSubmit={(rows) => void install(rows, true)}
+                  />
+                )}
+              </div>
+              {progress ? (
+                <span className="set-sub" role="status">
+                  {progress}
+                </span>
+              ) : null}
+              {error && catalog ? (
+                <span className="set-error" role="alert">
+                  {error}
+                </span>
+              ) : null}
 
               {catalog?.warning ? (
                 <div className="notice att" role="status">
@@ -303,7 +366,7 @@ export function AcpRegistrySheet({
                 <div className="set-group ag-reg-list">
                   {items.map((item) => {
                     const channels = item.supportedChannels ?? [];
-                    const isBusy = busyId === item.id;
+                    const isBusy = installs.active?.has(item.id);
                     const cardErr = cardErrors[item.id];
                     const preferred = item.preferredChannel ?? channels[0] ?? null;
 
@@ -375,7 +438,7 @@ export function AcpRegistrySheet({
                                 type="button"
                                 className="ag-pill"
                                 data-state={item.updateAvailable ? "update" : "get"}
-                                disabled={Boolean(busyId)}
+                                disabled={!connected || loading || installs.busy}
                                 onClick={() => void installItem(item, preferred ?? undefined)}
                               >
                                 {isBusy
@@ -390,7 +453,7 @@ export function AcpRegistrySheet({
                                   className="ibtn xs ag-reg-chan-btn"
                                   aria-label={t("agents.registry.install")}
                                   aria-haspopup="menu"
-                                  disabled={Boolean(busyId)}
+                                  disabled={!connected || loading || installs.busy}
                                   onClick={(event) => {
                                     api.overlays.menu(
                                       event.currentTarget,

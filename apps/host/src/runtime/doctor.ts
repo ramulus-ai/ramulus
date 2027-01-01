@@ -21,6 +21,7 @@ export interface BuildDoctorReportOptions {
   cliInstallDir?: string;
   env?: NodeJS.ProcessEnv;
   fresh?: boolean;
+  legacyRuntimes?: boolean;
   signal?: AbortSignal;
   cliStatus?: CliInstallStatus;
   extraChecks?: readonly DoctorCheckItem[];
@@ -46,6 +47,7 @@ export async function buildDoctorReport(options: BuildDoctorReportOptions): Prom
   const env = options.env ?? options.runtimeManager.resolveEnv();
 
   const runtimes = await options.runtimeManager.inspectAll({
+    legacy: options.legacyRuntimes ?? false,
     ...(options.fresh !== undefined ? { fresh: options.fresh } : {}),
     ...(options.signal ? { signal: options.signal } : {}),
   });
@@ -167,17 +169,17 @@ export async function buildDoctorReport(options: BuildDoctorReportOptions): Prom
       ...(options.cliInstallDir ? { installDir: options.cliInstallDir } : {}),
       ...(options.profileCatalog ? { profileCatalog: options.profileCatalog } : {}),
     });
-  if (cli.ramulus.status === "installed" && cli.installDirOnPath) {
+  if (cli.ramulus.status === "installed" && cli.ramulus.onPath) {
     checks.push({
       id: "cli.ramulus",
       category: "cli",
       status: "ok",
       code: "cli_installed",
-      detail: `${cli.ramulus.targetPath}${cli.computer.status === "installed" ? " · ramulus-computer ready" : ""}`,
+      detail: `${cli.ramulus.targetPath}${cli.computer.status === "installed" ? ` · ${cli.computer.command} ready` : ""}`,
       action: null,
       runtimeId: null,
     });
-  } else if (cli.ramulus.status === "installed" && !cli.installDirOnPath) {
+  } else if (cli.ramulus.status === "installed") {
     checks.push({
       id: "cli.ramulus",
       category: "cli",

@@ -2,6 +2,7 @@
 // `@ramulus/companion` (315 KB 10-language species/colorway/pat-line catalog) or the full 85 KB `use-companion.ts`.
 import type { HostState } from "@ramulus/client";
 import {
+  type Assignment,
   type CompanionAppearance,
   type CompanionPoseState,
   type CompanionRef,
@@ -9,10 +10,11 @@ import {
   type CompanionSummary,
   type CompanionTurn,
   DEFAULT_COMPANION_APPEARANCE,
+  extractHostIdFromScopeKey,
+  splitHostScope,
 } from "@ramulus/core";
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { useHostStore, useHostTree } from "../host.tsx";
-import { useUi } from "../state/ui-store.ts";
 import { foregroundCompanionTurn, resolveCompanionDisplayStatus, resolveForegroundPhase } from "./display-status.ts";
 
 const EMPTY_COMPANIONS: readonly CompanionSummary[] = [];
@@ -69,6 +71,31 @@ export function resolveCompanionFromList(
     if (byPrimaryId) return byPrimaryId;
   }
   return companions.find((p) => p.isPrimary) ?? companions[0] ?? null;
+}
+
+/** No primary/default fallback for provenance. An assignment may point
+ * across Hosts or to an earlier data epoch of the same Host. */
+export function assignmentCompanion(
+  assignment: Assignment,
+  companions: readonly CompanionSummary[] = EMPTY_COMPANIONS,
+) {
+  const { agentId, hostId, dataEpoch } = assignment.fromAgent;
+  const { rawId, sourceKey } = splitHostScope(agentId);
+  if (sourceKey && extractHostIdFromScopeKey(sourceKey) !== hostId) return undefined;
+  const id = rawId === "operator" ? assignment.fromCompanionId : /^companion:([^:]+)$/.exec(rawId)?.[1];
+  if (!id || !dataEpoch) return undefined;
+  const matches = companions.filter((c) => {
+    const parts = splitHostScope(c.companionId);
+    return (
+      c.hostId === hostId &&
+      c.dataEpoch === dataEpoch &&
+      parts.rawId === id &&
+      parts.sourceKey === sourceKey &&
+      c.name.trim() &&
+      c.status !== "archived"
+    );
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /** Avatar expression for a Companion: the pose of its unified display status (see `display-status.ts`). */
@@ -131,21 +158,15 @@ export interface CompanionChromeSummary {
 export function useCompanionChromeSummary(targetRef?: CompanionRef | null): CompanionChromeSummary {
   const allCompanions = useHostTree((s) => s.allCompanions ?? s.companions ?? EMPTY_COMPANIONS);
   const primaryCompanionId = useHostTree((s) => s.primaryCompanionId);
-  const selectedRef = useUi((s) => s.selectedCompanionRef);
 
   const primaryCompanion = useMemo(
     () => resolveCompanionFromList(allCompanions, null, primaryCompanionId),
     [allCompanions, primaryCompanionId],
   );
-  const effectiveCompanion = useMemo(() => {
-    const activeCompanion =
-      targetRef !== undefined
-        ? resolveCompanionFromList(allCompanions, targetRef, primaryCompanionId)
-        : primaryCompanion;
-    return (
-      activeCompanion ?? resolveCompanionFromList(allCompanions, selectedRef, primaryCompanionId) ?? primaryCompanion
-    );
-  }, [allCompanions, primaryCompanion, primaryCompanionId, selectedRef, targetRef]);
+  const effectiveCompanion = useMemo(
+    () => (targetRef ? resolveCompanionFromList(allCompanions, targetRef, primaryCompanionId) : primaryCompanion),
+    [allCompanions, primaryCompanion, primaryCompanionId, targetRef],
+  );
 
   const effectiveCompanionId = effectiveCompanion?.companionId ?? null;
   const config = useCompanionSlice(effectiveCompanionId, (s) =>

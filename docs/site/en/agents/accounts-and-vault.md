@@ -30,7 +30,7 @@ When you prefer API-key authentication, custom OpenAI/Anthropic-compatible gatew
 
 - **OS Keychain protection**: Vault master keys are stored in the platform's native keychain (`dev.ramulus.host.vault` on macOS Keychain, Windows Credential Manager, or Linux Secret Service).
 - **Zero plaintext printing**: Secrets are accepted via `--secret-stdin` or masked UI inputs, verified live against the provider, and automatically registered with the Host's secret redactor so values never leak into logs, terminal output, history search, or push notifications.
-- **Reference protection**: Deleting a credential referenced by an active Profile or MCP server returns a `409` conflict guard unless you explicitly pass `--force`.
+- **Reference protection**. Review the output of `vault list` before removal. A force removal requires the reviewed `--review-version` and can detach eligible bindings only. Release protected references such as MCP accounts, webhooks, pools and active sessions first. Launch settings remain in place.
 
 ```sh
 # Check SecretVault protection level and locally discovered AI services
@@ -47,6 +47,8 @@ pnpm ramulus vault list
 pnpm ramulus vault verify <credential-id>
 pnpm ramulus vault remove <credential-id>
 ```
+
+If the vault is unavailable, preserve the original files and check the Host’s key store. Use `pnpm ramulus vault recheck` to check the current state. When the Host offers a matching encrypted backup, `pnpm ramulus vault restore` restores that version. Verify the result with `vault list` before resuming dependent sessions.
 
 ## Isolated Multi-Account Profiles
 

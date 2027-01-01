@@ -62,6 +62,41 @@ describe("ChangesPanel simplified UX, smart commit, and inline Commits history",
     }
   });
 
+  it("keeps commits visible during paging and discards a superseded page on refresh", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const read = fixture.workspaceCommits!.bind(fixture);
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let signal: AbortSignal | undefined;
+    vi.spyOn(fixture, "workspaceCommits").mockImplementation(async (ws, opts, current) => {
+      const page = await read(ws, opts);
+      if (!opts?.skip) return { ...page, hasMore: true };
+      signal = current;
+      await delayed;
+      return { ...page, hasMore: false };
+    });
+    try {
+      await openChangesSidebar(fixture);
+      const group = screen.getByRole("group", { name: /变更范围|Change scope/i });
+      fireEvent.click(within(group).getByRole("button", { name: /提交|Commits/i }));
+      const more = await screen.findByRole("button", { name: /加载更早的提交|Load older commits/i });
+      fireEvent.click(more);
+      await waitFor(() => expect(more.querySelector(".loading-dots")).toBeTruthy());
+      expect(screen.getByRole("button", { name: /feat: simplify workspace changes/i })).toBeTruthy();
+      fireEvent.click(document.querySelector(".ctoolbar .ftoolbar-acts button")!);
+      expect(signal?.aborted).toBe(true);
+      await act(async () => release());
+      expect(screen.getByRole("button", { name: /加载更早的提交|Load older commits/i }).hasAttribute("disabled")).toBe(
+        false,
+      );
+    } finally {
+      release();
+      fixture.dispose();
+    }
+  });
+
   it("renders a unified Changes list (no Staged/Unstaged tabs or sections), only Refresh in toolbar, and inline Commits history", async () => {
     const { fixture } = await openChangesSidebar();
     try {
@@ -99,6 +134,54 @@ describe("ChangesPanel simplified UX, smart commit, and inline Commits history",
 
       // DiffView opens in read-only commit diff mode showing the short hash tag.
       await waitFor(() => expect(document.querySelector(".diff-commit-tag")?.textContent).toBe("bf5f6ff"));
+    } finally {
+      fixture.dispose();
+    }
+  });
+
+  it("previews untracked images with Git controls and stops showing disk bytes when the index diverges", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const path = "photo.PNG";
+    const file = { path, status: "A", additions: null, deletions: null } as const;
+    const working = { ...file, area: "unstaged", untracked: true } as const;
+    const staged = { ...file, area: "staged" } as const;
+    const other = { ...working, path: "readme.txt" };
+    const read = vi.spyOn(fixture, "readFilePreview").mockResolvedValue(new Blob(["image"], { type: "image/png" }));
+    const changes = vi
+      .spyOn(fixture, "workspaceChanges")
+      .mockResolvedValue({ branch: "main", files: [working, other] });
+    const stage = vi.spyOn(fixture, "stageChanges").mockImplementation(async () => {
+      const next = { branch: "main", files: [staged, other] };
+      changes.mockResolvedValue(next);
+      return next;
+    });
+    vi.spyOn(fixture, "workspaceDiff").mockImplementation(async (_ws, _path, area) => ({
+      patch: area === "staged" ? "Binary files /dev/null and b/photo.PNG differ\n" : null,
+    }));
+    try {
+      const { store } = await openChangesSidebar(fixture);
+      const list = vi.spyOn(fixture, "listFiles");
+      fireEvent.click(await screen.findByRole("treeitem", { name: /photo.PNG/ }));
+      const image = () => document.querySelector('.diff-view [data-media-kind="image"]');
+      await waitFor(() => expect(image()).toBeTruthy(), { timeout: 4000 });
+      expect(document.querySelectorAll(".diff-view .fv-head")).toHaveLength(1);
+      expect(document.querySelector(".diff-file-nav")).toBeTruthy();
+      expect(read.mock.calls[0]?.slice(0, 2)).toEqual(["w-main", path]);
+      expect(list).not.toHaveBeenCalled();
+
+      fireEvent.click(document.querySelector(".diff-stage-btn")!);
+      await waitFor(() => expect(stage).toHaveBeenCalledWith("w-main", [path]));
+      await waitFor(() => expect(document.querySelector(".diff-stage-btn")?.textContent).toMatch(/Unstage|取消暂存/));
+      await waitFor(() => expect(image()).toBeTruthy());
+      expect(read).toHaveBeenCalledOnce();
+      act(() =>
+        store.primeWorkspaceChanges?.("w-main", {
+          branch: "main",
+          files: [staged, { ...file, area: "unstaged", status: "M" }],
+        }),
+      );
+      await waitFor(() => expect(document.querySelector(".change-patch")).toBeTruthy());
+      expect(image()).toBeNull();
     } finally {
       fixture.dispose();
     }

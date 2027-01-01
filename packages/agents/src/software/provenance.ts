@@ -6,6 +6,7 @@ import type { ExecutorId, InstallProvenance, NativeConfigFile, NativeEnvironment
 import stripJsonComments from "strip-json-comments";
 import { detectNativeGatewayForExecutor } from "../internal/native-gateways.ts";
 import { binaryOverrideVar } from "../internal/process.ts";
+import { forwardingTarget } from "../internal/windows-launch.ts";
 import { getAgentManifest } from "../registry.ts";
 
 async function safeRealpath(path: string): Promise<string> {
@@ -39,12 +40,8 @@ async function inspectWrapperTarget(binaryPath: string): Promise<string | null> 
     const info = await lstat(binaryPath);
     if (!info.isFile() || info.size > 16_384) return null;
     const text = await readFile(binaryPath, "utf8");
-    if (/\.(cmd|bat)$/i.test(binaryPath)) {
-      const cmdMatch = text.match(/(?:%dp0%|%~dp0)[\\/]+(node_modules[\\/][^\s"'`]+)/i);
-      if (cmdMatch?.[1]) {
-        return resolve(dirname(binaryPath), cmdMatch[1].replaceAll("\\", sep));
-      }
-      return null;
+    if (/\.(cmd|bat)$/i.test(binaryPath) || process.platform === "win32") {
+      return forwardingTarget(binaryPath, text)?.path ?? null;
     }
     if (!text.startsWith("#!")) return null;
     // Match `exec ... "/path/to/target"` or `node /path/to/node_modules/...`
@@ -87,7 +84,9 @@ async function detectPackageManagerFromPath(
 ): Promise<Extract<InstallProvenance, { kind: "package_manager" }> | null> {
   const normalized = realPath.replaceAll("\\", "/");
   // Extract scoped or unscoped package name after node_modules/
-  const nmMatch = normalized.match(/\/node_modules\/((?:@[^/]+\/)?[^/]+)(?:\/|$)/);
+  // pnpm stores packages under node_modules/.pnpm/<key>/node_modules/<name>.
+  // The store directory is never a package to upgrade.
+  const nmMatch = [...normalized.matchAll(/\/node_modules\/((?:@[^/]+\/)?[^/]+)(?=\/|$)/g)].at(-1);
   const pkgName = nmMatch?.[1] ?? defaultPackageName;
 
   if (normalized.includes("/pnpm/") || normalized.includes("/.pnpm/") || normalized.includes("/pnpm-global/")) {

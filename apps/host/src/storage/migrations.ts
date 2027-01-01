@@ -106,6 +106,21 @@ export function verifyLedger(db: Database.Database, version: number, chain: Map<
   if (version >= 33) {
     db.prepare("SELECT id, scope, workspace_id, status, data FROM specs LIMIT 0");
   }
+  // An empty replacement table would discard authorities, pending effects,
+  // recovery references or deletion history. Check before CREATE IF NOT EXISTS.
+  if (version >= 35) {
+    db.prepare("SELECT workspace, kind, id, owner, data FROM plugin_records LIMIT 0");
+    db.prepare("SELECT seq, workspace, audience, data FROM plugin_events LIMIT 0");
+    db.prepare("SELECT id, generation, digest, created_at, data FROM plugin_generations LIMIT 0");
+    db.prepare("SELECT id, generation FROM plugin_installations LIMIT 0");
+    db.prepare("SELECT entry_id, revision, digest FROM plugin_skill_revisions LIMIT 0");
+    db.prepare("SELECT id, generation, name, before_digest, after_digest, status FROM plugin_deliveries LIMIT 0");
+    db.prepare("SELECT installation, workspace, subject, key, revision, value, bytes FROM plugin_state LIMIT 0");
+  }
+  if (version >= 36) {
+    db.prepare(`SELECT workspace, run_id, started_at, updated_at, inspect_after, actor_kind, digest, capabilities,
+      preview, command_id FROM plugin_run_audit LIMIT 0`);
+  }
 }
 
 export function validateMigrationChain(

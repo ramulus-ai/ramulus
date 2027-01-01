@@ -64,6 +64,9 @@ describe("dev reload graph classifier", () => {
       "studio/service.ts",
       "application/library.ts",
       "computer/http.ts",
+      "plugins/staged-file.ts",
+      "teams/routes.ts",
+      "teams/files.ts",
       "workspace/files.ts",
       "workspace/changes.ts",
     ];
@@ -76,7 +79,10 @@ describe("dev reload graph classifier", () => {
     const expectedRestart = [
       join(srcDir, "main.ts"),
       join(srcDir, "host.ts"),
+      join(srcDir, "teams/host.ts"),
+      join(srcDir, "teams/policy.ts"),
       join(srcDir, "studio/runtime.ts"),
+      join(srcDir, "application/plugins/runs.ts"),
       join(srcDir, "application/command-error.ts"),
       join(srcDir, "application/agents/runtime.ts"),
       join(srcDir, "connections/scope.ts"),

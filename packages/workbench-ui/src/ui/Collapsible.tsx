@@ -1,6 +1,6 @@
 // Smooth interruptible CSS-grid disclosure (`0fr` ↔ `1fr`) that unmounts hidden subtrees
 // after closing so collapsed tool outputs and reasoning blocks keep zero idle DOM cost.
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useEffectEvent, useState } from "react";
 import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
 
 const COLLAPSE_FALLBACK_MS = 280;
@@ -14,6 +14,7 @@ export function Collapsible({
   className = "",
   innerClassName = "",
   startingStyle = false,
+  onOpened,
 }: {
   open: boolean;
   children: ReactNode;
@@ -21,6 +22,8 @@ export function Collapsible({
   innerClassName?: string;
   /** The caller supplies a CSS @starting-style instead of staging the entrance across two frames. */
   startingStyle?: boolean;
+  /** Called once the opening transition has settled, including reduced motion. */
+  onOpened?: () => void;
 }) {
   // Initial and virtualized mounts must not replay a disclosure. Once mounted,
   // reverse the current CSS transition without hiding or remounting the body.
@@ -31,8 +34,13 @@ export function Collapsible({
     setPhase("closing");
   }
 
+  const notifyOpened = useEffectEvent(() => onOpened?.());
   useEffect(() => {
-    if (phase === "closed" || phase === "open") return;
+    if (phase === "closed") return;
+    if (phase === "open") {
+      notifyOpened();
+      return;
+    }
     const finish = () => setPhase(phase === "closing" ? "closed" : "open");
     if (prefersReducedMotion()) {
       finish();
@@ -64,6 +72,17 @@ export function Collapsible({
       inert={!open ? true : undefined}
       onTransitionEnd={(e) => {
         if (e.target !== e.currentTarget || e.propertyName !== "grid-template-rows") return;
+        // An opening event may already be queued when the tool finishes.
+        // Let the reverse transition own cleanup, even on its first frame.
+        const reversing = e.currentTarget
+          .getAnimations?.()
+          .some(
+            (animation) =>
+              "transitionProperty" in animation &&
+              animation.transitionProperty === e.propertyName &&
+              (animation.pending || animation.playState === "running"),
+          );
+        if (reversing) return;
         setPhase(open ? "open" : "closed");
       }}
     >

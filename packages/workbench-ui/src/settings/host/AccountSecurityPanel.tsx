@@ -1,7 +1,7 @@
 // Modular Cloud Account security, linked sign-in methods, active Cloud sessions,
 // and Cross-Device Web Push / Email Digest sections.
 // Reused across Settings › Ramulus Account, Settings › Notifications, and Settings › Device pairing.
-import { type CloudClient, createCloudClient } from "@ramulus/client";
+import { type CloudClient, cloudLoginKey, createCloudClient } from "@ramulus/client";
 import type {
   CloudAccountPreferences,
   CloudActiveSession,
@@ -12,6 +12,8 @@ import type {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
+import { browserPushRegistration, supportsBrowserPush } from "../../model/browser-push.ts";
+import { isCurrentCloudLogin, useStoredCloudLogin } from "../../model/cloud-scope.ts";
 import {
   ensureFreshCloudSession,
   oauthRedirectUriForPlatform,
@@ -20,24 +22,9 @@ import {
 import { openExternalUrl } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { Row, SetSection } from "../controls.tsx";
 import { openCloudSignInDialog } from "./CloudSignInDialog.tsx";
-
-function base64UrlToUint8Array(base64Url: string): Uint8Array<ArrayBuffer> {
-  const padded = base64Url.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (base64Url.length % 4)) % 4);
-  const raw = atob(padded);
-  const out = new Uint8Array(raw.length);
-  for (let i = 0; i < raw.length; i++) out[i] = raw.charCodeAt(i);
-  return out;
-}
-
-function bytesToBase64Url(buf: ArrayBuffer | null): string {
-  if (!buf) return "";
-  const bytes = new Uint8Array(buf);
-  let bin = "";
-  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i] ?? 0);
-  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-}
 
 function useResolvedCloudAccess(
   injectedCloud?: CloudClient,
@@ -45,7 +32,8 @@ function useResolvedCloudAccess(
   distribution?: "nightly",
 ): { cloud: CloudClient; ensureAccessToken: () => Promise<string | null>; signedIn: boolean; isPaidPlan: boolean } {
   const acct = useCloudAccountState();
-  const controlPlaneUrl = acct.hostStatus?.controlPlaneUrl ?? undefined;
+  const login = useStoredCloudLogin();
+  const controlPlaneUrl = login?.controlPlaneUrl ?? acct.hostStatus?.controlPlaneUrl ?? undefined;
   const cloud = useMemo(
     () =>
       injectedCloud ??
@@ -56,18 +44,24 @@ function useResolvedCloudAccess(
   injectedTokenRef.current = injectedEnsureToken;
   const ensureAccessToken = useCallback(async () => {
     if (injectedTokenRef.current) return injectedTokenRef.current();
+    if (!isCurrentCloudLogin(login, cloud.controlPlaneUrl)) return null;
     const fresh = await ensureFreshCloudSession(cloud);
-    return fresh?.accessToken ?? null;
-  }, [cloud]);
-  const plan = acct.session?.user.plan ?? acct.hostStatus?.user?.plan ?? "free";
-  return { cloud, ensureAccessToken, signedIn: Boolean(acct.session), isPaidPlan: plan !== "free" };
+    return isCurrentCloudLogin(login, cloud.controlPlaneUrl) ? (fresh?.accessToken ?? null) : null;
+  }, [cloud, login]);
+  const plan = login?.user.plan ?? acct.hostStatus?.user?.plan ?? "free";
+  return { cloud, ensureAccessToken, signedIn: Boolean(login), isPaidPlan: plan !== "free" };
 }
 
 /**
  * Cross-Device Cloud Web Push (VAPID) & Email Alerts/Digests section.
  * Mounted directly inside Settings › Notifications so all notification preferences live in one place.
  */
-export function CloudPushAndEmailSection({
+export function CloudPushAndEmailSection(props: Parameters<typeof CloudPushAndEmailSectionForLogin>[0] = {}) {
+  const login = useStoredCloudLogin();
+  return <CloudPushAndEmailSectionForLogin key={cloudLoginKey(login) ?? "signed-out"} {...props} />;
+}
+
+function CloudPushAndEmailSectionForLogin({
   cloud: injectedCloud,
   ensureAccessToken: injectedEnsureToken,
   asSetSection = true,
@@ -135,35 +129,21 @@ export function CloudPushAndEmailSection({
     setBusy("push");
     setError(null);
     try {
-      if (typeof window === "undefined" || !("serviceWorker" in navigator) || !("PushManager" in window)) {
+      if (!supportsBrowserPush()) {
         throw new Error(t("cloudAccount.pushUnsupported"));
       }
       if (!vapidPublicKey) {
         throw new Error(t("cloudAccount.pushUnavailable"));
       }
-      const permission = await Notification.requestPermission();
-      if (permission !== "granted") {
-        throw new Error(t("cloudAccount.pushDenied"));
-      }
-      const reg = await navigator.serviceWorker.ready;
-      let sub = await reg.pushManager.getSubscription();
-      if (!sub) {
-        sub = await reg.pushManager.subscribe({
-          userVisibleOnly: true,
-          applicationServerKey: base64UrlToUint8Array(vapidPublicKey),
-        });
-      }
-      const p256dh = bytesToBase64Url(sub.getKey("p256dh"));
-      const auth = bytesToBase64Url(sub.getKey("auth"));
+      const registration = await browserPushRegistration(vapidPublicKey, api.platform.kind);
+      if (!registration)
+        throw new Error(
+          t(Notification.permission === "granted" ? "cloudAccount.pushUnavailable" : "cloudAccount.pushDenied"),
+        );
       const token = await ensureAccessToken();
       if (!token) return;
-      await cloud.registerPushSubscription(token, {
-        endpoint: sub.endpoint,
-        p256dh,
-        auth,
-        deviceLabel: typeof navigator !== "undefined" ? navigator.platform || "Browser" : "Browser",
-        platform: api.platform.kind,
-      });
+      const result = await cloud.registerPushSubscription(token, registration);
+      if (!result.ok) throw new Error(t("cloudAccount.pushUnavailable"));
       api.overlays.toast(t("cloudAccount.pushEnabledToast"), { kind: "ok" });
       await loadPushState();
     } catch (err) {
@@ -206,7 +186,7 @@ export function CloudPushAndEmailSection({
     }
   };
 
-  const browserPushSupported = typeof window !== "undefined" && "serviceWorker" in navigator && "PushManager" in window;
+  const browserPushSupported = supportsBrowserPush();
 
   if (!signedIn) {
     const signedOutRow = (
@@ -333,7 +313,7 @@ export function CloudPushAndEmailSection({
     <SetSection
       setting="cloudAccount.pushSectionTitle"
       title={t("cloudAccount.pushSectionTitle")}
-      actions={loading ? <span className="tag">…</span> : undefined}
+      actions={loading ? <SurfacePending variant="inline" /> : undefined}
     >
       {rows}
     </SetSection>
@@ -343,7 +323,12 @@ export function CloudPushAndEmailSection({
 /**
  * Linked Sign-In Methods (GitHub / Google) section for Settings › Ramulus Account.
  */
-export function CloudLinkedProvidersSection({
+export function CloudLinkedProvidersSection(props: Parameters<typeof CloudLinkedProvidersSectionForLogin>[0] = {}) {
+  const login = useStoredCloudLogin();
+  return <CloudLinkedProvidersSectionForLogin key={cloudLoginKey(login) ?? "signed-out"} {...props} />;
+}
+
+function CloudLinkedProvidersSectionForLogin({
   cloud: injectedCloud,
   ensureAccessToken: injectedEnsureToken,
   providers = { github: true, google: true, email: true },
@@ -474,7 +459,12 @@ export function CloudLinkedProvidersSection({
 /**
  * Active Ramulus Account Sessions section (reused in Settings › Account and Settings › Device pairing).
  */
-export function CloudSessionsSection({
+export function CloudSessionsSection(props: Parameters<typeof CloudSessionsSectionForLogin>[0] = {}) {
+  const login = useStoredCloudLogin();
+  return <CloudSessionsSectionForLogin key={cloudLoginKey(login) ?? "signed-out"} {...props} />;
+}
+
+function CloudSessionsSectionForLogin({
   cloud: injectedCloud,
   ensureAccessToken: injectedEnsureToken,
   asSetSection = false,
@@ -490,25 +480,23 @@ export function CloudSessionsSection({
     injectedEnsureToken,
     api.platform.distribution === "nightly" ? "nightly" : undefined,
   );
-  const [sessions, setSessions] = useState<CloudActiveSession[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [sessions, setSessions] = useState<CloudActiveSession[] | null>(null);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const loadSessions = useCallback(async () => {
+    setLoadFailed(false);
     if (!signedIn) {
-      setSessions([]);
+      setSessions(null);
       return;
     }
-    setLoading(true);
     try {
       const token = await ensureAccessToken();
-      if (!token) return;
-      setSessions(await cloud.listSessions(token));
+      if (token) setSessions(await cloud.listSessions(token));
+      else setLoadFailed(true);
     } catch {
-      // Non-fatal
-    } finally {
-      setLoading(false);
+      setLoadFailed(true);
     }
   }, [cloud, ensureAccessToken, signedIn]);
 
@@ -525,7 +513,7 @@ export function CloudSessionsSection({
       const token = await ensureAccessToken();
       if (!token) return;
       await cloud.revokeSession(token, sessionId);
-      setSessions((prev) => prev.filter((s) => s.id !== sessionId));
+      setSessions((prev) => prev?.filter((s) => s.id !== sessionId) ?? null);
       api.overlays.toast(t("cloudAccount.sessionRevoked"), { kind: "ok" });
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -534,6 +522,11 @@ export function CloudSessionsSection({
     }
   };
 
+  const count = sessions ? (
+    <span className={asSetSection ? "tag num" : undefined}>{sessions.length}</span>
+  ) : loadFailed ? null : (
+    <SurfacePending variant="value" />
+  );
   const body = (
     <div
       style={{ display: "flex", flexDirection: "column", gap: 8 }}
@@ -542,7 +535,7 @@ export function CloudSessionsSection({
       {!asSetSection ? (
         <div className="rm-acct-section-label">
           <span>{t("cloudAccount.sessionsTitle")}</span>
-          <span>{loading ? "…" : String(sessions.length)}</span>
+          {count}
         </div>
       ) : null}
       {error ? (
@@ -550,10 +543,17 @@ export function CloudSessionsSection({
           {error}
         </div>
       ) : null}
-      {sessions.length === 0 && !loading ? (
+      {loadFailed ? (
+        <div className="rm-acct-alert" role="alert">
+          {t("changes.refreshFailed")}
+          <button type="button" className="btn xs ghost" onClick={() => void loadSessions()}>
+            {t("common.retry")}
+          </button>
+        </div>
+      ) : sessions?.length === 0 ? (
         <span className="rm-acct-host-bind-sub">{t("cloudAccount.noSessions")}</span>
       ) : null}
-      {sessions.map((s) => (
+      {sessions?.map((s) => (
         <div key={s.id} className="rm-acct-host-item">
           <div className="rm-acct-host-meta">
             <div className="rm-acct-host-name-row">
@@ -584,11 +584,7 @@ export function CloudSessionsSection({
   if (!asSetSection) return body;
 
   return (
-    <SetSection
-      setting="cloudAccount.sessionsTitle"
-      title={t("cloudAccount.sessionsTitle")}
-      actions={<span className="tag num">{loading ? "…" : String(sessions.length)}</span>}
-    >
+    <SetSection setting="cloudAccount.sessionsTitle" title={t("cloudAccount.sessionsTitle")} actions={count}>
       <div style={{ padding: "12px 16px 14px" }}>
         <p className="rm-acct-sub" style={{ marginBottom: 10 }}>
           {t("cloudAccount.sessionsPeersLead")}

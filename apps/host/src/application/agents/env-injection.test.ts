@@ -25,6 +25,7 @@ import type { z } from "zod";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
 import { createControlledAdapter } from "../../testing/controlled-adapter.ts";
+import { createHandoffAdapter } from "../../testing/handoff-account.ts";
 import { executeCommand } from "../commands.ts";
 import { collectWorkspaceEnvContext, type EnvContextStore } from "./env-context.ts";
 
@@ -190,8 +191,8 @@ describe("Guidance-First Environment Injection & Minimal Hard-Redline Intercepti
     git(repoDir, ["add", "."]);
     git(repoDir, ["commit", "-m", "init"]);
 
-    const codex = createControlledAdapter("codex");
-    const claude = createControlledAdapter("claude");
+    const codex = createHandoffAdapter("codex");
+    const claude = createHandoffAdapter("claude");
     const host = createHost(
       {
         host: "127.0.0.1",

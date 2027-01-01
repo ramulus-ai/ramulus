@@ -2,6 +2,7 @@
 // reused by both MediaPreview (workspace file preview) and ImageLightbox (message stream).
 import {
   type CSSProperties,
+  type ReactNode,
   type MouseEvent as RMouseEvent,
   type PointerEvent as RPointerEvent,
   useCallback,
@@ -130,6 +131,7 @@ export function ImageStage({
   transitionDirection,
   onZoomChange,
   onNaturalSize,
+  onFitted,
   onFitPercentChange,
   onEffectivePercentChange,
   onGestureScaleChange,
@@ -141,6 +143,7 @@ export function ImageStage({
   onLongPress,
   onContextMenu,
   onLongPressHaptic,
+  overlay,
 }: {
   src: string;
   fallbackSrc?: string | null | undefined;
@@ -164,6 +167,7 @@ export function ImageStage({
   transitionDirection?: ImageSlideDirection | undefined;
   onZoomChange: (next: PreviewZoom) => void;
   onNaturalSize?: ((dim: { width: number; height: number }) => void) | undefined;
+  onFitted?: ((mat: HTMLElement) => void) | undefined;
   onFitPercentChange?: ((percent: number) => void) | undefined;
   onEffectivePercentChange?: ((percent: number) => void) | undefined;
   onGestureScaleChange?: ((scale: number) => void) | undefined;
@@ -175,6 +179,7 @@ export function ImageStage({
   onLongPress?: ((event: { x: number; y: number; target: EventTarget | null }) => void) | undefined;
   onContextMenu?: ((event: { x: number; y: number; target: EventTarget | null }) => void) | undefined;
   onLongPressHaptic?: (() => void) | undefined;
+  overlay?: ReactNode;
 }) {
   const slideKey = imageKey ?? alt;
   const activeSrc = src || fallbackSrc || "";
@@ -925,6 +930,10 @@ export function ImageStage({
   // Once any version (fallback thumb or full-res) of this slideKey has decoded, keep data-loaded="true"
   // so upgrading fallbackSrc -> src NEVER blanks out the visible image.
   const isLoaded = Boolean(activeSrc && decoded?.slideKey === slideKey);
+  const fitted = isLoaded && fitWidth !== null && fitHeight !== null;
+  useLayoutEffect(() => {
+    if (fitted && matRef.current) onFitted?.(matRef.current);
+  }, [fitted, onFitted]);
   const holdoverPhase: "holding" | "exiting" | null = holdover ? (isLoaded ? "exiting" : "holding") : null;
   const snapMatNow = matSnapSlideKeyRef.current === slideKey;
 
@@ -1184,6 +1193,7 @@ export function ImageStage({
                   onError?.();
                 }}
               />
+              {fitted && overlay}
             </div>
           </div>
         ) : null}

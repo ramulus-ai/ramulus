@@ -10,7 +10,7 @@ import type { DesktopShellPreferences, DesktopUpdateMode, DesktopUpdateStatus } 
 import { openExternalUrl } from "../platform-io.ts";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
-import { ReleaseNotes, UpdateNotice, useMobileUpdate, useWebUpdate } from "../shell/UpdateNotice.tsx";
+import { OpenDownloads, ReleaseNotes, UpdateNotice, useMobileUpdate, useWebUpdate } from "../shell/UpdateNotice.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { WizardFooter, WizardHead, WizardStep } from "../ui/Wizard.tsx";
 import { PageHead, Row, Seg, SetSection } from "./controls.tsx";
@@ -38,6 +38,9 @@ export function AboutPage({
   const web = useWebUpdate();
   const mobile = useMobileUpdate();
   const mobileUpdater = api.platform.mobileUpdates;
+  const patches = api.platform.frontendPatches;
+  const [frontend, setFrontend] = useState<boolean>();
+  const [savingFrontend, setSavingFrontend] = useState(false);
   const isNightly = api.platform.distribution === "nightly";
   const webAppUrl = isNightly ? RAMULUS_URLS.webAppNightly : RAMULUS_URLS.webApp;
   const onOfficialWebApp = api.platform.kind === "web" && isAlreadyOnOfficialWebApp();
@@ -52,18 +55,15 @@ export function AboutPage({
 
   const [updatePrefs, setUpdatePrefs] = useState(cachedPrefs);
   const [savingPrefs, setSavingPrefs] = useState(false);
-  const [savedSetting, setSavedSetting] = useState<string>();
   const [updateStatus, setUpdateStatus] = useState<DesktopUpdateStatus | null>(cachedStatus);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
 
   const mountedRef = useRef(true);
-  const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
     };
   }, []);
 
@@ -101,7 +101,7 @@ export function AboutPage({
     };
   }, [desktop]);
 
-  const saveUpdatePreference = async (key: string, patch: Partial<DesktopShellPreferences>) => {
+  const saveUpdatePreference = async (patch: Partial<DesktopShellPreferences>) => {
     if (!desktop || savingPrefs) return;
     setSavingPrefs(true);
     try {
@@ -110,9 +110,6 @@ export function AboutPage({
       ABOUT_PREFS_CACHE.set(desktop, res.prefs);
       setUpdatePrefs(res.prefs);
       triggerHaptic(api.platform, api.ui, "selection");
-      setSavedSetting(key);
-      if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-      savedTimerRef.current = setTimeout(() => setSavedSetting(undefined), 1600);
     } catch (err) {
       if (mountedRef.current) {
         api.overlays.toast(formatUserError(err, t), { kind: "err" });
@@ -121,6 +118,35 @@ export function AboutPage({
       if (mountedRef.current) setSavingPrefs(false);
     }
   };
+
+  useEffect(() => {
+    if (!patches) return;
+    let alive = true;
+    void patches
+      .status()
+      .then((value) => {
+        if (alive) setFrontend(value.enabled);
+      })
+      .catch(() => {
+        if (alive) api.overlays.toast(t("updater.errorGeneric"), { kind: "err" });
+      });
+    return () => {
+      alive = false;
+    };
+  }, [patches, api, t]);
+
+  async function toggleFrontend() {
+    if (!patches || frontend === undefined || savingFrontend) return;
+    setSavingFrontend(true);
+    try {
+      const value = await patches.setEnabled({ enabled: !frontend });
+      if (mountedRef.current) setFrontend(value.enabled);
+    } catch (error) {
+      if (mountedRef.current) api.overlays.toast(formatUserError(error, t), { kind: "err" });
+    } finally {
+      if (mountedRef.current) setSavingFrontend(false);
+    }
+  }
 
   const handleCheckUpdates = async () => {
     if (
@@ -329,6 +355,7 @@ export function AboutPage({
                 {checkFailed && updateStatus?.message && (
                   <Disclosure summary={t("error.details")}>{updateStatus.message}</Disclosure>
                 )}
+                {(mobile?.state === "error" || mobile?.state === "idle") && <OpenDownloads />}
                 {mobile?.state === "error" && (
                   <button type="button" className="release-notes" onClick={mobileUpdater?.openWebsite}>
                     {t("updater.openDownload")} <Icon name="externalLink" cls="xs" />
@@ -456,6 +483,45 @@ export function AboutPage({
         </SetSection>
       ) : null}
 
+      {(patches || (mobileUpdater?.autoDownload && mobileUpdater.setAutoDownload)) && (
+        <SetSection setting="about.mobileDownloads" title={t("set.desktop.updates")}>
+          {patches && (
+            <Row title={t("updater.frontend")} sub={t("updater.frontendHint")}>
+              <button
+                type="button"
+                className="switch"
+                role="switch"
+                aria-label={t("updater.frontend")}
+                aria-checked={frontend === true}
+                disabled={frontend === undefined || savingFrontend}
+                onClick={() => void toggleFrontend()}
+              />
+            </Row>
+          )}
+          {mobileUpdater?.autoDownload && mobileUpdater.setAutoDownload && (
+            <Row
+              title={t("set.desktop.updateMode")}
+              sub={t(mobileUpdater.autoDownload() ? "updater.prefetchHint" : "updater.notifyHint")}
+            >
+              <Seg<"auto" | "notify">
+                label={t("set.desktop.updateMode")}
+                value={mobileUpdater.autoDownload() ? "auto" : "notify"}
+                options={[
+                  ["auto", t("set.desktop.updateAuto")],
+                  ["notify", t("set.desktop.updateNotify")],
+                ]}
+                onChange={(value) => {
+                  try {
+                    mobileUpdater.setAutoDownload?.(value === "auto");
+                  } catch (error) {
+                    api.overlays.toast(formatUserError(error, t), { kind: "err" });
+                  }
+                }}
+              />
+            </Row>
+          )}
+        </SetSection>
+      )}
       {desktop && updState !== "unsupported" ? (
         <SetSection setting="about.updatePreferences" title={t("set.desktop.updates")}>
           <Row
@@ -464,7 +530,6 @@ export function AboutPage({
             sub={t(
               mode === "manual" ? "updater.manualHint" : mode === "notify" ? "updater.notifyHint" : "updater.autoHint",
             )}
-            saved={savedSetting === "mode"}
           >
             <Seg<DesktopUpdateMode>
               label={t("set.desktop.updateMode")}
@@ -475,7 +540,7 @@ export function AboutPage({
                 ["notify", t("set.desktop.updateNotify")],
                 ["manual", t("set.desktop.updateManual")],
               ]}
-              onChange={(updateMode) => void saveUpdatePreference("mode", { updateMode })}
+              onChange={(updateMode) => void saveUpdatePreference({ updateMode })}
             />
           </Row>
           {isNightly ? (
@@ -487,7 +552,6 @@ export function AboutPage({
               setting="set.desktop.updateChannel"
               title={t("set.desktop.updateChannel")}
               sub={t(updatePrefs?.updateChannel === "beta" ? "updater.betaHint" : "updater.stableHint")}
-              saved={savedSetting === "channel"}
             >
               <Seg<DesktopShellPreferences["updateChannel"]>
                 label={t("set.desktop.updateChannel")}
@@ -497,7 +561,7 @@ export function AboutPage({
                   ["stable", t("set.desktop.channelStable")],
                   ["beta", t("set.desktop.channelBeta")],
                 ]}
-                onChange={(updateChannel) => void saveUpdatePreference("channel", { updateChannel })}
+                onChange={(updateChannel) => void saveUpdatePreference({ updateChannel })}
               />
             </Row>
           )}
@@ -513,14 +577,13 @@ export function AboutPage({
                     })
                   : null
               }
-              saved={savedSetting === "pause"}
             >
               <button
                 type="button"
                 className="btn sm"
                 disabled={prefsDisabled}
                 onClick={() =>
-                  void saveUpdatePreference("pause", {
+                  void saveUpdatePreference({
                     updatePausedUntil: paused ? 0 : Date.now() + PAUSE_DURATION_MS,
                   })
                 }
@@ -555,7 +618,14 @@ export function AboutPage({
         </Row>
 
         {api.platform.kind !== "mobile" ? (
-          <Row setting="about.cliTitle" title={t("about.cliTitle")} sub={t("about.cliSub")}>
+          <Row
+            setting="about.cliTitle"
+            title={t("about.cliTitle")}
+            sub={t("about.cliSub", {
+              cli: isNightly ? "ramulus-nightly" : "ramulus",
+              computer: isNightly ? "ramulus-computer-nightly" : "ramulus-computer",
+            })}
+          >
             <button type="button" className="btn sm" onClick={() => onNavigate?.("system", "sys.cli.section")}>
               <Icon name="term" cls="xs" />
               {t("about.cliOpen")}
@@ -638,7 +708,7 @@ export function AboutPage({
                   <b>{t("about.webAppTitle")}</b>
                   <span className="about-resource-host">{new URL(webAppUrl).hostname}</span>
                 </span>
-                <small>{t("about.webAppSub")}</small>
+                <small>{t("about.webAppSub", { host: new URL(webAppUrl).hostname })}</small>
               </span>
               <Icon name="externalLink" cls="xs about-resource-ext" />
             </button>

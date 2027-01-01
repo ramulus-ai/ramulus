@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -15,7 +16,9 @@ import {
 } from "./release-channels.mjs";
 import { mergePublication } from "./release-cloudflare.mjs";
 import { compatibilityFiles } from "./release-desktop-compat.mjs";
+import { planRollout } from "./release-policy.mjs";
 import { probeRelease, verifyFeed } from "./release-probe.mjs";
+import { probeReader } from "./release-probe-read.mjs";
 import { checkRegistryPackage, isAlreadyPublishedConflict, waitForPublishedPackages } from "./release-publish-npm.mjs";
 
 function populateReleaseDir(dir, version, includeDesktop = true) {
@@ -116,6 +119,35 @@ test("buildChannelsManifest assembles full releases, preserves Desktop on host-n
   );
   assert.equal(withMobile.channels.stable.mobile.ios.testflightUrl, "https://testflight.apple.com/join/example");
   assert.equal(withMobile.channels.stable.host.version, "0.2.1");
+  const policy = {
+    schema: 1,
+    revision: 3,
+    ttlHours: 12,
+    rules: [{ mobileSwipeBack: false }],
+    disabled: [],
+    paused: ["ios"],
+  };
+  const hosted = { version: "2026.12.23.1", revision: "c".repeat(40) };
+  const plan = planRollout(policy, {
+    manifest: withMobile,
+    channel: "stable",
+    percent: 5,
+    revision: 4,
+    webWorker: `const build = ${JSON.stringify({ remote: true, release: { version: hosted.version, hosted } })};`,
+  });
+  assert.deepEqual(plan.paused, ["ios"]);
+  assert.deepEqual(plan.rules[0], policy.rules[0]);
+  assert.equal(plan.rules.at(-1).hostPatch.scope, "all");
+  assert.equal(plan.rules.at(-1).hostPatch.version, "0.2.1");
+  assert.deepEqual(
+    plan.rollouts.map((r) => [r.component, r.version]),
+    [
+      ["android", "0.2.0"],
+      ["ios", "0.2.0"],
+      ["cli", "0.2.1"],
+      ["web", "2026.12.23.1"],
+    ],
+  );
 
   // Channel/version mismatches fail closed.
   assert.throws(() =>
@@ -207,6 +239,38 @@ test("releases.ramulus.dev Cloudflare Worker serves channels.json, split feeds, 
     await resWinSha.text(),
     `${manifest.channels.stable.desktop.installers["win-x64"].sha256}  Ramulus-0.2.0-win-x64.exe\n`,
   );
+
+  const linux = (url, method = "GET") =>
+    worker.fetch(new Request(`https://releases.ramulus.dev/install.sh${url}`, { method }), env);
+  const response = await linux("");
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get("content-type"), /^text\/plain/);
+  const shell = await response.text();
+  assert.equal(await (await worker.fetch(new Request("https://ramulus.dev/install.sh"), env)).text(), shell);
+  if (process.platform !== "win32") assert.equal(spawnSync("bash", ["-n"], { input: shell }).status, 0);
+  for (const arch of ["x64", "arm64"]) {
+    const portable = manifest.channels.stable.host.portable[`linux-${arch}`];
+    assert.ok(shell.includes(`file=${portable.name} size=${portable.size} digest=${portable.sha256}`));
+  }
+  assert.ok(shell.indexOf("sha256sum -c") < shell.indexOf("tar -xzf"));
+  assert.ok(shell.includes("onboard </dev/tty"));
+  assert.equal(await (await linux("", "HEAD")).text(), "");
+  assert.equal((await linux("?channel=beta")).status, 503);
+  assert.equal((await linux("?channel=nightly")).status, 400);
+  for (const replacement of [
+    { name: "unexpected.tar.gz" },
+    { url: "https://example.invalid/host" },
+    { sha256: "invalid" },
+    { size: -1 },
+    { size: "512" },
+  ]) {
+    const bad = structuredClone(manifest);
+    Object.assign(bad.channels.stable.host.portable["linux-x64"], replacement);
+    const rejected = await worker.fetch(new Request("https://releases.ramulus.dev/install.sh"), {
+      RELEASES_KV: { get: async () => JSON.stringify(bad) },
+    });
+    assert.equal(rejected.status, 503);
+  }
 
   const resPs1 = await worker.fetch(new Request("https://releases.ramulus.dev/install.ps1"), env);
   assert.equal(resPs1.status, 200);
@@ -447,6 +511,48 @@ test("mobile attachment refreshes the draft digest even when only TestFlight cha
   assert.ok(readFileSync(sums, "utf8").includes(`${sha256File(apk)}  Ramulus-1.0.0-android.apk`));
   writeFileSync(previous, `${first}${first}`);
   assert.throws(() => refreshChecksums(previous, dir), /Malformed/);
+});
+
+test("release health retries only the failed GET and still rejects an unexpected published tag", async (t) => {
+  const manifest = publicationFixture(t).build("1.0.0");
+  const waits = [];
+  const calls = [];
+  const busy = new Response("busy", { status: 503, headers: { "retry-after": "0" } });
+  const request = (url, options) => {
+    calls.push({ url, options });
+    if (calls.length === 1) return busy;
+    if (calls.length === 2) throw new DOMException("timeout", "TimeoutError");
+    return Response.json(manifest);
+  };
+  await assert.rejects(
+    probeRelease("stable", "v1.0.1", request, (ms) => waits.push(ms)),
+    /Unexpected published tag/,
+  );
+  assert.equal(busy.bodyUsed, true);
+  assert.deepEqual(waits, [1000, 2000]);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(({ url, options }) => url === calls[0].url && options.redirect === "error"));
+  assert.equal(new Set(calls.map(({ options }) => options.signal)).size, 3);
+});
+
+test("public reads bound per-object and total retries and never cut short an upstream deadline", async () => {
+  const waits = [];
+  const wait = (ms) => waits.push(ms);
+  const busy = probeReader(() => new Response(null, { status: 502 }), wait);
+  for (const name of ["first", "second", "third"]) await assert.rejects(busy(name), /HTTP 502/);
+  assert.deepEqual(waits, [1000, 2000, 1000]);
+  waits.length = 0;
+  for (const [status, after] of [
+    [503, "61"],
+    [504, "unknown"],
+    [429, "60"],
+  ]) {
+    const read = probeReader(() => new Response(null, { status, headers: { "retry-after": after } }), wait);
+    await assert.rejects(read("index"), new RegExp(`HTTP ${status}`));
+  }
+  const redirect = probeReader(() => Response.redirect("https://example.org/", 302), wait);
+  assert.equal((await redirect("installer", { redirect: "manual" })).status, 302);
+  assert.deepEqual(waits, []);
 });
 
 test("published update metadata must contain all platforms and match what the Desktop provider reads", async (t) => {

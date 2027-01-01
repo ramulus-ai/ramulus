@@ -7,6 +7,7 @@ import "./preview/preview.css";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { extractCleanTextFromRange } from "../markdown.tsx";
+import type { ReplyAction } from "../plugins/ReplyPlugins.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
@@ -125,6 +126,19 @@ function elementOfNode(node: Node | null): Element | null {
   return node.nodeType === 1 ? (node as Element) : node.parentElement;
 }
 
+// Native selection text preserves visible line breaks and spacing. Quotes
+// have their own size cap and may expand links into internal addresses.
+function selectedReply(sel: Selection) {
+  if (sel.rangeCount !== 1 || sel.isCollapsed) return;
+  const range = sel.getRangeAt(0);
+  const body = elementOfNode(range.commonAncestorContainer)?.closest(".prose-a");
+  const message = body?.closest<HTMLElement>('[data-msg-role="assistant"]');
+  const id = message?.dataset.msgEntryId;
+  const turnId = message?.dataset.msgTurnId;
+  if (!id || !turnId || message?.dataset.streaming) return;
+  return { id, turnId, input: sel.toString() };
+}
+
 function resolveQuoteProvenance(
   range: Range,
   surface: ThreadSelectionSurface,
@@ -150,20 +164,17 @@ function resolveQuoteProvenance(
 
   if (surface === "history") {
     const turnEl = startEl.closest<HTMLElement>("[data-hist-turn]");
-    const itemEl = startEl.closest<HTMLElement>("[data-hist-item]");
+    const itemEl = startEl.closest<HTMLElement>("[data-find-entry]");
     const turnId = turnEl?.dataset.histTurnId ?? null;
     const rawIdx = turnEl?.dataset.histTurn;
     const parsedIdx = rawIdx ? Number.parseInt(rawIdx, 10) : Number.NaN;
-    const role: "user" | "assistant" | null = itemEl?.classList.contains("is-user")
-      ? "user"
-      : itemEl?.classList.contains("is-assistant")
-        ? "assistant"
-        : null;
+    const role: "user" | "assistant" | null =
+      itemEl?.dataset.msgRole === "user" ? "user" : itemEl?.dataset.msgRole === "assistant" ? "assistant" : null;
     return {
       turnId,
       turnIndex: Number.isFinite(parsedIdx) && parsedIdx > 0 ? parsedIdx : null,
       role,
-      messageId: itemEl?.dataset.histItem ?? null,
+      messageId: itemEl?.dataset.findEntry ?? null,
     };
   }
 
@@ -181,6 +192,7 @@ export function ThreadSelectionBar({
   scrollRef,
   surface,
   onAddToChat,
+  textForReply,
   onAskInFork,
   resolveTurnIndex,
   resolveForkStrategyBadge,
@@ -192,6 +204,7 @@ export function ThreadSelectionBar({
   scrollRef: RefObject<HTMLElement | null>;
   surface: ThreadSelectionSurface;
   onAddToChat: (quote: ThreadSelectionQuote, note?: string) => void;
+  textForReply?: ReplyAction | undefined;
   onAskInFork?: ((quote: ThreadSelectionQuote, question: string) => Promise<void>) | undefined;
   resolveTurnIndex?: ((turnId: string) => number | null) | undefined;
   resolveForkStrategyBadge?: ((quote: ThreadSelectionQuote) => string | null) | undefined;
@@ -206,6 +219,7 @@ export function ThreadSelectionBar({
 
   const [active, setActive] = useState<{
     quote: ThreadSelectionQuote;
+    useText?: (() => void) | undefined;
     rect: SelectionAnchorRect | null;
   } | null>(null);
   const [cardMode, setCardMode] = useState<"none" | "annotate" | "fork">("none");
@@ -216,6 +230,7 @@ export function ThreadSelectionBar({
 
   const cardModeRef = useRef(cardMode);
   cardModeRef.current = cardMode;
+  const hasSelection = active !== null;
   const inputRef = useRef<HTMLInputElement>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -265,14 +280,29 @@ export function ThreadSelectionBar({
     const rect = range.getBoundingClientRect();
     const hasRect = rect.width > 0 || rect.height > 0;
     const provenance = resolveQuoteProvenance(range, surface, resolveTurnIndex);
+    const selected = surface === "conversation" && textForReply ? selectedReply(sel) : undefined;
+    const run = selected && textForReply?.(selected, selected.input);
     setActive({
+      useText:
+        run && selected
+          ? () => {
+              const current = window.getSelection();
+              const check = current && selectedReply(current);
+              if (check?.id !== selected.id || check.turnId !== selected.turnId || check.input !== selected.input) {
+                api.overlays.toast(t("plugins.selectionChanged"));
+                return;
+              }
+              clearSelectionState(true);
+              run();
+            }
+          : undefined,
       quote: {
         text: rawClean.slice(0, MAX_STORED_SNIPPET_CHARS),
         ...provenance,
       },
       rect: hasRect ? { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom } : null,
     });
-  }, [disabled, resolveTurnIndex, scrollRef, surface]);
+  }, [disabled, resolveTurnIndex, scrollRef, surface, textForReply, api, t, clearSelectionState]);
 
   // Listen to pointer-up, key-up, selectionchange, and scroll inside the message region.
   useEffect(() => {
@@ -308,6 +338,23 @@ export function ThreadSelectionBar({
       }, 90);
     };
 
+    scroller?.addEventListener("mouseup", scheduleImmediate);
+    scroller?.addEventListener("keyup", scheduleImmediate);
+    document.addEventListener("selectionchange", onSelectionChange);
+    return () => {
+      scroller?.removeEventListener("mouseup", scheduleImmediate);
+      scroller?.removeEventListener("keyup", scheduleImmediate);
+      document.removeEventListener("selectionchange", onSelectionChange);
+      if (selTimer) clearTimeout(selTimer);
+      if (rafId !== null) cancelAnimationFrame(rafId);
+    };
+  }, [disabled, scrollRef, syncSelection]);
+
+  // Reading the browser selection can flush layout. Only reposition an
+  // existing toolbar, never poll selection on a streaming scroll.
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (disabled || !hasSelection || cardOpen || !scroller) return;
     const onScroll = () => {
       if (cardModeRef.current !== "none") return;
       const sel = window.getSelection();
@@ -332,19 +379,9 @@ export function ThreadSelectionBar({
       }
     };
 
-    scroller?.addEventListener("mouseup", scheduleImmediate);
-    scroller?.addEventListener("keyup", scheduleImmediate);
-    scroller?.addEventListener("scroll", onScroll, { passive: true });
-    document.addEventListener("selectionchange", onSelectionChange);
-    return () => {
-      scroller?.removeEventListener("mouseup", scheduleImmediate);
-      scroller?.removeEventListener("keyup", scheduleImmediate);
-      scroller?.removeEventListener("scroll", onScroll);
-      document.removeEventListener("selectionchange", onSelectionChange);
-      if (selTimer) clearTimeout(selTimer);
-      if (rafId !== null) cancelAnimationFrame(rafId);
-    };
-  }, [containerRef, disabled, scrollRef, syncSelection]);
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    return () => scroller.removeEventListener("scroll", onScroll);
+  }, [cardOpen, containerRef, disabled, hasSelection, scrollRef]);
 
   // Dismiss on outside pointerdown or Escape.
   useEffect(() => {
@@ -429,7 +466,7 @@ export function ThreadSelectionBar({
 
     const pad = 8;
     const availW = Math.max(0, box.width - pad * 2);
-    const estW = Math.min(cardOpen ? 430 : onAskInFork ? 310 : 204, availW);
+    const estW = Math.min(cardOpen ? 430 : (onAskInFork ? 310 : 204) + (active.useText ? 36 : 0), availW);
     const estH = cardOpen ? 96 : 36;
 
     const rawCenterX = (active.rect.left + active.rect.right) / 2 - box.left;
@@ -446,7 +483,7 @@ export function ThreadSelectionBar({
       left: `${Math.round(clampedX)}px`,
       top: `${Math.round(clampedTop)}px`,
     };
-  }, [active?.rect, cardOpen, containerRef, isTouchDock, onAskInFork]);
+  }, [active, cardOpen, containerRef, isTouchDock, onAskInFork]);
 
   if (!active || disabled) return null;
 
@@ -555,6 +592,17 @@ export function ThreadSelectionBar({
             </button>
           ) : null}
 
+          {textForReply && active.useText ? (
+            <button
+              type="button"
+              className="sel-handoff-act is-icon"
+              aria-label={t("plugins.forText")}
+              data-tip={isTouchDock ? undefined : t("plugins.forText")}
+              onClick={active.useText}
+            >
+              <Icon name="puzzle" cls="xs" />
+            </button>
+          ) : null}
           <button
             type="button"
             className="sel-handoff-act is-icon"

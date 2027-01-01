@@ -295,7 +295,7 @@ impl Tool for DragTool {
         // mid-call refuses rather than dragging across the desktop behind it.
         let live_viewer = !from_zoom && super::px_frame::is_live_viewer_input(&args, &cursor_key);
         let (from_sx, from_sy, from_lx, from_ly, to_sx, to_sy, to_lx, to_ly) =
-            match super::px_frame::resolve_input_frame(pid, wid, live_viewer).await {
+            match super::px_frame::resolve_input_frame(&args, pid, wid, live_viewer).await {
                 Ok(frame) => {
                     let (fsx, fsy, flx, fly) = frame.to_screen(from_x, from_y);
                     let (tsx, tsy, tlx, tly) = frame.to_screen(to_x, to_y);

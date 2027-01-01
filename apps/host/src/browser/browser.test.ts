@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -251,9 +251,9 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
     return { root, home, wsDir, host, appFetch, send, workspaceId };
   }
 
-  it("protects binary Relay streams, drops superseded captures, and stops on device revocation", async () => {
+  it("protects paired direct and Relay streams, drops superseded captures, and stops on device revocation", async () => {
     const driver = new StubBrowserDriver("headless_cdp");
-    const { host, workspaceId } = await bootHost(driver, driver, true);
+    const { host, workspaceId, appFetch } = await bootHost(driver, driver, true);
     const app = createApp(host, { relay: true });
     const session = await host.browser.openSession(
       { workspaceId, url: "https://example.invalid" },
@@ -298,6 +298,13 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
     metered.mockReturnValue(true);
     expect((await app.request(route, { headers })).status).toBe(204);
     expect(driver.subscribeScreencast).not.toHaveBeenCalled();
+    const shot = BrowserRoutes.screenshot(session.id);
+    expect(await (await appFetch(shot, { headers })).json()).toMatchObject({ streamHttp: true });
+    expect(await (await app.request(shot, { headers })).json()).not.toHaveProperty("streamHttp");
+    expect((await appFetch(route, { headers: { authorization: `Bearer ${host.token}` } })).status).toBe(403);
+    const direct = await appFetch(route, { headers });
+    expect(direct.status).toBe(200);
+    const directReader = direct.body!.getReader();
     metered.mockReturnValue(false);
     const res = await app.request(route, { headers });
     expect(res.status).toBe(200);
@@ -340,11 +347,12 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
       server.close();
     });
     const closed = new Promise<number>((resolve) => socket.once("close", resolve));
-    await vi.waitFor(() => expect(driver.subscribeScreencast).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(driver.subscribeScreencast).toHaveBeenCalledTimes(3));
     host.devices.revoke(grant.id);
     expect(await closed).toBe(1001);
     expect((await reader.read()).done).toBe(true);
-    expect(unsubscribe).toHaveBeenCalledTimes(2);
+    expect((await directReader.read()).done).toBe(true);
+    expect(unsubscribe).toHaveBeenCalledTimes(3);
   });
 
   it("keeps login handoff on the original page and rejects retired backend requests before session creation", async () => {
@@ -871,6 +879,56 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
     expect(host.browser.listSessions().some((s) => s.name === "failed-dt")).toBe(false);
   });
 
+  it("shares one cold page between reconnecting viewers and survives a cancelled preview", async () => {
+    const driver = new StubBrowserDriver("headless_cdp");
+    driver.hasLiveSession = (id) => driver.sessions.has(id);
+    const { host } = await bootHost(driver);
+    const operator = { kind: "local-operator" as const, actorId: "operator" };
+    const session = await host.browser.openSession({ url: "https://example.com/" }, operator);
+    driver.sessions.clear();
+    host.browser.recover();
+    let finish!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const attach = driver.ensureSession.bind(driver);
+    const ensure = vi.spyOn(driver, "ensureSession").mockImplementation(async (id, options) => {
+      const page = await attach(id, options);
+      await gate;
+      return page;
+    });
+    const shot = vi.spyOn(driver, "screenshot");
+    const abort = new AbortController();
+    const first = host.browser.screenshot(session.id, {}, operator, abort.signal);
+    await vi.waitFor(() => expect(ensure).toHaveBeenCalledOnce());
+    const second = host.browser.screenshot(session.id, {}, operator);
+    abort.abort();
+    await expect(first).rejects.toMatchObject({ name: "AbortError" });
+    expect(shot).not.toHaveBeenCalled();
+    finish();
+    await expect(second).resolves.toMatchObject({ mime: "image/png" });
+    expect(host.browser.getSession(session.id).state).toBe("ready");
+    await host.browser.screenshot(session.id, {}, operator);
+    expect(ensure).toHaveBeenCalledOnce();
+    expect(shot).toHaveBeenCalledTimes(2);
+    expect(driver.closedIds).toEqual([]);
+  });
+
+  it("opens a cold target without visiting the saved URL before explicit navigation", async () => {
+    const driver = new StubBrowserDriver("headless_cdp");
+    const { host } = await bootHost(driver);
+    const operator = { kind: "local-operator" as const, actorId: "operator" };
+    const session = await host.browser.openSession({ url: "https://example.com/saved" }, operator);
+    driver.sessions.clear();
+    host.browser.recover();
+    const ensure = vi.spyOn(driver, "ensureSession");
+    const navigate = vi.spyOn(driver, "navigate");
+    const target = "https://example.com/next";
+    await expect(host.browser.navigate(session.id, target, operator)).resolves.toMatchObject({ url: target });
+    expect(ensure.mock.calls[0]?.[1].url).toBeUndefined();
+    expect(navigate).toHaveBeenCalledOnce();
+  });
+
   it("reuses warm drivers without re-ensuring, hoists batch, resolves names server-side, avoids waking hibernated logs, and sweeps idle sessions", async () => {
     let nowMs = 1_700_000_000_000;
     let ensureCalls = 0;
@@ -1023,6 +1081,30 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
     }
   });
 
+  it("bounds aggregate cold caches, protecting live profiles and durable site data across reuse", async () => {
+    const driver = new StubBrowserDriver("headless_cdp");
+    const { host, home } = await bootHost(driver);
+    const actor = { kind: "local-operator", actorId: "user" } as const;
+    const root = join(home, "host", "browser-profiles");
+    const live = await host.browser.openSession({ profileId: "live", backend: "headless_cdp" }, actor);
+    const file = (id: string) => join(root, id, "Default", "Cache", "data");
+    for (const [i, id] of ["live", "old", "new", "recent"].entries()) {
+      const dir = join(root, id, "Default");
+      mkdirSync(join(dir, "Cache"), { recursive: true });
+      writeFileSync(file(id), "12345678");
+      utimesSync(file(id), 1000 + i, 1000 + i);
+      writeFileSync(join(dir, "Cookies"), "retain");
+    }
+    const limits = { maxProfileCacheBytes: 12, maxTotalCacheBytes: 16 };
+    expect(await host.browser.pruneInactiveProfileCaches(limits)).toEqual({ prunedProfiles: ["old"], bytesFreed: 8 });
+    expect(existsSync(file("old"))).toBe(false);
+    expect(readFileSync(join(root, "old", "Default", "Cookies"), "utf8")).toBe("retain");
+    for (const id of ["live", "new", "recent"]) expect(existsSync(file(id))).toBe(true);
+    expect(await host.browser.pruneInactiveProfileCaches(limits)).toEqual({ prunedProfiles: [], bytesFreed: 0 });
+    await host.browser.closeSession(live.id, actor);
+    expect(await host.browser.pruneInactiveProfileCaches(limits)).toEqual({ prunedProfiles: ["live"], bytesFreed: 8 });
+  });
+
   it("forwards DesktopBrowserBridgeDriver raw input and downscaled screenshot options", async () => {
     const receivedPaths: Array<{ url: string; body: Record<string, unknown> }> = [];
     const frameVersion = 1;
@@ -1097,7 +1179,9 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
   it("sends binary Browser frames and discards idle screenshots superseded by motion", async () => {
     const stub = new StubBrowserDriver("desktop_bridge");
     let pushCb!: (frame: BrowserScreencastFrame) => void;
-    stub.subscribeScreencast = async (_sid, _opts, onFrame) => {
+    let displayHz: (() => number) | undefined;
+    stub.subscribeScreencast = async (_sid, options, onFrame) => {
+      displayHz = options.displayHz;
       pushCb = onFrame;
       queueMicrotask(() => {
         onFrame({
@@ -1123,7 +1207,7 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
       });
       return () => {};
     };
-    const { host } = await bootHost(stub);
+    const { host, appFetch } = await bootHost(stub);
     const operator = { kind: "local-operator" as const, actorId: "local-operator" };
     const sess = await host.browser.openSession({ url: "http://127.0.0.1:5173/", name: "stream-binary" }, operator);
 
@@ -1192,6 +1276,11 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
       clientWs.send(JSON.stringify({ type: "ping", id }));
       await vi.waitFor(() => expect(sent).toContainEqual({ type: "pong", id }));
     };
+    expect(displayHz?.()).toBe(60);
+    clientWs.send(JSON.stringify({ type: "display", displayHz: 120 }));
+    clientWs.send(JSON.stringify({ type: "display", displayHz: 240 }));
+    await ping(120);
+    expect(displayHz?.()).toBe(120);
     clientWs.send(JSON.stringify({ type: "capabilities", h264: true }));
     const wheel = { kind: "wheel", nx: 0.5, ny: 0.5, deltaX: 0, deltaY: 80 };
     const scroll = async (id: number) => {
@@ -1228,6 +1317,183 @@ describe("BrowserCoordinator & Runtime Session Lifecycle", () => {
       "motion",
       "settled",
     ]);
+    const streamId = sent.find((msg) => msg.type === "ready")?.wheelStream as string;
+    expect(streamId).toBeTruthy();
+    expect(sent.find((msg) => msg.type === "ready")?.wheelSamples).toBe(true);
+    expect(sent.find((msg) => msg.type === "ready")?.controlReceipts).toBe(true);
+    const driver: BrowserDriver = stub;
+    const evaluate = vi.spyOn(driver, "evaluate");
+    const control = (path: string, id: number, input?: object) =>
+      appFetch(path, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ ...input, receipt: { streamId, id } }),
+      });
+    const granted = await control(BrowserRoutes.lease(sess.id), 1);
+    expect(granted.status).toBe(201);
+    const lease = await granted.json();
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "control_ack", id: 1, result: lease }));
+    host.browser.confirmControl(sess.id, { ...operator, actorId: "other" }, { streamId, id: 2 }, { ok: true });
+    host.browser.confirmControl("another", operator, { streamId, id: 3 }, { ok: true });
+    expect((await control(BrowserRoutes.input(sess.id), 4, { kind: "bad" })).status).toBe(400);
+    const click = { kind: "click", nx: 0.5, ny: 0.5, button: "left", clicks: 1 };
+    evaluate.mockRejectedValueOnce(new Error("driver refused click"));
+    expect((await control(BrowserRoutes.input(sess.id), 5, click)).ok).toBe(false);
+    let releaseClick!: () => void;
+    evaluate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          releaseClick = () => resolve({ ok: true, value: true, type: "boolean" });
+        }),
+    );
+    const clicking = control(BrowserRoutes.input(sess.id), 6, click);
+    await vi.waitFor(() => expect(evaluate).toHaveBeenCalledTimes(2));
+    await ping(127);
+    expect(sent.filter((m) => m.type === "control_ack").map((m) => m.id)).toEqual([1]);
+    releaseClick();
+    expect((await clicking).ok).toBe(true);
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "control_ack", id: 6, result: { ok: true } }));
+    evaluate.mockClear();
+    const position = (seq: number, y: number, start = 1) =>
+      ({ kind: "wheel_position", streamId, seq, start, nx: 0.5, ny: 0.5, x: 0, y }) as const;
+    const post = (action: ReturnType<typeof position>) =>
+      appFetch(BrowserRoutes.input(sess.id), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(action),
+      });
+    clientWs.send(JSON.stringify({ type: "input", action: position(1, 20) }));
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "wheel_ack", seq: 1 }));
+    await expect(
+      host.browser.dispatchRawInput(sess.id, position(3, 55), { ...operator, actorId: "other" }),
+    ).rejects.toMatchObject({ code: "stream_inactive" });
+    expect((await post(position(2, 50, 3))).status).toBe(400);
+    expect((await post(position(3, 55))).status).toBe(200);
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "wheel_ack", seq: 3 }));
+    // Sequence two was trapped behind the network stall. Neither it nor
+    // the duplicate of three may move the page after the HTTP correction.
+    clientWs.send(JSON.stringify({ type: "input", action: position(2, 40) }));
+    clientWs.send(JSON.stringify({ type: "input", action: position(3, 55) }));
+    clientWs.send(JSON.stringify({ type: "input", action: position(4, -15, 4) }));
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "wheel_ack", seq: 4 }));
+    expect(sent.filter((message) => message.type === "wheel_ack").map((message) => message.seq)).toEqual([1, 3, 4]);
+    expect(evaluate.mock.calls.map(([, expression]) => expression)).toEqual([
+      "window.scrollBy(0, 20)",
+      "window.scrollBy(0, 35)",
+      "window.scrollBy(0, -15)",
+    ]);
+    const socketSignal = evaluate.mock.calls[0]?.[2];
+    expect(socketSignal?.aborted).toBe(false);
+    // Dispatching the same sequence on the other transport must not
+    // unlock an HTTP write before the original driver call finishes.
+    let finish!: () => void;
+    evaluate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ ok: true, value: true, type: "boolean" });
+        }),
+    );
+    const pending = post(position(5, 30, 4));
+    await vi.waitFor(() => expect(evaluate).toHaveBeenCalledTimes(4));
+    const confirmed = vi.fn();
+    const duplicate = post(position(5, 30, 4)).then(confirmed);
+    clientWs.send(JSON.stringify({ type: "input", action: position(5, 30, 4) }));
+    await ping(123);
+    expect(confirmed).not.toHaveBeenCalled();
+    expect(sent).not.toContainEqual({ type: "wheel_ack", seq: 5 });
+    finish();
+    expect((await pending).status).toBe(200);
+    await duplicate;
+    expect(confirmed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ status: 200 }));
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "wheel_ack", seq: 5 }));
+    // The HTTP correction reached the driver first. Its cancellation
+    // still fails HTTP duplicates, but the late socket copy cannot fail
+    // the whole input queue on behalf of a superseded request.
+    evaluate.mockImplementationOnce(
+      () =>
+        new Promise((_, reject) => {
+          finish = () => reject(new Error("CDP call Input.dispatchMouseEvent aborted"));
+        }),
+    );
+    const failed = post(position(6, 40, 4));
+    await vi.waitFor(() => expect(evaluate).toHaveBeenCalledTimes(5));
+    clientWs.send(JSON.stringify({ type: "input", action: position(6, 40, 4) }));
+    await ping(128);
+    finish();
+    expect((await failed).ok).toBe(false);
+    clientWs.send(JSON.stringify({ type: "input", action: position(6, 40, 4) }));
+    expect((await post(position(6, 40, 4))).ok).toBe(false);
+    expect(evaluate).toHaveBeenCalledTimes(5);
+    await ping(124);
+    expect(sent.some((msg) => msg.type === "input_error")).toBe(false);
+    expect(sent).not.toContainEqual({ type: "wheel_ack", seq: 6 });
+    const point = (y: number) => ({ nx: 0.2, ny: 0.5, x: 0, y, intervalMs: 16 });
+    const batch = { ...position(9, 10, 7), samples: [point(15), point(25)] };
+    const oversized = { ...batch, samples: [...batch.samples, point(30)] };
+    const badTiming = { ...batch, samples: [{ ...point(15), intervalMs: 18 }] };
+    const crossesGesture = { ...batch, start: 8 };
+    for (const invalid of [oversized, badTiming, crossesGesture]) expect((await post(invalid)).status).toBe(400);
+    clientWs.send(JSON.stringify({ type: "input", action: batch }));
+    await ping(125);
+    expect(evaluate).toHaveBeenCalledTimes(5);
+    expect((await post(batch)).status).toBe(200);
+    expect((await post(batch)).status).toBe(200);
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "wheel_ack", seq: 9 }));
+    expect(sent.filter((m) => m.type === "wheel_ack").slice(-2)).toEqual([
+      { type: "wheel_ack", seq: 5 },
+      { type: "wheel_ack", seq: 9 },
+    ]);
+    expect(evaluate.mock.calls.slice(-3).map(([, expression]) => expression)).toEqual([
+      "window.scrollBy(0, 15)",
+      "window.scrollBy(0, 10)",
+      "window.scrollBy(0, -15)",
+    ]);
+    // A socket recovery can overtake the remaining samples. The delta
+    // starts from what actually reached the driver, even across a reversal.
+    evaluate.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = () => resolve({ ok: true, value: true, type: "boolean" });
+        }),
+    );
+    const next = { ...position(12, 60, 7), samples: [point(20), point(45)] };
+    const delayedPost = post(next);
+    await vi.waitFor(() => expect(evaluate).toHaveBeenCalledTimes(9));
+    const same = post(next).then(confirmed);
+    await ping(126);
+    expect(confirmed).toHaveBeenCalledOnce();
+    clientWs.send(JSON.stringify({ type: "input", action: position(13, 35, 7) }));
+    await vi.waitFor(() => expect(sent).toContainEqual({ type: "wheel_ack", seq: 13 }));
+    finish();
+    await Promise.all([delayedPost, same]);
+    expect(confirmed).toHaveBeenCalledTimes(2);
+    expect(evaluate.mock.calls.slice(8).map(([, expression]) => expression)).toEqual([
+      "window.scrollBy(0, 10)",
+      "window.scrollBy(0, 15)",
+    ]);
+    expect(sent).not.toContainEqual({ type: "wheel_ack", seq: 12 });
+    // A correction still waiting to be dispatched belongs to this socket.
+    evaluate.mockImplementationOnce(
+      (_sid, _expression, signal) =>
+        new Promise((resolve, reject) => {
+          finish = () => resolve({ ok: true, value: true, type: "boolean" });
+          signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+        }),
+    );
+    const correction = post({ ...batch, seq: 16, start: 14 });
+    await vi.waitFor(() => expect(evaluate).toHaveBeenCalledTimes(11));
+    const httpSignal = evaluate.mock.calls[10]?.[2];
+    expect(httpSignal?.aborted).toBe(false);
+    const disconnected = new Promise<void>((done) => clientWs.once("close", () => done()));
     clientWs.close();
+    await disconnected;
+    await vi.waitFor(async () => expect((await post(position(4, -15, 4))).status).toBe(409));
+    finish();
+    const canceled = await correction;
+    expect(canceled.status).toBe(409);
+    await expect(canceled.json()).resolves.toMatchObject({ error: { code: "stream_inactive" } });
+    expect(socketSignal?.aborted).toBe(true);
+    expect(httpSignal?.aborted).toBe(true);
+    expect(evaluate).toHaveBeenCalledTimes(11);
   });
 });

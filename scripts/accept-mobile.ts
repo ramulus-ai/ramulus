@@ -109,6 +109,7 @@ function usage(): string {
     "  --device <id-or-name>      AVD name / adb serial (Android) or UDID / simulator name (iOS)",
     "  --app-id <id>              Override Android package / iOS bundle ID (auto-detects dev.ramulus.mobile.debug vs dev.ramulus.mobile)",
     "  --avd-home <dir>           Isolated Android AVD root (auto-creates a clean phone AVD if needed; never mutates ~/.android/avd)",
+    "  --timeout <duration>       iOS launch budget for lookup and launch (default 2m, e.g. 90s, 4m)",
     "  --json                     Emit structured JSON output",
   ].join("\n");
 }
@@ -1040,16 +1041,25 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
   mkdirSync(derivedData, { recursive: true });
   const workspacePath = join(iosProjectDir, "App.xcworkspace");
   const projectArgs = existsSync(workspacePath) ? ["-workspace", "App.xcworkspace"] : ["-project", "App.xcodeproj"];
+  // CI installs this build on the same Mac. Avoid compiling every Swift package
+  // twice while the Simulator is booting. Leave local architecture choices intact.
+  const ci = process.env.GITHUB_ACTIONS === "true";
+  const simulatorArch = process.arch === "x64" ? "x86_64" : process.arch;
+  const buildMinutes = ci ? 22 : 15;
   const buildRes = spawnSync(
     xcodebuild,
     [
       ...projectArgs,
+      // Keep the native dependencies in sync with the notices already in the Web bundle.
+      "-onlyUsePackageVersionsFromResolvedFile",
+      "-skipPackageUpdates",
       "-scheme",
       "App",
       "-configuration",
       isRelease ? "Release" : "Debug",
       "-sdk",
       "iphonesimulator",
+      ...(ci ? ["-destination", "generic/platform=iOS Simulator", `ARCHS=${simulatorArch}`] : []),
       "-derivedDataPath",
       derivedData,
       "CODE_SIGNING_ALLOWED=NO",
@@ -1059,11 +1069,19 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
       cwd: iosProjectDir,
       stdio: json ? "pipe" : "inherit",
       encoding: "utf8",
-      timeout: 15 * 60_000,
+      timeout: buildMinutes * 60_000,
     },
   );
+  if (buildRes.error) {
+    if ("code" in buildRes.error && buildRes.error.code === "ETIMEDOUT") {
+      throw new Error(`xcodebuild timed out after ${buildMinutes} minutes`);
+    }
+    throw buildRes.error;
+  }
   if (buildRes.status !== 0) {
-    throw new Error(`xcodebuild failed: ${(buildRes.stderr || buildRes.stdout || "").slice(-1_500)}`);
+    const reason = buildRes.signal ?? `exit ${buildRes.status}`;
+    const detail = (buildRes.stderr || buildRes.stdout || "").trim().slice(-1_500);
+    throw new Error(`xcodebuild failed (${reason})${detail ? `: ${detail}` : ""}`);
   }
   const appPath = findIosBuiltApp(derivedData);
   if (!appPath) throw new Error(`xcodebuild succeeded but App.app was not found under ${derivedData}`);
@@ -1166,6 +1184,46 @@ function openUrlOnDevice(platform: MobilePlatform, deviceId: string, url: string
   return explicitAppId?.trim() || APP_ID;
 }
 
+// CI already selected, booted and installed on an exact simulator. Avoid a second inventory
+// request while CoreSimulator is busy with the first launch. Never replay an ambiguous launch.
+export function launchIosApp(
+  xcrunBin: string,
+  options: { device?: string | undefined; bundleId: string; clearData: boolean; timeout: string },
+): string {
+  const { device, bundleId, clearData, timeout } = options;
+  const timeoutMs = parseDurationMs(timeout);
+  if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 2_147_483_647) {
+    throw new Error("Invalid iOS launch timeout");
+  }
+  const deadline = Date.now() + timeoutMs;
+  let stage = "device lookup";
+  try {
+    const udid =
+      device && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(device)
+        ? device
+        : resolveBootedIosUdid(xcrunBin, device, timeoutMs);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) throw new Error(`iOS Simulator device lookup exhausted the ${timeoutMs} ms launch budget`);
+    stage = "app launch";
+    const args = ["simctl", "launch", ...(clearData ? ["--terminate-running-process"] : []), udid, bundleId];
+    const output = runCmd(xcrunBin, args, { timeoutMs: remaining });
+    const prefix = `${bundleId}: `;
+    if (
+      !output
+        .split(/\r?\n/)
+        .some((line) => line.startsWith(prefix) && /^[1-9]\d*$/.test(line.slice(prefix.length).trim()))
+    ) {
+      throw new Error("iOS Simulator app launch did not return a PID for the requested bundle");
+    }
+    return udid;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ETIMEDOUT") {
+      throw new Error(`iOS Simulator ${stage} timed out (launch budget ${timeoutMs} ms)`, { cause: error });
+    }
+    throw error;
+  }
+}
+
 async function cmdLaunch(parsed: ParsedFlags): Promise<void> {
   const json = boolFlag(parsed.flags, "json");
   const platform = requirePlatform(parsed.flags);
@@ -1198,12 +1256,13 @@ async function cmdLaunch(parsed: ParsedFlags): Promise<void> {
 
   const xcrunBin = resolveXcrunBin();
   if (!xcrunBin) throw new Error("`xcrun` not found.");
-  const udid = resolveBootedIosUdid(xcrunBin, requestedDevice);
   const bundleId = explicitAppId?.trim() || APP_ID;
-  if (clearData) {
-    spawnSync(xcrunBin, ["simctl", "terminate", udid, bundleId], { stdio: "ignore" });
-  }
-  runCmd(xcrunBin, ["simctl", "launch", udid, bundleId]);
+  const udid = launchIosApp(xcrunBin, {
+    device: requestedDevice,
+    bundleId,
+    clearData,
+    timeout: strFlag(parsed.flags, "timeout") ?? "2m",
+  });
   if (deepLink) {
     await delay(500);
     openUrlOnDevice("ios", udid, deepLink, bundleId);
@@ -2443,4 +2502,4 @@ async function main(): Promise<void> {
   }
 }
 
-await main();
+if (import.meta.main) await main();

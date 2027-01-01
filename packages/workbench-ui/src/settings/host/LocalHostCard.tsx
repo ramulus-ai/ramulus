@@ -16,6 +16,7 @@ import type { WorkbenchPlatform } from "../../platform.ts";
 import { copyClientText } from "../../platform-io.ts";
 import { useShell } from "../../shell/context.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
+import type { MenuItem } from "../../ui/overlays.tsx";
 import {
   WizardFooter,
   WizardHead,
@@ -24,7 +25,12 @@ import {
   WizardToggleList,
   WizardToggleRow,
 } from "../../ui/Wizard.tsx";
-import { HostMaintenanceCard, type MaintenanceActivity, type MaintenanceConnection } from "./HostMaintenanceCard.tsx";
+import {
+  HostMaintenanceCard,
+  type LocalMaintenanceView,
+  type MaintenanceActivity,
+  type MaintenanceConnection,
+} from "./HostMaintenanceCard.tsx";
 
 type Manager = NonNullable<WorkbenchPlatform["localHost"]>;
 
@@ -333,14 +339,20 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
   const ctrl = useLocalHostControl();
   const status = ctrl.status ?? undefined;
   const [operation, setOperation] = useState<LocalHostOperation | null>(() => ctrl.activeOperation);
-  const [dismissedId, setDismissedId] = useState<string | null>(null);
+  // Keep fresh results visible. A success already settled when Settings opened belongs in details.
+  const [visibleResultId, setVisibleResultId] = useState<string | null>(null);
   const [opExpandedId, setOpExpandedId] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [activity, setActivity] = useState<MaintenanceActivity>({ id: null, tracking: false });
+  const [activity, setActivity] = useState<MaintenanceActivity>({
+    id: null,
+    tracking: false,
+    handlesBuildUpdate: false,
+  });
   const [rechecking, setRechecking] = useState(false);
   const [diagPanelOpen, setDiagPanelOpen] = useState(false);
   const [actionError, setActionError] = useState("");
   const [autoUpgradeEnabled, setAutoUpgradeEnabled] = useState<boolean>(true);
+  const [silentPatches, setSilentPatches] = useState<boolean>();
   const [autoUpgradeLoaded, setAutoUpgradeLoaded] = useState(false);
   const [savingAutoUpgrade, setSavingAutoUpgrade] = useState(false);
   const mountedRef = useRef(true);
@@ -362,6 +374,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
       .then((prefs) => {
         if (!alive) return;
         setAutoUpgradeEnabled(prefs.autoUpgradeLocalHost !== false);
+        setSilentPatches(prefs.silentHostPatches);
         setAutoUpgradeLoaded(true);
       })
       .catch(() => {
@@ -372,17 +385,20 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
     };
   }, [desktop]);
 
-  const toggleAutoUpgrade = async (checked: boolean) => {
+  const toggleAutoUpgrade = async (checked: boolean, patches = false) => {
     if (!desktop || savingAutoUpgrade) return;
     setSavingAutoUpgrade(true);
-    setAutoUpgradeEnabled(checked);
     try {
-      const res = await desktop.setPreferences({ autoUpgradeLocalHost: checked });
-      if (mountedRef.current) setAutoUpgradeEnabled(res.prefs.autoUpgradeLocalHost !== false);
-      if (checked) ctrl.refreshStatus(true);
+      const res = await desktop.setPreferences(
+        patches ? { silentHostPatches: checked } : { autoUpgradeLocalHost: checked },
+      );
+      if (mountedRef.current) {
+        setAutoUpgradeEnabled(res.prefs.autoUpgradeLocalHost !== false);
+        if (silentPatches !== undefined) setSilentPatches(res.prefs.silentHostPatches === true);
+      }
+      if (checked && !patches) ctrl.refreshStatus(true);
     } catch (err) {
       if (mountedRef.current) {
-        setAutoUpgradeEnabled(!checked);
         api.overlays.toast(formatUserError(err, t), { kind: "err" });
       }
     } finally {
@@ -393,6 +409,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
   useEffect(() => {
     const observedOp = ctrl.activeOperation;
     if (!observedOp) return;
+    if (!observedOp.settled) setVisibleResultId(observedOp.id);
     setOperation((current) => {
       if (!current || current.id !== observedOp.id || observedOp.settled || !current.settled) {
         return observedOp;
@@ -400,6 +417,11 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
       return current;
     });
   }, [ctrl.activeOperation]);
+
+  function recordResult(result: LocalHostOperation) {
+    setOperation(result);
+    setVisibleResultId(result.id);
+  }
 
   const refresh = useCallback(async () => {
     setActionError("");
@@ -495,7 +517,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
       const result = await manager.deferRestart({ reason });
       if (!mountedRef.current) return;
       if (result.mode === "immediate" && result.operation) {
-        setOperation(result.operation);
+        recordResult(result.operation);
       } else if (result.mode === "skipped") {
         api.overlays.toast(t("host.deferredSkipped"), { kind: "info" });
       } else {
@@ -532,7 +554,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
       setPending(true);
       try {
         const op = await ctrl.startNow({ silentToast: operation?.steps.some((step) => step.failure) ?? false });
-        if (mountedRef.current && op) setOperation(op);
+        if (mountedRef.current && op) recordResult(op);
       } finally {
         if (mountedRef.current) setPending(false);
       }
@@ -556,7 +578,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
             reason: ctrl.diagnostics?.buildOutdated ? "build_outdated" : "operator",
           });
           if (result.mode === "immediate" && result.operation) {
-            if (mountedRef.current) setOperation(result.operation);
+            if (mountedRef.current) recordResult(result.operation);
           } else {
             api.overlays.toast(t("host.deferredScheduled"), { kind: "ok" });
           }
@@ -574,11 +596,11 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
       }
       try {
         const applied = await manager.apply(review);
-        if (mountedRef.current) setOperation(applied);
+        if (mountedRef.current) recordResult(applied);
       } catch (error) {
         const original = await manager.operation(review.id).catch(() => null);
         if (!original) throw error;
-        if (mountedRef.current) setOperation(original);
+        if (mountedRef.current) recordResult(original);
       }
       if (mountedRef.current) ctrl.refreshStatus(true);
     } catch (error) {
@@ -631,20 +653,20 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
   const hasAutoFallback = Boolean(
     diagnostics && diagnostics.autoFallbackFromPort != null && diagnostics.autoFallbackFromPort !== diagnostics.port,
   );
+  const buildUpdateHandled = deferredRestart || (maintenance && managed && activity.handlesBuildUpdate);
   const autoShowDiagnostics = Boolean(
     diagnostics &&
       (hasAutoFallback ||
-        (diagnostics.issue !== "none" &&
-          (diagnostics.issue !== "build_outdated" ||
-            !deferredRestart ||
-            Boolean(status?.autoUpgrade?.failedRevision)))),
+        (diagnostics.issue === "build_outdated"
+          ? status?.autoUpgrade?.failedRevision || !buildUpdateHandled
+          : diagnostics.issue !== "none")),
   );
   const canDismissDiagnostics = Boolean(diagnostics && !autoShowDiagnostics);
   const showDiagnosticsPanel = Boolean(diagnostics && (autoShowDiagnostics || diagPanelOpen));
 
   const isDismissibleOp = Boolean(operation?.settled && operation.outcome === "complete");
   const showOpStrip = Boolean(
-    operation && operation.id !== activity.id && (!isDismissibleOp || operation.id !== dismissedId),
+    operation && operation.id !== activity.id && (!isDismissibleOp || operation.id === visibleResultId),
   );
   const opExpanded = Boolean(operation && opExpandedId === operation.id);
   const locale = useLocale();
@@ -660,14 +682,6 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
     await ctrl.diagnoseNow();
   };
 
-  const onTroubleshootClick = () => {
-    if (showDiagnosticsPanel && canDismissDiagnostics && !ctrl.diagnosing) {
-      setDiagPanelOpen(false);
-      return;
-    }
-    void runDiagnose();
-  };
-
   const runRecoveryOption = async (opt: LocalHostRecoveryOption) => {
     setActionError("");
     const result = await ctrl.recoverNow({
@@ -676,7 +690,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
       ...(opt.targetPid !== undefined ? { expectedPid: opt.targetPid } : {}),
     });
     if (mountedRef.current && result?.operation) {
-      setOperation(result.operation);
+      recordResult(result.operation);
     }
   };
 
@@ -703,9 +717,9 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
   const issue = blocked?.failure;
   const space = blocked?.space;
   const canRecheckStorage = issue === "storage_full" && (actions.includes("start") || actions.includes("restart"));
-  const hasPrimaryActions = Boolean(
-    !canRecheckStorage && (actions.length > 0 || (status && actions.length === 0 && operation?.settled !== false)),
-  );
+  const canStart = !canRecheckStorage && actions.includes("start");
+  const canRetry = status && !actions.length && operation?.settled !== false;
+  const showDiagnosticRestart = diagnostics?.buildOutdated && actions.includes("restart") && !buildUpdateHandled;
   const showImpactNote = Boolean(status?.state === "running" && operation?.settled !== false);
   const showHiddenReceiptLink = Boolean(operation?.settled && operation.id !== activity.id && !showOpStrip);
   const showStartupSuppressed = Boolean(
@@ -723,23 +737,49 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
   );
 
   const detailsTrailing =
-    status && !issue && operation?.settled !== false && status.state !== "starting" && status.state !== "stopping" ? (
-      status.connection === "unreachable" ? (
-        <span className="local-host-details-trail is-err">{t("host.localConnection.unreachable")}</span>
-      ) : (
-        <span className="local-host-details-trail local-host-tabular">
-          {[
-            t(`host.localConnection.${status.connection}`),
-            status.startup === "suppressed" ? t("host.startup.suppressed") : null,
-          ]
-            .filter(Boolean)
-            .join(" · ")}
-        </span>
-      )
+    status?.connection === "unreachable" &&
+    !issue &&
+    operation?.settled !== false &&
+    status.state !== "starting" &&
+    status.state !== "stopping" ? (
+      <span className="local-host-details-trail is-err">{t("host.localConnection.unreachable")}</span>
     ) : undefined;
 
-  return (
-    <div className="svc local-host" data-setting="set.host.service" tabIndex={-1}>
+  function serviceActions(updates?: LocalMaintenanceView) {
+    const items: MenuItem[] = [...(updates?.more ?? [])];
+    if (!canRetry) {
+      items.push({ label: t("host.refreshStatus"), icon: "reload", run: () => void refresh() });
+    }
+    if (ctrl.canDiagnose && !showDiagnosticsPanel) {
+      items.push({ label: t("host.diag.troubleshoot"), icon: "wrench", run: () => void runDiagnose() });
+    }
+    const restart = actions.includes("restart") && !deferredRestart && !canRecheckStorage;
+    const stop = actions.includes("stop") && !canRecheckStorage;
+    if (items.length && (restart || stop)) items.push({ sep: true });
+    if (restart) {
+      items.push({ label: t("host.action.restart"), icon: "reset", run: () => void act("restart") });
+    }
+    if (stop) {
+      items.push({ label: t("host.action.stop"), icon: "stop", danger: true, run: () => void act("stop") });
+    }
+    if (!items.length) return null;
+    return (
+      <button
+        type="button"
+        className="ibtn local-host-more"
+        aria-haspopup="menu"
+        aria-label={t("common.more")}
+        data-tip={t("common.more")}
+        disabled={busy || rechecking || ctrl.diagnosing}
+        onClick={(event) => api.overlays.menu(event.currentTarget, items, { align: "end", toggle: true })}
+      >
+        {rechecking || ctrl.diagnosing || pending ? <span className="spin" /> : <Icon name="more" />}
+      </button>
+    );
+  }
+
+  const renderService = (updates?: LocalMaintenanceView) => (
+    <>
       <div className="svc-h local-host-head">
         <span className="local-host-mark" aria-hidden="true">
           <BrandMark size={36} />
@@ -754,71 +794,39 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
               </span>
             )}
           </div>
-          {status?.state === "running" && (
+          {(status?.instance?.version || updates?.version || updates?.release) && (
             <div className="local-host-meta">
-              <span>{t("host.serviceRuns")}</span>
+              {(updates?.version || status?.instance?.version) && (
+                <span className="local-host-tabular">v{updates?.version ?? status?.instance?.version}</span>
+              )}
+              {updates?.release}
             </div>
           )}
         </div>
-        <div className="host-action-row local-host-actions">
-          <div className="local-host-utils">
+        <div className="local-host-action">
+          {canStart ? (
             <button
               type="button"
-              className="ibtn sm"
-              aria-label={t("right.refresh")}
-              data-tip={t("right.refresh")}
-              disabled={rechecking || busy}
-              onClick={() => void refresh()}
+              className="btn sm primary"
+              disabled={busy}
+              aria-busy={ctrl.starting || undefined}
+              onClick={() => void act("start")}
             >
-              {rechecking ? <span className="spin" /> : <Icon name="reload" cls="sm" />}
+              {ctrl.starting ? <span className="spin" /> : <Icon name="play" cls="xs" />}
+              {t(ctrl.starting ? "host.quickStarting" : "host.action.start")}
             </button>
-            {ctrl.canDiagnose && (
-              <button
-                type="button"
-                className="btn sm ghost local-host-diag-btn"
-                aria-pressed={showDiagnosticsPanel && canDismissDiagnostics ? true : undefined}
-                disabled={ctrl.diagnosing || busy}
-                onClick={onTroubleshootClick}
-              >
-                {ctrl.diagnosing ? <span className="spin" /> : <Icon name="wrench" cls="xs" />}
-                <span>{t(ctrl.diagnosing ? "host.diag.checking" : "host.diag.troubleshoot")}</span>
-              </button>
-            )}
-          </div>
-          {hasPrimaryActions && <span className="local-host-act-sep" aria-hidden="true" />}
-          {hasPrimaryActions && (
-            <div className="local-host-primary-acts">
-              {actions
-                .filter((action) => !(action === "restart" && deferredRestart))
-                .map((action) => (
-                  <button
-                    type="button"
-                    key={action}
-                    className={`btn sm${action === "start" ? " primary" : action === "stop" ? " local-host-stop-btn" : ""}`}
-                    disabled={busy}
-                    aria-busy={(action === "start" && ctrl.starting) || undefined}
-                    onClick={() => void act(action)}
-                  >
-                    {action === "start" && ctrl.starting ? (
-                      <span className="spin" />
-                    ) : action === "start" ? (
-                      <Icon name="play" cls="xs" />
-                    ) : null}
-                    <span>
-                      {action === "start" && ctrl.starting ? t("host.quickStarting") : t(`host.action.${action}`)}
-                    </span>
-                  </button>
-                ))}
-              {status && actions.length === 0 && operation?.settled !== false && (
-                <button type="button" className="btn sm" disabled={rechecking || busy} onClick={() => void refresh()}>
-                  <Icon name="reload" cls="xs" />
-                  <span>{t("host.recheck")}</span>
-                </button>
-              )}
-            </div>
+          ) : canRetry ? (
+            <button type="button" className="btn sm" disabled={rechecking || busy} onClick={() => void refresh()}>
+              <Icon name="reload" cls="xs" />
+              {t("host.recheck")}
+            </button>
+          ) : (
+            updates?.action
           )}
         </div>
+        {serviceActions(updates)}
       </div>
+      {updates?.feedback}
 
       {hasNotices && (
         <div className="local-host-notices">
@@ -948,7 +956,9 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
                 <div className="local-host-diag-utils">
                   <button
                     type="button"
-                    className="btn xs ghost"
+                    className="btn xs ghost local-host-diag-recheck"
+                    aria-label={t(ctrl.diagnosing ? "host.diag.checking" : "host.diag.recheck")}
+                    data-tip={t("host.diag.recheck")}
                     disabled={ctrl.diagnosing || busy}
                     onClick={() => void runDiagnose()}
                   >
@@ -965,18 +975,18 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
                       <span>{t("host.diag.openLogFolder")}</span>
                     </button>
                   )}
-                  {canDismissDiagnostics && (
-                    <button
-                      type="button"
-                      className="ibtn sm local-host-diag-close"
-                      aria-label={t("host.diag.close")}
-                      data-tip={t("host.diag.close")}
-                      onClick={() => setDiagPanelOpen(false)}
-                    >
-                      <Icon name="x" cls="xs" />
-                    </button>
-                  )}
                 </div>
+                {canDismissDiagnostics && (
+                  <button
+                    type="button"
+                    className="ibtn sm local-host-diag-close"
+                    aria-label={t("host.diag.close")}
+                    data-tip={t("host.diag.close")}
+                    onClick={() => setDiagPanelOpen(false)}
+                  >
+                    <Icon name="x" cls="xs" />
+                  </button>
+                )}
               </div>
 
               <p className="local-host-diag-lead">
@@ -1018,7 +1028,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
 
               {(diagnostics.recoveryOptions.length > 0 ||
                 (hasAutoFallback && !diagnostics.portPinnedByEnv && ctrl.canRecover) ||
-                (diagnostics.buildOutdated && actions.includes("restart"))) && (
+                showDiagnosticRestart) && (
                 <div className="local-host-diag-acts">
                   {ctrl.canRecover &&
                     diagnostics.recoveryOptions.map((opt) => (
@@ -1061,7 +1071,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
                         <span>{t("host.diag.returnDefaultPort", { port: diagnostics.defaultPort })}</span>
                       </button>
                     )}
-                  {diagnostics.buildOutdated && actions.includes("restart") && !deferredRestart && (
+                  {showDiagnosticRestart && (
                     <>
                       {manager.deferRestart ? (
                         <button
@@ -1109,18 +1119,6 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
         </div>
       )}
 
-      {maintenance && (managed || restarting || activity.tracking || keepReceipt) && (
-        <HostMaintenanceCard
-          key={maintenance.scope}
-          {...maintenance}
-          local={{
-            disabled: !managed || localBusy || !!deferredRestart,
-            reconnecting: restarting || status?.connection === "connected",
-            onActivity: setActivity,
-          }}
-        />
-      )}
-
       {desktop && (
         <div
           className="local-host-prefs"
@@ -1129,13 +1127,23 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
         >
           <WizardToggleList>
             <WizardToggleRow
-              icon="sparkles"
+              icon="clock"
               title={t("host.autoUpgrade")}
               description={t("host.autoUpgradeDesc")}
               checked={autoUpgradeEnabled}
               disabled={!autoUpgradeLoaded || savingAutoUpgrade}
               onChange={(checked) => void toggleAutoUpgrade(checked)}
             />
+            {silentPatches !== undefined && (
+              <WizardToggleRow
+                icon="download"
+                title={t("host.silentPatches")}
+                description={t("host.silentPatchesDesc")}
+                checked={silentPatches}
+                disabled={!autoUpgradeEnabled || savingAutoUpgrade}
+                onChange={(checked) => void toggleAutoUpgrade(checked, true)}
+              />
+            )}
           </WizardToggleList>
         </div>
       )}
@@ -1147,6 +1155,23 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
           summary={t("host.serviceDetails")}
           trailing={detailsTrailing}
         >
+          {updates?.details}
+          {showHiddenReceiptLink && operation && (
+            <div className="local-host-details-foot">
+              <span className="local-host-details-note">
+                <Icon name="check" cls="xs" />
+                <span>
+                  {t("host.lastOperation")} · {t(`host.action.${operation.action}`)} · {t("host.operation.complete")}
+                  {opTime && ` · ${opTime}`}
+                </span>
+              </span>
+              <button type="button" className="btn xs" onClick={() => inspect(operation.id)}>
+                <Icon name="read" cls="xs" />
+                {t("host.operationQuery")}
+              </button>
+            </div>
+          )}
+          {status.state === "running" && <p className="local-host-service-note">{t("host.serviceRuns")}</p>}
           <dl className="svc-grid local-host-grid">
             <div>
               <dt>{t("host.runStatus")}</dt>
@@ -1206,29 +1231,37 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
               </div>
             )}
           </dl>
-          {(showImpactNote || showHiddenReceiptLink) && (
+          {showImpactNote && (
             <div className="local-host-details-foot">
-              {showImpactNote && (
-                <p className="local-host-details-note">
-                  <Icon name="info" cls="xs" />
-                  <span>
-                    <b>{t("host.impactCoverage")}:</b> {t("host.impactPartial")}
-                  </span>
-                </p>
-              )}
-              {showHiddenReceiptLink && operation && (
-                <button
-                  type="button"
-                  className="btn xs local-host-details-receipt"
-                  onClick={() => inspect(operation.id)}
-                >
-                  <Icon name="read" cls="xs" />
-                  <span>{t("host.operationQuery")}</span>
-                </button>
-              )}
+              <p className="local-host-details-note">
+                <Icon name="info" cls="xs" />
+                <span>
+                  <b>{t("host.impactCoverage")}:</b> {t("host.impactPartial")}
+                </span>
+              </p>
             </div>
           )}
         </Disclosure>
+      )}
+    </>
+  );
+
+  return (
+    <div className="svc local-host" data-setting="set.host.service" tabIndex={-1}>
+      {maintenance && (managed || restarting || activity.tracking || keepReceipt) ? (
+        <HostMaintenanceCard
+          key={maintenance.scope}
+          {...maintenance}
+          version={status?.instance?.version ?? maintenance.version}
+          local={{
+            disabled: !managed || localBusy || !!deferredRestart,
+            reconnecting: restarting || status?.connection === "connected",
+            onActivity: setActivity,
+            render: renderService,
+          }}
+        />
+      ) : (
+        renderService()
       )}
 
       {!status && !error && (
@@ -1299,7 +1332,7 @@ export function LocalHostCard({ manager, maintenance }: { manager: Manager; main
                   className="ibtn sm local-host-op-close"
                   aria-label={t("host.operationClose")}
                   data-tip={t("host.operationClose")}
-                  onClick={() => setDismissedId(operation.id)}
+                  onClick={() => setVisibleResultId(null)}
                 >
                   <Icon name="x" cls="xs" />
                 </button>

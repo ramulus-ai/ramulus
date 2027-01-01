@@ -1,0 +1,150 @@
+name: plugin-registry
+
+concurrency:
+  group: plugin-registry-publication
+  cancel-in-progress: false
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "plugins/**"
+      - "catalog.json"
+      - "CONTRIBUTING.md"
+      - ".github/workflows/plugin-registry.yml"
+  push:
+    branches: [main]
+    paths:
+      - "plugins/**"
+      - "catalog.json"
+      - "CONTRIBUTING.md"
+      - ".github/workflows/plugin-registry.yml"
+
+permissions:
+  contents: read
+
+env:
+  RAMULUS_VALIDATOR_COMMIT: ${{ vars.RAMULUS_VALIDATOR_COMMIT }}
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require a reviewed validator commit
+        run: |
+          if [[ ! "$RAMULUS_VALIDATOR_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Set the repository variable RAMULUS_VALIDATOR_COMMIT to a reviewed 40-character commit SHA." >&2
+            exit 1
+          fi
+      - name: Check community sources
+        uses: actions/checkout@v4
+        with:
+          path: community
+          persist-credentials: false
+      - name: Check the pinned Ramulus validator
+        uses: actions/checkout@v4
+        with:
+          repository: ramulus-ai/ramulus
+          ref: ${{ env.RAMULUS_VALIDATOR_COMMIT }}
+          path: validator
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: validator/.node-version
+          cache: pnpm
+          cache-dependency-path: validator/pnpm-lock.yaml
+      - name: Install validator dependencies without lifecycle scripts
+        run: pnpm --dir validator install --frozen-lockfile --ignore-scripts
+      - name: Build the deterministic registry
+        run: >-
+          node validator/apps/host/src/plugins/build-registry.ts
+          community community/registry-build
+          --repository-id=${{ github.event.repository.id }}
+          --owner-id=${{ github.event.repository.owner.id }}
+          --commit=${{ github.sha }}
+          --revision=1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin-registry-${{ github.sha }}
+          path: community/registry-build
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: validate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Require a reviewed validator commit
+        run: |
+          if [[ ! "$RAMULUS_VALIDATOR_COMMIT" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "Set the repository variable RAMULUS_VALIDATOR_COMMIT to a reviewed 40-character commit SHA." >&2
+            exit 1
+          fi
+      - name: Check community sources
+        uses: actions/checkout@v4
+        with:
+          path: community
+          fetch-depth: 0
+      - name: Check the pinned Ramulus validator
+        uses: actions/checkout@v4
+        with:
+          repository: ramulus-ai/ramulus
+          ref: ${{ env.RAMULUS_VALIDATOR_COMMIT }}
+          path: validator
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: validator/.node-version
+          cache: pnpm
+          cache-dependency-path: validator/pnpm-lock.yaml
+      - name: Install validator dependencies without lifecycle scripts
+        run: pnpm --dir validator install --frozen-lockfile --ignore-scripts
+      - name: Determine the next protected revision
+        id: revision
+        working-directory: community
+        run: |
+          git fetch origin dist:refs/remotes/origin/dist || true
+          current=0
+          if git cat-file -e refs/remotes/origin/dist:registry.json 2>/dev/null; then
+            current="$(git show refs/remotes/origin/dist:registry.json | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>console.log(JSON.parse(s).revision||0))')"
+          fi
+          case "$current" in
+            (''|*[!0-9]*) echo "invalid current revision" >&2; exit 1 ;;
+          esac
+          echo "value=$((current + 1))" >> "$GITHUB_OUTPUT"
+      - name: Build the protected registry
+        run: >-
+          node validator/apps/host/src/plugins/build-registry.ts
+          community community/registry-build
+          --repository-id=${{ github.event.repository.id }}
+          --owner-id=${{ github.event.repository.owner.id }}
+          --commit=${{ github.sha }}
+          --revision=${{ steps.revision.outputs.value }}
+      - name: Publish the static dist branch atomically
+        working-directory: community
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          candidate="$(mktemp -d)"
+          cp -R registry-build/. "$candidate/"
+          git config user.name "ramulus-plugin-registry[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git show-ref --verify --quiet refs/remotes/origin/dist; then
+            git checkout -B dist refs/remotes/origin/dist
+            git rm -rf .
+          else
+            git checkout --orphan dist
+            git rm -rf . || true
+          fi
+          cp -R "$candidate"/. .
+          git add registry.json sources
+          git commit -m "Publish plugin registry ${{ steps.revision.outputs.value }}"
+          git push origin HEAD:dist

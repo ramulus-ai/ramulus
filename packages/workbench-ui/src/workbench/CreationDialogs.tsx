@@ -1,6 +1,7 @@
 // Guided creation & multi-source import dialogs (DESIGN.md Interaction surfaces).
 // Supports local multi-folder pick, bounded root-folder scanning (3 strategies),
 // GitHub / Git URL cloning, new folder/Git init, target-Host selection, and cross-Host linking.
+import { SurfacePending } from "../ui/SurfacePending.tsx";
 import "./creation-dialogs.css";
 import { findGitCloneProgress, type HostSourceSummary, newCommandId } from "@ramulus/client";
 import {
@@ -16,11 +17,13 @@ import {
   workspaceNameFromPath,
 } from "@ramulus/core";
 import { type FormEvent, type KeyboardEvent, useEffect, useId, useMemo, useRef, useState } from "react";
-import { sourceDisplayName } from "../host/use-connection-state.ts";
+import { useHostLabels } from "../host/display-names.ts";
 import { runCommand, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
-import type { ShellApi } from "../shell/api.ts";
+import { nativeCliLinks } from "../native-cli-links.ts";
+import { openExternalUrl } from "../platform-io.ts";
+import type { AddWorkspaceOptions, ShellApi } from "../shell/api.ts";
 import { useUi } from "../state/ui-store.ts";
 import { CloneProgressCard } from "../ui/CloneProgressCard.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
@@ -159,6 +162,7 @@ function CreateProjectDialog({ api, close }: { api: ShellApi; close: () => void 
   const inputId = useId();
   const groupKeyId = useId();
   const directory = api.host.directory;
+  const labels = useHostLabels();
   const hostSources = useHostTree((s) => s.hostSources ?? EMPTY_HOST_SOURCES);
   const liveProjectHosts = useMemo(
     () =>
@@ -282,7 +286,7 @@ function CreateProjectDialog({ api, close }: { api: ShellApi; close: () => void 
                   key={src.key}
                   compact
                   icon={src.local ? "monitor" : "server"}
-                  title={sourceDisplayName(src) || t("host.localService")}
+                  title={labels.name(src) || t("host.localService")}
                   selected={hostKey === src.key}
                   onSelect={() => setHostKey(src.key)}
                 />
@@ -364,24 +368,17 @@ function CreateProjectDialog({ api, close }: { api: ShellApi; close: () => void 
   );
 }
 
-export function openAddWorkspaceDialog(
-  api: ShellApi,
-  projectId?: string | null,
-  opts?: {
-    initialPath?: string | null;
-    initialMode?: ImportMode;
-    initialCloneUrl?: string | null;
-    initialCloneBranch?: string | null;
-  },
-) {
+export function openAddWorkspaceDialog(api: ShellApi, projectId?: string | null, opts?: AddWorkspaceOptions) {
   const t = api.t;
   api.overlays.dialog(
     (close) => (
       <AddWorkspaceDialog
         api={api}
         projectId={projectId ?? null}
+        accountSource={opts?.accountSource}
         initialPath={opts?.initialPath ?? null}
         initialMode={opts?.initialMode ?? "local"}
+        returnLabel={opts?.returnLabel}
         initialCloneUrl={opts?.initialCloneUrl ?? null}
         initialCloneBranch={opts?.initialCloneBranch ?? null}
         close={close}
@@ -408,17 +405,21 @@ interface ActiveWorkspaceCloneState {
 
 function AddWorkspaceDialog({
   api,
+  accountSource,
   projectId,
   initialPath,
   initialMode,
+  returnLabel,
   initialCloneUrl,
   initialCloneBranch,
   close,
 }: {
   api: ShellApi;
+  accountSource: AddWorkspaceOptions["accountSource"];
   projectId: string | null;
   initialPath: string | null;
   initialMode: ImportMode;
+  returnLabel: string | undefined;
   initialCloneUrl: string | null;
   initialCloneBranch: string | null;
   close: () => void;
@@ -430,11 +431,13 @@ function AddWorkspaceDialog({
   const hostState = useHostTree((s) => s);
   const pending = useUi((s) => s.workspaceRegistration);
   const directory = api.host.directory;
+  const labels = useHostLabels();
   const hostSources = hostState.hostSources ?? [];
   const pick = api.platform.pickFolder;
   const pickMany = api.platform.pickFolders;
 
   const defaultHostKey = useMemo(() => {
+    if (accountSource) return accountSource.key;
     if (pending?.host) return pending.host;
     if (projectId) {
       const fromProject = directory?.sourceForProject(projectId)?.key;
@@ -453,7 +456,7 @@ function AddWorkspaceDialog({
     const liveAny = hostSources.find((s) => s.enabled && s.connection === "live");
     if (liveAny) return liveAny.key;
     return hostSources[0]?.key ?? "local";
-  }, [directory, hostSources, pending?.host, projectId]);
+  }, [accountSource, directory, hostSources, pending?.host, projectId]);
 
   const eligibleProjects = useMemo(
     () => hostState.projects.filter((p) => !p.personal || p.id === projectId),
@@ -545,10 +548,11 @@ function AddWorkspaceDialog({
     [t],
   );
 
-  const selectedSource = hostSources.find((source) => source.key === host) ?? hostSources[0];
+  const selectedSource =
+    hostSources.find((source) => source.key === host) ?? (accountSource ? undefined : hostSources[0]);
   const resolvedHostKey = selectedSource?.key ?? host;
-  const hostName = sourceDisplayName(selectedSource) || hostState.host?.name || t("host.localService");
-  const multiHost = !!directory && hostSources.length > 1;
+  const hostName = labels.name(selectedSource) || hostState.host?.name || t("host.localService");
+  const multiHost = !accountSource && !!directory && hostSources.length > 1;
   const hostProjects = useMemo(
     () =>
       eligibleProjects.filter(
@@ -807,14 +811,14 @@ function AddWorkspaceDialog({
       if (detectedSlugs.has(slug)) {
         return {
           project: otherProj,
-          hostName: sourceDisplayName(otherSrc) || otherSrc.name,
+          hostName: labels.name(otherSrc) || otherSrc.name,
           repo: `${gh.owner}/${gh.repo}`,
           groupKey: otherProj.groupKey || `github:${slug}`,
         };
       }
     }
     return null;
-  }, [directory, detectedSlugs, hostState.projects, hostState.workspaces, resolvedHostKey]);
+  }, [directory, detectedSlugs, hostState.projects, hostState.workspaces, resolvedHostKey, labels.name]);
 
   const derivedName = useMemo(() => {
     if (mode === "local") return plannedLocalItems[0]?.name ?? (path.trim() ? workspaceNameFromPath(path.trim()) : "");
@@ -1197,6 +1201,21 @@ function AddWorkspaceDialog({
     }
   };
 
+  const accountSourceMatches = (
+    source: HostSourceSummary | undefined,
+    registration: typeof pending,
+    currentHost: typeof hostState.host,
+  ) => {
+    if (!accountSource) return true;
+    const reference =
+      source?.reference ?? (!directory && currentHost ? JSON.stringify([currentHost.id, currentHost.dataEpoch]) : null);
+    return (
+      (!directory || source?.key === accountSource.key) &&
+      reference === accountSource.reference &&
+      (!registration || (registration.host === accountSource.key && registration.reference === reference))
+    );
+  };
+
   const submitRegistration = async () => {
     if (busy) return;
     const current = api.host.getState();
@@ -1207,6 +1226,10 @@ function AddWorkspaceDialog({
     }
     const targetHost = activePending?.host ?? resolvedHostKey;
     const selected = current.hostSources?.find((row) => row.key === targetHost);
+    if (!accountSourceMatches(selected, activePending, current.host)) {
+      setError(t("host.registrationUnavailable"));
+      return;
+    }
     const currentReference =
       selected?.reference ?? (current.host ? JSON.stringify([current.host.id, current.host.dataEpoch]) : null);
     const reference = activePending ? activePending.reference : currentReference;
@@ -1218,7 +1241,7 @@ function AddWorkspaceDialog({
       : api.host;
     const targetProjectId = !effectiveProject || effectiveProject === "__new" ? null : effectiveProject;
     const resolvedHostName =
-      sourceDisplayName(current.hostSources?.find((source) => source.key === targetHost)) ||
+      labels.name(current.hostSources?.find((source) => source.key === targetHost)) ||
       current.host?.name ||
       t("host.localService");
 
@@ -1482,6 +1505,19 @@ function AddWorkspaceDialog({
     }
   };
 
+  if (!done && !activeClone && !accountSourceMatches(selectedSource, pending, hostState.host)) {
+    return (
+      <div className="wiz-form">
+        <p role="alert" className="notice err">
+          {t("host.registrationUnavailable")}
+        </p>
+        <button type="button" className="btn" onClick={close}>
+          {t("common.cancel")}
+        </button>
+      </div>
+    );
+  }
+
   if (done) {
     return (
       <div className="wiz-form">
@@ -1506,34 +1542,40 @@ function AddWorkspaceDialog({
             />
           }
           actions={
-            <>
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => {
-                  if (done.workspaceId) openWorkspace(done.workspaceId);
-                  close();
-                }}
-              >
-                {t("wizard.done")}
+            returnLabel || accountSource ? (
+              <button type="button" className="btn primary" onClick={close}>
+                {returnLabel || t("wizard.done")}
               </button>
-              <button
-                type="button"
-                className="btn primary"
-                onClick={() => {
-                  close();
-                  if (done.workspaceId) {
-                    api.setWs(done.workspaceId);
-                    api.actions.newAgent(done.workspaceId);
-                  } else {
-                    api.go("workbench");
-                  }
-                }}
-              >
-                <Icon name="sparkles" cls="sm" />
-                {t("create.ws.startAgent")}
-              </button>
-            </>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  onClick={() => {
+                    if (done.workspaceId) openWorkspace(done.workspaceId);
+                    close();
+                  }}
+                >
+                  {t("wizard.done")}
+                </button>
+                <button
+                  type="button"
+                  className="btn primary"
+                  onClick={() => {
+                    close();
+                    if (done.workspaceId) {
+                      api.setWs(done.workspaceId);
+                      api.actions.newAgent(done.workspaceId);
+                    } else {
+                      api.go("workbench");
+                    }
+                  }}
+                >
+                  <Icon name="sparkles" cls="sm" />
+                  {t("create.ws.startAgent")}
+                </button>
+              </>
+            )
           }
         />
       </div>
@@ -1582,7 +1624,7 @@ function AddWorkspaceDialog({
               { label: t("create.ws.path"), value: pending.command.path, mono: true },
               {
                 label: t("create.ws.hostLabel"),
-                value: sourceDisplayName(hostSources.find((s) => s.key === pending.host)) || hostName,
+                value: labels.name(hostSources.find((s) => s.key === pending.host)) || hostName,
               },
               { label: t("host.operation"), value: pending.command.commandId, mono: true },
             ]}
@@ -1781,7 +1823,7 @@ function AddWorkspaceDialog({
                       key={source.key}
                       compact
                       icon={source.local ? "monitor" : "server"}
-                      title={sourceDisplayName(source) || t("host.localService")}
+                      title={labels.name(source) || t("host.localService")}
                       description={
                         <span className="ws-host-status">
                           <span className={`ws-host-dot is-${status.tone}`} aria-hidden="true" />
@@ -2317,8 +2359,7 @@ function AddWorkspaceDialog({
 
                 {ghState.loading ? (
                   <div className="ws-gh-loading">
-                    <span className="spin" />
-                    <span>{t("create.clone.ghLoading")}</span>
+                    <SurfacePending variant="lines" labelKey="create.clone.ghLoading" />
                   </div>
                 ) : ghState.data?.available ? (
                   <div className="gh-repo-picker">
@@ -2364,7 +2405,16 @@ function AddWorkspaceDialog({
                     </div>
                   </div>
                 ) : (
-                  <span className="help">{t("create.clone.ghUnavailable")}</span>
+                  <span className="help">
+                    {t("create.clone.ghUnavailable")}{" "}
+                    <button
+                      type="button"
+                      className="btn xs"
+                      onClick={() => openExternalUrl(nativeCliLinks.gh, api.platform)}
+                    >
+                      {t("nativeCli.gh")} <Icon name="externalLink" cls="xs" />
+                    </button>
+                  </span>
                 )}
 
                 <Disclosure

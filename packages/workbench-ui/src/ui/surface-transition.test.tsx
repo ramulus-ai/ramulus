@@ -4,12 +4,13 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { createResourceCache, type HostStore } from "@ramulus/client";
 import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
-import { useRef, useState } from "react";
+import { StrictMode, useRef, useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { TabVisibilityContext, useTabHidden } from "../shell/context.ts";
 import { useNow } from "../workbench/use-now.ts";
-import { KeepAlivePanels, usePanelVisible } from "./KeepAlivePanels.tsx";
+import { KeepAlivePanels, usePanelVisible, useSelectionReveal } from "./KeepAlivePanels.tsx";
+import { MotionLabel } from "./MotionLabel.tsx";
 import { useDelayedPending } from "./use-delayed-pending.ts";
 import { usePresence } from "./use-presence.ts";
 import { useSlidingThumb } from "./use-sliding-thumb.ts";
@@ -21,6 +22,67 @@ afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
   vi.useRealTimers();
+});
+
+it("retargets a changing label from its painted width without replaying on identical or hidden updates", () => {
+  const original = Element.prototype.animate;
+  const cancel = vi.fn();
+  const animate = vi.fn(() => ({ cancel }) as unknown as Animation);
+  Element.prototype.animate = animate;
+  try {
+    const chip = (value: string) => <MotionLabel className="mn" value={value} />;
+    const { container, rerender } = render(chip("A"));
+    const el = container.querySelector<HTMLElement>(".mn")!;
+    const width = vi.spyOn(el, "offsetWidth", "get");
+    width.mockReturnValueOnce(30).mockReturnValueOnce(80);
+    rerender(chip("B"));
+    expect(animate).toHaveBeenCalledWith(
+      [expect.objectContaining({ width: "30px" }), expect.objectContaining({ width: "80px" })],
+      expect.anything(),
+    );
+    rerender(chip("B"));
+    expect(animate).toHaveBeenCalledOnce();
+    width.mockReturnValueOnce(48).mockReturnValueOnce(65);
+    rerender(chip("C"));
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(animate).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ width: "48px" }), expect.objectContaining({ width: "65px" })],
+      expect.anything(),
+    );
+    container.setAttribute("inert", "");
+    rerender(chip("D"));
+    expect(animate).toHaveBeenCalledTimes(2);
+    expect(el.textContent).toBe("D");
+  } finally {
+    Element.prototype.animate = original;
+  }
+});
+
+it("moves the incoming selection once, cancelling when hidden or interrupted", () => {
+  const original = Element.prototype.animate;
+  const cancel = vi.fn();
+  const animate = vi.fn(() => ({ cancel }) as unknown as Animation);
+  Element.prototype.animate = animate;
+  try {
+    function Inspector({ id }: { id: string | null }) {
+      const ref = useRef<HTMLDivElement>(null);
+      useSelectionReveal(ref, id);
+      return <div ref={ref}>{id}</div>;
+    }
+    const { rerender } = render(<Inspector id="main" />);
+    expect(animate).not.toHaveBeenCalled();
+    rerender(<Inspector id="topic" />);
+    rerender(<Inspector id="topic" />);
+    expect(animate).toHaveBeenCalledOnce();
+    rerender(<Inspector id="main" />);
+    expect(cancel).toHaveBeenCalledOnce();
+    rerender(<Inspector id={null} />);
+    expect(cancel).toHaveBeenCalledTimes(2);
+    rerender(<Inspector id="main" />);
+    expect(animate).toHaveBeenCalledTimes(2);
+  } finally {
+    Element.prototype.animate = original;
+  }
 });
 
 describe("KeepAlivePanels", () => {
@@ -287,6 +349,47 @@ describe("useDelayedPending & usePresence", () => {
 });
 
 describe("useSlidingThumb", () => {
+  it("retargets a transforming highlight from its visible box without animating layout properties", () => {
+    const original = Element.prototype.animate;
+    const cancel = vi.fn();
+    const animate = vi.fn(
+      (_frames: Keyframe[] | PropertyIndexedKeyframes | null) =>
+        ({ cancel, effect: { getComputedTiming: () => ({ progress: 0.5 }) } }) as unknown as Animation,
+    );
+    Element.prototype.animate = animate;
+    try {
+      function List({ selected }: { selected: string }) {
+        const { trackRef, thumbRef, setItemRef } = useSlidingThumb<HTMLDivElement>(selected, { transformOnly: true });
+        return (
+          <div ref={trackRef}>
+            <span ref={thumbRef} />
+            <button type="button" ref={setItemRef("tile")}>
+              Tile
+            </button>
+            <button type="button" ref={setItemRef("row")}>
+              Row
+            </button>
+          </div>
+        );
+      }
+      const { container, rerender, getByText } = render(<List selected="" />);
+      vi.spyOn(container.firstElementChild!, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 300, 250));
+      vi.spyOn(getByText("Tile"), "getBoundingClientRect").mockReturnValue(new DOMRect(100, 0, 100, 100));
+      vi.spyOn(getByText("Row"), "getBoundingClientRect").mockReturnValue(new DOMRect(0, 200, 300, 50));
+      rerender(<List selected="tile" />);
+      expect(animate).not.toHaveBeenCalled();
+      rerender(<List selected="row" />);
+      rerender(<List selected="tile" />);
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(animate.mock.calls[1]?.[0]).toEqual([
+        { transform: "translate3d(50px, 100px, 0) scale(2, 0.75)" },
+        { transform: "translate3d(100px, 0px, 0) scale(1, 1)" },
+      ]);
+    } finally {
+      Element.prototype.animate = original;
+    }
+  });
+
   it("animates strictly on activeKey changes and snaps without drift on ResizeObserver updates", () => {
     const observers: ResizeObserverCallback[] = [];
     const origRO = globalThis.ResizeObserver;
@@ -365,6 +468,41 @@ describe("useSlidingThumb", () => {
 });
 
 describe("useHostResource keepPreviousData", () => {
+  it("dispatches one cold read across effect replay and none for a discarded reader", async () => {
+    const resources = createResourceCache();
+    const host = { resources } as HostStore;
+    const read = vi.fn(async () => "profile");
+    const mount = () => renderHook(() => useHostResource(host, "profiles", read), { wrapper: StrictMode });
+    const discarded = mount();
+    discarded.unmount();
+    await act(async () => {});
+    expect(read).not.toHaveBeenCalled();
+    const live = mount();
+    await act(async () => {});
+    expect(live.result.current.data).toBe("profile");
+    expect(read).toHaveBeenCalledTimes(1);
+    let refreshed!: Promise<boolean>;
+    await act(async () => {
+      refreshed = live.result.current.refresh();
+    });
+    await expect(refreshed).resolves.toBe(true);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps a shared cold read alive until the last reader leaves", async () => {
+    const host = { resources: createResourceCache() } as HostStore;
+    const read = vi.fn((_: AbortSignal) => new Promise<string>(() => {}));
+    const first = renderHook(() => useHostResource(host, "suites", read));
+    const second = renderHook(() => useHostResource(host, "suites", read));
+    first.unmount();
+    await act(async () => {});
+    expect(read).toHaveBeenCalledTimes(1);
+    const signal = read.mock.calls[0]![0];
+    expect(signal.aborted).toBe(false);
+    second.unmount();
+    expect(signal.aborted).toBe(true);
+  });
+
   it("retains previous key data while the next key fetches instead of flashing null/loading", async () => {
     const resources = createResourceCache();
     const host = { resources } as unknown as HostStore;

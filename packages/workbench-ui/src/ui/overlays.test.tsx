@@ -1,5 +1,6 @@
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
 import { FormTierContext } from "../shell/context.ts";
@@ -7,7 +8,7 @@ import { OverlayLayer, OverlayProvider, type Overlays, place, useOverlays } from
 
 const i18n = createI18n("zh-CN");
 
-function mountOverlays() {
+function mountOverlays(tier: "mobile" | null = null) {
   let api!: Overlays;
   function Probe() {
     api = useOverlays();
@@ -15,10 +16,12 @@ function mountOverlays() {
   }
   const view = render(
     <I18nProvider i18n={i18n}>
-      <OverlayProvider>
-        <Probe />
-        <OverlayLayer />
-      </OverlayProvider>
+      <FormTierContext.Provider value={tier}>
+        <OverlayProvider>
+          <Probe />
+          <OverlayLayer />
+        </OverlayProvider>
+      </FormTierContext.Provider>
     </I18nProvider>,
   );
   return { api, ...view };
@@ -33,7 +36,53 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it("cancels only the requested confirmation, even before the dialog first renders", async () => {
+  const { api } = mountOverlays();
+  const controller = new AbortController();
+  let first!: Promise<boolean>, second!: Promise<boolean>;
+  act(() => {
+    first = api.confirm({ title: "Remain" });
+    second = api.confirm({ title: "Late", signal: controller.signal });
+    controller.abort();
+  });
+  await expect(second).resolves.toBe(false);
+  expect(screen.queryByText("Late")).toBeNull();
+  expect(screen.getByText("Remain")).toBeTruthy();
+  await expect(api.confirm({ title: "Stale", signal: controller.signal })).resolves.toBe(false);
+  fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  await expect(first).resolves.toBe(false);
+});
+
 describe("Dialog focus recovery", () => {
+  it("keeps the original opener when Strict Mode repeats the dialog focus effect", () => {
+    let overlays!: Overlays;
+    function Trigger() {
+      overlays = useOverlays();
+      return <button type="button">Re-authenticate</button>;
+    }
+    render(
+      <StrictMode>
+        <I18nProvider i18n={i18n}>
+          <OverlayProvider>
+            <div className="app">
+              <Trigger />
+            </div>
+            <OverlayLayer />
+          </OverlayProvider>
+        </I18nProvider>
+      </StrictMode>,
+    );
+    const trigger = screen.getByText("Re-authenticate");
+    trigger.focus();
+    act(() => {
+      overlays.dialog(() => <input aria-label="Account" />, { title: "Sign in" });
+    });
+    expect(document.activeElement).toBe(screen.getByLabelText("Account"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    act(() => vi.advanceTimersByTime(40));
+    expect(document.activeElement).toBe(trigger);
+  });
+
   it.each([false, true])(
     "restores the original trigger after inert clears without overriding a new focus target (%s)",
     (redirect) => {
@@ -78,6 +127,32 @@ describe("Dialog focus recovery", () => {
 });
 
 describe("Tooltip anchors", () => {
+  it("does not rearm a tooltip when a drag crosses children of its anchor", () => {
+    mountOverlays();
+    render(
+      <button type="button" draggable data-tip="Workspace path">
+        <span>Workspace</span>
+      </button>,
+    );
+    const label = screen.getByText("Workspace");
+    const row = screen.getByRole("button", { name: "Workspace" });
+    fireEvent.pointerOver(row, { pointerType: "mouse" });
+    fireEvent.pointerDown(row, { pointerType: "mouse", buttons: 1 });
+    fireEvent.pointerOver(label, { pointerType: "mouse", buttons: 1 });
+    fireEvent.mouseOver(row, { buttons: 1 });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(screen.queryByRole("tooltip")).toBeNull();
+
+    fireEvent.pointerUp(row, { pointerType: "mouse" });
+    fireEvent.pointerOver(label, { pointerType: "mouse" });
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(screen.getByRole("tooltip").textContent).toBe("Workspace path");
+  });
+
   it("clears pending and visible tooltips when a nested scroll moves their anchor", () => {
     mountOverlays();
     const { container } = render(
@@ -382,6 +457,127 @@ describe("OverlayProvider toast lifecycle and stacking", () => {
 });
 
 describe("Popover scrolling and placement", () => {
+  it("clears a context menu when its tab hides without collapsing the disclosure", async () => {
+    const { api } = mountOverlays();
+    const panel = document.createElement("div");
+    panel.dataset.tabPanel = "chat";
+    const anchor = document.createElement("button");
+    anchor.setAttribute("aria-expanded", "true");
+    panel.append(anchor);
+    document.body.append(panel);
+    try {
+      act(() => {
+        api.menu(anchor, [{ label: "Archive" }], { point: { x: 30, y: 40 } });
+      });
+      expect(screen.getByRole("menuitem")).toBeTruthy();
+      expect(anchor.dataset.contextMenuOpen).toBe("true");
+      await act(async () => {
+        panel.dataset.inactive = "true";
+      });
+      expect(screen.queryByRole("menuitem")).toBeNull();
+      expect(anchor.dataset.contextMenuOpen).toBeUndefined();
+      expect(anchor.getAttribute("aria-expanded")).toBe("true");
+    } finally {
+      panel.remove();
+    }
+  });
+
+  it.each([
+    { tier: null, change: "hide" },
+    { tier: "mobile", change: "hide" },
+    { tier: null, change: "replace" },
+  ] as const)("dismisses a menu when its tab changes without a pointer ($tier, $change)", async ({ tier, change }) => {
+    const { api } = mountOverlays(tier);
+    const panel = document.createElement("div");
+    panel.dataset.tabPanel = "chat";
+    const anchor = document.createElement("button");
+    const next = document.createElement("button");
+    panel.append(anchor);
+    document.body.append(panel, next);
+    const onClose = vi.fn();
+    anchor.focus();
+    act(() => {
+      api.menu(anchor, [{ label: "Choose account" }], { onClose });
+    });
+    expect(screen.getByRole("menuitem")).toBeTruthy();
+    await act(async () => {
+      next.focus();
+      if (change === "hide") panel.dataset.inactive = "true";
+      else panel.dataset.tabPanel = "draft";
+    });
+    expect(screen.queryByRole("menuitem")).toBeNull();
+    expect(onClose).toHaveBeenCalledOnce();
+    expect(document.activeElement).toBe(next);
+    panel.remove();
+    next.remove();
+  });
+
+  it.each([true, false])("opens a mobile choice sheet on one item without starting input (search %s)", (search) => {
+    const { api } = mountOverlays("mobile");
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    anchor.focus();
+    const change = vi.fn();
+    act(() => {
+      api.menu(anchor, [
+        ...(search ? [{ search: { label: "Find accounts", empty: "No accounts found" } }] : []),
+        { label: "Current", sub: "39%", checked: true, sheetAutoFocus: true },
+        { label: "Other", sub: "64%", checked: false, run: change },
+      ]);
+    });
+    const current = screen.getByRole("menuitemradio", { checked: true });
+    expect(document.activeElement).toBe(current);
+    expect(current.closest(".pop.is-sheet")?.hasAttribute("tabindex")).toBe(false);
+    fireEvent.keyDown(current, { key: "ArrowDown" });
+    expect(document.activeElement).toBe(screen.getByRole("menuitemradio", { checked: false }));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(document.activeElement).toBe(anchor);
+    expect(change).not.toHaveBeenCalled();
+    anchor.remove();
+  });
+
+  it("keeps the desktop filter first when a sheet has a preferred item", () => {
+    const { api } = mountOverlays();
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    act(() => {
+      api.menu(anchor, [
+        { search: { label: "Find accounts", empty: "No accounts found" } },
+        { label: "Current", checked: true, sheetAutoFocus: true },
+      ]);
+    });
+    expect(document.activeElement).toBe(screen.getByRole("searchbox"));
+    anchor.remove();
+  });
+
+  it("filters long menus by secondary text and preserves the selection on Escape", () => {
+    const { api } = mountOverlays();
+    const anchor = document.createElement("button");
+    document.body.appendChild(anchor);
+    const change = vi.fn();
+    act(() => {
+      api.menu(anchor, [
+        { search: { label: "Find accounts", empty: "No accounts found" } },
+        { label: "Current", checked: true },
+        { sep: true },
+        { label: "Other", sub: "Engineering", checked: false, run: change },
+      ]);
+    });
+    const field = screen.getByRole("searchbox", { name: "Find accounts" });
+    fireEvent.change(field, { target: { value: "missing" } });
+    expect(screen.getByRole("status").textContent).toBe("No accounts found");
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(screen.getByRole("menuitemradio", { checked: true }).textContent).toBe("Current");
+    fireEvent.change(field, { target: { value: " engineer " } });
+    fireEvent.keyDown(field, { key: "ArrowDown" });
+    const match = screen.getByRole("menuitemradio");
+    expect(document.activeElement).toBe(match);
+    expect(change).not.toHaveBeenCalled();
+    fireEvent.click(match);
+    expect(change).toHaveBeenCalledOnce();
+    anchor.remove();
+  });
+
   it("renders menu icons in a fixed slot and keeps preview rows top-aligned", () => {
     const { api } = mountOverlays();
     const anchor = document.createElement("button");
@@ -633,7 +829,14 @@ describe("Popover scrolling and placement", () => {
       );
 
       act(() => {
-        api.dialog(() => <div data-testid="mob-dlg-body">Dialog body</div>, { title: "Mobile Sheet" });
+        api.dialog(
+          () => (
+            <div className="nested-list" data-testid="mob-dlg-body">
+              Dialog body
+            </div>
+          ),
+          { title: "Mobile Sheet" },
+        );
       });
       const dlg = screen.getByRole("dialog", { name: "Mobile Sheet" });
       Object.defineProperty(dlg, "offsetHeight", { configurable: true, value: 360 });
@@ -657,6 +860,9 @@ describe("Popover scrolling and placement", () => {
 
       // 2. Scroll-top body handoff past dismiss threshold removes real dialog synchronously AND animates detached exit clone
       Object.defineProperty(body, "scrollTop", { configurable: true, value: 0 });
+      const nested = screen.getByTestId("mob-dlg-body");
+      nested.scrollTop = 124;
+      nested.scrollLeft = 23;
       animHandles.length = 0;
       fireEvent.pointerDown(body, { pointerId: 2, pointerType: "touch", isPrimary: true, clientX: 180, clientY: 520 });
       fireEvent.pointerMove(body, { pointerId: 2, pointerType: "touch", isPrimary: true, clientX: 180, clientY: 536 });
@@ -672,6 +878,8 @@ describe("Popover scrolling and placement", () => {
       const exitClone = document.querySelector<HTMLElement>('[data-overlay-exit="true"]');
       expect(exitClone).not.toBeNull();
       expect(exitClone?.getAttribute("aria-hidden")).toBe("true");
+      expect(exitClone?.querySelector(".nested-list")?.scrollTop).toBe(124);
+      expect(exitClone?.querySelector(".nested-list")?.scrollLeft).toBe(23);
 
       const exitBoxAnim = animHandles.find((h) => h.el.classList.contains("dlg"));
       expect(exitBoxAnim).toBeTruthy();

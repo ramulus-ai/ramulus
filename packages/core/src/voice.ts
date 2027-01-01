@@ -1,23 +1,26 @@
 // Local-first voice contracts: auto-managed Sherpa-ONNX offline STT & neural TTS,
-// Edge Neural TTS (zero-key default), and repaired language-aware System TTS fallback.
+// optional Edge Neural TTS and language-aware system speech fallback.
 import { z } from "zod";
 
-export const LocalSttEngine = z.enum(["sherpa_onnx", "whisper_cpp", "os_dictation"]);
+export const LocalSttEngine = z.enum(["sherpa_onnx", "whisper_cpp", "cloud_api", "os_dictation"]);
 export type LocalSttEngine = z.infer<typeof LocalSttEngine>;
 
 export const LocalSttModelKind = z.enum(["sense_voice", "whisper", "whisper_ggml", "x_asr", "qwen_asr", "fun_asr"]);
 export type LocalSttModelKind = z.infer<typeof LocalSttModelKind>;
 
-export const LocalSttModelId = z.enum([
-  "sensevoice-small-int8",
+export const LocalSttModelId = z.enum(["sensevoice-small-int8", "x-asr-160ms", "qwen3-asr-0.6b"]);
+export type LocalSttModelId = z.infer<typeof LocalSttModelId>;
+
+// Accept known retired IDs only when reading older Hosts or migrating stored preferences.
+export const RetiredSttModelId = z.enum([
+  "whisper-small",
+  "whisper-large-v3-turbo-q5",
   "whisper-tiny",
   "whisper-base",
   "whisper-turbo",
-  "x-asr-160ms",
-  "qwen3-asr-0.6b",
   "fun-asr-nano",
 ]);
-export type LocalSttModelId = z.infer<typeof LocalSttModelId>;
+const responseSttModelId = LocalSttModelId.nullable().or(RetiredSttModelId.transform(() => null));
 
 export const LocalSttModelTier = z.enum(["zh_en", "fast", "balanced", "high_accuracy"]);
 export type LocalSttModelTier = z.infer<typeof LocalSttModelTier>;
@@ -25,12 +28,214 @@ export type LocalSttModelTier = z.infer<typeof LocalSttModelTier>;
 export const VoiceDownloadMirror = z.enum(["official", "cn_mirror"]);
 export type VoiceDownloadMirror = z.infer<typeof VoiceDownloadMirror>;
 
-export const VoiceSttProvider = z.enum(["auto", "local_model", "os_dictation"]);
+export const VoiceSttProvider = z.enum(["auto", "local_model", "cloud_api", "os_dictation"]);
 export type VoiceSttProvider = z.infer<typeof VoiceSttProvider>;
+
+export const CloudSttPresetId = z.enum(["volcengine", "dashscope", "openai"]);
+export type CloudSttPresetId = z.infer<typeof CloudSttPresetId>;
+/** Presets retired after the Cloud Realtime STT contract was introduced. */
+export const RetiredCloudSttPresetId = z.enum(["siliconflow", "groq", "custom_openai"]);
+export type RetiredCloudSttPresetId = z.infer<typeof RetiredCloudSttPresetId>;
+export const CloudSttProtocol = z.enum(["volcengine_realtime", "dashscope_realtime", "openai_realtime"]);
+export type CloudSttProtocol = z.infer<typeof CloudSttProtocol>;
+
+/** Wire-level protocol families used by DashScope realtime speech models. */
+export const DashScopeModelProtocol = z.enum(["qwen_asr_session", "run_task_binary"]);
+export type DashScopeModelProtocol = z.infer<typeof DashScopeModelProtocol>;
+
+export const DashScopeModelTransport = z.enum(["json_base64", "binary_pcm"]);
+export type DashScopeModelTransport = z.infer<typeof DashScopeModelTransport>;
+export type DashScopeModelSampleRate = 8_000 | 16_000 | "any";
+export type DashScopeRegion = "cn-beijing" | "ap-southeast-1" | "eu-frankfurt";
+
+export interface DashScopeRealtimeModelDefinition {
+  readonly id: string;
+  readonly protocol: DashScopeModelProtocol;
+  readonly transport: DashScopeModelTransport;
+  /** DashScope WebSocket path relative to the configured service origin. */
+  readonly endpointSuffix: "/realtime" | "/inference";
+  /** `any` means the caller's canonical 16 kHz PCM is retained. */
+  readonly sampleRate: DashScopeModelSampleRate;
+  /** Whether the model accepts multiple sample rates, including the canonical 16 kHz path. */
+  readonly supportedSampleRates: readonly (8_000 | 16_000 | "any")[];
+  /** Whether result-generated/session text can replace an interim caption. */
+  readonly supportsInterim: boolean;
+  /** Qwen-Audio-ASR-Message requires this parameter for interim captions. */
+  readonly intermediateResultEnabled?: boolean;
+  readonly regions: readonly DashScopeRegion[];
+}
+
+/** Supported DashScope realtime ASR models and their wire contracts. */
+export const DASHSCOPE_REALTIME_MODELS = [
+  {
+    id: "qwen3-asr-flash-realtime",
+    protocol: "qwen_asr_session",
+    transport: "json_base64",
+    endpointSuffix: "/realtime",
+    sampleRate: 16_000,
+    supportedSampleRates: [8_000, 16_000],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "qwen-audio-3.1-asr-flash-streaming",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "qwen-audio-3.1-asr-flash-message",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 16_000,
+    supportedSampleRates: [16_000],
+    supportsInterim: true,
+    intermediateResultEnabled: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "qwen-audio-3.0-asr-flash-streaming",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1", "eu-frankfurt"],
+  },
+  {
+    id: "fun-asr-realtime",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing", "ap-southeast-1"],
+  },
+  {
+    id: "fun-asr-realtime-2026-02-28",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "fun-asr-flash-8k-realtime",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 8_000,
+    supportedSampleRates: [8_000],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "fun-asr-flash-8k-realtime-2026-01-28",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 8_000,
+    supportedSampleRates: [8_000],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "paraformer-realtime-v2",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: "any",
+    supportedSampleRates: ["any"],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+  {
+    id: "paraformer-realtime-8k-v2",
+    protocol: "run_task_binary",
+    transport: "binary_pcm",
+    endpointSuffix: "/inference",
+    sampleRate: 8_000,
+    supportedSampleRates: [8_000],
+    supportsInterim: true,
+    regions: ["cn-beijing"],
+  },
+] as const satisfies readonly DashScopeRealtimeModelDefinition[];
+
+export function getDashScopeRealtimeModel(model: string): DashScopeRealtimeModelDefinition | undefined {
+  const normalized = model.trim().toLowerCase();
+  return DASHSCOPE_REALTIME_MODELS.find((entry) => entry.id.toLowerCase() === normalized);
+}
+
+export interface CloudSttPresetDef {
+  readonly id: CloudSttPresetId;
+  readonly protocol: CloudSttProtocol;
+  readonly defaultBaseUrl: string;
+  readonly defaultModel: string;
+  readonly cnDirect: boolean;
+  readonly supportsLanguage: boolean;
+  readonly streaming: true;
+  readonly optionalAppId?: boolean;
+  readonly suggestedModels: readonly string[];
+  readonly modelCatalog?: readonly DashScopeRealtimeModelDefinition[];
+}
+export const CLOUD_STT_PRESETS: readonly CloudSttPresetDef[] = [
+  {
+    id: "volcengine",
+    protocol: "volcengine_realtime",
+    defaultBaseUrl: "wss://openspeech.bytedance.com/api/v3/speech-to-text/realtime",
+    defaultModel: "seed-asr-realtime-2.5-261225",
+    cnDirect: true,
+    supportsLanguage: false,
+    streaming: true,
+    suggestedModels: ["seed-asr-realtime-2.5-261225", "seed-asr-realtime-2.0"],
+  },
+  {
+    id: "dashscope",
+    protocol: "dashscope_realtime",
+    defaultBaseUrl: "wss://dashscope.aliyuncs.com/api-ws/v1",
+    defaultModel: "qwen3-asr-flash-realtime",
+    cnDirect: true,
+    supportsLanguage: true,
+    streaming: true,
+    suggestedModels: DASHSCOPE_REALTIME_MODELS.map((model) => model.id),
+    modelCatalog: DASHSCOPE_REALTIME_MODELS,
+  },
+  {
+    id: "openai",
+    protocol: "openai_realtime",
+    defaultBaseUrl: "wss://api.openai.com/v1/realtime?intent=transcription",
+    defaultModel: "gpt-live-transcribe",
+    cnDirect: false,
+    supportsLanguage: true,
+    streaming: true,
+    suggestedModels: ["gpt-live-transcribe"],
+  },
+] as const;
+export function getCloudSttPreset(id: CloudSttPresetId): CloudSttPresetDef {
+  const preset = CLOUD_STT_PRESETS.find((entry) => entry.id === id);
+  if (preset) return preset;
+  const first = CLOUD_STT_PRESETS[0];
+  if (!first) throw new Error("Cloud STT preset catalog is empty");
+  return first;
+}
 
 export const VoiceTtsProvider = z.enum(["edge_neural", "local_neural", "system"]);
 export type VoiceTtsProvider = z.infer<typeof VoiceTtsProvider>;
 
+export const KOKORO_TTS_MODEL_ID = "kokoro-int8-multi-lang-v1_1";
+export const KOKORO_EN_TTS_MODEL_ID = "kokoro-int8-multi-lang-v1_0";
+// The two Sherpa voice tables both happen to use index 3, for different voices.
+const KOKORO_DEFAULT_SPEAKER_ID = 3; // zf_001
+const KOKORO_HEART_SPEAKER_ID = 3; // af_heart
 export const QWEN_TTS_MODEL_ID = "qwen3-tts-1.7b-customvoice-4bit";
 export const QWEN_PCM_RATE = 24_000;
 /** RFC 2586 mono signed 16-bit PCM in network byte order. */
@@ -52,7 +257,8 @@ export const LocalTtsModelKind = z.enum(["kokoro", "vits", "qwen_mlx"]);
 export type LocalTtsModelKind = z.infer<typeof LocalTtsModelKind>;
 
 export const LocalTtsModelId = z.enum([
-  "kokoro-int8-multi-lang-v1_1",
+  KOKORO_TTS_MODEL_ID,
+  KOKORO_EN_TTS_MODEL_ID,
   "vits-melo-tts-zh_en",
   "vits-piper-zh-xiaoya-int8",
   QWEN_TTS_MODEL_ID,
@@ -142,29 +348,71 @@ export const SherpaRuntimeStatus = z.object({
 });
 export type SherpaRuntimeStatus = z.infer<typeof SherpaRuntimeStatus>;
 
+export const VOICE_VOCABULARY_ACCEPT = "application/vnd.ramulus.voice.v4+json";
+export const VOICE_KOKORO_ACCEPT = "application/vnd.ramulus.voice.v3+json";
 export const VOICE_CATALOG_ACCEPT = "application/vnd.ramulus.voice.v2+json";
+export const VOICE_CLOUD_STT_ACCEPT = "application/vnd.ramulus.voice.v4+json;v=5";
+export const VOICE_ACCEPT_HEADER = `${VOICE_CLOUD_STT_ACCEPT},${VOICE_KOKORO_ACCEPT},${VOICE_CATALOG_ACCEPT},*/*`;
 export function extendedSttModel(id: string | null) {
-  return id === "x-asr-160ms" || id === "qwen3-asr-0.6b" || id === "fun-asr-nano";
+  return id === "x-asr-160ms" || id === "qwen3-asr-0.6b";
 }
 
-export const VoiceTerm = z.object({
-  term: z
-    .string()
-    .trim()
-    .min(1)
-    .max(48)
-    .regex(/^[\p{L}\p{N}._+# /-]+$/u),
-  pronunciation: z
-    .string()
-    .trim()
-    .max(64)
-    .regex(/^[\p{L}\p{N}\p{M}._+# /-]*$/u)
-    .optional(),
-});
+export const VOICE_TERMS_MAX = 500;
+export const VOICE_TERM_MAX_CHARS = 64;
+export const VOICE_TERM_MAX_ALIASES = 10;
+export const VOICE_ASR_HOTWORDS_MAX = 64;
+export const LEGACY_VOICE_TERMS_MAX = 48;
+export const LEGACY_VOICE_TERM_MAX_CHARS = 48;
+
+const VoiceAlias = z
+  .string()
+  .trim()
+  .min(1)
+  .max(VOICE_TERM_MAX_CHARS)
+  .regex(/^[\p{L}\p{N}\p{M}._+# /-]+$/u);
+
+export const VoiceTerm = z
+  .object({
+    term: z
+      .string()
+      .trim()
+      .min(1)
+      .max(VOICE_TERM_MAX_CHARS)
+      .regex(/^[\p{L}\p{N}._+# /-]+$/u),
+    aliases: z.array(VoiceAlias).max(VOICE_TERM_MAX_ALIASES).optional(),
+    pronunciation: z
+      .string()
+      .trim()
+      .max(64)
+      .regex(/^[\p{L}\p{N}\p{M}._+# /-]*$/u)
+      .optional(),
+  })
+  .transform((value) => {
+    if (!value.aliases) return value;
+    const seen = new Set<string>();
+    const aliases = value.aliases.filter((alias) => {
+      const folded = alias.toLowerCase();
+      if (folded === value.term.toLowerCase() || seen.has(folded)) return false;
+      seen.add(folded);
+      return true;
+    });
+    const normalized = { ...value };
+    if (aliases.length) normalized.aliases = aliases;
+    else delete normalized.aliases;
+    return normalized;
+  });
 export type VoiceTerm = z.infer<typeof VoiceTerm>;
+/** Only send a complete vocabulary to a client that can round-trip it. */
+export function requiresExtendedVocabulary(terms: readonly VoiceTerm[]): boolean {
+  return (
+    terms.length > LEGACY_VOICE_TERMS_MAX ||
+    terms.some((entry) => entry.term.length > LEGACY_VOICE_TERM_MAX_CHARS || entry.aliases?.length)
+  );
+}
+
 export const VoiceTerms = z
   .array(VoiceTerm)
-  .max(48)
+  .max(VOICE_TERMS_MAX)
   .refine((items) => new Set(items.map((i) => i.term.toLowerCase())).size === items.length);
 
 // Curated baseline for Ramulus and the Agent ecosystem. Users can replace or clear it per Host.
@@ -217,11 +465,29 @@ export const DEFAULT_VOICE_TERMS: readonly VoiceTerm[] = [
 
 export const DictationChunk = z.object({
   session: z.string().uuid(),
-  index: z.number().int().min(0).max(512),
+  index: z.number().int().min(0).max(2048),
   final: z.boolean(),
   pcm: z.string().max(256000).base64(),
 });
 export type DictationChunk = z.infer<typeof DictationChunk>;
+
+/** Cancels a live preview without sending another audio delta. */
+export const DictationPreviewDiscard = z.object({ session: z.string().uuid() });
+export type DictationPreviewDiscard = z.infer<typeof DictationPreviewDiscard>;
+
+const CloudSttPresetOverride = z.object({ baseUrl: z.string().trim().optional(), model: z.string().trim().optional() });
+const CloudSttConfig = z
+  .object({
+    preset: CloudSttPresetId.default("volcengine"),
+    fallbackToLocal: z.boolean().default(true),
+    presets: z.partialRecord(CloudSttPresetId, CloudSttPresetOverride).optional(),
+  })
+  .default({ preset: "volcengine", fallbackToLocal: true });
+const CloudSttConfigUpdate = z.object({
+  preset: CloudSttPresetId.optional(),
+  fallbackToLocal: z.boolean().optional(),
+  presets: z.partialRecord(CloudSttPresetId, CloudSttPresetOverride).optional(),
+});
 
 const voiceConfigFields = z.object({
   sttProvider: VoiceSttProvider,
@@ -239,38 +505,83 @@ const voiceConfigFields = z.object({
   ttsLocalModelId: LocalTtsModelId.nullable(),
   /** Speaker ID (`sid`) for multi-speaker local TTS models such as Kokoro v1.1. */
   ttsLocalSpeakerId: z.number().int().min(0).max(200),
+  /** Use the language defaults when both Kokoro packs are installed. False pins the selected model and voice. */
+  ttsKokoroAuto: z.boolean().optional(),
   /** Optional delivery direction for Qwen CustomVoice. */
   ttsQwenStyle: z.string().trim().max(300).optional(),
   ttsQwenKeepWarm: z.boolean().optional(),
   /** Optional explicit OS/browser speechSynthesis voice name when `ttsProvider === "system"`. */
   ttsVoice: z.string().trim().max(160).nullable(),
+  cloudStt: CloudSttConfig,
 });
 
 export const VoiceConfig = voiceConfigFields.extend({
   sttProvider: voiceConfigFields.shape.sttProvider.default("auto"),
-  activeModelId: voiceConfigFields.shape.activeModelId.default("sensevoice-small-int8"),
+  activeModelId: responseSttModelId.default("sensevoice-small-int8"),
   language: voiceConfigFields.shape.language.default("auto"),
   mirror: voiceConfigFields.shape.mirror.default("official"),
   ttsEnabled: voiceConfigFields.shape.ttsEnabled.default(true),
-  ttsProvider: voiceConfigFields.shape.ttsProvider.default("edge_neural"),
+  ttsProvider: voiceConfigFields.shape.ttsProvider.default("local_neural"),
   ttsRate: voiceConfigFields.shape.ttsRate.default(1.0),
   ttsEdgeVoice: voiceConfigFields.shape.ttsEdgeVoice.default("auto"),
-  ttsLocalModelId: voiceConfigFields.shape.ttsLocalModelId.default("kokoro-int8-multi-lang-v1_1"),
-  ttsLocalSpeakerId: voiceConfigFields.shape.ttsLocalSpeakerId.default(3),
+  ttsLocalModelId: voiceConfigFields.shape.ttsLocalModelId.default(KOKORO_TTS_MODEL_ID),
+  ttsLocalSpeakerId: voiceConfigFields.shape.ttsLocalSpeakerId.default(KOKORO_DEFAULT_SPEAKER_ID),
   ttsVoice: voiceConfigFields.shape.ttsVoice.default(null),
 });
 export type VoiceConfig = z.infer<typeof VoiceConfig>;
 
 // A settings update only contains explicit edits. Stored configuration supplies defaults on read.
-export const VoiceConfigUpdate = voiceConfigFields.partial();
+export const VoiceConfigUpdate = voiceConfigFields.partial().extend({
+  cloudStt: CloudSttConfigUpdate.optional(),
+  cloudSttApiKey: z.string().nullable().optional(),
+  cloudSttAppId: z.string().nullable().optional(),
+});
 export type VoiceConfigUpdate = z.infer<typeof VoiceConfigUpdate>;
 
+export function usesKokoroDefaults(config: VoiceConfig): boolean {
+  if (config.ttsLocalModelId === KOKORO_TTS_MODEL_ID)
+    return config.ttsKokoroAuto ?? config.ttsLocalSpeakerId === KOKORO_DEFAULT_SPEAKER_ID;
+  if (config.ttsLocalModelId === KOKORO_EN_TTS_MODEL_ID)
+    return config.ttsKokoroAuto ?? config.ttsLocalSpeakerId === KOKORO_HEART_SPEAKER_ID;
+  return false;
+}
+
+export function hasKokoroPair(installed: readonly LocalTtsModelSpec[]): boolean {
+  return installed.some((m) => m.id === KOKORO_TTS_MODEL_ID) && installed.some((m) => m.id === KOKORO_EN_TTS_MODEL_ID);
+}
+
+export function isLocalTtsActive(config: VoiceConfig, id: LocalTtsModelId): boolean {
+  return (
+    config.ttsLocalModelId === id ||
+    (usesKokoroDefaults(config) && (id === KOKORO_TTS_MODEL_ID || id === KOKORO_EN_TTS_MODEL_ID))
+  );
+}
+
+export const CloudSttStatus = z.object({
+  supported: z.literal(true),
+  configured: z.boolean(),
+  ready: z.boolean(),
+  apiKeyHint: z.string().nullable(),
+  appIdHint: z.string().nullable().optional(),
+  appIdConfigured: z.boolean(),
+  configuredPresets: z.array(CloudSttPresetId),
+  effectivePreset: CloudSttPresetId,
+  effectiveBaseUrl: z.string(),
+  effectiveModel: z.string(),
+});
+export type CloudSttStatus = z.infer<typeof CloudSttStatus>;
+
 export const LocalVoiceStatus = z.object({
+  /** Host supports aliases and 500 entries. Absent on pre-v4 Hosts. */
+  extendedVocabulary: z.boolean().optional(),
   /** Host supports preparing a reusable recognizer before local PCM dictation. */
   livePreviewReady: z.boolean().optional(),
   incrementalDictation: z.boolean().optional(),
   config: VoiceConfig,
-  models: z.array(LocalSttModelStatus),
+  cloudStt: CloudSttStatus.optional(),
+  models: z
+    .array(LocalSttModelStatus.or(z.object({ id: RetiredSttModelId }).transform(() => null)))
+    .transform((models) => models.filter((model) => model !== null)),
   ttsModels: z.array(LocalTtsModelStatus).default([]),
   sherpaRuntime: SherpaRuntimeStatus,
   whisperCliAvailable: z.boolean(),
@@ -286,9 +597,30 @@ export const VoiceTranscribeResult = z.object({
   language: z.string().nullable(),
   durationMs: z.number().int().nonnegative(),
   engine: LocalSttEngine,
-  modelId: LocalSttModelId.nullable(),
+  modelId: responseSttModelId,
+  cloudProvider: CloudSttPresetId.nullable().optional(),
+  cloudModel: z.string().nullable().optional(),
 });
 export type VoiceTranscribeResult = z.infer<typeof VoiceTranscribeResult>;
+
+export const CloudSttTestRequest = z.object({
+  preset: CloudSttPresetId.optional(),
+  baseUrl: z.string().trim().optional(),
+  model: z.string().trim().optional(),
+  apiKey: z.string().optional(),
+  appId: z.string().optional(),
+});
+export type CloudSttTestRequest = z.infer<typeof CloudSttTestRequest>;
+export const CloudSttTestResult = z.object({
+  ok: z.boolean(),
+  latencyMs: z.number().int().nonnegative(),
+  preset: CloudSttPresetId,
+  model: z.string(),
+  code: z.string().optional(),
+  message: z.string(),
+  detail: z.string().optional(),
+});
+export type CloudSttTestResult = z.infer<typeof CloudSttTestResult>;
 
 export const VoiceSynthesizeRequest = z.object({
   text: z.string().trim().min(1).max(6_000),
@@ -334,11 +666,11 @@ export interface KokoroSpeakerPreset {
 
 /** Curated natural speakers for `kokoro-int8-multi-lang-v1_1` (103 speakers total). */
 export const KOKORO_SPEAKER_PRESETS: readonly KokoroSpeakerPreset[] = [
-  { sid: 3, code: "zf_001", lang: "zh-CN", gender: "female" },
+  { sid: KOKORO_DEFAULT_SPEAKER_ID, code: "zf_001", lang: "zh-CN", gender: "female" },
   { sid: 4, code: "zf_002", lang: "zh-CN", gender: "female" },
   { sid: 10, code: "zf_008", lang: "zh-CN", gender: "female" },
-  { sid: 50, code: "zm_010", lang: "zh-CN", gender: "male" },
-  { sid: 55, code: "zm_015", lang: "zh-CN", gender: "male" },
+  { sid: 59, code: "zm_010", lang: "zh-CN", gender: "male" },
+  { sid: 64, code: "zm_015", lang: "zh-CN", gender: "male" },
   { sid: 0, code: "af_maple", lang: "en-US", gender: "female" },
   { sid: 1, code: "af_sol", lang: "en-US", gender: "female" },
 ];
@@ -389,48 +721,6 @@ export const LOCAL_STT_MODELS: readonly LocalSttModelSpec[] = [
     sha256: null,
     recommended: true,
   },
-  {
-    id: "whisper-tiny",
-    engine: "sherpa_onnx",
-    modelKind: "whisper",
-    tier: "fast",
-    fileName: "sherpa-onnx-whisper-tiny.tar.bz2",
-    dirName: "sherpa-onnx-whisper-tiny",
-    sizeMb: 111,
-    languages: ["multi", "en", "zh"],
-    officialUrl: `${SHERPA_ASR_BASE}/sherpa-onnx-whisper-tiny.tar.bz2`,
-    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_ASR_BASE}/sherpa-onnx-whisper-tiny.tar.bz2`,
-    sha256: null,
-    recommended: false,
-  },
-  {
-    id: "whisper-base",
-    engine: "sherpa_onnx",
-    modelKind: "whisper",
-    tier: "balanced",
-    fileName: "sherpa-onnx-whisper-base.tar.bz2",
-    dirName: "sherpa-onnx-whisper-base",
-    sizeMb: 198,
-    languages: ["multi", "en", "zh", "ja", "ko", "es", "fr", "de"],
-    officialUrl: `${SHERPA_ASR_BASE}/sherpa-onnx-whisper-base.tar.bz2`,
-    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_ASR_BASE}/sherpa-onnx-whisper-base.tar.bz2`,
-    sha256: null,
-    recommended: false,
-  },
-  {
-    id: "whisper-turbo",
-    engine: "sherpa_onnx",
-    modelKind: "whisper",
-    tier: "high_accuracy",
-    fileName: "sherpa-onnx-whisper-turbo.tar.bz2",
-    dirName: "sherpa-onnx-whisper-turbo",
-    sizeMb: 538,
-    languages: ["multi", "en", "zh", "ja", "ko", "es", "fr", "de"],
-    officialUrl: `${SHERPA_ASR_BASE}/sherpa-onnx-whisper-turbo.tar.bz2`,
-    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_ASR_BASE}/sherpa-onnx-whisper-turbo.tar.bz2`,
-    sha256: null,
-    recommended: false,
-  },
   sherpaModel(
     "x-asr-160ms",
     "x_asr",
@@ -447,20 +737,12 @@ export const LOCAL_STT_MODELS: readonly LocalSttModelSpec[] = [
     "393f8a14e2f5fb96746aaab342997a40641001fbd5bf9592a080a8329178ee96",
     ["multi", "zh", "en", "yue", "ja", "ko"],
   ),
-  sherpaModel(
-    "fun-asr-nano",
-    "fun_asr",
-    "sherpa-onnx-funasr-nano-int8-2025-12-30",
-    803,
-    "eb43d7ccc2e86b243f6a03b7df361033dda66db9523d1a92bf6aca2b50c9476b",
-    ["zh", "en", "yue", "ja"],
-  ),
 ];
 
 /** Offline TTS models for the managed Sherpa-ONNX and MLX runtimes. */
 export const LOCAL_TTS_MODELS: readonly LocalTtsModelSpec[] = [
   {
-    id: "kokoro-int8-multi-lang-v1_1",
+    id: KOKORO_TTS_MODEL_ID,
     kind: "kokoro",
     tier: "bilingual",
     fileName: "kokoro-int8-multi-lang-v1_1.tar.bz2",
@@ -468,11 +750,26 @@ export const LOCAL_TTS_MODELS: readonly LocalTtsModelSpec[] = [
     sizeMb: 140,
     languages: ["zh", "en"],
     speakerCount: 103,
-    defaultSpeakerId: 3,
+    defaultSpeakerId: KOKORO_DEFAULT_SPEAKER_ID,
     officialUrl: `${SHERPA_TTS_BASE}/kokoro-int8-multi-lang-v1_1.tar.bz2`,
     cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_TTS_BASE}/kokoro-int8-multi-lang-v1_1.tar.bz2`,
-    sha256: null,
-    recommended: false,
+    sha256: "259c9c8bc906d6078e4e0570421885dabb68b539c2f970fcbb890a58eeaf3e9c",
+    recommended: true,
+  },
+  {
+    id: KOKORO_EN_TTS_MODEL_ID,
+    kind: "kokoro",
+    tier: "bilingual",
+    fileName: "kokoro-int8-multi-lang-v1_0.tar.bz2",
+    dirName: KOKORO_EN_TTS_MODEL_ID,
+    sizeMb: 126,
+    languages: ["en", "zh"],
+    speakerCount: 54,
+    defaultSpeakerId: KOKORO_HEART_SPEAKER_ID,
+    officialUrl: `${SHERPA_TTS_BASE}/kokoro-int8-multi-lang-v1_0.tar.bz2`,
+    cnMirrorUrl: `${CN_GH_PROXY}${SHERPA_TTS_BASE}/kokoro-int8-multi-lang-v1_0.tar.bz2`,
+    sha256: "72c347230107ef8a31098ec4d468a605244beef5f1ed00db97efa13518800653",
+    recommended: true,
   },
   {
     id: "vits-melo-tts-zh_en",
@@ -517,12 +814,13 @@ export const LOCAL_TTS_MODELS: readonly LocalTtsModelSpec[] = [
     officialUrl: "https://huggingface.co/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit",
     cnMirrorUrl: "https://hf-mirror.com/mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-4bit",
     sha256: null,
-    recommended: true,
+    recommended: false,
   },
 ];
 
 export const VoiceRoutes = {
   preview: "/api/voice/preview",
+  discardPreview: "/api/voice/preview/discard",
   prepare: "/api/voice/prepare",
   status: "/api/voice/status",
   config: "/api/voice/config",
@@ -533,4 +831,5 @@ export const VoiceRoutes = {
   deleteTtsModel: (id: string) => `/api/voice/tts-models/${encodeURIComponent(id)}`,
   transcribe: "/api/voice/transcribe",
   synthesize: "/api/voice/synthesize",
+  testCloudStt: "/api/voice/cloud/test",
 } as const;

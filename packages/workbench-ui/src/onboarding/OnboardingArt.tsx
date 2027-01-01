@@ -22,6 +22,7 @@ import {
   type TextScale,
   type TypographyPrefs,
   visibleRailDests,
+  type WorkbenchView,
 } from "../state/ui-store.ts";
 
 export type OnboardingProfile = "desktop" | "tablet" | "phone" | "web-desktop";
@@ -33,11 +34,6 @@ export function WelcomeHeroArt({
   compact = false,
   railVisible = false,
 }: {
-  appearance?: CompanionAppearance;
-  showCompanion?: boolean;
-  patted?: boolean;
-  bubble?: string | null;
-  onPat?: () => void;
   executors: ExecutorInfo[];
   profile?: OnboardingProfile;
   compact?: boolean;
@@ -665,14 +661,12 @@ const PREVIEW_RAIL_DOT_IDS = ["rail-dot-1", "rail-dot-2", "rail-dot-3", "rail-do
 /** Step 2 · Live Workbench atmosphere preview over an architectural ambient backdrop so 0–100% translucency is tangibly felt. */
 export function AtmospherePreview({
   zoom,
-  glass,
   trafficLights,
   profile,
   mobilePreview = false,
   rail,
 }: {
   zoom: number;
-  glass: number;
   trafficLights: boolean;
   profile?: OnboardingProfile;
   mobilePreview?: boolean;
@@ -685,13 +679,12 @@ export function AtmospherePreview({
   const visibleDots = PREVIEW_RAIL_DOT_IDS.slice(0, visibleDotCount);
   const style = {
     "--ob-pz": Math.max(0.86, Math.min(1.22, zoom)),
-    "--ob-glass-pct": `${glass}%`,
   } as CSSProperties;
 
   if (effectiveProfile === "phone") {
     return (
       <div className="ob-pv-wrap">
-        <div className="ob-pv-backdrop is-phone" style={style} data-glass={glass > 0 ? "on" : "off"}>
+        <div className="ob-pv-backdrop is-phone" style={style}>
           <div className="ob-pv-phone" data-preview="phone" aria-hidden="true">
             <div className="ob-pv-p-top">
               <span className="ob-pv-p-pill">
@@ -719,7 +712,6 @@ export function AtmospherePreview({
             </div>
           </div>
         </div>
-        <p className="ob-pv-cap">{t("ob.atmo.pvCaption")}</p>
       </div>
     );
   }
@@ -727,7 +719,7 @@ export function AtmospherePreview({
   if (effectiveProfile === "tablet") {
     return (
       <div className="ob-pv-wrap">
-        <div className="ob-pv-backdrop" style={style} data-glass={glass > 0 ? "on" : "off"}>
+        <div className="ob-pv-backdrop" style={style}>
           <div className="ob-pv-tablet" data-preview="tablet" data-rail={railOn ? "on" : "off"} aria-hidden="true">
             <div className="ob-pv-rail">
               <span className="ob-pv-brand">
@@ -761,19 +753,17 @@ export function AtmospherePreview({
             </div>
           </div>
         </div>
-        <p className="ob-pv-cap">{t("ob.atmo.pvCaption")}</p>
       </div>
     );
   }
 
   return (
     <div className="ob-pv-wrap">
-      <div className="ob-pv-backdrop" style={style} data-glass={glass > 0 ? "on" : "off"}>
+      <div className="ob-pv-backdrop" style={style}>
         <div
           className="ob-pv-frame"
           data-preview={effectiveProfile}
           data-rail={railOn ? "on" : "off"}
-          data-glass={glass > 0 ? "on" : "off"}
           aria-hidden="true"
         >
           <div className="ob-pv-rail">
@@ -828,13 +818,13 @@ export function AtmospherePreview({
           </div>
         </div>
       </div>
-      <p className="ob-pv-cap">{t("ob.atmo.pvCaption")}</p>
     </div>
   );
 }
 
 /** Interactive navigation preview with the destination menu and sidebar mode switch. */
 export function RailLayoutPreview({
+  view,
   profile,
   rail,
   dests,
@@ -846,6 +836,7 @@ export function RailLayoutPreview({
   trafficLights,
 }: {
   profile: OnboardingProfile;
+  view: WorkbenchView;
   rail: RailPrefs;
   dests: Readonly<Record<DestId, DestDef>>;
   companionAppearance: CompanionAppearance;
@@ -1040,9 +1031,22 @@ export function RailLayoutPreview({
 
             <div className="ob-rpv-body">
               <div className={isTablet ? "ob-rpv-t-sheet" : "ob-rpv-side"} aria-hidden={!showModeSwitch || undefined}>
-                <span className="ob-pv-row on">{t("ob.atmo.pvTask1")}</span>
-                <span className="ob-pv-row">{t("ob.atmo.pvTask2")}</span>
-                {!isTablet ? <span className="ob-pv-row">{t("ob.atmo.pvTask3")}</span> : null}
+                <div className="ob-view-example" data-view={view}>
+                  <b>
+                    <Icon name="folder" cls="xs" />
+                    Ramulus
+                  </b>
+                  <span className="ob-example-branch">
+                    <Icon name="branch" cls="xs" />
+                    fix/ci
+                  </span>
+                  <span className="ob-pv-row on">{t("ob.atmo.pvTask1")}</span>
+                  <span className="ob-example-branch">
+                    <Icon name="branch" cls="xs" />
+                    main
+                  </span>
+                  <span className="ob-pv-row">{t("ob.atmo.pvTask2")}</span>
+                </div>
                 {showModeSwitch ? (
                   <div className="ob-rpv-dock">
                     {!isTablet ? (
@@ -1077,14 +1081,16 @@ export function RailLayoutPreview({
                   <div className="ob-rpv-stage-bar">
                     <span className="ob-rpv-stage-tab">
                       <Icon name={activeStageIcon} cls="xs" />
-                      <span className="ell">{activeStageLabel}</span>
+                      <span className="ell">
+                        {activeDest === "workbench" ? t("ob.atmo.pvTask1") : activeStageLabel}
+                      </span>
                     </span>
                     {!rail.visible ? <span className="ob-rpv-wide-badge">+54px</span> : null}
                   </div>
                   <div className="ob-pv-user">{t("ob.atmo.pvUser")}</div>
                   <p className="ob-pv-asst">{t("ob.atmo.pvAgent")}</p>
                   <div className="ob-pv-comp">
-                    <span>{t("ob.atmo.pvPlaceholder")}</span>
+                    <span>{t("wb.view.exampleDraft")}</span>
                     <i />
                   </div>
                 </div>

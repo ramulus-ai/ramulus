@@ -4,11 +4,17 @@
 
 使用 `createLocalHostControl(...).bootstrap()` 做临时验证时，请在传入的环境中设置 `RAMULUS_LOCAL_PREVIEW=1`，并使用独立的数据目录和端口。新启动的监督进程会跟随启动方，在启动方退出后通知受管 Host 正常关闭。多步骤验证可将 `RAMULUS_SUPERVISOR_WATCH_PARENT_PID` 设为贯穿整个任务的进程 PID。仅在验证程序自行负责回收时将其设为 `0`。已有服务保留原有生命周期。
 
+Mac 插件试用版只在自己的运行环境设置 `RAMULUS_PLUGIN_PREVIEW=1`。[路径解析器](src/paths.ts)核对试用版根目录、私有目录及工作区后，才能将归属标记为 `plugin-preview`。外部 CLI 须显式指定绝对数据目录和 Host 地址或端口才能连接。通用的 `RAMULUS_LOCAL_PREVIEW` 控制进程生命周期，独立于目录归属。
+
 PTY 和 Agent Holder 协议支持可选的 `idle` 通知，默认在最后一个保留资源释放 5 分钟后发送。已连接的客户端在没有待处理请求时断开，Holder 再次确认空闲后退出。旧客户端可以忽略该通知，旧 Holder 保留原有生命周期。
 
 服务还会检查用户主目录下的 `.kilo/bin`、`.factory/bin` 和 `.minimax-code/bin`，并读取 Kilo 配置路径及 MiniMax 数据目录和档案选择项。网关和 Factory 凭据由 Host 在启动所选 Agent 时注入。
 
 在 [Web 维护 Host](../../docs/zh-CN/architecture/host-continuity.md#web-维护-host) 时，受管子进程通过已有的私有进程间通信通道转发类型化请求。监督进程将预览保存在内存中，有效期 90 秒。它在执行前核对当前子进程的授权，等待空闲时持续复核，并在日志中保留最多 50 条维护回执。新监督进程不会续跑中断的等待。确认后的交接沿用原操作 ID。
+
+[桌面端自动补丁](src/host-patches.ts)要求桌面端本地偏好中已开启补丁下载。新安装的桌面端首次启动时写入此设置。偏好缺失或无效时不会自动下载。监督进程校验[签名策略](../../docs/zh-CN/engineering/releases.md#签名发布策略)，在服务私有目录保存最近通过验签的策略以拒绝旧修订，预留空闲窗口前再次核对官方通道。复用现有维护日志、预检、交接和兼容版本回退流程。远程维护授权不能启用该选项。获取策略时若收到 502、503 或 504，可在原超时期限内重试一次，默认等待 250 毫秒。若响应指定了 `Retry-After`，仅当值为 0 或 1 秒时按指定时间重试。
+
+受管的独立归档可通过本机 `host-service/patches.json` 和范围为 `standalone` 或 `all` 的 Host 签名规则复用空闲切换流程。仅限桌面端的规则无法启用服务更新。前台进程、自定义入口和开发检出不参与此流程。`@ramulus/host-service/rollout` 入口为桌面端和 npm 启动器提供签名更新检查。
 
 监督进程优先从 `https://releases.ramulus.dev/channels.json` 选择兼容的原生包（不可达时回退到官方不可变的 `v*` 或历史 `npm-v*` GitHub Releases），核对地址、大小和 SHA-256，再计算解压目录的完整指纹。新进程认证就绪后，将当前和上一个构建写入 npm 的 `host-service/standalone.json` 或受管桌面端的 `host-service/desktop.json`。主动回退和新版本启动失败后的一次自动恢复，均需确认文件完好，且旧程序自行通过数据库只读预检。两者都会保留当前数据库。
 
@@ -40,7 +46,9 @@ Node 守护监督进程（supervisor）按产品主目录独占管理一个受�
 
 `@ramulus/host-service/paths` 定义由 Host、Desktop、CLI 与监督进程共享的规范双根目录布局：隐藏的产品主目录 `~/.ramulus`（`RAMULUS_HOME`）用于存放 `host/`、`runtimes/`、`models/`、`cache/`、`host-service/`、`desktop/` 与 `cli/`；可见的用户空间目录 `~/Ramulus`（`RAMULUS_SPACES_DIR`）用于存放 `Personal/`、`Companion/` 与 `Worktrees/`。当 `RAMULUS_HOME` 指向非默认目录且未显式设置 `RAMULUS_SPACES_DIR` 时，用户空间会自动隔离在 `<RAMULUS_HOME>/spaces` 下。Nightly 身份由版本标记 `X.Y.Z-nightly.N` 派生，使用主目录 `~/.ramulus-nightly`、该主目录下的用户空间、`24784` 端口和 `ramulus-nightly` 命令；Stable 与 Beta 继续使用现有主目录、命令和 `4317` 端口。解析显式路径时会先处理现有符号链接，再检查私有数据、用户空间和 Personal 是否与另一安装隔离。
 
-Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版与 Nightly 仍无法复用同一自定义目录。受管的独立 Nightly Host 检查 `https://releases.ramulus.dev/nightly/manifest.json`，校验对应平台的归档，并在激活前再次检查是否撤回。内置 Nightly Host 跟随 Desktop 更新。离线回退要求上一版文件完整，数据库兼容且未升级架构。
+未设置 `RAMULUS_HOME` 时，登录 Shell 缓存与桌面浏览器桥接标记文件也使用对应渠道的产品主目录。`ramulusComputerCliName` 选择该渠道的全局 Computer 命令。两种安装包中的驱动文件同名。
+
+Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版与 Nightly 仍无法复用同一自定义目录。受管的独立 Nightly Host 检查 `https://releases.ramulus.dev/nightly/manifest.json`，校验对应平台的归档，并在激活前再次检查是否撤回。若 Nightly 归档在开始传输前返回 502、503 或 504，监督进程会在原超时期限内重试同一地址一次。默认等待一秒，也会遵循不超过 60 秒的数字形式 `Retry-After`。等待更久或格式不支持时直接停止下载。内置 Nightly Host 通常跟随 Desktop 更新。仅针对 Nightly 的签名补丁规则可批准独立更新，要求归档与专用清单的构建提交、递增序号和 `desktopHostProtocol` 一致。桌面端手动检查仍提供应用更新。离线回退要求上一版文件完整，数据库兼容且未升级架构。
 
 当环境变量中未固定 `RAMULUS_HOST_URL` 或 `RAMULUS_HOST_PORT` 时，位于 `<RAMULUS_HOME>/host-service/listen.json` 的按主目录监听覆盖文件可保持 Desktop 与 CLI 同步在同一个活跃回环端口上。Nightly 会报告端口冲突并提供手动切换选项。Stable 或 Beta 自动引导时，若默认端口已被另一个 Ramulus 产品主目录或其他本地服务占用且当前主目录没有活跃受管实例，引导流程会在不打扰占用者的前提下挑选空闲回环端口，并在默认端口重新空闲后自动恢复。`diagnose()` 负责检查端口占用者（只读）、陈旧锁、过期构建（综合 `main.mjs`、可选同级 `build-manifest.json` 及监督进程修订号）以及脱敏日志尾部；`recover()` 支持切换端口（`switch_port`）、停止同一应用、同一系统用户且身份已核实的竞争监督进程（`takeover_port`）以及重置同主目录陈旧锁（`reset_and_start`）。`deferRestart()`、`cancelDeferredRestart()`、`reconcileBuild()` 与 `setAutoUpgradeWatch()` 共同协调基于空闲门控的自动构建升级：观测统计活跃/待定 Agent、阻塞审批/提问（排除已落定的失败与审查）以及活跃的 Host 后台任务（`busyJobs`）；延迟重启会等待连续空闲采样（默认 3 秒静默期）后再执行重启；`journal.json` 中的持久化 `autoUpgrade` 记录强制执行按修订号的熔断保护与取消记忆；当监督进程脚本或 Host 入口路径本身发生变化时，退出中的监督进程会在确认 Host 干净关闭后跨租约边界平稳交接，由替代监督进程继续执行同一重启操作的第 2 步。受管 Host 启动期间，`openDb()` 发出的 `{ type: "migrating", ... }` IPC 心跳会自动将就绪超时从默认 20 秒（`RAMULUS_HOST_START_TIMEOUT_MS`）延长至 5 分钟迁移上限（`RAMULUS_HOST_MIGRATION_TIMEOUT_MS`），并在当前操作步骤上实时发布备份/迁移状态。
 
@@ -50,7 +58,7 @@ Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版
 
 自动恢复采用指数退避（`RAMULUS_HOST_CRASH_RETRY_BASE_MS`，默认 1 秒）。每个滑动窗口（`RAMULUS_HOST_CRASH_WINDOW_MS`，默认 5 分钟）最多允许看门狗主动关停一次，自动重启最多尝试四次（`RAMULUS_HOST_MAX_AUTO_RESTARTS`）。替代实例沿用同一监督进程的额度。显式停机后会抑制自动启动，自动升级期间的早期失败保留各自的恢复状态。
 
-本机状态响应按 UTF-8 编码后的字节数限制在 4096 字节内。必要时省略末尾的任务摘要，保留完整的身份与活动计数。状态检查临时超时会重置连续空闲计数，保留已排队的重启。确认操作时会重新检查 Agent 和后台任务的活动量。若 Host 在确认期间崩溃，旧操作不会作用于替代实例。自动恢复会核对原 Host 身份。即便进程成功释放了资源，运行时致命故障仍触发恢复。
+本机状态响应按 UTF-8 编码后的字节数限制在 4096 字节内。必要时省略末尾的任务摘要，保留完整的身份与活动计数。状态检查临时超时会重置连续空闲计数，保留已排队的重启。仅出现超时时，诊断报告 `unresponsive`，受管 Host 继续运行。收到重置请求后，客户端会在停止监督进程前重新核对诊断结果。确认操作时会重新检查 Agent 和后台任务的活动量。若 Host 在确认期间崩溃，旧操作不会作用于替代实例。自动恢复会核对原 Host 身份。即便进程成功释放了资源，运行时致命故障仍触发恢复。
 
 在 macOS 上，桌面端与监督进程通过系统自带的 JavaScript 自动化桥接调用 Security.framework 的 `SessionGetInfo`。监督进程将十六进制审计会话标识写入 `control.json`。查询异步执行，有超时限制，不依赖 `SECURITYSESSIONID`。只有能访问 Aqua 启动管理器的本地图形客户端才可发起会话交接。旧版本记录缺少标识时可交接。若记录显式写入 null，表示原生探测失败，自动会话恢复会保留当前监督进程。
 
@@ -60,7 +68,11 @@ Desktop 和 Host 在启动时写入 `.ramulus-distribution`，重启后正式版
 
 `@ramulus/host-service/ipc-endpoint` 实现跨 POSIX Unix Domain Socket 与 Windows Named Pipe 的本机 IPC 端点原子发布协议：服务端先 bind 私有同级 `.p<hex>` 临时路径，再通过独占 `link()` 或经实连探活确认已死后的单次 `rename()` 发布（仅 `ECONNREFUSED`/`ENOENT`/`ENOTSOCK` 判死，绝不把超时或 `EPERM` 误判为已死），且 `close()` 退出时绝不删除规范路径。外部守护启动器则使用 `reclaimDeadUnixSocket()` 防止误删活跃或不可判定端点。
 
+在同时设置了 `PROOT_LOADER` 和 `PROOT_TMP_DIR` 的 Linux 环境中，模拟硬链接可能导致套接字路径超出内核限制。即使产品主目录较短，Agent CLI 和两个托管进程也会使用 `/tmp` 下已有的用户专属短路径目录。密钥仍保存在产品主目录。切换长短路径前，请先完成正在进行的工作并等旧托管进程退出。新托管进程无法接管另一端点上的进程。
+
 `@ramulus/host-service/pty-holder` 与 `@ramulus/host-service/pty-vt` 定义独立 PTY Execution Holder 的版本化本机 IPC 协议、按主目录 `0o600` 密钥双向 HMAC-SHA256 认证、`(hostId, dataEpoch)` 时间线绑定，以及纯 Node VT 模式追踪/重水化与重放期设备查询序列清理。
+
+`TerminalScrollback.replayChunks` 在原始 PTY 流中记录每一帧的位置。恢复模式的控制序列不占游标长度，被过滤的设备查询仍计入游标，从而在帧间断线后从正确的字符续读。PTY 重启后，如果回放游标超出新缓冲区的末尾，就重置终端模式并回放保留的输出。游标恰好位于末尾时仍不返回数据。
 
 `@ramulus/host-service/agent-relay` 定义 Phase 2 外部 Agent 进程中继协议与 `RelayedAgentAckCursor` / `JsonLineItemAckFloor`，支持 stdio Agent 子进程跨 Host 重启存活并从 `keepFrom` 完整重放未闭合流式条目。
 

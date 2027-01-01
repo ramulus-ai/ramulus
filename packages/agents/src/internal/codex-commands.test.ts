@@ -452,6 +452,23 @@ describe("classifyCodexCommand", () => {
       });
     });
 
+    it("keeps Windows cwd, cd and action paths on the workspace drive", () => {
+      const root = "D:\\repo";
+      expect(classifyCodexCommand({ cwd: root, command: "cd /D:/repo/sub && cat x.ts" }, root).locations).toEqual([
+        { path: "sub/x.ts", line: null },
+      ]);
+      expect(
+        classifyCodexCommand(
+          {
+            cwd: "file:///D:/repo/sub",
+            command: "cat x.ts",
+            commandActions: [{ type: "read", path: "/E:/src/x.ts" }],
+          },
+          root,
+        ).locations,
+      ).toEqual([{ path: "E:/src/x.ts", line: null, external: true }]);
+    });
+
     it("unwraps array shell wrappers, preserves non-wrapper argv boundaries, and strips file:// URIs", () => {
       expect(
         classifyCodexCommand(

@@ -34,7 +34,9 @@ import type {
   DesktopMenuAction,
   DesktopNotificationClickPayload,
   DesktopOpenFilePayload,
+  DesktopQuickEntryCatalog,
   DesktopQuickEntryPayload,
+  DesktopQuickEntryRequest,
   DesktopScreenCaptureResult,
   DesktopTrayAction,
   DesktopTrayState,
@@ -42,6 +44,7 @@ import type {
   DetectedLocalBrowser,
   ForwardedShortcutEvent,
   LocalNetworkTestResult,
+  OpenHtmlFileInput,
   ResolvedWindowAppearance,
   SaveClientFileMode,
   SaveClientFileResult,
@@ -114,18 +117,31 @@ export interface RamulusDesktopBrowserBridge {
 }
 
 export interface QuickEntryVoiceTranscribeResult {
+  confirmService?: string;
   ok: boolean;
   text?: string;
   modelLabel?: string | null;
-  code?: "host_offline" | "no_model" | "no_engine" | "empty_audio" | "empty_transcript" | "transcribe_failed";
+  code?:
+    | "host_offline"
+    | "no_model"
+    | "no_engine"
+    | "provider_unavailable"
+    | "empty_audio"
+    | "empty_transcript"
+    | "transcribe_failed";
   message?: string;
 }
 
 export interface RamulusQuickEntryBridge {
+  catalog(
+    input: Omit<Extract<DesktopQuickEntryRequest, { kind: "catalog" }>, "kind">,
+  ): Promise<DesktopQuickEntryCatalog | null>;
+  resize(height: number): Promise<void>;
   submit(payload: DesktopQuickEntryPayload): Promise<boolean>;
   close(): Promise<void>;
   snapScreen(): Promise<DesktopScreenCaptureResult | null>;
   transcribeAudio(input: {
+    confirmedService?: string;
     audio: Uint8Array;
     mime: string;
     fileName: string;
@@ -187,6 +203,8 @@ export interface RamulusDesktopBridge {
   pickFolder(): Promise<string | null>;
   pickFolders(opts?: { defaultPath?: string }): Promise<string[]>;
   openExternal(url: string): Promise<void>;
+  openHtmlFile(input: OpenHtmlFileInput): Promise<boolean>;
+  magpieApp(action: "check" | "open"): Promise<boolean>;
   openSystemPrivacySettings(pane: SystemPrivacyPane): Promise<boolean>;
   systemPermissions: WorkbenchSystemPermissionsAdapter;
   refreshComputerRuntime(): Promise<boolean>;
@@ -204,7 +222,9 @@ export interface RamulusDesktopBridge {
   copyImage(payload: CopyClientImageInput): Promise<boolean>;
   setWindowAppearance(appearance: WindowAppearance, bgColor?: string): Promise<ResolvedWindowAppearance>;
   setWindowTranslucency(enabled: boolean, bgColor?: string): Promise<boolean>;
+  micaSupported?: boolean;
   setWindowZoomFactor(factor: number, headerHeight?: number): void;
+  appMenu?: import("@ramulus/workbench-ui").WindowHints["appMenu"];
   getWindowFullscreen(): Promise<boolean>;
   toggleWindowFullscreen(): Promise<void>;
   onWindowFullscreenChanged(listener: (active: boolean) => void): () => void;
@@ -221,6 +241,9 @@ export interface RamulusDesktopBridge {
   onTrayAction(listener: (action: DesktopTrayAction) => void): () => void;
   onDeepLink(listener: (payload: DesktopDeepLinkPayload) => void): () => void;
   onOpenFile(listener: (payload: DesktopOpenFilePayload) => void): () => void;
+  onQuickEntryRequest(
+    listener: (request: DesktopQuickEntryRequest) => Promise<DesktopQuickEntryCatalog | boolean>,
+  ): () => void;
   onQuickEntrySubmit(listener: (payload: DesktopQuickEntryPayload) => void): () => void;
   desktop: WorkbenchDesktopShellAdapter;
   browser: RamulusDesktopBrowserBridge;
@@ -238,6 +261,8 @@ const isTrayPanelWindow = Array.isArray(process.argv) && process.argv.includes("
 const isLiveCapsuleWindow = Array.isArray(process.argv) && process.argv.includes("--ramulus-live-capsule");
 
 const quickEntryBridge: RamulusQuickEntryBridge = {
+  catalog: (input) => ipcRenderer.invoke("ramulus:quick-entry-catalog", input),
+  resize: (height) => ipcRenderer.invoke("ramulus:quick-entry-resize", height),
   submit: (payload) => ipcRenderer.invoke("ramulus:quick-entry-submit", payload),
   close: () => ipcRenderer.invoke("ramulus:quick-entry-close"),
   snapScreen: () => ipcRenderer.invoke("ramulus:quick-entry-snap"),
@@ -346,6 +371,8 @@ const bridge: RamulusDesktopBridge = {
   pickFolder: () => ipcRenderer.invoke("ramulus:pick-folder"),
   pickFolders: (opts) => ipcRenderer.invoke("ramulus:pick-folders", opts),
   openExternal: (url) => ipcRenderer.invoke("ramulus:open-external", url),
+  openHtmlFile: (input) => ipcRenderer.invoke("ramulus:open-html-file", input),
+  magpieApp: (action) => ipcRenderer.invoke("ramulus:magpie-app", action),
   openSystemPrivacySettings: (pane) => ipcRenderer.invoke("ramulus:open-system-privacy", pane),
   systemPermissions: {
     inspect: (): Promise<SystemPermissionsSnapshot> => ipcRenderer.invoke("ramulus:system-permissions-inspect"),
@@ -389,6 +416,15 @@ const bridge: RamulusDesktopBridge = {
   copyFile: (payload) => ipcRenderer.invoke("ramulus:copy-file", payload),
   copyImage: (payload) => ipcRenderer.invoke("ramulus:copy-image", payload),
   setWindowAppearance: (appearance, bgColor) => ipcRenderer.invoke("ramulus:set-appearance", appearance, bgColor),
+  ...(process.platform === "win32"
+    ? {
+        appMenu: {
+          showNative: () => ipcRenderer.invoke("ramulus:show-app-menu"),
+          getItems: () => ipcRenderer.invoke("ramulus:get-app-menu"),
+          runItem: (path: number[]) => ipcRenderer.invoke("ramulus:run-app-menu-item", path),
+        },
+      }
+    : {}),
   getWindowFullscreen: () => ipcRenderer.invoke("ramulus:window-fullscreen"),
   toggleWindowFullscreen: () => ipcRenderer.invoke("ramulus:toggle-window-fullscreen"),
   onWindowFullscreenChanged: (listener) => {
@@ -477,6 +513,19 @@ const bridge: RamulusDesktopBridge = {
     ipcRenderer.on("ramulus:open-file", handler);
     return () => ipcRenderer.removeListener("ramulus:open-file", handler);
   },
+  onQuickEntryRequest: (listener) => {
+    const handler = async (
+      _event: Electron.IpcRendererEvent,
+      { id, request }: { id: number; request: DesktopQuickEntryRequest },
+    ) => {
+      const result = await Promise.resolve()
+        .then(() => listener(request))
+        .catch(() => false);
+      await ipcRenderer.invoke("ramulus:quick-entry-result", id, result).catch(() => {});
+    };
+    ipcRenderer.on("ramulus:quick-entry-request", handler);
+    return () => ipcRenderer.removeListener("ramulus:quick-entry-request", handler);
+  },
   onQuickEntrySubmit: (listener) => {
     const handler = (_event: Electron.IpcRendererEvent, payload: DesktopQuickEntryPayload) => {
       if (payload && typeof payload === "object" && typeof payload.text === "string") listener(payload);
@@ -499,6 +548,7 @@ const bridge: RamulusDesktopBridge = {
         }
       : {}),
     getPreferences: () => ipcRenderer.invoke("ramulus:desktop-get-prefs"),
+    inspectPreferences: (shortcut) => ipcRenderer.invoke("ramulus:desktop-pref-status", shortcut),
     setPreferences: (patch) => ipcRenderer.invoke("ramulus:desktop-set-prefs", patch),
     updateTrayState: (state: DesktopTrayState) => ipcRenderer.invoke("ramulus:desktop-tray-state", state),
     setLocale: (locale: Locale) => ipcRenderer.invoke("ramulus:desktop-set-locale", locale),
@@ -511,6 +561,7 @@ const bridge: RamulusDesktopBridge = {
       check: () => ipcRenderer.invoke("ramulus:desktop-updater-check"),
       download: (channel, version) => ipcRenderer.invoke("ramulus:desktop-updater-download", channel, version),
       install: () => ipcRenderer.invoke("ramulus:desktop-updater-install"),
+      setReminder: (request) => ipcRenderer.invoke("ramulus:desktop-updater-reminder", request),
       dismiss: () => ipcRenderer.invoke("ramulus:desktop-updater-dismiss"),
       onStatus: (listener) => {
         const handler = (_event: Electron.IpcRendererEvent, status: DesktopUpdateStatus) => {
@@ -658,6 +709,7 @@ const bridge: RamulusDesktopBridge = {
     release: (id: string) => ipcRenderer.invoke("ramulus:sandbox-frame-release", id),
   },
   platform: process.platform,
+  micaSupported: process.platform === "win32" && process.argv.includes("--ramulus-mica"),
 };
 
 if (isMainFrame) {
@@ -671,6 +723,21 @@ if (isMainFrame) {
   } else {
     if (typeof window !== "undefined") {
       attachStudioWorkbench();
+      // A successful document fetch alone says nothing about the lazy Workbench bootstrap.
+      window.addEventListener(
+        "DOMContentLoaded",
+        () => {
+          const mounted = () => {
+            if (!document.querySelector("#root .app[data-tier]")) return;
+            observer.disconnect();
+            ipcRenderer.send("ramulus:frontend-mounted");
+          };
+          const observer = new MutationObserver(mounted);
+          observer.observe(document, { childList: true, subtree: true });
+          mounted();
+        },
+        { once: true },
+      );
       window.addEventListener("online", () => {
         void ipcRenderer.invoke("ramulus:desktop-updater-online").catch(() => {});
       });

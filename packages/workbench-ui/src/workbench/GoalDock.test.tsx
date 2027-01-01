@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { createHostStore } from "@ramulus/client";
-import { type NativeGoal, nativeGoalCommand } from "@ramulus/core";
+import { type AgentState, type NativeGoal, nativeGoalCommand } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -161,6 +161,7 @@ describe("native goal controls", () => {
       });
       fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Verify **these** edits" }));
       fireEvent.click(ui.container.querySelector("[data-composer-add]")!);
+      fireEvent.click(document.querySelector('[data-attach-act="tools"]')!);
       await waitFor(() => expect(document.querySelector('[data-attach-act="goal"]')).not.toBeNull());
       fireEvent.click(document.querySelector('[data-attach-act="goal"]')!);
       await waitFor(() => expect(ui.container.querySelector(".goal-mode")).not.toBeNull());
@@ -211,13 +212,18 @@ describe("native goal controls", () => {
         },
       ],
     });
+    const readCommands = vi.spyOn(client, "slashCommands");
     const store = createHostStore(client, { reconnectDelayMs: 25 });
     try {
       const ui = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       fireEvent.click(await ui.findByText("完善仓库 Wiki 工作台", {}, { timeout: 5000 }));
       await waitFor(() => expect(ui.container.querySelector("[data-composer-add]")).not.toBeNull());
       fireEvent.click(ui.container.querySelector("[data-composer-add]")!);
+      expect(document.querySelector('[data-attach-act="goal"]')).toBeNull();
+      expect(readCommands).not.toHaveBeenCalled();
+      fireEvent.click(document.querySelector('[data-attach-act="tools"]')!);
       await waitFor(() => expect(document.querySelector('[data-attach-act="goal"]')).not.toBeNull());
+      expect(readCommands).toHaveBeenCalledTimes(1);
       fireEvent.click(document.querySelector('[data-attach-act="goal"]')!);
       await waitFor(() => expect(ui.container.querySelector(".goal-mode")).not.toBeNull());
       expect(ui.container.querySelector(".goal-preview")).toBeNull();
@@ -309,7 +315,7 @@ describe("native goal controls", () => {
       timeUsedSeconds: 12,
       controls: { edit: false, pause: true, resume: true, clear: true, budget: false, refresh: true },
     };
-    const actions = { open: false, setOpen: vi.fn(), busy: false, editBudget: vi.fn(), run: vi.fn() };
+    const actions = { open: false, setOpen: vi.fn(), pending: null, editBudget: vi.fn(), run: vi.fn() };
     const onOpenEditor = vi.fn();
     const ui = render(
       <I18nProvider i18n={createI18n("en")}>
@@ -332,8 +338,130 @@ describe("native goal controls", () => {
     expect(onOpenEditor).toHaveBeenCalledTimes(2);
   });
 
-  it("auto-dismisses the composer shelf when completed and renders an inline Goal achieved receipt", async () => {
+  it("keeps the same action slots and distinguishes an accepted resume from a running turn", async () => {
+    const goal: NativeGoal = {
+      nativeId: "session",
+      objective: "Review the change",
+      status: "paused",
+      tokensUsed: 0,
+      tokenBudget: null,
+      timeUsedSeconds: 59,
+    };
+    const run = vi.fn();
+    const onOpenEditor = vi.fn();
+    const i18n = createI18n("en");
+    const row = (status: NativeGoal["status"], state: AgentState, pending: "resume" | "clear" | null) => (
+      <I18nProvider i18n={i18n}>
+        <GoalDock
+          goal={{ ...goal, status }}
+          actions={{ open: false, setOpen: vi.fn(), pending, editBudget: vi.fn(), run }}
+          disabled={false}
+          agentState={state}
+          onOpenEditor={onOpenEditor}
+        />
+      </I18nProvider>
+    );
+    const ui = render(row("paused", "idle", null));
+    const summary = ui.container.querySelector(".goal-summary")!;
+    expect(summary.getAttribute("data-tip")).toBe("Paused goal");
+    expect(summary.querySelector(".goal-mark [data-ic=goal]")).not.toBeNull();
+    expect(summary.querySelector(".sr-only[role=status]")?.textContent).toBe("Paused goal");
+    const toggle = ui.getByRole("button", { name: "Resume" });
+    const clear = ui.getByRole("button", { name: "Clear goal" });
+    const expand = ui.getByRole("button", { name: "Edit goal" });
+    expect(toggle.nextElementSibling).toBe(clear);
+    expect(clear.nextElementSibling).toBeNull();
+    expect(clear.querySelector("[data-ic=x]")).not.toBeNull();
+    fireEvent.click(toggle);
+    ui.rerender(row("paused", "idle", "resume"));
+    expect(ui.getByRole("button", { name: "Resume" })).toBe(toggle);
+    expect(ui.getByRole("button", { name: "Clear goal" })).toBe(clear);
+    expect(toggle.getAttribute("aria-busy")).toBe("true");
+    fireEvent.click(toggle);
+    fireEvent.click(clear);
+    expect(run.mock.calls).toEqual([[{ kind: "resume" }]]);
+    await waitFor(() => expect(toggle.querySelector(".spin")).not.toBeNull());
+    expect(clear.querySelector(".spin")).toBeNull();
+    ui.rerender(row("active", "interrupted", null));
+    expect(ui.getByRole("button", { name: "Pause" })).toBe(toggle);
+    expect((await ui.findByText("Waiting to run")).classList.contains("sr-only")).toBe(true);
+    expect(summary.getAttribute("data-tip")).toBe("Waiting to run");
+    expect(summary.querySelector(".goal-mark [data-ic=clock]")).not.toBeNull();
+    ui.rerender(row("active", "idle", null));
+    expect(ui.getByText("Waiting to run")).toBeTruthy();
+    expect(ui.container.querySelector(".goal-timer")?.textContent).toBe("59s");
+    expect(ui.container.querySelector("[data-executing]")).toBeNull();
+    ui.rerender(row("active", "running", null));
+    expect(ui.queryByText("Waiting to run")).toBeNull();
+    expect(summary.querySelector(".goal-mark [data-ic=goal]")).not.toBeNull();
+    expect(summary.hasAttribute("data-tip")).toBe(false);
+    expect(ui.container.querySelector('[data-executing="true"]')).not.toBeNull();
+    fireEvent.click(clear);
+    expect(run).toHaveBeenLastCalledWith({ kind: "clear" });
+    ui.rerender(row("active", "running", "clear"));
+    await waitFor(() => expect(clear.querySelector(".spin")).not.toBeNull());
+    expect(toggle.querySelector(".spin")).toBeNull();
+    expect(ui.queryByRole("button", { name: "Copy goal" })).toBeNull();
+    ui.rerender(row("complete", "idle", null));
+    const copy = ui.getByRole("button", { name: "Copy goal" });
+    expect(copy.nextElementSibling).toBe(expand);
+    expect(expand.nextElementSibling).toBe(clear);
+    expect(ui.queryByRole("button", { name: "Pause" })).toBeNull();
+    expect(summary.getAttribute("data-tip")).toBe("Complete");
+    expect(summary.querySelector(".goal-mark [data-ic=check]")).not.toBeNull();
+  });
+
+  it("shows confirmed goal controls as localized history after the goal is gone", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const conversation = client.conversation.bind(client);
+    client.conversation = async (...args) => {
+      const data = await conversation(...args);
+      if (data.agentId !== "a-theme") return data;
+      const events = (["started", "paused", "resumed"] as const).map((goalEvent, i) => ({
+        id: `goal-${goalEvent}`,
+        agentId: data.agentId,
+        turnId: "a-theme-t1",
+        order: i + 1,
+        kind: "note" as const,
+        createdAt: Date.now() + i,
+        text: `Goal ${goalEvent}`,
+        goalEvent,
+      }));
+      return { ...data, items: events };
+    };
+    const store = createHostStore(client);
+    try {
+      const ui = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await ui.findByRole("treeitem", { name: /复核主题预设对比度/ }, { timeout: 5000 }));
+      await ui.findByText("继续目标");
+      const events = [...ui.container.querySelectorAll(".decided[data-goal-event]")];
+      expect(events.map((el) => el.querySelector("span")?.textContent)).toEqual(["启动目标", "暂停目标", "继续目标"]);
+      expect(events.map((el) => el.querySelector("svg")?.getAttribute("data-ic"))).toEqual(["goal", "pause", "play"]);
+      expect(ui.container.querySelector(".goal-dock")).toBeNull();
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it.each<{ scenario: string; completedTurnId: string | null; inline: boolean; noReply?: boolean }>([
+    { scenario: "legacy goal", completedTurnId: null, inline: true },
+    { scenario: "Host turn", completedTurnId: "a-theme-t1", inline: true },
+    { scenario: "native turn", completedTurnId: "native-turn", inline: true },
+    { scenario: "turn without a final reply", completedTurnId: "a-theme-t1", inline: false, noReply: true },
+    { scenario: "unloaded turn", completedTurnId: "another-turn", inline: false },
+  ])("keeps one completion visible for a $scenario", async ({ completedTurnId, inline, noReply }) => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const conversation = client.conversation.bind(client);
+    client.conversation = async (...args) => {
+      const data = await conversation(...args);
+      if (data.agentId !== "a-theme") return data;
+      return {
+        ...data,
+        turns: data.turns.map((turn) => ({ ...turn, nativeTurnId: "native-turn" })),
+        items: noReply ? data.items.filter((item) => item.kind !== "agent_message") : data.items,
+      };
+    };
     const snapshot = client.snapshot.bind(client);
     client.snapshot = async (...args) => {
       const data = await snapshot(...args);
@@ -351,6 +479,7 @@ describe("native goal controls", () => {
                   nativeId: "native-a-theme",
                   status: "complete" as const,
                   objective: "Verify theme contrast",
+                  completedTurnId,
                   tokensUsed: 640,
                   tokenBudget: null,
                   timeUsedSeconds: 7,
@@ -362,14 +491,33 @@ describe("native goal controls", () => {
     };
     const store = createHostStore(client, { reconnectDelayMs: 25 });
     try {
-      const ui = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const writeClipboardText = vi.fn(async (_text: string) => {});
+      const platform = { ...webPlatform(), device: { writeClipboardText } };
+      const ui = render(<Workbench store={store} platform={platform} storageKey={null} synthetic />);
       fireEvent.click(await ui.findByRole("treeitem", { name: /复核主题预设对比度/ }, { timeout: 5000 }));
-      await waitFor(() => expect(ui.container.querySelector(".goal-achieved-receipt")).not.toBeNull(), {
-        timeout: 5000,
-      });
-      // Shelf auto-dismisses on completion.
-      expect(ui.container.querySelector(".goal-dock")).toBeNull();
-      expect(ui.container.querySelector(".goal-achieved-receipt")?.textContent).toContain("7");
+      await waitFor(() => expect(ui.container.querySelector(".conv .m.user")).not.toBeNull(), { timeout: 5000 });
+      const receipt = ".turn-foot .goal-achieved-receipt";
+      const shelf = '.goal-dock[data-state="complete"]';
+      if (inline) {
+        await waitFor(() => expect(ui.container.querySelector(".goal-dock")).toBeNull());
+        expect(ui.container.querySelectorAll(receipt)).toHaveLength(1);
+        expect(ui.container.querySelector(receipt)?.textContent).toBe("目标已达成7s");
+        expect(ui.container.querySelector(receipt)?.getAttribute("aria-label")).toContain("7");
+      } else {
+        expect(ui.container.querySelector(receipt)).toBeNull();
+        expect(ui.container.querySelector(shelf)?.textContent).toContain("Verify theme contrast");
+        expect(ui.container.querySelector(".goal-summary .goal-status")).toBeNull();
+        expect(ui.container.querySelector(".goal-summary .sr-only[role=status]")?.textContent).toBe("已完成");
+        expect(ui.container.querySelector(".goal-timer")?.textContent).toContain("7");
+        expect(ui.container.querySelector(".goal-toggle")).toBeNull();
+        const copy = ui.getByRole("button", { name: "复制目标" });
+        fireEvent.click(copy);
+        expect(writeClipboardText).toHaveBeenCalledExactlyOnceWith("Verify theme contrast");
+        await waitFor(() => expect(copy.getAttribute("data-copied")).toBe("true"));
+        expect(ui.container.querySelector(".gedit-root")).toBeNull();
+        fireEvent.click(ui.container.querySelector(".goal-summary")!);
+        await waitFor(() => expect(ui.container.querySelector('.gedit-root[data-state="complete"]')).not.toBeNull());
+      }
     } finally {
       store.stop();
       client.dispose();
@@ -385,7 +533,7 @@ describe("native goal controls", () => {
       tokenBudget: 2345,
       timeUsedSeconds: 37,
     };
-    const actions = { open: true, setOpen: vi.fn(), busy: false, editBudget: vi.fn(), run: vi.fn() };
+    const actions = { open: true, setOpen: vi.fn(), pending: null, editBudget: vi.fn(), run: vi.fn() };
     const ui = render(
       <I18nProvider i18n={createI18n("en")}>
         <GoalDock goal={goal} actions={actions} disabled={disabled} readOnly={readOnly} />
@@ -408,6 +556,8 @@ describe("native goal controls", () => {
     "selects the action for %s",
     (status) => {
       const ui = view(status);
+      const needsAttention = status !== "active" && status !== "paused";
+      expect(Boolean(ui.container.querySelector(".goal-status"))).toBe(needsAttention);
       fireEvent.click(ui.container.querySelector(".goal-toggle")!);
       if (status === "budgetLimited") expect(ui.actions.editBudget).toHaveBeenCalledOnce();
       else expect(ui.actions.run).toHaveBeenCalledWith({ kind: status === "active" ? "pause" : "resume" });

@@ -5,6 +5,7 @@ import { Icon, SafeFavicon } from "../../icons.tsx";
 import type { DetectedBrowserBrand, DetectedLocalBrowser } from "../../platform.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { type BrowserSearchEngine, browserLibrary, updateBrowserLibrary, useUi } from "../../state/ui-store.ts";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { WizardOptionCard, WizardOptionGroup, WizardToggleList, WizardToggleRow } from "../../ui/Wizard.tsx";
 import {
   displayHost,
@@ -577,9 +578,8 @@ function ImportDialogBody({
       {sourceMode === "browser" && canDetectLocal ? (
         <div className="wbb-import-pane">
           {detecting ? (
-            <div className="wbb-import-loading" role="status">
-              <Icon name="reload" cls="sm wbb-spin" />
-              <span>{t("browser.importDetecting")}</span>
+            <div className="wbb-import-loading">
+              <SurfacePending variant="lines" labelKey="browser.importDetecting" />
             </div>
           ) : detectedBrowsers.length === 0 ? (
             <div className="wbb-import-empty-card">
@@ -1016,6 +1016,7 @@ function CreateProfileBody({
     setCreating(true);
     try {
       await api.host.client.browser?.createProfile?.({ id, name: trimmed });
+      api.host.resources.invalidate("browser:profiles:", { hard: true });
     } catch (err) {
       setError(formatUserError(err, t));
       setCreating(false);
@@ -1211,6 +1212,7 @@ function BrowserSettingsBody({
                         return;
                       try {
                         await api.host.client.browser?.deleteProfile?.(prof.id);
+                        api.host.resources.invalidate("browser:profiles:", { hard: true });
                         await api.platform.browser?.deleteProfile?.(prof.id);
                         api.ui.getState().set((s) => {
                           const libraries = { ...s.browserData.libraries };

@@ -11,6 +11,7 @@ import {
   type CommandType,
   defaultPermissionPrefs,
   deviceProofPayload,
+  ExecutorSetup,
   HOST_MAINTENANCE_PATH,
   HostAccessRoutes,
   HostPermissionSettings,
@@ -22,6 +23,8 @@ import {
   RELAY_PATH_HINT,
   type RedeemInvite,
   Routes,
+  Snapshot,
+  SnapshotDeferredSlices,
 } from "@ramulus/core";
 import { connectMaintenance } from "@ramulus/host-service/runtime";
 import { generateRelayKey, RelayHttpChannel, SocketStream, verifyPeerRelayDescriptor } from "@ramulus/relay-transport";
@@ -248,6 +251,40 @@ describe("Host weak-network HTTP & SSE optimizations", () => {
     const denied = await relayApp.request(path, { headers }, { relayPeer });
     expect(denied.headers.has(RELAY_INITIAL_PROOF)).toBe(false);
     expect(await denied.json()).toMatchObject({ nonce, sessionOk: false });
+  });
+
+  it("identifies the process on LAN challenges and authorized device tails, including 304s", async () => {
+    const { app, host, wsId, cmd } = await setupHost();
+    const created = await cmd("agent.create", {
+      workspaceId: wsId,
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "ask",
+      parentId: null,
+      text: "",
+      mentions: [],
+    });
+    const device = await redeemDevice(host, [wsId]);
+    const challenge = await app.request(`${HostAccessRoutes.proof}?nonce=${randomBytes(32).toString("base64url")}`);
+    const proof = HostProof.parse(await challenge.json());
+    expect(verifyProofSignature(proof)).toBe(true);
+    expect(challenge.headers.get("x-ramulus-instance-id")).toBe(proof.instanceId);
+    const path = `${Routes.conversation(created.result!.agentId!)}?compact=1&limit=6`;
+    const first = await app.request(path, { headers: device.headers });
+    expect(first.status).toBe(200);
+    expect(first.headers.get("x-ramulus-instance-id")).toBe(proof.instanceId);
+    // The controlled Agent can still be running. Only its history is cacheable then.
+    const history = `${path}&beforeTurn=1`;
+    const page = await app.request(history, { headers: device.headers });
+    expect(page.headers.has("etag")).toBe(true);
+    const unchanged = await app.request(history, {
+      headers: { ...device.headers, "if-none-match": page.headers.get("etag")! },
+    });
+    expect(unchanged.status).toBe(304);
+    expect(unchanged.headers.get("x-ramulus-instance-id")).toBe(proof.instanceId);
+    host.devices.revoke(device.grant.id);
+    expect((await app.request(path, { headers: device.headers })).status).toBe(401);
   });
 
   it("offers traversal only to a paired Relay peer on the current grant and Host instance", async () => {
@@ -955,6 +992,26 @@ describe("Host weak-network HTTP & SSE optimizations", () => {
     expect(Buffer.from(await blob.arrayBuffer())).toEqual(PNG_1X1);
   });
 
+  it("allows the SDK's long-running worktree request through a direct browser preflight", async () => {
+    const { app } = await setupHost();
+    const origin = "https://app.ramulus.dev";
+    const requested = ["authorization", "content-type", "x-ramulus-host", "x-ramulus-epoch", "x-ramulus-long-op"];
+    const response = await app.request(Routes.commands, {
+      method: "OPTIONS",
+      headers: {
+        origin,
+        "access-control-request-method": "POST",
+        "access-control-request-headers": requested.join(", "),
+      },
+    });
+    expect(response.status).toBe(204);
+    expect(response.headers.get("access-control-allow-origin")).toBe("*");
+    expect(response.headers.get("access-control-allow-methods")?.split(/,\s*/)).toContain("POST");
+    expect(response.headers.get("access-control-allow-headers")?.split(/,\s*/)).toEqual(
+      expect.arrayContaining(requested),
+    );
+  });
+
   it("serves /api/host/identity fast-path unchunked without compression and caches CORS OPTIONS preflights for 2h", async () => {
     const { app, host } = await setupHost();
     const nonce = "N".repeat(43);
@@ -1029,6 +1086,107 @@ describe("Host weak-network HTTP & SSE optimizations", () => {
     // pruneEvents with CAST(data AS BLOB) runs cleanly without error.
     expect(() => host.repo.pruneEvents(100, 1024 * 1024, 10)).not.toThrow();
     libSpy.mockRestore();
+  });
+
+  it("scopes deferred groups independently and avoids unrelated tables and duplicate activity reads", async () => {
+    const { app, host, authHeaders, wsId } = await setupHost();
+    const device = await redeemDevice(host, [wsId], { capabilities: ["read"] });
+    const path = "/api/snapshot/deferred";
+    const library = vi.spyOn(host.repo, "library");
+    const vault = vi.spyOn(host.vault, "list");
+    const specs = vi.spyOn(host.repo, "specs");
+    const activity = await app.request(`${path}?groups=activity`, { headers: authHeaders });
+    expect(Object.keys(await activity.json()).sort()).toEqual(["notifications", "reports", "runs", "specs"]);
+    expect(specs).toHaveBeenCalledTimes(1);
+    expect(library).not.toHaveBeenCalled();
+    expect(vault).not.toHaveBeenCalled();
+    const conditional = { ...authHeaders, "if-none-match": activity.headers.get("etag")! };
+    expect((await app.request(`${path}?groups=activity`, { headers: conditional })).status).toBe(304);
+    const selected = await app.request(`${path}?groups=library,accounts`, { headers: conditional });
+    expect(selected.status).toBe(200);
+    expect(Object.keys(await selected.json()).sort()).toEqual([
+      "accountPools",
+      "agentProfiles",
+      "executorBindings",
+      "library",
+      "vaultCredentials",
+    ]);
+    expect(specs).toHaveBeenCalledTimes(1);
+    expect(vault).toHaveBeenCalledTimes(1);
+    expect(library).toHaveBeenCalledTimes(1);
+    const limited = await app.request(`${path}?groups=accounts`, { headers: device.headers });
+    expect(await limited.json()).toEqual({
+      accountPools: [],
+      agentProfiles: [],
+      executorBindings: [],
+      vaultCredentials: [],
+    });
+    expect(vault).toHaveBeenCalledTimes(1);
+    expect(library).toHaveBeenCalledTimes(1);
+    const full = await app.request(path, { headers: conditional });
+    expect(SnapshotDeferredSlices.safeParse(await full.json()).success).toBe(true);
+    for (const groups of ["activity,activity", "unknown", "setup,library", ""])
+      expect((await app.request(`${path}?groups=${groups}`, { headers: authHeaders })).status).toBe(400);
+  });
+
+  it("keeps account state on the slim path and rehydrates only setup-only fields with the same digest", async () => {
+    const { app, host, authHeaders } = await setupHost();
+    const [executor] = host.executors.list();
+    if (!executor) throw Error("Missing controlled executor");
+    const environment = {
+      detectedGateway: null,
+      detectedCloudAuth: null,
+      nativeMcpCount: 2,
+      nativeSkillCount: null,
+      configFiles: [],
+    };
+    const method = {
+      id: "login",
+      channel: "protocol_oauth" as const,
+      label: "Login",
+      description: null,
+      provider: null,
+      remoteCompatible: false,
+      recommendedForLocal: true,
+      recommendedForRemote: false,
+      fields: [],
+    };
+    const info = {
+      ...executor,
+      environment,
+      auth: {
+        topology: "single-account" as const,
+        state: "authenticated" as const,
+        activeAccountId: "active",
+        canSwitchAccount: false,
+        canLogout: true,
+        supportsIsolatedProfiles: true,
+        accounts: [],
+        methods: [method],
+        manualCommand: null,
+        lastCheckedAt: 1,
+      },
+    };
+    vi.spyOn(host.executors, "list").mockReturnValue([info]);
+    const library = vi.spyOn(host.repo, "library");
+    const path = "/api/snapshot?compact=1&deferHeavy=1";
+    const res = await app.request(`${path}&deferSetup=1`, { headers: authHeaders });
+    const projected = Snapshot.parse(await res.json()).executors[0]!;
+    expect(projected.deferredSetup).toBeTruthy();
+    expect(projected.auth).toEqual({ ...info.auth, methods: [] });
+    expect(projected.environment).toBeUndefined();
+    const setup = await app.request("/api/snapshot/deferred?groups=setup", { headers: authHeaders });
+    const details = ExecutorSetup.array().parse(await setup.json());
+    expect(details[0]).toMatchObject({
+      id: info.id,
+      revision: projected.deferredSetup,
+      methods: [method],
+      environment,
+    });
+    const legacy = await app.request(path, { headers: { ...authHeaders, "if-none-match": res.headers.get("etag")! } });
+    expect(legacy.status).toBe(200);
+    expect(Snapshot.parse(await legacy.json()).executors[0]).toMatchObject({ auth: info.auth, environment });
+    expect(library).not.toHaveBeenCalled();
   });
 
   it("streams single-RTT /api/events?includeSnapshot=1 with initial snapshot or 304 snapshot-unchanged and Server-Timing", async () => {

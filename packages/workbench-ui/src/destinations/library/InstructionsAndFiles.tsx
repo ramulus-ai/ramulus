@@ -17,6 +17,7 @@ import { useUi } from "../../state/ui-store.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { useOverlays } from "../../ui/overlays.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { WizardSection, WizardToggleList, WizardToggleRow } from "../../ui/Wizard.tsx";
 import { fileKey } from "../../workbench/keys.ts";
 import { canonicalAssetSlug } from "./aggregate.ts";
@@ -116,7 +117,121 @@ export const EXPANDED_AGENT_FILES: ReadonlyArray<{
   },
 ];
 
-export function InstructionSetsBar({ guarded = false }: { guarded?: boolean }) {
+function ComposeInstructions({ close }: { close: () => void }) {
+  const t = useT();
+  const settings = useLibrarySettings();
+  const catalog = useTargetCatalog();
+  const [original] = useState(settings);
+  const base = original.activeInstructionSetId;
+  const [sets, setSets] = useState(() =>
+    original.instructionSets.filter((s) => s.id !== base).map((s) => ({ ...s, executors: s.executors ?? [] })),
+  );
+  const [review, setReview] = useState<import("@ramulus/core").InstructionComposition>();
+  const stale =
+    base !== settings.activeInstructionSetId ||
+    JSON.stringify(original.instructionSets) !== JSON.stringify(settings.instructionSets);
+  const primary = original.instructionSets.find((s) => s.id === base);
+  if (review) return <SetReview close={close} setId={base} composition={review} back={() => setReview(undefined)} />;
+  const move = (i: number, step: number) => {
+    const next = sets.slice();
+    const item = next.splice(i, 1)[0];
+    if (!item) return;
+    next.splice(i + step, 0, item);
+    setSets(next);
+  };
+  return (
+    <div className="lib-config">
+      <div className="lib-config-body">
+        <p>{t("library.instr.composeHelp")}</p>
+        <div className="lib-config-file">
+          <strong>{primary?.name ?? base}</strong>
+          <span>{t("library.instr.base")}</span>
+        </div>
+        {sets.map((set, index) => (
+          <section className="lib-config-impact" key={set.id}>
+            <div className="lib-config-file">
+              <strong>
+                {index + 1} · {set.name}
+              </strong>
+              <span>
+                <button type="button" className="btn xs ghost" disabled={!index} onClick={() => move(index, -1)}>
+                  {t("set.rail.moveUp")}
+                </button>
+                <button
+                  type="button"
+                  className="btn xs ghost"
+                  disabled={index === sets.length - 1}
+                  onClick={() => move(index, 1)}
+                >
+                  {t("set.rail.moveDown")}
+                </button>
+              </span>
+            </div>
+            <Disclosure
+              summary={
+                set.executors.length
+                  ? set.executors.map((id) => catalog.get(id)?.name ?? id).join(" · ")
+                  : t("library.instr.targets", { count: 0 })
+              }
+              variant="section"
+            >
+              <WizardToggleList>
+                {Array.from(new Set([...catalog.keys(), ...set.executors]))
+                  .filter((id) => !id.startsWith("@profile/"))
+                  .map((id) => (
+                    <WizardToggleRow
+                      key={id}
+                      title={catalog.get(id)?.name ?? id}
+                      checked={set.executors.includes(id)}
+                      onChange={(enabled) =>
+                        setSets((prev) =>
+                          prev.map((s) =>
+                            s.id === set.id
+                              ? {
+                                  ...s,
+                                  executors: enabled ? [...s.executors, id] : s.executors.filter((x) => x !== id),
+                                }
+                              : s,
+                          ),
+                        )
+                      }
+                    />
+                  ))}
+              </WizardToggleList>
+            </Disclosure>
+          </section>
+        ))}
+        {stale ? <p role="alert">{t("library.bulk.reviewAgain")}</p> : null}
+      </div>
+      <div className="dlg-f">
+        <button type="button" className="btn" onClick={close}>
+          {t("common.cancel")}
+        </button>
+        <button
+          type="button"
+          className="btn primary"
+          disabled={stale}
+          onClick={() =>
+            setReview([
+              { id: base, executors: primary?.executors ?? [] },
+              ...sets.map(({ id, executors }) => ({ id, executors })),
+            ])
+          }
+        >
+          {t("library.instr.reviewText")}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+export function InstructionSetsBar({
+  guarded = false,
+  composable = false,
+}: {
+  guarded?: boolean;
+  composable?: boolean;
+}) {
   const { owner, primary } = useLibraryOwner(useLibraryScope().scopeWorkspaceId);
   const host = useHostStore();
   const entries = useLibraryEntries(null);
@@ -143,6 +258,12 @@ export function InstructionSetsBar({ guarded = false }: { guarded?: boolean }) {
     });
   };
   if (owner !== primary) return null;
+  if (!host.client.libraryNativeStatus)
+    return (
+      <p className="dim">
+        {t("library.instr.sets")} · {sets.find((s) => s.id === activeId)?.name}
+      </p>
+    );
 
   const createSet = async () => {
     const label = newName.trim();
@@ -221,6 +342,9 @@ export function InstructionSetsBar({ guarded = false }: { guarded?: boolean }) {
                   onClick={() => switchSet(s.id)}
                 >
                   {s.name}
+                  {s.id !== activeId && s.executors?.length
+                    ? ` · ${t("library.instr.targets", { count: s.executors.length })}`
+                    : null}
                 </button>
                 {guarded &&
                 s.id !== "default" &&
@@ -239,6 +363,20 @@ export function InstructionSetsBar({ guarded = false }: { guarded?: boolean }) {
               </span>
             ))}
           </>
+        ) : null}
+        {composable && sets.length > 1 ? (
+          <button
+            type="button"
+            className="btn xs"
+            onClick={() =>
+              overlays.dialog((close) => <ComposeInstructions close={close} />, {
+                title: t("library.instr.compose"),
+                cls: "wide lib-config-dialog",
+              })
+            }
+          >
+            {t("library.instr.compose")}
+          </button>
         ) : null}
         {adding ? (
           <form
@@ -1096,7 +1234,7 @@ export function AgentFilesSection({
           </div>
           {globalError ? <div className="notice err">{globalError}</div> : null}
           {loadingGlobal && !globalFiles ? (
-            <p className="empty-note">{t("library.loading")}</p>
+            <SurfacePending variant="lines" labelKey="library.loading" />
           ) : existingGlobal.length > 0 ? (
             <ul className="library-rows">
               {existingGlobal.map((item) => {
@@ -1271,7 +1409,7 @@ export function AgentFilesSection({
             ) : null}
           </div>
           {loading ? (
-            <p className="empty-note">{t("library.loading")}</p>
+            <SurfacePending variant="lines" labelKey="library.loading" />
           ) : existing.length ? (
             <ul className="library-rows">
               {existing.map((spec) => {
@@ -1550,7 +1688,7 @@ function GlobalFileEditorModal({
         </div>
 
         {loading ? (
-          <p className="empty-note">{t("library.loading")}</p>
+          <SurfacePending variant="lines" labelKey="file.loading" />
         ) : viewMode === "preview" ? (
           <SkillMarkdownDocument text={text} className="lib-editor-preview" />
         ) : (

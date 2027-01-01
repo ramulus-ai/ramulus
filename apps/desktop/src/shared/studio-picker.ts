@@ -1,3 +1,4 @@
+import type { StudioFrameRate } from "@ramulus/core";
 import type { Rectangle } from "electron";
 export interface StudioTargetCard {
   id: string;
@@ -14,17 +15,26 @@ export interface PickerState {
   workspace: string;
   selected: string | null;
   region?: PickRegion;
-  fps: 30 | 60;
+  fps: StudioFrameRate;
+  fps120?: boolean;
   delay: number;
   mic: boolean;
   micLabel: string;
+  micId?: string;
+  microphones?: { id: string; label: string }[];
   spoken: boolean;
   canCursor: boolean;
   separateCursor: boolean;
+  cursorDescription?: string;
+  canShortcuts?: boolean;
+  shortcutHints?: boolean;
+  shortcutLabel?: string;
+  shortcutDescription?: string;
   cameras: { id: string; label: string }[];
   cameraId: string;
   resolution: number;
   cameraActual: string;
+  cameraLimited?: boolean;
   camera: boolean;
   system: boolean;
   applicationAudio?: boolean;
@@ -58,13 +68,23 @@ export function validPickerState(value: unknown): value is PickerState {
   return (
     typeof s.workspace === "string" &&
     typeof s.error === "string" &&
+    [s.cursorDescription, s.shortcutLabel, s.shortcutDescription].every(
+      (s) => s === undefined || (typeof s === "string" && s.length <= 500),
+    ) &&
+    [s.canShortcuts, s.shortcutHints].every((v) => v === undefined || typeof v === "boolean") &&
     Array.isArray(s.cameras) &&
     s.cameras.length <= 128 &&
     s.cameras.every((c) => c && typeof c.id === "string" && typeof c.label === "string") &&
     typeof s.cameraId === "string" &&
     typeof s.cameraActual === "string" &&
+    (s.cameraLimited === undefined || typeof s.cameraLimited === "boolean") &&
     [720, 1080, 2160].includes(s.resolution) &&
     typeof s.micLabel === "string" &&
+    (s.microphones === undefined ||
+      (typeof s.micId === "string" &&
+        Array.isArray(s.microphones) &&
+        s.microphones.length <= 128 &&
+        s.microphones.every((m) => m && typeof m.id === "string" && typeof m.label === "string"))) &&
     Array.isArray(s.targets) &&
     s.targets.length <= 2048 &&
     s.targets.every(
@@ -80,7 +100,7 @@ export function validPickerState(value: unknown): value is PickerState {
     s.agents.every((a) => a && typeof a.id === "string" && typeof a.title === "string") &&
     (s.selected === null || typeof s.selected === "string") &&
     Number.isFinite(s.delay) &&
-    Number.isFinite(s.fps)
+    (s.fps === 30 || s.fps === 60 || (s.fps === 120 && s.fps120 === true))
   );
 }
 export function hitWindow(targets: StudioTargetCard[], x: number, y: number) {

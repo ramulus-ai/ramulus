@@ -1,6 +1,7 @@
 import { createHostStore } from "@ramulus/client";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import type { T } from "../i18n.tsx";
@@ -13,7 +14,7 @@ import { createWorkbenchActions } from "../workbench/actions.tsx";
 import { workbenchDest } from "../workbench/index.tsx";
 import { openWebLink } from "../workbench/model/web-links.ts";
 import { createShellApi, draftKey } from "./api.ts";
-import { primaryModifier } from "./navigation.test-support.ts";
+import { primaryModifier, selectWorktrees } from "./navigation.test-support.ts";
 import type { DestDef } from "./types.ts";
 import { useWebLinks } from "./use-web-links.ts";
 
@@ -69,12 +70,14 @@ function makeTestApi(initialWs = "ws-1", initialTabs: string[] = ["agent:a1"]) {
   };
   const dests: Record<DestDef["id"], DestDef> = {
     workbench: wb,
+    plugins: singleDest("plugins"),
     computer: singleDest("computer"),
     companion: singleDest("companion"),
     history: singleDest("history"),
     plans: plansDest,
     spec: singleDest("spec"),
     library: singleDest("library"),
+    magpie: singleDest("magpie"),
   };
   const api = createShellApi({
     ui,
@@ -102,6 +105,80 @@ describe("Workbench default split opening (openMode)", () => {
     localStorage.clear();
   });
 
+  it("asks once per window before navigating to Companion and ignores repeated entry while deciding", async () => {
+    const { api, ui, client } = makeTestApi();
+    try {
+      const confirm = vi.spyOn(api.overlays, "confirm").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
+      api.go("companion");
+      api.openTab("companion-talk:pet-a");
+      await Promise.resolve();
+      expect(confirm).toHaveBeenCalledTimes(1);
+      await Promise.resolve();
+      expect(ui.getState().dest).toBe("workbench");
+      expect(ui.getState().companionPreviewAccepted).toBe(false);
+      api.openTab("companion-talk:pet-a");
+      expect(ui.getState().dest).toBe("workbench");
+      await waitFor(() => expect(ui.getState().dest).toBe("companion"));
+      api.go("workbench");
+      api.go("companion");
+      expect(ui.getState().dest).toBe("companion");
+      expect(confirm).toHaveBeenCalledTimes(2);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("keeps the localized preview actionable when the Companion shortcut launches a fresh window", async () => {
+    const { host, client } = makeTestApi();
+    const win = window as Window & { __ramulusPendingLaunchIntent?: { shortcut: string } };
+    win.__ramulusPendingLaunchIntent = { shortcut: "companion" };
+    try {
+      render(
+        <StrictMode>
+          <Workbench store={host} platform={webPlatform()} storageKey={null} synthetic />
+        </StrictMode>,
+      );
+      const preview = await screen.findByRole("dialog", { name: "伙伴即将开放" });
+      expect(document.querySelector(".companion-talk-stage")).toBeNull();
+      fireEvent.click(within(preview).getByRole("button", { name: "试用实验版" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "伙伴即将开放" })).toBeNull());
+      await waitFor(() => expect(document.querySelector(".companion-talk-stage")).toBeTruthy());
+    } finally {
+      delete win.__ramulusPendingLaunchIntent;
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("does not save a Companion Quick Entry draft until the user opts in", async () => {
+    const { host, client } = makeTestApi();
+    const platform = webPlatform();
+    let submit: () => void;
+    platform.desktopEvents = {
+      onQuickEntrySubmit(listener) {
+        submit = () => listener({ target: "companion", text: "Try a new idea" });
+        return () => {};
+      },
+    };
+    const save = vi.spyOn(host, "saveCompanionDraft");
+    try {
+      render(<Workbench store={host} platform={platform} storageKey={null} synthetic />);
+      await waitFor(() => expect(host.getState().connection).toBe("live"));
+      act(() => submit());
+      fireEvent.click(await screen.findByRole("button", { name: "取消" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "伙伴即将开放" })).toBeNull());
+      expect(save).not.toHaveBeenCalled();
+      act(() => submit());
+      fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
+      await waitFor(() =>
+        expect(save).toHaveBeenCalledWith(expect.any(String), expect.objectContaining({ text: "Try a new idea" })),
+      );
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
   it("keeps the old matter address with its owner and restores each Companion independently", () => {
     const key = "ramulus.test.companionTargets";
     const owner = { companionId: "pet-a", hostId: "host", dataEpoch: "e" };
@@ -112,11 +189,18 @@ describe("Workbench default split opening (openMode)", () => {
     const s = createUiStore(key);
     expect(s.getState().companionTalkTargets).toEqual({ "pet-a": "topic-a" });
     s.getState().set((state) => ({
+      dest: "companion",
+      companionPreviewAccepted: true,
       selectedCompanionRef: { ...owner, companionId: "pet-b" },
       companionTalkTargets: { ...state.companionTalkTargets, "pet-b": "topic-b" },
     }));
     s.dispose();
     const again = createUiStore(key);
+    expect(again.getState()).toMatchObject({
+      dest: "workbench",
+      mobileTab: "workbench",
+      companionPreviewAccepted: false,
+    });
     expect(again.getState().companionTalkTargets).toEqual({ "pet-a": "topic-a", "pet-b": "topic-b" });
     again.dispose();
   });
@@ -555,6 +639,103 @@ describe("Workbench default split opening (openMode)", () => {
     }
   });
 
+  it.each(["cold", "live"])("keeps a phone HTML preview open across workspace updates (%s start)", async (start) => {
+    setViewport(390, 844);
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const read = vi.spyOn(client, "readFile").mockResolvedValue({
+      path: "reports/trail.html",
+      text: "<p>Trail report</p>",
+      size: 19,
+      truncated: false,
+      version: "v1",
+    });
+    try {
+      const detail = { url: "ramulus://file/hostfs_root/reports/trail.html" };
+      const pending = start === "cold" ? [detail] : [];
+      const platform = { ...webPlatform(), consumePendingDeepLinks: () => pending.splice(0) };
+      render(<Workbench store={store} platform={platform} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      if (start === "live") fireEvent(window, new CustomEvent("ramulus:deep-link", { detail }));
+      const frame = await screen.findByTitle("reports/trail.html");
+      expect(read).toHaveBeenCalledWith("hostfs_root", "reports/trail.html", expect.anything(), { textPreview: true });
+
+      await act(async () => {
+        await store.command("workspace.rename", { workspaceId: "w-main", name: "Renamed" });
+      });
+      await waitFor(() => expect(store.getState().workspaces.find((w) => w.id === "w-main")?.name).toBe("Renamed"));
+      expect(document.querySelector(".mob-title-btn")?.textContent).toContain("trail.html");
+      expect(document.querySelector(".preview-html-frame")).toBe(frame);
+    } finally {
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it.each(["hostfs_root:report.html", "peer~hostfs_c:chart.png", "specfs_demo:notes.md", "companionfs_demo:data.csv"])(
+    "keeps the virtual file address %s in the current tab group",
+    (address) => {
+      setViewport(390, 844);
+      const { api, ui, client } = makeTestApi();
+      try {
+        const file = `file:${address}`;
+        api.openTab(file, { dest: "workbench", beside: { paneId: "p1" } });
+        expect(ui.getState().ws).toBe("ws-1");
+        expect(api.activeKey()).toBe(file);
+        expect(panes(api.group().root)[0]?.tabs).toEqual(["agent:a1", file]);
+        api.closeTab(file);
+        expect(api.activeKey()).toBe("agent:a1");
+        api.openTab("file:ws-2:report.html", { dest: "workbench", beside: true });
+        expect(ui.getState().ws).toBe("ws-2");
+      } finally {
+        client.dispose();
+      }
+    },
+  );
+
+  it("unwinds fullscreen and the media viewer before leaving a phone conversation", () => {
+    setViewport(390, 844);
+    const { api, ui, client } = makeTestApi();
+    const frame = document.createElement("iframe");
+    frame.className = "genui-frame";
+    const shell = document.createElement("section");
+    shell.className = "preview-video-shell";
+    const modal = document.createElement("div");
+    modal.dataset.mediaPreviewModal = "true";
+    const close = vi.fn((event: KeyboardEvent) => {
+      if (event.key === "Escape") modal.remove();
+    });
+    const exit = vi.fn().mockResolvedValue(undefined);
+    let fullscreen: Element | null = frame;
+    Object.defineProperties(document, {
+      fullscreenElement: { configurable: true, get: () => fullscreen },
+      exitFullscreen: { configurable: true, value: exit },
+    });
+    window.addEventListener("keydown", close);
+    try {
+      api.openTab("agent:a1");
+      expect(api.handleBackNavigation()).toBe(true);
+      expect(exit).toHaveBeenCalledOnce();
+      document.body.append(modal);
+      fullscreen = shell;
+      expect(api.handleBackNavigation()).toBe(true);
+      expect(exit).toHaveBeenCalledTimes(2);
+      expect(close).not.toHaveBeenCalled();
+      fullscreen = null;
+      expect(api.handleBackNavigation()).toBe(true);
+      expect(modal.isConnected).toBe(false);
+      expect(ui.getState().mobileView).toBe("detail");
+      expect(api.handleBackNavigation()).toBe(true);
+      expect(ui.getState().mobileView).toBe("hub");
+    } finally {
+      window.removeEventListener("keydown", close);
+      modal.remove();
+      Reflect.deleteProperty(document, "fullscreenElement");
+      Reflect.deleteProperty(document, "exitFullscreen");
+      client.dispose();
+    }
+  });
+
   it("exposes Workbench opening setting in Settings › General (desktop/tablet), wires search, and hides it on phone", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
@@ -644,13 +825,11 @@ describe("Workbench default split opening (openMode)", () => {
       fireEvent.click(screen.getByRole("button", { name: "当前窗格" }));
       fireEvent.click(screen.getByRole("button", { name: "关闭设置" }));
 
-      // Close the second pane's tab so we're back to 1 pane
-      const panesNow = [...document.querySelectorAll<HTMLElement>(".stage .pane")];
-      const closeBtn = panesNow[1]?.querySelector<HTMLButtonElement>(".tab .x");
-      expect(closeBtn).toBeTruthy();
-      if (!closeBtn) throw new Error("expected tab close button");
-      fireEvent.click(closeBtn);
+      // The pane's close button must remove its tabs, not move them into the other pane.
+      const filePane = screen.getByRole("tab", { name: /README\.md/ }).closest<HTMLElement>(".pane")!;
+      fireEvent.click(within(filePane).getByRole("button", { name: "关闭窗组" }));
       await waitFor(() => expect(document.querySelectorAll(".stage .pane").length).toBe(1));
+      expect(screen.queryByRole("tab", { name: /README\.md/ })).toBeNull();
 
       // Click README.md again while openMode='tab' -> remains 1 pane
       fireEvent.click(screen.getByText("README.md"));
@@ -789,6 +968,7 @@ describe("Workbench default split opening (openMode)", () => {
     try {
       setViewport(1440, 900);
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await selectWorktrees();
       await waitFor(() => expect(store.getState().connection).toBe("live"));
 
       // Open an Agent in pane 1, then open a second Agent in a non-keepEmpty right split

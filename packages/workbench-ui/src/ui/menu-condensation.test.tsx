@@ -107,6 +107,7 @@ function sampleAgent(overrides: Partial<Agent> = {}): Agent {
 }
 
 function makeFakeApi(opts?: {
+  workbenchView?: "threads" | "worktrees";
   agents?: Agent[];
   workspaces?: Workspace[];
   companionNames?: string[];
@@ -139,7 +140,7 @@ function makeFakeApi(opts?: {
     },
     ui: {
       getState: () => ({
-        prefs: { shortcuts: {}, sidebarOrder: { agents: {} } },
+        prefs: { workbenchView: opts?.workbenchView, shortcuts: {}, sidebarOrder: { agents: {} } },
         terms: { t1: { workspaceId: "w-1", title: null, terminalId: "pty-1" } },
       }),
     },
@@ -153,6 +154,7 @@ function makeFakeApi(opts?: {
       newTerminal: vi.fn(),
     },
     overlays: { toast: vi.fn(), menu: vi.fn(), confirm: vi.fn() },
+    openSettings: vi.fn(),
     openTab: vi.fn(),
   } as unknown as Parameters<typeof agentMenuItems>[0];
 }
@@ -268,6 +270,7 @@ describe("Menu normalization and scenario-based condensation", () => {
     const manageEntry = localItems.find((it) => it.label === apiLocal.t("ws.menu.manage"));
     const manageSub = Array.isArray(manageEntry?.submenu) ? manageEntry.submenu : [];
     expect(manageSub.some((it) => it.label === apiLocal.t("avatar.customize"))).toBe(true);
+    expect(manageSub.some((it) => it.label === apiLocal.t("mobileTools.title"))).toBe(true);
     expect(manageSub.some((it) => it.label === apiLocal.t("ws.move"))).toBe(true);
     expect(manageSub.some((it) => it.label === apiLocal.t("ws.archive"))).toBe(true);
 
@@ -291,12 +294,19 @@ describe("Menu normalization and scenario-based condensation", () => {
     // Non-personal project exposes enabled Delete project regardless of workspace count; personal project omits it.
     const regularProject: Project = { id: "p-1", name: "Repo", personal: false, createdAt: 1 };
     const projItems = projectMenuItems(apiLocal, regularProject);
+    expect(projItems.some((it) => it.label === apiLocal.t("wt.disc.menu"))).toBe(false);
+    expect(projItems.some((it) => it.label === apiLocal.t("project.addWorkspace"))).toBe(true);
     const deleteItem = projItems.find((it) => it.label === apiLocal.t("project.delete"));
     expect(deleteItem).toBeTruthy();
     expect(deleteItem?.danger).toBe(true);
     expect(deleteItem?.disabled).toBeFalsy();
 
     const personalProject: Project = { id: "p-personal", name: "Personal", personal: true, createdAt: 1 };
+    const trees = makeFakeApi({ workbenchView: "worktrees" });
+    const discovery = projectMenuItems(trees, regularProject).find((it) => it.label === trees.t("wt.disc.menu"));
+    discovery?.run?.();
+    expect(trees.openSettings).toHaveBeenCalledWith("general", "set.wtDisc.section");
+    expect(projectMenuItems(trees, personalProject).some((it) => it.label === trees.t("wt.disc.menu"))).toBe(false);
     expect(projectMenuItems(apiLocal, personalProject).some((it) => it.label === apiLocal.t("project.delete"))).toBe(
       false,
     );

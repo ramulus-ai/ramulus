@@ -1,3 +1,4 @@
+import { configuredTailscaleOrigin } from "@ramulus/core";
 // Guided HTTPS connection dialog for Web/H5 and Host Remote Access.
 // Supports a one-time per-device auto-prompt on plain-HTTP remote Web origins:
 // once dismissed or rejected on a machine, it never auto-opens again unless manually triggered.
@@ -17,6 +18,7 @@ import { writeClipboardText } from "../workbench/actions.tsx";
 import { CommandLine } from "./controls.tsx";
 import { peekRemoteAccessStatus, primeRemoteAccessStatus } from "./host/remote-access-resource.ts";
 import { StepUpInlinePanel } from "./host/StepUpInlinePanel.tsx";
+import { canStartServe, serveNotice } from "./host/tailscale-status.ts";
 
 export const HTTPS_PROMPT_DISMISSED_HINT = "web.httpsPromptDismissed";
 const TAILSCALE_DOWNLOAD_URL = "https://tailscale.com/download";
@@ -39,7 +41,7 @@ export function resolveHttpsAddress(status: RemoteAccessStatus | null): string |
   if (!status) return null;
   const candidates = [
     status.tailscale.httpsServeActive ? status.tailscale.suggestedOrigin : null,
-    status.config.tailscaleOrigin,
+    configuredTailscaleOrigin(status),
     status.config.lanOrigin,
   ];
   for (const candidate of candidates) {
@@ -165,8 +167,8 @@ export function HttpsSetupBody({
   const hostPort = status?.lan.port && status.lan.port > 0 ? status.lan.port : 4317;
   const ts = status?.tailscale ?? null;
   const lockedTs = Boolean(status?.envLocked.tailscaleOrigin);
-  const fallbackServeCmd = `tailscale serve --bg --https=8443 http://127.0.0.1:${hostPort}`;
-  const serveCmd = ts?.recommendedServeCommand ?? fallbackServeCmd;
+  const notice = serveNotice(status, t);
+  const serveCmd = !lockedTs && !notice ? ts?.recommendedServeCommand : null;
 
   const selectMethod = (next: HttpsMethod) => {
     setMethodTouched(true);
@@ -188,7 +190,7 @@ export function HttpsSetupBody({
   };
 
   const handleEnableTailscaleServe = async () => {
-    if (!client.enableTailscaleServe || busy) return;
+    if (!client.enableTailscaleServe || busy || !canStartServe(ts) || lockedTs) return;
     setBusy("tailscale");
     setError("");
     try {
@@ -196,6 +198,10 @@ export function HttpsSetupBody({
       if (!mountedRef.current) return;
       primeRemoteAccessStatus(api.host, next);
       setStatus(next);
+      if (!next.tailscale.httpsServeActive) {
+        setError(serveNotice(next, t) ?? t("remoteAccess.serveUnknown"));
+        return;
+      }
       triggerHaptic(api.platform, api.ui, "success");
       api.overlays.toast(t("remoteAccess.tailscaleServeEnabledToast"), { kind: "ok" });
     } catch (err) {
@@ -218,7 +224,7 @@ export function HttpsSetupBody({
 
   const tailscaleBadge = ts?.httpsServeActive
     ? t("webApp.httpsGuide.optTailscaleBadgeReady")
-    : ts?.running && ts.dnsName
+    : canStartServe(ts) && !lockedTs
       ? t("webApp.httpsGuide.optTailscaleBadgeOneClick")
       : t("webApp.httpsGuide.optTailscaleBadgeOptional");
 
@@ -291,14 +297,20 @@ export function HttpsSetupBody({
                   {ts.suggestedOrigin}
                 </code>
               </div>
-            ) : ts?.running && ts.dnsName ? (
+            ) : notice || (ts?.running && ts.dnsName) ? (
               <div className="https-guide-detail">
-                {canMutateHost && !lockedTs && client.enableTailscaleServe ? (
+                {notice ? (
+                  <span className="set-sub" role="status">
+                    {notice}
+                  </span>
+                ) : null}
+                {lockedTs ? <span className="set-sub">{t("remoteAccess.envLocked")}</span> : null}
+                {canStartServe(ts) && canMutateHost && !lockedTs && client.enableTailscaleServe ? (
                   <div className="https-guide-actions">
                     <button
                       type="button"
                       className="btn sm primary"
-                      disabled={busy !== null}
+                      disabled={busy !== null || loading}
                       aria-busy={busy === "tailscale" || undefined}
                       onClick={() => void handleEnableTailscaleServe()}
                     >
@@ -310,22 +322,45 @@ export function HttpsSetupBody({
                       <span>
                         {busy === "tailscale"
                           ? t("remoteAccess.tailscaleEnablingServe")
-                          : t("remoteAccess.tailscaleEnableServe")}
+                          : t(
+                              ts?.serveIssue === "repairable"
+                                ? "remoteAccess.serveRepair"
+                                : "remoteAccess.tailscaleEnableServe",
+                            )}
                       </span>
                     </button>
                   </div>
                 ) : null}
-                <span className="set-sub">
-                  {canMutateHost
-                    ? t("remoteAccess.tailscaleServeCmdHint")
-                    : t("webApp.httpsGuide.optTailscaleNeedUnlock")}
-                </span>
-                <CommandLine command={serveCmd} />
+                {notice && client.getRemoteAccess ? (
+                  <div className="https-guide-actions">
+                    <button
+                      type="button"
+                      className="btn sm"
+                      disabled={loading || busy !== null}
+                      onClick={() => {
+                        setError("");
+                        void refreshStatus();
+                      }}
+                    >
+                      <Icon name="reload" cls="xs" />
+                      {t("right.refresh")}
+                    </button>
+                  </div>
+                ) : null}
+                {serveCmd ? (
+                  <>
+                    <span className="set-sub">
+                      {canMutateHost
+                        ? t("remoteAccess.tailscaleServeCmdHint")
+                        : t("webApp.httpsGuide.optTailscaleNeedUnlock")}
+                    </span>
+                    <CommandLine command={serveCmd} />
+                  </>
+                ) : null}
               </div>
             ) : ts?.installed ? (
               <div className="https-guide-detail">
                 <span className="set-sub">{t("webApp.httpsGuide.optTailscaleNotRunning")}</span>
-                <CommandLine command={serveCmd} />
               </div>
             ) : (
               <div className="https-guide-detail">
@@ -340,7 +375,6 @@ export function HttpsSetupBody({
                     <span>{t("webApp.httpsGuide.optTailscaleDownload")}</span>
                   </button>
                 </div>
-                <CommandLine command={serveCmd} />
               </div>
             )}
           </WizardSection>

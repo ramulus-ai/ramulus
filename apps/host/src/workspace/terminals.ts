@@ -3,9 +3,7 @@
 // live OSC 0/2 title + OSC 7 cwd tracking, named reusable sessions, ownership metadata,
 // atomic restart, signal delivery, exited-session reaping, and Host lifecycle event hooks.
 import { randomBytes, timingSafeEqual } from "node:crypto";
-import { accessSync, chmodSync, constants, existsSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
+import { existsSync } from "node:fs";
 import type {
   DoctorCheckItem,
   RuntimeSessionLifecycle,
@@ -18,6 +16,7 @@ import type {
 import type { PtyHolderConfiguredMode, PtyHolderStatus } from "@ramulus/host-service/pty-holder";
 import {
   EXITED_TERMINAL_TTL_MS,
+  terminalPlainText as stripAnsiOutput,
   type TerminalModes,
   type TerminalReplayResult,
   TerminalScrollback,
@@ -26,11 +25,12 @@ import {
 import type { IPty } from "node-pty";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
 import { newId } from "../util/ids.ts";
+import { ensureSpawnHelper, releaseWindowsPtyOnExit, signalPty, windowsPtyOptions } from "../util/pty-spawn.ts";
 import { PtyHolderClient, type PtyHolderEvent } from "./pty-holder-client.ts";
+import { cleanOscTitle, parseOsc7Cwd } from "./terminal-osc.ts";
 
 export { EXITED_TERMINAL_TTL_MS, TerminalScrollback, trimScrollback };
 
-const require = createRequire(import.meta.url);
 const MAX_TERMINALS = 32;
 const OSC_TAIL_LIMIT = 512;
 const METADATA_DEBOUNCE_MS = 200;
@@ -49,8 +49,12 @@ export class TerminalSpawnUnknownError extends Error {
 }
 
 export function terminalShell(env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
+  if (platform === "win32") {
+    // Git Bash can export /usr/bin/bash, which is relative to its own installation.
+    const shell = env.SHELL?.trim().replace(/^"(.*)"$/, "$1");
+    return shell && !/^\/(?!\/)/.test(shell) ? shell : "powershell.exe";
+  }
   if (env.SHELL) return env.SHELL;
-  if (platform === "win32") return "powershell.exe";
   if (platform === "darwin") return "/bin/zsh";
   return existsSync("/bin/bash") ? "/bin/bash" : "/bin/sh";
 }
@@ -84,51 +88,7 @@ export function terminalEnv(
   return env;
 }
 
-/** Strips ANSI CSI/OSC/single-char escapes and resolves carriage-return / backspace overwrites cleanly. */
-export function stripAnsiOutput(raw: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI escape stripping
-  const noAnsi = raw.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g, "");
-  const lines = noAnsi.split("\n");
-  const out: string[] = [];
-  for (const line of lines) {
-    const segs = line.split("\r");
-    // Keep the final non-empty carriage-return overwrite segment (or empty if line was blank).
-    let resolved = "";
-    for (const seg of segs) {
-      if (seg.length > 0) resolved = seg;
-    }
-    if (resolved.includes("\b")) {
-      const chars: string[] = [];
-      for (const ch of resolved) {
-        if (ch === "\b") chars.pop();
-        else chars.push(ch);
-      }
-      resolved = chars.join("");
-    }
-    out.push(resolved);
-  }
-  return out.join("\n");
-}
-
-function cleanOscTitle(raw: string): string | null {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: strip non-printable control bytes from OSC title
-  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, "").trim();
-  if (!cleaned) return null;
-  return cleaned.length > 160 ? `${cleaned.slice(0, 159)}…` : cleaned;
-}
-
-function parseOsc7Cwd(raw: string): string | null {
-  const trimmed = raw.trim();
-  if (!trimmed) return null;
-  try {
-    const url = new URL(trimmed);
-    if (url.protocol !== "file:") return null;
-    const decoded = decodeURIComponent(url.pathname);
-    return decoded || null;
-  } catch {
-    return null;
-  }
-}
+export { stripAnsiOutput };
 
 export type TerminalStreamMessage =
   { type: "data"; data: string; cursor: number } | { type: "exit"; exitCode: number | null; cursor: number };
@@ -139,6 +99,7 @@ export type TerminalChangeEvent =
   { kind: "upserted"; terminal: TerminalInfo } | { kind: "removed"; terminalId: string };
 
 export interface TerminalCreateOptions {
+  createRequestId?: string;
   cols: number;
   rows: number;
   purpose?: TerminalInfo["purpose"];
@@ -198,23 +159,6 @@ interface Term {
   disposePty: (() => void) | null;
 }
 
-/**
- * node-pty 1.1.0's macOS prebuild ships `spawn-helper` without the executable bit, which makes
- * every spawn fail with "posix_spawnp failed". Restore the bit once before the first spawn.
- */
-function ensureSpawnHelper() {
-  const root = dirname(require.resolve("node-pty/package.json"));
-  for (const arch of ["darwin-arm64", "darwin-x64"]) {
-    const helper = join(root, "prebuilds", arch, "spawn-helper");
-    if (!existsSync(helper)) continue;
-    try {
-      accessSync(helper, constants.X_OK);
-    } catch {
-      chmodSync(helper, 0o755);
-    }
-  }
-}
-
 function normalizeName(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
@@ -231,6 +175,7 @@ function normalizeCustomTitle(raw: string | null | undefined): string | null {
 
 export class Terminals {
   private readonly terms = new Map<string, Term>();
+  private readonly opening = new Map<string, Promise<TerminalInfo>>();
   private readonly closing = new Set<Term>();
   private readonly now: () => number;
   private onChange: ((event: TerminalChangeEvent) => void) | null;
@@ -241,7 +186,6 @@ export class Terminals {
   private holderInitPromise: Promise<PtyHolderStatus> | null = null;
   private holderFallbackReason: string | null = null;
   private adoptedCount = 0;
-  private helperChecked = false;
   private closed = false;
 
   constructor(options: TerminalsOptions = {}) {
@@ -650,18 +594,17 @@ export class Terminals {
   ): Promise<void> {
     const { spawn } = (await import("node-pty")) as typeof import("node-pty");
     if (this.closed) throw new TerminalUnavailableError("Host is shutting down");
-    if (!this.helperChecked) {
-      ensureSpawnHelper();
-      this.helperChecked = true;
-    }
+    ensureSpawnHelper();
     const shell = terminalShell(process.env, process.platform);
     const pty = spawn(shell, terminalShellArgs(process.env, process.platform), {
+      ...windowsPtyOptions(),
       name: "xterm-256color",
       cwd,
       cols: Math.max(2, cols),
       rows: Math.max(2, rows),
       env: this.buildSpawnEnv(term, process.env, process.platform),
     });
+    releaseWindowsPtyOnExit(pty);
     const ts = this.now();
     term.pty = pty;
     term.cwd = cwd;
@@ -768,12 +711,52 @@ export class Terminals {
     signal?: AbortSignal,
   ): Promise<TerminalInfo> {
     signal?.throwIfAborted();
-    const normalizedName = normalizeName(options.name);
-    if (options.reuse && normalizedName) {
-      const existing = this.findByName(workspaceId, normalizedName, { runningOnly: true });
+    const name = options.reuse ? normalizeName(options.name) : null;
+    const request = options.createRequestId;
+    const owner = options.ownerKind ?? "user";
+    const agent = options.agentId ?? null;
+    const keys: string[] = [];
+    if (request) {
+      keys.push(JSON.stringify([workspaceId, "request", owner, agent, request]));
+      for (const term of this.terms.values()) {
+        const { info } = term;
+        if (
+          info.workspaceId === workspaceId &&
+          info.createRequestId === request &&
+          info.ownerKind === owner &&
+          info.agentId === agent
+        )
+          return this.snapshotInfo(term);
+      }
+    }
+    if (name) keys.push(JSON.stringify([workspaceId, "name", name.toLowerCase()]));
+    for (const key of keys) {
+      const pending = this.opening.get(key);
+      if (!pending) continue;
+      const info = await pending;
+      signal?.throwIfAborted();
+      return info;
+    }
+    if (name) {
+      const existing = this.findByName(workspaceId, name, { runningOnly: true });
       if (existing) return existing;
     }
+    const opening = this.open(workspaceId, cwd, options, signal);
+    for (const key of keys) this.opening.set(key, opening);
+    try {
+      return await opening;
+    } finally {
+      for (const key of keys) this.opening.delete(key);
+    }
+  }
 
+  private async open(
+    workspaceId: string,
+    cwd: string,
+    options: TerminalCreateOptions,
+    signal?: AbortSignal,
+  ): Promise<TerminalInfo> {
+    const normalizedName = normalizeName(options.name);
     const useHolder = this.configuredHolderMode === "auto" && this.holderOptions !== null;
     if (!useHolder) {
       const { spawn: _check } = (await import("node-pty")) as typeof import("node-pty");
@@ -808,6 +791,7 @@ export class Terminals {
       exitCode: null,
       cols: Math.max(2, options.cols),
       rows: Math.max(2, options.rows),
+      generation: 0,
       cursor: 0,
       createdAt: ts,
       updatedAt: ts,
@@ -854,9 +838,12 @@ export class Terminals {
         const shell = terminalShell(baseEnv, plat);
         const args = terminalShellArgs(baseEnv, plat);
         const env = this.buildSpawnEnv(term, baseEnv, plat);
+        let requested = false;
         try {
           await client.ensureConnected();
+          signal?.throwIfAborted();
           term.heldByHolder = true;
+          requested = true;
           const snapshot = await client
             .spawn({
               info: initialInfo,
@@ -870,17 +857,20 @@ export class Terminals {
               activityToken: term.activityToken,
             })
             .catch(async (error: unknown) => {
-              if (
-                options.purpose !== "worktree-deps" ||
-                (error instanceof Error && error.message === "Too many open terminals")
-              )
+              // A lost acknowledgement may hide a command already running. Only
+              // accept a snapshot for this exact terminal. Never replay spawn.
+              const inventory = await client.list().catch(() => []);
+              const created = inventory.find((entry) => entry.info.id === id && entry.info.workspaceId === workspaceId);
+              if (!created) {
+                if (
+                  options.purpose === "worktree-deps" &&
+                  !(error instanceof Error && error.message === "Too many open terminals")
+                ) {
+                  throw new TerminalSpawnUnknownError(id);
+                }
                 throw error;
-              // A lost RPC reply does not mean the installer failed to start.
-              // Look up this terminal only. Never replay its scripts locally.
-              const observed = await client.list().catch(() => []);
-              const original = observed.find((item) => item.info.id === id);
-              if (!original) throw new TerminalSpawnUnknownError(id);
-              return original;
+              }
+              return created;
             });
           term.holderPid = snapshot.pid;
           // Preserve exit state if an immediate exit event arrived in-flight while awaiting spawn RPC.
@@ -894,9 +884,10 @@ export class Terminals {
           spawnedViaHolder = true;
         } catch (err) {
           if (err instanceof TerminalSpawnUnknownError) throw err;
+          signal?.throwIfAborted();
           term.heldByHolder = false;
           const reason = err instanceof Error ? err.message : String(err);
-          if (reason === "Too many open terminals") {
+          if (requested || reason === "Too many open terminals") {
             throw new TerminalUnavailableError(reason);
           }
           if (this.holderFallbackReason !== reason) {
@@ -916,6 +907,7 @@ export class Terminals {
       this.close(id);
       signal.throwIfAborted();
     }
+    if (options.createRequestId) term.info.createRequestId = options.createRequestId;
     const snap = this.snapshotInfo(term);
     this.emitChange({ kind: "upserted", terminal: snap });
     return snap;
@@ -994,7 +986,14 @@ export class Terminals {
           this.clearBackpressure(term);
           term.scrollback.reset();
           term.holderPid = snapshot.pid;
-          term.info = { ...snapshot.info, cursor: Math.max(term.scrollback.cursor, snapshot.cursor) };
+          // Older Holders echo the original info without advancing the generation.
+          term.info = {
+            ...snapshot.info,
+            generation: Math.max(snapshot.info.generation ?? 0, (term.info.generation ?? 0) + 1),
+            cursor: snapshot.cursor,
+            oscTitle: null,
+            activity: null,
+          };
           const snap = this.snapshotInfo(term);
           this.emitChange({ kind: "upserted", terminal: snap });
           return snap;
@@ -1024,6 +1023,13 @@ export class Terminals {
     this.clearBackpressure(term);
     term.scrollback.reset();
     await this.spawnPtyInto(term, term.cwd, cols, rows, nextCmd);
+    term.info = {
+      ...term.info,
+      generation: (term.info.generation ?? 0) + 1,
+      oscTitle: null,
+      activity: null,
+      cursor: 0,
+    };
     const snap = this.snapshotInfo(term);
     this.emitChange({ kind: "upserted", terminal: snap });
     return snap;
@@ -1141,16 +1147,7 @@ export class Terminals {
       return this.holderClient?.signal(id, signal) ?? false;
     }
     if (!term.pty) return false;
-    if (signal === "SIGINT") {
-      term.pty.write("\x03");
-      return true;
-    }
-    try {
-      term.pty.kill(signal);
-      return true;
-    } catch {
-      return false;
-    }
+    return signalPty(term.pty, signal);
   }
 
   readBuffer(
@@ -1214,15 +1211,16 @@ export class Terminals {
   }
 
   /** Replays query-sanitized scrollback (+ mode rehydration on full attach), then streams live output. */
-  attach(id: string, l: Listener, options: { since?: number } = {}): () => void {
+  attach(id: string, l: Listener, options: { since?: number; replayChunkChars?: number } = {}): () => void {
     const t = this.terms.get(id);
     if (!t) throw new Error("terminal not found");
     this.flushPendingOutput(t);
-    const replay = t.scrollback.readReplay(options.since);
-    const combined = replay.rehydratePrefix ? `${replay.rehydratePrefix}${replay.data}` : replay.data;
-    if (combined) l({ type: "data", data: combined, cursor: replay.cursor });
+    const cursor = t.scrollback.cursor;
+    for (const chunk of t.scrollback.replayChunks(options.replayChunkChars ?? Infinity, options.since)) {
+      l({ type: "data", ...chunk });
+    }
     if (t.info.running) t.listeners.add(l);
-    else l({ type: "exit", exitCode: t.info.exitCode, cursor: replay.cursor });
+    else l({ type: "exit", exitCode: t.info.exitCode, cursor });
     return () => t.listeners.delete(l);
   }
 

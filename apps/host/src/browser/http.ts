@@ -5,9 +5,10 @@ import {
   BrowserAppearanceOverride,
   BrowserBackendKind,
   BrowserBatchStep,
+  BrowserControlReceipt,
   BrowserCustomViewport,
   BrowserHandoffKind,
-  BrowserRawInputAction,
+  BrowserStreamInput,
   BrowserViewportPreset,
   BrowserWaitInput,
   type CompanionTokenPrincipal,
@@ -18,6 +19,7 @@ import { type Context, Hono } from "hono";
 import { bodyLimit } from "hono/body-limit";
 import { z } from "zod";
 import type { AgentPrincipal } from "../application/agents/access.ts";
+import { relayBudgetSignal } from "../connections/relay-regions.ts";
 import type { HostInstance } from "../host.ts";
 import { type BrowserActor, BrowserError } from "./coordinator.ts";
 
@@ -53,6 +55,11 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): { [K in keyo
 
 const CONTROL_BODY_BYTES = 128 * 1024;
 const EVAL_BODY_BYTES = 256 * 1024;
+
+const controlReceipt = (body: unknown) => {
+  if (!body || typeof body !== "object" || !("receipt" in body)) return;
+  return BrowserControlReceipt.safeParse(body.receipt).data;
+};
 
 const OpenBrowserSessionBody = z
   .object({
@@ -286,9 +293,15 @@ export function browserHttpRoutes(host: HostInstance, relay = false): Hono<Brows
   });
 
   app.post("/sessions/:id/input", limitBody(CONTROL_BODY_BYTES), async (c) => {
-    const parsed = BrowserRawInputAction.safeParse(await c.req.json().catch(() => null));
+    const body: unknown = await c.req.json().catch(() => null);
+    const parsed = BrowserStreamInput.safeParse(body);
     if (!parsed.success) return fail(c, 400, "bad_request", "Invalid browser raw input payload");
-    return c.json(await browser.dispatchRawInput(c.req.param("id"), parsed.data, actorFrom(c), c.req.raw.signal));
+    const actor = actorFrom(c);
+    const sid = c.req.param("id");
+    const result = await browser.dispatchRawInput(sid, parsed.data, actor, c.req.raw.signal);
+    const receipt = parsed.data.kind !== "wheel_position" && controlReceipt(body);
+    if (receipt) browser.confirmControl(sid, actor, receipt, result);
+    return c.json(result);
   });
 
   app.post("/sessions/:id/eval", limitBody(EVAL_BODY_BYTES), async (c) => {
@@ -361,19 +374,21 @@ export function browserHttpRoutes(host: HostInstance, relay = false): Hono<Brows
       qualityParsed !== undefined && Number.isFinite(qualityParsed)
         ? Math.max(30, Math.min(95, qualityParsed))
         : undefined;
-    return c.json(
-      await browser.screenshot(
-        c.req.param("id"),
-        {
-          format,
-          fullPage,
-          ...(settleMs !== undefined ? { settleMs } : {}),
-          ...(quality !== undefined ? { quality } : {}),
-        },
-        actorFrom(c),
-        c.req.raw.signal,
-      ),
+    const actor = actorFrom(c);
+    const shot = await browser.screenshot(
+      c.req.param("id"),
+      {
+        format,
+        fullPage,
+        ...(settleMs !== undefined ? { settleMs } : {}),
+        ...(quality !== undefined ? { quality } : {}),
+      },
+      actor,
+      c.req.raw.signal,
     );
+    // Older Hosts deny direct stream-http. Advertise support on the first
+    // authenticated preview so a new client never needs to guess about a 403.
+    return c.json(!relay && actor.kind === "device" && actor.deviceGrant ? { ...shot, streamHttp: true } : shot);
   });
 
   app.post("/sessions/:id/wait", limitBody(CONTROL_BODY_BYTES), async (c) => {
@@ -382,8 +397,12 @@ export function browserHttpRoutes(host: HostInstance, relay = false): Hono<Brows
     return c.json(await browser.waitFor(c.req.param("id"), parsed.data, actorFrom(c), c.req.raw.signal));
   });
 
-  app.post("/sessions/:id/lease", (c) => {
-    return c.json(browser.takeControl(c.req.param("id"), actorFrom(c)), 201);
+  app.post("/sessions/:id/lease", limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const receipt = controlReceipt(await c.req.json().catch(() => null));
+    const actor = actorFrom(c);
+    const lease = browser.takeControl(c.req.param("id"), actor);
+    if (receipt) browser.confirmControl(lease.sessionId, actor, receipt, lease);
+    return c.json(lease, 201);
   });
 
   app.post("/sessions/:id/lease/:leaseId/renew", (c) => {
@@ -415,17 +434,20 @@ export function browserHttpRoutes(host: HostInstance, relay = false): Hono<Brows
   app.get("/sessions/:id/stream-http", async (c) => {
     const actor = actorFrom(c);
     const grant = actor.deviceGrant;
-    if (!relay || actor.kind !== "device" || !grant) {
-      return fail(c, 403, "forbidden", "Browser relay streaming requires a paired device");
+    if (actor.kind !== "device" || !grant) {
+      return fail(c, 403, "forbidden", "Browser HTTP streaming requires a paired device");
     }
-    const allowed = () => !host.remoteAccess.isFreeRelayTier();
+    const allowed = () => !relay || !host.remoteAccess.isFreeRelayTier(c.req.raw);
     c.header("cache-control", "no-store");
     if (!allowed() || c.req.method === "HEAD") return c.body(null, 204);
     const revoked = new AbortController();
     const release = host.devices.watch(grant, () => revoked.abort());
-    const signal = AbortSignal.any([c.req.raw.signal, revoked.signal]);
+    // A stalled pull may never call allowed() again. Release the capture
+    // on a policy change even when the viewer has no receive credit.
+    const budget = relay ? relayBudgetSignal(c.req.raw) : undefined;
+    const signal = AbortSignal.any([c.req.raw.signal, revoked.signal, ...(budget ? [budget] : [])]);
     try {
-      const stream = await browser.openRelayStream(c.req.param("id"), actor, signal, allowed, release);
+      const stream = await browser.openHttpStream(c.req.param("id"), actor, signal, allowed, release, relay);
       if (!stream) {
         release();
         return c.body(null, 204);

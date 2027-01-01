@@ -1,12 +1,15 @@
 // Web/H5 entry: mounts either the same-origin Host Workbench OR the zero-install Remote Relay Workbench
 // when served from a Relay server (`<meta name="ramulus-web-mode" content="remote">`) or opened via `/invite#<payload>`.
 import {
-  consumePendingOAuthPkce,
+  cloudLoginKey,
   createCloudClient,
   createHostClient,
   createHostStore,
   inferDirectRouteKind,
+  loadStoredCloudSession,
   saveStoredCloudSession,
+  scheduleBackgroundSuspend,
+  withCloudStorageWrite,
 } from "@ramulus/client";
 import { loadCatalog, resolveSavedLocale } from "@ramulus/i18n/runtime";
 import {
@@ -17,13 +20,12 @@ import {
   webPlatform,
 } from "@ramulus/workbench-ui";
 import "@ramulus/workbench-ui/styles.css";
+import { readCloudAuthCallback } from "./cloud-auth-callback.ts";
 import { applyDevBootParams } from "./dev-boot-params.ts";
 import { createWebAppInstallation } from "./install.ts";
 import { pairedCache } from "./paired-cache.ts";
 import { createWebUpdates, documentRelease } from "./updates.ts";
 import { detectWebRemoteMode } from "./web-launch.ts";
-
-const BACKGROUND_SUSPEND_MS = 25_000;
 
 const webUpdates =
   import.meta.env.PROD && window.isSecureContext && "serviceWorker" in navigator
@@ -131,11 +133,7 @@ function handleCloudAuthLocationOnBoot(): boolean {
   if (typeof location === "undefined") return false;
   const pathname = location.pathname.replace(/\/+$/, "") || "/";
   if (pathname === "/auth/callback") {
-    const params = new URLSearchParams(location.search);
-    const code = params.get("code")?.trim() ?? "";
-    const state = params.get("state")?.trim() ?? "";
-    const linked = params.get("linked")?.trim() ?? "";
-    const error = params.get("error")?.trim() ?? "";
+    const result = readCloudAuthCallback(new URL(location.href));
     try {
       history.replaceState(null, "", "/");
     } catch {
@@ -146,7 +144,8 @@ function handleCloudAuthLocationOnBoot(): boolean {
     } catch {
       // Ignore storage restrictions
     }
-    if (linked) {
+    if (result.kind === "linked") {
+      const { linked } = result;
       try {
         sessionStorage.setItem("ramulus.cloud.authLinked", linked);
       } catch {
@@ -155,7 +154,8 @@ function handleCloudAuthLocationOnBoot(): boolean {
       window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { linked } }));
       return true;
     }
-    if (error) {
+    if (result.kind === "error") {
+      const { error } = result;
       try {
         sessionStorage.setItem("ramulus.cloud.authError", error);
       } catch {
@@ -164,45 +164,39 @@ function handleCloudAuthLocationOnBoot(): boolean {
       window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { error } }));
       return true;
     }
-    if (code) {
-      const pkce = consumePendingOAuthPkce(state || null);
-      if (pkce) {
-        const client = createCloudClient();
-        void client
-          .exchangeOAuthCode({
-            code,
-            codeVerifier: pkce.codeVerifier,
-            redirectUri: pkce.redirectUri,
-            deviceName: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 60) : "Ramulus Web",
-          })
-          .then((session) => {
-            saveStoredCloudSession(session);
-            try {
-              sessionStorage.setItem("ramulus.cloud.authSignedIn", "1");
-            } catch {
-              // Ignore storage restrictions
-            }
-            window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { session } }));
-          })
-          .catch((err) => {
-            const message = err instanceof Error ? err.message : String(err);
-            try {
-              sessionStorage.setItem("ramulus.cloud.authError", message);
-            } catch {
-              // Ignore storage restrictions
-            }
-            window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { error: message } }));
-          });
-      } else {
-        const message = "Sign-in session expired or could not be verified. Please try signing in again.";
+    const { pkce, code } = result;
+    const priorLogin = cloudLoginKey(loadStoredCloudSession());
+    const client = createCloudClient(pkce.controlPlaneUrl ? { controlPlaneUrl: pkce.controlPlaneUrl } : {});
+    void client
+      .exchangeOAuthCode({
+        code,
+        codeVerifier: pkce.codeVerifier,
+        redirectUri: pkce.redirectUri,
+        deviceName: typeof navigator !== "undefined" ? navigator.userAgent.slice(0, 60) : "Ramulus Web",
+      })
+      .then(async (session) => {
+        const installed = await withCloudStorageWrite("ramulus.cloud.login", () => {
+          if (priorLogin !== cloudLoginKey(loadStoredCloudSession())) return false;
+          saveStoredCloudSession({ ...session, controlPlaneUrl: client.controlPlaneUrl });
+          return true;
+        });
+        if (!installed) return;
+        try {
+          sessionStorage.setItem("ramulus.cloud.authSignedIn", "1");
+        } catch {
+          // Ignore storage restrictions
+        }
+        window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { session } }));
+      })
+      .catch((err) => {
+        const message = err instanceof Error ? err.message : String(err);
         try {
           sessionStorage.setItem("ramulus.cloud.authError", message);
         } catch {
           // Ignore storage restrictions
         }
         window.dispatchEvent(new CustomEvent("ramulus:cloud-auth-updated", { detail: { error: message } }));
-      }
-    }
+      });
     return true;
   }
   if (pathname === "/device") {
@@ -250,6 +244,12 @@ function startWebWorkbench(
   const webRelease = documentRelease();
   const platform = {
     ...webPlatform(),
+    ...(!remoteMode.remote
+      ? {
+          createPluginPageWorker: () =>
+            new Worker(new URL("./plugin-page.worker.ts", import.meta.url), { type: "module" }),
+        }
+      : {}),
     ...(webRelease ? { webRelease } : {}),
     ...(webUpdates ? { webUpdates: webUpdates.updates } : {}),
   };
@@ -312,27 +312,24 @@ function startWebWorkbench(
     };
     window.addEventListener("online", onOnline);
 
-    // On non-loopback Web/H5 (e.g. Tailscale / LAN / custom HTTPS on mobile browsers), softly suspend idle
-    // background SSE streams after 25s and resume cleanly from the last durable cursor on foreground return.
+    // Keep a running conversation connected longer than an idle tab.
     const isRemoteOrigin = inferDirectRouteKind("") !== null;
-    let suspendTimer: ReturnType<typeof setTimeout> | null = null;
+    let cancelSuspend: (() => void) | undefined;
     let suspended = false;
     const onVisibilityChange = () => {
       if (!isRemoteOrigin || pairCodeFromLocation(location)) return;
       if (document.visibilityState === "hidden") {
-        if (suspendTimer !== null) clearTimeout(suspendTimer);
-        suspendTimer = setTimeout(() => {
-          suspendTimer = null;
+        cancelSuspend?.();
+        cancelSuspend = scheduleBackgroundSuspend(store, () => {
+          cancelSuspend = undefined;
           if (!disposed && document.visibilityState === "hidden") {
             suspended = true;
             store.suspend?.();
           }
-        }, BACKGROUND_SUSPEND_MS);
+        });
       } else if (document.visibilityState === "visible") {
-        if (suspendTimer !== null) {
-          clearTimeout(suspendTimer);
-          suspendTimer = null;
-        }
+        cancelSuspend?.();
+        cancelSuspend = undefined;
         if (suspended) {
           suspended = false;
           store.resume?.();
@@ -356,10 +353,8 @@ function startWebWorkbench(
         return;
       }
       disposed = true;
-      if (suspendTimer !== null) {
-        clearTimeout(suspendTimer);
-        suspendTimer = null;
-      }
+      cancelSuspend?.();
+      cancelSuspend = undefined;
       window.removeEventListener("online", onOnline);
       window.removeEventListener("pageshow", onPageShow);
       document.removeEventListener("visibilitychange", onVisibilityChange);

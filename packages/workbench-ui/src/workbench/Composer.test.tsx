@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+
 import { CommandOutcomeUnknownError, createHostStore } from "@ramulus/client";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { createRef } from "react";
@@ -7,6 +8,8 @@ import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
+import { selectWorktrees } from "../shell/navigation.test-support.ts";
+import { draftBlobStore } from "../state/draft-store.ts";
 import { outboxStore } from "../state/outbox-store.ts";
 import { isMacPlatform } from "../state/shortcuts.ts";
 import { Workbench } from "../Workbench.tsx";
@@ -23,8 +26,8 @@ afterEach(() => {
 
 function pressEffort(input: HTMLElement, overrides: KeyboardEventInit = {}, altGraph = false) {
   const event = new KeyboardEvent("keydown", {
-    key: "e",
-    code: "KeyE",
+    key: "ArrowUp",
+    code: "ArrowUp",
     altKey: true,
     metaKey: isMacPlatform(),
     ctrlKey: !isMacPlatform(),
@@ -99,6 +102,35 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(onChange.mock.calls.at(-1)?.[0]).toContain("\n第一行\n第二行。");
     ref.current?.insertToken({ kind: "file", ref: "src/a.ts", label: "alias", token: "@src/a.ts" });
     expect(ref.current!.getTokens()).toEqual([{ kind: "file", ref: "src/a.ts", label: "alias" }]);
+  });
+
+  it("reports each caret edit once and keeps paths, mixed symbols and repeated trigger rules intact", () => {
+    const ref = createRef<ComposerEditorHandle>();
+    const onTriggerChange = vi.fn();
+    render(
+      <ComposerEditor
+        ref={ref}
+        value=""
+        placeholder="Type..."
+        ariaLabel="Editor"
+        onChange={() => {}}
+        onTriggerChange={onTriggerChange}
+      />,
+    );
+    for (const [text, expected] of [
+      ["看看 @src/a", { kind: "@", query: "src/a", atStart: false }],
+      ["@b", null],
+      [" /review", { kind: "/", query: "review" }],
+      ["/next", null],
+      [" #diff", { kind: "#", query: "diff" }],
+      [" ##", null],
+      ["\n~~~\n@hidden", null],
+    ] as const) {
+      onTriggerChange.mockClear();
+      ref.current!.insertText(text);
+      expect(onTriggerChange).toHaveBeenCalledTimes(1);
+      expect(onTriggerChange).toHaveBeenCalledWith(expected ? expect.objectContaining(expected) : null);
+    }
   });
 
   it("inserts atomic InlineToken chips, serializes losslessly, and deletes atomically on Backspace", () => {
@@ -191,6 +223,75 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(miss).toBe(-1);
   });
 
+  it("folds tablet web replies when the pane is short and keeps the same editor while it grows", async () => {
+    const ua = vi.spyOn(navigator, "userAgent", "get").mockReturnValue("iPad");
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      const input = await screen.findByRole("textbox", { name: "消息输入" });
+      const composer = input.closest<HTMLElement>(".composer")!;
+      const pane = composer.closest<HTMLElement>(".pane-body")!;
+      const app = composer.closest<HTMLElement>(".app")!;
+      Object.defineProperty(composer, "clientWidth", { configurable: true, value: 670 });
+      Object.defineProperty(pane, "clientHeight", { configurable: true, value: 523 });
+      app.dataset.tier = "medium-dock";
+      await waitFor(() => expect(composer.dataset.compact).toBe("auto"));
+      act(() => input.focus());
+      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "保留草稿" }));
+      expect(composer.dataset.expanded).toBe("true");
+
+      Object.defineProperty(pane, "clientHeight", { configurable: true, value: 980 });
+      app.dataset.tier = "medium-sheet";
+      await waitFor(() => expect(composer.dataset.compact).toBe("off"));
+      expect(document.activeElement).toBe(input);
+      expect(input.textContent).toBe("保留草稿");
+    } finally {
+      cleanup();
+      store.stop();
+      client.dispose();
+      ua.mockRestore();
+    }
+  });
+
+  it("keeps the expanded counter and preview in sync with the current draft while typing", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    try {
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      const input = await screen.findByRole("textbox", { name: "消息输入" });
+      const composer = input.closest<HTMLElement>(".composer")!;
+      const write = (detail: string) => fireEvent(input, new CustomEvent("ramulus:set-value", { detail }));
+      write("one\ntwo\nthree\nfour");
+      fireEvent.click(within(composer).getByRole("button", { name: "展开编辑区" }));
+      const preview = within(composer).getByRole("button", { name: "预览" }) as HTMLButtonElement;
+      const meta = composer.querySelector(".composer-mode-meta")!;
+      const previous = meta.textContent;
+      const pickers = composer.querySelectorAll('input[type="file"]');
+      expect(pickers).toHaveLength(3);
+      const changes = new MutationObserver(vi.fn());
+      for (const picker of pickers) changes.observe(picker, { attributeFilter: ["name", "type"] });
+      write("  ");
+      expect(preview.disabled).toBe(true);
+      write("**latest**\nsecond");
+      expect(preview.disabled).toBe(false);
+      expect(meta.textContent).not.toBe(previous);
+      fireEvent.click(preview);
+      expect(composer.querySelector(".composer-preview-pane strong")?.textContent).toBe("latest");
+      fireEvent.click(within(composer).getByRole("button", { name: "编辑" }));
+      expect(input.textContent).toContain("**latest**");
+      expect(changes.takeRecords()).toHaveLength(0);
+      changes.disconnect();
+      const retained = composer.querySelectorAll('input[type="file"]');
+      for (const [index, picker] of pickers.entries()) expect(retained[index]).toBe(picker);
+    } finally {
+      cleanup();
+      store.stop();
+      client.dispose();
+    }
+  });
+
   it("opens a compact draft without leaving the message being read", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
@@ -272,7 +373,10 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       await waitFor(() => expect(composer.querySelector(".send-alt")).toBeTruthy());
       expect(composer.querySelector(".composer-live-btn")).toBeNull();
       fireEvent.click(composer.querySelector<HTMLButtonElement>("[data-composer-add]")!);
+      fireEvent.click(await screen.findByRole("menuitem", { name: "工具与命令" }));
       expect(await screen.findByRole("menuitem", { name: "实时协同" })).toBeTruthy();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.getByRole("menuitem", { name: "工具与命令" })).toBeTruthy();
       fireEvent.keyDown(document, { key: "Escape" });
       expect(composer.querySelector(".cbar > .r .voice-btn")).toBeTruthy();
       expect(composer.querySelectorAll(".voice-btn")).toHaveLength(1);
@@ -321,13 +425,21 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       expect(document.querySelector(".composer .stopb")).not.toBeNull();
     });
 
+    // Plain edits do not change the toolbar. Queue must still read the newest
+    // draft, including changes made after the send button became available.
+    const attributes = new MutationObserver(() => {});
+    attributes.observe(input, { attributes: true, attributeFilter: ["data-empty"] });
+    fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "追加检查一下图片灯箱和置顶状态" }));
+    expect(attributes.takeRecords()).toHaveLength(0);
+    attributes.disconnect();
+
     // Submitting 3 follow-ups via the Queue button renders all 3 rows directly in the cap (no header or collapse bar)
     fireEvent.click(document.querySelector(".composer .send-alt[data-how='queue']")!);
     await waitFor(() => {
       const dock = document.querySelector(".queue-dock");
       expect(dock).not.toBeNull();
       expect(dock?.querySelector(".queue-head")).toBeNull();
-      expect(dock?.textContent).toContain("追加检查一下图片灯箱");
+      expect(dock?.textContent).toContain("追加检查一下图片灯箱和置顶状态");
     });
 
     fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "第二条待发送指令" }));
@@ -370,6 +482,35 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(I18nProvider).toBeDefined();
   });
 
+  it("inserts multiline text once and keeps the next keystroke after the last blank line", () => {
+    const ref = createRef<ComposerEditorHandle>();
+    const onChange = vi.fn();
+    const { container } = render(
+      <ComposerEditor ref={ref} value="" placeholder="Type..." ariaLabel="Editor" onChange={onChange} />,
+    );
+    const input = container.querySelector(".composer-editor")!;
+    act(() => ref.current!.insertText("prefix"));
+    onChange.mockClear();
+    const insert = (isComposing: boolean) =>
+      new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        inputType: "insertText",
+        isComposing,
+        data: "\r\n**body**\n\n",
+      });
+    expect(fireEvent(input, insert(true))).toBe(true);
+    expect(onChange).not.toHaveBeenCalled();
+    expect(fireEvent(input, insert(false))).toBe(false);
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(onChange).toHaveBeenLastCalledWith("prefix\n**body**\n\n", []);
+    act(() => ref.current!.insertText("尾行"));
+    expect(onChange).toHaveBeenLastCalledWith("prefix\n**body**\n\n尾行", []);
+    expect(container.querySelector(".cm-bold")?.textContent).toBe("body");
+    act(() => ref.current!.insertText("X\nY", { from: 3, to: 5 }));
+    expect(onChange).toHaveBeenLastCalledWith("prX\nYix\n**body**\n\n尾行", []);
+  });
+
   it("insertText preserves TypeScript generics, JSX tags, and newlines verbatim without HTML parsing", () => {
     const ref = createRef<ComposerEditorHandle>();
     const onChange = vi.fn();
@@ -382,7 +523,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(onChange).toHaveBeenLastCalledWith(rawCode, []);
   });
 
-  it("renders compact headerless QueueDock with [↑][✎][×] icons, optimistic immediate send, inline edit & ContextRing popover", async () => {
+  it("renders compact headerless QueueDock with [↑][✎][×] icons, optimistic immediate send, rich edit & ContextRing popover", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
     render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
@@ -418,13 +559,13 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     expect(sendBtn.classList.contains("ibtn")).toBe(true);
     expect(sendBtn.textContent?.trim()).toBe("");
 
-    // Entering inline edit hides row actions (no duplicate Withdraw X next to Cancel X) and preserves edit focus
-    const editBtn = actButtons[1]!;
-    fireEvent.click(editBtn);
-    await waitFor(() => expect(document.querySelector(".queue-dock .q-inline-input")).not.toBeNull());
-    expect(document.querySelector(".queue-dock .q-acts")).toBeNull();
-    fireEvent.click(document.querySelector(".queue-dock .q-inline-cancel")!);
-    await waitFor(() => expect(document.querySelector(".queue-dock .q-inline-input")).toBeNull());
+    // A short message opens the same editor as a multi-line one.
+    fireEvent.click(actButtons[1]!);
+    await waitFor(() =>
+      expect(document.querySelector(".queue-editor .composer-editor")?.textContent).toContain("先检查上下文压缩入口"),
+    );
+    fireEvent.click(document.querySelector(".queue-edit-footer .ghost")!);
+    await waitFor(() => expect(document.querySelector(".queue-editor")).toBeNull());
     expect(document.querySelector(".queue-dock .q-acts")).not.toBeNull();
 
     // Click per-row ↑ send button -> immediately shows optimistic user bubble and removes item from queue
@@ -750,6 +891,39 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     client.dispose();
   });
 
+  it.each([true, false])("only probes large images before a remote upload (local = %s)", async (local) => {
+    vi.stubGlobal(
+      "createImageBitmap",
+      vi.fn(async () => ({ width: 100, height: 100, close: vi.fn() })),
+    );
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const probe = vi.spyOn(client, "checkAttachmentByHash").mockResolvedValue(null);
+    const upload = vi.spyOn(client, "uploadAttachment");
+    const store = createHostStore(client);
+    vi.spyOn(store, "isLocalResource").mockReturnValue(local);
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      const composer = '.composer[data-target="agent:a-wiki"]';
+      await waitFor(() => expect(document.querySelector(composer)).not.toBeNull());
+      const picker = document.querySelector<HTMLInputElement>(`${composer} input[accept="image/*"][multiple]`)!;
+      const image = new File([new Uint8Array(4 * 1024 * 1024 + 1)], "large.png", { type: "image/png" });
+      Object.defineProperty(picker, "files", { value: [image], configurable: true });
+      fireEvent.change(picker);
+      await waitFor(
+        () => expect(document.querySelector(`${composer} .draft-material[data-status="ready"]`)).toBeTruthy(),
+        { timeout: 10_000 },
+      );
+      expect(probe).toHaveBeenCalledTimes(local ? 0 : 1);
+      expect(upload).toHaveBeenCalledTimes(1);
+      expect(upload.mock.calls[0]![1].data).toBe(image);
+    } finally {
+      view.unmount();
+      client.dispose();
+    }
+  });
+
   it("limits multi-file uploads and resumes only the remaining draft after closing and reopening a conversation", async () => {
     localStorage.clear();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -789,6 +963,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     };
     try {
       await waitFor(() => expect(store.getState().connection).toBe("live"));
+      await selectWorktrees();
       await open();
       const picker = document.querySelector<HTMLInputElement>(`${composer} input[type="file"]:not([accept])`)!;
       const files = Array.from({ length: 7 }, (_, i) => new File([`body-${i}`], `${i}.txt`, { type: "text/plain" }));
@@ -867,7 +1042,7 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     }
   });
 
-  it("opens conversation skills from Add without a separate toolbar button", async () => {
+  it("opens conversation skills through Tools & commands without a separate toolbar button", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
@@ -877,8 +1052,12 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       expect(document.querySelector('.cbar [data-ic="puzzle"]')).toBeNull();
       fireEvent.click(add);
       const menu = await screen.findByRole("menu");
+      const tools = within(menu).getByRole("menuitem", { name: "工具与命令" });
+      fireEvent.keyDown(menu.querySelector(".att-view")!, { key: "End" });
+      expect(document.activeElement).toBe(tools);
+      fireEvent.keyDown(tools, { key: "ArrowRight" });
       const item = await within(menu).findByRole("menuitem", { name: "内置能力 Skill" });
-      fireEvent.keyDown(item, { key: "End" });
+      item.focus();
       expect(document.activeElement).toBe(item);
       fireEvent.keyDown(item, { key: "Enter" });
       const picker = await screen.findByRole("dialog", {}, { timeout: 5000 });
@@ -983,8 +1162,12 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
   it("checks the original queued command after an uncertain send without dispatching other items", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const send = vi.spyOn(client, "command");
-    const lookup = vi.fn<NonNullable<typeof client.getReceipt>>().mockResolvedValue(null);
-    client.getReceipt = lookup;
+    const lookup = vi.fn<NonNullable<typeof client.recoverSubmission>>().mockResolvedValue(null);
+    client.getReceipt = vi.fn(async () => null);
+    client.recoverSubmission = lookup;
+    const upload = vi.spyOn(client, "uploadAttachment");
+    const blobKey = "queued-attachment";
+    await draftBlobStore.put("agent:a-wiki", blobKey, new Blob(["queued"]));
     const store = createHostStore(client, { reconnectDelayMs: 25 });
     const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
     try {
@@ -993,7 +1176,19 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
       act(() => {
         for (const id of ["c-old-first", "c-old-second"]) {
-          outboxStore.getState().enqueue({ id, text: id, agentId: "a-wiki", mentions: [] });
+          outboxStore.getState().enqueue({
+            id,
+            text: id,
+            agentId: "a-wiki",
+            mentions: [],
+            ...(id === "c-old-first"
+              ? {
+                  pendingBlobs: [
+                    { blobKey, workspaceId: "w-main", kind: "file" as const, name: "queued.txt", mime: "text/plain" },
+                  ],
+                }
+              : {}),
+          });
         }
       });
       const row = (await screen.findByText("c-old-first")).closest<HTMLElement>(".outbox-row")!;
@@ -1002,7 +1197,10 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       fireEvent.click(await within(row).findByText("检查回执"));
       expect(await within(row).findByText("尚未找到原请求回执。")).toBeTruthy();
       expect(lookup).toHaveBeenCalledTimes(1);
-      expect(lookup.mock.calls[0]?.[0]).toBe("c-old-first");
+      const sent = send.mock.calls.find(([type]) => type === "agent.send")!;
+      expect(sent[1]).toMatchObject({ attachments: [expect.objectContaining({ name: "queued.txt" })] });
+      const original = { type: sent[0], ...sent[1], commandId: sent[2] };
+      expect(lookup.mock.calls[0]?.[0]).toEqual(original);
       expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(1);
       expect(
         outboxStore
@@ -1019,7 +1217,9 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       });
       fireEvent.click(within(row).getByText("检查回执"));
       await waitFor(() => expect(screen.queryByText("c-old-first")).toBeNull());
-      expect(lookup.mock.calls.map(([id]) => id)).toEqual(["c-old-first", "c-old-first"]);
+      expect(lookup.mock.calls.map(([command]) => command)).toEqual([original, original]);
+      expect(client.getReceipt).not.toHaveBeenCalled();
+      expect(upload).toHaveBeenCalledTimes(1);
       expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(1);
       expect(
         outboxStore
@@ -1029,6 +1229,88 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       ).toEqual(["c-old-second"]);
     } finally {
       view.unmount();
+      await draftBlobStore.remove(blobKey);
+      outboxStore.getState().clearAll();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("never adopts today's authorization on a second check of an unscoped legacy delivery", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const send = vi.spyOn(client, "command");
+    const lookup = vi.fn<NonNullable<typeof client.recoverSubmission>>().mockResolvedValue(null);
+    client.recoverSubmission = lookup;
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    const target = "a-wiki",
+      id = "c-legacy-unscoped";
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
+      act(() => {
+        const box = outboxStore.getState();
+        box.enqueue({ agentId: target, id, text: id, mentions: [] });
+        box.setMessageStatus(target, id, "unconfirmed");
+      });
+      for (let i = 0; i < 2; i++) {
+        const row = (await screen.findByText(id)).closest<HTMLElement>(".outbox-row")!;
+        fireEvent.click(await within(row).findByText("检查回执"));
+        await waitFor(() => expect(outboxStore.getState().listForAgent(target)[0]?.error).toBeTruthy());
+        const saved = outboxStore.getState().listForAgent(target)[0];
+        expect(saved?.status).toBe("unconfirmed");
+        expect(saved?.scopeKey).toBeUndefined();
+      }
+      expect(lookup).not.toHaveBeenCalled();
+      expect(send.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(0);
+    } finally {
+      view.unmount();
+      outboxStore.getState().clearAll();
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("stops a queued attachment before any lookup or upload when the last file belongs to a different workspace", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const command = vi.spyOn(client, "command");
+    const upload = vi.spyOn(client, "uploadAttachment");
+    client.checkAttachmentByHash = vi.fn(async () => null);
+    const store = createHostStore(client, { reconnectDelayMs: 25 });
+    const view = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    const target = "a-wiki",
+      blobKey = "controlled-local-file",
+      text = "mixed upload";
+    try {
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+      await waitFor(() => expect(document.querySelector('.composer[data-target="agent:a-wiki"]')).not.toBeNull());
+      await draftBlobStore.put("agent:a-wiki", blobKey, new Blob(["file"]));
+      act(() => {
+        outboxStore.getState().enqueue({
+          agentId: target,
+          text,
+          mentions: [],
+          pendingBlobs: ["w-main", "other~w-main"].map((workspaceId) => ({
+            workspaceId,
+            blobKey,
+            kind: "file",
+            name: "local.txt",
+            mime: "text/plain",
+            sha256: "b".repeat(64),
+          })),
+        });
+      });
+      const row = (await screen.findByText(text)).closest<HTMLElement>(".outbox-row")!;
+      fireEvent.click(within(row).getByText("发送"));
+      await waitFor(() => expect(outboxStore.getState().listForAgent(target)[0]?.status).toBe("failed"));
+      expect(client.checkAttachmentByHash).not.toHaveBeenCalled();
+      expect(upload).not.toHaveBeenCalled();
+      expect(command.mock.calls.filter(([type]) => type === "agent.send")).toHaveLength(0);
+    } finally {
+      view.unmount();
+      await draftBlobStore.remove(blobKey);
       outboxStore.getState().clearAll();
       store.stop();
       client.dispose();
@@ -1071,6 +1353,20 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     }
   });
 
+  it("keeps an empty idle composer compact while reconnecting", async () => {
+    const store = createHostStore(createFixtureClient({ script: false, latencyMs: 0 }));
+    render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    fireEvent.click(await screen.findByText("复核主题预设对比度", { selector: ".row-pill .t" }));
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    const selector = '.composer[data-target="agent:a-theme"]';
+    await waitFor(() => expect(document.querySelector(selector)).not.toBeNull());
+    act(() => store.stop());
+    await waitFor(() => expect(store.getState().connection).not.toBe("live"));
+    const composer = document.querySelector(selector)!;
+    expect(composer.querySelector(".send.is-preparing")).toBeNull();
+    expect(composer.querySelector<HTMLButtonElement>(".send.morph")?.disabled).toBe(true);
+  });
+
   it("keeps the same draft and editor across a pause without queueing or replaying Enter", async () => {
     outboxStore.getState().clearAll();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -1089,6 +1385,8 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
 
     const composer = document.querySelector<HTMLElement>('.composer[data-target="agent:a-wiki"]')!;
     const input = composer.querySelector<HTMLElement>(".composer-editor")!;
+    expect(composer.querySelector(".send.is-preparing")).toBeNull();
+    expect(composer.querySelector<HTMLButtonElement>(".stopb")?.disabled).toBe(true);
     input.focus();
     fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "等恢复后再发" }));
     fireEvent.keyDown(input, { key: "Enter", code: "Enter" });
@@ -1334,35 +1632,42 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     }
   });
 
-  it("cycles only the focused composer's effort, preserving draft text and ignoring repeat and IME", async () => {
+  it("steps reasoning effort within bounds without disturbing a long draft or Shift selection", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     const command = vi.spyOn(client, "command");
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
-      await waitFor(() => expect(store.getState().connection).toBe("live"));
       fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
       const input = await screen.findByRole("textbox", { name: "消息输入" });
-      const tier = () => input.closest(".composer")?.querySelector(".chip.model")?.getAttribute("data-effort-tier");
-      const updates = () => command.mock.calls.filter(([type]) => type === "agent.configure");
-      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: "draft in progress" }));
+      const draft = "Keep this draft. ".repeat(60);
+      fireEvent(input, new CustomEvent("ramulus:set-value", { detail: draft }));
       input.focus();
-      expect(pressEffort(document.body)).toBe(false);
-      pressEffort(input, { repeat: true });
-      pressEffort(input, { isComposing: true });
-      if (!isMacPlatform()) expect(pressEffort(input, {}, true)).toBe(false);
-      expect(updates()).toHaveLength(0);
-      expect(pressEffort(input)).toBe(true);
-      await waitFor(() => expect(tier()).toBe("low"));
-      expect(pressEffort(input)).toBe(true);
-      await waitFor(() =>
-        expect(updates().map(([, payload]) => payload)).toEqual([
-          expect.objectContaining({ agentId: "a-wiki", effort: "low" }),
-          expect.objectContaining({ agentId: "a-wiki", effort: "medium" }),
-        ]),
+      const down = { key: "ArrowDown", code: "ArrowDown" };
+      const updates = () => command.mock.calls.filter(([type]) => type === "agent.configure");
+      const tier = () => input.closest(".composer")?.querySelector(".chip.model")?.getAttribute("data-effort-tier");
+      expect(tier()).toBe("high");
+      expect(pressEffort(document.body, down)).toBe(false);
+      expect(pressEffort(input, { key: "e", code: "KeyE" })).toBe(false);
+      if (!isMacPlatform()) expect(pressEffort(input, down, true)).toBe(false);
+      expect(pressEffort(input, { ...down, shiftKey: true, altKey: false, metaKey: false, ctrlKey: false })).toBe(
+        false,
       );
+      pressEffort(input, { ...down, isComposing: true });
+      pressEffort(input, { ...down, repeat: true });
+      expect(pressEffort(input)).toBe(true);
+      expect(updates()).toHaveLength(0);
+      expect(pressEffort(input, down)).toBe(true);
       await waitFor(() => expect(tier()).toBe("medium"));
-      expect(input.textContent).toBe("draft in progress");
+      pressEffort(input, down);
+      await waitFor(() => expect(tier()).toBe("low"));
+      pressEffort(input, down);
+      pressEffort(input);
+      await waitFor(() => expect(tier()).toBe("medium"));
+      expect(updates().map(([, payload]) => payload)).toEqual(
+        ["medium", "low", "medium"].map((effort) => expect.objectContaining({ agentId: "a-wiki", effort })),
+      );
+      expect(input.textContent).toBe(draft);
       expect(document.activeElement).toBe(input);
       expect(document.querySelector(".model-pop")).toBeNull();
     } finally {
@@ -1448,7 +1753,9 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
       const composer = input.closest(".composer") as HTMLElement;
 
       expect(modelEffortOptions).not.toHaveBeenCalled();
-      pressEffort(input);
+      // A burst while loading must clamp at max before stepping back down.
+      for (const key of ["ArrowUp", "ArrowUp", "ArrowUp", "ArrowDown"]) pressEffort(input, { key, code: key });
+      await waitFor(() => expect(configured.map((c) => c.effort)).toEqual(["xhigh"]));
       pressEffort(input);
       await waitFor(() => expect(configured.at(-1)?.effort).toBe("max"));
       expect(modelEffortOptions).toHaveBeenCalledTimes(1);
@@ -1532,6 +1839,76 @@ describe("Step 7 Tiptap ComposerEditor, triggers, ContextRing & QueueDock conver
     } finally {
       store.stop();
       client.dispose();
+    }
+  });
+});
+
+describe("stored settings and catalog previews", () => {
+  const mount = async (model: string | null, effort: string | null) => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const snapshot = client.snapshot.bind(client);
+    client.snapshot = async (...args) => {
+      const s = await snapshot(...args);
+      return {
+        ...s,
+        agents: s.agents.map((a) =>
+          a.id === "a-wiki" ? { ...a, model, effort, fast: undefined, permissionMode: "ask" as const } : a,
+        ),
+      };
+    };
+    const spy = vi.spyOn(client, "command");
+    const store = createHostStore(client);
+    const { unmount } = render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    fireEvent.click(await screen.findByText("完善仓库 Wiki 工作台"));
+    const root = (await screen.findByRole("textbox", { name: "消息输入" })).closest(".composer")!;
+    expect(store.getState().agents.find((a) => a.id === "a-wiki")).toMatchObject({ model, effort });
+    return {
+      root,
+      spy,
+      close: () => {
+        unmount();
+        store.stop();
+        client.dispose();
+      },
+    };
+  };
+  it.each([
+    [null, null],
+    ["gpt-5-codex", null],
+    ["gpt-5-codex", "ultra"],
+    ["obsolete-123", "high"],
+  ])("permission alone on %s %s", async (model, effort) => {
+    const { root, spy, close } = await mount(model, effort);
+    try {
+      fireEvent.click(root.querySelector(".perm-chip")!);
+      await waitFor(() => expect(document.querySelector('.perm-picker [data-perm="read-only"]')).not.toBeNull());
+      fireEvent.click(document.querySelector('.perm-picker [data-perm="read-only"]')!);
+      const call = await waitFor(() => {
+        const c = spy.mock.calls.find(([type]) => type === "agent.configure");
+        expect(c).toBeDefined();
+        return c!;
+      });
+      expect(call[1]).toMatchObject({ model, effort, permissionMode: "read-only" });
+    } finally {
+      close();
+    }
+  });
+  it("effort alone with native default", async () => {
+    const { root, spy, close } = await mount(null, null);
+    try {
+      fireEvent.click(root.querySelector(".chip.model")!);
+      await waitFor(() => expect(document.querySelector(".effort-stop")).not.toBeNull());
+      fireEvent.click([...document.querySelectorAll(".effort-stop")].at(-1)!);
+      const call = await waitFor(() => {
+        const c = spy.mock.calls.find(([type]) => type === "agent.configure");
+        expect(c).toBeDefined();
+        return c!;
+      });
+      expect(call[1]).toMatchObject({ model: null, effort: "high" });
+      expect(call[1]).not.toHaveProperty("fast");
+    } finally {
+      close();
     }
   });
 });

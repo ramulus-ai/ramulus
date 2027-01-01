@@ -2,16 +2,19 @@
 // - Images: 120fps viewport zoom/pan, backdrop swatches, rotate/flip, crisp pixel mode,
 //   sibling folder navigation, fullscreen Lightbox jump, copy & download.
 // - Video: HTTP Range 206 streaming (or Blob fallback), dedicated transport below the picture,
-//   buffered pill scrubber with hover time preview, frame step, speed, loop, copy-frame,
+//   buffered pill scrubber with frame and time preview, frame step, speed, loop, copy-frame,
 //   PiP, fullscreen, full keyboard shortcuts, tab-hidden auto-pause & codec error fallback.
 // - Audio: Ramulus acoustic card with subtle waveform bars, buffered pill scrubber,
 //   seek ±10s, volume, speed, loop, tab-hidden auto-pause & download.
+
 import type { FilePlayback } from "@ramulus/client";
 import {
   type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
   useCallback,
   useContext,
   useEffect,
+  useEffectEvent,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -42,6 +45,7 @@ import {
   saveMediaFile,
 } from "../rich/media-actions.ts";
 import { mediaUrlPool } from "../rich/media-pool.ts";
+import type { MediaTransfer } from "../rich/media-transfer.ts";
 import { getPreparedImageBlobSync, isSvgBlob, prepareImageBlobForImg } from "../rich/svg-utils.ts";
 import { PreviewStatus, type PreviewZoom, stepZoom, VideoLoadingStatus } from "./Controls.tsx";
 import { PreviewHeaderControls, usePreviewHeaderMenu, usePreviewHeaderState } from "./header-slot.tsx";
@@ -53,6 +57,10 @@ import {
   diagnoseMediaFailure,
 } from "./media-tracks.ts";
 import { usePreviewKeyboard } from "./use-preview-keyboard.ts";
+import { VideoDownload } from "./VideoDownload.tsx";
+import { createVideoFullscreenRequest, exitFullscreen, fullscreenElement } from "./video-fullscreen.ts";
+import { bindVideoGestures } from "./video-gestures.ts";
+import { createVideoPreview, type VideoPreview } from "./video-preview.ts";
 
 // Retain a paused decoder through brief tab switches. A long-hidden tab keeps
 // the seek position and user controls, without a live stream or decode buffer.
@@ -150,7 +158,6 @@ export function usePreviewUrl(blob: Blob | null): string | null {
 const PLAYBACK_RATES = [0.5, 0.75, 1, 1.25, 1.5, 2] as const;
 const BACKDROPS: readonly ImageBackdrop[] = ["surface", "checker", "light", "dark"];
 const FRAME_STEP_SEC = 1 / 30;
-const HUD_IDLE_HIDE_MS = 2400;
 const BUFFER_BADGE_DELAY_MS = 260;
 const KEY_REPEAT_STEP_MIN_MS = 85;
 
@@ -162,7 +169,7 @@ interface BufferedRange {
 
 function formatMediaTime(seconds: number): string {
   if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
-  const total = Math.floor(seconds);
+  const total = Math.floor(Math.round(seconds * 1000) / 1000);
   const h = Math.floor(total / 3600);
   const m = Math.floor((total % 3600) / 60);
   const s = total % 60;
@@ -212,24 +219,36 @@ function MediaScrubber({
   buffered,
   onSeek,
   onScrubStateChange,
+  preview,
   variant = "video",
 }: {
   currentTime: number;
   duration: number;
   buffered: readonly BufferedRange[];
   onSeek: (time: number) => void;
+  preview?: RefObject<VideoPreview | null>;
   onScrubStateChange?: (scrubbing: boolean, cancelled?: boolean) => void;
   variant?: "video" | "audio";
 }) {
   const t = useT();
   const trackRef = useRef<HTMLDivElement>(null);
+  const railRef = useRef<HTMLDivElement>(null);
   const pointer = useRef<number | null>(null);
+  const tip = useRef<HTMLSpanElement>(null);
+  const tabHidden = useTabHidden();
   const [scrubTime, setScrubTime] = useState<number | null>(null);
   const [hoverPos, setHoverPos] = useState<{ pct: number; time: number } | null>(null);
 
   const safeDuration = Number.isFinite(duration) && duration > 0 ? duration : 0;
   const shownTime = scrubTime ?? currentTime;
   const progressPct = safeDuration > 0 ? Math.max(0, Math.min(100, (shownTime / safeDuration) * 100)) : 0;
+
+  const position =
+    scrubTime !== null ? `${progressPct}%` : `var(--swipe-position, var(--playing-position, ${progressPct}%))`;
+  useLayoutEffect(() => {
+    if (hoverPos && tip.current) preview?.current?.show(tip.current, hoverPos.time);
+    else preview?.current?.hide();
+  }, [hoverPos, preview]);
 
   const timeFromClientX = useCallback(
     (clientX: number): { pct: number; time: number } | null => {
@@ -250,6 +269,26 @@ function MediaScrubber({
     setHoverPos(null);
     onScrubStateChange?.(false, cancelled);
   };
+  const cancelPreview = useEffectEvent(() => {
+    if (pointer.current !== null) finishScrub(pointer.current, true);
+    else setHoverPos(null);
+  });
+  useEffect(() => {
+    if (!preview) return;
+    if (tabHidden) {
+      cancelPreview();
+      return;
+    }
+    const events = new AbortController();
+    const { signal } = events;
+    window.addEventListener("blur", cancelPreview, { signal });
+    for (const event of ["visibilitychange", "fullscreenchange", "webkitfullscreenchange"])
+      document.addEventListener(event, cancelPreview, { signal });
+    const shell = trackRef.current?.closest(".preview-video-shell");
+    shell?.addEventListener("toggle", cancelPreview, { signal });
+    shell?.querySelector("video")?.addEventListener("emptied", cancelPreview, { signal });
+    return () => events.abort();
+  }, [preview, tabHidden]);
   return (
     <div
       ref={trackRef}
@@ -268,7 +307,7 @@ function MediaScrubber({
         if (pointer.current === e.pointerId) {
           setScrubTime(pt.time);
           setHoverPos(pt);
-          onSeek(pt.time);
+          if (variant === "audio") onSeek(pt.time);
         } else if (e.pointerType !== "touch") {
           setHoverPos(pt);
         }
@@ -292,18 +331,22 @@ function MediaScrubber({
         setScrubTime(start.time);
         setHoverPos(start);
         onScrubStateChange?.(true);
-        onSeek(start.time);
+        if (variant === "audio") onSeek(start.time);
       }}
       onPointerUp={(e) => {
         if (pointer.current !== e.pointerId) return;
         const pt = timeFromClientX(e.clientX);
-        if (pt) onSeek(pt.time);
+        if (pt) {
+          onSeek(pt.time);
+          // Use the committed position until the asynchronous seeking event.
+          railRef.current?.style.removeProperty("--playing-position");
+        }
         finishScrub(e.pointerId, false);
       }}
       onPointerCancel={(e) => finishScrub(e.pointerId, true)}
       onLostPointerCapture={(e) => finishScrub(e.pointerId, true)}
       onKeyDown={(e) => {
-        if (safeDuration <= 0) return;
+        if (safeDuration <= 0 || pointer.current !== null) return;
         let next: number | null = null;
         if (e.key === "ArrowLeft") next = Math.max(0, currentTime - 5);
         else if (e.key === "ArrowRight") next = Math.min(safeDuration, currentTime + 5);
@@ -316,7 +359,7 @@ function MediaScrubber({
         }
       }}
     >
-      <div className="preview-scrub-rail" aria-hidden="true">
+      <div ref={railRef} className="preview-scrub-rail" aria-hidden="true">
         {buffered.map((seg) => (
           <span
             key={seg.key}
@@ -324,12 +367,17 @@ function MediaScrubber({
             style={{ left: `${seg.startPct}%`, width: `${seg.widthPct}%` }}
           />
         ))}
-        <span className="preview-scrub-fill" style={{ width: `var(--playing-position, ${progressPct}%)` }} />
-        <span className="preview-scrub-thumb" style={{ left: `var(--playing-position, ${progressPct}%)` }} />
+        <span className="preview-scrub-fill" style={{ width: position }} />
+        <span className="preview-scrub-thumb" style={{ left: position }} />
       </div>
       {hoverPos ? (
-        <span className="preview-scrub-tip num" style={{ left: `${Math.max(4, Math.min(96, hoverPos.pct))}%` }}>
-          {formatMediaTime(hoverPos.time)}
+        <span
+          ref={tip}
+          aria-hidden="true"
+          className="preview-scrub-tip num"
+          style={{ left: `clamp(var(--tip-edge, 36px), ${hoverPos.pct}%, 100% - var(--tip-edge, 36px))` }}
+        >
+          <span>{formatMediaTime(hoverPos.time)}</span>
         </span>
       ) : null}
     </div>
@@ -345,6 +393,7 @@ export default function MediaPreview({
   streamSize,
   playback,
   recoverPlayback,
+  transfer,
   onDownload,
   mime,
   kind,
@@ -378,6 +427,7 @@ export default function MediaPreview({
   streamSize?: number | null | undefined;
   playback?: FilePlayback | undefined;
   recoverPlayback?: ((signal: AbortSignal) => Promise<boolean>) | undefined;
+  transfer?: MediaTransfer | undefined;
   onDownload?: ((mode: SaveClientFileMode) => void) | undefined;
   mime?: string | null | undefined;
   kind: "image" | "audio" | "video";
@@ -430,6 +480,7 @@ export default function MediaPreview({
   } | null>(null);
   const url = playback ? (parts?.playback === playback ? parts.url : null) : streamUrl || blobUrl;
   const urlMatchesCurrentSource = Boolean(streamUrl) || (blob != null && previewUrlEntry.blob === blob);
+  const imagePending = kind === "image" && (loading || !urlMatchesCurrentSource);
   const byteSize = blob ? blob.size : (streamSize ?? null);
   const { hasHost } = usePreviewHeaderState();
 
@@ -472,7 +523,13 @@ export default function MediaPreview({
   );
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isPip, setIsPip] = useState(false);
-  const [hudVisible, setHudVisible] = useState(true);
+  const [modeError, setModeError] = useState<"fullscreen.failed" | "preview.pipFailed" | null>(null);
+  useEffect(() => {
+    if (!modeError) return;
+    const timer = setTimeout(() => setModeError(null), 3000);
+    return () => clearTimeout(timer);
+  }, [modeError]);
+  const videoPreview = useRef<VideoPreview | null>(null);
   const [scrubbing, setScrubbing] = useState(false);
   const [flashBadge, setFlashBadge] = useState<{
     id: number;
@@ -493,10 +550,8 @@ export default function MediaPreview({
   const mediaSource = released ? undefined : (url ?? undefined);
   const videoShellRef = useRef<HTMLElement>(null);
   const imageRootRef = useRef<HTMLDivElement>(null);
-  const hudHideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const bufferTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const hudHoverRef = useRef(false);
   const lastKeyRepeatAtRef = useRef(0);
   const displayedImageKeyRef = useRef<string>(currentPath ?? name);
   const pendingSlideDirRef = useRef<ImageSlideDirection>(0);
@@ -542,10 +597,6 @@ export default function MediaPreview({
   }
 
   const clearTimers = useCallback(() => {
-    if (hudHideTimerRef.current !== null) {
-      clearTimeout(hudHideTimerRef.current);
-      hudHideTimerRef.current = null;
-    }
     if (bufferTimerRef.current !== null) {
       clearTimeout(bufferTimerRef.current);
       bufferTimerRef.current = null;
@@ -593,11 +644,11 @@ export default function MediaPreview({
     setScrubbing(false);
     setPlaying(false);
     setFlashBadge(null);
+    setModeError(null);
     setBuffering(false);
     setCurrentTime(0);
     setDuration(0);
     setBuffered([]);
-    setHudVisible(true);
     setHasAudioTrack(typeof hasAudioHint === "boolean" ? hasAudioHint : null);
     clearTimers();
   }, [url, clearTimers, hasAudioHint, initialTime, autoPlay]);
@@ -797,56 +848,89 @@ export default function MediaPreview({
     if (mediaSource && !error && video instanceof HTMLVideoElement && rail) return followVideoProgress(video, rail);
   }, [mediaSource, error]);
 
-  // Sync fullscreen & Picture-in-Picture status when changed via Esc or OS chrome.
   useEffect(() => {
-    if (kind !== "video" || !url || typeof document === "undefined") return;
-    const shell = videoShellRef.current;
-    if (shell && document.activeElement === shell.closest(".att-preview-modal")) shell.focus({ preventScroll: true });
-    const onFsChange = () => {
-      setIsFullscreen(Boolean(document.fullscreenElement && document.fullscreenElement === videoShellRef.current));
-    };
     const video = mediaRef.current;
-    const onEnterPip = () => setIsPip(true);
-    const onLeavePip = () => setIsPip(false);
-    document.addEventListener("fullscreenchange", onFsChange);
-    video?.addEventListener("enterpictureinpicture", onEnterPip);
-    video?.addEventListener("leavepictureinpicture", onLeavePip);
+    const stage = videoShellRef.current;
+    const hud = stage?.querySelector<HTMLElement>(".preview-video-hud");
+    if (!mediaSource || error || tabHidden || !(video instanceof HTMLVideoElement) || !stage || !hud) return;
+    const preview = createVideoPreview(video);
+    videoPreview.current = preview;
+    const unbind = bindVideoGestures(stage, video, hud, () => setVideoPanel(null), preview);
     return () => {
-      document.removeEventListener("fullscreenchange", onFsChange);
-      video?.removeEventListener("enterpictureinpicture", onEnterPip);
-      video?.removeEventListener("leavepictureinpicture", onLeavePip);
+      videoPreview.current = null;
+      unbind();
     };
-  }, [kind, url]);
+  }, [mediaSource, error, tabHidden]);
 
-  const scheduleHudHide = useCallback(() => {
-    if (hudHideTimerRef.current !== null) {
-      clearTimeout(hudHideTimerRef.current);
-      hudHideTimerRef.current = null;
-    }
-    if (!playing || scrubbing || hudHoverRef.current) return;
-    hudHideTimerRef.current = setTimeout(() => {
-      hudHideTimerRef.current = null;
-      setHudVisible(false);
-    }, HUD_IDLE_HIDE_MS);
-  }, [playing, scrubbing]);
-
+  // Sync fullscreen & Picture-in-Picture status when changed via Esc or OS chrome.
+  const fullscreenAction = useRef<(() => void) | null>(null);
   useEffect(() => {
-    if (kind !== "video") return;
-    if (!playing || scrubbing) {
-      setHudVisible(true);
-      if (hudHideTimerRef.current !== null) {
-        clearTimeout(hudHideTimerRef.current);
-        hudHideTimerRef.current = null;
+    if (kind !== "video" || !url || error || tabHidden) return;
+    const shell = videoShellRef.current;
+    const video = mediaRef.current;
+    if (!shell || !(video instanceof HTMLVideoElement)) return;
+    const events = new AbortController();
+    const { signal } = events;
+    if (document.activeElement === shell.closest(".att-preview-modal")) shell.focus({ preventScroll: true });
+    setIsFullscreen(fullscreenElement(document) === shell);
+    setIsPip(document.pictureInPictureElement === video);
+    let windowed = false;
+    const onFsChange = () => {
+      setIsFullscreen(windowed || fullscreenElement(document) === shell);
+    };
+    const leaveWindow = () => {
+      windowed = false;
+      shell.removeAttribute("popover");
+      shell.removeAttribute("data-resting");
+    };
+    // The top layer escapes clipped file panes without moving or restarting the video.
+    const expandInWindow = () => {
+      if (windowed || signal.aborted) return;
+      try {
+        shell.popover = "manual";
+        shell.showPopover();
+        windowed = true;
+        shell.focus({ preventScroll: true });
+        onFsChange();
+      } catch {
+        leaveWindow();
+        setModeError("fullscreen.failed");
       }
-    } else {
-      scheduleHudHide();
-    }
-  }, [kind, playing, scrubbing, scheduleHudHide]);
-
-  const wakeHud = useCallback(() => {
-    setHudVisible(true);
-    scheduleHudHide();
-  }, [scheduleHudHide]);
+    };
+    const enter = createVideoFullscreenRequest(shell, video, signal, expandInWindow);
+    fullscreenAction.current = () => {
+      if (windowed) {
+        leaveWindow();
+        onFsChange();
+      } else if (fullscreenElement(document) === shell) {
+        void exitFullscreen(document).catch(() => {
+          if (!signal.aborted) setModeError("fullscreen.failed");
+        });
+      } else {
+        enter();
+      }
+    };
+    document.addEventListener("fullscreenchange", onFsChange, { signal });
+    document.addEventListener("webkitfullscreenchange", onFsChange, { signal });
+    window.addEventListener(
+      "keydown",
+      (event) => {
+        if (!windowed || event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        event.stopPropagation();
+        if (shell.querySelector('[aria-expanded="true"]')) setVideoPanel(null);
+        else fullscreenAction.current?.();
+      },
+      { capture: true, signal },
+    );
+    video.addEventListener("enterpictureinpicture", () => setIsPip(true), { signal });
+    video.addEventListener("leavepictureinpicture", () => setIsPip(false), { signal });
+    return () => {
+      events.abort();
+      fullscreenAction.current = null;
+      if (windowed) leaveWindow();
+    };
+  }, [kind, url, error, tabHidden]);
 
   const triggerFlash = useCallback((icon: "play" | "pause" | "volume" | "mute", text?: string) => {
     if (flashTimerRef.current !== null) clearTimeout(flashTimerRef.current);
@@ -871,6 +955,7 @@ export default function MediaPreview({
   const downloadMedia = useCallback(
     (mode: SaveClientFileMode = "downloads") => {
       if (onDownload) return onDownload(mode);
+      if (imagePending) return;
       void saveMediaFile({
         filename: effectiveDownloadName,
         mimeType: mime ?? rawBlob?.type ?? blob?.type,
@@ -883,7 +968,7 @@ export default function MediaPreview({
         t,
       });
     },
-    [overlays, platform, blob, effectiveDownloadName, localPath, mime, rawBlob, streamUrl, t, onDownload],
+    [overlays, platform, blob, effectiveDownloadName, imagePending, localPath, mime, rawBlob, streamUrl, t, onDownload],
   );
 
   const togglePlay = useCallback(
@@ -897,9 +982,8 @@ export default function MediaPreview({
         media.pause();
         if (showFlash) triggerFlash("pause");
       }
-      wakeHud();
     },
-    [triggerFlash, wakeHud],
+    [triggerFlash],
   );
 
   const seekTo = useCallback(
@@ -911,9 +995,8 @@ export default function MediaPreview({
       if (media.currentTime !== clamped) media.currentTime = clamped;
       setShowCover(false);
       setCurrentTime(clamped);
-      wakeHud();
     },
-    [duration, wakeHud],
+    [duration],
   );
 
   const stepBy = useCallback(
@@ -934,47 +1017,38 @@ export default function MediaPreview({
         if (showFlash) triggerFlash(next ? "mute" : "volume");
         return next;
       });
-      wakeHud();
     },
-    [triggerFlash, wakeHud, volume],
+    [triggerFlash, volume],
   );
 
-  const toggleFullscreen = useCallback(async () => {
-    const shell = videoShellRef.current;
-    const video = mediaRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
-    if (!shell || typeof document === "undefined") return;
-    try {
-      if (document.fullscreenElement === shell) {
-        await document.exitFullscreen();
-      } else if (typeof shell.requestFullscreen === "function") {
-        await shell.requestFullscreen();
-      } else if (video && typeof video.webkitEnterFullscreen === "function") {
-        video.webkitEnterFullscreen();
-      }
-    } catch {
-      // Ignore fullscreen denial in restricted iframes/environments.
-    }
-  }, []);
+  const toggleFullscreen = () => {
+    setVideoPanel(null);
+    setModeError(null);
+    fullscreenAction.current?.();
+  };
 
   const canPip =
     kind === "video" &&
     typeof document !== "undefined" &&
-    "pictureInPictureEnabled" in document &&
-    Boolean((document as Document & { pictureInPictureEnabled?: boolean }).pictureInPictureEnabled);
+    document.pictureInPictureEnabled &&
+    typeof document.exitPictureInPicture === "function" &&
+    typeof HTMLVideoElement.prototype.requestPictureInPicture === "function";
 
   const togglePip = useCallback(async () => {
     const video = mediaRef.current;
-    if (!(video instanceof HTMLVideoElement) || typeof document === "undefined") return;
+    if (!(video instanceof HTMLVideoElement) || !canPip || !ready) return;
+    setModeError(null);
+    setVideoPanel(null);
     try {
       if (document.pictureInPictureElement === video) {
         await document.exitPictureInPicture();
-      } else if (typeof video.requestPictureInPicture === "function") {
+      } else {
         await video.requestPictureInPicture();
       }
     } catch {
-      // Ignore PiP rejection before video metadata loads.
+      if (video === mediaRef.current) setModeError("preview.pipFailed");
     }
-  }, []);
+  }, [canPip, ready]);
 
   const canCopyFrame = kind === "video" && canCopyImageNatively(platform);
 
@@ -1060,7 +1134,7 @@ export default function MediaPreview({
 
   const copyImage = useCallback(
     async (mode: "auto" | "image" | "file" | "svg-source" = "auto") => {
-      if (!rawBlob && !blob && !localPath) return;
+      if (imagePending || (!rawBlob && !blob && !localPath)) return;
       await copyMediaImage({
         mode,
         filename: effectiveDownloadName,
@@ -1073,7 +1147,7 @@ export default function MediaPreview({
         t,
       });
     },
-    [overlays, platform, blob, effectiveDownloadName, localPath, mime, rawBlob, t],
+    [overlays, platform, blob, effectiveDownloadName, imagePending, localPath, mime, rawBlob, t],
   );
 
   const prevHold = useHoldRepeat({
@@ -1165,7 +1239,7 @@ export default function MediaPreview({
   const openImageActionMenu = useCallback(
     (pt: { x: number; y: number }) => {
       const anchor = imageRootRef.current;
-      if (!anchor) return;
+      if (!anchor || imagePending) return;
       const items: MenuItem[] = [];
       if (onOpenLightbox) {
         items.push({ label: t("preview.openLightbox"), icon: "fullscreen", run: onOpenLightbox });
@@ -1225,6 +1299,7 @@ export default function MediaPreview({
       effectiveReveal,
       flipH,
       hasSiblings,
+      imagePending,
       isTransformed,
       isVectorImage,
       onOpenLightbox,
@@ -1293,7 +1368,7 @@ export default function MediaPreview({
     if (isTransformed) {
       items.push({ label: t("preview.resetView"), icon: "reset", kbd: "0", run: resetView });
     }
-    if (canCopyImage || canCopyOriginalFile || isVectorImage || !hasHost) {
+    if (!imagePending && (canCopyImage || canCopyOriginalFile || isVectorImage || !hasHost)) {
       items.push({ sep: true });
       if (canCopyImage) {
         items.push({ label: t("media.lightbox.copy"), icon: "copy", run: () => void copyImage("image") });
@@ -1316,14 +1391,22 @@ export default function MediaPreview({
 
   usePreviewHeaderMenu("image", kind === "image" && !error && (url || blob) ? buildImageMenu : null);
 
-  if (error && typeof error !== "string") return <PreviewStatus skeletonKind={kind} />;
+  if ((error && typeof error !== "string") || (!error && kind !== "image" && !url))
+    return (
+      <>
+        <PreviewStatus skeletonKind={kind} />
+        {transfer ? <VideoDownload transfer={transfer} inline /> : null}
+      </>
+    );
   if (error) {
     return (
       <PreviewStatus
         error={t(error)}
         retry={retry}
         extraActions={
-          blob || streamUrl || localPath || onDownload ? (
+          transfer && onDownload ? (
+            <VideoDownload transfer={transfer} inline save={onDownload} />
+          ) : !imagePending && (blob || streamUrl || localPath || onDownload) ? (
             <button type="button" className="btn sm primary" onClick={() => downloadMedia("downloads")}>
               <Icon name="download" cls="sm" />
               {t("preview.download")}
@@ -1341,7 +1424,7 @@ export default function MediaPreview({
         className="preview-body"
         data-media-kind="image"
         tabIndex={-1}
-        aria-busy={loading || undefined}
+        aria-busy={imagePending || undefined}
       >
         <PreviewHeaderControls standaloneMenu={buildImageMenu}>
           {hasSiblings && siblingImages ? (
@@ -1378,7 +1461,7 @@ export default function MediaPreview({
               </button>
             </div>
           ) : null}
-          {onOpenLightbox ? (
+          {onOpenLightbox && !imagePending ? (
             <button
               type="button"
               className="ibtn sm"
@@ -1450,8 +1533,6 @@ export default function MediaPreview({
     );
   }
 
-  if (!url) return <PreviewStatus skeletonKind={kind} />;
-
   const openRateMenu = (anchor: HTMLElement) => {
     overlays?.menu(
       anchor,
@@ -1520,9 +1601,9 @@ export default function MediaPreview({
       }
     } else if (key === "f" || key === "F") {
       e.preventDefault();
-      void toggleFullscreen();
+      if (!e.repeat) toggleFullscreen();
     } else if (key === "p" || key === "P") {
-      if (canPip) {
+      if (canPip && ready && !e.repeat) {
         e.preventDefault();
         void togglePip();
       }
@@ -1542,16 +1623,9 @@ export default function MediaPreview({
             className={`preview-video-shell${isFullscreen ? " is-fullscreen" : ""}`}
             data-ready={ready || posterUrl ? "true" : "false"}
             data-playing={playing ? "true" : "false"}
-            data-hud={hudVisible || videoPanel ? "visible" : "hidden"}
             aria-label={name}
             // biome-ignore lint/a11y/noNoninteractiveTabindex: focusable media player region for keyboard shortcuts
             tabIndex={0}
-            onPointerMove={wakeHud}
-            onPointerLeave={() => {
-              hudHoverRef.current = false;
-              if (playing && !scrubbing) scheduleHudHide();
-            }}
-            onFocus={wakeHud}
             onKeyDown={handleVideoKeyDown}
           >
             {/* biome-ignore lint/a11y/useMediaCaption: preview displays the supplied local media with its native tracks */}
@@ -1565,10 +1639,10 @@ export default function MediaPreview({
               playsInline
               preload="metadata"
               onClick={() => {
-                setVideoPanel(null);
-                togglePlay(true);
+                if (videoPanel) setVideoPanel(null);
+                else togglePlay(true);
               }}
-              onDoubleClick={() => void toggleFullscreen()}
+              onDoubleClick={toggleFullscreen}
               onLoadedMetadata={(e) => {
                 const v = e.currentTarget;
                 restoreMediaTime(v);
@@ -1587,7 +1661,10 @@ export default function MediaPreview({
                 if (hasAudioTrack === null) probeVideoAudio(e.currentTarget);
                 if (!scrubbing) setCurrentTime(e.currentTarget.currentTime);
               }}
-              onSeeking={() => setShowCover(false)}
+              onSeeking={(e) => {
+                setShowCover(false);
+                setCurrentTime(e.currentTarget.currentTime);
+              }}
               onPlay={() => {
                 setShowCover(false);
                 setPlaying(true);
@@ -1612,14 +1689,16 @@ export default function MediaPreview({
               onPlaying={(e) => handleMediaReady(e.currentTarget)}
             />
 
-            {pending ? (
-              <VideoLoadingStatus />
-            ) : buffering ? (
+            {transfer && onDownload ? (
+              <VideoDownload transfer={transfer} fullscreen={isFullscreen} save={onDownload} />
+            ) : null}
+            {modeError ? (
               <div className="preview-video-status-pill" role="status">
-                <span className="spin" aria-hidden="true" />
-                <span>{t("preview.buffering")}</span>
+                {t(modeError)}
               </div>
-            ) : showCover && !playing && !scrubbing ? (
+            ) : pending || buffering ? (
+              <VideoLoadingStatus buffering={!pending && buffering} />
+            ) : showCover && !playing && !scrubbing && !isFullscreen ? (
               <button
                 type="button"
                 className="preview-video-center-play"
@@ -1640,42 +1719,7 @@ export default function MediaPreview({
               </div>
             ) : null}
 
-            <div
-              className="preview-video-hud"
-              onPointerEnter={() => {
-                hudHoverRef.current = true;
-                setHudVisible(true);
-                if (hudHideTimerRef.current !== null) {
-                  clearTimeout(hudHideTimerRef.current);
-                  hudHideTimerRef.current = null;
-                }
-              }}
-              onPointerLeave={() => {
-                hudHoverRef.current = false;
-                scheduleHudHide();
-              }}
-            >
-              <MediaScrubber
-                currentTime={currentTime}
-                duration={duration}
-                buffered={buffered}
-                onSeek={seekTo}
-                onScrubStateChange={(active, cancelled) => {
-                  setScrubbing(active);
-                  const media = mediaRef.current;
-                  if (!media) return;
-                  if (active) {
-                    resumeAfterScrub.current = !media.paused && !media.ended;
-                    if (resumeAfterScrub.current) media.pause();
-                  } else {
-                    if (!cancelled && resumeAfterScrub.current && !tabHidden && !document.hidden && !media.ended) {
-                      void media.play().catch(() => {});
-                    }
-                    resumeAfterScrub.current = false;
-                  }
-                }}
-                variant="video"
-              />
+            <div className="preview-video-hud">
               <div className="preview-video-controls" data-panel={videoPanel}>
                 <div className="preview-video-group">
                   <button
@@ -1687,14 +1731,41 @@ export default function MediaPreview({
                   >
                     <Icon name={playing ? "pause" : "play"} cls="sm" />
                   </button>
-                  <span className={`preview-video-time num${duration >= 3600 ? " has-hours" : ""}`}>
+                  <span className="preview-video-time num" data-duration={formatMediaTime(duration)}>
                     <span>{formatMediaTime(currentTime)}</span>
-                    <span className="preview-video-total">
-                      <span className="preview-video-time-sep">/</span>
-                      {formatMediaTime(duration)}
-                    </span>
                   </span>
                 </div>
+                <MediaScrubber
+                  currentTime={currentTime}
+                  duration={duration}
+                  buffered={buffered}
+                  onSeek={seekTo}
+                  onScrubStateChange={(active, cancelled) => {
+                    setScrubbing(active);
+                    const media = mediaRef.current;
+                    if (!media) return;
+                    if (active) {
+                      resumeAfterScrub.current = !media.paused && !media.ended;
+                      if (resumeAfterScrub.current) media.pause();
+                    } else {
+                      if (
+                        !cancelled &&
+                        resumeAfterScrub.current &&
+                        !tabHidden &&
+                        !document.hidden &&
+                        !media.ended &&
+                        media.currentTime < media.duration
+                      ) {
+                        void media.play().catch(() => {});
+                      }
+                      resumeAfterScrub.current = false;
+                    }
+                  }}
+                  preview={videoPreview}
+                  variant="video"
+                />
+
+                <span className="preview-video-time preview-video-total num">{formatMediaTime(duration)}</span>
                 <div className="preview-video-group preview-video-sound">
                   {hasAudioTrack !== false ? (
                     <>
@@ -1724,7 +1795,36 @@ export default function MediaPreview({
                     </>
                   ) : null}
                 </div>
+                <button
+                  type="button"
+                  className="preview-hud-btn preview-video-more"
+                  aria-label={t("common.more")}
+                  aria-expanded={videoPanel !== null}
+                  onClick={() => setVideoPanel(videoPanel ? null : "more")}
+                >
+                  <Icon name="more" cls="sm" />
+                </button>
+                <button
+                  type="button"
+                  className="preview-hud-btn"
+                  aria-label={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
+                  data-tip={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
+                  onClick={toggleFullscreen}
+                >
+                  <Icon name={isFullscreen ? "fullscreenExit" : "fullscreen"} cls="sm" />
+                </button>
                 <div className="preview-video-group preview-video-extra">
+                  <button
+                    type="button"
+                    className="preview-hud-pill num"
+                    aria-label={`${t("preview.playbackSpeed")}: ${rate}×`}
+                    aria-expanded={videoPanel === "speed"}
+                    data-tip={t("preview.playbackSpeed")}
+                    onClick={() => setVideoPanel(videoPanel === "speed" ? null : "speed")}
+                  >
+                    {rate}×
+                  </button>
+
                   <button
                     type="button"
                     className="preview-hud-btn preview-hud-step"
@@ -1770,6 +1870,7 @@ export default function MediaPreview({
                       type="button"
                       className="preview-hud-btn"
                       aria-pressed={isPip}
+                      disabled={!ready}
                       aria-label={t("preview.pip")}
                       data-tip={t("preview.pip")}
                       onClick={() => void togglePip()}
@@ -1778,34 +1879,6 @@ export default function MediaPreview({
                     </button>
                   ) : null}
                 </div>
-                <button
-                  type="button"
-                  className="preview-hud-pill num"
-                  aria-label={`${t("preview.playbackSpeed")}: ${rate}×`}
-                  aria-expanded={videoPanel === "speed"}
-                  data-tip={t("preview.playbackSpeed")}
-                  onClick={() => setVideoPanel(videoPanel === "speed" ? null : "speed")}
-                >
-                  {rate}×
-                </button>
-                <button
-                  type="button"
-                  className="preview-hud-btn preview-video-more"
-                  aria-label={t("common.more")}
-                  aria-expanded={videoPanel === "more"}
-                  onClick={() => setVideoPanel(videoPanel === "more" ? null : "more")}
-                >
-                  <Icon name="more" cls="sm" />
-                </button>
-                <button
-                  type="button"
-                  className="preview-hud-btn"
-                  aria-label={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
-                  data-tip={t(isFullscreen ? "preview.exitFullscreen" : "preview.fullscreen")}
-                  onClick={() => void toggleFullscreen()}
-                >
-                  <Icon name={isFullscreen ? "fullscreenExit" : "fullscreen"} cls="sm" />
-                </button>
                 {videoPanel === "speed" ? (
                   <fieldset className="preview-video-rates" aria-label={t("preview.playbackSpeed")}>
                     {PLAYBACK_RATES.map((r) => (
@@ -1858,12 +1931,7 @@ export default function MediaPreview({
                   <span>{formatMediaTime(duration)}</span>
                 </>
               ) : null}
-              {buffering ? (
-                <>
-                  <span className="preview-hud-dot" aria-hidden="true" />
-                  <span>{t("preview.buffering")}</span>
-                </>
-              ) : null}
+              {buffering ? <span className="spin" role="status" aria-label={t("preview.buffering")} /> : null}
             </div>
           </div>
 

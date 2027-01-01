@@ -3,11 +3,13 @@
 // inside a strict offline `sandbox="allow-scripts allow-forms"` iframe (NEVER `allow-same-origin`) with:
 // - Live zero-reload synchronization of all 6 Ramulus palettes, light/dark, typography, density, 4-tier Liquid Glass & motion
 // - On-demand 100% offline library injection (`chart`, `d3`, `katex`, `marked`, `react`, `three`) + Host Mermaid RPC bridge
-// - Auto-fit height (80–1500px inline, clipping only above 1720px, expandable to 3600px or Liquid Glass Fullscreen Studio Modal)
+// - Content-sized inline previews and an independent fullscreen view
 // - Nonce-authenticated `window.ramulus` interactive bridge (openFile, openDiff, fillComposer, copy, toast, haptic, lightbox, Design, icon, mermaid)
 import { type CacheScope, cacheScopeKey, type FilePlayback, HostRequestError } from "@ramulus/client";
 import {
+  type ChangeArea,
   checkGenuiCompleteness,
+  type FileContent,
   type GenuiCompletenessResult,
   type GenuiDirective,
   type GenuiKind,
@@ -28,7 +30,10 @@ import { copyClientText, openExternalUrl } from "../../platform-io.ts";
 import { ShellContext, useTabHidden } from "../../shell/context.ts";
 import { popSystemChromeOverride, pushSystemChromeOverride } from "../../theme-transition.ts";
 import { observeMotionVisibility } from "../../ui/motion-visibility.ts";
+import { fileResourceBytes, readFileForView } from "../model/file-preload.ts";
+import { countLines, lineRange, utf8Prefix } from "../model/text-excerpt.ts";
 import { openWebLink } from "../model/web-links.ts";
+import { isLocalMediaSource, knownSmallPreview, sharePlaybackParts } from "../preview/local-media.ts";
 import { playbackSource } from "../preview/media-playback.ts";
 import { usePageHidden, useWindowInactive } from "../use-now.ts";
 import { CodeBlock } from "./CodeBlock.tsx";
@@ -37,6 +42,7 @@ import {
   buildGenuiSrcDoc,
   buildGenuiStreamingShellDoc,
   buildStandaloneGenuiExportHtml,
+  GENUI_MAX_INLINE_HEIGHT,
   type GenuiStreamPatchPayload,
   inferGenuiLibs,
   postGenuiMotion,
@@ -48,10 +54,17 @@ import {
   subscribeRamulusVisualTheme,
 } from "./genui-kit.ts";
 import { loadOfflineGenuiLibs } from "./genui-libs.ts";
-import { type GenuiStatePatch, patchGenuiSurfaceState, readGenuiSurfaceState } from "./genui-state.ts";
+import {
+  type GenuiStatePatch,
+  mergeGenuiStatePatch,
+  patchGenuiSurfaceState,
+  readGenuiSurfaceState,
+} from "./genui-state.ts";
 import { type LightboxImageItem, useImageLightbox } from "./ImageLightbox.tsx";
 import { sanitizeUntrustedSvg } from "./InlineHtmlCard.tsx";
 import { prewarmMermaid, renderMermaidSvgForGenui } from "./InlineMermaid.tsx";
+import { adjacentImagePrefetch } from "./image-policy.ts";
+import { LruCache } from "./lru.ts";
 import { type LoadedMediaPreviewSource, useMediaPreview, type VideoPlaybackState } from "./MediaPreviewOverlay.tsx";
 import {
   copyMediaImage,
@@ -61,15 +74,16 @@ import {
   type SaveMediaFileOptions,
   saveMediaFile,
 } from "./media-actions.ts";
+import { MediaTransfer } from "./media-transfer.ts";
 import { useSandboxedFrameSrc } from "./use-sandbox-frame.ts";
 import { resolveFileTarget, type WorkspacePathCandidate } from "./workspace-href.ts";
 
-const DEFAULT_INLINE_MAX_HEIGHT = 1500;
-const INLINE_CLIP_HYSTERESIS = 220;
-const EXPANDED_INLINE_MAX_HEIGHT = 3600;
 const GENUI_MEDIA_MIME = "application/vnd.ramulus.genui+json";
 const STREAM_PATCH_THROTTLE_MS = 85;
 const DOUBLE_BUFFER_SWAP_TIMEOUT_MS = 550;
+// Only retain geometry. Virtual rows may recycle a settled document many
+// times before its sandbox can report a new intrinsic height.
+const inlineSizes = new LruCache<string, { width: number; height: number }>(256);
 
 // Ensures at most one GenUI card displays a fine-pointer hover toolbar at a time (prevents sticky hover across fast iframe transitions).
 let activeGenuiHoverClear: (() => void) | null = null;
@@ -97,8 +111,6 @@ const MAX_LIGHTBOX_GALLERY_ITEMS = 24;
 const MAX_LIGHTBOX_GALLERY_CHARS = 24_000_000;
 const MAX_GENUI_RPC_IMAGE_BYTES = 6 * 1024 * 1024;
 const MAX_GENUI_RPC_IMAGES_PER_FRAME = 32;
-// Prefer the bounded, seekable Host player for large recordings. Smaller originals retain their native resolution.
-const GENUI_STREAM_THRESHOLD = 25 * 1024 * 1024;
 const MAX_GENUI_RPC_MEDIA_PER_FRAME = 8;
 const MAX_GENUI_RPC_TEXT_BYTES = 64 * 1024;
 const MAX_GENUI_RPC_TEXT_LINES = 400;
@@ -163,22 +175,23 @@ function formatGenuiSubmitText(payload: Record<string, unknown>, fallbackTitle?:
       : typeof payload.title === "string" && payload.title.trim()
         ? payload.title.trim()
         : fallbackTitle?.trim() || "";
-  if (heading) lines.push(heading);
   if (Array.isArray(payload.choices) && payload.choices.length > 0) {
     for (const item of payload.choices.slice(0, 40)) {
       const s = typeof item === "string" ? item.trim() : String(item ?? "").trim();
       if (s) lines.push(`- ${s}`);
     }
   }
-  if (typeof payload.note === "string" && payload.note.trim()) {
-    lines.push(payload.note.trim());
-  }
+  // A title or note can accompany either decision. Only explicit choices replace the data.
   if (payload.data !== undefined && lines.length === 0) {
     try {
       lines.push(JSON.stringify(payload.data, null, 2));
     } catch {
       // Ignore non-serializable data
     }
+  }
+  if (heading) lines.unshift(heading);
+  if (typeof payload.note === "string" && payload.note.trim()) {
+    lines.push(payload.note.trim());
   }
   return lines.join("\n").slice(0, 16_000);
 }
@@ -381,6 +394,8 @@ function decodeLightboxSource(rawSrc: string, rawName: unknown, fallbackTitle: s
   return null;
 }
 
+export type OpenDiffHandler = (path: string, workspaceId?: string, area?: ChangeArea) => void;
+
 export interface InlineGenuiProps {
   directive: GenuiDirective;
   agentId?: string | undefined;
@@ -392,7 +407,7 @@ export interface InlineGenuiProps {
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   knownFiles?: ReadonlySet<string> | null | undefined;
   onOpenFile?: ((path: string, line?: number, opts?: { endLine?: number; workspaceId?: string }) => void) | undefined;
-  onOpenDiff?: ((path: string) => void) | undefined;
+  onOpenDiff?: OpenDiffHandler | undefined;
   onFillComposer?: ((text: string, opts?: { append?: boolean }) => void) | undefined;
   onSendComposer?: ((text: string) => void) | undefined;
   onOpenRamulusUri?: ((uri: string) => void) | undefined;
@@ -438,6 +453,10 @@ export const InlineGenui = memo(function InlineGenui({
   const api = useContext(ShellContext);
   const lightbox = useImageLightbox();
   const mediaPreview = useMediaPreview();
+  // Electron only grants fullscreen to the main renderer. A sandbox request can
+  // stay pending indefinitely, so advertise the restriction to the player up front.
+  const desktop = api?.platform.kind === "desktop";
+  const framePermissions = desktop ? "fullscreen 'none'" : "fullscreen";
   const frameId = useId();
   const nonce = useMemo(() => `rmg-${Math.random().toString(36).slice(2)}`, []);
   const streamNonce = useMemo(() => `rmgs-${Math.random().toString(36).slice(2)}`, []);
@@ -488,7 +507,13 @@ export const InlineGenui = memo(function InlineGenui({
   // A hint only seeds a new frame. Parent projections can supply a fresh
   // document object on every update long after the frame has measured itself.
   const [measuredHeight, setMeasuredHeight] = useState<number | null>(null);
-  const [heightExpanded, setHeightExpanded] = useState(false);
+  const sizeKey = !streaming && doc ? JSON.stringify([surfaceStateKey, doc.sha256]) : null;
+  const shellRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!sizeKey || measuredHeight !== null) return;
+    const cached = inlineSizes.get(sizeKey);
+    if (cached && cached.width === shellRef.current?.offsetWidth) setMeasuredHeight(cached.height);
+  }, [sizeKey, measuredHeight]);
   const [fullscreen, setFullscreen] = useState(false);
   const [hovered, setHovered] = useState(false);
   const hoverLeaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -515,6 +540,14 @@ export const InlineGenui = memo(function InlineGenui({
   const latestStreamPatchRef = useRef<Omit<GenuiStreamPatchPayload, "seq"> | null>(null);
   const streamingRef = useRef(streaming);
   streamingRef.current = streaming;
+  // Streaming fences have a temporary, position-based ID. Persist table interactions
+  // only once the final document supplies its content-based ID.
+  const pendingTables = useRef<Record<string, string> | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (streaming || !doc || !pendingTables.current) return;
+    patchGenuiSurfaceState(surfaceStateKey, { set: pendingTables.current });
+    pendingTables.current = undefined;
+  }, [streaming, doc, surfaceStateKey]);
   const mermaidSvgsRef = useRef<Map<string, string>>(new Map());
   const resolvedImagesRef = useRef<Map<string, { url: string; maxEdge: number }>>(new Map());
   const loadedMediaKeysRef = useRef<Set<string>>(new Set());
@@ -572,6 +605,10 @@ export const InlineGenui = memo(function InlineGenui({
     [hostScope, workspaceId, workspacePath, workspaces],
   );
 
+  const assetKeyForCache = useCallback(
+    (key: string) => `genuiAsset:${scopeKey}:${doc?.id ?? directive.id}:${key}`,
+    [scopeKey, doc?.id, directive.id],
+  );
   const fetchGenuiArchivedAsset = useCallback(
     (assetKey: string, signal?: AbortSignal): Promise<Blob> => {
       const client = api?.host.client as ThumbnailCapableClient | undefined;
@@ -580,7 +617,7 @@ export const InlineGenui = memo(function InlineGenui({
       if (!client || !getGenuiAsset || !surfaceId || surfaceId.startsWith("inline_genui_")) {
         return Promise.reject(new Error("GenUI asset storage unavailable"));
       }
-      const assetResKey = `genuiAsset:${scopeKey}:${surfaceId}:${assetKey}`;
+      const assetResKey = assetKeyForCache(assetKey);
       const fetcher = (sig?: AbortSignal) =>
         getGenuiAsset.call(client, surfaceId, assetKey, {
           agentId: agentId ?? null,
@@ -597,7 +634,7 @@ export const InlineGenui = memo(function InlineGenui({
       }
       return fetcher(signal);
     },
-    [agentId, api, directive.id, doc?.id, ownerHint, companionId, scopeKey],
+    [agentId, api, directive.id, doc?.id, ownerHint, companionId, assetKeyForCache],
   );
 
   const isResourceRelayRoute = useCallback(
@@ -666,47 +703,64 @@ export const InlineGenui = memo(function InlineGenui({
       if (!ref.assetKey && !client?.readFilePreview) throw new Error("Host file preview unavailable");
       const readThumb = (client as ThumbnailCapableClient | undefined)?.readFileThumbnail;
       const allowLarge = opts?.allowLarge === true;
+      let original = ref.isSvg || !!ref.assetKey;
       let blob: Blob;
       if (ref.assetKey) {
         blob = await fetchGenuiArchivedAsset(ref.assetKey);
       } else if (!ref.isSvg && typeof readThumb === "function" && client) {
-        const thumbResKey = `fileThumb:${ref.workspaceId}:${ref.path}:${maxEdge}`;
-        try {
-          blob = await (api?.host.resources
-            ? api.host.resources.read(
-                thumbResKey,
-                (sig) => {
-                  const prev = api.host.resources?.peek<Blob>(thumbResKey)?.data;
-                  return readThumb.call(client, ref.workspaceId, ref.path, {
-                    maxEdge,
-                    signal: sig,
-                    ...(prev instanceof Blob ? { previous: prev } : {}),
-                    ...(allowLarge ? { allowLarge: true } : {}),
-                  });
-                },
-                {
-                  staleTimeMs: 30_000,
-                  gcTimeMs: 300_000,
-                  tags: [`files:${ref.workspaceId}`],
-                  ...(allowLarge || opts?.force ? { force: true } : {}),
-                },
-              )
-            : readThumb.call(client, ref.workspaceId, ref.path, {
-                maxEdge,
-                ...(allowLarge ? { allowLarge: true } : {}),
-              }));
-        } catch (err) {
-          if (
-            (err instanceof HostRequestError && err.code === "relay_large_media") ||
-            (err instanceof DOMException && err.name === "AbortError")
-          ) {
-            throw err;
+        // Prefer one lossless read over multiple thumbnail sizes for small
+        // local images. A file can grow between directory read and open.
+        const full =
+          desktop && api && !opts?.force && knownSmallPreview(api.host, ref.workspaceId, ref.path)
+            ? await readFullGenuiImageBlob(ref).catch((err: unknown) => {
+                if (err instanceof HostRequestError && err.status === 413 && err.code !== "relay_large_media") return;
+                throw err;
+              })
+            : undefined;
+        if (full && full.size <= MAX_GENUI_RPC_IMAGE_BYTES) {
+          blob = full;
+          original = true;
+        } else {
+          const thumbResKey = `fileThumb:${ref.workspaceId}:${ref.path}:${maxEdge}`;
+          try {
+            blob = await (api?.host.resources
+              ? api.host.resources.read(
+                  thumbResKey,
+                  (sig) => {
+                    const prev = api.host.resources?.peek<Blob>(thumbResKey)?.data;
+                    return readThumb.call(client, ref.workspaceId, ref.path, {
+                      maxEdge,
+                      signal: sig,
+                      ...(prev instanceof Blob ? { previous: prev } : {}),
+                      ...(allowLarge ? { allowLarge: true } : {}),
+                    });
+                  },
+                  {
+                    staleTimeMs: 30_000,
+                    gcTimeMs: 300_000,
+                    tags: [`files:${ref.workspaceId}`],
+                    ...(allowLarge || opts?.force ? { force: true } : {}),
+                  },
+                )
+              : readThumb.call(client, ref.workspaceId, ref.path, {
+                  maxEdge,
+                  ...(allowLarge ? { allowLarge: true } : {}),
+                }));
+          } catch (err) {
+            if (
+              (err instanceof HostRequestError && err.code === "relay_large_media") ||
+              (err instanceof DOMException && err.name === "AbortError")
+            ) {
+              throw err;
+            }
+            // Fall back to direct file preview when thumbnail generation fails or is unavailable on older Hosts.
+            blob = await readFullGenuiImageBlob(ref, undefined, { allowLarge, force: Boolean(opts?.force) });
+            original = true;
           }
-          // Fall back to direct file preview when thumbnail generation fails or is unavailable on older Hosts.
-          blob = await readFullGenuiImageBlob(ref, undefined, { allowLarge, force: Boolean(opts?.force) });
         }
       } else {
         blob = await readFullGenuiImageBlob(ref, undefined, { allowLarge, force: Boolean(opts?.force) });
+        original = true;
       }
       const url = await blobToSafeGenuiDataUrl(blob, inferImageMimeFromPath(ref.path));
       // Different gallery sizes can finish out of order. A late strip
@@ -715,12 +769,12 @@ export const InlineGenui = memo(function InlineGenui({
       if (!latest || maxEdge >= latest.maxEdge || opts?.force) {
         resolvedImagesRef.current.set(trimmed, {
           url,
-          maxEdge: ref.isSvg || ref.assetKey ? MAX_GENUI_IMAGE_MAX_EDGE : maxEdge,
+          maxEdge: original ? MAX_GENUI_IMAGE_MAX_EDGE : maxEdge,
         });
       }
       return { url, name: ref.name, path: ref.displayPath };
     },
-    [api, fetchGenuiArchivedAsset, isResourceRelayRoute, readFullGenuiImageBlob, resolveGenuiImageRef],
+    [api, desktop, fetchGenuiArchivedAsset, isResourceRelayRoute, readFullGenuiImageBlob, resolveGenuiImageRef],
   );
 
   const resolveMediaFile = useCallback(
@@ -781,7 +835,7 @@ export const InlineGenui = memo(function InlineGenui({
   );
 
   const downloadMedia = useCallback(
-    async (path: string, title: string, saveAs: boolean) => {
+    async (path: string, title: string, saveAs: boolean, transfer: MediaTransfer) => {
       if (!api) return false;
       let source: SaveMediaFileOptions | null = null;
       const key = parseGenuiAssetKey(path);
@@ -804,14 +858,17 @@ export const InlineGenui = memo(function InlineGenui({
         if (file) source = workspaceFileSource(api, file.targetWsId, file.targetPath);
       }
       if (!source) return false;
-      const result = await saveMediaFile({ ...source, mode: saveAs ? "save-as" : "downloads" });
-      return result.saved || Boolean(result.canceled);
+      const result = await saveMediaFile({ ...source, transfer, mode: saveAs ? "save-as" : "downloads" });
+      return result.canceled ? "cancelled" : result.saved;
     },
     [api, archivedMediaSource, resolveMediaFile, doc?.title, t],
   );
 
   const loadGenuiMedia = useCallback(
-    async (rawPath: string, opts: { allowLarge: boolean; segmented: boolean; signal: AbortSignal }) => {
+    async (
+      rawPath: string,
+      opts: { allowLarge: boolean; segmented: boolean; convert: boolean; signal: AbortSignal },
+    ) => {
       const trimmed = rawPath.trim();
       if (!trimmed || trimmed.length > 1024 || /[\r\n\0]/.test(trimmed)) {
         throw new Error("Invalid media path");
@@ -829,18 +886,26 @@ export const InlineGenui = memo(function InlineGenui({
       let name = trimmed.split(/[\\/]/).pop() || "media";
       let inferred = inferMediaMimeAndKind(assetKey ?? trimmed);
       let resourceScopeId: string | undefined = ownerHint;
+      let canConvert = false;
 
       if (assetKey) {
         if (!inferred) throw new Error("Unsupported media format");
         const client = api?.host.client as ThumbnailCapableClient | undefined;
+        const local = desktop && api && isLocalMediaSource(api.host, ownerHint);
+        const nativeFirst = !!local && (inferred.mime === "video/mp4" || inferred.mime === "video/webm");
+        if (opts.convert && !nativeFirst) throw new Error("Media conversion unavailable");
+        const warm = nativeFirst && api?.host.resources?.peek<Blob>(assetKeyForCache(assetKey));
+        const reuse =
+          warm && !warm.stale && warm.data instanceof Blob && warm.data.size <= RELAY_FREE_AUTO_PREVIEW_MAX_BYTES;
         const segmented = opts.segmented && !!client?.openGenuiAssetPlayback && !!playbackSource(inferred.kind);
-        if (segmented && client?.openGenuiAssetPlayback) {
+        canConvert = nativeFirst && segmented && !opts.convert;
+        if (segmented && (!reuse || opts.convert) && client?.openGenuiAssetPlayback) {
           const playback = await client
             .openGenuiAssetPlayback(doc?.id ?? directive.id, assetKey, {
               agentId: agentId ?? null,
               companionId: companionId ?? null,
               resourceId: ownerHint,
-              largeOnly: false,
+              largeOnly: canConvert,
               allowLarge,
               signal: opts.signal,
             })
@@ -852,9 +917,17 @@ export const InlineGenui = memo(function InlineGenui({
             });
           if (playback && playbackSource(inferred.kind, playback.hasAudio)) {
             loadedMediaKeysRef.current.add(trimmed);
-            return { playback, name, path: displayPath, mime: inferred.mime, kind: inferred.kind, size: playback.size };
+            return {
+              playback: local ? sharePlaybackParts(playback) : playback,
+              name,
+              path: displayPath,
+              mime: inferred.mime,
+              kind: inferred.kind,
+              size: playback.size,
+            };
           }
         }
+        if (opts.convert) throw new Error("Media conversion unavailable");
         blob = await fetchGenuiArchivedAsset(assetKey, opts.signal);
       } else {
         const file = resolveMediaFile(trimmed);
@@ -867,39 +940,51 @@ export const InlineGenui = memo(function InlineGenui({
         const client = api?.host.client;
         if (!client?.readFilePreview) throw new Error("Host media preview unavailable");
         const isRelayRoute = isResourceRelayRoute(targetWsId);
-        const segmented =
-          opts.segmented && inferred?.kind === "video" && client.openFilePlayback && playbackSource("video");
-        if ((isRelayRoute && !allowLarge) || segmented) {
-          // A HEAD above the original Blob preview limit can return 413 even when streaming is available.
+        // The playback endpoint already filters small originals before probing.
+        // Only preflight Relay, where we must obtain consent before a large read.
+        if (isRelayRoute && !allowLarge) {
           const size = await client.probeFilePreview?.(targetWsId, targetPath, opts.signal).then(
             (info) => info?.size,
             (err: unknown) => (err instanceof HostRequestError && err.status === 413 ? Infinity : undefined),
           );
           opts.signal.throwIfAborted();
-          if (isRelayRoute && !allowLarge && size !== undefined && size > RELAY_FREE_AUTO_PREVIEW_MAX_BYTES) {
+          if (size !== undefined && size > RELAY_FREE_AUTO_PREVIEW_MAX_BYTES) {
             throw new HostRequestError(413, "relay_large_media", "Large media requires confirmation over Relay");
           }
-          if (
-            segmented &&
-            client.openFilePlayback &&
-            (size === undefined || size > (isRelayRoute ? RELAY_FREE_AUTO_PREVIEW_MAX_BYTES : GENUI_STREAM_THRESHOLD))
-          ) {
-            const playback = await client
-              .openFilePlayback(targetWsId, targetPath, {
-                signal: opts.signal,
-                largeOnly: true,
-                allowLarge,
-              })
-              .catch((err: unknown) => {
-                if (err instanceof HostRequestError && err.status === 503) return null;
-                throw err;
-              });
-            if (playback && playbackSource("video", playback.hasAudio)) {
-              loadedMediaKeysRef.current.add(trimmed);
-              return { playback, name, path: displayPath, mime: "video/mp4", kind: "video", size: playback.size };
-            }
+        }
+        const local = desktop && !!api && isLocalMediaSource(api.host, targetWsId);
+        if (opts.convert && !local) throw new Error("Media conversion unavailable");
+        const segmented =
+          opts.segmented && inferred.kind === "video" && !!client.openFilePlayback && !!playbackSource("video");
+        canConvert = !!local && segmented && !opts.convert;
+        if (
+          segmented &&
+          client.openFilePlayback &&
+          !(canConvert && api && knownSmallPreview(api.host, targetWsId, targetPath))
+        ) {
+          const playback = await client
+            .openFilePlayback(targetWsId, targetPath, {
+              signal: opts.signal,
+              largeOnly: !opts.convert,
+              allowLarge,
+            })
+            .catch((err: unknown) => {
+              if (err instanceof HostRequestError && err.status === 503) return null;
+              throw err;
+            });
+          if (playback && playbackSource("video", playback.hasAudio)) {
+            loadedMediaKeysRef.current.add(trimmed);
+            return {
+              playback: local ? sharePlaybackParts(playback) : playback,
+              name,
+              path: displayPath,
+              mime: "video/mp4",
+              kind: "video",
+              size: playback.size,
+            };
           }
         }
+        if (opts.convert) throw new Error("Media conversion unavailable");
         const mediaResKey = `filePreview:${targetWsId}:${targetPath}`;
         const previewOpts = allowLarge ? { allowLarge: true } : undefined;
         blob = api?.host.resources
@@ -937,6 +1022,7 @@ export const InlineGenui = memo(function InlineGenui({
       const safeMime = rawMime.startsWith("video/") || rawMime.startsWith("audio/") ? rawMime : inferred.mime;
       return {
         blob: blob.type === safeMime ? blob : blob.slice(0, blob.size, safeMime),
+        canConvert: canConvert && blob.size <= RELAY_FREE_AUTO_PREVIEW_MAX_BYTES,
         mime: safeMime,
         name,
         path: displayPath,
@@ -948,6 +1034,8 @@ export const InlineGenui = memo(function InlineGenui({
       api,
       agentId,
       companionId,
+      desktop,
+      assetKeyForCache,
       directive.id,
       doc?.id,
       fetchGenuiArchivedAsset,
@@ -986,19 +1074,21 @@ export const InlineGenui = memo(function InlineGenui({
       if (!client?.readFile) throw new Error("Host file read unavailable");
       const fileResKey = `file:${resolved.workspaceId}:${resolved.path}`;
       const file = api?.host.resources
-        ? await api.host.resources.read(
+        ? await api.host.resources.read<FileContent | Blob>(
             fileResKey,
-            (sig) => client.readFile(resolved.workspaceId, resolved.path, sig),
+            (sig) => readFileForView(api.host, resolved.workspaceId, resolved.path, sig, "source"),
             {
               staleTimeMs: 15_000,
               gcTimeMs: 120_000,
-              tags: [`files:${resolved.workspaceId}`],
+              tags: ["files", `files:${resolved.workspaceId}`],
+              sizeOf: fileResourceBytes,
             },
           )
         : await client.readFile(resolved.workspaceId, resolved.path);
-      if (file.text === null) throw new Error("Binary or oversized file cannot be displayed as text");
-      const allLines = file.text.replace(/\r\n?/g, "\n").split("\n");
-      const totalLines = allLines.length;
+      if (file instanceof Blob || file.text === null)
+        throw new Error("Binary or oversized file cannot be displayed as text");
+      const text = file.text.replace(/\r\n?/g, "\n");
+      const totalLines = countLines(text);
       const reqStart =
         typeof opts?.startLine === "number" && Number.isInteger(opts.startLine) && opts.startLine > 0
           ? opts.startLine
@@ -1006,56 +1096,49 @@ export const InlineGenui = memo(function InlineGenui({
       const reqEnd =
         typeof opts?.endLine === "number" && Number.isInteger(opts.endLine) && opts.endLine >= reqStart
           ? opts.endLine
-          : Math.min(totalLines, reqStart + MAX_GENUI_RPC_TEXT_LINES - 1);
+          : totalLines;
       const boundedEnd = Math.min(totalLines, reqEnd, reqStart + MAX_GENUI_RPC_TEXT_LINES - 1);
       const maxBytes =
         typeof opts?.maxBytes === "number" && Number.isFinite(opts.maxBytes) && opts.maxBytes > 0
           ? Math.min(MAX_GENUI_RPC_TEXT_BYTES, Math.floor(opts.maxBytes))
           : MAX_GENUI_RPC_TEXT_BYTES;
-      let content = allLines.slice(reqStart - 1, boundedEnd).join("\n");
-      let truncated = file.truncated || boundedEnd < Math.min(totalLines, reqEnd);
-      if (content.length > maxBytes) {
-        content = content.slice(0, maxBytes);
-        truncated = true;
-      }
+      const excerpt = lineRange(text, reqStart, boundedEnd);
+      const content = utf8Prefix(excerpt, maxBytes);
+      const truncated = file.truncated || boundedEnd < Math.min(totalLines, reqEnd) || content.length < excerpt.length;
       return {
         path: resolved.path,
         content,
         totalLines,
         startLine: reqStart,
-        endLine: Math.max(reqStart, boundedEnd),
+        endLine: reqStart + countLines(content) - 1,
         truncated,
       };
     },
     [api, workspaceId, workspacePath, workspaces],
   );
 
-  const readWorkspaceDiffForGenui = useCallback(
-    async (
-      rawPath: string,
-      areaRaw?: unknown,
-    ): Promise<{ path: string; area: "unstaged" | "staged"; patch: string; truncated: boolean }> => {
-      const trimmed = rawPath.trim();
-      if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) {
-        throw new Error("Invalid diff path");
-      }
+  const resolveDiffTarget = useCallback(
+    (rawPath: unknown, areaRaw: unknown) => {
+      const trimmed = typeof rawPath === "string" ? rawPath.trim() : "";
+      if (!trimmed || trimmed.length > 512 || /[\r\n\0]/.test(trimmed)) return null;
       const resolved = resolveFileTarget({
         href: trimmed,
         activeWorkspaceId: workspaceId,
         activeWorkspacePath: workspacePath,
         workspaces,
       });
-      const targetWsId = resolved.kind === "workspace" ? resolved.workspaceId : workspaceId;
-      const targetPath =
-        resolved.kind === "workspace" && resolved.path
-          ? resolved.path
-          : !trimmed.includes("..") && !trimmed.startsWith("/")
-            ? trimmed.replace(/^\.\//, "")
-            : null;
-      if (!targetWsId || !targetPath) {
-        throw new Error("Diff path must be inside the active workspace");
-      }
-      const area: "unstaged" | "staged" = areaRaw === "staged" ? "staged" : "unstaged";
+      if (resolved.kind !== "workspace" || !resolved.path || /[\r\n\0]/.test(resolved.path)) return null;
+      const area: ChangeArea = areaRaw === "staged" ? "staged" : "unstaged";
+      return { workspaceId: resolved.workspaceId, path: resolved.path, area };
+    },
+    [workspaceId, workspacePath, workspaces],
+  );
+
+  const readWorkspaceDiffForGenui = useCallback(
+    async (rawPath: string, areaRaw?: unknown) => {
+      const target = resolveDiffTarget(rawPath, areaRaw);
+      if (!target) throw new Error("Diff path must be inside a workspace");
+      const { workspaceId: targetWsId, path: targetPath, area } = target;
       const client = api?.host.client;
       if (!client?.workspaceDiff) throw new Error("Host diff read unavailable");
       const diffResKey = `diff:${targetWsId}:${area}:${targetPath}`;
@@ -1067,15 +1150,14 @@ export const InlineGenui = memo(function InlineGenui({
           })
         : await client.workspaceDiff(targetWsId, targetPath, area);
       const rawPatch = diff.patch ?? "";
-      const truncated = rawPatch.length > MAX_GENUI_RPC_TEXT_BYTES;
+      const patch = utf8Prefix(lineRange(rawPatch, 1, MAX_GENUI_RPC_TEXT_LINES), MAX_GENUI_RPC_TEXT_BYTES);
       return {
-        path: targetPath,
-        area,
-        patch: truncated ? rawPatch.slice(0, MAX_GENUI_RPC_TEXT_BYTES) : rawPatch,
-        truncated,
+        ...target,
+        patch,
+        truncated: patch.length < rawPatch.length,
       };
     },
-    [api, workspaceId, workspacePath, workspaces],
+    [api, resolveDiffTarget],
   );
 
   const exportResolvedImageMap = useCallback((): Record<string, string> => {
@@ -1402,6 +1484,14 @@ export const InlineGenui = memo(function InlineGenui({
       downloadImage: t("media.lightbox.download"),
       downloadMedia: t("preview.download"),
       downloading: t("browser.downloading"),
+      saving: t("file.saving"),
+      resumeDownload: t("updater.resumeDownload"),
+      paused: t("state.paused"),
+      cancel: t("common.cancel"),
+      retrying: t("live.retrying"),
+      interrupted: t("state.interrupted"),
+      transferFailed: t("media.downloadFailed"),
+      exitFullscreen: t("preview.exitFullscreen"),
       sideBySide: t("genui.kit.sideBySide"),
       zoom: t("genui.kit.zoom"),
       dragCompare: t("genui.kit.dragCompare"),
@@ -1430,7 +1520,9 @@ export const InlineGenui = memo(function InlineGenui({
       prevFrame: t("preview.prevFrame"),
       nextFrame: t("preview.nextFrame"),
       loop: t("preview.loop"),
+      expandPreview: t("studio.edit.expand"),
       fullscreen: t("preview.fullscreen"),
+      fullscreenFailed: t("fullscreen.failed"),
       openLightbox: t("preview.openLightbox"),
       details: t("genui.kit.details"),
       copy: t("genui.kit.copy"),
@@ -1472,6 +1564,7 @@ export const InlineGenui = memo(function InlineGenui({
     if (!keepStreamShellMounted) return null;
     const cfg = streamShellConfigRef.current;
     return buildGenuiStreamingShellDoc({
+      inline: true,
       nonce: streamNonce,
       snapshot: latestSnapshotRef.current,
       initialState: readGenuiSurfaceState(cfg.surfaceStateKey),
@@ -1485,10 +1578,12 @@ export const InlineGenui = memo(function InlineGenui({
   // Build canonical srcDoc once per loaded document + libs (NEVER rebuilt on theme changes — theme syncs live via postMessage!).
   const srcDoc = useMemo(() => {
     if (!readyToRender || useStreamShellAsFinal) return null;
+    const saved = readGenuiSurfaceState(surfaceStateKey);
     return buildGenuiSrcDoc(effectiveDocHtml, {
+      inline: true,
       nonce,
       snapshot: latestSnapshotRef.current,
-      initialState: readGenuiSurfaceState(surfaceStateKey),
+      initialState: pendingTables.current ? mergeGenuiStatePatch(saved, { set: pendingTables.current }) : saved,
       labels: kitLabels,
       libs: effectiveLibs,
       libScripts,
@@ -1556,6 +1651,7 @@ export const InlineGenui = memo(function InlineGenui({
   const inactive = useWindowInactive();
   const [inView, setInView] = useState(true);
   const observeCard = useCallback((node: HTMLDivElement | null) => {
+    shellRef.current = node;
     if (node) return observeMotionVisibility(node, setInView);
   }, []);
   const hidden = tabHidden || pageHidden || inactive;
@@ -1694,7 +1790,15 @@ export const InlineGenui = memo(function InlineGenui({
   }, [api, frameId, fullscreen]);
 
   const handleBridgeAction = useCallback(
-    (action: string, payload: Record<string, unknown>, onPlaybackReturn?: (state: VideoPlaybackState) => void) => {
+    (
+      action: string,
+      payload: Record<string, unknown>,
+      inlineVideo?: {
+        origin: () => DOMRect | null;
+        onPlaybackReturn: (state: VideoPlaybackState) => void;
+        playback: FilePlayback | undefined;
+      },
+    ) => {
       const haptics = api?.platform.haptics;
       const toast = api?.overlays.toast;
       switch (action) {
@@ -1766,23 +1870,13 @@ export const InlineGenui = memo(function InlineGenui({
         }
         case "openDiff": {
           if (!onOpenDiff) return;
-          const rawPath = typeof payload.path === "string" ? payload.path.trim() : "";
-          if (!rawPath || rawPath.length > 512 || /[\r\n\0]/.test(rawPath)) return;
-          const resolved = resolveFileTarget({
-            href: rawPath,
-            activeWorkspaceId: workspaceId,
-            activeWorkspacePath: workspacePath,
-            workspaces,
-          });
-          const diffPath =
-            resolved.kind === "workspace" && resolved.path
-              ? resolved.path
-              : !rawPath.includes("..") && !rawPath.startsWith("/")
-                ? rawPath.replace(/^\.\//, "")
-                : null;
-          if (!diffPath) return;
+          // Recheck the original href. A sandbox-supplied workspace ID can only
+          // confirm the read target, never select a different workspace.
+          const target = resolveDiffTarget(payload.sourcePath ?? payload.path, payload.area);
+          if (!target || (payload.workspaceId !== undefined && payload.workspaceId !== target.workspaceId)) return;
+          if (payload.sourcePath !== undefined && payload.path !== target.path) return;
           haptics?.impact("light");
-          onOpenDiff(diffPath);
+          onOpenDiff(target.path, target.workspaceId, target.area);
           return;
         }
         case "openUri": {
@@ -1885,7 +1979,6 @@ export const InlineGenui = memo(function InlineGenui({
             const warmPreview =
               resolvedImagesRef.current.get(rawPath.trim())?.url ??
               (previewSrc.toLowerCase().startsWith("data:image/") ? previewSrc : null);
-            const isRelay = isResourceRelayRoute(ref.workspaceId);
             const localPath = !ref.assetKey
               ? resolveLocalWorkspaceFilePath(api?.host, ref.workspaceId, ref.path)
               : null;
@@ -1909,7 +2002,7 @@ export const InlineGenui = memo(function InlineGenui({
               loadFull: (sig) => readFullGenuiImageBlob(ref, sig, { allowLarge: true }),
               loadRawFull: (sig, retry = false) => readFullGenuiImageBlob(ref, sig, { allowLarge: true, force: retry }),
               ...(loadStreamUrl ? { loadStreamUrl } : {}),
-              ...(!isRelay ? { prefetch: (sig) => readFullGenuiImageBlob(ref, sig) } : {}),
+              prefetch: adjacentImagePrefetch(api, ref.workspaceId, (sig) => readFullGenuiImageBlob(ref, sig)),
               sourcePath: ref.displayPath,
               ...(!ref.assetKey && onOpenFile
                 ? {
@@ -2005,11 +2098,8 @@ export const InlineGenui = memo(function InlineGenui({
           const rawPath = typeof payload.path === "string" ? payload.path.trim() : "";
           const rawSrc = typeof payload.src === "string" ? payload.src.trim() : "";
           const primaryInput = rawPath || rawSrc;
-          if (!primaryInput || primaryInput.length > 1024 || /[\r\n\0]/.test(primaryInput)) {
-            if (!rawSrc.toLowerCase().startsWith("data:video/") && !rawSrc.toLowerCase().startsWith("data:audio/")) {
-              return;
-            }
-          }
+          const dataUriInput = [primaryInput, rawSrc].find((src) => /^data:(?:video|audio)\//i.test(src));
+          if (!dataUriInput && (!primaryInput || primaryInput.length > 1024 || /[\r\n\0]/.test(primaryInput))) return;
           const initialTime =
             typeof payload.currentTime === "number" && Number.isFinite(payload.currentTime) && payload.currentTime > 0
               ? payload.currentTime
@@ -2025,7 +2115,14 @@ export const InlineGenui = memo(function InlineGenui({
           const loop = payload.loop === true;
           const hasAudioHint = typeof payload.hasAudio === "boolean" ? payload.hasAudio : undefined;
           const rawPoster = typeof payload.poster === "string" ? payload.poster.trim() : "";
-          const posterUrl = rawPoster ? resolvedImagesRef.current.get(rawPoster)?.url : undefined;
+          const frame = payload.frame;
+          const posterUrl =
+            inlineVideo &&
+            typeof frame === "string" &&
+            frame.length < 1_500_000 &&
+            /^data:image\/jpeg;base64,[a-zA-Z0-9+/]+=*$/.test(frame)
+              ? frame
+              : resolvedImagesRef.current.get(rawPoster)?.url;
           const subtitle =
             typeof payload.caption === "string" && payload.caption.trim()
               ? payload.caption.trim().slice(0, 160)
@@ -2037,8 +2134,9 @@ export const InlineGenui = memo(function InlineGenui({
             autoPlay,
             loop,
             posterUrl,
+            videoOrigin: inlineVideo?.origin,
             hasAudioHint,
-            onPlaybackReturn,
+            onPlaybackReturn: inlineVideo?.onPlaybackReturn,
             initialMuted: payload.muted === true,
             initialVolume:
               typeof payload.volume === "number" && payload.volume >= 0 && payload.volume <= 1
@@ -2046,12 +2144,6 @@ export const InlineGenui = memo(function InlineGenui({
                 : undefined,
           };
 
-          const dataUriInput =
-            primaryInput.toLowerCase().startsWith("data:video/") || primaryInput.toLowerCase().startsWith("data:audio/")
-              ? primaryInput
-              : rawSrc.toLowerCase().startsWith("data:video/") || rawSrc.toLowerCase().startsWith("data:audio/")
-                ? rawSrc
-                : null;
           if (dataUriInput) {
             if (!mediaPreview || dataUriInput.length > 36_000_000) return;
             const match = /^data:(video|audio)\/([a-z0-9.+-]+)(?:;[^,]*)?;base64,([A-Za-z0-9+/=\s]+)$/i.exec(
@@ -2099,6 +2191,7 @@ export const InlineGenui = memo(function InlineGenui({
             haptics?.impact("light");
             mediaPreview.open({
               id: `genui-media-asset:${doc?.id ?? frameId}:${assetKey}:${stamp}`,
+              resourceId: ownerHint,
               kind: inferred.kind,
               title,
               subtitle,
@@ -2107,8 +2200,11 @@ export const InlineGenui = memo(function InlineGenui({
               loadOriginalUrl: original?.loadStreamUrl,
               loadOriginalBlob: original?.loadBlob,
               openDownload: original?.openDownload,
-              load: async () => {
-                const blob = await fetchGenuiArchivedAsset(assetKey);
+              load: async (signal) => {
+                // Keep a segmented replay seekable without downloading the entire archive on expand.
+                const playback = inlineVideo?.playback;
+                if (playback) return { kind: "playback", playback, size: playback.size, mime: inferred.mime };
+                const blob = await fetchGenuiArchivedAsset(assetKey, signal);
                 return { kind: "blob", blob, mime: blob.type || inferred.mime };
               },
               ...handoff,
@@ -2134,6 +2230,7 @@ export const InlineGenui = memo(function InlineGenui({
           haptics?.impact("light");
           mediaPreview.open({
             id: `genui-media-file:${targetWsId}:${targetPath}:${stamp}`,
+            resourceId: targetWsId,
             kind: inferred.kind,
             title,
             subtitle,
@@ -2146,7 +2243,11 @@ export const InlineGenui = memo(function InlineGenui({
             openDownload: original?.openDownload,
             onOpenFile: openTargetFile,
             load: async (signal: AbortSignal): Promise<LoadedMediaPreviewSource> => {
-              if (typeof client?.createFileStreamTicket === "function") {
+              const existing = inlineVideo?.playback;
+              if (existing) return { kind: "playback", playback: existing, size: existing.size, mime: inferred.mime };
+              const mediaResKey = `filePreview:${targetWsId}:${targetPath}`;
+              const cached = api?.host.resources?.peek<Blob>(mediaResKey)?.data;
+              if (!(inlineVideo && cached instanceof Blob) && typeof client?.createFileStreamTicket === "function") {
                 const ticket = await client.createFileStreamTicket(targetWsId, targetPath, signal).catch(() => null);
                 if (signal.aborted) throw new DOMException("Aborted", "AbortError");
                 if (ticket?.url) {
@@ -2159,8 +2260,6 @@ export const InlineGenui = memo(function InlineGenui({
                 }
               }
               if (!client?.readFilePreview) throw new Error("Host media preview unavailable");
-              const mediaResKey = `filePreview:${targetWsId}:${targetPath}`;
-              const cached = api?.host.resources?.peek<Blob>(mediaResKey)?.data;
               if (cached instanceof Blob) {
                 return { kind: "blob", blob: cached, mime: cached.type || inferred.mime };
               }
@@ -2252,11 +2351,11 @@ export const InlineGenui = memo(function InlineGenui({
       api,
       doc,
       fetchGenuiArchivedAsset,
+      ownerHint,
       archivedMediaSource,
       resolveMediaFile,
       frameId,
       hostScope,
-      isResourceRelayRoute,
       lightbox,
       mediaPreview,
       onCopy,
@@ -2267,6 +2366,7 @@ export const InlineGenui = memo(function InlineGenui({
       onOpenRamulusUri,
       onSendComposer,
       readFullGenuiImageBlob,
+      resolveDiffTarget,
       resolveGenuiImageRef,
       t,
       workspaceId,
@@ -2294,6 +2394,7 @@ export const InlineGenui = memo(function InlineGenui({
     readWorkspaceDiffForGenui,
     readWorkspaceFileForGenui,
     scheduleHoverClear,
+    sizeKey,
     surfaceStateKey,
     useStreamShellAsFinal,
   });
@@ -2308,6 +2409,7 @@ export const InlineGenui = memo(function InlineGenui({
     readWorkspaceDiffForGenui,
     readWorkspaceFileForGenui,
     scheduleHoverClear,
+    sizeKey,
     surfaceStateKey,
     useStreamShellAsFinal,
   };
@@ -2320,10 +2422,21 @@ export const InlineGenui = memo(function InlineGenui({
     // Keep the authenticated reader and its credentials in the Workbench, scoped to the requesting frame.
     const readers = new Map<
       string,
-      { source: Window; playback: FilePlayback; pending: Map<number, AbortController> }
+      { source: Window; playback: FilePlayback; pending: Map<string, AbortController> }
     >();
     const mediaRequests = new WeakMap<Window, Set<string>>();
-    const downloads = new Set<string>();
+    const downloads = new Map<string, MediaTransfer>();
+    const applyHeight = (height: number | undefined, frame: HTMLIFrameElement | null) => {
+      if (typeof height !== "number" || !Number.isFinite(height)) return;
+      // A narrow intermediate width can briefly wrap every word. Follow reflow in both directions, even mid-stream.
+      const next = Math.min(GENUI_MAX_INLINE_HEIGHT, Math.max(80, Math.ceil(height)));
+      const key = bridgeRef.current.sizeKey;
+      if (key && frame && (frame === iframeRef.current || bridgeRef.current.useStreamShellAsFinal)) {
+        const width = frame.offsetWidth;
+        if (width > 0) inlineSizes.set(key, { width, height: next });
+      }
+      setMeasuredHeight(next);
+    };
     const onMessage = (ev: MessageEvent) => {
       const fromInline = Boolean(iframeRef.current && ev.source === iframeRef.current.contentWindow);
       const fromStream = Boolean(streamIframeRef.current && ev.source === streamIframeRef.current.contentWindow);
@@ -2368,22 +2481,21 @@ export const InlineGenui = memo(function InlineGenui({
         b.flushStreamPatchNow(true);
         return;
       }
-      if (data.__ramulusGenuiStreamAck && fromStream) {
-        setStreamShellPainted(true);
-        if (typeof data.height === "number" && Number.isFinite(data.height)) {
-          const next = Math.min(EXPANDED_INLINE_MAX_HEIGHT, Math.max(80, Math.ceil(data.height)));
-          setMeasuredHeight((prev) => {
-            const candidate = streamingRef.current ? Math.max(prev ?? 0, next) : next;
-            return prev === null || Math.abs(prev - candidate) > 2 ? candidate : prev;
-          });
-        }
+      if ((data.__ramulusGenuiStreamAck && fromStream) || (data.__ramulusGenuiHeight && (fromInline || fromStream))) {
+        // The retiring shell can still acknowledge a patch after the canonical frame takes over.
+        if (fromStream && !b.useStreamShellAsFinal && !streamingRef.current && b.canonicalReady) return;
+        if (data.__ramulusGenuiStreamAck && fromStream) setStreamShellPainted(true);
+        applyHeight(data.height, sourceFrameRef.current);
         return;
       }
       if (data.__ramulusGenuiReady && fromInline) {
-        if (typeof data.height === "number" && Number.isFinite(data.height)) {
-          const next = Math.min(EXPANDED_INLINE_MAX_HEIGHT, Math.max(80, Math.ceil(data.height)));
-          setMeasuredHeight((prev) => (prev === null || Math.abs(prev - next) > 2 ? next : prev));
+        // A frame can load before layout, then have its animation frames
+        // and timers throttled until it crosses the viewport. Ask for its
+        // first size from the visible parent once it has a real width.
+        if (data.height === undefined && iframeRef.current?.offsetWidth) {
+          sourceWin?.postMessage({ __ramulusGenuiMeasure: true, nonce }, "*");
         }
+        applyHeight(data.height, sourceFrameRef.current);
         setCanonicalReady(true);
         return;
       }
@@ -2394,7 +2506,13 @@ export const InlineGenui = memo(function InlineGenui({
         return;
       }
       if (data.__ramulusGenuiState && data.patch && typeof data.patch === "object") {
-        if (streamingRef.current && fromStream) return;
+        if (streamingRef.current && fromStream) {
+          const tables = Object.entries(data.patch.set ?? {}).filter(([key]) => key.startsWith("__rm_tbl_"));
+          if (tables.length) {
+            pendingTables.current = mergeGenuiStatePatch(pendingTables.current, { set: Object.fromEntries(tables) });
+          }
+          return;
+        }
         const nextState = patchGenuiSurfaceState(b.surfaceStateKey, data.patch);
         const siblingFrame = fromModal
           ? b.useStreamShellAsFinal
@@ -2427,21 +2545,6 @@ export const InlineGenui = memo(function InlineGenui({
         } else {
           b.scheduleHoverClear();
         }
-        return;
-      }
-      if (
-        data.__ramulusGenuiHeight &&
-        (fromInline || fromStream) &&
-        typeof data.height === "number" &&
-        Number.isFinite(data.height)
-      ) {
-        // Ignore stale height reports from the retiring streaming shell once canonical frame took over
-        if (fromStream && !b.useStreamShellAsFinal && !streamingRef.current && b.canonicalReady) return;
-        const next = Math.min(EXPANDED_INLINE_MAX_HEIGHT, Math.max(80, Math.ceil(data.height)));
-        setMeasuredHeight((prev) => {
-          const candidate = streamingRef.current ? Math.max(prev ?? 0, next) : next;
-          return prev === null || Math.abs(prev - candidate) > 2 ? candidate : prev;
-        });
         return;
       }
       if (data.__ramulusGenuiRpc && typeof data.callId === "string" && typeof data.method === "string") {
@@ -2491,17 +2594,16 @@ export const InlineGenui = memo(function InlineGenui({
             );
           return;
         }
-        if (data.method === "mediaPart") {
+        if (data.method === "mediaPart" || data.method === "cancelMediaPart") {
           const path = data.payload?.path;
           const index = data.payload?.index;
           const player = data.payload?.player;
           const reader = typeof path === "string" ? readers.get(`${expectedNonce}:${path}`) : undefined;
+          if (!reader || sourceWin !== reader.source || typeof player !== "number" || !Number.isSafeInteger(player)) {
+            reply({ ok: false, error: "Invalid media part" });
+            return;
+          }
           if (
-            !reader ||
-            sourceWin !== reader.source ||
-            typeof player !== "number" ||
-            !Number.isSafeInteger(player) ||
-            (!reader.pending.has(player) && reader.pending.size >= MAX_GENUI_RPC_MEDIA_PER_FRAME) ||
             typeof index !== "number" ||
             !Number.isInteger(index) ||
             index < 0 ||
@@ -2510,22 +2612,42 @@ export const InlineGenui = memo(function InlineGenui({
             reply({ ok: false, error: "Invalid media part" });
             return;
           }
-          // Only supersede a seek from this element. Other players can share the same file.
-          reader.pending.get(player)?.abort();
+          // Adjacent parts can be in flight together. The player owns its
+          // prefetch window and explicitly withdraws obsolete reads on seek.
+          const partKey = `${player}:${index}`;
+          if (data.method === "cancelMediaPart") {
+            reader.pending.get(partKey)?.abort();
+            reader.pending.delete(partKey);
+            reply({ ok: true });
+            return;
+          }
+          if (
+            reader.pending.has(partKey) ||
+            reader.pending.size >= MAX_GENUI_RPC_MEDIA_PER_FRAME * 2 ||
+            [...reader.pending.keys()].filter((key) => key.startsWith(`${player}:`)).length >= 2
+          ) {
+            reply({ ok: false, error: "Too many media reads" });
+            return;
+          }
           const ac = new AbortController();
-          reader.pending.set(player, ac);
+          reader.pending.set(partKey, ac);
           void reader.playback
             .readPart(index, ac.signal)
             .then(
               (buffer) => reply({ ok: true, buffer }, [buffer]),
-              () => reply({ ok: false, error: "Media part unavailable" }),
+              (error: unknown) =>
+                reply({
+                  ok: false,
+                  error: "Media part unavailable",
+                  status: error instanceof HostRequestError ? error.status : undefined,
+                }),
             )
             .finally(() => {
-              if (reader.pending.get(player) === ac) reader.pending.delete(player);
+              if (reader.pending.get(partKey) === ac) reader.pending.delete(partKey);
             });
           return;
         }
-        if (data.method === "downloadMedia") {
+        if (data.method === "downloadMedia" || data.method === "controlDownload") {
           const path = typeof data.payload?.path === "string" ? data.payload.path.trim() : "";
           const embedded = /^data:(?:video|audio)\//i.test(path);
           const key = embedded ? expectedNonce : `${expectedNonce}:${path}`;
@@ -2533,19 +2655,39 @@ export const InlineGenui = memo(function InlineGenui({
           if (
             streamingRef.current ||
             navigator.userActivation?.isActive === false ||
-            downloads.has(key) ||
+            !path ||
             !sourceWin ||
             (!embedded && !mediaRequests.get(sourceWin)?.has(path))
           ) {
             reply({ ok: false });
             return;
           }
-          downloads.add(key);
+          const active = downloads.get(key);
+          if (data.method === "controlDownload") {
+            if (!active) return reply({ ok: false });
+            switch (data.payload?.action) {
+              case "pause":
+                active.pause();
+                break;
+              case "resume":
+                active.resume();
+                break;
+              case "cancel":
+                active.cancel();
+                break;
+              default:
+                return reply({ ok: false });
+            }
+            return reply({ ok: true });
+          }
+          if (active) return reply({ ok: false });
+          const transfer = new MediaTransfer((progress) => reply({ progress }));
+          downloads.set(key, transfer);
           const title = typeof data.payload?.title === "string" ? data.payload.title.slice(0, 120) : "";
           void b
-            .downloadMedia(path, title, data.payload?.saveAs === true)
+            .downloadMedia(path, title, data.payload?.saveAs === true, transfer)
             .then(
-              (ok) => reply({ ok }),
+              (ok) => reply({ ok: Boolean(ok), cancelled: ok === "cancelled" }),
               () => reply({ ok: false }),
             )
             .finally(() => downloads.delete(key));
@@ -2566,6 +2708,7 @@ export const InlineGenui = memo(function InlineGenui({
             .loadGenuiMedia(rawPath, {
               allowLarge: data.payload?.allowLarge === true,
               segmented: data.payload?.segmented === true,
+              convert: data.payload?.convert === true && desktop && loadedMediaKeysRef.current.has(rawPath),
               signal: lifetime.signal,
             })
             .then(({ playback, ...res }) => {
@@ -2627,7 +2770,8 @@ export const InlineGenui = memo(function InlineGenui({
           void b
             .readWorkspaceFileForGenui(rawPath)
             .then((res) => {
-              const parsed = JSON.parse(res.content);
+              if (res.truncated) throw new Error("JSON exceeds the workspace read limit");
+              const parsed = JSON.parse(res.content.replace(/^\ufeff/, ""));
               reply({ ok: true, path: res.path, data: parsed });
             })
             .catch((err) => reply({ ok: false, error: err instanceof Error ? err.message : "JSON read failed" }));
@@ -2651,27 +2795,52 @@ export const InlineGenui = memo(function InlineGenui({
         }
         const payload = data.payload && typeof data.payload === "object" ? data.payload : {};
         const playbackId = payload.playbackId;
-        b.handleBridgeAction(
-          data.action,
-          payload,
-          data.action === "openMedia" && Number.isSafeInteger(playbackId)
-            ? (state) => {
-                if (!mountedRef.current || !sourceWin || sourceFrameRef.current?.contentWindow !== sourceWin) return;
-                sourceWin.postMessage({ __ramulusGenuiPlayback: true, nonce: expectedNonce, playbackId, state }, "*");
-              }
-            : undefined,
-        );
+        if (data.action === "openMedia" && Number.isSafeInteger(playbackId)) {
+          const path = typeof payload.path === "string" ? payload.path.trim() : "";
+          const reader = readers.get(`${expectedNonce}:${path}`);
+          const bounds = payload.origin;
+          b.handleBridgeAction(data.action, payload, {
+            origin: () => {
+              const frame = sourceFrameRef.current;
+              if (
+                !frame?.isConnected ||
+                frame.contentWindow !== sourceWin ||
+                !Array.isArray(bounds) ||
+                bounds.length !== 4 ||
+                !bounds.every((n) => Number.isFinite(n) && n >= 0 && n <= 1)
+              )
+                return null;
+              const [x, y, w, h] = bounds;
+              if (x + w > 1.01 || y + h > 1.01 || !w || !h) return null;
+              const rect = frame.getBoundingClientRect();
+              return new DOMRect(
+                rect.left + x * rect.width,
+                rect.top + y * rect.height,
+                w * rect.width,
+                h * rect.height,
+              );
+            },
+            playback: reader?.source === sourceWin ? reader.playback : undefined,
+            onPlaybackReturn: (state) => {
+              if (!mountedRef.current || !sourceWin || sourceFrameRef.current?.contentWindow !== sourceWin) return;
+              sourceWin.postMessage({ __ramulusGenuiPlayback: true, nonce: expectedNonce, playbackId, state }, "*");
+            },
+          });
+        } else {
+          b.handleBridgeAction(data.action, payload);
+        }
       }
     };
     window.addEventListener("message", onMessage);
     return () => {
       lifetime.abort();
+      for (const transfer of downloads.values()) transfer.cancel();
       for (const reader of readers.values()) {
         for (const pending of reader.pending.values()) pending.abort();
       }
       window.removeEventListener("message", onMessage);
     };
-  }, [modalNonce, nonce, streamNonce]);
+  }, [desktop, modalNonce, nonce, streamNonce]);
 
   const title = doc?.title ?? directive.title ?? t("genui.label");
 
@@ -2728,12 +2897,13 @@ export const InlineGenui = memo(function InlineGenui({
     : doubleBufferHolding
       ? t("genui.finalizing")
       : t("genui.loading");
-  const streamPct =
-    streaming && streamBytes > 0
-      ? Math.min(94, Math.max(14, Math.round(Math.log2(streamBytes + 64) * 8)))
-      : doubleBufferHolding
-        ? 98
-        : null;
+  const statusHeader = (
+    <div className="genui-skel-head">
+      <span className="genui-skel-dot" aria-hidden="true" />
+      <span className="genui-skel-title">{title}</span>
+      <span className={streaming && streamBytes > 0 ? "genui-skel-status" : "sr-only"}>{streamStatus}</span>
+    </div>
+  );
 
   // Pure loading / pre-content streaming skeleton (before first renderable DOM node arrives, or Host fetch / non-streamed lib load)
   const showPureSkeleton =
@@ -2744,26 +2914,13 @@ export const InlineGenui = memo(function InlineGenui({
   if (showPureSkeleton) {
     return (
       <div
+        ref={shellRef}
         className="genui-shell is-loading"
+        style={{ minHeight: measuredHeight ?? undefined }}
         data-genui-streaming={streaming ? "true" : undefined}
-        style={{ minHeight: `${Math.min(directive.height ?? 180, 320)}px` }}
         aria-busy="true"
       >
-        <div className="genui-skel-head">
-          <span className="genui-skel-dot" aria-hidden="true" />
-          <span className="genui-skel-title">{title}</span>
-          <span className="genui-skel-status">{streamStatus}</span>
-        </div>
-        {streamPct !== null ? (
-          <div className="genui-skel-prog" aria-hidden="true">
-            <span style={{ width: `${streamPct}%` }} />
-          </div>
-        ) : null}
-        <div className="genui-skel-bars" aria-hidden="true">
-          <span style={{ width: "68%" }} />
-          <span style={{ width: "92%" }} />
-          <span style={{ width: "54%" }} />
-        </div>
+        {statusHeader}
       </div>
     );
   }
@@ -2795,14 +2952,7 @@ export const InlineGenui = memo(function InlineGenui({
   }
 
   const isLiveStreamingChrome = streaming || doubleBufferHolding;
-  const frameHeight = Math.min(
-    measuredHeight ?? directive.height ?? doc?.heightHint ?? 240,
-    EXPANDED_INLINE_MAX_HEIGHT,
-  );
-  const canExpandHeight =
-    !isLiveStreamingChrome && view === "preview" && frameHeight > DEFAULT_INLINE_MAX_HEIGHT + INLINE_CLIP_HYSTERESIS;
-  const clipped = canExpandHeight && !heightExpanded;
-  const displayHeight = clipped ? DEFAULT_INLINE_MAX_HEIGHT : frameHeight;
+  const frameHeight = Math.min(measuredHeight ?? directive.height ?? doc?.heightHint ?? 240, GENUI_MAX_INLINE_HEIGHT);
   const showIncompleteBar =
     !streaming && !doubleBufferHolding && ((completeness && !completeness.complete) || auditIssue !== null);
   const incompleteDetail =
@@ -2845,21 +2995,7 @@ export const InlineGenui = memo(function InlineGenui({
         scheduleHoverClear();
       }}
     >
-      {/* Keep the exact calm header + thin hairline progress feel while progressive content draws underneath */}
-      {isLiveStreamingChrome ? (
-        <div className="genui-stream-head">
-          <div className="genui-skel-head">
-            <span className="genui-skel-dot" aria-hidden="true" />
-            <span className="genui-skel-title">{title}</span>
-            <span className="genui-skel-status">{streamStatus}</span>
-          </div>
-          {streamPct !== null ? (
-            <div className="genui-skel-prog" aria-hidden="true">
-              <span style={{ width: `${streamPct}%` }} />
-            </div>
-          ) : null}
-        </div>
-      ) : null}
+      {isLiveStreamingChrome ? statusHeader : null}
 
       {/* Floating Tier-4 frosted glass pill on desktop hover/focus; quiet always-reachable bar on coarse pointers */}
       {!isLiveStreamingChrome && doc ? (
@@ -2933,10 +3069,7 @@ export const InlineGenui = memo(function InlineGenui({
           {(keepStreamShellMounted && (streamFrameSource.src || streamFrameSource.srcDoc)) ||
           (srcDoc && (frameSource.src || frameSource.srcDoc)) ? (
             <>
-              <div
-                className={`genui-frame-wrap${clipped ? " is-clipped" : ""}`}
-                style={clipped ? { maxHeight: `${DEFAULT_INLINE_MAX_HEIGHT}px` } : undefined}
-              >
+              <div className="genui-frame-wrap">
                 {keepStreamShellMounted && (streamFrameSource.src || streamFrameSource.srcDoc) ? (
                   <iframe
                     key="stream-shell"
@@ -2945,8 +3078,7 @@ export const InlineGenui = memo(function InlineGenui({
                     title={title}
                     /* SECURITY INVARIANT: NEVER grant allow-same-origin, allow-top-navigation, or allow-popups */
                     sandbox="allow-scripts allow-forms"
-                    allow="fullscreen"
-                    allowFullScreen
+                    allow={framePermissions}
                     referrerPolicy="no-referrer"
                     src={streamFrameSource.src}
                     srcDoc={streamFrameSource.srcDoc}
@@ -2966,8 +3098,7 @@ export const InlineGenui = memo(function InlineGenui({
                     title={title}
                     /* SECURITY INVARIANT: NEVER grant allow-same-origin, allow-top-navigation, or allow-popups */
                     sandbox="allow-scripts allow-forms"
-                    allow="fullscreen"
-                    allowFullScreen
+                    allow={framePermissions}
                     referrerPolicy="no-referrer"
                     src={frameSource.src}
                     srcDoc={frameSource.srcDoc}
@@ -2980,20 +3111,6 @@ export const InlineGenui = memo(function InlineGenui({
                   />
                 ) : null}
               </div>
-              {canExpandHeight ? (
-                <div className={`genui-foot${!heightExpanded ? " is-overlay" : ""}`}>
-                  <button
-                    type="button"
-                    className="btn xs genui-expand-btn"
-                    onClick={() => {
-                      api?.platform.haptics?.selection?.();
-                      setHeightExpanded((v) => !v);
-                    }}
-                  >
-                    {t(heightExpanded ? "genui.collapseHeight" : "genui.expandHeight")}
-                  </button>
-                </div>
-              ) : null}
               {!isLiveStreamingChrome && runtimeError ? (
                 <div className="genui-fix-bar" role="status">
                   <span className="genui-fix-msg" title={runtimeError}>
@@ -3064,12 +3181,8 @@ export const InlineGenui = memo(function InlineGenui({
               ) : null}
             </>
           ) : srcDoc || keepStreamShellMounted ? (
-            <div className="genui-frame-wrap is-pending" style={{ minHeight: `${displayHeight}px` }} aria-busy="true">
-              <div className="genui-skel-bars" aria-hidden="true" style={{ padding: "18px 20px" }}>
-                <span style={{ width: "68%" }} />
-                <span style={{ width: "92%" }} />
-                <span style={{ width: "54%" }} />
-              </div>
+            <div className="genui-frame-wrap is-pending" style={{ minHeight: frameHeight }} aria-busy="true">
+              {isLiveStreamingChrome ? null : statusHeader}
             </div>
           ) : null}
         </div>
@@ -3120,8 +3233,7 @@ export const InlineGenui = memo(function InlineGenui({
                       className="genui-modal-frame"
                       title={title}
                       sandbox="allow-scripts allow-forms"
-                      allow="fullscreen"
-                      allowFullScreen
+                      allow={framePermissions}
                       referrerPolicy="no-referrer"
                       src={modalFrameSource.src}
                       srcDoc={modalFrameSource.srcDoc}

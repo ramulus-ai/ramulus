@@ -10,6 +10,11 @@ import type {
   VoiceTranscribeResult,
 } from "@ramulus/core";
 
+// Keep literal header string here to preserve zero-Zod runtime bundle in Electron main.
+// Must stay identical to VOICE_ACCEPT_HEADER in @ramulus/core (121 bytes <= 128-byte CORS safelist).
+const DESKTOP_VOICE_ACCEPT =
+  "application/vnd.ramulus.voice.v4+json;v=5,application/vnd.ramulus.voice.v3+json,application/vnd.ramulus.voice.v2+json,*/*";
+
 export interface DesktopLocalHostClientOptions {
   baseUrl: string;
   token?: string | null | undefined;
@@ -55,10 +60,11 @@ export function createDesktopHostClient(options: DesktopLocalHostClientOptions):
       method?: "GET" | "POST" | "DELETE";
       body?: string;
       operator?: boolean;
+      accept?: string;
       signal?: AbortSignal | undefined;
     } = {},
   ): Promise<T> {
-    const headers: Record<string, string> = { accept: "application/json" };
+    const headers: Record<string, string> = { accept: init.accept ?? "application/json" };
     if (token) {
       headers.authorization = `${init.operator ? "Ramulus-Host" : "Bearer"} ${token}`;
     }
@@ -95,7 +101,7 @@ export function createDesktopHostClient(options: DesktopLocalHostClientOptions):
       const isSignal = opts !== undefined && "aborted" in opts;
       const signal = isSignal ? opts : opts?.signal;
       const fresh = !isSignal && Boolean(opts?.fresh);
-      return requestJson<SystemDoctorReport>(fresh ? "/api/system/doctor?fresh=1" : "/api/system/doctor", {
+      return requestJson<SystemDoctorReport>(`/api/system/doctor?catalog=2${fresh ? "&fresh=1" : ""}`, {
         operator: true,
         signal,
       });
@@ -112,9 +118,10 @@ export function createDesktopHostClient(options: DesktopLocalHostClientOptions):
         body: "{}",
         signal,
       }),
-    getVoiceStatus: (signal) => requestJson<LocalVoiceStatus>("/api/voice/status", { operator: true, signal }),
+    getVoiceStatus: (signal) =>
+      requestJson<LocalVoiceStatus>("/api/voice/status", { operator: true, accept: DESKTOP_VOICE_ACCEPT, signal }),
     async transcribeVoiceAudio(input, signal) {
-      const headers: Record<string, string> = { accept: "application/json" };
+      const headers: Record<string, string> = { accept: DESKTOP_VOICE_ACCEPT };
       if (token) headers.authorization = `Ramulus-Host ${token}`;
       const mime = input.mime || "audio/wav";
       const fileName = input.fileName || "dictation.wav";

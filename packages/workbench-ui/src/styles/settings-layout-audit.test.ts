@@ -40,8 +40,8 @@ describe("Settings layout, spacing & visual craft invariants", () => {
     expect(shell).toMatch(/\.set-nav\s*\{[^}]*grid-column:\s*1;[^}]*grid-row:\s*2;/);
   });
 
-  it("centers lazy Settings loading inside the available page surface", () => {
-    expect(settingsCss).toMatch(
+  it("reserves the Settings page before the first import and during page switches", () => {
+    expect(readSrc("styles/shell.css")).toMatch(
       /\.set-page\s*\{[\s\S]*?box-sizing:\s*border-box;[\s\S]*?min-height:\s*100%;[\s\S]*?display:\s*flex;[\s\S]*?flex-direction:\s*column;/,
     );
     expect(settingsCss).toMatch(
@@ -87,10 +87,18 @@ describe("Settings layout, spacing & visual craft invariants", () => {
     );
   });
 
-  it("prevents narrow-container 180px height collision and preserves sheet width tokens & mobile safe areas", () => {
-    expect(settingsCss).toMatch(
-      /\.set-row:not\(\.sysperm-row\):has\(\.ctl > :not\(\.set-save\) ~ :not\(\.set-save\)\)[\s\S]*?:not\(:has\(\.ctl > button\[aria-haspopup="menu"\]:not\(\.ibtn\)\)\)/,
-    );
+  it("wraps multiple narrow controls separately and keeps a single action aligned to the end", () => {
+    const multi = ".set-row:not(.sysperm-row):has(> .ctl > * ~ *)";
+    const single = '.set-row:has(> .ctl > .btn:only-child:not([aria-haspopup="menu"]))';
+    const controls = settingsCss.slice(settingsCss.indexOf(multi), settingsCss.indexOf(single));
+    expect(controls).toContain(':has(> .ctl > :is(.sl, .zrow, .pstep, .seg, button[aria-haspopup="menu"]:not(.ibtn)))');
+    expect(controls).toMatch(/& > \.ctl\s*\{\s*flex: 1 0 100%;[^}]*flex-wrap: wrap;/);
+    expect(controls).toMatch(/\.switch:not\(:only-child\)\s*\{\s*margin-inline-start: auto;/);
+    const action = settingsCss.slice(settingsCss.indexOf(single));
+    expect(action).toMatch(/^[^{]+\{[^}]*flex: 1 1 180px;[^}]*}\s*& > \.ctl\s*\{\s*margin-inline-start: auto;/);
+  });
+
+  it("preserves sheet width tokens and mobile safe areas", () => {
     expect(settingsCss).toMatch(
       /\.set-veil\[data-seat="push"\]\s+\.set-stage\s*>\s*\.set-sheet\s*\{[\s\S]*?var\(--set-sheet-w/,
     );

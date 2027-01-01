@@ -3,6 +3,7 @@
 import { z } from "zod";
 import { LibraryHook } from "./library-hooks.ts";
 import { AgentAccessMode, ExecutorId, Id } from "./model.ts";
+import { NativeCliDeclarations } from "./native-cli.ts";
 import {
   GuidanceScenario,
   RamulusEnvContext,
@@ -114,6 +115,9 @@ export const LibraryMcpOAuth = z.object({
 export type LibraryMcpOAuth = z.infer<typeof LibraryMcpOAuth>;
 
 const mcpCommon = {
+  /** Per-server Host Router limits, in seconds. Native direct clients control their own timeouts. */
+  callTimeoutSec: z.number().int().min(1).max(1800).optional(),
+  idleTimeoutSec: z.number().int().min(15).max(86400).optional(),
   /** Optional startup/probe timeout in seconds (Codex startup_timeout_sec & Host health probe). */
   startupTimeoutSec: z.number().int().min(1).max(600).optional(),
   /** Individual tool names disabled on this server (enforced by Router, Engine, and supported native configs). */
@@ -207,11 +211,17 @@ export const LibrarySkill = z.object({
   argumentHint: z.string().trim().max(160).optional(),
   /** Optional external directory symlinked directly into the Skill store (instead of copying). */
   linkedDir: z.string().trim().min(1).max(1024).nullable().optional(),
+  /** Explicit, unambiguous calls to another Skill from the same source. No implicit assignments. */
+  calls: z
+    .array(z.object({ name: slug, subpath: z.string().max(512) }))
+    .max(64)
+    .optional(),
   /** True when this skill directory contains a `code.js` module callable via `skills.<name>(args)` in MCP Router code mode. */
   hasCode: z.boolean().optional(),
   /** Relative paths of non-SKILL.md files stored in this skill's directory (scripts/, assets/, templates/, code.js, etc.). */
   assetFiles: z.array(z.string().min(1).max(260)).max(256).optional(),
   domain: SkillDomain.optional(),
+  nativeTools: NativeCliDeclarations.optional(),
 });
 export type LibrarySkill = z.infer<typeof LibrarySkill>;
 
@@ -352,6 +362,7 @@ export const LibraryOrigin = z.discriminatedUnion("kind", [
   }),
   z.object({
     kind: z.literal("local_dir"),
+    subpath: z.string().max(512).optional(),
     path: z.string().min(1).max(1024),
     fetchedDigest: z.string().max(80).optional(),
     fetchedAt: z.number().int().optional(),
@@ -405,7 +416,16 @@ export function libraryProfileAddress(id: string): { executor: string; profileId
   }
 }
 
-/** Shared optimistic and committed projection. An untouched slot keeps its revision pin. */
+/** Inheritance clears a workspace override. A pin (including explicit latest) is an enable action. */
+export function validLibraryTargetChange(
+  target: Pick<LibraryTarget, "workspaceId" | "pinnedRevision">,
+  enabled: boolean,
+  inherit = false,
+): boolean {
+  return (!inherit || target.workspaceId !== null) && (target.pinnedRevision === undefined || (enabled && !inherit));
+}
+
+/** Shared optimistic and committed projection. Return the input for an unchanged assignment. */
 export function changeLibraryTarget(
   targets: LibraryTarget[],
   target: LibraryTarget,
@@ -413,17 +433,24 @@ export function changeLibraryTarget(
   inherit = false,
 ): LibraryTarget[] {
   const { workspaceId, executor, pinnedRevision } = target;
-  const rest = targets.filter((t) => t.executor !== executor || t.workspaceId !== workspaceId);
-  const globalOn = rest.some((t) => t.executor === executor && t.workspaceId === null && t.mode !== "disable");
-  const next = { workspaceId, executor, ...(pinnedRevision !== undefined ? { pinnedRevision } : {}) };
-  if (workspaceId === null) {
-    return enabled
-      ? [...rest, next]
-      : rest.filter((t) => !(t.workspaceId !== null && t.executor === executor && t.mode === "disable"));
+  if (!validLibraryTargetChange(target, enabled, inherit)) return targets;
+  const current = resolveLibraryTarget({ targets }, workspaceId, executor);
+  if (!inherit && pinnedRevision === undefined && current.enabled === enabled) return targets;
+  const index = targets.findIndex((t) => t.executor === executor && t.workspaceId === workspaceId);
+  if (inherit) return index < 0 ? targets : targets.filter((_, i) => i !== index);
+  if (workspaceId === null && !enabled) {
+    return targets.filter((t) => t.executor !== executor || (t.workspaceId !== null && t.mode !== "disable"));
   }
-  if (inherit) return rest;
-  if (enabled) return globalOn && !pinnedRevision ? rest : [...rest, next];
-  return globalOn ? [...rest, { executor, workspaceId, mode: "disable" }] : rest;
+  if (index >= 0 && current.enabled && current.pinnedRevision === pinnedRevision) return targets;
+  const globalOn = workspaceId !== null && resolveLibraryTarget({ targets }, null, executor).enabled;
+  if (pinnedRevision === undefined && enabled === globalOn) return targets.filter((_, i) => i !== index);
+  const next: LibraryTarget = {
+    workspaceId,
+    executor,
+    ...(!enabled ? { mode: "disable" } : {}),
+    ...(pinnedRevision !== undefined ? { pinnedRevision } : {}),
+  };
+  return index < 0 ? [...targets, next] : targets.map((t, i) => (i === index ? next : t));
 }
 
 export const LibraryEntry = z.object({
@@ -437,6 +464,8 @@ export const LibraryEntry = z.object({
   offHere: z.boolean().optional(),
   /** Machine-local only: omit this entry from portable backups and WebDAV sync. */
   localOnly: z.boolean().optional(),
+  /** Read-only marker on scoped snapshots. A projected connection must never replace the actual server. */
+  serverRedacted: z.literal(true).optional(),
   /** Name of the owning Library plugin bundle when installed from a Claude/Codex/Pi plugin. */
   pluginBundle: z.string().trim().min(1).max(128).optional(),
   /** True when the upstream repository removed this skill's folder on its last update check. */
@@ -476,6 +505,8 @@ export function editLibraryEntry(entry: LibraryEntry, change: LibraryBatchChange
 
 /** Start and resume use the immutable resources adopted when the Agent was created. */
 const LibraryPayload = z.object({
+  /** Exact revision chosen during resolution. Absent for sessions created before tracking. */
+  entryRevisions: z.record(Id, z.number().int().positive()).optional(),
   /** Profiles projected as process-scoped native subagents when enabled and supported. */
   subagents: z
     .array(
@@ -556,6 +587,9 @@ export function selectLibraryAccount(snapshot: LibraryAdoption, profileId?: stri
   const subagents = merge(base.subagents ?? [], extra.subagents ?? []);
   return {
     ...base,
+    ...(base.entryRevisions || extra.entryRevisions
+      ? { entryRevisions: { ...extra.entryRevisions, ...base.entryRevisions } }
+      : {}),
     skills: merge(base.skills, extra.skills),
     instructions: [base.instructions, extra.instructions].filter(Boolean).join("\n\n"),
     servers: merge(base.servers, extra.servers),
@@ -563,7 +597,11 @@ export function selectLibraryAccount(snapshot: LibraryAdoption, profileId?: stri
     ...(subagents.length ? { subagents } : {}),
   };
 }
-export type LibraryLaunch = LibraryAdoption & { directory: string };
+/** Host-verified revision copies are resolved at launch, never accepted from the adoption payload. */
+export type LibraryLaunch = LibraryAdoption & {
+  directory: string;
+  skillDirectories?: Readonly<Record<string, string>>;
+};
 
 export interface EffectiveTargetResolution {
   enabled: boolean;
@@ -598,10 +636,29 @@ export function resolveLibraryTarget(
   return { enabled: false, source: "none", pinnedRevision: 0 };
 }
 
-export interface AdoptLibraryOptions {
-  accountTargets?: boolean;
-  /** Active instruction set ID (default: "default"). Instructions in other sets are skipped. */
+type InstructionSelection = {
   activeInstructionSetId?: string;
+  instructionSets?: readonly { id: string; executors?: readonly string[] | undefined }[];
+};
+
+/** A set only gates explicit assignments. It never adds new recipients. */
+export function instructionSetOrder(settings: InstructionSelection, executor?: string) {
+  const base = settings.activeInstructionSetId ?? "default";
+  const ids = [base];
+  const owner = executor && (libraryProfileAddress(executor)?.executor ?? executor);
+  for (const set of settings.instructionSets ?? []) {
+    if (set.id !== base && (owner ? set.executors?.includes(owner) : set.executors?.length)) ids.push(set.id);
+  }
+  return {
+    ids,
+    includes: (resource: LibraryInstruction) => ids.includes(resource.setId ?? "default"),
+    compare: (a: LibraryInstruction, b: LibraryInstruction) =>
+      ids.indexOf(a.setId ?? "default") - ids.indexOf(b.setId ?? "default") || a.order - b.order,
+  };
+}
+
+export interface AdoptLibraryOptions extends InstructionSelection {
+  accountTargets?: boolean;
   /** Optional historical revision lookup for pinnedRevision > 0 targets. */
   resolveRevision?: (entryId: string, revision: number) => LibraryResource | null;
 }
@@ -612,7 +669,7 @@ export function adoptLibrary(
   executor: string,
   options: AdoptLibraryOptions = {},
 ): LibraryAdoption {
-  const activeSetId = options.activeInstructionSetId ?? "default";
+  const selection = instructionSetOrder(options, executor);
   const additions = new Map<string, LibraryEntry[]>();
   if (options.accountTargets !== false) {
     for (const entry of entries) {
@@ -635,12 +692,18 @@ export function adoptLibrary(
     }
   }
   const accountAdditions = Array.from(additions, ([profileId, items]) => {
-    const { skills, servers, hooks, subagents, instructions } = adoptLibrary(items, workspaceId, executor, {
-      ...options,
-      accountTargets: false,
-    });
+    const { skills, servers, hooks, subagents, instructions, entryRevisions } = adoptLibrary(
+      items,
+      workspaceId,
+      executor,
+      {
+        ...options,
+        accountTargets: false,
+      },
+    );
     return {
       profileId,
+      ...(entryRevisions ? { entryRevisions } : {}),
       skills,
       hooks,
       instructions,
@@ -649,18 +712,23 @@ export function adoptLibrary(
     };
   });
   const resolvedPairs: Array<{ entry: LibraryEntry; resource: LibraryResource }> = [];
+  const entryRevisions: Record<string, number> = {};
   for (const entry of entries) {
     const res = resolveLibraryTarget(entry, workspaceId, executor);
     if (!res.enabled) continue;
     let resource = entry.resource;
-    if (res.pinnedRevision > 0 && res.pinnedRevision !== entry.revision && options.resolveRevision) {
-      const pinned = options.resolveRevision(entry.id, res.pinnedRevision);
-      if (pinned && pinned.kind === entry.resource.kind) resource = pinned;
+    let revision = entry.revision;
+    if (res.pinnedRevision > 0 && res.pinnedRevision !== entry.revision) {
+      const pinned = options.resolveRevision?.(entry.id, res.pinnedRevision);
+      if (!pinned || pinned.kind !== entry.resource.kind) continue;
+      if (pinned && pinned.kind === entry.resource.kind) {
+        resource = pinned;
+        revision = res.pinnedRevision;
+      }
     }
-    if (resource.kind === "instruction") {
-      const entrySet = resource.setId ?? "default";
-      if (entrySet !== activeSetId) continue;
-    }
+    if (resource.kind === "instruction" && !selection.includes(resource)) continue;
+    if (resource.kind !== "suite" && !(resource.kind === "profile" && resource.nativeSubagentEligible === false))
+      entryRevisions[entry.id] = revision;
     resolvedPairs.push({ entry, resource });
   }
 
@@ -718,7 +786,7 @@ export function adoptLibrary(
   const instructions = resolvedPairs
     .map(({ resource }) => resource)
     .filter((resource): resource is LibraryInstruction => resource.kind === "instruction")
-    .sort((a, b) => a.order - b.order)
+    .sort(selection.compare)
     .map((resource) => {
       const addendum = resource.executorAddenda?.[executor]?.trim();
       return addendum ? `${resource.text.trim()}\n\n${addendum}` : resource.text;
@@ -727,6 +795,7 @@ export function adoptLibrary(
 
   return {
     instructions,
+    entryRevisions,
     ...(accountAdditions.length ? { accountAdditions } : {}),
     skills,
     hooks: resolvedPairs.flatMap(({ entry, resource }) =>
@@ -736,4 +805,30 @@ export function adoptLibrary(
     ...(subagents.length ? { subagents } : {}),
     guidanceScenario: "default",
   };
+}
+
+/** Explicit calls resolve by source coordinates, including renamed installations.
+ * Manual Skills with the same name never satisfy a discovered dependency. */
+export function librarySkillCalls(entry: LibraryEntry, entries: readonly LibraryEntry[]) {
+  const origin = entry.origin;
+  const normalize = (path: string) => path.replaceAll("\\", "/").replace(/\/+$/, "");
+  return (entry.resource.kind === "skill" ? (entry.resource.calls ?? []) : []).map((call) => {
+    const matches = entries.filter((candidate) => {
+      const target = candidate.origin;
+      if (!target || candidate.resource.kind !== "skill" || candidate.id === entry.id || target.kind !== origin?.kind)
+        return false;
+      if (origin.kind === "github" && target.kind === "github")
+        return origin.repo === target.repo && origin.ref === target.ref && (target.subpath ?? "") === call.subpath;
+      if (origin.kind === "git" && target.kind === "git")
+        return origin.url === target.url && origin.ref === target.ref && (target.subpath ?? "") === call.subpath;
+      if (origin.kind === "local_dir" && target.kind === "local_dir" && origin.subpath) {
+        const path = normalize(origin.path);
+        if (!path.endsWith(`/${origin.subpath}`) || call.subpath.split("/").some((p) => p === ".." || p === "."))
+          return false;
+        return normalize(target.path) === normalize(path.slice(0, -origin.subpath.length) + call.subpath);
+      }
+      return false;
+    });
+    return { ...call, target: matches.length === 1 ? matches[0] : undefined };
+  });
 }

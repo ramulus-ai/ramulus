@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use crate::video_activity::VideoActivity;
 use anyhow::{anyhow, bail, ensure, Result};
 use block2::RcBlock;
 use objc2::rc::Retained;
@@ -18,6 +19,13 @@ use objc2_foundation::{NSDictionary, NSError, NSNumber, NSObject, NSString, NSUR
 use ramulus_computer_core::video::{VideoCodec, VideoOptions, VideoQuality, VideoStats};
 use screencapturekit::prelude::{CMSampleBuffer, CMSampleBufferExt, CMTime};
 use screencapturekit::CVPixelBuffer;
+
+#[link(name = "CoreVideo", kind = "framework")]
+extern "C" {
+    static kCVPixelBufferWidthKey: &'static NSString;
+    static kCVPixelBufferHeightKey: &'static NSString;
+    static kCVPixelBufferPixelFormatTypeKey: &'static NSString;
+}
 
 #[link(name = "AVFoundation", kind = "framework")]
 extern "C" {
@@ -31,6 +39,7 @@ extern "C" {
     static AVVideoCompressionPropertiesKey: &'static NSString;
     static AVVideoAverageBitRateKey: &'static NSString;
     static AVVideoExpectedSourceFrameRateKey: &'static NSString;
+    static AVVideoMaxKeyFrameIntervalDurationKey: &'static NSString;
     static AVVideoMaxKeyFrameIntervalKey: &'static NSString;
     static AVVideoAllowFrameReorderingKey: &'static NSString;
 }
@@ -85,6 +94,7 @@ pub(super) struct Writer {
     stats: VideoStats,
     // Keep one frame until its real duration is known, including idle time.
     pending: Option<(CVPixelBuffer, f64)>,
+    _activity: Option<VideoActivity>,
 }
 
 // SAFETY: See above. The handles never escape and Writer is not Sync.
@@ -97,6 +107,10 @@ fn writer_error(writer: &AnyObject) -> anyhow::Error {
 
 impl Writer {
     pub(super) fn new(path: &Path, width: u32, height: u32, options: VideoOptions) -> Result<Self> {
+        let activity = options
+            .studio
+            .as_ref()
+            .map(|_| VideoActivity::begin("Studio video capture"));
         let bitrate = target_bitrate(width, height, &options);
         let path = NSString::from_str(path.to_str().ok_or_else(|| anyhow!("invalid MP4 path"))?);
         // SAFETY: AVFoundation keys are framework-owned NSString constants.
@@ -106,20 +120,25 @@ impl Writer {
                 VideoCodec::H264 => AVVideoCodecTypeH264,
                 VideoCodec::Hevc => AVVideoCodecTypeHEVC,
             };
-            let compression = NSDictionary::from_retained_objects(
-                &[
-                    AVVideoAverageBitRateKey,
-                    AVVideoExpectedSourceFrameRateKey,
-                    AVVideoMaxKeyFrameIntervalKey,
-                    AVVideoAllowFrameReorderingKey,
-                ],
-                &[
-                    NSNumber::new_u32(bitrate),
-                    NSNumber::new_u32(options.fps),
-                    NSNumber::new_u32(options.fps * 2),
-                    NSNumber::new_bool(false),
-                ],
-            );
+            let mut keys = vec![
+                AVVideoAverageBitRateKey,
+                AVVideoExpectedSourceFrameRateKey,
+                AVVideoMaxKeyFrameIntervalKey,
+                AVVideoAllowFrameReorderingKey,
+            ];
+            let mut values = vec![
+                NSNumber::new_u32(bitrate),
+                NSNumber::new_u32(options.fps),
+                NSNumber::new_u32(options.fps * 2),
+                NSNumber::new_bool(false),
+            ];
+            // Count alone can span minutes when ScreenCaptureKit is idle.
+            // AVFoundation exposes the duration key for H.264 only.
+            if options.studio.is_some() && matches!(options.codec, VideoCodec::H264) {
+                keys.push(AVVideoMaxKeyFrameIntervalDurationKey);
+                values.push(NSNumber::new_f64(2.0));
+            }
+            let compression = NSDictionary::from_retained_objects(&keys, &values);
             let settings = NSDictionary::<NSString, NSObject>::from_retained_objects(
                 &[
                     AVVideoCodecKey,
@@ -154,9 +173,25 @@ impl Writer {
                 assetWriterInputWithMediaType: AVMediaTypeVideo, outputSettings: &*settings];
             let _: () = msg_send![&*input, setExpectsMediaDataInRealTime: true];
             let _: () = msg_send![&*input, setMediaTimeScale: 60_000i32];
+            // Let AVFoundation configure the encoder during startWriting.
+            // Inferring the format on the first append can hold all of
+            // ScreenCaptureKit's surfaces for several refresh intervals.
+            // These describe the same full-range NV12 buffers we append.
+            let attributes = NSDictionary::from_retained_objects(
+                &[
+                    kCVPixelBufferPixelFormatTypeKey,
+                    kCVPixelBufferWidthKey,
+                    kCVPixelBufferHeightKey,
+                ],
+                &[
+                    NSNumber::new_u32(u32::from_be_bytes(*b"420f")),
+                    NSNumber::new_u32(width),
+                    NSNumber::new_u32(height),
+                ],
+            );
             let adaptor: Retained<AnyObject> = msg_send![class!(AVAssetWriterInputPixelBufferAdaptor),
                 assetWriterInputPixelBufferAdaptorWithAssetWriterInput: &*input,
-                sourcePixelBufferAttributes: std::ptr::null::<AnyObject>()];
+                sourcePixelBufferAttributes: &*attributes];
             let can_add: bool = msg_send![&*writer, canAddInput: &*input];
             ensure!(can_add, "cannot add video input to MP4");
             let _: () = msg_send![&*writer, addInput: &*input];
@@ -184,6 +219,7 @@ impl Writer {
                     dropped_frames: 0,
                 },
                 pending: None,
+                _activity: activity,
             })
         }
     }
@@ -211,6 +247,21 @@ impl Writer {
             self.stats.frames += 1;
         }
         self.pending = Some((buffer, seconds));
+        Ok(())
+    }
+
+    // ScreenCaptureKit only delivers changes. Periodically submit the
+    // already-protected surface to let AVAssetWriter seal an idle fragment
+    // even if the process disappears before a second image arrives.
+    pub(super) fn checkpoint_idle(&mut self, until: f64) -> Result<()> {
+        let Some((buffer, previous)) = &self.pending else {
+            return Ok(());
+        };
+        let fps = f64::from(self.stats.target_fps);
+        let pts = (until * fps).floor() / fps;
+        if pts - previous >= 0.5 {
+            self.push(buffer.clone(), pts)?;
+        }
         Ok(())
     }
 
@@ -352,6 +403,29 @@ mod tests {
         writer.finish_interrupted().unwrap();
         assert!(asset_duration(&snapshot) >= 1.0);
         assert!(asset_duration(&path) > asset_duration(&snapshot));
+    }
+
+    #[test]
+    #[ignore = "requires macOS video encoding hardware"]
+    fn static_studio_recording_has_a_decodable_prefix_before_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("still.mp4");
+        let snapshot = dir.path().join("interrupted.mp4");
+        let mut opts = options(30, VideoCodec::H264);
+        opts.studio = Some(Default::default());
+        let mut writer = Writer::new(&path, 512, 512, opts).unwrap();
+        let pool = screencapturekit::CVPixelBufferPool::create(512, 512, u32::from_be_bytes(*b"420f"), 1).unwrap();
+        writer.push(super::super::tests::test_frame(&pool, 0), 0.0).unwrap();
+        for tick in 1..=60 {
+            writer.checkpoint_idle(tick as f64 * 0.18).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::copy(&path, &snapshot).unwrap();
+        let (stats, _) = writer.finish(Duration::from_secs(11), 1).unwrap();
+        assert_eq!(stats.source_frames, 1);
+        assert!((2..=23).contains(&stats.frames));
+        assert!((asset_duration(&path) - 11.0).abs() < 0.005);
+        assert!(asset_duration(&snapshot) >= 2.0);
     }
 
     #[test]

@@ -1,7 +1,20 @@
 #!/usr/bin/env node
-// This file ships beside the already-bundled Host and CLI, with no repository dependencies.
 import { spawnSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+// This file ships beside the already-bundled Host and CLI, with no repository dependencies.
+import { randomUUID } from "node:crypto";
+import {
+  accessSync,
+  constants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
@@ -61,13 +74,46 @@ export function standaloneIdentity(version = "") {
     : { bin: "ramulus-host", profile: ".ramulus-host-preview", port: "14317" };
 }
 
-export function parseCommand(argv, env, version) {
+/** Both packaging and the standalone launcher enforce this narrow opt-in target.
+ * The version alone never grants scripts. A different entry is compiled into ordinary builds. */
+export function nightlyPluginTarget(version, name) {
+  return name === "@ramulus-ai/host-darwin-arm64" && /^\d+\.\d+\.\d+-nightly\.\d+$/.test(version);
+}
+
+export function parseCommand(argv, env, version, scriptBuild = false) {
   const rest = argv.slice();
   let port = env.RAMULUS_NPM_PORT ?? standaloneIdentity(version).port;
   if (rest[0] === "--port") port = rest.splice(0, 2)[1];
   const mode = rest.shift() ?? "serve";
   if (argv[0] === "serve" && rest[0] === "--port") port = rest.splice(0, 2)[1];
   if (!/^[1-9]\d{3,4}$/.test(port) || +port < 1024 || +port > 65535 || ["4317", "24784"].includes(port)) return null;
+  if (scriptBuild && mode === "plugin-bun") {
+    const [flag] = rest;
+    if (
+      rest.length > 1 ||
+      (rest.length && flag !== "--download" && !(flag.startsWith("--import=") && isAbsolute(flag.slice(9))))
+    )
+      return null;
+    return { mode, port, rest };
+  }
+  if (scriptBuild && (mode === "serve" || mode === "doctor") && rest[0] === "--plugin-scripts") {
+    // Only a script-capable build can enter the plugin launcher. Leave
+    // connector names, ordering and path validation to its shared parser.
+    if (rest.slice(1).some((arg) => !/^--plugin-(connectors|directory|operations)=.+$/.test(arg))) return null;
+    return { mode, port, rest };
+  }
+  if (mode === "patches" && rest.length === 1 && ["on", "off", "status"].includes(rest[0])) return { mode, port, rest };
+  if (mode === "serve" && rest.length === 1 && rest[0] === "--virtual-desktop") return { mode, port, rest };
+  if ((mode === "onboard" || mode === "connect") && !rest.length) return { mode, port, rest };
+  if (mode === "setup") {
+    if (
+      new Set(rest).size !== rest.length ||
+      rest.some((flag) => !["--browser", "--wlroots", "--json", "--install"].includes(flag)) ||
+      (rest.includes("--json") && rest.includes("--install"))
+    )
+      return null;
+    return { mode, port, rest };
+  }
   if (mode === "status" || mode === "doctor") {
     if (rest.length && !(rest.length === 1 && rest[0] === "--json")) return null;
     return { mode: "cli", port, rest: ["host", mode, ...rest] };
@@ -79,8 +125,8 @@ export function parseCommand(argv, env, version) {
 function invalidProfile() {
   return new Error(
     locale(process.env)
-      ? "请使用与两个桌面版和 Ramulus 工作区分开的私有绝对 Host 目录。"
-      : "Use a private, absolute Host directory separate from both Desktop installations and Ramulus workspaces.",
+      ? "请为 Host 指定私有目录的绝对路径，与各桌面版、插件试用版和 Ramulus 工作区分开。"
+      : "Use a private, absolute Host directory separate from all Desktop installations, the plugin preview and Ramulus workspaces.",
   );
 }
 
@@ -92,12 +138,49 @@ function privateDirectory(dir, create) {
   }
 }
 
-function comparisonPath(path) {
+/** Only the local operator can change this choice. Older installations stay off. */
+export function servicePatches(home, action) {
+  const dir = join(home, "host-service");
+  const path = join(dir, "patches.json");
+  if (action === "seed" && (existsSync(join(home, "host", "host.db")) || existsSync(dir))) return;
+  if (!["on", "off", "status", "seed"].includes(action)) throw new Error("patches on|off|status");
+  if (action === "status" && !existsSync(dir)) return false;
+  privateDirectory(dir, action !== "status");
+  if (action === "status") return existsSync(path) && JSON.parse(readFileSync(path, "utf8")).enabled === true;
+  const enabled = action !== "off";
+  const file = action === "seed" ? path : join(dir, `.${randomUUID()}.tmp`);
+  try {
+    writeFileSync(file, JSON.stringify({ enabled }), { mode: 0o600, flag: "wx" });
+    if (file !== path) renameSync(file, path);
+    return enabled;
+  } catch (error) {
+    if (file === path && error.code === "EEXIST") return;
+    if (file !== path) rmSync(file, { force: true });
+    throw error;
+  }
+}
+
+// The launcher can write service settings before the packaged Host starts.
+// Check custom Desktop preview profiles too, including a link to a child.
+function assertOutsidePluginPreview(path) {
+  for (let directory = path; ; directory = dirname(directory)) {
+    const marker = join(directory, ".ramulus-distribution");
+    const stat = lstatSync(marker, { throwIfNoEntry: false });
+    if (stat?.isFile() && stat.size <= 32 && readFileSync(marker, "utf8").trim() === "plugin-preview") {
+      throw invalidProfile();
+    }
+    if (directory === dirname(directory)) return;
+  }
+}
+
+function comparisonPath(path, checkOwner = false) {
   let cursor = resolve(path);
   const suffix = [];
   for (;;) {
     try {
-      const canonical = resolve(realpathSync(cursor), ...suffix);
+      const existing = realpathSync(cursor);
+      if (checkOwner) assertOutsidePluginPreview(existing);
+      const canonical = resolve(existing, ...suffix);
       return process.platform === "win32" || process.platform === "darwin" ? canonical.toLowerCase() : canonical;
     } catch (error) {
       if (error.code !== "ENOENT" && error.code !== "ENOTDIR") throw error;
@@ -140,9 +223,9 @@ export function resolveProfile(user, configured, port, create, version) {
   const other = identity.profile === ".ramulus-host-preview" ? ".ramulus-host-nightly" : ".ramulus-host-preview";
   const home = configured?.trim() || join(base, port);
   if (!isAbsolute(home)) throw invalidProfile();
-  const canonicalHome = comparisonPath(home);
+  const canonicalHome = comparisonPath(home, true);
   const canonicalUser = comparisonPath(user);
-  const protectedHomes = [".ramulus", ".ramulus-nightly", "Ramulus", other].map((name) =>
+  const protectedHomes = [".ramulus", ".ramulus-nightly", ".ramulus-plugins", "Ramulus", other].map((name) =>
     comparisonPath(join(user, name)),
   );
   if (
@@ -151,17 +234,80 @@ export function resolveProfile(user, configured, port, create, version) {
   ) {
     throw invalidProfile();
   }
+  // A private parent can still redirect a Host or workspace into Desktop data.
+  for (const name of [
+    "host",
+    "host-service",
+    "cli",
+    "cache",
+    "models",
+    "companions",
+    "runtimes",
+    "spaces",
+    "spaces/Personal",
+    "spaces/Worktrees",
+  ]) {
+    const child = join(home, name);
+    if (!lstatSync(child, { throwIfNoEntry: false })?.isSymbolicLink()) continue;
+    const target = comparisonPath(child, true);
+    if (protectedHomes.some((protectedHome) => pathsOverlap(target, protectedHome))) throw invalidProfile();
+  }
   if (resolve(home) === resolve(base, port)) privateDirectory(base, create);
   privateDirectory(home, create);
   return resolve(home);
 }
 
-export function runtimeEnv(root, home, port, env, releaseVersion, buildSha) {
+function executable(file) {
+  try {
+    accessSync(file, constants.X_OK);
+    return statSync(file).isFile();
+  } catch {
+    return false;
+  }
+}
+
+export function computerEnv(root, env, platform = process.platform) {
+  const off = { RAMULUS_COMPUTER_AUTOSTART: "0" };
+  if (platform !== "linux") return off;
+  const custom = env.RAMULUS_COMPUTER_BIN?.trim();
+  const browser = env.RAMULUS_BROWSER_BIN?.trim();
+  const driver = custom || join(root, "bin", "ramulus-computer");
+  // Never target an SSH-forwarded X server (e.g. localhost:10.0) by default.
+  const x11 = /^(?:unix)?:\d+(?:\.\d+)?$/.test(env.DISPLAY ?? "");
+  const wayland = env.RAMULUS_COMPUTER_ENABLE_WAYLAND === "1";
+  const graphical = x11 || (wayland && !!env.WAYLAND_DISPLAY?.trim());
+  const installed = isAbsolute(driver) && executable(driver);
+  return {
+    // Use the exact binary checked by this launcher across package layouts and release channels.
+    ...(installed ? { RAMULUS_COMPUTER_BIN: driver } : {}),
+    ...(browser && isAbsolute(browser) ? { RAMULUS_BROWSER_BIN: browser } : {}),
+    ...(env.RAMULUS_FIREFOX_BIN === "0" || isAbsolute(env.RAMULUS_FIREFOX_BIN?.trim() || "")
+      ? { RAMULUS_FIREFOX_BIN: env.RAMULUS_FIREFOX_BIN.trim() }
+      : {}),
+    ...(wayland ? { RAMULUS_COMPUTER_ENABLE_WAYLAND: "1" } : {}),
+    RAMULUS_COMPUTER_AUTOSTART: installed && graphical && env.RAMULUS_COMPUTER_AUTOSTART !== "0" ? "1" : "0",
+  };
+}
+
+export function runtimeEnv(root, home, port, env, releaseVersion, buildSha, privatePlugins = false) {
   const safe = Object.fromEntries(Object.entries(env).filter(([key]) => !/^RAMULUS_/i.test(key)));
+  // Only an explicit trial in a private build may opt out of the OS keyring.
+  const trial = privatePlugins === true && env.RAMULUS_PLUGIN_TRIAL === "1";
   return {
     ...safe,
     ...(process.platform === "win32" && !env.SHELL ? { SHELL: "cmd.exe" } : {}),
     ...(env.RAMULUS_LOCALE ? { RAMULUS_LOCALE: env.RAMULUS_LOCALE } : {}),
+    ...(trial
+      ? {
+          RAMULUS_VAULT_FILE_ONLY: "1",
+          RAMULUS_OFFICIAL_RELAY_DISABLED: "1",
+          RAMULUS_PTY_HOLDER: "off",
+          RAMULUS_AGENT_HOLDER: "off",
+          RAMULUS_COMPUTER_AUTOSTART: "0",
+          RAMULUS_NATIVE_SYNC_HOME: home,
+          RAMULUS_SHELL_ENV_CACHE: "0",
+        }
+      : computerEnv(root, env)),
     ...(releaseVersion ? { RAMULUS_RELEASE_VERSION: releaseVersion } : {}),
     ...(buildSha ? { RAMULUS_BUILD_SHA: buildSha } : {}),
     RAMULUS_HOME: home,
@@ -172,13 +318,13 @@ export function runtimeEnv(root, home, port, env, releaseVersion, buildSha) {
     RAMULUS_BUILTINS_DIR: join(root, "builtins"),
     RAMULUS_BUNDLED_RUNTIMES_DIR: join(root, "runtimes"),
     RAMULUS_WEB_DIST: join(root, "host/web"),
-    RAMULUS_COMPUTER_AUTOSTART: "0",
     RAMULUS_SKIP_SHELL_ENV: "1",
   };
 }
 
-function query(cli, command) {
-  const result = spawnSync(process.execPath, [cli, "host", command, "--json"], {
+function query(cli, command, args = [], env = process.env, family = "host") {
+  const result = spawnSync(process.execPath, [cli, family, command, ...args, "--json"], {
+    env,
     encoding: "utf8",
     timeout: 30000,
     windowsHide: true,
@@ -211,9 +357,33 @@ async function main() {
   const root = import.meta.dirname;
   const manifest = JSON.parse(readFileSync(join(root, "package.json"), "utf8"));
   const identity = standaloneIdentity(manifest.version);
-  const usage = `${identity.bin} [--port ${identity.port}] [serve | pair | status | doctor | cli <args...>]`;
+  const scriptBuild =
+    manifest.privatePlugins === true ||
+    (manifest.experimentalPlugins === true && nightlyPluginTarget(manifest.version, manifest.name));
+  const usage = `${identity.bin} [--port ${identity.port}] [onboard | connect | serve [--virtual-desktop] | setup [--browser] [--wlroots] [--install | --json] | pair | status | doctor | patches on|off|status | cli <args...>]`;
   if (args[0] === "--help" || args[0] === "-h") {
     console.log(usage);
+    if (scriptBuild) {
+      if (manifest.experimentalPlugins) console.log(t("Experimental plugins (opt in)", "实验性插件（需主动开启）"));
+      console.log(
+        `${identity.bin} [serve | doctor] --plugin-scripts [--plugin-connectors=bun,providers] [--plugin-directory=<file>] [--plugin-operations=<file>]`,
+      );
+      console.log(`${identity.bin} plugin-bun [--download | --import=<file>]`);
+    }
+    if (process.platform === "linux") {
+      console.log(
+        t(
+          "onboard guides installation and pairing. Use connect for each additional device.",
+          "onboard 引导安装和首次配对。添加其他设备时运行 connect。",
+        ),
+      );
+      console.log(
+        t(
+          "On Linux, setup checks desktop dependencies. Add --install to install packages or serve --virtual-desktop to run a headless X11 desktop.",
+          "Linux 服务器可用 setup 检查桌面依赖，追加 --install 安装。用 serve --virtual-desktop 启动独立的 X11 桌面。",
+        ),
+      );
+    }
     console.log(
       t(
         `Start in the foreground. Use ${identity.bin} pair in another terminal to open the Web app. Stop with Ctrl+C.`,
@@ -234,32 +404,187 @@ async function main() {
   } catch {
     return fail(t("Invalid Host build metadata.", "Host 构建信息无效。"));
   }
-  const cmd = parseCommand(args, process.env, manifest.version);
+  const cmd = parseCommand(args, process.env, manifest.version, scriptBuild);
   if (!cmd) return fail(usage);
   const { mode, rest, port } = cmd;
+  if (mode === "setup") {
+    if (process.platform !== "linux" || !existsSync(join(root, "linux-setup.mjs"))) {
+      return fail(t("Use a Linux Host with bundled Computer.", "请使用内置 Computer 的 Linux Host。"));
+    }
+    const { setupLinux } = await import("./linux-setup.mjs");
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([key]) =>
+          !/^RAMULUS_/i.test(key) ||
+          ["RAMULUS_COMPUTER_BIN", "RAMULUS_COMPUTER_AUTOSTART", "RAMULUS_BROWSER_BIN", "RAMULUS_FIREFOX_BIN"].includes(
+            key,
+          ),
+      ),
+    );
+    process.exitCode = setupLinux(root, rest, env, t);
+    return;
+  }
+  const interactive = mode === "onboard" || mode === "connect";
+  if (
+    interactive &&
+    (process.platform !== "linux" ||
+      !existsSync(join(root, "linux-onboard.mjs")) ||
+      !process.stdin.isTTY ||
+      !process.stdout.isTTY ||
+      !process.stderr.isTTY ||
+      process.getuid() === 0)
+  ) {
+    return fail(t("Use a regular user's private terminal on Linux.", "请在 Linux 上使用普通用户的私密终端。"));
+  }
   let home;
   try {
-    home = resolveProfile(homedir(), process.env.RAMULUS_HOME?.trim(), port, mode === "serve", manifest.version);
+    home = resolveProfile(
+      homedir(),
+      process.env.RAMULUS_HOME?.trim(),
+      port,
+      mode === "serve" || mode === "onboard" || mode === "doctor" || mode === "plugin-bun",
+      manifest.version,
+    );
   } catch (error) {
     if (error.code === "ENOENT") return fail(t("Start this Host first.", "请先启动对应的 Host。"), 1);
     return fail(invalidProfile().message);
   }
+  if (mode === "patches") return console.log(servicePatches(home, rest[0]) ? "on" : "off");
   const portable = existsSync(join(root, identity.bin));
   const bin = portable ? `./${identity.bin}` : identity.bin;
-  const env = runtimeEnv(root, home, port, process.env, manifest.version, buildSha);
-  for (const key of Object.keys(process.env)) if (/^RAMULUS_/i.test(key)) delete process.env[key];
+  let launchEnv = process.env;
+  if (
+    mode === "serve" &&
+    !rest.length &&
+    process.platform === "linux" &&
+    !launchEnv.DISPLAY &&
+    launchEnv.VNC_DISPLAY &&
+    existsSync(join(root, "linux-setup.mjs"))
+  ) {
+    const { localVncDisplay } = await import("./linux-setup.mjs");
+    const display = localVncDisplay(launchEnv);
+    if (display) launchEnv = { ...launchEnv, DISPLAY: display };
+  }
+  let env = runtimeEnv(root, home, port, launchEnv, manifest.version, buildSha, manifest.privatePlugins);
+  if (interactive) {
+    const { onboard } = await import("./linux-onboard.mjs");
+    const cli = join(root, "cli/main.mjs");
+    const request = (cmd, ...args) => query(cli, cmd, args, env);
+    const verified = (state = request("status")) =>
+      state?.connection === "connected" && state.home === home && state.baseUrl === env.RAMULUS_HOST_URL;
+    const executable = portable ? join(root, identity.bin) : "ramulus-ai";
+    const command = [executable, ...(identity.port === port ? [] : ["--port", port])].join(" ");
+    try {
+      process.exitCode = await onboard({
+        root,
+        mode,
+        port,
+        home,
+        identity,
+        env,
+        request,
+        verified,
+        t,
+        command,
+        cloud: (cmd) => query(cli, cmd, ["--host", "local"], env, "cloud"),
+        login: () =>
+          spawnSync(process.execPath, [cli, "cloud", "login", "--host", "local"], {
+            env,
+            stdio: "inherit",
+            timeout: 330000,
+          }).status === 0,
+        localPair: () => pairingLink(request("pair"), env.RAMULUS_HOST_URL),
+      });
+    } catch {
+      return fail(
+        t(
+          "Setup interrupted. Check the Host and user service before retrying.",
+          "配置中断。重试前请检查 Host 和用户服务。",
+        ),
+        1,
+      );
+    }
+    return;
+  }
+  const virtual = mode === "serve" && rest[0] === "--virtual-desktop";
+  const connectionEnv = env;
+  if (virtual) {
+    if (process.platform !== "linux" || !existsSync(join(root, "virtual-desktop.mjs"))) {
+      return fail(t("Use a Linux Host with bundled Computer.", "请使用内置 Computer 的 Linux Host。"));
+    }
+    if (process.env.RAMULUS_COMPUTER_AUTOSTART === "0") {
+      return fail(t("Unset RAMULUS_COMPUTER_AUTOSTART=0 first.", "请先取消 RAMULUS_COMPUTER_AUTOSTART=0。"));
+    }
+    const driver = process.env.RAMULUS_COMPUTER_BIN?.trim() || join(root, "bin", "ramulus-computer");
+    if (!isAbsolute(driver) || spawnSync(driver, ["--version"], { env, timeout: 5000, stdio: "ignore" }).status !== 0) {
+      return fail(
+        t(
+          "Run setup to check the Computer executable and Linux libraries.",
+          "请运行 setup 检查 Computer 可执行文件及 Linux 依赖库。",
+        ),
+      );
+    }
+    const { virtualDesktop } = await import("./virtual-desktop.mjs");
+    try {
+      env = await virtualDesktop(env, t);
+      env.RAMULUS_COMPUTER_AUTOSTART = "1";
+    } catch (error) {
+      return fail(error.message, 1);
+    }
+  }
+  for (const key of Object.keys(process.env)) if (!Object.hasOwn(env, key)) delete process.env[key];
   Object.assign(process.env, env);
-  if (mode === "serve") {
+  if (mode === "serve" || mode === "doctor" || mode === "plugin-bun") {
     if (portable) process.env.RAMULUS_PORTABLE_HOST = "1";
     process.argv = [process.execPath, join(root, "host/main.mjs")];
+    if (mode === "plugin-bun") process.argv.push(mode, ...rest);
+    else if (rest[0] === "--plugin-scripts")
+      process.argv.push(mode === "doctor" ? "doctor" : "start", ...rest.slice(1));
+    let runtime;
     try {
-      await import("./host/main.mjs");
+      runtime = await import("./host/main.mjs");
     } catch (error) {
       if (error.code === "EADDRINUSE")
         return fail(t("Port in use. Choose another port with --port.", "端口已占用，请使用 --port 更换端口。"), 1);
       throw error;
     }
-    console.log(connectionHint(bin, port, env, t));
+    if (mode !== "serve" || process.exitCode) return;
+    if (process.platform === "linux" && existsSync(join(root, "linux-browser.mjs"))) {
+      const { startLinuxBrowser } = await import("./linux-setup.mjs");
+      startLinuxBrowser(home, env, runtime.setBrowserBridgeStarter);
+    }
+    if (process.platform === "linux" && existsSync(join(root, "linux-onboard.mjs"))) {
+      console.log(
+        t(
+          "Sign in to your Ramulus account or pair a device in another private terminal",
+          "要登录 Ramulus 账号或配对设备，请在另一个私密终端运行",
+        ),
+        bin,
+        "--port",
+        port,
+        "connect",
+      );
+    }
+    console.log(connectionHint(bin, port, connectionEnv, t));
+    if (virtual) {
+      console.error(
+        t(
+          "Virtual desktop started. In Computer, select the display to use the terminal and desktop apps.",
+          "虚拟桌面已启动。请在 Computer 中选择显示器，操作终端和桌面应用。",
+        ),
+      );
+    } else if (
+      process.platform === "linux" &&
+      env.RAMULUS_COMPUTER_AUTOSTART === "0" &&
+      existsSync(join(root, "virtual-desktop.mjs"))
+    ) {
+      console.error(
+        t(
+          "Computer is off. Start in a local graphical session or use serve --virtual-desktop on a headless server.",
+          "Computer 未启动。请在本地图形会话中启动，或在无头服务器上使用 serve --virtual-desktop。",
+        ),
+      );
+    }
     return;
   }
   const cli = join(root, "cli/main.mjs");
@@ -277,6 +602,7 @@ async function main() {
     }
   }
   if (mode === "cli") {
+    if (scriptBuild) process.env.RAMULUS_STANDALONE_CLI = "1";
     process.argv = [process.execPath, cli, ...rest];
     await import("./cli/main.mjs");
     return;

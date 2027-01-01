@@ -1,6 +1,7 @@
 // Dedicated presentation for Pi `codemode`, MCP Router `run_code`, and nested-call tool rows.
 // Renders a scannable single-line digest with live nested-call peek, expanding into a concentric
 // warm card with nested call timeline, inline diffs, syntax-highlighted JS, and parsed output.
+
 import type { NestedToolCall } from "@ramulus/core";
 import { Fragment, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
@@ -8,9 +9,11 @@ import { Icon } from "../icons.tsx";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
 import { Collapsible } from "../ui/Collapsible.tsx";
 import { useHoverCard } from "../ui/HoverCard.tsx";
+import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { ToolCallHoverPeek } from "./HoverPeeks.tsx";
 import { formatCompactDuration } from "./labels.ts";
 import {
+  codemodeOutputHeader,
   compactNestedToolName,
   extractCodemodeInput,
   extractScriptSummary,
@@ -20,12 +23,13 @@ import {
   parseCodemodeOutput,
   summarizeNestedCallsForHeader,
 } from "./model/codemode.ts";
-import { diffCounts, type ToolCallItem } from "./model/entries.ts";
+import { type ToolCallItem, toolDiffCounts } from "./model/entries.ts";
 import { resolveToolPathTarget } from "./model/file-navigation.ts";
 import { hasAnsiCodes, parseAnsiSegments } from "./rich/ansi.ts";
 import { formatImageBytes } from "./rich/image-format.ts";
 import type { ThreadActions } from "./Thread.tsx";
 import { ThreadIcon } from "./ThreadIcons.tsx";
+import { ToolOutputButton } from "./ToolOutputButton.tsx";
 import { useNow } from "./use-now.ts";
 
 const SCRIPT_PREVIEW_LINES = 8;
@@ -35,7 +39,7 @@ const LIVE_PEEK_LIMIT = 3;
 function LiveClock({ since }: { since: number }) {
   const now = useNow(true, 1000);
   const secs = Math.max(0, Math.floor((now - since) / 1000));
-  return <span className="tm run">{formatCompactDuration(secs)}</span>;
+  return <span className="tool-status run">{formatCompactDuration(secs)}</span>;
 }
 
 function MiniCopyButton({ text, label, onCopy }: { text: string; label: string; onCopy: (t: string) => void }) {
@@ -199,7 +203,7 @@ export const CodemodeRow = memo(function CodemodeRow({
   const [scriptExpanded, setScriptExpanded] = useState(false);
 
   const parsedInput = useMemo(() => extractCodemodeInput(item.input), [item.input]);
-  const parsedOutput = useMemo(() => parseCodemodeOutput(renderedOutput), [renderedOutput]);
+  const wallTimeSec = running || failed ? null : codemodeOutputHeader(renderedOutput).wallTimeSec;
   const callsSummary = useMemo(
     () => (nestedCalls.length > 0 ? summarizeNestedCallsForHeader(nestedCalls, running) : null),
     [nestedCalls, running],
@@ -209,17 +213,7 @@ export const CodemodeRow = memo(function CodemodeRow({
     [callsSummary, parsedInput.code],
   );
 
-  const diffTotals = useMemo(() => {
-    if (!item.diffs.length) return null;
-    let add = 0;
-    let del = 0;
-    for (const d of item.diffs) {
-      const c = diffCounts(d);
-      add += c.add;
-      del += c.del;
-    }
-    return add > 0 || del > 0 ? { add, del } : null;
-  }, [item.diffs]);
+  const diffTotals = toolDiffCounts(item);
 
   const livePeekCalls = useMemo(() => {
     if (!running || !live || open || nestedCalls.length === 0) return [];
@@ -231,13 +225,6 @@ export const CodemodeRow = memo(function CodemodeRow({
   const lastPeekRef = useRef(livePeekCalls);
   if (livePeekCalls.length > 0) lastPeekRef.current = livePeekCalls;
   const shownPeek = livePeekCalls.length > 0 ? livePeekCalls : lastPeekRef.current;
-
-  const scriptLines = useMemo(() => (parsedInput.code ? parsedInput.code.split("\n") : []), [parsedInput.code]);
-  const scriptFoldable = scriptLines.length > SCRIPT_PREVIEW_LINES;
-  const displayedScript =
-    scriptFoldable && !scriptExpanded
-      ? scriptLines.slice(0, SCRIPT_PREVIEW_LINES).join("\n")
-      : (parsedInput.code ?? "");
 
   const visibleCalls =
     callsExpanded || nestedCalls.length <= CALLS_PREVIEW_LIMIT
@@ -255,10 +242,10 @@ export const CodemodeRow = memo(function CodemodeRow({
 
   const timingLabel = useMemo(() => {
     if (failed) return t("tool.failed");
-    if (parsedOutput.wallTimeSec !== null) return formatWallTimeSec(parsedOutput.wallTimeSec);
+    if (wallTimeSec !== null) return formatWallTimeSec(wallTimeSec);
     if (durationSecs !== null && durationSecs >= 1) return formatCompactDuration(durationSecs);
     return "";
-  }, [durationSecs, failed, parsedOutput.wallTimeSec, t]);
+  }, [durationSecs, failed, wallTimeSec, t]);
 
   const hasDetailContent = Boolean(
     item.detailOmitted ||
@@ -266,12 +253,8 @@ export const CodemodeRow = memo(function CodemodeRow({
       item.diffs.length > 0 ||
       parsedInput.code ||
       parsedInput.extraJson ||
-      parsedOutput.mainOutput ||
-      parsedOutput.consoleOutput ||
-      parsedOutput.scriptError ||
-      parsedOutput.fullOutputPath ||
-      parsedOutput.savedImages.length > 0 ||
-      showLoadMore,
+      showLoadMore ||
+      hasStandaloneOutput(renderedOutput),
   );
 
   const primarySummary = callsSummary?.primary ?? scriptPreview ?? item.title;
@@ -313,6 +296,7 @@ export const CodemodeRow = memo(function CodemodeRow({
       data-fresh={fresh ? "true" : undefined}
     >
       <button
+        ref={running ? trackMotionVisibility : undefined}
         type="button"
         className="tool cm-row"
         aria-expanded={hasDetailContent ? open : undefined}
@@ -337,8 +321,8 @@ export const CodemodeRow = memo(function CodemodeRow({
               : t("tool.codemode.calls", { n: callsSummary.totalCount })}
           </span>
         ) : null}
-        {diffTotals && !running ? (
-          <span className="diffn cm-head-diff">
+        {!running && (diffTotals.add > 0 || diffTotals.del > 0) ? (
+          <span className="diffn cm-head-diff" title={t("tool.diffTotals")}>
             {diffTotals.add > 0 ? <span className="p">+{diffTotals.add}</span> : null}
             {diffTotals.del > 0 ? <span className="m">−{diffTotals.del}</span> : null}
           </span>
@@ -347,7 +331,7 @@ export const CodemodeRow = memo(function CodemodeRow({
         {running ? (
           <LiveClock since={item.createdAt} />
         ) : timingLabel ? (
-          <span className={`tm num${failed ? " bad" : ""}`}>{timingLabel}</span>
+          <span className={`tool-status num${failed ? " bad" : ""}`}>{timingLabel}</span>
         ) : null}
         {hasDetailContent ? <Icon name="chev" cls="chv xs" /> : null}
       </button>
@@ -358,7 +342,12 @@ export const CodemodeRow = memo(function CodemodeRow({
             {shownPeek.map((call) => {
               const dur = formatNestedDuration(call.durationMs);
               return (
-                <div key={call.id} className="cm-peek-row" data-status={call.status}>
+                <div
+                  key={call.id}
+                  ref={running && call.status === "running" ? trackMotionVisibility : undefined}
+                  className="cm-peek-row"
+                  data-status={call.status}
+                >
                   <NestedCallStatusMark status={call.status} />
                   <span className="cm-peek-name mono">{compactNestedToolName(call.name)}</span>
                   {call.summary ? <span className="cm-peek-arg ell mono">{call.summary}</span> : null}
@@ -392,7 +381,12 @@ export const CodemodeRow = memo(function CodemodeRow({
                         )
                       : null;
                     return (
-                      <li key={call.id} className="cm-call-item" data-status={call.status}>
+                      <li
+                        key={call.id}
+                        ref={running && call.status === "running" ? trackMotionVisibility : undefined}
+                        className="cm-call-item"
+                        data-status={call.status}
+                      >
                         <div className="cm-call-line">
                           <NestedCallStatusMark status={call.status} />
                           <span className="cm-call-ico" aria-hidden="true">
@@ -462,41 +456,27 @@ export const CodemodeRow = memo(function CodemodeRow({
             ) : null}
 
             {parsedInput.code ? (
-              <div className="cm-sec cm-script-sec">
-                <div className="cm-sec-head">
-                  <span className="cm-sec-title">{t("tool.codemode.script")}</span>
-                  <span className="cm-sec-sub num">{t("tool.codemode.lines", { n: scriptLines.length })}</span>
-                  {parsedInput.options?.timeoutMs ? (
-                    <span className="cm-meta-pill num mono">{formatNestedDuration(parsedInput.options.timeoutMs)}</span>
-                  ) : null}
-                  {parsedInput.options?.maxOutputTokens ? (
-                    <span className="cm-meta-pill num mono">
-                      {parsedInput.options.maxOutputTokens >= 1000
-                        ? `${Math.round(parsedInput.options.maxOutputTokens / 1000)}k tok`
-                        : `${parsedInput.options.maxOutputTokens} tok`}
-                    </span>
-                  ) : null}
-                  {parsedInput.saveAs ? (
-                    <span className="cm-meta-pill mono">
-                      {t("tool.codemode.savedAs", { name: parsedInput.saveAs })}
-                    </span>
-                  ) : null}
-                  <span className="sp" />
-                  <MiniCopyButton text={parsedInput.code} label={t("tool.codemode.copyScript")} onCopy={actions.copy} />
-                </div>
-                <div className="cm-code-wrap">
-                  <HighlightedScript code={displayedScript} lang="javascript" />
-                  {scriptFoldable ? (
-                    <div className="cm-code-foot">
-                      <button type="button" className="cm-pill-btn" onClick={() => setScriptExpanded((v) => !v)}>
-                        {scriptExpanded
-                          ? t("tool.codemode.showFewerLines")
-                          : t("tool.codemode.showAllLines", { n: scriptLines.length })}
-                      </button>
-                    </div>
-                  ) : null}
-                </div>
-              </div>
+              <CodemodeScript
+                code={parsedInput.code}
+                expanded={scriptExpanded}
+                onToggle={() => setScriptExpanded((v) => !v)}
+              >
+                {parsedInput.options?.timeoutMs ? (
+                  <span className="cm-meta-pill num mono">{formatNestedDuration(parsedInput.options.timeoutMs)}</span>
+                ) : null}
+                {parsedInput.options?.maxOutputTokens ? (
+                  <span className="cm-meta-pill num mono">
+                    {parsedInput.options.maxOutputTokens >= 1000
+                      ? `${Math.round(parsedInput.options.maxOutputTokens / 1000)}k tok`
+                      : `${parsedInput.options.maxOutputTokens} tok`}
+                  </span>
+                ) : null}
+                {parsedInput.saveAs ? (
+                  <span className="cm-meta-pill mono">{t("tool.codemode.savedAs", { name: parsedInput.saveAs })}</span>
+                ) : null}
+                <span className="sp" />
+                <MiniCopyButton text={parsedInput.code} label={t("tool.codemode.copyScript")} onCopy={actions.copy} />
+              </CodemodeScript>
             ) : null}
 
             {parsedInput.extraJson ? (
@@ -505,71 +485,7 @@ export const CodemodeRow = memo(function CodemodeRow({
               </div>
             ) : null}
 
-            {parsedOutput.scriptError ? (
-              <div className="cm-sec cm-error-sec" role="alert">
-                <div className="cm-sec-head">
-                  <span className="cm-sec-title is-err">{t("tool.codemode.error")}</span>
-                </div>
-                <AnsiBlock text={parsedOutput.scriptError} cls="cm-out-pre is-err" />
-              </div>
-            ) : null}
-
-            {parsedOutput.mainOutput ? (
-              <div className="cm-sec cm-out-sec">
-                <div className="cm-sec-head">
-                  <span className="cm-sec-title">{t("tool.codemode.output")}</span>
-                  <span className="sp" />
-                  <MiniCopyButton
-                    text={parsedOutput.mainOutput}
-                    label={t("tool.codemode.copyOutput")}
-                    onCopy={actions.copy}
-                  />
-                </div>
-                <AnsiBlock text={parsedOutput.mainOutput} />
-              </div>
-            ) : null}
-
-            {parsedOutput.consoleOutput ? (
-              <div className="cm-sec cm-console-sec">
-                <div className="cm-sec-head">
-                  <span className="cm-sec-title">{t("tool.codemode.console")}</span>
-                </div>
-                <AnsiBlock text={parsedOutput.consoleOutput} />
-              </div>
-            ) : null}
-
-            {parsedOutput.fullOutputPath || parsedOutput.savedImages.length > 0 ? (
-              <div className="cm-sec cm-artifacts-sec">
-                {(() => {
-                  const fullPath = parsedOutput.fullOutputPath;
-                  if (!fullPath) return null;
-                  return (
-                    <button
-                      type="button"
-                      className="inline-material is-file"
-                      title={fullPath}
-                      onClick={() => openPathChip(fullPath, null, true)}
-                    >
-                      <Icon name="file" />
-                      <span>{t("tool.codemode.fullOutput")}</span>
-                      <span className="mono ell">{fullPath.split("/").at(-1)}</span>
-                    </button>
-                  );
-                })()}
-                {parsedOutput.savedImages.map((img) => (
-                  <button
-                    key={img.path}
-                    type="button"
-                    className="inline-material is-file"
-                    title={`${img.path} (${img.meta})`}
-                    onClick={() => openPathChip(img.path, null, true)}
-                  >
-                    <Icon name="camera" />
-                    <span className="mono ell">{img.path.split("/").at(-1)}</span>
-                  </button>
-                ))}
-              </div>
-            ) : null}
+            <CodemodeOutput text={renderedOutput} copy={actions.copy} openPathChip={openPathChip} />
 
             {detailPending || detailError ? (
               <div className="tool-out-more cm-load-more" role={detailError ? "alert" : "status"}>
@@ -579,15 +495,9 @@ export const CodemodeRow = memo(function CodemodeRow({
                     <span>{t("thread.loadOutputFailed", { message: detailError })}</span>
                   </span>
                 ) : null}
-                <button
-                  type="button"
-                  className="btn xs ghost"
-                  disabled={Boolean(detailPending)}
-                  onClick={onRetryDetail}
-                >
-                  {detailPending ? <span className="spin" /> : null}
-                  {detailPending ? t("thread.loadingOutput") : t("common.retry")}
-                </button>
+                <ToolOutputButton pending={detailPending} onClick={onRetryDetail}>
+                  {t("common.retry")}
+                </ToolOutputButton>
               </div>
             ) : null}
 
@@ -599,16 +509,13 @@ export const CodemodeRow = memo(function CodemodeRow({
                     <span>{t("thread.loadOutputFailed", { message: loadOutError })}</span>
                   </span>
                 ) : null}
-                <button type="button" className="btn xs ghost" disabled={loadingOutput} onClick={onLoadMore}>
-                  {loadingOutput ? <span className="spin" /> : null}
-                  {loadingOutput
-                    ? t("thread.loadingOutput")
-                    : loadOutError
-                      ? t("common.retry")
-                      : t("thread.loadMoreOutput", {
-                          bytes: formatImageBytes(item.outputTotalBytes ?? item.output.length),
-                        })}
-                </button>
+                <ToolOutputButton pending={loadingOutput} onClick={onLoadMore}>
+                  {loadOutError
+                    ? t("common.retry")
+                    : t("thread.loadMoreOutput", {
+                        bytes: formatImageBytes(item.outputTotalBytes ?? item.output.length),
+                      })}
+                </ToolOutputButton>
               </div>
             ) : null}
           </div>
@@ -617,3 +524,135 @@ export const CodemodeRow = memo(function CodemodeRow({
     </div>
   );
 });
+
+// Keep the fold choice on the row, but only prepare the script inside the disclosure.
+function CodemodeScript({
+  code,
+  expanded,
+  onToggle,
+  children,
+}: {
+  code: string;
+  expanded: boolean;
+  onToggle: () => void;
+  children: ReactNode;
+}) {
+  const t = useT();
+  const { count, preview } = useMemo(() => {
+    const lines = code.split("\n");
+    return { count: lines.length, preview: lines.slice(0, SCRIPT_PREVIEW_LINES).join("\n") };
+  }, [code]);
+  return (
+    <div className="cm-sec cm-script-sec">
+      <div className="cm-sec-head">
+        <span className="cm-sec-title">{t("tool.codemode.script")}</span>
+        <span className="cm-sec-sub num">{t("tool.codemode.lines", { n: count })}</span>
+        {children}
+      </div>
+      <div className="cm-code-wrap">
+        <HighlightedScript code={expanded ? code : preview} lang="javascript" />
+        {count > SCRIPT_PREVIEW_LINES ? (
+          <div className="cm-code-foot">
+            <button type="button" className="cm-pill-btn" onClick={onToggle}>
+              {expanded ? t("tool.codemode.showFewerLines") : t("tool.codemode.showAllLines", { n: count })}
+            </button>
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+// Output-only calls have no script or nested steps to expand. Preserve the
+// old distinction between an empty protocol envelope and a real detail.
+function hasStandaloneOutput(text: string) {
+  if (!text) return false;
+  const body = text.slice(codemodeOutputHeader(text).offset).trimStart();
+  if (!body) return false;
+  if (!body.startsWith("<console_output>") && !body.startsWith("Script error:") && !body.startsWith("[Full output:"))
+    return true;
+  const out = parseCodemodeOutput(text);
+  return Boolean(
+    out.mainOutput || out.consoleOutput || out.scriptError || out.fullOutputPath || out.savedImages.length,
+  );
+}
+
+// Mount inside Collapsible so the closing transition retains its content
+// and folded rows never parse or hold the console, error and artifact blocks.
+function CodemodeOutput({
+  text,
+  copy,
+  openPathChip,
+}: {
+  text: string;
+  copy: ThreadActions["copy"];
+  openPathChip: (path: string, line?: number | null, external?: boolean) => void;
+}) {
+  const t = useT();
+  const parsedOutput = useMemo(() => parseCodemodeOutput(text), [text]);
+  return (
+    <>
+      {parsedOutput.scriptError ? (
+        <div className="cm-sec cm-error-sec" role="alert">
+          <div className="cm-sec-head">
+            <span className="cm-sec-title is-err">{t("tool.codemode.error")}</span>
+          </div>
+          <AnsiBlock text={parsedOutput.scriptError} cls="cm-out-pre is-err" />
+        </div>
+      ) : null}
+
+      {parsedOutput.mainOutput ? (
+        <div className="cm-sec cm-out-sec">
+          <div className="cm-sec-head">
+            <span className="cm-sec-title">{t("tool.codemode.output")}</span>
+            <span className="sp" />
+            <MiniCopyButton text={parsedOutput.mainOutput} label={t("tool.codemode.copyOutput")} onCopy={copy} />
+          </div>
+          <AnsiBlock text={parsedOutput.mainOutput} />
+        </div>
+      ) : null}
+
+      {parsedOutput.consoleOutput ? (
+        <div className="cm-sec cm-console-sec">
+          <div className="cm-sec-head">
+            <span className="cm-sec-title">{t("tool.codemode.console")}</span>
+          </div>
+          <AnsiBlock text={parsedOutput.consoleOutput} />
+        </div>
+      ) : null}
+
+      {parsedOutput.fullOutputPath || parsedOutput.savedImages.length > 0 ? (
+        <div className="cm-sec cm-artifacts-sec">
+          {(() => {
+            const fullPath = parsedOutput.fullOutputPath;
+            if (!fullPath) return null;
+            return (
+              <button
+                type="button"
+                className="inline-material is-file"
+                title={fullPath}
+                onClick={() => openPathChip(fullPath, null, true)}
+              >
+                <Icon name="file" />
+                <span>{t("tool.codemode.fullOutput")}</span>
+                <span className="mono ell">{fullPath.split("/").at(-1)}</span>
+              </button>
+            );
+          })()}
+          {parsedOutput.savedImages.map((img) => (
+            <button
+              key={img.path}
+              type="button"
+              className="inline-material is-file"
+              title={`${img.path} (${img.meta})`}
+              onClick={() => openPathChip(img.path, null, true)}
+            >
+              <Icon name="camera" />
+              <span className="mono ell">{img.path.split("/").at(-1)}</span>
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </>
+  );
+}

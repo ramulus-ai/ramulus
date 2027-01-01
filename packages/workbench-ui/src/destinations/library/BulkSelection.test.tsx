@@ -27,6 +27,8 @@ it("keeps a filtered selection visible, previews exclusions, and separates a loc
     expect(bar().getByText("筛选外 1 项")).toBeTruthy();
     fireEvent.click(bar().getByTitle("只看已选"));
     expect(screen.getAllByRole("checkbox")).toHaveLength(2);
+    // The Host advertises batch support asynchronously. Until then the menu uses single-entry commands.
+    await bar().findByRole("button", { name: "移到分组" }, { timeout: 10000 });
     fireEvent.click(bar().getByRole("button", { name: "更多操作" }));
     fireEvent.click(await screen.findByRole("menuitem", { name: "仅本机关闭" }));
     const confirm = within(await screen.findByRole("dialog", { name: "仅本机关闭" }));
@@ -62,6 +64,62 @@ it("keeps a filtered selection visible, previews exclusions, and separates a loc
       { timeout: 5000 },
     );
     expect(find("query-beta")?.targets).toEqual([]);
+  } finally {
+    cleanup();
+    store.stop();
+    client.dispose();
+  }
+}, 45000);
+
+it("protects edited skills and rechecks the selected source at removal time", async () => {
+  const client = createFixtureClient({ latencyMs: 0, script: false });
+  const store = createHostStore(client, { reconnectDelayMs: 50 });
+  const item = {
+    name: "release-checklist",
+    entryId: "lib-skill-1",
+    revision: 2,
+    repo: "sample",
+    hasUpdate: false,
+    removedUpstream: true,
+    locallyModified: true,
+    currentCommit: null,
+    latestCommit: null,
+  };
+  const found = { checkedAt: 1, items: [item], discoveredNew: [] };
+  const updates = vi
+    .spyOn(client, "librarySkillsUpdates")
+    .mockResolvedValueOnce(found)
+    .mockResolvedValueOnce(found)
+    .mockResolvedValue({ ...found, items: [{ ...item, removedUpstream: false }] });
+  const unscoped = vi.spyOn(client, "librarySkillsRemoveGone");
+  const commands = vi.spyOn(client, "command");
+  try {
+    render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+    await waitFor(() => expect(store.getState().connection).toBe("live"), { timeout: 15000 });
+    chooseDestinationMenuItem(/^Library|^资料库/);
+    await screen.findByRole("button", { name: "全部 Agent" }, { timeout: 15000 });
+    const button = document.querySelector(".library-page .lib-more-btn");
+    if (!button) throw Error("Missing Library actions");
+    fireEvent.click(button);
+    fireEvent.click(await screen.findByRole("menuitem", { name: "检查更新" }));
+    const label = await screen.findByText("本地已修改");
+    const strip = label.closest(".lib-update-row");
+    if (!strip) throw Error("No upstream status");
+    fireEvent.click(within(strip as HTMLElement).getByRole("button", { name: "从 Library 移除" }));
+    const dialog = within(await screen.findByRole("dialog", { name: /清理已失效/ }));
+    const checkbox = dialog.getByRole("checkbox", { name: /release-checklist/ }) as HTMLInputElement;
+    expect(checkbox.checked).toBe(false);
+    const remove = dialog.getByRole("button", { name: "从 Library 移除" });
+    expect(remove.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(checkbox);
+    fireEvent.click(remove);
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: /清理已失效/ })).toBeNull());
+    expect(updates).toHaveBeenCalledTimes(3);
+    expect(unscoped).not.toHaveBeenCalled();
+    expect(commands.mock.calls.some(([type]) => type === "library.remove" || type === "library.removeBatch")).toBe(
+      false,
+    );
+    expect(store.getState().library.some((entry) => entry.id === item.entryId)).toBe(true);
   } finally {
     cleanup();
     store.stop();

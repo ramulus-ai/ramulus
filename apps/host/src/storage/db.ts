@@ -4,6 +4,7 @@
 import { totalmem } from "node:os";
 import { join } from "node:path";
 import Database from "better-sqlite3";
+import type { FtsIssue, FtsTableName } from "./fts-integrity.ts";
 import {
   applySchemaAndMigrations,
   listAppliedMigrations,
@@ -14,6 +15,7 @@ import {
   validateMigrationChain,
   verifyLedger,
 } from "./migrations.ts";
+import { PLUGIN_AUDIT_SCHEMA, PLUGIN_SCHEMA } from "./plugins.ts";
 import { SCHEDULING_SCHEMA } from "./scheduling.ts";
 import {
   assertCanInitialize,
@@ -32,10 +34,11 @@ export type Db = Database.Database & {
 };
 
 export const MIN_MIGRATABLE_VERSION = 17;
-export const SCHEMA_VERSION = 34;
+export const SCHEMA_VERSION = 36;
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
+const MAX_AUTO_FTS_MAINTENANCE_BYTES = 2 * GIB;
 
 /** Scales SQLite mmap_size conservatively to host RAM so 8–16 GiB laptops avoid memory-pressure paging. */
 export function resolveSqliteMmapBytes(totalMemBytes: number = totalmem()): number {
@@ -712,6 +715,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS genui_surfaces_owner_op ON genui_surfaces(owne
 CREATE INDEX IF NOT EXISTS genui_surfaces_sha ON genui_surfaces(sha256);
 CREATE INDEX IF NOT EXISTS genui_surfaces_workspace ON genui_surfaces(workspace_id) WHERE workspace_id IS NOT NULL;
 ${SCHEDULING_SCHEMA}
+${PLUGIN_SCHEMA}
+${PLUGIN_AUDIT_SCHEMA}
 ${SCHEMA_MIGRATIONS_TABLE_SQL}
 `;
 
@@ -2723,6 +2728,26 @@ export const MIGRATIONS: readonly SchemaMigration[] = [
       }
     },
   },
+  {
+    version: 35,
+    name: "plugin_generations",
+    up(db) {
+      db.exec(PLUGIN_SCHEMA);
+    },
+  },
+  {
+    version: 36,
+    name: "plugin_run_audit",
+    up(db) {
+      db.exec(PLUGIN_AUDIT_SCHEMA);
+      // v35 did not timestamp every run. Grant the full retention window
+      // from migration and leave unknown provenance unset.
+      const now = Date.now();
+      db.prepare(
+        "INSERT OR IGNORE INTO plugin_run_audit(workspace,run_id,updated_at,inspect_after) SELECT workspace,id,?,? FROM plugin_records WHERE kind='run'",
+      ).run(now, now);
+    },
+  },
 ];
 
 /** Advisory check in the replacement runtime while the current Host still owns its lease. */
@@ -2823,6 +2848,8 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
       "vault_credentials",
       "agent_profiles",
       "executor_bindings",
+      "account_pools",
+      "account_pool_member_health",
       "specs",
       "notifications",
       "user_preferences",
@@ -2880,8 +2907,6 @@ export function openDb(file: string, options?: OpenDbOptions): Db {
   }
 }
 
-export type FtsTableName = "conv_fts" | "conv_fts_aux";
-
 const FTS_TABLE_DDL: Record<FtsTableName, string> = {
   conv_fts: `CREATE VIRTUAL TABLE IF NOT EXISTS conv_fts USING fts5(
     title,
@@ -2899,79 +2924,25 @@ const FTS_TABLE_DDL: Record<FtsTableName, string> = {
   );`,
 };
 
-const CONTENTLESS_FTS_META: Partial<
-  Record<FtsTableName, { docsTable: "conv_fts_docs"; flagCol: "has_primary" | "has_aux" }>
-> = {
-  conv_fts: { docsTable: "conv_fts_docs", flagCol: "has_primary" },
-  conv_fts_aux: { docsTable: "conv_fts_docs", flagCol: "has_aux" },
-};
-
-/**
- * Probes a derived FTS5 virtual table and repairs it cleanly WITHOUT blocking the main thread on
- * multi-minute synchronous FTS5 `'rebuild'` scans.
- * - For contentless History FTS5 tables (`conv_fts`, `conv_fts_aux`):
- *   validates B-tree integrity (`rank=0`, ~1 ms) plus metadata/docsize count & orphan-rowid drift.
- *   When corrupt or drifted, drops and recreates the empty virtual table (`~1 ms`) and sets
- *   `needsReindex: true` so the caller schedules non-blocking chunked re-indexing.
- * - Never touches authoritative primary tables.
- */
-export function repairFtsIndexIfCorrupt(
-  db: Database.Database,
-  table: FtsTableName,
-  options?: { fast?: boolean },
-): { status: "ok" | "rebuilt" | "recreated"; needsReindex?: boolean; error?: string } {
-  const meta = CONTENTLESS_FTS_META[table];
-  try {
-    if (meta) {
-      db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('integrity-check', 0)`);
-      const docsizeTable = `${table}_docsize`;
-      const drift = db
-        .prepare(
-          `SELECT
-             (SELECT count(*) FROM ${meta.docsTable} WHERE ${meta.flagCol} = 1) AS docsCount,
-             (SELECT count(*) FROM ${docsizeTable}) AS indexCount,
-             EXISTS(SELECT 1 FROM ${docsizeTable} d LEFT JOIN ${meta.docsTable} c ON c.rowid = d.id WHERE c.rowid IS NULL) AS hasOrphan`,
-        )
-        .get() as { docsCount: number; indexCount: number; hasOrphan: number };
-      if (drift.docsCount !== drift.indexCount || drift.hasOrphan !== 0) {
-        throw new Error(
-          `database disk image is malformed (${table} drift: docs=${drift.docsCount}, indexed=${drift.indexCount}, orphan=${drift.hasOrphan})`,
-        );
-      }
-      return { status: "ok" };
-    }
-    // `doc_fts` holds its own content (typically small): honor `fast` on startup to avoid synchronous re-tokenization.
-    db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('integrity-check', ${options?.fast ? 0 : 1})`);
-    return { status: "ok" };
-  } catch (probeErr) {
-    const reason = probeErr instanceof Error ? probeErr.message : String(probeErr);
-    if (meta) {
-      // Contentless FTS5 cannot run `'rebuild'`; drop & recreate instantaneously and let async chunked reindex repopulate.
-      const wasDriftOnly = reason.includes("drift:");
-      db.exec(`DROP TABLE IF EXISTS ${table}`);
-      db.exec(FTS_TABLE_DDL[table]);
-      try {
+/** Constructing the plan makes no writes. Only the indexer may apply a current plan. */
+export function prepareFtsRepair(db: Database.Database, issues: readonly FtsIssue[]) {
+  if (issues.length === 0) return null;
+  return {
+    detail: issues.map(({ table, reason }) => `${table}: ${reason}`).join(", "),
+    prepare() {
+      for (const { table, reason } of issues) {
+        if (reason === "drift") continue;
+        db.exec(`DROP TABLE IF EXISTS ${table}`);
+        db.exec(FTS_TABLE_DDL[table]);
         db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('automerge', 8)`);
-      } catch {
-        // Best-effort
       }
-      // Reset the index presence flag so counts stay consistent (`0 === 0`) immediately until async chunked reindex repopulates.
-      db.exec(`UPDATE ${meta.docsTable} SET ${meta.flagCol} = 0 WHERE ${meta.flagCol} = 1`);
-      return { status: wasDriftOnly ? "rebuilt" : "recreated", needsReindex: true, error: reason };
-    }
-    try {
-      db.exec(`INSERT INTO ${table}(${table}) VALUES('rebuild')`);
-      return { status: "rebuilt", error: reason };
-    } catch {
-      db.exec(`DROP TABLE IF EXISTS ${table}`);
-      db.exec(FTS_TABLE_DDL[table]);
-      return { status: "recreated", needsReindex: true, error: reason };
-    }
-  }
+    },
+  };
 }
 
-/** Runs a bounded incremental FTS5 B-tree segment merge + optional incremental_vacuum slice without freezing the event loop. */
+/** Runs a bounded incremental FTS5 B-tree segment merge + optional incremental_vacuum slice. */
 export function runFtsAndVacuumMaintenance(db: Database.Database, mergePages = 64, vacuumPages = 256): void {
+  if (!canRunRoutineFtsMaintenance(db)) return;
   for (const table of ["conv_fts", "conv_fts_aux"] as const) {
     try {
       db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('merge', ${mergePages})`);
@@ -2986,5 +2957,16 @@ export function runFtsAndVacuumMaintenance(db: Database.Database, mergePages = 6
     }
   } catch {
     // Best-effort incremental vacuum
+  }
+}
+
+/** Page metadata includes uncheckpointed WAL growth. Skip optional work if the size is unknown. */
+export function canRunRoutineFtsMaintenance(db: Database.Database): boolean {
+  try {
+    const pageSize = Number(db.pragma("page_size", { simple: true }));
+    const pageCount = Number(db.pragma("page_count", { simple: true }));
+    return pageSize > 0 && pageCount > 0 && pageSize * pageCount <= MAX_AUTO_FTS_MAINTENANCE_BYTES;
+  } catch {
+    return false;
   }
 }

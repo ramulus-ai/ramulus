@@ -11,18 +11,20 @@ import {
   capsuleMaterial,
   FLOATING_PALETTES,
   FLOATING_SURFACE,
+  FLOATING_SURFACE_MS,
 } from "./floating-palettes.ts";
 import { LIVE_CAPSULE_COPY, normalizeDesktopLocale } from "./i18n.ts";
 import capsuleCss from "./live-capsule.css?raw";
 import capsuleScript from "./live-capsule-renderer.js?raw";
 import { liveTarget } from "./live-stop.ts";
 
-export const LIVE_CAPSULE_WIDTH = 268;
-export const LIVE_CAPSULE_HEIGHT = 58;
+export const LIVE_CAPSULE_WIDTH = 340;
+export const LIVE_CAPSULE_HEIGHT = 62;
 // Includes the space between the menu and the composer.
 const CONTROLS_HEIGHT = 88;
-const CAPTION_HEIGHT = 36;
-const SECOND_LINE_HEIGHT = 18;
+// Reserve both lines only while a caption is present. Streaming across
+// a line break must not resize a transparent native window.
+const CAPTION_HEIGHT = 60;
 export const LIVE_CAPSULE_PRELOAD_ARG = "--ramulus-live-capsule";
 export const LIVE_CAPSULE_WINDOW_TITLE = "Ramulus Live";
 export const LIVE_CAPSULE_PARTITION = "ramulus-live-capsule";
@@ -60,6 +62,9 @@ export interface LiveCapsuleState {
   canSelectAgent?: boolean;
   canTalk?: boolean;
   micOpen?: boolean;
+  micPending?: boolean;
+  micMetered?: boolean;
+  captionSource?: "user" | "assistant" | "status" | "warning";
   status: LiveCapsuleStatus;
   subMode: LiveCapsuleSubMode;
   voiceLevel: number;
@@ -151,7 +156,7 @@ export function sanitizeLiveCapsuleStatePatch(raw: unknown): LiveCapsuleStatePat
   if (rec.liveRunId === null) patch.liveRunId = null;
   else if (typeof rec.liveRunId === "string" && rec.liveRunId.length <= 128)
     patch.liveRunId = rec.liveRunId.trim() || null;
-  for (const k of ["canSubmit", "canSelectAgent", "canTalk", "micOpen"] as const)
+  for (const k of ["canSubmit", "canSelectAgent", "canTalk", "micOpen", "micPending", "micMetered"] as const)
     if (typeof rec[k] === "boolean") patch[k] = rec[k];
 
   if (rec.sessionId === null) {
@@ -190,6 +195,9 @@ export function sanitizeLiveCapsuleStatePatch(raw: unknown): LiveCapsuleStatePat
     patch.label = trimmed || null;
   }
 
+  const source = rec.captionSource;
+  if (source === "user" || source === "assistant" || source === "status" || source === "warning")
+    patch.captionSource = source;
   if (rec.transcript === null) {
     patch.transcript = null;
   } else if (typeof rec.transcript === "string") {
@@ -288,20 +296,14 @@ export function computeLiveCapsulePosition(options: {
   const maxX = workArea.x + Math.max(marginX, workArea.width - width - marginX);
   const x = Math.max(workArea.x + marginX, Math.min(maxX, centeredX));
 
-  if (options.marginBottom === undefined && options.marginTop !== undefined) {
-    const marginTop = options.marginTop;
-    const desiredY = Math.round(workArea.y + marginTop);
-    const maxY = workArea.y + Math.max(marginTop, workArea.height - height - marginTop);
-    const y = Math.max(workArea.y + marginTop, Math.min(maxY, desiredY));
-    return { x, y };
-  }
-
   const marginBottom = Math.max(0, options.marginBottom ?? 22);
   const minTop = Math.max(0, options.marginTop ?? 10);
   const minY = workArea.y + minTop;
   const desiredY = Math.round(workArea.y + workArea.height - height - marginBottom);
   const maxY = Math.max(minY, Math.round(workArea.y + workArea.height - height));
-  const y = Math.max(minY, Math.min(maxY, desiredY));
+  const bottom = Math.max(minY, Math.min(maxY, desiredY));
+  const y = options.marginBottom === undefined ? minY : bottom;
+  const opposite = y === minY ? bottom : minY;
 
   const target = options.avoidBounds;
   if (!target) return { x, y };
@@ -310,14 +312,14 @@ export function computeLiveCapsulePosition(options: {
   const overlap = (a: number, b: number) =>
     Math.max(0, Math.min(a + width, target.x + target.width) - Math.max(a, target.x)) *
     Math.max(0, Math.min(b + height, target.y + target.height) - Math.max(b, target.y));
-  // Prefer a stable bottom anchor in a tie, including a full-screen target.
+  // Prefer the requested anchor in a tie, including a full-screen target.
   const positions = [
     { x, y },
     { x: right, y },
     { x: left, y },
-    { x, y: minY },
-    { x: right, y: minY },
-    { x: left, y: minY },
+    { x, y: opposite },
+    { x: right, y: opposite },
+    { x: left, y: opposite },
   ];
   return positions.reduce((best, p) => (overlap(p.x, p.y) < overlap(best.x, best.y) ? p : best));
 }
@@ -344,6 +346,7 @@ export function buildLiveCapsuleHtml(options: {
   locale?: Locale;
   initialState?: Partial<LiveCapsuleState>;
   material?: CapsuleMaterial;
+  below?: boolean;
 }): string {
   const appearance = options.dark ? "dark" : "light";
   const initialLocale = normalizeDesktopLocale(options.locale ?? options.initialState?.locale);
@@ -362,7 +365,7 @@ export function buildLiveCapsuleHtml(options: {
         : initialSanitized.subMode;
   const material = options.material ?? capsuleMaterial({}, options.dark, false);
   const initStatusText = resolveInitialStatusText(initStatus, initialSanitized.label, copy);
-  const initTranscript = initialSanitized.transcript ?? "";
+  const initTranscript = initialSanitized.transcript || initialSanitized.progressLabel || "";
   const stopped = initStatus === "stopping" || initStatus === "unconfirmed" || initStatus === "stopped";
 
   const csp = [
@@ -385,7 +388,7 @@ export function buildLiveCapsuleHtml(options: {
   }).replace(/</g, "\\u003c");
   const initialPrompt = initialSanitized.canSubmit ? copy.instruction : copy.chooseAgent;
   return `<!doctype html>
-<html lang="${escapeHtmlAttr(initialLocale)}" data-appearance="${appearance}" data-theme="${escapeHtmlAttr(material.theme)}" data-status="${initStatus}" data-submode="${initSubMode}" data-stopped="${stopped}" style="--glass:${material.glass / 100}">
+<html lang="${escapeHtmlAttr(initialLocale)}" data-appearance="${appearance}" data-below="${options.below ?? true}" data-theme="${escapeHtmlAttr(material.theme)}" data-status="${initStatus}" data-submode="${initSubMode}" data-stopped="${stopped}" style="--glass:${material.glass / 100}">
 <head>
 <meta charset="utf-8" />
 <meta http-equiv="Content-Security-Policy" content="${csp}" />
@@ -397,11 +400,18 @@ ${capsuleCss}</style>
 <body>
   <div id="shell" role="region" aria-label="${escapeHtmlAttr(copy.regionAria)}">
     <div class="glass caption" id="caption" data-visible="${!!initTranscript}" role="status">
-      <span id="caption-text">${escapeHtmlText(initTranscript)}</span>
+      <div id="caption-content">
+        <span id="caption-icon" aria-hidden="true">
+          <svg class="user" viewBox="0 0 24 24"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2M16 7a4 4 0 1 1-8 0 4 4 0 0 1 8 0"/></svg>
+          <svg class="assistant" viewBox="0 0 24 24"><path d="M12 3l1.9 5.8a2 2 0 0 1 1.3 1.3L21 12l-5.8 1.9a2 2 0 0 1-1.3 1.3L12 21l-1.9-5.8a2 2 0 0 1-1.3-1.3L3 12l5.8-1.9a2 2 0 0 1 1.3-1.3z"/></svg>
+          <svg class="warning" viewBox="0 0 24 24"><path d="M22 12a10 10 0 1 1-20 0 10 10 0 0 1 20 0M12 8h.01M12 11v5"/></svg>
+        </span>
+        <span id="caption-text" dir="auto">${escapeHtmlText(initTranscript)}</span>
+      </div>
     </div>
-    <div id="controls" class="glass" role="group" aria-label="${escapeHtmlAttr(copy.modeGroupAria)}" hidden>
+    <div id="controls" class="glass" role="group" aria-label="${escapeHtmlAttr(copy.modeGroupAria)}" hidden inert>
       <div class="dock-row">
-        <span id="target" class="ell"></span>
+        <button type="button" id="btn-task"><span id="target" class="ell"></span><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 14 14 6M6 6h8v8"/></svg></button>
         <button type="button" id="dock-top" aria-label="${escapeHtmlAttr(copy.dockTop)}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 3h14M5 11l5-5 5 5M10 6v11"/></svg></button>
         <button type="button" id="dock-bottom" aria-label="${escapeHtmlAttr(copy.dockBottom)}"><svg viewBox="0 0 20 20" aria-hidden="true"><path d="M3 17h14M5 9l5 5 5-5M10 14V3"/></svg></button>
       </div>
@@ -411,24 +421,25 @@ ${capsuleCss}</style>
       </button>
     </div>
     <div class="glass capsule">
-      <span class="grip" aria-hidden="true"><i></i><i></i></span>
+      <button id="summary" type="button" class="icon" aria-controls="controls" aria-expanded="false">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 10L6.8 6.5Q8 5.4 9.2 6.5L13 10"/></svg>
+      </button>
       <div class="composer">
         <button id="btn-write" type="button" aria-label="${escapeHtmlAttr(initialPrompt)}" aria-controls="field" aria-expanded="false">
           <span class="ell" id="prompt">${escapeHtmlText(initialPrompt)}</span>
         </button>
-    <div class="editor">
-      <input id="field" type="text" maxlength="4000" autocomplete="off" spellcheck="false" aria-label="${escapeHtmlAttr(copy.instruction)}" />
-      <button type="button" class="icon" id="btn-send" aria-label="${escapeHtmlAttr(copy.send)}">
-        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
-      </button>
-    </div>
+        <div class="editor">
+          <input id="field" type="text" maxlength="4000" autocomplete="off" spellcheck="false" aria-label="${escapeHtmlAttr(copy.instruction)}" />
+          <button type="button" class="icon" id="btn-send" aria-label="${escapeHtmlAttr(copy.send)}">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20V4M5 11l7-7 7 7"/></svg>
+          </button>
+        </div>
       </div>
-      <button id="summary" type="button" class="icon" aria-controls="controls" aria-expanded="false">
-        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="m4 10 4-4 4 4"/></svg>
-      </button>
-      <button type="button" class="icon" id="btn-mic" aria-pressed="${Boolean(initialSanitized.micOpen)}" aria-label="${escapeHtmlAttr(initialSanitized.micOpen ? copy.mute : copy.unmute)}">
-        <svg viewBox="0 0 24 24">
-          <g class="mic-off"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5M9 22h6"/></g>
+      <button type="button" class="icon" id="btn-mic" aria-pressed="${Boolean(initialSanitized.micOpen)}" aria-label="${escapeHtmlAttr(initialSanitized.micPending ? copy.cancelMic : initialSanitized.micOpen ? copy.mute : copy.unmute)}">
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path class="mic-off" d="M3 3l18 18M9 5V4a3 3 0 0 1 6 0v7M9 9v3a3 3 0 0 0 5 2.24M5 10v2a7 7 0 0 0 11.9 5M19 10v2q0 1.2-.4 2.2M12 19v3M8 22h8"/>
+          <path class="mic-on" d="M9 4a3 3 0 0 1 6 0v8a3 3 0 0 1-6 0zM5 10v2a7 7 0 0 0 14 0v-2M12 19v3M8 22h8"/>
+          <path class="mic-cancel" d="M8 8l8 8M8 16l8-8"/>
         </svg>
         <span id="wave" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></span>
       </button>
@@ -459,7 +470,8 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
   let theme: CapsuleTheme = {};
   let editing = false;
   let controlsOpen = false;
-  let below = false;
+  let below = true;
+  let shrinkTimer: ReturnType<typeof setTimeout> | undefined;
   let edge: "top" | "bottom" | null = null;
   let returnFocus: BrowserWindow | null = null;
   let pending:
@@ -678,7 +690,12 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       if (action.kind === "microphone" || action.kind === "submit") {
         if (action.kind === "microphone" ? !state.canTalk : !editing || !state.canSubmit) return false;
       }
-      if (action.kind === "open-task" && state.canSelectAgent === false && submission?.status !== "unknown")
+      if (
+        action.kind === "open-task" &&
+        !state.canSubmit &&
+        state.canSelectAgent === false &&
+        submission?.status !== "unknown"
+      )
         return false;
       if (action.kind !== "emergency-stop") setControlsOpen(false);
       if (action.kind === "submit") return pending || submission?.status === "unknown" ? false : submit(action);
@@ -712,21 +729,33 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
   function windowHeight() {
     const active = state.status === "guide" || state.status === "act";
     const caption = active && (state.transcript || state.progressLabel);
-    const wrapped = caption && caption.length > 20;
-    return (
-      LIVE_CAPSULE_HEIGHT +
-      (controlsOpen ? CONTROLS_HEIGHT : 0) +
-      (caption ? CAPTION_HEIGHT : 0) +
-      (wrapped ? SECOND_LINE_HEIGHT : 0)
-    );
+    return LIVE_CAPSULE_HEIGHT + (controlsOpen ? CONTROLS_HEIGHT : 0) + (caption ? CAPTION_HEIGHT : 0);
   }
 
-  function positionWindow(win: BrowserWindow, newTarget = false): void {
+  function positionWindow(win: BrowserWindow, newTarget = false, settled = false): void {
     const workArea = resolveWorkArea();
     if (!workArea) return;
     const width = Math.min(LIVE_CAPSULE_WIDTH, Math.max(1, workArea.width - 24));
-    const height = windowHeight();
+    let height = windowHeight();
     const current = win.getBounds?.();
+    // Give withdrawing surfaces room to finish. Reopening mid-transition
+    // reuses the existing canvas. Stops and target changes clear immediately.
+    if (
+      !settled &&
+      !newTarget &&
+      current &&
+      current.height > height &&
+      (state.status === "act" || state.status === "guide")
+    ) {
+      height = current.height;
+      shrinkTimer ??= setTimeout(() => {
+        shrinkTimer = undefined;
+        if (capsuleWin === win && !win.isDestroyed() && wantsVisible) positionWindow(win, false, true);
+      }, FLOATING_SURFACE_MS);
+    } else {
+      clearTimeout(shrinkTimer);
+      shrinkTimer = undefined;
+    }
     if (newTarget) manualPosition = false;
     else if (placed && current && (Math.abs(placed.x - current.x) > 1 || Math.abs(placed.y - current.y) > 1)) {
       manualPosition = true;
@@ -805,6 +834,7 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     });
 
     capsuleWin = win;
+    positionWindow(win, true);
     screen.on?.("display-metrics-changed", onDisplayChanged);
     screen.on?.("display-removed", onDisplayChanged);
     // A drag may end without a transcript or a resize. Ignore echoes of
@@ -843,6 +873,7 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       locale: state.locale,
       initialState: state,
       material: material(),
+      below,
     });
     const dataUrl = `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 
@@ -881,10 +912,9 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
 
     capsuleReady = false;
     const markReady = () => {
-      if (capsuleWin === win) {
-        capsuleReady = true;
-        pushState();
-      }
+      if (capsuleWin !== win || capsuleReady || win.isDestroyed()) return;
+      capsuleReady = true;
+      if (wantsVisible) revealFocusless(win);
     };
     win.once?.("ready-to-show", markReady);
     win.webContents.once?.("did-finish-load", markReady);
@@ -893,9 +923,12 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     return win;
   }
 
-  function revealFocusless(win: BrowserWindow, reposition: boolean): void {
+  function revealFocusless(win: BrowserWindow): void {
     if (disposed || options.isQuitting() || win.isDestroyed?.()) return;
-    if (reposition) positionWindow(win, true);
+    if (win.isVisible?.()) {
+      pushState();
+      return;
+    }
     if (typeof win.showInactive === "function") {
       win.showInactive();
     } else {
@@ -955,24 +988,21 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     wantsVisible = true;
     if (initialState?.sessionId !== state.sessionId) stopEvent = null;
     const { displayChanged } = applyPatch(initialState);
-    const wasVisible = Boolean(capsuleWin && !capsuleWin.isDestroyed?.() && capsuleWin.isVisible?.());
+    const existing = capsuleWin;
     const win = ensureWindow();
     if (!win || win.isDestroyed?.()) return { ...state };
-    const shouldReposition = !wasVisible || displayChanged || placed?.height !== windowHeight();
-    const isLoading = !capsuleReady && typeof win.webContents?.isLoading === "function" && win.webContents.isLoading();
-    if (isLoading && typeof win.once === "function") {
-      win.once("ready-to-show", () => {
-        if (capsuleWin === win && wantsVisible) revealFocusless(win, shouldReposition);
-      });
-    } else {
-      revealFocusless(win, shouldReposition);
-    }
+    if (win === existing) positionWindow(win, displayChanged);
+    // Both native readiness events converge on one reveal. A second show
+    // during startup updates the projection without queuing a second reveal.
+    if (capsuleReady || !win.webContents.isLoading?.()) revealFocusless(win);
     return { ...state };
   }
 
   function hide(): void {
     pending?.settle("unknown");
     cancelDismiss();
+    clearTimeout(shrinkTimer);
+    shrinkTimer = undefined;
     wantsVisible = false;
     controlsOpen = false;
     stopEvent = null;
@@ -999,7 +1029,7 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       previous?.width !== bounds?.width ||
       previous?.height !== bounds?.height;
     if (capsuleWin && !capsuleWin.isDestroyed?.()) {
-      if ((displayChanged || moved || previousHeight !== windowHeight()) && capsuleWin.isVisible?.()) {
+      if ((displayChanged || moved || previousHeight !== windowHeight()) && wantsVisible) {
         positionWindow(capsuleWin, displayChanged);
       }
       pushState();
@@ -1025,6 +1055,9 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
       canSubmit: false,
       canTalk: false,
       micOpen: false,
+      micPending: false,
+      micMetered: false,
+      captionSource: "status",
       voiceActive: false,
       voiceLevel: 0,
       transcript: null,
@@ -1048,6 +1081,8 @@ export function createLiveCapsuleController(options: LiveCapsuleControllerOption
     editing = false;
     submission = undefined;
     cancelDismiss();
+    clearTimeout(shrinkTimer);
+    shrinkTimer = undefined;
     wantsVisible = false;
     controlsOpen = false;
     stopEvent = null;

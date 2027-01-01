@@ -2,6 +2,13 @@
 // Keeps read-side display/metadata fields bounded without rejecting entire records or snapshots.
 import { z } from "zod";
 
+/** Normalize endpoint suffixes in one backwards pass, leaving the rest intact. */
+export function stripTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === "/") end--;
+  return value.slice(0, end);
+}
+
 /**
  * Truncates `value` to at most `maxLength` UTF-16 code units without splitting a surrogate pair.
  * Appends `ellipsis` when truncated and space permits.

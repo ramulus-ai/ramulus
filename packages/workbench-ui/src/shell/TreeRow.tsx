@@ -16,15 +16,20 @@ import {
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { getActiveCssZoom, ShellContext } from "./context.ts";
-import { triggerHaptic } from "./environment.ts";
-import type { Rail } from "./rails.ts";
+import { isTouchContextMenu, triggerHaptic } from "./environment.ts";
+import { type Rail, TREE_CAP } from "./rails.ts";
 import { parseTabKeyMention, useTouchDragLongPress } from "./touch-drag.ts";
+import { openKeyboardMenu } from "./use-press-menu.ts";
 
 export const TAB_DRAG_TYPE = "application/x-ramulus-tab";
 
 export interface TreeRowProps {
   d: number;
   title: string;
+  position?: number | undefined;
+  total?: number | undefined;
+  /** A shorter visible label. Keep title for previews, drag and accessibility. */
+  displayTitle?: string | undefined;
   node?: string;
   cls?: string;
   expandable?: boolean;
@@ -32,6 +37,7 @@ export interface TreeRowProps {
   onToggle?: () => void;
   onOpen?: () => void;
   onPointerEnter?: (event: RPointerEvent<HTMLDivElement>) => void;
+  onPointerMove?: (event: RPointerEvent<HTMLDivElement>) => void;
   onPointerLeave?: (event: RPointerEvent<HTMLDivElement>) => void;
   onPointerDown?: (event: RPointerEvent<HTMLDivElement>) => void;
   id?: ReactNode;
@@ -56,6 +62,7 @@ export interface TreeRowProps {
   aria?: string;
   tip?: string;
   tabKey?: string | null | undefined;
+  dragOrigin?: "sidebar" | "right-sheet";
   draggable?: boolean | undefined;
   onDragStart?: ((e: DragEvent<HTMLDivElement>) => void) | undefined;
   onDragEnd?: ((e: DragEvent<HTMLDivElement>) => void) | undefined;
@@ -68,7 +75,7 @@ export interface TreeRowProps {
   onLongPress?: (point: { x: number; y: number }, anchor: HTMLElement) => void;
 }
 
-const FOLDER_GUIDE_COLUMNS = [1, 2, 3, 4, 5] as const;
+const FOLDER_GUIDE_COLUMNS = Array.from({ length: TREE_CAP }, (_, i) => i + 1);
 
 /** Renders vertical guide spines and smooth cubic-Bézier branch elbows for rails trees. */
 export function TreeRails({ rails }: { rails?: readonly Rail[] | undefined }) {
@@ -113,6 +120,30 @@ export function TreeRails({ rails }: { rails?: readonly Rail[] | undefined }) {
   );
 }
 
+export function treeRowKeyDown(
+  e: KeyboardEvent<HTMLDivElement>,
+  p: Pick<TreeRowProps, "onMove" | "onOpen" | "onToggle" | "expandable" | "open">,
+) {
+  if (e.target !== e.currentTarget) return;
+  if (e.altKey && p.onMove && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
+    e.preventDefault();
+    e.stopPropagation();
+    p.onMove(e.key === "ArrowUp" ? "up" : "down");
+    return;
+  }
+  if (e.key === "Enter" || e.key === " ") {
+    e.preventDefault();
+    if (p.onOpen) p.onOpen();
+    else p.onToggle?.();
+  } else if (e.key === "ArrowRight" && p.expandable && !p.open) {
+    e.preventDefault();
+    p.onToggle?.();
+  } else if (e.key === "ArrowLeft" && p.expandable && p.open) {
+    e.preventDefault();
+    p.onToggle?.();
+  }
+}
+
 export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   const t = useT();
   const shell = useContext(ShellContext);
@@ -124,7 +155,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
     enabled: hasLongPress || canTouchDrag,
     ...(canTouchDrag
       ? {
-          dragToward: "right" as const,
+          dragToward: p.dragOrigin === "right-sheet" ? ("left" as const) : ("right" as const),
           getDragPayload: () =>
             p.tabKey
               ? {
@@ -132,7 +163,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
                   title: p.title,
                   fromPaneId: null,
                   mention: parseTabKeyMention(p.tabKey, shell?.host.getState()),
-                  origin: "sidebar" as const,
+                  origin: p.dragOrigin ?? ("sidebar" as const),
                 }
               : null,
         }
@@ -155,7 +186,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
     haptic: (cue) => triggerHaptic(shell?.platform, shell?.ui, cue),
   });
   const style = {
-    "--d": d,
+    "--d": Math.min(d, TREE_CAP),
     ...(p.index !== undefined ? { "--i": Math.min(p.index, 10) } : {}),
   } as CSSProperties;
   const click = (e: MouseEvent) => {
@@ -163,26 +194,6 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
     if (target.closest(".idtw button,.idtw[role=button],.hov,.tw,.row-chev")) return;
     if (p.onOpen) p.onOpen();
     else p.onToggle?.();
-  };
-  const key = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (e.target !== e.currentTarget) return;
-    if (e.altKey && p.onMove && (e.key === "ArrowUp" || e.key === "ArrowDown")) {
-      e.preventDefault();
-      e.stopPropagation();
-      p.onMove(e.key === "ArrowUp" ? "up" : "down");
-      return;
-    }
-    if (e.key === "Enter" || e.key === " ") {
-      e.preventDefault();
-      if (p.onOpen) p.onOpen();
-      else p.onToggle?.();
-    } else if (e.key === "ArrowRight" && p.expandable && !p.open) {
-      e.preventDefault();
-      p.onToggle?.();
-    } else if (e.key === "ArrowLeft" && p.expandable && p.open) {
-      e.preventDefault();
-      p.onToggle?.();
-    }
   };
   const toggleLabel = `${p.open ? t("tree.collapse") : t("tree.expand")}${p.title}`;
   const hasMeta = p.meta !== undefined && p.meta !== "" && p.meta !== null;
@@ -215,7 +226,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   ) : null;
   const label = (
     <span className="lbl">
-      <span className="t">{p.title}</span>
+      <span className="t">{p.displayTitle ?? p.title}</span>
       {count}
       {p.sub ? <span className="s">{p.sub}</span> : null}
     </span>
@@ -237,6 +248,8 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
     "data-drag-armed": longPress.dragArmed ? "true" : undefined,
     "aria-expanded": p.expandable ? !!p.open : undefined,
     "aria-level": d + 1,
+    "aria-posinset": p.position,
+    "aria-setsize": p.total,
     "aria-current": p.current ? true : undefined,
     "aria-selected": p.selected,
     "aria-label": p.aria ?? p.title,
@@ -273,8 +286,22 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
       : undefined,
     onDragEnd: isDraggable ? p.onDragEnd : undefined,
     onClick: click,
-    onKeyDown: key,
-    onContextMenu: p.onContextMenu,
+    onKeyDown: (event: KeyboardEvent<HTMLDivElement>) => {
+      if (p.onLongPress && event.target === event.currentTarget) {
+        openKeyboardMenu(event, (anchor, point) => p.onLongPress?.(point, anchor));
+        if (event.defaultPrevented) return;
+      }
+      treeRowKeyDown(event, p);
+    },
+    onContextMenu:
+      p.onContextMenu &&
+      ((event: MouseEvent<HTMLDivElement>) => {
+        if (p.onLongPress && isTouchContextMenu(event.nativeEvent)) {
+          event.preventDefault();
+          return;
+        }
+        p.onContextMenu?.(event);
+      }),
     onPointerEnter: p.onPointerEnter,
     onPointerLeave: p.onPointerLeave,
     onPointerDown: (event: RPointerEvent<HTMLDivElement>) => {
@@ -286,9 +313,16 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
         return;
       longPress.onPointerDown(event);
     },
+    onPointerMove: p.onPointerMove
+      ? (event: RPointerEvent<HTMLDivElement>) => {
+          p.onPointerMove?.(event);
+          if (hasLongPress || canTouchDrag) longPress.onPointerMove(event);
+        }
+      : hasLongPress || canTouchDrag
+        ? longPress.onPointerMove
+        : undefined,
     ...(hasLongPress || canTouchDrag
       ? {
-          onPointerMove: longPress.onPointerMove,
           onPointerUp: longPress.onPointerUp,
           onPointerCancel: longPress.onPointerCancel,
         }
@@ -296,7 +330,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   } as const;
   const rails = <TreeRails rails={p.rails} />;
   if (p.folder) {
-    const guides = FOLDER_GUIDE_COLUMNS.slice(0, Math.max(0, Math.min(d, 5))).map((col) => (
+    const guides = FOLDER_GUIDE_COLUMNS.slice(0, Math.max(0, d)).map((col) => (
       <span
         key={`guide-${col}`}
         className="guide"
@@ -383,42 +417,68 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   );
 });
 
+function focusTreeRow(root: HTMLElement, row: HTMLElement) {
+  // Assigning -1 again still mutates the DOM. Only retire actual tab stops.
+  for (const prior of root.querySelectorAll<HTMLElement>('.row[tabindex="0"]')) {
+    if (prior !== row) prior.tabIndex = -1;
+  }
+  if (row.tabIndex !== 0) row.tabIndex = 0;
+  row.focus();
+}
+
+// Gaps have no accessibility node. Arrow navigation crossing a window boundary
+// materializes the adjacent sibling before handing focus to its actual treeitem.
+const gaps = new WeakMap<HTMLElement, (step: number) => HTMLElement | undefined>();
+
+export function TreeRowGap({ height, reveal }: { height: number; reveal: (step: number) => HTMLElement | undefined }) {
+  return (
+    <div
+      data-tree-gap=""
+      aria-hidden="true"
+      style={{ height }}
+      ref={(node) => {
+        if (node) gaps.set(node, reveal);
+      }}
+    />
+  );
+}
+
+const treeNavigationKeys = new Set(["ArrowDown", "ArrowUp", "ArrowLeft", "Home", "End"]);
+
 /** Tree keyboard on a `.sbb` container: Arrow/Home/End move between visible rows. */
 export function treeKeyDown(e: KeyboardEvent<HTMLElement>, filter = '.sb-top:not([data-sb-active="false"]) input') {
-  if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey) return;
+  if (e.defaultPrevented || e.altKey || e.metaKey || e.ctrlKey || !treeNavigationKeys.has(e.key)) return;
   const row = (e.target as Element).closest?.<HTMLElement>(".row");
   if (!row || (e.target as Element).closest("input,textarea")) return;
-  const rows = [...e.currentTarget.querySelectorAll<HTMLElement>(".row")].filter(
-    (r) => !r.closest("[inert], [aria-hidden='true']"),
-  );
-  const i = rows.indexOf(row);
-  const go = (r: HTMLElement | undefined) => {
-    if (!r) return;
-    for (const x of rows) x.tabIndex = -1;
-    r.tabIndex = 0;
-    r.focus();
-    e.preventDefault();
-  };
-  if (e.key === "ArrowDown") go(rows[i + 1]);
-  else if (e.key === "ArrowUp") {
-    if (i === 0) {
-      const field = e.currentTarget.parentElement?.querySelector<HTMLInputElement>(filter);
-      if (field && !field.disabled) {
-        field.focus();
-        e.preventDefault();
-        return;
-      }
+  if (e.key === "ArrowLeft" && row.getAttribute("aria-expanded") === "true") return;
+  const rows = [...e.currentTarget.querySelectorAll<HTMLElement>(".row, [data-tree-gap]")];
+  const index = rows.indexOf(row);
+  if (index < 0) return;
+  const step = e.key === "Home" || e.key === "ArrowDown" ? 1 : -1;
+  const start = e.key === "Home" ? 0 : e.key === "End" ? rows.length - 1 : index + step;
+  const depth = Number(row.dataset.d ?? 0);
+  // Usually just one candidate needs an ancestor check. Collapsing groups
+  // can still contain mounted rows until their exit transition finishes.
+  for (let i = start; i >= 0 && i < rows.length; i += step) {
+    let next = rows[i];
+    if (!next) continue;
+    if (next.hasAttribute("data-tree-gap")) {
+      // The parent and the two ends of every list are always mounted.
+      if (e.key === "ArrowLeft" || next.parentElement?.closest("[inert], [aria-hidden='true']")) continue;
+      next = gaps.get(next)?.(step);
+      if (!next) continue;
     }
-    go(rows[i - 1]);
-  } else if (e.key === "Home") go(rows[0]);
-  else if (e.key === "End") go(rows[rows.length - 1]);
-  else if (e.key === "ArrowLeft" && row.getAttribute("aria-expanded") !== "true") {
-    const d = Number(row.dataset.d ?? 0);
-    for (let j = i - 1; j >= 0; j--) {
-      if (Number((rows[j] as HTMLElement).dataset.d ?? 0) < d) {
-        go(rows[j]);
-        break;
-      }
+    if (e.key === "ArrowLeft" && Number(next.dataset.d ?? 0) >= depth) continue;
+    if (next.closest("[inert], [aria-hidden='true']")) continue;
+    focusTreeRow(e.currentTarget, next);
+    e.preventDefault();
+    return;
+  }
+  if (e.key === "ArrowUp") {
+    const field = e.currentTarget.parentElement?.querySelector<HTMLInputElement>(filter);
+    if (field && !field.disabled) {
+      field.focus();
+      e.preventDefault();
     }
   }
 }
@@ -455,6 +515,7 @@ export function SidebarFilter({
         onChange={(e) => onChange(e.target.value)}
         onKeyDown={(e) => {
           if (e.nativeEvent.isComposing) return;
+          if (e.key !== "ArrowDown" && e.key !== "Enter" && e.key !== "Escape") return;
           const sbb =
             resultsRef?.current ??
             (e.currentTarget.closest(".sb") ?? document).querySelector<HTMLElement>(
@@ -464,9 +525,8 @@ export function SidebarFilter({
             const r = [...(sbb?.querySelectorAll<HTMLElement>(".row") ?? [])].find(
               (node) => !node.closest("[inert], [aria-hidden='true']"),
             );
-            if (r) {
-              r.tabIndex = 0;
-              r.focus();
+            if (r && sbb) {
+              focusTreeRow(sbb, r);
               e.preventDefault();
             }
           } else if (e.key === "Enter" && value.trim()) {

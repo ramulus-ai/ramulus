@@ -24,12 +24,12 @@ use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, TRUE, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY,
-    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
+    MapVirtualKeyW, SendInput, HKL, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, GetClassNameW, GetGUIThreadInfo, GetParent, GetWindowTextW, GetWindowThreadProcessId, IsChild,
-    PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    IsWindow, PostMessageW, GUITHREADINFO, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow};
 
@@ -232,6 +232,8 @@ pub fn is_xaml_host_hwnd(hwnd: u64) -> bool {
 
 const KEY_DELAY_MS: u64 = 4;
 
+pub(crate) const POST_TARGET_ANSWER_MS: u32 = 2000;
+
 /// If any UI thread under the target has a focused child window that's a
 /// descendant of `parent`, return that child. Otherwise `None`. Used to retarget
 /// `PostMessage(WM_CHAR/WM_KEYDOWN)` from the top-level frame to the actual
@@ -323,22 +325,6 @@ pub fn wait_for_focused_descendant(hwnd: u64, timeout: Duration) -> Option<u64> 
     }
 }
 
-/// Post a Unicode character as WM_CHAR.
-pub fn post_char(hwnd: u64, ch: char) -> Result<()> {
-    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
-        anyhow::bail!(msg);
-    }
-    // Retarget to the focused child if any — top-level WindowProcs typically
-    // don't forward WM_CHAR to embedded editor children (Scintilla, RichEdit).
-    let h_parent = HWND(hwnd as *mut _);
-    let h = focused_descendant(h_parent).unwrap_or(h_parent);
-    let code = ch as u32 as usize;
-    unsafe {
-        PostMessageW(Some(h), WM_CHAR, WPARAM(code), LPARAM(1))?;
-    }
-    Ok(())
-}
-
 /// Post `\n` (or `\r`, or `\r\n`) as a real Enter keystroke pair —
 /// WM_KEYDOWN/WM_KEYUP(VK_RETURN) — to the focused child `h`.
 ///
@@ -400,6 +386,17 @@ pub fn post_type_text_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> R
     // race with text-insertion side effects on the focus.
     let h = focused_descendant(h_parent).unwrap_or(h_parent);
     post_text_messages(h, text, inter_char_ms)
+}
+
+/// Post `text` to an already admitted native control, without retargeting to
+/// a focused descendant. When no window in the session is active the target
+/// thread has no focused HWND, so the frame route drops element-addressed
+/// text; the control's own HWND still receives it (#6104).
+pub fn post_type_text_to_hwnd_with_delay(hwnd: u64, text: &str, inter_char_ms: u64) -> Result<()> {
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        anyhow::bail!(msg);
+    }
+    post_text_messages(HWND(hwnd as *mut _), text, inter_char_ms)
 }
 
 fn post_text_messages(h: HWND, text: &str, inter_char_ms: u64) -> Result<()> {
@@ -488,21 +485,27 @@ const POST_CHUNK_UNITS: usize = 32;
 /// returns once the target has gone around its loop after everything posted
 /// so far. Bounded and best effort: a hung target just times out.
 fn wait_for_target_pump(h: HWND) {
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG, SMTO_BLOCK, WM_NULL};
     for _ in 0..2 {
-        let mut out = 0usize;
-        let _ = unsafe {
-            SendMessageTimeoutW(
-                h,
-                WM_NULL,
-                WPARAM(0),
-                LPARAM(0),
-                SMTO_ABORTIFHUNG | SMTO_BLOCK,
-                250,
-                Some(&mut out),
-            )
-        };
+        crate::input::inject::answers_within(h, 250);
     }
+}
+
+pub(crate) fn post_target_answers(hwnd: u64) -> Result<bool> {
+    let h = HWND(hwnd as *mut _);
+    if !unsafe { IsWindow(Some(h)) }.as_bool() {
+        // Match PostMessageW without letting type_text read desktop focus for a dead target.
+        return Err(windows::core::Error::from_hresult(windows::core::HRESULT::from_win32(
+            windows::Win32::Foundation::ERROR_INVALID_WINDOW_HANDLE.0,
+        ))
+        .into());
+    }
+    if let Some(msg) = crate::input::post_message_blocked_by_uipi(hwnd) {
+        bail!(msg);
+    }
+    Ok(crate::input::inject::answers_within(
+        focused_descendant(h).unwrap_or(h),
+        POST_TARGET_ANSWER_MS,
+    ))
 }
 
 /// Press a named key (and optional modifiers) via WM_KEYDOWN/WM_KEYUP.
@@ -1549,32 +1552,55 @@ enum Press {
 
 /// A single printable character with no modifiers must type that character,
 /// so it is resolved on the target thread's keyboard layout (#6181): on Thai
-/// Kedmanee VK_3 types '-', and on AZERTY '3' needs Shift. Named keys and
-/// chords such as ctrl+s stay on their virtual keys.
+/// Kedmanee VK_3 types '-', and on AZERTY '3' needs Shift. Chords with ASCII
+/// punctuation also use that layout, see [`punctuation_chord_on_layout`].
+/// Named keys and other chords such as ctrl+s stay on their virtual keys.
 fn resolve_press(target: HWND, key: &str, modifiers: &[&str]) -> Result<Press> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, MapVirtualKeyExW, VkKeyScanExW};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyboardLayout, VkKeyScanExW};
+    let target_layout = || unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, None)) };
     let mut chars = key.chars();
     if let (Some(ch), None, true) = (chars.next(), chars.next(), modifiers.is_empty()) {
         if !ch.is_control() {
             // Letter names are case-insensitive, as on the other platforms:
             // "A" types what "a" types and does not add Shift.
             let ch = ch.to_ascii_lowercase();
-            let hkl = unsafe { GetKeyboardLayout(GetWindowThreadProcessId(target, None)) };
+            let hkl = target_layout();
             let vk = u16::try_from(ch as u32)
                 .ok()
                 .and_then(|unit| crate::keycodes::unshifted_layout_key(unsafe { VkKeyScanExW(unit, hkl) }));
             return Ok(match vk {
-                Some(vk) => Press::Key {
-                    vk: VIRTUAL_KEY(vk),
-                    scan: unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl)) },
-                },
+                Some(vk) => key_on_layout(vk, hkl),
                 None => Press::Text(ch),
             });
+        }
+    }
+    if !modifiers.is_empty() {
+        if let Some(press) = punctuation_chord_on_layout(key, target_layout) {
+            return Ok(press);
         }
     }
     let vk = key_name_to_vk(key)?;
     let scan = unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) };
     Ok(Press::Key { vk, scan })
+}
+
+/// The key to press with modifiers for ASCII punctuation, or `None`, without
+/// reading the layout, for any other key.
+fn punctuation_chord_on_layout(key: &str, layout: impl FnOnce() -> HKL) -> Option<Press> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::VkKeyScanExW;
+    let us_vk = crate::keycodes::ascii_oem_punctuation_virtual_key_code(key)?;
+    let hkl = layout();
+    let scan_of = |ch: u8| unsafe { VkKeyScanExW(ch.into(), hkl) };
+    let vk = crate::keycodes::punctuation_chord_virtual_key_code(us_vk, scan_of(key.as_bytes()[0]), || scan_of(b'a'));
+    Some(key_on_layout(vk, hkl))
+}
+
+fn key_on_layout(vk: u16, hkl: HKL) -> Press {
+    use windows::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyExW;
+    Press::Key {
+        vk: VIRTUAL_KEY(vk),
+        scan: unsafe { MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC, Some(hkl)) },
+    }
 }
 
 fn key_name_to_vk(key: &str) -> Result<VIRTUAL_KEY> {
@@ -1736,6 +1762,110 @@ mod extended_key_tests {
             let flags = unsafe { input.Anonymous.ki.dwFlags };
             assert_ne!(flags.0 & KEYEVENTF_EXTENDEDKEY.0, 0, "{flags:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod punctuation_chord_layout_tests {
+    use super::*;
+    use std::hint::black_box;
+    use windows::core::HSTRING;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetKeyboardLayoutList, LoadKeyboardLayoutW, UnloadKeyboardLayout, KLF_NOTELLSHELL,
+    };
+
+    fn loaded_layouts() -> Vec<HKL> {
+        let mut layouts = vec![HKL::default(); unsafe { GetKeyboardLayoutList(None) } as usize];
+        let count = unsafe { GetKeyboardLayoutList(Some(&mut layouts)) };
+        layouts.truncate(count as usize);
+        layouts
+    }
+
+    /// Loads a layout without activating it and unloads it on drop, unless the
+    /// session already had it.
+    struct Layout {
+        hkl: HKL,
+        added: bool,
+    }
+
+    impl Layout {
+        fn load(klid: &str) -> Self {
+            let before = loaded_layouts();
+            let hkl =
+                unsafe { LoadKeyboardLayoutW(&HSTRING::from(klid), KLF_NOTELLSHELL) }.expect("load keyboard layout");
+            let layout = Self {
+                hkl,
+                added: !before.contains(&hkl),
+            };
+            // Windows returns the default layout when it cannot load this one.
+            let language = u32::from_str_radix(klid, 16).unwrap() as u16;
+            assert_eq!(hkl.0 as usize as u16, language, "{klid} was not loaded");
+            layout
+        }
+    }
+
+    impl Drop for Layout {
+        fn drop(&mut self) {
+            if self.added {
+                let _ = unsafe { UnloadKeyboardLayout(self.hkl) };
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "loads keyboard layouts into the interactive session"]
+    fn punctuation_chords_resolve_on_real_layouts() {
+        for (klid, chords) in [
+            // Russian
+            (
+                "00000419",
+                &[
+                    ("[", 0xDB),
+                    ("]", 0xDD),
+                    (";", 0xBA),
+                    ("'", 0xDE),
+                    ("`", 0xC0),
+                    (",", 0xBC),
+                    (".", 0xBE),
+                    ("/", 0xBF),
+                    ("-", 0xBD),
+                    ("=", 0xBB),
+                ][..],
+            ),
+            // UK
+            ("00000809", &[("'", 0xC0), ("`", 0xDF), ("[", 0xDB), ("/", 0xBF)]),
+            // German
+            ("00000407", &[("/", 0xBF), ("=", 0xBB), ("-", 0xBD), (".", 0xBE)]),
+            // French AZERTY
+            ("0000040C", &[(";", 0xBE), (",", 0xBC), ("=", 0xBB)]),
+        ] {
+            let layout = Layout::load(klid);
+            for &(key, expected) in chords {
+                let Some(Press::Key { vk, scan }) = punctuation_chord_on_layout(key, || layout.hkl) else {
+                    panic!("{klid} {key}: not resolved as a key");
+                };
+                assert_eq!(vk.0, expected, "{klid} {key}");
+                assert_ne!(scan, 0, "{klid} {key}");
+            }
+        }
+
+        const CALLS: u32 = 1000;
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            let vk = key_name_to_vk(black_box("/")).expect("resolve '/'");
+            black_box(unsafe { MapVirtualKeyW(vk.0 as u32, MAPVK_VK_TO_VSC) });
+        }
+        let without_target = start.elapsed() / CALLS;
+        let target = unsafe { GetForegroundWindow() };
+        let start = Instant::now();
+        for _ in 0..CALLS {
+            let _ = black_box(resolve_press(target, black_box("/"), &["ctrl"]).expect("ctrl+/"));
+        }
+        let on_target = start.elapsed() / CALLS;
+        eprintln!(
+            "ctrl+/ mean per call: {without_target:?} on the driver thread's layout, \
+             {on_target:?} on the target's layout (target {target:?})"
+        );
     }
 }
 

@@ -68,7 +68,7 @@ function NewSpec({ sidebar, onOpen }: { sidebar?: boolean; onOpen?: (() => void)
 }
 
 export function SpecTop({ onPick }: { onPick?: (() => void) | undefined } = {}) {
-  useEnsureDeferredSnapshot();
+  useEnsureDeferredSnapshot(true, "activity");
   const t = useT();
   const overlays = useOverlays();
   const specs = useHostTree((s) => s.specs ?? EMPTY_SPECS);
@@ -132,7 +132,7 @@ export function SpecTop({ onPick }: { onPick?: (() => void) | undefined } = {}) 
 
 export function SpecBody({ onPick }: { onPick?: (() => void) | undefined } = {}) {
   const tier = useFormTier();
-  useEnsureDeferredSnapshot();
+  useEnsureDeferredSnapshot(true, "activity");
   const api = useShell();
   const t = useT();
   const hostStore = useHostStore();
@@ -313,7 +313,7 @@ function MobileSpecList({ onPick }: { onPick?: () => void }) {
 }
 
 export function SpecStage() {
-  useEnsureDeferredSnapshot();
+  useEnsureDeferredSnapshot(true, "activity");
   const api = useShell();
   const tier = useFormTier();
   const t = useT();
@@ -654,7 +654,7 @@ export function SpecStage() {
             }}
           />
         ) : filesRes.loading ? (
-          <SurfacePending />
+          <SurfacePending labelKey="file.loading" />
         ) : filesRes.error ? (
           <EmptyState
             surface="destination"
@@ -887,9 +887,13 @@ export function SpecRight({ tab, visible }: { tab: string; visible: boolean }) {
               ))}
             </div>
           )
-        ) : (
-          <div className="sp-muted">…</div>
-        )}
+        ) : validation.error ? (
+          <div className="sp-muted" role="alert">
+            {validation.error}
+          </div>
+        ) : validation.loading ? (
+          <SurfacePending variant="inline" />
+        ) : null}
       </div>
 
       <div className="sp-card">

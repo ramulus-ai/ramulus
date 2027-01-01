@@ -30,7 +30,7 @@ import {
 } from "./release-nightly.mjs";
 import { alreadyVerified, buildSequence, requireTrustedRun } from "./release-nightly-cli.mjs";
 import { githubStore } from "./release-nightly-github.mjs";
-import { checkPublicNightly } from "./release-nightly-probe.mjs";
+import { checkPublicNightly, probePublicNightly } from "./release-nightly-probe.mjs";
 import { fingerprint, json, localStore, sha256 } from "./release-nightly-store.mjs";
 import { releaseVersion } from "./release-version.mjs";
 
@@ -88,6 +88,98 @@ async function createRemoteWeb(inputs, info) {
   for (const file of [...webRequired, asset.slice(1)]) await writeFile(join(root, file), data[file] ?? `data:${file}`);
 }
 
+test("public probe waits for an older index but never accepts a stale or mismatched receipt", async (t) => {
+  const { build, get, bucket } = await fixture(t);
+  const first = await build(1, { hostedWeb: true });
+  await first.publish();
+  const previous = await (await get(`${nightlyOrigin}manifest.json`)).text();
+  const next = await (await build(2, { hostedWeb: true })).publish();
+  const waits = [];
+  const wait = (ms) => waits.push(ms);
+  let manifestReads = 0;
+  const transport = (url, init) => {
+    if (url === `${nightlyOrigin}manifest.json` && ++manifestReads <= 5) return new Response(previous);
+    if (new URL(url).origin === hostedNightlyOrigin)
+      return webWorker.fetch(new Request(url, init), { NIGHTLY_STORE: bucket });
+    return get(url, init);
+  };
+  await probePublicNightly(next, transport, wait);
+  assert.equal(manifestReads, 7);
+  assert.equal(waits.length, 5);
+  waits.length = 0;
+  await assert.rejects(
+    probePublicNightly(next, () => new Response(previous), wait),
+    /still points/,
+  );
+  assert.equal(
+    waits.reduce((n, ms) => n + ms, 0),
+    180_000,
+  );
+  waits.length = 0;
+  await assert.rejects(probePublicNightly({ ...next, digest: "0".repeat(64) }, transport, wait), /no longer matches/);
+  assert.equal(waits.length, 4);
+});
+
+test("public probe respects Worker backoff and resumes the same range without replaying earlier reads", async (t) => {
+  const { build, get, bucket } = await fixture(t);
+  const receipt = await (await build(1, { hostedWeb: true })).publish();
+  const waits = [];
+  const ranges = [];
+  let manifests = 0;
+  const busy = new Response("busy", { status: 503, headers: { "retry-after": "60" } });
+  const transport = (url, init) => {
+    if (url === `${nightlyOrigin}manifest.json`) manifests++;
+    if (init.headers?.range && ranges.length < 2) {
+      ranges.push([url, init]);
+      if (ranges.length === 1) return busy;
+    }
+    if (new URL(url).origin === hostedNightlyOrigin)
+      return webWorker.fetch(new Request(url, init), { NIGHTLY_STORE: bucket });
+    return get(url, init);
+  };
+  await probePublicNightly(receipt, transport, (ms) => waits.push(ms));
+  assert.deepEqual(waits, [60_000]);
+  assert.equal(busy.bodyUsed, true);
+  assert.equal(manifests, 2);
+  assert.equal(ranges[0][0], ranges[1][0]);
+  assert.notEqual(ranges[0][1].signal, ranges[1][1].signal);
+  for (const [, init] of ranges) {
+    assert.equal(init.headers.range, "bytes=0-0");
+    assert.equal(init.redirect, "error");
+    assert.equal(init.cache, "no-store");
+  }
+});
+
+test("Nightly propagation retries cannot bypass a long server backoff", async () => {
+  let reads = 0;
+  const request = () => {
+    reads++;
+    return new Response(null, { status: 503, headers: { "retry-after": "120" } });
+  };
+  await assert.rejects(probePublicNightly({}, request, assert.fail), /HTTP 503/);
+  assert.equal(reads, 1);
+});
+
+test("Nightly serves a retry message for unavailable invite pages", async () => {
+  const env = { NIGHTLY_STORE: { get: async () => null } };
+  const invite = new URL("/invite", hostedNightlyOrigin);
+  const response = await webWorker.fetch(new Request(invite), env);
+  assert.equal(response.status, 503);
+  assert.equal(response.headers.get("retry-after"), "60");
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.equal(response.headers.get("x-content-type-options"), "nosniff");
+  assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+  assert.match(await response.text(), /try again/i);
+
+  const head = await webWorker.fetch(new Request(invite, { method: "HEAD" }), env);
+  assert.equal(head.status, 503);
+  assert.equal(head.headers.get("content-type"), response.headers.get("content-type"));
+  assert.equal(head.body, null);
+  const asset = await webWorker.fetch(new Request(new URL("/sw.js", hostedNightlyOrigin)), env);
+  assert.equal(asset.status, 503);
+  assert.equal(asset.body, null);
+});
+
 test("Nightly shares a verified pointer for hosted Web, downloads and rollback", async (t) => {
   const { build, root, store, get, bucket } = await fixture(t);
   const { RAMULUS_URLS } = await import("../packages/core/src/official-urls.ts");
@@ -110,7 +202,17 @@ test("Nightly shares a verified pointer for hosted Web, downloads and rollback",
     /HTTP 404/,
   );
   assert.equal((await site("/sw.js")).headers.get("cache-control"), "no-store");
-  assert.equal((await site("/s/share")).headers.get("content-type"), "text/html; charset=utf-8");
+  for (const path of ["/", "/s/share", "/pair", "/invite", "/auth/callback", "/auth/device", "/demo"]) {
+    const entry = await site(path);
+    assert.equal(entry.status, 200);
+    assert.equal(entry.headers.get("content-type"), "text/html; charset=utf-8");
+    assert.equal(entry.headers.get("x-robots-tag"), "noindex, nofollow, nosnippet");
+    assert.equal(entry.headers.get("referrer-policy"), "no-referrer");
+  }
+  const robots = await site("/robots.txt");
+  assert.match(robots.headers.get("content-type"), /^text\/plain/);
+  assert.equal(await robots.text(), "User-agent: *\nAllow: /\n");
+  assert.equal((await site("/robots.txt", { method: "HEAD" })).body, null);
   for (const path of [
     "/api/snapshot",
     "/assets/unavailable.js",
@@ -250,6 +352,68 @@ async function fixture(t) {
     worker.fetch(new Request(new URL(path, nightlyOrigin), init), { NIGHTLY_STORE: bucket });
   return { store, root, build, get, bucket };
 }
+
+test("cold Workers reuse only index-authorized, digest-verified metadata across GitHub throttling", async (t) => {
+  const { bucket, store, build } = await fixture(t);
+  const one = await build(1, { hostedWeb: true });
+  const receipt = await one.publish();
+  const entries = new Map();
+  const tasks = [];
+  const ctx = { waitUntil: (promise) => tasks.push(promise) };
+  const original = globalThis.caches;
+  t.after(() => {
+    if (original) globalThis.caches = original;
+    else delete globalThis.caches;
+  });
+  globalThis.caches = {
+    default: {
+      match: async (key) => entries.get(key)?.clone(),
+      put: async (key, response) => entries.set(key, response),
+    },
+  };
+  let throttled = false;
+  let reads = 0;
+  const env = {
+    NIGHTLY_STORE: {
+      async get(key, options) {
+        if (key === indexKey) return bucket.get(key);
+        reads++;
+        if (throttled) throw Error("upstream throttled");
+        return bucket.get(key, options);
+      },
+    },
+  };
+  const download = (name) => worker.fetch(new Request(nightlyOrigin + name), env, ctx);
+  const site = async (instance) => {
+    const mod = await import(`../infra/releases-worker/nightly-web.mjs?isolate=${instance}`);
+    return mod.default.fetch(new Request(hostedNightlyOrigin), env, ctx);
+  };
+  const html = await (await site(1)).text();
+  assert.match(html, /ramulus-shell/);
+  const feed = await (await download("nightly.yml")).text();
+  assert.equal(JSON.parse(feed).version, one.version);
+  await Promise.all(tasks);
+  assert.equal(entries.size, 5);
+  const count = reads;
+  throttled = true;
+  const warm = await site(2);
+  assert.equal(warm.headers.get("cache-control"), "no-store");
+  assert.equal(await warm.text(), html);
+  assert.equal(await (await download("nightly.yml")).text(), feed);
+  assert.equal(reads, count);
+  // Invalid cached bytes must never be served, even when the upstream cannot repair them.
+  const manifestKey = new URL(`/.nightly-cache/${receipt.digest}`, nightlyOrigin).href;
+  entries.set(manifestKey, new Response("corrupt"));
+  assert.equal((await download("manifest.json")).status, 503);
+  throttled = false;
+  assert.equal((await (await download("manifest.json")).json()).version, one.version);
+  await Promise.all(tasks);
+  assert.equal(sha256(Buffer.from(await entries.get(manifestKey).clone().arrayBuffer())), receipt.digest);
+  await withdraw(store, one.version, date(2));
+  assert.equal((await site(3)).status, 503);
+  assert.equal((await download("nightly.yml")).status, 404);
+  assert.equal((await download("manifest.json")).status, 404);
+});
 
 test("Nightly target follows published stable or open beta without widening the official tag parser", () => {
   assert.equal(selectNightlyVersion(["v0.1.1", "v0.1.2-beta.1"], 138), "0.1.2-nightly.138");
@@ -453,7 +617,10 @@ test("the read-only Worker pins all platforms, supports resume, language selecti
   await writeFile(join(root, buildKey(one.version, "manifest.json")), "{}");
   assert.equal((await get("nightly.yml")).status, 503);
   await writeFile(join(root, indexKey), "{broken");
-  assert.equal((await get("manifest.json")).status, 503);
+  const unavailable = await get("manifest.json");
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get("retry-after"), "60");
+  assert.match(unavailable.headers.get("access-control-expose-headers"), /Retry-After/i);
 });
 
 test("only upstream main can request a build, and internal reruns use a fresh number", () => {
@@ -723,10 +890,27 @@ test("the distribution repository seals complete prereleases before promoting do
   assert.equal((await store.readIndex()).index.history.length, 0);
   corrupt = false;
   const receipt = await one.publish(fresh());
-  const env = { NIGHTLY_STORE: githubDownloads(transport) };
+  let now = 14_999;
+  let indexes = 0;
+  let manifests = 0;
+  const downloads = githubDownloads(
+    async (url, init) => {
+      if (url.includes("raw.githubusercontent.com")) indexes++;
+      if (url.startsWith(cdn) && url.endsWith("/manifest.json")) manifests++;
+      return transport(url, init);
+    },
+    () => now,
+  );
+  const env = { NIGHTLY_STORE: downloads };
   const publicFetch = (url, init) =>
     (new URL(url).origin === hostedNightlyOrigin ? webWorker : worker).fetch(new Request(url, init), env);
   await checkPublicNightly(receipt, publicFetch);
+  assert.equal(indexes, 1);
+  assert.equal(manifests, 1);
+  now++;
+  assert.equal((await (await publicFetch(`${nightlyOrigin}manifest.json`)).json()).version, one.version);
+  assert.equal(indexes, 2);
+  assert.equal(manifests, 1);
   const edge = new Map();
   const pending = [];
   const original = globalThis.caches;
@@ -761,6 +945,7 @@ test("the distribution repository seals complete prereleases before promoting do
   assert.equal((await publicFetch(`${nightlyOrigin}nightly.yml`)).status, 503);
   corrupt = false;
   await withdraw(fresh(), one.version, date(2));
+  now += 15_000;
   assert.equal((await app()).status, 503);
   assert.equal((await publicFetch(`${nightlyOrigin}manifest.json`)).status, 404);
   await assert.rejects(
@@ -779,6 +964,129 @@ test("the distribution repository seals complete prereleases before promoting do
   await prune(fresh(), date(10));
   assert.equal(release, null);
   assert.equal((await store.readIndex()).index.garbage.length, 0);
+});
+
+test("Nightly index retries keep the slot and branch, then fail closed on an unavailable or invalid next slot", async () => {
+  let now = 14_999;
+  const urls = [];
+  const pointer = { schema: 1, sequence: 0, pending: [], history: [], garbage: [] };
+  const store = githubDownloads(
+    async (url) => {
+      urls.push(url);
+      if (urls.length === 1) return new Response(null, { status: 503 });
+      if (urls.length === 3) return new Response(null, { status: 503, headers: { "retry-after": "60" } });
+      if (urls.length === 4) return Response.json({ ...pointer, history: null });
+      return Response.json(pointer);
+    },
+    () => now,
+  );
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.deepEqual(urls, [
+    "https://raw.githubusercontent.com/ramulus-ai/nightly/main/nightly/index.json?slot=0",
+    "https://raw.githubusercontent.com/ramulus-ai/nightly/refs/heads/main/nightly/index.json?slot=0",
+  ]);
+  now++;
+  await assert.rejects(store.get(indexKey), /unavailable/);
+  await assert.rejects(store.get(indexKey), /Invalid Nightly index/);
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.equal(urls.length, 5);
+  assert.ok(urls.slice(2).every((url) => url.endsWith("?slot=1")));
+});
+
+test("an older in-flight index read cannot replace the next Nightly slot", async () => {
+  let now = 0;
+  let requests = 0;
+  const late = Promise.withResolvers();
+  const pointer = { schema: 1, sequence: 0, pending: [], history: [], garbage: [] };
+  const store = githubDownloads(
+    async () => {
+      requests++;
+      return requests === 1 ? late.promise : Response.json({ ...pointer, sequence: 1 });
+    },
+    () => now,
+  );
+  const first = store.get(indexKey);
+  now = 15_000;
+  await store.get(indexKey);
+  late.resolve(Response.json(pointer));
+  await first;
+  assert.equal((await (await store.get(indexKey)).json()).sequence, 1);
+  assert.equal(requests, 2);
+});
+
+test("Nightly retries a transient read once and preserves the pinned range and redirect policy", async () => {
+  const key = buildKey("0.1.2-nightly.1", "web.tar");
+  const args = { range: { offset: 512, length: 12 }, expected: { size: 1024 } };
+  const calls = [];
+  const unavailable = new Response("busy", { status: 503 });
+  const store = githubDownloads(async (url, init) => {
+    calls.push({ url, init });
+    if (calls.length === 1) return unavailable;
+    return new Response("hello world!", {
+      status: 206,
+      headers: { "content-length": "12", "content-range": "bytes 512-523/1024" },
+    });
+  });
+  const object = await store.get(key, args);
+  assert.equal(await new Response(object.body).text(), "hello world!");
+  assert.equal(unavailable.bodyUsed, true);
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.equal(calls[1].init.headers.range, "bytes=512-523");
+  assert.equal(calls[1].init.redirect, "manual");
+});
+
+test("Nightly reads the same public index via the Contents API only when both raw paths are busy", async () => {
+  let now = 0;
+  const calls = [];
+  const pointer = { schema: 1, sequence: 1, pending: [], history: [], garbage: [] };
+  const store = githubDownloads(
+    async (url, init) => {
+      calls.push(url);
+      assert.equal(init.redirect, "manual");
+      assert.equal(init.cache, "no-store");
+      if (url.startsWith("https://raw.githubusercontent.com/"))
+        return new Response("Backend.max_conn reached", { status: 503, headers: { "retry-after": "0" } });
+      assert.deepEqual(init.headers, { accept: "application/vnd.github.raw+json", "user-agent": "ramulus-nightly" });
+      return Response.json(now ? { ...pointer, history: null } : pointer);
+    },
+    () => now,
+  );
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.deepEqual(await (await store.get(indexKey)).json(), pointer);
+  assert.deepEqual(calls, [
+    "https://raw.githubusercontent.com/ramulus-ai/nightly/main/nightly/index.json?slot=0",
+    "https://raw.githubusercontent.com/ramulus-ai/nightly/refs/heads/main/nightly/index.json?slot=0",
+    "https://api.github.com/repos/ramulus-ai/nightly/contents/nightly/index.json?ref=main&slot=0",
+  ]);
+  now = 15_000;
+  await assert.rejects(store.get(indexKey), /Invalid Nightly index/);
+  assert.equal(calls.length, 6);
+  assert.ok(calls.slice(3).every((url) => url.endsWith("?slot=1") || url.endsWith("&slot=1")));
+});
+
+test("Nightly index retries stop at the API fallback and respect explicit backoff", async () => {
+  for (const [failure, expected] of [
+    [
+      () => {
+        throw Error("connection closed");
+      },
+      3,
+    ],
+    [() => new Response(null, { status: 502 }), 3],
+    [() => new Response(null, { status: 503, headers: { "retry-after": "invalid" } }), 1],
+    [() => new Response(null, { status: 503, headers: { "retry-after": "60" } }), 1],
+    [() => new Response(null, { status: 403 }), 1],
+  ]) {
+    let calls = 0;
+    const store = githubDownloads(async () => {
+      calls++;
+      return failure();
+    });
+    await assert.rejects(store.get(indexKey));
+    assert.equal(calls, expected);
+  }
 });
 
 test("Nightly download proxy rejects foreign redirect targets and ignored ranges", async () => {

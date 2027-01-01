@@ -9,11 +9,16 @@ import {
   type AgentAdapter,
   type AgentCapabilities,
   type AgentEvent,
+  type AgentLiveObservation,
+  type AgentLivePlan,
   type AgentSession,
   type AuthMethodDescriptor,
   canonicalizeEffort,
+  type EffortAdjustment,
+  type EffortSetting,
   type ExecutorAuthInfo,
   type FileDiff,
+  hasModelIdSuffix,
   type Location,
   type ModelOption,
   type ModelSelection,
@@ -34,6 +39,7 @@ import {
   type ToolKind,
   type TurnInput,
 } from "@ramulus/core";
+import { parse as parseYaml } from "yaml";
 import {
   buildApprovalRiskView,
   extractApprovalCommand,
@@ -46,14 +52,16 @@ import { AgentError, buildAgentError, errorMessage, transportLost } from "./inte
 import { arr, contentText, type JsonObject, num, obj, str } from "./internal/json.ts";
 import { stagePiLibrary } from "./internal/library.ts";
 import { formatPromptText } from "./internal/mentions.ts";
-import { clampCanonicalEffort, nativeFastSupport } from "./internal/model-match.ts";
+import { clampCanonicalEffort, effortAdjustment, nativeFastSupport } from "./internal/model-match.ts";
 import { isLoopbackUrl, isMeaningfulGatewaySecret } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
 import { formatPiGoalCommand, isPiGoalCommand, PiGoalBranch } from "./internal/pi-goal.ts";
+import { PiLivePlan, piLiveExtension } from "./internal/pi-live.ts";
 import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
 import {
   AgentProcess,
   binaryOverrideVar,
+  captureInstallationDirs,
   resolveAgentLaunch,
   resolveSafeTempDir,
   runCommand,
@@ -248,12 +256,12 @@ export function resolvePiModelChoice(
 
   const suffixFull = entries.filter((e) => {
     const fullLower = `${e.provider}/${e.modelId}`.toLowerCase();
-    return fullLower.endsWith(`/${reqLower}`) || reqLower.endsWith(`/${fullLower}`);
+    return hasModelIdSuffix(fullLower, reqLower, false) || hasModelIdSuffix(reqLower, fullLower, false);
   });
   if (suffixFull.length === 1) return suffixFull[0] ?? null;
 
   if (reqLower.includes("/")) {
-    const suffixId = entries.filter((e) => reqLower.endsWith(`/${e.modelId.toLowerCase()}`));
+    const suffixId = entries.filter((e) => hasModelIdSuffix(reqLower, e.modelId.toLowerCase(), false));
     if (suffixId.length === 1) return suffixId[0] ?? null;
   }
 
@@ -273,6 +281,7 @@ export function piWireThinkingLevel(
   if (!trimmed) return null;
   const canonical = canonicalizeEffort(trimmed);
   if (!canonical || canonical === "auto") return null;
+  if (supportedLevels?.length === 0) return null;
 
   const piLevels =
     supportedLevels && supportedLevels.length > 0
@@ -391,6 +400,22 @@ function resolvePiAgentDir(env: NodeJS.ProcessEnv): string {
   );
 }
 
+async function readPiDefaultThinkingLevel(agentDir: string): Promise<string | null> {
+  // Pi 1.11 migrates settings.json to config.yml. A resumed session's get_state can still
+  // contain its last explicit override, even after selecting the same model again.
+  const yaml = await readFile(join(agentDir, "config.yml"), "utf8").catch(() => null);
+  try {
+    const settings =
+      yaml === null
+        ? JSON.parse(await readFile(join(agentDir, "settings.json"), "utf8"))
+        : parseYaml(yaml, { maxAliasCount: 0, logLevel: "silent" });
+    const level = str(obj(settings).defaultThinkingLevel).trim();
+    return PI_THINKING_LEVELS.some((value) => value === level) ? level : null;
+  } catch {
+    return null;
+  }
+}
+
 async function readConfiguredPiProviders(
   env: NodeJS.ProcessEnv,
   catalogProviders: readonly string[],
@@ -411,23 +436,11 @@ async function readConfiguredPiProviders(
   const modelsJson = new Set<string>();
   const modelsJsonBaseUrls = new Map<string, string>();
   const envProviders = new Set<string>();
-  let defaultThinkingLevel: string | null = null;
-
-  const [rawAuth, rawModels, rawSettings] = await Promise.all([
+  const [rawAuth, rawModels, defaultThinkingLevel] = await Promise.all([
     readFile(join(agentDir, "auth.json"), "utf8").catch(() => null),
     readFile(join(agentDir, "models.json"), "utf8").catch(() => null),
-    readFile(join(agentDir, "settings.json"), "utf8").catch(() => null),
+    readPiDefaultThinkingLevel(agentDir),
   ]);
-
-  if (rawSettings) {
-    try {
-      const parsed = obj(JSON.parse(rawSettings));
-      const level = str(parsed.defaultThinkingLevel).trim();
-      if (level) defaultThinkingLevel = level;
-    } catch {
-      // Ignore malformed settings.json
-    }
-  }
 
   if (rawAuth) {
     try {
@@ -561,7 +574,7 @@ function toModels(
         label: str(m.name) || id,
         efforts,
         defaultEffort,
-        ...(efforts.length === 0 ? { effortsKnown: true } : {}),
+        ...(efforts.length === 0 && typeof m.reasoning === "boolean" ? { effortsKnown: true } : {}),
         ...(supportsFast !== undefined ? { supportsFast } : {}),
         isDefault,
       };
@@ -817,7 +830,7 @@ function summarizeNestedToolArgs(
   const rawPath = str(args.path) || str(args.file_path) || str(args.filePath) || str(args.target_file);
   const norm = rawPath ? normalizeWorkspacePath(rawPath, cwd) : null;
   const line = num(args.offset) ?? num(args.line);
-  const locations: Location[] = norm
+  const locations: Location[] = norm?.path
     ? [
         {
           path: norm.path,
@@ -947,6 +960,7 @@ function piDiffs(name: string, args: JsonObject, cwd = "", details?: JsonObject)
   const raw = str(args.path) || str(args.file_path);
   if (!raw) return null;
   const norm = normalizeWorkspacePath(raw, cwd);
+  if (!norm.path) return null;
   const base = { path: norm.path, ...(norm.external ? { external: true } : {}) };
   const lower = name.toLowerCase();
   const patch = str(details?.patch) || null;
@@ -998,7 +1012,7 @@ async function stagePiFastTier(env: NodeJS.ProcessEnv, fast: boolean): Promise<P
   await writeFile(statePath, fast ? "fast\n" : "off\n", { mode: 0o600 });
   await writeFile(
     extensionPath,
-    `import { readFileSync } from "node:fs";\n\nconst statePath = ${JSON.stringify(statePath)};\n\nexport default function (pi) {\n  pi.on("before_provider_request", (event, ctx) => {\n    const api = ctx.model?.api;\n    if (api !== "openai-codex-responses" && api !== "openai-responses") return;\n    if (readFileSync(statePath, "utf8").trim() !== "fast") return;\n    const payload = event.payload;\n    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;\n    return { ...payload, service_tier: "fast" };\n  });\n}\n`,
+    `import { readFileSync } from "node:fs";\n\nconst statePath = ${JSON.stringify(statePath)};\n\n${piLiveExtension}\nexport default function (pi) {\n  installLive(pi);\n  pi.on("before_provider_request", (event, ctx) => {\n    const api = ctx.model?.api;\n    if (api !== "openai-codex-responses" && api !== "openai-responses") return;\n    if (readFileSync(statePath, "utf8").trim() !== "fast") return;\n    const payload = event.payload;\n    if (!payload || typeof payload !== "object" || Array.isArray(payload)) return;\n    return { ...payload, service_tier: "fast" };\n  });\n}\n`,
     { mode: 0o600 },
   );
   return { extensionPath, statePath, tempDir };
@@ -1014,13 +1028,14 @@ class PiSession implements AgentSession {
   readonly #options: StartOptions;
   readonly #launchedPermissionMode: PermissionMode;
   readonly #fastTier: PiFastTierStage | null;
+  #livePlan: PiLivePlan | undefined;
   #turn = 0;
   #cancelling = false;
   #cancelRequestedTurn: number | null = null;
   #messages = new Map<string, number>();
   #tools = new Map<
     string,
-    { name: string; args: JsonObject; parentToolCallId: string | null; subagentId: string | null }
+    { name: string; args: JsonObject; parentToolCallId: string | null; subagentId: string | null; settled?: boolean }
   >();
   #toolOutputPrev = new Map<string, string>();
   #activeSubagents = new Set<string>();
@@ -1032,13 +1047,15 @@ class PiSession implements AgentSession {
   #lastRetryError: string | null = null;
   #contextWindow: number | null = null;
   #defaultThinkingLevel: string | null = null;
+  readonly #agentDir: string;
   #availableModels: JsonObject[] | null = null;
   #catalogCache: { get(): JsonObject[] | null; set(models: JsonObject[]): void } | null = null;
   #activeModel: JsonObject | null = null;
+  #sentEffort: string | null = null;
+  #reportedEffort: string | null = null;
   #lastForkEntryId: string | null = null;
   #lastSeenForkTailId: string | null = null;
-  #turnOpeningEntryId: string | null = null;
-  #turnForkCaptured = false;
+  #turnForkSource: "stream" | "rpc" | null = null;
   #lastSessionName: string | null = null;
   #pendingSession: { id: string; file: string } | null = null;
   #lastInputTokens: number | null = null;
@@ -1072,6 +1089,7 @@ class PiSession implements AgentSession {
     fastTier: PiFastTierStage | null = null,
   ) {
     this.#options = options;
+    this.#agentDir = resolvePiAgentDir(env);
     this.#launchedPermissionMode = options.permissionMode;
     this.#fastTier = fastTier;
     this.#catalogCache = catalogCache;
@@ -1103,9 +1121,10 @@ class PiSession implements AgentSession {
     this.#core.bindOutput(this.#proc.child.stdout);
     this.#channel = new PiChannel(this.#proc);
     this.#proc.onFrame((frame) => this.#onFrame(frame));
-    void this.#proc.exited.then((info) =>
-      this.#core.transportClosed(transportLost(NAME, this.#proc.stderrTail(300) || info.error || `exit ${info.code}`)),
-    );
+    void this.#proc.exited.then((info) => {
+      this.#livePlan?.close();
+      this.#core.transportClosed(transportLost(NAME, this.#proc.stderrTail(300) || info.error || `exit ${info.code}`));
+    });
   }
 
   async open(resumeId: string | null, fork?: { entryId?: string; forkOnly?: boolean }): Promise<void> {
@@ -1133,16 +1152,15 @@ class PiSession implements AgentSession {
         this.#core.setNativeId(sessionId);
         return;
       }
-      await this.#applyModel(this.#options.model, this.#options.effort);
+      await this.#selectModel(this.#options.model);
       // Pipeline the initial state and command catalog. A fresh Pi ID can still be in memory only.
-      const [state, commandsRes] = await Promise.all([
+      const [state, commandsRes, configuredLevel] = await Promise.all([
         this.#channel.command({ type: "get_state" }),
         this.#channel.command({ type: "get_commands" }, 10_000).catch(() => null),
+        resumeId ? readPiDefaultThinkingLevel(this.#agentDir) : null,
       ]);
-      const stateModel = obj(state.model);
-      if (Object.keys(stateModel).length > 0) this.#activeModel = stateModel;
-      this.#contextWindow = num(stateModel.contextWindow);
-      this.#defaultThinkingLevel = str(state.thinkingLevel).trim() || null;
+      this.#captureModelDefaults(state);
+      if (configuredLevel) this.#defaultThinkingLevel = configuredLevel;
       const sessionId = str(state.sessionId);
       if (!sessionId) throw new AgentError("protocol_error", "Pi did not return a session ID");
       if (fork && resumeId && sessionId === resumeId) {
@@ -1151,6 +1169,7 @@ class PiSession implements AgentSession {
       if (resumeId && !fork && !sessionId.startsWith(resumeId) && sessionId !== resumeId) {
         throw new AgentError("session_expired", `Pi opened a different session (${sessionId})`);
       }
+      await this.#applyEffort(this.#options.effort);
       const sessionFile = str(state.sessionFile);
       if (!resumeId && sessionFile && state.messageCount === 0) {
         this.#pendingSession = { id: sessionId, file: sessionFile };
@@ -1216,7 +1235,17 @@ class PiSession implements AgentSession {
     }
   }
 
-  async #applyModel(model: string | null, effort: string | null): Promise<void> {
+  #captureModelDefaults(state: JsonObject): void {
+    // Read immediately after model selection, before any override or its thinking_level_changed echo.
+    const model = obj(state.model);
+    if (Object.keys(model).length > 0) this.#activeModel = model;
+    this.#contextWindow = num(model.contextWindow);
+    this.#defaultThinkingLevel = str(state.thinkingLevel).trim() || null;
+    this.#sentEffort = null;
+    this.#reportedEffort = this.#defaultThinkingLevel;
+  }
+
+  async #selectModel(model: string | null): Promise<void> {
     if (model) {
       const trimmed = model.trim();
       const slashIdx = trimmed.indexOf("/");
@@ -1308,47 +1337,52 @@ class PiSession implements AgentSession {
         }
       }
     }
-    if (effort) {
+  }
+
+  effortSetting(): EffortSetting {
+    return { sent: this.#sentEffort, ...(this.#reportedEffort ? { reported: this.#reportedEffort } : {}) };
+  }
+
+  async #applyEffort(effort: string | null, timeoutMs?: number): Promise<boolean | EffortAdjustment> {
+    if (effort && this.#activeModel?.reasoning !== false) {
       const supportedLevels =
         this.#activeModel && this.#activeModel.reasoning === true ? derivePiThinkingLevels(this.#activeModel) : null;
       const level = piWireThinkingLevel(effort, supportedLevels);
       if (level) {
         try {
-          await this.#channel.command({ type: "set_thinking_level", level });
+          this.#reportedEffort = null;
+          await this.#channel.command({ type: "set_thinking_level", level }, timeoutMs);
+          this.#sentEffort = level;
+          return effortAdjustment(effort, level, this.#reportedEffort ?? undefined) ?? true;
         } catch (error) {
           if (this.#proc.hasExited) throw transportLost(NAME, this.#proc.stderrTail(400));
           throw new AgentError("unsupported", `Pi cannot set thinking level ${effort}: ${errorMessage(error)}`);
         }
       }
     }
+    return false;
+  }
+
+  async updateSessionEffort(effort: string): Promise<boolean | EffortAdjustment> {
+    if (!this.#core.turnActive || this.#core.closing || this.#cancelling) return false;
+    return this.#applyEffort(effort, 4_000);
   }
 
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
     if (!selection.model && previous.model) return false;
     const modelChanged = selection.model !== previous.model;
     const effortChanged = selection.effort !== previous.effort;
-    let targetEffort: string | null = null;
     if (modelChanged) {
-      // Pi's `setModel()` internally resets `thinkingLevel` via `_getThinkingLevelForModelSwitch()`.
-      // Re-apply an explicit effort whenever the model changes, and leave `null` untouched so Pi's
-      // model default applies instead of forcing `"off"`.
-      targetEffort = selection.effort ?? null;
+      await this.#selectModel(selection.model);
+      this.#captureModelDefaults(await this.#channel.command({ type: "get_state" }));
+      await this.#applyEffort(selection.effort);
     } else if (effortChanged) {
-      const wantAuto = selection.effort !== null && canonicalizeEffort(selection.effort) === "auto";
-      targetEffort = selection.effort === null || wantAuto ? this.#defaultThinkingLevel : selection.effort;
+      const reset = selection.effort === null || canonicalizeEffort(selection.effort) === "auto";
+      if (reset && !this.#defaultThinkingLevel) return false;
+      await this.#applyEffort(reset ? this.#defaultThinkingLevel : selection.effort);
     }
-    await this.#applyModel(modelChanged ? selection.model : null, targetEffort);
     if (this.#fastTier && selection.fast !== previous.fast) {
       await writeFile(this.#fastTier.statePath, selection.fast === true ? "fast\n" : "off\n", { mode: 0o600 });
-    }
-    if (modelChanged) {
-      const state = await this.#channel.command({ type: "get_state" });
-      const stateModel = obj(state.model);
-      if (Object.keys(stateModel).length > 0) this.#activeModel = stateModel;
-      this.#contextWindow = num(stateModel.contextWindow);
-      if (!selection.effort || canonicalizeEffort(selection.effort) === "auto") {
-        this.#defaultThinkingLevel = str(state.thinkingLevel).trim() || null;
-      }
     }
     return true;
   }
@@ -1468,9 +1502,16 @@ class PiSession implements AgentSession {
     throw lastBusyError instanceof Error ? lastBusyError : new Error("Pi remained busy while accepting a prompt");
   }
 
-  async send(input: TurnInput): Promise<void> {
+  async send(
+    input: TurnInput,
+    plan?: AgentLivePlan,
+    openingReceipt?: () => Promise<AgentLiveObservation | undefined>,
+  ): Promise<void> {
     this.#goalResumePending = false;
+    this.#liveMarkers.clear();
     this.#core.beginTurn();
+    this.#livePlan?.close();
+    this.#livePlan = undefined;
     const turn = ++this.#turn;
     this.#runStarted = false;
     this.#cancelling = false;
@@ -1480,8 +1521,7 @@ class PiSession implements AgentSession {
     this.#messages.clear();
     this.#tools.clear();
     this.#toolOutputPrev.clear();
-    this.#turnOpeningEntryId = null;
-    this.#turnForkCaptured = false;
+    this.#turnForkSource = null;
     this.#activeSubagents.clear();
     this.#subagentModels.clear();
     this.#nestedContainers.clear();
@@ -1496,12 +1536,25 @@ class PiSession implements AgentSession {
     };
     try {
       const cmd = await this.#buildPromptCommand("prompt", input);
+      // A steer during the first response would wait for another model call.
+      // Join only the receipt belonging to this acknowledgement-only prompt.
+      if (openingReceipt && !plan && !this.#cancelling && turn === this.#turn) {
+        const view = await openingReceipt();
+        if (view?.hasActionResult) {
+          cmd.message = `${cmd.message}\n\n${view.text}`;
+          cmd.images = [...arr(cmd.images), { type: "image", ...view.image }];
+        }
+      }
       if (this.#cancelling || turn !== this.#turn) {
         this.#core.endTurn("interrupted", null, { undelivered: true });
         return;
       }
+      if (plan && this.#fastTier && this.#launchedPermissionMode === "auto") {
+        this.#livePlan = new PiLivePlan(this.#fastTier.tempDir, plan, (usage) => this.#recordUsage(usage, true));
+      }
       const reply = await this.#promptWithRecovery(cmd, turn);
       if (!reply) {
+        if (turn === this.#turn) this.#livePlan?.close();
         if (turn === this.#turn && this.#core.turnActive) {
           this.#core.endTurn("interrupted", null, { undelivered: true });
         }
@@ -1511,10 +1564,12 @@ class PiSession implements AgentSession {
       if (reply.disposition === "handled" && turn === this.#turn && this.#core.turnActive) {
         await this.#refreshSessionName();
         if (turn === this.#turn && !this.#runStarted) {
+          this.#livePlan?.close();
           this.#core.endTurn(this.#cancelling ? "interrupted" : "completed");
         }
       }
     } catch (error) {
+      this.#livePlan?.close();
       this.#core.abortTurnStart();
       if (this.#proc.hasExited) throw transportLost(NAME, this.#proc.stderrTail(300) || errorMessage(error));
       const message = errorMessage(error);
@@ -1525,12 +1580,80 @@ class PiSession implements AgentSession {
     }
   }
 
+  readonly #liveMarkers = new Map<string, boolean>();
+
+  // Separate visual inference contributes to the bill, but never
+  // changes the native conversation's context utilization.
+  #recordUsage(usage: JsonObject, separate = false) {
+    if (Object.keys(usage).length) {
+      const cw =
+        this.#contextWindow !== null && Number.isFinite(this.#contextWindow) && Math.trunc(this.#contextWindow) > 0
+          ? Math.trunc(this.#contextWindow)
+          : null;
+      const stepCacheRead = Math.max(0, Math.trunc(num(usage.cacheRead) ?? 0));
+      const stepCacheWrite = Math.max(0, Math.trunc(num(usage.cacheWrite) ?? 0));
+      const stepInput = Math.max(0, Math.trunc((num(usage.input) ?? 0) + stepCacheRead + stepCacheWrite));
+      const stepOutput = Math.max(0, Math.trunc(num(usage.output) ?? 0));
+      const stepReasoning = Math.max(0, Math.trunc(num(usage.reasoning) ?? num(usage.thinking) ?? 0));
+      const stepCost = num(obj(usage.cost).total);
+      if (!separate && stepInput > 0) this.#lastInputTokens = stepInput;
+      const stepContextTokens = stepInput + stepOutput;
+      this.#turnUsage.input += stepInput;
+      this.#turnUsage.output += stepOutput;
+      this.#turnUsage.cacheRead += stepCacheRead;
+      this.#turnUsage.cacheWrite += stepCacheWrite;
+      this.#turnUsage.reasoning += stepReasoning;
+      if (stepCost !== null && stepCost >= 0) {
+        this.#turnUsage.costTotal += stepCost;
+        this.#turnUsage.hasCost = true;
+      }
+      this.#core.emit({
+        type: "usage",
+        scope: "turn",
+        inputTokens: this.#turnUsage.input,
+        outputTokens: this.#turnUsage.output,
+        ...(this.#turnUsage.cacheRead > 0 ? { cacheReadTokens: this.#turnUsage.cacheRead } : {}),
+        ...(this.#turnUsage.cacheWrite > 0 ? { cacheWriteTokens: this.#turnUsage.cacheWrite } : {}),
+        ...(this.#turnUsage.reasoning > 0 ? { reasoningTokens: this.#turnUsage.reasoning } : {}),
+        ...(!separate && stepContextTokens > 0 ? { contextTokens: stepContextTokens } : {}),
+        contextWindow: cw,
+        ...(this.#turnUsage.hasCost ? { costUsd: Math.round(this.#turnUsage.costTotal * 1e8) / 1e8 } : {}),
+      });
+    }
+  }
+
+  async observeLive({ text, image, hasActionResult = false, duringInput }: AgentLiveObservation): Promise<boolean> {
+    if (!this.#core.turnActive || this.#cancelling || this.#core.closing || this.#settlingTurn === this.#turn)
+      return false;
+    // Pi may wait until a long tool finishes to consume a queued picture.
+    // Reserve a second slot for a receipt. Never change native queue mode
+    // or let another motion frame get ahead of it.
+    if (this.#liveMarkers.size && (!hasActionResult || [...this.#liveMarkers.values()].includes(true))) return false;
+    const plan = this.#livePlan;
+    const motion = !hasActionResult && !duringInput ? plan?.motionMarker(text, image.data) : undefined;
+    if (motion === "defer") return false;
+    const marker = motion ?? plan?.marker(hasActionResult, duringInput) ?? `[Live observation ${randomUUID()}]`;
+    this.#liveMarkers.set(marker, hasActionResult);
+    const result = await this.#channel.command({
+      type: "steer",
+      message: `${marker}\n${text}`,
+      images: [{ type: "image", ...image }],
+    });
+    if (result.disposition === "handled") {
+      this.#liveMarkers.delete(marker);
+      if (plan?.consumed(marker)) return true;
+      throw new AgentError("unsupported", "Pi did not queue the Live view");
+    }
+    return true;
+  }
+
   async steer(input: TurnInput): Promise<void> {
+    this.#livePlan?.close();
     if (!this.#core.turnActive) throw new AgentError("unsupported", "No active Pi turn");
     try {
       const cmd = await this.#buildPromptCommand("steer", input);
       // Capture the turn-opening user entry before any mid-turn steer appends a newer user entry.
-      if (!this.#turnForkCaptured && !this.#turnOpeningEntryId) {
+      if (!this.#turnForkSource) {
         await this.#captureForkAnchor(this.#turn);
       }
       const message = str(cmd.message).trimStart();
@@ -1690,10 +1813,18 @@ class PiSession implements AgentSession {
   }
 
   async cancel(): Promise<void> {
+    this.#livePlan?.close();
     if (!this.#core.turnActive) return;
     const turn = this.#turn;
     this.#cancelRequestedTurn = turn;
     this.#cancelling = true;
+    // Only an explicit cancellation of this entire native turn can clear
+    // pending steering (including corrections). Pi can run it after abort.
+    // Never clear the operator's queue to replace an old frame or end sharing.
+    if (this.#liveMarkers.size) {
+      await this.#channel.command({ type: "clear_queue" }, 1500).catch(() => {});
+      if (turn !== this.#turn || !this.#core.turnActive) return;
+    }
     // Pi's abort waits for idle. An extension can be waiting for a dialog without an abort signal.
     const abort = this.#channel.command({ type: "abort" }, 15_000);
     const dialogs = Array.from(this.#core.pending, ([requestId, pending]) => {
@@ -1759,6 +1890,7 @@ class PiSession implements AgentSession {
   }
 
   async close(): Promise<void> {
+    this.#livePlan?.close();
     this.#core.closing = true;
     this.#core.queue.releaseProducer();
     this.#core.withdrawRequests();
@@ -1942,6 +2074,12 @@ class PiSession implements AgentSession {
 
   #onFrame(frame: JsonObject) {
     if (this.#channel.settle(frame)) return;
+    if (frame.type === "thinking_level_changed" && !frame.parentToolCallId) {
+      this.#reportedEffort = str(frame.level).trim() || null;
+      return;
+    }
+    const liveTool = !frame.parentToolCallId && this.#livePlan?.owns(str(frame.toolCallId));
+    this.#livePlan?.accept(frame);
     const parentToolCallId = str(frame.parentToolCallId) || null;
     const isAssistantMessageFrame =
       frame.type === "message_start" || frame.type === "message_update" || frame.type === "message_end";
@@ -1955,6 +2093,9 @@ class PiSession implements AgentSession {
         subagentId = parentToolCallId;
       } else if (isAssistantMessageFrame) {
         const parentTool = this.#tools.get(parentToolCallId);
+        // Pi can flush the final assistant frame after tool_execution_end.
+        // It is not a new launch and must never fall through to the root.
+        if (parentTool?.settled || frame.type === "message_end") return;
         if (!parentTool || !isNonSpawnToolName(parentTool.name)) {
           this.#activeSubagents.add(parentToolCallId);
           const detected = parentTool
@@ -2013,6 +2154,13 @@ class PiSession implements AgentSession {
         this.#onUiRequest(frame, subagentId ?? this.#resolveOwningSubagent(parentToolCallId));
         return;
       case "message_start":
+        if (!parentToolCallId && !subagentId && this.#liveMarkers.size && obj(frame.message).role === "user") {
+          const content = obj(frame.message).content;
+          const texts = Array.isArray(content) ? content.map((part) => str(obj(part).text)) : [str(content)];
+          for (const marker of this.#liveMarkers.keys()) {
+            if (texts.some((text) => text.startsWith(marker))) this.#liveMarkers.delete(marker);
+          }
+        }
         if (str(obj(frame.message).role) === "assistant") {
           const scope = subagentId ?? "root";
           this.#messages.set(scope, (this.#messages.get(scope) ?? 0) + 1);
@@ -2049,42 +2197,7 @@ class PiSession implements AgentSession {
           return;
         }
         this.#lastAssistant = message;
-        const usage = obj(message.usage);
-        if (Object.keys(usage).length) {
-          const cw =
-            this.#contextWindow !== null && Number.isFinite(this.#contextWindow) && Math.trunc(this.#contextWindow) > 0
-              ? Math.trunc(this.#contextWindow)
-              : null;
-          const stepCacheRead = Math.max(0, Math.trunc(num(usage.cacheRead) ?? 0));
-          const stepCacheWrite = Math.max(0, Math.trunc(num(usage.cacheWrite) ?? 0));
-          const stepInput = Math.max(0, Math.trunc((num(usage.input) ?? 0) + stepCacheRead + stepCacheWrite));
-          const stepOutput = Math.max(0, Math.trunc(num(usage.output) ?? 0));
-          const stepReasoning = Math.max(0, Math.trunc(num(usage.reasoning) ?? num(usage.thinking) ?? 0));
-          const stepCost = num(obj(usage.cost).total);
-          if (stepInput > 0) this.#lastInputTokens = stepInput;
-          const stepContextTokens = stepInput + stepOutput;
-          this.#turnUsage.input += stepInput;
-          this.#turnUsage.output += stepOutput;
-          this.#turnUsage.cacheRead += stepCacheRead;
-          this.#turnUsage.cacheWrite += stepCacheWrite;
-          this.#turnUsage.reasoning += stepReasoning;
-          if (stepCost !== null && stepCost >= 0) {
-            this.#turnUsage.costTotal += stepCost;
-            this.#turnUsage.hasCost = true;
-          }
-          this.#core.emit({
-            type: "usage",
-            scope: "turn",
-            inputTokens: this.#turnUsage.input,
-            outputTokens: this.#turnUsage.output,
-            ...(this.#turnUsage.cacheRead > 0 ? { cacheReadTokens: this.#turnUsage.cacheRead } : {}),
-            ...(this.#turnUsage.cacheWrite > 0 ? { cacheWriteTokens: this.#turnUsage.cacheWrite } : {}),
-            ...(this.#turnUsage.reasoning > 0 ? { reasoningTokens: this.#turnUsage.reasoning } : {}),
-            ...(stepContextTokens > 0 ? { contextTokens: stepContextTokens } : {}),
-            contextWindow: cw,
-            ...(this.#turnUsage.hasCost ? { costUsd: Math.round(this.#turnUsage.costTotal * 1e8) / 1e8 } : {}),
-          });
-        }
+        this.#recordUsage(obj(message.usage));
         return;
       }
       case "tool_execution_start": {
@@ -2174,7 +2287,7 @@ class PiSession implements AgentSession {
           ? `${name}: ${str(args.command)}`
           : searchTerm
             ? `${name}: ${searchTerm}`
-            : norm
+            : norm?.path
               ? `${name}: ${norm.path}`
               : name;
         this.#core.emit({
@@ -2182,8 +2295,10 @@ class PiSession implements AgentSession {
           callId,
           toolKind: piToolKind(name),
           title,
-          input: frame.args ?? null,
-          locations: norm ? [{ path: norm.path, line, ...(norm.external ? { external: true } : {}) }] : [],
+          input: liveTool
+            ? { steps: arr(args.steps).map((step) => ({ kind: str(obj(step).kind) })) }
+            : (frame.args ?? null),
+          locations: norm?.path ? [{ path: norm.path, line, ...(norm.external ? { external: true } : {}) }] : [],
           ...(subagentId ? { subagentId } : {}),
         });
         return;
@@ -2227,9 +2342,13 @@ class PiSession implements AgentSession {
         const callId = str(frame.toolCallId);
         this.#toolOutputPrev.delete(callId);
         const tool = this.#tools.get(callId);
+        if (tool) tool.settled = true;
         const failed = frame.isError === true;
         const resultObj = obj(frame.result);
-        const output = contentText(resultObj.content) || null;
+        if (liveTool) this.#recordUsage(obj(obj(resultObj.details).ramulusLiveUsage), true);
+        // Later blocks can carry a protected image and control sample for
+        // the native model. Keep those out of the public tool receipt.
+        const output = contentText(liveTool ? arr(resultObj.content).slice(0, 1) : resultObj.content) || null;
         const structured = obj(resultObj.structuredContent);
         const details = obj(resultObj.details);
         const rawExit = num(structured.exit_code ?? structured.exitCode ?? details.exitCode ?? details.exit_code);
@@ -2436,7 +2555,8 @@ class PiSession implements AgentSession {
           const entry = obj(frame.entry);
           const entryId = str(entry.id);
           if (entryId && entry.type === "message" && str(obj(entry.message).role) === "user") {
-            if (!this.#turnOpeningEntryId) this.#turnOpeningEntryId = entryId;
+            // Persist the opening entry before a disconnect can prevent agent_settled.
+            this.#publishForkAnchor(entryId, "stream");
             this.#lastSeenForkTailId = entryId;
           }
         }
@@ -2448,11 +2568,6 @@ class PiSession implements AgentSession {
           this.#lastSessionName = nextName;
           this.#core.emit({ type: "session.title", title: nextName, source: "native" });
         }
-        return;
-      }
-      case "thinking_level_changed": {
-        const nextLevel = str(frame.level).trim();
-        if (nextLevel) this.#defaultThinkingLevel = nextLevel;
         return;
       }
       case "agent_settled":
@@ -2491,6 +2606,7 @@ class PiSession implements AgentSession {
     const turn = this.#turn;
     if (!this.#core.turnActive || this.#settlingTurn === turn) return;
     this.#settlingTurn = turn;
+    this.#livePlan?.close();
     const cancelling = this.#cancelling;
     this.#cancelling = false;
     const last = this.#lastAssistant;
@@ -2609,23 +2725,29 @@ class PiSession implements AgentSession {
     }
   }
 
+  #publishForkAnchor(entryId: string, source: "stream" | "rpc") {
+    if (this.#turnForkSource || !entryId || entryId === this.#lastForkEntryId) return;
+    this.#turnForkSource = source;
+    this.#lastForkEntryId = entryId;
+    this.#core.emit({ type: "turn.nativeAnchor", nativeEntryId: entryId });
+  }
+
   async #captureForkAnchor(turn: number): Promise<void> {
-    if (this.#proc.hasExited || this.#core.closing || turn !== this.#turn || !this.#core.turnActive) return;
-    if (this.#turnOpeningEntryId && !this.#turnForkCaptured) {
-      const entryId = this.#turnOpeningEntryId;
-      this.#turnForkCaptured = true;
-      if (entryId !== this.#lastForkEntryId) {
-        this.#lastForkEntryId = entryId;
-        this.#core.emit({ type: "turn.nativeAnchor", nativeEntryId: entryId });
-      }
+    // Streamed entries already advance the tail, including subsequent steers.
+    if (
+      this.#turnForkSource === "stream" ||
+      this.#proc.hasExited ||
+      this.#core.closing ||
+      turn !== this.#turn ||
+      !this.#core.turnActive
+    )
       return;
-    }
     try {
       const res = await this.#channel.command({ type: "get_fork_messages" }, 3_000);
       if (turn !== this.#turn || !this.#core.turnActive || this.#core.closing) return;
       const messages = arr(res.messages).map(obj);
       const latestEntryId = messages.length > 0 ? str(messages.at(-1)?.entryId) : "";
-      if (this.#turnForkCaptured) {
+      if (this.#turnForkSource) {
         // Turn-opening anchor was already emitted (e.g. before a mid-turn steer); advance the tail marker only.
         if (latestEntryId) this.#lastSeenForkTailId = latestEntryId;
         return;
@@ -2642,11 +2764,7 @@ class PiSession implements AgentSession {
         openingEntryId = latestEntryId;
       }
       if (latestEntryId) this.#lastSeenForkTailId = latestEntryId;
-      if (openingEntryId && openingEntryId !== this.#lastForkEntryId) {
-        this.#turnForkCaptured = true;
-        this.#lastForkEntryId = openingEntryId;
-        this.#core.emit({ type: "turn.nativeAnchor", nativeEntryId: openingEntryId });
-      }
+      this.#publishForkAnchor(openingEntryId, "rpc");
     } catch {
       // Non-fatal: failure or timeout querying fork messages must never fail turn completion.
     }
@@ -2786,7 +2904,8 @@ class PiSession implements AgentSession {
   }
 }
 
-export function createPiAdapter(options: AdapterOptions): AgentAdapter {
+export function createPiAdapter(base: AdapterOptions): AgentAdapter {
+  const options = captureInstallationDirs(base);
   const CATALOG_CACHE_TTL_MS = 5 * 60_000;
   const catalogCache = new Map<string, { models: JsonObject[]; expiresAt: number }>();
   const cacheKeyFor = (binary: string, env: NodeJS.ProcessEnv): string =>

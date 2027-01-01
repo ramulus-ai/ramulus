@@ -1,10 +1,33 @@
 import { writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { type StudioClip, type StudioTake, type StudioTimeline, studioZoomAt, studioZoomPlan } from "@ramulus/core";
+import { basename, join } from "node:path";
+import {
+  type StudioClip,
+  type StudioEffectSpan,
+  type StudioOutputPlan,
+  type StudioTake,
+  type StudioTimeline,
+  studioCameraChannels,
+  type studioCameraSquare,
+  studioCaptionPosition,
+  studioClickFrames,
+  studioCropPixels,
+  studioCursorMotion,
+  studioCursorSize,
+  studioEffectPointer,
+  studioFrameAt,
+  studioFrameIndex,
+  studioLoupeDiameter,
+  studioRipple,
+  studioShortcutFrames,
+  studioZoomAt,
+} from "@ramulus/core";
+import { type AudioPart, audioGraph, audioOutputMaps } from "./audio.ts";
 import { personMatte } from "./cutout.ts";
-import { type Box, cameraSurround, even, fitBox, frame, matte, type Subtitle } from "./layers.ts";
+import { type StudioRenderCurve, studioRenderEffects } from "./frame-effects.ts";
+import { type Box, cameraSurround, even, fitBox, frame, matte, paintCaptions, type Subtitle } from "./layers.ts";
 import { encode, fileInput, type MediaJob } from "./media.ts";
-import { type ClipPointer, clipPointer, cursorImage, pointerCommands, type readPointer } from "./pointer.ts";
+import { type ClipPointer, cursorAtlas, cursorImage, pointerLayers, type readPointer } from "./pointer.ts";
+import { handTexture } from "./pointing-hand.ts";
 
 export interface Segment {
   clip: StudioClip;
@@ -12,47 +35,43 @@ export interface Segment {
   startMs: number;
   frames: number;
   cards: Subtitle[];
+  authored: StudioClip;
+  clipIndex: number;
+  frameOffset: number;
+  audio?: AudioPart;
+  cameraSquare?: ReturnType<typeof studioCameraSquare>;
   repositioned?: { x: number; y: number };
   file: string;
 }
 
 export interface Plan extends MediaJob {
   canvas: Box;
+  output: StudioOutputPlan;
   wallpaper?: Buffer;
+  audioFiles?: ReadonlyMap<string, string> | undefined;
   timeline: StudioTimeline;
+  gifRanges?: ReadonlyMap<string, StudioEffectSpan>;
   segments: Segment[];
   warnings: Set<string>;
   tracks: Map<string, Awaited<ReturnType<typeof readPointer>>>;
+  pointer?: ReturnType<typeof clipPointerPlan>;
   layers: Set<string>;
 }
 
-// FFmpeg samples a continuous curve on the output clock, after any trim
-// and rate changes. The same endpoints and hold intervals drive the draft.
-function zoomCurve(plan: Plan, index: number, segment: Segment) {
-  const { clip } = segment;
-  const { fps, motion } = plan.timeline;
-  const curve = studioZoomPlan(clip, motion, plan.segments[index - 1]?.clip, plan.segments[index + 1]?.clip);
-  if (!curve) return { progress: "0", x: "0.5", y: "0.5" };
-  const { start, end, ease, instant, entering, exiting, blend } = curve;
-  const now = `(on*1000/${fps})`;
-  const smooth = (value: string) => `(0.5-0.5*cos(PI*clip(${value},0,1)))`;
-  const up = entering ? `(${now}-${start})/${ease}` : "1";
-  const down = exiting ? `(${end}-${now})/${ease}` : "1";
-  const progress = instant ? `(gte(${now},${start})*lt(${now},${end}))` : smooth(`min(${up},${down})`);
-  const axis = (from: number, at: number, to: number) => {
-    const move = blend && from !== at ? `+(${at - from})*${smooth(`(${now}-${start})/${blend}`)}` : "";
-    const pan = to !== at ? `+(${to - at})*${smooth(`(${now}-${start + blend})/${end - start - blend}`)}` : "";
-    return `(${move ? from : at}${move}${pan})`;
-  };
-  return { progress, x: axis(curve.fromX, curve.x, curve.toX), y: axis(curve.fromY, curve.y, curve.toY) };
+// Sections are composed in order. Retain just the current clip's verified
+// trajectory, built after the source picture windows have been resolved.
+function clipPointerPlan(plan: Plan, { authored, clipIndex, take }: Segment) {
+  const { timeline } = plan;
+  const samples = plan.tracks.get(take.id) ?? [];
+  const track = studioEffectPointer(samples, authored, timeline);
+  const sample =
+    !authored.cursorHidden && take.cursorEmbedded === false && track.events.length
+      ? studioCursorMotion(samples, track, authored, timeline, take.width, take.height, clipIndex)
+      : undefined;
+  return { authored, timeline, track, sample };
 }
 
-function drawMasks(clip: StudioClip) {
-  return (clip.masks ?? []).map((m) => {
-    const cover = m.kind === "cover";
-    return `drawbox=x=floor(iw*${m.x}):y=floor(ih*${m.y}):w=ceil(iw*${m.width})+1:h=ceil(ih*${m.height})+1:color=${cover ? "black" : "0xFFCE60"}:t=${cover ? "fill" : 4}`;
-  });
-}
+type Clicks = ReturnType<typeof studioClickFrames>;
 
 // FFmpeg sees only numeric expressions, fixed identifiers and local inputs.
 // Keep text and all user paths outside the filter graph.
@@ -73,57 +92,6 @@ class Graph {
   combine(a: string, b: string, filter: string) {
     return this.add(`${a}][${b}`, filter);
   }
-}
-
-function audioGraph(g: Graph, segment: Segment, fps: number, sounds: ClipPointer["clicks"]) {
-  const { clip, take, frames } = segment;
-  const samples = (frames * 48000) / fps;
-  const audio = (src: string) => {
-    const chain = [
-      `atrim=start=0:end=${(clip.endMs - clip.startMs) / 1000}`,
-      "aresample=48000:first_pts=0",
-      "asetpts=PTS-STARTPTS",
-      "aformat=channel_layouts=stereo",
-    ];
-    let rate = clip.rate;
-    while (rate > 2) {
-      chain.push("atempo=2");
-      rate /= 2;
-    }
-    while (rate < 0.5) {
-      chain.push("atempo=0.5");
-      rate *= 2;
-    }
-    if (rate !== 1) chain.push(`atempo=${rate}`);
-    return g.add(src, chain.join(","));
-  };
-  let a: string | undefined;
-  if (!clip.muted) {
-    if (take.mic) a = audio(`${g.input(take.mic, clip.startMs)}:a:0`);
-    else if (take.hasAudio) a = audio("0:a:0");
-    if (take.system) {
-      const system = audio(`${g.input(take.system, clip.startMs)}:a:0`);
-      a = a ? g.combine(a, system, "amix=inputs=2:duration=longest:weights='1 0.24':normalize=0") : system;
-    }
-  }
-  if (!clip.muted && sounds.length) {
-    // Synthesize a brief damped two-tone tap for each accepted button down.
-    const labels = sounds.slice(0, 64).map((e, i) => {
-      const delay = Math.round((e.ms - clip.startMs) / clip.rate);
-      g.filters.push(
-        `aevalsrc='0.052*exp(-160*t)*(sin(2*PI*1150*t)+sin(2*PI*2270*t))':s=48000:d=0.04,adelay=${delay},aformat=channel_layouts=stereo[tap${i}]`,
-      );
-      return `tap${i}`;
-    });
-    if (a) labels.unshift(a);
-    a = g.add(labels.join("]["), `amix=inputs=${labels.length}:duration=longest:normalize=0`);
-  }
-  const silence = "anullsrc=r=48000:cl=stereo";
-  // Segment boundaries are on the same frame grid as video. Keep PCM until
-  // after concatenation to avoid an AAC encoder delay at every cut.
-  g.filters.push(
-    `${a ? `[${a}]apad=whole_len=${samples}` : silence},atrim=end_sample=${samples},asetpts=PTS-STARTPTS[a]`,
-  );
 }
 
 async function rounded(g: Graph, plan: Plan, src: string, w: number, h: number, round: boolean) {
@@ -158,26 +126,31 @@ async function ringImage(plan: Plan, size: number, lens: boolean) {
   return path;
 }
 
-async function pointer(g: Graph, plan: Plan, src: string, segment: Segment, track: ClipPointer) {
+async function pointer(g: Graph, plan: Plan, src: string, segment: Segment, clicks: Clicks) {
   const { timeline } = plan;
-  const { clip, take } = segment;
-  if (!timeline.clickEffect || timeline.clickEffect === "none") return src;
-  const { clicks } = track;
+  const { take } = segment;
   if (!clicks.length) return src;
-  if (clicks.length > 64) plan.warnings.add("clicks_limited");
   const size = even(Math.max(12, Math.min(take.width, take.height) * 0.06));
   const path = await ringImage(plan, size, false);
   const ring = g.input(path);
-  for (const click of clicks.slice(0, 64)) {
-    const t = (click.ms - clip.startMs) / clip.rate / 1000;
+  for (const { click, from, to, age } of clicks) {
     let effect = `${ring}:v`;
     if (timeline.clickEffect === "ripple") {
+      // Scale and fade on the original click clock, then align these
+      // pictures to local integer frames without rounding a negative PTS.
+      const { seconds, fadeSeconds } = studioRipple;
       effect = g.add(
         effect,
-        `loop=loop=${Math.ceil(timeline.fps * 0.42)}:size=1:start=0,settb=AVTB,setpts=N/(${timeline.fps}*TB),format=rgba,fade=t=out:alpha=1:st=0.08:d=0.32,scale=w='2*trunc(${size}*(1.3-0.95*pow(1-clip(t/0.4,0,1),2))/2)':h=-2:eval=frame,setpts=PTS+${t}/TB`,
+        [
+          `loop=loop=${to - from - 1}:size=1:start=0`,
+          `settb=AVTB,setpts=(N/${timeline.fps}+${age})/TB`,
+          `format=rgba,fade=t=out:alpha=1:st=${(seconds - fadeSeconds).toFixed(3)}:d=${fadeSeconds}`,
+          `scale=w='2*trunc(${size}*(1.3-0.95*pow(1-clip(t/${seconds},0,1),2))/2)':h=-2:eval=frame`,
+          `settb=1/${timeline.fps},setpts=N+${from}`,
+        ].join(","),
       );
     }
-    src = g.combine(src, effect, `overlay=x=W*${click.x}-w/2:y=H*${click.y}-h/2:enable='between(t,${t},${t + 0.4})'`);
+    src = g.combine(src, effect, `overlay=x=W*${click.x}-w/2:y=H*${click.y}-h/2:enable='between(n,${from},${to - 1})'`);
   }
   return src;
 }
@@ -187,41 +160,79 @@ async function redraw(
   plan: Plan,
   src: string,
   segment: Segment,
-  track: ClipPointer,
+  { track, sample }: ReturnType<typeof clipPointerPlan>,
+  clicks: Clicks,
   box: Box,
-  progress: string,
+  delta: string | undefined,
 ) {
-  const { take, clip, frames } = segment;
-  if (take.cursorEmbedded !== false || !track.events.length) return src;
-  const commands = pointerCommands(track, clip, plan.timeline.fps, frames, take.width, take.height, plan.timeline);
-  if (!commands) return src;
-  const size = even(
-    Math.min(
-      384,
-      Math.max(
-        14,
-        Math.min(take.width, take.height) * 0.046 * (plan.timeline.cursorScale ?? 1),
-        (14 * take.width) / box.w,
-      ),
-    ),
+  const { take, authored, frameOffset, frames } = segment;
+  if (!sample) return src;
+  const size = studioCursorSize(take.width, take.height, box.w, plan.timeline.cursorScale);
+  const { positions, transforms, tile, slots, rotating, blurring } = pointerLayers(
+    track,
+    authored,
+    plan.timeline,
+    sample,
+    frameOffset,
+    frames,
+    size,
   );
-  const file = join(plan.cwd, `pointer-${plan.timeline.cursorStyle ?? "classic"}-${size}.pam`);
+  if (!positions) return src;
+  const file = join(
+    plan.cwd,
+    `pointer-${plan.timeline.cursorStyle ?? "classic"}-${size}-${tile}-${slots.join("-")}.pam`,
+  );
   if (!plan.layers.has(file)) {
-    await writeFile(file, cursorImage(size, plan.timeline.cursorStyle));
+    await writeFile(
+      file,
+      tile === size
+        ? cursorImage(size, plan.timeline.cursorStyle)
+        : cursorAtlas(
+            size,
+            tile,
+            slots,
+            plan.timeline.cursorStyle,
+            slots.includes("hand") ? await handTexture(plan, size) : undefined,
+          ),
+    );
     plan.layers.add(file);
   }
-  await writeFile(join(plan.cwd, "cursor.cmd"), commands, { mode: 0o600 });
+  await writeFile(join(plan.cwd, "cursor.cmd"), positions, { mode: 0o600 });
   const move = g.add(src, "sendcmd=f=cursor.cmd");
   let arrow = `${g.input(file)}:v`;
-  if (clip.zoom && clip.zoom.style !== "loupe" && clip.zoom.scale > 1) {
-    const curve = progress.replaceAll("on", `(t*${plan.timeline.fps})`);
-    // Counter-scale only the arrow. The hotspot is still in source pixels.
+  const fps = plan.timeline.fps;
+  const clock = `loop=loop=${frames - 1}:size=1,settb=1/${fps},setpts=N`;
+  if (transforms) {
+    await writeFile(join(plan.cwd, "motion.cmd"), transforms, { mode: 0o600 });
+    const filters = [clock, "sendcmd=f=motion.cmd", `crop@glyph=w=${tile}:h=${tile}:x=0:y=0:exact=1`];
+    if (rotating || blurring) {
+      filters.push("format=gbrap", "premultiply=inplace=1");
+      if (rotating) filters.push("rotate@tilt=angle=0:c=black@0");
+      if (blurring) filters.push("dblur@motion=radius=0:angle=0");
+      filters.push("unpremultiply=inplace=1");
+    }
+    arrow = g.add(arrow, filters.join(","));
+  }
+
+  const presses =
+    plan.timeline.clickEffect === "ripple" && plan.timeline.motion !== "instant"
+      ? clicks.filter(({ age }) => age < studioRipple.pressSeconds)
+      : [];
+  if (delta || presses.length) {
+    // Resize the texture about its hotspot. The screen-space position
+    // remains independent of zoom and click feedback.
+    const counterZoom = delta ? `/(1+${delta.replaceAll("on", `(t*${fps})`)})` : "";
+    // Same bounded sine envelope as studioPressScale, in output seconds.
+    const pulses = presses.map(
+      ({ seconds }) => `pow(sin(PI*clip((t+${frameOffset}/${fps}-${seconds})/${studioRipple.pressSeconds},0,1)),2)`,
+    );
+    const press = pulses.length ? `*(1-${studioRipple.shrink}*min(1,${pulses.join("+")}))` : "";
     arrow = g.add(
       arrow,
-      `loop=loop=${frames - 1}:size=1,settb=AVTB,setpts=N/(${plan.timeline.fps}*TB),scale=w='max(2,2*round(${size / 2}/(1+${clip.zoom.scale - 1}*${curve})))':h=-2:eval=frame`,
+      `${transforms ? "" : `${clock},`}scale=w='max(2,2*round(${tile / 2}${press}${counterZoom}))':h=-2:eval=frame`,
     );
   }
-  return g.combine(move, arrow, "overlay@cursor=x=-4096:y=-4096");
+  return g.combine(move, arrow, "overlay@cursor=x=-4096:y=-4096:format=yuv444");
 }
 
 async function addZoom(
@@ -230,28 +241,29 @@ async function addZoom(
   src: string,
   segment: Segment,
   box: Box,
-  curve: ReturnType<typeof zoomCurve>,
+  curve: StudioRenderCurve | undefined,
+  lensScale?: number,
+  suffix = 0,
 ) {
-  const { progress, x, y } = curve;
-  const { clip, take } = segment;
-  const zoom = clip.zoom;
+  const { take } = segment;
   const fitScreen = `scale=${box.w}:${box.h}:flags=lanczos,setsar=1`;
-  if (!zoom || zoom.scale === 1) return g.add(src, fitScreen);
+  if (!curve) return g.add(src, fitScreen);
+  const { progress, x, y } = curve;
   const { fps } = plan.timeline;
-  if (zoom.style === "loupe") {
-    const d = even(Math.min(box.w, box.h) * 0.43);
+  if (lensScale !== undefined) {
+    const d = studioLoupeDiameter(box.w, box.h);
     const clock = (expr: string) => expr.replaceAll("on", `(t*${fps})`);
     // Clamp the lens and its sampled region together. Near an edge, place
     // the same source point under the tip rather than letting the crop drift.
     const left = `clip(${box.w}*${clock(x)}-${d / 2},0,${box.w - d})`;
     const top = `clip(${box.h}*${clock(y)}-${d / 2},0,${box.h - d})`;
-    const srcX = `(${clock(x)}*${box.w}*(1-${1 / zoom.scale})+${left}/${zoom.scale})*iw/${box.w}`;
-    const srcY = `(${clock(y)}*${box.h}*(1-${1 / zoom.scale})+${top}/${zoom.scale})*ih/${box.h}`;
-    g.filters.push(`[${src}]split[base][sample]`);
-    const screen = g.add("base", fitScreen);
+    const srcX = `(${clock(x)}*${box.w}*(1-${1 / lensScale})+${left}/${lensScale})*iw/${box.w}`;
+    const srcY = `(${clock(y)}*${box.h}*(1-${1 / lensScale})+${top}/${lensScale})*ih/${box.h}`;
+    g.filters.push(`[${src}]split[base${suffix}][sample${suffix}]`);
+    const screen = g.add(`base${suffix}`, fitScreen);
     const sample = g.add(
-      "sample",
-      `crop=w='max(2,iw*${d / box.w / zoom.scale})':h='max(2,ih*${d / box.h / zoom.scale})':x='${srcX}':y='${srcY}':exact=1,scale=${d}:${d}:flags=lanczos,setsar=1`,
+      `sample${suffix}`,
+      `crop=w='max(2,iw*${d / box.w / lensScale})':h='max(2,ih*${d / box.h / lensScale})':x='${srcX}':y='${srcY}':exact=1,scale=${d}:${d}:flags=lanczos,setsar=1`,
     );
     const border = g.input(await ringImage(plan, d, true));
     const rimmed = g.combine(sample, `${border}:v`, "overlay");
@@ -274,7 +286,7 @@ async function addZoom(
   return g.add(
     src,
     precision +
-      `zoompan=z='1+${zoom.scale - 1}*${progress}':x='(iw-iw/zoom)*${x}':y='(ih-ih/zoom)*${y}':d=1:s=${box.w}x${box.h}:fps=${fps},setsar=1`,
+      `zoompan=z='1+${curve.delta}':x='(iw-iw/zoom)*${x}':y='(ih-ih/zoom)*${y}':d=1:s=${box.w}x${box.h}:fps=${fps},setsar=1`,
   );
 }
 
@@ -286,8 +298,7 @@ function safeCamera(
   box: Box,
   size: number,
   margin: number,
-  cutout: boolean,
-  track: ClipPointer,
+  clicks: ClipPointer["clicks"],
 ) {
   const { clip } = segment;
   const target = clip.camera;
@@ -295,28 +306,38 @@ function safeCamera(
   const { w, h } = plan.canvas;
   const index = plan.segments.indexOf(segment);
   const previous = plan.segments[index - 1];
-  const points = track.clicks.flatMap(({ x, y, ms }) => {
+  const { authored } = segment;
+  const points = clicks.flatMap(({ x, y, ms }) => {
     // Also test the location the audience actually sees after the crop.
-    const focus = studioZoomAt(
-      clip,
-      (ms - clip.startMs) / clip.rate,
-      plan.timeline.motion,
-      previous?.clip,
-      plan.segments[index + 1]?.clip,
-    );
+    const at = Math.max(ms, clip.startMs);
+    const active = plan.timeline.effects
+      ? studioFrameAt(plan.timeline, segment.startMs + (at - clip.startMs) / clip.rate)
+      : undefined;
+    const focus =
+      active?.zoom ??
+      studioZoomAt(
+        authored,
+        (at - authored.startMs) / authored.rate,
+        plan.timeline.motion,
+        plan.timeline.clips[segment.clipIndex - 1],
+        plan.timeline.clips[segment.clipIndex + 1],
+      );
     const mapped = { x: focus.x + (x - focus.x) * focus.scale, y: focus.y + (y - focus.y) * focus.scale };
-    return clip.zoom?.style !== "loupe" && mapped.x >= 0 && mapped.x <= 1 && mapped.y >= 0 && mapped.y <= 1
+    return (active?.clip ?? clip).zoom?.style !== "loupe" &&
+      mapped.x >= 0 &&
+      mapped.x <= 1 &&
+      mapped.y >= 0 &&
+      mapped.y <= 1
       ? [{ x, y }, mapped]
       : [{ x, y }];
   });
-  if (clip.zoom) {
-    const z = clip.zoom;
+  for (const z of studioRenderEffects(plan.timeline, segment).focus) {
     for (let k = 0; k <= 4; k++)
       points.push({ x: z.x + (((z.toX ?? z.x) - z.x) * k) / 4, y: z.y + (((z.toY ?? z.y) - z.y) * k) / 4 });
   }
   const clear = ({ x, y }: { x: number; y: number }) => {
     const left = margin + (w - size - 2 * margin) * x,
-      top = cutout ? h - size : margin + (h - size - 2 * margin) * y;
+      top = margin + (h - size - 2 * margin) * y;
     return points.every((p) => {
       const px = box.x + p.x * box.w,
         py = box.y + p.y * box.h;
@@ -362,6 +383,7 @@ async function cameraGraph(
   box: Box,
   progress: string,
   track: ClipPointer,
+  clicks: Clicks,
 ) {
   const { clip, take } = segment,
     { canvas, timeline } = plan;
@@ -378,35 +400,53 @@ async function cameraGraph(
     h = fill ? area.h : size;
   const cameraAt = clip.startMs - (take.cameraOffsetMs ?? 0);
   if (cameraAt + clip.endMs - clip.startMs <= 0) return src;
-  const cameraSource = g.input(take.camera, Math.max(0, cameraAt));
   // A camera opened after the screen has no earlier frames. Delay the overlay
   // without freezing its first image into the gap.
-  const delay = Math.max(0, -cameraAt) / (1000 * clip.rate);
+  // fps sets a 1/fps time base. A fractional PTS offset would truncate
+  // to the preceding frame, showing the camera before it was available.
+  const delayFrames = studioFrameIndex(Math.max(0, -cameraAt) / clip.rate, timeline.fps, "ceil");
+  if (delayFrames >= segment.frames) return src;
+  const startMs = Math.max(0, cameraAt);
+  const cameraSource = g.input(take.camera, startMs);
+  const color = studioCameraChannels(camera);
+  const region = camera.crop;
+  // Both decodes use the same in-point, clock and source square. Only the
+  // final scale differs. Mirror once after attaching the alpha plane.
+  const square = segment.cameraSquare;
+  let sourceFilter = `settb=AVTB,setpts=PTS/${clip.rate},fps=${timeline.fps}:start_time=0`;
+  if (square) sourceFilter += `,crop=${square.size}:${square.size}:${square.x}:${square.y}:exact=1`;
+  else if (region)
+    sourceFilter += `,crop=w=max(2\\,floor(iw*${region.width})):h=max(2\\,floor(ih*${region.height})):x=iw*${region.x}:y=ih*${region.y}:exact=1`;
   const chain = [
-    `settb=AVTB,setpts=PTS/${clip.rate},fps=${timeline.fps}:start_time=0,setpts=PTS+${delay}/TB`,
-    `scale=${w}:${h}:force_original_aspect_ratio=increase`,
-    `crop=${w}:${h}`,
+    sourceFilter,
+    `setpts=PTS+${delayFrames}`,
+    ...(camera.brightness || camera.warmth
+      ? [`colorchannelmixer=rr=${color.red}:gg=${color.green}:bb=${color.blue}`]
+      : []),
+    square ? `scale=${w}:${h}` : `scale=${w}:${h}:force_original_aspect_ratio=increase,crop=${w}:${h}`,
     "setsar=1",
   ];
-  if (camera.mirror) chain.push("hflip");
   let layer = g.add(`${cameraSource}:v:0`, chain.join(","));
+  let mask: string | undefined;
+  if (camera.layout === "cutout") {
+    if (square)
+      mask = await personMatte(plan, take.camera, startMs, sourceFilter, timeline.fps, segment.frames - delayFrames);
+    if (!mask) plan.warnings.add("camera_cutout_fallback");
+  }
+  if (mask) {
+    const alpha = g.add(
+      `${g.input(mask)}:v`,
+      `settb=1/${timeline.fps},setpts=N+${delayFrames},scale=${w}:${h},format=gray`,
+    );
+    layer = g.combine(layer, alpha, "alphamerge=shortest=1");
+  }
+  if (camera.mirror) layer = g.add(layer, "hflip");
   let x = String(area.x),
     y = String(area.y);
   if (!fill) {
-    let mask: string | undefined;
-    if (camera.layout === "cutout") {
-      mask = await personMatte(plan, take.camera, Math.max(0, cameraAt), clip.rate, timeline.fps, segment.frames);
-      if (!mask) plan.warnings.add("camera_cutout_fallback");
-    }
     const gap = mask ? 0 : even(size * 0.12);
     const outer = size + gap * 2;
-    if (mask) {
-      const alpha = g.add(
-        `${g.input(mask)}:v`,
-        `fps=${timeline.fps},setpts=PTS+${delay}/TB,scale=${w}:${h},format=gray${camera.mirror ? ",hflip" : ""}`,
-      );
-      layer = g.combine(layer, alpha, "alphamerge=shortest=1");
-    } else {
+    if (!mask) {
       layer = await rounded(g, plan, layer, w, h, camera.round ?? false);
       const surround = join(plan.cwd, `camera-${size}-${camera.round ?? false}.pam`);
       if (!plan.layers.has(surround)) {
@@ -416,17 +456,57 @@ async function cameraGraph(
       layer = g.add(layer, `format=rgba,pad=${outer}:${outer}:${gap}:${gap}:color=black@0`);
       layer = g.combine(layer, `${g.input(surround)}:v`, "overlay=format=auto");
     }
-    if (clip.zoom && clip.zoom.scale > 1) {
+    if (progress !== "0") {
       const curve = progress.replaceAll("on", `(t*${timeline.fps})`);
       const shrink = 1 - (camera.zoomFactor ?? 0.67);
       layer = g.add(layer, `scale=w='max(2,2*round(${outer / 2}*(1-${shrink}*${curve})))':h=-2:eval=frame`);
     }
     const margin = even(0.025 * Math.min(canvas.w, canvas.h));
-    const anchor = safeCamera(plan, segment, box, size, margin, !!mask, track);
+    // Keep camera placement local to the visible actions, including a
+    // ring still active from a preceding section.
+    const visible = new Set(clicks.map(({ click }) => click));
+    const points = track.clicks.filter((c) => visible.has(c) || (c.ms >= clip.startMs && c.ms < clip.endMs));
+    const anchor = safeCamera(plan, segment, box, size, margin, points);
     x = `${margin}+(W-w-${margin * 2})*${anchor.x}+w*(${((anchor.x * 2 - 1) * gap) / outer})`;
-    y = mask ? "H-h" : `${margin}+(H-h-${margin * 2})*${anchor.y}+h*(${((anchor.y * 2 - 1) * gap) / outer})`;
+    y = `${margin}+(H-h-${margin * 2})*${anchor.y}+h*(${((anchor.y * 2 - 1) * gap) / outer})`;
   }
   return g.combine(src, layer, `overlay=x='${x}':y='${y}':repeatlast=0:eof_action=pass`);
+}
+
+// Reuse the local caption painter. At most three fixed badges are needed,
+// regardless of the number of shortcuts. Keep them out of the SRT track.
+async function shortcutGraph(g: Graph, plan: Plan, segment: Segment, src: string) {
+  // A camera switch partitions the render, not the user's edit. Check the
+  // entire press against the original cut and the final picture protections
+  // before projecting the allowed frames into this camera section.
+  const { take, frames, authored, frameOffset: offset } = segment;
+  const hints = studioShortcutFrames(take, authored, plan.timeline.fps, plan.timeline).flatMap((hint) => {
+    const from = Math.max(0, hint.from - offset);
+    const to = Math.min(frames, hint.to - offset);
+    return from < to ? [{ from, to, label: hint.label }] : [];
+  });
+  if (!hints.length) return src;
+  const labels = [...new Set(hints.map((h) => h.label))];
+  const cards = labels.map((label, i) => ({
+    file: join(plan.cwd, `shortcut-${i}.png`),
+    lines: [label],
+    startMs: 0,
+    endMs: 0,
+  }));
+  if (!(await paintCaptions(plan, cards))) throw new Error("studio_shortcut_render");
+  const width = even(Math.min(plan.canvas.w * 0.84, plan.canvas.h * 0.9));
+  for (const card of cards) {
+    const active = hints
+      .filter((h) => h.label === card.lines[0])
+      .map((h) => `between(n,${h.from},${h.to - 1})`)
+      .join("+");
+    const badge = g.add(
+      `${g.input(card.file)}:v`,
+      `scale=1000:154:flags=lanczos,crop=260:88:370:66,scale=${even(width * 0.26)}:-2:flags=lanczos`,
+    );
+    src = g.combine(src, badge, `overlay=x=W*0.13-w/2:y=H*0.32-h/2:enable='${active}'`);
+  }
+  return src;
 }
 
 export async function compose(plan: Plan, index: number, segment: Segment) {
@@ -434,8 +514,11 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
   const { canvas, timeline } = plan;
   const { w, h } = canvas;
   const { fps } = timeline;
-  const curve = zoomCurve(plan, index, segment);
-  const { progress } = curve;
+  const { classic, lenses, progress, sourceCovers, covers, highlights } = studioRenderEffects(
+    timeline,
+    segment,
+    plan.gifRanges,
+  );
   const screenArea = { ...canvas },
     faceArea = { ...canvas };
   if (clip.camera?.layout === "split" && take.camera) {
@@ -449,7 +532,8 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
       faceArea.h = h - faceArea.y;
     }
   }
-  const box = fitBox(take.width, take.height, screenArea, timeline.padding ?? 0.05);
+  const crop = studioCropPixels(take.width, take.height, clip.crop);
+  const box = fitBox(crop.w, crop.h, screenArea, timeline.padding ?? 0.05);
   const g = new Graph();
   g.input(take.screen, clip.startMs);
   // Keep keyframe preroll so an idle VFR desktop has a valid image at
@@ -457,19 +541,30 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
   let src = g.add(
     "0:v:0",
     [
+      ...sourceCovers,
       "settb=AVTB",
       `setpts=PTS/${clip.rate}`,
       `fps=${fps}:start_time=0`,
       `tpad=stop_mode=clone:stop=${frames}`,
       `trim=end_frame=${frames}`,
       "setpts=PTS-STARTPTS",
-      ...drawMasks(clip),
+      ...highlights,
+      ...covers,
     ].join(","),
   );
-  const track = clipPointer(plan.tracks.get(take.id) ?? [], clip);
-  src = await pointer(g, plan, src, segment, track);
-  src = await redraw(g, plan, src, segment, track, box, progress);
-  src = await addZoom(g, plan, src, segment, box, curve);
+  if (!index || !plan.pointer || plan.pointer.authored !== segment.authored || plan.pointer.timeline !== timeline)
+    plan.pointer = clipPointerPlan(plan, segment);
+  const { track } = plan.pointer;
+  const clicks = studioClickFrames(track, segment.authored, timeline, segment.frameOffset, frames);
+  if (clicks.length && track.clicks.length > studioRipple.limit) plan.warnings.add("clicks_limited");
+  const screen = src;
+  src = await pointer(g, plan, src, segment, clicks);
+  src = await redraw(g, plan, src, segment, plan.pointer, clicks, box, classic?.delta);
+  // Reapply covers over cursor tails before the lens samples the source.
+  if (covers.length && src !== screen) src = g.add(src, covers.join(","));
+  if (clip.crop) src = g.add(src, `crop=${crop.w}:${crop.h}:${crop.x}:${crop.y}:exact=1`);
+  if (!lenses.length || classic) src = await addZoom(g, plan, src, segment, box, classic);
+  for (const [j, lens] of lenses.entries()) src = await addZoom(g, plan, src, segment, box, lens.curve, lens.scale, j);
   if (box.w !== w || box.h !== h || timeline.radius !== 0) {
     src = g.add(src, `pad=${w}:${h}:${box.x}:${box.y}`);
     const path = join(plan.cwd, `frame-${box.x}-${box.y}-${box.w}-${box.h}.pam`);
@@ -479,49 +574,55 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
     }
     src = g.combine(src, `${g.input(path)}:v`, "overlay");
   }
-  src = await cameraGraph(g, plan, segment, src, faceArea, box, progress, track);
+  src = await cameraGraph(g, plan, segment, src, faceArea, box, progress, track, clicks);
   const width = even(Math.min(w * 0.84, h * 0.9));
-  // Prefer the lower safe area. Switch edges only when the rendered text
-  // would actually compete with the speaker or a bottom-screen focus.
-  const camera = clip.camera;
-  const anchor = segment.repositioned ?? camera;
-  const presenter = !!(take.camera && camera && camera.layout !== "hidden" && camera.layout !== "fullscreen");
-  const bottomFocus = clip.zoom && (clip.zoom.y > 0.75 || (clip.zoom.toY ?? 0) > 0.75);
-  const glyphs = new Intl.Segmenter(undefined, { granularity: "grapheme" });
-  const units = (line: string) =>
-    [...glyphs.segment(line)].reduce((v, { segment: s }) => v + (s.charCodeAt(0) < 128 ? 0.64 : 1), 0);
-  const textWidth = Math.min(
-    width,
-    width * (0.05 + 0.044 * Math.max(0, ...segment.cards.flatMap((c) => c.lines.map(units)))),
-  );
-  const presenterOverlap =
-    presenter &&
-    camera &&
-    anchor &&
-    anchor.y > 0.5 &&
-    (camera.layout === "split" ||
-      Math.abs(anchor.x - 0.5) * (w - camera.size * w - 0.05 * Math.min(w, h)) <
-        (textWidth + camera.size * w) / 2 + width * 0.03);
-  const upper = !!bottomFocus || (presenterOverlap && !(clip.zoom && clip.zoom.y < 0.25));
-  for (const card of segment.cards) {
-    const caption = g.add(`${g.input(card.file)}:v`, `scale=${width}:-2:flags=lanczos`);
-    const begin = (card.startMs - segment.startMs) / 1000;
-    const end = (card.endMs - segment.startMs) / 1000;
-    src = g.combine(
-      src,
-      caption,
-      `overlay=x=(W-w)/2:y=${upper ? "H*0.08" : "H*0.92-h"}:enable='gte(t,${begin})*lt(t,${end})'`,
+  const firstCaption = segment.cards[0];
+  if (firstCaption) {
+    const position = studioCaptionPosition(
+      clip,
+      !!take.camera,
+      w / h,
+      segment.cards.flatMap((c) => c.lines),
+      timeline.captionStyle,
+      segment.repositioned,
+      timeline.effects,
     );
+    const y = position === "top" ? "H*0.08" : position === "center" ? "(H-h)/2" : "H*0.92-h";
+    let file = firstCaption.file;
+    if (segment.cards.length > 1) {
+      // One input per segment even with hundreds of word changes. FFmpeg
+      // needs the per-image framerate option for frame-exact concatenation.
+      // The list contains only generated local basenames and numeric values.
+      const list = ["ffconcat version 1.0"];
+      let frame = 0;
+      for (const card of segment.cards) {
+        const name = basename(card.file);
+        if (!/^caption-\d+\.png$/.test(name) || !card.frames) throw new Error("studio_invalid_timeline");
+        const end = frame + card.frames;
+        const micros = Math.round((end * 1e6) / fps) - Math.round((frame * 1e6) / fps);
+        list.push(`file ${name}`, `option framerate ${fps}`, `duration ${micros}us`);
+        frame = end;
+      }
+      file = join(plan.cwd, "captions.ffconcat");
+      await writeFile(file, `${list.join("\n")}\n`, { mode: 0o600 });
+      g.args.push("-protocol_whitelist", "file", "-f", "concat", "-safe", "0");
+    }
+    const caption = g.add(`${g.input(file)}:v`, `scale=${width}:-2:flags=lanczos`);
+    src = g.combine(src, caption, `overlay=x=(W-w)/2:y=${y}`);
   }
-  audioGraph(g, segment, fps, timeline.clickSound ? track.clicks : []);
+  src = await shortcutGraph(g, plan, segment, src);
+  // The first camera section starts at the authored in-point. Share its
+  // screen input, but mix sound once for the full clip, including only
+  // clicks that survive the same source protection as the picture.
+  const { audio } = segment;
+  if (audio) audio.status = audioGraph(g, audio, take, timeline, track.clicks, plan.audioFiles);
+  const stripMetadata = ["-map_metadata", "-1", "-map_chapters", "-1"];
   await encode(plan, [
     ...g.args,
     "-filter_complex",
     g.filters.join(";"),
     "-map",
     `[${src}]`,
-    "-map",
-    "[a]",
     "-pix_fmt",
     "yuv420p",
     "-c:v",
@@ -530,14 +631,13 @@ export async function compose(plan: Plan, index: number, segment: Segment) {
     "3",
     "-preset",
     "veryfast",
+    // One- and two-frame parts lack the reorder delay of longer B-frame
+    // runs. Keep decode timestamps continuous across a stream-copy join.
+    ...(plan.segments.some((s) => s.frames < 3) ? ["-bf", "0"] : []),
     "-crf",
-    "17",
-    "-c:a",
-    "pcm_s16le",
-    "-map_metadata",
-    "-1",
-    "-map_chapters",
-    "-1",
+    String(plan.output.videoCrf),
+    ...stripMetadata,
     segment.file,
+    ...(audio ? [...audioOutputMaps(timeline), "-c:a", "pcm_f32le", ...stripMetadata, audio.file] : []),
   ]);
 }

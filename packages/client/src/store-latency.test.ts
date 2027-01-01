@@ -1,4 +1,5 @@
 import {
+  CompanionTurn,
   type Conversation,
   type HostEvent,
   type Item,
@@ -9,7 +10,7 @@ import {
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createHostClient, type HostClient, HostRequestError, SILENT_RECONNECT_GRACE_MS } from "./host-client.ts";
 import { type CachedTreeRecord, createClientCacheStorage } from "./local-cache.ts";
-import { createHostStore, type HostStore, type HostStoreOptions } from "./store.ts";
+import { createHostStore, type HostStore, type HostStoreOptions, scheduleBackgroundSuspend } from "./store.ts";
 
 const snapshot: Snapshot = {
   seq: 3,
@@ -163,6 +164,507 @@ it("shows a focused remote reply before the foreground snapshot and keeps the Ho
   await advance();
   expect(store.getState()).toMatchObject({ seq: 5, projects: [project] });
   expect(conversation).toHaveBeenCalledTimes(1);
+});
+
+const running = {
+  id: "turn",
+  index: 1,
+  agentId: "a",
+  status: "running",
+  startedAt: 1,
+  endedAt: null,
+  message: null,
+} as const;
+
+it("keeps reading a running tail after a brief return when HTTP works but the Relay stream went silent", async () => {
+  const cursors: number[] = [];
+  const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+    agentId,
+    seq: 3,
+    turns: [running],
+    items: [reply("working", true)],
+  }));
+  const { store, doc } = await start(
+    {
+      conversation,
+      getRouteKind: () => "relay",
+      probeLiveness: async () => true,
+      async *observe(since, signal, open) {
+        cursors.push(since);
+        open?.();
+        yield* [];
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    },
+    { getProfile: () => "constrained" },
+  );
+  store.setObservedAgents?.(["a"]);
+  await store.loadConversation("a");
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance(1_000);
+  doc.visibilityState = "visible";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance();
+  expect(conversation).toHaveBeenCalledTimes(2);
+  conversation.mockResolvedValue({
+    agentId: "a",
+    seq: 5,
+    incremental: true,
+    items: [reply("done")],
+    turns: [{ ...running, status: "completed", endedAt: 2 }],
+  });
+  await advance(8_000);
+  expect(conversation).toHaveBeenLastCalledWith("a", expect.objectContaining({ sinceSeq: 3, incremental: true }));
+  expect(store.getConversation?.("a")?.items).toEqual([reply("done")]);
+  expect(cursors).toEqual([3, 3]);
+  expect(store.getState().connection).toBe("live");
+  await advance(60_000);
+  expect(conversation).toHaveBeenCalledTimes(3);
+});
+
+it("refreshes only the focused running tail while the event stream cannot reconnect", async () => {
+  const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+    agentId,
+    seq: 3,
+    turns: [running],
+    items: [],
+    hasNewer: agentId === "history",
+  }));
+  const { store, doc } = await start(
+    {
+      conversation,
+      async *observe() {
+        yield* [];
+        throw new TypeError("SSE blocked");
+      },
+    },
+    { getProfile: () => "lan", reconnectDelayMs: 20_000 },
+  );
+  for (const id of ["a", "other", "history"]) await store.loadConversation(id);
+  store.setObservedAgents?.(["a", "history"]);
+  conversation.mockClear();
+  await advance(1_500);
+  expect(conversation).toHaveBeenCalledTimes(1);
+  expect(conversation.mock.calls[0]?.[0]).toBe("a");
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance(30_000);
+  expect(conversation).toHaveBeenCalledTimes(1);
+  store.suspend?.();
+  await advance(60_000);
+  expect(conversation).toHaveBeenCalledTimes(1);
+});
+
+it.each(["reading", "hidden", "idle"] as const)(
+  "bounds reconnect backoff during a same-interface outage only for an active reader (%s)",
+  async (scenario) => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const attempts: number[] = [];
+    let restored = false;
+    const { store, doc } = await start(
+      {
+        async conversation(agentId) {
+          return { agentId, seq: 3, turns: [running], items: [] };
+        },
+        async *observe(_since, signal, open) {
+          attempts.push(Date.now());
+          if (!restored) throw new TypeError("Failed to fetch");
+          open?.();
+          yield* [];
+          await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+        },
+      },
+      { getProfile: () => "lan" },
+    );
+    store.setObservedAgents?.(scenario === "idle" ? [] : ["a"]);
+    await store.loadConversation("a");
+    if (scenario === "hidden") {
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+    }
+    await advance(25_000);
+    const gaps = attempts.slice(1).map((at, i) => at - attempts[i]!);
+    if (scenario === "reading") {
+      expect(Math.max(...gaps)).toBe(5_000);
+      restored = true;
+      await advance(5_200);
+      expect(store.getState().connection).toBe("live");
+      const count = attempts.length;
+      await advance(30_000);
+      expect(attempts).toHaveLength(count);
+    } else expect(Math.max(...gaps)).toBeGreaterThan(5_000);
+  },
+);
+
+it.each(["missed online", "stale offline", "online event"] as const)(
+  "recovers the remote cursor and waiting readers after a disconnect (%s)",
+  async (scenario) => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const net = { onLine: true };
+    vi.stubGlobal("navigator", net);
+    vi.stubGlobal("window", new EventTarget());
+    const drop = deferred<void>();
+    const attempts: number[] = [];
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const page = { messages: [], hasMore: false, hasNewer: false, oldestSeq: null, newestSeq: null };
+    const messages = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce({ ...page, seq: 3 })
+      .mockResolvedValue({ ...page, seq: 4 });
+    const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+      agentId,
+      seq: 4,
+      turns: [],
+      items: [reply("caught up")],
+    }));
+    const { store } = await start({
+      baseUrl: client.baseUrl,
+      companion: client.companion!,
+      conversation,
+      async *observe(since, signal, open) {
+        attempts.push(since);
+        open?.();
+        if (attempts.length === 1) {
+          yield { type: "host.cursor", seq: 4 };
+          await drop.promise;
+          return;
+        }
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    });
+    const leave = store.subscribeCompanion!("c", () => {});
+    await store.loadCompanionMessages!("c");
+    net.onLine = false;
+    window.dispatchEvent(new Event("offline"));
+    drop.resolve();
+    await advance();
+    expect(store.getState().connection).toBe("reconnecting");
+    store.setObservedAgents?.(["a"]);
+    await store.loadConversation("a", { silent: true });
+    await store.loadCompanionMessages!("c");
+    await advance(scenario === "online event" ? 100 : 4_999);
+    expect(attempts).toEqual([3]);
+    expect(conversation).not.toHaveBeenCalled();
+    expect(messages).toHaveBeenCalledTimes(1);
+    if (scenario !== "stale offline") net.onLine = true;
+    if (scenario === "online event") window.dispatchEvent(new Event("online"));
+    await advance(250);
+    expect(attempts).toEqual([3, 4]);
+    expect(store.getState().connection).toBe("live");
+    expect(conversation).toHaveBeenCalledTimes(1);
+    expect(store.getConversation?.("a")?.items).toEqual([reply("caught up")]);
+    expect(store.getCompanionConversation!("c")?.seq).toBe(4);
+    leave();
+    await advance(60_000);
+    expect(attempts).toEqual([3, 4]);
+  },
+);
+
+it("backs off offline snapshot attempts, waits when hidden and cancels on suspension", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  vi.stubGlobal("navigator", { onLine: false });
+  const read = vi.fn(async () => {
+    throw new TypeError("Failed to fetch");
+  });
+  const { store, doc } = await start({ baseUrl: "https://host.example", snapshot: read });
+  await advance(14_999);
+  expect(read).toHaveBeenCalledTimes(2);
+  await advance(1);
+  expect(read).toHaveBeenCalledTimes(3);
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance(90_000);
+  expect(read).toHaveBeenCalledTimes(3);
+  doc.visibilityState = "visible";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance();
+  expect(read).toHaveBeenCalledTimes(4);
+  store.suspend?.();
+  await advance(90_000);
+  expect(read).toHaveBeenCalledTimes(4);
+});
+
+it("stops offline retries when the Host rejects authorization", async () => {
+  vi.stubGlobal("navigator", { onLine: false });
+  const read = vi
+    .fn<HostClient["snapshot"]>()
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    .mockRejectedValue(new HostRequestError(401, "device_unauthorized", "denied"));
+  const { store } = await start({ baseUrl: "https://host.example", snapshot: read });
+  await advance(60_000);
+  expect(store.getState().connection).toBe("unauthorized");
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("wakes an offline retry on return even when the Relay idle timer fired after the stream closed", async () => {
+  const drop = deferred<void>();
+  let attempts = 0;
+  const { doc, store } = await start({
+    baseUrl: "https://host.example",
+    getRouteKind: () => "relay",
+    async *observe(_since, signal, open) {
+      open?.();
+      if (++attempts === 1) await drop.promise;
+      else await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      yield* [];
+    },
+  });
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  vi.stubGlobal("navigator", { onLine: false });
+  drop.resolve();
+  await advance(30_000);
+  expect(attempts).toBe(1);
+  doc.visibilityState = "visible";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance(250);
+  expect(attempts).toBe(2);
+  expect(store.getState().connection).toBe("live");
+});
+
+it("follows new text promptly through a prolonged stream outage and backs off once progress stops", async () => {
+  let seq = 3;
+  const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+    agentId,
+    seq,
+    turns: [running],
+    items: [reply(`part ${seq}`, true)],
+  }));
+  const { store } = await start(
+    {
+      conversation,
+      async *observe() {
+        yield* [];
+        throw new TypeError("SSE unavailable");
+      },
+    },
+    { getProfile: () => "lan", reconnectDelayMs: 60_000 },
+  );
+  store.setObservedAgents?.(["a"]);
+  await store.loadConversation("a");
+  for (seq = 4; seq <= 8; seq++) {
+    await advance(1_500);
+    expect(store.getConversation?.("a")?.items).toEqual([reply(`part ${seq}`, true)]);
+    expect(store.getState().seq).toBe(3);
+  }
+  seq = 8;
+  await advance(1_500);
+  expect(conversation).toHaveBeenCalledTimes(7);
+  await advance(4_000);
+  expect(conversation).toHaveBeenCalledTimes(7);
+  store.setObservedAgents?.([]);
+  await advance(30_000);
+  expect(conversation).toHaveBeenCalledTimes(7);
+});
+
+it.each(["focused", "unrelated", "heartbeat"] as const)(
+  "extends background observation beyond two minutes only for actual turn progress (%s)",
+  async (source) => {
+    let ping: (() => void) | undefined;
+    const closed = vi.fn();
+    const suspend = vi.fn();
+    const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+      agentId,
+      seq: 3,
+      turns: [running],
+      items: [reply("start", true)],
+    }));
+    const { store, doc } = await start({
+      conversation,
+      getRouteKind: () => "relay",
+      async *observe(_since, signal, open, opts) {
+        signal.addEventListener("abort", closed, { once: true });
+        ping = opts?.onHeartbeat;
+        open?.();
+        for (let seq = 4; seq <= 7; seq++) {
+          await new Promise<void>((done) => setTimeout(done, 90_000));
+          if (signal.aborted) return;
+          if (source === "heartbeat") ping?.();
+          else
+            yield {
+              seq,
+              type: "item.upserted",
+              item: { ...reply(`update ${seq}`, true), agentId: source === "focused" ? "a" : "b" },
+            };
+        }
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    });
+    store.setObservedAgents?.(["a"]);
+    await store.loadConversation("a");
+    doc.visibilityState = "hidden";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    scheduleBackgroundSuspend(store, suspend);
+    await advance(360_001);
+    expect(suspend).toHaveBeenCalledTimes(source === "focused" ? 0 : 1);
+    expect(closed).toHaveBeenCalledTimes(source === "focused" ? 0 : 1);
+    if (source === "focused") expect(store.getConversation?.("a")?.items).toEqual([reply("update 7", true)]);
+    await advance(120_000);
+    expect(suspend).toHaveBeenCalledOnce();
+    expect(closed).toHaveBeenCalledOnce();
+    expect(conversation).toHaveBeenCalledOnce();
+  },
+);
+
+it.each(["idle", "active", "return", "unfocus"])(
+  "bounds the hidden stream grace for an observed turn (%s)",
+  async (scenario) => {
+    const suspend = vi.fn();
+    const streamClosed = vi.fn();
+    const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+      agentId,
+      seq: 3,
+      turns: [running],
+      items: [],
+    }));
+    const { store, doc } = await start({
+      conversation,
+      getRouteKind: () => "relay",
+      probeLiveness: async () => true,
+      async *observe(_since, signal, open) {
+        open?.();
+        signal.addEventListener("abort", streamClosed, { once: true });
+        yield* [];
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    });
+    store.setObservedAgents?.(scenario === "idle" ? [] : ["a"]);
+    await store.loadConversation("a");
+    doc.visibilityState = "hidden";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    const cancel = scheduleBackgroundSuspend(store, suspend);
+    await advance(25_000);
+    expect(suspend).toHaveBeenCalledTimes(scenario === "idle" ? 1 : 0);
+    await advance(5_000);
+    expect(streamClosed).toHaveBeenCalledTimes(scenario === "idle" ? 1 : 0);
+    expect(conversation).toHaveBeenCalledTimes(1);
+    if (scenario === "return") {
+      cancel();
+      doc.visibilityState = "visible";
+      doc.dispatchEvent(new Event("visibilitychange"));
+    }
+    if (scenario === "unfocus") store.setObservedAgents?.([]);
+    await advance(89_999);
+    expect(suspend).toHaveBeenCalledTimes(scenario === "idle" || scenario === "unfocus" ? 1 : 0);
+    await advance(1);
+    expect(suspend).toHaveBeenCalledTimes(scenario === "return" ? 0 : 1);
+    expect(streamClosed).toHaveBeenCalledTimes(scenario === "return" ? 0 : 1);
+  },
+);
+
+it("keeps a healthy stream when a heartbeat races a newer tail in the same millisecond", async () => {
+  let heartbeat: (() => void) | undefined;
+  const closed = vi.fn();
+  const conversation = vi.fn<HostClient["conversation"]>(async () => ({
+    agentId: "a",
+    seq: 4,
+    turns: [running],
+    items: [],
+  }));
+  const { store, doc } = await start(
+    {
+      conversation,
+      probeLiveness: async () => true,
+      async *observe(_since, signal, open, opts) {
+        open?.();
+        heartbeat = opts?.onHeartbeat;
+        signal.addEventListener("abort", closed, { once: true });
+        yield* [];
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    },
+    { getProfile: () => "lan" },
+  );
+  store.setObservedAgents?.(["a"]);
+  await store.loadConversation("a");
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  doc.visibilityState = "visible";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance();
+  for (let i = 0; i < 5; i++) {
+    heartbeat?.();
+    await advance(2_000);
+  }
+  expect(closed).not.toHaveBeenCalled();
+  expect(conversation).toHaveBeenCalledTimes(2);
+});
+
+it("reopens from the current cursor when the route changes during a foreground snapshot", async () => {
+  const pending = deferred<Snapshot>();
+  const cursors: number[] = [];
+  const { store, resume } = await start(
+    {
+      snapshot: vi
+        .fn(async () => snapshot)
+        .mockResolvedValueOnce(snapshot)
+        .mockReturnValueOnce(pending.promise),
+      probeLiveness: async () => true,
+      async *observe(since, signal, open) {
+        cursors.push(since);
+        open?.();
+        yield* [];
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    },
+    { getProfile: () => "lan" },
+  );
+  await resume();
+  await store.recheck?.({ routeChanged: true });
+  await advance();
+  expect(cursors).toEqual([3, 3]);
+  expect(store.getState().connection).toBe("live");
+  pending.resolve(snapshot);
+  await advance();
+  expect(cursors).toHaveLength(2);
+});
+
+it("backs off incremental Companion reads on a quiet stream and stops when the reader leaves", async () => {
+  const client = createHostClient({ baseUrl: "https://host.local" });
+  const messages = vi.spyOn(client.companion!, "messages").mockResolvedValue({
+    messages: [],
+    hasMore: false,
+    hasNewer: false,
+    oldestSeq: null,
+    newestSeq: null,
+    seq: 4,
+  });
+  const { store, send } = await start({ companion: client.companion! }, { getProfile: () => "lan" });
+  const leave = store.subscribeCompanion!("c", () => {});
+  await store.loadCompanionMessages!("c");
+  const turn = CompanionTurn.parse({
+    turnId: "ct",
+    companionId: "c",
+    priority: "P1",
+    sourceKind: "chat",
+    status: "running",
+    triggerId: null,
+    triggerRunId: null,
+    publicDelivery: null,
+    silenceReason: null,
+    executor: null,
+    model: null,
+    nativeSessionId: null,
+    sessionResetReason: null,
+    runtimeRevision: null,
+    inputPreview: "",
+    traceRelPath: null,
+    queuedAt: 1,
+    startedAt: 2,
+    endedAt: null,
+  });
+  await send({ type: "companion.turn.upserted", seq: 4, turn });
+  expect(store.activeConversationProgressAt?.()).toBe(Date.now() - 10);
+  await advance(5_000);
+  expect(messages).toHaveBeenLastCalledWith("c", expect.objectContaining({ sinceSeq: 4, incremental: true }));
+  await advance(8_000);
+  expect(messages).toHaveBeenCalledTimes(2);
+  await advance(2_000);
+  expect(messages).toHaveBeenCalledTimes(3);
+  leave();
+  await advance(60_000);
+  expect(messages).toHaveBeenCalledTimes(3);
 });
 
 it("catches up once if the snapshot moves past an in-flight conversation response", async () => {
@@ -344,6 +846,345 @@ it("rejects a stale foreground snapshot before replacing the tree or its persist
   expect(cache.peekTreeRecord?.("k")).toMatchObject({ etag: "initial", tree: { tree: { projects: [project] } } });
 });
 
+it("defers weak-link background slices but serves an explicit view immediately", async () => {
+  const read = vi.fn(async () => emptySlices);
+  const { store } = await start(
+    { snapshot: async () => ({ ...snapshot, deferredSlices: true }), snapshotDeferred: read },
+    { getProfile: () => "constrained" },
+  );
+  await advance(5_000);
+  expect(read).not.toHaveBeenCalled();
+  await Promise.all([store.ensureDeferredSnapshot?.(), store.ensureDeferredSnapshot?.()]);
+  expect(store.getState().deferredSlicesHydrated).toBe(true);
+  await advance(20_000);
+  expect(read).toHaveBeenCalledTimes(1);
+});
+
+it.each(["unchanged", "changed", "new grant", "corrupt", "mismatched validator", "purged"])(
+  "only reuses deferred data on a confirmed, scoped 304 after reload (%s)",
+  async (scenario) => {
+    const cache = createClientCacheStorage({ disableIdb: true });
+    caches.push(cache);
+    const validators: (string | null)[] = [];
+    const open = async (grantId: string) => {
+      const client = createHostClient({
+        baseUrl: "https://host.test",
+        fetch: async (_url, init) => {
+          const validator = new Headers(init?.headers).get("if-none-match");
+          validators.push(validator);
+          const headers = { etag: '"first"', "x-ramulus-seq": "3" };
+          if (validators.length === 1)
+            return Response.json({ ...emptySlices, notifications: [notification] }, { headers });
+          if (validator && scenario !== "changed") {
+            if (scenario === "mismatched validator") headers.etag = '"wrong"';
+            return new Response(null, { status: 304, headers });
+          }
+          return Response.json(emptySlices, { headers: { ...headers, etag: '"next"' } });
+        },
+      });
+      const { store } = await start(
+        { snapshot: async () => ({ ...snapshot, deferredSlices: true }), snapshotDeferred: client.snapshotDeferred! },
+        { cache, grantId, getProfile: () => "lan" },
+      );
+      expect(store.getState().notifications).toEqual([]);
+      await store.ensureDeferredSnapshot?.();
+      return store;
+    };
+    const first = await open("grant");
+    expect(first.getState().notifications).toEqual([notification]);
+    first.dispose?.();
+    if (scenario === "purged") await cache.purgeAll();
+    if (scenario === "corrupt") {
+      await cache.putKnowledge?.({ hostId: "h", dataEpoch: "epoch", grantId: "grant" }, "snapshot-deferred:latest:v1", {
+        etag: '"first"',
+        value: { library: null },
+        bytes: 20,
+      });
+    }
+    const restored = await open(scenario === "new grant" ? "other" : "grant");
+    const useValidator = ["unchanged", "changed", "mismatched validator"].includes(scenario);
+    expect(validators).toEqual([
+      null,
+      useValidator ? '"first"' : null,
+      ...(scenario === "mismatched validator" ? [null] : []),
+    ]);
+    expect(restored.getState().notifications).toEqual(scenario === "unchanged" ? [notification] : []);
+    expect(restored.getState().deferredSlicesHydrated).toBe(true);
+  },
+);
+
+it("checks the current link and waits for the foreground read before idle hydration", async () => {
+  const read = vi.fn(async (_groups: readonly string[]) => ({
+    ...emptySlices,
+    library: undefined,
+    notifications: [notification],
+  }));
+  const slow = deferred<Conversation>();
+  let weak = false;
+  const { store } = await start(
+    {
+      snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+      snapshotSections: read,
+      conversation: () => slow.promise,
+    },
+    { getProfile: () => (weak ? "constrained" : "lan") },
+  );
+  weak = true;
+  await advance(1_000);
+  const opening = store.loadConversation("a");
+  await advance(15_000);
+  expect(read).not.toHaveBeenCalled();
+  slow.resolve({ agentId: "a", turns: [], items: [] });
+  await opening;
+  await advance(15_000);
+  expect(read).toHaveBeenCalledTimes(1);
+  expect(read.mock.calls[0]?.[0]).toEqual(["activity", "accounts"]);
+  expect(store.getState()).toMatchObject({ notifications: [notification], deferredSlicesHydrated: false });
+});
+
+it("uses the first route measurement for the tail while preserving the larger incremental window", async () => {
+  let connected = false;
+  const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+    agentId,
+    seq: 3,
+    turns: [],
+    items: [],
+  }));
+  const tree = deferred<Snapshot>();
+  const { store } = await start(
+    {
+      snapshot: () => tree.promise,
+      prepareRoute: async () => {
+        connected = true;
+      },
+      conversation,
+    },
+    { cachedTree: snapshot, getProfile: () => (connected ? "constrained" : "lan") },
+  );
+  await store.loadConversation("a");
+  expect(conversation).toHaveBeenCalledWith("a", expect.objectContaining({ limit: 6, maxBytes: 64 * 1024 }));
+  tree.resolve(snapshot);
+  await advance();
+  await store.loadConversation("a");
+  expect(conversation).toHaveBeenLastCalledWith(
+    "a",
+    expect.objectContaining({ limit: 10, maxBytes: 512 * 1024, sinceSeq: 3, incremental: true }),
+  );
+});
+
+it.each([true, false])(
+  "discards account projections and late reads after a cursor gap (deferred = %s)",
+  async (slim) => {
+    vi.stubGlobal("navigator", { onLine: true, connection: { saveData: true } });
+    const gap = deferred<void>();
+    let snapshots = 0;
+    const accounts = { vaultCredentials: [], agentProfiles: [], executorBindings: [] };
+    const read = vi.fn(async (_groups: readonly string[]) => accounts);
+    const { store, cache } = await start({
+      snapshot: async () =>
+        ++snapshots === 1
+          ? { ...snapshot, ...accounts }
+          : { ...snapshot, seq: 8, ...(slim ? { deferredSlices: true } : accounts) },
+      snapshotSections: read,
+      async *observe(_since, signal, open) {
+        open?.();
+        if (snapshots === 1) {
+          await gap.promise;
+          throw new HostRequestError(410, "cursor_expired", "expired");
+        }
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    });
+    const load = () => store.ensureDeferredSnapshot!(undefined, ["accounts"]);
+    expect(store.getState().accountsHydrated).toBe(true);
+    await load();
+    const quotaKey = "accountQuotas:local:scope";
+    const vaultKey = "vault:status:local:scope";
+    const reportKey = "usageSummary:local:scope:all";
+    for (const key of [quotaKey, vaultKey, reportKey]) store.resources.prime(key, "A");
+    const pending = deferred<string>();
+    const old = store.resources.read(quotaKey, () => pending.promise, { force: true }).catch((e) => e.name);
+    gap.resolve();
+    await advance(5_000);
+    expect(store.getState()).toMatchObject({
+      connection: "live",
+      seq: 8,
+      accountsHydrated: !slim,
+      deferredSlicesHydrated: !slim,
+    });
+    expect(read).not.toHaveBeenCalled();
+    for (const key of [quotaKey, vaultKey, reportKey]) expect(store.resources.peek(key)).toBeNull();
+    const fetch = vi.fn(async () => "B");
+    const readQuota = () => store.resources.read(quotaKey, fetch);
+    await expect(Promise.all([readQuota(), readQuota()])).resolves.toEqual(["B", "B"]);
+    pending.resolve("A");
+    await expect(old).resolves.toBe("AbortError");
+    expect(await readQuota()).toBe("B");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    await load();
+    if (!slim) {
+      expect(read).not.toHaveBeenCalled();
+      return;
+    }
+    // The initial full snapshot already supplied activity and Library on this Host.
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[0]?.[0]).toEqual(["accounts"]);
+    expect(store.getState()).toMatchObject({ accountsHydrated: true, deferredSlicesHydrated: true });
+    await cache.purgeAll();
+    expect(store.getState().accountsHydrated).toBe(false);
+    await load();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(store.getState().accountsHydrated).toBe(true);
+  },
+);
+
+it("joins overlapping section reads without fetching an unopened Library at idle", async () => {
+  const paths: string[] = [];
+  const activity = deferred<Response>();
+  const client = createHostClient({
+    baseUrl: "https://host.test",
+    fetch: async (input) => {
+      const groups = new URL(String(input)).searchParams.get("groups")!;
+      paths.push(groups);
+      if (groups === "activity") return activity.promise;
+      if (groups === "accounts")
+        return Response.json({ vaultCredentials: [], agentProfiles: [], executorBindings: [] });
+      if (groups === "library") return Response.json({ library: [] });
+      throw Error("unexpected full read");
+    },
+  });
+  const { store } = await start(
+    {
+      snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+      snapshotSections: client.snapshotSections!,
+      snapshotDeferred: client.snapshotDeferred!,
+    },
+    { getProfile: () => "lan" },
+  );
+  const first = store.ensureDeferredSnapshot?.(undefined, ["activity"]);
+  const second = store.ensureDeferredSnapshot?.(undefined, ["accounts", "activity"]);
+  await advance();
+  expect(paths).toEqual(["activity", "accounts"]);
+  expect(store.getState()).toMatchObject({ accountsHydrated: true, deferredSlicesHydrated: false });
+  activity.resolve(Response.json({ reports: [], runs: [], notifications: [notification], specs: [] }));
+  await Promise.all([first, second]);
+  expect(store.getState()).toMatchObject({ deferredSlicesHydrated: false, notifications: [notification] });
+  await store.ensureDeferredSnapshot?.(undefined, ["activity"]);
+  await advance(3_000);
+  expect(paths).toEqual(["activity", "accounts"]);
+  await store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  expect(paths).toEqual(["activity", "accounts", "library"]);
+  expect(store.getState()).toMatchObject({ deferredSlicesHydrated: true, notifications: [notification] });
+});
+
+it.each(["local", "lan"] as const)(
+  "loads activity and accounts at idle and shares first Library use (%s)",
+  async (profile) => {
+    const groups: string[] = [];
+    const client = createHostClient({
+      baseUrl: "https://host.test",
+      fetch: async (input) => {
+        const batch = new URL(String(input)).searchParams.get("groups")!;
+        groups.push(batch);
+        if (batch === "library") return Response.json({ library: [] });
+        const { library: _library, ...other } = emptySlices;
+        return Response.json({ ...other, notifications: [notification] });
+      },
+    });
+    const { store } = await start(
+      {
+        baseUrl: profile === "local" ? "" : client.baseUrl,
+        snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+        snapshotSections: client.snapshotSections!,
+        snapshotDeferred: client.snapshotDeferred!,
+      },
+      { getProfile: () => profile },
+    );
+    await advance(15_000);
+    expect(groups).toEqual(["activity,accounts"]);
+    expect(store.getState()).toMatchObject({ deferredSlicesHydrated: false, notifications: [notification] });
+    await Promise.all([
+      store.ensureDeferredSnapshot?.(undefined, ["library", "accounts"]),
+      store.ensureDeferredSnapshot?.(),
+    ]);
+    expect(groups).toEqual(["activity,accounts", "library"]);
+    expect(store.getState().deferredSlicesHydrated).toBe(true);
+  },
+);
+
+it("does not redownload a slow Library when an unrelated notification arrives", async () => {
+  const response = deferred<Response>();
+  const fetch = vi.fn(() => response.promise);
+  const client = createHostClient({ baseUrl: "https://host.test", fetch });
+  const { store, send } = await start({
+    snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+    snapshotSections: client.snapshotSections!,
+  });
+  const pending = store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  await send({ seq: 4, type: "notification.upserted", notification });
+  response.resolve(Response.json({ library: [] }, { headers: { "x-ramulus-seq": "3" } }));
+  await pending;
+  await store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(store.getState()).toMatchObject({ notifications: [notification], deferredSlicesHydrated: false });
+});
+
+it("accepts a legacy Host's full reply and rejects incomplete activity data", async () => {
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(Response.json({ reports: [] }))
+    .mockResolvedValueOnce(Response.json({ ...emptySlices, notifications: [notification] }));
+  const client = createHostClient({ baseUrl: "https://host.test", fetch });
+  const { store } = await start({
+    snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+    snapshotSections: client.snapshotSections!,
+  });
+  await expect(store.ensureDeferredSnapshot?.(undefined, ["activity"])).rejects.toThrow();
+  expect(store.getState().deferredSlicesHydrated).toBe(false);
+  await store.ensureDeferredSnapshot?.(undefined, ["activity"]);
+  await store.ensureDeferredSnapshot?.(undefined, ["library"]);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  expect(store.getState()).toMatchObject({ notifications: [notification], deferredSlicesHydrated: true });
+});
+
+it("isolates persisted validators for distinct group selections and restores only a matching 304", async () => {
+  const cache = createClientCacheStorage({ disableIdb: true });
+  caches.push(cache);
+  const validators: (string | null)[] = [];
+  for (const group of ["activity", "library", "activity"] as const) {
+    const client = createHostClient({
+      baseUrl: "https://host.test",
+      fetch: async (_, init) => {
+        const etag = new Headers(init?.headers).get("if-none-match");
+        validators.push(etag);
+        if (etag) return new Response(null, { status: 304, headers: { etag } });
+        return Response.json(
+          group === "library"
+            ? { library: [] }
+            : {
+                notifications: [notification],
+                reports: [],
+                runs: [],
+                specs: [],
+              },
+          { headers: { etag: `"${group}"` } },
+        );
+      },
+    });
+    const { store } = await start(
+      {
+        snapshot: async () => ({ ...snapshot, deferredSlices: true }),
+        snapshotSections: client.snapshotSections!,
+      },
+      { cache, grantId: "g" },
+    );
+    await store.ensureDeferredSnapshot?.(undefined, [group]);
+    expect(store.getState().notifications).toEqual(group === "library" ? [] : [notification]);
+    store.dispose?.();
+  }
+  expect(validators).toEqual([null, null, '"activity"']);
+});
+
 it("keeps notifications received while a deferred snapshot is in flight and retries once", async () => {
   const response = deferred<Response>();
   let reads = 0;
@@ -398,7 +1239,7 @@ it("ignores outstanding deferred slices after authorization is lost", async () =
   store.invalidate?.("revoked");
   response.resolve({ ...emptySlices, notifications: [notification] });
   await hydration;
-  expect(store.getState()).toMatchObject({ connection: "unauthorized", notifications: [] });
+  expect(store.getState()).toMatchObject({ connection: "unauthorized", accountsHydrated: false, notifications: [] });
 });
 
 it.each(["offline", "online", "grant", "purged"])("guards late tree hydration while %s", async (scenario) => {
@@ -542,6 +1383,51 @@ it("uses a late cached tail while the first remote route is still being verified
   expect(conversation).toHaveBeenCalledTimes(1);
 });
 
+it.each(["hit", "stall"])(
+  "bounds the extra cache wait for a saved Web conversation at startup (%s)",
+  async (result) => {
+    const tree = deferred<Snapshot>();
+    const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+      agentId,
+      items: [],
+      turns: [],
+      seq: 3,
+      incremental: result === "hit",
+    }));
+    const { store, cache } = await start(
+      { baseUrl: "", conversation, snapshot: () => tree.promise },
+      { cachedTree: snapshot, getProfile: () => "local" },
+    );
+    const disk = deferred<Awaited<ReturnType<typeof cache.getConversation>>>();
+    cache.getConversation = () => disk.promise;
+    const read = store.loadConversation("a", { silent: true });
+    await advance(170);
+    expect(conversation).not.toHaveBeenCalled();
+    if (result === "hit") {
+      disk.resolve({
+        scope: "h|epoch|local",
+        agentId: "a",
+        cachedAt: Date.now(),
+        items: [reply("cached")],
+        turns: [],
+        oldestTurnIndex: null,
+        hasMore: false,
+        seq: 2,
+      });
+      await advance();
+      expect(conversation).toHaveBeenCalledWith("a", expect.objectContaining({ sinceSeq: 2, incremental: true }));
+      expect(store.getConversation?.("a")?.items).toEqual([reply("cached")]);
+    } else {
+      await advance(70);
+      expect(conversation).toHaveBeenCalledWith("a", expect.objectContaining({ limit: 10, maxBytes: 128 * 1024 }));
+    }
+    await read;
+    tree.resolve(snapshot);
+    await advance();
+    expect(conversation).toHaveBeenCalledTimes(1);
+  },
+);
+
 it("bounds waiting for local conversation reads without replacing the network result", async () => {
   const { store, cache } = await start({
     conversation: async (agentId) => ({ agentId, items: [], turns: [], seq: 9 }),
@@ -666,6 +1552,67 @@ it.each([false, true])("retries a cold Companion read after the initial handshak
   unsubscribe();
 });
 
+it("retries transient first reads of the observed Agent and Companion without flashing errors", async () => {
+  const transient = new TypeError("Failed to fetch");
+  const conversation = vi
+    .fn<HostClient["conversation"]>()
+    .mockRejectedValueOnce(transient)
+    .mockRejectedValueOnce(transient)
+    .mockResolvedValue({ agentId: "a", seq: 3, turns: [], items: [reply("caught up")] });
+  const client = createHostClient({ baseUrl: "https://host.local" });
+  const messages = vi
+    .spyOn(client.companion!, "messages")
+    .mockRejectedValueOnce(transient)
+    .mockResolvedValue({ messages: [], hasMore: false, hasNewer: false, oldestSeq: null, newestSeq: null, seq: 3 });
+  const { store } = await start({ conversation, companion: client.companion! }, { getProfile: () => "lan" });
+  store.setObservedAgents?.(["a"]);
+  const leave = store.subscribeCompanion!("c", () => {});
+  const errors: string[] = [];
+  store.subscribe(() => {
+    const current = store.getConversation?.("a")?.error ?? store.getCompanionConversation?.("c")?.error;
+    if (current) errors.push(current);
+  });
+  await store.loadConversation("a", { silent: true, reuseCurrent: true });
+  await store.loadCompanionMessages!("c");
+  expect(store.getConversation?.("a")?.status).toBe("loading");
+  expect(store.getCompanionConversation!("c")?.status).toBe("loading");
+  await advance(1_500);
+  expect(store.getConversation?.("a")?.items).toEqual([reply("caught up")]);
+  expect(store.getCompanionConversation!("c")?.status).toBe("ready");
+  await advance(60_000);
+  expect(errors).toEqual([]);
+  expect(conversation).toHaveBeenCalledTimes(3);
+  expect(messages).toHaveBeenCalledTimes(2);
+  leave();
+});
+
+it.each(["permanent", "unfocus", "suspend", "hidden", "domain", "denied"] as const)(
+  "bounds foreground retries and preserves actionable failures (%s)",
+  async (scenario) => {
+    const failure =
+      scenario === "domain"
+        ? new HostRequestError(503, "workspace_unavailable", "missing")
+        : scenario === "denied"
+          ? new HostRequestError(401, "device_unauthorized", "denied")
+          : new TypeError("Failed to fetch");
+    const conversation = vi.fn<HostClient["conversation"]>().mockRejectedValue(failure);
+    const { store, doc } = await start({ conversation }, { getProfile: () => "lan" });
+    store.setObservedAgents?.(["a"]);
+    await store.loadConversation("a", { silent: true });
+    if (scenario === "unfocus") store.setObservedAgents?.([]);
+    if (scenario === "suspend") store.suspend?.();
+    if (scenario === "hidden") {
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+    }
+    if (scenario === "domain") expect(store.getConversation?.("a")?.error).toContain("missing");
+    if (scenario === "denied") expect(store.getState().connection).toBe("unauthorized");
+    await advance(60_000);
+    if (scenario === "permanent") expect(store.getConversation?.("a")?.status).toBe("error");
+    expect(conversation).toHaveBeenCalledTimes(scenario === "permanent" ? 4 : 1);
+  },
+);
+
 it("preserves the active Companion on transient refresh failure and revalidates when observed again", async () => {
   const client = createHostClient({ baseUrl: "http://127.0.0.1" });
   const messages = vi.spyOn(client.companion!, "messages");
@@ -690,6 +1637,43 @@ it("preserves the active Companion on transient refresh failure and revalidates 
   await store.loadCompanionMessages!("new");
   expect(store.getCompanionConversation!("new")?.status).toBe("error");
 });
+
+it.each(["eof", "error", "suspend", "resume hidden", "already down"])(
+  "starts disconnect feedback on return only for a new background outage (%s)",
+  async (scenario) => {
+    const drop = deferred<void>();
+    let opens = 0;
+    const { store, doc } = await start({
+      async *observe(_since, _signal, open) {
+        opens++;
+        open?.();
+        await drop.promise;
+        if (scenario === "error") throw new TypeError("Failed to fetch");
+        yield* [];
+      },
+    });
+    const hide = () => {
+      doc.visibilityState = "hidden";
+      doc.dispatchEvent(new Event("visibilitychange"));
+    };
+    if (scenario !== "already down") hide();
+    drop.resolve();
+    await advance(100);
+    if (scenario === "already down") hide();
+    await advance(20_000);
+    expect(store.getState().disconnectNoticeVisible).toBe(scenario === "already down");
+    expect(opens).toBeLessThan(12);
+    if (scenario === "suspend" || scenario === "resume hidden") store.suspend?.();
+    if (scenario === "resume hidden") store.resume?.();
+    doc.visibilityState = "visible";
+    doc.dispatchEvent(new Event("visibilitychange"));
+    if (scenario === "suspend") store.resume?.();
+    await advance(SILENT_RECONNECT_GRACE_MS - 1);
+    expect(store.getState().disconnectNoticeVisible).toBe(scenario === "already down");
+    await advance(1);
+    expect(store.getState()).toMatchObject({ connection: "reconnecting", disconnectNoticeVisible: true });
+  },
+);
 
 it("backs off and shows a single continuous outage when every stream ends immediately", async () => {
   let opens = 0;
@@ -936,6 +1920,70 @@ it("protects each reader's selection, the anchor and streaming turns from histor
   });
   await store.loadOlderTurns?.("a");
   expect(store.getConversation?.("a")).toMatchObject({ newestTurnIndex: 431, hasNewer: false });
+});
+
+it("warms only scoped local tails as Hub cards enter the viewport and fetches the selected one on tap", async () => {
+  const conversation = vi.fn(paginated);
+  const { store, cache } = await start({ conversation }, { getProfile: () => "lan", grantId: "phone" });
+  const read = vi.spyOn(cache, "getConversation");
+  for (const id of ["a", "b", "c", "d", "e", "f"])
+    await store.loadConversation(id, { prefetch: true, intent: "viewport", silent: true });
+  expect(read).toHaveBeenCalledTimes(6);
+  expect(read).toHaveBeenCalledWith({ hostId: "h", dataEpoch: "epoch", grantId: "phone" }, "b");
+  expect(conversation).not.toHaveBeenCalled();
+  expect(store.getState().conversations).toEqual({});
+  await store.loadConversation("b", { prefetch: true, intent: "commit", silent: true });
+  expect(conversation).toHaveBeenCalledTimes(1);
+  expect(store.getState().conversations.b?.status).toBe("ready");
+});
+
+it.each(["hidden", "saveData", "slow"])(
+  "skips speculative reads after conditions change but keeps manual history available (%s)",
+  async (condition) => {
+    const conversation = vi.fn(paginated);
+    let slow = false;
+    const { store, doc } = await start({ conversation }, { getProfile: () => (slow ? "constrained" : "lan") });
+    await store.loadConversation("a");
+    if (condition === "hidden") doc.visibilityState = "hidden";
+    if (condition === "saveData") vi.stubGlobal("navigator", { connection: { saveData: true } });
+    if (condition === "slow") slow = true;
+    store.prefetchOlderTurns?.("a");
+    await store.loadConversation("b", { prefetch: true, intent: "hover" });
+    await advance(2_000);
+    expect(conversation).toHaveBeenCalledTimes(1);
+    await store.loadOlderTurns?.("a");
+    expect(conversation).toHaveBeenCalledTimes(2);
+    expect(conversation.mock.calls[1]?.[1]).toHaveProperty("beforeTurn");
+  },
+);
+
+it.each([true, false])("reuses a history page across live tail updates (settled: %s)", async (settled) => {
+  const page = deferred<Conversation>();
+  const conversation = vi.fn<HostClient["conversation"]>(paginated);
+  const { store, send } = await start({ conversation });
+  await store.loadConversation("a");
+  if (!settled) conversation.mockReturnValueOnce(page.promise);
+  store.prefetchOlderTurns?.("a");
+  await advance();
+  await send({ type: "item.upserted", seq: 4, item: { ...reply("live"), id: "i430", turnId: "t430" } });
+  const older = store.loadOlderTurns?.("a");
+  if (settled) expect(store.getConversation?.("a")?.oldestTurnIndex).toBe(361);
+  page.resolve(await paginated("a", { beforeTurn: 401, limit: 40 }));
+  await older;
+  expect(conversation).toHaveBeenCalledTimes(2);
+  expect(store.getConversation?.("a")?.items.at(-1)).toMatchObject({ text: "live" });
+});
+
+it("discards a prefetched page when an older turn changes", async () => {
+  const conversation = vi.fn(paginated);
+  const { store, send } = await start({ conversation });
+  await store.loadConversation("a");
+  store.prefetchOlderTurns?.("a");
+  await advance();
+  const turn = (await paginated("a", { beforeTurn: 401, limit: 1 })).turns[0]!;
+  await send({ type: "turn.upserted", seq: 4, turn });
+  await store.loadOlderTurns?.("a");
+  expect(conversation).toHaveBeenCalledTimes(3);
 });
 
 it("promotes an idle-gated older page without waiting for an unrelated conversation", async () => {
@@ -1287,6 +2335,66 @@ const preview = {
   detailOmitted: true,
 } satisfies Item;
 const fullTool = { ...preview, detailOmitted: undefined, output: "long" };
+
+it("keeps hydrated tools and streamed text when a resume snapshot overlaps paged history", async () => {
+  const tail = await paginated("a", { limit: 1 });
+  const message = { ...reply("already visible", true), turnId: "t430", order: 2 };
+  const conversation = vi
+    .fn<HostClient["conversation"]>(paginated)
+    .mockResolvedValueOnce({ ...tail, items: [{ ...fullTool, turnId: "t430" }, message] });
+  const { store, resume } = await start({ conversation }, { getProfile: () => "lan" });
+  await store.loadConversation("a");
+  store.setObservedAgents?.(["a"]);
+  await store.loadOlderTurns?.("a");
+  const first = store.getConversation?.("a")?.turns[0];
+  conversation.mockResolvedValueOnce({
+    ...tail,
+    seq: 4,
+    items: [
+      { ...preview, turnId: "t430" },
+      { ...message, text: "already" },
+    ],
+  });
+  await resume();
+  expect(conversation).toHaveBeenLastCalledWith("a", expect.objectContaining({ sinceSeq: 3, incremental: true }));
+  const next = store.getConversation?.("a");
+  expect(next?.turns[0]).toBe(first);
+  expect(next?.items.slice(-2)).toMatchObject([{ output: "long" }, { text: "already visible" }]);
+});
+
+it.each(["unchanged", "empty", "item"])(
+  "resumes %s without rebuilding unrelated rows or hiding a pending page",
+  async (mode) => {
+    const page = deferred<Conversation>();
+    const conversation = vi.fn<HostClient["conversation"]>(paginated);
+    const { store, resume } = await start({ conversation }, { getProfile: () => "lan" });
+    await store.loadConversation("a");
+    store.setObservedAgents?.(["a"]);
+    const before = store.getState().conversations.a!;
+    conversation.mockReturnValueOnce(page.promise).mockResolvedValueOnce({
+      agentId: "a",
+      seq: 4,
+      turns: [],
+      ...(mode === "unchanged" ? { unchanged: true } : { incremental: true }),
+      items: mode === "item" ? [{ ...reply("updated"), id: "i430", turnId: "t430" }] : [],
+    });
+    const older = store.loadOlderTurns?.("a");
+    await advance();
+    await resume();
+    const next = store.getState().conversations.a!;
+    expect(next.seq).toBe(4);
+    expect(next.turns).toBe(before.turns);
+    if (mode === "item") expect(next.items.at(-1)).toMatchObject({ text: "updated" });
+    else expect(next.items).toBe(before.items);
+    expect(next.loadingOlder).toBe(true);
+    page.resolve(await paginated("a", { beforeTurn: before.oldestTurnIndex!, limit: 2 }));
+    await older;
+    expect(store.getConversation?.("a")).toMatchObject({
+      loadingOlder: false,
+      oldestTurnIndex: before.oldestTurnIndex! - 2,
+    });
+  },
+);
 
 it("keeps a shared tool detail until the last reader leaves, then retries without stale data", async () => {
   const response = deferred<Item>();

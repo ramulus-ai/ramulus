@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { workbenchBuildLimit } from "@ramulus/workbench-ui/vite-build-limit";
 import { ramulusAssetPerfPlugin, ramulusManualChunks } from "@ramulus/workbench-ui/vite-perf";
@@ -12,6 +13,7 @@ const buildValue = (viteName: string, runtimeName: string, alternateRuntimeName?
   "";
 
 const rendererBuildMetadata = {
+  "import.meta.env.VITE_RAMULUS_PRIVATE_PLUGINS": JSON.stringify(process.env.VITE_RAMULUS_PRIVATE_PLUGINS ?? ""),
   "import.meta.env.VITE_RAMULUS_DISTRIBUTION": JSON.stringify(
     buildValue("VITE_RAMULUS_DISTRIBUTION", "RAMULUS_DISTRIBUTION"),
   ),
@@ -44,6 +46,10 @@ function ignoreZodPureWarning<T extends { code?: string | undefined; id?: string
 export default defineConfig({
   main: {
     define: {
+      __RAMULUS_FRONTEND_KEYS__: readFileSync(
+        resolve(import.meta.dirname, "../../infra/releases-worker/frontend-keys.json"),
+        "utf8",
+      ),
       "import.meta.env.VITE_RAMULUS_BUILD_SHA": JSON.stringify(
         buildValue("VITE_RAMULUS_BUILD_SHA", "RAMULUS_BUILD_SHA"),
       ),
@@ -65,7 +71,10 @@ export default defineConfig({
       externalizeDeps: false,
       minify: "esbuild",
       rollupOptions: {
-        input: { index: resolve(import.meta.dirname, "src/preload/index.ts") },
+        input: {
+          index: resolve(import.meta.dirname, "src/preload/index.ts"),
+          "browser-badging": resolve(import.meta.dirname, "src/preload/browser-badging.ts"),
+        },
         // Sandboxed preload scripts must be CommonJS.
         output: { format: "cjs", entryFileNames: "[name].cjs" },
       },

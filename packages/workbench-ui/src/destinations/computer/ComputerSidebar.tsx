@@ -5,7 +5,8 @@
 
 import { type BrowserSession, unscopeIdentifier } from "@ramulus/core";
 import { useState } from "react";
-import { getComputerClientForHost, getHostSourceForSession } from "../../computer/host-helpers.ts";
+import { canEndComputerSession, endSession } from "../../computer/EndSessionButton.tsx";
+import { getHostSourceForSession } from "../../computer/host-helpers.ts";
 import { useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
@@ -50,7 +51,6 @@ export function ComputerSidebarBody() {
   const q = useUi((s) => (s.filter.computer ?? "").trim().toLowerCase());
   const route = useComputerDestStore((s) => s.route);
   const showDeck = useComputerDestStore((s) => s.showDeck);
-  const evictSession = useComputerDestStore((s) => s.evictSession);
   const { hosts, activeSessions, hostSnapshots, enterSession, enterHostDesktop, openTargetOnHost } = useComputerFleet({
     probe: true,
   });
@@ -66,6 +66,18 @@ export function ComputerSidebarBody() {
   };
 
   const closeSheet = () => api.ui.getState().set(() => ({ sheet: false }));
+
+  const sessionLabel = (title: string, agentTitle: string | undefined, meta: string, hostName?: string | null) => {
+    const owner = agentTitle || hostName;
+    if (!owner) return { title, tip: title, meta };
+    const detail = agentTitle ? t("sessions.ownerBy", { name: agentTitle }) : owner;
+    return {
+      title,
+      tip: `${title} · ${detail}`,
+      cls: "comp-sb-session",
+      sub: <span className="comp-sb-owner">{owner}</span>,
+    };
+  };
 
   const filteredBrowsers = browserSessions
     .filter((bs) => {
@@ -123,15 +135,12 @@ export function ComputerSidebarBody() {
       ...entityCopyItems(api, { kind: "computer", sessionId }),
       { sep: true },
       {
-        label: t("computer.dest.closeSession"),
+        label: t("sessions.endSession"),
         icon: "stop",
         danger: true,
+        disabled: !sess || !canEndComputerSession(api.host, sess),
         run: () => {
-          const owner = getHostSourceForSession(api.host, sess, sessionId);
-          evictSession(sessionId);
-          void getComputerClientForHost(api.host, owner?.key)
-            .closeSession(sessionId)
-            .catch(() => {});
+          if (sess) void endSession(api, sess);
         },
       },
     ];
@@ -181,24 +190,19 @@ export function ComputerSidebarBody() {
                 key={sess.id}
                 d={0}
                 leaf
-                title={sess.target.label}
-                {...(ownerAgent
-                  ? { tip: `${sess.target.label} · ${t("sessions.ownerBy", { name: ownerAgent.title })}` }
-                  : {})}
+                {...sessionLabel(
+                  sess.target.label,
+                  ownerAgent?.title,
+                  t(`computer.state.${sess.state}`),
+                  owner?.local ? null : owner?.name,
+                )}
                 current={active}
                 id={<span className={`comp-status-dot is-${tone}`} aria-hidden="true" />}
-                meta={
-                  ownerAgent
-                    ? ownerAgent.title
-                    : owner && !owner.local && owner.name
-                      ? owner.name
-                      : t(`computer.state.${sess.state}`)
-                }
                 hov={
                   <button
                     type="button"
                     className="ibtn sm"
-                    aria-label={t("computer.dest.closeSession")}
+                    aria-label={t("common.more")}
                     aria-haspopup="menu"
                     onClick={(e) => {
                       e.stopPropagation();
@@ -234,20 +238,16 @@ export function ComputerSidebarBody() {
                 key={bs.id}
                 d={0}
                 leaf
-                title={bsTitle}
-                {...(ownerAgent ? { tip: `${bsTitle} · ${t("sessions.ownerBy", { name: ownerAgent.title })}` } : {})}
+                {...sessionLabel(
+                  bsTitle,
+                  ownerAgent?.title,
+                  t(bs.backend === "headless_cdp" ? "browser.backend.headless" : "browser.backend.desktop"),
+                )}
                 id={
                   <span
                     className={`comp-status-dot is-${bs.state === "handoff_waiting" ? "att" : "accent"}`}
                     aria-hidden="true"
                   />
-                }
-                meta={
-                  ownerAgent
-                    ? ownerAgent.title
-                    : bs.backend === "headless_cdp"
-                      ? t("browser.backend.headless")
-                      : t("browser.backend.desktop")
                 }
                 onOpen={() => {
                   api.openTab(browserKey(bs.id), { dest: "workbench" });

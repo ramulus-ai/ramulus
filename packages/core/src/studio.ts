@@ -1,21 +1,76 @@
 // Studio persists source time in milliseconds. All content coordinates are normalized.
 import { z } from "zod";
+import { StudioCursorTarget, StudioInputSource, StudioShortcuts } from "./studio-input.ts";
+
+export * from "./studio-input.ts";
+
 import { artPalettes, artPreview, isStudioArt } from "./studio-art.ts";
+import { StudioMix } from "./studio-audio.ts";
+import { StudioCameraReceipt, StudioCameraUpload } from "./studio-camera.ts";
+import { StudioCaptionStyle, studioCaptionWords } from "./studio-captions.ts";
+import { legacyZoomToleranceMs, StudioEffect, validStudioEffects } from "./studio-effect-model.ts";
+import { StudioDelivery, StudioOutput, StudioOutputCapabilities } from "./studio-output.ts";
 
 export { isStudioArt, studioArtSampler } from "./studio-art.ts";
+export * from "./studio-audio.ts";
+export * from "./studio-camera.ts";
+export * from "./studio-output.ts";
+export {
+  type CursorGlyph as StudioCursorGlyph,
+  type CursorPose as StudioCursorPose,
+  type Point as StudioPointerPoint,
+  parseStudioPointer,
+  type Sample as StudioPointerSample,
+  studioClickFrames,
+  studioClipPointer,
+  studioCursorMotion,
+  studioCursorSize,
+  studioEffectPointer,
+  studioPointerLimit,
+  studioPointerSampler,
+  studioPressScale,
+  studioRipple,
+} from "./studio-pointer.ts";
 
 const ms = z.number().finite().min(0).max(86400000);
 const unit = z.number().min(0).max(1);
 const pos = { x: unit, y: unit };
 const rect = z.object({ ...pos, width: unit.positive(), height: unit.positive() }).strict();
 const inside = (r: z.infer<typeof rect>) => r.x + r.width <= 1.000001 && r.y + r.height <= 1.000001;
-const fps = z.union([z.literal(30), z.literal(60)]);
+const baseRates = [30, 60] as const;
+const allRates = [...baseRates, 120] as const;
+const fps = z.literal(allRates);
+export type StudioFrameRate = z.infer<typeof fps>;
+export function studioFrameRates(fps120 = false): readonly StudioFrameRate[] {
+  return fps120 ? allRates : baseRates;
+}
 const key = z.string().regex(/^[A-Za-z0-9_-]{1,100}$/);
 const path = z.string().min(1).max(2048);
 const agentId = z.string().min(1).max(180).optional();
 const title = z.string().trim().min(1).max(160).optional();
 export const StudioLayout = z.enum(["overlay", "hidden", "split", "fullscreen", "cutout"]);
 export type StudioLayout = z.infer<typeof StudioLayout>;
+export const StudioCrop = rect.refine((r) => inside(r) && r.width >= 0.05 && r.height >= 0.05);
+export type StudioCrop = z.infer<typeof StudioCrop>;
+export const StudioCamera = z
+  .object({
+    layout: StudioLayout,
+    ...pos,
+    size: unit.positive(),
+    round: z.boolean().optional(),
+    mirror: z.boolean().optional(),
+    zoomFactor: unit.optional(),
+    crop: StudioCrop.optional(),
+    brightness: z.number().min(-0.5).max(0.5).optional(),
+    warmth: z.number().min(-1).max(1).optional(),
+  })
+  .strict();
+export type StudioCamera = z.infer<typeof StudioCamera>;
+const lens = {
+  ...pos,
+  scale: z.number().min(1).max(6),
+  style: z.enum(["classic", "loupe", "instant"]).optional(),
+};
 export const StudioClip = z
   .object({
     id: key,
@@ -24,29 +79,29 @@ export const StudioClip = z
     endMs: ms,
     rate: z.number().min(0.25).max(16),
     muted: z.boolean().optional(),
+    cursorHidden: z.boolean().optional(),
+    cursorRaw: z.boolean().optional(),
+    showShortcuts: z.literal(true).optional(),
     caption: z.string().max(1200).optional(),
     reason: z.string().max(1000).optional(),
     locked: z.boolean().optional(),
-    camera: z
-      .object({
-        layout: StudioLayout,
-        ...pos,
-        size: unit.positive(),
-        round: z.boolean().optional(),
-        mirror: z.boolean().optional(),
-        zoomFactor: unit.optional(),
-      })
-      .strict()
+    camera: StudioCamera.optional(),
+    crop: StudioCrop.optional(),
+    cameraCues: z
+      .array(z.object({ id: key, fromMs: ms, toMs: ms, camera: StudioCamera }).strict())
+      .max(500)
       .optional(),
+    // A legacy lens can start at the exclusive cut and only supply the next lens's initial focus.
+    legacyZoomEnd: z.strictObject({ ...lens, atMs: ms }).optional(),
     zoom: z
       .object({
-        scale: z.number().min(1).max(6),
+        scale: lens.scale,
         toX: unit.optional(),
         toY: unit.optional(),
         ...pos,
         startMs: ms.optional(),
         endMs: ms.optional(),
-        style: z.enum(["classic", "loupe", "instant"]).optional(),
+        style: lens.style,
       })
       .strict()
       .optional(),
@@ -59,9 +114,19 @@ export const StudioClip = z
   .refine(
     (c) =>
       c.startMs < c.endMs &&
+      (!c.legacyZoomEnd || c.legacyZoomEnd.atMs === c.endMs) &&
+      (!c.cameraCues ||
+        (new Set(c.cameraCues.map((cue) => cue.id)).size === c.cameraCues.length &&
+          c.cameraCues.every(
+            (cue, i) =>
+              cue.fromMs >= c.startMs &&
+              cue.fromMs < cue.toMs &&
+              cue.toMs <= c.endMs &&
+              (c.cameraCues?.[i - 1]?.toMs ?? 0) <= cue.fromMs,
+          ))) &&
       (!c.zoom ||
         ((c.zoom.startMs ?? 0) < (c.zoom.endMs ?? (c.endMs - c.startMs) / c.rate) &&
-          (c.zoom.endMs ?? 0) <= (c.endMs - c.startMs) / c.rate + 0.001)),
+          (c.zoom.endMs ?? 0) <= (c.endMs - c.startMs) / c.rate + legacyZoomToleranceMs)),
   );
 export type StudioClip = z.infer<typeof StudioClip>;
 export const StudioCursorStyle = z.enum(["classic", "rounded", "dot", "sunny", "white"]);
@@ -140,9 +205,111 @@ export const studioCursorShapes: Record<StudioCursorStyle, CursorShape> = {
   white: { path: arrow, fill: "#ffffff", outline: "#171720", hotspot: 8 },
 };
 
+// The Host can supply its standard system hand for this session. It is
+// never part of a take, a saved edit or an agent's project data.
+export const StudioPointingHand = z.object({
+  png: z
+    .string()
+    .min(12)
+    .max(96_000)
+    .regex(/^[A-Za-z0-9+/]+={0,2}$/),
+  width: z.number().int().min(8).max(512),
+  height: z.number().int().min(8).max(512),
+  x: unit,
+  y: unit,
+});
+export type StudioPointingHand = z.infer<typeof StudioPointingHand>;
+
+// AppKit includes the shadow and transparent margins in the nominal size.
+// Fit the whole bitmap in the centered atlas tile, even for off-center tips.
+export function studioHandFrame(hand: StudioPointingHand, size: number) {
+  const span = size * Math.min(1.25, 1.15 / Math.max(hand.x, 1 - hand.x, hand.y, 1 - hand.y));
+  const scale = span / Math.max(hand.width, hand.height);
+  const width = Math.max(1, Math.round(hand.width * scale)),
+    height = Math.max(1, Math.round(hand.height * scale));
+  return { width, height, x: Math.round(width * hand.x), y: Math.round(height * hand.y) };
+}
+
+// Original fallback art, sampled once so SVG and the offline rasterizer
+// share the rounded silhouette, finger spacing and index fingertip.
+function handOutline() {
+  const points: [number, number][] = [[38, 10]];
+  function curve(cx: number, cy: number, x: number, y: number) {
+    const [sx, sy] = points[points.length - 1] ?? [38, 10];
+    for (let i = 1; i <= 5; i++) {
+      const t = i / 5,
+        u = 1 - t;
+      points.push([u * u * sx + 2 * u * t * cx + t * t * x, u * u * sy + 2 * u * t * cy + t * t * y]);
+    }
+  }
+  curve(44, 9, 45, 17);
+  points.push([48, 39]);
+  curve(49, 32, 55, 33);
+  curve(61, 33, 61, 42);
+  curve(63, 36, 68, 37);
+  curve(74, 37, 75, 47);
+  curve(76, 42, 81, 43);
+  curve(87, 44, 87, 54);
+  points.push([87, 62]);
+  curve(86, 77, 78, 85);
+  curve(73, 91, 60, 91);
+  curve(45, 92, 36, 84);
+  curve(28, 78, 15, 59);
+  curve(9, 49, 17, 46);
+  curve(22, 44, 28, 51);
+  points.push([35, 58], [31, 18]);
+  curve(30, 11, 38, 10);
+  points.pop();
+  return points;
+}
+export const studioSystemCursors = {
+  hand: {
+    tip: [38, 12],
+    path: handOutline(),
+    fill: "#fffefd",
+    outline: "#182027",
+    stroke: 5,
+    folds: [
+      [48, 57, 50, 72],
+      [60, 55, 61, 71],
+      [73, 56, 72, 69],
+    ],
+  },
+  text: {
+    tip: [50, 50],
+    path: [
+      [27, 6],
+      [43, 6],
+      [50, 10],
+      [57, 6],
+      [73, 6],
+      [73, 18],
+      [61, 18],
+      [58, 21],
+      [58, 79],
+      [61, 82],
+      [73, 82],
+      [73, 94],
+      [57, 94],
+      [50, 90],
+      [43, 94],
+      [27, 94],
+      [27, 82],
+      [39, 82],
+      [42, 79],
+      [42, 21],
+      [39, 18],
+      [27, 18],
+    ],
+  },
+} as const;
+
 export const StudioTimeline = z
   .object({
     clips: z.array(StudioClip).max(2000),
+    schemaVersion: z.literal(2).optional(),
+    effects: z.array(StudioEffect).max(66000).optional(),
+    dismissedZooms: z.array(key).max(10000).optional(),
     aspect: z.enum(["16:9", "9:16", "1:1", "source"]),
     fps,
     background: z
@@ -170,17 +337,47 @@ export const StudioTimeline = z
     padding: z.number().min(0).max(0.2).optional(),
     radius: z.number().min(0).max(120).optional(),
     subtitles: z.boolean().optional(),
+    mix: StudioMix.optional(),
+    captionStyle: StudioCaptionStyle.optional(),
+    dismissedTranscript: z.array(key).max(10000).optional(),
     normalize: z.boolean().optional(),
     clickSound: z.boolean().optional(),
     cursorScale: z.number().min(0.5).max(4).optional(),
     cursorStyle: StudioCursorStyle.optional(),
     cursorSmooth: z.boolean().optional(),
     cursorHideIdle: z.boolean().optional(),
+    cursorEffects: z
+      .object({
+        followShape: z.boolean().optional(),
+        smoothing: z.enum(["light", "balanced", "strong"]).optional(),
+        rotate: z.boolean().optional(),
+        blur: unit.optional(),
+        ending: z.enum(["freeze", "loop"]).optional(),
+      })
+      .strict()
+      .optional(),
     clickEffect: z.enum(["none", "circle", "ripple"]).optional(),
     format: z.enum(["mp4", "gif"]).optional(),
+    output: StudioOutput.optional(),
   })
   .strict()
-  .refine((t) => t.clips.length === new Set(t.clips.map((c) => c.id)).size);
+  .refine((t) => t.clips.length === new Set(t.clips.map((c) => c.id)).size)
+  .refine(validStudioEffects)
+  .refine((t) => t.schemaVersion === 2 || (!t.captionStyle && !t.dismissedTranscript))
+  .refine(
+    (t) =>
+      t.schemaVersion === 2 ||
+      (!t.dismissedZooms &&
+        !t.clips.some(
+          (c) =>
+            c.legacyZoomEnd ||
+            c.crop ||
+            c.cameraCues ||
+            c.camera?.crop ||
+            c.camera?.brightness !== undefined ||
+            c.camera?.warmth !== undefined,
+        )),
+  );
 export type StudioTimeline = z.infer<typeof StudioTimeline>;
 export const StudioTake = z.object({
   id: key,
@@ -188,10 +385,13 @@ export const StudioTake = z.object({
   mic: path.optional(),
   camera: path.optional(),
   cameraCutout: z.boolean().optional(),
+  cameraReceipt: StudioCameraReceipt.optional(),
+  cameraDurationMs: ms.positive().optional(),
   cameraOffsetMs: z.number().int().min(-120000).max(120000).optional(),
   system: path.optional(),
   events: path.optional(),
   cursorEmbedded: z.boolean().optional(),
+  shortcuts: StudioShortcuts.optional(),
   screenStartedAtMs: z.number().optional(),
   durationMs: ms,
   width: z.number().int().positive(),
@@ -222,9 +422,49 @@ export const StudioAsset = z.object({
 export type StudioAsset = z.infer<typeof StudioAsset>;
 export const StudioAssetList = z.object({ assets: z.array(StudioAsset) });
 export type StudioAssetList = z.infer<typeof StudioAssetList>;
-export const StudioSpeech = z.object({ take: key, startMs: ms, endMs: ms, text: z.string() });
+export const StudioSpeech = z
+  .object({
+    take: key,
+    startMs: ms,
+    endMs: ms,
+    text: z.string(),
+    words: z
+      .array(z.object({ text: z.string().min(1).max(1200), startMs: ms, endMs: ms }).strict())
+      .min(1)
+      .max(1200)
+      .optional(),
+  })
+  .refine((s) => !s.words || !!studioCaptionWords(s));
 export type StudioSpeech = z.infer<typeof StudioSpeech>;
 const version = z.number().int().nonnegative();
+const editAction = z.enum(["save", "render"]);
+const editArea = z.enum(["cuts", "captions", "zoom", "masks", "framing", "audio", "style", "output", "upgrade"]);
+export type StudioEditArea = z.infer<typeof editArea>;
+// Only an operator can specify a narrower brief when dispatching an edit.
+// A replacement timeline cannot supply or change that brief.
+const editScope = z.strictObject({
+  action: editAction,
+  areas: z.array(editArea).max(editArea.options.length),
+  clipIds: z.array(key).min(1).max(2000).optional(),
+});
+export type StudioEditScope = z.infer<typeof editScope>;
+const editOperation = z.strictObject({ action: editAction, operationId: key, version });
+const editRange = z.strictObject({ startMs: ms, endMs: ms });
+const editChange = z.strictObject({
+  target: z.enum(["timeline", "clip", "zoom", "cover", "highlight"]),
+  id: key.optional(),
+  fields: z.array(key),
+  before: editRange.optional(),
+  after: editRange.optional(),
+});
+export type StudioEditChange = z.infer<typeof editChange>;
+const zoomSkips = z.object({
+  protected: version,
+  locked: version,
+  occupied: version,
+  short: version,
+  dismissed: version,
+});
 export const StudioProject = z.object({
   id: key,
   workspaceId: z.string(),
@@ -232,12 +472,19 @@ export const StudioProject = z.object({
   updatedAt: z.number(),
   status: z.enum(["ready", "recording", "paused", "processing", "review", "complete", "failed", "cancelled"]),
   version,
+  lastOperation: z.object({ id: key, request: key }).strict().optional(),
+  // Fingerprint only. A legacy resume cannot silently reuse a crop on a changed display.
+  regionSource: key.optional(),
+  autoZoom: z.strictObject({ baseVersion: version, applied: version, skipped: zoomSkips }).optional(),
+  agentEdit: editScope.extend({ version }).optional(),
   takes: z.array(StudioTake),
   speech: z.array(StudioSpeech),
   timeline: StudioTimeline,
   sessionId: z.string().optional(),
   captureStartedAt: z.number().optional(),
   pendingRecording: path.optional(),
+  cameraUpload: StudioCameraUpload.optional(),
+  abandonedCamera: z.object({ uploadId: z.string().uuid(), version }).optional(),
   markers: z.array(ms),
   agentId,
   spokenMarkers: z.boolean().optional(),
@@ -250,18 +497,64 @@ export const StudioProject = z.object({
       cover: path.optional(),
       subtitles: path.optional(),
       report: path.optional(),
+      delivery: StudioDelivery.optional(),
     })
     .optional(),
   warnings: z.array(z.string()),
 });
 export type StudioProject = z.infer<typeof StudioProject>;
+
+// An interrupted microphone may leave a readable prefix. It cannot establish
+// what was said over the missing portion, even after a successful local scan.
+export function studioMarkerNeedsConfirmation(p: StudioProject) {
+  return (
+    p.warnings.some(
+      (code) =>
+        code === "studio_audio_missing" || code === "studio_mic_interrupted" || code === "audio_duration_mismatch",
+    ) || p.takes.some((take) => !take.mic || take.screenStartedAtMs == null)
+  );
+}
+
+// The operator and the export preflight must agree on pending local scans.
+// A reviewed but ambiguous edit suggestion may keep the same warning.
+export function studioMarkerIssue(p: StudioProject) {
+  if (p.warnings.includes("studio_marker_private")) return "studio_marker_private";
+  if (!p.spokenMarkers) return;
+  if (p.warnings.includes("studio_transcription_unavailable")) return "studio_transcription_unavailable";
+  if (p.status === "processing" && p.progress === "analyze") return "studio_busy";
+  if (p.warnings.includes("studio_marker_review")) {
+    // Speech from an earlier take does not clear a newly started or recovered microphone.
+    const scanned = new Set(p.speech.map((line) => line.take));
+    if (p.pendingRecording || !scanned.size || p.takes.some((take) => !scanned.has(take.id)))
+      return "studio_marker_review";
+  }
+}
+// Automatic editing cannot serve as operator confirmation for a partial scan.
+export function studioAudioBlocksAnalysis(p: StudioProject) {
+  const issue = studioMarkerIssue(p);
+  return (
+    p.warnings.includes("studio_audio_missing") ||
+    ((issue === "studio_marker_review" || issue === "studio_transcription_unavailable") &&
+      studioMarkerNeedsConfirmation(p))
+  );
+}
+
 export const StudioCapture = z
   .object({
     spokenMarkers: z.boolean().optional(),
     separateCursor: z.boolean().optional(),
+    inputSource: StudioInputSource.optional(),
+    shortcutHints: z.boolean().optional(),
     targetId: z.string().min(1).max(160),
     microphone: z.boolean(),
+    microphoneName: z
+      .string()
+      .min(1)
+      .max(256)
+      .regex(/^[^\p{Cc}]+$/u)
+      .optional(),
     camera: z.boolean(),
+    cameraChunks: z.boolean().optional(),
     applicationAudio: z.boolean().optional(),
     notesWindowId: z.number().int().positive().max(4294967295).optional(),
     cameraCutout: z.boolean().optional(),
@@ -271,12 +564,63 @@ export const StudioCapture = z
     fps,
     region: rect.refine(inside).optional(),
   })
-  .strict();
+  .strict()
+  .refine((c) => c.microphoneName === undefined || (c.microphone && !!c.microphoneName.trim()));
 export type StudioCapture = z.infer<typeof StudioCapture>;
+const startCapture = z
+  .strictObject({
+    action: z.literal("start"),
+    capture: StudioCapture,
+    title,
+    agentId,
+    operationId: z.uuid().optional(),
+    guardControls: z.literal(true).optional(),
+  })
+  .refine((r) => !r.guardControls || !!r.operationId);
+const resumeCapture = z
+  .strictObject({
+    action: z.literal("resume"),
+    id: key,
+    capture: StudioCapture,
+    operationId: z.uuid().optional(),
+    version: version.optional(),
+    guardControls: z.literal(true).optional(),
+  })
+  .refine((r) => !!r.operationId === (r.version !== undefined) && (!r.guardControls || !!r.operationId));
+export const StudioCaptureRequest = z.discriminatedUnion("action", [startCapture, resumeCapture]);
+export type StudioCaptureRequest = z.infer<typeof StudioCaptureRequest>;
+
+// The caller can address the first take even if it never received a project ID.
+// A lookup carries the original request for the Host's actor and payload check.
+export function studioCaptureLookup(input: StudioCaptureRequest) {
+  if (!input.operationId) return;
+  return {
+    action: "get" as const,
+    id: input.action === "start" ? `vs-${input.operationId.toLowerCase()}` : input.id,
+    captureOperation: input,
+  };
+}
+
 export const StudioRequest = z.discriminatedUnion("action", [
   z.object({ action: z.literal("scan"), autoEdit: z.boolean().optional() }).strict(),
   z.object({ action: z.literal("list") }).strict(),
-  z.object({ action: z.literal("get"), id: key, version: version.optional() }).strict(),
+  z
+    .strictObject({
+      action: z.literal("get"),
+      id: key,
+      version: version.optional(),
+      operation: editOperation.optional(),
+      captureOperation: StudioCaptureRequest.optional(),
+      confirmSessionId: key.optional(),
+    })
+    .refine((r) =>
+      r.captureOperation
+        ? !r.operation &&
+          r.version === undefined &&
+          studioCaptureLookup(r.captureOperation)?.id === r.id &&
+          (!r.confirmSessionId || !!r.captureOperation.guardControls)
+        : !r.confirmSessionId && (!r.operation || r.version === undefined),
+    ),
   z
     .object({
       action: z.literal("import"),
@@ -289,24 +633,126 @@ export const StudioRequest = z.discriminatedUnion("action", [
       agentId,
     })
     .strict(),
-  z.object({ action: z.literal("start"), capture: StudioCapture, title, agentId }).strict(),
-  z.object({ action: z.literal("resume"), id: key, capture: StudioCapture }).strict(),
-  z.object({ action: z.enum(["pause", "mark", "cancel"]), id: key }).strict(),
-  z.object({ action: z.literal("stop"), id: key, autoEdit: z.boolean(), agentId }).strict(),
-  z.object({ action: z.literal("analyze"), id: key, agentId, instructions: z.string().max(4000).optional() }).strict(),
-  z.object({ action: z.enum(["save", "render"]), id: key, version, timeline: StudioTimeline }).strict(),
+  startCapture,
+  resumeCapture,
+  z.strictObject({
+    action: z.literal("reviewMarkers"),
+    id: key,
+    version,
+    acknowledgeMissingAudio: z.literal(true).optional(),
+  }),
+  z.strictObject({ action: z.enum(["pause", "mark"]), id: key, sessionId: key.optional() }),
+  z.object({ action: z.literal("cancel"), id: key, version: version.optional(), operationId: key.optional() }).strict(),
+  z.strictObject({ action: z.literal("stop"), id: key, autoEdit: z.boolean(), agentId, sessionId: key.optional() }),
+  z
+    .strictObject({
+      action: z.literal("analyze"),
+      id: key,
+      agentId,
+      version: version.optional(),
+      editScope: editScope.optional(),
+      instructions: z.string().max(4000).optional(),
+    })
+    .refine((r) => !r.editScope || (!!r.agentId && r.version !== undefined)),
+  z.strictObject({
+    action: z.literal("pictureWindows"),
+    id: key,
+    version,
+    takeId: key,
+    points: z.array(ms).min(1).max(132000),
+  }),
+  z.object({ action: z.literal("suggest"), id: key, version, timeline: StudioTimeline.optional() }).strict(),
+  z
+    .object({
+      action: z.literal("reviewEdit"),
+      id: key,
+      version,
+      timeline: StudioTimeline,
+      unlock: z.boolean().optional(),
+    })
+    .strict(),
+  z
+    .object({
+      action: z.enum(["save", "render"]),
+      id: key,
+      version,
+      timeline: StudioTimeline,
+      operationId: key.optional(),
+      reviewId: key.optional(),
+    })
+    .strict(),
 ]);
 export type StudioRequest = z.infer<typeof StudioRequest>;
+
+// HTTP accepts a UTF-8 JSON body of at most four MiB. Count the envelope,
+// including the operation and review identifiers, before issuing a write.
+export const studioRequestByteLimit = 4 * 1024 * 1024;
+export function studioRequestFits(input: StudioRequest) {
+  return new TextEncoder().encode(JSON.stringify(input)).byteLength <= studioRequestByteLimit;
+}
+
+export function studioNeedsUpgrade(t: StudioTimeline) {
+  return t.schemaVersion === 2 || !!t.mix || !!t.output || t.clips.some((c) => !!c.showShortcuts);
+}
+/** Input restrictions only. The Host also checks the live principal and assignment. */
+export function studioAgentAction(input: StudioRequest) {
+  return (
+    ["get", "list", "import", "scan", "analyze", "save", "render", "cancel", "suggest"].includes(input.action) &&
+    !(input.action === "get" && input.captureOperation) &&
+    !("agentId" in input && input.agentId) &&
+    !("reviewId" in input && input.reviewId) &&
+    !(input.action === "analyze" && (input.editScope || input.instructions))
+  );
+}
 export const StudioResult = z.object({
   projects: z.array(StudioProject),
+  edit: z
+    .strictObject({
+      id: key,
+      action: editAction,
+      operationId: key.optional(),
+      baseVersion: version,
+      version,
+      changes: z.array(editChange),
+    })
+    .optional(),
+  reviewId: key.optional(),
+  pictureWindows: z
+    .array(z.strictObject({ ms, before: ms, after: ms }))
+    .max(132000)
+    .optional(),
+  suggestions: z
+    .object({
+      version,
+      effects: z.array(StudioEffect),
+      skipped: zoomSkips,
+    })
+    .optional(),
   scan: z.object({ skipped: z.number(), failed: z.number() }).optional(),
   capabilities: z.object({
+    fps120: z.boolean().optional(),
+    output: StudioOutputCapabilities.optional(),
     controlsExclusion: z.boolean().optional(),
     cameraCutout: z.boolean().optional(),
     cameraMp4: z.boolean().optional(),
+    cameraAbandon: z.boolean().optional(),
+    cameraChunks: z.boolean().optional(),
     applicationAudio: z.boolean().optional(),
     cursorEvents: z.boolean().optional(),
+    timelineV2: z.boolean().optional(),
+    editOperations: z.boolean().optional(),
+    markerReview: z.boolean().optional(),
+    captureOperations: z.boolean().optional(),
+    captureControlGuard: z.boolean().optional(),
+    pictureWindows: z.boolean().optional(),
+    separateCursorTargets: z.array(StudioCursorTarget).optional(),
+    cursorUnavailable: z.enum(["protected", "permission", "unsupported"]).optional(),
+    shortcutHints: z.boolean().optional(),
+    shortcutDisplay: z.boolean().optional(),
+    cursorEffects: z.boolean().optional(),
+    pointingHand: StudioPointingHand.optional(),
     microphone: z.boolean(),
+    microphoneSelection: z.boolean().optional(),
     camera: z.boolean(),
     systemAudio: z.boolean(),
     region: z.boolean(),
@@ -314,6 +760,21 @@ export const StudioResult = z.object({
   }),
 });
 export type StudioResult = z.infer<typeof StudioResult>;
+
+export function studioCaptureMatches(result: StudioResult, workspace: string, input: StudioCaptureRequest) {
+  const lookup = studioCaptureLookup(input);
+  const p = result.projects[0];
+  return !!(
+    lookup &&
+    result.capabilities.captureOperations &&
+    result.projects.length === 1 &&
+    p &&
+    p.workspaceId === workspace &&
+    p.id === lookup.id &&
+    p.lastOperation?.id === input.operationId &&
+    (p.status !== "recording" || (p.sessionId && p.version === (input.action === "start" ? 0 : input.version)))
+  );
+}
 
 export const studioRoute = (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/studio`;
 export const studioAssetsRoute = (workspaceId: string) =>
@@ -335,7 +796,11 @@ export function studioTimelineValid(t: StudioTimeline, takes: StudioTake[]) {
   return (
     t.clips.length > 0 &&
     span <= 86400000 &&
-    t.clips.every((c) => takes.some((take) => take.id === c.take && c.endMs <= take.durationMs))
+    t.clips.every((c) =>
+      takes.some(
+        (take) => take.id === c.take && c.endMs <= take.durationMs && (!c.showShortcuts || !!take.shortcuts?.length),
+      ),
+    )
   );
 }
 
@@ -390,7 +855,7 @@ function connectedZoom(prev: StudioClip | undefined, next: StudioClip | undefine
     prev.zoom.scale !== next.zoom.scale ||
     (prev.zoom.style ?? "classic") !== (next.zoom.style ?? "classic") ||
     next.zoom.startMs ||
-    (prev.zoom.endMs ?? Infinity) < outputMs(prev) - 0.001
+    (prev.zoom.endMs ?? Infinity) < outputMs(prev) - legacyZoomToleranceMs
   )
     return false;
   return true;
@@ -432,15 +897,28 @@ function smooth(t: number) {
   return 0.5 - 0.5 * Math.cos(Math.PI * u);
 }
 export function studioZoomAt(c: StudioClip, timeMs: number, motion?: Motion, prev?: StudioClip, next?: StudioClip) {
-  const plan = studioZoomPlan(c, motion, prev, next);
+  return studioEvaluateZoom(studioZoomPlan(c, motion, prev, next), timeMs);
+}
+
+export function studioEvaluateZoom(
+  plan: (NonNullable<ReturnType<typeof studioZoomPlan>> & { enter?: number; exit?: number }) | null,
+  timeMs: number,
+) {
   if (!plan) return { scale: 1, x: 0.5, y: 0.5, progress: 0 };
   const { start, end, ease, instant, entering, exiting, blend } = plan;
+  const enter = plan.enter ?? ease,
+    exit = plan.exit ?? ease;
   const progress =
     timeMs < start || timeMs >= end
       ? 0
       : instant
         ? 1
-        : smooth(Math.min(entering ? (timeMs - start) / ease : 1, exiting ? (end - timeMs) / ease : 1));
+        : smooth(
+            Math.min(
+              entering && enter > 0 ? (timeMs - start) / enter : 1,
+              exiting && exit > 0 ? (end - timeMs) / exit : 1,
+            ),
+          );
   const move = blend ? smooth((timeMs - start) / blend) : 1;
   const pan = smooth((timeMs - start - blend) / (end - start - blend));
   return {
@@ -448,5 +926,28 @@ export function studioZoomAt(c: StudioClip, timeMs: number, motion?: Motion, pre
     progress,
     x: plan.fromX + (plan.x - plan.fromX) * move + (plan.toX - plan.x) * pan,
     y: plan.fromY + (plan.y - plan.fromY) * move + (plan.toY - plan.y) * pan,
+  };
+}
+
+// Keep the entire lens in the screen plane. When its center has to move
+// away from an edge, keep the sampled point under the same hotspot.
+export function studioLoupeDiameter(width: number, height: number) {
+  return Math.max(2, 2 * Math.floor((Math.min(width, height) * 0.43) / 2));
+}
+
+export function studioLoupeFrame(width: number, height: number, focus: { x: number; y: number }, scale: number) {
+  const diameter = studioLoupeDiameter(width, height);
+  const axis = (fraction: number, extent: number) => {
+    const at = fraction * extent;
+    const offset = Math.max(0, Math.min(extent - diameter, at - diameter / 2));
+    return { center: (offset + diameter / 2) / extent, source: at + (offset - at) / scale };
+  };
+  const x = axis(focus.x, width),
+    y = axis(focus.y, height);
+  return {
+    x: x.center,
+    y: y.center,
+    width: diameter / width,
+    crop: { x: x.source, y: y.source, size: diameter / scale },
   };
 }

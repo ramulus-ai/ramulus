@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { CompanionRoutes, companionFsWorkspaceId, deviceProofPayload, type Receipt, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { executeCommand } from "./application/commands.ts";
+import { companionStateDir } from "./application/companion/workspace-sync.ts";
 import { createHost } from "./host.ts";
 import { createApp, markInternalRelayWebhookRequest } from "./server.ts";
 import { type ControlledAdapter, createControlledAdapter } from "./testing/controlled-adapter.ts";
@@ -62,6 +63,46 @@ describe("Stage 1 Companion Core (M1A)", () => {
 
     return { dir, host, app, agentApp, adapter, cmd, http, operatorHeaders };
   }
+
+  it("recovers directory-scoped executors from older Companion settings only for the owning Host and epoch", async () => {
+    const { host, adapter, cmd } = await setup({ adapters: [createControlledAdapter("codex")] });
+    const { repo } = host;
+    const companion = repo.primaryCompanion()!;
+    const { companionId, hostId, dataEpoch } = companion;
+    const scoped = (id: string, epoch: string, executor: string, grant: string | null = null) =>
+      `${encodeURIComponent(JSON.stringify([id, epoch, grant]))}~${encodeURIComponent(executor)}`;
+    const main = scoped(hostId, dataEpoch, "codex");
+    const worker = scoped(hostId, dataEpoch, "custom:worker", "device");
+    const foreign = scoped("other", dataEpoch, "codex");
+    const stale = scoped(hostId, "other", "codex");
+    repo.write(() => {
+      repo.db
+        .stmt(`UPDATE companions SET data = json_set(data,
+        '$.mainExec.mode', 'override', '$.mainExec.executor', ?, '$.workerExec.executor', ?)
+        WHERE companion_id = ?`)
+        .run(main, worker, companionId);
+      repo.db
+        .stmt(`UPDATE companion_defaults SET data = json_set(data,
+        '$.mainExecutor', ?, '$.workerExecutor', ?) WHERE slot = 1`)
+        .run(foreign, stale);
+    });
+    expect(repo.companion(companionId)).toMatchObject({
+      mainExec: { mode: "override", executor: "codex" },
+      workerExec: { mode: "inherit", executor: "custom:worker" },
+    });
+    expect(repo.companionDefaults()).toMatchObject({ mainExecutor: foreign, workerExecutor: stale });
+    repo.write(() => {
+      repo.saveCompanionDefaults({ ...repo.companionDefaults()!, mainExecutor: main, workerExecutor: worker });
+    });
+    expect(repo.companionDefaults()).toMatchObject({ mainExecutor: "codex", workerExecutor: "custom:worker" });
+    const sent = await cmd("companion.send", { companionId, text: "test", mode: "queue" });
+    expect(sent.status).toBe("accepted");
+    const session = await adapter.waitForSend(1);
+    expect(session.sent[0]?.text).toBe("test");
+    session.emit({ type: "text.done", key: "answer", text: "OK" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await viWaitFor(() => repo.companionTurn(sent.result!.turnId!)?.status === "completed");
+  });
 
   it("uses full Companion defaults when a legacy Host has no permission field or needs to recover its defaults", async () => {
     const { host } = await setup();
@@ -295,7 +336,7 @@ describe("Stage 1 Companion Core (M1A)", () => {
 
   it("runs dual-plane turns with raw prompt pass-through, companion.publish opId dedup + 409, immutable artifacts + ETag, silence, and missing zero-leak", async () => {
     const adapter = createControlledAdapter("claude");
-    const { host, agentApp, cmd, http } = await setup({ adapters: [adapter] });
+    const { dir, host, agentApp, cmd, http } = await setup({ adapters: [adapter] });
     const companionId = host.snapshot().primaryCompanionId!;
     const companionDir = host.companion.getCompanion(companionId)!.workspacePath;
 
@@ -329,7 +370,7 @@ describe("Stage 1 Companion Core (M1A)", () => {
     expect(existsSync(outDir)).toBe(true);
     writeFileSync(join(outDir, "report.md"), "# Health OK\nAll green.");
 
-    // Emit big tool output (>40 KiB) so trace records a ToolOutputSpill
+    // Emit big tool output (>8 KiB) so trace records a ToolOutputSpill
     session1.emit({
       type: "tool.started",
       callId: "c1",
@@ -338,14 +379,20 @@ describe("Stage 1 Companion Core (M1A)", () => {
       input: { cmd: "cat big" },
       locations: [],
     });
+    // A second call can finish while the first is still streaming.
+    const streamed = "A".repeat(8193);
+    const final = "B".repeat(50 * 1024);
+    session1.emit({ type: "tool.updated", callId: "c1", title: null, outputDelta: streamed, diffs: null });
     session1.emit({
-      type: "tool.done",
-      callId: "c1",
-      status: "completed",
-      exitCode: 0,
-      diffs: null,
-      output: "B".repeat(50 * 1024),
+      type: "tool.started",
+      callId: "c2",
+      title: "cat other",
+      toolKind: "execute",
+      input: {},
+      locations: [],
     });
+    session1.emit({ type: "tool.done", callId: "c2", status: "completed", exitCode: 0, diffs: null, output: final });
+    session1.emit({ type: "tool.done", callId: "c1", status: "completed", exitCode: 0, diffs: null, output: null });
 
     // Call companion.publish via Ramulus-Agent HTTP endpoint (produces official message)
     const opId = "op-publish-123456";
@@ -427,9 +474,16 @@ describe("Stage 1 Companion Core (M1A)", () => {
     const traceRes = await http(`/api/companions/${companionId}/turns/${turn1Id}/trace`);
     expect(traceRes.status).toBe(200);
     const traceBody = (await traceRes.json()) as {
-      entries: Array<{ type: string; text?: string; spillRelPath?: string }>;
+      entries: Array<{ type: string; callId?: string; spillRelPath?: string }>;
     };
-    expect(traceBody.entries.some((e) => e.type === "tool.done" && Boolean(e.spillRelPath))).toBe(true);
+    for (const [callId, output] of [
+      ["c1", streamed],
+      ["c2", final],
+    ] as const) {
+      const path = traceBody.entries.find((e) => e.type === "tool.done" && e.callId === callId)?.spillRelPath;
+      expect(path).toBeTruthy();
+      expect(readFileSync(join(companionStateDir(join(dir, "host"), companionId), path!), "utf8")).toBe(output);
+    }
 
     // Turn 2: warm native session reuse when runtimeRevision unchanged, chat plain-text fallback
     // (publishes final post-tool text as fallback_published while NEVER leaking reasoning/tool stdout),

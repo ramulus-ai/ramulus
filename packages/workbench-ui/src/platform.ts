@@ -5,6 +5,7 @@ import type { InspectedInvitation } from "@ramulus/client";
 import type {
   BrowserDiscoveredServer,
   CloudHostDirectoryEntry,
+  CompanionRef,
   HostBindingsDocument,
   HostInvitation,
   NotificationKind,
@@ -70,11 +71,112 @@ export interface DesktopOpenFilePayload {
   isDirectory: boolean;
 }
 
-export interface DesktopQuickEntryPayload {
+/** IDs come from the owning Workbench. Composite projects can contain checkouts on different Hosts. */
+export interface DesktopQuickEntryScope {
+  workspaceId: string;
+  projectId: string;
+  hostId: string;
+  dataEpoch?: string;
+}
+
+export interface DesktopQuickEntryPayload extends Partial<DesktopQuickEntryScope> {
   text: string;
   imageDataUrl?: string;
   target?: "new" | "companion";
+  executor?: string;
+  /** Undefined follows the Agent preference. Null explicitly selects its native default. */
+  model?: string | null;
+  effort?: string;
+  fast?: boolean;
+  companionRef?: CompanionRef;
 }
+
+/** An on-demand projection from the Workbench that owns this draft. No credentials or conversation content. */
+export interface DesktopQuickEntryCatalog {
+  workspaceId: string | null;
+  projects: {
+    id: string;
+    label: string;
+    detail: string;
+    badge: string;
+    disabledReason?: string;
+    defaultWorkspaceId: string | null;
+    workspaces: {
+      scope: DesktopQuickEntryScope;
+      label: string;
+      detail: string;
+      branch: string | null;
+      git: boolean;
+      host: string;
+      badge?: string;
+      disabledReason?: string;
+    }[];
+  }[];
+  picker?: {
+    project: string;
+    workspace: string;
+    projectSearch: string;
+    workspaceSearch: string;
+    projectCount: string;
+    unavailableWorkspace: string;
+    noWorkspaces: string;
+    agent: string;
+    model: string;
+    companion: string;
+    agentSearch: string;
+    modelSearch: string;
+    companionSearch: string;
+    clear: string;
+    ready: string;
+    count: string;
+    groups: Record<"ready" | "setup" | "more", string>;
+    switch: string;
+    defaultAt: string;
+    native: string;
+    effort: string;
+    reset: string;
+    fastOn: string;
+    fastOff: string;
+  };
+  executors: {
+    id: string;
+    label: string;
+    group?: "ready" | "setup" | "more";
+    detail?: string;
+    badge?: string;
+    partial?: boolean;
+    disabledReason?: string;
+  }[];
+  executor: string | null;
+  models: {
+    id: string;
+    label: string;
+    detail?: string;
+    badge?: string;
+    isDefault?: boolean;
+    dynamic?: boolean;
+    supportsFast?: boolean;
+    fast?: boolean;
+    efforts?: { id: string; label: string; compact: string; stop: string; tier: string; level: number }[];
+    effort?: string | null;
+    defaultEffort?: string | null;
+  }[];
+  model: string | null;
+  defaultModel: string | null;
+  companions: { ref: CompanionRef; label: string; host: string; badge?: string; portrait?: string }[];
+  companionId: string | null;
+}
+
+export type DesktopQuickEntryRequest =
+  | (Partial<DesktopQuickEntryScope> & {
+      kind: "catalog";
+      executor?: string;
+      model?: string | null;
+      hydrate?: boolean;
+      portraits?: boolean;
+    })
+  | { kind: "companionPreview" }
+  | { kind: "draft"; payload: DesktopQuickEntryPayload };
 
 export type DesktopKeepAwakeMode = "off" | "prevent_sleep" | "prevent_lock";
 export type DesktopUpdateMode = "auto" | "notify" | "manual";
@@ -90,6 +192,8 @@ export interface DesktopShellPreferences {
   keepAwakeMode?: DesktopKeepAwakeMode;
   /** Automatically restart the local Host when idle after a newer build is installed (default: true). */
   autoUpgradeLocalHost?: boolean;
+  /** Device-local choice for signed Host patches. Absent on shells without support. */
+  silentHostPatches?: boolean;
 }
 
 export interface DesktopTrayItem {
@@ -161,6 +265,13 @@ export type DesktopTrayAction =
   | { kind: "set-dnd"; preset: "off" | "30m" | "1h" | "2h" | "tomorrow" | "indefinite" }
   | { kind: "mark-all-read" };
 
+export interface DesktopUpdateReminder {
+  action: "later" | "skip";
+  channel: DesktopUpdateStatus["channel"];
+  version: string;
+  urgency: "normal" | "important";
+}
+
 export interface DesktopUpdateStatus {
   state: "idle" | "checking" | "available" | "downloading" | "downloaded" | "not_available" | "unsupported" | "error";
   currentVersion: string;
@@ -176,7 +287,9 @@ export interface DesktopUpdateStatus {
   installOnQuit?: boolean;
   message?: string | null;
   channel: "stable" | "beta" | "nightly";
-  urgency?: "normal" | "important";
+  urgency?: DesktopUpdateReminder["urgency"];
+  /** Only an explicit choice for this offer. A quiet or paused update has neither. */
+  reminder?: DesktopUpdateReminder["action"];
   releaseSummary?: string;
   /** Source SHA for the selected immutable Nightly update, when available. */
   availableBuildSha?: string;
@@ -223,6 +336,13 @@ export interface DesktopDiagnosticsExportResult {
 export interface WorkbenchDesktopShellAdapter {
   windows?: import("./windows.ts").DesktopWindows;
   getPreferences(): Promise<DesktopShellPreferences>;
+  inspectPreferences?(shortcut?: string): Promise<{
+    launchAtLogin: boolean | null;
+    quickEntryShortcut: string | null;
+    validatedShortcut: string | null;
+    defaults: DesktopShellPreferences;
+    channelLocked: boolean;
+  }>;
   setPreferences(patch: Partial<DesktopShellPreferences>): Promise<{
     prefs: DesktopShellPreferences;
     shortcutRegistered?: boolean;
@@ -239,6 +359,8 @@ export interface WorkbenchDesktopShellAdapter {
     check(): Promise<DesktopUpdateStatus>;
     download?(channel: DesktopUpdateStatus["channel"], version: string): Promise<DesktopUpdateStatus>;
     install(): Promise<boolean>;
+    setReminder?(request: DesktopUpdateReminder): Promise<DesktopUpdateStatus>;
+    /** Older Desktop builds only support skipping the current release. */
     dismiss?(): Promise<DesktopUpdateStatus>;
     onStatus(listener: (status: DesktopUpdateStatus) => void): () => void;
   };
@@ -260,6 +382,9 @@ export interface WorkbenchDesktopEventsAdapter {
   onTrayAction?: (listener: (action: DesktopTrayAction) => void) => () => void;
   onDeepLink?: (listener: (payload: DesktopDeepLinkPayload) => void) => () => void;
   onOpenFile?: (listener: (payload: DesktopOpenFilePayload) => void) => () => void;
+  onQuickEntryRequest?: (
+    listener: (request: DesktopQuickEntryRequest) => Promise<DesktopQuickEntryCatalog | boolean>,
+  ) => () => void;
   onQuickEntrySubmit?: (listener: (payload: DesktopQuickEntryPayload) => void) => () => void;
 }
 
@@ -490,6 +615,8 @@ export interface HostedWebRelease {
 
 export interface WebUpdateStatus {
   state: "idle" | "checking" | "current" | "checkFailed" | "ready" | "applying" | "applyFailed";
+  /** Identity from the waiting worker. Rebuilds can share a display version. */
+  buildId?: string;
   release?: {
     version: string;
     summary: string;
@@ -498,14 +625,17 @@ export interface WebUpdateStatus {
     revision?: string;
     hosted?: HostedWebRelease;
   };
+  /** Both Later and Skip hide the current notice. Only Skip persists across sessions. */
   deferred?: boolean;
+  skipped?: boolean;
 }
 
 export interface WebUpdates {
   getState(): WebUpdateStatus;
   subscribe(onChange: () => void): () => void;
   check(): void;
-  defer(): void;
+  defer(buildId?: string): boolean | void;
+  skip?(buildId: string): boolean;
   apply(canReload: () => boolean): void;
 }
 
@@ -524,23 +654,52 @@ export type MobileUpdateStatus = {
       source: "store" | "download";
       releaseSummary: string | null;
       deferred: boolean;
+      skipped?: boolean;
+      download?:
+        | { phase: "downloading"; bytes: number; total: number; stalled: boolean; waiting?: boolean }
+        | { phase: "ready"; name: string }
+        | { phase: "failed" | "invalid" }
+        | undefined;
     }
 );
 
 export interface MobileUpdates {
+  autoDownload?(): boolean;
+  setAutoDownload?(enabled: boolean): void;
   getState(): MobileUpdateStatus;
   subscribe(onChange: () => void): () => void;
   check(): Promise<MobileUpdateStatus>;
   defer(): void;
+  skip?(): void;
+  cancelDownload?(): Promise<void>;
+  showDownloads?(): Promise<void>;
   openWebsite(): void;
   openUpdate(): Promise<void>;
+}
+
+export interface AppMenuItemDescriptor {
+  path: number[];
+  label: string;
+  type: "normal" | "separator" | "submenu" | "checkbox" | "radio";
+  accelerator?: string;
+  enabled: boolean;
+  checked?: boolean;
+  submenu?: AppMenuItemDescriptor[];
 }
 
 export interface WindowHints {
   /** The OS draws macOS-style traffic lights inside the title bar in windowed mode. */
   trafficLights?: boolean;
-  /** The window can show the desktop through its chrome (vibrancy / Mica). */
+  /** Windows provides a live menu snapshot and resolves command IDs against the current native menu. */
+  appMenu?: {
+    getItems(): Promise<AppMenuItemDescriptor[]>;
+    runItem(path: number[]): Promise<void>;
+    showNative(): Promise<void>;
+  };
+  /** The window can show the desktop through native vibrancy. */
   translucency?: boolean;
+  /** Optional Windows system backdrop. Resolve true once the native surface is ready. */
+  setMica?: (enabled: boolean, bgColor: string) => Promise<boolean>;
   /** The title bar is a drag region for moving the window. */
   draggableTitleBar?: boolean;
   fullscreen?: FullscreenControl;
@@ -835,9 +994,9 @@ export interface CopyClientFileInput {
 }
 
 export interface WorkbenchDeviceAdapter {
-  /** Scan a QR code (e.g. Host pairing / invitation) using native camera; returns decoded string or null if cancelled. */
+  /** Scan a native QR code. Null allows web fallback. AbortError cancels and NotAllowedError reports denial. */
   scanQrCode?: () => Promise<string | null>;
-  /** Pick image(s) from native camera or photo library; avoids WKWebView detached-input drops. */
+  /** Pick native images. An empty selection cancels. NotAllowedError indicates missing permission. */
   pickMedia?: (source: "camera" | "photos") => Promise<File[]>;
   /** Open OS native share sheet for text, code, or links. */
   share?: (data: { title?: string; text?: string; url?: string }) => Promise<void>;
@@ -925,6 +1084,9 @@ export interface ComputerLiveCapsuleState {
   canSelectAgent?: boolean;
   canTalk?: boolean;
   micOpen?: boolean;
+  micPending?: boolean;
+  micMetered?: boolean;
+  captionSource?: "user" | "assistant" | "status" | "warning";
   status: ComputerLiveCapsuleStatus;
   subMode: ComputerLiveCapsuleSubMode;
   voiceLevel: number;
@@ -968,8 +1130,14 @@ export interface WorkbenchComputerLiveAdapter {
   onEmergencyStop(listener: (event: ComputerLiveEmergencyStopPayload) => void): () => void;
 }
 
+/** Only a saved file on the Desktop's own Host can be opened in place. */
+export type OpenHtmlFileInput =
+  { kind: "local"; hostId: string; workspaceId: string; path: string } | { kind: "snapshot"; html: string };
+
 export interface WorkbenchPlatform {
   kind: PlatformKind;
+  /** Direct Web only. Each author page gets its own disposable QuickJS worker. */
+  createPluginPageWorker?: () => Worker;
   /** Build channel for isolated Nightly installations. Stable and Beta retain their existing update preferences. */
   distribution?: "nightly";
   /** Full source commit associated with this client build. */
@@ -984,6 +1152,9 @@ export interface WorkbenchPlatform {
   pickFolders?: (opts?: { defaultPath?: string }) => Promise<string[]>;
   /** Opens a URL outside the Workbench (system browser). Absent → a new browser tab where possible. */
   openExternal?: (url: string) => void;
+  /** Desktop-only HTML handoff. Never pass file URLs to the web-link bridge. */
+  openHtmlFile?: (input: OpenHtmlFileInput) => Promise<boolean>;
+  magpieApp?: (action: "check" | "open") => Promise<boolean>;
   /** Opens a local OS privacy permission pane (e.g. macOS Accessibility or Screen Recording). Absent → unavailable. */
   openSystemPrivacySettings?: (pane: SystemPrivacyPane) => Promise<boolean>;
   /** Unified Desktop OS privacy & notification permissions inspection/request bridge. Absent → unavailable. */
@@ -1031,8 +1202,8 @@ export interface WorkbenchPlatform {
     pairCloudHost?(entry: CloudHostDirectoryEntry, accessToken: string, deviceName: string): Promise<string>;
     pending(): HostBindingsDocument["pending"];
     pendingRotation(): string | null;
-    resume(): Promise<string>;
-    discardPending(): Promise<void>;
+    resume(expected?: HostBindingsDocument["pending"]): Promise<string>;
+    discardPending(expected?: HostBindingsDocument["pending"]): Promise<void>;
     rotate(key: string): Promise<void>;
     storageStatus?: () => { backend: "secure" | "preferences" | "localStorage"; error: string | null };
     resetCorruptedStorage?: () => Promise<void>;
@@ -1056,6 +1227,11 @@ export interface WorkbenchPlatform {
   webUpdates?: WebUpdates;
   /** Native Mobile release check with store/download/website fallback. */
   mobileUpdates?: MobileUpdates;
+  /** Only available on native shells built for direct frontend delivery. */
+  frontendPatches?: {
+    status(): Promise<{ enabled: boolean }>;
+    setEnabled(options: { enabled: boolean }): Promise<{ enabled: boolean }>;
+  };
   /** Optional interactive browser preview mode (used on `ramulus.app` so visitors without a local Host can explore first). */
   demoMode?: {
     active: boolean;

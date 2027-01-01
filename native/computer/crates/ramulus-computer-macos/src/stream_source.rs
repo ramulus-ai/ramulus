@@ -18,15 +18,20 @@
 //!   on static scenes and 250ms lossless static sharpen / ROI crops (`capture_lossless`) work
 //!   without opening a second stream or waiting for screen damage.
 
+mod pipeline_trace;
 mod startup;
+mod unchanged;
+
+pub mod emulator;
 
 use std::ffi::c_void;
 use std::io::Cursor;
-use std::ptr::{self, NonNull};
+use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use self::pipeline_trace::PipelineTrace;
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
 use image::{
@@ -47,6 +52,7 @@ use screencapturekit::prelude::{
     SCContentFilter, SCShareableContent, SCStream, SCStreamConfiguration, SCStreamOutputType,
 };
 use screencapturekit::stream::configuration::SCCaptureResolutionType;
+use screencapturekit::CVPixelBuffer;
 use tokio::sync::{mpsc, Notify};
 
 // ── CoreFoundation / CoreVideo / CoreMedia / VideoToolbox FFI ─────────────────
@@ -107,7 +113,6 @@ extern "C" {
     static kCFTypeDictionaryValueCallBacks: c_void;
     static kCFTypeArrayCallBacks: c_void;
 
-    fn CFRetain(cf: CFTypeRef) -> CFTypeRef;
     fn CFRelease(cf: CFTypeRef);
     fn CFNumberCreate(allocator: CFAllocatorRef, the_type: isize, value_ptr: *const c_void) -> CFNumberRef;
     fn CFArrayCreate(
@@ -565,42 +570,12 @@ fn resolve_stream_blackout_regions(state: &CapturePrivacy, pb_w: u32, pb_h: u32)
     regions
 }
 
-// ── Retained CVPixelBuffer wrapper ────────────────────────────────────────────
-
-#[derive(Debug)]
-struct RetainedPixelBuffer(NonNull<c_void>);
-
-unsafe impl Send for RetainedPixelBuffer {}
-unsafe impl Sync for RetainedPixelBuffer {}
-
-impl RetainedPixelBuffer {
-    unsafe fn retain_raw(ptr: CVPixelBufferRef) -> Option<Self> {
-        let nn = NonNull::new(ptr)?;
-        CFRetain(ptr as CFTypeRef);
-        Some(Self(nn))
-    }
-
-    fn as_ptr(&self) -> CVPixelBufferRef {
-        self.0.as_ptr()
-    }
-}
-
-impl Clone for RetainedPixelBuffer {
-    fn clone(&self) -> Self {
-        unsafe { CFRetain(self.0.as_ptr() as CFTypeRef) };
-        Self(self.0)
-    }
-}
-
-impl Drop for RetainedPixelBuffer {
-    fn drop(&mut self) {
-        unsafe { CFRelease(self.0.as_ptr() as CFTypeRef) };
-    }
-}
-
 // ── VideoToolbox Encoder Session ──────────────────────────────────────────────
 
 struct PendingFrameMeta {
+    // Emulator capture reserves space before converting pixels. Desktop capture
+    // still makes its nonblocking delivery decision in the output callback.
+    output_slot: Option<mpsc::OwnedPermit<EncodedUnit>>,
     width: u16,
     height: u16,
     capture_ts_us: u64,
@@ -615,6 +590,15 @@ struct PipelineState {
     submitted: AtomicU64,
     encoded: Mutex<(u64, u64)>,
     force_idr: AtomicBool,
+    trace: Option<Arc<PipelineTrace>>,
+}
+
+impl PipelineState {
+    fn trace(&self, kind: u8, capture_ts_us: u64, value: u64) {
+        if let Some(trace) = &self.trace {
+            trace.record(kind, capture_ts_us, value);
+        }
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -738,9 +722,29 @@ impl DirtyRectTracker {
     const AA_PAD_PX: f32 = 8.0;
     const DEFAULT_MAX_ROI_AREA_RATIO: f32 = 0.45;
 
-    fn record_pixel_rects(&mut self, rects: &[(f64, f64, f64, f64)], frame_w: u32, frame_h: u32) {
+    /// A union can only grow. Once a full refresh is required, advance the
+    /// generation without reading any more rects until that refresh succeeds.
+    fn needs_regions_for_sample(&mut self) -> bool {
+        if !self.has_full_baseline
+            || self
+                .bounds
+                .is_some_and(|[_, _, w, h]| w * h > Self::DEFAULT_MAX_ROI_AREA_RATIO)
+        {
+            self.generation = self.generation.wrapping_add(1);
+            self.bounds = Some([0.0, 0.0, 1.0, 1.0]);
+            return false;
+        }
+        true
+    }
+
+    fn record_pixel_rects(
+        &mut self,
+        rects: impl IntoIterator<Item = (f64, f64, f64, f64)>,
+        frame_w: u32,
+        frame_h: u32,
+    ) {
         self.generation = self.generation.wrapping_add(1);
-        if frame_w == 0 || frame_h == 0 || rects.is_empty() {
+        if frame_w == 0 || frame_h == 0 {
             // If SCK omitted dirty-rect metadata, conservatively mark full-frame dirty
             // so we never skip refreshing a modified region.
             self.bounds = Some([0.0, 0.0, 1.0, 1.0]);
@@ -756,7 +760,7 @@ impl DirtyRectTracker {
         let mut max_y = 0.0_f32;
         let mut any = false;
 
-        for &(x, y, w, h) in rects {
+        for (x, y, w, h) in rects {
             if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
                 continue;
             }
@@ -834,6 +838,7 @@ struct VtEncoder {
     width: u32,
     height: u32,
     last_live_sample: Option<Instant>,
+    unchanged: unchanged::UnchangedFrames,
     _ctx: Box<VtCallbackCtx>,
 }
 
@@ -849,6 +854,31 @@ impl VtEncoder {
         bitrate_bps: u32,
         max_fps: u32,
         hevc_high_chroma: bool,
+        unit_tx: mpsc::Sender<EncodedUnit>,
+        pipeline: Arc<PipelineState>,
+    ) -> Result<Self> {
+        Self::new_with_speed_priority(
+            width,
+            height,
+            codec,
+            bitrate_bps,
+            max_fps,
+            hevc_high_chroma,
+            false,
+            unit_tx,
+            pipeline,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_speed_priority(
+        width: u32,
+        height: u32,
+        codec: EncodedCodec,
+        bitrate_bps: u32,
+        max_fps: u32,
+        hevc_high_chroma: bool,
+        prioritize_encoding_speed: bool,
         unit_tx: mpsc::Sender<EncodedUnit>,
         pipeline: Arc<PipelineState>,
     ) -> Result<Self> {
@@ -895,12 +925,17 @@ impl VtEncoder {
             }
 
             let _ = VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue as CFTypeRef);
-            // Keep encoding quality high on Apple Silicon hardware media engines;
-            // setting speed-over-quality softens UI text edges unnecessarily.
+            // Keep ordinary desktop streams quality-first. Emulator previews use
+            // the opt-in speed path because their 60 Hz source has no spare
+            // refresh when an encoder callback arrives near the display boundary.
             let _ = VTSessionSetProperty(
                 session,
                 kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality,
-                kCFBooleanFalse as CFTypeRef,
+                if prioritize_encoding_speed {
+                    kCFBooleanTrue as CFTypeRef
+                } else {
+                    kCFBooleanFalse as CFTypeRef
+                },
             );
             // Zero frame delay: emit frame N immediately without holding it in a
             // compression reorder window (prevents Chromium hardware VideoDecoder
@@ -1037,6 +1072,7 @@ impl VtEncoder {
             width: w as u32,
             height: h as u32,
             last_live_sample: None,
+            unchanged: Default::default(),
             _ctx: ctx,
         })
     }
@@ -1069,6 +1105,29 @@ impl VtEncoder {
         }
     }
 
+    fn encode_live(
+        &mut self,
+        sample: &WindowSample,
+        pts_us: u64,
+        duration_us: u64,
+        force_keyframe: bool,
+        meta: PendingFrameMeta,
+    ) -> Result<()> {
+        // Compare after pacing, independently for each rendition. Never drop an
+        // encoded reference picture or hide a recovery request behind a quiet scene.
+        let required = force_keyframe || meta.is_config_change;
+        if self.unchanged.skip(sample, meta.submitted_at, required)
+            && self._ctx.output.lock().unwrap_or_else(|p| p.into_inner()).recovery == EncoderOutputRecovery::Continuous
+        {
+            return Ok(());
+        }
+        let result = self.encode(sample.buffer.as_ptr(), pts_us, duration_us, force_keyframe, meta);
+        if result.is_err() {
+            self._ctx.pipeline.force_idr.store(true, Ordering::Release);
+        }
+        result
+    }
+
     fn encode(
         &self,
         pixel_buffer: CVPixelBufferRef,
@@ -1078,6 +1137,8 @@ impl VtEncoder {
         meta: PendingFrameMeta,
     ) -> Result<()> {
         self._ctx.pipeline.submitted.fetch_add(1, Ordering::Relaxed);
+        let capture_ts_us = meta.capture_ts_us;
+        self._ctx.pipeline.trace(5, capture_ts_us, 0);
         let pts = CMTime {
             value: pts_us as i64,
             timescale: 1_000_000,
@@ -1117,11 +1178,13 @@ impl VtEncoder {
             st
         };
         if status != 0 {
+            self._ctx.pipeline.trace(6, capture_ts_us, status as u32 as u64);
             unsafe {
                 drop(Box::from_raw(meta_ptr as *mut PendingFrameMeta));
             }
             return Err(anyhow!("VTCompressionSessionEncodeFrame failed: OSStatus {status}"));
         }
+        self._ctx.pipeline.trace(6, capture_ts_us, 0);
         Ok(())
     }
 
@@ -1230,7 +1293,12 @@ unsafe extern "C" fn vt_output_callback(
         None
     };
 
-    if status != 0 || sample_buffer.is_null() || output_callback_ref_con.is_null() {
+    if output_callback_ref_con.is_null() {
+        return;
+    }
+    let ctx = &*(output_callback_ref_con as *const VtCallbackCtx);
+    if status != 0 || sample_buffer.is_null() {
+        ctx.pipeline.force_idr.store(true, Ordering::Release);
         tracing::warn!(
             status,
             sample_null = sample_buffer.is_null(),
@@ -1238,11 +1306,11 @@ unsafe extern "C" fn vt_output_callback(
         );
         return;
     }
-    let ctx = &*(output_callback_ref_con as *const VtCallbackCtx);
-    let Some(meta) = meta else {
+    let Some(mut meta) = meta else {
         return;
     };
     let encode_us = meta.submitted_at.elapsed().as_micros() as u64;
+    ctx.pipeline.trace(7, meta.capture_ts_us, encode_us);
     {
         let mut encoded = ctx.pipeline.encoded.lock().unwrap_or_else(|p| p.into_inner());
         encoded.0 += 1;
@@ -1254,9 +1322,14 @@ unsafe extern "C" fn vt_output_callback(
     output.pending_config_change |= meta.is_config_change;
     // Skip Annex-B conversion when there is no room for the result. A dropped
     // encoded frame breaks the prediction chain before the stream assigns sequences.
-    let permit = match ctx.unit_tx.try_reserve() {
+    let permit = match meta
+        .output_slot
+        .take()
+        .map_or_else(|| ctx.unit_tx.clone().try_reserve_owned(), Ok)
+    {
         Ok(permit) => permit,
         Err(mpsc::error::TrySendError::Full(_)) => {
+            ctx.pipeline.trace(11, meta.capture_ts_us, 0);
             if is_keyframe || output.recovery == EncoderOutputRecovery::Continuous {
                 output.recovery = EncoderOutputRecovery::WaitingForCapacity;
             }
@@ -1282,6 +1355,7 @@ unsafe extern "C" fn vt_output_callback(
 
     let block = CMSampleBufferGetDataBuffer(sample_buffer);
     if block.is_null() {
+        ctx.pipeline.force_idr.store(true, Ordering::Release);
         tracing::warn!("VideoToolbox sample_buffer has null CMBlockBuffer");
         return;
     }
@@ -1290,6 +1364,7 @@ unsafe extern "C" fn vt_output_callback(
     let mut data_ptr: *mut u8 = ptr::null_mut();
     let ptr_st = CMBlockBufferGetDataPointer(block, 0, &mut length_at_offset, &mut total_len, &mut data_ptr);
     if ptr_st != 0 || data_ptr.is_null() || total_len == 0 {
+        ctx.pipeline.force_idr.store(true, Ordering::Release);
         tracing::warn!(
             ptr_st,
             total_len,
@@ -1313,6 +1388,7 @@ unsafe extern "C" fn vt_output_callback(
         }
         let copy_st = CMBlockBufferCopyDataBytes(block, 0, total_len, buf.as_mut_ptr());
         if copy_st != 0 {
+            ctx.pipeline.force_idr.store(true, Ordering::Release);
             tracing::warn!(copy_st, total_len, "CMBlockBufferCopyDataBytes failed");
             return;
         }
@@ -1321,6 +1397,7 @@ unsafe extern "C" fn vt_output_callback(
     };
     annex_b.reserve(total_len);
     if !avcc_to_annex_b(raw, &mut annex_b) || annex_b.is_empty() {
+        ctx.pipeline.force_idr.store(true, Ordering::Release);
         tracing::warn!(raw_len = raw.len(), "avcc_to_annex_b produced empty output");
         return;
     }
@@ -1337,6 +1414,7 @@ unsafe extern "C" fn vt_output_callback(
         geometry_epoch: meta.geometry_epoch,
         data: annex_b,
     });
+    ctx.pipeline.trace(8, meta.capture_ts_us, encode_us);
     output.recovery = EncoderOutputRecovery::Continuous;
 }
 
@@ -1441,7 +1519,7 @@ struct EncodedLosslessCrop {
 
 type RgbCropResult = (Vec<u8>, u32, u32, u32, u32, u32, u32);
 
-fn pixel_buffer_rgb(pb: RetainedPixelBuffer, roi: Option<[f32; 4]>) -> Result<RgbCropResult> {
+fn pixel_buffer_rgb(pb: CVPixelBuffer, roi: Option<[f32; 4]>) -> Result<RgbCropResult> {
     unsafe {
         let ptr = pb.as_ptr();
         let lock_err = CVPixelBufferLockBaseAddress(ptr, K_CV_PIXEL_BUFFER_LOCK_READ_ONLY);
@@ -1490,7 +1568,7 @@ fn pixel_buffer_rgb(pb: RetainedPixelBuffer, roi: Option<[f32; 4]>) -> Result<Rg
     }
 }
 
-fn encode_nv12_pixel_buffer_png(pb: RetainedPixelBuffer, roi: Option<[f32; 4]>) -> Result<EncodedLosslessCrop> {
+fn encode_nv12_pixel_buffer_png(pb: CVPixelBuffer, roi: Option<[f32; 4]>) -> Result<EncodedLosslessCrop> {
     let (rgb, crop_x, crop_y, crop_w, crop_h, full_w, full_h) = pixel_buffer_rgb(pb, roi)?;
     // Compression no longer owns a ScreenCaptureKit surface.
     let png = encode_rgb8_png_fast(&rgb, crop_w, crop_h)?;
@@ -1763,7 +1841,7 @@ fn resolve_dynamic_smooth_dimensions(config: &VideoSourceConfig, display_hz: Opt
         let pixels = u64::from(w) * u64::from(h);
         let budget = 1920u64 * 1080u64;
         if pixels > budget {
-            if config.dynamic_smooth_120 && fps > STANDARD_REFRESH_FPS {
+            if config.dynamic_smooth_120 {
                 let scale = (1920.0 / f64::from(w)).min(1080.0 / f64::from(h)).min(1.0);
                 let target_w = (((f64::from(w) * scale).round() as u32).max(2) & !1).min(w);
                 let target_h = (((f64::from(h) * scale).round() as u32).max(2) & !1).min(h);
@@ -1850,13 +1928,34 @@ fn resolve_target(target_id: &str) -> Result<ResolvedTarget> {
 }
 
 struct DeferredPacedFrame {
-    buffer: RetainedPixelBuffer,
-    pb_w: u32,
-    pb_h: u32,
+    sample: WindowSample,
     pts_us: u64,
-    capture_ts_us: u64,
     received_at: Instant,
     ready_at: Instant,
+}
+
+// The live callback and the idle flush compete for the same deadline.
+// Claim it under one lock, then release the lock before calling VideoToolbox.
+struct CaptureSchedule {
+    pacer: CapturePacer,
+    deferred: Option<DeferredPacedFrame>,
+}
+
+impl CaptureSchedule {
+    fn take_due(&mut self, now: Instant) -> std::result::Result<Option<DeferredPacedFrame>, Duration> {
+        let Some(frame) = &self.deferred else {
+            return Ok(None);
+        };
+        if frame.ready_at > now {
+            return Err(frame.ready_at - now);
+        }
+        // Charging the slot must not move last_timestamp into the future.
+        // A delayed SCK callback can still carry an earlier source timestamp.
+        if let Some(deadline) = &mut self.pacer.next_frame {
+            *deadline += self.pacer.interval;
+        }
+        Ok(self.deferred.take())
+    }
 }
 
 struct SecondaryEncoderSlot {
@@ -1867,7 +1966,7 @@ struct SecondaryEncoderSlot {
 
 #[derive(Clone)]
 struct WindowSample {
-    buffer: RetainedPixelBuffer,
+    buffer: CVPixelBuffer,
     capture_ts_us: u64,
     geometry_epoch: u32,
     blackout_gen: u64,
@@ -1875,8 +1974,7 @@ struct WindowSample {
 
 struct StreamSharedState {
     config: Mutex<VideoSourceConfig>,
-    capture_pacer: Mutex<CapturePacer>,
-    deferred_frame: Mutex<Option<DeferredPacedFrame>>,
+    schedule: Mutex<CaptureSchedule>,
     deferred_frame_changed: Notify,
     first_sample_pts_s: Mutex<Option<f64>>,
     encoder: Mutex<VtEncoder>,
@@ -1925,6 +2023,7 @@ pub struct MacVideoSource {
     target: ResolvedTarget,
     stream: Option<Arc<SCStream>>,
     owner: Option<startup::Owner>,
+    recovery: startup::Recovery,
     shared: Option<Arc<StreamSharedState>>,
     unit_rx: Option<mpsc::Receiver<EncodedUnit>>,
     observer_unit_rx: Option<mpsc::Receiver<EncodedUnit>>,
@@ -1943,6 +2042,7 @@ impl MacVideoSource {
         Self {
             target,
             owner: None,
+            recovery: startup::Recovery::default(),
             stream: None,
             shared: None,
             unit_rx: None,
@@ -1974,11 +2074,15 @@ impl MacVideoSource {
         // Keep queue_depth >= 3..6 so holding `latest_frame` + static refresh clone +
         // VideoToolbox in-flight frames never starves the IOSurface pool.
         let (interval, queue_depth) = if capture_config_fps >= STANDARD_REFRESH_FPS {
-            let depth = if u64::from(out_w) * u64::from(out_h) > 1920 * 1080 {
-                6
-            } else {
-                4
-            };
+            // At 120 Hz the encoder can retain two or more surfaces across
+            // refreshes. Reserve two additional slots for the incoming sample
+            // and the comparison surface without increasing the encoder queue.
+            let depth =
+                if capture_config_fps > STANDARD_REFRESH_FPS || u64::from(out_w) * u64::from(out_h) > 1920 * 1080 {
+                    6
+                } else {
+                    4
+                };
             (SCKTime::new(0, 1), depth)
         } else {
             (SCKTime::new(1, capture_config_fps as i32), 3)
@@ -2014,15 +2118,31 @@ impl MacVideoSource {
     }
 
     async fn configure(&mut self, config: VideoSourceConfig) -> Result<()> {
-        if self.stream.is_some() {
-            return self.reconfigure_sync(config);
-        }
+        let (expected_owner, epoch) = if let Some(owner) = &self.owner {
+            if !owner.interrupted() {
+                return self.reconfigure_sync(config);
+            }
+            if !owner.recovery_due(&self.recovery) {
+                return Err(anyhow!("screen capture is interrupted"));
+            }
+            self.recovery.begin();
+            let pid = self.shared.as_ref().and_then(|s| s.privacy.window_owner);
+            if matches!(self.target, ResolvedTarget::Window { .. }) && pid.is_none() {
+                return Err(anyhow!("missing original window owner"));
+            }
+            (pid, self.current_geometry_epoch().saturating_add(1))
+        } else {
+            (None, 1)
+        };
         let target = self.target;
         let (mut source, owner) = startup::open(
             &startup::STARTS,
             startup::START_TIMEOUT,
-            move |signal| Self::empty(target).start_sync(config, signal),
+            move |signal| Self::empty(target).start_sync(config, signal, expected_owner, epoch),
             |source| {
+                if self.owner.as_ref().is_some_and(|o| o.signal_terminated()) {
+                    return Err(anyhow!("screen capture stopped during recovery"));
+                }
                 if source.blackout_gen != blackout_generation() {
                     return Err(anyhow!("screen privacy policy changed during stream startup"));
                 }
@@ -2031,10 +2151,14 @@ impl MacVideoSource {
         )
         .await?;
         source.owner = Some(owner);
+        source.recovery = self.recovery;
         let shared = source
             .shared
             .as_ref()
             .ok_or_else(|| anyhow!("missing started capture state"))?;
+        // Retire the interrupted delegate before registering its replacement. The old
+        // worker owns teardown, even when ScreenCaptureKit never completes stop_capture.
+        drop(self.detach());
         if let (Some((id, (x, y, width, height))), Some(signal)) = (shared.privacy.display_frame, &shared.damage_signal)
         {
             let cache = Arc::clone(&shared.latest_frame);
@@ -2058,6 +2182,8 @@ impl MacVideoSource {
         mut self,
         mut config: VideoSourceConfig,
         signal: Arc<startup::StartSignal>,
+        expected_owner: Option<i64>,
+        epoch: u32,
     ) -> Result<(Self, impl FnOnce() -> Result<()>)> {
         if signal.cancelled() {
             return Err(anyhow!("stream startup cancelled"));
@@ -2102,6 +2228,9 @@ impl MacVideoSource {
                     height: wf.size.height,
                 };
                 let owner = win.owning_application().map(|app| i64::from(app.process_id()));
+                if expected_owner.is_some() && owner != expected_owner {
+                    return Err(anyhow!("window owner changed during recovery"));
+                }
                 (filter, None, Some(wb), owner)
             }
         };
@@ -2151,8 +2280,10 @@ impl MacVideoSource {
 
         let sc_cfg = Self::build_sc_config(&config, capture_config_fps, self.target);
         let shared = Arc::new(StreamSharedState {
-            capture_pacer: Mutex::new(CapturePacer::new(config.max_fps)),
-            deferred_frame: Mutex::new(None),
+            schedule: Mutex::new(CaptureSchedule {
+                pacer: CapturePacer::new(config.max_fps),
+                deferred: None,
+            }),
             deferred_frame_changed: Notify::new(),
             first_sample_pts_s: Mutex::new(None),
             config: Mutex::new(config),
@@ -2166,7 +2297,7 @@ impl MacVideoSource {
             dirty_tracker: Arc::new(Mutex::new(DirtyRectTracker::default())),
             latest_frame: Arc::new(Mutex::new(None)),
             pending_config_change: AtomicBool::new(false),
-            geometry_epoch: AtomicU32::new(1),
+            geometry_epoch: AtomicU32::new(epoch),
             audio_seq: AtomicU32::new(0),
             start_instant: Instant::now(),
             privacy: match self.target {
@@ -2194,7 +2325,7 @@ impl MacVideoSource {
             &filter,
             &sc_cfg,
             ErrorHandler::new(move |error| {
-                interrupted.interrupt();
+                interrupted.interrupt(error.stream_error_code());
                 tracing::warn!(%error, "macOS live SCStream error");
                 if let Some(sig) = &err_signal {
                     sig.fail();
@@ -2310,8 +2441,7 @@ impl MacVideoSource {
         if fps_changed {
             // The encoder must respect the new ceiling even while ScreenCaptureKit
             // is still delivering frames at the previous cadence.
-            let mut pacer = shared.capture_pacer.lock().unwrap_or_else(|p| p.into_inner());
-            *pacer = CapturePacer::new(config.max_fps);
+            shared.schedule.lock().unwrap_or_else(|p| p.into_inner()).pacer = CapturePacer::new(config.max_fps);
         }
         // Scale capture cadence both up AND down on meaningful ABR step changes
         // (e.g., stepping down to <=30 FPS saver/weaknet stops burning 120 FPS capture).
@@ -2487,46 +2617,52 @@ fn handle_sc_sample(state: &Arc<StreamSharedState>, sample: &CMSampleBuffer) {
         }
     }
 
-    // Harvest ScreenCaptureKit dirty rects once per captured frame (zero extra OS call):
-    // feeds both zero-copy automatic ROI lossless sharpening AND armed damage watchers.
-    let sc_dirty_rects: Vec<(f64, f64, f64, f64)> = sample
-        .dirty_rects()
-        .map(|rects| {
-            rects
-                .iter()
-                .map(|r| (r.origin.x, r.origin.y, r.size.width, r.size.height))
-                .collect()
-        })
-        .unwrap_or_default();
-    state
+    // SCK materializes a native array and a Rust Vec for dirty_rects(). When
+    // the next detail frame is already full size, only an armed watcher needs
+    // the attachment. Do not hold the tracker lock while crossing the FFI.
+    let needs_regions = state
         .dirty_tracker
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .record_pixel_rects(&sc_dirty_rects, pb_w, pb_h);
-
-    if let Some(sig) = state.damage_signal.as_ref().filter(|sig| sig.has_pending_arms()) {
-        if let Some(digest) = pixel_buffer_digest(raw_ptr) {
-            let dirty_rects: Vec<Region> = sc_dirty_rects
+        .needs_regions_for_sample();
+    let watcher = state.damage_signal.as_ref().filter(|sig| sig.has_pending_arms());
+    if needs_regions || watcher.is_some() {
+        let rects = sample.dirty_rects().unwrap_or_default();
+        if needs_regions {
+            let pixels = rects
                 .iter()
-                .map(|&(x, y, width, height)| Region { x, y, width, height })
-                .collect();
-
-            sig.frame(digest, (!dirty_rects.is_empty()).then_some(dirty_rects.as_slice()));
+                .map(|r| (r.origin.x, r.origin.y, r.size.width, r.size.height));
+            state
+                .dirty_tracker
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .record_pixel_rects(pixels, pb_w, pb_h);
+        }
+        if let Some(sig) = watcher {
+            if let Some(digest) = pixel_buffer_digest(raw_ptr) {
+                let regions: Vec<Region> = rects
+                    .iter()
+                    .map(|r| Region {
+                        x: r.origin.x,
+                        y: r.origin.y,
+                        width: r.size.width,
+                        height: r.size.height,
+                    })
+                    .collect();
+                sig.frame(digest, (!regions.is_empty()).then_some(regions.as_slice()));
+            }
         }
     }
 
     // Always retain the newest buffer BEFORE pacing so both lossless static refresh
     // and trailing-frame VFR flush always reflect the latest visual state.
-    let retained_latest = unsafe { RetainedPixelBuffer::retain_raw(raw_ptr) };
-    if let Some(ref latest_pb) = retained_latest {
-        let mut latest = state.latest_frame.lock().unwrap_or_else(|p| p.into_inner());
-        *latest = Some(WindowSample {
-            buffer: latest_pb.clone(),
-            capture_ts_us,
-            geometry_epoch: state.geometry_epoch.load(Ordering::Acquire),
-            blackout_gen,
-        });
-    }
+    let latest = WindowSample {
+        buffer,
+        capture_ts_us,
+        geometry_epoch: state.geometry_epoch.load(Ordering::Acquire),
+        blackout_gen,
+    };
+    *state.latest_frame.lock().unwrap_or_else(|p| p.into_inner()) = Some(latest.clone());
 
     // Derive monotonic presentation timestamp directly from ScreenCaptureKit's sample
     // timestamp (falling back to wall clock only if SCK omits a valid CMTime).
@@ -2546,8 +2682,9 @@ fn handle_sc_sample(state: &Arc<StreamSharedState>, sample: &CMSampleBuffer) {
     // Use the capture timestamp so scheduler bursts cannot bypass the ceiling.
     // When a sample is paced out, stash it as a deferred trailing frame rather than
     // discarding it permanently, so the final frame before VFR idle is always delivered.
+    let mut schedule = state.schedule.lock().unwrap_or_else(|p| p.into_inner());
     let paced_wait = sample_pts_s.and_then(|time| {
-        let mut pacer = state.capture_pacer.lock().unwrap_or_else(|p| p.into_inner());
+        let pacer = &mut schedule.pacer;
         if pacer.accepts(time) {
             None
         } else {
@@ -2559,42 +2696,37 @@ fn handle_sc_sample(state: &Arc<StreamSharedState>, sample: &CMSampleBuffer) {
         }
     });
     if let Some(wait) = paced_wait {
-        if let Some(pb) = retained_latest {
-            let mut deferred = state.deferred_frame.lock().unwrap_or_else(|p| p.into_inner());
-            // Give the next regularly paced sample a chance to replace this one.
-            let ready_at = received_at + wait + TRAILING_FRAME_GRACE;
-            let wake = deferred.as_ref().is_none_or(|frame| ready_at < frame.ready_at);
-            *deferred = Some(DeferredPacedFrame {
-                buffer: pb,
-                pb_w,
-                pb_h,
-                pts_us,
-                capture_ts_us,
-                received_at,
-                ready_at,
-            });
-            drop(deferred);
-            if wake {
-                state.deferred_frame_changed.notify_one();
-            }
+        // Give the next regularly paced sample a chance to replace this one.
+        let ready_at = received_at + wait + TRAILING_FRAME_GRACE;
+        let wake = schedule.deferred.as_ref().is_none_or(|frame| ready_at < frame.ready_at);
+        schedule.deferred = Some(DeferredPacedFrame {
+            sample: latest,
+            pts_us,
+            received_at,
+            ready_at,
+        });
+        drop(schedule);
+        if wake {
+            state.deferred_frame_changed.notify_one();
         }
         return;
     }
     // This frame is being encoded now, superseding any earlier deferred trailing frame.
-    state.deferred_frame.lock().unwrap_or_else(|p| p.into_inner()).take();
+    schedule.deferred = None;
+    drop(schedule);
 
-    submit_buffer_to_encoder(state, raw_ptr, pb_w, pb_h, pts_us, capture_ts_us, received_at);
+    submit_buffer_to_encoder(state, latest, pts_us, received_at);
 }
 
 fn submit_buffer_to_encoder(
     state: &Arc<StreamSharedState>,
-    raw_ptr: CVPixelBufferRef,
-    pb_w: u32,
-    pb_h: u32,
+    mut sample: WindowSample,
     pts_us: u64,
-    capture_ts_us: u64,
     received_at: Instant,
 ) {
+    let pb_w = sample.buffer.width() as u32;
+    let pb_h = sample.buffer.height() as u32;
+    let capture_ts_us = sample.capture_ts_us;
     let max_fps = state
         .config
         .lock()
@@ -2605,7 +2737,10 @@ fn submit_buffer_to_encoder(
 
     let mut enc = state.encoder.lock().unwrap_or_else(|p| p.into_inner());
     // The trailing-frame worker can acquire the encoder after a newer live sample.
-    if enc.last_live_sample.is_some_and(|latest| received_at <= latest) {
+    if enc.last_live_sample.is_some_and(|latest| received_at <= latest)
+        || sample.blackout_gen != blackout_generation()
+        || sample.geometry_epoch != state.geometry_epoch.load(Ordering::Acquire)
+    {
         return;
     }
     let force_kf = state.pipeline.force_idr.swap(false, Ordering::AcqRel);
@@ -2634,8 +2769,9 @@ fn submit_buffer_to_encoder(
     }
     enc.last_live_sample = Some(received_at);
     let epoch = state.geometry_epoch.load(Ordering::Acquire);
-    if let Err(err) = enc.encode(
-        raw_ptr,
+    sample.geometry_epoch = epoch;
+    if let Err(err) = enc.encode_live(
+        &sample,
         pts_us,
         duration_us,
         force_kf,
@@ -2645,6 +2781,7 @@ fn submit_buffer_to_encoder(
             capture_ts_us,
             geometry_epoch: epoch,
             is_config_change,
+            output_slot: None,
             submitted_at: Instant::now(),
         },
     ) {
@@ -2654,22 +2791,28 @@ fn submit_buffer_to_encoder(
 
     // Feed the exact same single-capture CVPixelBuffer into the optional secondary observer encoder
     // (VideoToolbox hardware scales it natively with zero second OS capture).
+    submit_observer(state, &sample, pts_us, force_kf, capture_ts_us);
+}
+
+fn submit_observer(state: &StreamSharedState, sample: &WindowSample, pts_us: u64, force_kf: bool, capture_ts_us: u64) {
     if let Ok(mut sec_guard) = state.secondary_encoder.try_lock() {
         if let Some(slot) = sec_guard.as_mut() {
             let pts_s = pts_us as f64 / 1_000_000.0;
-            if slot.pacer.accepts(pts_s) {
+            if slot.pacer.accepts(pts_s) || force_kf {
+                let observer_idr = slot.encoder._ctx.pipeline.force_idr.swap(false, Ordering::AcqRel);
                 let obs_dur_us = 1_000_000u64 / u64::from(slot.spec.max_fps.clamp(1, 120));
-                let _ = slot.encoder.encode(
-                    raw_ptr,
+                let _ = slot.encoder.encode_live(
+                    sample,
                     pts_us,
                     obs_dur_us,
-                    force_kf,
+                    force_kf || observer_idr,
                     PendingFrameMeta {
                         width: slot.spec.width.min(u16::MAX as u32) as u16,
                         height: slot.spec.height.min(u16::MAX as u32) as u16,
                         capture_ts_us,
-                        geometry_epoch: epoch,
+                        geometry_epoch: sample.geometry_epoch,
                         is_config_change: false,
+                        output_slot: None,
                         submitted_at: Instant::now(),
                     },
                 );
@@ -2886,6 +3029,10 @@ impl NativeVideoSource for MacVideoSource {
         self.configure(config).await
     }
 
+    fn recovery_due(&self) -> bool {
+        self.owner.as_ref().is_some_and(|o| o.recovery_due(&self.recovery))
+    }
+
     async fn next_unit(&mut self, timeout: Duration) -> Result<Option<EncodedUnit>> {
         // Dynamically refresh SCContentFilter when privacy blackout policy changes
         // on a running display capture so newly blocked apps vanish immediately.
@@ -2914,27 +3061,12 @@ impl NativeVideoSource for MacVideoSource {
         if let Some(shared) = &self.shared {
             // 1. Flush any trailing frame paced out before VFR idle so the final
             //    visual update (keystroke, hover, scroll stop) is never dropped.
-            let deferred_action = {
-                let mut guard = shared.deferred_frame.lock().unwrap_or_else(|p| p.into_inner());
-                match guard.as_ref() {
-                    Some(df) if df.ready_at <= now => Ok(guard.take()),
-                    Some(df) => Err(df.ready_at.saturating_duration_since(now)),
-                    None => Ok(None),
-                }
-            };
+            let deferred_action = shared.schedule.lock().unwrap_or_else(|p| p.into_inner()).take_due(now);
             match deferred_action {
                 Ok(Some(df)) => {
                     let shared_clone = Arc::clone(shared);
                     let _ = tokio::task::spawn_blocking(move || {
-                        submit_buffer_to_encoder(
-                            &shared_clone,
-                            df.buffer.as_ptr(),
-                            df.pb_w,
-                            df.pb_h,
-                            df.pts_us,
-                            df.capture_ts_us,
-                            df.received_at,
-                        );
+                        submit_buffer_to_encoder(&shared_clone, df.sample, df.pts_us, df.received_at);
                     })
                     .await;
                 }
@@ -3170,7 +3302,7 @@ impl NativeVideoSource for MacVideoSource {
 ///   first and fall back to the retained buffer only if OS screenshot fails.
 fn capture_original_bgra_or_latest_lossless(
     target: ResolvedTarget,
-    latest: Option<RetainedPixelBuffer>,
+    latest: Option<CVPixelBuffer>,
     roi: Option<[f32; 4]>,
     capture_ts_us: u64,
     epoch: u32,
@@ -3223,12 +3355,7 @@ fn capture_original_bgra_or_latest_lossless(
     Err(anyhow!("failed to capture original BGRA or retained lossless frame"))
 }
 
-fn lossless_unit(
-    pb: RetainedPixelBuffer,
-    roi: Option<[f32; 4]>,
-    capture_ts_us: u64,
-    epoch: u32,
-) -> Result<EncodedUnit> {
+fn lossless_unit(pb: CVPixelBuffer, roi: Option<[f32; 4]>, capture_ts_us: u64, epoch: u32) -> Result<EncodedUnit> {
     let started = Instant::now();
     let crop = encode_nv12_pixel_buffer_png(pb, roi)?;
     let data = if roi.is_some() {
@@ -3257,13 +3384,9 @@ fn lossless_unit(
 }
 
 fn encode_cached_keyframe(shared: &StreamSharedState) {
-    let latest = shared
-        .latest_frame
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_ref()
-        .map(|sample| sample.buffer.clone());
-    let Some(pb) = latest else { return };
+    let latest = shared.latest_frame.lock().unwrap_or_else(|p| p.into_inner()).clone();
+    let Some(sample) = latest else { return };
+    let pb = &sample.buffer;
     let max_fps = shared
         .config
         .lock()
@@ -3271,30 +3394,38 @@ fn encode_cached_keyframe(shared: &StreamSharedState) {
         .max_fps
         .clamp(1, 120);
     let duration_us = 1_000_000u64 / u64::from(max_fps);
-    let enc = shared.encoder.lock().unwrap_or_else(|p| p.into_inner());
-    let pb_w = unsafe { CVPixelBufferGetWidth(pb.as_ptr()) } as u32;
-    let pb_h = unsafe { CVPixelBufferGetHeight(pb.as_ptr()) } as u32;
-    if (pb_w, pb_h) != (enc.width, enc.height) {
+    let mut enc = shared.encoder.lock().unwrap_or_else(|p| p.into_inner());
+    let pb_w = pb.width() as u32;
+    let pb_h = pb.height() as u32;
+    if (pb_w, pb_h) != (enc.width, enc.height)
+        || sample.blackout_gen != blackout_generation()
+        || sample.geometry_epoch != shared.geometry_epoch.load(Ordering::Acquire)
+    {
         return;
     }
     if !shared.pipeline.force_idr.swap(false, Ordering::AcqRel) {
         return;
     }
-    let _ = enc.encode(
-        pb.as_ptr(),
-        shared.start_instant.elapsed().as_micros() as u64,
+    let pts_us = shared.start_instant.elapsed().as_micros() as u64;
+    let capture_ts_us = monotonic_now_us();
+    let _ = enc.encode_live(
+        &sample,
+        pts_us,
         duration_us,
         true,
         PendingFrameMeta {
             width: pb_w.max(2).min(u16::MAX as u32) as u16,
             height: pb_h.max(2).min(u16::MAX as u32) as u16,
-            capture_ts_us: monotonic_now_us(),
-            geometry_epoch: shared.geometry_epoch.load(Ordering::Acquire),
+            capture_ts_us,
+            geometry_epoch: sample.geometry_epoch,
             is_config_change: false,
+            output_slot: None,
             submitted_at: Instant::now(),
         },
     );
     enc.flush();
+    drop(enc);
+    submit_observer(shared, &sample, pts_us, true, capture_ts_us);
 }
 
 impl Drop for MacVideoSource {
@@ -3320,7 +3451,6 @@ pub fn video_source_factory() -> Arc<dyn VideoSourceFactory> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use screencapturekit::CVPixelBuffer;
 
     #[test]
     fn encoding_rate_respects_display_refresh_and_h264_frame_size() {
@@ -3338,6 +3468,41 @@ mod tests {
         assert_eq!(bounded_video_fps(&config, Some(120.0)), 120);
         config.max_fps = 15;
         assert_eq!(bounded_video_fps(&config, None), 15);
+    }
+
+    #[test]
+    fn trailing_frame_and_late_capture_share_a_single_deadline() {
+        let buffer = CVPixelBuffer::create(64, 64, K_CV_PIXEL_FORMAT_420F).unwrap();
+        for fps in [30, 60, 90, 120] {
+            let mut schedule = CaptureSchedule {
+                pacer: CapturePacer::new(fps),
+                deferred: None,
+            };
+            let dt = schedule.pacer.interval();
+            let now = Instant::now();
+            let ready_at = now + Duration::from_secs_f64(dt);
+            assert!(schedule.pacer.accepts(0.0));
+            assert!(!schedule.pacer.accepts(0.5 * dt));
+            schedule.deferred = Some(DeferredPacedFrame {
+                sample: WindowSample {
+                    buffer: buffer.clone(),
+                    capture_ts_us: 0,
+                    geometry_epoch: 0,
+                    blackout_gen: 0,
+                },
+                pts_us: 11,
+                received_at: now,
+                ready_at,
+            });
+            assert_eq!(schedule.take_due(now).err(), Some(ready_at - now));
+            assert_eq!(schedule.pacer.next_deadline(), Some(dt));
+            assert_eq!(schedule.take_due(ready_at).unwrap().unwrap().pts_us, 11);
+            assert!(schedule.take_due(ready_at).unwrap().is_none());
+            assert!(!schedule.pacer.accepts(0.9 * dt));
+            assert!(!schedule.pacer.accepts(dt));
+            assert!(schedule.pacer.accepts(2.0 * dt));
+            assert!(schedule.pacer.accepts(0.0));
+        }
     }
 
     #[test]
@@ -3398,6 +3563,7 @@ mod tests {
                         capture_ts_us: 16_667,
                         geometry_epoch: 1,
                         is_config_change: false,
+                        output_slot: None,
                         submitted_at: Instant::now(),
                     },
                 )
@@ -3441,6 +3607,7 @@ mod tests {
                         capture_ts_us: timestamp,
                         geometry_epoch: 1,
                         is_config_change,
+                        output_slot: None,
                         submitted_at: Instant::now(),
                     },
                 )
@@ -3481,7 +3648,7 @@ mod tests {
                     slice.fill(128);
                 }
             }
-            let retained = unsafe { RetainedPixelBuffer::retain_raw(pb.as_ptr()).unwrap() };
+            let retained = pb.clone();
             let full = encode_nv12_pixel_buffer_png(retained.clone(), None).unwrap();
             assert_eq!(
                 (
@@ -3575,6 +3742,23 @@ mod tests {
         assert_eq!(w % 2, 0);
         assert_eq!(h % 2, 0);
         assert_eq!((w, h), (1728, 1080));
+        // Display feedback and congestion should only update the pacing.
+        for max_fps in [90, 60, 50] {
+            let capped = VideoSourceConfig {
+                max_fps,
+                ..h264_smooth.clone()
+            };
+            assert_eq!(resolve_dynamic_smooth_dimensions(&capped, Some(120.0)), (w, h, max_fps));
+        }
+        let normal = VideoSourceConfig {
+            max_fps: 60,
+            dynamic_smooth_120: false,
+            ..h264_smooth
+        };
+        assert_eq!(
+            resolve_dynamic_smooth_dimensions(&normal, Some(120.0)),
+            (2880, 1800, 60)
+        );
 
         let hevc_smooth = VideoSourceConfig {
             width: 2880,
@@ -3698,25 +3882,46 @@ mod tests {
     }
 
     #[test]
+    fn full_detail_refresh_skips_region_reads_without_acknowledging_new_damage() {
+        let mut tracker = DirtyRectTracker::default();
+        assert!(!tracker.needs_regions_for_sample());
+        let (first, _) = tracker.snapshot_for_static_refresh(DirtyRectTracker::DEFAULT_MAX_ROI_AREA_RATIO);
+        assert!(!tracker.needs_regions_for_sample());
+        tracker.acknowledge_captured(first, true);
+        assert!(!tracker.has_full_baseline);
+        tracker.acknowledge_captured(tracker.generation, true);
+        assert!(tracker.needs_regions_for_sample());
+        tracker.record_pixel_rects([(0., 0., 900., 900.)], 1000, 1000);
+        let old = tracker.generation;
+        assert!(!tracker.needs_regions_for_sample());
+        tracker.acknowledge_captured(old, true);
+        assert!(!tracker.needs_regions_for_sample());
+        tracker.acknowledge_captured(tracker.generation, true);
+        assert!(tracker.needs_regions_for_sample());
+        tracker.record_pixel_rects([], 1000, 1000);
+        assert!(!tracker.needs_regions_for_sample());
+    }
+
+    #[test]
     fn dirty_rect_tracker_unions_pads_falls_back_on_large_area_and_handles_in_flight_generation() {
         let mut tr = DirtyRectTracker::default();
         // Before the first full crisp baseline is delivered, static refresh must be full-frame.
-        tr.record_pixel_rects(&[(100.0, 200.0, 200.0, 40.0)], 1920, 1080);
+        tr.record_pixel_rects([(100.0, 200.0, 200.0, 40.0)], 1920, 1080);
         let (gen0, roi0) = tr.snapshot_for_static_refresh(DirtyRectTracker::DEFAULT_MAX_ROI_AREA_RATIO);
         assert!(roi0.is_none(), "initial baseline refresh must cover the entire frame");
         tr.acknowledge_captured(gen0, true);
         assert!(tr.has_full_baseline);
 
         // Two small typing dirty rects union into a compact normalized ROI with 8px AA padding.
-        tr.record_pixel_rects(&[(400.0, 500.0, 120.0, 28.0)], 1920, 1080);
-        tr.record_pixel_rects(&[(510.0, 500.0, 90.0, 32.0)], 1920, 1080);
+        tr.record_pixel_rects([(400.0, 500.0, 120.0, 28.0)], 1920, 1080);
+        tr.record_pixel_rects([(510.0, 500.0, 90.0, 32.0)], 1920, 1080);
         let (gen1, roi1) = tr.snapshot_for_static_refresh(DirtyRectTracker::DEFAULT_MAX_ROI_AREA_RATIO);
         let [rx, ry, rw, rh] = roi1.expect("compact dirty region must produce automatic ROI");
         assert!(rx < 400.0 / 1920.0 && ry < 500.0 / 1080.0);
         assert!(rw * rh < 0.05);
 
         // Simulate a new frame arriving while the ROI PNG was encoding: stale ack must NOT wipe new dirt.
-        tr.record_pixel_rects(&[(800.0, 700.0, 100.0, 30.0)], 1920, 1080);
+        tr.record_pixel_rects([(800.0, 700.0, 100.0, 30.0)], 1920, 1080);
         tr.acknowledge_captured(gen1, false);
         let (gen2, roi2) = tr.snapshot_for_static_refresh(DirtyRectTracker::DEFAULT_MAX_ROI_AREA_RATIO);
         let [rx2, ry2, rw2, rh2] = roi2.expect("in-flight dirty region must remain intact for next settle");
@@ -3726,7 +3931,7 @@ mod tests {
         assert!(tr.bounds.is_none());
 
         // Large scroll (>45% frame area) falls back cleanly to full-frame lossless refresh.
-        tr.record_pixel_rects(&[(0.0, 0.0, 1600.0, 900.0)], 1920, 1080);
+        tr.record_pixel_rects([(0.0, 0.0, 1600.0, 900.0)], 1920, 1080);
         let (_, roi_large) = tr.snapshot_for_static_refresh(DirtyRectTracker::DEFAULT_MAX_ROI_AREA_RATIO);
         assert!(roi_large.is_none(), "large dirty area should fall back to full-frame");
 
@@ -3750,7 +3955,7 @@ mod tests {
                 }
             }
         }
-        let retained = unsafe { RetainedPixelBuffer::retain_raw(pb.as_ptr()).unwrap() };
+        let retained = pb.clone();
 
         let t_full = Instant::now();
         let full_unit = lossless_unit(retained.clone(), None, 1000, 1).unwrap();
@@ -3763,7 +3968,7 @@ mod tests {
             has_full_baseline: true,
             ..DirtyRectTracker::default()
         };
-        tr.record_pixel_rects(&[(400.0, 520.0, 320.0, 48.0)], 1920, 1080);
+        tr.record_pixel_rects([(400.0, 520.0, 320.0, 48.0)], 1920, 1080);
         let (_, roi) = tr.snapshot_for_static_refresh(DirtyRectTracker::DEFAULT_MAX_ROI_AREA_RATIO);
         let roi = roi.expect("typing dirty rect must resolve to compact ROI");
 
@@ -3835,6 +4040,7 @@ mod tests {
                     capture_ts_us: 16_667,
                     geometry_epoch: 1,
                     is_config_change: false,
+                    output_slot: None,
                     submitted_at: Instant::now(),
                 },
             )

@@ -7,10 +7,10 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
-import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
+import { type WebUpdateStatus, type WorkbenchPlatform, webPlatform } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
-import { hasWebUpdateAttention, UpdateNotice } from "../shell/UpdateNotice.tsx";
+import { hasMobileUpdateAttention, hasWebUpdateAttention, UpdateNotice } from "../shell/UpdateNotice.tsx";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
@@ -102,18 +102,70 @@ describe("AboutPage official cross-links", () => {
       openUpdate,
       openWebsite: vi.fn(),
       defer: vi.fn(),
+      skip: vi.fn(),
     };
     render(<AboutHarness locale="zh-CN" platform={{ ...webPlatform(), kind: "mobile", mobileUpdates }} />);
 
     expect(screen.getByText("v1.2.3")).toBeTruthy();
     expect(screen.getByText("v1.2.4")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "跳过此版本" }));
+    expect(mobileUpdates.skip).toHaveBeenCalledOnce();
+    expect(mobileUpdates.defer).not.toHaveBeenCalled();
+    expect(hasMobileUpdateAttention({ ...state, deferred: true, skipped: true })).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "下载" }));
     expect(openUpdate).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "官网下载页" }));
     expect(mobileUpdates.openWebsite).toHaveBeenCalledOnce();
   });
 
-  it("keeps the official download fallback available when Mobile manifest checking fails", () => {
+  it("keeps a paused APK cancellable and separates installation from viewing the saved file", async () => {
+    const state = {
+      state: "available" as const,
+      currentVersion: "1.2.3-nightly.7",
+      availableVersion: "1.2.3-nightly.8",
+      channel: "nightly" as const,
+      source: "download" as const,
+      releaseSummary: null,
+      deferred: false,
+    };
+    const running = {
+      ...state,
+      download: { phase: "downloading" as const, bytes: 100, total: 100, stalled: false, waiting: true },
+    };
+    const mobileUpdates = {
+      getState: () => running,
+      subscribe: () => () => {},
+      check: vi.fn(async () => state),
+      openUpdate: vi.fn(async () => {}),
+      openWebsite: vi.fn(),
+      cancelDownload: vi.fn(async () => {}),
+      showDownloads: vi.fn(async () => {}),
+      defer: vi.fn(),
+    };
+    const view = render(<AboutHarness locale="zh-CN" platform={{ ...webPlatform(), kind: "mobile", mobileUpdates }} />);
+    expect(screen.getByRole("progressbar").getAttribute("aria-valuenow")).toBe("99");
+    expect(screen.getByText("系统将在稍后自动重试。")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "安装更新" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "取消" }));
+    expect(mobileUpdates.cancelDownload).toHaveBeenCalledOnce();
+    const ready = { ...state, download: { phase: "ready" as const, name: "update.apk" } };
+    view.rerender(
+      <AboutHarness
+        locale="zh-CN"
+        platform={{ ...webPlatform(), kind: "mobile", mobileUpdates: { ...mobileUpdates, getState: () => ready } }}
+      />,
+    );
+    expect(screen.getByText(/update\.apk/)).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "打开下载目录" }));
+    expect(mobileUpdates.showDownloads).toHaveBeenCalledOnce();
+    expect(mobileUpdates.openUpdate).not.toHaveBeenCalled();
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "安装更新" }));
+    });
+    expect(mobileUpdates.openUpdate).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the system downloads and website available when the manifest check fails", () => {
     const openUpdate = vi.fn(async () => {});
     const state = {
       state: "error" as const,
@@ -127,10 +179,13 @@ describe("AboutPage official cross-links", () => {
       check: vi.fn(async () => state),
       openUpdate,
       openWebsite: vi.fn(),
+      showDownloads: vi.fn(async () => {}),
       defer: vi.fn(),
     };
     render(<AboutHarness locale="zh-CN" platform={{ ...webPlatform(), kind: "mobile", mobileUpdates }} />);
 
+    fireEvent.click(screen.getByRole("button", { name: "打开下载目录" }));
+    expect(mobileUpdates.showDownloads).toHaveBeenCalledOnce();
     fireEvent.click(screen.getByRole("button", { name: "官网下载页" }));
     expect(mobileUpdates.openWebsite).toHaveBeenCalledOnce();
     expect(screen.getByRole("button", { name: "重试" })).toBeTruthy();
@@ -155,6 +210,7 @@ describe("AboutPage official cross-links", () => {
     };
     const status = {
       state: "ready" as const,
+      buildId: "quiet-web",
       release: { version: hosted.version, summary: "Pending change", important: false, hosted },
     };
     const webUpdates = {
@@ -162,12 +218,14 @@ describe("AboutPage official cross-links", () => {
       subscribe: () => () => {},
       check: vi.fn(),
       defer: vi.fn(),
+      skip: vi.fn(),
       apply: vi.fn(),
     };
     render(<AboutHarness locale="zh-CN" platform={{ ...webPlatform(), openExternal, webRelease, webUpdates }} />);
     expect(screen.getByText("v2026.12.12.1")).toBeTruthy();
     expect(screen.getByText(/ · aaaaaaaa$/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: translate(createI18n("zh-CN"), "updater.later") })).toBeNull();
+    expect(screen.queryByRole("button", { name: "跳过此版本" })).toBeNull();
     expect(screen.getByText("v2026.12.13.1")).toBeTruthy();
     expect(screen.getByText("新版本的改进")).toBeTruthy();
     const t = (key: "wb.viewChanges" | "about.changelogOpen") => translate(createI18n("zh-CN"), key);
@@ -218,6 +276,68 @@ describe("AboutPage official cross-links", () => {
     expect(details?.contains(screen.getByText("New shortcut"))).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
     expect(webUpdates.apply).toHaveBeenCalledOnce();
+  });
+
+  it("lets a Web user pause, skip and manually refresh the same build in Settings", () => {
+    let status: WebUpdateStatus = {
+      state: "ready",
+      buildId: "new-shell",
+      release: { version: "1.2.3", summary: "Review changes", important: false },
+    };
+    const listeners = new Set<() => void>();
+    const choose = (skipped: boolean) => {
+      status = { ...status, deferred: true, skipped };
+      for (const listener of listeners) listener();
+      return true;
+    };
+    const webUpdates = {
+      getState: () => status,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      check: vi.fn(),
+      defer: vi.fn(() => choose(false)),
+      skip: vi.fn(() => choose(true)),
+      apply: vi.fn(),
+    };
+    render(<AboutHarness locale="en" platform={{ ...webPlatform(), webUpdates }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Later" }));
+    expect(webUpdates.defer).toHaveBeenCalledWith("new-shell");
+    expect(screen.getByText("Reminders paused until you close this tab or window")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Later" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Skip this version" }));
+    expect(webUpdates.skip).toHaveBeenCalledWith("new-shell");
+    expect(screen.getByText("Reminders off for this release")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Skip this version" })).toBeNull();
+    expect(webUpdates.apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    expect(webUpdates.apply).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a floating Web update actionable if the browser cannot save the skip", () => {
+    const status = {
+      state: "ready" as const,
+      buildId: "first",
+      release: { version: "1.2.3", summary: "Review changes", important: true },
+    };
+    const webUpdates = {
+      getState: () => status,
+      subscribe: () => () => {},
+      check: vi.fn(),
+      defer: vi.fn(),
+      skip: vi.fn(() => false),
+      apply: vi.fn(),
+    };
+    render(<AboutHarness locale="zh-CN" floating platform={{ ...webPlatform(), webUpdates }} />);
+    fireEvent.click(screen.getByRole("button", { name: "跳过此版本" }));
+    expect(webUpdates.skip).toHaveBeenCalledWith("first");
+    expect(screen.getByText("未能保存提醒设置，请重试。")).toBeTruthy();
+    expect(screen.queryByText("已关闭此版本提醒")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "稍后" }));
+    expect(webUpdates.defer).toHaveBeenCalledWith("first");
+    expect(screen.getByText("关闭此标签页或窗口前不再提醒此版本")).toBeTruthy();
+    expect(webUpdates.apply).not.toHaveBeenCalled();
   });
 
   it("keeps a deferred release actionable and opens the notes for the waiting build", () => {
@@ -320,6 +440,8 @@ describe("AboutPage official cross-links", () => {
     expect(await screen.findByText(/v0\.1\.3-nightly\.8/)).toBeTruthy();
     expect(screen.getByText("a".repeat(40))).toBeTruthy();
     expect(screen.getByText("Improve Nightly pairing")).toBeTruthy();
+    expect(screen.getByText(/Install ramulus-nightly & ramulus-computer-nightly/)).toBeTruthy();
+    expect(screen.getByText(/from any browser at nightly\.ramulus\.app/)).toBeTruthy();
     expect(screen.getByText(/UTC/)).toBeTruthy();
     expect(screen.getByText(/This Host does not report compatibility details yet/)).toBeTruthy();
     const nightlyInstaller = await screen.findByRole("button", { name: "Ramulus Nightly" });
@@ -379,4 +501,46 @@ describe("AboutPage official cross-links", () => {
       slot.remove();
     }
   });
+});
+
+it("lets a Nightly APK user opt out of background downloads", () => {
+  const state = { state: "current" as const, currentVersion: "1.0.0-nightly.3", channel: "nightly" as const };
+  const mobileUpdates = {
+    getState: () => state,
+    subscribe: () => () => {},
+    autoDownload: () => true,
+    setAutoDownload: vi.fn(),
+    check: vi.fn(),
+    openUpdate: vi.fn(),
+    openWebsite: vi.fn(),
+    defer: vi.fn(),
+  };
+  render(
+    <AboutHarness
+      locale="zh-CN"
+      platform={{ ...webPlatform(), kind: "mobile", distribution: "nightly", mobileUpdates }}
+    />,
+  );
+  expect(screen.getByText(/非计费网络/)).toBeTruthy();
+  fireEvent.click(screen.getByText("有更新时提醒"));
+  expect(mobileUpdates.setAutoDownload).toHaveBeenCalledWith(false);
+});
+
+it("persists direct interface patch preferences separately from APK downloads", async () => {
+  const frontendPatches = {
+    status: vi.fn(async () => ({ enabled: true })),
+    setEnabled: vi.fn(async ({ enabled }: { enabled: boolean }) => ({ enabled })),
+  };
+  render(<AboutHarness locale="zh-CN" platform={{ ...webPlatform(), kind: "mobile", frontendPatches }} />);
+  const option = await screen.findByRole("switch", { name: "自动更新界面" });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(option.getAttribute("aria-checked")).toBe("true");
+  await act(async () => {
+    fireEvent.click(option);
+  });
+  expect(frontendPatches.setEnabled).toHaveBeenCalledWith({ enabled: false });
+  expect(option.getAttribute("aria-checked")).toBe("false");
+  expect(screen.queryByText("有更新时提醒")).toBeNull();
 });

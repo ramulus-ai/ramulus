@@ -20,7 +20,7 @@ import { CodeBlock } from "./CodeBlock.tsx";
 import { ImageLightboxProvider, type LightboxImageItem, useImageLightbox } from "./ImageLightbox.tsx";
 import { ImageStage } from "./ImageStage.tsx";
 import {
-  applyStaticHtmlCsp,
+  applyPreviewHtmlCsp,
   InlineHtmlCard,
   sanitizeUntrustedSvg,
   shouldDefaultHtmlPreview,
@@ -313,12 +313,13 @@ describe("Step 6 rich rendering primitives", () => {
     expect(container.querySelector(".md-alert.is-warning")).not.toBeNull();
     expect(container.querySelector(".rich-table table thead th")).not.toBeNull();
     const scroll = container.querySelector<HTMLElement>(".rich-table-scroll")!;
+    const body = scroll.querySelector("tbody")!;
     scroll.scrollTop = 25;
     fireEvent.scroll(scroll);
-    expect(scroll.hasAttribute("data-scrolled-y")).toBe(true);
+    expect(body.style.clipPath).toBe("inset(25px 0 0)");
     scroll.scrollTop = 0;
     fireEvent.scroll(scroll);
-    expect(scroll.hasAttribute("data-scrolled-y")).toBe(false);
+    expect(body.style.clipPath).toBe("");
     const table = container.querySelector(".rich-table table");
     expect(table?.textContent).toContain("联系人");
     expect(table?.querySelector('a[href="mailto:hello@example.org"]')).not.toBeNull();
@@ -329,6 +330,38 @@ describe("Step 6 rich rendering primitives", () => {
     expect(onOpenFile).toHaveBeenCalledWith("src/runtime/loop.ts", 42);
     fireEvent.click(fileRefs[1]!);
     expect(onOpenFile).toHaveBeenCalledWith("src/ui/app.ts", 19);
+  });
+
+  it("tracks RichTable column count and horizontal scroll edge fades across wide tables", () => {
+    const md = [
+      "| 检查项 | Nightly | Stable | 结论 |",
+      "| --- | --- | --- | --- |",
+      "| `/invite` & `/pair` | `HTTP 200` | `HTTP 200` | 正常 |",
+      "| `/device` | `HTTP 404` | `HTTP 200` | 缺白名单 |",
+    ].join("\n");
+    const { container } = render(wrap(<Markdown text={md} />));
+    const card = container.querySelector<HTMLElement>(".rich-table")!;
+    const frame = container.querySelector<HTMLElement>(".rich-table-frame")!;
+    const scroll = container.querySelector<HTMLElement>(".rich-table-scroll")!;
+    expect(card.dataset.cols).toBe("4");
+
+    Object.defineProperty(scroll, "clientWidth", { value: 360, configurable: true });
+    Object.defineProperty(scroll, "scrollWidth", { value: 840, configurable: true });
+
+    scroll.scrollLeft = 0;
+    fireEvent.scroll(scroll);
+    expect(frame.dataset.fadeLeft).toBeUndefined();
+    expect(frame.dataset.fadeRight).toBe("true");
+
+    scroll.scrollLeft = 200;
+    fireEvent.scroll(scroll);
+    expect(frame.dataset.fadeLeft).toBe("true");
+    expect(frame.dataset.fadeRight).toBe("true");
+
+    scroll.scrollLeft = 480;
+    fireEvent.scroll(scroll);
+    expect(frame.dataset.fadeLeft).toBe("true");
+    expect(frame.dataset.fadeRight).toBeUndefined();
   });
 
   it("persists draft material metadata with ephemeral blob URLs stripped and downgrades interrupted uploads", () => {
@@ -380,7 +413,7 @@ describe("Step 6 rich rendering primitives", () => {
 
     // Comment-based <head> trick cannot neutralize byte-0 CSP injection
     const trickyHtml = `<!-- <head> --><img src="https://evil.example/track.gif">`;
-    const wrapped = applyStaticHtmlCsp(trickyHtml);
+    const wrapped = applyPreviewHtmlCsp(trickyHtml);
     expect(wrapped.indexOf("Content-Security-Policy")).toBeLessThan(wrapped.indexOf("<!-- <head> -->"));
 
     // Markdown sanitizer strips raw data-file-path and external <img> src
@@ -885,6 +918,40 @@ describe("Step 6 rich rendering primitives", () => {
     expect(body.textContent).toBe(code);
     fireEvent.click(toggle);
     expect(body.textContent).toBe("one\n\nthree");
+  });
+
+  it("reverses a code fold from its visible height and releases the full text after closing", () => {
+    const code = "one\ntwo\nthree\nfour";
+    const { container } = render(wrap(<CodeBlock code={code} foldThreshold={3} foldVisible={2} />));
+    const body = container.querySelector<HTMLElement>(".rich-code-body")!;
+    const toggle = container.querySelector(".rich-fold-btn")!;
+    let height = 0;
+    Object.defineProperty(body, "offsetHeight", {
+      get: () => height || (body.textContent === code ? 100 : 60),
+    });
+    const animate = vi.fn(() => ({
+      cancel: vi.fn(() => {
+        height = 0;
+      }),
+      onfinish: null as (() => void) | null,
+    }));
+    Object.defineProperty(body, "animate", { value: animate });
+    fireEvent.click(toggle);
+    expect(body.textContent).toBe(code);
+    expect(animate).toHaveBeenCalledTimes(1);
+    expect(body.hasAttribute("data-folding")).toBe(true);
+    height = 70;
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    expect(body.textContent).toBe(code);
+    expect(animate.mock.results[0]?.value.cancel).toHaveBeenCalled();
+    expect(animate).toHaveBeenLastCalledWith(
+      [expect.objectContaining({ height: "70px" }), expect.objectContaining({ height: "60px" })],
+      expect.objectContaining({ duration: 170 }),
+    );
+    act(() => animate.mock.results[1]?.value.onfinish?.());
+    expect(body.textContent).toBe("one\ntwo");
+    expect(body.hasAttribute("data-folding")).toBe(false);
   });
 
   it("releases hidden incremental parsers and resumes with the latest text", async () => {
@@ -1584,6 +1651,7 @@ describe("Step 6 rich rendering primitives", () => {
       );
       const tile = container.querySelector<HTMLButtonElement>(".inline-img-tile")!;
       expect(tile.style.maxWidth).toBe("min(180px, 100%)");
+      expect(tile.style.getPropertyValue("--image-ratio")).toBe("1.5");
     } finally {
       globalThis.IntersectionObserver = origIO;
       URL.createObjectURL = origCreateObjectURL;

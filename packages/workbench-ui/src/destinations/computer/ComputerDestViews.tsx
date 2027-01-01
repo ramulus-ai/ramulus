@@ -12,11 +12,12 @@ import { ComputerStageView } from "../../computer/ComputerStageView.tsx";
 const EMPTY_SOURCES: readonly HostSourceSummary[] = [];
 const EMPTY_SESSIONS: readonly ComputerSession[] = [];
 
-import { getComputerClientForHost, getHostSourceForSession } from "../../computer/host-helpers.ts";
+import { EndSessionButton } from "../../computer/EndSessionButton.tsx";
+import { getHostSourceForSession } from "../../computer/host-helpers.ts";
 import { useHostTree } from "../../host.tsx";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
-import { useFormTier, useShell } from "../../shell/context.ts";
+import { useShell } from "../../shell/context.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { ComputerDeviceDeck } from "./ComputerDeviceDeck.tsx";
 import { ComputerSidebarBody, ComputerSidebarTop } from "./ComputerSidebar.tsx";
@@ -60,50 +61,16 @@ export function ComputerCrumb() {
 export function ComputerTopActions() {
   const api = useShell();
   const t = useT();
-  const isMobile = useFormTier() === "mobile";
   const route = useComputerDestStore((s) => s.route);
-  const showDeck = useComputerDestStore((s) => s.showDeck);
-  const evictSession = useComputerDestStore((s) => s.evictSession);
+  const session = useHostTree((s) =>
+    route.view === "session" ? s.computerSessions?.find((row) => row.id === route.sessionId) : null,
+  );
   const immersive = useUi((s) => s.computerPrefs.immersive);
 
-  if (route.view === "deck") {
-    return null;
-  }
-
-  const exitToDeck = () => {
-    api.ui.getState().set((s) => ({
-      computerPrefs: { ...s.computerPrefs, immersive: false },
-      mobileView: "hub",
-    }));
-    showDeck();
-  };
+  if (!session || session.state === "stopped" || session.state === "closed") return null;
 
   return (
     <>
-      {!isMobile ? (
-        <button type="button" className="btn xs ghost" onClick={exitToDeck}>
-          <Icon name="deck" cls="xs" />
-          <span>{t("computer.dest.devices")}</span>
-        </button>
-      ) : null}
-      <button
-        type="button"
-        className="ibtn sm"
-        data-tip={t("sessions.endSession")}
-        aria-label={t("sessions.endSession")}
-        onClick={() => {
-          const sid = route.sessionId;
-          const sess = api.host.getState().computerSessions?.find((x) => x.id === sid);
-          const owner = getHostSourceForSession(api.host, sess, sid);
-          evictSession(sid);
-          void getComputerClientForHost(api.host, owner?.key)
-            .closeSession(sid)
-            .catch(() => {});
-          exitToDeck();
-        }}
-      >
-        <Icon name="x" cls="xs" />
-      </button>
       <button
         type="button"
         className={`ibtn sm${immersive ? " is-on" : ""}`}
@@ -118,6 +85,7 @@ export function ComputerTopActions() {
       >
         <Icon name={immersive ? "fullscreenExit" : "fullscreen"} cls="xs" />
       </button>
+      <EndSessionButton session={session} />
     </>
   );
 }

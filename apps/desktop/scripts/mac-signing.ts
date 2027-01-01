@@ -297,6 +297,8 @@ export interface SignMacAppBundleOptions {
   computerIdentifier?: string | undefined;
   /** Enable macOS Hardened Runtime (`--options runtime`). Defaults to true for Developer ID certs. */
   hardenedRuntime?: boolean | undefined;
+  /** Update integrity metadata after nested signing, before sealing Resources. */
+  beforeSeal?: (() => void) | undefined;
   verify?: boolean | undefined;
   execRun?: ExecRun | undefined;
   execCapture?: ExecCapture | undefined;
@@ -375,7 +377,7 @@ export function signMacAppBundle(appPath: string, options: SignMacAppBundleOptio
     signedTargets.push(permissionGuideBin);
   }
 
-  // 2. Staged managed runtime Mach-O binaries (uv, uvx, rg; skips #! shell shims).
+  // 2. Staged managed runtime Mach-O binaries (uv, uvx, rg, jq). Skip shell shims.
   for (const binPath of findMachOBinaries(join(resourcesDir, "runtimes", "bin"))) {
     signTarget(execRun, binPath, resolved.identity, hardenedRuntime ? { hardenedRuntime: true } : {});
     signedTargets.push(binPath);
@@ -418,6 +420,7 @@ export function signMacAppBundle(appPath: string, options: SignMacAppBundleOptio
   }
 
   // 6. Outer `.app` bundle (no `--deep` so inner identifiers and signatures stay intact).
+  options.beforeSeal?.();
   signTarget(execRun, appPath, resolved.identity, {
     ...(hardenedRuntime ? { hardenedRuntime: true } : {}),
     ...(entitlementsPath ? { entitlementsPath } : {}),

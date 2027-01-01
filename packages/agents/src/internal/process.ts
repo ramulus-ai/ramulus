@@ -1,7 +1,7 @@
 // Child-process plumbing shared by every adapter: binary discovery, bounded commands,
 // process-group spawn, JSON-lines framing and clean termination.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import { accessSync, constants, statSync } from "node:fs";
 import { access, lstat, open, stat } from "node:fs/promises";
@@ -15,15 +15,38 @@ import type { AdapterOptions } from "../types.ts";
 import { AgentError, errorMessage } from "./errors.ts";
 import { type JsonObject, parseLine, redact } from "./json.ts";
 
-// Scope scheduling hints to discovery. Interactive Agent turns run at their normal priority.
-const discovery = new AsyncLocalStorage<boolean>();
+import {
+  isWindowsLauncher,
+  normalizeWindowsEnv,
+  resolveLaunchCommand,
+  windowsCandidates,
+  windowsDirectories,
+  windowsEnv,
+} from "./windows-launch.ts";
 
-export function withDiscoveryPriority<T>(fn: () => T): T {
-  return discovery.run(true, fn);
+export function captureInstallationDirs(options: AdapterOptions): AdapterOptions {
+  return process.platform === "win32" && !options.installationDirs
+    ? { ...options, installationDirs: collectExtraUserBinDirs(options.env) }
+    : options;
+}
+
+// Scope scheduling hints to discovery. Interactive Agent turns run at their normal priority.
+type DiscoveryMode = "background" | "timeout-retry";
+const discovery = new AsyncLocalStorage<DiscoveryMode>();
+
+export function withDiscoveryPriority<T>(fn: () => T, mode: DiscoveryMode = "background"): T {
+  return discovery.run(mode, fn);
+}
+
+// A second identical 22s cutoff can kill a functioning CLI twice on a busy
+// Windows host. Leave 8s for Codex account reads inside the Host's 45s attempt.
+export function nativeStartupTimeoutMs(defaultMs: number): number {
+  if (process.platform !== "win32") return defaultMs;
+  return discovery.getStore() === "timeout-retry" ? 36_000 : 22_000;
 }
 
 function lowerDiscoveryPriority(pid: number | undefined) {
-  if (!pid || !discovery.getStore()) return;
+  if (!pid || discovery.getStore() !== "background") return;
   try {
     setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
   } catch {
@@ -34,6 +57,7 @@ function lowerDiscoveryPriority(pid: number | undefined) {
 /** Short TTL for PATH-based binary & toolchain discovery caches. */
 export const BINARY_CACHE_TTL_MS = 15_000;
 const MAX_BINARY_CACHE_ENTRIES = 512;
+const PATH_BATCH_SIZE = 8;
 
 let binaryCacheEpoch = 0;
 const binaryPathCache = new Map<string, { value: string | null; expiresAt: number }>();
@@ -42,9 +66,7 @@ type ManagedBinaryEntry = { path: string; version?: string } | null;
 type ManagedBinaryCacheRecord = { value: ManagedBinaryEntry; pointerSig: string; entrySig: string };
 const managedBinaryCache = new Map<string, ManagedBinaryCacheRecord>();
 const managedBinaryInFlight = new Map<string, Promise<ManagedBinaryEntry>>();
-const envNodeCache = new Map<string, { value: boolean; expiresAt: number }>();
-const tempDirCache = new Map<string, { ok: boolean; expiresAt: number }>();
-const TEMP_DIR_CACHE_TTL_MS = 10_000;
+const envNodeCache = new Map<string, { value: Promise<boolean>; expiresAt: number }>();
 
 /** Monotonic invalidation counter shared across binary, npm, and toolchain caches. */
 export function getBinaryCacheEpoch(): number {
@@ -59,7 +81,6 @@ export function invalidateBinaryCache(): void {
   managedBinaryCache.clear();
   managedBinaryInFlight.clear();
   envNodeCache.clear();
-  tempDirCache.clear();
 }
 
 async function statSignature(path: string): Promise<{ sig: string; isSymlink: boolean } | null> {
@@ -89,14 +110,21 @@ async function readManagedBinaryCached(managedRoot: string, id: ManagedNpmExecut
     }
     managedBinaryCache.delete(cacheKey);
   }
-  const existing = managedBinaryInFlight.get(cacheKey);
+  // An atomic replacement can finish while a previous selection is being read.
+  // Only readers of the same pointer may share that pending lookup.
+  const flightKey = `${cacheKey}\0${pointerStat.sig}`;
+  const existing = managedBinaryInFlight.get(flightKey);
   if (existing) return existing;
   const pending = readManagedBinary(managedRoot, id)
     .then(async (found) => {
       if (epoch === binaryCacheEpoch && !pointerStat.isSymlink) {
         const afterPointer = await statSignature(pointerPath);
         const entryStat = found ? await statSignature(found.path) : null;
-        if (afterPointer && !afterPointer.isSymlink && (!found || (entryStat && !entryStat.isSymlink))) {
+        if (
+          afterPointer?.sig === pointerStat.sig &&
+          !afterPointer.isSymlink &&
+          (!found || (entryStat && !entryStat.isSymlink))
+        ) {
           if (managedBinaryCache.size >= MAX_BINARY_CACHE_ENTRIES) {
             const oldest = managedBinaryCache.keys().next();
             if (!oldest.done) managedBinaryCache.delete(oldest.value);
@@ -111,9 +139,9 @@ async function readManagedBinaryCached(managedRoot: string, id: ManagedNpmExecut
       return found;
     })
     .finally(() => {
-      if (managedBinaryInFlight.get(cacheKey) === pending) managedBinaryInFlight.delete(cacheKey);
+      if (managedBinaryInFlight.get(flightKey) === pending) managedBinaryInFlight.delete(flightKey);
     });
-  managedBinaryInFlight.set(cacheKey, pending);
+  managedBinaryInFlight.set(flightKey, pending);
   return pending;
 }
 
@@ -125,20 +153,10 @@ export function binaryOverrideVar(executorId: string): string {
 async function isExecutable(path: string): Promise<boolean> {
   try {
     await access(path, process.platform === "win32" ? constants.R_OK : constants.X_OK);
-    return (await stat(path)).isFile();
+    return (await stat(path)).isFile() && (process.platform !== "win32" || isWindowsLauncher(path));
   } catch {
     return false;
   }
-}
-
-function windowsCandidates(name: string, env: NodeJS.ProcessEnv): string[] {
-  if (process.platform !== "win32") return [name];
-  if (/\.[A-Za-z0-9]+$/.test(name)) return [name];
-  const exts = (env.PATHEXT || ".EXE;.CMD;.BAT;.COM")
-    .split(";")
-    .map((e) => e.trim())
-    .filter(Boolean);
-  return [name, ...exts.map((ext) => `${name}${ext}`), ...exts.map((ext) => `${name}${ext.toLowerCase()}`)];
 }
 
 /** Cached, single-flight async executable lookup over PATH directories (15s TTL). */
@@ -146,9 +164,14 @@ export async function findExecutableOnPath(
   wanted: string,
   directories: readonly (string | undefined)[],
   env: NodeJS.ProcessEnv = process.env,
+  options: { fresh?: boolean } = {},
 ): Promise<string | null> {
   if (!wanted) return null;
-  const names = windowsCandidates(wanted, env);
+  const windows = process.platform === "win32";
+  if (windows) wanted = wanted.trim().replace(/^"(.*)"$/, "$1");
+  if (!wanted) return null;
+  const pathext = windows ? (windowsEnv(env, "PATHEXT") ?? "") : "";
+  const names = windows ? windowsCandidates(wanted, pathext) : [wanted];
   if (isAbsolute(wanted) || /[/\\]/.test(wanted)) {
     for (const candidate of names) {
       const path = resolve(candidate);
@@ -156,14 +179,13 @@ export async function findExecutableOnPath(
     }
     return null;
   }
-  const dirs = directories.filter((dir): dir is string => Boolean(dir));
+  const dirs = windows ? windowsDirectories(directories) : directories.filter((dir): dir is string => Boolean(dir));
   if (dirs.length === 0) return null;
 
   const epoch = binaryCacheEpoch;
-  const pathext = process.platform === "win32" ? (env.PATHEXT ?? "") : "";
   const cacheKey = `${epoch}\0${wanted}\0${dirs.join("\0")}\0${pathext}`;
   const now = Date.now();
-  const cached = binaryPathCache.get(cacheKey);
+  const cached = options.fresh ? undefined : binaryPathCache.get(cacheKey);
   if (cached) {
     if (now < cached.expiresAt) {
       binaryPathCache.delete(cacheKey);
@@ -176,15 +198,20 @@ export async function findExecutableOnPath(
   if (existing) return existing;
 
   const pending = (async () => {
-    const candidates: string[] = [];
+    // PATH often overlaps the extra installation directories. Keep precedence
+    // within each batch and avoid flooding the filesystem on concurrent misses.
+    const unique = new Set<string>();
     for (const dir of dirs) {
-      for (const candidate of names) {
-        candidates.push(resolve(dir, candidate));
-      }
+      for (const candidate of names) unique.add(resolve(dir, candidate));
     }
-    const results = await Promise.all(candidates.map((path) => isExecutable(path)));
-    const hitIdx = results.indexOf(true);
-    return hitIdx >= 0 ? (candidates[hitIdx] ?? null) : null;
+    const candidates = [...unique];
+    for (let i = 0; i < candidates.length; i += PATH_BATCH_SIZE) {
+      const batch = candidates.slice(i, i + PATH_BATCH_SIZE);
+      const results = await Promise.all(batch.map(isExecutable));
+      const hit = results.indexOf(true);
+      if (hit >= 0) return batch[hit] ?? null;
+    }
+    return null;
   })().then((found) => {
     if (binaryInFlight.get(cacheKey) === pending) binaryInFlight.delete(cacheKey);
     if (epoch === binaryCacheEpoch) {
@@ -202,7 +229,7 @@ export async function findExecutableOnPath(
 
 /** Read PATH case-insensitively (`PATH`, `Path`, `path`) so plain env copies work reliably on Windows. */
 export function readPathEnv(env: NodeJS.ProcessEnv): string {
-  return env.PATH ?? env.Path ?? env.path ?? "";
+  return windowsEnv(env, "PATH") ?? "";
 }
 
 /**
@@ -210,6 +237,7 @@ export function readPathEnv(env: NodeJS.ProcessEnv): string {
  * scoped to the supplied `env` (preserving hermetic test isolation when `HOME` is synthetic or `PATH` is empty).
  */
 export function collectExtraUserBinDirs(env: NodeJS.ProcessEnv): string[] {
+  if (process.platform === "win32") env = normalizeWindowsEnv(env);
   const dirs: string[] = [];
   const add = (candidate: string | null | undefined) => {
     const trimmed = candidate?.trim();
@@ -231,8 +259,24 @@ export function collectExtraUserBinDirs(env: NodeJS.ProcessEnv): string[] {
     add(resolve(env.NVM_DIR.trim(), "current", "bin"));
   }
 
-  const userHome = env.HOME?.trim() || env.USERPROFILE?.trim();
-  if (userHome && isAbsolute(userHome)) {
+  if (process.platform === "win32") {
+    for (const [dir, sub] of [
+      [env.APPDATA, "npm"],
+      [env.LOCALAPPDATA, "pnpm"],
+      [env.LOCALAPPDATA, "Microsoft/WinGet/Links"],
+      [env.LOCALAPPDATA, "Programs/nodejs"],
+      [env.PROGRAMFILES, "nodejs"],
+      [env.PROGRAMFILES, "Kiro-Cli"],
+    ] as const) {
+      if (dir && isAbsolute(dir)) add(resolve(dir, sub));
+    }
+    add(env.NVM_SYMLINK);
+  }
+  const home = env.HOME?.trim();
+  const profile = env.USERPROFILE?.trim();
+  const homes = process.platform === "win32" ? [profile, home] : [home || profile];
+  for (const userHome of new Set(homes)) {
+    if (!userHome || !isAbsolute(userHome)) continue;
     if (process.platform === "win32") {
       const appData = env.APPDATA?.trim() || resolve(userHome, "AppData", "Roaming");
       const localAppData = env.LOCALAPPDATA?.trim() || resolve(userHome, "AppData", "Local");
@@ -252,8 +296,23 @@ export function collectExtraUserBinDirs(env: NodeJS.ProcessEnv): string[] {
         resolve(userHome, ".goose", "bin"),
         resolve(userHome, ".omp", "bin"),
         resolve(userHome, ".devin", "bin"),
+        resolve(userHome, ".gemini", "antigravity-cli", "bin"),
+        resolve(userHome, ".antigravity", "bin"),
+        resolve(userHome, ".pi", "agent", "bin"),
+        resolve(userHome, ".omp", "agent", "bin"),
+        resolve(userHome, ".codebuddy", "bin"),
+        resolve(userHome, ".claude", "local"),
+        resolve(userHome, ".codex", "bin"),
+        resolve(userHome, ".volta", "bin"),
+        resolve(userHome, "scoop", "shims"),
+        resolve(userHome, "bin"),
         resolve(appData, "npm"),
         resolve(localAppData, "pnpm"),
+        resolve(localAppData, "agy", "bin"),
+        resolve(localAppData, "devin", "cli", "bin"),
+        resolve(localAppData, "hermes", "bin"),
+        resolve(localAppData, "omp"),
+        resolve(localAppData, "Programs", "Kiro-Cli"),
         resolve(localAppData, "Microsoft", "WinGet", "Links"),
       );
     } else {
@@ -303,6 +362,7 @@ export function collectExtraUserBinDirs(env: NodeJS.ProcessEnv): string[] {
 
   // Append standard system/Homebrew bins only for real host environments (real OS PATH + explicit default HOME)
   // so hermetic tests supplying `{ PATH: "/nonexistent" }` or `{ PATH: "", HOME: tmp }` never leak host binaries.
+  const userHome = home || profile;
   if (process.platform !== "win32" && userHome && isAbsolute(userHome) && resolve(userHome) === resolve(homedir())) {
     const pathEntries = readPathEnv(env).split(delimiter);
     const hasSystemPath = pathEntries.some((entry) => entry === "/usr/bin" || entry === "/bin");
@@ -332,11 +392,18 @@ async function findAgentBinaryImpl(
   env: NodeJS.ProcessEnv,
   managedRoot?: string,
   explicitOverride?: string | null,
+  installationDirs?: readonly string[],
 ): Promise<{ path: string; source: "external" | "managed"; version?: string; overridden?: boolean } | null> {
+  if (process.platform === "win32") env = normalizeWindowsEnv(env);
   const override = explicitOverride?.trim() || env[binaryOverrideVar(id)]?.trim();
   const directories = readPathEnv(env).split(delimiter);
+  const extraUserBins = installationDirs ?? collectExtraUserBinDirs(env);
   if (override) {
-    const path = await findExecutableOnPath(override, directories, env);
+    const path = await findExecutableOnPath(
+      override,
+      process.platform === "win32" ? [...directories, ...extraUserBins] : directories,
+      env,
+    );
     return path ? { path, source: "external", overridden: true } : null;
   }
   if (managedRoot !== undefined) {
@@ -346,7 +413,6 @@ async function findAgentBinaryImpl(
       if (selected) return { ...selected, source: "managed" };
     }
   }
-  const extraUserBins = collectExtraUserBinDirs(env);
   const path = await findExecutableOnPath(command, [...directories, ...extraUserBins], env);
   return path ? { path, source: "external" } : null;
 }
@@ -362,35 +428,36 @@ export async function resolveBinary(id: string, command: string, env: NodeJS.Pro
 }
 
 const MAX_ENV_NODE_CACHE = 256;
-function rememberEnvNode(key: string, value: boolean, expiresAt: number): void {
-  if (envNodeCache.has(key)) envNodeCache.delete(key);
-  else if (envNodeCache.size >= MAX_ENV_NODE_CACHE) {
-    const oldest = envNodeCache.keys().next().value;
-    if (oldest !== undefined) envNodeCache.delete(oldest);
-  }
-  envNodeCache.set(key, { value, expiresAt });
-}
-
-async function usesEnvNode(binary: string): Promise<boolean> {
+function usesEnvNode(binary: string): Promise<boolean> {
   const key = `${binaryCacheEpoch}\0${binary}`;
   const now = Date.now();
   const cached = envNodeCache.get(key);
   if (cached && now < cached.expiresAt) return cached.value;
+  envNodeCache.delete(key);
+  if (envNodeCache.size >= MAX_ENV_NODE_CACHE) {
+    const oldest = envNodeCache.keys().next().value;
+    if (oldest !== undefined) envNodeCache.delete(oldest);
+  }
+  // Parallel sessions share the open descriptor only for this binary generation.
+  const value = readEnvNode(binary).catch((error: unknown) => {
+    if (envNodeCache.get(key)?.value === value) envNodeCache.delete(key);
+    throw error;
+  });
+  envNodeCache.set(key, { value, expiresAt: now + BINARY_CACHE_TTL_MS });
+  return value;
+}
+
+async function readEnvNode(binary: string): Promise<boolean> {
   // An execute-only native binary can still run. A shebang script requires read access anyway.
   const file = await open(binary, "r").catch((error: NodeJS.ErrnoException) => {
     if (error.code === "EACCES" || error.code === "EPERM") return null;
     throw error;
   });
-  if (!file) {
-    rememberEnvNode(key, false, now + BINARY_CACHE_TTL_MS);
-    return false;
-  }
+  if (!file) return false;
   try {
     const buffer = Buffer.alloc(256);
     const { bytesRead } = await file.read(buffer);
-    const result = /^#![ \t]*\/[^\s]*\/env[ \t]+(?:-S[ \t]+)?node(?:\s|$)/.test(buffer.toString("utf8", 0, bytesRead));
-    rememberEnvNode(key, result, now + BINARY_CACHE_TTL_MS);
-    return result;
+    return /^#![ \t]*\/[^\s]*\/env[ \t]+(?:-S[ \t]+)?node(?:\s|$)/.test(buffer.toString("utf8", 0, bytesRead));
   } finally {
     await file.close();
   }
@@ -432,7 +499,7 @@ export function stripHostInternalEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv 
 export async function resolveAgentLaunch(
   id: string,
   command: string,
-  { env, managedRoot, cliShimDir }: AdapterOptions,
+  { env, managedRoot, cliShimDir, installationDirs }: AdapterOptions,
   explicitOverride?: string | null,
 ): Promise<{
   binary: string;
@@ -442,9 +509,11 @@ export async function resolveAgentLaunch(
   overridden?: boolean;
 } | null> {
   try {
-    const selected = await findAgentBinary(id, command, env, managedRoot, explicitOverride);
+    const selected = await findAgentBinaryImpl(id, command, env, managedRoot, explicitOverride, installationDirs);
     if (!selected) return null;
-    let nextEnv: NodeJS.ProcessEnv = stripHostInternalEnv(env);
+    let nextEnv: NodeJS.ProcessEnv = stripHostInternalEnv(
+      process.platform === "win32" ? normalizeWindowsEnv(env) : env,
+    );
     if (selected.source === "managed" && !process.versions.electron && (await usesEnvNode(selected.path))) {
       const nodeDirectory = dirname(process.execPath);
       const currentPath = readPathEnv(nextEnv);
@@ -457,13 +526,14 @@ export async function resolveAgentLaunch(
       }
     }
     if (cliShimDir) {
+      const command = nextEnv.RAMULUS_DISTRIBUTION === "nightly" ? "ramulus-nightly" : "ramulus";
       const currentPath = readPathEnv(nextEnv);
       const segments = currentPath.split(delimiter).filter(Boolean);
       const PATH = segments[0] === cliShimDir ? currentPath : [cliShimDir, ...segments].join(delimiter);
       nextEnv = {
         ...nextEnv,
         PATH,
-        RAMULUS_CLI_BIN: resolve(cliShimDir, process.platform === "win32" ? "ramulus.cmd" : "ramulus"),
+        RAMULUS_CLI_BIN: resolve(cliShimDir, process.platform === "win32" ? `${command}.cmd` : command),
       };
     }
     return {
@@ -490,26 +560,17 @@ export interface CommandResult {
 function isUsableTempDir(dir: string | undefined): boolean {
   const trimmed = dir?.trim();
   if (!trimmed) return false;
-  const now = Date.now();
-  const cached = tempDirCache.get(trimmed);
-  if (cached && now < cached.expiresAt) return cached.ok;
-  let ok = false;
+  // Scratch directories can disappear or be recreated between consecutive launches.
   try {
-    if (statSync(trimmed).isDirectory()) {
-      accessSync(
-        trimmed,
-        process.platform === "win32"
-          ? constants.R_OK | constants.W_OK
-          : constants.R_OK | constants.W_OK | constants.X_OK,
-      );
-      ok = true;
-    }
+    if (!statSync(trimmed).isDirectory()) return false;
+    accessSync(
+      trimmed,
+      process.platform === "win32" ? constants.R_OK | constants.W_OK : constants.R_OK | constants.W_OK | constants.X_OK,
+    );
+    return true;
   } catch {
-    ok = false;
+    return false;
   }
-  if (tempDirCache.size > 64) tempDirCache.clear();
-  tempDirCache.set(trimmed, { ok, expiresAt: now + TEMP_DIR_CACHE_TTL_MS });
-  return ok;
 }
 
 /**
@@ -517,13 +578,22 @@ function isUsableTempDir(dir: string | undefined): boolean {
  * adapter environment points at a deleted short-lived scratch directory.
  */
 export function resolveSafeTempDir(env: NodeJS.ProcessEnv = process.env): string {
+  return selectTempDir(env, isUsableTempDir);
+}
+
+function selectTempDir(env: NodeJS.ProcessEnv, usable: typeof isUsableTempDir): string {
   const candidates =
-    process.platform === "win32" ? [env.TEMP, env.TMP, tmpdir()] : [env.TMPDIR, env.TMP, env.TEMP, tmpdir(), "/tmp"];
+    process.platform === "win32"
+      ? [windowsEnv(env, "TEMP"), windowsEnv(env, "TMP"), windowsEnv(env, "TMPDIR"), tmpdir()]
+      : [env.TMPDIR, env.TMP, env.TEMP, tmpdir(), "/tmp"];
   for (const candidate of candidates) {
-    if (candidate && isUsableTempDir(candidate)) return candidate.trim();
+    if (candidate && usable(candidate)) return candidate.trim();
   }
-  const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-  if (isUsableTempDir(home)) return home;
+  const home =
+    process.platform === "win32"
+      ? windowsEnv(env, "USERPROFILE")?.trim() || windowsEnv(env, "HOME")?.trim() || homedir()
+      : env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
+  if (usable(home)) return home;
   return tmpdir();
 }
 
@@ -534,20 +604,25 @@ export function resolveSafeTempDir(env: NodeJS.ProcessEnv = process.env): string
 export function sanitizeChildTempEnv(env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   let next: NodeJS.ProcessEnv | null = null;
   let safeDir: string | undefined;
-  const getSafeDir = () => {
-    safeDir ??= resolveSafeTempDir(env);
-    return safeDir;
+  // TMP, TEMP and TMPDIR often alias the same directory. Never reuse a
+  // successful check across launches, even for a long-lived Host.
+  const checked = new Map<string, boolean>();
+  const usable = (dir: string | undefined) => {
+    if (!dir) return false;
+    const cached = checked.get(dir);
+    if (cached !== undefined) return cached;
+    const valid = isUsableTempDir(dir);
+    checked.set(dir, valid);
+    return valid;
   };
   for (const key of Object.keys(env)) {
-    const isTempKey =
-      process.platform === "win32"
-        ? key.toLowerCase() === "temp" || key.toLowerCase() === "tmp"
-        : key === "TMPDIR" || key === "TMP" || key === "TEMP";
-    if (!isTempKey) continue;
-    if (isUsableTempDir(env[key])) continue;
+    const name = process.platform === "win32" ? key.toUpperCase() : key;
+    if (name !== "TEMP" && name !== "TMP" && name !== "TMPDIR") continue;
+    if (usable(env[key])) continue;
     next ??= { ...env };
-    if (process.platform !== "win32" && key === "TMPDIR") {
-      next.TMPDIR = getSafeDir();
+    if (process.platform === "win32" || name === "TMPDIR") {
+      safeDir ??= selectTempDir(env, usable);
+      next[key] = safeDir;
     } else {
       delete next[key];
     }
@@ -583,6 +658,24 @@ export function setAgentSessionLauncher(launcher: AgentLauncher | undefined) {
   sessionLauncher = launcher;
 }
 
+/** Prepare both pipe and terminal launches after profile overrides have been applied. */
+export function prepareAgentSpawn(binary: string, args: readonly string[], source: NodeJS.ProcessEnv) {
+  const env = {
+    ...stripHostInternalEnv(sanitizeChildTempEnv(process.platform === "win32" ? normalizeWindowsEnv(source) : source)),
+  };
+  delete env.RAMULUS_MAGPIE_ACP_URL;
+  delete env.RAMULUS_MAGPIE_ACP_BINDING;
+  delete env.RAMULUS_MAGPIE_API_KEY;
+  const launch = resolveLaunchCommand(binary, args, env);
+  if (
+    process.versions.electron &&
+    launch.binary === process.execPath &&
+    (binary !== launch.binary || launch.args[0]?.endsWith("npm-cli.js"))
+  )
+    env.ELECTRON_RUN_AS_NODE = "1";
+  return { ...launch, env };
+}
+
 export function spawnAgentProcess(
   binary: string,
   args: readonly string[],
@@ -602,10 +695,10 @@ export function spawnAgentProcess(
   input: boolean,
 ): AgentCommand {
   // Gateway markers are adapter inputs. Even --version must not inherit a gateway credential.
-  const env = { ...stripHostInternalEnv(sanitizeChildTempEnv(options.env)) };
-  delete env.RAMULUS_MAGPIE_ACP_URL;
-  delete env.RAMULUS_MAGPIE_ACP_BINDING;
-  delete env.RAMULUS_MAGPIE_API_KEY;
+  const launch = prepareAgentSpawn(binary, args, options.env);
+  const { env, windowsVerbatimArguments } = launch;
+  binary = launch.binary;
+  args = launch.args;
   if (sessionLauncher) {
     return sessionLauncher({
       binary,
@@ -613,10 +706,16 @@ export function spawnAgentProcess(
       env,
       cwd: options.cwd ?? process.cwd(),
       input,
-      background: !!discovery.getStore(),
+      background: discovery.getStore() === "background",
     });
   }
-  const opts = { env, cwd: options.cwd, detached: process.platform !== "win32", windowsHide: true };
+  const opts = {
+    env,
+    windowsVerbatimArguments,
+    cwd: options.cwd,
+    detached: process.platform !== "win32",
+    windowsHide: true,
+  };
   const child = input
     ? spawn(binary, args, { ...opts, stdio: "pipe" })
     : spawn(binary, args, { ...opts, stdio: ["ignore", "pipe", "pipe"] });
@@ -624,7 +723,43 @@ export function spawnAgentProcess(
   return child;
 }
 
-export function signalAgentGroup(child: Pick<AgentChild, "pid" | "kill">, signal: NodeJS.Signals) {
+// A launcher can own the protocol pipes while its child does the actual work.
+// Never address a PID after the process has exited (Windows can reuse it).
+type SignalTarget = Pick<AgentChild, "pid" | "kill">;
+const terminating = new WeakSet<ChildProcess>();
+
+export function signalAgentGroup(child: SignalTarget, signal: NodeJS.Signals) {
+  // A session broker owns its own process handles. Only operate on children
+  // that were directly spawned by this Node process.
+  if (
+    process.platform === "win32" &&
+    child instanceof ChildProcess &&
+    child.pid &&
+    (signal === "SIGTERM" || signal === "SIGKILL")
+  ) {
+    if (child.exitCode != null || child.signalCode != null || terminating.has(child)) return;
+    terminating.add(child);
+    const SystemRoot = process.env.SystemRoot || "C:\\Windows";
+    const taskkill = join(SystemRoot, "System32", "taskkill.exe");
+    // No shell, no lookup in the workspace and no image-name matching. If
+    // taskkill is unavailable, retain Node's handle-based termination.
+    execFile(
+      taskkill,
+      ["/pid", String(child.pid), "/t", "/f"],
+      { windowsHide: true, timeout: 2000, env: { SystemRoot, WINDIR: SystemRoot } },
+      (error) => {
+        terminating.delete(child);
+        if (error && child.exitCode == null && child.signalCode == null) {
+          try {
+            child.kill(signal);
+          } catch {
+            // Exited during cancellation.
+          }
+        }
+      },
+    );
+    return;
+  }
   try {
     if (process.platform === "win32" || !child.pid) child.kill(signal);
     else process.kill(-child.pid, signal);
@@ -677,6 +812,10 @@ export function runCommand(
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (exitDrainTimer) clearTimeout(exitDrainTimer);
+      if (process.platform === "win32" && !result.ok) {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }
       options.signal?.removeEventListener("abort", onAbort);
       done(result);
     };
@@ -754,10 +893,13 @@ export function runCommand(
     child.once("exit", (code, sig) => {
       exitedCode = code;
       exitedSignal = sig;
-      if (settled || process.platform === "win32") return;
+      if (settled) return;
       // If a background descendant inherited stdout/stderr pipes, reap the process group after a brief drain window.
       exitDrainTimer = setTimeout(() => {
-        killGroup("SIGKILL");
+        if (process.platform === "win32") {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        } else killGroup("SIGKILL");
         const out = readText(stdoutChunks);
         const err = readText(stderrChunks);
         if (exitedCode === 0 && !exitedSignal) {
@@ -823,6 +965,19 @@ export class AgentProcess {
       };
       this.child.once("error", (error) => finish({ code: null, signal: null, error: error.message }));
       this.child.once("close", (code, signal) => finish({ code, signal, error: null }));
+      if (process.platform === "win32") {
+        this.child.once("exit", (code, signal) => {
+          // Allow final JSONL and diagnostics to drain, but a detached helper
+          // inheriting the pipes must not hold a dead session open forever.
+          const drain = setTimeout(() => {
+            this.child.stdout.destroy();
+            this.child.stderr.destroy();
+            finish({ code, signal, error: null });
+          }, 500);
+          drain.unref();
+          this.child.once("close", () => clearTimeout(drain));
+        });
+      }
     });
     this.child.once("exit", () => {
       // Descendants in the owned process group can keep the stdio pipes open after the CLI exits.

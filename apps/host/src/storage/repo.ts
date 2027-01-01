@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 // Durable state and the event log. Every state change and the event describing it commit in
 // one transaction; subscribers are notified after the commit.
 import {
@@ -67,12 +68,14 @@ import {
   type Project,
   projectAgentPendingPreview,
   type Receipt,
+  type SkillActivityItem,
   type SlashCommandsStreamEvent,
   type SoftwareStreamEvent,
   type Spec,
   type StreamDelta,
   sanitizeAutoResumeSettings,
   sanitizeHostWorktreeDiscoverySettings,
+  splitHostScope,
   type Turn,
   type TurnUsage,
   toCompanionSummary,
@@ -85,8 +88,11 @@ import {
   type WorktreeDiscoveryStreamEvent,
   type WorktreeOperation,
 } from "@ramulus/core";
+import { projectAccountTurn } from "../application/agents/turn-projection.ts";
+import { COMPANION_DELIVERIES_KEPT, COMPANION_DELIVERY_KEY } from "../application/companion/delivery.ts";
 import type {
   AgentRuntimeStore,
+  ClearedBindingLaunch,
   CommandStore,
   CompanionDelegationDirection,
   CompanionMessagesDelta,
@@ -95,14 +101,30 @@ import type {
   CompanionPublishOpRecord,
   ExecutorEventStore,
   NativeAppliedRecord,
+  SkillRevision,
   WorkspaceDetails,
 } from "../application/ports.ts";
+import { newId } from "../util/ids.ts";
 import type { Db } from "./db.ts";
+import { SqlitePluginStore } from "./plugins.ts";
 import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeParseStoredRows } from "./safe-json.ts";
+import { readTurnsWindow, type TurnsWindowOptions, type TurnsWindowResult } from "./turns-window.ts";
 
 const HOST_AUTO_RESUME_KV_KEY = "host.auto_resume";
 const HOST_PERMISSION_SETTINGS_KV_KEY = "host.permission_settings";
 const HOST_WORKTREE_DISCOVERY_KV_KEY = "host.worktree_discovery";
+const PROFILE_IMPORT_STAGE = "profile.import.stage.";
+// Only ordinary commands that share the legacy management ID format need a tag.
+const ORDINARY_RECEIPT_KEY = "receipt.command.";
+const ASSIGNMENT_ORIGIN_KEY = "companion.assignmentOrigin.";
+type AssignmentOrigin = { companionId: string; turnId: string };
+type StoredAssignmentOrigin = { coordinationId: string; origin: AssignmentOrigin | null };
+
+function combineOrigins(previous: AssignmentOrigin | null | undefined, next: AssignmentOrigin) {
+  return previous === undefined || (previous?.companionId === next.companionId && previous.turnId === next.turnId)
+    ? next
+    : null;
+}
 
 // Host-authoritative policy (`autoResume`) and device-local UI/hardware/notification keys must never
 // persist into cross-device portable `user_preferences`, even if submitted by an older client.
@@ -174,13 +196,7 @@ export interface AgentUsageTotal {
   costUsd: number | null;
 }
 
-export interface TurnsWindowResult {
-  turns: Turn[];
-  hasMore: boolean;
-  oldestTurnIndex: number | null;
-  hasNewer: boolean;
-  newestTurnIndex: number | null;
-}
+export type { TurnsWindowResult } from "./turns-window.ts";
 
 type DataRow = { data: string };
 
@@ -275,6 +291,32 @@ function itemIndexStatus(item: Item): string | null {
   }
 }
 
+const CONVERSATION_EVENT_WINDOW = 1_500;
+
+/** Apply the same limit before loading rows and after overlaying live items. */
+export function fitsConversationDelta(turns: number, items: number): boolean {
+  return turns <= 20 && items <= 200;
+}
+
+type ConversationChange =
+  | { type: "turn.upserted"; agentId: string; turnId: string }
+  | { type: "item.upserted"; agentId: string; itemId: string; turnId: string }
+  | { type: "item.removed"; agentId: string; itemId: string };
+
+/** Keep identifiers only. The authoritative rows can change after an event, including via silent checkpoints. */
+function conversationChange(event: NewEvent): ConversationChange | null {
+  switch (event.type) {
+    case "turn.upserted":
+      return { type: event.type, agentId: event.turn?.agentId, turnId: event.turn?.id };
+    case "item.upserted":
+      return { type: event.type, agentId: event.item?.agentId, itemId: event.item?.id, turnId: event.item?.turnId };
+    case "item.removed":
+      return { type: event.type, agentId: event.agentId, itemId: event.itemId };
+    default:
+      return null;
+  }
+}
+
 function agentSeqOwner(event: NewEvent): string | null {
   switch (event.type) {
     case "turn.upserted":
@@ -292,14 +334,23 @@ function agentSeqOwner(event: NewEvent): string | null {
 
 export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore {
   readonly db: Db;
+  readonly plugins: SqlitePluginStore;
   private readonly readWorkspaceDetails: WorkspaceDetails;
   private readonly invalidateWorkspaceDetails: ((path?: string) => void) | null;
   private readonly listeners = new Set<Listener>();
   private historyHook: HistoryIndexerHook | null = null;
   private vaultEnricher: ((credentials: HostCredential[]) => HostCredential[]) | null = null;
   private corruptRowReporter: CorruptRowReporter | null = null;
-  private pending: { events: NewEvent[]; afterCommit: (() => void)[] } | null = null;
+  private pending: {
+    events: NewEvent[];
+    beforeCommit: (() => void)[];
+    afterCommit: (() => void)[];
+    rollback: (() => void)[];
+  } | null = null;
   private publishQueue: Array<HostEvent | EphemeralEvent> = [];
+  private readonly recentChanges = new Array<{ seq: number; change: ConversationChange | null }>(
+    CONVERSATION_EVENT_WINDOW,
+  );
   private publishHead = 0;
   private drainingPublish = false;
   private afterCommitDepth = 0;
@@ -315,6 +366,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     invalidateWorkspaceDetails?: (path?: string) => void,
   ) {
     this.db = db;
+    this.plugins = new SqlitePluginStore(db);
     this.readWorkspaceDetails = readWorkspaceDetails;
     this.corruptRowReporter = corruptRowReporter ?? null;
     this.invalidateWorkspaceDetails = invalidateWorkspaceDetails ?? null;
@@ -368,13 +420,19 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
    */
   write<T>(fn: () => T): T {
     if (this.pending) return fn();
-    const pending = { events: [] as NewEvent[], afterCommit: [] as (() => void)[] };
+    const pending = {
+      events: [] as NewEvent[],
+      beforeCommit: [] as (() => void)[],
+      afterCommit: [] as (() => void)[],
+      rollback: [] as (() => void)[],
+    };
     this.pending = pending;
     let committed: HostEvent[] = [];
     let result: T;
     try {
       result = this.db.transaction(() => {
         const r = fn();
+        for (const prepare of pending.beforeCommit) prepare();
         const insert = this.db.stmt<[string]>("INSERT INTO events (data) VALUES (?)");
         const updateAgentSeq = this.db.stmt<[number, string]>("UPDATE agents SET last_seq = ? WHERE id = ?");
         const latestAgentSeq = new Map<string, number>();
@@ -393,18 +451,30 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         return r;
       })();
     } catch (error) {
+      this.plugins.finishTransaction(false);
       // Clear memoized read caches on transaction rollback so uncommitted state can never linger.
       this.cachedLibrary = null;
       this.cachedLibraryById = null;
       this.cachedLibrarySettings = null;
+      for (const undo of pending.rollback.reverse()) undo();
       throw error;
     } finally {
       this.pending = null;
     }
+    this.plugins.finishTransaction(true);
     // Enqueue committed events before running afterCommit hooks so nested Repo.write() calls
     // (e.g. notifications.record inside onTurnFinished/onAgentStateChanged) or subscriber writes
     // always queue behind these lower-seq events and can never publish out of seq order.
     if (committed.length > 0) {
+      // A surrounding SQLite transaction can still roll back and reuse its sequence numbers.
+      if (!this.db.inTransaction) {
+        for (const event of committed) {
+          this.recentChanges[event.seq % CONVERSATION_EVENT_WINDOW] = {
+            seq: event.seq,
+            change: conversationChange(event),
+          };
+        }
+      }
       this.publishQueue.push(...committed);
     }
     this.afterCommitDepth++;
@@ -425,7 +495,18 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return result;
   }
 
+  /** Finish synchronous file preparations once, after every nested write. A failure rolls back the outer write. */
+  beforeCommit(fn: () => void) {
+    if (!this.pending) throw new Error("beforeCommit outside of Repo.write");
+    this.pending.beforeCommit.push(fn);
+  }
+
   /** Installs in-memory state or schedules work once the enclosing write has committed. */
+  afterRollback(fn: () => void) {
+    if (!this.pending) throw new Error("afterRollback outside of Repo.write");
+    this.pending.rollback.push(fn);
+  }
+
   afterCommit(fn: () => void) {
     if (!this.pending) throw new Error("afterCommit outside of Repo.write");
     this.pending.afterCommit.push(fn);
@@ -503,7 +584,27 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<LibraryEntry>(row, "library_entries");
   }
 
+  skillHistory?: {
+    capture: (entry: LibraryEntry, pluginDigest?: string | null) => SkillRevision | null;
+    available: (revision: SkillRevision) => boolean;
+  };
+
   saveLibraryEntry(entry: LibraryEntry) {
+    // A target or label edit cannot adopt unrelated changes in the on-disk copy.
+    // Reuse the last immutable snapshot only if both resource and provenance agree.
+    const previous = entry.resource.kind === "skill" ? this.libraryEntry(entry.id) : null;
+    const pluginDigest =
+      entry.resource.kind === "skill" && entry.pluginBundle
+        ? this.plugins.skillRevision(entry.id, entry.revision)
+        : null;
+    const prior =
+      previous &&
+      (!pluginDigest || this.plugins.skillProjection(entry.id, previous.revision) === pluginDigest) &&
+      isDeepStrictEqual(previous.resource, entry.resource) &&
+      isDeepStrictEqual(previous.origin, entry.origin)
+        ? this.skillRevision(entry.id, previous.revision)
+        : null;
+    const history = entry.resource.kind === "skill" ? (prior ?? this.skillHistory?.capture(entry, pluginDigest)) : null;
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entries (id, created_at, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -511,7 +612,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       .run(entry.id, entry.createdAt, JSON.stringify(entry));
     this.cachedLibrary = null;
     this.cachedLibraryById = null;
-    this.saveLibraryEntryRevision(entry.id, entry.revision, entry.resource);
+    this.saveLibraryEntryRevision(entry.id, entry.revision, entry.resource, history);
     this.emit({ type: "library.upserted", entry });
   }
 
@@ -523,11 +624,32 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     this.emit({ type: "library.removed", entryId: id });
   }
 
-  libraryEntryRevision(entryId: string, revision: number): LibraryResource | null {
+  private archivedRevision(entryId: string, revision: number) {
     const row = this.db
       .stmt<[string, number], DataRow>("SELECT data FROM library_entry_revisions WHERE entry_id = ? AND revision = ?")
       .get(entryId, revision);
-    return this.parseRow<LibraryResource>(row, "library_entry_revisions");
+    return this.parseRow<LibraryResource & { __skillRevision?: SkillRevision }>(row, "library_entry_revisions");
+  }
+
+  skillRevision(entryId: string, revision: number) {
+    return this.archivedRevision(entryId, revision)?.__skillRevision ?? null;
+  }
+
+  /** Count all retained revisions, including pins and older resources, without loading file trees. */
+  skillHistoryReferences() {
+    return this.db
+      .stmt<[], { digest: string; refs: number }>(
+        `SELECT json_extract(data, '$.__skillRevision.digest') AS digest, count(*) AS refs
+         FROM library_entry_revisions WHERE digest IS NOT NULL GROUP BY digest`,
+      )
+      .all();
+  }
+
+  libraryEntryRevision(entryId: string, revision: number): LibraryResource | null {
+    const archived = this.archivedRevision(entryId, revision);
+    if (!archived) return null;
+    const { __skillRevision: _private, ...resource } = archived;
+    return resource;
   }
 
   listLibraryEntryRevisions(entryId: string): LibraryRevisionItem[] {
@@ -537,19 +659,40 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       )
       .all(entryId);
     const out: LibraryRevisionItem[] = [];
+    const checked = new Map<string, boolean>();
+    const available = (ref: SkillRevision) => {
+      const known = checked.get(ref.digest);
+      if (known !== undefined) return known;
+      const result = !!this.skillHistory?.available(ref);
+      checked.set(ref.digest, result);
+      return result;
+    };
     for (const row of rows) {
-      const resource = this.parseJson<LibraryResource>(row.data, "library_entry_revisions");
-      if (resource) out.push({ revision: row.revision, resource });
+      const archived = this.parseJson<LibraryResource & { __skillRevision?: SkillRevision }>(
+        row.data,
+        "library_entry_revisions",
+      );
+      if (!archived) continue;
+      const { __skillRevision: files, ...resource } = archived;
+      const skillFiles =
+        resource.kind === "skill"
+          ? {
+              available: !!files && available(files),
+              count: files?.count ?? 0,
+              digest: files?.digest ?? "",
+            }
+          : undefined;
+      out.push({ revision: row.revision, resource, ...(skillFiles ? { skillFiles } : {}) });
     }
     return out;
   }
 
-  saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource) {
+  saveLibraryEntryRevision(entryId: string, revision: number, resource: LibraryResource, files?: SkillRevision | null) {
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entry_revisions (entry_id, revision, data) VALUES (?, ?, ?) ON CONFLICT(entry_id, revision) DO UPDATE SET data = excluded.data",
       )
-      .run(entryId, revision, JSON.stringify(resource));
+      .run(entryId, revision, JSON.stringify(files ? { ...resource, __skillRevision: files } : resource));
   }
 
   userPreferences(): UserPreferencesDocument | null {
@@ -862,6 +1005,30 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<LibraryAdoption>(row, "library_adoptions");
   }
 
+  /** Select only revision evidence for one entry. Do not load all captured prompts into the operator process. */
+  libraryAdopters(entryId: string) {
+    type Row = {
+      agentId: string;
+      revision: number;
+      profileId: string | null;
+      adoptedAt: number | null;
+      pending: number | null;
+    };
+    return this.db
+      .stmt<[string, string], Row>(`
+      SELECT a.agent_id AS agentId, e.value AS revision, NULL AS profileId,
+        json_extract(a.data,'$.adoptedAt') AS adoptedAt,json_extract(a.data,'$.promptContextRefreshPending') AS pending
+        FROM library_adoptions a,json_each(a.data,'$.entryRevisions') e
+        WHERE json_valid(a.data) AND e.key=? AND e.type='integer'
+      UNION ALL
+      SELECT a.agent_id AS agentId, e.value AS revision,json_extract(p.value,'$.profileId') AS profileId,
+        json_extract(a.data,'$.adoptedAt') AS adoptedAt,json_extract(a.data,'$.promptContextRefreshPending') AS pending
+        FROM library_adoptions a,json_each(a.data,'$.accountAdditions') p,json_each(p.value,'$.entryRevisions') e
+        WHERE json_valid(a.data) AND e.key=? AND e.type='integer'
+    `)
+      .all(entryId, entryId);
+  }
+
   deleteLibraryAdoption(agentId: string) {
     this.db.stmt<[string]>("DELETE FROM library_adoptions WHERE agent_id = ?").run(agentId);
   }
@@ -887,6 +1054,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return out;
   }
 
+  // Rows written by earlier Hosts may predate projection at saveTurn.
+  // Leave the stored log and sequence numbers intact during catch-up.
+  private projectReplayRow(row: { seq: number; data: string }) {
+    if (!row.data.includes('"triedIdentities"') || !row.data.includes('"turn.upserted"')) return row;
+    const event = this.parseJson<HostEvent>(row.data, "events");
+    if (event?.type !== "turn.upserted" || !event.turn) return row;
+    const turn = projectAccountTurn(event.turn);
+    return turn === event.turn ? row : { ...row, data: JSON.stringify({ ...event, turn }) };
+  }
+
   // Drain the SQLite iterator synchronously before yielding to the network. Always
   // return the first event even if it alone exceeds the target, so cursors advance.
   replayBatch(since: number, through: number, limit: number, maxBytes: number) {
@@ -897,7 +1074,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         "SELECT seq, data FROM events WHERE seq > ? AND seq <= ? ORDER BY seq LIMIT ?",
       )
       .iterate(since, through, limit)) {
-      rows.push(row);
+      rows.push(this.projectReplayRow(row));
       bytes += Buffer.byteLength(row.data);
       if (bytes >= maxBytes) break;
     }
@@ -910,37 +1087,38 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number, number], { seq: number; data: string }>(
           "SELECT seq, data FROM events WHERE seq > ? ORDER BY seq LIMIT ?",
         )
-        .all(seq, Math.trunc(limit));
+        .all(seq, Math.trunc(limit))
+        .map((row) => this.projectReplayRow(row));
     }
     return this.db
       .stmt<[number], { seq: number; data: string }>("SELECT seq, data FROM events WHERE seq > ? ORDER BY seq")
-      .all(seq);
+      .all(seq)
+      .map((row) => this.projectReplayRow(row));
   }
 
   pruneEvents(keep: number, maxBytes = 32 * 1024 * 1024, minKeep = 500) {
     this.db.stmt<[number]>("DELETE FROM events WHERE seq <= (SELECT max(seq) FROM events) - ?").run(keep);
     if (maxBytes <= 0) return;
+    // Ask SQLite for stored byte lengths without reading each JSON overflow page.
     const stats = this.db
       .stmt<[], { total_bytes: number; row_count: number }>(
-        "SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS total_bytes, count(*) AS row_count FROM events",
+        "SELECT COALESCE(SUM(octet_length(data)), 0) AS total_bytes, count(*) AS row_count FROM events",
       )
       .get();
     if (!stats || stats.total_bytes <= maxBytes || stats.row_count <= minKeep) return;
     const rows = this.db
-      .stmt<[], { seq: number; bytes: number }>(
-        "SELECT seq, length(CAST(data AS BLOB)) AS bytes FROM events ORDER BY seq DESC",
-      )
-      .all();
+      .stmt<[], { seq: number; bytes: number }>("SELECT seq, octet_length(data) AS bytes FROM events ORDER BY seq DESC")
+      .iterate();
     let accBytes = 0;
+    let retained = 0;
     let keepFromSeq: number | null = null;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (!row) continue;
+    for (const row of rows) {
       accBytes += row.bytes;
-      if (i >= minKeep && accBytes > maxBytes) {
+      if (retained >= minKeep && accBytes > maxBytes) {
         keepFromSeq = row.seq;
         break;
       }
+      retained++;
     }
     if (keepFromSeq !== null) {
       this.db.stmt<[number]>("DELETE FROM events WHERE seq <= ?").run(keepFromSeq);
@@ -1138,6 +1316,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const r = this.db.stmt<[string], WorkspaceRow>("SELECT * FROM workspaces WHERE id = ?").get(id);
     return r ? this.toWorkspace(r) : null;
   }
+  // File and attachment routes need the current registration, not synchronous
+  // checkout discovery (including .git, HEAD, refs and config on external disks).
+  workspaceLocation(id: string): Pick<Workspace, "id" | "hostId" | "path" | "archived"> | null {
+    const row = this.db
+      .stmt<[string], Pick<WorkspaceRow, "host_id" | "path" | "archived">>(
+        "SELECT host_id, path, archived FROM workspaces WHERE id = ?",
+      )
+      .get(id);
+    return row ? { id, hostId: row.host_id, path: row.path, archived: !!row.archived } : null;
+  }
   workspaceByPath(hostId: string, path: string): Workspace | null {
     const r = this.db
       .stmt<[string, string], WorkspaceRow>("SELECT * FROM workspaces WHERE host_id = ? AND path = ?")
@@ -1212,6 +1400,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const deletedScheduleIds = scheduleRows.map((r) => r.id);
     const specRows = this.db.stmt<[string], { id: string }>("SELECT id FROM specs WHERE workspace_id = ?").all(id);
     const deletedSpecIds = specRows.map((r) => r.id);
+
+    this.plugins.deleteInputSources(id);
 
     // 1. Delete work_runs before schedules, turns, agents, and workspace (FK order).
     this.db.stmt<[string]>("DELETE FROM work_runs WHERE workspace_id = ?").run(id);
@@ -1306,11 +1496,32 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── companion v2.0 ──
+  // Older clients saved HostDirectory IDs from the Companion picker. Recover only
+  // references to this database. The next ordinary save persists the local ID.
+  private localCompanionExecutor(executor: unknown): string | null {
+    if (typeof executor !== "string") return null;
+    if (!executor.startsWith("%5B")) return executor;
+    const { sourceKey, rawId } = splitHostScope(executor);
+    if (!sourceKey || !rawId || rawId.includes("~")) return executor;
+    let source: unknown;
+    try {
+      source = JSON.parse(decodeURIComponent(sourceKey));
+    } catch {
+      return executor;
+    }
+    if (!Array.isArray(source) || source.length !== 3 || !(source[2] === null || typeof source[2] === "string"))
+      return executor;
+    const owner = this.db
+      .stmt<[], { id: string; data_epoch: string }>("SELECT id, data_epoch FROM host_identity WHERE slot = 1")
+      .get();
+    return owner && source[0] === owner.id && source[1] === owner.data_epoch ? rawId : executor;
+  }
+
   private normalizeCompanionDefaults(raw: HostCompanionDefaults): HostCompanionDefaults {
-    const mainExecutor = raw.mainExecutor ?? null;
+    const mainExecutor = this.localCompanionExecutor(raw.mainExecutor);
     const mainModel = raw.mainModel ?? null;
     const mainEffort = raw.mainEffort ?? null;
-    const workerExecutor = raw.workerExecutor ?? null;
+    const workerExecutor = this.localCompanionExecutor(raw.workerExecutor);
     const workerModel = raw.workerModel ?? null;
     const workerEffort = raw.workerEffort ?? null;
     const permissionMode = raw.permissionMode ?? "full";
@@ -1415,11 +1626,12 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   private normalizeCompanionExecSpec(spec: CompanionExecutorSpec | undefined | null): CompanionExecutorSpec {
+    const executor = this.localCompanionExecutor(spec?.executor);
     if (
       spec &&
       typeof spec === "object" &&
       (spec.mode === "inherit" || spec.mode === "override") &&
-      (spec.executor === null || typeof spec.executor === "string") &&
+      spec.executor === executor &&
       (spec.model === null || typeof spec.model === "string") &&
       (spec.effort === null || typeof spec.effort === "string")
     ) {
@@ -1427,7 +1639,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     }
     return {
       mode: spec?.mode === "override" ? "override" : "inherit",
-      executor: typeof spec?.executor === "string" ? spec.executor : null,
+      executor,
       model: typeof spec?.model === "string" ? spec.model : null,
       effort: typeof spec?.effort === "string" ? spec.effort : null,
       ...(typeof spec?.fast === "boolean" ? { fast: spec.fast } : {}),
@@ -1599,12 +1811,14 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   private buildCompanionSummary(config: CompanionInstanceConfig): CompanionSummary {
-    const activeWorkerCount =
-      this.db
-        .stmt<[string], { n: number }>(
-          "SELECT count(*) AS n FROM companion_workers WHERE companion_id = ? AND status IN ('queued', 'running')",
-        )
-        .get(config.companionId)?.n ?? 0;
+    const counts = this.db
+      .stmt<[string, string], { workers: number; blocked: number }>(
+        `SELECT
+          (SELECT count(*) FROM companion_workers WHERE companion_id = ? AND status IN ('queued', 'running')) AS workers,
+          (SELECT count(*) FROM companion_matters WHERE companion_id = ? AND status = 'blocked') AS blocked`,
+      )
+      .get(config.companionId, config.companionId);
+    const activeWorkerCount = counts?.workers ?? 0;
     const delegationCounts = this.db
       .stmt<[string, string], { active: number | null; needs: number | null }>(
         `SELECT
@@ -1652,7 +1866,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       activeWorkerCount,
       activeDelegationCount,
       unreadCount,
-      blockingCount: needsInputDelegations + pendingQuestions,
+      blockingCount: needsInputDelegations + pendingQuestions + (counts?.blocked ?? 0),
       latestActivityAt,
       latestMessage,
     });
@@ -1905,6 +2119,15 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<CompanionPublicMessage>(r, "companion_messages");
   }
 
+  latestCompanionTurnMessageId(companionId: string, turnId: string): string | null {
+    const row = this.db
+      .stmt<[string, string], { message_id: string }>(
+        "SELECT message_id FROM companion_messages WHERE companion_id = ? AND turn_id = ? ORDER BY seq DESC LIMIT 1",
+      )
+      .get(companionId, turnId);
+    return row?.message_id ?? null;
+  }
+
   nextCompanionMessageSeq(companionId: string): number {
     const row = this.db
       .stmt<[string], { next_seq: number }>(
@@ -2029,6 +2252,17 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .all(companionId, bounded),
       "companion_turns",
     );
+  }
+
+  latestCompanionMemoryReview(companionId: string): CompanionTurn | null {
+    const row = this.db
+      .stmt<[string], DataRow>(
+        `SELECT data FROM companion_turns
+         WHERE companion_id = ? AND priority = 'P4' AND json_extract(data, '$.sourceKind') = 'internal_wake'
+         ORDER BY queued_at DESC, turn_id DESC LIMIT 1`,
+      )
+      .get(companionId);
+    return this.parseRow<CompanionTurn>(row, "companion_turns");
   }
 
   companionTurn(turnId: string): CompanionTurn | null {
@@ -2309,6 +2543,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   saveCompanionMatter(matter: CompanionMatter) {
+    const wasBlocked =
+      this.db
+        .stmt<[string], { status: string }>("SELECT status FROM companion_matters WHERE matter_id = ?")
+        .get(matter.matterId)?.status === "blocked";
     this.db
       .stmt<[string, string, string, string, number, string]>(
         `INSERT INTO companion_matters (matter_id, companion_id, slug, status, updated_at, data)
@@ -2321,6 +2559,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       )
       .run(matter.matterId, matter.companionId, matter.slug, matter.status, matter.updatedAt, JSON.stringify(matter));
     this.emit({ type: "companion.matter.upserted", matter });
+    if (wasBlocked !== (matter.status === "blocked")) {
+      const companion = this.companionSummary(matter.companionId);
+      if (companion) this.emit({ type: "companion.upserted", companion });
+    }
   }
 
   recordCompanionMemoryAccess(companionId: string, relPath: string, accessedAt: number) {
@@ -2547,6 +2789,35 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   // ── agents ──
   agentCount(): number {
     return this.db.stmt<[], { n: number }>("SELECT COUNT(*) AS n FROM agents").get()?.n ?? 0;
+  }
+
+  /** Read only subagent cards of parents with a potential call-ID placeholder. Never load entire transcripts. */
+  legacyCodexSubagentCards(): Extract<Item, { kind: "subagent" }>[] {
+    const rows = this.db
+      .stmt<[], DataRow>(
+        `SELECT data FROM items WHERE kind = 'subagent' AND agent_id IN (
+         SELECT json_extract(data, '$.parentId') FROM agents
+         WHERE executor = 'codex' AND archived = 0 AND pinned = 0 AND native_id IS NULL AND turn_count = 1
+           AND CASE WHEN json_valid(data) THEN
+             json_extract(data, '$.nativeSubagent.nativeId') = json_extract(data, '$.nativeSubagent.parentToolCallId')
+           END
+       )`,
+      )
+      .all();
+    return this.parseRows<Extract<Item, { kind: "subagent" }>>(rows, "items");
+  }
+
+  /** Verify a lost spawn link without deserializing other tool inputs or outputs. */
+  hasCodexSpawn(agentId: string, turnId: string, callId: string, order: number): boolean {
+    return !!this.db
+      .stmt<[string, string, string, string, number]>(
+        `SELECT 1 FROM items WHERE agent_id = ? AND turn_id = ? AND kind = 'tool_call'
+        AND instr(data, ?) > 0 AND CASE WHEN json_valid(data) THEN
+          json_extract(data, '$.callId') = ? AND json_extract(data, '$.order') = ?
+          AND json_extract(data, '$.title') = 'spawnAgent' AND json_extract(data, '$.status') = 'completed'
+        END LIMIT 1`,
+      )
+      .get(agentId, turnId, callId, callId, order);
   }
 
   nativeSubagentAgent(ownerAgentId: string, nativeId: string): Agent | null {
@@ -2855,141 +3126,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       "turns",
     );
   }
-  turnsWindow(
-    agentId: string,
-    opts?: { aroundTurn?: number; afterTurn?: number; beforeTurn?: number; limit?: number },
-  ): TurnsWindowResult {
-    const aroundTurn =
-      opts?.aroundTurn !== undefined && Number.isFinite(opts.aroundTurn) ? Math.trunc(opts.aroundTurn) : null;
-    const afterTurn =
-      opts?.afterTurn !== undefined && Number.isFinite(opts.afterTurn) ? Math.trunc(opts.afterTurn) : null;
-    const beforeTurn =
-      opts?.beforeTurn !== undefined && Number.isFinite(opts.beforeTurn) ? Math.trunc(opts.beforeTurn) : null;
-    const rawLimit = opts?.limit !== undefined && Number.isFinite(opts.limit) && opts.limit > 0 ? opts.limit : null;
-
-    if (aroundTurn === null && afterTurn === null && beforeTurn === null && rawLimit === null) {
-      const all = this.turns(agentId);
-      return {
-        turns: all,
-        hasMore: false,
-        oldestTurnIndex: all[0]?.index ?? null,
-        hasNewer: false,
-        newestTurnIndex: all.at(-1)?.index ?? null,
-      };
-    }
-
-    const limit = rawLimit !== null ? Math.min(200, Math.max(1, Math.trunc(rawLimit))) : 40;
-    const existsOlder = (idx: number) =>
-      Boolean(
-        this.db
-          .stmt<[string, number], { ok: number }>("SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx < ? LIMIT 1")
-          .get(agentId, idx),
-      );
-    const existsNewer = (idx: number) =>
-      Boolean(
-        this.db
-          .stmt<[string, number], { ok: number }>("SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx > ? LIMIT 1")
-          .get(agentId, idx),
-      );
-
-    if (aroundTurn !== null) {
-      const center = aroundTurn;
-      const leftAsc = this.parseRows<Turn>(
-        this.db
-          .stmt<[string, number, number], DataRow>(
-            "SELECT data FROM turns WHERE agent_id = ? AND idx <= ? ORDER BY idx DESC LIMIT ?",
-          )
-          .all(agentId, center, limit + 1),
-        "turns",
-      ).reverse();
-      const rightAsc = this.parseRows<Turn>(
-        this.db
-          .stmt<[string, number, number], DataRow>(
-            "SELECT data FROM turns WHERE agent_id = ? AND idx > ? ORDER BY idx ASC LIMIT ?",
-          )
-          .all(agentId, center, limit + 1),
-        "turns",
-      );
-
-      let wantLeft = Math.min(leftAsc.length, Math.ceil(limit / 2));
-      let wantRight = Math.min(rightAsc.length, limit - wantLeft);
-      if (wantLeft + wantRight < limit) {
-        wantLeft = Math.min(leftAsc.length, limit - wantRight);
-      }
-      if (wantLeft + wantRight < limit) {
-        wantRight = Math.min(rightAsc.length, limit - wantLeft);
-      }
-
-      const turns = [...leftAsc.slice(leftAsc.length - wantLeft), ...rightAsc.slice(0, wantRight)];
-      const oldestTurnIndex = turns[0]?.index ?? null;
-      const newestTurnIndex = turns.at(-1)?.index ?? null;
-      return {
-        turns,
-        hasMore: oldestTurnIndex !== null ? existsOlder(oldestTurnIndex) : false,
-        oldestTurnIndex,
-        hasNewer: newestTurnIndex !== null ? existsNewer(newestTurnIndex) : false,
-        newestTurnIndex,
-      };
-    }
-
-    if (afterTurn !== null) {
-      const cutoff = afterTurn;
-      const rows = this.db
-        .stmt<[string, number, number], DataRow>(
-          "SELECT data FROM turns WHERE agent_id = ? AND idx > ? ORDER BY idx ASC LIMIT ?",
-        )
-        .all(agentId, cutoff, limit + 1);
-      const hasNewer = rows.length > limit;
-      const pageRows = hasNewer ? rows.slice(0, limit) : rows;
-      const turns = this.parseRows<Turn>(pageRows, "turns");
-      const oldestTurnIndex = turns[0]?.index ?? null;
-      const newestTurnIndex = turns.at(-1)?.index ?? null;
-      return {
-        turns,
-        hasMore:
-          oldestTurnIndex !== null
-            ? existsOlder(oldestTurnIndex)
-            : Boolean(
-                this.db
-                  .stmt<[string, number], { ok: number }>(
-                    "SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx <= ? LIMIT 1",
-                  )
-                  .get(agentId, cutoff),
-              ),
-        oldestTurnIndex,
-        hasNewer,
-        newestTurnIndex,
-      };
-    }
-
-    const rows =
-      beforeTurn !== null
-        ? this.db
-            .stmt<[string, number, number], DataRow>(
-              "SELECT data FROM turns WHERE agent_id = ? AND idx < ? ORDER BY idx DESC LIMIT ?",
-            )
-            .all(agentId, beforeTurn, limit + 1)
-        : this.db
-            .stmt<[string, number], DataRow>("SELECT data FROM turns WHERE agent_id = ? ORDER BY idx DESC LIMIT ?")
-            .all(agentId, limit + 1);
-    const hasMore = rows.length > limit;
-    const pageRows = hasMore ? rows.slice(0, limit) : rows;
-    const turns = this.parseRows<Turn>(pageRows, "turns").reverse();
-    const oldestTurnIndex = turns[0]?.index ?? null;
-    const newestTurnIndex = turns.at(-1)?.index ?? null;
-    const hasNewer =
-      beforeTurn !== null
-        ? newestTurnIndex !== null
-          ? existsNewer(newestTurnIndex)
-          : Boolean(
-              this.db
-                .stmt<[string, number], { ok: number }>(
-                  "SELECT 1 AS ok FROM turns WHERE agent_id = ? AND idx >= ? LIMIT 1",
-                )
-                .get(agentId, beforeTurn),
-            )
-        : false;
-    return { turns, hasMore, oldestTurnIndex, hasNewer, newestTurnIndex };
+  turnsWindow(agentId: string, opts?: TurnsWindowOptions): TurnsWindowResult {
+    return readTurnsWindow(this.db, agentId, opts, this.onCorruptRow);
   }
 
   /** Fit a contiguous window to the stored JSON size before parsing items or overlaying the live tail. */
@@ -2997,7 +3135,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     if (page.turns.length <= 1) return page;
     const itemSizes = this.db
       .stmt<[string, string], { turn_id: string; bytes: number }>(
-        `SELECT turn_id, SUM(length(CAST(data AS BLOB))) AS bytes
+        `SELECT turn_id, SUM(octet_length(data)) AS bytes
          FROM items WHERE agent_id = ? AND turn_id IN (SELECT value FROM json_each(?))
          GROUP BY turn_id`,
       )
@@ -3029,10 +3167,35 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     };
   }
 
+  /** Read a cold prefix from SQLite and reuse only a contiguous, committed suffix. */
+  private *conversationChanges(agentId: string, since: number, through: number): Generator<ConversationChange> {
+    let coldEnd = through;
+    while (coldEnd > since && this.recentChanges[coldEnd % CONVERSATION_EVENT_WINDOW]?.seq === coldEnd) coldEnd--;
+    if (coldEnd > since) {
+      // The caller bounds this range. Read just the bodies in one batch, without projecting
+      // entire events for replay. Only matching IDs can lead to a current row lookup.
+      const rows = this.db
+        .stmt<[number, number], DataRow>("SELECT data FROM events WHERE seq > ? AND seq <= ? ORDER BY seq")
+        .all(since, coldEnd);
+      for (const { data } of rows) {
+        if (!data.includes(agentId)) continue;
+        if (!data.includes("turn.upserted") && !data.includes("item.upserted") && !data.includes("item.removed"))
+          continue;
+        const event = this.parseJson<NewEvent>(data, "events");
+        const change = event && conversationChange(event);
+        if (change?.agentId === agentId) yield change;
+      }
+    }
+    for (let seq = coldEnd + 1; seq <= through; seq++) {
+      const change = this.recentChanges[seq % CONVERSATION_EVENT_WINDOW]?.change;
+      if (change?.agentId === agentId) yield change;
+    }
+  }
+
   conversationDeltaSince(
     agentId: string,
     sinceSeq: number,
-    maxEventScan = 1500,
+    maxEventScan = CONVERSATION_EVENT_WINDOW,
   ): { turns: Turn[]; items: Item[]; removedItemIds: string[] } | null {
     const currentSeq = this.lastSeq();
     if (
@@ -3044,41 +3207,25 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     ) {
       return null;
     }
-    const rows = sinceSeq === currentSeq ? [] : this.eventsSinceRaw(sinceSeq, maxEventScan + 1);
-    if (rows.length > maxEventScan) return null;
     const changedTurnIds = new Set<string>();
     const changedItemIds = new Set<string>();
     const removedItemIds = new Set<string>();
-    for (const row of rows) {
-      if (!row.data.includes(agentId)) continue;
-      if (
-        !row.data.includes("turn.upserted") &&
-        !row.data.includes("item.upserted") &&
-        !row.data.includes("item.removed")
-      ) {
-        continue;
-      }
-      const parsed = this.parseJson<Record<string, unknown>>(row.data, "events");
-      if (!parsed) continue;
-      if (parsed.type === "turn.upserted") {
-        const turn = parsed.turn as { agentId?: unknown; id?: unknown } | undefined;
-        if (turn?.agentId === agentId && typeof turn.id === "string") {
-          changedTurnIds.add(turn.id);
+    for (const change of this.conversationChanges(agentId, sinceSeq, currentSeq)) {
+      if (change.type === "item.removed") {
+        if (typeof change.itemId !== "string") continue;
+        changedItemIds.delete(change.itemId);
+        removedItemIds.add(change.itemId);
+      } else {
+        if (change.type === "item.upserted") {
+          if (typeof change.itemId !== "string") continue;
+          removedItemIds.delete(change.itemId);
+          changedItemIds.add(change.itemId);
         }
-      } else if (parsed.type === "item.upserted") {
-        const item = parsed.item as { agentId?: unknown; id?: unknown; turnId?: unknown } | undefined;
-        if (item?.agentId === agentId && typeof item.id === "string") {
-          removedItemIds.delete(item.id);
-          changedItemIds.add(item.id);
-          if (typeof item.turnId === "string") changedTurnIds.add(item.turnId);
-        }
-      } else if (parsed.type === "item.removed") {
-        if (parsed.agentId === agentId && typeof parsed.itemId === "string") {
-          changedItemIds.delete(parsed.itemId);
-          removedItemIds.add(parsed.itemId);
-        }
+        if (typeof change.turnId === "string") changedTurnIds.add(change.turnId);
       }
     }
+    // Larger deltas already require a fresh page. Don't load the same bodies twice.
+    if (!fitsConversationDelta(changedTurnIds.size, changedItemIds.size)) return null;
     const turns: Turn[] = [];
     for (const turnId of changedTurnIds) {
       const turn = this.turn(turnId);
@@ -3121,7 +3268,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number, string, number]>("UPDATE agents SET turn_count = ? WHERE id = ? AND turn_count < ?")
         .run(t.index, t.agentId, t.index);
     }
-    this.emit({ type: "turn.upserted", turn: t });
+    this.emit({ type: "turn.upserted", turn: projectAccountTurn(t) });
   }
   item(id: string): Item | null {
     const r = this.db.stmt<[string], DataRow>("SELECT data FROM items WHERE id = ?").get(id);
@@ -3133,6 +3280,20 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       "items",
     );
   }
+  /** Only the inspector reads this projection. Keep large outputs and unrelated messages out of JS. */
+  skillCandidates(agentId: string): (SkillActivityItem & { turn: number })[] {
+    const rows = this.db
+      .stmt<[string], DataRow>(
+        `SELECT json_set(json_remove(i.data, '$.text', '$.attachments', '$.output', '$.diffs'), '$.turn', t.idx) AS data
+       FROM items i JOIN turns t ON t.id = i.turn_id AND t.agent_id = i.agent_id
+       WHERE i.agent_id = ? AND (i.kind = 'user_message' OR (i.kind = 'tool_call' AND i.status = 'completed'))
+         AND i.data LIKE '%skill%'
+       ORDER BY t.idx DESC, json_extract(i.data, '$.order') DESC`,
+      )
+      .all(agentId);
+    return this.parseRows<SkillActivityItem & { turn: number }>(rows, "items");
+  }
+
   delegationItem(agentId: string, assignmentId: string): Extract<Item, { kind: "delegation" }> | null {
     const row = this.db
       .stmt<[string, string], DataRow>(
@@ -3157,6 +3318,16 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         )
         .get(agentId, turnId)?.n ?? 0
     );
+  }
+  /** Consume synchronously inside a read transaction. A budgeted read can stop mid-turn. */
+  *iterateTurnItems(agentId: string, turnId: string): Generator<Item> {
+    const statement = this.db.stmt<[string, string], DataRow>(
+      "SELECT data FROM items WHERE agent_id = ? AND turn_id = ? ORDER BY json_extract(data, '$.order')",
+    );
+    for (const row of statement.iterate(agentId, turnId)) {
+      const item = this.parseRow<Item>(row, "items");
+      if (item) yield item;
+    }
   }
   itemsForTurns(agentId: string, turnIds: readonly string[], includePendingFollowUps = true): Item[] {
     if (turnIds.length === 0) {
@@ -3374,18 +3545,21 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── receipts ──
-  receiptBinding(commandId: string): { authorityId: string; digest: string } | null {
+  receiptBinding(commandId: string): { authorityId: string; digest: string; ordinaryCommand?: true } | null {
     const row = this.db
       .stmt<[string], { authority_id: string; digest: string }>(
         "SELECT authority_id, digest FROM receipt_bindings WHERE command_id = ?",
       )
       .get(commandId);
-    return row ? { authorityId: row.authority_id, digest: row.digest } : null;
+    if (!row) return null;
+    const ordinary = /^account-c-/i.test(commandId) && this.getKv(ORDINARY_RECEIPT_KEY + commandId) === row.digest;
+    return { authorityId: row.authority_id, digest: row.digest, ...(ordinary ? { ordinaryCommand: true } : {}) };
   }
-  bindReceipt(commandId: string, authorityId: string, digest: string): void {
+  bindReceipt(commandId: string, authorityId: string, digest: string, family?: "command"): void {
     this.db
       .stmt<[string, string, string]>("INSERT INTO receipt_bindings VALUES (?, ?, ?)")
       .run(commandId, authorityId, digest);
+    if (family === "command" && /^account-c-/i.test(commandId)) this.setKv(ORDINARY_RECEIPT_KEY + commandId, digest);
   }
 
   receipt(commandId: string): Receipt | null {
@@ -3404,6 +3578,22 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       .run(JSON.stringify(r), r.commandId);
   }
 
+  // Pool creation allocates a fresh resource, so its ID cannot become reusable when
+  // the receipt window advances or the pool is deleted. Retain only the command ID
+  // and a digest of the original authority and request, outside the receipt count.
+  claimPoolCreation(commandId: string, proof: string): "new" | "expired" | "conflict" {
+    const key = `receipt.poolCreate.${commandId}`;
+    const inserted = this.db
+      .stmt<[string, string, number]>(
+        "INSERT INTO host_kv (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING",
+      )
+      .run(key, JSON.stringify(proof), Date.now()).changes;
+    const stored = this.getKv(key);
+    if (!inserted && stored !== null) return stored === proof ? "expired" : "conflict";
+    if (stored !== proof) throw new Error("Pool creation guard was not saved");
+    return "new";
+  }
+
   pruneReceipts(keepCount: number): number {
     const keep = Math.max(0, Math.trunc(keepCount));
     return this.db.transaction(() => {
@@ -3411,12 +3601,42 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         .stmt<[number], { rowid: number }>("SELECT rowid FROM receipts ORDER BY rowid DESC LIMIT 1 OFFSET ?")
         .get(keep);
       if (!cutoff) return 0;
+      this.retainAssignmentOrigins(cutoff.rowid);
+      // Adopt pre-upgrade sends only while their original bindings and results
+      // still exist. A visible clientCommandId alone cannot prove ownership.
       this.db
-        .stmt<[number]>(
-          "DELETE FROM receipt_bindings WHERE command_id IN (SELECT command_id FROM receipts WHERE rowid <= ?)",
+        .stmt<[string, number, string]>(
+          `INSERT OR IGNORE INTO host_kv (key, value, updated_at)
+           SELECT ? || r.command_id, 'true', m.created_at
+           FROM receipts r JOIN receipt_bindings b ON b.command_id = r.command_id
+           JOIN companion_messages m ON m.message_id = json_extract(iif(json_valid(r.data), r.data, NULL), '$.result.messageId')
+           WHERE r.rowid <= ? AND NOT EXISTS (SELECT 1 FROM host_kv WHERE key = ? || r.command_id)
+             AND m.role = 'user' AND json_extract(iif(json_valid(m.data), m.data, NULL), '$.clientCommandId') = r.command_id`,
         )
-        .run(cutoff.rowid);
-      return this.db.stmt<[number]>("DELETE FROM receipts WHERE rowid <= ?").run(cutoff.rowid).changes;
+        .run(COMPANION_DELIVERY_KEY, cutoff.rowid, COMPANION_DELIVERY_KEY);
+      // Keep one additional bounded window of Companion outbox deliveries.
+      // Use receipt order so identical timestamps and clock changes are harmless.
+      this.db
+        .stmt<[string, number, number]>(
+          `DELETE FROM host_kv WHERE key IN (
+            SELECT k.key FROM receipts r JOIN host_kv k ON k.key = ? || r.command_id
+            WHERE r.rowid <= ? ORDER BY r.rowid DESC LIMIT -1 OFFSET ?
+          )`,
+        )
+        .run(COMPANION_DELIVERY_KEY, cutoff.rowid, COMPANION_DELIVERIES_KEPT);
+      const expired = `SELECT r.command_id FROM receipts r WHERE r.rowid <= ?
+        AND NOT EXISTS (SELECT 1 FROM host_kv WHERE key = ? || r.command_id)`;
+      this.db
+        .stmt<[string, number, string]>(`DELETE FROM host_kv WHERE key IN (
+          SELECT ? || command_id FROM (${expired}) WHERE command_id LIKE 'account-c-%'
+        )`)
+        .run(ORDINARY_RECEIPT_KEY, cutoff.rowid, COMPANION_DELIVERY_KEY);
+      this.db
+        .stmt<[number, string]>(`DELETE FROM receipt_bindings WHERE command_id IN (${expired})`)
+        .run(cutoff.rowid, COMPANION_DELIVERY_KEY);
+      return this.db
+        .stmt<[number, string]>(`DELETE FROM receipts WHERE command_id IN (${expired})`)
+        .run(cutoff.rowid, COMPANION_DELIVERY_KEY).changes;
     })();
   }
 
@@ -3456,6 +3676,95 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       "assignments",
       (a) => this.normalizeAssignment(a),
     );
+  }
+  // Only the issuing Host can attribute a legacy operator sentinel, using
+  // the bound authority of the creation receipt. Never infer from the target.
+  snapshotAssignments(hostId: string, dataEpoch: string): Assignment[] {
+    const assignments = this.assignments();
+    const legacy = new Map(
+      assignments
+        .filter(
+          (a) =>
+            !a.fromCompanionId &&
+            a.fromAgent.agentId === "operator" &&
+            a.fromAgent.hostId === hostId &&
+            a.fromAgent.dataEpoch === dataEpoch,
+        )
+        .map((a) => [a.id, a]),
+    );
+    if (!legacy.size) return assignments;
+    const sources = this.assignmentOrigins(legacy);
+    return assignments.map((a) => {
+      const fromCompanionId = sources.get(a.id)?.companionId;
+      return fromCompanionId ? { ...a, fromCompanionId } : a;
+    });
+  }
+
+  assignmentCompanionOrigin(assignment: Assignment) {
+    return this.assignmentOrigins(new Map([[assignment.id, assignment]])).get(assignment.id) ?? null;
+  }
+
+  private *assignmentReceiptOrigins(through: number) {
+    const rows = this.db
+      .stmt<[number], { authority_id: string; data: string }>(
+        "SELECT b.authority_id, r.data FROM receipt_bindings b JOIN receipts r ON b.command_id=r.command_id " +
+          "WHERE r.rowid <= ? AND b.authority_id GLOB 'companion:*:*' AND json_valid(r.data) AND json_extract(r.data,'$.status')='accepted' " +
+          "AND json_extract(r.data,'$.result.coordinationId') IS NOT NULL",
+      )
+      .all(through);
+    for (const row of rows) {
+      const [, id, turnId] = /^companion:([^:]+):([^:]+)$/.exec(row.authority_id) ?? [];
+      const result = (JSON.parse(row.data) as Receipt).result;
+      if (!id || !turnId || !result?.coordinationId) continue;
+      const ids =
+        result.assignmentId && result.status
+          ? [result.assignmentId]
+          : result.count && result.assignmentIds
+            ? result.assignmentIds.split(",")
+            : [];
+      for (const key of ids) {
+        yield { key, coordinationId: result.coordinationId, origin: { companionId: id, turnId } };
+      }
+    }
+  }
+
+  // A live assignment and its reports can outlast the general receipt window.
+  // Retain only the bound creation identity, never a replayable command or grant.
+  private retainAssignmentOrigins(through: number): void {
+    for (const { key, coordinationId, origin } of this.assignmentReceiptOrigins(through)) {
+      if (this.assignment(key)?.coordinationId !== coordinationId) continue;
+      const name = ASSIGNMENT_ORIGIN_KEY + key;
+      const prior = this.getKv<StoredAssignmentOrigin>(name);
+      this.setKv(name, {
+        coordinationId,
+        origin: combineOrigins(prior?.coordinationId === coordinationId ? prior.origin : undefined, origin),
+      });
+    }
+    this.db
+      .stmt<[string, number]>(
+        "DELETE FROM host_kv WHERE key GLOB ? AND NOT EXISTS (SELECT 1 FROM assignments WHERE id = substr(host_kv.key, ?))",
+      )
+      .run(`${ASSIGNMENT_ORIGIN_KEY}*`, ASSIGNMENT_ORIGIN_KEY.length + 1);
+  }
+
+  assignmentOrigins(assignments: ReadonlyMap<string, Assignment>) {
+    const sources = new Map<string, AssignmentOrigin | null>();
+    if (!assignments.size) return sources;
+    const stored = this.db
+      .stmt<[string, string], { id: string; value: string }>(
+        "SELECT ids.value AS id, k.value FROM json_each(?) ids JOIN host_kv k ON k.key = ? || ids.value WHERE json_valid(k.value)",
+      )
+      .all(JSON.stringify([...assignments.keys()]), ASSIGNMENT_ORIGIN_KEY);
+    for (const row of stored) {
+      const record = JSON.parse(row.value) as StoredAssignmentOrigin;
+      if (record?.coordinationId === assignments.get(row.id)?.coordinationId) sources.set(row.id, record.origin);
+    }
+    for (const { key, coordinationId, origin } of this.assignmentReceiptOrigins(Number.MAX_SAFE_INTEGER)) {
+      if (assignments.get(key)?.coordinationId === coordinationId) {
+        sources.set(key, combineOrigins(sources.get(key), origin));
+      }
+    }
+    return sources;
   }
   assignmentForTarget(hostId: string, agentId: string): Assignment | null {
     const row = this.db
@@ -3894,12 +4203,65 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         usage.cacheWriteTokens ?? 0,
         usage.contextWindow,
         usage.costUsd ?? null,
-        Date.now(),
+        usage.updatedAt,
       );
     this.emit({ type: "turn.usage.updated", usage });
   }
 
   // ── vault credentials metadata (secrets live encrypted in vault.enc) ──
+  /** A corrupt initialization record must never look like the absence of a vault. */
+  vaultGeneration(): string | null {
+    const row = this.db.stmt<[], { value: string }>("SELECT value FROM host_kv WHERE key = 'vault.generation'").get();
+    if (!row) return null;
+    const id: unknown = JSON.parse(row.value);
+    if (typeof id !== "string" || !/^[a-f0-9]{64}$/.test(id)) throw new Error("Invalid vault generation");
+    return id;
+  }
+
+  hasVaultDependencies(): boolean {
+    return !!this.db
+      .stmt<[], { present: number }>(`SELECT 1 AS present WHERE
+      EXISTS (SELECT 1 FROM vault_credentials) OR EXISTS (SELECT 1 FROM cloud_binding)
+      OR EXISTS (SELECT 1 FROM peer_hosts WHERE json_extract(data, '$.paired') = 1)
+      OR EXISTS (SELECT 1 FROM agent_profiles WHERE json_extract(data, '$.vaultSecretBacked') = 1)`)
+      .get();
+  }
+
+  /** Include resumable leases and active attempts without loading conversation bodies or scanning historical turns. */
+  vaultSessionReferences(): { id: string; credential: string; running: number }[] {
+    return this.db
+      .stmt<[], { id: string; credential: string; running: number }>(`
+      WITH owned(id, credential) AS (
+        SELECT id, json_extract(data,'$.authBindingOverride.credentialId') FROM agents
+          WHERE json_extract(data,'$.authBindingOverride.kind') = 'host_credential'
+        UNION SELECT id, substr(json_extract(data,'$.poolLease.targetKey'),6) FROM agents
+          WHERE json_extract(data,'$.poolLease.targetKey') LIKE 'cred:%'
+        UNION SELECT id, substr(json_extract(data,'$.accountHistory.lease.targetKey'),6) FROM agents
+          WHERE json_extract(data,'$.accountHistory.lease.targetKey') LIKE 'cred:%'
+        UNION SELECT id, json_extract(data,'$.accountHistory.reference') FROM agents
+          WHERE json_extract(data,'$.accountHistory.reference') IS NOT NULL AND (
+            json_extract(data,'$.state') IN ('running','pending','waiting','unknown')
+            OR json_extract(data,'$.nativeRef.executor') = json_extract(data,'$.accountHistory.executor')
+            OR json_extract(data,'$.accountTransfer.commandId') IS NOT NULL
+          )
+        UNION SELECT a.id, COALESCE(substr(json_extract(s.value,'$.authTargetKey'),6), json_extract(a.data,'$.accountHistory.reference'))
+          FROM agents a, json_each(a.data,'$.nativeSessions') s
+          WHERE COALESCE(json_extract(s.value,'$.resumable'),1) AND (
+            json_extract(s.value,'$.authTargetKey') LIKE 'cred:%' OR (
+              json_extract(s.value,'$.authTargetKey') IS NULL AND json_extract(a.data,'$.accountHistory.reference') IS NOT NULL
+              AND json_extract(s.value,'$.executor') = json_extract(a.data,'$.accountHistory.executor')
+            )
+          )
+      )
+      SELECT id,credential,0 AS running FROM owned
+      UNION SELECT t.agent_id, json_extract(attempt.value,'$.reference'),1
+        FROM turns t, json_each(t.data,'$.accountAttempts') attempt
+        WHERE t.status = 'running' AND json_extract(attempt.value,'$.route') IN ('host_credential','gateway')
+          AND json_extract(attempt.value,'$.reference') IS NOT NULL
+    `)
+      .all();
+  }
+
   vaultCredentials(): HostCredential[] {
     return this.parseRows<HostCredential>(
       this.db.stmt<[], DataRow>("SELECT data FROM vault_credentials ORDER BY created_at, id").all(),
@@ -3929,6 +4291,34 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   // ── isolated agent profiles ──
+  trackProfileImportStage(id: string, directory: string, manifest: string) {
+    this.setKv(PROFILE_IMPORT_STAGE + id, { directory, manifest });
+  }
+
+  forgetProfileImportStage(id: string) {
+    this.deleteKv(PROFILE_IMPORT_STAGE + id);
+  }
+
+  unusedProfileImportStages() {
+    // A malformed profile cannot prove that a backup is unreferenced. Do not
+    // use agentProfiles(), which skips unreadable rows for display.
+    const rows = this.db
+      .stmt<[string, string], { key: string }>(
+        `SELECT key FROM host_kv WHERE key GLOB ? AND NOT EXISTS (
+           SELECT 1 FROM agent_profiles WHERE CASE WHEN json_valid(data)
+             THEN ? || json_extract(data, '$.importRecovery.id') = host_kv.key
+             ELSE 1 END
+         )`,
+      )
+      .all(`${PROFILE_IMPORT_STAGE}import-*`, PROFILE_IMPORT_STAGE);
+    return rows.flatMap(({ key }) => {
+      const stamp = this.getKv<{ directory: string; manifest: string }>(key);
+      return stamp
+        ? [{ id: key.slice(PROFILE_IMPORT_STAGE.length), directory: stamp.directory, manifest: stamp.manifest }]
+        : [];
+    });
+  }
+
   agentProfiles(executor?: string): AgentProfile[] {
     const rows = executor
       ? this.db
@@ -3943,7 +4333,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return this.parseRow<AgentProfile>(row, "agent_profiles");
   }
 
-  saveAgentProfile(profile: AgentProfile, opts: { emit?: boolean } = {}) {
+  saveAgentProfile(profile: AgentProfile, opts: { emit?: boolean | "login_changes" } = {}) {
+    const previous = this.agentProfile(profile.id);
     this.db
       .stmt<[string, string, string, number, number]>(
         `INSERT INTO agent_profiles (id, executor, data, created_at, updated_at)
@@ -3951,7 +4342,27 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
          ON CONFLICT(id) DO UPDATE SET executor = excluded.executor, data = excluded.data, updated_at = excluded.updated_at`,
       )
       .run(profile.id, profile.executor, JSON.stringify(profile), profile.createdAt, profile.updatedAt);
-    if (opts.emit !== false) this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
+    // A reviewed pool choice also describes the member logins. Revoke old
+    // previews in the same transaction, including previews made while a new
+    // login was pending. Quota and display-only edits keep the revision.
+    const loginChanged =
+      previous &&
+      (previous.configRevision !== profile.configRevision ||
+        Boolean(previous.loginUnconfirmed) !== Boolean(profile.loginUnconfirmed));
+    if (loginChanged) {
+      const affected = this.accountPools(profile.executor).filter((pool) =>
+        pool.members.some(({ target }) => target.kind === "isolated_profile" && target.profileId === profile.id),
+      );
+      for (const pool of affected) {
+        this.saveAccountPool(
+          { ...pool, configRevision: newId("cfg"), updatedAt: Math.max(profile.updatedAt, pool.updatedAt + 1) },
+          { emit: false },
+        );
+      }
+      if (affected.length) this.emitAccountPoolsUpdated();
+    }
+    if (opts.emit === "login_changes" ? loginChanged : opts.emit !== false)
+      this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
   }
 
   deleteAgentProfile(id: string, opts: { emit?: boolean } = {}) {
@@ -3959,15 +4370,38 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     if (r.changes && opts.emit !== false) this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
   }
 
-  emitProfilesUpdated() {
-    if (this.pending) {
-      this.emit({ type: "profiles.updated", profiles: this.agentProfiles() });
-    } else {
-      this.write(() => this.emit({ type: "profiles.updated", profiles: this.agentProfiles() }));
-    }
+  emitProfilesUpdated(origin?: { quotaObservation: true }) {
+    const publish = () => this.emit({ type: "profiles.updated", profiles: this.agentProfiles(), ...origin });
+    if (this.pending) publish();
+    else this.write(publish);
   }
 
   // ── executor bindings ──
+  private bindingHistoryKey(kind: "removed" | "clearedLaunch", executor: string, scope: ExecutorBinding["scope"]) {
+    const id = scope.kind === "workspace" ? scope.workspaceId : scope.kind === "project" ? scope.projectId : null;
+    return `binding.${kind}:${JSON.stringify([executor, scope.kind, id])}`;
+  }
+
+  removedBindingRevision(executor: string, scope: ExecutorBinding["scope"]) {
+    return this.getKv<number>(this.bindingHistoryKey("removed", executor, scope));
+  }
+
+  clearedBindingLaunch(binding: ExecutorBinding) {
+    return this.getKv<ClearedBindingLaunch>(this.bindingHistoryKey("clearedLaunch", binding.executor, binding.scope));
+  }
+
+  // Remember field names only. Old windows can outlive a restart or a binding's deletion and recreation.
+  private rememberClearedLaunch(previous: ExecutorBinding, next?: ExecutorBinding) {
+    const customBinary = previous.customBinary != null && next?.customBinary == null;
+    const removed = Object.keys(previous.envOverrides).filter((key) => !next || !Object.hasOwn(next.envOverrides, key));
+    if (!customBinary && !removed.length) return;
+    const cleared = this.clearedBindingLaunch(previous);
+    this.setKv(this.bindingHistoryKey("clearedLaunch", previous.executor, previous.scope), {
+      customBinary: customBinary || !!cleared?.customBinary,
+      envKeys: [...new Set([...(cleared?.envKeys ?? []), ...removed])],
+    });
+  }
+
   executorBindings(executor?: string): ExecutorBinding[] {
     const rows = executor
       ? this.db
@@ -3995,9 +4429,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         "SELECT id, data FROM executor_bindings WHERE executor = ? AND scope_kind = ? AND scope_id = ?",
       )
       .get(binding.executor, binding.scope.kind, scopeId);
-    const prevTargetKind = existing
-      ? (this.parseJson<ExecutorBinding>(existing.data, "executor_bindings")?.target?.kind ?? null)
-      : null;
+    const previous = existing ? this.parseJson<ExecutorBinding>(existing.data, "executor_bindings") : null;
     const effective = existing && existing.id !== binding.id ? { ...binding, id: existing.id } : binding;
     this.db
       .stmt<[string, string, string, string, string, number]>(
@@ -4013,8 +4445,10 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         JSON.stringify(effective),
         effective.updatedAt,
       );
+    if (previous) this.rememberClearedLaunch(previous, effective);
+    if (!existing) this.deleteKv(this.bindingHistoryKey("removed", binding.executor, binding.scope));
     this.emit({ type: "bindings.updated", bindings: this.executorBindings() });
-    if (effective.target.kind === "host_credential" || prevTargetKind === "host_credential") {
+    if (effective.target.kind === "host_credential" || previous?.target?.kind === "host_credential") {
       this.emit({ type: "vault.updated", credentials: this.enrichedVaultCredentials() });
     }
   }
@@ -4023,6 +4457,11 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const existing = this.executorBinding(id);
     const r = this.db.stmt<[string]>("DELETE FROM executor_bindings WHERE id = ?").run(id);
     if (r.changes) {
+      // A legacy editor can still echo the removed target after restore and restart.
+      if (existing) {
+        this.rememberClearedLaunch(existing);
+        this.setKv(this.bindingHistoryKey("removed", existing.executor, existing.scope), existing.updatedAt);
+      }
       this.emit({ type: "bindings.updated", bindings: this.executorBindings() });
       if (existing?.target.kind === "host_credential") {
         this.emit({ type: "vault.updated", credentials: this.enrichedVaultCredentials() });
@@ -4139,7 +4578,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     return { ...pool, health: this.accountPoolHealth(pool.id) };
   }
 
-  saveAccountPool(pool: AccountPool) {
+  saveAccountPool(pool: AccountPool, opts: { emit?: boolean } = {}) {
     const { health: _health, ...stored } = pool;
     this.db
       .stmt<[string, string, string, number, number]>(
@@ -4157,7 +4596,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
           .run(pool.id, existingId);
       }
     }
-    this.emit({ type: "pools.updated", pools: this.accountPools() });
+    if (opts.emit !== false) this.emit({ type: "pools.updated", pools: this.accountPools() });
   }
 
   deleteAccountPool(id: string) {

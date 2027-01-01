@@ -139,6 +139,8 @@ export function attachStudioPopup() {
     for (const button of main.querySelectorAll("button")) button.disabled = true;
     const mark = main.querySelector("button[data-action=mark]");
     const count = mark?.querySelector("small");
+    const studio = main.querySelector<HTMLButtonElement>("button[data-action=workbench]");
+    const studioTitle = studio?.title ?? "";
     let ready = false;
     let base = 0,
       since = Date.now(),
@@ -159,6 +161,16 @@ export function attachStudioPopup() {
       if (count) {
         count.hidden = !v.count;
         count.textContent = v.count > 99 ? "99+" : String(v.count);
+      }
+      if (studio) {
+        studio.dataset.cameraWarning = String(!!(v.lowSpace || v.cameraWarning));
+        studio.title = [studioTitle, v.lowSpace && studio.dataset.storageHint, v.cameraStatus]
+          .filter(Boolean)
+          .join(" · ");
+        studio.setAttribute("aria-label", studio.title);
+        const label =
+          (v.lowSpace ? studio.dataset.storage : v.cameraWarning ? studio.dataset.camera : "") || studioTitle;
+        if (studio.lastChild?.nodeType === Node.TEXT_NODE) studio.lastChild.textContent = label;
       }
       main.dataset.paused = String(paused);
     });
@@ -185,12 +197,13 @@ export function attachStudioWorkbench() {
         }
       : {}),
     claimCapture: () => ipcRenderer.invoke("studio:claim-capture"),
+    ownsCapture: (id: string, session: string) => ipcRenderer.invoke("studio:owns-capture", id, session),
     prepare: (state: unknown) => ipcRenderer.invoke("studio:prepare", state),
     notesId: (canExclude: boolean) => ipcRenderer.invoke("studio:notes-id", canExclude),
     cancelControls: () => ipcRenderer.invoke("studio:cancel-controls"),
     controlsId: () => ipcRenderer.invoke("studio:controls-id"),
     previewId: () => ipcRenderer.invoke("studio:preview-id"),
-    conceal: () => ipcRenderer.invoke("studio:conceal"),
+    conceal: (reveal?: boolean) => ipcRenderer.invoke("studio:conceal", reveal === true),
     leave: (reveal: boolean) => ipcRenderer.invoke("studio:leave", reveal === true),
     highlight: () => ipcRenderer.invoke("studio:highlight"),
     meter: (v: number) => ipcRenderer.send("studio:meter", v),
@@ -226,6 +239,10 @@ export function attachStudioWorkbench() {
         (p.markers?.length ?? 0) +
         (p.takes?.reduce((n: number, t: { markers: number[] }) => n + t.markers.length, 0) ?? 0),
       camera: d.capture?.camera,
+      cameraPending: !!p.cameraUpload && p.status === "paused",
+      lowSpace: p.warnings?.includes("studio_storage_low") === true,
+      cameraStatus: d.cameraStatus,
+      cameraWarning: d.cameraWarning,
       controlsWindowId: d.capture?.controlsWindowId,
       cameraWindowId: d.capture?.cameraWindowId,
       notesWindowId: d.capture?.notesWindowId,

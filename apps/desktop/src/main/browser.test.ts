@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { createContext, runInContext } from "node:vm";
 import { describe, expect, it, vi } from "vitest";
 
@@ -6,6 +7,7 @@ const electronMock = vi.hoisted(() => {
     string,
     {
       on: ReturnType<typeof vi.fn>;
+      registerPreloadScript: ReturnType<typeof vi.fn>;
       setPermissionRequestHandler: ReturnType<typeof vi.fn>;
       setPermissionCheckHandler: ReturnType<typeof vi.fn>;
       cookies: { set: ReturnType<typeof vi.fn> };
@@ -20,11 +22,15 @@ const electronMock = vi.hoisted(() => {
   >();
   return {
     sessions,
+    executeInMainWorld: vi.fn(),
+    fromId: vi.fn(),
+    setBadgeCount: vi.fn(),
     fromPartition: vi.fn((partition: string) => {
       let ses = sessions.get(partition);
       if (!ses) {
         ses = {
           on: vi.fn(),
+          registerPreloadScript: vi.fn(),
           setPermissionRequestHandler: vi.fn(),
           setPermissionCheckHandler: vi.fn(),
           cookies: { set: vi.fn(async () => {}) },
@@ -47,7 +53,10 @@ const electronMock = vi.hoisted(() => {
 });
 
 vi.mock("electron", () => ({
+  app: { getBadgeCount: () => 6, setBadgeCount: electronMock.setBadgeCount },
+  contextBridge: { executeInMainWorld: electronMock.executeInMainWorld },
   session: { fromPartition: electronMock.fromPartition },
+  webFrameMain: { fromId: electronMock.fromId },
   clipboard: { write: electronMock.clipboardWrite },
   ClipboardItem: class {
     readonly items: Record<string, unknown>;
@@ -60,8 +69,10 @@ vi.mock("electron", () => ({
 
 import {
   browserPartition,
+  browserSession,
   createDesktopBrowserController,
   extractHtmlHeadMeta,
+  guardBrowserSubframeBadges,
   isAllowedBrowserPartition,
   isDevToolsPartition,
   parseCookiesInput,
@@ -300,7 +311,179 @@ describe("browser controller helpers", () => {
   });
 });
 
+describe("browser tab media playback", () => {
+  function setup() {
+    const handlers = new Map<string, (win: unknown, ...args: unknown[]) => unknown>();
+    const controller = createDesktopBrowserController({
+      desktopData: "/tmp/ramulus-browser-test",
+      handle: (channel, fn) => handlers.set(channel, fn as (win: unknown, ...args: unknown[]) => unknown),
+      isQuitting: () => false,
+    });
+    controller.registerHandlers();
+    const visibility = handlers.get("ramulus:browser-set-visibility")!;
+    function openWindow() {
+      const webContents = Object.assign(new EventEmitter(), { send: vi.fn() });
+      const win = Object.assign(new EventEmitter(), { webContents, isDestroyed: () => false });
+      controller.attachWindow(win as never);
+      return (id: number, visible?: boolean) => {
+        const frame = {
+          url: "https://player.example/",
+          isDestroyed: () => false,
+          detached: false,
+          executeJavaScript: vi.fn(async (_code: string) => {}),
+        };
+        const mainFrame = { ...frame, framesInSubtree: [] as (typeof frame)[] };
+        mainFrame.framesInSubtree.push(mainFrame);
+        let audible = false;
+        const guest = Object.assign(new EventEmitter(), {
+          id,
+          mainFrame,
+          isDestroyed: () => false,
+          isCurrentlyAudible: () => audible,
+          setWindowOpenHandler: vi.fn(),
+          executeJavaScriptInIsolatedWorld: vi.fn(async (_world: number, _scripts: { code: string }[]) => {}),
+        });
+        webContents.emit("did-attach-webview", {}, guest);
+        const show = (value: boolean) => visibility(win, id, value);
+        const sound = (value: boolean) => {
+          audible = value;
+          guest.emit("audio-state-changed", { audible });
+        };
+        if (visible !== undefined) show(visible);
+        return { guest, show, sound, send: webContents.send, pause: guest.executeJavaScriptInIsolatedWorld };
+      };
+    }
+    return { tab: openWindow(), openWindow };
+  }
+
+  it("keeps playing across switches and muted previews, then pauses only hidden siblings on sound", () => {
+    const { tab, openWindow } = setup();
+    const first = tab(1, true);
+    const second = tab(2, false);
+    const split = tab(3, true);
+    const unregistered = tab(4);
+    const separate = openWindow()(5, false);
+    first.sound(true);
+    split.sound(true);
+    unregistered.sound(true);
+    separate.sound(true);
+    first.show(false);
+    second.show(true);
+    second.guest.emit("media-started-playing");
+    expect(second.send).not.toHaveBeenCalledWith("ramulus:browser-media-changed", { guestId: 2, audible: true });
+    expect(first.pause).not.toHaveBeenCalled();
+    second.sound(true);
+    expect(second.send).toHaveBeenLastCalledWith("ramulus:browser-media-changed", { guestId: 2, audible: true });
+    expect(first.pause).toHaveBeenCalledOnce();
+    expect(split.pause).not.toHaveBeenCalled();
+    expect(unregistered.pause).not.toHaveBeenCalled();
+    expect(separate.pause).not.toHaveBeenCalled();
+    first.sound(false);
+    expect(first.send).toHaveBeenLastCalledWith("ramulus:browser-media-changed", { guestId: 1, audible: false });
+    first.show(true);
+    second.show(false);
+    expect(second.pause).not.toHaveBeenCalled();
+    first.sound(true);
+    expect(second.pause).toHaveBeenCalledOnce();
+  });
+
+  it("does not let background sound take over or target a closed or silent tab", () => {
+    const { tab } = setup();
+    const hidden = tab(1, false);
+    const closed = tab(2, false);
+    const silent = tab(3, false);
+    closed.sound(true);
+    hidden.sound(true);
+    expect(closed.pause).not.toHaveBeenCalled();
+    closed.guest.emit("destroyed");
+    tab(4, true).sound(true);
+    expect(hidden.pause).toHaveBeenCalledOnce();
+    expect(closed.pause).not.toHaveBeenCalled();
+    expect(silent.pause).not.toHaveBeenCalled();
+  });
+
+  it("still pauses a movie during a quiet passage, but forgets paused and navigated players", () => {
+    const { tab } = setup();
+    const movie = tab(1, true);
+    movie.guest.emit("media-started-playing");
+    movie.sound(true);
+    movie.show(false);
+    movie.sound(false);
+    const paused = tab(2, false);
+    paused.guest.emit("media-started-playing");
+    paused.guest.emit("media-paused");
+    const replaced = tab(3, false);
+    replaced.guest.emit("media-started-playing");
+    replaced.guest.emit("did-navigate");
+    tab(4, true).sound(true);
+    expect(movie.pause).toHaveBeenCalledOnce();
+    expect(paused.pause).not.toHaveBeenCalled();
+    expect(replaced.pause).not.toHaveBeenCalled();
+  });
+
+  it("pauses playing elements in pages and embedded frames without touching muted media or calls", () => {
+    const { tab } = setup();
+    const background = tab(1, false);
+    background.sound(true);
+    const { mainFrame } = background.guest;
+    const embed = { ...mainFrame, url: "https://embed.example/", executeJavaScript: vi.fn(async () => {}) };
+    mainFrame.framesInSubtree.push(embed);
+    tab(2, true).sound(true);
+    const code = background.pause.mock.calls[0]![1][0]!.code;
+    expect(embed.executeJavaScript).toHaveBeenCalledWith(code);
+    const player = { volume: 1, pause: vi.fn() };
+    const skip = vi.fn();
+    const media = [
+      player,
+      { volume: 1, muted: true, pause: skip },
+      { volume: 0, pause: skip },
+      { volume: 1, paused: true, pause: skip },
+      { volume: 1, ended: true, pause: skip },
+      { volume: 1, srcObject: {}, pause: skip },
+    ];
+    runInContext(code, createContext({ document: { querySelectorAll: () => media } }));
+    expect(player.pause).toHaveBeenCalledOnce();
+    expect(skip).not.toHaveBeenCalled();
+  });
+});
+
 describe("browser webview security boundary", () => {
+  it("guards child navigations only in browser profiles and clears early Dock writes", async () => {
+    const other = Object.assign(new EventEmitter(), { session: {} });
+    guardBrowserSubframeBadges(other as never);
+    expect(other.listenerCount("did-frame-navigate")).toBe(0);
+
+    const contents = Object.assign(new EventEmitter(), { session: browserSession("persist:ramulus-browser-frames") });
+    guardBrowserSubframeBadges(contents as never);
+    const navigate = (main: boolean) =>
+      contents.emit("did-frame-navigate", {}, "https://example.org", 200, "", main, 4, 7);
+    navigate(true);
+    expect(electronMock.fromId).not.toHaveBeenCalled();
+    const navigator = Object.create({ setAppBadge: vi.fn(), clearAppBadge: vi.fn() });
+    electronMock.fromId.mockReturnValueOnce({
+      isDestroyed: () => false,
+      executeJavaScript: async (script: string) => runInContext(script, createContext({ navigator })),
+    });
+    navigate(false);
+    await Promise.resolve();
+    expect(electronMock.fromId).toHaveBeenCalledWith(4, 7);
+    expect("setAppBadge" in navigator).toBe(false);
+    expect("clearAppBadge" in navigator).toBe(false);
+    expect(electronMock.setBadgeCount.mock.calls).toEqual(process.platform === "darwin" ? [[0]] : []);
+    expect(() => navigate(false)).not.toThrow(); // The frame is already gone.
+  });
+
+  it("removes only the application badge APIs from the guest navigator", async () => {
+    await import("../preload/browser-badging.ts");
+    const { func } = electronMock.executeInMainWorld.mock.calls[0]![0];
+    const prototype = { setAppBadge: vi.fn(), clearAppBadge: vi.fn(), share: vi.fn() };
+    const navigator = Object.create(prototype);
+    runInContext(`(${func.toString()})()`, createContext({ navigator }));
+    expect("setAppBadge" in navigator).toBe(false);
+    expect("clearAppBadge" in navigator).toBe(false);
+    expect(navigator.share).toBe(prototype.share);
+  });
+
   it("strips guest preload, enforces sandbox/isolation, validates partition/src, and guards owned guests", async () => {
     const handlers = new Map<string, (win: unknown, ...args: unknown[]) => unknown>();
     const controller = createDesktopBrowserController({
@@ -340,6 +523,13 @@ describe("browser webview security boundary", () => {
     });
     expect(preventOk).not.toHaveBeenCalled();
     expect(prefs.preload).toBeUndefined();
+    const profile = electronMock.sessions.get("persist:ramulus-browser-default");
+    willAttach?.({ preventDefault: preventOk }, {}, { partition: "persist:ramulus-browser-default" });
+    const filePath = expect.stringMatching(/browser-badging\.cjs$/);
+    expect(profile?.registerPreloadScript.mock.calls).toEqual([
+      [{ type: "frame", filePath }],
+      [{ type: "service-worker", filePath }],
+    ]);
     expect(prefs).toMatchObject({
       nodeIntegration: false,
       nodeIntegrationInSubFrames: false,

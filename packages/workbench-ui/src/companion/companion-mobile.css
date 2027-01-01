@@ -1,8 +1,8 @@
 /* A single phone conversation has one floating identity. The two side controls
    stay at the safe edges as the name capsule grows to fit live activity. */
 .app[data-companion-talk] {
-  --talk-face: 86px;
-  --talk-overlap: 20px;
+  --talk-face: 80px;
+  --talk-overlap: 16px;
   --talk-top: calc(var(--mob-top-pad-t) + var(--talk-face) - var(--talk-overlap) + 44px);
   --talk-glass: var(--mob-glass-bg-strong, var(--glass-pop));
 }
@@ -93,7 +93,6 @@
 }
 .companion-mobile-portrait {
   position: relative;
-  z-index: 1;
   width: var(--talk-face);
   height: var(--talk-face);
   background: transparent;
@@ -109,12 +108,14 @@
   display: none;
 }
 .companion-mobile-identity {
+  /* Keep the overlapping edge of the name tappable above the portrait. */
   isolation: isolate;
   position: relative;
+  gap: 4px;
   max-width: min(100%, 11em);
   height: 44px;
   margin-top: calc(-1 * var(--talk-overlap));
-  padding: 1px 14px 0;
+  padding-inline: 12px;
   font-size: var(--text-title);
   line-height: var(--leading-control);
   font-weight: var(--weight-medium);
@@ -124,7 +125,7 @@
   content: "";
   box-shadow: var(--elevation-raised);
   position: absolute;
-  inset: 3px 0;
+  inset: 6px 0;
   z-index: -1;
 }
 .companion-mobile-identity:active {
@@ -133,7 +134,7 @@
 /* Keep long replies under the translucent top fade while reserving the full
    first line for the reader. Operational banners must remain actionable. */
 .app[data-companion-talk] .companion-talk-stage[data-phone-talk] .companion-stream-scroll {
-  padding: var(--talk-clearance) calc(16px + var(--sar)) 18px calc(16px + var(--sal));
+  padding: var(--talk-clearance) calc(16px + var(--sar)) 36px calc(16px + var(--sal));
   scroll-padding-top: var(--talk-clearance);
   scrollbar-gutter: auto;
   --talk-mask: linear-gradient(
@@ -158,8 +159,39 @@
 :root[data-appearance="dark"] .companion-talk-stage[data-phone-talk]:not(.has-backdrop) .companion-stream-wrap {
   --companion-reply-bg: color-mix(in oklab, var(--text) 8%, var(--surface));
 }
+.app[data-companion-talk] .companion-worker-card,
 .app[data-companion-talk] .companion-msg-bubble:not([data-has-genui="true"]) {
   max-width: 86%;
+}
+.app[data-companion-talk] .companion-choice-row {
+  width: 86%;
+  max-width: 100%;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11em), 1fr));
+  gap: 6px;
+}
+.app[data-companion-talk] .companion-choice-pill {
+  min-width: 0;
+  min-height: 44px;
+  height: auto;
+  padding: 9px 14px;
+  justify-content: center;
+  font-size: var(--text-nav);
+  text-wrap: balance;
+  overflow-wrap: anywhere;
+  box-shadow: none;
+}
+.app[data-companion-talk] .companion-choice-mark:empty {
+  display: none;
+}
+.app[data-companion-talk] .companion-refs-row {
+  max-width: 100%;
+}
+.app[data-companion-talk] .companion-ref-pill {
+  max-width: min(100%, 230px);
+  font-size: var(--text-caption);
+}
+.app[data-companion-talk] .companion-msg-bubble:not([data-has-genui="true"]) {
   padding: 11px 15px;
   border-radius: var(--radius-message);
 }
@@ -170,7 +202,8 @@
   padding-bottom: 2px;
 }
 
-.companion-talk-stage[data-phone-talk][data-has-banner] {
+/* The inert search slot still occupies space until its fold completes. */
+.companion-talk-stage[data-phone-talk]:is([data-has-banner], :has(> .companion-search-slot)) {
   padding-top: var(--talk-top);
   --talk-clearance: 8px;
 }
@@ -186,14 +219,15 @@
 
 /* Move the welcome portrait and greeting together without reflowing the
    message list. The two navigation controls stay at the safe edges. */
-.companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner]) {
+.companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner], :has(> .companion-search-slot)) {
   --welcome-y: max(0px, calc(var(--vp-h) * 0.48 - var(--talk-top)));
   --welcome-zoom: 1.4;
-}
-.app[data-kb-open] .companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner]),
-.companion-talk-stage[data-phone-talk][data-empty]:not([data-has-banner]):has(.composer[data-expanded]) {
-  --welcome-y: max(0px, calc(var(--vp-h) * 0.27 - var(--talk-top)));
-  --welcome-zoom: 1.1;
+
+  .app[data-kb-open] &,
+  &:has(.composer[data-expanded]) {
+    --welcome-y: max(0px, calc(var(--vp-h) * 0.27 - var(--talk-top)));
+    --welcome-zoom: 1.1;
+  }
 }
 .companion-talk-stage[data-phone-talk] :is(.companion-mobile-person, .companion-empty-chat) {
   translate: 0 var(--welcome-y, 0px);
@@ -229,7 +263,10 @@
    when the keyboard moves. Short screens and search need a single row. */
 .app[data-companion-talk][data-vh-band="compact"][data-kb-open="true"],
 .app[data-companion-talk][data-vh-band="tight"],
-.app[data-companion-talk]:has(.companion-talk-stage[data-phone-talk][data-has-banner]) {
+.app[data-companion-talk]:has(
+  .companion-talk-stage[data-phone-talk][data-has-banner],
+  .companion-talk-stage[data-phone-talk] > .companion-search-slot
+) {
   --talk-face: 48px;
   --talk-top: calc(var(--mob-top-pad-t) + 54px);
 }
@@ -260,9 +297,6 @@
     font-size: var(--text-nav);
     min-width: 0;
   }
-  .companion-mobile-person .companion-mobile-identity::before {
-    inset-block: 5px;
-  }
 }
 
 .app[data-companion-talk] .dock.companion-composer-dock {
@@ -274,8 +308,7 @@
    The resting phone row is reserved for composing actions and the draft. */
 
 .app[data-companion-talk] .companion-composer[data-compact="auto"] {
-  & .cbar .r:has(.voice-btn) > .send.morph:disabled:not(:has(.spin)),
-  &:has(.send:not(:disabled), .stopb) .voice-btn:not(.on, .is-transcribing) {
+  & .cbar .r:has(.voice-btn) > .send.morph:disabled:not(:has(.spin)) {
     display: none;
   }
   & .cbar-strip .chip.model {
@@ -305,11 +338,16 @@
     [data-has-materials]
   ) {
   --composer-rest-control: 44px;
-  min-height: 52px;
+  --composer-rest-pad: 1px;
   margin-inline: 0;
-  padding: 3px 5px;
+  padding: var(--composer-rest-pad) 4px;
   & > .composer-surface {
     border-radius: var(--radius-pill);
+  }
+  /* The 44px buttons already fill the resting row's touch area. */
+  & .cbar [data-composer-add]::before,
+  & .cbar :is(.voice-btn, .send, .stopb)::after {
+    inset: 0;
   }
   & .cbar :is([data-composer-add], .voice-btn) .i {
     width: 23px;
@@ -326,6 +364,169 @@
   }
   .app[data-companion-talk] .companion-composer[data-compact="auto"] .cbar-strip .chip.model {
     max-width: calc(100cqw - 115px);
+  }
+}
+
+/* Keep the action column stable. A task's state belongs below its name
+   when the two trailing controls already take up 90px. */
+:root:is([data-tier="mobile"], [data-pointer="coarse"]) .companion-panel {
+  .companion-orow-main:has(> .companion-work-avatar):has(> .companion-orow-meta) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    row-gap: 2px;
+  }
+  .companion-orow-main > .companion-work-avatar {
+    grid-row: 1 / 3;
+  }
+  .companion-orow-main:has(> .companion-work-avatar) > .companion-orow-meta {
+    grid-column: 2;
+    font-family: inherit;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .companion-orow-main:has(> .companion-work-avatar) .companion-orow-title {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+  }
+  .companion-orow-acts .btn,
+  .companion-sec-more,
+  .companion-panel-subtabs-seg > button {
+    min-height: 44px;
+  }
+}
+
+:root[data-tier="mobile"] .companion-panel {
+  .companion-project-tools .sb-filter {
+    min-height: 44px;
+  }
+  .companion-project-tools input {
+    font-size: max(16px, var(--text-nav));
+  }
+  .companion-panel-subtabs-seg > button {
+    font-size: var(--text-caption);
+  }
+  .companion-ws-agent-title {
+    font-size: var(--text-nav);
+  }
+  .companion-ws-agent-sub,
+  .companion-orow-meta {
+    font-size: var(--text-caption);
+  }
+  .companion-ws-agent-row {
+    padding-block: 6px;
+    border-radius: var(--radius-control);
+  }
+  .companion-ws-drill-bar {
+    border: 0;
+  }
+}
+
+:root[data-tier="mobile"] .companion-workspace-stage {
+  padding: 0 calc(6px + var(--sar)) var(--sab-eff) calc(6px + var(--sal));
+  .companion-ws-drill-id > b {
+    display: none;
+  }
+  .companion-ws-drill-bar {
+    padding: 0 6px 4px 10px;
+  }
+}
+
+:root:is([data-tier="mobile"], [data-pointer="coarse"]) .companion-del-card {
+  .companion-del-head {
+    flex-wrap: wrap;
+    gap: 4px 8px;
+  }
+  .companion-del-pair {
+    flex: 1 1 12em;
+    gap: 2px;
+  }
+  .companion-del-av-btn {
+    width: 44px;
+    height: 44px;
+    border-radius: var(--radius-round);
+  }
+  .companion-del-reply-input {
+    min-height: 44px;
+    font-size: max(16px, var(--text-nav));
+  }
+  .btn {
+    min-height: 44px;
+  }
+}
+
+/* Matter and delegation action labels can include a Companion's name.
+   Keep both choices visible in the sticky footer, even at large text sizes. */
+.dlg.is-mobile-sheet .companion-task-form {
+  /* The sheet already displays the delegation title above the form. */
+  .wiz-h-row {
+    display: none;
+  }
+  .companion-worker-picker,
+  .input:not(textarea) {
+    min-height: 44px;
+  }
+  .wiz-f {
+    display: grid;
+    grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+    align-items: stretch;
+    gap: 8px;
+  }
+  .wiz-f .sp {
+    display: none;
+  }
+  .wiz-f .btn {
+    height: auto;
+    min-height: 44px;
+    padding: 8px;
+    min-width: 0;
+    font-size: var(--text-nav);
+    line-height: var(--leading-control);
+    white-space: normal;
+    text-wrap: balance;
+    text-align: center;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* Let each capability carry its own switch and status without another
+   enclosing card. Keep the top-level settings and add actions in reach. */
+:root[data-tier="mobile"] .companion-doc.companion-capabilities-page {
+  padding-block: 6px calc(20px + var(--sab-eff));
+  gap: 8px;
+  & > .companion-page-head {
+    align-items: center;
+    gap: 4px;
+    padding-inline-start: 4px;
+  }
+  & > .companion-page-head h1 {
+    font-size: var(--text-heading);
+    overflow-wrap: anywhere;
+  }
+  .companion-cfg-section {
+    gap: 6px;
+  }
+  .companion-capability-item {
+    gap: 6px 10px;
+    padding: 12px;
+    border-color: transparent;
+    background: var(--stage-card);
+    border-radius: var(--radius-card);
+  }
+  .companion-capability-item-copy > :is(strong, span) {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  & > .companion-page-head .btn,
+  .companion-cfg-section .btn,
+  & > .companion-section-head .btn {
+    min-height: 44px;
+    height: auto;
+    white-space: normal;
+    text-align: center;
   }
 }
 

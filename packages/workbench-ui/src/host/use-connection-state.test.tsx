@@ -5,15 +5,18 @@ import {
   type HostStore,
   SILENT_RECONNECT_GRACE_MS,
 } from "@ramulus/client";
+import * as releasePolicy from "@ramulus/client/release-policy";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/fixture-client.ts";
 import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
 import * as platformIO from "../platform-io.ts";
 import * as settingsPages from "../settings/SettingsPages.tsx";
+import { selectWorktrees } from "../shell/navigation.test-support.ts";
 import { outboxStore } from "../state/outbox-store.ts";
 import { Workbench } from "../Workbench.tsx";
+import { setWindowInactive } from "../workbench/use-now.ts";
 import {
   ACTIVE_RETRY_WINDOW_MS,
   buildConnectionGuidance,
@@ -89,6 +92,12 @@ function wrapStoreState(
     },
   };
 }
+
+beforeEach(() => {
+  // Mounting the mobile shell must not contact the public policy service in connection tests.
+  const read = vi.spyOn(releasePolicy, "readPolicy").mockRejectedValue(new Error("Policy unavailable"));
+  return () => read.mockRestore();
+});
 
 afterEach(() => {
   cleanup();
@@ -339,7 +348,7 @@ describe("classifyConnectionPhase & buildConnectionGuidance", () => {
 });
 
 describe("Mobile & Tablet connection guidance UI", () => {
-  it("keeps healthy local A selected when remote B fails and remote C is live", async () => {
+  it("keeps healthy local A selected and remote B quiet during a brief outage while C is live", async () => {
     const base = createHostStore(createFixtureClient({ script: false, latencyMs: 0 }));
     const sources = ["A", "B", "C"].map(
       (key): HostSourceSummary => ({
@@ -357,7 +366,8 @@ describe("Mobile & Tablet connection guidance UI", () => {
         paths: ["lan"],
         mode: "auto",
         connection: key === "B" ? "reconnecting" : "live",
-        error: null,
+        silentReconnectGrace: key === "B",
+        error: key === "B" ? "Failed to fetch" : null,
         rttMs: null,
       }),
     );
@@ -376,6 +386,10 @@ describe("Mobile & Tablet connection guidance UI", () => {
     expect(tag?.textContent).toContain("Machine A");
     expect(tag?.getAttribute("data-tip")).toContain(createI18n("zh-CN").t("conn.live"));
     expect(tag?.textContent).not.toContain("2/3");
+    const sibling = document.querySelector('[data-host-key="B"].sb-host-group');
+    expect(sibling).toBeTruthy();
+    expect(sibling?.querySelector(".sb-host-state, [aria-label*='重试']")).toBeNull();
+    expect(sibling?.textContent).not.toContain("Failed to fetch");
     fireEvent.click(tag!);
     expect((await screen.findAllByText("Machine B")).length).toBeGreaterThan(0);
     expect(screen.getAllByText("Machine C").length).toBeGreaterThan(0);
@@ -414,6 +428,10 @@ describe("Mobile & Tablet connection guidance UI", () => {
       const releases = "https://ramulus.dev/zh-CN/download/";
       const i18n = createI18n("zh-CN");
       const hub = within(screen.getByRole("region", { name: heroTitle }));
+      expect(await hub.findByRole("button", { name: i18n.t("ob.welcome.patHint") })).toBeTruthy();
+      const signIn = within(hub.getByRole("group", { name: /登录 Ramulus 账号.*可选/ }));
+      expect(signIn.getAllByRole("button")).toHaveLength(3);
+      expect(hub.getByText(i18n.t("remoteStart.accountHint"))).toBeTruthy();
       expect(document.querySelector(".mob-nohost-card .rs-options > :first-child")?.getAttribute("data-act")).toBe(
         "pair-remote-host",
       );
@@ -436,14 +454,16 @@ describe("Mobile & Tablet connection guidance UI", () => {
       }
 
       // Switching to Companion tab shows calm "尚未连接 Host" pill with NO spinner; tapping opens guided bottom sheet
-      fireEvent.click(screen.getByRole("button", { name: "Companion" }));
+      fireEvent.click(screen.getByRole("button", { name: "伙伴" }));
+      fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
+      await screen.findByRole("region", { name: "伙伴" });
       const tag = await waitFor(() => document.querySelector<HTMLButtonElement>(".conn-tag"));
       expect(tag).toBeTruthy();
       expect(tag?.dataset.phase).toBe("no_host");
       expect(tag?.querySelector(".spin")).toBeNull();
       expect(tag?.textContent).toContain("尚未连接 Host");
       expect(document.querySelector(".mob-companion-inbox .mob-nohost-card")).toBeTruthy();
-      expect(screen.queryByRole("button", { name: "创建新 Companion" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "创建新伙伴" })).toBeNull();
 
       fireEvent.click(tag as HTMLButtonElement);
       const pop = await waitFor(() => document.querySelector<HTMLElement>(".pop.conn-pop"));
@@ -510,14 +530,15 @@ describe("Mobile & Tablet connection guidance UI", () => {
       try {
         setViewport(390, 844);
         render(<Workbench store={store} platform={createMobileMockPlatform()} storageKey={null} autoOnboard={false} />);
-        fireEvent.click(await screen.findByRole("button", { name: "Companion" }));
+        fireEvent.click(await screen.findByRole("button", { name: "伙伴" }));
+        fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
         const inbox = await screen.findByRole("region", { name: "伙伴" });
         if (connection === "live") {
-          expect(await within(inbox).findByRole("button", { name: "开始创建 Companion" })).toBeTruthy();
+          expect(await within(inbox).findByRole("button", { name: "开始创建伙伴" })).toBeTruthy();
         } else {
           expect(inbox.querySelector(".mob-conn-banner,.surface-pending")).toBeTruthy();
           expect(inbox.querySelector(".companion-sanctuary")).toBeNull();
-          expect(screen.queryByRole("button", { name: "创建新 Companion" })).toBeNull();
+          expect(screen.queryByRole("button", { name: "创建新伙伴" })).toBeNull();
         }
       } finally {
         setViewport(width, height);
@@ -565,7 +586,9 @@ describe("Mobile & Tablet connection guidance UI", () => {
       await waitFor(() => expect(baseStore.getState().connection).toBe("live"));
 
       // The inbox keeps a healthy remote Host in its header without a floating status pill.
-      fireEvent.click(screen.getByRole("button", { name: "Companion" }));
+      fireEvent.click(screen.getByRole("button", { name: "伙伴" }));
+      fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
+      await screen.findByRole("region", { name: "伙伴" });
       await waitFor(() => expect(document.querySelector(".stage")).toBeTruthy());
       expect(document.querySelector(".stage > .conn-tag")).toBeNull();
     } finally {
@@ -575,7 +598,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
     }
   });
 
-  it("counts retry time from the visible return after a deliberate background suspension", async () => {
+  it.each([null, "Disconnected from Host"])("starts retry time on return (%s)", async (error) => {
     vi.useFakeTimers();
     const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
     const prevW = window.innerWidth;
@@ -584,7 +607,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
     const base = createHostStore(client);
     const store = wrapStoreState(base, () => ({
       connection: "reconnecting",
-      connectionError: null,
+      connectionError: error,
       silentReconnectGrace: true,
     }));
     try {
@@ -710,6 +733,63 @@ describe("Mobile & Tablet connection guidance UI", () => {
     }
   });
 
+  it("uses the active tablet Host's live Tailscale session even when the WebView reports offline", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const baseStore = createHostStore(client);
+    const cached = await client.snapshot();
+    const remote: HostSourceSummary = {
+      key: cached.host.id,
+      reference: "host:studio",
+      host: cached.host,
+      name: cached.host.name,
+      local: false,
+      enabled: true,
+      path: "tailscale",
+      observations: [],
+      observedAt: Date.now(),
+      capabilities: ["read"],
+      authorization: null,
+      paths: ["tailscale", "relay"],
+      mode: "auto",
+      lanAccess: "not_granted",
+      connection: "live",
+      error: null,
+      rttMs: 30,
+    };
+    const store = wrapStoreState(baseStore, () => ({
+      host: cached.host,
+      hostSources: [remote],
+      connection: "live",
+    }));
+    try {
+      setViewport(820, 1180);
+      setOnline(false);
+      render(<Workbench store={store} platform={createMobileMockPlatform()} storageKey={null} autoOnboard={false} />);
+      const tag = await waitFor(() => {
+        const tag = document.querySelector<HTMLButtonElement>(".topbar .conn-tag");
+        expect(tag?.dataset.phase).toBe("live");
+        return tag!;
+      });
+      expect(tag.dataset.tip).toContain("Tailscale");
+      fireEvent.click(tag);
+      const pop = await waitFor(() => {
+        const pop = document.querySelector(".pop.conn-pop");
+        expect(pop?.querySelector(".conn-live-path")?.textContent).toContain("Tailscale");
+        return pop!;
+      });
+      expect(pop.querySelector(".conn-pop-guide")).toBeNull();
+      expect(pop.textContent).not.toContain(createI18n("zh-CN").t("conn.guide.offlineBody"));
+      expect(pop.textContent).toContain(createI18n("zh-CN").t("host.detail.lanNotGranted"));
+    } finally {
+      setOnline(true);
+      setViewport(prevW, prevH);
+      baseStore.stop();
+      client.dispose();
+    }
+  });
+
   it("shows calm device_offline state with zero spinner when phone loses network", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
@@ -759,7 +839,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
     }
   });
 
-  it("keeps cached Hub and conversation content available with a stable header connection action offline", async () => {
+  it("keeps live LAN content and the mobile header consistent when the WebView reports offline", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -797,20 +877,23 @@ describe("Mobile & Tablet connection guidance UI", () => {
       const { container } = render(
         <Workbench store={store} platform={createMobileMockPlatform()} storageKey={null} autoOnboard={false} />,
       );
+      await selectWorktrees();
       const button = container.querySelector<HTMLElement>('[data-act="host-connection"]');
-      const list = container.querySelector(".mob-card-list");
+      const list = container.querySelector(".mob-worktrees");
+      const card = list?.querySelector<HTMLButtonElement>(".mob-agent-main");
       expect(button?.dataset.phase).toBe("live");
-      expect(list?.firstElementChild).toBeTruthy();
+      expect(card).toBeTruthy();
 
       await act(async () => setOnline(false));
-      expect(button?.dataset.phase).toBe("device_offline");
-      expect(button?.classList.contains("is-pill")).toBe(false);
+      expect(button?.dataset.phase).toBe("live");
+      expect(button?.querySelector(".mob-host-btn-meta")).toBeNull();
       expect(container.querySelector('[data-act="host-connection"]')).toBe(button);
-      expect(container.querySelector(".mob-card-list")).toBe(list);
+      expect(container.querySelector(".mob-worktrees")).toBe(list);
+      expect(container.querySelector(".mob-agent-main")).toBe(card);
       expect(container.querySelector(".mob-conn-banner")).toBeNull();
 
       await act(async () => setOnline(true));
-      fireEvent.click(container.querySelector<HTMLButtonElement>(".mob-agent-main")!);
+      fireEvent.click(card!);
       const detail = '.mob-top[data-mode="detail"] [data-act="host-connection"]';
       const control = container.querySelector<HTMLButtonElement>(detail);
       expect(control?.dataset.phase).toBe("live");
@@ -822,8 +905,8 @@ describe("Mobile & Tablet connection guidance UI", () => {
       });
       await act(async () => setOnline(false));
       expect(container.querySelector(detail)).toBe(control);
-      expect(control?.dataset.phase).toBe("device_offline");
-      expect(title?.textContent).toContain(createI18n("zh-CN").t("conn.deviceOffline"));
+      expect(control?.dataset.phase).toBe("live");
+      expect(title?.textContent).not.toContain(createI18n("zh-CN").t("conn.deviceOffline"));
       expect(container.querySelector(".stage > .conn-tag")).toBeNull();
       expect(container.querySelector(".mob-title-btn")).toBe(title);
       expect(container.querySelector(".mob-title-btn button")).toBeNull();
@@ -990,7 +1073,104 @@ describe("Mobile & Tablet connection guidance UI", () => {
     }
   });
 
-  it("rechecks an inconclusive local observation before offering recovery", async () => {
+  it("keeps a hidden Desktop window quiet even if a transport error precedes the visibility event", async () => {
+    vi.useFakeTimers();
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = createHostStore(client);
+    const store = wrapStoreState(base, () => ({
+      connection: "reconnecting",
+      connectionError: "Failed to fetch",
+      silentReconnectGrace: true,
+    }));
+    const status = vi.fn(async () => {
+      throw new TypeError("Failed to fetch");
+    });
+    const platform: WorkbenchPlatform = {
+      ...webPlatform(),
+      kind: "desktop",
+      localHost: { status, review: vi.fn(), apply: vi.fn(), operation: vi.fn() },
+    };
+    try {
+      setWindowInactive(true);
+      render(<Workbench store={store} platform={platform} storageKey={null} autoOnboard={false} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_RETRY_WINDOW_MS + 100);
+      });
+      expect(status).not.toHaveBeenCalled();
+      act(() => setWindowInactive(false));
+      expect(status).toHaveBeenCalledTimes(1);
+      expect(document.querySelector(".local-host-banner, .conn-tag")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_RETRY_WINDOW_MS);
+      });
+      expect(document.querySelector<HTMLElement>(".conn-tag")?.dataset.phase).toBe("unreachable");
+    } finally {
+      setWindowInactive(false);
+      vi.useRealTimers();
+      base.stop();
+      client.dispose();
+    }
+  });
+
+  it("does not infer a crash when a warm Desktop sees a closed service during automatic recovery", async () => {
+    vi.useFakeTimers();
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const base = createHostStore(client);
+    const store = wrapStoreState(base, (cur) => ({
+      connection: "reconnecting",
+      connectionError: "Failed to fetch",
+      host: cur.host ?? { id: "h", name: "Studio", kind: "local", status: "online", version: "1" },
+    }));
+    const status = vi.fn(async () => ({
+      state: "closed" as const,
+      connection: "unreachable" as const,
+      startup: "allowed" as const,
+      home: "/test",
+      baseUrl: "http://127.0.0.1:4317",
+      observedAt: Date.now(),
+      instance: null,
+      candidate: { entry: "/app/host.mjs", revision: "rev-1" },
+      actions: ["start" as const],
+      operation: null,
+      message: null,
+    }));
+    const platform: WorkbenchPlatform = {
+      ...webPlatform(),
+      kind: "desktop",
+      localHost: { status, review: vi.fn(), apply: vi.fn(), operation: vi.fn() },
+    };
+    try {
+      render(<Workbench store={store} platform={platform} storageKey={null} autoOnboard={false} />);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(500);
+      });
+      expect(document.querySelector(".local-host-banner,.conn-tag")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SILENT_RECONNECT_GRACE_MS);
+      });
+      const tag = document.querySelector<HTMLElement>(".conn-tag");
+      expect(tag?.dataset.phase).toBe("reconnecting");
+      expect(tag?.dataset.tip).not.toMatch(/异常|中断|失败|Failed to fetch/);
+      expect(status).toHaveBeenCalledTimes(2);
+      expect(document.querySelector(".local-host-banner")).toBeNull();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(ACTIVE_RETRY_WINDOW_MS);
+      });
+      expect(tag?.dataset.phase).toBe("local_stopped");
+      expect(document.querySelector(".local-host-banner")).toBeNull();
+      fireEvent.click(tag!);
+      expect(document.querySelector(".conn-pop")?.textContent).toContain("一键启动");
+      expect(document.querySelector(".conn-pop")?.textContent).not.toMatch(/异常中断|意外退出/);
+    } finally {
+      base.stop();
+      client.dispose();
+    }
+  });
+
+  it.each([
+    ["stale_lock", "local_blocked"],
+    ["unresponsive", "unreachable"],
+  ] as const)("rechecks %s before showing %s on the local Host", async (issue, expectedPhase) => {
     vi.useFakeTimers();
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const base = createHostStore(client);
@@ -1014,7 +1194,7 @@ describe("Mobile & Tablet connection guidance UI", () => {
       operation: null,
       message: null,
       diagnostics: {
-        issue: "stale_lock" as const,
+        issue,
         checkedAt: Date.now(),
         port: 4317,
         defaultPort: 4317,
@@ -1054,8 +1234,16 @@ describe("Mobile & Tablet connection guidance UI", () => {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(ACTIVE_RETRY_WINDOW_MS - SILENT_RECONNECT_GRACE_MS);
       });
-      expect(phase()).toBe("local_blocked");
+      expect(phase()).toBe(expectedPhase);
       expect(status).toHaveBeenCalledTimes(2);
+      if (issue === "unresponsive") {
+        const tag = document.querySelector<HTMLButtonElement>(".conn-tag");
+        expect(tag?.dataset.phase).toBe("unreachable");
+        fireEvent.click(tag!);
+        const popover = document.querySelector(".conn-pop");
+        expect(popover?.textContent).toContain("4317");
+        expect(popover?.textContent).not.toMatch(/Tailscale|重置锁|Reset lock/);
+      }
     } finally {
       base.stop();
       client.dispose();
@@ -1453,11 +1641,12 @@ describe("Mobile & Tablet connection guidance UI", () => {
       outcome: "complete" as const,
       steps: [{ action: "start" as const, state: "ready" as const, instanceId: "inst-3", message: "Authenticated" }],
     }));
+    const serviceStatus = vi.fn(async () => crashedStatus);
     const desktopMock: WorkbenchPlatform = {
       ...webPlatform(),
       kind: "desktop",
       localHost: {
-        status: async () => crashedStatus,
+        status: serviceStatus,
         diagnose: diagnoseSpy,
         revealLog: revealLogSpy,
         review: async (action) => ({
@@ -1500,7 +1689,9 @@ describe("Mobile & Tablet connection guidance UI", () => {
 
     try {
       setViewport(1440, 900);
-      render(<Workbench store={wrappedStore} platform={desktopMock} storageKey={null} autoOnboard={false} />);
+      const view = render(
+        <Workbench store={wrappedStore} platform={desktopMock} storageKey={null} autoOnboard={false} />,
+      );
 
       const tag = await waitFor(() => {
         const btn = document.querySelector<HTMLButtonElement>(".conn-tag");
@@ -1536,6 +1727,16 @@ describe("Mobile & Tablet connection guidance UI", () => {
       });
       fireEvent.click(within(currentBanner).getByRole("button", { name: /关闭|Close/ }));
       await waitFor(() => expect(document.querySelector(".local-host-banner")).toBeNull());
+
+      // A later blip must not inherit the failed operation from this outage,
+      // even if the supervisor cannot answer the new status request.
+      serviceStatus.mockRejectedValue(new TypeError("Failed to fetch"));
+      view.rerender(<Workbench store={baseStore} platform={desktopMock} storageKey={null} autoOnboard={false} />);
+      await waitFor(() => expect(document.querySelector(".conn-tag")).toBeNull());
+      serviceStatus.mockClear();
+      view.rerender(<Workbench store={wrappedStore} platform={desktopMock} storageKey={null} autoOnboard={false} />);
+      await waitFor(() => expect(serviceStatus).toHaveBeenCalled());
+      expect(document.querySelector(".local-host-banner,.conn-tag")).toBeNull();
     } finally {
       setViewport(prevW, prevH);
       baseStore.stop();
@@ -1677,7 +1878,14 @@ describe("Mobile & Tablet connection guidance UI", () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const baseStore = createHostStore(client, { reconnectDelayMs: 5000 });
     const setModeSpy = vi.fn(async () => {});
-    const retryDirectSpy = vi.fn(async () => {});
+    let finishDirect!: () => void;
+    const retryDirectSpy = vi.fn(async (_key: string) => {});
+    retryDirectSpy.mockImplementationOnce(
+      () =>
+        new Promise<void>((resolve) => {
+          finishDirect = resolve;
+        }),
+    );
     const setActiveHostKeysSpy = vi.fn();
     const remoteSource: HostSourceSummary = {
       key: "host-relay",
@@ -1687,10 +1895,11 @@ describe("Mobile & Tablet connection guidance UI", () => {
       local: false,
       enabled: true,
       path: "relay",
-      directState: "unavailable",
+      directState: "retrying",
       directDiagnostics: {
-        state: "unavailable",
-        reason: "nat_blocked",
+        state: "retrying",
+        reason: "timeout",
+        stage: "connecting",
         relayRttMs: 132,
         retryAt: Date.now() + 60_000,
         attemptCount: 1,
@@ -1706,9 +1915,18 @@ describe("Mobile & Tablet connection guidance UI", () => {
       error: null,
       rttMs: 132,
     };
+    const secondSource: HostSourceSummary = {
+      ...remoteSource,
+      host: { ...remoteSource.host!, id: "host-other", name: "Second Mac" },
+      key: "host-other",
+      reference: "host:other",
+      name: "Second Mac",
+      directState: "checking",
+      directDiagnostics: { state: "checking", idle: true, attemptCount: 1 },
+    };
     const wrapped = wrapStoreState(baseStore, () => ({
       host: remoteSource.host,
-      hostSources: [remoteSource],
+      hostSources: [remoteSource, secondSource],
       connection: "live",
       connectionError: null,
     }));
@@ -1745,10 +1963,31 @@ describe("Mobile & Tablet connection guidance UI", () => {
 
       // Direct P2P failure reason + 1-tap retry button
       expect(pop.querySelector(".conn-pop-direct")).toBeTruthy();
+      expect(pop.querySelector(".conn-direct-message")?.textContent).toMatch(/通道超时|channel.*timed out/i);
+      expect(pop.querySelector('[role="timer"]')?.textContent).toMatch(/\d+:\d\d/);
+      expect(pop.querySelector(".conn-live-path")?.textContent).toMatch(/Relay|中继/);
+      expect(pop.querySelector(".conn-pop-route-disc .conn-pop-forget")).toBeTruthy();
       const retryDirectBtn = pop.querySelector<HTMLButtonElement>(".conn-pop-direct-retry");
       expect(retryDirectBtn).toBeTruthy();
       fireEvent.click(retryDirectBtn!);
       await waitFor(() => expect(retryDirectSpy).toHaveBeenCalledWith("host-relay"));
+      const [first, second] = pop.querySelectorAll<HTMLElement>(".conn-pop-direct");
+      expect(first?.dataset.direct).toBe("checking");
+      expect(first?.querySelector('[role="timer"]')).toBeNull();
+      expect(first?.textContent).not.toMatch(/超时|timed out/i);
+      expect(first?.querySelector("button")).toBeNull();
+      expect(second?.dataset.direct).toBe("idle");
+      expect(second?.querySelector(".spin")).toBeNull();
+      expect(second?.querySelector('[role="timer"]')).toBeNull();
+      const otherRetry = second!.querySelector<HTMLButtonElement>(".conn-pop-direct-retry")!;
+      expect(otherRetry.disabled).toBe(false);
+      retryDirectSpy.mockRejectedValueOnce(new Error("Network unavailable"));
+      fireEvent.click(otherRetry);
+      await waitFor(() => expect(second?.querySelector('[role="alert"]')).toBeTruthy());
+      expect(retryDirectSpy).toHaveBeenLastCalledWith("host-other");
+      expect(first?.querySelector('[role="alert"]')).toBeNull();
+      fireEvent.click(second!.querySelector("button")!);
+      await waitFor(() => expect(second?.querySelector('[role="alert"]')).toBeNull());
 
       // Inline Disclosure route mode switcher (zero native triangles)
       const routeDisc = pop.querySelector<HTMLDetailsElement>(".conn-pop-route-disc");
@@ -1757,8 +1996,15 @@ describe("Mobile & Tablet connection guidance UI", () => {
         /Relay|中继/.test(b.textContent ?? ""),
       );
       expect(relayModeBtn).toBeTruthy();
+      expect(relayModeBtn?.disabled).toBe(false);
+      setModeSpy.mockRejectedValueOnce(new Error("Network unavailable"));
       fireEvent.click(relayModeBtn!);
       await waitFor(() => expect(setModeSpy).toHaveBeenCalledWith("host-relay", "relay"));
+      await act(async () => finishDirect());
+      await waitFor(() => expect(pop.querySelector('[role="alert"]')?.textContent).toMatch(/保留|unchanged/));
+      expect(relayModeBtn?.getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(relayModeBtn!);
+      await waitFor(() => expect(pop.querySelector('[role="alert"]')).toBeNull());
     } finally {
       setViewport(prevW, prevH);
       baseStore.stop();
@@ -1854,7 +2100,10 @@ describe("Mobile & Tablet connection guidance UI", () => {
       });
 
       // Live jitter + weak quality pill + symmetric NAT diagnosis
-      expect(pop.querySelector(".host-chip-rtt")?.textContent).toContain("±145");
+      expect(pop.querySelector(".host-chip-rtt")?.textContent).toBe("620ms");
+      expect(pop.querySelector(".conn-metrics")?.textContent).toContain("±145ms");
+      expect(pop.querySelector(".conn-metrics")?.textContent).toContain("25%");
+      expect(pop.querySelector(".conn-bw-hint")).toBeTruthy();
       expect(pop.querySelector(".conn-pop-quality-pill")).toBeTruthy();
       expect(pop.querySelector(".conn-pop-direct")?.textContent).toMatch(/NAT/i);
 

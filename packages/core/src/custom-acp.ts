@@ -198,6 +198,8 @@ export const AcpRegistryAgent = z.object({
   installedVersion: z.string().nullable().optional(),
   updateAvailable: z.boolean().optional(),
   supportedChannels: z.array(AcpRegistryChannel).optional(),
+  /** Channels with all local prerequisites, for version-checked multi-install. */
+  installableChannels: z.array(AcpRegistryChannel).optional(),
   preferredChannel: AcpRegistryChannel.nullable().optional(),
   /** Host-platform archive has a trusted comparison digest in the upstream catalog. */
   binaryDigestAvailable: z.boolean().optional(),
@@ -216,6 +218,8 @@ export type AcpRegistryCatalogResponse = z.infer<typeof AcpRegistryCatalogRespon
 
 export const AcpRegistryInstallRequest = z.object({
   registryId: z.string().trim().min(1).max(128),
+  /** Refuse to update or install a different release from the one reviewed. */
+  ifMissingAtVersion: z.string().min(1).optional(),
   channel: AcpRegistryChannel.optional(),
   customId: CustomAcpAgentId.optional(),
   name: z.string().trim().min(1).max(80).optional(),

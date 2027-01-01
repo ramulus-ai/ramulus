@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'nonce-__KEY__'; style-src 'nonce-__KEY__'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; connect-src 'none'">
+<meta name="referrer" content="no-referrer">
+<style nonce="__KEY__">
+* { box-sizing: border-box }
+html { height: 100%; background: var(--raised); color: var(--text); font: var(--text-control)/1.5 system-ui, sans-serif }
+body { margin: 0; height: 100%; display: flex; flex-direction: column; gap: 10px; padding: 12px }
+header { display: flex; gap: 8px; align-items: center; flex-wrap: wrap }
+button, input { color: inherit; font: inherit; border: none; border-radius: var(--radius-pill); min-height: 36px; padding: 6px 12px }
+input { background: var(--inset); flex: 1 1 9em; min-width: 0 }
+button { background: transparent; color: var(--link); font-weight: 600; cursor: pointer; overflow-wrap: anywhere }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--link); outline-offset: -2px }
+button:hover, #action { background: var(--inset) }
+output { color: var(--secondary); font-variant-numeric: tabular-nums }
+main { overflow: auto; overscroll-behavior: contain }
+table { width: 100%; font-variant-numeric: tabular-nums; border-spacing: 0 }
+th { position: sticky; top: 0; z-index: 1; text-align: start; background: var(--raised); padding-bottom: 4px }
+th button { display: inline-flex; align-items: center; gap: 6px; text-align: start; width: 100% }
+th[aria-sort] button::after { content: ""; display: inline-block; width: 6px; height: 6px;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(45deg); flex: none }
+th[aria-sort="ascending"] button::after { transform: rotate(225deg) }
+td { min-width: 5em; padding: 9px 12px; overflow-wrap: anywhere; border-top: 1px solid var(--border); white-space: pre-wrap }
+td:last-child { min-width: 7em }
+.expand { display: flex; align-items: center; gap: 8px; text-align: start; margin: -6px 0 -6px -8px; padding-inline: 8px; white-space: pre-wrap }
+.expand::before { content: ""; width: 6px; height: 6px; flex: none;
+  border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: rotate(-45deg) }
+.expand[aria-expanded="true"]::before { transform: rotate(45deg) }
+.detail { border-top: 0; padding: 0 8px 10px }
+section:not([hidden]) { padding: 12px; border-radius: var(--radius-nav); background: var(--inset);
+  display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; overflow-wrap: anywhere; white-space: pre-wrap }
+.detail section { max-width: calc(100vw - 48px); position: sticky; inset-inline-start: 8px }
+section progress { background: var(--raised) }
+section progress::-webkit-progress-bar { background: var(--raised) }
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); gap: 10px }
+.cards section { align-content: start }
+.cards strong { font-weight: 600 }
+.program { flex: 1; min-height: 0; font-variant-numeric: tabular-nums }
+.program section, .program .stack { display: grid; grid-template-columns: minmax(0, 1fr); gap: 10px }
+.program section > strong { font-size: 1.1em }
+.program section:not([hidden]) { padding: 12px; gap: 10px }
+.program ul { list-style: none; margin: 0; padding: 0 }
+.program li { display: grid; grid-template-columns: minmax(0, 1fr); padding-block: 6px }
+.program li + li { border-top: 1px solid var(--border) }
+.program button { background: var(--raised); touch-action: manipulation }
+.program button:hover { box-shadow: inset 0 0 0 1px var(--link) }
+.program [role="switch"] { display: flex; gap: 10px; align-items: center; justify-content: space-between;
+  border-radius: var(--radius-nav); text-align: start; color: var(--text); font-weight: 500 }
+.program [role="switch"]::after { content: ""; flex: none; width: 34px; height: 20px; border-radius: var(--radius-pill);
+  background: radial-gradient(circle at 10px 50%, var(--raised) 8px, transparent 8px) var(--secondary) }
+.program [role="switch"][aria-checked="true"]::after {
+  background: radial-gradient(circle at 24px 50%, var(--raised) 8px, transparent 8px) var(--link) }
+button[aria-disabled="true"] { cursor: wait; color: var(--secondary) }
+svg { display: block; width: 100%; max-height: 12rem; overflow: hidden }
+svg [data-tone="neutral"] { color: var(--secondary) }
+.sections { display: block; overflow: auto; overscroll-behavior: contain }
+.sections main { overflow: visible }
+[role="tablist"]:not([hidden]) { position: relative; display: flex; gap: 4px; overflow-x: auto; padding-block: 6px; align-items: center }
+[role="tab"] { flex: none; max-width: 80% }
+[role="tab"][aria-selected="false"] { white-space: nowrap; text-overflow: ellipsis; overflow: hidden }
+[role="tab"][aria-selected="true"] { background: var(--link); color: var(--raised) }
+[role="tab"]:focus-visible, [role="tabpanel"]:focus-visible { outline: 2px solid var(--text); outline-offset: -2px }
+.badge { justify-self: start; border-radius: var(--radius-pill); padding: 2px 10px; font-weight: 600; background: var(--raised) }
+.notice { border-inline-start: 2px solid currentColor; padding-inline-start: 8px }
+[data-tone="info"] { color: var(--status-running) }
+[data-tone="success"] { color: var(--status-accepted) }
+[data-tone="warning"] { color: var(--status-attention) }
+[data-tone="danger"] { color: var(--status-error) }
+progress { display: block; appearance: none; width: 100%; min-width: 4em; height: 6px; margin-top: 5px;
+  border-radius: var(--radius-pill); border: none; background: var(--inset); overflow: hidden; color: var(--link) }
+progress::-webkit-progress-bar { background: var(--inset) }
+progress::-webkit-progress-value { background: var(--link); border-radius: var(--radius-pill) }
+progress::-moz-progress-bar { background: var(--link); border-radius: var(--radius-pill) }
+#empty { text-align: center; color: var(--secondary) }
+@media (max-height: 310px) {
+  body { padding: 6px 10px; gap: 4px }
+  td { padding-block: 7px }
+  .detail { padding-block: 0 4px }
+  section:not([hidden]) { padding: 8px 12px; gap: 4px }
+  [role="tablist"] { padding-block: 4px }
+}
+@media (pointer: coarse) { button, input { min-height: 44px } }
+</style>
+</head>
+<body>
+<header><input id="filter" type="search" autocomplete="off" spellcheck="false" maxlength="128"><output id="count"></output><button id="action" type="button" hidden></button></header>
+<main>
+<table><thead><tr id="head"></tr></thead><tbody></tbody></table>
+<p id="empty" role="status" hidden></p>
+</main>
+<script nonce="__KEY__">
+"use strict";
+const challenge = document.currentScript.nonce;
+window.addEventListener("message", function join(event) {
+  if (event.source !== parent || event.data !== "ramulus-plugin-page-v1" || event.ports.length !== 1) return;
+  window.removeEventListener("message", join);
+  const port = event.ports[0];
+  window.addEventListener("pagehide", () => port.close(), {once:true});
+  window.addEventListener("error", () => port.postMessage("failed"));
+  let initialized = false;
+  let updateProgram;
+  port.onmessage = ({data}) => {
+    if (data === "ping") return port.postMessage("pong");
+    if (data.theme) for (const [key, value] of Object.entries(data.theme)) document.documentElement.style.setProperty(key, value);
+    if (initialized) {
+      if (updateProgram && data.program) updateProgram(data.program);
+      return;
+    }
+    initialized = true;
+    const {columns, rows, details, detailLabel, sections, layout, sectionLabel, areaLabels, chartColumn, locale, filterLabel, emptyLabel, actionLabel} = data;
+    document.documentElement.lang = locale;
+    const select = (selector) => document.querySelector(selector);
+    const number = new Intl.NumberFormat(locale, {maximumSignificantDigits: 15});
+    const format = (value) => typeof value === "number" ? number.format(value) : value;
+    const add = (parent, name, text) => {
+      const child = document.createElement(name);
+      if (text !== undefined) {
+        child.dir = "auto";
+        child.textContent = text;
+      }
+      parent.append(child);
+      return child;
+    };
+    const meter = (parent, value, max) => {
+      const bar = add(parent, "progress");
+      bar.max = max || 1;
+      bar.value = value;
+      bar.setAttribute("aria-hidden", "true");
+    };
+    // No plugin tag names, attribute names, CSS or markup reach DOM APIs.
+    const drawing = (parent, item) => {
+      const element = (base, name) => {
+        const el = document.createElementNS("http://www.w3.org/2000/svg", name);
+        base.append(el);
+        return el;
+      };
+      const svg = element(parent, "svg");
+      svg.setAttribute("role", "img");
+      svg.setAttribute("aria-label", item["aria-label"]);
+      svg.setAttribute("viewBox", `0 0 ${item.width} ${item.height}`);
+      element(svg, "title").textContent = item["aria-label"];
+      for (const s of item.shapes) {
+        if (s.kind === "line") {
+          const line = element(svg, "line");
+          for (const key of ["x1", "y1", "x2", "y2"]) line.setAttribute(key, s[key]);
+          line.setAttribute("stroke", "currentColor");
+          line.setAttribute("stroke-width", s.strokeWidth ?? 2);
+          line.setAttribute("stroke-linecap", "round");
+          line.dataset.tone = s.stroke ?? "info";
+        } else {
+          const rect = s.kind === "rect";
+          const shape = element(svg, rect ? "rect" : "circle");
+          for (const key of rect ? ["x", "y", "width", "height", "rx"] : ["cx", "cy", "r"]) {
+            if (s[key] !== undefined) shape.setAttribute(key, s[key]);
+          }
+          shape.setAttribute("fill", "currentColor");
+          shape.dataset.tone = s.fill ?? "info";
+        }
+      }
+    };
+    const label = item => {
+      if (item.kind === "svg") return item["aria-label"];
+      if (item.kind === "meter") {
+        const area = item.area ? ` · ${areaLabels[item.area]}` : "";
+        const max = item.max === undefined ? "" : ` / ${format(item.max)}`;
+        return `${item.label}${area} · ${format(item.value)}${max}`;
+      }
+      return item.kind === "badge" ? item.label : item.text;
+    };
+    const renderItems = (section, items) => {
+      for (const item of items) {
+        if (item.kind === "svg") {
+          drawing(section, item);
+          continue;
+        }
+        const part = add(section, "div", label(item));
+        if (item.kind === "meter") meter(part, item.value, item.max ?? item.value);
+        if (item.kind === "notice" || item.kind === "badge") {
+          part.className = item.kind;
+          part.dataset.tone = item.tone;
+        }
+      }
+    };
+    let pending = false;
+    const action = select("#action");
+    if (actionLabel) {
+      action.hidden = false;
+      action.textContent = actionLabel;
+      action.onclick = event => { if (event.isTrusted && !pending) port.postMessage("propose"); };
+    }
+    if (data.program) {
+      // The parent runs the sample. This document receives only its current
+      // projection and can return a single ordinal for each rendered revision.
+      if (actionLabel) select("header").replaceChildren(action);
+      else select("header").remove();
+      const main = select("main");
+      main.className = "program";
+      let current = 0;
+      updateProgram = ({revision, root}) => {
+        if (!Number.isSafeInteger(revision) || revision <= current) return;
+        const focus = document.activeElement?.dataset?.control;
+        const top = main.scrollTop;
+        const controls = new Map();
+        const render = (parent, item) => {
+          if (item.kind === "stack") {
+            const stack = add(parent, "div");
+            stack.className = "stack";
+            for (const child of item.children) render(stack, child);
+          } else if (item.kind === "list") {
+            const list = add(parent, "ul");
+            list.setAttribute("role", "list");
+            for (const child of item.children) render(add(list, "li"), child);
+          } else if (item.kind === "progress") {
+            const bar = add(add(parent, "label", item.label), "progress");
+            bar.max = 1;
+            if (item.value !== undefined) bar.value = item.value;
+          } else if (item.kind === "button" || item.kind === "toggle") {
+            const button = add(parent, "button", item.label);
+            button.type = "button";
+            if (item.kind === "toggle") {
+              button.setAttribute("role", "switch");
+              button.setAttribute("aria-checked", String(item.checked));
+            }
+            const ordinal = item.event;
+            if (typeof ordinal !== "string" || !/^(0|[1-9]\d*)$/.test(ordinal)) {
+              button.disabled = true;
+              return;
+            }
+            button.dataset.control = ordinal;
+            controls.set(ordinal, button);
+            button.onclick = event => {
+              if (!event.isTrusted || pending || current !== revision || !button.isConnected) return;
+              pending = true;
+              main.setAttribute("aria-busy", "true");
+              // Keep keyboard focus while waiting for the parent to commit the next frame.
+              for (const control of controls.values()) control.setAttribute("aria-disabled", "true");
+              action.setAttribute("aria-disabled", "true");
+              port.postMessage(`press:${revision}:${ordinal}`);
+            };
+          } else {
+            renderItems(parent, [item]);
+          }
+        };
+        const section = document.createElement("section");
+        add(section, "strong", root.title);
+        for (const item of root.children) render(section, item);
+        main.replaceChildren(section);
+        current = revision;
+        pending = false;
+        main.removeAttribute("aria-busy");
+        action.removeAttribute("aria-disabled");
+        controls.get(focus)?.focus({ preventScroll: true });
+        main.scrollTop = top;
+      };
+      updateProgram(data.program);
+      return port.postMessage("ready");
+    }
+    const input = select("#filter");
+    input.placeholder = filterLabel;
+    input.setAttribute("aria-label", filterLabel);
+    const empty = select("#empty");
+    empty.textContent = emptyLabel;
+    const compare = new Intl.Collator(locale, {numeric:true, sensitivity:"base"}).compare;
+    const ceiling = chartColumn === undefined ? 0 : Math.max(0, ...rows.map(row => row[chartColumn]));
+    let order = -1, direction = 1;
+    const head = select("#head");
+    const count = (visible, total) => {
+      select("#count").textContent = `${number.format(visible)} / ${number.format(total)}`;
+      empty.hidden = visible > 0;
+    };
+    const bindGrid = () => {
+      const main = select("main");
+      const cards = add(main, "div");
+      cards.className = "cards";
+      const records = sections.map(({title, children}) => {
+        const card = add(cards, "section");
+        add(card, "strong", title);
+        renderItems(card, children);
+        return {card, title, children};
+      });
+      return matches => {
+        let visible = 0;
+        for (const {card, title, children} of records) {
+          card.hidden = !matches(title) && !children.some(item => matches(label(item)));
+          if (!card.hidden) visible++;
+        }
+        count(visible, records.length);
+        main.scrollTop = 0;
+      };
+    };
+    const bindSections = () => {
+      select("table").remove();
+      if (layout === "grid") return bindGrid();
+      document.body.className = "sections";
+      const main = select("main");
+      const tabs = add(main, "div");
+      tabs.setAttribute("role", "tablist");
+      tabs.setAttribute("aria-label", sectionLabel);
+      const records = sections.map(({title, children}, index) => {
+        const tab = add(tabs, "button", title);
+        const panel = add(main, "section");
+        tab.type = "button";
+        tab.id = `tab-${index}`;
+        panel.id = `section-${index}`;
+        panel.tabIndex = 0;
+        tab.setAttribute("role", "tab");
+        tab.setAttribute("aria-controls", panel.id);
+        panel.setAttribute("role", "tabpanel");
+        panel.setAttribute("aria-labelledby", tab.id);
+        return {tab, panel, title, children};
+      });
+      let visible, current;
+      const activate = (record, focus) => {
+        current = record;
+        for (const entry of records) {
+          const active = entry === current;
+          entry.tab.tabIndex = active ? 0 : -1;
+          entry.tab.setAttribute("aria-selected", String(active));
+          entry.panel.hidden = !active;
+          if (!active) entry.panel.replaceChildren();
+          else if (!entry.panel.firstChild) renderItems(entry.panel, entry.children);
+        }
+        if (!current) return;
+        const tab = current.tab;
+        if (tab.offsetLeft < tabs.scrollLeft || tab.offsetLeft + tab.offsetWidth > tabs.scrollLeft + tabs.clientWidth) {
+          tabs.scrollLeft = tab.offsetLeft;
+        }
+        if (focus) tab.focus();
+      };
+      for (const record of records) {
+        record.tab.onclick = () => activate(record, true);
+        record.tab.onkeydown = event => {
+          const index = visible.indexOf(record);
+          const keys = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: visible.length - 1 };
+          if (!Object.hasOwn(keys, event.key)) return;
+          event.preventDefault();
+          activate(visible[(keys[event.key] + visible.length) % visible.length], true);
+        };
+      }
+      return matches => {
+        visible = records.filter(({title, children}) => matches(title) || children.some(item => matches(label(item))));
+        for (const entry of records) entry.tab.hidden = !visible.includes(entry);
+        tabs.hidden = !visible.length;
+        count(visible.length, records.length);
+        activate(visible.includes(current) ? current : visible[0], false);
+      };
+    };
+    const filterSections = sections && bindSections();
+    // Carry the original index through filtering and sorting, even for duplicate rows.
+    const records = rows?.map((row, index) => ({row, index, items: details?.[index] || [], expanded: false}));
+    const disclose = (body, first, record, matched) => {
+      const text = first.textContent;
+      first.replaceChildren();
+      const trigger = add(first, "button", text || detailLabel);
+      trigger.className = "expand";
+      trigger.type = "button";
+      const slot = add(body, "tr");
+      slot.id = `row-${record.index}`;
+      trigger.setAttribute("aria-controls", slot.id);
+      const show = expanded => {
+        trigger.setAttribute("aria-expanded", String(expanded));
+        slot.hidden = !expanded;
+        if (!expanded || slot.firstChild) return;
+        const cell = add(slot, "td");
+        cell.colSpan = columns.length;
+        cell.className = "detail";
+        renderItems(add(cell, "section"), record.items);
+      };
+      trigger.onclick = () => {
+        record.expanded = slot.hidden;
+        show(record.expanded);
+      };
+      show(record.expanded || matched);
+    };
+    const draw = () => {
+      const query = input.value.toLocaleLowerCase(locale).trim();
+      const matches = text => text.toLocaleLowerCase(locale).includes(query);
+      if (filterSections) return filterSections(matches);
+      const visible = records.filter(({row, items}) => !query || row.some(value => matches(format(value))) || items.some(item => matches(label(item))));
+      if (order !== -1) visible.sort(({row:a},{row:b}) => direction * (typeof a[order] === "number" && typeof b[order] === "number"
+        ? a[order] - b[order] : compare(String(a[order]),String(b[order]))));
+      count(visible.length, rows.length);
+      const body = select("tbody");
+      body.replaceChildren();
+      for (const record of visible) {
+        const tr = add(body, "tr");
+        record.row.forEach((value, index) => {
+          const td = add(tr, "td", format(value));
+          if (index === 0 && record.items.length) {
+            disclose(body, td, record, !!query && record.items.some(item => matches(label(item))));
+          }
+          if (index === chartColumn) meter(td, value, ceiling);
+        });
+      }
+      select("main").scrollTop = 0;
+    };
+    columns?.forEach((name, index) => {
+      const th = add(head,"th");
+      th.scope = "col";
+      const button = add(th,"button",name);
+      button.type = "button";
+      button.onclick = () => {
+        if (order !== -1) head.children[order].removeAttribute("aria-sort");
+        direction = order === index ? -direction : 1;
+        order = index;
+        th.setAttribute("aria-sort",direction === 1 ? "ascending" : "descending");
+        draw();
+      };
+    });
+    input.oninput = draw;
+    draw();
+    port.postMessage("ready");
+  };
+  port.postMessage(challenge);
+});
+</script>
+</body>
+</html>

@@ -1,16 +1,23 @@
 import {
   type AgentProfile,
+  changeLibraryTarget,
   type ExecutorInfo,
+  instructionSetOrder,
   type LibraryEntry,
   type LibraryResource,
   libraryNativeHookEvent,
   libraryProfileExecutor,
   type NativeSyncExecutorStatus,
+  type NativeSyncProblem,
   type NativeSyncStatus,
   resolveLibraryTarget,
   sortByExecutorOrder,
 } from "@ramulus/core";
 import type { T } from "../../i18n.tsx";
+
+export function assignedWorkspaceCount(entry: LibraryEntry) {
+  return new Set(entry.targets.filter((t) => t.workspaceId && t.mode !== "disable").map((t) => t.workspaceId)).size;
+}
 
 export interface LibraryAgent {
   id: string;
@@ -29,6 +36,37 @@ export function rawLibraryId(id: string) {
   } catch {
     return id.slice(sep + 1);
   }
+}
+
+export function pluginConflictHelp(problem: NativeSyncProblem) {
+  if (problem.unavailableRevision) return "plugins.missingRevisionHelp";
+  if (problem.skillIssue === "shared_revision") return "plugins.sharedRevisionHelp";
+  return problem.code === "io_error" ? "library.protect.writeFailed" : "plugins.nativePreserved";
+}
+
+/** Only remove an unambiguous, still-active pin. Inheriting another pin is not "follow latest". */
+export function unavailablePluginPin(problem: NativeSyncProblem, entries: readonly LibraryEntry[]) {
+  if (!problem.pluginSkill || !problem.unavailableRevision || !problem.entryId || problem.kind !== "skill") return;
+  const executor =
+    problem.executor === "shared-agents"
+      ? problem.workspaceId && problem.affectedExecutors?.length === 1 && problem.affectedExecutors[0]
+      : problem.executor;
+  if (!executor || (problem.affectedExecutors && !problem.affectedExecutors.includes(executor))) return;
+  const entry = entries.find((row) => rawLibraryId(row.id) === problem.entryId);
+  if (!entry?.pluginBundle || entry.resource.kind !== "skill" || entry.resource.name !== problem.name) return;
+  const pin = entry.targets.find(
+    (t) =>
+      t.executor === executor && (t.workspaceId ? rawLibraryId(t.workspaceId) : null) === (problem.workspaceId ?? null),
+  );
+  if (!pin || pin.mode === "disable" || pin.pinnedRevision !== problem.unavailableRevision) return;
+  // Drop a workspace override when possible. Otherwise explicitly request latest,
+  // since enabling an existing assignment leaves its pin untouched.
+  const inherit = pin.workspaceId !== null && resolveLibraryTarget(entry, null, executor).enabled;
+  const target = { workspaceId: pin.workspaceId, executor, ...(inherit ? {} : { pinnedRevision: 0 }) };
+  const targets = changeLibraryTarget(entry.targets, target, true, inherit);
+  const next = resolveLibraryTarget({ ...entry, targets }, target.workspaceId, executor);
+  if (next.enabled && !next.pinnedRevision)
+    return { entryId: entry.id, revision: entry.revision, target, ...(inherit ? { inherit: true } : {}) };
 }
 
 /** Only the Host can advertise destinations. Missing targets stay removable on existing rows. */
@@ -147,6 +185,7 @@ export function targetDetails(
   status?: NativeSyncStatus | null,
   entry?: LibraryEntry,
   activeSetId?: string,
+  instructionSets: import("@ramulus/core").LibraryInstructionSet[] = [],
 ) {
   const issue = targetEligibility(agent, resource, workspaceId, status);
   const native = agent?.native;
@@ -163,14 +202,23 @@ export function targetDetails(
   const localId = entry ? rawLibraryId(entry.id) : null;
   const slot = resolved?.source === "global" || !workspaceId ? null : rawLibraryId(workspaceId);
   const instructionSet = entry?.resource.kind === "instruction" ? (entry.resource.setId ?? "default") : undefined;
-  const currentSet = !instructionSet || activeSetId === undefined || instructionSet === activeSetId;
+  const currentSet =
+    !instructionSet ||
+    activeSetId === undefined ||
+    instructionSetOrder({ activeInstructionSetId: activeSetId, instructionSets }, agent?.id).ids.includes(
+      instructionSet,
+    );
   const projectPath = slot ? status?.projects?.find((p) => p.workspaceId === slot)?.path : undefined;
   const primaryPath = (path: string) =>
     !projectPath || path.replaceAll("\\", "/").startsWith(`${projectPath.replaceAll("\\", "/").replace(/\/$/, "")}/`);
   const instructionFile =
     agent && enabled && currentSet && instructionSet
       ? status?.instructionFiles?.find(
-          (f) => f.executor === agent.id && f.workspaceId === slot && f.setId === instructionSet && primaryPath(f.path),
+          (f) =>
+            f.executor === agent.id &&
+            f.workspaceId === slot &&
+            f.setId === (activeSetId ?? instructionSet) &&
+            primaryPath(f.path),
         )
       : undefined;
   const problem =
@@ -193,30 +241,45 @@ export function targetDetails(
       ? native?.appliedItems?.find(
           (item) =>
             item.syncedAt >= entry.createdAt &&
+            (item.waitingForTurn ||
+              item.revision === undefined ||
+              item.revision === (resolved?.pinnedRevision || entry.revision)) &&
             item.kind === entry.resource.kind &&
             item.workspaceId === slot &&
-            (item.entryId === localId || (!item.entryId && item.entryKey === (instructionSet ?? entry.resource.name))),
+            (item.entryId === localId ||
+              (!item.entryId &&
+                item.entryKey === (instructionSet ? (activeSetId ?? instructionSet) : entry.resource.name))),
         )
       : undefined;
-  const written = !!receipt;
+  const written = !!receipt && !receipt.waitingForTurn;
   const issueKey = problem?.instructionIssue;
-  const issueText = issueKey
-    ? t(
-        (
-          {
-            shared_path: "library.protect.shared",
-            modified: "library.protect.modified",
-            unreadable: "library.protect.unreadable",
-            backup_failed: "library.protect.backupFailed",
-            write_failed: "library.protect.writeFailed",
-          } as const
-        )[issueKey],
-      )
-    : problem?.message;
+  const issueText = problem?.unavailableRevision
+    ? t("plugins.missingRevisionHelp")
+    : problem?.skillIssue === "shared_revision"
+      ? t("plugins.sharedRevisionHelp")
+      : issueKey
+        ? t(
+            (
+              {
+                shared_path: "library.protect.shared",
+                modified: "library.protect.modified",
+                unreadable: "library.protect.unreadable",
+                backup_failed: "library.protect.backupFailed",
+                write_failed: "library.protect.writeFailed",
+              } as const
+            )[issueKey],
+          )
+        : problem?.kind === "skill" &&
+            entry?.pluginBundle &&
+            (problem.code === "user_modified" || problem.code === "user_owned_clash")
+          ? t("plugins.conflict")
+          : problem?.message;
   if (enabled && currentSet && !issue && !problem) {
-    if (written) hints.push(t("library.delivery.written"));
-    if (agent?.launch && agent.launch.readiness.status === "ready") hints.push(t("library.delivery.session"));
-    else if (!written) hints.push(t("library.delivery.pending"));
+    if (receipt?.waitingForTurn) hints.push(t("library.delivery.afterTurn"));
+    else if (written) hints.push(t("library.delivery.written"));
+    const canLaunch = agent?.launch?.readiness.status === "ready";
+    if (canLaunch) hints.push(t("library.delivery.session"));
+    if (!receipt && (!canLaunch || (entry?.pluginBundle && native?.enabled))) hints.push(t("library.delivery.pending"));
   }
   return {
     label: agent?.name ?? "",
@@ -229,4 +292,63 @@ export function targetDetails(
       (enabled ? (receipt?.path ?? instructionFile?.path) : undefined) ??
       (enabled && written && native && entry && !slot ? native.paths[entry.resource.kind] : undefined),
   };
+}
+
+/** Aggregate global Skill projections and outstanding project deliveries owned by this Host.
+ * A native write says nothing about the running Agent's current turn. */
+export function pluginSkillDeliveries(
+  entries: readonly LibraryEntry[],
+  status: NativeSyncStatus | null | undefined,
+  primary: string | null | undefined,
+) {
+  type Delivery = "conflict" | "pending" | "waiting" | "written";
+  const state = new Map<string, Delivery>();
+  if (!status?.enabled) return state;
+  for (const entry of entries) {
+    if (!entry.pluginBundle || entry.disabled || entry.offHere || entry.resource.kind !== "skill") continue;
+    if (entry.id.includes("~") && entry.id.split("~")[0] !== primary) continue;
+    const id = rawLibraryId(entry.id);
+    for (const problem of status.problems) {
+      if (problem.entryId === id && problem.kind === "skill" && (!problem.workspaceId || problem.pluginSkill))
+        state.set(problem.executor, "conflict");
+    }
+    for (const target of entry.targets) {
+      const key = target.executor;
+      if (target.mode === "disable" || state.get(key) === "conflict") continue;
+      const agent = status.executors.find((item) => item.executor === key);
+      if (
+        !agent?.enabled ||
+        !agent.appliedItems ||
+        !agent.installed ||
+        agent.gone ||
+        !(agent.enabledKinds ?? agent.supportedKinds).includes("skill")
+      )
+        continue;
+      if (
+        agent.appliedItems.some(
+          (row) =>
+            row.waitingForTurn &&
+            row.kind === "skill" &&
+            row.entryId === id &&
+            row.workspaceId === (target.workspaceId ? rawLibraryId(target.workspaceId) : null) &&
+            row.syncedAt >= entry.createdAt,
+        )
+      ) {
+        if (state.get(key) !== "pending") state.set(key, "waiting");
+        continue;
+      }
+      if (target.workspaceId) continue;
+      const receipt = agent.appliedItems.find(
+        (row) => row.kind === "skill" && row.entryId === id && !row.workspaceId && row.syncedAt >= entry.createdAt,
+      );
+      // Older Hosts recorded one aggregate index and optional shortcut files.
+      // A routed target is verifiable only with an individual revision receipt.
+      if (agent.skillRouterState === "routed" && !receipt?.revision) continue;
+      const revision = target.pinnedRevision || entry.revision;
+      if (receipt?.revision === revision) {
+        if (!state.has(key)) state.set(key, "written");
+      } else if (!receipt || receipt.revision !== undefined) state.set(key, "pending");
+    }
+  }
+  return state;
 }

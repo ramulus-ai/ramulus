@@ -16,6 +16,14 @@ import { dirname, join, resolve } from "node:path";
 /** macOS `sockaddr_un.sun_path` is 104 bytes (103 + NUL); keep headroom for sibling publish names. */
 export const MAX_UNIX_SOCKET_PATH_BYTES = 96;
 
+/** PRoot can expand a hard-linked socket's backing name beyond sun_path even for a short guest path. */
+export function needsShortUnixSocketPath(path: string, platform: NodeJS.Platform): boolean {
+  return (
+    Buffer.byteLength(path, "utf8") > MAX_UNIX_SOCKET_PATH_BYTES ||
+    (platform === "linux" && Boolean(process.env.PROOT_LOADER && process.env.PROOT_TMP_DIR))
+  );
+}
+
 /** Hard POSIX `sun_path` ceiling we stay under even for temporary sibling bind names. */
 const MAX_TEMP_UNIX_SOCKET_PATH_BYTES = 102;
 
@@ -43,7 +51,7 @@ export class IpcEndpointOccupiedError extends Error {
 export interface ResolveIpcEndpointOptions {
   /** Base private directory owned by this product home (e.g. `<home>/host-service/holder`). */
   dir: string;
-  /** Preferred POSIX filename when `join(dir, fileName)` stays within `MAX_UNIX_SOCKET_PATH_BYTES`. */
+  /** Preferred POSIX filename when the runtime can publish a socket directly in `dir`. */
   fileName: string;
   /** Short POSIX filename prefix used when hashing into `/tmp` (e.g. `rpty`). */
   shortPrefix: string;
@@ -87,7 +95,7 @@ export function resolveCanonicalIpcEndpoint(options: ResolveIpcEndpointOptions):
 
   const homeHash = hashShort(canonicalDir, 12);
   const direct = join(canonicalDir, options.fileName);
-  if (Buffer.byteLength(direct, "utf8") <= MAX_UNIX_SOCKET_PATH_BYTES) {
+  if (!needsShortUnixSocketPath(direct, platform)) {
     return { path: direct, isPipe: false, homeHash };
   }
 
@@ -339,20 +347,21 @@ export async function listenAtomicIpcServer(options: ListenAtomicIpcServerOption
   let published = false;
   try {
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-      try {
-        linkSync(tempPath, endpointPath);
-        safeUnlinkOwn(tempPath);
-        tempStillExists = false;
-        published = true;
-        break;
-      } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") {
-          throw err;
+      // Emulated hard links can move the source even on EEXIST. Keep the original
+      // socket intact for the verified rename when an incumbent already exists.
+      const before = safeLstat(endpointPath);
+      if (!before) {
+        try {
+          linkSync(tempPath, endpointPath);
+          safeUnlinkOwn(tempPath);
+          tempStillExists = false;
+          published = true;
+          break;
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException)?.code !== "EEXIST") throw err;
+          continue;
         }
       }
-
-      const before = safeLstat(endpointPath);
-      if (!before) continue;
       if (before.isSymbolicLink() || before.isDirectory()) {
         throw new IpcEndpointOccupiedError(endpointPath, "indeterminate");
       }
@@ -378,6 +387,8 @@ export async function listenAtomicIpcServer(options: ListenAtomicIpcServerOption
         throw new IpcEndpointOccupiedError(endpointPath, verdict2);
       }
 
+      const latest = safeLstat(endpointPath);
+      if (!latest || !sameEntry(mid, latest)) continue;
       renameSync(tempPath, endpointPath);
       tempStillExists = false;
 

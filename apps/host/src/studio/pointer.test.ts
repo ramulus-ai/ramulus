@@ -1,6 +1,27 @@
-import { type StudioClip, StudioCursorStyle } from "@ramulus/core";
+import {
+  type StudioClip,
+  StudioCursorStyle,
+  type StudioTimeline,
+  studioClickFrames,
+  studioCursorMotion,
+  studioRipple,
+} from "@ramulus/core";
 import { expect, it } from "vitest";
-import { clipPointer, cursorImage, type Point, pointerCommands } from "./pointer.ts";
+import { clipPointer, cursorAtlas, cursorImage, type Point, pointerLayers } from "./pointer.ts";
+
+const pointerCommands = (
+  track: ReturnType<typeof clipPointer>,
+  clip: StudioClip,
+  fps: 30 | 60,
+  frames: number,
+  w: number,
+  h: number,
+  settings: Partial<StudioTimeline> = {},
+) => {
+  const timeline = { clips: [clip], aspect: "source" as const, fps, ...settings };
+  const sample = studioCursorMotion(track.events, track, clip, timeline, w, h, 0);
+  return pointerLayers(track, clip, timeline, sample, 0, frames, 48).positions;
+};
 
 const clip: StudioClip = { id: "clip", take: "take", startMs: 1000, endMs: 3000, rate: 1 };
 const move = (ms: number, x: number, kind: Point["kind"] = "move"): Point => ({ ms, x, y: 0.25, kind });
@@ -66,6 +87,55 @@ it("maps event time through clip retiming and rejects outside-camera sentinel mo
   );
 });
 
+it("samples the same retimed click in a preview frame and each successive camera section", () => {
+  const fast = { ...clip, rate: 2 };
+  const timeline: StudioTimeline = { clips: [fast], aspect: "source", fps: 60, clickEffect: "circle" };
+  const down = move(1999, 0.5, "down");
+  const track = clipPointer([down, move(2005, 0.51, "up")], fast);
+  const visible = (offset: number, frames: number) => studioClickFrames(track, fast, timeline, offset, frames);
+  expect(visible(0, 30)).toEqual([]);
+  expect(visible(30, 7)).toMatchObject([{ click: down, from: 0, to: 7 }]);
+  expect(visible(37, 23)).toMatchObject([{ click: down, from: 0, to: 17 }]);
+  for (let frame = 0; frame < 60; frame++) {
+    const active = visible(frame, 1);
+    if (frame >= 30 && frame < 54) expect(active[0]?.age).toBeCloseTo(frame / 60 - 0.4995);
+    else expect(active).toEqual([]);
+  }
+  expect(studioClickFrames(track, { ...fast, cursorHidden: true }, timeline, 30, 1)).toEqual([]);
+  const many = clipPointer(
+    [...Array.from({ length: studioRipple.limit }, (_, i) => move(1000 + i, 0.1, "down")), down],
+    fast,
+  );
+  expect(studioClickFrames(many, fast, timeline, 30, 1)).toEqual([]);
+});
+
+it("keeps movement history and the loop target on the authored clock while writing section-local commands", () => {
+  const timeline: StudioTimeline = {
+    clips: [clip],
+    aspect: "source",
+    fps: 30,
+    cursorHideIdle: false,
+    cursorSmooth: false,
+    cursorEffects: { ending: "loop", rotate: true, blur: 1 },
+  };
+  const events: Point[] = [
+    { ...move(1000, 0.1), shape: "text" },
+    move(1933, 0.35),
+    move(1966, 0.4),
+    move(2000, 0.45),
+    move(2033, 0.5),
+  ];
+  const track = clipPointer(events, clip);
+  const sample = studioCursorMotion(events, track, clip, timeline, 1001, 1001, 0);
+  const section = pointerLayers(track, clip, timeline, sample, 30, 30, 48);
+  const angle = sample(30)!.angle;
+  expect(angle).toBeGreaterThan(0);
+  expect(section.positions).toMatch(/^0\.000000 overlay@cursor x 450-w\*0\.5,/);
+  expect(section.transforms.split("\n")[0]).toContain(`rotate@tilt angle ${((angle * Math.PI) / 180).toFixed(4)}`);
+  expect(section.positions.split("\n").at(-1)).toContain("0.966666 overlay@cursor x 100-w*0.5,");
+  expect(section.slots).toEqual(["arrow", "text"]);
+});
+
 it("redraws five distinct textures and places each dot about its hotspot", () => {
   const textures = StudioCursorStyle.options.map((style) => cursorImage(64, style));
   expect(new Set(textures.map((texture) => texture.toString("base64"))).size).toBe(5);
@@ -99,4 +169,20 @@ it("can bypass smoothing and hides stationary samples after one output second un
     "1.100000 overlay@cursor x -4096,overlay@cursor y -4096;",
   ]);
   expect(pointerCommands(still, fast, 30, 45, 1001, 1001, { cursorHideIdle: false }).split("\n")).toHaveLength(2);
+});
+
+it("uses the pointing hand's own hotspot, preserving transparent margins and adjacent atlas tiles", () => {
+  const pixels = Buffer.alloc(20 * 18 * 4);
+  pixels.writeUInt32BE(0x123456ff, (5 * 20 + 7) * 4);
+  const art = { width: 20, height: 18, x: 7, y: 5, pixels };
+  const tile = 48;
+  const atlas = cursorAtlas(20, tile, ["arrow", "hand", "text"], "classic", art).subarray(-4 * tile * tile * 3);
+  expect(atlas.readUInt32BE(4 * (72 * tile + 24))).toBe(0x123456ff);
+  expect(atlas.subarray(tile * tile * 4, 2 * tile * tile * 4).filter((x) => x !== 0)).toHaveLength(4);
+  const portable = cursorImage(100, "rounded", "hand").subarray(-4 * 100 * 100);
+  const red = (x: number, y: number) => portable[4 * (100 * y + x)]!;
+  expect(red(54, 64)).toBeGreaterThan(245);
+  expect(red(49, 64)).toBeLessThan(220);
+  expect(red(38, 10)).toBeLessThan(60);
+  expect(portable[3]).toBe(0);
 });

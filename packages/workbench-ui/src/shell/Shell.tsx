@@ -2,7 +2,7 @@
 // right sidebar, with the responsive seats of docs/en/architecture/clients.md.
 
 import { type CompanionPoseState, DEFAULT_COMPANION_APPEARANCE, ramulusSiteUrl } from "@ramulus/core";
-import { getLocaleMeta, LOCALE_META_LIST, loadCatalog } from "@ramulus/i18n/runtime";
+import { formatNumber, getLocaleMeta, LOCALE_META_LIST, loadCatalog } from "@ramulus/i18n/runtime";
 import {
   type CSSProperties,
   memo,
@@ -19,6 +19,7 @@ import {
   useState,
 } from "react";
 import { useCompanionChromeSummary } from "../companion/companion-ref.ts";
+import { useLiveCapsule } from "../computer/live-capsule.ts";
 import { useComputerDestStore } from "../destinations/computer/store.ts";
 import { ConnectionTag, LocalHostRecoveryBanner } from "../host/ConnectionControls.tsx";
 import { useHostTree } from "../host.tsx";
@@ -32,13 +33,15 @@ import {
 } from "../model/use-cloud-account.ts";
 import { usePrefersReducedMotion } from "../model/use-resolved-theme.ts";
 import { openExternalUrl } from "../platform-io.ts";
+import { countExpiredLogins } from "../settings/accounts/account-quotas.ts";
+import { useAccountClock } from "../settings/accounts/use-account-clock.ts";
 import {
   GitHubMark,
   GoogleMark,
   openCloudSignInDialog,
   startCloudOAuthProvider,
 } from "../settings/host/cloud-signin-lazy.tsx";
-import { preloadSettingsPage } from "../settings/SettingsPages.tsx";
+import { preloadSettingsPage, settingsHostKey } from "../settings/SettingsPages.tsx";
 import { type Group, activeKey as groupActiveKey, type LayoutNode, panes } from "../state/layout.ts";
 import {
   DEST_SHORTCUT_ID,
@@ -59,7 +62,9 @@ import {
 import { popSystemChromeOverride, pushSystemChromeOverride, transitionThemePrefs } from "../theme-transition.ts";
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
-import { deferredSurface, recoverableLazy } from "../ui/lazy-chunk.tsx";
+import { releaseTiming, releaseVelocity } from "../ui/gesture-motion.ts";
+import { animatePanelReveal, cancelPanelReveal, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
+import { deferredSurface, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
 import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
 import { usePresence } from "../ui/use-presence.ts";
@@ -67,6 +72,7 @@ import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { toggleArchive } from "../workbench/actions.tsx";
 import { requestHistoryFocus } from "../workbench/model/conversation-jump.ts";
 import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
+import { AppMenuButton } from "./AppMenuButton.tsx";
 import { keyArg, keyType } from "./api.ts";
 import {
   canKeyboardAffectTier,
@@ -105,6 +111,7 @@ import {
   useDeviceEnvironment,
   useInputModality,
 } from "./environment.ts";
+import { InspectorTitle, rtabOf } from "./InspectorTabs.tsx";
 import { keyboardLayoutHeight, revealRotatedDraft, useKeyboardStyles, useKeyboardValue } from "./keyboard.ts";
 import {
   LazyMobileBottomNav,
@@ -124,7 +131,7 @@ import {
 } from "./mobile-shell-meta.ts";
 import { useNavigationSheet } from "./navigation-sheet.ts";
 import { beginShellResize, isShellResizing, subscribeShellResizing } from "./resize-phase.ts";
-import { Stage } from "./Stage.tsx";
+import { Stage, trackPanelKeyframes } from "./Stage.tsx";
 import { UpdateNotice, useUpdateAttention } from "./UpdateNotice.tsx";
 import { useWebLinks } from "./use-web-links.ts";
 
@@ -139,8 +146,10 @@ const LazyCompanionAvatar = deferredSurface(
 );
 
 import { watchSingleTouch } from "../ui/single-touch.ts";
+import { useReleaseSettings } from "./release-settings.ts";
 import {
   animateMobileDetailEnter,
+  animateMobileHubEnter,
   animateRailReveal,
   animateSidebarDockEnter,
   animateSidebarDockExit,
@@ -148,14 +157,23 @@ import {
   animateTabletTurn,
   canAnimateStage,
   cancelStageMotion,
+  isPhoneTurn,
   isTabletTurn,
   SIDEBAR_DOCK_EXIT_MS,
 } from "./stage-motion.ts";
-import { mobileBackMotion, ownsHorizontalScroll, resolveSwipe, type SwipeKind, swipeStart } from "./swipe.ts";
+import {
+  drawerMotion,
+  mobileBackMotion,
+  ownsHorizontalScroll,
+  resolveSwipe,
+  type SwipeKind,
+  swipeStart,
+} from "./swipe.ts";
 import { ThemeSwatches } from "./ThemeSwatches.tsx";
 import { treeKeyDown } from "./TreeRow.tsx";
 import { isTouchDragging, restoreOnAbortedDrop, useTouchDragSession } from "./touch-drag.ts";
 import type { DestDef } from "./types.ts";
+import { useMobileStack } from "./use-mobile-stack.ts";
 import { useSidebarPeek } from "./use-sidebar-peek.ts";
 import { WorkbenchModeSwitch } from "./WorkbenchModeSwitch.tsx";
 import {
@@ -188,15 +206,16 @@ function useSeats(keyboardAware = false): Seats {
   const dockPriority = useUi((s) => s.dockPriority);
   const destId = useUi((s) => s.dest);
   const dest = api.dests[destId];
-  const split = useUi((s) => s.groups[api.scope(s)]?.root.kind === "split");
   const hasSidebar = !!dest.SidebarBody;
   const hasRight = !!dest.right;
   const prevTier = useRef<FormTier | undefined>(undefined);
   const kbOpen = needsStableHeight && stableHeight > h;
   const kbStableH = kbOpen ? stableHeight / cssZoom : undefined;
-  return useMemo(() => {
-    if (floating)
-      return {
+  // Subscribe to the effect of a split on the docks. When both layouts fit,
+  // the stage can merge without rendering the rest of the shell again.
+  const { single, split } = useMemo(() => {
+    if (floating) {
+      const seats = {
         w: effW,
         h: effH,
         tier: effW >= 1040 ? "wide" : "medium-sheet",
@@ -208,8 +227,9 @@ function useSeats(keyboardAware = false): Seats {
         leftDocked: false,
         rightDocked: false,
       } satisfies Seats;
-    const next = computeSeats(effW, effH, {
-      split,
+      return { single: seats, split: seats };
+    }
+    const input = {
       sbw,
       rbw,
       left,
@@ -221,25 +241,13 @@ function useSeats(keyboardAware = false): Seats {
       keyboardOpen: kbOpen,
       ...(kbStableH !== undefined ? { stableHeight: kbStableH } : {}),
       ...(prevTier.current ? { prevTier: prevTier.current } : {}),
-    });
-    prevTier.current = next.tier;
-    return next;
-  }, [
-    floating,
-    effW,
-    effH,
-    sbw,
-    rbw,
-    left,
-    right,
-    split,
-    hasSidebar,
-    hasRight,
-    railVisible,
-    dockPriority,
-    kbOpen,
-    kbStableH,
-  ]);
+    };
+    const single = computeSeats(effW, effH, input);
+    prevTier.current = single.tier;
+    const split = computeSeats(effW, effH, { ...input, split: true });
+    return { single, split: split.leftW === single.leftW && split.rightW === single.rightW ? single : split };
+  }, [floating, effW, effH, sbw, rbw, left, right, hasSidebar, hasRight, railVisible, dockPriority, kbOpen, kbStableH]);
+  return useUi((s) => (single !== split && s.groups[api.scope(s)]?.root.kind === "split" ? split : single));
 }
 
 function useActiveKey(): string | null {
@@ -290,12 +298,15 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const t = useT();
   const ui = useUiStore();
   const destId = useUi((s) => s.dest);
-  const dest = api.dests[destId];
+  const key = useActiveKey();
+  const definition = api.dests[destId];
+  const inspector = definition.rightForTab?.(key);
+  const dest = useMemo(() => (inspector ? { ...definition, right: inspector } : definition), [definition, inspector]);
   const sheet = useUi((s) => s.sheet);
   const rightSheet = useUi((s) => s.rightSheet);
   const browsing = useUi((s) => s.browsing);
   const mobileTab = useUi((s) => s.mobileTab);
-  const singleWorkspace = useUi((s) => !s.mobileScopeAll && !!s.ws);
+  const singleWorkspace = useUi((s) => !!s.mobileScopeId);
   const mobileView = useUi((s) => s.mobileView);
   const computerImmersive = useUi((s) => s.computerPrefs.immersive);
   const compDestRoute = useComputerDestStore((s) => s.route);
@@ -314,6 +325,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const rightKbd = useShortcutChord("toggle-right");
   const inputModality = useInputModality();
   const os = detectClientOS();
+  const readReleaseSettings = useReleaseSettings(api.platform, os);
   const initialKeyboardAware =
     api.platform.kind === "mobile" ||
     inputModality.primaryPointer === "coarse" ||
@@ -329,8 +341,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const fitKeyboardViewport = api.platform.kind === "web" && env.keyboardAware;
   const keyboardAware = env.keyboardAware || initialKeyboardAware;
   useSyncShellFormTier(api, seats.tier);
-  const key = useActiveKey();
-  const isMobileSplit = useUi((s) => (api.dests[s.dest].Single ? false : panes(api.group(s).root).length > 1));
+  const isMobileSplit = useUi((s) => seats.compact && !api.dests[s.dest].Single && api.group(s).root.kind === "split");
   const companionTalk =
     seats.compact && isMobileCompanionTalk({ dest: destId, mobileTab, mobileView }, key, isMobileSplit);
   const hasLeftSheet = seats.left === "sheet";
@@ -347,6 +358,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   useKeyboardStyles(keyboardAware, cssZoom, fitKeyboardViewport, undefined, root);
   const leftOn = seats.leftDocked;
   const rightOn = seats.right === "dock" ? seats.rightDocked : !!dest.right && rightSheet;
+  const windowsDesktop = env.runtime === "electron" && env.os === "windows";
+  const linuxDesktop = env.runtime === "electron" && env.os === "linux";
   const leftShown = seats.left === "dock" ? leftOn : hasLeftSheet && sheet;
   const showSidebarDock = !railVisible && !seats.compact && Boolean(sidebar.SidebarBody);
   const sidebarDockDocked = showSidebarDock && seats.left === "dock" && leftOn;
@@ -368,6 +381,13 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const leftFromPeekRef = useRef(false);
   const rightFromPeekRef = useRef(false);
   const stageRef = useRef<HTMLElement>(null);
+  // Workbench tabs restore their own reading position before paint. Sliding
+  // that viewport on every switch looks like an extra scroll after restore.
+  useSelectionReveal(
+    stageRef,
+    !seats.compact && destId === "companion" ? key : null,
+    '[data-stage-active="true"] .pane[data-focus="true"] > .pane-body > [data-tab-panel]:not([inert]) > .companion-talk-stage > .companion-stream-host',
+  );
   const hdLeftRowRef = useRef<HTMLDivElement>(null);
   const hdRightInRef = useRef<HTMLDivElement>(null);
   const rbInRef = useRef<HTMLDivElement>(null);
@@ -423,7 +443,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const displayFullscreen = useDisplayFullscreen(api.platform.window?.fullscreen);
   const cornerFit = useUi((s) => s.prefs.cornerFit);
   const mobileCoversStage = seats.compact && mobileHubCoversStage(mobileView, mobileTab);
-  const prevMobileCoversStageRef = useRef(mobileCoversStage);
+  const hubTab = seats.compact && mobileView === "hub" ? mobileTab : null;
+  const prevMobile = useRef({ compact: seats.compact, hubTab });
   useEffect(() => {
     if (seats.compact) void preloadMobileShell();
   }, [seats.compact]);
@@ -437,7 +458,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     seats.compact && env.formFactor === "phone" && seats.w > seats.h && seats.h <= 520 && viewingComputerStage;
   const isComputerImmersive =
     (!seats.compact || mobileView === "detail") &&
-    !rightOn &&
+    (!rightOn || seats.right === "dock") &&
     !settingsOpen &&
     viewingComputerStage &&
     (computerImmersive || isPhoneLandscapeComputer);
@@ -492,6 +513,11 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   const rightPeek = canPeekRight && rightPeekCtl.peek;
   const renderLeftPeek = !leftShown && leftPeekCtl.peekRendered;
   const renderRightPeek = !rightOn && rightPeekCtl.peekRendered;
+  const dockHeader = seats.right === "dock" && !renderRightPeek;
+  const windowsDock = windowsDesktop && dockHeader;
+  const tabsFit = useWindowsInspectorFit(root, windowsDock && rightOn ? dest : null);
+  const dockHeaderInSidebar = windowsDock && (!tabsFit || (dest.right?.tabs.length ?? 0) <= 1);
+  const headerInTitleBar = dockHeader && !dockHeaderInSidebar;
   // An idle hover target must not replace a sheet's closed position or
   // disable its transition. Live peeks still own their full retract glide.
   const useLeftPeekFrame = canPeekLeft && !leftDockExiting && (seats.left === "dock" || renderLeftPeek);
@@ -499,6 +525,25 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     canPeekRight && !previewInspector && !rightDockExiting && (seats.right === "dock" || renderRightPeek);
   const leftInteractive = leftShown || leftPeek;
   const rightInteractive = rightOn || rightPeek;
+  // Match the direction of the mode switch while keeping its dock fixed.
+  // Reopening a drawer or resizing already has its own shell motion.
+  const visibleMode =
+    leftInteractive && !seats.compact && !browsing && (destId === "workbench" || destId === "companion")
+      ? destId
+      : null;
+  const previousMode = useRef(visibleMode);
+  useLayoutEffect(() => {
+    const from = previousMode.current;
+    previousMode.current = visibleMode;
+    if (!from || !visibleMode || from === visibleMode || !sidebarRef.current) return;
+    const direction = visibleMode === "companion" ? 1 : -1;
+    const panels = sidebarRef.current.querySelectorAll<HTMLElement>(':scope > [data-sb-active="true"]:not(:empty)');
+    for (const panel of panels) animatePanelReveal(panel, "horizontal", direction);
+    // An interrupted reveal would override the inactive sidebar's opacity.
+    return () => {
+      for (const panel of panels) cancelPanelReveal(panel);
+    };
+  }, [visibleMode]);
   const leftIdle = seats.left === "dock" && !leftOn && !leftPeek && !renderLeftPeek && !leftDockExiting;
   const shouldMountRightNow = Boolean(dest.right && (showRightContent || renderRightPeek));
   const rightMounted = shouldMountRightNow || (Boolean(dest.right) && mountedRightDests.includes(destId));
@@ -581,7 +626,11 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   useLayoutEffect(() => {
     const prev = prevDockRef.current;
     prevDockRef.current = { leftOn, rightOn, seats, railVisible };
-    if (root.current && env.formFactor === "tablet" && isTabletTurn(prev.seats, seats)) {
+    if (
+      root.current &&
+      ((env.formFactor === "tablet" && isTabletTurn(prev.seats, seats)) ||
+        (env.formFactor === "phone" && isPhoneTurn(prev.seats, seats)))
+    ) {
       setLeftDockExiting(false);
       setRightDockExiting(false);
       leftFromPeekRef.current = false;
@@ -590,6 +639,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       cancelStageMotion(inspectorRef.current);
       cancelStageMotion(rbInRef.current);
       cancelStageMotion(stageRef.current);
+      cancelStageMotion(hdLeftRowRef.current);
+      cancelStageMotion(hdRightInRef.current);
       revealRotatedDraft(cssZoom);
       animateTabletTurn(root.current, prev.seats, seats);
       return;
@@ -665,7 +716,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       setLeftDockExiting(false);
       return;
     }
-    const timer = setTimeout(finish, SIDEBAR_DOCK_EXIT_MS + 24);
+    const duration = anim.effect?.getComputedTiming().endTime;
+    const timer = setTimeout(finish, (typeof duration === "number" ? duration : SIDEBAR_DOCK_EXIT_MS) + 24);
     anim.onfinish = () => {
       clearTimeout(timer);
       finish();
@@ -689,7 +741,8 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       setRightDockExiting(false);
       return;
     }
-    const timer = setTimeout(finish, SIDEBAR_DOCK_EXIT_MS + 24);
+    const duration = anim.effect?.getComputedTiming().endTime;
+    const timer = setTimeout(finish, (typeof duration === "number" ? duration : SIDEBAR_DOCK_EXIT_MS) + 24);
     anim.onfinish = () => {
       clearTimeout(timer);
       finish();
@@ -708,6 +761,19 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     });
   }, [destId, shouldMountRightNow]);
   const [swipingBack, setSwipingBack] = useState(false);
+  const stackTab =
+    seats.compact &&
+    !isMobileSplit &&
+    ((mobileTab === "workbench" && (mobileView === "hub" || key?.startsWith("agent:"))) ||
+      (mobileTab === "companion" && (mobileView === "hub" || companionTalk)))
+      ? mobileTab
+      : null;
+  const pageSlide = useMobileStack(
+    root,
+    stackTab,
+    mobileView === "detail",
+    Boolean(swipingBack || touchDrag || settingsOpen || rightOn || palette || onboardingOpen),
+  );
   const removeTouchMove = useRef<(() => void) | null>(null);
   const swipeSettle = useRef<{ animation: Animation; enteringHub: boolean } | null>(null);
   const swipeHint = useRef<HTMLDivElement>(null);
@@ -719,13 +785,15 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     startX: number;
     startY: number;
     viewportWidth: number;
+    backThreshold: number;
     lastX: number;
     lastTime: number;
     vx: number;
     locked: boolean;
     crossed: boolean;
     target: Element;
-    panelWidth?: number;
+    drawer?: ReturnType<typeof drawerMotion>;
+    settingsSlide?: { main: HTMLElement | null; nav: HTMLElement | null };
     iosBack: boolean;
     reducedMotion: boolean;
   } | null>(null);
@@ -737,6 +805,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     if (!swipingBack || !app) return;
     app.classList.add("is-swiping-back");
     const motion = mobileBackMotion(app);
+    cancelStageMotion(motion.hub);
     backMotion.current = motion;
     const d = swipeRef.current;
     if (d) motion.paint(d.lastX - d.startX, d.viewportWidth, cssZoom);
@@ -761,7 +830,16 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     const appEl = root.current;
     if (appEl) {
       delete appEl.dataset.swipeSettle;
-      for (const selector of [".sb", ".rb", ".drawer-scrim", ".set-veil"]) {
+      appEl.style.removeProperty("--swipe-time");
+      appEl.style.removeProperty("--swipe-ease");
+      for (const selector of [
+        ".sb",
+        ".rb",
+        ".drawer-scrim",
+        ".set-veil",
+        ".set-veil .set-main",
+        ".set-veil .set-push-nav",
+      ]) {
         const panel = appEl.querySelector<HTMLElement>(selector);
         if (!panel) continue;
         delete panel.dataset.swiping;
@@ -774,14 +852,19 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     setSwipingBack(false);
   }, [root]);
 
-  // Smooth GPU push-in when drilling from Mobile / Web H5 Hub into a Detail surface (symmetric with swipe-back).
+  // The swipe already paints the incoming Hub. Never replay its entrance on release.
   useLayoutEffect(() => {
-    const wasCovered = prevMobileCoversStageRef.current;
-    prevMobileCoversStageRef.current = mobileCoversStage;
-    if (seats.compact && wasCovered && !mobileCoversStage && !swipingBack && !touchDrag) {
+    const prev = prevMobile.current;
+    prevMobile.current = { compact: seats.compact, hubTab };
+    if (!seats.compact || !prev.compact || swipingBack || pageSlide || touchDrag || prev.hubTab === hubTab) return;
+    if (hubTab) {
+      const page =
+        hubTab === "computer" ? stageRef.current : root.current?.querySelector<HTMLElement>(":scope > .mob-hub");
+      animateMobileHubEnter(page ?? null, prev.hubTab, hubTab);
+    } else if (prev.hubTab && prev.hubTab !== "computer") {
       animateMobileDetailEnter(stageRef.current, key);
     }
-  }, [key, mobileCoversStage, seats.compact, swipingBack, touchDrag]);
+  }, [key, hubTab, seats.compact, swipingBack, pageSlide, touchDrag, root]);
 
   useLayoutEffect(() => {
     const cancel = () => {
@@ -1189,6 +1272,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     // Resize cancels the contact. Keep layout reads out of the drag and release.
     const viewportWidth = window.innerWidth > 0 ? window.innerWidth : 390;
     const fromRight = x >= viewportWidth - edge;
+    const settings = readReleaseSettings();
     const resolve = (rightward: boolean) => {
       const railEnd =
         rightward && railVisible && !seats.compact && start !== "reading"
@@ -1197,6 +1281,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       return resolveSwipe(
         {
           tier: seats.tier,
+          mobileSwipeBack: settings.mobileSwipeBack,
           settings: settingsOpen,
           immersive: isComputerImmersive,
           hub: mobileView === "hub" ? mobileTab : null,
@@ -1222,6 +1307,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       startX: x,
       startY: y,
       viewportWidth,
+      backThreshold: settings.swipeBackPercent / 100,
       lastX: x,
       lastTime: time,
       vx: 0,
@@ -1273,6 +1359,10 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
         d.locked = true;
         if (!d.reducedMotion && d.kind === "open-right" && seats.right === "sheet") setPreviewInspector(true);
         if (!d.reducedMotion && d.kind === "mobile-back") {
+          // Take over a just-opened conversation at its visible edge.
+          if (pageSlide === "push" && stageRef.current) {
+            d.startX -= Math.max(0, stageRef.current.getBoundingClientRect().left);
+          }
           cancelStageMotion(stageRef.current);
           setSwipingBack(true);
         }
@@ -1307,8 +1397,30 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       const clampedDx = Math.max(0, Math.min(vw, dx));
       const veil = appEl.querySelector<HTMLElement>(".set-veil");
       if (veil) {
-        veil.style.transition = "none";
-        veil.style.transform = `translate3d(${Math.round(clampedDx)}px, 0, 0)`;
+        // The CSS travel token exists only when the page can cover the list
+        // opaquely. Keep geometry reads out of subsequent pointer moves.
+        d.settingsSlide ??= {
+          main:
+            veil.dataset.root === "false" &&
+            !veil.querySelector(".set-sheet") &&
+            getComputedStyle(veil).getPropertyValue("--set-travel")
+              ? veil.querySelector<HTMLElement>(".set-main")
+              : null,
+          nav: veil.querySelector<HTMLElement>(".set-push-nav"),
+        };
+        const { main, nav } = d.settingsSlide;
+        if (main) {
+          veil.dataset.swiping = "true";
+          if (nav) {
+            const progress = clampedDx / vw;
+            nav.style.transform = `translateX(${24 * progress}px)`;
+            nav.style.opacity = String(1 - progress);
+          }
+        }
+        const target = main ?? veil;
+        const offset = main ? clampedDx / cssZoom : 24 * (1 - Math.exp(-clampedDx / 80));
+        target.style.transition = "none";
+        target.style.transform = `translate3d(${offset}px, 0, 0)`;
       }
       const crossedNow = clampedDx >= vw * 0.34 || (d.vx > 0.45 && clampedDx > 48);
       if (crossedNow && !d.crossed) {
@@ -1329,7 +1441,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           if (swipeRef.current === d) backMotion.current?.paint(d.lastX - d.startX, vw, cssZoom);
         });
       }
-      const crossedNow = clampedDx >= vw * 0.36 || (d.vx > 0.45 && clampedDx > 48);
+      const crossedNow = clampedDx >= vw * d.backThreshold || (d.vx > 0.45 && clampedDx > 48);
       if (crossedNow && !d.crossed) {
         d.crossed = true;
         triggerHaptic(api.platform, api.ui, "light");
@@ -1343,29 +1455,12 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       const left = d.kind === "open-left" || d.kind === "close-left";
       const panel = left ? sidebarRef.current : inspectorRef.current;
       if (!panel) return;
-      d.panelWidth ??= panel.offsetWidth;
-      const width = d.panelWidth;
-      if (!width) return;
-      const opening = d.kind === "open-left" || d.kind === "open-right";
-      const hiddenX = left ? -width : width;
-      const offset = Math.max(
-        Math.min(0, hiddenX),
-        Math.min(Math.max(0, hiddenX), (opening ? hiddenX : 0) + dx / cssZoom),
-      );
-      panel.dataset.swiping = "true";
-      panel.style.visibility = "visible";
-      panel.style.transition = "none";
-      panel.style.transform = `translate3d(${offset}px, 0, 0)`;
-      const scrim = appEl.querySelector<HTMLElement>(".drawer-scrim");
-      if (scrim) {
-        scrim.style.visibility = "visible";
-        scrim.style.transition = "none";
-        scrim.style.opacity = String(1 - Math.abs(offset) / width);
-      }
+      d.drawer ??= drawerMotion(appEl, panel, left);
+      d.drawer.paint(dx / cssZoom);
     }
   };
 
-  const endShellSwipe = (source: "pointer" | "touch", id: number, x: number, cancelled: boolean) => {
+  const endShellSwipe = (source: "pointer" | "touch", id: number, x: number, time: number, cancelled: boolean) => {
     const d = swipeRef.current;
     if (!d || d.source !== source || d.id !== id) return;
     swipeRef.current = null;
@@ -1387,6 +1482,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
 
     const dx = x - d.startX;
     const vw = d.viewportWidth;
+    d.vx = releaseVelocity(d.vx, time - d.lastTime);
 
     if (d.kind === "plan-section") {
       resetSwipeVisuals();
@@ -1430,7 +1526,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     }
 
     if (d.kind === "mobile-back") {
-      const shouldCommit = dx >= vw * 0.36 || (d.vx > 0.45 && dx > 48);
+      const shouldCommit = dx >= vw * d.backThreshold || (d.vx > 0.45 && dx > 48);
       if (shouldCommit && !d.crossed) triggerHaptic(api.platform, api.ui, "light");
       const app = root.current;
       const stage = stageRef.current;
@@ -1445,7 +1541,12 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       removeTouchMove.current = null;
       // Flush the last move even when release arrives before the next animation frame.
       motion.paint(dx, vw, cssZoom);
-      void getComputedStyle(stage).translate;
+      const style = getComputedStyle(stage);
+      void style.translate;
+      const remaining = (shouldCommit ? vw : 0) - Math.min(vw, Math.max(0, dx));
+      const timing = releaseTiming(style, remaining / cssZoom, vw / cssZoom, d.vx / cssZoom, !shouldCommit);
+      app.style.setProperty("--swipe-time", `${timing.duration}ms`);
+      app.style.setProperty("--swipe-ease", timing.easing);
       app.dataset.swipeSettle = shouldCommit ? "commit" : "return";
       motion.paint(shouldCommit ? vw : 0, vw, cssZoom);
       const animation = stage
@@ -1468,21 +1569,20 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       return;
     }
 
+    const opening = d.kind === "open-left" || d.kind === "open-right";
+    const forward = d.kind === "open-left" || d.kind === "close-right" ? 1 : -1;
+    const distance = dx * forward;
+    const commit = distance > 52 || (d.vx * forward > 0.45 && distance > 28);
+    d.drawer?.release(dx / cssZoom, d.vx / cssZoom, commit ? opening : !opening);
     resetSwipeVisuals();
+    if (!commit) return;
 
-    if (d.kind === "open-left" && (dx > 52 || (d.vx > 0.45 && dx > 28))) {
-      triggerHaptic(api.platform, api.ui, "light");
+    triggerHaptic(api.platform, api.ui, "light");
+    if (d.kind === "open-left" || d.kind === "close-left") {
       toggleLeft(api, seats, rememberOpener);
-    } else if (d.kind === "close-left" && (dx < -52 || (d.vx < -0.45 && dx < -28))) {
-      triggerHaptic(api.platform, api.ui, "light");
-      toggleLeft(api, seats, rememberOpener);
-    } else if (d.kind === "open-right" && (dx < -52 || (d.vx < -0.45 && dx < -28))) {
-      triggerHaptic(api.platform, api.ui, "light");
-      if (seats.right !== "dock") rememberOpener();
-      api.setRight(true);
-    } else if (d.kind === "close-right" && (dx > 52 || (d.vx > 0.45 && dx > 28))) {
-      triggerHaptic(api.platform, api.ui, "light");
-      api.setRight(false);
+    } else {
+      if (opening && seats.right !== "dock") rememberOpener();
+      api.setRight(opening);
     }
   };
 
@@ -1506,11 +1606,11 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
   };
   const onAppPointerUp = (e: RPointerEvent<HTMLDivElement>) => {
     if (e.pointerType !== "touch" && e.pointerType !== "pen") return;
-    endShellSwipe("pointer", e.pointerId, e.clientX, false);
+    endShellSwipe("pointer", e.pointerId, e.clientX, e.timeStamp, false);
   };
   const onAppPointerCancel = (e: RPointerEvent<HTMLDivElement>) => {
     if (swipeRef.current?.source === "pointer" && swipeRef.current.id === e.pointerId) {
-      endShellSwipe("pointer", e.pointerId, e.clientX, true);
+      endShellSwipe("pointer", e.pointerId, e.clientX, e.timeStamp, true);
     }
   };
   const onAppTouchStart = (e: RTouchEvent<HTMLDivElement>) => {
@@ -1559,7 +1659,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     if (d?.source !== "touch") return;
     const touch = Array.from(e.changedTouches).find((tItem) => tItem.identifier === d.id);
     if (!touch) return;
-    endShellSwipe("touch", d.id, touch.clientX, false);
+    endShellSwipe("touch", d.id, touch.clientX, e.timeStamp, false);
   };
   const onAppTouchCancel = () => {
     abortAnySwipe();
@@ -1605,6 +1705,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           data-right-sheet={seats.right !== "dock" && rightOn ? "on" : "off"}
           data-mobile-view={seats.compact ? mobileView : undefined}
           data-mobile-tab={seats.compact ? mobileTab : undefined}
+          data-page-slide={pageSlide ?? undefined}
           data-companion-talk={companionTalk || undefined}
           data-mobile-hub-cover={mobileCoversStage ? "true" : undefined}
           data-mob-top-floating={mobileTopFloats ? "true" : undefined}
@@ -1634,7 +1735,12 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
             <FloatHeader api={api} identity={floating} title={desktopWindow.title} />
           ) : seats.compact ? (
             <>
+              {env.runtime === "pwa-standalone" && (env.os === "ios" || env.os === "ipados") ? (
+                <div className="mob-ios-status-shield" aria-hidden="true" />
+              ) : null}
+              {windowsDesktop && !displayFullscreen ? <AppMenuButton native /> : null}
               <LazyMobileTopBar
+                stacked={!!pageSlide || (swipingBack && !!stackTab)}
                 updateSlot={setUpdateSlot}
                 companionTalk={companionTalk}
                 dest={dest}
@@ -1644,13 +1750,16 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 floating={mobileTopFloats}
               />
               <LazyMobileSubStrip activeKey={key} />
-              <LazyMobileHubOverlay peeking={swipingBack || touchDrag?.origin === "hub"} />
+              <Suspense fallback={mobileCoversStage ? <SurfacePending /> : null}>
+                <LazyMobileHubOverlay peeking={swipingBack || !!pageSlide || touchDrag?.origin === "hub"} />
+              </Suspense>
               {swipingBack ? <div className="mob-swipe-shadow" aria-hidden="true" /> : null}
             </>
           ) : (
             <>
               <div className="hd-left">
                 <div ref={hdLeftRowRef} className="hd-row">
+                  {windowsDesktop && seats.left === "dock" && (leftOn || settingsOpen) ? <AppMenuButton /> : null}
                   <BrandHeader railVisible={railVisible} />
                   <LeftToggle seats={seats} shown={leftShown} onOpen={rememberOpener} />
                   <div className="navgrp hd-end tb-cluster">
@@ -1666,6 +1775,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               >
                 {seats.left !== "dock" || !leftOn ? (
                   <>
+                    {windowsDesktop && !settingsOpen ? (
+                      <AppMenuButton inert={sheet || (seats.right === "sheet" && rightOn)} />
+                    ) : null}
                     <BrandHeader railVisible={railVisible} inert={sheet || (seats.right === "sheet" && rightOn)} />
                     <div className="navgrp tb-cluster">
                       <LeftToggle
@@ -1712,7 +1824,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                     <span className="tag syn">{t("shell.synthetic")}</span>
                   ) : null}
                 </div>
-                <ConnectionTag inert={sheet || (seats.right === "sheet" && rightOn)} />
+                {!dest.immersive && <ConnectionTag inert={sheet || (seats.right === "sheet" && rightOn)} />}
                 <span className="update-slot" ref={setUpdateSlot} />
                 {dest.TopActions ? (
                   <div className="top-actions" inert={sheet || (seats.right === "sheet" && rightOn)}>
@@ -1742,18 +1854,23 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 {!railVisible && !sidebarDockDocked ? (
                   <AvatarButton placement="topbar" inert={sheet || (seats.right === "sheet" && rightOn)} />
                 ) : null}
+                {windowsDock && headerInTitleBar && dest.right && rightMounted ? (
+                  <RightHead key={destId} dest={dest} active={rightOn} hideClose iconsOnly />
+                ) : null}
               </header>
-              <div
-                className="hd-right"
-                aria-hidden={!rightOn || settingsOpen ? true : undefined}
-                inert={!rightOn || sheet || settingsOpen ? true : undefined}
-              >
-                <div ref={hdRightInRef} className="hd-right-in">
-                  {dest.right && seats.right === "dock" && rightMounted && !renderRightPeek ? (
-                    <RightHead key={destId} dest={dest} active={rightOn} />
-                  ) : null}
+              {!windowsDesktop ? (
+                <div
+                  className="hd-right"
+                  aria-hidden={!rightOn || settingsOpen ? true : undefined}
+                  inert={!rightOn || sheet || settingsOpen ? true : undefined}
+                >
+                  <div ref={hdRightInRef} className="hd-right-in">
+                    {dest.right && rightMounted && headerInTitleBar ? (
+                      <RightHead key={destId} dest={dest} active={rightOn} hideClose={linuxDesktop} />
+                    ) : null}
+                  </div>
                 </div>
-              </div>
+              ) : null}
               {railVisible ? (
                 <Rail compact={false} sheet={sheet} browsing={browsing} choose={chooseDestination} />
               ) : null}
@@ -1921,6 +2038,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           <main
             ref={stageRef}
             className="stage"
+            data-immersive={dest.immersive ? "true" : undefined}
             data-mode-switch={!seats.compact ? "true" : undefined}
             aria-hidden={settingsOpen ? true : undefined}
             inert={
@@ -1933,15 +2051,19 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 : undefined
             }
           >
-            {seats.compact && !mobileCoversStage && !(mobileView === "detail" && key?.startsWith("agent:")) ? (
+            {seats.compact &&
+            !dest.immersive &&
+            !mobileCoversStage &&
+            !(mobileView === "detail" && (key?.startsWith("agent:") || key?.startsWith("team:"))) ? (
               <ConnectionTag compact />
             ) : null}
             {!seats.compact ? <LocalHostRecoveryBanner /> : null}
             <MobileCompanionBack.Provider value={companionTalk ? api.goBackMobile : null}>
               <KeepAliveStage
+                focusOnly={isComputerImmersive}
                 animateModeSwitch={!seats.compact}
                 compact={seats.compact}
-                covered={seats.compact && mobileCoversStage && !swipingBack}
+                covered={seats.compact && mobileCoversStage && !swipingBack && !pageSlide}
               />
             </MobileCompanionBack.Provider>
           </main>
@@ -1972,12 +2094,14 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               {...rightPeekCtl.sidebarHandlers}
             >
               <div ref={rbInRef} className="rb-in">
-                <div className={renderRightPeek ? "rb-peek-tabs" : "rb-tabs"}>
-                  {dest.right && ((seats.right === "sheet" && rightMounted) || renderRightPeek) ? (
+                <div className={renderRightPeek ? "rb-peek-tabs" : dockHeaderInSidebar ? "rb-dock-tabs" : "rb-tabs"}>
+                  {dest.right && rightMounted && !headerInTitleBar ? (
                     <RightHead
                       key={destId}
                       dest={dest}
                       active={rightInteractive}
+                      hideClose={dockHeaderInSidebar}
+                      iconsOnly={dockHeaderInSidebar}
                       onPin={renderRightPeek ? toggleRight : null}
                       pinKbd={renderRightPeek ? rightKbd : undefined}
                     />
@@ -1985,7 +2109,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
                 </div>
                 {rightDestsToRender.length > 0 ? (
                   rightDestsToRender.map((dId) => {
-                    const d = api.dests[dId];
+                    const d = dId === destId ? dest : api.dests[dId];
                     if (!d.right) return null;
                     const isActive = dId === destId;
                     const isVisible = isActive && rightInteractive;
@@ -2045,7 +2169,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               }
             />
           )}
-          <SettingsOverlaySlot open={settingsOpen}>{settings}</SettingsOverlaySlot>
+          <SettingsOverlaySlot root={root} open={settingsOpen}>
+            {settings}
+          </SettingsOverlaySlot>
           {palette ? (
             <Suspense fallback={null}>
               <LazyPalette mode={palette} />
@@ -2089,10 +2215,12 @@ function browserScopesSignature(groups: Record<string, Group>): string {
  * prioritizing scopes with open Browser tabs so switching workspaces or destinations never reloads them.
  */
 const KeepAliveStage = memo(function KeepAliveStage({
+  focusOnly,
   animateModeSwitch,
   compact,
   covered,
 }: {
+  focusOnly: boolean;
   animateModeSwitch: boolean;
   compact: boolean;
   covered: boolean;
@@ -2101,13 +2229,28 @@ const KeepAliveStage = memo(function KeepAliveStage({
   useHostTree((s) => (s.allCompanions ?? s.companions ?? [])[0]?.companionId ?? s.primaryCompanionId ?? null);
   const scope = useUi((s) => api.scope(s));
   const destId = useUi((s) => s.dest);
-  const browserScopesSig = useUi((s) => browserScopesSignature(s.groups));
+  const capsuleScope = useLiveCapsule((s) => s.owner?.scope);
+  const groups = useUi((s) => s.groups);
+  const browserScopesSig = useMemo(() => browserScopesSignature(groups), [groups]);
   const mruRef = useRef<{ scope: string; destId: DestId }[]>([]);
   const mountedRef = useRef<{ scope: string; destId: DestId }[]>([]);
   const reduceMotion = usePrefersReducedMotion();
   const canFade = animateModeSwitch && !reduceMotion;
   const [visit, setVisit] = useState({ destId, scope, leaving: null as string | null });
   const activeStage = useRef<HTMLDivElement>(null);
+  const attachStage = useCallback((el: HTMLDivElement | null) => {
+    activeStage.current = el;
+    if (!el) return;
+    el.removeAttribute("data-still");
+    const stop = trackPanelKeyframes(el);
+    return () => {
+      stop();
+      activeStage.current = null;
+      // Only make a departing scope resolve styles for a pause when
+      // something was actually playing in its tabs or surrounding chrome.
+      el.toggleAttribute("data-still", !el.querySelector("[data-tab-keyframes]"));
+    };
+  }, []);
   useLayoutEffect(() => {
     if (!visit.leaving) return;
     const el = activeStage.current;
@@ -2150,7 +2293,9 @@ const KeepAliveStage = memo(function KeepAliveStage({
   const candidateMru = mruRef.current.filter(
     (entry) =>
       entry.scope !== scope &&
-      (entry.scope === visit.leaving || (entry.scope !== "workbench@-" && entry.scope !== "companion@-")),
+      (entry.scope === capsuleScope ||
+        entry.scope === visit.leaving ||
+        (entry.scope !== "workbench@-" && entry.scope !== "companion@-")),
   );
   candidateMru.unshift({ scope, destId });
 
@@ -2164,6 +2309,8 @@ const KeepAliveStage = memo(function KeepAliveStage({
     const leavingEntry = candidateMru.find((e) => e.scope === visit.leaving);
     if (leavingEntry) keepEntry(leavingEntry);
   }
+  const capsuleEntry = candidateMru.find((entry) => entry.scope === capsuleScope);
+  if (capsuleEntry) keepEntry(capsuleEntry);
   // Pin recently visited scopes that still hold open Browser tabs before evicting them.
   let pinnedBrowsers = browserScopeSet.has(scope) ? 1 : 0;
   for (const entry of candidateMru) {
@@ -2201,7 +2348,7 @@ const KeepAliveStage = memo(function KeepAliveStage({
         return (
           <div
             key={entry.scope}
-            ref={isHidden ? undefined : activeStage}
+            ref={isHidden ? undefined : attachStage}
             data-stage-scope={entry.scope}
             data-stage-active={isHidden ? "false" : "true"}
             data-has-browser={hasBrowser ? "true" : undefined}
@@ -2209,7 +2356,12 @@ const KeepAliveStage = memo(function KeepAliveStage({
             aria-hidden={isHidden ? true : undefined}
             inert={isHidden ? true : undefined}
           >
-            <Stage scope={entry.scope} dest={api.dests[entry.destId]} hidden={isHidden || covered} />
+            <Stage
+              scope={entry.scope}
+              dest={api.dests[entry.destId]}
+              hidden={isHidden || covered}
+              focusOnly={focusOnly && !isHidden}
+            />
           </div>
         );
       })}
@@ -2217,17 +2369,49 @@ const KeepAliveStage = memo(function KeepAliveStage({
   );
 });
 
-function SettingsOverlaySlot({ open, children }: { open: boolean; children: ReactNode }) {
+function SettingsOverlaySlot({
+  root,
+  open,
+  children,
+}: {
+  root: RefObject<HTMLDivElement | null>;
+  open: boolean;
+  children: ReactNode;
+}) {
   const presence = usePresence(open, 150);
+  const ui = useUiStore();
+  const opener = useRef<{ element: HTMLElement; dest: DestId } | null>(null);
+  // Capture before the shell becomes inert, even if Settings first mounts a loading fallback.
+  useLayoutEffect(
+    () =>
+      ui.subscribe((next, previous) => {
+        if (previous.settings !== null || next.settings === null) return;
+        const active = document.activeElement;
+        if (!(active instanceof HTMLElement) || !root.current?.contains(active) || active.closest(".set-veil")) return;
+        opener.current = { element: active, dest: previous.dest };
+        active.blur();
+      }),
+    [root, ui],
+  );
+  useLayoutEffect(() => {
+    if (open) return;
+    const saved = opener.current;
+    opener.current = null;
+    const active = document.activeElement;
+    if (
+      saved &&
+      ui.getState().dest === saved.dest &&
+      root.current?.contains(saved.element) &&
+      !saved.element.closest("[inert]") &&
+      (!active || active === document.body || active.closest(".set-veil"))
+    ) {
+      saved.element.focus({ preventScroll: true });
+    }
+  }, [open, root, ui]);
   if (!presence.mounted) return null;
   return (
     <SettingsClosingContext.Provider value={presence.state === "closing"}>{children}</SettingsClosingContext.Provider>
   );
-}
-
-function rtabOf(dest: DestDef, stored: string | undefined): string {
-  const tabs = dest.right?.tabs ?? [];
-  return tabs.find((x) => x.id === stored)?.id ?? tabs[0]?.id ?? "";
 }
 
 function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boolean }) {
@@ -2235,7 +2419,8 @@ function BrandHeader({ railVisible, inert }: { railVisible: boolean; inert?: boo
   const t = useT();
   const cur = useUi((s) => s.dest);
   const companionKbd = useShortcutChord("go-companion");
-  const companionSummary = useCompanionChromeSummary(null);
+  const selected = useUi((s) => (s.dest === "companion" ? s.selectedCompanionRef : null));
+  const companionSummary = useCompanionChromeSummary(selected);
   const nightly = api.platform.distribution === "nightly";
   const appName = nightly ? t("nightly.appName") : "Ramulus";
   if (railVisible) {
@@ -2588,14 +2773,54 @@ function MultiTag() {
   return n > 1 ? <span className="tag">{t("shell.groups", { n })}</span> : null;
 }
 
+// The breadcrumb flexes after the native caption, navigation and actions take their space.
+// Let the breadcrumb use its compact worktree button before displacing the tabs.
+function useWindowsInspectorFit(root: RefObject<HTMLDivElement | null>, dest: DestDef | null) {
+  const [fits, setFits] = useState(true);
+  const focusedTab = useRef<number | null>(null);
+  useLayoutEffect(() => {
+    if (!dest?.right || dest.right.tabs.length < 2 || typeof ResizeObserver === "undefined") return;
+    const crumb = root.current?.querySelector<HTMLElement>(".topbar > .crumb");
+    const track = root.current?.querySelector<HTMLElement>(".topbar > .rtab-track, .rb-dock-tabs > .rtab-track");
+    if (!crumb || !track) return;
+    if (focusedTab.current !== null) {
+      track.querySelectorAll("button")[focusedTab.current]?.focus({ preventScroll: true });
+      focusedTab.current = null;
+    }
+    const measure = () => {
+      if (!track.offsetWidth) return;
+      // Reserve room for the branch icon and current title. On return, account for
+      // the 8px gap and 8px of slack to avoid oscillating at fractional zoom.
+      const minCrumb = 160;
+      const next = crumb.offsetWidth >= minCrumb + (fits ? 0 : track.offsetWidth + 16);
+      if (next === fits) return;
+      const active = document.activeElement;
+      if (active instanceof HTMLButtonElement && track.contains(active)) {
+        focusedTab.current = Array.from(track.querySelectorAll("button")).indexOf(active);
+      }
+      setFits(next);
+    };
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(crumb);
+    observer.observe(track);
+    return () => observer.disconnect();
+  }, [root, dest, fits]);
+  return fits;
+}
+
 const RightHead = memo(function RightHead({
   dest,
   active = true,
+  hideClose = false,
+  iconsOnly = false,
   onPin,
   pinKbd,
 }: {
   dest: DestDef;
   active?: boolean;
+  hideClose?: boolean;
+  iconsOnly?: boolean;
   onPin?: (() => void) | null;
   pinKbd?: string | undefined;
 }) {
@@ -2611,7 +2836,7 @@ const RightHead = memo(function RightHead({
   });
 
   const label = t(onPin ? "shell.pinSidebar" : "shell.closeRight");
-  const panelAction = (
+  const panelAction = hideClose ? null : (
     <button
       type="button"
       className={onPin ? "ibtn sm rclose peek-pin-btn" : "ibtn sm rclose"}
@@ -2626,15 +2851,9 @@ const RightHead = memo(function RightHead({
   );
 
   if (right.tabs.length <= 1) {
-    const only = right.tabs[0];
     return (
       <>
-        {only ? (
-          <span className="rhead-single">
-            <Icon name={only.icon} cls="sm" />
-            <span className="rhead-single-t">{t(only.title)}</span>
-          </span>
-        ) : null}
+        <InspectorTitle tab={right.tabs[0]} />
         {panelAction}
       </>
     );
@@ -2642,7 +2861,13 @@ const RightHead = memo(function RightHead({
 
   return (
     <>
-      <div ref={trackRef} role="toolbar" className="rtab-track" aria-label={t("shell.rightSidebar")}>
+      <div
+        ref={trackRef}
+        role="toolbar"
+        className="rtab-track"
+        data-inspector={dest.id}
+        aria-label={t("shell.rightSidebar")}
+      >
         <span ref={thumbRef} className="rtab-thumb" aria-hidden="true" />
         {right.tabs.map((x) => (
           <RightTabButton
@@ -2655,9 +2880,11 @@ const RightHead = memo(function RightHead({
           />
         ))}
       </div>
-      <span className="rtitle" key={tab}>
-        {cur ? t(cur.title) : ""}
-      </span>
+      {!iconsOnly ? (
+        <span className="rtitle" key={tab}>
+          {cur ? t(cur.title) : ""}
+        </span>
+      ) : null}
       {panelAction}
     </>
   );
@@ -2686,8 +2913,9 @@ function RightTabButton({
       data-act="rtab"
       data-has-count={count > 0 ? "true" : undefined}
       aria-pressed={pressed}
-      data-tip={t(tab.title)}
+      data-tip={count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title)}
       aria-label={t(tab.title)}
+      aria-description={count && dest.id === "companion" ? String(count) : undefined}
       onPointerEnter={() => tab.preload?.()}
       onFocus={() => tab.preload?.()}
       onClick={onClick}
@@ -2984,7 +3212,7 @@ const Rail = memo(function Rail({
         <CompanionItem
           current={cur === "companion"}
           browsing={browsing === "companion"}
-          onClick={() => choose("companion")}
+          onClick={() => api.requestCompanionPreview(() => choose("companion"))}
         />
       ) : null}
       <div className="rail-flow">
@@ -3240,9 +3468,14 @@ function AvatarMenu({ close }: { close: () => void }) {
   const cloudUser = activeCloudUser(cloudAcct);
   const cloudDisabled = Boolean(cloudAcct.hostStatus && !cloudAcct.hostStatus.enabled);
   const updateAttention = useUpdateAttention();
-  const needsLoginCount = useHostTree(
-    (s) => s.executors.filter((e) => e.kind === "external" && e.readiness.status === "needs-login").length,
+  const hostKey = settingsHostKey(api.activeKey());
+  const directory = api.host.directory;
+  const executors = useHostTree((s) => (directory?.hostState ? directory.hostState(hostKey)?.executors : s.executors));
+  const profiles = useHostTree((s) =>
+    directory?.hostState ? directory.hostState(hostKey)?.agentProfiles : s.agentProfiles,
   );
+  const now = useAccountClock({ executors, profiles });
+  const needsLoginCount = countExpiredLogins(executors, profiles, now);
   const [view, setView] = useState<AvatarMenuView>("root");
   const rootRef = useRef<HTMLDivElement>(null);
   const layoutSig = `${prefs.rail.visible ? 1 : 0}:${tier}:${leftOpen ? 1 : 0}`;
@@ -3272,9 +3505,10 @@ function AvatarMenu({ close }: { close: () => void }) {
   useLayoutEffect(() => {
     if (prevViewRef.current === view) return;
     prevViewRef.current = view;
+    if (view === "root" && env.formFactor === "tablet") rootRef.current?.classList.add("is-back");
     const pop = rootRef.current?.closest<HTMLElement>(".pop");
     if (pop) pop.scrollTop = 0;
-  }, [view]);
+  }, [view, env.formFactor]);
 
   // Focus the popover container silently so Escape, Arrow keys, and Tab work without painting an initial ring on .who.
   useEffect(() => {
@@ -3611,7 +3845,7 @@ function AvatarMenu({ close }: { close: () => void }) {
             >
               <i className="avm-att-dot" aria-hidden="true" />
               <span className="num" aria-hidden="true">
-                {needsLoginCount}
+                {formatNumber(needsLoginCount, resolvedLocale)}
               </span>
             </span>
           ) : null}
@@ -3969,7 +4203,7 @@ function useShortcuts(seats: Seats, rightShown: boolean, rememberOpener: () => v
             if (!focused || focused.tabs.length < 2) return;
             // Release the old editor before its panel becomes inert and aria-hidden.
             const active = document.activeElement;
-            if (active instanceof HTMLElement && active.closest('.pane[data-focus="true"] [data-tab-panel]')) {
+            if (active instanceof HTMLElement && active.closest('[data-pane][data-focus="true"] [data-tab-panel]')) {
               active.blur();
             }
             api.cycleTab(action === "next-tab" ? 1 : -1);
@@ -4077,7 +4311,12 @@ function useShortcuts(seats: Seats, rightShown: boolean, rememberOpener: () => v
           api.navigateHistory(1);
           return;
         default: {
-          const targetDest = SHORTCUT_BY_ID[action].dest;
+          const { executor, dest: targetDest } = SHORTCUT_BY_ID[action];
+          if (executor) {
+            handled();
+            if (!e.repeat) api.actions.newAgent(undefined, { executor });
+            return;
+          }
           if (targetDest) {
             handled();
             api.go(targetDest);

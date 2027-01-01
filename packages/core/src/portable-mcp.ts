@@ -16,7 +16,8 @@ function portableLaunch(command: string, args: string[]) {
   if (command === "npx" && (words[0] === "-y" || words[0] === "--yes")) words.shift();
   if (command === "pnpm" && words[0] === "dlx") words.shift();
   if (command === "python" || command === "python3") {
-    return words.length === 2 && words[0] === "-m" && /^mcp(?:[._][a-z0-9_]+)*$/.test(words[1] ?? "");
+    // Underscores belong to the module name. Only dots separate components.
+    return words.length === 2 && words[0] === "-m" && /^mcp(?:_[a-z0-9_]+)?(?:\.[a-z0-9_]+)*$/.test(words[1] ?? "");
   }
   if (!["npx", "pnpm", "uvx", "bunx"].includes(command) || words.length !== 1) return false;
   const name = words[0] ?? "";

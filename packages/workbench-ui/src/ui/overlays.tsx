@@ -1,13 +1,14 @@
 // Anchored popovers and menus, dialogs, confirm, toasts and tooltips.
 import {
+  type ComponentType,
   type CSSProperties,
-  createContext,
   memo,
   type ReactNode,
   type PointerEvent as ReactPointerEvent,
   useCallback,
   useContext,
   useEffect,
+  useId,
   useLayoutEffect,
   useMemo,
   useRef,
@@ -22,10 +23,28 @@ import { getInputModality, readSafeAreaInsets, triggerHaptic } from "../shell/en
 import { getKeyboardState, isEditableElement } from "../shell/keyboard.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { BottomSheet, rubberBandOffset } from "./BottomSheet.tsx";
+import { watchEmbeddedFocus } from "./embedded-focus.ts";
+import { motionTime } from "./gesture-motion.ts";
 import { HoverCardLayer, hoverCard } from "./HoverCard.tsx";
+import {
+  DismissContext,
+  dismissHandlers,
+  OverlayContext,
+  OverlayStackContext,
+  OverlayToastContext,
+} from "./overlay-context.ts";
 import { watchSingleTouch } from "./single-touch.ts";
 
+export function MenuIcon({ name }: { name: IconName }) {
+  return (
+    <span className="mi-icon-slot" aria-hidden="true">
+      <Icon name={name} cls="sm" />
+    </span>
+  );
+}
+
 export interface MenuItem {
+  search?: { label: string; placeholder?: string; empty: string };
   label?: string;
   sub?: string;
   icon?: IconName;
@@ -40,6 +59,7 @@ export interface MenuItem {
   disabled?: boolean | string;
   danger?: boolean;
   checked?: boolean;
+  sheetAutoFocus?: boolean;
   sep?: boolean;
   group?: string;
   more?: boolean;
@@ -63,12 +83,16 @@ export interface PopOptions {
   lockX?: boolean;
   /** Clicking the same anchor while its popover is already open dismisses it instead of reopening. */
   toggle?: boolean;
+  /** Dismiss when an ancestor of the anchor scrolls. Scrolling the menu itself stays local. */
+  dismissOnAnchorScroll?: boolean;
   /** Re-resolve the anchor if the original element unmounts mid-session (e.g. avatar moving between dock, rail, and topbar). */
   resolveAnchor?: () => { anchor: HTMLElement; side?: Side; align?: Align } | null;
   onClose?: () => void;
 }
 interface DialogOptions {
   title: string;
+  /** An illustrated dialog stays centered at every viewport size. */
+  illustration?: ComponentType | undefined;
   sub?: ReactNode;
   cls?: string;
   /** Rendered inside .dlg-f. */
@@ -88,11 +112,14 @@ interface ToastOptions {
   /** Idempotent action toasts sharing a key refresh one toast instead of stacking (distinct undo toasts omit it). */
   dedupeKey?: string;
 }
-interface ConfirmOptions {
+interface ConfirmOptions extends Pick<DialogOptions, "illustration"> {
   title: string;
   body?: ReactNode;
   ok?: string;
   danger?: boolean;
+  focusCancel?: boolean;
+  /** Cancel only this confirmation when the requesting view goes away. */
+  signal?: AbortSignal;
   /** Optional "Don't show again" switch rendered inside the confirm dialog; invoked only when confirmed. */
   dontAskAgain?: {
     label: string;
@@ -107,7 +134,7 @@ interface PopEntry {
   opts: PopOptions;
   render: (close: () => void) => ReactNode;
 }
-interface DialogEntry {
+export interface DialogEntry {
   kind: "dlg";
   id: number;
   opts: DialogOptions;
@@ -117,8 +144,6 @@ type Entry = PopEntry | DialogEntry;
 
 // Nested readers and draft forms can consume a user dismissal before their
 // owning dialog leaves. A successful save can still call the explicit close.
-const DismissContext = createContext<DialogEntry | null>(null);
-const dismissHandlers = new WeakMap<DialogEntry, () => boolean>();
 export function useDialogDismiss(handler: (() => boolean) | undefined) {
   const entry = useContext(DismissContext);
   useLayoutEffect(() => {
@@ -201,6 +226,26 @@ function stripCloneSemantics(root: HTMLElement) {
   }
 }
 
+/** cloneNode copies markup only. Collect offsets before mounting, then restore them once the clone has layout. */
+function mountExitClone(root: HTMLElement, clone: HTMLElement) {
+  const offsets: { target: Element; top: number; left: number }[] = [];
+  const children = clone.getElementsByTagName("*");
+  const remember = (source: Element, index: number) => {
+    const top = source.scrollTop;
+    const left = source.scrollLeft;
+    if (!top && !left) return;
+    const target = index < 0 ? clone : children.item(index);
+    if (target) offsets.push({ target, top, left });
+  };
+  remember(root, -1);
+  root.querySelectorAll("*").forEach(remember);
+  document.body.appendChild(clone);
+  for (const { target, top, left } of offsets) {
+    if (top) target.scrollTop = top;
+    if (left) target.scrollLeft = left;
+  }
+}
+
 /**
  * Plays a GPU-composited exit animation on a detached visual clone right before React unmounts
  * the real overlay synchronously. Preserves zero-delay unmount semantics, immediate focus recovery,
@@ -220,8 +265,8 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
     const isMobileSheet = box.classList.contains("is-mobile-sheet");
     const exitVy = Number.parseFloat(box.dataset.exitVy ?? "") || 0;
     const exitDragY = Number.parseFloat(box.dataset.exitDragY ?? "") || 0;
-    const startTransform = box.style.transform || "translate3d(0, 0, 0)";
-    const rawVeilOp = root.style.opacity ? Number.parseFloat(root.style.opacity) : 1;
+    const startTransform = getComputedStyle(box).transform || "none";
+    const rawVeilOp = Number.parseFloat(getComputedStyle(root).opacity);
     const startVeilOpacity = Number.isFinite(rawVeilOp) ? rawVeilOp : 1;
 
     const clone = root.cloneNode(true) as HTMLElement;
@@ -232,7 +277,7 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
     if (!cloneBox) return;
     cloneBox.style.animation = "none";
     cloneBox.style.transition = "none";
-    document.body.appendChild(clone);
+    mountExitClone(root, clone);
 
     let duration: number;
     let boxAnim: Animation;
@@ -289,8 +334,8 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
     if (rect.width <= 0 || rect.height <= 0) return;
 
     const exitVy = Number.parseFloat(sheet.dataset.exitVy ?? "") || 0;
-    const startTransform = sheet.style.transform || "translate3d(0, 0, 0)";
-    const rawScrimOp = scrim?.style.opacity ? Number.parseFloat(scrim.style.opacity) : 1;
+    const startTransform = getComputedStyle(sheet).transform || "none";
+    const rawScrimOp = scrim ? Number.parseFloat(getComputedStyle(scrim).opacity) : 1;
     const startScrimOpacity = Number.isFinite(rawScrimOp) ? rawScrimOp : 1;
 
     const clone = root.cloneNode(true) as HTMLElement;
@@ -301,7 +346,7 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
     cloneSheet.style.transition = "none";
     cloneSheet.style.animation = "none";
     if (cloneScrim) cloneScrim.style.transition = "none";
-    document.body.appendChild(clone);
+    mountExitClone(root, clone);
 
     const travel = Math.max(Math.round(rect.height + 36), 160);
     const duration =
@@ -338,12 +383,13 @@ function animateOverlayExit(kind: "pop" | "dlg", id: number) {
   stripCloneSemantics(clone);
   clone.style.animation = "none";
   clone.style.transition = "none";
-  document.body.appendChild(clone);
-  const duration = 120;
+  mountExitClone(root, clone);
+  const current = getComputedStyle(root);
+  const duration = motionTime(current, "--motion-feedback", 120);
   const popAnim = clone.animate(
     [
-      { opacity: 1, transform: "scale(1)" },
-      { opacity: 0, transform: "scale(0.97)" },
+      { opacity: current.opacity || "1", transform: current.transform || "none" },
+      { opacity: 0, transform: "translate(var(--pop-enter-x, 0px), var(--pop-enter-y, 0px)) scale(0.975)" },
     ],
     { duration, easing: "cubic-bezier(0.2, 0, 0, 1)", fill: "forwards" },
   );
@@ -368,8 +414,6 @@ export interface Overlays {
   closeAll(): void;
   hasOverlay(): boolean;
 }
-
-const OverlayContext = createContext<Overlays | null>(null);
 
 export function useOverlays(): Overlays {
   const o = useContext(OverlayContext);
@@ -434,6 +478,10 @@ export function place(
 
   const prevScrollTop = el.scrollTop;
   const prevScrollLeft = el.scrollLeft;
+  // On compact tablets the viewport often shifts a menu away from its
+  // nominal alignment. Keep the hinge at the actual button after clamping.
+  const tablet = document.documentElement.dataset.formFactor === "tablet";
+  if (!tablet) el.style.transformOrigin = "";
 
   if (side === "right" || side === "left") {
     el.style.maxHeight = `${availTotalH}px`;
@@ -448,7 +496,12 @@ export function place(
     const y = align === "end" ? lr.bottom - sh : align === "center" ? lr.top + lr.height / 2 - sh / 2 : lr.top;
     el.style.left = `${Math.min(Math.max(minX, x), maxX)}px`;
     el.style.bottom = "";
-    el.style.top = `${Math.min(Math.max(minY, y), maxY)}px`;
+    const top = Math.min(Math.max(minY, y), maxY);
+    el.style.top = `${top}px`;
+    if (tablet) {
+      const center = Math.min(sh, Math.max(0, lr.top + lr.height / 2 - top));
+      el.style.transformOrigin = `${placed === "right" ? "left" : "right"} ${center}px`;
+    }
     if (el.scrollTop !== prevScrollTop) el.scrollTop = prevScrollTop;
     if (el.scrollLeft !== prevScrollLeft) el.scrollLeft = prevScrollLeft;
     return placed;
@@ -481,6 +534,10 @@ export function place(
   let x = align === "end" ? lr.right - w : align === "center" ? lr.left + lr.width / 2 - w / 2 : lr.left;
   x = Math.min(Math.max(minX, x), maxX);
   el.style.left = `${x}px`;
+  if (tablet) {
+    const center = Math.min(w, Math.max(0, lr.left + lr.width / 2 - x));
+    el.style.transformOrigin = `${center}px ${chosenSide === "top" ? "bottom" : "top"}`;
+  }
   if (chosenSide === "top" && chosenSpace >= 120 && z === 1 && vvTop === 0) {
     // Pin top-anchored popovers from their bottom edge so smooth height transitions
     // (tabs, category filters, inline drawers) glide upward without ResizeObserver jitter.
@@ -511,14 +568,32 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
     let lockedX: number | null = null;
     let lockedSide: "top" | "bottom" | null = null;
     const ro = new ResizeObserver(() => reposition(false));
+    let panelObserver: MutationObserver | undefined;
     const bindAnchor = (node: HTMLElement) => {
-      if (opts.point || !node.isConnected) return;
+      if (!node.isConnected) return;
+      const panel = node.closest<HTMLElement>("[data-tab-panel]");
+      if (panel) {
+        const tabKey = panel.dataset.tabPanel;
+        panelObserver = new MutationObserver(() => {
+          if (panel.dataset.inactive === "true" || panel.dataset.tabPanel !== tabKey) close(true);
+        });
+        panelObserver.observe(panel, { attributes: true, attributeFilter: ["data-inactive", "data-tab-panel"] });
+      }
+      // A context menu can originate on a disclosure. Preserve its expanded state.
+      if (opts.point) {
+        if (opts.role === "menu") node.dataset.contextMenuOpen = "true";
+        return;
+      }
       node.setAttribute("aria-expanded", "true");
       node.closest(".row")?.classList.add("menu-open");
       ro.observe(node);
     };
     const unbindAnchor = (node: HTMLElement) => {
-      if (opts.point) return;
+      panelObserver?.disconnect();
+      if (opts.point) {
+        if (opts.role === "menu") delete node.dataset.contextMenuOpen;
+        return;
+      }
       ro.unobserve(node);
       if (node.isConnected) {
         node.setAttribute("aria-expanded", "false");
@@ -610,6 +685,7 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
       // cannot move the anchor; re-placing would temporarily expand maxHeight and reset scrollTop.
       if (target instanceof Node && el.contains(target)) return;
       if (!opts.point && target instanceof Node && target !== document && !target.contains(activeAnchor)) return;
+      if (opts.dismissOnAnchorScroll && !opts.point) return close(true);
       reposition(false);
     };
     const onObserve = () => reposition(false);
@@ -628,9 +704,8 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
     if (opts.focus !== false) {
       const isVirtualKbd = document.documentElement.dataset.kbdMode === "virtual";
       if (mobileSheet) {
-        // On touch bottom sheets, only auto-focus explicit [autofocus] fields; otherwise focus the sheet
-        // container silently so Escape works without painting a sticky green focus ring on the first row.
-        const auto = el.querySelector<HTMLElement>("[autofocus]");
+        const auto = el.querySelector<HTMLElement>("[autofocus], [data-sheet-autofocus]");
+        if (!auto) el.tabIndex = -1;
         (auto ?? el).focus({ preventScroll: true });
       } else {
         const selector = isVirtualKbd
@@ -678,7 +753,6 @@ function Popover({ entry, close, zIndex }: { entry: PopEntry; close: (silent?: b
         >
           <div
             ref={ref}
-            tabIndex={-1}
             className={`pop is-sheet${opts.cls ? ` ${opts.cls}` : ""}`}
             style={{
               position: "static",
@@ -763,16 +837,32 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
   const [trail, setTrail] = useState<MenuTrailLevel[]>([]);
   const [navDir, setNavDir] = useState<"init" | "forward" | "back">("init");
   const prevDepthRef = useRef(0);
+  const sheetScroll = useRef<number[]>([]);
   const pendingReturnIdxRef = useRef<number | null>(null);
 
   const activeLevel = trail[trail.length - 1] ?? null;
-  const visibleItems = useMemo(() => normalizeMenuItems(activeLevel ? activeLevel.items : items), [activeLevel, items]);
+  const levelItems = activeLevel?.items ?? items;
+  const search = levelItems[0]?.search;
+  const [query, setQuery] = useState("");
+  const [filterHeight, setFilterHeight] = useState<number>();
+  const visibleItems = useMemo(() => {
+    if (!search) return normalizeMenuItems(levelItems);
+    const term = query.trim().toLocaleLowerCase();
+    const options = levelItems.slice(1);
+    if (!term) return normalizeMenuItems(options);
+    return options.filter((item) =>
+      [item.label, item.sub, item.r].some((text) => text?.toLocaleLowerCase().includes(term)),
+    );
+  }, [levelItems, query, search]);
 
   const openSubmenu = useCallback(
     (item: MenuItem, index: number) => {
       if (!item.submenu || item.disabled) return;
       const childItems = typeof item.submenu === "function" ? item.submenu() : item.submenu;
       triggerHaptic(shell?.platform, shell?.ui, "selection");
+      const scroller = bodyRef.current?.closest<HTMLElement>(".rsheet-body");
+      if (scroller) sheetScroll.current.push(scroller.scrollTop);
+      setQuery("");
       setNavDir("forward");
       setTrail((prev) => [...prev, { label: item.label ?? "", items: childItems, returnIndex: index }]);
     },
@@ -780,6 +870,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
   );
 
   const goBack = useCallback(() => {
+    setQuery("");
     setNavDir("back");
     setTrail((prev) => {
       if (!prev.length) return prev;
@@ -790,7 +881,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
     triggerHaptic(shell?.platform, shell?.ui, "selection");
   }, [shell]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     const prevDepth = prevDepthRef.current;
     prevDepthRef.current = trail.length;
     if (prevDepth === trail.length) return;
@@ -798,6 +889,11 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
     if (!el) return;
     const isTouchSheet = Boolean(el.closest(".pop.is-sheet")) || document.documentElement.dataset.kbdMode === "virtual";
     if (isTouchSheet) {
+      const scroller = el.closest<HTMLElement>(".rsheet-body");
+      if (scroller) scroller.scrollTop = trail.length > prevDepth ? 0 : (sheetScroll.current.pop() ?? 0);
+      if (trail.length > prevDepth) {
+        el.querySelector<HTMLElement>("[data-sheet-autofocus]")?.focus({ preventScroll: true });
+      }
       pendingReturnIdxRef.current = null;
       return;
     }
@@ -815,10 +911,11 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
     }
   }, [trail.length]);
 
-  return (
+  const body = (
     <div
       ref={bodyRef}
       key={`${trail.length}-${navDir}`}
+      {...(items[0]?.search ? { role: "menu", "aria-label": search?.label ?? activeLevel?.label } : {})}
       className={`m-body${navDir === "forward" && trail.length > 0 ? " is-sub" : navDir === "back" ? " is-back" : ""}`}
     >
       {activeLevel ? (
@@ -858,6 +955,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
             key={key}
             type="button"
             data-menu-idx={i}
+            data-sheet-autofocus={it.sheetAutoFocus || undefined}
             className={`mi${sub ? " opt" : ""}${it.preview ? " has-preview" : ""}${it.danger ? " danger" : ""}`}
             {...(it.checked === undefined
               ? { role: "menuitem" }
@@ -890,13 +988,7 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
               it.run?.();
             }}
           >
-            {it.icon ? (
-              <span className="mi-icon-slot" aria-hidden="true">
-                <Icon name={it.icon} cls="sm" />
-              </span>
-            ) : (
-              it.mark
-            )}
+            {it.icon ? <MenuIcon name={it.icon} /> : it.mark}
             {it.preview ? (
               <span className="mi-value">
                 <span>{it.label}</span>
@@ -923,6 +1015,50 @@ export function MenuBody({ items, close }: { items: MenuItem[]; close: () => voi
           </button>
         );
       })}
+    </div>
+  );
+  if (!search) return body;
+  return (
+    <div className="m-filter" style={{ minHeight: query ? filterHeight : undefined }}>
+      <label className="input-wrap">
+        <Icon name="search" cls="sm" />
+        <input
+          type="search"
+          data-escape-clear=""
+          value={query}
+          placeholder={search.placeholder ?? search.label}
+          aria-label={search.label}
+          onChange={(event) => {
+            if (!query) {
+              const surface = event.currentTarget.closest<HTMLElement>(".rsheet-body, .pop:not(.is-sheet)");
+              if (surface) {
+                const style = getComputedStyle(surface);
+                const inset = (parseFloat(style.paddingTop) || 0) + (parseFloat(style.paddingBottom) || 0);
+                setFilterHeight(Math.max(0, surface.clientHeight - inset));
+              }
+            }
+            setQuery(event.currentTarget.value);
+          }}
+          onKeyDown={(event) => {
+            if (event.nativeEvent.isComposing) return;
+            if (event.key === "Escape" && query) {
+              event.preventDefault();
+              event.stopPropagation();
+              setQuery("");
+            } else if (event.key === "ArrowDown") {
+              event.preventDefault();
+              event.stopPropagation();
+              bodyRef.current?.querySelector<HTMLElement>(".mi:not([aria-disabled=true])")?.focus();
+            }
+          }}
+        />
+      </label>
+      {body}
+      {!visibleItems.length && (
+        <div role="status" className="mgroup">
+          {search.empty}
+        </div>
+      )}
     </div>
   );
 }
@@ -953,12 +1089,16 @@ const Dialog = memo(function Dialog({
   const shell = useContext(ShellContext);
   const veil = useRef<HTMLDivElement>(null);
   const box = useRef<HTMLDivElement>(null);
+  const opener = useRef<HTMLElement | null>(null);
   const body = useRef<HTMLDivElement>(null);
+  const descriptionId = useId();
   const dragRef = useRef<DialogDragState | null>(null);
   const dragRafRef = useRef<number | null>(null);
   const contactsRef = useRef<AbortController | undefined>(undefined);
   const activeAnimsRef = useRef<Animation[]>([]);
-  const mobileTier = useFormTier() === "mobile";
+  const { opts } = entry;
+  const Illustration = opts.illustration;
+  const mobileTier = useFormTier() === "mobile" && !Illustration;
 
   const cancelDialogAnims = useCallback(() => {
     for (const anim of activeAnimsRef.current) {
@@ -984,14 +1124,18 @@ const Dialog = memo(function Dialog({
   useLayoutEffect(() => {
     const d = box.current;
     if (!d) return;
-    const ret = document.activeElement as HTMLElement | null;
+    opener.current ??= document.activeElement as HTMLElement | null;
+    const ret = opener.current;
     // On touch/virtual keyboard devices, avoid aggressively popping the soft keyboard on dialog open unless autofocus is explicit.
     const isVirtualKbd = document.documentElement.dataset.kbdMode === "virtual";
-    const explicitAuto = d.querySelector<HTMLElement>("[autofocus]");
+    const explicitAuto = d.querySelector<HTMLElement>("[autofocus], [data-dialog-autofocus]");
     const f = isVirtualKbd
       ? explicitAuto
       : (explicitAuto ?? d.querySelector<HTMLElement>(".dlg-b input,.dlg-b textarea,.dlg-b select,.dlg-f .primary"));
-    f?.focus({ preventScroll: true });
+    if (!d.contains(document.activeElement)) {
+      f?.focus({ preventScroll: true });
+      if (!d.contains(document.activeElement)) d.focus({ preventScroll: true });
+    }
 
     // Smooth GPU sheet rise on mobile (distance-adaptive, blur-paused, cancellable by keyboard-motion if autofocus opens IME).
     if (
@@ -1086,7 +1230,6 @@ const Dialog = memo(function Dialog({
     };
   }, []);
 
-  const { opts } = entry;
   const closable = opts.closable !== false && !opts.sticky;
 
   const setDraggingAttr = useCallback((active: boolean) => {
@@ -1388,10 +1531,12 @@ const Dialog = memo(function Dialog({
     >
       <div
         ref={box}
-        className={`dlg${mobileTier ? " is-mobile-sheet" : ""} ${opts.cls ?? ""}`}
+        tabIndex={-1}
+        className={`dlg${mobileTier ? " is-mobile-sheet" : ""}${Illustration ? " illustrated" : ""} ${opts.cls ?? ""}`}
         role="dialog"
         aria-modal="true"
         aria-label={opts.title}
+        aria-describedby={opts.cls === "confirm" ? descriptionId : undefined}
       >
         {mobileTier && closable ? (
           <div
@@ -1411,6 +1556,11 @@ const Dialog = memo(function Dialog({
           onPointerUp={(e) => onDragEnd(e, false)}
           onPointerCancel={(e) => onDragEnd(e, true)}
         >
+          {Illustration ? (
+            <div className="dlg-illustration" aria-hidden="true">
+              <Illustration />
+            </div>
+          ) : null}
           <h3>{opts.title}</h3>
           <button
             type="button"
@@ -1426,6 +1576,7 @@ const Dialog = memo(function Dialog({
         {opts.sub ? <div className="dlg-sub">{opts.sub}</div> : null}
         <div
           ref={body}
+          id={opts.cls === "confirm" ? descriptionId : undefined}
           className="dlg-b"
           onPointerDown={(e) => onDragStart(e, "body")}
           onPointerMove={onDragMove}
@@ -1563,6 +1714,11 @@ function Tooltips() {
         el.dataset.tipFile ? 300 : 450,
       );
     };
+    const scheduleHover = (e: MouseEvent) => {
+      // Crossing child elements while dragging can re-arm a tooltip after pointerdown.
+      if (e.buttons) clear();
+      else schedule(e.target);
+    };
     const onPointerOver = (e: PointerEvent) => {
       alt = e.altKey;
       shift = e.shiftKey;
@@ -1575,7 +1731,7 @@ function Tooltips() {
       }
       lastPointerOverTarget = e.target;
       lastPointerOverAt = performance.now();
-      schedule(e.target);
+      scheduleHover(e);
     };
     const onMouseOver = (e: MouseEvent) => {
       // Guard against emulated mouseover fired by touch browsers after tap (including hybrid tablets)
@@ -1587,7 +1743,7 @@ function Tooltips() {
       if (e.target === lastPointerOverTarget && performance.now() - lastPointerOverAt < 16) {
         return;
       }
-      schedule(e.target);
+      scheduleHover(e);
     };
     const onPointerDown = (e: PointerEvent) => {
       if (e.pointerType === "touch") {
@@ -1925,7 +2081,7 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
             ? { cls: "menu-with-previews", ...(opts.point ? { side: "right" as const } : {}) }
             : {}),
           ...opts,
-          role: "menu",
+          role: items[0]?.search ? "dialog" : "menu",
         }),
       dialog: (render, opts) => {
         const id = ids.current++;
@@ -1934,16 +2090,22 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
       },
       confirm: (o) =>
         new Promise<boolean>((resolve) => {
+          if (o.signal?.aborted) return resolve(false);
           const id = ids.current++;
           let settled = false;
+          const cancel = () => done(false);
           const skipRef = { current: false };
           const done = (v: boolean) => {
             if (settled) return;
             settled = true;
+            o.signal?.removeEventListener("abort", cancel);
             confirmResolvers.current.delete(id);
+            returns.current.delete(id);
             if (v && skipRef.current) o.dontAskAgain?.onConfirmSkip();
             resolve(v);
-            remove(id);
+            // An immediate abort can precede the first render of the queued entry.
+            if (stackRef.current.some((entry) => entry.id === id)) remove(id);
+            else setStack((s) => s.filter((entry) => entry.id !== id));
           };
           setStack((s) => [
             ...s,
@@ -1952,6 +2114,7 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
               id,
               opts: {
                 title: o.title,
+                illustration: o.illustration,
                 cls: "confirm",
                 foot: () => <ConfirmFoot o={o} done={done} />,
               },
@@ -1959,8 +2122,8 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
             },
           ]);
           // closing by Escape/veil resolves false
-          returns.current.set(id, null);
-          confirmResolvers.current.set(id, () => done(false));
+          confirmResolvers.current.set(id, cancel);
+          o.signal?.addEventListener("abort", cancel, { once: true });
         }),
       toast: (rawMsg, opts = {}) => {
         const msg = opts.kind === "err" ? formatUserError(rawMsg) : rawMsg;
@@ -2075,11 +2238,10 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
         e.preventDefault();
       }
     };
-    const down = (e: PointerEvent) => {
+    const dismissOutside = (target: Element) => {
       const pop = [...stackRef.current].reverse().find((x): x is PopEntry => x.kind === "pop");
       if (!pop) return;
       const el = document.querySelector(`[data-pop-id="${pop.id}"]`);
-      const target = e.target as Element;
       if (
         el?.contains(target) ||
         target.closest(".pop-scrim, .rsheet-scrim") ||
@@ -2089,9 +2251,14 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
       if (stackRef.current.some((x) => x.kind === "dlg") && !target.closest(".veil")) return;
       remove(pop.id, true);
     };
+    const down = (e: PointerEvent) => {
+      if (e.target instanceof Element) dismissOutside(e.target);
+    };
+    const stopWatching = watchEmbeddedFocus(dismissOutside);
     document.addEventListener("keydown", key, true);
     document.addEventListener("pointerdown", down);
     return () => {
+      stopWatching();
       document.removeEventListener("keydown", key, true);
       document.removeEventListener("pointerdown", down);
     };
@@ -2122,18 +2289,16 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
   );
 }
 
-interface StackLayerState {
+export interface StackLayerState {
   stack: Entry[];
   getClose: (id: number) => (silent?: boolean) => void;
 }
-interface ToastLayerState {
+export interface ToastLayerState {
   toasts: Toast[];
   toastsPaused: boolean;
   setToastsPaused: (paused: boolean) => void;
   dismissToast: (id: number, reason?: ToastLeaveReason, dragY?: number) => void;
 }
-const OverlayStackContext = createContext<StackLayerState | null>(null);
-const OverlayToastContext = createContext<ToastLayerState | null>(null);
 
 const OverlayStackLayer = memo(function OverlayStackLayer() {
   const layer = useContext(OverlayStackContext);
@@ -2216,20 +2381,23 @@ function ConfirmFoot({ o, done }: { o: ConfirmOptions; done: (v: boolean) => voi
   const t = useT();
   const shell = useContext(ShellContext);
   const mobileTier = useFormTier() === "mobile";
-  const cancel = useRef<HTMLButtonElement>(null);
-  const ok = useRef<HTMLButtonElement>(null);
+  const focusCancel = o.danger || o.focusCancel;
   useEffect(() => {
-    (o.danger ? cancel : ok).current?.focus();
     triggerHaptic(shell?.platform, shell?.ui, o.danger ? "warning" : "light");
   }, [o.danger, shell]);
   return (
     <>
-      {!mobileTier ? <span className="sp" /> : null}
-      <button ref={cancel} type="button" className="btn ghost" onClick={() => done(false)}>
+      {!mobileTier && !o.illustration ? <span className="sp" /> : null}
+      <button
+        data-dialog-autofocus={focusCancel || undefined}
+        type="button"
+        className="btn ghost"
+        onClick={() => done(false)}
+      >
         {t("common.cancel")}
       </button>
       <button
-        ref={ok}
+        data-dialog-autofocus={!focusCancel || undefined}
         type="button"
         className={`btn ${o.danger ? "danger solid" : "primary"}`}
         onClick={() => {

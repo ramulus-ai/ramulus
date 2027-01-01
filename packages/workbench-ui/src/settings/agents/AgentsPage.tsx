@@ -2,21 +2,29 @@
 // Multi-Host switcher, single-row search & actions toolbar, interactive status filter + Update All strip,
 // unified Installed & Available-to-Install list with 7-state Morphing Action Pill, More Agents (ACP Registry + Custom ACP),
 // and Tier 3 slide-over sheets for Agent Detail & Official ACP Registry.
+
+import { readComposerMemory } from "../../model/host-composer-memory.ts";
+import { BatchInstall } from "../BatchInstall.tsx";
+import { type InstallOutcome, useInstallBatch } from "../use-install-batch.ts";
 import "./agent-store.css";
 import {
   type AgentSoftwareRequest,
   type AgentSoftwareStatus,
   type CustomAcpAgent,
+  displayedLogin,
   type ExecutorInfo,
   getProviderCatalogEntry,
   type InstallStrategy,
+  quotaHeadroom,
   sortByExecutorOrder,
+  supportsTargetedLogin,
+  uniqueActiveAccount,
 } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n/runtime";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { formatUserError } from "../../errors.ts";
-import { useHostTree } from "../../host.tsx";
+import { useEnsureExecutorSetup, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
 import { ExecLogo, Icon, syncCustomExecutorIcons } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
@@ -27,20 +35,37 @@ import { findExecutorByRawKey, resolvePreferredModelConfig } from "../../state/c
 import { composerOf } from "../../state/ui-store.ts";
 import { Disclosure } from "../../ui/Disclosure.tsx";
 import type { MenuItem } from "../../ui/overlays.tsx";
+import { SurfacePending } from "../../ui/SurfacePending.tsx";
 import { currentWs } from "../../workbench/actions.tsx";
 import { catalogStatus } from "../../workbench/model/catalog-status.ts";
 import { permissionDescription } from "../../workbench/model/composer.ts";
 import { useActiveExecutorCatalog, useExecutorInventory } from "../../workbench/use-executor-catalog.ts";
+import { accountLimits, remainingQuota } from "../accounts/account-quotas.ts";
+import { changeReviewedLogin } from "../accounts/change-login.ts";
+import { executorSignIn, reviewSignIn } from "../accounts/sign-in.ts";
 import { CommandLine, HostPicker, PageHead } from "../controls.tsx";
 import { StepUpInlinePanel } from "../host/StepUpInlinePanel.tsx";
 import { AcpRegistrySheet } from "./AcpRegistrySheet.tsx";
 import { AgentActionPill, freshManagedVersion } from "./AgentActionPill.tsx";
-import { AgentSoftwareMeta, AgentTransferInline, softwareProvenanceLabel } from "./AgentSoftware.tsx";
+import { AgentSoftwareMeta, AgentTransferInline, AgentUpdateAll, softwareProvenanceLabel } from "./AgentSoftware.tsx";
 import { openAuthWizard } from "./AuthWizard.tsx";
+import { BindingLaunchSettings } from "./BindingLaunchSettings.tsx";
 import { openCustomAcpWizard } from "./CustomAcpWizard.tsx";
 import { statusChip } from "./readiness.ts";
-import { canManageAgentAuth, canManageAgentSoftware, softwareBusy, useAgentSoftware } from "./use-agent-software.ts";
+import {
+  canManageAgentAuth,
+  canManageAgentSoftware,
+  softwareBusy,
+  summarizeUpdateBatch,
+  useAgentSoftware,
+} from "./use-agent-software.ts";
 import { useWebStepUpStatus } from "./use-step-up.ts";
+
+function installOutcome(status: AgentSoftwareStatus): InstallOutcome {
+  if (status.phase === "complete" && status.source !== "missing") return "ready";
+  if (status.phase === "failed" || status.phase === "cancelled") return "failed";
+  return "stop";
+}
 
 const CAPS: [keyof ExecutorInfo["capabilities"], MessageKey][] = [
   ["permissionRequests", "cap.permissionRequests"],
@@ -128,7 +153,7 @@ export function AgentsPage({
 }: {
   hostKey?: string;
   setHostKey?: (key: string) => void;
-  onNavigateAccounts?: () => void;
+  onNavigateAccounts?: (section?: string) => void;
 } = {}) {
   const api = useShell();
   const t = useT();
@@ -150,10 +175,12 @@ export function AgentsPage({
     syncCustomExecutorIcons(executors, `host:${effectiveKey}`);
   }, [executors, effectiveKey]);
   const connection = activeSource ? activeSource.connection : defaultConnection;
-  const connected = connection === "live";
+  const connected = connection === "live" && (!activeSource || activeSource.enabled);
   const local = !activeSource || activeSource.local;
+  useEnsureExecutorSetup(effectiveKey, connected);
   const hostKind = activeSource ? (activeSource.local ? "local" : "remote") : defaultHostKind;
-  const targetClient = api.host.directory?.clientForHost?.(effectiveKey) ?? api.host.client;
+  const selectedClient = api.host.directory?.clientForHost?.(effectiveKey);
+  const targetClient = selectedClient ?? api.host.client;
   const webStepUp = useWebStepUpStatus(targetClient, api.platform.kind, connected && local);
 
   const canSoftware = canManageAgentSoftware(
@@ -163,13 +190,9 @@ export function AgentsPage({
     activeSource,
     webStepUp.elevated,
   );
-  const canAuth = canManageAgentAuth(
-    api.platform.kind,
-    hostKind,
-    targetClient.baseUrl,
-    activeSource,
-    webStepUp.elevated,
-  );
+  const canAuth =
+    (!api.host.directory || (hostKey === effectiveKey && !!selectedClient)) &&
+    canManageAgentAuth(api.platform.kind, hostKind, targetClient.baseUrl, activeSource, webStepUp.elevated);
   const showWebStepUpBanner =
     api.platform.kind === "web" &&
     local &&
@@ -178,7 +201,25 @@ export function AgentsPage({
     webStepUp.status !== null &&
     !webStepUp.elevated;
   const [loggingOutId, setLoggingOutId] = useState<string | null>(null);
-  const softwareClient = canSoftware ? targetClient.agentSoftware : undefined;
+  const softwareClient = canSoftware && (local || selectedClient) ? targetClient.agentSoftware : undefined;
+  const installSession = useMemo(
+    () => ({
+      effectiveKey,
+      softwareClient,
+      connected,
+      waiting: new Map<string, { operationId: string; finish: (outcome: InstallOutcome) => void }>(),
+    }),
+    [effectiveKey, softwareClient, connected],
+  );
+  const currentSession = useRef<typeof installSession | null>(null);
+  useEffect(() => {
+    currentSession.current = installSession;
+    return () => {
+      currentSession.current = null;
+      for (const { finish } of installSession.waiting.values()) finish("stop");
+      installSession.waiting.clear();
+    };
+  }, [installSession]);
   const software = useAgentSoftware(softwareClient, connected, hostState.agentSoftware, {
     host: api.host,
     cacheKey: `agentSoftware:${effectiveKey}`,
@@ -197,9 +238,6 @@ export function AgentsPage({
   const [registryOpen, setRegistryOpen] = useState(false);
   const [registrySeedQuery, setRegistrySeedQuery] = useState("");
   const [q, setQ] = useState("");
-  const [customBinaryDraft, setCustomBinaryDraft] = useState("");
-  const [proxyDraft, setProxyDraft] = useState("");
-  const [savingAdv, setSavingAdv] = useState(false);
   const [customAgents, setCustomAgents] = useState<CustomAcpAgent[]>([]);
   const [removingCustomId, setRemovingCustomId] = useState<string | null>(null);
 
@@ -240,18 +278,9 @@ export function AgentsPage({
   useExecutorInventory(connected, undefined, effectiveKey);
   const catalog = useActiveExecutorCatalog(selected, !!catalogId && connected, {
     hydrate: catalogOpen,
+    selected: true,
     id: catalogId ?? undefined,
   });
-
-  // Populate advanced binding fields when opening a detail sheet.
-  useEffect(() => {
-    if (!selectedRawId) return;
-    const binding = (hostState.executorBindings ?? []).find(
-      (b) => b.executor === selectedRawId && b.scope.kind === "executor_default",
-    );
-    setCustomBinaryDraft(binding?.customBinary ?? "");
-    setProxyDraft(binding?.envOverrides?.HTTPS_PROXY ?? binding?.envOverrides?.HTTP_PROXY ?? "");
-  }, [selectedRawId, hostState.executorBindings]);
 
   const restoreOpenerFocus = useCallback(() => {
     requestAnimationFrame(() => {
@@ -391,7 +420,7 @@ export function AgentsPage({
       const wsExecutors = api.host.executorsForWorkspace?.(targetWs) ?? api.host.getState().executors;
       const targetExec = findExecutorByRawKey(wsExecutors, e.id) ?? e;
       const preferred = resolvePreferredModelConfig({
-        prefs: api.ui.getState().prefs.composer,
+        prefs: readComposerMemory(api, targetWs),
         exec: targetExec,
         workspaceId: targetWs,
       });
@@ -415,14 +444,44 @@ export function AgentsPage({
     }
   };
 
+  const loginBinding = (e: ExecutorInfo) =>
+    hostState.executorBindings?.find((b) => b.executor === rawExecId(e.id) && b.scope.kind === "executor_default");
+  const signInFor = (e: ExecutorInfo) => executorSignIn(e, loginBinding(e), hostState.agentProfiles ?? []);
   const triggerSignIn = (e: ExecutorInfo) => {
+    if (!connected || !canAuth) return;
+    const destination = signInFor(e);
+    if (destination.kind !== "signIn") {
+      onNavigateAccounts?.(destination.kind === "pool" ? "accounts.poolsSection" : "accounts.profilesSection");
+      return;
+    }
+    if (!supportsTargetedLogin(e)) {
+      api.overlays.toast(t("accounts.profileAction.hostUpdate"), { kind: "info" });
+      return;
+    }
+    const { profile } = destination;
     openAuthWizard(api, {
+      ...(profile && { profileId: profile.id, profileName: profile.name, profileMode: profile.mode }),
+      settingsLogin: reviewSignIn(loginBinding(e), profile, e),
       executor: e,
       hostKey: effectiveKey,
       remoteHost: !local,
     });
   };
 
+  const confirmInstaller = useCallback(
+    (e: ExecutorInfo, status: AgentSoftwareStatus) =>
+      api.overlays.confirm({
+        title: t("agents.store.confirmExternalInstallerTitle", { name: e.name }),
+        body: (
+          <>
+            <p>{t("agents.store.confirmExternalInstallerBody", { name: e.name })}</p>
+            {status.installSummary ? <pre className="ag-log-box">{status.installSummary}</pre> : null}
+          </>
+        ),
+        ok: t("agents.store.confirmExternalInstallerConfirm"),
+      }),
+    [api.overlays, t],
+  );
   const requestSoftware = useCallback(
     async (e: ExecutorInfo, status: AgentSoftwareStatus, req: AgentSoftwareRequest) => {
       let nextReq: AgentSoftwareRequest = req;
@@ -442,17 +501,8 @@ export function AgentsPage({
           !baseInstall.confirmedExternalInstaller &&
           effectiveStrategy === "native_default"
         ) {
-          const ok = await api.overlays.confirm({
-            title: t("agents.store.confirmExternalInstallerTitle", { name: e.name }),
-            body: (
-              <>
-                <p>{t("agents.store.confirmExternalInstallerBody", { name: e.name })}</p>
-                {status.installSummary ? <pre className="ag-log-box">{status.installSummary}</pre> : null}
-              </>
-            ),
-            ok: t("agents.store.confirmExternalInstallerConfirm"),
-          });
-          if (!ok) return;
+          const ok = await confirmInstaller(e, status);
+          if (!ok) return null;
           nextReq = { ...baseInstall, confirmedExternalInstaller: true };
         } else {
           nextReq = baseInstall;
@@ -466,9 +516,9 @@ export function AgentsPage({
           ...(safeVersion ? { version: safeVersion } : {}),
         };
       }
-      await software.request(status.executor, nextReq);
+      if (currentSession.current === installSession) return software.request(status.executor, nextReq);
     },
-    [api.overlays, software, t],
+    [confirmInstaller, software, installSession],
   );
 
   // Unified external executor catalog (never shows disconnected built-in engine)
@@ -482,6 +532,7 @@ export function AgentsPage({
     const available: ExecutorInfo[] = [];
     const ready: ExecutorInfo[] = [];
     const updatable: ExecutorInfo[] = [];
+    const updateTargets: AgentSoftwareStatus[] = [];
     const needsLogin: ExecutorInfo[] = [];
     const errored: ExecutorInfo[] = [];
     const custom: ExecutorInfo[] = [];
@@ -493,7 +544,10 @@ export function AgentsPage({
       if (isInst) {
         installed.push(e);
         if (e.readiness.status === "ready" || e.readiness.status === "partial") ready.push(e);
-        if (st?.updateAvailable && st.canUpdate && canSoftware) updatable.push(e);
+        if (st?.updateAvailable && st.canUpdate && canSoftware) {
+          updatable.push(e);
+          if (!softwareBusy(st) && st.phase !== "queued_until_idle") updateTargets.push(st);
+        }
         if (e.readiness.status === "needs-login") needsLogin.push(e);
         if (e.readiness.status === "error" || (st && (software.errors[st.executor] ?? st.error))) {
           errored.push(e);
@@ -506,7 +560,7 @@ export function AgentsPage({
       }
     }
 
-    return { installed, available, ready, updatable, needsLogin, errored, custom };
+    return { installed, available, ready, updatable, updateTargets, needsLogin, errored, custom };
   }, [allExternal, softwareByExecutor, canSoftware, software.errors]);
 
   const filterPills = useMemo(() => {
@@ -597,7 +651,122 @@ export function AgentsPage({
   const hasRegistry = Boolean(targetClient.acpRegistry);
   const hasCustom = Boolean(canSoftware && targetClient.customAgents);
   const hasBothAddOptions = hasRegistry && hasCustom;
-  const showStatusStrip = filterPills.length > 0 || (classified.updatable.length > 0 && canSoftware);
+  const batch = summarizeUpdateBatch(software.batch, softwareByExecutor);
+  const showStatusStrip = filterPills.length > 0 || batch !== null;
+  const updateCount = classified.updateTargets.length || (!batch ? classified.updatable.length : 0);
+
+  const installChoices = availableVisible.flatMap((executor) => {
+    const status = softwareByExecutor.get(rawExecId(executor.id));
+    if (
+      !status?.canInstall ||
+      !status.available ||
+      status.source !== "missing" ||
+      softwareBusy(status) ||
+      status.phase === "queued_until_idle" ||
+      software.pendingSet.has(status.executor) ||
+      executor.readiness.status === "unsupported" ||
+      executor.readiness.status === "probing"
+    )
+      return [];
+    const strategy = status.availableStrategies[0];
+    if (!strategy) return [];
+    return [
+      {
+        id: status.executor,
+        title: executor.name,
+        executor,
+        strategy,
+        leading: (
+          <span className="ag-logo">
+            <ExecLogo executor={executor.id} icon={execIconHint(executor)} />
+          </span>
+        ),
+        detail: [installStrategyLabel(t, strategy), status.requiresInstallConfirmation && t("batch.review")]
+          .filter(Boolean)
+          .join(" · "),
+      },
+    ];
+  });
+  const installs = useInstallBatch(connected && softwareClient ? installSession : null, "batch.installed");
+  const latest = useRef({ software, softwareByExecutor });
+  latest.current = { software, softwareByExecutor };
+  // Admission and completion are separate. Keep a slot until the matching
+  // operation reaches a terminal state, even if other agents finish first.
+  const { waiting } = installSession;
+  useEffect(() => {
+    if (!installs.busy) return;
+    // Read back occasionally in case the live stream missed a terminal event.
+    const timer = setInterval(() => void latest.current.software.refresh(), 15_000);
+    return () => clearInterval(timer);
+  }, [installs.busy]);
+  useEffect(() => {
+    for (const [id, receipt] of waiting) {
+      const status = softwareByExecutor.get(id);
+      const matching = status?.operation === "install" && status.operationId === receipt.operationId;
+      if (!software.listError && (software.pendingSet.has(id) || (matching && softwareBusy(status)))) continue;
+      waiting.delete(id);
+      receipt.finish(matching && !software.listError ? installOutcome(status) : "stop");
+    }
+  }, [software, softwareByExecutor, waiting]);
+
+  const installAgents = async (items: typeof installChoices) => {
+    // Serialize just the prompts. An approved installer can run while the
+    // operator reviews the next vendor script.
+    let review = Promise.resolve();
+    const result = await installs.run(items, async (item, current, canStart) => {
+      const { id, executor, strategy } = item;
+      const before = latest.current.softwareByExecutor.get(id);
+      if (!before) return "failed";
+      const confirm = before.requiresInstallConfirmation && strategy === "native_default";
+      if (confirm) {
+        const decision = review.then(() => canStart() && confirmInstaller(executor, before));
+        review = decision.then(() => {});
+        if (!(await decision)) return "failed";
+      }
+      const { software: view, softwareByExecutor: statuses } = latest.current;
+      const status = statuses.get(id);
+      if (!canStart() || view.listError || view.reconciling) return "stop";
+      if (!status || softwareBusy(status) || status.phase === "queued_until_idle" || view.pendingSet.has(id))
+        return "failed";
+      if (status.source !== "missing") return "ready";
+      if (
+        !status.available ||
+        !status.canInstall ||
+        status.availableStrategies[0] !== strategy ||
+        status.requiresInstallConfirmation !== before.requiresInstallConfirmation ||
+        status.installSummary !== before.installSummary
+      )
+        return "failed";
+      const version = freshManagedVersion(status, "install", strategy);
+      // Use the same default plan as Get. Pinning the first method here would
+      // disable the Host’s fallback to another eligible non-script installer.
+      const reply = await requestSoftware(executor, status, {
+        action: "install",
+        ...(version ? { version } : {}),
+        ...(confirm ? { confirmedExternalInstaller: true } : {}),
+      });
+      if (reply === null) return "failed";
+      if (!current() || !reply || reply.executor !== id || reply.operation !== "install") return "stop";
+      if (!softwareBusy(reply)) return installOutcome(reply);
+      const operationId = reply.operationId;
+      if (!operationId) return "stop";
+      return new Promise<InstallOutcome>((finish) => waiting.set(id, { operationId, finish }));
+    });
+    if (result)
+      api.overlays.toast(t("batch.installed", result), { kind: result.done === result.total ? "ok" : "info" });
+  };
+  const batchInstall = installs.busy ? (
+    <span role="status" className="set-status">
+      {installs.progress ?? t("mobileTools.installing")}
+    </span>
+  ) : connected && softwareClient && !software.listError ? (
+    <BatchInstall
+      scope={effectiveKey}
+      choices={installChoices}
+      disabled={software.checkingAll || !!batch?.busy || software.reconciling}
+      onSubmit={(items) => void installAgents(items)}
+    />
+  ) : null;
 
   const setupMessage = (e: ExecutorInfo) => {
     if (e.manifest?.tier !== "custom" && e.readiness.status === "needs-login") {
@@ -631,8 +800,9 @@ export function AgentsPage({
     const showReadiness =
       e.readiness.status === "error" ||
       (status?.source !== "missing" && !(status?.installedVersion && e.readiness.status === "not-installed"));
-    const chip = showReadiness ? statusChip(t, e) : null;
-    const activeAcct = e.auth?.accounts.find((a) => a.isActive) ?? e.auth?.accounts[0];
+    // During detection the action pill already conveys readiness in both views.
+    const chip = showReadiness && e.readiness.status !== "probing" ? statusChip(t, e) : null;
+    const activeAcct = uniqueActiveAccount(e.auth);
     const acctText = activeAcct?.displayName ?? activeAcct?.email ?? null;
     const meta = [formatVersion(version), e.protocol, acctText ?? ""].filter(Boolean).join(" · ");
     const redundantMsg = e.readiness.status === "unsupported" && chip != null && e.readiness.message === chip[0];
@@ -646,44 +816,12 @@ export function AgentsPage({
     return { rawId, status, version, chip, meta, showAlert, activeAcct };
   };
 
-  const saveAdvancedBinding = async (e: ExecutorInfo) => {
-    if (!targetClient.bindings || savingAdv) return;
-    setSavingAdv(true);
-    try {
-      const rawId = rawExecId(e.id);
-      const existing = (hostState.executorBindings ?? []).find(
-        (b) => b.executor === rawId && b.scope.kind === "executor_default",
-      );
-      const envOverrides: Record<string, string> = { ...(existing?.envOverrides ?? {}) };
-      if (proxyDraft.trim()) {
-        envOverrides.HTTP_PROXY = proxyDraft.trim();
-        envOverrides.HTTPS_PROXY = proxyDraft.trim();
-      } else {
-        delete envOverrides.HTTP_PROXY;
-        delete envOverrides.HTTPS_PROXY;
-      }
-      await targetClient.bindings.upsert({
-        executor: rawId,
-        scope: { kind: "executor_default" },
-        target: existing?.target ?? { kind: "native_default" },
-        envOverrides,
-        customBinary: customBinaryDraft.trim() || null,
-      });
-      api.overlays.toast(t("set.saved"), { kind: "ok" });
-    } catch (error) {
-      api.overlays.toast(error instanceof Error ? error.message : String(error), { kind: "err" });
-    } finally {
-      setSavingAdv(false);
-    }
-  };
-
   const renderAgentRow = (e: ExecutorInfo, options: { installed: boolean; preferUpdate?: boolean }) => {
     const { installed, preferUpdate = false } = options;
     const { rawId, status, chip, meta, showAlert } = readMeta(e);
     const pending = !!status && software.pendingSet.has(status.executor);
     const error = status ? (software.errors[status.executor] ?? status.error) : null;
     const isSelected = selectedId === e.id;
-    const isProbing = e.readiness.status === "probing";
     const isWorking = Boolean(
       status && (softwareBusy(status) || status.phase === "queued_until_idle") && status.operation !== "check",
     );
@@ -729,11 +867,7 @@ export function AgentsPage({
                 ) : e.manifest?.category === "custom" ? (
                   <span className="ag-prov-badge">{t("agents.store.sourceCustom")}</span>
                 ) : null}
-                {isProbing ? (
-                  <span className="ag-shimmer">{t("agents.store.probing")}</span>
-                ) : showStatusChip && chip ? (
-                  <span className={`set-status ${chip[1]}`}>{chip[0]}</span>
-                ) : null}
+                {showStatusChip && chip ? <span className={`set-status ${chip[1]}`}>{chip[0]}</span> : null}
               </span>
               <span className="set-sub ag-row-sub" role="status" aria-live="polite">
                 {isWorking && status ? (
@@ -761,6 +895,7 @@ export function AgentsPage({
               onSoftwareRequest={(req) => {
                 if (status) void requestSoftware(e, status, req);
               }}
+              signInLabel={signInFor(e).kind === "signIn" ? t("agents.store.pill.signIn") : t("accounts.title")}
               onSignIn={() => triggerSignIn(e)}
               onOpenChat={() => openChatWith(e)}
               onRetryProbe={() => refreshOne(e)}
@@ -805,9 +940,11 @@ export function AgentsPage({
     const prov = provenanceLabel(t, e, status);
     const noteKind = e.readiness.status === "error" ? "err" : e.readiness.status === "needs-login" ? "warn" : "";
     const magpie = activeAcct?.source === "host_vault" && activeAcct.provider === "magpie";
-    const rl = activeAcct?.rateLimits;
-    const numericWins = rl?.windows.filter((w) => !w.textOnly) ?? [];
-    const maxPct = numericWins.length ? Math.max(...numericWins.map((w) => w.usedPercent)) : null;
+    const rl =
+      activeAcct?.isActive && e.auth?.accounts.filter((account) => account.isActive).length === 1
+        ? accountLimits(activeAcct)
+        : null;
+    const { remaining, exhausted } = quotaHeadroom(rl ?? null, Date.now());
 
     const overflowItems: MenuItem[] = [];
     if (canSoftware && customAgent && targetClient.customAgents) {
@@ -887,6 +1024,14 @@ export function AgentsPage({
         ([a], [b]) => Number(b.toLowerCase() === current) - Number(a.toLowerCase() === current),
       );
     })();
+    const profiles = hostState.agentProfiles?.filter((p) => p.executor === rawId) ?? [];
+    const binding = hostState.executorBindings?.find(
+      (b) => b.executor === rawId && b.scope.kind === "executor_default",
+    );
+    const login = activeAcct && displayedLogin(activeAcct, binding, profiles, hostState.vaultCredentials ?? []);
+    const destination = signInFor(e);
+    const needsUpgrade = destination.kind === "signIn" && !supportsTargetedLogin(e);
+    const receiptMissing = !!targetClient.agentAuth?.confirmLogin && !e.accountLifecycle?.loginReceipt;
     const authedProviders = new Set((e.auth?.accounts ?? []).map((a) => a.provider.toLowerCase()));
 
     const isSheetWorking = Boolean(
@@ -940,6 +1085,7 @@ export function AgentsPage({
                 onSoftwareRequest={(req) => {
                   if (status) void requestSoftware(e, status, req);
                 }}
+                signInLabel={destination.kind === "signIn" ? t("agents.store.pill.signIn") : t("accounts.title")}
                 onSignIn={() => triggerSignIn(e)}
                 onOpenChat={() => openChatWith(e)}
                 onRetryProbe={() => refreshOne(e)}
@@ -1019,66 +1165,91 @@ export function AgentsPage({
                               .join(" · ")
                         : (chip?.[0] ?? t("set.agents.ready"))}
                     </span>
-                    {maxPct !== null ? (
+                    {exhausted && remaining !== 0 ? (
+                      <small className="set-sub">{t("usage.quotasStatusLimited")}</small>
+                    ) : remaining !== null ? (
                       <div className="acct-quota-wrap">
                         <div className="acct-quota-bar">
                           <div
-                            className={`acct-quota-fill${maxPct >= 90 ? " is-crit" : maxPct >= 75 ? " is-high" : ""}`}
-                            style={{ width: `${Math.min(100, Math.max(2, maxPct))}%` }}
+                            className={`acct-quota-fill${remaining <= 10 ? " is-crit" : remaining <= 25 ? " is-high" : ""}`}
+                            style={{ width: `${remaining}%` }}
                           />
                         </div>
                         <small className="set-sub">
-                          {t("accounts.quotaLabel")} · {Math.round(maxPct)}%
+                          {t("accounts.quotaLabel")} · {remainingQuota(t, locale, remaining)}
                         </small>
                       </div>
                     ) : null}
+                    {canAuth && (needsUpgrade || (login && e.auth?.canLogout && receiptMissing)) && (
+                      <span className="set-sub">{t("accountChoice.upgrade")}</span>
+                    )}
                   </div>
                   <div className="ctl" style={{ display: "flex", gap: 6 }}>
-                    {canAuth ? (
-                      <button type="button" className="btn sm primary" onClick={() => triggerSignIn(e)}>
-                        {activeAcct ? t("accounts.relogin") : t("accounts.signIn")}
+                    {canAuth && (destination.kind === "signIn" || onNavigateAccounts) ? (
+                      <button
+                        type="button"
+                        className={activeAcct ? "btn sm" : "btn sm primary"}
+                        disabled={!connected || needsUpgrade || loggingOutId === rawId}
+                        onClick={() => triggerSignIn(e)}
+                      >
+                        {destination.kind === "signIn" ? t(destination.label) : t("accounts.title")}
                       </button>
                     ) : null}
-                    {canAuth && activeAcct && e.auth?.canLogout && targetClient.agentAuth ? (
+                    {canAuth &&
+                    supportsTargetedLogin(e) &&
+                    activeAcct &&
+                    login &&
+                    e.auth?.canLogout &&
+                    targetClient.agentAuth ? (
                       <button
                         type="button"
                         className="btn sm ghost"
-                        disabled={loggingOutId === rawId}
-                        onClick={async () => {
-                          const ok = await api.overlays.confirm({
-                            title: magpie
-                              ? t("auth.disconnectMagpie")
-                              : t("accounts.logoutConfirmTitle", { name: e.name }),
-                            body: magpie ? t("auth.disconnectMagpieNote") : t("accounts.logoutConfirmBody"),
-                            ok: magpie ? t("host.disconnect") : t("accounts.logout"),
-                            danger: true,
-                          });
-                          if (!ok) return;
-                          setLoggingOutId(rawId);
-                          try {
-                            await targetClient.agentAuth?.logout(
-                              rawId,
-                              magpie || e.auth?.topology === "multi-provider" ? activeAcct.provider : null,
-                              activeAcct.id,
-                            );
-                            api.overlays.toast(
-                              magpie ? t("auth.magpieDisconnected") : t("accounts.logoutOk", { name: e.name }),
-                              { kind: "ok" },
-                            );
-                          } catch (logoutErr) {
-                            api.overlays.toast(t("accounts.logoutFailed", { error: formatUserError(logoutErr, t) }), {
-                              kind: "err",
-                            });
-                          } finally {
-                            setLoggingOutId(null);
-                          }
-                        }}
+                        disabled={!connected || !!loggingOutId || receiptMissing}
+                        onClick={() =>
+                          void changeReviewedLogin({
+                            api,
+                            targetClient,
+                            exec: e,
+                            rawId,
+                            active: activeAcct,
+                            account: activeAcct,
+                            location: login,
+                            setBusy: setLoggingOutId,
+                            hostName: activeSource?.alias || activeSource?.name || hostState.host?.name || effectiveKey,
+                            onCheck: async (profile) => {
+                              if (profile) await targetClient.profiles?.probe(profile.id);
+                              refreshOne(e);
+                            },
+                          })
+                        }
                       >
                         {magpie ? t("host.disconnect") : t("accounts.logout")}
                       </button>
                     ) : null}
                   </div>
                 </div>
+                {onNavigateAccounts &&
+                e.auth?.supportsIsolatedProfiles !== false &&
+                e.manifest?.supportsIsolatedProfiles !== false &&
+                (profiles.length > 0 || (canAuth && targetClient.profiles)) ? (
+                  <button
+                    type="button"
+                    className="set-row hit"
+                    onClick={() => {
+                      closeSheet();
+                      onNavigateAccounts("accounts.profilesSection");
+                    }}
+                  >
+                    <Icon name="shield" cls="sm" />
+                    <span className="rt">
+                      <b>{t("accounts.profilesSection")}</b>
+                      <span className="set-sub">
+                        {profiles.length ? profiles.map((p) => p.name).join(" · ") : t("accounts.profilesSubtitle")}
+                      </span>
+                    </span>
+                    <Icon name="chev" cls="sm" />
+                  </button>
+                ) : null}
               </div>
             ) : status?.availableStrategies.length && canSoftware ? (
               <div className="set-group">
@@ -1176,7 +1347,9 @@ export function AgentsPage({
                               <span>{getProviderCatalogEntry(groupName)?.name ?? groupName}</span>
                               {unauthed ? (
                                 <button type="button" className="btn xs ghost" onClick={() => triggerSignIn(e)}>
-                                  {t("agents.store.providerNeedsAuth")}
+                                  {destination.kind === "signIn"
+                                    ? t("agents.store.providerNeedsAuth")
+                                    : t("accounts.title")}
                                 </button>
                               ) : null}
                             </div>
@@ -1204,17 +1377,19 @@ export function AgentsPage({
                 <div className="set-group">
                   <div className="set-row">
                     <div className="rt">
-                      <span className="set-sub" role="status">
-                        {t(
-                          !e.capabilities.modelCatalog
-                            ? "set.agents.noCatalog"
-                            : catalog.loading
-                              ? "agents.store.probing"
+                      {e.capabilities.modelCatalog && catalog.loading ? (
+                        <SurfacePending variant="inline" labelKey="agents.store.probing" />
+                      ) : (
+                        <span className="set-sub" role="status">
+                          {t(
+                            !e.capabilities.modelCatalog
+                              ? "set.agents.noCatalog"
                               : catalog.failed || e.readiness.probeFailure
                                 ? "changes.refreshFailed"
                                 : "model.emptyDefault",
-                        )}
-                      </span>
+                          )}
+                        </span>
+                      )}
                     </div>
                     {e.capabilities.modelCatalog && connected && !catalog.loading ? (
                       <div className="ctl">
@@ -1341,62 +1516,22 @@ export function AgentsPage({
               <div className="set-section" style={{ marginTop: 14 }}>
                 <Disclosure variant="section" className="set-disc-standalone" summary={t("agents.store.advanced")}>
                   {canAuth && targetClient.bindings ? (
-                    <>
-                      <div className="set-row">
-                        <div className="rt">
-                          <b>{t("agents.store.customBinary")}</b>
-                          <input
-                            className="input mono"
-                            style={{ marginTop: 6, width: "100%" }}
-                            value={customBinaryDraft}
-                            placeholder="/usr/local/bin/..."
-                            onChange={(ev) => setCustomBinaryDraft(ev.target.value)}
-                          />
-                        </div>
-                      </div>
-                      <div className="set-row">
-                        <div className="rt">
-                          <b>{t("agents.store.proxyEnv")}</b>
-                          <input
-                            className="input mono"
-                            style={{ marginTop: 6, width: "100%" }}
-                            value={proxyDraft}
-                            placeholder="http://127.0.0.1:7890"
-                            onChange={(ev) => setProxyDraft(ev.target.value)}
-                          />
-                        </div>
-                        <button
-                          type="button"
-                          className="btn sm primary"
-                          disabled={savingAdv}
-                          onClick={() => void saveAdvancedBinding(e)}
-                        >
-                          {t("common.save")}
-                        </button>
-                      </div>
-                    </>
-                  ) : null}
-
-                  {e.auth?.supportsIsolatedProfiles !== false && e.manifest?.tier !== "custom" ? (
-                    <div className="set-row">
-                      <div className="rt">
-                        <b>{t("accounts.profilesSection")}</b>
-                        <span className="set-sub">{t("accounts.profilesSubtitle")}</span>
-                      </div>
-                      {onNavigateAccounts ? (
-                        <button
-                          type="button"
-                          className="btn sm"
-                          onClick={() => {
-                            closeSheet();
-                            onNavigateAccounts();
-                          }}
-                        >
-                          {t("accounts.title")}
-                          <Icon name="arrowR" cls="xs" />
-                        </button>
-                      ) : null}
-                    </div>
+                    <BindingLaunchSettings
+                      key={JSON.stringify([
+                        effectiveKey,
+                        activeSource?.reference,
+                        hostState.host?.id,
+                        hostState.host?.dataEpoch,
+                        rawId,
+                      ])}
+                      executor={rawId}
+                      binding={binding}
+                      client={targetClient.bindings}
+                      supported={!!e.accountLifecycle?.reviewedBindings && !!e.accountLifecycle.bindingLaunch}
+                      connected={connected}
+                      hydrated={hostState.accountsHydrated !== false}
+                      onSaved={() => api.overlays.toast(t("set.saved"), { kind: "ok" })}
+                    />
                   ) : null}
                 </Disclosure>
               </div>
@@ -1489,7 +1624,7 @@ export function AgentsPage({
             <button
               type="button"
               className="btn sm"
-              disabled={software.checkingAll || !connected}
+              disabled={software.checkingAll || batch?.busy || installs.busy || !connected}
               onClick={() => void software.checkAll()}
             >
               <Icon
@@ -1598,18 +1733,13 @@ export function AgentsPage({
             <span />
           )}
 
-          {classified.updatable.length > 0 && canSoftware ? (
-            <button
-              type="button"
-              className="btn xs primary ag-update-all-btn"
-              disabled={software.updatingAll || !connected}
-              onClick={() => void software.updateAll()}
-            >
-              <Icon name="sparkles" cls="xs" />
-              {software.updatingAll
-                ? t("agents.store.updatingAll")
-                : `${t("agents.store.updateAll")} (${classified.updatable.length})`}
-            </button>
+          {canSoftware && (classified.updatable.length > 0 || batch) ? (
+            <AgentUpdateAll
+              batch={batch}
+              count={updateCount}
+              disabled={!connected || software.checkingAll || installs.busy || !classified.updateTargets.length}
+              onUpdate={() => void software.updateAll(classified.updateTargets)}
+            />
           ) : null}
         </div>
       ) : null}
@@ -1657,6 +1787,7 @@ export function AgentsPage({
                 <div className="sec-h">
                   <span className="sec-h-title">{t("agents.store.sectionAvailable")}</span>
                   <span className="ag-sec-count">{availableVisible.length}</span>
+                  <span className="sec-act">{batchInstall}</span>
                 </div>
                 <div className="set-group">{availableVisible.map((e) => renderAgentRow(e, { installed: false }))}</div>
               </section>
@@ -1665,6 +1796,12 @@ export function AgentsPage({
         )
       ) : filteredVisible.length > 0 ? (
         <section className="set-section ag-list-section">
+          {effectiveFilter === "available" && batchInstall ? (
+            <div className="sec-h">
+              <span className="sec-h-title">{t("agents.store.sectionAvailable")}</span>
+              <span className="sec-act">{batchInstall}</span>
+            </div>
+          ) : null}
           <div className="set-group">
             {filteredVisible.map((e) => {
               const st = softwareByExecutor.get(rawExecId(e.id));
@@ -1769,7 +1906,7 @@ export function AgentsPage({
       {/* Quick Navigation Footer */}
       <div className="set-quick-links">
         {onNavigateAccounts ? (
-          <button type="button" className="set-quick-link" onClick={onNavigateAccounts}>
+          <button type="button" className="set-quick-link" onClick={() => onNavigateAccounts()}>
             <span>{t("accounts.title")}</span>
             <Icon name="arrowR" cls="xs" />
           </button>
@@ -1792,9 +1929,10 @@ export function AgentsPage({
       </div>
 
       {selected && sheetHost ? createPortal(renderDetailSheet(selected), sheetHost) : null}
-      {registryOpen && sheetHost
+      {registryOpen && sheetHost && (local || selectedClient)
         ? createPortal(
             <AcpRegistrySheet
+              key={effectiveKey}
               api={api}
               client={targetClient}
               initialQuery={registrySeedQuery}

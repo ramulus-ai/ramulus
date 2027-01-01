@@ -13,13 +13,22 @@ import { type Ref, useContext, useEffect, useMemo, useRef, useState } from "reac
 import { runCommand, useOptionalHostStore, useOptionalHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { ExecLogo, ExecMark, Icon } from "../icons.tsx";
+import { readComposerMemory } from "../model/host-composer-memory.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext, useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import { recordExecutorChoice, resolvePreferredModelConfig } from "../state/composer-memory.ts";
+import { resolvePreferredModelConfig } from "../state/composer-memory.ts";
 import { rawExecutorKey } from "../state/permissions.ts";
 import type { Overlays, PopOptions } from "../ui/overlays.tsx";
+import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import { effectivePermission, executorChoices, type Gate } from "./model/composer.ts";
+import {
+  describeExecutor,
+  formatExecutorVersion,
+  type GroupKey,
+  groupForExecutor,
+  groupLabel,
+} from "./model/picker-labels.ts";
 import { useExecutorInventory } from "./use-executor-catalog.ts";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
 import { usePickerSearch } from "./use-picker-search.ts";
@@ -63,8 +72,6 @@ export interface ExecChipProps extends AgentPickerOptions {
   ariaLabel?: string | undefined;
 }
 
-type GroupKey = "ready" | "setup" | "more";
-
 interface AgentChoiceRow {
   exec: ExecutorInfo;
   gate: Gate;
@@ -83,19 +90,6 @@ interface AgentSection {
 }
 
 const SEARCH_THRESHOLD = 6;
-
-function formatExecutorVersion(version: string | null | undefined): string {
-  const v = version?.trim();
-  if (!v || v.toLowerCase() === "builtin") return "";
-  return /^\d/.test(v) ? `v${v}` : v;
-}
-
-function groupForExecutor(exec: ExecutorInfo, gate: Gate): GroupKey {
-  if (gate.enabled) return "ready";
-  const st = exec.readiness.status;
-  if (st === "needs-login" || st === "probing" || st === "error") return "setup";
-  return "more";
-}
 
 function matchesQuery(exec: ExecutorInfo, needle: string): boolean {
   if (!needle) return true;
@@ -195,7 +189,7 @@ export function triggerSwitchAgentForConversation(api: ShellApi, agent: Agent): 
         revertExecutor={revertExecutor}
         close={close}
         onPick={(picked) => {
-          const prefs = api.ui.getState().prefs.composer;
+          const prefs = readComposerMemory(api, agent.workspaceId);
           const preferred = resolvePreferredModelConfig({
             prefs,
             exec: picked,
@@ -227,15 +221,6 @@ export function triggerSwitchAgentForConversation(api: ShellApi, agent: Agent): 
               api.overlays.toast(res.error, { kind: "err" });
               return;
             }
-            api.ui.getState().set((s) => ({
-              prefs: {
-                ...s.prefs,
-                composer: recordExecutorChoice(s.prefs.composer, {
-                  executorId: picked.id,
-                  workspaceId: agent.workspaceId,
-                }),
-              },
-            }));
             const toastMsg = isReverting
               ? api.t("composer.exec.revertedToast", { name: picked.name })
               : hadAuthOverride
@@ -396,11 +381,7 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
     return firstEnabled >= 0 ? firstEnabled : -1;
   }, [flatRows]);
 
-  const [focusIdx, setFocusIdx] = useState(defaultFocusIdx);
-
-  useEffect(() => {
-    setFocusIdx(defaultFocusIdx);
-  }, [defaultFocusIdx]);
+  const [focusIdx, setFocusIdx] = usePickerCursor(defaultFocusIdx, -1);
 
   const { fade: scrollFade, onScroll: syncScrollFade } = useListScrollFade(listRef, `${sections.length}:${q}:${fixed}`);
 
@@ -509,35 +490,7 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
     };
     window.addEventListener("keydown", onKey, true);
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [fixed, flatRows, focusIdx, q, setQ]);
-
-  const describeSubline = (row: AgentChoiceRow): string => {
-    const { exec, gate } = row;
-    const ver = formatExecutorVersion(exec.readiness.version);
-    const st = exec.readiness.status;
-    if (st === "ready") {
-      return [ver, exec.protocol].filter(Boolean).join(" · ");
-    }
-    if (st === "partial") {
-      return [t("agents.store.partial"), ver, exec.protocol].filter(Boolean).join(" · ");
-    }
-    if (st === "needs-login") {
-      return exec.readiness.message?.trim() || t("set.agents.needsLogin");
-    }
-    if (st === "not-installed") {
-      return [exec.protocol, t("set.agents.notInstalled")].filter(Boolean).join(" · ");
-    }
-    if (st === "probing") {
-      return t("agents.store.probing");
-    }
-    return gate.detail?.trim() || t(gate.reason ?? "composer.exec.error");
-  };
-
-  const groupLabel = (key: GroupKey): string => {
-    if (key === "ready") return t("composer.exec.groupReady");
-    if (key === "setup") return t("composer.exec.groupSetup");
-    return t("composer.exec.groupMore");
-  };
+  }, [fixed, flatRows, focusIdx, setFocusIdx, q, setQ]);
 
   if (fixed) {
     const current = currentExec;
@@ -584,7 +537,11 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
             <span
               className={`ap-status-pill${currentStatus === "ready" ? " is-ready" : currentStatus === "partial" || currentStatus === "needs-login" ? " is-warn" : ""}`}
             >
-              {statusText}
+              {currentStatus === "probing" ? (
+                <span className="spin" role="status" aria-label={statusText} />
+              ) : (
+                statusText
+              )}
             </span>
           ) : null}
         </div>
@@ -665,14 +622,14 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
             <div key={section.key} className="ap-section" data-group={section.key}>
               {showGroupHeaders ? (
                 <div className="ap-group">
-                  <span>{groupLabel(section.key)}</span>
+                  <span>{groupLabel(t, section.key)}</span>
                   <span className="ap-group-count num">{section.items.length}</span>
                 </div>
               ) : null}
               {section.items.map((row) => {
                 const idx = flatCursor++;
                 const highlighted = idx === focusIdx && !row.disabled;
-                const subline = describeSubline(row);
+                const subline = describeExecutor(t, row.exec, row.gate);
                 const status = row.exec.readiness.status;
                 const isMuted = status === "not-installed" || status === "unsupported";
                 return (
@@ -686,8 +643,8 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
                     data-active={highlighted ? "true" : undefined}
                     data-status={status}
                     title={row.disabled ? row.disabledReason : undefined}
-                    onMouseEnter={() => {
-                      if (!row.disabled) setFocusIdx(idx);
+                    onPointerMove={(e) => {
+                      if (e.pointerType === "mouse" && !row.disabled && idx !== focusIdx) setFocusIdx(idx);
                     }}
                     onClick={() => activateRow(row)}
                   >
@@ -718,10 +675,12 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
                           <span className="ap-tag is-def">{t("composer.exec.defaultTag")}</span>
                         ) : null}
                       </span>
-                      {subline ? <small className="ap-row-sub">{subline}</small> : null}
+                      {subline ? (
+                        <small className={status === "probing" ? "sr-only" : "ap-row-sub"}>{subline}</small>
+                      ) : null}
                     </span>
                     <span className="ap-trail">
-                      {checking === row.exec.id ? (
+                      {checking === row.exec.id || status === "probing" ? (
                         <span className="spin ap-spin" aria-hidden="true" />
                       ) : row.actionableProbe && status === "error" ? (
                         <span className="ap-action">{t("common.retry")}</span>
@@ -735,8 +694,6 @@ function AgentPickerPopover(p: AgentPickerOptions & { close: () => void }) {
                         <span className="ap-action is-auth">{t("agents.store.pill.signIn")}</span>
                       ) : row.actionableInstall ? (
                         <span className="ap-action is-get">{t("agents.store.pill.get")}</span>
-                      ) : status === "probing" ? (
-                        <span className="spin ap-spin" aria-hidden="true" />
                       ) : null}
                     </span>
                   </button>

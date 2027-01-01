@@ -48,9 +48,21 @@ Host 分别刷新模型目录和读取单个模型的推理档位。客户端选
 
 ### 连接本机 Magpie 模型目录
 
+Magpie 顶层入口内嵌所选 Host 上的原生 Web 管理界面。临时管理会话与 Agent 访问 `/v1` 的请求相互独立。Web 登录 Cookie 不会用作 Agent 凭据。多机同步配置或共享网关时，使用 Magpie 自带的同步与远程 Magpie 设置。
+
 在“设置 → Agent”中选择 Kilo、Factory Droid 或 MiniMax Code，再选择 Magpie。Host 从自己的回环接口读取 `/v1/models`，禁止跟随重定向。Host 按绑定为 `kilo acp`、`droid exec --output-format acp-daemon` 或 `mcode acp` 生成独立的原生配置。能列出模型仅代表目录可访问。Factory Droid 还需要 Factory 账号，可使用原生登录或选填 Factory API 密钥。Host 在 Vault 中保存该密钥，仅通过 `FACTORY_API_KEY` 传入。Kilo 可通过子进程环境接收单独的网关密钥。MiniMax 和 Droid 需使用无需网关密钥的本机服务。
 
 升级时，已有的 `kilo`、`factory-droid` 或 `minimax-code` 自定义定义优先生效。核对账号和原生会话映射后，移除自定义定义即可恢复内置适配器。新建自定义条目可选用独立的 HOME 与 XDG 路径。上游未提供 SHA-256 的 ACP 二进制渠道不可用，另行声明的其他渠道独立处理。
+
+### 直连远程 Magpie 的凭据
+
+选择 Magpie 路由组时，请保留完整的 `auto/…` 或 `group/…` ID。Host 与原生适配器匹配模型别名时会保留这些字段。模型目录可以在完整路由外层增加供应商前缀。
+
+直接绑定 Magpie 凭据时，Codex 和 Claude Code 的模型选择器使用网关返回的 ID，三种本机 ACP 集成会添加各自的原生提供商前缀。在 Magpie 修改模型或完成原生同步后，打开选择器即可查看，保持打开时也会自动更新。具体路由能否使用仍由相应 CLI 决定。其他适配器、登录配置和账户池继续使用原生模型发现。
+
+将远程 Magpie 的地址和密钥保存为 Host 凭据，设置为 `provider: "magpie"` 和 `kind: "custom_gateway"`。Host 的 `AuthResolver` 从 `SecretVault` 读取密钥，并按兼容执行器的要求设置启动环境变量。Codex、OpenCode 和 Pi 接收 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。Goose 还接收 `OPENAI_HOST`，默认使用 `GOOSE_PROVIDER=openai`。Claude Code 接收 `ANTHROPIC_API_KEY` 和去掉末尾 `/v1` 的 `ANTHROPIC_BASE_URL`。
+
+内置的 Kilo、Factory Droid 和 MiniMax Code 只能通过回环地址连接 Magpie。工作台会为这三种适配器过滤掉远程 Magpie 凭据。Host 在登录时检查地址，适配器在读取模型目录或创建档案前再次检查，已有绑定也要经过检查。Magpie 自行管理 Sync 数据。探测 Magpie 模型目录时排除网关密钥、Sync 口令、存储凭据和私有同步文件。
 
 权限、提问、计划、上下文压缩、多模态附件、原生会话与子 Agent 均使用各 Agent 的原生机制。[原生能力](native-capabilities.md)
 
@@ -109,9 +121,9 @@ interface AgentSession {
 2. **启动或恢复。** 新 Agent 会启动一个原生会话。重新打开 Agent 时，按原生 id 恢复其原生会话。
 3. **轮次。** Host 发送用户的输入；适配器将原生事件映射为 `AgentEvent`；Host 将其持久化，并通过 SSE 推送给客户端。
 4. **请求。** 权限请求和阻塞式提问会让 Agent 进入等待状态。处理其他[原生提问](native-capabilities.md#提问)时，Agent 可以继续工作。
-5. **取消。** 停止按钮发送 Agent 的原生中断，并清除排队的后续消息。如果 Agent 在 15 秒内未通过 `turn.done` 确认，Host 会关闭该会话并将轮次标记为 `unknown`。
+5. **取消。** 停止按钮发送 Agent 的原生中断，并保留待发消息等待显式续发。如果 Agent 在 15 秒内未通过 `turn.done` 确认，Host 会关闭该会话并将轮次标记为 `unknown`。
 6. **退出与断开。** 如果进程在轮次中途退出，Host 会将该轮标记为 `unknown`（`unknownTurn` 条目）。下次发送时，Host 按原生会话 ID 恢复。第一期保留该轮的未确认状态，供用户核对。
-7. **Host 重启。** Host 会将原先运行中的轮次标记为 `unknown`，让未处理的原生请求失效，并在下次发送时恢复原生会话。已完成轮次中的消息提问仍可在原线程补答。仍在内存中排队的后续消息会被清除。
+7. **Host 重启。** Host 会将已派发且仍在运行的轮次标记为 `unknown`，让未处理的原生请求失效，并在下次发送时恢复原生会话。已完成轮次中的消息提问仍可在原线程补答。待发消息保持暂停。从原生历史确认旧轮次已完成时，暂停的消息仍不会发送。
 8. **关闭。** 可恢复的会话在空闲十分钟后关闭。Host 退出时关闭会话并终止所管理的进程组。
 
 ### 回合契约

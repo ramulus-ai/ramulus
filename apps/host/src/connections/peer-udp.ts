@@ -1,5 +1,7 @@
 import { createSocket } from "node:dgram";
+import dns from "node:dns/promises";
 import { once } from "node:events";
+import { isIP } from "node:net";
 import type { DirectRtc, NativePeerDial } from "@ramulus/client";
 import {
   DIRECT_CHANNEL_LABEL,
@@ -21,7 +23,95 @@ import {
   waitForDirectMuxIdle,
 } from "@ramulus/relay-transport";
 import { connectPeerRelayUdp } from "@ramulus/relay-transport/udp";
-import { type RTCDataChannel, RTCPeerConnection } from "werift";
+import { type RTCDataChannel, type RTCIceServer, RTCPeerConnection } from "werift";
+
+// Legacy peers need a complete SDP. Only trickle peers can use a late mapping.
+export const DIRECT_STUN_GATHER_SECONDS = 1.5;
+const TRICKLE_STUN_GATHER_SECONDS = 3;
+const STUN_LOOKUP_MS = 500;
+
+// werift looks up each STUN name for route selection and again per IPv4
+// socket. Share a system lookup within this gather only, so a network
+// change cannot inherit stale addresses. Slow names keep their original URL.
+async function resolveDirectStun(servers: RTCIceServer[], signal: AbortSignal) {
+  let release!: () => void;
+  const deadline = new Promise<undefined>((resolve) => {
+    release = () => resolve(undefined);
+  });
+  const timer = setTimeout(release, STUN_LOOKUP_MS);
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    return await Promise.all(
+      servers.map(async (server) => {
+        const match = typeof server.urls === "string" && /^stun:([^:]+):(\d+)$/.exec(server.urls);
+        if (!match || !match[1] || isIP(match[1])) return server;
+        const result = await Promise.race([dns.lookup(match[1], { family: 4 }).catch(() => undefined), deadline]);
+        return result ? { ...server, urls: `stun:${result.address}:${match[2]}` } : server;
+      }),
+    );
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", release);
+  }
+}
+
+// For trickle-capable application channels start gathering on the actual
+// transport before applying SDP. werift otherwise waits for every STUN
+// server on the default interface before starting connectivity checks.
+// setLocalDescription includes the candidates already gathered. The same
+// sockets continue gathering and emit subsequent candidates normally.
+export async function gatherDirectCandidates(
+  pc: RTCPeerConnection,
+  signal: AbortSignal,
+  remoteSdp?: string,
+): Promise<void> {
+  signal.throwIfAborted();
+  const [ice] = pc.iceTransports;
+  if (!ice || pc.iceTransports.length !== 1 || ice.gatheringState !== "new") return;
+  let release!: () => void;
+  const ready = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const initial = setTimeout(release, DIRECT_STUN_GATHER_SECONDS * 1_000);
+  let grace: ReturnType<typeof setTimeout> | undefined;
+  let ipv6Grace: ReturnType<typeof setTimeout> | undefined;
+  const canUseV6 = remoteSdp === undefined || /^a=candidate:\S+ \d+ udp \d+ [23][\da-f]{3}:/im.test(remoteSdp);
+  const subscription = ice.onIceCandidate.subscribe((candidate) => {
+    // Give fast sibling interfaces a chance to join the first SDP without
+    // shortening the STUN timeout when there is no reflexive address yet.
+    if (candidate?.type === "srflx" && grace === undefined) grace = setTimeout(release, 40);
+    // An IPv6 pair can run checks without waiting for an IPv4 mapping.
+    // Still allow a short window for a second family to join the SDP.
+    if (
+      canUseV6 &&
+      ipv6Grace === undefined &&
+      candidate?.type === "host" &&
+      candidate.protocol.toLowerCase() === "udp" &&
+      /^[23][\da-f]{3}:/i.test(candidate.ip)
+    )
+      ipv6Grace = setTimeout(release, 180);
+  });
+  signal.addEventListener("abort", release, { once: true });
+  try {
+    const servers = pc.getConfiguration().iceServers;
+    if (servers.length) {
+      const iceServers = await resolveDirectStun(servers, signal);
+      signal.throwIfAborted();
+      if (iceServers.some((server, i) => server !== servers[i])) pc.setConfiguration({ iceServers });
+    }
+    // createDataChannel already created the transport. setConfiguration
+    // updates its servers but does not propagate the STUN timeout to it.
+    ice.connection.options.stunGatherTimeout = TRICKLE_STUN_GATHER_SECONDS;
+    await Promise.race([ice.gather(), ready]);
+    signal.throwIfAborted();
+  } finally {
+    clearTimeout(initial);
+    clearTimeout(grace);
+    clearTimeout(ipv6Grace);
+    signal.removeEventListener("abort", release);
+    subscription.unSubscribe();
+  }
+}
 
 export function rtcBinaryChannel(dc: RTCDataChannel): BinaryChannel {
   dc.binaryType = "arraybuffer";
@@ -51,7 +141,7 @@ export function createNativeDirectRtc(relay: typeof fetch): DirectRtc {
   const pc = new RTCPeerConnection({
     iceServers: DIRECT_STUN_URLS.map((urls) => ({ urls })),
     iceUseDefaultStunServer: false,
-    iceStunGatherTimeout: 0.45,
+    iceStunGatherTimeout: DIRECT_STUN_GATHER_SECONDS,
     iceUseTcp: false,
     iceTcpPassive: false,
   });
@@ -61,9 +151,10 @@ export function createNativeDirectRtc(relay: typeof fetch): DirectRtc {
     dc,
     relay,
     channel: rtcBinaryChannel(dc),
-    async prepareOffer(signal) {
+    async prepareOffer(signal, trickle) {
       const offer = await pc.createOffer();
       signal.throwIfAborted();
+      if (trickle) await gatherDirectCandidates(pc, signal);
       await pc.setLocalDescription(offer);
     },
   };

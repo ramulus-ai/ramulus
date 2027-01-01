@@ -1,5 +1,32 @@
 import type { DropTarget } from "./state/layout.ts";
 
+/** Keep the boot entry light. The photo store and its decoder are only needed for a visible custom backdrop. */
+export async function preloadWindowBackdrop(
+  shell: HTMLElement,
+  { opacity, blur, native }: { opacity: number | null; blur: number | null; native: boolean },
+) {
+  const { watchWorkbenchBackdrop, defaultBackdropOpacity, DEFAULT_BACKDROP_BLUR, MAX_BACKDROP_BLUR } = await import(
+    "./state/ambient-backdrop.ts"
+  );
+  const root = shell.parentElement;
+  if (!root || !shell.isConnected || shell.dataset.bootState === "error") return;
+  const strength = (opacity ?? defaultBackdropOpacity(native)) / 100;
+  shell.style.setProperty("--photo-blur", `${Math.min(blur ?? DEFAULT_BACKDROP_BLUR, MAX_BACKDROP_BLUR)}px`);
+  shell.style.setProperty("--photo-bleed", `${2 * MAX_BACKDROP_BLUR}px`);
+  const release = watchWorkbenchBackdrop((url) => {
+    shell.style.setProperty("--boot-photo-opacity", url ? String(strength) : "0");
+    shell.style.setProperty("--boot-photo", url ? `url(${url})` : "none");
+  });
+  // React may commit after the bootstrap promise resolves. Keep the URL alive through that commit.
+  const observer = new MutationObserver(() => {
+    if (shell.isConnected && shell.dataset.bootState !== "error") return;
+    observer.disconnect();
+    release();
+  });
+  observer.observe(root, { childList: true });
+  observer.observe(shell, { attributes: true, attributeFilter: ["data-boot-state"] });
+}
+
 export const sharedWindowKey = "ramulus.desktop.shared.v1";
 export const legacyWindowKey = "ramulus.workbench.v1";
 export function windowStorageKey(id?: string) {
@@ -32,11 +59,33 @@ export function sharedPrefs(prefs: object) {
   return shared;
 }
 
+/** Native Mac windows and the opt-in Soft preset use independent reading tints. */
+export const softGlass = { glass: 50, stageGlass: 10, darkGlass: 50, darkStageGlass: 10 } as const;
+
+/** Only for a window with no local record. Shared preferences come from the desktop profile. */
+export function windowPreferenceSeed(storage: Pick<Storage, "getItem"> | null | undefined, sourceId?: string) {
+  if (!storage || !sourceId) return;
+  try {
+    const raw = storage.getItem(windowStorageKey(sourceId));
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const prefs = (parsed?.state ?? parsed)?.prefs;
+    if (!prefs || typeof prefs !== "object" || Array.isArray(prefs)) return;
+    const seed = Object.fromEntries(Object.entries(prefs).filter(([key]) => localFields.has(key)));
+    if (prefs.rail) seed.rail = { visible: prefs.rail.visible, showGuide: prefs.rail.showGuide };
+    return seed;
+  } catch {
+    return;
+  }
+}
+
 export type WindowRestore = "all" | "last" | "empty";
 export interface WindowIdentity {
   id: string;
   kind: "workbench" | "float";
   parent?: string;
+  /** One-time preference source, independent of floating-window ownership. */
+  preferencesFrom?: string;
   compact: boolean;
   pinned: boolean;
 }
@@ -103,6 +152,7 @@ export interface WindowList {
 }
 
 export type WindowEvent =
+  | { type: "flush-preferences" }
   | { type: "destination"; token: string; title: string }
   | { type: "focus"; tab: WindowTab }
   | { type: "open"; workspace?: string; project?: string }

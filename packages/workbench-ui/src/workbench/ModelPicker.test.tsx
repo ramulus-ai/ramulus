@@ -11,7 +11,7 @@ import { buildDeviceEnvironment, DeviceEnvironmentContext } from "../shell/envir
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { ModelChip, type ModelChipProps } from "./ModelPicker.tsx";
 import { useEffortShortcut } from "./use-effort-shortcut.ts";
-import { useActiveExecutorCatalog } from "./use-executor-catalog.ts";
+import { useActiveExecutorCatalog, useExecutorInventory } from "./use-executor-catalog.ts";
 import { useModelEffortOptions } from "./use-model-effort-options.ts";
 
 afterEach(() => cleanup());
@@ -72,6 +72,9 @@ function Harness({
   exec = CODEX_EXEC,
   locale = "zh-CN",
   modelId = "gemini-4-hydrogen",
+  observed,
+  effortDelivery,
+  workspaceExec,
   effort = "medium",
   fast,
   pinnedDefault,
@@ -83,6 +86,9 @@ function Harness({
   exec?: ExecutorInfo;
   locale?: "en" | "zh-CN";
   modelId?: string | null;
+  observed?: ModelChipProps["observed"];
+  effortDelivery?: ModelChipProps["effortDelivery"];
+  workspaceExec?: ExecutorInfo;
   effort?: string | null;
   fast?: boolean;
   pinnedDefault?: ModelChipProps["pinnedDefault"];
@@ -101,6 +107,11 @@ function Harness({
   const fixture = createFixtureClient({ script: false, latencyMs: 0 });
   const client = modelEffortOptions ? { ...fixture, modelEffortOptions } : fixture;
   const store = createHostStore(client);
+  if (workspaceExec) {
+    // The primary Host can expose the same executor ID with a different model list.
+    vi.spyOn(store, "getState").mockReturnValue({ ...store.getState(), executors: [CODEX_EXEC] });
+    store.executorsForWorkspace = (id) => (id === "ws-1" ? [workspaceExec] : []);
+  }
 
   function Inner() {
     const overlays = useOverlays();
@@ -108,8 +119,11 @@ function Harness({
       <ShellContext.Provider value={{ overlays } as never}>
         <ModelChip
           exec={exec}
+          allowNativeDefault
           workspaceId="ws-1"
           modelId={modelId}
+          observed={observed}
+          effortDelivery={effortDelivery}
           effort={effort}
           {...(fast !== undefined ? { fast } : {})}
           pinnedDefault={pinnedDefault}
@@ -134,6 +148,63 @@ function Harness({
 }
 
 describe("model cache expiry", () => {
+  it("shares passive inventory checks while preserving focus, picker, reconnect, retry and expiry checks", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const check = vi.fn(async () => {});
+    const store = createHostStore(client);
+    let connected = true;
+    const live = {
+      ...store,
+      client: { ...client, checkExecutorChanges: check },
+      getState: () => ({ ...store.getState(), connection: connected ? ("live" as const) : ("reconnecting" as const) }),
+    };
+    vi.useFakeTimers();
+    try {
+      const hook = renderHook(
+        ({ visible, passive }) => {
+          useExecutorInventory(visible, "codex", undefined, passive);
+          useExecutorInventory(visible, "claude", undefined, passive);
+        },
+        {
+          initialProps: { visible: true, passive: true },
+          wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
+        },
+      );
+      const show = async (visible: boolean, passive = true) => {
+        hook.rerender({ visible, passive });
+        await Promise.resolve();
+      };
+      await show(false);
+      await vi.advanceTimersByTimeAsync(3_000);
+      await show(true);
+      expect(check).toHaveBeenCalledTimes(1);
+      window.dispatchEvent(new Event("focus"));
+      await show(false);
+      expect(check).toHaveBeenCalledTimes(2);
+      await show(true, false);
+      expect(check).toHaveBeenCalledTimes(3);
+      connected = false;
+      await show(true);
+      connected = true;
+      await show(true);
+      expect(check).toHaveBeenCalledTimes(4);
+      await show(false);
+      await vi.advanceTimersByTimeAsync(31_000);
+      window.dispatchEvent(new Event("focus"));
+      expect(check).toHaveBeenCalledTimes(4);
+      check.mockRejectedValueOnce(new Error("offline"));
+      await show(true);
+      await show(false);
+      await show(true);
+      expect(check).toHaveBeenCalledTimes(6);
+      hook.unmount();
+    } finally {
+      vi.useRealTimers();
+      store.dispose?.();
+      client.dispose();
+    }
+  });
+
   it("rechecks only the visible selection at its deadline without polling", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
@@ -210,6 +281,162 @@ describe("model cache expiry", () => {
 });
 
 describe("<ModelChip> & ModelPopover", () => {
+  it("recognizes an observed gateway route omitted by the catalog without borrowing the bare model's levels", () => {
+    const route = "auto/gpt-5-codex";
+    render(<Harness locale="en" modelId={route} effort="max" observed={{ model: route, effort: "xhigh" }} />);
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.querySelector(".mn")?.textContent).toBe(route);
+    expect(chip.querySelector(".ef-txt")?.textContent).toBe("Max");
+    fireEvent.click(chip);
+    expect(screen.getByText("Selected Max · Reported Extra high")).toBeTruthy();
+    expect(screen.queryByRole("slider")).toBeNull();
+  });
+
+  it("keeps the saved Max on the chip and explains a lower setting without changing it on open", () => {
+    const onPick = vi.fn();
+    render(
+      <Harness
+        locale="en"
+        modelId="gpt-5-codex"
+        effort="max"
+        effortDelivery={{ requested: "max", sent: "high" }}
+        onPick={onPick}
+      />,
+    );
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.querySelector(".ef-txt")?.textContent).toBe("Max");
+    fireEvent.click(chip);
+    expect(screen.getByText("Requested Max · Sent High")).toBeTruthy();
+    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("High");
+    expect(onPick).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    expect(onPick).toHaveBeenCalledWith({ model: "gpt-5-codex", effort: "high" });
+  });
+
+  it("labels the latest accepted update separately from the original native observation", () => {
+    render(
+      <Harness
+        locale="en"
+        exec={SEVEN_LEVEL_EXEC}
+        effort="max"
+        observed={{ model: "native", effort: "low" }}
+        effortDelivery={{ requested: "low", sent: "low", update: { requested: "max", sent: "xhigh" } }}
+      />,
+    );
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.getAttribute("aria-label")).toContain("Runtime · native · Low");
+    fireEvent.click(chip);
+    expect(screen.getByText("Requested Max · Later steps Extra high")).toBeTruthy();
+  });
+
+  it("never offers a nonexistent tier when the adapter has no setting", () => {
+    const exec = {
+      ...CODEX_EXEC,
+      readiness: {
+        ...CODEX_EXEC.readiness,
+        models: [{ ...CODEX_EXEC.readiness.models[0]!, efforts: [], effortsKnown: true, defaultEffort: null }],
+      },
+    };
+    render(<Harness locale="en" exec={exec} effort="max" effortDelivery={{ requested: "max", sent: null }} />);
+    fireEvent.click(document.querySelector(".chip.model")!);
+    expect(screen.getByText("Requested Max · No effort override")).toBeTruthy();
+    expect(screen.queryByRole("slider")).toBeNull();
+  });
+
+  it("uses the workspace catalog name and selected effort even when the runtime reports only an ID", () => {
+    const id = "gpt-6.3-astra";
+    const label = "GPT-6.3 Astra · router";
+    const exec = {
+      ...SEVEN_LEVEL_EXEC,
+      readiness: {
+        ...SEVEN_LEVEL_EXEC.readiness,
+        models: [{ id, label, efforts: SEVEN_EFFORTS, defaultEffort: "medium", isDefault: false }],
+      },
+    };
+    render(
+      <Harness locale="en" exec={exec} workspaceExec={exec} modelId={id} observed={{ model: id, effort: null }} />,
+    );
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.querySelector(".mn")?.textContent).toBe(label);
+    expect(chip.querySelector(".ef-txt")?.textContent).toBe("Medium");
+    fireEvent.click(chip);
+    expect(document.querySelector(".mv-trigger-name")?.textContent).toBe(label);
+    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("Medium");
+  });
+
+  it("keeps the model and tier controls without a native badge on an implicit selection", () => {
+    render(<Harness modelId={null} effort={null} />);
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.getAttribute("aria-label")).not.toContain("原生");
+    fireEvent.click(chip);
+    expect(document.querySelector(".mv-trigger-sub")?.textContent).toContain("Codex");
+    expect(document.querySelector(".mv-trigger-sub .mv-def-pill")).toBeNull();
+    expect(screen.getByText("切换模型")).toBeTruthy();
+    expect(screen.getByText("默认档位")).toBeTruthy();
+    fireEvent.click(document.querySelector(".mv-trigger")!);
+    expect(screen.queryByRole("button", { name: "使用 Agent 默认模型" })).toBeNull();
+    expect(screen.getAllByRole("menuitemradio", { checked: true })).toHaveLength(1);
+  });
+
+  it("returns to native even with a populated catalog and keeps raw defaults for Fast", () => {
+    const onPick = vi.fn();
+    const exec = { ...CODEX_EXEC, capabilities: { ...CODEX_EXEC.capabilities, fastTier: true } };
+    render(<Harness locale="en" exec={exec} effort={null} fast={false} onPick={onPick} />);
+    fireEvent.click(document.querySelector(".chip.model")!);
+    fireEvent.click(document.querySelector(".effort-fast")!);
+    expect(onPick).toHaveBeenLastCalledWith({ model: "gemini-4-hydrogen", effort: null, fast: true });
+    fireEvent.click(document.querySelector(".mv-trigger")!);
+    const reset = screen.getByRole("button", { name: "Use Agent default" });
+    expect(reset.closest(".mv-head")).not.toBeNull();
+    expect(reset.hasAttribute("aria-pressed")).toBe(false);
+    expect(screen.queryByText("Use Agent default")).toBeNull();
+    fireEvent.click(reset);
+    expect(onPick).toHaveBeenLastCalledWith({ model: null, effort: null, fast: false });
+  });
+
+  it("keeps the selected model, effort and Fast visible when the runtime differs", () => {
+    const exec = { ...CODEX_EXEC, capabilities: { ...CODEX_EXEC.capabilities, fastTier: true } };
+    const { container } = render(
+      <Harness locale="en" exec={exec} fast observed={{ model: "route/observed", effort: "high" }} />,
+    );
+    const chip = container.querySelector(".chip.model")!;
+    expect(chip.textContent).toContain("Gemini 4 Hydrogen");
+    expect(chip.textContent).toContain("Medium");
+    expect(chip.getAttribute("data-fast")).toBe("true");
+    expect(chip.getAttribute("aria-label")).toContain("Runtime · route/observed · High");
+    fireEvent.click(chip);
+    fireEvent.click(document.querySelector(".mv-trigger")!);
+    fireEvent.click(screen.getByText("GPT-5-Codex"));
+    expect(document.querySelector(".mv-trigger-name")?.textContent).toBe("GPT-5-Codex");
+  });
+
+  it("tracks fractional pointer positions and rolls back both readouts on cancel", () => {
+    const onPick = vi.fn();
+    render(<Harness locale="en" onPick={onPick} />);
+    const chip = document.querySelector(".chip.model")!;
+    fireEvent.click(chip);
+    const range = screen.getByRole("slider");
+    const slider = range.parentElement!;
+    vi.spyOn(slider, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 220, 20));
+    fireEvent.pointerDown(range, { pointerId: 7, clientX: 110 });
+    for (const [clientX, label] of [
+      [155, "High"],
+      [210, "Ultra"],
+      [65, "Low"],
+    ] as const) {
+      fireEvent.pointerMove(window, { pointerId: 7, clientX });
+      expect(slider.style.getPropertyValue("--p")).toBe(String((clientX - 10) / 200));
+      expect(range.getAttribute("aria-valuetext")).toBe(label);
+      expect(chip.textContent).toContain(label);
+    }
+    fireEvent.pointerUp(window, { pointerId: 8 });
+    expect(chip.textContent).toContain("Low");
+    fireEvent.pointerCancel(window, { pointerId: 7 });
+    expect(chip.textContent).toContain("Medium");
+    expect(range.getAttribute("aria-valuetext")).toBe("Medium");
+    expect(onPick).not.toHaveBeenCalled();
+  });
+
   it("drops late shortcut reads after switching conversations and skips single-level models", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const levels = { efforts: ["low", "high"], defaultEffort: "low" };
@@ -239,14 +466,14 @@ describe("<ModelChip> & ModelPopover", () => {
       },
     );
     try {
-      expect(hook.result.current.handle(new KeyboardEvent("keydown"))).toBe(true);
+      expect(hook.result.current.handle(new KeyboardEvent("keydown"), "increase-effort")).toBe(true);
       hook.rerender({ target: "second", efforts: [] });
       await act(async () => {
         finish(levels);
         await delayed;
       });
       hook.rerender({ target: "third", efforts: ["medium"] });
-      expect(hook.result.current.handle(new KeyboardEvent("keydown"))).toBe(false);
+      expect(hook.result.current.handle(new KeyboardEvent("keydown"), "increase-effort")).toBe(false);
       expect(hook.result.current.hint).toBeUndefined();
       expect(read).toHaveBeenCalledTimes(1);
       expect(apply).not.toHaveBeenCalled();
@@ -467,10 +694,35 @@ describe("<ModelChip> & ModelPopover", () => {
     expect(nextFastBtn.getAttribute("aria-pressed")).toBe("false");
   });
 
+  it("retains the confirmed label through a compact snapshot but never across selections", () => {
+    const compact = { ...CODEX_EXEC, readiness: { ...CODEX_EXEC.readiness, models: [], modelsOmitted: true } };
+    const chip = (exec: ExecutorInfo, id: string) => (
+      <ModelChip exec={exec} workspaceId="ws" modelId={id} effort="medium" onPick={vi.fn()} />
+    );
+    const { rerender, container } = render(chip(CODEX_EXEC, "gpt-5-codex"), {
+      wrapper: ({ children }) => (
+        <I18nProvider i18n={createI18n("en")}>
+          <OverlayProvider>{children}</OverlayProvider>
+        </I18nProvider>
+      ),
+    });
+    const label = () => container.querySelector(".mn")?.textContent;
+    rerender(chip(compact, "gpt-5-codex"));
+    expect(label()).toBe("GPT-5-Codex");
+    expect(container.querySelector(".loading-dots")).toBeNull();
+    rerender(chip(compact, "auto/private-id"));
+    expect(container.querySelector('.model[aria-busy="true"] .loading-dots')).toBeTruthy();
+    expect(container.querySelector(".model")?.getAttribute("aria-label")).toContain("Checking…");
+    expect(container.textContent).not.toContain("Checking…");
+    rerender(chip(CODEX_EXEC, "gemini-4-hydrogen"));
+    expect(container.querySelector(".loading-dots")).toBeNull();
+    expect(label()).toBe("Gemini 4 Hydrogen · router");
+  });
+
   it("keeps speed out of the reasoning label for legacy combined effort tokens", () => {
     const exec = { ...CODEX_EXEC, capabilities: { ...CODEX_EXEC.capabilities, fastTier: true } };
     render(<Harness exec={exec} locale="en" modelId="uncached" effort="high-priority" fast />);
-    const trigger = screen.getByRole("button", { name: /uncached/ });
+    const trigger = screen.getByRole("button", { name: /Unknown/ });
     expect(trigger.querySelector(".ef-txt")?.textContent).toBe("High");
     expect(trigger.querySelectorAll('svg[data-ic="bolt"]')).toHaveLength(1);
   });
@@ -826,7 +1078,7 @@ describe("<ModelChip> & ModelPopover", () => {
         modelEffortOptions={modelEffortOptions}
       />,
     );
-    fireEvent.click(screen.getByRole("button", { name: /remembered/ }));
+    fireEvent.click(screen.getByRole("button", { name: /未知/ }));
     expect(modelEffortOptions).not.toHaveBeenCalled();
     expect(onPick).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "使用 Agent 默认模型" }));
@@ -880,6 +1132,91 @@ describe("<ModelChip> & ModelPopover", () => {
       client.dispose();
     }
   });
+
+  it.each(["gpt-5-codex", "gpt-new"])(
+    "keeps focus, search, scroll and cursor during a slow update with %s selected",
+    async (saved) => {
+      const client = createFixtureClient({ script: false, latencyMs: 0 });
+      const warm = {
+        ...CODEX_EXEC,
+        readiness: { ...CODEX_EXEC.readiness, catalogExpiresAt: Date.now() + 86_400_000 },
+      };
+      const snapshot = await client.snapshot();
+      let finish!: (value: ExecutorInfo) => void;
+      const refreshExecutor = vi.fn(
+        () =>
+          new Promise<ExecutorInfo>((resolve) => {
+            finish = resolve;
+          }),
+      );
+      const store = createHostStore({
+        ...client,
+        snapshot: async () => ({ ...snapshot, executors: [warm] }),
+        refreshExecutor,
+      });
+      const onPick = vi.fn();
+      store.start();
+      try {
+        await waitFor(() => expect(store.getState().connection).toBe("live"));
+        render(
+          <I18nProvider i18n={createI18n("en")}>
+            <HostProvider store={store}>
+              <OverlayProvider>
+                <ModelChip
+                  exec={warm}
+                  workspaceId="ws-1"
+                  modelId={saved}
+                  effort="medium"
+                  initialView="browse"
+                  onPick={onPick}
+                />
+                <OverlayLayer />
+              </OverlayProvider>
+            </HostProvider>
+          </I18nProvider>,
+        );
+        fireEvent.click(screen.getByRole("button"));
+        await waitFor(() => expect(refreshExecutor).toHaveBeenCalledTimes(1));
+        const search = screen.getByRole("textbox") as HTMLInputElement;
+        const list = screen.getByRole("radiogroup");
+        const refresh = screen.getByRole("button", { name: "Refresh models" }) as HTMLButtonElement;
+        expect(list.getAttribute("aria-busy")).toBe("false");
+        expect(refresh.disabled).toBe(false);
+        expect(refresh.dataset.state).toBe("idle");
+        fireEvent.change(search, { target: { value: "g" } });
+        fireEvent.keyDown(search, { key: "ArrowDown" });
+        const first = screen.getByRole("menuitemradio", { name: /Gemini/ });
+        const cursor = saved === "gpt-new" ? screen.getByRole("menuitemradio", { name: /GPT-5-Codex/ }) : first;
+        expect(cursor.dataset.active).toBe("true");
+        list.scrollTop = 47;
+        refresh.focus();
+        const models = warm.readiness.models;
+        finish({
+          ...warm,
+          readiness: {
+            ...warm.readiness,
+            models: [
+              { ...models[1]!, id: "gpt-new", label: "GPT New" },
+              { ...models[1]!, efforts: ["low", "high"] },
+              models[0]!,
+            ],
+          },
+        });
+        await screen.findByRole("menuitemradio", { name: /GPT New/ });
+        expect(document.activeElement).toBe(refresh);
+        expect(search.value).toBe("g");
+        expect(list.firstElementChild).toBe(first);
+        expect(cursor.dataset.active).toBe("true");
+        expect(list.scrollTop).toBe(47);
+        const selected = screen.getByRole("menuitemradio", { name: saved === "gpt-new" ? /GPT New/ : /GPT-5-Codex/ });
+        expect(selected.getAttribute("aria-checked")).toBe("true");
+        expect(onPick).not.toHaveBeenCalled();
+      } finally {
+        store.stop();
+        client.dispose();
+      }
+    },
+  );
 
   it("positions the selection on entry and clearing search, but not when a refresh reorders it", async () => {
     const reordered = {

@@ -5,20 +5,23 @@ import { companionCopyItems } from "../model/entity-copy.ts";
 import "./companion-dest-styles.ts";
 import { resolveCompanionPalette } from "@ramulus/companion";
 import type { CompanionSummary } from "@ramulus/core";
-import { type CSSProperties, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type CSSProperties, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { sourceDotState } from "../host/use-connection-state.ts";
+import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { useShell } from "../shell/context.ts";
+import { useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { SidebarFilter } from "../shell/TreeRow.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { closeAllSwipeableRows, type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
+import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { openCompanionCreateWizard } from "./CompanionCreateWizard.tsx";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { useCompanionPhase } from "./companion-ref.ts";
 import { type CompanionDisplayStatus, resolveCompanionDisplayStatus } from "./display-status.ts";
-import { openCompanionViewTab } from "./keys.ts";
+import { companionTalkKey, openCompanionViewTab } from "./keys.ts";
 import {
   type HostCompanionGroup,
   sameCompanionRef,
@@ -64,7 +67,16 @@ function companionMotionKey(companion: Pick<CompanionSummary, "hostId" | "compan
 
 /** Live status of one Companion, subscribing granularly via `subscribeCompanion` so status & phases never go stale. */
 export function useCompanionStatus(companion: CompanionSummary | null | undefined): CompanionDisplayStatus {
-  const { connectionForHost } = useCompanionsDirectory();
+  const hostId = companion?.hostId;
+  const source = useHostTree((s) =>
+    hostId ? s.hostSources?.find((src) => (src.host?.id ?? src.key) === hostId || src.key === hostId) : undefined,
+  );
+  const connection = useHostTree((s) =>
+    source ? sourceDotState(source, s.connection) : hostId === s.host?.id ? s.connection : "reconnecting",
+  );
+  const silentReconnectGrace = useHostTree((s) =>
+    Boolean(source ? source.silentReconnectGrace : hostId === s.host?.id && s.silentReconnectGrace),
+  );
   const companionId = companion?.companionId ?? null;
   const phase = useCompanionPhase(companionId);
   const quiet = useCompanionSlice(companionId, (s) =>
@@ -73,7 +85,7 @@ export function useCompanionStatus(companion: CompanionSummary | null | undefine
   const pendingPermissions = useCompanionSlice(companionId, (s) =>
     companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
   );
-  const hostState = companion ? connectionForHost(companion.hostId) : undefined;
+  const hostState = companion ? { connection, silentReconnectGrace } : undefined;
   return resolveCompanionDisplayStatus(companion, { ...hostState, phase, quiet, pendingPermissions });
 }
 
@@ -199,7 +211,8 @@ function rowMenu(
     resumeCompanion: (companionId: string) => void;
     resetSession: (companionId: string) => void;
     markRead: (companionId: string, seq: number) => void;
-    deleteCompanion: (companion: CompanionSummary) => void;
+    deleteCompanion: (companionId: string) => void;
+    restoreCompanion: (companionId: string) => void;
   },
 ): MenuItem[] {
   const { t } = api;
@@ -256,7 +269,13 @@ function rowMenu(
       icon: "play",
       run: () => actions.resumeCompanion(companion.companionId),
     });
-  } else if (companion.status !== "archived") {
+  } else if (companion.status === "archived") {
+    items.push({
+      label: t("companion.cfg.unarchiveAction"),
+      icon: "play",
+      run: () => actions.restoreCompanion(companion.companionId),
+    });
+  } else {
     items.push({
       label: t("companion.cfg.pauseAction"),
       icon: "pause",
@@ -276,22 +295,21 @@ function rowMenu(
       label: t("common.delete"),
       icon: "trash",
       danger: true,
-      run: () => actions.deleteCompanion(companion),
+      run: () => actions.deleteCompanion(companion.companionId),
     },
   );
   return items;
 }
 
-function useCompanionOpener(inbox: boolean) {
+function useCompanionOpener(inbox: boolean, { selectCompanion, openPanel }: ReturnType<typeof useCompanionActions>) {
   const api = useShell();
-  const { selectCompanion } = useCompanionsDirectory();
-  const { openPanel } = useCompanionActions();
   return (
     companion: CompanionSummary,
     view?: "talk" | "settings" | "studio" | null,
     panel?: "overview" | "workspaces" | "work" | "memory" | "files",
   ) => {
     triggerHaptic(api.platform, api.ui, "selection");
+    const fromSheet = api.ui.getState().sheet;
     selectCompanion(toCompanionRef(companion));
     if (inbox) closeAllSwipeableRows();
     if (view || inbox) {
@@ -304,7 +322,24 @@ function useCompanionOpener(inbox: boolean) {
     }
     if (panel) {
       openPanel(panel);
-      api.setRight(true);
+    } else if (fromSheet && !view) {
+      // The shell restores tab focus on the first frame after removing inert.
+      // Keep each Companion's existing tab group and focus only a visible Talk.
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          const state = api.ui.getState();
+          if (
+            state.dest === "companion" &&
+            !state.sheet &&
+            !state.rightSheet &&
+            !state.settings &&
+            !state.palette &&
+            api.activeKey() === companionTalkKey(companion.companionId) &&
+            !api.overlays.hasOverlay()
+          )
+            api.focusComposer();
+        });
+      });
     }
   };
 }
@@ -322,7 +357,8 @@ function CompanionBadge({ companion, className = "" }: { companion: CompanionSum
 }
 
 /** Portrait tile inside the top Pinned Showcase shelf (inspired by ramulbot's starred showcase). */
-function CompanionPinTile({
+const CompanionPinTile = memo(function CompanionPinTile({
+  itemRef,
   inbox,
   companion,
   hostName,
@@ -331,6 +367,7 @@ function CompanionPinTile({
   pinBusy,
   onTogglePin,
 }: {
+  itemRef: ((node: HTMLElement | null) => void) | undefined;
   companion: CompanionSummary;
   inbox: boolean;
   hostName: string;
@@ -347,9 +384,10 @@ function CompanionPinTile({
     active ? state.companionTurns?.[companion.companionId] : undefined,
   );
   const pose = useLiveCompanionPose(companion.companionId, status.pose, turns ?? []);
-  const open = useCompanionOpener(inbox);
-  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, deleteCompanion } =
-    useCompanionActions();
+  const companionActions = useCompanionActions();
+  const open = useCompanionOpener(inbox, companionActions);
+  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, archiveCompanion, deleteCompanion } =
+    companionActions;
   const palette = resolveCompanionPalette(companion.appearance);
   const statusText = status.announce ? t(status.labelKey, status.labelValues) : "";
   const timeLabel = formatCompactActivityTime(
@@ -359,22 +397,6 @@ function CompanionPinTile({
   );
   const subText =
     showHost && hostName ? hostName : timeLabel || (companion.isPrimary ? t("companion.primary.badge") : hostName);
-
-  const confirmDelete = (target: CompanionSummary) => {
-    void api.overlays
-      .confirm({
-        title: t("companion.dir.deleteTitle", { name: target.name }),
-        body: t(target.isPrimary ? "companion.dir.deletePrimaryBody" : "companion.dir.deleteBody"),
-        ok: t("common.delete"),
-        danger: true,
-      })
-      .then((ok) => {
-        if (ok)
-          void deleteCompanion(target.companionId, false, {
-            successToast: t("companion.dir.deleted", { name: target.name }),
-          });
-      });
-  };
 
   const openTileMenu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
     api.overlays.menu(
@@ -386,16 +408,17 @@ function CompanionPinTile({
         resumeCompanion: (id) => void resumeCompanion(id),
         resetSession: (id) => void resetSession(id),
         markRead: (id, seq) => void markRead(id, seq),
-        deleteCompanion: confirmDelete,
+        deleteCompanion: (id) => void deleteCompanion(id),
+        restoreCompanion: (id) => void archiveCompanion(id, false),
       }),
       point ? { point } : { align: "end" },
     );
 
   return (
     <li
+      ref={itemRef}
       className="companion-pin-item"
       data-companion-motion-id={companionMotionKey(companion)}
-      data-active={active ? "true" : undefined}
       style={{ "--companion-tint": palette.coat, "--companion-tint-2": palette.accent } as CSSProperties}
     >
       <button
@@ -468,7 +491,7 @@ function CompanionPinTile({
       </button>
     </li>
   );
-}
+});
 
 function PinnedPreview({
   companion,
@@ -495,7 +518,8 @@ function PinnedPreview({
   );
 }
 
-function CompanionRow({
+const CompanionRow = memo(function CompanionRow({
+  itemRef,
   inbox,
   companion,
   hostName,
@@ -504,6 +528,7 @@ function CompanionRow({
   pinBusy,
   onTogglePin,
 }: {
+  itemRef: ((node: HTMLElement | null) => void) | undefined;
   companion: CompanionSummary;
   hostName: string;
   active: boolean;
@@ -517,25 +542,11 @@ function CompanionRow({
   const locale = useLocale();
   const status = useCompanionStatus(companion);
   const preview = usePreview(companion, hostName, inbox);
-  const open = useCompanionOpener(inbox);
-  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, deleteCompanion } =
-    useCompanionActions();
+  const companionActions = useCompanionActions();
+  const open = useCompanionOpener(inbox, companionActions);
+  const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, archiveCompanion, deleteCompanion } =
+    companionActions;
   const palette = resolveCompanionPalette(companion.appearance);
-  const confirmDelete = (target: CompanionSummary) => {
-    void api.overlays
-      .confirm({
-        title: t("companion.dir.deleteTitle", { name: target.name }),
-        body: t(target.isPrimary ? "companion.dir.deletePrimaryBody" : "companion.dir.deleteBody"),
-        ok: t("common.delete"),
-        danger: true,
-      })
-      .then((ok) => {
-        if (ok)
-          void deleteCompanion(target.companionId, false, {
-            successToast: t("companion.dir.deleted", { name: target.name }),
-          });
-      });
-  };
   const menu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
     api.overlays.menu(
       anchor,
@@ -546,7 +557,8 @@ function CompanionRow({
         resumeCompanion: (id) => void resumeCompanion(id),
         resetSession: (id) => void resetSession(id),
         markRead: (id, seq) => void markRead(id, seq),
-        deleteCompanion: confirmDelete,
+        deleteCompanion: (id) => void deleteCompanion(id),
+        restoreCompanion: (id) => void archiveCompanion(id, false),
       }),
       point ? { point } : { align: "end" },
     );
@@ -556,9 +568,9 @@ function CompanionRow({
     : "";
   const row = (
     <div
+      ref={itemRef}
       className="companion-row-wrap"
       data-companion-motion-id={companionMotionKey(companion)}
-      data-active={active ? "true" : undefined}
       style={{ "--companion-tint": palette.coat, "--companion-tint-2": palette.accent } as CSSProperties}
     >
       <button
@@ -589,7 +601,7 @@ function CompanionRow({
             motion={active && status.tone === "working" ? "hero" : "calm"}
             appearance={companion.appearance}
             state={status.pose}
-            size={inbox ? 56 : 34}
+            size={inbox ? 56 : 38}
           />
           {inbox ? <CompanionBadge companion={companion} /> : null}
         </span>
@@ -700,7 +712,7 @@ function CompanionRow({
       {row}
     </SwipeableRow>
   );
-}
+});
 
 interface FlipSnapshot {
   rects: Map<string, DOMRect>;
@@ -711,6 +723,9 @@ interface FlipSnapshot {
 // On a phone the same portrait moves between a row and a tile. Animate
 // the avatar itself so neither label has to stretch into the other layout.
 function pinMotionNode(item: HTMLElement, moving: boolean, inbox: boolean) {
+  // Rows already move independently. Transforming their whole Host as well
+  // would offset them twice and change the selection's offset parent.
+  if (item.dataset.hostMotionId) return item.querySelector<HTMLElement>(":scope > .sh") ?? item;
   if (!inbox) return item;
   if (moving) return item.querySelector<HTMLElement>(".companion-pin-face, .companion-row-av") ?? item;
   return item.closest<HTMLElement>(".swipe-row") ?? item;
@@ -732,9 +747,32 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
   const [query, setQuery] = useState("");
   const [pendingPins, setPendingPins] = useState<Record<string, boolean>>({});
   const pinOpRevRef = useRef<Map<string, number>>(new Map());
-  const listRef = useRef<HTMLDivElement>(null);
   const flipSnapshotRef = useRef<FlipSnapshot | null>(null);
   const needle = query.trim().toLowerCase();
+  const active = selectedCompanion ?? primaryCompanion;
+  const hidden = useTabHidden();
+  const effectivePinned = useCallback(
+    (p: CompanionSummary): boolean =>
+      p.companionId in pendingPins ? Boolean(pendingPins[p.companionId]) : Boolean(p.pinned),
+    [pendingPins],
+  );
+  // Track wrappers so a button's press scale can't shift the highlight.
+  // Pinning and filtering change the layout, not the active Companion.
+  const selection = !inbox && active ? companionMotionKey(active) : null;
+  const onShelf = !!active && !needle && effectivePinned(active);
+  const layout = useMemo(
+    () => (inbox ? "" : allCompanions.map((p) => `${companionMotionKey(p)}:${effectivePinned(p)}`).join(",")),
+    [allCompanions, effectivePinned, inbox],
+  );
+  const {
+    trackRef: listRef,
+    thumbRef,
+    setItemRef,
+  } = useSlidingThumb<HTMLDivElement>(selection && (onShelf ? `pin:${selection}` : selection), {
+    active: !inbox && !hidden,
+    transformOnly: true,
+    measureDeps: `${needle}|${layout}`,
+  });
 
   // Back first dismisses the row action or search, before leaving the inbox.
   useEffect(() => {
@@ -747,7 +785,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
     };
     window.addEventListener("ramulus:companion-inbox-back", handleBack);
     return () => window.removeEventListener("ramulus:companion-inbox-back", handleBack);
-  }, [inbox, query]);
+  }, [inbox, listRef, query]);
 
   // Reconcile optimistic pin overrides once authoritative Host state reflects the target value.
   useEffect(() => {
@@ -767,12 +805,6 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
     });
   }, [allCompanions]);
 
-  const effectivePinned = useCallback(
-    (p: CompanionSummary): boolean =>
-      p.companionId in pendingPins ? Boolean(pendingPins[p.companionId]) : Boolean(p.pinned),
-    [pendingPins],
-  );
-
   const captureFlipSnapshot = useCallback(
     (movedId: string, movedToPinned: boolean) => {
       const root = listRef.current;
@@ -790,7 +822,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
       }
       flipSnapshotRef.current = { rects, movedId: movingKey, movedToPinned };
     },
-    [inbox, needle],
+    [inbox, listRef, needle],
   );
 
   const handleTogglePin = useCallback(
@@ -820,7 +852,6 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
     [api.overlays, api.platform, api.ui, captureFlipSnapshot, t, togglePin],
   );
 
-  const active = selectedCompanion ?? primaryCompanion;
   const isActive = (p: CompanionSummary) =>
     Boolean(!inbox && active && sameCompanionRef(toCompanionRef(active), toCompanionRef(p)));
   const showSearch = allCompanions.length >= 3 || Boolean(query);
@@ -939,7 +970,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
         });
       }
     }
-  }, [inbox, layoutSignature]);
+  }, [inbox, layoutSignature, listRef]);
 
   const visibleGroups = useMemo(
     () =>
@@ -972,8 +1003,18 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
         (inbox && allCompanions.some(effectivePinned) && allCompanions.some((p) => !effectivePinned(p))) || undefined
       }
     >
+      {selection && active ? (
+        <span
+          ref={thumbRef}
+          className="companion-selection"
+          aria-hidden="true"
+          data-pinned={onShelf || undefined}
+          style={{ "--companion-tint": resolveCompanionPalette(active.appearance).coat } as CSSProperties}
+        />
+      ) : null}
       {showSearch ? (
         <SidebarFilter
+          cls={inbox ? "" : "lead"}
           label={t(inbox ? "companion.inbox.search" : "companion.list.filterPlaceholder")}
           value={query}
           onChange={setQuery}
@@ -991,6 +1032,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
           {pinnedCompanions.map(({ companion: p, hostName }) => (
             <CompanionPinTile
               inbox={inbox}
+              itemRef={inbox ? undefined : setItemRef(`pin:${companionMotionKey(p)}`)}
               key={`pin:${companionMotionKey(p)}`}
               companion={p}
               hostName={hostName}
@@ -1039,6 +1081,7 @@ export function CompanionList({ inbox = false }: { inbox?: boolean }) {
             <div className="companion-rows">
               {companions.map((p) => (
                 <CompanionRow
+                  itemRef={inbox ? undefined : setItemRef(companionMotionKey(p))}
                   key={companionMotionKey(p)}
                   inbox={inbox}
                   companion={p}

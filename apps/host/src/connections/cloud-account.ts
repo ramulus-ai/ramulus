@@ -3,6 +3,7 @@
 // Strictly optional & Local-first: zero outbound traffic when unbound or disabled (`RAMULUS_CLOUD_URL=off`).
 import { createHash, createPublicKey, randomUUID, verify } from "node:crypto";
 import {
+  type CloudBindingGuard,
   type CloudBindingStatus,
   type CloudBindRequest,
   type CloudDeviceFlowPollResult,
@@ -13,12 +14,14 @@ import {
   type CloudLocalSessionRequest,
   CloudProvidersDiscovery,
   CloudSessionTokens,
+  type CloudUnbindRequest,
   type CloudUser,
   ComputerTurnAllocation,
   cloudHostBindProofPayload,
   DEFAULT_CLOUD_CONTROL_PLANE_URL,
   type HostIdentity,
   type HostRoute,
+  PendingCloudClaim,
 } from "@ramulus/core";
 import type { SecretVault } from "../security/vault.ts";
 import type { Db } from "../storage/db.ts";
@@ -229,6 +232,9 @@ export class CloudAccountService {
   private lastError: string | null = null;
   private heartbeatFailure: CloudBindingStatus["heartbeatFailure"];
   private bindingGeneration = 0;
+  private bindingRevision = randomUUID();
+  // A device code authorizes only the binding reviewed when sign-in began.
+  private readonly deviceLogins = new Map<string, { binding: CloudBindingGuard; expiresAt: number }>();
   private refreshing: Promise<string> | null = null;
   private heartbeatSequence = 0;
   private retryDelay = 0;
@@ -297,15 +303,21 @@ export class CloudAccountService {
 
   private resetBinding(): void {
     this.bindingGeneration++;
+    this.bindingRevision = randomUUID();
+    this.deviceLogins.clear();
+    this.pushCooldowns.clear();
     this.refreshing = null;
     this.heartbeatFailure = undefined;
     this.retryDelay = 0;
+  }
+
+  private resetLoginProof(): void {
     this.vault.setInternalSecret(VAULT_NS, "desktopLogin", null);
     this.vault.setInternalSecret(VAULT_NS, "refreshBlocked", null);
   }
 
   private clearTokens(): void {
-    this.resetBinding();
+    this.resetLoginProof();
     this.vault.setInternalSecret(VAULT_NS, "accessToken", null);
     this.vault.setInternalSecret(VAULT_NS, "refreshToken", null);
     this.vault.setInternalSecret(VAULT_NS, "accessExpiresAt", null);
@@ -349,10 +361,36 @@ export class CloudAccountService {
     return { entitlements: null, valid: false, source: "none" };
   }
 
+  private guard(row: CloudBindingRow | null): CloudBindingGuard {
+    const { hostId, dataEpoch } = this.identity.identity;
+    return {
+      hostId,
+      dataEpoch,
+      revision: this.bindingRevision,
+      accountId: row?.account_id ?? null,
+      controlPlaneUrl: row?.control_plane_origin ?? this.defaultOrigin,
+    };
+  }
+
+  assertBinding(expected: CloudBindingGuard): void {
+    const current = this.guard(this.readRow());
+    if (
+      this.closed ||
+      current.revision !== expected.revision ||
+      current.hostId !== expected.hostId ||
+      current.dataEpoch !== expected.dataEpoch ||
+      current.accountId !== expected.accountId ||
+      current.controlPlaneUrl !== expected.controlPlaneUrl
+    ) {
+      throw new CloudAccountError("cloud_binding_changed", "Review the current Host account", 409);
+    }
+  }
+
   getStatus(): CloudBindingStatus {
     const row = this.readRow();
     if (!row) {
       return {
+        binding: this.guard(row),
         enabled: this.enabled,
         controlPlaneUrl: this.defaultOrigin,
         bound: false,
@@ -376,6 +414,7 @@ export class CloudAccountService {
       createdAt: row.user_created_at,
     };
     return {
+      binding: this.guard(row),
       enabled: this.enabled,
       controlPlaneUrl: row.control_plane_origin,
       bound: true,
@@ -415,6 +454,7 @@ export class CloudAccountService {
     try {
       const res = await this.fetchImpl(url, {
         ...init,
+        redirect: "error",
         signal: init.signal ? AbortSignal.any([controller.signal, init.signal]) : controller.signal,
       });
       const text = await res.text();
@@ -490,10 +530,10 @@ export class CloudAccountService {
     return parsed.data;
   }
 
-  private async ensureFreshAccessToken(origin: string): Promise<string> {
+  private async ensureFreshAccessToken(origin: string, rejectedAccess?: string): Promise<string> {
     const access = this.readAccessToken();
     const expiresAt = this.readAccessExpiresAt();
-    if (access && expiresAt > this.now() + ACCESS_REFRESH_MARGIN_MS) {
+    if (access && access !== rejectedAccess && expiresAt > this.now() + ACCESS_REFRESH_MARGIN_MS) {
       return access;
     }
     const refresh = this.readRefreshToken();
@@ -553,6 +593,9 @@ export class CloudAccountService {
     const row = this.readRow();
     if (!row || row.control_plane_origin !== origin)
       throw new CloudAccountError("not_bound", "Host account changed", 409);
+    // A rotating credential may be consumed even when delivery fails. Persist
+    // the fence first. Only the same publication as the replacement can lift it.
+    this.vault.publishWithSecrets(() => this.vault.setInternalSecret(VAULT_NS, "refreshBlocked", "1"));
     const refreshed = await this.requestJson<unknown>(`${origin}/v1/auth/token`, {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -573,7 +616,6 @@ export class CloudAccountService {
         ) ?? "rejected";
       console.warn(`[cloud] Session renewal stopped (${reason}, HTTP ${refreshed.status})`);
       this.heartbeatFailure = "sign_in";
-      this.vault.setInternalSecret(VAULT_NS, "refreshBlocked", "1");
       throw new CloudAccountError("cloud_sign_in_required", "Sign in again to resume Host updates", 401);
     }
     if (!refreshed.data) {
@@ -585,33 +627,40 @@ export class CloudAccountService {
     }
     const parsed = CloudSessionTokens.safeParse(refreshed.data);
     const sid = this.sessionId();
-    if (!parsed.success || parsed.data.user.id !== row.account_id || (sid && parsed.data.sessionId !== sid)) {
-      this.vault.setInternalSecret(VAULT_NS, "refreshBlocked", "1");
+    if (
+      !parsed.success ||
+      parsed.data.user.id !== row.account_id ||
+      parsed.data.entitlements.accountId !== row.account_id ||
+      (sid && parsed.data.sessionId !== sid)
+    ) {
       throw new CloudAccountError("invalid_response", "Invalid token refresh payload from Cloud API", 502);
     }
-    if (!this.vault.readInternalSecret(VAULT_NS, "desktopLogin")) {
-      this.vault.setInternalSecret(VAULT_NS, "desktopLogin", createHash("sha256").update(refresh).digest("hex"));
-    }
-    this.storeTokens(parsed.data.accessToken, parsed.data.refreshToken, parsed.data.expiresAt);
-    const now = this.now();
-    this.db
-      .stmt<[string, string | null, number, string, string | null, string, string, string, number]>(
-        `UPDATE cloud_binding
+    this.vault.publishWithSecrets(() => {
+      this.vault.setInternalSecret(VAULT_NS, "refreshBlocked", null);
+      if (!this.vault.readInternalSecret(VAULT_NS, "desktopLogin")) {
+        this.vault.setInternalSecret(VAULT_NS, "desktopLogin", createHash("sha256").update(refresh).digest("hex"));
+      }
+      this.storeTokens(parsed.data.accessToken, parsed.data.refreshToken, parsed.data.expiresAt);
+      const now = this.now();
+      this.db
+        .stmt<[string, string | null, number, string, string | null, string, string, string, number]>(
+          `UPDATE cloud_binding
          SET account_id = ?, email = ?, email_verified = ?, display_name = ?, avatar_url = ?,
              plan = ?, entitlements_json = ?, entitlements_jwt = ?, updated_at = ?
          WHERE slot = 1`,
-      )
-      .run(
-        parsed.data.user.id,
-        parsed.data.user.email,
-        parsed.data.user.emailVerified ? 1 : 0,
-        parsed.data.user.displayName,
-        parsed.data.user.avatarUrl,
-        parsed.data.user.plan,
-        JSON.stringify(parsed.data.entitlements),
-        parsed.data.entitlementsJwt,
-        now,
-      );
+        )
+        .run(
+          parsed.data.user.id,
+          parsed.data.user.email,
+          parsed.data.user.emailVerified ? 1 : 0,
+          parsed.data.user.displayName,
+          parsed.data.user.avatarUrl,
+          parsed.data.user.plan,
+          JSON.stringify(parsed.data.entitlements),
+          parsed.data.entitlementsJwt,
+          now,
+        );
+    });
     return parsed.data.accessToken;
   }
 
@@ -620,6 +669,8 @@ export class CloudAccountService {
    * against the Cloud Control Plane and persisting tokens strictly in `SecretVault`.
    */
   async bind(input: CloudBindRequest): Promise<CloudBindingStatus> {
+    const expected = input.expectedBinding ?? this.guard(this.readRow());
+    this.assertBinding(expected);
     const origin = this.requireControlPlaneOrigin(input.controlPlaneUrl);
     const { hostId, dataEpoch, publicKey } = this.identity.identity;
     const authHeaders = {
@@ -630,6 +681,7 @@ export class CloudAccountService {
     // 1. Fetch Ed25519 JWKS for offline entitlements & zero-QR cloud-claim verification.
     const jwksJson = await this.fetchJwksJson(origin);
 
+    this.assertBinding(expected);
     // 2. Request bind challenge nonce.
     const challengeRes = await this.requestJson<{ nonce?: string; expiresAt?: number }>(
       `${origin}/v1/hosts/challenge`,
@@ -639,6 +691,7 @@ export class CloudAccountService {
         body: JSON.stringify({ hostId }),
       },
     );
+    this.assertBinding(expected);
     if (!challengeRes.data?.nonce) {
       throw new CloudAccountError(
         challengeRes.errorCode ?? "challenge_failed",
@@ -670,6 +723,7 @@ export class CloudAccountService {
         relayEdge: this.getRelayEdge(),
       }),
     });
+    this.assertBinding(expected);
     if (!bindRes.data) {
       throw new CloudAccountError(
         bindRes.errorCode ?? "bind_failed",
@@ -679,34 +733,37 @@ export class CloudAccountService {
     }
 
     const entitlementsParsed = CloudEntitlements.safeParse(bindRes.data.entitlements ?? input.entitlements);
+    if (entitlementsParsed.success && entitlementsParsed.data.accountId !== input.user.id)
+      throw new CloudAccountError("cloud_binding_changed", "Review the current Host account", 409);
     const entitlementsJson = entitlementsParsed.success ? JSON.stringify(entitlementsParsed.data) : null;
     const entitlementsJwt =
       typeof bindRes.data.entitlementsJwt === "string" ? bindRes.data.entitlementsJwt : (input.entitlementsJwt ?? null);
 
     // 5. Persist secrets in SecretVault only; store non-secret metadata + signed JWT + JWKS in SQLite.
-    this.resetBinding();
-    this.storeTokens(input.accessToken, input.refreshToken, input.expiresAt ?? this.now() + 14 * 60_000);
-    const now = this.now();
-    this.db
-      .stmt<
-        [
-          string,
-          string,
-          string | null,
-          number,
-          string,
-          string | null,
-          string,
-          number,
-          string | null,
-          string | null,
-          string | null,
-          number,
-          number,
-          number,
-        ]
-      >(
-        `INSERT INTO cloud_binding (
+    this.vault.publishWithSecrets(() => {
+      this.resetLoginProof();
+      this.storeTokens(input.accessToken, input.refreshToken, input.expiresAt ?? this.now() + 14 * 60_000);
+      const now = this.now();
+      this.db
+        .stmt<
+          [
+            string,
+            string,
+            string | null,
+            number,
+            string,
+            string | null,
+            string,
+            number,
+            string | null,
+            string | null,
+            string | null,
+            number,
+            number,
+            number,
+          ]
+        >(
+          `INSERT INTO cloud_binding (
           slot, control_plane_origin, account_id, email, email_verified, display_name, avatar_url,
           plan, user_created_at, entitlements_json, entitlements_jwt, jwks_json, bound_at, last_heartbeat_at, updated_at
         ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -721,28 +778,29 @@ export class CloudAccountService {
           user_created_at = excluded.user_created_at,
           entitlements_json = excluded.entitlements_json,
           entitlements_jwt = excluded.entitlements_jwt,
-          jwks_json = COALESCE(excluded.jwks_json, cloud_binding.jwks_json),
+          jwks_json = excluded.jwks_json,
           bound_at = excluded.bound_at,
           last_heartbeat_at = excluded.last_heartbeat_at,
           updated_at = excluded.updated_at`,
-      )
-      .run(
-        origin,
-        input.user.id,
-        input.user.email,
-        input.user.emailVerified ? 1 : 0,
-        input.user.displayName,
-        input.user.avatarUrl,
-        input.user.plan,
-        input.user.createdAt,
-        entitlementsJson,
-        entitlementsJwt,
-        jwksJson,
-        now,
-        now,
-        now,
-      );
-
+        )
+        .run(
+          origin,
+          input.user.id,
+          input.user.email,
+          input.user.emailVerified ? 1 : 0,
+          input.user.displayName,
+          input.user.avatarUrl,
+          input.user.plan,
+          input.user.createdAt,
+          entitlementsJson,
+          entitlementsJwt,
+          jwksJson,
+          now,
+          now,
+          now,
+        );
+    });
+    this.resetBinding();
     this.lastError = null;
     this.ensureHeartbeatRunning();
     this.onEntitlementsChanged?.();
@@ -775,34 +833,35 @@ export class CloudAccountService {
     const email = input.email ?? null;
     const displayName = input.displayName?.trim() || "Managed Host";
 
-    this.resetBinding();
-    // Store single-host scoped token in Vault; explicitly clear any user session / refresh tokens.
-    this.vault.setInternalSecret(VAULT_NS, "accessToken", null);
-    this.vault.setInternalSecret(VAULT_NS, "refreshToken", null);
-    this.vault.setInternalSecret(VAULT_NS, "accessExpiresAt", null);
-    this.vault.setInternalSecret(VAULT_NS, "hostToken", hostToken);
+    this.vault.publishWithSecrets(() => {
+      this.resetLoginProof();
+      // Store single-host scoped token in Vault; explicitly clear any user session / refresh tokens.
+      this.vault.setInternalSecret(VAULT_NS, "accessToken", null);
+      this.vault.setInternalSecret(VAULT_NS, "refreshToken", null);
+      this.vault.setInternalSecret(VAULT_NS, "accessExpiresAt", null);
+      this.vault.setInternalSecret(VAULT_NS, "hostToken", hostToken);
 
-    const now = this.now();
-    this.db
-      .stmt<
-        [
-          string,
-          string,
-          string | null,
-          number,
-          string,
-          string | null,
-          string,
-          number,
-          string | null,
-          string | null,
-          string,
-          number,
-          number | null,
-          number,
-        ]
-      >(
-        `INSERT INTO cloud_binding (
+      const now = this.now();
+      this.db
+        .stmt<
+          [
+            string,
+            string,
+            string | null,
+            number,
+            string,
+            string | null,
+            string,
+            number,
+            string | null,
+            string | null,
+            string,
+            number,
+            number | null,
+            number,
+          ]
+        >(
+          `INSERT INTO cloud_binding (
           slot, control_plane_origin, account_id, email, email_verified, display_name, avatar_url,
           plan, user_created_at, entitlements_json, entitlements_jwt, jwks_json, bound_at, last_heartbeat_at, updated_at
         ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -821,24 +880,25 @@ export class CloudAccountService {
           bound_at = excluded.bound_at,
           last_heartbeat_at = excluded.last_heartbeat_at,
           updated_at = excluded.updated_at`,
-      )
-      .run(
-        origin,
-        accountId,
-        email,
-        email ? 1 : 0,
-        displayName,
-        null,
-        plan,
-        now,
-        entitlementsJson,
-        entitlementsJwt,
-        input.jwksJson,
-        now,
-        null,
-        now,
-      );
-
+        )
+        .run(
+          origin,
+          accountId,
+          email,
+          email ? 1 : 0,
+          displayName,
+          null,
+          plan,
+          now,
+          entitlementsJson,
+          entitlementsJwt,
+          input.jwksJson,
+          now,
+          null,
+          now,
+        );
+    });
+    this.resetBinding();
     this.lastError = null;
     this.ensureHeartbeatRunning();
     this.onEntitlementsChanged?.();
@@ -846,6 +906,7 @@ export class CloudAccountService {
   }
 
   async startDeviceAuth(): Promise<CloudDeviceFlowStart> {
+    const binding = this.guard(this.readRow());
     const origin = this.requireControlPlaneOrigin();
     const res = await this.requestJson<unknown>(`${origin}/v1/auth/device/start`, {
       method: "POST",
@@ -859,23 +920,44 @@ export class CloudAccountService {
         502,
       );
     }
+    this.assertBinding(binding);
     const parsed = CloudDeviceFlowStart.safeParse(res.data);
     if (!parsed.success) {
       throw new CloudAccountError("invalid_response", "Unexpected device authorization start response", 502);
     }
+    const now = this.now();
+    for (const [key, flow] of this.deviceLogins) {
+      if (flow.expiresAt <= now || this.deviceLogins.size >= 32) this.deviceLogins.delete(key);
+    }
+    this.deviceLogins.set(createHash("sha256").update(parsed.data.deviceCode).digest("hex"), {
+      binding,
+      expiresAt: now + parsed.data.expiresIn * 1000,
+    });
     return parsed.data;
   }
 
   async pollDeviceAuth(deviceCode: string): Promise<{ poll: CloudDeviceFlowPollResult; status: CloudBindingStatus }> {
     const origin = this.requireControlPlaneOrigin();
+    const id = createHash("sha256").update(deviceCode).digest("hex");
+    const flow = this.deviceLogins.get(id);
+    if (!flow || flow.expiresAt <= this.now()) {
+      this.deviceLogins.delete(id);
+      return { poll: { status: "expired" }, status: this.getStatus() };
+    }
+    const expectedBinding = flow.binding;
+    this.assertBinding(expectedBinding);
     const res = await this.requestJson<Record<string, unknown>>(`${origin}/v1/auth/device/poll`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ deviceCode }),
     });
+    this.assertBinding(expectedBinding);
     if (res.status === 202 || res.data?.status === "pending") {
       return { poll: { status: "pending" }, status: this.getStatus() };
     }
+    if (this.deviceLogins.get(id) !== flow || flow.expiresAt <= this.now())
+      return { poll: { status: "expired" }, status: this.getStatus() };
+    if (res.data?.status === "approved" || res.status === 403 || res.status === 400) this.deviceLogins.delete(id);
     if (res.status === 403 || res.errorCode === "access_denied") {
       return { poll: { status: "denied" }, status: this.getStatus() };
     }
@@ -894,6 +976,7 @@ export class CloudAccountService {
       throw new CloudAccountError("invalid_response", "Approved device session payload was malformed", 502);
     }
     const status = await this.bind({
+      expectedBinding,
       controlPlaneUrl: origin,
       accessToken: sessionParsed.data.accessToken,
       refreshToken: sessionParsed.data.refreshToken,
@@ -913,15 +996,40 @@ export class CloudAccountService {
     const origin = row.control_plane_origin;
     const generation = this.bindingGeneration;
     const jwksJson = await this.fetchJwksJson(origin);
-    if (generation !== this.bindingGeneration) return this.getStatus();
+    if (generation !== this.bindingGeneration)
+      throw new CloudAccountError("cloud_binding_changed", "Review the current Host account", 409);
     if (jwksJson) {
       this.db
         .stmt<[string, number]>("UPDATE cloud_binding SET jwks_json = ?, updated_at = ? WHERE slot = 1")
         .run(jwksJson, this.now());
     }
     await this.sendHeartbeat(true);
+    if (generation !== this.bindingGeneration)
+      throw new CloudAccountError("cloud_binding_changed", "Review the current Host account", 409);
     this.onEntitlementsChanged?.();
     return this.getStatus();
+  }
+
+  meshClaimStorage(expected: CloudBindingGuard) {
+    this.assertBinding(expected);
+    if (!expected.accountId || !expected.controlPlaneUrl)
+      throw new CloudAccountError("not_bound", "Host account changed", 409);
+    const assertCurrent = () => this.assertBinding(expected);
+    const read = () => {
+      assertCurrent();
+      const raw = this.vault.readInternalSecret(VAULT_NS, "pendingMeshClaims");
+      return raw ? PendingCloudClaim.array().max(32).parse(JSON.parse(raw)) : [];
+    };
+    return {
+      owner: { accountId: expected.accountId, controlPlaneUrl: expected.controlPlaneUrl, assertCurrent },
+      read,
+      update: async (change: (claims: PendingCloudClaim[]) => PendingCloudClaim[]) => {
+        this.vault.publishWithSecrets(() => {
+          const claims = PendingCloudClaim.array().max(32).parse(change(read()));
+          this.vault.setInternalSecret(VAULT_NS, "pendingMeshClaims", claims.length ? JSON.stringify(claims) : null);
+        });
+      },
+    };
   }
 
   async getFreshAccessToken(): Promise<string> {
@@ -932,17 +1040,20 @@ export class CloudAccountService {
     return this.ensureFreshAccessToken(row.control_plane_origin);
   }
 
-  async listHosts(): Promise<CloudHostDirectoryEntry[]> {
+  async listHosts(expected = this.guard(this.readRow())): Promise<CloudHostDirectoryEntry[]> {
+    this.assertBinding(expected);
     const row = this.readRow();
     if (!row) {
       throw new CloudAccountError("not_bound", "Host is not bound to a Ramulus Account", 401);
     }
     const origin = row.control_plane_origin;
     const accessToken = await this.ensureFreshAccessToken(origin);
+    this.assertBinding(expected);
     const res = await this.requestJson<{ hosts?: unknown[] }>(`${origin}/v1/hosts`, {
       method: "GET",
       headers: { authorization: `Bearer ${accessToken}` },
     });
+    this.assertBinding(expected);
     if (!res.data || !Array.isArray(res.data.hosts)) {
       throw new CloudAccountError(
         res.errorCode ?? "hosts_fetch_failed",
@@ -958,27 +1069,34 @@ export class CloudAccountService {
     return out;
   }
 
-  async unbind(options?: { revokeRemote?: boolean | undefined }): Promise<CloudBindingStatus> {
+  async unbind(options?: CloudUnbindRequest): Promise<CloudBindingStatus> {
     const row = this.readRow();
-    this.stopTimers();
+    const expected = options?.expectedBinding ?? this.guard(row);
+    this.assertBinding(expected);
+    let remoteRevocation: CloudBindingStatus["remoteRevocation"] = "skipped";
     if (row && options?.revokeRemote !== false) {
+      remoteRevocation = "unknown";
       try {
         const token = await this.ensureFreshAccessToken(row.control_plane_origin);
-        await this.requestJson(
-          `${row.control_plane_origin}/v1/hosts/${encodeURIComponent(this.identity.identity.hostId)}`,
-          {
-            method: "DELETE",
-            headers: { authorization: `Bearer ${token}` },
-          },
+        this.assertBinding(expected);
+        const res = await this.requestJson(
+          `${row.control_plane_origin}/v1/hosts/${encodeURIComponent(expected.hostId)}`,
+          { method: "DELETE", headers: { authorization: `Bearer ${token}` } },
         );
+        if (res.status >= 200 && res.status < 300) remoteRevocation = "confirmed";
       } catch {
-        // Best-effort remote cleanup: local unbind must always succeed even offline.
+        // Offline local unbind is allowed, but it cannot report a remote revocation.
       }
     }
-    this.clearTokens();
-    this.db.stmt("DELETE FROM cloud_binding WHERE slot = 1").run();
+    this.assertBinding(expected);
+    this.vault.publishWithSecrets(() => {
+      this.clearTokens();
+      this.db.stmt("DELETE FROM cloud_binding WHERE slot = 1").run();
+    });
+    this.resetBinding();
+    this.stopTimers();
     this.lastError = null;
-    return this.getStatus();
+    return { ...this.getStatus(), remoteRevocation };
   }
 
   /**
@@ -998,11 +1116,13 @@ export class CloudAccountService {
         message: "This Host is not bound to a Ramulus Account",
       };
     }
+    const expected = this.guard(row);
     let jwks = parseJwks(row.jwks_json);
     let check =
       jwks.length > 0 ? verifyEdDsaJwtWithJwks(accessToken, jwks) : { valid: false as const, unknownKid: true };
     if (!check.valid && check.unknownKid) {
       const refreshedJwks = await this.fetchJwksJson(row.control_plane_origin);
+      this.assertBinding(expected);
       if (refreshedJwks) {
         this.db
           .stmt<[string, number]>("UPDATE cloud_binding SET jwks_json = ?, updated_at = ? WHERE slot = 1")
@@ -1059,31 +1179,52 @@ export class CloudAccountService {
     const row = this.readRow();
     if (!row) return false;
     try {
+      const cached = this.readAccessToken();
       const token = await this.ensureFreshAccessToken(row.control_plane_origin);
       if (stale()) return false;
-      phase = "directory";
-      const telemetry = this.getTelemetry();
-      const res = await this.requestJson<{ ok?: boolean; lastSeenAt?: number }>(
-        `${row.control_plane_origin}/v1/hosts/${encodeURIComponent(this.identity.identity.hostId)}/heartbeat`,
-        {
-          method: "POST",
-          headers: {
-            authorization: `Bearer ${token}`,
-            "content-type": "application/json",
+      const post = (access: string) => {
+        phase = "directory";
+        const telemetry = this.getTelemetry();
+        return this.requestJson<{ ok?: boolean; lastSeenAt?: number }>(
+          `${row.control_plane_origin}/v1/hosts/${encodeURIComponent(this.identity.identity.hostId)}/heartbeat`,
+          {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${access}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({
+              name: this.hostName,
+              version: this.hostVersion,
+              dataEpoch: this.identity.identity.dataEpoch,
+              routes: this.getRoutes(),
+              relayEdge: this.getRelayEdge(),
+              online,
+              activeAgentCount: telemetry.activeAgentCount,
+              pendingApprovalCount: telemetry.pendingApprovalCount,
+            }),
           },
-          body: JSON.stringify({
-            name: this.hostName,
-            version: this.hostVersion,
-            dataEpoch: this.identity.identity.dataEpoch,
-            routes: this.getRoutes(),
-            relayEdge: this.getRelayEdge(),
-            online,
-            activeAgentCount: telemetry.activeAgentCount,
-            pendingApprovalCount: telemetry.pendingApprovalCount,
-          }),
-        },
-      );
+        );
+      };
+      let res = await post(token);
       if (stale()) return false;
+      // A directory can reject an access token before its local expiry. Reuse
+      // any concurrent rotation. Never refresh a fresh rejection in a loop.
+      if (
+        online &&
+        res.status === 401 &&
+        token === cached &&
+        previousFailure !== "sign_in" &&
+        this.readRefreshToken()
+      ) {
+        phase = "session";
+        const renewed = await this.ensureFreshAccessToken(row.control_plane_origin, token);
+        if (stale()) return false;
+        if (renewed !== token) {
+          res = await post(renewed);
+          if (stale()) return false;
+        }
+      }
       if (res.data?.ok) {
         if (previousFailure) console.info("[cloud] Host heartbeat recovered");
         this.heartbeatFailure = undefined;
@@ -1220,7 +1361,9 @@ export class CloudAccountService {
       if (oldest !== undefined) this.pushCooldowns.delete(oldest);
     }
     try {
+      const expected = this.guard(row);
       const token = await this.ensureFreshAccessToken(row.control_plane_origin);
+      this.assertBinding(expected);
       const res = await this.requestJson<{ ok?: boolean }>(`${row.control_plane_origin}/v1/push/notify`, {
         method: "POST",
         headers: {
@@ -1296,10 +1439,15 @@ export class CloudAccountService {
   }
 
   /** Toggles Cloud Peer Mesh discovery opt-in for this Host in the user's Ramulus Account Host Directory. */
-  async setMeshOptIn(meshOptIn: boolean): Promise<{ ok: boolean; hostId: string; meshOptIn: boolean }> {
+  async setMeshOptIn(
+    meshOptIn: boolean,
+    expected = this.guard(this.readRow()),
+  ): Promise<{ ok: boolean; hostId: string; meshOptIn: boolean }> {
     const row = this.readRow();
     if (!row) throw new CloudAccountError("not_bound", "Host is not bound to a Ramulus Account", 400);
+    this.assertBinding(expected);
     const token = await this.ensureFreshAccessToken(row.control_plane_origin);
+    this.assertBinding(expected);
     const hostId = this.identity.identity.hostId;
     const res = await this.requestJson<{ ok: boolean; hostId: string; meshOptIn: boolean }>(
       `${row.control_plane_origin}/v1/hosts/${encodeURIComponent(hostId)}/mesh`,
@@ -1312,6 +1460,7 @@ export class CloudAccountService {
         body: JSON.stringify({ meshOptIn }),
       },
     );
+    this.assertBinding(expected);
     if (!res.data) {
       throw new CloudAccountError(
         res.errorCode ?? "cloud_error",

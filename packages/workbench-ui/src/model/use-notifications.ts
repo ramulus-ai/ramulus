@@ -6,7 +6,6 @@
 // - Syncs per-device push preferences (`mutedKinds`, `mutedEvents`, `locale`, `dndUntil`, `quietHours`)
 // - Auto-dismisses OS banners and auto-marks notifications read when viewing the target in foreground
 import {
-  type CompanionSummary,
   isActiveNotification,
   isNotificationSuppressedByDnd,
   isUnreadNotification,
@@ -282,7 +281,7 @@ export function useAgentNotifications(
   platform: WorkbenchPlatform,
   ui: UiStore,
   onOpenAgent: (agentId: string, hostId?: string) => void,
-  onOpenCompanion?: (companion: CompanionSummary | { companionId?: string; hostId?: string }) => void,
+  onOpenCompanion?: (target: NotificationOpenTarget) => void,
   onOpenPlans?: (scheduleId?: string) => void,
   onOpenHost?: (hostId?: string) => void,
   onOpenUri?: (url: string) => void,
@@ -294,6 +293,7 @@ export function useAgentNotifications(
   const hostSources = useHostTree((s) => s.hostSources);
   const host = useHostTree((s) => s.host);
   const connection = useHostTree((s) => s.connection);
+  const silentPause = useHostTree((s) => Boolean(s.silentReconnectGrace));
   const localePref = useUi((s) => s.prefs.locale);
   const locale = useResolvedLocale(localePref);
   const notifPrefs = useUi((s) => s.prefs.notifications);
@@ -328,10 +328,7 @@ export function useAgentNotifications(
     }
     if (target.agentId) onOpenRef.current(target.agentId, target.hostId);
     else if (target.companionId) {
-      onOpenCompanionRef.current?.({
-        companionId: target.companionId,
-        ...(target.hostId ? { hostId: target.hostId } : {}),
-      });
+      onOpenCompanionRef.current?.(target);
     } else if (target.scheduleId) onOpenPlansRef.current?.(target.scheduleId);
     else if (target.deepLink && onOpenUriRef.current) onOpenUriRef.current(target.deepLink);
     else if (target.hostId) onOpenHostRef.current?.(target.hostId);
@@ -589,11 +586,18 @@ export function useAgentNotifications(
   }, []);
 
   useEffect(() => {
-    const entries: { key: string; name: string; status: string }[] =
+    const entries =
       hostSources && hostSources.length > 0
-        ? hostSources.filter((s) => s.enabled).map((s) => ({ key: s.key, name: s.name || s.key, status: s.connection }))
+        ? hostSources
+            .filter((s) => s.enabled)
+            .map((s) => ({
+              key: s.key,
+              name: s.name || s.key,
+              status: s.connection,
+              silentPause: s.silentReconnectGrace,
+            }))
         : host
-          ? [{ key: host.id, name: host.name || "Ramulus", status: connection }]
+          ? [{ key: host.id, name: host.name || "Ramulus", status: connection, silentPause }]
           : [];
 
     const prev = prevHostConnRef.current;
@@ -662,7 +666,17 @@ export function useAgentNotifications(
         continue;
       }
       if (!notifPrefs.enabled || !notifPrefs.onHostAlert) continue;
-      if (oldStatus !== "live") continue;
+      if (!oldStatus || oldStatus === "unauthorized") continue;
+
+      // A hidden socket can close with a transport error before the OS
+      // suspends the app. Wait for the SDK's visible recovery window.
+      if (entry.silentPause && entry.status !== "unauthorized") {
+        const pending = timers.get(entry.key);
+        if (pending) clearTimeout(pending);
+        timers.delete(entry.key);
+        if (oldStatus === "live" || pending) next.set(entry.key, "live");
+        continue;
+      }
 
       if (entry.status === "unauthorized") {
         const pending = timers.get(entry.key);
@@ -674,7 +688,7 @@ export function useAgentNotifications(
         continue;
       }
 
-      if (entry.status === "reconnecting" && !timers.has(entry.key)) {
+      if (oldStatus === "live" && entry.status === "reconnecting" && !timers.has(entry.key)) {
         const entrySnapshot = { ...entry };
         const timer = setTimeout(() => {
           timers.delete(entrySnapshot.key);
@@ -686,5 +700,5 @@ export function useAgentNotifications(
         timers.set(entry.key, timer);
       }
     }
-  }, [connection, host, hostSources, notifPrefs, platform, t]);
+  }, [connection, host, hostSources, notifPrefs, platform, silentPause, t]);
 }

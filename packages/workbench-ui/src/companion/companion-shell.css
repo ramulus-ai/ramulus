@@ -7,8 +7,6 @@
 .companion-tab-av {
   display: inline-grid;
   place-items: center;
-  width: 18px;
-  height: 18px;
   flex: none;
 }
 
@@ -28,17 +26,6 @@
 .companion-activity-word .shine {
   margin-inline: auto;
   color: color-mix(in oklab, var(--text) 78%, var(--secondary));
-}
-@media (prefers-reduced-motion: no-preference) {
-  .companion-activity-word {
-    animation: companion-activity-in var(--motion-surface) var(--ease-standard);
-  }
-}
-@keyframes companion-activity-in {
-  from {
-    opacity: 0.7;
-    transform: translateY(2px);
-  }
 }
 .companion-activity-label[data-tone="attention"] .companion-activity-word {
   color: var(--status-attention);
@@ -78,7 +65,15 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  animation: companion-whisper-in 240ms var(--ease-spring);
+  transform-origin: 50% 0;
+  transition:
+    opacity var(--motion-feedback) var(--ease-standard),
+    transform var(--motion-overlay) var(--ease-spring);
+
+  @starting-style {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.9);
+  }
 }
 
 .companion-pat-bubble.is-floating {
@@ -89,15 +84,10 @@
   z-index: var(--z-popover);
 }
 
-@keyframes companion-whisper-in {
-  from {
-    opacity: 0;
-    transform: translateY(6px) scale(0.92);
-  }
-  to {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-  }
+.companion-pat-bubble[data-state="closing"] {
+  opacity: 0;
+  transform: translateY(-3px) scale(0.95);
+  transition-duration: var(--motion-feedback);
 }
 
 /* ── 2. Unified Status Word + Dot ─────────────────────────────────────────── */
@@ -221,6 +211,53 @@
   padding-top: 4px;
 }
 
+.sbb .companion-list {
+  position: relative;
+  isolation: isolate;
+}
+
+/* Only the highlight moves. Keep type, live badges and hit targets at
+   their final geometry, including when crossing the portrait shelf. */
+.companion-selection {
+  position: absolute;
+  pointer-events: none;
+  z-index: -1;
+  top: 0;
+  left: 0;
+  transform-origin: top left;
+  width: var(--tw, 0px);
+  height: var(--th, 0px);
+  transform: translate3d(var(--tx, 0px), var(--ty, 0px), 0);
+  border-radius: var(--radius-control);
+  border: 1px solid transparent;
+  visibility: hidden;
+}
+
+.companion-selection[data-ready] {
+  visibility: visible;
+}
+
+/* The sidebar body already supplies the top inset expected by a leading
+   filter. Keep the portrait shelf's own inset when the filter is absent. */
+.companion-list:has(> .sb-filter.lead) {
+  padding-top: 0;
+}
+
+/* Follow the first tab row's center without scaling the sidebar controls.
+   Include the pane rim and the minimum row occupied by the tab actions. */
+.companion-list > .sb-filter.lead {
+  --filter-h: var(--tab-h);
+  --companion-tab-row: calc(var(--base-workspace-header-h) * var(--stage-scale, 1) + 1px);
+  --workspace-header-height: max(42px, var(--companion-tab-row));
+}
+
+/* Match .grp[data-multi] .tabs: the pane gap and rim consume 7px of the
+   header, but the scaled tab still needs both insets and the two hairlines. */
+.app[data-stage-split] .companion-list > .sb-filter.lead {
+  --companion-tab-content: calc(var(--tab-h) * var(--stage-scale, 1) + 2 * var(--space-1) + 2px);
+  --workspace-header-height: max(42px, var(--companion-tab-content), var(--companion-tab-row) - 7px);
+}
+
 .companion-star-svg {
   display: block;
   flex: none;
@@ -246,9 +283,10 @@
   padding-inline: 0;
 }
 
-/* The portrait carries the motion. Keep the status word and badge still. */
+/* The portrait and status text already show the Companion's state. */
 .companion-list .companion-work-dots,
-.companion-list .companion-status[data-tone="working"] .companion-status-dot::after {
+.companion-list :is(.companion-row-status, .companion-pin-status) .companion-status-dot,
+.companion-list .companion-pin-face .companion-wait-badge {
   display: none;
 }
 
@@ -311,7 +349,9 @@
   transform: scale(0.965);
 }
 
-.companion-pin-tile[aria-current="page"] {
+.companion-list:not([data-thumb-ready]) .companion-pin-tile[aria-current="page"],
+.companion-selection[data-pinned] {
+  border-radius: var(--radius-card);
   border-color: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 30%, var(--chrome-border));
   background:
     radial-gradient(
@@ -592,6 +632,24 @@
   place-items: center;
 }
 
+/* Acknowledge selection on the portrait alone. Leave the unread count,
+   status and pin in place, including while the list is reordering. */
+@media (prefers-reduced-motion: no-preference) {
+  .companion-list
+    [aria-current="page"]
+    :is(.companion-row-av, .companion-pin-face)
+    > .companion-avatar:not([data-temperament="still"]) {
+    animation: companion-select var(--motion-sheet) var(--ease-standard);
+  }
+}
+
+@keyframes companion-select {
+  38% {
+    scale: 1.07;
+    rotate: -5deg;
+  }
+}
+
 /* Keep actions on the same selection surface. Reserve their space only while exposed. */
 .companion-row-acts {
   position: absolute;
@@ -701,15 +759,23 @@
   min-height: 44px;
 }
 
-.sbb .row.companion-row[aria-current="page"] {
+.sbb .companion-list:not([data-thumb-ready]) .row.companion-row[aria-current="page"],
+.companion-selection:not([data-pinned]) {
   background: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 10%, var(--chrome-card));
   border-color: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 20%, var(--chrome-border));
   box-shadow: var(--chrome-selection-shadow);
 }
 
-:root[data-appearance="dark"] .sbb .row.companion-row[aria-current="page"] {
+:root[data-appearance="dark"] .sbb .companion-list:not([data-thumb-ready]) .row.companion-row[aria-current="page"],
+:root[data-appearance="dark"] .companion-selection:not([data-pinned]) {
   background: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 15%, var(--chrome-card));
   border-color: color-mix(in oklab, var(--companion-tint, var(--brand-accent)) 24%, var(--chrome-border));
+}
+
+.sbb .companion-list[data-thumb-ready] :is(.companion-pin-tile, .row.companion-row)[aria-current="page"] {
+  background: transparent;
+  box-shadow: none;
+  border-color: transparent;
 }
 
 .sbb .row.companion-row:active {
@@ -1165,9 +1231,6 @@
   .companion-studio-summary .companion-studio-badges {
     margin: 0;
   }
-  .companion-studio-summary .companion-studio-desc {
-    margin-top: 8px;
-  }
   .companion-studio-hero .companion-motion-row .seg {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1199,13 +1262,41 @@
   .companion-inline-name span {
     flex: none;
   }
-  .companion-studio-layout[data-custom] .companion-studio-identity {
-    display: none;
-  }
   .companion-studio-hero .companion-motion-row .seg {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+}
+
+/* Keep the portrait and file picker together even in a short tablet pane. */
+.companion-studio-layout[data-custom] .companion-studio-hero {
+  grid-template-columns: minmax(0, 1fr);
+  padding: 10px;
+}
+
+@container studio (min-width: 540px) and (max-width: 807px) {
+  .companion-studio-layout[data-custom] {
+    grid-template-columns: minmax(176px, 30%) minmax(0, 1fr);
+    gap: 12px;
+  }
+}
+
+.companion-studio-layout[data-custom] .companion-studio-stage {
+  padding: 12px 6px 6px;
+  gap: 6px;
+}
+
+.companion-studio-layout[data-custom] .companion-studio-stage > .rm-disc {
+  position: relative;
+  text-align: center;
+}
+
+.companion-studio-layout[data-custom] :is(.companion-studio-stage, .companion-custom-bar) > .rm-disc {
+  width: 100%;
+}
+
+.companion-studio-layout[data-custom] .companion-studio-stage > .rm-disc > .rm-disc-sum {
+  margin-inline-start: 0;
 }
 
 /* Look Studio */
@@ -1370,12 +1461,6 @@
   flex: none;
 }
 
-.companion-studio-desc {
-  font-size: var(--text-meta);
-  line-height: 1.55;
-  color: var(--secondary);
-}
-
 .companion-inline-name {
   display: flex;
   flex-direction: column;
@@ -1418,6 +1503,67 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
+}
+
+.companion-work-avatar {
+  position: relative;
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+}
+
+/* The adjacent status text already describes these tasks. */
+:is(.companion-orow-main, .companion-matter-item-head) .companion-work-avatar[data-status]::after {
+  content: none;
+}
+
+.companion-work-avatar .companion-work-dots {
+  display: none;
+}
+
+.companion-work-avatar[data-status="running"] {
+  --work-dot: var(--status-running);
+}
+.companion-work-avatar:is([data-status="blocked"], [data-status="queued"], [data-status="unreported"]) {
+  --work-dot: var(--status-attention);
+}
+.companion-work-avatar[data-status="failed"] {
+  --work-dot: var(--status-error);
+}
+.companion-work-avatar::after,
+.companion-work-done {
+  position: absolute;
+  inset-inline-end: 0;
+  bottom: 0;
+  border-radius: var(--radius-round);
+  box-shadow: 0 0 0 1.5px var(--surface);
+}
+.companion-work-avatar:is(
+  [data-status="running"],
+  [data-status="blocked"],
+  [data-status="queued"],
+  [data-status="unreported"],
+  [data-status="failed"]
+)::after {
+  content: "";
+  inset-inline-end: 2px;
+  bottom: 3px;
+  width: 7px;
+  height: 7px;
+  background: var(--work-dot);
+}
+.companion-work-done {
+  display: grid;
+  place-items: center;
+  width: 12px;
+  height: 12px;
+  background: var(--status-accepted);
+  color: var(--surface);
+}
+.companion-work-done .i {
+  width: 10px;
+  height: 10px;
+  stroke-width: 3;
 }
 
 .companion-section-head {
@@ -1692,49 +1838,6 @@
   color: var(--secondary);
 }
 
-.companion-upload-card {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 14px;
-  padding: 16px;
-  border-radius: var(--radius-card);
-  border: 1.5px dashed var(--border);
-  background: var(--inset);
-}
-
-.companion-upload-preview {
-  width: 68px;
-  height: 68px;
-  border-radius: var(--radius-control);
-  background: var(--raised);
-  display: grid;
-  place-items: center;
-  flex: none;
-}
-
-.companion-upload-copy {
-  flex: 1 1 200px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.companion-upload-copy b {
-  font-size: var(--text-meta);
-}
-
-.companion-upload-copy span {
-  font-size: var(--text-caption);
-  color: var(--secondary);
-}
-
-.companion-upload-acts {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-}
-
 /* ── 5b. Look Studio Motion Row, Fine-Tune & Custom Avatar Workshop ─────────── */
 .companion-motion-row {
   display: flex;
@@ -1907,7 +2010,9 @@
   align-self: end;
 }
 .companion-portrait-panel .companion-custom-actions {
-  padding-top: 12px;
+  flex-wrap: wrap;
+  padding-top: 0;
+  border: 0;
 }
 .companion-portrait-panel .companion-dropzone.has-image {
   flex-wrap: nowrap;
@@ -1989,6 +2094,10 @@
   }
   .companion-gaze-pair .companion-gaze-map img {
     max-height: 164px;
+  }
+  .companion-portrait-panel .companion-custom-actions .btn.primary {
+    flex: 1 1 auto;
+    width: auto;
   }
   .companion-custom-actions .btn.primary {
     width: 100%;
@@ -2671,71 +2780,24 @@
 }
 
 .companion-capabilities-page {
+  container-type: inline-size;
   max-width: 860px;
 }
 
-.companion-capabilities-path {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  width: fit-content;
-  max-width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--hairline);
-  border-radius: var(--radius-pill);
-  background: color-mix(in oklab, var(--text) 3%, var(--surface));
-  color: var(--secondary);
-  font-size: var(--text-caption);
-}
-
-.companion-capabilities-path > .i {
-  color: var(--tertiary);
-  flex: none;
-}
-
-.companion-capabilities-path button,
-.companion-capabilities-path .is-current {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  min-width: 0;
-  white-space: nowrap;
-}
-
-.companion-capabilities-path button {
-  border: 0;
+.companion-capabilities-page .companion-cfg-section {
   padding: 0;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-  transition: color var(--motion-feedback) var(--ease-standard);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
-@media (hover: hover) and (pointer: fine) {
-  .companion-capabilities-path button:hover {
-    color: var(--text);
-  }
+.companion-capabilities-page .companion-page-head {
+  align-items: center;
 }
 
-.companion-capabilities-path button:focus-visible {
-  border-radius: var(--radius-pill);
-  outline: none;
-  box-shadow: var(--focus-glow);
-}
-
-.companion-capabilities-path .is-current {
-  color: var(--text);
-  font-weight: var(--weight-semibold);
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.companion-capability-section-sub {
-  display: block;
-  margin-top: 3px;
-  color: var(--secondary);
-  font-size: var(--text-caption);
-  font-weight: 400;
+.companion-capabilities-page .companion-page-head h1 {
+  font-size: var(--text-heading);
+  overflow-wrap: anywhere;
 }
 
 .companion-capability-list {
@@ -2745,7 +2807,7 @@
 
 .companion-capability-item {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
   align-items: center;
   gap: 11px;
   min-height: 62px;
@@ -2759,8 +2821,7 @@
 }
 
 .companion-capability-item[data-enabled="true"] {
-  border-color: color-mix(in oklab, var(--brand-accent) 28%, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
+  background: var(--chrome-well);
 }
 
 .companion-capability-item-copy {
@@ -2802,7 +2863,7 @@
   text-align: center;
 }
 
-.companion-capability-empty .i {
+.companion-capability-empty > .i {
   color: var(--brand-accent);
 }
 
@@ -2810,7 +2871,7 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
 }
 
-@media (max-width: 720px) {
+@container (max-width: 600px) {
   .companion-capability-item {
     grid-template-columns: auto minmax(0, 1fr) auto;
   }
@@ -3820,7 +3881,6 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .companion-pat-bubble,
   .companion-status-dot.is-live::after,
   .companion-pin-corner-star,
   .companion-doc,
@@ -3829,6 +3889,7 @@
   .companion-studio-spotlight {
     animation: none;
   }
+  .companion-pat-bubble,
   .companion-pin-tile,
   .companion-pin-face,
   .companion-pin-act,

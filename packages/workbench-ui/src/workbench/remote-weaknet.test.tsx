@@ -1,5 +1,5 @@
 import { CommandOutcomeUnknownError, createHostStore, HostRequestError, type HostSourceSummary } from "@ramulus/client";
-import type { Agent, AttachmentRef, FileContent, GraphDag, Item, Turn } from "@ramulus/core";
+import type { Agent, AttachmentRef, FileContent, FileEntry, GraphDag, Item, Turn } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect, useState } from "react";
@@ -9,7 +9,7 @@ import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import { webPlatform } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
-import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
+import { FormTierContext, ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
@@ -17,14 +17,17 @@ import { DiffView } from "./DiffView.tsx";
 import { FileView } from "./FileView.tsx";
 import { GraphView } from "./GraphView.tsx";
 import { HostChip } from "./HostChip.tsx";
+import { ToolCallHoverPeek } from "./HoverPeeks.tsx";
 import { workbenchDest } from "./index.tsx";
 import { buildEntries } from "./model/entries.ts";
 import { notifyWorkspaceFilesChanged } from "./model/file-sessions.ts";
 import { FilesPanel } from "./Right.tsx";
 import { ImageLightboxProvider, type LightboxImageItem, useImageLightbox } from "./rich/ImageLightbox.tsx";
-import { InlineImage } from "./rich/InlineImage.tsx";
+import { ImageGallery, InlineImage } from "./rich/InlineImage.tsx";
+import { adjacentImagePrefetch } from "./rich/image-policy.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView } from "./Thread.tsx";
 import { useAuthorizedSubmission, useDraftSubmission } from "./use-draft-submission.ts";
+import { LIVE_MIN_DWELL_MS } from "./use-settled-activity.ts";
 import {
   computeSmoothStreamCps,
   STREAM_MAX_CPS,
@@ -227,6 +230,25 @@ describe("Pillar 1 — HostChip & optimistic steer entries", () => {
     expect(container.querySelector(".host-chip")?.textContent).toContain("Studio Desk");
     expect(container.querySelector(".host-chip")?.textContent).not.toContain("Mac Studio");
 
+    const mobileLabel = (source: HostSourceSummary) => (
+      <I18nProvider i18n={testI18n}>
+        <FormTierContext.Provider value="mobile">
+          <HostChip source={source} compact showLocal onRetry={onRetry} />
+        </FormTierContext.Provider>
+      </I18nProvider>
+    );
+    rerender(mobileLabel(remoteLive));
+    const label = container.querySelector(".mob-host-label");
+    expect(label?.getAttribute("title")).toContain("42ms");
+    rerender(mobileLabel({ ...remoteLive, connection: "reconnecting", silentReconnectGrace: true }));
+    expect(container.querySelector(".mob-host-label")).toBe(label);
+    expect(label?.getAttribute("data-conn")).toBe("reconnecting");
+    expect(container.querySelector("button")).toBeNull();
+    rerender(mobileLabel(localLive));
+    expect(container.querySelector('.mob-host-label [data-ic="home"]')).toBeTruthy();
+    rerender(mobileLabel({ ...remoteLive, connection: "reconnecting" }));
+    expect(screen.getByRole("button", { name: /Retry connection/i })).toBeTruthy();
+
     // Offline remote source shows Retry button invoking onRetry
     rerender(
       <I18nProvider i18n={testI18n}>
@@ -299,6 +321,42 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       ...overrides,
     };
   }
+
+  it("keeps the same status row through a short drop and a sustained reconnect", () => {
+    vi.useFakeTimers();
+    const entries = buildEntries([makeTurn({ id: "running", status: "running", endedAt: null })], []);
+    const actions = makeActions();
+    let setReconnecting!: (active: boolean) => void;
+    const freshIds = new Set<string>();
+    function Status() {
+      const [reconnecting, update] = useState(false);
+      setReconnecting = update;
+      return (
+        <ThreadView entries={entries} actions={actions} meta={{ ...emptyMeta, reconnecting }} freshIds={freshIds} />
+      );
+    }
+    const { container } = render(
+      <Harness>
+        <Status />
+      </Harness>,
+    );
+    const row = container.querySelector(".live")!;
+    const priorLabel = row.getAttribute("aria-label");
+    act(() => setReconnecting(true));
+    act(() => vi.advanceTimersByTime(LIVE_MIN_DWELL_MS - 1));
+    expect(row.getAttribute("aria-label")).toBe(priorLabel);
+    act(() => setReconnecting(false));
+    act(() => vi.advanceTimersByTime(100));
+    expect(row.getAttribute("aria-label")).toBe(priorLabel);
+    act(() => setReconnecting(true));
+    act(() => vi.advanceTimersByTime(LIVE_MIN_DWELL_MS));
+    expect(container.querySelector(".live")).toBe(row);
+    expect(row.getAttribute("aria-label")).toBe(translate(testI18n, "conn.reconnecting"));
+    expect(row.querySelector(".el")).toBeNull();
+    act(() => setReconnecting(false));
+    expect(row.getAttribute("aria-label")).toBe(priorLabel);
+    expect(container.querySelector(".live")).toBe(row);
+  });
 
   it("toggles UserBubble data-acts='open' on tap/click for touch accessibility while ignoring inner action buttons", () => {
     const turns = [makeTurn({ id: "t-1" })];
@@ -403,6 +461,93 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
     },
   );
 
+  function spilledTool(): Extract<Item, { kind: "tool_call" }> {
+    return {
+      id: "tool-1",
+      agentId: "a-1",
+      turnId: "t-1",
+      order: 1,
+      createdAt: 100,
+      kind: "tool_call",
+      callId: "c-1",
+      toolKind: "execute",
+      title: "pnpm test",
+      input: null,
+      output: "truncated line 1",
+      outputTruncated: true,
+      status: "completed",
+      exitCode: 0,
+      locations: [],
+      diffs: [],
+    };
+  }
+
+  it.each([
+    { character: "é", legacy: true },
+    { character: "中", legacy: true },
+    { character: "😀", legacy: true },
+    { character: "😀", legacy: false },
+  ])(
+    "joins paged $character output in the tool row and hover preview (legacy Host $legacy)",
+    async ({ character, legacy }) => {
+      // A replacement character in the original text must survive. A legacy Host
+      // emits a second one for the partial character at the end of the page.
+      const prefix = `${"a".repeat(65_532)}\uFFFD`;
+      const suffix = `${character}XYZ`;
+      const cursor = 65_535;
+      const totalBytes = cursor + new TextEncoder().encode(suffix).length;
+      const readToolOutput = vi.fn(async (itemId: string, offset: number) => {
+        if (offset === 0) {
+          return {
+            itemId,
+            offset,
+            totalBytes,
+            hasMore: true,
+            ...(legacy ? { text: `${prefix}\uFFFD` } : { text: prefix, nextOffset: cursor }),
+          };
+        }
+        return {
+          itemId,
+          offset,
+          totalBytes,
+          hasMore: false,
+          text: suffix,
+          ...(legacy ? {} : { nextOffset: totalBytes }),
+        };
+      });
+      const item = spilledTool();
+      const actions = makeActions({ readToolOutput });
+      const entries = buildEntries([makeTurn({ id: "t-1" })], [item]);
+      const { container } = render(
+        <Harness>
+          <ThreadView entries={entries} actions={actions} meta={emptyMeta} freshIds={new Set()} />
+          <div data-testid="tool-peek">
+            <ToolCallHoverPeek
+              item={item}
+              actions={actions}
+              ctx={{ close: vi.fn(), togglePin: vi.fn(), pinned: false, isSheet: false }}
+            />
+          </div>
+        </Harness>,
+      );
+
+      fireEvent.click(container.querySelector("button.tool")!);
+      const rowButton = () => container.querySelector(".tool-detail .tool-output-button");
+      await waitFor(() => expect(rowButton()).toBeTruthy());
+      fireEvent.click(rowButton()!);
+      await waitFor(() => expect(container.querySelector(".tool-detail .out")?.textContent).toBe(prefix));
+      fireEvent.click(rowButton()!);
+      await waitFor(() => expect(container.querySelector(".tool-detail .out")?.textContent).toBe(prefix + suffix));
+      expect(rowButton()).toBeNull();
+
+      const peek = screen.getByTestId("tool-peek");
+      fireEvent.click(peek.querySelector(".tool-output-button")!);
+      await waitFor(() => expect(peek.querySelector(".hcard-output")?.textContent).toBe(prefix + suffix));
+      expect(peek.querySelector(".tool-output-button")).toBeNull();
+      expect(readToolOutput.mock.calls.map(([, offset]) => offset)).toEqual([0, cursor, 0, cursor]);
+    },
+  );
+
   it("surfaces inline error + Retry when ToolRow.loadFullPage fails and succeeds on Retry", async () => {
     let calls = 0;
     const readToolOutput = vi.fn(async (itemId: string, offset: number) => {
@@ -410,28 +555,7 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       if (calls === 1) throw new Error("504 gateway timeout");
       return { itemId, offset, text: "full output chunk", totalBytes: 17, hasMore: false };
     });
-    const turns = [makeTurn({ id: "t-1" })];
-    const items: Item[] = [
-      {
-        id: "tool-1",
-        agentId: "a-1",
-        turnId: "t-1",
-        order: 1,
-        createdAt: 100,
-        kind: "tool_call",
-        callId: "c-1",
-        toolKind: "execute",
-        title: "pnpm test",
-        input: null,
-        output: "truncated line 1",
-        outputTruncated: true,
-        status: "completed",
-        exitCode: 0,
-        locations: [],
-        diffs: [],
-      },
-    ];
-    const entries = buildEntries(turns, items);
+    const entries = buildEntries([makeTurn({ id: "t-1" })], [spilledTool()]);
 
     const { container } = render(
       <Harness>
@@ -564,8 +688,9 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
     });
     const send = vi.fn(async (_type: unknown, _input: unknown, id?: string) => unknown(id!));
     client.command = send;
-    const lookup = vi.fn(async (id: string) => unknown(id));
-    client.getReceipt = lookup;
+    const lookup = vi.fn(async ({ commandId }: { commandId: string }) => unknown(commandId));
+    client.getReceipt = vi.fn(async () => null);
+    client.recoverSubmission = lookup;
     let view!: ReturnType<typeof useDraftSubmission>;
     let store!: ReturnType<typeof createHostStore>;
     const accepted = vi.fn(() => undefined);
@@ -596,10 +721,10 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
     });
     await waitFor(() => expect(lookup).toHaveBeenCalledTimes(1));
     expect(view.pending).toMatchObject({ sending: false, outcomeUnknown: true });
-    expect(view.unrecorded).toBe(false);
-    act(() => view.discard());
     expect(view.pending?.command.commandId).toBe(send.mock.calls[0]?.[2]);
-    client.getReceipt = async (commandId) => ({
+    expect(lookup.mock.calls[0]?.[0]).toEqual(view.pending?.command);
+    expect(client.getReceipt).not.toHaveBeenCalled();
+    client.recoverSubmission = async ({ commandId }) => ({
       commandId,
       status: "accepted",
       result: {},
@@ -619,8 +744,9 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       throw new CommandOutcomeUnknownError(id!, new Error("connection closed"));
     });
     client.command = send;
-    const receipt = vi.fn(async (_id: string) => null);
-    client.getReceipt = receipt;
+    const receipt = vi.fn<NonNullable<typeof client.recoverSubmission>>().mockResolvedValue(null);
+    client.getReceipt = vi.fn(async () => null);
+    client.recoverSubmission = receipt;
     const target = "agent:a-1";
     let ui!: ReturnType<typeof createUiStore>;
     let store!: ReturnType<typeof createHostStore>;
@@ -652,13 +778,22 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
         mode: "queue",
       }));
     });
-    await waitFor(() => expect(view.unrecorded).toBe(true));
-    expect(receipt).toHaveBeenCalledTimes(1);
-    expect(receipt.mock.calls[0]?.[0]).toBe(send.mock.calls[0]?.[2]);
+    await waitFor(() => expect(receipt).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(view.pending).toMatchObject({ sending: false, outcomeUnknown: true }));
+    expect(view).not.toHaveProperty("discard");
+    expect(receipt.mock.calls[0]?.[0]).toEqual({
+      ...(send.mock.calls[0]?.[1] as object),
+      type: "agent.send",
+      commandId: send.mock.calls[0]?.[2],
+    });
+    expect(client.getReceipt).not.toHaveBeenCalled();
     act(() => {
       ui.getState().set(() => ({ drafts: { [target]: "Next" } }));
     });
-    act(() => view.discard());
+    expect(view.pending?.command.commandId).toBe(send.mock.calls[0]?.[2]);
+    await act(async () => view.submit());
+    expect(receipt).toHaveBeenCalledTimes(2);
+    expect(view.pending?.command.commandId).toBe(send.mock.calls[0]?.[2]);
     expect(ui.getState().drafts[target]).toBe("Next");
     expect(send).toHaveBeenCalledTimes(1);
     client.dispose();
@@ -675,7 +810,8 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       client.command = vi.fn(async (_type, _input, id) => {
         throw new CommandOutcomeUnknownError(id!, new Error("lost acknowledgement"));
       });
-      client.getReceipt = vi.fn(async (commandId) => {
+      client.getReceipt = vi.fn(async () => null);
+      client.recoverSubmission = vi.fn(async ({ commandId }) => {
         await query;
         return { commandId, status: "accepted" as const, error: null, result: {}, at: Date.now() };
       });
@@ -700,8 +836,8 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
         </Harness>,
       );
       await waitFor(() => expect(store.getState().connection).toBe("live"));
-      const scope = { hostId: "h", dataEpoch: "first", grantId: "granted" };
-      store.scopeForResource = () => scope;
+      const scope = store.scopeForResource?.("a-1");
+      expect(scope).toBeTruthy();
       await act(async () => {
         await view.submit((commandId) => ({
           type: "agent.send",
@@ -712,13 +848,14 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
           mode: "queue",
         }));
       });
-      await waitFor(() => expect(client.getReceipt).toHaveBeenCalledTimes(1));
+      await waitFor(() => expect(client.recoverSubmission).toHaveBeenCalledTimes(1));
       expect(view.pending).toMatchObject({ checkingReceipt: true, sending: false });
       expect(screen.getByTestId("optimistic-prompt").textContent).toBe("Sent");
       await act(async () => view.submit());
-      expect(client.getReceipt).toHaveBeenCalledTimes(1);
+      expect(client.recoverSubmission).toHaveBeenCalledTimes(1);
       await act(async () => {
-        scope[field] = "changed";
+        // Change the visible authority after the Store starts its original lookup.
+        store.scopeForResource = () => ({ ...scope!, [field]: "changed" });
         ui.getState().set(() => ({ drafts: { [target]: "New text" } }));
         release();
         await query;
@@ -730,7 +867,8 @@ describe("Pillar 3 — Thread touch actions, error retry & double-submit guards"
       expect(ui.getState().submissions[target]?.sending).toBe(false);
       await act(async () => view.submit());
       expect(client.command).toHaveBeenCalledTimes(1);
-      expect(client.getReceipt).toHaveBeenCalledTimes(1);
+      expect(client.recoverSubmission).toHaveBeenCalledTimes(1);
+      expect(client.getReceipt).not.toHaveBeenCalled();
       client.dispose();
     },
   );
@@ -1055,6 +1193,100 @@ describe("Pillar 4 — Smooth streaming pacer & InlineImage / ImageLightbox", ()
     expect(frame2?.style.aspectRatio).toBe("1200 / 800");
   });
 
+  it("rechecks the resource owner's link and manual data saver before warming each neighbor", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const host = createHostStore(client);
+    const ui = createUiStore(null);
+    let constrained = true;
+    host.isLocalResource = () => false;
+    host.routeKindForResource = (id) => (id === "other" ? "relay" : "tailscale");
+    client.getLinkQuality = () => ({
+      grade: constrained ? "poor" : "good",
+      constrained,
+      srttMs: 170,
+      jitterMs: 30,
+      lossRate: 0,
+      lastSyncedAt: null,
+    });
+    const load = vi.fn(async () => new Blob(["original"]));
+    const { signal } = new AbortController();
+    const warm = adjacentImagePrefetch({ host, ui }, "current", load);
+    try {
+      await warm(signal);
+      expect(load).not.toHaveBeenCalled();
+      constrained = false;
+      await warm(signal);
+      expect(load).toHaveBeenCalledTimes(1);
+      await adjacentImagePrefetch({ host, ui }, "other", load)(signal);
+      ui.getState().set((s) => ({ prefs: { ...s.prefs, lowBandwidthMode: "on" } }));
+      await warm(signal);
+      expect(load).toHaveBeenCalledTimes(1);
+    } finally {
+      host.dispose?.();
+      client.dispose();
+    }
+  });
+
+  it("reserves Relay reads for the selected gallery image and rechecks the route on navigation", async () => {
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const originals: string[] = [];
+    const image = new Blob(["image"], { type: "image/png" });
+    let route: "lan" | "relay" = "relay";
+    client.readAttachment = async (id, opts) => {
+      if (opts?.variant === "full") originals.push(id);
+      return image;
+    };
+    client.readFilePreview = async (_ws, path, _signal, _previous, opts) => {
+      originals.push(`${path}:${opts?.allowLarge === true ? "explicit" : "preview"}`);
+      return image;
+    };
+    client.readFileThumbnail = async () => image;
+    const attachment = (id: string): AttachmentRef => ({
+      id,
+      name: id,
+      kind: "image",
+      size: 1024,
+      mime: "image/png",
+      sha256: "a".repeat(64),
+    });
+    vi.spyOn(HTMLImageElement.prototype, "decode").mockResolvedValue(undefined);
+    try {
+      const { container } = render(
+        <Harness
+          client={client}
+          onReady={({ store }) => {
+            store.routeKindForResource = () => route;
+            store.isLocalResource = () => false;
+          }}
+        >
+          <ImageGallery
+            sources={[
+              { kind: "attachment", ref: attachment("focus.png") },
+              { kind: "workspace", workspaceId: "w", path: "next.png" },
+              { kind: "workspace", workspaceId: "w", path: "later.png" },
+              { kind: "attachment", ref: attachment("previous.png") },
+            ]}
+          />
+        </Harness>,
+      );
+      fireEvent.click(container.querySelector<HTMLButtonElement>(".inline-img-tile")!);
+      await waitFor(() => expect(originals).toContain("focus.png"));
+      expect(originals).toEqual(["focus.png"]);
+      route = "lan";
+      fireEvent.keyDown(window, { key: "ArrowRight" });
+      await waitFor(() => expect(originals).toContain("later.png:preview"));
+      expect(originals).toContain("next.png:explicit");
+      route = "relay";
+      fireEvent.keyDown(window, { key: "ArrowRight" });
+      await waitFor(() => expect(document.querySelector(".img-lb-count")?.textContent).toContain("3 / 4"));
+      expect(originals).not.toContain("previous.png");
+      fireEvent.keyDown(window, { key: "ArrowRight" });
+      await waitFor(() => expect(originals).toContain("previous.png"));
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("ImageLightbox surfaces loadFull errors with Retry pill and prefetches adjacent slides", async () => {
     let attempts = 0;
     const loadFull = vi.fn(async () => {
@@ -1273,6 +1505,40 @@ describe("Pillar 2 — GraphView, DiffView & FileView weak-network resilience", 
     client.dispose();
   });
 
+  it.each([
+    ["history", "photo.png", "Binary files a/photo.png and b/photo.png differ", ".change-patch"],
+    ["deleted", "photo.png", "Binary files a/photo.png and /dev/null differ", ".change-patch"],
+    ["unsupported", "archive.bin", null, ".es-stage"],
+    ["empty", "photo.png", "", ".es-stage"],
+    ["text", "photo.png", "@@ -1 +1 @@\n-old\n+new\n", ".diff-code"],
+  ] as const)("keeps the %s diff without reading working-tree bytes", async (scenario, path, patch, selector) => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const read = vi.spyOn(client, "readFilePreview");
+    vi.spyOn(client, "workspaceDiff").mockResolvedValue({ patch });
+    vi.spyOn(client, "workspaceCommitDiff").mockResolvedValue({ patch });
+    vi.spyOn(client, "workspaceChanges").mockResolvedValue({
+      branch: "main",
+      files: [{ path, area: "unstaged", status: scenario === "deleted" ? "D" : "M", additions: null, deletions: null }],
+    });
+    try {
+      const { container } = render(
+        <Harness client={client}>
+          <DiffView
+            ws="w-renderer"
+            path={path}
+            area="unstaged"
+            {...(scenario === "history" ? { commit: "abcdef0" } : {})}
+          />
+        </Harness>,
+      );
+      await waitFor(() => expect(container.querySelector(selector)).toBeTruthy());
+      expect(read).not.toHaveBeenCalled();
+      if (scenario === "unsupported") expect(screen.getByRole("button", { name: "Open current file" })).toBeTruthy();
+    } finally {
+      client.dispose();
+    }
+  });
+
   it("FileView keeps open file visible when mounted and loaded", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const mockFile: FileContent = {
@@ -1295,6 +1561,52 @@ describe("Pillar 2 — GraphView, DiffView & FileView weak-network resilience", 
 
     await waitFor(() => expect(container.textContent).toContain("Keep editing offline"));
     client.dispose();
+  });
+
+  it("shows the first directory response during continuous writes and coalesces a trailing refresh", async () => {
+    const client = createFixtureClient({ latencyMs: 0, script: false });
+    const responses: ((entries: FileEntry[]) => void)[] = [];
+    const list = vi.spyOn(client, "listFiles").mockImplementation(
+      () =>
+        new Promise<FileEntry[]>((resolve) => {
+          responses.push(resolve);
+        }),
+    );
+    let host: ReturnType<typeof createHostStore> | undefined;
+    render(
+      <Harness client={client} onReady={({ store }) => (host = store)}>
+        <FilesPanel
+          wsId="w-renderer"
+          wsPath="/work"
+          archived={false}
+          unavailable={null}
+          activeFilePath={null}
+          overlay={false}
+          visible
+        />
+      </Harness>,
+    );
+    try {
+      await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+      vi.useFakeTimers();
+      await act(async () => {
+        if (!host) throw new Error("Host store did not mount");
+        for (let i = 0; i < 4; i++) {
+          host.invalidateWorkspaceFiles?.("w-renderer", ["build.log"]);
+          await vi.advanceTimersByTimeAsync(300);
+        }
+      });
+      expect(list.mock.calls[0]?.[2]?.aborted).toBe(false);
+      expect(list).toHaveBeenCalledTimes(1);
+      await act(async () => responses[0]!([{ name: "src", path: "src", kind: "dir", size: null }]));
+      expect(screen.getByRole("treeitem", { name: "src" })).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+      await act(async () => responses[1]!([{ name: "build.log", path: "build.log", kind: "file", size: 5 }]));
+      expect(screen.getByRole("treeitem", { name: "build.log" })).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(2);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("refreshes just the affected directory once after a local file mutation", async () => {
@@ -1453,41 +1765,49 @@ describe("Pillar 2 — GraphView, DiffView & FileView weak-network resilience", 
     }
   });
 
-  it("retains a live audio ticket across tab switches and renews an expired one", async () => {
+  it.each([
+    ["clip.wav", "audio/wav"],
+    ["book.pdf", "application/pdf"],
+  ])("retains a live %s ticket across tab switches and renews an expired one", async (path, mime) => {
     await import("./preview/MediaPreview.tsx");
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const expiresAt = Date.now() + 60000;
-    const ticket = vi.fn(async () => ({ url: "/media-stream/audio", size: 2048, mime: "audio/wav", expiresAt }));
+    const ticket = vi.fn(async () => ({ url: "/media-stream/file", size: 2048, mime, expiresAt }));
     Object.defineProperty(client, "createFileStreamTicket", { value: ticket });
-    function SwitchableAudio() {
+    function SwitchableFile() {
       const [hidden, setHidden] = useState(false);
       return (
         <TabVisibilityContext.Provider value={hidden}>
           <button type="button" onClick={() => setHidden(!hidden)}>
             Switch tab
           </button>
-          <FileView ws="w-renderer" path="clip.wav" />
+          <FileView ws="w-renderer" path={path} />
         </TabVisibilityContext.Provider>
       );
     }
-    const { container } = render(
-      <Harness client={client}>
-        <SwitchableAudio />
-      </Harness>,
-    );
-    await waitFor(() => expect(container.querySelector("audio")?.src).toContain("/media-stream/audio"));
-    const audio = container.querySelector("audio")!;
-    audio.currentTime = 10;
-    const toggle = screen.getByText("Switch tab");
-    fireEvent.click(toggle);
-    fireEvent.click(toggle);
-    expect(ticket).toHaveBeenCalledTimes(1);
-    expect(container.querySelector("audio")?.currentTime).toBe(10);
-    fireEvent.click(toggle);
-    vi.spyOn(Date, "now").mockReturnValue(expiresAt);
-    fireEvent.click(toggle);
-    expect(ticket).toHaveBeenCalledTimes(2);
-    client.dispose();
+    try {
+      const { container } = render(
+        <Harness client={client}>
+          <SwitchableFile />
+        </Harness>,
+      );
+      await waitFor(() => expect(ticket).toHaveBeenCalledOnce());
+      if (mime === "audio/wav") {
+        await waitFor(() => expect(container.querySelector("audio")?.src).toContain("/media-stream/file"));
+        container.querySelector("audio")!.currentTime = 10;
+      }
+      const toggle = screen.getByText("Switch tab");
+      fireEvent.click(toggle);
+      fireEvent.click(toggle);
+      expect(ticket).toHaveBeenCalledTimes(1);
+      if (mime === "audio/wav") expect(container.querySelector("audio")?.currentTime).toBe(10);
+      fireEvent.click(toggle);
+      vi.spyOn(Date, "now").mockReturnValue(expiresAt);
+      fireEvent.click(toggle);
+      expect(ticket).toHaveBeenCalledTimes(2);
+    } finally {
+      client.dispose();
+    }
   });
 
   it("confirms large Relay media before opening the segmented player and never reads a full Blob", async () => {

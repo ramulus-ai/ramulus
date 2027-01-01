@@ -1,7 +1,7 @@
 // Compact inline line-numbered diff preview for Level-3 file edit disclosure inside the thread.
 // Supports both native unified `patch` (Codex) and `oldText`/`newText` snapshots (Claude/ACP/Pi),
 // MultiEdit same-file hunk aggregation, intra-line word-diff highlights, and clickable line numbers.
-import type { FileDiff } from "@ramulus/core";
+import { type FileDiff, isFileContentPatch } from "@ramulus/core";
 import { memo, useEffect, useMemo, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -48,8 +48,13 @@ function attachWordDiffs(rows: InlineDiffRow[]) {
 
 function buildRowsFromSingleDiff(diff: FileDiff): InlineDiffRow[] {
   // Prefer native unified diff patch (e.g. Codex `fileChange`).
-  if (diff.patch) {
-    const parsed = parseUnifiedDiff(diff.patch, 400);
+  if (diff.patch && (diff.patch.trim() || isFileContentPatch(diff))) {
+    const patch = diff.patch.replace(/\n…\[diff truncated\]$/, "");
+    if (isFileContentPatch(diff)) {
+      const kind = diff.changeKind === "delete" ? "del" : "add";
+      return splitDiffTextLines(patch).map((text, i) => ({ kind, lineNo: i + 1, text }));
+    }
+    const parsed = parseUnifiedDiff(patch, 400);
     const out: InlineDiffRow[] = [];
     for (let hi = 0; hi < parsed.hunks.length; hi++) {
       const hunk = parsed.hunks[hi];
@@ -69,8 +74,14 @@ function buildRowsFromSingleDiff(diff: FileDiff): InlineDiffRow[] {
     // Fallback if patch lacked @@ headers (raw +/- lines).
     const fallback: InlineDiffRow[] = [];
     let ln = 1;
-    for (const raw of diff.patch.replace(/\n$/, "").split("\n")) {
-      if (raw.startsWith("+++") || raw.startsWith("---") || raw.startsWith("diff --git")) continue;
+    const lines = splitDiffTextLines(patch);
+    for (let i = 0; i < lines.length; i++) {
+      const raw = lines[i] ?? "";
+      if (/^---[ \t]/.test(raw) && /^\+\+\+[ \t]/.test(lines[i + 1] ?? "")) {
+        i++;
+        continue;
+      }
+      if (raw.startsWith("diff --git ") || raw.startsWith("\\ No newline")) continue;
       if (raw.startsWith("+")) fallback.push({ kind: "add", lineNo: ln++, text: raw.slice(1) });
       else if (raw.startsWith("-")) fallback.push({ kind: "del", lineNo: ln, text: raw.slice(1) });
       else fallback.push({ kind: "ctx", lineNo: ln++, text: raw.startsWith(" ") ? raw.slice(1) : raw });
@@ -174,9 +185,11 @@ export function buildInlineDiffRows(diff: FileDiff | readonly FileDiff[]): {
     const part = buildRowsFromSingleDiff(item);
     if (part.length === 0) continue;
     if (combined.length > 0) combined.push({ kind: "gap", lineNo: null, text: "···" });
-    combined.push(...part);
+    for (const row of part) combined.push(row);
   }
-  return truncatePreviewRows(combined, MAX_PREVIEW_ROWS);
+  const preview = truncatePreviewRows(combined, MAX_PREVIEW_ROWS);
+  if (list.some((item: FileDiff) => item.patch?.endsWith("\n…[diff truncated]"))) preview.truncated = true;
+  return preview;
 }
 
 export const InlineDiff = memo(function InlineDiff({

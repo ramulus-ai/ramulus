@@ -20,6 +20,7 @@ import {
   focusedPane,
   type Group,
   insertSubtree,
+  paneOfKey,
   panes,
   replaceKey,
   selectTab,
@@ -125,6 +126,76 @@ export function checkWindowOwners(id: string, host: HostStore) {
   return Object.entries(owners).every(([resource, scope]) => !!scope && authority(host, resource) === scope);
 }
 
+function incomingTransfer(id: string, token: string | null): Transfer | undefined {
+  if (!token || localStorage.getItem(`${prefix}${token}.commit`) !== id) return;
+  const transfer: Transfer = JSON.parse(localStorage.getItem(prefix + token) ?? "null");
+  if (transfer?.version !== 1) throw Error("Waiting for original authority");
+  return transfer;
+}
+
+/** Return a cancellation function only when mounting is deferred. restoreWindow still checks every record. */
+export function deferWindowRestore(
+  id: string,
+  host: HostStore,
+  bindings: Promise<void> | undefined,
+  render: () => void,
+) {
+  const directory = host.directory;
+  if (!directory) return;
+  let owners: [string, string][];
+  try {
+    owners = Object.entries(readMap<string>(ownersKey(id)));
+    const transfer = incomingTransfer(id, localStorage.getItem(pending(id)));
+    if (transfer) owners.push(...Object.entries(transfer.authority));
+  } catch {
+    return; // Let normal recovery handle damaged storage immediately.
+  }
+  if (!owners.length) return;
+
+  let loadingBindings = !!bindings;
+  const waiting = () => {
+    // The local reference comes from the cached tree or snapshot. Remote references
+    // arrive independently from the registry, even when the local Host is already live.
+    const local = host.getState().hostSources?.find((source) => source.local);
+    const loadingLocal = local?.enabled && !local.reference && local.connection !== "unauthorized";
+    if (!loadingBindings && !loadingLocal) return false;
+    let missing = false;
+    for (const [resource, scope] of owners) {
+      if (!resource || !scope || typeof scope !== "string") return false;
+      if (!directory.sourceForWorkspace(resource)) missing = true;
+      else if (authority(host, resource) !== scope) return false;
+    }
+    return missing;
+  };
+  if (!waiting()) return;
+
+  let active = true;
+  const unsubscribe = (host.subscribeTree ?? host.subscribe)(check);
+  const timer = setTimeout(finish, 5_000);
+  function cancel() {
+    if (!active) return;
+    active = false;
+    clearTimeout(timer);
+    unsubscribe();
+    window.removeEventListener("pagehide", cancel);
+  }
+  function finish() {
+    if (!active) return;
+    cancel();
+    render();
+  }
+  function check() {
+    if (active && !waiting()) finish();
+  }
+  function settled() {
+    loadingBindings = false;
+    check();
+  }
+  window.addEventListener("pagehide", cancel, { once: true });
+  void bindings?.then(settled, settled);
+  return cancel;
+}
+
 export function bindWindowOwners(state: UiState, id: string, host: HostStore, extras?: Extras) {
   const previous = readMap<string>(ownersKey(id));
   const queue = outboxStore.getState();
@@ -159,7 +230,7 @@ export function bindWindowOwners(state: UiState, id: string, host: HostStore, ex
   }
   if (JSON.stringify(previous) !== JSON.stringify(owners)) localStorage.setItem(ownersKey(id), JSON.stringify(owners));
 }
-function collectExtras(keys: string[], copy = false): Extras {
+function collectExtras(keys: string[], copy = false, group?: Group): Extras {
   const selections: Record<string, ComposerSelection> = {};
   const files: Extras["files"] = {};
   const bookmarks: Extras["bookmarks"] = {};
@@ -168,14 +239,18 @@ function collectExtras(keys: string[], copy = false): Extras {
     const selection = !copy && composerSelection(target);
     if (selection) selections[target] = selection;
     if (key.startsWith("file:")) files[key] = fileWindowState(key, copy);
-    if (key.startsWith("agent:") && !copy) bookmarks[arg(key)] = readScrollMemory(arg(key));
+    if (key.startsWith("agent:") && !copy) {
+      bookmarks[arg(key)] = readScrollMemory(arg(key), group && paneOfKey(group, key)?.id);
+    }
   }
   return { files, bookmarks, selections };
 }
-function loadExtras(data: Extras) {
+function loadExtras(data: Extras, group?: Group) {
   for (const [target, selection] of Object.entries(data.selections ?? {})) rememberSelection(target, selection);
   for (const [key, file] of Object.entries(data.files)) restoreFileWindowState(key, file);
-  for (const [agent, bookmark] of Object.entries(data.bookmarks)) if (bookmark) saveScrollMemory(agent, bookmark);
+  for (const [agent, bookmark] of Object.entries(data.bookmarks)) {
+    if (bookmark) saveScrollMemory(agent, bookmark, group && paneOfKey(group, `agent:${agent}`)?.id);
+  }
 }
 function tabKeys(state: UiState) {
   return Object.values(state.groups).flatMap(allKeys);
@@ -229,7 +304,7 @@ export function snapshotTransfer(
   for (const key of keys) {
     const resource = key.startsWith("term:")
       ? state.terms[arg(key)]?.workspaceId
-      : /^(new|file|diff|wtdiff):/.test(key)
+      : /^(new|file|diff|wtdiff|plugin):/.test(key)
         ? arg(key).split(/[:|]/)[0]
         : arg(key);
     if (key.startsWith("term:") && !state.terms[arg(key)]?.terminalId) throw Error("Terminal not attached");
@@ -278,7 +353,7 @@ export function snapshotTransfer(
     authority: grants,
     data,
     queue: { byAgent, answersByAgent },
-    extras: collectExtras(keys, copy),
+    extras: collectExtras(keys, copy, group),
     views: Object.fromEntries(
       keys.map((key) => [key, copy ? crypto.randomUUID() : (views[key] ?? crypto.randomUUID())]),
     ),
@@ -472,7 +547,7 @@ export function resolveTransfer(ui: UiStore, id: string, token: string, host?: H
     const keys = allKeys(transfer.group);
     if (receiving) {
       for (const key of keys) rememberSelection(targetOf(key));
-      loadExtras(transfer.extras);
+      loadExtras(transfer.extras, target.group);
       patch.browserLanding = null;
       patch.groups = { ...state.groups, [target.scope]: target.group };
       patch.ws = target.ws;
@@ -517,9 +592,9 @@ export function restoreWindow(ui: UiStore, id: string, host?: HostStore) {
   if (host && !checkWindowOwners(id, host)) throw Error("Window authority unavailable");
   const stored = localStorage.getItem(extrasKey(id));
   const token = localStorage.getItem(pending(id));
-  if (token && host && localStorage.getItem(`${prefix}${token}.commit`) === id) {
-    const transfer: Transfer = JSON.parse(localStorage.getItem(prefix + token) ?? "null");
-    if (transfer?.version !== 1 || !authorized(host, transfer)) throw Error("Waiting for original authority");
+  if (host) {
+    const transfer = incomingTransfer(id, token);
+    if (transfer && !authorized(host, transfer)) throw Error("Waiting for original authority");
   }
   if (stored) loadExtras(JSON.parse(stored));
   if (token) resolveTransfer(ui, id, token, host);

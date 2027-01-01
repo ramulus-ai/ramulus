@@ -29,7 +29,7 @@ import { isElectronAsNode } from "../../util/cli-shim.ts";
 import { newId } from "../../util/ids.ts";
 import type { CommandStore } from "../ports.ts";
 import { resolveEntryResource } from "./catalog.ts";
-import { type McpHealthService, resolveLibraryMcpConfig } from "./mcp-health.ts";
+import { type McpHealthService, mcpConnectionIdentity, resolveLibraryMcpConfig } from "./mcp-health.ts";
 import type { McpOAuthService } from "./mcp-oauth.ts";
 import { extractSkillMetadataFromDir, type SkillStoreService } from "./skill-store.ts";
 
@@ -108,6 +108,8 @@ const CJK_STOP_CHARS = new Set([
 ]);
 
 interface BackendSlot {
+  identity: string;
+  tokenVersion: string;
   entryId: string;
   revision: number;
   name: string;
@@ -116,9 +118,12 @@ interface BackendSlot {
   tools: McpToolDefinition[];
   description: string;
   lastUsedAt: number;
+  idleMs: number;
+  inFlight: number;
 }
 
 interface RoutedToolEntry {
+  identity: string;
   routerName: string;
   serverName: string;
   entryId: string;
@@ -230,6 +235,7 @@ export class McpRouterService {
   readonly #repo: CommandStore;
   readonly #vault: SecretVault;
   readonly #oauth: McpOAuthService;
+  readonly #httpFetch: typeof fetch | undefined;
   readonly #mcpHealth: Pick<McpHealthService, "getAllHealth"> | undefined;
   readonly #getHostBaseUrl: (() => string | null) | undefined;
   readonly #getEnv: () => NodeJS.ProcessEnv;
@@ -240,6 +246,8 @@ export class McpRouterService {
   readonly #getNativeSyncStatus: (() => NativeSyncStatus) | undefined;
   readonly #cards = new Map<string, CachedToolCard>();
   readonly #pool = new Map<string, BackendSlot>();
+  readonly #observedSince: number;
+  readonly #usage = new Map<string, { calls: number; lastCallAt: number }>();
   readonly #serverEventListeners = new Set<(event: McpServerEvent) => void>();
   #pruneTimer: ReturnType<typeof setInterval> | null = null;
 
@@ -247,6 +255,7 @@ export class McpRouterService {
     repo: CommandStore;
     vault: SecretVault;
     oauth: McpOAuthService;
+    httpFetch?: typeof fetch;
     mcpHealth?: Pick<McpHealthService, "getAllHealth">;
     getHostBaseUrl?: () => string | null;
     dataDir?: string;
@@ -259,6 +268,7 @@ export class McpRouterService {
     this.#repo = options.repo;
     this.#vault = options.vault;
     this.#oauth = options.oauth;
+    this.#httpFetch = options.httpFetch;
     this.#mcpHealth = options.mcpHealth;
     this.#getHostBaseUrl = options.getHostBaseUrl;
     this.#cardsPath = options.dataDir ? join(options.dataDir, "library", "mcp-hub-cards.json") : null;
@@ -268,6 +278,7 @@ export class McpRouterService {
     const envOpt = options.env;
     this.#getEnv = typeof envOpt === "function" ? envOpt : () => envOpt ?? process.env;
     this.#now = options.now ?? (() => Date.now());
+    this.#observedSince = this.#now();
     this.#loadCardsFromDisk();
   }
 
@@ -349,24 +360,42 @@ export class McpRouterService {
     return out;
   }
 
+  private identity(entry: LibraryEntry) {
+    return mcpConnectionIdentity(this.#repo, this.#oauth, entry);
+  }
+
+  private tokenVersion(entry: LibraryEntry) {
+    return entry.resource.kind === "mcp" && entry.resource.server.transport !== "stdio" && entry.resource.server.oauth
+      ? this.#oauth.connectionVersion(entry.id)
+      : "";
+  }
+
+  private reusable(slot: BackendSlot, entry: LibraryEntry, identity: string) {
+    return slot.identity === identity && slot.tokenVersion === this.tokenVersion(entry);
+  }
+
   private async ensureBackend(
     entry: LibraryEntry & { resource: Extract<LibraryEntry["resource"], { kind: "mcp" }> },
   ): Promise<BackendSlot> {
     const key = poolKey(entry.id, entry.revision);
+    const identity = this.identity(entry);
     const existing = this.#pool.get(key);
-    if (existing && existing.revision === entry.revision && existing.conn) {
+    if (existing && this.reusable(existing, entry, identity) && existing.conn) {
       if (existing.connecting) await existing.connecting;
       existing.lastUsedAt = this.#now();
       return existing;
     }
-    if (existing && existing.revision !== entry.revision) {
+    if (existing && !this.reusable(existing, entry, identity)) {
       await this.#removeBackend(key, existing);
+      return this.ensureBackend(entry);
     }
     const existingSlot = this.#pool.get(key);
     const slot =
       existingSlot ??
       (() => {
         const created = {
+          identity,
+          tokenVersion: this.tokenVersion(entry),
           entryId: entry.id,
           revision: entry.revision,
           name: entry.resource.name,
@@ -375,6 +404,8 @@ export class McpRouterService {
           tools: [],
           description: "",
           lastUsedAt: this.#now(),
+          idleMs: entry.resource.server.idleTimeoutSec ? entry.resource.server.idleTimeoutSec * 1000 : IDLE_MS,
+          inFlight: 0,
         };
         this.#pool.set(key, created);
         this.#startPruning();
@@ -387,12 +418,17 @@ export class McpRouterService {
             vault: this.#vault,
             oauth: this.#oauth,
             env: this.#getEnv(),
+            httpFetch: this.#httpFetch,
           });
+          if (this.#pool.get(key) !== slot) throw new Error("MCP connection retired");
+          if (slot.identity !== this.identity(entry)) throw new Error("MCP authorization changed. Refresh the tools.");
+          slot.tokenVersion = this.tokenVersion(entry);
           const timeoutMs = entry.resource.server.startupTimeoutSec
             ? entry.resource.server.startupTimeoutSec * 1000
             : LIST_TIMEOUT_MS;
           const conn = await connectMcpServer(entry.resource.name, resolved.config, {
             baseEnv: resolved.baseEnv,
+            httpFetch: resolved.httpFetch,
             timeoutMs,
           });
           if (this.#pool.get(key) !== slot) {
@@ -403,15 +439,21 @@ export class McpRouterService {
           slot.description =
             conn.serverInfo?.description ?? conn.serverInfo?.instructions?.split("\n")[0]?.slice(0, 140) ?? "";
           slot.tools = await conn.listTools();
-          if (this.#pool.get(key) !== slot) throw new Error("MCP server connection retired during discovery");
+          // Initialization and tools/list may have renewed the same HTTP login.
+          if (resolved.config.transport === "http" && resolved.httpFetch && resolved.httpFetch !== this.#httpFetch)
+            slot.tokenVersion = this.tokenVersion(entry);
+          if (this.#pool.get(key) !== slot || !this.reusable(slot, entry, this.identity(entry)))
+            throw new Error("MCP server connection retired during discovery");
           slot.lastUsedAt = this.#now();
-          this.#cards.set(key, {
-            serverName: entry.resource.name,
-            description: slot.description,
-            tools: slot.tools,
-            cachedAt: slot.lastUsedAt,
-          });
-          this.#saveCardsToDisk();
+          if (!identity) {
+            this.#cards.set(key, {
+              serverName: entry.resource.name,
+              description: slot.description,
+              tools: slot.tools,
+              cachedAt: slot.lastUsedAt,
+            });
+            this.#saveCardsToDisk();
+          }
           return conn;
         })()
           .catch(async (error) => {
@@ -443,15 +485,16 @@ export class McpRouterService {
           const cardStartedAt = hostPerfStart();
           const key = poolKey(entry.id, entry.revision);
           const liveSlot = this.#pool.get(key);
+          const identity = this.identity(entry);
           let cacheHit = false;
           let desc = "";
           let toolDefs: McpToolDefinition[];
-          if (liveSlot?.conn && !liveSlot.connecting) {
+          if (liveSlot?.conn && !liveSlot.connecting && this.reusable(liveSlot, entry, identity)) {
             desc = liveSlot.description;
             toolDefs = liveSlot.tools;
             cacheHit = true;
           } else {
-            const diskCard = this.#cards.get(key);
+            const diskCard = !identity && this.#cards.get(key);
             if (diskCard) {
               desc = diskCard.description;
               toolDefs = diskCard.tools;
@@ -471,6 +514,7 @@ export class McpRouterService {
             visibleNames.push(def.name);
             tools.push({
               routerName,
+              identity,
               serverName: entry.resource.name,
               entryId: entry.id,
               revision: entry.revision,
@@ -604,7 +648,7 @@ export class McpRouterService {
       };
     }
     const rawEntry = this.#repo.libraryEntry(target.entryId);
-    if (!rawEntry || rawEntry.disabled || rawEntry.resource.kind !== "mcp") {
+    if (!rawEntry || rawEntry.disabled || rawEntry.offHere || rawEntry.resource.kind !== "mcp") {
       return {
         content: [{ type: "text", text: `MCP server "${target.serverName}" is no longer enabled.` }],
         isError: true,
@@ -633,10 +677,29 @@ export class McpRouterService {
     }
     let slot: BackendSlot | undefined;
     try {
+      if (this.identity(entry) !== target.identity) throw new Error("MCP account changed. Refresh the tools.");
       slot = await this.ensureBackend(entry);
+      if (slot.identity !== target.identity || !this.reusable(slot, entry, this.identity(entry)))
+        throw new Error("MCP account changed. Refresh the tools.");
       const conn = slot.conn;
       if (!conn) throw new Error(`MCP server "${target.serverName}" connection unavailable`);
-      const res = await conn.callTool(target.toolName, args, AbortSignal.timeout(CALL_TIMEOUT_MS));
+      const timeout = entry.resource.server.callTimeoutSec;
+      const usage = this.#usage.get(entry.id);
+      this.#usage.set(entry.id, { calls: (usage?.calls ?? 0) + 1, lastCallAt: this.#now() });
+      const active = slot;
+      active.inFlight++;
+      const res = await (async () => {
+        try {
+          return await conn.callTool(
+            target.toolName,
+            args,
+            AbortSignal.timeout(timeout ? timeout * 1000 : CALL_TIMEOUT_MS),
+          );
+        } finally {
+          active.inFlight--;
+          active.lastUsedAt = this.#now();
+        }
+      })();
       this.emitServerEvent({
         entryId: entry.id,
         serverName: target.serverName,
@@ -668,6 +731,7 @@ export class McpRouterService {
     code: string,
     args: Record<string, unknown>,
     skillCodes: Record<string, string> = {},
+    signal?: AbortSignal,
   ): Promise<McpToolCallResult> {
     return new Promise<McpToolCallResult>((resolve) => {
       const workerScript = resolveMcpCodeWorkerScript();
@@ -688,10 +752,12 @@ export class McpRouterService {
 
       let settled = false;
       let stderr = "";
+      let killTimer: ReturnType<typeof setTimeout> | undefined;
       const finish = (result: McpToolCallResult) => {
         if (settled) return;
         settled = true;
-        clearTimeout(killTimer);
+        if (killTimer) clearTimeout(killTimer);
+        signal?.removeEventListener("abort", onAbort);
         if (!child.killed) {
           child.kill("SIGTERM");
           setTimeout(() => {
@@ -701,7 +767,19 @@ export class McpRouterService {
         resolve(result);
       };
 
-      const killTimer = setTimeout(() => {
+      const onAbort = () =>
+        finish({
+          content: [{ type: "text", text: "MCP request aborted" }],
+          isError: true,
+          text: "MCP request aborted",
+        });
+      if (signal?.aborted) {
+        onAbort();
+        return;
+      }
+      signal?.addEventListener("abort", onAbort, { once: true });
+
+      killTimer = setTimeout(() => {
         finish({
           content: [{ type: "text", text: `run_code timed out after ${Math.round(CALL_TIMEOUT_MS / 1000)}s` }],
           isError: true,
@@ -1030,7 +1108,7 @@ export class McpRouterService {
             ? (callArgs.args as Record<string, unknown>)
             : {};
         const skillCodes = this.#collectSkillCodes(scope);
-        const result = await this.runSandboxedCode(tools, code, scriptArgs, skillCodes);
+        const result = await this.runSandboxedCode(tools, code, scriptArgs, skillCodes, req.signal);
         if (!result.isError && callArgs.save_as) {
           const sa =
             typeof callArgs.save_as === "string"
@@ -1074,11 +1152,12 @@ export class McpRouterService {
       const disabled = new Set(entry.resource.server.disabledTools ?? []);
       const key = poolKey(entry.id, entry.revision);
       const slot = this.#pool.get(key);
-      if (slot?.conn) {
+      const identity = this.identity(entry);
+      if (slot?.conn && this.reusable(slot, entry, identity)) {
         activeBackends.push(slot.name);
         toolCount += slot.tools.filter((t) => !disabled.has(t.name)).length;
       } else {
-        const diskCard = this.#cards.get(key);
+        const diskCard = !identity && this.#cards.get(key);
         if (diskCard) {
           toolCount += diskCard.tools.filter((t) => !disabled.has(t.name)).length;
         } else {
@@ -1092,6 +1171,21 @@ export class McpRouterService {
     const base = this.#getHostBaseUrl?.()?.replace(/\/$/, "") ?? null;
     return {
       enabled: cfg.enabled,
+      observedSince: this.#observedSince,
+      usage: this.#repo.library().flatMap((entry) => {
+        if (entry.resource.kind !== "mcp") return [];
+        const usage = this.#usage.get(entry.id);
+        const routed = cfg.enabled && entry.resource.server.routerPolicy !== "direct";
+        return [
+          {
+            entryId: entry.id,
+            name: entry.resource.name,
+            via: routed ? ("router" as const) : ("unknown" as const),
+            calls: usage?.calls ?? 0,
+            lastCallAt: usage?.lastCallAt ?? null,
+          },
+        ];
+      }),
       endpointPath: base ? `${base}/mcp/router/<executor>` : "/mcp/router/<executor>",
       sharedEndpointPath: base ? `${base}/mcp/router/shared` : "/mcp/router/shared",
       serverCount: sharedServers.length,
@@ -1188,19 +1282,20 @@ export class McpRouterService {
     for (const [key, slot] of this.#pool) {
       const entry = this.#repo.libraryEntry(slot.entryId);
       let activeRevision = false;
-      if (cfg.enabled && entry && !entry.disabled && entry.resource.kind === "mcp") {
+      if (cfg.enabled && entry && !entry.disabled && !entry.offHere && entry.resource.kind === "mcp") {
         if (entry.revision === slot.revision && (entry.resource.server.routerPolicy ?? "shared") !== "direct") {
-          activeRevision = true;
+          activeRevision = this.reusable(slot, entry, this.identity(entry));
         } else if (
           entry.targets.some((t) => (t.mode ?? "enable") !== "disable" && (t.pinnedRevision ?? 0) === slot.revision)
         ) {
           const pinned = this.#repo.libraryEntryRevision(entry.id, slot.revision);
           if (pinned?.kind === "mcp" && (pinned.server.routerPolicy ?? "shared") !== "direct") {
-            activeRevision = true;
+            const pinnedEntry = { ...entry, resource: pinned, revision: slot.revision };
+            activeRevision = this.reusable(slot, pinnedEntry, this.identity(pinnedEntry));
           }
         }
       }
-      const stale = !activeRevision || now - slot.lastUsedAt > IDLE_MS;
+      const stale = !activeRevision || (!slot.inFlight && !slot.connecting && now - slot.lastUsedAt >= slot.idleMs);
       if (stale) await this.#removeBackend(key, slot);
     }
   }

@@ -9,7 +9,7 @@ import {
   type HostState,
   type HostStore,
 } from "@ramulus/client";
-import type { CommandInput, CommandType, Item, Receipt } from "@ramulus/core";
+import type { CommandInput, CommandType, Item, Receipt, SnapshotGroup } from "@ramulus/core";
 import {
   type Context,
   createContext,
@@ -17,9 +17,11 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useSyncExternalStore,
 } from "react";
+import { projectDeviceStore, usesDeviceLibrary } from "./device-management/projection.ts";
 import { formatUserError } from "./errors.ts";
 import { useTabHidden } from "./shell/context.ts";
 import { useStreamHidden } from "./workbench/use-now.ts";
@@ -32,7 +34,15 @@ if (!g[HOST_CTX_KEY]) {
 export const HostContext: Context<HostStore | null> = g[HOST_CTX_KEY];
 
 export function HostProvider({ store, children }: { store: HostStore; children: ReactNode }) {
-  return <HostContext.Provider value={store}>{children}</HostContext.Provider>;
+  // Only a directory can change its source list. A single Host has a fixed client identity.
+  const watchSources = store.directory && !store.client?.deviceGrant;
+  const remote = useSyncExternalStore(
+    watchSources ? (store.subscribeTree ?? store.subscribe) : noopSubscribe,
+    () => usesDeviceLibrary(store),
+    () => usesDeviceLibrary(store),
+  );
+  const projection = useMemo(() => (remote ? projectDeviceStore(store) : store), [store, remote]);
+  return <HostContext.Provider value={projection}>{children}</HostContext.Provider>;
 }
 
 export function useOptionalHostStore(): HostStore | null {
@@ -64,16 +74,15 @@ const identityHostState = (s: HostState) => s;
  */
 export function useHostTree(): HostState;
 export function useHostTree<T>(selector: (s: HostState) => T): T;
+/** A closed picker can pass null to avoid both store reads and notifications. */
+export function useHostTree<T>(selector: ((s: HostState) => T) | null): T | undefined;
 export function useHostTree<T = HostState>(
-  selector: (s: HostState) => T = identityHostState as (s: HostState) => T,
-): T {
+  selector: ((s: HostState) => T) | null = identityHostState as (s: HostState) => T,
+): T | undefined {
   const store = useHostStore();
-  const sub = store.subscribeTree ?? store.subscribe;
-  return useSyncExternalStore(
-    sub,
-    () => selector(store.getState()),
-    () => selector(store.getState()),
-  );
+  const sub = selector ? (store.subscribeTree ?? store.subscribe) : noopSubscribe;
+  const read = () => selector?.(store.getState());
+  return useSyncExternalStore(sub, read, read);
 }
 
 /**
@@ -150,14 +159,32 @@ function useConversationSnapshot<T>(
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }
 
-export function useConversation(agentId: string | null | undefined, layoutOnly = false): ConversationState | undefined {
+export function useConversation(
+  agentId: string | null | undefined,
+  layoutOnly = false,
+  visibleElsewhere = false,
+): ConversationState | undefined {
   const store = useHostStore();
   const select = useCallback(
     (conversation: ConversationState | undefined) =>
       conversation && layoutOnly ? conversationLayout(conversation) : conversation,
     [layoutOnly],
   );
-  return useConversationSnapshot(store, agentId, select, useTabHidden());
+  return useConversationSnapshot(store, agentId, select, useTabHidden() && !visibleElsewhere);
+}
+
+// A change hint describes only the latest delivery. A reader can skip
+// several deliveries while hidden or during a batch. Cache a position, never
+// the item itself, and validate it after prepends, reorders and replacements.
+function itemAtSnapshot(conversation: ConversationState, id: string, position: { current: number }) {
+  const { items } = conversation;
+  if (items[position.current]?.id !== id) {
+    const hint = conversationChangeHint(conversation);
+    const index = hint?.itemId === id ? hint.itemIndex : undefined;
+    position.current =
+      index !== undefined && items[index]?.id === id ? index : items.findLastIndex((candidate) => candidate.id === id);
+  }
+  return items[position.current];
 }
 
 /** Selects one conversation item while ignoring unrelated item deltas. */
@@ -166,80 +193,25 @@ export function useConversationItem(
   itemId: string | null | undefined,
 ): Item | undefined {
   const store = useHostStore();
-  const selectedRef = useRef<{
-    itemId: string | null | undefined;
-    item: Item | undefined;
-    initialized: boolean;
-  }>({
-    itemId,
-    item: undefined,
-    initialized: false,
-  });
+  const position = useRef(-1);
   const select = useCallback(
-    (conversation: ConversationState | undefined) => {
-      if (selectedRef.current.itemId !== itemId) {
-        selectedRef.current = { itemId, item: undefined, initialized: false };
-      }
-      if (!itemId) {
-        selectedRef.current = { itemId, item: undefined, initialized: true };
-        return undefined;
-      }
-      if (!conversation) {
-        selectedRef.current = { itemId, item: undefined, initialized: false };
-        return undefined;
-      }
-      const hint = conversationChangeHint(conversation);
-      if (hint?.itemIds && !hint.itemIds.includes(itemId) && selectedRef.current.initialized) {
-        return selectedRef.current.item;
-      }
-      if (hint?.itemId && hint.itemId !== itemId && selectedRef.current.initialized) {
-        return selectedRef.current.item;
-      }
-      let next: Item | undefined;
-      if (hint?.itemId === itemId && hint.itemIndex !== undefined && hint.itemIndex >= 0) {
-        const indexed = conversation.items[hint.itemIndex];
-        next = indexed?.id === itemId ? indexed : undefined;
-      }
-      if (!next) next = conversation.items.findLast((candidate) => candidate.id === itemId);
-      selectedRef.current.item = next;
-      selectedRef.current.initialized = true;
-      return next;
-    },
+    (conversation: ConversationState | undefined) =>
+      itemId && conversation ? itemAtSnapshot(conversation, itemId, position) : undefined,
     [itemId],
   );
-  return useConversationSnapshot(store, agentId, select, useTabHidden());
-}
-
-function selectStreamingItem<T extends Item | undefined>(
-  conversation: ConversationState | undefined,
-  item: T,
-  active: boolean,
-): T {
-  if (!item || !active) return item;
-  const findLive = () => {
-    const live = conversation?.items.findLast((candidate) => candidate.id === item.id);
-    return live?.kind === item.kind ? (live as T) : item;
-  };
-  const hint = conversationChangeHint(conversation);
-  if (hint?.itemIds && !hint.itemIds.includes(item.id)) return item;
-  if (hint?.itemId) {
-    if (hint.itemId !== item.id) return item;
-    if (hint.itemIndex !== undefined && hint.itemIndex >= 0) {
-      const indexed = conversation?.items[hint.itemIndex];
-      if (indexed?.id === item.id && indexed.kind === item.kind) return indexed as T;
-      // An upsert can reorder the item after the Store records its pre-update index.
-      return findLive();
-    }
-    return findLive();
-  }
-  return findLive();
+  return useConversationSnapshot(store, itemId ? agentId : null, select, useTabHidden());
 }
 
 /** Subscribe a live row to its own text or output without invalidating the thread layout. */
 export function useStreamingItem<T extends Item | undefined>(item: T, active: boolean): T {
   const store = useContext(HostContext);
+  const position = useRef(-1);
   const select = useCallback(
-    (conversation: ConversationState | undefined) => selectStreamingItem(conversation, item, active),
+    (conversation: ConversationState | undefined): T => {
+      if (!active || !item || !conversation) return item;
+      const live = itemAtSnapshot(conversation, item.id, position);
+      return live?.kind === item.kind ? (live as T) : item;
+    },
     [active, item],
   );
   return useConversationSnapshot(store, active ? item?.agentId : undefined, select, useStreamHidden(active && !!item));
@@ -267,13 +239,25 @@ export function useEnsureExecutorModels(enabled = true, executor?: string): void
  * Lazily hydrates deferred secondary snapshot slices (`library`, `reports`, `runs`, `specs`,
  * `vaultCredentials`, `agentProfiles`, `executorBindings`, `notifications`) on demand when `enabled` is true.
  */
-export function useEnsureDeferredSnapshot(enabled = true): void {
+export function useEnsureDeferredSnapshot(enabled = true, group?: SnapshotGroup, also?: SnapshotGroup): void {
   const store = useOptionalHostStore();
-  const needsHydration = useOptionalHostTree((s) => s.deferredSlicesHydrated === false, false);
+  const pending = useOptionalHostTree((s) => (s.deferredSlicesHydrated === false ? s.host : null), null);
   useEffect(() => {
-    if (!enabled || !needsHydration || !store?.ensureDeferredSnapshot) return;
-    void store.ensureDeferredSnapshot().catch(() => {});
-  }, [enabled, needsHydration, store]);
+    if (!enabled || !pending || !store?.ensureDeferredSnapshot) return;
+    void store.ensureDeferredSnapshot(undefined, group ? (also ? [group, also] : [group]) : undefined).catch(() => {});
+  }, [enabled, pending, store, group, also]);
+}
+
+export function useEnsureExecutorSetup(hostKey: string, connected: boolean): void {
+  const store = useOptionalHostStore();
+  const pending = useOptionalHostTree((s) => {
+    const state = store?.directory?.hostState?.(hostKey) ?? s;
+    return state.executors.some((info) => info.deferredSetup) ? state.host : null;
+  }, null);
+  useEffect(() => {
+    if (!connected || !pending || !store?.ensureExecutorSetup) return;
+    void store.ensureExecutorSetup(hostKey).catch(() => {});
+  }, [connected, pending, store, hostKey]);
 }
 
 export interface CommandOutcome {

@@ -6,10 +6,11 @@
 //   NEVER `allow-top-navigation`, NEVER `allow-popups`).
 // - Byte-0 CSP blocks all outbound network fetches & form submissions (`default-src 'none'; connect-src 'none'; form-action 'none'`).
 // - Every bridge message is authenticated by both `ev.source === iframe.contentWindow` and a per-frame nonce.
-import type { GenuiLib, GenuiSurfaceDocument } from "@ramulus/core";
+import { type GenuiLib, type GenuiSurfaceDocument, genuiRawBlocks } from "@ramulus/core";
 
 import { ICON_PATHS } from "../../icon-paths.ts";
 import { standaloneClipboardCopy } from "../../platform-io.ts";
+import loadingDotsCss from "../../styles/loading-dots.css?raw";
 import {
   defaultGlassForAppearance,
   GLASS_DARK_DEFAULT,
@@ -17,7 +18,13 @@ import {
   resolveFollowedStageGlass,
 } from "../../theme-chrome.ts";
 import { attachMediaParts, followVideoProgress } from "../preview/media-playback.ts";
+import { createVideoFullscreenRequest, exitFullscreen, fullscreenElement } from "../preview/video-fullscreen.ts";
+import { bindVideoGestures } from "../preview/video-gestures.ts";
+import { createVideoPreview } from "../preview/video-preview.ts";
 import { transpileGenuiJsxScript } from "./react-sandbox.ts";
+
+// Bound untrusted resize requests and runaway layouts while letting normal reports flow with the thread.
+export const GENUI_MAX_INLINE_HEIGHT = 32_768;
 
 export const GENUI_OFFLINE_CSP =
   "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; form-action 'none'; object-src 'none';";
@@ -53,6 +60,13 @@ const CHART_PALETTES: Record<string, { light: readonly string[]; dark: readonly 
 };
 
 const MIRRORED_CSS_VARS = [
+  // The fullscreen player lives in an isolated frame and cannot inherit shell insets.
+  "--sat",
+  "--sab",
+  "--sat-eff",
+  "--sar",
+  "--sab-eff",
+  "--sal",
   "--surface",
   "--raised",
   "--inset",
@@ -446,9 +460,9 @@ export function readRamulusVisualSnapshot(opts?: {
   const reducedTransparency =
     root?.dataset.nativeReducedTransparency === "true" ||
     !!globalThis.matchMedia?.("(prefers-reduced-transparency: reduce)")?.matches;
-  const glass = reducedTransparency ? "off" : root?.dataset.glass || "on";
+  const surfaceGlass = reducedTransparency ? "off" : root?.dataset.glass || "on";
   const styleSig = root?.style?.cssText ?? "";
-  const cacheKey = `${appearance}|${palette}|${density}|${glass}|${stageGlass}|${material}|${themeTransition}|${tier}|${vhBand}|${fontSmoothing}|${codeLigatures}|${locale}|${reducedMotion ? 1 : 0}|${reducedTransparency ? 1 : 0}|${styleSig}`;
+  const cacheKey = `${appearance}|${palette}|${density}|${surfaceGlass}|${stageGlass}|${material}|${themeTransition}|${tier}|${vhBand}|${fontSmoothing}|${codeLigatures}|${locale}|${reducedMotion ? 1 : 0}|${reducedTransparency ? 1 : 0}|${styleSig}`;
   if (cachedVisualSnapshot && cachedVisualSnapshotKey === cacheKey) {
     return cachedVisualSnapshot;
   }
@@ -463,6 +477,9 @@ export function readRamulusVisualSnapshot(opts?: {
     if (val) tokens[name] = val;
   }
 
+  // Before ThemeSync mounts there are no data flags yet. The fallback
+  // tokens must still suppress blur for the default solid frame and stage.
+  const glass = tokens["--glass-surface"] === "0" ? "off" : surfaceGlass;
   if (glass === "off") {
     tokens["--tl"] = "0";
     tokens["--tl-curve"] = "0";
@@ -490,7 +507,7 @@ export function readRamulusVisualSnapshot(opts?: {
     tokens["--control-fill"] = "var(--raised)";
   }
 
-  if (stageGlass === "off" || reducedTransparency) {
+  if (stageGlass === "off" || reducedTransparency || tokens["--stage-tl"] === "0") {
     tokens["--stage-tl"] = "0";
     tokens["--stage-tl-curve"] = "0";
     tokens["--stage-card"] = "var(--raised)";
@@ -708,7 +725,8 @@ const GENUI_NATIVE_KIT_CSS = `
 :where(a){color:var(--link);text-decoration:none;}
 :where(a:hover){text-decoration:underline;text-underline-offset:3px;}
 :where(button,input,select,textarea){font:inherit;color:inherit;}
-:where(button){cursor:pointer;border:0;background:none;}
+:where(button){cursor:pointer;border:0;background:none;-webkit-user-select:none;user-select:none;}
+:where(button,a,[role="button"],[role="tab"],[role="slider"]){-webkit-tap-highlight-color:transparent;}
 :where(code,pre){font-family:var(--font-mono);}
 :where(:not(pre) > code){
   font-size:0.87em;padding:1.5px 5.5px;border-radius:var(--radius-mark,7px);
@@ -788,9 +806,6 @@ const GENUI_NATIVE_KIT_CSS = `
 :where(.rm-card){
   --rm-block-fill:var(--stage-inset,var(--inset));
   --rm-code-fill:color-mix(in srgb,var(--code-fill,var(--code-surface)) 60%,transparent);
-}
-:where(.rm-tbl-scroll.is-sticky-y[data-scrolled-y]){
-  --rm-table-head:color-mix(in oklab,var(--inset) 58%,var(--raised));
 }
 
 /* Concentric Ramulus containers & 4-tier Liquid Glass architecture (DESIGN.md) */
@@ -908,8 +923,12 @@ const GENUI_NATIVE_KIT_CSS = `
   background:color-mix(in oklab,var(--text) 5%,transparent);
   border:1px solid var(--hairline);
 }
+/* Generated controls share the document with authored CSS such as ".report button".
+   Scope their defaults to the widget so report links can keep their own styling. */
+.rm-seg > button{min-height:26px;}
+:is(.rm-sc-bar,.rm-cmp-bar,.rm-media-tools,.rm-media-ctrls) > .rm-seg > button,
 .rm-seg > button{
-  min-height:26px;padding:0 11px;border-radius:var(--radius-pill,999px);
+  padding:0 11px;border:0;border-radius:var(--radius-pill,999px);background:transparent;box-shadow:none;
   font-size:var(--text-caption,12px);font-weight:var(--weight-medium,500);color:var(--secondary);
   transition:background var(--motion-feedback,120ms) var(--ease-standard),color var(--motion-feedback,120ms) var(--ease-standard),box-shadow var(--motion-feedback,120ms) var(--ease-standard),transform 190ms var(--ease-spring);
 }
@@ -987,12 +1006,11 @@ const GENUI_NATIVE_KIT_CSS = `
   border-radius:var(--radius-control,16px);
   background:var(--stage-card,var(--raised));
   box-shadow:var(--stage-shadow,var(--elevation-raised)),inset 0 1px 0 var(--stage-rim,transparent);
-  --rm-tbl-bg:var(--raised);
 }
 .rm-table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;}
 .rm-card :is(.rm-table-wrap,.rm-tbl-shell){
   border-radius:var(--radius-nav,12px);border-color:var(--hairline);
-  background:var(--rm-block-fill);box-shadow:none;--rm-tbl-bg:var(--surface);
+  background:var(--rm-block-fill);box-shadow:none;
 }
 .rm-table,.rm-tbl-scroll > table{
   width:100%;border-collapse:collapse;margin:0;
@@ -1010,7 +1028,8 @@ const GENUI_NATIVE_KIT_CSS = `
   background:var(--rm-table-head);
   white-space:nowrap;vertical-align:middle;
 }
-.rm-tbl-scroll.is-sticky-y > table thead th{position:sticky;top:0;z-index:2;}
+.rm-tbl-scroll.is-sticky-y > table{border-collapse:separate;border-spacing:0;}
+.rm-tbl-scroll.is-sticky-y > table > thead{position:sticky;top:0;z-index:2;}
 .rm-table tbody th,.rm-tbl-scroll > table tbody th{
   text-align:left;font-weight:var(--weight-semibold,600);color:var(--secondary);
   font-size:var(--text-caption,12.5px);line-height:1.5;
@@ -1109,15 +1128,8 @@ const GENUI_NATIVE_KIT_CSS = `
 .rm-mermaid.is-zoomable:hover svg{opacity:0.94;}
 :where(img[data-rm-zoom],img[data-zoom],svg[data-rm-zoom],canvas[data-rm-zoom],.rm-zoomable){cursor:zoom-in;transition:opacity var(--motion-feedback,120ms) var(--ease-standard);}
 :where(img[data-rm-zoom],img[data-zoom],svg[data-rm-zoom],canvas[data-rm-zoom],.rm-zoomable):hover{opacity:0.94;}
-.rm-mermaid-loading{
-  display:inline-flex;align-items:center;gap:7px;
-  font-size:var(--text-caption,12px);color:var(--secondary);
-}
-.rm-mermaid-loading::before{
-  content:"";width:7px;height:7px;border-radius:999px;background:var(--brand-accent);
-  animation:rmPulse 1.4s var(--ease-standard) infinite;
-}
-@keyframes rmPulse{0%,100%{opacity:0.35;transform:scale(0.88);}50%{opacity:1;transform:scale(1);}}
+${loadingDotsCss}
+:root[data-rm-reduced-motion] .loading-dots > span{animation:none;}
 
 /* Host-bridged local/workspace images, Visual Showcase & Before/After Compare */
 img[data-rm-img]{display:block;max-width:100%;transition:opacity var(--motion-surface,180ms) var(--ease-standard);}
@@ -1144,6 +1156,9 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-sc-thumb-frame > .rm-img-fallback .rm-btn{display:none;}
 @keyframes rmShimmer{0%{background-position:200% 0;}100%{background-position:-200% 0;}}
 
+/* The authored host is the grid/flex item. Let it shrink even when the
+   gallery's controls, captions or thumbnails would prefer a wider track. */
+:where([data-rm-showcase],[data-rm-compare]){min-width:0;max-width:100%;overflow-wrap:anywhere;}
 .rm-sc-root{display:flex;flex-direction:column;gap:12px;min-width:0;}
 .rm-sc-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;}
 .rm-sc-filters{
@@ -1151,7 +1166,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   overflow-x:auto;scrollbar-width:none;padding:1px;
 }
 .rm-sc-filters::-webkit-scrollbar{display:none;}
-.rm-sc-filter{
+.rm-sc-filters > .rm-sc-filter{
   display:inline-flex;align-items:center;gap:5px;flex:none;
   min-height:28px;padding:0 11px;border-radius:var(--radius-pill,999px);
   border:1px solid var(--hairline);background:color-mix(in oklab,var(--text) 4%,transparent);
@@ -1179,11 +1194,30 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   background:radial-gradient(120% 90% at 50% 0%,color-mix(in oklab,var(--brand-accent) 6%,transparent),transparent),var(--rm-block-fill);
 }
 .rm-sc-stage-img{
+  grid-area:1/1;
   max-width:100%;max-height:100%;min-width:0;min-height:0;width:auto;height:auto;object-fit:contain;
   border-radius:var(--radius-nav,12px);box-shadow:var(--stage-shadow);
   border:1px solid color-mix(in oklab,var(--border) 65%,transparent);
 }
-.rm-sc-hud-tr{
+/* Fit a warm thumbnail to the same frame as its full-size replacement. */
+.rm-sc-image{
+  display:grid;grid-template:minmax(0,1fr) / minmax(0,1fr);place-items:center;
+  width:100%;height:100%;container-type:size;
+}
+.rm-sc-image > img[data-rm-img-state="upgrading"]{width:min(100%,calc(100cqh * var(--rm-sc-ratio)));}
+.rm-sc-image > .rm-img-fallback{grid-area:1/1;}
+.rm-sc-image > .is-outgoing{z-index:1;pointer-events:none;}
+.rm-sc-image:has(.rm-img-fallback) > .is-outgoing{display:none;}
+@keyframes rmScFade{to{opacity:0;}}
+.rm-sc-image > .is-leaving{animation:rmScFade var(--motion-surface) var(--ease-standard) forwards;}
+.rm-sc-stage.is-compare{padding:0;background:none;border-color:transparent;}
+.rm-sc-stage.is-compare > :is(.rm-sc-image,button){display:none;}
+.rm-sc-stage > .rm-cmp-wrap{height:100%;}
+.rm-sc-stage .rm-cmp-wrap > :first-child{flex:1;min-height:0;}
+.rm-sc-stage .rm-cmp-stage{height:100%;min-height:0;max-height:none;aspect-ratio:auto;}
+.rm-sc-stage .rm-cmp-split{height:100%;grid-template-columns:repeat(2,minmax(0,1fr));}
+.rm-sc-stage .rm-cmp-pane > :is(img,.rm-img-fallback){flex:1;height:0;min-height:0;max-height:none;}
+.rm-sc-stage > .rm-sc-hud-tr{
   position:absolute;top:10px;right:10px;z-index:3;
   width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;
   border-radius:var(--radius-round,50%);color:var(--text);
@@ -1207,7 +1241,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-sc-dot.is-fixed{background:var(--brand-accent);}
 .rm-sc-dot.is-warn{background:var(--status-attention);}
 .rm-sc-dot.is-err{background:var(--status-error);}
-.rm-sc-edge-nav{
+.rm-sc-stage > .rm-sc-edge-nav{
   position:absolute;top:50%;transform:translateY(-50%);z-index:3;
   width:32px;height:32px;padding:0;display:inline-flex;align-items:center;justify-content:center;
   border-radius:var(--radius-round,50%);color:var(--text);opacity:0;
@@ -1230,40 +1264,46 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;
   padding:2px 2px 0;
 }
-.rm-sc-copy{flex:1 1 200px;min-width:0;display:flex;flex-direction:column;gap:2px;}
+/* Stack the captions in one grid cell so wrapping never moves the controls. */
+.rm-sc-copies{flex:1 1 200px;min-width:0;display:grid;align-items:center;}
+.rm-sc-copy{grid-area:1/1;min-width:0;display:flex;flex-direction:column;gap:2px;overflow-wrap:anywhere;}
+.rm-sc-copy[aria-hidden="true"]{visibility:hidden;}
+.rm-sc-tags .rm-btn{min-width:0;max-width:100%;}
+.rm-sc-tags .rm-btn span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
 .rm-sc-cap{font-size:var(--text-meta,13.5px);font-weight:var(--weight-semibold,600);color:var(--text);line-height:1.35;}
 .rm-sc-note{font-size:var(--text-caption,12px);color:var(--secondary);line-height:1.45;}
-.rm-sc-acts{display:inline-flex;align-items:center;gap:6px;flex:none;margin-inline-start:auto;}
+.rm-sc-acts{display:inline-flex;align-items:center;justify-content:flex-end;gap:6px;flex-wrap:wrap;max-width:100%;margin-inline-start:auto;}
 .rm-sc-pager{
   display:inline-flex;align-items:center;gap:2px;padding:2px;
   border-radius:var(--radius-pill,999px);border:1px solid var(--hairline);
   background:color-mix(in oklab,var(--text) 4%,transparent);
 }
-.rm-sc-pager > button{
-  width:26px;height:26px;border-radius:var(--radius-round,50%);
+.rm-sc-root .rm-sc-pager > button{
+  width:26px;height:26px;padding:0;border:0;border-radius:var(--radius-round,50%);background:transparent;box-shadow:none;
   display:inline-flex;align-items:center;justify-content:center;color:var(--text);
   transition:background var(--motion-feedback,120ms) var(--ease-standard),transform 190ms var(--ease-spring);
 }
 .rm-sc-pager > button:disabled{opacity:0.35;cursor:default;}
 .rm-sc-pager > button:active:not(:disabled){transform:scale(var(--press-scale-icon,0.92));}
 .rm-sc-pager > button.is-prev svg{transform:rotate(180deg);}
-.rm-sc-count{padding:0 6px;font-size:var(--text-micro,11px);color:var(--secondary);font-variant-numeric:tabular-nums;white-space:nowrap;}
+.rm-sc-count{box-sizing:content-box;padding:0 6px;font-size:var(--text-micro,11px);color:var(--secondary);font-variant-numeric:tabular-nums;white-space:nowrap;text-align:center;}
 @media(hover:hover) and (pointer:fine){
   .rm-sc-pager > button:hover:not(:disabled){background:var(--hover);}
 }
 
 .rm-sc-strip{
-  display:flex;align-items:stretch;gap:8px;overflow-x:auto;padding:2px 2px 4px;
-  scroll-snap-type:x proximity;scrollbar-width:thin;
+  position:relative;display:flex;align-items:stretch;gap:8px;overflow-x:auto;overflow-y:hidden;
+  /* Keep the combined thumbnail width out of ancestor grid sizing. */
+  contain:inline-size;padding:2px 2px 6px;overscroll-behavior-x:contain;scrollbar-width:thin;
 }
-.rm-sc-thumb{
-  position:relative;flex:none;width:116px;padding:4px;
+.rm-sc-strip > .rm-sc-thumb{
+  position:relative;width:116px;min-width:92px;max-width:100%;padding:4px;
   display:flex;flex-direction:column;gap:4px;text-align:left;
   border-radius:var(--radius-nav,12px);border:1.5px solid var(--hairline);
-  background:var(--rm-block-fill);scroll-snap-align:start;
-  transition:border-color var(--motion-feedback,120ms) var(--ease-standard),box-shadow var(--motion-feedback,120ms) var(--ease-standard),background var(--motion-feedback,120ms) var(--ease-standard),transform 190ms var(--ease-spring);
+  background:var(--rm-block-fill);box-shadow:none;
+  transition:border-color var(--motion-feedback) var(--ease-standard),box-shadow var(--motion-surface) var(--ease-standard),background var(--motion-feedback) var(--ease-standard);
 }
-.rm-sc-thumb:active{transform:scale(var(--press-scale-card,0.98));}
+.rm-sc-thumb:active{background:var(--hover-strong);}
 .rm-sc-thumb:focus-visible{outline:none;box-shadow:var(--focus-glow);}
 .rm-sc-thumb[aria-current="true"]{
   border-color:var(--brand-accent);background:var(--control-fill);
@@ -1282,23 +1322,24 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 :is(.rm-sc-thumb-frame,.rm-shot-frame) > img[data-rm-img][data-rm-img-state="loading"]{
   min-height:0;min-width:0;
 }
-:is(.rm-sc-stage,.rm-sc-thumb-frame,.rm-shot-frame,.rm-cmp-stage,.rm-cmp-pane):has(> img[data-rm-img-state="loading"])::before{
+:is(.rm-sc-image,.rm-sc-thumb-frame,.rm-shot-frame,.rm-cmp-stage,.rm-cmp-pane):has(> img[data-rm-img-state="loading"])::before{
   content:"";position:absolute;inset:0;
   background:linear-gradient(105deg,transparent 25%,var(--hover) 50%,transparent 75%);background-size:200% 100%;
   animation:rmShimmer var(--motion-activity) var(--ease-standard) infinite;
 }
 @media(prefers-reduced-motion:reduce){
-  :is(.rm-sc-stage,.rm-sc-thumb-frame,.rm-shot-frame,.rm-cmp-stage,.rm-cmp-pane):has(> img[data-rm-img-state="loading"])::before{animation:none;}
+  :is(.rm-sc-image,.rm-sc-thumb-frame,.rm-shot-frame,.rm-cmp-stage,.rm-cmp-pane):has(> img[data-rm-img-state="loading"])::before{animation:none;}
 }
-.rm-sc-thumb-frame > .rm-img-fallback{min-height:100%;height:100%;padding:4px 6px;border-radius:inherit;font-size:10px;line-height:1.25;}
+.rm-sc-thumb-frame > .rm-img-fallback{position:absolute;inset:0;min-height:0;padding:4px 6px;border-radius:inherit;font-size:var(--text-micro);line-height:1.25;}
 .rm-sc-thumb-lbl{
-  font-size:var(--text-micro,11px);color:var(--secondary);
+  font-size:var(--text-micro,11px);color:var(--secondary);font-weight:var(--weight-medium,500);
   overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 2px;
+  transition:color var(--motion-feedback) var(--ease-standard);
 }
-.rm-sc-thumb[aria-current="true"] .rm-sc-thumb-lbl{color:var(--text);font-weight:var(--weight-medium,500);}
+.rm-sc-thumb[aria-current="true"] .rm-sc-thumb-lbl{color:var(--text);}
 .rm-sc-thumb-dot{position:absolute;top:5px;right:5px;width:7px;height:7px;border-radius:50%;box-shadow:0 0 0 1.5px var(--surface);}
 @media(hover:hover) and (pointer:fine){
-  .rm-sc-thumb:hover{border-color:color-mix(in oklab,var(--brand-accent) 42%,var(--border));background:var(--control-fill);}
+  .rm-sc-thumb:not([aria-current]):hover{border-color:color-mix(in oklab,var(--brand-accent) 42%,var(--border));background:var(--control-fill);}
 }
 
 /* Compact Visual Screenshot Grid (standalone or Showcase Grid toggle) */
@@ -1329,7 +1370,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-shot-body{display:flex;flex-direction:column;gap:3px;padding:0 2px;min-width:0;}
 .rm-shot-cap{font-size:var(--text-caption,12px);font-weight:var(--weight-semibold,600);color:var(--text);line-height:1.35;}
 .rm-shot-note{font-size:var(--text-micro,11px);color:var(--secondary);line-height:1.4;}
-.rm-shot-foot{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:auto;padding-top:2px;}
+.rm-shot-foot{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:auto;padding-top:2px;}
 @media(hover:hover) and (pointer:fine){
   .rm-shot-card:hover{border-color:color-mix(in oklab,var(--brand-accent) 34%,var(--border));box-shadow:var(--elevation-raised);}
 }
@@ -1384,7 +1425,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   display:flex;flex-direction:column;gap:6px;align-items:center;
 }
 .rm-cmp-pane > :is(img,.rm-img-fallback){width:100%;aspect-ratio:4/3;max-height:360px;object-fit:contain;border-radius:var(--radius-mark,8px);}
-.rm-cmp-bar{display:flex;align-items:center;justify-content:flex-end;gap:6px;}
+.rm-cmp-bar{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;}
 
 /* Suppress raw browser <details> black triangles inside GenUI */
 :where(summary){list-style:none;}
@@ -1426,9 +1467,9 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   border-bottom:1px solid var(--hairline);
 }
 .rm-disc-group > .rm-disc-card:last-child{border-bottom:0;}
-.rm-disc-btn{
+.rm-disc-card > .rm-disc-btn{
   width:100%;min-height:40px;display:flex;align-items:center;justify-content:space-between;gap:10px;
-  padding:10px 14px;text-align:left;background:transparent;color:var(--text);
+  padding:10px 14px;text-align:left;border:0;border-radius:0;background:transparent;box-shadow:none;color:var(--text);
   font-size:var(--text-meta,13.5px);font-weight:var(--weight-medium,500);line-height:1.4;
   transition:background var(--motion-feedback,120ms) var(--ease-standard);
 }
@@ -1524,22 +1565,13 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-tbl-view-seg > button{min-height:24px;padding:0 9px;font-size:var(--text-micro,11.5px);}
 .rm-tbl-scroll{width:100%;overflow-x:auto;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain;background:transparent;}
 .rm-tbl-scroll.is-sticky-y{overflow-y:auto;}
-.rm-tbl-shell::before,.rm-tbl-shell::after{
-  content:"";position:absolute;top:0;bottom:0;width:30px;z-index:3;pointer-events:none;opacity:0;
-  transition:opacity var(--motion-feedback,140ms) var(--ease-standard);
+.rm-tbl-shell.is-scroll-l > .rm-tbl-scroll{--rm-fade-left:30px;}
+.rm-tbl-shell.is-scroll-r > .rm-tbl-scroll{--rm-fade-right:30px;}
+.rm-tbl-shell:is(.is-scroll-l,.is-scroll-r) > .rm-tbl-scroll{
+  --rm-edge-mask:linear-gradient(to right,transparent,#000 var(--rm-fade-left,0px),#000 calc(100% - var(--rm-fade-right,0px)),transparent);
+  -webkit-mask-image:var(--rm-edge-mask);
+  mask-image:var(--rm-edge-mask);
 }
-.rm-tbl-shell::before{
-  left:0;
-  background:linear-gradient(to right,var(--rm-tbl-bg,var(--raised)) 12%,color-mix(in oklab,var(--rm-tbl-bg,var(--raised)) 70%,transparent) 52%,transparent 100%);
-  box-shadow:inset 1px 0 0 color-mix(in oklab,var(--text) 8%,transparent);
-}
-.rm-tbl-shell::after{
-  right:0;
-  background:linear-gradient(to left,var(--rm-tbl-bg,var(--raised)) 12%,color-mix(in oklab,var(--rm-tbl-bg,var(--raised)) 70%,transparent) 52%,transparent 100%);
-  box-shadow:inset -1px 0 0 color-mix(in oklab,var(--text) 8%,transparent);
-}
-.rm-tbl-shell.is-scroll-l::before{opacity:1;}
-.rm-tbl-shell.is-scroll-r::after{opacity:1;}
 .rm-tbl-sort-btn{
   display:flex;align-items:center;justify-content:flex-start;gap:5px;width:100%;min-height:38px;
   padding:9px 14px;background:transparent;color:inherit;font:inherit;letter-spacing:inherit;
@@ -1576,12 +1608,11 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-tbl-wrap.is-card-view .rm-tbl-shell{
   border:0;border-radius:0;background:transparent;box-shadow:none;overflow:visible;
 }
-.rm-tbl-wrap.is-card-view .rm-tbl-shell::before,.rm-tbl-wrap.is-card-view .rm-tbl-shell::after{opacity:0 !important;}
-.rm-tbl-wrap.is-card-view .rm-tbl-scroll{overflow:visible;max-height:none !important;}
+.rm-tbl-wrap.is-card-view .rm-tbl-scroll{overflow:visible;max-height:none !important;-webkit-mask-image:none;mask-image:none;}
 .rm-tbl-wrap.is-card-view .rm-tbl-scroll > table,
 .rm-tbl-wrap.is-card-view .rm-tbl-scroll > table tbody,
 .rm-tbl-wrap.is-card-view .rm-tbl-scroll > table tfoot{display:block;width:100%;}
-.rm-tbl-wrap.is-card-view .rm-tbl-scroll > table thead{display:none;}
+.rm-tbl-wrap.is-card-view .rm-tbl-scroll > table thead{display:none;position:static;}
 .rm-tbl-wrap.is-card-view.is-sortable .rm-tbl-scroll > table thead{
   display:block;margin-bottom:8px;overflow-x:auto;-webkit-overflow-scrolling:touch;scrollbar-width:none;
 }
@@ -1645,12 +1676,24 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 }
 
 /* Declarative Video & Audio Media Players ([data-rm-video], [data-rm-audio]) */
+.rm-media-stage,.rm-audio-inline,video[data-rm-video]{
+  -webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent;
+}
+.rm-media-stage :is(button,[role="slider"],video){-webkit-tap-highlight-color:transparent;-webkit-touch-callout:none;}
+.rm-media-stage > video::selection,video[data-rm-video]::selection{background:transparent;}
 .rm-media-card,.rm-audio-card{
   display:flex;flex-direction:column;gap:8px;padding:10px;
   border-radius:var(--radius-control,16px);border:1px solid var(--hairline);
   background:var(--rm-block-fill);min-width:0;
 }
-.rm-media-card{container-type:inline-size;gap:0;padding:6px;border-radius:var(--radius-card);}
+/* A percentage alone can't size a shrink-to-fit parent. Give the query
+   container a preferred content width within the sandbox, leaving room
+   for padding and borders. Let flex and grid wrappers shrink below it. */
+.rm-media-card,.rm-media-stage.is-direct{contain-intrinsic-inline-size:90vw;}
+:where(.rm-media-card,.rm-media-stage.is-direct,:has(> :is(.rm-media-card,.rm-media-stage.is-direct))){
+  min-width:0;max-width:100%;
+}
+.rm-media-card{container-type:inline-size;width:100%;gap:0;padding:6px;border-radius:var(--radius-card);}
 /* Give the picture, transport and file details one shared surface. */
 :root .rm-card:has(> .rm-media-card:only-child){padding:0;border-radius:var(--radius-card);}
 .rm-card > .rm-media-card:only-child{border:0;background:transparent;}
@@ -1665,36 +1708,55 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   grid-template-rows:auto calc(var(--rm-seek-height) + var(--rm-transport-height));
   background:var(--stage-inset);
 }
-.rm-media-stage:focus-visible{box-shadow:inset 0 0 0 2px color-mix(in oklab,var(--focus) 55%,transparent);}
+.rm-media-stage:focus-visible{outline:2px solid var(--text);outline-offset:2px;}
 .rm-media-stage:focus:not(:focus-visible){box-shadow:none;}
 .rm-media-stage > video{
   display:block;width:100%;max-height:var(--rm-media-max-height,480px);background:#111214;object-fit:contain;cursor:pointer;outline:none;
+  touch-action:manipulation;
 }
+.rm-media-stage.is-direct:not(:is(:fullscreen, :-webkit-full-screen)){
+  display:grid;grid-template-columns:minmax(0,1fr);
+}
+.rm-media-stage.is-direct > video{grid-area:1/1;}
+.rm-media-stage.is-direct > .is-error{grid-area:1/1;place-self:center;z-index:1;}
+.rm-media-stage.is-direct > video[data-rm-media-state="loading"]{aspect-ratio:16/9;pointer-events:none;}
 .rm-media-card .rm-media-stage{border:0;background:transparent;overflow:visible;}
 .rm-media-card .rm-media-stage.is-empty .rm-row{justify-content:center;flex-wrap:wrap;}
 .rm-media-card .rm-media-stage > video{
-  border-radius:var(--radius-control);min-width:0;
+  border-radius:var(--radius-control);min-width:0;grid-area:1/1;justify-self:center;
 }
 .rm-media-card .rm-media-stage:not(.is-empty):not(:is(:fullscreen, :-webkit-full-screen)){
   display:grid;grid-template-columns:minmax(0,1fr);align-items:center;
 }
-.rm-media-card .rm-media-stage > video{grid-area:1/1;}
-.rm-media-card .rm-media-stage > .rm-media-hud{grid-area:2/1;min-width:0;}
-/* Reserve the picture and transport through the initial read, failure
-   and retry. Video controls take over the same two rows on success. */
+.rm-media-stage > .rm-media-hud{grid-area:1/1;min-width:0;}
+/* Reserve both rows while loading. Once the dimensions are known, fit the
+   picture to both bounds without narrowing the timeline under a tall clip. */
 .rm-media-card .rm-media-stage.is-empty::before,
 .rm-media-card .rm-media-stage:not(:is(:fullscreen, :-webkit-full-screen)) > video{
-  aspect-ratio:16/9;max-height:var(--rm-media-max-height,480px);
+  --rm-picture-ratio:var(--rm-video-ratio,calc(16 / 9));
+  aspect-ratio:var(--rm-picture-ratio);max-height:var(--rm-media-max-height,480px);
+  max-width:calc(var(--rm-media-max-height,480px) * var(--rm-picture-ratio));
 }
 @container (max-width:440px){
   .rm-media-card .rm-media-stage.is-empty::before,
   .rm-media-card .rm-media-stage:not(:is(:fullscreen, :-webkit-full-screen)) > video{
-    aspect-ratio:4/3;
+    --rm-picture-ratio:var(--rm-video-ratio,calc(4 / 3));
   }
 }
 .rm-media-card .rm-media-stage.is-empty::before{
-  content:"";grid-area:1/1;width:100%;
-  background:#111214;border-radius:var(--radius-control);
+  content:"";grid-area:1/1;width:100%;justify-self:center;
+  background:var(--rm-block-fill);border-radius:var(--radius-control);
+}
+.rm-media-card .rm-media-stage.is-empty > video{pointer-events:none;}
+.rm-media-stage:is(.is-empty,.is-cover):not(.is-fullscreen) > video[poster]{background:var(--inset);}
+.rm-media-stage.is-empty:not(.is-awaiting-frame) > .rm-video-wait{
+  grid-area:2/1;align-self:end;background:transparent;color:var(--secondary);
+}
+.rm-media-stage.is-awaiting-frame > video{
+  background:radial-gradient(ellipse at 50% 38%,color-mix(in oklab,var(--brand-accent) 9%,var(--surface)),var(--inset));
+}
+.rm-media-stage.is-awaiting-frame .rm-video-wait{
+  color:var(--secondary);background:transparent;
 }
 .rm-media-card .rm-media-stage.is-empty::after{
   content:"";grid-area:2/1;width:calc(100% - 20px);align-self:start;margin-top:calc(var(--rm-seek-height)/2);
@@ -1703,58 +1765,100 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-media-card .is-empty > .rm-media-status{
   grid-area:1/1;z-index:1;max-width:calc(100% - 20px);max-height:100%;overflow:auto;
 }
+.rm-media-stage:not(:is(:fullscreen, :-webkit-full-screen)) .is-exit{display:none;}
+.rm-media-stage:is(:fullscreen, :-webkit-full-screen) .rm-media-status.is-error .rm-media-hud-btn{width:44px;height:44px;}
+.rm-media-stage:is(:fullscreen, :-webkit-full-screen) .rm-media-status.is-error .rm-btn{min-height:44px;padding-inline:20px;}
 .rm-media-stage .rm-media-status.is-error{
   background:var(--raised);border-radius:var(--radius-menu);border:1px solid var(--hairline);
   box-shadow:var(--elevation-raised);text-align:center;gap:12px;
 }
 .rm-media-stage .rm-video-wait{
   grid-area:1/1;align-self:center;justify-self:center;z-index:2;pointer-events:none;
-  display:inline-flex;flex-direction:row;align-items:center;gap:8px;border-radius:var(--radius-pill);
-  font-size:var(--text-caption);color:#fff;background:rgba(20,21,24,0.78);padding:8px 14px;
-  animation:rmVideoWaitIn var(--motion-feedback) var(--ease-standard) var(--motion-surface) both;
+  display:inline-flex;border-radius:var(--radius-round);
+  color:#fff;background:rgba(20,21,24,0.78);padding:10px;
 }
 .rm-video-wait::before{
   content:"";width:14px;height:14px;border-radius:var(--radius-round);
   border:2px solid color-mix(in srgb,currentColor 28%,transparent);border-top-color:currentColor;
-  animation:rmVideoWaitSpin var(--motion-activity) linear infinite;
+}
+@media(prefers-reduced-motion:no-preference){
+  :root:not([data-rm-reduced-motion]) .rm-video-wait{
+    animation:rmVideoWaitIn var(--motion-feedback) var(--ease-standard) var(--motion-surface) both;
+  }
+  :root:not([data-rm-reduced-motion]) .rm-video-wait::before{
+    animation:rmVideoWaitSpin var(--motion-activity) linear infinite;
+  }
 }
 @keyframes rmVideoWaitSpin{to{transform:rotate(1turn);}}
 @keyframes rmVideoWaitIn{from{opacity:0;}to{opacity:1;}}
-@media(prefers-reduced-motion:reduce){
-  .rm-media-stage .rm-video-wait,.rm-video-wait::before{animation:none;}
-}
 .rm-media-stage .rm-video-wait[hidden]{display:none;}
-.rm-media-stage:has(.rm-video-wait:not([hidden])) .rm-media-cover{visibility:hidden;}
-.rm-media-stage:is(:fullscreen, :-webkit-full-screen) .rm-video-wait{position:absolute;}
+.rm-media-stage:has(.rm-video-wait:not([hidden]),.rm-media-time-preview.is-show) .rm-media-cover{visibility:hidden;}
+
 .rm-media-stage{--rm-seek-height:34px;--rm-transport-height:36px;}
 .rm-media-hud{position:relative;display:flex;flex-wrap:wrap;align-items:center;}
+/* Video, audio and transfer controls share this class across different parents.
+   Keep these defaults before menu, pressed, focus and touch overrides. */
+:root .rm-media-hud-btn{
+  position:relative;width:28px;height:28px;border:0;border-radius:var(--radius-round);background:transparent;box-shadow:none;
+  color:var(--text);display:grid;place-items:center;cursor:pointer;flex:none;padding:0;
+  transition:background var(--motion-feedback,120ms) var(--ease-standard),color var(--motion-feedback,120ms) var(--ease-standard),transform var(--motion-feedback) var(--ease-spring);
+}
 .rm-media-timeline,.rm-media-tools{display:contents;}
-.rm-media-hud .is-step{order:1;}
+.rm-media-more:not([aria-expanded="true"]) + .rm-media-tools > .rm-media-hud-btn{display:none;}
+.rm-media-tools .rm-media-hud-btn{
+  display:flex;align-items:center;justify-content:center;gap:4px;flex:1;min-width:0;
+  border-radius:var(--radius-pill);font-size:var(--text-caption);line-height:1.2;
+}
+.rm-media-tools .rm-ic{flex:none;}
+.rm-media-tools .rm-media-hud-btn::after{content:attr(aria-label);overflow-wrap:anywhere;}
 .rm-media-timeline .rm-media-time:last-child{margin-inline-end:auto;}
 .rm-media-timeline .rm-media-time:last-child::before{content:"/";margin-inline:5px;opacity:0.55;}
 .rm-media-hud .is-mute{order:0;}
 .rm-media-rate{order:2;}
-.rm-media-hud .is-loop{order:3;}
-.rm-media-hud .is-download{order:4;}
+.rm-media-hud .is-download{order:3;}
 .rm-media-hud .is-expand{order:5;}
-.rm-media-hud-btn.is-download[aria-busy="true"]{cursor:progress;}
-.rm-media-hud-btn.is-download[aria-busy="true"] .rm-ic{animation:rmVideoWaitSpin var(--motion-activity) linear infinite;}
-@media(prefers-reduced-motion:reduce){
-  .rm-media-hud-btn.is-download[aria-busy="true"] .rm-ic{animation:none;}
+.rm-media-hud-btn.is-download[aria-busy="true"]:disabled{cursor:progress;}
+.rm-media-hud-btn.is-download[aria-expanded]::after{
+  content:"";position:absolute;right:12%;top:12%;width:7px;height:7px;border-radius:var(--radius-round);background:var(--brand-accent);
 }
-.rm-media-hud .rm-media-more{display:none;}
+.rm-media-hud-btn.is-download[aria-busy="true"]:not([aria-expanded]) .rm-ic{animation:rmVideoWaitSpin var(--motion-activity) linear infinite;}
+@media(prefers-reduced-motion:reduce){
+  .rm-media-hud-btn.is-download[aria-busy="true"]:not([aria-expanded]) .rm-ic{animation:none;}
+}
+.rm-media-card,.rm-audio-card{position:relative;}
+.rm-transfer:not([hidden]){
+  position:absolute;bottom:calc(100% + 6px);right:8px;z-index:6;
+  display:flex;align-items:center;gap:2px;width:min(320px,100% - 16px);
+  padding:5px 5px 5px 16px;border-radius:var(--radius-card);
+  background:var(--raised);color:var(--text);box-shadow:var(--elevation-raised);border:1px solid var(--hairline);
+}
+.rm-media-status .rm-transfer,.rm-audio-card .rm-transfer{bottom:6px;}
+.rm-transfer-info{flex:1;min-width:0;display:flex;align-items:baseline;flex-wrap:wrap;gap:5px 8px;
+  margin-right:6px;font-size:var(--text-caption);font-variant-numeric:tabular-nums;}
+.rm-transfer-info span{flex:1;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.rm-transfer-track{width:100%;height:4px;background:var(--hover);overflow:hidden;border-radius:var(--radius-pill);}
+.rm-transfer-track div{height:100%;background:var(--brand-accent);transform-origin:left;}
+.rm-transfer .rm-media-hud-btn{min-height:44px;min-width:44px;}
+.rm-media-hud .rm-media-more{display:grid;order:4;}
+.rm-media-hud .rm-media-more[aria-expanded="true"]{background:var(--hover);color:var(--brand-accent);}
 .rm-media-hud .rm-media-hud-btn:not(.is-primary):not([aria-pressed="true"]){color:var(--secondary);}
-.rm-media-hud .rm-media-scrub-rail{background:color-mix(in oklab,var(--text) 9%,transparent);}
-.rm-media-hud .rm-media-scrub-buf{background:color-mix(in oklab,var(--text) 11%,transparent);}
+.rm-media-hud .rm-media-scrub-rail{background:color-mix(in oklab,var(--text) 21%,transparent);}
+.rm-media-hud .rm-media-scrub-buf{background:color-mix(in oklab,var(--text) 27%,transparent);}
+.rm-media-hud .rm-media-scrub-fill{background:var(--text);box-shadow:none;}
+.rm-media-hud .rm-media-scrub-thumb{
+  background:var(--text);border:2px solid var(--raised);box-shadow:0 1px 4px rgba(0,0,0,.32);
+}
 .rm-media-timeline .rm-media-scrub{
   order:-1;flex:0 0 calc(100% - 20px);margin-inline:10px;height:var(--rm-seek-height);
 }
 .rm-media-timeline .rm-media-scrub-rail{height:5px;}
 .rm-media-timeline .rm-media-scrub-thumb{width:15px;height:15px;}
-.rm-media-hud.is-playing .rm-media-scrub:not(:hover,:focus-visible,.is-scrubbing) .rm-media-scrub-thumb{
-  transform:translate(-50%,-50%) scale(0);transition-delay:var(--motion-surface);
+@media(hover:hover) and (pointer:fine){
+  .rm-media-hud.is-playing .rm-media-scrub:not(:hover,:focus-visible,.is-scrubbing) .rm-media-scrub-thumb{
+    transform:translate(-50%,-50%) scale(0);transition-delay:var(--motion-surface);
+  }
 }
-.rm-media-hud .rm-media-scrub:focus-visible{box-shadow:inset 0 -2px 0 color-mix(in oklab,var(--focus) 72%,transparent);border-radius:var(--radius-pill);}
+.rm-media-hud .rm-media-scrub:focus-visible{box-shadow:inset 0 0 0 2px var(--text);border-radius:var(--radius-pill);}
 .rm-media-hud .rm-media-scrub:focus:not(:focus-visible){box-shadow:none;}
 .rm-media-scrub{
   position:relative;height:18px;display:flex;align-items:center;cursor:pointer;
@@ -1773,12 +1877,12 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 }
 .rm-media-scrub-fill{
   position:absolute;top:0;bottom:0;left:0;border-radius:999px;background:var(--brand-accent);
-  box-shadow:0 0 10px color-mix(in oklab,var(--brand-accent) 34%,transparent);pointer-events:none;
+  pointer-events:none;
 }
 .rm-media-scrub-thumb{
   position:absolute;top:50%;width:11px;height:11px;border-radius:50%;
   background:#fff;border:2px solid var(--brand-accent);
-  transform:translate(-50%,-50%) scale(0.82);box-shadow:0 2px 7px rgba(0,0,0,0.34),0 0 0 3px color-mix(in oklab,var(--brand-accent) 13%,transparent);
+  transform:translate(-50%,-50%) scale(0.82);box-shadow:0 2px 7px rgba(0,0,0,0.34);
   pointer-events:none;transition:transform var(--motion-feedback,120ms) var(--ease-standard);
 }
 .rm-media-scrub.is-scrubbing .rm-media-scrub-thumb{transform:translate(-50%,-50%) scale(1.16);}
@@ -1792,15 +1896,10 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   transition:opacity 100ms ease;
 }
 .rm-media-scrub-tip.is-show{opacity:1;}
-.rm-media-hud-btn{
-  position:relative;width:28px;height:28px;border:0;border-radius:var(--radius-round);background:transparent;
-  color:var(--text);display:grid;place-items:center;cursor:pointer;flex:none;padding:0;
-  transition:background var(--motion-feedback,120ms) var(--ease-standard),color var(--motion-feedback,120ms) var(--ease-standard),transform var(--motion-feedback) var(--ease-spring);
-}
 .rm-media-hud-btn[hidden]{display:none;}
 .rm-media-hud-btn:active{transform:scale(var(--press-scale-icon));}
 .rm-media-hud-btn.is-prev svg{transform:rotate(180deg);}
-.rm-media-hud-btn:focus-visible{outline:none;box-shadow:inset 0 0 0 2px color-mix(in oklab,var(--focus) 65%,transparent);}
+.rm-media-hud-btn:focus-visible{outline:none;box-shadow:inset 0 0 0 2px currentColor;}
 .rm-media-hud-btn:focus:not(:focus-visible){outline:none;box-shadow:none;}
 .rm-media-time{
   margin-left:4px;font-size:11px;font-weight:500;font-variant-numeric:tabular-nums;
@@ -1826,56 +1925,164 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 /* Reserve the duration width for the current time so seeking never moves the rail. */
 .rm-media-timeline .rm-media-time{margin:0;font-size:var(--text-caption);}
 .rm-media-clock{display:grid;color:var(--text);}
+.rm-media-timeline .rm-media-clock{margin-inline-start:6px;}
 .rm-media-clock > span{grid-area:1/1;}
 .rm-media-clock::before{content:attr(data-duration);grid-area:1/1;visibility:hidden;}
 .rm-media-time-preview{
-  position:absolute;left:0;bottom:calc(100% + 7px);z-index:3;
-  transform:translateX(-50%);padding:4px 8px;border:1px solid color-mix(in oklab,#fff 16%,transparent);
-  border-radius:999px;background:rgba(16,17,20,0.94);color:#fff;
-  box-shadow:0 5px 16px rgba(0,0,0,0.28);font-size:var(--text-micro,11px);
-  font-weight:600;font-variant-numeric:tabular-nums;line-height:1;white-space:nowrap;
-  pointer-events:none;opacity:0;visibility:hidden;transition:opacity 100ms ease;
+  position:absolute;bottom:calc(100% + 7px);z-index:3;
+  transform:translateX(-50%);padding:6px 10px;border:1px solid color-mix(in oklab,#fff 16%,transparent);
+  border-radius:var(--radius-pill);background:rgba(16,17,20,0.94);color:#fff;
+  box-shadow:var(--elevation-raised);font-size:var(--text-caption);
+  font-weight:var(--weight-semibold);font-variant-numeric:tabular-nums;line-height:1.2;white-space:nowrap;
+  pointer-events:none;opacity:0;visibility:hidden;transition:opacity var(--motion-feedback) var(--ease-standard);
 }
 .rm-media-time-preview.is-show{opacity:1;visibility:visible;}
+.rm-media-stage :is(.rm-media-time-preview,.video-gesture-badge):not([hidden]):has(> canvas){
+  --tip-edge:min(94px,44%,25cqi,max(56px,5px + min(54px,11vh) * var(--frame-ratio)));
+  display:grid;justify-items:center;gap:5px;width:calc(2 * var(--tip-edge));padding:4px 4px 7px;
+  border-radius:var(--radius-control);background:#111214;border:1px solid rgba(255,255,255,.2);
+  box-shadow:var(--elevation-raised);color:white;
+}
+.rm-media-stage :is(.rm-media-time-preview,.video-gesture-badge) > canvas{
+  display:block;width:100%;max-height:min(108px,22vh);object-fit:contain;border-radius:var(--radius-nav);
+}
 .rm-audio-inline .rm-media-time{margin-left:2px;}
 .rm-audio-inline > audio{display:none;}
 .rm-media-hud .rm-media-hud-btn{width:var(--rm-transport-height);height:var(--rm-transport-height);}
-.rm-media-hud .is-primary{background:transparent;color:var(--text);}
+.rm-media-hud .rm-media-hud-btn.is-primary{color:var(--secondary);background:transparent;}
 .rm-media-hud .rm-ic{width:17px;height:17px;}
-.rm-media-hud .is-primary .rm-ic{width:21px;height:21px;}
+.rm-media-hud .is-primary .rm-ic{width:16px;height:16px;stroke-width:2;}
+.rm-media-hud:not(.is-playing) .is-primary .rm-ic,.rm-media-cover .rm-ic{fill:currentColor;}
+.rm-media-hud .rm-media-clock{color:var(--text);font-weight:var(--weight-semibold);}
+.rm-media-hud .rm-media-time{font-size:var(--text-meta);}
+.rm-media-hud .is-expand .rm-ic{width:21px;height:21px;}
+.rm-media-card .rm-media-hud .rm-media-rate.is-sm{height:var(--rm-transport-height);border:none;}
+.rm-media-card .rm-media-hud .rm-media-rate:not(:focus-visible){box-shadow:none;}
+.rm-media-stage :is(.rm-media-rate,.rm-seg > button):focus-visible{box-shadow:inset 0 0 0 2px currentColor;}
+.rm-media-card .rm-media-hud .rm-media-rate[aria-expanded="true"]{background:var(--hover);}
 
 @media(pointer:coarse){
   .rm-media-stage{--rm-transport-height:44px;--rm-seek-height:44px;}
-  .rm-media-hud .rm-ic{width:18px;height:18px;}
+  .rm-media-hud .rm-ic{width:20px;height:20px;}
   .rm-media-hud .rm-media-time{font-size:var(--text-meta);}
   .rm-audio-inline .rm-media-hud-btn::after{content:"";position:absolute;inset:-8px;}
   .rm-media-ctrls .is-download,.rm-media-status .is-download{width:44px;height:44px;}
 }
-/* Keep the inline player's controls in the viewport when the stage enters native fullscreen. */
+/* The transport shares the picture's grid cell so waking it never changes
+   message height. Keep its hit area inside the visible pill. */
+.rm-media-stage:not(.is-fullscreen) > .rm-media-hud{
+  --text:white;--secondary:rgba(255,255,255,.88);--raised:#111214;
+  --hover:rgba(255,255,255,.15);--hairline:rgba(255,255,255,.22);--brand-accent:white;
+  align-self:end;z-index:2;flex-wrap:nowrap;margin:0 8px 8px;padding:2px 4px;
+  border-radius:var(--radius-pill);background:color-mix(in srgb,var(--raised) 82%,transparent);
+  box-shadow:inset 0 0 0 1px rgba(255,255,255,.16),var(--elevation-raised);
+  -webkit-backdrop-filter:var(--glass-tip-blur);backdrop-filter:var(--glass-tip-blur);
+  transition:opacity var(--motion-surface) var(--ease-standard),transform var(--motion-surface) var(--ease-standard);
+}
+.rm-media-stage:not(.is-fullscreen) .rm-media-hud > .is-primary{order:-2;}
+.rm-media-stage:not(.is-fullscreen) .rm-media-timeline .rm-media-time{order:-1;margin-inline-end:0;}
+.rm-media-stage:not(.is-fullscreen) .rm-media-timeline .rm-media-time:last-child{order:1;margin-inline-end:6px;}
+.rm-media-stage:not(.is-fullscreen) .rm-media-timeline .rm-media-time:last-child::before{content:none;}
+.rm-media-stage:not(.is-fullscreen) .rm-media-timeline .rm-media-scrub{
+  order:0;flex:1 1 0;min-width:0;margin-inline:14px 10px;height:var(--rm-transport-height);
+}
+.rm-media-stage:not(.is-fullscreen) .rm-media-hud > .is-mute{order:2;margin:0;}
+.rm-media-stage:not(.is-fullscreen) .rm-media-rate{display:none;}
+.rm-media-stage:not(.is-fullscreen) .rm-media-more[aria-expanded="true"] + .rm-media-tools{flex-wrap:wrap;gap:4px;}
+.rm-media-stage:not(.is-fullscreen) .rm-media-more[aria-expanded="true"] + .rm-media-tools .rm-seg{
+  display:flex;flex:0 0 100%;background:var(--hover);margin:0;
+}
+.rm-media-stage:not(.is-fullscreen) .rm-seg > button{color:var(--text);}
+.rm-media-stage:not(.is-fullscreen) .rm-seg > button[aria-pressed="true"]{color:var(--raised);background:var(--text);}
+@media(prefers-reduced-transparency:reduce){
+  .rm-media-stage:not(.is-fullscreen) > .rm-media-hud{background:var(--raised);backdrop-filter:none;}
+}
+.rm-media-stage:not(.is-fullscreen)[data-resting] > .rm-media-hud:not(:has(:focus-visible,.is-scrubbing,[aria-expanded="true"])){
+  opacity:0;transform:translateY(6px);pointer-events:none;
+}
+@container (width < 440px){
+  .rm-media-stage:not(.is-fullscreen) .rm-media-clock ~ .rm-media-time{display:none;}
+}
+@container (width < 370px){
+  .rm-media-stage:not(.is-fullscreen) .rm-media-hud:not(:has(.is-mute[hidden])) .rm-media-clock{display:none;}
+}
+/* In fullscreen the picture owns the viewport, including the space behind
+   the retractable controls. */
 .rm-media-stage:is(:fullscreen, :-webkit-full-screen){
-  width:100vw;height:100vh;max-height:none;display:flex;flex-direction:column;justify-content:center;
-  border:0;border-radius:0;background:#111214;overflow:hidden;
+  display:grid;grid-template: minmax(0,1fr) / minmax(0,1fr);place-items:center;
+  width:100%;height:100%;max-height:none;border:0;border-radius:0;background:#111214;overflow:hidden;
+  --rm-seek-height:44px;--rm-transport-height:44px;
 }
 .rm-media-stage:is(:fullscreen, :-webkit-full-screen) > video{
-  width:100%;height:auto;max-height:none;min-height:0;flex:1 1 auto;
-  border-radius:0;object-fit:contain;
+  grid-area:1/1;width:100%;height:100%;max-height:none;min-height:0;border-radius:0;object-fit:contain;
+  touch-action:none;-webkit-touch-callout:none;user-select:none;
 }
-.rm-media-stage:is(:fullscreen, :-webkit-full-screen) .rm-media-hud{
-  flex:none;width:100%;padding:0 max(10px,env(safe-area-inset-left)) max(4px,env(safe-area-inset-bottom))
-    max(10px,env(safe-area-inset-right));
-  background:linear-gradient(to bottom,transparent,color-mix(in oklab,#111214 92%,transparent) 28%);
+.rm-media-stage.is-fullscreen > .rm-media-hud{
+  --text:#fff;--secondary:rgba(255,255,255,.88);--raised:#111214;
+  --hover:rgba(255,255,255,.15);--hairline:rgba(255,255,255,.22);
+  --brand-accent:#fff;
+  grid-area:1/1;align-self:end;width:100%;z-index:2;
+  padding:0 max(14px,var(--sar,0px)) max(16px,var(--sab-eff,var(--sab,0px))) max(14px,var(--sal,0px));
+  background:linear-gradient(transparent,rgba(0,0,0,.8) 45%);
+  text-shadow:0 1px 3px rgba(0,0,0,.4);
+  transition:opacity var(--motion-surface) var(--ease-standard),transform var(--motion-surface) var(--ease-standard);
 }
-.rm-media-stage:is(:fullscreen, :-webkit-full-screen) .rm-media-timeline .rm-media-scrub{
-  flex-basis:calc(100% - 20px);margin-inline:10px;
+.rm-media-stage.is-fullscreen .rm-media-hud::before{
+  content:"";position:absolute;inset:-54px 0 0;z-index:-1;pointer-events:none;
+  background:linear-gradient(transparent,rgba(0,0,0,.58) 55%,transparent);
+}
+.rm-media-stage.is-fullscreen .rm-media-time{font-size:var(--text-body);}
+.rm-media-stage.is-fullscreen .rm-media-hud .rm-media-scrub-rail{background:color-mix(in srgb,white 24%,var(--raised));box-shadow:0 0 0 1px rgba(0,0,0,.4);}
+.rm-media-stage.is-fullscreen .rm-media-hud .rm-media-scrub-buf{background:rgba(255,255,255,.32);}
+.rm-media-stage.is-fullscreen .rm-media-scrub-thumb{width:17px;height:17px;}
+.rm-media-stage.is-fullscreen .rm-media-hud .rm-ic{width:22px;height:22px;}
+.rm-media-stage.is-fullscreen .is-primary .rm-ic{width:18px;height:18px;}
+.rm-media-stage.is-fullscreen .rm-media-rate .rm-ic{width:14px;height:14px;}
+.rm-media-stage.is-fullscreen .rm-media-hud .rm-media-rate{font-size:var(--text-body);color:#fff;}
+.rm-media-stage.is-fullscreen .rm-media-hud .rm-seg{background:var(--raised);}
+.rm-media-stage.is-fullscreen .rm-media-hud .rm-media-tools button{font-size:var(--text-meta);}
+.rm-media-stage.is-fullscreen .rm-media-hud .rm-media-tools button[aria-pressed="true"]{background:var(--text);color:var(--raised);}
+.rm-media-stage.is-fullscreen .rm-seg > button{color:var(--text);}
+.rm-media-stage.is-fullscreen .rm-seg > button[aria-pressed="true"]{background:var(--text);color:var(--raised);}
+.rm-video-heading{display:none;}
+.rm-media-stage.is-fullscreen .rm-video-heading{
+  display:flex;grid-area:1/1;align-self:start;align-items:center;gap:6px;width:100%;z-index:1;
+  padding:max(16px,var(--sat-eff,var(--sat,0px))) max(18px,var(--sar,0px)) 28px max(10px,var(--sal,0px));
+  background:linear-gradient(rgba(0,0,0,.72),transparent);color:white;
+  font-size:var(--text-body);font-weight:var(--weight-semibold);text-shadow:0 1px 3px rgba(0,0,0,.55);
+  transition:opacity var(--motion-surface) var(--ease-standard);
+}
+.rm-video-heading .rm-media-hud-btn{width:44px;height:44px;color:inherit;}
+.rm-video-heading span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+.rm-media-stage.is-fullscreen[data-resting] > .rm-video-heading:not(:has(:focus-visible)){opacity:0;pointer-events:none;}
+.rm-media-stage.is-fullscreen[data-resting] > video{cursor:none;}
+.rm-media-stage.is-fullscreen[data-resting] > .rm-media-hud:not(:has(:focus-visible,.is-scrubbing)){
+  opacity:0;transform:translateY(8px);pointer-events:none;
+}
+.rm-media-stage > .video-gesture-badge:not([hidden]){
+  grid-area:1/1;position:relative;z-index:3;pointer-events:none;
+  font-variant-numeric:tabular-nums;font-weight:var(--weight-semibold);white-space:pre;
+}
+.rm-media-stage > .video-gesture-badge:not([hidden]):not(:has(> canvas)){
+  border-radius:var(--radius-pill);
+  background:#111214;color:white;padding:10px 18px;font-size:var(--text-body);
+}
+@media(prefers-reduced-motion:reduce){
+  .rm-media-stage > :is(.rm-media-hud,.rm-video-heading){transition:none;}
+}
+@media(prefers-reduced-transparency:reduce){
+  .rm-media-stage.is-fullscreen > .rm-media-hud{background:#111214;}
+  .rm-media-stage.is-fullscreen .rm-media-hud::before{display:none;}
 }
 @media(pointer:coarse){
   .rm-media-timeline .rm-media-scrub{height:44px;flex-basis:calc(100% - 12px);margin-inline:6px;}
+  .rm-media-time-preview{bottom:calc(100% + 16px);font-size:var(--text-meta);}
   .rm-media-scrub-rail{height:6px;}
   .rm-media-scrub-thumb{width:16px;height:16px;}
   .rm-media-scrub.is-scrubbing .rm-media-scrub-rail{height:9px;}
 }
 @media(prefers-reduced-motion:reduce){
-  .rm-media-scrub-rail,.rm-media-scrub-thumb,.rm-media-card .rm-media-rate .rm-ic{transition:none;}
+  .rm-media-scrub-rail,.rm-media-scrub-thumb,.rm-media-time-preview,.rm-media-card .rm-media-rate .rm-ic{transition:none;}
 }
 .rm-media-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:0 2px;}
 .rm-media-meta{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1 1 200px;}
@@ -1884,7 +2091,7 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
 .rm-media-ctrls{display:flex;align-items:center;gap:6px;flex-wrap:wrap;}
 .rm-media-card .rm-media-bar{
   display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:8px 4px;
-  margin-inline:10px;padding:8px 0 4px;border-top:1px solid var(--hairline);
+  margin-inline:10px;padding:8px 0 4px;
 }
 .rm-media-card .rm-media-meta{overflow-wrap:anywhere;gap:3px;padding-right:6px;}
 .rm-media-card .rm-media-title{font-size:var(--text-body);line-height:1.35;text-wrap:pretty;}
@@ -1914,25 +2121,43 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   }
   .rm-media-rate.is-sm[aria-expanded="true"]{background:var(--hover);color:var(--brand-accent);}
   .rm-media-card .rm-media-bar{grid-template-columns:minmax(0,1fr) auto;}
+  .rm-media-hud .is-mute{order:-1;margin-right:5px;}
+  .rm-media-hud .is-primary{order:-2;}
+  .rm-media-timeline .rm-media-scrub{order:-3;}
+  .rm-media-hud .rm-seg,.rm-media-hud .rm-media-more[aria-expanded="true"] + .rm-media-tools{margin-right:8px;left:auto;}
 }
-/* The cover is a visual cue over the clickable video. Keep the real play
-   control and timeline in a single, persistent transport row. */
+/* Don't expose Android WebView's default stretched play poster. The
+   picture remains a tap target even while the video is being prepared. */
+.rm-media-stage.is-cover:not(.is-fullscreen) > video:not([poster]){opacity:0;}
 .rm-media-cover{display:none;}
-.rm-media-stage.is-cover:not(:is(:fullscreen, :-webkit-full-screen)) .rm-media-cover{
-  display:grid;place-items:center;grid-area:1/1;justify-self:center;pointer-events:none;z-index:1;
-  width:clamp(50px,9cqi,64px);aspect-ratio:1;border-radius:var(--radius-round);color:#fff;
-  background:rgba(20,21,24,0.78);border:1px solid rgba(255,255,255,0.24);box-shadow:var(--elevation-raised);
+.rm-media-stage.is-cover:not(:is(:fullscreen, :-webkit-full-screen)) .rm-media-cover,
+.rm-media-stage .rm-media-cover.is-feedback{
+  display:grid;place-items:center;grid-area:1/1;justify-self:center;z-index:1;padding:5px;cursor:pointer;
+  width:44px;aspect-ratio:1;border:0;border-radius:var(--radius-round);box-shadow:none;color:rgba(255,255,255,.9);
+  background:rgba(20,21,24,.54);background-clip:content-box;
+  transition:opacity var(--motion-feedback) var(--ease-standard);
 }
-.rm-media-cover .rm-ic{width:44%;height:44%;margin-left:4%;}
-:root[data-glass="off"] .rm-media-stage.is-cover .rm-media-cover{background:#111214;}
+.rm-media-cover .rm-ic{width:16px;height:16px;}
+/* The play path is optically centered on x=12 but spans y=4…19 in its 24-unit viewBox. */
+.rm-video-play path{transform:translateY(.5px);}
+.rm-media-stage:not([data-resting]) > button.rm-media-cover:not(:focus-visible){opacity:0;pointer-events:none;}
+.rm-media-cover:focus-visible{outline:var(--focus-ring-width,2px) solid currentColor;outline-offset:var(--focus-ring-offset,2px);}
+.rm-media-cover.is-feedback{pointer-events:none;animation:rmVideoFeedback calc(var(--motion-overlay) * 2) var(--ease-standard) both;}
+.rm-media-stage:is(:fullscreen, :-webkit-full-screen) .rm-media-cover.is-feedback{position:absolute;align-self:center;}
+@keyframes rmVideoFeedback{
+  from{opacity:0;transform:scale(.86);}
+  25%,55%{opacity:1;transform:scale(1);}
+  to{opacity:0;transform:scale(1.08);}
+}
+@media(prefers-reduced-motion:reduce){
+  .rm-media-stage .rm-media-cover.is-feedback{display:none;animation:none;}
+}
 @media(prefers-reduced-transparency:reduce){
-  .rm-media-stage.is-cover .rm-media-cover{background:#111214;}
+  .rm-media-stage .rm-media-cover{background-color:#111214;}
 }
 /* Short landscape phones have the width for a toolbar but little room for a footer. */
 @container (max-width:500px) or style(--rm-media-layout:compact){
   .rm-media-hud .rm-media-hud-btn{width:44px;height:44px;}
-  .rm-media-hud .rm-media-more{display:grid;order:6;}
-  .rm-media-hud .rm-media-more[aria-expanded="true"]{background:var(--hover);color:var(--brand-accent);}
   .rm-media-stage{--rm-transport-height:44px;}
   .rm-media-tools{display:none;}
   .rm-media-more[aria-expanded="true"] + .rm-media-tools{
@@ -1941,22 +2166,39 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   .rm-media-hud .rm-media-more[aria-expanded="true"] + .rm-media-tools .rm-seg{
     display:flex;flex:0 0 100%;background:var(--hover);
   }
-  .rm-media-tools .rm-media-hud-btn{
-    display:flex;align-items:center;justify-content:center;gap:4px;flex:1;min-width:0;
-    border-radius:var(--radius-pill);font-size:var(--text-caption);line-height:1.2;
-  }
-  .rm-media-tools .rm-ic{flex:none;}
-  .rm-media-tools .rm-media-hud-btn::after{content:attr(aria-label);overflow-wrap:anywhere;}
   .rm-media-card .rm-media-bar{
-    grid-template-columns:minmax(0,1fr) auto;gap:4px;margin-inline:6px;padding:2px 0 4px;border:0;
+    grid-template-columns:minmax(0,1fr) auto;gap:4px;margin-inline:6px;
   }
   .rm-media-card .rm-media-title{font-size:var(--text-body);}
   .rm-media-card .rm-media-meta{gap:1px;padding:0;}
   .rm-media-card .rm-media-ctrls .rm-btn.is-ghost span{display:none;}
   .rm-media-card .rm-media-ctrls .rm-btn.is-ghost .rm-ic{width:18px;height:18px;}
 }
+/* Clip the button fill to a smaller circle without shrinking its touch target.
+   Only direct buttons belong to the transport. The menu also contains labels. */
+:root[data-tier="mobile"] .rm-media-stage{--rm-transport-height:44px;}
+:root[data-tier="mobile"] .rm-media-hud > .rm-media-hud-btn{
+  padding:7px;background-clip:content-box;
+}
+:root[data-tier="mobile"] .rm-media-hud > .rm-media-hud-btn .rm-ic{width:16px;height:16px;}
+:root[data-tier="mobile"] .rm-media-hud .rm-media-time{font-size:var(--text-caption);}
+:root[data-tier="mobile"] .rm-media-hud .rm-media-clock{margin-inline-start:0;}
+:root[data-tier="mobile"] .rm-media-hud .rm-media-scrub-rail{height:3px;}
+:root[data-tier="mobile"] .rm-media-hud .rm-media-scrub-thumb{width:12px;height:12px;border-width:1.5px;}
+:root[data-tier="mobile"] .rm-media-hud .rm-media-scrub.is-scrubbing .rm-media-scrub-rail{height:6px;}
+:root[data-tier="mobile"] .rm-media-card .rm-media-title{font-size:var(--text-control);}
+:root[data-tier="mobile"] .rm-media-card .rm-media-ctrls .rm-btn.is-ghost .rm-ic{width:16px;height:16px;}
+/* Fullscreen controls need more contrast against moving pictures. */
+:root[data-tier="mobile"] .is-fullscreen .rm-media-hud > .rm-media-hud-btn{padding:5px;}
+:root[data-tier="mobile"] .is-fullscreen .rm-media-hud > .rm-media-hud-btn .rm-ic{width:18px;height:18px;}
+:root[data-tier="mobile"] .is-fullscreen .rm-media-time{font-size:var(--text-meta);}
+:root[data-tier="mobile"] .is-fullscreen .rm-media-scrub-rail{height:4px;}
+:root[data-tier="mobile"] .is-fullscreen .rm-media-scrub-thumb{width:14px;height:14px;}
 @container (max-width:310px){
   .rm-media-tools .rm-media-hud-btn{flex-direction:column;gap:2px;}
+  /* Six full touch targets no longer fit in one row. Keep both rows balanced. */
+  :root[data-tier="mobile"] .rm-media-hud .rm-media-tools .rm-seg{border-radius:var(--radius-card);}
+  :root[data-tier="mobile"] .rm-media-hud .rm-media-tools .rm-seg > button{flex-basis:30%;}
 }
 @container (max-width:304px) {
   .rm-media-timeline .rm-media-clock{margin-inline-end:auto;}
@@ -1966,6 +2208,43 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   .rm-media-timeline .rm-media-clock{display:none;}
   .rm-media-hud .is-primary{margin-inline-end:auto;}
 }
+/* A silent clip frees the mute slot for elapsed time on small phones. */
+@container (240px <= width <= 270px){
+  :root[data-tier="mobile"] .is-fullscreen .rm-media-hud:has(.is-mute[hidden]) .rm-media-clock:not(.has-hours){display:grid;}
+  :root[data-tier="mobile"] .is-fullscreen .rm-media-hud:has(.is-mute[hidden]):not(:has(.has-hours)) .is-primary{margin-inline-end:0;}
+}
+/* Keep the seek target and the two essential buttons usable as a column
+   narrows. Secondary controls remain available in fullscreen. */
+@container (width < 308px){
+  .rm-media-stage:not(.is-fullscreen) .rm-media-hud > :is(.is-mute,.rm-media-more,.rm-media-tools),
+  .rm-media-stage:not(.is-fullscreen) .rm-media-hud .rm-media-clock{display:none;}
+}
+@container (width < 232px){
+  .rm-media-stage:not(.is-fullscreen) .rm-media-hud > .is-download{display:none;}
+  .rm-media-card :is(.rm-media-title,.rm-media-cap){white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+}
+@container (width < 184px){
+  .rm-media-stage:not(.is-fullscreen) > .rm-media-hud{margin:0;padding:0;}
+}
+@container (width < 156px){
+  .rm-media-stage:not(.is-fullscreen) .rm-media-timeline .rm-media-scrub,.rm-media-card .rm-media-ctrls{display:none;}
+}
+/* Keep a measurable box even at zero width so revealing a hidden tab or
+   growing a column can restore this same player. */
+.rm-media-stage.is-folded:not(:is(:fullscreen, :-webkit-full-screen)){
+  height:1px;overflow:hidden;border-block:0;
+}
+.rm-media-stage.is-folded:not(:is(:fullscreen, :-webkit-full-screen)) > *{visibility:hidden;}
+.rm-media-card:has(> .rm-media-stage.is-folded){padding-block:0;border-block:0;border-color:transparent;background:transparent;}
+.rm-media-stage.is-folded + .rm-media-bar{display:none;}
+.rm-btn.rm-video-fallback{
+  display:flex;width:100%;min-width:0;min-height:44px;gap:8px;justify-content:flex-start;
+}
+.rm-video-fallback span{overflow:hidden;white-space:nowrap;text-overflow:ellipsis;}
+.rm-video-fallback .rm-ic{flex:none;}
+.rm-video-fallback .rm-ic:last-child{margin-inline-start:auto;}
+body > .rm-media-status.is-error .rm-row{justify-content:center;}
+body > .rm-media-status.is-error :is(.rm-btn,.rm-media-hud-btn){min-width:44px;min-height:44px;}
 @container (max-width:370px) or (500px < width <= 550px){
   .rm-media-hud:has(.has-hours) .rm-media-clock{margin-inline-end:auto;}
   .rm-media-stage .rm-media-clock.has-hours ~ .rm-media-time{display:none;}
@@ -2141,10 +2420,11 @@ img[data-rm-img][data-rm-img-state="error"]{display:none;}
   .rm-btn.is-sm{min-height:34px;padding:0 12px;}
   .rm-seg > button,.rm-tab,.rm-chip,.rm-sc-filter{min-height:36px;}
   .rm-tbl-view-seg > button{min-height:32px;padding:0 11px;}
-  .rm-tbl-sort-btn,.rm-disc-btn{min-height:44px;}
+  .rm-tbl-sort-btn,.rm-disc-card > .rm-disc-btn{min-height:44px;}
   .rm-tbl-search,.rm-input,.rm-select{font-size:16px;min-height:40px;height:auto;}
-  .rm-sc-pager > button{width:34px;height:34px;}
-  .rm-sc-hud-tr,.rm-cmp-knob{width:36px;height:36px;}
+  .rm-sc-root .rm-sc-pager > button,.rm-sc-stage > .rm-sc-hud-tr,.rm-sc-acts .rm-btn.is-sm{width:44px;height:44px;}
+  .rm-sc-root :is(.rm-sc-filter,.rm-seg > button,.rm-btn.is-sm){min-height:44px;}
+  .rm-cmp-knob{width:36px;height:36px;}
 }
 
 /* Glass freeze during glass=off, radial theme transition, or reduced transparency */
@@ -2248,10 +2528,8 @@ export function inferGenuiLibs(html: string, declared?: readonly GenuiLib[] | nu
 }
 
 const JSX_IN_SCRIPT_RE = /(?:\breturn\s*\(?|=>\s*\(?|\.render\s*\()\s*(?:<[A-Za-z][A-Za-z0-9._-]*[\s/>]|<>)/;
-const SCRIPT_TAG_RE = /<script\b([^>]*)>([\s\S]*?)<\/script[^>]*>/gi;
 const SCRIPT_TYPE_RE = /\btype\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
 const SCRIPT_SRC_RE = /(?<![A-Za-z0-9_-])src\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i;
-const NON_MARKUP_BLOCK_RE = /<(script|style)\b[^>]*>[\s\S]*?<\/\1>|<!--[\s\S]*?-->/gi;
 const RAW_MEDIA_TAG_RE = /<(img|video|audio)\b([^>]*)>/gi;
 const RAW_MEDIA_SRC_RE = /(?<![A-Za-z0-9_-])src\s*=\s*(?:"([^"\r\n]+)"|'([^'\r\n]+)')/i;
 const LOCAL_IMAGE_EXT_RE = /\.(?:png|jpe?g|webp|gif|avif|bmp|ico|svg)(?:[?#].*)?$/i;
@@ -2291,11 +2569,10 @@ export function rewriteRawLocalMediaTags(html: string): string {
 
   let out = "";
   let cursor = 0;
-  for (const m of html.matchAll(NON_MARKUP_BLOCK_RE)) {
-    const idx = m.index ?? 0;
-    if (idx > cursor) out += rewriteChunk(html.slice(cursor, idx));
-    out += m[0];
-    cursor = idx + m[0].length;
+  for (const { start, end } of genuiRawBlocks(html)) {
+    if (start > cursor) out += rewriteChunk(html.slice(cursor, start));
+    out += html.slice(start, end);
+    cursor = end;
   }
   if (cursor < html.length) out += rewriteChunk(html.slice(cursor));
   return out;
@@ -2303,30 +2580,34 @@ export function rewriteRawLocalMediaTags(html: string): string {
 
 function prepareGenuiUserHtml(html: string, hasReact: boolean): string {
   const bridged = rewriteRawLocalMediaTags(html);
-  if (!bridged.includes("<script") && !bridged.includes("<SCRIPT")) return bridged;
-  return bridged.replace(SCRIPT_TAG_RE, (full, attrs: string, body: string) => {
+  let out = "";
+  let cursor = 0;
+  for (const { tag, start, end, attrs, body } of genuiRawBlocks(bridged)) {
+    if (tag !== "script") continue;
     const srcMatch = SCRIPT_SRC_RE.exec(attrs);
     const srcVal = (srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3] ?? "").trim();
     if (srcVal && /^https?:\/\//i.test(srcVal)) {
-      // Blocked by offline `connect-src 'none'`; drop cleanly to avoid noisy CSP errors.
-      return "";
+      // Leave a separator so adjacent fragments cannot form new markup.
+      out += `${bridged.slice(cursor, start)} `;
+      cursor = end;
+      continue;
     }
     const typeMatch = SCRIPT_TYPE_RE.exec(attrs);
     const rawType = (typeMatch?.[1] ?? typeMatch?.[2] ?? typeMatch?.[3] ?? "").trim().toLowerCase();
     const isBabelOrJsx = rawType === "text/babel" || rawType === "text/jsx" || rawType === "text/tsx";
     const isPlainJs = !rawType || rawType === "text/javascript" || rawType === "application/javascript";
-    if (!isBabelOrJsx && !(hasReact && isPlainJs && JSX_IN_SCRIPT_RE.test(body))) {
-      return full;
-    }
+    if (!isBabelOrJsx && !(hasReact && isPlainJs && JSX_IN_SCRIPT_RE.test(body))) continue;
     try {
       const compiled = transpileGenuiJsxScript(body);
       const nextAttrs = isBabelOrJsx ? attrs.replace(SCRIPT_TYPE_RE, "").trim() : attrs.trim();
       const openTag = nextAttrs ? `<script ${nextAttrs}>` : "<script>";
-      return `${openTag}${escapeInlineScript(compiled)}</script>`;
+      out += `${bridged.slice(cursor, start)}${openTag}${escapeInlineScript(compiled)}</script>`;
+      cursor = end;
     } catch {
-      return full;
+      // Keep the original block if JSX compilation fails.
     }
-  });
+  }
+  return out + bridged.slice(cursor);
 }
 
 /**
@@ -2345,7 +2626,6 @@ const GENUI_TABLE_RUNTIME_JS = `
     var escapeAttr = ctx.escapeAttr;
     var isStreamOpen = typeof ctx.isStreamOpen === "function" ? ctx.isStreamOpen : function() { return false; };
     var computeNodeSig = typeof ctx.computeNodeSig === "function" ? ctx.computeNodeSig : function() { return ""; };
-    var tableSeq = 0;
 
     function parseSortNumeric(text) {
       var cleaned = String(text || "")
@@ -2414,9 +2694,22 @@ const GENUI_TABLE_RUNTIME_JS = `
     }
 
     function bindScrollHints(shell, scroll) {
+      var head = scroll.classList.contains("is-sticky-y") && scroll.querySelector(":scope > table > thead");
+      var sections = head ? Array.from(scroll.querySelectorAll(":scope > table > :is(tbody,tfoot)")) : [];
       function update() {
         var maxLeft = scroll.scrollWidth - scroll.clientWidth;
-        scroll.toggleAttribute("data-scrolled-y", scroll.scrollTop > 0);
+        // A caption scrolls away before the whole header group sticks. Read
+        // all section edges before writing so tall tables need one layout pass.
+        if (head) {
+          var pinned = scroll.scrollTop > 0 && !shell.closest(".is-card-view");
+          var bottom = pinned ? head.getBoundingClientRect().bottom : 0;
+          var cuts = sections.map(function(section) {
+            return pinned ? bottom - section.getBoundingClientRect().top : 0;
+          });
+          sections.forEach(function(section, i) {
+            section.style.clipPath = cuts[i] > 0 ? "inset(" + cuts[i] + "px 0 0)" : "";
+          });
+        }
         shell.classList.toggle("is-scroll-l", maxLeft > 3 && scroll.scrollLeft > 2);
         shell.classList.toggle("is-scroll-r", maxLeft > 3 && scroll.scrollLeft < maxLeft - 2);
       }
@@ -2445,14 +2738,22 @@ const GENUI_TABLE_RUNTIME_JS = `
       return lines.join("\\n");
     }
 
-    function hydrateSmartTables(rootEl) {
+    function hydrateSmartTables(rootEl, sourceRoot) {
       var scope = rootEl || document;
       if (!scope || !scope.querySelectorAll) return;
-      var hosts = scope.querySelectorAll("[data-rm-table]:not([data-rm-table-ready])");
+      // Number implicit tables in document order, including those already hydrated.
+      // A replaced node must use the same slot as a freshly opened copy of this card.
+      var hosts = scope.querySelectorAll("[data-rm-table]");
+      var sourceTables = null;
+      var implicitIndex = 0;
       for (var i = 0; i < hosts.length; i++) {
-        (function(host) {
-          if (isStreamOpen(host)) return;
-          var origSig = computeNodeSig(host);
+        var host = hosts[i];
+        var stateKey = host.getAttribute("data-state-key") || (++implicitIndex);
+        if (host.hasAttribute("data-rm-table-ready") || isStreamOpen(host)) continue;
+        // Compare against the pristine patch before entry animations or nested widgets change the markup.
+        if (sourceRoot && !sourceTables) sourceTables = sourceRoot.querySelectorAll("[data-rm-table]");
+        (function(host, tblKey) {
+          var origSig = computeNodeSig((sourceTables && sourceTables[i]) || host);
           if (origSig) host.__rmOrigSig = origSig;
           host.setAttribute("data-rm-table-ready", "1");
           var table = host.tagName === "TABLE" ? host : host.querySelector("table");
@@ -2478,7 +2779,6 @@ const GENUI_TABLE_RUNTIME_JS = `
             headerTexts.push((ths[hi].textContent || "").replace(/\\s+/g, " ").trim());
           }
 
-          var tblKey = "__rm_tbl_" + (host.getAttribute("data-state-key") || (++tableSeq));
           var saved = stateApi.get(tblKey, null);
           var query = saved && typeof saved.q === "string" ? saved.q : "";
           var sortCol = (!isComplex && saved && typeof saved.sortCol === "number") ? saved.sortCol : -1;
@@ -2562,11 +2862,15 @@ const GENUI_TABLE_RUNTIME_JS = `
           if (maxHAttr && maxHAttr !== "none") {
             scroll.style.maxHeight = maxHAttr;
             scroll.classList.add("is-sticky-y");
-          } else if (maxHAttr !== "none" && origRows.length >= 14) {
+          } else if (!ctx.inline && maxHAttr !== "none" && origRows.length >= 14) {
             scroll.style.maxHeight = "460px";
             scroll.classList.add("is-sticky-y");
           }
           if (host === table && table.parentNode) {
+            if (origSig) {
+              wrap.__rmOrigSig = origSig;
+              wrap.setAttribute("data-rm-morph-wrap", "TABLE");
+            }
             table.parentNode.insertBefore(wrap, table);
             scroll.appendChild(table);
           } else {
@@ -2828,7 +3132,7 @@ const GENUI_TABLE_RUNTIME_JS = `
           });
           apply();
           if (typeof requestAnimationFrame === "function") requestAnimationFrame(syncResponsiveMode);
-        })(hosts[i]);
+        })(host, "__rm_tbl_" + stateKey);
       }
     }
 
@@ -2881,7 +3185,7 @@ function buildGenuiBridgeScript(
   mermaidZoomLabel: string,
   initialState?: Record<string, string>,
   labels?: Record<string, string>,
-  streamMode = false,
+  options: { inline?: boolean | undefined; streamMode?: boolean } = {},
 ): string {
   const payload = serializeInlineScriptJson({
     nonce,
@@ -2892,7 +3196,8 @@ function buildGenuiBridgeScript(
     mermaidLoadingLabel,
     mermaidZoomLabel,
     icons: ICON_PATHS,
-    streamMode,
+    streamMode: options.streamMode ?? false,
+    inline: options.inline ?? false,
   });
   return `(function(global){
   var cfg = ${payload};
@@ -2916,6 +3221,16 @@ function buildGenuiBridgeScript(
   var playbackSequence = 0;
   var expandedVideo = null;
   var attachVideoParts = ${attachMediaParts};
+  var bindGestures = ${bindVideoGestures};
+  var makeVideoPreview = ${createVideoPreview};
+  var createFullscreenRequest = ${createVideoFullscreenRequest};
+  var fullscreenElement = ${fullscreenElement};
+  var exitFullscreen = ${exitFullscreen};
+  function leaveVideoFullscreen() {
+    exitFullscreen(document).catch(function() {
+      sendAction("toast", {text: lbl("fullscreenFailed", "Could not exit fullscreen"), kind: "err"});
+    });
+  }
   var animateVideoProgress = ${followVideoProgress};
   var createdBlobUrls = [];
   var compareSeq = 0;
@@ -3117,7 +3432,7 @@ function buildGenuiBridgeScript(
     }
   }
 
-  function rpcCall(method, payloadObj) {
+  function rpcCall(method, payloadObj, progress) {
     return new Promise(function(resolve, reject) {
       var id = "rpc-" + (++rpcSeq);
       var timeoutMs = method === "loadMedia" || method === "mediaPart" ? 120000 : method === "loadImage" ? 45000 : 20000;
@@ -3128,7 +3443,7 @@ function buildGenuiBridgeScript(
           reject(new Error("RPC timeout: " + method));
         }
       }, timeoutMs);
-      rpcPending[id] = { resolve: resolve, reject: reject, timer: timer };
+      rpcPending[id] = { resolve: resolve, reject: reject, timer: timer, progress: progress };
       try {
         parent.postMessage({ __ramulusGenuiRpc: true, nonce: nonce, callId: id, method: method, payload: payloadObj || {} }, "*");
       } catch (err) {
@@ -3143,12 +3458,19 @@ function buildGenuiBridgeScript(
     return typeof elOrId === "string" ? document.getElementById(elOrId) : elOrId;
   }
 
+  function showLoadingDots(el, label) {
+    el.setAttribute("role", "status");
+    el.setAttribute("aria-label", label);
+    el.innerHTML = '<span class="loading-dots" aria-hidden="true"><span></span><span></span><span></span></span>';
+  }
   function renderMermaidInto(el, code, track) {
     if (!el || typeof code !== "string" || !code.trim()) return Promise.resolve("");
     var trimmed = code.trim();
     if (!el.classList.contains("rm-mermaid")) el.classList.add("rm-mermaid");
     if (!el.querySelector("svg")) {
-      el.innerHTML = '<span class="rm-mermaid-loading">' + escapeAttr(cfg.mermaidLoadingLabel || "Rendering diagram…") + '</span>';
+      var pending = document.createElement("span");
+      showLoadingDots(pending, cfg.mermaidLoadingLabel || "Rendering diagram…");
+      el.replaceChildren(pending);
     }
     if (track) {
       var found = false;
@@ -3301,7 +3623,7 @@ function buildGenuiBridgeScript(
       msg.textContent = isRelayGate
         ? lbl("relayLargeMediaTitle", "Large file paused on Free Relay")
         : (img.getAttribute("alt") || rawPath.split(/[\\\\/]/).pop() || "Image") + " · " + lbl("previewUnavailable", "Preview unavailable");
-      if (!isRelayGate && img.closest(".rm-shot-frame")) msg.textContent = lbl("previewUnavailable", "Preview unavailable");
+      if (!isRelayGate && img.closest(".rm-shot-frame,.rm-sc-thumb-frame")) msg.textContent = lbl("previewUnavailable", "Preview unavailable");
       fb.appendChild(msg);
       if (rawPath && rawPath.toLowerCase().indexOf("data:image/") !== 0) {
         var btn = document.createElement("button");
@@ -3577,14 +3899,16 @@ function buildGenuiBridgeScript(
         });
         body.appendChild(stage);
       }
-      hydrateLocalImages(body);
+      // The containing widget hydrates the initial images after mounting.
+      // A cache hit here would try to commit to a still-detached image.
+      if (body.isConnected) hydrateLocalImages(body);
       scheduleMeasure();
     }
 
     bWipe.addEventListener("click", function() { if (mode !== "wipe") { mode = "wipe"; saveCmpState(); renderMode(); } });
     bSplit.addEventListener("click", function() { if (mode !== "split") { mode = "split"; saveCmpState(); renderMode(); } });
     if (stateKey) {
-      stateApi.onChange(function(changedKey) {
+      wrap.__rmStopSync = stateApi.onChange(function(changedKey) {
         if (changedKey && changedKey !== stateKey) return;
         var next = stateApi.get(stateKey, null);
         if (!next || typeof next !== "object") return;
@@ -3775,9 +4099,126 @@ function buildGenuiBridgeScript(
           }
         }
 
+        function makeCaption(cur) {
+          var copy = document.createElement("div");
+          copy.className = "rm-sc-copy";
+          copy.setAttribute("aria-hidden", "true");
+          var tagRow = document.createElement("div");
+          tagRow.className = "rm-sc-tags";
+          if (cur.tags.length > 0 || cur.status) {
+            var pill = document.createElement("span");
+            pill.className = "rm-sc-tag-pill";
+            var sc2 = statusClass(cur.status);
+            if (sc2) pill.innerHTML = '<i class="rm-sc-dot ' + sc2 + '"></i>';
+            var pillTxt = document.createElement("span");
+            pillTxt.textContent = cur.tags.join(" · ") || cur.status;
+            pill.appendChild(pillTxt);
+            tagRow.appendChild(pill);
+          }
+          if (cur.file) {
+            var fileBtn = document.createElement("button");
+            fileBtn.type = "button";
+            fileBtn.className = "rm-btn is-ghost is-sm";
+            fileBtn.innerHTML = renderIconSvg("file", { size: 13 }) + "<span>" + escapeAttr(cur.file.split(/[\\\\/]/).pop() || cur.file) + "</span>";
+            fileBtn.addEventListener("click", function() { if (global.ramulus) global.ramulus.openFile(cur.file); });
+            fileBtn.title = cur.file;
+            tagRow.appendChild(fileBtn);
+          }
+          if (tagRow.childElementCount) copy.appendChild(tagRow);
+          var capEl = document.createElement("div");
+          capEl.className = "rm-sc-cap";
+          capEl.textContent = cur.caption;
+          copy.appendChild(capEl);
+          if (cur.note) {
+            var noteNode = document.createElement("div");
+            noteNode.className = "rm-sc-note";
+            noteNode.textContent = cur.note;
+            copy.appendChild(noteNode);
+          }
+          return copy;
+        }
+
+        function showImage(media, item, list, thumbnail) {
+          var previous = media.firstElementChild;
+          if (previous && !previous.naturalWidth) previous = media.querySelector(".is-outgoing");
+          var image = makeBoundImg(item.src, item.caption, "rm-sc-stage-img rm-zoomable", 1200);
+          image.addEventListener("click", function() { openGalleryAt(list, activeIdx); });
+          media.replaceChildren(image);
+          // Keep at most one decoded frame over the incoming picture. An interrupted
+          // load belongs to its own element and cannot commit over a newer selection.
+          if (previous && previous.naturalWidth && !current.reducedMotion) {
+            previous.className = "rm-sc-stage-img is-outgoing";
+            previous.setAttribute("aria-hidden", "true");
+            media.appendChild(previous);
+          }
+          image.addEventListener("load", function() {
+            if (media.firstElementChild !== image) return;
+            image.style.setProperty("--rm-sc-ratio", String(image.naturalWidth / image.naturalHeight));
+            // A successful retry also repairs the persistent thumbnail without another read.
+            if (thumbnail && thumbnail.getAttribute("data-rm-img-state") === "error") {
+              clearImageFallback(thumbnail);
+              applyImageUrl(thumbnail, image.src, item.src, true, 320);
+            }
+            if (previous && previous.parentNode === media) {
+              previous.addEventListener("animationend", function() { previous.remove(); }, { once: true });
+              previous.classList.add("is-leaving");
+            }
+          }, { once: true });
+          hydrateLocalImages(media);
+        }
+
+        function revealThumb(strip, button, animate) {
+          if (!button || !strip.clientWidth) return;
+          // Only scroll this strip. Include the selection ring, and cancel an
+          // unfinished scroll even if the new target is already in view.
+          var left = strip.scrollLeft;
+          var start = button.offsetLeft - 2;
+          var end = button.offsetLeft + button.offsetWidth + 2 - strip.clientWidth;
+          var target = Math.max(end, Math.min(start, left));
+          strip.scrollTo({ left: target, behavior: animate && target !== left && !current.reducedMotion ? "smooth" : "instant" });
+        }
+
+        var updateSlide = null;
+        var slideGroup;
+        var comparison = null;
+        function clearCompare() {
+          if (!comparison) return;
+          if (comparison.__rmStopSync) comparison.__rmStopSync();
+          comparison.remove();
+          comparison = null;
+        }
+
+        function selectSlide(idx) {
+          if (idx === activeIdx || !updateSlide) return;
+          activeIdx = idx;
+          saveScState();
+          updateSlide();
+        }
+
+        function stepSlide(delta) {
+          var count = filteredShots().length;
+          if (count > 1) selectSlide((activeIdx + delta + count) % count);
+        }
+
+        function navButton(delta, edge) {
+          var btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = (edge ? "rm-glass-pill rm-sc-edge-nav " : "") + (delta < 0 ? "is-prev" : "is-next");
+          btn.setAttribute("aria-label", delta < 0 ? lbl("prev", "Previous") : lbl("next", "Next"));
+          btn.innerHTML = renderIconSvg("chev", { size: edge ? 15 : 13 });
+          btn.addEventListener("click", function() { stepSlide(delta); });
+          return btn;
+        }
+
         function render() {
           var list = filteredShots();
           if (activeIdx >= list.length) activeIdx = Math.max(0, list.length - 1);
+          if (viewMode === "spotlight" && updateSlide && slideGroup === activeGroup) {
+            updateSlide();
+            return;
+          }
+          updateSlide = null;
+          clearCompare();
           bSpot.setAttribute("aria-pressed", viewMode === "spotlight" ? "true" : "false");
           bGrid.setAttribute("aria-pressed", viewMode === "grid" ? "true" : "false");
           renderFilters();
@@ -3854,79 +4295,32 @@ function buildGenuiBridgeScript(
             }
             bodyEl.appendChild(grid);
           } else {
-            var cur = list[activeIdx];
-            if (!cur) return;
-            if (cur.before) {
-              bodyEl.appendChild(createCompareNode({
-                before: cur.before,
-                after: cur.src,
-                beforeLabel: cur.beforeLabel,
-                afterLabel: cur.afterLabel,
-                maxEdge: 1200,
-                stateKey: scStateKey + "_cmp_" + activeIdx,
-              }));
-            } else {
-              var stage = document.createElement("div");
-              stage.className = "rm-sc-stage";
-              var heroImg = makeBoundImg(cur.src, cur.caption, "rm-sc-stage-img rm-zoomable", 1200);
-              heroImg.addEventListener("click", function() { openGalleryAt(list, activeIdx); });
-              stage.appendChild(heroImg);
-              var tr = document.createElement("button");
-              tr.type = "button";
-              tr.className = "rm-glass-pill rm-sc-hud-tr";
-              tr.setAttribute("aria-label", lbl("openFullRes", "Open full resolution"));
-              tr.title = lbl("openFullRes", "Open full resolution");
-              tr.innerHTML = renderIconSvg("fullscreen", { size: 14 });
-              tr.addEventListener("click", function() { openGalleryAt(list, activeIdx); });
-              stage.appendChild(tr);
-
-              if (list.length > 1) {
-                var ePrev = document.createElement("button");
-                ePrev.type = "button";
-                ePrev.className = "rm-glass-pill rm-sc-edge-nav is-prev";
-                ePrev.setAttribute("aria-label", lbl("prev", "Previous"));
-                ePrev.innerHTML = renderIconSvg("chev", { size: 15 });
-                ePrev.addEventListener("click", function(ev) { ev.stopPropagation(); activeIdx = (activeIdx - 1 + list.length) % list.length; saveScState(); render(); });
-                var eNext = document.createElement("button");
-                eNext.type = "button";
-                eNext.className = "rm-glass-pill rm-sc-edge-nav is-next";
-                eNext.setAttribute("aria-label", lbl("next", "Next"));
-                eNext.innerHTML = renderIconSvg("chev", { size: 15 });
-                eNext.addEventListener("click", function(ev) { ev.stopPropagation(); activeIdx = (activeIdx + 1) % list.length; saveScState(); render(); });
-                stage.appendChild(ePrev);
-                stage.appendChild(eNext);
-              }
-              bodyEl.appendChild(stage);
+            var cur;
+            var stage = document.createElement("div");
+            stage.className = "rm-sc-stage";
+            var media = document.createElement("div");
+            media.className = "rm-sc-image";
+            stage.appendChild(media);
+            var tr = document.createElement("button");
+            tr.type = "button";
+            tr.className = "rm-glass-pill rm-sc-hud-tr";
+            tr.setAttribute("aria-label", lbl("openFullRes", "Open full resolution"));
+            tr.title = lbl("openFullRes", "Open full resolution");
+            tr.innerHTML = renderIconSvg("fullscreen", { size: 14 });
+            tr.addEventListener("click", function() { openGalleryAt(list, activeIdx); });
+            stage.appendChild(tr);
+            if (list.length > 1) {
+              stage.appendChild(navButton(-1, true));
+              stage.appendChild(navButton(1, true));
             }
+            bodyEl.appendChild(stage);
 
             var meta = document.createElement("div");
             meta.className = "rm-sc-meta";
-            var copy = document.createElement("div");
-            copy.className = "rm-sc-copy";
-            if (cur.tags.length > 0 || cur.status) {
-              var tagRow = document.createElement("div");
-              tagRow.className = "rm-sc-tags";
-              var pill = document.createElement("span");
-              pill.className = "rm-sc-tag-pill";
-              var sc2 = statusClass(cur.status);
-              if (sc2) pill.innerHTML = '<i class="rm-sc-dot ' + sc2 + '"></i>';
-              var pillTxt = document.createElement("span");
-              pillTxt.textContent = cur.tags.join(" · ") || cur.status;
-              pill.appendChild(pillTxt);
-              tagRow.appendChild(pill);
-              copy.appendChild(tagRow);
-            }
-            var capEl = document.createElement("div");
-            capEl.className = "rm-sc-cap";
-            capEl.textContent = cur.caption;
-            copy.appendChild(capEl);
-            if (cur.note) {
-              var noteNode = document.createElement("div");
-              noteNode.className = "rm-sc-note";
-              noteNode.textContent = cur.note;
-              copy.appendChild(noteNode);
-            }
-            meta.appendChild(copy);
+            var copies = document.createElement("div");
+            copies.className = "rm-sc-copies";
+            for (var c = 0; c < list.length; c++) copies.appendChild(makeCaption(list[c]));
+            meta.appendChild(copies);
 
             var acts = document.createElement("div");
             acts.className = "rm-sc-acts";
@@ -3952,34 +4346,16 @@ function buildGenuiBridgeScript(
               });
               acts.appendChild(dlImgBtn);
             }
-            if (cur.file) {
-              var fileBtn = document.createElement("button");
-              fileBtn.type = "button";
-              fileBtn.className = "rm-btn is-ghost is-sm";
-              fileBtn.innerHTML = renderIconSvg("file", { size: 13 }) + "<span>" + escapeAttr(cur.file.split(/[\\\\/]/).pop() || cur.file) + "</span>";
-              fileBtn.addEventListener("click", function() { if (global.ramulus) global.ramulus.openFile(cur.file); });
-              acts.appendChild(fileBtn);
-            }
             if (list.length > 1) {
               var pager = document.createElement("div");
               pager.className = "rm-sc-pager";
-              var pPrev = document.createElement("button");
-              pPrev.type = "button";
-              pPrev.className = "is-prev";
-              pPrev.setAttribute("aria-label", lbl("prev", "Previous"));
-              pPrev.innerHTML = renderIconSvg("chev", { size: 13 });
-              pPrev.addEventListener("click", function() { activeIdx = (activeIdx - 1 + list.length) % list.length; saveScState(); render(); });
               var cnt = document.createElement("span");
               cnt.className = "rm-sc-count";
-              cnt.textContent = (activeIdx + 1) + " / " + list.length;
-              var pNext = document.createElement("button");
-              pNext.type = "button";
-              pNext.setAttribute("aria-label", lbl("next", "Next"));
-              pNext.innerHTML = renderIconSvg("chev", { size: 13 });
-              pNext.addEventListener("click", function() { activeIdx = (activeIdx + 1) % list.length; saveScState(); render(); });
-              pager.appendChild(pPrev);
+              cnt.style.minWidth = (String(list.length).length * 2 + 3) + "ch";
+              cnt.setAttribute("aria-live", "polite");
+              pager.appendChild(navButton(-1, false));
               pager.appendChild(cnt);
-              pager.appendChild(pNext);
+              pager.appendChild(navButton(1, false));
               acts.appendChild(pager);
             }
             meta.appendChild(acts);
@@ -3994,13 +4370,9 @@ function buildGenuiBridgeScript(
                   var tb = document.createElement("button");
                   tb.type = "button";
                   tb.className = "rm-sc-thumb";
-                  if (idx === activeIdx) {
-                    tb.setAttribute("aria-current", "true");
-                    activeBtn = tb;
-                  }
                   var tf = document.createElement("div");
                   tf.className = "rm-sc-thumb-frame";
-                  tf.appendChild(makeBoundImg(item.src, item.caption, "", 320));
+                  tf.appendChild(makeBoundImg(item.src, "", "", 320));
                   var stc = statusClass(item.status);
                   if (stc) {
                     var dt = document.createElement("i");
@@ -4012,17 +4384,59 @@ function buildGenuiBridgeScript(
                   tl2.textContent = item.caption;
                   tb.appendChild(tf);
                   tb.appendChild(tl2);
-                  tb.addEventListener("click", function() {
-                    if (activeIdx !== idx) { activeIdx = idx; saveScState(); render(); }
-                  });
+                  tb.addEventListener("click", function() { selectSlide(idx); });
                   strip.appendChild(tb);
                 })(list[k], k);
               }
               bodyEl.appendChild(strip);
-              if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
-                try { activeBtn.scrollIntoView({ behavior: "smooth", block: "nearest", inline: "nearest" }); } catch (_) {}
+              var stripWidth = strip.clientWidth;
+              if (typeof ResizeObserver !== "undefined") {
+                new ResizeObserver(function() {
+                  if (strip.clientWidth === stripWidth) return;
+                  stripWidth = strip.clientWidth;
+                  revealThumb(strip, activeBtn, false);
+                }).observe(strip);
               }
             }
+
+            var activeCopy = null;
+            slideGroup = activeGroup;
+            updateSlide = function() {
+              cur = list[activeIdx];
+              if (activeCopy) activeCopy.setAttribute("aria-hidden", "true");
+              activeCopy = copies.children[activeIdx];
+              activeCopy.removeAttribute("aria-hidden");
+
+              clearCompare();
+              stage.classList.toggle("is-compare", Boolean(cur.before));
+              if (cur.before) {
+                media.replaceChildren();
+                comparison = createCompareNode({
+                  before: cur.before,
+                  after: cur.src,
+                  beforeLabel: cur.beforeLabel,
+                  afterLabel: cur.afterLabel,
+                  maxEdge: 1200,
+                  stateKey: scStateKey + "_cmp_" + activeIdx,
+                });
+                stage.appendChild(comparison);
+                hydrateLocalImages(comparison);
+              } else {
+                showImage(media, cur, list, strip && strip.children[activeIdx].querySelector("img"));
+              }
+
+              if (strip) {
+                var previous = activeBtn;
+                if (previous) previous.removeAttribute("aria-current");
+                activeBtn = strip.children[activeIdx];
+                activeBtn.setAttribute("aria-current", "true");
+                cnt.textContent = (activeIdx + 1) + " / " + list.length;
+                if (previous && document.activeElement === previous) activeBtn.focus({ preventScroll: true });
+                revealThumb(strip, activeBtn, Boolean(previous));
+              }
+              scheduleMeasure();
+            };
+            updateSlide();
           }
 
           hydrateLocalImages(bodyEl);
@@ -4033,11 +4447,11 @@ function buildGenuiBridgeScript(
         bGrid.addEventListener("click", function() { if (viewMode !== "grid") { viewMode = "grid"; saveScState(); render(); } });
         root.setAttribute("tabindex", "-1");
         root.addEventListener("keydown", function(ev) {
-          if (viewMode !== "spotlight") return;
-          var list = filteredShots();
-          if (list.length <= 1) return;
-          if (ev.key === "ArrowLeft") { ev.preventDefault(); activeIdx = (activeIdx - 1 + list.length) % list.length; saveScState(); render(); }
-          else if (ev.key === "ArrowRight") { ev.preventDefault(); activeIdx = (activeIdx + 1) % list.length; saveScState(); render(); }
+          if (viewMode !== "spotlight" || ev.defaultPrevented) return;
+          if (ev.key === "ArrowLeft" || ev.key === "ArrowRight") {
+            ev.preventDefault();
+            stepSlide(ev.key === "ArrowLeft" ? -1 : 1);
+          }
         });
         stateApi.onChange(function(changedKey) {
           if (changedKey && changedKey !== scStateKey) return;
@@ -4132,7 +4546,8 @@ function buildGenuiBridgeScript(
 
   function formatMediaClock(sec) {
     if (!isFinite(sec) || sec < 0) return "0:00";
-    var total = Math.floor(sec);
+    // A final MediaSource timestamp can be microseconds short of a whole second.
+    var total = Math.floor(Math.round(sec * 1000) / 1000);
     var h = Math.floor(total / 3600);
     var m = Math.floor((total % 3600) / 60);
     var s = total % 60;
@@ -4150,10 +4565,11 @@ function buildGenuiBridgeScript(
     var allowLarge = Boolean(opts && opts.allowLarge);
     var force = Boolean(opts && opts.force);
     var segmented = Boolean(opts && opts.segmented && (global.MediaSource || global.ManagedMediaSource));
-    var cacheKey = JSON.stringify([trimmed, allowLarge, segmented]);
+    var convert = Boolean(segmented && opts.convert);
+    var cacheKey = JSON.stringify([trimmed, allowLarge, segmented, convert]);
     if (!force && mediaUrlCache[cacheKey]) return Promise.resolve(mediaUrlCache[cacheKey]);
     if (!force && mediaPromiseCache[cacheKey]) return mediaPromiseCache[cacheKey];
-    var p = rpcCall("loadMedia", { path: trimmed, allowLarge: allowLarge, segmented: segmented }).then(async function(res) {
+    var p = rpcCall("loadMedia", { path: trimmed, allowLarge: allowLarge, segmented: segmented, convert: convert }).then(async function(res) {
       if (!res || (!res.blob && !res.parts)) throw new Error(lbl("mediaUnavailable", "Media unavailable"));
       var url = null;
       var detectedAudio = res.parts ? res.parts.hasAudio : null;
@@ -4168,6 +4584,8 @@ function buildGenuiBridgeScript(
       var out = {
         url: url,
         parts: res.parts,
+        canConvert: res.canConvert === true,
+        converted: convert,
         mime: res.mime || "video/mp4",
         name: res.name || trimmed.split(/[\\\\/]/).pop() || "media",
         path: res.path || trimmed,
@@ -4190,27 +4608,36 @@ function buildGenuiBridgeScript(
       media.addEventListener("error", fail, { once: true });
       media.src = original.url;
     }
-    if (!res.parts) { useOriginal(res); return; }
-    var player = ++playbackSequence;
+    // A locally playable container can still hold an unsupported codec.
+    // Try the Host decoder once, without falling back to the same Blob again.
+    if (!res.parts) {
+      if (!res.canConvert) { useOriginal(res); return; }
+      media.addEventListener("error", recover, { once: true });
+      media.src = res.url;
+      return;
+    }
     var recovering = false;
-    function recover() {
+    function recover(reason) {
       if (recovering || !media.isConnected) return;
       recovering = true;
       media.removeEventListener("error", recover);
+      // A failed transfer must not silently switch to fetching the entire movie.
+      if (res.converted || reason === "preview.mediaReadFailed") { fail(new Error(reason)); return; }
       var time = media.currentTime;
       var resume = !media.paused && !media.ended;
       var rate = media.playbackRate;
       media.pause();
       media.removeAttribute("src");
       media.load();
-      loadMediaViaHost(rawPath, { allowLarge: allowLarge }).then(function(original) {
+      loadMediaViaHost(rawPath, { allowLarge: allowLarge, segmented: res.canConvert, convert: res.canConvert }).then(function(original) {
         if (!media.isConnected) return;
         media.addEventListener("loadedmetadata", function() {
           media.playbackRate = rate;
           if (time > 0) media.currentTime = Math.min(time, media.duration || Infinity);
           if (resume) media.play().catch(function() {});
         }, { once: true });
-        useOriginal(original);
+        if (res.canConvert) attachVideoSource(media, rawPath, original, fail, allowLarge);
+        else useOriginal(original);
       }).catch(fail);
     }
     var Source = global.MediaSource || global.ManagedMediaSource;
@@ -4219,21 +4646,64 @@ function buildGenuiBridgeScript(
     media.addEventListener("error", recover, { once: true });
     if (Source === global.ManagedMediaSource) media.disableRemotePlayback = true;
     var url = URL.createObjectURL(source);
+    var player = ++playbackSequence;
     var stop = attachVideoParts(media, source, res.parts.mime, {
       duration: res.parts.duration, partSeconds: res.parts.partSeconds,
-      readPart: function(index) {
-        return rpcCall("mediaPart", { path: rawPath, player: player, index: index }).then(function(reply) { return reply.buffer; });
+      readPart: function(index, signal) {
+        var part = { path: rawPath, player: player, index: index };
+        function cancel() {
+          rpcCall("cancelMediaPart", part).catch(function() {});
+        }
+        signal.addEventListener("abort", cancel, { once: true });
+        return rpcCall("mediaPart", part).then(function(reply) { return reply.buffer; })
+          .finally(function() { signal.removeEventListener("abort", cancel); });
       },
     }, recover);
     source.addEventListener("sourceclose", function() { stop(); URL.revokeObjectURL(url); }, { once: true });
     media.src = url;
   }
 
+  // Fetch the cover independently of the clip. A broken image (including a
+  // successful request with invalid bytes) must still allow a first frame.
+  function prepareVideoPoster(video, path) {
+    if (!path || video.poster) return;
+    loadImageViaHost(path, { maxEdge: 960 }).then(function(poster) {
+      if (!video.isConnected) return;
+      var image = new Image();
+      image.onload = function() {
+        if (!video.isConnected || !video.paused || video.currentTime || video.readyState >= 2) return;
+        video.poster = poster.url;
+        var stage = video.closest(".rm-media-stage.is-awaiting-frame");
+        if (stage) {
+          stage.classList.remove("is-awaiting-frame");
+          var wait = stage.querySelector(".rm-video-wait");
+          if (wait && !stage.classList.contains("is-empty")) {
+            wait.hidden = true;
+            stage.setAttribute("aria-busy", "false");
+          }
+        }
+      };
+      image.src = poster.url;
+    }).catch(function() { /* Optional cover. Preload the first frame instead. */ });
+  }
+
+  function showVideoPlaceholder(stage, wait) {
+    stage.classList.add("is-awaiting-frame");
+    wait.hidden = false;
+    wait.setAttribute("role", "status");
+    wait.setAttribute("aria-label", lbl("loadingMedia", "Loading media…"));
+  }
+
   // A video without an explicit data-poster should still open on a real frame. The
   // first decoded frame is cheap to capture at a bounded edge and avoids a generic
   // placeholder while keeping the original media source seekable.
   function captureVideoPoster(video) {
-    if (!video || video.poster || !video.videoWidth || !video.videoHeight) return;
+    if (!video.isConnected || !video.paused || video.currentTime || video.poster || !video.videoWidth || !video.videoHeight) return;
+    var poster = videoFrameUrl(video);
+    if (poster) video.poster = poster;
+  }
+  function videoFrameUrl(video) {
+    if (!video.videoWidth || !video.videoHeight) return;
     try {
       var maxEdge = 960;
       var scale = Math.min(1, maxEdge / Math.max(video.videoWidth, video.videoHeight));
@@ -4245,7 +4715,7 @@ function buildGenuiBridgeScript(
       var ctx = canvas.getContext("2d");
       if (!ctx) return;
       ctx.drawImage(video, 0, 0, width, height);
-      video.poster = canvas.toDataURL("image/jpeg", 0.82);
+      return canvas.toDataURL("image/jpeg", 0.82);
     } catch (_) {
       // Some managed playback implementations do not expose a drawable frame.
     }
@@ -4272,16 +4742,26 @@ function buildGenuiBridgeScript(
     thumb.className = "rm-media-scrub-thumb";
     rail.appendChild(fillBar);
     rail.appendChild(thumb);
-    if (!isAudio) animateVideoProgress(media, rail);
+    if (!isAudio) opts.signal.addEventListener("abort", animateVideoProgress(media, rail), { once: true });
     scrub.appendChild(rail);
 
     var tip = document.createElement("span");
     tip.className = isAudio ? "rm-media-scrub-tip" : "rm-media-time-preview";
+    var label = document.createElement("span");
+    tip.setAttribute("aria-hidden", "true");
+    tip.appendChild(label);
     scrub.appendChild(tip);
     function showPreview(pt) {
-      tip.textContent = formatMediaClock(pt.time);
-      tip.style.left = Math.max(6, Math.min(94, pt.pct)) + "%";
+      label.textContent = formatMediaClock(pt.time);
+      var edge = "var(--tip-edge, calc(" + (label.textContent.length / 2) + "ch + 12px))";
+      tip.style.left = isAudio ? Math.max(6, Math.min(94, pt.pct)) + "%"
+        : "clamp(" + edge + "," + pt.pct + "%,100% - " + edge + ")";
       tip.classList.add("is-show");
+      if (opts.preview) opts.preview.show(tip, pt.time);
+    }
+    function hidePreview() {
+      tip.classList.remove("is-show");
+      if (opts.preview) opts.preview.hide();
     }
 
     var scrubbing = false;
@@ -4300,7 +4780,7 @@ function buildGenuiBridgeScript(
       var dur = getDur();
       var cur = typeof overrideTime === "number" ? overrideTime : (media.currentTime || 0);
       var pct = dur > 0 ? Math.max(0, Math.min(100, (cur / dur) * 100)) : 0;
-      fillBar.style.width = thumb.style.left = "var(--playing-position, " + pct + "%)";
+      fillBar.style.width = thumb.style.left = scrubbing ? pct + "%" : "var(--swipe-position, var(--playing-position, " + pct + "%))";
       scrub.setAttribute("aria-valuemax", String(Math.round(dur)));
       scrub.setAttribute("aria-valuenow", String(Math.round(cur)));
       scrub.setAttribute("aria-valuetext", formatMediaClock(cur) + " / " + formatMediaClock(dur));
@@ -4329,8 +4809,23 @@ function buildGenuiBridgeScript(
       showPreview(pt);
     });
     scrub.addEventListener("pointerleave", function() {
-      if (!scrubbing) tip.classList.remove("is-show");
+      if (!scrubbing) hidePreview();
     });
+    var cancelDrag;
+    function cancelPreview() {
+      if (cancelDrag) cancelDrag();
+      else hidePreview();
+    }
+    if (opts.signal) {
+      var lifecycle = { signal: opts.signal };
+      global.addEventListener("blur", cancelPreview, lifecycle);
+      global.addEventListener("ramulus:motionchange", cancelPreview, lifecycle);
+      document.addEventListener("visibilitychange", cancelPreview, lifecycle);
+      document.addEventListener("fullscreenchange", cancelPreview, lifecycle);
+      document.addEventListener("webkitfullscreenchange", cancelPreview, lifecycle);
+      media.addEventListener("emptied", cancelPreview, lifecycle);
+      opts.signal.addEventListener("abort", cancelPreview, { once: true });
+    }
     scrub.addEventListener("pointerdown", function(ev) {
       if (ev.button !== 0 || scrubbing) return;
       var pt = pointFromX(ev.clientX);
@@ -4343,25 +4838,37 @@ function buildGenuiBridgeScript(
       if (resumeVideo) media.pause();
       scrub.classList.add("is-scrubbing");
       try { scrub.setPointerCapture(ev.pointerId); } catch (_) {}
-      media.currentTime = pt.time;
+      if (isAudio) media.currentTime = pt.time;
       sync(pt.time);
       showPreview(pt);
 
-      function onMove(mv) {
-        if (mv.pointerId !== ev.pointerId) return;
-        var mpt = pointFromX(mv.clientX);
+      var pendingSeek = null;
+      var latestX;
+      function previewSeek() {
+        pendingSeek = null;
+        var mpt = pointFromX(latestX);
         if (!mpt) return;
-        media.currentTime = mpt.time;
+        if (isAudio) media.currentTime = mpt.time;
         sync(mpt.time);
         showPreview(mpt);
       }
+      function onMove(mv) {
+        if (mv.pointerId !== ev.pointerId) return;
+        latestX = mv.clientX;
+        // Avoid restarting the decoder for every coalesced touch sample.
+        if (isAudio) previewSeek();
+        else if (pendingSeek === null) pendingSeek = requestAnimationFrame(previewSeek);
+      }
       function onEnd(end) {
         if (end.pointerId !== ev.pointerId) return;
+        if (pendingSeek !== null) cancelAnimationFrame(pendingSeek);
         var finalPoint = end.type === "pointerup" && pointFromX(end.clientX);
         if (finalPoint && media.currentTime !== finalPoint.time) media.currentTime = finalPoint.time;
+        cancelDrag = null;
         scrubbing = false;
+        if (finalPoint) rail.style.removeProperty("--playing-position");
         scrub.classList.remove("is-scrubbing");
-        tip.classList.remove("is-show");
+        hidePreview();
         global.removeEventListener("pointermove", onMove);
         global.removeEventListener("pointerup", onEnd);
         global.removeEventListener("pointercancel", onEnd);
@@ -4373,6 +4880,7 @@ function buildGenuiBridgeScript(
           if (pr && pr.catch) pr.catch(function() {});
         }
       }
+      cancelDrag = function() { onEnd({ pointerId: ev.pointerId, type: "pointercancel" }); };
       global.addEventListener("pointermove", onMove);
       global.addEventListener("pointerup", onEnd);
       global.addEventListener("pointercancel", onEnd);
@@ -4380,7 +4888,7 @@ function buildGenuiBridgeScript(
     });
     scrub.addEventListener("keydown", function(ev) {
       var dur = getDur();
-      if (dur <= 0) return;
+      if (dur <= 0 || scrubbing) return;
       var next = null;
       if (ev.key === "ArrowLeft") next = Math.max(0, (media.currentTime || 0) - 5);
       else if (ev.key === "ArrowRight") next = Math.min(dur, (media.currentTime || 0) + 5);
@@ -4399,6 +4907,8 @@ function buildGenuiBridgeScript(
 
   function setVideoPanel(stage, trigger) {
     var expanded = stage.querySelector('button[aria-expanded="true"]');
+    var panel = stage.querySelector(".rm-transfer");
+    if (panel) panel.hidden = true;
     if (expanded) expanded.setAttribute("aria-expanded", "false");
     if (trigger && trigger !== expanded) trigger.setAttribute("aria-expanded", "true");
     else if (expanded && expanded.offsetWidth) expanded.focus({ preventScroll: true });
@@ -4423,16 +4933,162 @@ function buildGenuiBridgeScript(
       button.setAttribute("aria-label", button.title);
       button.innerHTML = renderIconSvg(pending ? "reload" : "download", { size: 16 });
     }
+    var panel = document.createElement("div");
+    panel.className = "rm-transfer";
+    panel.hidden = true;
+    var summary = document.createElement("div");
+    summary.className = "rm-transfer-info";
+    var label = document.createElement("span");
+    var percent = document.createElement("strong");
+    var track = document.createElement("div");
+    track.className = "rm-transfer-track";
+    var fill = document.createElement("div");
+    track.appendChild(fill);
+    summary.append(label, percent, track);
+    function action(icon, name, command) {
+      var control = document.createElement("button");
+      control.type = "button";
+      control.className = "rm-media-hud-btn";
+      control.setAttribute("aria-label", name);
+      control.title = name;
+      control.innerHTML = renderIconSvg(icon, { size: 18 });
+      control.addEventListener("click", function(ev) {
+        if (global.navigator.userActivation && !ev.isTrusted) return;
+        rpcCall("controlDownload", {path:rawPath, action: command}).catch(function() {});
+      });
+      return control;
+    }
+    var pause = action("pause", lbl("pause", "Pause"), "pause");
+    var resume = action("play", lbl("resumeDownload", "Resume download"), "resume");
+    var cancel = action("x", lbl("cancel", "Cancel"), "cancel");
+    panel.append(summary, pause, resume, cancel);
+    var formatter = new Intl.NumberFormat(current.locale, {style:"percent", maximumFractionDigits:0});
+    function progress(info) {
+      if (!button.isConnected) return;
+      var paused = info.state === "paused" || info.state === "interrupted";
+      var saving = info.state === "saving";
+      var status = saving ? lbl("saving","Saving…") : info.state === "interrupted" ? lbl("interrupted","Interrupted") :
+        paused ? lbl("paused","Paused") : info.state === "retrying" ? lbl("retrying","Retrying") : lbl("downloading","Downloading");
+      var ratio = Math.floor(info.received * 100 / info.size) / 100;
+      label.textContent = status;
+      percent.textContent = formatter.format(ratio);
+      summary.title = status + " · " + info.received.toLocaleString(current.locale) + " / " + info.size.toLocaleString(current.locale) + " B";
+      fill.style.transform = "scaleX(" + ratio + ")";
+      track.setAttribute("role", "progressbar");
+      track.setAttribute("aria-label", status);
+      track.setAttribute("aria-valuenow", String(Math.round(ratio * 100)));
+      pause.hidden = paused || saving;
+      resume.hidden = !paused;
+      cancel.hidden = saving;
+      if (!panel.isConnected || info.state === "interrupted") {
+        var stage = button.closest(".rm-media-stage");
+        if (stage) setVideoPanel(stage);
+        panel.hidden = false;
+        if (!panel.isConnected) button.after(panel);
+      }
+      button.disabled = saving;
+      button.title = status + " " + percent.textContent;
+      button.setAttribute("aria-label",button.title);
+      button.innerHTML = renderIconSvg("download", { size: 16 });
+      button.setAttribute("aria-expanded", String(!panel.hidden));
+    }
+    // Keep a paused download operable across playback errors and retries.
+    button.restoreProgress = function() {
+      if (button.hasAttribute("aria-expanded")) button.after(panel);
+    };
+    function done(result) {
+      panel.remove();
+      button.removeAttribute("aria-expanded");
+      busy(false);
+      if (result && !result.cancelled) {
+        button.innerHTML = renderIconSvg("check", {size:16});
+        setTimeout(function() { if (!button.hasAttribute("aria-expanded") && !button.disabled) busy(false); }, 1800);
+      } else if (!result) {
+        button.title = lbl("transferFailed", "Download failed") + " · " + lbl("retry", "Retry");
+        button.setAttribute("aria-label",button.title);
+        button.innerHTML = renderIconSvg("reload", {size:16});
+      }
+    }
     busy(false);
     button.addEventListener("click", function(ev) {
       ev.preventDefault();
       ev.stopPropagation();
       if (button.disabled || (global.navigator.userActivation && !ev.isTrusted)) return;
+      if (panel.isConnected) {
+        var hidden = panel.hidden;
+        var stage = button.closest(".rm-media-stage");
+        if (stage) setVideoPanel(stage);
+        panel.hidden = !hidden;
+        button.setAttribute("aria-expanded",String(!panel.hidden));
+        return;
+      }
       busy(true);
-      rpcCall("downloadMedia", { path: rawPath, title: title, saveAs: Boolean(ev.altKey) })
-        .then(function() { busy(false); }, function() { busy(false); });
+      rpcCall("downloadMedia", { path: rawPath, title: title, saveAs: Boolean(ev.altKey) }, progress)
+        .then(done, function() {done(null);});
     });
     return button;
+  }
+
+  var expandLabel = cfg.inline ? lbl("expandPreview", "Expand preview") : lbl("fullscreen", "Fullscreen");
+  var expandIcon = cfg.inline ? "expandPreview" : "fullscreen";
+  // A generated wrapper can still force a zero-width track or clip its
+  // children. Put the expand action outside it without moving the
+  // video, fetching another source or rewriting the author's layout.
+  function guardVideoWidth(stage, events, options) {
+    if (typeof ResizeObserver === "undefined") return;
+    var fallback, frame;
+    function restore() {
+      if (!fallback) return;
+      if (options.error) stage.appendChild(fallback);
+      else fallback.remove();
+      fallback = null;
+      stage.classList.remove("is-folded");
+      if (!options.error) stage.tabIndex = 0;
+      scheduleMeasure();
+    }
+    function checkWidth() {
+      frame = 0;
+      if (events.signal.aborted) return;
+      if (!stage.isConnected) { events.abort(); return; }
+      // Do not fold hidden players or react to fullscreen geometry.
+      if (fullscreenElement(document) === stage) return;
+      if (stage.clientWidth >= 2 * 44 || !global.innerWidth || !stage.offsetHeight ||
+          global.getComputedStyle(stage).visibility !== "visible") {
+        restore();
+        return;
+      }
+      if (fallback) return;
+      // Reuse the real retry/consent panel on failure, including Relay's
+      // explicit load action. Never retry a download just because we resized.
+      fallback = options.error;
+      if (!fallback) {
+        fallback = document.createElement("button");
+        fallback.type = "button";
+        fallback.className = "rm-btn rm-video-fallback";
+        fallback.setAttribute("aria-label", expandLabel + " · " + options.title);
+        fallback.innerHTML = renderIconSvg("play", {size:16}) + "<span>" + escapeAttr(options.title) + "</span>" +
+          renderIconSvg(expandIcon, {size:16});
+        fallback.addEventListener("click", options.expand);
+        stage.tabIndex = -1;
+      }
+      stage.classList.add("is-folded");
+      document.body.appendChild(fallback);
+      scheduleMeasure();
+    }
+    function scheduleCheck() {
+      if (!frame) frame = requestAnimationFrame(checkWidth);
+    }
+    // Offscreen frames may not get a resize notification until they scroll
+    // into view. Check after hydration, then observe actual layout changes.
+    queueMicrotask(checkWidth);
+    var observer = new ResizeObserver(scheduleCheck);
+    observer.observe(stage);
+    if (!global.innerWidth) global.addEventListener("resize", scheduleCheck, {once:true, signal:events.signal});
+    events.signal.addEventListener("abort", function() {
+      observer.disconnect();
+      if (frame) cancelAnimationFrame(frame);
+      restore();
+    }, {once:true});
   }
 
   function mountRamulusVideoPlayer(stage, video, opts) {
@@ -4441,34 +5097,56 @@ function buildGenuiBridgeScript(
     var caption = opts.caption || "";
     var posterPath = opts.posterPath || "";
     var hasAudio = typeof opts.hasAudio === "boolean" ? opts.hasAudio : null;
+    var waitingForSource = Boolean(opts.waitingForSource);
+    var playWhenReady = false;
+    var expandWhenReady = false;
+    var started = false;
 
-    video.controls = false;
-    video.removeAttribute("controls");
     video.playsInline = true;
     stage.classList.remove("is-empty");
     stage.setAttribute("tabindex", "0");
     var hud = document.createElement("div");
     hud.className = "rm-media-hud";
 
+    var header = document.createElement("div");
+    header.className = "rm-video-heading";
+    var back = document.createElement("button");
+    back.className = "rm-media-hud-btn is-prev";
+    back.type = "button";
+    back.setAttribute("aria-label", lbl("exitFullscreen", "Exit fullscreen"));
+    back.innerHTML = renderIconSvg("chev", { size: 24 });
+    back.addEventListener("click", toggleExpanded);
+    var heading = document.createElement("span");
+    heading.textContent = title;
+    header.append(back, heading);
+    stage.appendChild(header);
     var wait = opts.loadingStatus || document.createElement("span");
     wait.className = "rm-video-wait";
     wait.setAttribute("role", "status");
     function setPending(label) {
       wait.hidden = !label;
-      if (label && wait.textContent !== label) wait.textContent = label;
-      stage.setAttribute("aria-busy", label ? "true" : "false");
+      if (label) wait.setAttribute("aria-label", label);
+      else wait.removeAttribute("aria-label");
+      stage.setAttribute("aria-busy", label || waitingForSource ? "true" : "false");
     }
-    function ready() { setPending(""); }
-    setPending(video.readyState < 1 && !video.poster ? lbl("loadingMedia", "Loading media…") : "");
+    function ready() {
+      stage.classList.remove("is-awaiting-frame");
+      if (!playWhenReady) setPending("");
+    }
+    if (video.readyState < 2 && !video.poster) {
+      if (!opts.loadingStatus) showVideoPlaceholder(stage, wait);
+      stage.setAttribute("aria-busy", "true");
+    } else ready();
     video.addEventListener("waiting", function() {
-      if (!video.paused && !scrubber.isScrubbing()) setPending(lbl("buffering", "Buffering…"));
+      if (!video.paused && !stage.classList.contains("is-awaiting-frame") && !scrubber.isScrubbing()) setPending(lbl("buffering", "Buffering…"));
     });
-    video.addEventListener("loadedmetadata", function() { if (video.paused) ready(); });
-    video.addEventListener("canplay", ready);
+    video.addEventListener("canplay", function() { if (video.readyState >= 2) ready(); });
     video.addEventListener("playing", ready);
-    video.addEventListener("pause", ready);
+    video.addEventListener("pause", function() { if (!stage.classList.contains("is-awaiting-frame")) ready(); });
     video.addEventListener("ended", ready);
-    var scrubber = mountRamulusScrubber({ media: video, isAudio: false });
+    var events = new AbortController();
+    var preview = makeVideoPreview(video);
+    var scrubber = mountRamulusScrubber({ media: video, isAudio: false, preview: preview, signal: events.signal });
     var playBtn = document.createElement("button");
     playBtn.type = "button";
     playBtn.className = "rm-media-hud-btn is-primary";
@@ -4511,9 +5189,6 @@ function buildGenuiBridgeScript(
     var expandBtn = document.createElement("button");
     expandBtn.type = "button";
     expandBtn.className = "rm-media-hud-btn is-expand";
-    expandBtn.setAttribute("aria-label", lbl("fullscreen", "Fullscreen"));
-    expandBtn.title = lbl("fullscreen", "Fullscreen");
-    expandBtn.innerHTML = renderIconSvg("fullscreen", { size: 14 });
 
     var tools = document.createElement("div");
     tools.className = "rm-media-tools";
@@ -4529,21 +5204,26 @@ function buildGenuiBridgeScript(
       stage.classList.remove("is-cover");
       setVideoPanel(stage, moreBtn);
     });
+    var cover = null;
     if (opts.rateButton) {
-      var cover = document.createElement("span");
+      cover = document.createElement("button");
+      cover.type = "button";
       cover.className = "rm-media-cover";
-      cover.setAttribute("aria-hidden", "true");
-      cover.innerHTML = renderIconSvg("play", { size: 24 });
+      cover.setAttribute("aria-label", lbl("play", "Play"));
+      cover.innerHTML = renderIconSvg("play", { size: 24, className: "rm-video-play" });
+      cover.addEventListener("click", togglePlay);
       stage.appendChild(cover);
     }
     stage.classList.toggle("is-cover", Boolean(opts.rateButton) && video.paused && !video.currentTime);
     hud.append(playBtn, timeline);
     if (opts.rateButton) hud.appendChild(opts.rateButton);
-    hud.append(muteBtn, mediaDownloadButton(rawPath, title), expandBtn, moreBtn, tools);
+    hud.append(muteBtn, opts.downloadButton, expandBtn, moreBtn, tools);
+    opts.downloadButton.restoreProgress();
 
     function syncPlay() {
-      var playing = !video.paused && !video.ended;
-      if (playing) stage.classList.remove("is-cover");
+      var playing = playWhenReady || (!video.paused && !video.ended);
+      if (!video.paused) started = true;
+      if (started) stage.classList.remove("is-cover");
       hud.classList.toggle("is-playing", playing);
       playBtn.setAttribute("aria-label", playing ? lbl("pause", "Pause") : lbl("play", "Play"));
       playBtn.title = playing ? lbl("pause", "Pause") : lbl("play", "Play");
@@ -4567,7 +5247,7 @@ function buildGenuiBridgeScript(
       if (durSpan.textContent !== durationText) {
         durSpan.textContent = durationText;
         clock.dataset.duration = durationText;
-        clock.classList.toggle("has-hours", video.duration >= 3600);
+        clock.classList.toggle("has-hours", durationText.split(":").length === 3);
       }
       if (!scrubber.isScrubbing()) scrubber.sync();
     }
@@ -4579,10 +5259,22 @@ function buildGenuiBridgeScript(
         syncMute();
       }
     }
+    function startPlayback() {
+      var pr = video.play();
+      if (pr && pr.catch) pr.catch(function(err) {
+        if (!video.isConnected || !video.paused || (err && err.name === "AbortError")) return;
+        ready();
+        syncPlay();
+        if (!video.currentTime && cover) stage.classList.add("is-cover");
+      });
+    }
     function togglePlay() {
-      if (video.paused || video.ended) {
-        var pr = video.play();
-        if (pr && pr.catch) pr.catch(function() {});
+      if (waitingForSource) {
+        playWhenReady = !playWhenReady;
+        setPending(playWhenReady ? lbl("buffering", "Buffering…") : video.poster ? "" : lbl("loadingMedia", "Loading media…"));
+        syncPlay();
+      } else if (video.paused || video.ended) {
+        startPlayback();
       } else {
         video.pause();
       }
@@ -4596,17 +5288,23 @@ function buildGenuiBridgeScript(
       syncTime();
     }
     function isStageFullscreen() {
-      return document.fullscreenElement === stage || document.webkitFullscreenElement === stage;
+      return fullscreenElement(document) === stage;
     }
     function syncFullscreen() {
       var active = isStageFullscreen();
+      if (!active && stage.classList.contains("is-fullscreen")) scheduleMeasure();
       stage.classList.toggle("is-fullscreen", active);
-      expandBtn.setAttribute("aria-label", active ? lbl("exitFullscreen", "Exit fullscreen") : lbl("fullscreen", "Fullscreen"));
-      expandBtn.title = active ? lbl("exitFullscreen", "Exit fullscreen") : lbl("fullscreen", "Fullscreen");
-      expandBtn.innerHTML = renderIconSvg(active ? "fullscreenExit" : "fullscreen", { size: 14 });
+      expandBtn.title = active ? lbl("exitFullscreen", "Exit fullscreen") : expandLabel;
+      expandBtn.setAttribute("aria-label", expandBtn.title);
+      expandBtn.innerHTML = renderIconSvg(active ? "fullscreenExit" : expandIcon, { size: 14 });
     }
     function openExpandedPreview() {
-      var wasPlaying = !video.paused && !video.ended;
+      if (document.documentElement.hasAttribute("data-rm-motion-hidden")) return;
+      // The first read may still need consent over Relay. Wait for its
+      // result so the preview can also reuse the same segmented reader.
+      if (waitingForSource) { expandWhenReady = true; return; }
+      var wasPlaying = playWhenReady || (!video.paused && !video.ended);
+      if (playWhenReady) { playWhenReady = false; syncPlay(); }
       var curTime = isFinite(video.currentTime) ? video.currentTime : 0;
       var curRate = isFinite(video.playbackRate) && video.playbackRate > 0 ? video.playbackRate : 1;
       if (!video.paused) video.pause();
@@ -4624,8 +5322,16 @@ function buildGenuiBridgeScript(
           if (opts.onRateChange) opts.onRateChange(state.playbackRate);
           syncTime(); syncPlay(); syncMute();
         }};
+        // Only relative geometry crosses the sandbox. The Workbench owns
+        // the frame's actual position in the window, including app zoom.
+        var rect = video.getBoundingClientRect();
+        var origin = !stage.classList.contains("is-folded") && global.innerWidth && global.innerHeight
+          ? [rect.x / global.innerWidth, rect.y / global.innerHeight, rect.width / global.innerWidth, rect.height / global.innerHeight]
+          : undefined;
         sendAction("openMedia", {
           playbackId: playbackId,
+          origin: origin,
+          frame: video.readyState >= 2 && (curTime || !posterPath) ? videoFrameUrl(video) : undefined,
           muted: video.muted,
           volume: video.volume,
           path: rawPath,
@@ -4641,26 +5347,12 @@ function buildGenuiBridgeScript(
         });
       }
     }
-    function toggleFullscreen() {
-      if (isStageFullscreen()) {
-        if (typeof document.exitFullscreen === "function") {
-          var exit = document.exitFullscreen();
-          if (exit && exit.catch) exit.catch(function() {});
-        } else if (typeof document.webkitExitFullscreen === "function") {
-          document.webkitExitFullscreen();
-        }
-        return;
-      }
-      if (typeof stage.requestFullscreen === "function") {
-        var request = stage.requestFullscreen();
-        if (request && request.catch) request.catch(function() { openExpandedPreview(); });
-        return;
-      }
-      if (video.webkitEnterFullscreen) {
-        try { video.webkitEnterFullscreen(); } catch (_) { openExpandedPreview(); }
-        return;
-      }
-      openExpandedPreview();
+    var enterFullscreen = createFullscreenRequest(stage, video, events.signal, openExpandedPreview);
+    function toggleExpanded() {
+      setVideoPanel(stage);
+      if (isStageFullscreen()) leaveVideoFullscreen();
+      else if (cfg.inline) openExpandedPreview();
+      else enterFullscreen();
     }
 
     syncPlay();
@@ -4669,8 +5361,24 @@ function buildGenuiBridgeScript(
     syncFullscreen();
 
     playBtn.addEventListener("click", function(ev) { ev.stopPropagation(); togglePlay(); });
-    video.addEventListener("click", function() { setVideoPanel(stage); togglePlay(); });
-    video.addEventListener("dblclick", function(ev) { ev.preventDefault(); toggleFullscreen(); });
+    video.addEventListener("click", function() {
+      if (stage.querySelector('button[aria-expanded="true"]')) { setVideoPanel(stage); return; }
+      var starting = video.paused || video.ended;
+      var initial = stage.classList.contains("is-cover");
+      togglePlay();
+      // A direct tap can be far from the transport. Confirm it briefly, then
+      // leave the paused picture unobstructed for reading a screen recording.
+      if (!cover || initial || waitingForSource || current.reducedMotion) return;
+      var previous = stage.querySelector(".rm-media-cover.is-feedback");
+      if (previous) previous.remove();
+      var cue = document.createElement("span");
+      cue.className = "rm-media-cover is-feedback";
+      cue.setAttribute("aria-hidden", "true");
+      cue.innerHTML = renderIconSvg(starting ? "play" : "pause", { size: 24, className: starting ? "rm-video-play" : "" });
+      cue.addEventListener("animationend", function() { cue.remove(); }, { once: true });
+      stage.appendChild(cue);
+    });
+    video.addEventListener("dblclick", function(ev) { ev.preventDefault(); toggleExpanded(); });
     prevBtn.addEventListener("click", function(ev) { ev.stopPropagation(); stepBy(-1 / 30, true); });
     nextBtn.addEventListener("click", function(ev) { ev.stopPropagation(); stepBy(1 / 30, true); });
     muteBtn.addEventListener("click", function(ev) {
@@ -4686,14 +5394,15 @@ function buildGenuiBridgeScript(
     });
     expandBtn.addEventListener("click", function(ev) {
       ev.stopPropagation();
-      toggleFullscreen();
+      toggleExpanded();
     });
     // The stage survives a retry. Retire the failed player's shortcuts
     // before binding the replacement to the same element.
-    var events = new AbortController();
     stage.__rmVideoEvents = events;
+    guardVideoWidth(stage, events, { title: title, expand: toggleExpanded });
     document.addEventListener("fullscreenchange", syncFullscreen, { signal: events.signal });
     document.addEventListener("webkitfullscreenchange", syncFullscreen, { signal: events.signal });
+    events.signal.addEventListener("abort", bindGestures(stage, video, hud, function() { setVideoPanel(stage); }, preview), { once: true });
 
     stage.addEventListener("keydown", function(ev) {
       if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
@@ -4706,16 +5415,49 @@ function buildGenuiBridgeScript(
       else if (k === ",") { ev.preventDefault(); stepBy(-1 / 30, true); }
       else if (k === ".") { ev.preventDefault(); stepBy(1 / 30, true); }
       else if ((k === "m" || k === "M") && hasAudio !== false) { ev.preventDefault(); video.muted = !video.muted; syncMute(); }
-      else if (k === "f" || k === "F") { ev.preventDefault(); toggleFullscreen(); }
+      else if (k === "f" || k === "F") { ev.preventDefault(); if (!ev.repeat) toggleExpanded(); }
     }, { signal: events.signal });
 
-    video.addEventListener("loadedmetadata", function() { probeAudio(); syncTime(); scheduleMeasure(); });
+    function fitPicture() {
+      if (!video.videoWidth || !video.videoHeight) return;
+      video.style.setProperty("--rm-video-ratio", String(video.videoWidth / video.videoHeight));
+      scheduleMeasure();
+    }
+    fitPicture();
+    video.addEventListener("resize", fitPicture);
+    video.addEventListener("loadedmetadata", function() { fitPicture(); probeAudio(); syncTime(); });
+    // Start the optional poster in parallel with playback setup. It may
+    // replace a captured first frame, never a played or selected frame.
+    if (posterPath) {
+      loadImageViaHost(posterPath, { maxEdge: 960 }).then(function(poster) {
+        if (!video.isConnected || started) return;
+        var image = new Image();
+        image.onload = function() {
+          if (!video.isConnected || started || !video.paused || video.currentTime) return;
+          if (!video.videoWidth && image.naturalHeight) {
+            video.style.setProperty("--rm-video-ratio", String(image.naturalWidth / image.naturalHeight));
+          }
+          video.poster = poster.url;
+          // An authored cover can already contain playback UI. Keep it
+          // unobstructed and use the picture itself and the transport to play.
+          stage.classList.remove("is-cover");
+          ready();
+          scheduleMeasure();
+        };
+        image.src = poster.url;
+      }).catch(function() {});
+    }
+    // Decode a fallback even when an explicit poster is slow or unavailable.
+    if (video.requestVideoFrameCallback) {
+      video.requestVideoFrameCallback(function() { captureVideoPoster(video); });
+    }
     video.addEventListener("loadeddata", function() {
-      if (!posterPath) captureVideoPoster(video);
+      ready();
+      if (!video.requestVideoFrameCallback) requestAnimationFrame(function() { captureVideoPoster(video); });
       probeAudio();
       syncTime();
     });
-    video.addEventListener("seeking", function() { stage.classList.remove("is-cover"); });
+    video.addEventListener("seeking", function() { stage.classList.remove("is-cover"); syncTime(); });
     video.addEventListener("progress", syncTime);
     video.addEventListener("timeupdate", function() { probeAudio(); syncTime(); });
     video.addEventListener("play", syncPlay);
@@ -4725,6 +5467,20 @@ function buildGenuiBridgeScript(
     stage.insertBefore(hud, video.nextSibling);
     if (!wait.parentNode) stage.appendChild(wait);
     reportVideoLayout();
+    return function sourceReady(audio) {
+      waitingForSource = false;
+      if (video.poster && !playWhenReady) ready();
+      if (typeof audio === "boolean") hasAudio = audio;
+      syncMute();
+      if (expandWhenReady && !document.hidden && !document.documentElement.hasAttribute("data-rm-motion-hidden")) {
+        openExpandedPreview();
+        return;
+      }
+      if (!playWhenReady) return;
+      playWhenReady = false;
+      if (!document.hidden && !document.documentElement.hasAttribute("data-rm-motion-hidden")) startPlayback();
+      else { ready(); syncPlay(); }
+    };
   }
 
   var lastVideoOnly;
@@ -4857,42 +5613,74 @@ function buildGenuiBridgeScript(
         el.setAttribute("data-rm-media-ready", "1");
         if (!rawPath) return;
 
-        var fallbackTitle = isAudio ? lbl("audio", "Audio") : lbl("video", "Video");
-        var mediaTitle = String(el.getAttribute("data-title") || (/^(?:data:|genui-asset:)/i.test(rawPath)
-          ? fallbackTitle : rawPath.split(/[\\\\/]/).pop() || fallbackTitle)).trim();
+        var isEmbedded = /^(?:data:|genui-asset:)/i.test(rawPath);
+        var cardTitle = (el.getAttribute("data-title") || "").trim() || (isEmbedded ? "" : rawPath.split(/[\\\\/]/).pop());
+        var title = cardTitle || (isAudio ? lbl("audio", "Audio") : lbl("video", "Video"));
 
         // Direct <video data-rm-video="..."> or <audio data-rm-audio="..."> upgrade
         if ((el.tagName === "VIDEO" && !isAudio) || (el.tagName === "AUDIO" && isAudio)) {
           var directCaption = String(el.getAttribute("data-caption") || el.getAttribute("data-note") || "").trim();
           var directPoster = String(el.getAttribute("data-poster") || "").trim();
           var keepNative = el.getAttribute("data-native-controls") === "true";
+          var wrapStage, directWait;
           el.setAttribute("data-rm-media-state", "loading");
-          loadMediaViaHost(rawPath, { segmented: !isAudio }).then(function(res) {
+          if (!isAudio && !keepNative && el.parentNode) {
+            // The custom controls mount after the read. Hide the native bar while it is pending or fails.
+            el.controls = false;
+            wrapStage = document.createElement("div");
+            wrapStage.className = "rm-media-stage is-direct";
+            el.parentNode.insertBefore(wrapStage, el);
+            wrapStage.appendChild(el);
+            if (!el.poster) {
+              directWait = document.createElement("span");
+              directWait.className = "rm-video-wait";
+              wrapStage.setAttribute("aria-busy", "true");
+              showVideoPlaceholder(wrapStage, directWait);
+              wrapStage.appendChild(directWait);
+            }
+          }
+          if (!isAudio) prepareVideoPoster(el, directPoster);
+          function directError() {
+            if (!el.isConnected) return;
+            el.setAttribute("data-rm-media-state", "error");
+            if (!wrapStage) return;
+            wrapStage.classList.remove("is-awaiting-frame");
+            wrapStage.setAttribute("aria-busy", "false");
+            var status = wrapStage.querySelector(".rm-video-wait") || document.createElement("div");
+            status.className = "rm-media-status is-error";
+            status.removeAttribute("aria-label");
+            status.hidden = false;
+            status.setAttribute("role", "status");
+            status.textContent = lbl("mediaUnavailable", "Media preview unavailable");
+            wrapStage.appendChild(status);
+            if (!wrapStage.__rmVideoEvents) {
+              wrapStage.__rmVideoEvents = new AbortController();
+              guardVideoWidth(wrapStage, wrapStage.__rmVideoEvents, { error: status });
+            }
+          }
+          Promise.resolve().then(function() {
+            return loadMediaViaHost(rawPath, { segmented: !isAudio });
+          }).then(function(res) {
             if (!el.isConnected) return;
             el.setAttribute("data-rm-media-state", "ready");
-            attachVideoSource(el, rawPath, res, function() { el.setAttribute("data-rm-media-state", "error"); });
-            if (!isAudio && !keepNative && el.parentNode) {
-              var wrapStage = document.createElement("div");
-              wrapStage.className = "rm-media-stage";
-              el.parentNode.insertBefore(wrapStage, el);
-              wrapStage.appendChild(el);
+            if (wrapStage && !el.poster) el.preload = "auto";
+            attachVideoSource(el, rawPath, res, directError);
+            if (wrapStage) {
               mountRamulusVideoPlayer(wrapStage, el, {
+                loadingStatus: directWait,
+                downloadButton: mediaDownloadButton(rawPath, title),
                 rawPath: rawPath,
-                title: mediaTitle,
+                title: title,
                 caption: directCaption,
-                posterPath: directPoster,
+                posterPath: "",
                 hasAudio: res.hasAudio,
               });
             }
             scheduleMeasure();
-          }).catch(function() {
-            if (!el.isConnected) return;
-            el.setAttribute("data-rm-media-state", "error");
-          });
+          }).catch(directError);
           return;
         }
 
-        var title = mediaTitle;
         var caption = String(el.getAttribute("data-caption") || el.getAttribute("data-note") || "").trim();
         var posterPath = String(el.getAttribute("data-poster") || "").trim();
         var loop = el.getAttribute("data-loop") === "true";
@@ -4903,20 +5691,18 @@ function buildGenuiBridgeScript(
 
         var stage = document.createElement("div");
         if (!isAudio) stage.className = "rm-media-stage is-empty";
-        var statusEl = document.createElement("div");
-        statusEl.className = "rm-media-status";
-        statusEl.textContent = lbl("loadingMedia", "Loading media…");
-        stage.appendChild(statusEl);
         el.appendChild(stage);
 
         var bar = document.createElement("div");
         bar.className = "rm-media-bar";
         var meta = document.createElement("div");
         meta.className = "rm-media-meta";
-        var titleEl = document.createElement("div");
-        titleEl.className = "rm-media-title";
-        titleEl.textContent = title;
-        meta.appendChild(titleEl);
+        if (isAudio || cardTitle) {
+          var titleEl = document.createElement("div");
+          titleEl.className = "rm-media-title";
+          titleEl.textContent = title;
+          meta.appendChild(titleEl);
+        }
         if (caption) {
           var capEl = document.createElement("div");
           capEl.className = "rm-media-cap";
@@ -4934,6 +5720,8 @@ function buildGenuiBridgeScript(
         speedSeg.setAttribute("aria-label", lbl("playbackSpeed", "Speed"));
         var rateFormat = new Intl.NumberFormat(current.locale, { maximumFractionDigits: 2 });
         var mediaElRef = null;
+        var downloadButton = isAudio ? null : mediaDownloadButton(rawPath, title);
+        var recovery = null;
         var activeRate = 1;
         var rateBtn = null;
         function syncRateButton(rate) {
@@ -4973,7 +5761,7 @@ function buildGenuiBridgeScript(
           })(speeds[s]);
         }
         if (isAudio) ctrls.append(speedSeg, mediaDownloadButton(rawPath, title));
-        if (rawPath.indexOf("genui-asset:") !== 0 && rawPath.indexOf("data:") !== 0) {
+        if (!isEmbedded) {
           var openBtn = document.createElement("button");
           openBtn.type = "button";
           openBtn.className = "rm-btn is-ghost is-sm";
@@ -4986,9 +5774,10 @@ function buildGenuiBridgeScript(
           ctrls.appendChild(openBtn);
         }
         bar.appendChild(ctrls);
-        el.appendChild(bar);
+        if (meta.hasChildNodes() || ctrls.hasChildNodes()) el.appendChild(bar);
 
         var runMediaLoad = function(allowLarge, force) {
+          if (stage.__rmVideoEvents) stage.__rmVideoEvents.abort();
           mediaElRef = null;
           stage.classList.remove("is-cover");
           rateBtn && rateBtn.setAttribute("aria-expanded", "false");
@@ -4997,29 +5786,54 @@ function buildGenuiBridgeScript(
           var stEl = document.createElement("div");
           stEl.className = isAudio ? "rm-media-status" : "rm-media-status rm-video-wait";
           stage.setAttribute("aria-busy", "true");
-          stEl.setAttribute("role", "status");
-          stEl.textContent = lbl("loadingMedia", "Loading media…");
+          if (isAudio) showLoadingDots(stEl, lbl("loadingMedia", "Loading media…"));
+          else showVideoPlaceholder(stage, stEl);
           stage.appendChild(stEl);
+          var media = document.createElement(isAudio ? "audio" : "video");
+          mediaElRef = media;
+          media.preload = isAudio ? "metadata" : "auto";
+          media.playbackRate = activeRate;
+          media.loop = loop;
+          var sourceReady;
+          if (!isAudio) {
+            media.muted = muted;
+            stage.appendChild(media);
+            sourceReady = mountRamulusVideoPlayer(stage, media, {
+              loadingStatus: stEl,
+              waitingForSource: true,
+              downloadButton: downloadButton,
+              rateButton: rateBtn,
+              speedSeg: speedSeg,
+              onRateChange: syncRateButton,
+              rawPath: rawPath,
+              title: title,
+              caption: caption,
+              posterPath: posterPath,
+            });
+          }
           scheduleMeasure();
-          loadMediaViaHost(rawPath, { allowLarge: allowLarge, force: force, segmented: !isAudio }).then(function(res) {
-            if (!el.isConnected) return;
-            var media = document.createElement(isAudio ? "audio" : "video");
-            media.preload = isAudio || posterPath ? "metadata" : "auto";
-            media.playbackRate = activeRate;
-            if (loop) media.loop = true;
-            if (!isAudio) {
-              media.playsInline = true;
-              if (muted) media.muted = true;
-              if (posterPath) {
-                // Never block playback on an optional poster or let a late
-                // poster replace a frame the user is already watching.
-                loadImageViaHost(posterPath, { maxEdge: 960 }).then(function(poster) {
-                  if (mediaElRef === media && media.readyState < 2 && media.paused && !media.currentTime) media.poster = poster.url;
-                }).catch(function() {});
-              }
-            }
+          // Let the queued thumbnail RPC start first, without waiting for it.
+          Promise.resolve().then(function() {
+            return loadMediaViaHost(rawPath, { allowLarge: allowLarge, force: force, segmented: !isAudio });
+          }).then(function(res) {
+            if (!el.isConnected || mediaElRef !== media) return;
             if (isAudio) stage.innerHTML = "";
-            mediaElRef = media;
+            media.defaultPlaybackRate = activeRate;
+            if (recovery) {
+              media.muted = recovery.muted;
+              media.volume = recovery.volume;
+              media.loop = recovery.loop;
+              media.addEventListener("loadedmetadata", function() {
+                if (mediaElRef !== media || !recovery) return;
+                var saved = recovery;
+                recovery = null;
+                media.playbackRate = saved.rate;
+                media.currentTime = Math.min(saved.time, media.duration || Infinity);
+                if (saved.play && !document.hidden && !document.documentElement.hasAttribute("data-rm-motion-hidden")) {
+                  media.play().catch(function() {});
+                }
+              }, {once:true});
+            }
             attachVideoSource(media, rawPath, res, function(err) {
               if (mediaElRef === media) showMediaError(err);
             }, allowLarge);
@@ -5030,30 +5844,22 @@ function buildGenuiBridgeScript(
                 title: title,
                 caption: caption,
               });
-            } else {
-              stage.appendChild(media);
-              mountRamulusVideoPlayer(stage, media, {
-                loadingStatus: stEl,
-                rateButton: rateBtn,
-                speedSeg: speedSeg,
-                onRateChange: syncRateButton,
-                rawPath: rawPath,
-                title: title,
-                caption: caption,
-                posterPath: posterPath,
-                hasAudio: res.hasAudio,
-              });
-            }
+            } else sourceReady(res.hasAudio);
             scheduleMeasure();
           }).catch(showMediaError);
           function showMediaError(err) {
-            if (!el.isConnected) return;
+            if (!el.isConnected || mediaElRef !== media) return;
             var isRelayGate = Boolean(err && err.code === "relay_large_media");
             if (stage.__rmVideoEvents) stage.__rmVideoEvents.abort();
+            if (mediaElRef && mediaElRef.currentTime > 0) {
+              recovery = {time:mediaElRef.currentTime, rate:mediaElRef.playbackRate, play:!mediaElRef.paused,
+                muted:mediaElRef.muted, volume:mediaElRef.volume, loop:mediaElRef.loop};
+              mediaElRef.pause();
+            }
             stage.removeAttribute("tabindex");
             mediaElRef = null;
             stage.innerHTML = "";
-            stage.classList.remove("is-cover");
+            stage.classList.remove("is-cover", "is-awaiting-frame");
             if (!isAudio) stage.classList.add("is-empty");
             var fb = document.createElement("div");
             stage.setAttribute("aria-busy", "false");
@@ -5068,19 +5874,32 @@ function buildGenuiBridgeScript(
             actRow.className = "rm-row";
             var actionBtn = document.createElement("button");
             actionBtn.type = "button";
-            actionBtn.className = isRelayGate ? "rm-btn is-primary is-sm" : "rm-btn is-sm";
+            var inFullscreen = fullscreenElement(document) === stage;
+            actionBtn.className = isRelayGate || inFullscreen ? "rm-btn is-primary is-sm" : "rm-btn is-sm";
             actionBtn.textContent = isRelayGate
               ? lbl("relayLargeMediaLoad", "Load over Relay")
               : lbl("retry", "Retry");
             actionBtn.addEventListener("click", function() { runMediaLoad(allowLarge || isRelayGate, true); });
             actRow.appendChild(actionBtn);
-            if (!isAudio) actRow.appendChild(mediaDownloadButton(rawPath, title));
-            if (rawPath.indexOf("genui-asset:") !== 0 && rawPath.indexOf("data:") !== 0) {
-              if (!isAudio && !isRelayGate) {
+            if (downloadButton) {
+              actRow.appendChild(downloadButton);
+              downloadButton.restoreProgress();
+            }
+            if (inFullscreen) {
+              var exitBtn = document.createElement("button");
+              exitBtn.type = "button";
+              exitBtn.className = "rm-media-hud-btn is-exit";
+              exitBtn.setAttribute("aria-label", lbl("exitFullscreen", "Exit fullscreen"));
+              exitBtn.innerHTML = renderIconSvg("fullscreenExit", {size:20});
+              exitBtn.addEventListener("click", leaveVideoFullscreen);
+              actRow.appendChild(exitBtn);
+            }
+            if (!isEmbedded) {
+              if (!isAudio && !isRelayGate && !inFullscreen) {
                 var inspect = document.createElement("button");
                 inspect.type = "button";
                 inspect.className = "rm-btn is-primary is-sm";
-                inspect.textContent = lbl("openLightbox", "Inspect fullscreen");
+                inspect.textContent = lbl("expandPreview", "Expand preview");
                 inspect.addEventListener("click", function() {
                   global.ramulus.openMedia({ path: rawPath, title: title, caption: caption, playbackRate: activeRate, loop: loop });
                 });
@@ -5097,6 +5916,10 @@ function buildGenuiBridgeScript(
             }
             fb.appendChild(actRow);
             stage.appendChild(fb);
+            if (!isAudio) {
+              stage.__rmVideoEvents = new AbortController();
+              guardVideoWidth(stage, stage.__rmVideoEvents, { error: fb });
+            }
             scheduleMeasure();
           }
         };
@@ -5326,7 +6149,8 @@ function buildGenuiBridgeScript(
           renderCodeCardInto(el, inlineText, { path: resolvedPath, lang: lang, title: title, startLine: range.startLine || 1 });
         } else if (resolvedPath) {
           el.classList.add("rm-code-card");
-          el.innerHTML = '<div class="rm-media-status">' + escapeAttr(lbl("loadingSnippet", "Loading snippet…")) + "</div>";
+          el.innerHTML = '<div class="rm-media-status"></div>';
+          showLoadingDots(el.firstElementChild, lbl("loadingSnippet", "Loading snippet…"));
           readFileViaHost(resolvedPath, range).then(function(res) {
             if (!el.isConnected) return;
             renderCodeCardInto(el, res.content || "", { path: res.path || resolvedPath, lang: lang, title: title, startLine: res.startLine || 1 });
@@ -5343,6 +6167,9 @@ function buildGenuiBridgeScript(
   // ── Declarative Unified Diff Card ([data-rm-diff]) ──
   function renderDiffCardInto(el, patch, opts) {
     var path = opts.path || "";
+    function openDiff() {
+      if (global.ramulus) global.ramulus.openDiff(path, opts);
+    }
     var title = opts.title || path || lbl("diff", "Diff");
     var rawLines = String(patch || "").replace(/\\r\\n?/g, "\\n").split("\\n");
     var addCount = 0;
@@ -5387,7 +6214,7 @@ function buildGenuiBridgeScript(
     fileLbl.className = "rm-diff-file" + (path ? " is-link" : "");
     fileLbl.textContent = title;
     if (path) {
-      fileLbl.addEventListener("click", function() { if (global.ramulus) global.ramulus.openDiff(path); });
+      fileLbl.addEventListener("click", openDiff);
     }
     hl.appendChild(fileLbl);
     if (addCount > 0) {
@@ -5411,7 +6238,7 @@ function buildGenuiBridgeScript(
       odBtn.type = "button";
       odBtn.className = "rm-btn is-ghost is-sm";
       odBtn.innerHTML = renderIconSvg("compare", { size: 12 }) + "<span>" + escapeAttr(lbl("openDiff", "Open Diff")) + "</span>";
-      odBtn.addEventListener("click", function() { if (global.ramulus) global.ramulus.openDiff(path); });
+      odBtn.addEventListener("click", openDiff);
       acts.appendChild(odBtn);
     }
     head.appendChild(acts);
@@ -5481,13 +6308,16 @@ function buildGenuiBridgeScript(
         var title = String(el.getAttribute("data-title") || "").trim();
         var inlinePatch = (el.textContent || "").trim();
         if (inlinePatch) {
-          renderDiffCardInto(el, inlinePatch, { path: path, title: title });
+          renderDiffCardInto(el, inlinePatch, { path: path, area: area, title: title });
         } else if (path) {
           el.classList.add("rm-diff-card");
-          el.innerHTML = '<div class="rm-media-status">' + escapeAttr(lbl("loadingDiff", "Loading diff…")) + "</div>";
+          el.innerHTML = '<div class="rm-media-status"></div>';
+          showLoadingDots(el.firstElementChild, lbl("loadingDiff", "Loading diff…"));
           readDiffViaHost(path, { area: area }).then(function(res) {
             if (!el.isConnected) return;
-            renderDiffCardInto(el, res.patch || "", { path: res.path || path, title: title });
+            renderDiffCardInto(el, res.patch || "", {
+              path: res.path || path, sourcePath: path, workspaceId: res.workspaceId, area: res.area || area, title: title
+            });
           }).catch(function(err) {
             if (!el.isConnected) return;
             el.innerHTML = '<div class="rm-callout is-err">' + escapeAttr((err && err.message) || lbl("unableReadDiff", "Unable to read diff")) + "</div>";
@@ -5501,6 +6331,7 @@ function buildGenuiBridgeScript(
   // ── Smart Searchable / Sortable Tables & Bare/Markdown Table Auto-Wrapping ──
   ${GENUI_TABLE_RUNTIME_JS}
   var tableRuntime = createGenuiTableRuntime({
+    inline: cfg.inline,
     stateApi: stateApi,
     lbl: lbl,
     renderIconSvg: renderIconSvg,
@@ -5510,8 +6341,8 @@ function buildGenuiBridgeScript(
     isStreamOpen: isStreamOpen,
     computeNodeSig: computeNodeSig,
   });
-  function hydrateSmartTables(rootEl) {
-    tableRuntime.hydrateSmartTables(rootEl);
+  function hydrateSmartTables(rootEl, sourceRoot) {
+    tableRuntime.hydrateSmartTables(rootEl, sourceRoot);
     tableRuntime.hydratePlainTables(rootEl);
   }
 
@@ -5551,6 +6382,7 @@ function buildGenuiBridgeScript(
       root.dataset.density = snap.density || "standard";
       root.dataset.glass = snap.glass || "on";
       root.dataset.tier = snap.tier || "wide";
+      root.toggleAttribute("data-rm-reduced-motion", Boolean(snap.reducedMotion));
       if (snap.themeTransition) root.dataset.themeTransition = snap.themeTransition;
       else delete root.dataset.themeTransition;
       if (snap.fontSmoothing) root.dataset.fontSmoothing = snap.fontSmoothing;
@@ -5639,9 +6471,14 @@ function buildGenuiBridgeScript(
       if (typeof path !== "string" || !path.trim()) return;
       sendAction("openFile", { path: path.trim(), line: typeof line === "number" ? line : undefined, endLine: typeof endLine === "number" ? endLine : undefined });
     },
-    openDiff: function(path) {
+    openDiff: function(path, opts) {
       if (typeof path !== "string" || !path.trim()) return;
-      sendAction("openDiff", { path: path.trim() });
+      sendAction("openDiff", {
+        path: path.trim(),
+        area: opts && opts.area === "staged" ? "staged" : "unstaged",
+        workspaceId: opts && typeof opts.workspaceId === "string" ? opts.workspaceId : undefined,
+        sourcePath: opts && typeof opts.sourcePath === "string" ? opts.sourcePath : undefined
+      });
     },
     openUri: function(uri) {
       if (typeof uri !== "string" || !uri.trim()) return;
@@ -6203,7 +7040,7 @@ function buildGenuiBridgeScript(
     }
   }
 
-  function hydrateAllWidgets(scope) {
+  function hydrateAllWidgets(scope, sourceRoot) {
     hydrateIcons(scope);
     hydrateDeclarativeMermaid();
     hydrateShowcases(scope);
@@ -6211,7 +7048,7 @@ function buildGenuiBridgeScript(
     hydrateDisclosures(scope);
     hydrateCodeBlocks(scope);
     hydrateDiffBlocks(scope);
-    hydrateSmartTables(scope);
+    hydrateSmartTables(scope, sourceRoot);
     hydrateMediaPlayers(scope);
     if (cfg.streamMode || scope === document) reportVideoLayout();
     hydrateLocalImages(scope);
@@ -6280,9 +7117,9 @@ function buildGenuiBridgeScript(
     } finally {
       streamMorphing = false;
     }
-    hydrateAllWidgets(root);
+    hydrateAllWidgets(root, tpl.content);
     var h = measure();
-    if (h && Math.abs(h - lastH) > 2) {
+    if (needsHeightUpdate(h)) {
       lastH = h;
       try { parent.postMessage({ __ramulusGenuiHeight: true, nonce: nonce, height: h }, "*"); } catch (_) {}
     }
@@ -6323,6 +7160,10 @@ function buildGenuiBridgeScript(
       applySnapshot(data.snapshot);
       return;
     }
+    if (data.__ramulusGenuiMeasure && !lastH) {
+      postHeight();
+      return;
+    }
     if (data.__ramulusGenuiStreamPatch && cfg.streamMode) {
       applyStreamPatch(data);
       return;
@@ -6334,12 +7175,14 @@ function buildGenuiBridgeScript(
     if (data.__ramulusGenuiRpcResult && typeof data.callId === "string") {
       var pending = rpcPending[data.callId];
       if (!pending) return;
+      if (data.progress && pending.progress) { pending.progress(data.progress); return; }
       delete rpcPending[data.callId];
       clearTimeout(pending.timer);
       if (data.ok) pending.resolve(data);
       else {
         var rpcErr = new Error(typeof data.error === "string" ? data.error : "RPC failed");
         if (typeof data.code === "string" && data.code) rpcErr.code = data.code;
+        if (typeof data.status === "number") rpcErr.status = data.status;
         pending.reject(rpcErr);
       }
     }
@@ -6406,29 +7249,39 @@ function buildGenuiBridgeScript(
         }
       }
     }
-    if (maxBottom > 0) {
-      var boxH = Math.ceil(maxBottom + padBottom + 2);
-      if (cfg.streamMode) {
-        return Math.max(boxH, Math.ceil(b.scrollHeight));
-      }
-      return boxH;
-    }
-    return Math.ceil(Math.max(b.scrollHeight, b.offsetHeight));
+    // Direct children miss trailing text and overflowing descendants. The body can shrink
+    // below the current viewport, unlike documentElement.scrollHeight.
+    var boxH = maxBottom > 0 ? Math.ceil(maxBottom + padBottom + 2) : 0;
+    return Math.max(boxH, b.scrollHeight, b.offsetHeight);
   }
   function measure() {
     var b = document.body;
-    if (!b) return 0;
+    // A newly attached frame can still have a zero viewport while body
+    // padding gives it a nonzero offsetWidth and wraps every character.
+    if (!b || !global.innerWidth || !b.offsetWidth) return 0;
+    // In fullscreen the player is out of flow. Its remaining caption must
+    // never replace the inline height and move the conversation behind it.
+    if (document.fullscreenElement || document.webkitFullscreenElement) return lastH;
     var h = measureContentHeight();
-    if (!h || !b.offsetWidth) return 0;
+    if (!h) return 0;
     var vh = global.innerHeight;
-    if (vh > prevVh && h > lastH && h - vh > 0 && h - vh <= 48) {
+    // A 100vh panel plus a heading can grow by much more than 48px on each
+    // resize. Stop following repeated viewport growth, regardless of the size of the heading.
+    var excess = h - vh;
+    var followsViewport = Math.abs(excess - (vh - prevVh)) <= 2;
+    if (vh > prevVh && h > lastH && excess > 0 && (excess <= 48 || followsViewport)) {
       ratchet++;
       if (ratchet >= 3) return lastH;
-    } else if (h <= vh) {
+    } else {
       ratchet = 0;
     }
     prevVh = vh;
-    return Math.min(Math.max(Math.ceil(h), 80), 3600);
+    return Math.min(Math.max(Math.ceil(h), 80), ${GENUI_MAX_INLINE_HEIGHT});
+  }
+  function needsHeightUpdate(h) {
+    // Ignore rounding noise unless even a small increase removes a real scroll range.
+    return h > 0 && (Math.abs(h - lastH) > 2 ||
+      (h > lastH && document.documentElement.scrollHeight > global.innerHeight));
   }
   function postHeight() {
     raf = 0;
@@ -6437,7 +7290,7 @@ function buildGenuiBridgeScript(
     if (document.readyState === "loading" || !document.body) return;
     var now = Date.now();
     var h = measure();
-    if (!h || Math.abs(h - lastH) <= 2) return;
+    if (!needsHeightUpdate(h)) return;
     if (lockH && now < lockUntil && h <= lockH) return;
     // Detect A -> B -> A oscillation within 800ms and lock to max(A, B) to break feedback loops.
     hist.push({ h: h, t: now });
@@ -6448,7 +7301,7 @@ function buildGenuiBridgeScript(
       if (Math.abs(h - prev2) <= 4 && Math.abs(h - prev1) > 4) {
         lockH = Math.max(h, prev1);
         lockUntil = now + 1200;
-        if (Math.abs(lockH - lastH) <= 2) return;
+        if (!needsHeightUpdate(lockH)) return;
         h = lockH;
       }
     }
@@ -6458,6 +7311,7 @@ function buildGenuiBridgeScript(
   function scheduleMeasure() {
     if (!raf) raf = requestAnimationFrame(postHeight);
   }
+  global.addEventListener("resize", scheduleMeasure, { passive: true });
   // Reset oscillation lock on genuine user interaction inside the surface (e.g. tab switch / accordion).
   document.addEventListener("click", function() { lockH = 0; lockUntil = 0; hist.length = 0; }, { passive: true, capture: true });
   document.addEventListener("input", function() { lockH = 0; lockUntil = 0; hist.length = 0; }, { passive: true, capture: true });
@@ -6521,8 +7375,16 @@ function buildGenuiBridgeScript(
   } else {
     attachObservers();
   }
-  setTimeout(function() { hydrateZoomableMedia(document.body); scheduleMeasure(); }, 50);
-  setTimeout(function() { hydrateZoomableMedia(document.body); scheduleMeasure(); }, 220);
+  // Offscreen sandbox frames can have animation frames suspended until
+  // they intersect. Retry the first real layout on the existing timers so
+  // a card can settle while it is still in the thread's overscan window.
+  function checkInitialLayout() {
+    hydrateZoomableMedia(document.body);
+    if (!lastH) postHeight();
+    else scheduleMeasure();
+  }
+  setTimeout(checkInitialLayout, 50);
+  setTimeout(checkInitialLayout, 220);
 
   // Graceful inline runtime error reporting (sync + unhandled Promise rejections, including early <head> errors)
   var errShown = false;
@@ -6554,7 +7416,30 @@ function buildGenuiBridgeScript(
 })(window);`;
 }
 
+// In messages, keep vertical scrolling with the conversation and bound automatic thumbnails.
+const GENUI_INLINE_CSS = `
+/* Keep the frame at full width while its height follows the content. Otherwise
+   a transient vertical scrollbar can keep a responsive card narrow enough to
+   fit only with the scrollbar present. Explicit root overflow keeps horizontal
+   scrolling on the body so its scrollbar is included in body.offsetHeight. */
+@media (height < ${GENUI_MAX_INLINE_HEIGHT}px){
+  :where(html){overflow:auto;scrollbar-width:none;}
+}
+.rm-code-scroll,.rm-diff-scroll{max-height:none;}
+:where(body, #__rm_stream_root__, .rm-card) > img[data-rm-img]:where(:not([width],[height],[style])){
+  max-width:min(100%,360px);max-height:260px;object-fit:contain;
+}
+.rm-sc-stage{max-height:320px;}
+.rm-cmp-stage{max-height:300px;}
+@media(max-width:480px){
+  :where(body, #__rm_stream_root__, .rm-card) > img[data-rm-img]:where(:not([width],[height],[style])){
+    max-width:min(100%,260px);max-height:196px;
+  }
+}
+`;
+
 export interface BuildGenuiDocOptions {
+  inline?: boolean;
   nonce: string;
   snapshot: RamulusVisualSnapshot;
   initialState?: Record<string, string> | undefined;
@@ -6584,6 +7469,7 @@ export function buildGenuiSrcDoc(html: string, opts: BuildGenuiDocOptions): stri
     opts.mermaidZoomLabel ?? "Click to zoom diagram",
     opts.initialState,
     opts.labels,
+    { inline: opts.inline },
   );
   const injectedLibs = effectiveLibs
     .map((lib) => opts.libScripts?.[lib])
@@ -6596,7 +7482,7 @@ export function buildGenuiSrcDoc(html: string, opts: BuildGenuiDocOptions): stri
     `<meta charset="utf-8">`,
     `<meta name="viewport" content="width=device-width,initial-scale=1">`,
     `<meta http-equiv="Content-Security-Policy" content="${GENUI_OFFLINE_CSP}">`,
-    `<style>${tokenCss}\n${GENUI_NATIVE_KIT_CSS}</style>`,
+    `<style>${tokenCss}\n${GENUI_NATIVE_KIT_CSS}${opts.inline ? GENUI_INLINE_CSS : ""}</style>`,
     `<script>${escapeInlineScript(bridgeScript)}</script>`,
     injectedLibs,
     preparedHtml,
@@ -6630,7 +7516,7 @@ export function buildGenuiStreamingShellDoc(opts: BuildGenuiDocOptions): string 
     opts.mermaidZoomLabel ?? "Click to zoom diagram",
     opts.initialState,
     opts.labels,
-    true,
+    { inline: opts.inline, streamMode: true },
   );
   return [
     `<!doctype html>`,
@@ -6639,7 +7525,7 @@ export function buildGenuiStreamingShellDoc(opts: BuildGenuiDocOptions): string 
     `<meta charset="utf-8">`,
     `<meta name="viewport" content="width=device-width,initial-scale=1">`,
     `<meta http-equiv="Content-Security-Policy" content="${strictStreamCsp}">`,
-    `<style>${tokenCss}\n${GENUI_NATIVE_KIT_CSS}</style>`,
+    `<style>${tokenCss}\n${GENUI_NATIVE_KIT_CSS}${opts.inline ? GENUI_INLINE_CSS : ""}</style>`,
     `<script nonce="${scriptNonce}">${escapeInlineScript(bridgeScript)}</script>`,
     `</head>`,
     `<body><div id="__rm_stream_root__"></div></body>`,

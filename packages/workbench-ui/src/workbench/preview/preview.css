@@ -1211,13 +1211,13 @@
 }
 
 /* CSS Custom Highlight API matches for zero-DOM-mutation document & PDF find */
-::highlight(ramulus-doc-find),
-::highlight(ramulus-pdf-find) {
+.preview-document ::highlight(ramulus-doc-find),
+.preview-pdf-sheet ::highlight(ramulus-pdf-find) {
   background-color: color-mix(in oklab, var(--status-attention) 28%, transparent);
   color: inherit;
 }
-::highlight(ramulus-doc-find-active),
-::highlight(ramulus-pdf-find-active) {
+.preview-document ::highlight(ramulus-doc-find-active),
+.preview-pdf-sheet ::highlight(ramulus-pdf-find-active) {
   background-color: color-mix(in oklab, var(--brand-accent) 44%, transparent);
   color: inherit;
 }
@@ -1653,16 +1653,27 @@
   border-radius: 0;
   box-shadow: none;
 }
-/* Keep a stable transport row below the picture, even in fullscreen and while scrubbing. */
+/* Let the picture fill the stage, even while the controls are visible. */
 .preview-media-video {
   grid-template: minmax(0, 1fr) / minmax(0, 1fr);
   padding: 12px;
 }
+.preview-video-shell,
+.preview-audio-controls,
+.preview-audio-scrub-wrap,
+.preview-audio-vol-row {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-tap-highlight-color: transparent;
+}
+.preview-video-el::selection {
+  background: transparent;
+}
 .preview-video-shell {
   position: relative;
   container: video / inline-size;
-  grid-template: minmax(0, 1fr) auto / minmax(0, 1fr);
-  --video-target: 36px;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  --video-target: 44px;
   display: grid;
   place-items: center;
   width: min(100%, 1120px);
@@ -1676,14 +1687,112 @@
   overflow: hidden;
   outline: none;
 }
+.preview-video-shell :is(video, button, [role="slider"]) {
+  -webkit-tap-highlight-color: transparent;
+  -webkit-touch-callout: none;
+}
 .preview-video-shell:focus-visible {
-  box-shadow: var(--focus-glow), var(--elevation-overlay);
+  outline: 2px solid var(--text);
+  outline-offset: 2px;
+}
+.preview-video-shell button:focus-visible {
+  outline: 2px solid currentColor;
+  outline-offset: -3px;
+}
+.preview-video-shell[popover] {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  border: 0;
+  color: inherit;
 }
 .preview-video-shell.is-fullscreen {
   width: 100%;
   height: 100%;
   max-height: none;
+  padding: var(--sat) var(--sar) var(--sab) var(--sal);
   border-radius: 0;
+  background: var(--surface);
+}
+.preview-video-shell.is-fullscreen .preview-video-el {
+  background: var(--video-background);
+}
+.preview-video-shell .preview-video-download {
+  grid-area: 1 / 1;
+  justify-self: end;
+  align-self: start;
+  position: relative;
+  z-index: 3;
+  --video-target: 44px;
+  margin: max(10px, var(--sat-eff)) max(10px, var(--sar));
+  transition: opacity var(--motion-surface) var(--ease-standard);
+  background: var(--video-background);
+}
+.preview-video-shell.is-fullscreen[data-resting] .preview-video-download:not(.is-active, :focus-visible) {
+  opacity: 0;
+  pointer-events: none;
+}
+.preview-video-download.is-active {
+  display: flex;
+  align-items: center;
+  max-width: calc(100% - 20px);
+  padding: 2px 4px 2px 14px;
+  border-radius: var(--radius-pill);
+  color: white;
+  font-size: var(--text-meta);
+  box-shadow: var(--elevation-raised);
+}
+.preview-video-download .num {
+  margin-inline-end: 10px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.preview-video-shell:not(.is-fullscreen) .preview-video-el {
+  touch-action: manipulation;
+}
+.preview-video-shell.is-fullscreen .preview-video-el {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+}
+.preview-video-shell.is-fullscreen .preview-video-time,
+.preview-video-shell.is-fullscreen .preview-hud-pill {
+  font-size: var(--text-body);
+}
+.preview-video-shell.is-fullscreen .preview-hud-btn .i {
+  width: 21px;
+  height: 21px;
+}
+.preview-video-shell[data-resting] .preview-video-hud:not(:has(:focus-visible, .is-scrubbing, [aria-expanded="true"])) {
+  opacity: 0;
+  transform: translateY(6px);
+  pointer-events: none;
+}
+.preview-video-shell.is-fullscreen[data-resting] video {
+  cursor: none;
+}
+.preview-video-shell > .video-gesture-badge:not([hidden]) {
+  position: relative;
+  grid-area: 1 / 1;
+  z-index: 4;
+  white-space: pre;
+  pointer-events: none;
+  border-radius: var(--radius-pill);
+  background: var(--video-background);
+  color: white;
+  padding: 10px 18px;
+  font-size: var(--text-body);
+  font-weight: var(--weight-semibold);
+  font-variant-numeric: tabular-nums;
+}
+@media (prefers-reduced-transparency: reduce) {
+  .preview-video-shell .preview-video-hud {
+    background: var(--video-background);
+  }
+  .preview-video-shell .preview-video-hud::before {
+    display: none;
+  }
 }
 .preview-video-el,
 .preview-video-status-pill,
@@ -1710,32 +1819,30 @@
 .preview-video-center-play {
   position: absolute;
   z-index: 3;
-  width: 62px;
-  height: 62px;
+  width: 44px;
+  height: 44px;
+  padding: 5px;
   border-radius: var(--radius-round);
-  border: 1px solid rgba(255, 255, 255, 0.22);
-  background: rgba(20, 21, 24, 0.66);
-  -webkit-backdrop-filter: var(--glass-blur);
-  backdrop-filter: var(--glass-blur);
-  color: #ffffff;
+  background: rgba(20, 21, 24, 0.54);
+  background-clip: content-box;
+  color: rgba(255, 255, 255, 0.9);
   display: grid;
   place-items: center;
   cursor: pointer;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.36);
-  transition:
-    transform var(--motion-feedback) var(--ease-standard),
-    background var(--motion-feedback) var(--ease-standard);
+  transition: opacity var(--motion-feedback) var(--ease-standard);
 }
 .preview-video-center-play .i {
-  width: 24px;
-  height: 24px;
-  margin-left: 2px;
+  width: 16px;
+  height: 16px;
 }
-@media (hover: hover) and (pointer: fine) {
-  .preview-video-center-play:hover {
-    transform: scale(1.06);
-    background: rgba(20, 21, 24, 0.82);
-  }
+/* Center the play path's y=11.5 axis in the 24-unit viewBox. */
+:is(.preview-video-center-play, .preview-video-flash) .i[data-ic="play"] path {
+  transform: translateY(0.5px);
+}
+/* Only one play affordance at a time. The picture itself remains tappable. */
+.preview-video-shell:not([data-resting]) .preview-video-center-play:not(:focus-visible) {
+  opacity: 0;
+  pointer-events: none;
 }
 .preview-video-status-pill {
   position: absolute;
@@ -1743,7 +1850,9 @@
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  height: 34px;
+  min-height: 34px;
+  max-width: calc(100% - 24px);
+  text-align: center;
   padding: 0 14px;
   border-radius: var(--radius-pill);
   border: 1px solid rgba(255, 255, 255, 0.16);
@@ -1756,6 +1865,18 @@
   pointer-events: none;
 }
 .preview-video-status-pill.is-loading {
+  width: 34px;
+  padding: 0;
+  justify-content: center;
+  border: 0;
+  border-radius: var(--radius-round);
+  .spin {
+    width: var(--icon-md);
+    height: var(--icon-md);
+  }
+}
+/* Buffering already waits for sustained playback stalls in the player. */
+.preview-video-status-pill.is-loading:where(:not(.is-buffering)) {
   animation: preview-skel-reveal var(--motion-feedback) var(--ease-standard) var(--motion-surface) both;
 }
 .preview-video-flash {
@@ -1764,10 +1885,10 @@
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 12px 16px;
+  padding: 8px 10px;
   border-radius: var(--radius-pill);
-  background: rgba(18, 19, 22, 0.72);
-  color: #ffffff;
+  background: rgba(18, 19, 22, 0.54);
+  color: rgba(255, 255, 255, 0.9);
   pointer-events: none;
   animation: preview-media-flash 480ms var(--ease-expo) forwards;
 }
@@ -1785,44 +1906,67 @@
     transform: scale(1.12);
   }
 }
+
+/* Keep the transport within comfortable reach without stretching a row of
+   buttons across the entire screen. Its visual track has a 44px hit area. */
 .preview-video-hud {
-  position: relative;
-  grid-area: 2 / 1;
-  justify-self: stretch;
-  min-width: 0;
-  padding: 0 12px 8px;
-  color: rgba(255, 255, 255, 0.94);
-  transition: opacity var(--motion-surface) var(--ease-standard);
+  --brand-accent: white;
+  position: absolute;
+  inset-inline: 0;
+  margin-inline: auto;
+  bottom: 12px;
+  width: min(920px, 100% - 24px);
+  z-index: 3;
+  padding: 3px 6px;
+  background: color-mix(in srgb, var(--video-background) 82%, transparent);
+  backdrop-filter: var(--glass-tip-blur);
+  -webkit-backdrop-filter: var(--glass-tip-blur);
+  border-radius: var(--radius-pill);
+  box-shadow:
+    var(--elevation-raised),
+    inset 0 0 0 1px rgba(255, 255, 255, 0.16);
+  color: white;
+  transition:
+    opacity var(--motion-surface) var(--ease-standard),
+    transform var(--motion-surface) var(--ease-standard);
+}
+.preview-video-shell.is-fullscreen .preview-video-hud {
+  bottom: max(16px, var(--sab-eff));
+  width: min(920px, 100% - 24px - var(--sal) - var(--sar));
 }
 .preview-video-hud .preview-scrub {
-  height: 26px;
-  margin-inline: 8px;
+  flex: 1 1 0;
+  min-width: 0;
+  height: var(--video-target);
+  margin-inline: 12px;
 }
 .preview-video-hud .preview-scrub-rail {
-  height: 3px;
+  height: 4px;
+  background: color-mix(in srgb, white 24%, var(--video-background));
+  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
+}
+.preview-video-hud .preview-scrub-fill {
+  background: white;
+}
+.preview-video-hud .preview-scrub-thumb {
+  width: 14px;
+  height: 14px;
+  border-color: var(--video-background);
 }
 .preview-video-hud .preview-scrub:focus-visible {
   border-radius: var(--radius-pill);
-  box-shadow: var(--focus-glow);
+  box-shadow: inset 0 0 0 2px currentColor;
 }
 @media (hover: hover) and (pointer: fine) {
-  .preview-video-shell[data-hud="hidden"] .preview-video-hud:not(:hover, :has(:focus-visible)) {
-    opacity: 0.52;
-  }
-  .preview-video-shell[data-hud="hidden"] .preview-scrub:not(:focus-visible, :hover) .preview-scrub-thumb {
+  .preview-video-shell:not(.is-fullscreen)[data-resting]
+    .preview-scrub:not(:focus-visible, :hover, .is-scrubbing)
+    .preview-scrub-thumb {
     transform: translate(-50%, -50%) scale(0);
   }
-}
-:root[data-glass="off"] .preview-video-center-play,
-:root[data-theme-transition="radial"] .preview-video-center-play {
-  -webkit-backdrop-filter: none;
-  backdrop-filter: none;
-  background: rgba(20, 21, 24, 0.9);
 }
 .preview-video-controls {
   min-height: var(--video-target);
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
   gap: 4px;
   min-width: 0;
@@ -1834,7 +1978,7 @@
   flex: none;
 }
 .preview-video-sound {
-  margin-inline-start: auto;
+  margin-inline-start: 4px;
 }
 .preview-video-sound .preview-vol-slider {
   margin-inline-end: 10px;
@@ -1845,10 +1989,10 @@
 .preview-video-controls[data-panel="more"] .preview-video-extra {
   position: absolute;
   z-index: 5;
-  inset-inline: 8px;
-  bottom: 100%;
+  inset-inline: auto 0;
+  bottom: calc(100% + 8px);
   width: fit-content;
-  max-width: calc(100% - 16px);
+  max-width: 100%;
   padding: 4px;
   margin-inline: auto;
   border-radius: var(--radius-dialog);
@@ -1884,12 +2028,17 @@
     background var(--motion-feedback) var(--ease-standard),
     color var(--motion-feedback) var(--ease-standard);
 }
-.preview-hud-btn.is-primary {
-  background: rgba(255, 255, 255, 0.14);
-  color: #ffffff;
+.preview-video-hud .preview-hud-btn.is-primary .i {
+  width: 16px;
+  height: 16px;
 }
-.preview-hud-btn.preview-video-more {
+.preview-video-extra {
   display: none;
+}
+.preview-video-controls[data-panel="more"] .preview-video-extra {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-evenly;
 }
 .preview-hud-btn[aria-expanded="true"],
 .preview-hud-pill[aria-expanded="true"],
@@ -1928,14 +2077,25 @@
   visibility: hidden;
 }
 .preview-video-time {
-  margin-left: 4px;
+  margin-inline-start: 4px;
   font-size: var(--text-caption);
   color: rgba(255, 255, 255, 0.86);
   white-space: nowrap;
 }
-.preview-video-time-sep {
-  opacity: 0.48;
-  margin-inline: 3px;
+.preview-video-time[data-duration] {
+  display: grid;
+}
+.preview-video-time[data-duration] > span,
+.preview-video-time[data-duration]::before {
+  grid-area: 1 / 1;
+}
+.preview-video-time[data-duration]::before {
+  content: attr(data-duration);
+  visibility: hidden;
+}
+.preview-video-time.preview-video-total {
+  margin: 0;
+  opacity: 0.8;
 }
 
 /* Shared pill media scrubber (video HUD + audio card) */
@@ -2023,6 +2183,39 @@
   font-weight: 500;
   pointer-events: none;
   white-space: nowrap;
+}
+.preview-video-shell .preview-scrub-tip {
+  --tip-edge: min(50%, 5ch + 10px);
+  bottom: calc(100% + 7px);
+  z-index: 4;
+  padding: 6px 10px;
+  font-size: var(--text-caption);
+  font-weight: var(--weight-semibold);
+  line-height: 1.2;
+  background: var(--video-background);
+  box-shadow: var(--elevation-raised);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+.preview-video-shell:has(.preview-scrub-tip) .preview-video-center-play {
+  visibility: hidden;
+}
+.preview-video-shell :is(.preview-scrub-tip, .video-gesture-badge):not([hidden]):has(> canvas) {
+  --tip-edge: min(94px, 44%, 25cqi, max(56px, 5px + min(54px, 11vh) * var(--frame-ratio)));
+  display: grid;
+  justify-items: center;
+  gap: 5px;
+  width: calc(2 * var(--tip-edge));
+  padding: 4px 4px 7px;
+  border-radius: var(--radius-control);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  box-shadow: var(--elevation-raised);
+}
+.preview-video-shell :is(.preview-scrub-tip, .video-gesture-badge) > canvas {
+  display: block;
+  width: 100%;
+  max-height: min(108px, 22vh);
+  object-fit: contain;
+  border-radius: var(--radius-nav);
 }
 .preview-vol-slider {
   width: 68px;
@@ -2606,11 +2799,212 @@
     padding-block: var(--sat-eff, 0px) 0;
     min-height: 44px;
   }
-  .preview-video-hud {
-    padding-bottom: 2px;
+}
+/* A single picture above the conversation. Only the picture and floating
+   controls take pointer input. The rest of the viewport dismisses it. */
+:root .att-preview-backdrop[data-expanded-video] {
+  --video-background: #111214;
+  --video-inset: clamp(12px, 3vmin, 36px);
+  --video-chrome: color-mix(in srgb, var(--video-background) 76%, transparent);
+  --video-radius: var(--radius-card);
+  padding: max(var(--video-inset), var(--sat-eff), var(--sab-eff)) max(var(--video-inset), var(--sal), var(--sar));
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  touch-action: pan-x pinch-zoom;
+  isolation: isolate;
+  animation: none;
+  transition: opacity var(--motion-sheet-exit) var(--ease-standard);
+}
+.att-preview-backdrop[data-expanded-video]::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: color-mix(in srgb, var(--video-background) 86%, transparent);
+  backdrop-filter: var(--glass-tip-blur);
+  -webkit-backdrop-filter: var(--glass-tip-blur);
+  opacity: var(--video-dim, 1);
+  transition: opacity var(--motion-surface) var(--ease-standard);
+  animation: attPreviewVeilIn var(--motion-overlay) var(--ease-standard);
+}
+:root[data-glass="off"] .att-preview-backdrop[data-expanded-video]::before {
+  background: var(--video-background);
+}
+:root .att-preview-backdrop[data-expanded-video] .att-preview-modal.is-video {
+  position: relative;
+  container-type: size;
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  border-radius: 0;
+  border: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  box-shadow: none;
+  overflow: visible;
+  pointer-events: none;
+  animation: none;
+  transition: none;
+  transform: none;
+  opacity: 1;
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-body {
+  --video-ratio: calc(16 / 9);
+  width: min(100%, max(280px, 100cqh * var(--video-ratio)));
+  height: auto;
+  min-height: min(160px, 100%);
+  max-height: 100%;
+  aspect-ratio: var(--video-ratio);
+  padding: 0;
+  border-radius: var(--video-radius);
+  pointer-events: auto;
+  background: var(--video-background);
+  box-shadow: var(--elevation-overlay);
+  transform: var(--video-pull, none);
+  transition: transform var(--motion-sheet) var(--ease-expo);
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-body[data-opening],
+.att-preview-backdrop[data-expanded-video].is-closing .att-preview-body {
+  transform: var(--video-origin, scale(0.97));
+  transition: transform var(--motion-sheet-exit) var(--ease-standard);
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-body[data-opening],
+.att-preview-backdrop[data-pulling] .att-preview-body,
+.att-preview-backdrop[data-pulling]::before {
+  transition: none;
+}
+/* The height query resolves against the centered modal, not the inline-size
+   container on the video. Use spare space below a letterboxed picture. */
+.att-preview-backdrop[data-expanded-video]
+  :is(.att-preview-body, .preview-media-video, .preview-video-shell:not(.is-fullscreen)) {
+  scrollbar-gutter: auto;
+  overflow: visible;
+  background: transparent;
+  box-shadow: none;
+}
+.att-preview-backdrop[data-expanded-video] .preview-video-shell:not(.is-fullscreen) .preview-video-el {
+  border-radius: var(--video-radius);
+  background: var(--video-background);
+  box-shadow: var(--elevation-overlay);
+}
+.att-preview-backdrop[data-expanded-video] .preview-video-shell:not(.is-fullscreen) .preview-video-hud {
+  bottom: calc(50% - 50cqh + max(16px, 2cqh));
+}
+:root .att-preview-backdrop[data-expanded-video]:is([data-pulling], .is-closing) {
+  --video-radius: var(--radius-card);
+}
+@media (prefers-reduced-motion: no-preference) {
+  /* Let the picture leave its original slot before revealing either toolbar. */
+  .att-preview-backdrop[data-expanded-video]:not(.is-closing, [data-pulling])
+    :is(.att-preview-head, .preview-video-hud) {
+    animation: attPreviewVeilIn var(--motion-surface) var(--ease-standard) var(--motion-feedback) backwards;
   }
-  .preview-video-hud .preview-scrub {
-    height: 22px;
+}
+
+.att-preview-backdrop[data-expanded-video] .preview-video-shell:not(.is-fullscreen) .preview-video-el {
+  touch-action: pan-x pinch-zoom;
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-head {
+  position: absolute;
+  z-index: 4;
+  inset: 0 0 auto;
+  padding: 10px;
+  border: 0;
+  min-height: 0;
+  background: transparent;
+  pointer-events: none;
+  transition:
+    opacity var(--motion-surface) var(--ease-standard),
+    transform var(--motion-surface) var(--ease-standard);
+}
+.att-preview-backdrop[data-expanded-video][data-traffic-lights] .att-preview-head {
+  padding-inline-start: var(--traffic-lights-w, 88px);
+}
+.att-preview-backdrop[data-expanded-video]
+  .att-preview-head
+  > :is(button, .att-preview-title-group, .fv-slot:not(:empty)) {
+  background: var(--video-chrome);
+  color: white;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, white 14%, transparent);
+  backdrop-filter: var(--glass-tip-blur);
+  -webkit-backdrop-filter: var(--glass-tip-blur);
+  pointer-events: var(--video-head-events, auto);
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-head > .att-preview-title-group {
+  border-radius: var(--radius-pill);
+  padding: 0 14px;
+  min-height: 36px;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-title {
+  color: inherit;
+  max-width: 100%;
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-sub {
+  color: color-mix(in srgb, white 78%, transparent);
+  font-size: var(--text-caption);
+}
+.att-preview-backdrop[data-expanded-video] .att-preview-head > .ibtn {
+  width: 36px;
+  height: 36px;
+  color: white;
+}
+:root[data-tier="mobile"] .att-preview-backdrop[data-expanded-video] .att-preview-head > .ibtn {
+  width: 44px;
+  height: 44px;
+}
+@media (hover: hover) and (pointer: fine) {
+  .att-preview-backdrop[data-expanded-video] .att-preview-head > button:hover {
+    background: color-mix(in srgb, var(--video-background) 80%, white);
+  }
+}
+.att-preview-backdrop[data-expanded-video]:is([data-pulling], .is-closing, :has(.preview-video-shell[data-resting]))
+  .att-preview-head:not(:has(:focus-visible, [aria-busy="true"])) {
+  --video-head-events: none;
+  opacity: 0;
+  transform: translateY(-6px);
+}
+.att-preview-backdrop:is([data-pulling], .is-closing) .preview-video-hud {
+  pointer-events: none;
+}
+.att-preview-backdrop:is([data-pulling], .is-closing) .preview-video-hud {
+  opacity: 0;
+}
+@media (max-width: 719px), (max-height: 500px) {
+  :root .att-preview-backdrop[data-expanded-video] {
+    --video-inset: 0px;
+    --video-radius: 0px;
+  }
+  .att-preview-backdrop[data-expanded-video] .att-preview-sub {
+    display: none;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root .att-preview-backdrop[data-expanded-video],
+  .att-preview-backdrop[data-expanded-video]::before,
+  .att-preview-backdrop[data-expanded-video] .att-preview-head,
+  .att-preview-backdrop[data-expanded-video] .att-preview-body {
+    animation: none;
+    transition: none;
+    transform: none;
+  }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root .att-preview-backdrop[data-expanded-video] {
+    --video-chrome: var(--video-background);
+  }
+  .att-preview-backdrop[data-expanded-video]::before {
+    background: var(--video-background);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
   }
 }
 .inline-material.is-media {
@@ -2715,6 +3109,9 @@
   color: var(--brand-accent);
   font-weight: 600;
 }
+.preview-pdf {
+  overflow-anchor: none;
+}
 .preview-pdf-stack {
   display: flex;
   flex-direction: column;
@@ -2795,7 +3192,7 @@
   inset-inline: 0;
   color: #424247;
 }
-.preview-pdf-sheet[data-status="loading"] > .textLayer {
+.preview-pdf-sheet[data-status="loading"] > .preview-pdf-text {
   visibility: hidden;
 }
 .preview-password {
@@ -2928,7 +3325,6 @@
 }
 .preview-grid table {
   table-layout: fixed;
-  width: max-content;
   min-width: 100%;
   border-collapse: separate;
   border-spacing: 0;
@@ -2949,10 +3345,9 @@
   font-weight: 500;
   font-variant-numeric: tabular-nums;
 }
-/* Only the pinned edges need to hide cells passing underneath. */
-.preview-grid[data-scrolled-y] thead th,
-.preview-grid[data-scrolled-x] tr > th:first-child {
-  background: color-mix(in oklab, var(--inset) 68%, var(--surface));
+/* Header and body cells share offsets from the edge of the pinned row numbers. */
+.preview-grid[data-scrolled-x] :is(.preview-col-th, td[data-number]) {
+  clip-path: inset(0 0 0 max(0px, var(--grid-scroll-x) - var(--column-start)));
 }
 .preview-grid thead th {
   top: 0;
@@ -3348,6 +3743,32 @@
     min-height: 44px;
   }
 }
+/* The viewport, editor tools and file transfers also live in the More menu. */
+@container pane (max-width: 460px) {
+  .fv-head:has(> .fv-open-html):has(> .fv-save, > .fv-saved-pill) > .fv-slot,
+  .fv-head:has(> .fv-save, > .fv-saved-pill) > .fv-open-html ~ .file-quick-action {
+    display: none;
+  }
+  .fv-open-html ~ .preview-mode {
+    min-width: 0;
+    flex-shrink: 1;
+  }
+  .fv-open-html ~ .preview-mode > button {
+    flex-basis: auto;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+@container pane (max-width: 380px) {
+  .fv-head:has(> .fv-open-html) > .fv-slot,
+  .fv-head > .fv-open-html ~ .file-quick-action,
+  .fv-head:has(> .fv-open-html):has(> .fv-save, > .fv-saved-pill) > .fv-path {
+    display: none;
+  }
+  .fv-open-html {
+    margin-inline-start: auto;
+  }
+}
 @container pane (max-width: 560px) {
   .file-preview .fv-head {
     gap: 5px;
@@ -3397,54 +3818,40 @@
     padding: 0 10px;
   }
 }
-@container video (width > 720px) {
-  .preview-video-controls[data-panel="more"] .preview-video-extra {
-    display: contents;
-  }
-}
 @container video (max-width: 720px) {
-  .preview-video-hud {
-    padding: 0 6px 5px;
-  }
   .preview-video-controls {
     gap: 0;
   }
-  .preview-video-sound .preview-vol-slider,
-  .preview-video-extra {
+  .preview-video-sound .preview-vol-slider {
     display: none;
   }
-  .preview-hud-btn.preview-video-more {
-    display: grid;
-  }
-  .preview-video-controls[data-panel="more"] .preview-video-extra {
-    display: flex;
-    flex-wrap: wrap;
-    justify-content: space-evenly;
-  }
 }
-@container video (max-width: 440px) {
-  .preview-video-center-play {
-    width: 50px;
-    height: 50px;
-  }
-  .preview-video-center-play .i {
-    width: 20px;
-    height: 20px;
-  }
-  .preview-video-hud {
-    --video-target: 44px;
-  }
-}
-@container video (max-width: 380px) {
+@container video (max-width: 420px) {
   .preview-video-time {
     margin: 0;
   }
-  .preview-video-time.has-hours .preview-video-total {
+}
+@container video (max-width: 376px) {
+  .preview-video-total {
     display: none;
   }
 }
-@container video (max-width: 320px) {
-  .preview-video-total {
+@container video (max-width: 330px) {
+  .preview-video-time {
+    display: none;
+  }
+  .preview-video-hud {
+    width: 100%;
+    padding-inline: 2px;
+  }
+}
+@container video (max-width: 260px) {
+  .preview-video-group.preview-video-sound {
+    display: none;
+  }
+}
+@container video (max-width: 210px) {
+  .preview-video-more {
     display: none;
   }
 }
@@ -3909,7 +4316,10 @@
   .preview-video-shell {
     --video-target: 44px;
   }
-  .att-preview-modal.is-video .att-preview-head .ibtn {
+  .preview-video-hud .preview-scrub {
+    height: 44px;
+  }
+  .att-preview-backdrop .att-preview-modal.is-video .att-preview-head .ibtn {
     width: 44px;
     height: 44px;
   }
@@ -3919,7 +4329,7 @@
   .preview-video-status-pill {
     -webkit-backdrop-filter: none;
     backdrop-filter: none;
-    background: rgba(20, 21, 24, 0.94);
+    background-color: rgba(20, 21, 24, 0.94);
   }
   .editor-goto-float,
   .sel-handoff-pill,

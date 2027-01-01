@@ -413,7 +413,21 @@ export function dropKey(
     tabs.splice(at, 0, key);
     return { group: { ...withPane(g, to.id, (p) => ({ ...p, tabs, act: at })), focus: to.id } };
   }
-  return { group: moveTab(g, key, from.id, to.id, target.before, fill) };
+  const moved = moveTab(g, key, from.id, to.id, target.before, fill);
+  // Dropping the last tab onto its populated sibling joins the pair. An explicit
+  // tab close, or moving into an empty reservation, still keeps the split.
+  if (
+    from.keepEmpty &&
+    from.id !== to.id &&
+    from.tabs.length === 1 &&
+    to.tabs.length &&
+    g.root.kind === "split" &&
+    g.root.a.kind === "pane" &&
+    g.root.b.kind === "pane"
+  ) {
+    return { group: closePane(moved, from.id).group };
+  }
+  return { group: moved };
 }
 
 /** Closes a whole group. Agents keep running; the caller records the closed keys. */
@@ -438,7 +452,13 @@ export type SplitLimits = { min: number; max: number };
 
 /** Pure, reversible rendering projection. The saved tree (including every divider ratio)
  * remains authoritative for tab actions and is shown again as soon as it fits. */
-export function fitStage(group: Group, width: number, height: number, lastFocus: ReadonlyMap<string, string>) {
+export function fitStage(
+  group: Group,
+  width: number,
+  height: number,
+  lastFocus: ReadonlyMap<string, string>,
+  focusOnly = false,
+) {
   const folded = new Map<string, PaneNode[]>();
   const limits = new Map<string, SplitLimits>();
   const project = (node: LayoutNode, w: number, h: number): LayoutNode => {
@@ -448,7 +468,7 @@ export function fitStage(group: Group, width: number, height: number, lastFocus:
     const minimum = vertical ? 240 : 300;
     const edit = activeKey(group);
     const immersive = node === group.root && w < 880 && !!edit && /^companion-(settings|studio):/.test(edit);
-    if (span < 2 * minimum + 6 || immersive) {
+    if (focusOnly || span < 2 * minimum + 6 || immersive) {
       const leaves = panes(node);
       const shown =
         leaves.find((p) => p.id === group.focus) ??
@@ -474,11 +494,11 @@ export function fitStage(group: Group, width: number, height: number, lastFocus:
     const b = project(node.b, vertical ? w : available - first, vertical ? available - first : h);
     return { ...node, dir: vertical ? "col" : "row", ratio: first / available, a, b };
   };
-  const root = width && height ? project(group.root, width, height) : group.root;
+  const root = focusOnly || (width && height) ? project(group.root, width, height) : group.root;
   // Refit from the saved ratios, so a child that hit its minimum can expand
   // again during the same drag. The preview never writes to the saved tree.
   const preview = (id: string, ratio: number): LayoutNode =>
-    fitStage(setRatio(group, id, ratio), width, height, lastFocus).root;
+    fitStage(setRatio(group, id, ratio), width, height, lastFocus, focusOnly).root;
   return { root, folded, limits, preview };
 }
 

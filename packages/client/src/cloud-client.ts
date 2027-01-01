@@ -164,13 +164,16 @@ async function sha256Base64Url(value: string): Promise<string> {
   return base64UrlEncode(new Uint8Array(digest));
 }
 
-function normalizeOrigin(raw?: string): string {
+export function normalizeCloudOrigin(raw?: string): string {
   let input = raw?.trim() || DEFAULT_CLOUD_CONTROL_PLANE_URL;
   while (input.endsWith("/")) input = input.slice(0, -1);
   const parsed = new URL(input);
   if (
     parsed.protocol !== "https:" &&
-    !(parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"))
+    !(
+      parsed.protocol === "http:" &&
+      (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]")
+    )
   ) {
     throw new Error("Ramulus Cloud control plane URL must use HTTPS (or loopback HTTP)");
   }
@@ -178,7 +181,7 @@ function normalizeOrigin(raw?: string): string {
 }
 
 export function createCloudClient(options: CloudClientOptions = {}) {
-  const controlPlaneUrl = normalizeOrigin(options.controlPlaneUrl);
+  const controlPlaneUrl = normalizeCloudOrigin(options.controlPlaneUrl);
   const fetchImpl = options.fetch ?? globalThis.fetch.bind(globalThis);
   const syncRoute = options.distribution === "nightly" ? "/v1/nightly/sync" : "/v1/sync";
 
@@ -190,6 +193,7 @@ export function createCloudClient(options: CloudClientOptions = {}) {
     const res = await fetchImpl(`${controlPlaneUrl}${path}`, {
       credentials: "omit",
       cache: "no-store",
+      redirect: "error",
       ...init,
     });
     const text = await res.text();
@@ -299,47 +303,96 @@ export function createCloudClient(options: CloudClientOptions = {}) {
               grant_type: "refresh_token",
               refresh_token: refreshToken,
             }),
-            ...(signal ? { signal } : {}),
+            signal: signal ?? AbortSignal.timeout(30_000),
           },
           CloudSessionTokens,
         );
-      if (!current) return (await rotate()).data;
-
-      // Another tab may have refreshed or signed out while the request was in flight.
-      // Never reuse credentials from a different login, even for the same account.
+      const changed = () => new CloudApiError(401, "session_changed", "The active session changed");
+      // Non-persistent SDK callers may own an independent login. Never use
+      // that path to replay an obsolete token from this browser.
+      if (!current) {
+        if (stored || globalThis.localStorage) throw changed();
+        return (await rotate()).data;
+      }
+      const unavailable = () =>
+        new CloudApiError(401, "refresh_unavailable", "Please sign in again to resume cloud sync");
+      const key = cloudLoginKey(current);
+      if (!key || current.hostManaged || current.controlPlaneUrl !== controlPlaneUrl) throw changed();
       const reread = () => {
         const next = loadStoredCloudSession();
-        if (
-          !next ||
-          next.user.id !== current.user.id ||
-          (current.sessionId ? next.sessionId !== current.sessionId : next.refreshToken !== refreshToken)
-        ) {
-          throw new CloudApiError(401, "session_changed", "The active session changed");
-        }
+        if (!next || next.hostManaged || cloudLoginKey(next) !== key) throw changed();
         return next;
       };
-      try {
-        const { data } = await rotate();
-        const latest = reread();
-        if (latest.refreshToken !== refreshToken) return latest;
-        if ((current.sessionId && data.sessionId !== current.sessionId) || data.user.id !== current.user.id) {
-          throw new CloudApiError(401, "session_changed", "The active session changed");
+      return rotateOnce(key, async () => {
+        signal?.throwIfAborted();
+        // Publish the in-flight fence before consuming a single-use credential.
+        // A restart with no response must not retry this token.
+        const begin = () => {
+          const before = reread();
+          if (
+            before.refreshToken !== refreshToken ||
+            before.refreshRevision !== current.refreshRevision ||
+            before.refreshPending
+          )
+            return { before };
+          saveStoredCloudSession({ ...before, refreshPending: true });
+          const marked = reread();
+          if (
+            !marked.refreshPending ||
+            marked.refreshToken !== refreshToken ||
+            marked.refreshRevision !== before.refreshRevision
+          )
+            throw changed();
+          return { before, marked };
+        };
+        // Web Locks already cover the entire rotation. On insecure origins,
+        // use a short IndexedDB transaction to elect the sole writer instead.
+        const { before, marked } = globalThis.navigator?.locks
+          ? begin()
+          : await withCloudStorageWrite("ramulus.cloud.login", begin);
+        if (before.refreshToken !== refreshToken || before.refreshRevision !== current.refreshRevision) return before;
+        if (marked) {
+          if (!reread().refreshPending) throw changed();
+          try {
+            const { data } = await rotate();
+            const latest = reread();
+            if (latest.refreshToken !== refreshToken || latest.refreshRevision !== before.refreshRevision)
+              return latest;
+            if (
+              (before.sessionId && data.sessionId !== before.sessionId) ||
+              data.user.id !== before.user.id ||
+              data.entitlements.accountId !== before.user.id
+            )
+              throw changed();
+            saveStoredCloudSession({
+              ...data,
+              controlPlaneUrl,
+              loginId: marked.loginId,
+              refreshRevision: (before.refreshRevision ?? 0) + 1,
+            });
+            const committed = loadStoredCloudSession();
+            if (
+              !committed ||
+              committed.loginId !== marked.loginId ||
+              committed.refreshToken !== data.refreshToken ||
+              committed.refreshPending ||
+              committed.controlPlaneUrl !== controlPlaneUrl
+            )
+              throw unavailable();
+            return committed;
+          } catch (error) {
+            if (!(error instanceof CloudApiError) || error.code !== "refresh_in_progress") throw error;
+          }
         }
-        saveStoredCloudSession(data);
-        return data;
-      } catch (error) {
-        if (!(error instanceof CloudApiError) || error.code !== "refresh_in_progress") throw error;
-        // Wait for the winning tab to publish its result. Never replay the old token.
+        // Older tabs may still be publishing the winning result.
         for (const delay of [0, 30, 80, 200, 400, 800]) {
           if (delay) await new Promise<void>((resolve) => setTimeout(resolve, delay));
           signal?.throwIfAborted();
           const latest = reread();
           if (latest.refreshToken !== refreshToken && latest.expiresAt > Date.now()) return latest;
         }
-        // The rotation was committed but no tab retained its result. Replaying
-        // the old token after the grace period would revoke this session.
-        throw new CloudApiError(401, "refresh_unavailable", "Please sign in again to resume cloud sync");
-      }
+        throw unavailable();
+      });
     },
 
     async startEmailOtp(email: string, signal?: AbortSignal): Promise<CloudEmailOtpStartResult> {
@@ -452,7 +505,7 @@ export function createCloudClient(options: CloudClientOptions = {}) {
         {
           method: "GET",
           headers: { authorization: `Bearer ${accessToken}` },
-          ...(signal ? { signal } : {}),
+          signal: signal ?? AbortSignal.timeout(30_000),
         },
         AccountOverviewSchema,
       );
@@ -467,19 +520,23 @@ export function createCloudClient(options: CloudClientOptions = {}) {
           "content-type": "application/json",
         },
         body: JSON.stringify(refreshToken ? { refreshToken } : {}),
-        ...(signal ? { signal } : {}),
+        signal: signal ?? AbortSignal.timeout(30_000),
       });
     },
 
-    async deleteAccount(accessToken: string, signal?: AbortSignal): Promise<{ ok: boolean; deletedAccountId: string }> {
+    async deleteAccount(
+      accessToken: string,
+      signal?: AbortSignal,
+      expectedAccountId?: string,
+    ): Promise<{ ok: boolean; deletedAccountId: string }> {
       const { data } = await requestJson<{ ok: boolean; deletedAccountId: string }>("/v1/account", {
         method: "DELETE",
         headers: {
           authorization: `Bearer ${accessToken}`,
           "content-type": "application/json",
         },
-        body: JSON.stringify({ confirm: "DELETE" }),
-        ...(signal ? { signal } : {}),
+        body: JSON.stringify({ confirm: "DELETE", expectedAccountId }),
+        signal: signal ?? AbortSignal.timeout(30_000),
       });
       return data;
     },
@@ -1313,6 +1370,8 @@ const CLOUD_PKCE_KEY = "ramulus.cloud.pkce.v1";
 const PKCE_TTL_MS = 10 * 60_000;
 
 export interface StoredPkceState {
+  controlPlaneUrl?: string;
+  priorLogin?: string | null;
   provider: CloudOAuthProvider;
   codeVerifier: string;
   state: string;
@@ -1322,14 +1381,85 @@ export interface StoredPkceState {
 
 // Local persistence only. A Host-managed login retains its original proof, which
 // must never be submitted to Cloud as a fresh rotation after an unbind or restart.
-const StoredCloudSession = CloudSessionTokens.extend({ hostManaged: z.literal(true).optional() });
-type StoredCloudSession = z.infer<typeof StoredCloudSession>;
+const StoredCloudSession = CloudSessionTokens.extend({
+  hostManaged: z.literal(true).optional(),
+  controlPlaneUrl: z.url().optional(),
+  loginId: z.string().min(1).optional(),
+  refreshRevision: z.number().int().nonnegative().optional(),
+  refreshPending: z.boolean().optional(),
+});
+export type StoredCloudSession = z.infer<typeof StoredCloudSession>;
+
+/** A local login survives a rotation, never a sign-out / sign-in. Contains no tokens. */
+export function cloudLoginKey(session: StoredCloudSession | null): string | null {
+  return (
+    session &&
+    JSON.stringify([normalizeCloudOrigin(session.controlPlaneUrl), session.user.id, session.loginId, session.sessionId])
+  );
+}
+
+// Only hold the cross-tab lock across the synchronous read/merge/write. Never
+// hold it for route probes, directory changes or network calls.
+export async function withCloudStorageWrite<T>(key: string, write: () => T): Promise<T> {
+  if (globalThis.navigator?.locks) return navigator.locks.request(key, write);
+  // Web Locks are not available on insecure LAN origins. Serialize those
+  // writers in a readwrite transaction. No credentials enter this database.
+  if (!globalThis.indexedDB) throw new CloudApiError(409, "storage_unavailable", "Cross-tab storage is unavailable");
+  return new Promise<T>((resolve, reject) => {
+    const open = indexedDB.open("ramulus-web-connection-writes", 1);
+    open.onupgradeneeded = () => open.result.createObjectStore("mutex");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const db = open.result;
+      const tx = db.transaction("mutex", "readwrite");
+      let result: T;
+      tx.oncomplete = () => resolve(result);
+      tx.onabort = () => reject(tx.error);
+      tx.objectStore("mutex").get(0).onsuccess = () => {
+        try {
+          result = write();
+        } catch (error) {
+          tx.abort();
+          reject(error);
+        }
+      };
+      db.close();
+    };
+  });
+}
+
+const rotations = new Map<string, Promise<CloudSessionTokens>>();
+function rotateOnce(key: string, rotate: () => Promise<CloudSessionTokens>) {
+  const running = rotations.get(key);
+  if (running) return running;
+  const locks = globalThis.navigator?.locks;
+  const work = (locks ? locks.request(`ramulus.cloud.rotation:${key}`, rotate) : rotate()).finally(() => {
+    if (rotations.get(key) === work) rotations.delete(key);
+  });
+  rotations.set(key, work);
+  return work;
+}
 export function loadStoredCloudSession(storageKey = CLOUD_SESSION_KEY): StoredCloudSession | null {
   try {
     const raw = globalThis.localStorage?.getItem(storageKey);
     if (!raw) return null;
     const parsed = StoredCloudSession.safeParse(JSON.parse(raw));
-    return parsed.success ? parsed.data : null;
+    if (!parsed.success) return null;
+    const session = { ...parsed.data, controlPlaneUrl: normalizeCloudOrigin(parsed.data.controlPlaneUrl) };
+    // Old logins lack an installation login ID. Only upgrade the exact value
+    // observed, and use the persisted winner for all subsequent comparisons.
+    if (!session.loginId && globalThis.localStorage.getItem(storageKey) === raw) {
+      // A pre-upgrade browser may have delegated this token to a Host.
+      // A proven local delegation can still renew. Other clients require
+      // an independent sign-in before attempting a rotation.
+      saveStoredCloudSession({ ...session, refreshPending: true }, storageKey);
+      const latest = globalThis.localStorage.getItem(storageKey);
+      if (!latest) return null;
+      const installed = StoredCloudSession.safeParse(JSON.parse(latest));
+      if (!installed.success || !installed.data.loginId) return null;
+      return { ...installed.data, controlPlaneUrl: normalizeCloudOrigin(installed.data.controlPlaneUrl) };
+    }
+    return session.loginId ? session : null;
   } catch {
     return null;
   }
@@ -1340,7 +1470,15 @@ export function saveStoredCloudSession(session: StoredCloudSession | null, stora
     if (!session) {
       globalThis.localStorage?.removeItem(storageKey);
     } else {
-      globalThis.localStorage?.setItem(storageKey, JSON.stringify(session));
+      globalThis.localStorage?.setItem(
+        storageKey,
+        JSON.stringify({
+          ...session,
+          controlPlaneUrl: normalizeCloudOrigin(session.controlPlaneUrl),
+          loginId: session.loginId ?? randomBase64Url(18),
+          refreshRevision: session.refreshRevision ?? 0,
+        }),
+      );
     }
   } catch {
     // Ignore restricted/private browser storage
@@ -1348,7 +1486,11 @@ export function saveStoredCloudSession(session: StoredCloudSession | null, stora
 }
 
 export function savePendingOAuthPkce(pkce: Omit<StoredPkceState, "createdAt">): void {
-  const payload = JSON.stringify({ ...pkce, createdAt: Date.now() });
+  const payload = JSON.stringify({
+    ...pkce,
+    priorLogin: cloudLoginKey(loadStoredCloudSession()),
+    createdAt: Date.now(),
+  });
   try {
     globalThis.localStorage?.setItem(CLOUD_PKCE_KEY, payload);
   } catch {
@@ -1362,34 +1504,33 @@ export function savePendingOAuthPkce(pkce: Omit<StoredPkceState, "createdAt">): 
 }
 
 export function consumePendingOAuthPkce(expectedState?: string | null): StoredPkceState | null {
-  try {
-    const raw =
-      globalThis.localStorage?.getItem(CLOUD_PKCE_KEY) ?? globalThis.sessionStorage?.getItem(CLOUD_PKCE_KEY) ?? null;
+  if (!expectedState) return null;
+  // A newer attempt may own the shared slot while this tab still has its own verifier.
+  // Consume both copies of the matching attempt and leave other sign-ins intact.
+  let match: StoredPkceState | null = null;
+  for (const key of ["sessionStorage", "localStorage"] as const) {
     try {
-      globalThis.localStorage?.removeItem(CLOUD_PKCE_KEY);
+      const storage = globalThis[key];
+      const raw = storage?.getItem(CLOUD_PKCE_KEY);
+      if (!raw) continue;
+      const parsed = JSON.parse(raw) as Partial<StoredPkceState> | null;
+      if (parsed?.state !== expectedState) continue;
+      if (
+        (parsed.priorLogin === undefined || parsed.priorLogin === cloudLoginKey(loadStoredCloudSession())) &&
+        (parsed.controlPlaneUrl === undefined ||
+          (typeof parsed.controlPlaneUrl === "string" &&
+            normalizeCloudOrigin(parsed.controlPlaneUrl) === parsed.controlPlaneUrl)) &&
+        typeof parsed.codeVerifier === "string" &&
+        typeof parsed.redirectUri === "string" &&
+        typeof parsed.createdAt === "number" &&
+        Date.now() - parsed.createdAt <= PKCE_TTL_MS
+      ) {
+        match ??= parsed as StoredPkceState;
+      }
+      storage.removeItem(CLOUD_PKCE_KEY);
     } catch {
-      // ignore
+      // Either store can be restricted or contain malformed data independently.
     }
-    try {
-      globalThis.sessionStorage?.removeItem(CLOUD_PKCE_KEY);
-    } catch {
-      // ignore
-    }
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as Partial<StoredPkceState>;
-    if (
-      !parsed ||
-      typeof parsed.codeVerifier !== "string" ||
-      typeof parsed.state !== "string" ||
-      typeof parsed.redirectUri !== "string" ||
-      typeof parsed.createdAt !== "number" ||
-      Date.now() - parsed.createdAt > PKCE_TTL_MS
-    ) {
-      return null;
-    }
-    if (expectedState && parsed.state !== expectedState) return null;
-    return parsed as StoredPkceState;
-  } catch {
-    return null;
   }
+  return match;
 }

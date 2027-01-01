@@ -4,9 +4,11 @@
 // Keeps invitation payloads strictly in `#fragment` (stripped immediately from browser history)
 // and talks to paired Hosts end-to-end encrypted over LAN, Tailscale, or `@ramulus/relay-transport`.
 import {
+  assertPendingRegistration,
   claimCloudHost,
   createHostClient,
   createHostDirectoryStore,
+  createHostRegistration,
   createHostStore,
   defaultRouteFetch,
   type HostDirectory,
@@ -16,11 +18,15 @@ import {
   prepareDeviceRedemption,
   prepareHostTokenRotation,
   type RouteFetch,
-  redeemHostInvitation,
+  reconcileCloudClaims,
   rotateHostToken,
+  sameHostDevice,
+  scheduleBackgroundSuspend,
+  withCloudStorageWrite,
 } from "@ramulus/client";
 import {
   type CachedHostTree,
+  type CloudHostDirectoryEntry,
   HostBindingsDocument,
   isLoopbackHostname,
   normalizePersistedHostBindingsDocument,
@@ -30,6 +36,7 @@ import {
   mountWorkbench,
   preloadSavedConversation,
   readSavedPriorityHostKey,
+  type WebAppInstallState,
   type WorkbenchPlatform,
   webPlatform,
 } from "@ramulus/workbench-ui";
@@ -38,18 +45,15 @@ import { extractInviteFromLocation } from "./web-launch.ts";
 
 const DEFAULT_WEB_REMOTE_BINDINGS_KEY = "ramulus.web.remoteBindings.v1";
 const MAX_BINDINGS_BYTES = 384 * 1024;
-const BACKGROUND_SUSPEND_MS = 25_000;
 
-function detectBrowserNetworkType(): "wifi" | "cellular" | "none" | "unknown" {
+export function detectBrowserNetworkType(): "wifi" | "cellular" | "none" | "unknown" {
   if (typeof navigator !== "undefined" && navigator.onLine === false) return "none";
-  const conn = (navigator as { connection?: { type?: string; effectiveType?: string } } | undefined)?.connection;
+  // effectiveType estimates throughput. A slow Wi-Fi link can report "3g".
+  const conn = (navigator as { connection?: { type?: string } } | undefined)?.connection;
   const rawType = conn?.type?.toLowerCase();
   if (rawType === "cellular") return "cellular";
   if (rawType === "wifi" || rawType === "ethernet") return "wifi";
   if (rawType === "none") return "none";
-  if (conn?.effectiveType && ["slow-2g", "2g", "3g"].includes(conn.effectiveType.toLowerCase())) {
-    return "cellular";
-  }
   return "unknown";
 }
 
@@ -61,6 +65,16 @@ export interface WebBindingsStorage {
 
 function emptyBindingsDocument(): HostBindingsDocument {
   return { hosts: [], pending: null };
+}
+
+// Opening an already paired app should land in the workspace. Leave the
+// walkthrough available on demand without changing the saved tour preference.
+export function resumePairedApp(
+  { hosts, pending, pendingRotation, pendingCloudClaims }: HostBindingsDocument,
+  installation: WebAppInstallState | undefined,
+): boolean {
+  if (installation !== "installed" || pending || pendingRotation || pendingCloudClaims?.length) return false;
+  return hosts.some(({ enabled, binding: { grant } }) => enabled && !grant.revokedAt && grant.expiresAt > Date.now());
 }
 
 // The local page navigates to an ordinary /invite#… review in a second tab.
@@ -82,7 +96,8 @@ export function watchLocalPairing(
       const document = storage.load();
       const { hosts, pending, pendingRotation } = document;
       const first = hosts[0];
-      if (pending || pendingRotation || hosts.length !== 1 || !first?.enabled) return;
+      if (pending || pendingRotation || document.pendingCloudClaims?.length || hosts.length !== 1 || !first?.enabled)
+        return;
       const { routes, grant } = first.binding;
       const route = routes[0];
       if (grant.revokedAt || grant.expiresAt <= Date.now() || routes.length !== 1 || route?.kind !== "lan") return;
@@ -106,7 +121,7 @@ export function createWebBindingsStorage(storageKey = DEFAULT_WEB_REMOTE_BINDING
       try {
         raw = globalThis.localStorage?.getItem(storageKey) ?? null;
       } catch {
-        return emptyBindingsDocument();
+        throw new Error("Cannot read saved Host connections");
       }
       if (!raw || !raw.trim()) return emptyBindingsDocument();
       const parsedJson: unknown = JSON.parse(raw);
@@ -122,7 +137,7 @@ export function createWebBindingsStorage(storageKey = DEFAULT_WEB_REMOTE_BINDING
         };
         serialized = JSON.stringify(stripped);
       }
-      globalThis.localStorage?.setItem(storageKey, serialized);
+      globalThis.localStorage.setItem(storageKey, serialized);
     },
     clear(): void {
       try {
@@ -136,13 +151,19 @@ export function createWebBindingsStorage(storageKey = DEFAULT_WEB_REMOTE_BINDING
 
 interface WebRemoteHostsController {
   remoteHosts: NonNullable<WorkbenchPlatform["remoteHosts"]>;
-  saveBindings(hosts: { binding: RemoteHostBinding; enabled: boolean }[]): Promise<void>;
+  saveBinding(key: string, row?: HostBindingsDocument["hosts"][number]): Promise<void>;
+  reconcileCloudClaims(hosts: readonly CloudHostDirectoryEntry[], current: () => boolean): Promise<void>;
+  refresh(): Promise<void>;
   saveTree(binding: RemoteHostBinding, cached: CachedHostTree | undefined): void;
   flushTrees(): void;
   adoptFirstPairing(document: HostBindingsDocument): void;
 }
 
-function createWebRemoteHosts(
+function writeWebBindings(write: () => void) {
+  return withCloudStorageWrite(DEFAULT_WEB_REMOTE_BINDINGS_KEY, write);
+}
+
+export function createWebRemoteHosts(
   directory: HostDirectory,
   storage: WebBindingsStorage,
   options: {
@@ -156,13 +177,23 @@ function createWebRemoteHosts(
   let saveQueue: Promise<void> = Promise.resolve();
   let storageError: unknown = options.initialStorageError;
 
-  function save(update: (current: HostBindingsDocument) => HostBindingsDocument): Promise<void> {
-    const work = saveQueue.then(async () => {
-      if (storageError) throw storageError;
-      const next = update(bindings);
-      storage.save(next);
-      bindings = next;
-    });
+  const conflict = () => new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
+  function save(update: (current: HostBindingsDocument) => HostBindingsDocument, changedHost?: string): Promise<void> {
+    const work = saveQueue.then(() =>
+      writeWebBindings(() => {
+        if (storageError) throw storageError;
+        const current = storage.load();
+        const next = update(current);
+        if (next === current) return;
+        storage.save(next);
+        // Track only the change made by this directory. Do not treat a newer
+        // credential in storage as authority for a stale local directory row.
+        const hosts = bindings.hosts.filter((row) => row.binding.hostId !== changedHost);
+        const updated = changedHost && storage.load().hosts.find((row) => row.binding.hostId === changedHost);
+        if (updated) hosts.push(updated);
+        bindings = { ...next, hosts, pending: next.pending === current.pending ? bindings.pending : next.pending };
+      }),
+    );
     saveQueue = work.catch(() => {});
     return work;
   }
@@ -184,8 +215,12 @@ function createWebRemoteHosts(
         const update = updates.get(row.binding.hostId);
         if (
           !update ||
-          row.binding.grant.id !== update.binding.grant.id ||
-          row.binding.dataEpoch !== update.binding.dataEpoch
+          !sameHostDevice(row.binding, update.binding) ||
+          JSON.stringify(row.binding.grant) !== JSON.stringify(update.binding.grant) ||
+          (update.cached &&
+            (update.cached.grantId !== row.binding.grant.id ||
+              update.cached.tree.host.id !== row.binding.hostId ||
+              (row.cached && row.cached.observedAt > update.cached.observedAt)))
         ) {
           return row;
         }
@@ -209,14 +244,16 @@ function createWebRemoteHosts(
     }
   }
 
-  async function resumePending(): Promise<string> {
+  const registration = createHostRegistration(
+    () => storage.load(),
+    save,
+    (binding) => directory.add(binding, true),
+    fetchRoute,
+  );
+  async function resumePending(expected = bindings.pending): Promise<string> {
     if (storageError) throw storageError;
-    const pending = bindings.pending;
-    if (!pending) throw new Error("No pending Host registration to resume");
-    const binding = await redeemHostInvitation(pending.invitation, pending.input, fetchRoute, undefined, pending.name);
-    await directory.add(binding, true);
-    await save((current) => ({ ...current, pending: null }));
-    return binding.hostId;
+    assertPendingRegistration(bindings.pending, expected);
+    return registration.resume(expected);
   }
 
   const remoteHosts: NonNullable<WorkbenchPlatform["remoteHosts"]> = {
@@ -224,22 +261,39 @@ function createWebRemoteHosts(
     claimByShortCode: (address, shortCode, signal) => inspectHostByShortCode(address, shortCode, fetchRoute, signal),
     pending: () => bindings.pending,
     pendingRotation: () => bindings.pendingRotation?.hostId ?? null,
-    resume: () => pairOnce(resumePending),
-    discardPending: () => pairOnce(() => save((current) => ({ ...current, pending: null }))),
+    resume: (expected = bindings.pending) => pairOnce(() => resumePending(expected)),
+    discardPending: (expected = bindings.pending) =>
+      pairOnce(() =>
+        save((current) => {
+          assertPendingRegistration(bindings.pending, expected);
+          assertPendingRegistration(current.pending, expected);
+          return { ...current, pending: null };
+        }),
+      ),
     pair: (inspected, name) =>
       pairOnce(async () => {
         if (storageError) throw storageError;
         if (bindings.pending) throw new Error("Resolve the previous Host registration first");
         const input = await prepareDeviceRedemption(inspected, name);
         const pending = { invitation: inspected.invitation, input, name: inspected.preview.name };
-        await save((current) => ({ ...current, pending }));
+        await save((current) => {
+          if (current.pending) throw conflict();
+          return { ...current, pending };
+        });
         return resumePending();
       }),
     pairCloudHost: (entry, accessToken, deviceName) =>
       pairOnce(async () => {
         if (storageError) throw storageError;
-        const binding = await claimCloudHost(entry, accessToken, deviceName, fetchRoute);
-        await directory.add(binding, true);
+        const binding = await claimCloudHost(entry, accessToken, deviceName, fetchRoute, undefined, {
+          read: async () => storage.load(),
+          update: (change) =>
+            save((current) => ({
+              ...current,
+              pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+            })),
+          commit: (binding) => directory.add(binding, true),
+        });
         return binding.hostId;
       }),
     async rotate(key) {
@@ -251,10 +305,18 @@ function createWebRemoteHosts(
           throw new Error("Resume the pending credential rotation for the previous Host first");
         }
         const pendingRotation = previous ?? prepareHostTokenRotation(entry.binding);
-        if (!previous) await save((current) => ({ ...current, pendingRotation }));
+        await save((current) => {
+          const stored = current.hosts.find((row) => row.binding.hostId === key);
+          if (!sameHostDevice(stored?.binding, entry.binding) || current.pendingRotation?.token !== previous?.token)
+            throw conflict();
+          return { ...current, pendingRotation };
+        });
         const updated = await rotateHostToken(entry.binding, pendingRotation.token, fetchRoute);
         await directory.add(updated, entry.enabled);
-        await save(({ pendingRotation: _finished, ...current }) => current);
+        await save(({ pendingRotation: finished, ...current }) => {
+          if (finished?.token !== pendingRotation.token) throw conflict();
+          return current;
+        });
       });
     },
     storageStatus: () => ({
@@ -269,7 +331,18 @@ function createWebRemoteHosts(
             treeTimer = undefined;
           }
           queuedTrees.clear();
-          storage.clear();
+          await writeWebBindings(() => {
+            // Another tab might have repaired the document in the meantime.
+            let valid = false;
+            try {
+              storage.load();
+              valid = true;
+            } catch {
+              /* Still unreadable. */
+            }
+            if (valid) throw conflict();
+            storage.clear();
+          });
           storageError = undefined;
           bindings = emptyBindingsDocument();
         });
@@ -282,7 +355,15 @@ function createWebRemoteHosts(
   return {
     remoteHosts,
     adoptFirstPairing(document) {
-      if (pairing || storageError || bindings.hosts.length || bindings.pending || bindings.pendingRotation) return;
+      if (
+        pairing ||
+        storageError ||
+        bindings.hosts.length ||
+        bindings.pending ||
+        bindings.pendingRotation ||
+        bindings.pendingCloudClaims?.length
+      )
+        return;
       if (!directory.replaceBindings) return;
       // The other tab has already committed the device. Hydrate this empty
       // directory in place without another redemption, write or page reload.
@@ -291,28 +372,23 @@ function createWebRemoteHosts(
         // The grant is durable. Reloading the app can restore it normally.
       });
     },
-    saveBindings: (hosts) =>
-      save((current) => {
-        const prior = new Map(current.hosts.map((row) => [row.binding.hostId, row]));
-        const { pendingRotation, ...rest } = current;
-        const preserve =
-          pendingRotation &&
-          hosts.some(
-            (row) => row.binding.hostId === pendingRotation.hostId && row.binding.grant.id === pendingRotation.grantId,
-          );
-        return {
-          ...rest,
-          ...(preserve ? { pendingRotation } : {}),
-          hosts: hosts.map(({ binding, enabled }) => {
-            const old = prior.get(binding.hostId);
-            const cached =
-              old?.binding.grant.id === binding.grant.id && old.binding.dataEpoch === binding.dataEpoch
-                ? old.cached
-                : undefined;
-            return { binding, enabled, ...(cached ? { cached } : {}) };
-          }),
-        };
-      }),
+    async refresh() {
+      if (storageError || pairing || !directory.replaceBindings) return;
+      await saveQueue;
+      if (pairing || storageError) return;
+      const prior = bindings;
+      const current = storage.load();
+      const rows = (doc: HostBindingsDocument) => doc.hosts.map(({ binding, enabled }) => ({ binding, enabled }));
+      if (JSON.stringify(rows(current)) !== JSON.stringify(rows(bindings))) {
+        await directory.replaceBindings(current.hosts);
+      }
+      if (bindings === prior) bindings = current;
+    },
+    reconcileCloudClaims: (hosts, current) => reconcileCloudClaims(bindings, hosts, current, save),
+    saveBinding(key, row) {
+      const known = bindings.hosts.find((item) => item.binding.hostId === key);
+      return save((current) => registration.merge(current, key, known, row), key);
+    },
     saveTree(binding, cached) {
       queuedTrees.set(binding.hostId, { binding, cached });
       if (!cached) flushTrees();
@@ -359,7 +435,8 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
     initialHosts: initialBindings.hosts,
     remoteOnly: true,
     sharedSse: true,
-    saveBindings: (rows) => manager?.saveBindings(rows) ?? Promise.resolve(),
+    saveBinding: (key, row) => manager?.saveBinding(key, row) ?? Promise.resolve(),
+    reconcileCloudClaims: (hosts, current) => manager?.reconcileCloudClaims(hosts, current) ?? Promise.resolve(),
     saveTree: (binding, cached) => manager?.saveTree(binding, cached),
   });
   manager = createWebRemoteHosts(store.directory, storage, {
@@ -385,7 +462,11 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
     remoteHosts: manager.remoteHosts,
     consumePendingDeepLinks,
   };
-  const firstConnection = !initialBindings.hosts.length && !initialBindings.pending && !initialStorageError;
+  const firstConnection =
+    !initialBindings.hosts.length &&
+    !initialBindings.pending &&
+    !initialBindings.pendingCloudClaims?.length &&
+    !initialStorageError;
   if (basePlatform.webApp && firstConnection && !initialInvite && !options.storage) {
     basePlatform.webApp = {
       ...basePlatform.webApp,
@@ -398,7 +479,8 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
   }
 
   const resolvedStorageKey = options.storageKey === undefined ? "ramulus.workbench.remote.v1" : options.storageKey;
-  store.directory.setNetworkType?.(detectBrowserNetworkType());
+  let networkType = detectBrowserNetworkType();
+  store.directory.setNetworkType?.(networkType);
   if (!initialInvite) {
     const priorityHost = readSavedPriorityHostKey(resolvedStorageKey);
     if (priorityHost) store.directory.setPriorityHostKey?.(priorityHost);
@@ -487,8 +569,8 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
       void enterDemo();
     } else {
       // Unpaired visitors can start locally, try the demo or pair immediately.
-      // Keep the full guide available on demand and after their first connection.
-      mountReal(!firstConnection && (options.autoOnboard ?? true));
+      const resume = resumePairedApp(initialBindings, basePlatform.webApp?.getState());
+      mountReal(!firstConnection && !resume && (options.autoOnboard ?? true));
     }
   };
   if (options.catalogReady) {
@@ -510,7 +592,7 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
     window.dispatchEvent(new CustomEvent("ramulus:deep-link", { detail: { url: invite, invite } }));
   };
   let onlineCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
-  let backgroundSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelSuspend: (() => void) | undefined;
   let lastRecheckAt = Date.now();
   const triggerNetworkRecheck = () => {
     const sources = store.getState().hostSources ?? [];
@@ -518,8 +600,16 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
     lastRecheckAt = Date.now();
     void store.directory.recheck(undefined, { reason: "network" }).catch(() => {});
   };
+  const refreshBindings = () => {
+    void manager?.refresh().catch(() => {});
+  };
+  const onStorage = (event: StorageEvent) => {
+    if (!event.key || event.key === DEFAULT_WEB_REMOTE_BINDINGS_KEY) refreshBindings();
+  };
   const onOnline = () => {
-    store.directory.setNetworkType?.(detectBrowserNetworkType());
+    refreshBindings();
+    networkType = detectBrowserNetworkType();
+    store.directory.setNetworkType?.(networkType);
     if (onlineCoalesceTimer !== null) return;
     onlineCoalesceTimer = setTimeout(() => {
       onlineCoalesceTimer = null;
@@ -528,26 +618,29 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
   };
   const onConnectionChange = () => {
     const nextType = detectBrowserNetworkType();
+    // The SDK rate-limits quality hints. Do not reset its candidate proof
+    // and route cooldowns when only the estimated RTT/downlink moved.
+    if (nextType === networkType) return;
+    if (nextType !== "none") return onOnline();
+    networkType = nextType;
     store.directory.setNetworkType?.(nextType);
-    if (nextType !== "none") onOnline();
   };
   const onVisibilityChange = () => {
     if (document.visibilityState === "hidden") {
       manager?.flushTrees();
-      if (backgroundSuspendTimer !== null) clearTimeout(backgroundSuspendTimer);
-      backgroundSuspendTimer = setTimeout(() => {
-        backgroundSuspendTimer = null;
+      cancelSuspend?.();
+      cancelSuspend = scheduleBackgroundSuspend(store, () => {
+        cancelSuspend = undefined;
         if (!disposed && document.visibilityState === "hidden") {
           store.directory.suspend?.();
         }
-      }, BACKGROUND_SUSPEND_MS);
+      });
       return;
     }
     if (document.visibilityState !== "visible") return;
-    if (backgroundSuspendTimer !== null) {
-      clearTimeout(backgroundSuspendTimer);
-      backgroundSuspendTimer = null;
-    }
+    refreshBindings();
+    cancelSuspend?.();
+    cancelSuspend = undefined;
     const resumed = store.directory.resume?.() === true;
     if (resumed) {
       lastRecheckAt = Date.now();
@@ -572,15 +665,15 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
   };
   const onPageShow = (event: PageTransitionEvent) => {
     if (event.persisted) {
-      if (backgroundSuspendTimer !== null) {
-        clearTimeout(backgroundSuspendTimer);
-        backgroundSuspendTimer = null;
-      }
+      refreshBindings();
+      cancelSuspend?.();
+      cancelSuspend = undefined;
       store.directory.resume?.();
       lastRecheckAt = Date.now();
     }
   };
 
+  window.addEventListener("storage", onStorage);
   window.addEventListener("hashchange", onHashChange);
   window.addEventListener("online", onOnline);
   window.addEventListener("pagehide", onPageHide);
@@ -597,10 +690,9 @@ export function startWebRemoteWorkbench(root: HTMLElement, options: StartWebRemo
       clearTimeout(onlineCoalesceTimer);
       onlineCoalesceTimer = null;
     }
-    if (backgroundSuspendTimer !== null) {
-      clearTimeout(backgroundSuspendTimer);
-      backgroundSuspendTimer = null;
-    }
+    cancelSuspend?.();
+    cancelSuspend = undefined;
+    window.removeEventListener("storage", onStorage);
     window.removeEventListener("hashchange", onHashChange);
     window.removeEventListener("online", onOnline);
     window.removeEventListener("pagehide", onPageHide);

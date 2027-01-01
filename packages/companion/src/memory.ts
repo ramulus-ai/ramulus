@@ -36,6 +36,39 @@ export function normalizeMemoryPath(input: string): string | null {
   return `memory/${clean}.md`;
 }
 
+/** The monthly archive has no escaping or IDs. Only offer destructive actions
+ * when every section has the Host's source marker and the preamble is intact.
+ * Keep offsets into the original text so neighbouring Markdown stays byte-identical. */
+export function memoryArchiveEntries(content: string) {
+  const headings = [...content.matchAll(/^## ([^\r\n]+)\r?$/gm)];
+  const first = headings[0];
+  if (!first || !/^# Memory Archive \(\d{4}-\d{2}\)$/.test(content.slice(0, first.index).trim())) return [];
+  const entries: { start: number; end: number; title: string; body: string }[] = [];
+  for (const [index, heading] of headings.entries()) {
+    const start = heading.index;
+    const end = headings[index + 1]?.index ?? content.length;
+    const section = content.slice(start + heading[0].length, end);
+    const marker = /^\n_source: `memory\/[^/\r\n`]+\.md`(?: · [^\r\n]+)?_\r?\n\r?\n/.exec(section);
+    const title = heading[1]?.trim();
+    if (!marker || !title) return [];
+    const body = section.slice(marker[0].length).trim();
+    if (!body || /^(?:_source:|# Memory Archive \()/m.test(body)) return [];
+    entries.push({ start, end, title, body });
+  }
+  return entries;
+}
+
+// A fragment is part of the delete target itself. Older Hosts reject it as an
+// invalid path, so they cannot silently turn an entry deletion into a file deletion.
+export function memoryArchiveEntryTarget(relPath: string, index: number, version: string) {
+  return `${relPath}#entry-${index}@${version}`;
+}
+
+export function parseMemoryArchiveEntryTarget(target: string) {
+  const match = /^(memory\/\.archive\/\d{4}-\d{2}\.md)#entry-(\d+)@(sha256:[a-f0-9]{24})$/.exec(target);
+  return match?.[1] ? { relPath: match[1], index: Number(match[2]), version: match[3] } : null;
+}
+
 /** Normalizes any 3-tier memory file path (`MEMORY.md`, `memory/<topic>.md`, `memory/.archive/YYYY-MM.md`). */
 export function normalizeMemoryFilePath(input: string): string | null {
   const trimmed = input.trim().replace(/^\/+/, "");
@@ -234,6 +267,20 @@ export function isMemoryFileExpired(frontmatter: CompanionMemoryFrontmatter, tod
 
 const TOPIC_SECTION_RE = /^##\s+(?:Topics|Topic Index|主题索引|主题)\s*$/im;
 
+/** Keep the managed index out of the preference editor. Custom Markdown stays editable as written. */
+export function memoryPreferenceSection(markdown: string) {
+  const text = markdown.replace(/\r\n/g, "\n");
+  const header = /^# Memory\n+## (?:Core Preferences|核心偏好)\n/i.exec(text)?.[0];
+  const start = TOPIC_SECTION_RE.exec(text)?.index;
+  if (!header || start === undefined || start < header.length) return null;
+  const content = text.slice(header.length, start);
+  if (/^## /m.test(content)) return null;
+  return {
+    content: content.trim(),
+    replace: (edited: string) => header + (edited.trim() ? `${edited.trim()}\n\n` : "\n") + text.slice(start),
+  };
+}
+
 export function upsertMemoryIndexEntry(
   memoryMd: string,
   entry: { relPath: string; topic: string; summary: string; keywords?: readonly string[] },
@@ -272,61 +319,12 @@ export function removeMemoryIndexEntry(memoryMd: string, relPath: string): strin
   return normalized.replace(lineRe, "");
 }
 
-// ── High-Risk Change & Contradiction Detection (Silent-First Guardrails) ──────
-
+/** Only objective protection rules belong here. The Companion interprets user intent in context. */
 export type MemoryRiskFinding = {
-  kind: "contradiction" | "mass_delete" | "pinned_edit" | "secret_rejected";
-  title: string;
+  kind: "mass_delete" | "pinned_edit" | "secret_rejected";
   summary: string;
-  existingSnippet: string;
-  proposedSnippet: string;
 };
 
-const POSITIVE_RULE_RE = /\b(?:always|must|prefer|use|enable|require)\b|(?:始终|必须|务必|默认使用|优先|偏好)/i;
-const NEGATIVE_RULE_RE =
-  /\b(?:never|forbid|ban|avoid|disable|don't|do not|must not)\b|(?:禁止|绝不|不要|切勿|严禁|禁用)/i;
-
-function extractSignificantTerms(line: string): string[] {
-  const clean = line
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}\s_-]+/gu, " ")
-    .replace(/\s+/g, " ")
-    .trim();
-  const stop = new Set([
-    "always",
-    "never",
-    "must",
-    "prefer",
-    "forbid",
-    "avoid",
-    "use",
-    "the",
-    "and",
-    "for",
-    "with",
-    "that",
-    "this",
-    "from",
-    "not",
-    "do",
-    "don",
-  ]);
-  const tokens = clean.split(" ").filter((t) => t.length >= 2 && !stop.has(t));
-  // Also extract 2-char CJK chunks for Chinese core rule matching without heavy stemming
-  const cjkChunks: string[] = [];
-  const cjkRuns = clean.match(/[\u4e00-\u9fff]{2,}/g) ?? [];
-  for (const run of cjkRuns) {
-    const stripped = run.replace(/始终|必须|务必|默认|使用|优先|偏好|禁止|绝不|不要|切勿|严禁|禁用/g, "");
-    if (stripped.length >= 2) cjkChunks.push(stripped);
-  }
-  return [...new Set([...tokens, ...cjkChunks])];
-}
-
-/**
- * Evaluates whether an automated background memory edit crosses one of the 3 high-risk
- * interruption thresholds: secret leak, pinned file mutation / mass deletion, or direct
- * hard-rule contradiction. Routine edits return `null` so automation stays silent.
- */
 export function detectMemoryChangeRisk(input: {
   relPath: string;
   prevContent: string;
@@ -337,10 +335,7 @@ export function detectMemoryChangeRisk(input: {
   if (!scan.ok) {
     return {
       kind: "secret_rejected",
-      title: `Blocked secret in ${input.relPath}`,
       summary: scan.reason,
-      existingSnippet: extractMemorySummary(input.prevContent) || "(empty)",
-      proposedSnippet: "[redacted secret content]",
     };
   }
 
@@ -350,10 +345,7 @@ export function detectMemoryChangeRisk(input: {
   if (input.automated && prevParsed.frontmatter.pinned && input.prevContent.trim() !== input.nextContent.trim()) {
     return {
       kind: "pinned_edit",
-      title: `Pinned memory change requires confirmation (${input.relPath})`,
-      summary: "This file is pinned; confirm before allowing automatic updates.",
-      existingSnippet: prevParsed.body.slice(0, 260),
-      proposedSnippet: nextParsed.body.slice(0, 260),
+      summary: "Leave pinned memory in place during maintenance",
     };
   }
 
@@ -362,48 +354,8 @@ export function detectMemoryChangeRisk(input: {
   if (input.automated && prevBytes >= 200 && nextBytes < prevBytes * 0.5) {
     return {
       kind: "mass_delete",
-      title: `Large deletion detected in ${input.relPath}`,
-      summary: `Proposed update shrinks content from ${prevBytes} B to ${nextBytes} B (>50% removal).`,
-      existingSnippet: prevParsed.body.slice(0, 260),
-      proposedSnippet: nextParsed.body.slice(0, 260) || "(empty)",
+      summary: `Skipped a large deletion in ${input.relPath} (${prevBytes} B to ${nextBytes} B)`,
     };
-  }
-
-  // Check for direct hard-rule polarity contradictions on overlapping subjects
-  const prevLines = prevParsed.body
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.startsWith("- ") || l.startsWith("* "));
-  const nextLines = nextParsed.body
-    .split("\n")
-    .map((l) => l.trim())
-    .filter((l) => l.startsWith("- ") || l.startsWith("* "));
-
-  for (const oldLine of prevLines) {
-    const oldPos = POSITIVE_RULE_RE.test(oldLine);
-    const oldNeg = NEGATIVE_RULE_RE.test(oldLine);
-    if (oldPos === oldNeg) continue;
-    const oldTerms = new Set(extractSignificantTerms(oldLine));
-    if (oldTerms.size === 0) continue;
-    for (const newLine of nextLines) {
-      if (newLine === oldLine) continue;
-      const newPos = POSITIVE_RULE_RE.test(newLine);
-      const newNeg = NEGATIVE_RULE_RE.test(newLine);
-      if (newPos === newNeg) continue;
-      if ((oldPos && newNeg) || (oldNeg && newPos)) {
-        const newTerms = extractSignificantTerms(newLine);
-        const shared = newTerms.filter((t) => oldTerms.has(t));
-        if (shared.length >= 1) {
-          return {
-            kind: "contradiction",
-            title: `Conflicting rule detected in ${input.relPath}`,
-            summary: `Existing and incoming rules disagree around: ${shared.slice(0, 3).join(", ")}.`,
-            existingSnippet: oldLine.slice(0, 240),
-            proposedSnippet: newLine.slice(0, 240),
-          };
-        }
-      }
-    }
   }
 
   return null;

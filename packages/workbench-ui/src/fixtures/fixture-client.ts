@@ -39,6 +39,8 @@ import {
   type AuthSessionEvent,
   type AuthSessionView,
   type AutoResumeSettings,
+  accountPoolMemberTargetKey,
+  automaticApprovalOption,
   type BackupExportRequest,
   type BackupExportResult,
   type BackupRestoreRequest,
@@ -103,6 +105,7 @@ import {
   classifyDiscoveredWorktrees,
   collectArchivedAncestors,
   collectUnarchivedSubtree,
+  companionExecutorSettings,
   companionMessagePreview,
   createDefaultCompanionInstanceConfig,
   DEFAULT_AUTO_RESUME_SETTINGS,
@@ -168,6 +171,7 @@ import {
   isActiveAgentState,
   isAllBuiltinSkillsEnabled,
   isBuiltinSkillEnabled,
+  isLocalTtsActive,
   type LibraryEntry,
   type LibraryPluginEntry,
   type LibraryRevisionItem,
@@ -186,6 +190,7 @@ import {
   type McpHealthReport,
   type McpMarketView,
   type McpOAuthStreamEvent,
+  type ModelPreferences,
   matchingTimeBuckets,
   NativeSyncStatus,
   type NotificationClearInput,
@@ -202,6 +207,8 @@ import {
   parseHistoryQuery,
   parseSpecFsWorkspaceId,
   parseTimeSpec,
+  patchCompanionExecutor,
+  patchCompanionRoleDefaults,
   pendingFollowUps,
   permissionModeAvailable,
   presetCompanionDefaultsPatch,
@@ -216,6 +223,7 @@ import {
   type RuntimeInstallResult,
   type RuntimeStatusEntry,
   resolveLibraryTarget,
+  resolvePermission,
   resolveTimeBucketRange,
   type SherpaRuntimeStatus,
   type SkillPackage,
@@ -232,6 +240,7 @@ import {
   type SuitePreviewRole,
   type SystemDoctorReport,
   sanitizeHostWorktreeDiscoverySettings,
+  shouldConfirmFullAccess,
   suggestWorktreeDisplayName,
   type TerminalInfo,
   type ToolOutputChunk,
@@ -246,7 +255,7 @@ import {
   type UsageSummaryReport,
   type UserPreferencesDocument,
   type UserPreferencesPatch,
-  type VoiceConfig,
+  VoiceConfig,
   type VoiceConfigUpdate,
   type VoiceDownloadMirror,
   type VoiceTranscribeResult,
@@ -265,6 +274,7 @@ import {
   type FixtureFile,
   type FixtureNativeSession,
   type FixtureState,
+  fixtureArtifactSvg,
   minimalFiles,
   TOOL_TRICKLE_LINES,
   WIKI_STREAM_SCRIPT,
@@ -272,8 +282,11 @@ import {
 import { createFixtureSpecs } from "./fixture-specs.ts";
 
 export interface FixtureClientOptions {
+  accountList?: "large" | "study" | "default";
   /** Delay before each request resolves, in ms. Default 120. */
   latencyMs?: number;
+  /** A loopback-only Host before the first remote access decision. */
+  firstUseRemoteAccess?: boolean;
   /** Run the scripted streaming turn of the showcase Agent. Default true. */
   script?: boolean;
   /** Interval between scripted stream deltas, in ms. Default 90. */
@@ -523,6 +536,102 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   const latency = options.latencyMs ?? 120;
   const interval = options.streamIntervalMs ?? 90;
   const state: FixtureState = createFixtureState();
+  const sample = state.agentProfiles[0];
+  const account = sample?.lastAccountSummary;
+  const study = options.accountList === "study";
+  if ((options.accountList === "large" || study) && sample && account) {
+    state.agentProfiles = Array.from({ length: study ? 3 : 32 }, (_, index) => {
+      const number = String(index + 1).padStart(2, "0");
+      const id = `example-${number}`;
+      const longName = !study && (index === 0 || index === 31);
+      return {
+        ...sample,
+        id,
+        configRevision: id,
+        directory: `${sample.directory}-${number}`,
+        name: `${number} · ${longName ? "Acme Engineering · Production Infrastructure and Services" : "Acme Engineering"}`,
+        lastAccountSummary: {
+          ...account,
+          id,
+          email: `team-${number}@example.invalid`,
+          displayName: `Acme ${number}`,
+          rateLimits: {
+            ordinaryUsageAllowed: true,
+            spendControlReached: false,
+            updatedAt: sample.updatedAt,
+            windows: [
+              {
+                id: "hour",
+                label: "5-hour window",
+                ...(study ? { scope: "ordinary" as const } : {}),
+                usedPercent: index === 31 ? 99.7 : study && index === 1 ? 36 : 61,
+                resetsAt: sample.updatedAt + 7200000,
+              },
+              {
+                id: "week",
+                label: "7-day window",
+                usedPercent: 28,
+                resetsAt: sample.updatedAt + 172800000,
+                ...(study ? { scope: "ordinary" as const } : {}),
+              },
+              ...(study
+                ? [
+                    {
+                      id: "spark",
+                      label: "Spark",
+                      modelFamily: "spark" as const,
+                      usedPercent: index === 1 ? 100 : 12,
+                      resetsAt: sample.updatedAt + 7200000,
+                    },
+                  ]
+                : []),
+            ],
+          },
+        },
+      };
+    });
+    if (study) {
+      const executor = state.executors.find((row) => row.id === sample.executor);
+      if (executor)
+        executor.accountLifecycle = {
+          ...executor.accountLifecycle,
+          poolModelPreview: true,
+          reviewedBindings: true,
+          targetedLogin: true,
+        };
+      const members = state.agentProfiles.slice(1).map((profile, priority) => ({
+        id: profile.id,
+        target: { kind: "isolated_profile" as const, profileId: profile.id },
+        enabled: true,
+        priority,
+        label: profile.name,
+      }));
+      state.accountPools = [
+        {
+          id: "example-pool",
+          executor: sample.executor,
+          name: "Acme Team",
+          strategy: "priority",
+          members,
+          autoSwitchOnRateLimit: true,
+          autoSwitchOnAuthFailure: false,
+          maxSwitchesPerTurn: 1,
+          configRevision: "example-pool-v1",
+          policy: {
+            scope: { kind: "executor_default" },
+            allowUnknownQuota: false,
+            paidFallbacks: [],
+            contextTransfer: members.map((member) => ({
+              targetKey: accountPoolMemberTargetKey(member.target),
+              revision: member.target.profileId,
+            })),
+          },
+          createdAt: sample.createdAt,
+          updatedAt: sample.updatedAt,
+        },
+      ];
+    }
+  }
   const fixtureAvatarBlobs = new Map<string, Blob>();
   const customAcpList: CustomAcpAgent[] = [];
   const fixturePlugins: LibraryPluginEntry[] = [];
@@ -1036,6 +1145,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   let commitCounter = 1;
   let userPreferences: UserPreferencesDocument | null = null;
   let permissionSettings = { revision: 0, prefs: defaultPermissionPrefs() };
+  function defaultMode(workspaceId: string, executorId: string) {
+    const { prefs } = permissionSettings;
+    const { desired } = resolvePermission({ prefs, workspaceId, executorId, surface: "workbench" });
+    return desired === "full" && shouldConfirmFullAccess(prefs, workspaceId) ? "ask" : desired;
+  }
   let autoResumeSettings: AutoResumeSettings = { ...DEFAULT_AUTO_RESUME_SETTINGS };
   let worktreeDiscoverySettings: HostWorktreeDiscoverySettings = clone(DEFAULT_HOST_WORKTREE_DISCOVERY_SETTINGS);
   const fixturePrimaryRepoKey = state.workspaces.find((w) => w.id === "w-main")?.git?.repoKey ?? "aaaa1111bbbb2222";
@@ -2401,7 +2515,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           executor,
           model,
           effort,
-          permissionMode: cmd.permissionMode,
+          permissionMode: cmd.permissionMode ?? defaultMode(ws.id, executor),
           parentId: from.id,
           forkOf: null,
           state: "running",
@@ -2519,6 +2633,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             routingReason: node.executor ? `Explicit node (${executor})` : `Inherited from ${from.title}`,
             heterogeneousWith: null,
             degradedReason: null,
+            permissionMode: node.permissionMode ?? defaultMode(node.targetWorkspaceId, executor),
             dependsOn: node.dependsOnKeys,
             gate: node.gate,
             context: node.context,
@@ -3130,7 +3245,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (w.unavailable) reject("workspace_unavailable", w.unavailable);
         const exec = executorOf(cmd.executor);
         if (exec.readiness.status !== "ready") reject("executor_not_ready", exec.readiness.message ?? "执行器不可用");
-        if (!permissionModeAvailable(exec.capabilities, cmd.permissionMode))
+        const permissionMode = cmd.permissionMode ?? defaultMode(w.id, exec.id);
+        if (!permissionModeAvailable(exec.capabilities, permissionMode))
           reject("permission_mode_unsupported", "此 Agent 不支持这个权限模式");
         if (cmd.parentId) agentOf(cmd.parentId);
         const carriedBundle = cmd.carriedContext
@@ -3155,7 +3271,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           effort: cmd.effort ?? def?.defaultEffort ?? null,
           ...(cmd.fast !== undefined ? { fast: cmd.fast } : {}),
           ...(cmd.authBindingOverride !== undefined ? { authBindingOverride: cmd.authBindingOverride } : {}),
-          permissionMode: cmd.permissionMode,
+          permissionMode,
           parentId: cmd.parentId,
           forkOf: carriedBundle ? carriedBundle.sourceAgentId : null,
           ...(cmd.suite !== undefined ? { suite: cmd.suite } : {}),
@@ -3384,7 +3500,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (cmd.type === "agent.followUp.withdraw") patchFollowUp(item, { status: "withdrawn", afterTurnId: null });
         else if (cmd.type === "agent.followUp.edit") {
           if (item.revision !== cmd.revision) reject("follow_up_changed", "这条排队指令已被更新，请核对后重试");
-          patchFollowUp(item, { text: cmd.text, mentions: cmd.mentions });
+          patchFollowUp(item, {
+            text: cmd.text,
+            mentions: cmd.mentions,
+            ...(cmd.attachments !== undefined ? { attachments: cmd.attachments } : {}),
+          });
         } else if (cmd.relativeToId !== item.id) {
           pending.splice(index, 1);
           const target = pending.findIndex((row) => row.id === cmd.relativeToId);
@@ -3679,8 +3799,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (cmd.permissionMode === "full") {
           for (const req of pendingIn(a.id)) {
             if (req.kind !== "permission_request") continue;
-            const allowOpt =
-              req.options.find((o) => o.kind === "allow_once") ?? req.options.find((o) => o.kind === "allow_always");
+            const allowOpt = automaticApprovalOption(req.options);
             if (!allowOpt) continue;
             putItem({
               ...req,
@@ -3884,12 +4003,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const patch = cmd.patch;
         state.companionDefaults = HostCompanionDefaults.parse({
           ...state.companionDefaults,
-          ...(patch.mainExecutor !== undefined ? { mainExecutor: patch.mainExecutor } : {}),
-          ...(patch.mainModel !== undefined ? { mainModel: patch.mainModel } : {}),
-          ...(patch.mainEffort !== undefined ? { mainEffort: patch.mainEffort } : {}),
-          ...(patch.workerExecutor !== undefined ? { workerExecutor: patch.workerExecutor } : {}),
-          ...(patch.workerModel !== undefined ? { workerModel: patch.workerModel } : {}),
-          ...(patch.workerEffort !== undefined ? { workerEffort: patch.workerEffort } : {}),
+          ...patchCompanionRoleDefaults(state.companionDefaults, patch),
           ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
           ...(patch.defaultWorkspacePolicy !== undefined
             ? { defaultWorkspacePolicy: patch.defaultWorkspacePolicy }
@@ -3991,20 +4105,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             greeting: cmd.persona?.greeting ?? base.persona.greeting,
             rules: cmd.persona?.rules ? [...cmd.persona.rules] : base.persona.rules,
           },
-          mainExec: {
-            mode: cmd.mainExec?.mode ?? base.mainExec.mode,
-            executor: cmd.mainExec?.executor !== undefined ? cmd.mainExec.executor : base.mainExec.executor,
-            model: cmd.mainExec?.model !== undefined ? cmd.mainExec.model : base.mainExec.model,
-            effort: cmd.mainExec?.effort !== undefined ? cmd.mainExec.effort : base.mainExec.effort,
-            ...(cmd.mainExec?.fast !== undefined ? { fast: cmd.mainExec.fast } : {}),
-          },
-          workerExec: {
-            mode: cmd.workerExec?.mode ?? base.workerExec.mode,
-            executor: cmd.workerExec?.executor !== undefined ? cmd.workerExec.executor : base.workerExec.executor,
-            model: cmd.workerExec?.model !== undefined ? cmd.workerExec.model : base.workerExec.model,
-            effort: cmd.workerExec?.effort !== undefined ? cmd.workerExec.effort : base.workerExec.effort,
-            ...(cmd.workerExec?.fast !== undefined ? { fast: cmd.workerExec.fast } : {}),
-          },
+          mainExec: patchCompanionExecutor(base.mainExec, cmd.mainExec),
+          workerExec: patchCompanionExecutor(base.workerExec, cmd.workerExec),
           permissionMode: cmd.permissionMode !== undefined ? cmd.permissionMode : base.permissionMode,
           quiet: cmd.quiet ?? base.quiet,
           paceOverride: cmd.paceOverride !== undefined ? cmd.paceOverride : base.paceOverride,
@@ -4148,28 +4250,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             greeting: p.persona?.greeting ?? cur.persona.greeting,
             rules: p.persona?.rules ? [...p.persona.rules] : cur.persona.rules,
           },
-          mainExec: {
-            mode: p.mainExec?.mode ?? cur.mainExec.mode,
-            executor: p.mainExec?.executor !== undefined ? p.mainExec.executor : cur.mainExec.executor,
-            model: p.mainExec?.model !== undefined ? p.mainExec.model : cur.mainExec.model,
-            effort: p.mainExec?.effort !== undefined ? p.mainExec.effort : cur.mainExec.effort,
-            ...(p.mainExec?.fast !== undefined
-              ? { fast: p.mainExec.fast }
-              : cur.mainExec.fast !== undefined
-                ? { fast: cur.mainExec.fast }
-                : {}),
-          },
-          workerExec: {
-            mode: p.workerExec?.mode ?? cur.workerExec.mode,
-            executor: p.workerExec?.executor !== undefined ? p.workerExec.executor : cur.workerExec.executor,
-            model: p.workerExec?.model !== undefined ? p.workerExec.model : cur.workerExec.model,
-            effort: p.workerExec?.effort !== undefined ? p.workerExec.effort : cur.workerExec.effort,
-            ...(p.workerExec?.fast !== undefined
-              ? { fast: p.workerExec.fast }
-              : cur.workerExec.fast !== undefined
-                ? { fast: cur.workerExec.fast }
-                : {}),
-          },
+          mainExec: patchCompanionExecutor(cur.mainExec, p.mainExec),
+          workerExec: patchCompanionExecutor(cur.workerExec, p.workerExec),
           permissionMode: p.permissionMode !== undefined ? p.permissionMode : cur.permissionMode,
           quiet: p.quiet ?? cur.quiet,
           paceOverride: p.paceOverride !== undefined ? p.paceOverride : cur.paceOverride,
@@ -4383,6 +4465,10 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         msgs.push(userMsg);
         emit({ type: "companion.message.upserted", message: clone(userMsg) });
 
+        const selection = companionExecutorSettings(state.companionDefaults, companion, "main", {
+          executors: state.executors,
+          preferences: (userPreferences?.data.composer as ModelPreferences | undefined) ?? null,
+        });
         const turn: CompanionTurn = {
           turnId,
           companionId: companion.companionId,
@@ -4395,9 +4481,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           status: "running",
           publicDelivery: null,
           silenceReason: null,
-          executor:
-            companion.mainExec.mode === "override" ? companion.mainExec.executor : state.companionDefaults.mainExecutor,
-          model: companion.mainExec.mode === "override" ? companion.mainExec.model : state.companionDefaults.mainModel,
+          executor: selection.executor,
+          model: selection.model,
           nativeSessionId: `sess-${companion.slug}`,
           sessionResetReason: null,
           runtimeRevision: companion.runtimeRevision,
@@ -4518,6 +4603,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           taskId,
           matterId: cmd.matterId ?? null,
           coordinationId: cmd.coordinationId ?? null,
+          ...(cmd.workspaceRef ? { workspaceRef: cmd.workspaceRef } : {}),
           title: cmd.title,
           brief: cmd.brief,
           scratchRelDir: `scratch/${taskId}/${workerId}/`,
@@ -5442,6 +5528,20 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       source: "bundled",
       path: "/Users/ramulus/.ramulus/runtimes/bin/rg",
       version: "14.1.1",
+      bundledAvailable: true,
+      installable: true,
+      sizeHintMb: 2,
+      error: null,
+    },
+    {
+      id: "jq",
+      command: "jq",
+      aliases: [],
+      required: false,
+      status: "ready",
+      source: "bundled",
+      path: "/Users/ramulus/.ramulus/runtimes/bin/jq",
+      version: "1.8.2",
       bundledAvailable: true,
       installable: true,
       sizeHintMb: 2,
@@ -6490,8 +6590,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
 
   let fixtureRemoteAccess: RemoteAccessStatus = {
     relaySetupPending: true,
+    lanSetupPending: options.firstUseRemoteAccess === true,
     config: {
-      lanEnabled: true,
+      lanEnabled: !options.firstUseRemoteAccess,
       lanOrigin: null,
       tailscaleOrigin: null,
       relayMode: "off",
@@ -6516,11 +6617,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       recommendedServeCommand: "tailscale serve --bg --https=8443 http://127.0.0.1:4317",
     },
     lan: {
-      listenHost: "0.0.0.0",
+      listenHost: options.firstUseRemoteAccess ? "127.0.0.1" : "0.0.0.0",
       port: 4317,
       lanIps: ["192.168.1.42", "100.64.0.10"],
       suggestedHttpUrls: ["http://192.168.1.42:4317", "http://100.64.0.10:4317"],
-      lanActive: true,
+      lanActive: !options.firstUseRemoteAccess,
     },
     relay: {
       state: "off",
@@ -6565,20 +6666,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
   let fixtureStepUpCode = "123456";
 
   // ── Wave 5 synthetic state: Local Voice (Sherpa-ONNX STT/TTS + Edge Neural TTS), Usage & Backup ──
-  let fixtureVoiceConfig: VoiceConfig = {
-    terms: [...DEFAULT_VOICE_TERMS],
-    sttProvider: "auto",
-    activeModelId: "sensevoice-small-int8",
-    language: "auto",
-    mirror: "official",
-    ttsEnabled: true,
-    ttsProvider: "edge_neural",
-    ttsRate: 1.0,
-    ttsEdgeVoice: "auto",
-    ttsLocalModelId: "kokoro-int8-multi-lang-v1_1",
-    ttsLocalSpeakerId: 3,
-    ttsVoice: null,
-  };
+  let fixtureVoiceConfig = VoiceConfig.parse({ terms: DEFAULT_VOICE_TERMS });
   let fixtureSherpaRuntime: SherpaRuntimeStatus = {
     installed: true,
     installing: false,
@@ -6625,7 +6713,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     }));
     fixtureTtsModels = fixtureTtsModels.map((m) => ({
       ...m,
-      active: m.installed && fixtureVoiceConfig.ttsLocalModelId === m.id,
+      active: m.installed && isLocalTtsActive(fixtureVoiceConfig, m.id),
     }));
   };
 
@@ -6906,6 +6994,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       quotas: [
         {
           id: "native:codex:alex@ramulus.dev",
+          nativeAccountId: "acct-codex-main",
           executor: "codex",
           executorLabel: "Codex",
           accountLabel: "alex@ramulus.dev",
@@ -7014,6 +7103,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           profileId: null,
           profileName: null,
           gatewayLabel: "Magpie",
+          gateway: { key: "fixture-local", origin: "http://127.0.0.1:3425", management: "local_magpie" },
           isActive: true,
           status: "active",
           statusDetail: null,
@@ -7058,6 +7148,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           profileId: null,
           profileName: null,
           gatewayLabel: "Magpie",
+          gateway: { key: "fixture-local", origin: "http://127.0.0.1:3425", management: "local_magpie" },
           isActive: true,
           status: "rate_limited",
           statusDetail: null,
@@ -7152,6 +7243,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           profileId: null,
           profileName: null,
           gatewayLabel: "Magpie",
+          gateway: { key: "fixture-local", origin: "http://127.0.0.1:3425", management: "local_magpie" },
           isActive: false,
           status: "expired",
           statusDetail: "Antigravity sign-in has expired — sign in again",
@@ -7377,9 +7469,18 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         nextRelayMode === "official" ||
         (nextRelayMode === "self_hosted" &&
           Boolean(nextRelayUrl || patch.relayRegistrationToken || patch.relayAccessToken || prev.relayConfigured));
-      const nextLanEnabled = patch.lanEnabled ?? prev.lanEnabled;
+      const nextLanEnabled = patch.setupLan ?? patch.lanEnabled ?? prev.lanEnabled;
       fixtureRemoteAccess = {
         ...fixtureRemoteAccess,
+        lanSetupPending: Boolean(
+          fixtureRemoteAccess.lanSetupPending &&
+            patch.lanEnabled === undefined &&
+            patch.setupLan === undefined &&
+            !patch.declineRelaySetup &&
+            patch.relayMode === undefined &&
+            !patch.lanOrigin &&
+            !patch.tailscaleOrigin,
+        ),
         relaySetupPending: Boolean(
           fixtureRemoteAccess.relaySetupPending &&
             !patch.declineRelaySetup &&
@@ -7425,8 +7526,11 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       fixtureRemoteAccess = {
         ...fixtureRemoteAccess,
         relaySetupPending: false,
+        lanSetupPending: false,
+        lan: { ...fixtureRemoteAccess.lan, lanActive: input.setupLan ?? fixtureRemoteAccess.lan.lanActive },
         config: {
           ...fixtureRemoteAccess.config,
+          lanEnabled: input.setupLan ?? fixtureRemoteAccess.config.lanEnabled,
           relayMode: input.relayMode,
           relayUrl: targetUrl,
           relayConfigured: true,
@@ -7586,6 +7690,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       syncActiveVoiceModels();
       return {
         livePreviewReady: fixtureVoiceModels.some((m) => m.id === "x-asr-160ms" && m.installed),
+        extendedVocabulary: true,
         config: clone(fixtureVoiceConfig),
         models: clone(fixtureVoiceModels),
         ttsModels: clone(fixtureTtsModels),
@@ -7611,6 +7716,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         ...(patch.ttsProvider !== undefined ? { ttsProvider: patch.ttsProvider } : {}),
         ...(patch.ttsRate !== undefined ? { ttsRate: patch.ttsRate } : {}),
         ...(patch.ttsEdgeVoice !== undefined ? { ttsEdgeVoice: patch.ttsEdgeVoice } : {}),
+        ...((patch.ttsLocalModelId !== undefined || patch.ttsLocalSpeakerId !== undefined) && { ttsKokoroAuto: false }),
+        ...(patch.ttsKokoroAuto !== undefined ? { ttsKokoroAuto: patch.ttsKokoroAuto } : {}),
         ...(patch.ttsLocalModelId !== undefined ? { ttsLocalModelId: patch.ttsLocalModelId } : {}),
         ...(patch.ttsLocalSpeakerId !== undefined ? { ttsLocalSpeakerId: patch.ttsLocalSpeakerId } : {}),
         ...(patch.ttsVoice !== undefined ? { ttsVoice: patch.ttsVoice } : {}),
@@ -7706,8 +7813,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         error: null,
       };
       fixtureTtsModels = fixtureTtsModels.map((m, i) => (i === idx ? updated : m));
-      if (!fixtureVoiceConfig.ttsLocalModelId) {
-        fixtureVoiceConfig = { ...fixtureVoiceConfig, ttsLocalModelId: id, ttsLocalSpeakerId: cur.defaultSpeakerId };
+      if (!fixtureTtsModels.some((model) => model.installed && model.id === fixtureVoiceConfig.ttsLocalModelId)) {
+        fixtureVoiceConfig = {
+          ...fixtureVoiceConfig,
+          ttsLocalModelId: id,
+          ttsLocalSpeakerId: cur.defaultSpeakerId,
+          ttsKokoroAuto: cur.kind === "kokoro",
+        };
       }
       syncActiveVoiceModels();
       return clone(fixtureTtsModels[idx] ?? updated);
@@ -7729,8 +7841,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           : m,
       );
       if (fixtureVoiceConfig.ttsLocalModelId === id) {
-        const nextInstalled = fixtureTtsModels.find((m) => m.installed)?.id ?? null;
-        fixtureVoiceConfig = { ...fixtureVoiceConfig, ttsLocalModelId: nextInstalled };
+        const next = fixtureTtsModels.find((m) => m.installed);
+        fixtureVoiceConfig = {
+          ...fixtureVoiceConfig,
+          ttsLocalModelId: next?.id ?? null,
+          ttsLocalSpeakerId: next?.defaultSpeakerId ?? 0,
+          ttsKokoroAuto: next?.kind === "kokoro",
+        };
       }
       syncActiveVoiceModels();
       return { ok: true };
@@ -7750,15 +7867,19 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       return {
         blob: new Blob([new Uint8Array([0xff, 0xf3, 0x64, 0xc4])], { type: "audio/mpeg" }),
         mime: "audio/mpeg",
-        provider: input.provider ?? "edge_neural",
-        voice: input.voice ?? "zh-CN-XiaoxiaoNeural",
+        provider: input.provider ?? fixtureVoiceConfig.ttsProvider,
+        voice:
+          (input.provider ?? fixtureVoiceConfig.ttsProvider) === "local_neural"
+            ? `${input.modelId ?? fixtureVoiceConfig.ttsLocalModelId}#${input.speakerId ?? fixtureVoiceConfig.ttsLocalSpeakerId}`
+            : (input.voice ?? "zh-CN-XiaoxiaoNeural"),
       };
     },
     async getUsageSummary(query: UsageRange | UsageSummaryQuery = "30d"): Promise<UsageSummaryReport> {
       await wait();
       const range = typeof query === "string" ? query : (query.range ?? "30d");
       const source = typeof query === "string" ? "ramulus" : (query.source ?? "ramulus");
-      return buildFixtureUsage(range, source);
+      const report = buildFixtureUsage(range, source);
+      return typeof query === "object" && query.includeQuotas === false ? { ...report, quotas: [] } : report;
     },
     async getUsageQuotas() {
       await wait();
@@ -7927,6 +8048,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         bun: "1.2.4",
         uv: "0.6.3",
         rg: "14.1.1",
+        jq: "1.8.2",
         git: "2.47.0",
         ffmpeg: "7.1.0",
       };
@@ -8178,6 +8300,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           const installed = customAcpList.find((c) => c.registryId === entry.id || c.id === entry.id);
           return {
             ...entry,
+            installableChannels: entry.supportedChannels ?? [],
             installedCustomId: installed?.id ?? null,
             installedVersion: installed?.registryVersion ?? null,
           };
@@ -8486,21 +8609,22 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       },
       async upsert(input) {
         await wait();
+        const existing = state.executorBindings.find(
+          (item) => item.executor === input.executor && JSON.stringify(item.scope) === JSON.stringify(input.scope),
+        );
+        if (input.expectedRevision !== undefined && input.expectedRevision !== (existing?.updatedAt ?? null)) {
+          throw new HostRequestError(409, "binding_changed", "Binding changed");
+        }
         const binding: ExecutorBinding = {
-          id: uid("bind"),
+          id: existing?.id ?? uid("bind"),
           executor: input.executor,
           scope: input.scope,
           target: input.target,
           envOverrides: input.envOverrides ?? {},
           customBinary: input.customBinary ?? null,
-          updatedAt: Date.now(),
+          updatedAt: Math.max(Date.now(), (existing?.updatedAt ?? 0) + 1),
         };
-        state.executorBindings = [
-          ...state.executorBindings.filter(
-            (b) => !(b.executor === input.executor && b.scope.kind === input.scope.kind),
-          ),
-          binding,
-        ];
+        state.executorBindings = [...state.executorBindings.filter((item) => item !== existing), binding];
         state.vaultCredentials = state.vaultCredentials.map((cred) => {
           const refs: HostCredential["usedBy"] = [];
           for (const b of state.executorBindings) {
@@ -8514,8 +8638,12 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         emit({ type: "vault.updated", credentials: clone(state.vaultCredentials) });
         return clone(binding);
       },
-      async remove(id) {
+      async remove(id, expectedRevision) {
         await wait();
+        const existing = state.executorBindings.find((item) => item.id === id);
+        if (expectedRevision !== undefined && expectedRevision !== existing?.updatedAt) {
+          throw new HostRequestError(409, "binding_changed", "Binding changed");
+        }
         state.executorBindings = state.executorBindings.filter((b) => b.id !== id);
         state.vaultCredentials = state.vaultCredentials.map((cred) => {
           const refs: HostCredential["usedBy"] = [];
@@ -8540,6 +8668,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const now = Date.now();
         const pool: AccountPool = {
           id: uid("pool"),
+          configRevision: uid("cfg"),
+          ...(input.policy ? { policy: input.policy } : {}),
           executor: input.executor,
           name: input.name,
           strategy: input.strategy ?? "priority",
@@ -8550,8 +8680,8 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             priority: m.priority ?? i,
             ...(m.label !== undefined ? { label: m.label } : {}),
           })),
-          autoSwitchOnRateLimit: input.autoSwitchOnRateLimit ?? true,
-          autoSwitchOnAuthFailure: input.autoSwitchOnAuthFailure ?? true,
+          autoSwitchOnRateLimit: input.autoSwitchOnRateLimit ?? false,
+          autoSwitchOnAuthFailure: input.autoSwitchOnAuthFailure ?? false,
           maxSwitchesPerTurn: input.maxSwitchesPerTurn ?? 2,
           health: {},
           createdAt: now,
@@ -8566,8 +8696,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         const idx = state.accountPools.findIndex((p) => p.id === id);
         const cur = state.accountPools[idx];
         if (!cur) throw new HostRequestError(404, "not_found", "Pool not found");
+        if (input.expectedRevision !== undefined && input.expectedRevision !== (cur.configRevision ?? null)) {
+          throw new HostRequestError(409, "pool_changed", "Pool changed");
+        }
         const updated: AccountPool = {
           ...cur,
+          configRevision: uid("cfg"),
+          ...(input.policy ? { policy: input.policy } : {}),
           name: input.name ?? cur.name,
           strategy: input.strategy ?? cur.strategy,
           members: input.members
@@ -8693,7 +8828,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         if (!s) throw new HostRequestError(404, "not_found", "找不到登录会话");
         return clone(s);
       },
-      async *events(id) {
+      async *events(id, signal) {
         const s = authSessions.get(id);
         if (!s) return;
         const ev: AuthSessionEvent = { type: "auth.state", session: clone(s) };
@@ -8703,6 +8838,10 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             type: "auth.pty.data",
             data: "Opening browser login...\r\nhttps://auth.example.invalid/oauth/start\r\n(Synthetic Auth PTY)\r\n",
           };
+        }
+        // Pending sessions stay subscribed just like a live Host. EOF indicates a lost stream.
+        if (!["succeeded", "failed", "cancelled", "expired"].includes(s.state)) {
+          yield* drain<AuthSessionEvent>({ queue: [], wake: null, closed: false }, signal);
         }
       },
       async input() {},
@@ -8899,7 +9038,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       },
       async artifact(_companionId: string, artifactId: string): Promise<Blob> {
         await wait(20);
-        const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="640" height="320" viewBox="0 0 640 320"><rect width="640" height="320" rx="22" fill="#2f6b55"/><rect x="24" y="24" width="592" height="272" rx="14" fill="#fcfcf9" fill-opacity="0.94"/><text x="48" y="84" font-family="system-ui,sans-serif" font-size="22" font-weight="600" fill="#1e2420">Companion Artifact · ${artifactId}</text><text x="48" y="122" font-family="system-ui,sans-serif" font-size="14" fill="#4f5953">Synthetic SVG preview served via Fixture CompanionClient</text></svg>`;
+        const svg = fixtureArtifactSvg(artifactId);
         return new Blob([svg], { type: "image/svg+xml" });
       },
       async uploadAvatar(
@@ -9622,7 +9761,9 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         async resumeSession(sessionId) {
           await wait(20);
           const sess = findSess(sessionId);
-          sess.state = "observing";
+          sess.preempted = false;
+          sess.preemptReason = null;
+          if (sess.state === "stopped") sess.state = "observing";
           sess.updatedAt = Date.now();
           emit({ type: "computer.session.upserted", session: clone(sess) });
           return clone(sess);
@@ -9648,7 +9789,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           emit({ type: "computer.session.upserted", session: clone(sess) });
           return clone(sess);
         },
-        async takeControl(sessionId) {
+        async takeControl(sessionId, _signal, options) {
           await wait(30);
           const sess = findSess(sessionId);
           const nowTs = Date.now();
@@ -9660,7 +9801,13 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
             expiresAt: nowTs + 600_000,
           };
           sess.state = "human_control";
-          sess.controller = { kind: "human", actorId: "operator", leaseId: lease.id, expiresAt: lease.expiresAt };
+          sess.controller = {
+            kind: "human",
+            actorId: "operator",
+            leaseId: lease.id,
+            expiresAt: lease.expiresAt,
+            ...(options?.liveGesture && { liveGesture: true }),
+          };
           if (sess.handoff && sess.handoff.status === "waiting") {
             sess.handoff = { ...sess.handoff, status: "human_taking_over" };
           }
@@ -10045,6 +10192,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
           const next: ComputerLiveRunnerStatus = {
             sessionId,
             liveRunId: uid("live"),
+            standardFollow: true,
             running: true,
             state: "listening",
             requestedProvider: requested,
@@ -13536,6 +13684,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     },
     async librarySkillsProbe(source) {
       await wait(80);
+      const subpath = source.split("/tree/main/")[1] || "skills/sample-workflow";
       return {
         sourceKind: source.startsWith("/") ? "local_dir" : "github",
         label: source,
@@ -13544,9 +13693,17 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         commit: "a1b2c3d",
         candidates: [
           {
-            name: "sample-workflow",
+            name: subpath.split("/").at(-1) ?? "sample-workflow",
             description: `Discovered skill from ${source}`,
-            subpath: "skills/sample-workflow",
+            subpath,
+            review: {
+              version: "fixture-review",
+              checked: 1,
+              unchecked: [],
+              changed: ["SKILL.md"],
+              findings: [],
+              calls: [],
+            },
             version: "1.0.0",
             digest: "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             referenceCount: 1,
@@ -13759,26 +13916,29 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
     },
     async libraryPluginsProbe(source) {
       await wait(60);
+      const matches = FIXTURE_MARKET_PLUGINS.filter((item) => item.source === source);
       return {
         source,
         label: source,
         repo: source,
         ref: "main",
         commit: "abc1234",
-        isMarketplace: false,
-        candidates: [
-          {
-            name: "demo-plugin",
-            title: "Demo Plugin",
-            description: `Probed from ${source}`,
-            format: "claude" as const,
-            version: "1.0.0",
-            subpath: "",
-            counts: { skills: 2, mcp: 1, hooks: 0, profiles: 1, instructions: 0 },
-            alreadyInstalled: false,
-            nativeDoubleLoadWarning: null,
-          },
-        ],
+        isMarketplace: matches.length > 0,
+        candidates: (matches.length
+          ? matches
+          : [{ name: "demo-plugin", title: "Demo Plugin", format: "claude" as const }]
+        ).map((item) => ({
+          name: item.name,
+          title: item.title,
+          format: item.format,
+          reviewVersion: "a".repeat(64),
+          description: `Probed from ${source}`,
+          version: "1.0.0",
+          subpath: matches.length ? `plugins/${item.name}` : "",
+          counts: { skills: 2, mcp: 1, hooks: 0, profiles: 1, instructions: 0 },
+          alreadyInstalled: false,
+          nativeDoubleLoadWarning: null,
+        })),
       };
     },
     async libraryPluginsInstall(input) {
@@ -16244,6 +16404,7 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
         ownerKind: "user",
         agentId: null,
         lifecycle: opts?.lifecycle ?? "workspace",
+        generation: 0,
         running: true,
         exitCode: null,
         createdAt: nowTs,
@@ -16272,7 +16433,17 @@ export function createFixtureClient(options: FixtureClientOptions = {}): Fixture
       await wait(20);
       const t = terminalOf(id);
       t.buffer = "$ ";
-      t.info = { ...t.info, running: true, exitCode: null, updatedAt: Date.now(), lastActivityAt: Date.now() };
+      t.line = "";
+      t.info = {
+        ...t.info,
+        generation: (t.info.generation ?? 0) + 1,
+        oscTitle: null,
+        activity: null,
+        running: true,
+        exitCode: null,
+        updatedAt: Date.now(),
+        lastActivityAt: Date.now(),
+      };
       emit({ type: "terminal.upserted", terminal: clone(t.info) });
       return clone(t.info);
     },

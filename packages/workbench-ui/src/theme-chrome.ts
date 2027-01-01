@@ -11,6 +11,26 @@ import {
   UI_FONT_STACKS,
 } from "./state/typography.ts";
 
+import { softGlass } from "./windows.ts";
+
+export type GlassPreset = "solid" | "soft" | "airy" | "photo";
+export function glassPreset(preset: GlassPreset, dark: boolean, compact = false) {
+  if (preset === "solid") return { frame: 0, stage: null };
+  if (preset === "airy") return { frame: 90, stage: null };
+  if (compact) return { frame: 25, stage: null };
+  if (preset === "photo") return { frame: 25, stage: 0 };
+  return dark
+    ? { frame: softGlass.darkGlass, stage: softGlass.darkStageGlass }
+    : { frame: softGlass.glass, stage: softGlass.stageGlass };
+}
+
+/** A narrow window must not overwrite hidden wide-layout overrides. */
+export function glassPatch(dark: boolean, compact: boolean, { frame, stage }: ReturnType<typeof glassPreset>) {
+  return dark
+    ? { darkGlass: frame, ...(!compact && { darkStageGlass: stage }) }
+    : { glass: frame, ...(!compact && { stageGlass: stage }) };
+}
+
 export const BOOT_PALETTES = ["ramulus", "paper", "rose", "iris", "slate", "neutral"] as const;
 export type BootPalette = (typeof BOOT_PALETTES)[number];
 export type BootAppearance = "light" | "dark";
@@ -52,8 +72,10 @@ export const PALETTE_CHROME_COLORS: Record<BootPalette, Record<BootAppearance, P
   },
 };
 
-export const GLASS_DEFAULT = 75;
-export const GLASS_DARK_DEFAULT = 75;
+export const GLASS_DEFAULT = 0;
+export const GLASS_DARK_DEFAULT = 0;
+// Profiles saved before per-appearance controls used a shared slider capped at 75% in dark mode.
+export const LEGACY_DARK_GLASS_CAP = 75;
 export const DEFAULT_SURFACE_GLASS = GLASS_DEFAULT / 100;
 export const DEFAULT_DARK_SURFACE_GLASS = GLASS_DARK_DEFAULT / 100;
 /** Subtle follow ratio applied when stage translucency follows the master translucency slider (`stageGlass === null`). */
@@ -261,7 +283,7 @@ export function generateWorkbenchBootScript(): string {
     '  r.style.setProperty("--editor-font-size", editorFontSize + "px");',
     '  r.style.setProperty("--editor-line-height", String(editorLineHeight));',
     '  r.style.setProperty("--reading-width", readingWidths[readingWidth] || "780px");',
-    '  const effectiveGlass = resolved === "dark" ? (hasDarkGlass ? darkGlass : hasGlass && glass < darkGlass ? glass : darkGlass) : glass;',
+    `  const effectiveGlass = resolved === "dark" ? (hasDarkGlass || !hasGlass ? darkGlass : Math.min(glass, ${LEGACY_DARK_GLASS_CAP})) : glass;`,
     "  const effW = window.innerWidth / zoom;",
     "  const effH = window.innerHeight / zoom;",
     "  const isMobileVp = effW < 720 || (effW <= 900 && effH <= 500);",

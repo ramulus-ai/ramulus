@@ -12,6 +12,8 @@ import type {
   LeadingCommandState,
 } from "./ComposerEditor.tsx";
 
+import { speechAtCaret } from "./speech-text.ts";
+
 export type { ComposerEditorHandle, ComposerEditorProps, ComposerTrigger, InlineTokenSpec, LeadingCommandState };
 
 type ComposerEditorComponent = typeof import("./ComposerEditor.tsx").ComposerEditor;
@@ -40,12 +42,21 @@ export const LazyComposerEditor = forwardRef<ComposerEditorHandle, ComposerEdito
   function LazyComposerEditor(props, ref) {
     const [EditorImpl, setEditorImpl] = useState<ComposerEditorComponent | null>(() => loadedEditor);
     const innerRef = useRef<ComposerEditorHandle | null>(null);
+    const speechPreview = useRef<string | null>(null);
+    const fallbackEdit = useRef<{ before: string; after: string; onEdit: () => void } | null>(null);
     const textareaRef = useRef<HTMLTextAreaElement | null>(null);
     const wantFocusRef = useRef(Boolean(props.autoFocus));
     const valueRef = useRef(props.value);
     valueRef.current = props.value;
     const tokensRef = useRef<readonly Mention[]>(props.tokens ?? []);
     tokensRef.current = props.tokens ?? [];
+
+    useEffect(() => {
+      if (fallbackEdit.current && props.value !== fallbackEdit.current.after) {
+        fallbackEdit.current.onEdit();
+        fallbackEdit.current = null;
+      }
+    }, [props.value]);
 
     useEffect(() => {
       if (EditorImpl) return;
@@ -61,7 +72,9 @@ export const LazyComposerEditor = forwardRef<ComposerEditorHandle, ComposerEdito
     }, [EditorImpl]);
 
     useEffect(() => {
-      if (!EditorImpl || !wantFocusRef.current) return;
+      if (!EditorImpl) return;
+      if (speechPreview.current !== null) innerRef.current?.previewDictation(speechPreview.current);
+      if (!wantFocusRef.current) return;
       wantFocusRef.current = false;
       innerRef.current?.focus();
     }, [EditorImpl]);
@@ -131,6 +144,33 @@ export const LazyComposerEditor = forwardRef<ComposerEditorHandle, ComposerEdito
           const sep = cur.length > 0 && !/\s$/.test(cur) ? " " : "";
           props.onChange(`${cur}${sep}@`, [...tokensRef.current]);
           textareaRef.current?.focus();
+        },
+        previewDictation(text) {
+          speechPreview.current = text;
+          innerRef.current?.previewDictation(text);
+        },
+        commitDictation(text, onEdit) {
+          speechPreview.current = null;
+          if (innerRef.current) {
+            fallbackEdit.current = null;
+            innerRef.current.commitDictation(text, onEdit);
+            return;
+          }
+          const ta = textareaRef.current;
+          const before = valueRef.current;
+          const from = ta?.selectionStart ?? before.length;
+          const to = ta?.selectionEnd ?? before.length;
+          const left = before.slice(0, from);
+          const right = before.slice(to);
+          const after = left + (from === to ? speechAtCaret(left, text, right) : text) + right;
+          fallbackEdit.current = { before, after, onEdit };
+          props.onChange(after, [...tokensRef.current]);
+        },
+        undoDictation() {
+          const edit = fallbackEdit.current;
+          if (!edit) return innerRef.current?.undoDictation();
+          fallbackEdit.current = null;
+          if (valueRef.current === edit.after) props.onChange(edit.before, [...tokensRef.current]);
         },
         insertText(text, replaceRange) {
           if (innerRef.current) {

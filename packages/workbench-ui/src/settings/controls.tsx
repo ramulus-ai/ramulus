@@ -91,12 +91,11 @@ export function HostPicker({
   const api = useShell();
   const t = useT();
   if (!sources || sources.length === 0) return null;
-  if (hideWhenSingle && sources.length <= 1) return null;
-  const active = sources.find((s) => s.key === value) ?? sources[0];
-  if (!active) return null;
-  const isLocal = Boolean(active.local);
-  const isOnline = active.enabled && active.connection === "live";
-  const label = hostSourceLabel(active, t("host.localService"));
+  const active = sources.find((s) => s.key === value);
+  if (active && hideWhenSingle && sources.length <= 1) return null;
+  const isLocal = Boolean(active?.local);
+  const isOnline = active?.enabled && active.connection === "live";
+  const label = active ? hostSourceLabel(active, t("host.localService")) : t("host.disconnected");
 
   return (
     <button
@@ -112,7 +111,7 @@ export function HostPicker({
             label: hostSourceLabel(src, t("host.localService")),
             sub: src.enabled ? t(`conn.${src.connection}`) : t("host.disconnected"),
             icon: src.local ? "monitor" : "server",
-            checked: src.key === active.key,
+            checked: src.key === active?.key,
             run: () => onChange(src.key),
           })),
           { align: "end" },
@@ -147,7 +146,6 @@ export function Row({
   sub,
   extra,
   leading,
-  saved,
   children,
   setting,
   cls,
@@ -156,12 +154,10 @@ export function Row({
   sub?: ReactNode;
   extra?: ReactNode;
   leading?: ReactNode;
-  saved?: boolean;
   children?: ReactNode;
   setting?: string;
   cls?: string;
 }) {
-  const t = useT();
   const copy = (
     <div className="rt">
       {title ? <b>{title}</b> : null}
@@ -179,16 +175,7 @@ export function Row({
       ) : (
         copy
       )}
-      {saved || children ? (
-        <div className="ctl">
-          {saved ? (
-            <span className="set-save" role="status" aria-live="polite">
-              {t("set.saved")}
-            </span>
-          ) : null}
-          {children}
-        </div>
-      ) : null}
+      {children ? <div className="ctl">{children}</div> : null}
     </div>
   );
 }
@@ -200,7 +187,7 @@ export function SetSection({
   setting,
   children,
 }: {
-  title: string;
+  title: ReactNode;
   tip?: string;
   actions?: ReactNode;
   setting?: string;
@@ -234,6 +221,7 @@ export function CommandLine({
 }) {
   const api = useShell();
   const t = useT();
+  const code = useRef<HTMLElement>(null);
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(
@@ -245,7 +233,13 @@ export function CommandLine({
   const label = ariaLabel ?? t("set.copyCommand");
   const copy = () => {
     void writeClipboardText(command).then((ok) => {
-      if (!ok) return;
+      if (!ok) {
+        setCopied(false);
+        api.overlays.toast(t("common.copyFailed"), { kind: "err" });
+        if (code.current?.textContent === command)
+          code.current.ownerDocument.getSelection()?.selectAllChildren(code.current);
+        return;
+      }
       setCopied(true);
       if (timer.current) clearTimeout(timer.current);
       timer.current = setTimeout(() => setCopied(false), 1600);
@@ -254,7 +248,7 @@ export function CommandLine({
   };
   return (
     <div className="cmd-line">
-      <code>{command}</code>
+      <code ref={code}>{command}</code>
       <button
         type="button"
         className={`ibtn sm${copied ? " copied" : ""}`}

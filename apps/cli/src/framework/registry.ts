@@ -44,6 +44,8 @@ export interface CommandDef {
   subcommand: string;
   aliases?: readonly string[];
   summary: string;
+  /** Human help only. The command catalog always uses stable English fields. */
+  helpZh?: { summary: string; flags?: Record<string, string> };
   description?: string;
   usage?: string;
   flags?: readonly FlagDoc[];
@@ -425,7 +427,7 @@ export class CommandRegistry {
       ...cmds.map((c) => {
         const label = c.subcommand || "(default)";
         const tag = c.operatorOnly ? " [operator]" : c.mutating ? " [mutating]" : "";
-        return `  ${label.padEnd(20)} ${c.summary}${tag}`;
+        return `  ${label.padEnd(20)} ${cliText(c.summary, c.helpZh?.summary ?? c.summary, env)}${tag}`;
       }),
       "",
       `Run \`ramulus ${fam.name} <subcommand> --help\` for exact flags and examples.`,
@@ -436,7 +438,7 @@ export class CommandRegistry {
   /** H2 Subcommand Help */
   renderSubcommandHelp(cmd: CommandDef, expanded = false, env: NodeJS.ProcessEnv = process.env): string {
     const full = cmd.subcommand ? `ramulus ${cmd.family} ${cmd.subcommand}` : `ramulus ${cmd.family}`;
-    const lines = [`${full} — ${cmd.summary}`];
+    const lines = [`${full} — ${cliText(cmd.summary, cmd.helpZh?.summary ?? cmd.summary, env)}`];
     if (cmd.description) lines.push("", cmd.description);
     if (full === "ramulus agent delegate")
       lines.push(
@@ -480,7 +482,9 @@ export class CommandRegistry {
       ];
       const flags = brief ? cmd.flags.filter((f) => f.required || important.includes(f.name)) : cmd.flags;
       for (const f of brief && !flags.length ? cmd.flags.slice(0, 4) : flags) {
-        lines.push(`  --${f.name.padEnd(20)} (${f.type}${f.required ? ", required" : ""}) ${f.description}`);
+        lines.push(
+          `  --${f.name.padEnd(20)} (${f.type}${f.required ? ", required" : ""}) ${cliText(f.description, cmd.helpZh?.flags?.[f.name] ?? f.description, env)}`,
+        );
       }
     }
     if (brief) lines.push(`  ${full} --help --full  ·  ${cliText("All options", "全部选项", env)}`);
@@ -528,7 +532,7 @@ export class CommandRegistry {
 
   /** Builds a JSON Schema from explicit inputSchema or declarative flags[]. */
   private schemaForCommand(c: CommandDef): Record<string, unknown> | null {
-    if (c.inputSchema) return c.inputSchema.toJSONSchema() as Record<string, unknown>;
+    if (c.inputSchema) return c.inputSchema.toJSONSchema({ io: "input" }) as Record<string, unknown>;
     if (!c.flags?.length) return null;
     const properties: Record<string, unknown> = {};
     const required: string[] = [];
@@ -616,6 +620,7 @@ export class CommandRegistry {
     parsed: ParsedArgs,
     env: NodeJS.ProcessEnv = process.env,
     rawArgv?: readonly string[],
+    onSelected?: (name: string) => void,
   ): Promise<{ commandName: string; outcome: CommandOutcome | null }> {
     const json = flagBool(parsed, "json");
     const quiet = flagBool(parsed, "quiet");
@@ -745,6 +750,7 @@ export class CommandRegistry {
           outcome: { data: { help: text }, renderText: () => text },
         };
       }
+      onSelected?.(`${fam.name} ${twoWord.subcommand}`);
       const resolved = reparseForCommand(twoWord, 3);
       validateCommandFlags(twoWord, resolved.parsed);
       const res = await twoWord.handler({
@@ -787,7 +793,7 @@ export class CommandRegistry {
         "",
         ...prefixMatches.map((c) => {
           const tag = c.operatorOnly ? " [operator]" : c.mutating ? " [mutating]" : "";
-          return `  ${c.subcommand.padEnd(20)} ${c.summary}${tag}`;
+          return `  ${c.subcommand.padEnd(20)} ${cliText(c.summary, c.helpZh?.summary ?? c.summary, env)}${tag}`;
         }),
         "",
         `Run \`ramulus ${fam.name} <subcommand> --help\` for exact flags and examples.`,

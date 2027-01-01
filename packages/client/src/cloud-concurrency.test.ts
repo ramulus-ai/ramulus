@@ -1,5 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createCloudClient, saveStoredCloudSession } from "./cloud-client.ts";
+import {
+  consumePendingOAuthPkce,
+  createCloudClient,
+  loadStoredCloudSession,
+  savePendingOAuthPkce,
+  saveStoredCloudSession,
+} from "./cloud-client.ts";
 import {
   createEmptyLocalSyncState,
   deriveSyncKeyMaterial,
@@ -10,13 +16,71 @@ import {
 
 afterEach(() => vi.unstubAllGlobals());
 
-function sessionFixture() {
+function memoryStorage() {
   const storage = new Map<string, string>();
-  vi.stubGlobal("localStorage", {
+  return {
     getItem: (k: string) => storage.get(k) ?? null,
     setItem: (k: string, v: string) => storage.set(k, v),
     removeItem: (k: string) => storage.delete(k),
+  };
+}
+
+const pending = {
+  provider: "github",
+  state: "first",
+  codeVerifier: "first-verifier",
+  redirectUri: "https://ramulus.app/auth/callback",
+} as const;
+
+it("keeps the current sign-in when a previous or incomplete callback arrives first", () => {
+  vi.stubGlobal("localStorage", memoryStorage());
+  vi.stubGlobal("sessionStorage", memoryStorage());
+  savePendingOAuthPkce(pending);
+  const retry = { ...pending, state: "retry", codeVerifier: "retry-verifier" };
+  savePendingOAuthPkce(retry);
+  expect(consumePendingOAuthPkce(pending.state)).toBeNull();
+  expect(consumePendingOAuthPkce(null)).toBeNull();
+  expect(consumePendingOAuthPkce(retry.state)).toMatchObject(retry);
+  expect(consumePendingOAuthPkce(retry.state)).toBeNull();
+});
+
+it("matches each tab's OAuth state without clearing the other tab's shared fallback", () => {
+  vi.stubGlobal("localStorage", memoryStorage());
+  const firstTab = memoryStorage();
+  vi.stubGlobal("sessionStorage", firstTab);
+  savePendingOAuthPkce(pending);
+  vi.stubGlobal("sessionStorage", memoryStorage());
+  const second = { ...pending, provider: "google", state: "second", codeVerifier: "second-verifier" } as const;
+  savePendingOAuthPkce(second);
+  vi.stubGlobal("sessionStorage", firstTab);
+  expect(consumePendingOAuthPkce(pending.state)).toMatchObject(pending);
+  expect(consumePendingOAuthPkce(pending.state)).toBeNull();
+  // The second callback opens in a new window with no tab-local copy.
+  vi.stubGlobal("sessionStorage", memoryStorage());
+  expect(consumePendingOAuthPkce(second.state)).toMatchObject(second);
+});
+
+it("uses tab storage when local storage is blocked and still expires old sign-ins", () => {
+  vi.stubGlobal("localStorage", {
+    getItem() {
+      throw new Error("Storage unavailable");
+    },
   });
+  vi.stubGlobal("sessionStorage", memoryStorage());
+  savePendingOAuthPkce(pending);
+  expect(consumePendingOAuthPkce(pending.state)).toMatchObject(pending);
+  vi.useFakeTimers();
+  try {
+    savePendingOAuthPkce(pending);
+    vi.advanceTimersByTime(10 * 60_000 + 1);
+    expect(consumePendingOAuthPkce(pending.state)).toBeNull();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+function sessionFixture() {
+  vi.stubGlobal("localStorage", memoryStorage());
   const session = {
     sessionId: "session-a",
     accessToken: "a".repeat(32),
@@ -50,9 +114,41 @@ function sessionFixture() {
   return session;
 }
 
+it("requires a persisted browser login before refreshing and preserves independent non-browser callers", async () => {
+  const session = sessionFixture();
+  const fetch = vi.fn(async () => Response.json(session));
+  saveStoredCloudSession(null);
+  await expect(createCloudClient({ fetch }).refreshSession(session.refreshToken)).rejects.toMatchObject({
+    code: "session_changed",
+  });
+  expect(fetch).not.toHaveBeenCalled();
+  vi.stubGlobal("localStorage", undefined);
+  await expect(createCloudClient({ fetch }).refreshSession(session.refreshToken)).resolves.toMatchObject({
+    sessionId: session.sessionId,
+  });
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it("persists a single login generation when upgrading an unversioned login", () => {
+  const old = sessionFixture();
+  localStorage.setItem("ramulus.cloud.session.v1", JSON.stringify(old));
+  const first = loadStoredCloudSession();
+  expect(first?.loginId).toBeTruthy();
+  expect(loadStoredCloudSession()?.loginId).toBe(first?.loginId);
+  expect(first?.refreshRevision).toBe(0);
+  expect(first?.refreshPending).toBe(true);
+});
+
+it("does not finish an old sign-in after a newer login was installed", () => {
+  const initial = sessionFixture();
+  savePendingOAuthPkce(pending);
+  saveStoredCloudSession(initial);
+  expect(consumePendingOAuthPkce(pending.state)).toBeNull();
+});
+
 it("reads the winning tab's rotation without replaying credentials", async () => {
   const initial = sessionFixture();
-  const winner = { ...initial, refreshToken: "w".repeat(32) };
+  const winner = { ...initial, loginId: loadStoredCloudSession()?.loginId, refreshToken: "w".repeat(32) };
   const fetch = vi.fn(async () => {
     saveStoredCloudSession(winner);
     return Response.json({ error: { code: "refresh_in_progress" } }, { status: 409 });
@@ -61,6 +157,59 @@ it("reads the winning tab's rotation without replaying credentials", async () =>
     winner.refreshToken,
   );
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it("spends a refresh token once across clients, two rotations and a reconstructed client", async () => {
+  const initial = sessionFixture();
+  let expected = initial.refreshToken;
+  const fetch = vi.fn(async (_: RequestInfo | URL, init?: RequestInit) => {
+    expect(JSON.parse(String(init?.body)).refresh_token).toBe(expected);
+    expected = expected === initial.refreshToken ? "b".repeat(32) : "c".repeat(32);
+    return Response.json({ ...initial, refreshToken: expected });
+  });
+  const id = loadStoredCloudSession()?.loginId;
+  for (const revision of [1, 2]) {
+    const token = expected;
+    const results = await Promise.all([
+      createCloudClient({ fetch }).refreshSession(token),
+      createCloudClient({ fetch }).refreshSession(token),
+    ]);
+    expect(results.map((r) => r.refreshToken)).toEqual([expected, expected]);
+    expect(loadStoredCloudSession()).toMatchObject({ loginId: id, refreshRevision: revision });
+    expect(fetch).toHaveBeenCalledTimes(revision);
+  }
+  await expect(createCloudClient({ fetch }).refreshSession(initial.refreshToken)).rejects.toMatchObject({
+    code: "session_changed",
+  });
+  saveStoredCloudSession({ ...initial, hostManaged: true });
+  await expect(createCloudClient({ fetch }).refreshSession(initial.refreshToken)).rejects.toMatchObject({
+    code: "session_changed",
+  });
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("never spends an original token after a lost response or a service switch", async () => {
+  const initial = sessionFixture();
+  const fetch = vi.fn(async () => {
+    throw new TypeError("offline");
+  });
+  await expect(
+    createCloudClient({ fetch, controlPlaneUrl: "https://other.invalid" }).refreshSession(initial.refreshToken),
+  ).rejects.toMatchObject({ code: "session_changed" });
+  await expect(createCloudClient({ fetch }).refreshSession(initial.refreshToken)).rejects.toThrow("offline");
+  expect(loadStoredCloudSession()?.refreshPending).toBe(true);
+  vi.stubGlobal("navigator", { locks: { request: async (_name: string, work: () => unknown) => work() } });
+  vi.useFakeTimers();
+  try {
+    const check = expect(createCloudClient({ fetch }).refreshSession(initial.refreshToken)).rejects.toMatchObject({
+      code: "refresh_unavailable",
+    });
+    await vi.runAllTimersAsync();
+    await check;
+    expect(fetch).toHaveBeenCalledOnce();
+  } finally {
+    vi.useRealTimers();
+  }
 });
 
 it("does not restore a logged-out session after a late response", async () => {
@@ -241,6 +390,7 @@ it("merges local templates changed since the previous pull before applying the o
 it("asks for a fresh login when the winning refresh response is lost without replaying the old token", async () => {
   const initial = sessionFixture();
   const fetch = vi.fn(async () => Response.json({ error: { code: "refresh_in_progress" } }, { status: 409 }));
+  vi.stubGlobal("navigator", { locks: { request: async (_name: string, work: () => unknown) => work() } });
   vi.useFakeTimers();
   try {
     const result = createCloudClient({ fetch }).refreshSession(initial.refreshToken);

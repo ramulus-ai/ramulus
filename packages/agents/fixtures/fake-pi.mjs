@@ -93,8 +93,11 @@ const appendGoal = (goal) => {
 };
 let entryN = 0;
 let model = { id: "m1", provider: "prov", name: "M1", reasoning: true, contextWindow: 128000 };
+let thinkingLevel = process.env.FAKE_PI_THINKING_LEVEL || "medium";
+if (process.env.FAKE_PI_THINKING_MAP) model.thinkingLevelMap = JSON.parse(process.env.FAKE_PI_THINKING_MAP);
 const uiWaiting = new Map();
 let streaming = false;
+let delayedRunPending = false;
 let abortId = null;
 let queuedPrompt = null;
 let followUpBusyRemaining = Math.max(0, Number(process.env.FAKE_PI_BUSY_FOLLOW_UP_COUNT ?? 0) || 0);
@@ -222,6 +225,11 @@ function scenario(text) {
       result: { content: [{ type: "text", text: "Config verified OK." }] },
       isError: false,
     });
+    send({
+      type: "message_end",
+      parentToolCallId: "pi-sub-1",
+      message: { role: "assistant", content: [{ type: "text", text: "Config verified OK." }], stopReason: "stop" },
+    });
     upd({ type: "text_start", contentIndex: 0 });
     upd({ type: "text_delta", contentIndex: 0, delta: "Done." });
     upd({ type: "text_end", contentIndex: 0, content: "Done." });
@@ -280,7 +288,6 @@ function scenario(text) {
     settle("error", false, { errorMessage: "model exploded" });
   } else if (text === "delayed-run") {
     upd({ type: "text_delta", contentIndex: 0, delta: "still working" });
-    setTimeout(() => settle("stop"), 100);
   } else {
     settle("stop");
   }
@@ -316,7 +323,7 @@ onFrames((frame) => {
       if (process.env.FAKE_PI_STATE_FAILURE) return fail(id, type, "get_state timed out");
       return respond(id, type, {
         model,
-        thinkingLevel: "medium",
+        thinkingLevel,
         isStreaming: streaming,
         isCompacting: false,
         steeringMode: "one-at-a-time",
@@ -347,10 +354,19 @@ onFrames((frame) => {
       if (frame.modelId !== "m1" && frame.modelId !== "m2")
         return fail(id, type, `Model not found: ${frame.provider}/${frame.modelId}`);
       model = { ...model, id: frame.modelId, provider: frame.provider };
+      thinkingLevel = process.env.FAKE_PI_M2_DEFAULT && model.id === "m2" ? process.env.FAKE_PI_M2_DEFAULT : "medium";
       return respond(id, type, model);
     case "set_thinking_level":
+      thinkingLevel = process.env.FAKE_PI_ECHO_LEVEL || frame.level;
+      send({ type: "thinking_level_changed", level: thinkingLevel });
       return respond(id, type);
     case "prompt":
+      // Start the extension's run as the next prompt arrives, after the handled
+      // turn has closed. Keep it busy until Pi accepts the queued follow-up.
+      if (delayedRunPending) {
+        delayedRunPending = false;
+        scenario("delayed-run");
+      }
       if (frame.streamingBehavior === "followUp" && followUpBusyRemaining > 0) {
         followUpBusyRemaining -= 1;
         return fail(
@@ -361,7 +377,9 @@ onFrames((frame) => {
       }
       if (streaming && frame.streamingBehavior === "followUp") {
         queuedPrompt = frame.message;
-        return respond(id, type, { disposition: "queued" });
+        respond(id, type, { disposition: "queued" });
+        if (process.env.FAKE_PI_DELAYED_HANDLED_RUN) settle("stop");
+        return;
       }
       if (streaming && !frame.streamingBehavior) {
         return fail(
@@ -436,9 +454,8 @@ onFrames((frame) => {
       }
       if (frame.message === "/handled") return respond(id, type, { disposition: "handled" });
       if (process.env.FAKE_PI_DELAYED_HANDLED_RUN && frame.message === "/handled-delayed") {
-        respond(id, type, { disposition: "handled" });
-        setTimeout(() => scenario("delayed-run"), 25);
-        return;
+        delayedRunPending = true;
+        return respond(id, type, { disposition: "handled" });
       }
       if (typeof frame.message === "string" && frame.message.startsWith("/name ")) {
         sessionName = frame.message.slice(6).trim();
@@ -462,7 +479,12 @@ onFrames((frame) => {
       if (!process.env.FAKE_PI_DUPLICATE_FORK_ID) sessionId = `${sessionId}-fork-${frame.entryId}`;
       return respond(id, type, { text: "forked user prompt", cancelled: false });
     case "steer":
+      if (frame.message.startsWith("[Live observation") && frame.message.endsWith("echo")) {
+        send({ type: "message_start", message: { role: "user", content: [{ type: "text", text: frame.message }] } });
+      }
       return respond(id, type, { disposition: "queued" });
+    case "clear_queue":
+      return respond(id, type, { steering: [], followUp: [] });
     case "abort":
       abortId = id;
       finishAbort();

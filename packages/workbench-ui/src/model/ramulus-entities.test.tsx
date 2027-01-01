@@ -8,16 +8,19 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
-import { Markdown, openEntityChipContextMenu, sanitizeMarkdownHtml } from "../markdown.tsx";
+import { enhanceRenderedHtml, Markdown, openEntityChipContextMenu, sanitizeMarkdownHtml } from "../markdown.tsx";
 import type { ShellApi } from "../shell/api.ts";
-import { ShellContext } from "../shell/context.ts";
+import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
 import { EntityIdChip, SessionIdBadge } from "../workbench/EntityIdChip.tsx";
 import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { agentMatchesNativeSession, agentNativeSessions } from "./native-sessions.ts";
 import {
   buildRamulusEntityIndex,
+  createEntityCandidateScanner,
+  extractRamulusEntityCandidates,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
+  useScopedRamulusEntityIndex,
 } from "./ramulus-entities.ts";
 import { openRamulusUri } from "./ramulus-navigation.ts";
 
@@ -132,6 +135,100 @@ function wrap(ui: React.ReactNode) {
 }
 
 describe("Ramulus unified entity & Native Session rendering", () => {
+  it("finds references adjacent to long unbroken output with and without a Host scope", () => {
+    const log = `Output: ${"aB012345".repeat(1_024)}`;
+    const scoped = `${encodeURIComponent(JSON.stringify(["h-local", "ep-1", "g-phone"]))}~a-wiki`;
+    expect(extractRamulusEntityCandidates(`${log} see a-wiki.`)).toEqual(["a-wiki"]);
+    expect(extractRamulusEntityCandidates(`${log} ~12 · @${scoped}，${scoped}。`)).toEqual([`@${scoped}`, scoped]);
+    expect(extractRamulusEntityCandidates(`codex:session-1${scoped}`)).toEqual(["codex:session-1", scoped]);
+    expect(extractRamulusEntityCandidates("a-desk~a-wiki ramulus://agent/a-desk~a-wiki")).toEqual([
+      "a-desk~a-wiki",
+      "ramulus://agent/a-desk~a-wiki",
+    ]);
+    const idx = buildRamulusEntityIndex(sampleState);
+    const { container } = render(wrap(<Markdown text={`${log} · a-wiki`} entityIndex={idx} />));
+    expect(container.querySelector('a[data-ramulus-id="a-wiki"]')).toBeTruthy();
+  });
+
+  it("forgets incomplete IDs and rescans edits while keeping references on earlier lines", () => {
+    const scan = createEntityCandidateScanner();
+    const source = "See a-wiki.\n@desk~a-discussion and `local-file.ts`\nramulus://agent/a-test";
+    for (let n = 1; n <= source.length; n++) {
+      const part = source.slice(0, n);
+      expect(new Set(scan(part))).toEqual(new Set(extractRamulusEntityCandidates(part)));
+    }
+    const refs = scan(source);
+    expect(scan(`${source} more text`)).toBe(refs);
+    expect(scan("a-wiki\na-wiki")).toEqual(["a-wiki"]);
+    expect(scan("a-other\na-wiki")).toEqual(["a-other", "a-wiki"]);
+    expect(scan("a-other\na-wiki\na-third\na-wiki")).toEqual(["a-other", "a-wiki", "a-third"]);
+    expect(scan("plain text")).toEqual([]);
+  });
+
+  it("leaves plain history asleep on tab switches and subscribes when a reference appears", () => {
+    const renders = vi.fn();
+    const listeners = new Set<() => void>();
+    const store = {
+      getState: () => sampleState,
+      subscribeTree: (fn: () => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    } as unknown as HostStore;
+    function Row({ text }: { text: string }) {
+      const index = useScopedRamulusEntityIndex(text);
+      renders(index.tag);
+      return null;
+    }
+    const view = (hidden: boolean, row: React.ReactNode) => (
+      <HostProvider store={store}>
+        <TabVisibilityContext.Provider value={hidden}>{row}</TabVisibilityContext.Provider>
+      </HostProvider>
+    );
+    const plain = <Row text="plain text" />;
+    const linked = <Row text="a-wiki" />;
+    const { rerender } = render(view(false, plain));
+    rerender(view(true, plain));
+    rerender(view(false, plain));
+    expect(renders).toHaveBeenCalledTimes(1);
+    expect(listeners.size).toBe(0);
+    rerender(view(false, linked));
+    expect(listeners.size).toBe(1);
+    rerender(view(true, linked));
+    expect(listeners.size).toBe(0);
+    rerender(view(false, linked));
+    expect(listeners.size).toBe(1);
+    rerender(view(false, plain));
+    expect(listeners.size).toBe(0);
+  });
+
+  it.each([false, true])("skips plain Markdown during tab switches after streaming=%s", (streaming) => {
+    const commits = vi.fn();
+    const messages = (live: boolean) =>
+      wrap(
+        Array.from({ length: 12 }, (_, index) => {
+          const text = `Completed paragraph **${index}** without references.`;
+          return (
+            <Profiler key={text} id={text} onRender={commits}>
+              <Markdown text={text} streaming={live} />
+            </Profiler>
+          );
+        }),
+      );
+    const settled = messages(false);
+    const view = (hidden: boolean) => (
+      <TabVisibilityContext.Provider value={hidden}>{settled}</TabVisibilityContext.Provider>
+    );
+    const { rerender } = render(
+      <TabVisibilityContext.Provider value={false}>{messages(streaming)}</TabVisibilityContext.Provider>,
+    );
+    rerender(view(false));
+    commits.mockClear();
+    rerender(view(true));
+    rerender(view(false));
+    expect(commits).not.toHaveBeenCalled();
+  });
+
   it("keeps escaped query separators and file positions inside one chip in both message directions", () => {
     const text =
       "查阅 ramulus://terminal/term-1?workspace=w-main&host=h-local 和 ramulus://file/w-main/docs/%E8%AE%BE%E8%AE%A1.md#L18C7-L26。";
@@ -691,6 +788,13 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(container.querySelector('a[data-ramulus-id="a-wiki"] .im-status-dot')?.getAttribute("data-tone")).toBe("ok");
   });
 
+  it("marks only leading chips, including after a break or inside emphasis", () => {
+    const chip = '<a class="inline-material">item</a>';
+    const out = enhanceRenderedHtml(`<p><strong>${chip}</strong> and ${chip}<br /> ${chip}</p>`, false);
+    expect(out.match(/is-leading/g)).toHaveLength(2);
+    expect(out).toContain(` and ${chip}`);
+  });
+
   it("handles HostDirectory JSON-tuple IDs, CJK boundaries, colon prefixes, spaced inline code, and clean chip copy", () => {
     const scopeKey = encodeURIComponent(JSON.stringify(["h-local", "ep-1", "g-phone"]));
     const scopedAgentId = `${scopeKey}~a-wiki`;
@@ -735,6 +839,24 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(htmlArg).toContain('href="ramulus://agent/a-wiki"');
     expect(htmlArg).not.toContain('href="#"');
     expect(htmlArg).not.toContain("<img");
+    chips[0]?.setAttribute("data-ramulus-href", "javascript:invalid");
+    chips[1]?.setAttribute("data-ramulus-href", "ramulus://private@share/item");
+    chips[2]?.setAttribute("data-ramulus-href", "ramulus://share/item(2)?a=one&b=%2F#it's");
+    setData.mockClear();
+    fireEvent.copy(mdRoot, { clipboardData: { setData } });
+    expect(setData).toHaveBeenCalledWith("text/html", expect.stringContaining("Auth Architecture Audit"));
+    expect(setData).toHaveBeenCalledWith(
+      "text/html",
+      expect.stringContaining('href="ramulus://share/item%282%29?a=one&amp;b=%2F#it%27s"'),
+    );
+    expect(setData).toHaveBeenCalledWith(
+      "text/plain",
+      expect.stringContaining("ramulus://share/item%282%29?a=one&b=%2F#it%27s"),
+    );
+    for (const [, copied] of setData.mock.calls) {
+      expect(copied).not.toContain("javascript:");
+      expect(copied).not.toContain("private@");
+    }
     sel?.removeAllRanges();
   });
 

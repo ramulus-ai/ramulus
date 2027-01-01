@@ -1,8 +1,8 @@
 import { chmod, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { delimiter, join, sep } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { connectMcpServer, McpClientPool } from "./index.ts";
 
 const cleanups: Array<() => Promise<void>> = [];
@@ -15,6 +15,49 @@ afterEach(async () => {
 });
 
 describe("@ramulus/mcp-client", () => {
+  it("launches a Windows npm shim from the effective Path and preserves literal arguments", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "MCP 工具 (test) "));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(
+      join(dir, "test.cjs"),
+      [
+        'require("node:readline").createInterface({input:process.stdin}).on("line", line => {',
+        "  const { id } = JSON.parse(line);",
+        '  if (id !== undefined) console.log(JSON.stringify({jsonrpc:"2.0", id, result:{serverInfo:{name: JSON.stringify(process.argv.slice(2))}}}));',
+        "});",
+      ].join("\n"),
+    );
+    const args = ["-y", "@org/files", "C:\\目录 with spaces", "a&b", "%literal%"];
+    if (process.platform !== "win32")
+      vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+    try {
+      await expect(
+        connectMcpServer("files", { transport: "stdio", command: "npx", args }, { baseEnv: { Path: dir } }),
+      ).rejects.toThrow(/ENOENT.*npx/);
+      await writeFile(join(dir, "npx.cmd"), '@echo off\r\nnode "%~dp0\\test.cjs" %*\r\n');
+      for (const command of ["npx", `.${sep}npx.cmd`, join(dir, "npx.cmd")]) {
+        const conn = await connectMcpServer(
+          "files",
+          {
+            transport: "stdio",
+            command,
+            args,
+            env: { Path: `"${dir}"` },
+            cwd: dir,
+          },
+          { baseEnv: { PATH: "" } },
+        );
+        try {
+          expect(conn.serverInfo?.name).toBe(JSON.stringify(args));
+        } finally {
+          await conn.close();
+        }
+      }
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("connects to a stdio MCP server, lists and invokes tools, and terminates cleanly", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ramulus-mcp-stdio-"));
     cleanups.push(() => rm(dir, { recursive: true, force: true }));
@@ -111,11 +154,21 @@ rl.on("line", (line) => {
     const address = server.address();
     if (!address || typeof address === "string") throw new Error("Expected TCP address");
 
-    const conn = await connectMcpServer("remote", {
-      transport: "http",
-      url: `http://127.0.0.1:${address.port}/mcp`,
-      headers: { Authorization: "Bearer test-secret" },
-    });
+    const methods: string[] = [];
+    const conn = await connectMcpServer(
+      "remote",
+      {
+        transport: "http",
+        url: `http://127.0.0.1:${address.port}/mcp`,
+        headers: { Authorization: "Bearer test-secret" },
+      },
+      {
+        httpFetch: (input, init) => {
+          methods.push(init?.method ?? "GET");
+          return fetch(input, init);
+        },
+      },
+    );
     const tools = await conn.listTools();
     expect(tools.map((t) => t.name)).toEqual(["ping"]);
     const out = await conn.callTool("ping", {});
@@ -123,6 +176,7 @@ rl.on("line", (line) => {
     expect(seenAuth).toBe("Bearer test-secret");
     await conn.close();
     expect(deletedSession).toBe("sess-xyz");
+    expect(methods).toEqual(["POST", "POST", "POST", "POST", "DELETE"]);
   });
 
   it("forwards enriched baseEnv PATH to stdio MCP servers and surfaces helpful ENOENT errors", async () => {

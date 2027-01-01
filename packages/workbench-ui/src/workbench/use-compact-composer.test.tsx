@@ -52,23 +52,29 @@ function setBoxSize(el: HTMLElement, { width, height }: { width: number; height:
 
 function Harness({
   enabled = true,
+  hidden = false,
   tier = "wide",
   surface = "pane-body",
   alwaysCompact = false,
+  compactOnNarrow = true,
   expandOnFocus = true,
   forceExpanded = false,
   resetKey,
 }: {
   enabled?: boolean;
+  hidden?: boolean;
   tier?: string;
   surface?: string;
   alwaysCompact?: boolean;
+  compactOnNarrow?: boolean;
   expandOnFocus?: boolean;
   forceExpanded?: boolean;
   resetKey?: string;
 }) {
   const { box, compact, expanded } = useCompactComposer(enabled, {
+    hidden,
     alwaysCompact,
+    compactOnNarrow,
     expandOnFocus,
     forceExpanded,
     resetKey,
@@ -165,6 +171,58 @@ describe("useCompactComposer responsive sizing", () => {
     expect(composer.dataset.expanded).toBe("false");
   });
 
+  it("waits for layout to size a desktop composer when the first prompt opens", () => {
+    const { getByTestId, rerender } = render(<Harness enabled={false} />);
+    const composer = getByTestId("composer");
+    const width = vi.fn(() => 420);
+    Object.defineProperty(composer, "clientWidth", { configurable: true, get: width });
+    rerender(<Harness />);
+    expect(width).not.toHaveBeenCalled();
+    triggerResize();
+    expect(composer.dataset.compact).toBe("auto");
+  });
+
+  it("keeps a short tab folded on return without replaying its interrupted focus expansion", () => {
+    const { getByTestId, rerender } = render(<Harness />);
+    const composer = getByTestId("composer");
+    setBoxSize(composer, { width: 720, height: 108 });
+    setBoxSize(composer.parentElement!, { width: 900, height: 530 });
+    triggerResize();
+    act(() => getByTestId("editor").focus());
+    expect(composer.dataset.expanded).toBe("true");
+
+    rerender(<Harness hidden />);
+    expect(observers.every((obs) => !obs.targets.includes(composer))).toBe(true);
+    expect(composer.dataset.compact).toBe("auto");
+    act(() => getByTestId("editor").blur());
+    rerender(<Harness />);
+    expect(composer.dataset.compact).toBe("auto");
+    expect(composer.dataset.expanded).toBe("false");
+    expect(composer.dataset.morphing).toBeUndefined();
+  });
+
+  it("uses the visible pane's size for a rebuilt tab before observation and rechecks on resize", () => {
+    const view = (tab: string) => (
+      <div className="pane-body">
+        <Harness key={tab} surface="tab-panel" />
+      </div>
+    );
+    const { getByTestId, rerender } = render(view("first"));
+    const first = getByTestId("composer");
+    const pane = first.closest<HTMLElement>(".pane-body")!;
+    setBoxSize(first, { width: 720, height: 108 });
+    setBoxSize(pane, { width: 900, height: 530 });
+    triggerResize();
+    rerender(view("second"));
+    const second = getByTestId("composer");
+    expect(second).not.toBe(first);
+    expect(second.dataset.compact).toBe("auto");
+    setBoxSize(second, { width: 720, height: 54 });
+    setBoxSize(pane, { width: 900, height: 740 });
+    triggerResize();
+    expect(second.dataset.compact).toBe("off");
+  });
+
   it("collapses narrow fine-pointer windows even when shell tier is mobile", () => {
     const { getByTestId } = render(<Harness tier="mobile" />);
     const composer = getByTestId("composer");
@@ -240,18 +298,53 @@ describe("useCompactComposer responsive sizing", () => {
     expect(composer.dataset.compact).toBe("auto");
   });
 
-  it("collapses wide panes when vertical height is short, and stays expanded when generous", () => {
+  it("folds wide replies by pane height and waits for clearance before restoring the toolbar", () => {
     const { getByTestId } = render(<Harness tier="wide" />);
     const composer = getByTestId("composer");
     const pane = composer.closest<HTMLElement>(".pane-body")!;
     setBoxSize(composer, { width: 720, height: 108 });
-    setBoxSize(pane, { width: 900, height: 760 });
+    const resize = (height: number) => {
+      setBoxSize(pane, { width: 900, height });
+      triggerResize();
+      return composer.dataset.compact;
+    };
+    expect(resize(0)).toBe("off");
+    expect(resize(561)).toBe("off");
+    expect(resize(560)).toBe("auto");
+    expect(resize(587)).toBe("auto");
+    expect(resize(588)).toBe("off");
+    expect(resize(340)).toBe("auto");
+  });
+
+  it("keeps a tall tablet split open and preserves editing when it becomes short", () => {
+    const { getByTestId } = render(<Harness tier="medium-dock" compactOnNarrow={false} />);
+    const composer = getByTestId("composer");
+    const pane = composer.closest<HTMLElement>(".pane-body")!;
+    const editor = getByTestId("editor") as HTMLInputElement;
+    setBoxSize(composer, { width: 350, height: 96 });
+    setBoxSize(pane, { width: 400, height: 720 });
     triggerResize();
     expect(composer.dataset.compact).toBe("off");
 
-    setBoxSize(pane, { width: 900, height: 340 });
-    triggerResize();
+    act(() => editor.focus());
+    editor.value = "Keep this draft";
+    editor.setSelectionRange(2, 5);
+    setBoxSize(pane, { width: 400, height: 523 });
+    act(() => setKeyboardMotionCount(1));
+    try {
+      triggerResize();
+      expect(composer.dataset.compact).toBe("off");
+    } finally {
+      act(() => setKeyboardMotionCount(0));
+    }
     expect(composer.dataset.compact).toBe("auto");
+    expect(composer.dataset.expanded).toBe("true");
+    expect(document.activeElement).toBe(editor);
+    expect([editor.selectionStart, editor.selectionEnd]).toEqual([2, 5]);
+
+    setBoxSize(pane, { width: 400, height: 720 });
+    triggerResize();
+    expect(composer.dataset.compact).toBe("off");
   });
 
   it("stays compact across pointer modality switches on narrow phone panes", async () => {
@@ -1180,7 +1273,8 @@ describe("Responsive dialog and composer CSS guardrails", () => {
     expect(settingsCss).not.toContain(
       ':root[data-tier="mobile"][data-kb-open="true"] .set-veil[data-seat="push"] .set-hd',
     );
-    expect(threadCss).toContain('.queue-strip:has(+ .composer[data-compact="auto"])');
+    const compactShelf = threadCss.split('.dock-in:has(> .composer[data-compact="auto"]) {')[1]?.split("}")[0];
+    expect(compactShelf).toContain("--shelf-inset: calc(var(--radius-composer) + var(--space-2))");
     expect(mobileCss).toMatch(
       /\.composer\[data-compact="auto"\]:not\(\[data-expanded\], \[data-morphing\], \[data-has-blocked\], \[data-has-materials\]\)\s*\{[^}]*margin-inline:\s*8px;/,
     );

@@ -417,7 +417,7 @@ fn is_semantic_document_timeout_error(error: &anyhow::Error) -> bool {
 }
 
 const SEMANTIC_DOM_FALLBACK_DEPTHS: &[i64] = &[256, 128, 64, 32, 16, 8, 4, 2, 1];
-const SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTHS: &[i64] = &[8, 4, 2, 1];
+const SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTH: i64 = 8;
 const SEMANTIC_DOM_HYDRATION_DEPTH: i64 = 8;
 const MAX_SEMANTIC_DOM_HYDRATION_CALLS: usize = 64;
 const MAX_SEMANTIC_DOM_SCAN_NODES: usize = 50_000;
@@ -833,25 +833,28 @@ impl BrowserEngine {
                         protected.revoke();
                     }
                 }
-                if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-                    let engine = engine.clone();
-                    runtime.spawn(async move {
-                        // A socket already closed or past its absolute bound
-                        // is not worth keeping for the next session.
-                        for url in parked_urls {
-                            if !engine.pool.existing_socket_is_live(&url).await {
-                                engine.end_parked_on(&url).await;
+                // Every engine sees every session end. An empty task would
+                // keep an idle engine and its hook alive past registry drop.
+                if !revoked.is_empty() {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            // A socket already closed or past its absolute bound
+                            // is not worth keeping for the next session.
+                            for url in parked_urls {
+                                if !engine.pool.existing_socket_is_live(&url).await {
+                                    engine.end_parked_on(&url).await;
+                                }
                             }
-                        }
-                        for grant in revoked {
-                            if grant.cleanup_remote_debugging {
-                                engine.close_existing_profile_socket(&grant).await;
+                            for grant in revoked {
+                                if grant.cleanup_remote_debugging {
+                                    engine.close_existing_profile_socket(&grant).await;
+                                }
+                                if let Some(protected) = grant.protected_consent.as_ref() {
+                                    engine.approval_broker.revoke(protected).await;
+                                }
                             }
-                            if let Some(protected) = grant.protected_consent.as_ref() {
-                                engine.approval_broker.revoke(protected).await;
-                            }
-                        }
-                    });
+                        });
+                    }
                 }
             }
             if cleanup_errors.is_empty() {
@@ -2630,12 +2633,15 @@ impl BrowserEngine {
         {
             Ok(document) => Ok((document, true)),
             Err(error) if is_semantic_document_fallback_error(&error) => {
-                let mut last_size_error = error.to_string();
-                let fallback_depths = if is_semantic_document_timeout_error(&error) {
-                    SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTHS
+                // Size refusals come back at once, so a shallower read is cheap to try.
+                // A timeout means the renderer is not answering, and every further read
+                // would wait out the same call deadline, so the walk ends there.
+                let fallback_depths: &[i64] = if is_semantic_document_timeout_error(&error) {
+                    &[SEMANTIC_DOM_TIMEOUT_FALLBACK_DEPTH]
                 } else {
                     SEMANTIC_DOM_FALLBACK_DEPTHS
                 };
+                let mut last_error = error.to_string();
                 for depth in fallback_depths {
                     match conn
                         .call(
@@ -2649,15 +2655,20 @@ impl BrowserEngine {
                             let document = self.hydrate_semantic_document(conn, cdp_session, document).await?;
                             return Ok((document, false));
                         }
-                        Err(error) if is_semantic_document_fallback_error(&error) => {
-                            last_size_error = error.to_string();
+                        Err(fallback) if is_semantic_document_size_error(&fallback) => {
+                            last_error = fallback.to_string();
                         }
-                        Err(error) => return Err(route_err("bounded DOM.getDocument fallback failed", error)),
+                        Err(fallback) => {
+                            return Err(route_err(
+                                "bounded DOM.getDocument fallback failed",
+                                format!("{fallback} (after full-depth: {error})"),
+                            ))
+                        }
                     }
                 }
                 Err(route_err(
                     "bounded DOM.getDocument fallback exhausted every accepted depth",
-                    last_size_error,
+                    last_error,
                 ))
             }
             Err(error) => Err(route_err("DOM.getDocument failed", error)),

@@ -9,6 +9,8 @@ import { useWindowTrafficLights } from "../../shell/window-actions.ts";
 export interface LightboxImageItem {
   id: string;
   name: string;
+  /** Live thumbnail for this slide only. Never retained past the gallery session. */
+  thumbnail?: HTMLElement | null | undefined;
   /** Real file name with extension when distinct from display label / caption. */
   fileName?: string | null | undefined;
   mime?: string | null | undefined;
@@ -35,6 +37,7 @@ export interface LightboxImageItem {
   onLocate?: (() => void) | undefined;
   onReveal?: (() => void) | undefined;
   onQuote?: (() => void) | undefined;
+  onQuoteMarkup?: ((data: Blob, name: string) => Promise<void>) | undefined;
 }
 
 export type ImageSelection = number | ((index: number) => number);

@@ -24,10 +24,12 @@ export type SettingPageId =
   | "voice"
   | "computer"
   | "host"
+  | "teams"
   | "peers"
   | "systemPermissions"
   | "data"
   | "system"
+  | "nativeCli"
   | "about";
 
 export type SettingScope = "synced" | "device" | "host";
@@ -47,6 +49,7 @@ export interface SettingPageDef {
   hideOnRemoteOnly?: boolean;
   /** Show only when the native Desktop systemPermissions bridge is present. */
   requiresSystemPermissions?: boolean;
+  nightlyOnly?: boolean;
   keywords: readonly string[];
 }
 
@@ -73,8 +76,8 @@ export const SETTING_GROUPS: readonly { g: MessageKey; pages: readonly SettingPa
     pages: ["account", "general", "notifications", "appearance", "typography", "editor", "keys"],
   },
   { g: "set.group.ai", pages: ["agents", "providers", "permissions", "usage", "voice", "computer"] },
-  { g: "set.group.device", pages: ["host", "peers", "systemPermissions"] },
-  { g: "set.group.system", pages: ["data", "system", "about"] },
+  { g: "set.group.device", pages: ["host", "teams", "peers", "systemPermissions"] },
+  { g: "set.group.system", pages: ["data", "nativeCli", "system", "about"] },
 ];
 
 const SETTING_PAGES: readonly SettingPageDef[] = [
@@ -441,7 +444,6 @@ const SETTING_PAGES: readonly SettingPageDef[] = [
       "stt",
       "tts",
       "speech",
-      "whisper",
       "sensevoice",
       "qwen",
       "dictation",
@@ -513,6 +515,16 @@ const SETTING_PAGES: readonly SettingPageDef[] = [
       "远程",
       "连接",
     ],
+  },
+  {
+    id: "teams",
+    nightlyOnly: true,
+    group: "set.group.device",
+    label: "team.title",
+    rootSub: "team.lead",
+    icon: "user",
+    scope: "device",
+    keywords: ["team", "members", "collaboration", "团队", "协作", "成员"],
   },
   {
     id: "peers",
@@ -600,6 +612,29 @@ const SETTING_PAGES: readonly SettingPageDef[] = [
     ],
   },
   {
+    id: "nativeCli",
+    group: "set.group.system",
+    label: "nativeCli.title",
+    rootSub: "nativeCli.sub",
+    icon: "term",
+    scope: "host",
+    keywords: [
+      "cli",
+      "native",
+      "tools",
+      "external",
+      "command line",
+      "skill",
+      "download",
+      "原生",
+      "工具",
+      "下载",
+      "外部",
+      "命令行",
+      "技能",
+    ],
+  },
+  {
     id: "system",
     group: "set.group.system",
     label: "set.system",
@@ -616,8 +651,6 @@ const SETTING_PAGES: readonly SettingPageDef[] = [
       "uv",
       "uvx",
       "npx",
-      "rg",
-      "ripgrep",
       "git",
       "ffmpeg",
       "chromium",
@@ -723,6 +756,13 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     keywords: ["split", "tab", "open", "分屏", "标签"],
   },
   {
+    id: "general.workbenchView",
+    page: "general",
+    label: "wb.view",
+    scope: "device",
+    keywords: ["threads", "worktree", "对话", "工作树"],
+  },
+  {
     id: "general.tabRows",
     page: "general",
     label: "set.general.tabRows",
@@ -750,6 +790,20 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
       "开机启动",
       "快速提问",
     ],
+  },
+  {
+    id: "general.autoExpandToolGroups",
+    page: "general",
+    label: "set.general.autoExpandToolGroups",
+    scope: "synced",
+    keywords: ["expand", "collapse", "running", "tools", "steps", "展开", "收起", "执行", "工具组", "步骤", "聚合"],
+  },
+  {
+    id: "general.collapseCompletedWork",
+    page: "general",
+    label: "set.general.collapseCompletedWork",
+    scope: "synced",
+    keywords: ["collapse", "work", "summary", "steps", "tools", "折叠", "收起", "步骤", "工具", "过程"],
   },
   {
     id: "general.closeTabsOnArchive",
@@ -968,6 +1022,13 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     keywords: ["share", "link", "encrypted share", "snapshot", "加密分享", "分享链接", "快照"],
   },
   {
+    id: "data.settingsControl",
+    page: "data",
+    label: "set.control.section",
+    scope: "device",
+    keywords: ["CLI", "settings control", "窗口", "设置控制", "Agent"],
+  },
+  {
     id: "general.sync",
     page: "data",
     label: "set.sync.enable",
@@ -1034,18 +1095,7 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     label: "voice.sttSection",
     anchor: "voice.sttSection",
     scope: "host",
-    keywords: [
-      "stt",
-      "speech",
-      "dictation",
-      "offline",
-      "whisper",
-      "microphone",
-      "语音输入",
-      "语音识别",
-      "听写",
-      "麦克风",
-    ],
+    keywords: ["stt", "speech", "dictation", "offline", "microphone", "语音输入", "语音识别", "听写", "麦克风"],
   },
   {
     id: "voice.terms",
@@ -1061,18 +1111,7 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     label: "voice.modelsSection",
     anchor: "voice.modelsSection",
     scope: "host",
-    keywords: [
-      "x-asr",
-      "qwen3-asr",
-      "fun-asr",
-      "whisper",
-      "sensevoice",
-      "model",
-      "download",
-      "hf-mirror",
-      "模型",
-      "下载",
-    ],
+    keywords: ["x-asr", "qwen3-asr", "sensevoice", "model", "download", "hf-mirror", "模型", "下载"],
   },
   {
     id: "voice.tts",
@@ -1820,6 +1859,62 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     keywords: ["doctor", "diagnostic", "cli", "诊断"],
   },
 
+  {
+    id: "nativeCli.delta",
+    page: "nativeCli",
+    label: "nativeCli.delta",
+    scope: "host",
+    keywords: ["delta", "git", "diff", "git-delta", "差异"],
+  },
+  {
+    id: "nativeCli.gh",
+    page: "nativeCli",
+    label: "nativeCli.gh",
+    scope: "host",
+    keywords: ["gh", "github", "pr", "pull request", "actions", "仓库"],
+  },
+  {
+    id: "nativeCli.android",
+    page: "nativeCli",
+    label: "nativeCli.android",
+    scope: "host",
+    keywords: ["android", "emulator", "avd", "安卓", "模拟器"],
+  },
+  {
+    id: "nativeCli.adb",
+    page: "nativeCli",
+    label: "nativeCli.adb",
+    scope: "host",
+    keywords: ["adb", "android", "platform-tools", "调试"],
+  },
+  {
+    id: "nativeCli.emulator",
+    page: "nativeCli",
+    label: "nativeCli.emulator",
+    scope: "host",
+    keywords: ["android", "emulator", "avd", "virtual device", "模拟器", "安卓"],
+  },
+  {
+    id: "nativeCli.simctl",
+    page: "nativeCli",
+    label: "nativeCli.simctl",
+    scope: "host",
+    keywords: ["xcode", "ios", "simulator", "simctl", "模拟器"],
+  },
+  {
+    id: "nativeCli.devicectl",
+    page: "nativeCli",
+    label: "nativeCli.devicectl",
+    scope: "host",
+    keywords: ["xcode", "ios", "devicectl", "device", "真机"],
+  },
+  {
+    id: "nativeCli.axe",
+    page: "nativeCli",
+    label: "nativeCli.axe",
+    scope: "host",
+    keywords: ["axe", "ios", "simulator", "tap", "swipe", "模拟器", "触控", "滑动"],
+  },
   // System & Environment Doctor
   {
     id: "system.cli",
@@ -1858,22 +1953,23 @@ export const SETTING_ITEMS: readonly SettingItemDef[] = [
     label: "sys.runtimes.section",
     anchor: "sys.runtimes.section",
     scope: "host",
-    keywords: [
-      "runtime",
-      "bun",
-      "uv",
-      "uvx",
-      "npx",
-      "rg",
-      "ripgrep",
-      "git",
-      "ffmpeg",
-      "install",
-      "repair",
-      "运行时",
-      "安装",
-      "修复",
-    ],
+    keywords: ["runtime", "bun", "uv", "uvx", "npx", "git", "ffmpeg", "install", "repair", "运行时", "安装", "修复"],
+  },
+  {
+    id: "system.rg",
+    page: "system",
+    label: "sys.runtime.rg.name",
+    anchor: "system.rg",
+    scope: "host",
+    keywords: ["rg", "ripgrep", "grep", "search", "全文检索"],
+  },
+  {
+    id: "system.jq",
+    page: "system",
+    label: "sys.runtime.jq.name",
+    anchor: "system.jq",
+    scope: "host",
+    keywords: ["jq", "json", "query", "提取"],
   },
   {
     id: "system.mirror",
@@ -2095,26 +2191,28 @@ export interface SettingSearchHit {
   scope?: SettingScope;
 }
 
-export interface SettingSearchContext {
+interface SettingVisibility {
+  remoteOnly?: boolean;
+  hasSystemPermissions?: boolean;
+  nightly?: boolean;
+}
+
+export interface SettingSearchContext extends SettingVisibility {
   t: T;
   isVirtualKb: boolean;
   isTouch?: boolean;
-  remoteOnly?: boolean;
-  hasSystemPermissions?: boolean;
   platform?: PlatformKind;
   executors: readonly ExecutorInfo[];
   shortcuts: ShortcutPrefs;
 }
 
-export function visibleSettingPages(
-  isVirtualKb: boolean,
-  options?: { remoteOnly?: boolean; hasSystemPermissions?: boolean },
-): SettingPageDef[] {
+export function visibleSettingPages(isVirtualKb: boolean, options?: SettingVisibility): SettingPageDef[] {
   const remoteOnly = Boolean(options?.remoteOnly);
   const hasSystemPermissions = Boolean(options?.hasSystemPermissions);
   return SETTING_PAGES.filter(
     (p) =>
       !(isVirtualKb && p.hideOnVirtualKb) &&
+      (!p.nightlyOnly || options?.nightly) &&
       !(remoteOnly && p.hideOnRemoteOnly) &&
       (!p.requiresSystemPermissions || hasSystemPermissions),
   );
@@ -2137,7 +2235,7 @@ export function searchSettings(query: string, ctx: SettingSearchContext): Settin
 
   const hits: SettingSearchHit[] = [];
 
-  for (const page of visibleSettingPages(isVirtualKb, { remoteOnly, hasSystemPermissions })) {
+  for (const page of visibleSettingPages(isVirtualKb, ctx)) {
     const label = t(page.label);
     const sub = t(page.rootSub);
     const matches =

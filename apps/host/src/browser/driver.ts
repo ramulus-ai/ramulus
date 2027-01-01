@@ -4,10 +4,12 @@
 // 2. HeadlessCdpDriver (headless/remote Host fallback): launches system Chrome/Chromium/Edge in
 //    `--headless=new --remote-debugging-port=0` and drives it directly via Node's native WebSocket CDP.
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readlinkSync, rmSync } from "node:fs";
-import { homedir, hostname } from "node:os";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import {
+  BROWSER_FRAME_LIMIT,
   BROWSER_STREAM_TYPE,
   type BrowserActInput,
   type BrowserAppearanceOverride,
@@ -23,9 +25,14 @@ import {
   type BrowserWaitInput,
   probeImageDimensionsFromBytes,
 } from "@ramulus/core";
+import { resolveRamulusHome } from "@ramulus/host-service/paths";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
+import { findHeadlessBrowserExecutable } from "./executable.ts";
+import { headlessScreencast } from "./headless-screencast.ts";
 import { buildBrowserActScript, buildBrowserSnapshotScript, buildBrowserWaitCheckScript } from "./snapshot-script.ts";
+import { resolveViewportPixels } from "./viewport.ts";
 
+export { resolveViewportPixels };
 export const DESKTOP_BROWSER_BRIDGE_FILE = "browser-bridge.json";
 
 export interface BrowserDriverNavResult {
@@ -82,6 +89,8 @@ export interface BrowserDriverViewportSpec {
 export interface BrowserScreencastFrame {
   dataBase64: string;
   jpeg?: Uint8Array;
+  /** Immutable, validated bridge packet. Omitted if the viewport needs correcting. */
+  jpegPacket?: Uint8Array<ArrayBuffer>;
   h264?: Uint8Array;
   isKeyframe?: boolean;
   mime: string;
@@ -92,10 +101,18 @@ export interface BrowserScreencastFrame {
   timestamp: number;
 }
 
+/** Existing attachment only. A viewport read may never launch Chromium, restore
+ * a tab, switch endpoints, or evaluate code in the page's main world. */
+export interface BrowserViewportReader {
+  binding: string;
+  read(signal: AbortSignal): Promise<Pick<BrowserDriverSnapshotRaw, "url" | "viewport">>;
+}
+
 export interface BrowserDriver {
   readonly kind: BrowserBackendKind;
   isAvailable(signal?: AbortSignal): Promise<boolean>;
   hasLiveSession?(sessionId: string): boolean;
+  viewportReader?(sessionId: string): BrowserViewportReader | undefined;
   reconcileOffscreen?(activeSessionIds: readonly string[], signal?: AbortSignal): Promise<void>;
   ensureSession(
     sessionId: string,
@@ -156,7 +173,13 @@ export interface BrowserDriver {
   dispatchRawInput?(sessionId: string, action: BrowserRawInputAction, signal?: AbortSignal): Promise<void>;
   subscribeScreencast?(
     sessionId: string,
-    options: { maxWidth?: number; maxHeight?: number; quality?: number },
+    options: {
+      maxWidth?: number;
+      maxHeight?: number;
+      quality?: number;
+      displayHz?: () => 60 | 90 | 120;
+      remote?: boolean;
+    },
     onFrame: (frame: BrowserScreencastFrame) => boolean | undefined,
     signal?: AbortSignal,
   ): Promise<() => void>;
@@ -164,29 +187,15 @@ export interface BrowserDriver {
   shutdown(): Promise<void>;
 }
 
-export function resolveViewportPixels(spec: BrowserDriverViewportSpec): { width: number; height: number } | null {
-  if (typeof spec.width === "number" && typeof spec.height === "number" && spec.width > 0 && spec.height > 0) {
-    return { width: Math.round(spec.width), height: Math.round(spec.height) };
-  }
-  const preset = spec.viewport;
-  if (!preset || preset === "responsive") return null;
-  let dims: { width: number; height: number } | null = null;
-  if (preset === "custom" && spec.customViewport) {
-    dims = { width: spec.customViewport.width, height: spec.customViewport.height };
-  } else if (preset === "desktop") dims = { width: 1440, height: 900 };
-  else if (preset === "laptop") dims = { width: 1280, height: 800 };
-  else if (preset === "tablet") dims = { width: 820, height: 1180 };
-  else if (preset === "phone") dims = { width: 390, height: 844 };
-  if (!dims) return null;
-  return spec.rotated ? { width: dims.height, height: dims.width } : dims;
-}
-
 // ── 1. Desktop Live Bridge Driver ──────────────────────────────────────────────
 
 interface BridgeEndpoint {
   url: string;
   token: string;
+  provider?: string;
 }
+
+export class FirefoxRequestError extends Error {}
 
 const BRIDGE_HEALTH_CACHE_TTL_MS = 3_000;
 const BRIDGE_CANDIDATES_CACHE_TTL_MS = 5_000;
@@ -199,7 +208,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
   private lastHealthOkAt = 0;
   private cachedCandidates: BridgeEndpoint[] | null = null;
   private cachedCandidatesAt = 0;
-  private readonly attachedSessions = new Set<string>();
+  private readonly attachedSessions = new Map<string, { endpoint: BridgeEndpoint; binding: string }>();
 
   constructor(options: { desktopDataDir?: string | null; dataDir?: string | null; env?: NodeJS.ProcessEnv } = {}) {
     this.env = options.env ?? process.env;
@@ -210,7 +219,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     if (explicitHome) {
       dirs.push(join(explicitHome, "desktop", DESKTOP_BROWSER_BRIDGE_FILE));
     } else if (!options.desktopDataDir && !options.dataDir) {
-      dirs.push(join(homedir(), ".ramulus", "desktop", DESKTOP_BROWSER_BRIDGE_FILE));
+      dirs.push(join(resolveRamulusHome(this.env), "desktop", DESKTOP_BROWSER_BRIDGE_FILE));
     }
     this.markerPaths = [...new Set(dirs)];
   }
@@ -237,7 +246,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     for (const marker of this.markerPaths) {
       if (!existsSync(marker)) continue;
       try {
-        const parsed = JSON.parse(readFileSync(marker, "utf8")) as { pid?: number; url?: string; token?: string };
+        const parsed = JSON.parse(readFileSync(marker, "utf8")) as Partial<BridgeEndpoint> & { pid?: number };
         if (!parsed.url || !parsed.token) continue;
         if (typeof parsed.pid === "number" && parsed.pid > 0) {
           try {
@@ -246,7 +255,11 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
             continue;
           }
         }
-        markers.push({ url: parsed.url.replace(/\/+$/, ""), token: parsed.token });
+        markers.push({
+          url: parsed.url.replace(/\/+$/, ""),
+          token: parsed.token,
+          ...(parsed.provider ? { provider: parsed.provider } : {}),
+        });
       } catch {
         // Ignore stale/partial marker files.
       }
@@ -340,6 +353,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
               : typeof (data.error as { message?: string } | undefined)?.message === "string"
                 ? (data.error as { message: string }).message
                 : `Desktop browser bridge returned HTTP ${res.status}`;
+          if (ep.provider === "firefox-bidi") throw new FirefoxRequestError(msg);
           throw new Error(msg);
         }
         this.activeEndpoint = ep;
@@ -389,9 +403,11 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     for (const ep of candidates) {
       if (signal?.aborted) return false;
       try {
+        // The standalone helper can be briefly descheduled on a busy tablet.
+        const timeout = AbortSignal.timeout(ep.provider === "firefox-bidi" ? 3_000 : 800);
         const res = await fetch(`${ep.url}/health`, {
           headers: { authorization: `Bearer ${ep.token}` },
-          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(800)]) : AbortSignal.timeout(800),
+          signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
         });
         await res.body?.cancel().catch(() => {});
         if (res.ok) {
@@ -415,8 +431,42 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     signal?: AbortSignal,
   ): Promise<BrowserDriverNavResult> {
     const res = await this.request<BrowserDriverNavResult>("/session/ensure", { sessionId, ...options }, signal);
-    this.attachedSessions.add(sessionId);
+    if (this.activeEndpoint)
+      this.attachedSessions.set(sessionId, { endpoint: this.activeEndpoint, binding: randomUUID() });
     return res;
+  }
+
+  viewportReader(sessionId: string): BrowserViewportReader | undefined {
+    const attachment = this.attachedSessions.get(sessionId);
+    const ep = this.activeEndpoint;
+    if (!attachment || !ep || attachment.endpoint.url !== ep.url || attachment.endpoint.token !== ep.token)
+      return undefined;
+    return {
+      binding: attachment.binding,
+      read: async (signal) => {
+        // The bridge runs snapshot in an isolated world. An impossible selector
+        // takes its empty-root path without traversing the DOM or changing refs.
+        // Pin the endpoint, bypassing request()'s automatic failover.
+        if (
+          !this.resolveCandidates(true).some((current) => current.url === ep.url && current.token === ep.token) ||
+          this.attachedSessions.get(sessionId) !== attachment
+        )
+          throw Error("target_lost");
+        const response = await fetch(`${ep.url}/session/snapshot`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ep.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ sessionId, selector: ":not(*)", screenshot: "none" }),
+          redirect: "error",
+          signal,
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw Error("target_lost");
+        }
+        const { url, viewport } = (await response.json()) as BrowserDriverSnapshotRaw;
+        return { url, viewport };
+      },
+    };
   }
 
   navigate(sessionId: string, url: string, signal?: AbortSignal): Promise<BrowserDriverNavResult> {
@@ -510,7 +560,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
 
   async subscribeScreencast(
     sessionId: string,
-    options: { quality?: number; maxWidth?: number; maxHeight?: number },
+    options: { quality?: number; maxWidth?: number; maxHeight?: number; displayHz?: () => 60 | 90 | 120 },
     onFrame: (frame: BrowserScreencastFrame) => boolean,
     signal?: AbortSignal,
   ): Promise<() => void> {
@@ -520,9 +570,10 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     if (!ep) throw new Error("Desktop browser bridge is unavailable");
 
     const ac = new AbortController();
-    const onOuterAbort = () => ac.abort();
-    signal?.addEventListener("abort", onOuterAbort, { once: true });
+    const lifetime = signal ? AbortSignal.any([ac.signal, signal]) : ac.signal;
+    lifetime.throwIfAborted();
 
+    const streamId = randomUUID();
     const res = await fetch(`${ep.url}/session/stream`, {
       method: "POST",
       headers: {
@@ -531,32 +582,66 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
       },
       body: JSON.stringify({
         sessionId,
+        streamId,
         ...(options.quality !== undefined ? { quality: options.quality } : {}),
         ...(options.maxWidth !== undefined ? { maxWidth: options.maxWidth } : {}),
         ...(options.maxHeight !== undefined ? { maxHeight: options.maxHeight } : {}),
       }),
-      signal: ac.signal,
+      signal: lifetime,
     });
     if (!res.ok || !res.body || res.headers.get("content-type") !== BROWSER_STREAM_TYPE) {
       await res.body?.cancel().catch(() => {});
-      signal?.removeEventListener("abort", onOuterAbort);
       throw new Error(`Desktop frame subscription stream unavailable (${res.status})`);
     }
 
     const reader = res.body.getReader();
     const parser = new BrowserFrameReader();
+    let rate: number | undefined = 60;
+    let updating = false;
+    let retryAt = 0;
+    const updateRate = () => {
+      // Firefox samples BiDi screenshots on its own cadence and has no stream-rate endpoint.
+      if (ep.provider === "firefox-bidi" || updating || lifetime.aborted) return;
+      const next = options.displayHz?.() ?? 60;
+      if (rate === next || performance.now() < retryAt) return;
+      updating = true;
+      // A timed-out write may have taken effect. Reassert the latest rate on
+      // the next active frame after backoff, without polling a quiet session.
+      void fetch(`${ep.url}/session/stream-rate`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${ep.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ sessionId, streamId, displayHz: next }),
+        signal: AbortSignal.any([lifetime, AbortSignal.timeout(2000)]),
+      })
+        .then((response) => {
+          void response.body?.cancel().catch(() => {});
+          if (response.ok) rate = next;
+          else if (response.status === 404 || response.status === 405) retryAt = Infinity;
+          else throw new Error("Rate update failed");
+        })
+        .catch(() => {
+          rate = undefined;
+          retryAt = performance.now() + 2_000;
+        })
+        .finally(() => {
+          updating = false;
+          if (rate === next) updateRate();
+        });
+    };
     void (async () => {
       try {
-        while (!ac.signal.aborted) {
+        while (!lifetime.aborted) {
           const { done, value } = await reader.read();
-          if (done || ac.signal.aborted) break;
+          if (done || lifetime.aborted) break;
           if (!value || value.byteLength === 0) continue;
-          parser.push(value, (jpeg, viewportWidth, viewportHeight) => {
-            if (ac.signal.aborted || jpeg.byteLength === 0) return;
+          parser.pushOwnedJpeg(value, (jpeg, viewportWidth, viewportHeight, packet) => {
+            if (lifetime.aborted || jpeg.byteLength === 0) return;
+            updateRate();
             const dims = probeImageDimensionsFromBytes(jpeg, "image/jpeg");
             onFrame({
               dataBase64: "",
               jpeg,
+              ...(viewportWidth && viewportHeight && { jpegPacket: packet }),
               mime: "image/jpeg",
               width: dims?.width ?? viewportWidth,
               height: dims?.height ?? viewportHeight,
@@ -569,14 +654,13 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
       } catch {
         // Closed or aborted cleanly.
       } finally {
-        signal?.removeEventListener("abort", onOuterAbort);
+        ac.abort();
         await reader.cancel().catch(() => {});
       }
     })();
 
     return () => {
       ac.abort();
-      signal?.removeEventListener("abort", onOuterAbort);
       void reader.cancel().catch(() => {});
     };
   }
@@ -597,7 +681,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
 
   async reconcileOffscreen(activeSessionIds: readonly string[], signal?: AbortSignal): Promise<void> {
     const keep = new Set(activeSessionIds);
-    for (const sid of [...this.attachedSessions]) {
+    for (const sid of this.attachedSessions.keys()) {
       if (!keep.has(sid)) this.attachedSessions.delete(sid);
     }
     await this.request("/sessions/reconcile", { activeSessionIds }, signal, 3_000).catch(() => {});
@@ -613,43 +697,19 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
 
 // ── 2. Headless System Chromium CDP Fallback Driver ────────────────────────────
 
-const CHROME_CANDIDATES: readonly string[] =
-  process.platform === "darwin"
-    ? [
-        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
-        "/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary",
-        "/Applications/Chromium.app/Contents/MacOS/Chromium",
-        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
-        join(homedir(), "Applications", "Google Chrome.app/Contents/MacOS/Google Chrome"),
-        join(homedir(), "Applications", "Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary"),
-        join(homedir(), "Applications", "Chromium.app/Contents/MacOS/Chromium"),
-        join(homedir(), "Applications", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge"),
-        join(homedir(), "Applications", "Brave Browser.app/Contents/MacOS/Brave Browser"),
-      ]
-    : process.platform === "win32"
-      ? [
-          "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-          "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
-          "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
-          "C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe",
-        ]
-      : [
-          "/usr/bin/google-chrome",
-          "/usr/bin/google-chrome-stable",
-          "/usr/bin/chromium",
-          "/usr/bin/chromium-browser",
-          "/snap/bin/chromium",
-          "/usr/bin/microsoft-edge",
-        ];
-
-export function findHeadlessBrowserExecutable(env: NodeJS.ProcessEnv = process.env): string | null {
-  const override = env.RAMULUS_BROWSER_BIN?.trim();
-  if (override && existsSync(override)) return override;
-  for (const candidate of CHROME_CANDIDATES) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return null;
+export function headlessBrowserEnv(exe: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const child = stripHostInternalChildEnv(env);
+  // Snap registers its scope with systemd --user. The private Xvfb bus has
+  // no user manager. Let snap discover the user bus through XDG_RUNTIME_DIR
+  // without changing the Host or the other desktop applications.
+  if (
+    env.RAMULUS_VIRTUAL_DESKTOP === "1" &&
+    (exe === "/snap/bin/chromium" || (exe === "/usr/bin/chromium-browser" && existsSync("/snap/bin/chromium"))) &&
+    env.XDG_RUNTIME_DIR &&
+    existsSync(join(env.XDG_RUNTIME_DIR, "bus"))
+  )
+    delete child.DBUS_SESSION_BUS_ADDRESS;
+  return child;
 }
 
 class CdpConnection {
@@ -753,11 +813,16 @@ class CdpConnection {
     cdpSessionId?: string,
     signal?: AbortSignal,
   ): Promise<Record<string, unknown>> {
+    if (signal?.aborted) return Promise.reject(signal.reason);
     if (this.closed || this.ws.readyState !== WebSocket.OPEN) return Promise.reject(new Error("CDP connection closed"));
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
-        if (this.pending.delete(id)) reject(new Error(`CDP call ${method} timed out`));
+        const entry = this.pending.get(id);
+        if (entry) {
+          this.pending.delete(id);
+          entry.reject(new Error(`CDP call ${method} timed out`));
+        }
       }, 20_000);
       timer.unref?.();
       const onAbort = () => {
@@ -793,6 +858,24 @@ class CdpConnection {
     return this.closed;
   }
 
+  // Nothing consumes the empty CDP reply. Avoid a pending promise and a
+  // 20-second timeout per image, including acks sent after backpressure.
+  acknowledgeFrame(sessionId: string, frameId: number) {
+    if (this.closed || this.ws.readyState !== WebSocket.OPEN) return;
+    try {
+      this.ws.send(
+        JSON.stringify({
+          id: this.nextId++,
+          method: "Page.screencastFrameAck",
+          params: { sessionId: frameId },
+          sessionId,
+        }),
+      );
+    } catch {
+      // A pending ack may race the connection closing.
+    }
+  }
+
   close(): void {
     this.closed = true;
     try {
@@ -802,6 +885,7 @@ class CdpConnection {
 }
 
 interface HeadlessPageHandle {
+  documentRevision?: number;
   sessionId: string;
   profileId: string;
   targetId: string;
@@ -811,9 +895,9 @@ interface HeadlessPageHandle {
   consoleEntries: BrowserConsoleEntry[];
   networkEntries: BrowserNetworkEntry[];
   networkByReqId: Map<string, BrowserNetworkEntry>;
-  screencastListeners: Set<(frame: BrowserScreencastFrame) => boolean | undefined>;
-  screencastActive: boolean;
-  screencastStart?: Promise<unknown>;
+  screencastListeners: Map<(frame: BrowserScreencastFrame) => boolean | undefined, boolean>;
+  screencast?: ReturnType<typeof headlessScreencast>;
+  screencastSeed?: { cancel: () => void; pending: Set<(frame: BrowserScreencastFrame) => void> };
   consoleSeq: number;
   networkSeq: number;
 }
@@ -882,7 +966,7 @@ interface ProfileBrowserProcess {
 
 const MAX_LOG_RING = 200;
 
-function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
   if (!signal) return promise;
   if (signal.aborted) {
     return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
@@ -924,36 +1008,48 @@ function formatHeadlessEarlyExit(code: number | null, signal: NodeJS.Signals | n
     : `Headless browser exited early (${details.join(", ")})`;
 }
 
-function cleanStaleSingletonLock(userDataDir: string): void {
-  if (process.platform === "win32") return;
-  const lockPath = join(userDataDir, "SingletonLock");
+/** Only a missing lock or a confirmed dead local owner permits cache maintenance. */
+export function chromiumProfileLock(userDataDir: string): "absent" | "stale" | "busy" {
+  if (process.platform === "win32") return "absent";
   try {
-    const target = readlinkSync(lockPath);
-    const dash = target.lastIndexOf("-");
-    if (dash <= 0) return;
-    const lockHost = target.slice(0, dash);
-    const pid = Number.parseInt(target.slice(dash + 1), 10);
-    if (!Number.isInteger(pid) || pid <= 0 || !isSameLocalHostname(lockHost, hostname())) return;
+    const target = readlinkSync(join(userDataDir, "SingletonLock"));
+    const match = /^(.+)-([1-9]\d*)$/.exec(target);
+    if (!match?.[1] || !isSameLocalHostname(match[1], hostname())) return "busy";
+    const pid = Number(match[2]);
+    if (!Number.isSafeInteger(pid)) return "busy";
     try {
       process.kill(pid, 0);
-      // Owning Chrome process is still alive — do not touch lock.
-      return;
+      return "busy";
     } catch (err) {
-      const code = (err as NodeJS.ErrnoException | null)?.code;
-      if (code !== "ESRCH") return;
+      return (err as NodeJS.ErrnoException).code === "ESRCH" ? "stale" : "busy";
     }
-    rmSync(lockPath, { force: true });
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === "ENOENT" ? "absent" : "busy";
+  }
+}
+
+function cleanStaleSingletonLock(userDataDir: string): void {
+  if (chromiumProfileLock(userDataDir) !== "stale") return;
+  try {
+    rmSync(join(userDataDir, "SingletonLock"), { force: true });
     rmSync(join(userDataDir, "SingletonSocket"), { force: true });
     rmSync(join(userDataDir, "SingletonCookie"), { force: true });
   } catch {
-    // No SingletonLock or not a symlink — nothing to clean.
+    // Let Chromium handle any remaining locks.
   }
+}
+
+export function browserProfileDirectoryName(profileId: string): string {
+  return profileId.replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "default";
 }
 
 export const DEFAULT_BROWSER_DISK_CACHE_BYTES = 64 * 1024 * 1024;
 export const DEFAULT_BROWSER_MEDIA_CACHE_BYTES = 32 * 1024 * 1024;
 const MAX_STARTUP_STDERR_CHARS = 16_384;
 const EXIT_STDERR_FLUSH_GRACE_MS = 250;
+
+// Only failures before a CDP target exists are safe to retry in a different browser.
+export class HeadlessLaunchError extends Error {}
 
 export class HeadlessCdpDriver implements BrowserDriver {
   readonly kind: BrowserBackendKind = "headless_cdp";
@@ -965,6 +1061,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
   private readonly pagesByCdpSessionId = new Map<string, HeadlessPageHandle>();
   private readonly launching = new Map<string, Promise<ProfileBrowserProcess>>();
   private cachedExecutable: string | null | undefined = undefined;
+  private failedExecutable: string | null = null;
   private shuttingDown = false;
   private readonly shutdownAbort = new AbortController();
 
@@ -990,8 +1087,9 @@ export class HeadlessCdpDriver implements BrowserDriver {
       "--no-first-run",
       "--no-default-browser-check",
       "--disable-background-networking",
+      // Avoid downloading separate copies of prediction models into every automation profile.
+      "--disable-optimization-guide-model-downloads-for-benchmarking",
       "--disable-sync",
-      "--disable-gpu-sandbox",
       `--disk-cache-size=${DEFAULT_BROWSER_DISK_CACHE_BYTES}`,
       `--media-cache-size=${DEFAULT_BROWSER_MEDIA_CACHE_BYTES}`,
       "about:blank",
@@ -999,14 +1097,25 @@ export class HeadlessCdpDriver implements BrowserDriver {
   }
 
   private resolveUserDataDir(profileId: string): string {
-    const safe = profileId.replace(/[^a-z0-9_-]/gi, "_").slice(0, 32) || "default";
-    return join(this.profilesDir, safe);
+    return join(this.profilesDir, browserProfileDirectoryName(profileId));
   }
 
-  executablePath(): string | null {
-    if (this.cachedExecutable !== undefined) return this.cachedExecutable;
+  hasProfileProcess(profileId: string): boolean {
+    return this.launching.has(profileId) || this.browsers.has(profileId);
+  }
+
+  executablePath(refresh = false): string | null {
+    // A long-running server can acquire Chromium after startup. Keep the
+    // successful path for hot operations, and always retry a previous miss.
+    if (!refresh && this.cachedExecutable) return this.cachedExecutable;
     this.cachedExecutable = findHeadlessBrowserExecutable(this.env);
+    if (this.cachedExecutable !== this.failedExecutable) this.failedExecutable = null;
     return this.cachedExecutable;
+  }
+
+  // Status reads must not spawn a browser. Keep explicit opens retryable after a failed launch.
+  get launchFailed(): boolean {
+    return this.failedExecutable !== null && this.failedExecutable === this.cachedExecutable && !this.browsers.size;
   }
 
   hasLiveSession(sessionId: string): boolean {
@@ -1033,15 +1142,15 @@ export class HeadlessCdpDriver implements BrowserDriver {
     const inflight = this.launching.get(profileId);
     if (inflight) return raceAbort(inflight, signal);
 
+    const exe = this.executablePath();
+    if (!exe) throw new Error("No Chromium/Chrome/Edge executable found for browser backend");
     const task = (async (): Promise<ProfileBrowserProcess> => {
-      const exe = this.executablePath();
-      if (!exe) throw new Error("No Chromium/Chrome/Edge executable found for browser backend");
       const userDataDir = this.resolveUserDataDir(profileId);
       mkdirSync(userDataDir, { recursive: true, mode: 0o700 });
       cleanStaleSingletonLock(userDataDir);
 
       const args = this.buildLaunchArgs(userDataDir);
-      const childEnv = stripHostInternalChildEnv(this.env);
+      const childEnv = headlessBrowserEnv(exe, this.env);
       const child: HeadlessProcessHandle = this.sessionLauncher
         ? this.sessionLauncher({
             binary: exe,
@@ -1237,20 +1346,40 @@ export class HeadlessCdpDriver implements BrowserDriver {
         if (!cdpSid) return;
         const page = this.pagesByCdpSessionId.get(cdpSid);
         if (!page) return;
+        if (
+          method === "Page.frameStartedLoading" ||
+          method === "Page.frameNavigated" ||
+          method === "Page.navigatedWithinDocument"
+        )
+          page.documentRevision = (page.documentRevision ?? 0) + 1;
         if (method === "Page.screencastFrame") {
           const ackId = typeof params.sessionId === "number" ? params.sessionId : null;
           const data = typeof params.data === "string" ? params.data : "";
           const meta = (params.metadata ?? {}) as { deviceWidth?: number; deviceHeight?: number; timestamp?: number };
-          let allBackpressured = page.screencastListeners.size > 0;
-          if (data && page.screencastListeners.size > 0) {
+          const timestamp = typeof meta.timestamp === "number" ? Math.round(meta.timestamp * 1000) : Date.now();
+          let allBackpressured = false;
+          if (
+            data &&
+            page.screencastListeners.size > 0 &&
+            data.length <= Math.ceil(BROWSER_FRAME_LIMIT / 3) * 4 &&
+            page.screencast?.accept(timestamp, data.length * 0.75)
+          ) {
+            allBackpressured = true;
+            page.screencastSeed?.cancel();
+            let jpeg: Buffer | undefined;
             const frame: BrowserScreencastFrame = {
               dataBase64: data,
+              // Decode only if at least one subscriber consumes this capture.
+              get jpeg() {
+                jpeg ??= Buffer.from(data, "base64");
+                return jpeg;
+              },
               mime: "image/jpeg",
               width: Math.round(meta.deviceWidth || page.viewportWidth || 1440),
               height: Math.round(meta.deviceHeight || page.viewportHeight || 900),
-              timestamp: typeof meta.timestamp === "number" ? Math.round(meta.timestamp * 1000) : Date.now(),
+              timestamp,
             };
-            for (const listener of page.screencastListeners) {
+            for (const listener of page.screencastListeners.keys()) {
               try {
                 if (listener(frame) !== false) allBackpressured = false;
               } catch {
@@ -1259,15 +1388,13 @@ export class HeadlessCdpDriver implements BrowserDriver {
             }
           }
           if (ackId !== null) {
-            const sendAck = () => {
-              void cdp.send("Page.screencastFrameAck", { sessionId: ackId }, cdpSid).catch(() => {});
-            };
             if (allBackpressured) {
+              page.screencast?.backpressure();
               // Pace Chrome's screencast capture when downstream WebSocket buffer is congested.
-              const t = setTimeout(sendAck, 60);
+              const t = setTimeout(() => cdp.acknowledgeFrame(cdpSid, ackId), 60);
               t.unref?.();
             } else {
-              sendAck();
+              cdp.acknowledgeFrame(cdpSid, ackId);
             }
           }
           return;
@@ -1368,10 +1495,17 @@ export class HeadlessCdpDriver implements BrowserDriver {
         this.cleanupProfileProcess(profileId, proc);
         throw new Error(formatHeadlessEarlyExit(child.exitCode, child.signalCode, ""));
       }
+      if (this.cachedExecutable === exe) this.failedExecutable = null;
       return proc;
-    })().finally(() => {
-      this.launching.delete(profileId);
-    });
+    })()
+      .catch((error) => {
+        if (!this.shuttingDown && this.cachedExecutable === exe) this.failedExecutable = exe;
+        if (this.shuttingDown || !(error instanceof Error)) throw error;
+        throw new HeadlessLaunchError(error.message, { cause: error });
+      })
+      .finally(() => {
+        this.launching.delete(profileId);
+      });
     // Prevent an unhandled rejection if all callers abort before the shared launch task settles.
     task.catch(() => {});
     this.launching.set(profileId, task);
@@ -1386,6 +1520,8 @@ export class HeadlessCdpDriver implements BrowserDriver {
     }
     for (const [sid, p] of [...this.pages.entries()]) {
       if (p.profileId === profileId) {
+        p.screencastSeed?.cancel();
+        void p.screencast?.close();
         this.pages.delete(sid);
         this.pagesByCdpSessionId.delete(p.cdpSessionId);
       }
@@ -1397,7 +1533,30 @@ export class HeadlessCdpDriver implements BrowserDriver {
     if (!page) throw new Error(`Headless browser page ${sessionId} is not active`);
     const proc = this.browsers.get(page.profileId);
     if (!proc) throw new Error(`Headless browser process for profile ${page.profileId} is not active`);
+    // Keep later input, navigation and reads behind a briefly deferred wheel.
+    page.screencast?.flushWheel();
     return { page, proc };
+  }
+
+  viewportReader(sessionId: string): BrowserViewportReader | undefined {
+    if (!this.hasLiveSession(sessionId)) return undefined;
+    const { page, proc } = this.getPageOrThrow(sessionId);
+    return {
+      binding: JSON.stringify([page.targetId, page.cdpSessionId, page.documentRevision]),
+      read: async (signal) => {
+        const [tree, layout] = await Promise.all([
+          proc.cdp.send("Page.getFrameTree", {}, page.cdpSessionId, signal),
+          proc.cdp.send("Page.getLayoutMetrics", {}, page.cdpSessionId, signal),
+        ]);
+        const frame = (tree.frameTree as { frame?: { url?: string; urlFragment?: string } })?.frame;
+        const viewport = layout.cssLayoutViewport as { clientWidth: number; clientHeight: number };
+        if (!frame?.url || !viewport) throw Error("target_lost");
+        return {
+          url: frame.url + (frame.urlFragment ?? ""),
+          viewport: { width: viewport.clientWidth, height: viewport.clientHeight },
+        };
+      },
+    };
   }
 
   private async evalJson<T>(sessionId: string, expression: string, signal?: AbortSignal): Promise<T> {
@@ -1485,8 +1644,7 @@ export class HeadlessCdpDriver implements BrowserDriver {
         consoleEntries: [],
         networkEntries: [],
         networkByReqId: new Map(),
-        screencastListeners: new Set(),
-        screencastActive: false,
+        screencastListeners: new Map(),
         consoleSeq: 0,
         networkSeq: 0,
       };
@@ -1815,15 +1973,18 @@ export class HeadlessCdpDriver implements BrowserDriver {
         });
         return;
       }
-      case "wheel":
-        await send("Input.dispatchMouseEvent", {
-          type: "mouseWheel",
-          x: Math.round(action.nx * vw),
-          y: Math.round(action.ny * vh),
-          deltaX: action.deltaX,
-          deltaY: action.deltaY,
-        });
+      case "wheel": {
+        const dispatch = () =>
+          send("Input.dispatchMouseEvent", {
+            type: "mouseWheel",
+            x: Math.round(action.nx * vw),
+            y: Math.round(action.ny * vh),
+            deltaX: action.deltaX,
+            deltaY: action.deltaY,
+          });
+        await (page.screencast ? page.screencast.wheel(dispatch, signal) : dispatch());
         return;
+      }
       case "key_press": {
         const modifiers = cdpModifiersBitmask(action.modifiers);
         const special = CDP_SPECIAL_KEYS[action.key];
@@ -1860,76 +2021,114 @@ export class HeadlessCdpDriver implements BrowserDriver {
 
   async subscribeScreencast(
     sessionId: string,
-    options: { maxWidth?: number; maxHeight?: number; quality?: number },
+    options: { maxWidth?: number; maxHeight?: number; quality?: number; remote?: boolean },
     onFrame: (frame: BrowserScreencastFrame) => boolean | undefined,
     signal?: AbortSignal,
   ): Promise<() => void> {
     const { page, proc } = this.getPageOrThrow(sessionId);
+    signal?.throwIfAborted();
     let hasLiveFrame = false;
     const live = (frame: BrowserScreencastFrame) => {
       hasLiveFrame = true;
       return onFrame(frame);
     };
-    page.screencastListeners.add(live);
-    if (!page.screencastActive) {
-      page.screencastActive = true;
-      // Startup belongs to the shared page, not the first subscriber's signal.
-      page.screencastStart = proc.cdp
-        .send(
+    page.screencastListeners.set(live, options.remote === true);
+    // Startup and motion adaptation belong to the page, not a subscriber's signal.
+    page.screencast ??= headlessScreencast(
+      {
+        maxWidth: Math.max(320, Math.min(1920, options.maxWidth ?? page.viewportWidth ?? 1280)),
+        maxHeight: Math.max(240, Math.min(1200, options.maxHeight ?? page.viewportHeight ?? 900)),
+      },
+      (size) =>
+        proc.cdp.send(
           "Page.startScreencast",
           {
             format: "jpeg",
             quality: Math.max(40, Math.min(92, options.quality ?? 78)),
-            maxWidth: Math.max(320, Math.min(1920, options.maxWidth ?? page.viewportWidth ?? 1280)),
-            maxHeight: Math.max(240, Math.min(1200, options.maxHeight ?? page.viewportHeight ?? 900)),
+            ...size,
             everyNthFrame: 1,
           },
           page.cdpSessionId,
-        )
-        .catch((error) => {
-          page.screencastActive = false;
-          throw error;
-        });
-    }
+        ),
+      () => proc.cdp.send("Page.stopScreencast", {}, page.cdpSessionId),
+    );
+    const cast = page.screencast;
+    cast.setRemoteOnly([...page.screencastListeners.values()].every(Boolean));
     try {
-      await page.screencastStart;
+      await cast.started;
     } catch (error) {
+      if (page.screencast === cast) delete page.screencast;
       page.screencastListeners.delete(live);
       throw error;
     }
-    void this.screenshot(sessionId, { format: "jpeg" }, signal)
-      .then((shot) => {
-        if (!shot.base64 || hasLiveFrame || !page.screencastListeners.has(live)) return;
-        onFrame({
-          dataBase64: shot.base64,
-          mime: shot.mime,
-          width: page.viewportWidth || 1440,
-          height: page.viewportHeight || 900,
-          timestamp: Date.now(),
-        });
-      })
-      .catch(() => {});
+    // Chromium normally delivers an initial frame immediately. A viewer joining a
+    // still page may get no event. Share a single fallback across those viewers.
+    if (!hasLiveFrame && !signal?.aborted && page.screencastListeners.has(live)) {
+      if (!page.screencastSeed) {
+        const capture = new AbortController();
+        const pending = new Set<(frame: BrowserScreencastFrame) => void>();
+        const cancel = () => {
+          clearTimeout(timer);
+          capture.abort();
+          pending.clear();
+          if (page.screencastSeed?.pending === pending) delete page.screencastSeed;
+        };
+        const timer = setTimeout(() => {
+          void this.screenshot(sessionId, { format: "jpeg" }, capture.signal)
+            .then((shot) => {
+              if (capture.signal.aborted || !shot.base64) return;
+              const frame: BrowserScreencastFrame = {
+                dataBase64: shot.base64,
+                jpeg: Buffer.from(shot.base64, "base64"),
+                mime: shot.mime,
+                width: page.viewportWidth || 1440,
+                height: page.viewportHeight || 900,
+                timestamp: Date.now(),
+              };
+              for (const listener of pending) {
+                try {
+                  listener(frame);
+                } catch {
+                  // A closed socket cannot prevent another viewer's initial image.
+                }
+              }
+            })
+            .catch(() => {})
+            .finally(cancel);
+        }, 80);
+        timer.unref();
+        page.screencastSeed = { cancel, pending };
+      }
+      page.screencastSeed.pending.add(live);
+    }
 
-    return () => {
-      page.screencastListeners.delete(live);
-      if (page.screencastListeners.size === 0 && page.screencastActive) {
-        page.screencastActive = false;
-        void proc.cdp.send("Page.stopScreencast", {}, page.cdpSessionId).catch(() => {});
+    const close = () => {
+      signal?.removeEventListener("abort", close);
+      if (!page.screencastListeners.delete(live)) return;
+      const seed = page.screencastSeed;
+      if (seed?.pending.delete(live) && !seed.pending.size) seed.cancel();
+      if (page.screencastListeners.size === 0 && page.screencast === cast) {
+        delete page.screencast;
+        void cast.close();
+      } else if (page.screencast === cast) {
+        cast.setRemoteOnly([...page.screencastListeners.values()].every(Boolean));
       }
     };
+    if (signal?.aborted) close();
+    else signal?.addEventListener("abort", close, { once: true });
+    return close;
   }
 
   async closeSession(sessionId: string): Promise<void> {
     const page = this.pages.get(sessionId);
     if (!page) return;
+    page.screencastSeed?.cancel();
     page.screencastListeners.clear();
     this.pages.delete(sessionId);
     this.pagesByCdpSessionId.delete(page.cdpSessionId);
     const proc = this.browsers.get(page.profileId);
     if (proc) {
-      if (page.screencastActive) {
-        await proc.cdp.send("Page.stopScreencast", {}, page.cdpSessionId).catch(() => {});
-      }
+      await page.screencast?.close();
       await proc.cdp.send("Target.closeTarget", { targetId: page.targetId }).catch(() => {});
       const hasRemaining = [...this.pages.values()].some((p) => p.profileId === page.profileId);
       if (!hasRemaining) {
@@ -1982,6 +2181,10 @@ export class HeadlessCdpDriver implements BrowserDriver {
     const inflight = [...this.launching.values()];
     if (inflight.length > 0) {
       await Promise.allSettled(inflight);
+    }
+    for (const page of this.pages.values()) {
+      page.screencastSeed?.cancel();
+      void page.screencast?.close();
     }
     this.pages.clear();
     this.pagesByCdpSessionId.clear();

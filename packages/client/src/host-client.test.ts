@@ -1,11 +1,41 @@
-import type { InviteRequest, Receipt } from "@ramulus/core";
+import { sha256 } from "@noble/hashes/sha2.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import {
+  AccountVaultRoutes,
+  accountWriteReceiptPayload,
+  type InviteRequest,
+  RECEIPT_MATCH_HEADER,
+  type Receipt,
+  UsageRoutes,
+  VOICE_ACCEPT_HEADER,
+  VOICE_CATALOG_ACCEPT,
+  VOICE_CLOUD_STT_ACCEPT,
+  VOICE_KOKORO_ACCEPT,
+  VOICE_VOCABULARY_ACCEPT,
+} from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { CommandOutcomeUnknownError, createHostClient, HostRequestError } from "./host-client.ts";
+import {
+  type AccountReviewReference,
+  accountReviewDigest,
+  CommandOutcomeUnknownError,
+  captureAssetCreation,
+  createHostClient,
+  HostRequestError,
+  type LoginActionReference,
+  LoginNotAppliedError,
+  newAccountCommandId,
+  newCommandId,
+  observeAssetCreation,
+  type PoolCreateReference,
+  trackLibraryImport,
+} from "./host-client.ts";
 import { createHostStore } from "./store.ts";
 
 const receipt: Receipt = { commandId: "c-original", status: "accepted", result: null, error: null, at: 1 };
 const input = { name: "Example" };
 const clientFor = (fetch: typeof globalThis.fetch) => createHostClient({ baseUrl: "http://host", fetch });
+const expectedWriteDigest = (path: string, body: string) =>
+  bytesToHex(sha256(new TextEncoder().encode(accountWriteReceiptPayload("POST", path, undefined, body))));
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -87,6 +117,1275 @@ it("never retries sparse creation as a full checkout on an older Host", async ()
   expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-sparse");
   await expect(client.command("worktree.create", create, receipt.commandId)).resolves.toEqual(receipt);
   expect(String(fetch.mock.calls[1]?.[0])).toBe("http://host/api/commands");
+});
+
+it("opts into the Apple inventory while accepting an older Host response", async () => {
+  const legacy = { instance: "old", devices: [], issues: [] };
+  const current = {
+    ...legacy,
+    apple: { discovery: "available", runtimes: [] },
+    devices: [
+      {
+        kind: "apple",
+        id: "apple:test",
+        name: "Test",
+        detail: "iOS",
+        state: "ready",
+        apple: { family: "iPhone", capture: false },
+      },
+    ],
+  };
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json(legacy))
+    .mockResolvedValueOnce(Response.json(current));
+  const devices = clientFor(fetch).nativeDevices!;
+  expect(await devices.list()).toEqual(legacy);
+  expect(await devices.list()).toEqual(current);
+  expect(String(fetch.mock.calls[0]?.[0])).toContain("/native/devices?apple=1");
+});
+
+it("recovers attribution from the original receipt and records only new workspaces and imported entries", async () => {
+  const request = vi.fn(async () => Response.json({ ...receipt, result: { entryId: "lib-example" } }));
+  request.mockRejectedValueOnce(new Error("lost response"));
+  const client = clientFor(request);
+  const commit = vi.fn(async (_kind: string, _id: string) => {});
+  const stop = observeAssetCreation(client, () => commit);
+  const body = { resource: { kind: "instruction" as const, name: "Example", text: "Test", order: 0 } };
+  await expect(client.command("library.add", body, receipt.commandId)).rejects.toThrow();
+  expect(commit).not.toHaveBeenCalled();
+  await client.getReceipt!(receipt.commandId);
+  await client.getReceipt!(receipt.commandId);
+  await captureAssetCreation(client, "workspace.addBatch")!({
+    ...receipt,
+    result: { createdWorkspaceIds: "workspace-a,workspace-b", skippedAlreadyRegistered: "workspace-c" },
+  });
+  await trackLibraryImport(client, "host", async () => ({ imported: [{ entryId: "entry" }], skipped: ["existing"] }));
+  await trackLibraryImport(client, "host", async () => ({ installed: [{ entryId: "skill" }], skipped: ["existing"] }));
+  expect(commit.mock.calls.map(([kind, id]) => [kind, id])).toEqual([
+    ["library.add", "lib-example"],
+    ["workspace.create", "workspace-a"],
+    ["workspace.create", "workspace-b"],
+    ["library.add", "entry"],
+    ["library.add", "skill"],
+  ]);
+  stop();
+});
+
+it("attributes a new asset only to its initiating client and a matching accepted receipt", async () => {
+  const body = { resource: { kind: "instruction" as const, name: "Test", text: "Example", order: 0 } };
+  const accepted = { ...receipt, result: { entryId: "lib-example" } };
+  const request = vi.fn(async () => Response.json(accepted));
+  const client = clientFor(request);
+  const commit = vi.fn(async () => {});
+  const stop = observeAssetCreation(client, () => commit);
+  await clientFor(request).command("library.add", body, receipt.commandId);
+  expect(commit).not.toHaveBeenCalled();
+  request.mockResolvedValueOnce(Response.json({ ...accepted, commandId: "other" }));
+  await expect(client.command("library.add", body, receipt.commandId)).rejects.toThrow();
+  expect(commit).not.toHaveBeenCalled();
+  commit.mockRejectedValueOnce(new Error("local storage unavailable"));
+  expect(await client.command("library.add", body, receipt.commandId)).toEqual(accepted);
+  expect(commit).toHaveBeenCalledWith("library.add", "lib-example");
+  stop();
+  await client.command("library.add", body, receipt.commandId);
+  expect(commit).toHaveBeenCalledTimes(1);
+});
+
+it.each(["generic", "dedicated", "default"] as const)(
+  "retains the exact %s review command ID for dispatch, unknown outcomes and receipt-only recovery",
+  async (kind) => {
+    const id = kind === "generic" ? newCommandId() : kind === "dedicated" ? newAccountCommandId() : undefined;
+    const input = { action: "unbind" as const, id: "binding", version: "a".repeat(64), expectedRevision: 42 };
+    const writes: URL[] = [];
+    const reads: string[] = [];
+    const bodies: unknown[] = [];
+    const bindings = createHostClient({
+      baseUrl: "http://127.0.0.1:4321",
+      token: "test",
+      fetch: async (url, init) => {
+        const request = new URL(String(url));
+        if (init?.method === "POST") {
+          writes.push(request);
+          bodies.push(JSON.parse(String(init.body)));
+          throw new TypeError("lost");
+        }
+        reads.push(request.pathname);
+        return Response.json({ error: { code: "receipt_not_found", message: "Missing" } }, { status: 404 });
+      },
+    }).bindings!;
+    const error = await bindings.review!(input, undefined, id).catch((cause: unknown) => cause);
+    expect(error).toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.pathname).toBe(AccountVaultRoutes.accountChange);
+    const sent = writes[0]!.searchParams.get("commandId")!;
+    expect(sent).toEqual(id ?? expect.stringMatching(/^account-c-[\da-f-]{32,36}$/));
+    expect(error).toMatchObject({ commandId: sent });
+    expect(bodies).toEqual([{ ...input, reviewProtocol: 1 }]);
+    await expect(bindings.recoverReview!(sent, input)).rejects.toMatchObject({ commandId: sent });
+    expect(reads).toEqual([`/api/receipts/${sent}`, `/api/receipts/${sent}`]);
+    expect(writes).toHaveLength(1);
+  },
+);
+
+it.each(["bind", "updatePool", "removePool"] as const)(
+  "checks a redacted %s receipt after reopening using GET alone",
+  async (action) => {
+    const commandId = newAccountCommandId();
+    const scope = { kind: "executor_default" } as const;
+    const version = "a".repeat(64);
+    const input =
+      action === "bind"
+        ? {
+            action,
+            version,
+            input: {
+              executor: "codex",
+              scope,
+              target: { kind: "native_account" as const, accountId: "native-private" },
+            },
+          }
+        : action === "removePool"
+          ? { action, version, id: "pool" }
+          : { action, version, id: "pool", input: { name: "Private name" } };
+    const digest = await accountReviewDigest(input);
+    const authority = { hostId: "host-a", dataEpoch: "epoch-1" };
+    const reference: AccountReviewReference = {
+      ...authority,
+      executor: "codex",
+      version,
+      digest,
+      ...(action === "bind" ? { action, scope } : { action, poolId: "pool" }),
+    };
+    const impact = {
+      action,
+      executor: "codex",
+      reviewProtocol: 1,
+      status: "applied",
+      version,
+      poolId: action === "bind" ? null : "pool",
+      binding: action === "bind" ? { scope } : null,
+    };
+    let change: Record<string, unknown> = {};
+    const calls: string[] = [];
+    const bindings = clientFor(async (url, init) => {
+      calls.push(`${init?.method ?? "GET"} ${new URL(String(url)).pathname}`);
+      return Response.json({
+        ...receipt,
+        commandId,
+        requestMatched: true,
+        result: { ...authority, reviewDigest: digest, accountImpact: JSON.stringify({ ...impact, ...change }) },
+      });
+    }).bindings!;
+    await expect(bindings.confirmReview!(commandId, reference)).resolves.toBeUndefined();
+    for (const mismatch of [
+      { hostId: "host-b" },
+      { dataEpoch: "epoch-2" },
+      { digest: "b".repeat(64) },
+      { version: "f".repeat(64) },
+      { executor: "other" },
+    ]) {
+      await expect(bindings.confirmReview!(commandId, { ...reference, ...mismatch })).rejects.toMatchObject({
+        commandId,
+      });
+    }
+    for (const overrides of [
+      { status: "preview" },
+      { action: "unbind" },
+      { reviewProtocol: 0 },
+      action === "bind" ? { binding: { scope: { kind: "project", projectId: "other" } } } : { poolId: "other" },
+    ]) {
+      change = overrides;
+      await expect(bindings.confirmReview!(commandId, reference)).rejects.toMatchObject({ commandId });
+    }
+    expect(calls).toEqual(Array(10).fill(`GET /api/receipts/${commandId}`));
+  },
+);
+
+it("recovers an interrupted launch-only patch with the original account receipt and revision", async () => {
+  const patch = {
+    executor: "codex",
+    scope: { kind: "executor_default" as const },
+    expectedRevision: 17,
+    envPatch: { HTTP_PROXY: null, HTTPS_PROXY: "next" },
+  };
+  const saved = {
+    executor: patch.executor,
+    scope: patch.scope,
+    id: "bind",
+    updatedAt: 18,
+    target: { kind: "native_default" },
+    inheritAuth: true,
+    customBinary: "/synthetic/bin",
+    envOverrides: { EXTRA: "keep", HTTPS_PROXY: "next" },
+  };
+  const calls: string[] = [];
+  const bodies: unknown[] = [];
+  let commandId = "";
+  const bindings = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (url, init) => {
+      const request = new URL(String(url));
+      calls.push(request.pathname);
+      if (init?.method === "POST") {
+        commandId = request.searchParams.get("commandId")!;
+        bodies.push(JSON.parse(String(init.body)));
+        throw new TypeError("lost");
+      }
+      return request.pathname === AccountVaultRoutes.bindings
+        ? Response.json([saved])
+        : Response.json({
+            ...receipt,
+            commandId,
+            requestMatched: true,
+            result: { bindingId: saved.id, revision: String(saved.updatedAt) },
+          });
+    },
+  }).bindings!;
+  await expect(bindings.updateLaunch!(patch)).resolves.toEqual(saved);
+  expect(bodies).toEqual([patch]);
+  expect(commandId).toMatch(/^account-c-/);
+  expect(calls).toEqual([AccountVaultRoutes.bindingLaunch, `/api/receipts/${commandId}`, AccountVaultRoutes.bindings]);
+});
+
+it("joins concurrent ordinary quota reads without sharing grants, refreshes or cancellation", async () => {
+  const fetcher = vi.fn(async () => Response.json([]));
+  const one = clientFor(fetcher);
+  const two = clientFor(fetcher);
+  const signal = new AbortController().signal;
+  await Promise.all([one.getUsageQuotas!(), one.getUsageQuotas!(), one.getUsageQuotas!(signal), two.getUsageQuotas!()]);
+  expect(fetcher).toHaveBeenCalledTimes(2);
+  await Promise.all([one.getUsageQuotas!(), one.getUsageQuotas!(undefined, true), one.getUsageQuotas!()]);
+  expect(fetcher).toHaveBeenCalledTimes(5);
+  const before = one.getUsageQuotas!();
+  one.clearConditionalCaches!();
+  await Promise.all([before, one.getUsageQuotas!()]);
+  expect(fetcher).toHaveBeenCalledTimes(7);
+});
+
+it("accepts only bounded redacted binding review differences and never resends a rejection", async () => {
+  const row = { field: "httpProxy", before: "unset", current: "set" };
+  const detail = { kind: "binding_review_conflict", reason: "version", baseline: "preview", changes: [row] };
+  for (const candidate of [
+    detail,
+    { ...detail, changes: [{ ...row, current: "synthetic-value" }] },
+    { ...detail, changes: [row, row] },
+    { ...detail, changes: [{ ...row, extra: "synthetic-value" }] },
+    { ...detail, baseline: "unknown" },
+    { ...detail, baseline: "revision" },
+    { ...detail, extra: "synthetic-value" },
+  ]) {
+    const send = vi.fn(async () =>
+      Response.json(
+        {
+          error: {
+            code: "command_conflict",
+            message: "synthetic-value",
+            detail: candidate,
+            nextAction: "synthetic-value",
+          },
+        },
+        { status: 409 },
+      ),
+    );
+    const client = createHostClient({ baseUrl: "http://127.0.0.1:4321", token: "test", fetch: send });
+    const review = client.bindings!.review!;
+    const failure = await review({ action: "unbind", id: "binding", version: "b".repeat(64) }).catch(
+      (error: unknown) => error,
+    );
+    expect(failure).toBeInstanceOf(HostRequestError);
+    expect(failure).toMatchObject({
+      status: 409,
+      code: "command_conflict",
+      detail: candidate === detail ? detail : undefined,
+    });
+    expect(JSON.stringify(failure)).not.toContain("synthetic-value");
+    expect(String(failure)).not.toContain("synthetic-value");
+    expect(send).toHaveBeenCalledOnce();
+  }
+});
+
+it("shares quota reads across binding resolution and preview, then detaches them on apply", async () => {
+  const pending: ((response: Response) => void)[] = [];
+  const version = "a".repeat(64);
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (url, init) => {
+      const { pathname, searchParams } = new URL(String(url));
+      if (pathname === UsageRoutes.quotas && (init?.method ?? "GET") === "GET")
+        return new Promise<Response>((resolve) => pending.push(resolve));
+      if (pathname !== AccountVaultRoutes.accountChange || init?.method !== "POST")
+        throw new Error("Unexpected request");
+      const { action } = JSON.parse(String(init.body));
+      return Response.json({
+        reviewProtocol: 1,
+        action,
+        executor: "codex",
+        status: action === "resolve" ? "resolved" : searchParams.has("commandId") ? "applied" : "preview",
+        version: action === "resolve" ? null : version,
+        binding: null,
+        inherited: null,
+        poolId: null,
+        affectedBindings: [],
+        affectedWorkspaces: [],
+        affectedSessions: [],
+        leasedSessions: [],
+      });
+    },
+  });
+  const signal = new AbortController().signal;
+  const get = client.getUsageQuotas!;
+  const review = client.bindings!.review!;
+  const first = get(signal);
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  const resolution = await review({ action: "resolve", executor: "codex", workspaceId: "w1" }, signal);
+  expect(resolution.status).toBe("resolved");
+  const joined = get(signal);
+  expect(pending).toHaveLength(1);
+  expect(joined).toBe(first);
+
+  const change = { action: "unbind" as const, id: "binding", expectedRevision: 42 };
+  const preview = await review(change, signal);
+  expect(get(signal)).toBe(first);
+  await review({ ...change, version: preview.version! }, signal);
+  const current = get(signal);
+  expect(current).not.toBe(first);
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  pending[0]!(Response.json([]));
+  await first;
+  expect(get(signal)).toBe(current);
+  expect(pending).toHaveLength(2);
+  pending[1]!(Response.json([]));
+  await current;
+});
+
+it("keeps quota reads across profile discovery and rejected previews until access is lost", async () => {
+  const pending: ((response: Response) => void)[] = [];
+  let status = 409;
+  const client = clientFor(async (url) => {
+    const { pathname } = new URL(String(url));
+    if (pathname === UsageRoutes.quotas) return new Promise<Response>((resolve) => pending.push(resolve));
+    if (pathname === AccountVaultRoutes.profileDiscover) return Response.json({ candidates: [], scannedAt: 1 });
+    if (pathname === AccountVaultRoutes.profileImportPreview) return Response.json({}, { status });
+    throw new Error("Unexpected request");
+  });
+  const signal = new AbortController().signal;
+  const first = client.getUsageQuotas!(signal);
+  await client.profiles!.discover(signal);
+  const preview = () => client.profiles!.previewImport({ kind: "discovered", candidateId: "source" }, signal);
+  await expect(preview()).rejects.toMatchObject({ status: 409 });
+  expect(client.getUsageQuotas!(signal)).toBe(first);
+  status = 401;
+  await expect(preview()).rejects.toMatchObject({ status: 401 });
+  const next = client.getUsageQuotas!(signal);
+  await vi.waitFor(() => expect(pending).toHaveLength(2));
+  for (const finish of pending) finish(Response.json([]));
+  await Promise.all([first, next]);
+});
+
+it("keeps ordinary quota reads joined until settlement and retires only the matching flight", async () => {
+  const pending: ((response: Response) => void)[] = [];
+  const get = clientFor(() => new Promise<Response>((resolve) => pending.push(resolve))).getUsageQuotas!;
+  const signal = new AbortController().signal;
+  const first = get();
+  await vi.waitFor(() => expect(pending).toHaveLength(1));
+  const joined = get(signal);
+  expect(get()).toBe(first);
+  expect(get(signal)).toBe(joined);
+  expect(pending).toHaveLength(1);
+  const refresh = get(undefined, true);
+  const later = get();
+  await vi.waitFor(() => expect(pending).toHaveLength(3));
+  for (const finish of pending.slice(0, 2)) finish(Response.json([]));
+  await Promise.all([first, joined, refresh]);
+  expect(get()).toBe(later);
+  expect(pending).toHaveLength(3);
+  pending[2]!(Response.json({}, { status: 403 }));
+  await expect(later).rejects.toMatchObject({ status: 403 });
+  const retry = get();
+  await vi.waitFor(() => expect(pending).toHaveLength(4));
+  pending[3]!(Response.json([]));
+  await expect(retry).resolves.toEqual([]);
+});
+
+it.each(["quota", "summary"] as const)(
+  "joins ordinary %s reads and cancels only after the last observer leaves",
+  async (kind) => {
+    const calls: { signal: AbortSignal | null | undefined; done: (response: Response) => void }[] = [];
+    const client = clientFor(
+      (_url, init) => new Promise<Response>((done) => calls.push({ signal: init?.signal, done })),
+    );
+    const get = (signal?: AbortSignal) =>
+      kind === "quota" ? client.getUsageQuotas!(signal) : client.getUsageSummary!("30d", signal);
+    const a = new AbortController();
+    const b = new AbortController();
+    const one = get(a.signal);
+    const two = get(b.signal);
+    await vi.waitFor(() => expect(calls).toHaveLength(1));
+    a.abort();
+    await expect(one).rejects.toMatchObject({ name: "AbortError" });
+    expect(calls[0]?.signal?.aborted).toBe(false);
+    expect(get(b.signal)).toBe(two);
+    await expect(get(a.signal)).rejects.toMatchObject({ name: "AbortError" });
+    expect(calls).toHaveLength(1);
+    b.abort();
+    await expect(two).rejects.toMatchObject({ name: "AbortError" });
+    expect(calls[0]?.signal?.aborted).toBe(true);
+    calls[0]!.done(Response.json([]));
+    const retry = get();
+    await vi.waitFor(() => expect(calls).toHaveLength(2));
+    if (kind === "quota") {
+      calls[1]!.done(Response.json([]));
+      await expect(retry).resolves.toEqual([]);
+    } else {
+      const distinct = client.getUsageSummary!({ range: "30d", includeQuotas: false });
+      await vi.waitFor(() => expect(calls).toHaveLength(3));
+      for (const call of calls.slice(1)) call.done(Response.json({}, { status: 403 }));
+      const results = await Promise.allSettled([retry, distinct]);
+      expect(results.map((value) => value.status)).toEqual(["rejected", "rejected"]);
+    }
+  },
+);
+
+it("requires the operation-specific login capability before sending a secret or native mutation", async () => {
+  let available: boolean | undefined;
+  const writes: unknown[] = [];
+  const client = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (_url, init) => {
+      if (init?.method === "POST") {
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ ok: true });
+      }
+      return Response.json({
+        executors: [
+          {
+            id: "codex",
+            accountRoutingVersion: 1,
+            ...(available !== undefined ? { accountLifecycle: { targetedLogin: available } } : {}),
+          },
+        ],
+      });
+    },
+  });
+  const auth = client.agentAuth!;
+  for (const value of [undefined, false]) {
+    available = value;
+    await expect(
+      auth.start({ executor: "codex", methodId: "api_key", inputs: { apiKey: "synthetic" } }),
+    ).rejects.toMatchObject({ code: "unsupported" });
+    await expect(auth.switchAccount("codex", { accountId: "second" })).rejects.toMatchObject({ code: "unsupported" });
+    await expect(auth.logout("codex", "openai", "first", "work")).rejects.toMatchObject({ code: "unsupported" });
+  }
+  expect(writes).toHaveLength(0);
+  available = true;
+  const review = {
+    activeAccountId: "first",
+    activeProvider: "openai",
+    expectedBindingRevision: 12,
+    expectedProfileRevision: "config",
+    organizationId: null,
+    workspaceAccountId: "team",
+  };
+  await expect(auth.logout("codex", "openai", "first", "work", review)).resolves.toMatchObject({
+    ok: false,
+    readback: "unknown",
+  });
+  expect(writes).toEqual([{ provider: "openai", accountId: "first", profileId: "work", review }]);
+});
+
+it("guards profile overwrites on the target executor and forwards only the reviewed version", async () => {
+  const profile = {
+    id: "work",
+    executor: "codex",
+    mode: "managed",
+    name: "Work",
+    directory: "/work",
+    clonedFromDefault: false,
+    createdAt: 1,
+    updatedAt: 2,
+    configRevision: "r1",
+  };
+  const writes: unknown[] = [];
+  let supported = false;
+  let reads = 0;
+  const profiles = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (_url, init) => {
+      if (init?.method === "POST") {
+        writes.push(JSON.parse(String(init.body)));
+        return Response.json({ profile, probe: { state: "unknown", account: null }, updatedExisting: true });
+      }
+      reads++;
+      return Response.json({
+        executors: [
+          { id: "codex", accountLifecycle: { targetedLogin: supported } },
+          { id: "claude", accountLifecycle: { targetedLogin: true } },
+        ],
+        agentProfiles: [profile],
+      });
+    },
+  }).profiles!;
+  const fresh = {
+    kind: "payload",
+    executor: "codex",
+    format: "auto",
+    rawPayload: "synthetic",
+    forceOverwrite: false,
+    cloneBaseConfig: true,
+    skipProbe: true,
+  } as const;
+  await profiles.import(fresh);
+  expect(reads).toBe(0);
+  const overwriteVersion = "a".repeat(64);
+  const payload = { ...fresh, targetProfileId: "work", overwriteVersion };
+  const discovered = {
+    kind: "discovered",
+    candidateId: "source",
+    targetProfileId: "work",
+    overwriteVersion,
+    allowKeychainRead: false,
+    forceOverwrite: true,
+    cloneBaseConfig: false,
+    skipProbe: true,
+  } as const;
+  await expect(profiles.previewImport(payload)).rejects.toMatchObject({ code: "unsupported" });
+  await expect(profiles.import(payload)).rejects.toMatchObject({ code: "unsupported" });
+  await expect(profiles.import(discovered)).rejects.toMatchObject({ code: "unsupported" });
+  supported = true;
+  await expect(profiles.import({ ...fresh, overwriteVersion })).rejects.toMatchObject({ status: 400 });
+  await expect(profiles.import({ ...fresh, targetProfileId: "work", forceOverwrite: true })).rejects.toMatchObject({
+    code: "profile_changed",
+  });
+  await expect(profiles.import({ ...payload, executor: "claude" })).rejects.toMatchObject({ code: "profile_changed" });
+  await expect(profiles.import({ ...payload, targetProfileId: "removed" })).rejects.toMatchObject({ status: 409 });
+  expect(writes).toEqual([fresh]);
+  await profiles.import(payload);
+  await profiles.import(discovered);
+  expect(writes).toEqual([fresh, payload, discovered]);
+});
+
+describe("recovering a registered pool creation", () => {
+  const headers = { "x-ramulus-host-id": "owner", "x-ramulus-data-epoch": "one" };
+  const snapshot = (supported = true) =>
+    Response.json({ executors: [{ id: "codex", accountLifecycle: { poolCreateReceipt: supported } }] }, { headers });
+  const input = () => ({
+    name: "PRIVATE-name",
+    executor: "codex",
+    members: [{ target: { kind: "isolated_profile" as const, profileId: "PRIVATE-profile" } }],
+  });
+  const result = { poolId: "created", revision: "initial" };
+
+  it.each(["lost", "outcome_unknown"])("registers before POST and confirms %s by GET only", async (failure) => {
+    const data = input();
+    const commandId = newAccountCommandId();
+    const steps: string[] = [];
+    const writes: { path: string; body: unknown }[] = [];
+    let saved: PoolCreateReference | undefined;
+    const body = JSON.stringify(data);
+    const client = clientFor(async (url, init) => {
+      if (init?.method !== "POST") {
+        steps.push("snapshot");
+        return snapshot();
+      }
+      const path = new URL(String(url));
+      steps.push(path.searchParams.get("commandId")!);
+      writes.push({ path: path.pathname, body: init.body });
+      if (failure === "lost") throw new TypeError("lost");
+      return Response.json({ error: { code: failure, message: "pending" } }, { status: 409, headers });
+    });
+    const write = client.pools!.create(data, commandId, {
+      register: async (ref) => {
+        saved = structuredClone(ref);
+        steps.push("registered");
+        data.name = "edited";
+      },
+    });
+    await expect(write).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(steps).toEqual(["snapshot", "registered", commandId]);
+    expect(writes).toEqual([{ path: AccountVaultRoutes.pools, body }]);
+    const digest = expectedWriteDigest(AccountVaultRoutes.pools, body);
+    expect(saved).toEqual({ commandId, hostId: "owner", dataEpoch: "one", grantId: null, executor: "codex", digest });
+    const reopened = clientFor(async (url, init) => {
+      steps.push(init?.method ?? "GET");
+      expect(String(url)).toContain(`/receipts/${commandId}`);
+      expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toBe(`v1.${digest}`);
+      return Response.json({ ...receipt, commandId, result, requestMatched: true }, { headers });
+    });
+    await expect(reopened.pools!.confirmCreate!(saved!)).resolves.toEqual(result);
+    expect(steps).toEqual(["snapshot", "registered", commandId, "GET"]);
+  });
+
+  it.each(["legacy", "storage", "retired"])("prevents dispatch on %s without downgrading", async (kind) => {
+    const methods: string[] = [];
+    const client = clientFor(async (_url, init) => {
+      methods.push(init?.method ?? "GET");
+      return snapshot(kind !== "legacy");
+    });
+    let current = true;
+    const register = vi.fn(async () => {
+      if (kind === "storage") throw new Error("unavailable");
+      current = false;
+    });
+    await expect(
+      client.pools!.create(input(), newAccountCommandId(), { register, isCurrent: () => current }),
+    ).rejects.toThrow();
+    expect(register).toHaveBeenCalledTimes(kind === "legacy" ? 0 : 1);
+    expect(methods).toEqual(["GET"]);
+  });
+
+  it.each(["unmatched", "id", "host", "epoch", "grant", "pending", "pool", "revision", "executor"])(
+    "never confirms a creation on missing or conflicting proof (%s)",
+    async (kind) => {
+      const commandId = newAccountCommandId();
+      const grant = { id: "original" };
+      const reads: string[] = [];
+      const client = createHostClient({
+        baseUrl: "http://host",
+        device: { token: "synthetic", hostId: "owner", dataEpoch: "one", grant },
+        fetch: async (_url, init) => {
+          reads.push(init?.method ?? "GET");
+          if (kind === "grant") grant.id = "different";
+          return Response.json(
+            {
+              ...receipt,
+              commandId: kind === "id" ? "other" : commandId,
+              requestMatched: kind !== "unmatched",
+              status: kind === "pending" ? "rejected" : "accepted",
+              result: {
+                poolId: kind === "pool" ? "" : result.poolId,
+                revision: kind === "revision" ? "" : result.revision,
+                ...(kind === "executor" && { executor: "different" }),
+              },
+            },
+            {
+              headers: {
+                ...headers,
+                ...(kind === "host" && { "x-ramulus-host-id": "another" }),
+                ...(kind === "epoch" && { "x-ramulus-data-epoch": "two" }),
+              },
+            },
+          );
+        },
+      });
+      const ref = { commandId, hostId: "owner", dataEpoch: "one", executor: "codex", digest: "a".repeat(64) };
+      await expect(client.pools!.confirmCreate!({ ...ref, grantId: "other" })).rejects.toBeInstanceOf(
+        CommandOutcomeUnknownError,
+      );
+      expect(reads).toEqual([]);
+      await expect(client.pools!.confirmCreate!({ ...ref, grantId: "original" })).rejects.toBeInstanceOf(
+        CommandOutcomeUnknownError,
+      );
+      expect(reads).toEqual(["GET"]);
+    },
+  );
+});
+
+describe("recovering a targeted login after restart", () => {
+  const headers = { "x-ramulus-host-id": "local", "x-ramulus-data-epoch": "original" };
+  const snapshot = () =>
+    Response.json(
+      { executors: [{ id: "codex", accountLifecycle: { targetedLogin: true, loginReceipt: true } }] },
+      { headers },
+    );
+  it.each([false, true])(
+    "refuses legacy targeted login without receipt negotiation, explicit ID %s",
+    async (explicit) => {
+      const methods: string[] = [];
+      const register = vi.fn();
+      const client = clientFor(async (_url, init) => {
+        methods.push(init?.method ?? "GET");
+        return Response.json(
+          {
+            executors: [
+              { id: "codex", accountLifecycle: { targetedLogin: true } },
+              { id: "other", accountLifecycle: { targetedLogin: true, loginReceipt: true } },
+            ],
+          },
+          { headers },
+        );
+      });
+      await expect(
+        client.agentAuth!.logout(
+          "codex",
+          "openai",
+          null,
+          null,
+          undefined,
+          explicit ? { commandId: newAccountCommandId() } : { register },
+        ),
+      ).rejects.toMatchObject({ code: "unsupported" });
+      expect(register).not.toHaveBeenCalled();
+      expect(methods).toEqual(["GET"]);
+    },
+  );
+  it("does not dispatch with a retired browser partition after registration", async () => {
+    const requests: string[] = [];
+    const client = clientFor(async (_url, init) => {
+      requests.push(init?.method ?? "GET");
+      return snapshot();
+    });
+    let current = true;
+    await expect(
+      client.agentAuth!.logout("codex", "openai", null, null, undefined, {
+        register: async () => {
+          current = false;
+        },
+        isCurrent: () => current,
+      }),
+    ).rejects.toMatchObject({ code: "account_changed" });
+    expect(requests).toEqual(["GET"]);
+  });
+  it("registers only a digest of frozen bytes before dispatch and confirms by GET alone", async () => {
+    const commandId = newAccountCommandId();
+    const payload = { accountId: "original-account", provider: "openai" };
+    let saved: LoginActionReference | undefined;
+    const requests: string[] = [];
+    const client = clientFor(async (url, init) => {
+      const path = new URL(String(url));
+      if (init?.method === "POST") {
+        requests.push("write");
+        expect(path.searchParams.get("commandId")).toBe(commandId);
+        expect(JSON.parse(String(init.body))).toEqual({ accountId: "original-account", provider: "openai" });
+        expect(saved?.digest).toBe(expectedWriteDigest(path.pathname, String(init.body)));
+        throw new TypeError("lost");
+      }
+      if (path.pathname.includes("/receipts/")) {
+        requests.push("lost");
+        return Response.json({ error: { code: "receipt_not_found", message: "missing" } }, { status: 404, headers });
+      }
+      return snapshot();
+    });
+    await expect(
+      client.agentAuth!.switchAccount("codex", payload, {
+        commandId,
+        register: async (ref) => {
+          saved = structuredClone(ref);
+          payload.accountId = "edited";
+          requests.push("registered");
+        },
+      }),
+    ).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(requests).toEqual(["registered", "write", "lost"]);
+    expect(JSON.stringify(saved)).not.toContain("original-account");
+    const reads: string[] = [];
+    const next = clientFor(async (url, init) => {
+      reads.push(init?.method ?? "GET");
+      expect(String(url)).toContain(`/receipts/${commandId}`);
+      expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toBe(`v1.${saved?.digest}`);
+      return Response.json(
+        { ...receipt, commandId, requestMatched: true, result: { executor: "codex", readback: "observed" } },
+        { headers },
+      );
+    });
+    await expect(next.agentAuth!.confirmLogin!(saved!)).resolves.toEqual({ ok: true, readback: "observed" });
+    await expect(next.agentAuth!.confirmLogin!({ ...saved!, grantId: "other" })).rejects.toBeInstanceOf(
+      CommandOutcomeUnknownError,
+    );
+    expect(reads).toEqual(["GET"]);
+  });
+  const loginReference = (): LoginActionReference => ({
+    commandId: newAccountCommandId(),
+    hostId: "local",
+    dataEpoch: "original",
+    executor: "codex",
+    digest: "a".repeat(64),
+  });
+  const rejection = (commandId: string, code: string) => ({
+    ...receipt,
+    commandId,
+    requestMatched: true,
+    status: "rejected",
+    error: { code, message: "PRIVATE-host-message" },
+  });
+  it.each([
+    "account_changed",
+    "binding_changed",
+    "profile_changed",
+    "bad_request",
+    "not_found",
+    "unsupported",
+    "forbidden",
+  ])("confirms a matched pre-dispatch rejection for %s by GET alone", async (reason) => {
+    const ref = loginReference();
+    const reads: string[] = [];
+    const client = clientFor(async (url, init) => {
+      reads.push(init?.method ?? "GET");
+      expect(String(url)).toContain(`/receipts/${ref.commandId}`);
+      expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toBe(`v1.${ref.digest}`);
+      return Response.json(rejection(ref.commandId, reason), { headers });
+    });
+    const read = client.agentAuth!.confirmLogin!(ref);
+    await expect(read).rejects.toBeInstanceOf(LoginNotAppliedError);
+    await expect(read).rejects.toBeInstanceOf(HostRequestError);
+    await expect(read).rejects.toMatchObject({
+      status: 409,
+      code: "login_not_applied",
+      commandId: ref.commandId,
+      reason,
+    });
+    await expect(read).rejects.not.toThrow("PRIVATE");
+    expect(reads).toEqual(["GET"]);
+  });
+  it.each([
+    { requestMatched: false },
+    { commandId: "other" },
+    { result: { executor: "other" } },
+    { error: null },
+    { error: { code: "outcome_unknown", message: "pending" } },
+    { error: { code: "login_not_applied", message: "unrecognized" } },
+  ])("keeps an unverified or inconclusive rejection unknown for %j", async (patch) => {
+    const ref = loginReference();
+    const client = clientFor(async () =>
+      Response.json({ ...rejection(ref.commandId, "account_changed"), ...patch }, { headers }),
+    );
+    await expect(client.agentAuth!.confirmLogin!(ref)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+  });
+  it("rechecks the device grant before confirming a rejection", async () => {
+    const ref = { ...loginReference(), grantId: "original-grant" };
+    const grant = { id: ref.grantId };
+    const client = createHostClient({
+      baseUrl: "http://host",
+      device: { token: "synthetic", hostId: ref.hostId, dataEpoch: ref.dataEpoch, grant },
+      fetch: async () => {
+        grant.id = "replacement-grant";
+        return Response.json(rejection(ref.commandId, "forbidden"), { headers });
+      },
+    });
+    await expect(client.agentAuth!.confirmLogin!(ref)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    expect(grant.id).toBe("replacement-grant");
+  });
+  it.each(["account_changed", "login_not_applied", "thrown instance"])(
+    "keeps a lookup failure unknown even when the transport returns %s",
+    async (code) => {
+      const ref = loginReference();
+      const client = clientFor(async () => {
+        if (code === "thrown instance") throw new LoginNotAppliedError(ref.commandId, "account_changed");
+        return Response.json(rejection(ref.commandId, code), { status: 409, headers });
+      });
+      await expect(client.agentAuth!.confirmLogin!(ref)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    },
+  );
+  it("does not dispatch after registration fails or a different epoch takes over", async () => {
+    const writes: string[] = [];
+    let replaced = false;
+    const client = clientFor(async (url, init) => {
+      if (init?.method === "POST") writes.push(String(url));
+      return replaced
+        ? Response.json({ executors: [] }, { headers: { ...headers, "x-ramulus-data-epoch": "new" } })
+        : snapshot();
+    });
+    const run = (register: () => Promise<void>) =>
+      client.agentAuth!.logout("codex", "openai", "user", null, undefined, { register });
+    await expect(
+      run(async () => {
+        throw Error("storage failed");
+      }),
+    ).rejects.toThrow("storage failed");
+    await expect(
+      run(async () => {
+        replaced = true;
+        await client.snapshot().catch(() => null);
+      }),
+    ).rejects.toMatchObject({ code: "account_changed" });
+    expect(writes).toEqual([]);
+  });
+  it.each(["unmatched", "wrong executor", "missing identity", "wrong id", "unknown", "mismatch", "local"] as const)(
+    "keeps receipt semantics for %s",
+    async (kind) => {
+      const commandId = newAccountCommandId();
+      const client = clientFor(async () =>
+        Response.json(
+          {
+            ...receipt,
+            commandId: kind === "wrong id" ? newAccountCommandId() : commandId,
+            requestMatched: kind !== "unmatched",
+            result: {
+              executor: kind === "wrong executor" ? "other" : "codex",
+              readback: kind === "local" ? "observed" : kind === "mismatch" ? "mismatch" : "unknown",
+              localOnly: String(kind === "local"),
+            },
+          },
+          { headers: kind === "missing identity" ? {} : headers },
+        ),
+      );
+      const read = client.agentAuth!.confirmLogin!({
+        commandId,
+        hostId: "local",
+        dataEpoch: "original",
+        executor: "codex",
+        digest: "a".repeat(64),
+      });
+      if (kind === "unknown" || kind === "mismatch") await expect(read).resolves.toEqual({ ok: false, readback: kind });
+      else if (kind === "local")
+        await expect(read).resolves.toEqual({ ok: true, readback: "observed", localOnly: true });
+      else await expect(read).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    },
+  );
+});
+
+it.each(["missing confirmation", "different Host", "different epoch"] as const)(
+  "keeps a lost native action unconfirmed on %s and never resubmits",
+  async (change) => {
+    let commandId = "";
+    let writes = 0;
+    let lookups = 0;
+    const client = createHostClient({
+      baseUrl: "",
+      fetch: async (path, init) => {
+        const headers = { "x-ramulus-host-id": "local", "x-ramulus-data-epoch": "original" };
+        if (init?.method === "POST") {
+          commandId = new URL(String(path), "https://host.invalid").searchParams.get("commandId")!;
+          writes++;
+          throw new TypeError("lost");
+        }
+        if (String(path).includes("/receipts/")) {
+          lookups++;
+          if (change === "different Host") headers["x-ramulus-host-id"] = "other";
+          if (change === "different epoch") headers["x-ramulus-data-epoch"] = "new";
+          return Response.json(
+            {
+              ...receipt,
+              commandId,
+              result: { executor: "codex", readback: "observed" },
+              ...(change === "missing confirmation" ? {} : { requestMatched: true }),
+            },
+            { headers },
+          );
+        }
+        return Response.json({ executors: [{ id: "codex", accountLifecycle: { targetedLogin: true } }] }, { headers });
+      },
+    });
+    await expect(client.agentAuth!.logout("codex", "openai", "original")).rejects.toBeInstanceOf(
+      CommandOutcomeUnknownError,
+    );
+    expect({ writes, lookups }).toEqual({ writes: 1, lookups: 1 });
+  },
+);
+
+it.each(["legacy", "hidden", "other Host", "other epoch"] as const)(
+  "keeps a pending submission unresolved on %s",
+  async (kind) => {
+    const reads: string[] = [];
+    const original = { hostId: "source", dataEpoch: "original", grantId: null };
+    const client = clientFor(async (path, init) => {
+      reads.push(String(path));
+      expect(init?.method ?? "GET").toBe("GET");
+      const match = new Headers(init?.headers).get(RECEIPT_MATCH_HEADER);
+      expect(match).toMatch(/^v1\.[a-f0-9]{64}$/);
+      const headers = {
+        "x-ramulus-host-id": kind === "other Host" ? "other" : original.hostId,
+        "x-ramulus-data-epoch": kind === "other epoch" ? "new" : original.dataEpoch,
+      };
+      if (kind === "hidden")
+        return Response.json({ error: { code: "receipt_not_found", message: "Missing" } }, { status: 404, headers });
+      return Response.json(
+        { ...receipt, result: { agentId: "a", turnId: "t" }, ...(kind !== "legacy" ? { requestMatched: true } : {}) },
+        { headers },
+      );
+    });
+    const store = createHostStore(client, { treeCacheKey: null, initialScope: original });
+    try {
+      const command = {
+        type: "agent.send" as const,
+        commandId: receipt.commandId,
+        agentId: "a",
+        text: "private-draft",
+        mentions: [],
+        mode: "queue" as const,
+      };
+      await expect(client.recoverSubmission!(command)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+      expect(reads).toHaveLength(0);
+      for (let i = 0; i < 2; i++) {
+        const lookup = store.recoverReceipt!(command, undefined, original);
+        if (kind === "legacy")
+          await expect(lookup).rejects.toMatchObject({ cause: { code: "receipt_verification_unsupported" } });
+        else await expect(lookup).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+      }
+      expect(reads).toEqual(Array(kind.startsWith("other") ? 1 : 2).fill("http://host/api/receipts/c-original"));
+    } finally {
+      store.dispose?.();
+    }
+  },
+);
+
+it.each(["host", "epoch"] as const)(
+  "rejects a first submission acknowledgement from a replacement %s",
+  async (kind) => {
+    const initial = { hostId: "original", dataEpoch: "first" };
+    const command = {
+      type: "agent.send" as const,
+      commandId: receipt.commandId,
+      agentId: "agent",
+      text: "test",
+      mentions: [],
+      mode: "queue" as const,
+    };
+    const calls: string[] = [];
+    const client = clientFor(async (url, init) => {
+      const post = init?.method === "POST";
+      calls.push(post ? "POST" : "GET");
+      const moved = calls.length > 1;
+      expect(String(url)).toContain(post ? "/api/commands" : "/api/receipts/");
+      return Response.json(
+        { ...receipt, ...(post ? {} : { requestMatched: true }) },
+        {
+          headers: {
+            "x-ramulus-host-id": moved && kind === "host" ? "replacement" : initial.hostId,
+            "x-ramulus-data-epoch": moved && kind === "epoch" ? "second" : initial.dataEpoch,
+          },
+        },
+      );
+    });
+    await client.getReceipt!(receipt.commandId);
+    const { type, commandId, ...body } = command;
+    await expect(client.command(type, body, commandId)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+    const store = createHostStore(client, {
+      treeCacheKey: null,
+      initialScope: { hostId: "replacement", dataEpoch: "second" },
+    });
+    try {
+      await expect(store.recoverReceipt!(command, undefined, initial)).rejects.toBeInstanceOf(
+        CommandOutcomeUnknownError,
+      );
+      await expect(store.recoverReceipt!(command)).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+      expect(calls).toEqual(["GET", "POST"]);
+    } finally {
+      store.dispose?.();
+    }
+  },
+);
+
+it.each(["host", "epoch"] as const)(
+  "does not dispatch from a stale Store after the transport observes another %s",
+  async (kind) => {
+    const initial = { hostId: "original", dataEpoch: "first" };
+    const calls: string[] = [];
+    const client = clientFor(async (_url, init) => {
+      calls.push(init?.method ?? "GET");
+      return Response.json(receipt, {
+        headers: {
+          "x-ramulus-host-id": kind === "host" ? "replacement" : initial.hostId,
+          "x-ramulus-data-epoch": kind === "epoch" ? "second" : initial.dataEpoch,
+        },
+      });
+    });
+    const store = createHostStore(client, { treeCacheKey: null, initialScope: initial });
+    try {
+      await client.getReceipt!(receipt.commandId);
+      await expect(
+        store.command("agent.send", { agentId: "agent", text: "test", mentions: [], mode: "queue" }, receipt.commandId),
+      ).rejects.toMatchObject({ code: "host_resource_missing" });
+      expect(calls).toEqual(["GET"]);
+    } finally {
+      store.dispose?.();
+    }
+  },
+);
+it("accepts an explicit submission scope without enabling unverified inspection", async () => {
+  const scope = { hostId: "local", dataEpoch: "first" };
+  const client = clientFor(async () =>
+    Response.json(
+      { ...receipt, requestMatched: true },
+      {
+        headers: {
+          "x-ramulus-host-id": scope.hostId,
+          "x-ramulus-data-epoch": scope.dataEpoch,
+        },
+      },
+    ),
+  );
+  delete client.getReceipt;
+  const store = createHostStore(client, { treeCacheKey: null, initialScope: scope });
+  try {
+    await expect(
+      store.recoverReceipt!(
+        {
+          type: "agent.send",
+          agentId: "a",
+          text: "draft",
+          mode: "queue",
+          mentions: [],
+          commandId: receipt.commandId,
+        },
+        undefined,
+        scope,
+      ),
+    ).resolves.toEqual(receipt);
+  } finally {
+    store.dispose?.();
+  }
+});
+
+it("recovers native readback and local scope from a receipt without repeating the action", async () => {
+  let commandId = "";
+  let writes = 0;
+  let result: Record<string, string> = {};
+  const auth = createHostClient({
+    baseUrl: "http://127.0.0.1:4321",
+    token: "test",
+    fetch: async (input, init) => {
+      const url = new URL(String(input));
+      if (init?.method === "POST") {
+        commandId = url.searchParams.get("commandId")!;
+        writes++;
+        throw new Error("lost response");
+      }
+      if (url.pathname === `/api/receipts/${commandId}`) {
+        expect(new Headers(init?.headers).get(RECEIPT_MATCH_HEADER)).toMatch(/^v1\.[a-f0-9]{64}$/);
+        return Response.json({ ...receipt, commandId, requestMatched: true, result });
+      }
+      return Response.json({ executors: [{ id: "codex", accountLifecycle: { targetedLogin: true } }] });
+    },
+  }).agentAuth!;
+  result = { executor: "codex", readback: "observed", localOnly: "true" };
+  await expect(auth.logout("codex", "magpie", "gw")).resolves.toEqual({
+    ok: true,
+    readback: "observed",
+    localOnly: true,
+  });
+  for (const readback of ["observed", "mismatch", "unknown"]) {
+    result = { executor: "codex", readback };
+    await expect(auth.switchAccount("codex", { accountId: "second" })).resolves.toEqual({
+      ok: readback === "observed",
+      readback,
+    });
+  }
+  result = { executor: "codex" };
+  await expect(auth.logout("codex", "openai", "first")).resolves.toEqual({ ok: false, readback: "unknown" });
+  result = { executor: "other", readback: "observed" };
+  await expect(auth.logout("codex", "openai", "first")).rejects.toBeInstanceOf(CommandOutcomeUnknownError);
+  expect(writes).toBe(6);
+});
+
+it("reuses the displayed native frame only for the same target and never retries input", async () => {
+  const digest = "a".repeat(64);
+  const frame = () =>
+    new Response(new Uint8Array([1, 2]), { headers: { "content-type": "image/png", etag: `"${digest}"` } });
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(frame())
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(frame())
+    .mockRejectedValueOnce(new Error("lost"));
+  const devices = clientFor(fetch).nativeDevices!;
+  const first = await devices.screen("a");
+  expect(await devices.screen("a", undefined, first)).toBe(first);
+  expect(await devices.screen("b", undefined, first)).not.toBe(first);
+  expect(JSON.parse(String(fetch.mock.calls[1]?.[1]?.body))).toEqual({ kind: "screen", id: "a", previous: digest });
+  expect(JSON.parse(String(fetch.mock.calls[2]?.[1]?.body))).toEqual({ kind: "screen", id: "b" });
+  await expect(
+    devices.perform({
+      instance: crypto.randomUUID(),
+      commandId: `c-${crypto.randomUUID()}`,
+      action: { kind: "key", id: "a", key: "home" },
+    }),
+  ).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it("checks native file exports and binds upload and cancellation to a single receipt", async () => {
+  const digest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+  const key = { instance: crypto.randomUUID(), commandId: `c-${crypto.randomUUID()}` };
+  const response = (hash: string) =>
+    new Response("abc", { headers: { "content-type": "application/octet-stream", etag: `"${hash}"` } });
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(response(digest))
+    .mockResolvedValueOnce(response("0".repeat(64)))
+    .mockResolvedValueOnce(Response.json({ ...key, state: "running" }))
+    .mockResolvedValueOnce(Response.json({ ...key, state: "failed", transfer: "cancelled" }));
+  const devices = clientFor(fetch).nativeDevices!;
+  const signal = new AbortController().signal;
+  const blob = await devices.download!("a", "Demo", "sample.txt", signal);
+  expect(await blob.text()).toBe("abc");
+  await expect(devices.download!("a", "Demo", "sample.txt", signal)).rejects.toThrow();
+  const input = { ...key, id: "android:4:emulator-5556", avd: "Demo", name: "sample.txt" };
+  await devices.upload!(input, blob, signal);
+  const data = fetch.mock.calls[2]?.[1]?.body as FormData;
+  expect(JSON.parse(String(data.get("request")))).toEqual({ ...input, digest });
+  expect((await devices.cancelUpload!(key)).transfer).toBe("cancelled");
+  expect(JSON.parse(String(fetch.mock.calls[3]?.[1]?.body))).toEqual(key);
+  expect(fetch).toHaveBeenCalledTimes(4);
+});
+
+it("loads native artwork on demand and tolerates absent bitmaps without replaying the read", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response(new Uint8Array([1, 2]), { headers: { "content-type": "image/png" } }))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockResolvedValueOnce(new Response("unexpected"));
+  const artwork = clientFor(fetch).nativeDevices!.artwork!;
+  const signal = new AbortController().signal;
+  const snapshot = { kind: "snapshotImage", id: "a", avd: "Demo", name: "First", savedAt: 123 } as const;
+  expect((await artwork(snapshot, signal))?.size).toBe(2);
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual(snapshot);
+  expect(await artwork({ kind: "appIcon", id: "a", appId: "dev.test" }, signal)).toBeNull();
+  await expect(artwork(snapshot, signal)).rejects.toThrow();
+  expect(fetch).toHaveBeenCalledTimes(3);
+});
+
+it("binds snapshot reads to both transport and AVD and rejects malformed responses", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json({ snapshots: [{ name: "Baseline" }] }))
+    .mockResolvedValueOnce(Response.json({ snapshots: [{ name: "../bad" }] }));
+  const devices = clientFor(fetch).nativeDevices!;
+  expect(await devices.snapshots!("android:3:emulator-5554", "Demo")).toEqual({ snapshots: [{ name: "Baseline" }] });
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({
+    kind: "snapshots",
+    id: "android:3:emulator-5554",
+    avd: "Demo",
+  });
+  await expect(devices.snapshots!("android:3:emulator-5554", "Demo")).rejects.toThrow();
+});
+
+it("keeps APK bytes out of control JSON, binds the receipt and never replays a lost upload", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(Response.json({ apps: ["dev.test"] }))
+    .mockRejectedValueOnce(new Error("lost"));
+  const devices = clientFor(fetch).nativeDevices!;
+  const key = {
+    instance: crypto.randomUUID(),
+    commandId: `c-${crypto.randomUUID()}`,
+    id: "android:3:a",
+    open: true as const,
+  };
+  expect(await devices.apps!(key.id)).toEqual({ apps: ["dev.test"] });
+  expect(JSON.parse(String(fetch.mock.calls[0]?.[1]?.body))).toEqual({ id: key.id, kind: "apps" });
+  await expect(devices.installApk!(key, new Blob(["data"]))).rejects.toThrow();
+  const body = fetch.mock.calls[1]?.[1]?.body as FormData;
+  expect(JSON.parse(String(body.get("request")))).toEqual(key);
+  expect(await (body.get("apk") as Blob).text()).toBe("data");
+  expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+it("negotiates the high-rate Studio timeline on project and camera responses", async () => {
+  const capabilities = {
+    fps120: true,
+    recording: true,
+    camera: true,
+    microphone: false,
+    systemAudio: false,
+    region: false,
+  };
+  const fetch = vi.fn<typeof globalThis.fetch>(async () => Response.json({ projects: [], capabilities }));
+  const client = clientFor(fetch);
+  expect((await client.studio("ws", { action: "list" })).capabilities.fps120).toBe(true);
+  await client.studioCamera("ws", "p", "take", new Blob(["video"]), 10);
+  expect(fetch).toHaveBeenCalledTimes(2);
+  for (const [path] of fetch.mock.calls) {
+    const url = new URL(String(path));
+    expect(url.searchParams.get("cursorEffects")).toBe("1");
+    expect(url.searchParams.get("fps120")).toBe("1");
+    expect(url.searchParams.get("timelineV2")).toBe("1");
+    expect(url.searchParams.get("shortcutHints")).toBe("1");
+  }
 });
 
 it("requests only the first playback part before a seek and pins the file version and consent", async () => {
@@ -437,6 +1736,127 @@ describe("Computer V2 client", () => {
   });
 });
 
+it("allows cold plugin discovery to finish without changing ordinary, device or explicit deadlines", async () => {
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  const fetch: typeof globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/api/plugins/capabilities")
+      return Response.json({
+        protocol: 1,
+        sdkMajor: 1,
+        sdkMinor: 0,
+        hostApi: 1,
+        views: [],
+        features: [],
+        entries: ["builtin"],
+        capabilities: [],
+      });
+    if (path === "/api/plugins/installations")
+      return Response.json({ items: [], canManage: true, seq: 1, cursor: null });
+    if (path === "/api/plugins/tools") return Response.json([]);
+    return new Response(null, { status: 404 });
+  };
+  const options = { baseUrl: "http://host", fetch };
+  try {
+    const api = createHostClient(options).plugins!;
+    await Promise.all([api.capabilities(), api.capabilities()]);
+    await api.list("w");
+    await api.tools("w");
+    expect(timeout.mock.calls).toEqual([[60_000], [60_000], [60_000]]);
+    timeout.mockClear();
+    await expect(api.run("w", "prun-missing")).rejects.toMatchObject({ status: 404 });
+    const device = { token: "synthetic", hostId: "owner", dataEpoch: "one", grant: { id: "reader" } };
+    await createHostClient({ ...options, device }).plugins!.capabilities();
+    await createHostClient({ ...options, requestTimeoutMs: 500 }).plugins!.capabilities();
+    expect(timeout.mock.calls).toEqual([[30_000], [30_000], [500]]);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+describe("plugin authorization loss", () => {
+  it.each(["response", "transport"] as const)(
+    "bounds catalog remounts after a rejected %s and recovers",
+    async (failure) => {
+      let paired = false;
+      const page = { items: [], canManage: true, seq: 3, cursor: null };
+      const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === "/api/pair") {
+          paired = true;
+          return Response.json({ ok: true });
+        }
+        if (paired) return Response.json(page);
+        if (failure === "transport") throw new HostRequestError(401, "unauthorized", "Expired");
+        return new Response(null, { status: 401 });
+      });
+      const client = createHostClient({ baseUrl: "http://127.0.0.1:4317", fetch, retryDelaysMs: [] });
+      const api = client.plugins!;
+      // A mounted catalog subscribes to session changes and reads once on each
+      // mount. Cap this loop so a regression cannot flood a development Host.
+      const mount = async () => {
+        for (let i = 0; i < 6; i++) {
+          const session = api.session;
+          await api.list("w1").catch(() => {});
+          if (!session.aborted) break;
+        }
+      };
+      const old = api.session;
+      const editing = api.editingSession;
+      await mount();
+      expect(old.aborted).toBe(true);
+      expect(editing.aborted).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const denied = api.session;
+      await expect(api.list("w1")).rejects.toMatchObject({ status: 401 });
+      expect(api.session).toBe(denied);
+      await client.pair("test-code");
+      expect(denied.aborted).toBe(true);
+      expect(await api.list("w1")).toEqual(page);
+      const active = api.session;
+      paired = false;
+      fetch.mockClear();
+      await mount();
+      expect(active.aborted).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      // A refreshed token or a new cookie in another tab can also restore access.
+      paired = true;
+      expect(await api.list("w1")).toEqual(page);
+      const restored = api.session;
+      paired = false;
+      await mount();
+      expect(restored.aborted).toBe(true);
+    },
+  );
+
+  it("ignores a late 401 from a retired authority after browser pairing", async () => {
+    let finish!: (response: Response) => void;
+    let begin!: () => void;
+    const late = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      begin = resolve;
+    });
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      fetch: async (url) => {
+        if (new URL(String(url)).pathname === "/api/pair") return Response.json({ ok: true });
+        begin();
+        return late;
+      },
+      retryDelaysMs: [],
+    });
+    const stale = client.listFiles("w1", "");
+    await started;
+    await client.pair("test-code");
+    const session = client.plugins!.session;
+    finish(new Response(null, { status: 401 }));
+    await expect(stale).rejects.toMatchObject({ status: 401 });
+    expect(session.aborted).toBe(false);
+  });
+});
+
 describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
   it("caches getToken() with single-flight dedupe, retries once on 401, and invalidates on instance change", async () => {
     let tokenSeq = 0;
@@ -623,6 +2043,45 @@ describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
     expect(client.observedRttMs?.()).toBeGreaterThanOrEqual(0);
   });
 
+  it("resumes bounded chunks at the requested byte of the original revision", async () => {
+    const chunk = 1024 * 1024;
+    const size = chunk + 3;
+    const meta = { "content-type": "application/octet-stream", "content-length": String(size), etag: "v1" };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response(null, { headers: meta }))
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array(chunk), {
+          status: 206,
+          headers: { ...meta, "content-length": String(chunk), "content-range": `bytes 0-${chunk - 1}/${size}` },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([1, 2, 3]), {
+          status: 206,
+          headers: { ...meta, "content-length": "3", "content-range": `bytes ${chunk}-${size - 1}/${size}` },
+        }),
+      )
+      .mockResolvedValueOnce(
+        new Response(new Uint8Array([4, 5, 6]), {
+          status: 206,
+          headers: {
+            ...meta,
+            etag: "v2",
+            "content-length": "3",
+            "content-range": `bytes ${chunk}-${size - 1}/${size}`,
+          },
+        }),
+      );
+    const download = await clientFor(fetch).openFileDownload!("ws", "demo.mp4");
+    const signal = new AbortController().signal;
+    await expect(download.readChunk!(-1, signal)).rejects.toThrow(RangeError);
+    expect((await download.readChunk!(0, signal)).byteLength).toBe(chunk);
+    expect(await download.readChunk!(chunk, signal)).toEqual(new Uint8Array([1, 2, 3]));
+    expect(new Headers(fetch.mock.calls[2]?.[1]?.headers).get("range")).toBe(`bytes=${chunk}-${size - 1}`);
+    await expect(download.readChunk!(chunk, signal)).rejects.toMatchObject({ code: "file_changed" });
+  });
+
   it("pulls large downloads one bounded range at a time and refuses to combine file versions", async () => {
     const block = 4 * 1024 * 1024;
     const size = block * 250;
@@ -649,6 +2108,58 @@ describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     await expect(reader.read()).rejects.toMatchObject({ code: "file_changed" });
     expect(new Headers(fetch.mock.calls[2]?.[1]?.headers).get("range")).toBe(`bytes=${block}-${2 * block - 1}`);
+  });
+
+  it("isolates preview ETags from editor prefixes and clears both after a write", async () => {
+    const validators: (string | null)[] = [];
+    const file = { path: "a.json", size: 2, text: "{", truncated: true, version: "one" };
+    const client = clientFor(async (input, init) => {
+      if (init?.method === "PUT") return Response.json({ ...file, text: "{}", truncated: false, version: "two" });
+      const preview = new URL(String(input)).searchParams.get("preview") === "text";
+      const etag = preview ? '"one:preview"' : '"one"';
+      const validator = new Headers(init?.headers).get("if-none-match");
+      validators.push(validator);
+      return validator === etag
+        ? new Response(null, { status: 304, headers: { etag } })
+        : Response.json(preview ? { ...file, previewTail: "}" } : file, { headers: { etag } });
+    });
+    const read = (textPreview: boolean) => client.readFile("w1", "a.json", undefined, { textPreview });
+    for (let i = 0; i < 2; i++) {
+      expect((await read(false)).previewTail).toBeUndefined();
+      expect((await read(true)).previewTail).toBe("}");
+    }
+    await client.writeFile("w1", "a.json", "{}");
+    await read(false);
+    await read(true);
+    expect(validators).toEqual([null, null, '"one"', '"one:preview"', null, null]);
+  });
+
+  it("rejects partial full-asset reads while accepting a decoded compressed body", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(new Response("part", { status: 206 }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-range": "bytes 0-3/8" } }))
+      .mockResolvedValueOnce(new Response("part", { headers: { "content-length": "12" } }))
+      .mockResolvedValueOnce(
+        new Response("decoded", { headers: { "content-length": "12", "content-encoding": "gzip" } }),
+      );
+    const client = clientFor(fetch);
+    await expect(client.readAttachment!("att")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.readFileThumbnail!("w1", "a.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    await expect(client.getGenuiAsset!("g1", "image.png")).rejects.toMatchObject({ code: "invalid_preview" });
+    expect(await (await client.readAttachment!("att")).text()).toBe("decoded");
+  });
+
+  it("rejects a changed original size before buffering the response", async () => {
+    const response = new Response("changed", {
+      headers: { "content-type": "application/octet-stream", "content-length": "7" },
+    });
+    const read = vi.spyOn(response, "blob");
+    const client = clientFor(async () => response);
+    await expect(
+      client.readFilePreview("w1", "a.md", undefined, undefined, { download: true, expectedSize: 2 }),
+    ).rejects.toMatchObject({ code: "file_changed" });
+    expect(read).not.toHaveBeenCalled();
   });
 
   it("requests original archive bytes only for explicit downloads and rejects partial results", async () => {
@@ -866,13 +2377,13 @@ describe("System Environment Doctor client", () => {
     });
 
     const report = await client.getSystemDoctor();
-    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor");
+    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?catalog=2");
     expect(seenMethod).toBe("GET");
     expect(seenAuth).toBe("Ramulus-Host op-secret");
     expect(report).toEqual(sampleReport);
 
     await client.getSystemDoctor({ fresh: true });
-    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?fresh=1");
+    expect(seenUrl).toBe("http://127.0.0.1:4317/api/system/doctor?catalog=2&fresh=1");
   });
 
   it("posts RuntimeInstallInput and validates RuntimeInstallResult", async () => {
@@ -1211,6 +2722,10 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     ttsLocalModelId: "kokoro-int8-multi-lang-v1_1" as const,
     ttsLocalSpeakerId: 3,
     ttsVoice: null,
+    cloudStt: {
+      preset: "volcengine" as const,
+      fallbackToLocal: true,
+    },
   };
 
   const sampleVoiceStatus = {
@@ -1254,6 +2769,61 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     expect(new Headers(calls[2]?.headers).get("accept")).not.toBe("audio/mpeg, audio/wav;q=0.8");
   });
 
+  it("serializes a typed Cloud preview discard request with the operator headers", async () => {
+    const session = crypto.randomUUID();
+    const calls: Array<{ url: string; method: string; auth: string; accept: string; body: unknown }> = [];
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      token: "op",
+      fetch: async (input, init) => {
+        const headers = new Headers(init?.headers);
+        calls.push({
+          url: String(input),
+          method: init?.method ?? "GET",
+          auth: headers.get("authorization") ?? "",
+          accept: headers.get("accept") ?? "",
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+        });
+        return Response.json({ ok: true });
+      },
+    });
+
+    await expect(client.discardVoicePreview!(session)).resolves.toEqual({ ok: true });
+    expect(calls).toEqual([
+      {
+        url: "http://127.0.0.1:4317/api/voice/preview/discard",
+        method: "POST",
+        auth: "Ramulus-Host op",
+        accept: VOICE_ACCEPT_HEADER,
+        body: { session },
+      },
+    ]);
+  });
+
+  it("avoids lossy vocabulary writes to older Hosts and reuses advertised support", async () => {
+    const terms = [{ term: "issue", aliases: ["衣袖"] }];
+    const calls: string[] = [];
+    let upgraded = false;
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      token: "op",
+      fetch: async (_, init) => {
+        expect(new Headers(init?.headers).get("accept")).toContain(VOICE_VOCABULARY_ACCEPT);
+        calls.push(init?.method ?? "GET");
+        if (init?.method === "PUT") return Response.json({ ...sampleVoiceConfig, terms });
+        return Response.json(upgraded ? { ...sampleVoiceStatus, extendedVocabulary: true } : sampleVoiceStatus);
+      },
+    });
+    await expect(client.updateVoiceConfig!({ terms })).rejects.toMatchObject({
+      code: "voice_vocabulary_upgrade_required",
+    });
+    expect(calls).toEqual(["GET"]);
+    upgraded = true;
+    await client.getVoiceStatus!();
+    await expect(client.updateVoiceConfig!({ terms })).resolves.toMatchObject({ terms });
+    expect(calls).toEqual(["GET", "GET", "PUT"]);
+  });
+
   it("calls VoiceRoutes with operator headers and parses voice schemas", async () => {
     const calls: Array<{ url: string; method: string; auth: string; body: unknown }> = [];
     const client = createHostClient({
@@ -1266,7 +2836,25 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
         const body = init?.body ? JSON.parse(String(init.body)) : undefined;
         calls.push({ url, method, auth, body });
 
-        if (url.endsWith("/api/voice/status")) return Response.json(sampleVoiceStatus);
+        if (url.endsWith("/api/voice/status")) {
+          const accept = new Headers(init?.headers).get("accept");
+          expect(accept).toBe(VOICE_ACCEPT_HEADER);
+          expect(new TextEncoder().encode(accept ?? "").byteLength).toBeLessThanOrEqual(128);
+          expect(accept).toContain(VOICE_CLOUD_STT_ACCEPT);
+          expect(accept).toContain(VOICE_VOCABULARY_ACCEPT);
+          expect(accept).toContain(VOICE_CATALOG_ACCEPT);
+          expect(accept).toContain(VOICE_KOKORO_ACCEPT);
+          return Response.json(sampleVoiceStatus);
+        }
+        if (url.endsWith("/api/voice/cloud/test")) {
+          return Response.json({
+            ok: true,
+            latencyMs: 120,
+            preset: "volcengine",
+            model: "seed-asr-realtime-2.5-261225",
+            message: "Connected (120 ms).",
+          });
+        }
         if (url.endsWith("/api/voice/prepare")) return Response.json({ ok: true });
         if (url.endsWith("/api/voice/config")) {
           return Response.json({ ...sampleVoiceConfig, mirror: "cn_mirror", ttsRate: 1.25 });
@@ -1310,6 +2898,13 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     });
 
     await expect(client.getVoiceStatus!()).resolves.toEqual(sampleVoiceStatus);
+    await expect(client.testCloudStt!({ preset: "volcengine" })).resolves.toEqual({
+      ok: true,
+      latencyMs: 120,
+      preset: "volcengine",
+      model: "seed-asr-realtime-2.5-261225",
+      message: "Connected (120 ms).",
+    });
     await expect(client.prepareVoiceDictation!()).resolves.toBe(true);
     await expect(client.updateVoiceConfig!({ mirror: "cn_mirror", ttsRate: 1.25 })).resolves.toEqual({
       ...sampleVoiceConfig,
@@ -1343,6 +2938,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
 
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4317/api/voice/status",
+      "POST http://127.0.0.1:4317/api/voice/cloud/test",
       "POST http://127.0.0.1:4317/api/voice/prepare",
       "PUT http://127.0.0.1:4317/api/voice/config",
       "POST http://127.0.0.1:4317/api/voice/runtime/install",
@@ -1564,6 +3160,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
         calls.push({ url, method, auth });
 
         if (url.endsWith("/api/usage/summary?range=30d")) return Response.json(sampleUsage);
+        if (url.endsWith("/api/usage/summary?range=7d&includeQuotas=0")) return Response.json(sampleUsage);
         if (url.endsWith("/api/usage/budget") && method === "PUT") {
           return Response.json({ monthlyLimitUsd: 75, warnAtPercent: 85 });
         }
@@ -1580,6 +3177,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     });
 
     await expect(client.getUsageSummary!("30d")).resolves.toEqual(sampleUsage);
+    await expect(client.getUsageSummary!({ range: "7d", includeQuotas: false })).resolves.toEqual(sampleUsage);
     await expect(client.updateUsageBudget!({ monthlyLimitUsd: 75, warnAtPercent: 85 })).resolves.toEqual({
       monthlyLimitUsd: 75,
       warnAtPercent: 85,
@@ -1604,6 +3202,7 @@ describe("Wave 5 Voice, MCP Bundles, Usage, and Data Portability methods", () =>
     expect(calls.every((c) => c.auth === "Ramulus-Host op-secret")).toBe(true);
     expect(calls.map((c) => `${c.method} ${c.url}`)).toEqual([
       "GET http://127.0.0.1:4317/api/usage/summary?range=30d",
+      "GET http://127.0.0.1:4317/api/usage/summary?range=7d&includeQuotas=0",
       "PUT http://127.0.0.1:4317/api/usage/budget",
       "POST http://127.0.0.1:4317/api/data/import",
       "POST http://127.0.0.1:4317/api/data/backup/export",
@@ -1861,6 +3460,10 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
       },
     ]);
 
+    const auxiliary = await direct.createFileStreamTicket!("w1", "videos/demo.mp4", { studioTrack: true });
+    expect(auxiliary?.url).toBe("http://127.0.0.1:4317/media-stream/tkt-file-12345?studioTrack=1");
+    expect(calls.at(-1)).toEqual(calls[0]);
+
     // Relay route or non-HTTP baseUrl returns null immediately without calling fetch.
     const relayFetch = vi.fn<typeof fetch>();
     const relayByRoute = createHostClient({
@@ -2078,9 +3681,9 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
 
     // Truncated thumbnail response (size !== content-length) fails cleanly instead of returning corrupt image bytes.
     truncatedThumb = true;
-    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toThrow(
-      /Incomplete thumbnail received/,
-    );
+    await expect(client.readFileThumbnail!("w1", "shot.png", { maxEdge: 320 })).rejects.toMatchObject({
+      code: "invalid_preview",
+    });
   });
 
   it("extends timeout budgets and sets x-ramulus-long-op for clone commands and library Git routes, and decodes git_clone SSE", async () => {
@@ -2259,5 +3862,134 @@ describe("media streaming tickets, range previews, and image thumbnails", () => 
       abortTimeoutSpy.mockRestore();
       setTimeoutSpy.mockRestore();
     }
+  });
+});
+
+describe("native preview", () => {
+  const type = "application/x-ramulus-device-preview-v1";
+  const jpg = [0, 0, 0, 8, 255, 216, 1, 2, 3, 4, 255, 217];
+  const png = [0, 0, 0, 8, 137, 80, 78, 71, 13, 10, 26, 10];
+  const stream = (...parts: number[][]) =>
+    new Response(
+      new ReadableStream({
+        start(c) {
+          for (const part of parts) c.enqueue(Uint8Array.from(part));
+          c.close();
+        },
+      }),
+      { headers: { "content-type": type } },
+    );
+
+  it("reassembles packet boundaries, reuses confirmed frames and renews only the read", async () => {
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockResolvedValueOnce(
+        stream(jpg.slice(0, 2), jpg.slice(2, 6), [...jpg.slice(6), 0, 0, 0, 0, 255, 255, 255, 255]),
+      )
+      .mockResolvedValueOnce(stream(png));
+    const device = clientFor(fetch).nativeDevices!;
+    const reader = device.preview!("android:5:demo", new AbortController().signal)[Symbol.asyncIterator]();
+    const first = await reader.next();
+    expect(first.value.type).toBe("image/jpeg");
+    expect((await reader.next()).value).toBe(first.value);
+    expect((await reader.next()).value.type).toBe("image/png");
+    await expect(reader.next()).rejects.toThrow("Interrupted");
+    expect(fetch).toHaveBeenCalledTimes(2);
+    for (const [, init] of fetch.mock.calls) {
+      expect(JSON.parse(String(init?.body))).toEqual({ id: "android:5:demo", kind: "preview" });
+      expect(new Headers(init?.headers).get("accept")).toBe(type);
+    }
+  });
+
+  it.each([
+    [0, 0, 0, 0],
+    [1, 255, 255, 255],
+    [0, 0, 0, 10, 255, 216],
+    [0, 0, 0, 2, 33, 44],
+  ])("rejects malformed frames without reconnecting (%s)", async (...data) => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(stream(data));
+    const viewer = clientFor(fetch).nativeDevices!.preview!("android:5:demo", new AbortController().signal);
+    await expect(viewer[Symbol.asyncIterator]().next()).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("stops previews when data saver engages and does not probe while constrained", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(stream([...jpg, ...jpg]));
+    let save = false;
+    const devices = createHostClient({
+      baseUrl: "http://host",
+      fetch,
+      getLowBandwidthMode: () => (save ? "on" : "auto"),
+    }).nativeDevices!;
+    const open = () => devices.preview!("android:5:demo", new AbortController().signal)[Symbol.asyncIterator]();
+    const reader = open();
+    expect((await reader.next()).done).toBe(false);
+    save = true;
+    expect((await reader.next()).done).toBe(true);
+    expect((await open().next()).done).toBe(true);
+    const video = devices.video!("android:5:emulator-5554", "Phone", new AbortController().signal);
+    expect((await video[Symbol.asyncIterator]().next()).done).toBe(true);
+    expect(fetch).toHaveBeenCalledOnce();
+  });
+
+  it("cancels a stalled frame read on pause", async () => {
+    const cancel = vi.fn();
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(
+      new Response(
+        new ReadableStream({
+          start(c) {
+            c.enqueue(Uint8Array.from(jpg));
+          },
+          cancel,
+        }),
+        { headers: { "content-type": type } },
+      ),
+    );
+    const abort = new AbortController();
+    const reader = clientFor(fetch).nativeDevices!.preview!("android:5:demo", abort.signal)[Symbol.asyncIterator]();
+    await reader.next();
+    const pending = reader.next();
+    abort.abort();
+    await expect(pending).rejects.toThrow();
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+});
+
+describe("terminal creation recovery", () => {
+  it.each(["exact", "old host", "other workspace", "duplicate"])(
+    "checks an uncertain POST once (%s)",
+    async (scenario) => {
+      let request: string | undefined;
+      const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+        if (init?.method === "POST") {
+          request = JSON.parse(String(init.body)).createRequestId;
+          throw new TypeError("connection reset");
+        }
+        const info = {
+          id: "t",
+          workspaceId: scenario === "other workspace" ? "elsewhere" : "w",
+          title: "Shell",
+          name: "work",
+          running: true,
+          exitCode: null,
+          createRequestId: scenario === "old host" ? undefined : request,
+        };
+        return Response.json(scenario === "duplicate" ? [info, { ...info, id: "t2" }] : [info]);
+      });
+      const result = clientFor(fetch).createTerminal("w", { cols: 80, rows: 24, name: "work", command: "echo once" });
+      if (scenario === "exact") await expect(result).resolves.toMatchObject({ id: "t" });
+      else await expect(result).rejects.toThrow("connection reset");
+      expect(request).toMatch(/^c-[a-f0-9-]{32,36}$/);
+      expect(fetch.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["POST", "GET"]);
+    },
+  );
+  it("never looks up a terminal after cancellation", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+      controller.abort();
+      throw new TypeError("cancelled");
+    });
+    await expect(clientFor(fetch).createTerminal("w", { cols: 80, rows: 24 }, controller.signal)).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

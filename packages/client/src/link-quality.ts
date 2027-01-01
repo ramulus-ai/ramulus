@@ -115,10 +115,14 @@ export function createLinkQualityTracker(): LinkQualityTracker {
       const clamped = Math.min(30_000, sampleMs);
       if (srtt === null) {
         srtt = clamped;
-        rttVar = Math.round(clamped * 0.25);
+        // A single RTT cannot establish variation on this route.
+        rttVar = null;
       } else {
         const diff = Math.abs(srtt - clamped);
-        rttVar = (rttVar ?? diff) * 0.75 + diff * 0.25;
+        // Apply the same weight to the first fluctuation as to later ones.
+        // A single queued read after a fast handshake can otherwise shrink
+        // the admission limit for the entire first burst.
+        rttVar = (rttVar ?? 0) * 0.75 + diff * 0.25;
         srtt = srtt * 0.875 + clamped * 0.125;
       }
       pushOutcome(true);

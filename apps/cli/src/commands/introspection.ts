@@ -11,11 +11,13 @@ import {
   parseSessionIdentifier,
   splitHostScope,
 } from "@ramulus/core";
+import { ramulusHostPort, resolveRamulusDistribution } from "@ramulus/host-service/paths";
 import { flagBool, flagStr } from "../framework/args.ts";
 import { CliError, EXIT_NOT_FOUND, EXIT_USAGE } from "../framework/envelope.ts";
 import { outputMode } from "../framework/output.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
 import { cliName, cliProductName, cliText } from "../i18n.ts";
+import { confirmLoginReceipt, loginHost, readLoginReference } from "../login-receipt.ts";
 import { terminalText } from "../terminal-text.ts";
 
 const CLI_VERSION = process.env.RAMULUS_RELEASE_VERSION ?? "0.0.1";
@@ -141,7 +143,9 @@ export function registerIntrospectionCommands(registry: CommandRegistry): void {
         const offline = {
           offline: true,
           agentMode: Boolean(env.RAMULUS_AGENT_TOKEN?.trim()),
-          hostUrl: env.RAMULUS_HOST_URL ?? "http://127.0.0.1:4317",
+          hostUrl:
+            env.RAMULUS_HOST_URL?.trim() ||
+            `http://127.0.0.1:${env.RAMULUS_HOST_PORT?.trim() || ramulusHostPort(resolveRamulusDistribution(env))}`,
           agentId: env.RAMULUS_AGENT_ID ?? null,
           workspaceId: env.RAMULUS_WORKSPACE_ID ?? null,
           projectId: env.RAMULUS_PROJECT_ID ?? null,
@@ -256,30 +260,50 @@ export function registerIntrospectionCommands(registry: CommandRegistry): void {
 
   registry.register({
     family: "receipt",
-    examples: ["ramulus receipt get <commandId> --json"],
+    examples: [
+      "ramulus receipt get <commandId> --json",
+      "ramulus receipt get <commandId> --login-reference <reference> --host <host> --json",
+    ],
     subcommand: "get",
-    flags: [{ name: "id", type: "string", description: "Resource ID" }],
-    summary: "Fetch durable receipt by original commandId",
-    usage: "ramulus receipt get <commandId> [--json]",
+    flags: [
+      { name: "id", type: "string", description: cliText("Resource ID", "资源 ID") },
+      {
+        name: "login-reference",
+        type: "string",
+        description: cliText(
+          "Verify the original login request without resubmitting",
+          "只读核对原登录请求，不重新提交",
+        ),
+      },
+    ],
+    summary: cliText("Fetch a durable receipt by original command ID", "按原命令编号查询持久化回执"),
+    usage: "ramulus receipt get <commandId> [--login-reference <reference>] [--host <host>] [--json]",
     requiredCapabilities: ["receipt.read"],
     handler: async ({ parsed, args, env }) => {
+      const reference = readLoginReference(args, parsed, env);
+      const host = reference && loginHost(parsed, env);
+      if (reference) {
+        const { requireOperator } = await import("./manage.ts");
+        requireOperator(env);
+      }
       const commandId = args[0] ?? flagStr(parsed, "command-id", "id");
       if (!commandId) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
-          message: "Usage: ramulus receipt get <commandId>",
+          message: cliText("Usage: ramulus receipt get <commandId>", "用法：ramulus receipt get <commandId>", env),
         });
       }
       const { requireHostMethod, resolveSingleTarget } = await import("../framework/client.ts");
       const target = await resolveSingleTarget(parsed, env);
       try {
+        if (reference) return await confirmLoginReceipt(target.client, reference, host, env);
         const receipt = await requireHostMethod(target.client, "getReceipt")(commandId);
         if (!receipt) {
           throw new CliError({
             exitCode: EXIT_NOT_FOUND,
             code: "receipt_not_found",
-            message: `No receipt found for ${commandId}`,
+            message: cliText(`No receipt found for ${commandId}`, `未找到命令 ${commandId} 的回执`, env),
           });
         }
         return {

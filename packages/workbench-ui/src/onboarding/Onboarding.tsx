@@ -1,12 +1,14 @@
 // Full-window studio onboarding across desktop, tablet, and phone.
-// Every setting writes directly to persisted UI preferences or authoritative Host commands.
+// Paused Companions can be previewed locally until explicitly enabled.
 import "./onboarding.css";
 import "../workbench/new-agent-orchestration.css";
 import { type HostSourceSummary, newCommandId } from "@ramulus/client";
 import { COMPANION_SPECIES, defaultPersonaForSpecies, getCompanionSpecies } from "@ramulus/companion";
 import {
   type CapabilityRoutingSettings,
+  type CloudUser,
   type CompanionAppearance,
+  type CompanionConfigurePatch,
   DEFAULT_LIBRARY_SETTINGS,
   type DiscoveredLocalService,
   type ExecutorId,
@@ -18,7 +20,6 @@ import type { Locale, MessageKey } from "@ramulus/i18n";
 import { getLocaleMeta } from "@ramulus/i18n/runtime";
 import {
   type FormEvent,
-  type RefObject,
   type PointerEvent as RPointerEvent,
   useCallback,
   useContext,
@@ -30,12 +31,7 @@ import {
   useState,
 } from "react";
 import { CompanionAvatar } from "../companion/CompanionAvatar.tsx";
-import {
-  useCompanionActions,
-  useCompanionSummary,
-  usePatReaction,
-  useSelectedCompanionConfig,
-} from "../companion/use-companion.ts";
+import { useCompanionActions, useCompanionSummary, usePatReaction } from "../companion/use-companion.ts";
 import { extractPairingCode } from "../connection.tsx";
 import { EXECUTOR_NAMES } from "../destinations/library/shared.tsx";
 import { formatUserError } from "../errors.ts";
@@ -44,22 +40,17 @@ import { sourceDisplayName } from "../host/use-connection-state.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useSystemLocale, useT } from "../i18n.tsx";
 import { BrandMark, ExecLogo, Icon, type IconName, Kbd, ProviderLogo } from "../icons.tsx";
-import { activeCloudUser, useCloudAccountState } from "../model/use-cloud-account.ts";
-import { useResolvedTheme } from "../model/use-resolved-theme.ts";
+import { activeCloudUser, cloudUserInitials, useCloudAccountState } from "../model/use-cloud-account.ts";
+import { usePrefersReducedTransparency, useResolvedTheme } from "../model/use-resolved-theme.ts";
 import { isRemoteOnlyPlatform } from "../platform.ts";
 import { openAddCredentialDialog } from "../settings/accounts/AccountsPage.tsx";
 import { openAuthWizard } from "../settings/agents/AuthWizard.tsx";
 import { statusChip } from "../settings/agents/readiness.ts";
 import { canManageAgentAuth } from "../settings/agents/use-agent-software.ts";
 import { useWebStepUpStatus } from "../settings/agents/use-step-up.ts";
-import {
-  GitHubMark,
-  GoogleMark,
-  openCloudSignInDialog,
-  startCloudOAuthProvider,
-} from "../settings/host/CloudSignInDialog.tsx";
-import { HostNetworkGuide, HostQrCameraViewfinder, PairHostFlow } from "../settings/host/HostConnections.tsx";
-import { useCssZoom, useFormTier, useShell } from "../shell/context.ts";
+import { HostNetworkGuide, PairHostFlow } from "../settings/host/HostConnections.tsx";
+import { HostQrCameraViewfinder, useHostQrCamera } from "../settings/host/HostQrCamera.tsx";
+import { useCssZoom, useFormTier, useShell, useViewport } from "../shell/context.ts";
 import {
   buildDeviceEnvironment,
   DeviceEnvironmentContext,
@@ -90,14 +81,20 @@ import {
   type UiDensity,
   useShortcutChord,
   useUi,
+  type WorkbenchView,
 } from "../state/ui-store.ts";
+import { chooseWorkbenchView, savedWorkbenchView } from "../state/workbench-view.ts";
+import { glassPatch, glassPreset } from "../theme-chrome.ts";
 import { resolveThemeSelection, type ThemeTransitionPatch, transitionThemePrefs } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { buildLanguageMenuItems, LanguagePickerTrigger } from "../ui/LanguagePicker.tsx";
-import { canUseBrowserCameraQrScanner, decodeQrFromVideoFrame } from "../ui/qr-decode.ts";
-import { TranslucencySlider } from "../ui/TranslucencySlider.tsx";
+import { canUseBrowserCameraQrScanner } from "../ui/qr-decode.ts";
+import { RangeSlider } from "../ui/RangeSlider.tsx";
+import { SurfacePending } from "../ui/SurfacePending.tsx";
+import { WizardOptionCard, WizardOptionGroup } from "../ui/Wizard.tsx";
 import { archetypeIcon, archetypeLabel, openLibrarySection, ROLE_ARCHETYPES } from "../workbench/DraftOrchPickers.tsx";
 import { useExecutorInventory } from "../workbench/use-executor-catalog.ts";
+import { useListScrollFade } from "../workbench/use-list-scroll-fade.ts";
 import {
   AtmospherePreview,
   CompanionSanctuaryArt,
@@ -108,6 +105,8 @@ import {
   TypographyPreviewArt,
   WelcomeHeroArt,
 } from "./OnboardingArt.tsx";
+import { WelcomeMascot } from "./WelcomeMascot.tsx";
+import { WelcomeSignIn } from "./WelcomeSignIn.tsx";
 
 type StepId = "welcome" | "connect" | "look" | "typography" | "layout" | "ready";
 
@@ -143,6 +142,11 @@ const PHONE_STEPS: readonly StepDef[] = [
 
 /** Present Ramulus's default crisp neutral palette first in onboarding. */
 const OB_PALETTES: readonly Palette[] = ["neutral", "ramulus", "paper", "rose", "iris", "slate"];
+const GLASS_STOPS = [
+  ["solid", "ob.atmo.solid"],
+  ["soft", "ob.atmo.soft"],
+  ["airy", "ob.atmo.clear"],
+] as const;
 const FEATURED_SPECIES = ["ramulus", "shiba", "cat", "bunny", "panda", "capybara"];
 const OB_ZOOMS = [0.9, 1, 1.1, 1.25] as const;
 
@@ -260,17 +264,16 @@ export function Onboarding() {
   const resolvedLocale = useLocale();
   const systemLocale = useSystemLocale();
   const companionSummary = useCompanionSummary(null);
-  const { config: loadedCompanionConfig } = useSelectedCompanionConfig(
-    companionSummary.primaryCompanion?.companionId ?? null,
-  );
-  const companionPersona = loadedCompanionConfig?.persona ?? companionSummary.config?.persona;
+  const targetCompanionId = companionSummary.primaryCompanion?.companionId;
   const { configure, createCompanion, pauseCompanion, resumeCompanion } = useCompanionActions();
-  const creatingCompanionRef = useRef(false);
 
   const initialStepPref = useUi((s) => s.onboardingStep);
   const resolvedInitialStep: StepId =
     initialStepPref === "connect" && steps.some((s) => s.id === "connect") ? "connect" : "welcome";
 
+  const returning = useUi((s) => s.onboarded);
+  const [pendingView, setPendingView] = useState<WorkbenchView | null>(null);
+  const draftView = pendingView ?? savedWorkbenchView(prefs);
   const [activeStepId, setActiveStepId] = useState<StepId>(resolvedInitialStep);
   const [seenSteps, setSeenSteps] = useState<ReadonlySet<StepId>>(
     () => new Set<StepId>(["welcome", resolvedInitialStep]),
@@ -283,21 +286,16 @@ export function Onboarding() {
   const [pairBusy, setPairBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [pairSuccess, setPairSuccess] = useState<string | null>(null);
-  const [webCamOpen, setWebCamOpen] = useState(false);
-  const webCamVideoRef = useRef<HTMLVideoElement>(null);
-  const webCamStreamRef = useRef<MediaStream | null>(null);
-  const webCamTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  // Local companion customization draft synced to Host via `companion.configure`
-  const [companionConfiguredInFlow, setCompanionConfiguredInFlow] = useState(companionSummary.configured);
-  const [companionEnabled, setCompanionEnabled] = useState(companionSummary.enabled);
-  const [speciesId, setSpeciesId] = useState(companionSummary.appearance.speciesId);
-  const [colorwayId, setColorwayId] = useState(companionSummary.appearance.colorwayId);
-  const [companionName, setCompanionName] = useState(companionSummary.name);
+  const [pendingEnabled, setPendingEnabled] = useState<boolean | null>(null);
+  const companionEnabled = pendingEnabled ?? companionSummary.enabled;
+  const [lookDraft, setLookDraft] = useState<Partial<CompanionAppearance> | null>(null);
+  const [nameDraft, setNameDraft] = useState<string | null>(null);
+  const companionSaveSeq = useRef(0);
   const [showAllSpecies, setShowAllSpecies] = useState(false);
   const [companionSyncState, setCompanionSyncState] = useState<"idle" | "saving" | "saved">("idle");
   const [refreshingExec, setRefreshingExec] = useState(false);
-  const companionReady = companionSummary.configured || companionConfiguredInFlow;
+  const companionReady = companionSummary.configured;
 
   const containerRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -306,57 +304,38 @@ export function Onboarding() {
   const savedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const closeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mountedRef = useRef(true);
-  const companionDirtyRef = useRef(false);
   const commitCompanionDefaultsRef = useRef<() => void>(() => {});
 
-  useEffect(() => {
-    if (companionSummary.configured) setCompanionConfiguredInFlow(true);
-    if (companionDirtyRef.current) return;
-    setCompanionEnabled(companionSummary.enabled);
-    setSpeciesId(companionSummary.appearance.speciesId);
-    setColorwayId(companionSummary.appearance.colorwayId);
-    setCompanionName(companionPersona?.name ?? companionSummary.name);
-  }, [
-    companionSummary.configured,
-    companionSummary.enabled,
-    companionSummary.appearance.speciesId,
-    companionSummary.appearance.colorwayId,
-    companionSummary.name,
-    companionPersona?.name,
-  ]);
+  const [draftOwner, setDraftOwner] = useState(targetCompanionId);
+  if (draftOwner !== targetCompanionId) {
+    setDraftOwner(targetCompanionId);
+    setNameDraft(null);
+    setLookDraft(null);
+  }
 
   const foundStepIndex = steps.findIndex((s) => s.id === activeStepId);
-  const stepIndex = Math.max(foundStepIndex, 0);
+  // Keep the original id while narrowing on Layout, so widening can resume it.
+  const stepIndex = foundStepIndex < 0 && activeStepId === "layout" ? steps.length - 1 : Math.max(foundStepIndex, 0);
+  const largeLayout = !isPhone && tier !== "mobile";
   const step = steps[stepIndex] ?? (steps[0] as StepDef);
   const lastIndex = steps.length - 1;
 
-  const selectedSpecies = getCompanionSpecies(speciesId);
   const previewAppearance: CompanionAppearance = useMemo(
-    () => ({
-      ...companionSummary.appearance,
-      speciesId: selectedSpecies.id,
-      colorwayId,
-      accessoryId:
-        selectedSpecies.id === companionSummary.appearance.speciesId
-          ? companionSummary.appearance.accessoryId
-          : selectedSpecies.defaultAccessoryId,
-      customCoatColor: null,
-      customImage:
-        selectedSpecies.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
-      customImageKind:
-        selectedSpecies.id === companionSummary.appearance.speciesId
-          ? companionSummary.appearance.customImageKind
-          : null,
-    }),
-    [colorwayId, companionSummary.appearance, selectedSpecies],
+    () => ({ ...companionSummary.appearance, ...lookDraft }),
+    [companionSummary.appearance, lookDraft],
   );
-  const resolvedCompanionName = companionName.trim() || selectedSpecies.defaultPersona[companionSummary.locale].name;
+  const { speciesId, colorwayId } = previewAppearance;
+  const selectedSpecies = getCompanionSpecies(speciesId);
+  const defaultName = selectedSpecies.defaultPersona[companionSummary.locale].name;
+  const companionName = nameDraft ?? (targetCompanionId ? companionSummary.name : defaultName);
+  const resolvedCompanionName = companionName.trim() || defaultName;
   const { patted, bubble, pat } = usePatReaction(selectedSpecies.id, companionSummary.locale);
 
   const activeWorkspaces = useMemo(() => workspaces.filter((w) => !w.archived && w.role !== "companion"), [workspaces]);
+  const welcomeExecutors = useMemo(() => sortExecutorsForWelcome(executors), [executors]);
   const readyExecutorsCount = useMemo(
-    () => executors.filter((e) => e.readiness.status === "ready" || e.readiness.status === "partial").length,
-    [executors],
+    () => welcomeExecutors.filter((e) => e.readiness.status === "ready" || e.readiness.status === "partial").length,
+    [welcomeExecutors],
   );
 
   const setPrefs = useCallback(
@@ -514,93 +493,14 @@ export function Onboarding() {
     [api.host, api.platform, api.ui, pairBusy, t],
   );
 
-  const stopWebCam = useCallback(() => {
-    if (webCamTimerRef.current !== null) {
-      clearInterval(webCamTimerRef.current);
-      webCamTimerRef.current = null;
-    }
-    if (webCamStreamRef.current) {
-      for (const track of webCamStreamRef.current.getTracks()) track.stop();
-      webCamStreamRef.current = null;
-    }
-    if (webCamVideoRef.current) {
-      webCamVideoRef.current.srcObject = null;
-    }
-    setWebCamOpen(false);
-  }, []);
-
-  useEffect(() => {
-    if (step.id !== "connect" && webCamOpen) stopWebCam();
-  }, [step.id, stopWebCam, webCamOpen]);
-
-  useEffect(() => () => stopWebCam(), [stopWebCam]);
-
-  const handleScanQr = useCallback(async () => {
-    if (pairBusy) return;
-    setPairError(null);
-    setPairSuccess(null);
-    const scanQrCode = api.platform.device?.scanQrCode;
-    if (scanQrCode) {
-      try {
-        const scanned = await scanQrCode();
-        if (!mountedRef.current) return;
-        if (scanned?.trim()) {
-          setInviteInput(scanned);
-          await redeemBrowserPairing(scanned);
-          return;
-        }
-      } catch (err) {
-        if (!mountedRef.current) return;
-        if (
-          (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError") ||
-          (err instanceof Error && err.name === "AbortError")
-        ) {
-          return;
-        }
-        if (!canUseBrowserCameraQrScanner()) {
-          setPairError(formatUserError(err, t));
-          triggerHaptic(api.platform, api.ui, "error");
-          return;
-        }
-      }
-    }
-    if (!canUseBrowserCameraQrScanner()) return;
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode: { ideal: "environment" } },
-        audio: false,
-      });
-      if (!mountedRef.current) {
-        for (const tr of stream.getTracks()) tr.stop();
-        return;
-      }
-      webCamStreamRef.current = stream;
-      setWebCamOpen(true);
-      requestAnimationFrame(() => {
-        const video = webCamVideoRef.current;
-        if (!video) return;
-        video.srcObject = stream;
-        void video.play().catch(() => {});
-      });
-      webCamTimerRef.current = setInterval(() => {
-        const video = webCamVideoRef.current;
-        if (!video || video.readyState < 2) return;
-        void decodeQrFromVideoFrame(video)
-          .then((rawValue) => {
-            if (!rawValue || !mountedRef.current) return;
-            stopWebCam();
-            setInviteInput(rawValue);
-            void redeemBrowserPairing(rawValue);
-          })
-          .catch(() => {});
-      }, 280);
-    } catch (err) {
-      stopWebCam();
-      if (!mountedRef.current) return;
-      setPairError(formatUserError(err, t));
-      triggerHaptic(api.platform, api.ui, "error");
-    }
-  }, [api.platform, api.ui, pairBusy, redeemBrowserPairing, stopWebCam, t]);
+  const camera = useHostQrCamera({
+    enabled: step.id === "connect" && !closing && !hasRemoteHosts && (!isHostConnected || connectShowForm) && !pairBusy,
+    nativeScan: api.platform.device?.scanQrCode,
+    onScan(value) {
+      setInviteInput(value);
+      void redeemBrowserPairing(value);
+    },
+  });
 
   useEffect(() => {
     if (!isTouchProfile) return;
@@ -615,165 +515,110 @@ export function Onboarding() {
     return () => window.removeEventListener("ramulus:deep-link", onDeepLink);
   }, [goToStep, isTouchProfile]);
 
-  const syncCompanion = useCallback(
-    async (next: { enabled: boolean; species: string; colorway: string; name: string }) => {
-      if (!connected) return;
-      const sp = getCompanionSpecies(next.species);
-      const basePersona = defaultPersonaForSpecies(sp.id, companionSummary.locale);
-      const cleanName = next.name.trim() || basePersona.name;
-      const targetCompanionId =
-        companionSummary.primaryCompanion?.companionId ?? companionSummary.companion?.companionId;
+  // Only the switch may create or resume a Companion. Other edits stay local
+  // while paused and never replace existing greetings, tone or rules.
+  const syncCompanion = async (patch: CompanionConfigurePatch, enable?: boolean) => {
+    if (!connected || pendingEnabled !== null) return;
+    if (enable === undefined && (!targetCompanionId || !companionSummary.enabled)) return;
+    const seq = ++companionSaveSeq.current;
+    if (enable !== undefined) setPendingEnabled(enable);
+    if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
+    setCompanionSyncState("saving");
+    let saved = false;
+    try {
       if (!targetCompanionId) {
-        if (!next.enabled || creatingCompanionRef.current) return;
-        creatingCompanionRef.current = true;
-        setCompanionSyncState("saving");
-        try {
-          const created = await createCompanion(
-            {
-              name: cleanName,
-              isPrimary: true,
-              pinned: true,
-              appearance: {
-                speciesId: sp.id,
-                colorwayId: next.colorway,
-                accessoryId: sp.defaultAccessoryId,
-                customCoatColor: null,
-                customImage: null,
-                customImageKind: null,
-              },
-              persona: {
-                name: cleanName,
-                tone: basePersona.tone,
-                greeting: basePersona.greeting.replace(basePersona.name, cleanName),
-                rules: basePersona.rules,
-              },
-            },
-            { silent: true },
-          );
-          if (!mountedRef.current) return;
-          if (!created.error) {
-            setCompanionSyncState("saved");
-            if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-            savedTimerRef.current = setTimeout(() => {
-              savedTimerRef.current = null;
-              if (mountedRef.current) setCompanionSyncState("idle");
-            }, 1800);
-          } else {
-            setCompanionSyncState("idle");
-          }
-        } finally {
-          creatingCompanionRef.current = false;
-        }
-        return;
-      }
-      setCompanionSyncState("saving");
-      const outcome = await configure(targetCompanionId, {
-        configured: true,
-        appearance: {
-          speciesId: sp.id,
-          colorwayId: next.colorway,
-          accessoryId:
-            sp.id === companionSummary.appearance.speciesId
-              ? companionSummary.appearance.accessoryId
-              : sp.defaultAccessoryId,
-          customCoatColor: null,
-          customImage: sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImage : null,
-          customImageKind:
-            sp.id === companionSummary.appearance.speciesId ? companionSummary.appearance.customImageKind : null,
-        },
-        persona: {
-          name: cleanName,
-          tone: companionPersona?.tone || basePersona.tone,
-          greeting: basePersona.greeting.replace(basePersona.name, cleanName),
-          rules: companionPersona?.rules.length ? companionPersona.rules : basePersona.rules,
-        },
-      });
-      if (!outcome.error && next.enabled !== companionSummary.enabled) {
-        await (next.enabled ? resumeCompanion(targetCompanionId) : pauseCompanion(targetCompanionId));
-      }
-      if (!mountedRef.current) return;
-      if (!outcome.error) {
-        setCompanionSyncState("saved");
-        if (savedTimerRef.current) clearTimeout(savedTimerRef.current);
-        savedTimerRef.current = setTimeout(() => {
-          savedTimerRef.current = null;
-          if (mountedRef.current) setCompanionSyncState("idle");
-        }, 1800);
+        if (!enable) return;
+        const persona = defaultPersonaForSpecies(speciesId, companionSummary.locale);
+        const outcome = await createCompanion({
+          name: resolvedCompanionName,
+          isPrimary: true,
+          pinned: true,
+          appearance: previewAppearance,
+          persona: {
+            ...persona,
+            name: resolvedCompanionName,
+            greeting: persona.greeting.replace(persona.name, resolvedCompanionName),
+          },
+        });
+        saved = outcome.receipt?.status === "accepted";
+      } else if (enable === false) {
+        saved = (await pauseCompanion(targetCompanionId))?.receipt?.status === "accepted";
       } else {
-        setCompanionSyncState("idle");
+        if (patch.appearance || patch.persona || !companionReady) {
+          const outcome = await configure(targetCompanionId, { configured: true, ...patch });
+          if (outcome.receipt?.status !== "accepted") return;
+        }
+        saved = !enable || (await resumeCompanion(targetCompanionId)).receipt?.status === "accepted";
       }
-    },
-    [
-      configure,
-      connected,
-      createCompanion,
-      pauseCompanion,
-      companionPersona,
-      companionSummary.appearance,
-      companionSummary.enabled,
-      companionSummary.locale,
-      companionSummary.companion?.companionId,
-      companionSummary.primaryCompanion?.companionId,
-      resumeCompanion,
-    ],
-  );
-
-  commitCompanionDefaultsRef.current = () => {
-    if (!companionEnabled) return;
-    setCompanionConfiguredInFlow(true);
-    if (!companionSummary.configured && !companionDirtyRef.current) {
-      companionDirtyRef.current = true;
-      void syncCompanion({ enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName });
+    } finally {
+      if (mountedRef.current && seq === companionSaveSeq.current) {
+        if (enable !== undefined) setPendingEnabled(null);
+        const showSaved = saved && enable !== false;
+        setCompanionSyncState(showSaved ? "saved" : "idle");
+        if (showSaved) {
+          if (patch.appearance) setLookDraft((current) => (current === patch.appearance ? null : current));
+          if (patch.persona) setNameDraft((current) => (current === nameDraft ? null : current));
+          savedTimerRef.current = setTimeout(() => {
+            savedTimerRef.current = null;
+            if (mountedRef.current) setCompanionSyncState("idle");
+          }, 1800);
+        }
+      }
     }
   };
 
-  const selectSpecies = (nextSpeciesId: string) => {
-    if (nextSpeciesId === speciesId && companionEnabled && companionReady) return;
-    companionDirtyRef.current = true;
-    setCompanionConfiguredInFlow(true);
+  commitCompanionDefaultsRef.current = () => {
+    if (companionEnabled && !companionReady && companionSyncState === "idle") void syncCompanion({});
+  };
+
+  const previewLook = (appearance: Partial<CompanionAppearance>) => {
     hapticSelection();
+    setLookDraft(appearance);
+    if (companionEnabled) void syncCompanion({ appearance });
+  };
+
+  const selectSpecies = (nextSpeciesId: string) => {
+    if (nextSpeciesId === speciesId) return;
     const sp = getCompanionSpecies(nextSpeciesId);
-    const nextColorway = sp.defaultColorwayId;
-    const prevDefault = getCompanionSpecies(speciesId).defaultPersona[companionSummary.locale].name;
-    const nextName =
-      !companionName.trim() || companionName.trim() === prevDefault
-        ? sp.defaultPersona[companionSummary.locale].name
-        : companionName;
-    setSpeciesId(sp.id);
-    setColorwayId(nextColorway);
-    setCompanionName(nextName);
-    setCompanionEnabled(true);
-    void syncCompanion({ enabled: true, species: sp.id, colorway: nextColorway, name: nextName });
+    previewLook({
+      speciesId: sp.id,
+      colorwayId: sp.defaultColorwayId,
+      accessoryId: sp.defaultAccessoryId,
+      accessoryIds: sp.defaultAccessoryId === "none" ? [] : [sp.defaultAccessoryId],
+      customCoatColor: null,
+      customAvatar: null,
+      customImage: null,
+      customImageKind: null,
+    });
   };
 
   const selectColorway = (nextColorwayId: string) => {
-    if (nextColorwayId === colorwayId && companionEnabled && companionReady) return;
-    companionDirtyRef.current = true;
-    setCompanionConfiguredInFlow(true);
-    hapticSelection();
-    setColorwayId(nextColorwayId);
-    setCompanionEnabled(true);
-    void syncCompanion({ enabled: true, species: speciesId, colorway: nextColorwayId, name: companionName });
+    if (nextColorwayId === colorwayId) return;
+    previewLook({
+      ...lookDraft,
+      colorwayId: nextColorwayId,
+      customCoatColor: null,
+      customAvatar: null,
+      customImage: null,
+      customImageKind: null,
+    });
   };
 
+  const nameChanged = nameDraft !== null && resolvedCompanionName !== companionSummary.name;
   const toggleCompanionEnabled = () => {
-    companionDirtyRef.current = true;
     hapticSelection();
-    const next = !companionEnabled;
-    if (next) setCompanionConfiguredInFlow(true);
-    setCompanionEnabled(next);
-    void syncCompanion({ enabled: next, species: speciesId, colorway: colorwayId, name: companionName });
-  };
-
-  const handleCompanionNameChange = (value: string) => {
-    companionDirtyRef.current = true;
-    setCompanionName(value);
+    void syncCompanion(
+      {
+        ...(lookDraft ? { appearance: lookDraft } : {}),
+        ...(nameChanged ? { persona: { name: resolvedCompanionName } } : {}),
+      },
+      !companionEnabled,
+    );
   };
 
   const commitCompanionName = () => {
-    companionDirtyRef.current = true;
-    setCompanionConfiguredInFlow(true);
-    void syncCompanion({ enabled: companionEnabled, species: speciesId, colorway: colorwayId, name: companionName });
+    if (!companionEnabled || !nameChanged) return;
+    void syncCompanion({ persona: { name: resolvedCompanionName } });
   };
 
   const refreshExecutors = async () => {
@@ -797,7 +642,7 @@ export function Onboarding() {
     const target = e.target as Element | null;
     if (
       target?.closest?.(
-        "button, a, input, textarea, select, [contenteditable], [role='slider'], .ob-species-grid, .rdir, .ob-connect-form, .host-pair-flow, .ob-rpv-frame, .ob-foot",
+        "button, a, input, textarea, select, [contenteditable], [role='slider'], .ob-ai-list, .ob-species-grid, .rdir, .ob-connect-form, .host-pair-flow, .ob-rpv-frame, .ob-foot",
       )
     ) {
       return;
@@ -887,13 +732,60 @@ export function Onboarding() {
       size: prefs.typography.proseSize,
       density: densityLabel,
     }),
-    layout: layoutSummary,
+    layout: largeLayout ? [t(`wb.view.${draftView}`), layoutSummary].join(" · ") : layoutSummary,
   };
 
-  const handleStartChatting = () => {
-    finish(() => {
-      if (activeWorkspaces.length > 0) api.actions.newAgent();
-    });
+  const primaryAction = (): MessageKey => {
+    if (returning) return "wb.view.return";
+    if (isPhone && isHostConnected && draftView === "worktrees") return "wb.view.openWorktrees";
+    if (!largeLayout) return isMobileRemote && !isHostConnected ? "ob.ready.enter" : "ob.ready.startChatting";
+    if (!connected) return "ob.ready.enter";
+    if (!activeWorkspaces.length) return "wb.openFolder";
+    return draftView === "worktrees" ? "wb.view.openWorktrees" : "wb.view.start";
+  };
+
+  const handleStartChatting = (event: React.MouseEvent<HTMLButtonElement>) => {
+    const selected = activeWorkspaces.find((ws) => ws.id === api.ui.getState().ws);
+    const complete = (workspaceId?: string) =>
+      finish(() => {
+        if (isPhone || seenSteps.has("layout") || pendingView) chooseWorkbenchView(api.ui, draftView);
+        if (isPhone && (returning || draftView === "worktrees")) return api.go("workbench");
+        if (returning) return;
+        if (!largeLayout) {
+          if (activeWorkspaces.length) api.actions.newAgent();
+          return;
+        }
+        if (!connected) return;
+        if (!activeWorkspaces.length) return api.actions.addWorkspace();
+        if (draftView === "threads") return api.actions.newAgent(workspaceId);
+        api.go("workbench");
+        api.ui.getState().set((s) => ({
+          ...(tier === "medium-sheet"
+            ? { sheet: true, rightSheet: false }
+            : { left: true, dockPriority: "left" as const }),
+          open: Object.fromEntries(
+            Object.entries(s.open).filter(([k]) => !k.startsWith("workbench:w:") && !k.startsWith("workbench:p:")),
+          ),
+        }));
+      });
+    if (largeLayout && !returning && connected && draftView === "threads" && !selected && activeWorkspaces.length > 1) {
+      api.overlays.menu(
+        event.currentTarget,
+        activeWorkspaces.map((ws) => ({
+          label: [ws.name, ws.branch !== ws.name && ws.branch].filter(Boolean).join(" · "),
+          icon: ws.branch ? "branch" : "folder",
+          run: () => complete(ws.id),
+        })),
+      );
+    } else complete(selected?.id ?? activeWorkspaces[0]?.id);
+  };
+
+  const handleConfigureProviders = () => {
+    if (canAuth && targetClient.vault) {
+      openAddCredentialDialog(api, { client: targetClient, isRemote: targetRemote });
+    } else {
+      finish(() => api.openSettings("providers"));
+    }
   };
 
   const handleSignInExecutor = (exec: ExecutorInfo) => {
@@ -1008,27 +900,18 @@ export function Onboarding() {
               {step.id === "welcome" ? (
                 <WelcomeStep
                   profile={profile}
+                  appearance={previewAppearance}
                   isMobileRemote={isMobileRemote}
                   isHostConnected={isHostConnected}
                   hostName={hostDisplayName}
                   canManageProviders={canAuth && connected}
-                  executors={executors}
+                  executors={welcomeExecutors}
                   readyCount={readyExecutorsCount}
                   refreshing={refreshingExec}
                   compact={isPhone}
                   railVisible={prefs.rail.visible}
                   onRefresh={() => void refreshExecutors()}
                   onSignInExecutor={handleSignInExecutor}
-                  onConfigureProviders={() => {
-                    if (canAuth && targetClient.vault) {
-                      openAddCredentialDialog(api, {
-                        client: targetClient,
-                        isRemote: targetRemote,
-                      });
-                      return;
-                    }
-                    finish(() => api.openSettings("providers"));
-                  }}
                   pendingLocalServices={pendingLocalServices}
                   adoptingLocalId={adoptingLocalId}
                   onAdoptLocalService={async (svc) => {
@@ -1050,7 +933,6 @@ export function Onboarding() {
                       setAdoptingLocalId(null);
                     }
                   }}
-                  onManageAgents={() => finish(() => api.openSettings("agents"))}
                 />
               ) : null}
 
@@ -1065,9 +947,7 @@ export function Onboarding() {
                   workspaces={activeWorkspaces}
                   hasRemoteHosts={hasRemoteHosts}
                   canScanQr={typeof api.platform.device?.scanQrCode === "function" || canUseBrowserCameraQrScanner()}
-                  webCamOpen={webCamOpen}
-                  webCamVideoRef={webCamVideoRef}
-                  onCloseWebCam={stopWebCam}
+                  camera={camera}
                   showPairForm={connectShowForm}
                   inviteInput={inviteInput}
                   pairBusy={pairBusy}
@@ -1085,7 +965,11 @@ export function Onboarding() {
                     if (pairSuccess) setPairSuccess(null);
                   }}
                   onSubmitInvite={() => void redeemBrowserPairing(inviteInput)}
-                  onScanQr={() => void handleScanQr()}
+                  onScanQr={() => {
+                    setPairError(null);
+                    setPairSuccess(null);
+                    void camera.start();
+                  }}
                   onRemotePaired={() => {
                     setInviteInput("");
                     setPairSuccess(t("host.registered"));
@@ -1107,6 +991,7 @@ export function Onboarding() {
                   companionName={companionName}
                   resolvedCompanionName={resolvedCompanionName}
                   companionEnabled={companionEnabled}
+                  switchingCompanion={pendingEnabled !== null}
                   showAllSpecies={showAllSpecies}
                   syncState={companionSyncState}
                   connected={connected}
@@ -1124,7 +1009,7 @@ export function Onboarding() {
                   onToggleShowAll={() => setShowAllSpecies((v) => !v)}
                   onSelectSpecies={selectSpecies}
                   onSelectColorway={selectColorway}
-                  onNameChange={handleCompanionNameChange}
+                  onNameChange={setNameDraft}
                   onNameCommit={commitCompanionName}
                   onToggleEnabled={toggleCompanionEnabled}
                   onJumpToConnect={hasConnectStep ? () => goToStep("connect", { openPairForm: true }) : undefined}
@@ -1146,6 +1031,8 @@ export function Onboarding() {
 
               {step.id === "layout" ? (
                 <WorkspaceLayoutStep
+                  view={draftView}
+                  onViewChange={setPendingView}
                   profile={profile}
                   prefs={prefs}
                   setPrefs={setPrefs}
@@ -1163,6 +1050,18 @@ export function Onboarding() {
               {step.id === "ready" ? (
                 <ReadyStep
                   profile={profile}
+                  phoneViewOptions={
+                    isPhone ? (
+                      <div className="ob-phone-views">
+                        <h2>{t("wb.view.question")}</h2>
+                        <WorkbenchViewOptions
+                          view={draftView}
+                          onViewChange={setPendingView}
+                          onHapticSelect={hapticSelection}
+                        />
+                      </div>
+                    ) : null
+                  }
                   isMobileRemote={isMobileRemote}
                   isHostConnected={isHostConnected}
                   hasHardwareKeyboard={hasHardwareKeyboard}
@@ -1177,7 +1076,7 @@ export function Onboarding() {
                   readyExecutorsCount={readyExecutorsCount}
                   connected={connected}
                   librarySettings={librarySettings ?? DEFAULT_LIBRARY_SETTINGS}
-                  recommendRouting={targetClient.recommendCapabilityRouting}
+                  recommendRouting={targetClient.deviceGrant ? undefined : targetClient.recommendCapabilityRouting}
                   onAdoptRouting={async (nextRouting) => {
                     const baseSettings = librarySettings ?? DEFAULT_LIBRARY_SETTINGS;
                     const res = await runCommand(
@@ -1196,6 +1095,14 @@ export function Onboarding() {
                   onExploreSuites={() => finish(() => openLibrarySection(api, "suites"))}
                   onHapticTap={() => triggerHaptic(api.platform, api.ui, "light")}
                   onJump={(idx) => go(idx)}
+                  agentSetup={
+                    !isMobileRemote || (isHostConnected && canAuth)
+                      ? {
+                          configureKey: handleConfigureProviders,
+                          manageAgents: () => finish(() => api.openSettings("agents")),
+                        }
+                      : undefined
+                  }
                   onAddFolder={() => finish(() => api.actions.addWorkspace())}
                   onPairDevice={() => {
                     if (hasConnectStep) {
@@ -1204,7 +1111,7 @@ export function Onboarding() {
                       finish(() => api.openSettings("peers"));
                     }
                   }}
-                  onGoCompanion={() => finish(() => api.go("companion"))}
+                  onGoCompanion={() => api.requestCompanionPreview(() => finish(() => api.go("companion")))}
                   onOpenCliAndSkills={
                     !isTouchProfile ? () => finish(() => api.openSettings("system", "sys.cli.section")) : undefined
                   }
@@ -1240,9 +1147,7 @@ export function Onboarding() {
                     : step.id === "connect" && !isHostConnected
                       ? "ob.connect.skip"
                       : step.id === "ready"
-                        ? isMobileRemote && !isHostConnected
-                          ? "ob.ready.enter"
-                          : "ob.ready.startChatting"
+                        ? primaryAction()
                         : "ob.next",
                 )}
               </span>
@@ -1257,8 +1162,45 @@ export function Onboarding() {
 
 /* ── Step 1: Welcome + Connect AI ────────────────────────────────────────────── */
 
+function OnboardingAccountIdentity({ user }: { user: CloudUser }) {
+  const [failedUrl, setFailedUrl] = useState<string | null>(null);
+  const { avatarUrl, displayName, plan } = user;
+  return (
+    <div className="ob-account-identity">
+      <span className="rm-acct-avatar is-sm" aria-hidden="true">
+        {avatarUrl && avatarUrl !== failedUrl ? (
+          <img src={avatarUrl} alt="" referrerPolicy="no-referrer" onError={() => setFailedUrl(avatarUrl)} />
+        ) : (
+          cloudUserInitials(displayName)
+        )}
+      </span>
+      <b className="ell" title={displayName}>
+        {displayName}
+      </b>
+      <span className="rm-acct-badge">{plan.toUpperCase()}</span>
+    </div>
+  );
+}
+
+function WelcomeAccount() {
+  const t = useT();
+  const account = useCloudAccountState();
+  if (account.hostStatus?.enabled === false) return null;
+  const user = activeCloudUser(account);
+
+  if (!user) {
+    return <WelcomeSignIn controlPlaneUrl={account.hostStatus?.controlPlaneUrl} hint={t("ob.welcome.accountHint")} />;
+  }
+  return (
+    <div className="welcome-account">
+      <OnboardingAccountIdentity user={user} />
+    </div>
+  );
+}
+
 function WelcomeStep({
   profile,
+  appearance,
   isMobileRemote,
   isHostConnected,
   hostName,
@@ -1270,13 +1212,12 @@ function WelcomeStep({
   railVisible,
   onRefresh,
   onSignInExecutor,
-  onConfigureProviders,
-  onManageAgents,
   pendingLocalServices,
   adoptingLocalId,
   onAdoptLocalService,
 }: {
   profile: OnboardingProfile;
+  appearance: CompanionAppearance;
   isMobileRemote: boolean;
   isHostConnected: boolean;
   hostName: string;
@@ -1288,20 +1229,23 @@ function WelcomeStep({
   railVisible: boolean;
   onRefresh: () => void;
   onSignInExecutor: (exec: ExecutorInfo) => void;
-  onConfigureProviders: () => void;
-  onManageAgents: () => void;
   pendingLocalServices: readonly DiscoveredLocalService[];
   adoptingLocalId: string | null;
   onAdoptLocalService: (svc: DiscoveredLocalService) => void | Promise<void>;
 }) {
   const t = useT();
   const nightly = useShell().platform.distribution === "nightly";
-  const checking = !executors.length || executors.some((e) => e.readiness.status === "probing");
-  const shownExecutors = useMemo(() => sortExecutorsForWelcome(executors).slice(0, 4), [executors]);
+  const checking = refreshing || executors.some((e) => e.readiness.status === "probing");
+  const listRef = useRef<HTMLDivElement>(null);
+  const { fade, onScroll } = useListScrollFade(
+    listRef,
+    `${isHostConnected}:${executors.length}:${pendingLocalServices.length}`,
+  );
 
   return (
     <div className="ob-welcome-grid">
       <div className="ob-welcome-copy">
+        <WelcomeMascot appearance={appearance} />
         <span className="ob-eyebrow">
           {t(
             isMobileRemote
@@ -1313,7 +1257,11 @@ function WelcomeStep({
         </span>
         <h1 tabIndex={-1}>{t(nightly ? "nightly.firstRun.title" : "ob.welcome.title")}</h1>
         <p className="ob-lead">{t(isMobileRemote ? "ob.welcome.mobileLead" : "ob.welcome.lead")}</p>
+        <WelcomeAccount />
+      </div>
 
+      <div className="ob-welcome-details">
+        <WelcomeHeroArt profile={profile} executors={executors} compact={compact} railVisible={railVisible} />
         {isMobileRemote && !isHostConnected ? (
           <section
             className="ob-mobile-welcome-card"
@@ -1362,14 +1310,16 @@ function WelcomeStep({
             </ul>
           </section>
         ) : (
-          <section className="ob-ai-card" aria-label={t("ob.welcome.aiTitle")}>
+          <section className="ob-ai-card" aria-label={t("set.agents")}>
             <div className="ob-ai-head">
-              <b>{isMobileRemote ? t("ob.connect.connected", { name: hostName }) : t("ob.welcome.aiTitle")}</b>
+              <b>{isMobileRemote ? t("ob.connect.connected", { name: hostName }) : t("set.agents")}</b>
               {isMobileRemote ? (
                 <span className="tag ok">{t("conn.live")}</span>
+              ) : checking && !readyCount ? (
+                <SurfacePending variant="inline" labelKey="agents.store.probing" />
               ) : executors.length > 0 ? (
                 <span className={`tag${readyCount > 0 ? " ok" : " att"}`}>
-                  {checking && !readyCount ? t("agents.store.probing") : t("ob.welcome.aiReady", { n: readyCount })}
+                  {t("ob.agents.readyCount", { ready: readyCount, total: executors.length })}
                 </span>
               ) : null}
               <button
@@ -1387,37 +1337,45 @@ function WelcomeStep({
               <p className="ob-ai-empty">{t("ob.welcome.mobileConnectedHint", { name: hostName })}</p>
             ) : null}
 
-            {shownExecutors.length > 0 ? (
-              <div className="ob-ai-list">
-                {shownExecutors.map((exec) => {
-                  const [chipLabel, chipTone] = statusChip(t, exec);
-                  const needsLogin = exec.readiness.status === "needs-login";
-                  return (
-                    <div key={exec.id} className="ob-ai-row">
-                      <span className="ob-exec-ic" aria-hidden="true">
-                        <ExecLogo executor={exec.id} />
-                      </span>
-                      <span className="ob-row-t">
-                        <b>
-                          <span className="ell">{exec.name}</span>
-                        </b>
-                      </span>
-                      {needsLogin && (!isMobileRemote || canManageProviders) ? (
-                        <button type="button" className="btn xs primary" onClick={() => onSignInExecutor(exec)}>
-                          {t("agents.store.pill.signIn")}
-                        </button>
-                      ) : (
-                        <span className={`set-status ${chipTone}`}>{chipLabel}</span>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            ) : null}
-
-            {pendingLocalServices.length > 0 ? (
-              <div className="ob-ai-list ob-ai-disc-list">
-                {pendingLocalServices.slice(0, 2).map((svc) => (
+            {executors.length > 0 || pendingLocalServices.length > 0 ? (
+              <div
+                className="ob-ai-list"
+                ref={listRef}
+                tabIndex={fade.top || fade.bottom ? 0 : undefined}
+                data-fade-top={fade.top}
+                data-fade-bottom={fade.bottom}
+                onScroll={onScroll}
+              >
+                {executors.length > 0 ? (
+                  <ul aria-label={t("ob.agents.detected")}>
+                    {executors.map((exec) => {
+                      const [chipLabel, chipTone] = statusChip(t, exec);
+                      const needsLogin = exec.readiness.status === "needs-login";
+                      return (
+                        <li key={exec.id} className="ob-ai-row">
+                          <span className="ob-exec-ic" aria-hidden="true">
+                            <ExecLogo executor={exec.id} />
+                          </span>
+                          <span className="ob-row-t">
+                            <b>
+                              <span className="ell">{exec.name}</span>
+                            </b>
+                          </span>
+                          {needsLogin && (!isMobileRemote || canManageProviders) ? (
+                            <button type="button" className="btn xs" onClick={() => onSignInExecutor(exec)}>
+                              {t("agents.store.pill.signIn")}
+                            </button>
+                          ) : exec.readiness.status === "probing" ? (
+                            <SurfacePending variant="value" labelKey="agents.store.probing" />
+                          ) : (
+                            <span className={`set-status ${chipTone}`}>{chipLabel}</span>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                ) : null}
+                {pendingLocalServices.map((svc) => (
                   <div key={svc.id} className="ob-ai-row ob-ai-row-disc">
                     <span className="ob-exec-ic" aria-hidden="true">
                       <ProviderLogo provider={svc.kind} kind="custom_gateway" />
@@ -1429,7 +1387,7 @@ function WelcomeStep({
                     </span>
                     <button
                       type="button"
-                      className="btn xs primary"
+                      className="btn xs"
                       disabled={adoptingLocalId !== null}
                       onClick={() => void onAdoptLocalService(svc)}
                     >
@@ -1438,34 +1396,11 @@ function WelcomeStep({
                   </div>
                 ))}
               </div>
-            ) : null}
-
-            {!isMobileRemote && readyCount === 0 && !checking ? (
-              <p className="ob-ai-empty">{t("ob.welcome.aiEmpty")}</p>
-            ) : null}
-
-            {!isMobileRemote || canManageProviders ? (
-              <div className="ob-ai-acts">
-                <button
-                  type="button"
-                  className={`btn xs${readyCount === 0 ? " primary" : ""}`}
-                  onClick={onConfigureProviders}
-                >
-                  <Icon name="key" cls="xs" />
-                  <span>{t("ob.welcome.configureKey")}</span>
-                </button>
-                <button type="button" className="btn xs ghost" onClick={onManageAgents}>
-                  <Icon name="agent" cls="xs" />
-                  <span>{t("ob.welcome.manageAgents")}</span>
-                </button>
-              </div>
+            ) : !checking ? (
+              <p className="ob-ai-empty">{t("ob.agents.empty")}</p>
             ) : null}
           </section>
         )}
-      </div>
-
-      <div className="ob-welcome-art">
-        <WelcomeHeroArt profile={profile} executors={executors} compact={compact} railVisible={railVisible} />
       </div>
     </div>
   );
@@ -1483,9 +1418,7 @@ function ConnectStep({
   workspaces,
   hasRemoteHosts,
   canScanQr,
-  webCamOpen,
-  webCamVideoRef,
-  onCloseWebCam,
+  camera,
   showPairForm,
   inviteInput,
   pairBusy,
@@ -1506,9 +1439,7 @@ function ConnectStep({
   workspaces: readonly Workspace[];
   hasRemoteHosts: boolean;
   canScanQr: boolean;
-  webCamOpen: boolean;
-  webCamVideoRef: RefObject<HTMLVideoElement | null>;
-  onCloseWebCam: () => void;
+  camera: ReturnType<typeof useHostQrCamera>;
   showPairForm: boolean;
   inviteInput: string;
   pairBusy: boolean;
@@ -1588,15 +1519,17 @@ function ConnectStep({
               />
             ) : (
               <>
-                {canScanQr ? (
+                {camera.state ? (
+                  <HostQrCameraViewfinder camera={camera} />
+                ) : canScanQr ? (
                   <button
                     type="button"
                     className="host-scan-hero ob-connect-scan"
-                    disabled={pairBusy}
+                    disabled={pairBusy || camera.scanning}
                     onClick={onScanQr}
                   >
                     <span className="host-scan-hero-ic" aria-hidden="true">
-                      {pairBusy ? <span className="spin" /> : <Icon name="camera" cls="md" />}
+                      {pairBusy || camera.scanning ? <span className="spin" /> : <Icon name="camera" cls="md" />}
                     </span>
                     <span className="host-scan-hero-copy">
                       <b>{t("ob.connect.scanQr")}</b>
@@ -1607,8 +1540,6 @@ function ConnectStep({
                     </span>
                   </button>
                 ) : null}
-
-                {webCamOpen ? <HostQrCameraViewfinder videoRef={webCamVideoRef} onCancel={onCloseWebCam} /> : null}
 
                 <div className="ob-connect-card ob-connect-paste">
                   <form className="ob-connect-form" onSubmit={handleSubmit}>
@@ -1692,6 +1623,7 @@ function LookAndCompanionStep({
   companionName,
   resolvedCompanionName,
   companionEnabled,
+  switchingCompanion,
   showAllSpecies,
   syncState,
   connected,
@@ -1721,6 +1653,7 @@ function LookAndCompanionStep({
   companionName: string;
   resolvedCompanionName: string;
   companionEnabled: boolean;
+  switchingCompanion: boolean;
   showAllSpecies: boolean;
   syncState: "idle" | "saving" | "saved";
   connected: boolean;
@@ -1742,13 +1675,94 @@ function LookAndCompanionStep({
   const t = useT();
   const systemLocale = useSystemLocale();
   const { appearance: resolvedAppearance } = useResolvedTheme();
-  const previewGlass = resolvedAppearance === "dark" ? prefs.darkGlass : prefs.glass;
+  const dark = resolvedAppearance === "dark";
+  const previewGlass = dark ? prefs.darkGlass : prefs.glass;
+  const reduced = usePrefersReducedTransparency();
   const selection = resolveThemeSelection(prefs, resolvedAppearance);
   const paletteGroup = useId();
   const nameId = useId();
   const cardPointer = useRef<{ palette: Palette; x: number; y: number } | null>(null);
   const isTouchProfile = profile === "phone" || profile === "tablet";
   const glassLabel = t(hasTranslucency ? "ob.atmo.glass" : "appearance.glass");
+
+  const setGlass = (value: number) => setPrefs(glassPatch(dark, compact, { frame: value, stage: null }));
+  const canApplySample = !hasTranslucency && (prefs.backdrop === "none" || prefs.backdrop === "aurora");
+  const sampleActive = prefs.backdrop === "aurora";
+  const sampleLabel = t("ob.atmo.useSample", { name: t("appearance.backdrop.aurora") });
+  // Follow the onboarding sheet’s single column breakpoint so the preview
+  // stays next to the palette controls in both reading and keyboard order.
+  const inlineMaterial = useViewport().w <= 1020 || compact;
+  const stageOverride = compact ? null : dark ? prefs.darkStageGlass : prefs.stageGlass;
+  const material = (
+    <section className="ob-material" aria-label={glassLabel} data-aurora-preview="">
+      <AtmospherePreview
+        profile={profile}
+        zoom={isTouchProfile ? TEXT_SCALE_FACTOR[prefs.textScale] : prefs.zoom}
+        trafficLights={hasTrafficLights}
+        rail={prefs.rail}
+      />
+      {reduced ? (
+        <p className="ob-plat-note">{t("set.appearance.reducedTransparency")}</p>
+      ) : (
+        <div className="ob-material-controls">
+          <div className="ob-material-head">
+            <span className="ob-label">{glassLabel}</span>
+            <fieldset className="ob-seg" aria-label={glassLabel}>
+              {GLASS_STOPS.map(([name, key]) => {
+                const preset = glassPreset(name, dark, compact);
+                return (
+                  <button
+                    type="button"
+                    key={name}
+                    aria-pressed={
+                      previewGlass === preset.frame &&
+                      (stageOverride === preset.stage || (name === "solid" && stageOverride === 0))
+                    }
+                    data-level={preset.frame}
+                    onClick={() => {
+                      onHapticSelect();
+                      setPrefs(glassPatch(dark, compact, preset));
+                    }}
+                  >
+                    <span className="ob-material-dot" aria-hidden="true" />
+                    {t(key)}
+                  </button>
+                );
+              })}
+            </fieldset>
+          </div>
+          <RangeSlider
+            deferWhileDragging
+            label={glassLabel}
+            value={previewGlass}
+            min={0}
+            max={100}
+            step={5}
+            unit="%"
+            onChange={setGlass}
+          />
+          {canApplySample ? (
+            <label className="ob-material-sample">
+              <span className="ob-material-swatch" aria-hidden="true" />
+              <span>{sampleLabel}</span>
+              <button
+                className="switch"
+                type="button"
+                role="switch"
+                aria-checked={sampleActive}
+                aria-label={sampleLabel}
+                disabled={!sampleActive && !previewGlass && !stageOverride}
+                onClick={() => {
+                  onHapticSelect();
+                  setPrefs({ backdrop: sampleActive ? "none" : "aurora" });
+                }}
+              />
+            </label>
+          ) : null}
+        </div>
+      )}
+    </section>
+  );
 
   const modes: [Appearance, IconName, MessageKey][] = [
     ["system", "monitor", "appearance.system"],
@@ -1866,25 +1880,7 @@ function LookAndCompanionStep({
           </div>
         </div>
 
-        {/* Translucency Slider */}
-        <div className="ob-field">
-          <span className="ob-label">{glassLabel}</span>
-          <div className="ob-slider-card">
-            <TranslucencySlider label={glassLabel} />
-          </div>
-        </div>
-
-        {compact ? (
-          <div className="ob-mobile-inline-pv">
-            <AtmospherePreview
-              profile={profile}
-              zoom={TEXT_SCALE_FACTOR[prefs.textScale]}
-              glass={previewGlass}
-              trafficLights={hasTrafficLights}
-              rail={prefs.rail}
-            />
-          </div>
-        ) : null}
+        {inlineMaterial ? <div className="ob-mobile-inline-pv">{material}</div> : null}
 
         {/* Compact Companion Selector Card */}
         <section className="ob-companion-panel" aria-label={t("ob.look.companionSec")}>
@@ -1902,6 +1898,7 @@ function LookAndCompanionStep({
                 role="switch"
                 aria-checked={companionEnabled}
                 aria-label={t("ob.companion.enable")}
+                disabled={!connected || switchingCompanion}
                 onClick={onToggleEnabled}
               />
             </div>
@@ -1918,6 +1915,8 @@ function LookAndCompanionStep({
                 </button>
               ) : null}
             </div>
+          ) : !companionEnabled ? (
+            <p className="ob-plat-note">{t("ob.companion.previewOnly")}</p>
           ) : null}
 
           {compact ? (
@@ -1933,7 +1932,7 @@ function LookAndCompanionStep({
             />
           ) : null}
 
-          <fieldset className="ob-species-grid" aria-label={t("ob.companion.species")}>
+          <fieldset disabled={switchingCompanion} className="ob-species-grid" aria-label={t("ob.companion.species")}>
             {visibleSpecies.map((sp) => {
               const active = sp.id === speciesId;
               return (
@@ -1971,6 +1970,7 @@ function LookAndCompanionStep({
                 id={nameId}
                 className="input ob-name-input"
                 value={companionName}
+                disabled={switchingCompanion}
                 maxLength={32}
                 placeholder={t("ob.companion.namePlaceholder")}
                 onChange={(e) => onNameChange(e.target.value)}
@@ -1985,7 +1985,7 @@ function LookAndCompanionStep({
 
             <div className="ob-field">
               <span className="ob-label">{t("ob.companion.colorway")}</span>
-              <fieldset className="ob-swatches" aria-label={t("ob.companion.colorway")}>
+              <fieldset disabled={switchingCompanion} className="ob-swatches" aria-label={t("ob.companion.colorway")}>
                 {currentSpecies.colorways.map((cw) => (
                   <button
                     key={cw.id}
@@ -2010,13 +2010,7 @@ function LookAndCompanionStep({
 
       {!compact ? (
         <aside className="ob-pv ob-look-pv" aria-label={t("ob.step.look")}>
-          <AtmospherePreview
-            profile={profile}
-            zoom={isTouchProfile ? TEXT_SCALE_FACTOR[prefs.textScale] : prefs.zoom}
-            glass={previewGlass}
-            trafficLights={hasTrafficLights}
-            rail={prefs.rail}
-          />
+          {inlineMaterial ? null : material}
           <CompanionSanctuaryArt
             appearance={appearance}
             enabled={companionEnabled}
@@ -2244,7 +2238,42 @@ function TypographyStep({
 
 /* ── Step 4/5 (Desktop & Tablet): Navigation & Rail Layout Showcase ─────────── */
 
+function WorkbenchViewOptions({
+  view,
+  onViewChange,
+  onHapticSelect,
+}: {
+  view: WorkbenchView;
+  onViewChange: (view: WorkbenchView) => void;
+  onHapticSelect: () => void;
+}) {
+  const t = useT();
+  return (
+    <div className="ob-view-choice">
+      <p className="ob-view-note">{t("wb.view.deviceHint")}</p>
+      <WizardOptionGroup label={t("wb.view")} layout="grid" cls="ob-views">
+        {(["threads", "worktrees"] as const).map((mode) => (
+          <WizardOptionCard
+            key={mode}
+            icon={mode === "threads" ? "annotate" : "branch"}
+            badge={t(mode === "threads" ? "wb.view.simple" : "wb.view.advanced")}
+            selected={view === mode}
+            onSelect={() => {
+              onHapticSelect();
+              onViewChange(mode);
+            }}
+            title={t(`wb.view.${mode}`)}
+            description={t(mode === "threads" ? "wb.view.threadDescription" : "wb.view.treeDescription")}
+          />
+        ))}
+      </WizardOptionGroup>
+    </div>
+  );
+}
+
 function WorkspaceLayoutStep({
+  view,
+  onViewChange,
   profile,
   prefs,
   setPrefs,
@@ -2257,6 +2286,8 @@ function WorkspaceLayoutStep({
   hasHardwareKeyboard,
   onHapticSelect,
 }: {
+  view: WorkbenchView;
+  onViewChange: (view: WorkbenchView) => void;
   profile: OnboardingProfile;
   prefs: Prefs;
   setPrefs: (p: Partial<Prefs>) => void;
@@ -2311,9 +2342,9 @@ function WorkspaceLayoutStep({
     <div className="ob-split ob-layout-split">
       <div className="ob-main">
         <div className="ob-h-row">
-          <h1 tabIndex={-1}>{t("ob.layout.title")}</h1>
+          <h1 tabIndex={-1}>{t("wb.view.question")}</h1>
         </div>
-        <p className="ob-lead">{t("ob.layout.lead")}</p>
+        <WorkbenchViewOptions view={view} onViewChange={onViewChange} onHapticSelect={onHapticSelect} />
 
         <div className="ob-sec-h">
           <span>{t("ob.layout.modeLabel")}</span>
@@ -2384,12 +2415,12 @@ function WorkspaceLayoutStep({
         </div>
 
         {rail.visible ? (
-          <>
-            <div className="ob-sec-h ob-layout-items-head">
-              <span>{t("ob.layout.itemsTitle")}</span>
-              <span className="tag ok">{t("ob.layout.itemsCount", { n: entryCount })}</span>
-            </div>
-
+          <Disclosure
+            variant="section"
+            className="ob-layout-items-head"
+            summary={t("ob.layout.itemsTitle")}
+            trailing={<span className="tag ok">{t("ob.layout.itemsCount", { n: entryCount })}</span>}
+          >
             <fieldset className="ob-rail-chips" aria-label={t("ob.layout.itemsTitle")}>
               <button
                 type="button"
@@ -2460,7 +2491,7 @@ function WorkspaceLayoutStep({
                 onClick={toggleGuide}
               />
             </div>
-          </>
+          </Disclosure>
         ) : (
           <div className="ob-norail-card">
             <div className="ob-norail-head">
@@ -2497,6 +2528,7 @@ function WorkspaceLayoutStep({
 
       <aside className="ob-pv ob-layout-pv" aria-label={t("ob.step.layout")}>
         <RailLayoutPreview
+          view={view}
           profile={profile}
           rail={rail}
           dests={dests}
@@ -2577,6 +2609,7 @@ function computeLocalRecommendedRouting(
 
 function ReadyStep({
   profile,
+  phoneViewOptions,
   isMobileRemote,
   isHostConnected,
   hasHardwareKeyboard,
@@ -2596,11 +2629,13 @@ function ReadyStep({
   onExploreSuites,
   onHapticTap,
   onJump,
+  agentSetup,
   onAddFolder,
   onPairDevice,
   onGoCompanion,
   onOpenCliAndSkills,
 }: {
+  phoneViewOptions: React.ReactNode;
   profile: OnboardingProfile;
   isMobileRemote: boolean;
   isHostConnected: boolean;
@@ -2626,6 +2661,7 @@ function ReadyStep({
   onExploreSuites: () => void;
   onHapticTap: () => void;
   onJump: (idx: number) => void;
+  agentSetup: { configureKey: () => void; manageAgents: () => void } | undefined;
   onAddFolder: () => void;
   onPairDevice: () => void;
   onGoCompanion: () => void;
@@ -2717,6 +2753,7 @@ function ReadyStep({
 
       <div className="ob-ready-grid">
         <div className="ob-ready-col">
+          {phoneViewOptions}
           <div className="ob-list ob-sum">
             {reviewRows.map((row) => (
               <button key={row.id} type="button" className="ob-row ob-sum-r" onClick={() => onJump(row.idx)}>
@@ -2750,6 +2787,18 @@ function ReadyStep({
                 <Icon name="companion" cls="xs" />
                 <span>{showCompanion ? t("ob.ready.goCompanion", { name: companionName }) : t("rail.companion")}</span>
               </button>
+              {agentSetup ? (
+                <>
+                  <button type="button" className="btn ghost sm" onClick={agentSetup.configureKey}>
+                    <Icon name="key" cls="xs" />
+                    <span>{t("ob.welcome.configureKey")}</span>
+                  </button>
+                  <button type="button" className="btn ghost sm" onClick={agentSetup.manageAgents}>
+                    <Icon name="agent" cls="xs" />
+                    <span>{t("ob.welcome.manageAgents")}</span>
+                  </button>
+                </>
+              ) : null}
               {onOpenCliAndSkills ? (
                 <button type="button" className="btn ghost sm" onClick={onOpenCliAndSkills}>
                   <Icon name="term" cls="xs" />
@@ -2759,55 +2808,14 @@ function ReadyStep({
             </div>
           </div>
 
-          {!cloudDisabled ? (
+          {!cloudDisabled && cloudUser ? (
             <div className="ob-ready-cloud-card">
               <div className="ob-ready-cloud-copy">
-                <div className="ob-ready-cloud-head">
-                  <Icon name={cloudUser ? "shield" : "user"} cls="xs" />
-                  <b>{cloudUser ? cloudUser.displayName : t("cloudAccount.obReadyTitle")}</b>
-                  {cloudUser ? <span className="rm-acct-badge">{cloudUser.plan.toUpperCase()}</span> : null}
-                </div>
-                <p>
-                  {cloudUser
-                    ? cloudAcct.syncState === "locked"
-                      ? t("cloudSync.unlockSub")
-                      : t("cloudAccount.obReadySignedInSub")
-                    : t("cloudAccount.obReadySub")}
-                </p>
+                <OnboardingAccountIdentity user={cloudUser} />
+                <p>{t(cloudAcct.syncState === "locked" ? "cloudSync.unlockSub" : "cloudAccount.obReadySignedInSub")}</p>
               </div>
               <div className="ob-ready-cloud-acts">
-                {!cloudUser ? (
-                  <>
-                    <button
-                      type="button"
-                      className="btn xs"
-                      onClick={() =>
-                        void startCloudOAuthProvider(api, "github").catch(() => openCloudSignInDialog(api))
-                      }
-                    >
-                      <GitHubMark size={13} />
-                      <span>GitHub</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn xs"
-                      onClick={() =>
-                        void startCloudOAuthProvider(api, "google").catch(() => openCloudSignInDialog(api))
-                      }
-                    >
-                      <GoogleMark size={13} />
-                      <span>Google</span>
-                    </button>
-                    <button
-                      type="button"
-                      className="btn xs primary"
-                      onClick={() => openCloudSignInDialog(api, { initialEmailOpen: true })}
-                    >
-                      <Icon name="at" cls="xs" />
-                      <span>{t("cloudAccount.emailShort")}</span>
-                    </button>
-                  </>
-                ) : cloudAcct.syncState === "locked" ? (
+                {cloudAcct.syncState === "locked" ? (
                   <button
                     type="button"
                     className="btn xs primary"

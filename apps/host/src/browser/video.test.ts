@@ -2,14 +2,85 @@ import { spawnSync } from "node:child_process";
 import { BROWSER_FRAME_LIMIT } from "@ramulus/core";
 import { describe, expect, it, vi } from "vitest";
 import { RTCPeerConnection, useVP8 } from "werift";
-import { BrowserVideo, browserVideoOffer, browserVideoRoute, IvfReader } from "./video.ts";
+import { BrowserVideo, BrowserVideoQueue, browserVideoOffer, browserVideoRoute, IvfReader } from "./video.ts";
 
 describe("Browser video transport", () => {
+  it("adapts from 60 to 120 Hz and ignores invalid hints", () => {
+    vi.useFakeTimers();
+    const write = vi.fn();
+    const queue = new BrowserVideoQueue(write);
+    try {
+      for (let i = 0; i < 240; i++) {
+        if (i === 60) queue.setRefresh(600);
+        if (i === 120) {
+          expect(write.mock.calls.length).toBeGreaterThanOrEqual(59);
+          expect(write.mock.calls.length).toBeLessThanOrEqual(61);
+          queue.setRefresh(120);
+        }
+        queue.push(Uint8Array.of(i), Math.round((i * 1000) / 120));
+        vi.advanceTimersByTime(i % 3 === 2 ? 9 : 8);
+        queue.complete();
+      }
+      expect(write.mock.calls.length).toBeGreaterThanOrEqual(179);
+      expect(write.mock.calls.length).toBeLessThanOrEqual(181);
+    } finally {
+      queue.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the last capture while the encoder is blocked and drops late, duplicate and cancelled work", () => {
+    vi.useFakeTimers();
+    const write = vi.fn();
+    const queue = new BrowserVideoQueue(write);
+    try {
+      for (let i = 0; i < 12; i++) {
+        queue.push(Uint8Array.of(i), i * 17);
+        vi.advanceTimersByTime(17);
+      }
+      queue.push(Uint8Array.of(8), 8 * 17);
+      expect(write.mock.calls).toEqual([[Uint8Array.of(0)], [Uint8Array.of(1)]]);
+      expect(queue.stalled).toBe(true);
+      expect(queue.complete()).toBe(0);
+      expect(queue.stalled).toBe(false);
+      expect(write).toHaveBeenLastCalledWith(Uint8Array.of(11));
+      queue.push(Uint8Array.of(11), 11 * 17);
+      expect(queue.complete()).toBe(17);
+      expect(queue.complete()).toBe(11 * 17);
+      queue.push(Uint8Array.of(12), 12 * 17);
+      queue.close();
+      vi.runAllTimers();
+      expect(queue.complete()).toBeUndefined();
+      expect(write).toHaveBeenCalledTimes(3);
+    } finally {
+      queue.close();
+      vi.useRealTimers();
+    }
+  });
+  it("only treats a continuously full encoder as stalled", () => {
+    vi.useFakeTimers();
+    const queue = new BrowserVideoQueue(vi.fn());
+    try {
+      queue.push(Uint8Array.of(1), 0);
+      vi.advanceTimersByTime(800);
+      expect(queue.stalled).toBe(false);
+      queue.push(Uint8Array.of(2), 800);
+      vi.advanceTimersByTime(149);
+      expect(queue.stalled).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect(queue.stalled).toBe(true);
+      queue.complete();
+      expect(queue.stalled).toBe(false);
+    } finally {
+      queue.close();
+      vi.useRealTimers();
+    }
+  });
   const vp8 = spawnSync("ffmpeg", ["-hide_banner", "-encoders"], { encoding: "utf8", timeout: 5000 }).stdout?.includes(
     "libvpx ",
   );
   it.runIf(vp8)(
-    "sends JPEG captures over a receive-only VP8 peer and resumes stills after idle",
+    "sends isolated captures immediately over VP8 and keeps the capture cadence across delivery jitter",
     async () => {
       const capture = spawnSync(
         "ffmpeg",
@@ -30,8 +101,11 @@ describe("Browser video transport", () => {
       viewer.addTransceiver("video", { direction: "recvonly" });
       const send = vi.fn();
       const video = new BrowserVideo(browserVideoRoute("127.0.0.1", "127.0.0.1"), send);
-      const push = () => video.push(capture.stdout, 640, 360, Date.now());
+      let capturedAt = 1_800_000_000_000;
+      const push = () => video.push(capture.stdout, 640, 360, Date.now(), capturedAt);
       video.enable(true);
+      // Reoffer just the first image while ICE connects. The pacer admits
+      // its timestamp once, so waiting for a second JPEG would deadlock.
       const timer = setInterval(push, 40);
       try {
         expect(push()).toBe(false);
@@ -42,14 +116,32 @@ describe("Browser video transport", () => {
         const answer = send.mock.lastCall?.[0];
         expect(answer).toMatchObject({ type: "rtc_answer", id: 1 });
         await viewer.setRemoteDescription({ type: "answer", sdp: answer.sdp });
-        await vi.waitFor(() => expect(received).toHaveBeenCalled(), { timeout: 3500 });
+        const timestamps = () => received.mock.calls.filter(([p]) => p.header.marker).map(([p]) => p.header.timestamp);
+        await vi.waitFor(() => expect(timestamps()).toHaveLength(1), { timeout: 3500 });
+        clearInterval(timer);
         expect(push()).toBe(false);
         await video.signal({ type: "rtc_playing", id: 1 });
+        capturedAt += 17;
         expect(push()).toBe(true);
-        video.stop();
+        await vi.waitFor(() => expect(timestamps()).toHaveLength(2));
+        const [first, second] = timestamps();
+        expect((second - first) >>> 0).toBe(17 * 90);
+        await video.signal({ type: "rtc_failed", id: 1 });
         expect(send).toHaveBeenLastCalledWith({ type: "rtc_stop", id: 1 });
         await video.signal({ type: "rtc_playing", id: 1 });
         expect(push()).toBe(false);
+        expect(send).toHaveBeenLastCalledWith({ type: "rtc_stop", id: 1 });
+        expect(video.available).toBe(true);
+        // A new motion frame, not a timer, triggers another negotiation.
+        expect(video.push(capture.stdout, 640, 360, Date.now() + 1_000)).toBe(false);
+        expect(send).toHaveBeenLastCalledWith({ type: "rtc_start", id: 2, width: 640, height: 360 });
+        await video.signal({ type: "rtc_failed", id: 1 });
+        expect(send).toHaveBeenLastCalledWith({ type: "rtc_start", id: 2, width: 640, height: 360 });
+        // A failed setup must not loop while the user keeps scrolling.
+        await video.signal({ type: "rtc_failed", id: 2 });
+        expect(video.available).toBe(false);
+        expect(video.push(capture.stdout, 640, 360, Date.now() + 60_000)).toBe(false);
+        expect(send).toHaveBeenLastCalledWith({ type: "rtc_stop", id: 2 });
       } finally {
         clearInterval(timer);
         video.stop();

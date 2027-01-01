@@ -13,7 +13,11 @@ import { createHost } from "../host.ts";
 import { attachServerUpgrade, createApp } from "../server.ts";
 import { type ComputerActor, ComputerCoordinator } from "./coordinator.ts";
 import type { PersistentIpcClient } from "./ipc-client.ts";
+import { LiveControlSampler, visibleLiveControls } from "./live-context.ts";
 import { ComputerLiveCredentialsStore, maskSecretKey } from "./live-credentials.ts";
+import { LiveObservation } from "./live-observation.ts";
+import { LivePlanStream } from "./live-plan-execution.ts";
+import { explicitMoves } from "./live-point.ts";
 import type {
   LiveRealtimeAdapterFactory,
   LiveRealtimeAudioChunk,
@@ -25,7 +29,7 @@ import type {
   LiveRealtimeToolResultInput,
   LiveRealtimeVideoFrame,
 } from "./live-runner.ts";
-import { createDefaultLiveRealtimeAdapter, openAiLivePolicy } from "./live-runner.ts";
+import { createDefaultLiveRealtimeAdapter, geminiLiveTurnCoverage, openAiLivePolicy } from "./live-runner.ts";
 import { LiveTimingWindow } from "./telemetry.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -123,6 +127,13 @@ function createMockRealtimeSession(config: LiveRealtimeSessionConfig): MockRealt
 }
 
 class FakeIpcClient extends EventEmitter {
+  target = SAMPLE_TARGET;
+  async agentTool(
+    _input: { name: string; session: string; args: Record<string, unknown> },
+    _signal?: AbortSignal,
+  ): Promise<unknown> {
+    return { structuredContent: { pid: this.target.pid, window_id: this.target.windowId, elements: [] } };
+  }
   connected = true;
   frameSeq = 100;
   advanceFrameEachCall = true;
@@ -147,10 +158,10 @@ class FakeIpcClient extends EventEmitter {
     this.connected = false;
   }
   async listTargets() {
-    return { targets: [SAMPLE_TARGET], geometryEpoch: SAMPLE_TARGET.geometryEpoch };
+    return { targets: [this.target], geometryEpoch: this.target.geometryEpoch };
   }
   async subscribeTargets() {
-    return { targets: [SAMPLE_TARGET], geometryEpoch: SAMPLE_TARGET.geometryEpoch };
+    return { targets: [this.target], geometryEpoch: this.target.geometryEpoch };
   }
   async configure() {
     return { ok: true };
@@ -181,7 +192,7 @@ class FakeIpcClient extends EventEmitter {
         frameSeq: this.frameSeq,
         captureTsUs: Date.now() * 1000,
         geometryEpoch: SAMPLE_TARGET.geometryEpoch,
-        displayId: 1,
+        displayId: 1 as number | null,
         cursorNx: 0.5,
         cursorNy: 0.5,
       },
@@ -366,15 +377,29 @@ describe("ComputerLiveCredentialsStore", () => {
 });
 
 describe("Live provider wire protocol on loopback", () => {
+  it("requests video between utterances only for known Gemini 2.5 models on the native endpoint", () => {
+    const config = { provider: "gemini_live", model: "gemini-2.5-flash-native-audio" } as const;
+    const coverage = { turnCoverage: "TURN_INCLUDES_AUDIO_ACTIVITY_AND_ALL_VIDEO" };
+    expect(geminiLiveTurnCoverage(config)).toEqual(coverage);
+    expect(
+      geminiLiveTurnCoverage({ ...config, model: "models/gemini-2.5-flash-native-audio-preview-12-2025" }),
+    ).toEqual(coverage);
+    expect(geminiLiveTurnCoverage({ ...config, endpointUrl: "wss://example.test/live" })).toBeUndefined();
+    expect(geminiLiveTurnCoverage({ ...config, model: "gemini-live-1" })).toBeUndefined();
+    expect(geminiLiveTurnCoverage({ ...config, vadEnabled: false })).toBeUndefined();
+  });
   it("selects semantic endpoints for known OpenAI sessions without changing proxies or manual turns", () => {
     const config = { provider: "openai_realtime", model: "gpt-realtime" } as const;
+    expect(openAiLivePolicy({ ...config, concurrentPlanning: false }).concurrentPlanning).toBe(false);
     expect(openAiLivePolicy(config)).toEqual({
+      concurrentPlanning: true,
       turnDetection: { type: "semantic_vad", eagerness: "auto" },
       truncation: { type: "retention_ratio", retention_ratio: 0.8 },
     });
     expect(openAiLivePolicy({ ...config, vadEnabled: false }).turnDetection).toBeNull();
     for (const endpointUrl of ["wss://example.com/v1/realtime", "wss://api.openai.com/v1/realtime?model=custom"]) {
       expect(openAiLivePolicy({ ...config, endpointUrl })).toEqual({
+        concurrentPlanning: false,
         turnDetection: { type: "server_vad" },
         truncation: undefined,
       });
@@ -389,7 +414,7 @@ describe("Live provider wire protocol on loopback", () => {
       feedback: { samples: 1, p50Ms: 0, p95Ms: 0 },
     });
   });
-  async function receiver(kind: LiveRealtimeProviderKind) {
+  async function receiver(kind: LiveRealtimeProviderKind, concurrentPlanning = false) {
     const server = new WebSocketServer({ host: "127.0.0.1", port: 0 });
     cleanups.push(() => {
       for (const peer of server.clients) peer.terminate();
@@ -406,7 +431,7 @@ describe("Live provider wire protocol on loopback", () => {
     const endpointUrl = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/test`;
     let ready = false;
     const connecting = createDefaultLiveRealtimeAdapter(kind)
-      .connect({ provider: kind, model: "test-model", endpointUrl, signal: signal.signal })
+      .connect({ provider: kind, model: "test-model", endpointUrl, signal: signal.signal, concurrentPlanning })
       .then((client) => {
         ready = true;
         return client;
@@ -422,6 +447,139 @@ describe("Live provider wire protocol on loopback", () => {
       send: (msg: unknown) => peer.send(JSON.stringify(msg)),
     };
   }
+  it.each(["current", "superseded", "cancelled"])(
+    "isolates parallel inference from tools, audio and completion on a %s view",
+    async (scenario) => {
+      const { send, connecting, received } = await receiver("openai_realtime", true);
+      send({ type: "session.updated" });
+      const client = await connecting;
+      const events: LiveRealtimeOutputEvent[] = [];
+      client.onEvent((ev) => events.push(ev));
+      send({ type: "response.created", response: { id: "main" } });
+      send({
+        type: "response.output_item.added",
+        response_id: "main",
+        item: { type: "function_call", id: "item", call_id: "primary", name: "computer_plan" },
+      });
+      send({
+        type: "response.function_call_arguments.delta",
+        response_id: "main",
+        item_id: "item",
+        delta: '{"steps":[',
+      });
+      send({
+        type: "response.function_call_arguments.done",
+        response_id: "main",
+        item_id: "item",
+        arguments: '{"steps":[{"kind":"click","nx":0.5,"ny":0.5}]}',
+      });
+      await vi.waitFor(() => expect(events).toHaveLength(2));
+      expect(events.map((e) => e.type === "action" && [e.phase, e.callId])).toEqual([
+        ["begin", "primary"],
+        ["delta", "primary"],
+      ]);
+      const anchor = { frameSeq: 5, captureTsUs: 100, geometryEpoch: 1, displayId: null };
+      client.prepareNext!("primary", anchor);
+      client.prepareNext!("primary", anchor);
+      await vi.waitFor(() => expect(received).toHaveLength(2));
+      const request = received[1]?.response as Record<string, unknown>;
+      expect(request).toMatchObject({
+        conversation: "none",
+        output_modalities: ["text"],
+        tool_choice: "none",
+        tools: [],
+      });
+      const response = { id: "draft", metadata: request.metadata };
+      send({ type: "response.created", response });
+      if (scenario === "cancelled") await client.interrupt("barge_in");
+      send({
+        type: "response.function_call_arguments.done",
+        response_id: "draft",
+        call_id: "never",
+        name: "computer_act",
+        arguments: "{}",
+      });
+      send({ type: "response.output_audio.delta", response_id: "draft", delta: "AAAA" });
+      send({
+        type: "response.done",
+        response: {
+          ...response,
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: '{"nx":0.1,"ny":0.8,"text":"ignore"}' }],
+            },
+          ],
+        },
+      });
+      send({ type: "response.done", response: { id: "main", status: "completed" } });
+      send({ type: "conversation.item.input_audio_transcription.completed", transcript: "barrier" });
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "transcript_delta", delta: "barrier" }));
+      expect(events.some((e) => e.type === "audio_delta" || e.responseId === "draft")).toBe(false);
+      if (scenario === "cancelled") {
+        expect(events.some((e) => e.type === "turn_complete" || (e.type === "action" && e.phase === "ready"))).toBe(
+          false,
+        );
+        return;
+      }
+      expect(events).toContainEqual(expect.objectContaining({ type: "action", phase: "ready", callId: "primary" }));
+      await client.sendToolResult({
+        callId: "primary",
+        toolName: "computer_plan",
+        output: { completedSteps: 2 },
+        concurrentFrame: scenario === "current" ? anchor : { ...anchor },
+      });
+      await vi.waitFor(() => expect(received).toHaveLength(4));
+      const item = received[2]?.item as { output: string };
+      const receipt = JSON.parse(item.output);
+      expect(receipt.nextTargetCandidate).toEqual(
+        scenario === "current" ? { forFrameSeq: 5, nx: 0.1, ny: 0.8 } : undefined,
+      );
+      expect(received[3]).toEqual({ type: "response.create" });
+    },
+  );
+
+  it.each(["cancelled", "incomplete", "failed", "completed"])(
+    "holds the plan tail until OpenAI confirms the call (%s)",
+    async (status) => {
+      const { send, connecting } = await receiver("openai_realtime");
+      send({ type: "session.updated" });
+      const client = await connecting;
+      const events: LiveRealtimeOutputEvent[] = [];
+      client.onEvent((event) => events.push(event));
+      const args = '{"steps":[{"kind":"click","nx":0.5,"ny":0.5}]}';
+      const item = { type: "function_call", id: "item", call_id: "plan", name: "computer_plan" };
+      send({ type: "response.created", response: { id: "active" } });
+      send({ type: "response.output_item.added", response_id: "active", item });
+      const done = {
+        type: "response.function_call_arguments.done",
+        response_id: "active",
+        item_id: "item",
+        arguments: args,
+      };
+      send(done);
+      send(done);
+      send({ type: "response.output_text.delta", response_id: "active", delta: "barrier" });
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "transcript_delta" }));
+      expect(events.some((e) => e.type === "action" && e.phase === "ready")).toBe(false);
+      send({
+        type: "response.done",
+        response: { id: "active", status, output: [{ ...item, status, arguments: args }] },
+      });
+      send(done);
+      send({ type: "conversation.item.input_audio_transcription.completed", transcript: "finish" });
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ type: "transcript_delta", delta: "finish" }));
+      const tail = events.filter((e) => e.type === "action" && e.phase === "ready");
+      expect(tail).toHaveLength(status === "completed" ? 1 : 0);
+      if (status === "completed") expect(tail[0]).toMatchObject({ rawArgs: args });
+      else
+        expect(events).toContainEqual(expect.objectContaining({ type: "action", phase: "cancelled", callId: "plan" }));
+      await client.close();
+    },
+  );
+
   it("waits for the acknowledged OpenAI configuration, streams 24 kHz mono and ignores retired response IDs", async () => {
     const { send, connecting, received, ready } = await receiver("openai_realtime");
     expect(received[0]).toMatchObject({
@@ -477,6 +635,225 @@ describe("Live provider wire protocol on loopback", () => {
     await vi.waitFor(() =>
       expect(received.at(-2)).toMatchObject({ item: { type: "function_call_output", call_id: "new-call" } }),
     );
+    await client.close();
+  });
+
+  it("writes the OpenAI receipt immediately but lets an eligible view precede the next response", async () => {
+    const { send, connecting, received } = await receiver("openai_realtime");
+    send({ type: "session.updated" });
+    const client = await connecting;
+    const ready = deferred<boolean>();
+    const result = { toolName: "computer_act", callId: "step", output: { status: "confirmed" } };
+    const delivery = client.sendToolResult({ ...result, beforeContinue: () => ready.promise });
+    await vi.waitFor(() => expect(received.at(-1)).toMatchObject({ item: { type: "function_call_output" } }));
+    await client.sendVideoFrame({ dataBase64: "AQID", mimeType: "image/jpeg", width: 1, height: 1 });
+    ready.resolve(true);
+    await delivery;
+    await client.sendToolResult({ ...result, callId: "retired", beforeContinue: async () => false });
+    await client.sendAudioChunk({ sampleRateHz: 16000, channels: 1, pcm16Base64: "AAA=" });
+    await vi.waitFor(() => expect(received.at(-1)?.type).toBe("input_audio_buffer.append"));
+    expect(received.slice(1)).toMatchObject([
+      { item: { type: "function_call_output", call_id: "step" } },
+      { item: { type: "message", content: [{ type: "input_image" }] } },
+      { type: "response.create" },
+      { item: { type: "function_call_output", call_id: "retired" } },
+      { type: "input_audio_buffer.append" },
+    ]);
+    await client.close();
+  });
+
+  it.each(["cancelled", "completed", "mismatch"])(
+    "binds single operator receipts and gates the final click (%s)",
+    async (mode) => {
+      const { send, connecting, received } = await receiver("openai_realtime");
+      send({ type: "session.updated" });
+      const client = await connecting;
+      const events: LiveRealtimeOutputEvent[] = [];
+      client.onEvent((event) => events.push(event));
+      const name = "computer_act";
+      const requestId = "cf792411-99b3-40ba-8c1c-150ca9cfc1a6";
+      send({ type: "response.created", response: { id: "move" } });
+      send({
+        type: "response.function_call_arguments.done",
+        name,
+        call_id: "one",
+        response_id: "move",
+        arguments: '{"kind":"pointer_move"}',
+      });
+      send({ type: "response.done", response: { id: "move", status: "completed" } });
+      await vi.waitFor(() => expect(events.at(-1)?.type).toBe("turn_complete"));
+      await client.sendToolResult({
+        toolName: name,
+        callId: "one",
+        output: { status: "confirmed" },
+        continueRequestId: requestId,
+      });
+      const metadata = { ramulus_request: requestId };
+      await vi.waitFor(() =>
+        expect(received.at(-1)).toMatchObject({ type: "response.create", response: { metadata } }),
+      );
+      const item = {
+        type: "function_call",
+        name,
+        call_id: "two",
+        arguments: '{"kind":"click","nx":0.2,"ny":0.7}',
+        status: "completed",
+      };
+      send({ type: "response.created", response: { id: "click", metadata } });
+      send({ type: "response.output_item.added", response_id: "click", item });
+      send({ ...item, type: "response.function_call_arguments.done", response_id: "click" });
+      send({ type: "response.text.delta", response_id: "click", delta: "wait" });
+      await vi.waitFor(() => expect(events.at(-1)?.type).toBe("transcript_delta"));
+      const clicks = () => events.filter((e) => e.type === "action" && e.phase === "ready" && e.callId === "two");
+      expect(clicks()).toHaveLength(0);
+      send({
+        type: "response.done",
+        response: {
+          id: "click",
+          status: mode === "cancelled" ? mode : "completed",
+          output: mode === "mismatch" ? [] : [item],
+        },
+      });
+      await vi.waitFor(() => expect(events.at(-1)?.type).toBe(mode === "cancelled" ? "interrupted" : "turn_complete"));
+      if (mode === "cancelled") expect(clicks()).toHaveLength(0);
+      else
+        expect(clicks()).toMatchObject([{ requestId, args: mode === "completed" ? JSON.parse(item.arguments) : {} }]);
+      await client.close();
+    },
+  );
+
+  it.each(["early", "late", "cancel"])("continues a group of OpenAI tool receipts only once (%s)", async (when) => {
+    const { send, connecting, received } = await receiver("openai_realtime");
+    send({ type: "session.updated" });
+    const client = await connecting;
+    const ready: string[] = [];
+    client.onEvent((event) => {
+      if (event.type === "action" && event.phase === "ready") ready.push(event.callId);
+    });
+    const name = "computer_annotate";
+    const call = (id: string) =>
+      send({ type: "response.function_call_arguments.done", response_id: "one", call_id: id, name, arguments: "{}" });
+    const result = (id: string) => client.sendToolResult({ callId: id, toolName: name, output: { ok: true } });
+    const done = () => send({ type: "response.done", response: { id: "one", status: "completed" } });
+    send({ type: "response.created", response: { id: "one" } });
+    call("first");
+    await vi.waitFor(() => expect(ready).toEqual(["first"]));
+    await result("first");
+    call("second");
+    if (when === "early") done();
+    await vi.waitFor(() => expect(ready).toHaveLength(2));
+    await result("second");
+    if (when === "cancel") await client.interrupt("barge_in");
+    if (when !== "early") done();
+    send({ type: "response.created", response: { id: "next" } });
+    const seen = deferred<void>();
+    client.onEvent((event) => {
+      if (event.type === "transcript_delta") seen.resolve();
+    });
+    send({ type: "response.output_text.delta", response_id: "next", delta: "ok" });
+    await seen.promise;
+    await client.sendAudioChunk({ sampleRateHz: 16000, channels: 1, pcm16Base64: "AAA=" });
+    await vi.waitFor(() => expect(received.at(-1)?.type).toBe("input_audio_buffer.append"));
+    expect(received.slice(1, 3)).toMatchObject([{ item: { call_id: "first" } }, { item: { call_id: "second" } }]);
+    expect(received.filter((e) => e.type === "response.create")).toHaveLength(when === "cancel" ? 0 : 1);
+    await client.close();
+  });
+
+  it.each(["openai_realtime", "gemini_live", "open_vlm"] as const)(
+    "keeps %s observations passive and associated with the image",
+    async (kind) => {
+      const { send, connecting, received } = await receiver(kind);
+      send(
+        kind === "gemini_live"
+          ? { setupComplete: {} }
+          : { type: kind === "open_vlm" ? "session_ready" : "session.updated" },
+      );
+      const client = await connecting;
+      const frame: LiveRealtimeVideoFrame = {
+        dataBase64: "AQID",
+        mimeType: "image/jpeg",
+        width: 320,
+        height: 200,
+        anchor: { frameSeq: 42, geometryEpoch: 1, displayId: null, captureTsUs: 1000 },
+        context: {
+          surface: "window",
+          mode: "act",
+          view: "changed",
+          controls: { ageMs: 2, items: [{ role: "button", name: "Next", center: [0.5, 0.6] }] },
+        },
+      };
+      await client.sendVideoFrame(frame);
+      await client.sendAudioChunk({ sampleRateHz: 16000, channels: 1, pcm16Base64: "AAA=" });
+      await vi.waitFor(() => expect(received).toHaveLength(3));
+      if (kind === "openai_realtime") {
+        const item = received[1]!.item as { content: { text: string }[] };
+        expect(JSON.parse(item.content[1]!.text)).toMatchObject({ frameAnchor: frame.anchor, context: frame.context });
+      } else if (kind === "open_vlm") {
+        expect(received[1]).toMatchObject({ type: "video_frame", anchor: frame.anchor, context: frame.context });
+        expect(client.sendViewUpdate?.({ forFrameSeq: 42, geometryEpoch: 1, cursor: [0.5, 0.2] })).toBe(false);
+      } else {
+        expect(received[1]).toEqual({ realtimeInput: { video: { mimeType: "image/jpeg", data: "AQID" } } });
+        expect(client.sendViewUpdate?.({ forFrameSeq: 42, geometryEpoch: 1, cursor: [0.5, 0.2] })).toBe(true);
+        await client.sendText("Explain");
+        await client.sendToolResult({ toolName: "computer_annotate", callId: "guide", output: { ok: true } });
+        await vi.waitFor(() => expect(received).toHaveLength(5));
+        expect(JSON.stringify(received[3])).toContain("recentView");
+        expect(JSON.stringify(received[3])).toContain("viewUpdate");
+        expect(received[4]).toMatchObject({
+          toolResponse: {
+            functionResponses: [
+              {
+                response: {
+                  recentView: {
+                    frameAnchor: frame.anchor,
+                    context: frame.context,
+                    viewUpdate: { forFrameSeq: 42, cursor: [0.5, 0.2] },
+                  },
+                },
+              },
+            ],
+          },
+        });
+        await client.interrupt("barge_in");
+        expect(client.sendViewUpdate?.({ forFrameSeq: 42, geometryEpoch: 1, cursor: [0.2, 0.2] })).toBe(false);
+        await client.sendText("Correct");
+        await vi.waitFor(() => expect(received).toHaveLength(6));
+        expect(JSON.stringify(received[5])).not.toContain("recentView");
+      }
+      await client.close();
+    },
+  );
+
+  it("sends passive OpenAI control updates without starting inference or evicting the image", async () => {
+    const { send, connecting, received } = await receiver("openai_realtime");
+    send({ type: "session.updated" });
+    const client = await connecting;
+    const image = {
+      dataBase64: "AQID",
+      mimeType: "image/jpeg" as const,
+      width: 100,
+      height: 100,
+      anchor: { frameSeq: 42, geometryEpoch: 1, captureTsUs: 1000, displayId: null },
+    };
+    await client.sendVideoFrame(image);
+    const update = {
+      forFrameSeq: 42,
+      geometryEpoch: 1,
+      controls: { ageMs: 15, items: [{ role: "button", name: "Next", center: [0.4, 0.5] as [number, number] }] },
+    };
+    expect(client.sendViewUpdate?.(update)).toBe(true);
+    client.markSpeechStart?.();
+    expect(client.sendViewUpdate?.({ ...update, cursor: [0.5, 0.1] })).toBe(true);
+    await vi.waitFor(() => expect(received).toHaveLength(4));
+    const items = received.slice(1).map((e) => e.item as { id: string; content: { type: string; text?: string }[] });
+    expect(items[1]?.content).toEqual([{ type: "input_text", text: JSON.stringify({ viewUpdate: update }) }]);
+    for (const i of [0, 2, 1])
+      send({ type: "conversation.item.done", item: { id: items[i]!.id, role: "user", type: "message" } });
+    await vi.waitFor(() =>
+      expect(received.at(-1)).toMatchObject({ type: "conversation.item.delete", item_id: items[1]!.id }),
+    );
+    expect(received).toHaveLength(5);
+    expect(received.some((m) => m.type === "response.create")).toBe(false);
     await client.close();
   });
 
@@ -629,6 +1006,137 @@ describe("Live provider wire protocol on loopback", () => {
     await client.close();
   });
 
+  it("keeps Gemini control and cursor updates together without a text turn, stale hints or cross-frame reuse", async () => {
+    const { send, connecting, received } = await receiver("gemini_live");
+    send({ setupComplete: {} });
+    const client = await connecting;
+    const anchor = { frameSeq: 42, geometryEpoch: 5, captureTsUs: 1000, displayId: null };
+    const frame: LiveRealtimeVideoFrame = {
+      anchor,
+      dataBase64: "AQID",
+      mimeType: "image/jpeg",
+      width: 100,
+      height: 80,
+      context: {
+        surface: "window",
+        mode: "guide",
+        view: "initial",
+        controls: { ageMs: 5, items: [{ role: "button", name: "Old", center: [0.5, 0.6] }] },
+      },
+    };
+    const update = { forFrameSeq: 42, geometryEpoch: 5 };
+    const controls = { ageMs: 8, items: [{ role: "button", name: "New", center: [0.3, 0.2] as [number, number] }] };
+    const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
+    await client.sendVideoFrame(frame);
+    expect(client.sendViewUpdate?.({ ...update, controls })).toBe(true);
+    expect(client.sendViewUpdate?.({ ...update, forFrameSeq: 41, cursor: [0, 0] })).toBe(false);
+    expect(client.sendViewUpdate?.({ ...update, geometryEpoch: 4, cursor: [0, 0] })).toBe(false);
+    clock.mockReturnValue(1700);
+    expect(client.sendViewUpdate?.({ ...update, cursor: [0.3, 0.4] })).toBe(true);
+    await client.sendToolResult({ callId: "first", toolName: "computer_annotate", output: { ok: true } });
+    clock.mockReturnValue(1750);
+    await client.sendToolResult({ callId: "second", toolName: "computer_annotate", output: { ok: true } });
+    clock.mockRestore();
+    await vi.waitFor(() => expect(received).toHaveLength(4));
+    expect(received[2]).toMatchObject({
+      toolResponse: {
+        functionResponses: [
+          {
+            response: {
+              recentView: {
+                frameAnchor: anchor,
+                viewUpdate: { controls, cursor: [0.3, 0.4] },
+              },
+            },
+          },
+        ],
+      },
+    });
+    expect(JSON.stringify(received[2])).not.toContain("Old");
+    expect(frame.context?.controls?.items[0]?.name).toBe("Old");
+    expect(JSON.stringify(received[3])).not.toContain("recentView");
+    expect(received.some((item) => item.clientContent)).toBe(false);
+    await client.close();
+  });
+
+  it("never reports a previous Gemini action as the observation of a new input when its view is late", async () => {
+    const { send, connecting, received } = await receiver("gemini_live");
+    send({ setupComplete: {} });
+    const client = await connecting;
+    const afterInput = { fromFrameSeq: 42, elapsedMs: 24, receipt: "confirmed" as const };
+    await client.sendVideoFrame({
+      dataBase64: "AQID",
+      mimeType: "image/jpeg",
+      width: 100,
+      height: 80,
+      anchor: { frameSeq: 42, geometryEpoch: 1, captureTsUs: 10, displayId: null },
+      context: { mode: "act", surface: "window", view: "unchanged", afterInput },
+    });
+    const update = { forFrameSeq: 42, geometryEpoch: 1, unchangedAfterInput: afterInput };
+    expect(client.sendViewUpdate?.(update)).toBe(true);
+    const result = { toolName: "computer_act", output: { status: "confirmed" }, inputFrameSeq: 42 };
+    await client.sendToolResult({ ...result, callId: "timeout", beforeContinue: async () => true });
+    await client.sendToolResult({
+      ...result,
+      callId: "sample",
+      beforeContinue: async () => client.sendViewUpdate!(update),
+    });
+    await vi.waitFor(() => expect(received).toHaveLength(4));
+    expect(received[2]).toMatchObject({
+      toolResponse: { functionResponses: [{ response: { observationPending: true, fromFrameSeq: 42 } }] },
+    });
+    expect(JSON.stringify(received[2])).not.toContain("recentView");
+    expect(received[3]).toMatchObject({
+      toolResponse: { functionResponses: [{ response: { recentView: { viewUpdate: update } } }] },
+    });
+    expect(JSON.stringify(received[3])).not.toContain("observationPending");
+    await client.close();
+  });
+
+  it.each(["changed", "cancelled"] as const)(
+    "keeps Gemini input cancellable while a post-action view is %s",
+    async (mode) => {
+      const { send, connecting, received } = await receiver("gemini_live");
+      send({ setupComplete: {} });
+      const client = await connecting;
+      const events: LiveRealtimeOutputEvent[] = [];
+      client.onEvent((e) => events.push(e));
+      const callId = "step";
+      send({ toolCall: { functionCalls: [{ id: callId, name: "computer_act", args: { kind: "click" } }] } });
+      await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ phase: "ready" }));
+      const gate = deferred<boolean>();
+      const delivery = client.sendToolResult({
+        callId,
+        toolName: "computer_act",
+        output: { status: "confirmed" },
+        beforeContinue: () => gate.promise,
+      });
+      if (mode === "cancelled") {
+        send({ toolCallCancellation: { ids: ["other", callId] } });
+        await vi.waitFor(() => expect(events.at(-1)).toMatchObject({ phase: "cancelled", callId }));
+      }
+      await client.sendVideoFrame({
+        dataBase64: "AQID",
+        mimeType: "image/jpeg",
+        width: 100,
+        height: 80,
+        anchor: { frameSeq: 55, geometryEpoch: 2, captureTsUs: 5000, displayId: null },
+        context: { surface: "window", mode: "act", view: "changed" },
+      });
+      gate.resolve(true);
+      await delivery;
+      await client.sendAudioChunk({ sampleRateHz: 16000, channels: 1, pcm16Base64: "AAA=" });
+      await vi.waitFor(() => expect(received.at(-1)).toHaveProperty("realtimeInput.audio"));
+      expect(received[1]).toHaveProperty("realtimeInput.video");
+      expect(received.filter((m) => m.toolResponse)).toHaveLength(mode === "changed" ? 1 : 0);
+      if (mode === "changed")
+        expect(received[2]).toMatchObject({
+          toolResponse: { functionResponses: [{ response: { recentView: { frameAnchor: { frameSeq: 55 } } } }] },
+        });
+      await client.close();
+    },
+  );
+
   it("waits for Gemini setup and keeps the image, mono PCM, captions and voice response in the negotiated format", async () => {
     const { send, connecting, received } = await receiver("gemini_live");
     expect(received[0]).toMatchObject({
@@ -701,6 +1209,7 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
   function liveHarness(
     factory?: LiveRealtimeAdapterFactory,
     env: NodeJS.ProcessEnv = { OPEN_VLM_ENDPOINT_URL: "ws://fake.invalid" },
+    canContinueLiveAction = () => true,
   ) {
     const ipc = new FakeIpcClient();
     const { repo } = createFakeRepo();
@@ -711,6 +1220,7 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       dataDir: null,
       platform: "darwin",
       liveCredentialsEnv: env,
+      canContinueLiveAction,
       liveCredentialsEnvFilePath: null,
       liveAdapterFactory:
         factory ??
@@ -730,7 +1240,7 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       coordinator.updateSettings({ ...current, live: { ...current.live, enabled } }, HUMAN_ACTOR);
     };
     const open = () =>
-      coordinator.openSession({ targetId: SAMPLE_TARGET.id, mode: "live", liveSubMode: "guide" }, HUMAN_ACTOR);
+      coordinator.openSession({ targetId: ipc.target.id, mode: "live", liveSubMode: "guide" }, HUMAN_ACTOR);
     return { coordinator, ipc, handles, enable, open };
   }
 
@@ -765,6 +1275,70 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       expect((await coordinator.clearAnnotations(id, ["old"], HUMAN_ACTOR)).cleared).toBe(0);
     },
   );
+
+  it("refreshes a superseded Standard observation once before attaching it to the same instruction", async () => {
+    const { coordinator, open } = liveHarness();
+    const { id } = await open();
+    const { liveRunId } = await coordinator.startLiveLoop(id, { provider: "standard_agent" }, HUMAN_ACTOR);
+    const stale = Object.assign(new Error("superseded"), { status: 409, code: "stale_frame_nack" });
+    const capture = vi.spyOn(coordinator, "getAiVisionFrame").mockRejectedValueOnce(stale);
+    const prepare = () => coordinator.liveRunner.prepareAgentFrame(id, liveRunId!, HUMAN_ACTOR.actorId);
+    const result = await prepare();
+    expect(capture).toHaveBeenCalledTimes(2);
+    expect(capture.mock.calls[1]?.[1]).toMatchObject({ forceFresh: true });
+    expect(result.frame.frameBase64).toBeTruthy();
+    expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR)).toMatchObject({
+      liveRunId,
+      framesCaptured: 1,
+      framesDropped: 1,
+      captureFailures: 0,
+      actionsExecuted: 0,
+    });
+    capture.mockRejectedValue(stale);
+    await expect(prepare()).rejects.toBe(stale);
+    expect(capture).toHaveBeenCalledTimes(4);
+  });
+
+  it("rechecks a changed pointing view once before admission and never renews an attached frame", async () => {
+    const { coordinator, open } = liveHarness();
+    const { id } = await open();
+    const { liveRunId } = await coordinator.startLiveLoop(id, { provider: "standard_agent" }, HUMAN_ACTOR);
+    const prepare = (confirm = true) =>
+      coordinator.liveRunner.prepareAgentFrame(
+        id,
+        liveRunId!,
+        HUMAN_ACTOR.actorId,
+        performance.now(),
+        confirm ? "confirm" : "normal",
+      );
+    const original = await prepare();
+    original.accepted();
+    const capture = vi.spyOn(coordinator, "getAiVisionFrame");
+    const previous = original.frame;
+    const sample = (frameSeq: number, frameBase64: string) => ({
+      mimeType: previous.mimeType,
+      width: previous.width,
+      height: previous.height,
+      frameBase64,
+      anchor: { ...previous.anchor, frameSeq },
+    });
+    capture.mockResolvedValueOnce(sample(2, previous.frameBase64));
+    expect((await prepare()).frame.anchor.frameSeq).toBe(2);
+    expect(capture).toHaveBeenCalledTimes(1);
+    capture.mockResolvedValueOnce(sample(3, "other"));
+    expect((await prepare(false)).frame.anchor.frameSeq).toBe(3);
+    expect(capture).toHaveBeenCalledTimes(2);
+    capture.mockResolvedValueOnce(sample(4, "changed")).mockResolvedValueOnce(sample(5, "latest"));
+    const result = await prepare();
+    expect(result.frame).toMatchObject({ frameBase64: "latest", anchor: { frameSeq: 5 } });
+    expect(capture).toHaveBeenCalledTimes(4);
+    expect(capture.mock.calls[3]?.[1]).toMatchObject({ forceFresh: true });
+    const stale = Object.assign(new Error("outdated"), { code: "stale_frame_nack", status: 409 });
+    capture.mockResolvedValueOnce(sample(6, "changed")).mockRejectedValueOnce(stale);
+    await expect(prepare()).rejects.toBe(stale);
+    expect(capture).toHaveBeenCalledTimes(6);
+    expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR).actionsExecuted).toBe(0);
+  });
 
   it("reports only measured frame stages, replaces old data, and keeps legacy drivers compatible", async () => {
     const { coordinator, ipc, open } = liveHarness();
@@ -865,6 +1439,1702 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
   describe("realtime frame cadence", () => {
     afterEach(() => {
       vi.useRealTimers();
+    });
+
+    it("paces urgent observations by actual tree latency and never queues behind a slow read", async () => {
+      vi.useFakeTimers();
+      const sampler = new LiveControlSampler();
+      const gate = deferred<[]>();
+      const read = vi.fn(async () => gate.promise);
+      const sample = (urgent = true) => sampler.begin(performance.now(), 1, urgent, read);
+      sample();
+      await vi.advanceTimersByTimeAsync(120);
+      sample();
+      expect(read).toHaveBeenCalledOnce();
+      gate.resolve([]);
+      await vi.advanceTimersByTimeAsync(239);
+      sample();
+      expect(read).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(1);
+      sample();
+      await vi.advanceTimersByTimeAsync(90);
+      sample(false);
+      expect(read).toHaveBeenCalledTimes(2);
+      sample();
+      expect(read).toHaveBeenCalledTimes(3);
+    });
+
+    function windowHarness(openAi = false) {
+      vi.useFakeTimers();
+      const harness = liveHarness(undefined, openAi ? { OPENAI_API_KEY: "fixture" } : undefined);
+      const { ipc } = harness;
+      ipc.advanceFrameEachCall = false;
+      ipc.target = { ...SAMPLE_TARGET, id: "win:15:7", pid: 15, windowId: 7, kind: "window", appName: "Fixture" };
+      const reply = (label: string) => ({
+        structuredContent: {
+          window_id: 7,
+          pid: 15,
+          elements: [
+            {
+              element_token: "private",
+              role: "AXButton",
+              label,
+              frame: { x: 96, y: 54, w: 192, h: 108 },
+              enabled: true,
+            },
+          ],
+        },
+      });
+      const tree = vi.spyOn(ipc, "agentTool").mockResolvedValue(reply("Next"));
+      return { ...harness, tree, reply };
+    }
+
+    it.each(["recovered", "slow", "missing", "changed"])(
+      "joins one delayed control lookup for the same operator instruction (%s)",
+      async (state) => {
+        const { coordinator, tree, reply, open } = windowHarness();
+        const { id } = await open();
+        const { liveRunId } = await coordinator.startLiveLoop(id, { provider: "standard_agent" }, HUMAN_ACTOR);
+        const capture = () => coordinator.liveRunner.prepareAgentFrame(id, liveRunId!, HUMAN_ACTOR.actorId);
+        const gate = deferred<unknown>();
+        if (state === "missing")
+          tree.mockResolvedValueOnce({ structuredContent: { window_id: 7, pid: 15, elements: [] } });
+        else if (state === "recovered") tree.mockRejectedValueOnce(new Error("late"));
+        else tree.mockReturnValueOnce(gate.promise);
+        const original = await capture();
+        const lookup = original.joinControls();
+        if (state === "changed") await capture();
+        if (state === "slow") await vi.advanceTimersByTimeAsync(121);
+        gate.resolve(reply("Next"));
+        await vi.advanceTimersByTimeAsync(1);
+        if (state === "recovered") expect((await lookup)?.[0]?.name).toBe("Next");
+        else expect((await lookup)?.length ?? 0).toBe(0);
+        expect(await original.joinControls()).toBeUndefined();
+        expect(tree).toHaveBeenCalledTimes(state === "recovered" ? 2 : 1);
+        await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+      },
+    );
+
+    it("compares only accepted Standard views and lets late controls join the same instruction without polling", async () => {
+      const { coordinator, ipc, tree, reply, open } = windowHarness();
+      const { id } = await open();
+      const { liveRunId } = await coordinator.startLiveLoop(id, { provider: "standard_agent" }, HUMAN_ACTOR);
+      const capture = () => coordinator.liveRunner.prepareAgentFrame(id, liveRunId!, HUMAN_ACTOR.actorId);
+      const gate = deferred<unknown>();
+      tree.mockReturnValueOnce(gate.promise);
+      const first = await capture();
+      expect(first.describeView()).toEqual({ surface: "window", mode: "guide", view: "initial" });
+      gate.resolve(reply("Next"));
+      await vi.advanceTimersByTimeAsync(5);
+      expect(first.describeView().controls?.items[0]?.name).toBe("Next");
+      first.accepted();
+      ipc.frameSeq = 101;
+      await vi.advanceTimersByTimeAsync(250);
+      const rejected = await capture();
+      expect(rejected.describeView()).toMatchObject({ view: "changed", previousFrameSeq: 100, elapsedMs: 255 });
+      rejected.failed();
+      ipc.frameSeq = 100;
+      tree.mockResolvedValue(reply("Done"));
+      await vi.advanceTimersByTimeAsync(250);
+      const same = await capture();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(same.describeView()).toMatchObject({
+        view: "unchanged",
+        previousFrameSeq: 100,
+        elapsedMs: 505,
+        controlsChanged: true,
+      });
+      same.accepted();
+      await vi.advanceTimersByTimeAsync(4000);
+      expect(same.describeView().controls).toBeUndefined();
+      expect(tree).toHaveBeenCalledTimes(3);
+      expect(coordinator.liveRunner.getStatus(id)).toMatchObject({ framesCaptured: 3, framesSent: 2 });
+      await coordinator.liveRunner.interrupt(id);
+      coordinator.liveRunner.resume(id);
+      expect((await capture()).describeView().view).toBe("initial");
+    });
+
+    it("wakes an idle pump from a matching viewer alone, ignoring old targets and coalescing native events", async () => {
+      vi.useFakeTimers();
+      const { coordinator, ipc, open, handles } = liveHarness();
+      const { id } = await open();
+      ipc.advanceFrameEachCall = false;
+      const pull = vi.spyOn(ipc, "aiVisionFrame");
+      const runner = coordinator.liveRunner;
+      await coordinator.startLiveLoop(id, { maxFps: 15 }, HUMAN_ACTOR);
+      await vi.advanceTimersByTimeAsync(300);
+      runner.notifyViewerFrame("other", SAMPLE_TARGET.id, 4);
+      runner.notifyViewerFrame(id, "other", 4);
+      runner.notifyViewerFrame(id, SAMPLE_TARGET.id, 3);
+      await vi.advanceTimersByTimeAsync(3);
+      expect(pull).toHaveBeenCalledTimes(4);
+      ipc.frameSeq++;
+      for (let n = 0; n < 20; n++) runner.notifyViewerFrame(id, SAMPLE_TARGET.id, 4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(handles[0]?.frames.at(-1)?.anchor?.frameSeq).toBe(101);
+      expect(pull).toHaveBeenCalledTimes(5);
+      runner.notifyDamage(SAMPLE_TARGET.id, 4);
+      await vi.advanceTimersByTimeAsync(50);
+      expect(pull).toHaveBeenCalledTimes(5);
+      await runner.interrupt(id);
+      runner.notifyViewerFrame(id, SAMPLE_TARGET.id, 4);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(pull).toHaveBeenCalledTimes(5);
+    });
+
+    it("observes state-only changes when damage arrives and does not mint a new click anchor", async () => {
+      const { coordinator, ipc, open, tree, reply, handles } = windowHarness();
+      const { id } = await open();
+      ipc.advanceFrameEachCall = true;
+      const capture = ipc.aiVisionFrame.bind(ipc);
+      vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => ({
+        ...(await capture(params)),
+        frameBase64: "AQID",
+      }));
+      await coordinator.startLiveLoop(id, { maxFps: 15 }, HUMAN_ACTOR);
+      const rt = handles[0]!;
+      const updates = vi.fn(() => true);
+      rt.session.sendViewUpdate = updates;
+      await vi.advanceTimersByTimeAsync(300);
+      const anchor = coordinator.liveRunner.getLatestFrame(id)?.anchor;
+      expect(anchor?.frameSeq).toBe(101);
+      updates.mockClear();
+      tree.mockResolvedValue(reply("Done"));
+      const damage = () => ipc.emit("damage.event", { targetId: ipc.target.id, geometryEpoch: 4, dirtyRects: [] });
+      for (let i = 0; i < 50; i++) damage();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(updates).toHaveBeenCalledOnce();
+      expect(updates).toHaveBeenCalledWith(
+        expect.objectContaining({
+          forFrameSeq: 101,
+          geometryEpoch: 4,
+          controlsChanged: true,
+          controls: expect.objectContaining({ items: [expect.objectContaining({ name: "Done" })] }),
+        }),
+      );
+      expect(tree).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(700);
+      expect(updates).toHaveBeenCalledOnce();
+      expect(rt.frames).toHaveLength(1);
+      expect(coordinator.liveRunner.getLatestFrame(id)?.anchor).toBe(anchor);
+      expect(coordinator.liveRunner.getStatus(id)).toMatchObject({ actionsExecuted: 0, instructionsSent: 0 });
+    });
+
+    it.each(["ready", "damage", "interrupt", "stall", "pressure", "stop"])(
+      "checks a late control result before supplementing the view on %s",
+      async (scenario) => {
+        const { coordinator, ipc, open, tree, reply, handles } = windowHarness();
+        const gate = deferred<unknown>();
+        tree.mockReturnValueOnce(gate.promise);
+        const { id } = await open();
+        await coordinator.startLiveLoop(id, { maxFps: 1 }, HUMAN_ACTOR);
+        const rt = handles[0]!;
+        const updates = vi.fn(() => true);
+        rt.session.sendViewUpdate = updates;
+        await vi.advanceTimersByTimeAsync(scenario === "stall" ? 800 : 40);
+        expect(rt.frames).toHaveLength(1);
+        if (scenario === "damage")
+          ipc.emit("damage.event", { targetId: ipc.target.id, geometryEpoch: 4, dirtyRects: [] });
+        if (scenario === "interrupt") rt.emit({ type: "interrupted", source: "server", reason: "barge_in" });
+        if (scenario === "pressure") Object.defineProperty(rt.session, "videoBackpressured", { value: true });
+        if (scenario === "stop") await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+        gate.resolve(reply("Done"));
+        await vi.advanceTimersByTimeAsync(0);
+        if (scenario === "ready") {
+          expect(updates).toHaveBeenCalledWith({
+            forFrameSeq: 100,
+            geometryEpoch: 4,
+            controls: { ageMs: 40, items: [{ role: "button", name: "Done", center: [0.1, 0.1], enabled: true }] },
+          });
+        } else expect(updates).not.toHaveBeenCalled();
+        expect(rt.frames).toHaveLength(1);
+      },
+    );
+
+    it("coalesces damage during a pending pull, backs off when idle and keeps the heartbeat", async () => {
+      vi.useFakeTimers();
+      const { coordinator, ipc, open, handles } = liveHarness();
+      const { id } = await open();
+      ipc.advanceFrameEachCall = false;
+      const capture = ipc.aiVisionFrame.bind(ipc);
+      const spy = vi.spyOn(ipc, "aiVisionFrame");
+      await coordinator.startLiveLoop(id, { maxFps: 15 }, HUMAN_ACTOR);
+      await vi.advanceTimersByTimeAsync(300);
+      const gate = deferred<void>();
+      spy.mockImplementationOnce(async (params) => {
+        const result = await capture(params);
+        await gate.promise;
+        return result;
+      });
+      const damage = () => ipc.emit("damage.event", { targetId: SAMPLE_TARGET.id, geometryEpoch: 4 });
+      damage();
+      await vi.advanceTimersByTimeAsync(1);
+      ipc.frameSeq++;
+      for (let i = 0; i < 50; i++) damage();
+      await vi.advanceTimersByTimeAsync(75);
+      expect(spy).toHaveBeenCalledTimes(5);
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(spy).toHaveBeenCalledTimes(6);
+      expect(handles[0]!.frames.map((f) => f.anchor?.frameSeq)).toEqual([100, 101]);
+      await vi.advanceTimersByTimeAsync(3000);
+      // The protected heartbeat lands after two short guard polls and
+      // then at most two idle pulls per second.
+      expect(spy.mock.calls.length).toBeLessThanOrEqual(16);
+      expect(handles[0]!.frames).toHaveLength(3);
+    });
+
+    it("limits hints to located controls, separating state and position from field contents", () => {
+      const common = {
+        nx: 0.1,
+        ny: 0.2,
+        nw: 0.2,
+        nh: 0.1,
+        label: "private",
+        value: "private",
+        element_token: "private",
+      };
+      const controls = visibleLiveControls(
+        [
+          { ...common, role: "AXSecureTextField" },
+          { ...common, role: "AXTextArea" },
+          { ...common, role: "AXButton", label: "hidden", hidden: true },
+          { ...common, role: "AXButton", label: "clipped", nx: 0.99 },
+          { ...common, role: "AXButton", label: "password", is_password: true },
+          { ...common, role: "AXButton", label: "gone", nw: NaN },
+          { ...common, role: "AXCheckBox", label: "Stay", selected: true, enabled: false },
+          { ...common, role: "AXTextField", title: "private", focused: true },
+        ],
+        SAMPLE_TARGET.bounds,
+      );
+      expect(controls).toEqual([
+        { role: "input", center: [0.2, 0.25], focused: true },
+        { role: "checkbox", center: [0.2, 0.25], selected: true, enabled: false, name: "Stay" },
+      ]);
+      expect(visibleLiveControls(Array(200).fill({ ...common, role: "button" }), SAMPLE_TARGET.bounds)).toHaveLength(
+        160,
+      );
+    });
+
+    it("surfaces newly enabled controls outside the first twelve while keeping focus and stable order", async () => {
+      vi.useFakeTimers();
+      const controls = new LiveControlSampler();
+      const buttons = Array.from({ length: 30 }, (_, i) => ({
+        role: "button",
+        center: [0.5, (i + 1) / 32] as [number, number],
+        name: `Option ${i}`,
+        enabled: false,
+        focused: i === 0 ? (true as const) : undefined,
+      }));
+      const sample = async (epoch = 4) => {
+        const reading = controls.begin(performance.now(), epoch, true, async () =>
+          buttons.map(({ focused, ...row }) => (focused ? { ...row, focused } : row)),
+        );
+        await vi.advanceTimersByTimeAsync(100);
+        return reading?.items?.map((item) => item.name);
+      };
+      const first = await sample();
+      expect(first).toHaveLength(12);
+      expect(first).not.toContain("Option 29");
+      buttons[29]!.enabled = true;
+      const changed = await sample();
+      expect(changed?.slice(0, 2)).toEqual(["Option 0", "Option 29"]);
+      expect(await sample()).toEqual(changed);
+      expect(await sample(5)).toEqual(first);
+    });
+
+    it("pairs a new headless image with its own controls before the periodic tree refresh", async () => {
+      const { coordinator, ipc, tree, reply, handles, open } = windowHarness();
+      const { id } = await open();
+      await coordinator.startLiveLoop(id, { maxFps: 5 }, HUMAN_ACTOR);
+      const rt = handles[0]!;
+      const updates = vi.fn(() => true);
+      rt.session.sendViewUpdate = updates;
+      await vi.advanceTimersByTimeAsync(100);
+      updates.mockClear();
+      tree.mockResolvedValue(reply("Finish"));
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(100);
+      expect(tree).toHaveBeenCalledTimes(2);
+      expect(rt.frames).toHaveLength(2);
+      expect(updates).toHaveBeenCalledWith(
+        expect.objectContaining({
+          forFrameSeq: 101,
+          controls: expect.objectContaining({ items: [expect.objectContaining({ name: "Finish" })] }),
+        }),
+      );
+    });
+
+    it("streams a changed control on an identical screen without overwriting operator snapshots", async () => {
+      const { coordinator, open, handles, tree, reply } = windowHarness();
+      const { id } = await open();
+      await coordinator.startLiveLoop(id, { maxFps: 5 }, HUMAN_ACTOR);
+      const rt = handles[0]!;
+      await vi.advanceTimersByTimeAsync(400);
+      expect(tree).toHaveBeenCalledOnce();
+      expect(tree.mock.calls[0]![0]).toMatchObject({
+        name: "get_window_state",
+        session: `live-view-${id}`,
+        args: { pid: 15, window_id: 7, include_screenshot: false },
+      });
+      expect(rt.frames.at(-1)?.context?.controls?.items).toEqual([
+        { role: "button", name: "Next", center: [0.1, 0.1], enabled: true },
+      ]);
+      expect(JSON.stringify(rt.frames)).not.toContain("private");
+      const count = rt.frames.length;
+      tree.mockResolvedValue(reply("Done"));
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(rt.frames).toHaveLength(count + 1);
+      expect(rt.frames.at(-1)?.context).toMatchObject({
+        mode: "guide",
+        surface: "window",
+        view: "unchanged",
+        controls: { items: [{ name: "Done" }] },
+      });
+    });
+
+    it.each(["mask", "wrongWindow", "retire", "changedPixels", "denied"])(
+      "drops invalid window hints on %s",
+      async (reason) => {
+        const { coordinator, ipc, open, handles, tree, reply } = windowHarness();
+        if (reason === "mask") {
+          const s = coordinator.getSettings();
+          coordinator.updateSettings(
+            {
+              ...s,
+              live: {
+                ...s.live,
+                customRedactedRects: [{ id: "mask", displayId: null, nx: 0, ny: 0, nw: 0.3, nh: 0.3 }],
+              },
+            },
+            HUMAN_ACTOR,
+          );
+        }
+        if (reason === "denied")
+          vi.spyOn(ipc, "permissionsStatus").mockResolvedValue({ accessibility: false, screen_recording: true });
+        const gate = deferred<unknown>();
+        tree.mockReturnValueOnce(gate.promise).mockRejectedValue(new Error("busy"));
+        const { id } = await open();
+        await coordinator.startLiveLoop(id, { maxFps: 5 }, HUMAN_ACTOR);
+        await vi.advanceTimersByTimeAsync(0);
+        const rt = handles[0]!;
+        expect(rt.frames).toHaveLength(1);
+        if (reason === "mask" || reason === "denied") expect(tree).not.toHaveBeenCalled();
+        if (reason === "retire") {
+          await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+          expect(tree.mock.calls[0]![1]?.aborted).toBe(true);
+        }
+        if (reason === "changedPixels") ipc.frameSeq++;
+        const result = reply("forbidden");
+        if (reason === "wrongWindow") result.structuredContent.window_id++;
+        gate.resolve(result);
+        await vi.advanceTimersByTimeAsync(450);
+        expect(JSON.stringify(rt.frames)).not.toContain("forbidden");
+        expect(rt.frames.length).toBe(reason === "changedPixels" ? 2 : 1);
+      },
+    );
+
+    async function pointingHarness() {
+      const { coordinator, ipc, handles, tree, reply } = windowHarness(true);
+      const controls = reply("Next");
+      controls.structuredContent.elements.push({
+        ...controls.structuredContent.elements[0]!,
+        label: "Save",
+        frame: { x: 864, y: 486, w: 192, h: 108 },
+      });
+      tree.mockResolvedValue(controls);
+      const { id } = await coordinator.openSession(
+        {
+          targetId: ipc.target.id,
+          mode: "live",
+          liveSubMode: "act",
+          isolationMode: "background_only",
+        },
+        HUMAN_ACTOR,
+      );
+      const { liveRunId } = await coordinator.startLiveLoop(id, { maxFps: 5 }, HUMAN_ACTOR);
+      const rt = handles[0]!;
+      rt.session.sendViewUpdate = () => true;
+      await vi.advanceTimersByTimeAsync(0);
+      const sent = vi.spyOn(rt.session, "sendText");
+      const input = vi.spyOn(ipc, "inputPointer");
+      const send = (text = "请先把指针移到 Next 按钮中心，再移到 Save 按钮中心，最后单击 Save 按钮一次。") =>
+        coordinator.sendLiveInstruction(id, { liveRunId: liveRunId!, commandId: "move-one", text }, HUMAN_ACTOR);
+      const ref = () => ({ requestId: sent.mock.calls[0]![1]!.requestId, responseId: "r1" });
+      const steps = [
+        { kind: "pointer_move", nx: 0.101, ny: 0.1 },
+        { kind: "pointer_move", nx: 0.5, ny: 0.5 },
+        { kind: "click", nx: 0.5, ny: 0.5 },
+      ];
+      const plan = () => ({ type: "action" as const, ...ref(), toolName: "computer_plan", callId: "point" });
+      return { coordinator, ipc, tree, controls, input, rt, id, send, ref, plan, steps };
+    }
+
+    it("starts an explicit first move before any arguments and joins its receipt once to the same streamed plan", async () => {
+      const { send, rt, plan, steps, input } = await pointingHarness();
+      await Promise.all([send(), send()]);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input.mock.calls.map(([x]) => x.action)).toEqual(["pointer_move"]);
+      expect(input.mock.calls[0]?.[0]).toMatchObject({ nx: 0.1, ny: 0.1, actorKind: "agent", expectedPid: 15 });
+      expect(rt.toolResults).toEqual([]);
+      rt.emit({ ...plan(), phase: "begin" });
+      const partialArgs = JSON.stringify({ steps });
+      rt.emit({ ...plan(), phase: "delta", partialArgs });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(input.mock.calls.map(([x]) => x.nx)).toEqual([0.1, 0.5]);
+      rt.emit({ ...plan(), phase: "ready", rawArgs: partialArgs });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input.mock.calls.map(([x]) => x.action)).toEqual(["pointer_move", "pointer_move", "click"]);
+      expect(rt.toolResults).toMatchObject([
+        { isError: false, output: { completedSteps: 3, verificationPending: false } },
+      ]);
+    });
+
+    it("joins an explicit first move even when single-action arguments take more than one refresh interval", async () => {
+      const { rt, send, input, ref, steps } = await pointingHarness();
+      await send();
+      const call = { type: "action" as const, toolName: "computer_act", callId: "one", ...ref() };
+      rt.emit({ ...call, phase: "begin" });
+      await vi.advanceTimersByTimeAsync(3660);
+      rt.emit({ ...call, phase: "ready", args: steps[0] });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rt.toolResults).toMatchObject([{ isError: false, output: { status: "confirmed" } }]);
+      expect(input).toHaveBeenCalledTimes(2);
+      const second = { ...call, requestId: rt.toolResults[0]?.continueRequestId, callId: "two", responseId: "r2" };
+      expect(second.requestId).toBeTruthy();
+      expect(second.requestId).not.toBe(call.requestId);
+      rt.emit({ ...call, callId: "late", phase: "ready", args: steps[0] });
+      rt.emit({ ...second, phase: "ready", args: steps[1] });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input).toHaveBeenCalledTimes(2);
+      expect(rt.toolResults).toHaveLength(2);
+      const last = rt.toolResults[1]?.continueRequestId;
+      expect(last).toBeTruthy();
+      expect(last).not.toBe(second.requestId);
+      rt.emit({ ...second, callId: "three", requestId: last, responseId: "r3", phase: "ready", args: steps[2] });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input.mock.calls.map(([p]) => p.action)).toEqual(["pointer_move", "pointer_move", "click"]);
+      expect(rt.toolResults[2]).toMatchObject({ isError: false });
+      expect(rt.toolResults[2]?.continueRequestId).toBeUndefined();
+    });
+
+    it.each([
+      "wrong-request",
+      "missing-request",
+      "wrong-first",
+      "skip",
+      "drift",
+      "pixels",
+      "unknown",
+      "invalid",
+      "wrong-last",
+      "second-call",
+    ])("never replays an explicit first move or follows it with a stale click (%s)", async (mode) => {
+      const { send, rt, plan, input, steps, controls, ipc } = await pointingHarness();
+      if (mode === "unknown")
+        input.mockRejectedValueOnce(Object.assign(new Error("unknown input"), { code: "input_unknown" }));
+      await send();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input).toHaveBeenCalledTimes(1);
+      if (mode === "pixels") {
+        ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(650);
+      }
+      if (mode === "drift") controls.structuredContent.elements[0]!.frame.x += 20;
+      if (mode === "wrong-first") steps[0]!.nx = 0.5;
+      if (mode === "wrong-last") steps[2]!.nx = 0.1;
+      if (mode === "skip") steps.splice(1, 1);
+      const event = plan();
+      if (mode === "wrong-request") event.requestId = "foreign";
+      if (mode === "missing-request") event.requestId = undefined;
+      rt.emit({ ...event, phase: "ready", rawArgs: mode === "invalid" ? "{" : JSON.stringify({ steps }) });
+      await vi.advanceTimersByTimeAsync(10);
+      if (mode === "second-call") {
+        rt.emit({ ...event, phase: "ready", callId: "other", rawArgs: JSON.stringify({ steps }) });
+        await vi.advanceTimersByTimeAsync(10);
+      }
+      expect(input.mock.calls.map(([x]) => x.action)).toEqual(
+        mode === "second-call"
+          ? ["pointer_move", "pointer_move", "click"]
+          : mode === "wrong-last"
+            ? ["pointer_move", "pointer_move"]
+            : ["pointer_move"],
+      );
+      expect(rt.toolResults).toHaveLength(1);
+      if (mode !== "second-call")
+        expect(rt.toolResults[0]).toMatchObject({ isError: true, output: { priorInput: { kind: "pointer_move" } } });
+    });
+
+    it.each([
+      "ambiguous",
+      "disabled",
+      "truncated",
+      "covered",
+      "missing",
+      "expired",
+      "click-only",
+      "question",
+      "correction",
+      "condition",
+    ])("leaves the explicit first move to the normal provider path when unsafe (%s)", async (mode) => {
+      const { send, rt, plan, input, controls, steps } = await pointingHarness();
+      const items = controls.structuredContent.elements;
+      if (mode === "ambiguous") items.push({ ...items[1]!, label: "Next" });
+      if (mode === "disabled") items[0]!.enabled = false;
+      if (mode === "covered") items.push({ ...items[0]!, label: "Overlay" });
+      if (mode === "missing") items.pop();
+      if (mode === "truncated") Object.assign(controls.structuredContent, { truncated: true });
+      if (mode === "expired") vi.setSystemTime(Date.now() + 801);
+      const text =
+        mode === "click-only"
+          ? "点击 Next 按钮。"
+          : mode === "question"
+            ? "把指针移到Next按钮中心，再移到Save按钮中心？"
+            : mode === "condition"
+              ? "如果安全，把指针移到Next按钮中心，再移到Save按钮中心"
+              : mode === "correction"
+                ? "把指针移到Next按钮中心，不对，改为Save。"
+                : undefined;
+      await send(text);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input).not.toHaveBeenCalled();
+      rt.emit({ ...plan(), phase: "ready", rawArgs: JSON.stringify({ steps: steps.slice(0, 1) }) });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(input).toHaveBeenCalledTimes(1);
+    });
+
+    it.each(["before", "during", "after"])(
+      "interrupts the explicit first move %s dispatch without a late replay",
+      async (mode) => {
+        const { send, rt, plan, input, coordinator, id, tree, controls, steps } = await pointingHarness();
+        const pending = deferred<unknown>();
+        if (mode === "before") tree.mockReturnValueOnce(pending.promise);
+        if (mode === "during")
+          input.mockImplementationOnce(async () => {
+            await pending.promise;
+            return { effect: "confirmed" };
+          });
+        await send(
+          "Move the cursor to the center of the Next button, then move it to the center of the Save button, finally click Save button once.",
+        );
+        await vi.advanceTimersByTimeAsync(1);
+        expect(coordinator.liveRunner.hasInterruptibleResponse(id)).toBe(true);
+        await coordinator.liveRunner.interrupt(id, "vad_speech_onset");
+        pending.resolve(controls);
+        rt.emit({ ...plan(), phase: "ready", rawArgs: JSON.stringify({ steps }) });
+        await vi.advanceTimersByTimeAsync(20);
+        expect(input).toHaveBeenCalledTimes(mode === "before" ? 0 : 1);
+        expect(rt.toolResults).toEqual([]);
+      },
+    );
+
+    it("runs listed operator moves during inference, checks each view and never clicks on a delta", async () => {
+      const { rt, input, send, steps, plan, coordinator, id } = await pointingHarness();
+      const captures = vi.spyOn(coordinator, "getAiVisionFrame");
+      await send();
+      await vi.advanceTimersByTimeAsync(230);
+      expect(input.mock.calls.map(([p]) => p.nx)).toEqual([0.1, 0.5]);
+      expect(captures.mock.calls.some(([, p]) => p?.forceFresh === true)).toBe(true);
+      expect(rt.toolResults).toEqual([]);
+      const partialArgs = JSON.stringify({ steps });
+      rt.emit({ ...plan(), phase: "begin" });
+      rt.emit({ ...plan(), phase: "delta", partialArgs });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(input).toHaveBeenCalledTimes(2);
+      rt.emit({ ...plan(), phase: "ready", rawArgs: partialArgs });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input.mock.calls.map(([p]) => p.action)).toEqual(["pointer_move", "pointer_move", "click"]);
+      expect(rt.toolResults[0]).toMatchObject({ isError: false, output: { completedSteps: 3 } });
+      expect(coordinator.liveRunner.getStatus(id).actionsExecuted).toBe(3);
+    });
+
+    it.each(["changed", "other-button-moved", "interrupt", "cancel", "unknown", "skipped", "truncated"])(
+      "protects operator receipts across inference (%s)",
+      async (mode) => {
+        const { rt, send, steps, plan, input, ipc, controls, id, coordinator } = await pointingHarness();
+        await send();
+        await vi.advanceTimersByTimeAsync(1);
+        rt.emit({ ...plan(), phase: "begin" });
+        if (mode === "changed") ipc.frameSeq++;
+        if (mode === "other-button-moved") controls.structuredContent.elements[0]!.frame.y += 12;
+        if (mode === "interrupt") await coordinator.liveRunner.interrupt(id, "vad_speech_onset");
+        if (mode === "cancel") rt.emit({ ...plan(), phase: "cancelled" });
+        if (mode === "unknown") input.mockRejectedValueOnce(Object.assign(new Error(), { code: "input_unknown" }));
+        await vi.advanceTimersByTimeAsync(230);
+        const stopped = ["changed", "other-button-moved", "interrupt", "cancel"].includes(mode);
+        expect(input).toHaveBeenCalledTimes(stopped ? 1 : 2);
+        if (mode === "skipped") steps.splice(1, 1);
+        if (mode === "truncated") steps.pop();
+        rt.emit({ ...plan(), phase: "ready", rawArgs: JSON.stringify({ steps }) });
+        await vi.advanceTimersByTimeAsync(3);
+        expect(input).toHaveBeenCalledTimes(stopped ? 1 : 2);
+        if (mode === "cancel" || mode === "interrupt") expect(rt.toolResults).toHaveLength(0);
+        else
+          expect(rt.toolResults[0]).toMatchObject({
+            isError: true,
+            output: {
+              priorInput: { receipts: stopped || mode === "unknown" ? ["confirmed"] : ["confirmed", "confirmed"] },
+            },
+          });
+      },
+    );
+
+    it.each(["missing-id", "mixed", "replayed", "skip", "interrupted"])(
+      "binds the next operator receipt to its own turn (%s)",
+      async (mode) => {
+        const { send, rt, ref, input, steps, plan, coordinator, id } = await pointingHarness();
+        await send();
+        await vi.advanceTimersByTimeAsync(230);
+        const call = { ...plan(), ...ref(), toolName: "computer_act", phase: "ready" as const, args: steps[0] };
+        rt.emit(call);
+        await vi.advanceTimersByTimeAsync(1);
+        const requestId = rt.toolResults[0]?.continueRequestId;
+        expect(requestId).toBeTruthy();
+        if (mode === "interrupted") await coordinator.liveRunner.interrupt(id, "vad_speech_onset");
+        const next = {
+          ...plan(),
+          phase: "ready" as const,
+          requestId: mode === "missing-id" ? undefined : requestId,
+          callId: "more",
+          responseId: "r2",
+        };
+        rt.emit({
+          ...next,
+          rawArgs: JSON.stringify({ steps: steps.slice(mode === "replayed" ? 0 : mode === "skip" ? 2 : 1) }),
+        });
+        await vi.advanceTimersByTimeAsync(5);
+        expect(input).toHaveBeenCalledTimes(mode === "mixed" ? 3 : 2);
+        if (mode === "interrupted") expect(rt.toolResults).toHaveLength(1);
+        else expect(rt.toolResults[1]?.isError).toBe(mode !== "mixed");
+      },
+    );
+
+    it.each(["late", "rebound", "cancelled", "second-unknown"])(
+      "protects operator receipts at final approval (%s)",
+      async (mode) => {
+        const { send, rt, steps, plan, input, id, coordinator } = await pointingHarness();
+        const pending = deferred<void>();
+        await send();
+        await vi.advanceTimersByTimeAsync(1);
+        if (mode === "second-unknown")
+          input.mockImplementationOnce(async () => {
+            await pending.promise;
+            throw Object.assign(new Error(), { code: "input_unknown" });
+          });
+        await vi.advanceTimersByTimeAsync(230);
+        const partialArgs = JSON.stringify({ steps });
+        rt.emit({ ...plan(), phase: "begin" });
+        rt.emit({ ...plan(), phase: "delta", partialArgs });
+        pending.resolve();
+        await vi.advanceTimersByTimeAsync(2);
+        if (mode === "late") vi.setSystemTime(Date.now() + 15_001);
+        if (mode === "cancelled") await coordinator.liveRunner.interrupt(id, "vad_speech_onset");
+        rt.emit({
+          ...plan(),
+          phase: "ready",
+          requestId: mode === "rebound" ? "other" : plan().requestId,
+          rawArgs: partialArgs,
+        });
+        await vi.advanceTimersByTimeAsync(5);
+        expect(input).toHaveBeenCalledTimes(2);
+        if (mode === "cancelled") expect(rt.toolResults).toHaveLength(0);
+        else expect(rt.toolResults[0]?.isError).toBe(true);
+      },
+    );
+
+    it.each([590, 810])("ages subsequent operator moves from the protected read for a %i ms delay", async (delay) => {
+      const { send, rt, plan, steps, input, coordinator } = await pointingHarness();
+      const read = coordinator.getAiVisionFrame.bind(coordinator);
+      const capture = vi.spyOn(coordinator, "getAiVisionFrame").mockImplementationOnce(async (...args) => {
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        return read(...args);
+      });
+      await send();
+      await vi.advanceTimersByTimeAsync(200 + delay + 2);
+      expect(capture.mock.calls[0]?.[1]?.forceFresh).toBe(true);
+      expect(input).toHaveBeenCalledTimes(delay > 750 ? 1 : 2);
+      rt.emit({ ...plan(), phase: "ready", rawArgs: JSON.stringify({ steps }) });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(input.mock.calls.map(([p]) => p.action)).toEqual(["pointer_move", "pointer_move", "click"]);
+      expect(rt.toolResults[0]?.isError).toBe(false);
+    });
+
+    it("renews a protected view after a slow operator receipt without extending the model anchor", async () => {
+      const { send, rt, input, plan, steps, coordinator } = await pointingHarness();
+      const read = vi.spyOn(coordinator, "getAiVisionFrame");
+      input.mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 810));
+        return { effect: "confirmed" };
+      });
+      await send();
+      await vi.advanceTimersByTimeAsync(809);
+      expect(input).toHaveBeenCalledTimes(1);
+      const prior = read.mock.calls.length;
+      await vi.advanceTimersByTimeAsync(230);
+      expect(read.mock.calls.slice(prior).some(([, p]) => p?.forceFresh === true)).toBe(true);
+      expect(input).toHaveBeenCalledTimes(2);
+      rt.emit({ ...plan(), phase: "ready", rawArgs: JSON.stringify({ steps }) });
+      await vi.advanceTimersByTimeAsync(2);
+      expect(input).toHaveBeenCalledTimes(3);
+      expect(rt.toolResults[0]?.isError).toBe(false);
+    });
+
+    async function startActing(openAi = false, maxFps = 5) {
+      vi.useFakeTimers();
+      const { coordinator, ipc, handles, open } = liveHarness(
+        undefined,
+        openAi ? { OPENAI_API_KEY: "fixture" } : undefined,
+      );
+      const { id } = await open();
+      ipc.advanceFrameEachCall = false;
+      await coordinator.transferMode(id, { mode: "live", liveSubMode: "act" }, HUMAN_ACTOR);
+      await coordinator.startLiveLoop(id, { maxFps }, HUMAN_ACTOR);
+      await vi.advanceTimersByTimeAsync(0);
+      const rt = handles[0]!;
+      const click = (callId: string) =>
+        rt.emit({
+          type: "action",
+          phase: "ready",
+          toolName: "computer_act",
+          callId,
+          args: { kind: "click", nx: 0.4, ny: 0.2 },
+        });
+      return { coordinator, ipc, id, rt, click };
+    }
+
+    it("uses the newest identical native sample without moving the model's anchor or extending its lifetime", async () => {
+      const { coordinator, ipc, id, click } = await startActing(true);
+      const delivered = coordinator.liveRunner.getLatestFrame(id)!.anchor;
+      const read = ipc.aiVisionFrame.bind(ipc);
+      let seq = delivered.frameSeq;
+      vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+        const still = await read(params);
+        still.anchor.frameSeq = ++seq;
+        return still;
+      });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(seq).toBeGreaterThan(delivered.frameSeq);
+      const before = seq;
+      expect(coordinator.liveRunner.getLatestFrame(id)!.anchor).toBe(delivered);
+      expect(coordinator.liveRunner.driverFrameSeq(id, delivered.frameSeq - 1)).toBe(delivered.frameSeq - 1);
+      const input = vi.spyOn(ipc, "inputPointer");
+      click("fresh");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input.mock.calls[0]?.[0]).toMatchObject({ observedFrameSeq: before, observeAfter: { mode: "none" } });
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(coordinator.liveRunner.getLatestFrame(id)!.anchor).not.toBe(delivered);
+      expect(coordinator.liveRunner.driverFrameSeq(id, delivered.frameSeq)).toBe(delivered.frameSeq);
+    });
+
+    it.each(["same", "changed", "takeover", "cancel"])(
+      "joins the current native read once before dispatch and rechecks %s",
+      async (outcome) => {
+        const { coordinator, ipc, id, rt, click } = await startActing(true);
+        const delivered = coordinator.liveRunner.getLatestFrame(id)!.anchor;
+        const sample = await ipc.aiVisionFrame({});
+        sample.anchor.frameSeq = delivered.frameSeq + 1;
+        const read = deferred<typeof sample>();
+        const send = deferred<void>();
+        if (outcome === "changed") {
+          ipc.frameSeq = sample.anchor.frameSeq;
+          sample.frameBase64 = Buffer.from("a different target").toString("base64");
+          vi.spyOn(rt.session, "sendVideoFrame").mockReturnValueOnce(send.promise);
+        }
+        vi.spyOn(ipc, "aiVisionFrame").mockReturnValueOnce(read.promise);
+        const input = vi.spyOn(ipc, "inputPointer");
+        await vi.advanceTimersByTimeAsync(200);
+        click("concurrent");
+        await vi.advanceTimersByTimeAsync(1);
+        expect(input).not.toHaveBeenCalled();
+        if (outcome === "takeover") await coordinator.triggerBargeIn(id, "physical_preempt", HUMAN_ACTOR);
+        if (outcome === "cancel")
+          rt.emit({ type: "action", phase: "cancelled", callId: "concurrent", toolName: "computer_act" });
+        read.resolve(sample);
+        await vi.advanceTimersByTimeAsync(1);
+        if (outcome === "same") {
+          expect(input).toHaveBeenCalledOnce();
+          expect(input.mock.calls[0]?.[0]).toMatchObject({ observedFrameSeq: sample.anchor.frameSeq });
+          expect(coordinator.liveRunner.getLatestFrame(id)?.anchor).toBe(delivered);
+        } else {
+          expect(input).not.toHaveBeenCalled();
+          if (outcome === "changed") {
+            expect(rt.session.sendVideoFrame).toHaveBeenCalledOnce();
+            expect(rt.toolResults[0]?.output).toMatchObject({ code: "stale_frame_nack" });
+          }
+        }
+        send.resolve();
+        await vi.advanceTimersByTimeAsync(20);
+        expect(input).toHaveBeenCalledTimes(outcome === "same" ? 1 : 0);
+      },
+    );
+
+    it("keeps idle polling bounded during a static plan past the ordinary heartbeat", async () => {
+      const { ipc, rt } = await startActing(true, 15);
+      const call = { type: "action", callId: "static", toolName: "computer_plan" } as const;
+      rt.emit({ ...call, phase: "begin" });
+      await vi.advanceTimersByTimeAsync(3100);
+      const read = vi.spyOn(ipc, "aiVisionFrame");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(read).toHaveBeenCalledTimes(5);
+      expect(rt.frames).toHaveLength(1);
+      ipc.frameSeq++;
+      ipc.emit("damage.event", { targetId: SAMPLE_TARGET.id, geometryEpoch: 4 });
+      await vi.advanceTimersByTimeAsync(35);
+      expect(rt.frames).toHaveLength(2);
+      rt.emit({ ...call, phase: "cancelled" });
+    });
+
+    it("leaves room for the first step after a slow static read while receiving a plan", async () => {
+      const { ipc, rt } = await startActing(true, 15);
+      await vi.advanceTimersByTimeAsync(80);
+      const input = vi.spyOn(ipc, "inputPointer");
+      const capture = ipc.aiVisionFrame.bind(ipc);
+      const read = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+        await new Promise((resolve) => setTimeout(resolve, 160));
+        return capture(params);
+      });
+      const call = { type: "action", callId: "begin", toolName: "computer_plan" } as const;
+      rt.emit({ ...call, phase: "begin" });
+      await vi.advanceTimersByTimeAsync(240);
+      expect(read).toHaveBeenCalledOnce();
+      const move = { kind: "pointer_move", nx: 0.7, ny: 0.4 };
+      rt.emit({ ...call, phase: "delta", partialArgs: `{"steps":[${JSON.stringify(move)},` });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(input).toHaveBeenCalledOnce();
+      rt.emit({ ...call, phase: "cancelled" });
+    });
+
+    it.each([
+      "ready",
+      "damage",
+      "safety poll",
+      "cancel",
+      "takeover",
+      "queued move",
+      "queued click",
+      "partial move",
+      "stalled move",
+    ])("yields after a slow static preview during a streamed move and honors %s", async (state) => {
+      const { coordinator, ipc, id, rt } = await startActing(true, 15);
+      await vi.advanceTimersByTimeAsync(80);
+      const first = deferred<void>();
+      const input = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+        await first.promise;
+        return { effect: "confirmed" };
+      });
+      const capture = ipc.aiVisionFrame.bind(ipc);
+      const slow =
+        state === "stalled move" || state === "queued move" || state === "queued click" || state === "partial move";
+      const read = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+        await new Promise((resolve) => setTimeout(resolve, slow ? 142 : 160));
+        return capture(params);
+      });
+      const call = { type: "action", callId: "slow", toolName: "computer_plan" } as const;
+      const move = { kind: "pointer_move", nx: 0.7, ny: 0.4 };
+      const steps = [move, { ...move, kind: state === "queued click" ? "click" : "pointer_move", nx: 0.3 }];
+      rt.emit({ ...call, phase: "begin" });
+      rt.emit({ ...call, phase: "delta", partialArgs: `{"steps":[${JSON.stringify(move)},` });
+      await vi.advanceTimersByTimeAsync(130);
+      if (state !== "partial move" && state !== "safety poll")
+        rt.emit({ ...call, phase: "delta", partialArgs: `${JSON.stringify(steps[1])}]}` });
+      await vi.advanceTimersByTimeAsync(slow ? 112 : 80);
+      expect(input).toHaveBeenCalledOnce();
+      if (state === "partial move" || state === "queued click") {
+        expect(read).toHaveBeenCalledTimes(2);
+        rt.emit({ ...call, phase: "cancelled" });
+        first.resolve();
+        await vi.advanceTimersByTimeAsync(200);
+        expect(input).toHaveBeenCalledOnce();
+        return;
+      }
+      expect(read).toHaveBeenCalledOnce();
+      const changed = state === "damage" || state === "safety poll" || state === "stalled move";
+      if (changed) {
+        ipc.frameSeq++;
+        if (state === "damage") ipc.emit("damage.event", { targetId: SAMPLE_TARGET.id, geometryEpoch: 4 });
+        await vi.advanceTimersByTimeAsync(state === "damage" ? 2 : 70);
+        expect(read).toHaveBeenCalledTimes(2);
+      }
+      if (state === "cancel") rt.emit({ ...call, phase: "cancelled" });
+      if (state === "takeover") await coordinator.triggerBargeIn(id, "physical_preempt", HUMAN_ACTOR);
+      if (state === "safety poll") rt.emit({ ...call, phase: "delta", partialArgs: `${JSON.stringify(steps[1])}]}` });
+      const advance = state === "ready" || state === "queued move";
+      first.resolve();
+      await vi.advanceTimersByTimeAsync(5);
+      expect(input.mock.calls.map(([p]) => p.nx)).toEqual(advance ? [0.7, 0.3] : [0.7]);
+      rt.emit({ ...call, phase: "ready", args: { steps } });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(input).toHaveBeenCalledTimes(advance ? 2 : 1);
+      if (changed) expect(rt.toolResults[0]?.output).toMatchObject({ completedSteps: 1, stopped: "stale_frame_nack" });
+    });
+
+    it("does not invalidate a streamed plan on a static heartbeat", async () => {
+      const { ipc, rt } = await startActing(true);
+      const input = vi.spyOn(ipc, "inputPointer");
+      const event = { type: "action", callId: "stream", toolName: "computer_plan" } as const;
+      const move = { kind: "pointer_move", nx: 0.3, ny: 0.4 };
+      rt.emit({ ...event, phase: "begin" });
+      await vi.advanceTimersByTimeAsync(3800);
+      expect(rt.frames).toHaveLength(1);
+      rt.emit({ ...event, phase: "delta", partialArgs: `{"steps":[${JSON.stringify(move)},` });
+      await vi.advanceTimersByTimeAsync(50);
+      expect(input).toHaveBeenCalledOnce();
+      rt.emit({ ...event, phase: "ready", args: { steps: [move, { ...move, kind: "click" }] } });
+      await vi.advanceTimersByTimeAsync(300);
+      expect(input.mock.calls.map(([p]) => p.action)).toEqual(["pointer_move", "click"]);
+      for (const [params] of input.mock.calls)
+        expect(params).toMatchObject({
+          observedFrameSeq: expect.any(Number),
+          expectedGeometryEpoch: expect.any(Number),
+          observeAfter: { mode: "none" },
+        });
+      expect(rt.toolResults[0]?.output).toMatchObject({ completedSteps: 2 });
+      await vi.advanceTimersByTimeAsync(3000);
+      expect(rt.frames.length).toBeGreaterThan(1);
+    });
+
+    it.each(
+      ["steps", "path"].flatMap((wire) =>
+        ["normal", "mismatch", "changed", "cancel", "takeover", "malformed"].map((scenario) => ({ wire, scenario })),
+      ),
+    )("streams a reversible $wire prefix and gates the rest on $scenario", async ({ wire, scenario }) => {
+      const { coordinator, ipc, id, rt } = await startActing(true);
+      const input = vi.spyOn(ipc, "inputPointer");
+      const base = { type: "action", callId: "plan", toolName: "computer_plan" } as const;
+      const move = { kind: "pointer_move", nx: 0.4, ny: 0.5 };
+      const click = { kind: "click", nx: 0.4, ny: 0.5 };
+      rt.emit({ ...base, phase: "begin" });
+      const path = wire === "path";
+      rt.emit({
+        ...base,
+        phase: "delta",
+        partialArgs: path ? '{"path":["M400,500",' : `{"steps":[${JSON.stringify(move)},`,
+      });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(input.mock.calls.map(([p]) => p.action)).toEqual(["pointer_move"]);
+      expect(rt.toolResults).toHaveLength(0);
+      rt.emit({ ...base, phase: "delta", partialArgs: path ? '"C400,500"]}' : `${JSON.stringify(click)}]}` });
+      await vi.advanceTimersByTimeAsync(5);
+      expect(input).toHaveBeenCalledOnce();
+      if (scenario === "changed") {
+        ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(220);
+      }
+      if (scenario === "cancel") rt.emit({ ...base, phase: "cancelled" });
+      if (scenario === "takeover") await coordinator.triggerBargeIn(id, "physical_preempt", HUMAN_ACTOR);
+      if (scenario === "malformed") rt.emit({ ...base, phase: "delta", partialArgs: "!" });
+      const ready = {
+        ...base,
+        phase: "ready",
+        args: path
+          ? { path: [scenario === "mismatch" ? "M700,500" : "M400,500", "C400,500"] }
+          : { steps: [scenario === "mismatch" ? { ...move, nx: 0.7 } : move, click] },
+      } as const;
+      rt.emit(ready);
+      rt.emit(ready);
+      await vi.advanceTimersByTimeAsync(230);
+      rt.emit(ready);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(input.mock.calls.map(([p]) => p.action)).toEqual(
+        scenario === "normal" ? ["pointer_move", "click"] : ["pointer_move"],
+      );
+      if (scenario === "cancel" || scenario === "takeover") expect(rt.toolResults).toHaveLength(0);
+      else {
+        expect(rt.toolResults).toHaveLength(1);
+        expect(rt.toolResults[0]?.output).toMatchObject(
+          scenario === "normal"
+            ? { completedSteps: 2, verificationPending: false }
+            : { completedSteps: 1, stopped: scenario === "changed" ? "stale_frame_nack" : "invalid_live_plan" },
+        );
+      }
+    });
+
+    it.each(["complete", "takeover", "cancel", "corrupt", "changed"])(
+      "streams a second move during generation and retires the pending click on %s",
+      async (state) => {
+        const { coordinator, ipc, id, rt } = await startActing(true);
+        const first = deferred<void>();
+        const pointer = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+          await first.promise;
+          return { effect: "confirmed" };
+        });
+        const call = { type: "action", callId: "continuous", toolName: "computer_plan" } as const;
+        const steps = [
+          { kind: "pointer_move", nx: 0.7, ny: 0.4 },
+          { kind: "pointer_move", nx: 0.3, ny: 0.4 },
+          { kind: "click", nx: 0.3, ny: 0.4 },
+        ];
+        rt.emit({ ...call, phase: "begin" });
+        rt.emit({ ...call, phase: "delta", partialArgs: `{"steps":[${JSON.stringify(steps[0])},` });
+        await vi.advanceTimersByTimeAsync(5);
+        rt.emit({ ...call, phase: "delta", partialArgs: `${JSON.stringify(steps[1])},` });
+        await vi.advanceTimersByTimeAsync(5);
+        expect(pointer).toHaveBeenCalledOnce();
+        first.resolve();
+        await vi.advanceTimersByTimeAsync(15);
+        expect(pointer.mock.calls.map(([p]) => p.nx)).toEqual([0.7, 0.3]);
+        expect(rt.toolResults).toHaveLength(0);
+        if (state === "takeover") await coordinator.triggerBargeIn(id, "physical_preempt", HUMAN_ACTOR);
+        if (state === "cancel") rt.emit({ ...call, phase: "cancelled" });
+        if (state === "corrupt") rt.emit({ ...call, phase: "delta", partialArgs: "!" });
+        if (state === "changed") {
+          ipc.frameSeq++;
+          await vi.advanceTimersByTimeAsync(220);
+        }
+        rt.emit({ ...call, phase: "ready", args: { steps } });
+        await vi.advanceTimersByTimeAsync(250);
+        expect(pointer.mock.calls.map(([p]) => p.action)).toEqual(
+          state === "complete" ? ["pointer_move", "pointer_move", "click"] : ["pointer_move", "pointer_move"],
+        );
+        if (state === "takeover" || state === "cancel") expect(rt.toolResults).toHaveLength(0);
+        else
+          expect(rt.toolResults[0]?.output).toMatchObject(
+            state === "complete"
+              ? { completedSteps: 3 }
+              : { completedSteps: 2, stopped: state === "corrupt" ? "invalid_live_plan" : "stale_frame_nack" },
+          );
+      },
+    );
+
+    it.each(["corrupt", "revised", "valid"])(
+      "checks a streamed move again after asynchronous input preflight (%s)",
+      async (state) => {
+        const { coordinator, ipc, rt } = await startActing(true);
+        const gate = deferred<void>();
+        const dispatch = coordinator.dispatchInput.bind(coordinator);
+        const preflight = vi.spyOn(coordinator, "dispatchInput").mockImplementation(async (...args) => {
+          if (args[1].action.kind === "pointer_move" && args[1].action.nx === 0.3) await gate.promise;
+          return dispatch(...args);
+        });
+        const pointer = vi.spyOn(ipc, "inputPointer");
+        const call = { type: "action", callId: "preflight", toolName: "computer_plan" } as const;
+        const steps = [
+          { kind: "pointer_move", nx: 0.7, ny: 0.4 },
+          { kind: "pointer_move", nx: 0.3, ny: 0.4 },
+        ];
+        rt.emit({ ...call, phase: "begin" });
+        rt.emit({ ...call, phase: "delta", partialArgs: JSON.stringify({ steps }).slice(0, -2) });
+        await vi.advanceTimersByTimeAsync(10);
+        expect(preflight).toHaveBeenCalledTimes(2);
+        expect(pointer).toHaveBeenCalledOnce();
+        if (state === "corrupt") rt.emit({ ...call, phase: "delta", partialArgs: "!" });
+        if (state === "revised") steps[1]!.nx = 0.5;
+        rt.emit({ ...call, phase: "ready", args: { steps } });
+        gate.resolve();
+        await vi.advanceTimersByTimeAsync(220);
+        expect(pointer.mock.calls.map(([p]) => p.nx)).toEqual(state === "valid" ? [0.7, 0.3] : [0.7]);
+        expect(rt.toolResults[0]?.output).toMatchObject(
+          state === "valid" ? { completedSteps: 2 } : { completedSteps: 1, stopped: "invalid_live_plan" },
+        );
+      },
+    );
+
+    it("keeps the next input behind an unconfirmed write and aborts the remaining steps", async () => {
+      const { ipc, rt, coordinator, id } = await startActing(true);
+      const ack = deferred<void>();
+      const pointer = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+        await ack.promise;
+        return { effect: "confirmed" };
+      });
+      const plan = {
+        type: "action",
+        toolName: "computer_plan",
+        phase: "ready",
+        args: {
+          steps: [
+            { kind: "pointer_move", nx: 0.3, ny: 0.2 },
+            { kind: "click", nx: 0.3, ny: 0.2 },
+          ],
+        },
+      } as const;
+      rt.emit({ ...plan, callId: "a" });
+      await vi.advanceTimersByTimeAsync(5);
+      rt.emit({ type: "interrupted", source: "server", reason: "barge_in" });
+      rt.emit({ ...plan, callId: "b" });
+      await vi.advanceTimersByTimeAsync(20);
+      expect(pointer).toHaveBeenCalledOnce();
+      ack.resolve();
+      await vi.advanceTimersByTimeAsync(220);
+      expect(pointer.mock.calls.map(([p]) => p.action)).toEqual(["pointer_move", "pointer_move", "click"]);
+      expect(rt.toolResults.map((r) => r.callId)).toEqual(["b"]);
+      expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR).running).toBe(true);
+    });
+
+    it.each([
+      "single",
+      "plan",
+      "slow",
+      "early receipt",
+      "early timer",
+      "stale image",
+      "missing",
+      "damage",
+      "unchanged",
+      "cancel",
+      "takeover",
+    ])("aligns a realtime background click with the protected result (%s)", async (state) => {
+      const { coordinator, ipc, id, rt, input } = await pointingHarness();
+      await vi.advanceTimersByTimeAsync(210);
+      const ack = deferred<void>();
+      const capture = deferred<void>();
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const read = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+        const frame = await original(params);
+        if (state === "slow") await capture.promise;
+        if (state === "stale image") frame.anchor.captureTsUs -= 60_000;
+        return frame;
+      });
+      rt.session.prepareNext = vi.fn();
+      input.mockImplementationOnce(async () => {
+        await ack.promise;
+        return { effect: "confirmed" };
+      });
+      const click = { kind: "click", nx: 0.5, ny: 0.5 };
+      const call = {
+        type: "action",
+        callId: "native",
+        toolName: state === "plan" ? "computer_plan" : "computer_act",
+      } as const;
+      rt.emit({ ...call, phase: "ready", args: state === "plan" ? { steps: [click] } : click });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(input).toHaveBeenCalledOnce();
+      const pose = { sessionId: id, actorKind: "agent", action: "click" };
+      ipc.emit("cursor.pose", { ...pose, sessionId: "other" });
+      ipc.emit("cursor.pose", { ...pose, actorKind: "human" });
+      ipc.emit("cursor.pose", { ...pose, action: "move" });
+      await vi.advanceTimersByTimeAsync(69);
+      expect(read).not.toHaveBeenCalled();
+      if (state === "early receipt") {
+        ack.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+        ipc.emit("cursor.pose", pose);
+        ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(23);
+        expect(read).toHaveBeenCalledOnce();
+        expect(rt.frames.at(-1)?.context?.afterInput?.receipt).toBe("confirmed");
+        expect(rt.session.prepareNext).not.toHaveBeenCalled();
+        return;
+      }
+      if (state === "missing" || state === "damage") {
+        ipc.frameSeq++;
+        if (state === "damage") ipc.emit("damage.event", { targetId: ipc.target.id, geometryEpoch: 4 });
+        await vi.advanceTimersByTimeAsync(state === "damage" ? 2 : 131);
+        expect(read).toHaveBeenCalledOnce();
+        expect(rt.frames.at(-1)?.context?.duringInput).toBeUndefined();
+        expect(rt.session.prepareNext).not.toHaveBeenCalled();
+        ack.resolve();
+        await vi.advanceTimersByTimeAsync(1);
+        expect(rt.toolResults[0]?.concurrentFrame).toBeUndefined();
+        return;
+      }
+      ipc.emit("cursor.pose", pose);
+      await vi.advanceTimersByTimeAsync(30);
+      ipc.emit("cursor.pose", pose);
+      if (state === "cancel") rt.emit({ ...call, phase: "cancelled" });
+      if (state === "takeover") await coordinator.triggerBargeIn(id, "physical_preempt", HUMAN_ACTOR);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(read).not.toHaveBeenCalled();
+      if (state !== "unchanged") ipc.frameSeq++;
+      if (state === "early timer") {
+        const now = performance.now.bind(performance);
+        const clock = vi.spyOn(performance, "now").mockImplementation(() => now() - 0.5);
+        try {
+          await vi.advanceTimersByTimeAsync(1);
+          expect(read).not.toHaveBeenCalled();
+        } finally {
+          clock.mockRestore();
+        }
+      }
+      await vi.advanceTimersByTimeAsync(1);
+      const cancelled = state === "cancel" || state === "takeover";
+      const delivered = !cancelled && state !== "slow" && state !== "unchanged" && state !== "stale image";
+      if (!cancelled) expect(read).toHaveBeenCalledOnce();
+      expect(rt.session.prepareNext).toHaveBeenCalledTimes(delivered ? 1 : 0);
+      expect(rt.toolResults).toHaveLength(0);
+      if (delivered)
+        expect(rt.frames.at(-1)?.context?.duringInput).toMatchObject({
+          elapsedMs: state === "early timer" ? 127 : 126,
+        });
+      if (state === "stale image") expect(rt.frames.at(-1)?.context?.duringInput).toBeUndefined();
+      ack.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      capture.resolve();
+      await vi.advanceTimersByTimeAsync(2);
+      expect(input).toHaveBeenCalledOnce();
+      if (cancelled) expect(rt.toolResults).toHaveLength(0);
+      if (delivered) expect(rt.toolResults[0]?.concurrentFrame).toBe(rt.frames.at(-1)?.anchor);
+      else expect(rt.toolResults[0]?.concurrentFrame).toBeUndefined();
+      if (state === "slow") {
+        expect(rt.frames.at(-1)?.context?.duringInput).toMatchObject({ elapsedMs: 126 });
+        expect(rt.session.prepareNext).not.toHaveBeenCalled();
+      }
+      if (state === "unchanged") {
+        ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(24);
+        expect(rt.frames.at(-1)?.context?.afterInput?.receipt).toBe("confirmed");
+      }
+    });
+
+    it.each(["changed", "static", "receipt", "takeover", "cancel", "move"])(
+      "rechecks one unchanged click preview while input is pending (%s)",
+      async (state) => {
+        const { coordinator, id, ipc, rt, click } = await startActing(true, 15);
+        await vi.advanceTimersByTimeAsync(650);
+        const ack = deferred<void>();
+        const input = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+          await ack.promise;
+          return { effect: "confirmed" };
+        });
+        rt.session.prepareNext = vi.fn();
+        const pull = vi.spyOn(ipc, "aiVisionFrame");
+        const call = { type: "action", callId: "late-paint", toolName: "computer_act" } as const;
+        if (state === "move") rt.emit({ ...call, phase: "ready", args: { kind: "pointer_move", nx: 0.4, ny: 0.2 } });
+        else click(call.callId);
+        await vi.advanceTimersByTimeAsync(32);
+        expect(pull).toHaveBeenCalledOnce();
+        expect(rt.session.prepareNext).not.toHaveBeenCalled();
+        if (state === "receipt") ack.resolve();
+        if (state === "takeover") await coordinator.liveRunner.interrupt(id, "physical_preempt");
+        if (state === "cancel") rt.emit({ ...call, phase: "cancelled" });
+        if (state !== "static" && state !== "move") ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(23);
+        expect(pull).toHaveBeenCalledOnce();
+        await vi.advanceTimersByTimeAsync(1);
+        const second = state === "changed" || state === "static" || state === "receipt";
+        expect(pull).toHaveBeenCalledTimes(second ? 2 : 1);
+        if (state === "changed") {
+          expect(rt.frames.at(-1)?.context?.duringInput).toEqual({ fromFrameSeq: 100, elapsedMs: 56 });
+          expect(rt.session.prepareNext).toHaveBeenCalledWith(call.callId, rt.frames.at(-1)?.anchor);
+        } else expect(rt.session.prepareNext).not.toHaveBeenCalled();
+        if (state === "receipt") expect(rt.frames.at(-1)?.context?.afterInput?.receipt).toBe("confirmed");
+        if (state === "cancel") {
+          await vi.advanceTimersByTimeAsync(36);
+          expect(pull).toHaveBeenCalledTimes(2);
+          expect(rt.session.prepareNext).not.toHaveBeenCalled();
+          expect(rt.frames.at(-1)?.context?.duringInput).toBeUndefined();
+        }
+        if (state === "static") {
+          await vi.advanceTimersByTimeAsync(100);
+          expect(pull).toHaveBeenCalledTimes(2);
+        }
+        ack.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(input).toHaveBeenCalledOnce();
+        if (state === "changed") expect(rt.toolResults[0]?.concurrentFrame).toBe(rt.frames.at(-1)?.anchor);
+        else expect(rt.toolResults[0]?.concurrentFrame).toBeUndefined();
+      },
+    );
+
+    it.each(["pointer", "semantic"])(
+      "streams a protected change during %s dispatch without waiting for a redundant pull",
+      async (kind) => {
+        const { coordinator, ipc, rt, id, click } = await startActing(true);
+        await vi.advanceTimersByTimeAsync(210);
+        const ack = deferred<void>();
+        rt.session.prepareNext = vi.fn();
+        const pull = vi.spyOn(ipc, "aiVisionFrame");
+        const pointer = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+          await ack.promise;
+          return { effect: "confirmed" };
+        });
+        const semantic = vi.spyOn(ipc, "agentTool").mockImplementationOnce(async () => {
+          await ack.promise;
+          return { structuredContent: { effect: "confirmed" } };
+        });
+        if (kind === "pointer") click("click");
+        else
+          rt.emit({
+            type: "action",
+            phase: "ready",
+            callId: "click",
+            toolName: "computer_act",
+            args: { op: "click", token: "button" },
+          });
+        await vi.advanceTimersByTimeAsync(16);
+        ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(8);
+        expect(pull).toHaveBeenCalledOnce();
+        expect(rt.frames[1]?.context?.duringInput).toEqual({ fromFrameSeq: 100, elapsedMs: 24 });
+        expect(rt.session.prepareNext).toHaveBeenCalledWith("click", rt.frames[1]?.anchor);
+        expect(rt.frames[1]?.context).not.toHaveProperty("afterInput");
+        expect(rt.toolResults).toHaveLength(0);
+        expect(coordinator.liveRunner.getStatus(id).actionsExecuted).toBe(0);
+        await vi.advanceTimersByTimeAsync(96);
+        ack.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(rt.toolResults[0]?.concurrentFrame).toBe(rt.frames[1]?.anchor);
+        expect(rt.toolResults[0]?.beforeContinue).toBeUndefined();
+        expect(rt.toolResults[0]?.output).toMatchObject({ status: "confirmed" });
+        expect(pointer.mock.calls.length + semantic.mock.calls.length).toBe(1);
+        await vi.advanceTimersByTimeAsync(90);
+        expect(pull).toHaveBeenCalledOnce();
+        expect(coordinator.liveRunner.getStatus(id).actionsExecuted).toBe(1);
+      },
+    );
+
+    it.each([false, true])(
+      "bounds continuation time with 120 ms acknowledgement and 8 ms capture, dispatch callback %s",
+      async (overlap) => {
+        const { coordinator, ipc, rt, click } = await startActing(true);
+        await vi.advanceTimersByTimeAsync(210);
+        if (!overlap) {
+          // A bridge without dispatch notifications can only start its
+          // observation budget when the native action returns.
+          const dispatch = coordinator.dispatchInput.bind(coordinator);
+          vi.spyOn(coordinator, "dispatchInput").mockImplementationOnce((session, body, actor, signal) =>
+            dispatch(session, body, actor, signal),
+          );
+        }
+        const original = ipc.aiVisionFrame.bind(ipc);
+        const later = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+        const collect = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+          const image = await original(params);
+          await later(8);
+          return image;
+        });
+        vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+          await later(16);
+          ipc.frameSeq++;
+          await later(104);
+          return { effect: "confirmed" };
+        });
+        const origin = performance.now();
+        const log: Array<[string, number]> = [];
+        vi.spyOn(rt.session, "sendVideoFrame").mockImplementation(async () => {
+          log.push(["image", performance.now() - origin]);
+        });
+        vi.spyOn(rt.session, "sendToolResult").mockImplementation(async (result) => {
+          log.push(["receipt", performance.now() - origin]);
+          if (!result.beforeContinue || (await result.beforeContinue()))
+            log.push(["continue", performance.now() - origin]);
+        });
+        click("delayed");
+        await vi.advanceTimersByTimeAsync(160);
+        expect(collect).toHaveBeenCalledOnce();
+        expect(log).toEqual(
+          overlap
+            ? [
+                ["image", 32],
+                ["receipt", 120],
+                ["continue", 120],
+              ]
+            : [
+                ["receipt", 120],
+                ["image", 152],
+                ["continue", 152],
+              ],
+        );
+      },
+    );
+
+    it("leaves the vision timer alone until the last target check completes", async () => {
+      const { ipc, rt, click } = await startActing(true);
+      await vi.advanceTimersByTimeAsync(210);
+      const check = deferred<void>();
+      vi.spyOn(ipc, "cursorHitTest").mockImplementationOnce(async () => {
+        await check.promise;
+        return { role: "AXButton", isPassword: false, label: "Open" };
+      });
+      const pointer = vi.spyOn(ipc, "inputPointer");
+      const pull = vi.spyOn(ipc, "aiVisionFrame");
+      click("blocked");
+      await vi.advanceTimersByTimeAsync(120);
+      expect(pointer).not.toHaveBeenCalled();
+      expect(pull).not.toHaveBeenCalled();
+      check.resolve();
+      await vi.advanceTimersByTimeAsync(16);
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(8);
+      expect(pointer).toHaveBeenCalledOnce();
+      expect(rt.frames[1]?.context?.afterInput).toMatchObject({ elapsedMs: 24, receipt: "confirmed" });
+    });
+
+    it("joins a capture that finishes after its input acknowledgement", async () => {
+      const { ipc, rt, click } = await startActing(true);
+      await vi.advanceTimersByTimeAsync(210);
+      const ack = deferred<{ effect: string }>();
+      const image = deferred<void>();
+      vi.spyOn(ipc, "inputPointer").mockReturnValueOnce(ack.promise);
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const pull = vi.spyOn(ipc, "aiVisionFrame").mockImplementationOnce(async (params) => {
+        const captured = await original(params);
+        await image.promise;
+        return captured;
+      });
+      const resumed = vi.fn();
+      vi.spyOn(rt.session, "sendToolResult").mockImplementationOnce(async (result) => {
+        resumed(await result.beforeContinue!());
+      });
+      click("slow");
+      await vi.advanceTimersByTimeAsync(15);
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(17);
+      ack.resolve({ effect: "confirmed" });
+      await vi.advanceTimersByTimeAsync(4);
+      expect(resumed).not.toHaveBeenCalled();
+      image.resolve();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(resumed).toHaveBeenCalledWith(true);
+      expect(rt.frames[1]?.context?.duringInput).toMatchObject({ fromFrameSeq: 100, elapsedMs: 24 });
+      await vi.advanceTimersByTimeAsync(100);
+      expect(pull).toHaveBeenCalledOnce();
+    });
+
+    it.each(["unchanged", "damage", "old", "failure", "takeover", "cached"])(
+      "does not consume an unverified concurrent view on %s",
+      async (scenario) => {
+        const { ipc, rt, click, coordinator, id } = await startActing(true);
+        await vi.advanceTimersByTimeAsync(210);
+        const ack = deferred<void>();
+        const pointer = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+          await ack.promise;
+          if (scenario === "failure") throw new Error("input rejected");
+          return { effect: "confirmed" };
+        });
+        if (scenario === "cached") {
+          const original = ipc.aiVisionFrame.bind(ipc);
+          const capturedBeforeDispatch = Date.now() * 1000 - 1000;
+          vi.spyOn(ipc, "aiVisionFrame").mockImplementationOnce(async (params) => {
+            const frame = await original(params);
+            frame.anchor.captureTsUs = capturedBeforeDispatch;
+            return frame;
+          });
+        }
+        click("slow");
+        await vi.advanceTimersByTimeAsync(16);
+        if (scenario !== "unchanged") ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(scenario === "old" ? 212 : 45);
+        if (scenario === "damage") ipc.emit("damage.event", { targetId: ipc.target.id, geometryEpoch: 4 });
+        if (scenario === "takeover") await coordinator.liveRunner.interrupt(id, "physical_preempt");
+        ack.resolve();
+        await vi.advanceTimersByTimeAsync(0);
+        expect(pointer).toHaveBeenCalledOnce();
+        if (scenario === "takeover") {
+          expect(rt.toolResults).toHaveLength(0);
+          expect(coordinator.liveRunner.getStatus(id).state).toBe("paused");
+        } else {
+          expect(rt.toolResults).toHaveLength(1);
+          expect(rt.toolResults[0]?.concurrentFrame).toBeUndefined();
+          expect(rt.toolResults[0]?.isError).toBe(scenario === "failure");
+          if (scenario === "unchanged") {
+            ipc.frameSeq++;
+            await vi.advanceTimersByTimeAsync(24);
+            expect(rt.frames.at(-1)?.context?.afterInput).toMatchObject({ receipt: "confirmed" });
+          }
+        }
+      },
+    );
+
+    it("passively reports a still-unchanged post-click screen once and continues checking for later changes", async () => {
+      const { ipc, click, rt } = await startActing(true);
+      const update = vi.fn(() => true);
+      rt.session.sendViewUpdate = update;
+      await vi.advanceTimersByTimeAsync(210);
+      click("slow");
+      await vi.advanceTimersByTimeAsync(55);
+      expect(update).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(update).toHaveBeenCalledWith({
+        forFrameSeq: 100,
+        geometryEpoch: 4,
+        unchangedAfterInput: { elapsedMs: 56, receipt: "confirmed", fromFrameSeq: 100 },
+      });
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(210);
+      expect(update).toHaveBeenCalledOnce();
+      expect(rt.frames.at(-1)?.context?.afterInput?.fromFrameSeq).toBe(100);
+    });
+
+    it("moves the next idle sample to just after a click, bypassing the pre-click stream cache once", async () => {
+      const { coordinator, ipc, id, rt, click } = await startActing();
+      const hello = ipc.helloInfo();
+      vi.spyOn(ipc, "helloInfo").mockReturnValue({
+        ...hello,
+        capabilities: { ...hello.capabilities, ...{ scopedVisionFrames: true } },
+      });
+      coordinator.registerSessionStream(id, "viewer", { maxFps: 30, maxBitrateBps: 500000 }, "auto");
+      const capture = vi.spyOn(ipc, "aiVisionFrame");
+      await vi.advanceTimersByTimeAsync(210);
+      expect(capture.mock.calls[0]?.[0]).toHaveProperty("streamId", "viewer");
+      click("open");
+      await vi.advanceTimersByTimeAsync(16);
+      expect(rt.toolResults).toMatchObject([{ callId: "open", isError: false }]);
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(8);
+      expect(rt.frames.map((frame) => frame.anchor?.frameSeq)).toEqual([100, 101]);
+      expect(rt.frames[1]?.context).toMatchObject({
+        mode: "act",
+        view: "changed",
+        surface: "display",
+        previousFrameSeq: 100,
+        elapsedMs: 234,
+        afterInput: { fromFrameSeq: 100, receipt: "confirmed", elapsedMs: 24 },
+      });
+      expect(capture.mock.calls[1]?.[0]).not.toHaveProperty("streamId");
+      expect(coordinator.liveRunner.getStatus(id).timings?.changedFrame).toMatchObject({ samples: 1, p50Ms: 24 });
+      await vi.advanceTimersByTimeAsync(199);
+      expect(capture).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(capture.mock.calls[2]?.[0]).toHaveProperty("streamId", "viewer");
+      expect(rt.frames).toHaveLength(2);
+      coordinator.unregisterSessionStream(id);
+    });
+
+    it.each([false, true])("rechecks an unchanged early view once, with delayed redraw %s", async (redraw) => {
+      const { ipc, rt, click } = await startActing(true);
+      const capture = vi.spyOn(ipc, "aiVisionFrame");
+      await vi.advanceTimersByTimeAsync(210);
+      capture.mockClear();
+      click("open");
+      await vi.advanceTimersByTimeAsync(1);
+      const next = vi.fn();
+      const resume = rt.toolResults[0]!.beforeContinue!().then(next);
+      await vi.advanceTimersByTimeAsync(47);
+      expect(capture).toHaveBeenCalledOnce();
+      expect(next).not.toHaveBeenCalled();
+      if (redraw) ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(8);
+      await resume;
+      expect(next).toHaveBeenCalledWith(true);
+      expect(rt.frames).toHaveLength(redraw ? 2 : 1);
+      await vi.advanceTimersByTimeAsync(199);
+      expect(capture).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(["stall", "interrupt"])("bounds the OpenAI wait across a capture %s", async (scenario) => {
+      const { coordinator, id, ipc, rt, click } = await startActing(true);
+      await vi.advanceTimersByTimeAsync(210);
+      const gate = deferred<void>();
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const capture = vi.spyOn(ipc, "aiVisionFrame").mockImplementationOnce(async (params) => {
+        await gate.promise;
+        return original(params);
+      });
+      const resumed = vi.fn();
+      vi.spyOn(rt.session, "sendToolResult").mockImplementationOnce(async (result) => {
+        resumed(await result.beforeContinue!());
+      });
+      click("check");
+      await vi.advanceTimersByTimeAsync(79);
+      expect(resumed).not.toHaveBeenCalled();
+      if (scenario === "interrupt") await coordinator.liveRunner.interrupt(id, "vad_speech_onset");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(resumed).toHaveBeenCalledWith(scenario === "stall");
+      await vi.advanceTimersByTimeAsync(500);
+      expect(capture).toHaveBeenCalledOnce();
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(resumed).toHaveBeenCalledOnce();
+    });
+
+    it("discards an in-flight pre-click capture and waits for that pull to finish before refreshing", async () => {
+      const { ipc, rt, click } = await startActing();
+      const gate = deferred<void>();
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const capture = vi.spyOn(ipc, "aiVisionFrame").mockImplementationOnce(async (params) => {
+        const frame = await original(params);
+        await gate.promise;
+        return frame;
+      });
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(210);
+      click("advance");
+      await vi.advanceTimersByTimeAsync(40);
+      expect(capture).toHaveBeenCalledOnce();
+      ipc.frameSeq++;
+      gate.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(capture).toHaveBeenCalledTimes(2);
+      expect(rt.frames.map((frame) => frame.anchor?.frameSeq)).toEqual([100, 102]);
+      expect(ipc.rpcCalls.filter((call) => call.method === "input.pointer")).toHaveLength(0);
+      expect(rt.toolResults[0]?.output).toMatchObject({ code: "stale_frame_nack" });
+    });
+
+    it("keeps the delivery ceiling on moving screens and never advances video under backpressure", async () => {
+      const { coordinator, ipc, id, rt, click } = await startActing();
+      const capture = vi.spyOn(ipc, "aiVisionFrame");
+      await vi.advanceTimersByTimeAsync(10);
+      click("first");
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(189);
+      expect(capture).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rt.frames).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(210);
+      Object.defineProperty(rt.session, "videoBackpressured", { value: true });
+      click("second");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(rt.toolResults).toMatchObject([{ isError: false }, { isError: false }]);
+      expect(capture).toHaveBeenCalledTimes(2);
+      expect(coordinator.liveRunner.getStatus(id).framesSent).toBe(2);
+    });
+
+    it("does not accelerate observations for denied input or after a physical takeover", async () => {
+      const { coordinator, ipc, id, rt, click } = await startActing();
+      await vi.advanceTimersByTimeAsync(210);
+      const capture = vi.spyOn(ipc, "aiVisionFrame");
+      vi.spyOn(coordinator, "dispatchInput").mockRejectedValueOnce(new Error("denied"));
+      click("denied");
+      await vi.advanceTimersByTimeAsync(100);
+      expect(capture).not.toHaveBeenCalled();
+      click("accepted");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(rt.toolResults).toMatchObject([{ isError: true }, { isError: false }]);
+      await coordinator.liveRunner.interrupt(id, "physical_preempt");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(capture).not.toHaveBeenCalled();
+    });
+
+    it("backs off static high-rate capture and wakes only for matching damage, keeping cursor-only motion", async () => {
+      vi.useFakeTimers();
+      const { coordinator, ipc, open, handles } = liveHarness();
+      const { id } = await open();
+      ipc.advanceFrameEachCall = false;
+      const original = ipc.aiVisionFrame.bind(ipc);
+      let nx = 0.5;
+      const read = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+        const f = await original(params);
+        return { ...f, anchor: { ...f.anchor, cursorNx: nx } };
+      });
+      await coordinator.startLiveLoop(id, { maxFps: 15 }, HUMAN_ACTOR);
+      await vi.advanceTimersByTimeAsync(290);
+      expect(read).toHaveBeenCalledTimes(4);
+      const damage = (targetId: string, geometryEpoch: number) => ipc.emit("damage.event", { targetId, geometryEpoch });
+      damage("unshared", 4);
+      damage(SAMPLE_TARGET.id, 3);
+      await vi.advanceTimersByTimeAsync(5);
+      expect(read).toHaveBeenCalledTimes(4);
+      nx = 0.7;
+      for (let i = 0; i < 20; i++) damage(SAMPLE_TARGET.id, 4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledTimes(5);
+      expect(handles[0]!.frames.at(-1)).toMatchObject({ anchor: { cursorNx: 0.7 }, context: { view: "unchanged" } });
+      nx = 0.701;
+      await vi.advanceTimersByTimeAsync(70);
+      expect(handles[0]!.frames).toHaveLength(2);
+      await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+      damage(SAMPLE_TARGET.id, 4);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(read).toHaveBeenCalledTimes(6);
+    });
+
+    it("recovers full cadence on a missed notification while keeping the damage-free safety poll", async () => {
+      vi.useFakeTimers();
+      const { coordinator, ipc, handles, open } = liveHarness();
+      const { id } = await open();
+      ipc.advanceFrameEachCall = false;
+      await coordinator.startLiveLoop(id, { maxFps: 15 }, HUMAN_ACTOR);
+      await vi.advanceTimersByTimeAsync(50);
+      ipc.emit("damage.event", { targetId: SAMPLE_TARGET.id, geometryEpoch: 4 });
+      await vi.advanceTimersByTimeAsync(620);
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(handles[0]!.frames).toHaveLength(2);
+      await vi.advanceTimersByTimeAsync(205);
+      ipc.frameSeq++;
+      await vi.advanceTimersByTimeAsync(68);
+      expect(handles[0]!.frames).toHaveLength(3);
     });
 
     it("spends capture and send time inside the period, skipping missed ticks after a stall", async () => {
@@ -1000,13 +3270,14 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       expect(rt.audioChunks).toHaveLength(1);
       expect(rt.frames.map((f) => f.anchor?.frameSeq)).toEqual([101]);
       expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR)).toMatchObject({
+        framesCaptured: 1,
         framesDropped: 2,
         framesSent: 1,
         lastFrameSeq: 101,
       });
       congested = false;
       await vi.advanceTimersByTimeAsync(200);
-      expect(rt.frames.map((f) => f.anchor?.frameSeq)).toEqual([101, 104]);
+      expect(rt.frames.map((f) => f.anchor?.frameSeq)).toEqual([101, 102]);
     });
 
     it("ignores a retired socket error, preserves the static heartbeat and stays idle in standard mode", async () => {
@@ -1035,6 +3306,25 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       await vi.advanceTimersByTimeAsync(5000);
       expect(capture).not.toHaveBeenCalled();
     });
+  });
+
+  it("drops repeated superseded samples and continues the same Realtime share without replaying input", async () => {
+    const { coordinator, handles, open } = liveHarness();
+    const { id } = await open();
+    const stale = Object.assign(new Error("resizing"), { status: 409, code: "stale_frame_nack" });
+    const capture = vi.spyOn(coordinator, "getAiVisionFrame");
+    for (let i = 0; i < 4; i++) capture.mockRejectedValueOnce(stale);
+    const { liveRunId } = await coordinator.startLiveLoop(id, { maxFps: 15 }, HUMAN_ACTOR);
+    await vi.waitFor(() => expect(handles[0]?.frames.length).toBeGreaterThan(0));
+    expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR)).toMatchObject({
+      liveRunId,
+      running: true,
+      captureFailures: 0,
+      actionsExecuted: 0,
+    });
+    expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR).framesDropped).toBeGreaterThanOrEqual(4);
+    expect(handles[0]?.closedReasons).toHaveLength(0);
+    expect(coordinator.liveRunner.getLatestFrame(id)).toBeTruthy();
   });
 
   it("suppresses unchanged pixels despite advancing frame IDs and shuts down on a permission denial", async () => {
@@ -1348,7 +3638,16 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       previous.resolve();
       await drain();
       expect(dispatch).toHaveBeenCalledOnce();
-      expect(rt.toolResults).toMatchObject([{ callId: "stale", isError: true, output: { code: "stale_frame_nack" } }]);
+      expect(rt.toolResults).toMatchObject([
+        {
+          callId: "stale",
+          isError: true,
+          output: { code: "stale_frame_nack", recovery: expect.stringContaining("newest view") },
+        },
+      ]);
+      click(rt, "fresh");
+      await drain();
+      expect(dispatch).toHaveBeenCalledTimes(2);
     });
 
     it("preserves cancellation across a burst of previews and admits a ready call at capacity", async () => {
@@ -1586,6 +3885,47 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
     voice.close();
   });
 
+  it("lets the operator briefly interrupt Act without pinning input or overriding an explicit pause", async () => {
+    const { coordinator, ipc, open } = liveHarness();
+    const { id } = await open();
+    const gesture = () => coordinator.takeControl(id, HUMAN_ACTOR, { liveGesture: true });
+    expect(gesture).toThrow(/Shared input/);
+    await coordinator.transferMode(id, { mode: "live", liveSubMode: "act" }, HUMAN_ACTOR);
+    await coordinator.startLiveLoop(id, {}, HUMAN_ACTOR);
+    await vi.waitFor(() => expect(coordinator.liveRunner.getLatestFrame(id)).toBeTruthy());
+    const click = () => coordinator.liveRunner.executeAction(id, "computer_act", { kind: "click", nx: 0.4, ny: 0.3 });
+    await click();
+    const first = coordinator.getSession(id).controller.leaseId;
+    const lease = gesture();
+    expect(coordinator.getSession(id).controller).toMatchObject({ leaseId: lease.id, liveGesture: true });
+    expect(() => coordinator.renewLease(id, lease.id, HUMAN_ACTOR)).toThrow(/cannot be pinned/);
+    await expect(click()).rejects.toMatchObject({ code: "control_busy" });
+    const capture = vi.spyOn(coordinator, "getAiVisionFrame");
+    coordinator.releaseControl(id, lease.id, HUMAN_ACTOR);
+    expect(coordinator.liveRunner.getLatestFrame(id)).toBeNull();
+    await expect(click()).rejects.toMatchObject({ code: "stale_frame_nack" });
+    await vi.waitFor(() => expect(coordinator.liveRunner.getLatestFrame(id)).toBeTruthy());
+    expect(capture.mock.calls.some((args) => args[1]?.forceFresh)).toBe(true);
+    await click();
+    const agent = coordinator.getSession(id).controller;
+    expect(agent.kind).toBe("agent");
+    expect(agent.liveGesture).toBeUndefined();
+    expect(agent.leaseId).not.toBe(first);
+    const pause = vi.spyOn(coordinator, "triggerBargeIn");
+    ipc.emit("physical.preempt", { kind: "physical_preempt", leaseId: first });
+    expect(pause).not.toHaveBeenCalled();
+    ipc.emit("physical.preempt", { kind: "physical_preempt", leaseId: agent.leaseId });
+    await vi.waitFor(() => expect(coordinator.getSession(id).preempted).toBe(true));
+    expect(gesture).toThrow(/Shared input/);
+    const pinned = coordinator.takeControl(id, HUMAN_ACTOR);
+    coordinator.resumeSession(id, HUMAN_ACTOR);
+    expect(coordinator.getSession(id).controller.leaseId).toBe(pinned.id);
+    expect(gesture).toThrow(/Shared input/);
+    coordinator.releaseControl(id, pinned.id, HUMAN_ACTOR);
+    ipc.emit("physical.preempt", { kind: "emergency_stop" });
+    await vi.waitFor(() => expect(coordinator.getSession(id).preempted).toBe(true));
+  });
+
   it("enforces operator consent, protects secure fields and cancels approvals on Live revocation", async () => {
     const { coordinator, ipc, enable, open } = liveHarness();
     const { id } = await open();
@@ -1664,8 +4004,10 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
     expect(coordinator.getSession(id).preempted).toBe(true);
   });
 
-  async function standardActions() {
-    const { coordinator, ipc } = liveHarness();
+  async function standardActions(window = false, background = false, authorized = () => true) {
+    const { coordinator, ipc } = liveHarness(undefined, undefined, authorized);
+    if (window)
+      ipc.target = { ...SAMPLE_TARGET, id: "win:15:7", pid: 15, windowId: 7, kind: "window", appName: "Fixture" };
     const actor: ComputerActor = {
       kind: "agent",
       actorId: "agent-1",
@@ -1686,7 +4028,13 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       },
     };
     const { id } = await coordinator.openSession(
-      { targetId: SAMPLE_TARGET.id, mode: "live", liveSubMode: "act", agentId: actor.actorId },
+      {
+        targetId: ipc.target.id,
+        mode: "live",
+        liveSubMode: "act",
+        agentId: actor.actorId,
+        ...(background ? { isolationMode: "background_only" as const } : {}),
+      },
       HUMAN_ACTOR,
     );
     const { liveRunId } = await coordinator.startLiveLoop(id, { provider: "standard_agent" }, HUMAN_ACTOR);
@@ -1702,6 +4050,1801 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
     const capture = () => coordinator.liveRunner.prepareAgentFrame(id, liveRunId!, HUMAN_ACTOR.actorId);
     return { coordinator, ipc, id, actor, correct, click, pointer, capture };
   }
+
+  it.each(["truncated", "revoked", "allowed"])(
+    "requires complete controls and current authority for a queued named click (%s)",
+    async (state) => {
+      let authorized = true;
+      const { coordinator, ipc, id, actor, capture, pointer } = await standardActions(true, true, () => authorized);
+      const controls = {
+        structuredContent: {
+          pid: 15,
+          window_id: 7,
+          truncated: state === "truncated",
+          elements: [{ role: "AXButton", label: "Next", frame: { x: 96, y: 54, w: 64, h: 48 }, enabled: true }],
+        },
+      };
+      const read = vi.spyOn(ipc, "agentTool").mockResolvedValue(controls);
+      const view = await capture();
+      const labels = await view.joinControls();
+      if (state === "truncated") expect(labels).toBeUndefined();
+      read.mockImplementationOnce(async () => {
+        if (state === "revoked") authorized = false;
+        return controls;
+      });
+      const result = await coordinator.executeLivePlan(
+        id,
+        {
+          liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+          observedFrameSeq: view.frame.anchor.frameSeq,
+          expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+          planId: "named-click",
+          steps: [{ kind: "click_control", name: "Next", role: "button" }],
+        },
+        actor,
+      );
+      expect(result.stopped).toBe(
+        state === "truncated" ? "live_controls_unavailable" : state === "revoked" ? "agent_scope_forbidden" : undefined,
+      );
+      expect(pointer()).toHaveLength(state === "allowed" ? 1 : 0);
+    },
+  );
+
+  it.each([
+    "same",
+    "sent",
+    "wrong agent",
+    "correction",
+    "replaced",
+    "pixels",
+    "controls",
+    "truncated sample",
+    "chrome change",
+    "changed extent",
+    "geometry",
+    "display",
+    "sequence",
+    "timestamp",
+    "unsupported",
+    "unscoped",
+  ])("rechecks an unsent ordered list against an independent protected read (%s)", async (state) => {
+    vi.useFakeTimers();
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+    const { coordinator, id, actor, ipc, pointer, correct } = await standardActions(true, state !== "unscoped");
+    const run = coordinator.liveRunner.getStatus(id).liveRunId!;
+    let changed = false;
+    vi.spyOn(ipc, "agentTool").mockImplementation(async () => ({
+      structuredContent: {
+        pid: 15,
+        window_id: 7,
+        truncated: changed && state === "truncated sample",
+        elements: Array.from({ length: 13 }, (_, i) => ({
+          element_token: String(i),
+          role: "AXButton",
+          subrole: changed && state === "chrome change" && !i ? "AXMinimizeButton" : undefined,
+          label: changed && state === "controls" && i === 12 ? "Other" : `Button ${i}`,
+          frame:
+            changed && state === "changed extent" && !i
+              ? { x: 92, y: 54, w: 28, h: 20 }
+              : { x: 96 + i * 30, y: 54, w: 20, h: 20 },
+          enabled: true,
+        })),
+      },
+    }));
+    const capture = () =>
+      coordinator.liveRunner.prepareAgentFrame(
+        id,
+        run,
+        HUMAN_ACTOR.actorId,
+        performance.now(),
+        state !== "unsupported" ? "confirm" : "normal",
+      );
+    const first = await capture();
+    await first.joinControls();
+    expect(first.describeView().controls?.items).toHaveLength(12);
+    const read = ipc.aiVisionFrame.bind(ipc);
+    const prior = first.frame.anchor;
+    await vi.advanceTimersByTimeAsync(2000);
+    if (state === "replaced") await capture();
+    if (state === "sent") first.accepted();
+    changed = true;
+    const check = vi.spyOn(ipc, "aiVisionFrame").mockImplementationOnce(async (params) => {
+      const next = await read(params);
+      if (state === "correction") correct();
+      if (state !== "pixels") next.frameBase64 = first.frame.frameBase64;
+      if (state === "sequence") next.anchor.frameSeq = prior.frameSeq;
+      if (state === "timestamp") next.anchor.captureTsUs = prior.captureTsUs;
+      if (state === "geometry") next.anchor.geometryEpoch++;
+      if (state === "display") next.anchor.displayId = 2;
+      return next;
+    });
+    const result = first.recheckPlanView(state === "wrong agent" ? "different" : actor.actorId);
+    if (state === "same") {
+      const fresh = await result;
+      expect(fresh.anchor.frameSeq).toBe(prior.frameSeq + 1);
+      expect(fresh.ageMs).toBeLessThan(750);
+      expect(fresh.view.view).toBe("initial");
+      expect(coordinator.liveRunner.getLatestFrame(id)?.anchor).toEqual(fresh.anchor);
+      await expect(first.recheckPlanView(actor.actorId)).rejects.toMatchObject({ code: "stale_frame_nack" });
+      expect(check).toHaveBeenCalledOnce();
+      first.accepted();
+      const steps = [{ kind: "pointer_move" as const, nx: 0.25, ny: 0.5 }];
+      const input = await coordinator.executeLivePlan(
+        id,
+        {
+          liveRunId: run,
+          planId: "fresh",
+          observedFrameSeq: fresh.anchor.frameSeq,
+          expectedGeometryEpoch: fresh.anchor.geometryEpoch,
+          steps,
+        },
+        actor,
+      );
+      expect(input.completedSteps).toBe(1);
+      expect(pointer()[0]?.params.observedFrameSeq).toBe(fresh.anchor.frameSeq);
+    } else {
+      await expect(result).rejects.toMatchObject({ code: "stale_frame_nack" });
+      if (state !== "replaced") expect(coordinator.liveRunner.getLatestFrame(id)?.anchor).toEqual(prior);
+      expect(pointer()).toHaveLength(0);
+    }
+  });
+
+  it.each([
+    "complete",
+    "sent",
+    "missing",
+    "truncated",
+    "moved",
+    "covered",
+    "duplicate",
+    "expired",
+    "unknown",
+    "pixels",
+    "retargeted",
+    "stale",
+    "timestamp",
+    "geometry",
+    "display",
+    "extra",
+    "correction",
+  ])("executes one protected operator movement list without a model round trip (%s)", async (state) => {
+    vi.useFakeTimers();
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+    const { coordinator, id, actor, ipc, pointer, click, correct } = await standardActions(true, true);
+    const run = coordinator.liveRunner.getStatus(id).liveRunId!;
+    const owner = { ...actor };
+    const controls = ["First", "Second", "Third"].map((label, i) => ({
+      label,
+      role: "AXButton",
+      enabled: true,
+      element_token: String(i),
+      frame: { x: (i + 1) * 480 - 48, y: 510, w: 96, h: 60 },
+    }));
+    let reads = 0;
+    vi.spyOn(ipc, "agentTool").mockImplementation(async () => {
+      reads++;
+      if (state === "retargeted" && reads === 3) controls[1]!.label = "Edited";
+      if (state === "correction" && reads === 3) correct();
+      return {
+        structuredContent: {
+          pid: 15,
+          window_id: 7,
+          truncated: state === "truncated" && reads === 2,
+          elements: controls,
+        },
+      };
+    });
+    const read = ipc.aiVisionFrame.bind(ipc);
+    const frames = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+      const f = await read(params);
+      f.frameBase64 = Buffer.from(reads > 1 && state === "pixels" ? "changed" : "same").toString("base64");
+      f.anchor.captureTsUs += f.anchor.frameSeq;
+      if (reads > 1) {
+        if (state === "stale") f.anchor.frameSeq--;
+        if (state === "timestamp") f.anchor.captureTsUs = 1;
+        if (state === "geometry") f.anchor.geometryEpoch++;
+        if (state === "display") f.anchor.displayId = 2;
+      }
+      return f;
+    });
+    const view = await coordinator.liveRunner.prepareAgentFrame(
+      id,
+      run,
+      HUMAN_ACTOR.actorId,
+      performance.now(),
+      "confirm",
+    );
+    await view.joinControls();
+    expect(view.describeView().controls?.items).toHaveLength(3);
+    const text = "请先把指针移到 First 按钮中心，再移到 Second 按钮中心，最后移到 Third 按钮中心。";
+    const list = view.prepareMoves(explicitMoves(state === "missing" ? text.replace("Third", "Other") : text)!);
+    if (state === "missing") {
+      expect(list).toBeUndefined();
+      return;
+    }
+    expect(list?.steps.map((s) => s.nx)).toEqual([0.25, 0.5, 0.75]);
+    if (state === "moved") controls[2]!.frame.x++;
+    if (state === "covered") controls.push({ ...controls[0]!, label: "Cover" });
+    if (state === "duplicate") controls.push({ ...controls[1]! });
+    if (state === "expired") await vi.advanceTimersByTimeAsync(751);
+    const steps: Record<string, unknown>[] = list!.steps.map((s) => ({ ...s }));
+    if (state === "extra") steps[1]!.kind = "click";
+    const dispatch = vi.spyOn(ipc, "inputPointer");
+    if (state === "sent") dispatch.mockResolvedValue({ effect: "sent" });
+    if (state === "unknown") dispatch.mockRejectedValueOnce(new Error("lost"));
+    const submit = vi.fn(() =>
+      coordinator.executeLivePlan(
+        id,
+        {
+          liveRunId: run,
+          planId: "operator",
+          expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+          observedFrameSeq: view.frame.anchor.frameSeq,
+          steps,
+        },
+        owner,
+      ),
+    );
+    view.preview(owner, submit, "committed", { moves: list });
+    view.preview(owner, submit, "committed", { moves: list });
+    if (state === "correction") {
+      await expect(view.joinMoves()).rejects.toThrow();
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    } else {
+      const receipt = await view.joinMoves();
+      const complete = state === "complete" || state === "sent";
+      const count = complete
+        ? 3
+        : ["moved", "covered", "duplicate", "expired", "truncated", "unknown"].includes(state)
+          ? 0
+          : 1;
+      expect(receipt.completedSteps).toBe(count);
+      expect(!!receipt.stopped).toBe(!complete);
+      expect(dispatch).toHaveBeenCalledTimes(state === "unknown" ? 1 : count);
+      if (complete) {
+        expect(receipt.verificationPending).toBe(state === "sent");
+        expect(reads).toBe(4);
+        expect(frames).toHaveBeenCalledTimes(3);
+        expect(dispatch.mock.calls.map(([p]) => p.observedFrameSeq)).toEqual(
+          [0, 1, 2].map((n) => view.frame.anchor.frameSeq + n),
+        );
+        expect(dispatch.mock.invocationCallOrder[0]).toBeLessThan(frames.mock.invocationCallOrder[1]!);
+        expect(dispatch.mock.invocationCallOrder[1]).toBeGreaterThan(frames.mock.invocationCallOrder[1]!);
+        expect(dispatch.mock.invocationCallOrder[1]).toBeLessThan(frames.mock.invocationCallOrder[2]!);
+      }
+      expect(coordinator.liveRunner.getStatus(id).actionsExecuted).toBe(count);
+      await expect(click()).rejects.toMatchObject({ code: "live_preview_handled" });
+    }
+    expect(submit).toHaveBeenCalledOnce();
+    expect(pointer().every((e) => e.params.action === "pointer_move")).toBe(true);
+  });
+
+  it.each(["refreshed", "expired again", "ordinary", "still valid", "interrupted", "move budget", "move edge"])(
+    "pairs fresh controls with at most one replacement for a slow ordered capture (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const { coordinator, id, ipc, pointer, correct } = await standardActions(true, true);
+      const run = coordinator.liveRunner.getStatus(id).liveRunId!;
+      let reads = 0;
+      vi.spyOn(ipc, "agentTool").mockImplementation(async () => ({
+        structuredContent: {
+          pid: 15,
+          window_id: 7,
+          elements: [
+            {
+              element_token: String(++reads),
+              role: "AXButton",
+              label: reads === 1 ? "Old" : "Fresh",
+              frame: { x: 96, y: 54, w: 20, h: 20 },
+              enabled: true,
+            },
+          ],
+        },
+      }));
+      const capture = coordinator.getAiVisionFrame.bind(coordinator);
+      const calls = vi.spyOn(coordinator, "getAiVisionFrame").mockImplementation(async (...args) => {
+        const first = !args[1]?.forceFresh;
+        const frame = await capture(...args);
+        if (first || state === "expired again") {
+          const duration = { "still valid": 749, "move budget": 672, "move edge": 630 }[state] ?? 900;
+          await vi.advanceTimersByTimeAsync(duration);
+        }
+        if (state === "interrupted") correct();
+        return frame;
+      });
+      const view = await coordinator.liveRunner.prepareAgentFrame(
+        id,
+        run,
+        HUMAN_ACTOR.actorId,
+        performance.now(),
+        state === "ordinary" ? "normal" : state.startsWith("move ") ? "moves" : "confirm",
+      );
+      await view.joinControls();
+      const repeat = state === "refreshed" || state === "expired again" || state === "move budget";
+      expect(calls).toHaveBeenCalledTimes(repeat ? 2 : 1);
+      expect(reads).toBe(repeat ? 2 : 1);
+      expect(view.describeView().controls?.items[0]?.name).toBe(
+        state === "refreshed" || state === "move budget"
+          ? "Fresh"
+          : state === "still valid" || state === "move edge"
+            ? "Old"
+            : undefined,
+      );
+      expect(pointer()).toHaveLength(0);
+    },
+  );
+
+  it("prevents a second CLI action for a locally handled scroll until the next acknowledged request", async () => {
+    const { coordinator, id, actor, capture, pointer, click, correct } = await standardActions();
+    const view = await capture();
+    const reserved = { ...actor };
+    const submit = vi.fn(() =>
+      coordinator.executeLivePlan(
+        id,
+        {
+          liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+          planId: "local",
+          observedFrameSeq: view.frame.anchor.frameSeq,
+          expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+          steps: [{ kind: "wheel", nx: 0.5, ny: 0.5, dx: 0, dy: 100 }],
+        },
+        reserved,
+      ),
+    );
+    view.preview(reserved, submit);
+    view.accepted(undefined, "once", false, () => view.preview(reserved, submit));
+    await vi.waitFor(() => expect(pointer()).toHaveLength(1));
+    expect(submit).toHaveBeenCalledOnce();
+    await expect(click()).rejects.toMatchObject({ code: "live_preview_handled" });
+    const gate = correct();
+    const next = await capture();
+    next.accepted(gate, "twice", true);
+    await expect(click()).rejects.toBeDefined();
+    next.echoed();
+    await click();
+    expect(pointer().map((x) => x.params.action)).toEqual(["wheel", "click"]);
+  });
+
+  it.each(["dispatch", "interrupt", "denied"])(
+    "keeps the first passive pull behind local speech admission (%s)",
+    async (state) => {
+      const { coordinator, id, actor, capture, ipc, correct } = await standardActions(true);
+      const correction = correct();
+      const view = await capture();
+      const owner = { ...actor };
+      const allow = deferred<void>();
+      const ack = deferred<void>();
+      const read = vi.spyOn(ipc, "aiVisionFrame");
+      const input = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+        await ack.promise;
+        return { effect: "confirmed" };
+      });
+      const submit = vi.fn(async () => {
+        await allow.promise;
+        if (state !== "dispatch") throw new Error("Request retired");
+        return coordinator.executeLivePlan(
+          id,
+          {
+            liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+            planId: "revised",
+            observedFrameSeq: view.frame.anchor.frameSeq,
+            expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+            steps: [{ kind: "wheel", nx: 0.5, ny: 0.5, dx: 0, dy: -100 }],
+          },
+          owner,
+        );
+      });
+      const lifetime = new AbortController();
+      try {
+        view.accepted(correction, "revision", false, () => view.preview(owner, submit));
+        view.follow(lifetime.signal, actor.actorId, async () => true);
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(read).not.toHaveBeenCalled();
+        expect(input).not.toHaveBeenCalled();
+        if (state === "interrupt") correct();
+        allow.resolve();
+        if (state === "interrupt") {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          expect(read).not.toHaveBeenCalled();
+        } else await vi.waitFor(() => expect(read).toHaveBeenCalled());
+        expect(input).toHaveBeenCalledTimes(state === "dispatch" ? 1 : 0);
+        if (state === "dispatch")
+          expect(input.mock.invocationCallOrder[0]).toBeLessThan(read.mock.invocationCallOrder[0]!);
+        expect(submit).toHaveBeenCalledOnce();
+      } finally {
+        lifetime.abort();
+        allow.resolve();
+        ack.resolve();
+        await submit.mock.results[0]?.value?.catch(() => {});
+      }
+    },
+  );
+
+  it.each(["interrupt", "reverse", "replace", "keep", "final"])(
+    "gives an incoming correction priority over a queued provisional wheel (%s)",
+    async (state) => {
+      const { coordinator, id, actor, capture, pointer, correct } = await standardActions(true);
+      const view = await capture();
+      const scroll = (frame: typeof view, owner: ComputerActor, dy: number) =>
+        coordinator.executeLivePlan(
+          id,
+          {
+            liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+            planId: dy > 0 ? "proposed" : "reversed",
+            observedFrameSeq: frame.frame.anchor.frameSeq,
+            expectedGeometryEpoch: frame.frame.anchor.geometryEpoch,
+            steps: [{ kind: "wheel", nx: 0.5, ny: 0.5, dx: 0, dy }],
+          },
+          owner,
+        );
+      const owner = { ...actor };
+      const submit = vi.fn(() => scroll(view, owner, 100));
+      view.preview(owner, submit, "first", { provisionalWheel: state !== "final" });
+      view.accepted(undefined, "first", false, () => view.preview(owner, submit));
+      expect(submit).toHaveBeenCalledOnce();
+      const pending = submit.mock.results[0]!.value;
+      // An interrupt already waiting on I/O cannot run in the preview's
+      // synchronous commit and promise continuations.
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (state === "final" || state === "keep") {
+        if (state === "final") expect(pointer()).toHaveLength(1);
+        await expect(pending).resolves.toMatchObject({ completedSteps: 1 });
+        expect(pointer()).toHaveLength(1);
+        return;
+      }
+      const gate = state === "replace" ? undefined : correct();
+      if (state !== "interrupt") {
+        const next = await capture();
+        const revised = { ...actor };
+        const send = vi.fn(() => scroll(next, revised, -100));
+        next.accepted(gate, "second", false, () => next.preview(revised, send));
+        await expect(send.mock.results[0]?.value).resolves.toMatchObject({ completedSteps: 1 });
+      }
+      await expect(pending).rejects.toMatchObject({ code: "cancelled" });
+      expect(pointer()).toHaveLength(state === "interrupt" ? 0 : 1);
+    },
+  );
+
+  it("allows a committed new scroll during warmup without releasing old input", async () => {
+    const { coordinator, id, actor, capture, pointer, click, correct } = await standardActions();
+    correct();
+    const view = await capture();
+    const reserved = { ...actor };
+    const submit = vi.fn(() =>
+      coordinator.executeLivePlan(
+        id,
+        {
+          liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+          planId: "warming",
+          observedFrameSeq: view.frame.anchor.frameSeq,
+          expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+          steps: [{ kind: "wheel", nx: 0.5, ny: 0.5, dx: 0, dy: 100 }],
+        },
+        reserved,
+      ),
+    );
+    view.preview(reserved, submit, "committed");
+    await vi.waitFor(() => expect(pointer()).toHaveLength(1));
+    await expect(click()).rejects.toMatchObject({ code: "live_preview_handled" });
+    view.accepted(undefined, "committed", false, () => view.preview(reserved, submit));
+    expect(submit).toHaveBeenCalledOnce();
+    correct();
+    view.preview(reserved, submit, "committed");
+    expect(submit).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "keeps one early speech receipt scoped to its own protected turn (superseded=%s)",
+    async (superseded) => {
+      const { coordinator, actor, capture, correct, id } = await standardActions();
+      const view = await capture();
+      const owner = { ...actor };
+      const submit = vi.fn(() =>
+        coordinator.executeLivePlan(
+          id,
+          {
+            liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+            planId: "early-scroll",
+            observedFrameSeq: view.frame.anchor.frameSeq,
+            expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+            steps: [{ kind: "wheel", nx: 0.5, ny: 0.5, dx: 0, dy: 100 }],
+          },
+          owner,
+        ),
+      );
+      view.preview(owner, submit, "committed");
+      await expect(submit.mock.results[0]?.value).resolves.toMatchObject({ completedSteps: 1 });
+      view.accepted(undefined, "committed");
+      let active = view;
+      if (superseded) {
+        const signal = correct();
+        active = await capture();
+        active.accepted(signal, "new");
+      }
+      const lifetime = new AbortController();
+      const send = vi.fn(async (_view: { text: string; hasActionResult?: boolean }) => true);
+      try {
+        active.follow(lifetime.signal, actor.actorId, send);
+        await vi.waitFor(() => expect(send.mock.calls.length).toBeGreaterThanOrEqual(2));
+        const receipts = send.mock.calls.filter(([message]) => message.text.includes("input.wheel"));
+        expect(receipts).toHaveLength(superseded ? 0 : 1);
+        if (!superseded) {
+          expect(receipts[0]?.[0].hasActionResult).toBe(true);
+          expect(receipts[0]?.[0].text).toContain("Do not use tools");
+        }
+      } finally {
+        lifetime.abort();
+      }
+    },
+  );
+
+  it.each([
+    "sent",
+    "speech",
+    "speech timeout",
+    "speech superseded",
+    "timeout",
+    "cancel",
+    "capture",
+    "slow capture",
+    "late correction",
+    "wrong agent",
+    "older frame",
+  ])("joins only a new protected operator result before the first request (%s)", async (scenario) => {
+    vi.useFakeTimers();
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+    const { coordinator, actor, capture, correct, id, ipc } = await standardActions(true);
+    if (scenario.startsWith("speech")) correct();
+    const view = await capture();
+    const owner = { ...actor };
+    const release = deferred<void>();
+    const submit = vi.fn(async () => {
+      await release.promise;
+      coordinator.liveRunner.recordInput(id, owner, { by: "agent", kind: "input.click", result: "sent" });
+      return { completedSteps: 1, results: [{ kind: "click", status: "sent" as const }], verificationPending: true };
+    });
+    view.preview(owner, submit, "committed");
+    const read = vi.spyOn(ipc, "aiVisionFrame");
+    if (scenario === "capture") read.mockRejectedValueOnce(new Error("lost frame"));
+    const paused = scenario === "slow capture" || scenario === "late correction";
+    const resume = deferred<void>();
+    if (paused) {
+      const frame = ipc.aiVisionFrame.bind(ipc);
+      read.mockImplementationOnce(async (input) => {
+        await resume.promise;
+        return frame(input);
+      });
+    }
+    if (scenario === "older frame") ipc.advanceFrameEachCall = false;
+    const opening = view.joinReceipt(
+      scenario === "wrong agent" ? "other" : actor.actorId,
+      scenario.startsWith("speech") ? "speech" : undefined,
+    );
+    if (scenario === "speech") await vi.advanceTimersByTimeAsync(700);
+    if (scenario === "speech timeout") await vi.advanceTimersByTimeAsync(901);
+    if (scenario === "timeout") await vi.advanceTimersByTimeAsync(601);
+    if (scenario === "cancel" || scenario === "speech superseded") correct();
+    release.resolve();
+    if (paused) {
+      await vi.advanceTimersByTimeAsync(1);
+      expect(read).toHaveBeenCalledOnce();
+      if (scenario === "late correction") correct();
+      else await vi.advanceTimersByTimeAsync(601);
+    }
+    const result = await opening;
+    resume.resolve();
+    await submit.mock.results[0]?.value;
+    if (scenario === "sent" || scenario === "speech") {
+      expect(result?.hasActionResult).toBe(true);
+      expect(result?.text).toContain("input.click");
+      expect(result?.image.data).not.toEqual(view.frame.frameBase64);
+      expect(await view.joinReceipt(actor.actorId)).toBeUndefined();
+    } else expect(result).toBeUndefined();
+    if (["timeout", "cancel", "wrong agent"].includes(scenario)) expect(read).not.toHaveBeenCalled();
+    if (scenario === "cancel" || scenario === "late correction" || scenario === "speech superseded") return;
+    view.accepted(undefined, "committed");
+    const lifetime = new AbortController();
+    const send = vi.fn(async (_view: { text: string }) => true);
+    try {
+      view.follow(lifetime.signal, actor.actorId, send);
+      await vi.advanceTimersByTimeAsync(450);
+      expect(send.mock.calls.filter(([msg]) => msg.text.includes("input.click"))).toHaveLength(
+        scenario === "sent" || scenario === "speech" ? 0 : 1,
+      );
+      expect(submit).toHaveBeenCalledOnce();
+    } finally {
+      lifetime.abort();
+    }
+  });
+
+  it("dispatches only the acknowledged correction before native echo and ignores superseded previews", async () => {
+    const { coordinator, id, actor, capture, pointer, click, correct } = await standardActions();
+    const stale = correct();
+    const previous = await capture();
+    const current = correct();
+    const view = await capture();
+    const reserved = { ...actor };
+    const submit = vi.fn(() =>
+      coordinator.executeLivePlan(
+        id,
+        {
+          liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+          planId: "revision",
+          observedFrameSeq: view.frame.anchor.frameSeq,
+          expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+          steps: [{ kind: "wheel", nx: 0.5, ny: 0.5, dx: 0, dy: -100 }],
+        },
+        reserved,
+      ),
+    );
+    previous.accepted(stale, "old", true, () => previous.preview(reserved, submit));
+    previous.echoed();
+    view.preview(reserved, submit);
+    expect(submit).not.toHaveBeenCalled();
+    view.accepted(current, "new", true, () => view.preview(reserved, submit));
+    await vi.waitFor(() => expect(pointer()).toHaveLength(1));
+    expect(submit).toHaveBeenCalledOnce();
+    await expect(click()).rejects.toMatchObject({ code: "live_preview_handled" });
+    expect(() => coordinator.liveRunner.standardActionSignal(id, undefined, { ...reserved })).toThrow();
+    correct();
+    view.echoed();
+    expect(() => coordinator.liveRunner.standardActionSignal(id, undefined, reserved)).toThrow();
+    expect(pointer().map((x) => x.params.action)).toEqual(["wheel"]);
+  });
+
+  it.each(["stable", "changed", "human"])("joins a fresh view after an in-flight move (%s)", async (scenario) => {
+    vi.useFakeTimers();
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+    const { coordinator, ipc, id, actor, capture } = await standardActions();
+    ipc.advanceFrameEachCall = false;
+    const view = await capture();
+    view.accepted();
+    const controller = new AbortController();
+    const send = vi.fn(async (_view: { text: string }) => scenario !== "stable");
+    view.follow(controller.signal, actor.actorId, send);
+    await vi.advanceTimersByTimeAsync(400);
+    send.mockClear();
+    const release = deferred<void>();
+    const input = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+      await release.promise;
+      return { effect: "confirmed" };
+    });
+    const result = coordinator.executeLivePlan(
+      id,
+      {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "point",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+        steps: [
+          { kind: "pointer_move", nx: 0.2, ny: 0.4 },
+          { kind: "pointer_move", nx: 0.8, ny: 0.4 },
+        ],
+      },
+      actor,
+    );
+    await vi.advanceTimersByTimeAsync(5);
+    expect(input).toHaveBeenCalledOnce();
+    const pull = vi.spyOn(ipc, "aiVisionFrame");
+    if (scenario === "human")
+      coordinator.liveRunner.recordActivity(id, { by: "human", kind: "gesture", result: "released" });
+    await vi.advanceTimersByTimeAsync(350);
+    if (scenario === "human") expect(send).toHaveBeenCalled();
+    else expect(pull).not.toHaveBeenCalled();
+    if (scenario === "changed") ipc.frameSeq++;
+    release.resolve();
+    await vi.advanceTimersByTimeAsync(700);
+    const receipt = await result;
+    expect(pull).toHaveBeenCalled();
+    expect(input).toHaveBeenCalledTimes(scenario === "stable" ? 2 : 1);
+    expect(receipt.completedSteps).toBe(scenario === "stable" ? 2 : 1);
+    controller.abort();
+  });
+
+  it.each(["same", "changed", "cancelled", "human", "expired", "slow twice"])(
+    "requires another fresh view after a slow protected move check (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const { coordinator, ipc, id, actor, capture } = await standardActions(true, true);
+      ipc.advanceFrameEachCall = false;
+      const view = await capture();
+      view.accepted();
+      const controller = new AbortController();
+      view.follow(controller.signal, actor.actorId, async () => true);
+      await vi.advanceTimersByTimeAsync(400);
+      const first = deferred<void>();
+      const second = deferred<void>();
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const pull = vi
+        .spyOn(ipc, "aiVisionFrame")
+        .mockImplementationOnce(async (params) => {
+          const frame = await original(params);
+          await first.promise;
+          return frame;
+        })
+        .mockImplementationOnce(async (params) => {
+          await second.promise;
+          return original(params);
+        });
+      const input = vi.spyOn(ipc, "inputPointer");
+      const submit = new AbortController();
+      const plan = coordinator
+        .executeLivePlan(
+          id,
+          {
+            liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+            planId: "protected-move",
+            observedFrameSeq: view.frame.anchor.frameSeq,
+            expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+            steps: [
+              { kind: "pointer_move", nx: 0.2, ny: 0.4 },
+              { kind: "pointer_move", nx: 0.8, ny: 0.4 },
+            ],
+          },
+          actor,
+          submit.signal,
+        )
+        .catch(() => undefined);
+      try {
+        await vi.advanceTimersByTimeAsync(scenario === "expired" ? 2600 : 1600);
+        expect(input).toHaveBeenCalledOnce();
+        expect(pull).toHaveBeenCalledOnce();
+        first.resolve();
+        await vi.advanceTimersByTimeAsync(5);
+        expect(input).toHaveBeenCalledOnce();
+        if (scenario === "expired") {
+          expect(await plan).toMatchObject({ completedSteps: 1, stopped: "live_control_timeout" });
+          return;
+        }
+        expect(pull).toHaveBeenCalledTimes(2);
+        if (scenario === "slow twice") await vi.advanceTimersByTimeAsync(1300);
+        if (scenario === "changed") ipc.frameSeq++;
+        if (scenario === "cancelled") submit.abort();
+        if (scenario === "human")
+          coordinator.liveRunner.recordActivity(id, { by: "human", kind: "gesture", result: "released" });
+        second.resolve();
+        await vi.advanceTimersByTimeAsync(10);
+        const receipt = await plan;
+        expect(input).toHaveBeenCalledTimes(scenario === "same" ? 2 : 1);
+        if (scenario === "same") expect(receipt?.completedSteps).toBe(2);
+        if (scenario === "slow twice")
+          expect(receipt).toMatchObject({ completedSteps: 1, stopped: "live_control_timeout" });
+      } finally {
+        first.resolve();
+        second.resolve();
+        controller.abort();
+        submit.abort();
+      }
+    },
+  );
+
+  it.each(["stable", "same sequence", "slow join", "changed", "human", "rejected human update", "older", "cancelled"])(
+    "joins only a fresh post-move capture across Standard plan submissions (%s)",
+    async (scenario) => {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const { coordinator, ipc, id, actor, capture, pointer } = await standardActions(true, true);
+      ipc.advanceFrameEachCall = false;
+      const view = await capture();
+      view.accepted();
+      const controller = new AbortController();
+      const send = vi.fn(async () => scenario === "changed" || scenario === "human");
+      view.follow(controller.signal, actor.actorId, send);
+      const release = deferred<void>();
+      try {
+        await vi.advanceTimersByTimeAsync(400);
+        send.mockClear();
+        const { frameSeq, geometryEpoch } = view.frame.anchor;
+        const run = (planId: string, nx: number, signal?: AbortSignal) =>
+          coordinator.executeLivePlan(
+            id,
+            {
+              liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+              planId,
+              observedFrameSeq: frameSeq,
+              expectedGeometryEpoch: geometryEpoch,
+              steps: [{ kind: "pointer_move", nx, ny: 0.4 }],
+            },
+            actor,
+            signal,
+          );
+        const original = ipc.aiVisionFrame.bind(ipc);
+        const dispatch = vi.spyOn(ipc, "inputPointer");
+        const pull = vi.spyOn(ipc, "aiVisionFrame").mockImplementationOnce(async (params) => {
+          const frame = await original(params);
+          if (scenario === "older") frame.anchor.frameSeq--;
+          else if (scenario !== "same sequence") frame.anchor.frameSeq++;
+          if (scenario === "changed") frame.frameBase64 = Buffer.from("changed").toString("base64");
+          await release.promise;
+          return frame;
+        });
+        await expect(run("first", 0.2)).resolves.toMatchObject({ completedSteps: 1 });
+        await vi.advanceTimersByTimeAsync(scenario === "slow join" ? 1800 : 400);
+        expect(pull).toHaveBeenCalledOnce();
+        const next = new AbortController();
+        const second = run("second", 0.8, next.signal).catch(() => undefined);
+        await vi.advanceTimersByTimeAsync(10);
+        expect(pointer()).toHaveLength(1);
+        if (scenario === "human" || scenario === "rejected human update")
+          coordinator.liveRunner.recordActivity(id, { by: "human", kind: "gesture", result: "released" });
+        if (scenario === "older")
+          pull.mockImplementation(async (params) => {
+            const frame = await original(params);
+            frame.anchor.frameSeq--;
+            return frame;
+          });
+        if (scenario === "cancelled") next.abort();
+        release.resolve();
+        await vi.advanceTimersByTimeAsync(10);
+        const result = await second;
+        // The next passive poll can already have delivered the second
+        // receipt. Only count captures between the two dispatches.
+        const between = (order: number) =>
+          order > dispatch.mock.invocationCallOrder[0]! && order < dispatch.mock.invocationCallOrder[1]!;
+        if (scenario === "stable") {
+          expect(result?.completedSteps).toBe(1);
+          expect(pointer()[1]?.params.observedFrameSeq).toBe(frameSeq + 1);
+          expect(pull.mock.invocationCallOrder.filter(between)).toHaveLength(1);
+          expect(send.mock.invocationCallOrder.some(between)).toBe(false);
+        } else if (scenario === "same sequence" || scenario === "slow join") {
+          expect(result?.completedSteps).toBe(1);
+          expect(pull.mock.invocationCallOrder.filter(between)).toHaveLength(2);
+        } else {
+          expect(pointer()).toHaveLength(1);
+          if (scenario === "human") expect(send).toHaveBeenCalled();
+          if (scenario === "rejected human update" || scenario === "older") {
+            expect(send).toHaveBeenCalled();
+            expect(result).toMatchObject({ completedSteps: 0, stopped: "stale_frame_nack" });
+          }
+        }
+      } finally {
+        controller.abort();
+        release.resolve();
+      }
+    },
+  );
+
+  it("advances one protected pull for the current agent click after an idle period", async () => {
+    vi.useFakeTimers();
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+    const { coordinator, ipc, id, actor, capture } = await standardActions();
+    ipc.advanceFrameEachCall = false;
+    const view = await capture();
+    view.accepted();
+    const controller = new AbortController();
+    const send = vi.fn(async (_data: { text: string }) => true);
+    view.follow(controller.signal, actor.actorId, send);
+    await vi.advanceTimersByTimeAsync(350);
+    send.mockClear();
+    const release = deferred<void>();
+    const input = vi.spyOn(ipc, "inputPointer").mockImplementation(async () => {
+      await release.promise;
+      return { effect: "confirmed" };
+    });
+    const request = {
+      liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+      planId: "pose",
+      observedFrameSeq: view.frame.anchor.frameSeq,
+      expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+    };
+    const stream = coordinator.prepareLivePlan(id, request, actor, controller.signal);
+    const steps = [{ kind: "click", nx: 0.25, ny: 0.5 }];
+    stream.push(JSON.stringify({ steps }));
+    const result = coordinator.executeLivePlan(id, { ...request, steps }, actor);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(input).toHaveBeenCalledOnce();
+    const pose = { sessionId: id, actorKind: "agent", action: "click" };
+    const pull = vi.spyOn(ipc, "aiVisionFrame");
+    ipc.emit("cursor.pose", { ...pose, sessionId: "other" });
+    ipc.emit("cursor.pose", { ...pose, actorKind: "human" });
+    ipc.emit("cursor.pose", { ...pose, action: "move" });
+    await vi.advanceTimersByTimeAsync(60);
+    expect(pull).not.toHaveBeenCalled();
+    ipc.frameSeq++;
+    ipc.emit("cursor.pose", pose);
+    await vi.advanceTimersByTimeAsync(30);
+    ipc.emit("cursor.pose", pose);
+    // The timer can fire a fraction of a millisecond before the monotonic
+    // deadline. A premature passive pull would occupy the only sampler.
+    const now = performance.now.bind(performance);
+    const clock = vi.spyOn(performance, "now").mockImplementation(() => now() - 0.5);
+    await vi.advanceTimersByTimeAsync(26);
+    expect(pull).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    clock.mockRestore();
+    expect(pull).toHaveBeenCalledOnce();
+    expect(send).toHaveBeenCalledOnce();
+    expect(JSON.parse(send.mock.calls[0]![0].text.split("\n").at(-1)!)).toMatchObject({
+      planInput: 1,
+      activePlanInput: 1,
+    });
+    release.resolve();
+    await result;
+    controller.abort();
+  });
+
+  it.each([true, false])(
+    "never mistakes a pre-click repaint for a protected result (driver signal %s)",
+    async (signal) => {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const { coordinator, ipc, id, actor, capture } = await standardActions(true);
+      ipc.advanceFrameEachCall = false;
+      const view = await capture();
+      view.accepted();
+      const controller = new AbortController();
+      const send = vi.fn(
+        async (_data: { text: string; planInput?: number; duringInput?: boolean; hasActionResult?: boolean }) => true,
+      );
+      view.follow(controller.signal, actor.actorId, send);
+      await vi.advanceTimersByTimeAsync(1);
+      send.mockClear();
+      const read = vi.spyOn(ipc, "agentTool");
+      const release = deferred<void>();
+      vi.spyOn(ipc, "inputPointer").mockImplementation(async () => {
+        ipc.frameSeq++;
+        await release.promise;
+        return { effect: "confirmed" };
+      });
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "repaint",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const stream = coordinator.prepareLivePlan(id, request, actor, controller.signal);
+      const steps = [{ kind: "click", nx: 0.25, ny: 0.5 }];
+      stream.push(JSON.stringify({ steps }));
+      const result = coordinator.executeLivePlan(id, { ...request, steps }, actor);
+      const pull = vi.spyOn(ipc, "aiVisionFrame");
+      await vi.advanceTimersByTimeAsync(165);
+      expect(pull).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      ipc.frameSeq++;
+      if (signal) ipc.emit("cursor.pose", { sessionId: id, actorKind: "agent", action: "click" });
+      await vi.advanceTimersByTimeAsync(65);
+      if (signal) expect(send.mock.calls[0]?.[0]).toMatchObject({ planInput: 1, duringInput: true });
+      else expect(send).not.toHaveBeenCalled();
+      release.resolve();
+      await result;
+      if (signal) stream.observed();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(send).toHaveBeenCalledOnce();
+      expect(pull).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(read).toHaveBeenCalled();
+      if (!signal) expect(send.mock.calls[0]?.[0]).toMatchObject({ hasActionResult: true, planInput: 1 });
+      controller.abort();
+    },
+  );
+
+  it.each(["no pose", "unchanged", "damage", "operator", "cancel", "dropped"])(
+    "keeps protected click sampling bounded and responsive (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const { coordinator, ipc, id, actor, capture } = await standardActions(true, true);
+      ipc.advanceFrameEachCall = false;
+      const view = await capture();
+      view.accepted();
+      const control = new AbortController();
+      const send = vi.fn(async (_payload: { text: string; planInput?: number }) => state !== "dropped");
+      view.follow(control.signal, actor.actorId, send);
+      await vi.advanceTimersByTimeAsync(1);
+      send.mockClear();
+      const release = deferred<void>();
+      const input = vi.spyOn(ipc, "inputPointer").mockImplementationOnce(async () => {
+        await release.promise;
+        return { effect: "confirmed" };
+      });
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "click-sampling",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const stream = coordinator.prepareLivePlan(id, request, actor, control.signal);
+      const steps = [{ kind: "click", nx: 0.25, ny: 0.5 }];
+      stream.push(JSON.stringify({ steps }));
+      const result = coordinator.executeLivePlan(id, { ...request, steps }, actor);
+      await vi.advanceTimersByTimeAsync(150);
+      expect(input).toHaveBeenCalledOnce();
+      const pull = vi.spyOn(ipc, "aiVisionFrame");
+      if (state === "no pose") {
+        await vi.advanceTimersByTimeAsync(349);
+        expect(pull).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(2);
+        expect(pull).toHaveBeenCalledOnce();
+      } else if (state === "damage" || state === "operator") {
+        if (state === "damage") coordinator.liveRunner.notifyDamage(ipc.target.id, view.frame.anchor.geometryEpoch);
+        else coordinator.liveRunner.recordActivity(id, { by: "human", kind: "gesture", result: "released" });
+        await vi.advanceTimersByTimeAsync(5);
+        expect(pull).toHaveBeenCalledOnce();
+        if (state === "operator") expect(send.mock.calls[0]?.[0].text).toContain("human");
+      } else if (state === "unchanged") {
+        ipc.emit("cursor.pose", { sessionId: id, actorKind: "agent", action: "click" });
+        await vi.advanceTimersByTimeAsync(60);
+        expect(pull).toHaveBeenCalledOnce();
+        expect(send).not.toHaveBeenCalled();
+      } else if (state === "cancel") control.abort();
+      pull.mockClear();
+      send.mockClear();
+      ipc.frameSeq++;
+      release.resolve();
+      await result;
+      await vi.advanceTimersByTimeAsync(2);
+      if (state === "cancel") {
+        expect(pull).not.toHaveBeenCalled();
+        expect(send).not.toHaveBeenCalled();
+      } else if (state !== "operator") {
+        expect(pull).toHaveBeenCalledOnce();
+        expect(send).toHaveBeenCalledOnce();
+        expect(send.mock.calls[0]?.[0].planInput).toBe(1);
+        if (state === "dropped") {
+          await vi.advanceTimersByTimeAsync(55);
+          expect(pull).toHaveBeenCalledOnce();
+        }
+      }
+      expect(input).toHaveBeenCalledOnce();
+      control.abort();
+    },
+  );
+
+  it.each(["during", "late", "human", "no-ack"])(
+    "coalesces only the matching streamed click receipt with its delivered frame (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const { coordinator, ipc, id, actor, capture } = await standardActions();
+      ipc.advanceFrameEachCall = false;
+      const view = await capture();
+      view.accepted();
+      const control = new AbortController();
+      const send = vi.fn(async (_view: { text: string; duringInput?: boolean }) => true);
+      view.follow(control.signal, actor.actorId, send);
+      await vi.advanceTimersByTimeAsync(1);
+      send.mockClear();
+      const sampled = deferred<void>();
+      const release = deferred<void>();
+      const reply = deferred<void>();
+      const original = ipc.aiVisionFrame.bind(ipc);
+      vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+        const frame = await original(params);
+        sampled.resolve();
+        await release.promise;
+        return frame;
+      });
+      vi.spyOn(ipc, "inputPointer").mockImplementation(async () => {
+        ipc.frameSeq++;
+        ipc.emit("cursor.pose", { sessionId: id, actorKind: "agent", action: "click" });
+        await reply.promise;
+        return { effect: "confirmed" };
+      });
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "observed",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const stream = coordinator.prepareLivePlan(id, request, actor, control.signal);
+      const steps = [{ kind: "click", nx: 0.25, ny: 0.5 }];
+      stream.push(JSON.stringify({ steps }));
+      const result = coordinator.executeLivePlan(id, { ...request, steps }, actor);
+      // Hold the first protected pull across the IPC reply but finish
+      // before the next 15 fps sample. A delivery that already started
+      // before native acknowledgement cannot be retracted.
+      await vi.advanceTimersByTimeAsync(75);
+      await sampled.promise;
+      if (state === "late") {
+        reply.resolve();
+        await result;
+      }
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(send.mock.calls[0]?.[0].duringInput).toBe(true);
+      const observation = JSON.parse(send.mock.calls[0]![0].text.split("\n").at(-1)!);
+      expect(observation.activePlanInput).toBe(state === "late" ? undefined : 1);
+      reply.resolve();
+      await result;
+      if (state === "human")
+        coordinator.liveRunner.recordActivity(id, { by: "human", kind: "input.click", result: "sent" });
+      if (state !== "no-ack") stream.observed();
+      expect(send).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(send).toHaveBeenCalledTimes(state === "human" || state === "no-ack" ? 2 : 1);
+      if (state === "human") expect(send.mock.calls[1]?.[0].text).toContain("human");
+      control.abort();
+    },
+  );
+
+  it.each(["late", "during", "cancel", "human", "rejected"])(
+    "reserves a fresh release picture for the second click of a bound pair (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const { coordinator, ipc, id, actor, capture } = await standardActions(true);
+      ipc.advanceFrameEachCall = false;
+      const control = new AbortController();
+      const view = await capture();
+      view.accepted();
+      const sent = vi.fn(
+        async (v: { text: string }) => state !== "rejected" || !v.text.includes('"completedPlanInput":2'),
+      );
+      view.follow(control.signal, actor.actorId, sent);
+      await vi.advanceTimersByTimeAsync(1);
+      const pressed = deferred<void>();
+      const encoded = deferred<void>();
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const buttons = ["First", "Next"].map((label, i) => ({
+        role: "AXButton",
+        label,
+        frame: { x: 96 + i * 500, y: 54, w: 64, h: 48 },
+        enabled: !i,
+      }));
+      vi.spyOn(ipc, "agentTool").mockImplementation(async () => ({
+        structuredContent: { pid: 15, window_id: 7, elements: buttons },
+      }));
+      const input = vi
+        .spyOn(ipc, "inputPointer")
+        .mockImplementationOnce(async () => {
+          ipc.frameSeq++;
+          return { effect: "confirmed" };
+        })
+        .mockImplementationOnce(async () => {
+          ipc.frameSeq++;
+          ipc.emit("cursor.pose", { sessionId: id, actorKind: "agent", action: "click" });
+          await pressed.promise;
+          ipc.frameSeq++;
+          return { effect: "confirmed" };
+        });
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "release-view",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const stream = coordinator.prepareLivePlan(id, request, actor, control.signal);
+      const steps = [
+        { kind: "click_control", name: "First", role: "button" },
+        { kind: "wait_control", name: "Next", role: "button", timeoutMs: 2000 },
+        { kind: "click_control", name: "Next", role: "button" },
+      ];
+      stream.push(JSON.stringify({ steps }));
+      const result = coordinator.executeLivePlan(id, { ...request, steps }, actor).catch(() => undefined);
+      try {
+        await vi.advanceTimersByTimeAsync(450);
+        expect(input).toHaveBeenCalledOnce();
+        sent.mockClear();
+        const pull = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+          const frame = await original(params);
+          if (input.mock.calls.length === 2) await encoded.promise;
+          return frame;
+        });
+        buttons[1]!.enabled = true;
+        ipc.frameSeq++;
+        await vi.advanceTimersByTimeAsync(475);
+        expect(input).toHaveBeenCalledTimes(2);
+        const records = () => sent.mock.calls.map(([v]) => JSON.parse(v.text.split("\n").at(-1)!));
+        const before = pull.mock.calls.length;
+        const down = ipc.frameSeq;
+        expect(before).toBeGreaterThan(0);
+        if (state === "during") {
+          encoded.resolve();
+          await vi.advanceTimersByTimeAsync(1);
+          expect(records().some((r) => r.planInput === 2 && r.duringInput)).toBe(true);
+        }
+        pressed.resolve();
+        await vi.advanceTimersByTimeAsync(2);
+        expect((await result)?.completedSteps).toBe(3);
+        if (state === "cancel") control.abort();
+        if (state === "human")
+          coordinator.liveRunner.recordActivity(id, { by: "human", kind: "gesture", result: "released" });
+        encoded.resolve();
+        await vi.advanceTimersByTimeAsync(state === "during" || state === "human" ? 250 : 5);
+        const final = records().filter((r) => r.completedPlanInput === 2);
+        if (state === "cancel") expect(final).toHaveLength(0);
+        else if (state === "human")
+          expect(records().some((r) => r.events.some((e: { by: string }) => e.by === "human"))).toBe(true);
+        else {
+          expect(final).toHaveLength(1);
+          expect(final[0].frame.frameSeq).toBeGreaterThan(down);
+          if (state !== "during") expect(records().some((r) => r.planInput === 2)).toBe(false);
+          if (state === "rejected") {
+            const count = pull.mock.calls.length;
+            await vi.advanceTimersByTimeAsync(50);
+            expect(pull).toHaveBeenCalledTimes(count);
+          }
+        }
+        expect(input).toHaveBeenCalledTimes(2);
+      } finally {
+        pressed.resolve();
+        encoded.resolve();
+        control.abort();
+      }
+    },
+  );
+
+  it.each(["overlap", "pending", "outside", "ambiguous", "damage", "large", "cancel"])(
+    "shares only a matching button wait read inside the first receipt capture (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      const sampler = vi.spyOn(LiveControlSampler.prototype, "begin").mockReturnValue(undefined);
+      cleanups.push(() => {
+        sampler.mockRestore();
+        vi.useRealTimers();
+      });
+      const { coordinator, ipc, id, actor, capture } = await standardActions(true);
+      ipc.advanceFrameEachCall = false;
+      const control = new AbortController();
+      const view = await capture();
+      view.accepted();
+      const send = vi.fn(async (_view: { text: string }) => true);
+      view.follow(control.signal, actor.actorId, send);
+      await vi.advanceTimersByTimeAsync(1);
+      send.mockClear();
+      const release = deferred<void>();
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const pull = vi.spyOn(ipc, "aiVisionFrame").mockImplementation(async (params) => {
+        const frame = await original(params);
+        await release.promise;
+        return frame;
+      });
+      const click = vi.spyOn(ipc, "inputPointer").mockImplementation(async () => {
+        ipc.frameSeq++;
+        return { effect: "confirmed" };
+      });
+      const button = (label: string, enabled: boolean, x: number) => ({
+        role: "AXButton",
+        label,
+        frame: { x, y: 54, w: 64, h: 48 },
+        enabled,
+      });
+      const items = [button("First", true, 96), button("Next", false, 600)];
+      const later = deferred<void>();
+      const read = vi.spyOn(ipc, "agentTool").mockImplementation(async () => ({
+        structuredContent: {
+          pid: 15,
+          window_id: 7,
+          elements:
+            state === "large"
+              ? [...items, ...Array.from({ length: 11 }, () => button("Other", true, 400))]
+              : state === "ambiguous" && pull.mock.calls.length
+                ? [items[0], items[1], items[1]]
+                : items,
+        },
+      }));
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "wait-read",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const stream = coordinator.prepareLivePlan(id, request, actor, control.signal);
+      const steps = [
+        { kind: "click_control", name: "First", role: "button" },
+        { kind: "wait_control", name: "Next", role: "button", timeoutMs: 2000 },
+        { kind: "click_control", name: "Next", role: "button" },
+      ];
+      stream.push(JSON.stringify({ steps }));
+      const result = coordinator.executeLivePlan(id, { ...request, steps }, actor).catch(() => null);
+      await vi.advanceTimersByTimeAsync(2);
+      expect(pull).toHaveBeenCalledOnce();
+      const previous = read.mock.calls.length;
+      if (state === "pending") {
+        await vi.advanceTimersByTimeAsync(50);
+        expect(read.mock.calls.length).toBeGreaterThan(previous);
+        read.mockImplementationOnce(async () => {
+          await later.promise;
+          return { structuredContent: { pid: 15, window_id: 7, elements: items } };
+        });
+      }
+      if (state !== "outside") {
+        await vi.advanceTimersByTimeAsync(state === "pending" ? 41 : 91);
+        expect(read.mock.calls.length).toBeGreaterThan(previous);
+      }
+      if (state === "damage") coordinator.liveRunner.notifyDamage(ipc.target.id, view.frame.anchor.geometryEpoch);
+      if (state === "cancel") control.abort();
+      release.resolve();
+      await vi.advanceTimersByTimeAsync(1);
+      const receipt = send.mock.calls
+        .map(([data]) => JSON.parse(data.text.split("\n").at(-1)!))
+        .find((v) => v.completedPlanInput === 1);
+      if (state === "overlap" || state === "pending") {
+        expect(receipt).toHaveProperty("controls");
+        expect(receipt.controls.items).toMatchObject([{ name: "First" }, { name: "Next", enabled: false }]);
+        expect(receipt.controls.ageMs).toBeLessThan(state === "pending" ? 80 : 40);
+      } else expect(receipt?.controls).toBeUndefined();
+      expect(click).toHaveBeenCalledOnce();
+      later.resolve();
+      control.abort();
+      await vi.advanceTimersByTimeAsync(100);
+      await result;
+    },
+  );
+
+  it.each(["accepted", "dropped", "different-frame", "different-step", "cancelled"])(
+    "holds a synchronous wait hint until its receipt frame has been admitted (%s)",
+    async (state) => {
+      vi.useFakeTimers();
+      const prepared = vi.spyOn(LivePlanStream.prototype, "prepared");
+      cleanups.push(() => {
+        vi.useRealTimers();
+        prepared.mockRestore();
+      });
+      const { coordinator, id, actor, capture, ipc } = await standardActions(true);
+      ipc.advanceFrameEachCall = false;
+      const view = await capture();
+      view.accepted();
+      const control = new AbortController();
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "inline-wait",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const stream = coordinator.prepareLivePlan(id, request, actor, control.signal);
+      const delivered = deferred<boolean>();
+      let seq = 0;
+      view.follow(control.signal, actor.actorId, async (data) => {
+        const v = JSON.parse(data.text.split("\n").at(-1)!);
+        if (v.completedPlanInput !== 1 || seq) return true;
+        seq = v.frame.frameSeq;
+        stream.prepared(state === "different-frame" ? seq + 1 : seq, state === "different-step" ? 2 : 1);
+        return delivered.promise;
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      vi.spyOn(ipc, "inputPointer").mockImplementation(async () => {
+        ipc.frameSeq++;
+        return { effect: "confirmed" };
+      });
+      const steps = [
+        { kind: "click", nx: 0.25, ny: 0.5 },
+        { kind: "wait_control", name: "Next", role: "button", timeoutMs: 2000 },
+      ];
+      stream.push(JSON.stringify({ steps }));
+      const result = coordinator.executeLivePlan(id, { ...request, steps }, actor).catch(() => null);
+      await vi.advanceTimersByTimeAsync(500);
+      expect(seq).toBeGreaterThan(request.observedFrameSeq);
+      expect(prepared).not.toHaveBeenCalled();
+      if (state === "cancelled") control.abort();
+      delivered.resolve(state !== "dropped");
+      await vi.advanceTimersByTimeAsync(1);
+      if (state === "accepted") expect(prepared).toHaveBeenCalledExactlyOnceWith(seq, 1);
+      else expect(prepared).not.toHaveBeenCalled();
+      control.abort();
+      await vi.advanceTimersByTimeAsync(100);
+      await result;
+    },
+  );
+
+  it.each([
+    "single",
+    "wait",
+    "other plan",
+    "human",
+    "unknown",
+    "late enablement",
+    "moved",
+    "raw",
+    "extra",
+    "unregistered",
+    "other moved",
+    "duplicate",
+  ])("binds an expected button transition before the first Pi delta (%s)", async (state) => {
+    vi.useFakeTimers();
+    cleanups.push(() => {
+      vi.useRealTimers();
+    });
+    const { coordinator, ipc, id, actor, capture, pointer } = await standardActions(true);
+    ipc.advanceFrameEachCall = false;
+    let enabled = false,
+      x = 96,
+      otherX = 600,
+      other = "Close";
+    vi.spyOn(ipc, "agentTool").mockImplementation(async () => ({
+      structuredContent: {
+        pid: 15,
+        window_id: 7,
+        elements: [
+          { element_token: "token", role: "AXButton", label: "Next", frame: { x, y: 54, w: 192, h: 108 }, enabled },
+          {
+            element_token: "other",
+            role: "AXButton",
+            label: other,
+            frame: { x: otherX, y: 54, w: 64, h: 48 },
+            enabled: true,
+          },
+        ],
+      },
+    }));
+    const view = await capture();
+    await view.joinControls();
+    const items = view.describeView().controls?.items;
+    // AX sorts the disabled Next after Close and the enabled Next before Close.
+    expect(items?.map((item) => item.name)).toEqual(["Close", "Next"]);
+    expect(items?.[1]?.enabled).toBe(false);
+    if (state !== "unregistered") view.watchButton("watch", "Next", items!);
+    view.accepted();
+    const controller = new AbortController();
+    const sent = vi.fn(async () => true);
+    view.follow(controller.signal, actor.actorId, sent);
+    await vi.advanceTimersByTimeAsync(5);
+    enabled = state !== "unknown" && state !== "late enablement";
+    ipc.frameSeq++;
+    await vi.advanceTimersByTimeAsync(380);
+    expect(sent).toHaveBeenCalled();
+    const request = {
+      liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+      planId: state === "other plan" ? "other" : "watch",
+      observedFrameSeq: view.frame.anchor.frameSeq,
+      expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+    };
+    if (state === "human")
+      coordinator.liveRunner.recordActivity(id, { by: "human", kind: "gesture", result: "released" });
+    const reserve = () => coordinator.prepareLivePlan(id, request, actor, controller.signal);
+    if (["other plan", "human", "unregistered"].includes(state)) {
+      expect(reserve).toThrow();
+      controller.abort();
+      return;
+    }
+    const stream = reserve();
+    const click = { kind: "click_control", name: "Next", role: "button" };
+    const steps =
+      state === "raw"
+        ? [{ kind: "click", nx: 0.3, ny: 0.4 }]
+        : state === "extra"
+          ? [click, click]
+          : state === "wait"
+            ? [{ ...click, kind: "wait_control" }, click]
+            : [click];
+    stream.push(JSON.stringify({ steps }));
+    if (state === "moved") x = 168;
+    if (state === "late enablement") enabled = true;
+    if (state === "other moved") otherX = 520;
+    if (state === "duplicate") other = "Next";
+    const result = coordinator.executeLivePlan(id, { ...request, steps }, actor);
+    await vi.advanceTimersByTimeAsync(2);
+    const data = await result;
+    const allowed = state === "single" || state === "wait" || state === "late enablement";
+    expect(pointer()).toHaveLength(allowed ? 1 : 0);
+    if (allowed) expect(data.completedSteps).toBe(steps.length);
+    else expect(data.stopped).toBe("stale_frame_nack");
+    controller.abort();
+  });
+
+  it.each(["accepted", "dropped", "cancelled"])(
+    "reconciles an AX enablement with a fresh protected view before locating the click (%s)",
+    async (state) => {
+      const { coordinator, ipc, id, actor, capture, pointer } = await standardActions(true);
+      let enabled = false;
+      let x = 96;
+      ipc.advanceFrameEachCall = false;
+      // The background frame pump also reads AX. Only the writer's pause
+      // proves wait_control has observed the disabled button.
+      const paused = vi.spyOn(LivePlanStream.prototype, "pause");
+      vi.spyOn(ipc, "agentTool").mockImplementation(async () => {
+        return {
+          structuredContent: {
+            pid: 15,
+            window_id: 7,
+            elements: [
+              { element_token: "token", role: "AXButton", label: "Next", frame: { x, y: 54, w: 192, h: 108 }, enabled },
+            ],
+          },
+        };
+      });
+      const view = await capture();
+      await view.joinControls();
+      expect(view.describeView().controls?.items[0]?.enabled).toBe(false);
+      view.accepted();
+      const controller = new AbortController();
+      const entered = deferred<void>();
+      const delivered = deferred<boolean>();
+      view.follow(controller.signal, actor.actorId, async () => {
+        if (!enabled) return true;
+        entered.resolve();
+        return delivered.promise;
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "enable",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const { push } = coordinator.prepareLivePlan(id, request, actor, controller.signal);
+      const control = { role: "button", name: "Next" };
+      const steps = [
+        { kind: "wait_control", ...control },
+        { kind: "click_control", ...control },
+      ];
+      push(JSON.stringify({ steps }));
+      const result = coordinator.executeLivePlan(id, { ...request, steps }, actor);
+      const settled = result.catch(() => null);
+      await vi.waitFor(() => expect(paused).toHaveBeenCalled(), { interval: 1 });
+      enabled = true;
+      ipc.frameSeq++;
+      await entered.promise;
+      expect(pointer()).toHaveLength(0);
+      x = 864;
+      if (state === "cancelled") controller.abort();
+      delivered.resolve(state === "accepted");
+      const outcome = await settled;
+      if (state === "accepted") {
+        expect(outcome?.completedSteps).toBe(2);
+        expect(pointer()).toHaveLength(1);
+        expect(pointer()[0]?.params).toMatchObject({ observedFrameSeq: 101, nx: 0.5 });
+      } else {
+        if (state === "dropped") expect(outcome?.stopped).toBe("stale_frame_nack");
+        expect(pointer()).toHaveLength(0);
+      }
+      controller.abort();
+    },
+  );
+
+  it.each(["approved", "cancelled", "interrupted", "changed"])(
+    "binds a streamed Standard plan to one native tool execution (%s)",
+    async (state) => {
+      const { coordinator, id, actor, capture, pointer, correct } = await standardActions();
+      const view = await capture();
+      view.accepted();
+      const request = {
+        liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+        planId: "stream",
+        observedFrameSeq: view.frame.anchor.frameSeq,
+        expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      };
+      const steps = [
+        { kind: "pointer_move", nx: 0.1, ny: 0.3 },
+        { kind: "click", nx: 0.1, ny: 0.3 },
+      ];
+      const native = new AbortController();
+      const { push } = coordinator.prepareLivePlan(id, request, actor, native.signal);
+      expect(() => coordinator.prepareLivePlan(id, request, actor, native.signal)).toThrow();
+      push(JSON.stringify({ steps }));
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(pointer()).toHaveLength(0);
+      const submit = () => coordinator.executeLivePlan(id, { ...request, steps }, actor);
+      if (state === "cancelled" || state === "interrupted") {
+        if (state === "cancelled") native.abort();
+        else correct();
+        await expect(submit()).rejects.toBeDefined();
+        await expect(submit()).rejects.toBeDefined();
+      } else if (state === "changed") {
+        const altered = [{ kind: "click", nx: 0.9, ny: 0.1 }];
+        await expect(coordinator.executeLivePlan(id, { ...request, steps: altered }, actor)).resolves.toMatchObject({
+          stopped: "invalid_live_plan",
+          completedSteps: 0,
+        });
+        await expect(submit()).rejects.toMatchObject({ code: "live_plan_conflict" });
+      } else {
+        await expect(
+          coordinator.executeLivePlan(id, { ...request, steps, observedFrameSeq: 999 }, actor),
+        ).rejects.toMatchObject({ code: "live_plan_conflict" });
+        const [first, retry] = await Promise.all([submit(), submit()]);
+        expect(first).toMatchObject({ completedSteps: 2 });
+        expect(retry).toEqual(first);
+        expect(pointer().map((x) => x.params.action)).toEqual(["pointer_move", "click"]);
+        return;
+      }
+      expect(pointer()).toHaveLength(0);
+    },
+  );
+
+  it("recovers a Standard plan in the original Agent scope without repeating any effects", async () => {
+    const { coordinator, id, actor, capture, pointer } = await standardActions();
+    const view = await capture();
+    view.accepted();
+    const request = {
+      liveRunId: coordinator.liveRunner.getStatus(id).liveRunId!,
+      planId: "first",
+      observedFrameSeq: view.frame.anchor.frameSeq,
+      expectedGeometryEpoch: view.frame.anchor.geometryEpoch,
+      steps: [
+        { kind: "pointer_move", nx: 0.4, ny: 0.6 },
+        { kind: "click", nx: 0.4, ny: 0.6 },
+      ],
+    };
+    const execute = () => coordinator.executeLivePlan(id, request, actor);
+    const [initial, recovered] = await Promise.all([execute(), execute()]);
+    expect(initial).toMatchObject({ completedSteps: 2, verificationPending: false });
+    expect(recovered).toEqual(initial);
+    expect(pointer().map((x) => x.params.action)).toEqual(["pointer_move", "click"]);
+    for (const { params } of pointer())
+      expect(params).toMatchObject({
+        observedFrameSeq: request.observedFrameSeq,
+        expectedGeometryEpoch: request.expectedGeometryEpoch,
+        observeAfter: { mode: "none" },
+      });
+    await capture();
+    expect(await execute()).toEqual(initial);
+    await expect(
+      coordinator.executeLivePlan(id, { ...request, steps: [{ kind: "text", text: "other" }] }, actor),
+    ).rejects.toMatchObject({ code: "live_plan_conflict" });
+    await expect(coordinator.executeLivePlan(id, { ...request, planId: "late" }, actor)).rejects.toMatchObject({
+      code: "stale_frame_nack",
+    });
+    await expect(coordinator.executeLivePlan(id, request, HUMAN_ACTOR)).rejects.toMatchObject({
+      code: "agent_scope_forbidden",
+    });
+    expect(pointer()).toHaveLength(2);
+  });
+
+  it("reports overflow and acknowledges only the sampled input sequence", () => {
+    const follow = new LiveObservation("task", async () => true);
+    follow.releaseGesture("gesture", 200);
+    expect(follow.acceptsLateGesture("gesture", 450)).toBe(true);
+    expect(follow.acceptsLateGesture("gesture", 1201)).toBe(false);
+    for (let i = 0; i < 40; i++) follow.record({ by: "human", kind: "input.click", result: "sent" }, i);
+    const batch = follow.snapshot();
+    expect(batch).toMatchObject({ skipped: 8, through: 40 });
+    expect(batch.events).toHaveLength(32);
+    for (let i = 0; i < 10; i++)
+      follow.record({ by: "human", kind: "input.pointer_move", result: "sent", at: [i / 10, 0] }, i + 40);
+    follow.acknowledge(batch.through);
+    expect(follow.snapshot()).toMatchObject({
+      skipped: 0,
+      through: 50,
+      events: [{ seq: 50, count: 10, at: [0.9, 0] }],
+    });
+  });
+
+  it("delivers delayed Viewer receipts only to the same subscriber without revoking a newer lease", async () => {
+    const { coordinator, ipc, id, actor, capture } = await standardActions();
+    const first = await capture();
+    first.accepted();
+    const lifetime = new AbortController();
+    const send = vi.fn(async (_view: { text: string }) => true);
+    first.follow(lifetime.signal, actor.actorId, send);
+    const tap = () => coordinator.takeControl(id, HUMAN_ACTOR, { liveGesture: true });
+    const prior = tap();
+    coordinator.releaseControl(id, prior.id, HUMAN_ACTOR);
+    const current = tap();
+    const entry = {
+      sessionId: id,
+      leaseId: prior.id,
+      actorId: HUMAN_ACTOR.actorId,
+      targetId: SAMPLE_TARGET.id,
+      eventType: "input.click",
+      count: 1,
+      outcome: "unknown",
+      atMs: Date.now(),
+    };
+    ipc.emit("media.audit.batch", { entries: [entry, { ...entry, leaseId: "wrong", eventType: "input.text" }] });
+    expect(coordinator.getSession(id).controller.leaseId).toBe(current.id);
+    await vi.waitFor(() => expect(send.mock.calls[0]?.[0].text).toContain("input.click"));
+    expect(send.mock.calls[0]?.[0].text).toContain('"result":"unknown"');
+    expect(send.mock.calls[0]?.[0].text).not.toContain("input.text");
+    lifetime.abort();
+    expect(coordinator.liveRunner.acceptsLateGesture(id, prior.id)).toBe(false);
+    coordinator.releaseControl(id, current.id, HUMAN_ACTOR);
+  });
+
+  it("keeps sharing after a failed native observation and waits for a fresh request to reattach", async () => {
+    const { coordinator, id, actor, capture } = await standardActions();
+    const first = await capture();
+    first.accepted();
+    const lifetime = new AbortController();
+    const send = vi.fn(async () => true).mockRejectedValueOnce(new Error("private adapter detail"));
+    first.follow(lifetime.signal, actor.actorId, send);
+    await vi.waitFor(() =>
+      expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR)).toMatchObject({
+        running: true,
+        sendFailures: 1,
+        lastError: "live_send_failed",
+      }),
+    );
+    expect(send).toHaveBeenCalledOnce();
+    const next = await capture();
+    next.accepted();
+    next.follow(lifetime.signal, actor.actorId, send);
+    await vi.waitFor(() => expect(send.mock.calls.length).toBeGreaterThanOrEqual(2));
+    lifetime.abort();
+    expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR)).toMatchObject({ running: true, lastError: null });
+  });
+
+  it("keeps the newest observation under native backpressure and stops polling when the turn ends", async () => {
+    const { coordinator, ipc, id, actor, capture } = await standardActions();
+    const first = await capture();
+    first.accepted();
+    const lifetime = new AbortController();
+    const gate = deferred<boolean>();
+    const send = vi
+      .fn(async (_view: { text: string }) => true)
+      .mockResolvedValueOnce(false)
+      .mockReturnValueOnce(gate.promise);
+    first.follow(lifetime.signal, actor.actorId, send);
+    await vi.waitFor(() => expect(send.mock.calls.length).toBe(2));
+    expect(coordinator.liveRunner.getLatestFrame(id)?.anchor).toEqual(first.frame.anchor);
+    const newer = await coordinator.getAiVisionFrame(id, {}, HUMAN_ACTOR);
+    lifetime.abort();
+    gate.resolve(true);
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(coordinator.getLiveLoopStatus(id, HUMAN_ACTOR)).toMatchObject({ running: true, framesSent: 1 });
+    await expect(
+      coordinator.upsertAnnotations(id, { annotations: [], observedFrameSeq: newer.anchor.frameSeq }, HUMAN_ACTOR),
+    ).resolves.toMatchObject({ ok: true });
+    expect(ipc.rpcCalls.filter((c) => c.method === "ai.vision.frame")).toHaveLength(4);
+  });
+
+  it("retains activity during a slow capture without starving the current image or replaying the event", async () => {
+    const { coordinator, ipc, id, actor, capture } = await standardActions();
+    const first = await capture();
+    first.accepted();
+    const gate = deferred<Awaited<ReturnType<typeof ipc.aiVisionFrame>>>();
+    const original = await ipc.aiVisionFrame({});
+    const pull = vi.spyOn(ipc, "aiVisionFrame").mockReturnValueOnce(gate.promise);
+    const lifetime = new AbortController();
+    const send = vi.fn(async (_view: { text: string }) => true);
+    first.follow(lifetime.signal, actor.actorId, send);
+    const wheel = () =>
+      coordinator.liveRunner.recordActivity(id, { by: "human", kind: "input.wheel", result: "sent", scroll: [2, 4] });
+    wheel();
+    wheel();
+    await vi.waitFor(() => expect(pull).toHaveBeenCalledOnce());
+    wheel();
+    gate.resolve(original);
+    await vi.waitFor(() => expect(send.mock.calls.length).toBeGreaterThanOrEqual(2));
+    lifetime.abort();
+    const events = send.mock.calls.slice(0, 2).map(([view]) => JSON.parse(view.text.split("\n").at(-1)!).events);
+    expect(events).toEqual([
+      [expect.objectContaining({ seq: 2, count: 2, scroll: [4, 8] })],
+      [expect.objectContaining({ seq: 3, scroll: [2, 4] })],
+    ]);
+  });
+
+  it("discards a first Standard capture that straddles shared input and waits for a request after release", async () => {
+    const { coordinator, ipc, id, capture, pointer } = await standardActions();
+    const gate = deferred<Awaited<ReturnType<typeof ipc.aiVisionFrame>>>();
+    const old = await ipc.aiVisionFrame({});
+    const pull = vi.spyOn(ipc, "aiVisionFrame").mockReturnValueOnce(gate.promise);
+    const pending = capture();
+    await vi.waitFor(() => expect(pull).toHaveBeenCalledOnce());
+    const gesture = () => {
+      const lease = coordinator.takeControl(id, HUMAN_ACTOR, { liveGesture: true });
+      coordinator.releaseControl(id, lease.id, HUMAN_ACTOR);
+    };
+    gesture();
+    ipc.frameSeq += 1;
+    gate.resolve(old);
+    const { frame } = await pending;
+    expect(frame.anchor.frameSeq).toBeGreaterThan(old.anchor.frameSeq);
+    expect(pull).toHaveBeenCalledTimes(2);
+    gesture();
+    expect(coordinator.liveRunner.getLatestFrame(id)).toBeNull();
+    expect(pull).toHaveBeenCalledTimes(2);
+    expect(pointer()).toHaveLength(0);
+  });
 
   it("overlaps an authorized Standard permission check with speech but waits for a final before capture", async () => {
     const clock = vi.spyOn(Date, "now");
@@ -1729,6 +5872,306 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
     await coordinator.liveRunner.prepareAgentFrame(id, liveRunId!, HUMAN_ACTOR.actorId);
     expect(check).toHaveBeenCalledTimes(2);
     expect(capture).toHaveBeenCalledOnce();
+  });
+
+  describe("speech wheel frame", () => {
+    async function windowStream() {
+      vi.useFakeTimers();
+      cleanups.push(() => {
+        vi.useRealTimers();
+      });
+      const fixture = await standardActions(true, true);
+      const { coordinator, id, ipc } = fixture;
+      const run = coordinator.liveRunner.getStatus(id).liveRunId!;
+      const hello = ipc.helloInfo();
+      vi.spyOn(ipc, "helloInfo").mockReturnValue({
+        ...hello,
+        capabilities: { ...hello.capabilities, ...{ scopedVisionFrames: true } },
+      });
+      coordinator.registerSessionStream(id, "viewer", { maxFps: 30, maxBitrateBps: 500000 }, "auto");
+      const original = ipc.aiVisionFrame.bind(ipc);
+      const pull = vi.spyOn(ipc, "aiVisionFrame");
+      const speech = () => coordinator.triggerBargeIn(id, "vad_speech_onset", HUMAN_ACTOR, { liveRunId: run });
+      const wheel = () =>
+        coordinator.liveRunner.prepareAgentFrame(id, run, HUMAN_ACTOR.actorId, performance.now(), "speech-wheel");
+      const steer = () => coordinator.beginStandardCorrection(id, run, HUMAN_ACTOR, undefined, "speech-wheel");
+      return { ...fixture, run, original, pull, speech, wheel, steer };
+    }
+
+    it("binds a new speech turn to the correction that requested and still owns the frame", async () => {
+      const { steer, wheel, pointer } = await windowStream();
+      const old = steer();
+      const pending = steer();
+      const frame = await wheel();
+      expect(() => frame.assertCurrent(old)).toThrow();
+      expect(() => frame.assertCurrent(pending)).not.toThrow();
+      const later = steer();
+      expect(() => frame.assertCurrent(pending)).toThrow();
+      expect(() => frame.assertCurrent(later)).toThrow();
+      expect(pointer()).toHaveLength(0);
+    });
+
+    it.each([false, true])(
+      "uses one newly captured stream frame after a speech break (steer %s)",
+      async (steerActive) => {
+        const { speech, steer, pull, original, wheel, pointer, ipc } = await windowStream();
+        const controls = vi.spyOn(ipc, "agentTool");
+        await speech();
+        expect(pull).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(90);
+        const newer = await original({});
+        if (!steerActive) newer.anchor.displayId = null;
+        await vi.advanceTimersByTimeAsync(40);
+        if (steerActive) steer();
+        pull.mockResolvedValueOnce(newer);
+        expect((await wheel()).frame.anchor).toEqual(newer.anchor);
+        expect(pull).toHaveBeenCalledOnce();
+        expect(pull.mock.calls[0]?.[0]).toMatchObject({ streamId: "viewer", expectedPid: 15 });
+        expect(controls).not.toHaveBeenCalled();
+        expect(pointer()).toHaveLength(0);
+      },
+    );
+
+    it.each([
+      "sent",
+      "confirmed",
+      "cached",
+      "future",
+      "sequence",
+      "geometry",
+      "display",
+      "replaced",
+      "ended",
+      "no scope",
+      "denied",
+      "interrupted",
+      "unknown",
+      "click",
+    ])("joins only a protected stream sample after this wheel receipt (%s)", async (mode) => {
+      const { coordinator, ipc, id, actor, wheel, original, pull, speech, correct } = await windowStream();
+      await speech();
+      await vi.advanceTimersByTimeAsync(80);
+      const view = await wheel();
+      pull.mockClear();
+      const time = Date.now();
+      const submit = vi.fn(async () => {
+        coordinator.liveRunner.recordInput(id, actor, {
+          by: "agent",
+          kind: mode === "click" ? "input.click" : "input.wheel",
+          result: mode === "unknown" ? "unknown" : mode === "confirmed" ? "confirmed" : "sent",
+        });
+        return { completedSteps: 1, results: [{ kind: "wheel", status: "sent" as const }], verificationPending: true };
+      });
+      view.preview(actor, submit, "committed");
+      if (mode === "ended") coordinator.unregisterSessionStream(id);
+      if (mode === "no scope") {
+        const hello = ipc.helloInfo();
+        vi.spyOn(ipc, "helloInfo").mockReturnValue({
+          ...hello,
+          capabilities: { ...hello.capabilities, ...{ scopedVisionFrames: false } },
+        });
+      }
+      if (mode !== "interrupted") await vi.advanceTimersByTimeAsync(50);
+      const sample = await original({});
+      sample.anchor.displayId = null;
+      if (mode === "cached") sample.anchor.captureTsUs = time * 1000 + 999;
+      if (mode === "future") sample.anchor.captureTsUs += 1_000_000;
+      if (mode === "sequence") sample.anchor.frameSeq = view.frame.anchor.frameSeq;
+      if (mode === "geometry") sample.anchor.geometryEpoch++;
+      if (mode === "display") sample.anchor.displayId = 42;
+      pull.mockImplementationOnce(async () => {
+        if (mode === "denied") throw new Error("privacy");
+        if (mode === "replaced") {
+          coordinator.unregisterSessionStream(id);
+          coordinator.registerSessionStream(id, "viewer", { maxFps: 30, maxBitrateBps: 500000 }, "auto");
+        }
+        return sample;
+      });
+      const joined = view.joinReceipt(actor.actorId, "speech");
+      if (mode === "interrupted") {
+        await vi.advanceTimersByTimeAsync(1);
+        correct();
+      }
+      const result = await joined;
+      expect(submit).toHaveBeenCalledOnce();
+      if (mode === "interrupted") {
+        expect(result).toBeUndefined();
+        expect(pull).not.toHaveBeenCalled();
+        return;
+      }
+      const fresh = ["ended", "no scope", "unknown", "click"].includes(mode);
+      const retry = ["cached", "future", "sequence", "geometry", "display", "replaced"].includes(mode);
+      expect(pull.mock.calls.map(([params]) => params.streamId)).toEqual(
+        fresh ? [undefined] : retry ? ["viewer", undefined] : ["viewer"],
+      );
+      if (mode === "denied") expect(result).toBeUndefined();
+      else {
+        expect(result?.hasActionResult).toBe(true);
+        expect(result?.image.data === sample.frameBase64).toBe(!retry);
+      }
+    });
+
+    it.each(["joined", "follow", "late paint", "backpressure"])(
+      "ends unsolicited updates after a changed result but preserves Viewer activity (%s)",
+      async (mode) => {
+        const { coordinator, id, actor, wheel, original, pull, speech } = await windowStream();
+        await speech();
+        await vi.advanceTimersByTimeAsync(80);
+        const view = await wheel();
+        view.preview(
+          actor,
+          async () => {
+            coordinator.liveRunner.recordInput(id, actor, { by: "agent", kind: "input.wheel", result: "confirmed" });
+            return {
+              completedSteps: 1,
+              results: [{ kind: "wheel", status: "confirmed" as const }],
+              verificationPending: true,
+            };
+          },
+          "committed",
+        );
+        await vi.advanceTimersByTimeAsync(50);
+        if (mode === "joined" || mode === "late paint") {
+          if (mode === "late paint")
+            pull.mockResolvedValueOnce({ ...(await original({})), frameBase64: view.frame.frameBase64 });
+          expect((await view.joinReceipt(actor.actorId, "speech"))?.hasActionResult).toBe(true);
+        }
+        view.accepted(undefined, "committed");
+        const lifetime = new AbortController();
+        const send = vi.fn(async (_view: { text: string; hasActionResult?: boolean }) => true);
+        if (mode === "backpressure") send.mockResolvedValueOnce(false);
+        pull.mockClear();
+        try {
+          view.follow(lifetime.signal, actor.actorId, send);
+          await vi.advanceTimersByTimeAsync(1800);
+          const expected = mode === "joined" ? 0 : mode === "backpressure" ? 2 : 1;
+          expect(send).toHaveBeenCalledTimes(expected);
+          expect(pull).toHaveBeenCalledTimes(expected);
+          if (mode === "follow" || mode === "backpressure")
+            expect(send.mock.calls.at(-1)?.[0].hasActionResult).toBe(true);
+          coordinator.liveRunner.recordActivity(id, { by: "human", kind: "input.click", result: "confirmed" });
+          await vi.advanceTimersByTimeAsync(1200);
+          expect(send.mock.calls.some(([view]) => view.text.includes("input.click"))).toBe(true);
+        } finally {
+          lifetime.abort();
+        }
+      },
+    );
+
+    it.each([
+      "earlier",
+      "same millisecond",
+      "second interruption",
+      "future",
+      "backward sequence",
+      "too old",
+      "display",
+      "geometry",
+      "replaced stream",
+    ])("drops a stale candidate and obtains one independent frame (%s)", async (mode) => {
+      const { speech, pull, original, wheel, capture, coordinator, id } = await windowStream();
+      const previous = await capture();
+      pull.mockClear();
+      await vi.advanceTimersByTimeAsync(5);
+      await speech();
+      const cutoff = Date.now() * 1000;
+      await vi.advanceTimersByTimeAsync(50);
+      const late = await original({});
+      if (mode === "display") late.anchor.displayId = 42;
+      if (mode === "geometry") late.anchor.geometryEpoch++;
+      if (mode === "earlier") late.anchor.captureTsUs = cutoff - 1;
+      if (mode === "same millisecond") late.anchor.captureTsUs = cutoff + 999;
+      if (mode === "backward sequence") late.anchor.frameSeq = previous.frame.anchor.frameSeq;
+      if (mode === "second interruption") await speech();
+      if (mode === "too old") await vi.advanceTimersByTimeAsync(220);
+      await vi.advanceTimersByTimeAsync(30);
+      if (mode === "future") late.anchor.captureTsUs = (Date.now() + 2) * 1000;
+      pull.mockImplementationOnce(async () => {
+        if (mode === "replaced stream") {
+          coordinator.unregisterSessionStream(id);
+          coordinator.registerSessionStream(id, "viewer", { maxFps: 30, maxBitrateBps: 500000 }, "auto");
+        }
+        return late;
+      });
+      const fresh = await wheel();
+      expect(fresh.frame.anchor.frameSeq).toBeGreaterThan(late.anchor.frameSeq);
+      expect(pull.mock.calls.map(([p]) => p.streamId)).toEqual(["viewer", undefined]);
+    });
+
+    it.each(["typed", "explicit fresh", "steer without onset", "typed after onset", "old daemon", "unregistered"])(
+      "does not relax capture on %s",
+      async (mode) => {
+        const { coordinator, ipc, id, speech, steer, pull, wheel, capture, correct } = await windowStream();
+        if (mode !== "steer without onset") await speech();
+        await vi.advanceTimersByTimeAsync(30);
+        if (mode === "steer without onset") steer();
+        if (mode === "typed after onset") correct();
+        if (mode === "old daemon") vi.mocked(ipc.helloInfo).mockRestore();
+        if (mode === "unregistered") coordinator.unregisterSessionStream(id);
+        if (mode === "typed") await capture();
+        else if (mode === "explicit fresh") await coordinator.getAiVisionFrame(id, { forceFresh: true }, HUMAN_ACTOR);
+        else await wheel();
+        expect(pull).toHaveBeenCalledOnce();
+        expect(pull.mock.calls[0]?.[0]).not.toHaveProperty("streamId");
+      },
+    );
+
+    it.each(["stream", "fallback", "other", "denied"])(
+      "reports only a specifically interrupted preview as cancelled on %s",
+      async (mode) => {
+        const { coordinator, id, run, pull, original, speech, pointer } = await windowStream();
+        await speech();
+        const outdated = await original({});
+        await vi.advanceTimersByTimeAsync(100);
+        if (mode === "fallback") pull.mockResolvedValueOnce(outdated);
+        pull.mockImplementationOnce(async () => {
+          const frame = await original({});
+          await coordinator.triggerBargeIn(id, "vad_speech_onset", HUMAN_ACTOR, {
+            liveRunId: run,
+            pendingCommandId: mode === "other" ? "other-preview" : "initial",
+          });
+          if (mode === "denied") throw new Error("failed capture");
+          return frame;
+        });
+        const pending = coordinator.liveRunner.prepareAgentFrame(
+          id,
+          run,
+          HUMAN_ACTOR.actorId,
+          performance.now(),
+          "speech-wheel",
+          "initial",
+        );
+        if (mode === "denied") await expect(pending).rejects.not.toMatchObject({ code: "live_input_cancelled" });
+        else
+          await expect(pending).rejects.toMatchObject({
+            code: mode === "other" ? "stale_frame_nack" : "live_input_cancelled",
+          });
+        expect(pull).toHaveBeenCalledTimes(mode === "fallback" ? 2 : 1);
+        expect(pointer()).toHaveLength(0);
+      },
+    );
+
+    it.each(["interrupted", "privacy", "failed"])("does not use or retry a %s in-flight read", async (mode) => {
+      const { coordinator, id, speech, pull, wheel, original, pointer } = await windowStream();
+      await speech();
+      await vi.advanceTimersByTimeAsync(40);
+      const sample = await original({});
+      pull.mockImplementationOnce(async () => {
+        if (mode === "interrupted") await speech();
+        if (mode === "privacy") {
+          const current = coordinator.getSettings();
+          coordinator.updateSettings({ ...current, live: { ...current.live, blackoutMode: "mask_only" } }, HUMAN_ACTOR);
+        }
+        if (mode === "failed") throw new Error("no pixels");
+        return sample;
+      });
+      await expect(wheel()).rejects.toBeDefined();
+      expect(pull).toHaveBeenCalledOnce();
+      expect(pointer()).toHaveLength(0);
+      await expect(
+        coordinator.upsertAnnotations(id, { annotations: [], observedFrameSeq: sample.anchor.frameSeq }, HUMAN_ACTOR),
+      ).rejects.toMatchObject({ code: "stale_frame_nack" });
+    });
   });
 
   it("blocks Standard actions on speech onset before the final transcript", async () => {
@@ -2184,6 +6627,39 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
     });
   });
 
+  it("keeps Live guidance available without advertising or sending unavailable annotations", async () => {
+    const { coordinator, handles, ipc, open } = liveHarness();
+    const hello = ipc.helloInfo();
+    hello.capabilities.liveAnnotations = false;
+    vi.spyOn(ipc, "helloInfo").mockReturnValue(hello);
+    const { id } = await open();
+    const status = await coordinator.startLiveLoop(id, {}, HUMAN_ACTOR);
+    expect(status.running).toBe(true);
+    expect(handles[0]?.config.tools?.map(({ name }) => name)).toEqual([
+      "computer_act",
+      "computer_plan",
+      "computer_handoff_bg",
+    ]);
+    expect(handles[0]?.config.systemInstruction).toContain("On-screen annotations are unavailable");
+    await expect(
+      coordinator.upsertAnnotations(
+        id,
+        { annotations: [{ id: "guide", kind: "circle", nx: 0.1, ny: 0.3 }] },
+        HUMAN_ACTOR,
+      ),
+    ).rejects.toMatchObject({ code: "computer_unavailable" });
+    expect(ipc.overlayUpserts).toEqual([]);
+    await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+    coordinator.attachMediaBroker({ closeSession: () => {}, viewerAnnotations: () => false });
+    await coordinator.startLiveLoop(id, { viewerAnnotations: true }, HUMAN_ACTOR);
+    expect(handles[1]?.config.tools?.map(({ name }) => name)).toContain("computer_annotate");
+    expect(handles[1]?.config.systemInstruction).toContain("only in the Ramulus Live view");
+    await coordinator.stopLiveLoop(id, HUMAN_ACTOR);
+    hello.capabilities.liveAnnotations = true;
+    await coordinator.startLiveLoop(id, {}, HUMAN_ACTOR);
+    expect(handles[2]?.config.tools?.map(({ name }) => name)).toContain("computer_annotate");
+  });
+
   it("accepts realtime text once for the initiating operator and run, including concurrent delivery retries", async () => {
     const { coordinator, handles, open } = liveHarness();
     const { id } = await open();
@@ -2350,6 +6826,7 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       "computer_annotate",
       "computer_clear_annotations",
       "computer_act",
+      "computer_plan",
       "computer_handoff_bg",
     ]);
 
@@ -2405,6 +6882,7 @@ describe("ComputerLiveRunnerManager & Coordinator Integration", () => {
       output: { code: "stale_frame_nack" },
     });
 
+    await vi.waitFor(() => expect(coordinator.liveRunner.getLatestFrame(session.id)).toBeTruthy());
     rt.emit({
       type: "action",
       phase: "ready",

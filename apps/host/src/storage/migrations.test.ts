@@ -42,7 +42,9 @@ function createLegacyV17Fixture(dbPath: string): void {
     raw.pragma("journal_mode = WAL");
     raw.pragma("foreign_keys = ON");
     raw.pragma("wal_autocheckpoint = 0");
+    // Seed the legacy schema and rows in one commit. The upgrade still commits each migration separately.
     raw.exec(`
+      BEGIN;
       CREATE TABLE projects (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -132,6 +134,7 @@ function createLegacyV17Fixture(dbPath: string): void {
       )
       .run("att1", "w1", "a1", "deadbeef", "image", "shot.png", "image/png", 1234, 250);
     raw.pragma("user_version = 17");
+    raw.exec("COMMIT");
   } finally {
     raw.close();
   }
@@ -444,7 +447,11 @@ describe("SQLite automatic forward migrations", () => {
       );
       writer.pragma("wal_checkpoint(TRUNCATE)");
       expect(statSync(file).size).toBeGreaterThan(8 * 1024 ** 2);
-      for (let i = 0; i < 20; i++) writer.exec("DELETE FROM payload; INSERT INTO payload VALUES(randomblob(524288))");
+      // Commit distinct versions of the same pages with one write per revision.
+      const replace = writer.prepare("INSERT OR REPLACE INTO payload(rowid, value) VALUES(1, ?)");
+      const payload = Buffer.alloc(512 * 1024);
+      for (let revision = 1; revision <= 20; revision++) replace.run(payload.fill(revision));
+      expect(writer.pragma("freelist_count", { simple: true })).toBeGreaterThan(0);
       expect(statSync(`${file}-wal`).size).toBeGreaterThan(8 * 1024 ** 2);
       const budget = 80 * 1024 ** 2;
       expect(() => openDb(file, { availableBytes: () => 64 * 1024 ** 2 })).toThrow(/Insufficient disk space/);
@@ -454,9 +461,9 @@ describe("SQLite automatic forward migrations", () => {
       });
       try {
         expect(snapshot.pragma("user_version", { simple: true })).toBe(29);
-        expect(snapshot.prepare("SELECT hex(substr(value, 1, 32)) FROM payload").get()).toEqual(
-          db.prepare("SELECT hex(substr(value, 1, 32)) FROM payload").get(),
-        );
+        for (const copy of [snapshot, db]) {
+          expect(copy.prepare("SELECT value = ? FROM payload").pluck().get(payload)).toBe(1);
+        }
       } finally {
         snapshot.close();
         db.close();
@@ -464,7 +471,7 @@ describe("SQLite automatic forward migrations", () => {
     } finally {
       writer.close();
     }
-  });
+  }, 20_000);
 
   it("reserves a full snapshot and WAL but no item rebuild for the known v29 to v33 chain", () => {
     const file = join(makeTempDir("migration-items-"), "host.db");
@@ -2430,6 +2437,81 @@ describe("SQLite automatic forward migrations", () => {
       finalDb.close();
     }
   }, 30_000);
+
+  it("gives pre-audit plugin runs the full retention period without inventing provenance", () => {
+    const file = join(makeTempDir("ramulus-run-audit-"), "host.db");
+    const old = openDb(file, { targetVersion: 35 });
+    old.exec("DROP TABLE IF EXISTS plugin_run_audit");
+    const row = JSON.stringify({ status: "succeeded", installationId: "counter", runId: "run-one" });
+    old
+      .prepare("INSERT INTO plugin_records(workspace,kind,id,owner,data) VALUES('workspace','run','run-one','actor',?)")
+      .run(row);
+    old.close();
+    const before = Date.now();
+    const db = openDb(file);
+    try {
+      const audit = db.prepare("SELECT * FROM plugin_run_audit").get() as Record<string, unknown>;
+      expect(audit).toMatchObject({
+        workspace: "workspace",
+        run_id: "run-one",
+        actor_kind: null,
+        capabilities: null,
+        command_id: null,
+        started_at: null,
+      });
+      expect(audit.updated_at).toBeGreaterThanOrEqual(before);
+      expect(audit.inspect_after).toEqual(audit.updated_at);
+      const backup = listAppliedMigrations(db).find((step) => step.version === 36)?.backupPath;
+      expect(backup).toBeTruthy();
+      const saved = new Database(backup!, { readonly: true, fileMustExist: true });
+      try {
+        expect(saved.pragma("user_version", { simple: true })).toBe(35);
+        expect(saved.prepare("SELECT data FROM plugin_records WHERE id='run-one'").get()).toEqual({ data: row });
+        expect(saved.prepare("SELECT name FROM sqlite_master WHERE name='plugin_run_audit'").get()).toBeUndefined();
+      } finally {
+        saved.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
+  it("upgrades v34 without changing Library entries and retains a readable pre-plugin backup", () => {
+    const file = join(makeTempDir("ramulus-plugin-generations-"), "host.db");
+    const old = openDb(file, { targetVersion: 34 });
+    old.exec(`
+      DROP TABLE plugin_state;
+      DROP TABLE plugin_records;
+      DROP TABLE plugin_events;
+      DROP TABLE plugin_deliveries;
+      DROP TABLE plugin_skill_revisions;
+      DROP TABLE plugin_installations;
+      DROP TABLE plugin_generations;
+      INSERT INTO library_entries VALUES ('plugin-skill', 7, '{"revision":3}');
+      INSERT INTO library_entry_revisions VALUES ('plugin-skill', 3, '{"kind":"skill"}');
+    `);
+    old.close();
+    const db = openDb(file);
+    try {
+      expect(db.prepare("SELECT count(*) AS n FROM plugin_installations").get()).toEqual({ n: 0 });
+      const backup = listAppliedMigrations(db).find((step) => step.version === 35)?.backupPath;
+      expect(backup).toBeTruthy();
+      const before = new Database(backup!, { readonly: true, fileMustExist: true });
+      try {
+        expect(before.pragma("user_version", { simple: true })).toBe(34);
+        for (const table of ["library_entries", "library_entry_revisions"]) {
+          const query = `SELECT * FROM ${table}`;
+          expect(db.prepare(query).all()).toEqual(before.prepare(query).all());
+        }
+        expect(
+          before.prepare("SELECT name FROM sqlite_master WHERE name = 'plugin_installations'").get(),
+        ).toBeUndefined();
+      } finally {
+        before.close();
+      }
+    } finally {
+      db.close();
+    }
+  });
 
   it("upgrades v33 workspace creators without fabricating links", () => {
     const dbPath = join(makeTempDir("ramulus-links-"), "host.db");

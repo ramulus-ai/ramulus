@@ -4,6 +4,8 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import type { LoginActionOptions } from "@ramulus/client/host-client";
+import { StudioRequest } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type CliIo,
@@ -201,6 +203,25 @@ describe("Ramulus CLI framework, 4-level help, Pinned Agent Mode & anti-corrupti
     );
   });
 
+  it.each([
+    ["skills", "ramulus-core"],
+    ["profile", "writer"],
+    ["suite", "bakeoff"],
+  ])("rejects a stale %s package manifest before contacting a Host for import", async (family, name) => {
+    const dir = mkdtempSync(join(tmpdir(), "ramulus-import-"));
+    tempDirs.push(dir);
+    const env = { HOME: dir, RAMULUS_HOME: dir, RAMULUS_HOST_URL: "http://127.0.0.1:1" };
+    const out = join(dir, "export");
+    expect((await runCli([family, "export", name, "--out", out, "--json"], env)).exitCode).toBe(EXIT_OK);
+    writeFileSync(join(out, "manifest.json"), JSON.stringify({ digest: "invalid-private-input" }));
+    for (const verb of ["validate", "import"]) {
+      const result = await runCli([family, verb, out, "--json"], env);
+      expect(result.exitCode).toBe(EXIT_USAGE);
+      expect(result.stdout).toContain("manifest_digest_mismatch");
+      expect(result.stdout).not.toContain("invalid-private-input");
+    }
+  });
+
   it("lists, exports, and validates built-in self-contained Skills, Profiles, and Suites", async () => {
     const outDir = mkdtempSync(join(tmpdir(), "ramulus-cli-pkg-"));
     tempDirs.push(outDir);
@@ -225,8 +246,11 @@ describe("Ramulus CLI framework, 4-level help, Pinned Agent Mode & anti-corrupti
       "ramulus-help",
       "ramulus-history",
       "ramulus-library",
+      "ramulus-native-cli",
       "ramulus-orchestration",
       "ramulus-plans",
+      "ramulus-plugin",
+      "ramulus-settings",
       "ramulus-spec",
       "ramulus-video-studio",
       "ramulus-workspace-ops",
@@ -806,6 +830,116 @@ describe("Agent Worktree automation", () => {
   });
 });
 
+it("rejects ambiguous operator commands before dispatch and leaves structured output to the registry", async () => {
+  const calls: string[] = [];
+  const { baseUrl, home } = await startMockComputerHost((_req, path) => {
+    calls.push(path);
+    return { status: 404, body: {} };
+  });
+  const broken = join(home, "broken.json");
+  writeFileSync(broken, '{"private-fixture": }');
+  for (const args of [
+    ["vault", "remove", "id", "extra"],
+    ["vault", "verify"],
+    ["vault", "add", "--provider", "demo", "--label", "demo"],
+    ["executors", "update", "--when-idle"],
+    ["agents", "upgrade", "codex", "--strategy", "native_default"],
+    ["executors", "install", "codex", "--strategy", "unknown"],
+    ["executors", "refresh", "codex", "claude"],
+    ["executors", "custom-test", "cmd", "--args", '["private-fixture",]'],
+    ["library", "project", "apply", "workspace", "--file", broken],
+  ]) {
+    const argv = [...args, "--json"];
+    expect(await maybeRunAuthVaultOrSoftwareCommand(argv, parseArgv(argv))).toBe(false);
+    const result = await runCli(argv, { RAMULUS_HOME: home, RAMULUS_HOST_URL: baseUrl });
+    expect(result.exitCode, args.join(" ")).toBe(EXIT_USAGE);
+    expect(result.stdout).not.toContain("private-fixture");
+    expect(JSON.parse(result.stdout).ok).toBe(false);
+  }
+  expect(calls).toEqual([]);
+});
+
+it("reports failed custom ACP probes without returning the subprocess output", async () => {
+  const { baseUrl, home } = await startMockComputerHost((_req, path) => {
+    expect(path).toBe("/api/custom-agents/test");
+    return {
+      body: {
+        ok: false,
+        agentName: null,
+        agentTitle: null,
+        version: null,
+        capabilities: null,
+        resolvedBinary: null,
+        protocolVersion: null,
+        durationMs: 4,
+        error: "private-fixture",
+        stderrTail: "private-fixture",
+      },
+    };
+  });
+  const result = await runCli(["executors", "custom-test", "cmd", "--json"], {
+    RAMULUS_HOME: home,
+    RAMULUS_HOST_URL: baseUrl,
+  });
+  expect(result.exitCode).toBe(1);
+  expect(JSON.parse(result.stdout).error).toMatchObject({ code: "acp_handshake_failed", detail: { durationMs: 4 } });
+  expect(result.stdout).not.toContain("private-fixture");
+});
+
+it("keeps a failed MCP pre-install out of the success envelope and hides installer output", async () => {
+  const { baseUrl, home } = await startMockComputerHost((_req, path) => {
+    expect(path).toBe("/api/library/mcp/local/preinstall");
+    return { body: { ok: false, packageSpec: null, binPath: null, message: "private-fixture" } };
+  });
+  const result = await runCli(["library", "mcp", "preinstall", "local", "--json"], {
+    RAMULUS_HOME: home,
+    RAMULUS_HOST_URL: baseUrl,
+  });
+  expect(result.exitCode).toBe(1);
+  expect(JSON.parse(result.stdout).error).toMatchObject({
+    code: "mcp_preinstall_failed",
+    detail: { entryId: "local" },
+  });
+  expect(result.stdout).not.toContain("private-fixture");
+});
+
+it("reports a failed runtime install even when the previous binary still works", async () => {
+  const calls: string[] = [];
+  const { baseUrl, home } = await startMockComputerHost((_req, path) => {
+    calls.push(path);
+    return {
+      body: {
+        ok: false,
+        message: "private download location",
+        runtime: {
+          id: "rg",
+          command: "rg",
+          required: false,
+          status: "ready",
+          source: "system",
+          path: "/private/bin/rg",
+          version: "14",
+          bundledAvailable: false,
+          installable: true,
+          sizeHintMb: 1,
+        },
+      },
+    };
+  });
+  const env = { RAMULUS_HOME: home, RAMULUS_HOST_URL: baseUrl };
+  const args = ["settings", "runtime", "install", "--input", '{"runtimeId":"rg","mirror":"cn"}', "--json"];
+  expect((await runCli([...args, "--dry-run"], env)).exitCode).toBe(EXIT_OK);
+  expect(calls).toEqual([]);
+  const result = await runCli(args, env);
+  expect(result.exitCode).toBe(1);
+  expect(JSON.parse(result.stdout).error).toMatchObject({
+    code: "runtime_install_failed",
+    detail: { runtimeId: "rg", source: "system", status: "ready", mirror: "cn" },
+  });
+  expect(result.stdout).not.toContain("private");
+  expect(calls).toEqual(["/api/system/runtime/install"]);
+});
+
 function makeSampleSession(overrides: Record<string, unknown> = {}) {
   const now = Date.now();
   return {
@@ -951,6 +1085,176 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       projects: projects.map(({ id }) => ({ id })),
     });
     expect(requests).toEqual([["POST", "/api/workspaces/w-a/studio", { action: "scan" }]]);
+  });
+
+  it("A22 validates the Studio skill examples against the CLI request schema", () => {
+    const guide = readFileSync(
+      new URL("../../../builtins/skills/ramulus-video-studio/references/timeline.md", import.meta.url),
+      "utf8",
+    );
+    const examples = [...guide.matchAll(/\x60{3}json\r?\n([\s\S]*?)\r?\n\x60{3}/g)].map((match) =>
+      StudioRequest.parse(JSON.parse(match[1]!)),
+    );
+    expect(examples.map((input) => input.action)).toEqual(["analyze", "save", "get"]);
+    const write = examples[1];
+    if (write?.action !== "save") throw new Error("Missing Studio save example");
+    expect(write.timeline.effects?.map((e) => e.kind)).toEqual(["zoom", "zoom", "cover"]);
+    expect(examples[2]).toEqual({
+      action: "get",
+      id: write.id,
+      operation: { action: "save", version: write.version, operationId: write.operationId },
+    });
+  });
+
+  it("A22 recovers the exact Studio edit through the pinned SDK and never resubmits a lost write", async () => {
+    const id = "vs-demo";
+    const operation = { action: "save", operationId: "edit-42", version: 4 };
+    const timeline = {
+      schemaVersion: 2,
+      fps: 30,
+      aspect: "source",
+      clips: [{ id: "intro", take: "t1", startMs: 0, endMs: 6000, rate: 1, caption: "PRIVATE" }],
+      effects: [
+        {
+          id: "zoom1",
+          kind: "zoom",
+          origin: "manual",
+          scale: 2,
+          x: 0.4,
+          y: 0.3,
+          parts: [{ clipId: "intro", fromMs: 500, toMs: 1500 }],
+        },
+      ],
+      mix: { mode: "equal" },
+    };
+    const project = {
+      id,
+      workspaceId: "w-a",
+      title: "Example",
+      status: "ready",
+      updatedAt: 1,
+      version: 5,
+      lastOperation: { id: operation.operationId, request: "private-digest" },
+      timeline,
+      takes: [],
+      speech: [],
+      warnings: [],
+      markers: [],
+    };
+    const edit = {
+      id,
+      action: "save",
+      operationId: "edit-42",
+      baseVersion: 4,
+      version: 5,
+      changes: [
+        {
+          target: "zoom",
+          id: "zoom1",
+          fields: ["scale"],
+          before: { startMs: 500, endMs: 1500 },
+          after: { startMs: 500, endMs: 1500 },
+        },
+      ],
+    };
+    const capabilities = {
+      recording: false,
+      microphone: false,
+      camera: false,
+      systemAudio: false,
+      region: false,
+      timelineV2: true,
+      editOperations: true,
+    };
+    const received: unknown[] = [];
+    let match = true;
+    const mock = await startMockComputerHost((req, path, search, body) => {
+      received.push([req.headers.authorization, path, search.get("timelineV2"), body]);
+      if ((body as { action: string }).action === "save") return { status: 502 };
+      return {
+        body: {
+          projects: [match ? project : { ...project, timeline: { ...timeline, mix: { mode: "legacy" } } }],
+          capabilities,
+          edit,
+        },
+      };
+    });
+    const env = {
+      RAMULUS_HOST_URL: mock.baseUrl,
+      RAMULUS_HOME: mock.home,
+      RAMULUS_WORKSPACE_ID: "w-a",
+      RAMULUS_AGENT_TOKEN: "fixture",
+      RAMULUS_CLI_OUTPUT_VERSION: "2",
+    };
+    const write = { ...operation, id, timeline };
+    const lookup = { action: "get", id, operation };
+    const run = (input: unknown, ...flags: string[]) =>
+      runCli(["computer", "studio", "--input", JSON.stringify(input), ...flags], env);
+    const result = await run(write, "--json");
+    expect(result.exitCode, result.stdout).toBe(0);
+    expect(JSON.parse(result.stdout).data).toMatchObject({
+      edit,
+      projects: [{ id, version: 5, effectCount: 1, operationId: "edit-42" }],
+    });
+    expect(result.stdout).not.toMatch(/PRIVATE|private-digest/);
+    expect(received).toEqual(
+      [write, lookup].map((input) => ["Ramulus-Agent fixture", "/api/workspaces/w-a/studio", "1", input]),
+    );
+    const text = await run(lookup);
+    expect(text.stdout.replace(/\s+/g, " ")).toContain("zoom1 scale [500, 1500) ms → [500, 1500) ms");
+    match = false;
+    received.length = 0;
+    const unknown = await run(write, "--json");
+    expect(unknown.exitCode).toBe(6);
+    expect(JSON.parse(unknown.stdout).error).toMatchObject({
+      code: "outcome_unknown",
+      retryable: false,
+      detail: { workspaceId: "w-a", lookup },
+    });
+    expect(unknown.stdout).not.toMatch(/PRIVATE|computer inspect|receipt get|private-digest/);
+    expect(received).toHaveLength(2);
+  });
+
+  it("A16 rejects invalid Studio JSON and operator-only changes before dispatch and preserves Host failures", async () => {
+    const calls: unknown[] = [];
+    const mock = await startMockComputerHost((_req, _path, _search, body) => {
+      calls.push(body);
+      const code = (body as { version: number }).version === 1 ? "studio_version_conflict" : "studio_locked";
+      return { status: code === "studio_locked" ? 403 : 409, body: { error: { code, message: code } } };
+    });
+    const env = {
+      RAMULUS_HOST_URL: mock.baseUrl,
+      RAMULUS_HOME: mock.home,
+      RAMULUS_WORKSPACE_ID: "w-a",
+      RAMULUS_AGENT_TOKEN: "fixture",
+    };
+    const run = (input: unknown) => runCli(["computer", "studio", "--json", "--input", JSON.stringify(input)], env);
+    const id = "vs-demo";
+    const clip = { id: "c", take: "t", startMs: 0, endMs: 1000, rate: 1 };
+    const timeline = { schemaVersion: 2, fps: 30, aspect: "source", clips: [clip], effects: [] };
+    const edit = { id, action: "save", version: 1, timeline, operationId: "original" };
+    for (const input of [
+      { ...edit, timeline: { ...timeline, clips: [{ ...clip, endMs: 0 }] } },
+      { ...edit, timeline: { ...timeline, effects: [{ kind: "unknown" }] } },
+      { ...edit, editScope: { action: "save", areas: ["cuts"] } },
+      { action: "get", id, version: 1, operation: { version: 1, action: "save", operationId: "original" } },
+    ])
+      expect((await run(input)).exitCode).toBe(2);
+    for (const input of [
+      { ...edit, reviewId: "borrowed" },
+      { action: "reviewEdit", id, version: 1, timeline },
+      { action: "analyze", id, version: 1, agentId: "other" },
+      {
+        action: "resume",
+        id,
+        capture: { targetId: "test", microphone: false, camera: false, systemAudio: false, fps: 30 },
+      },
+    ])
+      expect((await run(input)).exitCode).toBe(3);
+    expect(calls).toEqual([]);
+    expect((await run(edit)).exitCode).toBe(5);
+    expect((await run({ ...edit, version: 2 })).exitCode).toBe(3);
+    expect(calls).toHaveLength(2);
   });
 
   it("only presents settled exports in Studio summaries while full reads retain prior output metadata", async () => {
@@ -1597,9 +1901,42 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
     const sendRes = await runCli(["terminal", "send", "t-1", "--text", "echo ok", "--enter", "--json"], opEnv);
     expect(sendRes.exitCode).toBe(EXIT_OK);
     expect(sentInputs).toEqual(["echo ok\r"]);
+    for (const [text, bytes] of [
+      ["测试", 7],
+      ["💡", 5],
+    ] as const) {
+      const result = await runCli(["terminal", "send", "t-1", "--text", text, "--enter", "--json"], opEnv);
+      expect(JSON.parse(result.stdout).data.bytes).toBe(bytes);
+      expect(sentInputs.at(-1)).toBe(`${text}\r`);
+    }
     const sendEnv = JSON.parse(sendRes.stdout) as { ok: boolean; hostId: string | null; dataEpoch: string | null };
     expect(sendEnv.hostId).toBe("host-test-1");
     expect(sendEnv.dataEpoch).toBe("epoch-1");
+  });
+
+  it("matches terminal wait across split Windows colors, cursor moves and Unicode output", async () => {
+    const mock = await startMockComputerHost((_req, pathname) => {
+      if (pathname !== "/api/terminals/t-1/stream") return { status: 404 };
+      return {
+        sse(res) {
+          const data = ["PS> Wr\x1b[", "2DWrite\r\n\x1b[3", "2m测", "试💡\x1b[0m"];
+          for (const [i, chunk] of data.entries()) {
+            res.write(`event: data\nid: ${i + 1}\ndata: ${JSON.stringify(chunk)}\n\n`);
+          }
+          res.end();
+        },
+      };
+    });
+    const result = await runCli(["terminal", "wait", "t-1", "--pattern", "测试💡", "--timeout", "5s", "--json"], {
+      RAMULUS_HOST_URL: mock.baseUrl,
+      RAMULUS_HOME: mock.home,
+    });
+    expect(result.exitCode).toBe(EXIT_OK);
+    expect(JSON.parse(result.stdout).data).toMatchObject({
+      matchedLine: "测试💡",
+      tail: "PS> Write\n测试💡",
+      cursor: 4,
+    });
   });
 
   it("supports agent copy-context (markdown text + --json) and extended agent fork flags", async () => {
@@ -2998,6 +3335,47 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
     });
   });
 
+  it("waits for a single release check and never consumes a replacement operation", async () => {
+    const pending = {
+      executor: "omp",
+      source: "external",
+      available: true,
+      installedVersion: "1.0.0",
+      latestVersion: null,
+      comparison: "unknown",
+      phase: "checking",
+      operation: "check",
+      operationId: "aaa3c367-7f36-4f39-9dad-eeea4d59f16b",
+      checkedAt: null,
+      error: null,
+    };
+    let currentId = pending.operationId;
+    let requests = 0;
+    const mock = await startMockComputerHost((req, path) => {
+      if (req.method === "POST" && path === "/api/agent-software/omp") {
+        requests++;
+        return { body: pending };
+      }
+      if (req.method === "GET" && path === "/api/agent-software") {
+        return { body: [{ ...pending, operationId: currentId, phase: "complete", latestVersion: "2.0.0" }] };
+      }
+      return { status: 404, body: {} };
+    });
+    const env = { RAMULUS_HOST_URL: mock.baseUrl, RAMULUS_HOME: mock.home };
+    try {
+      const result = await runCli(["agents", "check", "omp", "--json"], env);
+      expect(result.exitCode, result.stderr).toBe(EXIT_OK);
+      expect(JSON.parse(result.stdout).data).toMatchObject({ phase: "complete", latestVersion: "2.0.0" });
+      currentId = "f7e8955f-e963-4270-986d-82793c0aa879";
+      const replaced = await runCli(["executors", "check", "omp", "--json"], env);
+      expect(replaced.exitCode).not.toBe(EXIT_OK);
+      expect(replaced.stdout + replaced.stderr).toContain("software_check_changed");
+      expect(requests).toBe(2);
+    } finally {
+      await mock.close();
+    }
+  });
+
   it("supports custom-add extended flags, custom-update, custom-enable, custom-disable, install --confirm-external, and custom history keys", async () => {
     const received: { method: string; path: string; body: unknown }[] = [];
     const now = Date.now();
@@ -3195,8 +3573,23 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       createdAt: 1,
       updatedAt: 1,
     }));
-    const logout = vi.fn(async () => ({ ok: true }));
-    const switchAccount = vi.fn(async () => ({ ok: true }));
+    const observed = async (...args: unknown[]) => {
+      const { commandId, register } = args.at(-1) as LoginActionOptions;
+      await register!({
+        commandId: commandId!,
+        executor: "codex",
+        hostId: "h1",
+        dataEpoch: "e1",
+        digest: "a".repeat(64),
+      });
+      return { ok: true, readback: "observed" };
+    };
+    const logout = vi.fn(observed);
+    const switchAccount = vi.fn(observed);
+    const writeOptions = expect.objectContaining({
+      commandId: expect.stringMatching(/^account-c-/),
+      register: expect.any(Function),
+    });
     const profiles = {
       list: vi.fn(async () => []),
       create: vi.fn(async () => ({
@@ -3219,7 +3612,23 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
     const fakeClient = {
       snapshot: vi.fn(async () => ({
         host: { kind: "local" },
+        executorBindings: [],
+        agentProfiles: [
+          {
+            id: "prof-1",
+            executor: "codex",
+            configRevision: "v1",
+            lastAccountSummary: {
+              id: "acct-1",
+              provider: "openai",
+              source: "isolated_profile",
+              isActive: true,
+              stableIdentity: true,
+            },
+          },
+        ],
         executors: [
+          { id: "codex", accountLifecycle: { targetedLogin: true, loginReceipt: true } },
           {
             id: "kimi",
             name: "Kimi Code",
@@ -3241,7 +3650,7 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
           },
         ],
       })),
-      agentAuth: { start, logout, switchAccount },
+      agentAuth: { start, logout, switchAccount, confirmLogin: vi.fn() },
       profiles,
     } as unknown as Parameters<typeof runAgentsLoginCommand>[1];
 
@@ -3283,19 +3692,49 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       fakeClient,
       io,
     );
-    expect(logout).toHaveBeenCalledWith("codex", "openai", "acct-1", "prof-1");
+    const review = {
+      activeAccountId: "acct-1",
+      activeProvider: "openai",
+      expectedProfileRevision: "v1",
+      expectedBindingRevision: null,
+      expectedCredentialRevision: null,
+      organizationId: null,
+      workspaceAccountId: null,
+    };
+    expect(logout).toHaveBeenCalledWith(
+      "codex",
+      "openai",
+      "acct-1",
+      "prof-1",
+      {
+        ...review,
+        targetOrganizationId: null,
+        targetWorkspaceAccountId: null,
+      },
+      writeOptions,
+    );
 
     await runAgentsSwitchAccountCommand(
       ["codex", "acct-2", "--provider", "openai", "--workspace-account", "ws-acct-9", "--profile", "prof-1"],
       fakeClient,
       io,
     );
-    expect(switchAccount).toHaveBeenCalledWith("codex", {
-      accountId: "acct-2",
-      provider: "openai",
-      workspaceAccountId: "ws-acct-9",
-      profileId: "prof-1",
-    });
+    expect(switchAccount).toHaveBeenCalledWith(
+      "codex",
+      {
+        accountId: "acct-2",
+        provider: "openai",
+        workspaceAccountId: "ws-acct-9",
+        organizationId: null,
+        expectedActiveAccountId: "acct-1",
+        expectedActiveProvider: "openai",
+        expectedActiveOrganizationId: null,
+        expectedActiveWorkspaceAccountId: null,
+        profileId: "prof-1",
+        review,
+      },
+      writeOptions,
+    );
 
     await runAgentsProfilesCommand(["create", "codex", "Work"], fakeClient, io);
     expect(profiles.create).toHaveBeenCalledWith({

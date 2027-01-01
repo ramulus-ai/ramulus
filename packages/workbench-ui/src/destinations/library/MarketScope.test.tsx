@@ -9,10 +9,11 @@ import { webPlatform } from "../../platform.ts";
 import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
-import { OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
+import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
 import { LibraryPage } from "../LibraryViews.tsx";
 import { ComposioLoginWizard } from "./ConnectorsPanel.tsx";
 import { MarketView } from "./MarketView.tsx";
+import { PluginsSection } from "./PluginsSection.tsx";
 
 it("keeps Market installs private to the current workspace and Agent and clears manual choices on scope changes", async () => {
   const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -27,6 +28,7 @@ it("keeps Market installs private to the current workspace and Agent and clears 
     return (
       <ShellContext.Provider value={api}>
         <MarketView nativeStatus={null} onAfterInstall={done} />
+        <OverlayLayer />
       </ShellContext.Provider>
     );
   }
@@ -51,7 +53,11 @@ it("keeps Market installs private to the current workspace and Agent and clears 
     const button = (await screen.findAllByRole("button", { name: "Install" }))[0];
     if (!button) throw Error("No fixture skills");
     fireEvent.click(button);
+    const review = await screen.findByRole("button", { name: "Install selected (1)" });
+    expect(install).not.toHaveBeenCalled();
+    fireEvent.click(review);
     await waitFor(() => expect(done).toHaveBeenCalledOnce());
+    expect(install.mock.calls[0]?.[0].reviewVersions).toEqual(["fixture-review"]);
     expect(install.mock.calls[0]?.[0].targets).toEqual([{ executor: "codex", workspaceId: "w-main", mode: "enable" }]);
     const all = document.querySelector(".lib-mkt-targets .lib-pick-all");
     if (!all) throw Error("Missing selection control");
@@ -80,6 +86,7 @@ it("passes the selected plugin name when importing from a marketplace repository
     return (
       <ShellContext.Provider value={api}>
         <MarketView nativeStatus={null} onAfterInstall={vi.fn()} />
+        <OverlayLayer />
       </ShellContext.Provider>
     );
   }
@@ -101,17 +108,139 @@ it("passes the selected plugin name when importing from a marketplace repository
     await screen.findByRole("button", { name: /Agent SDK Dev/ });
     fireEvent.click(await screen.findByRole("button", { name: /Assign to all/ }));
     fireEvent.click((await screen.findAllByRole("button", { name: "Import plugin" }))[0]!);
+    const review = await screen.findByRole("button", { name: "Install selected (1)" });
+    expect(install).not.toHaveBeenCalled();
+    fireEvent.click(review);
 
     await waitFor(() => expect(install).toHaveBeenCalledOnce());
     expect(install.mock.calls[0]?.[0]).toMatchObject({
       source: "anthropics/claude-plugins-official",
       names: ["agent-sdk-dev"],
+      reviewVersions: ["a".repeat(64)],
     });
   } finally {
     cleanup();
     store.stop();
     client.dispose();
   }
+});
+
+async function withPluginView(
+  client: ReturnType<typeof createFixtureClient>,
+  view: "Library" | "Market",
+  check: (api: ShellApi) => Promise<void>,
+) {
+  const store = createHostStore(client, { treeCacheKey: null });
+  const ui = createUiStore(null);
+  ui.getState().set((s) => ({
+    filter: { ...s.filter, "library:marketKind": "plugins", "library:agentFilter": "codex", "library:scope": "global" },
+  }));
+  const api = { ui, host: store, platform: webPlatform(), overlays: { toast: vi.fn() } } as unknown as ShellApi;
+  try {
+    store.start();
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <HostProvider store={store}>
+          <UiContext.Provider value={ui}>
+            <ShellContext.Provider value={api}>
+              <OverlayProvider>
+                {view === "Market" ? (
+                  <MarketView nativeStatus={null} onAfterInstall={vi.fn()} />
+                ) : (
+                  <PluginsSection
+                    title="Plugins"
+                    lead=""
+                    nativeStatus={null}
+                    onOpenNativeSync={vi.fn()}
+                    onRefreshNative={vi.fn()}
+                  />
+                )}
+                <OverlayLayer />
+              </OverlayProvider>
+            </ShellContext.Provider>
+          </UiContext.Provider>
+        </HostProvider>
+      </I18nProvider>,
+    );
+    await check(api);
+  } finally {
+    cleanup();
+    store.stop();
+    client.dispose();
+  }
+}
+
+it("blocks blind legacy updates while preserving reviewed plugin updates", async () => {
+  const client = createFixtureClient({ script: false, latencyMs: 0 });
+  const legacy = (await client.libraryPluginsInstall?.({ source: "/legacy" }))?.installed[0];
+  if (!legacy) throw Error("Missing plugin fixture");
+  vi.spyOn(client, "libraryPlugins").mockResolvedValue([
+    legacy,
+    { ...legacy, name: "modern", title: "Modern", generation: 1 },
+  ]);
+  const update = vi.spyOn(client, "libraryPluginUpdate");
+  const version = "a".repeat(64);
+  const review = vi.fn<NonNullable<typeof client.libraryPluginChange>>(async (input) => ({
+    ...input,
+    version,
+    status: input.version ? "applied" : "preview",
+    before: "1.0.0",
+    after: "2.0.0",
+    disabled: false,
+    nativeSync: false,
+    bundleEdited: false,
+    changes: [],
+  }));
+  client.libraryPluginChange = review;
+  await withPluginView(client, "Library", async () => {
+    const [blocked, current] = await screen.findAllByRole<HTMLButtonElement>("button", { name: "Update" });
+    if (!blocked || !current) throw Error("Missing plugin update controls");
+    expect(blocked.disabled).toBe(true);
+    fireEvent.click(blocked);
+    expect(review).not.toHaveBeenCalled();
+    fireEvent.click(current);
+    const dialog = await screen.findByRole("dialog", { name: "Review update" });
+    expect(review).toHaveBeenCalledExactlyOnceWith({ name: "modern", action: "update" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Update" }));
+    await waitFor(() =>
+      expect(review).toHaveBeenLastCalledWith({ name: "modern", action: "update", version, replaceLocal: false }),
+    );
+    expect(update).not.toHaveBeenCalled();
+  });
+});
+
+it.each(["Library", "Market"] as const)("protects existing plugins on %s import", async (view) => {
+  const client = createFixtureClient({ script: false, latencyMs: 0 });
+  const probe = await client.libraryPluginsProbe?.("/source");
+  const candidate = probe?.candidates[0];
+  if (!probe || !candidate) throw Error("Missing probe fixture");
+  vi.spyOn(client, "libraryPluginsProbe").mockResolvedValue({
+    ...probe,
+    candidates: [{ ...candidate, name: "older", title: "Already here", alreadyInstalled: true }, candidate],
+  });
+  const install = vi
+    .spyOn(client, "libraryPluginsInstall")
+    .mockResolvedValue({ installed: [], skipped: [candidate.name] });
+  await withPluginView(client, view, async (api) => {
+    fireEvent.click(screen.getByRole("button", { name: view === "Library" ? "Import plugin" : "From Git / Folder" }));
+    const source = await screen.findByRole("textbox", { name: /local plugin folder/ });
+    fireEvent.change(source, { target: { value: "/source" } });
+    fireEvent.click(screen.getByRole("button", { name: "Probe source" }));
+    const existing = await screen.findByRole<HTMLButtonElement>("checkbox", { name: /Already here/ });
+    expect(existing.disabled).toBe(true);
+    fireEvent.click(existing);
+    fireEvent.click(screen.getByRole("button", { name: "Install selected (1)" }));
+    await waitFor(() =>
+      expect(api.overlays.toast).toHaveBeenCalledWith(`${candidate.name} is already installed`, { kind: "info" }),
+    );
+    expect(install).toHaveBeenCalledOnce();
+    expect(install.mock.calls[0]?.[0]).toMatchObject({
+      source: "/source",
+      names: [candidate.name],
+      replaceExisting: false,
+    });
+  });
 });
 
 it("connects a Library gateway to the selected workspace Agent without adding Companion bindings", async () => {
@@ -128,6 +257,7 @@ it("connects a Library gateway to the selected workspace Agent without adding Co
           close={vi.fn()}
           onConnected={vi.fn()}
         />
+        <OverlayLayer />
       </ShellContext.Provider>
     );
   }
@@ -177,6 +307,7 @@ it("continues Discover searches in Market and reveals the installed row in the o
     return (
       <ShellContext.Provider value={api}>
         <LibraryPage />
+        <OverlayLayer />
       </ShellContext.Provider>
     );
   }
@@ -217,6 +348,9 @@ it("continues Discover searches in Market and reveals the installed row in the o
     expect(Object.values(ui.getState().filter)).not.toContain("frontend");
     expect((screen.getByRole("searchbox", { name: /skills.sh/ }) as HTMLInputElement).value).toBe("frontend");
     fireEvent.click(await screen.findByRole("button", { name: "Install" }));
+    const review = await screen.findByRole("button", { name: "Install selected (1)" });
+    expect(install).not.toHaveBeenCalled();
+    fireEvent.click(review);
     const installed = await screen.findByRole("button", { name: "In Library" });
     expect(skills.mock.calls.filter(([q]) => q === "frontend")).toHaveLength(1);
     expect(install.mock.calls[0]?.[0].targets).toEqual([{ workspaceId: "w-main", executor: "codex", mode: "enable" }]);
@@ -256,3 +390,76 @@ it("continues Discover searches in Market and reveals the installed row in the o
     client.dispose();
   }
 }, 20000);
+
+it("retries the same Skills page and ignores late pages after a new search", async () => {
+  const client = createFixtureClient({ script: false, latencyMs: 0 });
+  const [skill] = await client.librarySkillsMarket!();
+  if (!skill) throw new Error("Expected a fixture skill");
+  const page = (prefix: string) =>
+    Array.from({ length: 25 }, (_, index) => ({ ...skill, id: `${prefix}-${index}`, name: `${prefix}-${index}` }));
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const pages: number[] = [];
+  let signal: AbortSignal | undefined;
+  vi.spyOn(client, "librarySkillsMarket").mockImplementation(async (query, current, options) => {
+    if (query) return [{ ...skill, name: "fresh-result" }];
+    const index = options?.page ?? 0;
+    pages.push(index);
+    if (index === 0) return page("first");
+    if (pages.length === 2) throw new Error("Offline");
+    if (index === 1) return page("second");
+    signal = current;
+    await pending;
+    return page("late");
+  });
+  const store = createHostStore(client, { treeCacheKey: null });
+  const ui = createUiStore(null);
+  function Inner() {
+    const api = { ui, host: store, platform: webPlatform(), overlays: useOverlays() } as unknown as ShellApi;
+    return (
+      <ShellContext.Provider value={api}>
+        <MarketView nativeStatus={null} onAfterInstall={vi.fn()} />
+        <OverlayLayer />
+      </ShellContext.Provider>
+    );
+  }
+  try {
+    store.start();
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <HostProvider store={store}>
+          <UiContext.Provider value={ui}>
+            <OverlayProvider>
+              <Inner />
+            </OverlayProvider>
+          </UiContext.Provider>
+        </HostProvider>
+      </I18nProvider>,
+    );
+    const more = await screen.findByRole<HTMLButtonElement>("button", { name: "Load more" });
+    fireEvent.click(more);
+    await waitFor(() => expect(more.disabled).toBe(false));
+    expect(screen.getByText("first-0")).toBeTruthy();
+    fireEvent.click(more);
+    await screen.findByText("second-0");
+    expect(screen.getByText("first-0")).toBeTruthy();
+    expect(pages).toEqual([0, 1, 1]);
+    fireEvent.click(more);
+    await waitFor(() => expect(more.querySelector(".loading-dots")).toBeTruthy());
+    expect(pages.at(-1)).toBe(2);
+    fireEvent.change(screen.getByRole("searchbox"), { target: { value: "fresh" } });
+    expect(signal?.aborted).toBe(true);
+    await screen.findByText("fresh-result");
+    await act(async () => release());
+    expect(screen.queryByText("late-0")).toBeNull();
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  } finally {
+    release();
+    cleanup();
+    store.stop();
+    client.dispose();
+  }
+});

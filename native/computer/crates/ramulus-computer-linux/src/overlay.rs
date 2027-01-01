@@ -199,6 +199,19 @@ pub(crate) fn x11_overlay_live() -> bool {
     X11_OVERLAY_LIVE.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// The X11 owner can exit during startup even when capture and input work.
+/// On Wayland only the layer-shell backend can draw annotations.
+#[cfg(target_os = "linux")]
+pub fn live_annotations_available() -> bool {
+    use crate::desktop::Desktop;
+
+    match crate::desktop::desktop() {
+        Desktop::X11 => x11_overlay_live(),
+        Desktop::XWayland(_) => false,
+        Desktop::Wayland(_) => CMD_TX.get().is_some() && wayland_overlay_backend() == WaylandOverlayBackend::LayerShell,
+    }
+}
+
 /// Wake the X11 owner thread so it services a capture hold now instead of on
 /// its next maintenance tick.
 pub(crate) fn wake_x11_overlay() {
@@ -449,6 +462,10 @@ pub fn upsert_annotations(
     items: Vec<ramulus_computer_overlay::LiveAnnotation>,
     replace: bool,
 ) -> usize {
+    #[cfg(target_os = "linux")]
+    if !live_annotations_available() {
+        return 0;
+    }
     let key = if session_id.trim().is_empty() {
         "default".to_owned()
     } else {
@@ -466,7 +483,9 @@ pub fn upsert_annotations(
                 ids: None,
             },
         });
-        let _ = crate::routes::routes().dispatch(&clear_msg);
+        if !crate::routes::routes().dispatch(&clear_msg) {
+            return 0;
+        }
     }
     let upsert_msg = OverlayMsg::Cmd(KeyedOverlayCommand {
         key: key.clone(),
@@ -477,8 +496,11 @@ pub fn upsert_annotations(
             items,
         },
     });
-    let _ = crate::routes::routes().dispatch(&upsert_msg);
-    accepted
+    if crate::routes::routes().dispatch(&upsert_msg) {
+        accepted
+    } else {
+        0
+    }
 }
 
 /// Clear live desktop overlay annotations for `session_id`.
@@ -3819,9 +3841,37 @@ mod tests {
         anyhow::bail!("timed out waiting for an X11 button press")
     }
 
+    // init() installs one owner per process. Its thread outlives a test and
+    // keeps raising the cursor above the next probe's pixels. Hold the parent
+    // display lock until the child exits and X11 releases its windows.
+    fn run_owner_in_child(test: &str) -> anyhow::Result<bool> {
+        const CHILD: &str = "RAMULUS_TEST_X11_OVERLAY_OWNER";
+        let name = format!("overlay::tests::{test}");
+        if std::env::var_os(CHILD).as_deref() == Some(std::ffi::OsStr::new(&name)) {
+            return Ok(false);
+        }
+        let _display = crate::x11::lock_test_display();
+        let output = std::process::Command::new(std::env::current_exe()?)
+            .args(["--ignored", "--exact", &name, "--nocapture"])
+            .env(CHILD, &name)
+            .output()?;
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        anyhow::ensure!(
+            output.status.success() && stdout.contains("1 passed"),
+            "isolated {name} failed ({})\n{stdout}\n{stderr}",
+            output.status
+        );
+        eprint!("{stderr}");
+        Ok(true)
+    }
+
     #[test]
     #[ignore = "requires a live X11 server with XTEST, Shape, and RandR (run under xvfb-run or XWayland)"]
     fn x11_overlay_owner_stays_click_through_across_cursor_lifecycle_and_randr() -> anyhow::Result<()> {
+        if run_owner_in_child("x11_overlay_owner_stays_click_through_across_cursor_lifecycle_and_randr")? {
+            return Ok(());
+        }
         use x11rb::connection::Connection;
         use x11rb::protocol::randr::ConnectionExt as RandrConnectionExt;
         use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK};
@@ -4088,6 +4138,9 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server (run under xvfb-run)"]
     fn x11_desktop_capture_hides_the_resting_overlay_and_restores_it() -> anyhow::Result<()> {
+        if run_owner_in_child("x11_desktop_capture_hides_the_resting_overlay_and_restores_it")? {
+            return Ok(());
+        }
         use ramulus_computer_overlay::capture_exclusion::{capture_excluding_overlays, AgentOverlayCaptureStatus};
         use x11rb::connection::Connection;
         use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK};
@@ -4203,6 +4256,7 @@ mod tests {
             anyhow::ensure!(Instant::now() < deadline, "overlay loop never went live");
             std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(live_annotations_available());
 
         send_command(OverlayCommand::SetEnabled(true));
         send_command(OverlayCommand::SetSessionLabel("ga-r5-window-772012bf".into()));
@@ -4273,6 +4327,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server (run under xvfb-run)"]
     fn x11_overlay_frames_are_never_seen_half_presented() -> anyhow::Result<()> {
+        let _display = crate::x11::lock_test_display();
         assert_x11_frames_are_never_seen_half_presented(false)
     }
 
@@ -4283,6 +4338,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server with a compositing manager (run under xvfb-run with picom)"]
     fn x11_overlay_frames_are_never_composited_half_presented() -> anyhow::Result<()> {
+        let _display = crate::x11::lock_test_display();
         let (conn, screen_num) = x11rb::connect(None)?;
         if !x11_compositor_present(&conn, screen_num) {
             anyhow::bail!("no compositing manager owns _NET_WM_CM_S{screen_num}");
@@ -4300,6 +4356,9 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server without a compositing manager and picom on PATH (run under xvfb-run)"]
     fn x11_overlay_follows_a_compositor_that_starts_after_it() -> anyhow::Result<()> {
+        if run_owner_in_child("x11_overlay_follows_a_compositor_that_starts_after_it")? {
+            return Ok(());
+        }
         use x11rb::connection::Connection;
         use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK};
         use x11rb::protocol::xproto::{
@@ -4384,7 +4443,7 @@ mod tests {
                 )?
                 .reply()?;
             let (mut red, mut blue, mut other) = (0, 0, 0);
-            for px in image.data.chunks_exact(4) {
+            for px in image.data.as_chunks::<4>().0 {
                 let (r, g, b) = (px[2], px[1], px[0]);
                 if r > 180 && g < 80 && b < 80 {
                     red += 1;
@@ -4590,7 +4649,9 @@ mod tests {
             .get_image(ImageFormat::Z_PIXMAP, root, 0, 0, AREA, AREA, !0)?
             .reply()?
             .data
-            .chunks_exact(4)
+            .as_chunks::<4>()
+            .0
+            .iter()
             .any(|px| px[..3] != [255, 255, 255])
         {
             anyhow::ensure!(Instant::now() < deadline, "the white desktop never came on screen");
@@ -4611,7 +4672,7 @@ mod tests {
                         .reply()?;
                     let (mut red, mut blue, mut other) = (0usize, 0usize, 0usize);
                     let (mut left, mut top, mut right, mut bottom) = (usize::MAX, usize::MAX, 0, 0);
-                    for (i, px) in image.data.chunks_exact(4).enumerate() {
+                    for (i, px) in image.data.as_chunks::<4>().0.iter().enumerate() {
                         match (px[0], px[1], px[2]) {
                             (255, 255, 255) => continue,
                             (0, 0, 255) => red += 1,
@@ -4709,6 +4770,7 @@ mod tests {
     #[test]
     #[ignore = "requires a live X11 server (run under xvfb-run)"]
     fn x11_overlay_input_shape_stays_empty_and_clicks_pass_through_after_resize() -> anyhow::Result<()> {
+        let _display = crate::x11::lock_test_display();
         use x11rb::connection::Connection;
         use x11rb::protocol::shape::{ConnectionExt as ShapeConnectionExt, SK, SO};
         use x11rb::protocol::xproto::{
@@ -5928,7 +5990,7 @@ mod tests {
         assert_eq!(&bgra[8..12], &[66, 114, 206, 255]);
         assert_eq!(&bgra[12..16], &[50, 100, 200, 255]);
         // Every uploaded pixel is opaque: the server has nothing left to blend.
-        assert!(bgra.chunks_exact(4).all(|pixel| pixel[3] == 255));
+        assert!(bgra.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 255));
     }
 
     #[test]

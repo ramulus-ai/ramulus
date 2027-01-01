@@ -1,11 +1,14 @@
 // Unified Lezer-highlighted fenced code card: language/filename header, wrap toggle,
 // >24-line fold, spring CopyButton, and LRU highlighting cache.
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { copyClientText } from "../../platform-io.ts";
+import { releaseTiming } from "../../ui/gesture-motion.ts";
 import type { StreamingCodeHighlighter } from "../preview/source-highlight.ts";
 import { useStreamHidden } from "../use-now.ts";
+import { prefersReducedMotion } from "../use-smooth-stream.ts";
+import { useMessageFold } from "../use-thread-open.ts";
 import { LruCache } from "./lru.ts";
 
 const highlightCache = new LruCache<string, readonly string[]>(
@@ -57,6 +60,7 @@ export const CodeBlock = memo(function CodeBlock({
   code,
   lang: langRaw = "",
   streaming = false,
+  foldKey,
   foldThreshold = FOLD_THRESHOLD_LINES,
   foldVisible = FOLD_VISIBLE_LINES,
   compact = false,
@@ -65,6 +69,7 @@ export const CodeBlock = memo(function CodeBlock({
   code: string;
   lang?: string;
   streaming?: boolean;
+  foldKey?: string | undefined;
   foldThreshold?: number | undefined;
   foldVisible?: number | undefined;
   compact?: boolean | undefined;
@@ -76,9 +81,9 @@ export const CodeBlock = memo(function CodeBlock({
   const streamHidden = useStreamHidden(streaming);
   const wasStreamingRef = useRef(streaming);
   if (streaming) wasStreamingRef.current = true;
-  // null = follow default: blocks mounted already-settled (>foldThreshold lines) start collapsed;
+  // Unset = follow default: blocks mounted already-settled (>foldThreshold lines) start collapsed;
   // blocks watched streaming stay expanded on settle so finishing a turn never jumps layout.
-  const [expandedOverride, setExpandedOverride] = useState<boolean | null>(null);
+  const [expandedOverride, setExpandedOverride] = useMessageFold(foldKey && `code:${foldKey}`);
   const [copied, setCopied] = useState(false);
   const copyTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const { lineCount, foldEnd } = useMemo(() => {
@@ -93,7 +98,70 @@ export const CodeBlock = memo(function CodeBlock({
   }, [code, foldVisible, streaming]);
   const foldable = !streaming && lineCount > foldThreshold;
   const expanded = expandedOverride ?? wasStreamingRef.current;
-  const shownCode = foldable && !expanded ? code.slice(0, foldEnd) : code;
+  // Only a manual toggle animates. Keep the full text through a close so
+  // the footer can travel with the clip instead of losing its scroll range.
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const foldStart = useRef(0);
+  const collapsedHeight = useRef(0);
+  const [closing, setClosing] = useState(false);
+  const toggleFold = () => {
+    const body = bodyRef.current;
+    const from = body && typeof body.animate === "function" && !prefersReducedMotion() ? body.offsetHeight : 0;
+    if (body && from && expanded && (!collapsedHeight.current || wrap)) {
+      // The row may have remounted expanded or rewrapped in a narrow pane.
+      // Measure only the preview, without replacing the visible highlighted text.
+      const preview = document.createElement("pre");
+      preview.className = "rich-code-pre";
+      preview.style.cssText = "position:absolute;inset:0 0 auto;visibility:hidden";
+      preview.textContent = code.slice(0, foldEnd);
+      body.append(preview);
+      collapsedHeight.current = preview.offsetHeight;
+      preview.remove();
+    } else if (!expanded && !closing) {
+      collapsedHeight.current = from;
+    }
+    foldStart.current = from;
+    setClosing(expanded && from > 0 && collapsedHeight.current > 0);
+    setExpandedOverride(!expanded);
+  };
+  useLayoutEffect(() => {
+    const body = bodyRef.current;
+    const from = foldStart.current;
+    foldStart.current = 0;
+    if (!body || !from || (!expanded && !closing)) return;
+    // The previous clip has been cancelled. The full text is still mounted,
+    // so a reversal can use the remaining fraction of the actual travel.
+    const full = body.offsetHeight;
+    const to = expanded ? full : collapsedHeight.current;
+    if (Math.abs(to - from) < 1) {
+      setClosing(false);
+      return;
+    }
+    const timing = releaseTiming(getComputedStyle(body), to - from, full - collapsedHeight.current, 0, !expanded);
+    const animation = body.animate(
+      [
+        { height: `${from}px`, overflowY: "clip" },
+        { height: `${to}px`, overflowY: "clip" },
+      ],
+      { ...timing, fill: "forwards" },
+    );
+    // The browser can retest :hover between the height change and scroll
+    // anchoring. Keep the trigger's feedback continuous through that frame.
+    body.dataset.folding = "";
+    const clear = () => {
+      delete body.dataset.folding;
+      animation.cancel();
+    };
+    animation.onfinish = () => {
+      if (closing) setClosing(false);
+      else clear();
+    };
+    return () => {
+      animation.onfinish = null;
+      clear();
+    };
+  }, [expanded, closing]);
+  const shownCode = foldable && !expanded && !closing ? code.slice(0, foldEnd) : code;
   const shownKey = lang && shownCode.length <= 64_000 ? `${lang}\0${shownCode}` : "";
   const [highlighted, setHighlighted] = useState<{ key: string; code: string; chunks: readonly string[] } | null>(
     () => {
@@ -296,6 +364,7 @@ export const CodeBlock = memo(function CodeBlock({
   return (
     <div
       className={`rich-card rich-code${compact ? " is-compact" : ""}`}
+      data-streaming={streaming || undefined}
       data-wrap={wrap ? "true" : undefined}
       data-folded={foldable && !expanded ? "true" : undefined}
     >
@@ -329,7 +398,7 @@ export const CodeBlock = memo(function CodeBlock({
           </span>
         </button>
       </div>
-      <div className="rich-code-body">
+      <div ref={bodyRef} className="rich-code-body">
         <pre className="rich-code-pre">
           <code>
             {lastChunk === undefined
@@ -347,11 +416,7 @@ export const CodeBlock = memo(function CodeBlock({
       </div>
       {foldable ? (
         <div className="rich-code-foot">
-          <button
-            type="button"
-            className="link-btn rich-fold-btn"
-            onClick={() => setExpandedOverride((v) => !(v ?? wasStreamingRef.current))}
-          >
+          <button type="button" className="link-btn rich-fold-btn" aria-expanded={expanded} onClick={toggleFold}>
             {expanded ? t("rich.code.collapse") : t("rich.code.expand", { n: lineCount })}
           </button>
         </div>

@@ -4,12 +4,13 @@ import {
   type CompanionTurnRole,
   companionExecutorSettings,
   createDefaultHostCompanionDefaults,
-  defaultCompanionExecutor,
   type ExecutorId,
   effectivePermissionMode,
   type HostCompanionDefaults,
   type HostCompanionDefaultsPatch,
+  type ModelPreferences,
   type PermissionMode,
+  patchCompanionRoleDefaults,
 } from "@ramulus/core";
 import type { Executors } from "../agents/executors.ts";
 import { CommandError } from "../command-error.ts";
@@ -54,12 +55,7 @@ export class CompanionDefaultsService {
     const current = this.get();
     const next: HostCompanionDefaults = {
       ...current,
-      ...(patch.mainExecutor !== undefined ? { mainExecutor: patch.mainExecutor } : {}),
-      ...(patch.mainModel !== undefined ? { mainModel: patch.mainModel } : {}),
-      ...(patch.mainEffort !== undefined ? { mainEffort: patch.mainEffort } : {}),
-      ...(patch.workerExecutor !== undefined ? { workerExecutor: patch.workerExecutor } : {}),
-      ...(patch.workerModel !== undefined ? { workerModel: patch.workerModel } : {}),
-      ...(patch.workerEffort !== undefined ? { workerEffort: patch.workerEffort } : {}),
+      ...patchCompanionRoleDefaults(current, patch),
       ...(patch.permissionMode !== undefined ? { permissionMode: patch.permissionMode } : {}),
       ...(patch.defaultWorkspacePolicy !== undefined ? { defaultWorkspacePolicy: patch.defaultWorkspacePolicy } : {}),
       quietHours: patch.quietHours
@@ -118,6 +114,7 @@ export function resolveCompanionExecution(input: {
   companion: CompanionInstanceConfig;
   role: CompanionTurnRole;
   executors: Pick<Executors, "list" | "info">;
+  preferences?: ModelPreferences | null;
   override?: {
     executor?: ExecutorId | null;
     model?: string | null;
@@ -126,28 +123,12 @@ export function resolveCompanionExecution(input: {
 }): ResolvedCompanionExecution {
   const { defaults, companion, role, executors, override } = input;
 
-  const resolved = companionExecutorSettings(defaults, companion, role);
-
-  // Explicit per-call override (e.g., companion.worker.start)
-  if (override) {
-    const execChanged =
-      override.executor !== undefined && override.executor !== null && override.executor !== resolved.executor;
-    if (override.executor !== undefined && override.executor !== null) {
-      resolved.executor = override.executor;
-      if (execChanged) {
-        resolved.model = override.model ?? null;
-        resolved.effort = override.effort ?? null;
-      }
-    }
-    if (override.model !== undefined && override.model !== null) resolved.model = override.model;
-    if (override.effort !== undefined && override.effort !== null) resolved.effort = override.effort;
-  }
-
-  // Ignore stale disconnected built-in executor settings and fall back to the first external executor.
-  const effectiveExecutor =
-    resolved.executor && (resolved.executor !== "ramulus" || executors.info("ramulus")) ? resolved.executor : null;
-  const finalExecutor = effectiveExecutor ?? defaultCompanionExecutor(executors.list())?.id ?? "codex";
-  const fellBack = finalExecutor !== resolved.executor;
+  const resolved = companionExecutorSettings(defaults, companion, role, {
+    executors: executors.list(),
+    preferences: input.preferences ?? null,
+    ...(override ? { override } : {}),
+  });
+  const finalExecutor = resolved.executor ?? "codex";
   const requestedPermissionMode = companion.permissionMode ?? defaults.permissionMode;
   const executorInfo = executors.info(finalExecutor);
   const permissionMode = executorInfo
@@ -156,51 +137,11 @@ export function resolveCompanionExecution(input: {
 
   return {
     executor: finalExecutor,
-    model: fellBack ? null : resolved.model,
-    effort: fellBack ? null : resolved.effort,
-    fast: fellBack ? false : resolved.fast,
+    model: resolved.model,
+    effort: resolved.effort,
+    fast: resolved.fast,
     permissionMode,
   };
 }
 
-function parseHhMm(value: string): number {
-  const [hStr, mStr] = value.split(":");
-  const h = Number.parseInt(hStr ?? "0", 10);
-  const m = Number.parseInt(mStr ?? "0", 10);
-  return (
-    Math.max(0, Math.min(23, Number.isFinite(h) ? h : 0)) * 60 + Math.max(0, Math.min(59, Number.isFinite(m) ? m : 0))
-  );
-}
-
-function minutesOfDayInZone(nowMs: number, timeZone: string): number {
-  try {
-    const parts = new Intl.DateTimeFormat("en-US", {
-      timeZone,
-      hour12: false,
-      hour: "2-digit",
-      minute: "2-digit",
-    }).formatToParts(new Date(nowMs));
-    const hourRaw = Number.parseInt(parts.find((p) => p.type === "hour")?.value ?? "0", 10);
-    const minuteRaw = Number.parseInt(parts.find((p) => p.type === "minute")?.value ?? "0", 10);
-    const hour = hourRaw === 24 ? 0 : hourRaw;
-    return hour * 60 + minuteRaw;
-  } catch {
-    const d = new Date(nowMs);
-    return d.getUTCHours() * 60 + d.getUTCMinutes();
-  }
-}
-
-export function companionQuietMode(
-  defaults: HostCompanionDefaults,
-  companion: CompanionInstanceConfig,
-  nowMs = Date.now(),
-): "manual" | "scheduled" | null {
-  if (companion.quiet || companion.quietHoursOverride === "on") return "manual";
-  if (companion.quietHoursOverride === "off" || !defaults.quietHours.enabled) return null;
-  const start = parseHhMm(defaults.quietHours.start);
-  const end = parseHhMm(defaults.quietHours.end);
-  if (start === end) return null;
-  const current = minutesOfDayInZone(nowMs, defaults.quietHours.timeZone);
-  const scheduled = start < end ? current >= start && current < end : current >= start || current < end;
-  return scheduled ? "scheduled" : null;
-}
+export { companionQuietMode } from "@ramulus/companion";

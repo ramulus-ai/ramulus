@@ -2,9 +2,11 @@ import type { HostClient } from "@ramulus/client";
 import type { VoiceTranscribeResult } from "@ramulus/core";
 import { type PcmBlock, wavFromPcm } from "./audio-wav.ts";
 
-const BYTES_PER_MS = 32; // mono 16 kHz PCM16
+export const BYTES_PER_MS = 32; // mono 16 kHz PCM16
 const PAUSE_MS = 560;
 const PREVIEW_MS = 800;
+const MAX_PHRASE_MS = 25_000; // Bound recognizer input even without a pause.
+export const MAX_PHRASE_BYTES = MAX_PHRASE_MS * BYTES_PER_MS;
 
 export function appendText(previous: string, next: string) {
   if (!previous || !next) return previous || next;
@@ -14,13 +16,14 @@ export function appendText(previous: string, next: string) {
 
 /**
  * Stream speech segments through the selected authenticated SDK client. A preview is replaceable.
- * Only a pause seals the phrase. The recorder retains the full WAV for failure recovery.
+ * Pauses and the phrase limit seal audio. The recorder retains the full WAV for failure recovery.
  */
 export function startIncrementalDictation(
   client: HostClient,
   language: string,
   modelId: string,
   preview: (text: string) => void,
+  preparing?: Promise<boolean>,
 ) {
   const prepare = client.prepareVoiceDictation;
   const transcribe = client.transcribeVoiceAudio;
@@ -28,18 +31,20 @@ export function startIncrementalDictation(
   const controller = new AbortController();
   const signal = controller.signal;
   let ready = false;
-  let failed = false;
+  let finalFailed = false;
   let finishing = false;
   let flight: Promise<void> | undefined;
   let sealed: VoiceTranscribeResult | undefined;
+  let completePreview: VoiceTranscribeResult | undefined;
   let blocks: PcmBlock[] = [];
   let bytes = 0;
   let lastVoice = 0;
   let voicedBytes = 0;
   let lastSent = 0;
-  let boundary = 0;
-  const finalOnly = modelId === "qwen3-asr-0.6b" || modelId === "fun-asr-nano";
-  const interval = (modelId.startsWith("whisper") ? 2200 : PREVIEW_MS) * BYTES_PER_MS;
+  const pending: PcmBlock[][] = [];
+  const finalOnly = modelId === "qwen3-asr-0.6b";
+  const firstPreviewMs = modelId === "sensevoice-small-int8" ? 480 : PREVIEW_MS;
+  let intervalMs = PREVIEW_MS;
 
   const recognize = async (parts: PcmBlock[]) => {
     const result = await transcribe(
@@ -55,41 +60,63 @@ export function startIncrementalDictation(
     return { ...result, text: result.text.trim() };
   };
 
+  // Rotate on capture even when an earlier decode is still running.
+  function sealPhrase() {
+    if (lastVoice) pending.push(blocks);
+    blocks = [];
+    bytes = lastVoice = voicedBytes = lastSent = 0;
+  }
+
   function pump() {
-    if (!ready || signal.aborted || finishing || failed || flight || !lastVoice) return;
-    if (!boundary && finalOnly) return;
-    if (!boundary && (bytes - lastSent < interval || lastVoice <= lastSent || voicedBytes < 400 * BYTES_PER_MS)) return;
-    const count = boundary || blocks.length;
-    const final = boundary !== 0;
-    const parts = blocks.slice(0, count);
-    // Bound speculative work on uninterrupted speech. Never truncate a final phrase.
-    let size = bytes;
-    let offset = 0;
-    if (!final) {
-      while (size > 8000 * BYTES_PER_MS && offset < count - 1) size -= parts[offset++]?.byteLength ?? 0;
+    if (!ready || signal.aborted || flight) return;
+    const phrase = pending.shift();
+    const source = blocks;
+    let parts = phrase;
+    if (!parts) {
+      if (
+        finishing ||
+        finalOnly ||
+        bytes - lastSent < (lastSent ? intervalMs : firstPreviewMs) * BYTES_PER_MS ||
+        lastVoice <= lastSent ||
+        (lastSent && lastVoice < bytes) ||
+        voicedBytes < 400 * BYTES_PER_MS
+      )
+        return;
+      // Bound speculative work on uninterrupted speech. Never truncate a final phrase.
+      let size = bytes;
+      let offset = 0;
+      while (size > 8000 * BYTES_PER_MS && offset < blocks.length - 1) size -= blocks[offset++]?.byteLength ?? 0;
+      parts = blocks.slice(offset);
+      lastSent = bytes;
     }
-    lastSent = bytes;
-    if (final) {
-      const oldBytes = bytes;
-      blocks = blocks.slice(count);
-      bytes = blocks.reduce((sum, p) => sum + p.byteLength, 0);
-      lastVoice = Math.max(0, lastVoice - (oldBytes - bytes));
-      voicedBytes = lastVoice;
-      boundary = lastSent = 0;
-    }
-    flight = recognize(parts.slice(offset))
+    const started = Date.now();
+    const coversPhrase = !phrase && parts.length === source.length;
+    const sentCount = source.length;
+    flight = recognize(parts)
       .then((result) => {
         if (signal.aborted) return;
+        // A short first window can end mid-word. Revisit it at the usual
+        // 800 ms boundary if the decoder is fast, otherwise leave room for Done.
+        if (!phrase) {
+          const early = blocks === source && lastSent < PREVIEW_MS * BYTES_PER_MS;
+          const minInterval = early ? PREVIEW_MS - firstPreviewMs : PREVIEW_MS;
+          intervalMs = Math.min(2 * PREVIEW_MS, Math.max(minInterval, 2 * (Date.now() - started)));
+        }
         if (!result.text) {
-          if (final) failed = true;
+          if (phrase && !finishing) preview(sealed?.text ?? "");
           return;
         }
         const text = appendText(sealed?.text ?? "", result.text);
-        if (final) sealed = { ...result, text };
+        if (phrase) sealed = { ...result, text };
+        // This endpoint returns a full model result. It is reusable only if the
+        // entire current phrase was decoded and no samples arrived meanwhile.
+        else if (coversPhrase && blocks === source && blocks.length === sentCount)
+          completePreview = { ...result, text };
         if (!finishing) preview(text);
       })
       .catch(() => {
-        failed = true;
+        // A speculative decode is replaceable. A missing final needs full audio on Done.
+        if (phrase) finalFailed = true;
       })
       .finally(() => {
         flight = undefined;
@@ -97,36 +124,44 @@ export function startIncrementalDictation(
       });
   }
 
-  void prepare(signal)
+  void (preparing ?? prepare(signal))
     .then((ok) => {
       ready = ok;
       pump();
     })
     .catch(() => {
-      failed = true;
+      ready = false;
     });
 
   return {
     append(pcm: PcmBlock, rms: number) {
-      if (failed || finishing || signal.aborted) return;
-      blocks.push(pcm);
-      bytes += pcm.byteLength;
-      if (rms >= 0.004) {
-        lastVoice = bytes;
-        voicedBytes += pcm.byteLength;
+      if (finishing || signal.aborted) return;
+      if (pcm.length) completePreview = undefined;
+      while (pcm.length) {
+        const room = MAX_PHRASE_BYTES - bytes;
+        const block = pcm.length > room ? pcm.subarray(0, room) : pcm;
+        blocks.push(block);
+        bytes += block.byteLength;
+        if (rms >= 0.004) {
+          lastVoice = bytes;
+          voicedBytes += block.byteLength;
+        }
+        if ((lastVoice && bytes - lastVoice >= PAUSE_MS * BYTES_PER_MS) || bytes >= MAX_PHRASE_BYTES) sealPhrase();
+        if (block === pcm) break;
+        pcm = pcm.subarray(room);
       }
-      if (lastVoice && !boundary && bytes - lastVoice >= PAUSE_MS * BYTES_PER_MS) boundary = blocks.length;
       pump();
     },
     async finish(): Promise<VoiceTranscribeResult | null> {
       finishing = true;
       await flight;
-      if (!ready || failed || signal.aborted) return null;
-      if (!lastVoice && sealed) return sealed;
-      if (!blocks.length) return sealed ?? null;
-      const tail = await recognize(blocks);
-      if (!tail.text) return null;
-      return { ...tail, text: appendText(sealed?.text ?? "", tail.text) };
+      if (!ready || finalFailed || signal.aborted) return null;
+      if (completePreview) return completePreview;
+      sealPhrase();
+      pump();
+      while (flight) await flight;
+      if (!ready || finalFailed || signal.aborted) return null;
+      return sealed ?? null;
     },
     cancel: () => controller.abort(),
   };

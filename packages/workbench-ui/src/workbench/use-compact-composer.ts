@@ -31,6 +31,19 @@ function wantsEditor(composer: HTMLElement, expandOnFocus: boolean) {
   );
 }
 const KB_BLUR_DEFER_MS = 170;
+// A 640px landscape window leaves roughly 520–550px below the title and tabs.
+// Measure that space per pane so stacked conversations can fold independently.
+const SHORT_PANE_HEIGHT = 560;
+const NARROW_COMPOSER_WIDTH = 480;
+const RESTORE_GAP = 28;
+
+// A tab rebuilt after eviction has no measurements of its own. Reuse the
+// last visible reply box in this pane until its observer confirms the size.
+const paneSizes = new WeakMap<HTMLElement, { width: number; height: number }>();
+
+function needsCapsule(size: number, limit: number, compact: boolean) {
+  return size > 0 && (compact ? size < limit + RESTORE_GAP : size <= limit);
+}
 
 function isDismissing(kb: KeyboardState) {
   return kb.phase === "closing" && (kb.targetHeight === 0 || !kb.open);
@@ -117,11 +130,15 @@ function measureShape(box: HTMLElement) {
 }
 
 export interface UseCompactComposerOptions {
+  /** Suspend tab observers without replacing the resting capsule with a full toolbar. */
+  hidden?: boolean | undefined;
   /** Keep the composer in compact capsule mode across all container dimensions whenever `enabled` is true. */
   alwaysCompact?: boolean | undefined;
+  /** A tall tablet pane can keep its full toolbar even in a narrow split. */
+  compactOnNarrow?: boolean | undefined;
   /** Expand when an editor/control receives focus. Set false for composers that expand from content overflow instead. */
   expandOnFocus?: boolean | undefined;
-  /** Keep a multiline draft expanded after it has outgrown the resting capsule. */
+  /** Keep multiline drafts and explicitly expanded editors open across focus changes. */
   forceExpanded?: boolean | undefined;
   /** Reset expansion back to the resting capsule whenever this key changes (e.g. switching Companions). */
   resetKey?: string | undefined;
@@ -264,7 +281,9 @@ export function useFoldedDraftCaretLock({
 }
 
 export function useCompactComposer(enabled: boolean, options?: UseCompactComposerOptions) {
+  const hidden = Boolean(options?.hidden);
   const alwaysCompact = Boolean(options?.alwaysCompact);
+  const compactOnNarrow = options?.compactOnNarrow !== false;
   const expandOnFocus = options?.expandOnFocus !== false;
   const forceExpanded = Boolean(options?.forceExpanded);
   const resetKey = options?.resetKey;
@@ -295,6 +314,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       setCompact(false);
       return;
     }
+    if (hidden) return;
     if (alwaysCompact) {
       setCompact(true);
       return;
@@ -302,20 +322,19 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
     // Create lives outside Stage. Its preview must follow the same short-pane threshold as the thread.
     const pane = composer.closest<HTMLElement>(".pane-body, .mob-create-stage");
     const app = composer.closest<HTMLElement>(".app");
+    const applySize = (width: number, height: number) => {
+      setCompact(
+        (prev) =>
+          needsCapsule(height, SHORT_PANE_HEIGHT, prev) ||
+          (compactOnNarrow && needsCapsule(width, NARROW_COMPOSER_WIDTH, prev)),
+      );
+    };
     const measure = () => {
       const width = composer.clientWidth;
       if (width <= 0) return;
-      const paneHeight = pane?.clientHeight ?? 0;
-      // Apply a 28px hysteresis deadband around the 480w / 420h thresholds so pane edges never oscillate.
-      setCompact((prev) => {
-        if (prev) {
-          const stillNarrow = width < 508;
-          const stillShort = paneHeight > 0 && paneHeight < 448;
-          return stillNarrow || stillShort;
-        }
-        const short = paneHeight > 0 && paneHeight <= 420;
-        return width <= 480 || short;
-      });
+      const height = pane?.clientHeight ?? 0;
+      if (pane && height > 0) paneSizes.set(pane, { width, height });
+      applySize(width, height);
     };
     let pendingResize = false;
     const flushDeferred = () => {
@@ -330,13 +349,20 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       }
       measure();
     };
-    measure();
+    // Mobile Create measures the reply capsule in a microtask for its handoff.
+    // On a tab switch, seed the layout before paint without a synchronous
+    // width read. In particular, don't move a pinned reply by a toolbar row.
+    if (app?.dataset.tier === "mobile") measure();
+    else if (pane) {
+      const saved = paneSizes.get(pane);
+      if (saved) applySize(saved.width, saved.height);
+    }
     const observer = new ResizeObserver(onResize);
     observer.observe(composer);
     if (pane) observer.observe(pane);
     const stopShellResize = subscribeShellResizing(flushDeferred);
     const stopKeyboardAnim = subscribeKeyboardAnimating(flushDeferred);
-    const attrObserver = new MutationObserver(measure);
+    const attrObserver = new MutationObserver(onResize);
     attrObserver.observe(document.documentElement, {
       attributes: true,
       attributeFilter: ["data-tier", "data-pointer"],
@@ -350,10 +376,17 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       stopKeyboardAnim();
       attrObserver.disconnect();
     };
-  }, [alwaysCompact, enabled]);
+  }, [alwaysCompact, compactOnNarrow, enabled, hidden]);
 
   useLayoutEffect(() => {
     const composer = box.current;
+    if (hidden) {
+      // Focus belongs to the next tab. Don't replay a blur animation when
+      // this one returns, or discard an explicitly expanded editor.
+      wantsExpansion.current = forceExpanded;
+      setExpanded(forceExpanded);
+      return;
+    }
     if (!compact || !composer) return;
     let inEffect = true;
     let deferredCollapse = false;
@@ -372,9 +405,9 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
         const strip = composer.querySelector<HTMLElement>('.cbar[data-mobile="true"] > .l');
         if (strip?.scrollLeft) strip.scrollLeft = 0;
       }
-      // The rim and controls move in dock-local coordinates, independent of
-      // the parent lift. Both directions can run alongside the keyboard.
-      if (!prefersReducedMotion()) {
+      // Skip the opening animation when a resize finds the editor already focused.
+      // Only user-driven focus changes start from a visible folded row.
+      if (!prefersReducedMotion() && !(inEffect && value && !forceExpanded)) {
         before.current = measureShape(composer);
       } else {
         before.current = null;
@@ -487,7 +520,7 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
       foldedRow.current = null;
       motion.current?.stop({ aborted: true });
     };
-  }, [compact, expandOnFocus, forceExpanded]);
+  }, [compact, expandOnFocus, forceExpanded, hidden]);
 
   useLayoutEffect(() => {
     const from = before.current;
@@ -854,5 +887,6 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
     surfaceAnim.oncancel = () => finish();
   }, [compact, expanded]);
 
-  return { box, compact, expanded };
+  const interruptMotion = useCallback(() => motion.current?.stop({ aborted: true }), []);
+  return { box, compact, expanded, interruptMotion };
 }

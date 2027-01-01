@@ -2,7 +2,6 @@ import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
 import { Suspense } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { BRAND_MARK_BRANCH_PATH } from "../brand-mark.ts";
 import { I18nProvider } from "../i18n.tsx";
 import { ErrorBoundary } from "./errors.tsx";
 import {
@@ -14,6 +13,7 @@ import {
   isChunkLoadError,
   lazyModule,
   recoverableLazy,
+  SurfacePending,
 } from "./lazy-chunk.tsx";
 
 function createMemoryStorage(): Pick<Storage, "getItem" | "setItem"> & { map: Map<string, string> } {
@@ -33,16 +33,48 @@ describe("lazy-chunk recovery & ErrorBoundary", () => {
     vi.restoreAllMocks();
   });
 
-  it("shows the Ramulus emblem only while a first visit is pending", async () => {
+  it("shows the launch mark on a first pane visit and skips feedback on a warm reopen", async () => {
     const Page = deferredSurface(async () => ({ default: () => <div>Ready</div> }));
-    const { container, findByText, getByRole } = render(<Page />);
-    expect(getByRole("progressbar")).toBeTruthy();
-    const mark = container.querySelector('.surface-pending > svg[aria-hidden="true"] .brand-emblem-shape');
-    expect(mark?.getAttribute("d")).toBe(BRAND_MARK_BRANCH_PATH);
-    expect(container.querySelector(".swr-bar")).toBeNull();
-    await findByText("Ready");
-    expect(container.querySelector(".surface-pending")).toBeNull();
+    const view = render(
+      <I18nProvider i18n={createI18n("en")}>
+        <Page />
+      </I18nProvider>,
+    );
+    expect(view.getByRole("progressbar", { name: "Loading…" })).toBeTruthy();
+    expect(view.container.querySelector('[data-variant="pane"] > .brand-emblem[aria-hidden="true"]')).toBeTruthy();
+    expect(view.container.querySelector(".loading-dots, .swr-bar")).toBeNull();
+    await view.findByText("Ready");
+    expect(view.container.querySelector(".surface-pending")).toBeNull();
+    view.unmount();
+    expect(render(<Page />).getByText("Ready")).toBeTruthy();
   });
+
+  it("keeps an inline wait within the control and exposes the localized progress label", () => {
+    const { container, getByRole } = render(
+      <I18nProvider i18n={createI18n("zh-CN")}>
+        <SurfacePending variant="inline" />
+      </I18nProvider>,
+    );
+    expect(getByRole("progressbar", { name: "加载中…" })).toBeTruthy();
+    expect(container.querySelectorAll('[data-variant="inline"] > .loading-dots > span')).toHaveLength(3);
+    expect(container.querySelector(".stage-empty, .pending-rows, .brand-emblem")).toBeNull();
+  });
+
+  it.each(["pane", "lines", "list", "sidebar", "inline", "value"] as const)(
+    "keeps a specific read label accessible without printing it in a %s",
+    (variant) => {
+      const i18n = createI18n("en");
+      const { container, getByRole } = render(
+        <I18nProvider i18n={i18n}>
+          <SurfacePending variant={variant} labelKey="file.loading" />
+        </I18nProvider>,
+      );
+      expect(getByRole("progressbar", { name: i18n.t("file.loading") })).toBeTruthy();
+      expect(container.textContent).toBe("");
+      expect(container.querySelector('.surface-pending > [aria-hidden="true"]')).toBeTruthy();
+      expect(Boolean(container.querySelector(".surface-pending-mark"))).toBe(variant === "pane");
+    },
+  );
 
   it("identifies dynamic-import / Vite preload chunk errors across browsers without matching regular errors", () => {
     expect(

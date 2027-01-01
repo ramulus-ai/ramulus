@@ -4,12 +4,13 @@ import { createAcpAdapter, geminiConfig, opencodeConfig } from "./acp.ts";
 import { additionalAcpAgents } from "./acp-agents.ts";
 import { createClaudeAdapter } from "./claude.ts";
 import { createCodexAdapter } from "./codex.ts";
+import { captureInstallationDirs } from "./internal/process.ts";
 import { createPiAdapter } from "./pi.ts";
 import type { AdapterOptions } from "./types.ts";
 
 /** External Agents in the canonical order shown in the executor picker. */
 export function createAgentAdapters(options: Partial<AdapterOptions> = {}): AgentAdapter[] {
-  const resolved = { ...options, env: options.env ?? process.env };
+  const resolved = captureInstallationDirs({ ...options, env: options.env ?? process.env });
   return sortByExecutorOrder([
     createCodexAdapter(resolved),
     createClaudeAdapter(resolved),
@@ -52,13 +53,15 @@ export {
 } from "./distribution.ts";
 export type { FakeAdapter, FakeForkOptions, FakeScript, FakeSession, FakeStep, FakeTurn } from "./fake.ts";
 export { createFakeAdapter, fakeText } from "./fake.ts";
-export { AGY_API_KEY_MODE_ENV, miniMaxConfigDir } from "./internal/acp-discovery.ts";
+export { AGY_API_KEY_MODE_ENV, agyHome, miniMaxConfigDir, parseAgyDirArgs } from "./internal/acp-discovery.ts";
 export {
+  fetchMagpieCatalog,
   isAnonymousMagpieKey,
   MAGPIE_ACP_BINDING_ENV,
   MAGPIE_ACP_KEY_ENV,
   MAGPIE_ACP_URL_ENV,
   magpieProfileDirectory,
+  readMagpieModelIds,
   verifyLocalMagpieModels,
 } from "./internal/acp-magpie.ts";
 export {
@@ -99,6 +102,7 @@ export {
   binaryOverrideVar,
   findAgentBinary,
   invalidateBinaryCache,
+  prepareAgentSpawn,
   runCommand,
   setAgentSessionLauncher,
   withDiscoveryPriority,
@@ -125,6 +129,7 @@ export {
   stripScopeSuffix,
 } from "./internal/slash-commands.ts";
 export { renderSubagentFile, type SubagentSpec } from "./internal/subagents.ts";
+export { isWindowsLauncher, windowsCandidates, windowsDirectories, windowsEnv } from "./internal/windows-launch.ts";
 export {
   listManagedVersions,
   type ManagedReleaseRecord,

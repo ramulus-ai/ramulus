@@ -2,6 +2,16 @@
 
 [English](README.md)
 
+Nightly 插件预览用 `plugins.experimental` 标识实验性功能，仅可使用内置工具时显示 `plugins.builtinOnly`。`plugins.scriptsPaused` 用于脚本暂时不可用、可刷新重试的状态。原有的 Agent 插件包继续使用 `library.plugins.*`。
+
+[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · `team.*` 在 `device-messages.ts` 和 `zh-CN.ts` 中提供团队目录、Host 共享控制与对话署名文案。
+
+[受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 受信管理使用 `management.*` 消息键。简体中文维护独立文案，其他语言可逐项覆盖 `device-messages.ts` 中的英文默认文案。
+
+云端连接升级使用 `cloud-lifecycle-messages.ts` 和 `zh-CN.ts` 中的 `cloudLifecycle.*` 消息键。两种语言都应明确区分恢复操作。核对结果未知的授权、结束未签发的配对、重新发起配对需由用户分别决定。确认文案中应保留主机名称占位符。
+
+[视频工作室](../../docs/site/zh-CN/guides/video-studio.md) 使用 `studio.*` 消息键描述输入授权、人像恢复、时间线编辑、字幕、混音和导出。简体中文的控件和警告须与英文含义一致，尤其要区分录屏已保存时长和人像已确认时长。数量使用 ICU 复数规则，增益、时长、帧率和文件大小按当前语言格式化。其他语言的目录可覆盖共享的英文文案。
+
 面向 Ramulus 10 种全球主流语言（`zh-CN`、`zh-TW`、`en`、`ja`、`ko`、`es`、`fr`、`de`、`pt-BR`、`ru`）的语言协商、懒加载词库运行时、ICU MessageFormat 格式化、本地化纯格式化辅助函数以及静态国际化治理套件。基于 `i18next`、`i18next-icu` 与 `intl-messageformat` 构建。
 
 跨 Workbench、Desktop、Mobile、Web/H5、Host、Companion 与 CLI 的端到端国际化约定、语言选择器 UI/UX 规范、分文字 CJK 排版以及 10 语种核心产品词表，请参见 [国际化架构](../../docs/zh-CN/engineering/i18n.md)。

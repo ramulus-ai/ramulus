@@ -1,12 +1,20 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Command, CompanionRoutes } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { Command, CompanionRoutes, classifyApprovalRisk, companionFsWorkspaceId } from "@ramulus/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
 import { createControlledAdapter } from "../../testing/controlled-adapter.ts";
 import { executeCommand } from "../commands.ts";
+
+function deferredAck() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
 
 async function waitFor(pred: () => boolean, timeoutMs = 4000, label = "predicate"): Promise<void> {
   const deadline = Date.now() + timeoutMs;
@@ -177,6 +185,245 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     );
   });
 
+  it("retries immutable user uploads and publishes only root text into the original matter exactly once", async () => {
+    const { adapter, host, cmd } = await setup("artifact-retry");
+    const companionId = String((await cmd("companion.create", { name: "Mica" })).result?.companionId);
+    const matterId = String((await cmd("companion.matter.create", { companionId, title: "Notes" })).result?.matterId);
+    const upload = host.companion.attachments!;
+    const file = upload.create(companionFsWorkspaceId(companionId), {
+      kind: "file",
+      name: "sample.txt",
+      mime: "text/plain",
+      bytes: Buffer.from("a note"),
+    });
+    const sent = await cmd("companion.send", { companionId, text: "", matterId, attachments: [file] });
+    const turnId = String(sent.result?.turnId);
+    const first = await adapter.waitForSend(1);
+    first.emit({ type: "error", code: "rate_limited", message: "429", retryable: true });
+    await waitFor(() => host.repo.companionTurn(turnId)?.status === "failed");
+    const page = () => host.repo.companionMessages(companionId, { matterId, limit: 20 }).messages;
+    expect(page().map((message) => message.role)).toEqual(["user", "system"]);
+    rmSync(upload.get(file.id)!.filePath);
+    const publish = vi.spyOn(host.companion.triggers, "handleMessagePublished").mockResolvedValue(undefined);
+    const retry = await cmd("companion.turn.retry", { companionId, turnId });
+    const second = await adapter.waitForSend(2);
+    const files = second.sent[0]?.attachments;
+    expect(files).toMatchObject([{ name: file.name, kind: file.kind, sha256: file.sha256 }]);
+    expect(readFileSync(files![0]!.filePath!, "utf8")).toBe("a note");
+    second.emit({ type: "text.delta", key: "answer", delta: "Root " });
+    second.emit({
+      type: "tool.started",
+      subagentId: "child",
+      callId: "lookup",
+      title: "Lookup",
+      toolKind: "read",
+      input: null,
+      locations: [],
+    });
+    second.emit({ type: "text.delta", key: "answer", subagentId: "child", delta: "child draft" });
+    second.emit({ type: "text.done", key: "child", subagentId: "child", text: "private result" });
+    second.emit({
+      type: "question.requested",
+      mode: "message",
+      requestId: "child-question",
+      subagentId: "child",
+      questions: [{ id: "q", header: null, prompt: "Internal?", multiSelect: false, allowOther: true, options: [] }],
+    });
+    second.emit({ type: "text.delta", key: "answer", delta: "response" });
+    second.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(String(retry.result?.turnId))?.status === "completed");
+    expect(page().at(-1)).toMatchObject({ role: "companion", text: "Root response", matterId });
+    expect(publish).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ messageId: page().at(-1)?.messageId }));
+    writeFileSync(files![0]!.filePath!, "b note");
+    expect(await cmd("companion.turn.retry", { companionId, turnId })).toMatchObject({
+      status: "rejected",
+      error: { code: "invalid_state" },
+    });
+    rmSync(files![0]!.filePath!);
+    expect((await cmd("companion.turn.retry", { companionId, turnId })).status).toBe("rejected");
+    expect(second.sent).toHaveLength(1);
+  });
+
+  it("keeps an unacknowledged approval pending and relays typed confirmations only after a human decision", async () => {
+    const { adapter, host, cmd } = await setup("permission-delivery");
+    const companionId = String((await cmd("companion.create", { name: "Iris" })).result?.companionId);
+    await cmd("companion.configure", { companionId, patch: { permissionMode: "ask" } });
+    const sent = await cmd("companion.send", { companionId, text: "Confirm" });
+    const turnId = String(sent.result?.turnId);
+    const session = await adapter.waitForSend(1);
+    const pending = () => host.companion.dispatcher.listPendingPermissions(companionId);
+    const answer = (requestId: string, decision: string) =>
+      cmd("companion.permission.answer", { companionId, turnId, requestId, decision });
+    const gateway = vi.spyOn(session, "answer").mockRejectedValueOnce(new Error("adapter unavailable"));
+    session.emit({
+      type: "permission.requested",
+      requestId: "write",
+      title: "Write",
+      detail: null,
+      toolCallId: null,
+      options: [
+        { id: "yes", kind: "allow_once", label: "Allow" },
+        { id: "no", kind: "reject_once", label: "Deny" },
+      ],
+    });
+    await waitFor(() => pending().length === 1);
+    expect((await answer("write", "deny")).status).toBe("rejected");
+    expect(pending()).toHaveLength(1);
+    const ack = deferredAck();
+    gateway.mockImplementationOnce(() => ack.promise);
+    const first = answer("write", "deny");
+    await waitFor(() => gateway.mock.calls.length === 2);
+    expect(pending()).toHaveLength(1);
+    expect((await answer("write", "allow")).status).toBe("rejected");
+    ack.resolve();
+    expect((await first).status).toBe("accepted");
+    expect(pending()).toHaveLength(0);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    for (const requestId of ["url", "form", "withdraw"]) {
+      session.emit({
+        type: "question.requested",
+        requestId,
+        skipPolicy: "request",
+        questions: [
+          {
+            id: "confirm",
+            prompt: "Check login",
+            header: null,
+            fieldKind: requestId === "form" ? "choice" : "url",
+            url: requestId === "form" ? null : "https://example.invalid/login",
+            required: true,
+            options: ["accept", "decline"].map((label) => ({ label, description: null })),
+            multiSelect: false,
+            allowOther: false,
+          },
+        ],
+      });
+      await waitFor(() => pending().length === 1);
+      expect(pending()[0]).toMatchObject({ requestId, confirmation: true, allowAlways: false });
+      expect(session.answers.some((entry) => entry.requestId === requestId)).toBe(false);
+      if (requestId === "withdraw") {
+        const delayed = deferredAck();
+        gateway.mockImplementationOnce(() => delayed.promise);
+        const calls = gateway.mock.calls.length;
+        const attempted = answer(requestId, "allow");
+        await waitFor(() => gateway.mock.calls.length > calls);
+        session.emit({ type: "request.cancelled", requestId });
+        await waitFor(() => pending().length === 0);
+        expect((await attempted).status).toBe("rejected");
+        delayed.resolve();
+        expect((await answer(requestId, "allow")).status).toBe("rejected");
+        continue;
+      }
+      expect((await answer(requestId, "allow_always")).status).toBe("rejected");
+      const accept = requestId === "url";
+      expect((await answer(requestId, accept ? "allow" : "deny")).status).toBe("accepted");
+      expect(session.answers.at(-1)).toEqual({
+        requestId,
+        answer: { kind: "question", answers: { confirm: [accept ? "accept" : "decline"] } },
+      });
+    }
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(turnId)?.status === "completed");
+  });
+
+  it("keeps Auto waiting for risk warnings and human input while allowing an ordinary read once", async () => {
+    const { adapter, host, cmd } = await setup("auto-risk");
+    const companionId = host.snapshot().primaryCompanionId!;
+    await cmd("companion.configure", { companionId, patch: { permissionMode: "auto" } });
+    const sent = await cmd("companion.send", { companionId, text: "Check the report" });
+    const turnId = sent.result!.turnId!;
+    const session = await adapter.waitForSend(1);
+    const pending = () => host.companion.dispatcher.listPendingPermissions(companionId);
+    const read = classifyApprovalRisk({ title: "Read", toolKind: "read", paths: ["report.md"] });
+    for (const requestId of ["warning", "fallback", "understated", "manual", "read"]) {
+      session.emit({
+        type: "permission.requested",
+        requestId,
+        title: requestId === "fallback" ? "Remove" : "Read",
+        detail: requestId === "fallback" || requestId === "understated" ? "rm -rf build" : null,
+        toolCallId: null,
+        riskView: requestId === "warning" ? { ...read, riskTier: "high_risk" } : requestId === "fallback" ? null : read,
+        options: [
+          { id: "once", kind: "allow_once", label: "Allow once", requiresUserInput: requestId === "manual" },
+          { id: "deny", kind: "reject_once", label: "Deny" },
+        ],
+      });
+    }
+    await waitFor(() => session.answers.some((answer) => answer.requestId === "read"));
+    expect(session.answers).toEqual([{ requestId: "read", answer: { kind: "permission", optionId: "once" } }]);
+    expect(pending()).toMatchObject([
+      { requestId: "warning", risk: { riskTier: "high_risk", targetPaths: ["report.md"] }, allowAlways: false },
+      { requestId: "fallback", risk: { riskTier: "high_risk" } },
+      { requestId: "understated", risk: { riskTier: "high_risk" } },
+      { requestId: "manual", confirmation: true },
+    ]);
+    for (const { requestId } of pending()) {
+      const answer = (decision: string) =>
+        cmd("companion.permission.answer", { companionId, turnId, requestId, decision });
+      expect((await answer("allow_always")).status).toBe("rejected");
+      const allow = requestId === "warning";
+      expect((await answer(allow ? "allow" : "deny")).status).toBe("accepted");
+      expect((await answer("allow")).status).toBe("rejected");
+      expect(session.answers.filter((a) => a.requestId === requestId)).toEqual([
+        { requestId, answer: { kind: "permission", optionId: allow ? "once" : "deny" } },
+      ]);
+    }
+    expect(host.repo.companion(companionId)?.permissionMode).toBe("auto");
+    session.emit({
+      type: "permission.requested",
+      requestId: "persistent",
+      title: "Read",
+      detail: null,
+      toolCallId: null,
+      options: [
+        { id: "always", kind: "allow_always", label: "Always allow" },
+        { id: "never", kind: "reject_always", label: "Always deny" },
+      ],
+    });
+    await waitFor(() => pending()[0]?.requestId === "persistent");
+    for (const decision of ["allow", "deny"]) {
+      expect(
+        (await cmd("companion.permission.answer", { companionId, turnId, requestId: "persistent", decision })).status,
+      ).toBe("rejected");
+    }
+    expect(session.answers.some((entry) => entry.requestId === "persistent")).toBe(false);
+    session.emit({ type: "request.cancelled", requestId: "persistent" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it("leaves native user confirmations pending even when Full access covers tool requests", async () => {
+    const { adapter, app, operatorHeaders, cmd } = await setup("manual-input");
+    const created = await cmd("companion.create", { name: "Kuro", isPrimary: true });
+    const companionId = String(created.result?.companionId);
+    await cmd("companion.configure", { companionId, patch: { permissionMode: "full" } });
+    const sent = await cmd("companion.send", { companionId, text: "Check the connection" });
+    const session = await adapter.waitForSend(1, 1);
+    for (const id of ["login", "tool"]) {
+      session.emit({
+        type: "permission.requested",
+        requestId: id,
+        title: id,
+        detail: null,
+        toolCallId: null,
+        options: [
+          { id: "accept", kind: "allow_once", label: "Accept", requiresUserInput: id === "login" },
+          { id: "deny", kind: "reject_once", label: "Deny" },
+        ],
+      });
+    }
+    await waitFor(() => session.answers.some((a) => a.requestId === "tool"));
+    expect(session.answers.some((a) => a.requestId === "login")).toBe(false);
+    const pending = await app.request(CompanionRoutes.companionPermissions(companionId), { headers: operatorHeaders });
+    expect(await pending.json()).toMatchObject([{ requestId: "login" }]);
+    await cmd("companion.permission.answer", {
+      companionId,
+      turnId: sent.result?.turnId,
+      requestId: "login",
+      decision: "deny",
+    });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
   it("handles native permission.requested -> human companion.permission.answer (rejecting Companion tokens) and non-deadlocking question.requested", async () => {
     const { adapter, host, app, agentApp, operatorHeaders, cmd } = await setup("permissions");
     const created = await cmd("companion.create", { name: "Kuro", isPrimary: true });
@@ -269,6 +516,119 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     await waitFor(() => host.repo.companionTurn(turnId)?.status === "completed", 3000, "turn completed");
   });
 
+  it("retires both starting and streaming Main sessions on reset without restoring a late reference", async () => {
+    const { adapter, host, cmd } = await setup("reset-race");
+    const companionId = String((await cmd("companion.create", { name: "Aster" })).result?.companionId);
+    const start = adapter.start.bind(adapter);
+    const gate = deferredAck();
+    vi.spyOn(adapter, "start").mockImplementationOnce(async (opts) => {
+      const session = await start(opts);
+      await gate.promise;
+      return session;
+    });
+    const send = async () => String((await cmd("companion.send", { companionId, text: "Next" })).result?.turnId);
+    const reset = async (turnId: string) => {
+      expect((await cmd("companion.session.reset", { companionId })).status).toBe("accepted");
+      await waitFor(() => host.repo.companionTurn(turnId)?.status === "cancelled");
+      expect(host.repo.companion(companionId)?.nativeRef).toBeNull();
+    };
+    const pending = await send();
+    await waitFor(() => adapter.sessions.length === 1);
+    try {
+      await reset(pending);
+    } finally {
+      gate.resolve();
+    }
+    await waitFor(() => adapter.sessions[0]?.closed === true);
+    expect(adapter.sessions[0]?.sent).toHaveLength(0);
+    const running = await send();
+    const stream = await adapter.waitForSend(2);
+    stream.emit({ type: "session.ref", ref: { executor: "claude", nativeId: "delayed-ref" } });
+    await waitFor(() => host.repo.companion(companionId)?.nativeRef?.nativeId === "delayed-ref");
+    await reset(running);
+    const after = await send();
+    const fresh = await adapter.waitForSend(3);
+    expect(fresh.resumedFrom).toBeNull();
+    fresh.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(after)?.status === "completed");
+    expect(host.repo.companionTurn(after)?.sessionContinuity).toBe("fresh");
+  });
+
+  it("refreshes private guidance after a concurrent edit and only acknowledges Main's own writes", async () => {
+    const { adapter, host, cmd, agentApp } = await setup("concurrent-memory");
+    const companionId = String((await cmd("companion.create", { name: "Sage" })).result?.companionId);
+    const write = (value: string) =>
+      cmd("companion.memory.write", { companionId, tier: "hot", content: `# Memory\n\n${value}` });
+    const send = async () => String((await cmd("companion.send", { companionId, text: "Continue" })).result?.turnId);
+    await write("original marker");
+    const first = await send();
+    const session = await adapter.waitForSend(1);
+    const lib = session.options.library!;
+    expect(lib.promptContextRefreshPending).toBe(true);
+    expect(lib.instructions).toContain("original marker");
+    await write("changed externally");
+    const done = async (turnId: string) => {
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await waitFor(() => host.repo.companionTurn(turnId)?.status === "completed");
+    };
+    await done(first);
+    const second = await send();
+    await adapter.waitForSend(1, 2);
+    expect(session.sent.at(-1)?.text).toContain("Memory updated since last turn: MEMORY.md");
+    expect(lib.l0Bootstrap).toContain("changed externally");
+    expect(lib.l0Bootstrap).not.toContain("original marker");
+    const result = await agentApp.request("/api/commands", {
+      method: "POST",
+      headers: {
+        authorization: `Ramulus-Agent ${session.options.env?.RAMULUS_AGENT_TOKEN}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        type: "companion.memory.write",
+        commandId: "companion-own-write",
+        companionId,
+        tier: "hot",
+        content: "# Memory\n\nwritten here",
+      }),
+    });
+    expect(await result.json()).toMatchObject({ status: "accepted" });
+    await done(second);
+    const third = await send();
+    await adapter.waitForSend(1, 3);
+    expect(session.sent.at(-1)?.text).not.toContain("Memory updated");
+    expect(lib.l0Bootstrap).toContain("written here");
+    await done(third);
+  });
+
+  it("settles a queued Worker when archived so a restored Companion can start work again", async () => {
+    const { adapter, host, cmd } = await setup("worker-queue");
+    const a = host.repo.companions()[0]!.companionId;
+    const b = String((await cmd("companion.create", { name: "Bee" })).result?.companionId);
+    await cmd("companion.defaults.update", {
+      patch: { maxHostCompanionSlots: 2, reservedForegroundSlots: 1, maxConcurrentWorkersPerCompanion: 1 },
+    });
+    const start = (companionId: string) =>
+      cmd("companion.worker.start", { companionId, title: "Notes", brief: "Review" });
+    const first = await start(a);
+    await adapter.waitForSend(1);
+    const held = await start(b);
+    const workerId = String(held.result?.workerId);
+    expect(host.repo.companionWorker(workerId)?.status).toBe("queued");
+    for (const archived of [true, false])
+      expect((await cmd("companion.archive", { companionId: b, archived })).status).toBe("accepted");
+    expect(host.repo.companionWorker(workerId)).toMatchObject({ status: "stopped", endedAt: expect.any(Number) });
+    expect(host.repo.companionTurns(b)[0]).toMatchObject({
+      status: "cancelled",
+      endedAt: expect.any(Number),
+    });
+    await cmd("companion.worker.stop", { companionId: a, workerId: first.result?.workerId });
+    const fresh = await start(b);
+    expect(fresh.status).toBe("accepted");
+    await adapter.waitForSend(2);
+    await cmd("companion.worker.stop", { companionId: b, workerId: fresh.result?.workerId });
+    await waitFor(() => host.companion.dispatcher.getCapacityCounts().active === 0);
+  });
+
   it("resumes persisted nativeRef across idle/crash, supports companion.session.reset, and wires MCP library ONLY on standard Main sessions", async () => {
     const { adapter, host, cmd } = await setup("resume-mcp");
 
@@ -331,6 +691,143 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     s3.emit({ type: "turn.done", status: "completed", message: null });
   });
 
+  it("steers only the intended chat or matter and replays the original send receipt on reconnect", async () => {
+    const { adapter, host, cmd } = await setup("steer-target");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const trip = (await cmd("companion.matter.create", { companionId, title: "Travel" })).result!.matterId!;
+    const report = (await cmd("companion.matter.create", { companionId, title: "Weekly report" })).result!.matterId!;
+    const start = await cmd("companion.send", { companionId, text: "Trip", matterId: trip });
+    const session = await adapter.waitForSend(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    const target = { companionId, expectedTurnId: start.result!.turnId, mode: "steer" };
+    const otherOwner = (await cmd("companion.create", { name: "Other owner" })).result!.companionId!;
+    const foreign = (await cmd("companion.matter.create", { companionId: otherOwner, title: "Private" })).result!
+      .matterId!;
+    expect(await cmd("companion.send", { ...target, text: "Wrong owner", matterId: foreign })).toMatchObject({
+      status: "rejected",
+      error: { code: "not_found" },
+    });
+    const follow = { ...target, commandId: "trip-follow-up", text: "By train", matterId: trip };
+    const same = await cmd("companion.send", follow);
+    expect(same.result).toMatchObject({ turnId: target.expectedTurnId, queued: "false" });
+    expect(await cmd("companion.send", follow)).toEqual(same);
+    const other = { ...target, commandId: "report-follow-up", text: "Report", matterId: report };
+    const queued = await cmd("companion.send", other);
+    expect(queued.result?.queued).toBe("true");
+    expect(queued.result?.turnId).not.toBe(target.expectedTurnId);
+    expect(host.repo.companionMessage(queued.result!.messageId!)).toMatchObject({
+      matterId: report,
+      turnId: queued.result!.turnId,
+    });
+    const main = await cmd("companion.send", { companionId, text: "Main", mode: "steer" });
+    expect(main.result?.queued).toBe("true");
+    expect(session.steered.map((s) => s.text)).toEqual(["By train"]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 3);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(await cmd("companion.send", other)).toEqual(queued);
+    const stale = await cmd("companion.send", { ...target, text: "Late", matterId: report });
+    expect(stale.result?.queued).toBe("true");
+    expect(session.steered).toHaveLength(1);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 4);
+    await new Promise((resolve) => setImmediate(resolve));
+    const mainFollow = await cmd("companion.send", { companionId, text: "Also", mode: "steer" });
+    expect(mainFollow.result).toMatchObject({ turnId: main.result!.turnId, queued: "false" });
+    expect(session.steered.map((s) => s.text)).toEqual(["By train", "Also"]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 6);
+    expect(session.sent.map((s) => s.text)).toEqual(["Trip", "By train", "Report", "Main", "Also", "Late"]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(stale.result!.turnId!)?.status === "completed");
+  });
+
+  it("never reroutes an acknowledged follow-up if the active turn changed during the native call", async () => {
+    const { adapter, host, cmd } = await setup("late-steer");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const first = await cmd("companion.send", { companionId, text: "First" });
+    const session = await adapter.waitForSend(1);
+    await new Promise((resolve) => setImmediate(resolve));
+    const ack = deferredAck();
+    const steer = vi.spyOn(session, "steer").mockImplementationOnce(() => ack.promise);
+    const input = {
+      commandId: "late-steer-ack",
+      companionId,
+      text: "Adjust",
+      mode: "steer",
+      expectedTurnId: first.result!.turnId,
+    };
+    const pending = cmd("companion.send", input);
+    await waitFor(() => steer.mock.calls.length === 1);
+    await cmd("companion.send", { companionId, text: "Second" });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 2);
+    ack.resolve();
+    expect((await pending).error?.code).toBe("outcome_unknown");
+    expect((await cmd("companion.send", input)).error?.code).toBe("outcome_unknown");
+    expect(steer).toHaveBeenCalledTimes(1);
+    expect(host.repo.companionTurns(companionId)).toHaveLength(2);
+    expect(
+      host.repo
+        .companionMessages(companionId)
+        .messages.filter((m) => m.role === "user")
+        .map((m) => m.text),
+    ).toEqual(["First", "Second"]);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it("rejects withdrawal during native startup while the durable turn still looks queued", async () => {
+    const { adapter, host, cmd } = await setup("withdraw-start");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const ready = deferredAck();
+    const start = adapter.start.bind(adapter);
+    const opening = vi.spyOn(adapter, "start").mockImplementationOnce(async (opts) => {
+      await ready.promise;
+      return start(opts);
+    });
+    const sent = await cmd("companion.send", { companionId, text: "Start" });
+    const turnId = sent.result!.turnId!;
+    try {
+      await waitFor(() => opening.mock.calls.length > 0);
+      expect(host.repo.companionTurn(turnId)?.status).toBe("queued");
+      expect(await cmd("companion.turn.cancel", { companionId, turnId, withdrawMessage: true })).toMatchObject({
+        status: "rejected",
+        result: { turnId, status: "running" },
+      });
+      expect(host.repo.companionMessage(sent.result!.messageId!)?.text).toBe("Start");
+    } finally {
+      ready.resolve();
+    }
+    const session = await adapter.waitForSend(1);
+    expect(session.cancels).toBe(0);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+  });
+
+  it("never turns a late withdrawal into a stop or deletes the original message of a queued retry", async () => {
+    const { adapter, host, cmd } = await setup("withdraw-late");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const first = await cmd("companion.send", { companionId, text: "Start" });
+    const session = await adapter.waitForSend(1);
+    const next = await cmd("companion.send", { companionId, text: "Next" });
+    const withdraw = (turnId: string) => cmd("companion.turn.cancel", { companionId, turnId, withdrawMessage: true });
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 2);
+    const runningId = next.result!.turnId!;
+    expect(await withdraw(runningId)).toMatchObject({ status: "rejected", result: { status: "running" } });
+    expect(session.cancels).toBe(0);
+    expect(host.repo.companionTurn(runningId)?.status).toBe("running");
+    const retry = await cmd("companion.turn.retry", { companionId, turnId: first.result!.turnId });
+    expect((await withdraw(retry.result!.turnId!)).status).toBe("rejected");
+    expect(host.repo.companionMessage(first.result!.messageId!)?.text).toBe("Start");
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await adapter.waitForSend(1, 3);
+    expect(await withdraw(runningId)).toMatchObject({ status: "rejected", result: { status: "completed" } });
+    expect(host.repo.companionMessage(next.result!.messageId!)?.text).toBe("Next");
+    expect(session.cancels).toBe(0);
+    await cmd("companion.turn.cancel", { companionId, turnId: retry.result!.turnId });
+    expect(session.cancels).toBe(1);
+  });
+
   it("supports queued message withdrawal and retrying failed turns with structured failureCode", async () => {
     const { adapter, host, cmd } = await setup("withdraw-retry");
     const created = await cmd("companion.create", { name: "Sora", isPrimary: true });
@@ -347,7 +844,10 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     const msg2Id = String(r2.result?.messageId ?? "");
 
     // Cancel queued turn 2 with withdrawMessage=true -> removes public message!
-    await cmd("companion.turn.cancel", { companionId, turnId: turn2Id, withdrawMessage: true });
+    expect(await cmd("companion.turn.cancel", { companionId, turnId: turn2Id, withdrawMessage: true })).toMatchObject({
+      status: "accepted",
+      result: { turnId: turn2Id, withdrawn: "true", status: "cancelled" },
+    });
     const msgsAfterWithdraw = host.repo.companionMessages(companionId, { limit: 20 }).messages;
     expect(msgsAfterWithdraw.some((m) => m.messageId === msg2Id)).toBe(false);
 
@@ -765,6 +1265,80 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
     expect(host.repo.companion(companionId)?.nativeSessionState).toBe("dormant");
   });
 
+  it("requires the same operator's check before repeating an unknown action and admits only one successor", async () => {
+    const { adapter, host, cmd } = await setup("unknown-retry");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const sent = await cmd("companion.send", { companionId, text: "Send the report" });
+    const target = { companionId, turnId: sent.result!.turnId! };
+    const session = await adapter.waitForSend(1);
+    session.emit({ type: "error", code: "transport_lost", message: "Receipt lost", retryable: true });
+    await waitFor(() => host.repo.companionTurn(target.turnId)?.status === "unknown");
+    expect((await cmd("companion.turn.retry", target)).status).toBe("rejected");
+    const cancelled = await cmd("companion.turn.cancel", target);
+    expect(cancelled).toMatchObject({ status: "accepted", result: { turnId: target.turnId, status: "unknown" } });
+    expect((await cmd("companion.turn.retry", { ...target, confirmedCheckId: cancelled.commandId })).status).toBe(
+      "rejected",
+    );
+    const checked = await cmd("companion.turn.check", target);
+    expect(checked.result).toMatchObject({ status: "unknown", checkedCompanionId: companionId });
+    expect(host.repo.companionTurn(target.turnId)?.status).toBe("unknown");
+    const confirmed = { ...target, confirmedCheckId: checked.commandId };
+    const otherActor = await executeCommand(
+      { ...host, authority: { id: "device-b", workspaceIds: [], capabilities: ["operate"] } },
+      Command.parse({ type: "companion.turn.retry", commandId: "other-operator", ...confirmed }),
+    );
+    expect(otherActor.status).toBe("rejected");
+    expect((await cmd("companion.turn.retry", { ...target, confirmedCheckId: sent.commandId })).status).toBe(
+      "rejected",
+    );
+    expect(host.repo.companionTurns(companionId)).toHaveLength(1);
+    const [first, second] = await Promise.all([
+      cmd("companion.turn.retry", confirmed),
+      cmd("companion.turn.retry", confirmed),
+    ]);
+    expect([first.status, second.status].sort()).toEqual(["accepted", "rejected"]);
+    const retry = first.status === "accepted" ? first : second;
+    expect((await cmd("companion.turn.check", target)).result?.retryTurnId).toBe(retry.result!.turnId);
+    const retried = await adapter.waitForSend(2);
+    expect(retried.sent.map((input) => input.text)).toEqual(["Send the report"]);
+    retried.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(retry.result!.turnId!)?.status === "completed");
+    expect((await cmd("companion.turn.retry", confirmed)).status).toBe("rejected");
+    expect(host.repo.companionTurns(companionId)).toHaveLength(2);
+  });
+
+  it("keeps progress inconclusive and rechecks for a late reply before retry", async () => {
+    const { adapter, host, cmd } = await setup("late-reply");
+    const companionId = host.snapshot().primaryCompanionId!;
+    const sent = await cmd("companion.send", { companionId, text: "Report" });
+    const turnId = sent.result!.turnId!;
+    const session = await adapter.waitForSend(1);
+    session.emit({ type: "error", code: "transport_lost", message: "Receipt lost", retryable: true });
+    await waitFor(() => host.repo.companionTurn(turnId)?.status === "unknown");
+    const msg = host.repo.companionMessage(sent.result!.messageId!)!;
+    const publish = (intent: "progress" | "answer") =>
+      host.repo.write(() =>
+        host.repo.saveCompanionMessage({
+          ...msg,
+          seq: host.repo.nextCompanionMessageSeq(companionId),
+          messageId: `reply-${intent}`,
+          role: "companion",
+          intent,
+          text: intent,
+          clientCommandId: null,
+        }),
+      );
+    publish("progress");
+    const check = await cmd("companion.turn.check", { companionId, turnId });
+    expect(check.result?.status).toBe("unknown");
+    publish("answer");
+    const late = await cmd("companion.turn.retry", { companionId, turnId, confirmedCheckId: check.commandId });
+    expect(late.status).toBe("rejected");
+    expect((await cmd("companion.turn.check", { companionId, turnId })).result?.status).toBe("completed");
+    expect(host.repo.companionTurn(turnId)).toMatchObject({ status: "completed", error: null, failureCode: null });
+    expect(host.repo.companionTurns(companionId)).toHaveLength(1);
+  });
+
   it("recovers stale Companion nativeSessionState, orphaned turns, and orphaned workers on Host restart", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ramulus-companion-parity-restart-recover-"));
     cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
@@ -916,7 +1490,7 @@ describe("Companion Mode Ramulbot parity & experience overhaul (Host E2E)", () =
         turnId: "cturn-orphaned-1",
       }),
     );
-    expect(checked.result?.status).toBe("failed");
-    expect(host2.repo.companionTurn("cturn-orphaned-1")?.status).toBe("failed");
+    expect(checked.result?.status).toBe("unknown");
+    expect(host2.repo.companionTurn("cturn-orphaned-1")?.status).toBe("unknown");
   });
 });

@@ -29,5 +29,5 @@ jobs:
           name: ci-mobile-bundle
           path: apps/mobile/dist
       - run: pnpm accept:mobile build --platform android --skip-web-build
-      - run: node scripts/verify-package.mjs android/app/build/outputs/apk/debug/*.apk
+      - run: node scripts/verify-package.mjs --store-apk android/app/build/outputs/apk/debug/*.apk
         working-directory: apps/mobile

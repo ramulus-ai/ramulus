@@ -20,12 +20,14 @@ import { ComputerHandoffState, ComputerSessionState } from "./computer.ts";
 import { RoutingSource } from "./library-ops.ts";
 import {
   CarriedContextBundle,
+  EffortDelivery,
   ExecutorId,
   ExecutorSwitchMeta,
   ForkFallbackReason,
   ForkMode,
   Id,
   NativeRef,
+  RuntimeModel,
   TurnUsage,
 } from "./model.ts";
 import { AssignmentStatus, ReportArtifact, ReportFinding, WorktreeDeliverable } from "./orchestration.ts";
@@ -46,7 +48,34 @@ export const TurnRetryNotice = z.object({
 });
 export type TurnRetryNotice = z.infer<typeof TurnRetryNotice>;
 
+export const TurnAccountAttempt = z.object({
+  /** False while opening the session. Only an attempted delivery can extend account history. */
+  submitted: z.boolean().optional(),
+  source: z.enum(["conversation", "workspace", "project", "executor_default", "native"]),
+  route: z.enum(["isolated_profile", "host_credential", "native_account", "native_default", "gateway"]),
+  reference: Id.nullable(),
+  revision: Id.nullable(),
+  poolId: Id.nullable(),
+  memberId: Id.nullable(),
+  subject: z.string(),
+  billing: z.enum(["subscription", "metered", "unknown"]),
+  at: z.number().int(),
+  outcome: z.enum(["attempted", "accepted", "completed", "failed", "interrupted", "unknown"]),
+  reason: z.enum(["rate_limited", "billing_required", "auth_required"]).optional(),
+});
+export type TurnAccountAttempt = z.infer<typeof TurnAccountAttempt>;
+
 export const Turn = z.object({
+  accountAttempts: z.array(TurnAccountAttempt).optional(),
+  poolRecovery: z
+    .object({
+      poolId: Id,
+      poolRevision: z.string().nullable(),
+      memberId: Id,
+      memberRevision: z.string().nullable(),
+      triedMemberIds: z.array(Id).max(10),
+    })
+    .optional(),
   id: Id,
   agentId: Id,
   /** 1-based position within the Agent's conversation. */
@@ -61,6 +90,8 @@ export const Turn = z.object({
   usage: TurnUsage.nullable().optional(),
   /** Executor that ran this turn (preserved across mid-conversation executor switches). */
   executor: ExecutorId.nullable().optional(),
+  runtimeModel: RuntimeModel.optional(),
+  effortDelivery: EffortDelivery.optional(),
   /** Model configured/reported for this turn. */
   model: z.string().nullable().optional(),
   /** Native turn identifier captured from the runtime (e.g. Codex `turn.id`, Claude `assistant.uuid`). */
@@ -124,6 +155,27 @@ export const Item = z.discriminatedUnion("kind", [
   z.object({
     ...base,
     kind: z.literal("follow_up"),
+    /** Host-generated notifications can be coalesced until the operator edits the message. */
+    delegationUpdates: z
+      .array(
+        z.object({ assignmentId: Id, status: AssignmentStatus, reportId: Id.nullable(), questionId: Id.optional() }),
+      )
+      .optional(),
+    /** A blocking answer must reach the worker before its assignment can finish implicitly. */
+    replyToQuestionId: Id.optional(),
+    /** Host-captured handoff evidence. Revalidate against live records at delivery. */
+    accountProvenance: z
+      .object({
+        sources: z
+          .array(z.object({ agentId: Id, throughTurnId: Id, evidence: Id }))
+          .min(1)
+          .max(3),
+        callerAgentId: Id.nullable(),
+        requiresGrant: z.literal(true).optional(),
+        targetStamp: Id,
+        questionId: Id.optional(),
+      })
+      .optional(),
     /** Optional queue action kind; defaults to ordinary user message when omitted. */
     action: z.enum(["message", "compact"]).optional(),
     text: z.string(),
@@ -230,7 +282,13 @@ export const Item = z.discriminatedUnion("kind", [
     nativeCode: z.string().nullable().optional(),
     retryAfterSec: z.number().int().nonnegative().nullable().optional(),
   }),
-  z.object({ ...base, kind: z.literal("note"), text: z.string() }),
+  z.object({
+    ...base,
+    kind: z.literal("note"),
+    text: z.string(),
+    /** A confirmed native goal control. Older clients can display the plain note text. */
+    goalEvent: z.enum(["started", "paused", "resumed"]).optional(),
+  }),
   z.object({
     ...base,
     kind: z.literal("delegation"),

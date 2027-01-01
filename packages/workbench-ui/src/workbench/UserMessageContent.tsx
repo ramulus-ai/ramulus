@@ -51,6 +51,7 @@ import { ProtocolEnvelopeBlock } from "./rich/ProtocolEnvelopeBlock.tsx";
 import { RichTable } from "./rich/RichTable.tsx";
 import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
+import { useMessageFold } from "./use-thread-open.ts";
 
 const MENTION_START = "\uE010";
 const MENTION_END = "\uE011";
@@ -601,10 +602,9 @@ export const UserMessageContent = memo(function UserMessageContent({
   const rootRef = useRef<HTMLDivElement>(null);
   const clipRef = useRef<HTMLDivElement>(null);
   const foldAnimRef = useRef<Animation | null>(null);
-  const pendingFoldFromRef = useRef<{ height: number; collapsing: boolean } | null>(null);
   const prevRawModeRef = useRef(rawMode);
   const [modeChanged, setModeChanged] = useState(false);
-  const [expanded, setExpanded] = useState(false);
+  const [expanded = false, setExpanded] = useMessageFold("prompt");
 
   useEffect(() => {
     if (prevRawModeRef.current !== rawMode) {
@@ -687,66 +687,54 @@ export const UserMessageContent = memo(function UserMessageContent({
     };
   }, [collapsedMaxHeight, lineCount, mightOverflow, rawMode, text]);
 
-  // Interruptible WAAPI height transition + collapse scroll anchoring so expanding/collapsing feels fluid
-  // across desktop, tablet, and phone without ever losing scroll position or leaving stale inline styles.
+  // Read both endpoints before changing the clamp. Measuring the collapsed
+  // DOM first can shrink the scroll range and strand the reply above the dock.
   const toggleExpanded = useCallback(
     (next: boolean) => {
       const clip = clipRef.current;
-      if (clip && typeof clip.animate === "function" && !prefersReducedMotion()) {
-        const currentH = clip.getBoundingClientRect().height;
+      if (clip && typeof clip.animate === "function" && !prefersReducedMotion() && !forceExpanded) {
+        const fromHeight = clip.offsetHeight;
+        const toHeight = next
+          ? clip.scrollHeight
+          : Number.parseFloat(getComputedStyle(clip).getPropertyValue("--user-fold-max")) || collapsedMaxHeight;
         foldAnimRef.current?.cancel();
         foldAnimRef.current = null;
-        if (currentH > 0) {
-          pendingFoldFromRef.current = { height: currentH, collapsing: !next };
+        const delta = Math.abs(toHeight - fromHeight);
+        if (fromHeight > 0 && toHeight > 0 && delta >= 4) {
+          const duration = Math.round(Math.min(310, Math.max(190, 170 + Math.sqrt(delta) * 5.2)));
+          const anim = clip.animate(
+            [
+              { height: `${fromHeight}px`, maxHeight: "none", overflow: "hidden" },
+              { height: `${toHeight}px`, maxHeight: "none", overflow: "hidden" },
+            ],
+            { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
+          );
+          foldAnimRef.current = anim;
+          const clear = () => {
+            if (foldAnimRef.current === anim) foldAnimRef.current = null;
+          };
+          anim.onfinish = clear;
+          anim.oncancel = clear;
+
+          // The thread scroll controller tracks the fold before paint in both
+          // reading and follow modes. Only unmanaged views need a native scroll.
+          const root = rootRef.current;
+          const scroller = !next && root?.closest<HTMLElement>(".scroll, .companion-stream");
+          if (
+            root &&
+            scroller &&
+            !scroller.dataset.pin &&
+            root.getBoundingClientRect().top < scroller.getBoundingClientRect().top + 12
+          ) {
+            root.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          }
         }
       }
       if (shell) triggerHaptic(shell.platform, shell.ui, "selection");
       setExpanded(next);
     },
-    [shell],
+    [collapsedMaxHeight, forceExpanded, setExpanded, shell],
   );
-
-  // biome-ignore lint/correctness/useExhaustiveDependencies: trigger post-commit WAAPI fold/expand animation whenever expanded toggles
-  useLayoutEffect(() => {
-    const pending = pendingFoldFromRef.current;
-    pendingFoldFromRef.current = null;
-    const clip = clipRef.current;
-    if (!pending || !clip || typeof clip.animate !== "function" || prefersReducedMotion()) return;
-
-    const toHeight = clip.getBoundingClientRect().height;
-    const fromHeight = pending.height;
-    const delta = Math.abs(toHeight - fromHeight);
-    if (toHeight <= 0 || delta < 4) return;
-
-    const duration = Math.round(Math.min(310, Math.max(190, 170 + Math.sqrt(delta) * 5.2)));
-    const anim = clip.animate(
-      [
-        { height: `${fromHeight}px`, maxHeight: "none", overflow: "hidden" },
-        { height: `${toHeight}px`, maxHeight: "none", overflow: "hidden" },
-      ],
-      { duration, easing: "cubic-bezier(0.22, 1, 0.36, 1)" },
-    );
-    foldAnimRef.current = anim;
-    const clear = () => {
-      if (foldAnimRef.current === anim) foldAnimRef.current = null;
-    };
-    anim.onfinish = clear;
-    anim.oncancel = clear;
-
-    // When collapsing a tall message whose top scrolled above the visible thread viewport,
-    // keep the message bubble smoothly anchored in view.
-    if (pending.collapsing) {
-      const root = rootRef.current;
-      const scroller = root?.closest<HTMLElement>(".scroll, .companion-stream");
-      if (root && scroller) {
-        const rootRect = root.getBoundingClientRect();
-        const scrollerRect = scroller.getBoundingClientRect();
-        if (rootRect.top < scrollerRect.top + 12) {
-          root.scrollIntoView({ block: "nearest", behavior: "smooth" });
-        }
-      }
-    }
-  }, [expanded]);
 
   useEffect(
     () => () => {
@@ -941,13 +929,14 @@ export const UserMessageContent = memo(function UserMessageContent({
                 srcLinksKey: string,
                 keyPrefix = "",
               ) =>
-                srcBlocks.map(({ key: blockKey, token }) => {
+                srcBlocks.map(({ key: blockKey, token }, index) => {
                   const fullKey = keyPrefix ? `${keyPrefix}:${blockKey}` : blockKey;
                   if (token.type === "code") {
                     const codeTok = token as Tokens.Code;
                     return (
                       <div key={fullKey} className="md-block">
                         <CodeBlock
+                          foldKey={`${keyPrefix}:${index}`}
                           code={restoreMentionSentinelsAsRaw(codeTok.text, slots)}
                           lang={codeTok.lang ?? ""}
                           foldThreshold={USER_CODE_FOLD_THRESHOLD}

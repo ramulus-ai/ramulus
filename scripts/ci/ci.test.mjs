@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -139,10 +141,34 @@ test("affected consumers drive the build, sharding and smoke selections", () => 
 test("PR Windows guard selects windows-latest on platform-sensitive paths and both OSes on opt-in labels or workflow edits", () => {
   for (const file of [
     "packages/host-service/src/client.ts",
+    "packages/agents/src/internal/windows-launch.ts",
+    "packages/mcp-client/src/stdio.ts",
+    "apps/host/src/application/library/mcp-health.ts",
+    "apps/host/src/application/library/native-sync/config-text.ts",
+    "apps/host/src/runtime/cli-install.ts",
+    "apps/host/src/runtime/doctor.ts",
+    "apps/host/src/util/cli-shim.ts",
+    "packages/core/src/worktree.ts",
+    "packages/core/src/worktree-discovery.ts",
+    "apps/host/src/application/worktree.ts",
+    "apps/host/src/application/worktree-links.ts",
+    "apps/host/src/workspace/worktree.ts",
+    "apps/host/src/workspace/changes.ts",
+    "apps/host/src/workspace/files.ts",
+    "apps/host/src/workspace/terminal-osc.ts",
+    "apps/host/src/workspace/pty-holder-daemon.ts",
+    "apps/host/src/util/pty-spawn.ts",
+    "apps/host/src/util/pty-spawn.test.ts",
+    "apps/host/src/agents/profiles.ts",
+    "apps/host/src/application/agents/auth-service.ts",
+    "apps/host/src/runtime/manager.ts",
     "apps/cli/src/main.ts",
     "apps/desktop/src/main/bridge.ts",
     "apps/desktop/scripts/prepare-bundle.ts",
     "scripts/npm/launcher/update.mjs",
+    "scripts/ci/smoke-windows-cli.mjs",
+    "apps/host/src/agent-software-matrix.test.ts",
+    "packages/client/src/host-client.ts",
   ]) {
     const p = scope(file, "host");
     assert.equal(p.platformWindows, true, file);
@@ -393,6 +419,67 @@ test("nightly-gate enforces every selected check and classifies runner-capacity 
     { name: "ios / iOS Simulator launch", conclusion: "cancelled", url: "u/ios" },
   ]);
   assert.deepEqual(classified.codeFailures, [{ name: "Test host (1/3)", conclusion: "failure", url: "u/host" }]);
+  for (const patch of [{ runner_name: "assigned" }, { runner_id: undefined }, { steps: undefined }]) {
+    const job = { name: "Build web", conclusion: "cancelled", runner_id: 0, steps: [], ...patch };
+    assert.deepEqual(classifyFailedJobs([job]).infraCapacity, []);
+  }
+});
+
+test("bundle overruns warn in advisory mode, but missing builds always fail", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "ci-budget-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "app.css"), "x".repeat(BUNDLE_BUDGETS.web.maxCssBytes + 1));
+  const measure = (path, ...flags) =>
+    spawnSync(process.execPath, ["scripts/ci/bundle-sizes.mjs", "web", path, ...flags], {
+      encoding: "utf8",
+      env: { ...process.env, GITHUB_STEP_SUMMARY: "" },
+    });
+  const advisory = measure(dir);
+  assert.equal(advisory.status, 0);
+  assert.match(advisory.stderr, /::warning title=Bundle budget exceeded/);
+  const strict = measure(dir, "--enforce-budget");
+  assert.equal(strict.status, 1);
+  assert.match(strict.stderr, /::error title=Bundle budget exceeded/);
+  assert.equal(measure(join(dir, "missing")).status, 1);
+});
+
+test("Nightly collects both audits after setup even when npm fails and either failure blocks the gate", () => {
+  const { parse } = createRequire(new URL("../../apps/desktop/package.json", import.meta.url))("yaml");
+  const { jobs } = parse(readFileSync(new URL("../../.github/workflows/nightly.yml", import.meta.url), "utf8"));
+  const { steps } = jobs.security;
+  const setup = steps.find((step) => step.uses === "./.github/actions/setup");
+  const npm = steps.find((step) => step.run === "node scripts/ci/audit-npm.mjs");
+  const cargo = steps.find((step) => step.run === "node scripts/ci/audit-cargo.mjs");
+  assert.ok(steps.indexOf(setup) < steps.indexOf(npm) && steps.indexOf(npm) < steps.indexOf(cargo));
+  assert.equal(setup.id, "setup");
+  assert.equal(npm.if, undefined);
+  assert.equal(cargo.if, `\${{ !cancelled() && steps.setup.outcome == 'success' }}`);
+  for (const entry of [jobs.security, npm, cargo]) assert.equal(entry["continue-on-error"], undefined);
+  assert.ok(jobs.gate.needs.includes("security"));
+});
+
+test("Cargo lists only OSV fix versions for the affected crate across release lines", () => {
+  const ranges = [
+    {
+      type: "SEMVER",
+      events: [{ introduced: "0" }, { fixed: "5.19.1" }, { introduced: "6.0.0-0" }, { fixed: "6.9.0" }],
+    },
+    { type: "GIT", events: [{ fixed: "b".repeat(40) }] },
+    {
+      type: "ECOSYSTEM",
+      events: [{ fixed: "6.9.0" }, { last_affected: "4.0.0" }, { fixed: "1.0.0\n::warning::invalid" }],
+    },
+  ];
+  const affected = [
+    { package: { name: "example", ecosystem: "npm" }, ranges },
+    { package: { name: "example", ecosystem: "crates.io" }, ranges },
+    { package: { name: "other", ecosystem: "crates.io" }, ranges: [{ type: "SEMVER", events: [{ fixed: "2.0.0" }] }] },
+  ];
+  const detail = { id: "RUSTSEC-2026-0001", affected };
+  assert.deepEqual(classifyAdvisory(detail, "example").fixedVersions, ["5.19.1", "6.9.0"]);
+  assert.deepEqual(classifyAdvisory(detail, "other").fixedVersions, ["2.0.0"]);
+  assert.deepEqual(classifyAdvisory(detail, "missing").fixedVersions, []);
+  assert.deepEqual(classifyAdvisory({ affected: [affected[0]] }, "example").fixedVersions, []);
 });
 
 test("audit-cargo, audit-npm, bundle-sizes and timings produce clean summaries", async (t) => {
@@ -462,7 +549,13 @@ test("audit-cargo, audit-npm, bundle-sizes and timings produce clean summaries",
             id: "RUSTSEC-2026-0001",
             summary: "Real vuln",
             aliases: ["CVE-2026-0001"],
-            affected: [{ package: { name: "foo" }, database_specific: { informational: null } }],
+            affected: [
+              {
+                package: { name: "foo", ecosystem: "crates.io" },
+                database_specific: { informational: null },
+                ranges: [{ type: "SEMVER", events: [{ introduced: "0" }, { fixed: "1.0.1" }] }],
+              },
+            ],
           }),
         };
       }
@@ -494,6 +587,7 @@ test("audit-cargo, audit-npm, bundle-sizes and timings produce clean summaries",
   assert.equal(report.skipped.length, 1);
   assert.equal(report.skipped[0].id, "RUSTSEC-2026-9999");
   assert.match(formatCargoAuditSummary(report), /RUSTSEC-2026-0001/);
+  assert.match(formatCargoAuditSummary(report), /1\.0\.1/);
   assert.match(formatCargoAuditSummary(report), /Informational notices \(1\)/);
 
   const npmPayload = {
@@ -657,9 +751,15 @@ test("native jobs consume one shared mobile build and have no release credential
   assert.match(ios, /boot --platform ios --headless --timeout 6m --json/);
   assert.match(
     ios,
+    /timeout-minutes: 5\s+run: pnpm accept:mobile launch --platform ios --device "\$SIMULATOR_UDID" --timeout 4m/,
+  );
+  assert.match(
+    ios,
     /boot\.json" &\s+boot_pid=\$![\s\S]*accept:mobile build .* \|\| build_status=\$\?\s+wait "\$boot_pid"/,
   );
   assert.match(ios, /echo "device=\$device" >> "\$GITHUB_OUTPUT"\s+exit "\$build_status"/);
+  assert.ok(ios.includes('archs=$(xcrun lipo -archs "$app/App")'));
+  assert.ok(ios.includes('[[ "$archs" == "$(uname -m)" ]]'));
   assert.match(ios, /always\(\) && steps\.prepare\.outputs\.device != ''/);
   for (const command of ["install", "launch", "shutdown"]) {
     assert.ok(ios.includes(`accept:mobile ${command} --platform ios --device "$SIMULATOR_UDID"`));
@@ -675,6 +775,28 @@ test("native jobs consume one shared mobile build and have no release credential
       ),
     );
   }
+});
+
+test("only main PRs split advisory work out of the required jobs", () => {
+  const ci = readFileSync(".github/workflows/ci.yml", "utf8");
+  assert.match(ci, /advisory: \$\{\{ github\.event_name == 'pull_request' && github\.base_ref == 'main' \}\}/);
+  const job = (name) => ci.split(`\n  ${name}:\n`)[1].split(/\n {2}\w+:\n/)[0];
+  const advisory = job("advisory");
+  assert.match(advisory, /if: needs.plan.outputs.advisory == 'true'\s+name: PR advisory/);
+  assert.match(advisory, /continue-on-error: true/);
+  assert.match(advisory, /biome check --linter-enabled=false/);
+  assert.match(advisory, /lint:deadcode --files --exports --include subpaths/);
+  assert.match(advisory, /tabletAudit\s+run: \|.*accept-visual\.mjs/s);
+  assert.doesNotMatch(job("gate"), /advisory/);
+  const check = job("check");
+  assert.match(check, /if: needs.plan.outputs.advisory != 'true'\s+run: pnpm check:ci/);
+  assert.match(
+    check,
+    /biome lint --reporter=github \.\s+pnpm lint:arch\s+pnpm lint:deadcode --dependencies\s+pnpm check:licenses/,
+  );
+  assert.match(job("build"), /flags=\(--enforce-budget\)\s+if .*advisory.*== "true".*flags=\(\)/);
+  assert.match(job("smoke"), /advisory != 'true' && .*tabletAudit\s+run: node scripts\/accept-visual/);
+  for (const name of ["check", "build", "smoke"]) assert.doesNotMatch(job(name), /continue-on-error/);
 });
 
 test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and CodeQL enforce hardening contracts", () => {
@@ -712,6 +834,12 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
 
   const nightly = read("nightly");
   assert.match(nightly, /schedule:\s+- cron: "23 3,11,19 \* \* \*"/);
+  assert.match(nightly, /- cron: "7 6,14,22 \* \* \*"/);
+  assert.match(nightly, /- cron: "47 0,8,16 \* \* \*"/);
+  assert.match(
+    nightly,
+    /Record duplicate Nightly trigger\s+if: github.event_name == 'schedule' && fromJSON\(needs.plan.outputs.plan\).mode == 'duplicate'/,
+  );
   assert.match(nightly, /node scripts\/ci\/nightly-plan\.mjs/);
   assert.match(nightly, /node scripts\/ci\/audit-npm\.mjs/);
   assert.match(nightly, /node scripts\/ci\/audit-cargo\.mjs/);
@@ -743,10 +871,44 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   // Reusable platform workflow covers Windows and macOS native addons, migrations, and optional staging.
   const platform = read("ci-platform");
   assert.match(platform, /runs-on: windows-latest/);
+  assert.match(
+    platform,
+    /@ramulus\/agents test src\/internal\/windows-launch\.test\.ts src\/internal\/isolation-links\.test\.ts/,
+  );
+  assert.match(platform, /@ramulus\/mcp-client test src\/index\.test\.ts/);
+  assert.match(platform, /@ramulus\/host test src\/workspace\/windows-paths\.test\.ts/);
+  assert.match(platform, /native-sync\/windows-config\.test\.ts/);
+  assert.match(platform, /Windows temp directory/);
+  assert.match(platform, /Windows command cleanup/);
+  assert.match(platform, /cli-sessions\.test\.ts/);
+  assert.match(platform, /diagnoses an invalid explicit CODEX_HOME/);
+  assert.match(platform, /keeps unverified login separate/);
+  assert.match(platform, /ignores Windows login output/);
+  assert.match(platform, /Windows terminal creation recovery/);
+  assert.match(platform, /executors\.test\.ts -t 'Windows cold discovery'/);
+  assert.match(platform, /probe\.test\.ts -t 'bounded native discovery'/);
+  const terminalPattern = platform.match(/pty-spawn\.test\.ts [^\n]+ -t '([^']+)'/)?.[1];
+  assert.ok(terminalPattern);
+  for (const title of [
+    "Windows terminal worker pipe errors",
+    "Windows terminal workers after successive natural exits",
+    "closes the Windows terminal worker without a console enumeration race",
+  ]) {
+    assert.match(title, new RegExp(terminalPattern));
+  }
+  assert.match(platform, /makes managed MinGit\|terminal OSC 7/);
+  assert.match(platform, /agent-auth-vault-profiles\.test\.ts .*runs real node-pty/);
   assert.match(platform, /macos-runner:\s+if: inputs\.macos/);
   assert.match(platform, /pnpm install --frozen-lockfile --ignore-scripts/);
   assert.match(platform, /node scripts\/ci\/smoke-platform\.mjs/);
-  assert.match(platform, /src\/storage\/migrations\.test\.ts/);
+  const { parse } = createRequire(new URL("../../apps/desktop/package.json", import.meta.url))("yaml");
+  const { jobs } = parse(platform);
+  for (const os of ["windows", "macos"]) {
+    const step = jobs[os].steps.find((step) => step.run?.includes("src/storage/migrations.test.ts"));
+    assert.ok(step, os);
+    assert.match(step.run, /src\/main\.test\.ts\b/, os);
+    assert.match(step.run, /--maxWorkers=1\b/, os);
+  }
   assert.match(nightly, /--filter @ramulus\/web --filter @ramulus\/desktop --parallel build/);
   assert.match(nightly, /desktop-clients\.mjs stage-check/);
   assert.match(nightly, /name: regression-clients/);
@@ -772,7 +934,8 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   // Nightly alert tracks completed Nightly and Nightly Build runs, and checks out only trusted main.
   const alert = read("ci-nightly-alert");
   assert.match(alert, /workflows: \["Nightly", "Nightly Build"\]/);
-  assert.match(alert, /schedule:\s+- cron: "0 0,8,16 \* \* \*"/);
+  assert.match(alert, /- cron: "53 4,12,20 \* \* \*"/);
+  assert.match(alert, /concurrency:\s+group: nightly-ci-alert\s+queue: max/);
   assert.match(alert, /actions: write/);
   assert.match(
     alert,
@@ -785,6 +948,8 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(alertScript, /rerun-failed-jobs/);
   assert.match(alertScript, /MAX_AUTOMATIC_RECOVERY_ATTEMPTS = 3/);
   const nightlyBuild = read("nightly-build");
+  assert.match(nightlyBuild, /id: mode\s+if: steps.check.outputs.eligible == 'true'/);
+  assert.match(nightlyBuild, /retention:[\s\S]*needs.qualify.outputs.eligible == 'true'/);
   assert.match(
     nightlyBuild,
     /run-name: Nightly Build regression \$\{\{ inputs\.regression_id \|\| github\.event\.workflow_run\.id \}\}\.\$\{\{ inputs\.attempt \|\| github\.event\.workflow_run\.run_attempt \}\}/,

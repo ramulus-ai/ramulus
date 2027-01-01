@@ -582,7 +582,8 @@ export function extractHtmlHeadMeta(html: string, baseUrl: string): { title: str
   const linkRe = /<link\b[^>]*>/giu;
   for (const match of withoutComments.matchAll(linkRe)) {
     const tag = match[0];
-    if (!/\brel\s*=\s*["'][^"']*icon[^"']*["']/iu.test(tag)) continue;
+    const rel = /\brel\s*=\s*["']([^"']*)["']/iu.exec(tag)?.[1];
+    if (!rel || !/icon/iu.test(rel)) continue;
     const hrefMatch = /\bhref\s*=\s*["']([^"']+)["']/iu.exec(tag);
     const href = hrefMatch?.[1]?.trim();
     if (!href) continue;

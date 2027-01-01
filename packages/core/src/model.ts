@@ -54,16 +54,19 @@ export const AgentAuthOverride = z.discriminatedUnion("kind", [
   z.object({
     kind: z.literal("native_account"),
     accountId: z.string().min(1),
+    provider: z.string().min(1).optional(),
+    organizationId: z.string().nullable().optional(),
     workspaceAccountId: z.string().nullable().optional(),
   }),
-  z.object({ kind: z.literal("host_credential"), credentialId: Id }),
-  z.object({ kind: z.literal("isolated_profile"), profileId: Id }),
-  z.object({ kind: z.literal("account_pool"), poolId: Id }),
+  z.object({ kind: z.literal("host_credential"), credentialId: Id, expectedRevision: Id.nullable().optional() }),
+  z.object({ kind: z.literal("isolated_profile"), profileId: Id, expectedRevision: Id.nullable().optional() }),
+  z.object({ kind: z.literal("account_pool"), poolId: Id, expectedRevision: Id.nullable().optional() }),
 ]);
 export type AgentAuthOverride = z.infer<typeof AgentAuthOverride>;
 
 /** Per-conversation sticky pool member lease (decoupled from authBindingOverride so pool failover persists). */
 export const AgentPoolLease = z.object({
+  revision: Id.nullable().optional(),
   poolId: Id,
   memberId: z.string().min(1).max(80),
   /** Canonical auth target identity (e.g. "profile:<id>", "native_default", "cred:<id>"). */
@@ -228,6 +231,21 @@ export type AttentionKind = z.infer<typeof AttentionKind>;
 export const ExecutorId = z.string().min(1);
 export type ExecutorId = z.infer<typeof ExecutorId>;
 
+/** Observed from the native runtime, independent of the next-turn selection. */
+export const RuntimeModel = z.object({ model: z.string().trim().min(1), effort: z.string().nullable() });
+export type RuntimeModel = z.infer<typeof RuntimeModel>;
+
+/** Adapter setting for a prompt. Only the native session can supply a readback. */
+export const EffortSetting = z.object({
+  sent: z.string().min(1).nullable(),
+  reported: z.string().min(1).optional(),
+});
+export type EffortSetting = z.infer<typeof EffortSetting>;
+const EffortRequest = EffortSetting.extend({ requested: z.string().nullable() });
+/** Keep the initial request even after a setting is accepted for subsequent steps. */
+export const EffortDelivery = EffortRequest.extend({ update: EffortRequest.optional() });
+export type EffortDelivery = z.infer<typeof EffortDelivery>;
+
 /** Reference to an external Agent's native session. */
 export const NativeRef = z.object({ executor: ExecutorId, nativeId: z.string().min(1) });
 export type NativeRef = z.infer<typeof NativeRef>;
@@ -311,6 +329,7 @@ export const AgentNativeSession = z.object({
   nativeId: z.string().min(1),
   /** Optional auth target identity owning this native session (enables same-executor cross-account delta resume). */
   authTargetKey: z.string().min(1).max(160).nullable().optional(),
+  authRevision: Id.nullable().optional(),
   /** Latest real Turn index (1-based) already observed by this native session. */
   lastSyncedTurnIndex: z.number().int().nonnegative(),
   /** Latest real Turn ID associated with `lastSyncedTurnIndex`, when known. */
@@ -482,6 +501,29 @@ export const Agent = z.object({
   fast: z.boolean().optional(),
   permissionMode: PermissionMode,
   authBindingOverride: AgentAuthOverride.nullable().optional(),
+  accountHistory: z
+    .object({
+      executor: ExecutorId,
+      subject: Id,
+      organization: Id.nullable(),
+      lease: AgentPoolLease.nullable(),
+      reference: Id.nullable(),
+      revision: Id.nullable(),
+    })
+    .optional(),
+  /** Never reconstruct earlier context automatically after a deliberate fresh start. */
+  accountContextStart: z.number().int().positive().optional(),
+  accountTransfer: z
+    .object({
+      from: Id,
+      to: Id,
+      poolRevision: Id.nullable(),
+      commandId: Id.optional(),
+      toRevision: Id.nullable().optional(),
+      skipContext: z.boolean().optional(),
+    })
+    .nullable()
+    .optional(),
   /** Active sticky account-pool member lease owned by this conversation (protects Prompt Cache). */
   poolLease: AgentPoolLease.nullable().optional(),
   lastContextUsage: ContextUsageSummary.nullable().optional(),

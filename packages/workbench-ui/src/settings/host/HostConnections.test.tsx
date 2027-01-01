@@ -6,7 +6,7 @@ import {
   type HostSourceSummary,
   type InspectedInvitation,
 } from "@ramulus/client";
-import type { HostInvitation, HostMaintenanceCommand, HostMaintenanceStatus } from "@ramulus/core";
+import type { CloudBindingStatus, HostInvitation, HostMaintenanceCommand, HostMaintenanceStatus } from "@ramulus/core";
 import { createI18n, translate } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
@@ -14,9 +14,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../../fixtures/index.ts";
 import { HostProvider } from "../../host.tsx";
 import { I18nProvider } from "../../i18n.tsx";
-import { type WorkbenchPlatform, webPlatform } from "../../platform.ts";
+import { resetCloudAccountStateForTest } from "../../model/use-cloud-account.ts";
+import { type WebAppInstallState, type WorkbenchPlatform, webPlatform } from "../../platform.ts";
 import { createShellApi, type ShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
+import { buildDeviceEnvironment, DeviceEnvironmentContext } from "../../shell/environment.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
 import { createWorkbenchActions } from "../../workbench/actions.tsx";
@@ -33,7 +35,9 @@ import {
 
 afterEach(() => {
   cleanup();
+  resetCloudAccountStateForTest();
   vi.restoreAllMocks();
+  vi.useRealTimers();
 });
 
 const testI18n = createI18n("en");
@@ -191,57 +195,131 @@ function Harness({
 }
 
 describe("account access after binding", () => {
-  it.each(["relay", "lan", "recover"])("only applies the confirmed %s choice and remembers it", async (choice) => {
-    const client = createFixtureClient({ latencyMs: 0, script: false });
-    try {
-      await client.updateRemoteAccess!({ lanEnabled: false });
-      const provision = vi.fn(client.provisionRelay!);
-      const update = vi.fn(client.updateRemoteAccess!);
-      let api!: ShellApi;
-      render(
-        <Harness
-          onApi={(next) => {
-            api = next;
-          }}
-          clientPatch={{
-            getRemoteAccess: client.getRemoteAccess!,
-            provisionRelay: provision,
-            updateRemoteAccess: update,
-          }}
-        >
-          <div />
-        </Harness>,
-      );
-      await act(async () => {
-        expect(await maybePromptPostBindReachability(api)).toBe(true);
-      });
-      expect(provision).not.toHaveBeenCalled();
-      if (choice === "recover") {
-        provision.mockImplementationOnce(async (input) => {
-          const next = await client.provisionRelay!(input);
-          return { ...next, relay: { ...next.relay!, state: "error", connected: false } };
+  it.each(["relay", "lan", "recover", "lan-retry", "both"])(
+    "only applies the confirmed %s choice and remembers it",
+    async (choice) => {
+      const client = createFixtureClient({ latencyMs: 0, script: false, firstUseRemoteAccess: choice === "both" });
+      try {
+        if (choice !== "both") await client.updateRemoteAccess!({ lanEnabled: false });
+        const lan = choice.startsWith("lan");
+        const controlPlaneUrl = "https://example.invalid";
+        const user = {
+          id: "operator",
+          email: null,
+          emailVerified: false,
+          displayName: "Operator",
+          avatarUrl: null,
+          plan: "free" as const,
+          createdAt: 1,
+        };
+        const status: CloudBindingStatus = {
+          enabled: true,
+          bound: true,
+          user,
+          controlPlaneUrl,
+          binding: { revision: "review", accountId: user.id, hostId: "studio", dataEpoch: "epoch", controlPlaneUrl },
+          entitlements: null,
+          entitlementsValid: false,
+          entitlementsSource: "none",
+          boundAt: 1,
+          lastHeartbeatAt: 1,
+          lastError: null,
+        };
+        const refreshCloudAccount = vi.fn(async () => status);
+        if (choice === "lan-retry")
+          refreshCloudAccount.mockResolvedValueOnce({ ...status, heartbeatFailure: "network" });
+        const provision = vi.fn(client.provisionRelay!);
+        const update = vi.fn(client.updateRemoteAccess!);
+        let api!: ShellApi;
+        render(
+          <Harness
+            onApi={(next) => {
+              api = next;
+            }}
+            clientPatch={{
+              refreshCloudAccount,
+              listCloudAccountHosts: async () => [
+                {
+                  hostId: api.host.getState().host!.id,
+                  hostPublicKey: "test",
+                  name: "This Host",
+                  platform: "linux",
+                  version: "1",
+                  dataEpoch: "epoch",
+                  online: true,
+                  boundAt: 1,
+                  lastSeenAt: 1,
+                  relayEdge: null,
+                  routes: lan
+                    ? [{ kind: "lan", origin: "http://192.168.1.2:4317" }]
+                    : [
+                        {
+                          kind: "relay",
+                          origin: "wss://relay.ramulus.app",
+                          hostPublicKey: "key",
+                          accessToken: "token",
+                        },
+                      ],
+                },
+              ],
+              getRemoteAccess: client.getRemoteAccess!,
+              provisionRelay: provision,
+              updateRemoteAccess: update,
+            }}
+          >
+            <div />
+          </Harness>,
+        );
+        await act(async () => {
+          expect(await maybePromptPostBindReachability(api)).toBe(true);
         });
-      }
-      if (choice === "lan") fireEvent.click(await screen.findByText("Enable Local Network (LAN) only"));
-      fireEvent.click(await screen.findByText("Enable & finish"));
-      if (choice === "lan") {
-        await waitFor(() => expect(update).toHaveBeenCalledWith({ lanEnabled: true, declineRelaySetup: true }));
         expect(provision).not.toHaveBeenCalled();
-        await client.updateRemoteAccess!({ lanEnabled: false });
-      } else {
-        await waitFor(() => expect(provision).toHaveBeenCalledWith({ relayMode: "official", onlyIfPending: true }));
         if (choice === "recover") {
-          fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+          provision.mockImplementationOnce(async (input) => {
+            const next = await client.provisionRelay!(input);
+            return { ...next, relay: { ...next.relay!, state: "error", connected: false } };
+          });
+        }
+        await waitFor(() => expect(api.host.getState().host?.id).toBeTruthy());
+        status.binding!.hostId = api.host.getState().host!.id;
+        if (choice === "both") {
+          expect(
+            (await screen.findByRole("switch", { name: "Allow LAN connections" })).getAttribute("aria-checked"),
+          ).toBe("true");
+        }
+        if (lan) fireEvent.click(await screen.findByText("Enable Local Network (LAN) only"));
+        fireEvent.click(await screen.findByText("Enable & finish"));
+        if (lan) {
+          await waitFor(() => expect(update).toHaveBeenCalledWith({ lanEnabled: true, declineRelaySetup: true }));
+          expect(provision).not.toHaveBeenCalled();
+          if (choice === "lan-retry") {
+            expect(screen.queryByText("Local Network (LAN) enabled")).toBeNull();
+            fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
+          }
+          expect(await screen.findByText("Local Network (LAN) enabled")).toBeTruthy();
+          expect(update).toHaveBeenCalledTimes(1);
+          await client.updateRemoteAccess!({ lanEnabled: false });
+        } else {
+          await waitFor(() =>
+            expect(provision).toHaveBeenCalledWith({
+              relayMode: "official",
+              onlyIfPending: true,
+              ...(choice === "both" ? { setupLan: true } : {}),
+            }),
+          );
+          if (choice === "recover") {
+            fireEvent.click(await screen.findByRole("button", { name: "Check again" }));
+          }
           expect(await screen.findByText("Official Encrypted Relay enabled")).toBeTruthy();
           expect(provision).toHaveBeenCalledTimes(1);
+          await client.updateRemoteAccess!({ relayMode: "off" });
         }
-        await client.updateRemoteAccess!({ relayMode: "off" });
+        expect(await maybePromptPostBindReachability(api)).toBe(false);
+      } finally {
+        client.dispose();
       }
-      expect(await maybePromptPostBindReachability(api)).toBe(false);
-    } finally {
-      client.dispose();
-    }
-  });
+    },
+  );
 });
 
 describe("formatPublicKeyFingerprint", () => {
@@ -282,8 +360,14 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
     await waitFor(() => expect(setNatTraversal).toHaveBeenCalledWith("desk", false));
   });
 
-  it("shows direct P2P failure diagnostics and 1-tap Retry direct in Host Detail Sheet", async () => {
-    const retryDirect = vi.fn(async () => {});
+  it("keeps Relay and route controls available during a Direct retry in the Host Detail Sheet", async () => {
+    let finish!: () => void;
+    const retryDirect = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+    );
     const source = makeSource({
       key: "desk",
       name: "Studio",
@@ -309,9 +393,42 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
     const sheet = await screen.findByRole("dialog", { name: "Studio" });
     const directCard = sheet.querySelector<HTMLElement>('.host-route-card[data-route="direct"]');
     expect(directCard).toBeTruthy();
-    expect(directCard?.textContent).toContain("Blocked by firewall or symmetric NAT");
+    expect(directCard?.textContent).toContain("Direct is temporarily unreachable");
+    expect(directCard?.querySelector('[role="timer"]')).toBeNull();
     fireEvent.click(within(directCard!).getByRole("button", { name: "Retry direct" }));
     await waitFor(() => expect(retryDirect).toHaveBeenCalledWith("desk"));
+    expect(directCard?.textContent).toContain("Trying Direct in the background");
+    expect(sheet.querySelector('.host-route-card[data-route="relay"].is-active')).toBeTruthy();
+    expect(sheet.querySelector<HTMLButtonElement>(".host-route-seg button")?.disabled).toBe(false);
+    await act(async () => finish());
+    expect(within(directCard!).getByRole("button", { name: "Retry direct" })).toBeTruthy();
+  });
+
+  it.each([
+    ["checking", "signaling", undefined, "Waiting for the Host"],
+    ["checking", "recovering", undefined, "Restoring Direct"],
+    ["unavailable", undefined, "host_unsupported", "Host does not allow"],
+    ["unavailable", undefined, "webrtc_unavailable", "unavailable in this runtime"],
+    ["unavailable", undefined, undefined, "isn’t offering a direct connection"],
+  ] as const)("shows %s (%s, %s) without a misleading retry action", async (state, stage, reason, message) => {
+    const source = makeSource({
+      key: "desk",
+      name: "Studio",
+      path: "relay",
+      directState: state,
+      directDiagnostics: { state, stage, reason, attemptCount: 1 },
+    });
+    render(
+      <Harness directory={makeDirectory({ retryDirect: vi.fn() })} sources={[source]}>
+        <HostConnections active={source} sources={[source]} select={vi.fn()} />
+      </Harness>,
+    );
+    fireEvent.click(screen.getAllByRole("button", { name: "Inspect Studio" })[0]!);
+    const sheet = await screen.findByRole("dialog", { name: "Studio" });
+    const card = sheet.querySelector('.host-route-card[data-route="direct"]')!;
+    expect(card.textContent).toContain(message);
+    expect(card.querySelector("button")).toBeNull();
+    expect(card.querySelector('[role="timer"]')).toBeNull();
   });
 
   it("defaults to idle updates for the selected Web Host and submits only the confirmed operation", async () => {
@@ -529,6 +646,43 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it.each([
+    ["Not authorized", "not_granted", "new invitation", null],
+    ["Off on Host", "disabled", "Test all routes", null],
+    ["No address yet", "allowed", "Test all routes", null],
+    ["Denied", "allowed", "Android app permissions", { localNetworkDenied: true }],
+    ["Unavailable", "allowed", "same network", {}],
+  ] as const)(
+    "shows LAN recovery for %s without changing the selected route",
+    async (label, lanAccess, hint, failure) => {
+      const source = makeSource({
+        key: "desk",
+        name: "Studio",
+        path: "relay",
+        paths: failure ? ["lan", "tailscale", "relay"] : ["tailscale", "relay"],
+        lanAccess,
+        routeEndpoints: [
+          ...(failure ? [{ kind: "lan" as const, origin: "http://192.168.1.42:4317" }] : []),
+          { kind: "relay", origin: "wss://relay.example.org" },
+        ],
+        observations: failure ? [{ kind: "lan", checkedAt: Date.now(), status: "unavailable", ...failure }] : [],
+      });
+      const directory = makeDirectory();
+      render(
+        <Harness directory={directory} sources={[source]}>
+          <HostConnections active={source} sources={[source]} select={vi.fn()} />
+        </Harness>,
+      );
+      fireEvent.click(screen.getAllByRole("button", { name: "Inspect Studio" })[0]!);
+      const sheet = await screen.findByRole("dialog", { name: "Studio" });
+      expect(within(sheet).getByRole("button", { name: "LAN" }).hasAttribute("disabled")).toBe(failure === null);
+      const card = sheet.querySelector<HTMLElement>('.host-route-card[data-route="lan"]')!;
+      fireEvent.click(within(card).getByText(label));
+      expect(card.querySelector(".host-route-guidance")?.textContent).toContain(hint);
+      expect(directory.setMode).not.toHaveBeenCalled();
+    },
+  );
+
   it("explains a missing Tailscale route without offering an unusable mode or replacing the live grant", async () => {
     const source = makeSource({
       key: "desk",
@@ -560,7 +714,7 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
     fireEvent.click(screen.getAllByRole("button", { name: "Inspect Studio" })[0]!);
     const sheet = await screen.findByRole("dialog", { name: "Studio" });
     expect(within(sheet).queryByRole("button", { name: "Tailscale" })).toBeNull();
-    const card = sheet.querySelector<HTMLElement>('.host-route-card[data-status="missing"]')!;
+    const card = sheet.querySelector<HTMLElement>('.host-route-card[data-route="tailscale"][data-status="missing"]')!;
     expect(card.textContent).toContain("Tailscale");
     fireEvent.click(within(card).getByText("No address yet"));
     expect(within(card).getByText(/enable Tailscale HTTPS/)).toBeTruthy();
@@ -605,8 +759,8 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
       </Harness>,
     );
 
-    fireEvent.click(screen.getAllByRole("button", { name: "Inspect This Mac" })[0]!);
-    const sheet = await screen.findByRole("dialog", { name: "This Mac" });
+    fireEvent.click(screen.getAllByRole("button", { name: "Inspect Mac" })[0]!);
+    const sheet = await screen.findByRole("dialog", { name: "Mac" });
 
     // Header replaces cryptic unlabeled switch with explicit labeled Disconnect button
     expect(sheet.querySelector(".sheet-h [role='switch']")).toBeNull();
@@ -642,6 +796,169 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
 });
 
 describe("PairHostFlow smart parsing, multi-method import, security review & recovery", () => {
+  it.each([
+    ["ios", "mobile", "embedded"],
+    ["ipados", "medium-sheet", "dialog"],
+  ] as const)("waits for explicit paste before reading the clipboard on %s", async (os, tier, mode) => {
+    const device = buildDeviceEnvironment(
+      tier,
+      "mobile",
+      { primaryPointer: "coarse", canHover: false, lastInput: "touch", keyboardMode: "virtual" },
+      os,
+    );
+    const readClipboardText = vi.fn(async () => encodeHostInvitation(makeSampleInvitation()));
+    const inspect = vi.fn().mockRejectedValue(new Error("Invitation expired"));
+    const platform: WorkbenchPlatform = {
+      ...webPlatform(),
+      kind: "mobile",
+      device: { readClipboardText },
+      remoteHosts: {
+        inspect,
+        pair: vi.fn(),
+        pending: () => null,
+        pendingRotation: () => null,
+        resume: vi.fn(),
+        discardPending: vi.fn(),
+        rotate: vi.fn(),
+      },
+    };
+    render(
+      <DeviceEnvironmentContext.Provider value={device}>
+        <Harness directory={makeDirectory()} platform={platform}>
+          <PairHostFlow mode={mode} />
+        </Harness>
+      </DeviceEnvironmentContext.Provider>,
+    );
+    const paste = screen.getByRole("button", { name: "Paste invite" });
+    expect(readClipboardText).not.toHaveBeenCalled();
+    fireEvent.click(paste);
+    await screen.findByRole("alert");
+    expect(readClipboardText).toHaveBeenCalledTimes(1);
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(platform.remoteHosts?.pair).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["dialog", "dlg-b", 790, 110],
+    ["embedded", "ob-scroll", 914, 0],
+  ] as const)("reveals new Android pairing errors only when obscured in the %s", async (mode, cls, bottom, delta) => {
+    const phone = buildDeviceEnvironment(
+      "mobile",
+      "mobile",
+      {
+        primaryPointer: "coarse",
+        canHover: false,
+        lastInput: "touch",
+        keyboardMode: "virtual",
+      },
+      "android",
+    );
+    const inspect = vi.fn().mockRejectedValue(new Error("Local network access denied"));
+    const platform: WorkbenchPlatform = {
+      ...webPlatform(),
+      kind: "mobile",
+      remoteHosts: {
+        inspect,
+        pair: vi.fn(),
+        pending: () => null,
+        pendingRotation: () => null,
+        resume: vi.fn(),
+        discardPending: vi.fn(),
+        rotate: vi.fn(),
+      },
+    };
+    // Both the alert and sticky footer fit inside the viewport, but they can overlap.
+    let alertBottom = 900;
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.matches(".notice.err")) return new DOMRect(0, alertBottom - 80, 400, 80);
+      if (this.matches(".wiz-f")) return new DOMRect(0, bottom, 400, 914 - bottom);
+      return new DOMRect(0, 0, 400, 914);
+    });
+    const { container } = render(
+      <DeviceEnvironmentContext.Provider value={phone}>
+        <Harness directory={makeDirectory()} platform={platform}>
+          <div className={cls}>
+            <PairHostFlow mode={mode} initialInvite={encodeHostInvitation(makeSampleInvitation())} />
+          </div>
+        </Harness>
+      </DeviceEnvironmentContext.Provider>,
+    );
+    const scroller = container.querySelector<HTMLElement>(`.${cls}`)!;
+    await screen.findByRole("alert");
+    expect(scroller.scrollTop).toBe(delta);
+    scroller.scrollTop = 12;
+    alertBottom = bottom + 64;
+    fireEvent.submit(scroller.querySelector("form")!);
+    await waitFor(() => expect(scroller.scrollTop).toBe(76));
+    expect(inspect).toHaveBeenCalledTimes(2);
+    expect(document.documentElement.scrollTop).toBe(0);
+  });
+
+  it.each(["ready", "manual", "prompting", "installed", "insecure"] as const)(
+    "offers installation after web pairing when the browser is %s",
+    async (state: WebAppInstallState) => {
+      const invitation = makeSampleInvitation();
+      const preview: InspectedInvitation["preview"] = {
+        id: invitation.id,
+        hostId: invitation.hostId,
+        name: "Linux",
+        scope: "all_workspaces",
+        workspaceIds: [],
+        capabilities: ["read"],
+        paths: ["lan"],
+        expiresAt: invitation.expiresAt,
+      };
+      const prompt = vi.fn(async () => {});
+      const close = vi.fn();
+      const settings = vi.fn();
+      const platform: WorkbenchPlatform = {
+        ...webPlatform(),
+        webApp: { getState: () => state, subscribe: () => () => {}, prompt },
+        remoteHosts: {
+          inspect: vi.fn(async () => ({ invitation, preview })),
+          pair: vi.fn(async () => invitation.hostId),
+          pending: () => null,
+          pendingRotation: () => null,
+          resume: vi.fn(),
+          discardPending: vi.fn(),
+          rotate: vi.fn(),
+        },
+      };
+      const { container } = render(
+        <Harness
+          directory={makeDirectory()}
+          platform={platform}
+          onApi={(api) => {
+            api.openSettings = settings;
+          }}
+        >
+          <PairHostFlow mode="dialog" initialInvite={encodeHostInvitation(invitation)} onClose={close} />
+        </Harness>,
+      );
+      const selector = '[data-act="install-web-app"]';
+      const register = await screen.findByRole("button", { name: "Register device" });
+      expect(container.querySelector(selector)).toBeNull();
+      fireEvent.click(register);
+      await screen.findByText("Linux is ready");
+      expect(prompt).not.toHaveBeenCalled();
+      const install = container.querySelector<HTMLButtonElement>(selector);
+      if (state === "installed" || state === "insecure") {
+        expect(install).toBeNull();
+        return;
+      }
+      expect(install?.disabled).toBe(state === "prompting");
+      fireEvent.click(install!);
+      expect(prompt).toHaveBeenCalledTimes(state === "ready" ? 1 : 0);
+      if (state === "manual") {
+        expect(close).toHaveBeenCalledBefore(settings);
+        expect(settings).toHaveBeenCalledWith("general", "webApp.install");
+      } else {
+        expect(close).not.toHaveBeenCalled();
+        expect(settings).not.toHaveBeenCalled();
+      }
+    },
+  );
+
   it("handles clipboard detection, browser pair link / bare URL guidance, QR photo fallback, Step 2 review with existing-Host notice, and Step 3 completion", async () => {
     const sampleInv = makeSampleInvitation();
     const deepLink = encodeHostInvitationDeepLink(sampleInv);
@@ -754,6 +1071,7 @@ describe("PairHostFlow smart parsing, multi-method import, security review & rec
     expect(pairSpy).toHaveBeenCalledWith(inspectedResult, expect.any(String), true);
     expect(onPairedSpy).toHaveBeenCalledWith("host-a");
     expect(await screen.findByText("Mac Studio is ready")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Install Ramulus" })).toBeNull();
     expect(screen.getByRole("button", { name: "Add another Host" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Start working" })).toBeTruthy();
   });
@@ -803,6 +1121,7 @@ describe("PairHostFlow smart parsing, multi-method import, security review & rec
 
   it("cancels native QR scan silently on AbortError without triggering photo picker fallback, and renders Tailscale guidance", async () => {
     const openExternalSpy = vi.fn();
+    const pickMedia = vi.fn(async () => []);
     const scanQrSpy = vi.fn(async () => {
       throw new DOMException("User cancelled", "AbortError");
     });
@@ -810,7 +1129,7 @@ describe("PairHostFlow smart parsing, multi-method import, security review & rec
       ...webPlatform(),
       kind: "mobile",
       openExternal: openExternalSpy,
-      device: { scanQrCode: scanQrSpy },
+      device: { scanQrCode: scanQrSpy, pickMedia },
       remoteHosts: {
         inspect: vi.fn(),
         pair: vi.fn(),
@@ -836,6 +1155,12 @@ describe("PairHostFlow smart parsing, multi-method import, security review & rec
     await waitFor(() => expect(scanQrSpy).toHaveBeenCalledTimes(1));
     expect(photoClickSpy).not.toHaveBeenCalled();
     expect(screen.queryByRole("alert")).toBeNull();
+
+    await act(async () => {
+      fireEvent.click(screen.getByRole("button", { name: "QR from photos" }));
+    });
+    expect(pickMedia).toHaveBeenCalledExactlyOnceWith("photos");
+    expect(photoClickSpy).not.toHaveBeenCalled();
 
     // Expand the Tailscale & network guide disclosure and verify Tailscale download CTA
     fireEvent.click(screen.getByText(/How to connect/));
@@ -983,8 +1308,8 @@ describe("InviteBody 3-tier access scopes, presets, adaptive routes, 1-click Rel
     );
   });
 
-  async function firstPairing(lanEnabled = true) {
-    const client = createFixtureClient({ latencyMs: 0, script: false });
+  async function firstPairing(lanEnabled: boolean | "pending" = true) {
+    const client = createFixtureClient({ latencyMs: 0, script: false, firstUseRemoteAccess: lanEnabled === "pending" });
     if (!lanEnabled) await client.updateRemoteAccess!({ lanEnabled: false });
     const provision = vi.fn(client.provisionRelay!);
     const update = vi.fn(client.updateRemoteAccess!);
@@ -1008,6 +1333,94 @@ describe("InviteBody 3-tier access scopes, presets, adaptive routes, 1-click Rel
     await waitFor(() => expect(submit.hasAttribute("disabled")).toBe(false));
     return { client, read, provision, update, invite, toggle, submit };
   }
+
+  it("preselects both routes on a new Host without saving on open or cancel", async () => {
+    const { client, provision, update, invite, toggle } = await firstPairing("pending");
+    try {
+      const lan = screen.getByRole("switch", { name: "Allow LAN connections" });
+      expect(lan.getAttribute("aria-checked")).toBe("true");
+      expect(toggle.getAttribute("aria-checked")).toBe("true");
+      fireEvent.click(lan);
+      fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+      expect(provision).not.toHaveBeenCalled();
+      expect(update).not.toHaveBeenCalled();
+      expect(invite).not.toHaveBeenCalled();
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it.each([true, false])("saves LAN %s with Relay in one request at confirmation", async (allowLan) => {
+    const { client, provision, update, invite, submit } = await firstPairing("pending");
+    try {
+      if (!allowLan) fireEvent.click(screen.getByRole("switch", { name: "Allow LAN connections" }));
+      fireEvent.click(submit);
+      await waitFor(() => expect(invite).toHaveBeenCalledWith(expect.objectContaining({ relay: true })));
+      expect(provision).toHaveBeenCalledWith({ relayMode: "official", onlyIfPending: true, setupLan: allowLan });
+      expect(update).not.toHaveBeenCalled();
+      expect((await client.getRemoteAccess!()).lan.lanActive).toBe(allowLan);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("warns before omitting LAN from an otherwise usable invitation and reuses the registered Relay", async () => {
+    const { client, provision, invite, submit } = await firstPairing("pending");
+    try {
+      provision.mockImplementationOnce(async (input) => {
+        const next = await client.provisionRelay!(input);
+        return { ...next, lan: { ...next.lan, lanActive: false, lanIps: [], suggestedHttpUrls: [] } };
+      });
+      fireEvent.click(submit);
+      expect(await screen.findByText(/No active LAN interface/)).toBeTruthy();
+      expect(invite).not.toHaveBeenCalled();
+      fireEvent.click(submit);
+      await waitFor(() => expect(invite).toHaveBeenCalledWith(expect.objectContaining({ relay: true })));
+      expect(provision).toHaveBeenCalledTimes(1);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("recovers a lost first-use response before retrying the invitation", async () => {
+    const { client, provision, invite, submit } = await firstPairing("pending");
+    try {
+      provision.mockImplementationOnce(async (input) => {
+        await client.provisionRelay!(input);
+        throw new Error("Lost response");
+      });
+      fireEvent.click(submit);
+      expect(await screen.findByText(/Lost response/)).toBeTruthy();
+      expect(invite).not.toHaveBeenCalled();
+      fireEvent.click(submit);
+      await waitFor(() => expect(invite).toHaveBeenCalledWith(expect.objectContaining({ relay: true })));
+      expect(provision).toHaveBeenCalledTimes(1);
+    } finally {
+      client.dispose();
+    }
+  });
+
+  it("supports LAN alone and refuses to issue an empty invitation after a failed bind", async () => {
+    const { client, provision, update, invite, toggle, submit } = await firstPairing("pending");
+    try {
+      fireEvent.click(toggle);
+      expect(submit.hasAttribute("disabled")).toBe(false);
+      update.mockImplementationOnce(async (input) => {
+        const next = await client.updateRemoteAccess!(input);
+        return { ...next, lan: { ...next.lan, lanActive: false, lanIps: [], suggestedHttpUrls: [] } };
+      });
+      fireEvent.click(submit);
+      await waitFor(() => expect(update).toHaveBeenCalledWith({ setupLan: true, declineRelaySetup: true }));
+      expect(invite).not.toHaveBeenCalled();
+      fireEvent.click(await screen.findByRole("button", { name: "Enable" }));
+      await waitFor(() => expect(submit.hasAttribute("disabled")).toBe(false));
+      fireEvent.click(submit);
+      await waitFor(() => expect(invite).toHaveBeenCalledWith(expect.objectContaining({ relay: false })));
+      expect(provision).not.toHaveBeenCalled();
+    } finally {
+      client.dispose();
+    }
+  });
 
   it("can cancel without saving when the managed relay would be the only route", async () => {
     const { client, provision, update, invite, toggle, submit } = await firstPairing(false);
@@ -1769,6 +2182,7 @@ describe("InviteBody 3-tier access scopes, presets, adaptive routes, 1-click Rel
     await waitFor(() => expect(pairSpy).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(setAliasSpy).toHaveBeenCalledWith("host-a", "GPU Server"));
     expect(await screen.findByText("GPU Server is ready")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Install Ramulus" })).toBeNull();
   });
 
   it("adapts InviteBody Step 2 to the 8-char Short Code Hero when targeting Another computer / Host", async () => {

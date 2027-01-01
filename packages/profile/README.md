@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+Use optional `nativeTools: [gh, adb]` in `SKILL.md` to declare registered tools. The portable loader validates IDs, includes them in the digest and preserves them on export. Adopted Library Skills carry a setup hint in their private copy. Discovery adds no startup probes and grants no permissions.
+
 The `accountAdditions` snapshot freezes additional Library resources for each targeted launch profile. The Host selects the active account after resolving authentication, then strips the private map before starting the adapter. Existing snapshots without this field remain valid.
 
 Self-contained Skill, Profile (role package), Suite (orchestration mode package), and offline L3 Help Topic loader, registry, validator, and L0–L3 adoption resolver backed by the unified root [`builtins/`](../../builtins/README.md) catalog.
@@ -26,6 +28,8 @@ The `@ramulus/profile/topics` entry loads the help catalog independently of the 
 
 ## Frontmatter round-trip, validation & `unknown_profile_ref` warnings
 
+Importers call `loadValidatedPackageDirectory()` and use only its validated `pkg`. It shares the single directory read and parse path with `validatePackageDirectory()`. A package may omit `manifest.json`. When present it must be a JSON object, and any declared digest must match the contents. Validation errors return the issues and a null package.
+
 Validation warns above 2,400 estimated tokens for a Skill body and 4,000 for each reference file. The Agent reads these on demand. Active Profile and Suite bodies enter the session instructions directly and retain a 900-token recommendation each. These counts exclude YAML frontmatter on entry files. Warnings preserve the full text. Built-in packages must pass validation without warnings.
 
 - **Deterministic YAML subset (`src/frontmatter.ts`):** `parseFrontmatter`, `parseYaml`, and `renderFrontmatter` parse and serialize scalars, arrays, and nested object arrays (such as `starters: [{ label, prompt }]`) without external YAML dependencies.
@@ -40,7 +44,7 @@ Validation warns above 2,400 estimated tokens for a Skill body and 4,000 for eac
 
 `resolveBuiltinsDir()` locates the unified catalog via `RAMULUS_BUILTINS_DIR` override → packaged app sibling/parent (`Contents/Resources/builtins`) → repository root `builtins/`:
 
-- **17 built-in Skills** under `builtins/skills/`: 14 general built-in Skills (`ramulus-browser`, `ramulus-computer`, `ramulus-computer-live` when available, `ramulus-video-studio`, `ramulus-core`, `ramulus-genui`, `ramulus-help`, `ramulus-history`, `ramulus-library`, `ramulus-orchestration`, `ramulus-plans`, `ramulus-spec`, `ramulus-workspace-ops`, `ramulus-worktree`) plus 3 role-disjoint Companion Skills (`ramulus-companion-main`, `ramulus-companion-worker`, `ramulus-companion-delegate`).
+- **20 built-in Skills** under `builtins/skills/`: 17 general built-in Skills (`ramulus-browser`, `ramulus-computer`, `ramulus-computer-live` when available, `ramulus-video-studio`, `ramulus-core`, `ramulus-genui`, `ramulus-help`, `ramulus-history`, `ramulus-library`, `ramulus-native-cli`, `ramulus-orchestration`, `ramulus-plans`, `ramulus-plugin`, `ramulus-settings`, `ramulus-spec`, `ramulus-workspace-ops`, `ramulus-worktree`) plus 3 role-disjoint Companion Skills (`ramulus-companion-main`, `ramulus-companion-worker`, `ramulus-companion-delegate`).
 - **5 standalone built-in Profiles** under `builtins/profiles/` mapped 1:1 across all 5 `RoleArchetype`s and both everyday knowledge work and software engineering: `coordinator`, `researcher`, `builder`, `reviewer`, `writer`.
 - **7 generalized paradigm built-in Suites** under `builtins/suites/` (reference-first composition of 3–4 roles from the 5 standalone Profiles, zero suite-local profile clones):
   - `delivery`: `goal-driven` (`hub-spoke`), `spec-driven` (`pipeline-dag`, `requiresSkills: [ramulus-spec]`), `parallel-fanout` (`worktree-fanout`), `pipeline` (`pipeline-dag`)
@@ -51,7 +55,15 @@ Validation warns above 2,400 estimated tokens for a Skill body and 4,000 for eac
 
 ## Guidance-first adoption, L0 team summary & `ramulus-env`
 
+Instruction adoption uses the ordered sets eligible for the current executor. The original active set remains the fallback for settings without a composition. Preserve the selected resource revisions when constructing a launch. The Host resolves file paths after adoption, keeping machine paths out of portable profiles.
+
 `resolveAgentAdoption()` builds L0 guidance from `GuidanceScenario` and in-memory `RamulusEnvContext` facts. `buildL0Bootstrap()` budgets 350 estimated tokens or 700 for Companion Main. Native discovery lists each enabled general Skill. The model can load its full guide and references directly and use `ramulus-env` as a fallback index. Each short description adds context. Same-name user Library Skills take precedence and the optional `ramulus-skills` router stays independent.
+
+When a session has general built-ins, the Workbench Agent and its orchestration workers get a shared lookup path. Native Suite roles also carry this guidance in their runtime instructions. Before using a Ramulus command, read the matching guide at `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` or use the native loader. If the name is unclear or the read fails, consult `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"`. The path works even when an adapter exposes individual files instead of a top-level directory for each Skill.
+
+Default and orchestration sessions prioritize short task hints by role archetype and workspace state. For example, researchers can trace decisions with `ramulus-history` and reviewers can compare worktrees with `ramulus-worktree`. Hints reference only adopted built-ins and leave Skill selection, portable role packages and permissions unchanged. Target, read-only and approval instructions take priority when space is tight.
+
+The Host may add a bounded, ephemeral plugin-action hint before an ordinary Agent turn. It is derived from the live `plugin tools` projection for that Agent and workspace, keeps at most four validated action IDs, and uses only fixed capability labels for task matching. Titles, descriptions, schemas, installation identifiers and plugin-provided text are excluded from the prompt. The Agent should read `ramulus-plugin` and re-query `plugin tools --json` before invoking an action. Revoked or stale actions disappear on the next turn, and discovery failures leave the original turn unchanged.
 
 `BuiltinSkillsPolicy` selects the global and session defaults. Dedicated surfaces retain their required domain Skill and Live also requires `ComputerSettings.live.enabled`. Companion stages only the active role’s private guide. Only an active `ramulus-genui` prompts the model to include one visual for charts, flows, multi-option comparisons or UI evidence. Simple replies stay brief. In writable Git workspaces, `worktree create` isolates parallel edits and `worktree transfer` moves a conversation. Read-only sessions get inspection guidance.
 
@@ -65,7 +77,7 @@ When a Suite is active, `ResolveAdoptionInput.resolvedRosterSummary` (`{ role, a
 - The delegation directive instructing the Agent to pass `--profile <role>` and omit `--executor`/`--model`/`--effort` when calling `"$RAMULUS_CLI_BIN" assignment apply` or `agent delegate` so Host Capability Routing and user defaults govern child dispatch.
 - For Suites declaring `requiresSkills: [ramulus-spec]` (such as `spec-driven`), L0 orchestration guidance also highlights `ramulus-spec`, the Planning Boundary before human approval, and `ramulus spec task check`.
 
-Companion Main’s L0 guidance targets a first reply in 3–5 seconds. For work beyond one quick lookup, Main publishes a short update, dispatches work asynchronously through Companion Workers and confirms each accepted Worker ID before returning to chat. When dispatch is blocked, Main explains the reason and next step without polling or interrupting other work. Workers aim to report early evidence within 30 seconds. Main aims to deliver a verified finding or a concrete blocker within the first minute. These are behavioral targets. Timing depends on the executor and available capacity.
+Companion Main aims to reply within 3–5 seconds. Main handles routine lookups, small comparisons across files, calculations and follow-ups directly and can continue after a progress update. When duration is unclear, Main checks the scope first. Only confirmed long-running work such as sustained waits or large batches warrants a background Worker. Main checks the accepted Worker ID before confirming, then verifies and publishes findings from private reports. Workers aim to report early evidence within 30 seconds. Main aims to deliver a verified finding or blocker within the first minute. Timing depends on the executor and available capacity.
 
 Deterministic trimming (`withoutCustom` → `withConciseDelegation` → `withoutRoster` → `withoutEnv` → minimal) keeps the header within its scenario budget even for large rosters. Companion-turn-internal `ramulus-companion-{main,worker,delegate}` Skills are excluded from non-Companion sessions and kept strictly disjoint by `companionRole`. User Workspace Library, Profile, and Suite skills merge ahead of built-ins with override precedence; `summary` reports `guidanceScenario` and `systemRouter`.
 

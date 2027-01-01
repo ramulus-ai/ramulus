@@ -12,6 +12,7 @@ import {
   signRelayHostFastAuth,
 } from "./channel.ts";
 import { authenticateDirectBinding } from "./direct-binding.ts";
+import { type EgressMode, type EgressSession, egressMode, RelayEgress, withdrawnMode } from "./egress.ts";
 import { type PreparedEarlyMuxRequest, prepareEarlyMuxGetRequest, RelayMux } from "./mux.ts";
 import { verifyNoiseIkAdvertisement } from "./noise-ik.ts";
 import {
@@ -77,14 +78,22 @@ function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 }
 
 export interface RelayFetchTelemetry {
+  /** Opt-in validated grants and sum of per-stream credit waits for the current connection. */
+  upload?: { grantBytes: number; grants: number; creditWaitMs: number };
   connected: boolean;
+  /** Last explicit authenticated Mux probe in this session. Never dials. */
+  hostRttMs?: number;
+  hostSampleAgeMs?: number;
+  hostProbeFailures?: number;
   edgeRttMs: number | null;
   lastPongAt: number | null;
   activeStreams: number;
   pacingLegacyDownloads?: boolean;
+  responsiveDuplex?: boolean;
 }
 
 interface RelayFetchControl {
+  lifetime(): AbortSignal | undefined;
   telemetry(): RelayFetchTelemetry;
   waitForIdle(): Promise<void> | undefined;
   prepare(signal: AbortSignal): Promise<void>;
@@ -176,7 +185,7 @@ export async function prepareRelayFetch(fetchImpl: typeof fetch, signal: AbortSi
   await relayFetchRegistry.get(fetchImpl)?.prepare(signal);
 }
 
-/** Sends an immediate edge `"ping"` on an open Relay socket to detect half-open/frozen sockets in <1s. */
+/** Check an awake Relay socket within the caller's deadline without opening a new one. */
 export async function probeRelayFetch(fetchImpl: typeof fetch, timeoutMs = 1_500): Promise<number> {
   const control = relayFetchRegistry.get(fetchImpl);
   if (!control) throw new Error("No Relay transport");
@@ -210,6 +219,11 @@ export async function setRelayNoiseIkKey(
   const control = relayFetchRegistry.get(fetchImpl);
   if (!control) return false;
   return control.setNoiseIkKey(noiseIkKey, noiseIkSig);
+}
+
+/** Lifetime of this exact, unsuspended authenticated connection. Does not dial. */
+export function relaySessionLifetime(send: typeof fetch): AbortSignal | undefined {
+  return relayFetchRegistry.get(send)?.lifetime();
 }
 
 /** Gracefully closes any warm persistent session held by a `createRelayFetch` adapter. */
@@ -250,6 +264,11 @@ export async function createDirectMuxFetch(
 }
 
 export interface RelayFetchOptions {
+  /** Aggregate file upload credit locally. No probes, payloads or stream IDs. */
+  measureUpload?: boolean;
+  /** A signal enables the pilot until aborted, including across reconnects.
+   * Aborting it drops the extra pacing policy without cancelling any request. */
+  responsiveDuplex?: boolean | AbortSignal;
   relayUrl: string;
   hostId: string;
   hostPublicKey: string;
@@ -258,9 +277,9 @@ export interface RelayFetchOptions {
   privateKey?: string;
   connectTimeoutMs?: number;
   inactivityTimeoutMs?: number;
-  /** Client-initiated zero-wake keepalive ping interval (default 55s). */
+  /** Client-initiated zero-wake keepalive after inbound silence (default 28s). */
   pingIntervalMs?: number;
-  /** Maximum wait for edge `"pong"` reply before reconnecting (default 15s). */
+  /** Maximum wait for a routine edge `"pong"` reply (default 8s). */
   pongTimeoutMs?: number;
   /** Close dormant device session after this much idle time with 0 active streams (default 10 min). */
   idleSessionTimeoutMs?: number;
@@ -287,7 +306,14 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
   interface DeviceSession extends MuxEntry {
     socket: WebSocket;
     stop: AbortController;
-    pingTimer: ReturnType<typeof setInterval> | null;
+    pingTimer: ReturnType<typeof setTimeout> | null;
+    lastDataAt: number;
+    lastInbound: number;
+    lastWireTx: number;
+    maxSilence: number;
+    hostSample?: { rtt: number; at: number };
+    hostProbeFailures: number;
+    pongDueAt: number;
     pongTimer: ReturnType<typeof setTimeout> | null;
     pongWaiters: Array<{ resolve: (rttMs: number) => void; reject: (err: Error) => void }>;
     idleTimer: ReturnType<typeof setTimeout> | null;
@@ -329,7 +355,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
 
   function stopKeepalive(session: DeviceSession): void {
     if (session.pingTimer !== null) {
-      clearInterval(session.pingTimer);
+      clearTimeout(session.pingTimer);
       session.pingTimer = null;
     }
     if (session.pongTimer !== null) {
@@ -345,10 +371,26 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
   }
 
   function startKeepalive(session: DeviceSession): void {
-    if (session.pingTimer === null && pingIntervalMs > 0 && Number.isFinite(pingIntervalMs)) {
-      session.pingTimer = setInterval(() => sendKeepalivePing(session), pingIntervalMs);
-      unrefTimer(session.pingTimer);
-    }
+    if (
+      session.disposed ||
+      session.suspendedUntil ||
+      session.pingTimer !== null ||
+      !(pingIntervalMs > 0 && Number.isFinite(pingIntervalMs))
+    )
+      return;
+    // A small, continuously arriving stream can suppress the ordinary idle
+    // ping indefinitely. Only an uplink message renews the device at Relay.
+    const due = () => Math.min(session.lastInbound + pingIntervalMs, session.lastWireTx + session.maxSilence);
+    const delay = Math.max(1, Math.ceil(due() - nowMs()));
+    session.pingTimer = setTimeout(() => {
+      session.pingTimer = null;
+      if (session.disposed || session.suspendedUntil) return;
+      // The pending pong owns the deadline and rearms this timer on success.
+      if (session.pongTimer !== null) return;
+      if (nowMs() >= due()) sendKeepalivePing(session);
+      else startKeepalive(session);
+    }, delay);
+    unrefTimer(session.pingTimer);
   }
 
   function disposeSession(session: DeviceSession, reason?: unknown): void {
@@ -378,40 +420,41 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
   }
 
   function sendKeepalivePing(session: DeviceSession, timeoutOverrideMs?: number): void {
-    if (session.disposed || session.socket.readyState !== WebSocket.OPEN) return;
+    if (session.disposed || session.suspendedUntil || session.socket.readyState !== WebSocket.OPEN) return;
     const deadlineMs = effectivePongTimeoutMs(session, timeoutOverrideMs);
+    const now = nowMs();
     if (session.pongTimer !== null) {
-      // Tighten an existing slow pong timer when an urgent wake/timeout probe asks for a faster check.
-      if (timeoutOverrideMs !== undefined && session.pingSentAt !== null) {
-        const elapsed = nowMs() - session.pingSentAt;
-        const remaining = Math.max(1, Math.round(deadlineMs - elapsed));
-        clearTimeout(session.pongTimer);
-        session.pongTimer = setTimeout(() => {
-          session.pongTimer = null;
-          disposeSession(session, new Error("Relay keepalive pong timed out"));
-        }, remaining);
-        unrefTimer(session.pongTimer);
+      // Coalesce probes at the earliest absolute deadline. A new caller's
+      // budget starts now, even if a periodic ping went out before sleep.
+      if (now + deadlineMs >= session.pongDueAt) return;
+      clearTimeout(session.pongTimer);
+    } else {
+      session.pingSentAt = now;
+      try {
+        session.socket.send(RELAY_PING);
+        session.lastWireTx = nowMs();
+      } catch {
+        disposeSession(session, new Error("Relay ping send failed"));
+        return;
       }
-      return;
     }
-    session.pingSentAt = nowMs();
-    try {
-      session.socket.send(RELAY_PING);
-    } catch {
-      disposeSession(session, new Error("Relay ping send failed"));
-      return;
-    }
+    session.pongDueAt = now + deadlineMs;
     session.pongTimer = setTimeout(() => {
       session.pongTimer = null;
-      disposeSession(session, new Error("Relay keepalive pong timed out"));
+      disposeSession(session, new DOMException("Relay keepalive pong timed out", "TimeoutError"));
     }, deadlineMs);
     unrefTimer(session.pongTimer);
+  }
+
+  interface EarlyResponse {
+    startedAt: number;
+    response: Promise<Response>;
   }
 
   async function openSession(
     stop: AbortController,
     earlyReq?: PreparedEarlyMuxRequest,
-  ): Promise<{ session: DeviceSession; earlyResponse?: Promise<Response> }> {
+  ): Promise<{ session: DeviceSession; earlyResponse?: EarlyResponse }> {
     if (noiseIkReady) await noiseIkReady;
     generatedKey ??= configuredKey ? Promise.resolve(configuredKey) : generateKeyPair("Ed25519");
     const key = await generatedKey;
@@ -438,6 +481,8 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
           const rtt = Math.max(0, Math.round(nowMs() - s.pingSentAt));
           s.edgeRttMs = rtt;
           s.lastPongAt = Date.now();
+          s.lastInbound = nowMs();
+          startKeepalive(s);
           s.pingSentAt = null;
           const waiters = s.pongWaiters.splice(0);
           for (const w of waiters) w.resolve(rtt);
@@ -448,6 +493,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         if (s.socket.readyState === WebSocket.OPEN) {
           try {
             s.socket.send(RELAY_PONG);
+            s.lastWireTx = nowMs();
           } catch {
             // Ignore close race
           }
@@ -456,6 +502,9 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
     };
 
     const useNoiseIk = Boolean(verifiedNoiseIkPub && !noiseIkRejected);
+    // An early request travels in the opening message. Its response may
+    // already be buffered by the time the mux is attached.
+    const startedAt = nowMs();
     try {
       const { stream } = await authenticateRelay(
         socket,
@@ -464,7 +513,12 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         stop.signal,
         opening,
         hostPublicKey,
-        { onTextMessage },
+        {
+          onTextMessage,
+          onWireSend: () => {
+            if (sessionRef) sessionRef.lastWireTx = nowMs();
+          },
+        },
         useNoiseIk && verifiedNoiseIkPub
           ? {
               noiseIk: {
@@ -475,9 +529,13 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
           : undefined,
       );
       stop.signal.throwIfAborted();
+      const policy = options.responsiveDuplex;
+      const pacing = typeof policy === "boolean" ? policy : !!policy && !policy.aborted;
       const mux = new RelayMux(stream, {
         adaptiveDownloads: true,
         adaptiveUploads: true,
+        measureUpload: options.measureUpload === true,
+        responsiveDuplex: pacing,
         ioTimeoutMs: inactivityTimeoutMs,
         onClientIdle: () => {
           if (sessionRef) {
@@ -494,13 +552,23 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
           if (sessionRef) disposeSession(sessionRef, err);
         },
       });
-      const earlyResponse = useNoiseIk && earlyReq ? mux.attachEarlyRequest(earlyReq) : undefined;
+      if (policy && typeof policy !== "boolean" && pacing) {
+        policy.addEventListener("abort", () => mux.withdrawPacing(), { once: true, signal: stop.signal });
+      }
+      const earlyResponse =
+        useNoiseIk && earlyReq ? { startedAt, response: mux.attachEarlyRequest(earlyReq) } : undefined;
       const session: DeviceSession = {
         socket,
         mux,
         stop,
         pingTimer: null,
         pongTimer: null,
+        pongDueAt: 0,
+        lastDataAt: Date.now(),
+        lastInbound: nowMs(),
+        lastWireTx: nowMs(),
+        hostProbeFailures: 0,
+        maxSilence: Math.min(60_000, pingIntervalMs * 2.25) * (1 + Math.random() * 0.25),
         pongWaiters: [],
         idleTimer: null,
         suspendedUntil: 0,
@@ -510,6 +578,12 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         disposed: false,
       };
       sessionRef = session;
+      const onData = () => {
+        session.lastDataAt = Date.now();
+        session.lastInbound = nowMs();
+      };
+      stream.addEventListener("message", onData);
+      stop.signal.addEventListener("abort", () => stream.removeEventListener("message", onData), { once: true });
       socket.addEventListener("close", () => disposeSession(session, new Error("Relay channel closed")), {
         once: true,
       });
@@ -538,7 +612,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
   async function ensureSession(
     signal: AbortSignal,
     earlyReq?: PreparedEarlyMuxRequest,
-  ): Promise<{ session: DeviceSession; earlyResponse?: Promise<Response> }> {
+  ): Promise<{ session: DeviceSession; earlyResponse?: EarlyResponse }> {
     // Frozen WebViews / OS sleeps can resume long after keepalive timers should have fired.
     if (activeSession?.suspendedUntil && Date.now() >= activeSession.suspendedUntil) {
       disposeSession(activeSession);
@@ -548,7 +622,8 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
       !activeSession.suspendedUntil &&
       activeSession.lastPongAt !== null &&
       pingIntervalMs > 0 &&
-      Date.now() - activeSession.lastPongAt > pingIntervalMs + pongTimeoutMs + 15_000
+      Date.now() - Math.max(activeSession.lastDataAt, activeSession.lastPongAt) >
+        pingIntervalMs + pongTimeoutMs + 15_000
     ) {
       // Wall-clock sleep jump detected while unsuspended: trigger immediate fast edge ping to fail zombie fast.
       sendKeepalivePing(activeSession, 1_500);
@@ -573,7 +648,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
     }
     if (!connecting) {
       const stop = new AbortController();
-      let capturedEarly: Promise<Response> | undefined;
+      let capturedEarly: EarlyResponse | undefined;
       const promise = openSession(stop, earlyReq)
         .then((opened) => {
           capturedEarly = opened.earlyResponse;
@@ -622,11 +697,11 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         : null;
     const { session, earlyResponse } = await ensureSession(request.signal, canEarly ?? undefined);
     clearIdleTimer(session);
-    let start = nowMs();
+    let start = earlyResponse?.startedAt ?? nowMs();
     try {
       // Deliberately staggering downloads must not feed back as path RTT.
       // The caller's original timeout and end-to-end timing remain intact.
-      const response = await (earlyResponse ??
+      const response = await (earlyResponse?.response ??
         session.mux.request(request, () => {
           start = nowMs();
         }));
@@ -638,6 +713,10 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
   };
 
   relayFetchRegistry.set(relayFetch, {
+    lifetime: () =>
+      activeSession && !activeSession.disposed && !activeSession.suspendedUntil && activeSession.mux.isOpen
+        ? activeSession.stop.signal
+        : undefined,
     waitForIdle: () => waitForIdle(activeSession),
     async prepare(signal) {
       const { session } = await ensureSession(signal);
@@ -645,38 +724,33 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
     },
     async probe(timeoutMs) {
       const session = activeSession;
-      if (!session || session.disposed || !session.mux.isOpen || session.socket.readyState !== WebSocket.OPEN) {
+      if (
+        !session ||
+        session.disposed ||
+        session.suspendedUntil ||
+        !session.mux.isOpen ||
+        session.socket.readyState !== WebSocket.OPEN
+      ) {
         throw new Error("Relay channel not open");
       }
       return await new Promise<number>((resolve, reject) => {
-        const timer = setTimeout(() => {
-          const idx = session.pongWaiters.indexOf(entry);
-          if (idx >= 0) session.pongWaiters.splice(idx, 1);
-          const err = new DOMException("Relay wake probe timed out", "TimeoutError");
-          disposeSession(session, err);
-          reject(err);
-        }, timeoutMs);
-        unrefTimer(timer);
-        const entry = {
-          resolve: (rtt: number) => {
-            clearTimeout(timer);
-            resolve(rtt);
-          },
-          reject: (err: Error) => {
-            clearTimeout(timer);
-            reject(err);
-          },
-        };
-        session.pongWaiters.push(entry);
+        session.pongWaiters.push({ resolve, reject });
         sendKeepalivePing(session, timeoutMs);
       });
     },
     async pingHost(timeoutMs) {
       const session = activeSession;
-      if (!session || session.disposed || !session.mux.isOpen) {
+      if (!session || session.disposed || session.suspendedUntil || !session.mux.isOpen) {
         throw new Error("Relay channel not open");
       }
-      return session.mux.ping(timeoutMs);
+      try {
+        const rtt = await session.mux.ping(timeoutMs);
+        if (!session.disposed && session === activeSession) session.hostSample = { rtt, at: nowMs() };
+        return rtt;
+      } catch (error) {
+        if (!session.disposed && session === activeSession) session.hostProbeFailures++;
+        throw error;
+      }
     },
     async setNoiseIkKey(noiseIkKey, noiseIkSig) {
       const ready = verifyNoiseIkAdvertisement(hostPublicKey, hostId, noiseIkKey, noiseIkSig)
@@ -702,6 +776,7 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
         return false;
       if (session.suspendedUntil) return true;
       stopKeepalive(session);
+      rejectPongWaiters(session, new DOMException("Relay suspended", "AbortError"));
       clearIdleTimer(session);
       const delay = idleSessionTimeoutMs > 0 ? Math.min(idleSessionTimeoutMs, graceMs) : graceMs;
       session.suspendedUntil = Date.now() + delay;
@@ -736,12 +811,19 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
     },
     telemetry() {
       const s = activeSession;
+      const upload = s && !s.disposed ? s.mux.uploadStats : undefined;
       return {
         connected: Boolean(s && !s.disposed && s.mux.isOpen),
+        ...(upload && { upload }),
         edgeRttMs: s && !s.disposed ? s.edgeRttMs : null,
+        ...(s && !s.disposed && s.hostSample
+          ? { hostRttMs: s.hostSample.rtt, hostSampleAgeMs: Math.max(0, nowMs() - s.hostSample.at) }
+          : {}),
+        ...(s && !s.disposed && s.hostProbeFailures ? { hostProbeFailures: s.hostProbeFailures } : {}),
         lastPongAt: s && !s.disposed ? s.lastPongAt : null,
         activeStreams: s && !s.disposed ? s.mux.activeStreamCount : 0,
         ...(s && !s.disposed && s.mux.pacingLegacyDownloads ? { pacingLegacyDownloads: true } : {}),
+        ...(s && !s.disposed && s.mux.responsiveDuplex ? { responsiveDuplex: true } : {}),
       };
     },
     close() {
@@ -757,6 +839,10 @@ export function createRelayFetch(options: RelayFetchOptions): typeof fetch {
 export type RelayHostConnectionState = "connecting" | "connected" | "error" | "closed";
 
 export interface RelayHostStateSnapshot {
+  /** Monotonic within this connector. Changes on every registration attempt. */
+  generation?: number;
+  /** Optional secondary paused after repeated registration replacements. */
+  superseded?: boolean;
   state: RelayHostConnectionState;
   connected: boolean;
   error: string | null;
@@ -769,6 +855,10 @@ export interface RelayHostStateSnapshot {
 }
 
 export interface RelayHostOptions {
+  /** Opt-in, per outbound registration. Defaults to session-local scheduling. */
+  egressMode?: EgressMode;
+  /** Stop retrying a conflicting optional registration until reconfigured. */
+  secondary?: boolean;
   /** Check current metering before offering more frequent upload credits. */
   allowSmallUploadCredits?: () => boolean;
   relayUrl: string;
@@ -794,13 +884,16 @@ export interface RelayHostOptions {
   getEntitlementsJwt?: () => string | null;
   connectTimeoutMs?: number;
   inactivityTimeoutMs?: number;
-  /** Host-initiated zero-wake keepalive ping interval (default 55s). */
+  /** Host-initiated zero-wake keepalive ping interval (default 28s). */
   pingIntervalMs?: number;
-  /** Maximum wait for `"pong"` reply before reconnecting control socket (default 15s). */
+  /** Maximum wait for a routine `"pong"` before reconnecting the control socket (default 8s). */
   pongTimeoutMs?: number;
 }
 
 export interface RelayHostConnector {
+  /** One-way withdrawal for existing and future sessions on this connector. */
+  withdrawEgress?(stage: "pacing" | "all"): void;
+  egressStats?(): ReturnType<RelayEgress["snapshot"]> | null;
   readonly connected: boolean;
   readonly state: RelayHostConnectionState;
   readonly lastError: string | null;
@@ -930,6 +1023,11 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
   let quotaResetAt: number | null = null;
   let webAppUrl: string | null = null;
 
+  let generation = 0;
+  let parked = false;
+  let activeEgress: RelayEgress | undefined;
+  let mode = egressMode(options.egressMode);
+  let withdrawMuxPacing: (() => void) | undefined;
   let activeControlSocket: WebSocket | null = null;
   let activeProbeFn: ((timeoutMs: number) => Promise<boolean>) | null = null;
   let wakeBackoffFn: (() => void) | null = null;
@@ -942,6 +1040,8 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
   function emitState(): void {
     try {
       options.onStateChange?.({
+        generation,
+        ...(parked ? { superseded: true } : {}),
         state,
         connected,
         error: lastError,
@@ -1023,8 +1123,14 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
   ): Promise<{ reason: string | null; quotaLimited: boolean; superseded: boolean }> {
     return await new Promise((resolve) => {
       activeControlSocket = socket;
+      const egress = mode === "off" ? undefined : new RelayEgress(mode);
+      activeEgress = egress;
+      withdrawMuxPacing = () => {
+        for (const session of sessions.values()) session.mux?.withdrawPacing();
+      };
       let finished = false;
       let pingSentAt: number | null = null;
+      let pongDueAt = 0;
       let pingTimer: ReturnType<typeof setInterval> | null = null;
       let pongTimer: ReturnType<typeof setTimeout> | null = null;
       const pongWaiters: Array<(ok: boolean) => void> = [];
@@ -1055,9 +1161,19 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
           return;
         }
         const sessionStop = new AbortController();
+        let outbound: EgressSession | undefined;
         const carrier = new MuxedHostSessionStream(socket, sid, sessionStop.signal, {
+          ...(egress
+            ? {
+                onWireSend: (bytes: number) => {
+                  if (mode === "off") return;
+                  if (outbound) outbound.wire(bytes);
+                  else egress.wire(bytes);
+                },
+              }
+            : {}),
           onSessionClosed: (closedSid, local) => {
-            const removed = sessions.delete(closedSid);
+            const removed = sessions.get(closedSid) === entry && sessions.delete(closedSid);
             if (removed && local) notifySessionClosed(closedSid);
           },
         });
@@ -1081,14 +1197,17 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
               await stream.close().catch(() => {});
               return;
             }
+            outbound = mode === "off" ? undefined : egress?.join(peerPublicKey);
             const mux = new RelayMux(stream, {
+              ...(outbound ? { egress: outbound } : {}),
+              responsiveDuplex: mode === "adaptive" || mode === "pace",
               adaptiveDownloads: true,
               ...(options.allowSmallUploadCredits
                 ? { allowSmallUploadCredits: () => tier !== "free" && options.allowSmallUploadCredits?.() === true }
                 : {}),
               ioTimeoutMs: inactivityTimeoutMs,
               onClose: () => {
-                sessions.delete(sid);
+                if (sessions.get(sid) === entry) sessions.delete(sid);
                 if (!sessionStop.signal.aborted) sessionStop.abort();
               },
             });
@@ -1155,7 +1274,8 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
           } catch {
             // Handshake timeout, invalid peer key, or disconnect — tear down cleanly.
           } finally {
-            sessions.delete(sid);
+            outbound?.close();
+            if (sessions.get(sid) === entry) sessions.delete(sid);
             if (!sessionStop.signal.aborted) sessionStop.abort();
             void entry.mux?.close().catch(() => {});
             void carrier.close().catch(() => {});
@@ -1168,6 +1288,11 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
       const finish = (reason: string | null = null, quotaLimited = false, superseded = false) => {
         if (finished) return;
         finished = true;
+        egress?.close();
+        if (activeEgress === egress) {
+          activeEgress = undefined;
+          withdrawMuxPacing = undefined;
+        }
         if (activeControlSocket === socket) activeControlSocket = null;
         activeProbeFn = null;
         for (const w of pongWaiters.splice(0)) w(false);
@@ -1201,25 +1326,20 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
         const limitMs =
           timeoutOverrideMs ??
           (edgeRttMs !== null ? Math.min(pongTimeoutMs, Math.max(3_000, Math.round(edgeRttMs * 4))) : pongTimeoutMs);
+        const now = nowMs();
         if (pongTimer !== null) {
-          if (timeoutOverrideMs !== undefined && pingSentAt !== null) {
-            const remaining = Math.max(1, Math.round(limitMs - (nowMs() - pingSentAt)));
-            clearTimeout(pongTimer);
-            pongTimer = setTimeout(() => {
-              pongTimer = null;
-              finish("Relay heartbeat timed out");
-            }, remaining);
-            unrefTimer(pongTimer);
+          if (now + limitMs >= pongDueAt) return;
+          clearTimeout(pongTimer);
+        } else {
+          pingSentAt = now;
+          try {
+            socket.send(RELAY_PING);
+          } catch {
+            finish("Relay control connection dropped");
+            return;
           }
-          return;
         }
-        pingSentAt = nowMs();
-        try {
-          socket.send(RELAY_PING);
-        } catch {
-          finish("Relay control connection dropped");
-          return;
-        }
+        pongDueAt = now + limitMs;
         pongTimer = setTimeout(() => {
           pongTimer = null;
           finish("Relay heartbeat timed out");
@@ -1289,6 +1409,7 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
             pingSentAt = null;
             const prev = edgeRttMs;
             edgeRttMs = measured;
+            egress?.rate.edgeRtt(measured);
             if (prev === null || Math.abs(prev - measured) >= 15) emitState();
           }
           return;
@@ -1393,6 +1514,8 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
     let supersededStreak = 0;
     while (!stop.signal.aborted) {
       let waitMsOverride: number | null = null;
+      generation++;
+      edgeRegion = edgeRttMs = tier = quotaState = quotaResetAt = webAppUrl = null;
       if (state !== "error") updateState("connecting", null);
       const opening = AbortSignal.any([stop.signal, AbortSignal.timeout(connectTimeoutMs)]);
       let connectedAt = 0;
@@ -1424,6 +1547,7 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
         const { reason, quotaLimited, superseded } = await reading;
         const livedMs = Date.now() - connectedAt;
         if (superseded) {
+          if (livedMs >= HEALTHY_SESSION_RESET_MS) supersededStreak = 0;
           supersededStreak++;
           // Allow fast recovery on a single transient takeover/restart, but break 250ms dual-Host loops.
           if (supersededStreak >= 2) backoff = Math.max(2_000, backoff);
@@ -1454,6 +1578,15 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
       } finally {
         connected = false;
       }
+      if (!stop.signal.aborted && options.secondary && supersededStreak >= 2) {
+        parked = true;
+        emitState();
+        await new Promise<void>((resolve) => {
+          if (stop.signal.aborted) resolve();
+          else stop.signal.addEventListener("abort", () => resolve(), { once: true });
+        });
+        break;
+      }
       const sleepMs = waitMsOverride ?? backoff;
       const wakeCtrl = new AbortController();
       wakeBackoffFn = () => wakeCtrl.abort();
@@ -1468,6 +1601,12 @@ export function startRelayHost(options: RelayHostOptions): RelayHostConnector {
   };
   const runner = run();
   return {
+    withdrawEgress(stage) {
+      mode = withdrawnMode(mode, stage);
+      withdrawMuxPacing?.();
+      activeEgress?.withdraw(stage);
+    },
+    egressStats: () => (mode === "off" ? null : (activeEgress?.snapshot() ?? null)),
     get connected() {
       return connected;
     },

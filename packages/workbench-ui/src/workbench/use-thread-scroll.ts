@@ -1,10 +1,12 @@
 // Critically-damped auto-follow scroll engine and live-arrival tracker for the conversation stream.
 // Separates explicit user scroll-up intent from programmatic following & async media height growth so
 // streaming glides smoothly at 60/120fps without false detaches, fights zero upward trackpad gestures,
-// survives keep-alive display:none tab switches, and remembers reading positions per agent.
+// survives keep-alive display:none tab switches, and remembers each pane's reading position.
 import type { Turn } from "@ramulus/core";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ShellContext, useTabHidden } from "../shell/context.ts";
+import { createStore, type StoreApi } from "zustand";
+import { getActiveCssZoom, reobserveOnTabMove, ShellContext } from "../shell/context.ts";
+import { lastThreadScrollWrite, markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { isSystemShortcut, isTabSwitchShortcut } from "../state/shortcuts.ts";
 import { canNestedScrollConsumeY, observeThreadTouch } from "./thread-touch.ts";
@@ -17,9 +19,16 @@ const FIT_EPSILON_PX = 4;
 const EDGE_PX = 8;
 const STREAM_ANCHOR_MIN_PX = 88;
 const STREAM_ANCHOR_MAX_PX = 240;
+const FOLLOW_FRAME_PX = 12;
+// Includes the leading and paragraph gap of a new line at larger text sizes.
+const MAX_LINE_GROWTH_PX = 52;
 const USER_SCROLL_INTENT_MS = 450;
+const FOLD_FOOTER_SELECTOR =
+  "button.user-fold-btn:not(.is-compact), button.rich-fold-btn, button.cm-pill-btn, button.orch-more-btn, .ctx-foot > button.ctx-expand-btn";
+export const THREAD_DISCLOSURE_SELECTOR = `button:is(.compact-pill, .act-line, .tool, .q-answered-sum, .auto-resume-capsule-head, .user-fold-btn.is-compact, .orch-fold-btn)[aria-expanded], summary.rm-disc-sum, ${FOLD_FOOTER_SELECTOR}`;
+const THREAD_DISCLOSURE_MS = 450;
 const PROGRAMMATIC_SCROLL_WINDOW_MS = 120;
-const INITIAL_SETTLE_MS = 340;
+export const THREAD_SETTLE_MS = 340;
 const RESIZE_SHOW_CONFIRM_MS = 80;
 const FRESH_ARRIVAL_TTL_MS = 900;
 const PREPEND_UNVEIL_TTL_MS = 260;
@@ -30,6 +39,69 @@ const VIRTUAL_PREPEND_SETTLE_FRAMES = 2;
 const UPWARD_KEYS = new Set(["PageUp", "ArrowUp", "Home"]);
 const DOWNWARD_KEYS = new Set(["PageDown", "ArrowDown", "End"]);
 const EMPTY_FRESH_SET = new Set<string>();
+
+// Only observe the natural height of the current Markdown body. The outer
+// row can then make room for each new line without bouncing the status below
+// it. Never measure on a text delta or constrain a settled history row.
+export function followReplyLines(row: HTMLDivElement | null) {
+  const body = row?.firstElementChild;
+  const scroller = row?.closest<HTMLElement>(".scroll");
+  if (!row || !body || !scroller || typeof ResizeObserver === "undefined" || prefersReducedMotion()) return;
+  let width = 0;
+  let height = 0;
+  let wasCode = false;
+  let frame: number | undefined;
+  const reset = () => {
+    row.style.removeProperty("--reply-height");
+    delete row.dataset.lineWrap;
+  };
+  const observer = new ResizeObserver(([entry]) => {
+    if (!entry) return;
+    const next = entry.contentRect;
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    // Updating the parent inside the observer would resize the thread
+    // during the same delivery. Coalesce bursts before the next paint.
+    frame = requestAnimationFrame(() => {
+      frame = undefined;
+      // A live fence adds a header and padding with its first line. Keep
+      // the same moving edge when prose flows into code and back again.
+      const tail = body.lastElementChild;
+      const code = !!tail?.firstElementChild?.matches(".rich-code[data-streaming]");
+      // Markdown clears its live-tail marker on the last buffered frame.
+      // Finish that line only if this row was already following text.
+      const finalLine = row.dataset.lineWrap && !body.hasAttribute("data-streaming") && tail?.matches(".md-block");
+      const flowing = code || tail?.hasAttribute("data-flow-text") || finalLine;
+      const growth = next.height - height;
+      // The fold button can arrive along with the first line after the fence.
+      const limit = code || wasCode ? 2 * MAX_LINE_GROWTH_PX : MAX_LINE_GROWTH_PX;
+      const wrap = width === next.width && height > 0 && growth > 0 && growth <= limit;
+      wasCode = code;
+      width = next.width;
+      height = next.height;
+      if (!height || !flowing || scroller.dataset.pin !== "latest" || isKeyboardAnimating()) {
+        reset();
+        return;
+      }
+      const state = wrap && row.dataset.lineWrap ? "glide" : "ready";
+      if (row.dataset.lineWrap !== state) row.dataset.lineWrap = state;
+      row.style.setProperty("--reply-height", `${height}px`);
+    });
+  });
+  observer.observe(body);
+  return () => {
+    observer.disconnect();
+    if (frame !== undefined) cancelAnimationFrame(frame);
+    reset();
+  };
+}
+
+// A resize can deliver the virtualizer's scroll event after another message
+// arrives, well outside the usual write window. Match the next event only,
+// using the browser's clamped offset rather than an estimated row height.
+const virtualCorrections = new WeakMap<HTMLElement, number>();
+export function rememberVirtualCorrection(scroller: HTMLElement) {
+  virtualCorrections.set(scroller, scroller.scrollTop);
+}
 
 /** Exact critically damped step in CSS pixels and milliseconds. Retargeting
  * changes the acceleration, not the current speed. Bound elapsed time after
@@ -50,18 +122,34 @@ interface PreviewSpace {
   height: number;
   limit: number;
   space: number;
+  status?: HTMLElement | undefined;
 }
 
 function setPreviewSpace(preview: PreviewSpace, scroller: HTMLElement, requested: number) {
   const space = Math.max(0, Math.min(requested, scroller.clientHeight - STREAM_ANCHOR_MIN_PX, STREAM_ANCHOR_MAX_PX));
   if (space === preview.space) return;
   preview.space = space;
+  if (preview.status) {
+    if (space) preview.status.style.translate = `0 ${space}px`;
+    else {
+      preview.status.style.removeProperty("translate");
+      preview.status = undefined;
+    }
+  }
   if (space) scroller.style.setProperty("--thread-preview-space", `${space}px`);
   else scroller.style.removeProperty("--thread-preview-space");
 }
 
-// A preview can disappear a commit before its process group folds. Hold the
-// same reading position through both changes, outside the measured column.
+function releasePreviewSpace(preview: PreviewSpace, scroller: HTMLElement) {
+  preview.height = 0;
+  // The trailing box uses the sheet transition only on release. Incoming
+  // lines consume their share immediately, without a competing animation.
+  delete scroller.dataset.holdPreview;
+  scroller.style.removeProperty("--thread-preview-floor");
+  setPreviewSpace(preview, scroller, 0);
+}
+
+// Hold the reading position outside the measured column when a preview disappears.
 function updatePreviewSpace(
   preview: PreviewSpace,
   column: HTMLElement,
@@ -75,26 +163,54 @@ function updatePreviewSpace(
   if (reset || (!following && !preview.space)) {
     preview.height = 0;
   } else if (following && foldingBottom > height) {
-    // Only replace space already scrolled through. A tall group can still
-    // collapse normally once the bounded reserve is full.
-    preview.limit = Math.min(scroller.clientHeight / 2, STREAM_ANCHOR_MAX_PX);
-    preview.height = Math.min(foldingBottom, height + preview.limit);
+    // The group already shrinks gradually. Only carry space from an actual
+    // preview. A second inset would snap away as soon as the column fits.
+    preview.limit = preview.space;
+    preview.height = preview.space ? Math.min(foldingBottom, height + preview.space) : 0;
+  } else if (
+    preview.height > height &&
+    column.querySelector('.tail-collapse[data-open="false"], .peek-collapse[data-open="false"]')
+  ) {
+    // The outgoing track itself holds the space. Reserving it again would
+    // lift the status row away from the composer before the reply arrives.
+    preview.height = 0;
   } else if (preview.height - height > preview.limit + 1) {
     preview.height = 0;
-  } else if (height >= preview.height) {
+  } else if (
+    following &&
+    preview.height - height > 1 &&
+    !preview.space &&
+    column.querySelector(".turn-group[data-fresh][data-active]")
+  ) {
+    // A second step replaces the standalone preview with a group.
+    // Keep the status at its old baseline until new content fills the gap.
+    preview.status = column.querySelector<HTMLElement>(".live") ?? undefined;
+  } else if (height >= preview.height - 1) {
+    // A fractional last frame of the detail exit is not a missing preview.
+    // Keep measuring instead of arming a release for a subpixel difference.
     const auto = following && column.querySelector<HTMLElement>(".tool-tail, .think-peek");
     // A manual close can briefly render the full output and its preview together.
     const closing = auto
       ? column.querySelector<HTMLElement>(':is(.tool-out-collapse, .act-collapse)[data-open="false"]')
       : null;
-    if (auto && !closing?.offsetHeight && !auto.querySelector('[aria-expanded="true"]')) {
+    if (
+      auto &&
+      !closing?.offsetHeight &&
+      !auto.closest('[data-open="false"]') &&
+      !auto.querySelector('[aria-expanded="true"]')
+    ) {
       preview.height = height;
-      // Include the preview's own margins, but never retain an entire expanded panel.
-      preview.limit = auto.parentElement?.offsetHeight ?? auto.offsetHeight;
+      // A standalone step also loses its spacing when it becomes
+      // the first row of a group. Never reserve a whole process group.
+      preview.limit =
+        auto.closest<HTMLElement>(".m.tight:not(.turn-group)")?.offsetHeight ??
+        auto.parentElement?.offsetHeight ??
+        auto.offsetHeight;
     } else {
       preview.height = 0;
     }
   }
+  if (preview.height && !scroller.dataset.holdPreview) scroller.dataset.holdPreview = "true";
   setPreviewSpace(preview, scroller, Math.min(scroller.clientHeight / 2, preview.height - height));
   // The guard must obey the same cap as the trailing space, particularly
   // on short phone viewports with the keyboard open.
@@ -112,6 +228,21 @@ function updatePreviewSpace(
 function computeStreamAnchorPx(clientHeight: number): number {
   if (clientHeight <= 0) return STREAM_ANCHOR_MIN_PX;
   return Math.min(STREAM_ANCHOR_MAX_PX, Math.max(STREAM_ANCHOR_MIN_PX, Math.round(clientHeight * 0.25)));
+}
+
+const ANIMATED_STEP_SELECTOR = [
+  '[data-line-wrap="glide"]',
+  "[data-stream-start]",
+  ".m.tight[data-fresh]:not(.turn-group)",
+  ".step-collapse:not([data-settled])",
+  '.tool-wrap[data-status="running"] > .tool-out-collapse',
+  '[data-live="true"] > .act-collapse',
+].join(", ");
+
+// A scroll event from the previous frame can see the next step before
+// ResizeObserver. Both paths must follow the same CSS animation directly.
+function isAnimatedStep(column: HTMLElement | null, delta: number): boolean {
+  return delta <= FOLLOW_FRAME_PX || (delta <= MAX_LINE_GROWTH_PX && !!column?.querySelector(ANIMATED_STEP_SELECTOR));
 }
 
 /**
@@ -147,22 +278,120 @@ interface PrependAnchor {
 
 export interface ThreadReadingAnchor {
   entryId: string;
-  /** The entry's top in scroll pixels, including progress inside a tall message. */
+  /** Offset from the readable top below any floating header, in scroll pixels. */
   offset: number;
+  /** Only used to reuse the measurement within a single scroll gesture. */
+  height?: number;
 }
 
 export function threadScrollScale(scroller: HTMLElement, viewportHeight: number): number {
-  return scroller.offsetHeight > 0 && viewportHeight > 0 ? viewportHeight / scroller.offsetHeight : 1;
+  const height = scroller.offsetHeight;
+  if (height <= 0 || viewportHeight <= 0) return 1;
+  // offsetHeight rounds to whole pixels. Treating that rounding as a
+  // transform amplifies a fraction of a pixel over a long restored offset.
+  const zoom = getActiveCssZoom();
+  return Math.abs(viewportHeight / zoom - height) <= 0.5 ? zoom : viewportHeight / height;
+}
+
+export function threadReadingInset(scroller: HTMLElement): number {
+  return Number.parseFloat(getComputedStyle(scroller).scrollPaddingTop) || 0;
+}
+
+type DisclosureMotion =
+  | { kind: "footer"; trigger: Element; offset: number }
+  | {
+      kind: "header";
+      trigger: Element;
+      from: number;
+      height: number;
+      limit: number;
+      closing: boolean;
+      room?: number;
+    };
+
+interface DisclosureOrigin {
+  trigger: Element;
+  offset: number;
+  parent?: DisclosureOrigin | undefined;
+}
+
+interface ThreadDisclosure {
+  motion?: DisclosureMotion;
+  paused: boolean;
+  /** Keep the enclosing summary's original position through nested details. */
+  origin?: DisclosureOrigin | undefined;
+}
+
+// Mounting hundreds of steps can take longer than the transition itself.
+// Start the grace period on the first frame that can show the new body.
+export function afterThreadDisclosure(finish: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const frame = requestAnimationFrame(() => {
+    timer = setTimeout(finish, THREAD_DISCLOSURE_MS);
+  });
+  return () => {
+    cancelAnimationFrame(frame);
+    clearTimeout(timer);
+  };
+}
+
+// The virtualizer can receive a row resize before the scroll event for
+// that frame. Share the controller's live anchor so a gesture releases both.
+const disclosures = new WeakMap<HTMLElement, React.RefObject<ThreadDisclosure | null>>();
+export function hasReadingFold(scroller: HTMLElement | null): boolean {
+  if (!scroller) return false;
+  const motion = disclosures.get(scroller)?.current?.motion;
+  return motion?.kind === "footer" && scroller.contains(motion.trigger);
+}
+
+function disclosureOffset(scroller: HTMLElement, trigger: Element): number {
+  const viewport = scroller.getBoundingClientRect();
+  return (trigger.getBoundingClientRect().top - viewport.top) / threadScrollScale(scroller, viewport.height);
+}
+
+function disclosureBody(trigger: Element): HTMLElement | null {
+  // A running step can have an outgoing preview ahead of its full body.
+  let body = trigger.nextElementSibling;
+  while (body?.matches(".tail-collapse, .peek-collapse, .tool-artifacts")) body = body.nextElementSibling;
+  return body instanceof HTMLElement && body.matches(".collapsible, .auto-resume-capsule-collapse, .work-exit")
+    ? body
+    : null;
+}
+
+// A several-screen group can use up the entire available scroll distance
+// in its first frame (or the last frame on close). Spread that distance
+// over the same grid transition, including reversals from a partial height.
+function disclosureTop(motion: Extract<DisclosureMotion, { kind: "header" }>): number {
+  const { from, height, limit, closing, trigger, room } = motion;
+  const body = disclosureBody(trigger);
+  if (!body) return room === undefined ? limit : from;
+  const end = closing ? 0 : body.firstElementChild?.scrollHeight;
+  if (end === undefined) return from;
+  // In history, make just enough room to read the output above the
+  // bottom fade. A long output stops with its heading still visible.
+  const target = room === undefined ? limit : Math.min(limit, from + Math.max(0, end - room));
+  if (height === end) return target;
+  const progress = Math.max(0, Math.min(1, (body.offsetHeight - height) / (end - height)));
+  return from + (target - from) * progress;
 }
 
 function captureReadingAnchor(scroller: HTMLElement): ThreadReadingAnchor | undefined {
   const bounds = scroller.getBoundingClientRect();
+  const scale = threadScrollScale(scroller, bounds.height);
+  // The floating header can cover the entire end of the preceding turn.
+  const visibleTop = bounds.top + threadReadingInset(scroller) * scale;
   for (const element of scroller.querySelectorAll<HTMLElement>("[data-find-entry]")) {
     const entryId = element.dataset.findEntry;
     if (!entryId) continue;
     const row = element.getBoundingClientRect();
-    if (row.height > 0 && row.bottom > bounds.top + 1 && row.top < bounds.bottom) {
-      return { entryId, offset: (row.top - bounds.top) / threadScrollScale(scroller, bounds.height) };
+    if (row.height > 0 && row.bottom > visibleTop + 1 && row.top < bounds.bottom) {
+      // After rotation only the previous reply's action row may remain under the header.
+      const footer = element.lastElementChild;
+      if (row.top < visibleTop && footer?.classList.contains("turn-foot")) {
+        const content = footer.previousElementSibling;
+        if (content && content.getBoundingClientRect().bottom <= visibleTop + 1) continue;
+      }
+      return { entryId, offset: (row.top - visibleTop) / scale, height: row.height / scale };
     }
   }
   return undefined;
@@ -170,27 +399,71 @@ function captureReadingAnchor(scroller: HTMLElement): ThreadReadingAnchor | unde
 
 const scrollMemory = new Map<string, ScrollBookmark>();
 
-export function saveScrollMemory(agentId: string, bookmark: ScrollBookmark): void {
+export function saveScrollMemory(agentId: string, bookmark: ScrollBookmark, paneId?: string): void {
   if (!agentId) return;
-  scrollMemory.delete(agentId);
-  scrollMemory.set(agentId, bookmark);
+  const key = paneId ? `${agentId}\0${paneId}` : agentId;
+  scrollMemory.delete(key);
+  scrollMemory.set(key, bookmark);
   if (scrollMemory.size > MAX_SCROLL_MEMORY) {
     const oldest = scrollMemory.keys().next().value;
     if (oldest !== undefined) scrollMemory.delete(oldest);
   }
 }
 
-export function readScrollMemory(agentId: string): ScrollBookmark | undefined {
-  const saved = scrollMemory.get(agentId);
+export function readScrollMemory(agentId: string, paneId?: string): ScrollBookmark | undefined {
+  // Two copies of the same conversation can be reading different messages.
+  // Window transfers have no destination pane yet and carry one bookmark.
+  const prefix = `${agentId}\0`;
+  let key = agentId;
+  if (paneId) {
+    if (scrollMemory.has(prefix + paneId)) key = prefix + paneId;
+  } else {
+    for (const candidate of scrollMemory.keys()) {
+      if (candidate === agentId || candidate.startsWith(prefix)) key = candidate;
+    }
+  }
+  const saved = scrollMemory.get(key);
   if (!saved) return undefined;
-  scrollMemory.delete(agentId);
-  scrollMemory.set(agentId, saved);
+  scrollMemory.delete(key);
+  scrollMemory.set(key, saved);
   return saved;
 }
 
 /** Clears persisted in-memory scroll bookmarks (useful in tests). */
 export function clearScrollMemoryForTests(): void {
   scrollMemory.clear();
+}
+
+// Returning to the tail changes the virtual list's anchor before the
+// scroll glide has actually landed. Keep the old rows for that commit.
+export function useWorkFoldReady(scrollRef: React.RefObject<HTMLDivElement | null>, pending: boolean, atTail: boolean) {
+  const [waiting, setWaiting] = useState(false);
+  useLayoutEffect(() => {
+    if (!pending || !atTail) {
+      setWaiting(pending);
+      return;
+    }
+    if (!waiting) return;
+    const el = scrollRef.current;
+    if (!el) {
+      setWaiting(false);
+      return;
+    }
+    // A downward gesture may stop just inside the reattach threshold.
+    // During the jump button's glide, let the last few pixels land too.
+    const settle = (threshold: number) => {
+      if (el.scrollHeight - el.clientHeight - el.scrollTop <= threshold) setWaiting(false);
+    };
+    const onScroll = () => settle(1);
+    const atRest = () => settle(REATTACH_PX);
+    const frame = requestAnimationFrame(atRest);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      cancelAnimationFrame(frame);
+      el.removeEventListener("scroll", onScroll);
+    };
+  }, [pending, atTail, waiting, scrollRef]);
+  return atTail && !waiting;
 }
 
 /** Callback-backed element ref that also behaves as a standard RefObject for downstream readers. */
@@ -222,8 +495,10 @@ export interface ThreadScrollController {
   /** Whether the floating jump-to-latest pill should be visible (hysteretic, overflow-aware). */
   showJump: boolean;
   readingEntryId: string | null;
+  /** Only the navigator subscribes while a gesture is in progress. */
+  scrollingEntry: StoreApi<string | null>;
   pinToLatest: () => void;
-  jumpToLatest: () => void;
+  jumpToLatest: (mode?: "instant") => void;
   setTextSelection: (active: boolean) => void;
   /** Detaches auto-follow cleanly before programmatic find or historical-turn navigation. */
   detachForNavigation: () => void;
@@ -233,21 +508,27 @@ export interface ThreadScrollController {
 
 export function useThreadScroll({
   agentId,
+  paneId,
   ready,
   isCached = false,
   pendingSend = false,
   windowTurns,
   offsetForAnchor,
+  onReaderIntent,
 }: {
   agentId: string;
+  paneId?: string;
   ready: boolean;
   isCached?: boolean | undefined;
   pendingSend?: boolean;
   windowTurns?: readonly Turn[] | undefined;
   offsetForAnchor?: (anchor: ThreadReadingAnchor) => number | undefined;
+  onReaderIntent?: (() => void) | undefined;
 }): ThreadScrollController {
   const shell = useContext(ShellContext);
-  const tabHidden = useTabHidden();
+  // Match the live rows' lifetime. On reveal the first observer delivery
+  // restores the reader or catches up to the tail before paint.
+  const tabHidden = useStreamHidden();
   const stageRef = useRef<HTMLDivElement>(null);
   const [scrollRef, scrollEl] = useTrackedRef<HTMLDivElement>();
   const [colRef, colEl] = useTrackedRef<HTMLDivElement>();
@@ -260,12 +541,15 @@ export function useThreadScroll({
   const prevCachedRef = useRef(isCached);
   const offsetForAnchorRef = useRef(offsetForAnchor);
   offsetForAnchorRef.current = offsetForAnchor;
+  const readerIntentRef = useRef(onReaderIntent);
+  readerIntentRef.current = onReaderIntent;
 
-  const initialSaved = useMemo(() => readScrollMemory(agentId), [agentId]);
+  const initialSaved = useMemo(() => readScrollMemory(agentId, paneId), [agentId, paneId]);
   const initialPinned = initialSaved ? initialSaved.pinned : true;
   const [pinned, setPinned] = useState(initialPinned);
   const [showJump, setShowJump] = useState(false);
   const [readingEntryId, setReadingEntryId] = useState<string | null>(initialSaved?.anchor?.entryId ?? null);
+  const [scrollingEntry] = useState(() => createStore<string | null>(() => null));
   const pinnedRef = useRef(initialPinned);
   const showJumpRef = useRef(false);
   const stickyRef = useRef(initialPinned);
@@ -283,15 +567,16 @@ export function useThreadScroll({
   const prependAnchorRef = useRef<PrependAnchor | null>(null);
   const lastUpwardIntentRef = useRef(0);
   const lastDownwardIntentRef = useRef(0);
-  const programmaticWriteAtRef = useRef(0);
+  const navigationAtRef = useRef(0);
   const lastScrollTopRef = useRef(0);
   const lastScrollHeightRef = useRef(0);
   const lastClientHeightRef = useRef(0);
   const lastClientWidthRef = useRef(0);
   const previousWindowRef = useRef(windowTurns);
   const scrollbarDraggingRef = useRef(false);
-  const disclosureRef = useRef<{ limit: number; until: number } | "paused" | null>(null);
+  const disclosureRef = useRef<ThreadDisclosure | null>(null);
   const previewRef = useRef<PreviewSpace | null>(null);
+  const previewTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const running = pendingSend || windowTurns?.at(-1)?.status === "running";
   // A completed turn may still have buffered Markdown and its last line
   // measurement in flight. Keep the follow glide through that settle window.
@@ -299,7 +584,7 @@ export function useThreadScroll({
   useLayoutEffect(() => {
     if (!ready || tabHidden) followUntilRef.current = 0;
     else if (running) followUntilRef.current = Infinity;
-    else if (followUntilRef.current === Infinity) followUntilRef.current = Date.now() + INITIAL_SETTLE_MS;
+    else if (followUntilRef.current === Infinity) followUntilRef.current = Date.now() + THREAD_SETTLE_MS;
   }, [ready, running, tabHidden]);
 
   const isCollapsed = useCallback((el: HTMLDivElement | null): boolean => {
@@ -414,23 +699,38 @@ export function useThreadScroll({
       const el = scrollRef.current;
       const anchor = !nextPinned && el ? (keepAnchor ?? captureReadingAnchor(el)) : undefined;
       const bm: ScrollBookmark = { pinned: nextPinned, scrollTop, anchor };
-      const previousEntryId = liveBookmarkRef.current.anchor?.entryId ?? null;
+      const wasPinned = liveBookmarkRef.current.pinned;
       liveBookmarkRef.current = bm;
-      saveScrollMemory(agentId, bm);
-      const nextEntryId = anchor?.entryId ?? null;
-      if (previousEntryId !== nextEntryId) setReadingEntryId(nextEntryId);
+      saveScrollMemory(agentId, bm, paneId);
+      scrollingEntry.setState(null);
+      if (!nextPinned || !wasPinned) setReadingEntryId(anchor?.entryId ?? null);
     },
-    [agentId, cancelBookmarkTimer, scrollRef],
+    [agentId, cancelBookmarkTimer, paneId, scrollRef, scrollingEntry],
   );
 
   const scheduleScrollBookmark = useCallback(
-    (nextPinned: boolean, scrollTop: number) => {
+    (nextPinned: boolean, scrollTop: number, sameLayout: boolean) => {
       if (nextPinned) {
         recordBookmark(true, scrollTop);
         return;
       }
-      liveBookmarkRef.current = { pinned: false, scrollTop, anchor: undefined };
-      saveScrollMemory(agentId, liveBookmarkRef.current);
+      // A tab can disappear or an earlier card can resize before the idle
+      // timer fires. Keep a local anchor now, but only publish the reading
+      // turn after settling. Within the same row just carry the scroll delta.
+      const previous = liveBookmarkRef.current;
+      const row = sameLayout && bookmarkTimerRef.current !== null ? previous.anchor : undefined;
+      const el = scrollRef.current;
+      let anchor: ThreadReadingAnchor | undefined;
+      if (row?.height) {
+        const offset = row.offset + previous.scrollTop - scrollTop;
+        if (offset <= 0 && offset + row.height > 1) anchor = { ...row, offset };
+      }
+      if (!anchor && el && offsetForAnchorRef.current) anchor = captureReadingAnchor(el);
+      liveBookmarkRef.current = { pinned: false, scrollTop, anchor };
+      // Reuse the measured row. A momentarily empty virtual window should
+      // not flash the tail while its next rows are being mounted.
+      if (anchor) scrollingEntry.setState(anchor.entryId);
+      saveScrollMemory(agentId, liveBookmarkRef.current, paneId);
       if (bookmarkTimerRef.current !== null) clearTimeout(bookmarkTimerRef.current);
       bookmarkTimerRef.current = setTimeout(() => {
         bookmarkTimerRef.current = null;
@@ -450,7 +750,7 @@ export function useThreadScroll({
         recordBookmark(false, el.scrollTop);
       }, 120);
     },
-    [agentId, recordBookmark, scrollRef],
+    [agentId, paneId, recordBookmark, scrollRef, scrollingEntry],
   );
 
   const writeScrollTop = useCallback(
@@ -460,9 +760,7 @@ export function useThreadScroll({
       const maxTop = Math.max(0, sh - ch);
       const clamped = Math.max(0, Math.min(maxTop, nextTop));
       if (Math.abs(el.scrollTop - clamped) > 0.5) {
-        const now = Date.now();
-        programmaticWriteAtRef.current = now;
-        el.dataset.threadScrollWriteAt = String(now);
+        markThreadScrollWrite(el);
         el.scrollTop = clamped;
       }
       // Record the browser's actual clamped offset so fractional-DPR bottom clamping never makes
@@ -475,6 +773,56 @@ export function useThreadScroll({
     },
     [],
   );
+
+  const cancelPreviewRelease = useCallback(() => {
+    if (previewTimerRef.current !== null) clearTimeout(previewTimerRef.current);
+    previewTimerRef.current = null;
+  }, []);
+
+  const schedulePreviewRelease = useCallback(() => {
+    if (!previewRef.current?.space || previewTimerRef.current !== null) return;
+    const release = () => {
+      previewTimerRef.current = null;
+      const el = scrollRef.current;
+      const preview = previewRef.current;
+      if (!preview?.space || !el || isCollapsed(el) || !readyRef.current) return;
+      const disclosure = disclosureRef.current;
+      if (selectionPauseRef.current || disclosure?.paused || disclosure?.motion || prependAnchorRef.current) return;
+      if (scrollbarDraggingRef.current || isKeyboardAnimating() || isComposerMorphing()) {
+        previewTimerRef.current = setTimeout(release, USER_SCROLL_INTENT_MS);
+        return;
+      }
+      if (!stickyRef.current) {
+        // Don't move a reader while content is arriving. Once settled, only
+        // rejoin if the entire distance below them is artificial padding.
+        if (followUntilRef.current === Infinity) return;
+        const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+        if (gap < preview.space) {
+          if (gap >= computeJumpThresholds(el.clientHeight).showPx) return;
+          stickyRef.current = true;
+          updatePinned(true);
+        }
+      }
+      releasePreviewSpace(preview, el);
+      syncJumpVisibility(el);
+    };
+    previewTimerRef.current = setTimeout(release, stickyRef.current ? THREAD_SETTLE_MS : USER_SCROLL_INTENT_MS);
+  }, [isCollapsed, scrollRef, syncJumpVisibility, updatePinned]);
+
+  useLayoutEffect(() => {
+    if (!ready || !scrollEl || tabHidden) return;
+    // Keep the final near-tail correction out of a wheel or touch gesture.
+    const afterScroll = () => {
+      cancelPreviewRelease();
+      schedulePreviewRelease();
+    };
+    if (!running && !pinned && previewRef.current) scrollEl.addEventListener("scroll", afterScroll, { passive: true });
+    schedulePreviewRelease();
+    return () => {
+      scrollEl.removeEventListener("scroll", afterScroll);
+      cancelPreviewRelease();
+    };
+  }, [cancelPreviewRelease, pinned, ready, running, schedulePreviewRelease, scrollEl, tabHidden]);
 
   useLayoutEffect(() => {
     // A keep-alive tab must retain its scroll range until the reading anchor
@@ -490,21 +838,29 @@ export function useThreadScroll({
     if (ready && scrollEl && !pinned) return;
     const preview = previewRef.current;
     scrollEl?.style.removeProperty("--thread-preview-floor");
-    if (ready && scrollEl && preview?.height && !restorePendingRef.current && !prefersReducedMotion()) {
-      // Stop may remove the live strip and a preview simultaneously. Include
-      // both in one release instead of snapping to the shorter column first.
+    if (
+      ready &&
+      scrollEl &&
+      preview &&
+      stickyRef.current &&
+      !restorePendingRef.current &&
+      !scrollbarDraggingRef.current &&
+      !isKeyboardAnimating() &&
+      !isComposerMorphing()
+    ) {
       const top = lastScrollTopRef.current;
-      const lost = top + scrollEl.clientHeight - scrollEl.scrollHeight;
-      if (lost > 1 && lost <= STREAM_ANCHOR_MAX_PX && !scrollbarDraggingRef.current) {
-        setPreviewSpace(preview, scrollEl, preview.space + lost);
-        writeScrollTop(scrollEl, top);
+      if (preview.height && !prefersReducedMotion()) {
+        // Stop can remove both a preview and the live strip. Release them together.
+        const lost = top + scrollEl.clientHeight - scrollEl.scrollHeight;
+        if (lost > 1 && lost <= STREAM_ANCHOR_MAX_PX) setPreviewSpace(preview, scrollEl, preview.space + lost);
       }
+      // A layout read between removing the tool and inserting its summary
+      // can clamp the browser even when the final height is unchanged.
+      // Repair only that backward step. New text still follows normally.
+      if (top > scrollEl.scrollTop + 0.5) writeScrollTop(scrollEl, top);
     }
+    if (scrollEl && preview) releasePreviewSpace(preview, scrollEl);
     previewRef.current = null;
-    if (scrollEl) {
-      delete scrollEl.dataset.holdPreview;
-      scrollEl.style.removeProperty("--thread-preview-space");
-    }
   }, [ready, running, pinned, scrollEl, tabHidden, writeScrollTop]);
 
   const cancelChase = useCallback(() => {
@@ -636,13 +992,16 @@ export function useThreadScroll({
         if (--remaining > 0 && typeof requestAnimationFrame === "function") {
           prependRafRef.current = requestAnimationFrame(settle);
         } else {
+          // The virtualizer may have corrected its estimate during these
+          // frames. Save the visible row without writing the scroll offset.
+          recordBookmark(false, top);
           clearPrependAnchor();
         }
       };
       if (typeof requestAnimationFrame === "function") prependRafRef.current = requestAnimationFrame(settle);
       else settle();
     },
-    [cancelPrependRaf, clearPrependAnchor, isCollapsed, scrollRef, syncEdges, syncJumpVisibility],
+    [cancelPrependRaf, clearPrependAnchor, isCollapsed, recordBookmark, scrollRef, syncEdges, syncJumpVisibility],
   );
 
   const settleReadingAnchor = useCallback(
@@ -784,11 +1143,17 @@ export function useThreadScroll({
     [cancelChase, isCollapsed, recordBookmark, scrollRef, syncEdges, writeScrollTop],
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: reset scroll tracking refs on agentId change even when both agents have undefined initialSaved
+  const mountedAgent = useRef(agentId);
   useLayoutEffect(() => {
+    // The mount refs already hold the saved position. Replaying layout
+    // effects must not undo an explicit list entry consumed on first mount.
+    if (mountedAgent.current === agentId) return clearPrependAnchor;
+    mountedAgent.current = agentId;
     const bookmark = initialSaved ?? { pinned: true, scrollTop: 0 };
     liveBookmarkRef.current = bookmark;
+    scrollingEntry.setState(null);
     selectionPauseRef.current = false;
+    disclosureRef.current = null;
     stickyRef.current = bookmark.pinned;
     updatePinned(bookmark.pinned);
     setReadingEntryId(bookmark.anchor?.entryId ?? null);
@@ -797,21 +1162,21 @@ export function useThreadScroll({
     initialSettleUntilRef.current = 0;
     lastUpwardIntentRef.current = 0;
     lastDownwardIntentRef.current = 0;
-    programmaticWriteAtRef.current = 0;
+    navigationAtRef.current = 0;
     scrollbarDraggingRef.current = false;
     lastScrollHeightRef.current = 0;
     lastClientHeightRef.current = 0;
     lastClientWidthRef.current = 0;
     lastScrollTopRef.current = 0;
     return clearPrependAnchor;
-  }, [agentId, initialSaved, clearPrependAnchor, updatePinned, updateShowJump]);
+  }, [agentId, initialSaved, clearPrependAnchor, updatePinned, updateShowJump, scrollingEntry]);
 
   // Extend the instant bottom-settle window when a cached IndexedDB snapshot upgrades to live network data.
   useLayoutEffect(() => {
     const wasCached = prevCachedRef.current;
     prevCachedRef.current = isCached;
     if (wasCached && !isCached && ready && stickyRef.current) {
-      initialSettleUntilRef.current = Date.now() + INITIAL_SETTLE_MS;
+      initialSettleUntilRef.current = Date.now() + THREAD_SETTLE_MS;
     }
   }, [isCached, ready]);
 
@@ -895,9 +1260,11 @@ export function useThreadScroll({
         delete scrollEl.dataset.scrollSettling;
       }
     };
-    // Keep the initial frame invisible until the pre-paint ResizeObserver pass positions scrollTop,
-    // preventing a 1-frame flash at scrollTop=0 before jumping to the bottom (especially on Web H5).
-    if (hasRo && stickyRef.current) {
+    // Keep a never-laid-out pinned mount invisible until the pre-paint ResizeObserver pass positions
+    // scrollTop, preventing a 1-frame flash at scrollTop=0 before jumping to the bottom. A keep-alive
+    // tab has already retained a valid viewport and scroll offset, so gating every reveal would turn
+    // an ordinary tab switch into a blank 120ms flash.
+    if (hasRo && stickyRef.current && !hadPositiveViewportRef.current) {
       scrollEl.dataset.scrollSettling = "true";
       settleFallbackTimer = setTimeout(clearSettlingPaintGate, SCROLL_SETTLING_FALLBACK_MS);
     }
@@ -905,6 +1272,30 @@ export function useThreadScroll({
     const releaseResizeAnchor = () => {
       resizeFrame = null;
       delete scrollEl.dataset.restoringAnchor;
+      // The resize can move the overscan boundary. Replacing a measured
+      // row with padding can shift the reader even when the column's total
+      // height stays constant, so the observer alone cannot catch it.
+      const bookmark = liveBookmarkRef.current;
+      if (
+        !bookmark.anchor ||
+        stickyRef.current ||
+        scrollbarDraggingRef.current ||
+        prependAnchorRef.current ||
+        Math.abs(scrollEl.scrollTop - bookmark.scrollTop) > 0.5
+      )
+        return;
+      const target = offsetForAnchorRef.current?.(bookmark.anchor);
+      if (target === undefined || Math.abs(target - bookmark.scrollTop) <= 0.5) return;
+      const top = writeScrollTop(scrollEl, target);
+      recordBookmark(false, top, bookmark.anchor);
+      syncEdges(lastScrollHeightRef.current, lastClientHeightRef.current, top);
+    };
+    // The DOM anchor already accounts for reflow above the reader. Let the
+    // virtualizer cache those rows without applying their deltas a second time.
+    const holdResizeAnchor = () => {
+      if (scrollEl.dataset.threadVirtualized !== "true" || resizeFrame !== null) return;
+      scrollEl.dataset.restoringAnchor = "true";
+      resizeFrame = requestAnimationFrame(releaseResizeAnchor);
     };
     // Stopping can remove both the preview and the live strip in one commit.
     // Keep only enough space for the reading position and a short scroll back
@@ -935,6 +1326,20 @@ export function useThreadScroll({
     // Reuse a live collection instead of querying the conversation on every streamed line.
     const closingGroups = colEl?.getElementsByClassName("proc-closing");
     const autoFolds = colEl?.getElementsByClassName("proc-auto-closing");
+    const workExits = colEl?.getElementsByClassName("work-exit");
+    let foldingTail: { height: number; top: number } | undefined;
+    const toolPreviews = colEl?.getElementsByClassName("tool-tail");
+    const thoughtPreviews = colEl?.getElementsByClassName("think-peek");
+    // Lazy cards higher in a non-virtual thread can finish loading well
+    // after the first paint. Keep a reference point across that load, not
+    // a new measurement on every line of a reply.
+    let pinnedAnchor: ThreadReadingAnchor | undefined;
+    const rememberPinnedAnchor = () => {
+      pinnedAnchor =
+        scrollEl.dataset.threadVirtualized !== "true" && offsetForAnchorRef.current && scrollEl.scrollTop > 0
+          ? captureReadingAnchor(scrollEl)
+          : undefined;
+    };
     const onResize = (entries?: ResizeObserverEntry[]) => {
       if (tabHiddenRef.current || !readyRef.current) return;
       const ch = scrollEl.clientHeight;
@@ -944,12 +1349,31 @@ export function useThreadScroll({
       const resized = prevWidth !== width || ch !== lastClientHeightRef.current;
       lastClientWidthRef.current = width;
       hadPositiveViewportRef.current = true;
+      const disclosure = disclosureRef.current;
+      const trigger = disclosure?.motion?.trigger ?? disclosure?.origin?.trigger;
+      if (trigger && (resized || !scrollEl.contains(trigger))) {
+        disclosureRef.current = disclosure?.paused ? { paused: true } : null;
+      }
       const preview = previewRef.current;
-      const box = preview && entries?.find((entry) => entry.target === colEl)?.borderBoxSize?.[0];
+      const box = entries?.find((entry) => entry.target === colEl)?.borderBoxSize?.[0];
       const priorSpace = preview?.space ?? 0;
       let readerTop: number | undefined;
-      if (preview && colEl && (box || resized)) {
-        const reset = !!disclosureRef.current || (stickyRef.current && isKeyboardAnimating());
+      // Most observed resizes are line wraps or tool entrances. A preview
+      // can only acquire space while its content is mounted. Keep handling
+      // any outstanding reserve through a close, detach or keyboard resize.
+      if (
+        preview &&
+        colEl &&
+        (box || resized) &&
+        (preview.height || preview.space || toolPreviews?.length || thoughtPreviews?.length)
+      ) {
+        // A manually closing group still contains its live preview for the
+        // entire exit. Reserving it again makes the status jump at unmount.
+        const reset =
+          disclosureRef.current?.paused ||
+          !!disclosureRef.current?.motion ||
+          (!!closingGroups?.length && !autoFolds?.length) ||
+          (stickyRef.current && isKeyboardAnimating());
         if (!reset && !stickyRef.current && !scrollbarDraggingRef.current && preview.height > 0) {
           // A wider shell can resize the scroller without changing the reading column.
           const height = box?.blockSize ?? preview.height - preview.space;
@@ -962,25 +1386,34 @@ export function useThreadScroll({
             box.blockSize,
             stickyRef.current && !scrollbarDraggingRef.current,
             resized || reset,
-            autoFolds?.length ? liveBookmarkRef.current.scrollTop + ch : 0,
+            autoFolds?.length && liveBookmarkRef.current.scrollTop > 0 ? liveBookmarkRef.current.scrollTop + ch : 0,
           );
         }
+        if (preview.space) schedulePreviewRelease();
+        else cancelPreviewRelease();
       }
       const sh = scrollEl.scrollHeight;
+      const priorTail = foldingTail;
+      foldingTail = workExits?.length ? { height: sh, top: scrollEl.scrollTop } : undefined;
+      // A tab can hide midway through a disclosure. On reveal, let the same
+      // control finish at its current height instead of restoring a partial frame.
+      if (disclosureRef.current?.motion) restorePendingRef.current = false;
       if (restorePendingRef.current) {
         restorePendingRef.current = false;
         const pinned = stickyRef.current || (!selectionPauseRef.current && sh <= ch + FIT_EPSILON_PX);
         stickyRef.current = pinned;
         updatePinned(pinned);
-        if (pinned) initialSettleUntilRef.current = Date.now() + INITIAL_SETTLE_MS;
+        if (pinned) initialSettleUntilRef.current = Date.now() + THREAD_SETTLE_MS;
         const anchor = liveBookmarkRef.current.anchor;
         const anchoredTop = readerTop ?? (anchor && offsetForAnchorRef.current?.(anchor));
+        if (!pinned && anchoredTop !== undefined) holdResizeAnchor();
         const top = writeScrollTop(
           scrollEl,
           pinned ? sh - ch : (anchoredTop ?? liveBookmarkRef.current.scrollTop),
           sh,
           ch,
         );
+        if (pinned) rememberPinnedAnchor();
         clearSettlingPaintGate();
         recordBookmark(pinned, top, anchor);
         syncEdges(sh, ch, top);
@@ -1023,15 +1456,18 @@ export function useThreadScroll({
         }
         // Follow an expanding disclosure only until its trigger reaches the readable top edge.
         // Explicitly opening a long trace then takes the same precedence as scrolling up.
-        const opening = disclosureRef.current;
-        if (opening === "paused" || (opening && (resized || Date.now() > opening.until))) disclosureRef.current = null;
-        else if (opening && maxTop > opening.limit) {
-          disclosureRef.current = "paused";
+        const opening = disclosureRef.current?.motion;
+        const limit = opening?.kind === "header" ? disclosureTop(opening) : Infinity;
+        if (opening && maxTop > limit + 0.5) {
+          disclosureRef.current =
+            opening.kind === "header" && disclosureBody(opening.trigger)
+              ? { paused: true, motion: opening }
+              : { paused: true };
           cancelChase();
           cancelPinRaf();
           stickyRef.current = false;
           updatePinned(false);
-          const top = writeScrollTop(scrollEl, opening.limit, sh, ch);
+          const top = writeScrollTop(scrollEl, limit, sh, ch);
           recordBookmark(false, top);
           syncEdges(sh, ch, top);
           syncJumpVisibility(scrollEl);
@@ -1049,17 +1485,44 @@ export function useThreadScroll({
         }
         const now = Date.now();
         const settlingInitial = now < initialSettleUntilRef.current;
+        // Entrances and live line wraps already interpolate the layout. If
+        // a slow frame spans several increments, don't start a second glide.
         const incrementalAnchor =
-          (now >= followUntilRef.current || resized || !!opening) &&
           chaseRafRef.current === null &&
           delta > 0 &&
-          delta <= Math.max(computeStreamAnchorPx(ch), Math.ceil(preview?.space ?? 0));
+          delta <= Math.max(computeStreamAnchorPx(ch), Math.ceil(preview?.space ?? 0)) &&
+          (now >= followUntilRef.current || resized || isAnimatedStep(colEl, delta));
         // Rewrapping existing messages during a split can move the tail by
         // several screens. Keep it pinned before paint, even mid-glide.
         const reflow = (prevWidth > 0 && width !== prevWidth) || (prevCh > 0 && ch !== prevCh);
-        chaseToBottom(reflow || settlingInitial || incrementalAnchor, false, sh, ch);
+        // Only skip the glide when restoring the same message would put
+        // us exactly at the new bottom. Growth below it is still a reply.
+        const shiftedTop =
+          pinnedAnchor && !reflow && delta > MAX_LINE_GROWTH_PX && !chaseForceGlideRef.current
+            ? offsetForAnchorRef.current?.(pinnedAnchor)
+            : undefined;
+        const shiftedAbove = shiftedTop !== undefined && Math.abs(shiftedTop - maxTop) <= 1;
+        // Manual disclosures already interpolate height. Chasing a fast
+        // frame a second time moves the reply away and then back again.
+        chaseToBottom(reflow || settlingInitial || incrementalAnchor || !!opening || shiftedAbove, false, sh, ch);
+        if (reflow) rememberPinnedAnchor();
         syncJumpVisibility(scrollEl);
       } else {
+        pinnedAnchor = undefined;
+        // A footer moves with the bottom of the changing block. The first visible
+        // message can be that same block, and its top no longer locates the reader.
+        const fold = disclosureRef.current?.motion;
+        if (fold?.kind === "footer") {
+          readerTop = scrollEl.scrollTop + disclosureOffset(scrollEl, fold.trigger) - fold.offset;
+        } else if (fold) {
+          readerTop = disclosureTop(fold);
+        } else if (priorTail && sh < priorTail.height && !resized && !scrollbarDraggingRef.current) {
+          // Scrolling up mid-fold detaches the reader. Keep the distance
+          // they just scrolled even when the next frame clamps scrollTop.
+          const top = scrollEl.scrollTop;
+          readerTop = (top >= sh - ch ? priorTail.top : top) - (priorTail.height - sh);
+          if (foldingTail) foldingTail.top = Math.max(0, readerTop);
+        }
         const bookmark = liveBookmarkRef.current;
         const anchor = bookmark.anchor;
         // Late media above a settled reader can move the row without resizing
@@ -1071,28 +1534,19 @@ export function useThreadScroll({
           Math.abs(scrollEl.scrollTop - bookmark.scrollTop) <= 0.5;
         const anchoredTop =
           readerTop ?? (anchor && (resized || contentShift) ? offsetForAnchorRef.current?.(anchor) : undefined);
-        // The DOM anchor includes both the new inset and all reflowed rows.
-        // Row observers delivered later in this frame should cache their new
-        // sizes without moving the reader by the same row deltas again.
-        if (
-          resized &&
-          anchoredTop !== undefined &&
-          scrollEl.dataset.threadVirtualized === "true" &&
-          resizeFrame === null
-        ) {
-          scrollEl.dataset.restoringAnchor = "true";
-          resizeFrame = requestAnimationFrame(releaseResizeAnchor);
-        }
+        if (resized && anchoredTop !== undefined) holdResizeAnchor();
         let effectiveTop: number | undefined;
         if (anchoredTop !== undefined && (resized || Math.abs(anchoredTop - scrollEl.scrollTop) > 0.5)) {
           effectiveTop = writeScrollTop(scrollEl, anchoredTop, sh, ch);
-          recordBookmark(false, effectiveTop, anchor);
+          if (fold) scheduleScrollBookmark(false, effectiveTop, false);
+          else recordBookmark(false, effectiveTop, anchor);
         }
         const fitsNow = ch > 0 && sh <= ch + FIT_EPSILON_PX;
         const overflowedBefore = prevCh > 0 && prevSh > prevCh + FIT_EPSILON_PX;
         // Only auto-resume a disclosure pause when folding brings the tail back into view.
         // A reader who scrolled away has already cleared the pause and keeps their bookmark.
-        const resume = disclosureRef.current === "paused" && sh - ch <= scrollEl.scrollTop + 1;
+        const opening = fold?.kind === "header" && !fold.closing;
+        const resume = disclosureRef.current?.paused && !opening && sh - ch <= scrollEl.scrollTop + 1;
         if (!selectionPauseRef.current && ((fitsNow && overflowedBefore) || resume)) {
           disclosureRef.current = null;
           stickyRef.current = true;
@@ -1125,6 +1579,11 @@ export function useThreadScroll({
       }
     });
     const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(onResize) : null;
+    const stopMove =
+      ro &&
+      reobserveOnTabMove(scrollEl, ro, () => {
+        restorePendingRef.current = true;
+      });
     if (ro) {
       ro.observe(scrollEl);
       if (colEl) ro.observe(colEl);
@@ -1132,12 +1591,37 @@ export function useThreadScroll({
       onResize();
     }
     return () => {
+      // The compositor can move between the last scroll event and a tab switch.
+      // Save that last gesture before the virtualizer reattaches at its old offset.
+      // A collapsed or resized viewport must keep its existing reading anchor.
+      if (
+        tabHiddenRef.current &&
+        !stickyRef.current &&
+        !restorePendingRef.current &&
+        !prependAnchorRef.current &&
+        (scrollbarDraggingRef.current ||
+          Date.now() - Math.max(lastUpwardIntentRef.current, lastDownwardIntentRef.current) <= USER_SCROLL_INTENT_MS)
+      ) {
+        const top = scrollEl.scrollTop;
+        if (
+          Math.abs(top - lastScrollTopRef.current) > 0.5 &&
+          top >= 0 &&
+          top <= lastScrollHeightRef.current - lastClientHeightRef.current &&
+          scrollEl.clientHeight > 0 &&
+          scrollEl.clientHeight === lastClientHeightRef.current &&
+          scrollEl.clientWidth === lastClientWidthRef.current &&
+          top < scrollEl.scrollHeight - lastClientHeightRef.current - 1
+        ) {
+          recordBookmark(false, top);
+        }
+      }
       stopKeyboardAnim();
       clearSettlingPaintGate();
       if (resizeFrame !== null) {
         cancelAnimationFrame(resizeFrame);
-        releaseResizeAnchor();
+        delete scrollEl.dataset.restoringAnchor;
       }
+      stopMove?.();
       ro?.disconnect();
       cancelPinRaf();
       cancelChase();
@@ -1148,10 +1632,13 @@ export function useThreadScroll({
     cancelChase,
     cancelJumpShowTimer,
     cancelPinRaf,
+    cancelPreviewRelease,
     chaseToBottom,
     colEl,
     ready,
     recordBookmark,
+    schedulePreviewRelease,
+    scheduleScrollBookmark,
     scrollEl,
     syncEdges,
     syncJumpVisibility,
@@ -1169,24 +1656,32 @@ export function useThreadScroll({
     const el = scrollEl;
     if (!el || tabHidden) return;
 
+    let tailGesture: "nudge" | "down" | null = null;
     const markUpwardIntent = () => {
+      if (stickyRef.current) tailGesture = "nudge";
+      else if (tailGesture === "down") tailGesture = null;
+      readerIntentRef.current?.();
       selectionPauseRef.current = false;
       disclosureRef.current = null;
       lastUpwardIntentRef.current = Date.now();
     };
 
     const markDownwardIntent = () => {
+      tailGesture = "down";
+      readerIntentRef.current?.();
       selectionPauseRef.current = false;
       disclosureRef.current = null;
       restorePendingRef.current = false;
       lastDownwardIntentRef.current = Date.now();
       lastUpwardIntentRef.current = 0;
-      // A very short viewport can exhaust the reserve. A downward gesture at
-      // the physical end will not produce a scroll event to reattach us.
-      if (!stickyRef.current && previewRef.current?.space && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
+      // A fold or resize can leave a reader at the physical end. There is
+      // no remaining travel to produce a scroll event on a downward gesture.
+      if (!stickyRef.current && !prependAnchorRef.current && el.scrollHeight - el.clientHeight - el.scrollTop <= 1) {
         stickyRef.current = true;
         updatePinned(true);
         recordBookmark(true, el.scrollTop);
+        syncJumpVisibility(el);
+        syncEdges();
       }
     };
 
@@ -1194,6 +1689,9 @@ export function useThreadScroll({
       markUpwardIntent();
       restorePendingRef.current = false;
       initialSettleUntilRef.current = 0;
+      // After the first wheel event the native scroll listener owns the
+      // measurements. Re-reading on every trackpad tick also loses its delta.
+      if (!stickyRef.current) return;
       const ch = el.clientHeight;
       const sh = el.scrollHeight;
       const maxTop = Math.max(0, sh - ch);
@@ -1209,26 +1707,81 @@ export function useThreadScroll({
       syncJumpVisibility(el);
     };
 
+    let cancelDisclosure: (() => void) | undefined;
+    const watchDisclosure = (motion: DisclosureMotion) => {
+      cancelDisclosure = afterThreadDisclosure(() => {
+        const current = disclosureRef.current;
+        if (current?.motion !== motion) return;
+        // Keep the original position through a quick close / reopen reversal.
+        if (motion.kind === "header" && motion.closing && current.origin?.trigger === motion.trigger) {
+          current.origin = current.origin.parent;
+        }
+        delete current.motion;
+        if (!current.paused && !current.origin) disclosureRef.current = null;
+      });
+    };
+    if (disclosureRef.current?.motion) watchDisclosure(disclosureRef.current.motion);
     // Measure once, before React mounts the body. Keyboard activations also dispatch a click.
     const onDisclosure = (event: MouseEvent) => {
-      if (!stickyRef.current || !(event.target instanceof Element)) return;
-      disclosureRef.current = null;
-      const trigger = event.target.closest(
-        'button:is(.compact-pill, .act-line, .tool, .q-answered-sum)[aria-expanded="false"]',
-      );
+      if (!(event.target instanceof Element)) return;
+      const trigger = event.target.closest(THREAD_DISCLOSURE_SELECTOR);
       if (!trigger) return;
-      const viewport = el.getBoundingClientRect();
-      const offset = (trigger.getBoundingClientRect().top - viewport.top) / threadScrollScale(el, viewport.height);
-      const inset = Math.max(28, Number.parseFloat(getComputedStyle(el).scrollPaddingTop) || 0);
-      disclosureRef.current = {
-        limit: el.scrollTop + Math.max(0, offset - inset),
-        until: Date.now() + USER_SCROLL_INTENT_MS,
-      };
+      tailGesture = null;
+      readerIntentRef.current?.();
+      cancelDisclosure?.();
+      const { motion: previous, paused = false } = disclosureRef.current ?? {};
+      let origin = disclosureRef.current?.origin;
+      // A sibling replaces its predecessor, but inspecting a child must not
+      // discard the return position of any enclosing disclosure.
+      while (origin && origin.trigger !== trigger && !disclosureBody(origin.trigger)?.contains(trigger)) {
+        origin = origin.parent;
+      }
+      const parent = origin?.trigger === trigger ? origin.parent : origin;
+      const next: ThreadDisclosure = { paused, origin: parent };
+      disclosureRef.current = paused || parent ? next : null;
+      cancelChase();
+      cancelPinRaf();
+      let motion: DisclosureMotion;
+      if (trigger.matches(FOLD_FOOTER_SELECTOR)) {
+        // A reversal can land after layout advances but before the next resize delivery.
+        const offset =
+          previous?.kind === "footer" && previous.trigger === trigger ? previous.offset : disclosureOffset(el, trigger);
+        motion = { kind: "footer", trigger, offset };
+      } else {
+        const closing = trigger.getAttribute("aria-expanded") === "true" || trigger.matches("details[open] > summary");
+        const from = el.scrollTop;
+        const height = disclosureBody(trigger)?.offsetHeight ?? 0;
+        if (closing) {
+          let limit = Math.max(0, el.scrollHeight - height - el.clientHeight);
+          if (origin?.trigger === trigger) {
+            limit = Math.min(limit, Math.max(0, from + disclosureOffset(el, trigger) - origin.offset));
+            next.origin = origin;
+          }
+          if (stickyRef.current || from <= limit) return;
+          motion = { kind: "header", trigger, from, height, limit, closing };
+        } else {
+          const inset = Math.max(28, threadReadingInset(el));
+          const offset = disclosureOffset(el, trigger);
+          const limit = from + Math.max(0, offset - inset);
+          motion = { kind: "header", trigger, from, height, limit, closing };
+          const reversingFollow = paused && previous?.trigger === trigger && !origin;
+          if (!stickyRef.current && !reversingFollow) {
+            // Leave the jump button and the dock fade clear. The visible
+            // heading is also the way back when closing without scrolling.
+            const bottom = el.clientHeight - Math.min(72, el.clientHeight / 5);
+            motion.room = bottom - offset - trigger.clientHeight;
+            next.origin = origin?.trigger === trigger ? origin : { trigger, offset, parent };
+          }
+        }
+      }
+      next.motion = motion;
+      disclosureRef.current = next;
+      watchDisclosure(motion);
     };
 
     const onWheel = (e: WheelEvent) => {
       // Ignore horizontal-dominant gestures (e.g. scrolling wide code blocks or tables sideways) and sub-pixel noise.
-      if (Math.abs(e.deltaY) < 0.5 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
+      if (e.ctrlKey || Math.abs(e.deltaY) < 0.5 || Math.abs(e.deltaX) > Math.abs(e.deltaY)) return;
       if (canNestedScrollConsumeY(e.target, el, e.deltaY)) return;
       if (e.deltaY < 0) {
         detachByUser();
@@ -1244,6 +1797,7 @@ export function useThreadScroll({
       const rect = el.getBoundingClientRect();
       const scrollbarZone = Math.max(20, el.offsetWidth - el.clientWidth);
       if (e.clientX >= rect.right - scrollbarZone) {
+        readerIntentRef.current?.();
         selectionPauseRef.current = false;
         initialSettleUntilRef.current = 0;
         restorePendingRef.current = false;
@@ -1280,6 +1834,9 @@ export function useThreadScroll({
       // Switching tabs should not detach a thread that's following new messages.
       if (isSystemShortcut(ke) || isTabSwitchShortcut(ke, shellRef.current?.ui?.getState?.().prefs.shortcuts)) return;
       const target = ke.target as HTMLElement | null;
+      // The native listener runs before the navigator's React key handler.
+      // Browsing previews must not detach or reattach the transcript.
+      if (target?.closest?.(".turn-nav")) return;
       const isEditable =
         !!target &&
         (target.tagName === "INPUT" ||
@@ -1303,14 +1860,16 @@ export function useThreadScroll({
       const maxTop = Math.max(0, sh - ch);
       // Clamp to [0, maxTop] so macOS elastic rubber-band overscroll never synthesizes fake movement.
       const top = Math.max(0, Math.min(maxTop, el.scrollTop));
+      const virtualTop = virtualCorrections.get(el);
+      if (virtualTop !== undefined) virtualCorrections.delete(el);
       const prepend = prependAnchorRef.current;
       if (prepend) {
         syncEdges(sh, ch, top);
         const nowPrepend = Date.now();
-        const virtWriteAt = Number(el.dataset.virtScrollWriteAt || 0);
+        const threadWriteAt = lastThreadScrollWrite(el);
         const recentProg =
-          nowPrepend - programmaticWriteAtRef.current <= PROGRAMMATIC_SCROLL_WINDOW_MS ||
-          (virtWriteAt > 0 && nowPrepend - virtWriteAt <= PROGRAMMATIC_SCROLL_WINDOW_MS);
+          nowPrepend - navigationAtRef.current <= PROGRAMMATIC_SCROLL_WINDOW_MS ||
+          (threadWriteAt > 0 && nowPrepend - threadWriteAt <= PROGRAMMATIC_SCROLL_WINDOW_MS);
         lastScrollTopRef.current = top;
         lastScrollHeightRef.current = sh;
         lastClientHeightRef.current = ch;
@@ -1339,6 +1898,7 @@ export function useThreadScroll({
 
       const now = Date.now();
       const gap = Math.max(0, maxTop - top);
+      if (tailGesture === "nudge" && gap > EDGE_PX) tailGesture = null;
 
       const prevTop = lastScrollTopRef.current;
       const prevSh = lastScrollHeightRef.current;
@@ -1360,11 +1920,12 @@ export function useThreadScroll({
       const fitsInViewport = ch > 0 && maxTop <= FIT_EPSILON_PX;
       const contentGrew = sh > prevSh + 1;
       const kbWriteAt = Number(el.dataset.kbScrollWriteAt || 0);
-      const virtWriteAt = Number(el.dataset.virtScrollWriteAt || 0);
+      const threadWriteAt = lastThreadScrollWrite(el);
       const isProgrammatic =
-        now - programmaticWriteAtRef.current <= PROGRAMMATIC_SCROLL_WINDOW_MS ||
+        (virtualTop !== undefined && Math.abs(top - virtualTop) <= 0.5) ||
+        now - navigationAtRef.current <= PROGRAMMATIC_SCROLL_WINDOW_MS ||
         (kbWriteAt > 0 && now - kbWriteAt <= PROGRAMMATIC_SCROLL_WINDOW_MS) ||
-        (virtWriteAt > 0 && now - virtWriteAt <= PROGRAMMATIC_SCROLL_WINDOW_MS);
+        (threadWriteAt > 0 && now - threadWriteAt <= PROGRAMMATIC_SCROLL_WINDOW_MS);
 
       if (scrollbarDraggingRef.current) {
         if (movedUp) {
@@ -1379,6 +1940,25 @@ export function useThreadScroll({
       const upwardIntent = now - lastUpwardIntentRef.current <= USER_SCROLL_INTENT_MS;
       const downwardIntent =
         (scrollbarDraggingRef.current && !movedUp) || now - lastDownwardIntentRef.current <= USER_SCROLL_INTENT_MS;
+
+      // During an overscan swap or rotation the browser can clamp against
+      // a shorter intermediate list. The replacement padding is already
+      // present by the time this event arrives, before the column observer.
+      if (
+        stickyRef.current &&
+        prevMaxTop - prevTop <= 1 &&
+        movedUp &&
+        gap > 1 &&
+        el.dataset.threadVirtualized === "true" &&
+        (maxTopShrank || prevCh !== ch || lastClientWidthRef.current !== el.clientWidth) &&
+        !scrollbarDraggingRef.current &&
+        !upwardIntent &&
+        !isKeyboardAnimating() &&
+        !isComposerMorphing()
+      ) {
+        chaseToBottom(true, false, sh, ch);
+        return;
+      }
 
       if (!stickyRef.current) {
         // Rotation can deliver a delayed virtualizer scroll in the new layout
@@ -1399,7 +1979,7 @@ export function useThreadScroll({
         // without an intentional downward scroll.
         const reachedBottom =
           gap <= REATTACH_PX && !upwardIntent && !movedUp && ((movedDown && !isProgrammatic) || downwardIntent);
-        if (!selectionPauseRef.current && (fitsInViewport || reachedBottom)) {
+        if (!selectionPauseRef.current && (fitsInViewport || (reachedBottom && !disclosureRef.current?.motion))) {
           stickyRef.current = true;
           updatePinned(true);
         } else {
@@ -1420,8 +2000,11 @@ export function useThreadScroll({
           stickyRef.current = false;
           updatePinned(false);
         } else if (!userMovedUp && !layoutMoving && (gap > DETACH_PX || contentGrew)) {
-          const incrementalAnchor = now >= followUntilRef.current && gap > 0 && gap <= computeStreamAnchorPx(ch);
+          const incrementalAnchor =
+            gap <= computeStreamAnchorPx(ch) &&
+            (now >= followUntilRef.current || (contentGrew && isAnimatedStep(colEl, gap)));
           chaseToBottom(incrementalAnchor, false, sh, ch);
+          if (incrementalAnchor) return;
         }
       }
 
@@ -1437,9 +2020,36 @@ export function useThreadScroll({
         Math.abs(top - bookmark.scrollTop) <= 0.5
       )
         return;
-      scheduleScrollBookmark(stickyRef.current, top);
+      scheduleScrollBookmark(stickyRef.current, top, sh === prevSh && ch === prevCh);
     };
 
+    // Wait for the native gesture (including inertia) to finish. A tiny
+    // trackpad bounce at the tail or a downward stop inside the button's
+    // hide threshold should not leave the next reply detached.
+    const settleTail = () => {
+      const gesture = tailGesture;
+      tailGesture = null;
+      if (
+        !gesture ||
+        selectionPauseRef.current ||
+        disclosureRef.current ||
+        prependAnchorRef.current ||
+        scrollbarDraggingRef.current ||
+        isCollapsed(el)
+      )
+        return;
+      const intent = gesture === "down" ? lastDownwardIntentRef.current : lastUpwardIntentRef.current;
+      if (intent <= navigationAtRef.current || Date.now() - intent > USER_SCROLL_INTENT_MS) return;
+      const gap = el.scrollHeight - el.clientHeight - el.scrollTop;
+      if (gap > (gesture === "down" ? computeJumpThresholds(el.clientHeight).hidePx : EDGE_PX)) return;
+      lastUpwardIntentRef.current = 0;
+      stickyRef.current = true;
+      updatePinned(true);
+      syncJumpVisibility(el);
+      chaseToBottom(false);
+    };
+
+    disclosures.set(el, disclosureRef);
     el.addEventListener("click", onDisclosure, true);
     el.addEventListener("wheel", onWheel, { passive: true });
     const stopTouch = observeThreadTouch(el, {
@@ -1449,18 +2059,22 @@ export function useThreadScroll({
     });
     el.addEventListener("pointerdown", onPointerDown, { passive: true });
     el.addEventListener("scroll", onScroll, { passive: true });
+    el.addEventListener("scrollend", settleTail);
     keyHost.addEventListener("keydown", onKeyDown, { passive: true });
     window.addEventListener("pointerup", onPointerEnd, { passive: true });
     window.addEventListener("pointercancel", onPointerEnd, { passive: true });
 
     return () => {
       cancelBookmarkTimer();
-      disclosureRef.current = null;
+      cancelDisclosure?.();
+      disclosures.delete(el);
+      if (!tabHiddenRef.current) disclosureRef.current = null;
       el.removeEventListener("click", onDisclosure, true);
       el.removeEventListener("wheel", onWheel);
       stopTouch();
       el.removeEventListener("pointerdown", onPointerDown);
       el.removeEventListener("scroll", onScroll);
+      el.removeEventListener("scrollend", settleTail);
       keyHost.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("pointerup", onPointerEnd);
       window.removeEventListener("pointercancel", onPointerEnd);
@@ -1470,6 +2084,7 @@ export function useThreadScroll({
     cancelChase,
     cancelPinRaf,
     chaseToBottom,
+    colEl,
     isCollapsed,
     recordBookmark,
     scheduleScrollBookmark,
@@ -1481,6 +2096,7 @@ export function useThreadScroll({
   ]);
 
   const pinToLatest = useCallback(() => {
+    readerIntentRef.current?.();
     selectionPauseRef.current = false;
     disclosureRef.current = null;
     clearPrependAnchor();
@@ -1513,43 +2129,56 @@ export function useThreadScroll({
     updateShowJump,
   ]);
 
-  const jumpToLatest = useCallback(() => {
-    selectionPauseRef.current = false;
-    disclosureRef.current = null;
-    clearPrependAnchor();
-    const el = scrollRef.current;
-    lastUpwardIntentRef.current = 0;
-    initialSettleUntilRef.current = 0;
-    stickyRef.current = true;
-    updatePinned(true);
-    cancelJumpShowTimer();
-    updateShowJump(false);
-    cancelPinRaf();
-    if (!el || isCollapsed(el)) return;
-    if (prefersReducedMotion()) {
-      cancelChase();
-      const top = writeScrollTop(el, el.scrollHeight);
-      recordBookmark(true, top);
-      syncEdges();
-      return;
-    }
-    // Always use our damped rAF chase so chaseRafRef stays active across any distance
-    // (never re-detaching sticky-follow mid-jump) and tracks live streaming growth cleanly.
-    chaseToBottom(false, true);
-  }, [
-    cancelChase,
-    cancelJumpShowTimer,
-    cancelPinRaf,
-    chaseToBottom,
-    clearPrependAnchor,
-    isCollapsed,
-    recordBookmark,
-    scrollRef,
-    syncEdges,
-    updatePinned,
-    updateShowJump,
-    writeScrollTop,
-  ]);
+  const jumpToLatest = useCallback(
+    (mode?: "instant") => {
+      selectionPauseRef.current = false;
+      disclosureRef.current = null;
+      clearPrependAnchor();
+      const el = scrollRef.current;
+      lastUpwardIntentRef.current = 0;
+      initialSettleUntilRef.current = 0;
+      stickyRef.current = true;
+      updatePinned(true);
+      cancelJumpShowTimer();
+      updateShowJump(false);
+      cancelPinRaf();
+      if (mode === "instant") {
+        // List navigation may arrive before the viewport exists or while a
+        // kept-alive tab is hidden. Replace both the live and saved anchors.
+        cancelChase();
+        navigationAtRef.current = 0;
+        initialSettleUntilRef.current = Date.now() + THREAD_SETTLE_MS;
+        recordBookmark(true, 0);
+        if (el && !isCollapsed(el)) chaseToBottom(true);
+        return;
+      }
+      if (!el || isCollapsed(el)) return;
+      if (prefersReducedMotion()) {
+        cancelChase();
+        const top = writeScrollTop(el, el.scrollHeight);
+        recordBookmark(true, top);
+        syncEdges();
+        return;
+      }
+      // Always use our damped rAF chase so chaseRafRef stays active across any distance
+      // (never re-detaching sticky-follow mid-jump) and tracks live streaming growth cleanly.
+      chaseToBottom(false, true);
+    },
+    [
+      cancelChase,
+      cancelJumpShowTimer,
+      cancelPinRaf,
+      chaseToBottom,
+      clearPrependAnchor,
+      isCollapsed,
+      recordBookmark,
+      scrollRef,
+      syncEdges,
+      updatePinned,
+      updateShowJump,
+      writeScrollTop,
+    ],
+  );
 
   // A transcript selection owns the viewport even if it began before the
   // first overflow. Clearing it can rejoin a nearby tail, but must never
@@ -1596,13 +2225,14 @@ export function useThreadScroll({
 
   const detachForNavigation = useCallback(() => {
     selectionPauseRef.current = false;
+    disclosureRef.current = null;
     clearPrependAnchor();
     stickyRef.current = false;
     restorePendingRef.current = false;
     initialSettleUntilRef.current = 0;
     lastUpwardIntentRef.current = Date.now();
     lastDownwardIntentRef.current = 0;
-    programmaticWriteAtRef.current = Date.now();
+    navigationAtRef.current = Date.now();
     cancelChase();
     cancelPinRaf();
     updatePinned(false);
@@ -1691,6 +2321,7 @@ export function useThreadScroll({
     pinned,
     showJump,
     readingEntryId,
+    scrollingEntry,
     pinToLatest,
     jumpToLatest,
     setTextSelection,

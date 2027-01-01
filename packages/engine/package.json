@@ -5,14 +5,19 @@
   "type": "module",
   "license": "Apache-2.0",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./providers": "./src/providers.ts"
   },
   "scripts": {
     "typecheck": "tsrs -p tsconfig.json --noEmit",
     "test": "vitest run"
   },
   "dependencies": {
+    "@earendil-works/pi-ai": "catalog:",
+    "@earendil-works/pi-codemode": "catalog:",
+    "@earendil-works/pi-coding-agent": "catalog:",
     "@ramulus/core": "workspace:*",
-    "@ramulus/mcp-client": "workspace:*"
+    "@ramulus/mcp-client": "workspace:*",
+    "strip-json-comments": "catalog:"
   }
 }

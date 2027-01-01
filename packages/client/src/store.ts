@@ -9,6 +9,7 @@ import {
   type AgentReport,
   type AgentSoftwareStatus,
   type Assignment,
+  type AttachmentRef,
   type AutoResumeSettings,
   agentCursorIdleMs,
   assignmentReportIds,
@@ -38,6 +39,7 @@ import {
   type CompositeProject,
   type ComputerSession,
   type ComputerSettings,
+  type Conversation,
   type CrossAgentQuestion,
   changeLibraryTarget,
   companionMessagePreview,
@@ -45,6 +47,7 @@ import {
   DEFAULT_LIBRARY_SETTINGS,
   type ExecutorBinding,
   type ExecutorInfo,
+  type ExecutorSetup,
   editLibraryEntry,
   executorCatalogNeedsRefresh,
   type GitCloneProgressEvent,
@@ -55,6 +58,7 @@ import {
   type HostEvent,
   type HostPermissionSettings,
   type HostWorktreeDiscoverySettings,
+  hasSnapshotGroup,
   type Item,
   type ItemOf,
   isAllBuiltinSkillsEnabled,
@@ -79,25 +83,33 @@ import {
   type Receipt,
   type RouteKind,
   Routes,
-  resolveLibraryTarget,
   resolvePerformanceFlags,
   type Schedule,
   type SlashCommand,
+  SNAPSHOT_GROUPS,
   type Snapshot,
+  SnapshotDeferredPart,
+  SnapshotDeferredSlices,
+  type SnapshotGroup,
   type SoftwareStreamEvent,
   type Spec,
   type StreamDelta,
   type StreamProfile,
+  skillSignals,
   type TerminalInfo,
   type Turn,
+  type UsageExecutorQuota,
   type UserPreferencesDocument,
   type WorkRun,
   type Workspace,
   type WorkspaceChanges,
   type WorktreeOperation,
 } from "@ramulus/core";
+import { recordRowEdits, withRow } from "./conversation-rows.ts";
 import { formatClientErrorMessage, HostProtocolDecodeError } from "./errors.ts";
 import {
+  CommandOutcomeUnknownError,
+  type ConditionalBody,
   createSilentReconnectGraceTracker,
   type HostClient,
   HostEventDecodeError,
@@ -130,6 +142,7 @@ import {
 import { clientPerfEnd, clientPerfStart } from "./perf-instrumentation.ts";
 import { isTransientHostReadError } from "./remote-host.ts";
 import { createResourceCache, type ResourceCache, type ResourceInvalidationOptions } from "./resource-cache.ts";
+import { resourceCursor } from "./resource-cursor.ts";
 import {
   createSharedSseSession,
   SharedSseCatchupError,
@@ -137,6 +150,12 @@ import {
   type SharedSseSession,
   scopedStreamKey,
 } from "./shared-sse.ts";
+import {
+  type AccountReadings,
+  applyQuotaEvent,
+  invalidateQuotaScope,
+  summarizeAccountReadings,
+} from "./usage-reads.ts";
 import {
   createWorkspaceFileIndex,
   type WorkspaceFileIndex,
@@ -256,6 +275,8 @@ export interface HostState {
   agents: Agent[];
   archivedAgentTotal?: number;
   library: LibraryEntry[];
+  /** Index aligned with library. Lets a scoped reader select IDs before accessing record contents. */
+  libraryIndex?: readonly Pick<LibraryEntry, "id" | "revision">[];
   librarySettings?: LibrarySettings;
   userPreferences?: UserPreferencesDocument | null;
   userPreferencesByHost?: Readonly<Record<string, UserPreferencesDocument | null>>;
@@ -287,6 +308,8 @@ export interface HostState {
   companionTriggers?: Readonly<Record<string, readonly CompanionTriggerRule[]>>;
   companionTriggerRuns?: Readonly<Record<string, readonly CompanionTriggerRun[]>>;
   companionMemoryRuns?: Readonly<Record<string, readonly CompanionMemoryRun[]>>;
+  /** Archive changes can leave the prompt's memoryRevision unchanged. */
+  companionMemoryUpdates?: Readonly<Record<string, { seq: number; archiveChanged: boolean }>>;
   companionNotifications?: Readonly<Record<string, readonly CompanionNotificationDelivery[]>>;
   companionOutbox?: Readonly<Record<string, readonly CompanionOutboxItem[]>>;
   companionDrafts?: Readonly<Record<string, CompanionLocalDraft>>;
@@ -306,6 +329,8 @@ export interface HostState {
   computerSettings?: ComputerSettings;
   vaultCredentials?: HostCredential[];
   agentProfiles?: AgentProfile[];
+  /** Presentation only, discarded as soon as the live Host replaces the cached tree. */
+  offlineAccountReadings?: AccountReadings | undefined;
   executorBindings?: ExecutorBinding[];
   accountPools?: AccountPool[];
   agentSoftware?: AgentSoftwareStatus[];
@@ -317,6 +342,8 @@ export interface HostState {
   notifications?: NotificationRecord[];
   /** True once secondary heavy slices (`library`, `reports`, `runs`, `specs`, etc.) are hydrated. */
   deferredSlicesHydrated?: boolean;
+  /** This Host's account group has loaded, including a confirmed empty result, independently of other groups. */
+  accountsHydrated?: boolean;
   /** Compact pending approval/question previews keyed by agentId for zero-N+1 Mobile Hub actions. */
   pendingPreviews?: Readonly<Record<string, AgentPendingPreview>>;
   conversations: Readonly<Record<string, ConversationState>>;
@@ -338,6 +365,7 @@ export const COMPANION_DETAIL_KEYS = [
   "companionTriggers",
   "companionTriggerRuns",
   "companionMemoryRuns",
+  "companionMemoryUpdates",
   "companionConfigs",
   "companionHotMemory",
   "companionNotifications",
@@ -349,6 +377,11 @@ export interface StoreChange {
   companionIds?: readonly string[];
 }
 
+export interface CompanionUpload {
+  files: readonly File[];
+  prepare: () => Promise<AttachmentRef[]>;
+}
+
 export interface HostStore {
   readonly client: HostClient;
   /** Resolved performance rollout switches used by this Host projection. */
@@ -356,6 +389,8 @@ export interface HostStore {
   readonly directory?: HostDirectory;
   readonly cache?: ClientCacheStorage;
   readonly resources: ResourceCache;
+  /** Remember the current, authorized account page without retaining the response or any account handles. */
+  rememberAccountReadings?(hostKey: string, audience: string, quotas: readonly UsageExecutorQuota[]): void;
   readonly mediaScheduler?: MediaFetchScheduler;
   /** Resolve the exact cache scope `(hostId, dataEpoch, grantId)` owning a workspace/agent/attachment ID. */
   scopeForResource?(resourceId?: string): CacheScope | null;
@@ -365,7 +400,8 @@ export interface HostStore {
   isLocalResource?(resourceId?: string): boolean;
   /** Returns the active route kind (`"lan" | "tailscale" | "relay"`) for the Host owning `resourceId`, or `null` on loopback. */
   routeKindForResource?(resourceId?: string): RouteKind | null;
-  recoverReceipt?(command: Command, signal?: AbortSignal): Promise<Receipt | null>;
+  /** For a restored local submission provide the saved scope after checking its key. */
+  recoverReceipt?(command: Command, signal?: AbortSignal, original?: CacheScope): Promise<Receipt | null>;
   connectionForWorkspace?(id: string): ConnectionStatus;
   executorsForWorkspace?(id: string): ExecutorInfo[];
   isLocalWorkspace?(id: string): boolean;
@@ -411,9 +447,14 @@ export interface HostStore {
     companionId: string,
     input: Omit<CommandInput<"companion.send">, "companionId">,
     commandId?: string,
+    upload?: CompanionUpload,
   ): Promise<CompanionOutboxItem>;
   reconcileCompanionOutbox?(companionId: string, commandId?: string): Promise<CompanionOutboxItem[]>;
-  retryCompanionOutboxItem?(companionId: string, commandId: string): Promise<CompanionOutboxItem>;
+  retryCompanionOutboxItem?(
+    companionId: string,
+    commandId: string,
+    options?: { resubmitRejected: boolean },
+  ): Promise<CompanionOutboxItem>;
   dismissCompanionOutboxItem?(companionId: string, commandId: string): Promise<void>;
   /** Restore only the local draft for an inbox preview, without opening or observing a thread. */
   restoreCachedCompanionDraft?(companionId: string): void;
@@ -424,6 +465,8 @@ export interface HostStore {
   clearCompanionDraft?(companionId: string): Promise<void>;
   /** Notify Host SSE focus filter of currently visible agent IDs to suppress unfocused delta traffic. */
   setObservedAgents?(agentIds: readonly string[] | null): void;
+  /** Last observed turn progress in local time, zero before its first update, null without an active reader. */
+  activeConversationProgressAt?(): number | null;
   /** Loads the snapshot and keeps observing until stop(). */
   start(): void;
   stop(): void;
@@ -447,10 +490,15 @@ export interface HostStore {
   invalidate?(reason: string): void;
   /** Clears acknowledged non-fatal protocol sync warnings from the store state. */
   dismissSyncWarnings?(hostKey?: string): void;
-  /** Navigation may reuse an idle tail at the live stream cursor. Refreshes always read by default. */
+  /** Navigation may reuse an idle tail at the live stream cursor. Viewport prefetch only warms the local cache. */
   loadConversation(
     agentId: string,
-    options?: { silent?: boolean; prefetch?: boolean; reuseCurrent?: boolean; intent?: "commit" | "hover" },
+    options?: {
+      silent?: boolean;
+      prefetch?: boolean;
+      reuseCurrent?: boolean;
+      intent?: "commit" | "hover" | "viewport";
+    },
   ): Promise<void>;
   /** Hydrates a single `detailOmitted` conversation item on demand and patches it into the live conversation projection. */
   loadConversationItem?(agentId: string, itemId: string, signal?: AbortSignal): Promise<Item | null>;
@@ -463,7 +511,9 @@ export interface HostStore {
     mode?: "auto" | "manual",
   ): Promise<ExecutorInfo | null>;
   /** Hydrates secondary heavy snapshot slices (`GET /api/snapshot/deferred`) on demand when `?deferHeavy=1` omitted them. */
-  ensureDeferredSnapshot?(signal?: AbortSignal): Promise<void>;
+  ensureDeferredSnapshot?(signal?: AbortSignal, groups?: readonly SnapshotGroup[]): Promise<void>;
+  /** Load sign-in forms and environment diagnostics only for a visible setup surface. */
+  ensureExecutorSetup?(hostKey: string, signal?: AbortSignal): Promise<void>;
   /** Speculatively pre-warms an idle resumable Agent's native CLI process (throttled, best-effort). */
   warmAgent?(agentId: string): void;
   /** While detached, keep this turn in the window when revalidating the conversation. */
@@ -581,6 +631,7 @@ const initial: HostState = {
   companionTriggers: {},
   companionTriggerRuns: {},
   companionMemoryRuns: {},
+  companionMemoryUpdates: {},
   companionNotifications: {},
   companionOutbox: {},
   companionDrafts: {},
@@ -601,6 +652,7 @@ const initial: HostState = {
   agentProfiles: [],
   executorBindings: [],
   accountPools: [],
+  accountsHydrated: false,
   agentSoftware: [],
   agentSoftwareLogs: {},
   mcpOAuthEvent: null,
@@ -713,22 +765,20 @@ function upsertSortedTurn(turns: readonly Turn[], turn: Turn, i: number): { turn
 function upsertSortedItem(items: readonly Item[], turns: readonly Turn[], item: Item, existingIdx: number): Item[] {
   const prev = items[existingIdx];
   if (prev) {
+    if (prev.turnId === item.turnId && prev.order === item.order) return withRow(items, existingIdx, item);
     const next = items.slice();
     next[existingIdx] = item;
-    if (prev.turnId === item.turnId && prev.order === item.order) {
-      return next;
-    }
     return sortItems(next, turns);
   }
   const last = items[items.length - 1];
   if (!last) return [item];
   if (last.turnId === item.turnId) {
-    if (last.order <= item.order) return [...items, item];
+    if (last.order <= item.order) return withRow(items, items.length, item);
   } else {
     const lastRank = turnRankLookup(turns, last.turnId);
     const nextRank = turnRankLookup(turns, item.turnId);
     if (lastRank < nextRank || (lastRank === nextRank && last.order <= item.order)) {
-      return [...items, item];
+      return withRow(items, items.length, item);
     }
   }
   return sortItems([...items, item], turns);
@@ -790,6 +840,40 @@ function mergeItem(current: Item | undefined, next: Item): Item {
   return next;
 }
 
+function mergeConversationDelta(base: ConversationState, patch: Conversation) {
+  // On resume a quiet thread often has only a cursor advance or a single updated reply.
+  // Keep the paged history in place unless the Host actually changed its ordering.
+  let turns = base.turns;
+  let orderStable = !patch.turns.length;
+  const turn = patch.turns[0];
+  if (patch.turns.length === 1 && turn) {
+    const index = turns.findLastIndex((t) => t.id === turn.id);
+    orderStable = turns[index]?.index === turn.index;
+    turns = upsertSortedTurn(turns, turn, index).turns;
+  } else if (patch.turns.length) {
+    const byId = new Map(turns.map((turn) => [turn.id, turn]));
+    for (const turn of patch.turns) byId.set(turn.id, turn);
+    turns = [...byId.values()].sort((a, b) => a.index - b.index);
+  }
+  if (!patch.removedItemIds?.length && patch.items.length <= 1 && orderStable) {
+    const incoming = patch.items[0];
+    if (!incoming) return { turns, items: base.items };
+    const index = base.items.findLastIndex((item) => item.id === incoming.id);
+    const merged = mergeItem(base.items[index], incoming);
+    const items = merged === base.items[index] ? base.items : upsertSortedItem(base.items, turns, merged, index);
+    return { turns, items };
+  }
+  const removed = new Set(patch.removedItemIds);
+  const byId = new Map<string, Item>();
+  for (const item of base.items) {
+    if (!removed.has(item.id)) byId.set(item.id, item);
+  }
+  for (const item of patch.items) {
+    if (!removed.has(item.id)) byId.set(item.id, mergeItem(byId.get(item.id), item));
+  }
+  return { turns, items: sortItems([...byId.values()], turns) };
+}
+
 function projectConversation(c: ConversationState, event: ConversationEvent): ConversationState {
   if (event.type === "turn.upserted") {
     const index = c.turns.findLastIndex((t) => t.id === event.turn.id);
@@ -848,8 +932,7 @@ function projectConversation(c: ConversationState, event: ConversationEvent): Co
   if (!item) return c;
   const next = updateStreamingItem(item, event);
   if (!next) return c;
-  const items = c.items.slice();
-  items[i] = next;
+  const items = withRow(c.items, i, next);
   return markConversationChange(retainConversationLayout({ ...c, items }, c), {
     kind: "stream",
     itemId: event.itemId,
@@ -941,12 +1024,10 @@ function upsertSortedCompanionMessages(
     if (msg) {
       const last = existing[existing.length - 1];
       if (!last || msg.seq > last.seq) {
-        return [...existing, msg];
+        return withRow(existing, existing.length, msg);
       }
       if (last.messageId === msg.messageId && last.seq === msg.seq) {
-        const next = existing.slice();
-        next[next.length - 1] = msg;
-        return next;
+        return withRow(existing, existing.length - 1, msg);
       }
     }
   }
@@ -964,8 +1045,10 @@ function projectCompanionMessage(
 ): CompanionConversationState {
   if (current.status !== "ready" || (current.seq !== undefined && event.seq <= current.seq)) return current;
   let messages: CompanionPublicMessage[];
-  if (event.type === "companion.message.removed") {
-    messages = current.messages.filter((m) => m.messageId !== event.messageId);
+  if (event.type === "companion.message.removed" || (current.matterId && event.message.matterId !== current.matterId)) {
+    // Like an incremental HTTP read, an upsert moved out of the active matter is a removal.
+    const id = event.type === "companion.message.removed" ? event.messageId : event.message.messageId;
+    messages = current.messages.filter((m) => m.messageId !== id);
     if (messages.length === current.messages.length) return current;
   } else {
     const msg = event.message;
@@ -1262,6 +1345,7 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
         companionTriggers: omitKey(s.companionTriggers, e.companionId),
         companionTriggerRuns: omitKey(s.companionTriggerRuns, e.companionId),
         companionMemoryRuns: omitKey(s.companionMemoryRuns, e.companionId),
+        companionMemoryUpdates: omitKey(s.companionMemoryUpdates, e.companionId),
         companionNotifications: omitKey(s.companionNotifications, e.companionId),
         companionOutbox: omitKey(s.companionOutbox, e.companionId),
         companionDrafts: omitKey(s.companionDrafts, e.companionId),
@@ -1490,16 +1574,24 @@ export function applyEvent(state: HostState, e: HostEvent): HostState {
       };
     }
     case "companion.memory.updated": {
-      const prevCompanions = s.companions ?? [];
-      const nextCompanions = prevCompanions.map((c) =>
-        c.companionId === e.companionId ? { ...c, memoryRevision: e.memoryRevision } : c,
-      );
+      const changed = s.companions.find((c) => c.companionId === e.companionId);
+      const companions =
+        changed && changed.memoryRevision !== e.memoryRevision
+          ? s.companions.map((c) => (c === changed ? { ...c, memoryRevision: e.memoryRevision } : c))
+          : s.companions;
       const prevConfigs = s.companionConfigs ?? {};
       const curCfg = prevConfigs[e.companionId];
       return {
         ...s,
-        companions: nextCompanions,
-        ...(curCfg
+        companions,
+        companionMemoryUpdates: {
+          ...s.companionMemoryUpdates,
+          [e.companionId]: {
+            seq: e.seq,
+            archiveChanged: e.changedFiles.some((path) => path.startsWith("memory/.archive/")),
+          },
+        },
+        ...(curCfg && curCfg.memoryRevision !== e.memoryRevision
           ? { companionConfigs: { ...prevConfigs, [e.companionId]: { ...curCfg, memoryRevision: e.memoryRevision } } }
           : {}),
       };
@@ -1727,6 +1819,7 @@ export function applyDelta(state: HostState, d: StreamDelta): HostState {
 }
 
 const BASE_RECONNECT_MS = 150;
+const OFFLINE_RECONNECT_MS = 5_000;
 const MAX_RECONNECT_MS = 30_000;
 const DEFAULT_INITIAL_TURN_LIMIT = 30;
 const LAN_INITIAL_TURN_LIMIT = 15;
@@ -1739,11 +1832,26 @@ const LAN_INITIAL_PAGE_BYTES = 1024 * 1024;
 const LAN_ADJACENT_PAGE_BYTES = 1536 * 1024;
 const CONSTRAINED_CONVERSATION_PAGE_BYTES = 512 * 1024;
 const OLDER_PREFETCH_TTL_MS = 30_000;
+const CONSTRAINED_DEFERRED_DELAY_MS = 12_000;
+const DEFERRED_CACHE_KEY = "snapshot-deferred:latest:v1";
+const MAX_DEFERRED_CACHE_BYTES = 2 * 1024 * 1024;
 
-function initialTurnLimitForProfile(profile: StreamProfile): number {
-  if (profile === "constrained") return CONSTRAINED_INITIAL_TURN_LIMIT;
-  if (profile === "lan") return LAN_INITIAL_TURN_LIMIT;
-  return DEFAULT_INITIAL_TURN_LIMIT;
+// A cold reader needs the tail first. Keep the larger window for explicit history
+// jumps and incremental recovery, where shrinking it could lose a reading anchor.
+function conversationWindow(profile: StreamProfile, coldTail: boolean, sameOriginWeb: boolean) {
+  if (coldTail) {
+    // Budget the decoded payload as well as the turn count. One long answer
+    // can span many screens even when compression makes the transfer small.
+    if (profile === "constrained") return { limit: 6, maxBytes: 64 * 1024 };
+    if (profile === "lan" || sameOriginWeb) return { limit: 10, maxBytes: 128 * 1024 };
+  }
+  const limit =
+    profile === "constrained"
+      ? CONSTRAINED_INITIAL_TURN_LIMIT
+      : profile === "lan"
+        ? LAN_INITIAL_TURN_LIMIT
+        : DEFAULT_INITIAL_TURN_LIMIT;
+  return { limit, maxBytes: conversationPageBytesForProfile(profile) };
 }
 
 function adjacentTurnLimitForProfile(profile: StreamProfile): number {
@@ -1769,7 +1877,10 @@ const RECHECK_STALE_IDLE_MS = 30_000;
 export const RELAY_STALE_IDLE_MS = 125_000;
 const RECONNECT_STABLE_MS = 200;
 const CONVERSATION_CACHE_WAIT_MS = 32;
+// Opening IndexedDB and decoding a saved tail compete with the first render.
+const STARTUP_CONVERSATION_CACHE_WAIT_MS = 240;
 const STALLED_TAIL_READ_MS = 5_000;
+const RECOVERING_TAIL_READ_MS = 1_500;
 const QUESTION_RECHECK_MS = 1_500;
 const FRESH_STREAM_OPEN_GRACE_MS = 5_000;
 const RECHECK_WAIT_TIMEOUT_MS = 6_500;
@@ -1777,9 +1888,8 @@ const DELTA_DESYNC_RESYNC_MS = 250;
 const MAX_FOCUS_QUERY_IDS = 64;
 const CONSTRAINED_STALE_MULTIPLIER = 2.5;
 
-function reconnectDelay(attempt: number, explicitDelay?: number): number {
-  if (explicitDelay !== undefined) return explicitDelay;
-  const base = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * 2 ** Math.min(attempt, 10));
+function reconnectDelay(attempt: number, initialMs = BASE_RECONNECT_MS): number {
+  const base = Math.min(MAX_RECONNECT_MS, initialMs * 2 ** Math.min(attempt, 10));
   // ±20% jitter avoids thundering-herd reconnects on flaky networks.
   const jitter = 0.8 + Math.random() * 0.4;
   return Math.round(base * jitter);
@@ -2342,7 +2452,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
         for (const item of payload.entries) revisions.set(item.entryId, item.revision);
       } else if ("entryIds" in payload) {
         for (const id of payload.entryIds) revisions.set(id, payload.revisions?.[id]);
-      } else revisions.set(payload.entryId, undefined);
+      } else revisions.set(payload.entryId, payload.revision);
       return {
         commandId,
         treeChanged: true,
@@ -2364,13 +2474,8 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
             let next: LibraryEntry;
             if ("entryIds" in payload) {
               const target = { workspaceId: payload.workspaceId, executor: payload.executor };
-              const same =
-                resolveLibraryTarget({ targets: entry.targets }, target.workspaceId, target.executor).enabled ===
-                payload.enabled;
-              next =
-                !payload.inherit && same
-                  ? entry
-                  : { ...entry, targets: changeLibraryTarget(entry.targets, target, payload.enabled, payload.inherit) };
+              const targets = changeLibraryTarget(entry.targets, target, payload.enabled, payload.inherit);
+              next = targets === entry.targets ? entry : { ...entry, targets };
             } else if ("change" in payload) {
               next = editLibraryEntry(entry, payload.change);
             } else {
@@ -2397,7 +2502,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
         apply(s) {
           const idx = s.library.findIndex((entry) => entry.id === payload.entryId);
           const entry = s.library[idx];
-          if (!entry) return s;
+          if (!entry || (payload.revision !== undefined && payload.revision !== entry.revision)) return s;
           const targets =
             "changes" in payload
               ? payload.changes.reduce(
@@ -2411,6 +2516,7 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
                   entry.targets,
                 )
               : changeLibraryTarget(entry.targets, payload.target, payload.enabled, payload.inherit);
+          if (targets === entry.targets) return s;
           const library = s.library.slice();
           library[idx] = { ...entry, targets };
           return { ...s, library };
@@ -2636,6 +2742,25 @@ function buildOptimisticOverlay(type: CommandType, input: unknown, commandId: st
   }
 }
 
+// Keep listening while a turn is producing output and the OS allows it.
+// A heartbeat or activity elsewhere cannot keep an abandoned stream alive.
+export function scheduleBackgroundSuspend(
+  store: Pick<HostStore, "activeConversationProgressAt">,
+  suspend: () => void,
+  idleMs = 25_000,
+): () => void {
+  const hiddenAt = Date.now();
+  const check = () => {
+    const progress = store.activeConversationProgressAt?.();
+    const remaining = progress == null ? 0 : Math.max(hiddenAt, progress) + 120_000 - Date.now();
+    if (remaining > 0) {
+      timer = setTimeout(check, Math.min(25_000, remaining));
+    } else suspend();
+  };
+  let timer = setTimeout(check, idleMs);
+  return () => clearTimeout(timer);
+}
+
 export function createHostStore(client: HostClient, options: HostStoreOptions = {}): HostStore {
   const explicitDelay = options.reconnectDelayMs;
   const ownsCache = !options.cache;
@@ -2663,7 +2788,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   let snapshotRequest = 0;
   let deferredRequest = 0;
   let executorMutationSeq = 0;
-  let deferredMutationSeq = 0;
+  const deferredMutationSeq = { activity: 0, accounts: 0, library: 0 };
+  const hydratedGroups = new Set<SnapshotGroup>();
+  const pendingGroups = new Map<SnapshotGroup, readonly SnapshotGroup[]>();
+  // At most one authorized setup response per store, never part of the persisted snapshot.
+  const setupById = new Map<string, ExecutorSetup>();
   let cacheReadGeneration = 0;
   let deferredIdleCancel: (() => void) | null = null;
   const scopeHintStorageKey = treeCacheKey ? `ramulus.scope:${treeCacheKey}` : null;
@@ -2766,14 +2895,26 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     string,
     {
       controller: AbortController;
+      matterId: string | null;
+      limit: number;
       done: Promise<void>;
       updates: CompanionMessageEvent[];
       coverThrough?: number;
     }
   >();
-  const companionLoadingOlder = new Map<string, { controller: AbortController; done: Promise<void> }>();
-  const companionLoadingNewer = new Map<string, { controller: AbortController; done: Promise<void> }>();
+  type CompanionPageRead = {
+    controller: AbortController;
+    done: Promise<void>;
+    matterId: string | null;
+    cursor: number;
+    limit: number;
+    updates: Map<string, CompanionMessageEvent>;
+  };
+  const companionLoadingOlder = new Map<string, CompanionPageRead>();
+  const companionLoadingNewer = new Map<string, CompanionPageRead>();
   const companionDetailReads = new Map<string, { draftChanged: boolean }>();
+  const companionConfigReads = new Map<string, AbortController>();
+  const companionMemoryReads = new Map<string, Promise<CompanionMemoryOverview | null>>();
   // A Talk view, inspector and turn details can all mount on the same frame.
   // Share overlapping reads and overlay the durable events observed while each GET is in flight.
   const companionTurnReads = new Map<
@@ -2784,6 +2925,43 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       updates: Map<string, CompanionTurn>;
     }
   >();
+  type ListReads<T> = Map<string, { done: Promise<T[]>; updates: Map<string, T> }>;
+  const companionWorkerReads: ListReads<CompanionWorkerSession> = new Map();
+  const companionMatterReads: ListReads<CompanionMatter> = new Map();
+  const companionDelegationReads: ListReads<CompanionDelegation> = new Map();
+
+  // A snapshot can complete after a newer durable event. Share the in-flight
+  // read and keep only events that arrived during this specific request.
+  function loadCompanionList<T extends { updatedAt: number }>(
+    reads: ListReads<T>,
+    companionId: string,
+    load: () => Promise<T[]>,
+    key: (row: T) => string,
+    publish: (rows: T[]) => void,
+  ): Promise<T[]> {
+    if (disposed) return Promise.resolve([]);
+    const pending = reads.get(companionId);
+    if (pending) return pending.done;
+    const updates = new Map<string, T>();
+    const done = load()
+      .then((rows) => {
+        if (disposed || reads.get(companionId)?.updates !== updates) return rows;
+        const merged =
+          updates.size === 0
+            ? rows
+            : [...updates.values(), ...rows.filter((row) => !updates.has(key(row)))].sort(
+                (a, b) => b.updatedAt - a.updatedAt,
+              );
+        publish(merged);
+        return merged;
+      })
+      .finally(() => {
+        if (reads.get(companionId)?.updates === updates) reads.delete(companionId);
+      });
+    reads.set(companionId, { done, updates });
+    return done;
+  }
+
   const companionPermissionReads = new Map<
     string,
     {
@@ -2792,6 +2970,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   >();
   const companionScrollAnchors = new Map<string, number>();
+  // Preparation is parallel. Serialize only delivery to one conversation, until
+  // either the authoritative push or the HTTP response resolves each send.
+  const sendTails = new Map<string, Promise<void>>();
+  const releaseSend = new Map<string, () => void>();
+  const uploads = new Map<string, CompanionUpload>();
   const awaitingCompanionEcho = new Map<string, ReturnType<typeof setTimeout>>();
   const dirtyCompanionConversations = new Set<string>();
   const convLastAccess = new Map<string, number>();
@@ -2830,6 +3013,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   let reconnectWake: (() => void) | null = null;
   let reconnectAttemptRef = 0;
   let lastEventAt = Date.now();
+  let streamActivity = 0;
   let lastSseEventId: string | null = null;
   let selfPurging = false;
   let treeSaveCancel: (() => void) | null = null;
@@ -2929,7 +3113,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     };
   };
+  let accountReadings: AccountReadings | undefined;
+  // This proof belongs only to the live response, never to a restored offline tree.
+  let readingsCursor: number | undefined;
   let lastSavedTreeRef: {
+    accountReadings: AccountReadings | undefined;
     host: Host | null;
     executors: ExecutorInfo[];
     projects: Project[];
@@ -2945,6 +3133,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     if (disposed || state.connection !== "reconnecting") return;
     set({ ...state, silentReconnectGrace: false, disconnectNoticeVisible: true }, { treeChanged: true });
   });
+  // The OS can drop a socket before the shell's background suspend timer runs.
+  // Keep retrying, but count a new outage from the first visible attempt.
+  let deferredDisconnect = false;
+  function markDisconnected(): boolean {
+    if (globalThis.document?.visibilityState === "hidden" && graceTracker.disconnectedSince() === null) {
+      deferredDisconnect = true;
+      return true;
+    }
+    deferredDisconnect = false;
+    return graceTracker.markDisconnected();
+  }
 
   let lowBandwidthMode: LowBandwidthMode = "auto";
   const resolveProfile = (): StreamProfile => {
@@ -2980,12 +3179,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     for (const overlay of optimisticOverlays.values()) {
       projected = overlay.apply(projected);
     }
-    return projected;
+    return indexLibrary(projected);
   };
 
   const currentScope = (): CacheScope | null =>
     state.host?.id
-      ? { hostId: state.host.id, dataEpoch: state.host.dataEpoch ?? "", grantId: options.grantId ?? null }
+      ? {
+          hostId: state.host.id,
+          dataEpoch: state.host.dataEpoch ?? "",
+          grantId: options.grantId ?? client.observedIdentity?.().grantId ?? null,
+        }
       : scopeHint;
 
   const invalidateResource = (prefixOrTag: string, invOptions?: ResourceInvalidationOptions) => {
@@ -3087,6 +3290,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
     const prevConvs = prevPublished.conversations;
     publishedState = nextPublished;
+    if (prevPublished.connection !== "reconnecting" && nextPublished.connection === "reconnecting") {
+      expediteTailRecovery();
+    } else if (
+      prevConvs !== state.conversations ||
+      prevPublished.companionTurns !== state.companionTurns ||
+      prevPublished.companionConversations !== state.companionConversations ||
+      prevPublished.agents !== state.agents
+    ) {
+      watchActiveTails();
+    }
     const treeChanged = opts?.treeChanged ?? true;
     if (treeChanged) {
       for (const l of treeListeners) l();
@@ -3160,9 +3373,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     republishNow(opts);
   };
 
+  const indexLibrary = (next: HostState) =>
+    next.library === state.library
+      ? next
+      : { ...next, libraryIndex: next.library.map(({ id, revision }) => ({ id, revision })) };
+
   const set = (next: HostState, opts?: PublishOpts) => {
     if (next === state) return;
-    state = next;
+    state = indexLibrary(next);
     republish(opts);
   };
 
@@ -3176,7 +3394,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       set(next, opts);
       return;
     }
-    state = next;
+    state = indexLibrary(next);
     mergePendingPublish(opts);
     schedulePendingPublish();
   };
@@ -3236,6 +3454,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const { host, executors, projects, workspaces, agents } = state;
     if (
       lastSavedTreeRef &&
+      lastSavedTreeRef.accountReadings === accountReadings &&
       lastSavedTreeRef.host === host &&
       lastSavedTreeRef.executors === executors &&
       lastSavedTreeRef.projects === projects &&
@@ -3261,6 +3480,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         agents: state.agents,
       };
       lastSavedTreeRef = {
+        accountReadings,
         snapshotMeta: persistedSnapshotMeta,
         host: state.host,
         executors: state.executors,
@@ -3286,6 +3506,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           observedAt: Date.now(),
           grantId: options.grantId ?? "local",
           tree: snapshotTree,
+          ...(accountReadings && { accountReadings }),
         },
         snapExtra ?? {},
       );
@@ -3405,7 +3626,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       let itemsCopy: Item[] | null = null;
       let changedItemId: string | null = null;
       let changedTurnId: string | null = null;
-      let changedIndex = -1;
+      const changedIndices: number[] = [];
       let changedItemIds: string[] | null = null;
       // Most streams update only the last few items. Extend the batch index backwards on demand.
       const idxById = deltas.length > 1 ? new Map<string, number>() : null;
@@ -3437,18 +3658,22 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           itemsCopy[idx] = updatedItem;
           if (changedItemId !== null && changedItemId !== d.itemId) {
             changedItemIds ??= [changedItemId];
-            if (!changedItemIds.includes(d.itemId)) changedItemIds.push(d.itemId);
+            if (!changedItemIds.includes(d.itemId)) {
+              changedItemIds.push(d.itemId);
+              changedIndices.push(idx);
+            }
           }
           if (changedItemId === null) {
             changedItemId = d.itemId;
             changedTurnId = item.turnId;
-            changedIndex = idx;
+            changedIndices.push(idx);
           }
         }
       }
       if (desynced) scheduleDesyncResync(agentId);
       if (itemsCopy) {
         nextConvs ??= { ...state.conversations };
+        recordRowEdits(conv.items, itemsCopy, changedIndices);
         const nextConversation = retainConversationLayout({ ...conv, items: itemsCopy }, conv);
         nextConvs[agentId] = changedItemIds
           ? markConversationChange(nextConversation, { kind: "refresh", itemIds: changedItemIds })
@@ -3456,7 +3681,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               kind: "stream",
               ...(changedItemId ? { itemId: changedItemId } : {}),
               ...(changedTurnId ? { turnId: changedTurnId } : {}),
-              ...(changedIndex >= 0 ? { itemIndex: changedIndex } : {}),
+              ...(changedIndices[0] !== undefined ? { itemIndex: changedIndices[0] } : {}),
             });
         convLastAccess.set(agentId, Date.now());
         touched.push(agentId);
@@ -4042,6 +4267,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   }
 
   function cancelAgentConversationReads(agentId: string) {
+    clearCatchUpRetry(agentRetries, agentId);
     itemReads.invalidate(JSON.stringify(agentId), { hard: true });
     discardOlderPrefetch(agentId);
     const tail = loading.get(agentId);
@@ -4127,14 +4353,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   const relayBgSuspendMs = options.relayBgSuspendMs ?? 30_000;
   let relayBgSuspended = false;
-  let relayBgSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelRelaySuspend: (() => void) | undefined;
   let relayBgResumeWake: (() => void) | null = null;
 
   function clearRelayBgSuspendTimer() {
-    if (relayBgSuspendTimer !== null) {
-      clearTimeout(relayBgSuspendTimer);
-      relayBgSuspendTimer = null;
-    }
+    cancelRelaySuspend?.();
+    cancelRelaySuspend = undefined;
   }
 
   function resumeFromRelayBgSuspend() {
@@ -4172,52 +4396,63 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
-  const CATCHUP_BACKOFF_MIN_MS = 1_000;
   const CATCHUP_BACKOFF_MAX_MS = 30_000;
   const FOREGROUND_PROBE_COOLDOWN_MS = 1_500;
-  const catchUpRetryByAgent = new Map<string, { attempts: number; timer: ReturnType<typeof setTimeout> | null }>();
+  type CatchUpRetry = { attempts: number; timer: ReturnType<typeof setTimeout> | null };
+  const agentRetries = new Map<string, CatchUpRetry>();
+  const companionRetries = new Map<string, CatchUpRetry>();
   let lastForegroundProbeAt = 0;
   let foregroundProbeInFlight = false;
 
-  function clearCatchUpRetry(agentId: string): void {
-    const entry = catchUpRetryByAgent.get(agentId);
+  function clearCatchUpRetry(retries: Map<string, CatchUpRetry>, id: string): void {
+    const entry = retries.get(id);
     if (!entry) return;
     if (entry.timer !== null) clearTimeout(entry.timer);
-    catchUpRetryByAgent.delete(agentId);
+    retries.delete(id);
   }
 
   function resetAllCatchUpRetries(): void {
-    for (const entry of catchUpRetryByAgent.values()) {
-      if (entry.timer !== null) clearTimeout(entry.timer);
+    for (const retries of [agentRetries, companionRetries]) {
+      for (const id of retries.keys()) clearCatchUpRetry(retries, id);
     }
-    catchUpRetryByAgent.clear();
   }
 
-  function scheduleCatchUpRetry(agentId: string): void {
-    if (disposed || state.connection !== "live" || isBrowserOffline()) return;
-    const prev = catchUpRetryByAgent.get(agentId);
-    if (prev?.timer) return;
+  // Keep a first open in the loading state through short network hiccups.
+  // Bound that grace so a persistent error still offers an explicit retry.
+  // With a warm tail we can continue revalidating quietly at a lower rate.
+  function scheduleCatchUpRetry(kind: "agent" | "companion", id: string, cold: boolean): boolean {
+    const agent = kind === "agent";
+    const retries = agent ? agentRetries : companionRetries;
+    const observed = () => (agent ? observedAgentIds === null || observedAgentIds.includes(id) : companionObserved(id));
+    if (!abort || disposed || !observed() || state.connection !== "live") return false;
+    const prev = retries.get(id);
+    if (prev?.timer != null) return true;
     const attempts = (prev?.attempts ?? 0) + 1;
-    const delayMs = Math.min(CATCHUP_BACKOFF_MAX_MS, CATCHUP_BACKOFF_MIN_MS * 2 ** (attempts - 1));
+    if (cold && attempts > 3) return false;
+    const delayMs = Math.min(CATCHUP_BACKOFF_MAX_MS, (cold ? 300 : 1_000) * 2 ** (attempts - 1));
     const timer = setTimeout(() => {
-      const cur = catchUpRetryByAgent.get(agentId);
-      if (cur) cur.timer = null;
-      if (disposed || state.connection !== "live" || isBrowserOffline()) {
-        catchUpRetryByAgent.delete(agentId);
+      const cur = retries.get(id);
+      if (cur?.timer !== timer) return;
+      cur.timer = null;
+      const dirty = agent ? dirtyConversations : dirtyCompanionConversations;
+      if (!dirty.has(id) || !observed() || !abort || disposed || state.connection !== "live" || isBrowserOffline()) {
+        retries.delete(id);
         return;
       }
-      if (!dirtyConversations.has(agentId)) {
-        catchUpRetryByAgent.delete(agentId);
+      if (globalThis.document?.visibilityState === "hidden") {
+        catchUpOnShow = true;
+        retries.delete(id);
         return;
       }
-      if (observedAgentIds !== null && !observedAgentIds.includes(agentId)) {
-        catchUpRetryByAgent.delete(agentId);
-        return;
+      if (agent) void loadConversation(id, { silent: true });
+      else {
+        pendingCompanionRecovery.add(id);
+        drainCompanionRecovery();
       }
-      void loadConversation(agentId, { silent: true });
     }, delayMs);
     (timer as { unref?: () => void }).unref?.();
-    catchUpRetryByAgent.set(agentId, { attempts, timer });
+    retries.set(id, { attempts, timer });
+    return true;
   }
 
   function runForegroundLivenessProbe(signal: AbortSignal | undefined): void {
@@ -4241,10 +4476,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     signal.addEventListener("abort", onParentAbort, { once: true });
     const timeout = setTimeout(() => probeAbort.abort(), SILENT_RECONNECT_GRACE_MS);
     const stream = activeStreamAttempt;
-    const activity = lastEventAt;
+    const activity = streamActivity;
     const wakeIfStillIdle = () => {
       // A queued HTTP probe can finish after an event, a heartbeat or an entirely new stream.
-      if (state.connection === "live" && stream === activeStreamAttempt && activity === lastEventAt) {
+      if (state.connection === "live" && stream === activeStreamAttempt && activity === streamActivity) {
         wakeStalledStream();
       }
     };
@@ -4282,15 +4517,121 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
+  function activeAgentTail(id: string) {
+    const conv = state.conversations[id];
+    return (
+      conv?.status === "ready" &&
+      !conv.hasNewer &&
+      (conv.turns.at(-1)?.status === "running" || state.agents.some((a) => a.id === id && a.state === "running"))
+    );
+  }
+
+  function activeCompanionTail(id: string) {
+    const conv = state.companionConversations?.[id];
+    return (
+      conv?.status === "ready" &&
+      !conv.hasNewer &&
+      !companionScrollAnchors.has(id) &&
+      companionObserved(id) &&
+      state.companionTurns?.[id]?.some((turn) => turn.status === "running" || turn.status === "queued")
+    );
+  }
+
+  let lastConversationProgressAt = 0;
+  function activeConversationProgressAt() {
+    if (
+      observedAgentIds?.some(activeAgentTail) ||
+      Object.keys(state.companionConversations ?? {}).some(activeCompanionTail)
+    )
+      return lastConversationProgressAt;
+    return null;
+  }
+
+  let tailTimer: ReturnType<typeof setTimeout> | undefined;
+  let gapTimer: ReturnType<typeof setTimeout> | undefined;
+  function stopWatchingTails() {
+    clearTimeout(tailTimer);
+    clearTimeout(gapTimer);
+    tailTimer = gapTimer = undefined;
+  }
+
+  // An HTTP health check can succeed on a different socket while SSE
+  // is frozen. Let replay catch up before reopening from the applied cursor.
+  function checkStreamGap(seq: number | undefined) {
+    const stream = activeStreamAttempt;
+    if (
+      seq === undefined ||
+      seq <= state.seq ||
+      !stream ||
+      gapTimer ||
+      state.connection !== "live" ||
+      !isRemoteOrNonLoopback() ||
+      globalThis.document?.visibilityState !== "visible"
+    )
+      return;
+    const activity = streamActivity;
+    gapTimer = setTimeout(() => {
+      gapTimer = undefined;
+      if (
+        !stream.signal.aborted &&
+        stream === activeStreamAttempt &&
+        activity === streamActivity &&
+        !isBrowserOffline() &&
+        globalThis.document?.visibilityState === "visible"
+      )
+        wakeStalledStream();
+    }, FOREGROUND_PROBE_COOLDOWN_MS);
+  }
+
+  // Limit fallback reads to running, visible tails. A functioning stream
+  // postpones the read. A quiet long-running tool backs off to one per 30s.
+  function expediteTailRecovery() {
+    clearTimeout(tailTimer);
+    tailTimer = undefined;
+    watchActiveTails(RECOVERING_TAIL_READ_MS);
+  }
+
+  function watchActiveTails(delay = state.connection === "live" ? STALLED_TAIL_READ_MS : RECOVERING_TAIL_READ_MS) {
+    if (
+      tailTimer ||
+      !abort ||
+      abort.signal.aborted ||
+      !isRemoteOrNonLoopback() ||
+      isBrowserOffline() ||
+      globalThis.document?.visibilityState !== "visible" ||
+      activeConversationProgressAt() === null
+    )
+      return;
+    tailTimer = setTimeout(() => {
+      tailTimer = undefined;
+      if (
+        !abort ||
+        abort.signal.aborted ||
+        isBrowserOffline() ||
+        globalThis.document?.visibilityState !== "visible" ||
+        activeConversationProgressAt() === null
+      )
+        return;
+      if (state.connection === "live" && Date.now() - lastEventAt < STALLED_TAIL_READ_MS) {
+        watchActiveTails();
+        return;
+      }
+      catchUpVisibleConversations("active");
+      watchActiveTails(Math.min(Math.max(STALLED_TAIL_READ_MS, delay * 2), CATCHUP_BACKOFF_MAX_MS));
+    }, delay);
+  }
+
   // Read the visible tails independently of the tree and SSE handshake. A
   // suspended stream can have missed live text even at the same durable seq.
-  function catchUpVisibleConversations(reason: "resume" | "focus" = "resume", skippedThrough = 0) {
+  function catchUpVisibleConversations(reason: "resume" | "focus" | "active" = "resume", skippedThrough = 0) {
     if (!state.host || isBrowserOffline() || !isRemoteOrNonLoopback()) return;
     // Native resume may run before the WebView becomes visible, after the
     // original visibility listener was detached by suspend().
     catchUpOnShow = globalThis.document?.visibilityState === "hidden";
     if (catchUpOnShow) return;
     for (const id of observedAgentIds ?? Object.keys(state.conversations)) {
+      if (reason === "active" && (!observedAgentIds || !activeAgentTail(id) || loading.has(id) || agentRetries.has(id)))
+        continue;
       const conv = state.conversations[id];
       if (!conv || conv.hasNewer) continue;
       if (skippedThrough && conv.seq !== undefined && conv.seq >= skippedThrough) continue;
@@ -4300,8 +4641,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
       void loadConversation(id, { silent: true, foreground: true });
     }
-    if (reason !== "resume") return;
+    if (reason === "focus") return;
     for (const [companionId, conv] of Object.entries(state.companionConversations ?? {})) {
+      if (reason === "active" && !activeCompanionTail(companionId)) continue;
       if (
         conv.status === "ready" &&
         !conv.hasNewer &&
@@ -4320,7 +4662,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     if (typeof globalThis.window !== "undefined" && typeof globalThis.window.addEventListener === "function") {
       const onOnline = () => {
         resetAllCatchUpRetries();
+        if (state.connection === "live") flushQueuedCompanionOutbox();
         catchUpVisibleConversations();
+        watchActiveTails();
         if (lastSentFocusKey === null && !isBrowserOffline()) syncFocus();
         if (reconnectWake) {
           wakeReconnectLoop();
@@ -4333,9 +4677,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           wakeStalledStream();
         }
       };
-      const onOffline = () => {
-        // Reconnect loop checks navigator.onLine before retrying; keep active loopback streams intact.
-      };
       const onPageHide = () => {
         flushPendingTreePersist();
         flushPendingConvPersists();
@@ -4343,11 +4684,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         flushPendingPublish();
       };
       globalThis.window.addEventListener("online", onOnline);
-      globalThis.window.addEventListener("offline", onOffline);
       globalThis.window.addEventListener("pagehide", onPageHide);
       cleanups.push(() => {
         globalThis.window.removeEventListener("online", onOnline);
-        globalThis.window.removeEventListener("offline", onOffline);
         globalThis.window.removeEventListener("pagehide", onPageHide);
       });
     }
@@ -4357,6 +4696,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       const onVisibilityChange = () => {
         if (globalThis.document.visibilityState === "hidden") {
           lastHiddenAt = Date.now();
+          stopWatchingTails();
           flushPendingTreePersist();
           flushPendingConvPersists();
           flushPendingCompanionPersists();
@@ -4365,23 +4705,28 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           // mobile/browser tabs stop waking Cloudflare Durable Objects until the user returns.
           if (relayBgSuspendMs > 0 && isRelayRoute()) {
             clearRelayBgSuspendTimer();
-            relayBgSuspendTimer = setTimeout(() => {
-              relayBgSuspendTimer = null;
-              if (
-                !abort ||
-                abort.signal.aborted ||
-                globalThis.document.visibilityState !== "hidden" ||
-                !isRelayRoute()
-              ) {
-                return;
-              }
-              relayBgSuspended = true;
-              activeStreamAttempt?.abort();
-            }, relayBgSuspendMs);
+            cancelRelaySuspend = scheduleBackgroundSuspend(
+              { activeConversationProgressAt },
+              () => {
+                cancelRelaySuspend = undefined;
+                if (
+                  !abort ||
+                  abort.signal.aborted ||
+                  globalThis.document.visibilityState !== "hidden" ||
+                  !isRelayRoute()
+                ) {
+                  return;
+                }
+                relayBgSuspended = true;
+                activeStreamAttempt?.abort();
+              },
+              relayBgSuspendMs,
+            );
           }
           return;
         }
         if (globalThis.document.visibilityState !== "visible") return;
+        if (deferredDisconnect) markDisconnected();
         flushPendingPublish();
         if (deltaBuffer.length > 0) {
           deltaFlushCancel?.();
@@ -4394,20 +4739,22 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         const hiddenDuration = hiddenStart !== null ? Math.max(0, now - hiddenStart) : 0;
         lastHiddenAt = null;
         clearRelayBgSuspendTimer();
-        resetAllCatchUpRetries();
         const nonLocal = isRemoteOrNonLoopback();
         const signal = abort?.signal;
         if (catchUpOnShow || hiddenDuration >= 3_000) {
+          resetAllCatchUpRetries();
           catchUpVisibleConversations();
+        } else if (hiddenStart !== null && activeConversationProgressAt() !== null) {
+          catchUpVisibleConversations("active");
         }
-        if (relayBgSuspended) {
-          wakeStreamImmediately = true;
-          reconnectAttemptRef = 0;
-          resumeFromRelayBgSuspend();
-          return;
-        }
-        if (reconnectWake) {
-          if (localLoopback || !isBrowserOffline()) wakeReconnectLoop();
+        watchActiveTails();
+        if (relayBgSuspended || reconnectWake) {
+          // The Relay idle timer can fire while a lost stream is already waiting to retry.
+          if (relayBgSuspended) {
+            wakeStreamImmediately = true;
+            reconnectAttemptRef = 0;
+          }
+          wakeReconnectLoop();
           return;
         }
         const onRelay = isRelayRoute();
@@ -4468,8 +4815,30 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       });
     }
     monitorCleanup = () => {
+      stopWatchingTails();
       for (const fn of cleanups) fn();
     };
+  }
+
+  function nextReconnectDelay() {
+    const attempt = reconnectAttemptRef++;
+    // An offline WebView can still reach its Host over LAN, or miss the online
+    // event altogether. Slow down the same retry loop instead of parking it.
+    if (!localLoopback && isBrowserOffline()) {
+      return Math.max(explicitDelay ?? 0, reconnectDelay(attempt, OFFLINE_RECONNECT_MS));
+    }
+    const delay = explicitDelay ?? reconnectDelay(attempt);
+    // A same-interface outage can recover without an online event. Keep
+    // observing an active reader more closely while the page is visible.
+    if (
+      explicitDelay === undefined &&
+      isRemoteOrNonLoopback() &&
+      globalThis.document?.visibilityState === "visible" &&
+      activeConversationProgressAt() !== null
+    ) {
+      return Math.min(delay, SILENT_RECONNECT_GRACE_MS);
+    }
+    return delay;
   }
 
   function waitForReconnect(delay: number, signal: AbortSignal): Promise<void> {
@@ -4487,15 +4856,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       };
       reconnectWake = finish;
       signal.addEventListener("abort", finish, { once: true });
-      // Pause reconnect timer while browser reports offline; `online` or `recheck()` wakes immediately.
-      if (localLoopback || !isBrowserOffline()) {
-        timer = setTimeout(finish, delay);
+      // A tab hidden during the wait can leave the retry to visibilitychange.
+      const canRetry = () => localLoopback || !isBrowserOffline() || globalThis.document?.visibilityState !== "hidden";
+      if (canRetry()) {
+        timer = setTimeout(() => {
+          if (canRetry()) finish();
+        }, delay);
       }
     });
   }
 
   function cancelCompanionReads(companionId?: string) {
     if (companionId !== undefined) {
+      clearCatchUpRetry(companionRetries, companionId);
       companionDetailReads.delete(companionId);
       const p1 = companionLoading.get(companionId);
       if (p1) {
@@ -4515,9 +4888,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     companionDetailReads.clear();
+    for (const read of companionConfigReads.values()) read.abort();
+    companionConfigReads.clear();
+    companionMemoryReads.clear();
     for (const timer of awaitingCompanionEcho.values()) clearTimeout(timer);
     awaitingCompanionEcho.clear();
+    for (const release of releaseSend.values()) release();
+    uploads.clear();
     companionTurnReads.clear();
+    companionWorkerReads.clear();
+    companionMatterReads.clear();
+    companionDelegationReads.clear();
     companionPermissionReads.clear();
     for (const r of companionLoading.values()) r.controller.abort();
     companionLoading.clear();
@@ -4528,6 +4909,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   }
 
   function resetStream() {
+    clearTimeout(gapTimer);
+    gapTimer = undefined;
     latestBrowserCursors.clear();
     activeStreamId = null;
     activeStreamAttempt = null;
@@ -4545,6 +4928,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     abort = null;
     resetStream();
     lastSseEventId = null;
+    deferredDisconnect = false;
     graceTracker.dispose();
     optimisticOverlays.clear();
     dirtyConversations.clear();
@@ -4560,15 +4944,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     clearPendingPublish();
     cancelPendingTreePersist();
     lastSavedTreeRef = null;
+    accountReadings = undefined;
     persistedSnapshotMeta = null;
     cancelDeferredReads();
     executorMutationSeq = 0;
-    deferredMutationSeq = 0;
+    hydratedGroups.clear();
+    setupById.clear();
+    for (const group of SNAPSHOT_GROUPS) deferredMutationSeq[group] = 0;
     client.clearConditionalCaches?.();
     cancelConversationReads();
     cancelCompanionReads();
     cancelChangesReads();
     files.clear();
+    cancelPluginRefresh();
     resources.clear();
     convLastAccess.clear();
     conversationReadAnchors.clear();
@@ -4593,31 +4981,64 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const scope = currentScope();
     if (purgedKey === "*" || (scope && cacheScopeKey(scope) === purgedKey)) {
       cancelDeferredReads();
+      setupById.clear();
       cancelPendingTreePersist();
       persistedSnapshotMeta = null;
       lastSavedTreeRef = null;
+      accountReadings = undefined;
       client.clearConditionalCaches?.();
       cancelConversationReads();
       cancelCompanionReads();
       clearChangesReloadTimers();
       cancelChangesReads();
       files.clear();
+      cancelPluginRefresh();
       resources.clear();
       convLastAccess.clear();
       conversationReadAnchors.clear();
       selectedConversations.clear();
       const touched = Object.keys(state.conversations);
-      const touchedCompanions = Object.keys(state.companionConversations ?? {});
-      if (touched.length > 0 || touchedCompanions.length > 0 || Object.keys(state.changesByWorkspace).length > 0) {
+      const touchedCompanions = [
+        ...new Set([
+          ...Object.keys(state.companionConversations ?? {}),
+          ...Object.keys(state.companionHotMemory ?? {}),
+          ...Object.keys(state.companionMemoryRuns ?? {}),
+          ...Object.keys(state.companionMemoryUpdates ?? {}),
+        ]),
+      ];
+      const clearAccounts =
+        hydratedGroups.delete("accounts") ||
+        Boolean(state.offlineAccountReadings) ||
+        state.vaultCredentials?.length ||
+        state.agentProfiles?.length ||
+        state.executorBindings?.length ||
+        state.accountPools?.length;
+      if (
+        clearAccounts ||
+        touched.length > 0 ||
+        touchedCompanions.length > 0 ||
+        Object.keys(state.changesByWorkspace).length > 0
+      ) {
         set(
           {
             ...state,
+            ...(clearAccounts && {
+              vaultCredentials: [],
+              agentProfiles: [],
+              offlineAccountReadings: undefined,
+              executorBindings: [],
+              accountPools: [],
+              accountsHydrated: false,
+              deferredSlicesHydrated: false,
+            }),
             conversations: {},
             companionConversations: {},
             companionOutbox: {},
             companionDrafts: {},
             companionMatters: {},
             companionHotMemory: {},
+            companionMemoryRuns: {},
+            companionMemoryUpdates: {},
             changesByWorkspace: {},
           },
           { convIds: touched, companionIds: touchedCompanions, treeChanged: true },
@@ -4656,7 +5077,21 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         : event.type === "item.upserted"
           ? event.item.agentId
           : event.agentId;
-    if (event.type !== "item.delta") discardOlderPrefetch(agentId);
+    if (observedAgentIds?.includes(agentId) && !state.conversations[agentId]?.hasNewer) {
+      lastConversationProgressAt = lastEventAt;
+    }
+    const page = prefetchedOlder.get(agentId);
+    if (page && event.type !== "item.delta") {
+      // beforeTurn is exclusive. Live updates in the loaded tail cannot change that page.
+      // Unknown items and removals have no reliable rank, so invalidate conservatively.
+      const index =
+        event.type === "turn.upserted"
+          ? event.turn.index
+          : event.type === "item.upserted"
+            ? state.conversations[agentId]?.turns.findLast((turn) => turn.id === event.item.turnId)?.index
+            : undefined;
+      if (index === undefined || index < page.before) discardOlderPrefetch(agentId);
+    }
     for (const read of [loading.get(agentId), loadingOlder.get(agentId), loadingNewer.get(agentId)]) {
       if (!read) continue;
       if (event.type === "turn.upserted") {
@@ -4678,6 +5113,28 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   function invalidateGraphDag(coordinationId: string) {
     invalidateResource(`graphDag:${coordinationId}`, { exact: true });
+  }
+
+  // The Host commits a bundle once and streams a separate event per
+  // member. Read the list once after a burst. Bound the delay for a
+  // continuous stream of changes.
+  let pluginRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let pluginRefreshStarted = 0;
+  function cancelPluginRefresh() {
+    if (pluginRefreshTimer !== undefined) clearTimeout(pluginRefreshTimer);
+    pluginRefreshTimer = undefined;
+  }
+  function schedulePluginRefresh() {
+    const now = Date.now();
+    if (pluginRefreshTimer === undefined) pluginRefreshStarted = now;
+    else clearTimeout(pluginRefreshTimer);
+    pluginRefreshTimer = setTimeout(
+      () => {
+        pluginRefreshTimer = undefined;
+        if (!disposed) invalidateResource("library:plugins", { exact: true });
+      },
+      Math.max(0, Math.min(120, pluginRefreshStarted + 600 - now)),
+    );
   }
 
   function applyEventInvalidations(e: HostEvent, next: HostState, prev: HostState) {
@@ -4708,6 +5165,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         break;
       }
       case "item.upserted": {
+        if (skillSignals(e.item).length) invalidateResource(`agentContext:${e.item.agentId}`, { exact: true });
         if (e.item.kind === "note" || e.item.kind === "carried_context") {
           invalidateResource(`agentContextDetail:${e.item.agentId}`, { exact: true });
         }
@@ -4826,10 +5284,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
         break;
       case "item.removed":
+        invalidateResource(`agentContext:${e.agentId}`, { exact: true });
         invalidateResource(`agentContextDetail:${e.agentId}`, { exact: true });
         break;
       case "turn.upserted":
         invalidateResource("history:");
+        if (e.turn.usage && e.turn.status !== "running") invalidateResource("usageSummary:");
         invalidateResource(`agentContextDetail:${e.turn.agentId}`, { exact: true });
         break;
       case "turn.usage.updated":
@@ -4936,17 +5396,55 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
       case "vault.updated":
         invalidateResource("vault:status");
-        invalidateResource("accountQuotas:");
         invalidateResource("slashCommands");
         break;
       case "executors.updated":
       case "profiles.updated":
       case "pools.updated":
-        invalidateResource("accountQuotas:");
         invalidateResource("slashCommands");
         break;
       case "library.upserted":
-      case "library.removed":
+      case "library.removed": {
+        const id = e.type === "library.upserted" ? e.entry.id : e.entryId;
+        const before = prev.library.find((entry) => entry.id === id);
+        const after = e.type === "library.upserted" ? e.entry : undefined;
+        // A removal can arrive before the deferred Library snapshot tells us the entry kind.
+        const kind = (after ?? before)?.resource.kind;
+        if (!kind || kind === "profile") invalidateResource("library:profiles");
+        if (!kind || kind === "suite") invalidateResource("library:suites");
+        if (!kind || kind === "skill") {
+          invalidateResource("library:skills");
+          // The Host overlays active Skills by name. Changing a managed Skill's targets
+          // can change its revision, but cannot change which built-ins are visible.
+          if (
+            !before ||
+            !after ||
+            before.resource.name !== after.resource.name ||
+            !!(before.disabled || before.offHere) !== !!(after.disabled || after.offHere) ||
+            (before.resource.kind === "skill" && before.resource.source === "builtin") ||
+            (after.resource.kind === "skill" && after.resource.source === "builtin")
+          ) {
+            invalidateResource("library:builtinSkills");
+          }
+        }
+        // The installed package list is separate from the member projection.
+        // Refresh on install, replace, pause or removal, including changes
+        // from the CLI. Assignment edits keep the same package origin.
+        if (
+          (before?.pluginBundle || after?.pluginBundle) &&
+          (!before ||
+            !after ||
+            before.pluginBundle !== after.pluginBundle ||
+            before.disabled !== after.disabled ||
+            before.removedUpstream !== after.removedUpstream ||
+            JSON.stringify(before.origin) !== JSON.stringify(after.origin) ||
+            (before.revision === after.revision && before.updatedAt !== after.updatedAt))
+        )
+          schedulePluginRefresh();
+        invalidateResource("slashCommands");
+        invalidateResource("agentContextDetail:");
+        break;
+      }
       case "bindings.updated":
         invalidateResource("slashCommands");
         invalidateResource("agentContextDetail:");
@@ -4972,7 +5470,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   const persistCompanionMessagesSnapshot = (companionId: string, conv: CompanionConversationState) => {
     const scope = currentScope();
-    if (!scope || conv.status !== "ready" || conv.hasNewer) return;
+    // The persisted tail and its cursors describe all matters for this Companion.
+    if (!scope || conv.status !== "ready" || conv.hasNewer || conv.matterId) return;
     void cache.putCompanionMessages?.(scope, {
       companionId,
       messages: conv.messages,
@@ -5011,6 +5510,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   ) => {
     const prevOutbox = state.companionOutbox ?? {};
     const currentList = prevOutbox[companionId] ?? [];
+    const incoming = nextItem;
+    if (
+      incoming &&
+      state.companionConversations?.[companionId]?.messages.some((m) => isCompanionOutboxSettledByMessage(incoming, m))
+    ) {
+      removeCommandId = incoming.commandId;
+      nextItem = null;
+    }
     if (nextItem?.status === "accepted") {
       const conv = state.companionConversations?.[companionId];
       const awaitingEcho =
@@ -5018,23 +5525,31 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         conv?.status === "ready" &&
         !conv.hasNewer &&
         companionObserved(companionId) &&
-        currentList.some((row) => row.commandId === nextItem.commandId && row.status === "sending") &&
-        !conv.messages.some((m) => isCompanionOutboxSettledByMessage(nextItem, m));
+        currentList.some((row) => row.commandId === incoming?.commandId && row.status === "sending");
       if (!awaitingEcho) {
         removeCommandId = nextItem.commandId;
       } else {
         const { commandId } = nextItem;
         const timer = setTimeout(() => {
           awaitingCompanionEcho.delete(commandId);
-          if (disposed || !state.companionOutbox?.[companionId]?.includes(nextItem)) return;
-          // A missed SSE event needs a read, never another send. Do not let a
-          // stale bubble survive a closed window or interrupted connection.
-          setCompanionOutboxInState(companionId, null, commandId);
+          if (
+            disposed ||
+            !state.companionOutbox?.[companionId]?.some(
+              (row) => row.commandId === commandId && row.status === "accepted",
+            )
+          )
+            return;
+          // A missed SSE event needs a read. Keep the bubble until its echo arrives.
           dirtyCompanionConversations.add(companionId);
           revalidateObservedCompanionMessages();
         }, 1500);
         awaitingCompanionEcho.set(commandId, timer);
       }
+    }
+    if (removeCommandId) uploads.delete(removeCommandId);
+    if (nextItem) {
+      const files = uploads.get(nextItem.commandId)?.files;
+      if (files) nextItem = { ...nextItem, files };
     }
     if (removeCommandId && !currentList.some((item) => item.commandId === removeCommandId)) return;
     const nextList = removeCommandId
@@ -5050,40 +5565,81 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     );
   };
 
-  let flushingCompanionOutbox = false;
   const inFlightCompanionOutboxIds = new Set<string>();
-  async function flushQueuedCompanionOutbox() {
-    if (flushingCompanionOutbox || disposed || state.connection !== "live" || isBrowserOffline()) return;
-    const scope = currentScope();
-    if (!scope) return;
-    flushingCompanionOutbox = true;
+  let outboxScan: Promise<void> | undefined;
+
+  function reserveSend({ companionId, commandId }: CompanionOutboxItem) {
+    const previous = sendTails.get(companionId);
+    const tail = new Promise<void>((resolve) => {
+      releaseSend.set(commandId, () => {
+        releaseSend.delete(commandId);
+        if (sendTails.get(companionId) === tail) sendTails.delete(companionId);
+        resolve();
+      });
+    });
+    sendTails.set(companionId, tail);
+    return previous;
+  }
+
+  function canRecoverOutbox(scope: CacheScope) {
+    const active = currentScope();
+    return (
+      !disposed &&
+      state.connection === "live" &&
+      !isBrowserOffline() &&
+      active !== null &&
+      cacheScopeKey(active) === cacheScopeKey(scope) &&
+      options.isCurrentCacheScope?.() !== false
+    );
+  }
+
+  function needsRecovery(item: CompanionOutboxItem) {
+    return (
+      !releaseSend.has(item.commandId) &&
+      !inFlightCompanionOutboxIds.has(item.commandId) &&
+      (item.status === "queued_offline" ||
+        item.status === "sending" ||
+        (item.status === "unconfirmed" && !item.reconciledAt))
+    );
+  }
+
+  async function recoverOutboxItem(scope: CacheScope, item: CompanionOutboxItem) {
+    const previous = reserveSend(item);
     try {
-      const items = (await cache.getCompanionOutbox?.(scope)) ?? [];
-      // Reconcile unconfirmed and crash-interrupted `sending` items read-only via GET /api/receipts/:id
-      // (NEVER silently re-send `unconfirmed` or orphaned `sending` items!).
-      for (const item of items) {
-        if (disposed || state.connection !== "live") break;
-        const needsUnconfirmedReconcile = item.status === "unconfirmed" && !item.reconciledAt;
-        const needsCrashedSendingReconcile =
-          item.status === "sending" && !inFlightCompanionOutboxIds.has(item.commandId);
-        if (needsUnconfirmedReconcile || needsCrashedSendingReconcile) {
-          try {
-            const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
-            if (reconciled) setCompanionOutboxInState(reconciled.companionId, reconciled);
-          } catch {
-            /* keep unconfirmed/sending until receipt lookup succeeds */
-          }
-        }
+      if (previous) await previous;
+      if (!canRecoverOutbox(scope)) return;
+      if (item.status === "queued_offline") {
+        // A queued row may have been dismissed or settled while waiting for an earlier send.
+        const current = cache.getCompanionOutboxItem ? await cache.getCompanionOutboxItem(scope, item.commandId) : item;
+        if (current?.status === "queued_offline" && current.companionId === item.companionId && canRecoverOutbox(scope))
+          await executeOutboxItem(scope, current);
+      } else {
+        // An interrupted POST may already have committed. Only query its original receipt.
+        const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, item.commandId);
+        if (reconciled && canRecoverOutbox(scope)) setCompanionOutboxInState(reconciled.companionId, reconciled);
       }
-      // Auto-send ONLY items in `queued_offline`.
-      for (const item of items) {
-        if (disposed || state.connection !== "live" || isBrowserOffline()) break;
-        if (item.status !== "queued_offline") continue;
-        await executeOutboxItem(scope, item);
-      }
+    } catch {
+      // Keep the durable row for the next recovery.
     } finally {
-      flushingCompanionOutbox = false;
+      releaseSend.get(item.commandId)?.();
     }
+  }
+
+  function flushQueuedCompanionOutbox() {
+    const scope = currentScope();
+    if (!scope || outboxScan || disposed || isBrowserOffline()) return;
+    // Reserve positions in cache order before new sends join their respective conversations.
+    // Do not hold up other Companions while a slow command or user review finishes.
+    outboxScan = cache
+      .getCompanionOutbox?.(scope)
+      .then((items) => {
+        if (!canRecoverOutbox(scope)) return;
+        for (const item of items) if (needsRecovery(item)) void recoverOutboxItem(scope, item);
+      })
+      .catch(() => {})
+      .finally(() => {
+        outboxScan = undefined;
+      });
   }
 
   async function executeOutboxItem(scope: CacheScope, item: CompanionOutboxItem): Promise<CompanionOutboxItem> {
@@ -5097,8 +5653,20 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     };
     inFlightCompanionOutboxIds.add(item.commandId);
     setCompanionOutboxInState(item.companionId, sending);
-    await cache.putCompanionOutboxItem?.(scope, sending);
     try {
+      try {
+        await cache.putCompanionOutboxItem?.(scope, sending);
+      } catch (error) {
+        const failed: CompanionOutboxItem = {
+          ...sending,
+          status: "rejected",
+          errorCode: "cache_write",
+          errorMessage: describe(error),
+          canExplicitRetry: true,
+        };
+        setCompanionOutboxInState(item.companionId, failed);
+        return failed;
+      }
       const receipt =
         item.commandType === "companion.choice.answer"
           ? await client.command(
@@ -5122,7 +5690,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             }
           : {
               ...sending,
-              status: "rejected",
+              status: receipt.error?.code === "outcome_unknown" ? "unconfirmed" : "rejected",
               receipt,
               reconciledAt: settledAt,
               updatedAt: settledAt,
@@ -5131,11 +5699,20 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               canExplicitRetry: false,
             };
       setCompanionOutboxInState(item.companionId, next);
-      if (next.status === "accepted") await cache.deleteCompanionOutboxItem?.(scope, next.commandId);
-      else await cache.putCompanionOutboxItem?.(scope, next);
+      if (next.status === "accepted") {
+        uploads.delete(next.commandId);
+        await cache.deleteCompanionOutboxItem?.(scope, next.commandId).catch(() => {});
+      } else await cache.putCompanionOutboxItem?.(scope, next).catch(() => {});
       return next;
     } catch (err) {
       const settledAt = Date.now();
+      if (
+        state.companionConversations?.[item.companionId]?.messages.some((m) =>
+          isCompanionOutboxSettledByMessage(item, m),
+        )
+      ) {
+        return { ...sending, status: "accepted", updatedAt: settledAt };
+      }
       if (err instanceof HostRequestError) {
         if (err.status === 401 || err.code.startsWith("host_identity_")) {
           invalidate(err.message);
@@ -5241,7 +5818,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   const companionObserved = (id: string) => observedCompanionWindows.has(id) || options.isCompanionObserved?.(id);
   function revalidateObservedCompanionMessages(foreground = false) {
     for (const id of dirtyCompanionConversations) {
-      if (!companionRecovery.has(id) && companionObserved(id)) pendingCompanionRecovery.add(id);
+      if (!companionRecovery.has(id) && companionObserved(id) && companionRetries.get(id)?.timer == null)
+        pendingCompanionRecovery.add(id);
     }
     // A startup snapshot may cover messages absent from the preloaded page.
     // An observed tail can fill that gap before the first stream opens.
@@ -5266,7 +5844,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (!warmTail && state.connection !== "live") continue;
       companionRecovery.add(companionId);
       const opts = { silent: true, warmTail, ...(conv.matterId !== undefined ? { matterId: conv.matterId } : {}) };
-      const read = loadCompanionMessages(companionId, opts);
+      // Recovery must not supersede an explicit selection or its requested page size.
+      const read = companionLoading.get(companionId)?.done ?? loadCompanionMessages(companionId, opts);
       void read
         .catch(() => {})
         .finally(() => {
@@ -5285,15 +5864,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   function cancelDeferredReads() {
     ++deferredRequest;
+    pendingGroups.clear();
     deferredReads.clear();
     cancelDeferredIdleHydration();
   }
 
-  const scheduleDeferredIdleHydration = (revalidate = false) => {
+  const scheduleDeferredIdleHydration = (revalidate = false, retryLibrary = false) => {
     if (disposed || !client.snapshotDeferred) return;
     const conn = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
     if (conn?.saveData) return;
     cancelDeferredIdleHydration();
+    const constrained = !revalidate && resolveProfile() === "constrained";
     const runHydrate = () => {
       deferredIdleCancel = null;
       const signal = abort?.signal;
@@ -5301,7 +5882,24 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (disposed || !signal) return;
       void waitForInteractiveIdle(signal, 1_500).then(() => {
         if (disposed || signal.aborted || generation !== deferredRequest) return;
-        void ensureDeferredSnapshot(undefined, revalidate).catch(() => {});
+        // Don't let the idle timeout promote a background download over a slow foreground read.
+        // View entry bypasses the timer and joins the same single-flight read.
+        if (conn?.saveData) return;
+        if (
+          resolveProfile() === "constrained" &&
+          ((!revalidate && !constrained) ||
+            interactiveInFlight > 0 ||
+            state.connection !== "live" ||
+            globalThis.document?.visibilityState === "hidden")
+        ) {
+          scheduleDeferredIdleHydration(revalidate, retryLibrary);
+          return;
+        }
+        // Even on localhost the Library may contain megabytes of instructions.
+        // Keep an opened projection fresh, including retries of an explicit read.
+        const groups: readonly SnapshotGroup[] =
+          retryLibrary || hydratedGroups.has("library") ? SNAPSHOT_GROUPS : ["activity", "accounts"];
+        void ensureDeferredSnapshot(undefined, groups, revalidate).catch(() => {});
       });
     };
     const ric = (
@@ -5311,25 +5909,28 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     ).requestIdleCallback;
     const cic = (globalThis as { cancelIdleCallback?: (id: number) => void }).cancelIdleCallback;
-    const timer = setTimeout(() => {
-      if (typeof ric === "function") {
-        const idleId = ric(runHydrate, { timeout: 2500 });
-        deferredIdleCancel = () => cic?.(idleId);
-      } else {
-        runHydrate();
-      }
-    }, 800);
+    const timer = setTimeout(
+      () => {
+        if (typeof ric === "function") {
+          const idleId = ric(runHydrate, { timeout: 2500 });
+          deferredIdleCancel = () => cic?.(idleId);
+        } else {
+          runHydrate();
+        }
+      },
+      constrained ? CONSTRAINED_DEFERRED_DELAY_MS : 800,
+    );
     deferredIdleCancel = () => clearTimeout(timer);
   };
 
-  function resyncAfterInstanceChange() {
+  function resyncAfterInstanceChange(sameIdentity = true) {
     if (resyncRequested) return;
     resyncRequested = true;
     set({ ...state, connection: "reconnecting", silentReconnectGrace: true, disconnectNoticeVisible: false });
     ++snapshotRequest;
     cancelDeferredReads();
     cancelConversationReads();
-    client.clearConditionalCaches?.();
+    client.clearConditionalCaches?.(sameIdentity ? "process-restart" : undefined);
     persistedSnapshotMeta = null;
     lastSseEventId = null;
     wakeStalledStream();
@@ -5341,9 +5942,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const flight = (async () => {
       const snapshotIssues: ProtocolDecodeIssue[] = [];
       const profile = resolveProfile();
-      const archivedLimit = profile === "local" ? 200 : profile === "constrained" ? 15 : 30;
-      const deferHeavy = profile !== "local" && Boolean(client.snapshotDeferred);
-      const expectedPath = `${Routes.snapshot}?compact=1${deferHeavy ? "&deferHeavy=1" : ""}&archivedLimit=${archivedLimit}`;
+      // Keep the preload, persisted validator and network read on a single query
+      // across link changes. A local Web page still pays for parsing the snapshot.
+      const slim = profile !== "local" || client.baseUrl === "";
+      const archivedLimit = slim ? 15 : 200;
+      const deferHeavy = slim && Boolean(client.snapshotDeferred);
+      const deferSetup = deferHeavy && !!client.executorSetup;
+      const expectedPath = `${Routes.snapshot}?compact=1${deferHeavy ? "&deferHeavy=1" : ""}${deferSetup ? "&deferSetup=1" : ""}&archivedLimit=${archivedLimit}`;
       const cachedSnapshot = () => {
         const meta = persistedSnapshotMeta;
         if (
@@ -5372,6 +5977,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         ...(requireFreshSnapshot ? { skipEarlySnapshot: true } : {}),
         compact: true,
         ...(deferHeavy ? { deferHeavy: true } : {}),
+        ...(deferSetup ? { deferSetup: true } : {}),
         archivedLimit,
         ...(treeCacheKey ? { treeCacheKey } : {}),
         ...(options.isCurrentCacheScope ? { isCurrentCacheScope: options.isCurrentCacheScope } : {}),
@@ -5404,17 +6010,24 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           !sameTree ||
           (state.host?.instanceId && snap.host.instanceId && state.host.instanceId !== snap.host.instanceId)
         ) {
-          resyncAfterInstanceChange();
+          resyncAfterInstanceChange(sameTree);
           return;
         }
         if (currentProfile !== profile) return;
+        checkStreamGap(snap.seq);
       }
       // A foreground probe can finish behind the active SSE stream. Reject the whole
       // response, including its cache validator. A reset or a new epoch may start lower.
       if (sameTree && !isResync && snap.seq < state.seq) return;
+      const skippedEvents = sameTree && state.host != null && (isResync || state.seq !== snap.seq);
       cacheReadGeneration++;
       cancelDeferredReads();
-      if (!sameTree || isResync) deferredMutationSeq = 0;
+      if (!sameTree || !snap.deferredSlices) hydratedGroups.clear();
+      // A cursor gap may have skipped account changes. A slim resync cannot confirm the old group.
+      else if (skippedEvents) hydratedGroups.delete("accounts");
+      if (!sameTree || !snap.deferredSlices || options.isCurrentCacheScope?.() === false) setupById.clear();
+      if (!snap.deferredSlices) for (const group of SNAPSHOT_GROUPS) hydratedGroups.add(group);
+      if (!sameTree || isResync) for (const group of SNAPSHOT_GROUPS) deferredMutationSeq[group] = 0;
       if (capturedEtag && capturedPath && snapshotIssues.length === 0) {
         const previous = persistedSnapshotMeta;
         if (
@@ -5436,12 +6049,21 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       } else {
         persistedSnapshotMeta = null;
       }
-      // A replacement snapshot can absorb spec events across a cursor gap. Refresh displayed specs.
-      if (sameTree && state.host && (isResync || state.seq !== snap.seq)) invalidateResource("spec:");
+      // A replacement tree does not carry the independent HTTP projections. A skipped
+      // account change can leave their keys unchanged even when the login is different.
+      if (!sameTree || skippedEvents) accountReadings = undefined;
+      if (skippedEvents) {
+        invalidateQuotaScope(client, snap.seq);
+        invalidateResource("spec:");
+        invalidateResource("accountQuotas:", { hard: true });
+        invalidateResource("vault:status", { hard: true });
+        invalidateResource("usageSummary:", { hard: true });
+      }
       if (!sameTree || isResync) {
         cancelConversationReads();
       }
       if (!sameTree) {
+        resetAllCatchUpRetries();
         const prevScope = currentScope();
         if (prevScope) {
           selfPurging = true;
@@ -5462,6 +6084,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         clearChangesReloadTimers();
         cancelChangesReads();
         files.clear();
+        cancelPluginRefresh();
         resources.clear();
         convLastAccess.clear();
         conversationReadAnchors.clear();
@@ -5491,10 +6114,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             : mergedSyncWarnings;
       executorMutationSeq = snap.seq;
       const mergedExecutors = preserveHydratedExecutorModels(sameTree ? state.executors : [], snap.executors);
-      const keepHydratedDeferred = Boolean(snap.deferredSlices && sameTree && state.deferredSlicesHydrated);
+      const keepActivity = snap.deferredSlices && hydratedGroups.has("activity");
+      const keepAccounts = snap.deferredSlices && hydratedGroups.has("accounts");
       const mergedNotifications = (() => {
         const incoming = snap.notifications ?? [];
-        if (!keepHydratedDeferred) return incoming;
+        if (!keepActivity) return incoming;
         const existing = state.notifications ?? [];
         if (existing.length === 0) return incoming;
         // Compact snapshots always include every active unread notification plus the newest read rows.
@@ -5513,12 +6137,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         syncWarnings: nextSyncWarnings,
         seq: snap.seq,
         host: snap.host,
-        executors: mergedExecutors,
+        executors: setupById.size ? mergedExecutors.map(withMatchingSetup) : mergedExecutors,
         projects: snap.projects,
         workspaces: snap.workspaces,
         agents: snap.agents,
         ...(snap.archivedAgentTotal !== undefined ? { archivedAgentTotal: snap.archivedAgentTotal } : {}),
-        library: keepHydratedDeferred ? state.library : snap.library,
+        library: snap.deferredSlices && hydratedGroups.has("library") ? state.library : (snap.library ?? []),
         librarySettings: snap.librarySettings ?? DEFAULT_LIBRARY_SETTINGS,
         userPreferences: snap.userPreferences ?? null,
         permissionSettings: snap.permissionSettings,
@@ -5527,13 +6151,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           ? { worktreeDiscoverySettings: snap.worktreeDiscoverySettings }
           : {}),
         schedules: snap.schedules ?? [],
-        runs: keepHydratedDeferred ? state.runs : (snap.runs ?? []),
+        runs: keepActivity ? state.runs : (snap.runs ?? []),
         companionDefaults: nextCompanionDefaults,
         companions: nextCompanions,
         primaryCompanionId: nextPrimaryCompanionId,
         companionPermissions: nextCompanionPermissions,
         assignments: snap.assignments ?? [],
-        reports: keepHydratedDeferred ? (state.reports ?? []) : (snap.reports ?? []),
+        reports: keepActivity ? (state.reports ?? []) : (snap.reports ?? []),
         crossQuestions: snap.crossQuestions ?? [],
         worktreeOps: snap.worktreeOps ?? [],
         peerHosts: snap.peerHosts ?? [],
@@ -5542,17 +6166,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         terminals: snap.terminals ?? [],
         browserSessions: snap.browserSessions ?? [],
         computerSettings: snap.computerSettings ?? DEFAULT_COMPUTER_SETTINGS,
-        vaultCredentials: keepHydratedDeferred ? (state.vaultCredentials ?? []) : (snap.vaultCredentials ?? []),
-        agentProfiles: keepHydratedDeferred ? (state.agentProfiles ?? []) : (snap.agentProfiles ?? []),
-        executorBindings: keepHydratedDeferred ? (state.executorBindings ?? []) : (snap.executorBindings ?? []),
-        accountPools: keepHydratedDeferred ? (state.accountPools ?? []) : (snap.accountPools ?? []),
-        specs: keepHydratedDeferred ? (state.specs ?? []) : (snap.specs ?? []),
+        vaultCredentials: keepAccounts ? (state.vaultCredentials ?? []) : (snap.vaultCredentials ?? []),
+        offlineAccountReadings: undefined,
+        agentProfiles: keepAccounts ? (state.agentProfiles ?? []) : (snap.agentProfiles ?? []),
+        executorBindings: keepAccounts ? (state.executorBindings ?? []) : (snap.executorBindings ?? []),
+        accountPools: keepAccounts ? (state.accountPools ?? []) : (snap.accountPools ?? []),
+        specs: keepActivity ? (state.specs ?? []) : (snap.specs ?? []),
         notifications: mergedNotifications,
-        deferredSlicesHydrated: snap.deferredSlices ? keepHydratedDeferred : true,
+        accountsHydrated: hydratedGroups.has("accounts"),
+        deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
         pendingPreviews: snap.pendingPreviews ?? {},
       });
       if (snap.deferredSlices) {
-        scheduleDeferredIdleHydration(keepHydratedDeferred);
+        scheduleDeferredIdleHydration(hydratedGroups.size > 0);
       } else {
         cancelDeferredIdleHydration();
       }
@@ -5646,7 +6272,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   async function run(signal: AbortSignal, runOptions?: { resumeFromSeq?: boolean }) {
     let needSnapshot = !(runOptions?.resumeFromSeq && state.host && state.seq > 0);
     let resumedWithoutSnapshot = !needSnapshot;
-    if (resumedWithoutSnapshot) catchUpVisibleConversations();
+    if (resumedWithoutSnapshot) {
+      catchUpVisibleConversations();
+      watchActiveTails();
+    }
     // A same-origin HTML fetch may already have the full snapshot. Start the
     // IDB read now, but let that request determine whether it needs the body.
     let bootRead: BootTreeRead | undefined;
@@ -5687,7 +6316,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           snapshot.host.instanceId === host.instanceId
         )
           persistedSnapshotMeta = { snapshot, etag, snapshotPath };
-        if (!state.host) set({ ...state, ...tree.tree });
+        if (
+          state.host &&
+          (state.host.id !== host.id ||
+            state.host.dataEpoch !== host.dataEpoch ||
+            state.host.instanceId !== host.instanceId ||
+            state.connection === "live")
+        )
+          return;
+        if (!state.host || tree.accountReadings) {
+          set({ ...state, ...(!state.host && tree.tree), offlineAccountReadings: tree.accountReadings });
+        }
       };
       if (syncRec) hydrateTree(syncRec);
       else {
@@ -5761,13 +6400,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             }
             if (signal.aborted || streamAttempt.signal.aborted) return;
             reconnectAttemptRef = 0;
+            streamActivity++;
             lastEventAt = Date.now();
             activeStreamId = activeSharedSse?.role() === "follower" ? null : streamId;
             lastSentFocusKey = openedFocusKey;
             syncFocus();
+            deferredDisconnect = false;
             graceTracker.markConnected();
             const needsPostReconnectRefresh = state.connection === "reconnecting" || resumedWithoutSnapshot;
             resumedWithoutSnapshot = false;
+            // Subscribers may send immediately when they see the live connection.
+            flushQueuedCompanionOutbox();
             set({
               ...state,
               connection: "live",
@@ -5776,10 +6419,11 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               disconnectNoticeVisible: false,
             });
             settleAttemptWaiters();
-            void flushQueuedCompanionOutbox();
             revalidateObservedCompanionMessages();
-            if (!needsPostReconnectRefresh || signal.aborted) return;
-            for (const id of watchedChangesRefs.keys()) scheduleObservedChangesReload(id, 60);
+            if (signal.aborted || (!needsPostReconnectRefresh && !dirtyConversations.size)) return;
+            if (needsPostReconnectRefresh) {
+              for (const id of watchedChangesRefs.keys()) scheduleObservedChangesReload(id, 60);
+            }
             const observedSet = observedAgentIds !== null ? new Set(observedAgentIds) : null;
             for (const [id, conversation] of Object.entries(state.conversations)) {
               const needsRefresh = Boolean(
@@ -5801,7 +6445,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             }
             // A proxy can accept an SSE request and close it without delivering any
             // data. Do not clear sustained-outage grace or backoff for that response.
-            if (graceTracker.disconnectedSince() === null) confirmOpen();
+            if (!deferredDisconnect && graceTracker.disconnectedSince() === null) confirmOpen();
             else if (pendingOpen === null) {
               pendingOpen = setTimeout(confirmOpen, RECONNECT_STABLE_MS);
               streamAttempt.signal.addEventListener(
@@ -5813,8 +6457,18 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               );
             }
           };
+          const pluginClient = client.plugins;
+          const pluginSession = pluginClient?.session;
+          if (pluginSession) pluginClient?.authoring?.receive(pluginSession, null);
           const observeOpts = {
             streamId,
+            ...(pluginClient?.authoring && pluginSession
+              ? {
+                  onPluginActivity: (active: boolean) => {
+                    if (!streamAttempt.signal.aborted) pluginClient.authoring.receive(pluginSession, active);
+                  },
+                }
+              : {}),
             ...(profile !== "local" ? { profile } : {}),
             ...(initialFocus !== null ? { focus: initialFocus } : {}),
             ...(initialWorkspaceId ? { workspaceId: initialWorkspaceId } : {}),
@@ -5826,6 +6480,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             onHeartbeat: () => {
               if (streamAttempt.signal.aborted) return;
               if (pendingOpen !== null) confirmOpen();
+              streamActivity++;
               lastEventAt = Date.now();
             },
             onDecodeIssues: (issues: readonly ProtocolDecodeIssue[]) => {
@@ -5855,6 +6510,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           for await (const e of stream) {
             if (signal.aborted || streamAttempt.signal.aborted || resyncImmediately) break;
             if (pendingOpen !== null) confirmOpen();
+            streamActivity++;
             lastEventAt = Date.now();
             if ("seq" in e) {
               if (e.type === "turn.upserted") flushDeltaBuffer(e.turn.agentId);
@@ -5864,6 +6520,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               else if (e.type === "turn.usage.updated") flushDeltaBuffer(e.usage.agentId);
               else if (e.type === "project.deleted" || e.type === "workspace.deleted") flushDeltaBuffer();
               if (e.seq <= state.seq) continue;
+              // Shared SSE followers receive events without calling this client's observe().
+              const quotaInvalidation = applyQuotaEvent(client, e);
               // A filtered body advances the cursor explicitly or leaves a gap
               // before the next visible event. Contiguous notifications and
               // read markers alone do not warrant another conversation GET.
@@ -5876,9 +6534,18 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 recordConversationUpdate(e);
               } else if (e.type === "companion.message.upserted" || e.type === "companion.message.removed") {
                 const companionId = e.type === "companion.message.upserted" ? e.message.companionId : e.companionId;
+                if (companionObserved(companionId)) lastConversationProgressAt = lastEventAt;
                 companionLoading.get(companionId)?.updates.push(e);
+                const messageId = e.type === "companion.message.upserted" ? e.message.messageId : e.messageId;
+                companionLoadingOlder.get(companionId)?.updates.set(messageId, e);
+                companionLoadingNewer.get(companionId)?.updates.set(messageId, e);
               } else if (e.type === "companion.turn.upserted") {
+                if (companionObserved(e.turn.companionId)) lastConversationProgressAt = lastEventAt;
                 companionTurnReads.get(e.turn.companionId)?.updates.set(e.turn.turnId, e.turn);
+              } else if (e.type === "companion.worker.upserted") {
+                companionWorkerReads.get(e.worker.companionId)?.updates.set(e.worker.workerId, e.worker);
+              } else if (e.type === "companion.matter.upserted") {
+                companionMatterReads.get(e.matter.companionId)?.updates.set(e.matter.matterId, e.matter);
               } else if (e.type === "companion.permission.upserted") {
                 companionPermissionReads
                   .get(e.permission.companionId)
@@ -5888,19 +6555,30 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               }
               const prevState = state;
               const next = applyEvent(state, e);
+              if (e.type === "companion.delegation.upserted") {
+                // Mirror only the local endpoint projections selected by applyEvent.
+                for (const [id, read] of companionDelegationReads) {
+                  if (next.companionDelegations?.[id] !== state.companionDelegations?.[id]) {
+                    read.updates.set(e.delegation.delegationId, e.delegation);
+                  }
+                }
+              }
               if (e.type === "executors.updated") executorMutationSeq = e.seq;
+              if (next.library !== state.library) deferredMutationSeq.library = e.seq;
               if (
                 next.notifications !== state.notifications ||
-                next.library !== state.library ||
                 next.reports !== state.reports ||
                 next.runs !== state.runs ||
+                next.specs !== state.specs
+              )
+                deferredMutationSeq.activity = e.seq;
+              if (
                 next.vaultCredentials !== state.vaultCredentials ||
                 next.agentProfiles !== state.agentProfiles ||
                 next.executorBindings !== state.executorBindings ||
-                next.accountPools !== state.accountPools ||
-                next.specs !== state.specs
+                next.accountPools !== state.accountPools
               )
-                deferredMutationSeq = e.seq;
+                deferredMutationSeq.accounts = e.seq;
               let missingAssignmentReportIds: string[] = [];
               if (e.type === "assignment.upserted") {
                 const ids = assignmentReportIds(e.assignment);
@@ -6086,6 +6764,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                   const scope = currentScope();
                   if (scope) {
                     for (const cid of prunedIds) {
+                      releaseSend.get(cid)?.();
+                      uploads.delete(cid);
                       void cache.deleteCompanionOutboxItem?.(scope, cid);
                     }
                   }
@@ -6104,7 +6784,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               ) {
                 if (e.type === "companion.removed") {
                   cancelCompanionReads(e.companionId);
+                  companionConfigReads.get(e.companionId)?.abort();
+                  companionConfigReads.delete(e.companionId);
+                  companionMemoryReads.delete(e.companionId);
                   companionTurnReads.delete(e.companionId);
+                  companionWorkerReads.delete(e.companionId);
+                  companionMatterReads.delete(e.companionId);
+                  // Removing an endpoint also drops its delegations from its peers.
+                  companionDelegationReads.clear();
                   companionPermissionReads.delete(e.companionId);
                 }
                 const scope = currentScope();
@@ -6126,6 +6813,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               ) {
                 scheduleTreePersist(false);
               }
+              if (quotaInvalidation) {
+                // A refresh can finish over HTTP before the same observation arrives over SSE.
+                // Always clear on login or configuration changes, regardless of the cursor.
+                const covered =
+                  quotaInvalidation.observedSeq !== undefined &&
+                  readingsCursor !== undefined &&
+                  readingsCursor >= quotaInvalidation.observedSeq;
+                if (accountReadings && !covered) {
+                  accountReadings = undefined;
+                  scheduleTreePersist(true);
+                }
+                invalidateResource("accountQuotas:", quotaInvalidation);
+              }
               applyEventInvalidations(e, next, prevState);
             } else if (e.type === "companion.phase") {
               const turns = state.companionTurns?.[e.companionId];
@@ -6142,6 +6842,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                 )
               )
                 continue;
+              if (companionObserved(e.companionId)) lastConversationProgressAt = lastEventAt;
               setBatched(
                 { ...state, companionPhases: { ...(state.companionPhases ?? {}), [e.companionId]: e } },
                 { convIds: [], companionIds: [e.companionId], treeChanged: false },
@@ -6249,7 +6950,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         if (resyncImmediately || wakeStreamImmediately) continue;
         clearChangesReloadTimers();
         const changesByWorkspace = cancelChangesReads();
-        const withinGrace = graceTracker.markDisconnected();
+        const withinGrace = markDisconnected();
         set({
           ...state,
           connection: "reconnecting",
@@ -6290,8 +6991,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           }
         }
         const changesByWorkspace = cancelChangesReads();
-        const withinGrace = graceTracker.markDisconnected();
         const protocolFatal = err instanceof HostProtocolDecodeError;
+        const withinGrace = protocolFatal ? graceTracker.markDisconnected() : markDisconnected();
         set({
           ...state,
           connection: "reconnecting",
@@ -6301,14 +7002,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           disconnectNoticeVisible: protocolFatal ? true : !withinGrace,
         });
         settleAttemptWaiters();
-        const retryMs = reconnectDelay(reconnectAttemptRef++, explicitDelay);
+        const retryMs = nextReconnectDelay();
         await waitForReconnect(
           protocolFatal && explicitDelay === undefined ? Math.max(5_000, retryMs) : retryMs,
           signal,
         );
         continue;
       }
-      await waitForReconnect(reconnectDelay(reconnectAttemptRef++, explicitDelay), signal);
+      await waitForReconnect(nextReconnectDelay(), signal);
     }
   }
 
@@ -6317,7 +7018,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     // Pointer-down commit-intent prefetch always runs (even on Relay/constrained) because the user
     // is already clicking into this conversation (~80–150ms headstart with zero wasted traffic).
     if (intent === "commit") return true;
-    return currentProfile !== "constrained" && !client.isRelayMetered?.();
+    const link = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
+    return (
+      globalThis.document?.visibilityState !== "hidden" &&
+      !link?.saveData &&
+      resolveProfile() !== "constrained" &&
+      !client.isRelayMetered?.()
+    );
   }
 
   function loadConversation(
@@ -6328,7 +7035,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       aroundTurn?: number;
       signal?: AbortSignal;
       prefetch?: boolean;
-      intent?: "commit" | "hover";
+      intent?: "commit" | "hover" | "viewport";
       reuseCurrent?: boolean;
       foreground?: boolean;
     },
@@ -6339,6 +7046,26 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const prefetchIntent = loadOptions?.intent;
     const isSpeculativePrefetch = isPrefetch && prefetchIntent !== "commit";
     if (isPrefetch) {
+      // A card entering the Hub viewport is not navigation. Warm the bounded in-memory
+      // cache from IndexedDB without publishing a placeholder or issuing a Host read.
+      if (prefetchIntent === "viewport") {
+        const scope = currentScope();
+        if (
+          disposed ||
+          !scope ||
+          state.connection !== "live" ||
+          globalThis.document?.visibilityState === "hidden" ||
+          state.conversations[agentId] ||
+          loading.has(agentId) ||
+          options.isCurrentCacheScope?.() === false ||
+          cache.peekConversation(scope, agentId)
+        )
+          return Promise.resolve();
+        return cache.getConversation(scope, agentId).then(
+          () => {},
+          () => {},
+        );
+      }
       if (!canPrefetchConversation(prefetchIntent)) return Promise.resolve();
       const existing = state.conversations[agentId];
       if (
@@ -6466,12 +7193,29 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         let offlinePlaceholder: ConversationState | undefined;
         const generation = cacheReadGeneration;
         // Start the same authenticated route selection as the snapshot (when not already dialed by loadSnapshot).
+        let cacheMiss = false;
         const preparing =
           canHydrateTail && !memoryTail && scope && state.connection === "connecting" && !isBrowserOffline()
-            ? client.prepareRoute?.().catch((error: unknown) => ({ error }))
+            ? client
+                .prepareRoute?.(
+                  silent && !isPrefetch && !forceTail && snapshotInFlight
+                    ? {
+                        agentId,
+                        cacheMiss: () => cacheMiss && !signal.aborted && options.isCurrentCacheScope?.() !== false,
+                      }
+                    : undefined,
+                )
+                .catch((error: unknown) => ({ error }))
             : undefined;
         if (canHydrateTail && !memoryTail && scope) {
-          await waitForCache(cache.getConversation(scope, agentId), CONVERSATION_CACHE_WAIT_MS, (cached) => {
+          const restoring = silent && !isPrefetch && state.connection === "connecting" && !isBrowserOffline();
+          const budget = restoring ? STARTUP_CONVERSATION_CACHE_WAIT_MS : CONVERSATION_CACHE_WAIT_MS;
+          const disk = cache.getConversation(scope, agentId).then((cached) => {
+            // A timed-out lookup can still supply a cursor while the route is opening.
+            cacheMiss = cached === null;
+            return cached;
+          });
+          await waitForCache(disk, budget, (cached) => {
             if (signal.aborted || externalSignal?.aborted || disposed || options.isCurrentCacheScope?.() === false)
               return;
             const activeScope = currentScope();
@@ -6502,13 +7246,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         if (read.prefetch) {
           await waitForInteractiveIdle(signal, 1_500, read);
           if (signal.aborted) return;
-          if (read.prefetch && !canPrefetchConversation(prefetchIntent)) return read.cancel();
+          if (read.prefetch && !canPrefetchConversation()) return read.cancel();
         }
         // Reconnect will refresh observed conversations when the Host is reachable again.
         if (
           !forceTail &&
           read.silent &&
-          ((!read.foreground && state.connection === "reconnecting") || (isBrowserOffline() && isRemoteOrNonLoopback()))
+          ((!read.foreground && state.connection === "reconnecting") ||
+            (state.connection !== "live" && isBrowserOffline() && isRemoteOrNonLoopback()))
         ) {
           const cur = state.conversations[agentId];
           if (cur?.status === "loading") offlinePlaceholder = cur;
@@ -6537,9 +7282,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             !deltaDesyncedConversations.has(agentId)
               ? cur.seq
               : undefined;
+          // Route verification may have just supplied the first real RTT.
+          const window = conversationWindow(
+            resolveProfile(),
+            aroundTurn === undefined && cur?.status !== "ready",
+            client.baseUrl === "",
+          );
           const conv = await client.conversation(agentId, {
-            limit: initialTurnLimitForProfile(currentProfile),
-            maxBytes: conversationPageBytesForProfile(currentProfile),
+            ...window,
             compact: true,
             ...(read.prefetch ? { prefetch: true } : {}),
             ...(aroundTurn !== undefined ? { aroundTurn } : {}),
@@ -6553,14 +7303,30 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           }
           resolveProfile();
           hydratedAgent = conv.agent;
+          if (read.foreground && observedAgentIds?.includes(agentId)) {
+            checkStreamGap(conv.seq);
+            // An HTTP tail can keep advancing while SSE is still reconnecting.
+            // Empty cursor advances alone must not keep the radio busy.
+            if (
+              state.connection !== "live" &&
+              sinceSeq !== undefined &&
+              conv.seq !== undefined &&
+              conv.seq > sinceSeq &&
+              !conv.unchanged &&
+              (conv.items.length || conv.turns.length)
+            ) {
+              expediteTailRecovery();
+            }
+          }
           cur = state.conversations[agentId];
+          // A foreground refresh can finish while the reader is still paging in either direction.
+          const paging = { loadingOlder: loadingOlder.has(agentId), loadingNewer: loadingNewer.has(agentId) };
           if (conv.unchanged && cur?.status === "ready") {
             next = {
               ...(forceTail ? conversationTail(cur) : cur),
               cached: false,
               error: null,
-              loadingOlder: false,
-              loadingNewer: false,
+              ...paging,
               hasNewer: cur.hasNewer ?? false,
               newestTurnIndex: cur.newestTurnIndex ?? cur.turns[cur.turns.length - 1]?.index ?? null,
               ...(conv.seq !== undefined ? { seq: conv.seq } : {}),
@@ -6568,28 +7334,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             next = replayConversationEvents(next, updates, conv.seq);
           } else if (conv.incremental && cur?.status === "ready" && !cur.hasNewer) {
             const baseCur = forceTail ? conversationTail(cur) : cur;
-            const turnById = new Map(baseCur.turns.map((t) => [t.id, t]));
-            for (const t of conv.turns) turnById.set(t.id, t);
-            const mergedTurns = [...turnById.values()].sort((a, b) => a.index - b.index);
-            const removedSet = new Set(conv.removedItemIds ?? []);
-            const itemById = new Map<string, Item>();
-            for (const existingItem of baseCur.items) {
-              if (!removedSet.has(existingItem.id)) itemById.set(existingItem.id, existingItem);
-            }
-            for (const incomingItem of conv.items) {
-              if (removedSet.has(incomingItem.id)) continue;
-              itemById.set(incomingItem.id, mergeItem(itemById.get(incomingItem.id), incomingItem));
-            }
+            const { turns: mergedTurns, items } = mergeConversationDelta(baseCur, conv);
             next = {
               status: "ready",
               turns: mergedTurns,
-              items: sortItems([...itemById.values()], mergedTurns),
+              items,
               hasMore: baseCur.hasMore ?? false,
               oldestTurnIndex: baseCur.oldestTurnIndex ?? mergedTurns[0]?.index ?? null,
               hasNewer: false,
               newestTurnIndex: mergedTurns.at(-1)?.index ?? baseCur.newestTurnIndex ?? null,
-              loadingOlder: false,
-              loadingNewer: false,
+              ...paging,
               seq: conv.seq ?? state.seq,
               cached: false,
               error: null,
@@ -6630,7 +7384,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
                   const freshItemIds = new Set(conv.items.map((i) => i.id));
                   const olderItems = cur.items.filter((i) => olderTurnIds.has(i.turnId) && !freshItemIds.has(i.id));
                   mergedTurns = [...olderTurns, ...freshTurns];
-                  mergedItems = [...olderItems, ...conv.items];
+                  mergedItems = [...olderItems, ...mergedItems];
                   hasMore = cur.hasMore ?? false;
                   oldestTurnIndex = cur.oldestTurnIndex ?? mergedTurns[0]?.index ?? null;
                 }
@@ -6645,8 +7399,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               oldestTurnIndex,
               hasNewer,
               newestTurnIndex,
-              loadingOlder: false,
-              loadingNewer: false,
+              ...paging,
               seq: conv.seq ?? state.seq,
               cached: false,
               error: null,
@@ -6665,7 +7418,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             dirtyConversations.add(agentId);
           } else {
             dirtyConversations.delete(agentId);
-            clearCatchUpRetry(agentId);
+            clearCatchUpRetry(agentRetries, agentId);
             if (!conv.unchanged && !next.hasNewer) persistConversation(agentId, next);
           }
           deltaDesyncedConversations.delete(agentId);
@@ -6679,19 +7432,28 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           const latest = state.conversations[agentId];
           if (
             requestedTurn === undefined &&
-            loading.get(agentId)?.silent &&
-            isTransientHostReadError(err) &&
-            (latest?.status === "ready" || state.connection === "reconnecting")
+            read.silent &&
+            !read.prefetch &&
+            !forceTail &&
+            isTransientHostReadError(err)
           ) {
-            if (latest?.status === "loading") offlinePlaceholder = latest;
-            dirtyConversations.add(agentId);
-            if (loading.get(agentId)?.controller === controller) loading.delete(agentId);
-            scheduleCatchUpRetry(agentId);
-            return;
+            const warm = latest?.status === "ready";
+            const recovering =
+              state.connection === "reconnecting" || (state.connection === "connecting" && isRemoteOrNonLoopback());
+            const retry =
+              (warm || (latest?.status === "loading" && isRemoteOrNonLoopback())) &&
+              scheduleCatchUpRetry("agent", agentId, !warm);
+            if (warm || recovering || retry) {
+              if (latest?.status === "loading") offlinePlaceholder = latest;
+              dirtyConversations.add(agentId);
+              if (loading.get(agentId)?.controller === controller) loading.delete(agentId);
+              return;
+            }
           }
+          clearCatchUpRetry(agentRetries, agentId);
           next =
             latest?.status === "ready"
-              ? { ...latest, error: describe(err), loadingOlder: false, loadingNewer: false }
+              ? { ...latest, error: describe(err) }
               : { status: "error", turns: [], items: [], error: describe(err) };
         } finally {
           releaseInteractive?.();
@@ -6938,8 +7700,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               expected = current;
               continue;
             }
-            const items = conv.items.slice();
-            items[idx] = full;
+            const items = withRow(conv.items, idx, full);
             set(
               { ...state, conversations: { ...state.conversations, [agentId]: { ...conv, items } } },
               { convIds: [agentId], treeChanged: false },
@@ -7035,11 +7796,20 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const forceTail = loadOptions?.forceTail ?? false;
     const matterId = loadOptions?.matterId;
     const limit = loadOptions?.limit ?? 50;
-    if (!forceTail) {
-      const pending = companionLoading.get(companionId);
-      if (pending) return pending.done;
-    } else {
+    const pending = companionLoading.get(companionId);
+    if (!forceTail && pending && pending.matterId === (matterId ?? null) && pending.limit === limit) {
+      return pending.done;
+    }
+    const previous = state.companionConversations?.[companionId];
+    const switching =
+      (previous && (previous.matterId ?? null) !== (matterId ?? null)) ||
+      (pending && pending.matterId !== (matterId ?? null));
+    if (forceTail || switching) {
       cancelCompanionReads(companionId);
+      companionScrollAnchors.delete(companionId);
+    } else if (pending) {
+      pending.controller.abort();
+      companionLoading.delete(companionId);
     }
     const silent = loadOptions?.silent ?? false;
     const controller = new AbortController();
@@ -7055,9 +7825,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         options.isCurrentCacheScope?.() === false ||
         cached.companionId !== companionId ||
         cached.scope !== cacheScopeKey(active) ||
-        state.companionConversations?.[companionId]?.status === "ready"
+        (state.companionConversations?.[companionId]?.status === "ready" &&
+          (state.companionConversations[companionId]?.matterId ?? null) === (matterId ?? null))
       )
-        return;
+        return false;
+      // A filtered first paint may reuse matching rows but never the all-matters sync cursor.
+      const messages = matterId ? cached.messages.filter((m) => m.matterId === matterId) : cached.messages;
+      if (matterId && !messages.length) return false;
       set(
         {
           ...state,
@@ -7065,52 +7839,24 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             ...(state.companionConversations ?? {}),
             [companionId]: {
               status: "ready",
-              messages: cached.messages,
+              messages,
               hasMore: cached.hasMore,
               hasNewer: false,
-              oldestSeq: cached.oldestSeq,
-              newestSeq: cached.newestSeq,
+              oldestSeq: messages[0]?.seq ?? null,
+              newestSeq: messages.at(-1)?.seq ?? null,
               loadingOlder: false,
               loadingNewer: false,
               cached: true,
               error: null,
-              ...(cached.hostSeq !== undefined ? { seq: cached.hostSeq } : {}),
+              ...(!matterId && cached.hostSeq !== undefined ? { seq: cached.hostSeq } : {}),
               ...(matterId !== undefined ? { matterId } : {}),
             },
           },
         },
         { companionIds: [companionId], treeChanged: false },
       );
+      return true;
     };
-    if (!forceTail && state.companionConversations?.[companionId]?.status !== "ready") {
-      const memCached = scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
-      if (memCached) {
-        hydrateTail(memCached);
-      } else if (!silent) {
-        set(
-          {
-            ...state,
-            companionConversations: {
-              ...(state.companionConversations ?? {}),
-              [companionId]: {
-                status: "loading",
-                messages: [],
-                hasMore: false,
-                hasNewer: false,
-                oldestSeq: null,
-                newestSeq: null,
-                loadingOlder: false,
-                loadingNewer: false,
-                cached: false,
-                error: null,
-                ...(matterId !== undefined ? { matterId } : {}),
-              },
-            },
-          },
-          { companionIds: [companionId], treeChanged: false },
-        );
-      }
-    }
 
     const done = Promise.resolve().then(async () => {
       if (signal.aborted) return;
@@ -7134,7 +7880,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         !forceTail &&
         state.companionConversations?.[companionId]?.status === "ready" &&
         !state.companionConversations?.[companionId]?.hasNewer &&
-        ((!loadOptions?.warmTail && state.connection === "reconnecting") || isBrowserOffline())
+        ((!loadOptions?.warmTail && state.connection === "reconnecting") ||
+          (state.connection !== "live" && isBrowserOffline()))
       ) {
         dirtyCompanionConversations.add(companionId);
         if (companionLoading.get(companionId)?.controller === controller) companionLoading.delete(companionId);
@@ -7184,14 +7931,31 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         if (signal.aborted) return;
         const read = companionLoading.get(companionId);
         if (read?.controller !== controller) return;
-        const cur = state.companionConversations?.[companionId];
+        if (loadOptions?.warmTail && companionObserved(companionId)) {
+          checkStreamGap(page.seq);
+          if (
+            state.connection !== "live" &&
+            companionSinceSeq !== undefined &&
+            page.seq !== undefined &&
+            page.seq > companionSinceSeq &&
+            !page.unchanged &&
+            page.messages.length
+          ) {
+            expediteTailRecovery();
+          }
+        }
+        const current = state.companionConversations?.[companionId];
+        const cur = (current?.matterId ?? null) === (matterId ?? null) ? current : undefined;
+        const paging = {
+          loadingOlder: companionLoadingOlder.has(companionId),
+          loadingNewer: companionLoadingNewer.has(companionId),
+        };
         if (page.unchanged && cur?.status === "ready") {
           next = {
             ...cur,
             cached: false,
             error: null,
-            loadingOlder: false,
-            loadingNewer: false,
+            ...paging,
             seq: page.seq ?? cur.seq ?? state.seq,
           };
         } else if (page.incremental && cur?.status === "ready" && !cur.hasNewer && !forceTail) {
@@ -7202,10 +7966,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             ...cur,
             status: "ready",
             messages: merged,
-            oldestSeq: merged[0]?.seq ?? cur.oldestSeq,
-            newestSeq: merged.at(-1)?.seq ?? cur.newestSeq,
-            loadingOlder: false,
-            loadingNewer: false,
+            oldestSeq: merged[0]?.seq ?? null,
+            newestSeq: merged.at(-1)?.seq ?? null,
+            ...paging,
             cached: false,
             error: null,
             seq: page.seq ?? state.seq,
@@ -7219,7 +7982,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
           const freshFirstMsg = freshMessages[0];
           const curLastMsg = cur?.status === "ready" ? cur.messages.at(-1) : undefined;
-          if (!forceTail && cur?.status === "ready" && !cur.hasNewer && curLastMsg && freshFirstMsg) {
+          if (!forceTail && !switching && cur?.status === "ready" && !cur.hasNewer && curLastMsg && freshFirstMsg) {
             const freshOldest = freshFirstMsg.seq;
             const curNewest = curLastMsg.seq;
             if (curNewest >= freshOldest - 1) {
@@ -7239,8 +8002,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             hasNewer: page.hasNewer,
             oldestSeq,
             newestSeq: page.newestSeq ?? merged.at(-1)?.seq ?? null,
-            loadingOlder: false,
-            loadingNewer: false,
+            ...paging,
             cached: false,
             error: null,
             seq: page.seq ?? state.seq,
@@ -7248,6 +8010,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           };
         }
         for (const event of read.updates) next = projectCompanionMessage(next, event);
+        clearCatchUpRetry(companionRetries, companionId);
         if (
           read.coverThrough !== undefined &&
           page.seq !== undefined &&
@@ -7272,13 +8035,17 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         // Startup can race the first stream. Keep a pending reader or a matching
         // window eligible for catch-up on reconnect or the next observation.
         const connecting = state.connection === "connecting" || state.connection === "reconnecting";
-        const deferRefresh =
-          !forceTail &&
-          isTransientHostReadError(err) &&
-          (latest?.status === "ready"
-            ? (latest.matterId ?? null) === (matterId ?? null)
-            : connecting && (!latest || latest.status === "loading"));
+        const warm = latest?.status === "ready";
+        const transient =
+          !forceTail && isTransientHostReadError(err) && (!latest || (latest.matterId ?? null) === (matterId ?? null));
+        const retry =
+          transient &&
+          isRemoteOrNonLoopback() &&
+          (warm || !latest || latest.status === "loading") &&
+          scheduleCatchUpRetry("companion", companionId, !warm);
+        const deferRefresh = transient && (warm || retry || (connecting && (!latest || latest.status === "loading")));
         if (deferRefresh) dirtyCompanionConversations.add(companionId);
+        else clearCatchUpRetry(companionRetries, companionId);
         if ((deferRefresh && latest) || (silent && latest?.status === "ready")) {
           if (companionLoading.get(companionId)?.controller === controller) companionLoading.delete(companionId);
           return;
@@ -7344,152 +8111,150 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
       }
     });
-    companionLoading.set(companionId, { controller, done, updates: [] });
+    // Register before publishing so a synchronous subscriber can join or replace this read.
+    companionLoading.set(companionId, { controller, done, matterId: matterId ?? null, limit, updates: [] });
+    if (switching || (!forceTail && previous?.status !== "ready")) {
+      const memCached = !forceTail && scope ? cache.peekCompanionMessages?.(scope, companionId) : null;
+      const hydrated = memCached && hydrateTail(memCached);
+      if (!hydrated && (!silent || switching)) {
+        set(
+          {
+            ...state,
+            companionConversations: {
+              ...(state.companionConversations ?? {}),
+              [companionId]: {
+                status: "loading",
+                messages: [],
+                hasMore: false,
+                hasNewer: false,
+                oldestSeq: null,
+                newestSeq: null,
+                loadingOlder: false,
+                loadingNewer: false,
+                cached: false,
+                error: null,
+                ...(matterId !== undefined ? { matterId } : {}),
+              },
+            },
+          },
+          { companionIds: [companionId], treeChanged: false },
+        );
+      }
+    } else if (forceTail && previous && (previous.loadingOlder || previous.loadingNewer)) {
+      set(
+        {
+          ...state,
+          companionConversations: {
+            ...state.companionConversations,
+            [companionId]: { ...previous, loadingOlder: false, loadingNewer: false },
+          },
+        },
+        { companionIds: [companionId], treeChanged: false },
+      );
+    }
     return done;
   }
 
   function loadOlderCompanionMessages(companionId: string, limit = 50): Promise<void> {
-    const existing = companionLoadingOlder.get(companionId);
-    if (existing) return existing.done;
-    const cur = state.companionConversations?.[companionId];
-    const companionClient = client.companion;
-    if (!cur || cur.status !== "ready" || !cur.hasMore || cur.oldestSeq == null || !companionClient) {
-      return Promise.resolve();
-    }
-    const controller = new AbortController();
-    const beforeSeq = cur.oldestSeq;
-    set(
-      {
-        ...state,
-        companionConversations: {
-          ...(state.companionConversations ?? {}),
-          [companionId]: { ...cur, loadingOlder: true },
-        },
-      },
-      { companionIds: [companionId], treeChanged: false },
-    );
-    const done = (async () => {
-      try {
-        const older = await companionClient.messages(companionId, {
-          beforeSeq,
-          limit,
-          ...(cur.matterId ? { matterId: cur.matterId } : {}),
-          signal: controller.signal,
-        });
-        if (controller.signal.aborted) return;
-        const latest = state.companionConversations?.[companionId];
-        if (!latest || latest.status !== "ready") return;
-        const merged = upsertSortedCompanionMessages(older.messages, latest.messages);
-        const updated: CompanionConversationState = {
-          ...latest,
-          messages: merged,
-          hasMore: older.hasMore,
-          oldestSeq: older.oldestSeq ?? merged[0]?.seq ?? null,
-          newestSeq: latest.newestSeq ?? merged.at(-1)?.seq ?? null,
-          loadingOlder: false,
-        };
-        set(
-          { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: updated } },
-          { companionIds: [companionId], treeChanged: false },
-        );
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
-          invalidate(err.message);
-          return;
-        }
-        const latest = state.companionConversations?.[companionId];
-        if (latest?.status === "ready") {
-          set(
-            {
-              ...state,
-              companionConversations: {
-                ...(state.companionConversations ?? {}),
-                [companionId]: { ...latest, loadingOlder: false },
-              },
-            },
-            { companionIds: [companionId], treeChanged: false },
-          );
-        }
-      } finally {
-        if (companionLoadingOlder.get(companionId)?.controller === controller)
-          companionLoadingOlder.delete(companionId);
-      }
-    })();
-    companionLoadingOlder.set(companionId, { controller, done });
-    return done;
+    return loadCompanionPage(companionId, "older", limit);
   }
 
   function loadNewerCompanionMessages(companionId: string, limit = 50): Promise<void> {
-    const existing = companionLoadingNewer.get(companionId);
-    if (existing) return existing.done;
+    return loadCompanionPage(companionId, "newer", limit);
+  }
+
+  function loadCompanionPage(companionId: string, direction: "older" | "newer", limit: number): Promise<void> {
     const cur = state.companionConversations?.[companionId];
     const companionClient = client.companion;
-    if (!cur || cur.status !== "ready" || !cur.hasNewer || cur.newestSeq == null || !companionClient) {
+    const older = direction === "older";
+    const boundary = older ? "oldestSeq" : "newestSeq";
+    const cursor = cur?.[boundary];
+    if (!companionClient || cur?.status !== "ready" || cursor == null || !(older ? cur.hasMore : cur.hasNewer)) {
       return Promise.resolve();
     }
+    const matterId = cur.matterId ?? null;
+    const reads = older ? companionLoadingOlder : companionLoadingNewer;
+    const existing = reads.get(companionId);
+    if (existing && existing.matterId === matterId && existing.cursor === cursor && existing.limit === limit) {
+      return existing.done;
+    }
+    existing?.controller.abort();
     const controller = new AbortController();
-    const afterSeq = cur.newestSeq;
-    set(
-      {
-        ...state,
-        companionConversations: {
-          ...(state.companionConversations ?? {}),
-          [companionId]: { ...cur, loadingNewer: true },
-        },
-      },
-      { companionIds: [companionId], treeChanged: false },
-    );
-    const done = (async () => {
+    const loadingKey = older ? "loadingOlder" : "loadingNewer";
+    const updates = new Map<string, CompanionMessageEvent>();
+    const publish = (conversation: CompanionConversationState) => {
+      set(
+        { ...state, companionConversations: { ...state.companionConversations, [companionId]: conversation } },
+        { companionIds: [companionId], treeChanged: false },
+      );
+    };
+    const currentWindow = () => {
+      const latest = state.companionConversations?.[companionId];
+      if (
+        reads.get(companionId)?.controller !== controller ||
+        controller.signal.aborted ||
+        latest?.status !== "ready" ||
+        (latest.matterId ?? null) !== matterId
+      )
+        return;
+      return latest;
+    };
+    const done = Promise.resolve().then(async () => {
       try {
-        const newer = await companionClient.messages(companionId, {
-          afterSeq,
+        if (controller.signal.aborted) return;
+        const page = await companionClient.messages(companionId, {
+          ...(older ? { beforeSeq: cursor } : { afterSeq: cursor }),
           limit,
-          ...(cur.matterId ? { matterId: cur.matterId } : {}),
+          ...(matterId ? { matterId } : {}),
           signal: controller.signal,
         });
-        if (controller.signal.aborted) return;
-        const latest = state.companionConversations?.[companionId];
-        if (!latest || latest.status !== "ready") return;
-        const merged = upsertSortedCompanionMessages(latest.messages, newer.messages);
+        const latest = currentWindow();
+        if (!latest) return;
+        // A concurrent refresh may have replaced this boundary. Never splice across a gap.
+        if (latest[boundary] !== cursor) {
+          publish({ ...latest, [loadingKey]: false });
+          return;
+        }
+        // An event for a row beyond the visible window may not change either
+        // boundary. Apply it to that row before joining a late page.
+        const incoming = updates.size
+          ? page.messages.flatMap((message) => {
+              const event = updates.get(message.messageId);
+              if (!event || (page.seq !== undefined && event.seq <= page.seq)) return [message];
+              if (event.type === "companion.message.removed" || (matterId && event.message.matterId !== matterId)) {
+                return [];
+              }
+              return [event.message];
+            })
+          : page.messages;
+        const merged = older
+          ? upsertSortedCompanionMessages(incoming, latest.messages)
+          : upsertSortedCompanionMessages(latest.messages, incoming);
         const updated: CompanionConversationState = {
           ...latest,
           messages: merged,
-          hasNewer: newer.hasNewer,
-          oldestSeq: latest.oldestSeq ?? merged[0]?.seq ?? null,
-          newestSeq: newer.newestSeq ?? merged.at(-1)?.seq ?? null,
-          loadingNewer: false,
+          hasMore: older ? page.hasMore : latest.hasMore,
+          hasNewer: older ? latest.hasNewer : page.hasNewer,
+          oldestSeq: (older ? page.oldestSeq : latest.oldestSeq) ?? merged[0]?.seq ?? null,
+          newestSeq: (older ? latest.newestSeq : page.newestSeq) ?? merged.at(-1)?.seq ?? null,
+          [loadingKey]: false,
         };
-        if (!updated.hasNewer) persistCompanionMessagesSnapshot(companionId, updated);
-        set(
-          { ...state, companionConversations: { ...(state.companionConversations ?? {}), [companionId]: updated } },
-          { companionIds: [companionId], treeChanged: false },
-        );
+        if (!older && !updated.hasNewer) persistCompanionMessagesSnapshot(companionId, updated);
+        publish(updated);
       } catch (err) {
-        if (controller.signal.aborted) return;
+        const latest = currentWindow();
+        if (!latest) return;
         if (err instanceof HostRequestError && (err.status === 401 || err.code.startsWith("host_identity_"))) {
           invalidate(err.message);
           return;
         }
-        const latest = state.companionConversations?.[companionId];
-        if (latest?.status === "ready") {
-          set(
-            {
-              ...state,
-              companionConversations: {
-                ...(state.companionConversations ?? {}),
-                [companionId]: { ...latest, loadingNewer: false },
-              },
-            },
-            { companionIds: [companionId], treeChanged: false },
-          );
-        }
+        publish({ ...latest, [loadingKey]: false });
       } finally {
-        if (companionLoadingNewer.get(companionId)?.controller === controller)
-          companionLoadingNewer.delete(companionId);
+        if (reads.get(companionId)?.controller === controller) reads.delete(companionId);
       }
-    })();
-    companionLoadingNewer.set(companionId, { controller, done });
+    });
+    reads.set(companionId, { controller, done, matterId, cursor, limit, updates });
+    publish({ ...cur, [loadingKey]: true });
     return done;
   }
 
@@ -7515,7 +8280,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     abort?.abort();
     abort = null;
     resetStream();
-    graceTracker.dispose();
+    if (!preserveCache) {
+      deferredDisconnect = false;
+      graceTracker.dispose();
+    }
     optimisticOverlays.clear();
     clearAllDesyncTimers();
     clearChangesReloadTimers();
@@ -7551,6 +8319,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     files.clear();
+    cancelPluginRefresh();
     resources.clear();
     if (state.connection === "live" || Object.keys(state.changesByWorkspace).length > 0) {
       set({
@@ -7576,6 +8345,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     const controller = new AbortController();
     abort = controller;
     attachConnectionMonitors();
+    if (deferredDisconnect) markDisconnected();
     if (startOptions?.resumeFromSeq) {
       if (state.connection !== "connecting" && !state.connectionError) {
         set({
@@ -7623,8 +8393,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (!match) return;
       // Keep both cursors intact. The Host's terminal event still wins when it arrives.
       const { conv, index } = match;
-      const items = conv.items.slice();
-      items[index] = item;
+      const items = withRow(conv.items, index, item);
       const preview = state.pendingPreviews?.[agentId];
       const clearPreview = preview?.kind === "question" && preview.requestId === requestId;
       set(
@@ -7637,11 +8406,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       );
     };
 
-    // If both the POST response and SSE stall, check just this item once. Never replay the write
-    // or infer that this command succeeded from an answer that could have come from another device.
-    const timer = setTimeout(async () => {
-      if (!client.conversationItem || state.connection !== "live" || !pending()) return;
+    // A stalled write or request_closed can race an answer from another device. Only a terminal
+    // Host item can settle that race. Never infer which answer won or replay the write.
+    let checking = false;
+    const recheck = async () => {
+      if (checking || !client.conversationItem || state.connection !== "live" || !pending()) return;
+      checking = true;
       const item = await client.conversationItem(agentId, original.id, controller.signal).catch(() => null);
+      checking = false;
       if (
         item?.kind === "question" &&
         item.id === original.id &&
@@ -7651,11 +8423,16 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       ) {
         settle(item);
       }
-    }, QUESTION_RECHECK_MS);
+    };
+    const timer = setTimeout(recheck, QUESTION_RECHECK_MS);
     return {
-      accept: () => settle(resolved),
-      dispose() {
+      finish(receipt: Receipt | undefined) {
         clearTimeout(timer);
+        if (receipt?.error?.code === "request_closed") {
+          void recheck();
+          return;
+        }
+        if (receipt?.status === "accepted") settle(resolved);
         controller.abort();
       },
     };
@@ -7685,36 +8462,121 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
-  async function ensureDeferredSnapshot(signal?: AbortSignal, revalidate = false): Promise<void> {
+  async function ensureDeferredSnapshot(
+    signal?: AbortSignal,
+    groups: readonly SnapshotGroup[] = SNAPSHOT_GROUPS,
+    revalidate = false,
+  ): Promise<void> {
     if (disposed || !client.snapshotDeferred || state.connection === "unauthorized" || signal?.aborted) return;
     if (!revalidate && state.deferredSlicesHydrated === true) return;
-    cancelDeferredIdleHydration();
+    const wanted = SNAPSHOT_GROUPS.filter(
+      (group) => (!client.snapshotSections || groups.includes(group)) && (revalidate || !hydratedGroups.has(group)),
+    );
+    if (!wanted.length) return;
     const request = deferredRequest;
-    const hydrate = async (readSignal: AbortSignal) => {
+    // Join overlapping reads, batch remaining groups, and let unrelated views progress independently.
+    const batches = new Set<readonly SnapshotGroup[]>();
+    const missing: SnapshotGroup[] = [];
+    for (const group of wanted) {
+      const batch = pendingGroups.get(group);
+      if (batch) batches.add(batch);
+      else missing.push(group);
+    }
+    if (missing.length) batches.add(missing);
+    if (SNAPSHOT_GROUPS.every((group) => wanted.includes(group) || hydratedGroups.has(group)))
+      cancelDeferredIdleHydration();
+
+    const hydrate = async (batch: readonly SnapshotGroup[], readSignal: AbortSignal) => {
+      const all = batch.length === SNAPSHOT_GROUPS.length;
+      const key = all ? DEFERRED_CACHE_KEY : `${DEFERRED_CACHE_KEY}:${batch.join(",")}`;
+      // Keep secondary data out of the startup tree. Only a Host-confirmed 304 may
+      // reuse the body, within the same Host, data epoch and pairing grant.
+      const scope = state.host && currentScope();
+      const cacheable = scope?.dataEpoch && scope.grantId && options.isCurrentCacheScope?.() !== false;
+      const stale = () =>
+        disposed ||
+        readSignal.aborted ||
+        request !== deferredRequest ||
+        (cacheable && options.isCurrentCacheScope?.() === false);
+      let initial: ConditionalBody<SnapshotDeferredPart> | undefined;
+      if (cacheable && !revalidate && cache.getKnowledge) {
+        const saved = cache.getKnowledge<ConditionalBody<unknown>>(scope, key);
+        let waiting = true;
+        await waitForCache(saved, 60, (entry) => {
+          if (
+            !waiting ||
+            stale() ||
+            typeof entry.etag !== "string" ||
+            !/^(?:W\/)?"[\x21\x23-\x7e]{1,256}"$/.test(entry.etag) ||
+            !Number.isSafeInteger(entry.bytes) ||
+            entry.bytes <= 0 ||
+            entry.bytes > MAX_DEFERRED_CACHE_BYTES
+          )
+            return;
+          const parsed = (all ? SnapshotDeferredSlices : SnapshotDeferredPart).safeParse(entry.value);
+          if (parsed.success && batch.every((group) => hasSnapshotGroup(parsed.data, group)))
+            initial = { etag: entry.etag, bytes: entry.bytes, value: parsed.data };
+        });
+        waiting = false;
+      }
+      if (stale()) return;
       // Only a write to these slices supersedes a read. Unrelated cursor advances,
       // text streaming and usage events must never cause repeated full downloads.
       for (let attempt = 0; attempt < 2; attempt++) {
-        const baseline = deferredMutationSeq;
+        const baseline = { ...deferredMutationSeq };
         let watermark: number | undefined;
-        const slices = await client.snapshotDeferred?.(readSignal, {
-          onSeq: (seq) => {
+        let fresh: ConditionalBody<SnapshotDeferredPart> | undefined;
+        const opts = {
+          onCache: (body: ConditionalBody<SnapshotDeferredPart>) => {
+            fresh = body;
+          },
+          onSeq: (seq: number) => {
             watermark = seq;
           },
           ...(state.host ? { expectedHost: state.host } : {}),
-        });
-        if (!slices || disposed || readSignal?.aborted || request !== deferredRequest) return;
-        if (watermark !== undefined ? watermark < deferredMutationSeq : baseline !== deferredMutationSeq) {
+        };
+        const seed = !attempt && initial ? initial : undefined;
+        const slices = all
+          ? await client.snapshotDeferred?.(readSignal, {
+              ...opts,
+              ...(seed ? { initial: seed as ConditionalBody<SnapshotDeferredSlices> } : {}),
+            })
+          : await client.snapshotSections?.(batch, readSignal, { ...opts, ...(seed ? { initial: seed } : {}) });
+        if (!slices || stale()) return;
+        // Legacy Hosts return all groups even for a selective read.
+        const received = SNAPSHOT_GROUPS.filter((group) => hasSnapshotGroup(slices, group));
+        if (
+          received.some((group) =>
+            watermark !== undefined
+              ? watermark < deferredMutationSeq[group]
+              : baseline[group] !== deferredMutationSeq[group],
+          )
+        ) {
           if (watermark !== undefined) continue;
           // No comparable server cursor. Keep the live projection and coalesce an idle retry.
-          scheduleDeferredIdleHydration(true);
+          scheduleDeferredIdleHydration(true, batch.includes("library"));
           return;
         }
+        if (cacheable && fresh && fresh.bytes <= MAX_DEFERRED_CACHE_BYTES)
+          void cache.putKnowledge?.(scope, key, fresh).catch(() => {});
+        for (const group of received) hydratedGroups.add(group);
         set(
           {
             ...state,
-            ...slices,
-            accountPools: slices.accountPools ?? state.accountPools ?? [],
-            deferredSlicesHydrated: true,
+            ...(slices.library ? { library: slices.library } : {}),
+            ...(slices.reports && slices.runs && slices.specs && slices.notifications
+              ? { reports: slices.reports, runs: slices.runs, specs: slices.specs, notifications: slices.notifications }
+              : {}),
+            ...(slices.vaultCredentials && slices.agentProfiles && slices.executorBindings
+              ? {
+                  vaultCredentials: slices.vaultCredentials,
+                  agentProfiles: slices.agentProfiles,
+                  executorBindings: slices.executorBindings,
+                  accountPools: slices.accountPools ?? state.accountPools ?? [],
+                }
+              : {}),
+            accountsHydrated: hydratedGroups.has("accounts"),
+            deferredSlicesHydrated: hydratedGroups.size === SNAPSHOT_GROUPS.length,
           },
           { treeChanged: true },
         );
@@ -7722,7 +8584,22 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
     };
     try {
-      await deferredReads.read("slices", hydrate, signal ? { signal } : {});
+      await Promise.all(
+        Array.from(batches, (batch) =>
+          deferredReads.read(
+            `slices:${batch.join(",")}`,
+            async (readSignal) => {
+              for (const group of batch) pendingGroups.set(group, batch);
+              try {
+                await hydrate(batch, readSignal);
+              } finally {
+                for (const group of batch) if (pendingGroups.get(group) === batch) pendingGroups.delete(group);
+              }
+            },
+            signal ? { signal } : {},
+          ),
+        ),
+      );
     } catch (error) {
       if (request !== deferredRequest || signal?.aborted) return;
       if (error instanceof HostRequestError && error.code === "snapshot_instance_changed") {
@@ -7732,6 +8609,62 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (error instanceof HostRequestError && (error.status === 401 || error.code.startsWith("host_identity_"))) {
         invalidate(error.message);
       }
+      throw error;
+    }
+  }
+
+  function withMatchingSetup(info: ExecutorInfo): ExecutorInfo {
+    const row = setupById.get(info.id);
+    // Preserve newer sign-in, account, readiness and catalog state across SSE and compact refreshes.
+    if (!row || !info.deferredSetup || row.revision !== info.deferredSetup || (info.auth && !row.methods)) return info;
+    const { deferredSetup: _revision, ...current } = info;
+    return {
+      ...current,
+      environment: row.environment,
+      readiness: { ...current.readiness, provenance: row.provenance },
+      ...(current.auth && row.methods ? { auth: { ...current.auth, methods: row.methods } } : {}),
+    };
+  }
+
+  async function ensureExecutorSetup(_hostKey: string, signal?: AbortSignal): Promise<void> {
+    if (
+      disposed ||
+      !client.executorSetup ||
+      state.connection === "unauthorized" ||
+      signal?.aborted ||
+      !state.executors.some((info) => info.deferredSetup)
+    )
+      return;
+    const request = deferredRequest;
+    try {
+      await deferredReads.read(
+        "setup",
+        async (readSignal) => {
+          const rows = await client.executorSetup?.(readSignal, state.host ?? undefined);
+          if (
+            !rows ||
+            disposed ||
+            readSignal.aborted ||
+            request !== deferredRequest ||
+            options.isCurrentCacheScope?.() === false
+          )
+            return;
+          setupById.clear();
+          for (const row of rows) setupById.set(row.id, row);
+          const executors = state.executors.map(withMatchingSetup);
+          if (executors.some((info, i) => info !== state.executors[i]))
+            set({ ...state, executors }, { treeChanged: true });
+        },
+        signal ? { signal } : {},
+      );
+    } catch (error) {
+      if (request !== deferredRequest || signal?.aborted) return;
+      if (error instanceof HostRequestError && error.code === "snapshot_instance_changed") {
+        resyncAfterInstanceChange();
+        return;
+      }
+      if (error instanceof HostRequestError && (error.status === 401 || error.code.startsWith("host_identity_")))
+        invalidate(error.message);
       throw error;
     }
   }
@@ -7897,13 +8830,96 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     }
   }
 
+  const sendCompanionOutbox: NonNullable<HostStore["sendCompanionOutbox"]> = async (
+    companionId,
+    input,
+    commandId = newCommandId(),
+    upload,
+  ) => {
+    const scope = currentScope() ?? {
+      hostId: state.host?.id ?? "pending",
+      dataEpoch: state.host?.dataEpoch ?? "",
+      grantId: options.grantId ?? null,
+    };
+    const now = Date.now();
+    const payload: CommandInput<"companion.send"> = { companionId, ...input };
+    const offline = state.connection !== "live" || isBrowserOffline();
+    const baseItem: CompanionOutboxItem = {
+      commandId,
+      companionId,
+      commandType: "companion.send",
+      payload: payload as Record<string, unknown>,
+      status: offline ? "queued_offline" : "sending",
+      createdAt: now,
+      updatedAt: now,
+      attemptCount: 0,
+      errorCode: null,
+      errorMessage: null,
+      receipt: null,
+      reconciledAt: null,
+      canExplicitRetry: false,
+    };
+    const pending = state.companionOutbox?.[companionId];
+    const existing = pending?.find((row) => row.commandId === commandId);
+    if (existing) return existing;
+    if (upload) uploads.set(commandId, upload);
+    if (!offline && !outboxScan && pending?.some(needsRecovery)) flushQueuedCompanionOutbox();
+    const scan = outboxScan;
+    if (scan) {
+      setCompanionOutboxInState(companionId, baseItem);
+      await scan;
+    }
+    const previous = reserveSend(baseItem);
+    if (!scan && (upload || previous || offline)) setCompanionOutboxInState(companionId, baseItem);
+    try {
+      if (upload) {
+        try {
+          baseItem.payload = { ...payload, attachments: await upload.prepare() };
+        } catch (error) {
+          const failed: CompanionOutboxItem = {
+            ...baseItem,
+            status: "rejected",
+            errorCode: "attachment_upload",
+            errorMessage: describe(error),
+            canExplicitRetry: true,
+          };
+          setCompanionOutboxInState(companionId, failed);
+          if (previous) await previous;
+          return failed;
+        }
+      }
+      if (previous) await previous;
+      const activeScope = currentScope();
+      if (disposed || (activeScope && cacheScopeKey(scope) !== cacheScopeKey(activeScope)))
+        throw new Error("Companion Host changed");
+      if (state.connection !== "live" || isBrowserOffline()) {
+        const queued = { ...baseItem, status: "queued_offline" as const };
+        setCompanionOutboxInState(companionId, queued);
+        await cache.putCompanionOutboxItem?.(scope, queued);
+        // An online event can arrive before the offline write becomes visible to a scan.
+        if (!canRecoverOutbox(scope)) return queued;
+      }
+      return await executeOutboxItem(scope, baseItem);
+    } finally {
+      releaseSend.get(commandId)?.();
+    }
+  };
+
   return {
     client,
     performanceFlags,
     cache,
     resources,
     mediaScheduler,
-    scopeForResource: () => currentScope(),
+    rememberAccountReadings(_hostKey, audience, quotas) {
+      if (!treeCacheKey || disposed || state.connection !== "live" || options.isCurrentCacheScope?.() === false) return;
+      const next = summarizeAccountReadings(audience, quotas, state.agentProfiles ?? []);
+      readingsCursor = resourceCursor(quotas);
+      if (JSON.stringify(next) === JSON.stringify(accountReadings)) return;
+      accountReadings = next;
+      scheduleTreePersist();
+    },
+    scopeForResource: () => (disposed || options.isCurrentCacheScope?.() === false ? null : currentScope()),
     mediaSchedulerForResource: () => mediaScheduler,
     // A loopback Host (127.0.0.1 / localhost / ::1) remains a local loopback Host even during
     // transient CPU/RTT spikes; decoupling from `currentProfile` prevents upload/media fallback
@@ -7912,9 +8928,26 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     routeKindForResource: () => client.getRouteKind?.() ?? directRouteKind,
     connectionForWorkspace: () => publishedState.connection,
     lastActivityAt: () => lastEventAt,
-    ...(client.getReceipt && {
-      recoverReceipt: (command: Command, signal?: AbortSignal) =>
-        client.getReceipt?.(command.commandId, signal) ?? Promise.resolve(null),
+    activeConversationProgressAt,
+    ...((client.getReceipt || client.recoverSubmission) && {
+      async recoverReceipt(command: Command, signal?: AbortSignal, original?: CacheScope) {
+        if (command.type === "agent.send" || command.type === "agent.create") {
+          if (!client.recoverSubmission) throw new CommandOutcomeUnknownError(command.commandId, null);
+          const before = currentScope();
+          const key = before && cacheScopeKey(before);
+          if (original && key !== cacheScopeKey(original))
+            throw new CommandOutcomeUnknownError(command.commandId, null);
+          // A caller that has no saved scope must rely on the SDK's fixed device
+          // binding. Never substitute a newly observed timeline for the original.
+          const receipt = await client.recoverSubmission(command, signal, original);
+          const after = currentScope();
+          if (signal?.aborted || state.connection === "unauthorized" || key !== (after && cacheScopeKey(after)))
+            throw new CommandOutcomeUnknownError(command.commandId, null);
+          return receipt;
+        }
+        if (!client.getReceipt) throw new CommandOutcomeUnknownError(command.commandId, null);
+        return client.getReceipt(command.commandId, signal);
+      },
     }),
     getState: () => publishedState,
     subscribe(l) {
@@ -7970,7 +9003,10 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (observeMessages) {
         const n = observedCompanionWindows.get(companionId) ?? 0;
         observedCompanionWindows.set(companionId, n + 1);
-        if (!n) revalidateObservedCompanionMessages();
+        if (!n) {
+          revalidateObservedCompanionMessages();
+          watchActiveTails();
+        }
       }
       return () => {
         if (observeMessages) {
@@ -7992,72 +9028,134 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     loadOlderCompanionMessages,
     loadNewerCompanionMessages,
     async loadCompanionConfig(companionId) {
-      if (!client.companion) return null;
-      const cfg = await client.companion.get(companionId);
-      set(
-        { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
-        { companionIds: [companionId], treeChanged: false },
-      );
-      return cfg;
+      if (disposed || !client.companion) return null;
+      const before = state.companionConfigs?.[companionId];
+      const read = new AbortController();
+      companionConfigReads.get(companionId)?.abort();
+      companionConfigReads.set(companionId, read);
+      try {
+        const cfg = await client.companion.get(companionId, read.signal);
+        // A retry or a configuration event may have overtaken this snapshot.
+        if (read.signal.aborted || disposed) return null;
+        const current = state.companionConfigs?.[companionId];
+        if (current !== before) return current ?? null;
+        set(
+          { ...state, companionConfigs: { ...(state.companionConfigs ?? {}), [companionId]: cfg } },
+          { companionIds: [companionId], treeChanged: false },
+        );
+        return cfg;
+      } finally {
+        if (companionConfigReads.get(companionId) === read) companionConfigReads.delete(companionId);
+      }
     },
     async loadCompanionMatters(companionId) {
-      if (!client.companion) return [];
-      const matters = await client.companion.matters(companionId);
-      const scope = currentScope();
-      if (scope) void cache.putCompanionMatters?.(scope, companionId, matters);
-      set(
-        { ...state, companionMatters: { ...(state.companionMatters ?? {}), [companionId]: matters } },
-        { companionIds: [companionId], treeChanged: false },
-      );
-      return matters;
-    },
-    async loadCompanionHotMemory(companionId) {
-      if (!client.companion) return null;
-      const overview = await client.companion.memory(companionId);
-      const scope = currentScope();
-      const record: CachedCompanionHotMemoryRecord = {
-        scope: scope ? cacheScopeKey(scope) : "anon",
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionMatterReads,
         companionId,
-        markdown: overview.hotContent,
-        overview,
-        updatedAt: Date.now(),
-        cachedAt: Date.now(),
-      };
-      if (scope) {
-        void cache.putCompanionHotMemory?.(scope, {
-          companionId,
-          markdown: record.markdown,
-          overview: record.overview,
-          updatedAt: record.updatedAt,
-        });
-      }
-      set(
-        {
-          ...state,
-          companionHotMemory: { ...(state.companionHotMemory ?? {}), [companionId]: record },
-          companionMemoryRuns: { ...(state.companionMemoryRuns ?? {}), [companionId]: overview.recentRuns },
+        () => api.matters(companionId),
+        (row) => row.matterId,
+        (matters) => {
+          const scope = currentScope();
+          if (scope) void cache.putCompanionMatters?.(scope, companionId, matters);
+          set(
+            { ...state, companionMatters: { ...state.companionMatters, [companionId]: matters } },
+            { companionIds: [companionId], treeChanged: false },
+          );
         },
-        { companionIds: [companionId], treeChanged: false },
       );
-      return overview;
+    },
+    loadCompanionHotMemory(companionId) {
+      const api = client.companion;
+      if (!api || disposed) return Promise.resolve(null);
+      const pending = companionMemoryReads.get(companionId);
+      if (pending) return pending;
+      const scope = currentScope();
+      const key = scope ? cacheScopeKey(scope) : "anon";
+      // Share the GET across both views, command completion and SSE. If a change
+      // overtakes it, only a response covering that change may enter either cache.
+      const read = async (): Promise<CompanionMemoryOverview | null> => {
+        const update = state.companionMemoryUpdates?.[companionId];
+        const runs = state.companionMemoryRuns?.[companionId];
+        const revision = state.companions.find((c) => c.companionId === companionId)?.memoryRevision;
+        const overview = await api.memory(companionId);
+        const active = currentScope();
+        if (
+          disposed ||
+          companionMemoryReads.get(companionId) !== done ||
+          (active ? cacheScopeKey(active) : "anon") !== key ||
+          overview.companionId !== companionId
+        )
+          return null;
+
+        const latest = state.companionMemoryUpdates?.[companionId];
+        const currentRuns = state.companionMemoryRuns?.[companionId];
+        const currentRevision = state.companions.find((c) => c.companionId === companionId)?.memoryRevision;
+        if (revision !== currentRevision && overview.memoryRevision !== currentRevision) return read();
+        const newerRuns = currentRuns === runs ? [] : (currentRuns?.filter((run) => !runs?.includes(run)) ?? []);
+        if (
+          newerRuns.some((run) => !overview.recentRuns.some((r) => r.runId === run.runId && r.status === run.status))
+        ) {
+          return read();
+        }
+        // With no new revision or matching run, an archive update needs a fresh read.
+        if (latest !== update && latest?.archiveChanged && revision === currentRevision && !newerRuns.length)
+          return read();
+
+        const updatedAt = Date.now();
+        const record = { companionId, markdown: overview.hotContent, overview, updatedAt };
+        if (scope) void cache.putCompanionHotMemory?.(scope, record);
+        set(
+          {
+            ...state,
+            companionHotMemory: {
+              ...state.companionHotMemory,
+              [companionId]: { ...record, scope: key, cachedAt: updatedAt },
+            },
+            companionMemoryRuns: { ...state.companionMemoryRuns, [companionId]: overview.recentRuns },
+          },
+          { companionIds: [companionId], treeChanged: false },
+        );
+        return overview;
+      };
+      const done = read().finally(() => {
+        if (companionMemoryReads.get(companionId) === done) companionMemoryReads.delete(companionId);
+      });
+      companionMemoryReads.set(companionId, done);
+      return done;
     },
     async loadCompanionDelegations(companionId) {
-      if (!client.companion) return [];
-      const delegations = await client.companion.delegations(companionId);
-      set(
-        { ...state, companionDelegations: { ...(state.companionDelegations ?? {}), [companionId]: delegations } },
-        { companionIds: [companionId], treeChanged: false },
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionDelegationReads,
+        companionId,
+        () => api.delegations(companionId),
+        (row) => row.delegationId,
+        (delegations) => {
+          set(
+            { ...state, companionDelegations: { ...state.companionDelegations, [companionId]: delegations } },
+            { companionIds: [companionId], treeChanged: false },
+          );
+        },
       );
-      return delegations;
     },
     async loadCompanionWorkers(companionId) {
-      if (!client.companion) return [];
-      const workers = await client.companion.workers(companionId);
-      set(
-        { ...state, companionWorkers: { ...(state.companionWorkers ?? {}), [companionId]: workers } },
-        { companionIds: [companionId], treeChanged: false },
+      const api = client.companion;
+      if (!api) return [];
+      return loadCompanionList(
+        companionWorkerReads,
+        companionId,
+        () => api.workers(companionId),
+        (row) => row.workerId,
+        (workers) => {
+          set(
+            { ...state, companionWorkers: { ...state.companionWorkers, [companionId]: workers } },
+            { companionIds: [companionId], treeChanged: false },
+          );
+        },
       );
-      return workers;
     },
     async loadCompanionTurns(companionId, limit) {
       if (!client.companion) return [];
@@ -8146,7 +9244,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     },
     async loadCompanionMemoryRuns(companionId) {
       if (!client.companion) return [];
+      const before = state.companionMemoryRuns?.[companionId];
+      const generation = cacheReadGeneration;
       const runs = await client.companion.memoryRuns(companionId);
+      if (disposed || generation !== cacheReadGeneration) return [];
+      const current = state.companionMemoryRuns?.[companionId];
+      if (current !== before) return [...(current ?? [])];
       set(
         { ...state, companionMemoryRuns: { ...(state.companionMemoryRuns ?? {}), [companionId]: runs } },
         { companionIds: [companionId], treeChanged: false },
@@ -8165,37 +9268,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       );
       return deliveries;
     },
-    async sendCompanionOutbox(companionId, input, commandId = newCommandId()) {
-      const scope = currentScope() ?? {
-        hostId: state.host?.id ?? "pending",
-        dataEpoch: state.host?.dataEpoch ?? "",
-        grantId: options.grantId ?? null,
-      };
-      const now = Date.now();
-      const payload: CommandInput<"companion.send"> = { companionId, ...input };
-      const offline = state.connection !== "live" || isBrowserOffline();
-      const baseItem: CompanionOutboxItem = {
-        commandId,
-        companionId,
-        commandType: "companion.send",
-        payload: payload as Record<string, unknown>,
-        status: offline ? "queued_offline" : "sending",
-        createdAt: now,
-        updatedAt: now,
-        attemptCount: 0,
-        errorCode: null,
-        errorMessage: null,
-        receipt: null,
-        reconciledAt: null,
-        canExplicitRetry: false,
-      };
-      if (offline) {
-        setCompanionOutboxInState(companionId, baseItem);
-        await cache.putCompanionOutboxItem?.(scope, baseItem);
-        return baseItem;
-      }
-      return executeOutboxItem(scope, baseItem);
-    },
+    sendCompanionOutbox,
     async reconcileCompanionOutbox(companionId, commandId) {
       const scope = currentScope();
       if (!scope) return [];
@@ -8222,15 +9295,34 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       }
       return out;
     },
-    async retryCompanionOutboxItem(companionId, commandId) {
+    async retryCompanionOutboxItem(companionId, commandId, options) {
       const scope = currentScope();
       if (!scope) throw new Error("Cannot retry outbox item before Host scope is initialized");
+      const local = state.companionOutbox?.[companionId]?.find((i) => i.commandId === commandId);
+      if (
+        options?.resubmitRejected &&
+        local?.status === "rejected" &&
+        local.commandType === "companion.send" &&
+        local.errorCode !== "outcome_unknown"
+      ) {
+        const upload = uploads.get(commandId);
+        const next = sendCompanionOutbox(
+          companionId,
+          local.payload as CommandInput<"companion.send">,
+          undefined,
+          upload,
+        );
+        setCompanionOutboxInState(companionId, null, commandId);
+        await cache.deleteCompanionOutboxItem?.(scope, commandId);
+        return next;
+      }
       let item = await cache.getCompanionOutboxItem?.(scope, commandId);
       if (!item || item.companionId !== companionId) {
         throw new HostRequestError(404, "outbox_item_not_found", `Outbox item not found: ${commandId}`);
       }
       if (item.status === "accepted") return item;
-      if (item.status === "unconfirmed" || (item.status === "sending" && !inFlightCompanionOutboxIds.has(commandId))) {
+      if (releaseSend.has(commandId) || inFlightCompanionOutboxIds.has(commandId)) return item;
+      if (item.status === "unconfirmed" || item.status === "sending") {
         // Must reconcile via GET /api/receipts/:id before permitting explicit user-confirmed retry.
         const reconciled = await reconcileCompanionOutboxItem(cache, scope, client, commandId);
         if (!reconciled) {
@@ -8300,6 +9392,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       if (hasFocusFilter && nextKey === lastObservedKey) return;
       const prevObserved = observedAgentIds ? new Set(observedAgentIds) : null;
       observedAgentIds = agentIds ? [...new Set(agentIds)] : null;
+      watchActiveTails();
       lastObservedKey = nextKey;
       hasFocusFilter = true;
       if (observedAgentIds) {
@@ -8339,7 +9432,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       // Keep the live projection and cursor through a verified path change.
       // A follower's stream belongs to another tab and is still valid.
       if (recheckOptions?.routeChanged) {
-        if (!snapshotInFlight && !relayBgSuspended && activeSharedSse?.role() !== "follower") wakeStalledStream();
+        // A conditional foreground snapshot can overlap a verified handoff.
+        // Retire the old stream immediately even while that read is pending.
+        if (!relayBgSuspended && activeSharedSse?.role() !== "follower") wakeStalledStream();
         return;
       }
       if (reconnectWake) {
@@ -8356,6 +9451,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         return;
       }
       if (state.connection === "live") {
+        if (Object.values(state.companionOutbox ?? {}).some((rows) => rows.some(needsRecovery)))
+          flushQueuedCompanionOutbox();
         if (
           Date.now() - lastEventAt >
           (client.getRouteKind?.() === "relay" ? RELAY_STALE_IDLE_MS : RECHECK_STALE_IDLE_MS)
@@ -8413,6 +9510,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     ensureExecutorModels,
     refreshExecutorModels,
     ensureDeferredSnapshot,
+    ensureExecutorSetup,
     warmAgent,
     setConversationReadAnchor(agentId, turnIndex) {
       if (turnIndex === null) conversationReadAnchors.delete(agentId);
@@ -8479,6 +9577,19 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     },
     async command(type, input, commandId) {
       const cid = commandId ?? newCommandId();
+      const original = type === "agent.create" || type === "agent.send" ? currentScope() : null;
+      const ownsSubmission = () => {
+        if (!original) return true;
+        const scope = currentScope();
+        const observed = client.observedIdentity?.();
+        return Boolean(
+          scope &&
+            cacheScopeKey(scope) === cacheScopeKey(original) &&
+            (!observed?.hostId || observed.hostId === original.hostId) &&
+            (!observed?.dataEpoch || !original.dataEpoch || observed.dataEpoch === original.dataEpoch) &&
+            (!observed?.grantId || observed.grantId === original.grantId),
+        );
+      };
       const question =
         type === "agent.answer" ? trackQuestionAnswer(input as unknown as CommandInput<"agent.answer">) : null;
       const unreadAgent =
@@ -8502,9 +9613,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
       };
       const releaseInteractive = enterInteractiveTraffic();
+      let receipt: Receipt | undefined;
       try {
-        const receipt = await client.command(type, input, cid);
-        if (receipt.status === "accepted") question?.accept();
+        // A different request can observe a new timeline before the Store receives its snapshot.
+        if (!ownsSubmission())
+          throw new HostRequestError(409, "host_resource_missing", "The original submission scope has changed");
+        receipt = await client.command(type, input, cid);
+        if (!ownsSubmission()) throw new CommandOutcomeUnknownError(cid, null);
         if (
           unreadAgent &&
           receipt.status === "accepted" &&
@@ -8606,7 +9721,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
         throw err;
       } finally {
-        question?.dispose();
+        question?.finish(receipt);
         releaseInteractive();
       }
     },

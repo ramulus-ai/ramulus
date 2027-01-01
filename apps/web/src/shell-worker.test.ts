@@ -3,6 +3,60 @@ import { runInNewContext } from "node:vm";
 import { expect, it, vi } from "vitest";
 
 const source = readFileSync(new URL("../public/sw.js", import.meta.url), "utf8");
+it("activates only for a live same-origin window after rollout approval", async () => {
+  const origin = "https://web.example";
+  const authorize = vi.fn(async () => {});
+  const skipWaiting = vi.fn();
+  const active = {};
+  const get = vi.fn(
+    async (_id: string): Promise<{ type: string; url: string } | undefined> => ({
+      type: "window",
+      url: origin,
+    }),
+  );
+  let onMessage!: (event: object) => void;
+  const self = {
+    location: { origin },
+    registration: { active },
+    clients: { get },
+    skipWaiting,
+    addEventListener(name: string, callback: typeof onMessage) {
+      if (name === "message") onMessage = callback;
+    },
+  };
+  runInNewContext(
+    source
+      .replace("/* BUILD_MANIFEST */ null", JSON.stringify(manifest))
+      .replace("/* SIGNED_ROLLOUT */ null", "policy"),
+    { self, URL, policy: { authorize } },
+  );
+  const request = async (from = origin, type = "window") => {
+    const jobs: Promise<void>[] = [];
+    onMessage({
+      origin: from,
+      source: { type, id: "window-id" },
+      data: { type: "ramulus:activate-update" },
+      waitUntil: (job: Promise<void>) => jobs.push(job),
+    });
+    await Promise.all(jobs);
+  };
+  await request("");
+  await request("https://another.invalid");
+  await request(origin, "worker");
+  expect(get).not.toHaveBeenCalled();
+  get.mockResolvedValueOnce(undefined);
+  await request();
+  get.mockResolvedValueOnce({ type: "window", url: "https://another.invalid" });
+  await request();
+  expect(authorize).not.toHaveBeenCalled();
+  authorize.mockRejectedValueOnce(new Error("withheld"));
+  await expect(request()).rejects.toThrow("withheld");
+  expect(skipWaiting).not.toHaveBeenCalled();
+  await request();
+  expect(authorize).toHaveBeenCalledWith(manifest.release, active);
+  expect(skipWaiting).toHaveBeenCalledOnce();
+});
+
 const shared = "/assets/vendor-abcdefgh.js";
 const added = "/assets/app-abcdefgh.js";
 const view = "/assets/conversation-abcdefgh.js";
@@ -29,8 +83,20 @@ function harness(buildId = "next", invalid = "", channel: "stable" | "nightly" =
   const prefix = channel === "nightly" ? "ramulus-nightly-shell-" : "ramulus-shell-";
   const manifestPath = channel === "nightly" ? "/manifest-nightly.webmanifest" : "/manifest.webmanifest";
   const workerBuildId = channel === "nightly" ? "nightly-build" : "next";
-  const buildManifest = { ...manifest, id: workerBuildId, manifestPath, release: { channel } };
-  const previous = { match: vi.fn(async (p) => (p === shared ? response("text/javascript") : undefined)) };
+  const catalog = "/assets/i18n-ru-fresh-ab.js";
+  const library = "/assets/i18n-ru-library-fresh123.js";
+  const buildManifest = {
+    ...manifest,
+    id: workerBuildId,
+    manifestPath,
+    release: { channel },
+    assets: [...manifest.assets, catalog, library, "/assets/i18n-en-abcd1234.js"],
+    warm: { i18n: { ru: catalog, en: "/assets/i18n-en-abcd1234.js" }, catalogImports: { ru: [library, shared] } },
+  };
+  const previous = {
+    keys: vi.fn(async (): Promise<{ url: string }[]> => []),
+    match: vi.fn(async (p) => (p === shared ? response("text/javascript") : undefined)),
+  };
   const next = { put: vi.fn(), add: vi.fn() };
   const caches = {
     keys: async () => [`${prefix}old`, `${prefix}${workerBuildId}`],
@@ -48,9 +114,14 @@ function harness(buildId = "next", invalid = "", channel: "stable" | "nightly" =
       if (name === "install") install = listener;
     },
   };
-  runInNewContext(source.replace("/* BUILD_MANIFEST */ null", JSON.stringify(buildManifest)), { self, fetch, caches });
+  runInNewContext(source.replace("/* BUILD_MANIFEST */ null", JSON.stringify(buildManifest)), {
+    self,
+    fetch,
+    caches,
+    URL,
+  });
   const run = () => new Promise<void>((resolve) => install({ waitUntil: resolve }));
-  return { run, fetch, next, caches };
+  return { run, fetch, next, caches, previous, catalog, library };
 }
 
 it("reuses unchanged assets from the previous shell and fetches the complete offline graph", async () => {
@@ -59,6 +130,23 @@ it("reuses unchanged assets from the previous shell and fetches the complete off
   expect(fetch.mock.calls.map(([p]) => p)).toEqual(["/", added, view]);
   expect(next.put.mock.calls.map(([p]) => p).sort()).toEqual(["/", ...manifest.assets].sort());
   expect(caches.delete).not.toHaveBeenCalled();
+});
+
+it("refreshes only previously cached catalogs and their static dependencies before reporting ready", async () => {
+  const { run, fetch, previous, catalog, library } = harness();
+  previous.keys.mockResolvedValue([
+    { url: "https://ramulus.example/assets/i18n-ru-BXrTY-ua.js" },
+    { url: "https://ramulus.example/assets/i18n-removed-aaaa1111.js" },
+  ]);
+  await run();
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual(["/", added, view, catalog, library]);
+});
+
+it("retains the old shell if a required catalog import is unavailable", async () => {
+  const { run, previous, caches } = harness("next", "/assets/i18n-ru-library-fresh123.js");
+  previous.keys.mockResolvedValue([{ url: "https://ramulus.example/assets/i18n-ru-old-hash.js" }]);
+  await expect(run()).rejects.toThrow("Invalid Web asset");
+  expect(caches.delete).toHaveBeenCalledExactlyOnceWith("ramulus-shell-next");
 });
 
 it("keeps Nightly PWA manifest and shell caches separate from Stable", async () => {
@@ -80,7 +168,7 @@ it("keeps the previous shell if the server returns an SPA fallback for a require
   expect(caches.delete).toHaveBeenCalledExactlyOnceWith("ramulus-shell-next");
 });
 
-it("allows direct navigation to the license files without replacing them with the app shell", () => {
+it("allows direct navigation to robots.txt, pairing, invitations and licenses without replacing them with the app shell", () => {
   const origin = "https://ramulus.example";
   const respondWith = vi.fn();
   let onFetch!: (event: { request: object; respondWith: typeof respondWith }) => void;
@@ -92,13 +180,16 @@ it("allows direct navigation to the license files without replacing them with th
   };
   runInNewContext(source, { self, URL });
   for (const file of [
-    "LICENSE",
-    "computer-LICENSE.md",
-    "THIRD_PARTY_NOTICES.md",
-    "TRADEMARKS.md",
-    "dependencies.txt",
+    "robots.txt",
+    "pair",
+    "invite",
+    "legal/LICENSE",
+    "legal/computer-LICENSE.md",
+    "legal/THIRD_PARTY_NOTICES.md",
+    "legal/TRADEMARKS.md",
+    "legal/dependencies.txt",
   ]) {
-    const request = { method: "GET", mode: "navigate", url: `${origin}/legal/${file}`, headers: new Headers() };
+    const request = { method: "GET", mode: "navigate", url: `${origin}/${file}`, headers: new Headers() };
     onFetch({ request, respondWith });
   }
   expect(respondWith).not.toHaveBeenCalled();

@@ -14,9 +14,11 @@ import type { ScreenOrientationPlugin } from "@capacitor/screen-orientation";
 import type { StatusBarPlugin } from "@capacitor/status-bar";
 import "@ramulus/workbench-ui/styles.css";
 import {
+  assertPendingRegistration,
   claimCloudHost,
   createHostClient,
   createHostDirectoryStore,
+  createHostRegistration,
   defaultRouteFetch,
   type HostDirectory,
   HostRequestError,
@@ -24,19 +26,30 @@ import {
   inspectHostInvitation,
   prepareDeviceRedemption,
   prepareHostTokenRotation,
+  RELAY_STALE_IDLE_MS,
   type RouteFetch,
-  redeemHostInvitation,
+  reconcileCloudClaims,
   rotateHostToken,
+  sameHostDevice,
+  scheduleBackgroundSuspend,
+  withLocalNetworkAccess,
 } from "@ramulus/client";
+import { browserRollout } from "@ramulus/client/release-policy";
 import {
   type CachedHostTree,
+  type CloudHostDirectoryEntry,
   HostBindingsDocument,
-  isPrivateOrLocalHostname,
   normalizePersistedHostBindingsDocument,
   parseRamulusUri,
   type RemoteHostBinding,
 } from "@ramulus/core";
-import { type Locale, resolveLocalePreference } from "@ramulus/i18n/runtime";
+import {
+  type Locale,
+  loadCatalog,
+  resolveLocalePreference,
+  resolveSavedLocale,
+  translateLoaded,
+} from "@ramulus/i18n/runtime";
 import {
   type DesktopQuickEntryPayload,
   type DisplayCorners,
@@ -70,7 +83,7 @@ import {
   type MobileBuildEnvironment,
   readMobileNightlyBuildMetadata,
 } from "./build-metadata.ts";
-import { createMobileUpdates } from "./mobile-updates.ts";
+import { type AndroidApkUpdate, createMobileUpdates as createDirectUpdates } from "./mobile-updates.ts";
 import {
   type CapacitorFilesystemPlugin,
   type CapacitorSharePlugin,
@@ -88,7 +101,11 @@ import {
   installMobileShareIntake,
   parseIncomingShareUrl,
 } from "./share-intake.ts";
+import { createStoreUpdates } from "./store-updates.ts";
 
+declare const __RAMULUS_DIRECT_APK__: boolean;
+const directApk = typeof __RAMULUS_DIRECT_APK__ !== "undefined" && __RAMULUS_DIRECT_APK__;
+const createMobileUpdates = directApk ? createDirectUpdates : createStoreUpdates;
 const MOBILE_BUILD_ENV = import.meta.env as MobileBuildEnvironment;
 const MOBILE_DISTRIBUTION = MOBILE_BUILD_ENV.VITE_RAMULUS_DISTRIBUTION;
 
@@ -343,7 +360,12 @@ type CapacitorPreferencesPlugin = Partial<PreferencesPlugin> & {
 };
 
 interface CapacitorPluginsMap {
+  RamulusApkUpdate?: AndroidApkUpdate;
+  RamulusFrontend?: WorkbenchPlatform["frontendPatches"];
   RamulusNativeChrome?: RamulusNativeChromePlugin;
+  RamulusLocalNetwork?: {
+    ensureAccess(options: { interactive: boolean }): Promise<{ granted: boolean }>;
+  };
   SystemBars?: CapacitorSystemBarsPlugin;
   Haptics?: CapacitorHapticsPlugin;
   App?: CapacitorAppPlugin;
@@ -439,7 +461,6 @@ const MAX_BINDINGS_BYTES = 384 * 1024;
 const MAX_PENDING_DEEP_LINKS = 16;
 const RESUME_RECHECK_COOLDOWN_MS = 10_000;
 const PERIODIC_HEARTBEAT_STALE_MS = 25_000;
-const ROUTE_PRIORITY = { lan: 0, tailscale: 1, relay: 2 } as const;
 
 const IMPACT_MS: Record<"light" | "medium" | "heavy", number> = {
   light: 10,
@@ -538,6 +559,7 @@ export function parseMobileDeepLink(
   const trimmed = rawUrl.trim();
   const detail: MobileDeepLinkDetail = { url: trimmed };
   if (!trimmed) return detail;
+  if (/^https?:\/\/ramulus\.app\/plugins(?:[/?#]|$)/i.test(trimmed)) return detail;
 
   if (/^ramulus-invite:[A-Za-z0-9_-]{1,12000}$/.test(trimmed)) {
     detail.invite = trimmed;
@@ -915,17 +937,51 @@ function getNativeCameraPlugin(): CapacitorCameraPlugin | null {
   return null;
 }
 
-function isNativeScanCancellation(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const rec = error as { code?: unknown; message?: unknown };
-  const code = typeof rec.code === "string" ? rec.code : "";
-  const msg = typeof rec.message === "string" ? rec.message : "";
-  return code === "OS-PLUG-BARC-0006" || /\bcancel(?:led|ed)?\b/i.test(msg);
+// Only the camera is needed. Returning focus from a system prompt says
+// nothing about the grant, so continue the original tap from its result.
+async function ensureCameraAccess(camera: CapacitorCameraPlugin | null) {
+  if (!camera?.checkPermissions || !camera.requestPermissions) return;
+  try {
+    const current = await camera.checkPermissions();
+    if (current.camera === "granted") return;
+    if (current.camera === "prompt" || current.camera === "prompt-with-rationale") {
+      const result = await camera.requestPermissions({ permissions: ["camera"] });
+      if (result.camera === "granted") return;
+    }
+  } catch (error) {
+    // Older Capacitor proxies may expose a method without a native implementation.
+    if ((error as { code?: unknown } | null)?.code === "UNIMPLEMENTED") return;
+    throw error;
+  }
+  throw new DOMException("Camera permission denied", "NotAllowedError");
+}
+
+function nativeMediaFailure(error: unknown): "denied" | "cancelled" | "failed" {
+  const { code, name, message } = (error ?? {}) as { code?: unknown; name?: unknown; message?: unknown };
+  if (
+    name === "NotAllowedError" ||
+    code === "OS-PLUG-BARC-0007" ||
+    code === "OS-PLUG-CAMR-0003" ||
+    code === "OS-PLUG-CAMR-0005"
+  )
+    return "denied";
+  if (
+    name === "AbortError" ||
+    code === "OS-PLUG-BARC-0006" ||
+    code === "OS-PLUG-CAMR-0006" ||
+    code === "OS-PLUG-CAMR-0013" ||
+    code === "OS-PLUG-CAMR-0020" ||
+    (typeof message === "string" && /\bcancel(?:led|ed)?\b/i.test(message))
+  )
+    return "cancelled";
+  return "failed";
 }
 
 export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
   const hasNativeBarcodeScanner = getNativeBarcodeScanner() !== null;
   const hasNativeCamera = getNativeCameraPlugin() !== null;
+  // The native picker holds a single pending callback across camera and gallery.
+  let presentingMedia = false;
 
   return {
     // Only attach `scanQrCode` when a real native barcode scanner plugin is registered in `Capacitor.Plugins`;
@@ -933,10 +989,13 @@ export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
     ...(hasNativeBarcodeScanner
       ? {
           async scanQrCode() {
+            if (presentingMedia) throw new DOMException("Picker already open", "AbortError");
+            presentingMedia = true;
             try {
               const resolved = getNativeBarcodeScanner();
               if (!resolved) return null;
               if (resolved.kind === "capacitor" && resolved.plugin.scanBarcode) {
+                await ensureCameraAccess(getBridgePlugin("Camera"));
                 const en = currentMobileLocale() === "en";
                 const result = await resolved.plugin.scanBarcode({
                   hint: 0,
@@ -960,14 +1019,19 @@ export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
               }
               if (resolved.plugin.startScan) {
                 const result = await resolved.plugin.startScan();
+                if (result?.hasContent === false) throw new DOMException("QR scan cancelled", "AbortError");
                 const text = result?.hasContent ? (result.content ?? "").trim() : "";
                 return text || null;
               }
             } catch (error) {
-              if (isNativeScanCancellation(error)) {
+              const failure = nativeMediaFailure(error);
+              if (failure === "denied") throw new DOMException("Camera permission denied", "NotAllowedError");
+              if (failure === "cancelled") {
                 throw new DOMException("QR scan cancelled", "AbortError");
               }
               // Native scanner unavailable or error; return null so callers can offer fallback import
+            } finally {
+              presentingMedia = false;
             }
             return null;
           },
@@ -979,9 +1043,12 @@ export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
     ...(hasNativeCamera
       ? {
           async pickMedia(source: "camera" | "photos") {
+            if (presentingMedia) return [];
+            presentingMedia = true;
             try {
               const camera = getNativeCameraPlugin();
-              if (!camera) return [];
+              if (!camera) throw new DOMException("Media picker unavailable", "NotFoundError");
+              if (source === "camera" && (camera.takePhoto || camera.getPhoto)) await ensureCameraAccess(camera);
 
               // Prefer Capacitor 8.1+ URI-based multi-select gallery / camera APIs to avoid giant base64 bridge copies.
               if (source === "photos" && typeof camera.chooseFromGallery === "function") {
@@ -1000,6 +1067,7 @@ export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
                   const file = await mediaResultToFile(item, i);
                   if (file) files.push(file);
                 }
+                if (results.length && !files.length) throw new DOMException("Unreadable selection", "NotReadableError");
                 return files;
               }
 
@@ -1013,6 +1081,7 @@ export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
                   const file = await mediaResultToFile(item, i);
                   if (file) files.push(file);
                 }
+                if (photos.length && !files.length) throw new DOMException("Unreadable selection", "NotReadableError");
                 return files;
               }
 
@@ -1020,7 +1089,8 @@ export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
                 const shot = await camera.takePhoto({ quality: 92, correctOrientation: true });
                 if (!shot) return [];
                 const file = await mediaResultToFile(shot, 0);
-                return file ? [file] : [];
+                if (!file) throw new DOMException("Unreadable photo", "NotReadableError");
+                return [file];
               }
 
               if (typeof camera.getPhoto === "function") {
@@ -1031,12 +1101,17 @@ export function createMobileDeviceAdapter(): WorkbenchDeviceAdapter {
                 });
                 if (!photo) return [];
                 const file = await mediaResultToFile(photo, 0);
-                return file ? [file] : [];
+                if (!file) throw new DOMException("Unreadable photo", "NotReadableError");
+                return [file];
               }
-              return [];
-            } catch {
-              // User cancelled or native camera error
-              return [];
+              throw new DOMException("Media picker unavailable", "NotFoundError");
+            } catch (error) {
+              const failure = nativeMediaFailure(error);
+              if (failure === "cancelled") return [];
+              if (failure === "denied") throw new DOMException("Media permission denied", "NotAllowedError");
+              throw new DOMException("Unable to load media", "NotReadableError");
+            } finally {
+              presentingMedia = false;
             }
           },
         }
@@ -1157,72 +1232,72 @@ const ANDROID_CHANNEL_COPY: Record<Locale, AndroidChannelCopy> = {
     approvalsDesc: "来自 Agent 的紧急审批请求与提问",
     tasksName: "任务动态",
     tasksDesc: "任务完成、执行失败与计划任务提醒",
-    companionName: "Companion 消息",
-    companionDesc: "来自 Companion 的主动提醒与回复",
+    companionName: "伙伴消息",
+    companionDesc: "来自伙伴的主动提醒与回复",
   },
   "zh-TW": {
     approvalsName: "核准與提問",
     approvalsDesc: "來自 Agent 的緊急核准請求與提問",
     tasksName: "任務動態",
     tasksDesc: "任務完成、執行失敗與排程提醒",
-    companionName: "Companion 訊息",
-    companionDesc: "來自 Companion 的主動提醒與回覆",
+    companionName: "夥伴訊息",
+    companionDesc: "來自夥伴的主動提醒與回覆",
   },
   ja: {
     approvalsName: "承認と質問",
     approvalsDesc: "Agent からの緊急承認リクエストと質問",
     tasksName: "タスク通知",
     tasksDesc: "タスク完了、失敗、スケジュール通知",
-    companionName: "Companion メッセージ",
-    companionDesc: "Companion からの通知と返信",
+    companionName: "相棒からのメッセージ",
+    companionDesc: "相棒からの通知と返信",
   },
   ko: {
     approvalsName: "승인 및 질문",
     approvalsDesc: "Agent의 긴급 승인 요청과 질문",
     tasksName: "작업 업데이트",
     tasksDesc: "작업 완료, 실패 및 예약 일정 알림",
-    companionName: "Companion 메시지",
-    companionDesc: "Companion의 알림과 답장",
+    companionName: "동반자 메시지",
+    companionDesc: "동반자의 알림과 답장",
   },
   es: {
     approvalsName: "Aprobaciones y preguntas",
     approvalsDesc: "Solicitudes urgentes de aprobación y preguntas de Agentes",
     tasksName: "Actualizaciones de tareas",
     tasksDesc: "Tareas completadas, errores y alertas de planes",
-    companionName: "Mensajes de Companion",
-    companionDesc: "Mensajes proactivos de tu Companion",
+    companionName: "Mensajes del compañero",
+    companionDesc: "Avisos y respuestas de tu compañero",
   },
   fr: {
     approvalsName: "Approbations et questions",
     approvalsDesc: "Demandes d’approbation urgentes et questions des Agents",
     tasksName: "Suivi des tâches",
     tasksDesc: "Tâches terminées, échecs et alertes de plans",
-    companionName: "Messages de Companion",
-    companionDesc: "Messages proactifs de votre Companion",
+    companionName: "Messages du compagnon",
+    companionDesc: "Rappels et réponses de votre compagnon",
   },
   de: {
     approvalsName: "Freigaben & Fragen",
     approvalsDesc: "Dringende Freigabeanfragen und Fragen von Agents",
     tasksName: "Aufgabenstatus",
     tasksDesc: "Abgeschlossene Aufgaben, Fehler und Plan-Hinweise",
-    companionName: "Companion-Nachrichten",
-    companionDesc: "Proaktive Nachrichten von deinem Companion",
+    companionName: "Nachrichten des Begleiters",
+    companionDesc: "Erinnerungen und Antworten deines Begleiters",
   },
   "pt-BR": {
     approvalsName: "Aprovações e perguntas",
     approvalsDesc: "Pedidos urgentes de aprovação e perguntas de Agentes",
     tasksName: "Atualizações de tarefas",
     tasksDesc: "Tarefas concluídas, falhas e alertas de planos",
-    companionName: "Mensagens do Companion",
-    companionDesc: "Mensagens proativas do seu Companion",
+    companionName: "Mensagens do parceiro",
+    companionDesc: "Lembretes e respostas do seu parceiro",
   },
   ru: {
     approvalsName: "Одобрения и вопросы",
     approvalsDesc: "Срочные запросы одобрения и вопросы от Агентов",
     tasksName: "События задач",
     tasksDesc: "Завершённые задачи, ошибки и уведомления планов",
-    companionName: "Сообщения Companion",
-    companionDesc: "Уведомления и ответы от вашего Companion",
+    companionName: "Сообщения компаньона",
+    companionDesc: "Уведомления и ответы от вашего компаньона",
   },
 };
 
@@ -1461,7 +1536,9 @@ function openExternalMobile(url: string): void {
 }
 
 export function createMobilePlatform(options: CreateMobilePlatformOptions = {}): WorkbenchPlatform {
+  const patches = directApk && Capacitor.getPlatform() === "android" ? getBridgePlugin("RamulusFrontend") : null;
   return {
+    ...(patches ? { frontendPatches: patches } : {}),
     ...readMobileNightlyBuildMetadata(MOBILE_BUILD_ENV),
     kind: "mobile",
     openExternal: openExternalMobile,
@@ -1499,33 +1576,13 @@ function handleDefaultBackButton(canGoBack: boolean, appPlugin: CapacitorAppPlug
   void appPlugin?.minimizeApp?.().catch(() => {});
 }
 
-function emitDeepLink(rawUrl: string, onDeepLink?: (detail: MobileDeepLinkDetail) => void): void {
-  const detail = parseMobileDeepLink(rawUrl);
+function emitDeepLink(input: string | MobileDeepLinkDetail, onDeepLink?: (detail: MobileDeepLinkDetail) => void): void {
+  const detail = typeof input === "string" ? parseMobileDeepLink(input) : input;
   if (!detail.url) return;
   onDeepLink?.(detail);
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent<MobileDeepLinkDetail>("ramulus:deep-link", { detail }));
   }
-}
-
-function handleIncomingAppUrl(
-  rawUrl: string,
-  options: Pick<MobileLifecycleOptions, "onDeepLink" | "onShareIntake">,
-): void {
-  if (
-    isMobileDeepLinkForDistribution(rawUrl, MOBILE_DISTRIBUTION) &&
-    /^ramulus(?:-nightly)?:\/\/auth\/callback(?:[?#]|$)/i.test(rawUrl.trim())
-  ) {
-    void getBridgePlugin("Browser")
-      ?.close?.()
-      .catch(() => {});
-  }
-  const sharePayload = parseIncomingShareUrl(rawUrl, MOBILE_DISTRIBUTION);
-  if (sharePayload) {
-    emitIncomingShare(sharePayload, options.onShareIntake);
-    return;
-  }
-  emitDeepLink(rawUrl, options.onDeepLink);
 }
 
 /**
@@ -1576,6 +1633,29 @@ export function installMobileLifecycleHooks(options: MobileLifecycleOptions = {}
   // App lifecycle: foreground/background, Android hardware back button, and deep/universal/share links.
   const app = getBridgePlugin("App");
   if (app) {
+    // Capacitor can deliver the launch intent through both appUrlOpen and getLaunchUrl.
+    // Remember only the sign-in state so the second delivery cannot consume PKCE twice.
+    let lastSignInState: string | undefined;
+    const handleIncomingAppUrl = (url?: string) => {
+      if (disposed || !url) return;
+      const share = parseIncomingShareUrl(url, MOBILE_DISTRIBUTION);
+      if (share) {
+        emitIncomingShare(share, options.onShareIntake);
+        return;
+      }
+      const detail = parseMobileDeepLink(url);
+      if (detail.cloudAuthCode || detail.cloudAuthError || detail.cloudAuthLinked) {
+        // Account linking uses a shared "link" marker instead of a unique sign-in state.
+        if (detail.cloudAuthState && detail.cloudAuthState !== "link") {
+          if (detail.cloudAuthState === lastSignInState) return;
+          lastSignInState = detail.cloudAuthState;
+        }
+        void getBridgePlugin("Browser")
+          ?.close?.()
+          .catch(() => {});
+      }
+      emitDeepLink(detail, options.onDeepLink);
+    };
     try {
       if (app.addListener) {
         track(
@@ -1607,21 +1687,12 @@ export function installMobileLifecycleHooks(options: MobileLifecycleOptions = {}
             handleDefaultBackButton(canGoBack, app);
           }),
         );
-        track(
-          app.addListener("appUrlOpen", ({ url }) => {
-            if (disposed || !url) return;
-            handleIncomingAppUrl(url, options);
-          }),
-        );
+        track(app.addListener("appUrlOpen", ({ url }) => handleIncomingAppUrl(url)));
       }
       if (app.getLaunchUrl) {
         void app
           .getLaunchUrl()
-          .then((launch) => {
-            if (!disposed && launch?.url) {
-              handleIncomingAppUrl(launch.url, options);
-            }
-          })
+          .then((launch) => handleIncomingAppUrl(launch?.url))
           .catch(() => {});
       }
     } catch {
@@ -2137,15 +2208,55 @@ export function createMobileBindingsStorage(options: { storageKey?: string } = {
   };
 }
 
+// Android presents one permission dialog for all candidate addresses and paired Hosts.
+// Never cache a denial or grant across attempts (the user can change it in Settings).
+let localNetworkRequest: Promise<void> | undefined;
+
+function mobileRouteFetch(transport: RouteFetch): RouteFetch {
+  if (!Capacitor.isNativePlatform() || Capacitor.getPlatform() !== "android") return transport;
+  const plugin = getBridgePlugin("RamulusLocalNetwork");
+  if (!plugin) return transport;
+  return withLocalNetworkAccess(transport, {
+    allowLanWebSocket: true,
+    ensureAccess(interactive) {
+      localNetworkRequest ??= plugin
+        .ensureAccess({ interactive })
+        .catch(() => ({ granted: false }))
+        .then(async ({ granted }) => {
+          if (granted) return;
+          const locale = resolveSavedLocale();
+          await loadCatalog(locale);
+          throw new HostRequestError(503, "local_network_denied", translateLoaded(locale, "mobile.localNetworkDenied"));
+        })
+        .finally(() => {
+          localNetworkRequest = undefined;
+        });
+      return localNetworkRequest;
+    },
+  });
+}
+
 function usesIosAiSharing(): boolean {
   return Capacitor.isNativePlatform() && Capacitor.getPlatform() === "ios";
 }
 
 interface MobileBindingsStateController {
   readonly remoteHosts: NonNullable<WorkbenchPlatform["remoteHosts"]>;
-  saveBindings(rows: HostBindingsDocument["hosts"]): Promise<void>;
+  saveBinding(key: string, row?: HostBindingsDocument["hosts"][number]): Promise<void>;
+  reconcileCloudClaims(hosts: readonly CloudHostDirectoryEntry[], current: () => boolean): Promise<void>;
   saveTree(binding: RemoteHostBinding, cached: CachedHostTree | undefined): void;
   flushTrees(): void;
+}
+
+// Some WebViews have no Web Locks. Keep controllers in this app serialized
+// even when a new one mounts while a secure storage write is still pending.
+let mobileWriteQueue = Promise.resolve();
+function writeMobileBindings(write: () => Promise<void>) {
+  const work = mobileWriteQueue.then(() =>
+    globalThis.navigator?.locks ? navigator.locks.request(DEFAULT_BINDINGS_KEY, write) : write(),
+  );
+  mobileWriteQueue = work.catch(() => {});
+  return work;
 }
 
 /** Creates a durable remote-Host pairing/rotation manager wired to `directory` and `storage`. */
@@ -2158,20 +2269,25 @@ export function createMobileRemoteHosts(
     fetchRoute?: RouteFetch;
   } = {},
 ): MobileBindingsStateController {
-  const fetchRoute = options.fetchRoute ?? defaultRouteFetch;
+  const fetchRoute = mobileRouteFetch(options.fetchRoute ?? defaultRouteFetch);
   let bindings: HostBindingsDocument = options.initialBindings ?? emptyBindingsDocument();
-  let saveQueue: Promise<void> = Promise.resolve();
   let storageError: unknown = options.initialStorageError;
+  const conflict = () => new HostRequestError(409, "host_connections_changed", "Check the current Host connection");
 
-  function save(update: (current: HostBindingsDocument) => HostBindingsDocument): Promise<void> {
-    const work = saveQueue.then(async () => {
+  function save(update: (current: HostBindingsDocument) => HostBindingsDocument, changedHost?: string): Promise<void> {
+    return writeMobileBindings(async () => {
       if (storageError) throw storageError;
-      const next = update(bindings);
-      await storage.save(next);
-      bindings = next;
+      const current = await storage.load();
+      const next = update(current);
+      if (next === current) return;
+      // The directory already owns the tree cache. Keep only device bindings
+      // in secure storage and never adopt other controllers' rows as reviewed.
+      await storage.save({ ...next, hosts: next.hosts.map(({ binding, enabled }) => ({ binding, enabled })) });
+      const hosts = bindings.hosts.filter((row) => row.binding.hostId !== changedHost);
+      const changed = changedHost && next.hosts.find((row) => row.binding.hostId === changedHost);
+      if (changed) hosts.push(changed);
+      bindings = { ...next, hosts, pending: next.pending === current.pending ? bindings.pending : next.pending };
     });
-    saveQueue = work.catch(() => {});
-    return work;
   }
 
   let pairing = false;
@@ -2185,20 +2301,16 @@ export function createMobileRemoteHosts(
     }
   }
 
-  async function resumePending(): Promise<string> {
+  const registration = createHostRegistration(
+    () => storage.load(),
+    save,
+    (binding) => directory.add(binding, true),
+    fetchRoute,
+  );
+  async function resumePending(expected = bindings.pending): Promise<string> {
     if (storageError) throw storageError;
-    const pending = bindings.pending;
-    if (!pending) throw new Error("No pending Host registration to resume");
-    const binding = await redeemHostInvitation(pending.invitation, pending.input, fetchRoute, undefined, pending.name);
-    // On mobile there is no local Host, so enable a newly paired remote Host immediately.
-    await directory.add(binding, true);
-    await save((current) => ({
-      ...current,
-      pending: null,
-      // A concurrent change in settings takes precedence over a pending redemption.
-      aiSharing: current.aiSharing ?? pending.aiSharing,
-    }));
-    return binding.hostId;
+    assertPendingRegistration(bindings.pending, expected);
+    return registration.resume(expected);
   }
 
   const remoteHosts: NonNullable<WorkbenchPlatform["remoteHosts"]> = {
@@ -2206,8 +2318,15 @@ export function createMobileRemoteHosts(
     claimByShortCode: (address, shortCode, signal) => inspectHostByShortCode(address, shortCode, fetchRoute, signal),
     pending: () => bindings.pending,
     pendingRotation: () => bindings.pendingRotation?.hostId ?? null,
-    resume: () => pairOnce(resumePending),
-    discardPending: () => pairOnce(() => save((current) => ({ ...current, pending: null }))),
+    resume: (expected = bindings.pending) => pairOnce(() => resumePending(expected)),
+    discardPending: (expected = bindings.pending) =>
+      pairOnce(() =>
+        save((current) => {
+          assertPendingRegistration(bindings.pending, expected);
+          assertPendingRegistration(current.pending, expected);
+          return { ...current, pending: null };
+        }),
+      ),
     ...(usesIosAiSharing() && {
       aiSharing: {
         decision: () => bindings.aiSharing,
@@ -2220,14 +2339,24 @@ export function createMobileRemoteHosts(
         if (bindings.pending) throw new Error("Resolve the previous Host registration first");
         const input = await prepareDeviceRedemption(inspected, name);
         const pending = { invitation: inspected.invitation, input, name: inspected.preview.name, aiSharing };
-        await save((current) => ({ ...current, pending }));
+        await save((current) => {
+          if (current.pending) throw conflict();
+          return { ...current, pending };
+        });
         return resumePending();
       }),
     pairCloudHost: (entry, accessToken, deviceName) =>
       pairOnce(async () => {
         if (storageError) throw storageError;
-        const binding = await claimCloudHost(entry, accessToken, deviceName, fetchRoute);
-        await directory.add(binding, true);
+        const binding = await claimCloudHost(entry, accessToken, deviceName, fetchRoute, undefined, {
+          read: () => storage.load(),
+          update: (change) =>
+            save((current) => ({
+              ...current,
+              pendingCloudClaims: change(current.pendingCloudClaims ?? []),
+            })),
+          commit: (binding) => directory.add(binding, true),
+        });
         return binding.hostId;
       }),
     async rotate(key) {
@@ -2239,10 +2368,18 @@ export function createMobileRemoteHosts(
           throw new Error("Resume the pending credential rotation for the previous Host first");
         }
         const pendingRotation = previous ?? prepareHostTokenRotation(entry.binding);
-        if (!previous) await save((current) => ({ ...current, pendingRotation }));
+        await save((current) => {
+          const stored = current.hosts.find((row) => row.binding.hostId === key);
+          if (!sameHostDevice(stored?.binding, entry.binding) || current.pendingRotation?.token !== previous?.token)
+            throw conflict();
+          return { ...current, pendingRotation };
+        });
         const updated = await rotateHostToken(entry.binding, pendingRotation.token, fetchRoute);
         await directory.add(updated, entry.enabled);
-        await save(({ pendingRotation: _finished, ...current }) => current);
+        await save(({ pendingRotation: finished, ...current }) => {
+          if (finished?.token !== pendingRotation.token) throw conflict();
+          return current;
+        });
       });
     },
     storageStatus: () => ({
@@ -2251,34 +2388,30 @@ export function createMobileRemoteHosts(
     }),
     resetCorruptedStorage: () =>
       pairOnce(async () => {
-        const work = saveQueue.then(async () => {
+        return writeMobileBindings(async () => {
+          let repaired = false;
+          try {
+            await storage.load();
+            repaired = true;
+          } catch {
+            /* Still unreadable. */
+          }
+          if (repaired) throw conflict();
           await storage.clear();
           storageError = undefined;
           bindings = emptyBindingsDocument();
         });
-        saveQueue = work.catch(() => {});
-        await work;
       }),
     setAlias: (key, alias) => directory.setAlias(key, alias),
   };
 
   return {
     remoteHosts,
-    saveBindings: (hosts) =>
-      save((current) => {
-        const { pendingRotation, ...rest } = current;
-        const preserve =
-          pendingRotation &&
-          hosts.some(
-            (row) => row.binding.hostId === pendingRotation.hostId && row.binding.grant.id === pendingRotation.grantId,
-          );
-        // Keep Keychain / SecureStorage lean (bindings + tokens only); HostDirectory persists compact trees & snapshots in IDB.
-        return {
-          ...rest,
-          ...(preserve ? { pendingRotation } : {}),
-          hosts: hosts.map(({ binding, enabled }) => ({ binding, enabled })),
-        };
-      }),
+    reconcileCloudClaims: (hosts, current) => reconcileCloudClaims(bindings, hosts, current, save),
+    saveBinding(key, row) {
+      const known = bindings.hosts.find((item) => item.binding.hostId === key);
+      return save((current) => registration.merge(current, key, known, row), key);
+    },
     saveTree() {
       // Cached Host trees + compact Snapshot ETags live in IndexedDB (`ramulus-tree-v1`) rather than Keychain.
     },
@@ -2320,13 +2453,14 @@ export async function startMobileWorkbench(
   // Late-bound callbacks so `createHostDirectoryStore` and `createMobileRemoteHosts` share one durable state.
   // Tree + Snapshot ETag persistence is handled by HostDirectory's IndexedDB (`ramulus-tree-v1`), keeping Keychain writes minimal.
   let manager: MobileBindingsStateController | null = null;
-  const store = createHostDirectoryStore(noLocalClient, fetchRoute, {
+  const store = createHostDirectoryStore(noLocalClient, mobileRouteFetch(fetchRoute), {
     ...(usesIosAiSharing() && {
       beforeRemoteCommand: (context) => checkAiSharing(context, manager?.remoteHosts.aiSharing?.decision() === true),
     }),
     initialHosts: initialBindings.hosts,
     remoteOnly: true,
-    saveBindings: (rows) => manager?.saveBindings(rows) ?? Promise.resolve(),
+    saveBinding: (key, row) => manager?.saveBinding(key, row) ?? Promise.resolve(),
+    reconcileCloudClaims: (hosts, current) => manager?.reconcileCloudClaims(hosts, current) ?? Promise.resolve(),
   });
   manager = createMobileRemoteHosts(store.directory, storage, {
     initialBindings,
@@ -2435,9 +2569,13 @@ export async function startMobileWorkbench(
 
   let pushBridgeRef: ReturnType<typeof installMobilePushBridge> | null = null;
   const nativePlatform = Capacitor.getPlatform();
+  const apk = directApk && nativePlatform === "android" ? getBridgePlugin("RamulusApkUpdate") : null;
   const mobileUpdates =
     nativePlatform === "android" || nativePlatform === "ios"
       ? createMobileUpdates({
+          apk,
+          androidDistribution: apk ? "direct" : "play",
+          checkRollout: browserRollout(),
           nightly: MOBILE_DISTRIBUTION === "nightly",
           buildVersion: MOBILE_BUILD_ENV.VITE_RAMULUS_RELEASE_VERSION,
           openExternal: openExternalMobile,
@@ -2517,7 +2655,7 @@ export async function startMobileWorkbench(
   let lastConnectionType: string | null = null;
   let lastNetworkConnected: boolean | null = null;
   let onlineCoalesceTimer: ReturnType<typeof setTimeout> | null = null;
-  let backgroundSuspendTimer: ReturnType<typeof setTimeout> | null = null;
+  let cancelSuspend: (() => void) | undefined;
   let isAppActive = true;
   const recheck = (reason: "periodic" | "network" = "periodic") => {
     lastRecheckAt = Date.now();
@@ -2526,10 +2664,8 @@ export async function startMobileWorkbench(
 
   const onResume = () => {
     isAppActive = true;
-    if (backgroundSuspendTimer !== null) {
-      clearTimeout(backgroundSuspendTimer);
-      backgroundSuspendTimer = null;
-    }
+    cancelSuspend?.();
+    cancelSuspend = undefined;
     const resumedFromSuspend = store.directory.resume?.() === true;
     schedulePushSync();
     if (resumedFromSuspend) {
@@ -2664,17 +2800,15 @@ export async function startMobileWorkbench(
     onBackground: () => {
       isAppActive = false;
       manager?.flushTrees();
-      if (backgroundSuspendTimer !== null) clearTimeout(backgroundSuspendTimer);
-      // Grace period (25s) preserves live SSE across normal app switches (notifications/2FA/share/camera)
-      // while still releasing radio/CPU on sustained backgrounding without wiping warm caches.
+      cancelSuspend?.();
       // Guard against iOS WKWebView frozen timers firing synchronously upon foreground return!
-      backgroundSuspendTimer = setTimeout(() => {
-        backgroundSuspendTimer = null;
+      cancelSuspend = scheduleBackgroundSuspend(store, () => {
+        cancelSuspend = undefined;
         if (disposed || isAppActive || (typeof document !== "undefined" && document.visibilityState === "visible")) {
           return;
         }
         store.directory.suspend?.();
-      }, 25_000);
+      });
     },
     onNetworkChange: (status) => {
       const prevConnected = lastNetworkConnected;
@@ -2704,79 +2838,22 @@ export async function startMobileWorkbench(
     },
   });
 
-  const isPrivateLanOrigin = (origin: string): boolean => {
-    try {
-      return isPrivateOrLocalHostname(new URL(origin).hostname);
-    } catch {
-      return true;
-    }
-  };
-
-  const routeRankFor = (kind: "lan" | "tailscale" | "relay", origin: string | null, onCellular: boolean): number => {
-    if (!onCellular) return ROUTE_PRIORITY[kind];
-    if (kind === "tailscale") return 0;
-    if (kind === "lan") return origin && !isPrivateLanOrigin(origin) ? 1 : 3;
-    return 2;
-  };
-
-  const periodicRecheckKeys = (): string[] => {
-    if (typeof navigator !== "undefined" && navigator.onLine === false) return [];
-    const onCellular = lastConnectionType === "cellular";
-    const sources = store.getState().hostSources ?? [];
-    const now = Date.now();
-    const keys: string[] = [];
-    for (const source of sources) {
-      if (!source.enabled || source.connection !== "live") continue;
-      let needs = false;
-      if (source.mode === "auto" && source.path) {
-        const endpoints = source.routeEndpoints;
-        if (endpoints && endpoints.length > 0) {
-          const currentMatching = endpoints.filter((ep) => ep.kind === source.path);
-          const currentRank =
-            currentMatching.length > 0
-              ? Math.min(...currentMatching.map((ep) => routeRankFor(ep.kind, ep.origin, onCellular)))
-              : routeRankFor(source.path, null, onCellular);
-          if (
-            endpoints.some(
-              (ep) =>
-                !(onCellular && ep.kind === "lan" && isPrivateLanOrigin(ep.origin)) &&
-                routeRankFor(ep.kind, ep.origin, onCellular) < currentRank,
-            )
-          ) {
-            needs = true;
-          }
-        } else {
-          const currentRank = ROUTE_PRIORITY[source.path];
-          if (
-            source.paths.some(
-              (candidate) => (!onCellular || candidate !== "lan") && ROUTE_PRIORITY[candidate] < currentRank,
-            )
-          ) {
-            needs = true;
-          }
-        }
-      }
-      if (!needs) {
-        const lastAct = store.directory.lastActivityAt?.(source.key) ?? null;
-        if (lastAct === null || now - lastAct >= PERIODIC_HEARTBEAT_STALE_MS) {
-          needs = true;
-        }
-      }
-      if (needs) keys.push(source.key);
-    }
-    return keys;
-  };
-
   if (typeof window !== "undefined") {
     window.addEventListener("online", onOnline);
   }
+  // The SDK owns discovery and route ranking. Only wake a quiet live Host
+  // after its own transport's heartbeat window has elapsed.
   const timer = setInterval(() => {
-    if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
-    const keys = periodicRecheckKeys();
-    if (keys.length === 0) return;
-    lastRecheckAt = Date.now();
-    for (const key of keys) {
-      void store.directory.recheck(key, { reason: "periodic" }).catch(() => {});
+    if (!isAppActive || globalThis.document?.visibilityState !== "visible" || globalThis.navigator?.onLine === false)
+      return;
+    const now = Date.now();
+    for (const source of store.getState().hostSources ?? []) {
+      if (!source.enabled || source.connection !== "live") continue;
+      const last = store.directory.lastActivityAt?.(source.key);
+      const stale = source.path === "relay" ? RELAY_STALE_IDLE_MS : PERIODIC_HEARTBEAT_STALE_MS;
+      if (last != null && now - last < stale) continue;
+      lastRecheckAt = now;
+      void store.directory.recheck(source.key, { reason: "periodic" }).catch(() => {});
     }
   }, 30_000);
 
@@ -2808,10 +2885,8 @@ export async function startMobileWorkbench(
       clearTimeout(onlineCoalesceTimer);
       onlineCoalesceTimer = null;
     }
-    if (backgroundSuspendTimer !== null) {
-      clearTimeout(backgroundSuspendTimer);
-      backgroundSuspendTimer = null;
-    }
+    cancelSuspend?.();
+    cancelSuspend = undefined;
     if (typeof window !== "undefined") {
       window.removeEventListener("online", onOnline);
       window.removeEventListener("pagehide", onPageHide);

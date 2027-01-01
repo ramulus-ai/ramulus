@@ -3,9 +3,12 @@
 // Pure model (no React or DOM tree dependency) shared by Shell, Settings, Panes, Terminal and <Kbd>.
 import type { MessageKey } from "@ramulus/i18n";
 import type { T } from "../i18n.tsx";
+import { pluginPreview } from "../plugins/channel.ts";
+import { NATIVE_EXECUTOR_NAMES, type NativeExecutor } from "./executor-names.ts";
 import type { DestId } from "./ui-store.ts";
 
-type ShortcutGroupId = "tabs" | "layout" | "commands" | "conversation" | "view" | "navigation" | "pane";
+type ShortcutGroupId =
+  "agent-drafts" | "tabs" | "layout" | "commands" | "conversation" | "view" | "navigation" | "pane";
 export type ShortcutScope = "global" | "tabs" | "conversation" | "editor" | "browser" | "terminal" | "computer";
 export type TerminalShortcutPolicy = "app" | "term";
 export type ShortcutPresetId = "ramulus" | "web-safe" | "vscode";
@@ -13,6 +16,7 @@ export type ShortcutPresetId = "ramulus" | "web-safe" | "vscode";
 export type ShortcutId =
   // Tabs & window groups
   | "new-agent"
+  | `new-agent-${NativeExecutor}`
   | "new-window"
   | "new-terminal"
   | "new-browser"
@@ -45,7 +49,8 @@ export type ShortcutId =
   | "archive-agent"
   | "next-attention"
   | "expand-composer"
-  | "cycle-effort"
+  | "increase-effort"
+  | "decrease-effort"
   | "conversation-find"
   | "prev-turn"
   | "next-turn"
@@ -58,11 +63,13 @@ export type ShortcutId =
   | "nav-back"
   | "nav-forward"
   | "go-workbench"
+  | "go-plugins"
   | "go-computer"
   | "go-history"
   | "go-plans"
   | "go-spec"
   | "go-library"
+  | "go-magpie"
   | "go-companion"
   // Pane-scoped
   | "browser-open-external"
@@ -96,6 +103,7 @@ export interface ShortcutDef {
   /** Destination navigated to by `go-*` shortcuts; its label formats `keys.goDest`. */
   dest?: DestId;
   destLabel?: MessageKey;
+  executor?: NativeExecutor;
 }
 
 export interface ShortcutGroupDef {
@@ -127,6 +135,7 @@ export const SHORTCUT_GROUPS: readonly ShortcutGroupDef[] = [
   { id: "view", label: "keys.group.view" },
   { id: "navigation", label: "keys.group.navigation" },
   { id: "pane", label: "keys.group.pane" },
+  { id: "agent-drafts", label: "keys.group.agentDrafts" },
 ];
 
 export const SHORTCUT_SCOPE_LABEL: Readonly<Record<ShortcutScope, MessageKey>> = {
@@ -139,12 +148,21 @@ export const SHORTCUT_SCOPE_LABEL: Readonly<Record<ShortcutScope, MessageKey>> =
   computer: "keys.scope.computer",
 };
 
-export const SHORTCUTS: readonly ShortcutDef[] = [
+const agentDraftShortcuts = (Object.keys(NATIVE_EXECUTOR_NAMES) as NativeExecutor[]).map<ShortcutDef>((executor) => ({
+  id: `new-agent-${executor}`,
+  group: "agent-drafts",
+  scope: "tabs",
+  label: "keys.newAgent",
+  executor,
+  defaults: [],
+}));
+
+const allShortcuts: readonly ShortcutDef[] = [
   // Tabs & window groups
   { id: "new-agent", group: "tabs", scope: "tabs", label: "keys.newAgent", defaults: ["⌘T"] },
   { id: "new-window", group: "tabs", scope: "global", label: "window.new", defaults: ["⌘N"] },
   { id: "new-terminal", group: "tabs", scope: "tabs", label: "keys.newTerminal", defaults: ["⇧⌘T"] },
-  { id: "new-browser", group: "tabs", scope: "tabs", label: "keys.newBrowser", defaults: ["⌥⌘/"] },
+  { id: "new-browser", group: "tabs", scope: "tabs", label: "keys.newBrowser", defaults: ["⌥⌘T"] },
   { id: "close-tab", group: "tabs", scope: "tabs", label: "keys.closeTab", defaults: ["⌘W"] },
   {
     id: "close-group",
@@ -205,11 +223,18 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     defaults: ["⇧⌘E"],
   },
   {
-    id: "cycle-effort",
+    id: "increase-effort",
     group: "conversation",
     scope: "conversation",
-    label: "keys.cycleEffort",
-    defaults: ["⌥⌘E"],
+    label: "keys.increaseEffort",
+    defaults: ["⌥⌘ArrowUp"],
+  },
+  {
+    id: "decrease-effort",
+    group: "conversation",
+    scope: "conversation",
+    label: "keys.decreaseEffort",
+    defaults: ["⌥⌘ArrowDown"],
   },
   {
     id: "conversation-find",
@@ -285,6 +310,24 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     defaults: ["⌘6"],
   },
   {
+    id: "go-magpie",
+    group: "navigation",
+    scope: "global",
+    label: "keys.goDest",
+    dest: "magpie",
+    destLabel: "rail.magpie",
+    defaults: [],
+  },
+  {
+    id: "go-plugins",
+    group: "navigation",
+    scope: "global",
+    label: "keys.goDest",
+    dest: "plugins",
+    destLabel: "library.section.plugins",
+    defaults: [],
+  },
+  {
     id: "go-companion",
     group: "navigation",
     scope: "global",
@@ -343,10 +386,13 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     label: "keys.computerEmergencyStop",
     defaults: ["⇧⌘."],
   },
+  ...agentDraftShortcuts,
 ];
 
+export const SHORTCUTS = allShortcuts.filter((def) => def.dest !== "plugins" || pluginPreview);
+
 export const SHORTCUT_BY_ID: Readonly<Record<ShortcutId, ShortcutDef>> = Object.fromEntries(
-  SHORTCUTS.map((def) => [def.id, def]),
+  allShortcuts.map((def) => [def.id, def]),
 ) as Record<ShortcutId, ShortcutDef>;
 
 export const DEST_SHORTCUT_ID: Readonly<Record<DestId, ShortcutId>> = {
@@ -356,6 +402,8 @@ export const DEST_SHORTCUT_ID: Readonly<Record<DestId, ShortcutId>> = {
   plans: "go-plans",
   spec: "go-spec",
   library: "go-library",
+  magpie: "go-magpie",
+  plugins: "go-plugins",
   companion: "go-companion",
 };
 
@@ -372,6 +420,7 @@ export const SHORTCUT_PRESETS: readonly ShortcutPresetDef[] = [
     description: "keys.preset.webSafeDesc",
     bindings: {
       "new-agent": ["⌥⌘T"],
+      "new-browser": ["⌥⌘/"],
       "new-terminal": ["⌥⇧⌘T"],
       "close-tab": ["⌥⌘W"],
       "close-group": ["⌥⇧⌘W"],
@@ -421,6 +470,8 @@ export const TERMINAL_ALLOWLIST_CANDIDATES: readonly ShortcutId[] = [
   "quick-open",
   "search-history",
   "new-agent",
+  "new-browser",
+  ...agentDraftShortcuts.map((def) => def.id),
   "new-terminal",
   "close-tab",
   "close-group",
@@ -455,6 +506,7 @@ export function scopesOverlap(a: ShortcutScope, b: ShortcutScope): boolean {
 }
 
 export function shortcutLabel(def: ShortcutDef, t: T): string {
+  if (def.executor) return `${t(def.label)} · ${NATIVE_EXECUTOR_NAMES[def.executor]}`;
   return def.destLabel ? t("keys.goDest", { name: t(def.destLabel) }) : t(def.label);
 }
 
@@ -671,16 +723,21 @@ function tokenizeChordSegment(segment: string, mac: boolean): KbdPart[] {
   const trimmed = segment.trim();
   if (!trimmed) return [];
   // Range like `⌘1–⌘9` or `⌘1-⌘9`
-  const rangeMatch = trimmed.match(/^([⌃⌥⇧⌘]+\S+)\s*([–-])\s*([⌃⌥⇧⌘]+\S+)$/);
-  if (rangeMatch?.[1] && rangeMatch[2] && rangeMatch[3]) {
-    return [
-      ...chordKeyTokens(rangeMatch[1], mac).map(keyPart),
-      { kind: "sep", text: rangeMatch[2] },
-      ...chordKeyTokens(rangeMatch[3], mac).map(keyPart),
-    ];
+  const divider = trimmed.search(/[–-](?=\s*[⌃⌥⇧⌘])/);
+  if (divider > 0) {
+    const start = trimmed.slice(0, divider).trimEnd();
+    const end = trimmed.slice(divider + 1).trimStart();
+    const chord = /^[⌃⌥⇧⌘]\S+$/;
+    if (chord.test(start) && chord.test(end)) {
+      return [
+        ...chordKeyTokens(start, mac).map(keyPart),
+        { kind: "sep", text: trimmed.charAt(divider) },
+        ...chordKeyTokens(end, mac).map(keyPart),
+      ];
+    }
   }
   // Chord followed by a short hint word, e.g. `↵ 排队` or `⌘↵ 引导`
-  const leadChord = trimmed.match(/^([⌃⌥⇧⌘]*[↵↩⌫⌦⇥↑↓←→]|[⌃⌥⇧⌘]+\S+)\s+(.+)$/);
+  const leadChord = trimmed.match(/^([↵↩⌫⌦⇥↑↓←→]|[⌃⌥⇧⌘]\S+)\s+(\S.*)$/);
   if (leadChord?.[1] && leadChord[2]) {
     return [...chordKeyTokens(leadChord[1], mac).map(keyPart), { kind: "label", text: leadChord[2] }];
   }
@@ -914,11 +971,19 @@ export function sanitizeShortcutPrefs(raw: unknown, mac = isMacPlatform()): Shor
       if (!sameChords(cleaned, defaultChords(def.id, mac))) bindings[def.id] = cleaned;
     }
   }
+  // Older Web-Safe presets stored only the Agent override. Keep their browser key reachable.
+  if (obj.bindings?.["new-browser"] === undefined && bindings["new-agent"]?.includes("⌥⌘T")) {
+    bindings["new-browser"] = ["⌥⌘/"];
+  }
   let terminalAllowIds: ShortcutId[] | undefined;
   if (Array.isArray(obj.terminalAllowIds)) {
     const cleanedAllow: ShortcutId[] = [];
     for (const id of obj.terminalAllowIds) {
-      if (typeof id === "string" && id in SHORTCUT_BY_ID && !cleanedAllow.includes(id as ShortcutId)) {
+      if (
+        typeof id === "string" &&
+        SHORTCUTS.some((def) => def.id === id) &&
+        !cleanedAllow.includes(id as ShortcutId)
+      ) {
         cleanedAllow.push(id as ShortcutId);
       }
     }
