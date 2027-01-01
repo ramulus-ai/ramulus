@@ -147,7 +147,7 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 - 先查 `library connector status`。用 `library connector refresh gmail slack` 主动刷新指定应用。遇到 `needs_auth` 时重新授权。重连期间旧账号仍可能显示已连接，应核对本次流程 ID 和资源 ID。`library connector disconnect` 保留已停用的资源，只有需要删除资源时才加 `--remove-entry`。
 - 将 `--dry-run` 换为 `--if-revision <revision>` 提交工具选择。本地策略和缓存清单分开显示。清单未知时可主动运行 `library mcp check <entryId>`。在 `library mcp` 或 `library connector` 后使用 `login-status <entryId> --flow-id <id>` 或 `cancel <entryId> --flow-id <id>`。授权链接仅留在操作者会话内，服务地址变化后重新登录。
 - `agent identity` 显示已配置来源、继承关系与当前租约，查询本身不占用租约。用 `agent configure <agentId> --account-input default --dry-run` 预览继承。切换后核对租约。账号池耗尽时等待恢复或另选获准的账号。
-- `agent config --explain` 分别显示已保存的 `stored.effort` 和指定轮次实际观测到的推理强度。若 `observedTurn.model.effort` 为 null，需通过原生运行时核实该轮是否采用了保存值。
+- `agent config --explain` 通过 `stored.effort` 显示已保存的偏好。若有 `observedTurn.effortDelivery`，可分别查看请求值（`requested`）、适配器下发值（`sent`）和原生设置回读值（`reported`）。`update` 记录后续步骤的调整。`observedTurn.model.effort` 表示原生回合观测值，缺失时无法据此确认推理实际使用的档位。
 - 使用 `executors switch-account` 或 `executors logout` 前，先[核对登录位置](#切换或退出原生账号)。锁定的账号须与当前身份一致。
 - 导入预览解析文件，不创建会话。备份预览从标准输入读取口令以校验存档并展示影响范围。缺少口令时只能查看文件大小和模式。恢复时保持文件、模式和口令一致，将 `--dry-run` 换为 `--if-version <version>`。恢复中断后先核对数据，再决定是否重试。
 

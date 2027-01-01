@@ -13,6 +13,7 @@ import type {
   ChangedFile,
   ContextCarryPreset,
   ContextUsage,
+  EffortDelivery,
   ExecutorInfo,
   ItemOf,
   LibraryEntry,
@@ -230,6 +231,7 @@ export interface ComposerProps {
   /** Conversation settings shown on the chips (Agent record); drafts use local prefs. */
   current?: {
     observed?: RuntimeModel | undefined;
+    effortDelivery?: EffortDelivery | undefined;
     executor?: string;
     model: string | null;
     effort: string | null;
@@ -349,7 +351,9 @@ export interface ComposerProps {
 
 export interface ConfigureOutcome {
   error: string | null;
-  effortEffect?: "applied" | "deferred_to_next_turn" | "unknown";
+  effortEffect?: "applied" | "adjusted" | "deferred_to_next_turn" | "unknown";
+  sentEffort?: string;
+  reportedEffort?: string;
   permissionEffect?: "applied" | "deferred_to_next_turn";
   orchestrationEffect?: "applied" | "deferred_to_next_turn";
   builtinSkillsEffect?: "applied" | "deferred_to_next_turn";
@@ -383,10 +387,13 @@ export function configureOutcomeFromCommand(outcome: {
   return {
     error: outcome.error,
     ...(res?.effortEffect === "applied" ||
+    res?.effortEffect === "adjusted" ||
     res?.effortEffect === "deferred_to_next_turn" ||
     res?.effortEffect === "unknown"
       ? { effortEffect: res.effortEffect }
       : {}),
+    ...(res?.sentEffort ? { sentEffort: res.sentEffort } : {}),
+    ...(res?.reportedEffort ? { reportedEffort: res.reportedEffort } : {}),
     ...(permissionEffect ? { permissionEffect } : {}),
     ...(orchestrationEffect ? { orchestrationEffect } : {}),
     ...(builtinSkillsEffect ? { builtinSkillsEffect } : {}),
@@ -2252,7 +2259,18 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       const outcome: ConfigureOutcome = typeof raw === "string" || raw === null ? { error: raw } : raw;
       const err = outcome.error;
       setConfigureError(err);
-      if (!err && (outcome.effortEffect === "deferred_to_next_turn" || outcome.effortEffect === "unknown")) {
+      if (!err && outcome.effortEffect === "adjusted") {
+        const level = outcome.reportedEffort ?? outcome.sentEffort;
+        api.overlays.toast(
+          level && next.effort
+            ? [
+                t("model.effortRequested", { level: effortLabel(t, next.effort) }),
+                t("model.effortSteps", { level: effortLabel(t, level) }),
+              ].join(" · ")
+            : t("model.effortUnconfirmed"),
+          { kind: "info" },
+        );
+      } else if (!err && (outcome.effortEffect === "deferred_to_next_turn" || outcome.effortEffect === "unknown")) {
         api.overlays.toast(t(outcome.effortEffect === "unknown" ? "model.effortUnconfirmed" : "model.effortDeferred"), {
           kind: "info",
         });
@@ -3385,6 +3403,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             allowNativeDefault
             modelId={pending ? pending.model : selection.model}
             observed={p.current?.observed}
+            effortDelivery={p.current?.effortDelivery}
             effort={pending ? pending.effort : selection.effort}
             fast={(pending ? pending.fast : selection.fast) ?? null}
             {...(exec ? modelPickerPreferences(api, p.workspaceId, exec, composerMemory) : {})}

@@ -1,4 +1,10 @@
-import type { ExecutorInfo, ModelOption } from "@ramulus/core";
+import {
+  type EffortDelivery,
+  type ExecutorInfo,
+  type ModelOption,
+  type RuntimeModel,
+  splitFastEffortToken,
+} from "@ramulus/core";
 import type { T } from "../../i18n.tsx";
 import { type Gate, reasoningEffort } from "./composer.ts";
 
@@ -49,6 +55,28 @@ export function effortLabel(t: T, e: string): string {
   const key = `effort.${label.trim().toLowerCase()}` as "effort.medium";
   const value = t(key);
   return value === key ? label : value;
+}
+
+/** A native turn observation can predate a live edit. Keep both, with distinct labels. */
+export function effortSummary(t: T, selected: string | null, delivery?: EffortDelivery, observed?: RuntimeModel) {
+  const level = (raw: string | null | undefined) => (raw ? splitFastEffortToken(raw).effort : null);
+  const latest = delivery?.update ?? delivery;
+  const requested = level(latest?.requested);
+  const sent = level(latest?.sent);
+  const native = level(observed?.effort);
+  const reported = delivery?.update ? level(latest?.reported) : (native ?? level(latest?.reported));
+  const saved = level(selected);
+  const parts: string[] = [];
+  if (saved && saved !== (requested ?? reported) && (latest || reported))
+    parts.push(t("model.effortSelected", { level: effortLabel(t, saved) }));
+  if (requested && requested !== "auto" && (requested !== sent || (reported && requested !== reported)))
+    parts.push(t("model.effortRequested", { level: effortLabel(t, requested) }));
+  if (sent && (delivery?.update || sent !== reported))
+    parts.push(t(delivery?.update ? "model.effortSteps" : "model.effortSent", { level: effortLabel(t, sent) }));
+  if (!sent && !reported && requested && requested !== "auto") parts.push(t("model.effortUnset"));
+  if (reported && (!delivery?.update || sent !== reported))
+    parts.push(t("model.effortReported", { level: effortLabel(t, reported) }));
+  return { text: parts.join(" · "), level: reported ?? sent, difference: parts.length > 1 };
 }
 
 const GENERIC_DEFAULT_RE = /^default(?:\s*\(.*\))?$/i;

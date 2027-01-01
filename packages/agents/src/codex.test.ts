@@ -504,6 +504,59 @@ rl.on("line", (line) => {
       expect(resolveCodexSelection({ model: "m", effort }, catalog).effort).toBe(effort);
   });
 
+  it.each([
+    ["start", "auto/m-a", "other-route"],
+    ["resume", "m-a", "busy"],
+    ["start", "m-a", "unknown-efforts"],
+  ] as const)("keeps Max on %s and live updates for %s with a %s catalog", async (mode, model, catalog) => {
+    const fx = fixtureEnv("codex", "fake-codex.mjs", { FAKE_TURN_SETTINGS: "on", FAKE_MODEL_LIST: catalog });
+    const adapter = createCodexAdapter({ env: fx.env });
+    const options = startOptions(fx.dir, { model, effort: "max" });
+    const session =
+      mode === "start"
+        ? await adapter.start(options)
+        : await adapter.resume({ executor: "codex", nativeId: "thread-42" }, options);
+    sessions.push(session);
+    const events = new EventLog(session);
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(await session.updateTurnEffort?.("turn-1", "maximum")).toBe("applied");
+    const frames = fx.inbound();
+    expect(frames.find((x) => x.method === `thread/${mode}`)?.params).toMatchObject({
+      model,
+      config: { model_reasoning_effort: "max" },
+    });
+    expect(frames.find((x) => x.method === "turn/start")?.params).toMatchObject({ model, effort: "max" });
+    expect(frames.find((x) => x.method === "turn/settings/update")?.params).toMatchObject({ effort: "max" });
+  });
+
+  it("retries a failed model probe on the next effort edit and honors recovered limits", async () => {
+    const { fx, session, events } = await open({ FAKE_TURN_SETTINGS: "on", FAKE_MODEL_LIST: "busy-once" });
+    await session.send(text("terminals-mixed"));
+    await events.waitFor("turn.nativeAnchor");
+    expect(fx.inbound().filter((x) => x.method === "model/list")).toHaveLength(1);
+    expect(await session.updateTurnEffort?.("turn-1", "max")).toEqual({ sent: "medium" });
+    expect(fx.inbound().filter((x) => x.method === "model/list")).toHaveLength(2);
+    expect(fx.inbound().find((x) => x.method === "turn/settings/update")?.params).toMatchObject({ effort: "medium" });
+  });
+
+  it.each(["auto/m", "group/m"])("uses only the limits of the selected gateway route %s", (route) => {
+    const direct = { id: "m", label: "M", isDefault: true, efforts: ["high"], defaultEffort: "high" };
+    const selection = { model: route, effort: "max" };
+    expect(resolveCodexSelection(selection, [direct])).toEqual(selection);
+    const wrapped = { ...direct, id: `magpie/${route}`, efforts: ["high", "xhigh"] };
+    expect(resolveCodexSelection(selection, [direct, wrapped])).toEqual({ model: wrapped.id, effort: "xhigh" });
+  });
+
+  it("respects declared effort limits and preserves extended levels when capabilities are unknown", () => {
+    const model = { id: "m", label: "M", isDefault: true, efforts: ["high", "xhigh"], defaultEffort: "high" };
+    const selection = { model: "m", effort: "max-fast" };
+    expect(resolveCodexSelection(selection, [model]).effort).toBe("xhigh");
+    expect(resolveCodexSelection(selection, [{ ...model, efforts: [], effortsKnown: true }]).effort).toBeNull();
+    expect(resolveCodexSelection(selection, [{ ...model, efforts: [] }]).effort).toBe("max");
+    expect(resolveCodexSelection({ model: null, effort: "ultra" }, [])).toEqual({ model: null, effort: "ultra" });
+  });
+
   it("sends the updated model and effort on the next turn in the same thread", async () => {
     const { fx, session, events } = await open();
     const ref = session.nativeRef();
@@ -3576,8 +3629,8 @@ rl.on("line", (line) => {
     expect(codexWireEffort("low")).toBe("low");
     expect(codexWireEffort("high-fast")).toBe("high");
     expect(codexWireEffort("on")).toBe("medium");
-    expect(codexWireEffort("max")).toBe("xhigh");
-    expect(codexWireEffort("ultra")).toBe("xhigh");
+    expect(codexWireEffort("max")).toBe("max");
+    expect(codexWireEffort("ultra")).toBe("ultra");
 
     const nativeCatalog = [
       {

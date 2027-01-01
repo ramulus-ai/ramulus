@@ -142,7 +142,11 @@ describe("composer capability gating", () => {
     expect(resolveModel(codex, null, null)).toMatchObject({ modelId: "m1", effort: "medium" });
     expect(resolveModel(codex, "m1", "high").effort).toBe("high");
     expect(resolveModel(codex, "m1", "bogus").effort).toBe("medium");
-    expect(resolveModel(codex, "m2", "high").effort).toBeNull();
+    expect(resolveModel(codex, "m2", "high").effort).toBe("high");
+    const disabled = { ...codex.readiness.models[1]!, effortsKnown: true };
+    expect(
+      resolveModel({ ...codex, readiness: { ...codex.readiness, models: [disabled] } }, "m2", "high").effort,
+    ).toBeNull();
     // Monotonic step-down: full -> auto when executor supports [ask, auto]
     expect(effectivePermission(claude, "full")).toBe("auto");
     const askFull: ExecutorInfo = {

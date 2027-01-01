@@ -30,6 +30,7 @@ import {
   collectArchivedAncestors,
   compactFileDiffs,
   compactToolInput,
+  type EffortAdjustment,
   type ErrorRecoveryAction,
   type ExecutorId,
   type Item,
@@ -59,6 +60,7 @@ import {
   sameLibraryHook,
   sanitizeNativeTitle,
   selectLibraryAccount,
+  splitFastEffortToken,
   stripInjectedPromptEnvelopes,
   stripRedundantEditToolInput,
   type ToolOutputChunk,
@@ -463,7 +465,11 @@ export interface ApplyPermissionResult {
   autoApprovedCount: number;
 }
 
-type EffortEffect = "applied" | "deferred_to_next_turn" | "unknown";
+type EffortReceipt = {
+  effortEffect: "applied" | "adjusted" | "deferred_to_next_turn" | "unknown";
+  sentEffort?: string;
+  reportedEffort?: string;
+};
 
 interface Run {
   session: AgentSession | null;
@@ -472,8 +478,8 @@ interface Run {
   sessionAdoptionFingerprint: string | null;
   hooks: LibraryAdoption["hooks"];
   modelSelection: ModelSelection;
-  /** Serialize session-wide changes and drain them before reusing the process. */
-  effortUpdate?: Promise<EffortEffect>;
+  /** Serialize live changes and drain them before reusing the process. */
+  effortUpdate?: Promise<EffortReceipt>;
   effortUnconfirmed?: boolean;
   sessionPermissionMode: PermissionMode | null;
   pendingPermissionMode: PermissionMode | null;
@@ -924,14 +930,14 @@ export class AgentRuntime {
     agentId: string,
     model: string | null,
     effort: string | null,
-  ): (() => Promise<EffortEffect>) | null {
+  ): (() => Promise<EffortReceipt>) | null {
     const run = this.runs.get(agentId);
     const session = run?.session;
     const turn = run?.turn;
     const nativeId = turn?.turn.nativeTurnId;
     // Dispatch rechecks settings after opening the session. A preference saved during startup
     // can reach the first prompt, but the native side has not confirmed it yet.
-    if (turn && !turn.dispatched) return async () => "unknown";
+    if (turn && !turn.dispatched) return async () => ({ effortEffect: "unknown" });
     if (!effort || !turn || !session || run?.modelSelection.model !== model) return null;
     const current = () =>
       !this.closing &&
@@ -941,34 +947,57 @@ export class AgentRuntime {
       !turn.stopping &&
       !turn.stopTimer &&
       run.modelSelection.model === model;
-    if (session.updateTurnEffort) {
-      if (!nativeId) return null;
-      const update = session.updateTurnEffort.bind(session);
-      return async () => {
-        if (!current() || turn.turn.nativeTurnId !== nativeId) return "deferred_to_next_turn";
-        return update(nativeId, effort).catch(() => "unknown" as const);
+    const updateTurn = session.updateTurnEffort?.bind(session);
+    const updateSession = session.updateSessionEffort?.bind(session);
+    if (updateTurn ? !nativeId : !updateSession) return null;
+    const deferred = { effortEffect: "deferred_to_next_turn" } as const;
+    const unknown = { effortEffect: "unknown" } as const;
+    const record = (adjusted?: EffortAdjustment): EffortReceipt => {
+      const sent = splitFastEffortToken(effort).effort;
+      // A turn-scoped edit leaves the session default untouched.
+      const sessionSetting = !adjusted && !updateTurn ? session.effortSetting?.() : undefined;
+      const setting = adjusted ?? {
+        sent,
+        ...(sessionSetting?.sent === sent && sessionSetting.reported ? { reported: sessionSetting.reported } : {}),
       };
-    }
-    if (!session.updateSessionEffort) return null;
-    const update = session.updateSessionEffort.bind(session);
+      const initial = turn.turn.effortDelivery;
+      if (initial) {
+        turn.turn = { ...turn.turn, effortDelivery: { ...initial, update: { requested: effort, ...setting } } };
+        this.repo.write(() => this.repo.saveTurn(turn.turn));
+      }
+      const different = setting.reported && splitFastEffortToken(setting.reported).effort !== sent;
+      return {
+        effortEffect: adjusted || different ? "adjusted" : "applied",
+        sentEffort: setting.sent,
+        ...(setting.reported ? { reportedEffort: setting.reported } : {}),
+      };
+    };
     return () => {
       const previous = run.effortUpdate;
-      const publish = async (): Promise<EffortEffect> => {
+      const publish = async (): Promise<EffortReceipt> => {
         if (previous) await previous;
-        if (!current() || run.effortUnconfirmed) return "deferred_to_next_turn";
+        if (!current() || run.effortUnconfirmed) return deferred;
         const saved = this.repo.agent(agentId);
-        if (saved?.model !== model || saved.effort !== effort) return "deferred_to_next_turn";
+        if (saved?.model !== model || saved.effort !== effort) return deferred;
         try {
-          if (!(await update(effort, run.modelSelection))) return "deferred_to_next_turn";
-          if (run.session !== session || run.modelSelection.model !== model) return "unknown";
+          if (updateTurn && nativeId) {
+            if (turn.turn.nativeTurnId !== nativeId) return deferred;
+            const result = await updateTurn(nativeId, effort);
+            if (result === "deferred_to_next_turn") return deferred;
+            if (result === "unknown" || !current() || turn.turn.nativeTurnId !== nativeId) return unknown;
+            return record(result === "applied" ? undefined : result);
+          }
+          const result = await updateSession?.(effort, run.modelSelection);
+          if (!result) return deferred;
+          if (run.session !== session || run.modelSelection.model !== model) return unknown;
           // An acknowledgement after the turn ends still changes this process's defaults.
           run.modelSelection = { ...run.modelSelection, effort };
-          return current() ? "applied" : "unknown";
+          return current() ? record(result === true ? undefined : result) : unknown;
         } catch {
           // A lost acknowledgement can leave the process with a different default, even if
           // the user switches back to the original effort before the next prompt.
-          if (run.session === session) run.effortUnconfirmed = true;
-          return "unknown";
+          if (!updateTurn && run.session === session) run.effortUnconfirmed = true;
+          return unknown;
         }
       };
       const pending = publish().finally(() => {
@@ -1970,6 +1999,8 @@ export class AgentRuntime {
           ...active.turn,
           poolRecovery: nextRecovery,
           nativeDispatched: false,
+          effortDelivery: undefined,
+          runtimeModel: undefined,
           nativeTurnId: null,
           nativeEntryId: null,
         };
@@ -4072,6 +4103,14 @@ export class AgentRuntime {
       }
       verifyAccount();
       if (timing) active.liveSendStarted = performance.now();
+      // Snapshot after startup edits and account selection. Publish with the existing
+      // dispatch/turn event, even when a synchronous response ends the turn inside send.
+      const setting = session.effortSetting?.();
+      active.turn = {
+        ...active.turn,
+        model: r.modelSelection.model,
+        effortDelivery: setting ? { requested: r.modelSelection.effort, ...setting } : undefined,
+      };
       active.dispatched = true;
       // From here until an acknowledgement, delivery is unknown even across
       // a crash. False is reserved for an explicitly undelivered attempt.
@@ -9116,6 +9155,7 @@ export class AgentRuntime {
       message,
       retryNotice: null,
       nativeDispatched,
+      ...(nativeDispatched === false ? { effortDelivery: undefined } : {}),
       ...(t.usage ? { usage: t.usage } : {}),
       ...(effectiveInterruptionKind ? { interruptionKind: effectiveInterruptionKind } : {}),
       ...(status !== "completed" && openToolNames.length > 0

@@ -15,6 +15,7 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { agentKey, diffKey, graphKey } from "../workbench/keys.ts";
 import { openWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from "../workbench/model/file-navigation.ts";
+import { effortSummary } from "../workbench/model/picker-labels.ts";
 import { formatImageBytes } from "../workbench/rich/image-format.ts";
 import { copyRichMarkdown } from "../workbench/rich-copy.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView } from "../workbench/Thread.tsx";
@@ -358,9 +359,13 @@ export function CompanionTurnDetailView(
         {t(query || (!showRaw && filterKind !== "all") ? "companion.search.noMatches" : "companion.turn.noTrace")}
       </div>
     );
-  const model = turn?.runtimeModel
-    ? [turn.runtimeModel.model, turn.runtimeModel.effort].filter(Boolean).join(" · ")
-    : t("model.unknown");
+  const model =
+    [
+      turn?.runtimeModel?.model ?? (turn?.effortDelivery ? turn.model : null),
+      effortSummary(t, null, turn?.effortDelivery, turn?.runtimeModel).text,
+    ]
+      .filter(Boolean)
+      .join(" · ") || t("model.unknown");
 
   return (
     <div className="companion-turn-detail">

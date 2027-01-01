@@ -871,7 +871,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         config={selectedConfig.config}
         hostDefaults={selectedConfig.hostDefaults}
         runningTurnId={activeTurnId}
-        observed={turns.find((turn) => turn.turnId === activeTurnId)?.runtimeModel}
+        observed={activeTurnId ? currentTurn?.runtimeModel : undefined}
+        effortDelivery={activeTurnId ? currentTurn?.effortDelivery : undefined}
         pendingApprovals={permissions.length}
         isEmpty={isEmptyChat}
         onStop={activeTurnId ? handleStop : undefined}

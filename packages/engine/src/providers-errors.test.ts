@@ -4,6 +4,7 @@ import {
   inferModelEfforts,
   isContextLengthFailure,
   normalizeOpenAiReasoningEffort,
+  probeProviderModels,
   streamProviderTurn,
 } from "./providers.ts";
 import type { EngineProviderConfig, StreamTurnRequest } from "./types.ts";
@@ -218,6 +219,59 @@ describe("engine provider error classification, SSE error parsing, and retry not
     });
   });
 
+  it("reports the transmitted effort when an endpoint replies with JSON instead of a stream", async () => {
+    const send: typeof fetch = async (_, init) => {
+      expect(JSON.parse(String(init?.body)).reasoning_effort).toBe("max");
+      return Response.json({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }] });
+    };
+    const result = await streamProviderTurn(makeReq(openai, send, { effort: "max-fast" }));
+    expect(result.effortDelivery).toEqual({ requested: "max-fast", sent: "max" });
+  });
+
+  it("uses advertised levels and keeps an unsupported value from disabling reasoning on later requests", async () => {
+    const probe = await probeProviderModels(openai, new AbortController().signal, async () =>
+      Response.json({
+        data: [
+          { id: "auto/test", reasoning_levels: ["high", { effort: "max" }] },
+          { id: "disabled", supported_reasoning_levels: [] },
+        ],
+      }),
+    );
+    expect(probe.models).toMatchObject([{ efforts: ["high", "max"] }, { efforts: [], effortsKnown: true }]);
+    const seen: string[] = [];
+    const send: typeof fetch = async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      seen.push(body.reasoning_effort);
+      if (body.reasoning_effort === "max") {
+        return Response.json({ error: { message: "Unsupported value for reasoning_effort: max" } }, { status: 400 });
+      }
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    };
+    await expect(streamProviderTurn(makeReq(openai, send, { effort: "max-fast" }))).rejects.toThrow(/max/);
+    const result = await streamProviderTurn(makeReq(openai, send, { effort: "high" }));
+    expect(seen).toEqual(["max", "high"]);
+    expect(result.effortDelivery).toEqual({ requested: "high", sent: "high" });
+  });
+
+  it.each([
+    { code: "unsupported_parameter", param: "reasoning_effort", message: "Unsupported argument" },
+    { message: "reasoning_effort is not supported by this endpoint" },
+  ])("omits the effort only for a field rejection ($message)", async (error) => {
+    const send: typeof fetch = async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      if ("reasoning_effort" in body) return Response.json({ error }, { status: 400 });
+      return sseResponse([
+        'data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\n',
+        "data: [DONE]\n\n",
+      ]);
+    };
+    const result = await streamProviderTurn(makeReq(openai, send, { model: error.code ?? "legacy", effort: "max" }));
+    expect(result.effortDelivery).toEqual({ requested: "max", sent: null });
+  });
+
   it("canonicalizes OpenAI reasoning_effort, caches HTTP 400 fallback per (baseUrl, model), and exposes xhigh for gpt-6 family", async () => {
     // 1. Canonical effort normalization & gpt-6 effort inference
     expect(normalizeOpenAiReasoningEffort(null)).toBeNull();
@@ -228,7 +282,8 @@ describe("engine provider error classification, SSE error parsing, and retry not
     expect(normalizeOpenAiReasoningEffort("OFF")).toBe("none");
     expect(normalizeOpenAiReasoningEffort("LOW")).toBe("low");
     expect(normalizeOpenAiReasoningEffort("XHigh")).toBe("xhigh");
-    expect(normalizeOpenAiReasoningEffort("max")).toBe("xhigh");
+    expect(normalizeOpenAiReasoningEffort("max")).toBe("max");
+    expect(normalizeOpenAiReasoningEffort("ultra")).toBe("ultra");
     expect(inferModelEfforts("openai-compatible", "gpt-6.1-terra")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(inferModelEfforts("openai-compatible", "codex/gpt-6.1-terra")).toEqual(["low", "medium", "high", "xhigh"]);
     expect(inferModelEfforts("openai-compatible", "o3-mini")).toEqual(["low", "medium", "high"]);
@@ -279,6 +334,7 @@ describe("engine provider error classification, SSE error parsing, and retry not
       makeReq(fallbackProvider, fallbackFetch, { model: "legacy-chat", effort: "low" }),
     );
     expect(first.text).toBe("Fallback OK");
+    expect(first.effortDelivery).toEqual({ requested: "low", sent: null });
     expect(fallbackBodies).toHaveLength(2);
     expect(fallbackBodies[0]?.reasoning_effort).toBe("low");
     expect(fallbackBodies[1]).not.toHaveProperty("reasoning_effort");
@@ -288,6 +344,7 @@ describe("engine provider error classification, SSE error parsing, and retry not
       makeReq(fallbackProvider, fallbackFetch, { model: "legacy-chat", effort: "low" }),
     );
     expect(second.text).toBe("Fallback OK");
+    expect(second.effortDelivery).toEqual(first.effortDelivery);
     expect(fallbackBodies).toHaveLength(3);
     expect(fallbackBodies[2]).not.toHaveProperty("reasoning_effort");
   });

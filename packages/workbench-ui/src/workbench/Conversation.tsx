@@ -3510,20 +3510,26 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const libraryRef = useRef(library);
   libraryRef.current = library;
 
-  const observed =
-    latestTurn?.executor === agentExecutor && (!hostRunning || liveTurnId === latestTurn?.id)
-      ? latestTurn?.runtimeModel
+  const observedTurn =
+    latestTurn &&
+    latestTurn.executor === agentExecutor &&
+    (latestTurn.model === undefined || latestTurn.model === agentModel) &&
+    (!hostRunning || liveTurnId === latestTurn.id)
+      ? latestTurn
       : undefined;
+  const observed = observedTurn?.runtimeModel;
+  const effortDelivery = observedTurn?.effortDelivery;
   const composerCurrent = useMemo(
     () => ({
       executor: agentExecutor,
       observed,
+      effortDelivery,
       model: agentModel,
       effort: agentEffort,
       perm: agentPerm,
       ...(agentFast !== undefined ? { fast: agentFast } : {}),
     }),
-    [agentEffort, agentExecutor, agentFast, agentModel, agentPerm, observed],
+    [agentEffort, agentExecutor, agentFast, agentModel, agentPerm, observed, effortDelivery],
   );
 
   const transferBlocked =

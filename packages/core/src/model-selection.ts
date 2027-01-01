@@ -261,8 +261,9 @@ export function preferredModelSelection(
 
 function preferredTier(exec: ExecutorInfo, option: ModelOption | null, entry: PreferenceEntry) {
   const raw = typeof entry.effort === "string" ? entry.effort.trim() || null : null;
-  const dynamic = exec.capabilities.modelEffortOptions && !option?.efforts.length && !option?.effortsKnown;
-  const effort = !raw || !option || dynamic ? raw : resolveCatalogEffort(option, raw);
+  // A static catalog can also omit effort metadata, especially for a gateway alias.
+  const effort =
+    raw && option && (option.efforts.length || option.effortsKnown) ? resolveCatalogEffort(option, raw) : raw;
   const supported = exec.capabilities.fastTier && option?.supportsFast !== false;
   const fast = typeof entry.fast === "boolean" ? entry.fast : raw && splitFastEffortToken(raw).fast ? true : undefined;
   return { effort, fast: supported ? fast : undefined };

@@ -14,6 +14,8 @@ import {
   type AgentSession,
   type AuthMethodDescriptor,
   canonicalizeEffort,
+  type EffortAdjustment,
+  type EffortSetting,
   type ExecutorAuthInfo,
   type FileDiff,
   hasModelIdSuffix,
@@ -50,7 +52,7 @@ import { AgentError, buildAgentError, errorMessage, transportLost } from "./inte
 import { arr, contentText, type JsonObject, num, obj, str } from "./internal/json.ts";
 import { stagePiLibrary } from "./internal/library.ts";
 import { formatPromptText } from "./internal/mentions.ts";
-import { clampCanonicalEffort, nativeFastSupport } from "./internal/model-match.ts";
+import { clampCanonicalEffort, effortAdjustment, nativeFastSupport } from "./internal/model-match.ts";
 import { isLoopbackUrl, isMeaningfulGatewaySecret } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
 import { formatPiGoalCommand, isPiGoalCommand, PiGoalBranch } from "./internal/pi-goal.ts";
@@ -279,6 +281,7 @@ export function piWireThinkingLevel(
   if (!trimmed) return null;
   const canonical = canonicalizeEffort(trimmed);
   if (!canonical || canonical === "auto") return null;
+  if (supportedLevels?.length === 0) return null;
 
   const piLevels =
     supportedLevels && supportedLevels.length > 0
@@ -571,7 +574,7 @@ function toModels(
         label: str(m.name) || id,
         efforts,
         defaultEffort,
-        ...(efforts.length === 0 ? { effortsKnown: true } : {}),
+        ...(efforts.length === 0 && typeof m.reasoning === "boolean" ? { effortsKnown: true } : {}),
         ...(supportsFast !== undefined ? { supportsFast } : {}),
         isDefault,
       };
@@ -1048,6 +1051,8 @@ class PiSession implements AgentSession {
   #availableModels: JsonObject[] | null = null;
   #catalogCache: { get(): JsonObject[] | null; set(models: JsonObject[]): void } | null = null;
   #activeModel: JsonObject | null = null;
+  #sentEffort: string | null = null;
+  #reportedEffort: string | null = null;
   #lastForkEntryId: string | null = null;
   #lastSeenForkTailId: string | null = null;
   #turnForkSource: "stream" | "rpc" | null = null;
@@ -1236,6 +1241,8 @@ class PiSession implements AgentSession {
     if (Object.keys(model).length > 0) this.#activeModel = model;
     this.#contextWindow = num(model.contextWindow);
     this.#defaultThinkingLevel = str(state.thinkingLevel).trim() || null;
+    this.#sentEffort = null;
+    this.#reportedEffort = this.#defaultThinkingLevel;
   }
 
   async #selectModel(model: string | null): Promise<void> {
@@ -1332,15 +1339,21 @@ class PiSession implements AgentSession {
     }
   }
 
-  async #applyEffort(effort: string | null, timeoutMs?: number): Promise<boolean> {
+  effortSetting(): EffortSetting {
+    return { sent: this.#sentEffort, ...(this.#reportedEffort ? { reported: this.#reportedEffort } : {}) };
+  }
+
+  async #applyEffort(effort: string | null, timeoutMs?: number): Promise<boolean | EffortAdjustment> {
     if (effort && this.#activeModel?.reasoning !== false) {
       const supportedLevels =
         this.#activeModel && this.#activeModel.reasoning === true ? derivePiThinkingLevels(this.#activeModel) : null;
       const level = piWireThinkingLevel(effort, supportedLevels);
       if (level) {
         try {
+          this.#reportedEffort = null;
           await this.#channel.command({ type: "set_thinking_level", level }, timeoutMs);
-          return true;
+          this.#sentEffort = level;
+          return effortAdjustment(effort, level, this.#reportedEffort ?? undefined) ?? true;
         } catch (error) {
           if (this.#proc.hasExited) throw transportLost(NAME, this.#proc.stderrTail(400));
           throw new AgentError("unsupported", `Pi cannot set thinking level ${effort}: ${errorMessage(error)}`);
@@ -1350,7 +1363,7 @@ class PiSession implements AgentSession {
     return false;
   }
 
-  async updateSessionEffort(effort: string): Promise<boolean> {
+  async updateSessionEffort(effort: string): Promise<boolean | EffortAdjustment> {
     if (!this.#core.turnActive || this.#core.closing || this.#cancelling) return false;
     return this.#applyEffort(effort, 4_000);
   }
@@ -2061,6 +2074,10 @@ class PiSession implements AgentSession {
 
   #onFrame(frame: JsonObject) {
     if (this.#channel.settle(frame)) return;
+    if (frame.type === "thinking_level_changed" && !frame.parentToolCallId) {
+      this.#reportedEffort = str(frame.level).trim() || null;
+      return;
+    }
     const liveTool = !frame.parentToolCallId && this.#livePlan?.owns(str(frame.toolCallId));
     this.#livePlan?.accept(frame);
     const parentToolCallId = str(frame.parentToolCallId) || null;

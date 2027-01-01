@@ -2218,7 +2218,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
             : null;
         const result = applyConfigure();
         if (!liveEffort) return { ...result, effortEffect: "deferred_to_next_turn" };
-        return async () => ({ ...result, effortEffect: await liveEffort() });
+        return async () => ({ ...result, ...(await liveEffort()) });
       }
       // Apply live permission mode FIRST to avoid DB / live-session split-brain if rejected,
       // commit DB immediately upon acceptance, and reconcile any qualifying pending approvals.

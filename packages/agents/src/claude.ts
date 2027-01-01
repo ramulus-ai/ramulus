@@ -14,6 +14,7 @@ import {
   type AuthMethodDescriptor,
   ClaudeSubscriptionWindow,
   canonicalizeEffort,
+  type EffortAdjustment,
   type ExecutorAuthInfo,
   extractRetryAfterSec,
   type FileDiff,
@@ -56,7 +57,7 @@ import { AgentError, buildAgentError, errorMessage, transportLost } from "./inte
 import { arr, contentText, type JsonObject, num, obj, str } from "./internal/json.ts";
 import { stageClaudeLibrary } from "./internal/library.ts";
 import { formatPromptText } from "./internal/mentions.ts";
-import { clampCanonicalEffort, matchModelOption, nativeFastSupport } from "./internal/model-match.ts";
+import { clampCanonicalEffort, effortAdjustment, matchModelOption, nativeFastSupport } from "./internal/model-match.ts";
 import { readClaudeSettingsEnv } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
 import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
@@ -537,7 +538,10 @@ export function toClaudeModels(
         efforts,
         defaultEffort: null,
         ...(id === selected && effort && efforts.includes(effort) ? { nativeDefaultEffort: effort } : {}),
-        ...(efforts.length === 0 ? { effortsKnown: true } : {}),
+        ...(model.supportsEffort === false ||
+        (Array.isArray(model.supportedEffortLevels) && model.supportedEffortLevels.length === 0)
+          ? { effortsKnown: true }
+          : {}),
         ...(supportsFast !== undefined ? { supportsFast } : {}),
         isDefault: id === selected,
       };
@@ -1110,6 +1114,7 @@ class ClaudeSession implements AgentSession {
   #lastRateLimitNoticeKey: string | null = null;
   #lastAuthError: string | null = null;
   #catalogModels: ModelOption[] = [];
+  #selectedEffort: string | null = null;
   readonly #nativeSettings: ReturnType<typeof readClaudeSettingsEnv>;
 
   constructor(
@@ -1173,6 +1178,7 @@ class ClaudeSession implements AgentSession {
       // model levels. Reconcile e.g. xhigh vs max before the first prompt, including resumes.
       const { model, effort, fast } = this.#initialSelection;
       const level = claudeModelEffort(effort, this.#findCatalogModel(model));
+      this.#selectedEffort = level;
       const correctEffort = level !== null && level !== claudeWireEffort(effort);
       if (fast === true || correctEffort) {
         await this.#control.request({
@@ -1426,13 +1432,18 @@ class ClaudeSession implements AgentSession {
     return this.#catalogModels.find((m) => m.resolvedModel && m.resolvedModel.toLowerCase() === lower) ?? null;
   }
 
-  async updateSessionEffort(effort: string, current: ModelSelection): Promise<boolean> {
+  effortSetting() {
+    return { sent: this.#selectedEffort };
+  }
+
+  async updateSessionEffort(effort: string, current: ModelSelection): Promise<boolean | EffortAdjustment> {
     if (!this.#core.turnActive || this.#core.closing || this.#interrupting) return false;
     const level = claudeModelEffort(effort, this.#findCatalogModel(current.model));
     if (!level) return false;
     try {
       await this.#control.request({ subtype: "apply_flag_settings", settings: { effortLevel: level } }, 4_000);
-      return true;
+      this.#selectedEffort = level;
+      return effortAdjustment(effort, level) ?? true;
     } catch (error) {
       if (isUnsupportedClaudeControlError(errorMessage(error))) return false;
       throw error;
@@ -1453,6 +1464,8 @@ class ClaudeSession implements AgentSession {
     // Replay the advertised native default when clearing an explicit choice.
     const nextEffort = claudeSelectionEffort(selection, matchedModel);
     const prevEffort = claudeSelectionEffort(previous, prevMatchedModel);
+    // With no advertised reset value, reopen the same thread to drop the old flag.
+    if (nextEffort === null && prevEffort !== null) return false;
     const effortChanged = nextEffort !== prevEffort || (selection.model !== previous.model && nextEffort !== null);
     const fastChanged = Boolean(selection.fast) !== Boolean(previous.fast);
     const wireModel = selection.model !== null ? (matchedModel?.id ?? selection.model) : null;
@@ -1472,6 +1485,7 @@ class ClaudeSession implements AgentSession {
           settings,
         });
       }
+      if (effortChanged || selection.model !== previous.model) this.#selectedEffort = nextEffort;
       return true;
     } catch (error) {
       if (this.#proc.hasExited) {

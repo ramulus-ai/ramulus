@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { LibraryKind } from "./library.ts";
-import { Agent, AgentAuthOverride, ExecutorId, Id, PermissionMode, RuntimeModel } from "./model.ts";
+import { Agent, AgentAuthOverride, EffortDelivery, ExecutorId, Id, PermissionMode, RuntimeModel } from "./model.ts";
 import { AgentAdoptionSummary } from "./skills.ts";
 import { BuiltinSkillsPolicy } from "./skills-meta.ts";
 
@@ -98,7 +98,13 @@ export const SessionConfig = z.object({
   version: z.string(),
   busy: z.boolean(),
   observedTurn: z
-    .object({ id: Id, executor: ExecutorId.nullable(), active: z.boolean(), model: RuntimeModel.nullable() })
+    .object({
+      id: Id,
+      executor: ExecutorId.nullable(),
+      active: z.boolean(),
+      model: RuntimeModel.nullable(),
+      effortDelivery: EffortDelivery.optional(),
+    })
     .nullable()
     .optional(),
   pendingSwitch: z

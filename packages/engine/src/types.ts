@@ -2,7 +2,7 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { CodemodeStoreWrites } from "@earendil-works/pi-codemode";
 import type { DiscoveryNamespace } from "@earendil-works/pi-codemode/discovery";
-import type { AgentErrorCode, AuthSource, GenuiPublishInput, GenuiSurfaceMeta } from "@ramulus/core";
+import type { AgentErrorCode, AuthSource, EffortDelivery, GenuiPublishInput, GenuiSurfaceMeta } from "@ramulus/core";
 
 export type EngineProviderKind = "anthropic" | "openai-compatible" | "gemini";
 
@@ -191,6 +191,7 @@ interface ResponseReasoning {
 }
 
 export interface StreamTurnResult {
+  effortDelivery?: EffortDelivery;
   text: string;
   reasoning: string;
   reasoningSignature?: string | undefined;

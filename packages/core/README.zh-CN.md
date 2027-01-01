@@ -268,6 +268,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 
 原生锚点、导入历史、会话回合及伙伴回合的可选字段 `runtimeModel` 记录观测到的运行模型和推理强度。客户端将其与模型选择分开，缺少运行信息时显示未知。
 
+适配器可通过 `AgentSession.effortSetting()` 提供发送时的设置。回合的 `effortDelivery` 包含请求档位 `requested`、下发档位 `sent` 和原生端回读值 `reported`（如有）。`sent` 为 null 表示没有覆盖默认值。可选的 `update` 记录后续步骤最近一次已确认的调整。实时调整成功但档位有差异时，适配器可返回 `EffortAdjustment`。旧会话和旧回合可以缺少这些字段。
+
 可选的 `Agent.nativeTasks` 快照和适配器事件 `tasks.updated` 通过原生会话、任务 ID 和可选的工具调用 ID 标识后台任务，不包含命令文本或输出。空列表会清除快照。
 
 `Agent.nativeGoal` 保存当前原生会话最近一次确认的目标。可选的 `goals` 能力要求适配器实现 `AgentSession.updateGoal` 并发送 `goal.updated` 事件。仅有斜杠命令不足以声明该能力。对话记录中的 `note` 可携带可选的 `goalEvent` 字段，取值为 `started`、`paused` 或 `resumed`。旧版客户端仍可显示记录的文本。
