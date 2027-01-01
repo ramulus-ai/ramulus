@@ -49,6 +49,7 @@ import type {
   PeerHostSummary,
   Project,
   Receipt,
+  SkillActivityItem,
   SlashCommandsStreamEvent,
   SoftwareStreamEvent,
   Spec,
@@ -448,6 +449,7 @@ export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords,
   saveTurn(turn: Turn): void;
   item(id: string): Item | null;
   items(agentId: string): Item[];
+  skillCandidates(agentId: string): (SkillActivityItem & { turn: number })[];
   delegationItem(agentId: string, assignmentId: string): Extract<Item, { kind: "delegation" }> | null;
   crossQuestionItem(agentId: string, questionId: string): Extract<Item, { kind: "cross_question" }> | null;
   maxItemOrder(agentId: string, turnId: string): number;

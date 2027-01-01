@@ -1125,7 +1125,7 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
     }
   });
 
-  it("renders Right Inspector scenario + L0 tokens, collapsible ramulus-env built-ins, peer access, and built-in skills in Library", async () => {
+  it("shows inspector guidance and peer access, expands session skills and opens a built-in guide in Library", async () => {
     const client = createFixtureClient({ latencyMs: 0, script: false });
     const store = createHostStore(client);
     try {
@@ -1157,8 +1157,8 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
           expect(within(rightSidebar).getByText("环境与能力")).toBeTruthy();
           expect(within(rightSidebar).getByText("编排")).toBeTruthy();
           expect(within(rightSidebar).getByText("约 248 tokens")).toBeTruthy();
-          expect(within(rightSidebar).getByText("release-checklist")).toBeTruthy();
-          expect(within(rightSidebar).getByRole("button", { name: /内置环境能力\s*\d+/ })).toBeTruthy();
+          expect(within(rightSidebar).getByText("使用记录不可用")).toBeTruthy();
+          expect(within(rightSidebar).getByText(/已注入 \d+/)).toBeTruthy();
           const peers = within(rightSidebar).getByText("跨主机派发 · 2");
           expect(peers.closest(".struct-runtime-card")).toBeTruthy();
           expect(within(rightSidebar).queryByText("访问权限与配额")).toBeNull();
@@ -1166,16 +1166,19 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
         { timeout: 10_000 },
       );
 
-      // Built-in skills start collapsed; expanding reveals clickable built-in skill pills
-      expect(within(rightSidebar).queryByRole("button", { name: "ramulus-genui" })).toBeNull();
-      const routerBtn = within(rightSidebar).getByRole("button", { name: /内置环境能力\s*\d+/ });
-      fireEvent.click(routerBtn);
-      expect(routerBtn.getAttribute("aria-expanded")).toBe("true");
-      const genuiBtn = within(rightSidebar).getByRole("button", { name: "ramulus-genui" });
-      expect(genuiBtn).toBeTruthy();
-      expect(within(rightSidebar).getByRole("button", { name: "ramulus-core" })).toBeTruthy();
+      // A legacy Host supplies the adopted catalog without activity records.
+      const sidebar = within(rightSidebar);
+      const toggle = sidebar.getByRole("button", { name: /全部技能\s*\d+/ });
+      expect(toggle.getAttribute("aria-expanded")).toBe("false");
+      expect(sidebar.queryByText("release-checklist")).toBeNull();
+      expect(sidebar.queryByText("ramulus-genui")).toBeNull();
+      fireEvent.click(toggle);
+      expect(toggle.getAttribute("aria-expanded")).toBe("true");
+      expect(await sidebar.findByRole("button", { name: /release-checklist.*资源库/ })).toBeTruthy();
+      const genuiBtn = sidebar.getByRole("button", { name: /ramulus-genui.*内置/ });
+      expect(sidebar.getByRole("button", { name: /ramulus-core.*内置/ })).toBeTruthy();
 
-      // Click a built-in skill pill -> inspect dialog -> "在资源库中查看" jumps directly to Library › Skills
+      // The detail dialog links directly to Library › Skills.
       fireEvent.click(genuiBtn);
       const openInLibBtn = await screen.findByRole("button", { name: "在资源库中查看" }, { timeout: 10_000 });
       fireEvent.click(openInLibBtn);

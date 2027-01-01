@@ -95,6 +95,7 @@ import {
   type Spec,
   type StreamDelta,
   type StreamProfile,
+  skillSignals,
   type TerminalInfo,
   type Turn,
   type UsageExecutorQuota,
@@ -5161,6 +5162,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         break;
       }
       case "item.upserted": {
+        if (skillSignals(e.item).length) invalidateResource(`agentContext:${e.item.agentId}`, { exact: true });
         if (e.item.kind === "note" || e.item.kind === "carried_context") {
           invalidateResource(`agentContextDetail:${e.item.agentId}`, { exact: true });
         }
@@ -5279,6 +5281,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         }
         break;
       case "item.removed":
+        invalidateResource(`agentContext:${e.agentId}`, { exact: true });
         invalidateResource(`agentContextDetail:${e.agentId}`, { exact: true });
         break;
       case "turn.upserted":

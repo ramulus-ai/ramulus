@@ -68,6 +68,7 @@ import {
   type Project,
   projectAgentPendingPreview,
   type Receipt,
+  type SkillActivityItem,
   type SlashCommandsStreamEvent,
   type SoftwareStreamEvent,
   type Spec,
@@ -3279,6 +3280,20 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
       "items",
     );
   }
+  /** Only the inspector reads this projection. Keep large outputs and unrelated messages out of JS. */
+  skillCandidates(agentId: string): (SkillActivityItem & { turn: number })[] {
+    const rows = this.db
+      .stmt<[string], DataRow>(
+        `SELECT json_set(json_remove(i.data, '$.text', '$.attachments', '$.output', '$.diffs'), '$.turn', t.idx) AS data
+       FROM items i JOIN turns t ON t.id = i.turn_id AND t.agent_id = i.agent_id
+       WHERE i.agent_id = ? AND (i.kind = 'user_message' OR (i.kind = 'tool_call' AND i.status = 'completed'))
+         AND i.data LIKE '%skill%'
+       ORDER BY t.idx DESC, json_extract(i.data, '$.order') DESC`,
+      )
+      .all(agentId);
+    return this.parseRows<SkillActivityItem & { turn: number }>(rows, "items");
+  }
+
   delegationItem(agentId: string, assignmentId: string): Extract<Item, { kind: "delegation" }> | null {
     const row = this.db
       .stmt<[string, string], DataRow>(

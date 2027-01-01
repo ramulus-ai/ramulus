@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+`AgentContextView.skillActivity` 为可选字段。每条记录按技能、轮次和操作汇总，区分用户明确指定、成功读取指南和成功调用。没有记录不代表没有使用。
+
 [工作台扩展](src/plugins/extensions.ts)定义标签页、主题和模型提供商的静态字段。虚拟创作 SDK 和安装契约沿用同一组字段，受限构建拒绝这三种扩展。
 
 创作 SDK 还为发现提供有界的 `meta.description`、动作说明和静态示例。根目录可选的 `SKILL.md` 是绑定源码摘要的不可信参考数据，不会进入 Guest 编译图。Host 只通过显式指南查询返回它。

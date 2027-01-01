@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+The inspector reuses the session slash command catalog and invalidates the Agent context when Skill evidence arrives. The optional `agentSkill` read routes to the Agent’s own Host and fetches the adopted guide on demand.
+
 The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported by the distribution channel. Read tab, theme and provider metadata from the current installation projection. Treat missing fields as unavailable.
 
 The first capabilities, installation list or Agent tool read may wait for the Host to check script isolation. These reads default to 60 seconds per attempt on unrestricted clients without device credentials. An explicit `requestTimeoutMs` takes precedence. Cancellation, command deadlines and execution limits are unchanged.

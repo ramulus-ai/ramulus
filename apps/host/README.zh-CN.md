@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+操作者通过 `GET /api/agents/:id/context` 获取该 Agent 各轮已保存消息和成功工具调用中的技能记录。汇总结果不含原始参数、路径或输出。仅操作者可访问的 `GET /api/agents/:id/skills/:name` 按名称读取当前账号已采纳的技能正文，不打开原生文件。
+
 支持脚本的 Host 在[插件目录](src/application/plugins/catalog.ts)中声明 `workbench-extensions`。`providers` 连接器增加 `provider-reviews`。[模型审查适配器](src/plugins/engine-review.ts)在发现模型和发送请求前检查当前安装和凭据库绑定。
 
 Ramulus 插件在 Nightly、开发构建和私有预览版中以实验功能提供。稳定版和 Beta 版关闭插件发现、读取接口、事件订阅、命令和任务自动恢复。更换客户端或启动环境无法开启这些功能。所有渠道的资源库都保留原有的 Agent 原生插件包管理。

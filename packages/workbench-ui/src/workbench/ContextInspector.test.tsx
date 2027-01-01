@@ -1,5 +1,5 @@
 import { createHostStore } from "@ramulus/client";
-import type { AgentContextDetail } from "@ramulus/core";
+import { type AgentContextDetail, EXECUTOR_DISPLAY_ORDER, type SlashCommandCatalog } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -17,6 +17,7 @@ import { ContextRing } from "./ContextRing.tsx";
 import { agentKey, contextKey, fileKey } from "./keys.ts";
 import { ContextInspector as ContextInspectorSurface } from "./lazy-surfaces.ts";
 import { consumeConversationJump } from "./model/conversation-jump.ts";
+import { SessionSkills, sessionSkills } from "./SessionSkills.tsx";
 
 afterEach(() => {
   cleanup();
@@ -74,6 +75,89 @@ function makeHarness(opts?: {
 
   return { host, i18n, ui, openTab, go, ShellHarness, startReady };
 }
+
+describe("Inspector session skills", () => {
+  it("merges the same protocol across every executor without promoting commands or requests to uses", async () => {
+    const client = createFixtureClient({ script: false });
+    const context = await client.agentContext!("a-wiki");
+    const name = context.adoption!.skills[0]!.name;
+    context.skillActivity = [
+      { name, kind: "requested", turn: 6, count: 1 },
+      { name: "past-guide", kind: "read", turn: 5, count: 1 },
+      { name, kind: "invoked", turn: 3, count: 2 },
+      { name: "requested-guide", kind: "requested", turn: 1, count: 1 },
+    ];
+    for (const executor of [...EXECUTOR_DISPLAY_ORDER, "custom-acp"]) {
+      const catalog: SlashCommandCatalog = {
+        executor,
+        agentId: context.agentId,
+        workspaceId: context.workspaceId,
+        origin: "live_session",
+        probedAt: 1,
+        commands: [name, "my-skill", "goal"].map((n, i) => ({
+          id: n,
+          name: n,
+          description: n,
+          source: i === 2 ? "agent_builtin" : "agent_skill",
+          execution: "prompt",
+          behavior: "insert_chip",
+        })),
+      };
+      const result = sessionSkills(context, catalog);
+      expect(result.used).toBe(2);
+      expect(result.extra).toBe(1);
+      const inventory = sessionSkills(context, {
+        ...catalog,
+        discoveredSkills: [
+          { name: "my-skill", nativePath: null, scope: null, enabled: true },
+          { name: "private-disabled", nativePath: null, scope: null, enabled: false },
+          { name: "native-only", nativePath: null, scope: null, enabled: true },
+        ],
+      });
+      expect(inventory.extra).toBe(2);
+      expect(inventory.others.find((r) => r.name === "native-only")?.source).toBe("native");
+      expect(result.primary.map((r) => r.name)).toEqual(["past-guide", name, "requested-guide"]);
+      expect(result.primary[1]?.lastUse?.turn).toBe(3);
+      expect(result.primary[1]?.adopted?.name).toBe(name);
+      expect(result.others.find((r) => r.name === "my-skill")?.source).toBe("native");
+      expect(sessionSkills({ adoption: null }, { ...catalog, origin: "workspace_probe" }).others[0]?.source).toBe(
+        "workspace",
+      );
+    }
+  });
+  it("shows evidence above the fold, opens a snapshot and filters remaining skills", async () => {
+    const { host, ShellHarness, startReady } = makeHarness();
+    await startReady();
+    try {
+      const agent = host.getState().agents.find((a) => a.id === "a-wiki")!;
+      const context = await host.client.agentContext!(agent.id);
+      const name = context.adoption!.skills[0]!.name;
+      context.skillActivity = [{ name, kind: "read", turn: 4, count: 2 }];
+      host.client.agentSkill = vi.fn(async () => ({ text: "Frozen guide" }));
+      render(
+        <ShellHarness>
+          <SessionSkills agent={agent} context={context} visible />
+        </ShellHarness>,
+      );
+      expect(screen.getByText("1 used")).toBeTruthy();
+      expect(screen.getByText("Read")).toBeTruthy();
+      expect(host.client.agentSkill).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByText(name));
+      expect(await screen.findByText("Frozen guide")).toBeTruthy();
+      expect(screen.getByText("Read × 2")).toBeTruthy();
+      expect(host.client.agentSkill).toHaveBeenCalledTimes(1);
+      fireEvent.click(document.querySelector(".session-skill-detail .btn.primary")!);
+      fireEvent.click(screen.getByRole("button", { name: /Other skills/ }));
+      const search = await screen.findByRole("searchbox");
+      fireEvent.change(search, { target: { value: "no-such-skill" } });
+      expect(screen.getByText(/Nothing matches/)).toBeTruthy();
+      fireEvent.change(search, { target: { value: "" } });
+      expect(screen.getByText(context.adoption!.skills[1]!.name)).toBeTruthy();
+    } finally {
+      host.stop();
+    }
+  });
+});
 
 describe("L1 + L2 Split-pane ContextInspector & one-click entry points", () => {
   it("renders L1 occupancy, drift banner, L2 rules/capabilities/trajectory/consumers, and wires click-to-open & click-to-jump", async () => {

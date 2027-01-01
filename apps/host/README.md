@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+The operator view of `GET /api/agents/:id/context` summarizes Skill activity from persisted messages and successful tool calls across the Agent’s turns. It excludes raw arguments, paths and output. The operator-only `GET /api/agents/:id/skills/:name` reads the selected account’s adopted guide by name without opening native files.
+
 The [plugin catalog](src/application/plugins/catalog.ts) advertises `workbench-extensions` for script-capable Hosts. The `providers` connector adds `provider-reviews`. The [review adapter](src/plugins/engine-review.ts) checks the active installation and Vault binding before discovery and sending.
 
 Ramulus plugins are experimental in Nightly, development and private preview builds. Stable and Beta omit plugin discovery, read APIs, event subscriptions, commands and automatic task recovery. A different client or launch environment cannot enable them. Library still manages native Agent bundles on all channels.
