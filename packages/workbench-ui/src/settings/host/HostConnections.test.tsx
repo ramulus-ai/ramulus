@@ -334,34 +334,6 @@ describe("formatPublicKeyFingerprint", () => {
 });
 
 describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () => {
-  it("gives an empty Remote Hosts section a clear next step", async () => {
-    const platform: WorkbenchPlatform = {
-      ...webPlatform(),
-      kind: "desktop",
-      remoteHosts: {
-        inspect: vi.fn(),
-        pair: vi.fn(),
-        pending: () => null,
-        pendingRotation: () => null,
-        resume: vi.fn(),
-        discardPending: vi.fn(),
-        rotate: vi.fn(),
-      },
-    };
-    const { container } = render(
-      <Harness directory={makeDirectory()} platform={platform} sources={[]}>
-        <HostConnections active={undefined} sources={[]} select={vi.fn()} />
-      </Harness>,
-    );
-
-    const empty = container.querySelector(".host-empty-state");
-    expect(empty).toBeTruthy();
-    expect(empty?.textContent).toContain("No remote Hosts added");
-    expect(empty?.textContent).toContain("Connect other computers or servers to this Workbench");
-    expect(container.querySelector(".host-empty-state-mark .i")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Connect remote Host" })).toBeTruthy();
-  });
-
   it("labels direct application traffic separately from the standby Relay and offers a per-Host opt-out", async () => {
     const source = makeSource({
       key: "desk",

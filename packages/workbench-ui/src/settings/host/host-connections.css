@@ -11,12 +11,6 @@
   justify-content: flex-end;
 }
 
-.host-connect-cta {
-  min-height: 40px;
-  padding-inline: 14px;
-  font-size: var(--text-control);
-}
-
 .host-hidden-input {
   position: absolute;
   width: 1px;
@@ -2609,112 +2603,14 @@
   cursor: default;
 }
 
-.host-empty-state {
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 12px;
-  min-height: 182px;
-  padding: 30px 22px 34px;
-  text-align: center;
-}
-
-.host-empty-state-mark {
-  position: relative;
-  display: inline-grid;
-  place-items: center;
-  width: 52px;
-  height: 52px;
-  border-radius: var(--radius-round);
-  border: 1px solid color-mix(in oklab, var(--brand-accent) 24%, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 11%, var(--raised));
-  color: var(--brand-accent);
-  box-shadow: 0 8px 20px -14px color-mix(in oklab, var(--brand-accent) 70%, transparent);
-}
-
-.host-empty-state-mark::before {
-  content: "";
-  position: absolute;
-  inset: -9px;
-  border: 1px solid color-mix(in oklab, var(--brand-accent) 13%, transparent);
-  border-radius: var(--radius-round);
-  pointer-events: none;
-}
-
-.host-empty-state-copy {
-  display: grid;
-  justify-items: center;
-  gap: 5px;
-  max-width: 46ch;
-}
-
-.host-empty-state-copy > strong {
-  color: var(--text);
-  font-size: var(--text-control);
-  font-weight: 600;
-  line-height: 1.35;
-}
-
-.host-empty-state-copy > span {
-  color: var(--secondary);
-  font-size: var(--text-caption);
-  line-height: 1.5;
-  text-wrap: balance;
-}
-
 .host-fleet-foot {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 12px;
-  padding: 12px 16px 14px;
+  gap: 8px;
+  padding: 10px 14px 12px;
   border-top: 1px solid var(--hairline, var(--border));
-  background: color-mix(in oklab, var(--brand-accent) 3%, transparent);
-}
-
-.host-fleet-foot-copy {
-  display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  flex: 1 1 280px;
-  min-width: 0;
-}
-
-.host-fleet-foot-icon {
-  display: inline-grid;
-  place-items: center;
-  width: 30px;
-  height: 30px;
-  flex: none;
-  border-radius: var(--radius-round);
-  background: color-mix(in oklab, var(--brand-accent) 12%, var(--inset));
-  color: var(--brand-accent);
-}
-
-.host-fleet-foot-body {
-  display: grid;
-  gap: 2px;
-  min-width: 0;
-}
-
-.host-fleet-foot-body > b {
-  color: var(--text);
-  font-size: var(--text-caption);
-  font-weight: 600;
-  line-height: 1.35;
-}
-
-.host-fleet-foot-body > .set-sub {
-  margin-top: 0;
-  line-height: 1.45;
-  text-wrap: balance;
-}
-
-.host-fleet-foot > .btn {
-  flex: none;
-  align-self: center;
-  min-height: 36px;
 }
 
 .host-adaptive-aside {
@@ -2835,25 +2731,6 @@
 }
 
 @media (max-width: 560px) {
-  .host-connect-cta {
-    min-height: 40px;
-    padding-inline: 12px;
-  }
-
-  .host-empty-state {
-    min-height: 166px;
-    padding: 26px 18px 30px;
-  }
-
-  .host-fleet-foot {
-    gap: 10px;
-  }
-
-  .host-fleet-foot > .btn {
-    width: 100%;
-    justify-content: center;
-  }
-
   .host-quick-grid,
   .host-confirm-names {
     grid-template-columns: 1fr;
