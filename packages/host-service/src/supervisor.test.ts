@@ -160,28 +160,24 @@ it("reaps a managed Host that stalls in process.exit after recording a clean clo
     RAMULUS_HOST_URL: `http://127.0.0.1:${endpoint.port}`,
     npm_node_execpath: process.execPath,
   });
-  const closing = join(home, "closing");
-
   try {
     const start = await control.review("start");
     await control.apply(start);
     await expect.poll(async () => (await control.operation(start.id))?.outcome, { timeout: 5000 }).toBe("complete");
-    const running = await control.status();
-    const hostPid = running.instance?.pid;
-    expect(hostPid).toBeTruthy();
+    const { instance } = await control.status();
+    if (!instance?.pid) throw new Error("Missing managed Host PID");
 
+    // Choose the stall before requesting shutdown. A file can exist before its writer has published the ID.
+    writeFileSync(join(home, "hang-after-closure"), instance.id);
     const stop = await control.review("stop");
     await control.apply(stop);
-    await expect.poll(() => existsSync(closing), { timeout: 5000 }).toBe(true);
-    writeFileSync(closing, "hang-after-closure");
-
+    await expect.poll(() => readClosure(home, instance)?.clean, { timeout: 5000 }).toBe(true);
     await expect.poll(async () => (await control.operation(stop.id))?.outcome, { timeout: 8000 }).toBe("complete");
-    if (hostPid) expect(processExists(hostPid)).toBe(false);
+    expect(processExists(instance.pid)).toBe(false);
     const stopped = await control.status();
     expect(stopped).toMatchObject({ state: "closed", startup: "suppressed", actions: ["start"] });
 
-    // And a 1-click Start immediately recovers cleanly!
-    rmSync(closing, { force: true });
+    // The marker applies only to the original instance.
     const restartStart = await control.review("start");
     await control.apply(restartStart);
     await expect

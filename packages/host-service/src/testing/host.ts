@@ -116,16 +116,18 @@ let closing = false;
 async function close(home: string, id: string) {
   if (closing) return;
   closing = true;
-  writeFileSync(join(home, "closing"), id);
-  // The test opens this gate after confirming supervisor exit.
-  while (readFileSync(join(home, "closing"), "utf8") === id) await delay(30);
-  const mode = readFileSync(join(home, "closing"), "utf8").trim();
+  const stallAfterClosure = targetsThisInstance("hang-after-closure");
+  if (!stallAfterClosure) {
+    writeFileSync(join(home, "closing"), id);
+    // Recovery tests release this gate after observing the shutdown request.
+    while (readFileSync(join(home, "closing"), "utf8") === id) await delay(30);
+  }
   await new Promise<void>((resolve) => {
     server.close(() => resolve());
     server.closeAllConnections();
   });
   recordManagedClosure(home, id, true);
-  if (mode === "hang-after-closure") {
+  if (stallAfterClosure) {
     // Simulates Node's process.exit() stalling in libuv threadpool cleanup after clean resource closure.
     setInterval(() => {}, 1000);
     return;
