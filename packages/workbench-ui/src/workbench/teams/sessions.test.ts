@@ -61,6 +61,9 @@ it("shares one stream across tabs, keeps drafts during a reconnect and clears th
   const first = row().session!;
   first.drafts.setState({ draft: { text: "private" } });
   first.paths.set("ref", "private.md");
+  first.refs.set("private.md", "ref");
+  first.lastDraft.set("w", "draft");
+  first.selections.setState({ w: { model: "example" } });
   snapshot.mockRejectedValueOnce(new Error("offline"));
   await vi.advanceTimersByTimeAsync(100);
   expect(row().offline).toBe(true);
@@ -68,10 +71,17 @@ it("shares one stream across tabs, keeps drafts during a reconnect and clears th
   await vi.advanceTimersByTimeAsync(3000);
   expect(snapshot).toHaveBeenLastCalledWith("1");
   expect(row().session?.drafts).toBe(first.drafts);
+  expect(first.drafts.getState().draft?.text).toBe("private");
   snapshot.mockResolvedValueOnce({ ...view, level: "read" });
   await vi.advanceTimersByTimeAsync(100);
   expect(row().session?.drafts.getState()).toEqual({});
   expect(row().session?.paths.size).toBe(0);
+  expect(first.lifetime.signal.aborted).toBe(true);
+  expect(first.drafts.getState()).toEqual({});
+  expect(first.selections.getState()).toEqual({});
+  expect(first.lastDraft.size).toBe(0);
+  expect(first.paths.size).toBe(0);
+  expect(first.refs.size).toBe(0);
   snapshot.mockRejectedValueOnce(new HostRequestError(403, "team_denied", "denied"));
   await vi.advanceTimersByTimeAsync(100);
   expect(row().session).toBeUndefined();

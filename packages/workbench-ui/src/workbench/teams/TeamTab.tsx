@@ -258,8 +258,10 @@ function TeamSessionView({
       return { busy, error, unknown, opening };
     }),
   );
-  const change = (patch: Partial<Draft>) =>
+  const change = (patch: Partial<Draft>) => {
+    if (session.lifetime.signal.aborted) return;
     drafts.setState((s) => ({ [tabKey]: { ...(s[tabKey] ?? empty), ...patch } }));
+  };
   const active = thread?.turns.find((turn) => turn.status === "running" || turn.status === "stopping");
   const stoppable = active?.startedByMemberId === view.memberId ? active : null;
   const queued = !!active || thread?.turns.some((turn) => turn.status === "queued");
@@ -375,6 +377,7 @@ function TeamSessionView({
       if (!item) api.replaceKey(tabKey, teamTab(id, workspace, result.threadId));
       return null;
     } catch (error) {
+      if (!currentTeamGrant(api, id, session)) return null;
       const uncertain = error instanceof HostRequestError && error.code === "team_unknown";
       change({
         busy: false,

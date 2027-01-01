@@ -64,6 +64,13 @@ function releaseSession(session: TeamSession | undefined) {
   session.lifetime.abort();
   for (const key of session.paths.keys()) clearFileSession(key);
   for (const draft of Object.values(session.drafts.getState())) revokeDraftMaterialUrls(draft.materials);
+  // An in-flight command or a menu can still hold the retired grant.
+  session.drafts.setState({}, true);
+  session.selections.setState({}, true);
+  session.lastDraft.clear();
+  session.paths.clear();
+  session.refs.clear();
+  session.diffs.clear();
   session.uploads.clear();
   mediaUrlPool.purgeScope(session.mediaScope);
   session.resources.clear();
@@ -228,7 +235,9 @@ export function currentTeamGrant(api: ShellApi, id: string, session: TeamSession
   const live = teamDirectoryFor(api)
     .store.getState()
     .find((row) => row.id === id)?.session;
-  return live?.drafts === session.drafts && live.view.expiresAt > Date.now() ? live : undefined;
+  return !session.lifetime.signal.aborted && live?.drafts === session.drafts && live.view.expiresAt > Date.now()
+    ? live
+    : undefined;
 }
 
 export function writableTeamDraft(api: ShellApi, key: string, session: TeamSession) {

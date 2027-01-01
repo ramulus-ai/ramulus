@@ -547,6 +547,23 @@ it("leaves personal drafts, attachments and preferences intact when a shared sen
   expect(ui.getState().draftMaterials[target]?.[0]).toMatchObject({ content: "Private text" });
 });
 
+it("ignores a late failure after retiring a shared draft", async () => {
+  const { api, session, connection } = renderWorkspace("one", "collaborate");
+  let fail!: (error: Error) => void;
+  vi.mocked(connection.command).mockReturnValueOnce(
+    new Promise((_, reject) => {
+      fail = reject;
+    }),
+  );
+  writeDraft(screen.getByRole("textbox"), "Do not restore");
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  expect(session.drafts.getState()[active]?.busy).toBe(true);
+  act(() => teamDirectoryFor(api).store.setState([], true));
+  await act(async () => fail(new HostRequestError(500, "team_unknown", "unknown")));
+  expect(session.drafts.getState()[active]?.unknown).toBeUndefined();
+  expect(api.ui.getState().drafts).toEqual({});
+});
+
 it("collapses a long paste and sends its contents once without an upload or a personal draft", async () => {
   const { api, session, connection } = renderWorkspace("one", "collaborate");
   const code = Array.from({ length: 30 }, (_, i) => `const value_${i} = compute({ idx: ${i} });`).join("\n");
