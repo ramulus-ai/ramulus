@@ -32,7 +32,7 @@ import {
 import { scheduleKey } from "../destinations/plan-time.ts";
 import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon, type IconName } from "../icons.tsx";
+import { Icon, type IconName, InlineFileIcon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { keyType } from "../shell/api.ts";
@@ -2118,8 +2118,14 @@ function CompanionFilesView({
                       <PanelRow
                         key={art.artifactId}
                         tabKey={art.sourceRelPath ? fileKey(wsId, art.sourceRelPath) : undefined}
-                        icon={companionArtifactIcon(classifyCompanionArtifactPreview(art))}
-                        iconTone="brand"
+                        icon={
+                          <span className="companion-orow-ic" data-tone="brand" aria-hidden="true">
+                            <InlineFileIcon
+                              path={art.name}
+                              fallback={companionArtifactIcon(classifyCompanionArtifactPreview(art))}
+                            />
+                          </span>
+                        }
                         title={art.name}
                         subtitle={[formatImageBytes(art.sizeBytes), formatShortWhen(art.createdAt, locale)]
                           .filter(Boolean)

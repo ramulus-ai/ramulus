@@ -8,7 +8,7 @@ import { Decoration } from "@tiptap/pm/view";
 import { createRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
-import { Markdown } from "../markdown.tsx";
+import { extractCleanTextFromRange, Markdown } from "../markdown.tsx";
 import { ComposerEditor, type ComposerEditorHandle } from "./ComposerEditor.tsx";
 import {
   buildDocContentFromTextAndTokens,
@@ -281,6 +281,29 @@ describe("UserMessageContent — structured prompt rendering, HTML safety, menti
     expect(chip).not.toBeNull();
     fireEvent.click(chip!);
     expect(onOpenFile).toHaveBeenCalledWith("src/app.ts");
+  });
+
+  it("keeps compact previews passive and copies an individual URI or a linked passage", () => {
+    const file = "ramulus://file/w-main/src/App.tsx#L18-L24";
+    const text = `**请看** [代码](${file})，ramulus://agent/a-demo 和 \`ramulus://agent/a-literal\` @lib/run.py`;
+    const { container } = render(
+      <CompactInlineText text={text} mentions={[{ kind: "file", ref: "lib/run.py", label: "run.py" }]} />,
+    );
+    const chip = container.querySelector(".is-file[data-ramulus-href]")!;
+    expect(container.querySelector("a, button")).toBeNull();
+    expect(container.querySelector("strong")?.textContent).toBe("请看");
+    expect(container.querySelector("code")?.textContent).toBe("ramulus://agent/a-literal");
+    expect(container.querySelectorAll("[data-ramulus-href]")).toHaveLength(2);
+    expect(container.querySelector("[data-mention-token] .rm-ficon")).toBeTruthy();
+    expect(chip.textContent).toBe("代码");
+    const range = document.createRange();
+    range.selectNodeContents(chip.querySelector(".im-lbl")!);
+    expect(extractCleanTextFromRange(range)).toBe(file);
+    range.selectNodeContents(container);
+    const copied = extractCleanTextFromRange(range);
+    expect(copied).toContain(`[代码](${file})，`);
+    expect(copied).toContain("ramulus://agent/a-demo");
+    expect(copied).toContain("@lib/run.py");
   });
 
   it("formats compact single-line previews cleanly for QueueDock", () => {

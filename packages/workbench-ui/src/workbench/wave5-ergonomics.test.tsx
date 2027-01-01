@@ -1517,7 +1517,7 @@ describe("Conversation export and HTML artifacts", () => {
       await waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
       const menu = document.querySelector<HTMLElement>('[role="menu"]')!;
       expect(within(menu).getByRole("menuitem", { name: "复制 Agent ID" })).toBeTruthy();
-      expect(within(menu).getByRole("menuitem", { name: "复制 ramulus:// URI" })).toBeTruthy();
+      expect(within(menu).getByRole("menuitem", { name: "复制链接" })).toBeTruthy();
       const exportItem = within(menu).getByRole("menuitem", { name: "导出对话" });
       fireEvent.click(exportItem);
       expect(within(menu).getByText("Markdown (.md)")).toBeTruthy();
@@ -1539,7 +1539,7 @@ describe("Conversation export and HTML artifacts", () => {
       await waitFor(() => expect(document.querySelector('[role="menu"]')).not.toBeNull());
       const sbMenu = document.querySelector<HTMLElement>('[role="menu"]')!;
       expect(within(sbMenu).getByRole("menuitem", { name: "复制 Agent ID" })).toBeTruthy();
-      expect(within(sbMenu).getByRole("menuitem", { name: "复制 ramulus:// URI" })).toBeTruthy();
+      expect(within(sbMenu).getByRole("menuitem", { name: "复制链接" })).toBeTruthy();
       expect(within(sbMenu).queryByRole("menuitem", { name: "复制原生会话 ID" })).toBeNull();
       expect(within(sbMenu).queryByRole("menuitem", { name: /^带入当前对话/ })).toBeNull();
       expect(within(sbMenu).queryByRole("menuitem", { name: "停止" })).toBeNull();

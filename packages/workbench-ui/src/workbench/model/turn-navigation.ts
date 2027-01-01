@@ -1,5 +1,6 @@
 import { degradeRamulusMarkup, type Item, type ItemOf, type Turn } from "@ramulus/core";
 import { stripMarkdownLine } from "../../markdown-extensions.ts";
+import { preservePreviewLinks } from "../../model/ramulus-entities.ts";
 
 export interface TurnPreview {
   id: string;
@@ -11,12 +12,9 @@ export interface TurnPreview {
 }
 
 export function previewLines(text: string) {
-  return degradeRamulusMarkup(text.slice(0, 2048), "plain")
-    .split("\n")
-    .map(stripMarkdownLine)
-    .filter(Boolean)
-    .slice(0, 3)
-    .join("\n");
+  return preservePreviewLinks(text.slice(0, 2048), (raw) =>
+    degradeRamulusMarkup(raw, "plain").split("\n").map(stripMarkdownLine).filter(Boolean).slice(0, 3).join("\n"),
+  );
 }
 
 type PreviewSource = {

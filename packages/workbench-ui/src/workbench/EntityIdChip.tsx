@@ -5,11 +5,11 @@ import { useContext, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { ExecLogo, Icon } from "../icons.tsx";
 import { nativeReferenceUri, rememberReference } from "../model/entity-copy.ts";
+import { handleRenderedMarkdownCopy } from "../model/reference-clipboard.ts";
 import { copyClientText } from "../platform-io.ts";
 import { ShellContext } from "../shell/context.ts";
-import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { writeClipboardText } from "./actions.tsx";
-import { InlineTokenIcon, type InlineTokenIconKind } from "./inline-token-icons.tsx";
+import { type InlineTokenIconKind, InlineTokenMark } from "./inline-token-icons.tsx";
 
 export interface SessionIdBadgeProps {
   executor: string;
@@ -146,6 +146,7 @@ export interface EntityIdChipProps {
   label: string;
   badge?: string | undefined;
   rawId?: string | undefined;
+  href?: string | undefined;
   tooltip?: string | undefined;
   statusTone?: "run" | "ok" | "att" | "err" | "muted" | undefined;
   /** Optional executor ID; when provided, displays the executor logo instead of a generic token icon. */
@@ -162,6 +163,7 @@ export function EntityIdChip({
   label,
   badge,
   rawId,
+  href,
   tooltip,
   statusTone,
   executor,
@@ -175,14 +177,7 @@ export function EntityIdChip({
   const inner = (
     <>
       <span className="im-ico" aria-hidden="true">
-        {executor ? <ExecLogo executor={executor} /> : <InlineTokenIcon kind={icon} />}
-        {statusTone ? (
-          <span
-            ref={statusTone === "run" ? trackMotionVisibility : undefined}
-            className="im-status-dot"
-            data-tone={statusTone}
-          />
-        ) : null}
+        <InlineTokenMark icon={icon} rawId={rawId ?? label} executor={executor} statusTone={statusTone} />
       </span>
       <span className="im-lbl">{label}</span>
       {badge ? <span className="im-badge">{badge}</span> : null}
@@ -206,6 +201,8 @@ export function EntityIdChip({
         className={cls}
         title={tooltip ?? cleanRawId ?? label}
         data-ramulus-id={cleanRawId}
+        data-ramulus-href={href}
+        onCopy={href ? handleRenderedMarkdownCopy : undefined}
         onClick={onClick}
       >
         {inner}

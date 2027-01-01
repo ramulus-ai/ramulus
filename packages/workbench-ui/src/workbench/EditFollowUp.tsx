@@ -3,7 +3,7 @@ import type { AttachmentRef, CommandOf, ItemOf, Mention } from "@ramulus/core";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { runCommand, useConversationItem, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { FileIcon, Icon } from "../icons.tsx";
+import { FileIcon, Icon, InlineFileIcon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { useDeviceEnvironment } from "../shell/environment.ts";
 import { type DraftMaterial, revokeDraftMaterialUrls } from "../state/draft-store.ts";
@@ -15,6 +15,7 @@ import { DraftMaterials } from "./DraftMaterials.tsx";
 import { LazyComposerEditor as ComposerEditor, type ComposerEditorHandle } from "./LazyComposerEditor.tsx";
 import { composerGates } from "./model/composer.ts";
 import { sameMentionTokens } from "./model/mentions.ts";
+import { ReferenceText } from "./ReferenceText.tsx";
 import { InlineImage } from "./rich/InlineImage.tsx";
 import {
   buildAttachmentMediaPreviewRequest,
@@ -490,10 +491,12 @@ export function EditFollowUp({
             <>
               <div className="q-edit-latest">
                 <strong>{t("queue.currentText")}</strong>
-                <p>{latest.text}</p>
+                <p>
+                  <ReferenceText text={latest.text} />
+                </p>
                 {latest.attachments?.map((att) => (
                   <span key={att.id}>
-                    <Icon name="clip" cls="xs" /> <span className="ell">{att.name}</span>
+                    <InlineFileIcon path={att.name} /> <span className="ell">{att.name}</span>
                   </span>
                 ))}
               </div>

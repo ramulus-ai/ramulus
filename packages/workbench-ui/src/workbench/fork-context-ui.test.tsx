@@ -453,7 +453,7 @@ describe("Conversation end-to-end: 5-group context menu, Find-in-chat, pre-send 
 
     expect(within(blankMenu).getByText("查看详细上下文")).toBeTruthy();
     expect(within(blankMenu).getByText("复制上下文")).toBeTruthy();
-    for (const name of ["复制 Agent ID", "复制原生会话 ID", "复制 ramulus:// URI"]) {
+    for (const name of ["复制 Agent ID", "复制原生会话 ID", "复制链接"]) {
       expect(within(blankMenu).getByRole("menuitem", { name }).hasAttribute("aria-haspopup")).toBe(false);
     }
 
@@ -528,7 +528,7 @@ describe("Conversation end-to-end: 5-group context menu, Find-in-chat, pre-send 
     const msgMenu = document.querySelector<HTMLElement>('[role="menu"]')!;
     expect(within(msgMenu).getByText("复制此消息")).toBeTruthy();
     expect(within(msgMenu).getByText("复制 Agent ID")).toBeTruthy();
-    expect(within(msgMenu).getByText("复制 ramulus:// URI")).toBeTruthy();
+    expect(within(msgMenu).getByText("复制链接")).toBeTruthy();
     expect(within(msgMenu).getByText("复制原生会话 ID")).toBeTruthy();
     expect(within(msgMenu).getByText("复制截至此处上下文")).toBeTruthy();
     expect(within(msgMenu).getByRole("menuitem", { name: "对话操作" })).toBeTruthy();

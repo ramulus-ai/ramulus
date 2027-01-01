@@ -44,7 +44,7 @@ import {
 import { formatUserError } from "../errors.ts";
 import { useStreamingItem } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon, type IconName } from "../icons.tsx";
+import { Icon, type IconName, InlineFileIcon } from "../icons.tsx";
 import { type FileOpenTargetOptions, Markdown } from "../markdown.tsx";
 import { stripMarkdownLine } from "../markdown-extensions.ts";
 import { agentCopyItems } from "../model/entity-copy.ts";
@@ -944,17 +944,6 @@ function UserBubble({
                 <div className="message-material-chips">
                   {materialChips.map((att) => {
                     const mediaKind = attachmentPreviewKind(att);
-                    const iconName = att.selector
-                      ? "pin"
-                      : att.kind === "snippet"
-                        ? "code"
-                        : mediaKind === "video"
-                          ? "film"
-                          : mediaKind === "audio"
-                            ? "volume"
-                            : mediaKind === "pdf"
-                              ? "file"
-                              : "clip";
                     const downloadName = resolveDownloadFilename({
                       fileName: att.name,
                       sourcePath: att.sourcePath,
@@ -1111,7 +1100,13 @@ function UserBubble({
                             api.overlays.menu(ev.currentTarget, items, { point: { x: ev.clientX, y: ev.clientY } });
                           }}
                         >
-                          <Icon name={iconName} />
+                          {att.selector ? (
+                            <Icon name="pin" />
+                          ) : att.kind === "snippet" && !att.sourcePath ? (
+                            <Icon name="code" />
+                          ) : (
+                            <InlineFileIcon path={att.sourcePath || downloadName} />
+                          )}
                           <span className="ell">
                             {att.name}
                             {att.lineStart != null
@@ -1496,9 +1491,12 @@ const ToolLocations = memo(function ToolLocations({
               }
             }}
           >
-            <Icon name={target?.crossWorkspace && target.isSiblingWorktree ? "branch" : "file"} />
+            <InlineFileIcon path={target?.path ?? loc.path} />
             {target?.crossWorkspace && target.workspaceLabel ? (
-              <span className="wt-loc-chip">{target.workspaceLabel}</span>
+              <span className="wt-loc-chip">
+                {target.isSiblingWorktree ? <Icon name="branch" /> : null}
+                {target.workspaceLabel}
+              </span>
             ) : null}
             <span className="mono">
               {display}
