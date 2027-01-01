@@ -265,6 +265,13 @@ export type DesktopTrayAction =
   | { kind: "set-dnd"; preset: "off" | "30m" | "1h" | "2h" | "tomorrow" | "indefinite" }
   | { kind: "mark-all-read" };
 
+export interface DesktopUpdateReminder {
+  action: "later" | "skip";
+  channel: DesktopUpdateStatus["channel"];
+  version: string;
+  urgency: "normal" | "important";
+}
+
 export interface DesktopUpdateStatus {
   state: "idle" | "checking" | "available" | "downloading" | "downloaded" | "not_available" | "unsupported" | "error";
   currentVersion: string;
@@ -280,7 +287,9 @@ export interface DesktopUpdateStatus {
   installOnQuit?: boolean;
   message?: string | null;
   channel: "stable" | "beta" | "nightly";
-  urgency?: "normal" | "important";
+  urgency?: DesktopUpdateReminder["urgency"];
+  /** Only an explicit choice for this offer. A quiet or paused update has neither. */
+  reminder?: DesktopUpdateReminder["action"];
   releaseSummary?: string;
   /** Source SHA for the selected immutable Nightly update, when available. */
   availableBuildSha?: string;
@@ -350,6 +359,8 @@ export interface WorkbenchDesktopShellAdapter {
     check(): Promise<DesktopUpdateStatus>;
     download?(channel: DesktopUpdateStatus["channel"], version: string): Promise<DesktopUpdateStatus>;
     install(): Promise<boolean>;
+    setReminder?(request: DesktopUpdateReminder): Promise<DesktopUpdateStatus>;
+    /** Older Desktop builds only support skipping the current release. */
     dismiss?(): Promise<DesktopUpdateStatus>;
     onStatus(listener: (status: DesktopUpdateStatus) => void): () => void;
   };
@@ -604,6 +615,8 @@ export interface HostedWebRelease {
 
 export interface WebUpdateStatus {
   state: "idle" | "checking" | "current" | "checkFailed" | "ready" | "applying" | "applyFailed";
+  /** Identity from the waiting worker. Rebuilds can share a display version. */
+  buildId?: string;
   release?: {
     version: string;
     summary: string;
@@ -612,14 +625,17 @@ export interface WebUpdateStatus {
     revision?: string;
     hosted?: HostedWebRelease;
   };
+  /** Both Later and Skip hide the current notice. Only Skip persists across sessions. */
   deferred?: boolean;
+  skipped?: boolean;
 }
 
 export interface WebUpdates {
   getState(): WebUpdateStatus;
   subscribe(onChange: () => void): () => void;
   check(): void;
-  defer(): void;
+  defer(buildId?: string): boolean | void;
+  skip?(buildId: string): boolean;
   apply(canReload: () => boolean): void;
 }
 

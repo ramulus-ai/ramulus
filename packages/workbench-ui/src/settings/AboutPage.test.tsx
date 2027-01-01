@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
-import { type WorkbenchPlatform, webPlatform } from "../platform.ts";
+import { type WebUpdateStatus, type WorkbenchPlatform, webPlatform } from "../platform.ts";
 import { createShellApi, type ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
 import { hasMobileUpdateAttention, hasWebUpdateAttention, UpdateNotice } from "../shell/UpdateNotice.tsx";
@@ -210,6 +210,7 @@ describe("AboutPage official cross-links", () => {
     };
     const status = {
       state: "ready" as const,
+      buildId: "quiet-web",
       release: { version: hosted.version, summary: "Pending change", important: false, hosted },
     };
     const webUpdates = {
@@ -217,12 +218,14 @@ describe("AboutPage official cross-links", () => {
       subscribe: () => () => {},
       check: vi.fn(),
       defer: vi.fn(),
+      skip: vi.fn(),
       apply: vi.fn(),
     };
     render(<AboutHarness locale="zh-CN" platform={{ ...webPlatform(), openExternal, webRelease, webUpdates }} />);
     expect(screen.getByText("v2026.12.12.1")).toBeTruthy();
     expect(screen.getByText(/ · aaaaaaaa$/)).toBeTruthy();
     expect(screen.queryByRole("button", { name: translate(createI18n("zh-CN"), "updater.later") })).toBeNull();
+    expect(screen.queryByRole("button", { name: "跳过此版本" })).toBeNull();
     expect(screen.getByText("v2026.12.13.1")).toBeTruthy();
     expect(screen.getByText("新版本的改进")).toBeTruthy();
     const t = (key: "wb.viewChanges" | "about.changelogOpen") => translate(createI18n("zh-CN"), key);
@@ -273,6 +276,68 @@ describe("AboutPage official cross-links", () => {
     expect(details?.contains(screen.getByText("New shortcut"))).toBe(true);
     fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
     expect(webUpdates.apply).toHaveBeenCalledOnce();
+  });
+
+  it("lets a Web user pause, skip and manually refresh the same build in Settings", () => {
+    let status: WebUpdateStatus = {
+      state: "ready",
+      buildId: "new-shell",
+      release: { version: "1.2.3", summary: "Review changes", important: false },
+    };
+    const listeners = new Set<() => void>();
+    const choose = (skipped: boolean) => {
+      status = { ...status, deferred: true, skipped };
+      for (const listener of listeners) listener();
+      return true;
+    };
+    const webUpdates = {
+      getState: () => status,
+      subscribe: (listener: () => void) => {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      check: vi.fn(),
+      defer: vi.fn(() => choose(false)),
+      skip: vi.fn(() => choose(true)),
+      apply: vi.fn(),
+    };
+    render(<AboutHarness locale="en" platform={{ ...webPlatform(), webUpdates }} />);
+    fireEvent.click(screen.getByRole("button", { name: "Later" }));
+    expect(webUpdates.defer).toHaveBeenCalledWith("new-shell");
+    expect(screen.getByText("Reminders paused until you close this tab or window")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Later" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Skip this version" }));
+    expect(webUpdates.skip).toHaveBeenCalledWith("new-shell");
+    expect(screen.getByText("Reminders off for this release")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Skip this version" })).toBeNull();
+    expect(webUpdates.apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "Refresh now" }));
+    expect(webUpdates.apply).toHaveBeenCalledOnce();
+  });
+
+  it("keeps a floating Web update actionable if the browser cannot save the skip", () => {
+    const status = {
+      state: "ready" as const,
+      buildId: "first",
+      release: { version: "1.2.3", summary: "Review changes", important: true },
+    };
+    const webUpdates = {
+      getState: () => status,
+      subscribe: () => () => {},
+      check: vi.fn(),
+      defer: vi.fn(),
+      skip: vi.fn(() => false),
+      apply: vi.fn(),
+    };
+    render(<AboutHarness locale="zh-CN" floating platform={{ ...webPlatform(), webUpdates }} />);
+    fireEvent.click(screen.getByRole("button", { name: "跳过此版本" }));
+    expect(webUpdates.skip).toHaveBeenCalledWith("first");
+    expect(screen.getByText("未能保存提醒设置，请重试。")).toBeTruthy();
+    expect(screen.queryByText("已关闭此版本提醒")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "稍后" }));
+    expect(webUpdates.defer).toHaveBeenCalledWith("first");
+    expect(screen.getByText("关闭此标签页或窗口前不再提醒此版本")).toBeTruthy();
+    expect(webUpdates.apply).not.toHaveBeenCalled();
   });
 
   it("keeps a deferred release actionable and opens the notes for the waiting build", () => {
