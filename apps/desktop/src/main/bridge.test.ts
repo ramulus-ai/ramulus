@@ -1038,6 +1038,14 @@ describe("Desktop renderer bridge", () => {
       await expect(bridge.desktop.updater.check()).rejects.toThrow("untrusted sender");
       await expect(bridge.desktop.updater.download?.("stable", "1.0.0")).rejects.toThrow("untrusted sender");
       await expect(bridge.desktop.updater.install()).rejects.toThrow("untrusted sender");
+      await expect(
+        bridge.desktop.updater.setReminder?.({
+          channel: "stable",
+          version: "1.0.0",
+          urgency: "important",
+          action: "skip",
+        }),
+      ).rejects.toThrow("untrusted sender");
       await expect(bridge.desktop.updater.dismiss?.()).rejects.toThrow("untrusted sender");
       await expect(bridge.consumePendingDeepLinks()).rejects.toThrow("untrusted sender");
       native.win.setVibrancy.mockClear();

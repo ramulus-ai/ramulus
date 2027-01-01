@@ -107,6 +107,7 @@ async function flushMicrotasks() {
 describe("Web updates", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
     setOnline(true);
     setHidden(false);
     vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
@@ -116,6 +117,7 @@ describe("Web updates", () => {
     document.querySelector('meta[name="ramulus-shell"]')?.remove();
     setOnline(true);
     setHidden(false);
+    vi.unstubAllGlobals();
     vi.restoreAllMocks();
     vi.useRealTimers();
   });
@@ -130,6 +132,70 @@ describe("Web updates", () => {
     registration.waiting = worker("second");
     registration.dispatchEvent(new Event("updatefound"));
     await vi.waitFor(() => expect(updates.getState().deferred).toBe(false));
+  });
+
+  it("keeps Later through a reload but leaves the next tab session free to remind", async () => {
+    const first = await setup();
+    first.updates.defer();
+    expect(localStorage.length).toBe(0);
+    first.dispose();
+    const reloaded = await setup();
+    expect(reloaded.updates.getState()).toMatchObject({ deferred: true, skipped: false });
+    reloaded.dispose();
+    sessionStorage.clear();
+    const fresh = await setup();
+    expect(fresh.updates.getState()).toMatchObject({ deferred: false, skipped: false });
+  });
+
+  it("upgrades Later to a persistent skip, allows manual refresh and announces a new build of the same version", async () => {
+    const tab = await setup();
+    tab.updates.defer();
+    expect(tab.updates.skip?.("first")).toBe(true);
+    expect(tab.updates.getState()).toMatchObject({ skipped: true, deferred: true });
+    tab.dispose();
+    sessionStorage.clear();
+    const { updates, activate, reload } = await setup();
+    expect(updates.getState()).toMatchObject({ skipped: true, deferred: true });
+    expect(reload).not.toHaveBeenCalled();
+    updates.apply(() => true);
+    activate();
+    expect(reload).toHaveBeenCalledOnce();
+    const next = await setup(worker("second"));
+    expect(next.updates.getState()).toMatchObject({ skipped: false, deferred: false });
+  });
+
+  it("honors old Web dismissals and syncs a skip across tabs only for the displayed build", async () => {
+    const key = "ramulus.web.deferredUpdate";
+    localStorage.setItem(key, "old");
+    expect((await setup(worker("old"))).updates.getState().skipped).toBe(true);
+    const { updates } = await setup();
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: "other" }));
+    expect(updates.getState().deferred).toBe(false);
+    updates.defer();
+    window.dispatchEvent(new StorageEvent("storage", { key, newValue: "first" }));
+    expect(updates.getState()).toMatchObject({ skipped: true, deferred: true });
+  });
+
+  it("rejects stale or unidentified skips and leaves a failed save actionable", async () => {
+    const { updates } = await setup();
+    expect(updates.skip?.("second")).toBe(false);
+    expect(updates.defer("second")).toBe(false);
+    const setItem = vi.fn(() => {
+      throw new Error("Storage unavailable");
+    });
+    vi.stubGlobal("localStorage", { setItem });
+    vi.stubGlobal("sessionStorage", { setItem });
+    expect(updates.skip?.("first")).toBe(false);
+    expect(updates.getState()).toMatchObject({ deferred: false, skipped: false });
+    updates.defer();
+    expect(updates.getState()).toMatchObject({ deferred: true, skipped: false });
+    expect(setItem).toHaveBeenCalledTimes(2);
+    vi.unstubAllGlobals();
+    const unidentified = await setup(worker(""));
+    expect(unidentified.updates.skip?.("")).toBe(false);
+    unidentified.updates.defer();
+    expect(unidentified.updates.getState().deferred).toBe(true);
+    expect(localStorage.length).toBe(0);
   });
 
   it("reads hosted notes from the waiting worker without hiding an inconsistent important update", async () => {

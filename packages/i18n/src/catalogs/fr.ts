@@ -8184,6 +8184,9 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "updater.newVersion": "Nouvelle version",
   "updater.transferring": "Téléchargement",
   "updater.onQuit": "Installation à la fermeture de Ramulus.",
+  "updater.pausedInTab": "Rappels suspendus jusqu’à la fermeture de cet onglet ou de cette fenêtre",
+  "updater.pausedThisSession": "Rappels suspendus jusqu’au redémarrage de Ramulus",
+  "updater.reminderFailed": "Impossible d’enregistrer votre choix de rappel. Réessayez.",
   "updater.remindersOff": "Rappels désactivés pour cette version",
   "updater.collapse": "Réduire la notification",
   "updater.autoHint":
