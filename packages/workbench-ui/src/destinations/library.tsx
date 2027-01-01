@@ -1,5 +1,5 @@
 import { useMemo } from "react";
-import { useHostTree } from "../host.tsx";
+import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { useShell } from "../shell/context.ts";
 import type { DestDef } from "../shell/types.ts";
@@ -60,7 +60,10 @@ export const libraryDestination: DestDef = {
   icon: "context",
   tip: "rail.libraryTip",
   SidebarBody: LibraryBody,
-  Single: LibraryPage,
+  Single: function LibraryStage() {
+    useEnsureDeferredSnapshot(true, "library", "accounts");
+    return <LibraryPage />;
+  },
   Crumb: LibraryCrumb,
   preload: () => {
     void libraryViews.preload();

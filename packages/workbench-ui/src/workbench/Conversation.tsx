@@ -538,11 +538,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     threadConv?.status === "ready" && !threadConv.hasMore && sawHasMoreRef.current.seen && !threadConv.error,
   );
 
-  // biome-ignore lint/correctness/useExhaustiveDependencies: retry missing conversation load when Host connection transitions to live
   useEffect(() => {
-    if (peekConversationJump(agentId)?.turnIndex != null) return;
-    if (!hidden && agentExists && !api.host.getState().conversations[agentId]) {
-      void api.host.loadConversation(agentId, { silent: true });
+    if (hidden || !agentExists || peekConversationJump(agentId)?.turnIndex != null) return;
+    const current = api.host.getState().conversations[agentId];
+    // A pending hover may still be waiting for idle, or on the old network.
+    // Promote it when revealed, including keyboard navigation without pointer-down.
+    if (!current || (live && current.status === "loading")) {
+      void api.host.loadConversation(agentId, { silent: true, reuseCurrent: live });
     }
   }, [agentId, agentExists, api.host, hidden, live]);
 

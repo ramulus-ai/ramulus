@@ -86,6 +86,7 @@ import {
 } from "../workbench/voice-player.ts";
 import type { CompanionPoseState } from "./CompanionAvatar.tsx";
 import { confirmCompanionChange, rememberInterruptedRequest, showCompanionResumed } from "./companion-lifecycle.tsx";
+import { hasFreshCompanionMessagePrefetch } from "./companion-message-prefetch.ts";
 import { companionTurnKey, openCompanionViewTab } from "./keys.ts";
 
 /** Tabs of the Companion right sidebar (stored in the shell's `rtab.companion`). */
@@ -639,6 +640,9 @@ export async function prepareCompanionInbox(
 export function openCompanionMessages(host: HostStore, companionId: string, matterId?: string | null) {
   const current = host.getCompanionConversation?.(companionId) ?? host.getState().companionConversations?.[companionId];
   const fresh = current?.status === "ready" && !current.cached && (current.matterId ?? null) === (matterId ?? null);
+  if (!fresh && matterId == null && hasFreshCompanionMessagePrefetch(host, companionId, null)) {
+    return Promise.resolve();
+  }
   return runDedupedLoad(
     host,
     `messages:${companionId}:${matterId ?? ""}`,

@@ -426,6 +426,8 @@ export interface HostStore {
     companionId: string,
     options?: { silent?: boolean; forceTail?: boolean; matterId?: string | null; limit?: number; cacheOnly?: boolean },
   ): Promise<void>;
+  /** Best-effort hidden Companion tail warm-up. It never starts observation or replaces an active matter read. */
+  prefetchCompanionMessages?(companionId: string, intent?: "hover" | "commit"): Promise<void>;
   loadOlderCompanionMessages?(companionId: string, limit?: number): Promise<void>;
   loadNewerCompanionMessages?(companionId: string, limit?: number): Promise<void>;
   loadCompanionConfig?(companionId: string): Promise<CompanionInstanceConfig | null>;
@@ -1878,10 +1880,12 @@ function conversationPageBytesForProfile(profile: StreamProfile, mode: "initial"
 const DEFAULT_MAX_RAM_CONVERSATIONS = 12;
 const DEFAULT_MAX_RAM_CONVERSATION_BYTES = 8 * 1024 * 1024;
 // Keep speculative tail reads within the direct-route read budget. The queue is still
-// P3 and yields to interaction, while four in-flight tails cover the first mobile
-// viewport without retaining a large burst of remote history.
-const MAX_CONVERSATION_TAIL_PREFETCHES = 4;
+// P3 and yields to interaction, while six in-flight tails cover the focused tab
+// and its two nearest neighbors on either side without retaining a large burst
+// of remote history.
+const MAX_CONVERSATION_TAIL_PREFETCHES = 6;
 const MAX_OLDER_TURN_PREFETCHES = 2;
+const MAX_COMPANION_TAIL_PREFETCHES = 2;
 const MAX_COMPANION_LIVE_TRACES = 8;
 const MAX_IDLE_CHANGES = 16;
 const VISIBILITY_STALE_IDLE_MS = 30_000;
@@ -2928,6 +2932,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   };
   const companionLoadingOlder = new Map<string, CompanionPageRead>();
   const companionLoadingNewer = new Map<string, CompanionPageRead>();
+  const companionMessagePrefetches = new Set<string>();
   const companionDetailReads = new Map<string, { draftChanged: boolean }>();
   const companionConfigReads = new Map<string, AbortController>();
   const companionMemoryReads = new Map<string, Promise<CompanionMemoryOverview | null>>();
@@ -4887,6 +4892,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     if (companionId !== undefined) {
       clearCatchUpRetry(companionRetries, companionId);
       companionDetailReads.delete(companionId);
+      companionMessagePrefetches.delete(companionId);
       const p1 = companionLoading.get(companionId);
       if (p1) {
         p1.controller.abort();
@@ -4905,6 +4911,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     companionDetailReads.clear();
+    companionMessagePrefetches.clear();
     for (const read of companionConfigReads.values()) read.abort();
     companionConfigReads.clear();
     companionMemoryReads.clear();
@@ -5836,6 +5843,58 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   const companionRecovery = new Set<string>();
   const pendingCompanionRecovery = new Set<string>();
   const companionObserved = (id: string) => observedCompanionWindows.has(id) || options.isCompanionObserved?.(id);
+  function canPrefetchCompanionMessages(intent: "hover" | "commit") {
+    if (disposed || state.connection !== "live" || isBrowserOffline()) return false;
+    if (globalThis.document?.visibilityState === "hidden") return false;
+    if (intent === "commit") return true;
+    const link = (globalThis.navigator as { connection?: { saveData?: boolean } } | undefined)?.connection;
+    return !link?.saveData && resolveProfile() !== "constrained";
+  }
+
+  function prefetchCompanionMessages(companionId: string, intent: "hover" | "commit" = "hover") {
+    if (!canPrefetchCompanionMessages(intent) || companionObserved(companionId)) return Promise.resolve();
+
+    // A speculative read must never compete with a live turn, permission answer,
+    // queued outbox item, or a transcript whose scroll window is being preserved.
+    const turns = state.companionTurns?.[companionId] ?? [];
+    if (
+      turns.some((turn) => turn.status === "running" || turn.status === "queued") ||
+      (state.companionPermissions?.[companionId]?.length ?? 0) > 0 ||
+      (state.companionOutbox?.[companionId]?.length ?? 0) > 0 ||
+      companionScrollAnchors.has(companionId)
+    )
+      return Promise.resolve();
+
+    const pending = companionLoading.get(companionId);
+    if (pending) {
+      // Matter-scoped reads belong to the selected Talk target. Let that read
+      // finish and wait for the normal visible hook to validate it.
+      return pending.matterId === null ? pending.done : Promise.resolve();
+    }
+
+    const current = state.companionConversations?.[companionId];
+    // A visible matter-scoped window owns the current projection. An all-matters
+    // speculative tail must not replace it while the tab is merely backgrounded.
+    if (current?.matterId) return Promise.resolve();
+    if (current?.status === "loading") return Promise.resolve();
+    if (
+      current?.status === "ready" &&
+      !current.cached &&
+      !current.error &&
+      !dirtyCompanionConversations.has(companionId)
+    )
+      return Promise.resolve();
+    if (companionMessagePrefetches.size >= MAX_COMPANION_TAIL_PREFETCHES) return Promise.resolve();
+
+    const read = loadCompanionMessages(companionId, { silent: true });
+    companionMessagePrefetches.add(companionId);
+    void read.then(
+      () => companionMessagePrefetches.delete(companionId),
+      () => companionMessagePrefetches.delete(companionId),
+    );
+    return read;
+  }
+
   function revalidateObservedCompanionMessages(foreground = false) {
     for (const id of dirtyCompanionConversations) {
       if (!companionRecovery.has(id) && companionObserved(id) && companionRetries.get(id)?.timer == null)
@@ -9131,6 +9190,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     },
     getCompanionScrollAnchor: (companionId) => companionScrollAnchors.get(companionId) ?? null,
     loadCompanionMessages,
+    prefetchCompanionMessages,
     loadOlderCompanionMessages,
     loadNewerCompanionMessages,
     async loadCompanionConfig(companionId) {

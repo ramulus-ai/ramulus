@@ -7,7 +7,9 @@ import {
   lazy,
   type ReactNode,
   Suspense,
+  useEffect,
   useRef,
+  useState,
 } from "react";
 import { hasAnyDirtyFileSession } from "../workbench/model/file-sessions.ts";
 import { SurfacePending } from "./SurfacePending.tsx";
@@ -168,8 +170,39 @@ export function recoverableLazy<T extends ComponentType<any>>(
     return Impl;
   };
 
+  // A pane with its own placeholder can reveal the import as soon as it settles.
+  // Suspending the import itself can hold a ready pane behind React's fallback
+  // throttle. Keep a boundary for descendants that actually suspend.
   // biome-ignore lint/correctness/noComponentHookFactories: module-level lazy component wrapper factory
-  const RecoverableLazy = function RecoverableLazy(props: ComponentProps<T>) {
+  function Pane(props: ComponentProps<T>) {
+    const [result, setResult] = useState<{ default: T } | { error: unknown } | null>(() =>
+      Resolved ? { default: Resolved } : null,
+    );
+    useEffect(() => {
+      if (result) return;
+      let active = true;
+      void load().then(
+        (mod) => {
+          if (active) setResult(mod);
+        },
+        (error) => {
+          if (active) setResult({ error });
+        },
+      );
+      return () => {
+        active = false;
+      };
+    }, [result]);
+    if (!result) return fallback;
+    if ("error" in result) throw result.error;
+    const Component = result.default;
+    // biome-ignore lint/suspicious/noExplicitAny: generic ComponentProps<T> forwarding to resolved component
+    const content = <Component {...(props as any)} />;
+    return <Suspense fallback={fallback}>{content}</Suspense>;
+  }
+
+  // biome-ignore lint/correctness/noComponentHookFactories: module-level lazy component wrapper factory
+  function Suspended(props: ComponentProps<T>) {
     // Keep the element type stable across the lifetime of this mount so resolving
     // asynchronously mid-interaction never unmounts and remounts the loaded surface.
     const mountedSyncRef = useRef(Boolean(Resolved));
@@ -180,10 +213,10 @@ export function recoverableLazy<T extends ComponentType<any>>(
     }
     const Component = getImpl();
     // biome-ignore lint/suspicious/noExplicitAny: generic ComponentProps<T> forwarding to LazyExoticComponent<T>
-    const content = <Component {...(props as any)} />;
-    return fallback === undefined ? content : <Suspense fallback={fallback}>{content}</Suspense>;
-  } as PreloadableComponent<T>;
+    return <Component {...(props as any)} />;
+  }
 
+  const RecoverableLazy = (fallback === undefined ? Suspended : Pane) as PreloadableComponent<T>;
   RecoverableLazy.preload = (): Promise<void> =>
     load().then(
       () => undefined,
@@ -193,7 +226,7 @@ export function recoverableLazy<T extends ComponentType<any>>(
   return RecoverableLazy;
 }
 
-/** A first visit only suspends this pane. Other panes, tab labels and navigation remain interactive. */
+/** A first visit only shows a placeholder in this pane. Navigation remains interactive. */
 // biome-ignore lint/suspicious/noExplicitAny: preserve the concrete component and its props across the dynamic import
 export function deferredSurface<T extends ComponentType<any>>(
   factory: () => Promise<{ default: T }>,

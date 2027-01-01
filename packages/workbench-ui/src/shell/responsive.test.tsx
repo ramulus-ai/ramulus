@@ -7,6 +7,7 @@ import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import { isMacPlatform } from "../state/shortcuts.ts";
 import { Workbench } from "../Workbench.tsx";
+import { Conversation, NewAgentDraft } from "../workbench/lazy-surfaces.ts";
 import {
   clampSidebarWidth,
   computeSeats,
@@ -2306,9 +2307,12 @@ describe("responsive shell transitions and mobile-native UX", () => {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
       await waitFor(() => expect(store.getState().connection).toBe("live"));
       const load = vi.spyOn(store, "loadConversation");
+      const preload = vi.spyOn(Conversation, "preload").mockResolvedValue();
       const card = document.querySelector<HTMLButtonElement>(".mob-agent-main");
       expect(card).toBeTruthy();
       fireEvent.pointerDown(card!, { pointerId: 1, pointerType: "touch", button: 0 });
+      expect(preload).toHaveBeenCalledOnce();
+      preload.mockRestore();
       await waitFor(() =>
         expect(
           load.mock.calls.some(
@@ -2323,7 +2327,33 @@ describe("responsive shell transitions and mobile-native UX", () => {
     }
   });
 
-  it("warms local mobile Hub tails without requesting the conversations shown in the list", async () => {
+  it("prepares a phone draft on press without switching tabs or creating an Agent", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const preload = vi.spyOn(NewAgentDraft, "preload").mockResolvedValue();
+    try {
+      setViewport(390, 844);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const agents = store.getState().agents;
+      const create = document.querySelector(".mob-btab-create")!;
+      preload.mockClear();
+      fireEvent.pointerDown(create, { pointerId: 1, pointerType: "touch", button: 0 });
+      expect(preload).toHaveBeenCalledOnce();
+      fireEvent.pointerCancel(create, { pointerId: 1, pointerType: "touch" });
+      expect(document.querySelector<HTMLElement>(".app")?.dataset.mobileTab).toBe("workbench");
+      expect(store.getState().agents).toBe(agents);
+    } finally {
+      preload.mockRestore();
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("warms a bounded set of mobile Hub tails before a conversation is opened", async () => {
     const prevW = window.innerWidth;
     const prevH = window.innerHeight;
     const client = createFixtureClient({ script: false, latencyMs: 0 });
@@ -2336,7 +2366,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       await waitFor(
         () => {
           const warmed = load.mock.calls.filter(
-            ([, options]) => options?.prefetch === true && options.intent === "viewport" && options.silent === true,
+            ([, options]) => options?.prefetch === true && options.intent === "hover" && options.silent === true,
           );
           expect(new Set(warmed.map(([agentId]) => agentId)).size).toBeGreaterThanOrEqual(4);
         },
@@ -2395,6 +2425,14 @@ describe("responsive shell transitions and mobile-native UX", () => {
       // Open MobileTabsSheet -> verify 2 tabs & "Close others" header pill works atomically
       fireEvent.click(document.querySelector<HTMLButtonElement>(".mob-title-btn")!);
       await waitFor(() => expect(document.querySelectorAll(".mob-tab-row").length).toBeGreaterThanOrEqual(2));
+      const load = vi.spyOn(store, "loadConversation");
+      const row = document.querySelector(".mob-tab-row:not(.is-cur)")!;
+      fireEvent.pointerDown(row.querySelector(".mob-tab-x")!, { pointerType: "touch", button: 0 });
+      expect(load).not.toHaveBeenCalled();
+      fireEvent.pointerDown(row.querySelector(".mob-tab-main")!, { pointerType: "touch", button: 0 });
+      expect(load).toHaveBeenCalledWith("a-test", { silent: true, prefetch: true, intent: "commit" });
+      fireEvent.pointerCancel(row.querySelector(".mob-tab-main")!, { pointerType: "touch" });
+      load.mockRestore();
       const closeOthersBtn = document.querySelector<HTMLButtonElement>('.mob-tabs-head [data-act="close-others"]')!;
       expect(closeOthersBtn).toBeTruthy();
       fireEvent.click(closeOthersBtn);
