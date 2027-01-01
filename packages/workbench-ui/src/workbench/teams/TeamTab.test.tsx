@@ -2,7 +2,7 @@
 import { HostRequestError, type TeamConnection } from "@ramulus/client";
 import type { TeamHostEntry, TeamSnapshot } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { createStore } from "zustand/vanilla";
 import { I18nProvider } from "../../i18n.tsx";
@@ -112,7 +112,7 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
     replaceKey,
     t: i18n.t,
     platform: { kind: "web" },
-    overlays: { toast: vi.fn() },
+    overlays: { toast: vi.fn(), menu: vi.fn() },
   } as unknown as ShellApi;
   const directory = teamDirectoryFor(api);
   const session = {
@@ -541,4 +541,78 @@ it("uses the shared raw toggle for rich user messages without activating team de
   fireEvent.click(screen.getByRole("button", { name: "View formatted" }));
   expect(row.querySelector(".bubble strong")?.textContent).toBe("Check");
   expect(row.querySelector("a,img,iframe")).toBeNull();
+});
+
+it.each(["read", "collaborate"] as const)(
+  "opens the same message menu without exposing personal actions to %s members",
+  (level) => {
+    const { session, go, api, connection } = renderWorkspace("one", level);
+    Object.assign(session.view.threads[0]!.turns[0]!, {
+      status: "completed",
+      requests: [],
+      reply: "Line one\nLine two",
+    });
+    go(active);
+    const menu = vi.mocked(api.overlays.menu);
+    const user = screen.getByRole("article", { name: "Robin" });
+    const answer = screen.getByRole("article", { name: "Agent" });
+    for (const row of [user, answer]) {
+      fireEvent.click(within(row).getByRole("button", { name: "More" }));
+      const items = menu.mock.calls.at(-1)![1];
+      expect(items.map((item) => item.label)).toEqual(
+        level === "read" ? ["Copy message", "Find in chat"] : ["Copy message", "Quote in reply", "Find in chat"],
+      );
+    }
+    if (level === "collaborate") {
+      fireEvent.change(screen.getByRole("textbox"), { target: { value: "Draft" } });
+      act(() => {
+        menu.mock.calls
+          .at(-1)![1]
+          .find((item) => item.label === "Quote in reply")!
+          .run?.();
+      });
+      expect(session.drafts.getState()[active]?.text).toBe("Draft\n\n> Line one\n> Line two\n\n");
+      expect(api.ui.getState().drafts[active]).toBeUndefined();
+    } else expect(screen.queryByRole("textbox")).toBeNull();
+    expect(connection.command).not.toHaveBeenCalled();
+  },
+);
+
+it("offers to restore a withdrawal only after its receipt, preserving a later draft", async () => {
+  const { api, session, connection, go } = renderWorkspace("two", "collaborate");
+  Object.assign(session.view.threads[0]!.turns[0]!, { status: "queued", requests: [] });
+  go(active);
+  vi.mocked(connection.command).mockRejectedValueOnce(new HostRequestError(503, "team_unknown", "team_unknown"));
+  fireEvent.click(screen.getByRole("button", { name: "Withdraw" }));
+  const recover = await screen.findByRole("button", { name: "Check receipt" });
+  expect(api.overlays.toast).not.toHaveBeenCalled();
+  fireEvent.click(recover);
+  await waitFor(() => expect(api.overlays.toast).toHaveBeenCalledTimes(1));
+  const [message, options] = vi.mocked(api.overlays.toast).mock.calls[0]!;
+  expect(message).toBe("Queued message withdrawn");
+  expect(options?.action?.label).toBe("Put back in input");
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Later draft" } });
+  act(() => {
+    options?.action?.run();
+  });
+  expect(session.drafts.getState()[active]?.text).toBe("Later draft\nReview");
+  expect(api.ui.getState().drafts[active]).toBeUndefined();
+  expect(connection.command).toHaveBeenCalledTimes(1);
+  expect(connection.receipt).toHaveBeenCalledWith(vi.mocked(connection.command).mock.calls[0]![1]);
+});
+
+it("ignores stale restoration actions after a team disconnect", async () => {
+  const { api, session, go } = renderWorkspace("two", "collaborate");
+  Object.assign(session.view.threads[0]!.turns[0]!, { status: "queued", requests: [] });
+  go(active);
+  fireEvent.click(screen.getByRole("button", { name: "Withdraw" }));
+  await waitFor(() => expect(api.overlays.toast).toHaveBeenCalledTimes(1));
+  const restore = vi.mocked(api.overlays.toast).mock.calls[0]![1]?.action;
+  expect(restore).toBeTruthy();
+  act(() => teamDirectoryFor(api).disconnect("id"));
+  act(() => {
+    restore?.run();
+  });
+  expect(session.drafts.getState()[active]?.text).toBe("");
+  expect(api.ui.getState().drafts[active]).toBeUndefined();
 });

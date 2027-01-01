@@ -85,7 +85,7 @@ import { type DraftMaterial, draftBlobStore, revokeDraftMaterialUrls } from "../
 import { panes } from "../state/layout.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
+
 import { type ComposerPrefs, composerOf, type DraftCommand, newId, type UiState, useUi } from "../state/ui-store.ts";
 import { openVideoStudio } from "../studio/entry.ts";
 import { studioOutlet } from "../studio/float.ts";
@@ -104,11 +104,12 @@ import {
   openComposerAttachMenu,
 } from "./ComposerAttachMenu.tsx";
 import { QueueButton, SendButton, StopButton } from "./ComposerButtons.tsx";
-import { ComposerModeBar } from "./ComposerModeBar.tsx";
+
 import {
   ComposerAddButton,
   ComposerDock,
   ComposerExpandButton,
+  ComposerInput,
   ComposerSurface,
   ComposerToolbar,
   useComposerMode,
@@ -116,7 +117,7 @@ import {
 } from "./ComposerSurface.tsx";
 import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
-import { canExpandDraft, composerSendChord, handleComposerSendKey } from "./composer-keys.ts";
+import { canExpandDraft, composerSendChord } from "./composer-keys.ts";
 import { DraftMaterials, draftThumbnails } from "./DraftMaterials.tsx";
 import type { DraftOrchSelection } from "./DraftOrchPickers.tsx";
 import {
@@ -129,12 +130,11 @@ import {
 } from "./GoalDock.tsx";
 import { SnippetHoverPeek } from "./HoverPeeks.tsx";
 import { agentKey, contextKey, keyType, wsAndRest } from "./keys.ts";
-import {
-  LazyComposerEditor as ComposerEditor,
-  type ComposerEditorHandle,
-  type ComposerTrigger,
-  type InlineTokenSpec,
-  type LeadingCommandState,
+import type {
+  ComposerEditorHandle,
+  ComposerTrigger,
+  InlineTokenSpec,
+  LeadingCommandState,
 } from "./LazyComposerEditor.tsx";
 import { effortLabel, ModelChip, type ModelChipHandle } from "./ModelPicker.tsx";
 import {
@@ -589,22 +589,13 @@ function useEditorText(target: string, prefixLength: number) {
   return useUi((s) => (s.drafts[target] ?? "").slice(prefixLength));
 }
 
-// The expanded mode bar owns the live character count. Typing in write mode
-// should not re-render the rest of the composer to update that count.
-function DraftModeBar({
-  target,
-  prefixLength,
-  ...props
-}: Omit<ComponentPropsWithRef<typeof ComposerModeBar>, "text"> & DraftTarget) {
-  return <ComposerModeBar {...props} text={useEditorText(target, prefixLength)} />;
-}
-
+// Isolate editor keystrokes from the rest of the personal composer.
 function DraftEditor({
   target,
   prefixLength,
   ...props
-}: Omit<ComponentPropsWithRef<typeof ComposerEditor>, "value"> & DraftTarget) {
-  return <ComposerEditor {...props} value={useEditorText(target, prefixLength)} />;
+}: Omit<ComponentPropsWithRef<typeof ComposerInput>, "value"> & DraftTarget) {
+  return <ComposerInput {...props} value={useEditorText(target, prefixLength)} />;
 }
 
 export const Composer = memo(function Composer(p: ComposerProps) {
@@ -736,8 +727,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const [dragOverKind, setDragOverKind] = useState<null | "files" | "mention">(null);
   const touchDropLabel = useTouchDragSession((drag) => (drag?.overComposerTarget === p.target ? drag.dropLabel : null));
   const dragDepthRef = useRef(0);
-  const recallIdxRef = useRef(-1);
-  const isRecallingRef = useRef(false);
+
   const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const mentionPopRef = useRef<HTMLDivElement>(null);
   const mentionInteractingRef = useRef(false);
@@ -754,7 +744,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   // Reset transient editor/target state whenever target switches without unmount or draft clears.
   useEffect(() => {
     editorTokensRef.current = ui.getState().draftTokens[p.target] ?? [];
-    recallIdxRef.current = -1;
     dismissedTriggerRef.current = null;
     setTrigger(null);
     setLeadingCmd(null);
@@ -919,7 +908,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     fold: (!p.newDraft || openingConversation) && materials.length === 0,
     getText: () => ui.getState().drafts[p.target] ?? "",
   });
-  const { box, compact, expanded, foldedCaretLock, isTabletWeb, toggleEditorExpanded } = surface;
+  const { box, compact, expanded, isTabletWeb, recall } = surface;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a pane can change targets without remounting the editor
+  useEffect(() => {
+    recall.current = null;
+  }, [recall, p.target]);
   // Dismiss @mention / /skill popup only when tapping outside both the popup and the composer.
   useEffect(() => {
     if (!trigger) return;
@@ -2047,7 +2040,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     }
     for (const m of parsedMentions) mergedMentions.set(`${m.kind}:${m.ref}`, m);
 
-    recallIdxRef.current = -1;
+    recall.current = null;
     const materialIds = materials.map((m) => m.id);
 
     triggerHaptic(api.platform, api.ui, "light");
@@ -3010,49 +3003,36 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           </DraftMaterials>
         ) : null}
 
-        {/* Expanded mode Write / Preview bar + Quick Format strip */}
-        {editorExpanded ? (
-          <DraftModeBar
-            target={p.target}
-            prefixLength={prefixLength}
-            previewMode={previewMode}
-            onChangeMode={(nextPreview) => {
-              setPreviewMode(nextPreview);
-              if (!nextPreview) requestAnimationFrame(() => editorRef.current?.focus());
-            }}
-            onFormat={(action) => editorRef.current?.format(action)}
-          />
-        ) : null}
-
-        {editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
-          <div className="composer-preview-pane composer-pane-in">
-            <UserMessageContent
-              text={[
-                editorText.trim(),
-                ...materials
-                  .filter((m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet")
-                  .map(formatSnippetForPrompt),
-              ]
-                .filter(Boolean)
-                .join("\n\n")}
-              mentions={editorMentions}
-              foldable={false}
-              workspaceId={p.workspaceId}
-              workspacePath={currentWsObj?.path}
-              onCopy={(txt) => void writeClipboardText(txt)}
-            />
-          </div>
-        ) : null}
-
-        {/* Single-layer @tiptap/core rich-token editor (kept mounted as direct child of .composer for compact grid) */}
         <DraftEditor
           target={p.target}
           prefixLength={prefixLength}
-          ref={editorRef}
+          surface={surface}
+          historyPrompts={!goalMode && !trigger ? p.historyPrompts : undefined}
+          previewMode={previewMode && voiceDictation.phase === "idle"}
+          setPreviewMode={setPreviewMode}
+          preview={
+            editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
+              <UserMessageContent
+                text={[
+                  editorText.trim(),
+                  ...materials
+                    .filter((m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet")
+                    .map(formatSnippetForPrompt),
+                ]
+                  .filter(Boolean)
+                  .join("\n\n")}
+                mentions={editorMentions}
+                foldable={false}
+                workspaceId={p.workspaceId}
+                workspacePath={currentWsObj?.path}
+                onCopy={(txt) => void writeClipboardText(txt)}
+              />
+            ) : null
+          }
+          onSend={(alternate) => void send(p.running && alternate && altHow ? altHow : undefined)}
           selectionTarget={api.platform.desktop?.windows ? p.target : undefined}
           workspaceId={p.workspaceId}
           tokens={editorMentions}
-          className={editorExpanded && previewMode && voiceDictation.phase === "idle" ? "is-hidden" : undefined}
           placeholder={
             voiceDictation.phase !== "idle"
               ? voiceDictation.placeholder
@@ -3062,14 +3042,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           }
           ariaLabel={t("composer.input")}
           disabled={hardBlocked}
-          expanded={editorExpanded}
           autoFocus={!!p.autoFocus && !isVirtualKb && !isTabletWeb}
-          enterKeyHint={surface.enterKeyHint}
           triggerOpen={Boolean(trigger)}
           onChange={(text, tokens) => {
-            foldedCaretLock.disarm();
             editorTokensRef.current = tokens;
-            if (!isRecallingRef.current) recallIdxRef.current = -1;
             if (goalMode) setDraft(`${goalMode.invokeText} ${text}`, [goalMode, ...tokens]);
             else setDraft(text, tokens);
             if (submission.error && !submission.error.unknown) submission.setError(null);
@@ -3099,7 +3075,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             p.onEditorFocus?.();
           }}
           onBlur={() => {
-            foldedCaretLock.disarm();
             if (!mountedRef.current || hidden || mentionInteractingRef.current) return;
             if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
             blurTimerRef.current = setTimeout(() => {
@@ -3109,14 +3084,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               setTrigger(null);
             }, 150);
           }}
-          onKeyDown={(e) => {
-            const shortcut = resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] });
+          onKeyDown={(e, shortcut) => {
             if (effortShortcut.handle(e, shortcut)) return true;
-            if (shortcut === "expand-composer") {
-              e.preventDefault();
-              toggleEditorExpanded();
-              return true;
-            }
             // Trigger popup navigation (clamped safely against async list shrinks + scrollIntoView)
             if (trigger && filtered.length) {
               const safeSel = Math.min(trigger.sel, filtered.length - 1);
@@ -3152,51 +3121,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               exitGoal();
               return true;
             }
-            // Empty-input ↑ / ↓ recall previous sent messages
-            if (
-              (e.key === "ArrowUp" || e.key === "ArrowDown") &&
-              !e.shiftKey &&
-              !e.metaKey &&
-              !e.ctrlKey &&
-              !trigger &&
-              !goalMode &&
-              p.historyPrompts &&
-              p.historyPrompts.length > 0 &&
-              (editorRef.current?.isEmpty() || recallIdxRef.current >= 0)
-            ) {
-              if (e.key === "ArrowUp") {
-                const nextIdx = Math.min(p.historyPrompts.length - 1, recallIdxRef.current + 1);
-                const recalled = p.historyPrompts[nextIdx];
-                if (recalled) {
-                  e.preventDefault();
-                  recallIdxRef.current = nextIdx;
-                  isRecallingRef.current = true;
-                  try {
-                    editorRef.current?.setText(recalled);
-                  } finally {
-                    isRecallingRef.current = false;
-                  }
-                  return true;
-                }
-              } else if (recallIdxRef.current >= 0) {
-                e.preventDefault();
-                const nextIdx = recallIdxRef.current - 1;
-                recallIdxRef.current = nextIdx;
-                isRecallingRef.current = true;
-                try {
-                  editorRef.current?.setText(nextIdx >= 0 ? (p.historyPrompts[nextIdx] ?? "") : "");
-                } finally {
-                  isRecallingRef.current = false;
-                }
-                return true;
-              }
-            }
-            return handleComposerSendKey(
-              e,
-              sendKeyPref,
-              isVirtualKb,
-              (alternate) => void send(p.running && alternate && altHow ? altHow : undefined),
-            );
+            return undefined;
           }}
         />
 

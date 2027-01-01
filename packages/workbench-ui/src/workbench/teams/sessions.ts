@@ -25,7 +25,7 @@ export type Draft = {
   text: string;
   busy?: boolean;
   error?: unknown;
-  unknown?: { id: string; sent: string | undefined };
+  unknown?: { id: string; sent: string | undefined; withdrawn?: string | undefined };
 };
 export type TeamSession = {
   connection: TeamConnection;

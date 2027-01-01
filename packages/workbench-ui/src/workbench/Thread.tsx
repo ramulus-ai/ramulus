@@ -88,7 +88,14 @@ import { InlineDiff } from "./InlineDiff.tsx";
 import { agentKey } from "./keys.ts";
 
 import { formatCompactDuration, formatHumanDuration, formatWorkCounts, noteLabel, verbKey } from "./labels.ts";
-import { AnswerActions, AssistantMessage, CopyButton, LiveActivity, TurnFooter, UserMessage } from "./MessageParts.tsx";
+import {
+  AssistantMessage,
+  CopyButton,
+  LiveActivity,
+  MessageMoreButton,
+  TurnFooter,
+  UserMessage,
+} from "./MessageParts.tsx";
 import {
   approvalGuidanceKey,
   approvalReason,
@@ -627,7 +634,7 @@ function attachmentImageSources(
 
 const ThreadEntriesContext = createContext<RefObject<Entry[]> | null>(null);
 
-function MessageMoreButton({
+function PersonalMessageMenu({
   entry,
   actions,
   canRestore,
@@ -652,7 +659,7 @@ function MessageMoreButton({
   const liveUsage = entry.k === "prose" && entry.foot?.computerLive && entry.foot.usage;
   if (!quoteMessage && !device?.share && !copyContext && !restore && !fork && !liveUsage) return null;
 
-  const open = (ev: React.MouseEvent<HTMLButtonElement>) => {
+  const menuItems = () => {
     const items: MenuItem[] = [];
     if (quoteMessage) items.push({ label: t("msg.quoteReply"), icon: "reply", run: () => quoteMessage(text) });
     if (device?.share) {
@@ -673,21 +680,9 @@ function MessageMoreButton({
     const agent = committed && api.host.getState().agents.find((a) => a.id === entry.item.agentId);
     if (liveUsage) items.unshift({ group: usageLabels(t, liveUsage, locale).join(" · ") }, { sep: true });
     if (agent) items.push({ sep: true }, ...agentCopyItems(api, agent));
-    api.overlays.menu(ev.currentTarget, items, { align: entry.k === "user" ? "end" : "start" });
+    return items;
   };
-
-  return (
-    <button
-      type="button"
-      className="ibtn"
-      aria-label={t("common.more")}
-      aria-haspopup="menu"
-      data-tip={t("common.more")}
-      onClick={open}
-    >
-      <Icon name="more" />
-    </button>
-  );
+  return <MessageMoreButton side={entry.k === "user" ? "user" : "assistant"} items={menuItems} />;
 }
 
 function UserBubble({
@@ -831,7 +826,7 @@ function UserBubble({
           <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
         ) : null
       }
-      more={<MessageMoreButton entry={e} actions={actions} canRestore={canRestore} />}
+      more={<PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />}
     >
       {imageSources.length > 0 || materialChips.length > 0 ? (
         <div className="message-materials">
@@ -2930,24 +2925,18 @@ function Live({
   const hasDiff = e.stats.diffStats.add > 0 || e.stats.diffStats.del > 0;
 
   return (
-    <div
-      ref={waiting ? undefined : trackMotionVisibility}
-      className="live"
-      data-s={waiting ? "waiting" : "running"}
-      data-kind={showReconnect ? "reconnecting" : a.kind}
-      data-optimistic={e.optimistic ? "true" : undefined}
-      role="status"
-      aria-label={ariaLabel}
-      {...liveHoverProps}
+    <LiveActivity
+      label={ariaLabel}
+      kind={showReconnect ? "reconnecting" : a.kind}
+      optimistic={e.optimistic}
+      hover={liveHoverProps}
+      phaseIcon={phaseIcon}
+      waiting={waiting}
+      active={!waiting && !replying && !e.optimistic}
+      verbLabel={verbLabel}
+      detailText={detailText}
+      detailMono={detailMono}
     >
-      <LiveActivity
-        phaseIcon={phaseIcon}
-        waiting={waiting}
-        active={!waiting && !replying && !e.optimistic}
-        verbLabel={verbLabel}
-        detailText={detailText}
-        detailMono={detailMono}
-      />
       {hasStats ? (
         <span className="live-digest" aria-hidden="true">
           <span>{t("live.stepsDone", { n: e.stats.stepCount })}</span>
@@ -2961,7 +2950,7 @@ function Live({
         </span>
       ) : null}
       {showReconnect ? null : <Elapsed since={e.startedAt} cls="el" />}
-    </div>
+    </LiveActivity>
   );
 }
 
@@ -3826,96 +3815,102 @@ const ProseEntryBody = memo(function ProseEntryBody({
     <AssistantMessage
       ref={followLines ? followReplyLines : undefined}
       turnId={e.item.turnId}
-      data-msg-entry-id={e.id}
-      data-find-entry={e.id}
-      data-find-hit={findState}
+      entryId={e.id}
+      findState={findState}
+      text={e.item.text}
+      onCopy={actions.copy}
+      markdown={{
+        renderVisualizations: true,
+        animateInitial: fresh && e.item.streaming,
+        agentId: actions.agent.id,
+        hostScopeId: snapshot?.hostScopeId,
+        workspaceId: actions.agent.workspaceId,
+        workspacePath: actions.agent.workspacePath,
+        workspaces: actions.workspaces,
+        knownFiles: actions.knownFiles,
+        onLink: actions.onLink,
+        onOpenFile: actions.openFile,
+        onOpenDiff: actions.openDiff,
+        onFillComposer: actions.fillComposer,
+        onSendComposer: actions.sendComposer,
+      }}
       hasFoot={!!e.foot}
       streaming={e.item.streaming}
       data-stream-start={fresh && wasStreamingRef.current && !e.foot ? "true" : undefined}
       data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
       data-forking-turn={forkingTurn ? "true" : undefined}
     >
-      <Markdown
-        text={e.item.text}
-        cls="prose-a"
-        renderVisualizations
-        streaming={e.item.streaming}
-        animateInitial={fresh && e.item.streaming}
-        agentId={actions.agent.id}
-        hostScopeId={snapshot?.hostScopeId}
-        workspaceId={actions.agent.workspaceId}
-        workspacePath={actions.agent.workspacePath}
-        workspaces={actions.workspaces}
-        knownFiles={actions.knownFiles}
-        onLink={actions.onLink}
-        onOpenFile={actions.openFile}
-        onOpenDiff={actions.openDiff}
-        onFillComposer={actions.fillComposer}
-        onSendComposer={actions.sendComposer}
-        onCopy={actions.copy}
-      />
       {!snapshot && !e.item.streaming && e.item.text.includes("composio.dev") ? (
         <Suspense fallback={null}>
           <LazyComposioConnectCards text={e.item.text} onContinue={actions.fillComposer} />
         </Suspense>
       ) : null}
       {e.foot ? (
-        <TurnFooter latest={e.foot.latest} fresh={fresh || (e.foot.latest && wasStreamingRef.current)}>
-          <AnswerActions text={e.item.text} onCopy={actions.copyRich ?? actions.copy}>
-            {ttsEnabled ? (
-              <button
-                type="button"
-                className={`ibtn tts-btn${speaking ? " is-speaking" : ""}`}
-                aria-pressed={speaking}
-                aria-busy={speechLoading || undefined}
-                data-tip={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
-                aria-label={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
-                onClick={toggleReadAloud}
-              >
-                {speechLoading ? <span className="spin" /> : <Icon name={speaking ? "stop" : "volume"} cls="sm" />}
-              </button>
-            ) : null}
-            {actions.forkFromTurn ? (
-              <button
-                type="button"
-                className="ibtn"
-                data-tip={
-                  actions.forkSubtitleForTurn ? actions.forkSubtitleForTurn(e.item.turnId) : t("flow.forkConversation")
-                }
-                aria-label={t("flow.forkConversation")}
-                disabled={forking}
-                aria-busy={forking || undefined}
-                onClick={() => {
-                  if (forking) return;
-                  setLocalForking(true);
-                  void Promise.resolve(actions.forkFromTurn?.(e.item.turnId)).finally(() => setLocalForking(false));
-                }}
-              >
-                {forking ? <span className="spin" /> : <Icon name="branch" cls="sm" />}
-              </button>
-            ) : null}
-            <MessageMoreButton entry={e} actions={actions} canRestore={canRestore} />
-            {checkpoint && checkpoint.files.length > 0 && actions.revertCheckpoint ? (
-              checkpoint.revertedAt ? (
-                <span className="pill sm quiet">{t("checkpoint.reverted")}</span>
-              ) : (
+        <TurnFooter
+          latest={e.foot.latest}
+          fresh={fresh || (e.foot.latest && wasStreamingRef.current)}
+          text={e.item.text}
+          onCopy={actions.copyRich ?? actions.copy}
+          actions={
+            <>
+              {ttsEnabled ? (
                 <button
                   type="button"
-                  className="btn sm ghost"
-                  disabled={reverting}
-                  aria-busy={reverting || undefined}
+                  className={`ibtn tts-btn${speaking ? " is-speaking" : ""}`}
+                  aria-pressed={speaking}
+                  aria-busy={speechLoading || undefined}
+                  data-tip={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+                  aria-label={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+                  onClick={toggleReadAloud}
+                >
+                  {speechLoading ? <span className="spin" /> : <Icon name={speaking ? "stop" : "volume"} cls="sm" />}
+                </button>
+              ) : null}
+              {actions.forkFromTurn ? (
+                <button
+                  type="button"
+                  className="ibtn"
+                  data-tip={
+                    actions.forkSubtitleForTurn
+                      ? actions.forkSubtitleForTurn(e.item.turnId)
+                      : t("flow.forkConversation")
+                  }
+                  aria-label={t("flow.forkConversation")}
+                  disabled={forking}
+                  aria-busy={forking || undefined}
                   onClick={() => {
-                    if (reverting) return;
-                    setReverting(true);
-                    void Promise.resolve(actions.revertCheckpoint?.(checkpoint)).finally(() => setReverting(false));
+                    if (forking) return;
+                    setLocalForking(true);
+                    void Promise.resolve(actions.forkFromTurn?.(e.item.turnId)).finally(() => setLocalForking(false));
                   }}
                 >
-                  <Icon name="reset" cls="xs" />
-                  {t("checkpoint.undoTurn", { count: checkpoint.files.length })}
+                  {forking ? <span className="spin" /> : <Icon name="branch" cls="sm" />}
                 </button>
-              )
-            ) : null}
-          </AnswerActions>
+              ) : null}
+              <PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />
+              {checkpoint && checkpoint.files.length > 0 && actions.revertCheckpoint ? (
+                checkpoint.revertedAt ? (
+                  <span className="pill sm quiet">{t("checkpoint.reverted")}</span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn sm ghost"
+                    disabled={reverting}
+                    aria-busy={reverting || undefined}
+                    onClick={() => {
+                      if (reverting) return;
+                      setReverting(true);
+                      void Promise.resolve(actions.revertCheckpoint?.(checkpoint)).finally(() => setReverting(false));
+                    }}
+                  >
+                    <Icon name="reset" cls="xs" />
+                    {t("checkpoint.undoTurn", { count: checkpoint.files.length })}
+                  </button>
+                )
+              ) : null}
+            </>
+          }
+        >
           {completedGoal ? (
             <button
               type="button"

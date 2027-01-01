@@ -15,6 +15,7 @@ import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
 import { formatCompactToast } from "./ContextRing.tsx";
 import { LazyComposerEditor as ComposerEditor } from "./LazyComposerEditor.tsx";
+import { offerWithdrawnMessage, restoreWithdrawnText } from "./message-draft.ts";
 import { fileMentions, unscopeHostId } from "./model/mentions.ts";
 import { CompactInlineText } from "./UserMessageContent.tsx";
 
@@ -297,51 +298,46 @@ export function FollowUpQueue({
             api.overlays.toast(t("composer.ctx.compactCancelled"), { kind: "info" });
             return;
           }
-          api.overlays.toast(t("queue.withdrawn"), {
-            action: {
-              label: t("queue.putBack"),
-              run: () => {
-                api.ui.getState().set((s) => {
-                  const cur = s.drafts[targetKey] ?? "";
-                  const next = cur.trim() && savedText ? `${cur}\n${savedText}` : savedText || cur;
-                  const existingMats = s.draftMaterials[targetKey] ?? [];
-                  const restoredMats = savedAttachments.map((att) =>
-                    att.kind === "image" || att.kind === "browser_capture"
-                      ? {
-                          id: `restored-${att.id}`,
-                          kind: "image" as const,
-                          name: att.name,
-                          mime: att.mime,
-                          size: att.size,
-                          ...(att.width != null ? { width: att.width } : {}),
-                          ...(att.height != null ? { height: att.height } : {}),
-                          ...(att.sha256 ? { sha256: att.sha256 } : {}),
-                          ...(att.lqip ? { lqip: att.lqip } : {}),
-                          localUrl: att.lqip ?? "",
-                          status: "ready" as const,
-                          ref: att,
-                        }
-                      : {
-                          id: `restored-${att.id}`,
-                          kind: "file" as const,
-                          name: att.name,
-                          mime: att.mime,
-                          size: att.size,
-                          status: "ready" as const,
-                          ref: att,
-                        },
-                  );
-                  const existingIds = new Set(existingMats.map((m) => ("ref" in m && m.ref ? m.ref.id : m.id)));
-                  const mergedMats = [...existingMats, ...restoredMats.filter((m) => !existingIds.has(m.ref.id))];
-                  return {
-                    drafts: { ...s.drafts, [targetKey]: next },
-                    ...(restoredMats.length > 0
-                      ? { draftMaterials: { ...s.draftMaterials, [targetKey]: mergedMats } }
-                      : {}),
-                  };
-                });
-              },
-            },
+          offerWithdrawnMessage(api, () => {
+            api.ui.getState().set((s) => {
+              const cur = s.drafts[targetKey] ?? "";
+              const next = restoreWithdrawnText(cur, savedText);
+              const existingMats = s.draftMaterials[targetKey] ?? [];
+              const restoredMats = savedAttachments.map((att) =>
+                att.kind === "image" || att.kind === "browser_capture"
+                  ? {
+                      id: `restored-${att.id}`,
+                      kind: "image" as const,
+                      name: att.name,
+                      mime: att.mime,
+                      size: att.size,
+                      ...(att.width != null ? { width: att.width } : {}),
+                      ...(att.height != null ? { height: att.height } : {}),
+                      ...(att.sha256 ? { sha256: att.sha256 } : {}),
+                      ...(att.lqip ? { lqip: att.lqip } : {}),
+                      localUrl: att.lqip ?? "",
+                      status: "ready" as const,
+                      ref: att,
+                    }
+                  : {
+                      id: `restored-${att.id}`,
+                      kind: "file" as const,
+                      name: att.name,
+                      mime: att.mime,
+                      size: att.size,
+                      status: "ready" as const,
+                      ref: att,
+                    },
+              );
+              const existingIds = new Set(existingMats.map((m) => ("ref" in m && m.ref ? m.ref.id : m.id)));
+              const mergedMats = [...existingMats, ...restoredMats.filter((m) => !existingIds.has(m.ref.id))];
+              return {
+                drafts: { ...s.drafts, [targetKey]: next },
+                ...(restoredMats.length > 0
+                  ? { draftMaterials: { ...s.draftMaterials, [targetKey]: mergedMats } }
+                  : {}),
+              };
+            });
           });
         },
       },

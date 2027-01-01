@@ -3,11 +3,12 @@ import { formatDateTime, formatTime } from "@ramulus/i18n/runtime";
 
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
-import { Markdown } from "../../markdown.tsx";
+
 import { useShell } from "../../shell/context.ts";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
+import type { MenuItem } from "../../ui/overlays.tsx";
 import { writeClipboardText } from "../actions.tsx";
-import { AnswerActions, AssistantMessage, LiveActivity, TurnFooter, UserMessage } from "../MessageParts.tsx";
+import { AssistantMessage, LiveActivity, MessageMoreButton, TurnFooter, UserMessage } from "../MessageParts.tsx";
 import { localizePermissionOption } from "../model/approval-guidance.ts";
 import { QuestionDock } from "../QuestionDock.tsx";
 
@@ -80,6 +81,8 @@ export function Turn({
   mine,
   creator,
   latest,
+  menuItems,
+  fresh,
   userHit,
   replyHit,
   locked,
@@ -92,6 +95,8 @@ export function Turn({
   mine: boolean;
   creator: boolean;
   latest: boolean;
+  menuItems: (text: string) => MenuItem[];
+  fresh: ReadonlySet<string>;
   userHit?: "match" | "active" | undefined;
   replyHit?: "match" | "active" | undefined;
 }) {
@@ -129,6 +134,8 @@ export function Turn({
         onCopy={copy}
         findState={userHit}
         forceExpanded={!!userHit}
+        fresh={fresh.has(`user:${turn.turnId}`)}
+        more={<MessageMoreButton side="user" items={() => menuItems(turn.text)} />}
         byline={
           <div className="team-author">
             {delegated && (
@@ -188,30 +195,32 @@ export function Turn({
           role="article"
           aria-label={t("team.agent")}
           turnId={turn.turnId}
-          data-find-entry={`reply:${turn.turnId}`}
-          data-msg-entry-id={`reply:${turn.turnId}`}
-          data-find-hit={replyHit}
+          entryId={`reply:${turn.turnId}`}
+          text={turn.reply}
+          onCopy={copy}
+          markdown="inert"
+          findState={replyHit}
+          data-fresh={!live && fresh.has(`reply:${turn.turnId}`) ? "true" : undefined}
           hasFoot={!live}
           streaming={live}
         >
-          {turn.reply && <Markdown inert text={turn.reply} cls="prose-a" streaming={live} onCopy={copy} />}
           {live ? (
-            <div
-              className="live"
-              data-s={request ? "waiting" : "running"}
-              data-kind={replying ? "replying" : undefined}
-              role="status"
-              aria-label={`${liveLabel} · ${started}`}
-            >
-              <LiveActivity
-                phaseIcon={request ? "waiting" : turn.reply ? "reply" : "think"}
-                waiting={!!request}
-                active={!request && !turn.reply}
-                verbLabel={liveLabel}
-              />
-            </div>
+            <LiveActivity
+              label={`${liveLabel} · ${started}`}
+              kind={replying ? "replying" : undefined}
+              phaseIcon={request ? "waiting" : turn.reply ? "reply" : "think"}
+              waiting={!!request}
+              active={!request && !turn.reply}
+              verbLabel={liveLabel}
+            />
           ) : (
-            <TurnFooter latest={latest}>
+            <TurnFooter
+              latest={latest}
+              text={turn.reply}
+              onCopy={copy}
+              fresh={fresh.has(`reply:${turn.turnId}`)}
+              actions={<MessageMoreButton side="assistant" items={() => menuItems(turn.reply)} />}
+            >
               {(turn.status !== "completed" || !turn.reply) && (
                 <span
                   className="turn-status"
@@ -222,7 +231,6 @@ export function Turn({
                   <span>{status}</span>
                 </span>
               )}
-              {turn.reply && <AnswerActions text={turn.reply} onCopy={copy} />}
             </TurnFooter>
           )}
           {mine &&

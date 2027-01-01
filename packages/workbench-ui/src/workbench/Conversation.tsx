@@ -88,6 +88,7 @@ import { HostChip, useWorkspaceHostSource } from "./HostChip.tsx";
 
 import { agentKey, diffKey, goalKey, graphKey, wtDiffKey } from "./keys.ts";
 import { noteLabel } from "./labels.ts";
+import { appendQuote } from "./message-draft.ts";
 import {
   type AccountSendDetails,
   type AccountSendReview,
@@ -166,6 +167,7 @@ import {
   threadScrollScale,
   useThreadArrivals,
   useThreadScroll,
+  useUnseenReplies,
 } from "./use-thread-scroll.ts";
 import { useTurnCheckpoints } from "./use-turn-checkpoints.ts";
 
@@ -216,27 +218,6 @@ function entryHasItemId(entry: Entry, itemId: string): boolean {
   if (entry.k === "delegation") return entry.items.some((it) => it.id === itemId);
   if (entry.k === "subagent") return entry.items.some((it) => it.id === itemId);
   return false;
-}
-
-// Count each new reply once. Streaming edits, tools and history prepends are not new messages.
-function useUnseenReplies(agentId: string, entries: readonly Entry[], fresh: Set<string>, reading: boolean) {
-  const [count, setCount] = useState(0);
-  const previous = useRef({ agentId, fresh, reading });
-  useEffect(() => {
-    const prev = previous.current;
-    previous.current = { agentId, fresh, reading };
-    if (!reading || !prev.reading || prev.agentId !== agentId) {
-      setCount(0);
-      return;
-    }
-    if (fresh === prev.fresh || !fresh.size) return;
-    let added = 0;
-    for (const entry of entries) {
-      if (entry.k === "prose" && fresh.has(entry.id) && !prev.fresh.has(entry.id)) added++;
-    }
-    if (added) setCount((n) => n + added);
-  }, [agentId, entries, fresh, reading]);
-  return reading ? count : 0;
 }
 
 function resolveEntryIdForTurn(entries: readonly Entry[], items: readonly Item[], turnId: string): string | null {
@@ -1592,9 +1573,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [activeOptId, agentId, hidden, threadConv?.status]);
 
   const { freshIds, prependedIds } = useThreadArrivals(agentId, threadReady, entryIds, Boolean(threadConv?.cached));
+  const replyIds = useMemo(() => entries.flatMap((e) => (e.k === "prose" ? [e.id] : [])), [entries]);
   const unseenReplies = useUnseenReplies(
     agentId,
-    entries,
+    replyIds,
     freshIds,
     !pinned && threadReady && !threadConv?.cached && !threadConv?.hasNewer,
   );
@@ -3623,17 +3605,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               });
             },
             quoteMessage: (text) => {
-              const quoted = text
-                .trim()
-                .split("\n")
-                .map((line) => `> ${line}`)
-                .join("\n");
-              if (!quoted) return;
-              api.ui.getState().set((s) => {
-                const cur = s.drafts[target] ?? "";
-                const next = cur.trim() ? `${cur}\n\n${quoted}\n\n` : `${quoted}\n\n`;
-                return { drafts: { ...s.drafts, [target]: next } };
-              });
+              api.ui
+                .getState()
+                .set((s) => ({ drafts: { ...s.drafts, [target]: appendQuote(s.drafts[target] ?? "", text) } }));
               requestAnimationFrame(() =>
                 scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
               );

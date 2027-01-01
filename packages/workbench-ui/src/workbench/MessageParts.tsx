@@ -1,10 +1,13 @@
 import { type ComponentPropsWithRef, type ReactNode, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { Markdown } from "../markdown.tsx";
 import { useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { useOptionalUi } from "../state/ui-store.ts";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
+import { trackMotionVisibility } from "../ui/motion-visibility.ts";
+import type { MenuItem } from "../ui/overlays.tsx";
 import { handleComposerSendKey } from "./composer-keys.ts";
 import { extractGoalCommand } from "./GoalDock.tsx";
 import { LazyComposerEditor } from "./LazyComposerEditor.tsx";
@@ -12,51 +15,99 @@ import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
 import { hasRichUserMarkdown, UserMessageContent, type UserMessageContentProps } from "./UserMessageContent.tsx";
 import { useMessageTap } from "./use-message-tap.ts";
 
+// Personal replies opt into workspace resolution. For shared text the only
+// available renderer is the formatting-only Markdown profile.
+type ReplyMarkdown = Omit<React.ComponentProps<typeof Markdown>, "inert" | "text" | "cls" | "streaming" | "onCopy">;
 export function AssistantMessage({
   turnId,
+  entryId,
+  text,
+  findState,
+  onCopy,
+  markdown,
   hasFoot,
-  streaming,
+  streaming = false,
+  children,
   ...props
-}: ComponentPropsWithRef<"div"> & {
+}: Omit<ComponentPropsWithRef<"div">, "onCopy"> & {
   turnId: string;
+  entryId: string;
+  text: string;
+  findState?: "active" | "match" | undefined;
+  onCopy: (text: string) => void;
   hasFoot: boolean;
   streaming?: boolean | undefined;
+  markdown: ReplyMarkdown | "inert";
 }) {
   return (
     <div
       className="m prose"
       data-msg-role="assistant"
       data-msg-turn-id={turnId}
+      data-msg-entry-id={entryId}
+      data-find-entry={entryId}
+      data-find-hit={findState}
       data-has-foot={hasFoot ? "true" : undefined}
       data-streaming={streaming ? "true" : undefined}
       {...props}
-    />
-  );
-}
-
-export function TurnFooter({ latest, fresh, children }: { latest: boolean; fresh?: boolean; children: ReactNode }) {
-  return (
-    <div className="turn-foot" data-latest={latest ? "true" : undefined} data-fresh-foot={fresh ? "true" : undefined}>
+    >
+      {text && (
+        <Markdown
+          {...(markdown === "inert" ? { inert: true } : markdown)}
+          text={text}
+          cls="prose-a"
+          streaming={streaming}
+          onCopy={onCopy}
+        />
+      )}
       {children}
     </div>
   );
 }
 
-export function AnswerActions({
+export function TurnFooter({
+  latest,
+  fresh,
   text,
   onCopy,
+  actions,
   children,
 }: {
+  latest: boolean;
+  fresh?: boolean;
   text: string;
   onCopy: (text: string) => void;
+  actions?: ReactNode;
   children?: ReactNode;
 }) {
   const t = useT();
   return (
-    <fieldset className="msg-acts" aria-label={t("msg.answerActions")}>
-      <CopyButton text={text} label={t("msg.copyAnswer")} onCopy={onCopy} />
+    <div className="turn-foot" data-latest={latest ? "true" : undefined} data-fresh-foot={fresh ? "true" : undefined}>
+      {text && (
+        <fieldset className="msg-acts" aria-label={t("msg.answerActions")}>
+          <CopyButton text={text} label={t("msg.copyAnswer")} onCopy={onCopy} />
+          {actions}
+        </fieldset>
+      )}
       {children}
-    </fieldset>
+    </div>
+  );
+}
+
+export function MessageMoreButton({ side, items }: { side: "user" | "assistant"; items: () => MenuItem[] }) {
+  const api = useShell(),
+    t = useT();
+  return (
+    <button
+      type="button"
+      className="ibtn"
+      aria-label={t("common.more")}
+      aria-haspopup="menu"
+      data-tip={t("common.more")}
+      onClick={(event) => api.overlays.menu(event.currentTarget, items(), { align: side === "user" ? "end" : "start" })}
+    >
+      <Icon name="more" />
+    </button>
   );
 }
 
@@ -123,6 +174,11 @@ export function CopyButton({ text, label, onCopy }: { text: string; label: strin
 }
 
 export function LiveActivity({
+  label,
+  kind,
+  optimistic,
+  children,
+  hover,
   phaseIcon,
   waiting,
   active,
@@ -130,6 +186,11 @@ export function LiveActivity({
   detailText,
   detailMono,
 }: {
+  label: string;
+  kind?: string | undefined;
+  optimistic?: boolean | undefined;
+  children?: ReactNode;
+  hover?: React.HTMLAttributes<HTMLDivElement>;
   phaseIcon: ThreadIconKind;
   waiting?: boolean;
   active: boolean;
@@ -138,7 +199,16 @@ export function LiveActivity({
   detailMono?: boolean;
 }) {
   return (
-    <>
+    <div
+      ref={waiting ? undefined : trackMotionVisibility}
+      className="live"
+      data-s={waiting ? "waiting" : "running"}
+      data-kind={kind}
+      data-optimistic={optimistic ? "true" : undefined}
+      role="status"
+      aria-label={label}
+      {...hover}
+    >
       <span className="live-mark">
         <span key={phaseIcon} className="live-glyph">
           <ThreadIcon kind={phaseIcon} live={!waiting} />
@@ -150,7 +220,8 @@ export function LiveActivity({
         </b>
         {detailText ? <span className={`live-detail${detailMono ? " mono" : ""}`}>{detailText}</span> : null}
       </span>
-    </>
+      {children}
+    </div>
   );
 }
 

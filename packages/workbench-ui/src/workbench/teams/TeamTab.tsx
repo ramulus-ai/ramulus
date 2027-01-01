@@ -8,29 +8,31 @@ import { Icon } from "../../icons.tsx";
 import { Markdown } from "../../markdown.tsx";
 import { useFormTier, useShell, useTabHidden } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
-import { primaryChord, resolveShortcutEvent } from "../../state/shortcuts.ts";
+import { primaryChord } from "../../state/shortcuts.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
 import { openComposerAttachMenu } from "../ComposerAttachMenu.tsx";
 import { QueueButton, SendButton, StopButton } from "../ComposerButtons.tsx";
-import { ComposerModeBar } from "../ComposerModeBar.tsx";
+
 import {
   ComposerAddButton,
   ComposerDock,
   ComposerExpandButton,
+  ComposerInput,
   ComposerSurface,
   ComposerToolbar,
   useComposerMode,
   useComposerSurface,
 } from "../ComposerSurface.tsx";
-import { canExpandDraft, handleComposerSendKey } from "../composer-keys.ts";
+import { canExpandDraft } from "../composer-keys.ts";
 import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
-import { type ComposerEditorHandle, LazyComposerEditor } from "../LazyComposerEditor.tsx";
+import type { ComposerEditorHandle } from "../LazyComposerEditor.tsx";
+import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../message-draft.ts";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
 import { ThreadStage, useThreadFind } from "../ThreadStage.tsx";
 import { escapeFindAttr, scrollToFindMatch, useThreadHighlights } from "../thread-find.ts";
 import { messageMenuItems, threadMenuTarget } from "../thread-menu.ts";
-import { useThreadScroll } from "../use-thread-scroll.ts";
+import { useThreadArrivals, useThreadScroll, useUnseenReplies } from "../use-thread-scroll.ts";
 import { errorText } from "./error.ts";
 import {
   type Draft,
@@ -126,6 +128,7 @@ export function TeamConversation({
 }) {
   const api = useShell(),
     t = useT();
+  const directory = useTeamDirectory();
   const { workspace, id, item } = teamTarget(tabKey);
   const { view, connection, drafts } = session;
   const thread = view.threads.find((th) => th.workspaceId === workspace && th.threadId === item);
@@ -135,6 +138,14 @@ export function TeamConversation({
     const value = members.get(id) ?? t("team.former");
     return !raw && id === view.memberId ? t("team.self", { name: value }) : value;
   };
+  const historyPrompts = useMemo(
+    () =>
+      thread?.turns
+        .filter((turn) => turn.authorMemberId === view.memberId && turn.status !== "queued" && turn.text.trim())
+        .map((turn) => turn.text)
+        .reverse(),
+    [thread?.turns, view.memberId],
+  );
   const draft = useStore(drafts, (s) => s[tabKey] ?? empty);
   const change = (patch: Partial<Draft>) =>
     drafts.setState((s) => ({ [tabKey]: { ...(s[tabKey] ?? empty), ...patch } }));
@@ -147,6 +158,22 @@ export function TeamConversation({
   const hidden = useTabHidden();
   const scroll = useThreadScroll({ agentId: tabKey, ready: !!thread || !item, pendingSend: !!draft.busy || !!active });
   const { pinToLatest, scrollRef, detachForNavigation } = scroll;
+  const { entryIds, replyIds } = useMemo(() => {
+    const entryIds: string[] = [],
+      replyIds: string[] = [];
+    for (const turn of thread?.turns ?? []) {
+      entryIds.push(`user:${turn.turnId}`);
+      if (turn.reply && turn.status !== "queued") {
+        const id = `reply:${turn.turnId}`;
+        entryIds.push(id);
+        replyIds.push(id);
+      }
+    }
+    return { entryIds, replyIds };
+  }, [thread?.turns]);
+  const { freshIds } = useThreadArrivals(tabKey, !!thread, entryIds);
+  const unseen = useUnseenReplies(tabKey, replyIds, freshIds, !!thread && !scroll.pinned);
+  const attention = canWrite && stoppable?.requests.some((r) => r.kind === "permission");
   const editorRef = useRef<ComposerEditorHandle>(null);
   const find = useThreadFind();
   const { trimmedFindQuery, findOpen, findStepNonce } = find;
@@ -175,6 +202,14 @@ export function TeamConversation({
     detachForNavigation();
     if (!scrollToFindMatch(viewport, row, needles)) row.scrollIntoView?.({ block: "center" });
   }, [activeHit, hidden, scrollRef, detachForNavigation, needles, findStepNonce]);
+  // Delayed menu and toast actions must still target the original grant and draft store.
+  const currentDraft = () => {
+    const session = directory.store.getState().find((source) => source.id === id)?.session;
+    if (session?.drafts !== drafts || session.view.level !== "collaborate" || session.view.expiresAt <= Date.now())
+      return;
+    const current = drafts.getState()[tabKey] ?? empty;
+    if (!current.busy && !current.unknown) return current;
+  };
   // Share the in-flight command and receipt ID across splits, even if a tab is remounted.
   const submit = async (command?: TeamCommand): Promise<string | null> => {
     const current = drafts.getState()[tabKey] ?? empty;
@@ -184,17 +219,27 @@ export function TeamConversation({
     const sent =
       current.unknown?.sent ??
       (command?.type === "agent.create" || command?.type === "agent.send" ? current.text : undefined);
+    const withdrawn =
+      current.unknown?.withdrawn ??
+      (command?.type === "agent.followUp.withdraw"
+        ? thread?.turns.find((turn) => turn.turnId === command.expectedTurnId)?.text
+        : undefined);
     change({ busy: true, error: null });
     try {
       const result = command ? await connection.command(command, commandId) : await connection.receipt(commandId);
       const value = drafts.getState()[tabKey]?.text;
       drafts.setState({ [tabKey]: { text: sent === value ? "" : (value ?? "") } });
+      if (withdrawn && currentDraft())
+        offerWithdrawnMessage(api, () => {
+          const draft = currentDraft();
+          if (draft) change({ text: restoreWithdrawnText(draft.text, withdrawn) });
+        });
       if (sent !== undefined) pinToLatest();
       if (!item) api.replaceKey(tabKey, teamTab(id, workspace, result.threadId));
       return null;
     } catch (error) {
       const uncertain = error instanceof HostRequestError && error.code === "team_unknown";
-      change({ busy: false, error, ...(uncertain ? { unknown: { id: commandId, sent } } : {}) });
+      change({ busy: false, error, ...(uncertain ? { unknown: { id: commandId, sent, withdrawn } } : {}) });
       return errorText(t, error);
     }
   };
@@ -232,6 +277,7 @@ export function TeamConversation({
           draft={draft}
           change={change}
           start={!item}
+          historyPrompts={historyPrompts}
           onFind={find.openFind}
           send={send}
           actions={
@@ -281,14 +327,28 @@ export function TeamConversation({
     );
   }
   const onAddToChat = ({ text }: ThreadSelectionQuote, note?: string) => {
-    const current = drafts.getState()[tabKey] ?? empty;
-    if (current.busy || current.unknown) return;
-    const quote = text
-      .split("\n")
-      .map((line) => `> ${line}`)
-      .join("\n");
-    change({ text: [current.text, quote, note].filter(Boolean).join("\n\n") + (note ? "" : "\n\n") });
+    const current = currentDraft();
+    if (!current) return;
+    change({ text: appendQuote(current.text, text, note) });
     requestAnimationFrame(() => editorRef.current?.focus());
+  };
+  const menuItems = (text: string, row?: HTMLElement | null) => {
+    const items = text
+      ? messageMenuItems(
+          api,
+          row,
+          text,
+          canWrite && !unknown ? (excerpt) => onAddToChat({ text: excerpt }) : undefined,
+          !!draft.busy || !!draft.unknown,
+        )
+      : [];
+    items.push({
+      label: t("chat.find"),
+      icon: "search",
+      kbd: primaryChord("conversation-find", api.ui.getState().prefs.shortcuts),
+      run: find.openFind,
+    });
+    return items;
   };
   return (
     <ThreadStage
@@ -298,22 +358,7 @@ export function TeamConversation({
         const row = target.closest<HTMLElement>("[data-msg-turn-id]");
         const turn = thread?.turns.find((turn) => turn.turnId === row?.dataset.msgTurnId);
         const message = row?.dataset.msgRole === "user" ? turn?.text : turn?.reply;
-        const items = message
-          ? messageMenuItems(
-              api,
-              row,
-              message,
-              canWrite && !unknown ? (text) => onAddToChat({ text }) : undefined,
-              !!draft.busy || !!draft.unknown,
-            )
-          : [];
-        items.push({
-          label: t("chat.find"),
-          icon: "search",
-          kbd: primaryChord("conversation-find", api.ui.getState().prefs.shortcuts),
-          run: find.openFind,
-        });
-        api.overlays.menu(e.currentTarget, items, { point: { x: e.clientX, y: e.clientY } });
+        api.overlays.menu(e.currentTarget, menuItems(message ?? "", row), { point: { x: e.clientX, y: e.clientY } });
       }}
       scroll={scroll}
       className="team-conv"
@@ -321,7 +366,13 @@ export function TeamConversation({
       executing={!!active}
       search={{ find, count: hits.length }}
       overlays={thread && <TeamTurnNavigator turns={thread.turns} scroll={scroll} hidden={hidden || findOpen} />}
-      jump={{ visible: scroll.showJump, unseen: 0, executing: !!queued, onJump: () => scroll.jumpToLatest() }}
+      jump={{
+        visible: scroll.showJump,
+        unseen,
+        attention: !!attention,
+        executing: !!active,
+        onJump: () => scroll.jumpToLatest(),
+      }}
       selection={
         canWrite && thread && !unknown
           ? {
@@ -358,6 +409,8 @@ export function TeamConversation({
         <Turn
           key={turn.turnId}
           turn={turn}
+          menuItems={menuItems}
+          fresh={freshIds}
           userHit={hit(`user:${turn.turnId}`)}
           replyHit={hit(`reply:${turn.turnId}`)}
           latest={index === thread.turns.length - 1}
@@ -378,6 +431,7 @@ function TeamComposer({
   draft,
   change,
   start,
+  historyPrompts,
   onFind,
   send,
   editorRef,
@@ -387,6 +441,7 @@ function TeamComposer({
   draft: Draft;
   change: (patch: Partial<Draft>) => void;
   start: boolean;
+  historyPrompts: readonly string[] | undefined;
   onFind: () => void;
   send: () => void;
   editorRef: React.RefObject<ComposerEditorHandle | null>;
@@ -398,7 +453,7 @@ function TeamComposer({
   const mode = useComposerMode();
   const surface = useComposerSurface({ ...mode, editorRef, fold: !start, getText: () => draft.text });
   const { editorExpanded, previewMode, setPreviewMode } = mode;
-  const { foldedCaretLock, sendKey, isVirtualKb } = surface;
+  const { isVirtualKb } = surface;
   const disabled = !!draft.busy || !!draft.unknown;
   const text = draft.text.trim();
   const tooLong = text.length > 32000;
@@ -414,48 +469,18 @@ function TeamComposer({
       hasText={!!text}
       banner={tooLong || !!draft.error}
     >
-      {editorExpanded && (
-        <ComposerModeBar
-          text={draft.text}
-          previewMode={previewMode}
-          onChangeMode={(next) => {
-            setPreviewMode(next);
-            if (!next) requestAnimationFrame(() => editorRef.current?.focus());
-          }}
-          onFormat={(action) => editorRef.current?.format(action)}
-        />
-      )}
-      {editorExpanded && previewMode && (
-        <div className="composer-preview-pane composer-pane-in">
-          <Markdown inert text={draft.text} cls="prose-u" />
-        </div>
-      )}
-      <LazyComposerEditor
-        ref={editorRef}
+      <ComposerInput
+        surface={surface}
+        historyPrompts={historyPrompts}
+        previewMode={previewMode}
+        setPreviewMode={setPreviewMode}
+        preview={<Markdown inert text={draft.text} cls="prose-u" />}
         value={draft.text}
-        className={editorExpanded && previewMode ? "is-hidden" : undefined}
         placeholder={t("team.new")}
         ariaLabel={t("team.new")}
-        expanded={editorExpanded}
         disabled={disabled}
-        enterKeyHint={surface.enterKeyHint}
-        onChange={(text) => {
-          foldedCaretLock.disarm();
-          change({ text });
-        }}
-        onBlur={foldedCaretLock.disarm}
-        onKeyDown={(e) => {
-          if (e.isComposing || e.keyCode === 229) return false;
-          if (
-            resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] }) ===
-            "expand-composer"
-          ) {
-            e.preventDefault();
-            surface.toggleEditorExpanded();
-            return true;
-          }
-          return handleComposerSendKey(e, sendKey, isVirtualKb, send);
-        }}
+        onChange={(text) => change({ text })}
+        onSend={send}
       />
       <ComposerToolbar
         mobile={mobile}

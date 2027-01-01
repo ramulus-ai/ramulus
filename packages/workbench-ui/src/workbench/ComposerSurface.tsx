@@ -14,10 +14,12 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
+import { resolveShortcutEvent, type ShortcutId } from "../state/shortcuts.ts";
 import { useOptionalUi, useShortcutChord } from "../state/ui-store.ts";
 import { ChristmasTrim } from "./ChristmasTrim.tsx";
-import { useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
-import type { ComposerEditorHandle } from "./LazyComposerEditor.tsx";
+import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
+import { handleComposerSendKey } from "./composer-keys.ts";
+import { type ComposerEditorHandle, type ComposerEditorProps, LazyComposerEditor } from "./LazyComposerEditor.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 
 export function useComposerMode() {
@@ -53,6 +55,7 @@ export function useComposerSurface({
     (env.formFactor === "tablet" || env.os === "ipados");
   const expandKbd = useShortcutChord("expand-composer");
 
+  const recall = useRef<{ index: number; text: string } | null>(null);
   const compactExpandStateRef = useRef<{
     visuallyCompact: boolean;
     restingCapsule: boolean;
@@ -91,6 +94,7 @@ export function useComposerSurface({
     expanded,
     editorExpanded,
     editorRef,
+    recall,
     compactExpandStateRef,
     foldedCaretLock,
     toggleEditorExpanded,
@@ -296,5 +300,100 @@ export function ComposerAddButton({
       <Icon name="plus" />
       {materialCount > 0 ? <span className="attach-badge num">{materialCount}</span> : null}
     </button>
+  );
+}
+
+// The caller owns the draft store and session capabilities. Keep the editor
+// mounted while previewing so undo history and selection survive mode changes.
+export function ComposerInput({
+  surface,
+  previewMode,
+  setPreviewMode,
+  preview,
+  historyPrompts,
+  onChange,
+  onBlur,
+  onKeyDown,
+  onSend,
+  ...editor
+}: Omit<ComposerEditorProps, "expanded" | "enterKeyHint" | "className" | "onKeyDown"> & {
+  surface: Surface;
+  previewMode: boolean;
+  setPreviewMode: (value: boolean) => void;
+  preview: ReactNode;
+  historyPrompts?: readonly string[] | undefined;
+  onKeyDown?: (event: KeyboardEvent, shortcut: ShortcutId | null) => boolean | undefined;
+  onSend: (alternate: boolean) => void;
+}) {
+  const api = useShell();
+  const { editorRef, editorExpanded, foldedCaretLock, recall } = surface;
+  const showingPreview = editorExpanded && previewMode;
+  return (
+    <>
+      {editorExpanded && (
+        <ComposerModeBar
+          text={editor.value}
+          previewMode={previewMode}
+          onChangeMode={(next) => {
+            setPreviewMode(next);
+            if (!next) requestAnimationFrame(() => editorRef.current?.focus());
+          }}
+          onFormat={(action) => editorRef.current?.format(action)}
+        />
+      )}
+      {showingPreview && <div className="composer-preview-pane composer-pane-in">{preview}</div>}
+      <LazyComposerEditor
+        {...editor}
+        ref={editorRef}
+        expanded={editorExpanded}
+        className={showingPreview ? "is-hidden" : undefined}
+        enterKeyHint={surface.enterKeyHint}
+        onChange={(text, tokens) => {
+          foldedCaretLock.disarm();
+          if (recall.current?.text !== text) recall.current = null;
+          onChange(text, tokens);
+        }}
+        onBlur={() => {
+          foldedCaretLock.disarm();
+          onBlur?.();
+        }}
+        onKeyDown={(event) => {
+          if (event.isComposing || event.keyCode === 229) return false;
+          const shortcut = resolveShortcutEvent(event, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] });
+          if (shortcut === "expand-composer") {
+            event.preventDefault();
+            surface.toggleEditorExpanded();
+            return true;
+          }
+          const handled = onKeyDown?.(event, shortcut);
+          if (handled !== undefined) return handled;
+          if (
+            historyPrompts?.length &&
+            (event.key === "ArrowUp" || event.key === "ArrowDown") &&
+            !event.metaKey &&
+            !event.ctrlKey &&
+            !event.shiftKey &&
+            !event.altKey
+          ) {
+            const last = recall.current;
+            // Edits from another pane must never be overwritten by an old recall cursor.
+            const index = last && last.text === editor.value ? last.index : -1;
+            const up = event.key === "ArrowUp";
+            if (index >= 0 || (up && editorRef.current?.isEmpty())) {
+              const next = up ? Math.min(historyPrompts.length - 1, index + 1) : index - 1;
+              const text = historyPrompts[next] ?? "";
+              event.preventDefault();
+              recall.current = next < 0 ? null : { index: next, text };
+              editorRef.current?.setText(text);
+              return true;
+            }
+          }
+          return handleComposerSendKey(event, surface.sendKey, surface.isVirtualKb, (alternate) => {
+            recall.current = null;
+            onSend(alternate);
+          });
+        }}
+      />
+    </>
   );
 }
