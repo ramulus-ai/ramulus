@@ -297,6 +297,132 @@ it.each(["reading", "hidden", "idle"] as const)(
   },
 );
 
+it.each(["missed online", "stale offline", "online event"] as const)(
+  "recovers the remote cursor and waiting readers after a disconnect (%s)",
+  async (scenario) => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
+    const net = { onLine: true };
+    vi.stubGlobal("navigator", net);
+    vi.stubGlobal("window", new EventTarget());
+    const drop = deferred<void>();
+    const attempts: number[] = [];
+    const client = createHostClient({ baseUrl: "https://host.example" });
+    const page = { messages: [], hasMore: false, hasNewer: false, oldestSeq: null, newestSeq: null };
+    const messages = vi
+      .spyOn(client.companion!, "messages")
+      .mockResolvedValueOnce({ ...page, seq: 3 })
+      .mockResolvedValue({ ...page, seq: 4 });
+    const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({
+      agentId,
+      seq: 4,
+      turns: [],
+      items: [reply("caught up")],
+    }));
+    const { store } = await start({
+      baseUrl: client.baseUrl,
+      companion: client.companion!,
+      conversation,
+      async *observe(since, signal, open) {
+        attempts.push(since);
+        open?.();
+        if (attempts.length === 1) {
+          yield { type: "host.cursor", seq: 4 };
+          await drop.promise;
+          return;
+        }
+        await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      },
+    });
+    const leave = store.subscribeCompanion!("c", () => {});
+    await store.loadCompanionMessages!("c");
+    net.onLine = false;
+    window.dispatchEvent(new Event("offline"));
+    drop.resolve();
+    await advance();
+    expect(store.getState().connection).toBe("reconnecting");
+    store.setObservedAgents?.(["a"]);
+    await store.loadConversation("a", { silent: true });
+    await store.loadCompanionMessages!("c");
+    await advance(scenario === "online event" ? 100 : 4_999);
+    expect(attempts).toEqual([3]);
+    expect(conversation).not.toHaveBeenCalled();
+    expect(messages).toHaveBeenCalledTimes(1);
+    if (scenario !== "stale offline") net.onLine = true;
+    if (scenario === "online event") window.dispatchEvent(new Event("online"));
+    await advance(250);
+    expect(attempts).toEqual([3, 4]);
+    expect(store.getState().connection).toBe("live");
+    expect(conversation).toHaveBeenCalledTimes(1);
+    expect(store.getConversation?.("a")?.items).toEqual([reply("caught up")]);
+    expect(store.getCompanionConversation!("c")?.seq).toBe(4);
+    leave();
+    await advance(60_000);
+    expect(attempts).toEqual([3, 4]);
+  },
+);
+
+it("backs off offline snapshot attempts, waits when hidden and cancels on suspension", async () => {
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  vi.stubGlobal("navigator", { onLine: false });
+  const read = vi.fn(async () => {
+    throw new TypeError("Failed to fetch");
+  });
+  const { store, doc } = await start({ baseUrl: "https://host.example", snapshot: read });
+  await advance(14_999);
+  expect(read).toHaveBeenCalledTimes(2);
+  await advance(1);
+  expect(read).toHaveBeenCalledTimes(3);
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance(90_000);
+  expect(read).toHaveBeenCalledTimes(3);
+  doc.visibilityState = "visible";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance();
+  expect(read).toHaveBeenCalledTimes(4);
+  store.suspend?.();
+  await advance(90_000);
+  expect(read).toHaveBeenCalledTimes(4);
+});
+
+it("stops offline retries when the Host rejects authorization", async () => {
+  vi.stubGlobal("navigator", { onLine: false });
+  const read = vi
+    .fn<HostClient["snapshot"]>()
+    .mockRejectedValueOnce(new TypeError("Failed to fetch"))
+    .mockRejectedValue(new HostRequestError(401, "device_unauthorized", "denied"));
+  const { store } = await start({ baseUrl: "https://host.example", snapshot: read });
+  await advance(60_000);
+  expect(store.getState().connection).toBe("unauthorized");
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it("wakes an offline retry on return even when the Relay idle timer fired after the stream closed", async () => {
+  const drop = deferred<void>();
+  let attempts = 0;
+  const { doc, store } = await start({
+    baseUrl: "https://host.example",
+    getRouteKind: () => "relay",
+    async *observe(_since, signal, open) {
+      open?.();
+      if (++attempts === 1) await drop.promise;
+      else await new Promise<void>((done) => signal.addEventListener("abort", () => done(), { once: true }));
+      yield* [];
+    },
+  });
+  doc.visibilityState = "hidden";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  vi.stubGlobal("navigator", { onLine: false });
+  drop.resolve();
+  await advance(30_000);
+  expect(attempts).toBe(1);
+  doc.visibilityState = "visible";
+  doc.dispatchEvent(new Event("visibilitychange"));
+  await advance(250);
+  expect(attempts).toBe(2);
+  expect(store.getState().connection).toBe("live");
+});
+
 it("follows new text promptly through a prolonged stream outage and backs off once progress stops", async () => {
   let seq = 3;
   const conversation = vi.fn<HostClient["conversation"]>(async (agentId) => ({

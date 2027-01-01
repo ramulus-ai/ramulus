@@ -1727,7 +1727,7 @@ describe("store", () => {
     cache.close();
   });
 
-  it("pauses reconnect retries while offline and wakes immediately on recheck()", async () => {
+  it("slows remote retries while offline and wakes immediately on recheck()", async () => {
     vi.stubGlobal("navigator", { onLine: false });
     const first = eventStream();
     const second = eventStream();
@@ -1749,7 +1749,7 @@ describe("store", () => {
 
     first.end();
     await waitForState(store, (s) => s.connection === "reconnecting");
-    // While navigator.onLine === false, reconnect timer stays paused.
+    // An offline hint suppresses the short 10 ms retry interval.
     await new Promise((r) => setTimeout(r, 40));
     expect(streams).toBe(1);
 
