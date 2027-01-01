@@ -1,5 +1,4 @@
-// First-class Delegation Handoff Card used both in Companion conversation stream
-// and in the flat right panel (Outbound / Inbound delegation sections).
+// Delegation handoffs share replies, results and artifacts across Talk, details and Work.
 import type { CompanionDelegation, CompanionSummary } from "@ramulus/core";
 import { companionFsWorkspaceId, DEFAULT_COMPANION_APPEARANCE } from "@ramulus/core";
 import { useLayoutEffect, useRef, useState } from "react";
@@ -12,6 +11,7 @@ import { canAnimateStage } from "../shell/stage-motion.ts";
 import { motionTime } from "../ui/gesture-motion.ts";
 import { fileKey } from "../workbench/keys.ts";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
+import { PanelRow, WorkSubtitle } from "./CompanionPanelRow.tsx";
 import { CompanionTabButton } from "./CompanionTabButton.tsx";
 import {
   type CompanionDelegationTarget,
@@ -26,7 +26,7 @@ export interface CompanionDelegationCardProps {
   currentCompanionId: string;
   currentHostId?: string | null | undefined;
   targets?: readonly CompanionDelegationTarget[] | undefined;
-  variant?: "stream" | "panel";
+  variant?: "stream" | "panel" | "work";
   onReply?: ((delegationId: string, text: string) => Promise<{ error?: string | null } | unknown>) | undefined;
   onCancel?: ((delegationId: string) => Promise<unknown>) | undefined;
   onOpenArtifact?: ((artifactId: string, name: string) => void) | undefined;
@@ -184,62 +184,104 @@ export function CompanionDelegationCard({
       data-tone={tone}
       aria-label={`${t("companion.delegate.handoff")}: ${delegation.title}`}
     >
-      <header className="companion-del-head">
-        <div className="companion-del-pair">
-          <button
-            type="button"
-            className="companion-del-av-btn"
-            disabled={!fromCompanion}
-            onClick={() => jumpToCompanion(fromCompanion)}
-            data-tip={fromName}
-            aria-label={fromName}
-          >
+      {variant === "work" ? (
+        <PanelRow
+          icon={
             <CompanionAvatar
-              companionId={fromCompanion?.companionId}
-              appearance={fromCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE}
-              state={active && isOutbound ? "thinking" : "idle"}
-              size={variant === "panel" ? 24 : 28}
-            />
-          </button>
-          <span className="companion-del-arrow" aria-hidden="true">
-            <Icon name="arrowR" cls="xs" />
-          </span>
-          <button
-            type="button"
-            className="companion-del-av-btn"
-            disabled={!toCompanion}
-            onClick={() => jumpToCompanion(toCompanion)}
-            data-tip={toCompanion ? t("companion.delegate.jumpTarget", { name: toName }) : toName}
-            aria-label={toName}
-          >
-            <CompanionAvatar
-              companionId={toCompanion?.companionId}
-              appearance={toCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE}
+              companionId={peerCompanion?.companionId}
+              appearance={peerCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE}
               state={needsInput ? "waiting" : active ? "running" : "idle"}
-              size={variant === "panel" ? 24 : 28}
+              size={30}
             />
-          </button>
-          <div className="companion-del-who">
-            <b className="ell">{isOutbound ? toName : fromName}</b>
-            <span className="companion-del-host ell">{transportLabel}</span>
+          }
+          title={delegation.title}
+          tooltip={[delegation.title, isOutbound ? toName : fromName, transportLabel].join(" · ")}
+          subtitle={
+            <WorkSubtitle icon={isOutbound ? "arrowUp" : "arrowDown"} label={t("companion.inspector.delegations")}>
+              <span>
+                {t(isOutbound ? "companion.panel.outboundDelegations" : "companion.panel.inboundDelegations")}
+              </span>
+              {" · "}
+              {t(`companion.delegate.status.${delegation.status}`)}
+              {" · "}
+              {isOutbound ? toName : fromName}
+            </WorkSubtitle>
+          }
+          onClick={peerCompanion ? () => jumpToCompanion(peerCompanion) : undefined}
+          actions={
+            active && onCancel ? (
+              <button
+                type="button"
+                className="ibtn sm"
+                aria-label={t("companion.delegate.cancel")}
+                data-tip={t("companion.delegate.cancel")}
+                onClick={() => void onCancel(delegation.delegationId)}
+              >
+                <Icon name="stop" cls="xs" />
+              </button>
+            ) : null
+          }
+        />
+      ) : (
+        <header className="companion-del-head">
+          <div className="companion-del-pair">
+            <button
+              type="button"
+              className="companion-del-av-btn"
+              disabled={!fromCompanion}
+              onClick={() => jumpToCompanion(fromCompanion)}
+              data-tip={fromName}
+              aria-label={fromName}
+            >
+              <CompanionAvatar
+                companionId={fromCompanion?.companionId}
+                appearance={fromCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE}
+                state={active && isOutbound ? "thinking" : "idle"}
+                size={variant === "panel" ? 24 : 28}
+              />
+            </button>
+            <span className="companion-del-arrow" aria-hidden="true">
+              <Icon name="arrowR" cls="xs" />
+            </span>
+            <button
+              type="button"
+              className="companion-del-av-btn"
+              disabled={!toCompanion}
+              onClick={() => jumpToCompanion(toCompanion)}
+              data-tip={toCompanion ? t("companion.delegate.jumpTarget", { name: toName }) : toName}
+              aria-label={toName}
+            >
+              <CompanionAvatar
+                companionId={toCompanion?.companionId}
+                appearance={toCompanion?.appearance ?? DEFAULT_COMPANION_APPEARANCE}
+                state={needsInput ? "waiting" : active ? "running" : "idle"}
+                size={variant === "panel" ? 24 : 28}
+              />
+            </button>
+            <div className="companion-del-who">
+              <b className="ell">{isOutbound ? toName : fromName}</b>
+              <span className="companion-del-host ell">{transportLabel}</span>
+            </div>
           </div>
-        </div>
-        <span className="companion-del-pill" data-tone={tone}>
-          {tone === "ok" ? <Icon name="check" cls="xs" /> : null}
-          <span>{t(`companion.delegate.status.${delegation.status}`)}</span>
-        </span>
-      </header>
+          <span className="companion-del-pill" data-tone={tone}>
+            {tone === "ok" ? <Icon name="check" cls="xs" /> : null}
+            <span>{t(`companion.delegate.status.${delegation.status}`)}</span>
+          </span>
+        </header>
+      )}
 
-      <div className="companion-del-body">
-        <div className="companion-del-title">{delegation.title}</div>
-        {delegation.brief && variant === "stream" ? <p className="companion-del-brief">{delegation.brief}</p> : null}
-        {delegation.resultSummary ? (
-          <div className="companion-del-result">
-            <Icon name={tone === "ok" ? "check" : "info"} cls="xs" />
-            <span>{delegation.resultSummary}</span>
-          </div>
-        ) : null}
-      </div>
+      {variant !== "work" || delegation.resultSummary ? (
+        <div className="companion-del-body">
+          {variant !== "work" ? <div className="companion-del-title">{delegation.title}</div> : null}
+          {delegation.brief && variant === "stream" ? <p className="companion-del-brief">{delegation.brief}</p> : null}
+          {delegation.resultSummary ? (
+            <div className="companion-del-result">
+              <Icon name={tone === "ok" ? "check" : "info"} cls="xs" />
+              <span>{delegation.resultSummary}</span>
+            </div>
+          ) : null}
+        </div>
+      ) : null}
 
       {needsInput ? (
         <div className="companion-del-needs-box">
@@ -285,7 +327,7 @@ export function CompanionDelegationCard({
             <CompanionTabButton
               key={`${art.sha256}:${art.name}`}
               tabKey={
-                variant === "panel" && onOpenArtifact
+                variant !== "stream" && onOpenArtifact
                   ? fileKey(companionFsWorkspaceId(currentCompanionId), art.immutableRelPath)
                   : undefined
               }
@@ -300,7 +342,7 @@ export function CompanionDelegationCard({
         </div>
       ) : null}
 
-      {peerCompanion || (active && onCancel) ? (
+      {variant !== "work" && (peerCompanion || (active && onCancel)) ? (
         <footer className="companion-del-foot">
           {peerCompanion ? (
             <button type="button" className="btn xs ghost" onClick={() => jumpToCompanion(peerCompanion)}>

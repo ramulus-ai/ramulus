@@ -1092,6 +1092,115 @@ describe("Companion matter handoff", () => {
     expect(start?.[2]).not.toBe(save?.[2]);
   });
 
+  it("appends the next Work page on scroll, keeps resolved matters and avoids repeated reads", async () => {
+    const template = createFixtureState().companionMatters[companionId]![0]!;
+    const matters = Array.from({ length: 43 }, (_, i) => ({
+      ...template,
+      matterId: `matter-${i}`,
+      slug: `matter-${i}`,
+      title: `Entry ${i}`,
+      status: i === 0 ? ("resolved" as const) : ("active" as const),
+      updatedAt: i,
+    }));
+    const observers = new Map<Element, () => void>();
+    vi.stubGlobal(
+      "IntersectionObserver",
+      class {
+        private nodes = new Set<Element>();
+        private callback: IntersectionObserverCallback;
+        constructor(callback: IntersectionObserverCallback) {
+          this.callback = callback;
+        }
+        observe(node: Element) {
+          this.nodes.add(node);
+          observers.set(node, () =>
+            this.callback(
+              [{ target: node, isIntersecting: true } as IntersectionObserverEntry],
+              this as unknown as IntersectionObserver,
+            ),
+          );
+        }
+        unobserve(node: Element) {
+          observers.delete(node);
+        }
+        disconnect() {
+          for (const node of this.nodes) this.unobserve(node);
+        }
+      },
+    );
+    disposers.push(() => vi.unstubAllGlobals());
+    const { fixture, container } = mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue(matters);
+        vi.spyOn(client.companion!, "workers").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    const list = within(await screen.findByRole("list", { name: "Work" }));
+    await list.findByText("Entry 42");
+    expect(list.getAllByRole("listitem")).toHaveLength(20);
+    expect(container.querySelector(".companion-sec-toggle")).toBeNull();
+    expect(screen.queryByText("Entry 0")).toBeNull();
+    const showMore = screen.getByRole("button", { name: "Show more" });
+    const intersect = observers.get(showMore.parentElement!)!;
+    act(() => {
+      intersect();
+      intersect();
+    });
+    expect(list.getAllByRole("listitem")).toHaveLength(40);
+    fireEvent.click(showMore);
+    const all = list.getAllByRole("listitem");
+    expect(all).toHaveLength(43);
+    expect(within(all[42]!).getByText("Resolved")).toBeTruthy();
+    expect(within(all[42]!).queryByRole("button", { name: "Resolve matter" })).toBeNull();
+    expect(showMore.isConnected).toBe(false);
+    expect(fixture.companion!.matters).toHaveBeenCalledTimes(1);
+  });
+
+  it("reveals a standalone worker even when it is beyond the first Work page", async () => {
+    const template = createFixtureState().companionWorkers[companionId]![0]!;
+    const workers = Array.from({ length: 26 }, (_, i) => ({
+      ...template,
+      workerId: `worker-${i}`,
+      matterId: null,
+      title: `Job ${i}`,
+      updatedAt: i,
+    }));
+    const { ui } = mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "workers").mockResolvedValue(workers);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    await screen.findByText("Job 25");
+    expect(screen.queryByText("Job 0")).toBeNull();
+    act(() => ui.getState().set(() => ({ companionWorkerTarget: { companionId, workerId: "worker-0" } })));
+    await waitFor(() => expect(ui.getState().companionWorkerTarget).toBeNull());
+    expect(document.activeElement?.textContent).toContain("Job 0");
+  });
+
+  it("shows just one empty Work message after a failed task read recovers", async () => {
+    mountWithShell(
+      () => <CompanionPanel tab="work" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "matters").mockResolvedValue([]);
+        vi.spyOn(client.companion!, "workers").mockRejectedValueOnce(new Error("offline")).mockResolvedValue([]);
+        vi.spyOn(client.companion!, "delegations").mockResolvedValue([]);
+      },
+    );
+    const alert = await screen.findByRole("alert");
+    expect(screen.queryByText("None yet")).toBeNull();
+    fireEvent.click(within(alert).getByRole("button", { name: "Retry" }));
+    expect(await screen.findByText("None yet")).toBeTruthy();
+    expect(screen.queryByRole("alert")).toBeNull();
+  });
+
   it("opens the form from the Work panel in one click and keeps cancel free of side effects", async () => {
     const { host } = mountWithShell(() => <CompanionPanel tab="work" />, "en");
     const command = vi.spyOn(host, "command");
@@ -2249,9 +2358,9 @@ describe("Companion status, list, header, right sidebar panel & Settings search 
     await screen.findByText("审阅发布前中英文文档对齐");
     expect(await screen.findByText("E2E 日志分诊")).toBeTruthy();
 
-    // Work & Delegations tab exposes Matters, Workers, Outbound & Inbound Delegations flatly.
+    // The flat Work list retains delegation attachments as draggable file targets.
     ctx.ui.getState().set((s) => ({ rtab: { ...s.rtab, companion: "work" } }));
-    await screen.findByText("发出的委派");
+    await screen.findByRole("list", { name: "事项与委派" });
     const attachment = await screen.findByRole("button", { name: "scroll-bench.json" });
     const transfer = new DataTransfer();
     fireEvent.dragStart(attachment, { dataTransfer: transfer });

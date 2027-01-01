@@ -1345,30 +1345,40 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
     ),
   );
 
+  const t = useT();
+  const [readError, setReadError] = useState<{ id: string; message: string } | null>(null);
+  const readRequest = useRef(0);
   const loadWorkers = useCallback(
     async (force = false) => {
       if (!companionId) return [];
+      const request = ++readRequest.current;
+      setReadError(null);
       const cached = hostStore.getState().companionWorkers?.[companionId];
-      return (
-        (await runDedupedLoad(
-          hostStore,
-          `workers:${companionId}`,
-          cached ? COMPANION_WORKERS_TTL_MS : 0,
-          async () => hostStore.loadCompanionWorkers?.(companionId),
-          force,
-        )) ??
-        cached ??
-        []
-      );
+      try {
+        return (
+          (await runDedupedLoad(
+            hostStore,
+            `workers:${companionId}`,
+            cached ? COMPANION_WORKERS_TTL_MS : 0,
+            async () => hostStore.loadCompanionWorkers?.(companionId),
+            force,
+          )) ??
+          cached ??
+          []
+        );
+      } catch (err) {
+        if (request === readRequest.current) setReadError({ id: companionId, message: formatUserError(err, t) });
+        return cached ?? [];
+      }
     },
-    [hostStore, companionId],
+    [hostStore, companionId, t],
   );
   const refresh = useCallback(() => loadWorkers(true), [loadWorkers]);
 
   useEffect(() => {
     if (!companionId || tabHidden) return;
     // Keep the last projection usable while the Host is unreachable.
-    void loadWorkers().catch(() => {});
+    void loadWorkers();
   }, [companionId, loadWorkers, tabHidden]);
 
   const activeWorkers = useMemo(
@@ -1434,7 +1444,17 @@ export function useCompanionWorkers(companionId: string | null | undefined) {
     [hostStore, companionId],
   );
 
-  return { workers, activeWorkers, refresh, startWorker, sendWorker, stopWorker, archiveWorker };
+  return {
+    workers,
+    hasData: workers !== EMPTY_WORKERS,
+    error: readError && readError.id === companionId ? readError.message : null,
+    activeWorkers,
+    refresh,
+    startWorker,
+    sendWorker,
+    stopWorker,
+    archiveWorker,
+  };
 }
 
 /** Companion Delegations hook (`local`, `peer_direct`, `client_relay`, `reply`, `cancel`, `targets`). */
