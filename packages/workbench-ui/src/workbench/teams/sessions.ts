@@ -7,6 +7,7 @@ import type { ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
 import { type DraftMaterial, revokeDraftMaterialUrls } from "../../state/draft-store.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
+import type { OptimisticSend } from "../model/entries.ts";
 import { clearFileSession } from "../model/file-sessions.ts";
 import { mediaUrlPool } from "../rich/media-pool.ts";
 import type { LocalTeam } from "./device.ts";
@@ -27,6 +28,7 @@ export function defaultTab(source: TeamSource, workspace = source.session?.view.
 
 export type Draft = {
   text: string;
+  opening?: OptimisticSend | undefined;
   materials?: DraftMaterial[];
   busy?: boolean;
   error?: unknown;

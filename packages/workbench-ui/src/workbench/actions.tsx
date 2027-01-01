@@ -79,7 +79,7 @@ import { promoteIdInOrder } from "./model/sidebar-order.ts";
 import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
 import { browserLocation } from "./model/web-links.ts";
 import { isTeamConversation } from "./teams/keys.ts";
-import { newTeamTab } from "./teams/sessions.ts";
+import { canStartThread, newTeamTab, type TeamSource, teamHostMenu } from "./teams/sessions.ts";
 
 // Per-entity in-flight guards prevent duplicate menu/shortcut mutations on high-RTT remote links.
 const inFlightAgentStop = new Set<string>();
@@ -1231,12 +1231,33 @@ function bringToCompanionMenuItems(
 
 export function agentMenuItems(
   api: ShellApi,
-  a: Agent,
+  a: Agent | { id: string; source: TeamSource },
   from?: { paneId?: string; surface?: AgentMenuSurface },
 ): MenuItem[] {
   const t = api.t;
   const surface = from?.surface ?? "sidebar";
   const isSidebar = surface === "sidebar";
+  const key = "source" in a ? a.id : agentKey(a.id);
+  const openBesideItem = surface === "topbar" || surface === "tab" ? null : openBesideMenuItem(api, key, from?.paneId);
+  const navigation = openBesideItem ? [openBesideItem] : [];
+  // Resolve the source before reading personal state, even when a shared ID
+  // happens to match an Agent or workspace on this device.
+  if ("source" in a) {
+    const items: MenuItem[] = [
+      { label: t("hover.openSession"), icon: "agent", run: () => openListedTab(api, key) },
+      ...navigation,
+    ];
+    if (canStartThread(a.source, key)) {
+      items.push({
+        label: t("wb.view.start"),
+        icon: "plus",
+        run: () => {
+          newTeamTab(api, key, from?.paneId);
+        },
+      });
+    }
+    return [...items, ...teamHostMenu(api, a.source)];
+  }
   const hostState = api.host.getState();
   const exec = hostState.executors.find((e) => e.id === a.executor);
   const archiveWhy = archiveBlockReason(t, a, hostState);
@@ -1253,9 +1274,6 @@ export function agentMenuItems(
         run: () => triggerSwitchAgentForConversation(api, a),
       }
     : null;
-
-  const openBesideItem =
-    surface === "topbar" || surface === "tab" ? null : openBesideMenuItem(api, agentKey(a.id), from?.paneId);
 
   const parentItem: MenuItem | null = parentId
     ? {
@@ -1480,7 +1498,7 @@ export function agentMenuItems(
       : [];
 
   return [
-    ...(openBesideItem ? [openBesideItem] : []),
+    ...navigation,
     ...(api.platform.desktop?.windows && isSidebar
       ? [{ label: t("window.open"), run: () => moveView(api, { key: agentKey(a.id), ws: a.workspaceId, copy: true }) }]
       : []),

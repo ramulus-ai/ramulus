@@ -105,12 +105,7 @@ import { fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { SessionSkills } from "./SessionSkills.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
 import { type SharedChanges, teamFileHandoff, useTeamChanges, useTeamFiles, useTeamIndex } from "./teams/files.ts";
-import {
-  type SharedInspector,
-  sharedRuntimeLabel,
-  teamConversation,
-  teamConversationMenu,
-} from "./teams/navigation.ts";
+import { type SharedInspector, sharedRuntimeLabel, teamConversation } from "./teams/navigation.ts";
 import { teamTab, teamTarget, useTeamSource } from "./teams/sessions.ts";
 import { CreatorMark } from "./teams/TeamMarks.tsx";
 
@@ -793,9 +788,9 @@ function SharedFiles(props: RestrictedFilesProps) {
   return (
     <FileTreePanel
       {...tree}
-      index={props.access.indexed ? search : undefined}
-      statuses={statuses}
-      pendingPaths={useDirtyFilePaths(props.wsId)}
+      search={props.access.indexed ? search : undefined}
+      gitStatusByPath={statuses}
+      dirtyPaths={useDirtyFilePaths(props.wsId)}
       buildMenuItems={(entry) => [
         ...fileChatItems(
           api,
@@ -1500,7 +1495,10 @@ function WorkspaceFiles({
     <FileTreePanel
       {...tree}
       buildMenuItems={buildMenuItems}
-      workspace={{ wsId, dirtyPaths, gitStatusByPath, hasWriteAccess, canWrite, promptCreate, search }}
+      search={search}
+      gitStatusByPath={gitStatusByPath}
+      dirtyPaths={dirtyPaths}
+      workspace={{ wsId, hasWriteAccess, canWrite, promptCreate }}
       notice={
         unavailable || connection === "unauthorized" || (connection !== "live" && !hasCachedTree) ? (
           <div className="preview-notice fpanel-notice" role="status">
@@ -1813,105 +1811,101 @@ const AgentStructure = memo(function AgentStructure({
   const execTokens = [label.execName(a.executor), a.model, a.effort].filter((v): v is string => Boolean(v));
 
   return (
-    <div className="struct-scroll">
-      <StructureHero
-        title={a.title}
-        execTokens={execTokens}
-        external={a.executor !== "ramulus"}
-        tabKey={agentKey(a.id)}
-        mark={<AgentMark agent={a} label={label.mark(a)} stateLabel={label.state(a)} />}
-        state={label.state(a)}
-        statusTone={statusTone}
-        onMenu={(anchor, point) => openAgentMenu(a, anchor, point)}
-        origin={
-          originAgent ? (
-            <button
-              type="button"
-              className="struct-origin-pill is-link"
-              title={`${originText} · ${t("right.jumpToOrigin")}`}
-              onClick={() => api.openTab(agentKey(originAgent.id), { dest: "workbench", beside: true })}
-            >
-              <Icon name={isForkOrigin ? "branch" : "reply"} cls="xs" />
-              <span className="ell">{originText}</span>
-              <Icon name="chev" cls="xs struct-origin-chev" />
-            </button>
-          ) : (
-            <span className="struct-origin-pill" title={delegatedByTitle ? originText : t("right.whyRoot")}>
-              <span className="ell">{originText}</span>
-            </span>
-          )
-        }
-      >
-        <div className="struct-hero-refs">
-          {entityCopyItems(api, { kind: "agent", agentId: a.id }).map((item) => (
-            <button
-              type="button"
-              key={item.label}
-              aria-label={item.label}
-              aria-description={item.preview}
-              data-tip={item.label}
-              onClick={item.run}
-            >
-              <Icon name={item.icon ?? "copyId"} cls="xs" />
-              {item.previewContent ?? <code dir="ltr">{item.preview}</code>}
-              <Icon name="copy" cls="xs" />
-            </button>
-          ))}
-        </div>
-        <div className="struct-hero-acts">
+    <StructurePanel
+      title={a.title}
+      execTokens={execTokens}
+      external={a.executor !== "ramulus"}
+      tabKey={agentKey(a.id)}
+      mark={<AgentMark agent={a} label={label.mark(a)} stateLabel={label.state(a)} />}
+      state={label.state(a)}
+      statusTone={statusTone}
+      onMenu={(anchor, point) => openAgentMenu(a, anchor, point)}
+      origin={
+        originAgent ? (
           <button
             type="button"
-            className="struct-inspect-btn"
-            aria-label={t("context.inspectAction")}
-            data-tip={t("context.inspectAction")}
-            onClick={() => {
-              const agentPane = panes(api.group().root).find((p) => p.tabs[p.act] === agentKey(a.id))?.id;
-              api.openTab(contextKey(a.id), {
-                dest: "workbench",
-                beside: agentPane ? { paneId: agentPane } : true,
-              });
-            }}
+            className="struct-origin-pill is-link"
+            title={`${originText} · ${t("right.jumpToOrigin")}`}
+            onClick={() => api.openTab(agentKey(originAgent.id), { dest: "workbench", beside: true })}
           >
-            <Icon name="context" cls="xs" />
-            <span>{t("context.inspectAction")}</span>
-            {(() => {
-              const cu = liveContextUsage;
-              const u = liveUsage;
-              const used =
-                cu?.contextTokens ?? (cu ? cu.inputTokens + cu.outputTokens : u ? u.inputTokens + u.outputTokens : 0);
-              const win = cu?.contextWindow ?? u?.contextWindow ?? null;
-              if (win && win > 0 && used > 0) {
-                return <span className="struct-inspect-pct num">{Math.round((used / win) * 100)}%</span>;
-              }
-              return null;
-            })()}
-            <Icon name="chev" cls="xs struct-inspect-chev" />
+            <Icon name={isForkOrigin ? "branch" : "reply"} cls="xs" />
+            <span className="ell">{originText}</span>
+            <Icon name="chev" cls="xs struct-origin-chev" />
           </button>
-        </div>
-      </StructureHero>
-
-      {showTreeCard ? (
-        <StructureTree
-          rows={rows}
-          action={
-            <>
-              {" "}
-              {relatedAsgn ? (
-                <button
-                  type="button"
-                  className="struct-head-btn"
-                  onClick={() => api.openTab(graphKey(relatedAsgn.coordinationId), { dest: "workbench", beside: true })}
-                >
-                  <Icon name="diagram" cls="xs" />
-                  <span>{t("right.openGraph")}</span>
-                  <Icon name="arrowDiag" cls="xs" />
-                </button>
-              ) : null}{" "}
-            </>
-          }
-        />
-      ) : null}
-
+        ) : (
+          <span className="struct-origin-pill" title={delegatedByTitle ? originText : t("right.whyRoot")}>
+            <span className="ell">{originText}</span>
+          </span>
+        )
+      }
+      details={
+        <>
+          <div className="struct-hero-refs">
+            {entityCopyItems(api, { kind: "agent", agentId: a.id }).map((item) => (
+              <button
+                type="button"
+                key={item.label}
+                aria-label={item.label}
+                aria-description={item.preview}
+                data-tip={item.label}
+                onClick={item.run}
+              >
+                <Icon name={item.icon ?? "copyId"} cls="xs" />
+                {item.previewContent ?? <code dir="ltr">{item.preview}</code>}
+                <Icon name="copy" cls="xs" />
+              </button>
+            ))}
+          </div>
+          <div className="struct-hero-acts">
+            <button
+              type="button"
+              className="struct-inspect-btn"
+              aria-label={t("context.inspectAction")}
+              data-tip={t("context.inspectAction")}
+              onClick={() => {
+                const agentPane = panes(api.group().root).find((p) => p.tabs[p.act] === agentKey(a.id))?.id;
+                api.openTab(contextKey(a.id), {
+                  dest: "workbench",
+                  beside: agentPane ? { paneId: agentPane } : true,
+                });
+              }}
+            >
+              <Icon name="context" cls="xs" />
+              <span>{t("context.inspectAction")}</span>
+              {(() => {
+                const cu = liveContextUsage;
+                const u = liveUsage;
+                const used =
+                  cu?.contextTokens ?? (cu ? cu.inputTokens + cu.outputTokens : u ? u.inputTokens + u.outputTokens : 0);
+                const win = cu?.contextWindow ?? u?.contextWindow ?? null;
+                if (win && win > 0 && used > 0) {
+                  return <span className="struct-inspect-pct num">{Math.round((used / win) * 100)}%</span>;
+                }
+                return null;
+              })()}
+              <Icon name="chev" cls="xs struct-inspect-chev" />
+            </button>
+          </div>
+        </>
+      }
+      rows={showTreeCard ? rows : null}
+      treeAction={
+        <>
+          {" "}
+          {relatedAsgn ? (
+            <button
+              type="button"
+              className="struct-head-btn"
+              onClick={() => api.openTab(graphKey(relatedAsgn.coordinationId), { dest: "workbench", beside: true })}
+            >
+              <Icon name="diagram" cls="xs" />
+              <span>{t("right.openGraph")}</span>
+              <Icon name="arrowDiag" cls="xs" />
+            </button>
+          ) : null}{" "}
+        </>
+      }
+    >
       {owned.length > 0 ? (
         <section className="struct-card" aria-label={t("sessions.agentOwned")}>
           <div className="struct-card-head">
@@ -2225,7 +2219,7 @@ const AgentStructure = memo(function AgentStructure({
           {t("right.adoption")} · {t("common.retry")}
         </button>
       ) : null}
-    </div>
+    </StructurePanel>
   );
 });
 
@@ -2244,7 +2238,9 @@ function SharedStructure({ rows, current }: SharedInspector) {
       />
     );
   const menu = (anchor: HTMLElement, point?: { x: number; y: number }) =>
-    api.overlays.menu(anchor, teamConversationMenu(api, row), { ...(point ? { point } : { align: "end" }) });
+    api.overlays.menu(anchor, agentMenuItems(api, row, { surface: "inspector" }), {
+      ...(point ? { point } : { align: "end" }),
+    });
   const state = t(row.attention ? attentionKey(row.attention) : stateKey(row.state));
   const tabKey = row.id;
   const mark = <CreatorMark row={row} state={state} />;
@@ -2307,26 +2303,24 @@ function SharedStructure({ rows, current }: SharedInspector) {
     />,
   );
   return (
-    <div className="struct-scroll">
-      <StructureHero
-        title={row.title}
-        mark={mark}
-        state={state}
-        tabKey={row.id}
-        execTokens={sharedRuntimeLabel(row)}
-        external
-        statusTone={
-          row.attention ? "attention" : row.state === "running" ? "running" : row.state === "done" ? "ok" : "error"
-        }
-        onMenu={menu}
-        origin={<span className="struct-origin-pill">{t("team.by", { name: row.author })}</span>}
-      />
-      {nodes.length > 1 && <StructureTree rows={nodes} />}
-    </div>
+    <StructurePanel
+      title={row.title}
+      mark={mark}
+      state={state}
+      tabKey={row.id}
+      execTokens={sharedRuntimeLabel(row)}
+      external
+      statusTone={
+        row.attention ? "attention" : row.state === "running" ? "running" : row.state === "done" ? "ok" : "error"
+      }
+      onMenu={menu}
+      origin={<span className="struct-origin-pill">{t("team.by", { name: row.author })}</span>}
+      rows={nodes.length > 1 ? nodes : null}
+    />
   );
 }
 
-function StructureHero({
+function StructurePanel({
   title,
   tabKey,
   mark,
@@ -2336,10 +2330,16 @@ function StructureHero({
   statusTone,
   origin,
   onMenu,
+  details,
+  rows,
+  treeAction,
   children,
 }: {
   title: string;
   tabKey: string;
+  rows: ReactNode[] | null;
+  treeAction?: ReactNode;
+  details?: ReactNode;
   mark: ReactNode;
   execTokens: string[];
   external: boolean;
@@ -2355,60 +2355,68 @@ function StructureHero({
   const execTail = execTokens[execTokens.length - 1] ?? "";
 
   return (
-    <section
-      className="struct-card struct-hero"
-      aria-label={title}
-      draggable
-      onDragStart={(ev) => ev.dataTransfer.setData(TAB_DRAG_TYPE, tabKey)}
-      onContextMenu={(ev) => {
-        ev.preventDefault();
-        onMenu(ev.currentTarget, { x: ev.clientX, y: ev.clientY });
-      }}
-    >
-      <div className="struct-hero-top">
-        <span className="struct-hero-mark" aria-hidden="true">
-          {mark}
-        </span>
-        <div className="struct-hero-copy">
-          <h3 className="struct-hero-title" title={title}>
-            {title}
-          </h3>
-          <div className="struct-hero-sub">
-            <span className="struct-hero-exec" title={execParts}>
-              {execLead ? `${execLead} · ` : ""}
-              <span className="struct-hero-exec-tail">
-                {execTail}
-                {external ? (
-                  <span className="struct-info-hint" data-tip={t("right.externalNote")} title={t("right.externalNote")}>
-                    <Icon name="info" cls="xs" />
-                  </span>
-                ) : null}
+    <div className="struct-scroll">
+      <section
+        className="struct-card struct-hero"
+        aria-label={title}
+        draggable
+        onDragStart={(ev) => ev.dataTransfer.setData(TAB_DRAG_TYPE, tabKey)}
+        onContextMenu={(ev) => {
+          ev.preventDefault();
+          onMenu(ev.currentTarget, { x: ev.clientX, y: ev.clientY });
+        }}
+      >
+        <div className="struct-hero-top">
+          <span className="struct-hero-mark" aria-hidden="true">
+            {mark}
+          </span>
+          <div className="struct-hero-copy">
+            <h3 className="struct-hero-title" title={title}>
+              {title}
+            </h3>
+            <div className="struct-hero-sub">
+              <span className="struct-hero-exec" title={execParts}>
+                {execLead ? `${execLead} · ` : ""}
+                <span className="struct-hero-exec-tail">
+                  {execTail}
+                  {external ? (
+                    <span
+                      className="struct-info-hint"
+                      data-tip={t("right.externalNote")}
+                      title={t("right.externalNote")}
+                    >
+                      <Icon name="info" cls="xs" />
+                    </span>
+                  ) : null}
+                </span>
               </span>
-            </span>
+            </div>
           </div>
+          <button
+            type="button"
+            className="ibtn sm struct-hero-more"
+            aria-label={t("agent.actions")}
+            aria-haspopup="menu"
+            data-tip={t("agent.actions")}
+            onClick={(ev) => onMenu(ev.currentTarget)}
+          >
+            <Icon name="more" cls="sm" />
+          </button>
         </div>
-        <button
-          type="button"
-          className="ibtn sm struct-hero-more"
-          aria-label={t("agent.actions")}
-          aria-haspopup="menu"
-          data-tip={t("agent.actions")}
-          onClick={(ev) => onMenu(ev.currentTarget)}
-        >
-          <Icon name="more" cls="sm" />
-        </button>
-      </div>
 
-      <div className="struct-hero-pills">
-        <span className="struct-status-pill" data-tone={statusTone}>
-          <span className="struct-status-dot" aria-hidden="true" />
-          <span>{state}</span>
-        </span>
+        <div className="struct-hero-pills">
+          <span className="struct-status-pill" data-tone={statusTone}>
+            <span className="struct-status-dot" aria-hidden="true" />
+            <span>{state}</span>
+          </span>
 
-        {origin}
-      </div>
+          {origin}
+        </div>
+        {details}
+      </section>
+      {rows && <StructureTree rows={rows} action={treeAction} />}
       {children}
-    </section>
+    </div>
   );
 }
 

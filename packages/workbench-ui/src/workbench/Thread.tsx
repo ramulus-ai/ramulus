@@ -579,17 +579,28 @@ type UserBubbleActions = Pick<
   agent?: Pick<ThreadAgentIdentity, "workspaceId" | "workspacePath"> | undefined;
 };
 
+type OpeningSource = { workspaceId: string; reader?: never } | { workspaceId?: never; reader: ScopedAttachmentReader };
+type UserSnapshot = Pick<SnapshotActions, "threadId" | "attachmentReader" | "copy" | "user" | "more">;
+
 export function OpeningPrompt({
   prompt,
   workspaceId,
+  reader,
   sending,
-}: {
+}: OpeningSource & {
   prompt: OptimisticSend;
-  workspaceId: string;
   sending: boolean;
 }) {
   const api = useShell();
-  const actions = useMemo<UserBubbleActions>(() => {
+  const actions = useMemo<UserBubbleActions | UserSnapshot>(() => {
+    if (reader)
+      return {
+        threadId: prompt.agentId,
+        attachmentReader: reader,
+        copy: (text) => void writeClipboardText(text),
+        user: () => ({}),
+        more: () => [],
+      };
     const allWorkspaces = api.host.getState().workspaces;
     const ws = allWorkspaces.find((w) => w.id === workspaceId);
     return {
@@ -608,7 +619,7 @@ export function OpeningPrompt({
       openWorkspace: (id) => api.setWs(id),
       restoreInput: () => {},
     };
-  }, [api, workspaceId]);
+  }, [api, workspaceId, reader, prompt.agentId]);
   const entries = buildEntries([], [], { optimisticSend: prompt, showOptimisticLive: sending });
   return (
     <div className="scroll-stage">
@@ -713,7 +724,7 @@ function UserBubble({
   forkingTurn,
 }: {
   e: Extract<Entry, { k: "user" }>;
-  actions: UserBubbleActions | SnapshotActions;
+  actions: UserBubbleActions | UserSnapshot;
   fresh: boolean;
   canRestore: boolean;
   findState?: "active" | "match" | undefined;
@@ -733,7 +744,7 @@ function UserBubble({
             actions.attachmentReader && e.item.attachments?.length ? (
               <UserMaterials e={e} actions={{}} reader={actions.attachmentReader} />
             ) : null,
-          more: <MessageMoreButton side="user" items={() => actions.more(e.item.text)} />,
+          more: !e.optimistic && <MessageMoreButton side="user" items={() => actions.more(e.item.text)} />,
         }
       : {
           workspaceId: actions.agent?.workspaceId,

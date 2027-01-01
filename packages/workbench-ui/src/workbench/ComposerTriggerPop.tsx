@@ -27,6 +27,7 @@ export interface ComposerTriggerPopProps {
   exec?: ExecutorInfo | undefined;
   branchName?: string | null | undefined;
   filesLoaded: boolean;
+  changesLoaded?: boolean | undefined;
   fileSearchLive?: boolean;
   fileSearchError?: string | null;
   onRetryFiles?: () => void;
@@ -262,6 +263,7 @@ export function ComposerTriggerPop({
   exec,
   branchName,
   filesLoaded,
+  changesLoaded,
   fileSearchLive = true,
   fileSearchError,
   onRetryFiles,
@@ -280,10 +282,11 @@ export function ComposerTriggerPop({
   const t = useT();
   const safeSel = flat.length ? Math.min(trigger.sel, flat.length - 1) : 0;
   const activeCand = flat[safeSel] ?? null;
-  const showFileStatus = trigger.kind === "@" && (Boolean(fileSearchError) || !filesLoaded);
+  const loaded = trigger.kind === "#" ? changesLoaded : trigger.kind === "@" ? filesLoaded : undefined;
+  const showFileStatus = loaded !== undefined && (Boolean(fileSearchError) || !loaded);
 
   const heading =
-    headingLabel ??
+    (trigger.kind === "@" ? headingLabel : undefined) ??
     (trigger.kind === "/"
       ? t("composer.trigger.tab.slash")
       : trigger.kind === "#"
@@ -386,7 +389,9 @@ export function ComposerTriggerPop({
       <div className="tp-body" onScroll={() => onScrollKeepFocus?.()}>
         {showFileStatus ? (
           <div className="mention-group tp-section">
-            <div className="mgroup tp-group">{t("composer.trigger.files")}</div>
+            <div className="mgroup tp-group">
+              {t(trigger.kind === "#" ? "composer.trigger.changes" : "composer.trigger.files")}
+            </div>
             {fileSearchError ? (
               <div className="empty-note">
                 {t("palette.fileFailed", { message: fileSearchError })}{" "}
@@ -416,7 +421,7 @@ export function ComposerTriggerPop({
           </div>
         ) : null}
 
-        {!flat.length && (trigger.kind !== "@" || filesLoaded) ? (
+        {!flat.length && loaded !== false ? (
           <div className="empty-note tp-empty">
             <span>
               {trigger.kind === "#" && totalAvailable === 0

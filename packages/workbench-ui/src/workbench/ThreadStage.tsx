@@ -1,15 +1,6 @@
 import type { ConversationState } from "@ramulus/client";
 import type { ComponentProps, KeyboardEvent, MouseEventHandler, PropsWithChildren, ReactNode } from "react";
-import {
-  type ContextType,
-  type RefObject,
-  useCallback,
-  useEffect,
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type ContextType, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { WorkspaceFileLookupContext } from "../model/workspace-files.ts";
@@ -49,10 +40,13 @@ import {
 export function useThreadNavigation(
   id: string,
   paneId: string | undefined,
+  find: FindState,
   openLatest: () => void,
-  onJump?: (request: ConversationJumpRequest) => void,
+  onJump: (request: ConversationJumpRequest) => void,
+  resetScope?: (scope: "all") => void,
 ) {
   const hidden = useTabHidden();
+  const { setFindIdx, setFindOpen, setFindQuery, openFind } = find;
   const enter = useCallback(() => {
     if (!paneId || hidden || peekConversationJump(id)?.latestInPane !== paneId) return;
     consumeConversationJump(id);
@@ -64,12 +58,21 @@ export function useThreadNavigation(
       const pending = peekConversationJump(id);
       if (pending?.latestInPane) return enter();
       if (pending?.targetPane && (hidden || pending.targetPane !== paneId)) return;
-      const request = onJump && consumeConversationJump(id);
-      if (request) onJump(request);
+      const request = consumeConversationJump(id);
+      if (!request) return;
+      onJump(request);
+      const query = request.query?.trim();
+      if (!query) return;
+      if (resetScope) {
+        setFindOpen(true);
+        resetScope("all");
+      } else openFind();
+      setFindQuery(query);
+      setFindIdx(0);
     };
     ingest();
     return subscribeConversationJump(id, ingest);
-  }, [id, enter, onJump, hidden, paneId]);
+  }, [id, enter, onJump, hidden, paneId, openFind, setFindOpen, setFindQuery, setFindIdx, resetScope]);
 }
 
 export function useThreadFind() {
@@ -284,10 +287,9 @@ export function useThreadRows(
   return { entries, readingTurn, readingTail, freshIds, prependedIds, unseenReplies, conversation: threadConv };
 }
 
-type ThreadStageProps = PropsWithChildren<{
-  scroll: ThreadScrollController;
+type ConversationPageProps = PropsWithChildren<{
+  reader: ReturnType<typeof useThreadReader>;
   rows: ReturnType<typeof useThreadRows>;
-  threadRef: RefObject<ThreadViewHandle | null>;
   actions: ThreadActions | Omit<SnapshotActions, "more" | "copy"> | null | undefined;
   meta: ThreadMeta;
   afterThread?: ReactNode;
@@ -317,18 +319,16 @@ type ThreadStageProps = PropsWithChildren<{
   notice?: ReactNode;
   above?: ReactNode;
   overlays?: ReactNode;
-  jump: Pick<ComponentProps<typeof JumpToLatest>, "visible" | "attention" | "onJump">;
-  jumpKey?: string;
+  jump: Partial<Pick<ComponentProps<typeof JumpToLatest>, "visible" | "attention" | "onJump">>;
   selection?: Omit<ComponentProps<typeof ThreadSelectionBar>, "containerRef" | "scrollRef" | "surface"> | undefined;
   dock: ReactNode;
 }>;
 
 // A single reading surface for both session types. Only the contents of the
 // transcript and the available actions depend on the source of the thread.
-export function ThreadStage({
-  scroll,
+export function ConversationPage({
+  reader: { scroll, threadRef, jumpKey },
   rows,
-  threadRef,
   actions,
   meta,
   afterThread,
@@ -350,11 +350,10 @@ export function ThreadStage({
   above,
   overlays,
   jump,
-  jumpKey,
   selection,
   dock,
   children,
-}: ThreadStageProps) {
+}: ConversationPageProps) {
   const api = useShell();
   const { findOpen, openFind } = search.find;
   const tier = useFormTier();
@@ -529,7 +528,15 @@ export function ThreadStage({
           />
         )}
         {overlays}
-        <JumpToLatest key={jumpKey} executing={executing} unseen={rows.unseenReplies} {...jump} />
+        <JumpToLatest
+          key={jumpKey}
+          executing={executing}
+          unseen={rows.unseenReplies}
+          visible={scroll.showJump && ready && entries.length > 0 && !conversation?.hasNewer}
+          onJump={() => scroll.jumpToLatest()}
+          attention={false}
+          {...jump}
+        />
         {selection && (
           <ThreadSelectionBar containerRef={stageRef} scrollRef={scrollRef} surface="conversation" {...selection} />
         )}

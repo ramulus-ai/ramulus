@@ -431,8 +431,56 @@ function fileSection(t: T, files: TriggerCandidate[], limit: number): TriggerSec
   return { id: "files", label: t("composer.trigger.files"), items: files.slice(0, limit) };
 }
 
-export function useFileTriggers(trigger: ComposerTrigger | null, t: T, files: FileEntry[] | null) {
+function changeTriggers(t: T, gitChangedFiles: readonly ChangedFile[], q: string) {
+  const staged: TriggerCandidate[] = [];
+  const unstaged: TriggerCandidate[] = [];
+  for (const f of gitChangedFiles) {
+    const name = f.path.split("/").pop() ?? f.path;
+    const s = Math.max(boostMatch(fuzzyScore(q, name), 12), fuzzyScore(q, f.path));
+    if (s < 0) continue;
+    const cand: TriggerCandidate = {
+      kind: "file",
+      group: f.area === "staged" ? "staged" : "unstaged",
+      key: `g:${f.area}:${f.path}`,
+      label: name,
+      sub: formatMentionSubPath(f.path, name),
+      detail: f.path,
+      ref: f.path,
+      token: fileMentionToken(f.path),
+      icon: "file",
+      tone: "file",
+      gitStatus: f.status,
+      additions: f.additions,
+      deletions: f.deletions,
+      badge: f.status,
+      badgeTone: gitStatusTone(f.status),
+      score: s,
+    };
+    if (f.area === "staged") staged.push(cand);
+    else unstaged.push(cand);
+  }
+  staged.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+  unstaged.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
+
+  const sections: TriggerSection[] = [];
+  if (staged.length) {
+    sections.push({ id: "staged", label: t("composer.trigger.group.staged"), items: staged.slice(0, 10) });
+  }
+  if (unstaged.length) {
+    sections.push({ id: "unstaged", label: t("composer.trigger.group.unstaged"), items: unstaged.slice(0, 12) });
+  }
+  const flat = sections.flatMap((s) => s.items);
+  return { sections, flat, totalAvailable: gitChangedFiles.length, kind: "#" as const };
+}
+
+export function useFileTriggers(
+  trigger: ComposerTrigger | null,
+  t: T,
+  files: FileEntry[] | null,
+  changes: readonly ChangedFile[] = noChanges,
+) {
   const { fileItems, totalAvailable } = useFileMentions(trigger, t, files);
+  if (trigger?.kind === "#") return changeTriggers(t, changes, trigger.query.trim());
   const section = fileSection(t, fileItems, 12);
   return { sections: section.items.length ? [section] : [], flat: section.items, totalAvailable };
 }
@@ -718,47 +766,7 @@ export function useComposerTriggers(input: UseComposerTriggersInput): {
       return { sections, flat, totalAvailable, kind: "/" };
     }
 
-    if (triggerKind === "#") {
-      const staged: TriggerCandidate[] = [];
-      const unstaged: TriggerCandidate[] = [];
-      for (const f of gitChangedFiles) {
-        const name = f.path.split("/").pop() ?? f.path;
-        const s = Math.max(boostMatch(fuzzyScore(q, name), 12), fuzzyScore(q, f.path));
-        if (s < 0) continue;
-        const cand: TriggerCandidate = {
-          kind: "file",
-          group: f.area === "staged" ? "staged" : "unstaged",
-          key: `g:${f.area}:${f.path}`,
-          label: name,
-          sub: formatMentionSubPath(f.path, name),
-          detail: f.path,
-          ref: f.path,
-          token: fileMentionToken(f.path),
-          icon: "file",
-          tone: "file",
-          gitStatus: f.status,
-          additions: f.additions,
-          deletions: f.deletions,
-          badge: f.status,
-          badgeTone: gitStatusTone(f.status),
-          score: s,
-        };
-        if (f.area === "staged") staged.push(cand);
-        else unstaged.push(cand);
-      }
-      staged.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
-      unstaged.sort((a, b) => b.score - a.score || a.label.localeCompare(b.label));
-
-      const sections: TriggerSection[] = [];
-      if (staged.length) {
-        sections.push({ id: "staged", label: t("composer.trigger.group.staged"), items: staged.slice(0, 10) });
-      }
-      if (unstaged.length) {
-        sections.push({ id: "unstaged", label: t("composer.trigger.group.unstaged"), items: unstaged.slice(0, 12) });
-      }
-      const flat = sections.flatMap((s) => s.items);
-      return { sections, flat, totalAvailable: gitChangedFiles.length, kind: "#" };
-    }
+    if (triggerKind === "#") return changeTriggers(t, gitChangedFiles, q);
 
     return { sections: [], flat: [], totalAvailable: 0, kind: triggerKind };
   }, [

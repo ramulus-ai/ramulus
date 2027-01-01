@@ -139,7 +139,13 @@ import {
 } from "./Thread.tsx";
 import { ThreadLoading, ThreadPanePending } from "./ThreadLoading.tsx";
 import { attachQuoteToTarget, buildQuoteSnippetMaterial, type ThreadSelectionQuote } from "./ThreadSelectionBar.tsx";
-import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "./ThreadStage.tsx";
+import {
+  ConversationPage,
+  useThreadFind,
+  useThreadNavigation,
+  useThreadReader,
+  useThreadRows,
+} from "./ThreadStage.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import { copyMessage, messageMenuItems, threadMenuTarget } from "./thread-menu.ts";
 import { canNestedScrollConsumeY } from "./thread-touch.ts";
@@ -286,7 +292,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const [approvingGateId, setApprovingGateId] = useState<string | null>(null);
   const agentExists = agent !== undefined;
   const find = useThreadFind();
-  const { findOpen, setFindOpen, trimmedFindQuery, setFindQuery, setFindIdx, openFind, closeFind: resetFind } = find;
+  const { findOpen, trimmedFindQuery, setFindIdx, openFind, closeFind: resetFind } = find;
   const hidden = useTabHidden();
   const windowForeground = useWindowForeground();
   const overlayCovered = useUi((s) => s.settings !== null || s.onboarding);
@@ -1157,7 +1163,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const threadReady = threadConv?.status === "ready";
   const showReconnect = useDelayedPending(!convReady && connection === "reconnecting");
 
-  const { scroll, threadRef, enterAtLatest, jumpKey } = useThreadReader({
+  const readerState = useThreadReader({
     agentId,
     paneId,
     ready: !openingLatest && (threadReady || activeOptimistic !== null),
@@ -1167,6 +1173,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     pendingSend: hasNewTurnOptimistic,
   });
 
+  const { scroll, threadRef, enterAtLatest } = readerState;
   const { scrollRef, pinned, showJump, pinToLatest, jumpToLatest, detachForNavigation, beginPrependAnchor } = scroll;
   const readingTail = pinned && threadReady && !threadConv?.hasNewer;
   const entries = useReadingWork(agentId, timeline, projected, readingTail, scrollRef);
@@ -1809,21 +1816,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   useThreadNavigation(
     agentId,
     paneId,
+    find,
     openLatest,
     useCallback(
       (req: ConversationJumpRequest) => {
         detachForNavigation();
         setPendingJump(req);
-        const q = req.query?.trim() ?? "";
-        if (q) {
-          setFindOpen(true);
-          setFindQuery(q);
-          setFindScope("all");
-          setFindIdx(0);
-        }
       },
-      [detachForNavigation, setFindQuery, setFindOpen, setFindIdx],
+      [detachForNavigation],
     ),
+    setFindScope,
   );
 
   useEffect(() => {
@@ -4740,9 +4742,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const onWorktreeTransfer = ws?.git && !ws.unavailable ? openWorktreeTransfer : undefined;
 
   return (
-    <ThreadStage
+    <ConversationPage
+      reader={readerState}
       rows={rows}
-      threadRef={threadRef}
       actions={!loadingThread && (historyNotice || entries.length) ? actions : null}
       fileLookup={fileLookupWorkspace === wsId ? null : requestFileLookup}
       meta={meta}
@@ -4772,7 +4774,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           {!threadReady ? historyRecovery : null}
         </>
       }
-      scroll={scroll}
       onSelectionChange={onSelectionChange}
       executing={executing}
       onContextMenu={onConvContextMenu}
@@ -4990,7 +4991,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           ) : null}
         </>
       }
-      jumpKey={jumpKey}
       jump={{
         visible: jumpVisible,
         attention: needsAttentionJump,
@@ -5331,6 +5331,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           body={t("conv.emptyHint")}
         />
       ) : null}
-    </ThreadStage>
+    </ConversationPage>
   );
 });

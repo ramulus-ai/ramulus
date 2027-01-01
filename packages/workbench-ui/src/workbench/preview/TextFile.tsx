@@ -125,7 +125,42 @@ export function fileReaderItems({
   return items;
 }
 
-export function TextFileControls({
+// One file page owns the header, save shortcut, refresh feedback and mode
+// controls. Connections provide their supported actions and preview bodies.
+export function FilePage({
+  rootRef,
+  handleKeyDown,
+  refreshing,
+  controls,
+  actions,
+  saveButton,
+  children,
+  ...header
+}: ComponentProps<typeof FilePreviewHeader> & {
+  rootRef: ReturnType<typeof useTextFileLayout>["rootRef"];
+  handleKeyDown: ReturnType<typeof useFileSaveControls>["handleKeyDown"];
+  refreshing: boolean;
+  controls: ComponentProps<typeof TextFileControls>;
+  actions?: ReactNode;
+  saveButton: ReactNode;
+}) {
+  return (
+    <PreviewHeaderProvider value={header.header.contextValue}>
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: scoped editor save shortcut */}
+      <div ref={rootRef} className="file-preview" onKeyDown={handleKeyDown}>
+        {refreshing && <div className="swr-bar" aria-hidden="true" />}
+        <FilePreviewHeader {...header}>
+          {actions}
+          {saveButton}
+          <TextFileControls {...controls} />
+        </FilePreviewHeader>
+        {children}
+      </div>
+    </PreviewHeaderProvider>
+  );
+}
+
+function TextFileControls({
   moreMenu,
   ...props
 }: ComponentProps<typeof TextFileMode> & { moreMenu: (anchor: HTMLElement) => void }) {
@@ -399,66 +434,64 @@ export function ScopedTextFile({
     [kind, mode, text],
   );
   return (
-    <PreviewHeaderProvider value={header.contextValue}>
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: shared editor save shortcut */}
-      <div ref={rootRef} className="file-preview" onKeyDown={handleKeyDown}>
-        {refreshing && <div className="swr-bar" aria-hidden="true" />}
-        <FilePreviewHeader header={header} name={name} dir={path.slice(0, -name.length)} title={path} resetKey={path}>
-          {saveButton}
-          <TextFileControls
-            kind={text === undefined ? null : kind}
+    <FilePage
+      header={header}
+      name={name}
+      dir={path.slice(0, -name.length)}
+      title={path}
+      resetKey={path}
+      rootRef={rootRef}
+      handleKeyDown={handleKeyDown}
+      refreshing={refreshing}
+      saveButton={saveButton}
+      controls={{ kind: text === undefined ? null : kind, mode, onChange: setMode, moreMenu }}
+    >
+      {saveBanner}
+      {error ? (
+        <PreviewStatus error={error} retry={reload} />
+      ) : text === undefined ? (
+        <PreviewStatus />
+      ) : (
+        <Suspense fallback={<PreviewStatus />}>
+          <TextFileBody
+            key={path}
+            path={path}
             mode={mode}
-            onChange={setMode}
-            moreMenu={moreMenu}
-          />
-        </FilePreviewHeader>
-        {saveBanner}
-        {error ? (
-          <PreviewStatus error={error} retry={reload} />
-        ) : text === undefined ? (
-          <PreviewStatus />
-        ) : (
-          <Suspense fallback={<PreviewStatus />}>
-            <TextFileBody
-              key={path}
-              path={path}
-              mode={mode}
-              split={kind === "markdown"}
-              previewText={text}
-              delimited={kind === "delimited"}
-              editable={!!editor}
-              onChange={(next) => editor?.change(next, true)}
-              json={json}
-              source={
-                <SourcePreview
+            split={kind === "markdown"}
+            previewText={text}
+            delimited={kind === "delimited"}
+            editable={!!editor}
+            onChange={(next) => editor?.change(next, true)}
+            json={json}
+            source={
+              <SourcePreview
+                path={path}
+                text={text}
+                editable={!!editor}
+                {...(editor && {
+                  dirty: editor.session.dirty,
+                  saving: editor.session.saving,
+                  syncSeq: editor.session.syncSeq,
+                  onChange: (next: string) => editor.change(next),
+                  onSave: () => editor.save(),
+                })}
+                canSendSelection={!!onSendSelection}
+                onSendSelection={onSendSelection}
+                {...(mode === "split" ? { onScrollRatio: (ratio: number) => scrollSyncRef.current?.(ratio) } : {})}
+              />
+            }
+            preview={
+              kind === "markdown" ? (
+                <DocumentPreview
                   path={path}
-                  text={text}
-                  editable={!!editor}
-                  {...(editor && {
-                    dirty: editor.session.dirty,
-                    saving: editor.session.saving,
-                    syncSeq: editor.session.syncSeq,
-                    onChange: (next: string) => editor.change(next),
-                    onSave: () => editor.save(),
-                  })}
-                  canSendSelection={!!onSendSelection}
-                  onSendSelection={onSendSelection}
-                  {...(mode === "split" ? { onScrollRatio: (ratio: number) => scrollSyncRef.current?.(ratio) } : {})}
+                  inertMarkdown={text}
+                  scrollSyncRef={mode === "split" ? scrollSyncRef : undefined}
                 />
-              }
-              preview={
-                kind === "markdown" ? (
-                  <DocumentPreview
-                    path={path}
-                    inertMarkdown={text}
-                    scrollSyncRef={mode === "split" ? scrollSyncRef : undefined}
-                  />
-                ) : null
-              }
-            />
-          </Suspense>
-        )}
-      </div>
-    </PreviewHeaderProvider>
+              ) : null
+            }
+          />
+        </Suspense>
+      )}
+    </FilePage>
   );
 }

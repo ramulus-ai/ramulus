@@ -134,12 +134,7 @@ import {
 } from "../workbench/model/runtime-sessions.ts";
 import { useWorktreeDiscovery } from "../workbench/model/worktree-telemetry.ts";
 import { isTeamConversation } from "../workbench/teams/keys.ts";
-import {
-  type SharedConversation,
-  teamConversationMenu,
-  useTeamNavigation,
-  visibleTeamProjects,
-} from "../workbench/teams/navigation.ts";
+import { type SharedConversation, useTeamNavigation, visibleTeamProjects } from "../workbench/teams/navigation.ts";
 import { CreatorMark } from "../workbench/teams/TeamMarks.tsx";
 import { useAuthorizedSubmission } from "../workbench/use-draft-submission.ts";
 import { useSettledRecentTimestamps } from "../workbench/use-settled-recent.ts";
@@ -3041,7 +3036,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
           conversation={agent}
           mark={<CreatorMark row={agent} state={state} />}
           stateLabel={state}
-          menu={() => teamConversationMenu(api, agent)}
+          menu={() => agentMenuItems(api, agent, { surface: "hub" })}
           meta={
             <span className="mob-ws-cap ell">
               <span className="ell">{tree ? t("team.by", { name: agent.author }) : location}</span>

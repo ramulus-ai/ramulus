@@ -647,7 +647,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     fold: (!p.newDraft || openingConversation) && materials.length === 0,
     getText: () => ui.getState().drafts[p.target] ?? "",
   });
-  const { editorExpanded, previewMode, setPreviewMode } = surface;
+  const { previewMode, setPreviewMode } = surface;
   const controls = useUi(useShallow((s: UiState) => draftControls(s.drafts[p.target] ?? "", previewMode)));
   const detail = controls.detail;
   const editorTokensRef = useRef<Mention[]>([]);
@@ -894,7 +894,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         !p.blocked &&
         sendReady));
 
-  const { ingestFiles, uploadMaterial, removeMaterial, attachmentInputs, pickers } = useComposerUploads({
+  const uploads = useComposerUploads({
     target: p.target,
     workspaceId: p.workspaceId,
     gates,
@@ -902,6 +902,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     materials,
     updateMaterials,
   });
+
+  const { uploadMaterial } = uploads;
 
   // Rehydrate crisp image preview URLs from IndexedDB DraftBlobStore or Host thumb (for quoted refs),
   // and upload inline data:image/* browser captures so annotated screenshots reach multimodal Agents.
@@ -1021,43 +1023,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       }
     }
   }, [api.host, gates.imageInput.enabled, gates.imageInput.reason, materials, t, updateMaterials, uploadMaterial]);
-
-  const expandSnippetToEditor = useCallback(
-    (mat: Extract<DraftMaterial, { kind: "snippet" }>) => {
-      editorRef.current?.insertText(mat.content);
-      updateMaterials((list) => list.filter((m) => m.id !== mat.id));
-    },
-    [updateMaterials],
-  );
-
-  const handlePasteLongText = useCallback(
-    (text: string, meta?: LongPasteClassification): boolean => {
-      const lineCount = meta?.lineCount ?? text.split("\n").length;
-      const pasteKind = meta?.kind ?? "text";
-      const pasteMode: "text" | "code" = pasteKind === "code" || pasteKind === "log" ? "code" : "text";
-      const chipKey =
-        pasteKind === "code"
-          ? "composer.pasteChipCode"
-          : pasteKind === "log"
-            ? "composer.pasteChipLog"
-            : "composer.pasteChip";
-      updateMaterials((list) => [
-        ...list,
-        {
-          id: newId("paste"),
-          kind: "snippet",
-          name: t(chipKey, { lines: lineCount }),
-          content: text,
-          lineCount,
-          collapsiblePaste: true,
-          pasteMode,
-          ...(meta?.lang ? { lang: meta.lang } : {}),
-        },
-      ]);
-      return true;
-    },
-    [t, updateMaterials],
-  );
 
   const clearComposerDraft = () => {
     editorRef.current?.clear();
@@ -1954,12 +1919,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     virtualKb: isVirtualKb,
     onSelect: pickCandidate,
   });
-  const placeholder = surface.placeholder({
-    blocked: hardBlocked,
-    running: Boolean(p.running || (isMobile && openingConversation && sending)),
-    start: p.newDraft ? t("composer.ph.new") : undefined,
-  });
-
   // ── Drag-and-drop handlers (native OS files + Workbench file/diff/agent mention drops) ──
   const insertDroppedMention = useCallback(
     (spec: InlineTokenSpec) => {
@@ -1988,9 +1947,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       ? t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })
       : (p.startLabel ?? t("composer.send"));
 
-  const attachments = useAttachmentMenu({
-    workspaceId: p.workspaceId,
-    gates,
+  const tools = {
     studio:
       liveOrigin && (!api.host.directory || source?.local)
         ? () =>
@@ -2004,17 +1961,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     liveEntry: liveOrigin
       ? { origin: liveOrigin, count: liveCount, busy: launchingLive, open: handleLiveEntry }
       : undefined,
-    materialCount: materials.length,
     savedDraft: controls.empty && !materials.length ? p.savedDraft : undefined,
     builtinSkills: hardBlocked || !submission.live ? undefined : p.builtinSkills,
-    ...pickers,
-    insertHash:
-      currentWsObj?.git && !currentWsObj.unavailable
-        ? () => {
-            dismissedTriggerRef.current = null;
-            editorRef.current?.triggerSymbol("#");
-          }
-        : undefined,
+    changes: !!currentWsObj?.git && !currentWsObj.unavailable,
     goal:
       exec &&
       !goalMode &&
@@ -2028,18 +1977,25 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             select: (command) => enterGoal(command),
           }
         : undefined,
-    insertSlash: () => {
-      dismissedTriggerRef.current = null;
-      editorRef.current?.triggerSymbol("/");
-    },
-  });
+    slash: true,
+  } satisfies ComposerTools;
 
   return (
-    <ComposerSurface
+    <ComposerView
+      owner={p}
+      uploads={uploads}
+      gates={gates}
+      tools={tools}
+      triggers={triggerState}
+      materials={materials}
+      updateMaterials={updateMaterials}
       surface={surface}
-      target={p.target}
       blocked={hardBlocked}
-      drop={{ insertMention: insertDroppedMention, ingestFiles }}
+      drop={{ insertMention: insertDroppedMention }}
+      running={Boolean(p.running || (isMobile && openingConversation && sending))}
+      newDraft={!!p.newDraft}
+      previewText={editorText}
+      workspacePath={currentWsObj?.path}
       command={armedCommand?.name}
       goal={!!goalMode}
       start={!!p.startLabel}
@@ -2047,7 +2003,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       hasReference={controls.hasReference}
       voicePhase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
       hasText={controls.hasText}
-      materials={materials.length > 0}
       banner={hasBlockedBanner}
       above={
         <>
@@ -2183,42 +2138,9 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           {p.accountNotice}
         </>
       }
-      beforeInput={
-        <>
-          {attachmentInputs}
-          <ComposerMaterials
-            owner={p}
-            materials={materials}
-            updateMaterials={updateMaterials}
-            uploadMaterial={uploadMaterial}
-            removeMaterial={removeMaterial}
-            expandSnippetToEditor={expandSnippetToEditor}
-          />
-        </>
-      }
       input={{
         prefixLength,
-        historyPrompts: !goalMode && !trigger ? p.historyPrompts : undefined,
-        previewMode: previewMode && voiceDictation.phase === "idle",
-        setPreviewMode,
-        preview:
-          editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
-            <UserMessageContent
-              text={[
-                editorText.trim(),
-                ...materials
-                  .filter((m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet")
-                  .map(formatSnippetForPrompt),
-              ]
-                .filter(Boolean)
-                .join("\n\n")}
-              mentions={editorMentions}
-              foldable={false}
-              workspaceId={p.workspaceId}
-              workspacePath={currentWsObj?.path}
-              onCopy={(txt) => void writeClipboardText(txt)}
-            />
-          ) : null,
+        historyPrompts: p.historyPrompts,
         onSend: (alternate) => void send(p.running && alternate && altHow ? altHow : undefined),
         selectionTarget: api.platform.desktop?.windows ? p.target : undefined,
         workspaceId: p.workspaceId,
@@ -2228,9 +2150,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             ? voiceDictation.placeholder
             : goalMode && !hardBlocked
               ? t("goal.placeholder")
-              : placeholder,
-        ariaLabel: t("composer.input"),
-        disabled: hardBlocked,
+              : undefined,
         autoFocus: !!p.autoFocus && !isVirtualKb && !isTabletWeb,
         onChange: (text, tokens) => {
           editorTokensRef.current = tokens;
@@ -2239,8 +2159,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           if (submission.error && !submission.error.unknown) submission.setError(null);
         },
         onLeadingCommandChange: setLeadingCmd,
-        onPasteFiles: ingestFiles,
-        onPasteLongText: handlePasteLongText,
         onKeyDown: (e, shortcut) => {
           if (effortShortcut.handle(e, shortcut)) return true;
           const handled = picker.input.onKeyDown(e);
@@ -2429,7 +2347,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
           ),
           hidden: voiceDictation.phase !== "idle",
-          attachments,
           onFind: p.onFind,
           permission: permNode,
           mode: goalModeNode,
@@ -2578,11 +2495,199 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           </span>
         </div>
       ) : null}
-    </ComposerSurface>
+    </ComposerView>
   );
 });
 
-export function ComposerMaterials({
+type ComposerFrame = React.ComponentProps<typeof ComposerSurface>;
+type Uploads = ReturnType<typeof useComposerUploads>;
+type Materials = React.ComponentProps<typeof ComposerMaterials>;
+type ComposerTools = Pick<
+  Parameters<typeof useAttachmentMenu>[0],
+  "studio" | "liveEntry" | "savedDraft" | "builtinSkills" | "goal"
+> & {
+  changes?: boolean;
+  slash?: boolean;
+};
+type ComposerInput = Omit<
+  ComposerFrame["input"],
+  | "previewMode"
+  | "setPreviewMode"
+  | "preview"
+  | "placeholder"
+  | "ariaLabel"
+  | "disabled"
+  | "onPasteFiles"
+  | "onPasteLongText"
+> & { placeholder?: string | undefined };
+
+export function draftPreviewText(text: string, materials: DraftMaterial[]) {
+  return [
+    text.trim(),
+    ...materials
+      .filter((m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet")
+      .map(formatSnippetForPrompt),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+// Each connection supplies its own store, reads and commands. Keep the editor,
+// material lifecycle, shortcuts and toolbar composition identical across grants.
+export function ComposerView({
+  owner,
+  uploads,
+  gates,
+  tools,
+  triggers,
+  materials,
+  updateMaterials,
+  surface,
+  input,
+  previewText,
+  workspacePath,
+  reader,
+  running,
+  newDraft,
+  allowUploads = true,
+  toolbar,
+  drop,
+  ...frame
+}: Omit<ComposerFrame, "input" | "target" | "materials" | "beforeInput"> &
+  Pick<Materials, "owner" | "materials" | "updateMaterials"> &
+  (
+    | { input: ComposerInput & { prefixLength: number }; reader?: never }
+    | { input: ComposerInput & { value: string }; reader: NonNullable<Materials["reader"]> }
+  ) & {
+    uploads: Uploads;
+    gates: ComposerGates;
+    tools: ComposerTools;
+    triggers: ReturnType<typeof useComposerTriggerState>;
+    newDraft: boolean;
+    previewText: string;
+    workspacePath?: string | undefined;
+    running: boolean;
+    allowUploads?: boolean;
+  }) {
+  const t = useT();
+  const { editorRef, previewMode, setPreviewMode } = surface;
+  const { trigger, dismissedTriggerRef } = triggers;
+  const { pickers, ingestFiles, attachmentInputs, uploadMaterial, removeMaterial } = uploads;
+  const preview = previewMode && !frame.voicePhase;
+  const scoped = !!reader;
+  const insert = (symbol: "#" | "/") => {
+    dismissedTriggerRef.current = null;
+    editorRef.current?.triggerSymbol(symbol);
+  };
+  const { changes, slash, ...options } = tools;
+  const attachments = useAttachmentMenu({
+    ...options,
+    workspaceId: owner.workspaceId,
+    gates,
+    materialCount: materials.length,
+    ...pickers,
+    allowUploads,
+    insertHash: changes ? () => insert("#") : undefined,
+    ...(slash && { insertSlash: () => insert("/") }),
+  });
+  const expandSnippetToEditor = useCallback(
+    (mat: Extract<DraftMaterial, { kind: "snippet" }>) => {
+      editorRef.current?.insertText(mat.content);
+      updateMaterials((list) => list.filter((m) => m.id !== mat.id));
+    },
+    [editorRef, updateMaterials],
+  );
+
+  const handlePasteLongText = useCallback(
+    (text: string, meta?: LongPasteClassification): boolean => {
+      const lineCount = meta?.lineCount ?? text.split("\n").length;
+      const pasteKind = meta?.kind ?? "text";
+      const pasteMode: "text" | "code" = pasteKind === "code" || pasteKind === "log" ? "code" : "text";
+      const chipKey =
+        pasteKind === "code"
+          ? "composer.pasteChipCode"
+          : pasteKind === "log"
+            ? "composer.pasteChipLog"
+            : "composer.pasteChip";
+      updateMaterials((list) => [
+        ...list,
+        {
+          id: newId("paste"),
+          kind: "snippet",
+          name: t(chipKey, { lines: lineCount }),
+          content: text,
+          lineCount,
+          collapsiblePaste: true,
+          pasteMode,
+          ...(meta?.lang ? { lang: meta.lang } : {}),
+        },
+      ]);
+      return true;
+    },
+    [t, updateMaterials],
+  );
+
+  return (
+    <ComposerSurface
+      {...frame}
+      target={owner.target}
+      surface={surface}
+      materials={materials.length > 0}
+      drop={{ ...drop, ...(allowUploads && { ingestFiles }) }}
+      beforeInput={
+        <>
+          {allowUploads && attachmentInputs}
+          {(!scoped || materials.length > 0) && (
+            <ComposerMaterials
+              owner={owner}
+              materials={materials}
+              updateMaterials={updateMaterials}
+              uploadMaterial={uploadMaterial}
+              removeMaterial={removeMaterial}
+              expandSnippetToEditor={expandSnippetToEditor}
+              {...(reader && { reader })}
+            />
+          )}
+        </>
+      }
+      input={{
+        ...input,
+        historyPrompts: !frame.goal && !trigger ? input.historyPrompts : undefined,
+        previewMode: preview,
+        setPreviewMode,
+        preview:
+          surface.editorExpanded && preview ? (
+            <UserMessageContent
+              text={draftPreviewText(previewText, materials)}
+              {...(scoped
+                ? { inert: true }
+                : {
+                    mentions: input.tokens,
+                    workspaceId: owner.workspaceId,
+                    workspacePath,
+                    onCopy: (txt: string) => void writeClipboardText(txt),
+                  })}
+              foldable={false}
+            />
+          ) : null,
+        placeholder:
+          input.placeholder ??
+          surface.placeholder({
+            blocked: !!frame.blocked && !scoped,
+            running,
+            start: newDraft ? t("composer.ph.new") : undefined,
+          }),
+        ariaLabel: t("composer.input"),
+        disabled: !!frame.blocked,
+        ...(allowUploads && { onPasteFiles: ingestFiles }),
+        onPasteLongText: handlePasteLongText,
+      }}
+      toolbar={{ ...toolbar, ...((allowUploads || changes) && { attachments }) }}
+    />
+  );
+}
+
+function ComposerMaterials({
   owner: p,
   materials,
   updateMaterials,
@@ -2927,6 +3032,7 @@ export function ComposerMaterials({
 }
 
 export function useAttachmentMenu(p: {
+  allowUploads?: boolean;
   workspaceId: string;
   studio?: (() => void) | undefined;
   liveEntry?:
@@ -3123,7 +3229,7 @@ export function useAttachmentMenu(p: {
         },
       });
     }
-    return { attachments: [...files, ...capture], insert, goal: p.goal, tools };
+    return { attachments: p.allowUploads === false ? [] : [...files, ...capture], insert, goal: p.goal, tools };
   };
   return { items, materialCount: p.materialCount };
 }

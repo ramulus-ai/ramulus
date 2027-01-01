@@ -6,13 +6,12 @@ import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
 import { LiveActivity } from "../MessageParts.tsx";
-import type { Entry } from "../model/entries.ts";
+import { buildEntries, type Entry } from "../model/entries.ts";
 import { QuestionDock } from "../QuestionDock.tsx";
 import { type SnapshotActions, ThreadApproval } from "../Thread.tsx";
 
 export function useTeamMessages(agentId: string, source: readonly TeamTurn[] | undefined) {
   return useMemo(() => {
-    const entries: Entry[] = [];
     const conversation: ConversationState = { status: "ready", turns: [], items: [], error: null };
     const byId = new Map<string, TeamTurn>();
     const turns = source ?? [];
@@ -40,7 +39,6 @@ export function useTeamMessages(agentId: string, source: readonly TeamTurn[] | u
         mentions: [],
       };
       conversation.items.push(prompt);
-      entries.push({ k: "user", id: prompt.id, item: prompt });
       if (turn.status === "queued") continue;
       const reply = {
         ...base,
@@ -51,16 +49,15 @@ export function useTeamMessages(agentId: string, source: readonly TeamTurn[] | u
         streaming: status === "running",
       };
       conversation.items.push(reply);
-      entries.push({
-        k: "prose",
-        id: reply.id,
-        item: reply,
-        foot: reply.streaming ? null : { status, message: null, latest: i === turns.length - 1 },
-      });
     }
+    // Use the same turn ordering and message grouping as personal threads.
+    // The shared reply owns its initiator-specific activity and approval strip.
+    const entries: Entry[] = buildEntries(conversation.turns, conversation.items).filter(
+      (e) => e.k === "user" || e.k === "prose",
+    );
     // Empty replies hold the status and prompts. Only count the first
     // published text as an arrival, even if the turn started much earlier.
-    const messages = entries.filter((e) => e.k !== "prose" || e.item.text);
+    const messages: Entry[] = entries.filter((e) => e.k !== "prose" || e.item.text);
     return { entries, conversation: source ? conversation : undefined, byId, messages };
   }, [agentId, source]);
 }

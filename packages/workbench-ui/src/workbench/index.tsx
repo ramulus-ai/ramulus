@@ -100,7 +100,7 @@ import {
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
 import { useTeamChanges, useTeamFiles } from "./teams/files.ts";
-import { teamConversation, teamConversationMenu, teamProjectActions } from "./teams/navigation.ts";
+import { teamConversation, teamProjectActions } from "./teams/navigation.ts";
 import {
   canStartThread,
   teamDirectoryFor,
@@ -366,7 +366,10 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         ]
           .filter(Boolean)
           .join(" · "),
-        menu: (shell) => (row ? teamConversationMenu(shell, row) : teamHostMenu(shell, team)),
+        menu: (shell, paneId) =>
+          row
+            ? agentMenuItems(shell, row, { ...(paneId ? { paneId } : {}), surface: "tab" })
+            : teamHostMenu(shell, team),
         tip: [team?.team, team?.host.name, ws?.name, title].filter(Boolean).join(" · "),
       };
     }
@@ -1121,7 +1124,8 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
     team.session?.view.threads.find((thread) => thread.workspaceId === workspace && thread.threadId === item)
       ? { source: team, id: tabKey, workspace }
       : null;
-  if (!agent && !row) return null;
+  const conversation = agent ?? row;
+  if (!conversation) return null;
   const archiveLabel = agent?.archived ? t("agent.restore") : t("agent.archive");
   const archiveTip =
     archiveWhy || (archiveWillStop ? `${archiveLabel} · ${t("agent.archiveSubActive")}` : archiveLabel);
@@ -1150,14 +1154,10 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
         aria-label={t("agent.actions")}
         aria-haspopup="menu"
         onClick={(e) =>
-          api.overlays.menu(
-            e.currentTarget,
-            agent ? agentMenuItems(api, agent, { surface: "topbar" }) : row ? teamConversationMenu(api, row) : [],
-            {
-              align: "end",
-              toggle: true,
-            },
-          )
+          api.overlays.menu(e.currentTarget, agentMenuItems(api, conversation, { surface: "topbar" }), {
+            align: "end",
+            toggle: true,
+          })
         }
       >
         <Icon name="more" cls="sm" />

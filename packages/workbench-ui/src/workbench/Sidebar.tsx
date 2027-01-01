@@ -89,6 +89,7 @@ import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import {
+  agentMenuItems,
   browserSessionMenuItems,
   computerSessionMenuItems,
   deleteWorktreeImmediately,
@@ -141,7 +142,6 @@ import { PreviewStat, SidebarPreviewRow, SidebarProjectRow } from "./SidebarPrev
 import { SidebarWorkspacePreview, SidebarWorkspaceRow } from "./SidebarWorkspaceRow.tsx";
 import {
   type SharedConversation,
-  teamConversationMenu,
   teamProjectActions,
   teamWorkspaceActions,
   useTeamNavigation,
@@ -1945,7 +1945,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
               childrenContainActive: false,
             })}
             preview={() => ({ icon: avatar, summary: by, detail: [agent.workspaceName, state].join(" · ") })}
-            menu={() => teamConversationMenu(api, agent)}
+            menu={() => agentMenuItems(api, agent)}
           />
         </div>
       );

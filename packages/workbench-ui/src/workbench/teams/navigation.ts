@@ -5,7 +5,7 @@ import { agentStatusFilter, type ConversationSummary, compareAgents } from "../.
 import type { ShellApi } from "../../shell/api.ts";
 import type { AgentSort, StatusFilter } from "../../state/ui-store.ts";
 import { foldSubmenu, type MenuItem } from "../../ui/overlays.tsx";
-import { openBesideMenuItem, openListedTab } from "../actions.tsx";
+import { openListedTab } from "../actions.tsx";
 import {
   defaultTab,
   newTeamTab,
@@ -166,20 +166,6 @@ export function teamWorkspaceActions(api: ShellApi, source: TeamSource, workspac
     ...teamHostMenu(api, source),
   ];
   return { open, create, menu };
-}
-
-export function teamConversationMenu(
-  api: ShellApi,
-  row: Pick<SharedConversation, "id" | "source" | "workspace">,
-): MenuItem[] {
-  const beside = openBesideMenuItem(api, row.id);
-  const { create } = teamWorkspaceActions(api, row.source, row.workspace);
-  return [
-    { label: api.t("hover.openSession"), icon: "agent", run: () => openListedTab(api, row.id) },
-    ...(beside ? [beside] : []),
-    ...(create ? [{ label: api.t("wb.view.start"), icon: "plus" as const, run: create }] : []),
-    ...teamHostMenu(api, row.source),
-  ];
 }
 
 export function teamProjectActions(api: ShellApi, source: TeamSource) {

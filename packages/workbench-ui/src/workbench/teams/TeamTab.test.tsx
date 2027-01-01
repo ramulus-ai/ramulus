@@ -476,6 +476,120 @@ it("shares the editor menu and send shortcut without offering personal tools", (
   expect(connection.command).not.toHaveBeenCalled();
 });
 
+it("uses the opening message while creating a shared thread and keeps a rejected draft private", async () => {
+  const { api, connection, go, session, replaceKey } = renderWorkspace("one", "collaborate");
+  let reject!: (error: Error) => void;
+  vi.mocked(connection.command).mockReturnValueOnce(
+    new Promise((_, fail) => {
+      reject = fail;
+    }),
+  );
+  const personal = api.ui.getState().drafts;
+  go(draftKey);
+  writeDraft(screen.getByRole("textbox"), "Review @docs/Guide.md");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  const prompt = document.querySelector(".scroll-stage .col");
+  expect(prompt?.textContent).toContain("Review");
+  expect(prompt?.querySelector("a, [data-file-path]")).toBeNull();
+  expect(session.drafts.getState()[draftKey]?.text).toBe("Review @docs/Guide.md");
+  await act(async () => reject(new Error("rejected")));
+  expect(document.querySelector(".scroll-stage")).toBeNull();
+  expect(screen.getByRole("textbox").textContent).toContain("Review @docs/Guide.md");
+  expect(replaceKey).not.toHaveBeenCalled();
+  expect(api.ui.getState().drafts).toBe(personal);
+});
+
+it("leaves personal drafts, attachments and preferences intact when a shared send loses access", async () => {
+  const { api, session, connection, go } = renderWorkspace("one", "collaborate");
+  const target = "agent:thread";
+  const ui = api.ui;
+  act(() =>
+    ui.getState().set(() => ({
+      drafts: { [target]: "Private draft" },
+      draftMaterials: {
+        [target]: [{ kind: "snippet", id: "personal", name: "Private", content: "Private text", lineCount: 1 }],
+      },
+    })),
+  );
+  const before = ui.getState();
+  let finish!: () => void;
+  vi.mocked(connection.command).mockImplementationOnce(
+    () =>
+      new Promise((resolve) => {
+        finish = () => resolve({ commandId: "queued", threadId: "thread", turnId: "next" });
+      }),
+  );
+  const editor = screen.getByRole("textbox");
+  expect(editor.textContent).toBe("");
+  expect(document.querySelector(".draft-material")).toBeNull();
+  writeDraft(editor, "Shared only");
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  expect(connection.command).toHaveBeenCalledWith(
+    { type: "agent.send", threadId: "thread", text: "Shared only" },
+    expect.any(String),
+  );
+  go(draftKey);
+  writeDraft(screen.getByRole("textbox"), "Another shared draft");
+  const next = {
+    ...session,
+    ...createTeamViewState(),
+    view: { ...session.view, sharingRevision: session.view.sharingRevision + 1 },
+  };
+  act(() => teamDirectoryFor(api).store.setState((rows) => rows.map((row) => ({ ...row, session: next })), true));
+  await act(async () => finish());
+  go(active);
+  expect(screen.getByRole("textbox").textContent).toBe("");
+  expect(next.drafts.getState()).toEqual({});
+  for (const key of ["drafts", "draftTokens", "draftMaterials", "comp", "submissions", "prefs"] as const) {
+    expect(ui.getState()[key]).toBe(before[key]);
+  }
+  expect(ui.getState().drafts[target]).toBe("Private draft");
+  expect(ui.getState().draftMaterials[target]?.[0]).toMatchObject({ content: "Private text" });
+});
+
+it("collapses a long paste and sends its contents once without an upload or a personal draft", async () => {
+  const { api, session, connection } = renderWorkspace("one", "collaborate");
+  const code = Array.from({ length: 30 }, (_, i) => `const value_${i} = compute({ idx: ${i} });`).join("\n");
+  const clipboardData = { files: [], items: [], getData: (type: string) => (type === "text/plain" ? code : "") };
+  const paste = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, "clipboardData", { value: clipboardData });
+  const personal = api.ui.getState().draftMaterials;
+  fireEvent(screen.getByRole("textbox"), paste);
+  await waitFor(() =>
+    expect(session.drafts.getState()[active]?.materials?.[0]).toMatchObject({ kind: "snippet", content: code }),
+  );
+  expect(document.querySelector(".draft-material-chips")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  await waitFor(() => expect(connection.command).toHaveBeenCalledTimes(1));
+  const sent = vi.mocked(connection.command).mock.calls[0]?.[0];
+  expect(sent?.type === "agent.send" && sent.text.split(code)).toHaveLength(2);
+  expect(connection.uploadAttachment).not.toHaveBeenCalled();
+  expect(api.ui.getState().draftMaterials).toBe(personal);
+});
+
+it("only offers granted changes through the common file picker and retries the same scoped read", async () => {
+  const { api, connection, session, go } = renderWorkspace("one", "collaborate");
+  session.view.capabilities = { tree: true, changes: true, gitDiff: false };
+  vi.mocked(connection.workspaceChanges)
+    .mockRejectedValueOnce(new Error("offline"))
+    .mockResolvedValue({
+      branch: "main",
+      files: [{ path: "docs/Guide.md", area: "staged", status: "M", additions: 3, deletions: 1 }],
+    });
+  vi.mocked(connection.workspaceFiles).mockResolvedValue({ files: [], limited: false });
+  go(active);
+  expect(connection.workspaceChanges).not.toHaveBeenCalled();
+  fireEvent.click(document.querySelector("[data-composer-mention]")!);
+  fireEvent.click(await screen.findByRole("tab", { name: api.t("composer.trigger.tab.hash") }));
+  fireEvent.click(await screen.findByRole("button", { name: api.t("common.retry") }));
+  fireEvent.click(await screen.findByRole("option"));
+  expect(session.drafts.getState()[active]?.text.trim()).toBe("@docs/Guide.md");
+  expect(connection.workspaceChanges).toHaveBeenCalledTimes(2);
+  expect(connection.workspaceChanges).toHaveBeenLastCalledWith("w", expect.anything());
+  expect(connection.workspaceDiff).not.toHaveBeenCalled();
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
 it("shares the recursive index between the file inspector and mentions without expanding a directory", async () => {
   const { api, connection, session, go, openTab } = renderWorkspace("one", "collaborate");
   session.view.capabilities = { tree: true, changes: true, gitDiff: false };

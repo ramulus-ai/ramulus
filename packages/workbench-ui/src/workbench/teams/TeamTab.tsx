@@ -19,9 +19,9 @@ import { type DraftMaterial, revokeDraftMaterialUrls } from "../../state/draft-s
 import { useUi } from "../../state/ui-store.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
-import { ComposerMaterials, useAttachmentMenu } from "../Composer.tsx";
+import { ComposerView, draftPreviewText } from "../Composer.tsx";
 import { PermissionButton, ProfileButton } from "../ComposerButtons.tsx";
-import { ComposerDock, ComposerSurface, useComposerSurface } from "../ComposerSurface.tsx";
+import { ComposerDock, useComposerSurface } from "../ComposerSurface.tsx";
 import { useComposerPicker, useComposerTriggerState } from "../ComposerTriggerPop.tsx";
 import { canExpandDraft } from "../composer-keys.ts";
 import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
@@ -35,14 +35,19 @@ import { fileMentionToken } from "../model/mentions.ts";
 import type { ScopedAttachmentReader } from "../rich/InlineImage.tsx";
 import { MediaOverlays } from "../rich/MediaOverlays.tsx";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
-import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "../ThreadStage.tsx";
-import { UserMessageContent } from "../UserMessageContent.tsx";
+import {
+  ConversationPage,
+  useThreadFind,
+  useThreadNavigation,
+  useThreadReader,
+  useThreadRows,
+} from "../ThreadStage.tsx";
 import { useFileTriggers } from "../use-composer-triggers.ts";
 import { useComposerUploads } from "../use-composer-uploads.tsx";
 import { useThreadSearch } from "../use-thread-search.ts";
 import { useTeamAttribution, useTeamMessages } from "./attribution.tsx";
 import { errorText } from "./error.ts";
-import { teamFileHandoff, useTeamFileSearch, useTeamFiles } from "./files.ts";
+import { teamFileHandoff, useTeamChanges, useTeamFileSearch, useTeamFiles } from "./files.ts";
 import { teamProjectActions } from "./navigation.ts";
 import {
   currentTeamGrant,
@@ -249,8 +254,8 @@ function TeamSessionView({
   const draft = useStore(
     drafts,
     useShallow((s) => {
-      const { busy, error, unknown } = s[tabKey] ?? empty;
-      return { busy, error, unknown };
+      const { busy, error, unknown, opening } = s[tabKey] ?? empty;
+      return { busy, error, unknown, opening };
     }),
   );
   const change = (patch: Partial<Draft>) =>
@@ -262,16 +267,17 @@ function TeamSessionView({
   const locked = !!(draft.busy || draft.unknown || offline);
   const env = useDeviceEnvironment();
   const { entries, conversation, byId, messages } = useTeamMessages(tabKey, thread?.turns);
-  const { scroll, threadRef, enterAtLatest, jumpKey } = useThreadReader({
+  const readerState = useThreadReader({
     agentId: tabKey,
     ...(paneId ? { paneId } : {}),
     ready: !!thread || !item,
     pendingSend: !!draft.busy || !!active,
     windowTurns: conversation?.turns,
   });
+  const { scroll, threadRef, enterAtLatest } = readerState;
   const rows = useThreadRows(tabKey, conversation, entries, scroll, messages);
   const find = useThreadFind();
-  const { closeFind, openFind, setFindQuery, setFindIdx } = find;
+  const { closeFind } = find;
   const { detachForNavigation } = scroll;
   // The turn rail and the inspector target the same loaded snapshot, including virtualized rows.
   const jumpToTurn = useCallback(
@@ -288,19 +294,16 @@ function TeamSessionView({
   useThreadNavigation(
     tabKey,
     paneId,
+    find,
     useCallback(() => {
       closeFind();
       enterAtLatest();
     }, [closeFind, enterAtLatest]),
     useCallback(
-      ({ query, turnIndex }) => {
-        if (turnIndex != null) return jumpToTurn(turnIndex);
-        if (!query) return;
-        setFindQuery(query);
-        setFindIdx(0);
-        openFind();
+      ({ turnIndex }) => {
+        if (turnIndex != null) jumpToTurn(turnIndex);
       },
-      [openFind, setFindQuery, setFindIdx, jumpToTurn],
+      [jumpToTurn],
     ),
   );
   const { findHits, activeFindEntryId, findMatchEntryIds } = useThreadSearch({
@@ -334,7 +337,20 @@ function TeamSessionView({
         : undefined;
     const withdrawn = current.unknown?.withdrawn ?? (removed?.attachmentOnly ? "" : removed?.text);
     const refs = current.unknown?.refs ?? removed?.attachments;
-    change({ busy: true, error: null });
+    const opening =
+      command?.type === "agent.create"
+        ? {
+            agentId: tabKey,
+            commandId,
+            text: command.text,
+            startedAt: Date.now(),
+            mentions: [],
+            attachments: (current.materials ?? []).flatMap((m) =>
+              (m.kind === "file" || m.kind === "image") && m.ref ? [m.ref] : [],
+            ),
+          }
+        : current.opening;
+    change({ busy: true, error: null, opening });
     try {
       const result = command ? await connection.command(command, commandId) : await connection.receipt(commandId);
       if (!currentTeamGrant(api, id, session)) return null;
@@ -360,7 +376,12 @@ function TeamSessionView({
       return null;
     } catch (error) {
       const uncertain = error instanceof HostRequestError && error.code === "team_unknown";
-      change({ busy: false, error, ...(uncertain ? { unknown: { id: commandId, sent, withdrawn, refs } } : {}) });
+      change({
+        busy: false,
+        error,
+        opening: undefined,
+        ...(uncertain ? { unknown: { id: commandId, sent, withdrawn, refs } } : {}),
+      });
       return errorText(t, error);
     }
   };
@@ -396,7 +417,7 @@ function TeamSessionView({
   );
   const dock =
     canWrite && (!item || thread) && !unknown ? (
-      <DraftCommands
+      <TeamComposer
         target={tabKey}
         session={session}
         onChange={(text) => change({ text })}
@@ -415,10 +436,12 @@ function TeamSessionView({
   if (!item && canWrite) {
     const where = view.workspaces.find((ws) => ws.id === workspace)?.name ?? "";
     return (
-      <DraftPage className="team-conv">
-        <DraftWelcome where={where} compact={env.formFactor === "phone"} />
-        {dock}
-      </DraftPage>
+      <DraftPage
+        className="team-conv"
+        opening={draft.opening && { prompt: draft.opening, reader, sending: true }}
+        welcome={<DraftWelcome where={where} compact={env.formFactor === "phone"} />}
+        composer={dock}
+      />
     );
   }
   const onAddToChat = ({ text }: ThreadSelectionQuote, note?: string) => {
@@ -428,10 +451,9 @@ function TeamSessionView({
     requestAnimationFrame(() => editorRef.current?.focus());
   };
   return (
-    <ThreadStage
-      scroll={scroll}
+    <ConversationPage
+      reader={readerState}
       rows={rows}
-      threadRef={threadRef}
       actions={thread ? { threadId: tabKey, paneId, attachmentReader: reader, ...attribution } : null}
       meta={{ activeFindEntryId, findMatchEntryIds }}
       navigation={conversation ? { scope: tabKey, conversation, live: false, hidden, onJump: jumpToTurn } : null}
@@ -439,12 +461,7 @@ function TeamSessionView({
       ready={!!thread || !item}
       executing={!!active}
       search={{ find, count: findHits.length }}
-      jumpKey={jumpKey}
-      jump={{
-        visible: scroll.showJump,
-        attention: !!attention,
-        onJump: () => scroll.jumpToLatest(),
-      }}
+      jump={{ attention: !!attention }}
       selection={
         canWrite && thread && !unknown
           ? {
@@ -477,12 +494,12 @@ function TeamSessionView({
           }
         />
       )}
-    </ThreadStage>
+    </ConversationPage>
   );
 }
 
 // Keep the mutable draft subscription below the transcript, including in split panes.
-function DraftCommands({
+function TeamComposer({
   target,
   session,
   onChange,
@@ -512,21 +529,21 @@ function DraftCommands({
   const source = useTeamSource(target);
   const hidden = useTabHidden();
   const draft = useStore(session.drafts, (s) => s[target] ?? empty);
-  const { item, workspace } = teamTarget(target);
+  const { id, item, workspace } = teamTarget(target);
   const runtime = session.view.runtime;
   const exec = useMemo(() => (runtime?.models.length ? runnerExecutor(runtime) : null), [runtime]);
   const preferred = useStore(session.selections, (state) => state[workspace]);
   const selection = runtime && preferred && allowsTeamSelection(runtime, preferred) ? preferred : undefined;
   const start = !item;
-  const surface = useComposerSurface({ editorRef, fold: !start, getText: () => draft.text });
-  const { previewMode, setPreviewMode } = surface;
+  const materials = draft.opening ? noMaterials : (draft.materials ?? noMaterials);
+  const surface = useComposerSurface({ editorRef, fold: !start && !materials.length, getText: () => draft.text });
+  const { setPreviewMode } = surface;
   const disabled = !!draft.busy || !!draft.unknown;
   const locked = disabled || offline;
-  const text = draft.text.trim();
+  const text = draftPreviewText(draft.text, materials);
   const tooLong = text.length > 32000;
   const supportsUploads = !!session.view.capabilities?.attachments;
   const reader = useTeamReader(session, workspace);
-  const materials = draft.materials ?? noMaterials;
   const { drafts, connection, lifetime, uploads } = session;
   const temporary = useMemo(
     () => ({
@@ -570,7 +587,7 @@ function DraftCommands({
     }),
     [connection, lifetime, uploads],
   );
-  const { ingestFiles, attachmentInputs, uploadMaterial, removeMaterial, pickers } = useComposerUploads({
+  const uploadControls = useComposerUploads({
     target,
     workspaceId: workspace,
     gates,
@@ -581,18 +598,15 @@ function DraftCommands({
     locked: disabled || !supportsUploads,
     shared,
   });
-  const menu = useAttachmentMenu({
-    workspaceId: workspace,
-    gates,
-    materialCount: materials.length,
-    ...pickers,
-    insertHash: undefined,
-  });
   const ids = materials.flatMap((m) =>
     (m.kind === "file" || m.kind === "image") && m.status === "ready" && m.ref ? [m.ref.id] : [],
   );
   const hasPayload = !!text || materials.length > 0;
-  const valid = hasPayload && !tooLong && ids.length === materials.length && (!ids.length || supportsUploads);
+  const valid =
+    hasPayload &&
+    !tooLong &&
+    ids.length === materials.filter((m) => m.kind !== "snippet").length &&
+    (!ids.length || supportsUploads);
   const send = () => {
     if (!valid || locked) return;
     const content = { text, ...(selection && { selection }), ...(ids.length && { attachmentIds: ids }) };
@@ -608,16 +622,22 @@ function DraftCommands({
   const state = useComposerTriggerState();
   const { trigger, setTrigger } = state;
   const search = useTeamFileSearch(target, session, !hidden && trigger?.kind === "@", !offline);
-  const candidates = useFileTriggers(trigger, t, search.files);
+  const access = useTeamFiles(id, workspace, session);
+  const changes = useTeamChanges(access, !hidden && trigger?.kind === "#", !offline);
+  const changePicker = trigger?.kind === "#";
+  const candidates = useFileTriggers(trigger, t, search.files, changes.data?.files);
+
   const picker = useComposerPicker(state, surface, {
     ...candidates,
-    tabs: ["@"],
+    tabs: access?.changes ? ["@", "#"] : ["@"],
+    branchName: changes.data?.branch,
     headingLabel: t("composer.mentionFiles"),
     disabled,
     filesLoaded: search.files !== null || !!search.error,
-    fileSearchError: search.error,
+    changesLoaded: !!changes.data,
+    fileSearchError: changePicker ? changes.error : search.error,
     fileSearchLive: !offline,
-    onRetryFiles: search.retry,
+    onRetryFiles: changePicker ? () => void changes.refresh() : search.retry,
     virtualKb: surface.isVirtualKb,
     onSelect: (candidate) => {
       if (!trigger || disabled || candidate.kind !== "file") return;
@@ -634,25 +654,19 @@ function DraftCommands({
     run: () => api.overlays.toast(t("team.history")),
   };
   return (
-    <ComposerSurface
-      materials={materials.length > 0}
-      beforeInput={
-        <>
-          {supportsUploads && attachmentInputs}
-          {!!materials.length && (
-            <ComposerMaterials
-              owner={{ target, workspaceId: workspace }}
-              materials={materials}
-              reader={reader}
-              updateMaterials={updateMaterials}
-              uploadMaterial={uploadMaterial}
-              removeMaterial={removeMaterial}
-            />
-          )}
-        </>
-      }
+    <ComposerView
+      owner={{ target, workspaceId: workspace }}
+      materials={materials}
+      updateMaterials={updateMaterials}
+      uploads={uploadControls}
+      gates={gates}
+      tools={{ changes: access?.changes === true }}
+      triggers={state}
+      reader={reader}
+      allowUploads={supportsUploads}
+      running={queued}
+      previewText={draft.text}
       drop={{
-        ...(supportsUploads && { ingestFiles }),
         resolveMention: (key) => {
           const ref = teamTarget(key);
           const path = session.paths.get(key);
@@ -673,29 +687,21 @@ function DraftCommands({
       }}
       above={notice}
       surface={surface}
-      target={target}
       blocked={disabled}
+      newDraft={start}
       start={start}
       hasText={!!text}
       banner={tooLong || !!draft.error}
       canExpand={canExpandDraft(draft.text)}
       picker={picker}
       input={{
-        ...(supportsUploads && { onPasteFiles: ingestFiles }),
-        historyPrompts: trigger ? undefined : historyPrompts,
-        previewMode,
-        setPreviewMode,
-        preview: previewMode && <UserMessageContent inert text={draft.text.trim()} foldable={false} />,
-        value: draft.text,
-        placeholder: surface.placeholder({ running: queued, start: start ? t("team.new") : undefined }),
-        ariaLabel: t("composer.input"),
-        disabled,
+        historyPrompts,
+        value: draft.opening ? "" : draft.text,
         onChange,
         onSend: send,
       }}
       toolbar={{
         onFind: start ? undefined : onFind,
-        ...(supportsUploads && { attachments: menu }),
         insert: [audience],
         permission: (
           <PermissionButton data-tip={audience.detail} aria-label={audience.detail} onClick={audience.run}>
@@ -759,6 +765,6 @@ function DraftCommands({
           {t("team.tooLong")}
         </div>
       )}
-    </ComposerSurface>
+    </ComposerView>
   );
 }

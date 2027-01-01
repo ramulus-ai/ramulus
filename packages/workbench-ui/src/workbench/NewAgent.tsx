@@ -2192,14 +2192,17 @@ export function NewAgentDraft({
   }
 
   return (
-    <DraftPage opening={!!openingPrompt} wrapRef={wrapRef}>
-      {openingPrompt ? (
-        <OpeningPrompt prompt={openingPrompt} workspaceId={ws.id} sending={Boolean(pending?.sending || acceptedRun)} />
-      ) : (
-        welcome
-      )}
-      {accountNotice}
-      {composerEl}
+    <DraftPage
+      wrapRef={wrapRef}
+      opening={
+        openingPrompt
+          ? { prompt: openingPrompt, workspaceId: ws.id, sending: Boolean(pending?.sending || acceptedRun) }
+          : undefined
+      }
+      welcome={welcome}
+      composer={composerEl}
+      notice={accountNotice}
+    >
       {openingPrompt ? null : (
         <div className="new-composer-tray">
           <div className="new-tray-row">

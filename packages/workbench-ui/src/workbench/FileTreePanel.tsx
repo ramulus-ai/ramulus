@@ -133,10 +133,7 @@ interface WorkspaceActions {
   wsId: string;
   canWrite: boolean;
   hasWriteAccess: boolean;
-  dirtyPaths: ReadonlySet<string>;
-  gitStatusByPath: ReadonlyMap<string, GitFileStatus>;
   promptCreate: (kind: "file" | "dir", baseDir?: string) => void;
-  search: ReturnType<typeof useWorkspaceFiles>;
 }
 
 // Both sources own their reads and permissions. This is the only file list,
@@ -149,9 +146,9 @@ export function FileTreePanel({
   connectionLive,
   notice,
   workspace,
-  index,
-  statuses,
-  pendingPaths,
+  search,
+  gitStatusByPath,
+  dirtyPaths,
   tabKey,
   setFolderOpen,
   collapseAll,
@@ -167,9 +164,9 @@ export function FileTreePanel({
   connectionLive: boolean;
   notice?: ReactNode;
   workspace?: WorkspaceActions;
-  index?: WorkspaceActions["search"] | undefined;
-  statuses?: WorkspaceActions["gitStatusByPath"] | undefined;
-  pendingPaths?: ReadonlySet<string>;
+  search: ReturnType<typeof useWorkspaceFiles> | undefined;
+  gitStatusByPath: ReadonlyMap<string, GitFileStatus>;
+  dirtyPaths: ReadonlySet<string>;
   tabKey: (path: string) => string;
   setFolderOpen: (path: string, expanded: boolean) => void;
   collapseAll: () => void;
@@ -195,14 +192,7 @@ export function FileTreePanel({
     closing.current = null;
   }
   const connectionBlocked = !workspace && !connectionLive;
-  const search = workspace?.search ?? index;
-  const {
-    dirtyPaths = pendingPaths,
-    gitStatusByPath = statuses,
-    hasWriteAccess,
-    canWrite,
-    promptCreate,
-  } = workspace ?? {};
+  const { hasWriteAccess, canWrite, promptCreate } = workspace ?? {};
   const hasOpenFolders = Object.values(open).some(Boolean);
   const indexed = !!search;
   const files = search?.files;
