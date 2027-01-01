@@ -596,8 +596,15 @@ describe("useCompactComposer responsive sizing", () => {
       expect(document.activeElement).toBe(editor);
       expect(getByTestId("composer").dataset.expanded).toBe("true");
 
+      // A smaller keyboard or accessory bar still owns the field. Once
+      // the whole viewport returns, fold during the glide, before idle.
+      viewport.height = 248;
+      resize();
+      expect(document.activeElement).toBe(editor);
       viewport.height = 292;
       resize();
+      expect(document.activeElement).not.toBe(editor);
+      expect(getByTestId("composer").dataset.expanded).toBe("false");
       act(() => vi.advanceTimersByTime(500));
       expect(document.activeElement).not.toBe(editor);
       expect(getByTestId("composer").dataset.expanded).toBe("false");
