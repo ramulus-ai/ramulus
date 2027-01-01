@@ -139,6 +139,37 @@ it("supersedes a stale matter read and keeps the unfiltered cache intact", async
   expect(store.cache!.peekCompanionMessages!(scope, "same-id")?.messages.map((m) => m.seq)).toEqual([1, 3]);
 });
 
+it("warms a hidden Companion tail without taking over an observed or matter-scoped read", async () => {
+  const client = host();
+  const read = vi.spyOn(client.companion!, "messages").mockResolvedValue(page([message(1)]));
+  const store = createHostStore(client);
+  await start(store);
+
+  await store.prefetchCompanionMessages!("same-id", "commit");
+  expect(read).toHaveBeenCalledTimes(1);
+
+  const stopObserving = store.subscribeCompanion!("same-id", () => {});
+  await store.prefetchCompanionMessages!("same-id", "commit");
+  expect(read).toHaveBeenCalledTimes(1);
+  stopObserving();
+
+  const gate = deferred();
+  read.mockImplementationOnce(async (_id, query) => {
+    expect(query?.matterId).toBe("selected-matter");
+    await gate.promise;
+    return page([message(2)]);
+  });
+  const selected = store.loadCompanionMessages!("same-id", { matterId: "selected-matter" });
+  await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+  await store.prefetchCompanionMessages!("same-id", "commit");
+  expect(read).toHaveBeenCalledTimes(2);
+  gate.open();
+  await selected;
+  await store.prefetchCompanionMessages!("same-id", "commit");
+  expect(read).toHaveBeenCalledTimes(2);
+  store.dispose?.();
+});
+
 function deferred() {
   let open!: () => void;
   const promise = new Promise<void>((resolve) => {

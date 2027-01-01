@@ -313,7 +313,6 @@ function MobileSpecList({ onPick }: { onPick?: () => void }) {
 }
 
 export function SpecStage() {
-  useEnsureDeferredSnapshot(true, "activity");
   const api = useShell();
   const tier = useFormTier();
   const t = useT();

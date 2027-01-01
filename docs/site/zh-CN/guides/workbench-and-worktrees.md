@@ -31,7 +31,7 @@ order: 1
 
 ### 大型仓库
 
-打开工作区菜单，选择 **Git 与 Worktree → 新建 Worktree**。输入新分支名或选择已有分支，点**创建 Worktree**。默认检出整个仓库。
+打开工作区菜单，选择 **Git 与 Worktree → 新建 Worktree**。输入新分支名或选择已有分支，点**创建 Worktree**。从完整检出的工作区新建时，默认检出整个仓库。如果当前工作区使用了按需检出，Git 可能会沿用已选的目录。
 
 新分支默认从仓库的默认分支创建。比如默认分支为 `main` 时，优先使用 `origin/main`。创建时会更新选中的 `origin` 分支。远端不可用时，可重试或在**高级选项**中选择本地分支。如果预览后提交有变化，请重新核对目录。
 
@@ -60,13 +60,13 @@ ramulus worktree create feat/web --workspace "$BASE_WS" --from-default \
 
 如需预览指定版本，可用 `ramulus worktree sparse plan "$BASE_WS" --from <ref> --package @example/web --path scripts --json`。核对 `data.paths` 后，将创建命令中的 `--from-default` 换成 `--from <full-commit>`，填入 `data.commit` 即可从该提交创建。只预览目录时，省略 `--package @example/web`。
 
-将新工作区 ID `data.workspaceId` 设为 `TARGET_WS`。新检出的工作树和缺少链接的工作树都用同一条命令。如果 `@example/web` 引用 `@example/core`，请选择 `@example/web`。
+将新工作区 ID `data.workspaceId` 设为 `TARGET_WS`。选择要测试或构建的项目。例如，`@example/web` 引用 `@example/core` 时，选择 `@example/web`。一条命令即可补齐缺少的目录并离线准备依赖。
 
 ```sh
-ramulus worktree deps prepare "$TARGET_WS" --package @example/web --json
+ramulus worktree ensure "$TARGET_WS" --package @example/web --prepare --json
 ```
 
-若 `data.status` 为 `review_required`，请查看 `data.reason` 并保留已有文件。`data.preparation` 为 `reused` 表示原样复用，为 `prepared` 表示离线安装或链接修复后通过了检查。只有修复成功时才会返回 `data.repairedLinks`，表示补齐的链接数。成功后，请在创建时返回的 `data.path` 目录中重新运行包测试或构建。每个工作树都应有独立的链接和构建产物。
+`data.ready` 为真时，在创建时返回的 `data.path` 目录中运行测试或构建。否则查看 `data.reason` 或 `data.issues`，保留本地改动。只需要源码时省略 `--prepare`，此时 `data.ready` 只表示源码已就绪。
 
 ### 核对 pnpm 工作区链接
 

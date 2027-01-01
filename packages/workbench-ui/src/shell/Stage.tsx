@@ -13,6 +13,7 @@ import {
   useEffect,
   useInsertionEffect,
   useLayoutEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -47,6 +48,7 @@ import { ErrorBoundary } from "../ui/errors.tsx";
 import { deferredSurface } from "../ui/lazy-chunk.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import type { WindowDropEvent } from "../windows.ts";
+import { prefetchConversation } from "../workbench/lazy-surfaces.ts";
 import type { ShellApi } from "./api.ts";
 import {
   getActiveCssZoom,
@@ -2400,6 +2402,25 @@ const Pane = memo(function Pane(p: {
   const wasSplitRef = useRef(multi);
   const tabRows = useUi((s) => s.prefs.tabRows);
   const tabOrderSig = pane.tabs.join("\0");
+  const adjacentTabKeys = useMemo<readonly string[]>(() => {
+    const seen = new Set<string>();
+    const candidates = [
+      pane.tabs[pane.act + 1],
+      pane.tabs[pane.act - 1],
+      pane.tabs[pane.act + 2],
+      pane.tabs[pane.act - 2],
+    ];
+    return candidates.filter((tab): tab is string => {
+      if (!tab || seen.has(tab) || tab === key) return false;
+      seen.add(tab);
+      return true;
+    });
+  }, [key, pane.act, pane.tabs]);
+  useEffect(() => {
+    if (!focused || paneHidden) return;
+    return tabs?.warmAdjacent?.(api.host, adjacentTabKeys);
+  }, [adjacentTabKeys, api.host, focused, paneHidden, tabs]);
+
   // A mounted FileView revalidates on reveal. Speculative pointer-down
   // reads would mint a second stream ticket even when its source is fresh.
   const mountedFile = (paneId: string, key: string) =>
@@ -3473,8 +3494,7 @@ const TabView = memo(function TabView(p: {
               cancelTabPrefetch();
               prefetchTimerRef.current = setTimeout(() => {
                 prefetchTimerRef.current = null;
-                if (agentTabId)
-                  void api.host.loadConversation(agentTabId, { silent: true, prefetch: true, intent: "hover" });
+                if (agentTabId) void prefetchConversation(api.host, agentTabId, "hover");
                 else p.dest.tabs?.prefetch?.(api.host, p.tabKey, "hover");
               }, 70);
             }
@@ -3484,8 +3504,7 @@ const TabView = memo(function TabView(p: {
       onPointerDown={(e) => {
         if (canPrefetchTab && e.button === 0 && !(e.target as Element | null)?.closest(".x")) {
           cancelTabPrefetch();
-          if (agentTabId)
-            void api.host.loadConversation(agentTabId, { silent: true, prefetch: true, intent: "commit" });
+          if (agentTabId) void prefetchConversation(api.host, agentTabId, "commit");
           else p.dest.tabs?.prefetch?.(api.host, p.tabKey, "commit");
         }
         p.startDrag(e, p.tabKey, p.paneId, info.title);

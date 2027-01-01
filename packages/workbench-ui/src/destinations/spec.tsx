@@ -1,6 +1,6 @@
 import type { Spec } from "@ramulus/core";
 import { useMemo } from "react";
-import { useHostStore, useHostTree } from "../host.tsx";
+import { useEnsureDeferredSnapshot, useHostStore, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
@@ -72,7 +72,10 @@ export const specDestination: DestDef = {
   icon: "spec",
   SidebarTop: SpecTop,
   SidebarBody: () => <SpecBody />,
-  Single: SpecStage,
+  Single: function SpecPage() {
+    useEnsureDeferredSnapshot(true, "activity");
+    return <SpecStage />;
+  },
   right: {
     tabs: [
       { id: "checks", icon: "checks", title: "spec.tab.checks" },

@@ -13,6 +13,7 @@ import type { MenuItem } from "../ui/overlays.tsx";
 import { agentMenuItems, forkLineageLabel, openListedTab } from "./actions.tsx";
 import { agentKey, graphKey } from "./keys.ts";
 import type { useAgentLabel } from "./labels.ts";
+import { prefetchConversation } from "./lazy-surfaces.ts";
 import type { OwnedSessionSummary } from "./model/agent-ownership.ts";
 import { AgentExcerpt, AgentModel, SidebarPreviewRow } from "./SidebarPreviewRow.tsx";
 import { useNow } from "./use-now.ts";
@@ -437,7 +438,7 @@ const AgentRowView = memo(function AgentRowView({
           (event.target as Element).closest("button, .hov")
         )
           return;
-        void api.host.loadConversation(agent.id, { silent: true, prefetch: true, intent: "commit" });
+        void prefetchConversation(api.host, agent.id, "commit");
       }}
       id={<AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />}
       count={attentionCount}

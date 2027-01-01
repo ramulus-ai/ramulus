@@ -1,3 +1,4 @@
+import type { HostClient } from "@ramulus/client/host-client";
 import {
   additionalSparsePaths,
   type CommandOf,
@@ -8,8 +9,15 @@ import {
 } from "@ramulus/core";
 import { flagBool, flagStr, type ParsedArgs } from "../framework/args.ts";
 import { isAgentMode, requireHostMethod, resolveSingleTarget } from "../framework/client.ts";
-import { assertReceiptAccepted, CliError, EXIT_AUTH, EXIT_CONFLICT, EXIT_USAGE } from "../framework/envelope.ts";
-import type { CommandOutcome, CommandRegistry, FlagDoc } from "../framework/registry.ts";
+import {
+  assertReceiptAccepted,
+  CliError,
+  EXIT_AUTH,
+  EXIT_CONFLICT,
+  EXIT_USAGE,
+  formatErrorEnvelope,
+} from "../framework/envelope.ts";
+import type { CommandRegistry, FlagDoc } from "../framework/registry.ts";
 import { cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
 
@@ -154,8 +162,9 @@ function ensured(
   addedPaths: string[],
   receipt: Receipt | null,
   env: NodeJS.ProcessEnv,
-): CommandOutcome {
-  const data = { workspaceId, ...check.data, addedPaths };
+) {
+  const ready = "file" in check.data ? check.data.status === "present" : check.data.status !== "blocked";
+  const data = { workspaceId, ready, ...check.data, addedPaths };
   return {
     data,
     receipt,
@@ -169,20 +178,247 @@ function ensured(
   };
 }
 
+async function prepareDependencies(
+  client: HostClient,
+  workspaceId: string,
+  packages: string[],
+  commit: string,
+  commandId: string | undefined,
+  env: NodeJS.ProcessEnv,
+  expected?: WorktreeDependencyCheck,
+) {
+  const inspect = requireHostMethod(client, "worktreeDependencies");
+  const receipt = assertReceiptAccepted(
+    await client.command("worktree.deps.prepare", { workspaceId, packages, commit }, commandId),
+    "worktree deps prepare",
+  );
+  const result = receipt.result;
+  const incomplete = () =>
+    new CliError({
+      code: "worktree_verification_incomplete",
+      exitCode: EXIT_CONFLICT,
+      commandId: receipt.commandId,
+      detail: { workspaceId, receipt },
+      message: cliText("Recheck dependencies before retrying.", "请先复查依赖状态，再决定是否重试。", env),
+    });
+  if (!result || result.workspaceId !== workspaceId || result.commit !== commit) throw incomplete();
+  if (result.status === "review_required") {
+    const data = { workspaceId, commit, status: result.status, reason: result.reason };
+    return {
+      data,
+      receipt,
+      summary: () => ({ data }),
+      renderText: () =>
+        `${cliText("Preparation needs review", "依赖准备需要检查", env)} · ${terminalText(result.reason ?? "")}`,
+    };
+  }
+  if (result.status !== "prepared" && result.status !== "reused") throw incomplete();
+  const check = await inspect(workspaceId, packages).catch(() => null);
+  if (
+    !check ||
+    check.commit !== commit ||
+    (expected && !samePackageSelection(expected, check)) ||
+    (check.status !== "links_verified" && check.status !== "no_local_links")
+  )
+    throw incomplete();
+  const count = Number(result.repairedLinks);
+  const data = {
+    workspaceId,
+    ...check,
+    preparation: result.status,
+    ...(result.status === "prepared" && Number.isSafeInteger(count) && count > 0 ? { repairedLinks: count } : {}),
+  };
+  return { data, receipt, summary: () => ({ data }), renderText: dependencyResult(check, env).renderText };
+}
+
+async function ensureInputs(
+  client: HostClient,
+  id: string,
+  file: string | undefined,
+  packages: string[],
+  commandId: string | undefined,
+  env: NodeJS.ProcessEnv,
+) {
+  let receipt: Receipt | null = null;
+  const add = async (review: NonNullable<CommandOf<"worktree.sparse.add">["review"]>) =>
+    assertReceiptAccepted(
+      await client.command(
+        "worktree.sparse.add",
+        { workspaceId: id, paths: [], review, ...(packages.length ? { sparsePackages: packages } : {}) },
+        commandId,
+      ),
+      "worktree ensure",
+    );
+  const checkAddition = ({ result }: Receipt) => {
+    if (result?.workspaceId !== id || result.sparseMode !== "sparse" || (file && result.checkedFile !== file))
+      throw new Error("inconsistent_receipt");
+  };
+  try {
+    if (file) {
+      const inspect = requireHostMethod(client, "workspaceSparseFile");
+      const before = await inspect(id, file);
+      if (
+        before.file !== file ||
+        (before.status === "excluded" &&
+          (!file.includes("/") || before.directory !== file.slice(0, file.lastIndexOf("/"))))
+      ) {
+        throw new CliError({
+          exitCode: EXIT_CONFLICT,
+          code: "invalid_sparse_path",
+          message: cliText("The Host returned a different file or folder.", "主机返回的文件或目录与请求不符。", env),
+        });
+      }
+      if (before.status !== "excluded") return ensured(id, fileResult(before, env), [], null, env);
+      receipt = await add({ file, currentPaths: before.currentPaths, commit: before.commit });
+      checkAddition(receipt);
+      const after = await inspect(id, file);
+      if (after.status !== "present" || after.file !== file || after.commit !== before.commit)
+        throw new Error("file_unverified");
+      return ensured(id, fileResult(after, env), [before.directory], receipt, env);
+    }
+
+    const links = requireHostMethod(client, "worktreeDependencies");
+    const inspectScope = requireHostMethod(client, "workspaceSparseCheckout");
+    const scope = await inspectScope(id);
+    if (scope.mode === "full") return ensured(id, dependencyResult(await links(id, packages), env), [], null, env);
+    if (!scope.coneMode) {
+      throw new CliError({
+        exitCode: EXIT_CONFLICT,
+        code: "sparse_checkout_non_cone",
+        message: cliText(
+          "Preserve the existing Git patterns. Check the package manually.",
+          "已保留现有 Git 模式，请手动检查包。",
+          env,
+        ),
+      });
+    }
+    // Reuse the graph already read for dependency checks. Older Hosts can
+    // still supply the plan separately at the inspected revision.
+    const before = await links(id, packages);
+    const inspection = () => ensured(id, dependencyResult(before, env), [], null, env);
+    if (
+      before.status === "blocked" &&
+      (!before.issues.length ||
+        before.issues.length >= 64 ||
+        before.issues.some((issue) => issue.kind !== "missing_input"))
+    )
+      return inspection();
+    let paths = before.paths;
+    if (!paths) {
+      const plan = await requireHostMethod(client, "workspaceSparsePlan")(id, { packages, ref: before.commit });
+      if (!samePackageSelection(before, plan)) {
+        throw new CliError({
+          exitCode: EXIT_CONFLICT,
+          code: "sparse_ref_changed",
+          message: cliText("The package selection changed. Check it again.", "包选择范围已变化，请重新检查。", env),
+        });
+      }
+      paths = plan.paths;
+    }
+    const additions = additionalSparsePaths(scope.paths, paths);
+    if (!additions.length) return inspection();
+    // A missing ancestor of an excluded package is expected. Missing
+    // lockfiles, included manifests and unrelated inputs need investigation.
+    if (
+      before.issues.some(
+        (issue) =>
+          issue.kind === "missing_input" &&
+          !additions.some(
+            (dir) => dir === issue.path || dir.startsWith(`${issue.path}/`) || issue.path === `${dir}/package.json`,
+          ),
+      )
+    ) {
+      return inspection();
+    }
+    receipt = await add({ commit: before.commit, currentPaths: scope.paths });
+    checkAddition(receipt);
+    // A replayed receipt does not establish the checkout's current scope.
+    const [actual, after] = await Promise.all([inspectScope(id), links(id, packages)]);
+    if (
+      actual.mode !== "sparse" ||
+      !actual.coneMode ||
+      additionalSparsePaths(actual.paths, [...scope.paths, ...paths]).length ||
+      !samePackageSelection(before, after)
+    ) {
+      throw new Error("package_unverified");
+    }
+    return ensured(id, dependencyResult(after, env), additions, receipt, env);
+  } catch (error) {
+    // Never report an accepted mutation as failed, or replay it when a
+    // follow-up read fails. Preserve the original command ID for recovery.
+    if (!receipt) throw error;
+    throw new CliError({
+      code: "worktree_verification_incomplete",
+      exitCode: EXIT_CONFLICT,
+      commandId: receipt.commandId,
+      detail: { workspaceId: id, receipt },
+      message: cliText(
+        "The Host accepted the addition. Verify the file or dependency links before continuing.",
+        "主机已接受添加请求。请先核对文件或依赖链接，再继续操作。",
+        env,
+      ),
+    });
+  }
+}
+
 export function registerSparseCommands(registry: CommandRegistry): void {
   registry.register({
     family: "worktree",
     subcommand: "ensure",
     view: "summary",
-    summary: "Add only missing tracked folders for one file or selected packages, then verify the result",
-    usage: "ramulus worktree ensure [workspaceId] (--file <path> | --package <name-or-dir> ...) [--json]",
-    flags: [workspaceFlag, fileFlag, packageFlag],
+    summary: "Ensure a file or package is in scope. Add --prepare for offline pnpm setup. Check data.ready.",
+    helpZh: {
+      summary: "补齐文件或包。加 --prepare 可离线准备 pnpm 依赖。查看 data.ready 判断能否继续。",
+      flags: {
+        workspace: "仓库根工作区 ID",
+        file: "相对仓库根目录的文件路径",
+        package: "包名或目录，可重复指定",
+        prepare: "为选中的包离线准备 pnpm 依赖，不下载、不运行脚本",
+      },
+    },
+    usage: "ramulus worktree ensure [workspaceId] (--file <path> | --package <name-or-dir> ... [--prepare]) [--json]",
+    flags: [
+      workspaceFlag,
+      fileFlag,
+      packageFlag,
+      {
+        name: "prepare",
+        type: "boolean",
+        description: "Prepare package dependencies offline without downloads or scripts",
+      },
+    ],
+    examples: [
+      "ramulus worktree ensure --package apps/web --prepare --json",
+      "ramulus worktree ensure --file fixtures/data.json --json",
+    ],
     requiredCapabilities: ["workspace.read", "worktree.manage"],
     mutating: true,
     handler: async ({ parsed, args, env }) => {
       const id = workspace(args, parsed, env);
       const file = sparseFile(parsed, env);
       const packages = values(parsed, "package", env);
+      const preparation = parsed.flags.get("prepare");
+      if (preparation && (file || preparation.length !== 1 || !/^(true|false|0|1)$/.test(String(preparation[0])))) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_dependency_selection",
+          message: cliText("Use --prepare once with --package.", "请仅在指定 --package 时使用一次 --prepare。", env),
+        });
+      }
+      const prepare = flagBool(parsed, "prepare");
+      const ids = values(parsed, "command-id", env);
+      const commandId = ids.at(-1);
+      if (prepare && (ids.length > 1 || (commandId && commandId.length < 8))) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_command_id",
+          message: cliText(
+            "Use one --command-id with at least 8 characters.",
+            "--command-id 只能指定一次，且至少需要 8 个字符。",
+            env,
+          ),
+        });
+      }
       if (!!file === !!packages.length) {
         throw new CliError({
           exitCode: EXIT_USAGE,
@@ -195,130 +431,53 @@ export function registerSparseCommands(registry: CommandRegistry): void {
         });
       }
       const target = await resolveSingleTarget(parsed, env);
-      const client = target.client;
-      let receipt: Receipt | null = null;
-      const add = async (review: NonNullable<CommandOf<"worktree.sparse.add">["review"]>) =>
-        assertReceiptAccepted(
-          await client.command(
-            "worktree.sparse.add",
-            { workspaceId: id, paths: [], review, ...(packages.length ? { sparsePackages: packages } : {}) },
-            flagStr(parsed, "command-id"),
-          ),
-          "worktree ensure",
-        );
-      const checkAddition = ({ result }: Receipt) => {
-        if (result?.workspaceId !== id || result.sparseMode !== "sparse" || (file && result.checkedFile !== file))
-          throw new Error("inconsistent_receipt");
-      };
       try {
-        if (file) {
-          const inspect = requireHostMethod(client, "workspaceSparseFile");
-          const before = await inspect(id, file);
-          if (
-            before.file !== file ||
-            (before.status === "excluded" &&
-              (!file.includes("/") || before.directory !== file.slice(0, file.lastIndexOf("/"))))
-          ) {
-            throw new CliError({
-              exitCode: EXIT_CONFLICT,
-              code: "invalid_sparse_path",
-              message: cliText(
-                "The Host returned a different file or folder.",
-                "主机返回的文件或目录与请求不符。",
-                env,
-              ),
-            });
-          }
-          if (before.status !== "excluded") return ensured(id, fileResult(before, env), [], null, env);
-          receipt = await add({ file, currentPaths: before.currentPaths, commit: before.commit });
-          checkAddition(receipt);
-          const after = await inspect(id, file);
-          if (after.status !== "present" || after.file !== file || after.commit !== before.commit)
-            throw new Error("file_unverified");
-          return ensured(id, fileResult(after, env), [before.directory], receipt, env);
-        }
+        // The preparation ID is stable whether the first step needs a Git write or not.
+        const expansionId = prepare && commandId ? `${commandId}-expand` : commandId;
+        const inputs = await ensureInputs(target.client, id, file, packages, expansionId, env);
+        const { data: check, receipt: expansionReceipt } = inputs;
+        if (!prepare || !check.ready || !("targets" in check)) return inputs;
 
-        const links = requireHostMethod(client, "worktreeDependencies");
-        const inspectScope = requireHostMethod(client, "workspaceSparseCheckout");
-        const scope = await inspectScope(id);
-        if (scope.mode === "full") return ensured(id, dependencyResult(await links(id, packages), env), [], null, env);
-        if (!scope.coneMode) {
+        const outcome = await prepareDependencies(
+          target.client,
+          id,
+          packages,
+          check.commit,
+          commandId,
+          env,
+          check,
+        ).catch((error: unknown) => {
+          if (!expansionReceipt) throw error;
+          // Preserve the failing command's ID and exit code, especially unknown outcomes.
+          const { exitCode, envelope } = formatErrorEnvelope("worktree ensure", error);
           throw new CliError({
-            exitCode: EXIT_CONFLICT,
-            code: "sparse_checkout_non_cone",
-            message: cliText(
-              "Preserve the existing Git patterns. Check the package manually.",
-              "已保留现有 Git 模式，请手动检查包。",
-              env,
-            ),
+            ...envelope.error,
+            exitCode,
+            detail: { ...envelope.error.detail, workspaceId: id, expansionReceipt, addedPaths: check.addedPaths },
           });
-        }
-        // Reuse the graph already read for dependency checks. Older Hosts can
-        // still supply the plan separately at the inspected revision.
-        const before = await links(id, packages);
-        const inspection = () => ensured(id, dependencyResult(before, env), [], null, env);
-        if (
-          before.status === "blocked" &&
-          (!before.issues.length ||
-            before.issues.length >= 64 ||
-            before.issues.some((issue) => issue.kind !== "missing_input"))
-        )
-          return inspection();
-        let paths = before.paths;
-        if (!paths) {
-          const plan = await requireHostMethod(client, "workspaceSparsePlan")(id, { packages, ref: before.commit });
-          if (!samePackageSelection(before, plan)) {
-            throw new CliError({
-              exitCode: EXIT_CONFLICT,
-              code: "sparse_ref_changed",
-              message: cliText("The package selection changed. Check it again.", "包选择范围已变化，请重新检查。", env),
-            });
-          }
-          paths = plan.paths;
-        }
-        const additions = additionalSparsePaths(scope.paths, paths);
-        if (!additions.length) return inspection();
-        // A missing ancestor of an excluded package is expected. Missing
-        // lockfiles, included manifests and unrelated inputs need investigation.
-        if (
-          before.issues.some(
-            (issue) =>
-              issue.kind === "missing_input" &&
-              !additions.some(
-                (dir) => dir === issue.path || dir.startsWith(`${issue.path}/`) || issue.path === `${dir}/package.json`,
-              ),
-          )
-        ) {
-          return inspection();
-        }
-        receipt = await add({ commit: before.commit, currentPaths: scope.paths });
-        checkAddition(receipt);
-        // A replayed receipt does not establish the checkout's current scope.
-        const [actual, after] = await Promise.all([inspectScope(id), links(id, packages)]);
-        if (
-          actual.mode !== "sparse" ||
-          !actual.coneMode ||
-          additionalSparsePaths(actual.paths, [...scope.paths, ...paths]).length ||
-          !samePackageSelection(before, after)
-        ) {
-          throw new Error("package_unverified");
-        }
-        return ensured(id, dependencyResult(after, env), additions, receipt, env);
-      } catch (error) {
-        // Never report an accepted mutation as failed, or replay it when a
-        // follow-up read fails. Preserve the original command ID for recovery.
-        if (!receipt) throw error;
-        throw new CliError({
-          code: "worktree_verification_incomplete",
-          exitCode: EXIT_CONFLICT,
-          commandId: receipt.commandId,
-          detail: { workspaceId: id, receipt },
-          message: cliText(
-            "The Host accepted the addition. Verify the file or dependency links before continuing.",
-            "主机已接受添加请求。请先核对文件或依赖链接，再继续操作。",
-            env,
-          ),
         });
+        // The regular install recipe is for operators. Return just the verified outcome to the Agent.
+        const result = outcome.data;
+        const ready = result.status !== "review_required";
+        const data = {
+          workspaceId: id,
+          commit: check.commit,
+          ready,
+          addedPaths: check.addedPaths,
+          ...(expansionReceipt ? { expansionCommandId: expansionReceipt.commandId } : {}),
+          status: result.status,
+          ...(result.status === "review_required"
+            ? { reason: result.reason }
+            : { preparation: result.preparation, repairedLinks: result.repairedLinks }),
+        };
+        return {
+          data,
+          receipt: outcome.receipt,
+          summary: () => ({ data }),
+          quietValue: ready ? "ready" : result.status,
+          renderText: () =>
+            ready ? cliText("Ready to run the package check", "可以运行包检查了", env) : outcome.renderText(),
+        };
       } finally {
         target.close();
       }
@@ -374,52 +533,16 @@ export function registerSparseCommands(registry: CommandRegistry): void {
       }
       const target = await resolveSingleTarget(parsed, env);
       try {
-        const inspect = requireHostMethod(target.client, "worktreeDependencies");
-        const commit = refs[0] ?? (await inspect(workspaceId, packages)).commit;
-        const receipt = assertReceiptAccepted(
-          await target.client.command(
-            "worktree.deps.prepare",
-            { workspaceId, packages, commit },
-            flagStr(parsed, "command-id"),
-          ),
-          "worktree deps prepare",
-        );
-        const result = receipt.result;
-        const incomplete = () =>
-          new CliError({
-            code: "worktree_verification_incomplete",
-            exitCode: EXIT_CONFLICT,
-            commandId: receipt.commandId,
-            detail: { workspaceId, receipt },
-            message: cliText("Recheck dependencies before retrying.", "请先复查依赖状态，再决定是否重试。", env),
-          });
-        if (!result || result.workspaceId !== workspaceId || result.commit !== commit) throw incomplete();
-        if (result.status === "review_required") {
-          const data = { workspaceId, commit, status: result.status, reason: result.reason };
-          return {
-            data,
-            receipt,
-            summary: () => ({ data }),
-            renderText: () =>
-              `${cliText("Preparation needs review", "依赖准备需要检查", env)} · ${terminalText(result.reason ?? "")}`,
-          };
-        }
-        if (result.status !== "prepared" && result.status !== "reused") throw incomplete();
-        const check = await inspect(workspaceId, packages).catch(() => null);
-        if (
-          !check ||
-          check.commit !== commit ||
-          (check.status !== "links_verified" && check.status !== "no_local_links")
-        )
-          throw incomplete();
-        const count = Number(result.repairedLinks);
-        const data = {
+        const commit =
+          refs[0] ?? (await requireHostMethod(target.client, "worktreeDependencies")(workspaceId, packages)).commit;
+        return await prepareDependencies(
+          target.client,
           workspaceId,
-          ...check,
-          preparation: result.status,
-          ...(result.status === "prepared" && Number.isSafeInteger(count) && count > 0 ? { repairedLinks: count } : {}),
-        };
-        return { data, receipt, summary: () => ({ data }), renderText: dependencyResult(check, env).renderText };
+          packages,
+          commit,
+          flagStr(parsed, "command-id"),
+          env,
+        );
       } finally {
         target.close();
       }

@@ -8,10 +8,12 @@ import {
   completePreviewText,
   FILE_RESOURCE_STALE_MS,
   fileResourceBytes,
+  prefetchWorkbenchTab,
   prefetchWorkspaceDiff,
   prefetchWorkspaceFile,
   readFileForView,
   resetFilePreloadForTest,
+  scheduleAdjacentTabs,
   scheduleWorkbenchIdlePrewarm,
   takePrefetchedStreamTicket,
 } from "./file-preload.ts";
@@ -76,6 +78,99 @@ describe("file-preload engine & frame-0 hydration", () => {
     expect(source).toHaveBeenCalledOnce();
     expect(doc).toHaveBeenCalledOnce();
     expect(diff).not.toHaveBeenCalled();
+  });
+
+  it("warms adjacent code and saved tails, stopping on navigation or data saver", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const client = createFixtureClient({ script: false });
+    const host = createHostStore(client);
+    const load = vi.spyOn(host, "loadConversation").mockResolvedValue();
+    const view = vi.spyOn(Conversation, "preload").mockResolvedValue();
+    const file = vi.spyOn(FileView, "preload").mockResolvedValue();
+    const read = vi.spyOn(client, "readFile");
+    const source = vi.spyOn(SourcePreview, "preload").mockResolvedValue();
+    try {
+      const cancel = scheduleAdjacentTabs(host, ["agent:a", "file:w-main:code.ts"]);
+      await vi.advanceTimersByTimeAsync(599);
+      expect(load).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(view).toHaveBeenCalledOnce();
+      expect(load).toHaveBeenCalledWith("a", { silent: true, prefetch: true, intent: "hover" });
+      cancel?.();
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(file).not.toHaveBeenCalled();
+
+      scheduleAdjacentTabs(host, ["file:w-main:code.ts", "agent:b"]);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(file).toHaveBeenCalledOnce();
+      expect(read).not.toHaveBeenCalled();
+      expect(source).not.toHaveBeenCalled();
+      vi.stubGlobal("navigator", { connection: { saveData: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(load).toHaveBeenCalledOnce();
+      expect(scheduleAdjacentTabs(host, ["agent:c"])).toBeUndefined();
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("warms four nearby tabs serially instead of issuing a burst", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const client = createFixtureClient({ script: false });
+    const host = createHostStore(client);
+    const load = vi.spyOn(host, "loadConversation").mockResolvedValue();
+    vi.spyOn(Conversation, "preload").mockResolvedValue();
+    try {
+      scheduleAdjacentTabs(host, ["agent:a", "agent:b", "agent:c", "agent:d"]);
+      await vi.advanceTimersByTimeAsync(600);
+      expect(load).toHaveBeenCalledTimes(1);
+      expect(load).toHaveBeenNthCalledWith(1, "a", { silent: true, prefetch: true, intent: "hover" });
+      await vi.advanceTimersByTimeAsync(600);
+      expect(load).toHaveBeenCalledTimes(2);
+      expect(load).toHaveBeenNthCalledWith(2, "b", { silent: true, prefetch: true, intent: "hover" });
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(load).toHaveBeenCalledTimes(4);
+      expect(load).toHaveBeenNthCalledWith(3, "c", { silent: true, prefetch: true, intent: "hover" });
+      expect(load).toHaveBeenNthCalledWith(4, "d", { silent: true, prefetch: true, intent: "hover" });
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("warms only the tab surface while a touch can still become a drag", async () => {
+    const client = createFixtureClient({ script: false });
+    const host = createHostStore(client);
+    const file = vi.spyOn(FileView, "preload").mockResolvedValue();
+    const read = vi.spyOn(client, "readFile");
+    try {
+      prefetchWorkbenchTab(host, "file:w-main:README.md", "surface");
+      expect(file).toHaveBeenCalledOnce();
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      host.stop();
+      client.dispose();
+    }
+  });
+
+  it("warms Agent data through the unified tab opener, including non-pointer navigation", () => {
+    const client = createFixtureClient({ script: false });
+    const host = createHostStore(client);
+    const load = vi.spyOn(host, "loadConversation").mockResolvedValue();
+    const view = vi.spyOn(Conversation, "preload").mockResolvedValue();
+    try {
+      prefetchWorkbenchTab(host, "agent:a-test", "commit");
+      expect(view).toHaveBeenCalledOnce();
+      expect(load).toHaveBeenCalledWith("a-test", { silent: true, prefetch: true, intent: "commit" });
+    } finally {
+      host.stop();
+      client.dispose();
+    }
   });
 
   it("populates ResourceCache, deduplicates single-flight reads, and eagerly hydrates FileSession for frame-0 editing", async () => {

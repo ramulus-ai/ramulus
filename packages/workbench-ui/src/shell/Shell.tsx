@@ -2501,6 +2501,7 @@ function DestinationMenu({ close }: { close: () => void }) {
         role="menuitem"
         aria-current={active ? "page" : undefined}
         onPointerEnter={() => d.preload?.()}
+        onPointerDown={() => d.preload?.()}
         onFocus={() => d.preload?.()}
         onClick={() => {
           close();

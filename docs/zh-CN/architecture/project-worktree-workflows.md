@@ -186,7 +186,11 @@ Git 在磁盘上将所有 Worktree 扁平挂在同一 `gitCommonDir` 下，而 R
 
 工作台的两个入口都会在读取分支列表后确定仓库默认分支。选择 `origin` 分支时，通过 `POST /api/commands/worktree-refresh` 请求 `refreshBase`，同时指定检出范围时也使用此路径。Host 仅拉取该分支并锁定提交。拉取失败或已确认的提交发生变化时，创建流程会在应用改动前停止。本地版本和已有分支的行为保持不变。
 
-默认创建流程把检出范围和环境准备收在「高级选项」中。Agent 启动提示复用现有 Git 工作区信息。对于范围明确的独立任务，`worktree create --from-default` 可结合工作台的基线规则及可选的包和路径选择。在已有工作树中，Agent 可用 `worktree ensure` 指定一个已解析的文件或一组包。文件检查保留本地删除。按包检查复用依赖读取返回的已提交目录，遇到变更或不安全的输入就停止。CLI 在同一提交上复查文件或检出范围及链接。复查失败时保留已接受的命令 ID。`worktree ensure` 负责补齐文件或包，安装依赖和转移改动由其他命令处理。
+默认创建流程把检出范围和环境准备收在「高级选项」中。Agent 启动提示复用现有 Git 工作区信息。对于范围明确的独立任务，`worktree create --from-default` 可结合工作台的基线规则及可选的包和路径选择。
+
+在非主工作树中构建或测试 pnpm 项目时，Agent 对引用依赖的项目运行 `worktree ensure --package IMPORTER --prepare --json`，`data.ready` 为真时即可继续。CLI 复用依赖检查返回的已提交目录，按需扩展检出范围，遇到变更或不安全的输入就停止。CLI 在同一提交上复查检出范围、所选包和依赖链接。扩展目录和准备依赖各自记录回执，中断后可单独核对，避免重复写入。
+
+省略 `--prepare` 时，`data.ready` 只表示所需文件或包源码已就绪。文件检查保留本地删除记录。复查失败时保留已接受的命令 ID。转移改动仍需单独操作。
 
 创建 Worktree 时可以重复传入 `--sparse-package` 和 `--sparse-path`。转移、委派、任务编排和交接中的内联创建也支持相同的范围配置。无需刷新基线时，SDK 将指定范围的创建命令发送至 `POST /api/commands/worktree-sparse`，沿用原来的命令、授权和回执机制，避免旧版 Host 忽略可选字段后执行完整检出。普通请求沿用原路径。
 
@@ -206,7 +210,7 @@ Host 在创建前校验目录，通过 `git worktree add --no-checkout` 建立 W
 
 Host 根据已提交的工作区配置和锁文件生成 pnpm 命令，只将选定的包目录作为过滤条件。`worktree deps check` 读取 HEAD、实际检出的清单、安装输入和必需的本地链接。工作区链接必须直接指向当前检出中的预期包。第三方依赖可以使用共享包存储。输入有变动、目录不安全或链接目标错误时，两种准备方式都可能被阻止。
 
-有写权限的用户和 Agent 可在非主工作树中对引用依赖的包运行 `worktree deps prepare`。除非指定 `--from <full-commit>`，CLI 会先检查并锁定当前提交，再通过 `worktree.deps.prepare` 发送工作区、包选择和提交。Host 在与常规安装共用的锁内复查权限和检出目录。准备过程无需打开终端或再次确认。
+`worktree ensure --package IMPORTER --prepare` 和单独运行的 `worktree deps prepare` 都通过 `worktree.deps.prepare` 发送工作区、包选择和锁定的提交。后者可用 `--from <full-commit>` 指定先前核对过的提交。Host 在与常规安装共用的锁内复查权限和检出目录。准备过程无需打开终端或再次确认。
 
 对于所选包及其必需的本地依赖，Host 会检查直接依赖的链接、包清单和 pnpm 安装时记录的锁文件条目。依赖无需改动就通过检查时，返回 `reused`。以下两种操作通过复查后均返回 `prepared`。
 
