@@ -227,8 +227,8 @@ const baseItems: readonly CatalogueItem[] = [
     features: actionDocs,
     aliases: ["defineAction", "dedupe", "ActionDocs", "examples"],
     example: actionExample,
-    description: "Document an action with a description and up to four schema-checked inputs.",
-    descriptionZh: "为文本去重动作添加说明和最多四个符合输入模式的示例。",
+    description: "Remove duplicate lines. Document the action with up to four schema-checked examples.",
+    descriptionZh: "按行去重。为文本去重动作添加说明和最多四个符合输入模式的示例。",
   },
   {
     name: "defineAction",

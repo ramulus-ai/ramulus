@@ -306,7 +306,7 @@ export function supportsDarwinRuntime() {
   );
 }
 
-export async function verifyLauncher(signal: AbortSignal, timeout = 2500) {
+export async function verifyLauncher(signal: AbortSignal) {
   if (!supportsDarwinRuntime()) throw Error("isolation_unavailable");
   signal.throwIfAborted();
   try {
@@ -318,7 +318,9 @@ export async function verifyLauncher(signal: AbortSignal, timeout = 2500) {
         '-R=anchor apple generic and identifier "node" and certificate leaf[subject.OU] = "HX7739G8FX"',
         process.execPath,
       ],
-      { env: {}, cwd: "/", signal, timeout, killSignal: "SIGKILL", maxBuffer: 8192 },
+      // Use the same signature deadline on cold qualification and on every
+      // launch. A busy machine can spend several seconds reading signed pages.
+      { env: {}, cwd: "/", signal, timeout: 6000, killSignal: "SIGKILL", maxBuffer: 8192 },
     );
   } catch (error) {
     signal.throwIfAborted();
@@ -414,7 +416,7 @@ export async function qualifyDarwinScriptRuntime(
     stage?.("platform");
     if (!supportsDarwinRuntime()) return;
     stage?.("signature");
-    await verifyLauncher(signal, 6000);
+    await verifyLauncher(signal);
     stage?.("sandbox");
     await checkDarwinSandbox(signal);
     stage?.("compiler");

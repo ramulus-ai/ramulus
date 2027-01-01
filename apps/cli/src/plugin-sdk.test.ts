@@ -93,7 +93,11 @@ it("serves SDK queries through the plugin CLI with live support", async () => {
     expect(JSON.parse(search.stdout).data.matches).toContainEqual(expect.objectContaining({ name: "meta.theme" }));
     const example = await runCli(["plugin", "sdk", "examples", "defineAction", "--json"], {});
     expect(JSON.parse(example.stdout).data.examples[0].example).toContain("examples:");
-    expect(close).toHaveBeenCalledTimes(3);
+    for (const query of ["duplicate lines", "按行去重"]) {
+      const found = await runCli(["plugin", "sdk", "examples", query, "--json"], {});
+      expect(JSON.parse(found.stdout).data.examples[0].name).toBe("example.action");
+    }
+    expect(close).toHaveBeenCalledTimes(5);
   } finally {
     target.mockRestore();
   }
