@@ -1819,6 +1819,7 @@ export function applyDelta(state: HostState, d: StreamDelta): HostState {
 }
 
 const BASE_RECONNECT_MS = 150;
+const OFFLINE_RECONNECT_MS = 5_000;
 const MAX_RECONNECT_MS = 30_000;
 const DEFAULT_INITIAL_TURN_LIMIT = 30;
 const LAN_INITIAL_TURN_LIMIT = 15;
@@ -1887,9 +1888,8 @@ const DELTA_DESYNC_RESYNC_MS = 250;
 const MAX_FOCUS_QUERY_IDS = 64;
 const CONSTRAINED_STALE_MULTIPLIER = 2.5;
 
-function reconnectDelay(attempt: number, explicitDelay?: number): number {
-  if (explicitDelay !== undefined) return explicitDelay;
-  const base = Math.min(MAX_RECONNECT_MS, BASE_RECONNECT_MS * 2 ** Math.min(attempt, 10));
+function reconnectDelay(attempt: number, initialMs = BASE_RECONNECT_MS): number {
+  const base = Math.min(MAX_RECONNECT_MS, initialMs * 2 ** Math.min(attempt, 10));
   // ±20% jitter avoids thundering-herd reconnects on flaky networks.
   const jitter = 0.8 + Math.random() * 0.4;
   return Math.round(base * jitter);
@@ -4677,9 +4677,6 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           wakeStalledStream();
         }
       };
-      const onOffline = () => {
-        // Reconnect loop checks navigator.onLine before retrying; keep active loopback streams intact.
-      };
       const onPageHide = () => {
         flushPendingTreePersist();
         flushPendingConvPersists();
@@ -4687,11 +4684,9 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         flushPendingPublish();
       };
       globalThis.window.addEventListener("online", onOnline);
-      globalThis.window.addEventListener("offline", onOffline);
       globalThis.window.addEventListener("pagehide", onPageHide);
       cleanups.push(() => {
         globalThis.window.removeEventListener("online", onOnline);
-        globalThis.window.removeEventListener("offline", onOffline);
         globalThis.window.removeEventListener("pagehide", onPageHide);
       });
     }
@@ -4753,14 +4748,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           catchUpVisibleConversations("active");
         }
         watchActiveTails();
-        if (relayBgSuspended) {
-          wakeStreamImmediately = true;
-          reconnectAttemptRef = 0;
-          resumeFromRelayBgSuspend();
-          return;
-        }
-        if (reconnectWake) {
-          if (localLoopback || !isBrowserOffline()) wakeReconnectLoop();
+        if (relayBgSuspended || reconnectWake) {
+          // The Relay idle timer can fire while a lost stream is already waiting to retry.
+          if (relayBgSuspended) {
+            wakeStreamImmediately = true;
+            reconnectAttemptRef = 0;
+          }
+          wakeReconnectLoop();
           return;
         }
         const onRelay = isRelayRoute();
@@ -4827,7 +4821,13 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
   }
 
   function nextReconnectDelay() {
-    const delay = reconnectDelay(reconnectAttemptRef++, explicitDelay);
+    const attempt = reconnectAttemptRef++;
+    // An offline WebView can still reach its Host over LAN, or miss the online
+    // event altogether. Slow down the same retry loop instead of parking it.
+    if (!localLoopback && isBrowserOffline()) {
+      return Math.max(explicitDelay ?? 0, reconnectDelay(attempt, OFFLINE_RECONNECT_MS));
+    }
+    const delay = explicitDelay ?? reconnectDelay(attempt);
     // A same-interface outage can recover without an online event. Keep
     // observing an active reader more closely while the page is visible.
     if (
@@ -4856,9 +4856,12 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       };
       reconnectWake = finish;
       signal.addEventListener("abort", finish, { once: true });
-      // Pause reconnect timer while browser reports offline; `online` or `recheck()` wakes immediately.
-      if (localLoopback || !isBrowserOffline()) {
-        timer = setTimeout(finish, delay);
+      // A tab hidden during the wait can leave the retry to visibilitychange.
+      const canRetry = () => localLoopback || !isBrowserOffline() || globalThis.document?.visibilityState !== "hidden";
+      if (canRetry()) {
+        timer = setTimeout(() => {
+          if (canRetry()) finish();
+        }, delay);
       }
     });
   }
@@ -7200,7 +7203,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         if (
           !forceTail &&
           read.silent &&
-          ((!read.foreground && state.connection === "reconnecting") || (isBrowserOffline() && isRemoteOrNonLoopback()))
+          ((!read.foreground && state.connection === "reconnecting") ||
+            (state.connection !== "live" && isBrowserOffline() && isRemoteOrNonLoopback()))
         ) {
           const cur = state.conversations[agentId];
           if (cur?.status === "loading") offlinePlaceholder = cur;
@@ -7827,7 +7831,8 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         !forceTail &&
         state.companionConversations?.[companionId]?.status === "ready" &&
         !state.companionConversations?.[companionId]?.hasNewer &&
-        ((!loadOptions?.warmTail && state.connection === "reconnecting") || isBrowserOffline())
+        ((!loadOptions?.warmTail && state.connection === "reconnecting") ||
+          (state.connection !== "live" && isBrowserOffline()))
       ) {
         dirtyCompanionConversations.add(companionId);
         if (companionLoading.get(companionId)?.controller === controller) companionLoading.delete(companionId);

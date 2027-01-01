@@ -85,7 +85,7 @@ With **Keep running in menu bar / tray on close** enabled (the default), **Close
 
 For a different port, set `RAMULUS_HOST_URL` to the matching loopback HTTP origin. Set `RAMULUS_HOME` to the same home as the Host when reusing a running instance. Desktop authenticates the loopback listener before requesting Host data with the local operator credential.
 
-The local Host service owns Desktop and CLI pairing records. Desktop reads the shared connections on startup and revalidates them when the window returns to focus. New pairings connect immediately. Replacing a pairing preserves its connection switch, alias, and an available preferred route.
+The local Host service owns Desktop and CLI pairing records. Desktop reads the shared connections on startup and revalidates them when the window returns to focus. If the local Host was unavailable at startup, Desktop retries the read when the local connection comes online. Enabled remote Hosts reconnect automatically. New pairings connect immediately. Replacing a pairing preserves its connection switch, alias, and an available preferred route.
 
 Upgrade Desktop and its local Host together before changing the Cloud account. The Host owns renewal after Desktop delegates the login. If the binding changed or the previous renewal is uncertain, check the local account and sign in again. Existing device aliases stay in the shared registry. To sync one, sign in to the intended account and enter it again. Keep the registry across restarts or rollback. Choose **Connect** to check the original grant. End a confirmed unissued pairing before starting another. Expired or revoked access requires a new invitation.
 
