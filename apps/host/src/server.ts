@@ -324,6 +324,7 @@ import { registerSpecRoutes } from "./spec-routes.ts";
 import { AttachmentError, SAFE_INLINE_IMAGE_MIMES } from "./storage/attachments.ts";
 import { createWorkspaceLocalAssetResolver, GenuiConflictError, GenuiValidationError } from "./storage/genui.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
+import { fitsConversationDelta } from "./storage/repo.ts";
 import { studioFor, studioResponse } from "./studio/service.ts";
 import { StudioStore } from "./studio/store.ts";
 import { TeamFault } from "./teams/proofs.ts";
@@ -6766,7 +6767,7 @@ export function createApp(
               if (liveTurn && liveTurn.agentId === id) turnMap.set(liveTurn.id, liveTurn);
             }
           }
-          if (turnMap.size <= 20 && itemMap.size <= 200) {
+          if (fitsConversationDelta(turnMap.size, itemMap.size)) {
             const turns = [...turnMap.values()].sort((a, b) => a.index - b.index);
             const items = projectReadItems([...itemMap.values()], { compact });
             const removedItemIds = [...removedSet];

@@ -248,7 +248,7 @@ export function registerHistoryRoutes<E extends { Variables: Record<string, unkn
     }
   });
 
-  app.get(HistoryRoutes.historyStatus, (c) => {
+  app.get(HistoryRoutes.historyStatus, async (c) => {
     try {
       const ap = agentPrincipalOf(c);
       const pp = helpers.companionPrincipalOf?.(c);
@@ -257,7 +257,7 @@ export function registerHistoryRoutes<E extends { Variables: Record<string, unkn
       if (dg && !dg.capabilities.includes("read")) {
         return fail(c, 403, "forbidden", "Device grant does not include history read capability");
       }
-      return jsonWithEtag(c, host.history.status());
+      return jsonWithEtag(c, await host.history.status());
     } catch (err) {
       return handleHistoryError(c, err, fail);
     }

@@ -3,8 +3,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { ConversationSearchIndexer, type FtsRepair } from "../application/history/indexer.ts";
-import { type Db, openDb, prepareFtsRepair } from "./db.ts";
-import { historyIndexHint, probeFtsIndexes, readFtsIssues } from "./fts-integrity.ts";
+import { canRunRoutineFtsMaintenance, type Db, openDb, prepareFtsRepair, runFtsAndVacuumMaintenance } from "./db.ts";
+import { createHistoryCountReader, historyIndexHint, probeFtsIndexes, readFtsIssues } from "./fts-integrity.ts";
 import { Repo } from "./repo.ts";
 
 const cleanups: (() => void)[] = [];
@@ -50,6 +50,46 @@ function seedIndex(db: Db) {
   `);
 }
 
+it("counts both tiers in one snapshot, shares concurrent reads and invalidates on either writer", async () => {
+  const { db, file } = fixture();
+  const read = createHistoryCountReader(db);
+  const { signal } = new AbortController();
+  expect(await read(signal)).toEqual({ docs: 0, agents: 0 });
+  seedIndex(db);
+  const small = await read(signal);
+  expect(small).toEqual({ docs: 1, agents: 1 });
+  expect(await read(signal)).toBe(small);
+  db.exec(`INSERT INTO conv_fts_docs(rowid, doc_key,agent_id,workspace_id,kind,field_hint,created_at,has_aux)
+    VALUES(32769,'item:1','a','w','reasoning','note',1,1)`);
+  const [first, second] = await Promise.all([read(signal), read(signal)]);
+  expect(first).toEqual({ docs: 2, agents: 1 });
+  expect(second).toBe(first);
+  expect(await read(signal)).toBe(first);
+  db.exec(
+    "INSERT INTO agents(id, workspace_id, data) VALUES('b','w','{}'); UPDATE conv_fts_docs SET agent_id='b' WHERE rowid=32769",
+  );
+  expect(await read(signal)).toEqual({ docs: 2, agents: 2 });
+  const other = openDb(file);
+  try {
+    other.exec("DELETE FROM conv_fts_docs WHERE rowid=1");
+    expect(await read(signal)).toEqual({ docs: 1, agents: 1 });
+  } finally {
+    other.close();
+  }
+});
+
+it("cancels a large index status read without caching a failed result", async () => {
+  const { db } = fixture();
+  seedIndex(db);
+  db.exec("UPDATE conv_fts_docs SET rowid=32769");
+  const read = createHistoryCountReader(db);
+  const controller = new AbortController();
+  const pending = read(controller.signal);
+  controller.abort();
+  await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+  expect(await read(new AbortController().signal)).toEqual({ docs: 1, agents: 1 });
+});
+
 function message(id: string, text: string) {
   return {
     id,
@@ -73,7 +113,11 @@ it("replays only missed writes after restart even when both indexes look interna
   const options = {
     db,
     repo,
-    fts: { hint: () => historyIndexHint(db), probe: async () => prepareFtsRepair(db, readFtsIssues(file)) },
+    fts: {
+      hint: () => historyIndexHint(db),
+      canRunRoutineMaintenance: () => false,
+      probe: async () => prepareFtsRepair(db, readFtsIssues(file)),
+    },
   };
   const first = new ConversationSearchIndexer(options);
   repo.setHistoryIndexerHook(first.createRepoHook());
@@ -160,6 +204,78 @@ it("skips empty indexes and reuses a successful check for one day across clean r
   await next.checkIntegrity("maintenance");
   expect(probe).toHaveBeenCalledTimes(3);
   next.dispose();
+});
+
+it("keeps routine scans and synchronous maintenance within the page budget after a crash", async () => {
+  const { db, repo } = fixture();
+  seedIndex(db);
+  const pageSize = Number(db.pragma("page_size", { simple: true }));
+  const limit = (2 * 1024 ** 3) / pageSize;
+  const pragma = vi.spyOn(db, "pragma");
+  const exec = vi.spyOn(db, "exec");
+  const probe = vi.fn(async () => null);
+  const indexer = new ConversationSearchIndexer({
+    db,
+    repo,
+    fts: { hint: () => historyIndexHint(db), canRunRoutineMaintenance: () => canRunRoutineFtsMaintenance(db), probe },
+  });
+  try {
+    const size = (pages: number) => pragma.mockReturnValueOnce(pageSize).mockReturnValueOnce(pages);
+    size(limit);
+    expect(canRunRoutineFtsMaintenance(db)).toBe(true);
+    size(limit + 1);
+    runFtsAndVacuumMaintenance(db);
+    expect(exec).not.toHaveBeenCalled();
+    pragma.mockImplementationOnce(() => {
+      throw new Error("busy");
+    });
+    expect(canRunRoutineFtsMaintenance(db)).toBe(false);
+
+    repo.setKv("history_fts_verified_at", Date.now());
+    indexer.startMaintenance(false);
+    expect(repo.getKv("history_fts_verified_at")).toBeNull();
+    for (let tick = 0; tick < 2; tick++) {
+      size(limit + 1);
+      await indexer.checkIntegrity("maintenance");
+    }
+    expect(probe).not.toHaveBeenCalled();
+    expect(indexer.getLastReindexAt()).toBeNull();
+    expect(db.prepare("SELECT count(*) FROM conv_fts WHERE conv_fts MATCH 'Recoverable'").pluck().get()).toBe(1);
+
+    await indexer.checkIntegrity("fault");
+    expect(probe).toHaveBeenCalledOnce();
+    runFtsAndVacuumMaintenance(db);
+    expect(exec).toHaveBeenCalledWith(expect.stringContaining("'merge'"));
+  } finally {
+    indexer.dispose();
+    exec.mockRestore();
+    pragma.mockRestore();
+  }
+});
+
+it("verifies an unexpectedly empty index before rebuilding even beyond the routine budget", async () => {
+  const { db, repo, file } = fixture();
+  seedAgent(db);
+  expect(historyIndexHint(db)).toBe("suspect");
+  expect(readFtsIssues(file)).toEqual([{ table: "conv_fts", reason: "drift" }]);
+  const probe = vi.fn(async () => prepareFtsRepair(db, readFtsIssues(file))).mockRejectedValueOnce(new Error("busy"));
+  const indexer = new ConversationSearchIndexer({
+    db,
+    repo,
+    fts: { hint: () => historyIndexHint(db), canRunRoutineMaintenance: () => false, probe },
+  });
+  try {
+    indexer.startMaintenance(true);
+    await indexer.checkIntegrity("maintenance");
+    expect(indexer.getLastReindexAt()).toBeNull();
+    await indexer.checkIntegrity("maintenance");
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(indexer.getLastReindexAt()).not.toBeNull();
+    expect(db.prepare("SELECT count(*) FROM conv_fts WHERE conv_fts MATCH 'Recoverable'").pluck().get()).toBe(1);
+    expect(readFtsIssues(file)).toEqual([]);
+  } finally {
+    indexer.dispose();
+  }
 });
 
 it("invalidates a fresh result after a crash and waits for idle time even across another restart", async () => {
@@ -311,12 +427,10 @@ it("detects actual inverted index damage even when row counts still match", asyn
   }
   const issues = await probeFtsIndexes(file, new AbortController().signal);
   expect(issues).toEqual([{ table: "conv_fts_aux", reason: "corrupt" }]);
-  const indexer = new ConversationSearchIndexer({
-    db,
-    repo,
-    fts: { hint: () => historyIndexHint(db), probe: async () => prepareFtsRepair(db, issues) },
-  });
+  const probe = vi.fn(async () => prepareFtsRepair(db, issues));
+  const indexer = new ConversationSearchIndexer({ db, repo, fts: { hint: () => historyIndexHint(db), probe } });
   await indexer.checkIntegrity("maintenance");
+  expect(probe).toHaveBeenCalledOnce();
   expect(indexer.getLastError()).toBeNull();
   expect(readFtsIssues(file)).toEqual([]);
   expect(db.prepare("SELECT count(*) FROM conv_fts WHERE conv_fts MATCH 'Recoverable'").pluck().get()).toBe(1);
