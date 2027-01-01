@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { CompanionRoutes, companionFsWorkspaceId, deviceProofPayload, type Receipt, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import { executeCommand } from "./application/commands.ts";
+import { companionStateDir } from "./application/companion/workspace-sync.ts";
 import { createHost } from "./host.ts";
 import { createApp, markInternalRelayWebhookRequest } from "./server.ts";
 import { type ControlledAdapter, createControlledAdapter } from "./testing/controlled-adapter.ts";
@@ -335,7 +336,7 @@ describe("Stage 1 Companion Core (M1A)", () => {
 
   it("runs dual-plane turns with raw prompt pass-through, companion.publish opId dedup + 409, immutable artifacts + ETag, silence, and missing zero-leak", async () => {
     const adapter = createControlledAdapter("claude");
-    const { host, agentApp, cmd, http } = await setup({ adapters: [adapter] });
+    const { dir, host, agentApp, cmd, http } = await setup({ adapters: [adapter] });
     const companionId = host.snapshot().primaryCompanionId!;
     const companionDir = host.companion.getCompanion(companionId)!.workspacePath;
 
@@ -369,7 +370,7 @@ describe("Stage 1 Companion Core (M1A)", () => {
     expect(existsSync(outDir)).toBe(true);
     writeFileSync(join(outDir, "report.md"), "# Health OK\nAll green.");
 
-    // Emit big tool output (>40 KiB) so trace records a ToolOutputSpill
+    // Emit big tool output (>8 KiB) so trace records a ToolOutputSpill
     session1.emit({
       type: "tool.started",
       callId: "c1",
@@ -378,14 +379,20 @@ describe("Stage 1 Companion Core (M1A)", () => {
       input: { cmd: "cat big" },
       locations: [],
     });
+    // A second call can finish while the first is still streaming.
+    const streamed = "A".repeat(8193);
+    const final = "B".repeat(50 * 1024);
+    session1.emit({ type: "tool.updated", callId: "c1", title: null, outputDelta: streamed, diffs: null });
     session1.emit({
-      type: "tool.done",
-      callId: "c1",
-      status: "completed",
-      exitCode: 0,
-      diffs: null,
-      output: "B".repeat(50 * 1024),
+      type: "tool.started",
+      callId: "c2",
+      title: "cat other",
+      toolKind: "execute",
+      input: {},
+      locations: [],
     });
+    session1.emit({ type: "tool.done", callId: "c2", status: "completed", exitCode: 0, diffs: null, output: final });
+    session1.emit({ type: "tool.done", callId: "c1", status: "completed", exitCode: 0, diffs: null, output: null });
 
     // Call companion.publish via Ramulus-Agent HTTP endpoint (produces official message)
     const opId = "op-publish-123456";
@@ -467,9 +474,16 @@ describe("Stage 1 Companion Core (M1A)", () => {
     const traceRes = await http(`/api/companions/${companionId}/turns/${turn1Id}/trace`);
     expect(traceRes.status).toBe(200);
     const traceBody = (await traceRes.json()) as {
-      entries: Array<{ type: string; text?: string; spillRelPath?: string }>;
+      entries: Array<{ type: string; callId?: string; spillRelPath?: string }>;
     };
-    expect(traceBody.entries.some((e) => e.type === "tool.done" && Boolean(e.spillRelPath))).toBe(true);
+    for (const [callId, output] of [
+      ["c1", streamed],
+      ["c2", final],
+    ] as const) {
+      const path = traceBody.entries.find((e) => e.type === "tool.done" && e.callId === callId)?.spillRelPath;
+      expect(path).toBeTruthy();
+      expect(readFileSync(join(companionStateDir(join(dir, "host"), companionId), path!), "utf8")).toBe(output);
+    }
 
     // Turn 2: warm native session reuse when runtimeRevision unchanged, chat plain-text fallback
     // (publishes final post-tool text as fallback_published while NEVER leaking reasoning/tool stdout),

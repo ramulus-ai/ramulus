@@ -17,10 +17,10 @@ const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----
 const EXTRA_SECRET_TOKENS_RE = /\b(gh[sur]_[A-Za-z0-9]{16,}|hf_[A-Za-z0-9]{16,}|npm_[A-Za-z0-9]{16,})\b/gu;
 const DATA_URI_RE = /data:[A-Za-z0-9.+-]+\/[A-Za-z0-9.+-]+;base64,[A-Za-z0-9+/=]{64,}/gu;
 
-const TOOL_OUTPUT_HEAD_CHARS = 1_536;
-const TOOL_OUTPUT_TAIL_CHARS = 768;
+const TOOL_OUTPUT_HEAD_CHARS = 512;
+const TOOL_OUTPUT_TAIL_CHARS = 256;
 const TOOL_DIFF_MAX_CHARS = 1_536;
-const REASONING_MAX_CHARS = 3_072;
+const REASONING_MAX_CHARS = 1_536;
 const CARRIED_CONTEXT_AUX_MAX_CHARS = 1_536;
 const MESSAGE_MAX_CHARS = 32 * 1024;
 const REINDEX_CHUNK_SIZE = 200;
@@ -518,6 +518,7 @@ export interface ConversationSearchIndexerOptions {
   now?: () => number;
   fts?: {
     hint: () => "empty" | "present" | "suspect";
+    canRunRoutineMaintenance?: () => boolean;
     probe: (signal: AbortSignal) => Promise<FtsRepair | null>;
   };
   hasInteractiveWork?: () => boolean;
@@ -698,7 +699,7 @@ export class ConversationSearchIndexer {
   private needsMaintenance(): boolean {
     const hint = this.fts?.hint();
     if (hint === "suspect") return true;
-    if (hint === "empty" || this.hasInteractiveWork()) return false;
+    if (hint === "empty" || this.hasInteractiveWork() || this.fts?.canRunRoutineMaintenance?.() === false) return false;
     const verified = this.repo.getKv<number>(FTS_VERIFIED_AT);
     const now = this.now();
     return typeof verified !== "number" || verified <= 0 || verified > now || now - verified >= FTS_CHECK_INTERVAL_MS;
@@ -1239,12 +1240,8 @@ export class ConversationSearchIndexer {
     }
   }
 
-  docCount(): number {
+  private docCount(): number {
     return this.db.stmt<[], { n: number }>("SELECT count(*) AS n FROM conv_fts_docs").get()?.n ?? 0;
-  }
-
-  indexedAgentCount(): number {
-    return this.db.stmt<[], { n: number }>("SELECT count(DISTINCT agent_id) AS n FROM conv_fts_docs").get()?.n ?? 0;
   }
 
   isReindexing(): boolean {
