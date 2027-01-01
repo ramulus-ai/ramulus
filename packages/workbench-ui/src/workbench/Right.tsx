@@ -44,6 +44,7 @@ import {
 } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
+import type { ShellApi } from "../shell/api.ts";
 import { type Seats, useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { TAB_DRAG_TYPE, treeKeyDown } from "../shell/TreeRow.tsx";
@@ -101,7 +102,7 @@ import { PERM_ICON } from "./PermPicker.tsx";
 import { fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { SessionSkills } from "./SessionSkills.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
-import { useTeamFiles } from "./teams/files.ts";
+import { teamFileHandoff, useTeamFiles } from "./teams/files.ts";
 import { teamTab, teamTarget, useTeamSource } from "./teams/sessions.ts";
 
 const MAX_PENDING_FILE_PATHS = 256;
@@ -150,6 +151,7 @@ export const WorkbenchRight = memo(function WorkbenchRight(props: InspectorProps
   const { activeKey, seat, visible = true } = props;
   const source = useTeamSource(activeKey);
   const { id, workspace } = teamTarget(activeKey);
+  const api = useShell();
   const session = source?.session;
   const access = useTeamFiles(id, workspace, session);
   const t = useT();
@@ -176,6 +178,7 @@ export const WorkbenchRight = memo(function WorkbenchRight(props: InspectorProps
         wsId: scope,
         access,
         live: !source.offline,
+        add: teamFileHandoff(api, activeKey, session),
         activeFilePath: session.paths.get(activeKey) ?? null,
         overlay: seat !== "dock",
       }}
@@ -716,6 +719,7 @@ type WorkspaceFilesProps = FilePanelBase & {
   onSendToChat?: ((entry: FileEntry) => void) | undefined;
 };
 type RestrictedFilesProps = FilePanelBase & {
+  add: ReturnType<typeof teamFileHandoff>;
   access: NonNullable<ReturnType<typeof useTeamFiles>>;
   live: boolean;
 };
@@ -724,11 +728,44 @@ export const FilesPanel = memo(function FilesPanel(props: WorkspaceFilesProps | 
   return "access" in props ? <ReadOnlyFiles {...props} /> : <WorkspaceFiles {...props} />;
 });
 
+function fileChatItems(
+  api: ShellApi,
+  entry: FileEntry,
+  open: MenuItem[],
+  add: (() => void) | undefined,
+  label: "companion.talk" | "file.giveToAgent" | "sel.addToChat",
+  disabled = false,
+): MenuItem[] {
+  if (entry.kind === "dir") return [];
+  if (!add) return open;
+  return [
+    ...open,
+    { label: api.t(label), icon: label === "file.giveToAgent" ? "agent" : "comment", disabled, run: add },
+    { sep: true },
+  ];
+}
+
 function ReadOnlyFiles(props: RestrictedFilesProps) {
   const api = useShell();
   const { tree, openItems } = useDirectoryTree(props, props.access, props.live);
   return (
-    <FileTreePanel {...tree} buildMenuItems={(entry) => [...openItems(entry), pathCopyItem(api, entry.path, false)]} />
+    <FileTreePanel
+      {...tree}
+      buildMenuItems={(entry) => [
+        ...fileChatItems(
+          api,
+          entry,
+          openItems(entry),
+          props.add &&
+            (() => {
+              props.add?.(entry.path);
+              if (props.overlay) api.setRight(false);
+            }),
+          "sel.addToChat",
+        ),
+        pathCopyItem(api, entry.path, false),
+      ]}
+    />
   );
 }
 
@@ -1343,25 +1380,16 @@ function WorkspaceFiles({
         }
       } else {
         items.push(
-          ...openItems(entry),
-          ...(onSendToChat
-            ? [
-                {
-                  label: t("companion.talk"),
-                  icon: "comment" as const,
-                  disabled: archived,
-                  run: () => onSendToChat(entry),
-                },
-              ]
-            : [
-                {
-                  label: t("file.giveToAgent"),
-                  icon: "agent" as const,
-                  disabled: archived,
-                  run: () => openAgentDraftWithContext(api, wsId, `${fileMentionToken(entry.path)} `),
-                },
-              ]),
-          { sep: true },
+          ...fileChatItems(
+            api,
+            entry,
+            openItems(entry),
+            onSendToChat
+              ? () => onSendToChat(entry)
+              : () => openAgentDraftWithContext(api, wsId, `${fileMentionToken(entry.path)} `),
+            onSendToChat ? "companion.talk" : "file.giveToAgent",
+            archived,
+          ),
         );
       }
       items.push(...fileCopyItems(api, { kind: "file", workspaceId: wsId, path: entry.path }, wsPath, isDir));

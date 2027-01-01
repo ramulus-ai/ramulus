@@ -1,18 +1,29 @@
 // @vitest-environment happy-dom
-import { HostRequestError, type TeamConnection } from "@ramulus/client";
+import { createHostStore, HostRequestError, type TeamConnection } from "@ramulus/client";
 import type { TeamHostEntry, TeamSnapshot } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { pluginsDestination } from "../../destinations/plugins.tsx";
+import { createFixtureClient } from "../../fixtures/index.ts";
+import { HostProvider } from "../../host.tsx";
 import { I18nProvider } from "../../i18n.tsx";
+import { webPlatform } from "../../platform.ts";
 import type { ShellApi } from "../../shell/api.ts";
+import { createShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
 import { rtabOf } from "../../shell/InspectorTabs.tsx";
 import { primaryModifier } from "../../shell/navigation.test-support.ts";
+import { Palette } from "../../shell/Palette.tsx";
 import { swipeStart } from "../../shell/swipe.ts";
+import { createGroup } from "../../state/layout.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
+import { OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
+import { createWorkbenchActions } from "../actions.tsx";
 import { workbenchDest } from "../index.tsx";
+import { consumeConversationJump } from "../model/conversation-jump.ts";
 import { WorkbenchRight } from "../Right.tsx";
+import { teamFileHandoff } from "./files.ts";
 import { createTeamViewState, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
 import { TeamTab } from "./TeamTab.tsx";
 
@@ -103,6 +114,7 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
     ui: createUiStore(null),
     openTab,
     replaceKey,
+    focusComposer: vi.fn(),
     t: i18n.t,
     platform: { kind: "web" },
     overlays: { toast: vi.fn(), menu: vi.fn() },
@@ -185,7 +197,10 @@ it("only the initiator can answer for the selected turn", async () => {
   const { connection } = renderWorkspace("two", "collaborate");
   const waiting = screen.getByRole("status", { name: "Waiting for your approval · Started by Robin (you)" });
   expect(waiting.getAttribute("data-s")).toBe("waiting");
-  fireEvent.click(screen.getByRole("button", { name: "Allow once" }));
+  const allow = screen.getByRole("button", { name: "Allow once" });
+  expect(allow.closest(".approval-card")).toBeTruthy();
+  expect(allow.closest(".approval-card")?.querySelectorAll("button.btn")).toHaveLength(1);
+  fireEvent.click(allow);
   await waitFor(() =>
     expect(connection.command).toHaveBeenCalledWith(
       {
@@ -544,7 +559,7 @@ it("uses the standard keyboard, file menu and split gestures without exposing sh
       expect.objectContaining({ label: "Open" }),
     ]),
   );
-  expect(items).not.toEqual(expect.arrayContaining([expect.objectContaining({ label: "Delete" })]));
+  expect(items?.some((item) => item.label === "Add to chat" || item.label === "Delete")).toBe(false);
   expect(session.paths.size).toBe(0);
   const setData = vi.fn();
   fireEvent.dragStart(row, { dataTransfer: { setData } });
@@ -824,4 +839,185 @@ it("recalls only this member's sent prompts and leaves later edits alone", () =>
   up();
   expect(input.textContent).toBe("In progress");
   expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("adds a file and selected lines to the originating shared draft without sending or writing personal state", async () => {
+  const { api, connection, session, go, openTab } = renderWorkspace("one", "collaborate");
+  go(active, true);
+  writeDraft(document.querySelector<HTMLElement>(".composer-editor")!, "Review");
+  const file = await screen.findByRole("treeitem", { name: "notes.md" });
+  fireEvent.contextMenu(file);
+  const items = vi.mocked(api.overlays.menu).mock.calls.at(-1)?.[1];
+  const action = items?.find((item) => item.label === "Add to chat");
+  expect(action?.run).toBeTypeOf("function");
+  act(() => action?.run?.());
+  expect(session.drafts.getState()[active]?.text.trim()).toBe("Review @notes.md");
+  fireEvent.click(file);
+  const key = openTab.mock.calls.at(-1)?.[0];
+  go(key);
+  const send = teamFileHandoff(api, key, session);
+  act(() => send?.("notes.md", { fromLine: 3, toLine: 4, text: "First\nSecond" }));
+  expect(openTab).toHaveBeenLastCalledWith(active, { dest: "workbench" });
+  expect(session.drafts.getState()[active]?.text).toContain("@notes.md:3-4\n\n> First\n> Second");
+  expect(api.ui.getState().drafts[active]).toBeUndefined();
+  expect(connection.command).not.toHaveBeenCalled();
+  const previous = session.drafts.getState();
+  act(() => teamDirectoryFor(api).disconnect("id"));
+  act(() => action?.run?.());
+  expect(session.drafts.getState()).toBe(previous);
+});
+
+it("keeps references from drag and drop inside their original workspace and grant", () => {
+  const { session, connection, api } = renderWorkspace("one", "collaborate");
+  const input = screen.getByRole("textbox");
+  const drop = (key: string) =>
+    fireEvent.drop(input, {
+      dataTransfer: {
+        types: ["application/x-ramulus-tab", "text/plain"],
+        getData: (t: string) => (t === "application/x-ramulus-tab" ? key : "private"),
+      },
+    });
+  const ref = teamTab("id", "w", "~ref");
+  const other = teamTab("id", "design", "~other");
+  session.paths.set(ref, "my notes.md");
+  session.paths.set(other, "private.md");
+  drop(other);
+  drop("file:w:private.md");
+  drop(teamTab("id", "w", "~stale"));
+  expect(input.textContent).toBe("");
+  drop(ref);
+  expect(session.drafts.getState()[active]?.text.trim()).toBe('@"my notes.md"');
+  expect(api.ui.getState().drafts[active]).toBeUndefined();
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("renders shared Markdown with source controls but no active links, remote media or save", async () => {
+  const { session, connection, go, api } = renderWorkspace("one", "read");
+  const file = teamTab("id", "w", "~doc");
+  session.paths.set(file, "guide.md");
+  vi.mocked(connection.files).mockResolvedValueOnce({
+    text: "# Check the guide\n\n[External](https://example.org) ![icon](https://example.org/icon.png)",
+    entries: [],
+  });
+  go(file);
+  const heading = await screen.findByText("Check the guide");
+  expect(heading.closest(".file-preview .preview-document .doc-content-body")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: api.t("preview.find") }));
+  expect(document.querySelector(".doc-viewer .preview-search-box input")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: api.t("file.actions") }));
+  const labels = vi
+    .mocked(api.overlays.menu)
+    .mock.calls.at(-1)?.[1]
+    .map((item) => item.label);
+  expect(labels).toContain(api.t("file.reload"));
+  expect(labels).toContain(api.t("file.copyContent"));
+  expect(labels).not.toContain(api.t("file.save"));
+  expect(labels).not.toContain(api.t("sel.addToChat"));
+  expect(screen.getByRole("button", { name: "Source" })).toBeTruthy();
+  expect(document.querySelector(".preview-document a[href],.preview-document img[src],.fv-save")).toBeNull();
+});
+
+it("searches granted messages and files from the palette without querying personal history or files", async () => {
+  const { session, api, connection } = renderWorkspace("one", "collaborate");
+  cleanup();
+  session.view.threads[0]!.turns[0]!.reply = "Release checklist";
+  const { ui } = api;
+  const i18n = createI18n("en");
+  const base = createFixtureClient({ script: false, latencyMs: 0 });
+  const search = vi.fn();
+  const store = createHostStore({
+    ...base,
+    history: { sessions: vi.fn(), search, exportSession: vi.fn(), status: vi.fn(), reindex: vi.fn() },
+  });
+  const open = vi.fn();
+  let focus = active;
+  function Harness({ mode }: { mode: "command" | "file" }) {
+    const overlays = useOverlays();
+    const dest = workbenchDest();
+    const shell = createShellApi({
+      host: store,
+      ui,
+      overlays,
+      platform: webPlatform(),
+      dests: {
+        workbench: dest,
+        computer: dest,
+        history: dest,
+        plans: dest,
+        spec: dest,
+        library: dest,
+        magpie: dest,
+        plugins: pluginsDestination,
+        companion: dest,
+      },
+      t: api.t,
+      actions: createWorkbenchActions,
+    });
+    return (
+      <ShellContext.Provider value={{ ...shell, activeKey: () => focus, openTab: open }}>
+        <Palette mode={mode} />
+      </ShellContext.Provider>
+    );
+  }
+  const page = (mode: "file" | "command") => (
+    <I18nProvider i18n={i18n}>
+      <UiContext.Provider value={ui}>
+        <HostProvider store={store}>
+          <OverlayProvider>
+            <Harness key={mode} mode={mode} />
+          </OverlayProvider>
+        </HostProvider>
+      </UiContext.Provider>
+    </I18nProvider>
+  );
+  const { rerender } = render(page("command"));
+  fireEvent.change(screen.getByRole("combobox"), { target: { value: "checklist" } });
+  fireEvent.click(await screen.findByText("Release checklist"));
+  expect(open).toHaveBeenCalledWith(active, { dest: "workbench" });
+  expect(consumeConversationJump(active)?.query).toBe("checklist");
+  focus = "agent:personal";
+  act(() => ui.getState().set(() => ({ palettePaneId: "other" })));
+  expect((screen.getByRole("combobox") as HTMLInputElement).value).toBe("");
+  focus = active;
+  act(() => ui.getState().set(() => ({ palettePaneId: null })));
+  rerender(page("file"));
+  fireEvent.click(await screen.findByText("notes.md"));
+  const ref = open.mock.calls.at(-1)?.[0];
+  expect(ref).toMatch(/^team:id:w:~/);
+  expect(session.paths.get(ref)).toBe("notes.md");
+  expect(connection.files).toHaveBeenCalledTimes(1);
+  expect(search).not.toHaveBeenCalled();
+  act(() => teamDirectoryFor(api).disconnect("id"));
+  expect(screen.queryByText("notes.md")).toBeNull();
+});
+
+it("uses the pane's standard New chat and Open file actions, including keyboard hints", () => {
+  const { api, session } = renderWorkspace("one", "collaborate");
+  api.group = () => createGroup([active], "shared");
+  api.openPalette = vi.fn();
+  api.actions = createWorkbenchActions(api);
+  const spy = vi.spyOn(api.actions, "newAgent");
+  const menu = () => workbenchDest().tabs?.newTabItems?.(api, "shared") ?? [];
+  const items = menu();
+  expect(items.map((item) => item.label)).toEqual([api.t("wb.newAgent"), api.t("wb.openFile")]);
+  expect(items.every((item) => item.kbd)).toBe(true);
+  items[0]?.run?.();
+  expect(spy).toHaveBeenCalledWith(undefined, { paneId: "shared" });
+  expect(api.openTab).toHaveBeenCalledWith(draftKey, { dest: "workbench", paneId: "shared" });
+  items[1]?.run?.();
+  expect(api.openPalette).toHaveBeenCalledWith("file", { paneId: "shared" });
+  session.view.level = "read";
+  expect(menu().map((item) => item.label)).toEqual([api.t("wb.openFile")]);
+});
+
+it("keeps the request summary visible when the Host supplies no permitted answers", () => {
+  const { session, go, api } = renderWorkspace("two", "collaborate");
+  const request = session.view.threads[0]!.turns[0]!.requests[0]!;
+  if (request.kind !== "permission") throw Error("expected approval");
+  request.options = [];
+  go(active);
+  const card = document.querySelector(".approval-card");
+  expect(card?.textContent).toContain("Check permissions");
+  expect(card?.textContent).toContain(api.t("team.blocked"));
+  expect(card?.querySelector("button.btn")).toBeNull();
 });

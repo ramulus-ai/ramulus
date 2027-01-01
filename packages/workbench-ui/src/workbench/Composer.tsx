@@ -36,17 +36,7 @@ import {
   recordPermissionChoice,
   unscopeIdentifier,
 } from "@ramulus/core";
-import {
-  type ChangeEvent,
-  type DragEvent,
-  memo,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { type ChangeEvent, memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { hostCanControlComputer } from "../computer/host-helpers.ts";
 import { liveEntryLabel, liveSessionsForEntry } from "../computer/live-entry.ts";
@@ -71,8 +61,6 @@ import {
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
-import { parseTabKeyMention, registerComposerDropSink, useTouchDragSession } from "../shell/touch-drag.ts";
 import {
   type ComposerMemoryPrefs,
   pinDefaultExecutor,
@@ -715,10 +703,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const { editorExpanded, previewMode, setPreviewMode } = surface;
   const controls = useUi(useShallow((s: UiState) => draftControls(s.drafts[p.target] ?? "", previewMode)));
   const detail = controls.detail;
-  const [dragOverKind, setDragOverKind] = useState<null | "files" | "mention">(null);
-  const touchDropLabel = useTouchDragSession((drag) => (drag?.overComposerTarget === p.target ? drag.dropLabel : null));
-  const dragDepthRef = useRef(0);
-
   const editorTokensRef = useRef<Mention[]>([]);
   const execChipRef = useRef<HTMLButtonElement>(null);
   const modelChipRef = useRef<ModelChipHandle>(null);
@@ -738,8 +722,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     setStopping(false);
     setSwitchingExecutor(null);
     switchingExecutorRef.current = false;
-    setDragOverKind(null);
-    dragDepthRef.current = 0;
   }, [p.target, ui, setPreviewMode, setTrigger, dismissedTriggerRef]);
 
   useEffect(() => {
@@ -749,21 +731,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       setPreviewMode(false);
     }
   }, [controls.empty, setPreviewMode]);
-
-  // Reset drag overlay if user cancels or drops outside the composer (only while visible).
-  useEffect(() => {
-    if (hidden) return;
-    const clearDrag = () => {
-      dragDepthRef.current = 0;
-      setDragOverKind(null);
-    };
-    window.addEventListener("dragend", clearDrag);
-    window.addEventListener("drop", clearDrag);
-    return () => {
-      window.removeEventListener("dragend", clearDrag);
-      window.removeEventListener("drop", clearDrag);
-    };
-  }, [hidden]);
 
   const fileSearch = useWorkspaceFiles(p.workspaceId, !hidden && trigger?.kind === "@");
   const { files } = fileSearch;
@@ -881,7 +848,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     [p.target, ui],
   );
 
-  const { box, isTabletWeb, recall } = surface;
+  const { isTabletWeb, recall } = surface;
   // biome-ignore lint/correctness/useExhaustiveDependencies: a pane can change targets without remounting the editor
   useEffect(() => {
     recall.current = null;
@@ -939,8 +906,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
 
   const hardBlocked = Boolean(p.blocked && !p.blocked.offlineQueueable && !p.blocked.allowEditing);
-  const touchMentionOver = !hardBlocked && touchDropLabel !== null;
-  const dragOver = dragOverKind !== null || touchMentionOver;
   const hasUploading = materials.some(
     (m) =>
       ((m.kind === "image" || m.kind === "file") && m.status === "uploading") ||
@@ -2437,70 +2402,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     [api.overlays, api.platform, api.ui, p.target, setDraft, t, ui],
   );
 
-  useEffect(() => {
-    if (hardBlocked) return;
-    return registerComposerDropSink({
-      target: p.target,
-      getElement: () => box.current,
-      getDropLabel: (mention) => t("shell.dropMention", { label: mention.label }),
-      previewMention: (active) => setDragOverKind(active ? "mention" : null),
-      onDrop: (mention) => {
-        insertDroppedMention(mention);
-        return true;
-      },
-    });
-  }, [box, hardBlocked, insertDroppedMention, p.target, t]);
-
-  const dragDataKind = (dt: DataTransfer | null | undefined): null | "files" | "mention" => {
-    if (!dt) return null;
-    if (dt.types.includes(TAB_DRAG_TYPE)) return "mention";
-    if (dt.types.includes("Files")) return "files";
-    return null;
-  };
-  const onDragEnter = (e: DragEvent) => {
-    const kind = hardBlocked ? null : dragDataKind(e.dataTransfer);
-    if (!kind) return;
-    e.preventDefault();
-    if (kind === "mention") e.stopPropagation();
-    dragDepthRef.current++;
-    setDragOverKind(kind);
-  };
-  const onDragOver = (e: DragEvent) => {
-    const kind = hardBlocked ? null : dragDataKind(e.dataTransfer);
-    if (!kind) return;
-    e.preventDefault();
-    if (kind === "mention") e.stopPropagation();
-    e.dataTransfer.dropEffect = "copy";
-    if (dragOverKind !== kind) setDragOverKind(kind);
-  };
-  const onDragLeave = (e: DragEvent) => {
-    const kind = dragDataKind(e.dataTransfer);
-    if (!kind) return;
-    e.preventDefault();
-    if (kind === "mention") e.stopPropagation();
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setDragOverKind(null);
-  };
-  const onDrop = (e: DragEvent) => {
-    dragDepthRef.current = 0;
-    setDragOverKind(null);
-    if (hardBlocked) return;
-    const tabKey = e.dataTransfer?.getData(TAB_DRAG_TYPE);
-    if (tabKey) {
-      const spec = parseTabKeyMention(tabKey, api.host.getState());
-      if (spec) {
-        e.preventDefault();
-        e.stopPropagation();
-        insertDroppedMention(spec);
-        return;
-      }
-    }
-    const dropped = Array.from(e.dataTransfer?.files ?? []);
-    if (dropped.length === 0) return;
-    e.preventDefault();
-    ingestFiles(dropped);
-  };
-
   const imageMaterials = materials.filter((m): m is Extract<DraftMaterial, { kind: "image" }> => m.kind === "image");
   const chipMaterials = materials.filter((m) => m.kind !== "image");
   const hasBlockedBanner = Boolean(
@@ -2585,7 +2486,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       surface={surface}
       target={p.target}
       blocked={hardBlocked}
-      dragging={dragOver}
+      drop={{ insertMention: insertDroppedMention, ingestFiles }}
       command={armedCommand?.name}
       goal={!!goalMode}
       start={!!p.startLabel}
@@ -2595,10 +2496,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       hasText={controls.hasText}
       materials={imageMaterials.length > 0 || chipMaterials.length > 0}
       banner={hasBlockedBanner}
-      onDragEnter={onDragEnter}
-      onDragOver={onDragOver}
-      onDragLeave={onDragLeave}
-      onDrop={onDrop}
       above={
         <>
           {p.questions?.length && p.onAnswer ? (
@@ -2734,22 +2631,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       beforeInput={
         <>
           {attachmentInputs}
-          {/* Full-surface drag-and-drop veil */}
-          {dragOver ? (
-            <div
-              className={`composer-drop${touchMentionOver || dragOverKind === "mention" ? " is-mention" : ""}`}
-              aria-hidden="true"
-            >
-              <Icon name={touchMentionOver || dragOverKind === "mention" ? "at" : "clip"} cls="sm" />
-              <span>
-                {touchMentionOver && touchDropLabel
-                  ? touchDropLabel
-                  : dragOverKind === "mention"
-                    ? t("shell.dropMention", { label: "@" })
-                    : t("composer.dropHint")}
-              </span>
-            </div>
-          ) : null}
           {/* Pending image thumbnails tray */}
           {imageMaterials.length > 0 ? (
             <DraftMaterials className="draft-materials draft-images" count={imageMaterials.length}>

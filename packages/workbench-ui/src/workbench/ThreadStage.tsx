@@ -61,13 +61,15 @@ export function useThreadNavigation(
   useLayoutEffect(enter, [enter]);
   useEffect(() => {
     const ingest = () => {
-      if (peekConversationJump(id)?.latestInPane) return enter();
+      const pending = peekConversationJump(id);
+      if (pending?.latestInPane) return enter();
+      if (pending?.targetPane && (hidden || pending.targetPane !== paneId)) return;
       const request = onJump && consumeConversationJump(id);
       if (request) onJump(request);
     };
     ingest();
     return subscribeConversationJump(id, ingest);
-  }, [id, enter, onJump]);
+  }, [id, enter, onJump, hidden, paneId]);
 }
 
 export function useThreadFind() {

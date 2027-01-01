@@ -59,6 +59,7 @@ import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import type { WindowList } from "../windows.ts";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "../workbench/AgentPicker.tsx";
 import { agentKey, graphKey } from "../workbench/keys.ts";
+import { stateKey } from "../workbench/labels.ts";
 import { requestConversationJump, requestHistoryFocus } from "../workbench/model/conversation-jump.ts";
 import {
   HOVER_PREFETCH_DELAY_MS,
@@ -66,6 +67,10 @@ import {
   preloadFileViewForPath,
 } from "../workbench/model/file-preload.ts";
 import { usePluginCommandWorkspace } from "../workbench/model/plugin-workspace.ts";
+import { useTeamFileSearch } from "../workbench/teams/files.ts";
+import { useTeamNavigation } from "../workbench/teams/navigation.ts";
+import { currentTeamGrant, teamTarget, useTeamSource } from "../workbench/teams/sessions.ts";
+import { CreatorMark } from "../workbench/teams/TeamMarks.tsx";
 import { useFormTier, useShell } from "./context.ts";
 import { windowCommands } from "./desktop-windows.tsx";
 import { getInputModality, triggerHaptic, useDeviceEnvironment } from "./environment.ts";
@@ -101,7 +106,6 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
   const mobile = tier === "mobile";
   const env = useDeviceEnvironment();
   const virtualKbd = env.input.keyboardMode === "virtual";
-  const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
   const input = useRef<HTMLInputElement>(null);
   const list = useRef<HTMLDivElement>(null);
@@ -126,7 +130,13 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     }
     return api.activeKey();
   });
+  const shared = !!focusKey?.startsWith("team:");
+  const source = useTeamSource(focusKey);
+  const { workspace } = teamTarget(focusKey);
+  const workspaceName = source?.session?.view.workspaces.find((space) => space.id === workspace)?.name;
+  const { conversations } = useTeamNavigation("", mode === "command" || (shared && mode === "content"));
   const ws = useHostTree((s) => {
+    if (shared) return null;
     const ui = api.ui.getState();
     return (focusKey && dest.tabs?.wsOf?.(focusKey, s, ui)) || ui.ws;
   });
@@ -141,11 +151,21 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     () => (activeAgent ? (workspaces.find((w) => w.id === activeAgent.workspaceId) ?? null) : null),
     [activeAgent, workspaces],
   );
+  // Closing a pane or losing a grant can move focus while the palette stays open.
+  // Never replay a shared query against the personal Host on that render.
+  const scope = shared ? (source?.session?.drafts ?? focusKey) : null;
+  const [query, setQuery] = useState({ scope, text: "" });
+  const q = query.scope === scope ? query.text : "";
+  if (query.scope !== scope) setQuery({ scope, text: "" });
   const trimmedQ = q.trim();
   const needle = trimmedQ.toLowerCase();
-  const { files, error, live, retry } = useWorkspaceFiles(ws, mode !== "command" || !!needle);
-  const wsName = workspaces.find((w) => w.id === ws)?.name ?? "";
-  const hasHistorySearch = mode === "command" && typeof api.host.client.history?.search === "function";
+  const loadFiles = mode !== "command" || !!needle;
+  const personalFiles = useWorkspaceFiles(ws, loadFiles);
+  const teamFiles = useTeamFileSearch(focusKey, source?.session, loadFiles, !!source?.session && !source.offline);
+  const { files, error, live, retry } = shared ? teamFiles : personalFiles;
+  const wsName = shared ? (workspaceName ?? "") : (workspaces.find((w) => w.id === ws)?.name ?? "");
+  // Shared queries and paths must never reach personal history or file indexes.
+  const hasHistorySearch = !shared && mode === "command" && typeof api.host.client.history?.search === "function";
   const [historyState, setHistoryState] = useState<{ query: string; hits: HistorySearchHit[] }>({
     query: "",
     hits: [],
@@ -243,21 +263,22 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
         label: f.name,
         ...(f.path !== f.name ? { sub: f.path } : {}),
         icon: "file" as const,
-        prefetch: () => {
-          if (ws) prefetchWorkspaceFile(api.host, ws, f.path, { priority: "hover" });
-        },
-        run: (force = false) =>
-          ws &&
-          api.openTab(`file:${ws}:${f.path}`, {
+        ...(ws ? { prefetch: () => prefetchWorkspaceFile(api.host, ws, f.path, { priority: "hover" }) } : {}),
+        run: (force = false) => {
+          if (!ws && (!source?.session || !currentTeamGrant(api, source.id, source.session))) return;
+          const key = ws ? `file:${ws}:${f.path}` : teamFiles.access?.tabKey(f.path);
+          if (!key) return;
+          api.openTab(key, {
             dest: api.ui.getState().dest === "companion" ? "companion" : "workbench",
             ...(force
               ? { beside: { force: true, ...(palettePaneId ? { paneId: palettePaneId } : {}) } }
               : palettePaneId
                 ? { paneId: palettePaneId }
                 : { beside: true }),
-          }),
+          });
+        },
       })),
-    [api, files, palettePaneId, ws],
+    [api, files, palettePaneId, ws, teamFiles.access, source],
   );
 
   const hasQuery = needle.length > 0;
@@ -294,7 +315,20 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
             }),
         };
       });
+    const sharedItems: PaletteItem[] = [];
+    for (const row of conversations) {
+      if (mode === "content" && (row.source.id !== source?.id || row.workspace !== workspace)) continue;
+      const sub = [row.source.team, row.source.host.name, row.workspaceName, row.author].join(" · ");
+      sharedItems.push({
+        group: "palette.groupAgents",
+        label: row.title,
+        sub,
+        mark: <CreatorMark row={row} state={t(stateKey(row.state))} />,
+        run: () => api.openTab(row.id, { dest: "workbench", ...(palettePaneId ? { paneId: palettePaneId } : {}) }),
+      });
+    }
     if (mode === "content") {
+      if (shared) return [...sharedItems, ...fileItems];
       return [
         ...agentItems,
         ...destCommands.filter((item) => item.group === "tab.terminal"),
@@ -815,6 +849,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
       ...common,
       ...go,
       ...agentItems,
+      ...sharedItems,
       ...settingPages,
       ...settingRows,
       ...themeItems,
@@ -828,6 +863,10 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     mode,
     windowList,
     fileItems,
+    conversations,
+    source,
+    workspace,
+    shared,
     agents,
     workspaces,
     api,
@@ -906,6 +945,35 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     return rows;
   }, [api, hasHistorySearch, historyState.hits, historyState.query, needle.length, t, trimmedQ]);
 
+  // Match authorized messages in memory. Jump with the same reader and find bar as a local search.
+  const sharedHits = useMemo<PaletteEntry[]>(() => {
+    if (mode !== "command" || needle.length < 2) return [];
+    const rows: PaletteEntry[] = [];
+    for (const row of conversations) {
+      const session = row.source.session;
+      if (!session || session.view.expiresAt <= Date.now()) continue;
+      const turn = row.thread.turns.find(
+        (turn) => turn.text.toLowerCase().includes(needle) || turn.reply.toLowerCase().includes(needle),
+      );
+      if (!turn || row.title.toLowerCase().includes(needle)) continue;
+      const text = turn.text.toLowerCase().includes(needle) ? turn.text : turn.reply;
+      const offset = Math.max(0, text.toLowerCase().indexOf(needle) - 32);
+      rows.push({
+        group: "palette.groupHistory",
+        label: row.title,
+        sub: [row.source.team, row.source.host.name, row.workspaceName].join(" · "),
+        snippet: text.slice(offset, offset + 140),
+        icon: "agent",
+        run: () => {
+          if (!currentTeamGrant(api, row.source.id, session)) return;
+          api.openTab(row.id, { dest: "workbench", ...(palettePaneId ? { paneId: palettePaneId } : {}) });
+          requestConversationJump({ agentId: row.id, targetPane: api.group().focus, query: trimmedQ });
+        },
+      });
+      if (rows.length === 6) break;
+    }
+    return rows;
+  }, [api, conversations, mode, needle, palettePaneId, trimmedQ]);
   const directIdentifierEntry = useMemo<PaletteEntry | null>(() => {
     if (mode !== "command" || trimmedQ.length < 3 || /\s/.test(trimmedQ)) return null;
     const direct =
@@ -937,6 +1005,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
   const shown: PaletteEntry[] = [
     ...(directIdentifierEntry ? [directIdentifierEntry] : []),
     ...localShown,
+    ...sharedHits,
     ...historyItems,
   ];
   const cur = Math.max(0, Math.min(sel, shown.length - 1));
@@ -1003,7 +1072,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
             aria-controls={listId}
             aria-activedescendant={shown.length ? `${listId}-${cur}` : undefined}
             onChange={(e) => {
-              setQ(e.target.value);
+              setQuery({ scope, text: e.target.value });
               setSel(0);
             }}
             onKeyDown={(e) => {
@@ -1111,7 +1180,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                     {t("common.retry")}
                   </button>
                 </>
-              ) : ws && files === null && (mode !== "command" || needle) ? (
+              ) : (ws || workspaceName) && files === null && (mode !== "command" || needle) ? (
                 live ? (
                   <SurfacePending variant="inline" labelKey="palette.loadingFiles" />
                 ) : (
@@ -1143,7 +1212,7 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
             </div>
           )}
         </div>
-        {mode === "content" && shown.length > 0 && ws && !files ? (
+        {mode === "content" && shown.length > 0 && (ws || workspaceName) && !files ? (
           <div className="empty-note" role="status">
             {error ? (
               <>

@@ -6,10 +6,9 @@ import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
 import { LiveActivity } from "../MessageParts.tsx";
-import { localizePermissionOption } from "../model/approval-guidance.ts";
 import type { Entry } from "../model/entries.ts";
 import { QuestionDock } from "../QuestionDock.tsx";
-import type { SnapshotActions } from "../Thread.tsx";
+import { type SnapshotActions, ThreadApproval } from "../Thread.tsx";
 
 export function useTeamMessages(agentId: string, source: readonly TeamTurn[] | undefined) {
   return useMemo(() => {
@@ -81,29 +80,12 @@ function Prompt({
   const t = useT();
   if (request.kind === "permission")
     return (
-      <div className="notice att team-approval">
-        <b>{request.title}</b>
-        {request.detail && <pre>{request.detail}</pre>}
-        <div className="acts">
-          {!request.options.length && <p>{t("team.blocked")}</p>}
-          {request.options.map((option) => {
-            const label = localizePermissionOption(option, t);
-            return (
-              <button
-                type="button"
-                disabled={locked}
-                className="btn sm"
-                key={option.id}
-                title={label.hint}
-                onClick={() => void answer({ kind: "permission", optionId: option.id })}
-              >
-                <Icon name={label.icon} cls="xs" />
-                {label.label}
-              </button>
-            );
-          })}
-        </div>
-      </div>
+      <ThreadApproval
+        item={{ ...request, id: request.requestId, createdAt: turn.at }}
+        busy={locked}
+        disabledReason={!request.options.length ? t("team.blocked") : undefined}
+        onAnswer={(optionId) => void answer({ kind: "permission", optionId })}
+      />
     );
   if (request.questions.some((q) => q.fieldKind === "secret" || q.fieldKind === "url" || q.url))
     return <p className="notice att">{t("team.blocked")}</p>;

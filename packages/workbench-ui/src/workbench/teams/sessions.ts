@@ -33,6 +33,7 @@ export function createTeamViewState() {
   return {
     resources: createResourceCache({ maxEntries: 128, defaultStaleTimeMs: 10_000 }),
     paths: new Map<string, string>(),
+    lastDraft: new Map<string, string>(),
     drafts: createStore<Record<string, Draft>>(() => ({})),
   };
 }
@@ -183,6 +184,27 @@ export function teamDirectoryFor(api: Pick<ShellApi, "ui">) {
   }
   return directory;
 }
+// Menu callbacks can outlive the grant that created them. Snapshot refreshes
+// retain the draft store, but disconnects and authorization changes replace it.
+export function currentTeamGrant(api: ShellApi, id: string, session: TeamSession) {
+  const live = teamDirectoryFor(api)
+    .store.getState()
+    .find((row) => row.id === id)?.session;
+  return live?.drafts === session.drafts && live.view.expiresAt > Date.now() ? live : undefined;
+}
+
+export function writableTeamDraft(api: ShellApi, key: string, session: TeamSession) {
+  const { id, workspace, item, file } = teamTarget(key);
+  const live = currentTeamGrant(api, id, session);
+  if (file || live?.view.level !== "collaborate" || !live.view.workspaces.some((ws) => ws.id === workspace)) return;
+  if (item) {
+    const thread = live.view.threads.find((th) => th.threadId === item && th.workspaceId === workspace);
+    if (!thread || thread.turns.some((turn) => turn.status === "unknown")) return;
+  }
+  const draft = live.drafts.getState()[key] ?? { text: "" };
+  if (!draft.busy && !draft.unknown) return draft;
+}
+
 // The shell and its sibling overlay layer (including the phone tab switcher)
 // resolve the same directory through the window's UI store.
 export const useTeamDirectory = () => teamDirectoryFor(useShell());

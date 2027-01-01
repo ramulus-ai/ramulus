@@ -1,26 +1,24 @@
-import { Suspense, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { useT } from "../../i18n.tsx";
-import { Icon } from "../../icons.tsx";
-import { InspectorLoading } from "../InspectorLoading.tsx";
-import { FilePreviewHeader } from "../preview/Controls.tsx";
-import { PreviewHeaderProvider, usePreviewHeaderHost } from "../preview/header-slot.tsx";
-import { SourcePreview } from "../preview/lazy-previews.ts";
+import { useShell } from "../../shell/context.ts";
+import { ReadOnlyTextFile } from "../preview/TextFile.tsx";
 import { errorText } from "./error.ts";
+import { teamFileHandoff } from "./files.ts";
 import type { TeamSession } from "./sessions.ts";
-import "../preview/preview.css";
-
 export function TeamFile({
-  session: { connection },
+  session,
+  tabKey,
   workspace,
   path,
 }: {
   session: TeamSession;
+  tabKey: string;
   workspace: string;
   path: string;
 }) {
   const t = useT();
-  const header = usePreviewHeaderHost();
-  const name = path.split("/").at(-1) ?? path;
+  const { connection } = session;
+  const send = teamFileHandoff(useShell(), tabKey, session);
   const [text, setText] = useState<string>();
   const [error, setError] = useState("");
   const [request, retry] = useState({ path });
@@ -41,25 +39,13 @@ export function TeamFile({
     return () => ctrl.abort();
   }, [connection, workspace, request, t]);
   return (
-    <PreviewHeaderProvider value={header.contextValue}>
-      <div className="file-preview">
-        <FilePreviewHeader header={header} name={name} dir={path.slice(0, -name.length)} title={path} resetKey={path}>
-          <button type="button" className="ibtn sm" aria-label={t("team.refresh")} onClick={() => retry({ path })}>
-            <Icon name="reload" />
-          </button>
-        </FilePreviewHeader>
-        {error ? (
-          <div className="notice err" role="alert">
-            {error}
-          </div>
-        ) : text === undefined ? (
-          <InspectorLoading label={t("file.loading")} />
-        ) : (
-          <Suspense fallback={<InspectorLoading label={t("file.loading")} />}>
-            <SourcePreview path={path} text={text} editable={false} canSendSelection={false} />
-          </Suspense>
-        )}
-      </div>
-    </PreviewHeaderProvider>
+    <ReadOnlyTextFile
+      path={path}
+      text={text}
+      error={error}
+      reload={() => retry({ path })}
+      add={send && (() => send(path))}
+      onSendSelection={send && ((selection) => send(path, selection))}
+    />
   );
 }

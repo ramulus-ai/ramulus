@@ -1,5 +1,6 @@
 import {
   type ComponentPropsWithoutRef,
+  type DragEvent,
   type PropsWithChildren,
   type ReactNode,
   type RefObject,
@@ -12,6 +13,8 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
+import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
+import { parseTabKeyMention, registerComposerDropSink, useTouchDragSession } from "../shell/touch-drag.ts";
 import { resolveShortcutEvent, type ShortcutId } from "../state/shortcuts.ts";
 import { useOptionalUi, useShortcutChord, useUi } from "../state/ui-store.ts";
 import { ChristmasTrim } from "./ChristmasTrim.tsx";
@@ -25,7 +28,12 @@ import { StopButton, SubmitButton } from "./ComposerButtons.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import type { useComposerPicker } from "./ComposerTriggerPop.tsx";
 import { composerSendChord, handleComposerSendKey } from "./composer-keys.ts";
-import { type ComposerEditorHandle, type ComposerEditorProps, LazyComposerEditor } from "./LazyComposerEditor.tsx";
+import {
+  type ComposerEditorHandle,
+  type ComposerEditorProps,
+  type InlineTokenSpec,
+  LazyComposerEditor,
+} from "./LazyComposerEditor.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 
 export function useComposerSurface({
@@ -149,7 +157,7 @@ export function ComposerSurface({
   surface,
   target,
   blocked: hardBlocked = false,
-  dragging = false,
+  drop,
   command,
   goal,
   start,
@@ -160,54 +168,55 @@ export function ComposerSurface({
   materials,
   banner,
   children,
-  ...drag
-}: PropsWithChildren<
-  {
-    above?: ReactNode;
-    beforeInput?: ReactNode;
-    picker: ReturnType<typeof useComposerPicker>;
-    input: InputOptions;
-    toolbar: Omit<
-      ComponentPropsWithoutRef<typeof ComposerToolbar>,
-      "mobile" | "children" | "mention" | "expand" | "leading"
-    > & {
-      insert?: readonly AttachMenuAction[];
-      before?: (stop: ReactNode) => ReactNode;
-      extra?: ReactNode;
-      pending?: ReactNode;
-      commandButton?: ReactNode;
-      submit: Omit<ComponentPropsWithoutRef<typeof SubmitButton>, "shortcut" | "onSend"> & { hasPayload?: boolean };
-      stop?:
-        | {
-            stopping: boolean;
-            disabled: boolean;
-            label?: string;
-            tip?: string;
-            run: () => void;
-          }
-        | undefined;
-      onFind?: (() => void) | undefined;
-      attachments?: {
-        materialCount: number;
-        items: (anchor: HTMLElement) => Omit<ComposerAttachMenuProps, "close">;
-      };
+}: PropsWithChildren<{
+  above?: ReactNode;
+  beforeInput?: ReactNode;
+  picker: ReturnType<typeof useComposerPicker>;
+  input: InputOptions;
+  toolbar: Omit<
+    ComponentPropsWithoutRef<typeof ComposerToolbar>,
+    "mobile" | "children" | "mention" | "expand" | "leading"
+  > & {
+    insert?: readonly AttachMenuAction[];
+    before?: (stop: ReactNode) => ReactNode;
+    extra?: ReactNode;
+    pending?: ReactNode;
+    commandButton?: ReactNode;
+    submit: Omit<ComponentPropsWithoutRef<typeof SubmitButton>, "shortcut" | "onSend"> & { hasPayload?: boolean };
+    stop?:
+      | {
+          stopping: boolean;
+          disabled: boolean;
+          label?: string;
+          tip?: string;
+          run: () => void;
+        }
+      | undefined;
+    onFind?: (() => void) | undefined;
+    attachments?: {
+      materialCount: number;
+      items: (anchor: HTMLElement) => Omit<ComposerAttachMenuProps, "close">;
     };
-    canExpand: boolean;
-    surface: Surface;
-    target: string;
-    blocked?: boolean;
-    dragging?: boolean;
-    command?: string | undefined;
-    goal?: boolean;
-    start?: boolean;
-    foldable?: boolean;
-    hasReference?: boolean;
-    voicePhase?: string | undefined;
-    hasText: boolean;
-    materials?: boolean;
-    banner?: boolean;
-  } & Pick<ComponentPropsWithoutRef<"div">, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
->) {
+  };
+  canExpand: boolean;
+  surface: Surface;
+  target: string;
+  blocked?: boolean;
+  drop: {
+    insertMention: (spec: InlineTokenSpec) => void;
+    resolveMention?: (key: string) => InlineTokenSpec | null;
+    ingestFiles?: (files: File[]) => void;
+  };
+  command?: string | undefined;
+  goal?: boolean;
+  start?: boolean;
+  foldable?: boolean;
+  hasReference?: boolean;
+  voicePhase?: string | undefined;
+  hasText: boolean;
+  materials?: boolean;
+  banner?: boolean;
+}>) {
   const api = useShell();
   const t = useT();
   const mobile = useFormTier() === "mobile";
@@ -229,6 +238,101 @@ export function ComposerSurface({
   const queue = hasPayload ? submit.mode : undefined;
   const expand = <ComposerExpandButton surface={surface} available={canExpand} />;
   const { box, compact, expanded, editorExpanded, editorRef, compactExpandStateRef, foldedCaretLock } = surface;
+  const { insertMention: insertDroppedMention, ingestFiles, resolveMention } = drop;
+  const hidden = useTabHidden();
+  const [dragOverKind, setDragOverKind] = useState<null | "files" | "mention">(null);
+  const touchDropLabel = useTouchDragSession((drag) => (drag?.overComposerTarget === target ? drag.dropLabel : null));
+  const dragDepthRef = useRef(0);
+
+  const dragTarget = useRef(target);
+  useEffect(() => {
+    if (dragTarget.current === target) return;
+    dragTarget.current = target;
+    dragDepthRef.current = 0;
+    setDragOverKind(null);
+  }, [target]);
+  // Reset drag overlay if user cancels or drops outside the composer (only while visible).
+  useEffect(() => {
+    if (hidden) return;
+    const clearDrag = () => {
+      dragDepthRef.current = 0;
+      setDragOverKind(null);
+    };
+    window.addEventListener("dragend", clearDrag);
+    window.addEventListener("drop", clearDrag);
+    return () => {
+      window.removeEventListener("dragend", clearDrag);
+      window.removeEventListener("drop", clearDrag);
+    };
+  }, [hidden]);
+
+  const touchMentionOver = !hardBlocked && touchDropLabel !== null;
+  const dragOver = dragOverKind !== null || touchMentionOver;
+  useEffect(() => {
+    if (hidden || hardBlocked) return;
+    return registerComposerDropSink({
+      target,
+      resolveMention,
+      getElement: () => box.current,
+      getDropLabel: (mention) => t("shell.dropMention", { label: mention.label }),
+      previewMention: (active) => setDragOverKind(active ? "mention" : null),
+      onDrop: (mention) => {
+        insertDroppedMention(mention);
+        return true;
+      },
+    });
+  }, [box, hidden, hardBlocked, insertDroppedMention, target, t, resolveMention]);
+
+  const dragDataKind = (dt: DataTransfer | null | undefined): null | "files" | "mention" => {
+    if (!dt) return null;
+    if (dt.types.includes(TAB_DRAG_TYPE)) return "mention";
+    if (ingestFiles && dt.types.includes("Files")) return "files";
+    return null;
+  };
+  const onDragEnter = (e: DragEvent) => {
+    const kind = hardBlocked ? null : dragDataKind(e.dataTransfer);
+    if (!kind) return;
+    e.preventDefault();
+    if (kind === "mention") e.stopPropagation();
+    dragDepthRef.current++;
+    setDragOverKind(kind);
+  };
+  const onDragOver = (e: DragEvent) => {
+    const kind = hardBlocked ? null : dragDataKind(e.dataTransfer);
+    if (!kind) return;
+    e.preventDefault();
+    if (kind === "mention") e.stopPropagation();
+    e.dataTransfer.dropEffect = "copy";
+    if (dragOverKind !== kind) setDragOverKind(kind);
+  };
+  const onDragLeave = (e: DragEvent) => {
+    const kind = dragDataKind(e.dataTransfer);
+    if (!kind) return;
+    e.preventDefault();
+    if (kind === "mention") e.stopPropagation();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragOverKind(null);
+  };
+  const onDrop = (e: DragEvent) => {
+    dragDepthRef.current = 0;
+    setDragOverKind(null);
+    if (hardBlocked) return;
+    const tabKey = e.dataTransfer?.getData(TAB_DRAG_TYPE);
+    if (tabKey) {
+      const spec = resolveMention ? resolveMention(tabKey) : parseTabKeyMention(tabKey, api.host.getState());
+      if (spec) {
+        e.preventDefault();
+        e.stopPropagation();
+        insertDroppedMention(spec);
+        return;
+      }
+    }
+    const dropped = Array.from(e.dataTransfer?.files ?? []);
+    if (!ingestFiles || dropped.length === 0) return;
+    e.preventDefault();
+    ingestFiles(dropped);
+  };
+
   const visuallyCompact = compact && foldable && !hasReference && !banner && !materials;
   compactExpandStateRef.current = { visuallyCompact, restingCapsule: visuallyCompact && !expanded && !hardBlocked };
   return (
@@ -237,7 +341,7 @@ export function ComposerSurface({
       {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus and Escape keyboard exit */}
       <div
         ref={box}
-        className={`composer${hardBlocked ? " disabled" : ""}${dragging ? " is-drag" : ""}${editorExpanded ? " is-tall" : ""}`}
+        className={`composer${hardBlocked ? " disabled" : ""}${dragOver ? " is-drag" : ""}${editorExpanded ? " is-tall" : ""}`}
         data-target={target}
         data-armed-command={command}
         data-goal-mode={goal ? "true" : undefined}
@@ -249,7 +353,22 @@ export function ComposerSurface({
         data-has-materials={materials ? "true" : undefined}
         data-has-blocked={banner ? "true" : undefined}
         style={{ position: "relative" }}
-        {...drag}
+        onDragEnter={onDragEnter}
+        onDragOver={onDragOver}
+        onDragLeave={onDragLeave}
+        onDropCapture={
+          resolveMention
+            ? (event) => {
+                // Do not let a personal tab's plain text fallback reach the shared editor.
+                if (event.dataTransfer.types.includes(TAB_DRAG_TYPE) || event.dataTransfer.types.includes("Files")) {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  onDrop(event);
+                }
+              }
+            : undefined
+        }
+        onDrop={onDrop}
         onPointerDown={(e) => {
           foldedCaretLock.armFromPointer(e.target);
         }}
@@ -287,6 +406,22 @@ export function ComposerSurface({
         }}
       >
         {compact ? <span className="composer-surface" aria-hidden="true" /> : null}
+        {/* Full-surface drag-and-drop veil */}
+        {dragOver ? (
+          <div
+            className={`composer-drop${touchMentionOver || dragOverKind === "mention" ? " is-mention" : ""}`}
+            aria-hidden="true"
+          >
+            <Icon name={touchMentionOver || dragOverKind === "mention" ? "at" : "clip"} cls="sm" />
+            <span>
+              {touchMentionOver && touchDropLabel
+                ? touchDropLabel
+                : dragOverKind === "mention"
+                  ? t("shell.dropMention", { label: "@" })
+                  : t("composer.dropHint")}
+            </span>
+          </div>
+        ) : null}
         {beforeInput}
         {"value" in input ? (
           <ComposerInput {...picker.input} {...input} surface={surface} />

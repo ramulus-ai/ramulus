@@ -8,6 +8,7 @@ import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { useShell, useTabHidden } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
+import { useUi } from "../../state/ui-store.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
 import { PermissionButton, ProfileButton } from "../ComposerButtons.tsx";
@@ -17,6 +18,7 @@ import { canExpandDraft } from "../composer-keys.ts";
 import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
 import type { ComposerEditorHandle } from "../LazyComposerEditor.tsx";
 import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../message-draft.ts";
+import { fileMentionToken } from "../model/mentions.ts";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
 import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "../ThreadStage.tsx";
 import { UserMessageContent } from "../UserMessageContent.tsx";
@@ -24,9 +26,10 @@ import { useFileTriggers } from "../use-composer-triggers.ts";
 import { useThreadSearch } from "../use-thread-search.ts";
 import { useTeamAttribution, useTeamMessages } from "./attribution.tsx";
 import { errorText } from "./error.ts";
-import { useTeamMentions } from "./files.ts";
+import { useTeamFileSearch } from "./files.ts";
 import { teamProjectActions } from "./navigation.ts";
 import {
+  currentTeamGrant,
   type Draft,
   defaultTab,
   type TeamSession,
@@ -34,6 +37,7 @@ import {
   teamTarget,
   useTeamDirectory,
   useTeamSource,
+  writableTeamDraft,
 } from "./sessions.ts";
 import { TeamFile } from "./TeamFiles.tsx";
 import "./attribution.css";
@@ -91,7 +95,7 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
       )}
       {file ? (
         path ? (
-          <TeamFile key={scopeKey} path={path} workspace={workspace} session={session} />
+          <TeamFile tabKey={tabKey} key={scopeKey} path={path} workspace={workspace} session={session} />
         ) : (
           <div className="empty-note">
             <button type="button" className="btn" onClick={() => api.setRight(true)}>
@@ -120,11 +124,15 @@ function TeamSessionView({
 }) {
   const api = useShell(),
     t = useT();
-  const directory = useTeamDirectory();
+  const hidden = useTabHidden();
+  const focused = useUi((state) => !paneId || api.group(state, "workbench").focus === paneId);
   const { workspace, id, item } = teamTarget(tabKey);
   const { view, connection, drafts } = session;
   const thread = view.threads.find((th) => th.workspaceId === workspace && th.threadId === item);
   const canWrite = view.level === "collaborate";
+  useLayoutEffect(() => {
+    if (!hidden && focused && canWrite && (!item || thread)) session.lastDraft.set(workspace, tabKey);
+  }, [session, workspace, tabKey, item, thread, hidden, focused, canWrite]);
   const members = new Map(view.members.map((m) => [m.memberId, m.name]));
   const name = (id: string, raw = false) => {
     const value = members.get(id) ?? t("team.former");
@@ -163,7 +171,7 @@ function TeamSessionView({
   });
   const rows = useThreadRows(tabKey, conversation, entries, scroll, messages);
   const find = useThreadFind();
-  const { closeFind } = find;
+  const { closeFind, openFind, setFindQuery, setFindIdx } = find;
   useThreadNavigation(
     tabKey,
     paneId,
@@ -171,6 +179,15 @@ function TeamSessionView({
       closeFind();
       enterAtLatest();
     }, [closeFind, enterAtLatest]),
+    useCallback(
+      ({ query }) => {
+        if (!query) return;
+        setFindQuery(query);
+        setFindIdx(0);
+        openFind();
+      },
+      [openFind, setFindQuery, setFindIdx],
+    ),
   );
   const { findHits, activeFindEntryId, findMatchEntryIds } = useThreadSearch({
     find,
@@ -181,18 +198,17 @@ function TeamSessionView({
   });
   const attention = canWrite && stoppable?.requests.some((r) => r.kind === "permission");
   const editorRef = useRef<ComposerEditorHandle>(null);
-  // Delayed menu and toast actions must still target the original grant and draft store.
-  const currentDraft = () => {
-    const session = directory.store.getState().find((source) => source.id === id)?.session;
-    if (session?.drafts !== drafts || session.view.level !== "collaborate" || session.view.expiresAt <= Date.now())
-      return;
-    const current = drafts.getState()[tabKey] ?? empty;
-    if (!current.busy && !current.unknown) return current;
-  };
+  const currentDraft = () => writableTeamDraft(api, tabKey, session);
   // Share the in-flight command and receipt ID across splits, even if a tab is remounted.
   const submit = async (command?: TeamCommand): Promise<string | null> => {
     const current = drafts.getState()[tabKey] ?? empty;
-    if (!canWrite || current.busy || offline || (command ? !!current.unknown : !current.unknown))
+    if (
+      !canWrite ||
+      !currentTeamGrant(api, id, session) ||
+      current.busy ||
+      offline ||
+      (command ? !!current.unknown : !current.unknown)
+    )
       return t("team.denied");
     const commandId = current.unknown?.id ?? crypto.randomUUID();
     const sent =
@@ -389,7 +405,7 @@ function DraftCommands({
   }, [draft.text, setPreviewMode]);
   const state = useComposerTriggerState();
   const { trigger, setTrigger } = state;
-  const search = useTeamMentions(target, session, !hidden && trigger?.kind === "@", !offline);
+  const search = useTeamFileSearch(target, session, !hidden && trigger?.kind === "@", !offline);
   const candidates = useFileTriggers(trigger, t, search.files);
   const picker = useComposerPicker(state, surface, {
     ...candidates,
@@ -417,6 +433,25 @@ function DraftCommands({
   };
   return (
     <ComposerSurface
+      drop={{
+        resolveMention: (key) => {
+          const ref = teamTarget(key);
+          const path = session.paths.get(key);
+          if (
+            !path ||
+            !ref.file ||
+            ref.workspace !== workspace ||
+            ref.id !== source?.id ||
+            !writableTeamDraft(api, target, session)
+          )
+            return null;
+          return { kind: "file", ref: path, label: path.split("/").at(-1) ?? path, token: fileMentionToken(path) };
+        },
+        insertMention: ({ token }) => {
+          setPreviewMode(false);
+          editorRef.current?.insertText(`${draft.text && !/\s$/.test(draft.text) ? " " : ""}${token} `);
+        },
+      }}
       above={notice}
       surface={surface}
       target={target}

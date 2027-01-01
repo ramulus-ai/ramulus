@@ -102,7 +102,6 @@ import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
 import { teamConversation, teamConversationMenu, teamProjectActions } from "./teams/navigation.ts";
 import {
   canStartThread,
-  newTeamTab,
   teamDirectoryFor,
   teamHostMenu,
   teamTab,
@@ -1395,36 +1394,30 @@ export function workbenchDest(): DestDef {
         const shortcuts = api.ui.getState().prefs.shortcuts;
         const activePane = findPane(api.group(api.ui.getState(), "workbench"), paneId);
         const active = activePane?.tabs[activePane.act];
+        // Desktop and the phone switcher dispatch the same pane-aware actions.
+        const newThread: MenuItem = {
+          label: t("wb.newAgent"),
+          icon: "edit",
+          kbd: primaryChord("new-agent", shortcuts),
+          run: () => api.actions.newAgent(undefined, { paneId }),
+        };
+        const openFile: MenuItem = {
+          label: t("wb.openFile"),
+          icon: "file",
+          kbd: primaryChord("quick-open", shortcuts),
+          run: () => api.openPalette("file", { paneId }),
+        };
         if (active?.startsWith("team:")) {
+          const { id, workspace } = teamTarget(active);
           const source = teamDirectoryFor(api)
             .store.getState()
-            .find((r) => r.id === teamTarget(active).id);
-          return [
-            ...(canStartThread(source, active)
-              ? [
-                  {
-                    label: t("team.thread"),
-                    icon: "edit" as const,
-                    run: () => {
-                      newTeamTab(api, active, paneId);
-                    },
-                  },
-                ]
-              : []),
-            ...(source?.session
-              ? [{ label: t("right.files"), icon: "file" as const, run: () => api.setRight(true) }]
-              : []),
-            { label: t("team.title"), icon: "sliders", run: () => api.openSettings("teams") },
-          ];
+            .find((r) => r.id === id);
+          if (!source?.session?.view.workspaces.some((space) => space.id === workspace))
+            return teamHostMenu(api, source);
+          return canStartThread(source, active) ? [newThread, openFile] : [openFile];
         }
-        // Also used by the phone tab switcher. Each action opens content in this pane.
         return [
-          {
-            label: t("wb.newAgent"),
-            icon: "edit",
-            kbd: primaryChord("new-agent", shortcuts),
-            run: () => api.actions.newAgent(undefined, { paneId }),
-          },
+          newThread,
           {
             label: t("tab.browser"),
             icon: "globe",
@@ -1459,12 +1452,7 @@ export function workbenchDest(): DestDef {
             run: () => api.actions.newTerminal(undefined, { paneId }),
           },
           { sep: true },
-          {
-            label: t("wb.openFile"),
-            icon: "file",
-            kbd: primaryChord("quick-open", shortcuts),
-            run: () => api.openPalette("file", { paneId }),
-          },
+          openFile,
         ];
       },
     },

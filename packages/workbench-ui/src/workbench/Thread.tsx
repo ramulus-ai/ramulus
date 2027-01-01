@@ -2512,6 +2512,71 @@ function Approval({
   findState?: "active" | "match" | undefined;
 }) {
   const t = useT();
+  if (item.status !== "pending") return null;
+  const handleOpenTargetFile = (targetPath: string) => {
+    const resolved = resolveToolPathTarget(targetPath, undefined, actions.agent.workspaceId, actions.workspaces);
+    if (resolved) {
+      if (resolved.crossWorkspace) {
+        actions.openFile(resolved.path, undefined, { workspaceId: resolved.workspaceId });
+      } else {
+        actions.openFile(resolved.path);
+      }
+      return;
+    }
+    actions.openFile(targetPath);
+  };
+
+  return (
+    <ThreadApproval
+      item={item}
+      onAnswer={(id) => actions.answerPermission(item, id)}
+      onUpgrade={
+        actions.upgradeAndApprovePermission && ((target) => actions.upgradeAndApprovePermission?.(item, target))
+      }
+      upgradeTarget={actions.upgradeApprovalTarget}
+      disabledReason={actions.canAnswer === false ? t("approval.disabledOffline") : undefined}
+      onOpenFile={handleOpenTargetFile}
+      onCopy={actions.copy}
+      fresh={fresh}
+      err={err}
+      busy={busy}
+      pendingCount={pendingCount}
+      findState={findState}
+    />
+  );
+}
+
+// Only the originating conversation can supply workspace access or permission upgrades.
+export function ThreadApproval({
+  item,
+  onAnswer,
+  onUpgrade,
+  upgradeTarget,
+  disabledReason,
+  onOpenFile,
+  onCopy,
+  fresh,
+  err,
+  busy,
+  pendingCount,
+  findState,
+}: {
+  item: Pick<ItemOf<"permission_request">, "id" | "title" | "detail" | "createdAt" | "options"> &
+    Partial<Pick<ItemOf<"permission_request">, "riskView">>;
+  onAnswer: (optionId: string) => void;
+  onUpgrade?: ((mode: "full" | "auto") => void) | undefined;
+  upgradeTarget?: ThreadActions["upgradeApprovalTarget"];
+  disabledReason?: string | undefined;
+  onOpenFile?: ((path: string) => void) | undefined;
+  onCopy?: ThreadActions["copy"] | undefined;
+  fresh?: boolean;
+  err?: string | undefined;
+  busy: boolean;
+  pendingCount?: number | undefined;
+  findState?: "active" | "match" | undefined;
+}) {
+  const t = useT();
+  const canAnswer = !disabledReason;
   const [pickedOptionId, setPickedOptionId] = useState<string | null>(null);
   useEffect(() => {
     if (!busy) setPickedOptionId(null);
@@ -2524,16 +2589,12 @@ function Approval({
   const summaryText = approvalSummary(riskView, item.title, t);
   const technicalDetail = riskView.technicalDetail ?? item.detail;
 
-  if (item.status !== "pending") return null;
-
   const isHighRisk = riskView.riskTier === "high_risk";
-  const canAnswer = actions.canAnswer !== false;
-  const upgradeTarget = actions.upgradeApprovalTarget ?? null;
 
   const triggerOption = (optionId: string) => {
     if (busy || !canAnswer) return;
     setPickedOptionId(optionId);
-    actions.answerPermission(item, optionId);
+    onAnswer(optionId);
   };
 
   const presentedOpts = item.options.map((optItem) => ({
@@ -2591,7 +2652,7 @@ function Approval({
     }
   }
 
-  if (upgradeTarget && actions.upgradeAndApprovePermission && canAnswer && automaticApprovalOption(item.options)) {
+  if (upgradeTarget && onUpgrade && canAnswer && automaticApprovalOption(item.options)) {
     const upgradeId = `__upgrade_${upgradeTarget}`;
     const upgradeLabel = t(upgradeTarget === "full" ? "set.perm.preset.unrestricted" : "approval.upgradeAuto");
     const upgradeHint = t(
@@ -2601,7 +2662,7 @@ function Approval({
     const runUpgrade = () => {
       if (busy) return;
       setPickedOptionId(upgradeId);
-      actions.upgradeAndApprovePermission?.(item, upgradeTarget);
+      onUpgrade(upgradeTarget);
     };
     // Full autopilot always confirms the Host-wide scope.
     if (isHighRisk && upgradeTarget !== "full") {
@@ -2641,19 +2702,6 @@ function Approval({
     });
   }
 
-  const handleOpenTargetFile = (targetPath: string) => {
-    const resolved = resolveToolPathTarget(targetPath, undefined, actions.agent.workspaceId, actions.workspaces);
-    if (resolved) {
-      if (resolved.crossWorkspace) {
-        actions.openFile(resolved.path, undefined, { workspaceId: resolved.workspaceId });
-      } else {
-        actions.openFile(resolved.path);
-      }
-      return;
-    }
-    actions.openFile(targetPath);
-  };
-
   return (
     <ApprovalRequestCard
       riskTier={riskView.riskTier}
@@ -2666,10 +2714,10 @@ function Approval({
       cwd={riskView.cwd}
       technicalDetail={technicalDetail}
       technicalDefaultOpen={findState === "active"}
-      disabledReason={!canAnswer ? t("approval.disabledOffline") : undefined}
+      disabledReason={disabledReason}
       pendingCount={pendingCount}
-      onOpenFile={handleOpenTargetFile}
-      onCopy={actions.copy}
+      onOpenFile={onOpenFile}
+      onCopy={onCopy}
       findEntryId={item.id}
       findHit={findState}
       fresh={fresh}

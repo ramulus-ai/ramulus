@@ -17,6 +17,7 @@ import {
 } from "./sessions.ts";
 
 export interface SharedConversation extends ConversationSummary {
+  thread: TeamThread;
   source: TeamSource;
   workspace: string;
   workspaceName: string;
@@ -47,6 +48,7 @@ export function teamConversation(
   const first = thread.turns[0]?.text;
   return {
     id: teamTab(source.id, ws.id, thread.threadId),
+    thread,
     title: first ? titleFromText(first) : fallbackTitle,
     workspace: ws.id,
     workspaceName: ws.name,
