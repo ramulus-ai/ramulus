@@ -23,6 +23,7 @@ import {
 } from "./ComposerAttachMenu.tsx";
 import { StopButton, SubmitButton } from "./ComposerButtons.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
+import type { useComposerPicker } from "./ComposerTriggerPop.tsx";
 import { composerSendChord, handleComposerSendKey } from "./composer-keys.ts";
 import { type ComposerEditorHandle, type ComposerEditorProps, LazyComposerEditor } from "./LazyComposerEditor.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
@@ -142,7 +143,7 @@ export function ComposerSurface({
   above,
   beforeInput,
   input,
-  afterInput,
+  picker,
   toolbar,
   canExpand,
   surface,
@@ -164,11 +165,12 @@ export function ComposerSurface({
   {
     above?: ReactNode;
     beforeInput?: ReactNode;
-    afterInput?: ReactNode;
+    picker: ReturnType<typeof useComposerPicker>;
     input: InputOptions;
-    toolbar: Omit<ComponentPropsWithoutRef<typeof ComposerToolbar>, "mobile" | "children" | "controls" | "leading"> & {
-      controls?: ReactNode;
-      mention: AttachMenuAction;
+    toolbar: Omit<
+      ComponentPropsWithoutRef<typeof ComposerToolbar>,
+      "mobile" | "children" | "mention" | "expand" | "leading"
+    > & {
       insert?: readonly AttachMenuAction[];
       before?: (stop: ReactNode) => ReactNode;
       extra?: ReactNode;
@@ -209,7 +211,7 @@ export function ComposerSurface({
   const api = useShell();
   const t = useT();
   const mobile = useFormTier() === "mobile";
-  const { before, onFind, attachments, mention, insert, extra, pending, commandButton, submit, stop, ...bar } = toolbar;
+  const { before, onFind, attachments, insert, extra, pending, commandButton, submit, stop, ...bar } = toolbar;
   const stopLabel = t(stop?.stopping ? "composer.stopping" : "composer.stop");
   const stopButton = stop ? (
     <StopButton
@@ -287,11 +289,11 @@ export function ComposerSurface({
         {compact ? <span className="composer-surface" aria-hidden="true" /> : null}
         {beforeInput}
         {"value" in input ? (
-          <ComposerInput {...input} surface={surface} />
+          <ComposerInput {...picker.input} {...input} surface={surface} />
         ) : (
-          <DraftEditor {...input} target={target} surface={surface} />
+          <DraftEditor {...picker.input} {...input} target={target} surface={surface} />
         )}
-        {afterInput}
+        {picker.popup}
         {before?.(stopButton)}
         <ComposerToolbar
           {...bar}
@@ -307,7 +309,7 @@ export function ComposerSurface({
                   attachments: menu?.attachments ?? [],
                   insert: [
                     {
-                      ...mention,
+                      ...picker.menuItem,
                       shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
                       disabled: hardBlocked || input.previewMode,
                     },
@@ -333,20 +335,8 @@ export function ComposerSurface({
               }}
             />
           }
-          controls={
-            <>
-              {bar.controls}
-              {expand}
-            </>
-          }
-          mobileControls={
-            bar.mobileControls && (
-              <>
-                {bar.mobileControls}
-                {expand}
-              </>
-            )
-          }
+          mention={picker.mention}
+          expand={expand}
         >
           {extra}
           {pending ?? (
@@ -394,16 +384,22 @@ function ComposerToolbar({
   leading,
   executor,
   context,
-  mobileControls,
+  mention,
+  permission,
+  mode,
   controls,
+  expand,
   children,
 }: PropsWithChildren<{
   mobile: boolean;
   hidden?: boolean;
   leading?: ReactNode;
   executor?: ReactNode;
-  controls: ReactNode;
-  mobileControls?: ReactNode;
+  mention: ReactNode;
+  permission: ReactNode;
+  mode?: ReactNode;
+  controls?: ReactNode;
+  expand: ReactNode;
   context?: ReactNode;
 }>) {
   return (
@@ -413,11 +409,21 @@ function ComposerToolbar({
         {mobile ? (
           <div className="cbar-strip">
             {executor}
-            {mobileControls ?? controls}
+            {mode}
+            {permission}
+            {controls}
+            {mention}
             {context}
+            {expand}
           </div>
         ) : (
-          controls
+          <>
+            {mention}
+            {permission}
+            {mode}
+            {controls}
+            {expand}
+          </>
         )}
       </div>
       <div className="r">

@@ -425,9 +425,8 @@ function DraftCommands({
       hasText={!!text}
       banner={tooLong || !!draft.error}
       canExpand={canExpandDraft(draft.text)}
-      afterInput={picker.popup}
+      picker={picker}
       input={{
-        ...picker.input,
         historyPrompts: trigger ? undefined : historyPrompts,
         previewMode,
         setPreviewMode,
@@ -441,15 +440,11 @@ function DraftCommands({
       }}
       toolbar={{
         onFind: start ? undefined : onFind,
-        mention: picker.menuItem,
         insert: [audience],
-        controls: (
-          <>
-            {picker.mention}
-            <PermissionButton data-tip={audience.detail} aria-label={audience.detail} onClick={audience.run}>
-              <Icon name={audience.icon} />
-            </PermissionButton>
-          </>
+        permission: (
+          <PermissionButton data-tip={audience.detail} aria-label={audience.detail} onClick={audience.run}>
+            <Icon name={audience.icon} />
+          </PermissionButton>
         ),
         executor: source && (
           <ProfileButton

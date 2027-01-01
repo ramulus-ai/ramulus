@@ -3095,7 +3095,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         ariaLabel: t("composer.input"),
         disabled: hardBlocked,
         autoFocus: !!p.autoFocus && !isVirtualKb && !isTabletWeb,
-        ...picker.input,
         onChange: (text, tokens) => {
           editorTokensRef.current = tokens;
           if (goalMode) setDraft(`${goalMode.invokeText} ${text}`, [goalMode, ...tokens]);
@@ -3117,7 +3116,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           return undefined;
         },
       }}
-      afterInput={picker.popup}
+      picker={picker}
       canExpand={controls.canExpand}
       toolbar={(() => {
         const goalModeNode = goalMode ? (
@@ -3294,13 +3293,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           ),
           hidden: voiceDictation.phase !== "idle",
           attachments,
-          mention: picker.menuItem,
           onFind: p.onFind,
+          permission: permNode,
+          mode: goalModeNode,
           controls: (
             <>
-              {picker.mention}
-              {permNode}
-              {goalModeNode}
               {orchNode}
               {isolatedNode}
             </>
@@ -3311,18 +3308,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               {modelNode}
             </>
           ),
-          mobileControls: (
-            <>
-              {goalModeNode}
-              {permNode}
-              {orchNode}
-              {isolatedNode}
-              {picker.mention}
-              {contextRingNode}
-            </>
-          ),
-          context: isMobile ? null : contextRingNode,
-
+          context: contextRingNode,
           extra: voiceNode,
           stop,
           pending: showPreparing ? (
