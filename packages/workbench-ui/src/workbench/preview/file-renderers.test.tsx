@@ -415,7 +415,7 @@ describe("integrated FileView, Table, JSON, HTML & FilesPanel experience", () =>
         openFileMenu();
         expect(await screen.findByRole("menuitem", { name: "复制完整路径" })).toBeTruthy();
         expect(screen.queryByRole("menuitem", { name: "复制文件名" })).toBeNull();
-        expect(await screen.findByRole("menuitem", { name: "复制 ramulus:// URI" })).toBeTruthy();
+        expect(await screen.findByRole("menuitem", { name: "复制链接" })).toBeTruthy();
         fireEvent.click(await screen.findByRole("menuitem", { name: "复制相对路径" }));
       };
 

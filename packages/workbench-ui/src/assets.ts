@@ -264,10 +264,21 @@ const FICON_EXT: Record<string, string> = {
   yaml: "yaml",
   yml: "yaml",
   toml: "toml",
+  ini: "settings",
+  conf: "settings",
+  jsonl: "json",
+  ndjson: "json",
   csv: "table",
   tsv: "table",
   sql: "database",
+  db: "database",
+  sqlite: "database",
+  sqlite3: "database",
   txt: "document",
+  log: "document",
+  doc: "document",
+  xls: "table",
+  ppt: "document",
   pdf: "pdf",
   png: "image",
   jpg: "image",
@@ -276,6 +287,13 @@ const FICON_EXT: Record<string, string> = {
   webp: "image",
   svg: "svg",
   zip: "zip",
+  tar: "zip",
+  gz: "zip",
+  tgz: "zip",
+  bz2: "zip",
+  xz: "zip",
+  "7z": "zip",
+  rar: "zip",
   mp3: "audio",
   mp4: "video",
   lock: "lock",
@@ -338,9 +356,8 @@ const FICON_LIGHT: Record<string, string> = {
   toml: "toml_light",
 };
 
-function fileIconId(name: string): string {
-  const n = name.toLowerCase();
-  const base = n.split("/").pop() ?? n;
+export function fileIconId(name: string): string {
+  const base = name.slice(Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\")) + 1).toLowerCase();
   if (base.endsWith(".d.ts") || base.endsWith(".d.mts") || base.endsWith(".d.cts")) return "typescript-def";
   if (base.startsWith(".env.")) return "settings";
   const format = binaryFilePreview(base)?.kind;
@@ -356,9 +373,25 @@ export function fileIcon(name: string): string {
   return new URL(`./assets/file-icons/${safe}.svg`, import.meta.url).href;
 }
 
+/** An artifact can name either a file or an opaque item. Keep the artifact glyph for the latter. */
+export function usesFileIcon(kind: string, path: string): boolean {
+  return kind === "file" || (kind === "artifact" && fileIconId(path) !== "file");
+}
+
 export function fileIconSources(name: string): { dark: string; light?: string } {
   const safe = fileIconId(name);
   const dark = new URL(`./assets/file-icons/${safe}.svg`, import.meta.url).href;
   const lightId = FICON_LIGHT[safe];
   return lightId ? { dark, light: new URL(`./assets/file-icons/${lightId}.svg`, import.meta.url).href } : { dark };
+}
+
+/** Shared by React, the editor's DOM nodes and sanitized message decorations. */
+export function fileIconImages(name: string) {
+  const { dark, light } = fileIconSources(name);
+  return light
+    ? [
+        { className: "rm-ficon dk", src: dark },
+        { className: "rm-ficon lt", src: light },
+      ]
+    : [{ className: "rm-ficon", src: dark }];
 }

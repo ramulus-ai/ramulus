@@ -3,6 +3,10 @@
 // Purpose-built for 13-14px optical clarity so micro-marks stay crisp, warm, and legible at inline prose scale.
 import type { Mention } from "@ramulus/core";
 import type { JSX } from "react";
+import { fileIconImages, usesFileIcon } from "../assets.ts";
+import { ExecLogo, FileIcon } from "../icons.tsx";
+import type { ResolvedRamulusEntity } from "../model/ramulus-entities.ts";
+import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 
 export type InlineTokenIconKind =
   | Mention["kind"]
@@ -738,8 +742,20 @@ function resolveKind(kind: string): InlineTokenIconKind {
   return kind in TOKEN_ICON_SPEC ? (kind as InlineTokenIconKind) : "file";
 }
 
-/** Builds a crisp 16x16 inline token SVG DOM node for ProseMirror NodeViews. */
-export function createInlineTokenSvgElement(kind: string): SVGSVGElement {
+/** Build a static mark in the editor without subscribing the draft to theme changes. */
+export function createInlineTokenIconElement(kind: string, ref: string): SVGSVGElement | DocumentFragment {
+  if (ref && usesFileIcon(kind, ref)) {
+    const fragment = document.createDocumentFragment();
+    for (const { className, src } of fileIconImages(ref)) {
+      const img = document.createElement("img");
+      img.className = className;
+      img.alt = "";
+      img.draggable = false;
+      img.src = src;
+      fragment.appendChild(img);
+    }
+    return fragment;
+  }
   const k = resolveKind(kind);
   const svg = document.createElementNS(SVG_NS, "svg");
   svg.setAttribute("viewBox", "0 0 16 16");
@@ -767,6 +783,54 @@ export function renderInlineTokenSvgHtml(kind: string): string {
     })
     .join("");
   return `<svg class="im-svg" viewBox="0 0 16 16" aria-hidden="true">${body}</svg>`;
+}
+
+type TokenMark = Pick<ResolvedRamulusEntity, "icon" | "executor" | "statusTone"> & { rawId?: string | undefined };
+
+/** Resolve file artwork from the destination, even when a label is an alias or includes a line range. */
+export function InlineTokenMark({ icon, executor, statusTone, rawId }: TokenMark) {
+  if (rawId && usesFileIcon(icon, rawId)) return <FileIcon name={rawId} />;
+  return (
+    <>
+      {executor ? <ExecLogo executor={executor} /> : <InlineTokenIcon kind={icon} />}
+      {statusTone ? (
+        <span
+          ref={statusTone === "run" ? trackMotionVisibility : undefined}
+          className="im-status-dot"
+          data-tone={statusTone}
+        />
+      ) : null}
+    </>
+  );
+}
+
+/** Menu actions already describe their preview. In prose the label is readable and the URI is copyable. */
+export function renderInlineTokenPreview(
+  { icon, label, executor, statusTone, rawId }: TokenMark & { label: string },
+  href?: string,
+) {
+  const agent = icon === "agent" || icon === "session";
+  return (
+    <span
+      className={`inline-material is-${icon} has-ico`}
+      title={label}
+      aria-hidden={href ? undefined : true}
+      data-ramulus-href={href}
+      data-ramulus-kind={href ? icon : undefined}
+    >
+      <span className="im-ico" aria-hidden="true">
+        <InlineTokenMark
+          icon={icon}
+          rawId={rawId}
+          executor={agent ? executor : undefined}
+          statusTone={agent ? statusTone : undefined}
+        />
+      </span>
+      <span className="im-lbl" dir="auto">
+        {label}
+      </span>
+    </span>
+  );
 }
 
 /** React component rendering the exact same 16x16 sculpted inline token icon. */

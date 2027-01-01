@@ -11,7 +11,7 @@ import {
 import { Fragment, type MouseEvent, useCallback, useMemo, useState } from "react";
 import { runCommand, useHostStore, useHostTree } from "../../host.tsx";
 import { useLocale, useT } from "../../i18n.tsx";
-import { ExecLogo, Glyph, Icon } from "../../icons.tsx";
+import { ExecLogo, Glyph, Icon, InlineFileIcon } from "../../icons.tsx";
 import { historyCopyItems } from "../../model/entity-copy.ts";
 import { useShell } from "../../shell/context.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
@@ -19,6 +19,7 @@ import { LoadMoreButton } from "../../ui/LoadMoreButton.tsx";
 import { foldSubmenu, type MenuItem, useOverlays } from "../../ui/overlays.tsx";
 import { useDelayedPending } from "../../ui/use-delayed-pending.ts";
 import { HostChip } from "../../workbench/HostChip.tsx";
+import { ReferenceText } from "../../workbench/ReferenceText.tsx";
 import { openLocalSessionImportDialog } from "./QuickHistoryImport.tsx";
 import {
   fileBasename,
@@ -58,21 +59,28 @@ export function HighlightText({
     return raw.map((seg) => {
       const start = offset;
       offset += seg.text.length;
-      return { ...seg, key: `${seg.mark ? "m" : "t"}-${start}` };
+      return { ...seg, start, end: offset };
     });
   }, [text, ranges, needles]);
   return (
-    <>
-      {segments.map((seg) =>
-        seg.mark ? (
-          <mark key={seg.key} className="hist-mark">
-            {seg.text}
-          </mark>
-        ) : (
-          <Fragment key={seg.key}>{seg.text}</Fragment>
-        ),
-      )}
-    </>
+    <ReferenceText
+      text={text}
+      highlight={(from, to) => segments.some((s) => s.mark && s.start < to && s.end > from)}
+      renderText={(value, from) =>
+        segments.map((s) => {
+          const to = from + value.length;
+          if (s.end <= from || s.start >= to) return null;
+          const part = text.slice(Math.max(s.start, from), Math.min(s.end, to));
+          return s.mark ? (
+            <mark key={s.start} className="hist-mark">
+              {part}
+            </mark>
+          ) : (
+            <Fragment key={s.start}>{part}</Fragment>
+          );
+        })
+      }
+    />
   );
 }
 
@@ -547,7 +555,7 @@ export function HistoryList({
                 <div className="hist-files">
                   {visibleFiles.map((f) => (
                     <span key={f} className="hist-file-chip mono" title={f}>
-                      <Icon name="file" cls="xs" />
+                      <InlineFileIcon path={f} />
                       <span className="ell">{fileBasename(f)}</span>
                     </span>
                   ))}
@@ -585,7 +593,12 @@ export function HistoryList({
                               ) : null}
                               <span className="hist-field-pill">{t(HISTORY_FIELD_LABELS[sn.field])}</span>
                               {sn.contextLabel ? (
-                                <span className="hist-ctx-lbl mono ell">{fileBasename(sn.contextLabel)}</span>
+                                <span className="hist-ctx-lbl mono ell">
+                                  {sn.field === "file" || sn.field === "diff" ? (
+                                    <InlineFileIcon path={sn.contextLabel} />
+                                  ) : null}{" "}
+                                  {fileBasename(sn.contextLabel)}
+                                </span>
                               ) : null}
                             </span>
                             <span className="hist-snippet-text">
@@ -597,7 +610,11 @@ export function HistoryList({
                     </div>
                   );
                 }
-                return session.preview ? <p className="hist-preview-line clamp2">{session.preview}</p> : null;
+                return session.preview ? (
+                  <p className="hist-preview-line clamp2">
+                    <ReferenceText text={session.preview} />
+                  </p>
+                ) : null;
               })()}
             </li>
           );

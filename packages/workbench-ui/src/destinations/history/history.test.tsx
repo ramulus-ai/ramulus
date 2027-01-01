@@ -16,6 +16,7 @@ import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
 import { consumeConversationJump, requestHistoryFocus } from "../../workbench/model/conversation-jump.ts";
 import { historyDestination } from "../history.tsx";
+import { HighlightText } from "./HistoryList.tsx";
 import { useHistoryUi } from "./store.ts";
 import { WorkspaceHistoryDialog } from "./WorkspaceHistoryDialog.tsx";
 
@@ -144,6 +145,19 @@ async function mountHistory(reactStrictMode = false) {
 }
 
 describe("History Destination UI & Fixture Client (M5)", () => {
+  it("keeps UTF-16 history matches on either side of a labelled file link and inside its destination", () => {
+    const text = "🔍 查找 [配置](ramulus://file/w-main/tsconfig.json) 记录";
+    const ranges = ["查找", "tsconfig", "记录"].map((s): [number, number] => [
+      text.indexOf(s),
+      text.indexOf(s) + s.length,
+    ]);
+    const { container } = render(<HighlightText text={text} ranges={ranges} />);
+    expect(container.textContent).toBe("🔍 查找 配置 记录");
+    expect(Array.from(container.querySelectorAll("mark"), (m) => m.textContent)).toEqual(["查找", "配置", "记录"]);
+    expect(container.querySelector("mark .is-file .rm-ficon")).toBeTruthy();
+    expect(container.querySelector("a, button")).toBeNull();
+  });
+
   it("only dispatches the active first page when Strict Mode remounts history", async () => {
     const { initialRead } = await mountHistory(true);
     expect(initialRead).toHaveBeenCalledOnce();

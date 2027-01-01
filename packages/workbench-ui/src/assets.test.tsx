@@ -221,6 +221,13 @@ describe("file icon assets and light/dark variants", () => {
     expect(fileIcon("module.wasm")).toBe(iconUrl("webassembly"));
     expect(fileIcon("deploy.ps1")).toBe(iconUrl("powershell"));
     expect(fileIcon(".env.local")).toBe(iconUrl("settings"));
+    expect(fileIcon("C:\\repo\\package.json")).toBe(iconUrl("nodejs"));
+    expect(fileIcon("cache.SQLite3")).toBe(iconUrl("database"));
+    expect(fileIcon("backup.tar.gz")).toBe(iconUrl("zip"));
+    expect(fileIcon("events.jsonl")).toBe(iconUrl("json"));
+    expect(fileIcon("config.ini")).toBe(iconUrl("settings"));
+    expect(fileIcon("data.xls")).toBe(iconUrl("table"));
+    expect(fileIcon("unknown.ext")).toBe(iconUrl("file"));
     expect(fileIcon("go")).toBe(iconUrl("file"));
   });
 

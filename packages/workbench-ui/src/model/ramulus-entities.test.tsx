@@ -5,12 +5,20 @@ import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render } from "@testing-library/react";
 import { Profiler } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { agentLogo, fileIcon, fileIconSources } from "../assets.ts";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
-import { enhanceRenderedHtml, Markdown, openEntityChipContextMenu, sanitizeMarkdownHtml } from "../markdown.tsx";
+import {
+  enhanceRenderedHtml,
+  extractCleanTextFromRange,
+  Markdown,
+  openEntityChipContextMenu,
+  sanitizeMarkdownHtml,
+} from "../markdown.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext, TabVisibilityContext } from "../shell/context.ts";
+import { ComposerEditor } from "../workbench/ComposerEditor.tsx";
 import { EntityIdChip, SessionIdBadge } from "../workbench/EntityIdChip.tsx";
 import { UserMessageContent } from "../workbench/UserMessageContent.tsx";
 import { agentMatchesNativeSession, agentNativeSessions } from "./native-sessions.ts";
@@ -249,7 +257,136 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     ]);
     expect(container.textContent).not.toContain("host=h-local");
     expect(container.querySelector(".im-tail")?.textContent).toBe("设计.md:18:7-26。");
+    expect(Array.from(container.querySelectorAll(".is-file img.rm-ficon"), (img) => img.getAttribute("src"))).toEqual([
+      fileIcon("设计.md"),
+      fileIcon("设计.md"),
+    ]);
   });
+
+  it("uses the destination for aliased cross-workspace links, restored drafts and file mentions", () => {
+    const store = { getState: () => sampleState } as unknown as HostStore;
+    const uri = "ramulus://file/w-other/lib/Widget.tsx#L8C2-L11";
+    const link = `[Overview.md](${uri})`;
+    const mentions = [{ kind: "file" as const, ref: "src/model.py", label: "Model", gitStatus: "M" as const }];
+    const { container } = render(
+      wrap(
+        <>
+          <HostProvider store={store}>
+            <ComposerEditor value={link} workspaceId="w-main" placeholder="Type" ariaLabel="Input" onChange={vi.fn()} />
+          </HostProvider>
+          <Markdown text={link} />
+          <UserMessageContent text="@src/model.py" mentions={mentions} />
+          <UserMessageContent text="@src/model.py" mentions={mentions} rawMode />
+        </>,
+      ),
+    );
+    const chips = [...container.querySelectorAll(".inline-material.is-file")];
+    expect(chips.map((el) => el.textContent)).toEqual(["Overview.md", "Overview.md", "Model", "Model"]);
+    expect(chips.map((el) => el.querySelector("img.rm-ficon")?.getAttribute("src"))).toEqual(
+      ["Widget.tsx", "Widget.tsx", "model.py", "model.py"].map(fileIcon),
+    );
+    expect(chips[0]?.getAttribute("data-token-ref")).toBe("");
+    expect(container.querySelectorAll('.im-git-dot[data-status="M"]')).toHaveLength(2);
+    const range = document.createRange();
+    range.selectNode(chips[1]!);
+    expect(extractCleanTextFromRange(range)).toBe(uri);
+  });
+
+  it("uses only bundled artwork and keeps both themed variants for message links", () => {
+    const { container } = render(
+      wrap(<Markdown text="ramulus://file/w-main/Cargo.toml ramulus://file/w-main/dir/unknown.ext" />),
+    );
+    const src = (selector: string) => container.querySelector(selector)?.getAttribute("src");
+    const toml = fileIconSources("Cargo.toml");
+    expect(src(".is-file .rm-ficon.lt")).toBe(toml.light);
+    expect(src(".is-file .rm-ficon.dk")).toBe(toml.dark);
+    expect(src('.is-file[data-ramulus-id="dir/unknown.ext"] img')).toBe(fileIcon("unknown.ext"));
+  });
+
+  it("copies a single rendered reference as a URI and preserves Markdown in a passage", () => {
+    const uri = "ramulus://session/native/claude/814a2bd7-4699-43a0-9984-66a23eba223f";
+    const { container } = render(
+      wrap(<Markdown text={`See ${uri}.`} entityIndex={buildRamulusEntityIndex(sampleState)} />),
+    );
+    const root = container.querySelector<HTMLElement>(".md")!;
+    const chip = root.querySelector(".inline-material")!;
+    const label = chip.querySelector(".im-lbl")!;
+    expect(label.textContent).toBe("Auth Architecture Audit");
+    const sel = window.getSelection()!;
+    const copy = (range: Range) => {
+      sel.removeAllRanges();
+      sel.addRange(range);
+      const setData = vi.fn();
+      fireEvent.copy(root, { clipboardData: { setData } });
+      sel.removeAllRanges();
+      return setData;
+    };
+    const range = document.createRange();
+    range.selectNode(chip);
+    expect(extractCleanTextFromRange(range)).toBe(uri);
+    const whole = copy(range);
+    expect(whole).toHaveBeenCalledWith("text/plain", uri);
+    expect(whole).toHaveBeenCalledWith("text/html", expect.stringContaining(`href="${uri}"`));
+    range.selectNodeContents(label);
+    expect(copy(range)).toHaveBeenCalledWith("text/plain", uri);
+    range.setEnd(label.firstChild!, 4);
+    expect(copy(range)).not.toHaveBeenCalled();
+    range.selectNodeContents(root);
+    expect(copy(range)).toHaveBeenCalledWith("text/plain", `See [Auth Architecture Audit](${uri}).`);
+  });
+
+  it("keeps Agent and prior session marks distinct without editing the draft on state changes", () => {
+    const listeners = new Set<() => void>();
+    let current = sampleState as HostState;
+    const store = {
+      getState: () => current,
+      subscribeTree: (fn: () => void) => {
+        listeners.add(fn);
+        return () => listeners.delete(fn);
+      },
+    } as unknown as HostStore;
+    const onChange = vi.fn();
+    const oldUri = "ramulus://session/native/codex/thread_prior_99";
+    const draft = `ramulus://agent/a-wiki [Earlier](${oldUri})`;
+    const mentions = [{ kind: "agent" as const, ref: "a-wiki", label: "Audit" }];
+    const { container, unmount } = render(
+      wrap(
+        <HostProvider store={store}>
+          <ComposerEditor value={draft} workspaceId="w-main" placeholder="Type" ariaLabel="Input" onChange={onChange} />
+          <UserMessageContent text="@Audit" mentions={mentions} />
+          <UserMessageContent text="@Audit" mentions={mentions} rawMode />
+          <Markdown text={oldUri} />
+        </HostProvider>,
+      ),
+    );
+    const images = () => Array.from(container.querySelectorAll(".im-ico img"), (el) => el.getAttribute("src"));
+    const draftChip = container.querySelector(".composer-editor .inline-material");
+    expect(images()).toEqual(["claude", "codex", "claude", "claude", "codex"].map((id) => agentLogo(id)?.src));
+    expect(container.querySelectorAll('.im-status-dot[data-tone="run"]')).toHaveLength(5);
+    const range = document.createRange();
+    range.selectNode(container.querySelector("a[data-ramulus-href]")!);
+    expect(extractCleanTextFromRange(range)).toBe(oldUri);
+
+    act(() => {
+      current = { ...current, agents: current.agents.map((agent) => ({ ...agent, state: "done" as const })) };
+      for (const notify of listeners) notify();
+    });
+    expect(container.querySelectorAll('.im-status-dot[data-tone="ok"]')).toHaveLength(5);
+    expect(container.querySelector(".composer-editor .inline-material")).toBe(draftChip);
+    expect(onChange).not.toHaveBeenCalled();
+    unmount();
+    expect(listeners.size).toBe(0);
+  });
+
+  it("keeps pairing, invitation and share tokens out of chip labels and tooltips", () => {
+    const { container } = render(
+      wrap(<Markdown text="ramulus://pair#secret ramulus://invite#secret ramulus://share#secret" />),
+    );
+    expect(container.querySelectorAll("[data-ramulus-href]")).toHaveLength(3);
+    expect(container.textContent).not.toContain("secret");
+    expect(container.querySelector('[title*="secret"], [data-ramulus-id*="secret"]')).toBeNull();
+  });
+
   it("resolves managed active, prior, and unimported Native Session IDs with zero false positives", () => {
     const idx = buildRamulusEntityIndex(sampleState);
 
@@ -554,11 +691,13 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(open("#topic")).toBe(false);
     expect(open("https://example.org")).toBe(false);
     expect(open("../app.ts#L3C4-L5")).toBe(true);
+    const { container } = render(menu.mock.lastCall?.[1].at(-1).previewContent);
+    expect(container.querySelector(".im-ico img.rm-ficon")?.getAttribute("src")).toBe(fileIcon("app.ts"));
     expect(menu.mock.lastCall?.[1].slice(3).map((item: { preview: string }) => item.preview)).toEqual([
       "app.ts",
       "/repo/app.ts",
       "app.ts:3:4-5",
-      "ramulus://file/w-main/app.ts#L3C4-L5",
+      "app.ts:3:4-5",
     ]);
   });
 
@@ -819,6 +958,7 @@ describe("Ramulus unified entity & Native Session rendering", () => {
     expect(chips[1]?.getAttribute("data-ramulus-href")).toBe("ramulus://agent/a-wiki");
     expect(chips[2]?.getAttribute("data-ramulus-href")).toBe("ramulus://agent/a-wiki");
     expect(chips[3]?.getAttribute("data-ramulus-href")).toBe("artifact:q4.pdf");
+    expect(chips[3]?.querySelector("img.rm-ficon")?.getAttribute("src")).toBe(fileIcon("q4.pdf"));
 
     // Delegated copy serializes entity chips without `TitleBadge` mashup or `href="#"`
     const mdRoot = container.querySelector<HTMLElement>(".md")!;

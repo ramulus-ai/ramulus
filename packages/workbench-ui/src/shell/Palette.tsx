@@ -19,9 +19,10 @@ import { createPortal } from "react-dom";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { AgentMark, ExecMark, Icon, Kbd } from "../icons.tsx";
+import { AgentMark, ExecMark, Icon, InlineFileIcon, Kbd } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import {
+  type ResolvedRamulusEntity,
   resolveInlineRamulusIdentifier,
   resolveRamulusUriTarget,
   useOptionalRamulusEntityIndex,
@@ -58,6 +59,7 @@ import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import type { WindowList } from "../windows.ts";
 import { canSwitchAgentExecutor, triggerSwitchAgentForConversation } from "../workbench/AgentPicker.tsx";
+import { renderInlineTokenPreview } from "../workbench/inline-token-icons.tsx";
 import { agentKey, graphKey } from "../workbench/keys.ts";
 import { requestConversationJump, requestHistoryFocus } from "../workbench/model/conversation-jump.ts";
 import {
@@ -66,12 +68,15 @@ import {
   preloadFileViewForPath,
 } from "../workbench/model/file-preload.ts";
 import { usePluginCommandWorkspace } from "../workbench/model/plugin-workspace.ts";
+import { ReferenceText } from "../workbench/ReferenceText.tsx";
 import { useFormTier, useShell } from "./context.ts";
 import { windowCommands } from "./desktop-windows.tsx";
 import { getInputModality, triggerHaptic, useDeviceEnvironment } from "./environment.ts";
 import type { PaletteItem } from "./types.ts";
 
 interface PaletteEntry extends PaletteItem {
+  filePath?: string;
+  reference?: ResolvedRamulusEntity;
   badge?: string;
   snippet?: string;
 }
@@ -236,13 +241,13 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     if (mode === "file" || mode === "content") preloadFileViewForPath("");
   }, [mode]);
 
-  const fileItems = useMemo<PaletteItem[]>(
+  const fileItems = useMemo<PaletteEntry[]>(
     () =>
       (files ?? []).map((f) => ({
         group: "palette.groupFiles" as MessageKey,
         label: f.name,
         ...(f.path !== f.name ? { sub: f.path } : {}),
-        icon: "file" as const,
+        filePath: f.path,
         prefetch: () => {
           if (ws) prefetchWorkspaceFile(api.host, ws, f.path, { priority: "hover" });
         },
@@ -922,9 +927,8 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
     return {
       group: "palette.groupGo",
       label: direct.label,
-      sub: direct.uri,
-      ...(direct.badge ? { badge: direct.badge } : {}),
-      ...(direct.executor ? { mark: <ExecMark executor={direct.executor} /> } : { icon: "link" as const }),
+      ...(direct.kind === "file" ? { sub: direct.tooltip } : {}),
+      reference: direct,
       run: () => {
         openRamulusUri(api, direct.target, { activeWorkspaceId: ws, beside: false });
       },
@@ -1056,14 +1060,20 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                     onPointerDown={() => x.prefetch?.()}
                     onClick={(e) => run(i, e.altKey)}
                   >
-                    {x.mark ?? (x.icon ? <Icon name={x.icon} cls="sm" /> : null)}
+                    {x.filePath ? (
+                      <InlineFileIcon path={x.filePath} />
+                    ) : (
+                      (x.mark ?? (x.icon ? <Icon name={x.icon} cls="sm" /> : null))
+                    )}
                     {x.snippet || x.badge ? (
                       <span
                         className="grow"
                         style={{ minWidth: 0, display: "flex", flexDirection: "column", gap: 2, textAlign: "left" }}
                       >
                         <span style={{ display: "flex", alignItems: "center", gap: 6, minWidth: 0 }}>
-                          <span className="ell">{x.label}</span>
+                          <span className="ell">
+                            <ReferenceText text={x.label} />
+                          </span>
                           {x.sub ? (
                             <span className="dim ell" style={{ fontSize: 12, flexShrink: 1 }}>
                               {x.sub}
@@ -1080,13 +1090,17 @@ export function Palette({ mode }: { mode: NonNullable<UiState["palette"]> }) {
                         </span>
                         {x.snippet ? (
                           <span className="dim ell" style={{ fontSize: 11.5, opacity: 0.82 }}>
-                            {x.snippet}
+                            <ReferenceText text={x.snippet} />
                           </span>
                         ) : null}
                       </span>
                     ) : (
                       <span className="grow ell">
-                        {x.label}
+                        {x.reference ? (
+                          renderInlineTokenPreview(x.reference, trimmedQ)
+                        ) : (
+                          <ReferenceText text={x.label} />
+                        )}
                         {x.sub ? (
                           <>
                             {" "}

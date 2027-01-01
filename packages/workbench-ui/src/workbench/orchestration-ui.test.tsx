@@ -1281,9 +1281,9 @@ describe("M4 Workbench UI rendering & live interactions over FixtureClient", () 
         expect(within(rightSidebar).getByText("a91c041e-2211-4433-8899-001122334455")).toBeTruthy();
         const identity = within(rightSidebar.querySelector<HTMLElement>(".struct-hero-refs")!);
         expect(identity.getByRole("button", { name: "复制 Agent ID" }).textContent).toBe("a-theme");
-        expect(identity.getByRole("button", { name: "复制 ramulus:// URI" }).textContent).toMatch(
-          /^ramulus:\/\/agent\/(?:[^/]+\/)?a-theme$/,
-        );
+        const link = identity.getByRole("button", { name: "复制链接" });
+        expect(link.querySelector(".im-lbl")?.textContent).toBe("Single Agent Default Inspection Check");
+        expect(link.outerHTML).not.toContain("ramulus://");
 
         expect(within(rightSidebar).queryByText("访问权限与配额")).toBeNull();
       });
