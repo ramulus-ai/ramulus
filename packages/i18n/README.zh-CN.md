@@ -2,7 +2,7 @@
 
 [English](README.md)
 
-Nightly 插件预览用 `plugins.experimental` 标识实验性功能，仅可使用内置工具时显示 `plugins.builtinOnly`。原有的 Agent 插件包继续使用 `library.plugins.*`。
+Nightly 插件预览用 `plugins.experimental` 标识实验性功能，仅可使用内置工具时显示 `plugins.builtinOnly`。`plugins.scriptsPaused` 用于脚本暂时不可用、可刷新重试的状态。原有的 Agent 插件包继续使用 `library.plugins.*`。
 
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · `team.*` 在 `device-messages.ts` 和 `zh-CN.ts` 中提供团队目录、Host 共享控制与对话署名文案。
 

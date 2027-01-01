@@ -4,6 +4,8 @@
 
 [插件客户端](src/plugin-client.ts)在分发渠道允许时请求 `extensions=1`。从当前安装投影读取标签页、主题和模型提供商信息，缺少对应字段时视为不可用。
 
+首次读取插件能力、安装列表或 Agent 可用工具时，可能需要等待 Host 检查脚本隔离环境。未使用设备凭据的非受限客户端对这三类请求默认每次等待 60 秒。显式设置的 `requestTimeoutMs` 优先。取消机制、命令超时和执行限制保持不变。
+
 `plugins.tools()` 返回绑定代次的 Agent 动作描述，可包含静态说明和示例。`plugins.guide()` 读取与动作摘要绑定的不可信指南，不返回源码文件。调用方应保留投影中的工作区和代次，执行时仍由 Host 重新核对授权。
 
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 云配对和团队连接共用自动选路。`activeOrigin` 返回实际连接地址。团队会话只使用本机确认的线路和成员自己的设备密钥。`createTeamServiceClient` 支持服务密钥或异步凭据提供函数。每次请求只取一次凭据，用于账号认证与设备证明。调用方需将凭据提供函数绑定到可信签发方。`generateTeamDevice` 与 `createTeamConnection` 负责 Host 直连会话、受限读取与收据恢复。

@@ -13594,6 +13594,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
     "A sincronização nativa está ativa. As mudanças também serão aplicadas às ferramentas conectadas.",
   "plugins.ranking": "Mudanças por número de linhas",
   "plugins.experimental": "Experimental",
+  "plugins.scriptsPaused": "Os scripts dos plugins estão indisponíveis no momento. Tente novamente em instantes.",
   "plugins.builtinOnly": "Apenas plugins integrados estão disponíveis aqui.",
   "plugins.workspace": "Plugins deste Host",
   "plugins.fromTemplate": "Usar um modelo",

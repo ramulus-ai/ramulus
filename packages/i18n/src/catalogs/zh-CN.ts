@@ -14020,6 +14020,7 @@ export const zhCN = {
   "plugins.reviewSync": "原生同步已开启，变更也会应用到已连接的工具。",
   "plugins.ranking": "改动排行",
   "plugins.experimental": "实验性",
+  "plugins.scriptsPaused": "插件脚本暂时不可用，稍后可刷新重试。",
   "plugins.builtinOnly": "当前仅可使用内置插件。",
   "plugins.workspace": "此 Host 上的插件",
   "plugins.fromTemplate": "从模板创建",

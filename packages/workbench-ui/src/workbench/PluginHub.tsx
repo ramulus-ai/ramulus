@@ -163,6 +163,12 @@ export function PluginHub({
   const hasExecutionTarget = target.workspaceId !== PLUGIN_HOME;
   const author = probe && support?.entries.includes("script");
   const browse = author && target.operator;
+  // During the Host cooldown a successful read can still describe only built-ins.
+  const retryScripts = probe && target.operator && target.scriptLoader && !loading && !author;
+  const recheck = () => {
+    retry();
+    if (data?.items.some((item) => item.unavailable === "isolation_unavailable")) refresh();
+  };
   const builtinsOnly = data?.items.every((item) => item.origin === "builtin") && !data.retained?.length;
   const activeSection = author && (section !== "discover" || browse) ? section : "installed";
   const select = (next: Section, id: string | null = null, returnPosition: number | null = null) => {
@@ -300,8 +306,21 @@ export function PluginHub({
           </div>
         ) : null}
         {(!data || (probe && loading)) && !offline ? <span role="status">{t("common.loading")}</span> : null}
-        {probe && failed && !offline ? <PluginProblem reason="unavailable" refresh={retry} /> : null}
-        {builtinsOnly && !offline && !safety?.enabled && (storeBuild || !manage || (support && !author)) ? (
+        {retryScripts && !offline ? (
+          <div className="plugin-line plugin-caption" role="status">
+            <span className="plugin-grow">{t("plugins.scriptsPaused")}</span>
+            <button type="button" className="btn xs" onClick={recheck}>
+              {t("right.refresh")}
+            </button>
+          </div>
+        ) : probe && failed && !offline ? (
+          <PluginProblem reason="unavailable" refresh={retry} />
+        ) : null}
+        {builtinsOnly &&
+        !offline &&
+        !safety?.enabled &&
+        !retryScripts &&
+        (storeBuild || !manage || (support && !author)) ? (
           <span className="plugin-caption">{t("plugins.builtinOnly")}</span>
         ) : null}
         {offline || failure ? (

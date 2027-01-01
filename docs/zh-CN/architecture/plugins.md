@@ -26,6 +26,8 @@ Host 提供 `workbench-extensions` 时，可从插件页选择标签页、主题
 
 Agent 可以通过 `plugin tools --json` 发现当前会话可见的动作，用 `plugin describe` 查看完整的输入、输出、效果和能力声明，用 `plugin guide` 读取根目录可选的 `SKILL.md`。指南是绑定到当前安装代次和摘要的非可信参考数据，不是权限来源、系统提示或自动执行指令。Agent 必须复用返回的、绑定代次的 `plugin.invoke` 命令，Host 仍会在执行时重新核对授权、摘要和工作区。
 
+`plugin describe --json` 返回的作者说明和示例位于 `data.description` 和 `data.examples`，与动作定义同级。在视图有效期内可通过 `plugin inspect` 读取结果。重启后，已完成的文本动作仍可能显示 `succeeded`，同时返回 `stale_frame` 且不再包含结果正文。此时应核对运行编号和回执，说明输出已过期，避免重复执行。
+
 创建新插件前，Agent 应先搜索已有动作、私人草稿和 `plugin sdk`，再读取项目的 `AGENTS.md`、README、包清单、原生脚本、测试和公开适配器。优先通过薄适配层复用稳定类型、Schema、Host 端口和纯函数。纯计算使用 `defineAction`，精确复用 Host 已登记的浏览器、连接器或工具操作使用 `defineOperation`，只有用户明确需要本机系统访问时才使用 `defineHost`。每个复用动作都保留独立的能力、代次和工作区核对。插件元数据、指南和示例不能包含凭据、项目私有文件、构建产物或隐藏 Agent 指令。
 
 ### 创作与恢复

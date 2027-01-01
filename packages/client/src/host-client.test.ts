@@ -1656,6 +1656,44 @@ describe("Computer V2 client", () => {
   });
 });
 
+it("allows cold plugin discovery to finish without changing ordinary, device or explicit deadlines", async () => {
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  const fetch: typeof globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/api/plugins/capabilities")
+      return Response.json({
+        protocol: 1,
+        sdkMajor: 1,
+        sdkMinor: 0,
+        hostApi: 1,
+        views: [],
+        features: [],
+        entries: ["builtin"],
+        capabilities: [],
+      });
+    if (path === "/api/plugins/installations")
+      return Response.json({ items: [], canManage: true, seq: 1, cursor: null });
+    if (path === "/api/plugins/tools") return Response.json([]);
+    return new Response(null, { status: 404 });
+  };
+  const options = { baseUrl: "http://host", fetch };
+  try {
+    const api = createHostClient(options).plugins!;
+    await Promise.all([api.capabilities(), api.capabilities()]);
+    await api.list("w");
+    await api.tools("w");
+    expect(timeout.mock.calls).toEqual([[60_000], [60_000], [60_000]]);
+    timeout.mockClear();
+    await expect(api.run("w", "prun-missing")).rejects.toMatchObject({ status: 404 });
+    const device = { token: "synthetic", hostId: "owner", dataEpoch: "one", grant: { id: "reader" } };
+    await createHostClient({ ...options, device }).plugins!.capabilities();
+    await createHostClient({ ...options, requestTimeoutMs: 500 }).plugins!.capabilities();
+    expect(timeout.mock.calls).toEqual([[30_000], [30_000], [500]]);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
 describe("plugin authorization loss", () => {
   it.each(["response", "transport"] as const)(
     "bounds catalog remounts after a rejected %s and recovers",

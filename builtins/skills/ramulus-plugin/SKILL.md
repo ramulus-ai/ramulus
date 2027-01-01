@@ -19,13 +19,13 @@ Use `defineAction` for deterministic computation. Use `defineOperation` for an e
 
 ## Invoke an installed action
 
-Read `plugin describe` immediately before invoking. Match its `next` arguments to the selected tool and supply JSON matching the input schema.
+Read `plugin describe` immediately before invoking. Match its `next` arguments to the selected tool and supply JSON matching the input schema. For author examples and usage notes, check `data.examples` and `data.description` alongside `data.action`.
 
 ```sh
 "$RAMULUS_CLI_BIN" plugin invoke <installation> <action> --generation <n> --input '<json>' --wait --json
 ```
 
-Check `plugin inspect <runId> --json` for completion. Use `plugin cancel <runId>` for a pending run. Preserve the receipt on unknown delivery. Respect native questions and permission prompts. Scheduled and turn-end actions are operator-only.
+Check `plugin inspect <runId> --json` for completion. A successful run can have a `stale_frame` diagnostic after a restart. Report the recorded status and missing output. Never repeat an operation just to recover its result. Use `plugin cancel <runId>` for a pending run. Preserve the receipt on unknown delivery. Respect native questions and permission prompts. Scheduled and turn-end actions are operator-only.
 
 ## Create a TypeScript plugin
 

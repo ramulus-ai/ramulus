@@ -1483,7 +1483,11 @@ describe("@ramulus/mobile", () => {
       root.remove();
     });
 
-    it("buffers cold-launch deep links before Workbench mounts and opens remote pairing instead of PairRoute on mobile /pair#", async () => {
+    // Cold transforms of the lazy Workbench modules can exceed the five-second test default.
+    // Keep the separate four-second DOM assertion once those imports have settled.
+    it("buffers cold-launch deep links before Workbench mounts and opens remote pairing instead of PairRoute on mobile /pair#", {
+      timeout: 60_000,
+    }, async () => {
       setCapacitorPlugins({
         App: {
           getLaunchUrl: vi.fn(async () => ({ url: "https://studio.local:4317/pair#AbCdEf123456" })),

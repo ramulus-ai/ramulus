@@ -12761,6 +12761,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "plugins.reviewSync": "原生同步已開啟，變更也會套用至已連接的工具。",
   "plugins.ranking": "變更排行",
   "plugins.experimental": "實驗性",
+  "plugins.scriptsPaused": "外掛程式腳本暫時無法使用，請稍後重新整理。",
   "plugins.builtinOnly": "目前僅能使用內建外掛程式。",
   "plugins.workspace": "此 Host 上的外掛",
   "plugins.fromTemplate": "從範本建立",

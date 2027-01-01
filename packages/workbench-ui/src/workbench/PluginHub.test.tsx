@@ -28,6 +28,7 @@ function setup({
   operator = true,
   workspaceId = "w",
   scripts = true,
+  scriptLoader = false,
 } = {}) {
   const capabilities = vi.fn(async () => ({
     entries: scripts ? ["script", "toolRef"] : ["builtin"],
@@ -42,6 +43,7 @@ function setup({
     workspaceId,
     online: !offline,
     operator,
+    scriptLoader,
     session: new AbortController().signal,
     editingSession: new AbortController().signal,
     api: { capabilities },
@@ -57,11 +59,8 @@ function setup({
     canManage: true,
     safeMode: { enabled: paused, revision: 2 },
   };
-  vi.spyOn(connection, "usePluginProjection").mockReturnValue({
-    data,
-    offline,
-    refresh: vi.fn(),
-  });
+  const refresh = vi.fn();
+  vi.spyOn(connection, "usePluginProjection").mockReturnValue({ data, offline, refresh });
   const openTab = vi.fn();
   const ui = createUiStore(null);
   const api = { platform: {}, openTab, ui } as unknown as ShellApi;
@@ -78,7 +77,18 @@ function setup({
     </I18nProvider>
   );
   const view = render(element());
-  return { view, data, api, command, openTab, capabilities, scope, target, redraw: () => view.rerender(element()) };
+  return {
+    view,
+    data,
+    api,
+    command,
+    openTab,
+    capabilities,
+    refresh,
+    scope,
+    target,
+    redraw: () => view.rerender(element()),
+  };
 }
 
 it("keeps the next batch reachable when a search has no loaded matches", () => {
@@ -96,6 +106,7 @@ it("keeps the experimental catalog useful on a Host without script support", asy
   const { view, capabilities, command } = setup({ scripts: false });
   expect(view.getByText("Experimental")).toBeTruthy();
   expect(await view.findByText("Only built-in plugins are available here.")).toBeTruthy();
+  expect(view.queryByText("Refresh")).toBeNull();
   for (const label of ["Discover", "My drafts", "Use a template", "Create a plugin with an Agent"]) {
     expect(view.queryByText(label)).toBeNull();
   }
@@ -103,6 +114,35 @@ it("keeps the experimental catalog useful on a Host without script support", asy
   expect(view.queryByRole("button", { name: "Safe mode" })).toBeNull();
   expect(command).not.toHaveBeenCalled();
   expect(capabilities).toHaveBeenCalledOnce();
+});
+
+it("keeps Refresh through a failed check and a built-in-only cooldown without replaying commands", async () => {
+  const { view, capabilities, command, refresh, data, redraw } = setup({ scripts: false, scriptLoader: true });
+  const retry = () => view.findByRole("button", { name: "Refresh" });
+  expect(await retry()).toBeTruthy();
+  expect(view.queryByText("Use a template")).toBeNull();
+  capabilities.mockRejectedValueOnce(new Error("timeout"));
+  fireEvent.click(await retry());
+  await retry();
+  expect(refresh).not.toHaveBeenCalled();
+  fireEvent.click(await retry());
+  await retry();
+  expect(view.queryByText("Only built-in plugins are available here.")).toBeNull();
+  data.items = [{ ...copy("copy-00001111", "Finch"), unavailable: "isolation_unavailable" }];
+  redraw();
+  capabilities.mockResolvedValueOnce({ entries: ["builtin", "script"], features: [], capabilities: [] });
+  fireEvent.click(await retry());
+  expect(await view.findByText("Use a template")).toBeTruthy();
+  expect(view.queryByText("Refresh")).toBeNull();
+  expect(refresh).toHaveBeenCalledOnce();
+  expect(capabilities).toHaveBeenCalledTimes(4);
+  expect(command).not.toHaveBeenCalled();
+});
+
+it("does not offer a runtime check to a paired device", async () => {
+  const { view } = setup({ operator: false, scripts: false, scriptLoader: true });
+  expect(await view.findByText("Only built-in plugins are available here.")).toBeTruthy();
+  expect(view.queryByText("Refresh")).toBeNull();
 });
 
 it("keeps management available without a workspace and omits the Agent action", async () => {
@@ -158,7 +198,8 @@ it("waits to load starters until requested and never installs on selection", asy
 });
 
 it.each([{ store: true }, { paused: true }])("hides entry points for private plugins and discovery in %j", (config) => {
-  const { view, capabilities } = setup(config);
+  const { view, capabilities } = setup({ ...config, scriptLoader: true });
+  expect(view.queryByText("Refresh")).toBeNull();
   expect(view.queryByText("Discover")).toBeNull();
   expect(view.queryByText("My drafts")).toBeNull();
   expect(view.queryByText("Use a template")).toBeNull();

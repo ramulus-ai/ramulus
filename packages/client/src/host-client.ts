@@ -480,7 +480,7 @@ export interface HostClientOptions {
   /** Optional external RTT provider (e.g. active route probe RTT from remote-host transport). */
   /** Optional transient retry delays in ms for idempotent GET/HEAD requests (default: `[200, 600]` with jitter). */
   retryDelaysMs?: readonly number[];
-  /** Default deadline per HTTP attempt, including the ordinary response body (30 seconds). */
+  /** Per-attempt deadline including the response body. Defaults to 30 seconds, or 60 for cold plugin discovery. */
   requestTimeoutMs?: number;
   /** Optional terminal keystroke coalescing delay in ms (default: 0 on local Host, 16 on remote Host). */
   terminalInputCoalesceMs?: number;
@@ -2307,6 +2307,19 @@ type AccessInit = RequestInit & {
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+// Initial discovery can include a shared 30-second Host isolation check, plus
+// module loading and transport. Device requests only see the built-in catalog.
+function requestBudget(path: string, device: boolean) {
+  if (
+    !device &&
+    !restrictedPluginBuild &&
+    (path === Routes.pluginCapabilities ||
+      path.startsWith(`${Routes.pluginInstallations}?`) ||
+      path.startsWith(`${Routes.pluginTools}?`))
+  )
+    return 60_000;
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const AGENT_FORK_COMMAND_TIMEOUT_MS = 60_000;
 const GIT_COMMAND_TIMEOUT_MS = 180_000;
@@ -2884,7 +2897,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       operator,
       allowNotModified,
       preserveQuotaReads,
-      timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      timeoutMs = options.requestTimeoutMs ?? requestBudget(path, !!options.device),
       retry,
       ...requestInit
     } = init;

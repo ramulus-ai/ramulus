@@ -13706,6 +13706,7 @@ export const es: Record<keyof typeof zhCN, string> = {
     "La sincronización nativa está activa. Los cambios también se aplicarán a las herramientas conectadas.",
   "plugins.ranking": "Cambios por número de líneas",
   "plugins.experimental": "Experimental",
+  "plugins.scriptsPaused": "Los scripts de los complementos no están disponibles. Inténtalo de nuevo en un momento.",
   "plugins.builtinOnly": "Aquí solo están disponibles los complementos integrados.",
   "plugins.workspace": "Plugins de este Host",
   "plugins.fromTemplate": "Usar una plantilla",

@@ -13416,6 +13416,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "plugins.reviewSync": "ネイティブ同期が有効です。接続中のツールにも変更が反映されます。",
   "plugins.ranking": "変更行数ランキング",
   "plugins.experimental": "試験機能",
+  "plugins.scriptsPaused": "プラグインのスクリプトは一時的に利用できません。しばらくしてから更新してください。",
   "plugins.builtinOnly": "ここでは組み込みプラグインのみ利用できます。",
   "plugins.workspace": "この Host のプラグイン",
   "plugins.fromTemplate": "テンプレートから作成",

@@ -4,6 +4,8 @@
 
 The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported by the distribution channel. Read tab, theme and provider metadata from the current installation projection. Treat missing fields as unavailable.
 
+The first capabilities, installation list or Agent tool read may wait for the Host to check script isolation. These reads default to 60 seconds per attempt on unrestricted clients without device credentials. An explicit `requestTimeoutMs` takes precedence. Cancellation, command deadlines and execution limits are unchanged.
+
 `plugins.tools()` returns generation-bound Agent action descriptors with optional static descriptions and examples. `plugins.guide()` reads the selected action's digest-bound untrusted guide without returning source files. Callers must keep the workspace and generation from the projection and let the Host recheck authorization at invocation time.
 
 [Team preview](../../docs/en/architecture/team-protocol.md) · Cloud pairing and team connections share automatic route selection. `activeOrigin` reports the selected address. Team sessions use only operator-approved routes and the member’s device key. `createTeamServiceClient` accepts a static service key or an async credential provider. The client resolves the credential once per request for both authorization and device proof. Callers must bind the provider to its trusted issuer. `generateTeamDevice` and `createTeamConnection` provide direct Host sessions, scoped reads and receipt recovery.

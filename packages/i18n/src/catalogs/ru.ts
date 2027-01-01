@@ -13475,6 +13475,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "plugins.reviewSync": "Включена нативная синхронизация. Изменения также коснутся подключённых инструментов.",
   "plugins.ranking": "Рейтинг изменений по строкам",
   "plugins.experimental": "Экспериментально",
+  "plugins.scriptsPaused": "Скрипты плагинов временно недоступны. Повторите попытку чуть позже.",
   "plugins.builtinOnly": "Здесь доступны только встроенные плагины.",
   "plugins.workspace": "Плагины на этом Host",
   "plugins.fromTemplate": "Использовать шаблон",
