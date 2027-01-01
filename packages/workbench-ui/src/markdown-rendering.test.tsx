@@ -295,6 +295,24 @@ describe("Hardened stabilizeStreamingMarkdown across soft wraps, multi-backticks
     expect(stabilizeStreamingMarkdown(indented)).toBe(`${indented}\n${fence}`);
   });
 
+  it("keeps interleaved code and math literal while completing the live suffix", () => {
+    const prefix = "用 `a*b` 对照 $x*y$，再看 ``x`~~y`` 和 \\(a*b\\)。".repeat(120);
+    for (const [tail, expected] of [
+      ["**结果", "**结果**"],
+      ["~~旧值", "~~旧值~~"],
+      ["[说明](docs/intro", "[说明](docs/intro)"],
+      ["`[说明](docs/intro", "`[说明](docs/intro`"],
+      ["**检查 `a*b` 与 $a*b$ \t", "**检查 `a*b` 与 $a*b$** \t"],
+    ] as const) {
+      expect(stabilizeStreamingMarkdown(prefix + tail)).toBe(prefix + expected);
+    }
+  });
+
+  it("preserves internal and trailing whitespace when closing emphasis", () => {
+    const body = `**前${" ".repeat(4096)}后`;
+    expect(stabilizeStreamingMarkdown(`${body} \t\n`)).toBe(`${body}** \t\n`);
+  });
+
   it("stabilizes multi-line bold, triple-star emphasis, multi-backtick code spans, asterisk bullets, and table cells", () => {
     expect(stabilizeStreamingMarkdown("First **bold\nsecond")).toBe("First **bold\nsecond**");
     expect(stabilizeStreamingMarkdown("First **bold\nsecond**")).toBe("First **bold\nsecond**");
