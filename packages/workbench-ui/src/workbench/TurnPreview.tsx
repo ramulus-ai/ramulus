@@ -64,7 +64,7 @@ export function TurnPreviewCard({
   return (
     <TurnPreviewContent
       index={index}
-      preview={preview}
+      preview={preview ?? undefined}
       answer={stream ? previewLines(stream.text) : preview?.answer}
       unavailable={unavailable}
       live={live}

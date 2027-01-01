@@ -219,7 +219,7 @@ export function UserMessage({
     el.addEventListener("ramulus:toggle-user-raw", toggle);
     return () => el.removeEventListener("ramulus:toggle-user-raw", toggle);
   }, [hasRichMd]);
-  const goalCmd = !inert && extractGoalCommand(text, mentions, rawMode);
+  const goalCmd = !inert && extractGoalCommand(text, mentions ?? [], rawMode);
   const strippedGoal = goalCmd && !goalCmd.isControl ? goalCmd : null;
   const isEditing = editing && !!edit;
   return (

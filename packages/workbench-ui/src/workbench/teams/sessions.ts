@@ -7,18 +7,9 @@ import type { ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
 import type { LocalTeam } from "./device.ts";
 
-export function teamTab(id: string, workspace = "", item = "") {
-  return `team:${id}:${workspace}:${item}`;
-}
-export function teamTarget(key: string | null) {
-  const [, id = "", workspace = "", item = ""] = key?.startsWith("team:") ? key.split(":") : [];
-  return { id, workspace, item, file: item.startsWith("~") };
-}
+import { teamTab, teamTarget } from "./keys.ts";
 
-export function isTeamConversation(key: string | null | undefined) {
-  const { item, file } = teamTarget(key ?? null);
-  return !!item && !file;
-}
+export { teamTab, teamTarget };
 
 export function recentThreads(view: TeamSnapshot, workspace: string) {
   const updated = (th: TeamThread) => th.turns.at(-1)?.at ?? th.createdAt;

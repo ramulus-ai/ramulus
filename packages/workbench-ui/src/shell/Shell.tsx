@@ -71,7 +71,7 @@ import { usePresence } from "../ui/use-presence.ts";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { toggleArchive } from "../workbench/actions.tsx";
 import { requestHistoryFocus } from "../workbench/model/conversation-jump.ts";
-import { isTeamConversation } from "../workbench/teams/sessions.ts";
+import { isTeamConversation } from "../workbench/teams/keys.ts";
 import { AppMenuButton } from "./AppMenuButton.tsx";
 import { keyArg, keyType } from "./api.ts";
 import {

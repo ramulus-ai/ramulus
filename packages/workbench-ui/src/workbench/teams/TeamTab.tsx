@@ -176,7 +176,7 @@ export function TeamConversation({
     if (!scrollToFindMatch(viewport, row, needles)) row.scrollIntoView?.({ block: "center" });
   }, [activeHit, hidden, scrollRef, detachForNavigation, needles, findStepNonce]);
   // Share the in-flight command and receipt ID across splits, even if a tab is remounted.
-  const submit = async (command?: TeamCommand, clear?: () => void): Promise<string | null> => {
+  const submit = async (command?: TeamCommand): Promise<string | null> => {
     const current = drafts.getState()[tabKey] ?? empty;
     if (!canWrite || current.busy || offline || (command ? !!current.unknown : !current.unknown))
       return t("team.denied");
@@ -189,7 +189,6 @@ export function TeamConversation({
       const result = command ? await connection.command(command, commandId) : await connection.receipt(commandId);
       const value = drafts.getState()[tabKey]?.text;
       drafts.setState({ [tabKey]: { text: sent === value ? "" : (value ?? "") } });
-      clear?.();
       if (sent !== undefined) pinToLatest();
       if (!item) api.replaceKey(tabKey, teamTab(id, workspace, result.threadId));
       return null;

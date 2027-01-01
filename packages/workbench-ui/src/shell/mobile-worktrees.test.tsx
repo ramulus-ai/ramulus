@@ -128,6 +128,7 @@ describe("phone Workbench presentation", () => {
       fireEvent.click(el(row)!);
       await waitFor(() => expect(el(".team-conv")?.textContent).toContain("Ready"));
       expect(el(".team-conv .composer")).toBeNull();
+      expect(el('.app[data-mob-top-floating="true"] .mob-top[data-mode="detail"] .mob-conv-nav')).toBeTruthy();
       const title = await screen.findByRole("button", { name: /^切换标签，当前 Review notes/ });
       expect(title.textContent).toContain("只读 · Design · Studio · Documents");
       fireEvent.click(title);

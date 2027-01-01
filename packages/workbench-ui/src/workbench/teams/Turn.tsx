@@ -85,7 +85,7 @@ export function Turn({
   locked,
 }: {
   turn: TeamTurn;
-  send: (command: TeamCommand, clear?: () => void) => Promise<string | null>;
+  send: (command: TeamCommand) => Promise<string | null>;
   locked: boolean;
   name: (id: string, raw?: boolean) => string;
   threadId: string;

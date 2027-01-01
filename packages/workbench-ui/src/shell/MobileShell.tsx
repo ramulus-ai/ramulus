@@ -130,7 +130,7 @@ import {
   type RuntimeSessionView,
 } from "../workbench/model/runtime-sessions.ts";
 import { useWorktreeDiscovery } from "../workbench/model/worktree-telemetry.ts";
-import { isTeamConversation } from "../workbench/teams/sessions.ts";
+import { isTeamConversation } from "../workbench/teams/keys.ts";
 import { useTeamTree } from "../workbench/teams/TeamTree.tsx";
 import { useAuthorizedSubmission } from "../workbench/use-draft-submission.ts";
 import { useSettledRecentTimestamps } from "../workbench/use-settled-recent.ts";

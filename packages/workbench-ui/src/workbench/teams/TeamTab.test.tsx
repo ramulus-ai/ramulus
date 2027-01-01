@@ -390,7 +390,8 @@ it("keeps queue actions under the initiator's message and out of other members' 
   fireEvent.click(screen.getByRole("button", { name: "Edit" }));
   const edit = screen.getByRole("textbox", { name: "Edit" });
   expect(edit.closest("form")?.previousElementSibling).toBe(screen.getByText("Alex (you)").parentElement);
-  fireEvent.change(edit, { target: { value: "Updated" } });
+  if (edit instanceof HTMLTextAreaElement) fireEvent.change(edit, { target: { value: "Updated" } });
+  else fireEvent(edit, new CustomEvent("ramulus:set-value", { detail: "Updated" }));
   fireEvent.submit(edit.closest("form")!);
   await screen.findByRole("button", { name: "Edit" });
   expect(connection.command).toHaveBeenCalledWith(
