@@ -235,6 +235,19 @@ function TeamSessionView({
   const rows = useThreadRows(tabKey, conversation, entries, scroll, messages);
   const find = useThreadFind();
   const { closeFind, openFind, setFindQuery, setFindIdx } = find;
+  const { detachForNavigation } = scroll;
+  // The turn rail and the inspector target the same loaded snapshot, including virtualized rows.
+  const jumpToTurn = useCallback(
+    (index: number) => {
+      const turn = conversation?.turns[index - 1];
+      const entry = turn && conversation?.items.find((item) => item.turnId === turn.id);
+      if (!entry) return;
+      closeFind();
+      detachForNavigation();
+      threadRef.current?.scrollToEntry(entry.id, { align: "start" });
+    },
+    [conversation, closeFind, detachForNavigation, threadRef],
+  );
   useThreadNavigation(
     tabKey,
     paneId,
@@ -243,13 +256,14 @@ function TeamSessionView({
       enterAtLatest();
     }, [closeFind, enterAtLatest]),
     useCallback(
-      ({ query }) => {
+      ({ query, turnIndex }) => {
+        if (turnIndex != null) return jumpToTurn(turnIndex);
         if (!query) return;
         setFindQuery(query);
         setFindIdx(0);
         openFind();
       },
-      [openFind, setFindQuery, setFindIdx],
+      [openFind, setFindQuery, setFindIdx, jumpToTurn],
     ),
   );
   const { findHits, activeFindEntryId, findMatchEntryIds } = useThreadSearch({
@@ -371,6 +385,7 @@ function TeamSessionView({
       threadRef={threadRef}
       actions={thread ? { threadId: tabKey, paneId, ...attribution } : null}
       meta={{ activeFindEntryId, findMatchEntryIds }}
+      navigation={conversation ? { scope: tabKey, conversation, live: false, hidden, onJump: jumpToTurn } : null}
       className="team-conv"
       ready={!!thread || !item}
       executing={!!active}

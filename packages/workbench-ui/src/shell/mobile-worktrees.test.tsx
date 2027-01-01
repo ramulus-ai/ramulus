@@ -195,6 +195,11 @@ describe("phone Workbench presentation", () => {
       expect(el(".sess-panel")?.textContent).toContain("codex");
       fireEvent.click(controls[3]!);
       await waitFor(() => expect(el(".struct-scroll")?.textContent).toContain("Check spelling"));
+      const prompt = el('.team-conv [data-find-entry="user:t"]')!;
+      const jump = vi.spyOn(prompt, "scrollIntoView");
+      fireEvent.click(el(".struct-tree .struct-row:last-child")!);
+      await waitFor(() => expect(jump).toHaveBeenCalledWith(expect.objectContaining({ block: "start" })));
+      jump.mockRestore();
       fireEvent.click(controls[1]!);
       await waitFor(() => expect(el(".cfile")?.textContent).toContain("Guide.md"));
       expect(changes).toHaveBeenCalledExactlyOnceWith("shared", expect.anything());

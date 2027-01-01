@@ -292,9 +292,9 @@ type ThreadStageProps = PropsWithChildren<{
   meta: ThreadMeta;
   afterThread?: ReactNode;
   fileLookup?: ContextType<typeof WorkspaceFileLookupContext>;
-  navigation?: {
+  navigation: {
     scope: string;
-    agentId: string;
+    agentId?: string;
     conversation: ConversationState;
     target?: number | undefined;
     hidden: boolean;
@@ -333,7 +333,7 @@ export function ThreadStage({
   meta,
   afterThread,
   fileLookup,
-  navigation,
+  navigation: nav,
   search,
   onNavigate,
   onSelectionChange,
@@ -382,25 +382,6 @@ export function ThreadStage({
     if (target)
       api.overlays.menu(event.currentTarget, menuItems(target.msgText, target.msgEl), { point: target.point });
   };
-  const nav =
-    navigation ??
-    (actions && "threadId" in actions && conversation
-      ? {
-          scope: actions.threadId,
-          conversation,
-          live: false,
-          hidden: false,
-          target: undefined,
-          onJump: (index: number) => {
-            const turn = conversation.turns[index - 1];
-            const item = turn && conversation.items.find((item) => item.turnId === turn.id);
-            if (!item) return;
-            scroll.detachForNavigation();
-            threadRef.current?.scrollToEntry(item.id, { align: "start" });
-          },
-        }
-      : null);
-
   const closeFind = search.onClose ?? search.find.closeFind;
   const { stageRef, scrollRef, colRef, setTextSelection } = scroll;
   const hidden = useTabHidden();
@@ -536,7 +517,7 @@ export function ThreadStage({
           <TurnNavigator
             key={nav.scope}
             scope={nav.scope}
-            agentId={"agentId" in nav ? nav.agentId : undefined}
+            agentId={nav.agentId}
             conversation={nav.conversation}
             live={nav.live}
             entries={entries}
