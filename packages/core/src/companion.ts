@@ -10,7 +10,7 @@ import { AttachmentKind, type ExecutorInfo } from "./agent-protocol.ts";
 import { ApprovalRiskView } from "./approval.ts";
 import { ComputerScope } from "./computer.ts";
 import { degradeRamulusMarkup } from "./identifiers.ts";
-import { ExecutorId, Id, NativeRef, PermissionMode, RuntimeModel } from "./model.ts";
+import { EffortDelivery, ExecutorId, Id, NativeRef, PermissionMode, RuntimeModel } from "./model.ts";
 import { type ModelPreferences, preferredModelSelection } from "./model-selection.ts";
 import { rawExecutorKey } from "./permission-settings.ts";
 import { CompanionQuietAction, ScheduleCadence } from "./scheduling.ts";
@@ -987,6 +987,7 @@ export const CompanionTurn = z.object({
   executor: ExecutorId.nullable(),
   model: z.string().nullable(),
   runtimeModel: RuntimeModel.optional(),
+  effortDelivery: EffortDelivery.optional(),
   nativeSessionId: z.string().nullable(),
   sessionResetReason: z.string().nullable(),
   /** How the underlying native executor session was obtained for this turn. */

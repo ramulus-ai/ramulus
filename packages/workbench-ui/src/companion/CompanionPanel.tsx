@@ -51,6 +51,7 @@ import { writeClipboardText } from "../workbench/actions.tsx";
 import { InspectorLoading } from "../workbench/InspectorLoading.tsx";
 import { fileKey, graphKey, wsAndRest } from "../workbench/keys.ts";
 import { resolveModel } from "../workbench/model/composer.ts";
+import { effortSummary } from "../workbench/model/picker-labels.ts";
 import { FilesPanel } from "../workbench/Right.tsx";
 import { formatImageBytes } from "../workbench/rich/image-format.ts";
 import { resolveDownloadFilename, saveMediaFile } from "../workbench/rich/media-actions.ts";
@@ -511,13 +512,19 @@ function useCompanionEffectiveRuntimeLabel(companion: CompanionSummary, turn: Co
     const model = resolveModel(exec, effective.model, effective.effort);
     const execLabel = exec?.name ?? effective.executor ?? "";
     const modelOpt = exec?.readiness.models.find((m) => m.id === model.modelId);
-    const modelLabel = turn?.runtimeModel
-      ? [turn.runtimeModel.model, turn.runtimeModel.effort].filter(Boolean).join(" · ")
-      : effective.model
-        ? t("model.nextTurn", { name: modelOpt?.label ?? effective.model })
-        : t("model.defaultBadge");
+    const modelLabel =
+      turn?.runtimeModel || turn?.effortDelivery
+        ? [
+            turn.runtimeModel?.model ?? turn.model ?? t("model.defaultBadge"),
+            effortSummary(t, null, turn.effortDelivery, turn.runtimeModel).text,
+          ]
+            .filter(Boolean)
+            .join(" · ")
+        : effective.model
+          ? t("model.nextTurn", { name: modelOpt?.label ?? effective.model })
+          : t("model.defaultBadge");
     return [execLabel, modelLabel].filter(Boolean).join(" · ");
-  }, [config, executors, hostDefaults, preferences, t, turn?.runtimeModel]);
+  }, [config, executors, hostDefaults, preferences, t, turn?.runtimeModel, turn?.model, turn?.effortDelivery]);
 }
 
 // ── Activity (Companion Overview) ─────────────────────────────────────────────

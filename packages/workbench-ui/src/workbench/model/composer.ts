@@ -188,7 +188,7 @@ export function reasoningOptions<T extends Pick<ModelOption, "efforts" | "defaul
 
 export { matchCatalogEffort } from "@ramulus/core";
 
-/** Resolves the model and effort to show, keeping an explicit choice only when the catalog still offers it. */
+/** Preview supported levels when known. An incomplete catalog cannot invalidate an explicit choice. */
 export function resolveModel(
   exec: ExecutorInfo | undefined,
   model: string | null,
@@ -197,7 +197,7 @@ export function resolveModel(
   const models = exec?.readiness.models ?? [];
   const option = reasoningOptions(model ? matchModelOption(model, models) : models.find((x) => x.isDefault));
   const m = !model && option?.nativeDefaultEffort ? { ...option, defaultEffort: option.nativeDefaultEffort } : option;
-  if (!m || (exec?.capabilities.modelEffortOptions && !modelHasKnownEfforts(m))) {
+  if (!m || !modelHasKnownEfforts(m)) {
     return { model: m ?? null, modelId: m?.id ?? model, effort };
   }
   return { model: m, modelId: m.id, effort: resolveCatalogEffort(m, effort) };

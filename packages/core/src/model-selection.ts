@@ -12,6 +12,11 @@ const POSITIVE_GRADED_RANK: Readonly<Record<string, number>> = {
   ultra: 7,
 };
 
+/** A gateway route has its own capabilities and account selection. */
+export function isGatewayGroupModel(id: string): boolean {
+  return /(?:^|[/:])auto\//i.test(id);
+}
+
 /**
  * Resolves a requested model ID against an advertised list of wire model IDs:
  * 1. Exact match
@@ -38,10 +43,9 @@ export function matchWireModelId(requested: string, candidates: readonly string[
 
   // A gateway group selects an account route. Matching its unqualified
   // suffix can silently bypass that route or opt a direct model into it.
-  const isGroup = (id: string) => /(?:^|[/:])auto\//i.test(id);
-  if (isGroup(trimmed)) return null;
+  if (isGatewayGroupModel(trimmed)) return null;
   const reqLower = trimmed.toLowerCase();
-  const aliases = unique.filter((c) => !isGroup(c));
+  const aliases = unique.filter((c) => !isGatewayGroupModel(c));
   const ciMatches = aliases.filter((c) => c.toLowerCase() === reqLower);
   if (ciMatches.length > 0) return ciMatches.length === 1 ? (ciMatches[0] ?? null) : null;
 
@@ -268,8 +272,9 @@ export function preferredModelSelection(
 
 function preferredTier(exec: ExecutorInfo, option: ModelOption | null, entry: PreferenceEntry) {
   const raw = typeof entry.effort === "string" ? entry.effort.trim() || null : null;
-  const dynamic = exec.capabilities.modelEffortOptions && !option?.efforts.length && !option?.effortsKnown;
-  const effort = !raw || !option || dynamic ? raw : resolveCatalogEffort(option, raw);
+  // A static catalog can also omit effort metadata, especially for a gateway alias.
+  const effort =
+    raw && option && (option.efforts.length || option.effortsKnown) ? resolveCatalogEffort(option, raw) : raw;
   const supported = exec.capabilities.fastTier && option?.supportsFast !== false;
   const fast = typeof entry.fast === "boolean" ? entry.fast : raw && splitFastEffortToken(raw).fast ? true : undefined;
   return { effort, fast: supported ? fast : undefined };

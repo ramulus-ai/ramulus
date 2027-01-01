@@ -357,7 +357,7 @@ onFrames((frame) => {
       thinkingLevel = process.env.FAKE_PI_M2_DEFAULT && model.id === "m2" ? process.env.FAKE_PI_M2_DEFAULT : "medium";
       return respond(id, type, model);
     case "set_thinking_level":
-      thinkingLevel = frame.level;
+      thinkingLevel = process.env.FAKE_PI_ECHO_LEVEL || frame.level;
       send({ type: "thinking_level_changed", level: thinkingLevel });
       return respond(id, type);
     case "prompt":

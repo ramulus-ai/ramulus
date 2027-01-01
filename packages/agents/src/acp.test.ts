@@ -1341,6 +1341,7 @@ describe("ACP adapter", () => {
     await session.configureModel?.(low, initial);
     await session.configureModel?.(initial, low);
     await session.configureModel?.({ model: "gemini-4-carbon", effort: "max" }, initial);
+    expect(session.effortSetting?.()).toEqual({ sent: "high" });
     expect(
       fx
         .inbound()

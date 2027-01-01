@@ -19,6 +19,7 @@ import {
   type AuthMethodDescriptor,
   canonicalizeEffort,
   compactFileDiff,
+  type EffortSetting,
   type ExecutorAuthInfo,
   type ExecutorId,
   type FileDiff,
@@ -1826,6 +1827,7 @@ class AcpSession implements AgentSession {
   #legacyModels: JsonObject = {};
   #defaultModel: string | null = null;
   #defaultEffort: string | null = null;
+  #selectedEffort: string | null = null;
   #resumeOnEffortChange = false;
   #supportsImages = false;
   #supportsEmbeddedContext = false;
@@ -3283,6 +3285,11 @@ class AcpSession implements AgentSession {
     );
   }
 
+  effortSetting(): EffortSetting {
+    const reported = extractThoughtLevelOptions(this.#configOptions).defaultEffort;
+    return { sent: this.#selectedEffort, ...(reported ? { reported } : {}) };
+  }
+
   async #applyModel({ model, effort, fast }: ModelSelection, resetEffort: boolean): Promise<void> {
     const option = selectConfig(this.#configOptions, "model");
     const wireModelChoices = option
@@ -3315,6 +3322,7 @@ class AcpSession implements AgentSession {
     // thinking (`<base>-thinking`) or Fast tier (`<base>-fast` / `<base>-highspeed`) as sibling models.
     let targetWireModel = resolvedModel;
     let thinkingSiblingHandled = false;
+    let selectedEffort: string | null = null;
     let fastSiblingHandled = false;
     if (resolvedModel) {
       const thinkingSibling = findThinkingSiblingModelId(wireModelChoices, resolvedModel);
@@ -3323,6 +3331,7 @@ class AcpSession implements AgentSession {
         if (canonical && canonical !== "auto") {
           targetWireModel = canonical === "off" ? resolvedModel : thinkingSibling;
           thinkingSiblingHandled = canonical !== "off";
+          selectedEffort = thinkingSiblingHandled ? "on" : "off";
         }
       }
       if (!thinkingSiblingHandled) {
@@ -3406,22 +3415,22 @@ class AcpSession implements AgentSession {
             await this.#conn.agent.request("session/set_model", { sessionId: this.#sessionId, modelId });
             this.#legacyModels = { ...this.#legacyModels, currentModelId: modelId };
           }
+          selectedEffort = level;
         }
       } else if (thinking.type === "boolean") {
         const canonical = canonicalizeEffort(targetEffort);
         if (canonical && canonical !== "auto") {
           await this.#setBooleanConfig(thinking, canonical !== "off", "unsupported");
+          selectedEffort = canonical === "off" ? "off" : "on";
         }
-      } else {
-        await this.#setConfig(
+      } else if (extractedThought?.efforts.length) {
+        const value = nativeEffortValue(
           thinking,
-          nativeEffortValue(
-            thinking,
-            targetEffort,
-            thoughtHasFast ? (fast ?? (splitFastEffortToken(thinking.currentValue).fast || undefined)) : undefined,
-          ),
-          "unsupported",
+          targetEffort,
+          thoughtHasFast ? (fast ?? (splitFastEffortToken(thinking.currentValue).fast || undefined)) : undefined,
         );
+        await this.#setConfig(thinking, value, "unsupported");
+        selectedEffort = extractThoughtLevelOptions([{ ...thinking, currentValue: value }]).defaultEffort;
       }
     }
 
@@ -3437,6 +3446,7 @@ class AcpSession implements AgentSession {
       }
     }
 
+    this.#selectedEffort = selectedEffort;
     if (this.executor === "grok") {
       const current =
         selectConfig(this.#configOptions, "model")?.currentValue ?? str(this.#legacyModels.currentModelId);
@@ -4207,6 +4217,7 @@ class AcpSession implements AgentSession {
     this.#applyingConfigCount++;
     try {
       await withTimeout(this.#setConfig(option, value, "unsupported"), 4_000, "live reasoning effort");
+      this.#selectedEffort = target;
       return true;
     } finally {
       this.#applyingConfigCount--;
@@ -5342,6 +5353,9 @@ class AcpSession implements AgentSession {
               this.#core.emit({ type: "session.mode", mode: nextPerm });
             }
             const nextModel = extractConfigModelSnapshot(nextOptions);
+            if (nextModel.model !== prevModel.model || nextModel.effort !== prevModel.effort) {
+              this.#selectedEffort = null;
+            }
             if (this.executor === "grok" && nextModel.model !== prevModel.model) {
               this.#selectGrokWindow(nextModel.model ?? "");
             }
@@ -5353,7 +5367,9 @@ class AcpSession implements AgentSession {
               this.#core.emit({
                 type: "session.model",
                 model: nextModel.model,
-                effort: nextModel.effort,
+                ...(nextModel.model !== prevModel.model || nextModel.effort !== prevModel.effort
+                  ? { effort: nextModel.effort }
+                  : {}),
                 ...(nextModel.fast !== undefined ? { fast: nextModel.fast } : {}),
               });
             }

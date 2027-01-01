@@ -162,6 +162,8 @@ An adapter that reads session settings between steps can instead implement `Agen
 
 Optional `runtimeModel` on native anchors, imported history, turns and Companion turns records the observed model and effort. Clients keep it separate from model selection and treat missing observations as unknown.
 
+`AgentSession.effortSetting()` optionally exposes the adapter setting at dispatch. `effortDelivery` on a turn records `requested`, `sent` and any native setting readback in `reported`. A null `sent` means no override. The optional `update` holds the latest confirmed change for subsequent steps. An adapter can return `EffortAdjustment` when a live change succeeds at a different level. Older sessions and turns can omit these fields.
+
 The optional `Agent.nativeTasks` snapshot and `tasks.updated` adapter event identify live background work by native session, task ID and optional originating tool call ID. They carry no command text or output. An empty list clears the snapshot.
 
 `Agent.nativeGoal` holds the last confirmed goal for its native thread. The optional `goals` capability requires `AgentSession.updateGoal` and `goal.updated` events. A slash command alone cannot supply this contract. Conversation notes can carry an optional `goalEvent` of `started`, `paused` or `resumed`. The note text remains readable by older clients.

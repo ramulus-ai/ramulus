@@ -29,6 +29,16 @@ describe("shared model selection", () => {
     expect(resolveCatalogEffort(models[0], "ultra")).toBe("high");
     expect(resolveCatalogEffort(models[0], "high-fast")).toBe("high");
   });
+  it("keeps a pinned effort through an incomplete catalog and respects an explicit opt-out", () => {
+    const prefs = { executorDefaults: { codex: { model: "b", effort: "max" } } };
+    const tier = (effortsKnown?: boolean) =>
+      preferredModelSelection(prefs, {
+        ...exec,
+        readiness: { ...exec.readiness, models: [{ ...models[1]!, efforts: [], effortsKnown }] },
+      })?.effort;
+    expect(tier()).toBe("max");
+    expect(tier(true)).toBeNull();
+  });
   it("keeps pins above learned choices and never borrows another model's Fast setting", () => {
     const prefs = {
       executorDefaults: { codex: { model: "a", effort: "high", fast: true } },

@@ -48,6 +48,7 @@ let terminalActive = false;
 let exitDuringList = false;
 let threadName = process.env.FAKE_CODEX_THREAD_NAME || null;
 let turnN = 0;
+let modelListCalls = 0;
 let activeTurn = null;
 let serverRequestId = 100;
 const waiting = new Map(); // server request id -> callback(result)
@@ -935,6 +936,13 @@ onFrames((frame) => {
       return send({ id, error: { code: -32601, message: "method not found" } });
     }
     case "model/list":
+      modelListCalls++;
+      if (
+        process.env.FAKE_MODEL_LIST === "busy" ||
+        (process.env.FAKE_MODEL_LIST === "busy-once" && modelListCalls === 1)
+      )
+        return send({ id, error: { code: -32000, message: "busy" } });
+      if (process.env.FAKE_MODEL_LIST === "unknown-efforts") return reply({ data: [{ model: "m-a" }] });
       return reply({
         data: [
           {

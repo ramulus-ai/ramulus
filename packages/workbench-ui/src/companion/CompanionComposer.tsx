@@ -11,6 +11,7 @@ import type {
   CompanionMatter,
   CompanionMessageRef,
   CompanionSummary,
+  EffortDelivery,
   HostCompanionDefaults,
   PermissionMode,
   RuntimeModel,
@@ -138,6 +139,7 @@ export interface CompanionComposerProps {
   hostDefaults?: HostCompanionDefaults | null | undefined;
   runningTurnId?: string | null;
   observed?: RuntimeModel | undefined;
+  effortDelivery?: EffortDelivery | undefined;
   pendingApprovals?: number | undefined;
   /** True when the Companion chat has no messages yet, giving the centered composer calm studio prominence. */
   isEmpty?: boolean | undefined;
@@ -193,6 +195,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   hostDefaults,
   runningTurnId = null,
   observed,
+  effortDelivery,
   isEmpty = false,
   onStop,
   onConfigureExec,
@@ -1368,6 +1371,7 @@ export const CompanionComposer = memo(function CompanionComposer({
           workspaceId: uploadWorkspaceId,
           modelId: effective.model,
           observed,
+          effortDelivery,
           effort: effective.effort,
           effortShortcut: effortShortcut.hint,
           fast: fastActive,

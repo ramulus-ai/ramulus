@@ -7,6 +7,8 @@ import {
   classifyNativeErrorCode,
   isRetryableAgentErrorCode,
   type ModelOption,
+  normalizeCanonicalEfforts,
+  splitFastEffortToken,
   unwrapErrorPayload,
 } from "@ramulus/core";
 import type {
@@ -134,11 +136,10 @@ export function normalizeOpenAiReasoningEffort(effort: string | null | undefined
   if (!effort) return null;
   const trimmed = effort.trim();
   if (!trimmed) return null;
-  const canonical = canonicalizeEffort(trimmed);
+  const canonical = splitFastEffortToken(trimmed).effort;
   if (!canonical || canonical === "auto") return null;
   if (canonical === "off") return "none";
   if (canonical === "on") return "medium";
-  if (canonical === "max" || canonical === "ultra") return "xhigh";
   return canonical.toLowerCase();
 }
 
@@ -360,18 +361,28 @@ async function probeRemoteModels(
         await res.body?.cancel();
         return { models: fallback, authFailed: false, authError: null };
       }
-      const json = (await res.json()) as { data?: Array<{ id?: string }> };
+      const json = (await res.json()) as {
+        data?: Array<{ id?: string; reasoning_levels?: unknown; supported_reasoning_levels?: unknown }>;
+      };
       const ids = (json.data ?? [])
-        .map((m) => (typeof m.id === "string" ? m.id.trim() : ""))
-        .filter(Boolean)
+        .map((m) => ({
+          id: typeof m.id === "string" ? m.id.trim() : "",
+          levels: m.reasoning_levels ?? m.supported_reasoning_levels,
+        }))
+        .filter((m) => m.id)
         .slice(0, 80);
       if (ids.length === 0) return { models: fallback, authFailed: false, authError: null };
       return {
-        models: ids.map((id, idx) => ({
+        models: ids.map(({ id, levels }, idx) => ({
           id: `${provider.id}/${id}`,
           label: `${id} · ${provider.label}`,
           provider: provider.provider,
-          efforts: inferModelEfforts("openai-compatible", id),
+          efforts: Array.isArray(levels)
+            ? normalizeCanonicalEfforts(
+                levels.map((v) => (typeof v === "string" ? v : typeof v?.effort === "string" ? v.effort : "")),
+              ).efforts
+            : inferModelEfforts("openai-compatible", id),
+          ...(Array.isArray(levels) && !levels.length ? { effortsKnown: true } : {}),
           defaultEffort: null,
           isDefault: idx === 0,
         })),
@@ -557,6 +568,18 @@ export function toOpenAiMessages(
   return out;
 }
 
+/** A rejected level does not mean the endpoint rejects the parameter. */
+function rejectsEffortParameter(body: string): boolean {
+  const { message, nativeCode } = unwrapErrorPayload(body);
+  if (nativeCode === "unsupported_parameter" && /"param"\s*:\s*"reasoning_effort"/i.test(body)) return true;
+  if (nativeCode === "unsupported_value") return false;
+  return (
+    /\b(?:unsupported|unknown|unrecognized|unexpected) (?:request )?(?:parameter|argument|field|key)[:\s'"`]*reasoning_effort\b/i.test(
+      message,
+    ) || /\breasoning_effort\b['"`]? (?:is )?(?:not supported|unsupported)\b/i.test(message)
+  );
+}
+
 async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTurnResult> {
   const base = openAiApiRoot(req.provider);
   const url = `${base}/chat/completions`;
@@ -607,12 +630,7 @@ async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTur
   ) {
     const errText = await response.text().catch(() => "");
     const rejectedStreamOptions = includeStreamOptions && /stream_options/i.test(errText);
-    const rejectedReasoningEffort =
-      includeReasoningEffort &&
-      (/\breasoning[_\s-]?effort\b/i.test(errText) ||
-        /(?:unsupported|unknown|unrecognized|invalid|unexpected|not supported)[^.\n]{0,40}\breasoning\b|\breasoning\b[^.\n]{0,40}(?:not supported|unsupported|invalid|unknown)/i.test(
-          errText,
-        ));
+    const rejectedReasoningEffort = includeReasoningEffort && rejectsEffortParameter(errText);
     if (!rejectedStreamOptions && !rejectedReasoningEffort) {
       throw classifyHttpFailure(response.status, errText, req.provider.label, response.headers.get("retry-after"));
     }
@@ -748,6 +766,14 @@ async function streamOpenAiCompatible(req: StreamTurnRequest): Promise<StreamTur
   return {
     text,
     reasoning,
+    ...(normalizedEffort
+      ? {
+          effortDelivery: {
+            requested: req.effort,
+            sent: includeReasoningEffort ? canonicalizeEffort(normalizedEffort) : null,
+          },
+        }
+      : {}),
     toolCalls,
     usage: {
       inputTokens,

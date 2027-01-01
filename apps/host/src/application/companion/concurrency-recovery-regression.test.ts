@@ -278,6 +278,29 @@ describe("Companion v2.0 Concurrency, Recovery, Anti-Storm & Cascade Cleanup Reg
     ).toBeUndefined();
   });
 
+  it("keeps the Companion effort setting separate from the native turn observation", async () => {
+    const adapter = createControlledAdapter("claude");
+    const open = adapter.start;
+    adapter.start = async (options) => {
+      const session = await open(options);
+      session.effortSetting = () => ({ sent: "high" });
+      return session;
+    };
+    const { host, cmd } = await setupHost("effort", { adapters: [adapter] });
+    const companionId = host.snapshot().primaryCompanionId!;
+    const first = await cmd("companion.send", { companionId, text: "Review", mode: "steer" });
+    const id = first.result!.turnId!;
+    const main = await adapter.waitForSend(1);
+    const runtimeModel = { model: "observed", effort: "medium" };
+    main.emit({ type: "turn.nativeAnchor", nativeTurnId: "effort", runtimeModel });
+    main.emit({ type: "turn.done", status: "completed", message: null });
+    await waitFor(() => host.repo.companionTurn(id)?.status === "completed");
+    expect(host.repo.companionTurn(id)).toMatchObject({
+      effortDelivery: { requested: main.options.effort, sent: "high" },
+      runtimeModel,
+    });
+  });
+
   it.each(["done", "failed", "blocked"] as const)(
     "privately wakes the issuing Main once for a %s workspace report",
     async (status) => {

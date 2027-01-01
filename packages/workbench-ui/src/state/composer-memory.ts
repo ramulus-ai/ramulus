@@ -384,7 +384,6 @@ export function resolveModelSwitchTier(input: {
   workspaceId?: string | null;
 }): ResolvedModelSwitchTier {
   const { prefs, exec, nextModel, currentModelId, currentEffort, currentFast, workspaceId } = input;
-  const dynamic = Boolean(exec.capabilities.modelEffortOptions && !modelHasKnownEfforts(nextModel));
   const supportsFast = modelSupportsFast(exec, nextModel);
 
   const options = reasoningOptions(nextModel);
@@ -393,11 +392,9 @@ export function resolveModelSwitchTier(input: {
   const carry = same ? currentEffort : matchCatalogEffort(options.efforts, currentEffort);
   const effort = preferred
     ? preferred.effort
-    : dynamic
-      ? same
-        ? currentEffort
-        : null
-      : resolveCatalogEffort(options, carry);
+    : modelHasKnownEfforts(nextModel)
+      ? resolveCatalogEffort(options, carry)
+      : carry;
   return { effort, fast: supportsFast && (preferred ? Boolean(preferred.fast) : currentFast), fromMemory: !!preferred };
 }
 

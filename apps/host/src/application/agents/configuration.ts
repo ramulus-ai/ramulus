@@ -131,6 +131,7 @@ export function sessionConfig(
           executor: turn.executor ?? null,
           active: busy && turn.status === "running",
           model: turn.runtimeModel ?? null,
+          ...(turn.effortDelivery ? { effortDelivery: turn.effortDelivery } : {}),
         }
       : null,
   };

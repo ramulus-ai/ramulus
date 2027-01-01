@@ -56,6 +56,8 @@ const session = await adapter.start({ cwd, permissionMode: "ask", model: null, e
 
 ## 能力
 
+保留的引擎向 OpenAI 兼容端点发送显式指定的推理档位。仅当端点不支持该参数时，才去掉该字段重试。档位值被拒绝时返回错误。Pi 采用 SDK 提供的各模型档位。两条路径都可以通过 `StreamTurnResult.effortDelivery` 返回请求档位和实际编码的档位。该包仍未接入产品执行器列表。
+
 - **双模式助手、渐进式 Skill、Hook 与多模态附件（`src/index.ts`、`src/hooks.ts`）**：自动识别 `"coding"`（Git 仓库，自动加载有界的 `AGENTS.md`）与 `"general"`（日常知识工作），或遵循显式传入的 `StartOptions.assistantMode`。支持 `imageInput: true`、`fileAttachment: true`、`questions: true`（`ask_user`）、`nativeSubagents: true`（带只读隔离与用量汇总的并行 `spawn_subagent`），以及 `skillInjectionMode: "builtin"`（始终注入来自 `library.instructions` 的精简 L0 环境引导，并配合渐进式披露的 `load_skill` + `references/*.md`；其中 `source === "builtin"` 的 Ramulus 内置 Skill 始终保持在每项一行的紧凑 `load_skill` 目录中，绝不整段内联塞入系统提示词，而用户 Library Skill 沿用小体量内联、大体量渐进加载策略）。执行经操作者批准的 Workspace Library Hook（`session-start`、`on-prompt`、`before-tool`、`after-tool`、`turn-end`）。在 JSONL 中持久化轻量的媒体路径引用，并在调用 Provider 时按需水合近期媒体。
 - **Provider 适配（`src/providers.ts`）**：带空闲停滞超时、瞬态错误重试退避与预估美元成本统计的流式 SSE 客户端，支持：
   - **Anthropic Messages API**：提示词缓存（`cache_control: ephemeral`）、扩展思考（`effort` -> `thinking.budget_tokens`，保留 `signature` 回放）、原生 PDF `document` 块、工具结果图片以及角色交替合并。

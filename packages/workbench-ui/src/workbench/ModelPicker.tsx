@@ -2,6 +2,7 @@
 // On phones the slider dots are the steps, so the value stays above the finger.
 
 import {
+  type EffortDelivery,
   type ExecutorInfo,
   type ModelOption,
   matchModelOption,
@@ -45,7 +46,7 @@ import {
   effortTierLevel,
   resolveEffortTier,
 } from "./model/effort-tier.ts";
-import { effortLabel, modelDisplayName, modelSubId } from "./model/picker-labels.ts";
+import { effortLabel, effortSummary, modelDisplayName, modelSubId } from "./model/picker-labels.ts";
 
 export { effortLabel, modelDisplayName } from "./model/picker-labels.ts";
 
@@ -62,6 +63,7 @@ export interface ModelChipProps {
   allowNativeDefault?: boolean;
   /** Historical runtime evidence is supplementary to the selection. */
   observed?: RuntimeModel | undefined;
+  effortDelivery?: EffortDelivery | undefined;
   loading?: boolean;
   effort: string | null;
   effortShortcut?: string | undefined;
@@ -147,13 +149,15 @@ export interface ModelChipHandle {
 
 // The overlay lives outside the chip's React subtree. Publish just the changing
 // selection so the open menu keeps its own search, focus and scroll position.
-type PickerSelection = Pick<ModelChipProps, "modelId" | "effort" | "pinnedDefault"> & { fast: ModelChipProps["fast"] };
+type PickerSelection = Pick<ModelChipProps, "modelId" | "effort" | "pinnedDefault" | "observed" | "effortDelivery"> & {
+  fast: ModelChipProps["fast"];
+};
 
 export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function ModelChip(p, ref) {
   const overlays = useOverlays();
   const t = useT();
   const btnRef = useRef<HTMLButtonElement>(null);
-  const { modelId, effort, fast, pinnedDefault } = p;
+  const { modelId, effort, fast, pinnedDefault, observed, effortDelivery } = p;
   const latestOnPickRef = useRef(p.onPick);
   latestOnPickRef.current = p.onPick;
   const menu = useRef<{
@@ -169,8 +173,8 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
       open.close();
       return;
     }
-    open.selection.setState({ modelId, effort, fast, pinnedDefault });
-  }, [p.workspaceId, p.exec.id, modelId, effort, fast, pinnedDefault]);
+    open.selection.setState({ modelId, effort, fast, pinnedDefault, observed, effortDelivery });
+  }, [p.workspaceId, p.exec.id, modelId, effort, fast, pinnedDefault, observed, effortDelivery]);
   useLayoutEffect(() => () => menu.current?.close(), []);
   const resolved = resolveModel(p.exec, p.modelId, p.effort);
   const m = resolved.model ?? undefined;
@@ -189,30 +193,42 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
     }
   }, [p.workspaceId, p.exec.id, p.modelId, confirmed, sameSelection]);
   const loading = p.loading || p.exec.readiness.modelsOmitted || p.exec.readiness.status === "probing";
-  const knownName = confirmed ?? (sameSelection ? previous.label : null);
+  // A gateway can confirm the selected route without advertising it in the catalog.
+  // Use only an exact readback as the fallback label, never as a source of capabilities.
+  const knownName =
+    confirmed ?? (sameSelection ? previous.label : null) ?? (observed?.model === modelId ? modelId : null);
   const probing = loading && !knownName && !p.compactLabel;
   const label = knownName ?? t(loading ? "agents.store.probing" : p.modelId ? "model.unknown" : "model.defaultBadge");
   const [preview, setPreview] = useState<string | null>(null);
-  const { label: eff, tier, badge } = modelEffortBadge(t, m, preview ?? resolved.effort);
+  const { label: eff, tier, badge } = modelEffortBadge(t, m, preview ?? effort ?? resolved.effort);
   const fastActive = p.fast !== undefined && modelSupportsFast(p.exec, m) && p.fast;
   const selectionTip = eff
     ? t(fastActive ? "model.tipFast" : "model.tip", { model: label, effort: eff, src: p.exec.name })
     : t(fastActive ? "model.tipNoEffortFast" : "model.tipNoEffort", { model: label, src: p.exec.name });
-  const observed = p.observed;
-  const tip = observed
-    ? [
-        selectionTip,
-        t("model.runtime", {
-          name: [observed.model, observed.effort && effortLabel(t, observed.effort)].filter(Boolean).join(" · "),
-        }),
-      ].join(" · ")
-    : selectionTip;
+  const summary = effortSummary(t, effort, effortDelivery, observed);
+  const tip = [
+    selectionTip,
+    observed &&
+      t("model.runtime", {
+        name: [observed.model, observed.effort && effortLabel(t, observed.effort)].filter(Boolean).join(" · "),
+      }),
+    (!observed?.effort || !!effortDelivery?.update || (!!effortDelivery && summary.difference)) && summary.text,
+  ]
+    .filter(Boolean)
+    .join(" · ");
 
   const openWith = (opts?: OpenModelOptions) => {
     const anchor = opts?.anchor ?? btnRef.current;
     if (!anchor) return;
     const align = opts?.align ?? p.align ?? "center";
-    const selection = createStore<PickerSelection>(() => ({ modelId, effort, fast, pinnedDefault }));
+    const selection = createStore<PickerSelection>(() => ({
+      modelId,
+      effort,
+      fast,
+      pinnedDefault,
+      observed,
+      effortDelivery,
+    }));
     const closeMenu = overlays.popover(
       anchor,
       (close) => (
@@ -401,6 +417,7 @@ function ModelPopover(props: ModelPopoverProps) {
   }, [p.modelId, p.effort, p.fast]);
 
   const effectiveEffort = resolveCatalogEffort(options, effort) ?? "";
+  const outsideCatalog = !!effort && (hasKnownEfforts || !!native.data) && !matchCatalogEffort(efforts, effort);
   const activeIndex = Math.max(0, efforts.indexOf(effectiveEffort));
   const last = efforts.length - 1;
   const ratio = last > 0 ? activeIndex / last : 0;
@@ -448,7 +465,7 @@ function ModelPopover(props: ModelPopoverProps) {
   const selectEffortIndex = (nextIdx: number, defer = false) => {
     const clamped = Math.min(Math.max(0, nextIdx), last);
     const nextValue = efforts[clamped] ?? null;
-    if (!nextValue || clamped === activeIndex) return;
+    if (!nextValue || (clamped === activeIndex && !outsideCatalog)) return;
     commitEffort(nextValue, clamped > activeIndex ? "up" : "down", defer);
   };
 
@@ -570,7 +587,7 @@ function ModelPopover(props: ModelPopoverProps) {
       keep = resolved.effort;
       nextFast = nextFastSupported && resolved.fast;
     } else {
-      keep = xNeedsFetch
+      keep = !xKnown
         ? x.id === model
           ? effort
           : null
@@ -703,7 +720,7 @@ function ModelPopover(props: ModelPopoverProps) {
     </span>
   );
 
-  const currentEffectiveEffort = activeEffort ?? effort ?? null;
+  const currentEffectiveEffort = outsideCatalog ? effort : (activeEffort ?? effort ?? null);
   const isCurrentPinned = Boolean(
     p.pinnedDefault &&
       pinnedModel === model &&
@@ -782,6 +799,20 @@ function ModelPopover(props: ModelPopoverProps) {
     </div>
   );
 
+  const summary = effortSummary(t, p.effort, p.effortDelivery, p.observed);
+  const detail =
+    summary.difference || p.effortDelivery?.update
+      ? summary.text
+      : outsideCatalog && effort
+        ? t("model.effortSelected", { level: effortLabel(t, effort) })
+        : null;
+  const deliveryNotice = detail ? (
+    <div className="mv-catalog-status" role="status">
+      <Icon name="info" cls="sm" />
+      <span>{detail}</span>
+    </div>
+  ) : null;
+
   if (view === "effort") {
     const defaultEffort = options?.defaultEffort ? resolveCatalogEffort(options, null) : null;
     const canReset = !!defaultEffort && !!activeEffort && activeEffort !== defaultEffort;
@@ -789,6 +820,7 @@ function ModelPopover(props: ModelPopoverProps) {
     return (
       <div className="model-view" data-view="effort" data-nav={navDir ?? undefined} data-tier={activeTier}>
         {selection}
+        {deliveryNotice}
 
         {notice ? (
           <div className="mv-catalog-status" role="status">
@@ -1027,6 +1059,7 @@ function ModelPopover(props: ModelPopoverProps) {
         ) : null}
       </div>
 
+      {deliveryNotice}
       <div className="input-wrap mv-search">
         <Icon name="search" cls="sm" />
         <input

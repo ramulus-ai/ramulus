@@ -1,6 +1,15 @@
+import { type EffortAdjustment, splitFastEffortToken } from "@ramulus/core";
 import { arr, type JsonObject, obj, str } from "./json.ts";
 
 export { clampCanonicalEffort, matchModelOption, matchWireModelId } from "@ramulus/core";
+
+/** Compare semantic levels, so e.g. "maximum" and "max" count as an exact acknowledgement. */
+export function effortAdjustment(requested: string, sent: string, reported?: string): EffortAdjustment | null {
+  const target = splitFastEffortToken(requested).effort;
+  const level = splitFastEffortToken(sent).effort;
+  if (target === level && (!reported || splitFastEffortToken(reported).effort === target)) return null;
+  return { sent: level, ...(reported ? { reported } : {}) };
+}
 
 /** Native catalogs can advertise the same Fast mode through several fields. Only expose the capability. */
 export function nativeFastSupport(model: JsonObject): boolean | undefined {

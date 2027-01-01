@@ -73,6 +73,7 @@ function Harness({
   locale = "zh-CN",
   modelId = "gemini-4-hydrogen",
   observed,
+  effortDelivery,
   workspaceExec,
   effort = "medium",
   fast,
@@ -86,6 +87,7 @@ function Harness({
   locale?: "en" | "zh-CN";
   modelId?: string | null;
   observed?: ModelChipProps["observed"];
+  effortDelivery?: ModelChipProps["effortDelivery"];
   workspaceExec?: ExecutorInfo;
   effort?: string | null;
   fast?: boolean;
@@ -121,6 +123,7 @@ function Harness({
           workspaceId="ws-1"
           modelId={modelId}
           observed={observed}
+          effortDelivery={effortDelivery}
           effort={effort}
           {...(fast !== undefined ? { fast } : {})}
           pinnedDefault={pinnedDefault}
@@ -278,6 +281,68 @@ describe("model cache expiry", () => {
 });
 
 describe("<ModelChip> & ModelPopover", () => {
+  it("recognizes an observed gateway route omitted by the catalog without borrowing the bare model's levels", () => {
+    const route = "auto/gpt-5-codex";
+    render(<Harness locale="en" modelId={route} effort="max" observed={{ model: route, effort: "xhigh" }} />);
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.querySelector(".mn")?.textContent).toBe(route);
+    expect(chip.querySelector(".ef-txt")?.textContent).toBe("Max");
+    fireEvent.click(chip);
+    expect(screen.getByText("Selected Max · Reported Extra high")).toBeTruthy();
+    expect(screen.queryByRole("slider")).toBeNull();
+  });
+
+  it("keeps the saved Max on the chip and explains a lower setting without changing it on open", () => {
+    const onPick = vi.fn();
+    render(
+      <Harness
+        locale="en"
+        modelId="gpt-5-codex"
+        effort="max"
+        effortDelivery={{ requested: "max", sent: "high" }}
+        onPick={onPick}
+      />,
+    );
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.querySelector(".ef-txt")?.textContent).toBe("Max");
+    fireEvent.click(chip);
+    expect(screen.getByText("Requested Max · Sent High")).toBeTruthy();
+    expect(screen.getByRole("slider").getAttribute("aria-valuetext")).toBe("High");
+    expect(onPick).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button", { name: "High" }));
+    expect(onPick).toHaveBeenCalledWith({ model: "gpt-5-codex", effort: "high" });
+  });
+
+  it("labels the latest accepted update separately from the original native observation", () => {
+    render(
+      <Harness
+        locale="en"
+        exec={SEVEN_LEVEL_EXEC}
+        effort="max"
+        observed={{ model: "native", effort: "low" }}
+        effortDelivery={{ requested: "low", sent: "low", update: { requested: "max", sent: "xhigh" } }}
+      />,
+    );
+    const chip = document.querySelector(".chip.model")!;
+    expect(chip.getAttribute("aria-label")).toContain("Runtime · native · Low");
+    fireEvent.click(chip);
+    expect(screen.getByText("Requested Max · Later steps Extra high")).toBeTruthy();
+  });
+
+  it("never offers a nonexistent tier when the adapter has no setting", () => {
+    const exec = {
+      ...CODEX_EXEC,
+      readiness: {
+        ...CODEX_EXEC.readiness,
+        models: [{ ...CODEX_EXEC.readiness.models[0]!, efforts: [], effortsKnown: true, defaultEffort: null }],
+      },
+    };
+    render(<Harness locale="en" exec={exec} effort="max" effortDelivery={{ requested: "max", sent: null }} />);
+    fireEvent.click(document.querySelector(".chip.model")!);
+    expect(screen.getByText("Requested Max · No effort override")).toBeTruthy();
+    expect(screen.queryByRole("slider")).toBeNull();
+  });
+
   it("uses the workspace catalog name and selected effort even when the runtime reports only an ID", () => {
     const id = "gpt-6.3-astra";
     const label = "GPT-6.3 Astra · router";
