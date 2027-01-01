@@ -477,7 +477,12 @@ export function useCompactComposer(enabled: boolean, options?: UseCompactCompose
           field instanceof HTMLElement && composer.contains(field) && field.matches(".composer-editor, textarea")
             ? field
             : null;
-      } else if (keyboardEditor && (kb.phase === "closed" || (kb.phase === "closing" && kb.targetHeight === 0))) {
+      } else if (
+        keyboardEditor &&
+        // Browsers report the restored viewport without a native target.
+        // Join that glide before the idle event, but keep accessory bars focused.
+        (kb.phase === "closed" || (kb.phase === "closing" && (kb.targetHeight ?? kb.rawHeight) === 0))
+      ) {
         const field = keyboardEditor;
         keyboardEditor = null;
         // Safari can report the new layout width before updating its visual
