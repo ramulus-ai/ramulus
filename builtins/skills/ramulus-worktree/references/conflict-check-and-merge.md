@@ -18,6 +18,10 @@ Git’s merge-tree probe leaves the working files, index and branch refs unchang
 - If local integration is approved, `ramulus worktree merge "$SOURCE_WS" --into "$TARGET_WS" --strategy ff --json` requests a fast-forward. Confirm the resulting revision. Do not change strategy silently if it fails.
 - Keep removal separate unless expressly requested. With `--delete-source`, a merge can succeed while cleanup fails. Inspect `data.cleanupWarning` and the Worktree list before any follow-up.
 
+## Open a GitHub pull request
+
+Check `gh auth status` on the Workspace Host. If GitHub CLI is missing, use **Settings → Native CLI tools** for the official download. Keep credentials private. Only when authorized, use `ramulus git push` or `ramulus git pr create --title <title> --json` (pushes by default). Use the Compare link when available.
+
 ## Retire an authorized checkout
 
 Check ignored files, work in progress, running Agents, child Worktrees and branch retention. Default removal can stop tasks, discard changes, delete the branch and cascade to children. For a clean derived checkout whose branch should survive, use `ramulus worktree remove "$SOURCE_WS" --keep-branch --no-force-dirty --no-force-unmerged --children block --json`. Preserve the primary checkout. On timeout, use [recovery](worktree-reconcile.md).

@@ -796,7 +796,7 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     );
   });
 
-  it("keeps missing-file guidance available to writers within the ready-workspace budget", () => {
+  it("gives writers a single preparation command and readiness check within the session budget", () => {
     const envContext = {
       isGit: true,
       isWorktree: true,
@@ -813,25 +813,31 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
       cliVersion: "dev",
       libraryEntries: [],
       envContext,
+      catalog: new ProfileCatalog(resolveBuiltinsDir({ env: {} })),
     });
+    const guide = adoption.skills.find((skill) => skill.name === "ramulus-worktree")?.text ?? "";
+    expect(guide).toContain("worktree ensure --package apps/web --prepare --json");
+    expect(guide).toContain("data.ready");
+    expect(guide).not.toContain("worktree deps prepare");
     for (const scenario of ["default", "orchestration"] as const) {
       const prompt = buildL0Bootstrap({ scenario, envContext, skills: adoption.skills });
       expect(estimateTokens(prompt)).toBeLessThanOrEqual(350);
       expect(prompt).toContain("ramulus-worktree");
-      expect(prompt).toContain("worktree ensure");
+      expect(prompt).toContain("worktree ensure --package IMPORTER --prepare --json");
       expect(prompt).toContain("Ready: browser, computer, computer-live");
-      expect(prompt).toContain("--file");
-      expect(prompt).toContain("--package");
-      expect(prompt).toContain("worktree deps prepare");
       if (scenario === "default") {
         expect(prompt).toContain('"$RAMULUS_CLI_BIN" worktree ensure');
         expect(prompt).toContain("ENOENT");
       }
+      expect(prompt).toContain("--file PATH");
+      expect(prompt).toContain("data.ready");
+      expect(prompt).not.toContain("worktree deps prepare");
+      expect(buildL0Bootstrap({ scenario, envContext: { isGit: true } })).not.toContain("--prepare");
       expect(prompt).toContain("Browser & Computer");
       expect(prompt).toContain("Go Live");
       expect(prompt).toContain("receipt get");
       expect(buildL0Bootstrap({ scenario, envContext, isReadOnly: true })).not.toContain("worktree ensure");
-      expect(buildL0Bootstrap({ scenario, envContext, isReadOnly: true })).not.toContain("worktree deps prepare");
+      expect(buildL0Bootstrap({ scenario, envContext, isReadOnly: true })).not.toContain("--prepare");
     }
     expect(buildL0Bootstrap({ scenario: "spec", envContext })).not.toContain("worktree ensure");
   });

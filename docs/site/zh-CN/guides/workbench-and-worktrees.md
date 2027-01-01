@@ -60,13 +60,13 @@ ramulus worktree create feat/web --workspace "$BASE_WS" --from-default \
 
 如需预览指定版本，可用 `ramulus worktree sparse plan "$BASE_WS" --from <ref> --package @example/web --path scripts --json`。核对 `data.paths` 后，将创建命令中的 `--from-default` 换成 `--from <full-commit>`，填入 `data.commit` 即可从该提交创建。只预览目录时，省略 `--package @example/web`。
 
-将新工作区 ID `data.workspaceId` 设为 `TARGET_WS`。新检出的工作树和缺少链接的工作树都用同一条命令。如果 `@example/web` 引用 `@example/core`，请选择 `@example/web`。
+将新工作区 ID `data.workspaceId` 设为 `TARGET_WS`。选择要测试或构建的项目。例如，`@example/web` 引用 `@example/core` 时，选择 `@example/web`。一条命令即可补齐缺少的目录并离线准备依赖。
 
 ```sh
-ramulus worktree deps prepare "$TARGET_WS" --package @example/web --json
+ramulus worktree ensure "$TARGET_WS" --package @example/web --prepare --json
 ```
 
-若 `data.status` 为 `review_required`，请查看 `data.reason` 并保留已有文件。`data.preparation` 为 `reused` 表示原样复用，为 `prepared` 表示离线安装或链接修复后通过了检查。只有修复成功时才会返回 `data.repairedLinks`，表示补齐的链接数。成功后，请在创建时返回的 `data.path` 目录中重新运行包测试或构建。每个工作树都应有独立的链接和构建产物。
+`data.ready` 为真时，在创建时返回的 `data.path` 目录中运行测试或构建。否则查看 `data.reason` 或 `data.issues`，保留本地改动。只需要源码时省略 `--prepare`，此时 `data.ready` 只表示源码已就绪。
 
 ### 核对 pnpm 工作区链接
 

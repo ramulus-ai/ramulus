@@ -416,6 +416,7 @@ function formatEnvContextLine(
 const liveOptIn =
   "Start `ramulus-computer-live` only for explicit “Go Live” or Live mode by name. “Show me the button in real time”, demos and recording never start Live.";
 const actionGuidance = "For actions, inspect, act and verify to completion.";
+const worktreeSetup = "worktree ensure --package IMPORTER --prepare --json";
 
 function scenarioGuidanceLine(options: L0BootstrapOptions, hasBuiltin: (name: string) => boolean): string | null {
   const { scenario, companionRole, usesSpecSkill, envContext, isReadOnly: readOnly } = options;
@@ -439,9 +440,9 @@ function scenarioGuidanceLine(options: L0BootstrapOptions, hasBuiltin: (name: st
       if (guides.length) lines.push(`Load ${guides.join(" and ")} directly.`);
       if (hasBuiltin("ramulus-worktree") && envContext?.isGit !== false && !readOnly) {
         lines.push(
-          usesSpecSkill
-            ? "Parallel edits → `ramulus-worktree`."
-            : "`ramulus-worktree` → `worktree ensure --file` or `--package`, pnpm → `worktree deps prepare`.",
+          envContext?.isWorktree && !usesSpecSkill
+            ? `\`ramulus-worktree\` → \`${worktreeSetup}\` or \`--file PATH\`. Check \`data.ready\`.`
+            : "Parallel edits → `ramulus-worktree`.",
         );
       }
       if (usesSpecSkill && hasBuiltin("ramulus-spec") && !readOnly)
@@ -560,7 +561,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     options.scenario === "default" && !options.isReadOnly && enabledBuiltinSet?.has("ramulus-orchestration")
       ? "- Compact or start fresh → `agent compact` or `agent handoff`."
       : null;
-  const worktreeGuidance = (compact = false) => {
+  const worktreeGuidance = () => {
     if (
       !hasBuiltin("ramulus-worktree") ||
       !options.envContext?.isGit ||
@@ -573,9 +574,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
       return "- `ramulus-worktree` → `worktree create --from-default`, `worktree ensure`, chat → `worktree transfer`.";
     // A linked checkout can be sparse. A raw restore can undo a local deletion,
     // and writing a blob outside the cone leaves the checkout inconsistent.
-    return compact
-      ? '- ENOENT? Read `ramulus-worktree`. Use `"$RAMULUS_CLI_BIN" worktree ensure --file PATH` or `--package`. pnpm → `worktree deps prepare --package IMPORTER`.'
-      : '- Missing inputs or pnpm packages? Read `ramulus-worktree`. On ENOENT use `"$RAMULUS_CLI_BIN" worktree ensure --file PATH --json` or `--package`. Preserve deletions. For pnpm run `worktree deps prepare --package` on the importing project. New → `worktree create`. Move chat → `worktree transfer`.';
+    return `- \`ramulus-worktree\` · pnpm → \`"$RAMULUS_CLI_BIN" ${worktreeSetup}\`. ENOENT → \`--file PATH\` alone. Check \`data.ready\`.`;
   };
   const worktreeHint = worktreeGuidance();
   const scenarioLine = [worktreeHint, guidance, sessionHint, studioHint].filter(Boolean).join("\n");
@@ -726,7 +725,6 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     [compactEnv, ...compact, readOnlyLine, conciseDelegationLine],
     [compactEnv, worktreeHint, guidance, studioHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [compactEnv, worktreeHint, guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
-    [compactEnv, worktreeGuidance(true), guidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [...compact, readOnlyLine, conciseDelegationLine],
   ];
   const conciseCli = discovery

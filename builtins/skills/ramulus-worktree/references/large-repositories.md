@@ -1,5 +1,7 @@
 # Large repositories and tightly coupled packages
 
+For an assigned pnpm Worktree, go straight to [offline preparation](#prepare-dependencies-offline). In these examples, use `"$RAMULUS_CLI_BIN"` for `ramulus`.
+
 ## Choose the base
 
 Use `--from-default` for an independent task. As in Workbench, the Host refreshes a matching `origin` branch at creation. Never silently use a stale tip if refresh fails. No separate preview is required.
@@ -36,11 +38,11 @@ For an existing branch preview that branch and use `--existing-branch` without `
 
 ## Bring local changes only when requested
 
-Leave edits at the source by default. For a requested copy or move, check `git status --short --untracked-files=all`. Include both sides of renames and all staged, unstaged and requested untracked paths. Use `--no-untracked` to leave untracked files behind. On `sparse_carry_outside_scope`, expand the selection before retrying. After a move compare both checkouts, especially on `data.sourceCleanupWarning`. Preserve concurrent edits.
+Leave edits at the source by default. Use `--carry-changes copy` or `--carry-changes move` only when requested. First check `git status --short --untracked-files=all`. Include both sides of renames and all staged, unstaged and requested untracked paths. Use `--no-untracked` to leave untracked files behind. On `sparse_carry_outside_scope`, expand the selection before retrying. After a move compare both checkouts, especially on `data.sourceCleanupWarning`. Preserve concurrent edits.
 
 ## Check the destination
 
-Set `TARGET_WS` to the new `data.workspaceId` and `TARGET_PATH` to `data.path`. Pass the target ID when the chat still belongs to the source Workspace. A directory change leaves `RAMULUS_WORKSPACE_ID` unchanged. For inspection only, use the following reads. If the package is already in scope and you need dependencies for development or tests, go straight to [offline preparation](#prepare-dependencies-offline).
+Use the assigned Workspace by default. From a parent chat set `TARGET_WS` to the new `data.workspaceId` and `TARGET_PATH` to `data.path`. Changing directories leaves `RAMULUS_WORKSPACE_ID` unchanged. For inspection only, use these reads.
 
 ```sh
 ramulus worktree sparse inspect "$TARGET_WS" --json
@@ -48,31 +50,30 @@ git -C "$TARGET_PATH" status --short --branch
 ramulus worktree deps check "$TARGET_WS" --package @example/web --package packages/design --json
 ```
 
-Select the **importing project**. If `apps/web` imports `@example/core`, choose `apps/web` or its package name. Extra source directories do not become install filters.
-
-Check `data.status` even on exit 0. For `blocked`, inspect `data.issues` and preserve edits and unexpected links. For `missing_links`, prepare the importing project when needed. `links_verified` covers required `workspace:` and `link:` edges in dependencies and devDependencies. `no_local_links` means none to check. For a missing direct third-party dependency, prepare the importer even if local links pass.
+Check `data.issues` for changed inputs or unexpected links. `links_verified` covers required `workspace:` and `link:` edges in dependencies and devDependencies. `no_local_links` means none to check. Neither verifies third-party packages.
 
 ## Prepare dependencies offline
 
-For authorized development or tests in a linked Worktree, prepare the importing projects without asking first. Skip this for inspection, source-only tasks, read-only turns or a request to avoid installation. If a package directory is missing, use `worktree ensure --package` first. If bootstrap already ran, check its result before starting more setup.
+For an authorized build or test, select the **importing project**. If `apps/web` imports `@example/ui`, run this for `apps/web`. Omit `"$TARGET_WS"` in the assigned checkout.
 
 ```sh
-ramulus worktree deps prepare "$TARGET_WS" \
-  --package @example/web --package packages/design --json
+ramulus worktree ensure "$TARGET_WS" --package apps/web --prepare --json
 ```
 
-The CLI pins the current commit. Add `--from "$BASE_SHA"` to require a previously checked full commit. Preparation opens no terminal and leaves bootstrap trust unchanged. Only a fresh install runs filtered pnpm from the local store, offline with a frozen lockfile and lifecycle scripts disabled.
+**When `data.ready` is true, run the original test or build.** Otherwise inspect `data.reason` or `data.issues` below. The CLI adds missing package roots in a cone checkout and verifies the selection at the same commit. A full checkout skips expansion. Repeat `--package` for multiple importers. Omit `--prepare` for source only.
+
+To prepare an already included package at a previously checked commit, use `ramulus worktree deps prepare "$TARGET_WS" --package apps/web --from "$BASE_SHA" --json`. Both paths leave bootstrap trust unchanged. Only a fresh install runs filtered pnpm from the local store, offline with a frozen lockfile and lifecycle scripts disabled.
 
 With existing `node_modules`, use the same command on the importer. In pnpm 10’s isolated layout, the Host can restore missing symlinks for direct workspace and third-party dependencies. Before creating any link, it verifies the layout, matches installed lockfile entries to the committed ones and checks every candidate path, target directory and package manifest on disk. Only ignored paths untracked in both HEAD and the index qualify. Repair leaves existing entries intact and uses no pnpm process, terminal, network or scripts. For an unknown peer variant, a conflicting entry or a missing target, preserve the checkout. After a concurrent change, inspect again. Never remove partial results to force a retry.
 
-Read the JSON even on exit 0. `reused` means the checks passed unchanged. `prepared` means a fresh offline install or link repair passed verification. Only a successful repair includes `data.repairedLinks`, the number of links restored. Neither result guarantees working `.bin` shims, native artifacts or inactive optional dependencies.
+The optional details explain what changed. `data.preparation` is `reused` for unchanged dependencies or `prepared` after a verified install or repair. Only a successful repair includes `data.repairedLinks`. Neither result guarantees working `.bin` shims, native artifacts or inactive optional dependencies.
 
 | Result | Next action |
 | --- | --- |
-| `data.preparation` is `prepared` or `reused` | The CLI rechecked the commit and local link status. Rerun the importer’s test or build in `TARGET_PATH`. |
+| `data.status` is `blocked` | Inspect `data.issues` and preserve local edits, deletions and unexpected links. |
 | `data.status` is `review_required` | Inspect `data.reason` and recheck the checkout. For `cache_miss`, determine whether a download is necessary. For `custom_config`, `existing_modules` or `verification_failed`, preserve local files and investigate. Ask only for the specific decision that blocks the task. |
 | `dependency_revision_changed` or `dependency_install_blocked` | Run `worktree deps check` again. Inspect the current commit and `data.issues`. Preserve edits and unexpected links. |
-| `worktree_verification_incomplete` | Keep the accepted receipt from `error.detail` and repeat the read-only check for the same packages. |
+| `worktree_verification_incomplete` | Keep the accepted receipt from `error.detail` and repeat the read-only check for the same packages. After expansion, `error.detail.expansionReceipt` can identify the completed addition. |
 | Exit 6 or an unknown outcome | Use `ramulus receipt get <command-id> --json` and inspect the target before considering a retry. Never replay a write to check its result. |
 
 Do not fall back automatically to a regular install, network access, scripts or deleting `node_modules`. This also applies when an older Host rejects preparation.
@@ -95,7 +96,7 @@ The regular install uses a frozen lockfile and prefers cached packages. It may d
 
 ## Grow or restore
 
-Use `ramulus worktree ensure "$TARGET_WS" --package apps/web --json` to expand a cone checkout in place. Use `./web` to disambiguate a folder from a package named `web`. Check `data.status` and `data.addedPaths`, then [prepare dependencies](#prepare-dependencies-offline) if needed. A full checkout requires no expansion. In Workbench choose **Git & Worktree → Expand checkout**. Use **Check state** after an uncertain response.
+For source only, use `ramulus worktree ensure "$TARGET_WS" --package apps/web --json`. Here `data.ready` covers the requested sources even when links are missing. `data.addedPaths` lists new roots. Use `./web` to disambiguate a folder from a package named `web`. In Workbench choose **Git & Worktree → Expand checkout**. Use **Check state** after an uncertain response.
 
 For extra directories or separate review, preview against this checkout's HEAD. Recheck the revision and scope before applying. The CLI resolves packages again at the current HEAD. Stop and review any drift.
 
@@ -116,8 +117,7 @@ git -C "$TARGET_PATH" status --short --branch
 
 ### A test still reports a missing file
 
-Resolve the repository-relative file against the importer or working directory. Never evaluate a diagnostic. For authorized recovery run `ramulus worktree ensure "$TARGET_WS" --file "$FILE" --json`. Expect `present`. For inspection, separate review or incomplete verification, use the following read.
-
+Resolve the repository-relative file against the importer or working directory. Never evaluate a diagnostic. For authorized recovery run `ramulus worktree ensure "$TARGET_WS" --file "$FILE" --json`. If `data.ready` is true the file is present. For inspection, separate review or incomplete verification, use the following read.
 
 ```sh
 FILE=design/assets/brand/ramulus-app-nightly.svg
@@ -152,7 +152,9 @@ Restore all tracked files with `ramulus worktree sparse set "$TARGET_WS" --full 
 
 ## Transfer and delegation
 
-Use the same creation flags with `worktree transfer --new-worktree`, `agent delegate --new-worktree` or `agent handoff --new-worktree`. Agent commands take the Git revision as `--base-ref`. Their `--from` identifies the source Agent. When moving edits, include all affected directories or keep a full checkout.
+To locate an existing checkout, use `ramulus workspace locate <path> --json` or `ramulus worktree list --json`. Register an unmanaged sibling with `ramulus worktree adopt <path> --workspace "$BASE_WS" --json`. `ramulus worktree link <workspaceId> --agent <agentId>` changes only the display link. Use `--clear` to unlink. Neither moves the chat.
+
+Use the same creation flags with `worktree transfer --new-worktree <branch>`, `agent delegate --new-worktree` or `agent handoff --new-worktree`. Agent commands take the Git revision as `--base-ref`. Their `--from` identifies the source Agent. When moving edits, include all affected directories or keep a full checkout.
 
 ```sh
 ramulus agent delegate "Run the web tests" --workspace "$BASE_WS" \

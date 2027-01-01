@@ -60,13 +60,13 @@ Repeat `--sparse-package` or `--sparse-path` for more packages or folders. These
 
 For a preview at a specific revision, use `ramulus worktree sparse plan "$BASE_WS" --from <ref> --package @example/web --path scripts --json`. Review `data.paths` and replace `--from-default` with `--from <full-commit>` using `data.commit` to create from that revision. For a directory-only preview, omit `--package @example/web`.
 
-Set `TARGET_WS` to the new `data.workspaceId`. Use the same command for a fresh checkout or a missing link. If `@example/web` imports `@example/core`, select `@example/web`.
+Set `TARGET_WS` to the new `data.workspaceId`. Select the project you want to test or build. If `@example/web` imports `@example/core`, choose `@example/web`. The same command adds any missing package folders and prepares dependencies offline.
 
 ```sh
-ramulus worktree deps prepare "$TARGET_WS" --package @example/web --json
+ramulus worktree ensure "$TARGET_WS" --package @example/web --prepare --json
 ```
 
-If `data.status` is `review_required`, inspect `data.reason` and preserve existing files. On success, `data.preparation` is `reused` for unchanged dependencies or `prepared` for a verified offline install or repair. Only a successful repair reports the link count in `data.repairedLinks`. Rerun the package test or build at the `data.path` returned by creation. Keep links and build outputs separate for each Worktree.
+When `data.ready` is true, run the test or build in the `data.path` returned by creation. Otherwise check `data.reason` or `data.issues` and preserve local changes. For source only, omit `--prepare`. In that case `data.ready` covers just the requested sources.
 
 ### Check pnpm workspace links
 
