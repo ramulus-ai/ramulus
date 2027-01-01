@@ -20,6 +20,7 @@ import { ComputerHandoffState, ComputerSessionState } from "./computer.ts";
 import { RoutingSource } from "./library-ops.ts";
 import {
   CarriedContextBundle,
+  EffortDelivery,
   ExecutorId,
   ExecutorSwitchMeta,
   ForkFallbackReason,
@@ -90,6 +91,7 @@ export const Turn = z.object({
   /** Executor that ran this turn (preserved across mid-conversation executor switches). */
   executor: ExecutorId.nullable().optional(),
   runtimeModel: RuntimeModel.optional(),
+  effortDelivery: EffortDelivery.optional(),
   /** Model configured/reported for this turn. */
   model: z.string().nullable().optional(),
   /** Native turn identifier captured from the runtime (e.g. Codex `turn.id`, Claude `assistant.uuid`). */

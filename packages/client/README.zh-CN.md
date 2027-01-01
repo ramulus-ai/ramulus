@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+通过 `readSkillMarketPage` 从当前主 Host 读取技能市场。该方法优先使用 `librarySkillsMarketPage`，同一次请求也可接收旧版 Host 的数组响应。仅实现 `librarySkillsMarket` 的客户端仍可使用。按 `nextPage` 继续加载，直到其为 `null`。若收到 `offline` 标记，可重试当前页。
+
 检查器复用会话斜杠命令目录，在收到技能使用记录时刷新 Agent 上下文。可选的 `agentSkill` 读取操作会路由到该 Agent 所属主机，按需获取已采纳的指南。
 
 [插件客户端](src/plugin-client.ts)在分发渠道允许时请求 `extensions=1`。从当前安装投影读取标签页、主题和模型提供商信息，缺少对应字段时视为不可用。
@@ -402,7 +404,7 @@ Changes 以 `HostState.changesByWorkspace` 投影。Host 存储按 Workspace 去
 
 事件流中断后，存储从最后应用的持久化事件恢复。错过的实时增量可能使某个条目暂时落后，直到收到完整条目更新；Host 会在回合期间定期刷盘增长中的条目，并在回合完成时持久化最终状态。若 Host 拒绝游标（`410`）或上报了新的 `x-ramulus-instance-id`，存储会拉取全新快照并重新加载活跃会话。Companion 消息恢复会保留已加载的历史窗口，并限制每个 Host 最多立即恢复三个被观察会话；其他 Companion 会话在再次被观察时重新校验。已提交的发送回执会完结其发件箱条目；未知结果则保留原始命令 ID 以便回执恢复。
 
-手机会话列表通过 `HostStore.restoreCachedCompanionDraft` 读取当前 Host、数据纪元和授权范围内的本地草稿预览。读取沿用对话缓存的失效规则，不加载聊天记录，也不发送已读回执。
+伙伴列表通过 `HostStore.restoreCachedCompanionDraft` 读取当前 Host、数据纪元和授权范围内的本地草稿预览。读取沿用对话缓存的失效规则，不加载聊天记录，也不发送已读回执。编辑或清空本地草稿会立即更新订阅视图，对应的 Promise 在缓存操作结束后完成。
 
 Companion 详情订阅跟踪每个 Companion 的消息、触发器运行、通知与缓存记忆。单个 Companion 的变化不会影响同一 Host 上其他 Companion 的作用域投影。树订阅者还会收到共享默认配置，以及图视图和权限视图所需的记录。
 

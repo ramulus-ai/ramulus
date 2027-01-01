@@ -166,6 +166,21 @@ describe("composer memory model", () => {
     });
   });
 
+  it("retains the same model's effort without a level list and never copies it to an unknown target", () => {
+    const nextModel = { ...LUNA, efforts: [], defaultEffort: null };
+    const selection = {
+      prefs: defaultComposerMemoryPrefs(),
+      exec: codex,
+      nextModel,
+      currentModelId: LUNA.id,
+      currentEffort: "max",
+      currentFast: false,
+    };
+    expect(resolveModelSwitchTier(selection).effort).toBe("max");
+    expect(resolveModelSwitchTier({ ...selection, currentModelId: CODEX_STD.id }).effort).toBeNull();
+    expect(resolveModelSwitchTier({ ...selection, nextModel: { ...nextModel, effortsKnown: true } }).effort).toBeNull();
+  });
+
   it("matches executors seamlessly across local and remote Hosts via rawExecutorKey without clobbering memory on degradation", () => {
     let prefs = defaultComposerMemoryPrefs();
     prefs = recordModelChoice(prefs, {

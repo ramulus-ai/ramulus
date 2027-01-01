@@ -292,6 +292,7 @@ it("applies Pi model headers, chat compatibility and model overrides without fal
   expect(response.text).toBe("done");
   expect(body).toMatchObject({ model: "chat", max_tokens: 256 });
   expect(body).not.toHaveProperty("reasoning_effort");
+  expect(response.effortDelivery).toEqual({ requested: "high", sent: null });
   expect(body).not.toHaveProperty("stream_options");
   expect(Object.fromEntries(headers ?? [])).toMatchObject({
     "x-shared": "shared",
@@ -300,6 +301,43 @@ it("applies Pi model headers, chat compatibility and model overrides without fal
   });
   await file(agentDir, "settings.json", { defaultProvider: "gateway", defaultModel: "excluded" });
   await expect(runScript({ agentDir }, "return 1")).rejects.toThrow(/no supported route/);
+});
+
+it("sends Max over Pi for an explicit Max mapping and records the actual wire value", async () => {
+  await file(agentDir, "models.json", {
+    providers: {
+      gateway: {
+        api: "openai-completions",
+        baseUrl: "https://fixture.invalid/v1",
+        apiKey: "$DEMO_KEY",
+        models: [{ id: "chat", reasoning: true, thinkingLevelMap: { max: "max" } }],
+      },
+    },
+  });
+  const [provider] = await resolvePiProviders({ agentDir }, { DEMO_KEY: "sample" }, []);
+  const chat = provider?.modelRoutes?.get("chat");
+  if (!chat) throw Error("Missing model");
+  let sent: string | undefined;
+  const result = await streamProviderTurn({
+    provider: chat,
+    model: "chat",
+    effort: "max",
+    systemPrompt: "",
+    messages: [{ role: "user", text: "Hi", timestamp: 0 }],
+    tools: [],
+    signal: new AbortController().signal,
+    onTextDelta() {},
+    onReasoningDelta() {},
+    maxRetries: 0,
+    fetch: async (_, init) => {
+      sent = JSON.parse(String(init?.body)).reasoning_effort;
+      return new Response('data: {"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n', {
+        headers: { "content-type": "text/event-stream" },
+      });
+    },
+  });
+  expect(sent).toBe("max");
+  expect(result.effortDelivery).toEqual({ requested: "max", sent: "max" });
 });
 
 it("streams Responses requests through Pi and replays Code Mode results and opaque reasoning only on the matching route", async () => {

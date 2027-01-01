@@ -1195,6 +1195,10 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
   const api = useShell();
   const t = useT();
   const mobileReturnTab = useUi((s) => s.mobileReturnTab);
+  const marketOrigin = useUi((s) => (dest.id === "library" ? s.marketReturnCompanionId : null));
+  const returnName = useHostTree((s) =>
+    marketOrigin ? (s.allCompanions ?? s.companions).find((c) => c.companionId === marketOrigin)?.name : null,
+  );
   const updateAttention = useUpdateAttention();
   const otherAttention = useHostTree((s) =>
     s.agents.some((a) => !a.archived && a.attention !== null && (!activeKey || activeKey !== agentKey(a.id))),
@@ -1216,7 +1220,13 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
     <button
       type="button"
       className={conversation ? "mob-ibtn mob-back" : "mob-ibtn glass mob-back"}
-      aria-label={isFromMore ? t("mobile.backToMore") : t("mobile.back")}
+      aria-label={
+        returnName
+          ? t("companion.cfg.returnTo", { name: returnName })
+          : isFromMore
+            ? t("mobile.backToMore")
+            : t("mobile.back")
+      }
       aria-description={updateAttention ? t("updater.ready") : undefined}
       onClick={goBack}
     >

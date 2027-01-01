@@ -13,6 +13,7 @@ import {
   type ReviewTarget,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
+import { sessionConfig } from "./application/agents/configuration.ts";
 import { resolveInstructionDelivery } from "./application/agents/context-detail.ts";
 import { resolveExecutionWithRouting } from "./application/agents/execution-defaults.ts";
 import type { Executors } from "./application/agents/executors.ts";
@@ -330,6 +331,56 @@ describe("Host agent wiring parity regressions", () => {
     await until(() => host.repo.agent(agentId)?.state === "idle");
   });
 
+  it.each(["codex", "pi"])(
+    "keeps %s requested, negotiated and native efforts separate across a live edit",
+    async (executor) => {
+      const adapter = createControlledAdapter(executor, fullCaps);
+      const open = adapter.start;
+      adapter.start = async (options) => {
+        const session = await open(options);
+        session.effortSetting = () => ({ sent: "low" });
+        if (executor === "codex") session.updateTurnEffort = async () => ({ sent: "high" });
+        else session.updateSessionEffort = async () => ({ sent: "high", reported: "medium" });
+        return session;
+      };
+      const { host, cmd, workspaceId } = await setupHost([adapter]);
+      const initial = { model: "model-a", effort: "low", permissionMode: "ask" as const };
+      const created = await cmd("agent.create", {
+        workspaceId,
+        executor,
+        ...initial,
+        parentId: null,
+        text: "Start",
+        mentions: [],
+      });
+      const agentId = created.result?.agentId ?? "";
+      const session = await adapter.waitForSend(1);
+      const native = { model: "model-a", effort: "low" };
+      if (executor === "codex") session.emit({ type: "turn.nativeAnchor", nativeTurnId: "one", runtimeModel: native });
+      await until(() =>
+        executor === "codex"
+          ? host.repo.latestTurn(agentId)?.nativeTurnId === "one"
+          : !!host.repo.latestTurn(agentId)?.effortDelivery,
+      );
+      const receipt = await cmd("agent.configure", { agentId, ...initial, effort: "max" });
+      expect(receipt.result).toEqual({
+        effortEffect: "adjusted",
+        sentEffort: "high",
+        ...(executor === "pi" ? { reportedEffort: "medium" } : {}),
+      });
+      session.emit({ type: "turn.done", status: "completed", message: null });
+      await until(() => host.repo.agent(agentId)?.state === "idle");
+      const config = sessionConfig(host.repo, host.repo.agent(agentId)!, false);
+      expect(config.stored.effort).toBe("max");
+      expect(config.observedTurn?.model).toEqual(executor === "codex" ? native : null);
+      expect(config.observedTurn?.effortDelivery).toEqual({
+        requested: "low",
+        sent: "low",
+        update: { requested: "max", sent: "high", ...(executor === "pi" ? { reported: "medium" } : {}) },
+      });
+    },
+  );
+
   it("serializes live session writes and reuses the last confirmed selection without a native turn ID", async () => {
     const adapter = createControlledAdapter("pi", fullCaps);
     const { host, cmd, workspaceId } = await setupHost([adapter]);
@@ -352,6 +403,7 @@ describe("Host agent wiring parity regressions", () => {
     session.updateSessionEffort = async (effort, previous) => {
       writes.push([previous.effort, effort]);
       await gate;
+      session.effortSetting = () => ({ sent: effort, reported: effort });
       return true;
     };
     const change = (effort: string) => cmd("agent.configure", { agentId, ...initial, effort });
@@ -362,7 +414,11 @@ describe("Host agent wiring parity regressions", () => {
     expect(writes).toEqual([["low", "high"]]);
     release();
     expect((await first).result?.effortEffect).toBe("applied");
-    expect((await second).result?.effortEffect).toBe("applied");
+    expect((await second).result).toMatchObject({
+      effortEffect: "applied",
+      sentEffort: "medium",
+      reportedEffort: "medium",
+    });
     expect(writes).toEqual([
       ["low", "high"],
       ["high", "medium"],

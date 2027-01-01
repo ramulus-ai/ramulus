@@ -216,11 +216,21 @@ describe("Companion Mode Ramulbot parity UI utilities", () => {
     expect(companionCapsuleMotionTs).toContain("translate3d(");
     expect(companionCapsuleMotionTs).not.toContain("borderRadius:");
 
-    // 4. Narrow-pane message actions stay borderless and in-flow (never position: absolute floating pill over next content)
-    expect(companionStreamCss).not.toMatch(
-      /\.companion-msg-side-tools,\s*\.companion-msg-side-meta\s*\{[^}]*position:\s*absolute;/,
+    // In a narrow pane the actions leave the flow. A keyboard user can
+    // still tab to the menu without a strip of buttons beside each row.
+    expect(companionStreamCss).toContain("container: message-tools / inline-size");
+    expect(companionStreamCss).toMatch(
+      /@container pane \(max-width: 680px\)\s*\{\s*\.companion-msg-row\s*\{\s*gap: 0;\s*\}\s*\.companion-msg-tools,\s*\.companion-msg-actions\s*\{\s*display: contents;/,
     );
-    expect(companionStreamCss).toContain("@container pane (max-width: 540px)");
+    expect(companionStreamCss).toMatch(
+      /\.companion-msg-actions > :not\(\.companion-msg-more\),[^{}]+\{\s*display: none;/,
+    );
+    expect(companionStreamCss).toMatch(
+      /\.companion-msg-more\s*\{[^}]*:not\(:focus-visible\)\s*\{[^}]*pointer-events: none;/,
+    );
+    expect(companionStreamCss).toContain("--message-action-size: 44px");
+    expect(companionStreamTsx).not.toContain("companion-msg-touch-meta");
+    expect(companionStreamTsx).toContain('className="companion-msg-tools">{sending}');
   });
 
   it("keeps the compact draft marker exclusive to Workbench", () => {

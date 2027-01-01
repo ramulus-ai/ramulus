@@ -23,7 +23,8 @@ import { Stage } from "../shell/Stage.tsx";
 import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
-import { type MenuItem, OverlayProvider, type Overlays } from "../ui/overlays.tsx";
+import { type MenuItem, OverlayLayer, OverlayProvider, type Overlays, useOverlays } from "../ui/overlays.tsx";
+import { LONG_PRESS_MS } from "../ui/single-touch.ts";
 import { normalizeDeepLink } from "../Workbench.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
 import { CompanionList } from "./CompanionList.tsx";
@@ -111,6 +112,24 @@ async function setup(tier: FormTier = "wide", locale: "en" | "zh-CN" = "en") {
     mount: (child: ReactNode) => render(child, { wrapper: Wrapper }),
   };
 }
+
+it("returns from Market to the original Companion on mobile and forgets the origin on other visits", async () => {
+  const { api, ui } = await setup("mobile");
+  const browse = () => {
+    ui.getState().set(() => ({ marketReturnCompanionId: other, filter: { "library:sec": "market" } }));
+    api.go("library");
+  };
+  browse();
+  expect(api.goBackMobile()).toBe(true);
+  expect(ui.getState().dest).toBe("companion");
+  expect(api.activeKey()).toBe("companion-capabilities:companion-owl");
+  expect(ui.getState().marketReturnCompanionId).toBeNull();
+  browse();
+  ui.getState().set(() => ({ filter: { "library:sec": "skills" } }));
+  expect(ui.getState().marketReturnCompanionId).toBeNull();
+  expect(api.goBackMobile()).toBe(true);
+  expect(ui.getState().mobileView).toBe("hub");
+});
 
 it("reuses a fresh delegation list between panels but rechecks on explicit refresh", async () => {
   const { client, mount, host } = await setup("mobile");
@@ -619,18 +638,29 @@ it("reads the 41st turn directly, refreshes its trace, and recovers from an unav
   expect(list).toHaveBeenCalledOnce();
 });
 
-it("exposes plain replies to keyboard activation and returns focus on Escape", async () => {
-  const { api, client, mount } = await setup("medium-sheet");
+async function messageActions(
+  role: "user" | "companion" = "companion",
+  {
+    fileOnly,
+    text = "Keyboard reply\n\nSecond paragraph with [a link](https://example.org).",
+  }: {
+    fileOnly?: boolean;
+    text?: string;
+  } = {},
+) {
+  const { api, client, mount, menu } = await setup("medium-sheet");
   mockTranscriptSize();
+  const file = fileOnly && (await client.messages(owner)).messages.flatMap((m) => m.artifacts)[0];
   const message = CompanionPublicMessage.parse({
     messageId: "plain",
     seq: 1,
     companionId: owner,
     hostId: "local",
     turnId: "older",
-    role: "companion",
+    role,
     intent: "answer",
-    text: "Keyboard reply",
+    text: fileOnly ? "" : text,
+    artifacts: file ? [{ ...file, messageId: "plain", name: "notes.txt", mime: "text/plain" }] : [],
     sourceKind: "chat",
     sourceLabel: null,
     matterId: null,
@@ -644,25 +674,151 @@ it("exposes plain replies to keyboard activation and returns focus on Escape", a
     newestSeq: 1,
   });
   const copy = vi.spyOn(navigator.clipboard, "writeText").mockResolvedValue();
-  const ctx = mount(<CompanionTalkView />);
+  function Conversation() {
+    const overlays = useOverlays();
+    menu.mockImplementation(overlays.menu);
+    return (
+      <>
+        <CompanionTalkView />
+        <OverlayLayer />
+      </>
+    );
+  }
+  const ctx = mount(<Conversation />);
   const toggle = await screen.findByRole("button", { name: "Message actions" });
-  const controls = document.getElementById(toggle.getAttribute("aria-controls")!)!;
+  const row = toggle.closest("article")!;
+  return { api, menu, message, copy, ctx, toggle, row };
+}
+
+it("keeps direct reply actions keyboard accessible and restores focus after the actions menu", async () => {
+  const { api, copy, message, ctx, row, toggle } = await messageActions();
+  const actions = within(row);
+  const copyButton = actions.getByRole("button", { name: "Copy" });
+  expect(copyButton.tabIndex).toBe(0);
+  fireEvent.click(copyButton, { detail: 0 });
+  expect(copy).toHaveBeenCalledWith(message.text);
+  fireEvent.click(actions.getByRole("button", { name: "Quote reply" }), { detail: 0 });
+  expect(ctx.container.querySelector(".companion-quote-bar")?.textContent).toContain("Keyboard reply");
+
   expect(toggle.tabIndex).toBe(0);
-  expect(controls.hidden).toBe(true);
+  expect(toggle.getAttribute("aria-haspopup")).toBe("menu");
   toggle.focus();
   fireEvent.click(toggle, { detail: 0 });
-  expect(toggle.getAttribute("aria-expanded")).toBe("true");
-  const actions = within(controls);
-  const copyButton = actions.getByRole("button", { name: "Copy" });
-  copyButton.focus();
-  fireEvent.click(copyButton);
-  expect(copy).toHaveBeenCalledWith(message.text);
-  fireEvent.keyDown(copyButton, { key: "Escape" });
+  const popup = await screen.findByRole("menu");
+  fireEvent.keyDown(popup, { key: "Escape" });
   expect(document.activeElement).toBe(toggle);
-  expect(controls.hidden).toBe(true);
+  expect(screen.queryByRole("menu")).toBeNull();
   fireEvent.click(toggle, { detail: 0 });
-  fireEvent.click(actions.getByRole("button", { name: "Quote reply" }));
-  expect(ctx.container.querySelector(".companion-quote-bar")?.textContent).toContain(message.text);
-  fireEvent.click(actions.getByRole("button", { name: "View activity log" }));
+  fireEvent.click(await screen.findByRole("menuitem", { name: "View activity log" }));
   expect(api.activeKey()).toBe(companionTurnKey(owner, "older"));
+});
+
+it.each(["companion", "user"] as const)(
+  "opens one %s menu on hold, and selects the pressed paragraph",
+  async (role) => {
+    const { row, menu } = await messageActions(role);
+    const paragraph = row.querySelector("a")!.closest(".md-block")!;
+    const point = { pointerType: "touch", isPrimary: true, pointerId: 37, clientX: 31, clientY: 65 };
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerDown(paragraph, point);
+      act(() => {
+        vi.advanceTimersByTime(LONG_PRESS_MS - 1);
+      });
+      expect(menu).not.toHaveBeenCalled();
+      act(() => {
+        vi.advanceTimersByTime(1);
+      });
+      expect(menu).toHaveBeenCalledOnce();
+      const native = new PointerEvent("contextmenu", { ...point, bubbles: true, cancelable: true });
+      expect(fireEvent(paragraph, native)).toBe(false);
+      fireEvent.pointerUp(paragraph, point);
+      expect(fireEvent.click(paragraph, { detail: 1 })).toBe(false);
+      expect(menu).toHaveBeenCalledOnce();
+      const popup = within(screen.getByRole("menu"));
+      expect(popup.getByRole("menuitem", { name: "Quote reply" })).toBeTruthy();
+      expect(popup.getByRole("menuitem", { name: "Copy" })).toBeTruthy();
+      fireEvent.click(popup.getByRole("menuitem", { name: "Select text" }));
+      expect(window.getSelection()?.toString().trim()).toBe("Second paragraph with a link.");
+    } finally {
+      window.getSelection()?.removeAllRanges();
+      vi.useRealTimers();
+    }
+  },
+);
+
+it("copies the visible reply without its quote header or unresolved web citations", async () => {
+  const { row, copy } = await messageActions("companion", {
+    text: "> [reply:previous|You] Earlier question\n\nAnswer.\uE200cite\uE202turn0search2\uE201",
+  });
+  const rightClick = new PointerEvent("contextmenu", {
+    pointerType: "mouse",
+    button: 2,
+    bubbles: true,
+    cancelable: true,
+  });
+  expect(fireEvent(row.querySelector(".companion-msg-bubble")!, rightClick)).toBe(false);
+  fireEvent.click(await screen.findByRole("menuitem", { name: "Copy" }));
+  expect(copy).toHaveBeenCalledWith("Answer.");
+});
+
+it("quotes a file-only message from its attachment menu without opening a preview", async () => {
+  const { row, menu, ctx } = await messageActions("user", { fileOnly: true });
+  const attachment = within(row).getByRole("button", { name: /Preview.*notes\.txt/ });
+  const point = { pointerType: "touch", isPrimary: true, pointerId: 7, clientX: 60, clientY: 80 };
+  vi.useFakeTimers();
+  try {
+    fireEvent.pointerDown(attachment, point);
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS);
+    });
+    fireEvent.pointerUp(attachment, point);
+    expect(fireEvent.click(attachment, { detail: 1 })).toBe(false);
+    expect(menu).toHaveBeenCalledOnce();
+    const popup = within(screen.getByRole("menu"));
+    expect(popup.getByRole("menuitem", { name: /Preview/ })).toBeTruthy();
+    fireEvent.click(popup.getByRole("menuitem", { name: "Quote reply" }));
+    expect(ctx.container.querySelector(".companion-quote-bar")?.textContent).toContain("notes.txt");
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("leaves short taps, scrolling, cancellation, links and existing text selections alone", async () => {
+  const { row, menu } = await messageActions();
+  const link = row.querySelector("a")!;
+  const paragraph = link.closest(".md-block")!;
+  const point = { pointerType: "touch", isPrimary: true, pointerId: 11, clientX: 25, clientY: 70 };
+  vi.useFakeTimers();
+  const waitForHold = () =>
+    act(() => {
+      vi.advanceTimersByTime(LONG_PRESS_MS + 50);
+    });
+  try {
+    fireEvent.pointerDown(paragraph, point);
+    fireEvent.pointerUp(paragraph, point);
+    waitForHold();
+    fireEvent.pointerDown(paragraph, point);
+    fireEvent.pointerMove(paragraph, { ...point, clientY: 90 });
+    waitForHold();
+    fireEvent.pointerDown(paragraph, point);
+    fireEvent.scroll(row);
+    waitForHold();
+    fireEvent.pointerDown(paragraph, point);
+    fireEvent.pointerCancel(paragraph, point);
+    waitForHold();
+    fireEvent.pointerDown(link, point);
+    waitForHold();
+    fireEvent.pointerUp(link, point);
+    const range = document.createRange();
+    range.selectNodeContents(paragraph);
+    window.getSelection()?.addRange(range);
+    fireEvent.pointerDown(paragraph, point);
+    waitForHold();
+    expect(menu).not.toHaveBeenCalled();
+    expect(window.getSelection()?.toString()).toContain("Second paragraph");
+  } finally {
+    window.getSelection()?.removeAllRanges();
+    vi.useRealTimers();
+  }
 });

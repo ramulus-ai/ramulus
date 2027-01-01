@@ -7,6 +7,7 @@ import {
   companionTalkKey,
   companionViewOfTabKey,
   isCompanionViewTabKey,
+  openCompanionViewTab,
 } from "../companion/keys.ts";
 import { runCommand } from "../host.tsx";
 import type { T } from "../i18n.tsx";
@@ -1581,6 +1582,13 @@ export function createShellApi(o: {
         if (ev.defaultPrevented) return true;
       }
       if (s.mobileView !== "detail") return false;
+      if (s.dest === "library" && s.marketReturnCompanionId) {
+        const { allCompanions, companions } = api.host.getState();
+        if ((allCompanions ?? companions).some((c) => c.companionId === s.marketReturnCompanionId)) {
+          openCompanionViewTab(api, "capabilities", { companionId: s.marketReturnCompanionId, beside: false });
+          return true;
+        }
+      }
       const returnTab = s.mobileReturnTab ?? mobileTabForDest(s.dest);
       s.set(() => ({
         mobileView: "hub",

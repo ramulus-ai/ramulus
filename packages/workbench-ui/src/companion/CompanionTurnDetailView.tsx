@@ -15,6 +15,7 @@ import { Disclosure } from "../ui/Disclosure.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { agentKey, diffKey, graphKey } from "../workbench/keys.ts";
 import { openWorkspaceFile, openWorkspaceFileLink, toWorkspaceCandidates } from "../workbench/model/file-navigation.ts";
+import { effortSummary } from "../workbench/model/picker-labels.ts";
 import { formatImageBytes } from "../workbench/rich/image-format.ts";
 import { copyRichMarkdown } from "../workbench/rich-copy.ts";
 import { type ThreadActions, type ThreadMeta, ThreadView } from "../workbench/Thread.tsx";
@@ -42,6 +43,7 @@ import {
   useCompanionTurnTrace,
 } from "./use-companion.ts";
 
+const TRACE_FILTERS = ["all", "thinking", "tools", "replies", "errors"] as const;
 const EMPTY_FRESH_IDS = new Set<string>();
 const EMPTY_THREAD_META: ThreadMeta = {
   unresolvedTurnId: null,
@@ -139,6 +141,7 @@ export function CompanionTurnDetailView(
   const [searchText, setSearchText] = useState("");
   const query = useDeferredValue(searchText.trim().toLowerCase());
   const searchRef = useRef<HTMLInputElement>(null);
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const [showRaw, setShowRaw] = useState(false);
   const [actionBusy, setActionBusy] = useState<"stop" | "retry" | "check" | null>(null);
   const [previewArtifact, setPreviewArtifact] = useState<CompanionArtifact | null>(null);
@@ -358,23 +361,48 @@ export function CompanionTurnDetailView(
         {t(query || (!showRaw && filterKind !== "all") ? "companion.search.noMatches" : "companion.turn.noTrace")}
       </div>
     );
-  const model = turn?.runtimeModel
-    ? [turn.runtimeModel.model, turn.runtimeModel.effort].filter(Boolean).join(" · ")
-    : t("model.unknown");
+  const model =
+    [
+      turn?.runtimeModel?.model ?? (turn?.effortDelivery ? turn.model : null),
+      effortSummary(t, null, turn?.effortDelivery, turn?.runtimeModel).text,
+    ]
+      .filter(Boolean)
+      .join(" · ") || t("model.unknown");
 
   return (
     <div className="companion-turn-detail">
-      <header className="companion-turn-bar">
-        <div className="companion-turn-bar-main">
-          {turn ? (
-            <span className={`companion-turn-status-pill is-${statusTone}`}>
-              <span className="companion-turn-status-dot" aria-hidden="true" />
-              <span>{t(turnStatusKey(turn.status))}</span>
-            </span>
-          ) : (
-            <span>{t("companion.turn.trace")}</span>
-          )}
-          <div className="companion-turn-inline-meta">
+      <header className="companion-turn-summary">
+        <div className="companion-turn-bar">
+          <div className="companion-turn-bar-main">
+            {turn ? (
+              <span className={`companion-turn-status-pill is-${statusTone}`}>
+                <span className="companion-turn-status-dot" aria-hidden="true" />
+                <span>{t(turnStatusKey(turn.status))}</span>
+              </span>
+            ) : (
+              <span>{t("companion.turn.trace")}</span>
+            )}
+            {turn && (
+              <CompanionTurnDurationChip
+                isLive={isLive}
+                startedAt={turn.startedAt ?? null}
+                queuedAt={turn.queuedAt}
+                endedAt={turn.endedAt ?? null}
+              />
+            )}
+
+            <button
+              type="button"
+              className="ibtn sm companion-turn-details-toggle"
+              aria-label={t("companion.failure.technicalDetail")}
+              data-tip={t("companion.failure.technicalDetail")}
+              aria-expanded={detailsOpen}
+              onClick={() => setDetailsOpen((open) => !open)}
+            >
+              <Icon name="info" cls="sm" />
+            </button>
+          </div>
+          <div className="companion-turn-inline-meta" data-open={detailsOpen}>
             {turn?.executor ? (
               <span className="companion-turn-chip mono" title={[turn.executor, model].filter(Boolean).join(" · ")}>
                 {turn.executor}
@@ -384,14 +412,6 @@ export function CompanionTurnDetailView(
             {toolCount > 0 ? (
               <span className="companion-turn-chip num">{t("companion.exec.tools", { n: toolCount })}</span>
             ) : null}
-            {turn && (
-              <CompanionTurnDurationChip
-                isLive={isLive}
-                startedAt={turn.startedAt ?? null}
-                queuedAt={turn.queuedAt}
-                endedAt={turn.endedAt ?? null}
-              />
-            )}
             {normalized.usage ? (
               <span
                 className="companion-turn-chip num"
@@ -404,73 +424,74 @@ export function CompanionTurnDetailView(
                 {formatTokenCount(normalized.usage.inputTokens)} → {formatTokenCount(normalized.usage.outputTokens)}
               </span>
             ) : null}
+            <button
+              type="button"
+              className="btn xs ghost mono"
+              data-tip={t("common.copy")}
+              aria-label={`${t("common.copy")} ${turnId}`}
+              onClick={() => copy(turnId)}
+            >
+              <span>#{turnId.slice(-6)}</span>
+              <Icon name="copy" cls="xs" />
+            </button>
           </div>
-        </div>
 
-        <div className="companion-turn-hero-acts">
-          {isLive ? (
-            <button type="button" className="btn xs danger" disabled={actionBusy !== null} onClick={handleStop}>
-              {actionBusy === "stop" ? <span className="spin" /> : <Icon name="x" cls="xs" />}
-              <span>{t("companion.turn.stop")}</span>
-            </button>
-          ) : null}
-          {turn?.status === "cancelled" && !failureView?.canRetry ? (
-            <button type="button" className="btn xs" disabled={actionBusy !== null} onClick={handleRetry}>
-              <Icon name="reload" cls="xs" />
-              {t("common.retry")}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="btn xs ghost"
-            onClick={() => openCompanionViewTab(api, "talk", { companionId })}
-          >
-            <Icon name="comment" cls="xs" />
-            <span>{t("companion.view.talk")}</span>
-          </button>
-          <button
-            type="button"
-            className="btn xs ghost mono"
-            data-tip={t("common.copy")}
-            aria-label={`${t("common.copy")} ${turnId}`}
-            onClick={() => copy(turnId)}
-          >
-            <span>#{turnId.slice(-6)}</span>
-            <Icon name="copy" cls="xs" />
-          </button>
-          {onClose ? (
-            <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={onClose}>
-              <Icon name="x" cls="xs" />
-            </button>
-          ) : null}
-        </div>
-      </header>
-
-      <CompanionTurnSilentHeartbeatNotice running={turn?.status === "running"} lastBeatAt={lastBeatAt} />
-
-      {turnArtifacts.length > 0 ? (
-        <section className="companion-turn-artifacts-card" aria-label={t("companion.panel.artifacts")}>
-          <div className="companion-turn-plan-head">
-            <Icon name="file" cls="xs" />
-            <b>{t("companion.panel.artifacts")}</b>
-            <span className="num dim">{turnArtifacts.length}</span>
-          </div>
-          <div className="companion-turn-artifacts-grid">
-            {turnArtifacts.map((art) => (
-              <button
-                key={art.artifactId}
-                type="button"
-                className="companion-turn-art-chip"
-                onClick={() => setPreviewArtifact(art)}
-              >
-                <Icon name={companionArtifactIcon(classifyCompanionArtifactPreview(art))} cls="xs" />
-                <span className="ell">{art.name}</span>
-                <span className="num dim">{formatImageBytes(art.sizeBytes)}</span>
+          <div className="companion-turn-hero-acts">
+            {isLive ? (
+              <button type="button" className="btn xs danger" disabled={actionBusy !== null} onClick={handleStop}>
+                {actionBusy === "stop" ? <span className="spin" /> : <Icon name="x" cls="xs" />}
+                <span>{t("companion.turn.stop")}</span>
               </button>
-            ))}
+            ) : null}
+            {turn?.status === "cancelled" && !failureView?.canRetry ? (
+              <button type="button" className="btn xs" disabled={actionBusy !== null} onClick={handleRetry}>
+                <Icon name="reload" cls="xs" />
+                {t("common.retry")}
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn xs ghost companion-turn-talk"
+              aria-label={t("companion.view.talk")}
+              data-tip={t("companion.view.talk")}
+              onClick={() => openCompanionViewTab(api, "talk", { companionId })}
+            >
+              <Icon name="comment" cls="xs" />
+              <span>{t("companion.view.talk")}</span>
+            </button>
+            {onClose ? (
+              <button type="button" className="ibtn sm" aria-label={t("common.close")} onClick={onClose}>
+                <Icon name="x" cls="xs" />
+              </button>
+            ) : null}
           </div>
-        </section>
-      ) : null}
+        </div>
+
+        {turnArtifacts.length > 0 ? (
+          <section className="companion-turn-artifacts-card" aria-label={t("companion.panel.artifacts")}>
+            <div className="companion-turn-plan-head">
+              <Icon name="file" cls="xs" />
+              <b>{t("companion.panel.artifacts")}</b>
+              <span className="num dim">{turnArtifacts.length}</span>
+            </div>
+            <div className="companion-turn-artifacts-grid">
+              {turnArtifacts.map((art) => (
+                <button
+                  key={art.artifactId}
+                  type="button"
+                  className="companion-turn-art-chip"
+                  onClick={() => setPreviewArtifact(art)}
+                >
+                  <Icon name={companionArtifactIcon(classifyCompanionArtifactPreview(art))} cls="xs" />
+                  <span className="ell">{art.name}</span>
+                  <span className="num dim">{formatImageBytes(art.sizeBytes)}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+        ) : null}
+      </header>
+      <CompanionTurnSilentHeartbeatNotice running={turn?.status === "running"} lastBeatAt={lastBeatAt} />
 
       {turn?.silenceReason ? (
         <div className="notice" role="status">
@@ -525,27 +546,40 @@ export function CompanionTurnDetailView(
 
       <div className="companion-trace-filter-bar">
         {!showRaw ? (
-          <fieldset className="seg" aria-label={t("companion.turn.trace")}>
-            {(
-              [
-                { id: "all", count: effectiveCounts.all },
-                { id: "thinking", count: effectiveCounts.thinking },
-                { id: "tools", count: effectiveCounts.tools },
-                { id: "replies", count: effectiveCounts.replies },
-                { id: "errors", count: effectiveCounts.errors },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                aria-pressed={filterKind === tab.id}
-                onClick={() => setFilterKind(tab.id)}
-              >
-                <span>{t(`companion.turn.filter.${tab.id}`)}</span>
-                {tab.count > 0 ? <span className="companion-seg-count num">{tab.count}</span> : null}
-              </button>
-            ))}
-          </fieldset>
+          <>
+            <button
+              type="button"
+              className="btn xs companion-trace-filter-menu"
+              aria-label={`${t("dest.filter")} · ${t(`companion.turn.filter.${filterKind}`)}`}
+              aria-haspopup="menu"
+              onClick={(event) =>
+                api.overlays.menu(
+                  event.currentTarget,
+                  TRACE_FILTERS.map((id) => ({
+                    label: t(`companion.turn.filter.${id}`),
+                    r: effectiveCounts[id].toLocaleString(locale),
+                    checked: filterKind === id,
+                    run: () => setFilterKind(id),
+                  })),
+                  { align: "start", toggle: true, dismissOnAnchorScroll: true },
+                )
+              }
+            >
+              <span className="ell">{t(`companion.turn.filter.${filterKind}`)}</span>
+              <span className="num dim">{effectiveCounts[filterKind].toLocaleString(locale)}</span>
+              <Icon name="chev" cls="xs" />
+            </button>
+            <fieldset className="seg" aria-label={t("companion.turn.trace")}>
+              {TRACE_FILTERS.map((id) => (
+                <button key={id} type="button" aria-pressed={filterKind === id} onClick={() => setFilterKind(id)}>
+                  <span>{t(`companion.turn.filter.${id}`)}</span>
+                  {effectiveCounts[id] > 0 ? (
+                    <span className="companion-seg-count num">{effectiveCounts[id]}</span>
+                  ) : null}
+                </button>
+              ))}
+            </fieldset>
+          </>
         ) : (
           <span className="companion-raw-badge num">
             {t("companion.turn.rawEvents")} · {mergedEntries.length}
@@ -585,11 +619,14 @@ export function CompanionTurnDetailView(
           </div>
           <button
             type="button"
-            className={`btn xs${showRaw ? " primary" : " ghost"}`}
+            aria-label={t("companion.turn.rawEvents")}
+            data-tip={t("companion.turn.rawEvents")}
+            className={`btn xs companion-trace-raw-toggle${showRaw ? " primary" : " ghost"}`}
             aria-pressed={showRaw}
             onClick={() => setShowRaw((v) => !v)}
           >
-            {t("companion.turn.rawEvents")}
+            <Icon name="code" cls="sm" />
+            <span>{t("companion.turn.rawEvents")}</span>
           </button>
           <button
             type="button"

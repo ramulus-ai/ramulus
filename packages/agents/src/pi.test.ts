@@ -39,6 +39,45 @@ const withoutPiFastExtension = (args: string[]) => {
 };
 
 describe("pi adapter", () => {
+  it("never borrows tiers from a different gateway route or a bare model", () => {
+    const group = { provider: "magpie", id: "auto/m" };
+    expect(resolvePiModelChoice("auto/m", [{ provider: "direct", id: "m" }])).toBeNull();
+    expect(resolvePiModelChoice("m", [group])).toBeNull();
+    expect(resolvePiModelChoice("auto/m", [group])?.modelId).toBe("auto/m");
+    expect(piWireThinkingLevel("max", [])).toBeNull();
+    expect(piWireThinkingLevel("max", null)).toBe("max");
+  });
+
+  it.each([
+    [{}, "", "high"],
+    [{ xhigh: "xhigh" }, "", "xhigh"],
+    [{ max: "max" }, "", "max"],
+    [{ max: "max" }, "medium", "max"],
+  ] as const)("reports Pi's setting and any different readback for %j %s", async (map, echo, sent) => {
+    const fx = fixtureEnv("pi", "fake-pi.mjs", {
+      FAKE_PI_THINKING_MAP: JSON.stringify(map),
+      FAKE_PI_ECHO_LEVEL: echo,
+    });
+    tempDirs.push(fx.dir);
+    const initial = { model: "prov/m1", effort: "max" };
+    const session = await createPiAdapter({ env: fx.env }).resume(
+      { executor: "pi", nativeId: "pi-sess-1" },
+      startOptions(fx.dir, { ...initial, permissionMode: "auto" }),
+    );
+    sessions.push(session);
+    const setting = { sent, reported: echo || sent };
+    expect(session.effortSetting?.()).toEqual(setting);
+    const events = new EventLog(session);
+    await session.send(text("hang"));
+    await events.waitFor("question.requested");
+    expect(await session.updateSessionEffort?.("max", initial)).toEqual(sent === "max" && !echo ? true : setting);
+    expect(fx.inbound().at(-1)).toMatchObject({ type: "set_thinking_level", level: sent });
+    await session.cancel();
+    await events.waitFor("turn.done");
+    await session.configureModel?.({ ...initial, effort: null }, initial);
+    expect(session.effortSetting?.().sent).toBe("medium");
+  });
+
   it("changes thinking on a running prompt with no model or permission write", async () => {
     const { fx, session, events } = await open();
     const current = { model: "prov/m2", effort: "high" };

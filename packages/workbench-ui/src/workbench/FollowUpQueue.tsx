@@ -1,21 +1,19 @@
 // Concentric QueueDock cap tucked seamlessly behind the Composer top edge:
 // direct compact rows (no header or collapse bar), quiet [↑] [✎] [×] row actions,
-// 0ms optimistic send-now with smooth lift-out & Host rollback safety, inline editing,
+// 0ms optimistic send-now with smooth lift-out & Host rollback safety, rich message editing,
 // drag-and-drop reorder, and undoable withdraw toast ("put back in input").
 import { newCommandId } from "@ramulus/client";
 import type { AttachmentRef, CommandOf, ItemOf } from "@ramulus/core";
-import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { runCommand, useConversationItem, useHostTree } from "../host.tsx";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { runCommand, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
 import { formatCompactToast } from "./ContextRing.tsx";
-import { LazyComposerEditor as ComposerEditor } from "./LazyComposerEditor.tsx";
-import { fileMentions, unscopeHostId } from "./model/mentions.ts";
+import { appendQueuedDraft, EditFollowUp } from "./EditFollowUp.tsx";
 import { CompactInlineText } from "./UserMessageContent.tsx";
 
 type Entry = ItemOf<"follow_up">;
@@ -96,14 +94,10 @@ export function FollowUpQueue({
   const [returningIds, setReturningIds] = useState<Set<string>>(() => new Set());
   const [recovering, setRecovering] = useState(false);
   const [problem, setProblem] = useState<{ message: string; unresolved: Mutation | null } | null>(null);
-  const [inlineEdit, setInlineEdit] = useState<{ itemId: string; revision: number; text: string } | null>(null);
-  const inlineInputRef = useRef<HTMLInputElement>(null);
   const drag = useRef<string | null>(null);
   const [draggingId, setDraggingId] = useState<string | null>(null);
   const [dropTarget, setDropTarget] = useState<{ id: string; side: "before" | "after" } | null>(null);
   const timersRef = useRef<Set<ReturnType<typeof setTimeout>>>(new Set());
-  const { files } = useWorkspaceFiles(workspaceId, inlineEdit !== null);
-
   useEffect(() => {
     const timers = timersRef.current;
     return () => {
@@ -119,25 +113,6 @@ export function FollowUpQueue({
     }, ms);
     timersRef.current.add(timer);
   };
-
-  // Focus inline input once when entering edit mode for an item (never steal focus on re-renders).
-  const editingItemId = inlineEdit?.itemId ?? null;
-  useEffect(() => {
-    if (!editingItemId) return;
-    const el = inlineInputRef.current;
-    if (!el) return;
-    el.focus();
-    const len = el.value.length;
-    try {
-      el.setSelectionRange(len, len);
-    } catch {
-      // Ignore selection range errors on unsupported inputs
-    }
-  }, [editingItemId]);
-
-  useEffect(() => {
-    if (items.length === 0) setInlineEdit(null);
-  }, [items.length]);
 
   const setItemBusy = (ids: string[], active: boolean) => {
     if (!ids.length) return;
@@ -203,91 +178,18 @@ export function FollowUpQueue({
     );
   };
 
-  const openEditDialog = (item: Entry, seedText?: string) =>
-    api.overlays.dialog(
-      (close) => <EditFollowUp item={item} seedText={seedText} workspaceId={workspaceId} close={close} />,
-      { title: t(item.action === "compact" ? "queue.editCompact" : "queue.edit"), sub: t("queue.editHelp") },
-    );
-
-  const startInlineEdit = (item: Entry) => {
+  const edit = (item: Entry) => {
     if (baseDisabled || busyItems.has(item.id) || item.id.startsWith("opt-compact:")) return;
-    if (item.text.includes("\n") || item.text.length > 140) {
-      openEditDialog(item);
-      return;
-    }
-    setInlineEdit({ itemId: item.id, revision: item.revision, text: item.text });
-  };
-
-  const commitInlineEdit = async (item: Entry) => {
-    if (!inlineEdit || inlineEdit.itemId !== item.id || busyItems.has(item.id)) return;
-    const isCompact = item.action === "compact";
-    const value = inlineEdit.text.trim();
-    const hasAtts = (item.attachments?.length ?? 0) > 0;
-    if ((!isCompact && !value && !hasAtts) || value === item.text) {
-      setInlineEdit(null);
-      return;
-    }
-    const mergedMentions = new Map<string, (typeof item.mentions)[number]>();
-    if (!isCompact) {
-      const known = [
-        ...(files ?? []),
-        ...item.mentions
-          .filter((mention) => mention.kind === "file")
-          .map((mention) => ({ path: mention.ref, name: mention.label, kind: "file" as const, size: null })),
-      ];
-      // Preserve non-file mentions (@agent, @worktree, /skill) that still appear in the edited text.
-      const preservedNonFile = item.mentions.filter((m) => {
-        if (m.kind === "file") return false;
-        if (m.kind === "skill") return value.includes(`/${m.ref}`);
-        const rawRef = unscopeHostId(m.ref);
-        return (
-          value.includes(`@${m.ref}`) ||
-          value.includes(`@${rawRef}`) ||
-          value.includes(`@${m.label}`) ||
-          value.includes(m.label)
-        );
-      });
-      for (const m of preservedNonFile) mergedMentions.set(`${m.kind}:${m.ref}`, m);
-      for (const m of fileMentions(value, known)) mergedMentions.set(`${m.kind}:${m.ref}`, m);
-    }
-    const command: CommandOf<"agent.followUp.edit"> = {
-      type: "agent.followUp.edit",
-      commandId: newCommandId(),
-      agentId: item.agentId,
-      itemId: item.id,
-      revision: inlineEdit.revision,
-      text: value,
-      mentions: [...mergedMentions.values()],
-    };
-    setItemBusy([item.id], true);
-    let result: Awaited<ReturnType<typeof runCommand<"agent.followUp.edit">>>;
-    try {
-      result = await runCommand(api.host, "agent.followUp.edit", command, command.commandId);
-    } finally {
-      setItemBusy([item.id], false);
-    }
-    if (!result.error) {
-      setInlineEdit(null);
-      return;
-    }
-    if (result.receipt?.error?.code === "follow_up_changed") {
-      await api.host.loadConversation(item.agentId);
-      setInlineEdit(null);
-      openEditDialog(item, value);
-      return;
-    }
-    setProblem({
-      message: result.error,
-      unresolved: result.transportUnknown ? command : null,
-    });
+    api.overlays.dialog(
+      (close) => <EditFollowUp item={item} workspaceId={workspaceId} target={targetKey} close={close} />,
+      { title: t(item.action === "compact" ? "queue.editCompact" : "queue.edit"), cls: "queue-editor" },
+    );
   };
 
   const withdraw = (item: Entry) => {
     if (baseDisabled || busyItems.has(item.id) || item.id.startsWith("opt-compact:")) return;
     triggerHaptic(api.platform, api.ui, "light");
     const isCompact = item.action === "compact";
-    const savedText = item.text;
-    const savedAttachments = item.attachments ?? [];
     void perform(
       { type: "agent.followUp.withdraw", commandId: newCommandId(), agentId, itemId: item.id },
       {
@@ -300,47 +202,8 @@ export function FollowUpQueue({
           api.overlays.toast(t("queue.withdrawn"), {
             action: {
               label: t("queue.putBack"),
-              run: () => {
-                api.ui.getState().set((s) => {
-                  const cur = s.drafts[targetKey] ?? "";
-                  const next = cur.trim() && savedText ? `${cur}\n${savedText}` : savedText || cur;
-                  const existingMats = s.draftMaterials[targetKey] ?? [];
-                  const restoredMats = savedAttachments.map((att) =>
-                    att.kind === "image" || att.kind === "browser_capture"
-                      ? {
-                          id: `restored-${att.id}`,
-                          kind: "image" as const,
-                          name: att.name,
-                          mime: att.mime,
-                          size: att.size,
-                          ...(att.width != null ? { width: att.width } : {}),
-                          ...(att.height != null ? { height: att.height } : {}),
-                          ...(att.sha256 ? { sha256: att.sha256 } : {}),
-                          ...(att.lqip ? { lqip: att.lqip } : {}),
-                          localUrl: att.lqip ?? "",
-                          status: "ready" as const,
-                          ref: att,
-                        }
-                      : {
-                          id: `restored-${att.id}`,
-                          kind: "file" as const,
-                          name: att.name,
-                          mime: att.mime,
-                          size: att.size,
-                          status: "ready" as const,
-                          ref: att,
-                        },
-                  );
-                  const existingIds = new Set(existingMats.map((m) => ("ref" in m && m.ref ? m.ref.id : m.id)));
-                  const mergedMats = [...existingMats, ...restoredMats.filter((m) => !existingIds.has(m.ref.id))];
-                  return {
-                    drafts: { ...s.drafts, [targetKey]: next },
-                    ...(restoredMats.length > 0
-                      ? { draftMaterials: { ...s.draftMaterials, [targetKey]: mergedMats } }
-                      : {}),
-                  };
-                });
-              },
+              run: () =>
+                appendQueuedDraft(api.ui, targetKey, workspaceId, item.text, item.mentions, item.attachments ?? []),
             },
           });
         },
@@ -465,7 +328,6 @@ export function FollowUpQueue({
           {displayRows.map(({ item, exiting }, index) => {
             const isCompact = item.action === "compact";
             const isOptCompact = item.id.startsWith("opt-compact:");
-            const isEditing = !exiting && !isOptCompact && inlineEdit?.itemId === item.id;
             const itemBusy = busyItems.has(item.id);
             const rowDisabled = baseDisabled || itemBusy || exiting || isOptCompact;
             const attCount = item.attachments?.length ?? 0;
@@ -502,12 +364,12 @@ export function FollowUpQueue({
                     id={`qrow:${item.id}`}
                     compact
                     rightActions={swipeRightActions}
-                    disabled={!enableSwipe || rowDisabled || isEditing}
+                    disabled={!enableSwipe || rowDisabled}
                     onHaptic={(cue) => triggerHaptic(api.platform, api.ui, cue)}
                   >
                     {/* biome-ignore lint/a11y/noStaticElementInteractions: HTML5 drag-drop reorder target for desktop */}
                     <div
-                      className={`qrow${draggingId === item.id ? " dragging" : ""}${isEditing ? " is-editing" : ""}${isReturning ? " is-returning" : ""}${isOptCompact ? " is-optimistic" : ""}`}
+                      className={`qrow${draggingId === item.id ? " dragging" : ""}${isReturning ? " is-returning" : ""}${isOptCompact ? " is-optimistic" : ""}`}
                       data-action={isCompact ? "compact" : undefined}
                       data-optimistic={isOptCompact ? "true" : undefined}
                       data-drop={dropTarget?.id === item.id ? dropTarget.side : undefined}
@@ -583,54 +445,7 @@ export function FollowUpQueue({
                         )}
                       </span>
                       <div className="q-main">
-                        {isEditing ? (
-                          <div className="q-inline-wrap">
-                            <input
-                              ref={inlineInputRef}
-                              type="text"
-                              className="input q-inline-input"
-                              value={inlineEdit.text}
-                              disabled={itemBusy}
-                              placeholder={isCompact ? t("composer.ctx.compactNotePlaceholder") : undefined}
-                              aria-label={t(isCompact ? "queue.editCompact" : "queue.edit")}
-                              onChange={(e) => setInlineEdit({ ...inlineEdit, text: e.target.value })}
-                              onKeyDown={(e) => {
-                                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-                                if (e.key === "Enter") {
-                                  e.preventDefault();
-                                  void commitInlineEdit(item);
-                                } else if (e.key === "Escape" && !itemBusy) {
-                                  e.preventDefault();
-                                  setInlineEdit(null);
-                                }
-                              }}
-                            />
-                            <button
-                              type="button"
-                              className="ibtn xs q-inline-save"
-                              disabled={itemBusy || (!isCompact && !inlineEdit.text.trim() && attCount === 0)}
-                              aria-busy={itemBusy || undefined}
-                              aria-label={t("common.save")}
-                              data-tip={t("common.save")}
-                              onClick={() => void commitInlineEdit(item)}
-                            >
-                              {itemBusy ? <span className="spin" /> : <Icon name="check" cls="xs" />}
-                            </button>
-                            <button
-                              type="button"
-                              className="ibtn xs q-inline-cancel"
-                              disabled={itemBusy}
-                              aria-label={t("common.cancel")}
-                              data-tip={t("common.cancel")}
-                              onClick={() => setInlineEdit(null)}
-                            >
-                              <Icon name="x" cls="xs" />
-                            </button>
-                            {env.input.keyboardMode !== "virtual" ? (
-                              <span className="q-inline-hint">{t("queue.editInlineHint")}</span>
-                            ) : null}
-                          </div>
-                        ) : isCompact ? (
+                        {isCompact ? (
                           <>
                             <span className="q-compact-chip">
                               <Icon name="sparkles" cls="xs" />
@@ -641,7 +456,7 @@ export function FollowUpQueue({
                               <span
                                 className={`q-text q-compact-note${rowDisabled ? "" : " is-editable"}`}
                                 title={item.text}
-                                onDoubleClick={() => startInlineEdit(item)}
+                                onDoubleClick={() => edit(item)}
                               >
                                 {item.text}
                               </span>
@@ -653,7 +468,7 @@ export function FollowUpQueue({
                             <span
                               className={`q-text${rowDisabled ? "" : " is-editable"}`}
                               title={item.text}
-                              onDoubleClick={() => startInlineEdit(item)}
+                              onDoubleClick={() => edit(item)}
                             >
                               {item.text ? (
                                 <CompactInlineText text={item.text} />
@@ -672,53 +487,51 @@ export function FollowUpQueue({
                           </>
                         )}
                       </div>
-                      {!isEditing ? (
-                        <div className="q-acts">
-                          {isOptCompact ? (
-                            <span className="q-sending-pill">
-                              <span className="spin" />
-                              {t("queue.sending")}
-                            </span>
-                          ) : (
-                            <>
-                              {rowCanSendNow ? (
-                                <button
-                                  type="button"
-                                  className="ibtn xs q-send-btn"
-                                  disabled={rowDisabled}
-                                  aria-busy={itemBusy || undefined}
-                                  aria-label={t(isCompact ? "queue.compactNowTip" : "queue.sendNow")}
-                                  data-tip={isCompact ? t("queue.compactNowTip") : sendNowTip}
-                                  onClick={() => void sendQueuedItemNow(item)}
-                                >
-                                  <Icon name="up" cls="xs" />
-                                </button>
-                              ) : null}
+                      <div className="q-acts">
+                        {isOptCompact ? (
+                          <span className="q-sending-pill">
+                            <span className="spin" />
+                            {t("queue.sending")}
+                          </span>
+                        ) : (
+                          <>
+                            {rowCanSendNow ? (
                               <button
                                 type="button"
-                                className="ibtn xs q-edit-btn"
-                                disabled={rowDisabled}
-                                aria-label={t(isCompact ? "queue.editCompact" : "queue.edit")}
-                                data-tip={t(isCompact ? "queue.editCompact" : "queue.edit")}
-                                onClick={() => startInlineEdit(item)}
-                              >
-                                <Icon name="edit" cls="xs" />
-                              </button>
-                              <button
-                                type="button"
-                                className="ibtn xs q-withdraw-btn"
+                                className="ibtn xs q-send-btn"
                                 disabled={rowDisabled}
                                 aria-busy={itemBusy || undefined}
-                                aria-label={t("queue.withdraw")}
-                                data-tip={t("queue.withdraw")}
-                                onClick={() => withdraw(item)}
+                                aria-label={t(isCompact ? "queue.compactNowTip" : "queue.sendNow")}
+                                data-tip={isCompact ? t("queue.compactNowTip") : sendNowTip}
+                                onClick={() => void sendQueuedItemNow(item)}
                               >
-                                {itemBusy ? <span className="spin" /> : <Icon name="x" cls="xs" />}
+                                <Icon name="up" cls="xs" />
                               </button>
-                            </>
-                          )}
-                        </div>
-                      ) : null}
+                            ) : null}
+                            <button
+                              type="button"
+                              className="ibtn xs q-edit-btn"
+                              disabled={rowDisabled}
+                              aria-label={t(isCompact ? "queue.editCompact" : "queue.edit")}
+                              data-tip={t(isCompact ? "queue.editCompact" : "queue.edit")}
+                              onClick={() => edit(item)}
+                            >
+                              <Icon name="edit" cls="xs" />
+                            </button>
+                            <button
+                              type="button"
+                              className="ibtn xs q-withdraw-btn"
+                              disabled={rowDisabled}
+                              aria-busy={itemBusy || undefined}
+                              aria-label={t("queue.withdraw")}
+                              data-tip={t("queue.withdraw")}
+                              onClick={() => withdraw(item)}
+                            >
+                              {itemBusy ? <span className="spin" /> : <Icon name="x" cls="xs" />}
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
                   </SwipeableRow>
                 </div>
@@ -783,153 +596,5 @@ export function FollowUpQueue({
         </div>
       ) : null}
     </section>
-  );
-}
-
-function EditFollowUp({
-  item,
-  seedText,
-  workspaceId,
-  close,
-}: {
-  item: Entry;
-  seedText?: string | undefined;
-  workspaceId: string;
-  close: () => void;
-}) {
-  const api = useShell();
-  const t = useT();
-  const field = useId();
-  const [text, setText] = useState(seedText ?? item.text);
-  const [revision, setRevision] = useState(item.revision);
-  const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [unresolved, setUnresolved] = useState<CommandOf<"agent.followUp.edit"> | null>(null);
-  const { files, live } = useWorkspaceFiles(workspaceId, true);
-  const current = useConversationItem(item.agentId, item.id);
-  const latest = current?.kind === "follow_up" ? current : item;
-  const changed = latest.revision !== revision;
-  const pending = latest.status === "pending";
-
-  const hasAtts = (latest.attachments?.length ?? 0) > 0;
-  const isCompact = latest.action === "compact";
-
-  async function save() {
-    const value = text.trim();
-    if (busy || !live || (!unresolved && ((!isCompact && !value && !hasAtts) || changed || !pending))) return;
-    const mergedMentions = new Map<string, (typeof item.mentions)[number]>();
-    if (!isCompact) {
-      const known = [
-        ...(files ?? []),
-        ...item.mentions
-          .filter((mention) => mention.kind === "file")
-          .map((mention) => ({ path: mention.ref, name: mention.label, kind: "file" as const, size: null })),
-      ];
-      const preservedNonFile = item.mentions.filter((m) => {
-        if (m.kind === "file") return false;
-        if (m.kind === "skill") return value.includes(`/${m.ref}`);
-        const rawRef = unscopeHostId(m.ref);
-        return (
-          value.includes(`@${m.ref}`) ||
-          value.includes(`@${rawRef}`) ||
-          value.includes(`@${m.label}`) ||
-          value.includes(m.label)
-        );
-      });
-      for (const m of preservedNonFile) mergedMentions.set(`${m.kind}:${m.ref}`, m);
-      for (const m of fileMentions(value, known)) mergedMentions.set(`${m.kind}:${m.ref}`, m);
-    }
-    const command = unresolved ?? {
-      type: "agent.followUp.edit",
-      commandId: newCommandId(),
-      agentId: item.agentId,
-      itemId: item.id,
-      revision,
-      text: value,
-      mentions: [...mergedMentions.values()],
-    };
-    setBusy(true);
-    const result = await runCommand(api.host, "agent.followUp.edit", command, command.commandId);
-    setBusy(false);
-    setUnresolved(result.transportUnknown ? command : null);
-    if (result.error) {
-      setError(result.error);
-      if (result.receipt?.error?.code === "follow_up_changed") await api.host.loadConversation(item.agentId);
-    } else close();
-  }
-  return (
-    <form
-      onSubmit={(event) => {
-        event.preventDefault();
-        void save();
-      }}
-    >
-      <div className="field">
-        <label htmlFor={field}>{t("composer.input")}</label>
-        <div id={field} className="q-edit-composer">
-          <ComposerEditor
-            value={text}
-            tokens={item.mentions}
-            placeholder={t("composer.input")}
-            ariaLabel={t("composer.input")}
-            disabled={busy || !!unresolved}
-            autoFocus
-            onChange={(nextText) => {
-              setText(nextText);
-              setError(null);
-            }}
-            onKeyDown={(ev) => {
-              if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
-                ev.preventDefault();
-                void save();
-                return true;
-              }
-              return false;
-            }}
-          />
-        </div>
-      </div>
-      {!pending || changed ? (
-        <div className="queue-status" role="status">
-          <span>{t(pending ? "queue.changed" : "queue.gone")}</span>
-          {pending && !unresolved ? (
-            <button
-              type="button"
-              className="btn xs"
-              onClick={() => {
-                setRevision(latest.revision);
-                setError(null);
-              }}
-            >
-              {t("queue.keepEdit")}
-            </button>
-          ) : null}
-        </div>
-      ) : null}
-      {pending && changed && !unresolved ? (
-        <div className="turn-record">
-          <h4>{t("queue.currentText")}</h4>
-          <pre>{latest.text}</pre>
-        </div>
-      ) : null}
-      {error ? (
-        <div className="notice err" role="status">
-          {error}
-        </div>
-      ) : null}
-      <div className="dlg-f queue-edit-footer">
-        <span className="sp" />
-        <button type="button" className="btn ghost" onClick={close}>
-          {t("common.cancel")}
-        </button>
-        <button
-          type="submit"
-          className="btn primary"
-          disabled={!live || busy || (!unresolved && ((!isCompact && !text.trim() && !hasAtts) || changed || !pending))}
-        >
-          {t(unresolved ? "queue.checkReceipt" : "common.save")}
-        </button>
-      </div>
-    </form>
   );
 }

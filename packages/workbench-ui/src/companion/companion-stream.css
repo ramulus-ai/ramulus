@@ -4,6 +4,7 @@
 
 /* ── 1. Talk Stage, Matter Context Banner & Reconnect Notices ─────────────── */
 .companion-talk-stage {
+  --message-action-size: 28px;
   --companion-measure: var(--reading-width, 780px);
   --companion-col-width: var(--companion-measure);
   --companion-bubble-width: min(80%, 656px);
@@ -1153,73 +1154,47 @@ div.companion-worker-card .companion-worker-name {
   gap: 4px;
 }
 
+/* The bubble takes its natural width first. Use only the remaining space
+   for message actions, including in a narrow pane on a wide screen. */
 .companion-msg-row {
   position: relative;
   display: flex;
-  align-items: flex-end;
-  gap: 8px;
-  max-width: 100%;
+  align-items: center;
+  width: 100%;
+  gap: 4px;
 }
 
 .companion-msg-row.is-user {
   justify-content: flex-end;
-  width: 100%;
 }
 
-.companion-msg-row.is-companion {
-  justify-content: flex-start;
-  width: 100%;
-}
-
-.companion-msg-side-tools {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-  padding-bottom: 6px;
-  opacity: 0;
-  transform: translateX(3px);
-  pointer-events: none;
-  transition:
-    opacity var(--motion-feedback) var(--ease-standard),
-    transform var(--motion-feedback) var(--ease-expo);
-}
-
-.companion-msg-side-meta {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  flex: 0 1 auto;
+.companion-msg-tools {
+  container: message-tools / inline-size;
+  flex: 1 0 var(--message-action-size);
   min-width: 0;
-  opacity: 0;
-  transform: translateX(-3px);
-  pointer-events: none;
-  transition:
-    opacity var(--motion-feedback) var(--ease-standard),
-    transform var(--motion-feedback) var(--ease-expo);
-}
-
-.companion-msg-side-row {
-  display: inline-flex;
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 2px;
+  gap: 0 6px;
+  max-width: 100%;
+  color: var(--secondary);
 }
 
-/* Short replies leave room for a single line of actions. Let the activity
-   link wrap beside longer replies without pushing the bubble off its edge. */
-@container pane (width > 420px) {
-  .companion-msg-row.is-companion > .companion-msg-side-meta {
-    flex: 1 1 0;
-    min-width: min-content;
-    flex-flow: row wrap;
-    align-items: center;
-    gap: 0 8px;
-  }
+.is-user > .companion-msg-tools {
+  justify-content: flex-end;
+}
+
+.companion-msg-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  max-width: 100%;
 }
 
 .companion-msg-icon-btn {
-  width: 26px;
-  height: 26px;
+  width: var(--message-action-size);
+  height: var(--message-action-size);
   border-radius: var(--radius-round);
   display: inline-grid;
   place-items: center;
@@ -1252,9 +1227,8 @@ div.companion-worker-card .companion-worker-name {
   display: inline-flex;
   align-items: center;
   gap: 2px;
-  max-width: 168px;
+  max-width: min(168px, 100%);
   padding: 2px 6px 2px 7px;
-  margin-left: -4px;
   border-radius: var(--radius-pill);
   font-size: var(--text-micro);
   color: var(--secondary);
@@ -1279,141 +1253,83 @@ div.companion-worker-card .companion-worker-name {
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .companion-msg:hover .companion-msg-side-tools,
-  .companion-msg:focus-within .companion-msg-side-tools,
-  .companion-msg:hover .companion-msg-side-meta,
-  .companion-msg:focus-within .companion-msg-side-meta {
-    opacity: 1;
-    transform: none;
-    pointer-events: auto;
+  .companion-msg-tools {
+    transition: opacity var(--motion-feedback) var(--ease-standard);
   }
-  .companion-msg-icon-btn:hover {
-    background: var(--hover);
-    color: var(--text);
+  @container pane (width > 680px) {
+    .companion-vrow
+      .companion-msg:not(:hover, :focus-within)
+      .companion-msg-tools:not(:has(.is-ok, [aria-expanded="true"])) {
+      opacity: 0;
+      pointer-events: none;
+    }
   }
+  .companion-msg-icon-btn:hover,
   .companion-msg-trace-btn:hover {
     background: var(--hover);
     color: var(--text);
   }
 }
 
-.companion-msg-touch-meta,
-.btn.companion-msg-actions-toggle {
-  display: none;
-}
-
-.btn.companion-msg-actions-toggle:focus-visible {
-  height: auto;
-  max-width: 100%;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-.companion-msg-actions-toggle:not(:focus-visible) {
-  position: absolute;
-  width: 1px;
-  overflow: hidden;
-  clip-path: inset(50%);
-  pointer-events: none;
-}
-
-@media (hover: none), (pointer: coarse) {
-  .btn.companion-msg-actions-toggle {
-    display: inline-flex;
-  }
-  .companion-msg-side-tools,
-  .companion-msg-side-meta {
+@container message-tools (width < 230px) {
+  .companion-msg-hover-time,
+  .companion-msg-icon-btn.is-extra,
+  .companion-msg-trace-btn {
     display: none;
   }
-  .companion-msg-touch-meta {
+}
+
+:root:is([data-pointer="coarse"], [data-hover="none"]) {
+  .companion-talk-stage {
+    --message-action-size: 44px;
+  }
+  .companion-msg-hover-time,
+  .companion-msg-icon-btn.is-extra,
+  .companion-msg-trace-btn {
     display: none;
-    max-width: 100%;
   }
-  .companion-msg[data-revealed="true"] .companion-msg-touch-meta {
-    display: flex;
-    animation: fade var(--motion-feedback) var(--ease-standard);
-  }
-  .companion-msg-touch-meta.is-user {
-    justify-content: flex-end;
-  }
-  .companion-msg-touch-meta.is-companion {
-    justify-content: flex-start;
-  }
-  .companion-msg-touch-pill {
-    display: inline-flex;
-    align-items: center;
-    flex-wrap: wrap;
-    gap: 2px 4px;
-    padding: 3px 6px 3px 9px;
-    border-radius: var(--radius-pill);
-    border: 1px solid var(--hairline);
-    background: color-mix(in srgb, var(--raised) 90%, var(--inset));
-    font-size: var(--text-micro);
-    color: var(--secondary);
-  }
-  .companion-msg-touch-time {
-    font-variant-numeric: tabular-nums;
-    padding-right: 4px;
-    opacity: 0.85;
+  /* Long press is the touch equivalent of More. Preserve a real menu
+     trigger for keyboard and assistive users on the same device. */
+  .companion-msg-row:not(.is-attachment) .companion-msg-more {
+    position: absolute;
+    background: var(--raised);
+    &:not(:focus-visible) {
+      clip-path: inset(50%);
+      pointer-events: none;
+    }
   }
 }
 
-:root[data-pointer="coarse"] .companion-msg-actions-toggle {
-  display: inline-flex;
+/* Narrow panes use hold/right-click. Keep one keyboard entry point without
+   adding a column, a hit target over the message, or height to short rows. */
+@container pane (max-width: 680px) {
+  .companion-msg-row {
+    gap: 0;
+  }
+  .companion-msg-tools,
+  .companion-msg-actions {
+    display: contents;
+  }
+  .companion-msg-actions > :not(.companion-msg-more),
+  .companion-msg-trace-btn {
+    display: none;
+  }
+  .companion-msg-more {
+    position: absolute;
+    inset-inline-end: 0;
+    background: var(--raised);
+    &:not(:focus-visible) {
+      clip-path: inset(50%);
+      pointer-events: none;
+    }
+  }
+  .companion-msg-row.is-user .companion-msg-more {
+    inset-inline: 0 auto;
+  }
 }
 
-:root[data-pointer="coarse"] .companion-msg-side-tools,
-:root[data-pointer="coarse"] .companion-msg-side-meta {
-  display: none;
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-meta {
-  display: none;
-  max-width: 100%;
-}
-
-:root[data-pointer="coarse"] .companion-msg[data-revealed="true"] .companion-msg-touch-meta {
-  display: flex;
-  animation: fade var(--motion-feedback) var(--ease-standard);
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-meta.is-user {
-  justify-content: flex-end;
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-meta.is-companion {
-  justify-content: flex-start;
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-pill {
-  display: inline-flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 2px 4px;
-  padding: 3px 6px 3px 9px;
-  border-radius: var(--radius-pill);
-  border: 1px solid var(--hairline);
-  background: color-mix(in srgb, var(--raised) 90%, var(--inset));
-  font-size: var(--text-micro);
-  color: var(--secondary);
-}
-
-:root[data-pointer="coarse"] .companion-msg-touch-time {
-  font-variant-numeric: tabular-nums;
-  padding-right: 4px;
-  opacity: 0.85;
-}
-
-.companion-msg-touch-pill {
-  min-width: 0;
-  max-width: 100%;
-}
-
-.companion-msg-touch-pill .companion-msg-foot-btn {
-  min-height: 44px;
-  min-width: min(44px, 100%);
-  max-width: 100%;
-  overflow-wrap: anywhere;
+.companion-msg :is(.companion-msg-user-bubble, .companion-msg-bubble)[data-holding] {
+  box-shadow: inset 0 0 0 2px var(--chrome-selection-border);
 }
 
 /* Center one line in 36px at the default type size. Keep at least 5px of
@@ -2204,36 +2120,6 @@ div.companion-worker-card .companion-worker-name {
   }
 }
 
-.companion-msg-foot-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  padding: 3px 8px;
-  border-radius: var(--radius-pill);
-  color: var(--secondary);
-  font-size: var(--text-micro);
-  font-variant-numeric: tabular-nums;
-  transition:
-    background var(--motion-feedback) var(--ease-standard),
-    color var(--motion-feedback) var(--ease-standard);
-}
-
-.companion-msg-foot-btn.is-trace {
-  background: color-mix(in srgb, var(--text) 5%, transparent);
-  color: var(--text);
-}
-
-.companion-msg-foot-btn.is-ok {
-  color: var(--status-accepted);
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .companion-msg-foot-btn:hover {
-    background: var(--hover);
-    color: var(--text);
-  }
-}
-
 /* Keep the same row inset when the Host echo replaces a pending bubble. */
 .companion-outbox-list {
   display: flex;
@@ -2863,14 +2749,6 @@ div.companion-worker-card .companion-worker-name {
   flex: none;
 }
 
-.companion-msg-inline-link {
-  color: var(--brand-accent);
-  text-decoration: underline;
-  text-decoration-color: color-mix(in oklab, var(--brand-accent) 44%, transparent);
-  text-underline-offset: 2px;
-  cursor: pointer;
-}
-
 /* ── 7c. Inline Native Permission Approval & Structured Failure Cards ─────── */
 .companion-perm-stack {
   display: flex;
@@ -3110,7 +2988,7 @@ div.companion-worker-card .companion-worker-name {
   }
 }
 
-/* On touch tablets (hover: none / pointer: coarse), side hover rails are hidden — let bubbles breathe wider. */
+/* Let auxiliary cards use the extra reading space on touch tablets. */
 @media (hover: none), (pointer: coarse) {
   @container pane (max-width: 680px) {
     .companion-msg-user-bubble,
@@ -3144,16 +3022,35 @@ div.companion-worker-card .companion-worker-name {
   }
 }
 
-/* Keep the actions beside the text while there is still room for a readable line. */
-@container pane (max-width: 540px) {
-  .companion-msg-user-bubble,
-  .companion-msg-quote-chip.is-user,
-  .companion-outbox-recovery {
-    max-width: 86%;
+.companion-msg-sending {
+  display: inline-flex;
+  flex: none;
+  width: var(--message-action-size);
+  height: max(36px, var(--message-action-size));
+  align-items: center;
+  justify-content: center;
+  color: var(--secondary);
+}
+.companion-outbox-entry .companion-artifacts-grid:has(.companion-msg-sending) {
+  position: relative;
+}
+.companion-artifacts-grid > .companion-msg-sending {
+  position: absolute;
+  inset-inline-end: 100%;
+  bottom: 0;
+}
+.companion-msg-sending .loading-dots {
+  --loading-dot-size: 3px;
+}
+@container pane (max-width: 680px) {
+  /* The pending indicator fits the bubble's existing opposite margin. */
+  .companion-msg-sending {
+    width: min(8%, 28px);
+    height: auto;
   }
+}
+@container pane (max-width: 540px) {
   .companion-worker-card,
-  .companion-msg-bubble,
-  .companion-msg-quote-chip.is-companion,
   .companion-choice-row,
   .companion-artifacts-grid,
   .companion-refs-row,
@@ -3162,126 +3059,11 @@ div.companion-worker-card .companion-worker-name {
   }
 }
 
-/* In a split, allow the time and buttons to wrap independently so the
-   width of the activity label doesn't determine where a reply wraps. */
-@container pane (420px < width <= 540px) {
-  .companion-msg-row.is-companion > .companion-msg-side-meta {
-    min-width: 64px;
-  }
-  .companion-msg-side-row {
-    flex-wrap: wrap;
-    max-width: 100%;
-  }
-  .companion-msg-side-row .companion-msg-hover-time {
-    order: 1;
-  }
-  .companion-msg-trace-btn {
-    max-width: 100%;
-    margin-left: 0;
-  }
-}
-
-/* The smallest splits need the full line. Keep actions in flow after attachments. */
-@container pane (max-width: 420px) {
-  .companion-msg-user-group,
-  .companion-msg-row.is-user,
-  .companion-msg-companion-lead,
-  .companion-msg-row.is-companion {
-    display: contents;
-  }
-  .companion-msg-quote-chip.is-companion {
-    margin-bottom: -4px;
-  }
-  .companion-msg-quote-chip.is-user {
-    margin-bottom: -2px;
-  }
-  .companion-msg-side-tools {
-    order: 10;
-    align-self: flex-end;
-    min-height: 24px;
-    padding: 0 2px;
-    margin-top: -4px;
-    transform: translateY(2px);
-  }
-  .companion-msg-side-tools .companion-msg-hover-time {
-    order: -1;
-    margin-right: 2px;
-  }
-  .companion-msg-side-meta {
-    order: 10;
-    align-self: flex-start;
-    flex-direction: row;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 2px 8px;
-    min-height: 22px;
-    padding: 0 2px;
-    margin-top: -4px;
-    transform: translateY(2px);
-  }
-  .companion-msg-icon-btn {
-    width: 24px;
-    height: 24px;
-  }
-  .companion-msg-trace-btn {
-    margin-left: 0;
-  }
-}
-
-@media (pointer: coarse) {
-  .companion-msg-icon-btn {
-    position: relative;
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
-  }
-  .companion-msg-icon-btn::after {
-    content: "";
-    position: absolute;
-    inset: -4px;
-  }
-  .companion-msg-trace-btn {
-    position: relative;
-    min-height: 34px;
-    padding-inline: 10px;
-  }
-  .companion-msg-trace-btn::after {
-    content: "";
-    position: absolute;
-    inset: -5px 0;
-  }
-}
-:root[data-pointer="coarse"] {
-  .companion-msg-icon-btn {
-    position: relative;
-    width: 36px;
-    height: 36px;
-    min-width: 36px;
-    min-height: 36px;
-  }
-  .companion-msg-icon-btn::after {
-    content: "";
-    position: absolute;
-    inset: -4px;
-  }
-  .companion-msg-trace-btn {
-    position: relative;
-    min-height: 34px;
-    padding-inline: 10px;
-  }
-  .companion-msg-trace-btn::after {
-    content: "";
-    position: absolute;
-    inset: -5px 0;
-  }
-}
-
 @media (hover: hover) and (pointer: fine) {
-  @container pane (max-width: 420px) {
+  @container pane (max-width: 680px) {
     .companion-vrow:not(.is-date),
     .companion-outbox-entry {
-      padding: 6px 0 2px;
+      padding-block: 7px;
     }
     .companion-vrow[data-group-prev="true"],
     .companion-outbox-entry[data-group-prev="true"] {
@@ -3289,10 +3071,7 @@ div.companion-worker-card .companion-worker-name {
     }
     .companion-vrow[data-group-next="true"],
     .companion-outbox-entry[data-group-next="true"] {
-      padding-bottom: 0;
-    }
-    .companion-reply-status[data-continuing="true"] {
-      margin-block-start: 4px;
+      padding-bottom: 2px;
     }
   }
 }
@@ -3586,6 +3365,15 @@ div.companion-worker-card .companion-worker-name {
   max-width: 88%;
 }
 
+/* Keep the same measure across local sends, Host echoes and quoted replies. */
+@container pane (max-width: 680px) {
+  :root
+    .companion-talk-stage
+    :is(.companion-msg-user-bubble, .companion-msg-bubble, .companion-msg-quote-chip, .companion-outbox-recovery) {
+    max-width: 92%;
+  }
+}
+
 :root[data-tier="mobile"] .companion-art-modal-backdrop {
   padding: 8px;
 }
@@ -3810,8 +3598,13 @@ div.companion-worker-card .companion-worker-name {
   line-height: 1.48;
 }
 
-.companion-del-result > .i {
+.companion-del-card[data-tone="ok"] .companion-del-result > .i {
   color: var(--status-accepted);
+}
+.companion-del-card[data-tone="error"] .companion-del-result > .i {
+  color: var(--status-error);
+}
+.companion-del-result > .i {
   margin-top: 2px;
   flex: none;
 }
@@ -3891,8 +3684,8 @@ div.companion-worker-card .companion-worker-name {
   .companion-choice-pill,
   .companion-artifact-thumb,
   .companion-stream-pager-pill,
-  .companion-msg-side-tools,
-  .companion-msg-side-meta,
+  .companion-msg-tools,
+  .companion-msg-icon-btn,
   .composer.companion-composer,
   .composer.companion-composer[data-companion-capsule="true"] > .composer-surface {
     transition: none;

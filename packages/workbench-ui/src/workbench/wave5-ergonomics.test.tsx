@@ -356,11 +356,14 @@ describe("Rich-text copy & multi-format conversation export (export-chat.ts)", (
       configurable: true,
     });
 
-    const mode = await copyRichMarkdown("**Hello** world");
+    const citation = "\uE200cite\uE202turn1search0\uE202turn2view4\uE201";
+    const mode = await copyRichMarkdown(`**Hello** world${citation}`);
     expect(mode).toBe("rich");
     expect(write).toHaveBeenCalledTimes(1);
     const writtenItem = (write.mock.calls[0] as unknown as [FakeClipboardItem[]])[0]?.[0];
-    expect(await writtenItem?.data["text/html"]?.text()).toContain("<strong>Hello</strong>");
+    const html = await writtenItem?.data["text/html"]?.text();
+    expect(html).toContain("<strong>Hello</strong> world</p>");
+    expect(html).not.toContain("GenUI");
     expect(await writtenItem?.data["text/plain"]?.text()).toBe("**Hello** world");
 
     // Fallback when ClipboardItem is unavailable
@@ -370,7 +373,7 @@ describe("Rich-text copy & multi-format conversation export (export-chat.ts)", (
       value: { writeText },
       configurable: true,
     });
-    const fallbackMode = await copyRichMarkdown("**Fallback** text");
+    const fallbackMode = await copyRichMarkdown(`**Fallback** text${citation}`);
     expect(fallbackMode).toBe("text");
     expect(writeText).toHaveBeenCalledWith("**Fallback** text");
   });

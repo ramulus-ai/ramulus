@@ -2667,7 +2667,19 @@ export class CompanionDispatcher {
       };
 
       const iterator = warm.session.events()[Symbol.asyncIterator]();
+      const effortSetting = warm.session.effortSetting?.();
       await untilCancelled(warm.session.send(turnInput), turnSignal);
+      if (effortSetting) {
+        const current = this.repo.companionTurn(turnId);
+        if (current?.status === "running" && current.companionId === companionId) {
+          this.repo.write(() =>
+            this.repo.saveCompanionTurn({
+              ...current,
+              effortDelivery: { requested: resolved.effort, ...effortSetting },
+            }),
+          );
+        }
+      }
       activeRuntime.acceptingSteer = true;
 
       // Delta coalescing (16ms) + ToolOutputSpill (> 8 KiB) -> trace .jsonl + live SSE trace entries

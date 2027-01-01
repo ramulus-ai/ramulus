@@ -230,6 +230,7 @@ import {
   MarketMcpPage,
   MarketPluginItem,
   MarketSkillItem,
+  MarketSkillPage,
   MarketSkillPreview,
   McpHealthReport,
   McpLoginStatus,
@@ -1505,11 +1506,12 @@ export interface HostClient {
     accountId: string,
     signal?: AbortSignal,
   ): Promise<McpOAuthAccountSummary[]>;
-  librarySkillsMarket?(
+  librarySkillsMarket?(query?: string, signal?: AbortSignal, options?: SkillMarketOptions): Promise<MarketSkillItem[]>;
+  librarySkillsMarketPage?(
     query?: string,
     signal?: AbortSignal,
-    options?: { tab?: "popular" | "trending" | "hot" | "official" | undefined; page?: number | undefined },
-  ): Promise<MarketSkillItem[]>;
+    options?: SkillMarketOptions,
+  ): Promise<MarketSkillPage>;
   librarySkillsMarketPreview?(
     input: { repo: string; name: string; ref?: string | undefined; subpath?: string | undefined },
     signal?: AbortSignal,
@@ -2640,6 +2642,37 @@ export async function trackLibraryImport<
     "entryId" in result ? [{ entryId: result.entryId }] : "installed" in result ? result.installed : result.imported;
   if (commit) for (const { entryId } of additions) await commit("library.add", entryId);
   return result;
+}
+
+type SkillMarketOptions = { tab?: "popular" | "trending" | "hot" | "official" | undefined; page?: number | undefined };
+
+function skillMarketUrl(query?: string, options?: SkillMarketOptions, paged = false) {
+  const params = new URLSearchParams();
+  if (query) params.set("q", query);
+  if (options?.tab) params.set("tab", options.tab);
+  if (options?.page != null && options.page > 0) params.set("page", String(options.page));
+  if (paged) params.set("paged", "1");
+  return params.size ? `${Routes.librarySkillsMarket}?${params}` : Routes.librarySkillsMarket;
+}
+
+// Older Hosts return a bare array and clamp leaderboard requests to page 20.
+function legacySkillPage(items: MarketSkillItem[], query = "", page = 0): MarketSkillPage {
+  const offline = !query && !page && items.length > 0 && items.every((item) => item.source === "featured");
+  return {
+    items,
+    nextPage: !offline && !query && page < 20 && items.length ? page + 1 : null,
+    ...(offline ? { offline } : {}),
+  };
+}
+
+export async function readSkillMarketPage(
+  client: Pick<HostClient, "librarySkillsMarketPage" | "librarySkillsMarket">,
+  query?: string,
+  signal?: AbortSignal,
+  options?: SkillMarketOptions,
+): Promise<MarketSkillPage> {
+  if (client.librarySkillsMarketPage) return client.librarySkillsMarketPage(query, signal, options);
+  return legacySkillPage((await client.librarySkillsMarket?.(query, signal, options)) ?? [], query, options?.page);
 }
 
 export function createHostClient(options: HostClientOptions): HostClient {
@@ -5151,15 +5184,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify({ accountId }),
         signal: signal ?? null,
       }),
-    librarySkillsMarket: (query, signal, options) => {
-      const params = new URLSearchParams();
-      if (query) params.set("q", query);
-      if (options?.tab) params.set("tab", options.tab);
-      if (options?.page != null && options.page > 0) params.set("page", String(options.page));
-      const qs = params.toString();
-      return json(z.array(MarketSkillItem), qs ? `${Routes.librarySkillsMarket}?${qs}` : Routes.librarySkillsMarket, {
-        signal: signal ?? null,
-      });
+    librarySkillsMarket: (query, signal, options) =>
+      json(z.array(MarketSkillItem), skillMarketUrl(query, options), { signal: signal ?? null }),
+    librarySkillsMarketPage: async (query, signal, options) => {
+      const result = await json(
+        z.union([MarketSkillPage, z.array(MarketSkillItem)]),
+        skillMarketUrl(query, options, true),
+        {
+          signal: signal ?? null,
+        },
+      );
+      return Array.isArray(result) ? legacySkillPage(result, query, options?.page) : result;
     },
     librarySkillsMarketPreview: (input, signal) => {
       const params = new URLSearchParams({ repo: input.repo, name: input.name });

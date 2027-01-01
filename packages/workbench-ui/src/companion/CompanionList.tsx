@@ -24,6 +24,7 @@ import { Icon } from "../icons.tsx";
 import { useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { SidebarFilter } from "../shell/TreeRow.tsx";
+import { useUi } from "../state/ui-store.ts";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { closeAllSwipeableRows, type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
@@ -31,7 +32,11 @@ import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { openCompanionCreateWizard } from "./CompanionCreateWizard.tsx";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { useCompanionPhase } from "./companion-ref.ts";
-import { type CompanionDisplayStatus, resolveCompanionDisplayStatus } from "./display-status.ts";
+import {
+  type CompanionDisplayStatus,
+  isBackgroundTurnActive,
+  resolveCompanionDisplayStatus,
+} from "./display-status.ts";
 import { companionTalkKey, openCompanionViewTab } from "./keys.ts";
 import {
   type HostCompanionGroup,
@@ -91,6 +96,10 @@ export function useCompanionStatus(companion: CompanionSummary | null | undefine
   );
   const companionId = companion?.companionId ?? null;
   const phase = useCompanionPhase(companionId);
+  const backgroundActive = useCompanionSlice(
+    companionId,
+    (s) => !!companionId && !!s.companionTurns?.[companionId]?.some(isBackgroundTurnActive),
+  );
   const quiet = useCompanionSlice(companionId, (s) =>
     companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false,
   );
@@ -98,7 +107,7 @@ export function useCompanionStatus(companion: CompanionSummary | null | undefine
     companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
   );
   const hostState = companion ? { connection, silentReconnectGrace } : undefined;
-  return resolveCompanionDisplayStatus(companion, { ...hostState, phase, quiet, pendingPermissions });
+  return resolveCompanionDisplayStatus(companion, { ...hostState, phase, quiet, pendingPermissions, backgroundActive });
 }
 
 function formatCompactActivityTime(ts: number | null | undefined, locale: string, t: ReturnType<typeof useT>): string {
@@ -175,16 +184,19 @@ function HostStatusLabel({ group }: { group: HostCompanionGroup }) {
   );
 }
 
-function usePreview(companion: CompanionSummary, hostName: string, inbox: boolean) {
+function usePreview(companion: CompanionSummary, hostName: string) {
   const t = useT();
-  const { host } = useShell();
+  const { host, platform } = useShell();
+  const windows = platform.desktop?.windows;
+  const local = useUi((s) => (windows ? s.drafts[`companion-main:${companion.companionId}`] : undefined));
+  const useCached = !windows || (windows.identity.id === "initial" && local === undefined);
   useEffect(() => {
-    if (inbox) host.restoreCachedCompanionDraft?.(companion.companionId);
-  }, [inbox, host, companion.companionId]);
-  const draft = useCompanionSlice(
-    companion.companionId,
-    (s) => s.companionDrafts?.[companion.companionId]?.text.trim() ?? "",
+    if (useCached) host.restoreCachedCompanionDraft?.(companion.companionId);
+  }, [useCached, host, companion.companionId]);
+  const cached = useCompanionSlice(useCached ? companion.companionId : null, (s) =>
+    useCached ? s.companionDrafts?.[companion.companionId]?.text : undefined,
   );
+  const draft = (local ?? cached)?.trim();
   const queued = useCompanionSlice(
     companion.companionId,
     (s) =>
@@ -485,11 +497,14 @@ const CompanionPinTile = memo(function CompanionPinTile({
           </span>
           {status.announce ? (
             <CompanionStatusLabel status={status} className="companion-pin-status" />
-          ) : inbox ? (
-            <PinnedPreview companion={companion} hostName={hostName} showHost={showHost} />
-          ) : subText ? (
-            <span className="companion-pin-sub">{subText}</span>
-          ) : null}
+          ) : (
+            <PinnedPreview
+              companion={companion}
+              hostName={hostName}
+              showHost={showHost}
+              fallback={inbox ? null : subText}
+            />
+          )}
         </span>
       </button>
 
@@ -528,12 +543,15 @@ function PinnedPreview({
   companion,
   hostName,
   showHost,
+  fallback,
 }: {
   companion: CompanionSummary;
   hostName: string;
   showHost: boolean;
+  fallback: string | null;
 }) {
-  const preview = usePreview(companion, hostName, true);
+  const preview = usePreview(companion, hostName);
+  if (fallback !== null && preview?.tone !== "draft") return <span className="companion-pin-sub">{fallback}</span>;
   if (!preview && !showHost) return null;
   return (
     <span className="companion-pin-sub" data-tone={preview?.tone}>
@@ -572,7 +590,7 @@ const CompanionRow = memo(function CompanionRow({
   const t = useT();
   const locale = useLocale();
   const status = useCompanionStatus(companion);
-  const preview = usePreview(companion, hostName, inbox);
+  const preview = usePreview(companion, hostName);
   const companionActions = useCompanionActions();
   const open = useCompanionOpener(inbox, companionActions);
   const { setPrimary, pauseCompanion, resumeCompanion, resetSession, markRead, archiveCompanion, deleteCompanion } =

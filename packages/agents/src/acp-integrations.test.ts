@@ -107,6 +107,7 @@ describe("Built-in ACP integrations", () => {
       const session = await createAcpAdapter(config, { env: fx.env }).start(startOptions(fx.dir, selected));
       sessions.push(session);
       const events = new EventLog(session);
+      expect(session.effortSetting?.()).toEqual({ sent: "medium", reported: "medium" });
       expect(await session.updateSessionEffort?.("high", selected)).toBe(false);
       await session.send({ text: "hang", mentions: [] });
       await events.waitFor("permission.requested");
@@ -114,6 +115,8 @@ describe("Built-in ACP integrations", () => {
       expect(await session.updateSessionEffort?.("max", selected)).toBe(false);
       const supported = ["opencode", "grok", "copilot", "goose", "deepseek-harness", "codebuddy"].includes(config.id);
       expect(await session.updateSessionEffort?.("high", selected)).toBe(supported);
+      const level = supported ? "high" : "medium";
+      expect(session.effortSetting?.()).toEqual({ sent: level, reported: level });
       expect(fx.inbound().slice(before)).toMatchObject(
         supported
           ? [
@@ -129,6 +132,20 @@ describe("Built-in ACP integrations", () => {
       expect(await session.updateSessionEffort?.("medium", selected)).toBe(false);
     },
   );
+  it.each([true, false])("reports the next-turn ACP fallback only with a selector (%s)", async (hasSelector) => {
+    const fx = fixtureEnv(
+      "opencode",
+      "fake-acp.mjs",
+      hasSelector ? { FAKE_ACP_EFFORT_ID: "effort" } : { FAKE_ACP_FAMILY_ONLY: "1" },
+    );
+    dirs.push(fx.dir);
+    const initial = { model: "m2", effort: "medium" };
+    const session = await createAcpAdapter(opencodeConfig, { env: fx.env }).start(startOptions(fx.dir, initial));
+    sessions.push(session);
+    expect(await session.configureModel?.({ ...initial, effort: "max" }, initial)).toBe(true);
+    expect(session.effortSetting?.()).toEqual(hasSelector ? { sent: "high", reported: "high" } : { sent: null });
+  });
+
   it("binds an explicit Copilot provider at launch and leaves native defaults alone", async () => {
     for (const model of ["local/m1", null]) {
       const { agent, fx } = fixture("copilot", { FAKE_ACP_COPILOT_PERMS: "1" });

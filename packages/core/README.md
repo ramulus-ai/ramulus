@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+`MarketSkillPage` carries Skill results and a nullable `nextPage` supplied before category filtering. The optional `offline` flag distinguishes directory failures from a successful final page. Only requests opting into pagination receive this envelope.
+
 `AgentContextView.skillActivity` is optional. Each entry groups evidence for one Skill, turn and action. A structured request, a successful guide read and a successful invocation are distinct. Missing records cannot establish non-use.
 
 [Workbench extensions](src/plugins/extensions.ts) define literal tab, theme and model provider metadata. The virtual author SDK and installation contract use the same fields. Restricted builds reject all three.
@@ -267,6 +269,8 @@ The optional `AgentSession.updateTurnEffort` targets one native turn ID. An appl
 An adapter that reads session settings between steps can instead implement `AgentSession.updateSessionEffort`. It changes only the effort in the active native session, including its default for later prompts. Return `false` without writing if the change cannot be applied live. Reject an unconfirmed write so the Host can recover before dispatch.
 
 Optional `runtimeModel` on native anchors, imported history, turns and Companion turns records the observed model and effort. Clients keep it separate from model selection and treat missing observations as unknown.
+
+`AgentSession.effortSetting()` optionally exposes the adapter setting at dispatch. `effortDelivery` on a turn records `requested`, `sent` and any native setting readback in `reported`. A null `sent` means no override. The optional `update` holds the latest confirmed change for subsequent steps. An adapter can return `EffortAdjustment` when a live change succeeds at a different level. Older sessions and turns can omit these fields.
 
 The optional `Agent.nativeTasks` snapshot and `tasks.updated` adapter event identify live background work by native session, task ID and optional originating tool call ID. They carry no command text or output. An empty list clears the snapshot.
 

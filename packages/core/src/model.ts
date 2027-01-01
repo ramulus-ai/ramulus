@@ -235,6 +235,17 @@ export type ExecutorId = z.infer<typeof ExecutorId>;
 export const RuntimeModel = z.object({ model: z.string().trim().min(1), effort: z.string().nullable() });
 export type RuntimeModel = z.infer<typeof RuntimeModel>;
 
+/** Adapter setting for a prompt. Only the native session can supply a readback. */
+export const EffortSetting = z.object({
+  sent: z.string().min(1).nullable(),
+  reported: z.string().min(1).optional(),
+});
+export type EffortSetting = z.infer<typeof EffortSetting>;
+const EffortRequest = EffortSetting.extend({ requested: z.string().nullable() });
+/** Keep the initial request even after a setting is accepted for subsequent steps. */
+export const EffortDelivery = EffortRequest.extend({ update: EffortRequest.optional() });
+export type EffortDelivery = z.infer<typeof EffortDelivery>;
+
 /** Reference to an external Agent's native session. */
 export const NativeRef = z.object({ executor: ExecutorId, nativeId: z.string().min(1) });
 export type NativeRef = z.infer<typeof NativeRef>;

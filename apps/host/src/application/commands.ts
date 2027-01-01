@@ -1756,17 +1756,26 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
           mentions: cmd.mentions,
           ...(validatedAttachments?.length ? { attachments: validatedAttachments } : {}),
         };
-        if (cmd.mode === "steer")
+        // An operator can steer before the native turn is ready. Commit the follow-up
+        // and its receipt together, then offer it to this turn on first delivery.
+        const sender = ctx.authority?.agentPrincipal?.agentId;
+        const deferSteer =
+          cmd.mode === "steer" &&
+          !sender &&
+          !ctx.authority?.companionPrincipal &&
+          !cmd.computerSessionId &&
+          !turnMeta?.protectedInput &&
+          runtime.canDeferSteer(a);
+        if (cmd.mode === "steer" && !deferSteer)
           return () =>
             turnMeta?.protectedInput
               ? runtime.steer(a.id, input, { protectedInput: turnMeta.protectedInput })
               : runtime.steer(a.id, input);
-        const sender = ctx.authority?.agentPrincipal?.agentId;
-        const preferSteer =
+        const coordinatorSteer =
           !!cmd.preferSteer && !!sender && sender !== a.id && (a.parentId === sender || a.spawnedByAgentId === sender);
         const followUpId = runtime.enqueue(a.id, input, {
           authorityId: sender ? `agent:${sender}` : authorityId,
-          preferSteer,
+          preferSteer: deferSteer || coordinatorSteer,
         });
         return { followUpId };
       }
@@ -2218,7 +2227,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
             : null;
         const result = applyConfigure();
         if (!liveEffort) return { ...result, effortEffect: "deferred_to_next_turn" };
-        return async () => ({ ...result, effortEffect: await liveEffort() });
+        return async () => ({ ...result, ...(await liveEffort()) });
       }
       // Apply live permission mode FIRST to avoid DB / live-session split-brain if rejected,
       // commit DB immediately upon acceptance, and reconcile any qualifying pending approvals.

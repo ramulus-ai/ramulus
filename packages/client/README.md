@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+Use `readSkillMarketPage` to read from the active primary Host. It prefers `librarySkillsMarketPage` and accepts an older Host’s array response in the same request. Clients that only implement `librarySkillsMarket` remain supported. Follow `nextPage` until it is null and retry the current page on `offline`.
+
 The inspector reuses the session slash command catalog and invalidates the Agent context when Skill evidence arrives. The optional `agentSkill` read routes to the Agent’s own Host and fetches the adopted guide on demand.
 
 The [plugin client](src/plugin-client.ts) requests `extensions=1` when supported by the distribution channel. Read tab, theme and provider metadata from the current installation projection. Treat missing fields as unavailable.
@@ -402,7 +404,7 @@ Skill and package installations translate scoped workspace IDs for the owning Ho
 
 After a stream drops, the store resumes from its last applied durable event. A missed live delta may leave an item behind until a full item update arrives. The Host periodically flushes growing items during a turn and persists their final state on completion. If the Host rejects the cursor (`410`) or reports a new `x-ramulus-instance-id`, the store fetches a fresh snapshot and reloads active conversations. Companion message recovery preserves the loaded history window and limits recovery to three observed conversations per Host. Other Companion conversations revalidate when observed again. A committed send receipt retires its outbox entry. Unknown outcomes retain the original command ID for receipt recovery.
 
-The phone inbox calls `HostStore.restoreCachedCompanionDraft` to read a preview from the current Host, data epoch and grant. The read shares invalidation with the conversation cache. It never loads a transcript or sends a read receipt.
+The Companion list calls `HostStore.restoreCachedCompanionDraft` to read a preview from the current Host, data epoch and grant. The read shares invalidation with the conversation cache. It never loads a transcript or sends a read receipt. Local edits and clears update the subscribed view immediately. Their promises settle after the corresponding cache operation.
 
 Companion detail subscriptions track each Companion’s messages, trigger runs, notifications and cached memory. A change to one Companion preserves the scoped projections for other Companions on the same Host. Tree subscribers also receive the shared defaults and the records used by the graph and permissions views.
 

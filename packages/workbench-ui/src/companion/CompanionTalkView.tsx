@@ -59,6 +59,7 @@ function hasDraggedFiles(e: DragEvent): boolean {
 import {
   resolveCompanionFromList,
   useCompanionActions,
+  useCompanionDraft,
   useCompanionMatters,
   useCompanionPermissions,
   useCompanionStream,
@@ -175,11 +176,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     [api.ui, target],
   );
   const setDraft = isolated ? saveText : stream.setDraft;
-  const legacyText = useVisibleHostTree((state) =>
-    api.platform.desktop?.windows?.identity.id === "initial" && companionId
-      ? state.companionDrafts?.[companionId]?.text
-      : undefined,
-  );
+  const legacyText = useCompanionDraft(companionId, api.platform.desktop?.windows?.identity.id === "initial")?.text;
   useEffect(() => {
     if (!legacyText || localText !== undefined || !companionId) return;
     saveText(legacyText);
@@ -901,7 +898,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         config={selectedConfig.config}
         hostDefaults={selectedConfig.hostDefaults}
         runningTurnId={activeTurnId}
-        observed={turns.find((turn) => turn.turnId === activeTurnId)?.runtimeModel}
+        observed={activeTurnId ? currentTurn?.runtimeModel : undefined}
+        effortDelivery={activeTurnId ? currentTurn?.effortDelivery : undefined}
         pendingApprovals={permissions.length}
         isEmpty={isEmptyChat}
         onStop={activeTurnId ? handleStop : undefined}
@@ -910,6 +908,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         historyPrompts={historyPrompts}
         draft={isolated ? localDraft : undefined}
         setDraft={setDraft}
+        flushDraft={stream.flushDraft}
         clearDraft={isolated ? clearLocalDraft : stream.clearDraft}
         voice={voice}
         disabled={isPaused || missingMatter}

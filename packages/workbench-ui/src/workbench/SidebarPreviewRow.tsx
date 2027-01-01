@@ -7,6 +7,7 @@ import { TreeRow, type TreeRowProps } from "../shell/TreeRow.tsx";
 import { HoverCardShell, useHoverCard } from "../ui/HoverCard.tsx";
 import { modelDisplayName, modelEffortBadge } from "./ModelPicker.tsx";
 import { textExcerpt } from "./model/entries.ts";
+import { effortSummary } from "./model/picker-labels.ts";
 
 export interface SidebarPreview {
   icon: ReactNode;
@@ -92,7 +93,7 @@ export function PreviewStat({ icon, count, label }: { icon: IconName; count: num
 export function AgentModel({ agent }: { agent: Agent }) {
   const t = useT();
   const host = useHostStore();
-  const observed = useHostTree((s) => {
+  const latest = useHostTree((s) => {
     const conv = s.conversations[agent.id];
     const turn = conv?.hasNewer ? undefined : conv?.turns.at(-1);
     if (
@@ -100,17 +101,28 @@ export function AgentModel({ agent }: { agent: Agent }) {
       ((agent.state === "running" || agent.state === "waiting") && turn.status !== "running")
     )
       return undefined;
-    return turn.runtimeModel;
+    return turn;
   });
+  const observed = latest?.runtimeModel;
+  const delivery = latest?.effortDelivery;
+  const selected = delivery ? (latest?.model ?? null) : agent.model;
+  const sameModel = latest?.model === undefined || latest.model === agent.model;
+  const summary = effortSummary(t, sameModel ? agent.effort : null, delivery, observed);
   const option = useHostTree((s) =>
     (host.executorsForWorkspace?.(agent.workspaceId) ?? s.executors)
       .find((e) => e.id === agent.executor)
-      ?.readiness.models.find((m) => m.id === (observed?.model ?? agent.model)),
+      ?.readiness.models.find((m) => m.id === (observed?.model ?? selected)),
   );
-  const name = modelDisplayName(option, agent.model, "");
+  const name = modelDisplayName(option, selected, "");
   const label =
-    observed?.model ?? (name ? t("model.nextTurn", { name: unscopeIdentifier(name) }) : t("model.defaultBadge"));
-  const { badge } = modelEffortBadge(t, option, observed ? observed.effort : agent.effort);
+    observed?.model ??
+    (delivery
+      ? unscopeIdentifier(name) || t("model.defaultBadge")
+      : name
+        ? t("model.nextTurn", { name: unscopeIdentifier(name) })
+        : t("model.defaultBadge"));
+  const showDetail = summary.difference || delivery?.update || (!observed?.effort && summary.text);
+  const { badge } = modelEffortBadge(t, option, observed || delivery ? summary.level : agent.effort);
   if (!label && !badge) return null;
   return (
     <div className="sb-preview-model">
@@ -119,7 +131,7 @@ export function AgentModel({ agent }: { agent: Agent }) {
           {label}
         </span>
       ) : null}
-      {badge}
+      {showDetail ? <span className="sb-preview-effort">{summary.text}</span> : badge}
     </div>
   );
 }

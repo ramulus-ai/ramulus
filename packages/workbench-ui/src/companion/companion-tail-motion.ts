@@ -1,36 +1,27 @@
 export const MAX_SEND_TRAVEL_X = 64;
 
-// Only compress the unused space between bubbles. Narrow panes reserve a
-// footer for hover controls that must remain reachable while visible.
+// Only compress the unused space between bubbles.
 function availableGap(previous: HTMLElement, incoming: HTMLElement): number {
   const style = getComputedStyle(incoming);
-  let room =
+  return Math.max(
+    0,
     (Number.parseFloat(getComputedStyle(previous).paddingBottom) || 0) +
-    (Number.parseFloat(style.paddingTop) || 0) +
-    (Number.parseFloat(style.marginTop) || 0) -
-    6;
-  const footer = previous.querySelector<HTMLElement>(".companion-msg-side-tools, .companion-msg-side-meta");
-  if (
-    footer?.parentElement &&
-    footer.offsetHeight &&
-    !previous.matches(":hover, :focus-within") &&
-    getComputedStyle(footer.parentElement).display === "contents" &&
-    getComputedStyle(footer).opacity === "0"
-  )
-    room += footer.offsetHeight;
-  return Math.max(0, room);
+      (Number.parseFloat(style.paddingTop) || 0) +
+      (Number.parseFloat(style.marginTop) || 0) -
+      6,
+  );
 }
 
 // A short follow-up and the typing indicator can travel side by side.
-// Measure once on insertion, allowing for the send animation and timestamp.
-// A full-width message, attachment or footer keeps its own line.
+// Measure once on insertion, allowing for the send animation and pending indicator.
+// A full-width message, or attachment keeps its own line.
 function followUpGap(entry: HTMLElement, status: HTMLElement): number {
   const room = availableGap(entry, status);
   const row = entry.querySelector<HTMLElement>(":scope > .companion-msg-row:only-child");
   const bubble = row?.querySelector<HTMLElement>(".companion-msg-user-bubble");
   const dots = status.querySelector<HTMLElement>(".companion-typing-bubble");
   if (!row || !bubble || !dots) return room;
-  const tools = row.querySelector<HTMLElement>(".companion-msg-side-tools");
+  const tools = row.querySelector<HTMLElement>(".companion-msg-sending");
   const spare = row.clientWidth - bubble.offsetWidth - dots.offsetWidth;
   if (spare < Math.max(MAX_SEND_TRAVEL_X, tools?.offsetWidth ?? 0) + 12) return room;
   return room + Math.min(bubble.offsetHeight, dots.offsetHeight) / 2;

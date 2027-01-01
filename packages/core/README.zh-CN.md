@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+`MarketSkillPage` 包含技能结果及分类筛选前确定的下一页页码 `nextPage`，末页的页码为 `null`。可选的 `offline` 标记用来区分目录请求失败与成功到达末页。只有明确请求分页时才会返回这一结构。
+
 `AgentContextView.skillActivity` 为可选字段。每条记录按技能、轮次和操作汇总，区分用户明确指定、成功读取指南和成功调用。没有记录不代表没有使用。
 
 [工作台扩展](src/plugins/extensions.ts)定义标签页、主题和模型提供商的静态字段。虚拟创作 SDK 和安装契约沿用同一组字段，受限构建拒绝这三种扩展。
@@ -267,6 +269,8 @@ Relay 身份请求可用 `RELAY_INITIAL_READ` 指定 `Routes.snapshot` 或 `Rout
 如果原生端在步骤之间读取会话设置，适配器可实现 `AgentSession.updateSessionEffort`。该方法仅调整当前原生会话的推理强度，新档位也会用于后续消息。无法实时应用时不写入并返回 `false`。写入结果未确认时抛出异常，让 Host 在下一次发送前恢复会话。
 
 原生锚点、导入历史、会话回合及伙伴回合的可选字段 `runtimeModel` 记录观测到的运行模型和推理强度。客户端将其与模型选择分开，缺少运行信息时显示未知。
+
+适配器可通过 `AgentSession.effortSetting()` 提供发送时的设置。回合的 `effortDelivery` 包含请求档位 `requested`、下发档位 `sent` 和原生端回读值 `reported`（如有）。`sent` 为 null 表示没有覆盖默认值。可选的 `update` 记录后续步骤最近一次已确认的调整。实时调整成功但档位有差异时，适配器可返回 `EffortAdjustment`。旧会话和旧回合可以缺少这些字段。
 
 可选的 `Agent.nativeTasks` 快照和适配器事件 `tasks.updated` 通过原生会话、任务 ID 和可选的工具调用 ID 标识后台任务，不包含命令文本或输出。空列表会清除快照。
 

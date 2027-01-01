@@ -14,8 +14,8 @@ import {
   type AgentSession,
   type AuthMethodDescriptor,
   approvalCommandSummary,
-  canonicalizeEffort,
   clampCanonicalEffort,
+  type EffortAdjustment,
   type FileDiff,
   isManagedPreferencesFailure,
   type Location,
@@ -64,7 +64,7 @@ import { JsonRpcConnection, RpcError, type RpcId } from "./internal/jsonrpc.ts";
 import { mcpConfig, requiredVariable, stageCodexSubagents, stageLibrary, vaultEnvVarName } from "./internal/library.ts";
 import { codexHookArgs, codexHookStates } from "./internal/library-hooks.ts";
 import { formatPromptText } from "./internal/mentions.ts";
-import { nativeFastSupport } from "./internal/model-match.ts";
+import { effortAdjustment, nativeFastSupport } from "./internal/model-match.ts";
 import { readCodexConfigGateway } from "./internal/native-gateways.ts";
 import { normalizeWorkspacePath } from "./internal/paths.ts";
 import { type ProbeLoginReport, probeCli } from "./internal/probe.ts";
@@ -291,15 +291,16 @@ async function initializeWithExperimentalFallback(
   }
 }
 
-export function codexWireEffort(effort: string | null | undefined): string | null {
+export function codexWireEffort(effort: string | null | undefined, model?: ModelOption): string | null {
   if (!effort) return null;
-  const trimmed = splitFastEffortToken(effort).effort.trim();
-  if (!trimmed) return null;
-  const canonical = canonicalizeEffort(trimmed);
-  if (!canonical || canonical === "auto") return null;
+  const requested = splitFastEffortToken(effort).effort;
+  if (!requested || requested === "auto") return null;
+  // A failed probe or an unlisted gateway route tells us nothing about the model's upper limit.
+  if (model?.effortsKnown && !model.efforts.length) return null;
+  const canonical = model?.efforts.length ? (clampCanonicalEffort(requested, model.efforts) ?? requested) : requested;
+  if (canonical === "auto") return null;
   if (canonical === "off") return "none";
   if (canonical === "on") return "medium";
-  if (canonical === "max" || canonical === "ultra") return "xhigh";
   return canonical;
 }
 
@@ -312,23 +313,7 @@ export function resolveCodexSelection(
   const lookup = selection.model ?? nativeModel;
   const matched = lookup ? matchModelOption(lookup, catalog) : catalog.find((m) => m.isDefault);
   const wireModel = selection.model ? (matched?.id ?? selection.model) : null;
-  const rawWireEffort = codexWireEffort(selection.effort);
-  if (!rawWireEffort || !selection.effort) {
-    return { model: wireModel, effort: null };
-  }
-  if (matched) {
-    if (matched.efforts.length > 0) {
-      const clamped = clampCanonicalEffort(selection.effort, matched.efforts);
-      // Modern servers accept their advertised extended levels verbatim.
-      const effort =
-        clamped === "max" || clamped === "ultra" ? clamped : clamped ? codexWireEffort(clamped) : rawWireEffort;
-      return { model: wireModel, effort };
-    }
-    if (matched.effortsKnown === true) {
-      return { model: wireModel, effort: null };
-    }
-  }
-  return { model: wireModel, effort: rawWireEffort };
+  return { model: wireModel, effort: codexWireEffort(selection.effort, matched ?? undefined) };
 }
 
 function toModelOption(entry: JsonObject): ModelOption | null {
@@ -345,7 +330,9 @@ function toModelOption(entry: JsonObject): ModelOption | null {
     label: str(entry.displayName) || id,
     efforts: normalized.efforts,
     defaultEffort: normalized.efforts.length > 0 ? normalized.defaultEffort : null,
-    ...(normalized.efforts.length === 0 ? { effortsKnown: true } : {}),
+    ...(Array.isArray(entry.supportedReasoningEfforts) && entry.supportedReasoningEfforts.length === 0
+      ? { effortsKnown: true }
+      : {}),
     ...(supportsFast !== undefined ? { supportsFast } : {}),
     isDefault: entry.isDefault === true,
   };
@@ -1753,7 +1740,7 @@ class CodexSession implements AgentSession {
             })
           : Promise.resolve(null),
         (this.#options.model || this.#options.effort) && cachedCatalog === null
-          ? listModelsWithRpc(this.#rpc, 4_000).catch(() => [])
+          ? listModelsWithRpc(this.#rpc, 4_000).catch(() => null)
           : Promise.resolve(cachedCatalog),
         // Default mode otherwise rejects request_user_input before the app-server can ask us.
         // Respect explicit profile/project choices and leave older servers alone.
@@ -2150,6 +2137,15 @@ class CodexSession implements AgentSession {
     this.#fileChanges.clear();
   }
 
+  #turnSelection() {
+    return resolveCodexSelection(this.#modelSelection, this.#catalogModels ?? [], this.#threadModel?.model);
+  }
+
+  effortSetting() {
+    const level = this.#turnSelection().effort;
+    return { sent: level && splitFastEffortToken(level).effort };
+  }
+
   async send(
     input: TurnInput,
     plan?: AgentLivePlan,
@@ -2178,11 +2174,7 @@ class CodexSession implements AgentSession {
       if (this.#skillsReady && input.mentions.some((m) => m.kind === "skill")) {
         await this.#skillsReady;
       }
-      const resolvedSelection = resolveCodexSelection(
-        this.#modelSelection,
-        this.#catalogModels ?? [],
-        this.#threadModel?.model,
-      );
+      const resolvedSelection = this.#turnSelection();
       const wantFast = this.#modelSelection.fast === true;
       const serviceTier = wantFast ? "fast" : this.#serviceTierFastActive ? "default" : undefined;
       const items = this.#userInput(input);
@@ -2412,7 +2404,7 @@ class CodexSession implements AgentSession {
   async updateTurnEffort(
     nativeTurnId: string,
     effort: string,
-  ): Promise<"applied" | "deferred_to_next_turn" | "unknown"> {
+  ): Promise<"applied" | "deferred_to_next_turn" | "unknown" | EffortAdjustment> {
     if (
       this.#turnSettings !== "enabled" ||
       !this.#core.turnActive ||
@@ -2421,13 +2413,13 @@ class CodexSession implements AgentSession {
     )
       return "deferred_to_next_turn";
     if (this.#catalogModels === null) {
-      this.#catalogModels = await listModelsWithRpc(this.#rpc, 1_000).catch(() => []);
+      this.#catalogModels = await listModelsWithRpc(this.#rpc, 1_000).catch(() => null);
       if (!this.#core.turnActive || this.#turnId !== nativeTurnId || this.#interruptWanted)
         return "deferred_to_next_turn";
     }
     const resolved = resolveCodexSelection(
       { model: this.#modelSelection.model, effort },
-      this.#catalogModels,
+      this.#catalogModels ?? [],
       this.#threadModel?.model,
     );
     if (!resolved.effort) return "deferred_to_next_turn";
@@ -2441,7 +2433,7 @@ class CodexSession implements AgentSession {
         },
         4_000,
       );
-      if (response.status === "applied") return "applied";
+      if (response.status === "applied") return effortAdjustment(effort, resolved.effort) ?? "applied";
       if (response.status === "targetUnavailable") return "deferred_to_next_turn";
     } catch (error) {
       if (error instanceof RpcError && error.code !== null) {
@@ -2458,7 +2450,7 @@ class CodexSession implements AgentSession {
     const prevWireEffort = codexWireEffort(previous.effort);
     if ((!selection.model && previous.model) || (!nextWireEffort && prevWireEffort)) return false;
     if ((selection.model || selection.effort) && this.#catalogModels === null) {
-      this.#catalogModels = await listModelsWithRpc(this.#rpc, 4_000).catch(() => []);
+      this.#catalogModels = await listModelsWithRpc(this.#rpc, 4_000).catch(() => null);
     }
     this.#modelSelection = selection;
     this.#pendingModel = true;

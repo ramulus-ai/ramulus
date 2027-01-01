@@ -198,6 +198,49 @@ createInterface({input:process.stdin}).on("line", line => {
 });
 
 describe("claude adapter", () => {
+  it("distinguishes missing effort capabilities from explicitly disabled ones", () => {
+    const models = toClaudeModels([
+      { value: "auto/m" },
+      { value: "legacy", supportsEffort: true },
+      { value: "disabled", supportsEffort: false },
+      { value: "empty", supportedEffortLevels: [] },
+    ]);
+    expect(models.map((m) => m.effortsKnown)).toEqual([undefined, undefined, true, true]);
+  });
+
+  it.each([
+    ["default", "high"],
+    ["remote/auto/route", "xhigh"],
+    ["auto/missing", "max"],
+    ["haiku", null],
+  ] as const)("records the negotiated level on resume, live edits and reuse for %s", async (model, level) => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_CLAUDE_GATEWAY: "1" });
+    tempDirs.push(fx.dir);
+    const selection = { model, effort: "max" };
+    const session = await createClaudeAdapter({ env: fx.env }).resume(
+      { executor: "claude", nativeId: "session-1" },
+      startOptions(fx.dir, selection),
+    );
+    sessions.push(session);
+    expect(session.effortSetting?.()).toEqual({ sent: level });
+    const events = new EventLog(session);
+    await session.send(text("hang"));
+    await events.waitFor("permission.requested");
+    const before = fx.inbound().length;
+    expect(await session.updateSessionEffort?.("maximum", selection)).toEqual(
+      !level ? false : level === "max" ? true : { sent: level },
+    );
+    if (level) expect(fx.inbound().at(-1)).toMatchObject({ request: { settings: { effortLevel: level } } });
+    else expect(fx.inbound()).toHaveLength(before);
+    await session.cancel();
+    await events.waitFor("turn.done");
+    expect(await session.configureModel?.({ model: "auto/unknown", effort: "max" }, selection)).toBe(true);
+    expect(session.effortSetting?.()).toEqual({ sent: "max" });
+    expect(
+      await session.configureModel?.({ model: "auto/unknown", effort: null }, { model: "auto/unknown", effort: "max" }),
+    ).toBe(false);
+  });
+
   it("publishes only effort during a prompt and declines changes after interruption", async () => {
     const { fx, session, events } = await open();
     const current = { model: "sonnet", effort: "high", fast: true };

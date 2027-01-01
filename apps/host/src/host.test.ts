@@ -41,6 +41,7 @@ import { buildRedactedNotificationCopy } from "./connections/push.ts";
 import { createHost, type HostInstance } from "./host.ts";
 import { createApp } from "./server.ts";
 import { type ControlledAdapter, createControlledAdapter, fullCaps } from "./testing/controlled-adapter.ts";
+import { deferredProvider } from "./testing/deferred-provider.ts";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -1584,8 +1585,7 @@ describe("agent runtime", () => {
 });
 
 describe("send receipt replay", () => {
-  async function running() {
-    const h = setup();
+  async function createConversation(h: ReturnType<typeof setup>) {
     const { workspaceId } = await ready(h);
     const created = await h.cmd("agent.create", {
       workspaceId,
@@ -1597,10 +1597,107 @@ describe("send receipt replay", () => {
       text: "initial",
       mentions: [],
     });
-    const agentId = created.result!.agentId!;
+    return created.result!.agentId!;
+  }
+
+  async function running() {
+    const h = setup();
+    const agentId = await createConversation(h);
     const session = await h.adapter.waitForSend(1);
     return { h, agentId, session, input: { agentId, text: "Follow up", mentions: [] } };
   }
+
+  async function starting() {
+    const h = setup();
+    const opening = deferredProvider<void>();
+    const start = h.adapter.start.bind(h.adapter);
+    vi.spyOn(h.adapter, "start").mockImplementationOnce(async (options) => {
+      await opening.promise;
+      return start(options);
+    });
+    const agentId = await createConversation(h);
+    return { h, agentId, opening };
+  }
+
+  it("holds a steer during startup and delivers it once to the opening turn, leaving Queue alone", async () => {
+    const { h, agentId, opening } = await starting();
+    const turnId = h.host.runtime.activeTurnId(agentId);
+    const send = () => h.cmd("agent.send", { agentId, text: "Correct this", mentions: [], mode: "steer" }, "early");
+    try {
+      expect(turnId).toBeTruthy();
+      const receipt = await send();
+      expect(receipt.status, receipt.error?.message).toBe("accepted");
+      expect(await send()).toEqual(receipt);
+      await h.cmd("agent.send", { agentId, text: "Later", mentions: [], mode: "queue" });
+      expect(h.host.repo.pendingFollowUps(agentId)).toMatchObject([
+        { id: receipt.result?.followUpId, text: "Correct this", afterTurnId: turnId },
+        { text: "Later", afterTurnId: turnId },
+      ]);
+      expect(h.adapter.sessions).toHaveLength(0);
+    } finally {
+      opening.resolve();
+    }
+    await until(() => h.host.repo.pendingFollowUps(agentId).length === 1);
+    const session = await h.adapter.waitForSend(1);
+    expect(await send()).toEqual(h.host.repo.receipt("early"));
+    expect(session.steered).toEqual([{ text: "Correct this", mentions: [] }]);
+    expect(h.host.repo.pendingFollowUps(agentId)[0]?.text).toBe("Later");
+    expect(items(h.host, agentId).filter((item) => item.kind === "user_message")).toMatchObject([
+      { turnId, text: "initial" },
+      { turnId, text: "Correct this" },
+    ]);
+  });
+
+  it("keeps a startup steer paused after stop and restart, even on command replay", async () => {
+    const { h, agentId, opening } = await starting();
+    const input = { agentId, text: "Hold this", mentions: [], mode: "steer" as const };
+    const receipt = await h.cmd("agent.send", input, "held");
+    try {
+      expect(receipt.result?.followUpId).toBeTruthy();
+      expect((await h.cmd("agent.stop", { agentId })).status).toBe("accepted");
+    } finally {
+      opening.resolve();
+    }
+    await until(() => !h.host.runtime.isStarting(agentId));
+    expect(h.adapter.sessions.flatMap((session) => session.steered)).toEqual([]);
+    await h.host.close();
+    const reopened = setup(h.dir);
+    expect(await reopened.cmd("agent.send", input, "held")).toEqual(receipt);
+    expect(reopened.host.repo.pendingFollowUps(agentId)).toMatchObject([
+      { id: receipt.result?.followUpId, text: "Hold this", afterTurnId: null },
+    ]);
+    expect(reopened.host.repo.turns(agentId)).toMatchObject([{ status: "interrupted" }]);
+  });
+
+  it("waits for native acceptance and respects withdrawals while the first send is in flight", async () => {
+    const h = setup();
+    const accepted = deferredProvider<void>();
+    const start = h.adapter.start.bind(h.adapter);
+    vi.spyOn(h.adapter, "start").mockImplementationOnce(async (options) => {
+      const session = await start(options);
+      const send = session.send.bind(session);
+      session.send = async (input) => {
+        await send(input);
+        await accepted.promise;
+      };
+      return session;
+    });
+    const agentId = await createConversation(h);
+    const session = await h.adapter.waitForSend(1);
+    const steer = (text: string) => h.cmd("agent.send", { agentId, text, mentions: [], mode: "steer" });
+    try {
+      const first = await steer("Discard");
+      const second = await steer("Keep");
+      expect(session.steered).toEqual([]);
+      expect(second.result?.followUpId).toBeTruthy();
+      const withdrawn = await h.cmd("agent.followUp.withdraw", { agentId, itemId: first.result!.followUpId! });
+      expect(withdrawn.status).toBe("accepted");
+    } finally {
+      accepted.resolve();
+    }
+    await until(() => h.host.repo.pendingFollowUps(agentId).length === 0);
+    expect(session.steered).toEqual([{ text: "Keep", mentions: [] }]);
+  });
 
   it("replays a queue receipt once and rejects a changed payload", async () => {
     const { h, input } = await running();

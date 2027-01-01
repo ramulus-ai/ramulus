@@ -1,12 +1,13 @@
 import {
   type Api,
   type AssistantMessage,
+  clampThinkingLevel,
   type Message,
   type Model,
   normalizeContext,
   type OpenAIResponsesOptions,
 } from "@earendil-works/pi-ai";
-import { AgentFailure, classifyAgentFailure } from "@ramulus/core";
+import { AgentFailure, canonicalizeEffort, classifyAgentFailure } from "@ramulus/core";
 import type { EngineMessage, StreamTurnRequest, StreamTurnResult } from "./types.ts";
 
 function piMessage(message: EngineMessage, model: Model<Api>): Message {
@@ -109,15 +110,29 @@ export async function streamPiOpenAi(
   headers.set("Content-Type", "application/json");
   let status = 0;
   let retryAfter: string | null = null;
+  const requested = effort === "ultra" ? "max" : effort;
+  const level =
+    requested === "minimal" ||
+    requested === "low" ||
+    requested === "medium" ||
+    requested === "high" ||
+    requested === "xhigh" ||
+    requested === "max"
+      ? clampThinkingLevel(model, requested)
+      : "off";
+  let sent: string | null = null;
   const options = {
     apiKey: req.provider.apiKey || "unused",
     signal,
     maxRetries: 0,
     maxTokens: model.maxTokens,
     cacheRetention: "none",
-    ...(effort === "minimal" || effort === "low" || effort === "medium" || effort === "high" || effort === "xhigh"
-      ? { reasoningEffort: effort }
-      : {}),
+    ...(level !== "off" ? { reasoningEffort: level } : {}),
+    onPayload(payload) {
+      const body = payload as { reasoning_effort?: unknown; reasoning?: { effort?: unknown } };
+      const wire = body.reasoning_effort ?? body.reasoning?.effort;
+      sent = typeof wire === "string" ? canonicalizeEffort(wire) || null : null;
+    },
     fetch: async (url, init) => {
       const response = await (req.fetch ?? globalThis.fetch)(url, { ...init, headers, redirect: "error" });
       status = response.status;
@@ -157,6 +172,7 @@ export async function streamPiOpenAi(
         const result = piResult(event.message);
         if (!emittedText && result.text) req.onTextDelta(result.text);
         if (!emittedThinking && result.reasoning) req.onReasoningDelta(result.reasoning);
+        if (effort) result.effortDelivery = { requested: req.effort, sent };
         return result;
       } else if (event.type === "error") {
         const message = event.error.errorMessage ?? "Pi provider request failed.";

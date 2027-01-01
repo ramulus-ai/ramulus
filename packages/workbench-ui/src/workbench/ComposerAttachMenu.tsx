@@ -40,7 +40,7 @@ export interface ComposerAttachMenuProps {
 // Read layout once on opening. The toolbar can hide a control in a narrow pane
 // or scroll it out of sight on a phone, independently of the viewport tier.
 export function composerControlVisible(anchor: HTMLElement, selector: string) {
-  const bar = anchor.closest(".cbar");
+  const bar = anchor.closest(".cbar, .queue-edit-footer");
   const button = bar?.querySelector<HTMLElement>(selector);
   if (!button) return false;
   const rect = button.getBoundingClientRect();
