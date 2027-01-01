@@ -128,6 +128,11 @@
   .conv .scroll[data-pin="latest"]:not([data-hold-preview])::after {
     transition: height var(--motion-sheet) var(--ease-standard);
   }
+  /* When a preview becomes a group, the live row offsets the lost height.
+     Release that offset at the same rate as the scroll range shrinks. */
+  .conv .scroll[data-pin="latest"]:not([data-hold-preview]) .live {
+    transition: translate var(--motion-sheet) var(--ease-standard);
+  }
 }
 .scroll::-webkit-scrollbar {
   width: 8px;

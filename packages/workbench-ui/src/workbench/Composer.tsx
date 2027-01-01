@@ -69,7 +69,12 @@ import {
   resolveModelSwitchTier,
   resolvePreferredModelConfig,
 } from "../state/composer-memory.ts";
-import { type DraftMaterial, draftBlobStore, revokeDraftMaterialUrls } from "../state/draft-store.ts";
+import {
+  type DraftMaterial,
+  draftBlobStore,
+  reviewedDraftDefault,
+  revokeDraftMaterialUrls,
+} from "../state/draft-store.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
 
@@ -261,6 +266,7 @@ export interface ComposerProps {
   contextUsage?: Agent["lastContextUsage"];
   isolatedProfileName?: string | null;
   accountNotice?: ReactNode;
+  draftAccountPreview?: string | null;
   draftAuth?: import("@ramulus/core").AgentAuthOverride | null | undefined;
   accountProfile?: AgentProfile | undefined;
   independentCredential?: boolean;
@@ -739,7 +745,19 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         const tokensChanged = nextTokens !== undefined && !sameMentionTokens(curTokens, nextTokens);
         if (!textChanged && !tokensChanged) return {};
         const patch: Partial<UiState> = {};
-        if (textChanged) patch.drafts = { ...s.drafts, [p.target]: v };
+        if (textChanged) {
+          patch.drafts = { ...s.drafts, [p.target]: v };
+          // Pin or release the account with the text, before the first keystroke paints.
+          // A pending send still owns its review until the receipt is reconciled.
+          if (p.draftAccountPreview !== undefined && !s.submissions[p.target] && Boolean(curDraft) !== Boolean(v)) {
+            const current = composerOf(s, p.target);
+            const hasInput = Boolean(v || s.draftMaterials[p.target]?.length);
+            const reviewedDefault = reviewedDraftDefault(current, hasInput, p.draftAccountPreview);
+            if (reviewedDefault !== (current.reviewedDefault ?? null)) {
+              patch.comp = { ...s.comp, [p.target]: { ...current, reviewedDefault } };
+            }
+          }
+        }
         if (tokensChanged) {
           const map = { ...s.draftTokens };
           if (nextTokens.length === 0) delete map[p.target];
@@ -748,7 +766,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         }
         return patch;
       }),
-    [p.target, ui],
+    [p.draftAccountPreview, p.target, ui],
   );
 
   const updateMaterials = useCallback(

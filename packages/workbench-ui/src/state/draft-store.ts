@@ -112,6 +112,11 @@ export interface DraftAccountState {
   reviewedDefault?: string | null;
 }
 
+/** Keep the first reviewed default until the draft is empty or the user picks an account. */
+export function reviewedDraftDefault(account: DraftAccountState, hasInput: boolean, preview: string | null) {
+  return hasInput && !account.accountChoice ? (account.reviewedDefault ?? preview) : null;
+}
+
 export function readDraftAccount(row: DraftAccountState): DraftAccountState {
   const choice = row.accountChoice;
   if (choice == null) {

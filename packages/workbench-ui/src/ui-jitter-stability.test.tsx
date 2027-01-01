@@ -87,6 +87,23 @@ describe("Markdown & streaming stability", () => {
     expect(container.querySelectorAll(".stream-ink, .stream-ink-el")).toHaveLength(0);
   });
 
+  it("releases the live status offset in sync with the preview spacer only while following", () => {
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(read("styles/thread.css"));
+    const release = '.conv .scroll[data-pin="latest"]:not([data-hold-preview])';
+    const transitions = new Map<string, string>();
+    for (const media of sheet.cssRules) {
+      if (!(media instanceof CSSMediaRule) || media.conditionText !== "(prefers-reduced-motion: no-preference)")
+        continue;
+      for (const rule of media.cssRules) {
+        if (rule instanceof CSSStyleRule) transitions.set(rule.selectorText, rule.style.transition);
+      }
+    }
+    const spacer = transitions.get(`${release}::after`);
+    expect(spacer).toMatch(/^height /);
+    expect(transitions.get(`${release} .live`)).toBe(spacer?.replace(/^height /, "translate "));
+  });
+
   it("keeps .md-file-ref pills in the prose flow, wraps long paths, and stabilizes rich-seg weights", () => {
     const rich = read("styles/rich.css");
     expect(rich).toMatch(/\.md\s+\.md-file-ref\s+code\s*\{[^}]*display:\s*inline;/);
