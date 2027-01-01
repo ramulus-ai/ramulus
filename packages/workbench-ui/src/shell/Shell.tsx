@@ -62,7 +62,7 @@ import {
 import { popSystemChromeOverride, pushSystemChromeOverride, transitionThemePrefs } from "../theme-transition.ts";
 import { DisplayZoomControl } from "../ui/DisplayZoomControl.tsx";
 import { ErrorBoundary } from "../ui/errors.tsx";
-import { releaseTiming, releaseVelocity } from "../ui/gesture-motion.ts";
+import { releaseVelocity } from "../ui/gesture-motion.ts";
 import { animatePanelReveal, cancelPanelReveal, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
 import { deferredSurface, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
 import { StageScaleControl } from "../ui/StageScaleControl.tsx";
@@ -71,7 +71,6 @@ import { usePresence } from "../ui/use-presence.ts";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
 import { toggleArchive } from "../workbench/actions.tsx";
 import { requestHistoryFocus } from "../workbench/model/conversation-jump.ts";
-import { prefersReducedMotion } from "../workbench/use-smooth-stream.ts";
 import { AppMenuButton } from "./AppMenuButton.tsx";
 import { keyArg, keyType } from "./api.ts";
 import {
@@ -157,18 +156,13 @@ import {
   animateTabletTurn,
   canAnimateStage,
   cancelStageMotion,
+  createMobileBackMotion,
   isPhoneTurn,
   isTabletTurn,
+  prefersReducedMotion,
   SIDEBAR_DOCK_EXIT_MS,
 } from "./stage-motion.ts";
-import {
-  drawerMotion,
-  mobileBackMotion,
-  ownsHorizontalScroll,
-  resolveSwipe,
-  type SwipeKind,
-  swipeStart,
-} from "./swipe.ts";
+import { drawerMotion, ownsHorizontalScroll, resolveSwipe, type SwipeKind, swipeStart } from "./swipe.ts";
 import { ThemeSwatches } from "./ThemeSwatches.tsx";
 import { treeKeyDown } from "./TreeRow.tsx";
 import { isTouchDragging, restoreOnAbortedDrop, useTouchDragSession } from "./touch-drag.ts";
@@ -797,41 +791,33 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     iosBack: boolean;
     reducedMotion: boolean;
   } | null>(null);
-  const swipeMoveRafRef = useRef<number | null>(null);
-  const backMotion = useRef<ReturnType<typeof mobileBackMotion> | null>(null);
+  const backMotion = useRef<ReturnType<typeof createMobileBackMotion> | null>(null);
+  const clearBackMotion = useCallback(() => {
+    backMotion.current?.clear();
+    backMotion.current = null;
+  }, []);
 
   useLayoutEffect(() => {
     const app = root.current;
-    if (!swipingBack || !app) return;
-    app.classList.add("is-swiping-back");
-    const motion = mobileBackMotion(app);
-    cancelStageMotion(motion.hub);
-    backMotion.current = motion;
+    const stage = stageRef.current;
     const d = swipeRef.current;
-    if (d) motion.paint(d.lastX - d.startX, d.viewportWidth, cssZoom);
-    return () => {
-      app.classList.remove("is-swiping-back");
-      motion.clear();
-      backMotion.current = null;
-    };
-  }, [swipingBack, root, cssZoom]);
+    if (!swipingBack || !app || !stage || !d) return;
+    const motion = createMobileBackMotion(app, stage, d.viewportWidth, cssZoom);
+    backMotion.current = motion;
+    motion.paint(d.lastX - d.startX);
+    return clearBackMotion;
+  }, [swipingBack, root, cssZoom, clearBackMotion]);
 
   const resetSwipeVisuals = useCallback(() => {
-    if (swipeMoveRafRef.current !== null) {
-      cancelAnimationFrame(swipeMoveRafRef.current);
-      swipeMoveRafRef.current = null;
-    }
     swipeSettle.current?.animation.cancel();
     swipeSettle.current = null;
+    clearBackMotion();
     removeTouchMove.current?.();
     removeTouchMove.current = null;
     setPreviewInspector(false);
     if (swipeHint.current) delete swipeHint.current.dataset.action;
     const appEl = root.current;
     if (appEl) {
-      delete appEl.dataset.swipeSettle;
-      appEl.style.removeProperty("--swipe-time");
-      appEl.style.removeProperty("--swipe-ease");
       for (const selector of [
         ".sb",
         ".rb",
@@ -850,7 +836,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       }
     }
     setSwipingBack(false);
-  }, [root]);
+  }, [root, clearBackMotion]);
 
   // The swipe already paints the incoming Hub. Never replay its entrance on release.
   useLayoutEffect(() => {
@@ -1435,12 +1421,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     if (d.kind === "mobile-back") {
       const vw = d.viewportWidth;
       const clampedDx = Math.max(0, Math.min(vw, dx));
-      if (backMotion.current && swipeMoveRafRef.current === null) {
-        swipeMoveRafRef.current = requestAnimationFrame(() => {
-          swipeMoveRafRef.current = null;
-          if (swipeRef.current === d) backMotion.current?.paint(d.lastX - d.startX, vw, cssZoom);
-        });
-      }
+      backMotion.current?.schedule(d.lastX - d.startX);
       const crossedNow = clampedDx >= vw * d.backThreshold || (d.vx > 0.45 && clampedDx > 48);
       if (crossedNow && !d.crossed) {
         d.crossed = true;
@@ -1528,30 +1509,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     if (d.kind === "mobile-back") {
       const shouldCommit = dx >= vw * d.backThreshold || (d.vx > 0.45 && dx > 48);
       if (shouldCommit && !d.crossed) triggerHaptic(api.platform, api.ui, "light");
-      const app = root.current;
-      const stage = stageRef.current;
-      const motion = backMotion.current;
-      if (d.reducedMotion || !app || !stage || !motion?.hub) {
-        resetSwipeVisuals();
-        if (shouldCommit) api.goBackMobile();
-        return;
-      }
-
       removeTouchMove.current?.();
       removeTouchMove.current = null;
-      // Flush the last move even when release arrives before the next animation frame.
-      motion.paint(dx, vw, cssZoom);
-      const style = getComputedStyle(stage);
-      void style.translate;
-      const remaining = (shouldCommit ? vw : 0) - Math.min(vw, Math.max(0, dx));
-      const timing = releaseTiming(style, remaining / cssZoom, vw / cssZoom, d.vx / cssZoom, !shouldCommit);
-      app.style.setProperty("--swipe-time", `${timing.duration}ms`);
-      app.style.setProperty("--swipe-ease", timing.easing);
-      app.dataset.swipeSettle = shouldCommit ? "commit" : "return";
-      motion.paint(shouldCommit ? vw : 0, vw, cssZoom);
-      const animation = stage
-        .getAnimations?.()
-        .find((a) => "transitionProperty" in a && a.transitionProperty === "translate");
+      const animation = d.reducedMotion ? null : backMotion.current?.settle(shouldCommit, dx, d.vx);
       if (shouldCommit && !api.goBackMobile()) {
         resetSwipeVisuals();
         return;

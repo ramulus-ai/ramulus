@@ -8,6 +8,7 @@ import { createStore } from "zustand/vanilla";
 import { I18nProvider } from "../../i18n.tsx";
 import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
+import { swipeStart } from "../../shell/swipe.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import type { ComposerEditorProps } from "../LazyComposerEditor.tsx";
 import { type Draft, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
@@ -172,6 +173,15 @@ it("keeps attribution visible without exposing write or approval controls to a r
   expect(screen.queryByRole("textbox")).toBeNull();
   expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Allow once" })).toBeNull();
+});
+
+it("allows back swipes on shared messages while reserving the composer for editing", () => {
+  renderWorkspace("one", "collaborate");
+  const message = screen.getByRole("article", { name: "Robin" });
+  expect(swipeStart(message)).toBe("reading");
+  expect(message.closest(".scroll")?.getAttribute("data-pin")).toBe("latest");
+  expect(swipeStart(screen.getByRole("textbox"))).toBeNull();
+  expect(screen.getByRole("textbox").closest(".scroll-stage")).toBeNull();
 });
 
 it("only the initiator can answer for the selected turn", async () => {

@@ -14,6 +14,7 @@ import { QueueButton, SendButton, StopButton } from "../ComposerButtons.tsx";
 import { DraftWelcome } from "../DraftWelcome.tsx";
 import { JumpToLatest } from "../JumpToLatest.tsx";
 import { LazyComposerEditor } from "../LazyComposerEditor.tsx";
+import { ThreadScroll, ThreadStage } from "../ThreadStage.tsx";
 import { useThreadScroll } from "../use-thread-scroll.ts";
 import { errorText } from "./error.ts";
 import {
@@ -273,19 +274,8 @@ export function TeamConversation({
   }
   return (
     <div className="conv team-conv">
-      <div
-        className="scroll-stage"
-        data-shell-swipe="reading"
-        ref={stageRef}
-        data-scroll-top="false"
-        data-scroll-bottom="false"
-      >
-        <div
-          className="scroll"
-          ref={scrollRef}
-          data-auto-scroll={pinned || undefined}
-          data-pin={pinned ? "latest" : "reading"}
-        >
+      <ThreadStage stageRef={stageRef}>
+        <ThreadScroll scrollRef={scrollRef} pinned={pinned}>
           <div className="col" ref={colRef} data-ready="true">
             {thread ? (
               thread.turns[0]?.authorMemberId !== thread.createdByMemberId && (
@@ -323,9 +313,9 @@ export function TeamConversation({
               />
             ))}
           </div>
-        </div>
+        </ThreadScroll>
         <JumpToLatest visible={showJump} unseen={0} executing={!!queued} onJump={jumpToLatest} />
-      </div>
+      </ThreadStage>
       {dock}
     </div>
   );

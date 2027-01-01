@@ -150,6 +150,7 @@ import {
   ThreadSelectionBar,
   type ThreadSelectionQuote,
 } from "./ThreadSelectionBar.tsx";
+import { ThreadScroll, ThreadStage } from "./ThreadStage.tsx";
 import { TurnNavigator } from "./TurnNavigator.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import {
@@ -5314,13 +5315,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   return (
     /* biome-ignore lint/a11y/noStaticElementInteractions: delegates Cmd/Ctrl+ArrowUp/Down turn jumping, Cmd/Ctrl+F find, and 5-group conversation context menu */
     <div className="conv" data-executing={executing} onKeyDown={onThreadKeyDown} onContextMenu={onConvContextMenu}>
-      <div
-        className="scroll-stage"
-        data-shell-swipe="reading"
-        ref={stageRef}
-        data-scroll-top="false"
-        data-scroll-bottom="false"
-      >
+      <ThreadStage stageRef={stageRef}>
         {retryingConv ? <div className="swr-bar conv-swr-bar" aria-hidden="true" /> : null}
         {findOpen ? (
           <search className="conv-findbar" aria-label={t("chat.find")}>
@@ -5508,12 +5503,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               );
             })()
           : null}
-        <div
-          className="scroll"
-          ref={scrollRef}
-          data-auto-scroll={(pinned && !conv?.hasNewer) || undefined}
-          data-pin={pinned && !conv?.hasNewer ? "latest" : "reading"}
-        >
+        <ThreadScroll scrollRef={scrollRef} pinned={pinned && !conv?.hasNewer}>
           <div
             className="col"
             ref={colRef}
@@ -5752,7 +5742,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             ) : null}
             {historyRecovery}
           </div>
-        </div>
+        </ThreadScroll>
         {turnNavigator}
         {conv?.hasNewer && convReady && !openingLatest ? (
           <div className="conv-history-bar" role="status">
@@ -5849,7 +5839,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           resolveTurnIndex={resolveSelectionTurnIndex}
           resolveForkStrategyBadge={resolveSelectionForkBadge}
         />
-      </div>
+      </ThreadStage>
       {isNativeSubagent ? (
         <section
           className="subagent-managed-dock"

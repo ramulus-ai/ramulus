@@ -30,6 +30,7 @@ import {
   animateTabStripFlip,
   cancelStageMotion,
   captureMobileCreateComposer,
+  createMobileBackMotion,
   handoffMobileCreate,
   isPhoneTurn,
   isTabletTurn,
@@ -65,6 +66,58 @@ describe("atomic openTab, tab-info isolation, divider 50/50 reset, and stage-mot
     vi.restoreAllMocks();
     cleanup();
     document.documentElement.classList.remove("is-shell-resizing");
+  });
+
+  it("coalesces back gestures and clears the entire mobile stack on interruption", () => {
+    const { container: app } = render(
+      <>
+        <main className="stage" />
+        <header className="mob-top" data-mode="detail" />
+        <header className="mob-top" data-mode="hub" />
+        <div className="mob-substrip" />
+        <div className="mob-hub">
+          <div className="mob-hub-scroll" />
+        </div>
+        <div className="mob-swipe-shadow" />
+      </>,
+    );
+    const stage = app.querySelector("main")!;
+    const frames = new Map<number, FrameRequestCallback>();
+    let id = 0;
+    vi.spyOn(globalThis, "requestAnimationFrame").mockImplementation((fn) => {
+      frames.set(++id, fn);
+      return id;
+    });
+    vi.spyOn(globalThis, "cancelAnimationFrame").mockImplementation((id) => {
+      frames.delete(id);
+    });
+    const motion = createMobileBackMotion(app, stage, 390, 1.25);
+    motion.paint(25);
+    motion.schedule(50);
+    motion.schedule(100);
+    expect(frames.size).toBe(1);
+    expect(stage.style.translate).toBe("20px");
+    frames.get(id)!(0);
+    frames.delete(id);
+    expect(stage.style.translate).toBe("80px");
+    expect(app.querySelector<HTMLElement>(".mob-substrip")?.style.translate).toBe("80px");
+    expect(app.querySelector<HTMLElement>('[data-mode="hub"]')?.style.translate).toContain("%");
+    expect(app.querySelector<HTMLElement>(".mob-hub-scroll")?.style.transform).toContain("scale(");
+    expect(app.style.cssText).toBe("");
+
+    motion.schedule(130);
+    motion.settle(true, 175, 0.5);
+    expect(frames.size).toBe(0);
+    expect(stage.style.translate).toBe("312px");
+    expect(app.dataset.swipeSettle).toBe("commit");
+    expect(app.style.getPropertyValue("--swipe-time")).toMatch(/^\d+ms$/);
+    motion.clear();
+    expect(app.dataset.swipeSettle).toBeUndefined();
+    expect(app.style.cssText).toBe("");
+    for (const el of app.querySelectorAll<HTMLElement>("*")) expect(el.style.cssText).toBe("");
+    motion.schedule(80);
+    motion.clear();
+    expect(frames.size).toBe(0);
   });
 
   it("commits openTab atomically in a single UiStore notification and invokes tabs.prefetch immediately", () => {
