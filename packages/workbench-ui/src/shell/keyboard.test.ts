@@ -496,6 +496,77 @@ describe("keyboard-motion GPU glide math and lifecycle", () => {
     }
   });
 
+  it.each([
+    { fit: true, remaining: 5, duration: 150 },
+    { fit: true, remaining: 50, duration: 0 },
+    { fit: false, remaining: 50, duration: 250 },
+  ])(
+    "retargets a phone dismissal from the visible dock when the last $remaining pixels clear (fit=$fit, $duration ms)",
+    ({ fit, remaining, duration }) => {
+      const app = document.body.appendChild(document.createElement("div"));
+      app.dataset.tier = "mobile";
+      app.innerHTML = '<div class="conv"><div class="dock"></div></div>';
+      const dock = app.querySelector<HTMLElement>(".dock")!;
+      let top = 0;
+      let offset = 0;
+      vi.spyOn(dock, "getBoundingClientRect").mockImplementation(() => new DOMRect(0, top + offset, 390, 60));
+      const original = Object.getOwnPropertyDescriptor(Element.prototype, "animate");
+      const animate = vi.fn((_frames: Keyframe[]) => ({
+        cancel: () => {
+          offset = 0;
+        },
+        onfinish: null as (() => void) | null,
+      }));
+      Object.defineProperty(Element.prototype, "animate", { configurable: true, value: animate });
+      const controller = createKeyboardMotionController({
+        getAppEl: () => app,
+        commitLayout(kb, opts) {
+          if (opts?.stateOnly) return;
+          // The bottom navigation can return above the intermediate landing point.
+          top = kb.viewportHeight - 60 - (!fit && !kb.inset ? 80 : 0);
+        },
+      });
+      const frame = (inset: number, phase: KeyboardState["phase"], ms: number) => {
+        controller.apply(
+          {
+            ...getKeyboardState(),
+            stableWidth: 390,
+            stableHeight: 800,
+            viewportHeight: 800 - inset,
+            inset,
+            rawHeight: inset,
+            targetHeight: fit ? null : inset,
+            open: inset >= 100,
+            phase,
+            durationMs: fit ? 320 : ms,
+            viewportDurationMs: fit ? ms : 0,
+          },
+          1,
+          fit,
+          !ms && phase === "closing",
+        );
+      };
+      try {
+        frame(320, "open", 0);
+        frame(remaining, "closing", 240);
+        offset = -70;
+        const visible = dock.getBoundingClientRect().top;
+        frame(0, "closing", duration);
+        const rest = fit ? 740 : 660;
+        expect(top).toBe(rest);
+        expect(animate.mock.calls.at(-1)?.[0][0]?.transform).toBe(`translate3d(0, ${visible - rest}px, 0)`);
+        frame(0, "closed", 0);
+        animate.mock.results.at(-1)?.value.onfinish?.();
+        expect(dock.getBoundingClientRect().top).toBe(rest);
+        expect(isKeyboardAnimating()).toBe(false);
+      } finally {
+        controller.dispose();
+        if (original) Object.defineProperty(Element.prototype, "animate", original);
+        else Reflect.deleteProperty(Element.prototype, "animate");
+      }
+    },
+  );
+
   it("starts the native phone Talk dock and message clip on the same dismissal frame", () => {
     const app = document.body.appendChild(document.createElement("div"));
     app.dataset.tier = "mobile";
