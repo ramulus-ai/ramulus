@@ -563,7 +563,7 @@ export function scheduleWorkbenchIdlePrewarm(opts?: { forceInTest?: boolean; fil
   );
 }
 
-function scheduleIdleSteps(steps: Array<() => Promise<unknown>>, onSkip?: () => void) {
+export function scheduleIdleSteps(steps: Array<() => Promise<unknown>>, onSkip?: () => void) {
   let cancelled = false;
   let timer: number | undefined;
   let idle: number | undefined;

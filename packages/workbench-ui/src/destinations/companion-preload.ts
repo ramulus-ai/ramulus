@@ -1,19 +1,11 @@
 import type { HostStore } from "@ramulus/client";
-import { rememberCompanionMessagePrefetch } from "../companion/companion-message-prefetch.ts";
+import { prefetchCompanionTalk } from "../companion/companion-message-prefetch.ts";
 import { companionIdOfTabKey, isBorrowedWorkbenchTabKey } from "../companion/keys.ts";
 import { keyType } from "../shell/api.ts";
-import { prefetchWorkbenchTab } from "../workbench/model/file-preload.ts";
+import { isDataSaverEnabled, prefetchWorkbenchTab, scheduleIdleSteps } from "../workbench/model/file-preload.ts";
 
 export type CompanionTabPrefetchPriority = "surface" | "hover" | "commit";
 export type CompanionSurfacePreloader = (key: string) => Promise<void>;
-
-const IDLE_PREWARM_DELAY_MS = 600;
-
-function isDataSaverEnabled(): boolean {
-  if (typeof navigator === "undefined") return false;
-  const conn = (navigator as Navigator & { connection?: { saveData?: boolean; effectiveType?: string } }).connection;
-  return Boolean(conn?.saveData || conn?.effectiveType === "2g" || conn?.effectiveType === "slow-2g");
-}
 
 function isWorkbenchTab(key: string): boolean {
   const type = keyType(key);
@@ -36,10 +28,7 @@ export function prefetchCompanionTab(
   const surface = preloadSurface(key).catch(() => undefined);
   if (priority !== "surface" && keyType(key) === "companion-talk") {
     const companionId = companionIdOfTabKey(key);
-    if (companionId) {
-      const read = host.prefetchCompanionMessages?.(companionId, priority === "commit" ? "commit" : "hover");
-      if (read) rememberCompanionMessagePrefetch(host, companionId, null, Promise.resolve(read));
-    }
+    if (companionId) prefetchCompanionTalk(host, companionId, priority);
   }
   return surface;
 }
@@ -51,38 +40,10 @@ export function scheduleAdjacentCompanionTabs(
   preloadSurface: CompanionSurfacePreloader,
 ): (() => void) | undefined {
   if (keys.length === 0 || typeof window === "undefined" || isDataSaverEnabled()) return undefined;
-  const steps = keys.map((key) => () => prefetchCompanionTab(host, key, "hover", preloadSurface));
-  let cancelled = false;
-  let timer: number | undefined;
-  let idle: number | undefined;
-
-  const schedule = () => {
-    if (cancelled || steps.length === 0) return;
-    if (document.hidden) {
-      document.addEventListener("visibilitychange", schedule, { once: true });
-      return;
-    }
-    timer = window.setTimeout(() => {
-      if (typeof window.requestIdleCallback === "function") {
-        idle = window.requestIdleCallback(runNext, { timeout: 1500 });
-      } else {
-        runNext();
-      }
-    }, IDLE_PREWARM_DELAY_MS);
-  };
-  const runNext = () => {
-    if (cancelled) return;
-    if (document.hidden) return schedule();
-    if (isDataSaverEnabled()) return;
-    const task = steps.shift();
-    if (task) void task().then(schedule, schedule);
-  };
-
-  schedule();
-  return () => {
-    cancelled = true;
-    window.clearTimeout(timer);
-    if (idle !== undefined) window.cancelIdleCallback?.(idle);
-    document.removeEventListener("visibilitychange", schedule);
-  };
+  return scheduleIdleSteps(
+    keys.map(
+      (key) => () =>
+        prefetchCompanionTab(host, key, keyType(key) === "companion-talk" ? "hover" : "surface", preloadSurface),
+    ),
+  );
 }

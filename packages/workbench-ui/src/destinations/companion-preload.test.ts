@@ -1,5 +1,6 @@
 import type { HostStore } from "@ramulus/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import * as workbench from "../workbench/model/file-preload.ts";
 import { prefetchCompanionTab, scheduleAdjacentCompanionTabs } from "./companion-preload.ts";
 
 const hostWithPrefetch = () =>
@@ -58,6 +59,19 @@ describe("Companion tab preloading", () => {
     await vi.advanceTimersByTimeAsync(600);
     expect(preload).toHaveBeenCalledTimes(3);
     expect(host.prefetchCompanionMessages).toHaveBeenCalledWith("companion-b", "hover");
+    cancel?.();
+  });
+
+  it("leaves neighboring file and diff contents until the user shows intent", async () => {
+    vi.useFakeTimers();
+    vi.stubGlobal("requestIdleCallback", undefined);
+    vi.spyOn(document, "hidden", "get").mockReturnValue(false);
+    const prefetch = vi.spyOn(workbench, "prefetchWorkbenchTab").mockImplementation(() => {});
+    const host = hostWithPrefetch();
+    const keys = ["file:ws:readme.md", "diff:ws:unstaged:readme.md"];
+    const cancel = scheduleAdjacentCompanionTabs(host, keys, vi.fn());
+    await vi.advanceTimersByTimeAsync(1200);
+    expect(prefetch.mock.calls).toEqual(keys.map((key) => [host, key, "surface"]));
     cancel?.();
   });
 });

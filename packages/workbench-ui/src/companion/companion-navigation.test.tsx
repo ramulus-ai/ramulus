@@ -6,6 +6,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { companionDestination } from "../destinations/companion.tsx";
+import { prefetchCompanionTab } from "../destinations/companion-preload.ts";
 import { CompanionTabRender, CompanionTopActions } from "../destinations/companion-views.tsx";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
@@ -333,6 +334,54 @@ it("prepares only the last selected thread and shares the read with both a quick
   expect(host.getCompanionConversation!(owner)).toBeUndefined();
   expect(turns).not.toHaveBeenCalled();
   expect(permissions).not.toHaveBeenCalled();
+});
+
+it("reuses a completed Talk prefetch when the visible reader opens", async () => {
+  const { host, client } = await setup();
+  const reads = vi.spyOn(client, "messages");
+  await prefetchCompanionTab(host, companionTalkKey(other), "commit", async () => {});
+  await waitFor(() => expect(host.getCompanionConversation!(other)?.status).toBe("ready"));
+  await openCompanionMessages(host, other, null);
+  expect(reads).toHaveBeenCalledTimes(1);
+
+  // Hovering an already loaded row must not renew the timestamp without a read.
+  vi.spyOn(Date, "now").mockReturnValue(Date.now() + 6_000);
+  await prefetchCompanionTab(host, companionTalkKey(other), "hover", async () => {});
+  expect(reads).toHaveBeenCalledTimes(1);
+  await openCompanionMessages(host, other, null);
+  expect(reads).toHaveBeenCalledTimes(2);
+});
+
+it("loads all messages when a matter window prevented a Talk prefetch", async () => {
+  const { host, client } = await setup("mobile");
+  await openCompanionMessages(host, other, "release-readiness");
+  const reads = vi.spyOn(client, "messages");
+  await prefetchCompanionTab(host, companionTalkKey(other), "commit", async () => {});
+  expect(reads).not.toHaveBeenCalled();
+  await openCompanionMessages(host, other, null);
+  expect(reads).toHaveBeenCalledTimes(1);
+  expect(host.getCompanionConversation!(other)).toMatchObject({ status: "ready", matterId: null });
+});
+
+it("retries a failed hidden Talk read as soon as the reader opens", async () => {
+  const { host, client } = await setup("mobile");
+  const reads = vi.spyOn(client, "messages").mockRejectedValueOnce(new Error("Unavailable"));
+  await prefetchCompanionTab(host, companionTalkKey(other), "commit", async () => {});
+  await waitFor(() => expect(host.getCompanionConversation!(other)?.status).toBe("error"));
+  await openCompanionMessages(host, other, null);
+  expect(reads).toHaveBeenCalledTimes(2);
+  expect(host.getCompanionConversation!(other)?.status).toBe("ready");
+});
+
+it("leaves a saved reading position for the foreground Talk window to restore", async () => {
+  const { host, client } = await setup("mobile");
+  saveCompanionScrollAnchor(other, { atBottom: false, seq: 12, updatedAt: Date.now() });
+  const prefetch = vi.spyOn(host, "prefetchCompanionMessages");
+  const reads = vi.spyOn(client, "messages");
+  await prefetchCompanionTab(host, companionTalkKey(other), "hover", async () => {});
+  expect(prefetch).not.toHaveBeenCalled();
+  await openCompanionMessages(host, other, null);
+  expect(reads.mock.calls[0]?.[1]).toMatchObject({ limit: 50 });
 });
 
 it("prepares text rows without activating the hidden Talk and reuses them when opened", async () => {

@@ -86,7 +86,7 @@ import {
 } from "../workbench/voice-player.ts";
 import type { CompanionPoseState } from "./CompanionAvatar.tsx";
 import { confirmCompanionChange, rememberInterruptedRequest, showCompanionResumed } from "./companion-lifecycle.tsx";
-import { hasFreshCompanionMessagePrefetch } from "./companion-message-prefetch.ts";
+import { COMPANION_MESSAGES_TTL_MS, hasFreshCompanionMessagePrefetch } from "./companion-message-prefetch.ts";
 import { companionTurnKey, openCompanionViewTab } from "./keys.ts";
 
 /** Tabs of the Companion right sidebar (stored in the shell's `rtab.companion`). */
@@ -112,7 +112,6 @@ const COMPANION_CONFIG_TTL_MS = 15_000;
 const COMPANION_MATTERS_TTL_MS = 15_000;
 const COMPANION_WORKERS_TTL_MS = 15_000;
 const COMPANION_DELEGATIONS_TTL_MS = 5_000;
-const COMPANION_MESSAGES_TTL_MS = 5_000;
 
 const dedupCache = new WeakMap<HostStore, { pending: Map<string, Promise<unknown>>; fetchedAt: Map<string, number> }>();
 const MAX_COMPANION_READ_TIMESTAMPS = 256;
@@ -639,8 +638,12 @@ export async function prepareCompanionInbox(
 /** Navigation and the mounted reader share the same freshness check and SDK read. */
 export function openCompanionMessages(host: HostStore, companionId: string, matterId?: string | null) {
   const current = host.getCompanionConversation?.(companionId) ?? host.getState().companionConversations?.[companionId];
-  const fresh = current?.status === "ready" && !current.cached && (current.matterId ?? null) === (matterId ?? null);
-  if (!fresh && matterId == null && hasFreshCompanionMessagePrefetch(host, companionId, null)) {
+  const fresh =
+    current?.status === "ready" &&
+    !current.cached &&
+    !current.error &&
+    (current.matterId ?? null) === (matterId ?? null);
+  if (fresh && hasFreshCompanionMessagePrefetch(current)) {
     return Promise.resolve();
   }
   return runDedupedLoad(
