@@ -11601,7 +11601,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.cfg.manageConnectors": "Управление коннекторами",
   "companion.cfg.composioConnectedApps":
     "{count, plural, one {# приложение} few {# приложения} many {# приложений} other {# приложения}} привязано через Composio",
-  "companion.cfg.composioDisconnected": "Подключите почту, календарь и другие приложения.",
+  "companion.cfg.composioDisconnected": "Подключите более 100 сервисов MCP",
   "companion.access.change": "Изменить доступ",
   "companion.cfg.addCapabilities": "Добавить функции",
   "companion.cfg.browseSkills": "Найти навыки",

@@ -11865,7 +11865,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "companion.cfg.capabilities": "Verbundene Apps & Fähigkeiten",
   "companion.cfg.manageConnectors": "Konnektoren verwalten",
   "companion.cfg.composioConnectedApps": "{count, plural, one {# App} other {# Apps}} über Composio verknüpft",
-  "companion.cfg.composioDisconnected": "Verbinde z. B. E-Mail und Kalender.",
+  "companion.cfg.composioDisconnected": "Mit über 100 MCP-Diensten verbinden",
   "companion.access.change": "Zugriff ändern",
   "companion.cfg.addCapabilities": "Funktionen hinzufügen",
   "companion.cfg.browseSkills": "Skills durchsuchen",

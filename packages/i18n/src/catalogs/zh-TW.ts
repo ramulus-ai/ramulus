@@ -11051,7 +11051,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "companion.cfg.capabilities": "已連接應用程式與能力",
   "companion.cfg.manageConnectors": "管理連接器",
   "companion.cfg.composioConnectedApps": "已透過 Composio 連結 {count} 個應用程式",
-  "companion.cfg.composioDisconnected": "可連接電子郵件、行事曆等應用程式。",
+  "companion.cfg.composioDisconnected": "連接 100+ MCP 服務",
   "companion.access.change": "變更權限",
   "companion.cfg.addCapabilities": "新增功能",
   "companion.cfg.browseSkills": "瀏覽技能",

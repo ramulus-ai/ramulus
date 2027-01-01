@@ -12331,7 +12331,7 @@ export const zhCN = {
   "companion.cfg.capabilities": "已连接应用与能力",
   "companion.cfg.manageConnectors": "管理连接器",
   "companion.cfg.composioConnectedApps": "已通过 Composio 连接 {count} 个应用",
-  "companion.cfg.composioDisconnected": "可连接邮箱、日历等应用。",
+  "companion.cfg.composioDisconnected": "连接 100+ MCP 服务",
   "companion.access.change": "更改权限",
   "companion.cfg.skillsAndTools": "技能和工具",
   "companion.cfg.capabilitiesFor": "{name} 的能力",
