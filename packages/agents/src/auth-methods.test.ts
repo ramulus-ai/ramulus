@@ -7,6 +7,7 @@ import { additionalAcpAgents } from "./acp-agents.ts";
 import { claudeAuthMethods, createClaudeAdapter } from "./claude.ts";
 import { codexAuthMethods, createCodexAdapter } from "./codex.ts";
 import { AGY_API_KEY_MODE_ENV } from "./internal/acp-discovery.ts";
+import { hermesHome } from "./internal/hermes-home.ts";
 import { discoverNativeLoopbackGateways } from "./internal/native-gateways.ts";
 import { binaryOverrideVar } from "./internal/process.ts";
 import { profileConfigText, stripJsonProviderSecrets, stripYamlInlineApiKeys } from "./internal/profile-config.ts";
@@ -26,6 +27,29 @@ function makeTempDir(prefix: string): string {
 }
 
 describe("account preferences", () => {
+  it("resolves Hermes platform defaults, release suffixes and explicit homes consistently", () => {
+    const env = { HOME: "home", LocalAppData: "local", HERMES_DATA_DIR_SUFFIX: "-beta" };
+    expect(hermesHome(env, undefined, "win32")).toBe(join("local", "hermes-beta"));
+    expect(hermesHome({ USERPROFILE: "user" }, undefined, "win32")).toBe(join("user", "AppData", "Local", "hermes"));
+    expect(hermesHome(env, undefined, "darwin")).toBe(join("home", ".hermes-beta"));
+    expect(hermesHome({ ...env, HERMES_HOME: "selected" }, undefined, "win32")).toBe("selected");
+  });
+
+  it("does not claim login from a different Hermes data directory", async () => {
+    const root = makeTempDir("hermes-login-");
+    const env = { HOME: root, LOCALAPPDATA: join(root, "local"), XDG_CONFIG_HOME: join(root, "xdg") };
+    const stale = join(env.XDG_CONFIG_HOME, "hermes");
+    mkdirSync(stale, { recursive: true });
+    writeFileSync(join(stale, ".env"), "NOUS_API_KEY=other-account");
+    const probe = additionalAcpAgents.find((agent) => agent.id === "hermes")!.probeLogin!;
+    expect((await probe("hermes", env)).state).toBe("needs-login");
+    const active = hermesHome(env);
+    mkdirSync(active, { recursive: true });
+    writeFileSync(join(active, ".env"), "OPENROUTER_API_KEY=active-account");
+    const result = await probe("hermes", env);
+    expect(result.auth?.accounts.map((entry) => entry.provider)).toEqual(["openrouter"]);
+  });
+
   it("retains provider and model names without carrying over auth helpers or embedded credentials", () => {
     const sanitized = profileConfigText(
       "settings.json",

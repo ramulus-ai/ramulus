@@ -14,7 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import {
   type NativeHistoryTurn,
@@ -26,6 +26,7 @@ import stripJsonComments from "strip-json-comments";
 import { parse as parseYaml } from "yaml";
 import { normalizeCwdKey } from "../native-history.ts";
 import { readBoundedJsonlTurns, readJsonlHead } from "./bounded-jsonl.ts";
+import { hermesHome, hermesInstallRoot } from "./hermes-home.ts";
 import { linkDirIfPresent, linkFileIfPresent, linkInput, stageInputs } from "./isolation-links.ts";
 import { obj, parseLine, str } from "./json.ts";
 import { agentFilePath } from "./paths.ts";
@@ -820,8 +821,11 @@ export const isolateHermesDiscovery: IsolateAcpDiscovery = async (directory, cwd
   // Catalog discovery starts in the disposable directory. Resolve relative native
   // settings against the original launch directory before changing HERMES_HOME.
   const base = cwd === directory ? process.cwd() : cwd;
-  const source = resolve(base, env.HERMES_HOME?.trim() || join(env.HOME || env.USERPROFILE || homedir(), ".hermes"));
-  const tools = resolve(base, env.HERMES_RUNTIME_DIR?.trim() || join(source, "tools"));
+  const source = resolve(base, hermesHome(env));
+  const root = hermesInstallRoot(source);
+  const installs = join(root, "installs");
+  const owner = await realpath(installs).then(dirname, () => root);
+  const tools = resolve(base, env.HERMES_RUNTIME_DIR?.trim() || join(owner, "tools"));
   const runtime = await realpath(tools).catch((error: unknown) => {
     if (!isMissing(error)) throw error;
     return tools;
@@ -857,7 +861,7 @@ export const isolateHermesDiscovery: IsolateAcpDiscovery = async (directory, cwd
       "models_dev_cache.etag",
       "provider_models_cache.json",
     ].map((name) => linkFileIfPresent(join(source, name), join(directory, name))),
-    linkDirIfPresent(join(source, "installs"), join(directory, "installs")),
+    linkDirIfPresent(installs, join(directory, "installs")),
     linkDirIfPresent(join(source, "runtime"), join(directory, "runtime")),
     ...["model_catalog.json", "reasoning_caps.json", "openrouter_curated_catalog.json"].map((name) =>
       copyInput(join(source, "cache", name), join(cache, name)),

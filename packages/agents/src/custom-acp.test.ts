@@ -1027,9 +1027,7 @@ describe("Official ACP Registry client & secure archive installer", () => {
     const srcDir = join(dir, "src");
     await mkdir(join(srcDir, "bin"), { recursive: true });
     await writeFile(join(srcDir, "bin", "my-acp"), "#!/bin/sh\necho ok\n", { mode: 0o755 });
-    const tgzPath = join(dir, "agent.tar.gz");
-    execFileSync("tar", ["-czf", tgzPath, "-C", srcDir, "bin"]);
-    const archiveBytes = await (await import("node:fs/promises")).readFile(tgzPath);
+    const archiveBytes = execFileSync("tar", ["-czf", "-", "bin"], { cwd: srcDir });
     const sha256 = createHash("sha256").update(archiveBytes).digest("hex");
 
     const fetchMock: typeof fetch = async () => new Response(archiveBytes, { status: 200 });
@@ -1048,6 +1046,26 @@ describe("Official ACP Registry client & secure archive installer", () => {
     });
     expect(result.sha256).toBe(sha256);
     expect(result.executablePath).toContain("my-acp");
+
+    if (process.platform === "win32") {
+      // A Windows runner under Git Bash also has GNU tar on PATH. ZIP requires bsdtar.
+      const tar = join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
+      execFileSync(tar, ["-a", "-cf", "agent.zip", "bin"], { cwd: srcDir });
+      const zip = await readFile(join(srcDir, "agent.zip"));
+      const archive = "https://example.com/releases/agent.zip";
+      const installed = await installAcpRegistryBinary({
+        target: {
+          archive,
+          cmd: "./bin/my-acp",
+          args: [],
+          env: {},
+          sha256: createHash("sha256").update(zip).digest("hex"),
+        },
+        installDir: join(dir, "zip install"),
+        fetchImpl: async () => new Response(zip),
+      });
+      expect(await readFile(installed.executablePath, "utf8")).toBe("#!/bin/sh\necho ok\n");
+    }
 
     await expect(
       installAcpRegistryBinary({

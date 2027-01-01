@@ -11,6 +11,7 @@ import { type ExecutorId, isLocalMagpieEndpoint } from "@ramulus/core";
 import stripJsonComments from "strip-json-comments";
 import { parse as parseYaml } from "yaml";
 import { miniMaxConfigDir } from "./acp-discovery.ts";
+import { hermesHome } from "./hermes-home.ts";
 import { type JsonObject, obj, parseLine, str } from "./json.ts";
 
 const PLACEHOLDER_SECRET_RE =
@@ -931,9 +932,8 @@ export async function detectNativeGatewayForExecutor(
       return null;
     }
     case "hermes": {
-      const hermesHome = env.HERMES_HOME?.trim() || join(home, ".hermes");
-      const cfg =
-        (await readTextSafe(join(hermesHome, "config.yaml"))) ?? (await readTextSafe(join(hermesHome, "config.yml")));
+      const dir = hermesHome(env, home);
+      const cfg = (await readTextSafe(join(dir, "config.yaml"))) ?? (await readTextSafe(join(dir, "config.yml")));
       const m = cfg?.match(/^\s*base_url\s*:\s*["']?(https?:\/\/[^"'\s#]+)["']?/m);
       if (m?.[1]) {
         return { baseUrl: m[1], label: safeGatewayOriginLabel(m[1]), provider: "hermes" };

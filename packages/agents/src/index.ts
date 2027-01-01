@@ -84,6 +84,7 @@ export {
   streamJsonlLines,
 } from "./internal/bounded-jsonl.ts";
 export { AgentError } from "./internal/errors.ts";
+export { hermesHome, linkHermesInstall } from "./internal/hermes-home.ts";
 export { redact, registerSecretRedactor } from "./internal/json.ts";
 export { vaultEnvVarName } from "./internal/library.ts";
 export { formatPromptText, imageAttachmentsOf, readImageBase64 } from "./internal/mentions.ts";

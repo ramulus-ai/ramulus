@@ -39,6 +39,7 @@ import {
   sanitizeAgyChildEnv,
 } from "./internal/acp-discovery.ts";
 import { MAGPIE_ACP_URL_ENV } from "./internal/acp-magpie.ts";
+import { hermesHome } from "./internal/hermes-home.ts";
 import { arr, type JsonObject, num, obj, str } from "./internal/json.ts";
 import { mergeOpenCodePermissionConfig } from "./internal/library.ts";
 import {
@@ -228,9 +229,8 @@ async function enrichDevinCatalogEfforts(
 }
 
 async function resolveHermesSessionModel(env: NodeJS.ProcessEnv): Promise<{ id: string; label: string } | null> {
-  const hermesHome = env.HERMES_HOME?.trim() || join(env.HOME || homedir(), ".hermes");
-  const cfgYaml =
-    (await readTextFile(join(hermesHome, "config.yaml"))) ?? (await readTextFile(join(hermesHome, "config.yml")));
+  const home = hermesHome(env);
+  const cfgYaml = (await readTextFile(join(home, "config.yaml"))) ?? (await readTextFile(join(home, "config.yml")));
   if (!cfgYaml) return null;
   const provider = cfgYaml.match(/^\s*provider:\s*["']?([^"'\s#]+)["']?/m)?.[1]?.trim();
   const model = cfgYaml.match(/^\s*default:\s*["']?([^"'\s#]+)["']?/m)?.[1]?.trim();
@@ -3211,10 +3211,7 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
       full: ["dont_ask", "yolo", "bypass", "full", "auto_approve"],
     },
     probeLogin: async (_binary, env): Promise<ProbeLoginReport> => {
-      const explicitHermesHome = env.HERMES_HOME?.trim() || "";
-      const home = env.HOME || homedir();
-      const xdgConfig = env.XDG_CONFIG_HOME?.trim() || join(home, ".config");
-      const hermesDirs = explicitHermesHome ? [explicitHermesHome] : [join(home, ".hermes"), join(xdgConfig, "hermes")];
+      const home = hermesHome(env);
       const accounts: AccountSummary[] = [];
       const addAccount = (
         provider: string,
@@ -3241,27 +3238,16 @@ const rawAdditionalAcpAgents: readonly AcpAgentConfig[] = [
         });
       };
 
-      let cfgYaml: string | null = null;
-      for (const hermesHome of hermesDirs) {
-        const [authChecks, dotEnvText, dirCfgYaml] = await Promise.all([
-          Promise.all(
-            ["portal_auth.json", "auth.json", "oauth.json"].map((f) => nonEmptyFileExists(join(hermesHome, f))),
-          ),
-          readTextFile(join(hermesHome, ".env")),
-          readTextFile(join(hermesHome, "config.yaml")).then((v) => v ?? readTextFile(join(hermesHome, "config.yml"))),
-        ]);
-
-        if (authChecks.some(Boolean)) {
-          addAccount("nous", "native_store", "subscription_oauth", "Nous Portal");
+      const [authChecks, dotEnvText, cfgYaml] = await Promise.all([
+        Promise.all(["portal_auth.json", "auth.json", "oauth.json"].map((f) => nonEmptyFileExists(join(home, f)))),
+        readTextFile(join(home, ".env")),
+        readTextFile(join(home, "config.yaml")).then((v) => v ?? readTextFile(join(home, "config.yml"))),
+      ]);
+      if (authChecks.some(Boolean)) addAccount("nous", "native_store", "subscription_oauth", "Nous Portal");
+      if (dotEnvText) {
+        for (const provider of parseDotEnvSecretProviders(dotEnvText)) {
+          addAccount(provider, "native_store", "api_key", `Hermes · ${provider}`);
         }
-
-        if (dotEnvText) {
-          for (const provider of parseDotEnvSecretProviders(dotEnvText)) {
-            addAccount(provider, "native_store", "api_key", `Hermes · ${provider}`);
-          }
-        }
-
-        if (!cfgYaml && dirCfgYaml) cfgYaml = dirCfgYaml;
       }
 
       const envChecks: Array<[string | undefined, string, string]> = [

@@ -27,12 +27,17 @@ export async function copyProfilePreferences(
   home: string,
   target: string,
   signal?: AbortSignal,
+  nativeDirectory?: string,
 ) {
   const spec = manifest.profile;
   let source: string | null = null;
-  for (const path of spec.defaultHomeRelPaths) {
-    source = await plainDirectory(home, path.split("/"));
-    if (source) break;
+  if (nativeDirectory) {
+    if ((await lstat(nativeDirectory))?.isDirectory()) source = nativeDirectory;
+  } else {
+    for (const path of spec.defaultHomeRelPaths) {
+      source = await plainDirectory(home, path.split("/"));
+      if (source) break;
+    }
   }
   if (!source) return false;
   const root = await realpath(source);

@@ -56,7 +56,16 @@ const secondaryLogins: Record<string, string[]> = {
   grok: ["GROK_AUTH_PROVIDER_COMMAND", "GROK_OIDC_ISSUER"],
   omp: ["GEMINI_API_KEY", "DASHSCOPE_API_KEY", "ZHIPU_API_KEY", "XAI_API_KEY"],
   codebuddy: ["CODEBUDDY_AUTH_TOKEN"],
-  hermes: ["GOOGLE_API_KEY", "MISTRAL_API_KEY", "MOONSHOT_API_KEY", "DASHSCOPE_API_KEY", "AWS_PROFILE", "OLLAMA_HOST"],
+  hermes: [
+    "GOOGLE_API_KEY",
+    "MISTRAL_API_KEY",
+    "MOONSHOT_API_KEY",
+    "DASHSCOPE_API_KEY",
+    "AWS_PROFILE",
+    "OLLAMA_HOST",
+    "HERMES_TUI_GATEWAY_URL",
+    "HERMES_PROFILE",
+  ],
   opencode: ["AWS_SECRET_ACCESS_KEY", "AWS_SESSION_TOKEN"],
 };
 
@@ -158,6 +167,51 @@ describe("account launch on the Host OS", () => {
     if (executor === "claude") expect(launch.env.CLAUDE_CODE_OAUTH_TOKEN).toBe("");
     if (executor === "gemini") expect(launch.env.GOOGLE_GENAI_USE_VERTEXAI).toBe("");
     expect(resolver.resolveForTarget({ workspaceId: "", executor }, null).env).toEqual({});
+  });
+
+  it("keeps Hermes dependencies available without linking the login or deleting the installation", async () => {
+    const root = join(home, "Hermes 安装");
+    const selected = join(root, "profiles", "work");
+    const install = join(root, "installs", "1234567890abcdef");
+    mkdirSync(selected, { recursive: true });
+    mkdirSync(install, { recursive: true });
+    writeFileSync(join(install, "facts.json"), "{}");
+    for (const dir of [root, selected]) {
+      writeFileSync(join(dir, ".env"), "NOUS_API_KEY=fixture");
+      writeFileSync(join(dir, "state.db"), "private");
+    }
+    const service = new ProfileService(home, repo, new Executors(adapters, repo), { ...env, HERMES_HOME: selected });
+    const managed = await service.create({ executor: "hermes", mode: "managed", name: "New", cloneBaseConfig: false });
+    expect(managed.clonedFromDefault).toBe(false);
+    expect(readdirSync(managed.directory)).toEqual(["installs"]);
+    // Simulate a profile created before the native CLI was installed.
+    rmSync(join(managed.directory, "installs"), { recursive: true });
+    await service.prepareHermesLogin(managed);
+    expect(readFileSync(join(managed.directory, "installs", "1234567890abcdef", "facts.json"), "utf8")).toBe("{}");
+    expect(await service.remove(managed.id)).toBe(true);
+    expect(readFileSync(join(install, "facts.json"), "utf8")).toBe("{}");
+    expect(readFileSync(join(selected, ".env"), "utf8")).toBe("NOUS_API_KEY=fixture");
+    const external = join(root, "external");
+    mkdirSync(external);
+    const existing = await service.create({
+      executor: "hermes",
+      mode: "external",
+      name: "Existing",
+      directory: external,
+    });
+    await service.prepareHermesLogin(existing);
+    expect(readdirSync(external)).toEqual([]);
+  });
+
+  it("does not follow a redirected Hermes dependency store into another login", async () => {
+    const root = join(home, "Hermes link");
+    const other = join(root, "other");
+    mkdirSync(other, { recursive: true });
+    writeFileSync(join(other, ".env"), "NOUS_API_KEY=fixture");
+    symlinkSync(other, join(root, "installs"), process.platform === "win32" ? "junction" : "dir");
+    const service = new ProfileService(home, repo, new Executors(adapters, repo), { ...env, HERMES_HOME: root });
+    const managed = await service.create({ executor: "hermes", mode: "managed", name: "Blank", cloneBaseConfig: true });
+    expect(readdirSync(managed.directory)).toEqual([]);
   });
 
   it("does not verify an empty CodeBuddy account using the shell's token", async () => {
@@ -287,7 +341,13 @@ describe("account launch on the Host OS", () => {
     ],
     ["codebuddy", ".codebuddy", "", "models.json", '[{"id":"demo","apiKey":"old-login"}]'],
     ["omp", ".omp/agent", "", "models.yml", "providers: {demo: {api_key: old-login, model: demo}}"],
-    ["hermes", ".hermes", "", "config.yaml", "model: demo\nOPENAI_API_KEY: old-login\n"],
+    [
+      "hermes",
+      process.platform === "win32" ? "AppData/Local/hermes" : ".hermes",
+      "",
+      "config.yaml",
+      "model: demo\nOPENAI_API_KEY: old-login\n",
+    ],
     ["kimi", ".kimi-code", "", "config.toml", 'model = "demo"\n[providers.example]\napi_key = "old-login"'],
     [
       "gemini",

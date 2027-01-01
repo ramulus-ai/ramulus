@@ -3045,9 +3045,9 @@ if (args[0] === "login" && args.includes("--device-code")) {
     process.platform === "win32" ? 15_000 : undefined,
   );
 
-  it("supports grok_device_code fallback channel, grok/hermes provider fallbacks, and ACP AuthMethodTerminal terminalArgs", async () => {
+  async function verifyGrokFallback() {
     const tmpDir = mkdtempSync(join(tmpdir(), "ramulus-term-auth-"));
-    cleanup.push(() => rmSync(tmpDir, { recursive: true, force: true }));
+    cleanup.push(() => rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 }));
 
     // Fake grok CLI for verifying grok_device_code channel fallback without pre-populated auth methods
     const fakeGrok = join(tmpDir, "fake-grok.mjs");
@@ -3087,6 +3087,9 @@ if (args[0] === "login" && args.includes("--device-auth")) {
     });
     try {
       expect(device).not.toBeNull();
+      await expect
+        .poll(() => hGrok.host.authService.get(grokDev.id)?.deviceCode?.userCode, { timeout: 5_000 })
+        .toBe("GROK-1234");
       const cancelled = await fetch(hGrok.origin + AuthSessionRoutes.cancel(grokDev.id), {
         method: "POST",
         headers: hGrok.operator,
@@ -3098,7 +3101,7 @@ if (args[0] === "login" && args.includes("--device-auth")) {
       device?.unsubscribe();
     }
 
-    // Fallback provider mapping when methodProvider is null: grok -> xai, hermes -> openrouter, hermes_portal -> nous
+    // A second sign-in should be available as soon as the cancelled CLI exits.
     const grokKeyRes = await fetch(hGrok.origin + AuthSessionRoutes.create, {
       method: "POST",
       headers: hGrok.operator,
@@ -3110,7 +3113,14 @@ if (args[0] === "login" && args.includes("--device-auth")) {
     });
     expect(grokKeyRes.status).toBe(201);
     expect(hGrok.host.vault.list().find((c) => c.provider === "xai")).toBeTruthy();
+  }
+  it(
+    "cancels grok_device_code and allows an xai key after PTY exit",
+    verifyGrokFallback,
+    process.platform === "win32" ? 15_000 : undefined,
+  );
 
+  it("falls back to OpenRouter for Hermes keys and Nous for the portal", async () => {
     const hermesAdapter = createControlledAdapter("hermes");
     hermesAdapter.probe = async () => ({
       status: "needs-login",
@@ -3168,7 +3178,11 @@ if (args[0] === "login" && args.includes("--device-auth")) {
     });
     expect(hermesPortalKey.status).toBe(201);
     expect(hHermes.host.vault.list().some((c) => c.provider === "nous")).toBe(true);
+  });
 
+  async function verifyCustomTerminalArgs() {
+    const tmpDir = mkdtempSync(join(tmpdir(), "ramulus-acp-terminal-"));
+    cleanup.push(() => rmSync(tmpDir, { recursive: true, force: true, maxRetries: 5 }));
     // validateTerminalAuthArgs strictly rejects shell metacharacters and control characters
     expect(validateTerminalAuthArgs(["auth", "login", "--web"])).toEqual(["auth", "login", "--web"]);
     for (const bad of [
@@ -3307,14 +3321,25 @@ setTimeout(() => process.exit(0), 50);
     expect(okRes.status).toBe(201);
     const okSession = (await okRes.json()) as { id: string };
     // Drain SSE until completion
-    const sse = await fetch(hCustom.origin + AuthSessionRoutes.events(okSession.id), { headers: hCustom.operator });
+    const sse = await fetch(hCustom.origin + AuthSessionRoutes.events(okSession.id), {
+      headers: hCustom.operator,
+      signal: AbortSignal.timeout(10_000),
+    });
     await sse.text();
     expect(JSON.parse(readFileSync(markerFile, "utf8"))).toEqual(["auth", "login", "--web"]);
     const flag = await hCustom.host.authService.start({ executor: "demo-term-acp", methodId: "acp_term_flag" });
-    const flagEvents = await fetch(hCustom.origin + AuthSessionRoutes.events(flag.id), { headers: hCustom.operator });
+    const flagEvents = await fetch(hCustom.origin + AuthSessionRoutes.events(flag.id), {
+      headers: hCustom.operator,
+      signal: AbortSignal.timeout(10_000),
+    });
     await flagEvents.text();
     expect(JSON.parse(readFileSync(markerFile, "utf8"))).toEqual(["--acp", "--login"]);
-  });
+  }
+  it(
+    "validates and runs custom ACP AuthMethodTerminal terminalArgs",
+    verifyCustomTerminalArgs,
+    process.platform === "win32" ? 25_000 : undefined,
+  );
 
   it("clones copilot profiles cleanly into config/copilot, honors USERPROFILE fallback, and normalizes POSIX cloneExclude paths", async () => {
     const winHome = mkdtempSync(join(tmpdir(), "ramulus-win-prof-"));
@@ -3374,17 +3399,15 @@ setTimeout(() => process.exit(0), 50);
     expect(existsSync(join(clineProfile.directory, "data", "settings", "providers.json"))).toBe(false);
   });
 
-  it("reserves all built-in manifest IDs, avoids local slug collision, flags non-semver updates, and prunes stale binary versions on upgrade", async () => {
+  async function verifyRegistryUpgrade() {
     const tmp = mkdtempSync(join(tmpdir(), "ramulus-custom-reg-fixes-"));
-    cleanup.push(() => rmSync(tmp, { recursive: true, force: true }));
+    cleanup.push(() => rmSync(tmp, { recursive: true, force: true, maxRetries: 5 }));
 
     const buildArchive = (label: string) => {
       const src = join(tmp, `src-${label}`);
       mkdirSync(join(src, "bin"), { recursive: true });
       writeFileSync(join(src, "bin", "demo-bin"), `#!/bin/sh\necho ${label}\n`, { mode: 0o755 });
-      const tgz = join(tmp, `demo-${label}.tar.gz`);
-      execFileSync("tar", ["-czf", tgz, "-C", src, "bin"]);
-      const bytes = readFileSync(tgz);
+      const bytes = execFileSync("tar", ["-czf", "-", "bin"], { cwd: src });
       return { bytes, sha256: createHash("sha256").update(bytes).digest("hex") };
     };
     const v1 = buildArchive("v1");
@@ -3503,5 +3526,10 @@ setTimeout(() => process.exit(0), 50);
     expect(demo2.agent.registryVersion).toBe("nightly-2026-02");
     expect(readdirSync(binRoot)).toEqual(["nightly-2026-02"]);
     expect(existsSync(join(binRoot, "nightly-2026-02", "bin", "demo-bin"))).toBe(true);
-  });
+  }
+  it(
+    "reserves built-in IDs, avoids local slug collisions, detects non-semver updates and prunes stale binaries",
+    verifyRegistryUpgrade,
+    process.platform === "win32" ? 25_000 : undefined,
+  );
 });

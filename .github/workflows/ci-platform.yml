@@ -59,6 +59,7 @@ jobs:
           pnpm --filter @ramulus/host test src/application/agents/executors.test.ts -t 'Windows cold discovery' --maxWorkers=1
           pnpm --filter @ramulus/agents test src/codex.test.ts src/claude.test.ts -t 'diagnoses an invalid explicit CODEX_HOME|keeps unverified login separate' --maxWorkers=1
           pnpm --filter @ramulus/agents test src/auth-methods.test.ts --maxWorkers=1 --reporter=verbose
+          pnpm --filter @ramulus/agents test src/custom-acp.test.ts -t 'safely extracts a tar' --maxWorkers=1 --reporter=verbose
       - name: Check Windows MCP launchers, MinGit and terminal paths
         run: |
           pnpm --filter @ramulus/mcp-client test src/index.test.ts --maxWorkers=1

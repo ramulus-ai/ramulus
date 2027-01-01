@@ -7,7 +7,14 @@ import { mkdir, realpath, rm, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
-import { agyHome, binaryOverrideVar, getAgentManifest, parseAgyDirArgs } from "@ramulus/agents";
+import {
+  agyHome,
+  binaryOverrideVar,
+  getAgentManifest,
+  hermesHome,
+  linkHermesInstall,
+  parseAgyDirArgs,
+} from "@ramulus/agents";
 import { normalizeWindowsEnv } from "@ramulus/agents/launch";
 import {
   type AccountSummary,
@@ -176,6 +183,10 @@ export function profileLaunchConfig(profile: AgentProfile, vault?: SecretVault |
     for (const flag of manifest?.nativeEnv.cloudAuthEnvVars ?? []) env[flag.envVar] ??= "";
   }
   if (profile.executor === "gemini") env.GOOGLE_APPLICATION_CREDENTIALS ??= "";
+  if (profile.executor === "hermes") {
+    env.HERMES_TUI_GATEWAY_URL ??= "";
+    env.HERMES_PROFILE ??= "";
+  }
   if (profile.executor === "opencode") {
     env.OPENCODE_CONFIG_DIR = join(profile.directory, "config", "opencode");
     for (const key of ["OPENCODE_CONFIG", "OPENCODE_CONFIG_CONTENT", "OPENCODE_AUTH_CONTENT"]) {
@@ -261,6 +272,7 @@ export class ProfileService {
   #location(executor: string, profile: AgentProfile | null) {
     const env = this.#getBaseEnv();
     if (executor === "agy" && !profile) return storagePath(parseAgyDirArgs(env).appDataPath);
+    if (executor === "hermes" && !profile) return storagePath(hermesHome(env));
     const manifest = getAgentManifest(executor)?.profile;
     const home = env.HOME || env.USERPROFILE || homedir();
     const shared = manifest?.usesXdg
@@ -355,6 +367,15 @@ export class ProfileService {
     return this.#repo.agentProfile(id);
   }
 
+  // A managed login can predate the CLI installation. Retry only during an
+  // explicit sign-in, without adding filesystem work to ordinary dispatch.
+  async prepareHermesLogin(profile: AgentProfile) {
+    if (profile.executor !== "hermes" || profile.mode !== "managed") return;
+    const expected = join(this.#root, "hermes", profile.id);
+    if (profile.directory !== expected) return;
+    await linkHermesInstall(this.#getBaseEnv(), expected).catch(() => {});
+  }
+
   async create(
     input: AgentProfileCreateInput,
     opts: { emit?: boolean; stage?: boolean; pending?: boolean; signal?: AbortSignal | undefined } = {},
@@ -413,10 +434,18 @@ export class ProfileService {
           mkdir(join(directory, "cache"), { recursive: true, mode: 0o700 }),
         ]);
       }
+      const env = this.#getBaseEnv();
+      if (manifest?.id === "hermes") {
+        // An installed runtime is independent of the optional preference copy.
+        // Older and standalone Hermes installations have no dependency store.
+        await linkHermesInstall(env, directory).catch(() => {});
+      }
       if (manifest && input.cloneBaseConfig !== false) {
-        const env = this.#getBaseEnv();
         const home = manifest.id === "agy" ? agyHome(env) : env.HOME || env.USERPROFILE || homedir();
-        clonedFromDefault = await copyProfilePreferences(manifest, home, directory, opts.signal).catch(() => false);
+        const source = manifest.id === "hermes" ? hermesHome(env) : undefined;
+        clonedFromDefault = await copyProfilePreferences(manifest, home, directory, opts.signal, source).catch(
+          () => false,
+        );
       }
     }
 

@@ -838,6 +838,11 @@ export class AgentAuthService {
           return this.viewOf(session);
         }
       }
+      if (selected?.executor === "hermes" && channel === "auth_pty") {
+        await this.#profiles.prepareHermesLogin(selected);
+        if (TERMINAL_STATES.has(session.state)) return this.viewOf(session);
+        lease.check();
+      }
       const nativeKey =
         channel === "api_key" &&
         req.executor === "codex" &&
