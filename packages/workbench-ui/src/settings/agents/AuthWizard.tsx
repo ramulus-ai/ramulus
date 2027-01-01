@@ -618,7 +618,7 @@ function AuthWizardBody({
       .filter(
         (c) =>
           c.verifyStatus !== "invalid" &&
-          isExecutorCompatibleWithProvider(rawExecutorId, c.provider, c.kind) &&
+          isExecutorCompatibleWithProvider(rawExecutorId, c.provider, c.kind, c.baseUrl) &&
           (!offersMagpie ||
             (useMagpie
               ? c.provider === "magpie" &&

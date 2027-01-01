@@ -2,6 +2,14 @@ import { describe, expect, it } from "vitest";
 import { clampCanonicalEffort, matchModelOption, matchWireModelId, nativeFastSupport } from "./model-match.ts";
 
 describe("model-match helpers", () => {
+  it("matches a complete routing group through a provider prefix but never aliases it to its member", () => {
+    const route = "auto/gpt-6-luna";
+    expect(matchWireModelId(route, ["gpt-6-luna"])).toBeNull();
+    expect(matchWireModelId(route, ["gpt-6-luna", `magpie/${route}`])).toBe(`magpie/${route}`);
+    expect(matchWireModelId("group/demo", ["custom-local:group/demo", "demo"])).toBe("custom-local:group/demo");
+    expect(matchWireModelId("demo", ["group/demo"])).toBeNull();
+  });
+
   it("reduces native speed metadata to one capability and respects explicit opt-outs", () => {
     expect(nativeFastSupport({})).toBeUndefined();
     expect(nativeFastSupport({ serviceTiers: [] })).toBe(false);

@@ -635,7 +635,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(document.querySelector(".mob-settings-card .mob-settings-copy small")?.textContent).toBeTruthy();
       expect(document.querySelectorAll(".mob-dest-deck .mob-plan-grid .mob-plan-tile").length).toBe(2);
       const destinations = Array.from(document.querySelectorAll<HTMLButtonElement>(".mob-dest-grid .mob-dest-tile"));
-      expect(destinations.map((button) => button.dataset.dest)).toEqual(["spec", "library", "plugins"]);
+      expect(destinations.map((button) => button.dataset.dest)).toEqual(["spec", "library", "magpie", "plugins"]);
       const plugin = within(document.querySelector<HTMLElement>(".mob-more")!).getByRole("button", { name: /^插件/ });
       fireEvent.click(plugin);
       expect(app?.dataset.mobileTab).toBe("more");
@@ -689,7 +689,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.click(screen.getByRole("button", { name: "切换页面" }));
       const destinations = Array.from(document.querySelectorAll(".dest-menu .dest-mi"));
       const plugins = screen.getByRole("menuitem", { name: "插件" });
-      expect(destinations.at(-2)).toBe(screen.getByRole("menuitem", { name: /^Library/ }));
+      expect(destinations.at(-3)).toBe(screen.getByRole("menuitem", { name: /^Library/ }));
+      expect(destinations.at(-2)).toBe(screen.getByRole("menuitem", { name: /^Magpie/ }));
       expect(destinations.at(-1)).toBe(plugins);
       fireEvent.click(plugins);
       await waitFor(() =>
@@ -758,7 +759,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       const railDests = Array.from(document.querySelectorAll<HTMLElement>(".rail .rail-flow .ritem")).map(
         (el) => el.dataset.dest,
       );
-      expect(railDests).toEqual(["workbench", "computer", "history", "plans", "spec", "library", "plugins"]);
+      expect(railDests).toEqual(["workbench", "computer", "history", "plans", "spec", "library", "magpie", "plugins"]);
     } finally {
       setViewport(prevW, prevH);
       store.stop();

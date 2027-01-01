@@ -1947,6 +1947,7 @@ describe("Command Palette ⌘K async History search", () => {
           plans: workbenchDest(),
           spec: workbenchDest(),
           library: workbenchDest(),
+          magpie: workbenchDest(),
           plugins: pluginsDestination,
           companion: workbenchDest(),
         },

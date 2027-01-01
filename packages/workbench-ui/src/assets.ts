@@ -156,7 +156,7 @@ const PROVIDER_ASSETS = new Set([
   "volcengine",
 ]);
 
-const PROVIDER_MONO = new Set(["ollama", "openrouter"]);
+const PROVIDER_MONO = new Set(["magpie", "ollama", "openrouter"]);
 
 const PROVIDER_ALIASES: Record<string, string> = {
   "azure-openai": "azure",

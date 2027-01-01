@@ -832,7 +832,7 @@ function AccountPoolWizard({
       });
     }
     for (const cred of credentials) {
-      if (!isExecutorCompatibleWithProvider(executor, cred.provider, cred.kind)) continue;
+      if (!isExecutorCompatibleWithProvider(executor, cred.provider, cred.kind, cred.baseUrl)) continue;
       const target: AccountPoolMemberTarget = { kind: "host_credential", credentialId: cred.id };
       if (selectedKeys.has(memberTargetKey(target))) continue;
       const info = describeTarget(target, profiles, credentials, t);

@@ -357,7 +357,10 @@ function assessMember(pool: AccountPool, member: AccountPoolMember, context: Acc
   const policy = pool.policy;
   if (target.kind === "host_credential") {
     const credential = context.credential(target.credentialId);
-    if (!credential || !isExecutorCompatibleWithProvider(pool.executor, credential.provider, credential.kind)) {
+    if (
+      !credential ||
+      !isExecutorCompatibleWithProvider(pool.executor, credential.provider, credential.kind, credential.baseUrl)
+    ) {
       block("missing");
       return candidate;
     }

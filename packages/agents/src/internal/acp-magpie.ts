@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { type ModelOption, normalizeCanonicalEfforts } from "@ramulus/core";
+import { isAnonymousMagpieKey, type ModelOption, normalizeCanonicalEfforts } from "@ramulus/core";
 import { AgentError } from "./errors.ts";
 import { readBoundedText } from "./http-body.ts";
 import { arr, obj, parseLine, str } from "./json.ts";
@@ -39,13 +39,19 @@ async function readRoutes(base: string, key: string, signal?: AbortSignal): Prom
       `Magpie model discovery returned HTTP ${res.status}`,
     );
   }
-  const items = arr(parseLine(await readBoundedText(res, 2 * 1024 * 1024))?.data);
+  return parseMagpieRoutes(res, key);
+}
+
+async function parseMagpieRoutes(res: Response, key: string): Promise<Route[]> {
+  const items = parseLine(await readBoundedText(res, 2 * 1024 * 1024))?.data;
+  if (!Array.isArray(items)) throw new AgentError("internal", "Invalid Magpie catalog");
   const routes = new Map<string, Route>();
   for (const item of items) {
     const model = obj(item);
     const id = str(model.id).trim();
     // Config templates in native CLIs expand brace references. Keep model IDs literal.
-    if (!id || !/^[a-zA-Z0-9][a-zA-Z0-9/_.:@+~-]{0,254}$/.test(id) || routes.has(id)) continue;
+    if (!id || (key && id.includes(key)) || !/^[a-zA-Z0-9][a-zA-Z0-9/_.:@+~-]{0,254}$/.test(id) || routes.has(id))
+      continue;
     if (model.type && !["model", "chat", "text"].includes(str(model.type))) continue;
     const { efforts } = normalizeCanonicalEfforts(
       arr(model.reasoning_levels ?? model.supported_reasoning_levels).map((v) => str(v) || str(obj(v).effort)),
@@ -64,6 +70,17 @@ async function readRoutes(base: string, key: string, signal?: AbortSignal): Prom
     if (routes.size >= 512) break;
   }
   return [...routes.values()];
+}
+
+/** Secret-free model metadata for a bound gateway. Never write CLI profiles on a catalog read. */
+export async function fetchMagpieCatalog(base: string, key: string, signal?: AbortSignal) {
+  const routes = await readRoutes(base, key, signal);
+  return routes.map(({ id, efforts }) => ({ id, efforts }));
+}
+
+/** Reuse the bounded catalog parser for a Host-fetched gateway response without enabling remote ACP profiles. */
+export async function readMagpieModelIds(response: Response, key: string): Promise<string[]> {
+  return (await parseMagpieRoutes(response, key)).map((route) => route.id);
 }
 
 async function writeConfig(dir: string, name: string, config: unknown) {
@@ -88,10 +105,7 @@ function localBase(raw: string) {
   return /\/v\d+$/i.test(base) ? base : `${base}/v1`;
 }
 
-/** Legacy local accounts may carry one of these public, non-credential sentinels. */
-export function isAnonymousMagpieKey(secret?: string) {
-  return !secret || ["local", "local-no-key", "magpie"].includes(secret);
-}
+export { isAnonymousMagpieKey };
 
 /** Use the same bounded, non-redirecting model request during credential validation and launch. */
 export async function verifyLocalMagpieModels(raw: string, secret: string, signal?: AbortSignal): Promise<string[]> {
@@ -135,7 +149,7 @@ export interface AcpLaunch {
   droidSettings?: Record<string, unknown>;
 }
 
-/** One bounded catalog per adapter and binding. Authorization and live capabilities still come from the CLI. */
+/** Read at launch so a newly selected route is immediately available to the native CLI. */
 export function createMagpieLaunch(executor: string, profileRoot?: string) {
   let cache: { scope: string; until: number; routes: Route[] } | null = null;
   return async (
@@ -167,15 +181,13 @@ export function createMagpieLaunch(executor: string, profileRoot?: string) {
         "This CLI stores provider keys on disk. Use a keyless local Magpie binding or native sign-in.",
       );
     }
-    const cacheScope = createHash("sha256").update(dir).update(key).digest("hex");
-    const routes =
-      purpose !== "probe" && cache?.scope === cacheScope && cache.until > Date.now()
-        ? cache.routes
-        : await readRoutes(base, key, signal);
+    const scope = createHash("sha256").update(dir).update(key).digest("hex");
+    const reuse = purpose === "commands" && cache?.scope === scope && cache.until > Date.now();
+    const routes = reuse && cache ? cache.routes : await readRoutes(base, key, signal);
     signal?.throwIfAborted();
     const first = routes[0];
     if (!first) throw new AgentError("model_unavailable", "Magpie did not return any chat models");
-    cache = { scope: cacheScope, until: Date.now() + 60_000, routes };
+    if (!reuse) cache = { scope, until: Date.now() + 60_000, routes };
     // "magpie" is the non-secret loopback sentinel used by native configs.
     if (executor === "factory-droid") {
       const settings = {

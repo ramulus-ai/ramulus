@@ -29,6 +29,14 @@ describe("Web admin status in the account center", () => {
     expect(client.getStepUpStatus).toHaveBeenCalledTimes(2);
   });
 
+  it("settles a failed first read without exposing admin controls", async () => {
+    const client = { getStepUpStatus: vi.fn().mockRejectedValue(new Error("offline")) };
+    const view = renderHook(() => useWebStepUpStatus(client, "web", true));
+    expect(view.result.current.loading).toBe(true);
+    await waitFor(() => expect(view.result.current.loading).toBe(false));
+    expect(view.result.current.elevated).toBe(false);
+  });
+
   it("keeps an unlock local to its client and ignores an older result", async () => {
     let resolveRead!: (value: StepUpStatus) => void;
     const pending = new Promise<StepUpStatus>((resolve) => {
