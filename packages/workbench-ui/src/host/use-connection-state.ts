@@ -24,6 +24,7 @@ import { useShell } from "../shell/context.ts";
 import { activeKey as groupActiveKey } from "../state/layout.ts";
 import { useOutboxTotalCount } from "../state/outbox-store.ts";
 import { useUi } from "../state/ui-store.ts";
+import { resolvePluginHost } from "../workbench/model/plugin-workspace.ts";
 import { usePageHidden, useWindowInactive } from "../workbench/use-now.ts";
 import { useHostLabels } from "./display-names.ts";
 import { type LocalHostControlView, useLocalHostControl } from "./use-local-host.ts";
@@ -634,7 +635,8 @@ function useActiveHostSource(): {
 } {
   const api = useShell();
   const destId = useUi((s) => s.dest);
-  const ws = useUi((s) => s.ws);
+  const ws = useUi((s) => (s.dest === "plugins" ? s.ws || s.mobileScopeId : s.ws));
+  const pluginHost = useUi((s) => (s.dest === "plugins" ? s.filter["plugins:host"] : undefined));
   const selectedCompanionId = useUi((s) =>
     s.dest === "companion" ? (s.selectedCompanionRef?.companionId ?? null) : null,
   );
@@ -665,6 +667,11 @@ function useActiveHostSource(): {
   });
 
   const activeSource = useMemo(() => {
+    if (destId === "plugins") {
+      const current = activeWsId ? api.host.directory?.sourceForWorkspace(activeWsId) : undefined;
+      const { source } = resolvePluginHost(hostSources, pluginHost, current);
+      if (source) return source;
+    }
     if (destId === "computer" && compSessionId) {
       const matched = getHostSourceForSession(api.host, compSession, compSessionId);
       if (matched) return matched;
@@ -682,7 +689,7 @@ function useActiveHostSource(): {
       if (matched) return matched;
     }
     return hostSources?.find((s) => s.local) ?? hostSources?.find((s) => s.enabled) ?? hostSources?.[0];
-  }, [activeCompanionHostId, activeWsId, api.host, compSession, compSessionId, destId, hostSources, key]);
+  }, [activeCompanionHostId, activeWsId, api.host, compSession, compSessionId, destId, hostSources, key, pluginHost]);
 
   return { activeSource, hostSources, connection, connectionError, hostName };
 }

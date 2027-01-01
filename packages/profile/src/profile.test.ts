@@ -70,7 +70,7 @@ describe("@ramulus/profile built-in catalog", () => {
     }
   });
 
-  it("loads and validates all 19 built-in Skills, 5 standalone built-in Profiles, and 7 paradigm built-in Suites from unified builtins/", () => {
+  it("loads and validates the built-in Skills, standalone Profiles, and paradigm Suites from unified builtins/", () => {
     // The outer Host may point RAMULUS_BUILTINS_DIR at a packaged release.
     const catalog = new ProfileCatalog(resolveBuiltinsDir({ env: {} }));
     const skills = catalog.listSkills();
@@ -92,6 +92,7 @@ describe("@ramulus/profile built-in catalog", () => {
       "ramulus-native-cli",
       "ramulus-orchestration",
       "ramulus-plans",
+      "ramulus-plugin",
       "ramulus-settings",
       "ramulus-spec",
       "ramulus-video-studio",
@@ -162,6 +163,10 @@ describe("@ramulus/profile built-in catalog", () => {
     }
 
     // Domain skills migrated into unified builtins/ carry only the references they actually need.
+    const plugin = catalog.getSkill("ramulus-plugin");
+    expect(plugin?.entryMarkdown).toContain("references/private-scripts.md");
+    expect(plugin?.references["private-scripts.md"]).toContain("view-uses");
+    expect(plugin?.references["private-scripts.md"]).toContain("tsx-children");
     expect(Object.keys(catalog.getSkill("ramulus-spec")?.references ?? {}).sort()).toEqual([
       "lint-checklist.md",
       "review-protocol.md",
@@ -169,6 +174,10 @@ describe("@ramulus/profile built-in catalog", () => {
     ]);
 
     const computer = catalog.getSkill("ramulus-computer");
+    expect(computer?.entryMarkdown).toMatch(/profile recovery.*cookie settings.*site preferences/i);
+    expect(computer?.entryMarkdown).toMatch(/Never .*raw cookies.*session tokens.*bypass a challenge/);
+    expect(computer?.references["workflows.md"]).toMatch(/excluded sites.*skip a bulk import/i);
+    expect(computer?.references["workflows.md"]).toMatch(/cookie counts.*cannot confirm sign-in/i);
     expect(computer?.entryMarkdown).toContain("record start");
     expect(computer?.references["recording.md"]).toContain("--fps 120 --quality high --codec hevc");
     expect(computer?.references["recording.md"]).toContain("data.capabilities.targetedRecording");

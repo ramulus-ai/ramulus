@@ -24,6 +24,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { DESKTOP_HOST_PROTOCOL } from "@ramulus/host-service";
 import { distributionNotices, matchesToolVersion, toolVersions } from "../../../scripts/distribution-notices.mjs";
+import { PLUGIN_PREVIEW_ID, PLUGIN_PREVIEW_NAME } from "../src/main/distribution.ts";
 import { buildMacPermissionGuide } from "./build-permission-guide.ts";
 import {
   DEFAULT_LOCAL_MAC_SIGNING_IDENTITY,
@@ -48,17 +49,17 @@ function run(cmd: string, cmdArgs: string[], cwd = desktopRoot) {
   execFileSync(cmd, cmdArgs, { cwd, stdio: "inherit" });
 }
 
-export function runPnpm(pnpmArgs: string[], cwd = repoRoot): void {
+export function runPnpm(pnpmArgs: string[], cwd = repoRoot, env = process.env): void {
   const npmExecPath = process.env.npm_execpath?.trim();
   if (npmExecPath && /\.(?:c|m)?js$/iu.test(npmExecPath) && existsSync(npmExecPath)) {
-    execFileSync(process.execPath, [npmExecPath, ...pnpmArgs], { cwd, stdio: "inherit" });
+    execFileSync(process.execPath, [npmExecPath, ...pnpmArgs], { cwd, env, stdio: "inherit" });
     return;
   }
   if (process.platform === "win32") {
-    execFileSync("cmd.exe", ["/d", "/s", "/c", "pnpm", ...pnpmArgs], { cwd, stdio: "inherit" });
+    execFileSync("cmd.exe", ["/d", "/s", "/c", "pnpm", ...pnpmArgs], { cwd, env, stdio: "inherit" });
     return;
   }
-  execFileSync("pnpm", pnpmArgs, { cwd, stdio: "inherit" });
+  execFileSync("pnpm", pnpmArgs, { cwd, env, stdio: "inherit" });
 }
 
 export interface StageComputerBinaryOptions {
@@ -223,7 +224,7 @@ function copyHostNativePackage(pkgName: string, hostRequire: NodeRequire, target
 
 const BUILTIN_RUNTIME_SUBDIRS = ["skills", "profiles", "suites", "topics"] as const;
 
-export function stageBuiltinsCatalog(resourcesDir: string): string {
+export function stageBuiltinsCatalog(resourcesDir: string, pluginPreview = true): string {
   const builtinsSrc = resolve(repoRoot, "builtins");
   if (!existsSync(join(builtinsSrc, "skills"))) {
     throw new Error(`Unified builtins catalog not found at ${builtinsSrc}`);
@@ -236,7 +237,10 @@ export function stageBuiltinsCatalog(resourcesDir: string): string {
     if (!existsSync(srcSub)) continue;
     cpSync(srcSub, join(builtinsOut, sub), {
       recursive: true,
-      filter: (src) => !src.endsWith("/.DS_Store") && !src.endsWith("\\.DS_Store"),
+      filter: (src) =>
+        !src.endsWith("/.DS_Store") &&
+        !src.endsWith("\\.DS_Store") &&
+        (pluginPreview || src !== join(builtinsSrc, "skills", "ramulus-plugin")),
     });
   }
   console.log(`[bundle-computer] staged unified builtins catalog at ${builtinsOut}`);
@@ -608,6 +612,10 @@ function loadEsbuild(hostRoot: string): typeof import("esbuild") {
 export interface BundleHostRuntimeOptions {
   /** The npm packer emits its own notices and does not distribute Electron. */
   distribution?: "desktop" | "npm" | undefined;
+  /** Explicit local standalone build. Never available to Electron or release staging. */
+  privatePlugins?: boolean | undefined;
+  /** Standalone Apple silicon Nightly archive only. Plain serve keeps scripts off. */
+  experimentalPlugins?: boolean | undefined;
   managedRuntimes?: StageManagedRuntimesOptions | undefined;
 }
 
@@ -639,12 +647,16 @@ function writeHostBuildManifest(
   hostEntryOut: string,
   distribution: "desktop" | "npm",
   releaseVersion: string,
+  privatePlugins = false,
+  experimentalPlugins = false,
 ): void {
   const hashFile = (filePath: string): string | null =>
     existsSync(filePath) ? createHash("sha256").update(readFileSync(filePath)).digest("hex") : null;
   const manifest = {
     schemaVersion: 1,
     distribution,
+    ...(privatePlugins ? { privatePlugins: true } : {}),
+    ...(experimentalPlugins ? { experimentalPlugins: true } : {}),
     releaseVersion,
     ...(process.env.RAMULUS_BUILD_SHA ? { buildSha: process.env.RAMULUS_BUILD_SHA } : {}),
     desktopHostProtocol: DESKTOP_HOST_PROTOCOL,
@@ -664,6 +676,15 @@ function writeHostBuildManifest(
 }
 
 export function bundleHostRuntime(resourcesDir: string, options: BundleHostRuntimeOptions = {}): string {
+  if (
+    options.privatePlugins &&
+    (options.distribution !== "npm" || process.platform !== "darwin" || process.arch !== "arm64")
+  )
+    throw Error("Private plugin builds require a standalone macOS ARM64 Host");
+  return stageHostRuntime(resourcesDir, options, false);
+}
+
+function stageHostRuntime(resourcesDir: string, options: BundleHostRuntimeOptions, pluginPreview: boolean): string {
   const hostRoot = resolve(repoRoot, "apps/host");
   const cliRoot = resolve(repoRoot, "apps/cli");
   const hostServiceRoot = resolve(repoRoot, "packages/host-service");
@@ -687,7 +708,17 @@ export function bundleHostRuntime(resourcesDir: string, options: BundleHostRunti
   mkdirSync(cliOutDir, { recursive: true });
 
   const releaseVersion = process.env.RAMULUS_RELEASE_VERSION ?? "0.0.1";
-  const nightly = releaseVersion.includes("-nightly.");
+  const nightly = /^\d+\.\d+\.\d+-nightly\.\d+$/.test(releaseVersion);
+  if (
+    options.experimentalPlugins &&
+    (!nightly ||
+      options.distribution !== "npm" ||
+      options.privatePlugins ||
+      process.platform !== "darwin" ||
+      process.arch !== "arm64")
+  )
+    throw Error("Experimental scripts require the standalone macOS ARM64 Nightly Host");
+  const plugins = nightly || pluginPreview || !!options.privatePlugins;
   const buildSha = process.env.RAMULUS_BUILD_SHA;
   if (nightly && !/^[a-f0-9]{40}$/.test(buildSha ?? ""))
     throw new Error("Nightly Host packaging requires a full build SHA");
@@ -703,10 +734,22 @@ export function bundleHostRuntime(resourcesDir: string, options: BundleHostRunti
   const esmRequireBanner =
     'import { createRequire as __ramulusCreateRequire } from "node:module"; const require = __ramulusCreateRequire(import.meta.url);' +
     (stamp ? `Object.assign(process.env, ${stamp});` : "");
-  const releaseDefines = { "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(releaseVersion) };
+  const releaseDefines = {
+    "process.env.RAMULUS_RELEASE_VERSION": JSON.stringify(releaseVersion),
+    __RAMULUS_PLUGIN_PREVIEW__: JSON.stringify(plugins),
+  };
 
   esbuild.buildSync({
-    entryPoints: [join(hostRoot, "src/main.ts")],
+    entryPoints: [
+      join(
+        hostRoot,
+        pluginPreview
+          ? "src/desktop-plugins.ts"
+          : options.privatePlugins || options.experimentalPlugins
+            ? "src/standalone-plugins.ts"
+            : "src/main.ts",
+      ),
+    ],
     bundle: true,
     platform: "node",
     format: "esm",
@@ -845,14 +888,22 @@ export function bundleHostRuntime(resourcesDir: string, options: BundleHostRunti
     console.warn(`[bundle-computer] apps/web/dist/index.html not found at ${webDist}; Host web UI will be omitted.`);
   }
 
-  stageBuiltinsCatalog(resourcesDir);
+  stageBuiltinsCatalog(resourcesDir, plugins);
   stageManagedRuntimes(resourcesDir, options.managedRuntimes);
   if (options.distribution !== "npm") {
     // Electron downloads its versioned archive on first require, including Chromium notices.
     require("electron");
     distributionNotices("desktop", resourcesDir);
   }
-  writeHostBuildManifest(resourcesDir, hostOutDir, hostEntryOut, options.distribution ?? "desktop", releaseVersion);
+  writeHostBuildManifest(
+    resourcesDir,
+    hostOutDir,
+    hostEntryOut,
+    options.distribution ?? "desktop",
+    releaseVersion,
+    pluginPreview || options.privatePlugins,
+    options.experimentalPlugins,
+  );
 
   console.log(`[bundle-computer] bundled local Host runtime at ${hostEntryOut}`);
   return hostEntryOut;
@@ -973,8 +1024,22 @@ function setPlistStringArray(plistPath: string, key: string, values: readonly st
   }
 }
 
+/** codesign changes the bytes of managed binaries. Refresh only their
+ * digests and the parent manifest reference before sealing the local app. */
+export function recordSignedRuntimes(resourcesDir: string) {
+  const dir = join(resourcesDir, "runtimes");
+  const path = join(dir, "manifest.json");
+  const manifest = JSON.parse(readFileSync(path, "utf8")) as StagedRuntimesManifest;
+  for (const entry of Object.values(manifest.runtimes)) entry.sha256 = sha256File(join(dir, entry.file));
+  writeFileSync(path, `${JSON.stringify(manifest, null, 2)}\n`);
+  const build = join(resourcesDir, "host", "build-manifest.json");
+  const host = JSON.parse(readFileSync(build, "utf8"));
+  writeFileSync(build, `${JSON.stringify({ ...host, runtimes: sha256File(path) }, null, 2)}\n`);
+}
+
 export interface AssembleLocalMacAppOptions {
   skipBuild?: boolean | undefined;
+  privatePlugins?: boolean | undefined;
 }
 
 export interface AssembleLocalMacAppResult {
@@ -985,16 +1050,22 @@ export interface AssembleLocalMacAppResult {
   designatedRequirement?: string | null | undefined;
 }
 
-export function assembleLocalMacApp(
+export async function assembleLocalMacApp(
   stagedBinaryPath: string,
   options: AssembleLocalMacAppOptions = {},
-): AssembleLocalMacAppResult {
+): Promise<AssembleLocalMacAppResult> {
   if (process.platform !== "darwin") {
     throw new Error("--package-local currently assembles macOS .app bundles only on darwin");
   }
+  const preview = Boolean(options.privatePlugins);
+  if (preview && (process.arch !== "arm64" || process.env.RAMULUS_RELEASE_VERSION || process.env.RAMULUS_DISTRIBUTION))
+    throw new Error("Private plugins require a local, unversioned macOS ARM64 build");
+  const appName = preview ? PLUGIN_PREVIEW_NAME : LOCAL_MAC_APP_NAME;
+  const bundleId = preview ? PLUGIN_PREVIEW_ID : LOCAL_MAC_BUNDLE_ID;
   if (!options.skipBuild) {
-    runPnpm(["--filter", "@ramulus/web", "build"], repoRoot);
-    runPnpm(["build"], desktopRoot);
+    const env = { ...process.env, VITE_RAMULUS_PRIVATE_PLUGINS: preview ? "1" : "" };
+    runPnpm(["--filter", "@ramulus/web", "build"], repoRoot, env);
+    runPnpm(["build"], desktopRoot, env);
   }
   const outDir = resolve(desktopRoot, "out");
   if (!existsSync(join(outDir, "main/index.js"))) {
@@ -1010,7 +1081,7 @@ export function assembleLocalMacApp(
   const outBase = resolve(
     process.env.RAMULUS_DESKTOP_BUNDLE_OUT?.trim() || join(desktopRoot, "dist", `mac-${process.arch}`),
   );
-  const appPath = join(outBase, "Ramulus.app");
+  const appPath = join(outBase, `${appName}.app`);
   const previousSigning = inspectBundleSigningRequirement(appPath);
   rmSync(appPath, { recursive: true, force: true });
   mkdirSync(outBase, { recursive: true });
@@ -1030,7 +1101,7 @@ export function assembleLocalMacApp(
   const appVersion = typeof pkgJson.version === "string" && pkgJson.version.trim() ? pkgJson.version.trim() : "0.0.0";
   const appPkg = {
     name: "ramulus-desktop",
-    productName: LOCAL_MAC_APP_NAME,
+    productName: appName,
     version: appVersion,
     private: true,
     type: "module",
@@ -1040,17 +1111,23 @@ export function assembleLocalMacApp(
   copyFileSync(stagedBinaryPath, join(binDir, exe));
   chmodSync(join(binDir, exe), 0o755);
   buildMacPermissionGuide({ resourcesDir, arch: process.arch, platform: "darwin" });
-  bundleHostRuntime(resourcesDir);
+  stageHostRuntime(resourcesDir, {}, preview);
+  if (preview) {
+    const { stageDesktopPluginFiles } = await import("../../../scripts/npm/host/plugin-files.mjs");
+    await stageDesktopPluginFiles(repoRoot, resourcesDir);
+  }
   stageBrandIcons(resourcesDir);
-  verifyPackagedResources(resourcesDir, {
+  const resourceChecks = {
     platform: "darwin",
     arch: process.arch,
+    localPluginPreview: preview,
     requireComputer: true,
     requireRuntimes: process.env.RAMULUS_REQUIRE_BUNDLED_RUNTIMES === "1",
     requireWeb: existsSync(resolve(repoRoot, "apps/web/dist/index.html")),
     requireCli: true,
     requireBuiltins: true,
-  });
+  } as const;
+  verifyPackagedResources(resourcesDir, resourceChecks);
 
   const sourceIcon = resolve(repoRoot, "design/assets/brand/ramulus.icns");
   if (existsSync(sourceIcon)) {
@@ -1072,14 +1149,14 @@ export function assembleLocalMacApp(
     try {
       deletePlistKey(plistPath, "ElectronAsarIntegrity");
       rebrandMacAppBundle(appPath, {
-        appName: LOCAL_MAC_APP_NAME,
-        bundleId: LOCAL_MAC_BUNDLE_ID,
+        appName,
+        bundleId,
         version: appVersion,
       });
       if (existsSync(join(resourcesDir, "ramulus.icns"))) {
         setPlistString(plistPath, "CFBundleIconFile", "ramulus.icns");
       }
-      setPlistUrlScheme(plistPath, LOCAL_MAC_BUNDLE_ID, "ramulus");
+      if (!preview) setPlistUrlScheme(plistPath, bundleId, "ramulus");
       setPlistString(
         plistPath,
         "NSMicrophoneUsageDescription",
@@ -1118,12 +1195,13 @@ export function assembleLocalMacApp(
         "pt_BR",
         "ru",
       ]);
-    } catch {
+    } catch (error) {
+      if (preview) throw error;
       // Keep original Electron Info.plist values if PlistBuddy keys differ.
     }
   }
 
-  const installedAppPath = `/Applications/${LOCAL_MAC_APP_NAME}.app`;
+  const installedAppPath = `/Applications/${appName}.app`;
   const installedSigning = inspectBundleSigningRequirement(installedAppPath, { platform: process.platform });
   const resolvedSigning = resolveMacSigningIdentity({
     env: process.env,
@@ -1137,6 +1215,7 @@ export function assembleLocalMacApp(
     const signed = signMacAppBundle(appPath, {
       resolved: resolvedSigning,
       entitlementsPath,
+      beforeSeal: () => recordSignedRuntimes(resourcesDir),
     });
     console.log(
       `[bundle-computer] packaged ${appPath} (codesign=${signed.label}${signed.signedMode === "signed" ? ` [${signed.identity}]` : ""}${signed.designatedRequirement ? `; DR=${signed.designatedRequirement}` : ""})`,
@@ -1162,22 +1241,24 @@ export function assembleLocalMacApp(
       designatedRequirement: signed.designatedRequirement,
     };
   } catch (err) {
+    if (preview) throw err;
     console.warn(`[bundle-computer] codesign skipped/failed: ${(err as Error).message}`);
     result = { appPath, signedMode: "unsigned" };
   }
 
+  if (result.signedMode !== "unsigned") verifyPackagedResources(resourcesDir, resourceChecks);
   // Post-signing smoke check: confirm every staged runtime executes cleanly after codesign.
   const voiceDir = join(resourcesDir, "host", "node_modules", `sherpa-onnx-darwin-${process.arch}`);
   if (existsSync(voiceDir)) {
     execFileSync(
-      join(contentsDir, "MacOS", "Ramulus"),
+      preview ? join(resourcesDir, "plugin-runtime", "node") : join(contentsDir, "MacOS", appName),
       [
         "--input-type=commonjs",
         "-e",
         "if (typeof require(process.argv[1]).createOfflineRecognizer !== 'function') process.exit(1)",
         join(voiceDir, "sherpa-onnx.node"),
       ],
-      { env: { ELECTRON_RUN_AS_NODE: "1" }, timeout: 30000 },
+      { env: preview ? {} : { ELECTRON_RUN_AS_NODE: "1" }, timeout: 30000 },
     );
   }
   const stagedManifestPath = join(resourcesDir, "runtimes", "manifest.json");
@@ -1196,9 +1277,14 @@ export function assembleLocalMacApp(
 
 if (import.meta.main) {
   const args = new Set(process.argv.slice(2));
+  if (args.has("--private-plugins") && !args.has("--package-local"))
+    throw new Error("--private-plugins is only available with --package-local");
   const staged = stageComputerBinary({ skipCargo: args.has("--skip-cargo") });
   if (args.has("--package-local")) {
-    const res = assembleLocalMacApp(staged, { skipBuild: args.has("--skip-build") });
+    const res = await assembleLocalMacApp(staged, {
+      skipBuild: args.has("--skip-build"),
+      privatePlugins: args.has("--private-plugins"),
+    });
     console.log(
       `[bundle-computer] local bundle ready at ${res.appPath} (signing: ${res.signedMode}; not Apple-notarized)`,
     );

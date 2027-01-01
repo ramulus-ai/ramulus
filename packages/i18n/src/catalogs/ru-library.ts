@@ -264,4 +264,5 @@ export const libraryMessages = {
   "companion.market.boundaryBody":
     "Установкой и обновлениями управляет библиотека Host. Здесь показаны ресурсы, которые остаются подключёнными во время работы компаньона.",
   "companion.market.manageLibrary": "Управление библиотекой Host",
+  "library.delivery.afterTurn": "Запись после хода",
 };

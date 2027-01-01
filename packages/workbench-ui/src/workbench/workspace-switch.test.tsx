@@ -48,6 +48,7 @@ function makeMultiWorkspaceApi() {
   });
   const dests: Record<DestDef["id"], DestDef> = {
     workbench: workbenchDest(),
+    plugins: singleDest("plugins"),
     computer: singleDest("computer"),
     companion: singleDest("companion"),
     history: singleDest("history"),

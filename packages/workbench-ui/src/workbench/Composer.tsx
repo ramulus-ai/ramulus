@@ -296,7 +296,7 @@ export interface ComposerProps {
     err?: boolean;
     offlineQueueable?: boolean;
     allowEditing?: boolean;
-    action?: { label: string; run: () => void };
+    action?: { label: string; run: (() => void) | "permissions" };
   } | null;
   newDraft?: boolean;
   startLabel?: string;
@@ -3809,7 +3809,13 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               <Icon name="info" cls="xs" />
               <span>{p.blocked.text}</span>
               {p.blocked.action ? (
-                <button type="button" className="link-btn" onClick={p.blocked.action.run}>
+                <button
+                  type="button"
+                  className="link-btn"
+                  onClick={
+                    p.blocked.action.run === "permissions" ? () => permBtnRef.current?.click() : p.blocked.action.run
+                  }
+                >
                   {p.blocked.action.label}
                 </button>
               ) : null}

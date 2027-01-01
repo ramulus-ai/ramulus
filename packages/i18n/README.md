@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+The Nightly plugin preview uses `plugins.experimental` for the badge and `plugins.builtinOnly` when only built-in tools are available. Use `plugins.scriptsPaused` for a temporary failure with a refresh action. `library.plugins.*` continues to describe Agent bundles.
+
 [Team preview](../../docs/en/architecture/team-protocol.md) · `team.*` covers the team directory, shared Host controls and conversation attribution in `device-messages.ts` and `zh-CN.ts`.
 
 [Trusted device management](../../docs/en/architecture/remote-device-access.md) — Trusted management uses the `management.*` keys. Simplified Chinese has its own catalog entries. Other catalogs share English defaults from `device-messages.ts` and can override them per locale.

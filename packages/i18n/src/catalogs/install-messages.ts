@@ -17,4 +17,13 @@ export const installMessages = {
   "nativeCli.group.code": "Code review",
   "nativeCli.delta": "delta",
   "nativeCli.hint.delta": "Review Git diffs with syntax highlighting.",
+  "plugins.providers": "Model providers from plugins",
+  "plugins.addProvider": "Add account",
+  "plugins.providerTrust": "I trust this service address",
+  "plugins.providerNotice":
+    "Use a key issued for this address. The Host saves it separately and never passes it to plugin code. You can manage the account in Settings after disabling the plugin.",
+  "plugins.providerUnavailable":
+    "To use this account for plugin model reviews, enable the providers connector on the Host.",
+  "plugins.providerFailure": "Couldn’t confirm the save. Check Accounts before trying again.",
+  "plugins.providerKey": "Use 8–4,096 printable ASCII characters without spaces.",
 } as const;

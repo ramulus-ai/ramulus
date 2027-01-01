@@ -1136,6 +1136,8 @@ export type OpenHtmlFileInput =
 
 export interface WorkbenchPlatform {
   kind: PlatformKind;
+  /** Direct Web only. Each author page gets its own disposable QuickJS worker. */
+  createPluginPageWorker?: () => Worker;
   /** Build channel for isolated Nightly installations. Stable and Beta retain their existing update preferences. */
   distribution?: "nightly";
   /** Full source commit associated with this client build. */

@@ -13,10 +13,12 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "catalog:",
     "@ramulus/client": "workspace:*",
     "@ramulus/core": "workspace:*",
     "@ramulus/i18n": "workspace:*",
     "@ramulus/workbench-ui": "workspace:*",
+    "quickjs-emscripten-core": "catalog:",
     "react": "catalog:",
     "react-dom": "catalog:"
   },

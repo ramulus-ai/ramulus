@@ -12,6 +12,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { createRef, useRef } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { useHistoryUi } from "../destinations/history/store.ts";
+import { pluginsDestination } from "../destinations/plugins.tsx";
 import { createFixtureClient, FIXTURE_SHOWCASE_AGENT } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -1946,8 +1947,9 @@ describe("Command Palette ⌘K async History search", () => {
           plans: workbenchDest(),
           spec: workbenchDest(),
           library: workbenchDest(),
+          plugins: pluginsDestination,
           companion: workbenchDest(),
-        } as ShellApi["dests"],
+        },
         t: (k, v) => translate(i18n, k, v),
         actions: createWorkbenchActions,
       });

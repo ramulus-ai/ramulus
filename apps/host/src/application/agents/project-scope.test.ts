@@ -7,11 +7,12 @@ import {
   Command,
   type ComputerSession,
   type HostEvent,
+  PluginAgentTools,
   Routes,
   SettingsRoutes,
   type Snapshot,
 } from "@ramulus/core";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { z } from "zod";
 import { createHost } from "../../host.ts";
 import { createApp } from "../../server.ts";
@@ -48,7 +49,7 @@ async function boot() {
       hostName: "Scope Test Host",
       webDist: null,
     },
-    { adapters: [codex], probeOnStart: false },
+    { adapters: [codex], probeOnStart: false, nativeSyncHome: home },
   );
   await host.executors.refresh();
   const app = createApp(host);
@@ -139,6 +140,162 @@ async function boot() {
 }
 
 describe("Agent & Companion project scope convergence (Option B)", () => {
+  it.each(["command", "upload"])(
+    "does not transfer an in-flight plugin %s to a replacement Agent session",
+    async (kind) => {
+      const { host, req, agentId, agentHeaders, agentCmd, ws1Id: workspaceId } = await boot();
+      const create = {
+        type: "plugin.draft.create",
+        workspaceId,
+        commandId: "ps-plugin-start",
+        title: "Private",
+      } as const;
+      const { body } = await agentCmd(create);
+      expect(body).toMatchObject({ status: "accepted" });
+      const { draftId } = body.result as { draftId: string };
+      const commandId = "ps-plugin-delayed";
+      const upload = kind === "upload";
+      const path = upload ? `${Routes.pluginBlob(draftId)}?workspaceId=${workspaceId}` : Routes.commands;
+      const data = new TextEncoder().encode(
+        upload ? "export const answer = 42;" : JSON.stringify({ ...create, commandId }),
+      );
+      let token: string | null = null;
+      // Read the body only after HTTP authentication. Simulate closing and reopening
+      // the native session before the last bytes arrive.
+      const stream = new ReadableStream<Uint8Array>(
+        {
+          pull(controller) {
+            host.agentAccess.revokeSession(agentId);
+            token = host.agentAccess.issueSessionToken(agentId);
+            controller.enqueue(data);
+            controller.close();
+          },
+        },
+        { highWaterMark: 0 },
+      );
+      const headers = {
+        ...agentHeaders,
+        "content-type": upload ? "application/octet-stream" : "application/json",
+        "content-length": String(data.length),
+      };
+      const pending = await req(path, { method: "POST", headers, body: stream, duplex: "half" } as RequestInit);
+      expect(token).toBeTruthy();
+      expect(pending.status).toBe(403);
+      expect(host.repo.receiptBinding(commandId)).toBeFalsy();
+      expect(host.repo.plugins.records("source", workspaceId)).toHaveLength(0);
+      const renewed = { ...headers, authorization: `Ramulus-Agent ${token}` };
+      const retry = await req(path, { method: "POST", headers: renewed, body: data });
+      expect(retry.status).toBe(200);
+      expect(await retry.json()).toMatchObject(upload ? { blobId: expect.any(String) } : { status: "accepted" });
+    },
+  );
+
+  it("keeps native plugin tools out of the ordinary MCP router", async () => {
+    const { host, req, agentId, agentHeaders, opSend, ws1Id } = await boot();
+    const settings = host.repo.librarySettings();
+    expect(
+      (
+        await opSend({
+          type: "library.settings.update",
+          commandId: "ps-plugin-router",
+          settings: { ...settings, mcpRouter: { ...settings.mcpRouter, enabled: true, allTools: true } },
+        })
+      ).status,
+    ).toBe("accepted");
+    const native = await req(`${Routes.pluginTools}?workspaceId=${ws1Id}`, { headers: agentHeaders });
+    expect(native.status).toBe(200);
+    const tools = PluginAgentTools.parse(await native.json());
+    expect(tools.length).toBeGreaterThan(0);
+    for (const headers of [{ "content-type": "application/json" }, agentHeaders] as const) {
+      const response = await req(`/mcp/router/codex/${ws1Id}?agentId=${agentId}`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+      });
+      expect(response.status).toBe(200);
+      const { result } = (await response.json()) as { result: { tools: Array<{ name: string }> } };
+      const names = result.tools.map((tool) => tool.name);
+      expect(names.some((name) => name.startsWith("ramulus_plugin__"))).toBe(false);
+      for (const tool of tools) expect(names).not.toContain(tool.id);
+    }
+  });
+
+  it("rechecks the Agent session during native plugin tool discovery", async () => {
+    const { host, req, agentId, agentHeaders, ws1Id } = await boot();
+    const route = `${Routes.pluginTools}?workspaceId=${ws1Id}`;
+    let replacement: string | null = null;
+    const prepare = vi.spyOn(host.pluginService, "prepareRuntime").mockImplementationOnce(async () => {
+      host.agentAccess.revokeSession(agentId);
+      replacement = host.agentAccess.issueSessionToken(agentId);
+    });
+    try {
+      const stale = await req(route, { headers: agentHeaders });
+      expect(prepare).toHaveBeenCalledOnce();
+      expect(stale.status).toBe(403);
+      expect(await stale.json()).toMatchObject({ error: { code: "agent_scope_forbidden" } });
+    } finally {
+      prepare.mockRestore();
+    }
+    expect(replacement).toBeTruthy();
+    const fresh = await req(route, { headers: { authorization: `Ramulus-Agent ${replacement}` } });
+    expect(fresh.status).toBe(200);
+    expect(await fresh.json()).toContainEqual(expect.objectContaining({ workspaceId: ws1Id }));
+  });
+
+  it("rechecks plugin visibility and draft creation across project changes, Personal, Companion and Spec", async () => {
+    const { host, req, agentId, agentHeaders, opSend, ws1Id, ws2Dir, project1Id, personalWs, setScope } = await boot();
+    const second = await opSend({
+      type: "workspace.add",
+      commandId: "ps-plugin-second",
+      projectId: null,
+      path: ws2Dir,
+      name: "second",
+    });
+    const ws2Id = second.result!.workspaceId!;
+    const catalog = (workspaceId: string, headers = agentHeaders) =>
+      req(`${Routes.pluginInstallations}?workspaceId=${workspaceId}`, { headers });
+    const create = (workspaceId: string, commandId: string, headers = agentHeaders) =>
+      req(Routes.commands, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ type: "plugin.draft.create", workspaceId, commandId, title: "Scope sample" }),
+      });
+    const denied = async (workspaceId: string, commandId: string, headers = agentHeaders) => {
+      const result = await catalog(workspaceId, headers);
+      expect([403, 404], commandId).toContain(result.status);
+      expect(await result.text()).not.toContain("builtin-changes-ranking");
+      expect((await create(workspaceId, commandId, headers)).status, commandId).toBe(403);
+      expect(host.repo.receiptBinding(commandId)).toBeFalsy();
+    };
+
+    expect((await catalog(ws1Id)).status).toBe(200);
+    expect(await (await create(ws1Id, "ps-plugin-own")).json()).toMatchObject({ status: "accepted" });
+    expect((await catalog(ws2Id)).status).toBe(200);
+    await denied(personalWs.id, "ps-plugin-personal");
+    await setScope("current_project");
+    await denied(ws2Id, "ps-plugin-narrowed");
+    expect((await catalog(ws1Id)).status).toBe(200);
+
+    for (const role of ["main", "delegate"] as const) {
+      const { token } = host.agentAccess.issueCompanionToken({
+        companionId: "comp-1",
+        turnId: `turn-${role}`,
+        role,
+        ...(role === "delegate" ? { delegationId: "del-1" } : {}),
+        workspaceGrants: [{ scopeKind: "project", scopeId: project1Id, access: "workspace" }],
+      });
+      await denied(ws1Id, `ps-plugin-${role}`, { ...agentHeaders, authorization: `Ramulus-Agent ${token}` });
+    }
+    const agent = host.repo.agent(agentId)!;
+    host.repo.write(() =>
+      host.repo.saveAgent({
+        ...agent,
+        scopeFence: { kind: "spec", specId: "sp-test", allowCodeWrite: false },
+      }),
+    );
+    await denied(ws1Id, "ps-plugin-spec");
+  });
+
   it("allows non-destructive project management, empty project visibility, and cross-project spawning under all_projects while keeping project.delete and Personal protected", async () => {
     const {
       host,

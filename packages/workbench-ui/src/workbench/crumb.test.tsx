@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { runCommand } from "../host.tsx";
 import { webPlatform } from "../platform.ts";
-import { selectWorktrees } from "../shell/navigation.test-support.ts";
+import { chooseDestinationMenuItem, selectWorktrees } from "../shell/navigation.test-support.ts";
 import { Workbench } from "../Workbench.tsx";
 
 function setViewport(width: number, height: number) {
@@ -272,6 +272,15 @@ describe("Workbench topbar breadcrumb", () => {
       fireEvent.submit(input.closest("form")!);
       await waitFor(() => expect(setAlias).toHaveBeenCalledWith("mac", "Desk Mac"));
       expect(projects.map((p) => p.name)).toEqual(["Personal", "Personal"]);
+
+      // The connection chip follows the Plugins selector without retargeting
+      // the draft in the Mac workspace.
+      chooseDestinationMenuItem(/插件|Plugins/);
+      fireEvent.click(await within(container).findByRole("button", { name: /选择 Host|Select Host/ }));
+      fireEvent.click(await within(document.body).findByRole("menuitemradio", { name: "Pad Linux" }));
+      await waitFor(() => expect(container.querySelector(".conn-tag .host-chip-name")?.textContent).toBe("Pad Linux"));
+      chooseDestinationMenuItem(/工作台|Workbench/);
+      await waitFor(() => check("mac", "Mac"));
     } finally {
       baseStore.stop();
       client.dispose();

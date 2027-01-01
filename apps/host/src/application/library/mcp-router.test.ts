@@ -448,6 +448,29 @@ it("probes MCP health, detects 401 needs_auth, aggregates tools via MCP Router w
     expect(codeOut.hasDisabled).toBe(false);
     expect(codeOut.keys).toEqual(["toolbox__weather_get", "toolbox__screenshot_take"]);
 
+    const abortCode = new AbortController();
+    const pendingCode = host.mcpRouter.handleHttpRequest(
+      new Request("http://127.0.0.1/mcp/router/opencode", {
+        method: "POST",
+        signal: abortCode.signal,
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 2,
+          method: "tools/call",
+          params: { name: "run_code", arguments: { code: "await new Promise(r => setTimeout(r, 5000)); return 1;" } },
+        }),
+      }),
+      { executor: "opencode" },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    abortCode.abort();
+    const abortedCode = await pendingCode;
+    const abortedPayload = (await abortedCode.json()) as {
+      result: { isError: boolean; content: Array<{ text: string }> };
+    };
+    expect(abortedPayload.result.isError).toBe(true);
+    expect(abortedPayload.result.content[0]?.text).toBe("MCP request aborted");
+
     // 6. MCP Market featured + custom URL/npx parser
     const featured = await host.mcpMarket.search("context7");
     expect(featured.some((m) => m.name === "context7")).toBe(true);

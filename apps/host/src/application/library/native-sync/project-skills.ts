@@ -3,9 +3,11 @@ import { lstatSync, mkdirSync, readFileSync, readlinkSync, renameSync, rmSync, s
 import { dirname, join, resolve } from "node:path";
 import type { LibrarySkill, ProjectSkillComparison } from "@ramulus/core";
 import type { NativeAppliedRecord } from "../../ports.ts";
+import { pluginTree } from "../plugin-files.ts";
 import { materializePinnedSkill } from "../skill-history.ts";
 import { copySkillDirFiltered, type SkillStoreService } from "../skill-store.ts";
 import { sha256Hex } from "./markers.ts";
+import type { NativePluginSkills } from "./plugin-skills.ts";
 import {
   atDestination,
   type ProjectDelivery,
@@ -15,6 +17,7 @@ import {
   projectFailure,
   projectRecord,
 } from "./project-ownership.ts";
+import { nativeSkillLink } from "./skill-swap.ts";
 import { fingerprints } from "./skill-variants.ts";
 
 export interface ProjectSkill {
@@ -42,7 +45,22 @@ function inspect(path: string) {
   return { mode: "copy", ...projectSkillTree(path), source: null };
 }
 
+/** Plugin deliveries have isolated projections and a complete package digest.
+ * A dangling or redirected link is not evidence of an installed revision. */
+export function verifiedPluginSkill(record: NativeAppliedRecord) {
+  const meta = record.meta;
+  if (!meta?.pluginDigest || meta.pluginDigest !== record.hash) return false;
+  try {
+    if (meta.delivery === "link")
+      return !!meta.link && nativeSkillLink(record.path) === meta.link && pluginTree(meta.link) === meta.pluginDigest;
+    return meta.delivery === "copy" && pluginTree(record.path) === meta.pluginDigest;
+  } catch {
+    return false;
+  }
+}
+
 export function verifiedProjectSkill(record: NativeAppliedRecord) {
+  if (record.meta?.pluginDigest) return verifiedPluginSkill(record);
   try {
     const root = record.meta?.root;
     if (!root || !atDestination(record, root, record.path)) return false;
@@ -131,6 +149,7 @@ function readComparison(
 export function syncProjectSkills(
   ctx: ProjectDelivery,
   store: SkillStoreService,
+  plugins: NativePluginSkills,
   executor: string,
   subdir: string,
   items: ProjectSkill[],
@@ -162,7 +181,38 @@ export function syncProjectSkills(
       };
       try {
         if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(name)) throw new Error("Invalid Skill directory name");
+        // Only the plugin delivery owner can change package-backed Skills.
+        // It checks parent paths, pins, local edits and in-flight readers.
+        if (target && ctx.repo.libraryEntry(target.entryId)?.pluginBundle) {
+          const written = plugins.deliver(
+            {
+              workspaceId: ctx.workspaceId,
+              root,
+              mirror: root !== ctx.primary,
+              executor,
+              entryId: target.entryId,
+              revision: target.revision,
+              ...(executor === "shared-agents" ? { affectedExecutors: group.map((t) => t.executor) } : {}),
+              name,
+              path,
+              delivery,
+              now: ctx.now,
+              problems: ctx.problems,
+            },
+            prev,
+          );
+          if (written && root === ctx.primary) ctx.exclude.add(`${subdir}/${name}/`);
+          continue;
+        }
         const destination = projectDestination(root, path);
+        if (
+          !target &&
+          prev &&
+          (prev.meta?.pluginDigest || (prev.entryId && ctx.repo.libraryEntry(prev.entryId)?.pluginBundle))
+        ) {
+          plugins.withdraw(prev);
+          continue;
+        }
         const current = inspect(path);
         const owned =
           !!prev &&

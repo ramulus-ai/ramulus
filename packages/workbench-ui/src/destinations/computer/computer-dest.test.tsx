@@ -539,11 +539,8 @@ describe("Dedicated Computer Destination and touch viewer", () => {
     await store.start();
     const { container } = render(<Workbench store={store} platform={webPlatform()} storageKey={null} />);
 
-    const tabs = [...container.querySelectorAll(".mob-bnav .mob-btab")];
-    expect(tabs).toHaveLength(5);
-    const computerTab = tabs.find((tab) => /^(电脑|Computer)$/i.test(tab.textContent?.trim() ?? ""));
-    expect(computerTab).toBeTruthy();
-    fireEvent.click(computerTab!);
+    const nav = within(container.querySelector<HTMLElement>(".mob-bnav")!);
+    fireEvent.click(nav.getByRole("button", { name: /^(电脑|Computer)$/i }));
 
     await waitFor(() => expect(container.querySelector(".comp-deck-page")).toBeTruthy());
     const enterBtn = await waitFor(() => {

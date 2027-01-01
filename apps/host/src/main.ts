@@ -52,6 +52,7 @@ import {
   loadManagedBootstrapFile,
 } from "./extensions/managed-bootstrap.ts";
 import { createHost, HOST_VERSION } from "./host.ts";
+import { takePluginOptions } from "./plugins/launch.ts";
 import { RuntimeManager } from "./runtime/manager.ts";
 import { formatHostError, HostHealthRegistry, installProcessGuards } from "./runtime/resilience.ts";
 import { attachServerUpgrade, createApp } from "./server.ts";
@@ -302,6 +303,7 @@ try {
 }
 let settleUpgrade: (() => void) | undefined;
 const host = createHost(config, {
+  ...takePluginOptions(),
   withBlockingCall: (label, fn) => (hangWatchdog ? hangWatchdog.withBlockingCall(label, fn) : fn()),
   onUpgradeValidated(settle) {
     settleUpgrade = settle;

@@ -17,9 +17,8 @@ import {
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import {
-  buildSkillRouterDescription,
   checkExecutorHooksDisabled,
   detectInstalledExecutor,
   getAgentManifest,
@@ -60,12 +59,14 @@ import {
   type NativeInventorySource,
   type NativePluginInventoryItem,
   type NativeSyncProblem,
+  type NativeSyncResolution,
   type NativeSyncStatus,
   resolveLibraryTarget,
   translateLibraryHookMatcher,
 } from "@ramulus/core";
 import { loadSkillDirectory, type ProfileCatalog, parseFrontmatter } from "@ramulus/profile";
 import { newId } from "../../../util/ids.ts";
+import { CommandError } from "../../command-error.ts";
 import type { CommandStore, NativeAppliedRecord } from "../../ports.ts";
 import { resolveEntryResource, resolveInstructionText } from "../catalog.ts";
 import { materializePinnedSkill } from "../skill-history.ts";
@@ -82,6 +83,7 @@ import { formatConfigText, readJsonConfig, readJsonObject } from "./config-text.
 import { previewInstructionSet } from "./instruction-set-preview.ts";
 import { extractMarkerBlock, mergeInstructionBlock, mergeMarkerBlock, sha256Hex } from "./markers.ts";
 import { parseMcpFromNativeFile } from "./mcp-import.ts";
+import { NativePluginSkills } from "./plugin-skills.ts";
 import {
   appliedInstructionBody,
   instructionOffset,
@@ -90,8 +92,10 @@ import {
   projectInstructionPath,
   readInstructionFile,
 } from "./project-instructions.ts";
-import { projectSkillTree } from "./project-skills.ts";
+import { projectSkillTree, verifiedPluginSkill } from "./project-skills.ts";
 import { ProjectSyncService, verifiedProjectRecord } from "./project-sync.ts";
+import { syncSkillRouter } from "./skill-router.ts";
+import { recoverSkillSwaps } from "./skill-swap.ts";
 import { markNativeSkillVariants } from "./skill-variants.ts";
 import { importNativeSubagent, preserveNativeFields } from "./subagent-import.ts";
 import {
@@ -194,10 +198,11 @@ function skillTreeReceipt(source: string) {
 }
 
 function recordedLink(record: NativeAppliedRecord) {
+  const source = record.meta?.link ?? record.meta?.source;
   return (
-    !!record.meta?.source &&
+    !!source &&
     lstatSync(record.path, { throwIfNoEntry: false })?.isSymbolicLink() &&
-    resolve(dirname(record.path), readlinkSync(record.path)) === resolve(record.meta.source)
+    resolve(dirname(record.path), readlinkSync(record.path)) === resolve(source)
   );
 }
 
@@ -527,6 +532,7 @@ export class NativeSyncService {
   readonly #checkPath: boolean;
   readonly skillStore: SkillStoreService;
   readonly projectSync: ProjectSyncService;
+  readonly #pluginSkills: NativePluginSkills;
   readonly backups: NativeSyncBackupStore;
   #problems: NativeSyncProblem[] = [];
   readonly #withdrawnInstructions = new Set<string>();
@@ -558,7 +564,9 @@ export class NativeSyncService {
     this.#checkPath = options.checkPath ?? options.home === undefined;
     this.skillStore = options.skillStore ?? new SkillStoreService(this.#dataDir);
     this.backups = new NativeSyncBackupStore(join(this.#dataDir, "library", "backups"));
+    this.#pluginSkills = new NativePluginSkills(this.#repo, this.skillStore);
     this.projectSync = new ProjectSyncService({
+      pluginSkills: this.#pluginSkills,
       repo: this.#repo,
       skillStore: this.skillStore,
       now: this.#now,
@@ -585,8 +593,42 @@ export class NativeSyncService {
       if (!st.isSymbolicLink()) return false;
       const target = resolve(dirname(destPath), readlinkSync(destPath));
       return (
-        target.startsWith(resolve(this.canonicalSkillsRoot())) || target.startsWith(resolve(this.skillStore.rootDir))
+        target.startsWith(resolve(this.canonicalSkillsRoot()) + sep) ||
+        target.startsWith(resolve(this.skillStore.rootDir) + sep)
       );
+    } catch {
+      return false;
+    }
+  }
+
+  private skillReceipt(path: string, revision: number) {
+    const link = lstatSync(path).isSymbolicLink();
+    return {
+      delivery: link ? "link" : "copy",
+      ...(link ? { link: resolve(dirname(path), readlinkSync(path)) } : {}),
+      ...(revision > 0 ? { revision: String(revision) } : {}),
+    };
+  }
+
+  // A previous receipt does not authorize deleting whatever now occupies
+  // that path. Inspect the link itself, including a dangling link, before
+  // reading any directory contents. Older receipts lack delivery metadata.
+  private matchesSkillReceipt(path: string, prev: NativeAppliedRecord): boolean {
+    if (resolve(path) !== resolve(prev.path)) return false;
+    try {
+      const info = lstatSync(path);
+      if (info.isSymbolicLink()) {
+        if (prev.meta?.delivery === "copy" || !this.isOwnedSkillSymlink(path)) return false;
+        const target = resolve(dirname(path), readlinkSync(path));
+        if (prev.meta?.link) return target === prev.meta.link;
+        if (prev.meta?.source) return target === resolve(prev.meta.source);
+        const name = basename(target);
+        return (
+          name === prev.entryKey ||
+          (name.startsWith(`${prev.entryKey}@rev-`) && /^\d+$/.test(name.slice(prev.entryKey.length + 5)))
+        );
+      }
+      return prev.meta?.delivery !== "link" && info.isDirectory() && hashDirectory(path) === prev.hash;
     } catch {
       return false;
     }
@@ -647,6 +689,26 @@ export class NativeSyncService {
     return { dir, hash: hashDirectory(dir) };
   }
 
+  /** Called after interrupted turns have been reconciled on startup. */
+  recoverPluginDeliveries() {
+    recoverSkillSwaps(this.#repo, dirname(this.skillStore.rootDir));
+    if (this.#pluginSkills.recover()) this.scheduleSync("startup_plugin_delivery");
+  }
+
+  /** Native child and reconciled turns may finish outside the main runtime
+   * callback. The repository publishes the final turn only after commit. */
+  watchPluginTurns() {
+    return this.#repo.subscribe((event) => {
+      if (
+        event.type === "turn.upserted" &&
+        event.turn.status !== "running" &&
+        this.#pluginSkills.releaseTurn(event.turn.id)
+      ) {
+        this.scheduleSync("plugin_turn_finished");
+      }
+    });
+  }
+
   /** Serialized sync entry point. Safe to call after any Library mutation. */
   scheduleSync(reason = "library_change"): void {
     void this.syncNow(reason).catch((err: unknown) => {
@@ -698,6 +760,7 @@ export class NativeSyncService {
       );
     }
     const applied = records
+      .filter((record) => !record.meta?.mirrorFile && record.meta?.router !== "pending")
       .filter(verifiedProjectRecord)
       .filter((r) => !r.meta?.skillRevision || verifiedGlobalSkill(r))
       .filter(
@@ -729,7 +792,8 @@ export class NativeSyncService {
         if (
           r.entryKey.startsWith("tool-deny:") ||
           r.entryKey.startsWith("disable:") ||
-          r.entryKey.startsWith("perm-allow:")
+          r.entryKey.startsWith("perm-allow:") ||
+          r.meta?.router === "stub"
         )
           return [];
         const shared =
@@ -751,6 +815,13 @@ export class NativeSyncService {
             entryKey: r.entryKey,
             workspaceId,
             shared: key === "shared-agents",
+            ...(this.#pluginSkills.waiting(r.id) ? { waitingForTurn: true } : {}),
+            ...(r.kind === "skill" &&
+            r.meta?.revision &&
+            Number.isSafeInteger(Number(r.meta.revision)) &&
+            Number(r.meta.revision) > 0
+              ? { revision: Number(r.meta.revision) }
+              : {}),
             syncedAt: r.syncedAt,
             ...(r.meta?.projectVersion === "2" && r.meta.revision
               ? { verifiedRevision: Number(r.meta.revision) }
@@ -856,11 +927,13 @@ export class NativeSyncService {
 
   async #takeGlobalEdits(problemId: string): Promise<NativeSyncStatus> {
     const problem = this.#problems.find((p) => p.id === problemId);
-    if (!problem || problem.kind !== "skill" || !problem.entryId || !existsSync(problem.path)) {
+    if (!problem || problem.kind !== "skill" || !problem.entryId) {
       return this.status();
     }
     const entry = this.#repo.libraryEntry(problem.entryId);
-    if (!entry || entry.resource.kind !== "skill") return this.status();
+    if (problem.pluginSkill || entry?.pluginBundle)
+      throw new CommandError("forbidden", "Plugin Skill files cannot be imported from a native target.");
+    if (!entry || entry.resource.kind !== "skill" || !existsSync(problem.path)) return this.status();
     const stored = this.skillStore.installDirectory(entry.resource.name, problem.path, { link: false });
     const extracted = extractSkillMetadataFromDir(stored.dirPath, {
       name: entry.resource.name,
@@ -884,12 +957,22 @@ export class NativeSyncService {
     return this.syncNow(`take_edits:${problemId}`, new Set([problemId]));
   }
 
-  async resolveConflict(
-    problemId: string,
-    action: "use_ramulus" | "keep_mine" | "import" | "take_edits",
-  ): Promise<NativeSyncStatus> {
+  async resolveConflict(problemId: string, action: NativeSyncResolution): Promise<NativeSyncStatus> {
     const problem = [...this.#problems, ...this.projectSync.problems].find((p) => p.id === problemId);
+    if (action === "pin_shared_revision") {
+      if (!problem) return this.status();
+      if (problem.skillIssue !== "shared_revision" || !problem.sharedRevision)
+        throw new CommandError("forbidden", "No matching shared Skill revision");
+      this.projectSync.pinSharedRevision(problem);
+      return this.syncNow("pin_shared_revision");
+    }
     if (!problem) return this.status();
+    const pluginSkill =
+      problem.kind === "skill" &&
+      (problem.pluginSkill || (problem.entryId && this.#repo.libraryEntry(problem.entryId)?.pluginBundle));
+    if (pluginSkill && (action !== "keep_mine" || problem.executor === "shared-agents" || problem.workspaceId)) {
+      throw new CommandError("forbidden", "Move the local Skill aside and sync again to retry this plugin delivery.");
+    }
     if (problem.workspaceId && problem.instructionIssue) {
       if (action === "keep_mine") {
         preserveProjectFile(this.#repo, problem.workspaceId, projectInstructionPath(this.#repo, problem));
@@ -1006,7 +1089,8 @@ export class NativeSyncService {
               this.#repo.saveLibraryEntry({
                 ...entry,
                 targets: nextTargets,
-                revision: entry.revision + 1,
+                // Assignment changes must not invent a new, unbacked plugin object.
+                revision: pluginSkill ? entry.revision : entry.revision + 1,
                 updatedAt: this.#now(),
               });
             });
@@ -1108,7 +1192,9 @@ export class NativeSyncService {
     }
 
     const appliedSet = new Set([
-      ...applied.map((r) => `${r.kind}:${r.entryKey}`),
+      ...applied
+        .filter((r) => r.meta?.router !== "stub" && r.meta?.router !== "pending")
+        .map((r) => `${r.kind}:${r.entryKey}`),
       ...sharedApplied.map((r) => `${r.kind}:${r.entryKey}`),
     ]);
     const projectAppliedSet = new Set([
@@ -1121,6 +1207,9 @@ export class NativeSyncService {
     // 1. Skills already synced globally or at project level (direct or via Skill Router)
     const syncedSkillNames = new Set<string>();
     const hasSkillRouter = settings.skillRouter.enabled && appliedSet.has(`skill:${SKILL_ROUTER_NAME}`);
+    const legacyRouter = applied.some((r) => r.kind === "skill" && r.entryKey === SKILL_ROUTER_NAME && !r.meta?.router);
+    const routedSkill = (skill: LibrarySkill) =>
+      hasSkillRouter && isSkillRoutable(skill) && (legacyRouter || appliedSet.has(`skill:routed:${skill.name}`));
     for (const entry of entries) {
       if (entry.resource.kind !== "skill") continue;
       const res = resolveLibraryTarget(entry, workspaceId, executor);
@@ -1132,6 +1221,15 @@ export class NativeSyncService {
         res.source === "global" ? [...applied, ...sharedApplied] : [...projectApplied, ...projectSharedApplied];
       const synced = receipts.some((r) => {
         if (r.kind !== "skill") return false;
+        if (r.meta?.pluginDigest) {
+          const routed = res.source === "global" && routedSkill(resource) && r.entryKey === `routed:${resource.name}`;
+          return (
+            r.entryId === entry.id &&
+            (r.entryKey === resource.name || routed) &&
+            Number(r.meta.revision) === captured &&
+            (res.source === "workspace" || verifiedPluginSkill(r))
+          );
+        }
         if (
           res.source === "global" &&
           hasSkillRouter &&
@@ -1164,7 +1262,7 @@ export class NativeSyncService {
     if (settings.nativeSync.includeBuiltinSkills) {
       for (const skill of adoption.skills) {
         if (skill.source !== "builtin" || syncedSkillNames.has(skill.name)) continue;
-        if (appliedSet.has(`skill:${skill.name}`) || (hasSkillRouter && isSkillRoutable(skill))) {
+        if (appliedSet.has(`skill:${skill.name}`) || routedSkill(skill)) {
           syncedSkillNames.add(skill.name);
           deduplicated.push({ kind: "skill", name: skill.name });
         }
@@ -2264,6 +2362,10 @@ export class NativeSyncService {
         (r) => !r.executor.startsWith("ws:") && r.kind === "skill" && r.entryId === entry.id && r.entryKey === name,
       );
     for (const rec of applied) {
+      if (rec.meta?.pluginDigest || entry.pluginBundle) {
+        this.#pluginSkills.withdraw(rec);
+        continue;
+      }
       if (existsSync(rec.path)) {
         try {
           if (this.isOwnedSkillSymlink(rec.path)) {
@@ -2395,6 +2497,7 @@ export class NativeSyncService {
   // ── Core Sync Engine ──
 
   async #runSync(reason: string, forceOverwriteIds: ReadonlySet<string>): Promise<NativeSyncStatus> {
+    recoverSkillSwaps(this.#repo, dirname(this.skillStore.rootDir));
     this.#withdrawnInstructions.clear();
     const now = this.#now();
     const settings = this.#repo.librarySettings();
@@ -2472,6 +2575,7 @@ export class NativeSyncService {
           (t) => !t.executor.startsWith("@profile/") && t.workspaceId === null && (t.mode ?? "enable") !== "disable",
         );
         if (globalTargets.length === 0) continue;
+        if (entry.pluginBundle && new Set(globalTargets.map((t) => t.pinnedRevision ?? 0)).size > 1) continue;
         const pins = globalTargets.flatMap((t) => (t.pinnedRevision ? [t.pinnedRevision] : []));
         if (new Set(globalTargets.map((t) => t.pinnedRevision || entry.revision)).size > 1) {
           heldSharedNames.add(entry.resource.name);
@@ -2491,7 +2595,7 @@ export class NativeSyncService {
         }
         const sharedPin = pins[0] ?? 0;
         const resolved = resolveEntryResource<LibrarySkill>(this.#repo, entry, { pinnedRevision: sharedPin });
-        if (sharedPin && resolved.revision !== sharedPin) {
+        if (!entry.pluginBundle && sharedPin && resolved.revision !== sharedPin) {
           heldSharedNames.add(entry.resource.name);
           problems.push({
             id: `shared-revision:${entry.id}`,
@@ -2508,7 +2612,12 @@ export class NativeSyncService {
         }
         const isLive = sharedPin === 0;
         seenSharedNames.add(resolved.resource.name);
-        sharedWanted.push({ entryId: entry.id, resource: resolved.resource, revision: resolved.revision, isLive });
+        sharedWanted.push({
+          entryId: entry.id,
+          resource: resolved.resource,
+          revision: entry.pluginBundle && sharedPin ? sharedPin : resolved.revision,
+          isLive,
+        });
       }
       for (const builtin of builtinSkills) {
         if (seenSharedNames.has(builtin.name)) continue;
@@ -2519,7 +2628,11 @@ export class NativeSyncService {
     const sharedWantedNames = new Set(sharedWanted.map((item) => item.resource.name));
     for (const prev of sharedApplied) {
       if (sharedWantedNames.has(prev.entryKey) || heldSharedNames.has(prev.entryKey)) continue;
-      if (existsSync(prev.path)) {
+      if (prev.meta?.pluginDigest || (prev.entryId && this.#repo.libraryEntry(prev.entryId)?.pluginBundle)) {
+        this.#pluginSkills.withdraw(prev);
+        continue;
+      }
+      if (prev.meta?.delivery ? this.matchesSkillReceipt(prev.path, prev) : existsSync(prev.path)) {
         try {
           if (recordedLink(prev)) {
             unlinkSync(prev.path);
@@ -2539,6 +2652,23 @@ export class NativeSyncService {
       mkdirSync(sharedDir, { recursive: true });
       for (const { entryId, resource, revision, isLive } of sharedWanted) {
         const dest = join(sharedDir, resource.name);
+        const prev = sharedAppliedByKey.get(resource.name);
+        if (entryId && this.#repo.libraryEntry(entryId)?.pluginBundle) {
+          this.#pluginSkills.deliver(
+            {
+              executor: "shared-agents",
+              entryId,
+              revision,
+              name: resource.name,
+              path: dest,
+              delivery: settings.nativeSync.skillDelivery,
+              now,
+              problems,
+            },
+            prev,
+          );
+          continue;
+        }
         let material: { dir: string; hash: string };
         try {
           material = this.materializeCanonicalSkill(resource, revision, isLive, entryId);
@@ -2557,7 +2687,6 @@ export class NativeSyncService {
           continue;
         }
         const { dir: srcDir, hash } = material;
-        const prev = sharedAppliedByKey.get(resource.name);
         let destExists = false;
         let isOurLink = false;
         try {
@@ -2570,20 +2699,11 @@ export class NativeSyncService {
           destExists = false;
         }
         if (destExists && (!isOurLink || settings.nativeSync.skillDelivery === "copy")) {
-          if (!prev || prev.path !== dest || prev.entryId !== entryId) continue;
+          if (!prev || prev.entryId !== entryId || !this.matchesSkillReceipt(dest, prev)) continue;
           try {
-            if (recordedLink(prev)) {
-              unlinkSync(dest);
-              destExists = false;
-            } else {
-              const st = lstatSync(dest);
-              if (st.isDirectory() && hashDirectory(dest) === prev.hash) {
-                rmSync(dest, { recursive: true, force: true });
-                destExists = false;
-              } else {
-                continue;
-              }
-            }
+            if (lstatSync(dest).isSymbolicLink()) unlinkSync(dest);
+            else rmSync(dest, { recursive: true });
+            destExists = false;
           } catch {
             continue;
           }
@@ -2606,7 +2726,12 @@ export class NativeSyncService {
           entryId,
           path: dest,
           hash,
-          meta: { skillRevision: String(revision), source: srcDir, ...skillTreeReceipt(srcDir) },
+          meta: {
+            ...this.skillReceipt(dest, revision),
+            skillRevision: String(revision),
+            source: srcDir,
+            ...skillTreeReceipt(srcDir),
+          },
           syncedAt: now,
         });
       }
@@ -2698,6 +2823,7 @@ export class NativeSyncService {
       }
     }
 
+    this.#pluginSkills.finishSync();
     this.#problems = problems;
     this.#lastSyncedAt = now;
     return this.status();
@@ -3325,7 +3451,14 @@ export class NativeSyncService {
     const allPrevSkills = [...appliedById.values()].filter((r) => r.kind === "skill");
     const prevRecords = allPrevSkills.filter((r) => !r.entryKey.startsWith("perm-allow:"));
     const prevPermAllowRecords = allPrevSkills.filter((r) => r.entryKey.startsWith("perm-allow:"));
-    const prevByKey = new Map(prevRecords.map((r) => [r.entryKey, r]));
+    const hadRouter = prevRecords.some((r) => r.entryKey === SKILL_ROUTER_NAME);
+    const routedRecord = (r: NativeAppliedRecord) =>
+      !!r.meta?.router ||
+      r.entryKey === SKILL_ROUTER_NAME ||
+      r.entryKey.startsWith("cmd:") ||
+      (hadRouter && !r.meta?.delivery && !r.meta?.skillRevision);
+    const directRecords = prevRecords.filter((r) => !routedRecord(r));
+    const prevByKey = new Map(directRecords.map((r) => [r.entryKey, r]));
 
     const wanted: Array<{ entryId: string | null; resource: LibrarySkill; revision: number; isLive: boolean }> = [];
     if (enabled) {
@@ -3336,7 +3469,7 @@ export class NativeSyncService {
         if (!target.enabled) continue;
         const { resource, revision } = resolveEntryResource<LibrarySkill>(this.#repo, entry, target);
         if (skipSharedNames.has(resource.name)) continue;
-        if (target.pinnedRevision && target.pinnedRevision !== revision) {
+        if (!entry.pluginBundle && target.pinnedRevision && target.pinnedRevision !== revision) {
           problems.push({
             id: `skill:${spec.executor}:${resource.name}`,
             kind: "skill",
@@ -3352,7 +3485,12 @@ export class NativeSyncService {
         }
         const isLive = !target.pinnedRevision;
         seenNames.add(resource.name);
-        wanted.push({ entryId: entry.id, resource, revision, isLive });
+        wanted.push({
+          entryId: entry.id,
+          resource,
+          revision: entry.pluginBundle && target.pinnedRevision ? target.pinnedRevision : revision,
+          isLive,
+        });
       }
       for (const builtin of builtinSkills) {
         if (seenNames.has(builtin.name) || skipSharedNames.has(builtin.name)) continue;
@@ -3372,24 +3510,14 @@ export class NativeSyncService {
     const supportsClaudeCommandStub = useRouter && skillRouter.generateSlashStubs && spec.executor === "claude";
 
     const wantedKeys = new Set<string>(direct.map((e) => e.resource.name));
-    if (routed.length > 0) {
-      wantedKeys.add(SKILL_ROUTER_NAME);
-      if (supportsSkillStub) {
-        for (const e of routed) {
-          if (e.resource.userInvocable !== false) wantedKeys.add(e.resource.name);
-        }
-      }
-      if (supportsClaudeCommandStub) {
-        for (const e of routed) {
-          if (e.resource.userInvocable !== false) wantedKeys.add(`cmd:${e.resource.name}`);
-        }
-      }
-    }
-
-    // Withdraw removed skills, router bundle, and slash stubs
-    for (const prev of prevRecords) {
+    // Router receipts are reconciled separately, including transitions to and from slash stubs.
+    for (const prev of directRecords) {
       if (wantedKeys.has(prev.entryKey)) continue;
-      if (existsSync(prev.path)) {
+      if (prev.meta?.pluginDigest || (prev.entryId && this.#repo.libraryEntry(prev.entryId)?.pluginBundle)) {
+        this.#pluginSkills.withdraw(prev);
+        continue;
+      }
+      if (prev.meta?.delivery ? this.matchesSkillReceipt(prev.path, prev) : existsSync(prev.path)) {
         try {
           if (recordedLink(prev)) {
             unlinkSync(prev.path);
@@ -3420,16 +3548,69 @@ export class NativeSyncService {
       this.#syncClaudePermissionList(settingsPath, "allow", "skill", "perm-allow:", desired, prevPermAllowRecords, now);
     };
 
-    if (wanted.length === 0) {
-      syncClaudeSkillReadPerm(false);
-      return;
+    if (wanted.length) mkdirSync(targetRoot, { recursive: true });
+    let readable = false;
+    try {
+      const revisions: [string, number, string][] = [];
+      readable = syncSkillRouter(
+        {
+          repo: this.#repo,
+          plugins: this.#pluginSkills,
+          executor: spec.executor,
+          root: targetRoot,
+          now,
+          delivery,
+          stub: supportsSkillStub ? "skill" : supportsClaudeCommandStub ? "command" : null,
+          previous: prevRecords.filter(routedRecord),
+          problems,
+          materialize: (item) => {
+            const material = this.materializeCanonicalSkill(item.resource, item.revision, item.isLive, item.entryId);
+            if (item.entryId) revisions.push([item.entryId, item.revision, material.hash]);
+            return material.dir;
+          },
+          legacyHash: hashDirectory,
+          ownedLink: (path) => this.isOwnedSkillSymlink(path),
+        },
+        routed,
+      );
+      // Launch deduplication needs the exact source revision of each ordinary
+      // member. Plugin members already carry their own delivery receipts.
+      if (readable && revisions.length) {
+        const index = this.#repo.nativeApplied(spec.executor).find((r) => r.meta?.router === "index");
+        if (index)
+          this.#repo.saveNativeApplied({
+            ...index,
+            meta: { ...index.meta, skillRevisions: JSON.stringify(revisions) },
+          });
+      }
+    } catch {
+      readable = false;
+      problems.push({
+        id: `skill:${spec.executor}:${SKILL_ROUTER_NAME}`,
+        executor: spec.executor,
+        kind: "skill",
+        entryId: null,
+        name: SKILL_ROUTER_NAME,
+        path: join(targetRoot, SKILL_ROUTER_NAME),
+        code: "io_error",
+        detectedAt: now,
+        message: "Skill Router delivery failed. Retry sync.",
+      });
     }
-    mkdirSync(targetRoot, { recursive: true });
+    syncClaudeSkillReadPerm(readable);
 
     // 1. Direct skills (unrouted or router disabled)
     for (const item of direct) {
       const { entryId, resource: skill, revision, isLive } = item;
       const dest = join(targetRoot, skill.name);
+      const prev = prevByKey.get(skill.name);
+      if (entryId && this.#repo.libraryEntry(entryId)?.pluginBundle) {
+        this.#pluginSkills.deliver(
+          { executor: spec.executor, entryId, revision, name: skill.name, path: dest, delivery, now, problems },
+          prev,
+        );
+        continue;
+      }
       let material: { dir: string; hash: string };
       try {
         material = this.materializeCanonicalSkill(skill, revision, isLive, entryId);
@@ -3448,9 +3629,8 @@ export class NativeSyncService {
         continue;
       }
       const { dir: srcDir, hash } = material;
-      const prev = prevByKey.get(skill.name);
       const probId = `skill:${spec.executor}:${skill.name}`;
-
+      const force = forceOverwriteIds.has(probId);
       let destExists = false;
       let isOurLink = false;
       try {
@@ -3463,7 +3643,7 @@ export class NativeSyncService {
         destExists = false;
       }
 
-      if (destExists && !isOurLink && !prev && !forceOverwriteIds.has(probId)) {
+      if (destExists && !isOurLink && !prev && !force) {
         problems.push({
           id: probId,
           executor: spec.executor,
@@ -3478,27 +3658,19 @@ export class NativeSyncService {
         continue;
       }
 
-      if (destExists && !isOurLink && prev && !forceOverwriteIds.has(probId)) {
-        const st = lstatSync(dest);
-        const knownLink =
-          st.isSymbolicLink() &&
-          !!prev.meta?.source &&
-          resolve(dirname(dest), readlinkSync(dest)) === resolve(prev.meta.source);
-        const diskHash = st.isDirectory() ? hashDirectory(dest) : null;
-        if (prev.path !== dest || (!knownLink && diskHash !== prev.hash && diskHash !== hash)) {
-          problems.push({
-            id: probId,
-            executor: spec.executor,
-            kind: "skill",
-            entryId,
-            name: skill.name,
-            path: dest,
-            code: "user_modified",
-            message: `Skill copy at ${dest} was edited manually; skipped overwrite.`,
-            detectedAt: now,
-          });
-          continue;
-        }
+      if (destExists && prev && !force && !this.matchesSkillReceipt(dest, prev)) {
+        problems.push({
+          id: probId,
+          executor: spec.executor,
+          kind: "skill",
+          entryId,
+          name: skill.name,
+          path: dest,
+          code: "user_modified",
+          message: `Local changes to Skill "${skill.name}" were preserved.`,
+          detectedAt: now,
+        });
+        continue;
       }
 
       if (delivery === "link") {
@@ -3510,7 +3682,7 @@ export class NativeSyncService {
             cpSync(srcDir, dest, { recursive: true });
           }
         }
-      } else {
+      } else if (!destExists || prev?.meta?.delivery !== "copy" || prev.hash !== hash || force) {
         if (destExists) rmSync(dest, { recursive: true, force: true });
         cpSync(srcDir, dest, { recursive: true });
       }
@@ -3523,202 +3695,14 @@ export class NativeSyncService {
         entryId,
         path: dest,
         hash,
-        meta: { skillRevision: String(revision), source: srcDir, ...skillTreeReceipt(srcDir) },
+        meta: {
+          ...this.skillReceipt(dest, revision),
+          skillRevision: String(revision),
+          source: srcDir,
+          ...skillTreeReceipt(srcDir),
+        },
         syncedAt: now,
       });
-    }
-
-    // 2. Folded Skill Router bundle + optional slash/picker stubs
-    if (routed.length === 0) {
-      syncClaudeSkillReadPerm(false);
-      return;
-    }
-
-    const routerDir = join(targetRoot, SKILL_ROUTER_NAME);
-    const prevRouter = prevByKey.get(SKILL_ROUTER_NAME);
-    const routerProbId = `skill:${spec.executor}:${SKILL_ROUTER_NAME}`;
-    if (existsSync(routerDir) && !prevRouter && !forceOverwriteIds.has(routerProbId)) {
-      problems.push({
-        id: routerProbId,
-        executor: spec.executor,
-        kind: "skill",
-        entryId: null,
-        name: SKILL_ROUTER_NAME,
-        path: routerDir,
-        code: "user_owned_clash",
-        message: `User-owned directory already exists at ${routerDir}; skipped writing Skill Router.`,
-        detectedAt: now,
-      });
-      syncClaudeSkillReadPerm(false);
-      return;
-    }
-
-    const sources = new Map<string, string>();
-    const fingerprints = new Map<string, string>();
-    for (const item of routed) {
-      try {
-        const material = this.materializeCanonicalSkill(item.resource, item.revision, item.isLive, item.entryId);
-        sources.set(item.resource.name, material.dir);
-        fingerprints.set(item.resource.name, material.hash);
-      } catch {
-        problems.push({
-          id: routerProbId,
-          executor: spec.executor,
-          entryId: item.entryId,
-          kind: "skill",
-          name: item.resource.name,
-          path: routerDir,
-          code: "io_error",
-          message: "Could not verify the complete Skill revision.",
-          detectedAt: now,
-        });
-        return;
-      }
-    }
-    syncClaudeSkillReadPerm(true);
-
-    const hiddenRoot = join(routerDir, ".skills");
-    rmSync(routerDir, { recursive: true, force: true });
-    mkdirSync(hiddenRoot, { recursive: true });
-
-    for (const item of routed) {
-      const srcDir = sources.get(item.resource.name);
-      if (!srcDir) continue;
-      const dest = join(hiddenRoot, item.resource.name);
-      if (delivery === "link") {
-        try {
-          symlinkSync(srcDir, dest, process.platform === "win32" ? "junction" : "dir");
-        } catch {
-          cpSync(srcDir, dest, { recursive: true });
-        }
-      } else {
-        cpSync(srcDir, dest, { recursive: true });
-      }
-    }
-
-    const routerDesc = buildSkillRouterDescription(routed.map((e) => e.resource));
-    const indexLines = routed.map((e) => {
-      const skillPath = join(hiddenRoot, e.resource.name, "SKILL.md");
-      const codeLine = e.resource.hasCode ? `\n  With code: \`skills.${e.resource.name}(args)\` in \`run_code\`` : "";
-      return `- **${e.resource.name}**: ${e.resource.description.replace(/\s+/g, " ").trim()}\n  Read: \`${skillPath}\`${codeLine}`;
-    });
-    writeFileSync(
-      join(routerDir, "SKILL.md"),
-      `---\nname: ${SKILL_ROUTER_NAME}\ndescription: ${JSON.stringify(routerDesc)}\n---\n\n# Ramulus Library Skills Index\n\nWhen a task matches one of the skills below, read its \`SKILL.md\` (and any referenced files in its \`references/\` directory) and follow it:\n\n${indexLines.join("\n")}\n`,
-      "utf8",
-    );
-
-    this.#repo.saveNativeApplied({
-      id: recordId(spec.executor, "skill", SKILL_ROUTER_NAME),
-      executor: spec.executor,
-      kind: "skill",
-      entryKey: SKILL_ROUTER_NAME,
-      entryId: null,
-      path: routerDir,
-      meta: {
-        skillRevisions: JSON.stringify(routed.map((r) => [r.entryId, r.revision, fingerprints.get(r.resource.name)])),
-      },
-      hash: hashDirectory(routerDir),
-      syncedAt: now,
-    });
-
-    if (supportsSkillStub) {
-      for (const item of routed) {
-        const { entryId, resource: skill } = item;
-        if (skill.userInvocable === false) continue;
-        const stubDir = join(targetRoot, skill.name);
-        const prevStub = prevByKey.get(skill.name);
-        const probId = `skill:${spec.executor}:${skill.name}`;
-        if (existsSync(stubDir) && !prevStub && !forceOverwriteIds.has(probId)) {
-          problems.push({
-            id: probId,
-            executor: spec.executor,
-            kind: "skill",
-            entryId,
-            name: skill.name,
-            path: stubDir,
-            code: "user_owned_clash",
-            message: `User-owned Skill "${skill.name}" already exists at ${stubDir}; skipped writing slash stub.`,
-            detectedAt: now,
-          });
-          continue;
-        }
-        rmSync(stubDir, { recursive: true, force: true });
-        mkdirSync(stubDir, { recursive: true });
-        const targetMd = join(hiddenRoot, skill.name, "SKILL.md");
-        const front = [
-          `name: ${skill.name}`,
-          `description: ${JSON.stringify(skill.description)}`,
-          `disable-model-invocation: true`,
-          ...(skill.argumentHint ? [`argument-hint: ${JSON.stringify(skill.argumentHint)}`] : []),
-        ].join("\n");
-        writeFileSync(
-          join(stubDir, "SKILL.md"),
-          `---\n${front}\n---\n\nRead and follow the full skill instructions at \`${targetMd}\`.\n`,
-          "utf8",
-        );
-        if (spec.executor === "codex") {
-          mkdirSync(join(stubDir, "agents"), { recursive: true });
-          writeFileSync(
-            join(stubDir, "agents", "openai.yaml"),
-            `policy:\n  allow_implicit_invocation: false\n`,
-            "utf8",
-          );
-        }
-        this.#repo.saveNativeApplied({
-          id: recordId(spec.executor, "skill", skill.name),
-          executor: spec.executor,
-          kind: "skill",
-          entryKey: skill.name,
-          entryId,
-          path: stubDir,
-          hash: hashDirectory(stubDir),
-          syncedAt: now,
-        });
-      }
-    } else if (supportsClaudeCommandStub) {
-      const commandsDir = join(dirname(targetRoot), "commands");
-      mkdirSync(commandsDir, { recursive: true });
-      for (const item of routed) {
-        const { entryId, resource: skill } = item;
-        if (skill.userInvocable === false) continue;
-        const cmdKey = `cmd:${skill.name}`;
-        const cmdPath = join(commandsDir, `${skill.name}.md`);
-        const prevCmd = prevByKey.get(cmdKey);
-        const probId = `skill:${spec.executor}:${cmdKey}`;
-        if (existsSync(cmdPath) && !prevCmd && !forceOverwriteIds.has(probId)) {
-          problems.push({
-            id: probId,
-            executor: spec.executor,
-            kind: "skill",
-            entryId,
-            name: skill.name,
-            path: cmdPath,
-            code: "user_owned_clash",
-            message: `User-owned slash command already exists at ${cmdPath}; skipped overwrite.`,
-            detectedAt: now,
-          });
-          continue;
-        }
-        const targetMd = join(hiddenRoot, skill.name, "SKILL.md");
-        const front = [
-          `description: ${JSON.stringify(skill.description)}`,
-          `disable-model-invocation: true`,
-          ...(skill.argumentHint ? [`argument-hint: ${JSON.stringify(skill.argumentHint)}`] : []),
-        ].join("\n");
-        const body = `---\n${front}\n---\n\nRead \`${targetMd}\` and follow its instructions with arguments: $ARGUMENTS\n`;
-        writeAtomic(cmdPath, body);
-        this.#repo.saveNativeApplied({
-          id: recordId(spec.executor, "skill", cmdKey),
-          executor: spec.executor,
-          kind: "skill",
-          entryKey: cmdKey,
-          entryId,
-          path: cmdPath,
-          hash: sha256Hex(body),
-          syncedAt: now,
-        });
-      }
     }
   }
 

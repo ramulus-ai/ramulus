@@ -178,7 +178,7 @@ export function renderSkillMarkdown(skill: LibrarySkill): string {
   return `---\n${frontLines.join("\n")}\n---\n\n${skill.text.trim()}\n`;
 }
 
-function rewriteSkillFrontmatterName(rawSkillMd: string, newName: string): string {
+export function rewriteSkillFrontmatterName(rawSkillMd: string, newName: string): string {
   if (!rawSkillMd.startsWith("---")) {
     return `---\nname: ${newName}\n---\n\n${rawSkillMd.trim()}\n`;
   }

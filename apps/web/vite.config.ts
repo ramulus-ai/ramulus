@@ -346,6 +346,15 @@ export default defineConfig(({ command, mode }) => ({
     shellServiceWorker(),
   ],
   resolve: { dedupe: ["react", "react-dom"] },
+  // Discover the lazy Worker dependencies up front. Otherwise Vite reloads
+  // the entire Workbench when the first sample page opens in development.
+  optimizeDeps: {
+    include: [
+      "@jitl/quickjs-wasmfile-release-sync/emscripten-module",
+      "@jitl/quickjs-wasmfile-release-sync/ffi",
+      "quickjs-emscripten-core",
+    ],
+  },
   // Vite normally inherits server.proxy in preview. The production shell pairs on the Host itself.
   preview: { proxy: {} },
   server: {

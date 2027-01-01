@@ -23,6 +23,7 @@ import {
   isActiveAgentState,
   isAllBuiltinSkillsEnabled,
   isNativeSubagent,
+  isPluginCommand,
   normalizeBuiltinSkillsPolicy,
   permissionModeAvailable,
   type Receipt,
@@ -59,6 +60,8 @@ import type { LibraryCatalogService } from "./library/catalog.ts";
 import { composeInstructionSets } from "./library/native-sync/instruction-set-preview.ts";
 import { changeLibrary } from "./library.ts";
 import type { NotificationService } from "./notifications.ts";
+import { bindPluginInput } from "./plugins/agent-source.ts";
+import { pluginPreview, unavailablePluginCommand } from "./plugins/preview.ts";
 import type { CommandStore, CompanionHostModule, WorkspaceDirectory } from "./ports.ts";
 import type { Scheduler } from "./scheduling/scheduler.ts";
 import type { SpecCommand, SpecService } from "./spec/service.ts";
@@ -69,6 +72,7 @@ export { CommandError } from "./command-error.ts";
 
 export interface CommandContext {
   applySettings?: (command: CommandOf<"settings.apply">) => Promise<Record<string, string>>;
+  pluginService?: import("./plugins/service.ts").PluginService;
   repo: CommandStore;
   executors: Executors;
   runtime: AgentRuntime;
@@ -159,6 +163,16 @@ function conflict(commandId: string, at: number): Receipt {
 }
 
 export function executeCommand(ctx: CommandContext, cmd: Command): Promise<Receipt> {
+  // Refuse before checking a receipt, preparing a runtime or starting a conversation.
+  if (unavailablePluginCommand(cmd)) {
+    return Promise.resolve({
+      commandId: cmd.commandId,
+      status: "rejected",
+      result: null,
+      error: { code: "unsupported_channel", message: "Plugin request could not be completed" },
+      at: (ctx.now ?? Date.now)(),
+    });
+  }
   // A device may lose operate access while a delivery is pending or retained.
   const actor = ctx.authority;
   if (
@@ -182,10 +196,12 @@ export function executeCommand(ctx: CommandContext, cmd: Command): Promise<Recei
     inFlight.set(ctx.repo, pending);
   }
   const commands = pending;
-  const binding = {
-    authorityId: ctx.authority?.id ?? "local-operator",
-    digest: createHash("sha256").update(commandReceiptPayload(cmd)).digest("hex"),
-  };
+  const actorId = ctx.authority?.id ?? "local-operator";
+  const authorityId =
+    isPluginCommand(cmd) && actorId.startsWith("agent:") && ctx.pluginService
+      ? (ctx.pluginService.agentReceiptAuthority(actorId, cmd.workspaceId) ?? `plugin-disabled:${actorId}`)
+      : actorId;
+  const binding = { authorityId, digest: createHash("sha256").update(commandReceiptPayload(cmd)).digest("hex") };
   const existing = commands.get(cmd.commandId);
   if (existing) {
     return sameBinding(binding, existing.binding)
@@ -853,7 +869,33 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
     if (isCompanionDelivery(cmd)) repo.setKv?.(COMPANION_DELIVERY_KEY + commandId, true, now());
   };
   let reserved = false;
+  let staged: Awaited<ReturnType<NonNullable<CommandContext["pluginService"]>["stageActivation"]>>;
   try {
+    if (isPluginCommand(cmd) && ctx.pluginService && !repo.receiptBinding(commandId)) {
+      const ready = ctx.pluginService.prepareCommand(ctx.authority?.id ?? "local-operator", cmd);
+      if (ready) await ready;
+    }
+    if (cmd.type === "plugin.activate" && ctx.pluginService && !repo.receiptBinding(commandId)) {
+      staged = await ctx.pluginService.stageActivation(ctx.authority?.id ?? "local-operator", cmd);
+    }
+    const importSource =
+      cmd.type === "plugin.draft.import" && ctx.pluginService && !repo.receiptBinding(commandId)
+        ? await ctx.pluginService.stageImport(ctx.authority?.id ?? "local-operator", cmd)
+        : undefined;
+    if (cmd.type === "agent.create" && cmd.pluginDraft && !repo.receiptBinding(commandId)) {
+      if (
+        !ctx.pluginService ||
+        ctx.authority?.agentPrincipal ||
+        ctx.authority?.companionPrincipal ||
+        ctx.authority?.deviceGrant ||
+        ctx.authority?.workspaceIds ||
+        cmd.parentId ||
+        cmd.pairedDispatch ||
+        cmd.workspaceId !== cmd.pluginDraft.workspaceId ||
+        cmd.permissionMode === "read-only"
+      )
+        throw new CommandError("permission_denied", "Cannot attach a plugin draft to this conversation");
+    }
     const live =
       (cmd.type === "agent.create" || cmd.type === "agent.send") &&
       (cmd.computerLiveRunId || cmd.computerLiveFollow || cmd.computerLiveSpeechPhase) &&
@@ -861,6 +903,11 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
         ? await prepareLiveInput(ctx, cmd, binding.digest)
         : null;
     const admission = repo.write(() => {
+      const actor = ctx.authority?.id;
+      if (actor?.startsWith("agent:") && isPluginCommand(cmd) && ctx.pluginService) {
+        const current = ctx.pluginService.agentReceiptAuthority(actor, cmd.workspaceId);
+        if (binding.authorityId !== (current ?? `plugin-disabled:${actor}`)) return conflict(commandId, now());
+      }
       const prior = repo.receiptBinding(commandId);
       if (prior) {
         return sameBinding(prior, binding)
@@ -869,7 +916,25 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
       }
       bind();
       live?.admit();
-      const result = apply(ctx, live?.input ?? cmd, now, live ? { protectedInput: live.protectedInput } : undefined);
+      const result: Result | NativeEffect = importSource
+        ? importSource()
+        : staged
+          ? staged.activate()
+          : apply(ctx, live?.input ?? cmd, now, live ? { protectedInput: live.protectedInput } : undefined);
+      if (cmd.type === "agent.create" && cmd.pluginDraft) {
+        if (!ctx.pluginService || typeof result === "function" || !result?.agentId)
+          throw new CommandError("permission_denied", "No conversation for this plugin draft");
+        ctx.pluginService.startDraftCopy(actor ?? "local-operator", cmd.pluginDraft, result.agentId, commandId);
+      }
+      if (pluginPreview && ctx.pluginService) {
+        const changed = bindPluginInput(
+          repo,
+          cmd,
+          typeof result === "function" ? null : result,
+          (id) => ctx.agentAccess?.liveSessionId(id) ?? null,
+        );
+        if (changed) repo.afterCommit(() => ctx.agentAccess?.sessionChanged(changed));
+      }
       if (typeof result === "function") {
         if (live && cmd.type === "agent.send") live.bind(cmd.agentId);
         // If the Host loses the native acknowledgement, keep this outcome for the original ID.
@@ -949,6 +1014,8 @@ async function runCommand(ctx: CommandContext, cmd: Command, binding: Binding): 
         repo.saveReceipt(receipt);
       });
     return receipt;
+  } finally {
+    staged?.discard();
   }
 }
 
@@ -968,6 +1035,12 @@ function assertInteractiveAgent(agent: Agent, action = "This action"): void {
 
 function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: TurnStartMeta): Result | NativeEffect {
   const { repo, runtime, scheduler } = ctx;
+  if (isPluginCommand(cmd)) {
+    const service = need(ctx.pluginService, "Plugin service");
+    const actor = ctx.authority?.id ?? "local-operator";
+    if (cmd.type === "plugin.sync") return () => service.sync.apply(actor, cmd);
+    return service.apply(actor, cmd);
+  }
   const authorityId = ctx.authority?.deviceGrant || ctx.authority?.workspaceIds ? ctx.authority.id : null;
   const hasDeviceCap = (cap: DeviceCapability): boolean =>
     !ctx.authority?.agentPrincipal &&
@@ -1744,6 +1817,7 @@ function apply(ctx: CommandContext, cmd: Command, now: () => number, turnMeta?: 
       return async () => {
         const result = await runtime.steerFollowUp(a.id, cmd.itemId, cmd.revision, {
           interruptIfUnsupported: cmd.interruptIfUnsupported,
+          commandId: cmd.commandId,
         });
         return result ? { turnId: result.turnId } : null;
       };

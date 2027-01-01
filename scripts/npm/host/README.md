@@ -39,6 +39,37 @@ Keep this terminal open. No root privileges, system Node, Desktop or system serv
 
 You can use the [general launcher](https://github.com/ramulus-ai/ramulus/blob/main/scripts/npm/README.md) on supported platforms with Node 24.x from 24.22.2 and tar. Run `npx --yes --ignore-scripts ramulus-ai --port 14317 serve`. The launcher downloads and verifies the runtime as needed. Pair with `npx --yes --ignore-scripts ramulus-ai --port 14317 host pair` from a second terminal. On Linux, use glibc on ARM64 or x64. The steps below use the portable archive.
 
+## Nightly experiment
+
+The standalone Apple silicon Nightly archive also supports the script commands below. Its default port is `24317`. Run `doctor`, `serve` and `pair` on the same port, open the pairing link in a local browser and choose Plugins. This archive ships the index only. Follow the online instructions below to fetch source. Desktop’s bundled Host and other Nightly platforms offer built-ins only.
+
+## Local plugin build on Apple Silicon
+
+For local builds, `pnpm plugins:host` omits the surrounding Host’s commit from both manifests. Record the checkout and any local changes separately. The nightly packaging checks still require a release revision.
+
+Both the [private build](https://github.com/ramulus-ai/ramulus/blob/main/docs/en/engineering/plugin-distribution.md#local-standalone-host) and the standalone Apple silicon Nightly archive list `--plugin-scripts` in `node start.mjs --help`. Use a dedicated profile and the same port for every command. With the verified Node 24.22.2 binary on Darwin 27.3.0, run these commands from that directory.
+
+```sh
+node start.mjs --port 15321 doctor --plugin-scripts
+node start.mjs --port 15321 serve --plugin-scripts
+```
+
+For trusted system tools, stop the Host first. Inspect `node start.mjs --port 15321 plugin-bun` and use `plugin-bun --import=/absolute/path` with the pinned Bun executable or official archive, or explicitly use `plugin-bun --download`. Add `--plugin-connectors=bun` after `--plugin-scripts` to check and start this mode. Tools you trust can use your entire operating system account and share a Bun process with other tools in their trust group. Restart with plain `serve` for built-in functionality only.
+
+To try community plugins from the same package directory in a second terminal, keep the same Node, profile and port. The local operator can review a bundled entry offline. The review prints an import command. Check the files and permissions before running it. Import previews a private draft with sample data. Installation is a separate decision.
+
+```sh
+node start.mjs --port 15321 cli --host local plugin community list --bundled
+node start.mjs --port 15321 cli --host local plugin community review change-note --bundled
+node start.mjs --port 15321 cli --host local plugin sync status
+```
+
+For a Host with only an index, replace `--bundled` with `--refresh` on the list command and omit it on review. Private backup is optional. The status check stays local. For private repositories, sign in to GitHub CLI on this Host and use `plugin sync repos` with the same prefix. Check the original receipt on this port before retrying an uncertain write.
+
+Use `node start.mjs --port 15321 cli --host local plugin community updates --refresh` to check linked drafts. Follow the comparison command for one draft. Confirming an update saves a preview. Installation is a separate decision.
+
+For a disposable trial, launch the private package in a clean environment with a **new, private HOME** and `RAMULUS_PLUGIN_TRIAL=1` for every command. The launcher uses file-backed vault keys inside the profile, directs native sync to the profile and disables the official Relay, persistent PTY and Agent holders, Computer autostart and shell caching. Protect this directory and keep it separate from keyring-backed profiles. The trial setting does not block network access. Normal packages ignore it.
+
 ## Bundled tools
 
 Portable Beta 3 includes Node, `uv`, `uvx` and `rg`. Builds starting with portable Beta 4 also include npm and npx. Current standalone and portable builds also ship jq. In these builds the Workbench terminal inherits the Host's tool path in an interactive, non-login shell. Your interactive shell configuration can still change that path. To check the tools from SSH, run the following commands in the extracted directory.
@@ -123,7 +154,7 @@ For a supervised installation use `ramulus-host patches status`, `ramulus-host p
 
 - Run `./ramulus-host status` or `./ramulus-host doctor` on the server. Use `./ramulus-host cli --help` for project commands.
 - If a port is busy, pass `--port 15321` before each command and change both ports in the tunnel. By default each port has its own persistent profile at `~/.ramulus-host-preview/<port>`, separate from Desktop's data. Ports must be 1024–65535 excluding Desktop's 4317 and Nightly Desktop's 24784.
-- Set `RAMULUS_HOME` consistently to a private absolute directory that does not overlap either Desktop installation or your `~/Ramulus` workspaces. A previously configured Host retains its LAN and Relay settings.
+- Set `RAMULUS_HOME` consistently to a private absolute directory outside Desktop, Nightly, the local plugin preview (`~/.ramulus-plugins` or its custom profile) and your `~/Ramulus` workspaces. A previously configured Host retains its LAN and Relay settings.
 - Stop the Host, back up the profile and your workspaces, and unpack a verified update into a fresh directory. Use the same profile and port. Keep the old program and matching backup until you have verified the update. Removing the program leaves your data intact.
 
 See [legal](legal/) for dependency and runtime notices.

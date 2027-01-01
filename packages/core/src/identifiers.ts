@@ -1305,6 +1305,7 @@ const ENVELOPE_RULES: readonly EnvelopeRule[] = [
   // Hidden bootstrap / system wrappers
   { tag: "ramulus-library-context", policy: "hide", defaultLabel: "Ramulus Library Context" },
   { tag: "ramulus-env-reminder", policy: "hide", defaultLabel: "Ramulus Environment Reminder" },
+  { tag: "ramulus-plugin-action-hints", policy: "hide", defaultLabel: "Ramulus Plugin Action Hints" },
   { tag: "environment_context", policy: "hide", defaultLabel: "Environment Context" },
   { tag: "permissions instructions", policy: "hide", defaultLabel: "Permissions Instructions" },
   { tag: "INSTRUCTIONS", policy: "hide", defaultLabel: "Instructions" },
@@ -1333,7 +1334,7 @@ const HUMAN_START_LINE_RE = /^[ \t]*<!--\s*ramulus:human:start(?::([a-zA-Z0-9_-]
 const HUMAN_END_LINE_RE = /^[ \t]*<!--\s*ramulus:human:end\s*-->[ \t]*$/i;
 
 const OPEN_XML_ENVELOPE_RE =
-  /^[ \t]*<(ramulus-library-context|ramulus-env-reminder|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)([ \t][^>\r\n]*)?>/i;
+  /^[ \t]*<(ramulus-library-context|ramulus-env-reminder|ramulus-plugin-action-hints|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)([ \t][^>\r\n]*)?>/i;
 
 function parseXmlTagAttrs(rawAttrs: string): Record<string, string> {
   const attrs: Record<string, string> = {};
@@ -1408,7 +1409,7 @@ export function extractProtocolEnvelopes(src: string): ProtocolEnvelopeSegment[]
   }
   const hasKnownTag =
     src.includes("ramulus:human:start") ||
-    /<(?:ramulus-library-context|ramulus-env-reminder|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)\b/i.test(
+    /<(?:ramulus-library-context|ramulus-env-reminder|ramulus-plugin-action-hints|environment_context|permissions instructions|INSTRUCTIONS|user_instructions|collaboration_mode|local-command-caveat|turn-context|carried_context|interrupted_prior_turns|system-reminder|task-notification|teammate-message|turn_aborted|command-name|command-message|command-args|local-command-stdout)\b/i.test(
       src,
     );
   if (!hasKnownTag) {

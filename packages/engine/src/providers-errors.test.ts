@@ -219,6 +219,15 @@ describe("engine provider error classification, SSE error parsing, and retry not
     });
   });
 
+  it("reports the transmitted effort when an endpoint replies with JSON instead of a stream", async () => {
+    const send: typeof fetch = async (_, init) => {
+      expect(JSON.parse(String(init?.body)).reasoning_effort).toBe("max");
+      return Response.json({ choices: [{ message: { content: "OK" }, finish_reason: "stop" }] });
+    };
+    const result = await streamProviderTurn(makeReq(openai, send, { effort: "max-fast" }));
+    expect(result.effortDelivery).toEqual({ requested: "max-fast", sent: "max" });
+  });
+
   it("uses advertised levels and keeps an unsupported value from disabling reasoning on later requests", async () => {
     const probe = await probeProviderModels(openai, new AbortController().signal, async () =>
       Response.json({

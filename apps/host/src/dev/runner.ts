@@ -28,6 +28,8 @@ export type DevRunnerEvent =
 export interface HostDevRunnerOptions {
   /** Path to `apps/host` package root. Defaults to the package owning this module. */
   hostDir?: string;
+  /** Explicit private source Host, also exercised by the isolated acceptance harness. */
+  pluginScripts?: boolean;
   /** Arguments forwarded to `apps/host/src/main.ts` (e.g. `--port`, `--listen`). */
   args?: string[];
   env?: NodeJS.ProcessEnv;
@@ -64,10 +66,10 @@ export function createHostDevRunner(options: HostDevRunnerOptions = {}): HostDev
   const hostDir = canonicalPath(options.hostDir ?? DEFAULT_HOST_DIR);
   const repoRoot = canonicalPath(resolve(hostDir, "../.."));
   const srcDir = canonicalPath(join(hostDir, "src"));
-  const mainEntry = canonicalPath(join(srcDir, "main.ts"));
+  const mainEntry = canonicalPath(join(srcDir, options.pluginScripts ? "private-plugins.ts" : "main.ts"));
   const debounceMs = options.debounceMs ?? 120;
   const shutdownTimeoutMs = options.shutdownTimeoutMs ?? 8_000;
-  const args = options.args ?? [];
+  const args = [...(options.pluginScripts ? ["start"] : []), ...(options.args ?? [])];
   const baseEnv = options.env ?? process.env;
   const log = options.log ?? ((line: string) => console.log(line));
   const emit = options.onEvent ?? (() => {});

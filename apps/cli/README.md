@@ -151,6 +151,169 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 - For `executors switch-account` and `executors logout`, [review the login location](#switch-or-sign-out-of-a-native-account) before writing. A pinned account must match the active identity.
 - Import preview parses the file without creating sessions. For a backup, provide the passphrase on stdin to verify the archive and inspect the affected data. Without the passphrase only the file size and mode are available. Replace `--dry-run` with `--if-version <version>` and supply the same archive, mode and passphrase to restore. Verify the resulting data before repeating an interrupted restore.
 
+## Plugins
+
+The top-level `plugin` commands are experimental in Nightly, development and private preview builds. Use `ramulus-nightly plugin list` with a Nightly Host. The selected Host determines which actions are available. Stable and Beta keep `library plugin` for managing native Agent bundles.
+
+A Host has one catalog across workspaces, filtered by caller. Operators can run `ramulus plugin list` and manage drafts without an active workspace. `--workspace <id>` sets the execution context for reads, effects and grants. It does not create a second installation. Native Agent packages use `ramulus library plugin`.
+
+To connect to the running [Mac plugin preview](../../docs/en/engineering/plugin-distribution.md#local-mac-app) from another terminal, set `RAMULUS_HOME` to the preview’s absolute data directory and `RAMULUS_HOST_PORT=15323` for that command. This targets the preview without transferring ownership to another Host.
+
+Use `ramulus plugin tools --workspace <id>` to discover Agent-callable actions with generation-bound command payloads, or `ramulus plugin list --workspace <id>` to list the installations visible to this caller on the Host. Run `ramulus plugin describe <installation> <action> --workspace <id>` before invoking an action with `--generation` and `--input`. For example, `ramulus plugin invoke builtin-changes-ranking count --generation 1 --input '{"staged":true}' --workspace <id>` counts staged paths on a fresh installation. Follow the returned run ID with `ramulus plugin inspect <run> --workspace <id>`. After disabling or restoring a version, read the generation again. A `not_found` response can also mean that the current session has no access. Check the workspace and available actions. Keep the original command ID to recover an unknown outcome.
+
+Agents can query the authoring SDK from the same Host with `ramulus plugin sdk`. Use `ramulus plugin sdk search tab` to find a Workbench tab or workspace method, `ramulus plugin sdk describe workspace.changes` for its exact signature and required capability, and `ramulus plugin sdk examples project` for a safe wrapper around an operation already registered on the Host. Each result includes live entry, feature and capability availability. Discovery explains what can be authored and does not grant execution permission. Add `--json` when an Agent needs the stable machine envelope.
+
+Run `ramulus library plugin update <name> --dry-run --json` and inspect `data.changes`. Pass the returned `data.version` to the same command with `--if-version <version>` in place of `--dry-run`. Use `rm` for removal. Add `--replace-local` only to confirm losing the local edits listed in that review. If a version conflicts, request another preview. A changed Hook package needs fresh approval even if its command did not change. An applied result with `data.delivery` means Skill files still need to sync. Check the files for local edits and write permissions before the next Host restart. Keep the receipt for removals because the plugin will no longer be listed.
+
+`ramulus library plugin list` reports a recovered version, a package paused for repair or an outstanding delivery. Use `library plugin update <name>` with the original source to repair a paused bundle. Check local edits before syncing, then enable the repaired package explicitly.
+
+Use `plugin draft create --title <title>`, then `plugin draft checkpoint <draft> --base-revision 0 --file - --path plugin.ts` to send UTF-8 source on stdin. Repeat `--file` and the matching `--path` for a multi-file save. Specify the workspace ID for Agent writes and runtime operations. `plugin check <draft>` reports the actual build phase and the latest successful revision. Use `plugin preview <draft> --revision <n> --sample` before `plugin propose <draft> --revision <n> --digest <sha256> --action <id>`. An operator confirms the exact build in the Workbench. An interrupted write is reconciled with `receipt get <command-id>`.
+
+Use a single TS or TSX file or a directory rooted at `plugin.ts` or `plugin.tsx`. The whole revision can contain up to 32 files, 256 KiB each and 2 MiB total. A checkpoint updates the draft. Installation, system trust and Agent access are separate decisions.
+
+If a package contains both isolated actions or a view and an inline system tool factory, `plugin check` points to that factory. Export it as the default function of `host.ts` and load it with `() => import("./host")`. JSON callers receive `incompatible_contract` with the optional `split_host` hint. A system-only package can keep its factory inline.
+
+For a successful text preview that meets the low-risk quick-keep rules, an operator can use `plugin keep <draft> --revision <n> --digest <sha256> --action <id> --run <runId> --confirm`. For a reviewed package with one or more actions, `plugin install <draft> --revision <n> --digest <sha256> --action <id> --confirm` creates the proposal, rechecks its exact scope, prepares the installation and activates it. The response includes the proposal and preparation command IDs. If a later response is lost, recover that command receipt before taking another action.
+
+For a registered operation, run `plugin describe <installation> <action> --workspace <id> --json` locally. Review the directory, program and fixed arguments or network destination in `operation`. To approve that exact target once, use the returned `next` arguments for `plugin operation run <installation> <action> --generation <n> --digest <sha256> --handle <handle> --workspace <id> --confirm --wait`. Only the local operator can confirm. A ticket expires after two minutes. Review again after expiry or a target change. If the result is unknown, check the original command receipt before taking further action.
+
+Review the version, runtime and permissions with `ramulus --host local plugin describe <installation> <action> --workspace <id> --json`. Copy `data.systemAccess.binding` from that review into `ramulus --host local plugin host trust <installation> <action> --workspace <id> --binding <binding> --confirm`. Repeat `--agent <agent-id>` for the complete list of local Agents allowed to call this action. Omitting it clears this action’s list. Other actions retain their grants. Services accept no Agents. To revoke trust and all Agent grants for this version in the workspace, review again and use the fresh binding with `--revoke --confirm`. A change to the version, runtime group or grants invalidates the previous binding.
+
+Give `--confirm` exactly once. For a change to saved data or trusted system access that requires an additional review, `plugin install` stops before preparation and returns `review_required`. Review the draft in Workbench Plugins. If a local write returns exit code 6, use the suggested receipt command on the original Host before retrying.
+
+Only a local operator can manage a trusted service. Use `plugin describe <installation> <service> --workspace <id>` to check the current version and access. Add `--workspace <id>` to the commands below. A start receipt identifies the run. Read its current state, Bun PID and last activity with `describe`. Confirm shutdown with `plugin inspect <run>`. If delivery is uncertain, recover the original receipt first.
+
+```sh
+ramulus plugin service start <installation> <service> --generation <n> --seconds 300 --workspace <id> --confirm
+ramulus plugin service stop <installation> <service> --generation <n> --run <run> --workspace <id> --confirm
+```
+
+When a service has an unknown outcome, confirm the old process stopped and check its resources. Run `plugin service reconcile <installation> <service> --generation <n> --run <serviceIssueRunId> --workspace <id> --confirm` to clear the restart guard. The recorded outcome stays unknown. After an update, pass the current generation and the original unresolved run ID from the service description.
+
+On a local Host advertising `draft-watch`, run `plugin draft watch <draft> --base-revision <n> --workspace <id> --path plugin.tsx --path src/limit.ts --seconds 300 --json`. Use 1–32 explicit JS, TS, TSX or JSON package paths. The command creates a private folder under the local CLI home and copies only the selected saved files. The first JSON line on stderr reports `directory`. Edit there. Each saved event reports the accepted revision and command ID. Stdout carries the final envelope. Stop with Ctrl+C or wait 1–1800 seconds (default 300). Keep any unsaved edits when resolving conflicts. The private folder stays on disk until you remove it. Missing files never imply deletion. Use an explicit checkpoint to delete. On systems without safe file opening, older Hosts and remote targets use explicit checkpoints.
+
+The watcher checks the complete source manifest, Host identity and data epoch before uploading and again on commit. A replacement during a read gets at most three rescans. A deadline waits for the active checkpoint and scans once more. Interrupting during upload preserves unsaved files. An uncertain command still needs its original receipt.
+
+Use `plugin draft history <draft> --json` for the last five build attempts, newest first. Each attempt records the observed stages, Host times and any checkpoint counts. Retrying a revision adds an attempt. An empty list means no recorded builds. If the Host lacks history support, use `plugin check <draft>`.
+
+Find earlier work with `plugin draft list`. Use `plugin draft revision <draft> --revision <n>` to see the file map. Add `--path plugin.ts` to read just that saved source. Use `plugin draft fork <draft> --revision <n> --title <title>` before editing an older version. The new draft has its own ID and requires separate approval.
+
+As the operator, run `plugin draft fork <installation> --installed --title <title>` to copy the source of the current installation. Use either `--installed` or `--revision`. No source is copied if the installation changed or its original source is inaccessible.
+
+With `private-source-bundle`, an operator can transfer a saved revision offline. Choose a new private path. A source ZIP preserves relative paths and its filename can suggest a title. To preserve the exact draft title, use `example.json` for both commands. Only JSON accepts `--file -` on import.
+
+Import the original uncompressed Ramulus source ZIP directly. Set `--digest` to the full `data.sourceDigest` returned by the export. Both commands require `--confirm`.
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm --file example.zip --json
+ramulus plugin draft import --file example.zip --digest <sourceDigest> --workspace <id> --confirm
+```
+
+The import creates revision 1 of a new draft. Review its sample and approve installation separately. To bring back edited files, select the source file or folder in the Workbench. Export publishes nothing. Check for private content and confirm redistribution rights before sharing.
+
+To prepare a Git patch without a local fork, use a ready draft and choose the published community snapshot. Only the operator can export it. The first command creates a new entry. The second updates an existing ID, keeping the original attribution and license.
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm \
+  --community sample --summary "Count staged files" --attribution "Example Team" \
+  --license MIT --published --file new.patch --json
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm \
+  --community sample --update --published --file update.patch --json
+```
+
+`--published` reads the public catalog at the indexed commit and, for an update, the selected source. The draft stays private. Check `data.baseCommit`, changed files and `data.systemAccess` before applying the patch to a clean fork. Disclose full system access in your PR. If the ID is taken, choose another or review the existing entry before updating it. When offline, replace `--published` with `--catalog ./community-plugins/catalog.json`. The two flags are mutually exclusive. Use a new output path. If the draft, catalog or fork changes, review again and regenerate the patch.
+
+For a new community contribution, start with a ready local draft whose preview matches the saved revision. The following operator command saves a submission ZIP for a fork. It includes catalog data and cannot be imported as a draft. It leaves the selected catalog unchanged and contacts no publication service.
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --workspace <id> --confirm \
+  --file sample.zip --community sample --summary "Count staged files" \
+  --attribution "Example Team" --license MIT --catalog ./community-plugins/catalog.json
+```
+
+Use the license and attribution that apply to your code. With `--catalog`, extract into that same fork after checking it has not changed. Duplicate IDs are rejected. Without it, merge the single entry from `catalog.entry.json` into the existing `catalog.json` and leave the fragment out of your PR. Review all files and rights before sharing. [Contribution guide](../../docs/en/engineering/plugin-distribution.md#community-contributions-and-updates).
+
+To update an existing community plugin, start from a clean fork and a ready local author draft. Use the existing ID. The CLI reads its credit from the catalog and compares the draft with the matching file or directory under `plugins/`. It writes a new patch outside the checkout and lists the affected paths.
+
+```sh
+ramulus plugin draft export <draft> --revision <n> --confirm \
+  --community sample --update --catalog ./community-plugins/catalog.json --file sample.patch
+git -C community-plugins apply --check ../sample.patch
+git -C community-plugins apply ../sample.patch
+git -C community-plugins status --short
+```
+
+Review added files as well as edits and removals. Keep both the ID and credit stable. If the source has moved, regenerate the patch from the current checkout. No code is pushed or executed.
+
+Source import and export require the operator. Use the [GitHub contribution workflow](../../docs/en/engineering/plugin-distribution.md) to share a reviewed copy. To call a `host.full` tool, first review its exact installation and generation on the Host. A native Agent needs its own grant.
+
+Use the returned `next` arguments for discovery and follow-up. `plugin invoke … --wait` observes the admitted run for up to 30 seconds. On timeout or disconnect, use `plugin inspect <runId>` for the same run. Do not submit another invocation to collect a result. An operator can share eligible ordinary actions separately with local Agents. Service starts and registered checks require the local Workbench.
+
+Check `plugin capabilities` and the action’s `slots` first. On a qualified Host a private script can require the operator to choose a staged file or authorize private settings. An Agent can exercise the synthetic example and request a proposal. Leave file selection, write approval and the operator’s private values in the Workbench. Run metadata after restart may have a terminal `patchStatus` even when the private frame has expired.
+
+### Review community plugins and keep private backups
+
+Local drafts work without GitHub. Run these optional commands as the local operator on a Host that offers the feature. If the CLI defaults to a peer, append `--host local` to each command. No workspace is needed.
+
+```sh
+ramulus plugin community list
+ramulus plugin community list --refresh
+ramulus plugin community review change-note
+ramulus plugin community import <handle> --digest <sourceDigest> --confirm
+```
+
+`list` reads the local index. `--refresh` checks the separate community repository on GitHub. Review can fetch the selected source. For offline use, add `--bundled` to both list and review on a Host with bundled sources. Check the author, license, permissions and files before using the time-limited import command from the review. Import creates a private draft and starts an isolated preview with sample data. Installation requires separate approval.
+
+For `change-note`, run `ramulus plugin check <draft> --json` after import. Wait for `ready` and check that `previewRevision` matches `revision`. Read the sample with `ramulus plugin inspect <runId> --workspace plugin-home`. If you approve it, run `ramulus plugin install <draft> --revision <revision> --action note --digest <previewDigest> --confirm`. Import checks the source digest. Installation checks the preview digest for that revision. If the Host requires a separate review of saved data or system access, open the draft in Workbench Plugins. For runs invoked in a project, inspect them with that workspace ID.
+
+A Host restart keeps the saved revision and run status. The sample output lives only in the session. If the old run has no output, use `ramulus plugin preview <draft> --revision <revision> --sample --action note` and inspect the new run ID. This step uses sample data and leaves the installation unchanged.
+
+To check updates, run `ramulus plugin community updates`. It lists your own linked drafts against the local index. Add `--refresh` to check GitHub. Only `ramulus plugin community compare <draft>` may download the selected update. Review the changed files, action permissions and source commit. Use the exact command it prints before it expires.
+
+- `community apply` saves a new draft revision and starts a sample preview. The installed version stays active until you approve an upgrade.
+- If the update would overwrite an edit or fails to compile during review, use the printed `community import` command to keep a separate draft. If the draft changes, compare again. A withdrawn entry leaves your copies intact.
+
+For private backups, sign in to GitHub CLI on the Host. Bind an existing private repository you own, or use `ramulus plugin sync create <owner> --confirm` to create a private `ramulus-plugins` repository. Binding uploads nothing. Repository collaborators can read any source you upload. The `repos` command prints the selected account and commands for that page. If the complete first page has no dedicated repository, it also shows how to create one. Use absolute paths for any `GH_CONFIG_DIR` or `XDG_CONFIG_HOME` set on the Host.
+
+```sh
+ramulus plugin sync repos
+ramulus plugin sync bind <owner/repo> --confirm
+ramulus plugin sync status
+ramulus plugin sync review <draft>
+ramulus plugin sync apply <handle> --binding <binding-id> --confirm
+```
+
+`status` reads only the Host. Review up to eight drafts together. Check the account, branch, paths and changes before applying the review within two minutes. If the copies conflict, both stay intact. To recover a copy on another Host, bind the same private repository there and run `ramulus plugin sync history`. Follow the printed `sync restore <plugin> <commit>` command to preview, then confirm with the new `sync apply` command. Restore creates a separate draft without installing it.
+
+Use `ramulus plugin sync stop <draft> --binding <binding-id> --confirm` for one draft or `ramulus plugin sync disconnect --binding <binding-id> --confirm` for the whole Host. Both keep local and remote copies. If a write returns exit code 6, check `ramulus receipt get <command-id> --json` and the repository history before writing again.
+
+### Run an action after a Plan succeeds
+
+Check for `schedule-success-v1` with `plugin capabilities` on the local Host. Choose an enabled Plan in the same workspace. In this example, `PLAN` and `WS` are its IDs. The review prints the complete approval command. Check its trigger, version, input, run limit, deadline and any subscription it would replace. Use the returned handle and request digest within two minutes. The list supplies the authorization and latest plugin run IDs.
+
+```sh
+ramulus plugin automation review "$PLAN" builtin-changes-ranking count --workspace "$WS" --input '{"staged":true}' --runs 3 --hours 24
+ramulus plugin automation approve "$HANDLE" --workspace "$WS" --digest "$REQUEST_DIGEST" --confirm
+ramulus plugin automation list --workspace "$WS"
+ramulus plugin inspect "$RUN" --workspace "$WS"
+ramulus plugin automation revoke "$AUTHORIZATION" --workspace "$WS"
+```
+
+The operator can approve one action per Plan, for 1–24 runs and 1–168 hours. An automatic success can start it once. Manual runs and occurrences scheduled before approval do not count. The subscription pauses on a Host restart or a change to the Plan or plugin generation. Review again to resume. Removing the Plan or uninstalling the plugin removes the subscription. Revocation leaves the Plan intact. These four commands are unavailable to Agents.
+
+## Run after successful local turns
+
+On a local Host with `turn-end-v1`, set `AGENT` to the intended top-level Agent ID. Review the exact plugin version, input, run limit and expiry. A new approval replaces that Agent’s previous subscription. Only successful local interactive turns started after approval qualify. The action reads workspace change metadata and receives no conversation content. A restart pauses the subscription.
+
+```sh
+ramulus plugin hook review "$AGENT" builtin-changes-ranking count --workspace "$WS" --input '{"staged":true}' --runs 2 --hours 1
+ramulus plugin hook approve "$HANDLE" --workspace "$WS" --digest "$REQUEST_DIGEST" --confirm
+ramulus plugin hook list --workspace "$WS"
+ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
+```
+
+Optionally add `--hook <entry>` during review to require an enabled Library turn-end hook already adopted by this Agent. Changing that entry pauses the action. The plugin cannot start a native command through this option.
+
 ## Continue a session
 
 Run `ramulus agent compact [agentId] [--instructions <text>]` to compact context. The target defaults to `RAMULUS_AGENT_ID`. A running Agent receives a queued receipt. To continue after compaction, queue one next step with `ramulus agent send <agentId> --mode queue --text "<next step>"`, check both receipts and end the current turn. An idle Agent compacts immediately. To continue in a new session, use `ramulus agent handoff --workspace <workspaceId> --summary "<goal and next step>"` without `--target`.

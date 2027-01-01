@@ -755,6 +755,12 @@ export function createHostDirectoryStore(
       resources.invalidate(`${prefix}${scope}:`, invOpts);
       return;
     }
+    if (prefixOrTag === "library:plugins") {
+      // libraryPlugins() is an unscoped primary-Host read. "plugins" is
+      // a collection name, not a resource ID that can be qualified.
+      if (entry === activePrimaryEntry()) resources.invalidate(prefixOrTag, invOpts);
+      return;
+    }
     if (prefixOrTag === "accountQuotas:") {
       const scope = sourceId(entry.store.getState(), entry.binding) ?? entry.key;
       resources.invalidate(`accountQuotas:${scope}`, { ...invOpts, exact: true });

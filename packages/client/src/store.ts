@@ -4953,6 +4953,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     cancelCompanionReads();
     cancelChangesReads();
     files.clear();
+    cancelPluginRefresh();
     resources.clear();
     convLastAccess.clear();
     conversationReadAnchors.clear();
@@ -4988,6 +4989,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       clearChangesReloadTimers();
       cancelChangesReads();
       files.clear();
+      cancelPluginRefresh();
       resources.clear();
       convLastAccess.clear();
       conversationReadAnchors.clear();
@@ -5108,6 +5110,28 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
 
   function invalidateGraphDag(coordinationId: string) {
     invalidateResource(`graphDag:${coordinationId}`, { exact: true });
+  }
+
+  // The Host commits a bundle once and streams a separate event per
+  // member. Read the list once after a burst. Bound the delay for a
+  // continuous stream of changes.
+  let pluginRefreshTimer: ReturnType<typeof setTimeout> | undefined;
+  let pluginRefreshStarted = 0;
+  function cancelPluginRefresh() {
+    if (pluginRefreshTimer !== undefined) clearTimeout(pluginRefreshTimer);
+    pluginRefreshTimer = undefined;
+  }
+  function schedulePluginRefresh() {
+    const now = Date.now();
+    if (pluginRefreshTimer === undefined) pluginRefreshStarted = now;
+    else clearTimeout(pluginRefreshTimer);
+    pluginRefreshTimer = setTimeout(
+      () => {
+        pluginRefreshTimer = undefined;
+        if (!disposed) invalidateResource("library:plugins", { exact: true });
+      },
+      Math.max(0, Math.min(120, pluginRefreshStarted + 600 - now)),
+    );
   }
 
   function applyEventInvalidations(e: HostEvent, next: HostState, prev: HostState) {
@@ -5400,6 +5424,20 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
             invalidateResource("library:builtinSkills");
           }
         }
+        // The installed package list is separate from the member projection.
+        // Refresh on install, replace, pause or removal, including changes
+        // from the CLI. Assignment edits keep the same package origin.
+        if (
+          (before?.pluginBundle || after?.pluginBundle) &&
+          (!before ||
+            !after ||
+            before.pluginBundle !== after.pluginBundle ||
+            before.disabled !== after.disabled ||
+            before.removedUpstream !== after.removedUpstream ||
+            JSON.stringify(before.origin) !== JSON.stringify(after.origin) ||
+            (before.revision === after.revision && before.updatedAt !== after.updatedAt))
+        )
+          schedulePluginRefresh();
         invalidateResource("slashCommands");
         invalidateResource("agentContextDetail:");
         break;
@@ -5882,14 +5920,14 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
     deferredIdleCancel = () => clearTimeout(timer);
   };
 
-  function resyncAfterInstanceChange() {
+  function resyncAfterInstanceChange(sameIdentity = true) {
     if (resyncRequested) return;
     resyncRequested = true;
     set({ ...state, connection: "reconnecting", silentReconnectGrace: true, disconnectNoticeVisible: false });
     ++snapshotRequest;
     cancelDeferredReads();
     cancelConversationReads();
-    client.clearConditionalCaches?.();
+    client.clearConditionalCaches?.(sameIdentity ? "process-restart" : undefined);
     persistedSnapshotMeta = null;
     lastSseEventId = null;
     wakeStalledStream();
@@ -5969,7 +6007,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
           !sameTree ||
           (state.host?.instanceId && snap.host.instanceId && state.host.instanceId !== snap.host.instanceId)
         ) {
-          resyncAfterInstanceChange();
+          resyncAfterInstanceChange(sameTree);
           return;
         }
         if (currentProfile !== profile) return;
@@ -6043,6 +6081,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
         clearChangesReloadTimers();
         cancelChangesReads();
         files.clear();
+        cancelPluginRefresh();
         resources.clear();
         convLastAccess.clear();
         conversationReadAnchors.clear();
@@ -6415,8 +6454,18 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
               );
             }
           };
+          const pluginClient = client.plugins;
+          const pluginSession = pluginClient?.session;
+          if (pluginSession) pluginClient?.authoring?.receive(pluginSession, null);
           const observeOpts = {
             streamId,
+            ...(pluginClient?.authoring && pluginSession
+              ? {
+                  onPluginActivity: (active: boolean) => {
+                    if (!streamAttempt.signal.aborted) pluginClient.authoring.receive(pluginSession, active);
+                  },
+                }
+              : {}),
             ...(profile !== "local" ? { profile } : {}),
             ...(initialFocus !== null ? { focus: initialFocus } : {}),
             ...(initialWorkspaceId ? { workspaceId: initialWorkspaceId } : {}),
@@ -8265,6 +8314,7 @@ export function createHostStore(client: HostClient, options: HostStoreOptions = 
       return;
     }
     files.clear();
+    cancelPluginRefresh();
     resources.clear();
     if (state.connection === "live" || Object.keys(state.changesByWorkspace).length > 0) {
       set({

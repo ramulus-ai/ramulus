@@ -35,14 +35,14 @@
 
 ### 外壳与目的地
 
-- 可自定义顺序的导航栏（`Workbench`、`Computer`、`History`、`Plans`、`Spec`、`Library`），外加 `Companion` 项与账号/Host 菜单；⌘1–⌘6（支持自定义快捷键）。
+- 桌面和平板从左上角菜单或可选的左侧导航栏进入「插件」。两处默认依次列出工作台、电脑、历史、计划、Spec、Library 和插件，保留自定义顺序。侧栏底部只在工作台与伙伴之间切换。插件快捷键默认留空，原有 ⌘1–⌘7 快捷键仍指向各自的页面。
 - 目的地侧边栏、带路径导航与 Host 徽章的标题栏、后退/前进、侧边栏切换 ⌘B / ⌘L。
 - 窗口组：标签页、向右/向下拆分 ⌘D / ⇧⌘D、拖动以重新排序或拆分、关闭窗口组 ⇧⌘W、重新打开已关闭的标签页。
 - 命令面板 ⌘K（支持粘贴任意 ID/URI 直达与中英双语语言搜索）与文件模式 ⌘P。
 - 四级响应式外壳（`wide`、`medium-dock`、`medium-sheet`、`mobile` Master–Detail 与可拖拽 `BottomSheet`），覆盖桌面（`1440×900`）、平板（`820×1180`）与手机（`390×844`）。
 - 六套精选配色（`neutral`、`ramulus`、`paper`、`rose`、`iris`、`slate`）加自定义主题调色工坊（OKLCH 生成器与分享码）、浅色/深色/跟随系统外观、径向 View Transition 以及四层半透明材质。
 - 完整设置页面，按分组组织：偏好设置（通用、外观、字体与排版、语音、编辑器与终端、快捷键）、设备与连接（Host 与连接、配对与对等主机）、AI 与能力（账号、Agents、Agent 权限、用量、电脑控制）、系统与维护（系统诊断与数据、系统权限）与关于。
-- 全部目的地均已端到端交付：`Workbench`、`Computer`、`History`、`Plans`、`Spec`、`Library`（Instructions、MCP 服务器、Skills、Profiles、Suites、Hooks 与 Native Sync）与 `Companion`。
+- [插件页](../architecture/plugins.md)统一管理每台 Host 的目录和安装。每次运行仍须检查工作区权限。Library 管理 Agent 插件包、Instructions、MCP 服务器、Skills、Profiles、Suites、Hooks 与 Native Sync。
 
 ### 客户端与国际化
 

@@ -66,6 +66,9 @@ import { contentWindows, matchesTab } from "./content-windows.ts";
 import { createDesktopDeepLinkManager, extractDeepLinksAndFilesFromArgv } from "./deep-links.ts";
 import {
   desktopRuntimeIdentity,
+  PLUGIN_PREVIEW_ID,
+  PLUGIN_PREVIEW_NAME,
+  pluginPreviewRuntime,
   resolveDesktopDistribution,
   resolveDesktopRuntimeEnvironment,
   resolveDesktopUpdateTarget,
@@ -74,7 +77,7 @@ import { createDesktopFileIoController, type LocalHostFileContext } from "./file
 import { frontendPatches } from "./frontend-patch.ts";
 import { loadHostBindings, saveHostBindings } from "./host-bindings.ts";
 import { resolveBundledBuiltinsDir, resolveBundledRuntimesDir, resolveLocalHostEntry } from "./host-entry.ts";
-import { DESKTOP_MISC_COPY, normalizeDesktopLocale } from "./i18n.ts";
+import { DESKTOP_MISC_COPY, normalizeDesktopLocale, PLUGIN_PROFILE_ERROR } from "./i18n.ts";
 import { attachRendererLifecycle } from "./lifecycle.ts";
 import {
   createLiveCapsuleController,
@@ -122,8 +125,22 @@ import { createDesktopUpdaterController } from "./updater.ts";
 import { createMicaMaterial, createWindowMaterial, MAC_WINDOW_VIBRANCY, supportsMica } from "./window-material.ts";
 import { newRecord, visibleBounds, windowSession } from "./window-session.ts";
 
-// A locally packaged preview shares the app identity, but must leave the
-// installed app's URL handler, login item and updater alone.
+const userHome = typeof app.getPath === "function" ? app.getPath("home") : homedir();
+const pluginPreview = pluginPreviewRuntime(
+  {
+    packaged: Boolean(app.isPackaged),
+    mas: Boolean(process.mas),
+    platform: process.platform,
+    arch: process.arch,
+    name: app.getName?.() ?? "",
+  },
+  process.resourcesPath,
+  userHome,
+  process.env,
+);
+if (pluginPreview) Object.assign(process.env, pluginPreview.environment);
+else delete process.env.RAMULUS_PLUGIN_PREVIEW;
+// Local previews must leave the installed URL handler, login item and updater alone.
 const localPreview = process.env.RAMULUS_LOCAL_PREVIEW === "1";
 const useTitleBarOverlay = process.platform === "win32" || process.platform === "linux";
 const micaSupported = supportsMica(process.platform, release());
@@ -136,29 +153,33 @@ const DESKTOP_DISTRIBUTION = resolveDesktopDistribution({
 });
 const DESKTOP_IDENTITY = desktopRuntimeIdentity(DESKTOP_DISTRIBUTION);
 const sourceEnvironment: NodeJS.ProcessEnv = { ...process.env };
-const userHome = typeof app.getPath === "function" ? app.getPath("home") : homedir();
 const desktopRuntimeEnv = resolveDesktopRuntimeEnvironment(sourceEnvironment, DESKTOP_IDENTITY, userHome);
 Object.assign(process.env, desktopRuntimeEnv);
 
 let ramulusPaths: ReturnType<typeof resolveRamulusPaths>;
 try {
-  ramulusPaths = resolveRamulusPaths(desktopRuntimeEnv);
+  ramulusPaths = resolveRamulusPaths(desktopRuntimeEnv, pluginPreview ? userHome : undefined);
   claimRamulusProfile(ramulusPaths.home, DESKTOP_DISTRIBUTION);
 } catch (error) {
-  if (DESKTOP_DISTRIBUTION === "nightly") {
-    const message = error instanceof Error ? error.message : "Nightly could not safely resolve its data paths.";
+  if (pluginPreview || DESKTOP_DISTRIBUTION === "nightly") {
+    const message = pluginPreview
+      ? PLUGIN_PROFILE_ERROR[detectDesktopSystemLocale()]
+      : error instanceof Error
+        ? error.message
+        : "Nightly could not safely resolve its data paths.";
     try {
-      dialog.showErrorBox(DESKTOP_IDENTITY.appName, message);
+      dialog.showErrorBox(pluginPreview ? PLUGIN_PREVIEW_NAME : DESKTOP_IDENTITY.appName, message);
     } catch {
       // Electron may not expose native dialogs in headless startup checks.
     }
-    app.quit?.();
+    if (pluginPreview) app.exit(1);
+    else app.quit?.();
   }
   throw error;
 }
 const { home: ramulusHome, desktopDir: desktopData } = ramulusPaths;
-const DESKTOP_APP_ID = DESKTOP_IDENTITY.appId;
-const APP_NAME = DESKTOP_IDENTITY.appName;
+const DESKTOP_APP_ID = pluginPreview ? PLUGIN_PREVIEW_ID : DESKTOP_IDENTITY.appId;
+const APP_NAME = pluginPreview ? PLUGIN_PREVIEW_NAME : DESKTOP_IDENTITY.appName;
 const createdDesktopData = mkdirSync(desktopData, { recursive: true, mode: 0o700 }) !== undefined;
 app.setName(APP_NAME);
 if (typeof app.setAboutPanelOptions === "function") {
@@ -324,6 +345,7 @@ const bundledBuiltinsDir = resolveBundledBuiltinsDir({
 });
 const localHostEnv: NodeJS.ProcessEnv = {
   ...process.env,
+  ...(pluginPreview ? { npm_node_execpath: pluginPreview.node } : {}),
   ...(bundledRuntimesDir ? { RAMULUS_BUNDLED_RUNTIMES_DIR: bundledRuntimesDir } : {}),
   ...(bundledBuiltinsDir ? { RAMULUS_BUILTINS_DIR: bundledBuiltinsDir } : {}),
   ...(DEV_URL ? { RAMULUS_HOST_HOT_SWAP: process.env.RAMULUS_HOST_HOT_SWAP ?? "1" } : {}),
@@ -388,7 +410,9 @@ function pollRendererPatches() {
 }
 
 const autoUpgradeEligible = () =>
-  (app.isPackaged || process.env.RAMULUS_HOST_AUTO_UPGRADE === "1") && shellPrefs.autoUpgradeLocalHost !== false;
+  !pluginPreview &&
+  (app.isPackaged || process.env.RAMULUS_HOST_AUTO_UPGRADE === "1") &&
+  shellPrefs.autoUpgradeLocalHost !== false;
 const localHostEntry = resolveLocalHostEntry({
   isPackaged: app.isPackaged,
   appPath: app.getAppPath(),
@@ -396,7 +420,7 @@ const localHostEntry = resolveLocalHostEntry({
 });
 const localHost = createLocalHostControl(localHostEntry, localHostEnv, {
   autoUpgradeWatch: autoUpgradeEligible(),
-  preferBundledNode: app.isPackaged,
+  preferBundledNode: app.isPackaged && !pluginPreview,
 });
 
 let quitting = false;

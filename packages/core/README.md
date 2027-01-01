@@ -4,6 +4,12 @@
 
 `AgentContextView.skillActivity` is optional. Each entry groups evidence for one Skill, turn and action. A structured request, a successful guide read and a successful invocation are distinct. Missing records cannot establish non-use.
 
+[Workbench extensions](src/plugins/extensions.ts) define literal tab, theme and model provider metadata. The virtual author SDK and installation contract use the same fields. Restricted builds reject all three.
+
+The author SDK also carries bounded `meta.description`, action descriptions and static examples for discovery. A root `SKILL.md` is optional untrusted reference data bound to the source digest and excluded from the guest compiler graph. The Host exposes it only through the explicit guide query.
+
+The optional `authoring.update` in [plugin details](src/plugins/protocol.ts) identifies the source an editable original can check. Only `kind: "registry"` carries an `entryId`. The `directory` and `author` variants expose only the kind. Verify the current draft ID, revision and `sourceOrigin` before comparing. Attribution alone grants no update link. Restricted builds reject this field.
+
 [Team preview](../../docs/en/architecture/team-protocol.md) · The optional `requestHost` change stages an identity. `TeamRoute` carries only reviewed direct addresses. Single-origin registrations keep their original signature format. `src/teams.ts` defines the `team.v1` schemas, signing payload, policy lifetime and narrow shared commands.
 
 The optional `ExecutorInfo.accountLifecycle` flags advertise support for individual account operations independently of `accountRoutingVersion`. A missing flag leaves that operation unavailable. Compare the selected Host, scope, identity and revision at each delivery boundary. A child that omits a choice may inherit its parent’s override. Explicit `null` selects the effective default. `inheritAuth` keeps launch options while looking up authentication in the parent scope.
@@ -31,6 +37,38 @@ For a Host preview, `activeLeaseCounts` includes pending claims. The optional `p
 `ComputerCapabilities.viewerAnnotations` advertises viewer-only guides separately from the native `liveAnnotations` flag. The optional Live start hint allows the model to prepare for a viewer before video arrives. Only `overlay.viewer` on the authenticated stream enables delivery for its current `geometryEpoch`. Existing `overlay.annotations.upsert` and `overlay.annotations.clear` controls carry updates. Older clients can omit the hint and subscription.
 
 For HTTP streaming, `overlay.viewer.viewerId` identifies the specific `stream-http` response owned by the same actor and session. Other transports use the connection itself. An omitted or zero `ttlMs` expires after five seconds.
+
+A [WebView](src/plugins/views.ts) contains either a table (`web-data-view`) or titled panels (`web-sections`). Tables allow up to 100 rows and 16 columns, an optional numeric chart column and eight read-only details per row. Sorting keeps details attached to their original rows. A section page has 1–16 panels with 1–32 read-only items each. With `web-graphics`, sections can use a responsive grid. Each TSX drawing carries a text alternative and up to 128 lines, rectangles and circles. Every mark counts toward the frame budget. A client without graphics can show the description instead. The four-page, 512-node, depth-12 and 256 KiB frame limits also cover fallback rendering. Both forms can suggest a sibling action. Clients without an interactive page use built-in controls.
+
+With `web-program`, use `<WebView title={title} program="page.tsx" columns={columns} rows={rows} />` to keep a table as the fallback. The frame carries only the literal file reference alongside the table. In `page.tsx`, call [`definePage`](src/plugins/author-sdk.ts) and export its result as the default. Its factory receives `{ columns, rows, locale }` once and returns a render function. Local components can draw bounded graphics and update state through `Button.onClick` and `Toggle.onChange`. The page accepts no free-form input.
+
+The [operation contract](src/plugins/protocol.ts) distinguishes registered programs, internal checks and public JSON fields. `network.request` requires a dedicated `toolRef` with empty input. The Host owns the URL. An address that cannot be verified before dispatch yields `endpoint_unavailable`.
+
+[Source bundles](src/plugins/source-bundle.ts) contain one named TS or TSX file or a directory rooted at `plugin.ts` or `plugin.tsx`. The digest covers normalized relative paths and exact UTF-8 bytes. The [file limits](src/plugins/source-files.ts) apply to the complete revision including locks and vendored sources.
+
+[Catalog entries for retained data](src/plugins/protocol.ts) can carry a `reinstall` link to the original draft’s latest revision. Its installation ID identifies the draft. The optional Agent ID selects the conversation. Opening the link starts a new review without granting any access.
+
+[Community exports](src/plugins/registry.ts) verify a local draft against its preview, source digest and all file hashes. The ZIP contains source and one catalog entry. An explicitly supplied local catalog can be copied with that entry appended. Duplicate IDs and malformed credits fail before saving.
+
+`pluginContributionCreate` builds a Git patch for one new entry and its complete file tree. It preserves the original catalog's byte order mark and line endings. For a published base, `pluginCatalogMatches` checks all IDs, summaries, attribution and licenses against the same registry revision. Neither operation runs the plugin.
+
+[Contribution updates](src/plugins/contribution-update.ts) resolve the ID from a chosen file or folder, read the original credit and license, verify both source bundles and list additions, edits and deletions. The Git patch covers only that plugin. It preserves the catalog and all other plugins. Attribution is for review. The community repository controls publication rights.
+
+The [GitHub push contract](src/plugins/pulls.ts) limits `git.push` to a separate operator decision on a named changes action. The comparison covers one commit, its parent, the full message and author metadata, the patch and the object digest. Only the local CLI and direct desktop policies allow the capability.
+
+A [measurement request](src/plugins/protocol.ts) identifies an installed action. The [operation declaration](src/plugins/manifest.ts) allows one numeric dimension, `width` or `height`, in the workspace panel. A preview uses the supplied sample. Only an eligible local operator can select a real target.
+
+[Workspace operations](src/plugins/workspace.ts) describe a plan from a plugin run. Review requests identify the run and a relative root. The command carries only the review handle, request digest and scope. A watched action must use a read-only directory snapshot and may also read change metadata.
+
+`plugin.host.trust` binds the reviewed `actionId` to the installation, generation, digest and group decision. `agents` replaces the list for just that tool. Revoking `trusted` clears the entire version’s grants for this workspace. Service actions take an empty list.
+
+The [service description](src/plugins/protocol.ts) can expose a live Bun worker PID and the most recent dispatch or progress time to the local operator. Both are informational. Only the installation, generation and run identify a service to stop.
+
+An installation may carry a `bunRepair` hint with the distribution and affected action IDs. The Host derives it for the current local operator. It conveys no authority and does not change which actions are available.
+
+[System access](src/plugins/protocol.ts) exposes `loadFailed` to the local operator only when the worker reported a failed import or registration for the current approval. The version then has no system grant or Agent list. A fresh decision clears the indicator.
+
+A `PluginDiagnostic` with `code: "host_cooldown"` requires `retry: "none"` and a `retryAt` timestamp. For a paused service, `PluginSystemAccess` can report the same deadline as `serviceRetryAt`. The time marks the earliest point for a new check. It never schedules a replay.
 
 The native contracts distinguish connected Android transports, saved AVDs, iOS simulators and physical Apple devices. The optional `androidApi` field carries the API level of a matched emulator when known. Install plans enumerate supported packages. An in-progress receipt can identify the current component. Device actions and installer requests are strict unions with a Host instance and command ID. The optional `simulatorInput` field distinguishes available AXe, setup and incompatible installations. Missing capability means view only. Simulator taps and swipes carry `frame` dimensions in screenshot pixels. Android keeps its existing payload.
 
@@ -66,6 +104,74 @@ The optional `UsageExecutorQuota.gateway` field carries an opaque key and the ga
 
 The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses, report IDs or optional `questionId` references. A blocking answer can carry `replyToQuestionId` until delivery. A coordinator can request native steering of a queued worker instruction with `agent.send` using `mode: "queue"` and `preferSteer: true`. Omitting these optional fields preserves prior behavior. Older Hosts can ignore the preference and queue the message.
 
+[Registry](src/plugins/registry.ts), [private directory](src/plugins/directory.ts) and [personal sync](src/plugins/sync.ts) share a complete, verified source revision. The Host checks the caller, access policy and version before changing a draft. A restore page contains up to 30 commits. The cursor carries a fixed branch tip and page number. The selected commit identifies the source independently. `pluginSyncFiles` derives the paths for review and commit from the same Git tree entry. The source digest alone cannot distinguish `plugins/plugin.ts` from `plugins/plugin/plugin.ts`.
+
+`PluginRegistryPage.local` is optional, session-scoped catalog metadata. Each `PluginRegistryCopy` identifies one editable draft, its saved revision, current and imported source digests and the upstream commit. A credit alone cannot establish an update relationship. These fields are excluded from the published registry and restricted clients.
+
+The optional [`PluginDetails.automation`](src/plugins/protocol.ts) describes one workspace. `turnEnd` and `scheduleSuccess` reflect `turn-end-v1` and `schedule-success-v1`. Clients hide the controls when the field is absent. An empty `actionIds` list allows management of existing rules only. `pluginAutomationControls` derives valid form defaults from the action schema. Each of the 32 possible input fields accepts a boolean, an integer or one of the enum values `all`, `staged` or `unstaged`. The Host checks each request again.
+
+The [turn-end contract](src/plugins/automation.ts) separates `PluginTurnHookRequest` from a schedule. The Host supplies the Agent executor, trigger and approved version. An optional Library hook ID requires both the entry and effective hook revisions in the review. A hook cannot accept a command or free-form text. Store builds exclude the review routes and approval commands.
+
+With `schedule-success-v1`, the local operator can [review a subscription](src/plugins/automation.ts) to successful automatic runs. The decision binds one schedule revision, installation generation, entry, action, change metadata scope, bounded inputs, deadline and run count. `plugin.automation.approve` accepts the returned handle and request digest. `plugin.automation.revoke` targets the resulting authorization ID. Neither command changes a `ScheduleTarget` or an installed action’s permissions.
+
+On a Host with `tsx-children`, the virtual author SDK accepts `Child` in `Panel`, `Stack` and `List`. A child may be a component, an array, `false`, `null` or `undefined`. The renderer receives the existing v1 tree after grouping and validation.
+
+`Meta.viewUses` optionally declares the permissions of the default `open` view on a Host with `view-uses`. The list must be a subset of `Meta.uses`. An empty list is valid. The `ViewCapability` type excludes the four follow-up steps reserved for named actions. Omitting the field preserves the original default view contract.
+
+[Source ZIPs](src/plugins/source-bundle.ts) preserve verified UTF-8 files in relative path order, including locks and vendored sources. `pluginSourceArchiveFiles` omits draft metadata, grants and installation state. The Workbench and CLI pass their ZIP codec to [`readPluginSourceZip`](src/plugins/source-zip.ts). It checks entry limits before copying, validates the complete path set and rebuilds the uncompressed archive in memory to verify the exact Ramulus format. It rejects repacked archives and community submissions. The filename can suggest a title. JSON preserves the original title.
+
+The [draft contract](src/plugins/protocol.ts) binds a build to a revision and digest. A full replacement also requires the expected draft, Host identity and data epoch. A replacement cannot grant execution rights. [Source comparison](src/plugins/source-files.ts) uses the imported baseline, local files and candidate files to identify edits a replacement would discard. The operation contract constrains registered JSON reads to a boolean, a finite number or a fixed set of labels. The [model review contract](src/plugins/model-review.ts) distinguishes a trusted tool's input approval from approval to send a message. `onRequest: true` requires a string-to-string Host tool without streaming or a service lease. The same constraints apply to `onResponse`. A separate `onEvent` tool accepts coalesced SSE progress metadata `{receivedBytes, updates}` and acknowledges with a boolean. A separate `onUsage` tool accepts status, optional input tokens and required output tokens, and acknowledges with a boolean. Each tool serves a single stage.
+
+In the [author SDK](src/plugins/author-sdk.ts), `optionalUses` can name one separately approved step after a local result. Its permission also belongs in `meta.uses`. Required input reads remain in `uses`. Optional steps never grant data access to a guest. The authenticated action description can report `availableOptional`, a subset of the declared steps. An unavailable `PluginTask` can carry a closed `issue` category for compilation, dependencies, isolation or timeout. Only an executed test can report exit code 1.
+
+The [v1 contract](src/plugins/manifest.ts) binds one entry to each action. Core owns the [built-in change ranking](src/plugins/ranking.ts). Third-party manifests cannot register that entry. The [author SDK](src/plugins/author-sdk.ts) describes ordinary actions, TSX views and explicitly trusted tools. Each Host tool declares `host.full` and a sample. A text or item stream must match the final output schema.
+
+The [view schema](src/plugins/views.ts) represents `Annotation` and `ActionLink` as data. A destination is a local action ID other than `open`. Neither node carries an event, invocation payload or installation ID. A renderer can display excerpts and action labels as plain text.
+
+The optional `PluginInstallation.restoredGeneration` identifies the content source after automatic recovery. The current `generation` still fences calls. A history row with `rollbackUnavailable` cannot be restored directly under the current contract. `PluginDetails.authoring` identifies the accessible private draft and, for a conversation, its Agent. These display fields are opt-in. Each read and command still requires authorization.
+
+The optional `conversationDraftCount` on `PluginActivity` indicates support for operator review of earlier Agent drafts. `plugin.draft.delete` accepts an explicit `agentId` for those drafts. Omitting it still targets the operator’s own drafts. Both paths require the exact revision.
+
+`pluginRuntimePolicy` lists the distribution, policy revision, shipped features and effects for a launch context. It restricts the features considered during execution. A manifest may describe future entries that remain unavailable. `storePluginRequest` checks the complete decoded request for the shipped ranking. `storePluginSupport` and `storePluginChanges` keep negotiation and incremental reads within the same limits.
+
+`LibraryPluginEntry.recovery` is optional. `restored` reports a new generation based on a verified prior text Skill bundle. `needsRepair` signals a paused, unverifiable package. `delivery` continues to describe projection status. Older consumers can ignore the additional field. An applied `PluginImpact` can include `delivery` for outstanding Skill file changes. The Host can report `pending` or `needsAttention` even for a removed bundle. Older Hosts may omit this field.
+
+A native Skill write can report `appliedItems[].revision`. Compare it with the assigned revision or its pin. Older Hosts may omit it. A `NativeSyncProblem` tagged `pluginSkill` belongs to an installed bundle. The client can retry a normal sync and can detach a direct global target. A receipt confirms a file projection only. It cannot confirm that an active agent turn has reloaded its tools.
+
+With `appliedItems[].waitingForTurn` set, `revision` still identifies the native file in use. A later sync resolves the current assignment, including pins, before replacing it. Absence of the flag gives no reason for a revision mismatch.
+
+A shared workspace Skill with incompatible pins reports `skillIssue: shared_revision` and the affected executors. If `sharedRevision` is present, the operator can resolve that exact assignment conflict with `pin_shared_revision`. A stale decision cannot change unrelated targets.
+
+`PLUGIN_HOME` (`plugin-home`) addresses the selected Host’s catalog for an authorized operator without a workspace. It grants no filesystem or execution access. A real `workspaceId` scopes runtime reads, effects and authorization while the same installation and generation apply across workspaces on that Host.
+
+`PluginDraftIndex` contains only the current author's drafts. `PluginRevision` optionally includes one requested file. `plugin.draft.delete` checks the current revision, including zero for an empty draft. It leaves installed generations intact. Store builds omit the authoring commands.
+
+With `draft-agent-copy`, `agent.create.pluginDraft` carries a [reference](src/plugins/protocol.ts) to the Host, data epoch, workspace, draft, revision and source digest. The initiating operator receives `PluginActivity.editOriginal` for comparison. `plugin.draft.applyCopy` binds that reference to the reviewed copy ID, revision and digest. Neither command carries source text or trial input.
+
+`PluginDetails.authoring` identifies the latest readable draft and, when still available, the exact revision and source digest behind the installation. `PluginActivity.installedRevision` identifies this revision in a draft. Pinning or unpinning preserves the installation generation and existing grants. Pinning expires pending update approvals across the Host. Disabling and recovery change the generation. Pass the current generation, package digest and source digest in `plugin.draft.fork.installed` to copy a specific installed revision. Restricted mobile builds reject `agent.create.pluginDraft`.
+
+`PluginInstallation.sourceCredit` and draft index rows can carry a public catalog attribution or public author repository and the local adaptation flag. Treat these as display text. Address an installation by Host and installation ID, then use its current generation for changes. `PluginDetails.actionAccess` describes required and optional access in installed action order. A missing projection means that details are unavailable.
+
+`PluginDraft.provenance` records where a revision came from. `sourceOrigin` separately tracks the revision used to compare upstream updates. A fork copies only the provenance. `PluginDetails.authoring.installed.provenance` describes the installed revision. If that source is unavailable, `retainedCredit` can still identify the public catalog entry and whether the installed code was adapted. These fields grant no authority.
+
+Use [PluginVersionChanges](src/plugins/changes.ts) to compare actions by ID and dependencies by name. Required and optional permissions, operations, services and hooks are compared separately. A dependency digest covers the locked metadata and verified files. A missing baseline or unknown lock cannot establish that a version is unchanged. `PluginDetails.history` records the full list of selected actions for each generation.
+
+The optional `draft-watch` feature exposes `PluginEditingBase` to an authorized author. Its file map contains package paths and blob digests. A revision of zero represents a new draft. A client can stage multiple files with existing upload and checkpoint commands. Filesystem paths and watcher handles stay local.
+
+`pi-review` adds an explicit `delegate: "pi"` choice to the three model review requests in SDK 1.2. Only an `agent.delegate` action accepts this choice. Its preview includes the runtime version, content digest and exact system role. A `model.request` action preserves its original payload and requires a separate approval.
+
+The [v1 protocol](src/plugins/protocol.ts) adds optional change slots and an installation lifetime, rollback field changes bound to a review digest, and up to ten recent outcomes. A run can succeed with an unknown external outcome. Only a receipt carrying `viewLease` supports `plugin.view.release`. Treat the lease as session data.
+
+The [author SDK](src/plugins/author-sdk.ts) provides isolated actions, TSX panels and static descriptions of trusted system tools. A `host.full` tool requires an explicit version-specific trust decision. Its preview uses the declared output sample.
+
+With `draft-watch`, an optional `editingBase` on a checkpoint binds the Host, data epoch and digest of the previous file set. With `staged-modules`, [test targets](src/plugins/staged-tests.ts) pair JS or TS subjects with `.test` or `.spec` files and up to four same-directory helpers. The operator chooses the paths in the private selection request.
+
+An optional `PluginRunTrace` links an invocation to its source revision and recorded steps through workspace-scoped digests. Built-ins can omit build and approval. `firstResultMs` measures elapsed Host time to the first recorded result. Older summaries remain valid without the trace.
+
+A renderer can declare a subset of v1 view nodes. [Frame presentation](src/plugins/views.ts) can turn a meter into labeled text. A missing required control invalidates the view. `unavailableActions` preserves the order and IDs of unaffected actions. A locked installation can include `dataLocked`. `PluginBuildHistory` carries up to five attempts, with at most six observed steps each.
+
+The optional `wakeParent` field on `agent.delegate` and `assignment.apply` requests asynchronous follow-up. The Host records `Assignment.parentWake` as `armed` or `pending` for eligible requests. An absent field preserves the previous behavior. Pending follow-ups may carry `delegationUpdates` with assignment IDs, statuses and report IDs for batching.
+
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
 HTML, Markdown (including MDX), SVG, JSON, CSV and TSV previews may include `FileContent.previewTail`. Append it only to `text` from the same response for display. A truncated `text` value stays read-only. If the tail is missing, fetch the original before parsing or rendering. `MAX_TEXT_PREVIEW_BYTES` limits versioned text snapshots and Workbench document previews to 8 MiB.
@@ -100,7 +206,7 @@ For an unknown outcome, `companion.turn.check` can return `checkedCompanionId` f
 
 Library assignments are keyed by executor and optional workspace. The `library.assign` command commits multiple changes to a single entry in one revision. Hook approval still requires the current revision. The `changeLibraryTarget` projection preserves unrelated assignments. The optional `shared` flag in native write records distinguishes files in shared directories from direct assignments.
 
-`NativeSyncStatus.supportsInstructionProtection` identifies Hosts that report `instructionIssue` and `affectedExecutors` for project files. The optional `nativeSync.followWorktrees` list contains Host workspace IDs. Each `nativeSync.localInstructionFiles` entry pairs a workspace ID with a relative file name. Omitted settings preserve existing choices.
+`NativeSyncStatus.supportsInstructionProtection` identifies Hosts that report `instructionIssue` and `affectedExecutors` for project files. The optional `nativeSync.followWorktrees` list contains Host workspace IDs. Each `nativeSync.localInstructionFiles` entry pairs a workspace ID with a relative file name. Omitted settings preserve existing choices. For a packaged Skill, `NativeSyncProblem.unavailableRevision` identifies a pin whose files the Host cannot verify. The Host leaves the target unchanged. `affectedExecutors` identifies the agents using a shared project folder.
 
 Hosts advertising `NativeSyncStatus.supportsBatchEdit` accept `library.editBatch` for a single disabled, local availability or group change. The command takes 1–200 unique entry IDs with their reviewed revisions. `library.targetBatch` accepts a revision map for assignment changes and checks supplied revisions before modifying the selection.
 

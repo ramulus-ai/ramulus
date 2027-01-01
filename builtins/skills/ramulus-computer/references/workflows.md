@@ -39,10 +39,15 @@ Use background Computer for native windows, including the user’s browser when 
 ## 3. User browsers and native dialogs
 
 - A named browser, profile, tab or window overrides the default. For “use Chrome”, check the requested context directly. Prefer a supported connection to that exact profile. Otherwise run `ramulus computer targets --app "Google Chrome" --json`, match the app, PID, title and window ID, then inspect the profile and tab in the verified window. Prefer background controls. Leave other tabs unchanged. If several accounts are plausible, ask which one. A specified target that is unavailable requires clarification before switching.
-- For unspecified web tasks, use the built-in Desktop Browser (`--backend desktop_bridge`), then an authorized existing user browser profile, then headless only for compatible work. Skip disabled routes. A known login or draft in an existing tab requires that tab. Never relaunch a browser with debugging flags against personal data or transfer cookies.
-
+- For unspecified web tasks, use the built-in Desktop Browser (`--backend desktop_bridge`), then an authorized existing user browser profile, then headless only for compatible work. Skip disabled routes. A known login or draft in an existing tab requires that tab. Never relaunch a browser with debugging flags against personal data or move credentials between sessions.
 - Keep DOM, console and network actions in the original Browser session. To associate a known Browser with a Computer session, use `ramulus computer session attach-browser <computerSessionId> --browser <browserSessionId> --json`. This does not move the window or transfer credentials.
 - For a native file chooser or print dialog, use Computer only if the dialog is visible in `targets` and you can verify its owner. Otherwise request a Browser handoff. The person completes login, passkey, 2FA and CAPTCHA prompts in the original session. Wait for explicit resumption.
+
+### Profile recovery
+
+1. Verify the backup, destination profile and any excluded sites. Skip a bulk import if it would affect those sites, overwrite current data or transfer login sessions.
+2. Use the browser’s import or sync controls for requested bookmarks and settings. If a site stores a preference in a cookie, restore the choice through the site’s controls. For example, set the requested language and reopen the page to verify it. Leave raw cookie values untouched.
+3. Finish independent steps first. If a site requires sign-in, hand the original tab to the user. After the user resumes, check the account shown by the site. Report restored data and confirmed logins separately. Cookie counts and expiry dates cannot confirm sign-in.
 
 ## 4. Recover and resume
 

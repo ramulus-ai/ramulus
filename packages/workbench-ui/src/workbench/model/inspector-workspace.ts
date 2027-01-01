@@ -59,7 +59,7 @@ function useActiveWorkspaceId(activeKey: string | null, enabled = true): string 
       const asgn = s.assignments?.find((a) => a.coordinationId === arg);
       return asgn?.rootAgent.workspaceId ?? asgn?.targetWorkspaceId ?? null;
     }
-    if (type === "file" || type === "diff") return wsAndRest(activeKey).ws;
+    if (type === "file" || type === "diff" || type === "plugin") return wsAndRest(activeKey).ws;
     if (type === "wtdiff") {
       const pair = keyArg(activeKey).split(":")[0] ?? "";
       const parts = pair.split("|");

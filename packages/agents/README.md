@@ -20,6 +20,8 @@ Codex reports the model returned by the native thread and turn protocols and any
 
 ## Public API
 
+[The Pi review adapter](src/pi-review.ts) is a separate `@ramulus/agents/pi-review` entry for qualified private Hosts. It probes the installed self-contained Pi bundle through native RPC with synthetic data, copies the verified bytes for each turn and uses a disposable profile. The Host supplies a platform sandbox and a single approved completion. Pi has no tools, extensions, MCP, project context, account credentials or persistent session. Failure leaves the ordinary Pi adapter available.
+
 ```ts
 import { createAgentAdapters, createFakeAdapter, fakeText } from "@ramulus/agents";
 

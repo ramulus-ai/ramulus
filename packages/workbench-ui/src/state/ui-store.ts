@@ -16,14 +16,18 @@ import {
   type NativeDevice,
   normalizeBuiltinSkillsPolicy,
   type PermissionMode,
+  PluginEditReference,
   parseQuietMinutes,
   type QuietHoursSchedule,
+  restrictedPluginBuild,
   sanitizeAutoResumeSettings,
   type UserPreferencesDocument,
 } from "@ramulus/core";
 import { DEFAULT_LOCALE_PREFERENCE, isLocalePreference, type LocalePreference } from "@ramulus/i18n/runtime";
 import { createContext, useContext, useSyncExternalStore } from "react";
 import { createStore, type StoreApi, useStore } from "zustand";
+import { pluginPreview } from "../plugins/channel.ts";
+import type { PluginTabState } from "../plugins/tab.ts";
 import {
   CORNER_FIT_DEFAULT,
   GLASS_DARK_DEFAULT,
@@ -60,7 +64,7 @@ import {
   readDraftAccount,
   type StashedNewDraft,
 } from "./draft-store.ts";
-import { createGroup, type Group, panes, replaceKey, restoreGroup } from "./layout.ts";
+import { closeTab, createGroup, type Group, panes, replaceKey, restoreGroup } from "./layout.ts";
 import {
   defaultShortcutPrefs,
   primaryChord,
@@ -84,8 +88,9 @@ import {
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
 
-export const DESTS = ["workbench", "computer", "history", "plans", "spec", "library"] as const;
-export type RailDest = (typeof DESTS)[number];
+const RAIL_DESTINATIONS = ["workbench", "computer", "history", "plans", "spec", "library", "plugins"] as const;
+export type RailDest = (typeof RAIL_DESTINATIONS)[number];
+export const DESTS = RAIL_DESTINATIONS.filter((id) => id !== "plugins" || pluginPreview);
 export type DestId = RailDest | "companion";
 export const PALETTES = ["ramulus", "paper", "rose", "iris", "slate", "neutral"] as const;
 export type Palette = (typeof PALETTES)[number];
@@ -174,7 +179,7 @@ export const RAIL_PRESETS = ["full", "focused", "none"] as const;
 export type RailPresetId = (typeof RAIL_PRESETS)[number];
 
 /** Essential destinations kept visible in the Focused rail preset (`workbench` stays pinned). */
-const RAIL_FOCUSED_DESTS: readonly RailDest[] = ["workbench", "history", "plans", "library"];
+const RAIL_FOCUSED_DESTS = DESTS.filter((id) => id !== "computer" && id !== "spec");
 
 export interface RailPrefs {
   /** Whether the vertical destination rail is shown on desktop & tablet (`false` switches to header navigation). */
@@ -524,6 +529,9 @@ export interface Prefs {
   customThemes: CustomThemePreset[];
   /** Active custom theme ID for light / unified mode (`null` = built-in `theme`). */
   customThemeId: string | null;
+  /** Device-local overrides. Keep portable light and dark preferences as fallbacks. */
+  pluginThemeId: string | null;
+  darkPluginThemeId: string | null;
   /** Active custom theme ID for dark mode when dual-palette mode (`darkTheme !== null`) is enabled. */
   darkCustomThemeId: string | null;
   appearance: Appearance;
@@ -615,6 +623,10 @@ export interface Prefs {
 
 /** Per-composer target (a draft tab key or `agent:<id>`): settings chosen before sending. */
 export interface ComposerPrefs extends DraftAccountState {
+  /** Local composer intent. Never sent as a grant or inferred from conversation text. */
+  pluginCreation?: { tab: string; address: string; hostId: string; dataEpoch: string } | undefined;
+  /** Only this new conversation can send the selected source reference. */
+  pluginEdit?: { tab: string; address: string; title: string; reference: PluginEditReference } | undefined;
   /** Explicit per-draft permission pick; null inherits dynamically from global defaults & preference memory. */
   perm: PermissionMode | null;
   executor: string | null;
@@ -977,6 +989,8 @@ export function mobileTabForDest(dest: DestId): MobileTabId {
 }
 
 export interface UiState {
+  /** Live, authorized catalog for this window only. */
+  pluginThemes: CustomThemePreset[];
   prefs: Prefs;
   dest: DestId;
   left: boolean;
@@ -993,6 +1007,8 @@ export interface UiState {
   open: Record<string, boolean>;
   filter: Record<string, string>;
   changeTab: Record<string, "changes" | "commits">;
+  /** Local presentation only. One opaque panel identity per authorized workspace. */
+  changePlugin: Record<string, string>;
   wbStatus: StatusFilter;
   wbSort: AgentSort;
   threadSort: AgentSort;
@@ -1012,6 +1028,8 @@ export interface UiState {
   terms: Record<string, TerminalTab>;
   /** Open browser tabs keyed by tabKey. */
   browsers: Record<string, BrowserTab>;
+  /** Titles and one-shot launch requests only exist in this window. */
+  pluginTabs: Record<string, PluginTabState>;
   /** Only explicit selections in this window may start device reads. */
   deviceTabs: Record<string, { scope: string; device: NativeDevice }>;
   transferring?: boolean;
@@ -1087,6 +1105,8 @@ export function defaultPrefs(nativeGlass = false): Prefs {
     darkTheme: null,
     customThemes: [],
     customThemeId: null,
+    pluginThemeId: null,
+    darkPluginThemeId: null,
     darkCustomThemeId: null,
     appearance: "light",
     accentColor: null,
@@ -1384,6 +1404,9 @@ export function sanitizePrefs(raw: unknown, fallback: Prefs = defaultPrefs()): P
     darkTheme: p.darkTheme === null ? null : isPalette(p.darkTheme) ? p.darkTheme : fallback.darkTheme,
     customThemes: sanitizedCustomThemes,
     customThemeId: sanitizedCustomThemeId,
+    pluginThemeId: typeof p.pluginThemeId === "string" && p.pluginThemeId.length <= 1024 ? p.pluginThemeId : null,
+    darkPluginThemeId:
+      typeof p.darkPluginThemeId === "string" && p.darkPluginThemeId.length <= 1024 ? p.darkPluginThemeId : null,
     darkCustomThemeId: sanitizedDarkCustomThemeId,
     appearance,
     accentColor: p.accentColor === null ? null : isValidHexColor(p.accentColor) ? p.accentColor : fallback.accentColor,
@@ -1868,7 +1891,9 @@ export interface UiStore extends StoreApi<UiState> {
 
 type ExcludedUiKeys =
   | "browserLanding"
+  | "pluginThemes"
   | "deviceTabs"
+  | "pluginTabs"
   | "transferring"
   | "drafts"
   | "draftTokens"
@@ -1913,6 +1938,7 @@ const PERSISTED_KEY_MAP: Record<PersistedKey, true> = {
   open: true,
   filter: true,
   changeTab: true,
+  changePlugin: true,
   wbStatus: true,
   wbSort: true,
   threadSort: true,
@@ -2005,6 +2031,17 @@ function restoreTalkTargets(saved: Partial<UiState>): UiState["companionTalkTarg
   return typeof legacy === "string" ? { [saved.selectedCompanionRef?.companionId ?? "-"]: legacy } : {};
 }
 
+function initialMobileView(zoom = 1): UiState["mobileView"] {
+  if (typeof window === "undefined") return "detail";
+  const width = window.innerWidth / zoom;
+  return width < 720 || (width <= 900 && window.innerHeight / zoom <= 500) ? "hub" : "detail";
+}
+
+// Back reveals More without changing the Plugins destination underneath it.
+function showingMoreOverPlugins(state: UiState) {
+  return state.dest === "plugins" && state.mobileTab === "more" && state.mobileView === "hub";
+}
+
 function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiState): UiState {
   if (!persisted) return current;
   const p = Object.fromEntries(
@@ -2064,7 +2101,39 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   for (const [key, value] of Object.entries(rawComp)) {
     if (!value || typeof value !== "object") continue;
     const row = value as Partial<ComposerPrefs>;
+    const edit = !pluginPreview || restrictedPluginBuild ? undefined : row.pluginEdit;
+    const creation = !pluginPreview || restrictedPluginBuild || edit ? undefined : row.pluginCreation;
+    const reference =
+      edit &&
+      key.startsWith("new:") &&
+      edit.tab === key &&
+      typeof edit.title === "string" &&
+      typeof edit.address === "string" &&
+      edit.address === row.workspaceId
+        ? PluginEditReference.safeParse(edit.reference)
+        : null;
     comp[key] = {
+      ...(creation &&
+      key.startsWith("new:") &&
+      creation.tab === key &&
+      typeof creation.address === "string" &&
+      creation.address === row.workspaceId &&
+      typeof creation.hostId === "string" &&
+      typeof creation.dataEpoch === "string"
+        ? {
+            pluginCreation: {
+              tab: key,
+              address: creation.address,
+              hostId: creation.hostId,
+              dataEpoch: creation.dataEpoch,
+            },
+          }
+        : {}),
+      ...(edit && reference?.success
+        ? {
+            pluginEdit: { tab: key, title: edit.title, address: edit.address, reference: reference.data },
+          }
+        : {}),
       ...defaultComposer(),
       ...readDraftAccount(row),
       perm: isPermissionMode(row.perm) ? row.perm : null,
@@ -2104,6 +2173,10 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     Object.entries(rawGroups).flatMap(([scope, raw]) => {
       if (scope === "goals" || scope === "wiki") return [];
       let group = restoreGroup(raw);
+      if (group && (!pluginPreview || restrictedPluginBuild)) {
+        for (const pane of panes(group.root))
+          for (const key of pane.tabs) if (key.startsWith("plugin:")) group = closeTab(group, key, pane.id);
+      }
       // Older clients could seed a new Companion's group with the primary
       // thread before its catalog update arrived. Preserve panes and drafts.
       if (group && scope.startsWith("companion@") && scope !== "companion@-") {
@@ -2131,6 +2204,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
           typeof entry.key === "string" &&
           entry.scope !== "goals" &&
           entry.scope !== "wiki" &&
+          ((pluginPreview && !restrictedPluginBuild) || !entry.key.startsWith("plugin:")) &&
           !entry.key.startsWith("goal:") &&
           !entry.key.startsWith("goals:") &&
           !entry.key.startsWith("wiki:"),
@@ -2147,6 +2221,17 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     closed,
     comp,
     open: boundOpenMap(cleanedOpen),
+    changePlugin:
+      p.changePlugin && typeof p.changePlugin === "object" && !Array.isArray(p.changePlugin)
+        ? Object.fromEntries(
+            Object.entries(p.changePlugin)
+              .filter(
+                ([k, v]) =>
+                  k.startsWith("plugin-panel/") && k.length <= 1024 && typeof v === "string" && v.length <= 256,
+              )
+              .slice(-64),
+          )
+        : current.changePlugin,
     changeTab:
       p.changeTab && typeof p.changeTab === "object" && !Array.isArray(p.changeTab)
         ? Object.fromEntries(Object.entries(p.changeTab).filter(([, v]) => v === "changes" || v === "commits"))
@@ -2170,6 +2255,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     workspaceRegistration: p.workspaceRegistration ? { ...p.workspaceRegistration, sending: false } : null,
     prefs: sanitizePrefs(p.prefs, current.prefs),
     drafts: { ...(persisted.drafts ?? {}), ...current.drafts },
+    pluginTabs: current.pluginTabs,
     deviceTabs: current.deviceTabs,
     draftTokens: current.draftTokens,
     draftMaterials: current.draftMaterials,
@@ -2214,7 +2300,7 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
     browsing: null,
     mobileTab: mobileTabForDest(dest),
     mobileReturnTab: null,
-    mobileView: current.mobileView,
+    mobileView: dest === "plugins" && persisted.mobileView !== "hub" ? "detail" : current.mobileView,
     mobileScopeId: null,
     settings: null,
     settingsTarget: null,
@@ -2271,6 +2357,7 @@ export function createUiStore(
   },
 ): UiStore {
   const init = (set: StoreApi<UiState>["setState"]): UiState => ({
+    pluginThemes: [],
     prefs: defaultPrefs(!storageKey && options?.nativeGlass),
     dest: "workbench",
     left: true,
@@ -2285,6 +2372,7 @@ export function createUiStore(
     open: {},
     filter: {},
     changeTab: {},
+    changePlugin: {},
     wbStatus: "all",
     wbSort: DEFAULT_AGENT_SORT,
     threadSort: DEFAULT_THREAD_SORT,
@@ -2300,6 +2388,7 @@ export function createUiStore(
     fileSrc: {},
     terms: {},
     browsers: {},
+    pluginTabs: {},
     deviceTabs: {},
     browserData: defaultBrowserData(),
     computerPrefs: defaultComputerLocalPrefs(),
@@ -2320,11 +2409,7 @@ export function createUiStore(
     browsing: null,
     mobileTab: "workbench",
     mobileReturnTab: null,
-    mobileView:
-      typeof window !== "undefined" &&
-      (window.innerWidth < 720 || (window.innerWidth <= 900 && window.innerHeight <= 500))
-        ? "hub"
-        : "detail",
+    mobileView: initialMobileView(),
     mobileScopeId: null,
     settings: null,
     settingsTarget: null,
@@ -2379,6 +2464,10 @@ export function createUiStore(
     const local = mergePersistedUiState(persisted, init(set));
     if (seed) local.prefs = sanitizePrefs(seed, local.prefs);
     if (!desktop) {
+      // A tablet may use the phone shell once its saved CSS zoom is applied.
+      if (local.dest === "plugins" && persisted?.mobileView === "hub") {
+        local.mobileView = initialMobileView(local.prefs.zoom);
+      }
       if (
         local.mobileView === "hub" &&
         local.prefs.workbenchView === null &&
@@ -2425,6 +2514,7 @@ export function createUiStore(
   const newDraftStashWriter = new DebouncedNewDraftStashWriter(storageKey, PERSIST_DEBOUNCE_MS);
 
   const initialState = store.getState();
+  let wasShowingMore = showingMoreOverPlugins(initialState);
   const lastSeen = {} as Record<PersistedKey, unknown>;
   for (const k of PERSISTED_KEYS) lastSeen[k] = initialState[k];
   let prevDrafts = initialState.drafts;
@@ -2465,6 +2555,10 @@ export function createUiStore(
         } else {
           basePayload[k] = k === "open" ? boundOpenMap(state.open) : state[k];
         }
+      }
+      if (dirtyKeys.has("dest")) {
+        if (showingMoreOverPlugins(state)) basePayload.mobileView = "hub";
+        else delete basePayload.mobileView;
       }
       storage.setItem(storageKey, JSON.stringify({ state: basePayload, version: PERSIST_VERSION }));
       if (desktop && (dirtyKeys.has("prefs") || dirtyKeys.has("browserData") || dirtyKeys.has("onboarded"))) {
@@ -2527,7 +2621,10 @@ export function createUiStore(
         }
       }
     }
-    let changed = false;
+    const showingMore = showingMoreOverPlugins(state);
+    let changed = showingMore !== wasShowingMore;
+    if (changed) dirtyKeys.add("dest");
+    wasShowingMore = showingMore;
     for (const k of PERSISTED_KEYS) {
       if (!Object.is(state[k], lastSeen[k])) {
         lastSeen[k] = state[k];

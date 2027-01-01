@@ -158,6 +158,11 @@ describe("rules", () => {
     expect(stripInjectedPromptEnvelopes("<ramulus-env-reminder>\nL0\n</ramulus-env-reminder>\n\nRun checks")).toBe(
       "Run checks",
     );
+    expect(
+      stripInjectedPromptEnvelopes(
+        '<ramulus-plugin-action-hints>\nVerified plugin action references for this turn: [{"id":"count"}]\n</ramulus-plugin-action-hints>\n\nRun checks',
+      ),
+    ).toBe("Run checks");
   });
 
   it("allows archiving both active and settled agents while only enabled schedules block", () => {

@@ -93,6 +93,7 @@ describe("atomic openTab, tab-info isolation, divider 50/50 reset, and stage-mot
     });
     const dests: Record<DestDef["id"], DestDef> = {
       workbench: wrappedWb,
+      plugins: singleDest("plugins"),
       computer: singleDest("computer"),
       companion: singleDest("companion"),
       history: singleDest("history"),
@@ -835,9 +836,13 @@ describe("atomic openTab, tab-info isolation, divider 50/50 reset, and stage-mot
       expect(calls[1]?.[0]?.transform).toBe("translate3d(-8px, 0, 0)");
       animateMobileHubEnter(hub, null, "workbench");
       expect(calls[2]?.[0]?.transform).toBe("translate3d(-12px, 0, 0)");
+      animateMobileHubEnter(hub, "computer", "more");
+      expect(calls[3]?.[0]?.transform).toBe("translate3d(8px, 0, 0)");
+      animateMobileHubEnter(hub, "more", "computer");
+      expect(calls[4]?.[0]?.transform).toBe("translate3d(-8px, 0, 0)");
       window.matchMedia = vi.fn().mockReturnValue({ matches: true });
       expect(animateMobileHubEnter(hub, "workbench", "companion")).toBeNull();
-      expect(calls).toHaveLength(3);
+      expect(calls).toHaveLength(5);
     } finally {
       Element.prototype.animate = original;
       window.matchMedia = originalMedia;
