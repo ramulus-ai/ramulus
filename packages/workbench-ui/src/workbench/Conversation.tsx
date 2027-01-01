@@ -3852,7 +3852,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       if (!cur) return;
       const target = threadMenuTarget(e, api.host.getState().conversations[agentId]?.items);
       if (!target) return;
-      const { msgEl, msgEntryId, msgText, msgTurnId, point } = target;
+      const { msgEl, msgEntryId, msgItem, msgText, msgTurnId, point } = target;
       const anchor = e.currentTarget;
       const shortcuts = api.ui.getState().prefs.shortcuts;
 

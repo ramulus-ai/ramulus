@@ -25,6 +25,7 @@ export function threadMenuTarget(e: MouseEvent<HTMLDivElement>, items: readonly 
     targetEl,
     msgEl,
     msgEntryId,
+    msgItem: item,
     msgText,
     msgTurnId: msgEl?.dataset.msgTurnId ?? null,
     point: { x: e.clientX, y: e.clientY },
