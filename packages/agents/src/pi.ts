@@ -18,7 +18,7 @@ import {
   type EffortSetting,
   type ExecutorAuthInfo,
   type FileDiff,
-  isGatewayGroupModel,
+  hasModelIdSuffix,
   type Location,
   type ModelOption,
   type ModelSelection,
@@ -231,24 +231,19 @@ export function resolvePiModelChoice(
 ): { provider: string; modelId: string; model: JsonObject } | null {
   const trimmed = requested.trim();
   if (!trimmed || availableModels.length === 0) return null;
-  const candidates = availableModels
+  const entries = availableModels
     .map((model) => ({
       provider: str(model.provider).trim(),
       modelId: str(model.id).trim(),
       model,
     }))
     .filter((e) => Boolean(e.provider && e.modelId));
-  if (candidates.length === 0) return null;
+  if (entries.length === 0) return null;
 
   const reqLower = trimmed.toLowerCase();
 
-  const exactFull = candidates.find((e) => `${e.provider}/${e.modelId}` === trimmed);
+  const exactFull = entries.find((e) => `${e.provider}/${e.modelId}` === trimmed);
   if (exactFull) return exactFull;
-  if (isGatewayGroupModel(trimmed)) {
-    const exact = candidates.filter((e) => e.modelId === trimmed);
-    return exact.length === 1 ? (exact[0] ?? null) : null;
-  }
-  const entries = candidates.filter((e) => !isGatewayGroupModel(`${e.provider}/${e.modelId}`));
 
   const ciFull = entries.filter((e) => `${e.provider}/${e.modelId}`.toLowerCase() === reqLower);
   if (ciFull.length === 1) return ciFull[0] ?? null;
@@ -261,12 +256,12 @@ export function resolvePiModelChoice(
 
   const suffixFull = entries.filter((e) => {
     const fullLower = `${e.provider}/${e.modelId}`.toLowerCase();
-    return fullLower.endsWith(`/${reqLower}`) || reqLower.endsWith(`/${fullLower}`);
+    return hasModelIdSuffix(fullLower, reqLower, false) || hasModelIdSuffix(reqLower, fullLower, false);
   });
   if (suffixFull.length === 1) return suffixFull[0] ?? null;
 
   if (reqLower.includes("/")) {
-    const suffixId = entries.filter((e) => reqLower.endsWith(`/${e.modelId.toLowerCase()}`));
+    const suffixId = entries.filter((e) => hasModelIdSuffix(reqLower, e.modelId.toLowerCase(), false));
     if (suffixId.length === 1) return suffixId[0] ?? null;
   }
 

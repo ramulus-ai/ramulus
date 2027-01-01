@@ -278,6 +278,7 @@ export function AgentsPage({
   useExecutorInventory(connected, undefined, effectiveKey);
   const catalog = useActiveExecutorCatalog(selected, !!catalogId && connected, {
     hydrate: catalogOpen,
+    selected: true,
     id: catalogId ?? undefined,
   });
 

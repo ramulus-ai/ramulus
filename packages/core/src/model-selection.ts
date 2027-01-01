@@ -1,6 +1,7 @@
 import type { ExecutorInfo, ModelOption } from "./agent-protocol.ts";
 import { canonicalizeEffort, isCanonicalEffortLevel, splitFastEffortToken } from "./model-effort.ts";
 import { rawExecutorKey } from "./permission-settings.ts";
+import { hasModelIdSuffix } from "./providers.ts";
 
 const POSITIVE_GRADED_RANK: Readonly<Record<string, number>> = {
   minimal: 1,
@@ -11,11 +12,6 @@ const POSITIVE_GRADED_RANK: Readonly<Record<string, number>> = {
   max: 6,
   ultra: 7,
 };
-
-/** A gateway route has its own capabilities and account selection. */
-export function isGatewayGroupModel(id: string): boolean {
-  return /(?:^|[/:])auto\//i.test(id);
-}
 
 /**
  * Resolves a requested model ID against an advertised list of wire model IDs:
@@ -43,20 +39,13 @@ export function matchWireModelId(requested: string, candidates: readonly string[
 
   // A gateway group selects an account route. Matching its unqualified
   // suffix can silently bypass that route or opt a direct model into it.
-  if (isGatewayGroupModel(trimmed)) return null;
   const reqLower = trimmed.toLowerCase();
-  const aliases = unique.filter((c) => !isGatewayGroupModel(c));
-  const ciMatches = aliases.filter((c) => c.toLowerCase() === reqLower);
+  const ciMatches = unique.filter((c) => c.toLowerCase() === reqLower);
   if (ciMatches.length > 0) return ciMatches.length === 1 ? (ciMatches[0] ?? null) : null;
 
-  const suffixMatches = aliases.filter((c) => {
+  const suffixMatches = unique.filter((c) => {
     const candLower = c.toLowerCase();
-    return (
-      candLower.endsWith(`/${reqLower}`) ||
-      candLower.endsWith(`:${reqLower}`) ||
-      reqLower.endsWith(`/${candLower}`) ||
-      reqLower.endsWith(`:${candLower}`)
-    );
+    return hasModelIdSuffix(candLower, reqLower) || hasModelIdSuffix(reqLower, candLower);
   });
   if (suffixMatches.length === 1) return suffixMatches[0] ?? null;
 

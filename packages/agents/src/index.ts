@@ -55,11 +55,13 @@ export type { FakeAdapter, FakeForkOptions, FakeScript, FakeSession, FakeStep, F
 export { createFakeAdapter, fakeText } from "./fake.ts";
 export { AGY_API_KEY_MODE_ENV, agyHome, miniMaxConfigDir, parseAgyDirArgs } from "./internal/acp-discovery.ts";
 export {
+  fetchMagpieCatalog,
   isAnonymousMagpieKey,
   MAGPIE_ACP_BINDING_ENV,
   MAGPIE_ACP_KEY_ENV,
   MAGPIE_ACP_URL_ENV,
   magpieProfileDirectory,
+  readMagpieModelIds,
   verifyLocalMagpieModels,
 } from "./internal/acp-magpie.ts";
 export {

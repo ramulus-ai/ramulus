@@ -464,7 +464,7 @@ export const CompanionComposer = memo(function CompanionComposer({
     }
   };
   const hidden = useTabHidden();
-  const catalog = useActiveExecutorCatalog(activeExec, !hidden && !!onConfigureExec, { hydrate: true });
+  const catalog = useActiveExecutorCatalog(activeExec, !hidden && !!onConfigureExec, { hydrate: true, selected: true });
   const resolvedModel = resolveModel(activeExec, effective.model, effective.effort);
   const currentModelOption = resolvedModel.model ?? undefined;
   const fastActive = modelSupportsFast(activeExec, currentModelOption) && effective.fast;

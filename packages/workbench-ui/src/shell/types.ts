@@ -93,6 +93,8 @@ export interface DestDef {
   SidebarBody?: ComponentType;
   /** Full-destination page with no tab strip. */
   Single?: ComponentType;
+  /** Let a full-destination page use the entire Stage surface without pane chrome. */
+  immersive?: boolean;
   tabs?: TabsDef;
   right?: RightDef;
   /** A restricted resource can supply a narrower inspector while it has focus. */

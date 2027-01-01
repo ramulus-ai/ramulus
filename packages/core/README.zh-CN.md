@@ -423,6 +423,14 @@ GenUI 契约（`genui.ts`、`genui-stream.ts`）定义归属 Host 的内联可�
 
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
 
+## Magpie
+
+`MagpieCatalogRequest` 指定已有网关的凭据与版本。`MagpieCatalog` 最多包含 512 个原始路由 ID 及对应的推理档位。匹配提供商别名时保留完整的 `auto/` 和 `group/` 路由。
+
+Magpie 契约定义了 Host 状态、原生桌面启动，以及内嵌 Web 会话和请求的传输格式。状态中的网关地址只保留回环源地址。直连接受远程 HTTP(S) 源地址及可选的 `/v1`，密钥单独提供。账号选择器和原生适配器共用本机 Magpie 地址及匿名密钥判断。状态投影不包含同步密钥或存储位置。原生页面的 Web 数据按敏感内容处理。
+
+Host 和原生适配器通过 `hasModelIdSuffix` 匹配模型别名。路由组外层可以有供应商前缀。即使目录中存在同名模型，匹配时也要保留完整的 `auto/…` 或 `group/…` 路由。
+
 ## 视频工作室
 
 `capabilities.markerReview` 表示支持带版本的操作者请求 `reviewMarkers`。请求只接受工程标识、已保存版本和可选的 `acknowledgeMissingAudio: true`。`studioMarkerIssue` 和 `studioMarkerNeedsConfirmation` 让导出预检与 Host 对待复核状态和音轨缺失采用相同规则。仅 Host 读取原始麦克风文件。

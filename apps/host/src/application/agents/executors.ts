@@ -872,8 +872,21 @@ export class Executors {
     if (!adapter || !info || this.closed) return;
     const pending = this.singleRefreshes.get(adapter);
     if (pending) return pending;
-    if (!executorCatalogNeedsRefresh(info, this.now()) || this.now() < (this.automaticAfter.get(adapter) ?? 0)) return;
-    this.automaticAfter.set(adapter, this.now() + MINUTE);
+    const now = this.now();
+    if (now < (this.automaticAfter.get(adapter) ?? 0)) return;
+    if (!executorCatalogNeedsRefresh(info, now)) {
+      // A visible selection can recheck a healthy catalog well before its cold-start
+      // cache expires. Bound native launches across windows and leave turns alone.
+      if (
+        !info.capabilities.modelCatalog ||
+        info.auth?.state === "unauthenticated" ||
+        (info.readiness.status !== "ready" && info.readiness.status !== "partial") ||
+        this.hasInteractiveWork() ||
+        now - (this.cache.get(id)?.probedAt ?? -Infinity) < MINUTE
+      )
+        return;
+    }
+    this.automaticAfter.set(adapter, now + MINUTE);
     await this.refreshOne(id, { recover: true });
   }
 

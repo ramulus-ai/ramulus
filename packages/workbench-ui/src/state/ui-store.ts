@@ -88,7 +88,16 @@ import {
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
 
-const RAIL_DESTINATIONS = ["workbench", "computer", "history", "plans", "spec", "library", "plugins"] as const;
+const RAIL_DESTINATIONS = [
+  "workbench",
+  "computer",
+  "history",
+  "plans",
+  "spec",
+  "library",
+  "magpie",
+  "plugins",
+] as const;
 export type RailDest = (typeof RAIL_DESTINATIONS)[number];
 export const DESTS = RAIL_DESTINATIONS.filter((id) => id !== "plugins" || pluginPreview);
 export type DestId = RailDest | "companion";
@@ -1079,6 +1088,11 @@ export interface UiState {
   mobileView: MobileViewMode;
   /** Session-only Hub filter. Opening a linked conversation can change ws without changing this scope. */
   mobileScopeId: string | null;
+  magpieHostKey: string | null;
+  /** Only the visible, authorized Magpie page may expose a desktop launch in the top bar. */
+  magpieDesktopScope: string | null;
+  /** The empty state, top bar and Connections share one pending desktop request. */
+  magpieOpeningScope: string | null;
   /** Session-only: open Settings page id. */
   settings: string | null;
   /** Session-only: optional target `data-setting` anchor to scroll & highlight inside Settings. */
@@ -1912,6 +1926,9 @@ type ExcludedUiKeys =
   | "mobileReturnTab"
   | "mobileView"
   | "mobileScopeId"
+  | "magpieHostKey"
+  | "magpieDesktopScope"
+  | "magpieOpeningScope"
   | "settings"
   | "settingsTarget"
   | "palette"
@@ -2411,6 +2428,9 @@ export function createUiStore(
     mobileReturnTab: null,
     mobileView: initialMobileView(),
     mobileScopeId: null,
+    magpieHostKey: null,
+    magpieDesktopScope: null,
+    magpieOpeningScope: null,
     settings: null,
     settingsTarget: null,
     palette: null,

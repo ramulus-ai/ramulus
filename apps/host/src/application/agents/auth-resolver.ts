@@ -539,7 +539,7 @@ export class AuthResolver {
         const customKeyVar = this.#resolveCustomApiKeyEnvVar?.(target.executor);
         if (
           customKeyVar === undefined &&
-          !isExecutorCompatibleWithProvider(target.executor, cred.provider, cred.kind) &&
+          !isExecutorCompatibleWithProvider(target.executor, cred.provider, cred.kind, cred.baseUrl) &&
           !(cred.provider === "magpie" && cred.kind === "custom_gateway" && ["gemini", "agy"].includes(target.executor))
         ) {
           throw new AgentError("auth_required", "The selected credential does not support this executor.");

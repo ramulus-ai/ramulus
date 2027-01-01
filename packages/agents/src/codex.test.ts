@@ -540,6 +540,14 @@ rl.on("line", (line) => {
     expect(fx.inbound().find((x) => x.method === "turn/settings/update")?.params).toMatchObject({ effort: "medium" });
   });
 
+  it.each(["auto/m", "group/m"])("uses only the limits of the selected gateway route %s", (route) => {
+    const direct = { id: "m", label: "M", isDefault: true, efforts: ["high"], defaultEffort: "high" };
+    const selection = { model: route, effort: "max" };
+    expect(resolveCodexSelection(selection, [direct])).toEqual(selection);
+    const wrapped = { ...direct, id: `magpie/${route}`, efforts: ["high", "xhigh"] };
+    expect(resolveCodexSelection(selection, [direct, wrapped])).toEqual({ model: wrapped.id, effort: "xhigh" });
+  });
+
   it("respects declared effort limits and preserves extended levels when capabilities are unknown", () => {
     const model = { id: "m", label: "M", isDefault: true, efforts: ["high", "xhigh"], defaultEffort: "high" };
     const selection = { model: "m", effort: "max-fast" };

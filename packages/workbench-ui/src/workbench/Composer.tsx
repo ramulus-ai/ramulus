@@ -303,6 +303,7 @@ export interface ComposerProps {
   contextUsage?: Agent["lastContextUsage"];
   isolatedProfileName?: string | null;
   accountNotice?: ReactNode;
+  draftAuth?: import("@ramulus/core").AgentAuthOverride | null | undefined;
   accountProfile?: AgentProfile | undefined;
   independentCredential?: boolean;
   reviewCarriedCreate?: (receipt: Receipt) => Promise<boolean>;
@@ -673,7 +674,19 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const openFilePathsKey = useUi(selectOpenFilePaths);
   const executors = useVisibleHostTree((s) => api.host.executorsForWorkspace?.(p.workspaceId) ?? s.executors);
   const execId = p.fixedExecutor ?? p.current?.executor ?? prefs.executor;
-  const exec = executors.find((e) => e.id === execId);
+  const selected = useUi((s) => !p.paneId || api.group?.(s)?.focus === p.paneId);
+  const catalog = useActiveExecutorCatalog(
+    executors.find((e) => e.id === execId),
+    !hidden,
+    {
+      hydrate: true,
+      selected,
+      workspaceId: p.workspaceId,
+      agentId: p.agentId,
+      draftAuth: p.draftAuth,
+    },
+  );
+  const exec = catalog.exec ?? undefined;
   const gates = composerGates(exec, { running: p.running, accountProfile: p.accountProfile });
   const sendReady =
     gates.send.enabled || (exec?.readiness.status === "needs-login" && p.independentCredential === true);
@@ -852,9 +865,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     undefined,
     exec?.readiness.status === "ready",
   );
-  const catalog = useActiveExecutorCatalog(exec, !hidden, {
-    hydrate: true,
-  });
   useEnsureDeferredSnapshot(!hidden && (trigger?.kind === "/" || /^\s*\//.test(detail)), "library");
 
   // Boost open file tabs and Git changed files in @ completion.
@@ -3611,7 +3621,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             const modelNode = gates.models ? (
               <ModelChip
                 ref={modelChipRef}
+                agentId={p.agentId}
+                draftAuth={p.draftAuth}
                 effortShortcut={effortShortcut.hint}
+                scopedCatalog={!!catalog.refreshAccount}
                 loading={catalog.loading}
                 exec={exec as ExecutorInfo}
                 workspaceId={p.workspaceId}

@@ -2,7 +2,7 @@
 
 import { readComposerMemory } from "../../model/host-composer-memory.ts";
 import "../agents/agent-store.css";
-import { type HostClient, HostRequestError } from "@ramulus/client";
+import { type HostClient, HostRequestError, type HostSourceSummary, type HostState } from "@ramulus/client";
 import {
   type AccountSummary,
   type AgentAuthOverride,
@@ -21,10 +21,12 @@ import {
   type HostCredential,
   type HostCredentialKind,
   type HostCredentialUpdate,
+  isAnonymousMagpieKey,
   isExecutorCompatibleWithProvider,
   PLUGIN_HOME,
   PROVIDER_CATALOG,
   type ProviderCategory,
+  remoteMagpieBaseUrl,
   sameLoginIdentity,
   scopeIdentifier,
   supportsTargetedLogin,
@@ -118,7 +120,7 @@ function isLoopbackUrl(url: string | null | undefined): boolean {
 function isLocalServiceCred(cred: HostCredential): boolean {
   const p = cred.provider.toLowerCase();
   return (
-    p === "magpie" ||
+    (p === "magpie" && (!cred.baseUrl || isLoopbackUrl(cred.baseUrl))) ||
     p === "ollama" ||
     p === "lmstudio" ||
     (cred.kind === "custom_gateway" && isLoopbackUrl(cred.baseUrl))
@@ -139,7 +141,7 @@ function localServiceKindLabel(t: T, kind: DiscoveredLocalService["kind"] | stri
 }
 
 function isExecutorCompatibleWithCredential(execRawId: string, cred: HostCredential): boolean {
-  return isExecutorCompatibleWithProvider(execRawId, cred.provider, cred.kind);
+  return isExecutorCompatibleWithProvider(execRawId, cred.provider, cred.kind, cred.baseUrl);
 }
 
 interface CredentialModelItem {
@@ -190,6 +192,7 @@ interface ProviderPreset {
 }
 
 export interface AddCredentialInitial {
+  remoteMagpie?: boolean;
   provider?: string;
   label?: string;
   baseUrl?: string;
@@ -293,6 +296,7 @@ export function openAddCredentialDialog(
     isRemote?: boolean;
     initial?: AddCredentialInitial;
     onSaved?: (created: HostCredential, models: string[]) => void;
+    target?: { label: string; available: () => boolean };
   } = {},
 ): boolean {
   const client = opts.client ?? api.host.client;
@@ -305,36 +309,42 @@ export function openAddCredentialDialog(
         isRemote={Boolean(opts.isRemote)}
         initial={opts.initial}
         onCreate={async (input, createOpts) => {
+          if (opts.target && !opts.target.available()) throw new Error(t("host.disconnected"));
           const created = await vault.create(input);
-          let verifiedModels: string[] = [];
-          if (!createOpts?.skipVerify) {
-            try {
-              const res = await vault.verify(created.id);
-              if (res.status === "invalid") {
-                if (created.referenceVersion)
-                  await vault.remove(created.id, { referenceVersion: created.referenceVersion }).catch(() => {});
-                throw new Error(t("accounts.vaultVerifyFailedKeepOpen", { message: res.message }));
-              }
-              if (res.models.length > 0) verifiedModels = res.models;
-            } catch (verifyErr) {
-              if (verifyErr instanceof HostRequestError && verifyErr.status === 409)
-                throw new Error(t("accounts.vaultUnconfirmed"));
-              if (
-                verifyErr instanceof Error &&
-                verifyErr.message.includes(t("accounts.vaultVerifyFailedKeepOpen", { message: "" }).slice(0, 6))
-              ) {
-                throw verifyErr;
-              }
-            }
+          const result = createOpts?.skipVerify
+            ? null
+            : await vault.verify(created.id).catch((err: unknown) => {
+                if (err instanceof HostRequestError && err.status === 409)
+                  throw new Error(t("accounts.vaultUnconfirmed"));
+                return null;
+              });
+          if (result?.status === "invalid") {
+            if (created.referenceVersion)
+              await vault.remove(created.id, { referenceVersion: created.referenceVersion }).catch(() => {});
+            throw new Error(
+              opts.initial?.remoteMagpie
+                ? t("accounts.vaultInvalid")
+                : t("accounts.vaultVerifyFailedKeepOpen", { message: result.message }),
+            );
           }
-          api.overlays.toast(t("set.saved"), { kind: "ok" });
-          opts.onSaved?.(created, verifiedModels);
+          const unverified = opts.initial?.remoteMagpie && !result?.ok;
+          api.overlays.toast(t(unverified ? "magpie.savedUnverified" : "set.saved"), {
+            kind: unverified ? "info" : "ok",
+          });
+          opts.onSaved?.(created, result?.models ?? []);
           close();
         }}
         close={close}
       />
     ),
-    { title: t("accounts.vaultWizardTitle"), cls: "wiz", sticky: true },
+    {
+      title:
+        opts.initial?.remoteMagpie && opts.target
+          ? `${t("magpie.direct")} · ${opts.target.label}`
+          : t("accounts.vaultWizardTitle"),
+      cls: "wiz",
+      sticky: true,
+    },
   );
   return true;
 }
@@ -471,14 +481,54 @@ function AccountWorkspaceChoice({
   );
 }
 
-export function AccountsPage({
-  hostKey,
-  setHostKey,
-  onNavigateAgents,
-}: {
+interface AccountsPageProps {
   hostKey: string;
   setHostKey: (key: string) => void;
   onNavigateAgents?: () => void;
+}
+
+export function AccountsPage(props: AccountsPageProps) {
+  const api = useShell();
+  const t = useT();
+  const sources = useHostTree((s) => s.hostSources);
+  const { directory } = api.host;
+  const activeSource = sources?.find((s) => s.key === props.hostKey);
+  const targetClient = directory ? activeSource && directory.clientForHost?.(props.hostKey) : api.host.client;
+  const hostState = useHostTree((s) => (directory ? directory.hostState?.(props.hostKey) : s));
+  // An explicit selection must never fall through to a different Host's Vault.
+  if (!targetClient || !hostState) {
+    return (
+      <PageHead
+        title={t("accounts.title")}
+        lead={t("host.disconnected")}
+        actions={
+          <HostPicker sources={sources} value={props.hostKey} onChange={props.setHostKey} hideWhenSingle={false} />
+        }
+      />
+    );
+  }
+  return (
+    <HostAccounts
+      {...props}
+      key={activeSource?.reference ?? props.hostKey}
+      hostState={hostState}
+      activeSource={activeSource}
+      targetClient={targetClient}
+    />
+  );
+}
+
+function HostAccounts({
+  hostKey: effectiveKey,
+  setHostKey,
+  onNavigateAgents,
+  activeSource,
+  targetClient,
+  hostState,
+}: AccountsPageProps & {
+  hostState: HostState;
+  activeSource: HostSourceSummary | undefined;
+  targetClient: HostClient;
 }) {
   const api = useShell();
   const t = useT();
@@ -486,15 +536,6 @@ export function AccountsPage({
   const sources = useHostTree((s) => s.hostSources);
   const defaultHostKind = useHostTree((s) => s.host?.kind);
   const defaultConnected = useHostTree((s) => s.connection === "live");
-
-  const activeSource = sources?.find((s) => s.key === hostKey) ?? (!hostKey ? sources?.[0] : undefined);
-  const effectiveKey = activeSource?.key ?? (hostKey || "local");
-  const unavailableHost = Boolean(
-    api.host.directory &&
-      effectiveKey !== "local" &&
-      (!activeSource || !api.host.directory.clientForHost?.(effectiveKey)),
-  );
-  const hostState = useHostTree((s) => api.host.directory?.hostState?.(effectiveKey) ?? s);
   const executors = hostState.executors;
   const credentials = hostState.vaultCredentials ?? [];
   const profiles = hostState.agentProfiles ?? [];
@@ -504,15 +545,18 @@ export function AccountsPage({
     () => executors.map((executor) => accountChoiceExecutor(executor, bindings, accountPools)),
     [executors, bindings, accountPools],
   );
-  const connected = !unavailableHost && (activeSource ? activeSource.connection === "live" : defaultConnected);
+  const connected = activeSource ? activeSource.connection === "live" : defaultConnected;
   useEnsureExecutorSetup(effectiveKey, connected);
   const hostKind = activeSource ? (activeSource.local ? "local" : "remote") : defaultHostKind;
   const local = activeSource?.local ?? (effectiveKey === "local" && hostKind === "local");
-  const targetClient = api.host.directory?.clientForHost?.(effectiveKey) ?? api.host.client;
   const webStepUp = useWebStepUpStatus(targetClient, api.platform.kind, connected && local);
-  const canAuth =
-    !unavailableHost &&
-    canManageAgentAuth(api.platform.kind, hostKind, targetClient.baseUrl, activeSource, webStepUp.elevated);
+  const canAuth = canManageAgentAuth(
+    api.platform.kind,
+    hostKind,
+    targetClient.baseUrl,
+    activeSource,
+    webStepUp.elevated,
+  );
   const showWebStepUpBanner =
     api.platform.kind === "web" &&
     local &&
@@ -529,7 +573,7 @@ export function AccountsPage({
   const forceQuotaRefresh = useRef<string | null>(null);
   const quotas = useHostResource(
     api.host,
-    !unavailableHost && getQuotas && canReadQuotas ? quotaResource.key : null,
+    getQuotas && canReadQuotas ? quotaResource.key : null,
     async (signal) => {
       if (!getQuotas) return null;
       try {
@@ -563,11 +607,7 @@ export function AccountsPage({
         : null
       : "local";
   const offlineReadings =
-    !connected &&
-    !unavailableHost &&
-    canReadQuotas &&
-    audience &&
-    hostState.offlineAccountReadings?.audience === audience
+    !connected && canReadQuotas && audience && hostState.offlineAccountReadings?.audience === audience
       ? hostState.offlineAccountReadings.rows
       : undefined;
 
@@ -1089,7 +1129,7 @@ export function AccountsPage({
         current,
         (state.agentProfiles ?? []).filter((item) => item.executor === raw && !item.importRecovery),
         (state.vaultCredentials ?? []).filter((item) =>
-          isExecutorCompatibleWithProvider(raw, item.provider, item.kind),
+          isExecutorCompatibleWithProvider(raw, item.provider, item.kind, item.baseUrl),
         ),
         [],
       );
@@ -2737,7 +2777,7 @@ export function AccountsPage({
               now={Date.now()}
               showAll
               actions={{
-                local: local && !unavailableHost,
+                local,
                 recheck: connected && canReadQuotas && getQuotas ? recheckQuotas : undefined,
                 upstream,
                 refreshing: quotas.loading || quotas.refreshing,
@@ -2759,120 +2799,112 @@ export function AccountsPage({
 
       {showWebStepUpBanner ? <StepUpInlinePanel client={targetClient} onUnlocked={() => loadVaultStatus()} /> : null}
 
-      {unavailableHost ? (
-        <div role="status" className="notice">
-          {t("host.disconnected")}
-        </div>
-      ) : (
-        <>
-          {canAuth && connected && targetClient.agentAuth?.confirmLogin && (
-            <LoginActionNotices key={quotaResource.key} api={api} client={targetClient} />
-          )}
-          {canAuth && vaultBlocked ? (
-            <section
-              className="acct-service-banner acct-vault-recovery"
-              aria-label={t("accounts.vaultProtected")}
-              aria-busy={checkingVault}
-            >
-              <div className="acct-vault-actions">
-                <div className="acct-service-copy" role="status">
-                  <b className="acct-service-title">
-                    <Icon name="shield" cls="sm" />
-                    {checkingVault ? t("accounts.vaultChecking") : t("accounts.vaultProtected")}
-                  </b>
-                  <p>{t("accounts.vaultProtectedHint")}</p>
-                </div>
-                <div className="acct-vault-choices">
-                  {credentials.length > 0 ? (
-                    <button
-                      type="button"
-                      className="btn xs"
-                      aria-expanded={showAffected}
-                      onClick={() => setShowAffected((v) => !v)}
-                    >
-                      {t("accounts.vaultAffected")}
-                      <Icon name={showAffected ? "down" : "chev"} cls="xs" />
-                    </button>
-                  ) : null}
-                  <button
-                    type="button"
-                    className="btn xs primary"
-                    disabled={!connected || checkingVault}
-                    onClick={() => void recoverVault("recheck")}
-                  >
-                    {t("accounts.vaultRecheck")}
-                  </button>
-                  {vaultStatus?.canRestore ? (
-                    <button
-                      type="button"
-                      className="btn xs"
-                      disabled={!connected || checkingVault}
-                      onClick={() => void recoverVault("restore")}
-                    >
-                      {t("accounts.vaultRestore")}
-                    </button>
-                  ) : null}
-                </div>
-              </div>
-              {showAffected ? (
-                <ul>
-                  {credentials.map((c) => (
-                    <li key={c.id}>
-                      {c.label}
-                      {c.usedBy.length
-                        ? " · " +
-                          formatList(
-                            c.usedBy.map((u) => formatUsageRefLabel(u, t, executors)),
-                            locale,
-                          )
-                        : null}
-                    </li>
-                  ))}
-                </ul>
-              ) : null}
-            </section>
-          ) : null}
-          <AccountCenter
-            key={quotaResource.key}
-            offlineReadings={offlineReadings}
-            revealProfile={revealProfile?.scope === quotaResource.key ? revealProfile : null}
-            api={api}
-            workspaceId={chatWorkspaceId}
-            targetClient={targetClient}
-            profiles={profiles}
-            credentials={credentials}
-            executors={choiceExecutors}
-            pools={accountPools}
-            projects={projects}
-            workspaces={workspaces}
-            bindings={bindings}
-            quotas={displayedQuotas}
-            canAuth={canAuth}
-            connected={connected}
-            loading={quotas.loading || quotas.refreshing}
-            error={quotas.error}
-            onRefresh={recheckQuotas}
-            canRefresh={Boolean(getQuotas && canReadQuotas)}
-            probingProfileId={probingProfileId}
-            onProbe={(profile) => probeProfile(profile, !profile.loginUnconfirmed)}
-            onAddProfile={openAddProfileWizard}
-            onAddCredential={() =>
-              vaultBlocked
-                ? api.overlays.toast(t("accounts.vaultProtectedHint"), { kind: "err" })
-                : openAddCredentialWizard()
-            }
-            onChat={startChat}
-          >
-            {renderSections}
-          </AccountCenter>
-          {pluginPreview && !storeBuild && connected && !activeSource?.capabilities && targetClient.plugins ? (
-            <PluginProviders
-              client={targetClient}
-              address={activeSource?.reference ? scopeIdentifier(activeSource.reference, PLUGIN_HOME) : PLUGIN_HOME}
-            />
-          ) : null}
-        </>
+      {canAuth && connected && targetClient.agentAuth?.confirmLogin && (
+        <LoginActionNotices key={quotaResource.key} api={api} client={targetClient} />
       )}
+      {canAuth && vaultBlocked ? (
+        <section
+          className="acct-service-banner acct-vault-recovery"
+          aria-label={t("accounts.vaultProtected")}
+          aria-busy={checkingVault}
+        >
+          <div className="acct-vault-actions">
+            <div className="acct-service-copy" role="status">
+              <b className="acct-service-title">
+                <Icon name="shield" cls="sm" />
+                {checkingVault ? t("accounts.vaultChecking") : t("accounts.vaultProtected")}
+              </b>
+              <p>{t("accounts.vaultProtectedHint")}</p>
+            </div>
+            <div className="acct-vault-choices">
+              {credentials.length > 0 ? (
+                <button
+                  type="button"
+                  className="btn xs"
+                  aria-expanded={showAffected}
+                  onClick={() => setShowAffected((v) => !v)}
+                >
+                  {t("accounts.vaultAffected")}
+                  <Icon name={showAffected ? "down" : "chev"} cls="xs" />
+                </button>
+              ) : null}
+              <button
+                type="button"
+                className="btn xs primary"
+                disabled={!connected || checkingVault}
+                onClick={() => void recoverVault("recheck")}
+              >
+                {t("accounts.vaultRecheck")}
+              </button>
+              {vaultStatus?.canRestore ? (
+                <button
+                  type="button"
+                  className="btn xs"
+                  disabled={!connected || checkingVault}
+                  onClick={() => void recoverVault("restore")}
+                >
+                  {t("accounts.vaultRestore")}
+                </button>
+              ) : null}
+            </div>
+          </div>
+          {showAffected ? (
+            <ul>
+              {credentials.map((c) => (
+                <li key={c.id}>
+                  {c.label}
+                  {c.usedBy.length
+                    ? " · " +
+                      formatList(
+                        c.usedBy.map((u) => formatUsageRefLabel(u, t, executors)),
+                        locale,
+                      )
+                    : null}
+                </li>
+              ))}
+            </ul>
+          ) : null}
+        </section>
+      ) : null}
+      <AccountCenter
+        key={quotaResource.key}
+        offlineReadings={offlineReadings}
+        revealProfile={revealProfile?.scope === quotaResource.key ? revealProfile : null}
+        api={api}
+        workspaceId={chatWorkspaceId}
+        targetClient={targetClient}
+        profiles={profiles}
+        credentials={credentials}
+        executors={choiceExecutors}
+        pools={accountPools}
+        projects={projects}
+        workspaces={workspaces}
+        bindings={bindings}
+        quotas={displayedQuotas}
+        canAuth={canAuth}
+        connected={connected}
+        loading={quotas.loading || quotas.refreshing}
+        error={quotas.error}
+        onRefresh={recheckQuotas}
+        canRefresh={Boolean(getQuotas && canReadQuotas)}
+        probingProfileId={probingProfileId}
+        onProbe={(profile) => probeProfile(profile, !profile.loginUnconfirmed)}
+        onAddProfile={openAddProfileWizard}
+        onAddCredential={() =>
+          vaultBlocked
+            ? api.overlays.toast(t("accounts.vaultProtectedHint"), { kind: "err" })
+            : openAddCredentialWizard()
+        }
+        onChat={startChat}
+      >
+        {renderSections}
+      </AccountCenter>
+      {pluginPreview && !storeBuild && connected && !activeSource?.capabilities && targetClient.plugins ? (
+        <PluginProviders
+          client={targetClient}
+          address={activeSource?.reference ? scopeIdentifier(activeSource.reference, PLUGIN_HOME) : PLUGIN_HOME}
+        />
+      ) : null}
     </div>
   );
 }
@@ -2942,7 +2974,9 @@ function AddCredentialWizardBody({
   const [label, setLabel] = useState(initial?.label ?? selected.label);
   const [secret, setSecret] = useState("");
   const [showSecret, setShowSecret] = useState(false);
-  const [baseUrl, setBaseUrl] = useState(initial?.baseUrl ?? selected.defaultUrl ?? "");
+  const remoteMagpie = initial?.remoteMagpie === true && initial.provider === "magpie";
+  const [baseUrl, setBaseUrl] = useState(remoteMagpie ? "" : (initial?.baseUrl ?? selected.defaultUrl ?? ""));
+  const remoteBase = remoteMagpie ? remoteMagpieBaseUrl(baseUrl) : null;
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [region, setRegion] = useState("");
   const [customHeaders, setCustomHeaders] = useState<Array<{ id: string; key: string; value: string }>>([]);
@@ -2994,10 +3028,14 @@ function AddCredentialWizardBody({
   }, [explicitProvider, gatewayProtocol, isCustomGatewayCard, selected.id]);
 
   const allowsKeyless =
-    Boolean(selected.keylessAllowed) ||
-    (Boolean(baseUrl.trim()) &&
-      (selected.kind === "custom_gateway" || isLoopbackUrl(baseUrl.trim()) || initial?.kind === "custom_gateway"));
-  const canSubmit = Boolean(label.trim() && (secret.trim() || allowsKeyless));
+    !remoteMagpie &&
+    (Boolean(selected.keylessAllowed) ||
+      (Boolean(baseUrl.trim()) &&
+        (selected.kind === "custom_gateway" || isLoopbackUrl(baseUrl.trim()) || initial?.kind === "custom_gateway")));
+  const invalidKey = remoteMagpie && !!secret.trim() && isAnonymousMagpieKey(secret.trim());
+  const canSubmit = Boolean(
+    label.trim() && (secret.trim() || allowsKeyless) && (!remoteMagpie || (remoteBase && !invalidKey)),
+  );
 
   const submit = async (skipVerify = false) => {
     if (busy || !canSubmit) return;
@@ -3016,7 +3054,7 @@ function AddCredentialWizardBody({
           kind: explicitProvider && initial?.kind ? initial.kind : selected.kind,
           provider: effectiveProviderId,
           secrets: { apiKey: secret.trim() || "local" },
-          ...(baseUrl.trim() ? { baseUrl: baseUrl.trim() } : { baseUrl: null }),
+          baseUrl: remoteBase ?? (baseUrl.trim() || null),
           ...(region.trim() ? { region: region.trim() } : {}),
           ...(Object.keys(headerRecord).length > 0 ? { headers: headerRecord } : {}),
         },
@@ -3024,7 +3062,7 @@ function AddCredentialWizardBody({
       );
     } catch (err) {
       setError(formatUserError(err, t));
-      if (!skipVerify) setAllowSkipVerify(true);
+      if (!skipVerify && !remoteMagpie) setAllowSkipVerify(true);
     } finally {
       setBusy(false);
     }
@@ -3042,46 +3080,52 @@ function AddCredentialWizardBody({
     <div className="wiz-shell">
       <WizardStep stepKey="cred">
         <WizardHead
-          title={t("accounts.vaultWizardTitle")}
+          title={t(remoteMagpie ? "magpie.addRemote" : "accounts.vaultWizardTitle")}
           sub={
-            initial?.hint
-              ? initial.hint
-              : isRemote
-                ? `${t("ob.accounts.remoteHint")} · ${t("accounts.vaultSecretNote")}`
-                : t("accounts.vaultSecretNote")
+            remoteMagpie
+              ? t("magpie.directHint")
+              : initial?.hint
+                ? initial.hint
+                : isRemote
+                  ? `${t("ob.accounts.remoteHint")} · ${t("accounts.vaultSecretNote")}`
+                  : t("accounts.vaultSecretNote")
           }
         />
-        <div className="acct-cat-tabs" role="tablist" aria-label={t("accounts.vaultProvider")}>
-          {categories.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              role="tab"
-              aria-selected={category === cat.id}
-              className={`acct-cat-pill${category === cat.id ? " is-active" : ""}`}
-              onClick={() => setCategory(cat.id)}
-            >
-              {cat.label}
-            </button>
-          ))}
-        </div>
-        <WizardOptionGroup mode="radio" layout="grid" label={t("accounts.vaultProvider")}>
-          {visiblePresets.map((p) => (
-            <WizardOptionCard
-              key={p.id}
-              compact
-              leading={
-                <span className="acct-preset-logo">
-                  <ProviderLogo provider={p.id} kind={p.kind} />
-                </span>
-              }
-              title={p.label}
-              description={p.desc}
-              selected={provider === p.id}
-              onSelect={() => selectProvider(p.id)}
-            />
-          ))}
-        </WizardOptionGroup>
+        {!remoteMagpie && (
+          <>
+            <div className="acct-cat-tabs" role="tablist" aria-label={t("accounts.vaultProvider")}>
+              {categories.map((cat) => (
+                <button
+                  key={cat.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={category === cat.id}
+                  className={`acct-cat-pill${category === cat.id ? " is-active" : ""}`}
+                  onClick={() => setCategory(cat.id)}
+                >
+                  {cat.label}
+                </button>
+              ))}
+            </div>
+            <WizardOptionGroup mode="radio" layout="grid" label={t("accounts.vaultProvider")}>
+              {visiblePresets.map((p) => (
+                <WizardOptionCard
+                  key={p.id}
+                  compact
+                  leading={
+                    <span className="acct-preset-logo">
+                      <ProviderLogo provider={p.id} kind={p.kind} />
+                    </span>
+                  }
+                  title={p.label}
+                  description={p.desc}
+                  selected={provider === p.id}
+                  onSelect={() => selectProvider(p.id)}
+                />
+              ))}
+            </WizardOptionGroup>
+          </>
+        )}
         {isCustomGatewayCard ? (
           <div className="field">
             <span className="field-l">{t("accounts.gatewayProtocol")}</span>
@@ -3106,8 +3150,8 @@ function AddCredentialWizardBody({
         </div>
         <div className="field">
           <div className="acct-field-head">
-            <label htmlFor="vault-secret">{t("accounts.vaultSecret")}</label>
-            {selected.apiKeyUrl || selected.billingUrl || selected.docsUrl ? (
+            <label htmlFor="vault-secret">{t(remoteMagpie ? "magpie.secret" : "accounts.vaultSecret")}</label>
+            {!remoteMagpie && (selected.apiKeyUrl || selected.billingUrl || selected.docsUrl) ? (
               <div className="acct-official-links">
                 {selected.apiKeyUrl ? (
                   <button
@@ -3155,7 +3199,13 @@ function AddCredentialWizardBody({
               type={showSecret ? "text" : "password"}
               autoComplete="off"
               className="input mono"
-              placeholder={allowsKeyless ? t("accounts.vaultSecretOptionalLocal") : selected.placeholder}
+              placeholder={
+                remoteMagpie
+                  ? "sk-magpie-key-…"
+                  : allowsKeyless
+                    ? t("accounts.vaultSecretOptionalLocal")
+                    : selected.placeholder
+              }
               value={secret}
               onChange={(e) => {
                 setSecret(e.target.value);
@@ -3185,11 +3235,16 @@ function AddCredentialWizardBody({
           ) : null}
         </div>
         <div className="field">
-          <label htmlFor="vault-baseurl">{t("accounts.vaultBaseUrl")}</label>
+          <label htmlFor="vault-baseurl">{t(remoteMagpie ? "magpie.address" : "accounts.vaultBaseUrl")}</label>
           <input
             id="vault-baseurl"
             className="input mono"
-            placeholder={selected.defaultUrl ?? t("ob.accounts.hostAddressPlaceholder")}
+            placeholder={
+              remoteMagpie
+                ? "https://magpie.example.com"
+                : (selected.defaultUrl ?? t("ob.accounts.hostAddressPlaceholder"))
+            }
+            aria-invalid={remoteMagpie && !!baseUrl.trim() && !remoteBase}
             value={baseUrl}
             onChange={(e) => {
               setBaseUrl(e.target.value);
@@ -3197,78 +3252,95 @@ function AddCredentialWizardBody({
             }}
           />
         </div>
-        <div className="acct-adv-wrap">
-          <button
-            type="button"
-            className="btn xs ghost"
-            aria-expanded={showAdvanced}
-            onClick={() => setShowAdvanced((v) => !v)}
-          >
-            <Icon name={showAdvanced ? "down" : "chev"} cls="xs" />
-            {t("accounts.advancedToggle")}
-          </button>
-          {showAdvanced ? (
-            <div className="acct-adv-body">
-              <div className="field">
-                <label htmlFor="vault-region">{t("accounts.regionLabel")}</label>
-                <input
-                  id="vault-region"
-                  className="input mono"
-                  placeholder={t("accounts.regionPlaceholder")}
-                  value={region}
-                  onChange={(e) => setRegion(e.target.value)}
-                />
-              </div>
-              <div className="field">
-                <div className="acct-field-head">
-                  <span className="field-l">{t("accounts.customHeaders")}</span>
-                  <button
-                    type="button"
-                    className="btn xs"
-                    onClick={() =>
-                      setCustomHeaders((prev) => [...prev, { id: makeCustomHeaderRowId(), key: "", value: "" }])
-                    }
-                  >
-                    <Icon name="plus" cls="xs" />
-                    {t("accounts.addHeader")}
-                  </button>
+        {invalidKey && (
+          <div role="alert" className="notice err">
+            {t("accounts.vaultInvalid")}
+          </div>
+        )}
+        {remoteMagpie && baseUrl.trim() && !remoteBase && (
+          <div role="alert" className="notice err">
+            {t("magpie.invalidAddress")}
+          </div>
+        )}
+        {remoteBase?.startsWith("http:") && (
+          <div role="status" className="notice">
+            {t("magpie.httpWarning")}
+          </div>
+        )}
+        {!remoteMagpie && (
+          <div className="acct-adv-wrap">
+            <button
+              type="button"
+              className="btn xs ghost"
+              aria-expanded={showAdvanced}
+              onClick={() => setShowAdvanced((v) => !v)}
+            >
+              <Icon name={showAdvanced ? "down" : "chev"} cls="xs" />
+              {t("accounts.advancedToggle")}
+            </button>
+            {showAdvanced ? (
+              <div className="acct-adv-body">
+                <div className="field">
+                  <label htmlFor="vault-region">{t("accounts.regionLabel")}</label>
+                  <input
+                    id="vault-region"
+                    className="input mono"
+                    placeholder={t("accounts.regionPlaceholder")}
+                    value={region}
+                    onChange={(e) => setRegion(e.target.value)}
+                  />
                 </div>
-                {customHeaders.map((row) => (
-                  <div className="acct-header-row" key={row.id}>
-                    <input
-                      className="input mono"
-                      placeholder={t("accounts.headerNamePlaceholder")}
-                      value={row.key}
-                      onChange={(e) =>
-                        setCustomHeaders((prev) =>
-                          prev.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r)),
-                        )
-                      }
-                    />
-                    <input
-                      className="input mono"
-                      placeholder={t("accounts.headerValuePlaceholder")}
-                      value={row.value}
-                      onChange={(e) =>
-                        setCustomHeaders((prev) =>
-                          prev.map((r) => (r.id === row.id ? { ...r, value: e.target.value } : r)),
-                        )
-                      }
-                    />
+                <div className="field">
+                  <div className="acct-field-head">
+                    <span className="field-l">{t("accounts.customHeaders")}</span>
                     <button
                       type="button"
-                      className="ibtn xs"
-                      aria-label={t("accounts.removeHeader")}
-                      onClick={() => setCustomHeaders((prev) => prev.filter((r) => r.id !== row.id))}
+                      className="btn xs"
+                      onClick={() =>
+                        setCustomHeaders((prev) => [...prev, { id: makeCustomHeaderRowId(), key: "", value: "" }])
+                      }
                     >
-                      <Icon name="x" cls="xs" />
+                      <Icon name="plus" cls="xs" />
+                      {t("accounts.addHeader")}
                     </button>
                   </div>
-                ))}
+                  {customHeaders.map((row) => (
+                    <div className="acct-header-row" key={row.id}>
+                      <input
+                        className="input mono"
+                        placeholder={t("accounts.headerNamePlaceholder")}
+                        value={row.key}
+                        onChange={(e) =>
+                          setCustomHeaders((prev) =>
+                            prev.map((r) => (r.id === row.id ? { ...r, key: e.target.value } : r)),
+                          )
+                        }
+                      />
+                      <input
+                        className="input mono"
+                        placeholder={t("accounts.headerValuePlaceholder")}
+                        value={row.value}
+                        onChange={(e) =>
+                          setCustomHeaders((prev) =>
+                            prev.map((r) => (r.id === row.id ? { ...r, value: e.target.value } : r)),
+                          )
+                        }
+                      />
+                      <button
+                        type="button"
+                        className="ibtn xs"
+                        aria-label={t("accounts.removeHeader")}
+                        onClick={() => setCustomHeaders((prev) => prev.filter((r) => r.id !== row.id))}
+                      >
+                        <Icon name="x" cls="xs" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
-            </div>
-          ) : null}
-        </div>
+            ) : null}
+          </div>
+        )}
         {error ? (
           <div className="notice err" role="alert">
             <Icon name="info" cls="sm" />
@@ -3286,7 +3358,7 @@ function AddCredentialWizardBody({
       <WizardFooter
         onCancel={close}
         primaryType="button"
-        primaryLabel={t("common.save")}
+        primaryLabel={t(remoteMagpie ? "accounts.vaultSaveAndVerify" : "common.save")}
         primaryDisabled={busy || !canSubmit}
         onPrimary={() => void submit(false)}
       />

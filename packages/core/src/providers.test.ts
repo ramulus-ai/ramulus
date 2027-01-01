@@ -3,6 +3,7 @@ import {
   detectProviderFromApiKey,
   getProviderCatalogEntry,
   getProviderLinks,
+  hasModelIdSuffix,
   isExecutorCompatibleWithProvider,
   PROVIDER_CATALOG,
   resolveProviderBaseUrl,
@@ -10,6 +11,15 @@ import {
 } from "./providers.ts";
 
 describe("PROVIDER_CATALOG and helpers", () => {
+  it("can remove provider wrappers without dropping a Magpie routing group", () => {
+    expect(hasModelIdSuffix("custom:codex/demo", "codex/demo")).toBe(true);
+    expect(hasModelIdSuffix("custom:codex/demo", "codex/demo", false)).toBe(false);
+    expect(hasModelIdSuffix("magpie/auto/demo", "auto/demo")).toBe(true);
+    expect(hasModelIdSuffix("magpie/auto/demo", "demo")).toBe(false);
+    expect(hasModelIdSuffix("custom:group/codex/demo", "codex/demo")).toBe(false);
+    expect(hasModelIdSuffix("group/demo", "demo")).toBe(false);
+  });
+
   it("contains unique IDs and valid https/http official links", () => {
     const keys = new Set<string>();
     for (const entry of PROVIDER_CATALOG) {
@@ -101,6 +111,40 @@ describe("PROVIDER_CATALOG and helpers", () => {
     expect(isExecutorCompatibleWithProvider("codex", "github", "api_key")).toBe(false);
     expect(isExecutorCompatibleWithProvider("opencode", "github", "api_key")).toBe(false);
     expect(isExecutorCompatibleWithProvider("copilot", "openai", "api_key")).toBe(false);
+  });
+
+  it.each(["kilo", "factory-droid", "minimax-code"])("limits %s Magpie bindings to local gateways", (executor) => {
+    const accepts = (baseUrl?: string | null) =>
+      isExecutorCompatibleWithProvider(executor, "magpie", "custom_gateway", baseUrl);
+
+    expect(isExecutorCompatibleWithProvider(executor, "magpie", "custom_gateway")).toBe(true);
+    expect(accepts(null)).toBe(true);
+    for (const url of ["http://127.0.0.1:3425/v1", "https://localhost:3425", "http://[::1]:3425/v1"]) {
+      expect(accepts(url), url).toBe(true);
+    }
+    for (const url of [
+      "https://remote.magpie.example/v1",
+      "http://localhost.example/v1",
+      "https://user@localhost/v1",
+      "http://localhost/v1?token=test",
+      "http://localhost/v1#fragment",
+      "http://localhost/{env:ROUTE}",
+      "ftp://localhost/v1",
+      "invalid",
+    ]) {
+      expect(accepts(url), url).toBe(false);
+    }
+    expect(isExecutorCompatibleWithProvider(executor, "magpie", "api_key")).toBe(false);
+  });
+
+  it("keeps remote Magpie available to compatible executors and preserves other provider choices", () => {
+    const remote = "https://remote.magpie.example/v1";
+    for (const executor of ["codex", "claude", "opencode", "pi", "goose"]) {
+      expect(isExecutorCompatibleWithProvider(executor, "magpie", "custom_gateway", remote), executor).toBe(true);
+    }
+    expect(isExecutorCompatibleWithProvider("kilo", "openai-compatible", "custom_gateway", remote)).toBe(true);
+    expect(isExecutorCompatibleWithProvider("factory-droid", "factory", "api_key")).toBe(true);
+    expect(isExecutorCompatibleWithProvider("minimax-code", "openai-compatible", "custom_gateway", remote)).toBe(false);
   });
 
   it("exposes official links by canonical ID or alias", () => {

@@ -1829,6 +1829,7 @@ class AcpSession implements AgentSession {
   #defaultEffort: string | null = null;
   #selectedEffort: string | null = null;
   #resumeOnEffortChange = false;
+  #canReloadMagpie = false;
   #supportsImages = false;
   #supportsEmbeddedContext = false;
   #supportsSystemPrompt = false;
@@ -2693,6 +2694,10 @@ class AcpSession implements AgentSession {
       initCaps = caps;
       // OMP 19.8.14 acknowledges thinking changes but reuses the first prompt's effort
       // on the provider request. Only recycle when the same native session can be restored.
+      this.#canReloadMagpie =
+        !this.#config.custom &&
+        Boolean(this.#options.env?.[MAGPIE_ACP_URL_ENV]) &&
+        Boolean(caps.loadSession || caps.sessionCapabilities?.resume);
       this.#resumeOnEffortChange =
         !this.#config.custom &&
         this.executor === "omp" &&
@@ -4225,6 +4230,20 @@ class AcpSession implements AgentSession {
   }
 
   async configureModel(selection: ModelSelection, previous: ModelSelection): Promise<boolean> {
+    // An ACP process reads its isolated profile at startup. Ask the Host to resume
+    // the same session with a fresh profile before sending a newly added route.
+    if (
+      this.#canReloadMagpie &&
+      selection.model &&
+      selection.model !== previous.model &&
+      /^(?:custom:|custom_provider:)?magpie\//.test(selection.model)
+    ) {
+      const option = selectConfig(this.#configOptions, "model");
+      const ids = option
+        ? selectChoices(option).map((c) => c.value)
+        : arr(this.#legacyModels.availableModels).map((m) => str(obj(m).modelId));
+      if (!ids.includes(selection.model)) return false;
+    }
     const resumeForEffort = this.#resumeOnEffortChange && this.#turn > 0 && selection.effort !== previous.effort;
     if (resumeForEffort && selection.effort) return false;
     if (

@@ -48,9 +48,21 @@ Host 分别刷新模型目录和读取单个模型的推理档位。客户端选
 
 ### 连接本机 Magpie 模型目录
 
+Magpie 顶层入口内嵌所选 Host 上的原生 Web 管理界面。临时管理会话与 Agent 访问 `/v1` 的请求相互独立。Web 登录 Cookie 不会用作 Agent 凭据。多机同步配置或共享网关时，使用 Magpie 自带的同步与远程 Magpie 设置。
+
 在“设置 → Agent”中选择 Kilo、Factory Droid 或 MiniMax Code，再选择 Magpie。Host 从自己的回环接口读取 `/v1/models`，禁止跟随重定向。Host 按绑定为 `kilo acp`、`droid exec --output-format acp-daemon` 或 `mcode acp` 生成独立的原生配置。能列出模型仅代表目录可访问。Factory Droid 还需要 Factory 账号，可使用原生登录或选填 Factory API 密钥。Host 在 Vault 中保存该密钥，仅通过 `FACTORY_API_KEY` 传入。Kilo 可通过子进程环境接收单独的网关密钥。MiniMax 和 Droid 需使用无需网关密钥的本机服务。
 
 升级时，已有的 `kilo`、`factory-droid` 或 `minimax-code` 自定义定义优先生效。核对账号和原生会话映射后，移除自定义定义即可恢复内置适配器。新建自定义条目可选用独立的 HOME 与 XDG 路径。上游未提供 SHA-256 的 ACP 二进制渠道不可用，另行声明的其他渠道独立处理。
+
+### 直连远程 Magpie 的凭据
+
+选择 Magpie 路由组时，请保留完整的 `auto/…` 或 `group/…` ID。Host 与原生适配器匹配模型别名时会保留这些字段。模型目录可以在完整路由外层增加供应商前缀。
+
+直接绑定 Magpie 凭据时，Codex 和 Claude Code 的模型选择器使用网关返回的 ID，三种本机 ACP 集成会添加各自的原生提供商前缀。在 Magpie 修改模型或完成原生同步后，打开选择器即可查看，保持打开时也会自动更新。具体路由能否使用仍由相应 CLI 决定。其他适配器、登录配置和账户池继续使用原生模型发现。
+
+将远程 Magpie 的地址和密钥保存为 Host 凭据，设置为 `provider: "magpie"` 和 `kind: "custom_gateway"`。Host 的 `AuthResolver` 从 `SecretVault` 读取密钥，并按兼容执行器的要求设置启动环境变量。Codex、OpenCode 和 Pi 接收 `OPENAI_BASE_URL` 和 `OPENAI_API_KEY`。Goose 还接收 `OPENAI_HOST`，默认使用 `GOOSE_PROVIDER=openai`。Claude Code 接收 `ANTHROPIC_API_KEY` 和去掉末尾 `/v1` 的 `ANTHROPIC_BASE_URL`。
+
+内置的 Kilo、Factory Droid 和 MiniMax Code 只能通过回环地址连接 Magpie。工作台会为这三种适配器过滤掉远程 Magpie 凭据。Host 在登录时检查地址，适配器在读取模型目录或创建档案前再次检查，已有绑定也要经过检查。Magpie 自行管理 Sync 数据。探测 Magpie 模型目录时排除网关密钥、Sync 口令、存储凭据和私有同步文件。
 
 权限、提问、计划、上下文压缩、多模态附件、原生会话与子 Agent 均使用各 Agent 的原生机制。[原生能力](native-capabilities.md)
 
