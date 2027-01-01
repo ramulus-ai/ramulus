@@ -11737,7 +11737,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "companion.cfg.manageConnectors": "Gerenciar conectores",
   "companion.cfg.composioConnectedApps":
     "{count, plural, one {# app vinculado} other {# apps vinculados}} via Composio",
-  "companion.cfg.composioDisconnected": "Conecte aplicativos como e-mail e agenda.",
+  "companion.cfg.composioDisconnected": "Conecte-se a mais de 100 serviços MCP",
   "companion.access.change": "Alterar acesso",
   "companion.cfg.addCapabilities": "Adicionar funções",
   "companion.cfg.browseSkills": "Explorar habilidades",

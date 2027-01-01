@@ -329,21 +329,8 @@
   transition: background var(--motion-feedback) var(--ease-standard);
 }
 
-.companion-capability-row > span {
-  display: grid;
+.companion-capability-row > .companion-composio-copy {
   flex: 1;
-  min-width: 0;
-  gap: 3px;
-  overflow-wrap: anywhere;
-}
-
-.companion-capability-row b {
-  font-size: var(--text-nav);
-  color: var(--text);
-}
-
-.companion-capability-row > .i:first-child {
-  color: var(--brand-accent);
 }
 
 @media (hover: hover) and (pointer: fine) {

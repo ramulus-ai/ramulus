@@ -78,6 +78,7 @@ Most JavaScript dependencies in the pnpm workspace use permissive licenses (`MIT
 
 ## File icons and integration artwork
 
+- **[Composio](https://brand.composio.dev/logo)** — The Workbench uses the paths from the [Composio logomark](https://brand.composio.dev/logos/Logomark-Black.svg) with `currentColor` for light and dark themes.
 - **[Material Icon Theme](https://github.com/material-extensions/vscode-material-icon-theme)** — MIT License, Copyright (c) 2025 Material Extensions. The 48 SVGs in `design/assets/file-icons/` and their Workbench copies correspond to the same filenames under `icons/` in [material-icon-theme 5.41.0](https://www.npmjs.com/package/material-icon-theme/v/5.41.0), with accessibility attributes added to each SVG root.
 - **[Lobe Icons](https://github.com/lobehub/lobe-icons)** — MIT License, Copyright (c) 2023 LobeHub. Agent and provider SVGs match artwork or paths in [@lobehub/icons-static-svg 1.107.0](https://www.npmjs.com/package/@lobehub/icons-static-svg/v/1.107.0) and [1.80.0](https://www.npmjs.com/package/@lobehub/icons-static-svg/v/1.80.0) for Qwen. The Codex artwork uses the foreground path only. Both Claude copies match `claude-color.svg` after normalizing the SVG root and title.
 - **[ACP Registry contributors](https://github.com/agentclientprotocol/registry/tree/04610330fb6ad51d21f1ada2366ba0ef7bc9f9c7)** — the registry is published under the [Apache License 2.0](LICENSE). Matching Agent icons have changes to dimensions, titles, character encoding or formatting.

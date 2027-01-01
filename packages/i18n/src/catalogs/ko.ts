@@ -11414,7 +11414,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "companion.cfg.capabilities": "연결된 앱 및 기능",
   "companion.cfg.manageConnectors": "커넥터 관리",
   "companion.cfg.composioConnectedApps": "Composio를 통해 {count}개 앱 연결됨",
-  "companion.cfg.composioDisconnected": "메일, 캘린더 등의 앱을 연결하세요.",
+  "companion.cfg.composioDisconnected": "100개 이상의 MCP 서비스에 연결",
   "companion.access.change": "권한 변경",
   "companion.cfg.addCapabilities": "기능 추가",
   "companion.cfg.browseSkills": "스킬 찾아보기",
