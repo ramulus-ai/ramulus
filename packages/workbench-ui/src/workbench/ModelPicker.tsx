@@ -52,11 +52,11 @@ export { effortLabel, modelDisplayName } from "./model/picker-labels.ts";
 
 import { useActiveExecutorCatalog } from "./use-executor-catalog.ts";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
-import { useMagpieBinding, useMagpieModels } from "./use-magpie-models.ts";
 import { useModelEffortOptions } from "./use-model-effort-options.ts";
 import { usePickerSearch } from "./use-picker-search.ts";
 
 export interface ModelChipProps {
+  scopedCatalog?: boolean;
   agentId?: string | undefined;
   draftAuth?: AgentAuthOverride | null | undefined;
   exec: ExecutorInfo;
@@ -160,7 +160,6 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
   const t = useT();
   const btnRef = useRef<HTMLButtonElement>(null);
   const { modelId, effort, fast, pinnedDefault, draftAuth, agentId } = p;
-  const { credential } = useMagpieBinding(p.exec, p.workspaceId, agentId, draftAuth);
   const latestOnPickRef = useRef(p.onPick);
   latestOnPickRef.current = p.onPick;
   const menu = useRef<{
@@ -185,7 +184,7 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
   // display name, never stale capabilities or another selection's settings.
   const lastName = useRef<{ workspace: string; executor: string; id: string | null; label: string } | null>(null);
   const previous = lastName.current;
-  const confirmed = m ? modelDisplayName(m, null, "") : credential ? p.modelId : null;
+  const confirmed = m ? modelDisplayName(m, null, "") : p.scopedCatalog ? p.modelId : null;
   const sameSelection =
     previous?.workspace === p.workspaceId && previous.executor === p.exec.id && previous.id === p.modelId;
   useLayoutEffect(() => {
@@ -300,15 +299,20 @@ function ModelPopover(props: ModelPopoverProps) {
     (s) => (host.executorsForWorkspace?.(p.workspaceId) ?? s.executors).find((e) => e.id === p.exec.id) ?? null,
     null,
   );
-  const magpie = useMagpieModels(liveExec ?? p.exec, p.workspaceId, p.agentId, p.draftAuth);
-  const exec = magpie.exec;
+  const catalog = useActiveExecutorCatalog(liveExec, true, {
+    hydrate: true,
+    menu: true,
+    workspaceId: p.workspaceId,
+    agentId: p.agentId,
+    draftAuth: p.draftAuth,
+  });
+  const exec = catalog.exec ?? p.exec;
   const fallback = exec.readiness.catalogFallback;
   const notice = catalogStatus(fallback, t, useLocale());
   const reload = useReloadFeedback(exec.id);
-  const catalog = useActiveExecutorCatalog(liveExec, true, { hydrate: true, menu: true });
-  const refreshing = reload.phase === "spinning" || catalog.loading || magpie.loading;
+  const refreshing = reload.phase === "spinning" || catalog.loading;
   const [manualFailed, setRefreshFailed] = useState(false);
-  const refreshFailed = manualFailed || catalog.failed || magpie.failed;
+  const refreshFailed = manualFailed || catalog.failed;
   const status = exec.readiness.status;
   const blocked =
     status === "needs-login"
@@ -326,7 +330,7 @@ function ModelPopover(props: ModelPopoverProps) {
   const refreshModels = () => {
     setRefreshFailed(false);
     void reload.run(async () => {
-      if (magpie.enabled) return magpie.refresh();
+      if (catalog.refreshAccount) return catalog.refreshAccount();
       const updated = await host.refreshExecutorModels?.(exec.id).catch(() => null);
       const ok =
         !updated?.readiness.catalogFallback &&

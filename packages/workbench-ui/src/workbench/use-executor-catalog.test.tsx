@@ -4,7 +4,8 @@ import { act, cleanup, renderHook } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
-import { magpieBinding, useMagpieModels, withMagpieModels } from "./use-magpie-models.ts";
+import { magpieBinding, withMagpieModels } from "./use-account-catalog.ts";
+import { useActiveExecutorCatalog } from "./use-executor-catalog.ts";
 
 afterEach(() => {
   cleanup();
@@ -13,7 +14,8 @@ afterEach(() => {
 
 const exec = {
   id: "codex",
-  readiness: { models: [{ id: "demo", label: "Direct", efforts: ["high"], isDefault: true }] },
+  capabilities: { modelCatalog: true },
+  readiness: { status: "ready", models: [{ id: "demo", label: "Direct", efforts: ["high"], isDefault: true }] },
 } as ExecutorInfo;
 const route = (id: string) => [{ id, efforts: ["low"] }];
 const binding = (credentialId: string) => ({ kind: "host_credential" as const, credentialId });
@@ -32,7 +34,55 @@ const state = {
   executorBindings: [{ executor: "codex", scope: { kind: "project", projectId: "pr" }, target: binding("default") }],
 } as unknown as HostState;
 
-describe("Magpie picker", () => {
+describe("Foreground executor catalog", () => {
+  it("refreshes only the visible selection on activation, focus, reconnect and while idle", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(fixture);
+    let online = true;
+    const refreshExecutorModels = vi.fn(async () => exec);
+    const live = {
+      ...store,
+      refreshExecutorModels,
+      getState: () => ({ ...state, connection: online ? ("live" as const) : ("reconnecting" as const) }),
+    };
+    vi.useFakeTimers();
+    try {
+      const hook = renderHook(({ selected, visible }) => useActiveExecutorCatalog(exec, visible, { selected }), {
+        initialProps: { selected: false, visible: true },
+        wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
+      });
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(refreshExecutorModels).not.toHaveBeenCalled();
+      const show = async (visible = true, selected = true) => {
+        hook.rerender({ visible, selected });
+        await act(() => vi.advanceTimersByTimeAsync(0));
+      };
+      await show();
+      expect(refreshExecutorModels).toHaveBeenCalledWith("codex", undefined, "auto");
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(2);
+      await act(async () => {
+        window.dispatchEvent(new Event("focus"));
+      });
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(3);
+      online = false;
+      await show();
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(3);
+      online = true;
+      await show();
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(4);
+      await show(false);
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      window.dispatchEvent(new Event("focus"));
+      expect(refreshExecutorModels).toHaveBeenCalledTimes(4);
+      hook.unmount();
+    } finally {
+      store.dispose?.();
+      fixture.dispose();
+    }
+  });
+
   it("follows the actual account and excludes retired, unavailable and unrelated bindings", () => {
     expect(magpieBinding(state, "codex", "ws")?.id).toBe("default");
     expect(magpieBinding(state, "codex", "ws", "chat")?.id).toBe("fixed");
@@ -71,24 +121,36 @@ describe("Magpie picker", () => {
     const live = { ...store, client: { ...fixture, magpie: { status: vi.fn(), models } }, getState: () => state };
     vi.useFakeTimers();
     try {
-      const hook = renderHook(() => useMagpieModels(exec, "ws", "chat"), {
-        wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
-      });
+      const hook = renderHook(
+        () => useActiveExecutorCatalog(exec, true, { workspaceId: "ws", agentId: "chat", menu: true }),
+        {
+          wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
+        },
+      );
       await act(async () => vi.advanceTimersByTimeAsync(0));
       expect(models).toHaveBeenCalledWith({ credentialId: "fixed", revision: "one" }, expect.any(AbortSignal));
-      expect(hook.result.current.exec.readiness.models[0]?.id).toBe("auto/demo");
-      await act(async () => vi.advanceTimersByTimeAsync(5_000));
+      expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("auto/demo");
+      await act(async () => vi.advanceTimersByTimeAsync(10_000));
       expect(hook.result.current.failed).toBe(true);
-      expect(hook.result.current.exec.readiness.models[0]?.id).toBe("auto/demo");
+      expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("auto/demo");
       await act(async () => {
         window.dispatchEvent(new Event("focus"));
       });
-      expect(hook.result.current.exec.readiness.models[0]?.id).toBe("group/new");
+      expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("group/new");
       expect(hook.result.current.failed).toBe(false);
+      models.mockRejectedValueOnce(Object.assign(new Error("revoked"), { status: 403 }));
+      await act(() => vi.advanceTimersByTimeAsync(10_000));
+      expect(hook.result.current.failed).toBe(true);
+      expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("demo");
+      await act(async () => {
+        await hook.result.current.refreshAccount?.();
+      });
+      expect(hook.result.current.failed).toBe(false);
+      expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("group/new");
       hook.unmount();
       await vi.advanceTimersByTimeAsync(60_000);
       window.dispatchEvent(new Event("focus"));
-      expect(models).toHaveBeenCalledTimes(3);
+      expect(models).toHaveBeenCalledTimes(5);
     } finally {
       store.dispose?.();
       fixture.dispose();
@@ -98,17 +160,24 @@ describe("Magpie picker", () => {
   it("discards a late gateway response when a draft switches accounts", async () => {
     const fixture = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(fixture);
-    const old = Promise.withResolvers<MagpieCatalog>();
-    const models = vi.fn(async () => route("new")).mockReturnValueOnce(old.promise);
+    let finish!: (routes: MagpieCatalog) => void;
+    const old = new Promise<MagpieCatalog>((resolve) => {
+      finish = resolve;
+    });
+    const models = vi.fn(async () => route("new")).mockReturnValueOnce(old);
     const live = { ...store, client: { ...fixture, magpie: { status: vi.fn(), models } }, getState: () => state };
     try {
-      const hook = renderHook((id: string) => useMagpieModels(exec, "ws", undefined, binding(id)), {
-        initialProps: "fixed",
-        wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
-      });
+      const hook = renderHook(
+        (id: string) =>
+          useActiveExecutorCatalog(exec, true, { workspaceId: "ws", draftAuth: binding(id), selected: true }),
+        {
+          initialProps: "fixed",
+          wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
+        },
+      );
       await act(async () => hook.rerender("default"));
-      await act(async () => old.resolve(route("retired")));
-      expect(hook.result.current.exec.readiness.models[0]?.id).toBe("new");
+      await act(async () => finish(route("retired")));
+      expect(hook.result.current.exec?.readiness.models[0]?.id).toBe("new");
       expect(models).toHaveBeenCalledTimes(2);
       hook.unmount();
     } finally {

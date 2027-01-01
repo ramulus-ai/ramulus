@@ -2,6 +2,7 @@ import type { HostClient } from "@ramulus/client";
 import { type ExecutorInfo, executorCatalogNeedsRefresh } from "@ramulus/core";
 import { useEffect, useReducer, useState } from "react";
 import { useOptionalHostStore, useOptionalHostTree } from "../host.tsx";
+import { type CatalogSelection, useAccountCatalog } from "./use-account-catalog.ts";
 import { useStreamHidden } from "./use-now.ts";
 
 function useVisibleHost(enabled: boolean, executor?: string, hostKey?: string) {
@@ -53,55 +54,101 @@ export function useExecutorInventory(enabled: boolean, executor?: string, hostKe
 export function useActiveExecutorCatalog(
   exec: ExecutorInfo | null | undefined,
   enabled: boolean,
-  options: { hydrate?: boolean; menu?: boolean; id?: string | undefined } = {},
+  options: CatalogSelection & { hydrate?: boolean; selected?: boolean; menu?: boolean; id?: string | undefined } = {},
 ) {
   const id = options.id ?? exec?.id;
-  const { store, connected, active: visible } = useVisibleHost(enabled && !!exec, id);
+  const { store, key, connected, active: visible } = useVisibleHost(enabled && !!exec, id);
   // An explicit open is user input even when the embedding shell reports the page as hidden.
   const active = options.menu ? connected : visible;
+  const account = useAccountCatalog(exec, key, options);
+  const read = account.read;
+  const selected = !!(visible && (options.selected || options.menu));
+  const proactive =
+    selected &&
+    (!!read ||
+      (!!exec?.capabilities.modelCatalog &&
+        exec.auth?.state !== "unauthenticated" &&
+        (exec.readiness.status === "ready" || exec.readiness.status === "partial")));
+  const interval = options.menu ? 10_000 : 60_000;
   const [phase, setPhase] = useState<"idle" | "loading" | "failed">("idle");
   const [, checkExpiry] = useReducer((tick: number) => tick + 1, 0);
   const now = Date.now();
-  const refresh = !!exec && executorCatalogNeedsRefresh(exec, now);
+  const refresh = !read && !!exec && executorCatalogNeedsRefresh(exec, now);
   // A quiet, visible composer may stay mounted through the entire reuse window.
   // Wake it once at expiry without polling inactive Agents or starting a full sweep.
   const deadline =
-    visible && !refresh && (exec?.readiness.catalogExpiresAt ?? 0) > now ? exec?.readiness.catalogExpiresAt : undefined;
+    visible && !read && !refresh && (exec?.readiness.catalogExpiresAt ?? 0) > now
+      ? exec?.readiness.catalogExpiresAt
+      : undefined;
   useEffect(() => {
     if (deadline === undefined) return;
     const timer = setTimeout(checkExpiry, Math.max(0, deadline - Date.now()));
     return () => clearTimeout(timer);
   }, [deadline]);
   const revision =
-    options.hydrate && exec?.readiness.modelsOmitted ? (exec.readiness.modelRevision ?? "pending") : undefined;
+    !read && options.hydrate && exec?.readiness.modelsOmitted ? (exec.readiness.modelRevision ?? "pending") : undefined;
   useEffect(() => {
-    if (!active || !store || !id || (!refresh && !revision)) {
+    if (!active || !store || !id || (!proactive && !refresh && !revision)) {
       setPhase("idle");
       return;
     }
-    let stopped = false;
-    let retry: ReturnType<typeof setTimeout> | undefined;
-    const load = async (allowRetry: boolean) => {
-      setPhase("loading");
+    const abort = new AbortController();
+    let pending = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const load = async (initial = false) => {
+      if (pending) return;
+      pending = true;
+      clearTimeout(timer);
+      if (initial) setPhase("loading");
+      let delay: number | undefined = proactive ? interval : undefined;
       try {
-        // Hydrate the last confirmed list while a slower native recheck runs.
-        await Promise.all([
-          revision ? store.ensureExecutorModels?.(id) : undefined,
-          refresh ? store.refreshExecutorModels?.(id, undefined, "auto") : undefined,
-        ]);
-        if (!stopped) setPhase("idle");
+        // One visible selection, one clock. Keep account results scoped and let
+        // the SDK join reads, including an overlapping composer and picker.
+        if (read) await read(abort.signal);
+        else
+          await Promise.all([
+            revision ? store.ensureExecutorModels?.(id) : undefined,
+            proactive || refresh ? store.refreshExecutorModels?.(id, undefined, "auto") : undefined,
+          ]);
+        if (!abort.signal.aborted) setPhase("idle");
       } catch {
-        if (stopped) return;
+        if (abort.signal.aborted) return;
         setPhase("failed");
-        // Only transport failures are retried here. Native failures belong to the Host.
-        if (allowRetry) retry = setTimeout(() => void load(false), 5_000);
+        if (initial) delay = 5_000;
+      } finally {
+        pending = false;
+        if (!abort.signal.aborted && delay !== undefined) timer = setTimeout(() => void load(), delay);
       }
     };
+    const resume = () => void load();
     void load(true);
+    if (proactive) {
+      window.addEventListener("focus", resume);
+      window.addEventListener("online", resume);
+    }
     return () => {
-      stopped = true;
-      clearTimeout(retry);
+      abort.abort();
+      clearTimeout(timer);
+      window.removeEventListener("focus", resume);
+      window.removeEventListener("online", resume);
     };
-  }, [active, store, id, refresh, revision]);
-  return { active, loading: active && phase === "loading", failed: active && phase === "failed" };
+  }, [active, store, id, refresh, revision, proactive, read, interval]);
+  return {
+    active,
+    exec: account.exec,
+    refreshAccount:
+      read &&
+      (async () => {
+        try {
+          await read();
+          setPhase("idle");
+          return true;
+        } catch {
+          setPhase("failed");
+          return false;
+        }
+      }),
+    loading: active && ((account.pending && phase !== "failed") || phase === "loading"),
+    failed: active && phase === "failed",
+  };
 }

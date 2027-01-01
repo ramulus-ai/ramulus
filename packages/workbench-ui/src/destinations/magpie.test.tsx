@@ -83,7 +83,7 @@ function mount(hidden = false, embed = false, initial: MagpieObservation["state"
     models: [],
     checkedAt: 0,
   }));
-  const remove = vi.fn();
+  const remove = vi.fn(async () => {});
   const open = vi.fn(async () => ({ state: "requested" as const, guide: null }));
   const officeCreate = vi.fn();
   const vault = { create, verify, remove } as unknown as VaultClient;

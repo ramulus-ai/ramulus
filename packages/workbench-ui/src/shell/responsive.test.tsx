@@ -689,7 +689,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.click(screen.getByRole("button", { name: "切换页面" }));
       const destinations = Array.from(document.querySelectorAll(".dest-menu .dest-mi"));
       const plugins = screen.getByRole("menuitem", { name: "插件" });
-      expect(destinations.at(-2)).toBe(screen.getByRole("menuitem", { name: /^Library/ }));
+      expect(destinations.at(-3)).toBe(screen.getByRole("menuitem", { name: /^Library/ }));
+      expect(destinations.at(-2)).toBe(screen.getByRole("menuitem", { name: /^Magpie/ }));
       expect(destinations.at(-1)).toBe(plugins);
       fireEvent.click(plugins);
       await waitFor(() =>
