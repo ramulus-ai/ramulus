@@ -12,7 +12,7 @@ function message(text: string, streaming: boolean, hidden = false) {
   return (
     <I18nProvider i18n={i18n}>
       <TabVisibilityContext.Provider value={hidden}>
-        <Markdown text={text} streaming={streaming} />
+        <Markdown text={text} streaming={streaming} renderVisualizations />
       </TabVisibilityContext.Provider>
     </I18nProvider>
   );
@@ -44,6 +44,39 @@ it("retains task state across streaming and completion without allowing form con
     expect(view.container.querySelector("input")).toBeNull();
     expect(view.container.querySelectorAll("li")).toHaveLength(3);
   }
+});
+
+describe("Codex web citations", () => {
+  const citation = "\uE200cite\uE202turn123456view2\uE202turn789view0\uE202turn789view1\uE201";
+
+  it("keeps even a split citation out of the reply and the reopened conversation", () => {
+    const intro = "| Platform | Login |\n| --- | --- |\n| Codex | Default |\n\n登录方式。";
+    const view = render(message(intro, true));
+    const table = view.container.querySelector("table");
+    expect(table).not.toBeNull();
+    const initial = view.container.textContent;
+    expect(initial).toContain("登录方式。");
+    for (let end = 1; end <= citation.length; end++) {
+      view.rerender(message(intro + citation.slice(0, end), true));
+      expect(view.container.textContent).toBe(initial);
+    }
+    const done = `${intro}${citation}\n\n**Next** [guide](https://example.org/guide)${citation}`;
+    view.rerender(message(done, false));
+    expect(view.container.querySelector("table")).toBe(table);
+    const fresh = render(message(done, false));
+    for (const { container } of [view, fresh]) {
+      expect(container.textContent).toBe(`${initial}Next guide\n`);
+      expect(container.querySelector("a")?.getAttribute("href")).toBe("https://example.org/guide");
+    }
+  });
+
+  it("preserves literal source examples and keeps ordinary identifiers visible", () => {
+    const text = `cite turn3search7 \`${citation}\`\n\n~~~text\n${citation}\n~~~\n\nLast${citation}`;
+    const { container } = render(message(text, false));
+    expect(container.textContent).toContain("cite turn3search7");
+    expect(container.textContent?.split(citation)).toHaveLength(3);
+    expect(container.textContent?.trim()).toMatch(/Last$/);
+  });
 });
 
 describe("streamed Markdown protocol envelopes", () => {

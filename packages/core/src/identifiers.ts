@@ -1600,7 +1600,53 @@ export function extractProtocolEnvelopes(src: string): ProtocolEnvelopeSegment[]
 export type RamulusDegradeMode = "plain" | "speech" | "preview" | "rich-markdown";
 
 const CODEX_VIS_PREFIX = "\uE200visualize\uE202";
-const CODEX_PUA_BLOCK_RE = /\uE200[^\uE201]*\uE201/g;
+const CODEX_CITATION = /^\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201$/;
+const CODEX_CITATION_TAIL = /^\uE200(?:c|ci|cit|cite(?:\uE202[a-z0-9]*)*)?$/;
+// Match fences, blank lines, escaped delimiters, inline code and private-use
+// markers in source order. An unfinished marker cannot consume the next one.
+const CODEX_MARKUP =
+  /^[ \t]{0,3}(`{3,}|~{3,})(.*)$|\n[ \t]*(?=\r?\n)|\\[\\`]|`+| ?\uE200[^\uE200\uE201\r\n]*(?:\uE201|$)/gm;
+
+/**
+ * A Codex web citation carries opaque result IDs. Without a source map they
+ * cannot be turned into links. Keep the original transcript and literal code
+ * intact, and withhold a possible marker at the end of a streamed reply.
+ */
+export function normalizeCodexMarkers(markdown: string, mode: RamulusDegradeMode | "display"): string {
+  if (!markdown.includes("\uE200")) return markdown;
+  let fence = "";
+  let ticks = 0;
+  return markdown.replace(
+    CODEX_MARKUP,
+    (raw, delimiter: string | undefined, info: string | undefined, offset: number) => {
+      if (delimiter) {
+        if (fence) {
+          if (delimiter.startsWith(fence) && !info?.trim()) fence = "";
+        } else if (delimiter[0] === "~" || !info?.includes("`")) {
+          fence = delimiter;
+          ticks = 0;
+        }
+        return raw;
+      }
+      if (fence) return raw;
+      if (raw[0] === "\n") ticks = 0;
+      if (raw[0] === "`") {
+        if (!ticks) ticks = raw.length;
+        else if (ticks === raw.length) ticks = 0;
+      }
+      if (ticks) return raw;
+      const marker = raw.trimStart();
+      if (!marker.startsWith("\uE200")) return raw;
+      const space = raw[0] === " " ? " " : "";
+      if (CODEX_CITATION.test(marker) || CODEX_CITATION_TAIL.test(marker)) {
+        const next = markdown[offset + raw.length];
+        return next && !/[\s.,!?:;。，！？：；]/.test(next) ? space : "";
+      }
+      if (mode === "display" || !marker.endsWith("\uE201")) return raw;
+      return space + formatVisualPlaceholder(extractCodexVisualizationTitle(marker), mode);
+    },
+  );
+}
 
 function extractCodexVisualizationTitle(line: string): string | null {
   const trimmed = line.trim();
@@ -1689,13 +1735,6 @@ function formatRamulusUriFallbackLabel(rawUri: string, mode: RamulusDegradeMode)
 
 function degradeInlineReferencesOutsideCode(line: string, mode: RamulusDegradeMode): string {
   let out = line;
-  // Strip any stray PUA markers (e.g. Codex private-use tokens) safely.
-  if (out.includes("\uE200")) {
-    out = out.replace(CODEX_PUA_BLOCK_RE, (full) => {
-      const title = extractCodexVisualizationTitle(full);
-      return formatVisualPlaceholder(title, mode);
-    });
-  }
   // Convert `[[target|label]]` wikilinks into clean readable text.
   if (out.includes("[[")) {
     out = out.replace(/\[\[([^\]|\n]+)(?:\|([^\]\n]+))?\]\]/g, (_m, target: string, label?: string) =>
@@ -1745,7 +1784,7 @@ export function degradeRamulusMarkup(markdown: string, mode: RamulusDegradeMode)
       continue;
     }
 
-    const lines = seg.text.replace(/\r\n?/g, "\n").split("\n");
+    const lines = normalizeCodexMarkers(seg.text, mode).replace(/\r\n?/g, "\n").split("\n");
     const out: string[] = [];
     let openFenceChar: "`" | "~" | null = null;
     let openFenceLen = 0;
@@ -1798,14 +1837,6 @@ export function degradeRamulusMarkup(markdown: string, mode: RamulusDegradeMode)
           }
           continue;
         }
-      }
-
-      // Codex standalone visualization marker
-      if (trimmed.startsWith(CODEX_VIS_PREFIX) && trimmed.endsWith("\uE201")) {
-        const title = extractCodexVisualizationTitle(trimmed);
-        const placeholder = formatVisualPlaceholder(title, mode);
-        if (placeholder) out.push(placeholder);
-        continue;
       }
 
       // `::genui{...}` directive

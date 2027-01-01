@@ -20,6 +20,7 @@ import {
   type CompanionWorkerSession,
   companionFsWorkspaceId,
   isSafeRamulusHref,
+  normalizeCodexMarkers,
   shortenIdentifier,
   unscopeIdentifier,
 } from "@ramulus/core";
@@ -1539,7 +1540,8 @@ export const CompanionStream = memo(function CompanionStream({
 
   const handleCopyMessage = useCallback(
     (msg: CompanionPublicMessage) => {
-      void writeClipboardText(msg.text).then((ok) => {
+      const text = msg.role === "companion" ? normalizeCodexMarkers(msg.text, "display") : msg.text;
+      void writeClipboardText(text).then((ok) => {
         if (!ok) {
           api.overlays.toast(t("common.copyFailed"), { kind: "err" });
           return;

@@ -1,3 +1,4 @@
+import { normalizeCodexMarkers } from "@ramulus/core";
 import { type ComponentPropsWithRef, type ReactNode, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -48,7 +49,11 @@ export function AnswerActions({
   const t = useT();
   return (
     <fieldset className="msg-acts" aria-label={t("msg.answerActions")}>
-      <CopyButton text={text} label={t("msg.copyAnswer")} onCopy={onCopy} />
+      <CopyButton
+        text={text}
+        label={t("msg.copyAnswer")}
+        onCopy={(raw) => onCopy(normalizeCodexMarkers(raw, "display"))}
+      />
       {children}
     </fieldset>
   );
