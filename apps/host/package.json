@@ -51,6 +51,7 @@
     "typescript": "catalog:",
     "werift": "catalog:",
     "ws": "catalog:",
+    "yaml": "catalog:",
     "zod": "catalog:"
   },
   "optionalDependencies": {

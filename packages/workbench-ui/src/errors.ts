@@ -321,6 +321,10 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
 
   if (err instanceof HostRequestError) {
     switch (err.code) {
+      case "sparse_checkout_unavailable":
+        return { kind: "domain", message: t("wt.scope.unavailable"), retryable: false };
+      case "worktree_refresh_unavailable":
+        return { kind: "domain", message: t("wt.base.updateHost"), retryable: false };
       case "file_changed":
         return { kind: "conflict", message: t("err.conflict"), retryable: true };
       case "invalid_preview":
@@ -468,6 +472,9 @@ export function classifyUserError(err: unknown, translator?: T): FormattedUserEr
   // Handle plain receipt error objects `{ code, message }`
   if (err && typeof err === "object" && "code" in err && typeof err.code === "string") {
     const code = err.code;
+    if (code === "worktree_base_fetch_failed") {
+      return { kind: "domain", message: t("wt.base.fetchFailed"), retryable: true };
+    }
     if (code === "outcome_unknown") {
       return { kind: "outcome_unknown", message: t("err.outcomeUnknown"), retryable: false };
     }

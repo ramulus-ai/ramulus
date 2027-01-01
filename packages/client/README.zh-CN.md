@@ -340,7 +340,9 @@ Host 支持 `wheelSamples` 且探测或单笔写入实测至少 75 毫秒时，`
 
 SSE 订阅范围更新遇到暂时性故障时，客户端按最新选择重试一次。若事件流已失效、更新超时（默认上限五秒）或传输再次失败，客户端会按最新选择重建事件流。若事件流跳过部分事件后收到 Agent 完成通知，客户端可在订阅更新完成前拉取回复。仅收到序号连续的通知或已读标记时不会再次请求消息。
 
-若 Agent 仍为发出请求时的版本，收到 `agent.markRead` 成功回执即可清除未读标记，无需等待 SSE 追上。较新的 Agent 事件优先。Companion 消息最多等待缓存 32 毫秒。草稿和记忆独立加载，迟到的消息页会保留读取期间收到的实时变更。
+若 Agent 仍为发出请求时的版本，收到 `agent.markRead` 成功回执即可清除未读标记，无需等待 SSE 追上。较新的 Agent 事件优先。草稿和记忆独立加载。
+
+存储接受缓存的 Host 树之后，可以在等待快照时恢复同一 Host、数据世代和授权范围内的 Companion 列表。新快照到达或缓存范围清除后，迟到的列表失效。Companion 的 `cacheOnly` 读取只预热当前范围的本地缓存，不会打开会话或访问 Host。打开聊天时最多等待缓存 32 毫秒。启动连接期间静默恢复会话时最多等待 240 毫秒。冷启动时，受限网络先取最近 12 条消息，局域网或同源网页取 20 条，本地连接取 50 条。显式指定数量、历史翻页与恢复读取保留各自的分页大小。缓存同时保存消息和 Host 事件游标。再次打开时从该游标增量同步，合并读取期间收到的实时事件。没有游标的旧缓存仍会立即显示，并用完整消息页校验。
 
 收到 `agent.answer` 成功回执后，客户端立即更新当前会话中的对应问题，保留原有事件游标和已收到的撤回或回答结果。连接正常时，若 1.5 秒后仍未收到回执和问题状态更新，客户端只查询一次该问题。若收到 `request_closed` 回执时该问题仍待回答，客户端也会在后台核对该问题，复用进行中的查询。核对时只在 Host 确认问题已结束后更新会话，不重发答案，也不据此判定原命令的执行结果。
 
@@ -461,6 +463,26 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 `HostClient` 与 `HostDirectory` 还暴露类型化的 GenUI 界面 API（`publishAgentGenui`、`listAgentGenui`、`publishCompanionGenui`、`listCompanionGenui`，以及支持条件 ETag/`304` 缓存与多 Host ID 路由的 `getGenui`）。
 
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
+
+## 工作树请求与回执恢复
+
+使用 `workspaceSparseChoices` 列出指定 Git 引用中已提交的包路径和顶层目录。预览时使用返回的提交，按范围创建时将其传给 `expectedSparseCommit`。使用 `workspaceSparsePlan` 预览已跟踪的目录或已提交包的依赖关系，使用 `workspaceSparseCheckout` 检查实际检出范围。Host 目录根据工作区路由这些读取请求。无需刷新基线的显式稀疏创建使用 `/api/commands/worktree-sparse`，沿用原有命令 ID 和回执。旧版 Host 返回 404 时会得到 `sparse_checkout_unavailable`，SDK 不会改用完整检出重试。普通命令仍走原路径。
+
+只预览目录时传入 `{ packages: [], paths: ["src/api"] }`。尚未识别 `sparse` 操作类型的旧版容错解码器可能会跳过这些操作记录，记录诊断信息并继续推进事件游标。请使用更新后的客户端检查或核对稀疏检出操作。
+
+当 `worktree.create` 指定 `refreshBase: true` 时，即使同时选择了部分目录，也走 `/api/commands/worktree-refresh`，沿用同一命令 ID 和回执。若收到 404，SDK 返回 `worktree_refresh_unavailable` 并停止请求，避免旧版 Host 忽略刷新要求后使用过期分支。
+
+把核对过的提交和当前目录范围放入 `worktree.sparse.add.review`。附带预览的目录或包追加请求与带 `onlyIfMissing: true` 的 `worktree.deps.install` 使用 `/api/commands/worktree-expand`。遇到 404 时以 `sparse_checkout_unavailable` 停止。恢复回执时保留原命令 ID 和参数。未附预览的命令行追加和普通安装继续使用原路由。
+
+`workspaceSparseFile` 在所属 Host 上检查一个相对仓库根目录的文件。按文件补齐使用 `/api/commands/worktree-expand-file`，防止旧 Host 忽略文件校验。遇到 404 时停止，不会降级重试目录扩展。
+
+`worktreeDependencies(workspaceId, packages)` 读取当前检出内容，返回链接数和检查结果。通过与 `workspaceSparsePlan` 相同的 Host 目录路由工作区。可选安装方案包含锁文件对象 ID 和按包过滤的 pnpm 命令。仅凭锁文件无法判断缓存是否可用。
+
+如果 `worktreeDependencies(...).paths` 存在，其中包含当前提交的目标包及其依赖目录。连接旧版 Host 时，可按需在已核对的提交上调用 `workspaceSparsePlan`。核对后添加目录时，即使拿到的是恢复的回执，也应再次读取文件或检出范围。
+
+向 `worktree.deps.prepare` 传入 `workspaceId`、`packages` 和已核对的 `commit`。SDK 通过 `POST /api/commands` 发送请求，使用长操作超时设置。即使连接旧版 Host，SDK 也不会改用操作员命令 `worktree.deps.install` 重试。结果不确定时，按原命令 ID 和参数找回回执。
+
+核对回执中的工作区和提交。若返回 `review_required`，请检查原因。若返回 `prepared` 或 `reused`，在同一提交上再次调用 `worktreeDependencies`。仅凭本地链接状态无法验证包能否构建或运行。
 
 ## 区域热备
 

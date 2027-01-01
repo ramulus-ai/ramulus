@@ -81,7 +81,7 @@ import {
   type FormTier,
   FormTierContext,
   getSidebarResizeBounds,
-  MobileCompanionBack,
+  MobileCompanionTalkKey,
   RAIL,
   RB_FLOOR,
   resolveDisplayScale,
@@ -761,6 +761,9 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       (mobileTab === "companion" && (mobileView === "hub" || companionTalk)))
       ? mobileTab
       : null;
+  // Keep the same header, insets and composer geometry under the inbox.
+  // Navigation, focus and subscriptions still follow the visible page.
+  const phoneTalkKey = stackTab === "companion" && key?.startsWith("companion-talk:") ? key : null;
   const pageSlide = useMobileStack(
     root,
     stackTab,
@@ -1665,7 +1668,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
           data-mobile-view={seats.compact ? mobileView : undefined}
           data-mobile-tab={seats.compact ? mobileTab : undefined}
           data-page-slide={pageSlide ?? undefined}
-          data-companion-talk={companionTalk || undefined}
+          data-companion-talk={!!phoneTalkKey || undefined}
           data-mobile-hub-cover={mobileCoversStage ? "true" : undefined}
           data-mob-top-floating={mobileTopFloats ? "true" : undefined}
           data-computer-immersive={isComputerImmersive ? "true" : undefined}
@@ -2017,14 +2020,14 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
               <ConnectionTag compact />
             ) : null}
             {!seats.compact ? <LocalHostRecoveryBanner /> : null}
-            <MobileCompanionBack.Provider value={companionTalk ? api.goBackMobile : null}>
+            <MobileCompanionTalkKey.Provider value={phoneTalkKey}>
               <KeepAliveStage
                 focusOnly={isComputerImmersive}
                 animateModeSwitch={!seats.compact}
                 compact={seats.compact}
                 covered={seats.compact && mobileCoversStage && !swipingBack && !pageSlide}
               />
-            </MobileCompanionBack.Provider>
+            </MobileCompanionTalkKey.Provider>
           </main>
           {seats.compact ? (
             <>

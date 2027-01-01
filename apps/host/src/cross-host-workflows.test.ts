@@ -20,7 +20,8 @@ import {
   redeemHostInvitation,
   suggestCompositeProjectLinks,
 } from "@ramulus/client";
-import { afterEach, describe, expect, it } from "vitest";
+import { AgentReport, Assignment, type CommandInput } from "@ramulus/core";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createHost, type HostInstance } from "./host.ts";
 import { createApp } from "./server.ts";
 import { type ControlledAdapter, createControlledAdapter } from "./testing/controlled-adapter.ts";
@@ -46,6 +47,8 @@ function initGitRepo(dir: string, remoteUrl?: string) {
   execFileSync("git", ["config", "user.name", "Test"], { cwd: dir });
   execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: dir });
   writeFileSync(join(dir, "README.md"), "# repo\n");
+  mkdirSync(join(dir, "web"));
+  writeFileSync(join(dir, "web/package.json"), JSON.stringify({ name: "@example/web" }));
   execFileSync("git", ["add", "."], { cwd: dir });
   execFileSync("git", ["commit", "-m", "initial"], { cwd: dir });
   if (remoteUrl) {
@@ -129,6 +132,75 @@ afterEach(async () => {
 });
 
 describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E", () => {
+  it("leaves late remote completion for reconciliation after shutdown", async () => {
+    const { host, workspaceId } = await startRealHost("Coordinator");
+    const root = { hostId: host.hostId, dataEpoch: "local", agentId: "operator", workspaceId };
+    const peer = { hostId: "peer", dataEpoch: "remote", agentId: "worker", workspaceId: "worktree" };
+    const assignment = Assignment.parse({
+      id: "assignment",
+      coordinationId: "coordination",
+      rootAgent: root,
+      parentAssignmentId: null,
+      fromAgent: root,
+      toAgent: peer,
+      targetHostId: peer.hostId,
+      targetWorkspaceId: peer.workspaceId,
+      scope: "cross-host",
+      depth: 1,
+      title: "Check the Worktree",
+      executor: "fake",
+      model: null,
+      effort: null,
+      context: { objective: "Run tests" },
+      status: "running",
+      runId: null,
+      latestReportId: null,
+      dispatchCommandId: "dispatch",
+      createdAt: 1,
+      updatedAt: 1,
+      completedAt: null,
+    });
+    host.repo.write(() => {
+      host.repo.savePeerHost({
+        hostId: peer.hostId,
+        dataEpoch: peer.dataEpoch,
+        alias: "Worker",
+        name: "Worker",
+        paired: true,
+        enabled: true,
+        connection: "live",
+        activeRoute: null,
+        paths: ["lan"],
+        capabilities: ["read", "dispatch"],
+        scope: "all_workspaces",
+        allowedWorkspaceIds: [],
+        expiresAt: Date.now() + 60_000,
+        capacity: null,
+        error: null,
+      });
+      host.repo.saveAssignment(assignment);
+    });
+    const report = AgentReport.parse({
+      id: "late",
+      coordinationId: assignment.coordinationId,
+      assignmentId: assignment.id,
+      agentId: peer.agentId,
+      turnId: null,
+      status: "done",
+      summary: "Tests passed",
+      createdAt: 2,
+    });
+    const fetchReports = vi.spyOn(host.peers, "fetchRemoteAgentReports").mockResolvedValue([report]);
+    host.orchestration.onRemoteAgentState(peer.hostId, peer.agentId, "idle", null);
+    expect(fetchReports).toHaveBeenCalledTimes(1);
+    // Close between receiving the idle event and applying its asynchronous report.
+    host.orchestration.close();
+    host.orchestration.onRemoteAgentState(peer.hostId, peer.agentId, "idle", null);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    expect(host.repo.assignment(assignment.id)).toMatchObject({ status: "running", latestReportId: null });
+    expect(fetchReports).toHaveBeenCalledTimes(1);
+  });
+
   it("checks the live destination dispatch grant on each delegated plugin request", async () => {
     const source = await startRealHost("Source");
     const destination = await startRealHost("Destination");
@@ -324,10 +396,12 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
     });
     expect(peerSummary.hostId).toBe(hostB.host.hostId);
     await expect
-      .poll(() => hostA.host.peers.list().find((p) => p.hostId === hostB.host.hostId)?.connection)
+      .poll(() => hostA.host.peers.list().find((p) => p.hostId === hostB.host.hostId)?.connection, { timeout: 15_000 })
       .toBe("live");
     await expect
-      .poll(() => Boolean(hostA.host.peers.list().find((p) => p.hostId === hostB.host.hostId)?.capacity))
+      .poll(() => Boolean(hostA.host.peers.list().find((p) => p.hostId === hostB.host.hostId)?.capacity), {
+        timeout: 15_000,
+      })
       .toBe(true);
 
     // Ranked `POST /api/scheduling/recommend` includes both Hosts and respects `allowedPeerHostIds`
@@ -368,13 +442,14 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
     await expect.poll(() => hostA.host.repo.agent(rootAgentId)?.state).toBe("idle");
 
     // 5. Cross-Host `agent.delegate` with remote `createWorktree`!
-    const delRes = await hostA.client.command("agent.delegate", {
+    const delegation = {
       fromAgentId: rootAgentId,
       targetHostId: hostB.host.hostId,
       targetWorkspaceId: hostB.workspaceId,
       createWorktree: {
         sourceWorkspaceId: hostB.workspaceId,
         branch: "feat/remote-wt-p5",
+        sparsePackages: ["@example/web"],
         createBranch: true,
         baseRef: "main",
         carryChanges: "none",
@@ -398,7 +473,8 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
         refs: [],
       },
       mentions: [],
-    });
+    } satisfies CommandInput<"agent.delegate">;
+    const delRes = await hostA.client.command("agent.delegate", delegation);
     expect(delRes.status, delRes.error?.message).toBe("accepted");
     const asgnId = delRes.result!.assignmentId!;
     const remoteAgentId = delRes.result!.agentId!;
@@ -406,6 +482,7 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
     expect(remoteWtWsId).not.toBe(hostB.workspaceId);
     expect(hostB.host.repo.workspace(remoteWtWsId)?.branch).toBe("feat/remote-wt-p5");
     expect(hostB.host.repo.agent(remoteAgentId)?.workspaceId).toBe(remoteWtWsId);
+    expect(await hostB.client.workspaceSparseCheckout!(remoteWtWsId)).toMatchObject({ mode: "sparse", paths: ["web"] });
 
     // 6. Remote attention & AgentReport reverse sync back to Host A!
     const remoteSession1 = await hostB.adapter.waitForSend(1);
@@ -538,5 +615,54 @@ describe("Phase 5 Cross-Host CompositeProject & Full Cross-Host Scheduling E2E",
     });
     expect(badRemoteWt.status).toBe("rejected");
     expect(badRemoteWt.error?.code).toBe("peer_worktree_dispatch_forbidden");
-  });
+
+    // Drop only the response after the real peer has committed its Worktree and receipt.
+    const create = hostA.host.peers.createRemoteWorktree.bind(hostA.host.peers);
+    const checkout = vi.spyOn(hostA.host.peers, "createRemoteWorktree").mockImplementationOnce(async (...args) => {
+      const response = await create(...args);
+      if (response.receipt.status !== "accepted") return response;
+      throw new Error("Lost checkout response");
+    });
+    const send = hostA.host.peers.dispatchRemoteAgent.bind(hostA.host.peers);
+    const dispatch = vi.spyOn(hostA.host.peers, "dispatchRemoteAgent");
+    const lost = await hostA.client.command("agent.delegate", {
+      ...delegation,
+      createWorktree: { ...delegation.createWorktree, branch: "feat/lost-reply" },
+    });
+    expect(lost.error?.code, lost.error?.message).toBe("outcome_unknown");
+    const assignmentId = lost.result!.assignmentId!;
+    const assignment = hostA.host.repo.assignment(assignmentId)!;
+    const created = hostB.host.repo.receipt(`${assignment.dispatchCommandId}-wt`)!.result!.workspaceId!;
+    expect(hostB.host.repo.workspace(created)?.branch).toBe("feat/lost-reply");
+    vi.spyOn(hostA.host.peers, "reconcileRemoteAssignment").mockResolvedValueOnce(null);
+    const missing = await hostA.client.command("assignment.reconcile", { assignmentId });
+    expect(missing.result?.status).toBe("unknown");
+    expect((await hostA.client.command("assignment.retry", { assignmentId })).error?.code).toBe("outcome_unknown");
+    const recovery = await hostA.client.command("assignment.reconcile", { assignmentId });
+    expect(recovery.result, recovery.error?.message).toMatchObject({ status: "failed", workspaceId: created });
+    expect(hostA.host.repo.assignment(assignmentId)).toMatchObject({
+      remoteCreateWorktree: null,
+      targetWorkspaceId: created,
+      toAgent: null,
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+
+    // Lose the separate Agent response too. Only its own receipt can resolve this stage.
+    dispatch.mockImplementationOnce(async (...args) => {
+      const response = await send(...args);
+      if (response.receipt.status !== "accepted") return response;
+      throw new Error("Lost Agent response");
+    });
+    const resumed = await hostA.client.command("assignment.retry", { assignmentId });
+    expect(resumed.error?.code, resumed.error?.message).toBe("outcome_unknown");
+    expect((await hostA.client.command("assignment.retry", { assignmentId })).error?.code).toBe("outcome_unknown");
+    const linked = await hostA.client.command("assignment.reconcile", { assignmentId });
+    expect(linked.result, linked.error?.message).toMatchObject({ status: "running", workspaceId: created });
+    expect(hostB.host.repo.agent(linked.result!.agentId!)?.workspaceId).toBe(created);
+    expect(checkout).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    (await hostB.adapter.waitForSend(4)).emit({ type: "turn.done", status: "completed", message: null });
+    await expect.poll(() => hostA.host.repo.assignment(assignmentId)?.status).toBe("completed");
+    expect(hostA.host.repo.assignment(assignmentId)?.targetWorkspaceId).toBe(created);
+  }, 120_000);
 });

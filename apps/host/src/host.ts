@@ -3,7 +3,7 @@ import { materializePinnedSkill, skillHistory } from "./application/library/skil
 
 import { existsSync, mkdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import {
   findAgentBinary,
   getAgentManifest,
@@ -81,6 +81,7 @@ import { Executors } from "./application/agents/executors.ts";
 import { OrchestrationService } from "./application/agents/orchestration.ts";
 import { AgentRuntime, type RuntimeOptions } from "./application/agents/runtime.ts";
 import { SlashCommandCatalogService } from "./application/agents/slash-commands.ts";
+import { CommandError } from "./application/command-error.ts";
 import { type CompanionHostService, createCompanionHostModule } from "./application/companion/index.ts";
 import { ContinuityService } from "./application/continuity.ts";
 import { DataPortabilityService } from "./application/data-portability.ts";
@@ -185,9 +186,10 @@ import { createProxyAwareFetch } from "./workspace/proxy-fetch.ts";
 import { WorkspaceServiceProxy } from "./workspace/service-proxy.ts";
 import { type ResolveHostFn, SiteIconService } from "./workspace/site-icon.ts";
 import { TerminalWsGateway } from "./workspace/terminal-ws.ts";
-import { Terminals } from "./workspace/terminals.ts";
+import { TerminalSpawnUnknownError, Terminals, terminalShell } from "./workspace/terminals.ts";
 import { WorkspaceChangesWatcher } from "./workspace/watcher.ts";
 import { probeGhCli, readGitWorktreesFast, readWorktreesDirFingerprint } from "./workspace/worktree.ts";
+import { worktreeDependencyPreparation } from "./workspace/worktree-prepare.ts";
 
 export const HOST_VERSION = process.env.RAMULUS_RELEASE_VERSION ?? "0.0.1";
 const EVENTS_KEPT = 20_000;
@@ -2083,6 +2085,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     },
   );
   const worktrees = new WorktreeService({
+    dependencyPreparation: worktreeDependencyPreparation,
     repo,
     hostId,
     worktreesRoot: config.worktreesDir,
@@ -2094,15 +2097,45 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     schedules: () => scheduler.schedules(),
     hasOpenRequest: (agentId) => runtime.openRequestKind(agentId),
     closeWorkspaceTerminals: closeWorkspaceRuntimeSessions,
-    runBootstrapCommand: async (wsId, cwd, command) => {
-      const term = await terminals.create(wsId, cwd, {
-        cols: 120,
-        rows: 36,
-        ownerKind: "system",
-        name: "bootstrap",
-        customTitle: "Bootstrap",
-        command,
-      });
+    activeDependencyInstall: (wsId) => terminals.list(wsId).find((t) => t.running && t.purpose === "worktree-deps")?.id,
+    runBootstrapCommand: async (wsId, cwd, command, once) => {
+      const name = once ? "worktree-deps" : "bootstrap";
+      if (once) {
+        const active = terminals.findByName(wsId, name, { runningOnly: true });
+        if (active)
+          throw new CommandError("dependency_install_active", "Check the active dependency terminal", {
+            terminalId: active.id,
+          });
+        // A one-shot terminal must expose the package manager's actual exit code.
+        const shell = basename(terminalShell(process.env, process.platform))
+          .toLowerCase()
+          .replace(/\.exe$/, "");
+        if (["sh", "bash", "zsh", "dash", "ksh", "fish", "ash"].includes(shell)) command = `exec ${command}`;
+        else if (["pwsh", "powershell"].includes(shell)) command = `${command}; exit $LASTEXITCODE`;
+        else
+          throw new CommandError(
+            "dependency_shell_unsupported",
+            "Run the reviewed pnpm command in the target checkout",
+          );
+      }
+      const term = await terminals
+        .create(wsId, cwd, {
+          cols: 120,
+          rows: 36,
+          ownerKind: "system",
+          ...(once ? { purpose: "worktree-deps" as const } : {}),
+          name,
+          customTitle: once ? "pnpm install" : "Bootstrap",
+          command,
+        })
+        .catch((error: unknown) => {
+          if (error instanceof TerminalSpawnUnknownError)
+            throw new CommandError("outcome_unknown", error.message, {
+              terminalId: error.terminalId,
+              workspaceId: wsId,
+            });
+          throw error;
+        });
       return term.id;
     },
     revokeAgentSession: (agentId) => agentAccess.revokeSession(agentId),

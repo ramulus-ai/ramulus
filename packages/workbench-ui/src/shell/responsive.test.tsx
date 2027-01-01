@@ -304,6 +304,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
     const prevH = window.innerHeight;
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client, { reconnectDelayMs: 50 });
+    const messages = vi.spyOn(client.companion!, "messages");
     try {
       setViewport(390, 844);
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
@@ -311,6 +312,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
       const entry = await screen.findByRole("button", { name: "伙伴" });
       expect(entry.querySelector(".mob-companion-label")?.textContent).toContain("伙伴");
       expect(entry.querySelector(".mob-btab-companion")).toBeTruthy();
+      fireEvent.pointerDown(entry, { pointerType: "touch", isPrimary: true, button: 0 });
+      fireEvent.pointerCancel(entry);
       fireEvent.click(entry);
       const dialog = await screen.findByRole("dialog", { name: "伙伴即将开放" });
       expect(dialog.classList.contains("is-mobile-sheet")).toBe(false);
@@ -318,14 +321,18 @@ describe("responsive shell transitions and mobile-native UX", () => {
       await waitFor(() => expect(dialog.querySelector(".dlg-illustration .companion-avatar")).toBeTruthy());
       expect(document.querySelector(".app")?.getAttribute("data-mobile-tab")).toBe("workbench");
       expect(document.querySelector(".mob-companion-inbox")).toBeNull();
+      expect(messages).not.toHaveBeenCalled();
       fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
       const inbox = await screen.findByRole("region", { name: "伙伴" }, { timeout: 8_000 });
       const pin = await within(inbox).findByRole("button", { name: /^Ramulus · 已置顶/ }, { timeout: 8_000 });
       expect(document.querySelector(".companion-talk-stage")).toBeNull();
       expect(document.querySelector(".app")?.getAttribute("data-mobile-view")).toBe("hub");
       expect(screen.queryByRole("button", { name: "工作区与详情" })).toBeNull();
+      await waitFor(() => expect(messages).toHaveBeenCalledTimes(1));
+      expect(messages.mock.calls[0]?.[0]).toBe("companion-ramulus");
       fireEvent.click(pin);
       await screen.findByRole("button", { name: "返回" });
+      expect(messages).toHaveBeenCalledTimes(1);
       const toInbox = new CustomEvent("ramulus:back-navigation", { cancelable: true });
       fireEvent(window, toInbox);
       expect(toInbox.defaultPrevented).toBe(true);
@@ -354,6 +361,37 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(app.dataset.mobileView).toBe("hub");
       expect(screen.getByRole("button", { name: "工作台" }).getAttribute("aria-current")).toBe("page");
     } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("warms only local messages in the phone inbox with low bandwidth mode enabled", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client);
+    const load = vi.spyOn(store, "loadCompanionMessages");
+    const messages = vi.spyOn(client.companion!, "messages");
+    const prefsKey = "test.companion.phone.saver";
+    try {
+      setViewport(390, 844);
+      localStorage.setItem(prefsKey, JSON.stringify({ prefs: { lowBandwidthMode: "on" } }));
+      render(
+        <Workbench store={store} platform={webPlatform()} storageKey={null} seedPrefsFromKey={prefsKey} synthetic />,
+      );
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      fireEvent.click(await screen.findByRole("button", { name: "伙伴" }));
+      fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
+      const pin = await screen.findByRole("button", { name: /^Ramulus · 已置顶/ });
+      await waitFor(() => expect(load).toHaveBeenCalledWith("companion-ramulus", { cacheOnly: true }));
+      expect(messages).not.toHaveBeenCalled();
+      fireEvent.click(pin);
+      await screen.findByRole("button", { name: "返回" });
+      expect(messages).toHaveBeenCalledTimes(1);
+    } finally {
+      localStorage.removeItem(prefsKey);
       setViewport(prevW, prevH);
       store.stop();
       client.dispose();
@@ -1381,6 +1419,15 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.click(wtBtn as HTMLButtonElement);
       expect(wtBtn?.getAttribute("aria-pressed")).toBe("true");
       expect(document.querySelector(".mob-create-tray .new-tray-drawer.is-wt")).toBeTruthy();
+      const advanced = document.querySelector<HTMLButtonElement>(".mob-create-tray .wt-draft-advanced");
+      expect(advanced?.textContent).toBe("高级选项");
+      expect(document.querySelector(".wt-draft-options")).toBeNull();
+      fireEvent.click(advanced as HTMLButtonElement);
+      const options = await screen.findByRole("dialog", { name: "高级选项" });
+      expect(within(options).getByRole("switch", { name: "按需检出" }).getAttribute("aria-checked")).toBe("false");
+      fireEvent.click(within(options).getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(document.querySelector(".wt-draft-options")).toBeNull());
+      expect(wtBtn?.getAttribute("aria-pressed")).toBe("true");
       fireEvent.click(wtBtn as HTMLButtonElement);
       expect(wtBtn?.getAttribute("aria-pressed")).toBe("false");
 

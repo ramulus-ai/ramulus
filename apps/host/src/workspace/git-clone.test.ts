@@ -19,6 +19,7 @@ import {
   runGitClone,
   summarizeGitCloneStderr,
 } from "./git-clone.ts";
+import { worktreeDependencyPreparation } from "./worktree-prepare.ts";
 
 const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -253,6 +254,7 @@ describe("WorktreeService workspace.create clone & LibraryPluginService probe ca
     const gitClones = new GitCloneTracker({ emit: (ev) => repo.delta(ev) });
     const skillStore = new SkillStoreService(dataDir);
     const worktrees = new WorktreeService({
+      dependencyPreparation: worktreeDependencyPreparation,
       repo,
       hostId: "h-test",
       worktreesRoot: join(dataDir, "worktrees"),

@@ -61,7 +61,7 @@ import { CommandError } from "../command-error.ts";
 import type { HistoryService } from "../history/service.ts";
 import { LibraryCatalogService } from "../library/catalog.ts";
 import type { CommandStore } from "../ports.ts";
-import type { WorktreeService } from "../worktree.ts";
+import { inlineWorktreeInput, type WorktreeService } from "../worktree.ts";
 import type { AgentAccessService, AgentPrincipal } from "./access.ts";
 import { type AccountAdmission, assertHandoffTarget, handoffAdmission } from "./account-handoff.ts";
 import { previewTarget } from "./account-target.ts";
@@ -389,6 +389,30 @@ export class OrchestrationService {
     });
   }
 
+  /** Once the source has been cleaned, a moved checkout may be the only copy.
+   * Never force away later edits, unmerged commits or dependent worktrees. */
+  private async rollbackInlineWorktree(created: Record<string, string>, commandId: string): Promise<void> {
+    const worktrees = this.worktrees;
+    const workspaceId = created.workspaceId;
+    if (!worktrees || !workspaceId || created.carryChanges === "move") return;
+    try {
+      const remove = this.repo.write(() =>
+        worktrees.prepareWorktreeRemove({
+          type: "worktree.remove",
+          commandId,
+          workspaceId,
+          deleteBranch: created.branchCreated === "true",
+          forceDirty: false,
+          forceUnmerged: false,
+          childWorktreePolicy: "block",
+        }),
+      );
+      if (typeof remove === "function") await remove();
+    } catch {
+      // Keep the original launch failure and leave the checkout available for recovery.
+    }
+  }
+
   private async materializeWorktreeAndLaunchLocal(assignmentId: string): Promise<Record<string, string>> {
     if (this.launchingLocalIds.has(assignmentId)) {
       const cur = this.repo.assignment(assignmentId);
@@ -429,28 +453,20 @@ export class OrchestrationService {
         throw new CommandError("unsupported", "Worktree service is not available");
       }
       const fromAgentId = initial.fromAgent.agentId !== "operator" ? initial.fromAgent.agentId : null;
-      const runCreate = this.repo.write(() =>
-        worktrees.prepareWorktreeCreate(
-          {
-            type: "worktree.create",
-            commandId: `wt-lazy:${initial.id}:${this.now()}`,
-            sourceWorkspaceId: wtSpec.sourceWorkspaceId ?? initial.targetWorkspaceId,
-            branch: wtSpec.branch,
-            createBranch: wtSpec.createBranch ?? true,
-            baseRef: wtSpec.baseRef ?? null,
-            path: wtSpec.path ?? null,
-            name: wtSpec.name ?? null,
-            projectId: null,
-            grantToCaller: true,
-            carryChanges: wtSpec.carryChanges ?? "none",
-            includeUntracked: wtSpec.includeUntracked ?? true,
-            runBootstrap: wtSpec.runBootstrap ?? true,
-          },
-          fromAgentId,
-        ),
-      );
       let wtRes: Record<string, string>;
       try {
+        const create: CommandOf<"worktree.create"> = {
+          type: "worktree.create",
+          commandId: `wt-lazy:${initial.id}:${this.now()}`,
+          ...inlineWorktreeInput(wtSpec, initial.targetWorkspaceId),
+        };
+        if (initial.dispatchAuthority) {
+          const principal = this.agentAccess.principalForAgent(initial.dispatchAuthority.agentId);
+          if (!principal) throw new CommandError("agent_scope_forbidden", "The originating Agent is unavailable");
+          const denied = this.agentAccess.checkCommand(principal, create);
+          if (denied) throw new CommandError(denied.code, denied.message);
+        }
+        const runCreate = this.repo.write(() => worktrees.prepareWorktreeCreate(create, fromAgentId));
         wtRes = await runCreate();
       } catch (err) {
         this.repo.write(() => {
@@ -505,25 +521,7 @@ export class OrchestrationService {
           status: "running",
         };
       });
-      const rollbackWsId = wtRes.workspaceId;
-      if (shouldRollback && rollbackWsId) {
-        try {
-          const removeRun = this.repo.write(() =>
-            worktrees.prepareWorktreeRemove({
-              type: "worktree.remove",
-              commandId: `wt-lazy-rollback:${assignmentId}:${this.now()}`,
-              workspaceId: rollbackWsId,
-              deleteBranch: wtSpec.createBranch ?? true,
-              forceDirty: true,
-              forceUnmerged: true,
-              childWorktreePolicy: "cascade",
-            }),
-          );
-          if (typeof removeRun === "function") await removeRun();
-        } catch {
-          // Best-effort rollback if assignment was cancelled mid-creation.
-        }
-      }
+      if (shouldRollback) await this.rollbackInlineWorktree(wtRes, `wt-lazy-rollback:${assignmentId}:${this.now()}`);
       return result;
     } finally {
       this.launchingLocalIds.delete(assignmentId);
@@ -1235,11 +1233,14 @@ export class OrchestrationService {
       // A create receipt describes dispatch only. Cancellation and later execution events win.
       const canAdvance = !current.toAgent && (current.status === "queued" || current.status === "unknown");
       const attachAgent = toAgent && !current.toAgent;
-      if (!canAdvance && !attachAgent) return current;
+      // Cancellation before the request left the Host has no remote receipt to recover.
+      const cancelledBeforeDispatch = current.status === "cancelled" && !current.toAgent && status === "failed";
+      if (!canAdvance && !attachAgent && !cancelledBeforeDispatch) return current;
       const now = this.now();
       const updated: Assignment = {
         ...current,
         ...(attachAgent ? { toAgent } : {}),
+        ...(cancelledBeforeDispatch ? { dispatchStarted: false } : {}),
         ...(canAdvance
           ? {
               status,
@@ -1456,17 +1457,7 @@ export class OrchestrationService {
         {
           type: "worktree.create",
           commandId: `${cmd.commandId}:wt`,
-          sourceWorkspaceId: baseWsId,
-          branch: cmd.createWorktree.branch,
-          createBranch: cmd.createWorktree.createBranch ?? true,
-          baseRef: cmd.createWorktree.baseRef ?? null,
-          path: cmd.createWorktree.path ?? null,
-          name: cmd.createWorktree.name ?? null,
-          projectId: null,
-          grantToCaller: true,
-          carryChanges: cmd.createWorktree.carryChanges ?? "none",
-          includeUntracked: cmd.createWorktree.includeUntracked ?? true,
-          runBootstrap: cmd.createWorktree.runBootstrap ?? true,
+          ...inlineWorktreeInput(cmd.createWorktree, baseWsId),
         },
         cmd.fromAgentId ?? callerPrincipal?.agentId ?? null,
       );
@@ -1488,26 +1479,7 @@ export class OrchestrationService {
             ...(wtRes.branch ? { branch: wtRes.branch } : {}),
           };
         } catch (err) {
-          if (wtRes.workspaceId && this.worktrees) {
-            const wt = this.worktrees;
-            const rollbackWsId = wtRes.workspaceId;
-            try {
-              const removeRun = this.repo.write(() =>
-                wt.prepareWorktreeRemove({
-                  type: "worktree.remove",
-                  commandId: `${cmd.commandId}:wt-rollback`,
-                  workspaceId: rollbackWsId,
-                  deleteBranch: cmd.createWorktree?.createBranch ?? true,
-                  forceDirty: true,
-                  forceUnmerged: true,
-                  childWorktreePolicy: "cascade",
-                }),
-              );
-              if (typeof removeRun === "function") await removeRun();
-            } catch {
-              // Best-effort cleanup of newly created worktree on delegation validation failure.
-            }
-          }
+          await this.rollbackInlineWorktree(wtRes, `${cmd.commandId}:wt-rollback`);
           throw err;
         }
       };
@@ -1661,7 +1633,9 @@ export class OrchestrationService {
       hasExplicitReport: false,
       dispatchCommandId,
       ...(cmd.mentions.length ? { dispatchMentions: cmd.mentions } : {}),
-      ...(isRemote && callerPrincipal ? { dispatchAuthority: { agentId: callerPrincipal.agentId } } : {}),
+      ...((isRemote || deferLocalWorktree) && callerPrincipal
+        ? { dispatchAuthority: { agentId: callerPrincipal.agentId } }
+        : {}),
       ...(deferLocalWorktree && cmd.createWorktree ? { pendingCreateWorktree: cmd.createWorktree } : {}),
       ...(isRemote && cmd.createWorktree ? { remoteCreateWorktree: cmd.createWorktree } : {}),
       reason: concurrencyBlocked ? WAITING_FOR_CONCURRENCY : null,
@@ -1702,6 +1676,53 @@ export class OrchestrationService {
     return () => this.dispatchQueuedRemote(assignment.id);
   }
 
+  /** The checkout receipt can resolve the target, but cannot establish an Agent identity. */
+  private recordRemoteCheckout(assignment: Assignment, receipt: Receipt, recovering: boolean): Assignment {
+    return this.repo.write(() => {
+      const current = this.repo.assignment(assignment.id);
+      if (!current) throw new CommandError("not_found", "Assignment not found");
+      if (
+        current.dispatchCommandId !== assignment.dispatchCommandId ||
+        receipt.commandId !== `${current.dispatchCommandId}-wt` ||
+        !current.remoteCreateWorktree ||
+        current.toAgent ||
+        (recovering && current.status !== "unknown" && current.status !== "cancelled")
+      )
+        return current;
+      const workspaceId = receipt.status === "accepted" ? receipt.result?.workspaceId : null;
+      if (!workspaceId && (receipt.status === "accepted" || receipt.error?.code === "outcome_unknown")) {
+        return current;
+      }
+      const updated: Assignment = {
+        ...current,
+        ...(workspaceId
+          ? {
+              targetWorkspaceId: workspaceId,
+              remoteWorktreeSourceWorkspaceId:
+                current.remoteCreateWorktree.sourceWorkspaceId ?? current.targetWorkspaceId,
+              remoteCreateWorktree: null,
+            }
+          : {}),
+        dispatchStarted: !recovering && !!workspaceId,
+        updatedAt: this.now(),
+      };
+      this.repo.saveAssignment(updated);
+      if (recovering && current.status === "unknown") {
+        // The normal dispatch path persists the target before issuing agent.create.
+        // After an interruption only an explicit retry should start that Agent.
+        return this.recordRemoteDispatch(
+          current.id,
+          "failed",
+          workspaceId
+            ? "Remote Worktree recovered. Retry the assignment to launch the Agent in that workspace."
+            : (receipt.error?.message ?? "Remote Host rejected Worktree creation"),
+        );
+      }
+      this.upsertDelegationItem(updated);
+      return updated;
+    });
+  }
+
   private async dispatchQueuedRemote(assignmentId: string): Promise<Record<string, string>> {
     const assignment = this.repo.write(() => {
       const current = this.repo.assignment(assignmentId);
@@ -1718,44 +1739,44 @@ export class OrchestrationService {
     }
     const { targetHostId, coordinationId, dispatchCommandId } = assignment;
     let resolvedWorkspaceId = assignment.targetWorkspaceId;
-    let createdRemoteWorktree = false;
+    let sourceWorkspaceId = assignment.remoteWorktreeSourceWorkspaceId;
+    let checkoutRejected = false;
+    const stillAuthorized = () => {
+      const current = this.repo.assignment(assignmentId);
+      if (current?.status !== "queued" || current.dispatchCommandId !== dispatchCommandId) return false;
+      const authority = assignment.dispatchAuthority;
+      if (!authority) return true;
+      const principal = this.agentAccess.principalForAgent(authority.agentId);
+      if (!principal || principal.readOnly || !principal.allowedPeerHostIds.includes(targetHostId)) {
+        throw new CommandError("peer_dispatch_forbidden", "Originating Agent can no longer delegate to this Host");
+      }
+      return true;
+    };
     let remote: { receipt: Receipt; dataEpoch: string };
     try {
       if (!dispatchCommandId) throw new CommandError("peer_unavailable", "Assignment has no dispatch command ID");
       if (assignment.remoteCreateWorktree) {
         const spec = assignment.remoteCreateWorktree;
-        const wtRes = await this.peers.createRemoteWorktree(targetHostId, `${dispatchCommandId}-wt`, {
-          sourceWorkspaceId: spec.sourceWorkspaceId ?? assignment.targetWorkspaceId,
-          branch: spec.branch,
-          createBranch: spec.createBranch ?? true,
-          baseRef: spec.baseRef ?? null,
-          path: spec.path ?? null,
-          name: spec.name ?? null,
-          projectId: null,
-          grantToCaller: true,
-          carryChanges: spec.carryChanges ?? "none",
-          includeUntracked: spec.includeUntracked ?? true,
-          runBootstrap: spec.runBootstrap ?? true,
-        });
-        if (wtRes.receipt.status !== "accepted" || !wtRes.receipt.result?.workspaceId) {
+        const wtRes = await this.peers.createRemoteWorktree(
+          targetHostId,
+          `${dispatchCommandId}-wt`,
+          inlineWorktreeInput(spec, assignment.targetWorkspaceId),
+          stillAuthorized,
+        );
+        const checkout = this.recordRemoteCheckout(assignment, wtRes.receipt, false);
+        if (
+          wtRes.receipt.status !== "accepted" ||
+          !wtRes.receipt.result?.workspaceId ||
+          checkout.remoteCreateWorktree
+        ) {
+          checkoutRejected = wtRes.receipt.status === "rejected" && wtRes.receipt.error?.code !== "outcome_unknown";
           throw new CommandError(
-            wtRes.receipt.error?.code ?? "peer_worktree_dispatch_forbidden",
+            wtRes.receipt.error?.code ?? "outcome_unknown",
             wtRes.receipt.error?.message ?? "Remote Peer Host could not create the requested worktree",
           );
         }
-        resolvedWorkspaceId = wtRes.receipt.result.workspaceId;
-        createdRemoteWorktree = true;
-        this.repo.write(() => {
-          const cur = this.repo.assignment(assignmentId);
-          if (cur) {
-            this.repo.saveAssignment({
-              ...cur,
-              targetWorkspaceId: resolvedWorkspaceId,
-              remoteCreateWorktree: null,
-              updatedAt: this.now(),
-            });
-          }
-        });
+        resolvedWorkspaceId = checkout.targetWorkspaceId;
+        sourceWorkspaceId = checkout.remoteWorktreeSourceWorkspaceId;
       }
       const promptText = formatAssignmentPrompt({
         assignmentId,
@@ -1785,27 +1806,22 @@ export class OrchestrationService {
           coordinationId,
           assignmentId,
         },
-        () => {
-          if (this.repo.assignment(assignmentId)?.status !== "queued") return false;
-          const authority = assignment.dispatchAuthority;
-          if (!authority) return true;
-          const principal = this.agentAccess.principalForAgent(authority.agentId);
-          if (!principal || principal.readOnly || !principal.allowedPeerHostIds.includes(targetHostId)) {
-            throw new CommandError("peer_dispatch_forbidden", "Originating Agent can no longer delegate to this Host");
-          }
-          return true;
-        },
-        { allowDerivedWorktree: createdRemoteWorktree },
+        stillAuthorized,
+        { sourceWorkspaceId },
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       const definite =
         err instanceof CommandError &&
-        (err.code === "peer_unavailable" ||
+        (checkoutRejected ||
+          err.code === "peer_unavailable" ||
           err.code === "peer_dispatch_forbidden" ||
           err.code === "peer_worktree_dispatch_forbidden" ||
+          err.code.startsWith("sparse_") ||
           err.code === "assignment_cancelled");
-      this.recordRemoteDispatch(assignmentId, definite ? "failed" : "unknown", message);
+      if (this.repo.assignment(assignmentId)?.dispatchCommandId === dispatchCommandId) {
+        this.recordRemoteDispatch(assignmentId, definite ? "failed" : "unknown", message);
+      }
       throw new CommandError(definite ? err.code : "outcome_unknown", message, { assignmentId });
     }
     const latestAsgn = this.repo.assignment(assignmentId) ?? assignment;
@@ -1899,22 +1915,11 @@ export class OrchestrationService {
       if (!worktrees) throw new CommandError("unsupported", "Worktree service is not available");
       const runners = localCreateNodes.map(({ node: n, createWorktree: wt }) => ({
         key: n.key,
-        deleteBranchOnRollback: wt.createBranch ?? true,
         run: worktrees.prepareWorktreeCreate(
           {
             type: "worktree.create",
             commandId: `${cmd.commandId}:wt:${n.key}`,
-            sourceWorkspaceId: wt.sourceWorkspaceId ?? n.targetWorkspaceId,
-            branch: wt.branch,
-            createBranch: wt.createBranch ?? true,
-            baseRef: wt.baseRef ?? null,
-            path: wt.path ?? null,
-            name: wt.name ?? null,
-            projectId: null,
-            grantToCaller: true,
-            carryChanges: wt.carryChanges ?? "none",
-            includeUntracked: wt.includeUntracked ?? true,
-            runBootstrap: wt.runBootstrap ?? true,
+            ...inlineWorktreeInput(wt, n.targetWorkspaceId),
           },
           fromAgentId,
         ),
@@ -1924,7 +1929,7 @@ export class OrchestrationService {
         localCreateNodes.every(({ createWorktree }) => (createWorktree.carryChanges ?? "none") !== "move");
       return async () => {
         const resolvedWsByKey = new Map<string, string>();
-        const createdForRollback: Array<{ workspaceId: string; deleteBranch: boolean; key: string }> = [];
+        const createdForRollback = new Map<string, Record<string, string>>();
         try {
           if (canParallelize) {
             const settled = await Promise.allSettled(runners.map(async (r) => ({ runner: r, wtRes: await r.run() })));
@@ -1934,11 +1939,7 @@ export class OrchestrationService {
                 const { runner: r, wtRes } = outcome.value;
                 if (wtRes.workspaceId) {
                   resolvedWsByKey.set(r.key, wtRes.workspaceId);
-                  createdForRollback.push({
-                    workspaceId: wtRes.workspaceId,
-                    deleteBranch: r.deleteBranchOnRollback,
-                    key: r.key,
-                  });
+                  createdForRollback.set(r.key, wtRes);
                 }
               } else if (firstError === null) {
                 firstError = outcome.reason;
@@ -1950,11 +1951,7 @@ export class OrchestrationService {
               const wtRes = await r.run();
               if (wtRes.workspaceId) {
                 resolvedWsByKey.set(r.key, wtRes.workspaceId);
-                createdForRollback.push({
-                  workspaceId: wtRes.workspaceId,
-                  deleteBranch: r.deleteBranchOnRollback,
-                  key: r.key,
-                });
+                createdForRollback.set(r.key, wtRes);
               }
             }
           }
@@ -1967,23 +1964,8 @@ export class OrchestrationService {
           );
           return typeof inner === "function" ? await inner() : inner;
         } catch (err) {
-          for (const item of createdForRollback) {
-            try {
-              const removeRun = this.repo.write(() =>
-                worktrees.prepareWorktreeRemove({
-                  type: "worktree.remove",
-                  commandId: `${cmd.commandId}:wt-rollback:${item.key}`,
-                  workspaceId: item.workspaceId,
-                  deleteBranch: item.deleteBranch,
-                  forceDirty: true,
-                  forceUnmerged: true,
-                  childWorktreePolicy: "cascade",
-                }),
-              );
-              if (typeof removeRun === "function") await removeRun();
-            } catch {
-              // Best-effort cleanup of newly created worktrees when DAG commit fails.
-            }
+          for (const [key, created] of createdForRollback) {
+            await this.rollbackInlineWorktree(created, `${cmd.commandId}:wt-rollback:${key}`);
           }
           throw err;
         }
@@ -2164,7 +2146,9 @@ export class OrchestrationService {
         hasExplicitReport: false,
         dispatchCommandId: isRemote ? newId("c") : null,
         ...(n.mentions.length ? { dispatchMentions: n.mentions } : {}),
-        ...(isRemote && callerPrincipal ? { dispatchAuthority: { agentId: callerPrincipal.agentId } } : {}),
+        ...((isRemote || deferLocalWorktree) && callerPrincipal
+          ? { dispatchAuthority: { agentId: callerPrincipal.agentId } }
+          : {}),
         ...(deferLocalWorktree && n.createWorktree ? { pendingCreateWorktree: n.createWorktree } : {}),
         ...(isRemote && n.createWorktree ? { remoteCreateWorktree: n.createWorktree } : {}),
         reason: null,
@@ -2403,7 +2387,11 @@ export class OrchestrationService {
   ): Record<string, string> | (() => Promise<Record<string, string>>) {
     const asgn = this.repo.assignment(cmd.assignmentId);
     if (!asgn) throw new CommandError("not_found", "Assignment not found");
-    if (asgn.toAgent !== null || !["pending_deps", "pending_gate", "queued"].includes(asgn.status)) {
+    if (
+      asgn.toAgent !== null ||
+      asgn.dispatchStarted ||
+      !["pending_deps", "pending_gate", "queued"].includes(asgn.status)
+    ) {
       throw new CommandError(
         "invalid_state",
         `Assignment status is ${asgn.status} and has already launched or settled; use assignment.retry instead`,
@@ -2546,6 +2534,14 @@ export class OrchestrationService {
     if (!asgn) throw new CommandError("not_found", "Assignment not found");
     if (asgn.status === "running" || asgn.status === "completed") {
       throw new CommandError("invalid_state", `Assignment status is ${asgn.status} and cannot be retried`);
+    }
+    if (
+      (asgn.remoteCreateWorktree || asgn.remoteWorktreeSourceWorkspaceId) &&
+      !asgn.toAgent &&
+      asgn.dispatchStarted &&
+      asgn.status !== "failed"
+    ) {
+      throw new CommandError("outcome_unknown", "Reconcile the original remote dispatch receipt before retrying");
     }
     if (asgn.dependsOn.length > 0) {
       const unresolved = asgn.dependsOn.filter((depId) => this.repo.assignment(depId)?.status !== "completed");
@@ -2693,6 +2689,12 @@ export class OrchestrationService {
       completedAt: null,
       updatedAt: now,
     };
+    if (reset.pendingCreateWorktree) {
+      this.repo.saveAssignment(reset);
+      this.upsertDelegationItem(reset);
+      this.resetDownstreamBlockedOnRetry(asgn.coordinationId, asgn.id);
+      return () => this.materializeWorktreeAndLaunchLocal(reset.id);
+    }
     const child = this.launchLocalAssignment(reset, eagerParentPrincipal);
     this.resetDownstreamBlockedOnRetry(asgn.coordinationId, asgn.id);
     return { assignmentId: asgn.id, agentId: child.id, status: "running", executor: overriddenLocal.executor };
@@ -3026,8 +3028,10 @@ export class OrchestrationService {
       let updated = asgn;
       if (!updated.toAgent) {
         const remote = await this.peers.reconcileRemoteAssignment(asgn);
-        if (remote?.receipt) {
-          updated = this.recordRemoteReceipt(asgn, remote.receipt, remote.dataEpoch);
+        if (remote?.receipt && this.repo.assignment(asgn.id)?.dispatchCommandId === asgn.dispatchCommandId) {
+          updated = asgn.remoteCreateWorktree
+            ? this.recordRemoteCheckout(asgn, remote.receipt, true)
+            : this.recordRemoteReceipt(asgn, remote.receipt, remote.dataEpoch);
         }
       }
       if (updated.toAgent) {
@@ -3048,6 +3052,7 @@ export class OrchestrationService {
       return {
         assignmentId: updated.id,
         status: updated.status,
+        ...(updated.remoteWorktreeSourceWorkspaceId ? { workspaceId: updated.targetWorkspaceId } : {}),
         ...(updated.toAgent ? { agentId: updated.toAgent.agentId } : {}),
       };
     };
@@ -3560,17 +3565,7 @@ export class OrchestrationService {
         {
           type: "worktree.create",
           commandId: `${cmd.commandId}:wt`,
-          sourceWorkspaceId: baseWsId,
-          branch: cmd.createWorktree.branch,
-          createBranch: cmd.createWorktree.createBranch ?? true,
-          baseRef: cmd.createWorktree.baseRef ?? null,
-          path: cmd.createWorktree.path ?? null,
-          name: cmd.createWorktree.name ?? null,
-          projectId: null,
-          grantToCaller: true,
-          carryChanges: cmd.createWorktree.carryChanges ?? "none",
-          includeUntracked: cmd.createWorktree.includeUntracked ?? true,
-          runBootstrap: cmd.createWorktree.runBootstrap ?? true,
+          ...inlineWorktreeInput(cmd.createWorktree, baseWsId),
         },
         fromAgentIdPre,
       );
@@ -3592,25 +3587,7 @@ export class OrchestrationService {
             ...(wtRes.branch ? { branch: wtRes.branch } : {}),
           };
         } catch (err) {
-          if (wtRes.workspaceId) {
-            const rollbackWsId = wtRes.workspaceId;
-            try {
-              const removeRun = this.repo.write(() =>
-                worktrees.prepareWorktreeRemove({
-                  type: "worktree.remove",
-                  commandId: `${cmd.commandId}:wt-rollback`,
-                  workspaceId: rollbackWsId,
-                  deleteBranch: cmd.createWorktree?.createBranch ?? true,
-                  forceDirty: true,
-                  forceUnmerged: true,
-                  childWorktreePolicy: "cascade",
-                }),
-              );
-              if (typeof removeRun === "function") await removeRun();
-            } catch {
-              // Best-effort rollback of newly created handoff worktree.
-            }
-          }
+          await this.rollbackInlineWorktree(wtRes, `${cmd.commandId}:wt-rollback`);
           throw err;
         }
       };
@@ -4214,9 +4191,9 @@ export class OrchestrationService {
     return lastAnyText;
   }
 
-  /** Syncs remote Assignment status from PeerHostManager SSE observer. */
   /** Mirrors a structured `AgentReport` emitted by a remote peer Agent onto its parent Assignment & thread. */
   onRemoteReport(peerHostId: string, remoteReport: AgentReport): void {
+    if (this.closed) return;
     const matching = this.repo.assignmentForTarget(peerHostId, remoteReport.agentId);
     if (
       !matching ||
@@ -4295,7 +4272,9 @@ export class OrchestrationService {
     });
   }
 
+  /** Syncs remote Assignment status from the peer SSE observer. */
   onRemoteAgentState(peerHostId: string, remoteAgentId: string, state: string, attention: string | null): void {
+    if (this.closed) return;
     const matching = this.repo.assignmentForTarget(peerHostId, remoteAgentId);
     if (
       !matching ||
@@ -4351,6 +4330,8 @@ export class OrchestrationService {
       // Fetch remote structured reports BEFORE marking completed & unlocking downstream DAG nodes
       // so upstream report refs are attached and `requireExplicitReport` is honored!
       const finalizeRemoteCompletion = () => {
+        // In-flight report reads can settle after the Host has closed its database.
+        if (this.closed) return;
         this.repo.write(() => {
           const latest = this.repo.assignmentForTarget(peerHostId, remoteAgentId);
           if (!latest || ["completed", "failed", "cancelled"].includes(latest.status)) return;

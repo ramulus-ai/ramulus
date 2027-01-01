@@ -287,6 +287,8 @@ export const Assignment = z.object({
   /** Deferred local worktree spec materialized lazily when the assignment actually launches (zero side effects while staged/pending). */
   pendingCreateWorktree: WorktreeInlineCreateSpec.nullable().optional(),
   remoteCreateWorktree: WorktreeInlineCreateSpec.nullable().optional(),
+  /** Origin from a confirmed remote checkout. Recheck its current dispatch grant on retry. */
+  remoteWorktreeSourceWorkspaceId: Id.optional(),
   remoteCancelPending: z.boolean().optional(),
   reason: z.string().nullable().default(null),
   blockerDetail: AssignmentBlockerDetail.nullable().optional(),

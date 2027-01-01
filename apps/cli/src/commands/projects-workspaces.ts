@@ -3,17 +3,21 @@ import { posix, resolve, win32 } from "node:path";
 import {
   type ChangeArea,
   DEFAULT_HOST_WORKTREE_DISCOVERY_SETTINGS,
+  defaultWorktreeBaseRef,
   type HostWorktreeDiscoverySettings,
   type HostWorktreeDiscoverySettingsUpdate,
   normalizePathComparisonKey,
+  shouldRefreshWorktreeBase,
 } from "@ramulus/core";
 import { flagBool, flagInt, flagList, flagStr } from "../framework/args.ts";
-import { resolveSingleTarget, resolveTargets, type TargetConnection } from "../framework/client.ts";
+import { requireHostMethod, resolveSingleTarget, resolveTargets, type TargetConnection } from "../framework/client.ts";
 import { assertReceiptAccepted, CliError, EXIT_ERROR, EXIT_USAGE } from "../framework/envelope.ts";
 import { listing, preview } from "../framework/output.ts";
 import type { CommandRegistry } from "../framework/registry.ts";
+import { cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
 import { worktreePs } from "./worktree-ps.ts";
+import { registerSparseCommands, sparseCreationFlags, sparseCreationOptions } from "./worktree-sparse.ts";
 
 /** A paired Host can use a different path syntax from the machine running the CLI. */
 function hostPath(target: TargetConnection, raw: string): string {
@@ -796,7 +800,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
             list
               .map(
                 (e) =>
-                  `${(e.workspaceId ?? "(unregistered)").padEnd(18)} ${(e.branch ?? "detached").padEnd(22)} ${e.primary ? "PRIMARY" : "WORKTREE"} dirty=${e.dirtyCount} agents=${e.activeAgents.length} ${e.path}`,
+                  `${(e.workspaceId ?? "(unregistered)").padEnd(18)} ${(e.branch ?? "detached").padEnd(22)} ${e.primary ? "PRIMARY" : "WORKTREE"} dirty=${e.dirtyCount} agents=${e.activeAgents.length} sparse=${e.sparseCheckout?.mode ?? "unknown"} ${e.path}`,
               )
               .join("\n"),
         };
@@ -825,11 +829,14 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
     },
   });
 
+  registerSparseCommands(registry);
+
   registry.register({
     family: "worktree",
     subcommand: "create",
     summary: "Atomically create a sibling Git Worktree and register it as a Workspace",
-    usage: "ramulus worktree create <branch> [--workspace <baseWs>] [--from <ref>] [--path <dir>] [--name <title>]",
+    usage:
+      "ramulus worktree create <branch> [--workspace <baseWs>] [--from <ref> | --from-default] [--path <dir>] [--name <title>] [--sparse-path <dir>] [--sparse-package <name-or-dir>] [--no-bootstrap]",
     flags: [
       {
         name: "workspace",
@@ -839,6 +846,11 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       },
       { name: "branch", type: "string", description: "Branch to create or check out (or pass as first argument)" },
       { name: "existing-branch", type: "boolean", description: "Check out an existing branch instead of creating one" },
+      {
+        name: "from-default",
+        type: "boolean",
+        description: "Use the repository default and refresh its origin branch when available",
+      },
       {
         name: "from",
         aliases: ["base-ref"],
@@ -859,6 +871,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         type: "boolean",
         description: "Skip automatic worktree bootstrap (.env copy / trusted setup)",
       },
+      ...sparseCreationFlags,
     ],
     mutating: true,
     requiredCapabilities: ["worktree.manage"],
@@ -881,16 +894,38 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
         });
       }
       const pathFlag = flagStr(parsed, "path");
+      const sparse = sparseCreationOptions(parsed, true, env);
+      const fromDefault = flagBool(parsed, "from-default");
+      const createBranch = !flagBool(parsed, "existing-branch");
+      if (fromDefault && (!createBranch || parsed.flags.has("from") || parsed.flags.has("base-ref"))) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_worktree_base",
+          message: cliText(
+            "Use --from-default only for a new branch without --from.",
+            "仅在新建分支且未指定 --from 时使用 --from-default。",
+            env,
+          ),
+        });
+      }
       const target = await resolveSingleTarget(parsed, env);
       try {
+        let baseRef = flagStr(parsed, "from", "base-ref") ?? null;
+        let refreshBase = false;
+        if (fromDefault) {
+          const branches = await requireHostMethod(target.client, "gitBranches")(sourceWorkspaceId);
+          baseRef = defaultWorktreeBaseRef(branches, branches.current);
+          refreshBase = shouldRefreshWorktreeBase(baseRef, branches);
+        }
         const receipt = assertReceiptAccepted(
           await target.client.command(
             "worktree.create",
             {
               sourceWorkspaceId,
               branch,
-              createBranch: !flagBool(parsed, "existing-branch"),
-              baseRef: flagStr(parsed, "from", "base-ref") ?? null,
+              createBranch,
+              baseRef,
+              ...(refreshBase ? { refreshBase: true } : {}),
               path: pathFlag ? hostPath(target, pathFlag) : null,
               name: flagStr(parsed, "name") ?? null,
               projectId: flagStr(parsed, "project") ?? null,
@@ -898,6 +933,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
               carryChanges: carryRaw,
               includeUntracked: !flagBool(parsed, "no-untracked"),
               runBootstrap: !flagBool(parsed, "no-bootstrap"),
+              ...sparse,
             },
             flagStr(parsed, "command-id"),
           ),
@@ -916,7 +952,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
     summary:
       "Transfer and continue an Agent session inside a new or existing sibling Worktree (optionally carrying dirty changes)",
     usage:
-      "ramulus worktree transfer [sourceAgentId] (--new-worktree <branch> | --to-workspace <wsId>) [--from <ref>] [--carry-changes none|copy|move] [--mode auto|native|context_carry] [--preset compact|standard|full] [--prompt <text>]",
+      "ramulus worktree transfer [sourceAgentId] (--new-worktree <branch> | --to-workspace <wsId>) [--from <ref>] [--carry-changes none|copy|move] [--sparse-path <dir>] [--sparse-package <name-or-dir>] [--no-bootstrap] [--mode auto|native|context_carry] [--preset compact|standard|full] [--prompt <text>]",
     flags: [
       { name: "agent", type: "string", description: "Source Agent ID (defaults to RAMULUS_AGENT_ID)" },
       {
@@ -953,6 +989,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       { name: "carry-changes", type: "string", description: "Dirty changes handling: none (default) | copy | move" },
       { name: "no-untracked", type: "boolean", description: "Exclude untracked files when carrying changes" },
       { name: "no-bootstrap", type: "boolean", description: "Skip worktree bootstrap on creation" },
+      ...sparseCreationFlags,
       { name: "turn", type: "string", description: "Optional source Turn ID to transfer from" },
       { name: "mode", type: "string", description: "Transfer fork mode: auto (default) | native | context_carry" },
       { name: "preset", type: "string", description: "Context carry budget preset: compact | standard | full" },
@@ -973,7 +1010,8 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
       const sourceAgentId = args[0] ?? flagStr(parsed, "agent") ?? env.RAMULUS_AGENT_ID;
       const targetWorkspaceId = flagStr(parsed, "to-workspace", "target-workspace");
       const newBranch = flagStr(parsed, "new-worktree", "branch");
-      if (!sourceAgentId || (!targetWorkspaceId && !newBranch)) {
+      const sparse = sparseCreationOptions(parsed, !!newBranch, env);
+      if (!sourceAgentId || Boolean(targetWorkspaceId) === Boolean(newBranch)) {
         throw new CliError({
           exitCode: EXIT_USAGE,
           code: "missing_argument",
@@ -1026,6 +1064,7 @@ export function registerProjectWorkspaceCommands(registry: CommandRegistry): voi
                     carryChanges: carryRaw,
                     includeUntracked: !flagBool(parsed, "no-untracked"),
                     runBootstrap: !flagBool(parsed, "no-bootstrap"),
+                    ...sparse,
                   }
                 : null,
               ...(flagStr(parsed, "turn") ? { fromTurnId: flagStr(parsed, "turn") } : {}),

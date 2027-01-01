@@ -684,6 +684,30 @@ Browser login handoffs survive navigation in the original session. Agents cannot
 
 - The Host stores the compaction boundary with the Agent’s context usage, clears pre-compaction samples awaiting persistence and excludes earlier items in the same turn from the current window. Turn history retains the original usage.
 
+### Worktree creation and selective checkout
+
+With `refreshBase`, creation requires Git fetch authority. The Host fetches a single literal branch from the configured `origin` and pins its commit before carrying edits or adding a checkout. It preserves local branches, tags and `FETCH_HEAD`. A failed fetch returns `worktree_base_fetch_failed` without exposing the remote URL. A changed sparse commit requires a new review.
+
+The Host registers the same command routes that it checks for Agent and Companion access. A refreshed Worktree request still requires write access to the source. Inline delegation, handoff and graph rollback preserve a Worktree after a move. Automatic cleanup never forces dirty removal, deletes an unmerged branch by force or cascades to children. An explicit cleanup request has its own policy.
+
+`sparse-choices` lists root folders and package manifests from the selected commit. The Host reads neither the working copies of manifests nor a recursive directory listing for this picker. `expectedSparseCommit` rejects a changed revision before branch creation.
+
+For a repository-root Workspace, `sparse-plan` reads committed package manifests in bounded Git batches without running setup. `sparse-checkout` returns the effective scope. Creation configures the cone before populating the index. `worktree.sparse.add` and `worktree.sparse.set` reserve the destination before reading Git. A shrink checks fresh tracked, untracked and ignored state. Recovery compares the actual scope with the recorded previous and intended directories. See [Worktree workflows](../../docs/en/architecture/project-worktree-workflows.md).
+
+For a reviewed `worktree.sparse.add`, the Host checks HEAD and the original cone before planning and again before the Git write. Reconciliation verifies the recorded repository, branch, commit and scope. The Host prevents concurrent dependency preparation, managed installation and scope changes in the same checkout.
+
+`sparse-file` checks one literal Git path against HEAD, the cone, the index and the filesystem. An unchanged skipped file or matching collapsed tree qualifies. The Host repeats the check inside the destination fence, adds only its parent and verifies that the file is present. File inspection does not scan manifests or execute pasted output.
+
+### Worktree dependency preparation
+
+`worktree-dependencies` checks the target commit, pnpm inputs and required local links. Authorized writers, including Agents and writable Companion Main sessions with Workspace access, can call `worktree.deps.prepare` without operator confirmation. The Host revalidates access and the checkout. For a fresh install in an eligible linked Worktree, it runs filtered pnpm offline with a frozen lockfile. It disables lifecycle scripts and pnpm hooks and opens no terminal.
+
+Preparation never installs over existing `node_modules`. In pnpm 10’s isolated layout, the Host can restore missing symlinks for direct workspace and third-party dependencies. Before creating any link, it verifies the layout, matches installed lockfile entries to the committed ones and checks every candidate path, target and package manifest on disk. Only ignored paths outside the index and HEAD qualify. A peer-dependent package must match the private hoist for its exact snapshot. Repair preserves existing files and links. It starts no pnpm process or terminal, makes no network requests and runs no scripts.
+
+The Host returns `reused` when dependencies pass unchanged and `prepared` after a verified install or repair. Only a successful repair adds `result.repairedLinks` to the receipt as a decimal string. The CLI exposes this count as a number in `data.repairedLinks`. Unclear layouts, unexpected links and missing targets require inspection. A cache miss or failed verification can return `review_required` with a reason. A stale commit or unsafe input can cause rejection. Rerun the importing package’s test or build.
+
+Only an operator can request a regular `worktree.deps.install`. With `onlyIfMissing`, a fresh link check can skip the launch. If a terminal starts, check its exit code and recheck the links. If a launch reply is lost, the Host looks up the terminal by ID. Recover the original receipt before retrying an uncertain operation. Neither command changes bootstrap trust.
+
 ## Command and recovery semantics
 
 Companion matter updates compare an optional `expectedVersion` with the current `MATTER.md` fingerprint before replacing the file. On conflict, read the latest file and review the local draft. The Host generates the metadata header. Existing files are left untouched on upgrade. Use matching Host and Workbench versions for stale-write protection.
