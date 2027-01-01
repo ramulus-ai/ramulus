@@ -248,13 +248,15 @@ export function ReadOnlyTextFile({
   text,
   error,
   reload,
+  refreshing,
   onSendSelection,
   add,
 }: {
   path: string;
   text: string | undefined;
   error: string;
-  reload: () => void;
+  reload: (() => void) | undefined;
+  refreshing: boolean;
   add: (() => void) | undefined;
   onSendSelection: ComponentProps<typeof SourcePreview>["onSendSelection"];
 }) {
@@ -275,8 +277,8 @@ export function ReadOnlyTextFile({
       setMode,
       allowSplit: allowSplit && text !== undefined,
       add: add && { label: t("sel.addToChat"), icon: "comment", run: add },
-      reload,
-      reloadDisabled: text === undefined && !error,
+      reload: () => reload?.(),
+      reloadDisabled: !reload || refreshing || (text === undefined && !error),
       copy: [pathCopyItem(api, path, false)],
       copyContent:
         text === undefined
@@ -295,6 +297,7 @@ export function ReadOnlyTextFile({
   return (
     <PreviewHeaderProvider value={header.contextValue}>
       <div ref={rootRef} className="file-preview">
+        {refreshing && <div className="swr-bar" aria-hidden="true" />}
         <FilePreviewHeader header={header} name={name} dir={path.slice(0, -name.length)} title={path} resetKey={path}>
           <TextFileControls
             kind={text === undefined ? null : kind}

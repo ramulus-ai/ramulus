@@ -95,7 +95,14 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
       )}
       {file ? (
         path ? (
-          <TeamFile tabKey={tabKey} key={scopeKey} path={path} workspace={workspace} session={session} />
+          <TeamFile
+            offline={!!source.offline}
+            tabKey={tabKey}
+            key={scopeKey}
+            path={path}
+            workspace={workspace}
+            session={session}
+          />
         ) : (
           <div className="empty-note">
             <button type="button" className="btn" onClick={() => api.setRight(true)}>

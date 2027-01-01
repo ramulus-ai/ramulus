@@ -7,6 +7,7 @@ import { classifyUserError } from "../errors.ts";
 
 export interface UseHostResourceOptions<T = unknown> {
   sizeOf?: (data: T) => number;
+  formatError?: (error: unknown) => string;
   staleTimeMs?: number;
   gcTimeMs?: number;
   tags?: readonly string[];
@@ -30,7 +31,7 @@ export interface HostResourceState<T> {
 }
 
 interface FetchStatus {
-  host: HostStore;
+  host: Pick<HostStore, "resources">;
   key: string | null;
   inFlight: boolean;
   refreshing: boolean;
@@ -55,7 +56,7 @@ function isEntryStale<T>(entry: ResourceEntry<T> | null, staleTimeMs?: number): 
 }
 
 export function useHostResource<T>(
-  host: HostStore,
+  host: Pick<HostStore, "resources">,
   key: string | null,
   fetcher: (signal: AbortSignal) => Promise<T>,
   options?: UseHostResourceOptions<T>,
@@ -68,6 +69,8 @@ export function useHostResource<T>(
   const sizeOf = options?.sizeOf;
   const tagsKey = options?.tags?.join("\0") ?? "";
 
+  const formatError = useRef(options?.formatError);
+  formatError.current = options?.formatError;
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
   const tagsRef = useRef(options?.tags);
@@ -209,7 +212,7 @@ export function useHostResource<T>(
         key,
         inFlight: false,
         refreshing: false,
-        error: keepCached ? null : problem.message,
+        error: keepCached ? null : (formatError.current?.(err) ?? problem.message),
         ...(!keepCached && err instanceof HostRequestError ? { errorCode: err.code } : {}),
         retryable: problem.retryable,
       });

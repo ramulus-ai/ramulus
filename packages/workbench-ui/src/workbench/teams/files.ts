@@ -24,7 +24,7 @@ export function teamFileHandoff(api: ShellApi, key: string, session: TeamSession
       return;
     }
     const token = fileMentionToken(selection ? formatSelectionCopyRef({ path, ...selection }) : path);
-    const line = [draft.text, token].filter(Boolean).join(draft.text.endsWith("\n") ? "" : " ");
+    const line = [draft.text, token].filter(Boolean).join(/\s$/.test(draft.text) ? "" : " ");
     const text = selection && !selection.referenceOnly ? appendQuote(line, selection.text) : `${line} `;
     if (text.trim().length > 32000) {
       api.overlays.toast(api.t("team.tooLong"), { kind: "err" });

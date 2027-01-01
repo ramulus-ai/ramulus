@@ -915,6 +915,21 @@ it("renders shared Markdown with source controls but no active links, remote med
   expect(labels).not.toContain(api.t("sel.addToChat"));
   expect(screen.getByRole("button", { name: "Source" })).toBeTruthy();
   expect(document.querySelector(".preview-document a[href],.preview-document img[src],.fv-save")).toBeNull();
+  go(active);
+  go(file);
+  expect(screen.getByText("Check the guide")).toBeTruthy();
+  expect(connection.files).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: api.t("file.actions") }));
+  const reload = vi
+    .mocked(api.overlays.menu)
+    .mock.calls.at(-1)?.[1]
+    .find((item) => item.label === api.t("file.reload"));
+  vi.mocked(connection.files).mockResolvedValueOnce({ text: "# Revised guide", entries: [] });
+  act(() => reload?.run?.());
+  expect(await screen.findByText("Revised guide")).toBeTruthy();
+  expect(connection.files).toHaveBeenCalledTimes(2);
+  act(() => teamDirectoryFor(api).disconnect("id"));
+  expect(screen.queryByText("Revised guide")).toBeNull();
 });
 
 it("searches granted messages and files from the palette without querying personal history or files", async () => {
@@ -1020,4 +1035,36 @@ it("keeps the request summary visible when the Host supplies no permitted answer
   expect(card?.textContent).toContain("Check permissions");
   expect(card?.textContent).toContain(api.t("team.blocked"));
   expect(card?.querySelector("button.btn")).toBeNull();
+});
+
+it("shares one text read across panes and drops it on a new grant", async () => {
+  const { api, connection, session } = renderWorkspace("one", "read");
+  cleanup();
+  const file = teamTab("id", "w", "~same");
+  session.paths.set(file, "guide.md");
+  vi.mocked(connection.files)
+    .mockResolvedValueOnce({ text: "# First grant", entries: [] })
+    .mockResolvedValueOnce({ text: "# Next grant", entries: [] });
+  render(
+    <I18nProvider i18n={createI18n("en")}>
+      <ShellContext.Provider value={api}>
+        <UiContext.Provider value={api.ui}>
+          <TeamTab tabKey={file} />
+          <TeamTab tabKey={file} />
+        </UiContext.Provider>
+      </ShellContext.Provider>
+    </I18nProvider>,
+  );
+  await waitFor(() => expect(screen.getAllByText("First grant")).toHaveLength(2));
+  expect(connection.files).toHaveBeenCalledTimes(1);
+  const next = {
+    ...session,
+    ...createTeamViewState(),
+    view: { ...session.view, sharingRevision: session.view.sharingRevision + 1 },
+  };
+  next.paths.set(file, "guide.md");
+  act(() => teamDirectoryFor(api).store.setState((rows) => rows.map((row) => ({ ...row, session: next })), true));
+  expect(screen.queryByText("First grant")).toBeNull();
+  await waitFor(() => expect(screen.getAllByText("Next grant")).toHaveLength(2));
+  expect(connection.files).toHaveBeenCalledTimes(2);
 });
