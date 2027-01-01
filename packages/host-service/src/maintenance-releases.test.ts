@@ -353,6 +353,7 @@ function fixture(path: string, version: string, metadata: Record<string, unknown
     "builtins/test",
     "cli/main.mjs",
     "host/mcp-code-worker.mjs",
+    "host/conversation-page-worker.mjs",
     "host/wal-checkpoint-worker.mjs",
     "node_modules/node-pty/package.json",
     "node_modules/better-sqlite3/package.json",
@@ -370,6 +371,18 @@ function fixture(path: string, version: string, metadata: Record<string, unknown
     JSON.stringify({ schemaVersion: 1, hostEntry: sha(version), supervisor: sha(version), ...metadata }),
   );
 }
+
+it("checks the conversation worker digest when declared and accepts earlier manifests without it", () => {
+  const cfg = config();
+  fixture(cfg.home, "1.0.0", { conversationPageWorker: sha("1.0.0") });
+  const worker = join(dirname(cfg.entry), "conversation-page-worker.mjs");
+  expect(snapshotBuild(cfg, cfg.entry, "1.0.0")).toBeDefined();
+  writeFileSync(worker, "substituted");
+  expect(() => snapshotBuild(cfg, cfg.entry, "1.0.0")).toThrow("integrity");
+  fixture(cfg.home, "1.0.0");
+  rmSync(worker);
+  expect(snapshotBuild(cfg, cfg.entry, "1.0.0")).toBeDefined();
+});
 
 it("stages a verified native tree, persists only a confirmed switch and rechecks every reused file", async () => {
   const cfg = config();

@@ -34,6 +34,7 @@ const entries = {
   hostEntry: "host/main.mjs",
   supervisor: "host/supervisor.mjs",
   mcpWorker: "host/mcp-code-worker.mjs",
+  conversationPageWorker: "host/conversation-page-worker.mjs",
   walCheckpointWorker: "host/wal-checkpoint-worker.mjs",
   ptyHolder: "host/pty-holder.mjs",
   agentHolder: "host/agent-holder.mjs",

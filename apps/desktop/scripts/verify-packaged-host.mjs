@@ -412,6 +412,18 @@ export function verifyPackagedResources(resourcesDir, options = {}) {
       hint: "Resources/host/mcp-code-worker.mjs must be fully self-contained",
     });
   }
+  const conversationPageWorkerEntry = join(hostDir, "conversation-page-worker.mjs");
+  const conversationPageWorkerStat = statSync(conversationPageWorkerEntry, { throwIfNoEntry: false });
+  if (!conversationPageWorkerStat?.isFile() || conversationPageWorkerStat.size === 0) {
+    throw new Error(
+      `Packaged Ramulus Host conversation compact worker entry is missing or empty at ${conversationPageWorkerEntry}`,
+    );
+  }
+  verifySelfContainedJsBundle(conversationPageWorkerEntry, {
+    label: "Packaged conversation compact worker bundle",
+    allowedExternals: ["better-sqlite3"],
+    hint: "Resources/host/conversation-page-worker.mjs must bundle Host code and may keep only better-sqlite3 external",
+  });
   const walWorkerEntry = join(hostDir, "wal-checkpoint-worker.mjs");
   const walWorkerStat = statSync(walWorkerEntry, { throwIfNoEntry: false });
   if (!walWorkerStat?.isFile() || walWorkerStat.size === 0) {

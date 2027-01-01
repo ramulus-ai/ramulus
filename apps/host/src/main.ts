@@ -43,6 +43,7 @@ import { loadConfig } from "./config.ts";
 import { createLanListeners } from "./connections/lan-listeners.ts";
 import { watchHostNetwork } from "./connections/network-watch.ts";
 import { configuredDirectRoutes, startConfiguredRelay } from "./connections/relay-runtime.ts";
+import { warmCompactConversationWorker } from "./conversation-page.ts";
 import type { DevChildMessage, DevParentMessage } from "./dev/protocol.ts";
 import { createComputerExtension } from "./extensions/computer.ts";
 import {
@@ -423,6 +424,7 @@ app = createApp(host, {
   hangWatchdog,
   ...(managed ? { previousAsset: previousDesktopWebAssets(config.home) } : {}),
 });
+warmCompactConversationWorker();
 const resolvedAgentSocketPath = resolveAgentSocketPath(config.dataDir);
 if (resolvedAgentSocketPath) {
   agentApp = createApp(host, { agentSocket: true, hangWatchdog });
