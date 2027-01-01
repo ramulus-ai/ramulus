@@ -2,7 +2,7 @@
 // optimistic send + immediate 0s timing, critically-damped auto-follow scroll with floating
 // jump-to-latest pill, and composer dock. Reads through the store; writes only through commands.
 
-import { cacheScopeKey, conversationChangeHint, newCommandId } from "@ramulus/client";
+import { type ConversationState, cacheScopeKey, conversationChangeHint, newCommandId } from "@ramulus/client";
 import type {
   Agent,
   AttachmentRef,
@@ -184,6 +184,18 @@ const EMPTY_TURNS: Turn[] = [];
 const EMPTY_QUESTIONS: ItemOf<"question">[] = [];
 const quietQuestionsKey = (item: ItemOf<"question">) => `thread:${item.agentId}:quiet-questions:${item.turnId}`;
 const FIND_SCOPES: readonly ConversationSearchScope[] = ["all", "messages", "tools", "errors", "reasoning"];
+
+export function retainPresentedConversation(
+  previous: { agentId: string; conv: ConversationState | undefined },
+  agentId: string,
+  conv: ConversationState | undefined,
+): { agentId: string; conv: ConversationState | undefined } {
+  if (previous.agentId === agentId && previous.conv === conv) return previous;
+  if (previous.agentId !== agentId || previous.conv?.status !== "ready" || conv?.status === "ready") {
+    return { agentId, conv };
+  }
+  return previous;
+}
 const AUTO_LOAD_EDGE_MIN_PX = 160;
 const AUTO_LOAD_EDGE_MAX_PX = 320;
 const WHEEL_LOAD_EDGE_PX = 16;
@@ -557,9 +569,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   });
   const conv = useConversation(agentId, hidden || !findOpen || !trimmedFindQuery);
   const presented = useRef({ agentId, conv });
-  if (!hidden || presented.current.agentId !== agentId || conv?.status !== "ready") {
-    presented.current = { agentId, conv };
-  }
+  // Keep the last ready projection as the rendered thread while a refresh, reconnect, or
+  // cache read briefly exposes a non-ready snapshot. The status from `conv` still drives the
+  // recovery notice, while replacing the actual rows with an empty loading projection would
+  // clear the scroller and make a returning tab visibly jump.
+  const nextPresented = retainPresentedConversation(presented.current, agentId, conv);
+  if (nextPresented !== presented.current) presented.current = nextPresented;
   const threadConv = presented.current.conv;
   const ws = useVisibleHostTree((s) => (agent ? s.workspaces.find((w) => w.id === agent.workspaceId) : undefined));
   const wsSource = useWorkspaceHostSource(ws?.id ?? null);
@@ -710,7 +725,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const [newerError, setNewerError] = useState<string | null>(null);
   const [latestRequest, setLatestRequest] = useState<{ agentId: string; intent: "open" | "return" } | null>(null);
   const returningLatest = latestRequest?.agentId === agentId;
-  const openingLatest = returningLatest && latestRequest.intent === "open" && !!conv?.hasNewer;
+  const openingLatest = returningLatest && latestRequest.intent === "open" && !!threadConv?.hasNewer;
   const [latestError, setLatestError] = useState<string | null>(null);
   const findInputRef = useRef<HTMLInputElement>(null);
   const threadRef = useRef<ThreadViewHandle>(null);
@@ -786,14 +801,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // into a matching-height `.thread-origin-cap` with 0px scrollMargin collapse.
   const sawHasMoreRef = useRef<{ agentId: string; seen: boolean }>({
     agentId,
-    seen: Boolean(conv?.hasMore),
+    seen: Boolean(threadConv?.hasMore),
   });
   if (sawHasMoreRef.current.agentId !== agentId) {
-    sawHasMoreRef.current = { agentId, seen: Boolean(conv?.hasMore) };
-  } else if (conv?.hasMore) {
+    sawHasMoreRef.current = { agentId, seen: Boolean(threadConv?.hasMore) };
+  } else if (threadConv?.hasMore) {
     sawHasMoreRef.current.seen = true;
   }
-  const showOriginCap = Boolean(conv?.status === "ready" && !conv.hasMore && sawHasMoreRef.current.seen && !conv.error);
+  const showOriginCap = Boolean(
+    threadConv?.status === "ready" && !threadConv.hasMore && sawHasMoreRef.current.seen && !threadConv.error,
+  );
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: retry missing conversation load when Host connection transitions to live
   useEffect(() => {
@@ -969,7 +986,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentId, api.host, api.overlays, t],
   );
 
-  const latestTurn = conv?.hasNewer ? undefined : conv?.turns.at(-1);
+  const latestTurn = threadConv?.hasNewer ? undefined : threadConv?.turns.at(-1);
   // A start event can reach the client before its matching Agent row. A newer,
   // settled Agent row supersedes a stale running turn in the cached window.
   const hostRunning =
@@ -980,7 +997,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // historical window alone cannot establish a currently running turn.
   const reconnecting = connection === "reconnecting";
   const liveTurnId =
-    (live || reconnecting) && hostRunning && !conv?.cached && latestTurn?.status === "running" ? latestTurn.id : null;
+    (live || reconnecting) && hostRunning && !threadConv?.cached && latestTurn?.status === "running"
+      ? latestTurn.id
+      : null;
   const agentRef = useRef(agent);
   agentRef.current = agent;
   const hostRunningRef = useRef(hostRunning);
@@ -1030,12 +1049,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     if (pending) {
       const { baseTurnIndex } = pending;
       const candidate = pending.turnId
-        ? conv?.turns.find((turn) => turn.id === pending.turnId)
+        ? threadConv?.turns.find((turn) => turn.id === pending.turnId)
         : baseTurnIndex === null
-          ? conv?.turns.findLast((turn) => turn.startedAt >= pending.startedAt - 1000)
-          : conv?.turns.find((turn) => turn.index === baseTurnIndex + 1);
+          ? threadConv?.turns.findLast((turn) => turn.startedAt >= pending.startedAt - 1000)
+          : threadConv?.turns.find((turn) => turn.index === baseTurnIndex + 1);
       const input =
-        candidate && conv?.items.find((item) => item.kind === "user_message" && item.turnId === candidate.id);
+        candidate && threadConv?.items.find((item) => item.kind === "user_message" && item.turnId === candidate.id);
       if (candidate && input?.kind === "user_message" && (pending.turnId || input.text === pending.text)) {
         matchedTurn = { turnId: candidate.id, commandId: pending.commandId, startedAt: pending.startedAt };
       } else if (!input || baseTurnIndex === null) {
@@ -1047,7 +1066,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       if ((!hostRunning && origin?.commandId !== cmd.commandId) || (hostRunning && cmd.mode === "steer")) {
         // After reload the local turn index is gone. Suppress a duplicate visual echo
         // without treating a matching message as proof of command acceptance.
-        const alreadyVisible = conv?.items.some(
+        const alreadyVisible = threadConv?.items.some(
           (item) =>
             item.kind === "user_message" &&
             item.createdAt >= submitted.startedAt - 1000 &&
@@ -1076,7 +1095,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       const claimedTurns = new Set<string>(nextReconciledTurns.keys());
       for (const launch of queueLaunches) {
         if (launch.steer) {
-          const confirmed = conv?.items.find(
+          const confirmed = threadConv?.items.find(
             (item) =>
               item.kind === "user_message" &&
               !claimedItems.has(item.id) &&
@@ -1103,17 +1122,19 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         } else {
           const baseTurnIndex = launch.baseTurnIndex;
           const candidate = launch.turnId
-            ? conv?.turns.find((turn) => turn.id === launch.turnId)
+            ? threadConv?.turns.find((turn) => turn.id === launch.turnId)
             : baseTurnIndex !== null
-              ? conv?.turns.find(
+              ? threadConv?.turns.find(
                   (turn) =>
                     !claimedTurns.has(turn.id) &&
                     turn.index > baseTurnIndex &&
                     turn.startedAt >= launch.startedAt - 2000,
                 )
-              : conv?.turns.findLast((turn) => !claimedTurns.has(turn.id) && turn.startedAt >= launch.startedAt - 2000);
+              : threadConv?.turns.findLast(
+                  (turn) => !claimedTurns.has(turn.id) && turn.startedAt >= launch.startedAt - 2000,
+                );
           const input =
-            candidate && conv?.items.find((item) => item.kind === "user_message" && item.turnId === candidate.id);
+            candidate && threadConv?.items.find((item) => item.kind === "user_message" && item.turnId === candidate.id);
           if (candidate && input?.kind === "user_message" && (launch.turnId || input.text === launch.text)) {
             claimedTurns.add(candidate.id);
             if (nextReconciledTurns === reconciledTurns) nextReconciledTurns = new Map(reconciledTurns);
@@ -1152,7 +1173,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [
     agent?.accountTransfer,
     agentId,
-    conv,
     firstPrompt,
     handoff,
     hostRunning,
@@ -1160,6 +1180,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     reconciledItems,
     reconciledTurns,
     submission,
+    threadConv,
     turnStartOverrides,
   ]);
 
@@ -1202,7 +1223,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     ((activeOptimistic !== null && !activeOptimistic.steer) || extraOptimisticSends.some((s) => !s.steer));
   // The composer and branch switcher only depend on these immutable rows. A text
   // or tool-output delta can reuse their projection, including corrected Host rows.
-  const items = conv?.items ?? EMPTY_ITEMS;
+  const items = threadConv?.items ?? EMPTY_ITEMS;
   const conversationHint = conversationChangeHint(threadConv);
   const previousControls = useRef<Item[] | null>(null);
   const controls = useMemo(() => {
@@ -1413,6 +1434,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [followUps, hostRunning, submission]);
   const running = hostRunning || sendingOptimistically;
   const convReady = conv?.status === "ready";
+  const threadReady = threadConv?.status === "ready";
   const showReconnect = useDelayedPending(!convReady && connection === "reconnecting");
 
   const {
@@ -1430,15 +1452,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   } = useThreadScroll({
     agentId,
     paneId,
-    ready: !openingLatest && (convReady || activeOptimistic !== null),
-    isCached: Boolean(conv?.cached),
+    ready: !openingLatest && (threadReady || activeOptimistic !== null),
+    isCached: Boolean(threadConv?.cached),
     windowTurns: threadConv?.turns,
     onReaderIntent: transientJumpEntryId && !findOpen ? () => setTransientJumpEntryId(null) : undefined,
     pendingSend: hasNewTurnOptimistic,
     offsetForAnchor: (anchor: ThreadReadingAnchor) => threadRef.current?.offsetForAnchor(anchor),
   });
 
-  const readingTail = pinned && convReady && !conv?.hasNewer;
+  const readingTail = pinned && threadReady && !threadConv?.hasNewer;
   const entries = useReadingWork(agentId, timeline, projected, readingTail, scrollRef);
   const lastEntryIds = useRef<string[]>([]);
   const entryIds = useMemo(() => {
@@ -1448,10 +1470,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     return lastEntryIds.current;
   }, [entries]);
   const readingTurn = useMemo(() => {
-    if (!conv || conv.status !== "ready") return undefined;
-    if (readingTail) return conv.turns.at(-1);
+    if (!threadConv || threadConv.status !== "ready") return undefined;
+    if (readingTail) return threadConv.turns.at(-1);
     if (!readingEntryId) return undefined;
-    const item = conv.items.find((item) => item.id === readingEntryId);
+    const item = threadConv.items.find((item) => item.id === readingEntryId);
     const entry = !item && entries.find((entry) => entry.id === readingEntryId);
     const turnId =
       item?.turnId ||
@@ -1463,13 +1485,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             : "items" in entry
               ? entry.items[0]?.turnId
               : undefined));
-    return turnId ? conv.turns.find((turn) => turn.id === turnId) : undefined;
-  }, [conv, entries, readingEntryId, readingTail]);
+    return turnId ? threadConv.turns.find((turn) => turn.id === turnId) : undefined;
+  }, [entries, readingEntryId, readingTail, threadConv]);
   const readTurnId = readingTurn?.id;
   const readTurnIndex = readingTurn?.index;
   useEffect(() => {
     const viewport = scrollRef.current;
-    if (!viewport || hidden || !convReady) return;
+    if (!viewport || hidden || !threadReady) return;
     const doc = viewport.ownerDocument;
     let active = false;
     const update = (next: boolean) => {
@@ -1494,15 +1516,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       doc.removeEventListener("selectionchange", onSelectionChange);
       update(false);
     };
-  }, [agentId, api.host, convReady, hidden, scrollRef, setTextSelection]);
+  }, [agentId, api.host, hidden, scrollRef, setTextSelection, threadReady]);
   useEffect(() => {
     if (hidden || scrollRef.current?.closest("[data-pane]")?.getAttribute("data-focus") === "false") return;
-    if (!conv?.hasNewer || readingTail) api.host.setConversationReadAnchor?.(agentId, null);
+    if (!threadConv?.hasNewer || readingTail) api.host.setConversationReadAnchor?.(agentId, null);
     else if (readTurnIndex !== undefined) api.host.setConversationReadAnchor?.(agentId, readTurnIndex);
-  }, [agentId, api.host, conv?.hasNewer, hidden, readingTail, readTurnIndex, scrollRef]);
+  }, [agentId, api.host, hidden, readingTail, readTurnIndex, scrollRef, threadConv?.hasNewer]);
   useEffect(() => {
     const client = api.host.client;
-    if (hidden || !live || conv?.cached || !readTurnId || !client.saveReadAnchor) return;
+    if (hidden || !live || threadConv?.cached || !readTurnId || !client.saveReadAnchor) return;
     let active = true;
     const timer = setTimeout(() => {
       readAnchorWriteRef.current = readAnchorWriteRef.current.then(async () => {
@@ -1521,9 +1543,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       active = false;
       clearTimeout(timer);
     };
-  }, [agentId, api.host.client, conv?.cached, hidden, live, readTurnId, scrollRef]);
+  }, [agentId, api.host.client, hidden, live, readTurnId, scrollRef, threadConv?.cached]);
   useEffect(() => {
-    if (hidden || !windowForeground || !paneFocused || overlayCovered || !live || !readingTail || conv?.cached) {
+    if (hidden || !windowForeground || !paneFocused || overlayCovered || !live || !readingTail || threadConv?.cached) {
       readAttemptRef.current = null;
       return;
     }
@@ -1539,12 +1561,12 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     agent?.updatedAt,
     agentId,
     api.host,
-    conv?.cached,
     hidden,
     live,
     overlayCovered,
     paneFocused,
     readingTail,
+    threadConv?.cached,
     windowForeground,
   ]);
 
@@ -1559,16 +1581,16 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // remounts, and tab returns never replay opacity or tail-stagger jumps.
   const loadRevealRef = useRef<{ agentId: string; sawLoading: boolean; retired: boolean }>({
     agentId,
-    sawLoading: !firstPrompt && (!conv || conv.status === "loading"),
+    sawLoading: !firstPrompt && (!threadConv || threadConv.status === "loading"),
     retired: false,
   });
   if (loadRevealRef.current.agentId !== agentId) {
     loadRevealRef.current = {
       agentId,
-      sawLoading: !firstPrompt && (!conv || conv.status === "loading"),
+      sawLoading: !firstPrompt && (!threadConv || threadConv.status === "loading"),
       retired: false,
     };
-  } else if (!firstPrompt && (!conv || conv.status === "loading")) {
+  } else if (!firstPrompt && (!threadConv || threadConv.status === "loading")) {
     loadRevealRef.current.sawLoading = true;
     loadRevealRef.current.retired = false;
   }
@@ -1582,7 +1604,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   );
   useEffect(() => {
     const st = loadRevealRef.current;
-    if (!st.sawLoading || st.retired || conv?.status !== "ready") return;
+    if (!st.sawLoading || st.retired || threadConv?.status !== "ready") return;
     if (hidden || activeOptId) {
       st.retired = true;
       setLoadRevealTick((v) => v + 1);
@@ -1595,14 +1617,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       }
     }, 320);
     return () => clearTimeout(timer);
-  }, [activeOptId, agentId, conv?.status, hidden]);
+  }, [activeOptId, agentId, hidden, threadConv?.status]);
 
-  const { freshIds, prependedIds } = useThreadArrivals(agentId, convReady, entryIds, Boolean(conv?.cached));
+  const { freshIds, prependedIds } = useThreadArrivals(agentId, threadReady, entryIds, Boolean(threadConv?.cached));
   const unseenReplies = useUnseenReplies(
     agentId,
     entries,
     freshIds,
-    !pinned && convReady && !conv?.cached && !conv?.hasNewer,
+    !pinned && threadReady && !threadConv?.cached && !threadConv?.hasNewer,
   );
 
   const stop = useCallback(async () => {
@@ -1799,8 +1821,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentId, api.host, beginPrependAnchor, t],
   );
 
-  const olderBusy = loadingOlder || Boolean(conv?.loadingOlder);
-  const newerBusy = loadingNewer || Boolean(conv?.loadingNewer);
+  const olderBusy = loadingOlder || Boolean(threadConv?.loadingOlder);
+  const newerBusy = loadingNewer || Boolean(threadConv?.loadingNewer);
   const showOlderLoading = useDelayedPending(olderBusy, 180);
   const showReturningLatest = useDelayedPending(returningLatest, 180);
 
@@ -1814,9 +1836,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       !button ||
       pinned ||
       !windowForeground ||
-      !conv?.hasMore ||
-      conv.oldestTurnIndex == null ||
-      conv.cached ||
+      !threadConv?.hasMore ||
+      threadConv.oldestTurnIndex == null ||
+      threadConv.cached ||
       hidden ||
       !live ||
       olderBusy ||
@@ -1842,9 +1864,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [
     agentId,
     api.host,
-    conv?.cached,
-    conv?.hasMore,
-    conv?.oldestTurnIndex,
+    threadConv?.cached,
+    threadConv?.hasMore,
+    threadConv?.oldestTurnIndex,
     hidden,
     live,
     olderBusy,
@@ -1883,10 +1905,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const followVisibleTail = useCallback(
     (entry: HTMLElement) => {
       const el = scrollRef.current;
-      if (!el || !el.clientHeight || conv?.hasNewer) return false;
+      if (!el || !el.clientHeight || threadConv?.hasNewer) return false;
       const maxTop = el.scrollHeight - el.clientHeight;
       if (maxTop > 0) {
-        if (pendingJump?.turnIndex !== conv?.turns.at(-1)?.index) return false;
+        if (pendingJump?.turnIndex !== threadConv?.turns.at(-1)?.index) return false;
         const viewport = el.getBoundingClientRect();
         const top = (entry.getBoundingClientRect().top - viewport.top) / threadScrollScale(el, viewport.height);
         const margin = Number.parseFloat(getComputedStyle(entry).scrollMarginTop) || 0;
@@ -1895,7 +1917,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       jumpToLatest();
       return true;
     },
-    [conv, jumpToLatest, pendingJump, scrollRef],
+    [jumpToLatest, pendingJump, scrollRef, threadConv],
   );
 
   const readAround = useCallback(
@@ -1941,13 +1963,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   const turnIndexById = useMemo(() => {
     const map = new Map<string, number>();
-    if (conv?.turns) {
-      for (const turn of conv.turns) map.set(turn.id, turn.index);
+    if (threadConv?.turns) {
+      for (const turn of threadConv.turns) map.set(turn.id, turn.index);
     }
     return map;
-  }, [conv?.turns]);
+  }, [threadConv?.turns]);
 
-  const hasConversationWindow = Boolean(conv?.hasMore || conv?.hasNewer);
+  const hasConversationWindow = Boolean(threadConv?.hasMore || threadConv?.hasNewer);
   const canRemoteSearch = typeof api.host.client.searchConversation === "function";
   const useRemoteFind = Boolean(findOpen && trimmedFindQuery && hasConversationWindow && canRemoteSearch);
 
@@ -2327,19 +2349,19 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   }, [agentId, detachForNavigation, openLatest]);
 
   useEffect(() => {
-    if (!conv?.hasMore || conv.oldestTurnIndex !== autoOlderCursorRef.current) {
+    if (!threadConv?.hasMore || threadConv.oldestTurnIndex !== autoOlderCursorRef.current) {
       autoOlderCursorRef.current = null;
     }
-  }, [conv?.hasMore, conv?.oldestTurnIndex]);
+  }, [threadConv?.hasMore, threadConv?.oldestTurnIndex]);
 
   useEffect(() => {
-    if (!conv?.hasNewer || conv.newestTurnIndex !== autoNewerCursorRef.current) {
+    if (!threadConv?.hasNewer || threadConv.newestTurnIndex !== autoNewerCursorRef.current) {
       autoNewerCursorRef.current = null;
     }
-  }, [conv?.hasNewer, conv?.newestTurnIndex]);
+  }, [threadConv?.hasNewer, threadConv?.newestTurnIndex]);
 
-  const oldestCursor = conv?.hasMore && conv.oldestTurnIndex != null ? conv.oldestTurnIndex : null;
-  const newestCursor = conv?.hasNewer && conv.newestTurnIndex != null ? conv.newestTurnIndex : null;
+  const oldestCursor = threadConv?.hasMore && threadConv.oldestTurnIndex != null ? threadConv.oldestTurnIndex : null;
+  const newestCursor = threadConv?.hasNewer && threadConv.newestTurnIndex != null ? threadConv.newestTurnIndex : null;
   const canAutoLoadOlder = Boolean(oldestCursor != null && !olderBusy && !olderError && api.host.loadOlderTurns);
   const canAutoLoadNewer = Boolean(
     newestCursor != null && !newerBusy && !returningLatest && !newerError && api.host.loadNewerTurns,
@@ -2376,7 +2398,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     prevPinnedForAutoRef.current = pinned;
     if (!justDetachedFromTail && !justReachedBottom) return;
     const el = scrollRef.current;
-    if (!el || hidden || !live || !convReady || conv?.cached) return;
+    if (!el || hidden || !live || !threadReady || threadConv?.cached) return;
     if (
       el.clientHeight <= 0 ||
       el.scrollHeight <= el.clientHeight + 4 ||
@@ -2412,14 +2434,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       autoNewerCursorRef.current = st.newestCursor;
       void st.handleLoadNewer();
     }
-  }, [conv?.cached, convReady, hidden, live, pinned, scrollRef]);
+  }, [hidden, live, pinned, scrollRef, threadConv?.cached, threadReady]);
 
   // Seamlessly load adjacent pages as the reader scrolls into the top (earlier) or bottom (newer history) boundary.
   // Listeners stay attached across page loads so prevTop tracking and scroll continuity never reset mid-glide.
   // biome-ignore lint/correctness/useExhaustiveDependencies: reset baseline prevTop cleanly when agentId switches
   useEffect(() => {
     const el = scrollRef.current;
-    if (!el || hidden || !live || !convReady || conv?.cached) return;
+    if (!el || hidden || !live || !threadReady || threadConv?.cached) return;
 
     let prevTop = el.scrollTop;
     const triggerOlder = () => {
@@ -5064,7 +5086,9 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const historyRecovery =
     historyNotice && !jumpRead ? (
       <div
-        className={`notice conv-history-recovery${showReconnect && conv?.status !== "error" ? "" : " err"}`}
+        className={`notice conv-history-recovery${threadReady ? " thread-cache-banner" : ""}${
+          showReconnect && conv?.status !== "error" ? "" : " err"
+        }`}
         role="status"
       >
         <Icon name="info" cls="sm" />
@@ -5219,7 +5243,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   // The composer also treats pending input and optimistic sends as busy.
   // Only show continuous execution cues for confirmed, connected work.
   const executing = !hidden && live && agent.state === "running" && !needsAttentionJump;
-  const jumpVisible = showJump && convReady && entries.length > 0 && !conv?.hasNewer && !returningLatest;
+  const jumpVisible = showJump && threadReady && entries.length > 0 && !threadConv?.hasNewer && !returningLatest;
   const loadingThread = openingLatest || (!historyNotice && (!conv || conv.status === "loading") && !entries.length);
   let turnNavigator = null;
   if (convReady && connection !== "unauthorized") {
@@ -5413,6 +5437,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
         ) : (
           readNotice
         )}
+        {threadReady ? historyRecovery : null}
         {attentionWorkers.length > 0
           ? (() => {
               const safeIdx =
@@ -5503,18 +5528,18 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               );
             })()
           : null}
-        <ThreadScroll scrollRef={scrollRef} pinned={pinned && !conv?.hasNewer}>
+        <ThreadScroll scrollRef={scrollRef} pinned={pinned && !threadConv?.hasNewer}>
           <div
             className="col"
             ref={colRef}
-            data-ready={convReady ? "true" : undefined}
+            data-ready={threadReady ? "true" : undefined}
             data-reveal={revealFromLoad ? "fade" : undefined}
             data-loading={loadingThread ? "true" : undefined}
             data-empty-conv={
               !historyNotice && conv && conv.status !== "loading" && !entries.length ? "true" : undefined
             }
           >
-            {conv?.hasMore && convReady && !openingLatest ? (
+            {threadConv?.hasMore && threadReady && !openingLatest ? (
               <div
                 ref={olderBarRef}
                 className="thread-older-bar"
@@ -5733,25 +5758,25 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                   prependedIds={prependedIds}
                   initialPinned={pinned}
                   pinned={pinned}
-                  hasMore={Boolean(conv?.hasMore)}
-                  hasNewer={Boolean(conv?.hasNewer)}
+                  hasMore={Boolean(threadConv?.hasMore)}
+                  hasNewer={Boolean(threadConv?.hasNewer)}
                   revealTail={revealFromLoad}
                   scrollRef={scrollRef}
                 />
               </WorkspaceFileLookupContext.Provider>
             ) : null}
-            {historyRecovery}
+            {!threadReady ? historyRecovery : null}
           </div>
         </ThreadScroll>
         {turnNavigator}
-        {conv?.hasNewer && convReady && !openingLatest ? (
+        {threadConv?.hasNewer && threadReady && !openingLatest ? (
           <div className="conv-history-bar" role="status">
             <div className="conv-history-pill">
               <Icon name="history" cls="xs" />
               <span className="conv-history-label num">
                 {(() => {
-                  const from = conv.oldestTurnIndex ?? conv.turns[0]?.index ?? 1;
-                  const to = conv.newestTurnIndex ?? conv.turns[conv.turns.length - 1]?.index ?? from;
+                  const from = threadConv.oldestTurnIndex ?? threadConv.turns[0]?.index ?? 1;
+                  const to = threadConv.newestTurnIndex ?? threadConv.turns[threadConv.turns.length - 1]?.index ?? from;
                   return from === to
                     ? t("chat.viewingHistoryTurn", { turn: from })
                     : t("chat.viewingHistoryWindow", { from, to });

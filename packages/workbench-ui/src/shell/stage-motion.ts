@@ -481,15 +481,16 @@ export function animateTabStripFlip(
 
 /**
  * Whisper-fast, pure-opacity tab reveal when switching between warm tabs in a pane.
- * Pure opacity avoids creating any transform containing block; skips panels hosting
- * `<webview>` / `<iframe>` surfaces or columns already running a cold-load crossfade.
+ * Pure opacity avoids creating any transform containing block. Conversation owns its own
+ * loading and scroll restoration motion, so a second panel reveal would stack another fade
+ * onto the same surface. Embedded panels and cold-load columns are skipped for the same reason.
  */
 export function animateTabPanelReveal(panelEl: HTMLElement | null): void {
   // A kept conversation is already painted in place. Fading the entire
   // transcript and composer again makes rapid switches flash.
   if (panelEl?.dataset.tabPanel?.startsWith("agent:")) return;
   if (!panelEl || !canAnimateStage() || hasEmbeddedSurface(panelEl)) return;
-  if (panelEl.querySelector('.col[data-reveal="fade"]')) return;
+  if (panelEl.querySelector('.conv, .col[data-reveal="fade"]')) return;
   const app = panelEl.closest<HTMLElement>('.app[data-tier="mobile"]');
   if (app && panelEl.dataset.tabPanel && mobileCreateHandoffs.get(app) === panelEl.dataset.tabPanel) return;
   runAnimation(panelEl, [{ opacity: 0.84 }, { opacity: 1 }], {

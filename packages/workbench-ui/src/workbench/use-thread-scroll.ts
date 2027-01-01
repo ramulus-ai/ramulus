@@ -1251,8 +1251,10 @@ export function useThreadScroll({
         delete scrollEl.dataset.scrollSettling;
       }
     };
-    // Keep the initial frame invisible until the pre-paint ResizeObserver pass positions scrollTop,
-    // preventing a 1-frame flash at scrollTop=0 before jumping to the bottom (especially on Web H5).
+    // Keep a never-laid-out pinned mount invisible until the pre-paint ResizeObserver pass positions
+    // scrollTop, preventing a 1-frame flash at scrollTop=0 before jumping to the bottom. A keep-alive
+    // tab has already retained a valid viewport and scroll offset, so gating every reveal would turn
+    // an ordinary tab switch into a blank 120ms flash.
     if (hasRo && stickyRef.current && !hadPositiveViewportRef.current) {
       scrollEl.dataset.scrollSettling = "true";
       settleFallbackTimer = setTimeout(clearSettlingPaintGate, SCROLL_SETTLING_FALLBACK_MS);
