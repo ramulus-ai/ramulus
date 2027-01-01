@@ -11496,6 +11496,7 @@ export const ptBR: Record<keyof typeof zhCN, string> = {
   "companion.session.resetDone": "Sessão nativa redefinida — o próximo turno começará do zero",
   "companion.session.resumable": "Retomável",
   "companion.session.title": "Continuidade da sessão",
+  "companion.stream.selectText": "Selecionar texto",
   "companion.stream.copySelection": "Copiar seleção",
   "companion.stream.editInComposer": "Editar no campo de mensagem",
   "companion.stream.jumpNewCount": "{n, plural, one {# nova mensagem} other {# novas mensagens}}",

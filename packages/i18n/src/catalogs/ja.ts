@@ -11360,6 +11360,7 @@ export const ja: Record<keyof typeof zhCN, string> = {
   "companion.session.resetDone": "ネイティブセッションをリセットしました。次のターンは新規に開始されます",
   "companion.session.resumable": "再開可能",
   "companion.session.title": "セッションの継続性",
+  "companion.stream.selectText": "テキストを選択",
   "companion.stream.copySelection": "選択範囲をコピー",
   "companion.stream.editInComposer": "入力欄で編集",
   "companion.stream.jumpNewCount": "{n} 件の新着メッセージ",

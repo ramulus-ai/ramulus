@@ -160,7 +160,7 @@
   --companion-reply-bg: color-mix(in oklab, var(--text) 8%, var(--surface));
 }
 .app[data-companion-talk] .companion-worker-card,
-.app[data-companion-talk] .companion-msg-bubble:not([data-has-genui="true"]) {
+.app[data-companion-talk] :where(.companion-msg-bubble:not([data-has-genui="true"])) {
   max-width: 86%;
 }
 .app[data-companion-talk] .companion-choice-row {

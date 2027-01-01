@@ -12101,6 +12101,7 @@ export const zhCN = {
   "companion.session.resetDone": "已重置原生会话，下一轮将从全新上下文开始",
   "companion.session.resumable": "可续接",
   "companion.session.title": "会话连续性",
+  "companion.stream.selectText": "选择文本",
   "companion.stream.copySelection": "复制选中内容",
   "companion.stream.editInComposer": "填回输入框编辑",
   "companion.stream.jumpNewCount": "{n} 条新消息",

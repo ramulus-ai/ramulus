@@ -11680,6 +11680,7 @@ export const fr: Record<keyof typeof zhCN, string> = {
   "companion.session.resetDone": "Session native réinitialisée — le prochain tour repartira à zéro",
   "companion.session.resumable": "Reprenable",
   "companion.session.title": "Continuité de session",
+  "companion.stream.selectText": "Sélectionner du texte",
   "companion.stream.copySelection": "Copier la sélection",
   "companion.stream.editInComposer": "Modifier dans la zone de saisie",
   "companion.stream.jumpNewCount": "{n, plural, one {# nouveau message} other {# nouveaux messages}}",

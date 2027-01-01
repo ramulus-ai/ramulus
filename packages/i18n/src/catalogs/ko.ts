@@ -11180,6 +11180,7 @@ export const ko: Record<keyof typeof zhCN, string> = {
   "companion.session.resetDone": "네이티브 세션이 재설정되었습니다 — 다음 턴부터 새로 시작합니다",
   "companion.session.resumable": "이어하기 가능",
   "companion.session.title": "세션 연속성",
+  "companion.stream.selectText": "텍스트 선택",
   "companion.stream.copySelection": "선택 영역 복사",
   "companion.stream.editInComposer": "입력창에서 편집",
   "companion.stream.jumpNewCount": "새 메시지 {n}개",

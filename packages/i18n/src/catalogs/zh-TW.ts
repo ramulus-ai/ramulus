@@ -10825,6 +10825,7 @@ export const zhTW: Record<keyof typeof zhCN, string> = {
   "companion.session.resetDone": "已重設原生工作階段——下一回合將從全新狀態開始",
   "companion.session.resumable": "可續接",
   "companion.session.title": "工作階段連續性",
+  "companion.stream.selectText": "選取文字",
   "companion.stream.copySelection": "複製選取內容",
   "companion.stream.editInComposer": "在輸入框中編輯",
   "companion.stream.jumpNewCount": "{n} 則新訊息",
