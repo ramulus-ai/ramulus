@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { isLoopbackHostname } from "./host-access.ts";
+import { isLoopbackHostname } from "./loopback.ts";
 
 function parseUrl(value: string): URL | null {
   try {

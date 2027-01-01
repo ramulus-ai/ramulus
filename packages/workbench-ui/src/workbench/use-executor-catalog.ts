@@ -66,7 +66,10 @@ export function useActiveExecutorCatalog(
   const proactive =
     selected &&
     (!!read ||
-      (!!exec?.capabilities.modelCatalog &&
+      // A Host-provided expiry identifies a revalidatable native catalog.
+      // Leave static lists and older Hosts on their existing discovery path.
+      (exec?.readiness.catalogExpiresAt !== undefined &&
+        !!exec.capabilities.modelCatalog &&
         exec.auth?.state !== "unauthenticated" &&
         (exec.readiness.status === "ready" || exec.readiness.status === "partial")));
   const interval = options.menu ? 10_000 : 60_000;

@@ -15,7 +15,11 @@ afterEach(() => {
 const exec = {
   id: "codex",
   capabilities: { modelCatalog: true },
-  readiness: { status: "ready", models: [{ id: "demo", label: "Direct", efforts: ["high"], isDefault: true }] },
+  readiness: {
+    status: "ready",
+    catalogExpiresAt: Date.now() + 86_400_000,
+    models: [{ id: "demo", label: "Direct", efforts: ["high"], isDefault: true }],
+  },
 } as ExecutorInfo;
 const route = (id: string) => [{ id, efforts: ["low"] }];
 const binding = (credentialId: string) => ({ kind: "host_credential" as const, credentialId });
@@ -76,6 +80,31 @@ describe("Foreground executor catalog", () => {
       await act(() => vi.advanceTimersByTimeAsync(120_000));
       window.dispatchEvent(new Event("focus"));
       expect(refreshExecutorModels).toHaveBeenCalledTimes(4);
+      hook.unmount();
+    } finally {
+      store.dispose?.();
+      fixture.dispose();
+    }
+  });
+
+  it("does not proactively replace static catalogs without a Host deadline", async () => {
+    const fixture = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(fixture);
+    const refreshExecutorModels = vi.fn(async () => exec);
+    const live = { ...store, refreshExecutorModels, getState: () => state };
+    const readiness = { ...exec.readiness };
+    delete readiness.catalogExpiresAt;
+    vi.useFakeTimers();
+    try {
+      const hook = renderHook(
+        () => useActiveExecutorCatalog({ ...exec, readiness }, true, { selected: true, menu: true }),
+        {
+          wrapper: ({ children }) => <HostProvider store={live}>{children}</HostProvider>,
+        },
+      );
+      window.dispatchEvent(new Event("focus"));
+      await act(() => vi.advanceTimersByTimeAsync(120_000));
+      expect(refreshExecutorModels).not.toHaveBeenCalled();
       hook.unmount();
     } finally {
       store.dispose?.();
