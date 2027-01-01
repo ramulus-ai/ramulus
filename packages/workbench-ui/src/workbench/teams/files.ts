@@ -108,7 +108,7 @@ export function useTeamIndex(access: TeamFileAccess | undefined, enabled: boolea
     refreshing: result.refreshing,
     live,
     error: result.error ?? (!result.data && !live ? t("team.disconnected") : null),
-    retry: result.refresh,
+    retry: () => result.refresh(),
   };
 }
 

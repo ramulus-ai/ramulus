@@ -58,7 +58,8 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
         const iterator = lines[Symbol.asyncIterator]();
         const challenge = TeamId.parse((await iterator.next()).value);
         authorize(socket, challenge, { type: "describe" });
-        return TeamRuntime.parse(JSON.parse((await iterator.next()).value));
+        const line = await iterator.next();
+        return line.done ? undefined : TeamRuntime.parse(JSON.parse(line.value));
       } catch {
         return undefined;
       } finally {

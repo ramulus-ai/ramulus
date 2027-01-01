@@ -145,13 +145,9 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
     <I18nProvider i18n={i18n}>
       <ShellContext.Provider value={api}>
         <UiContext.Provider value={api.ui}>
-          {view.runtime ? (
-            <OverlayProvider>
-              <TeamTab key={key} tabKey={key} />
-            </OverlayProvider>
-          ) : (
+          <OverlayProvider>
             <TeamTab key={key} tabKey={key} />
-          )}
+          </OverlayProvider>
           {files && <WorkbenchRight activeKey={key} seat="dock" tab="files" />}
         </UiContext.Provider>
       </ShellContext.Provider>
