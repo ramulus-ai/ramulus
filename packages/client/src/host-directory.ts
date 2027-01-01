@@ -8282,6 +8282,13 @@ export function createHostDirectoryStore(
         latestReport: ctx.latestReport ? scopeReport(ctx.latestReport, source) : null,
       };
     },
+    async agentSkill(agentId, name, signal) {
+      const { entry, value } = route(agentId);
+      if (!entry.store.client.agentSkill) {
+        throw new HostRequestError(404, "agent_skill_unavailable", "Skill snapshots are unavailable on this Host");
+      }
+      return entry.store.client.agentSkill(value, name, signal);
+    },
     async agentContextDetail(agentId, signal): Promise<AgentContextDetail> {
       const { entry, source, value } = route(agentId);
       if (!entry.store.client.agentContextDetail) {

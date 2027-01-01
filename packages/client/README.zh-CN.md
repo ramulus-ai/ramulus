@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+检查器复用会话斜杠命令目录，在收到技能使用记录时刷新 Agent 上下文。可选的 `agentSkill` 读取操作会路由到该 Agent 所属主机，按需获取已采纳的指南。
+
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 云配对和团队连接共用自动选路。`activeOrigin` 返回实际连接地址。团队会话只使用本机确认的线路和成员自己的设备密钥。`createTeamServiceClient` 支持服务密钥或异步凭据提供函数。每次请求只取一次凭据，用于账号认证与设备证明。调用方需将凭据提供函数绑定到可信签发方。`generateTeamDevice` 与 `createTeamConnection` 负责 Host 直连会话、受限读取与收据恢复。
 
 工作台通过 `observeAssetCreation` 在创建资料库条目、工作区或伙伴前记录本地账号范围。与请求匹配的成功回执提供新编号。主机不会接收云登录信息。记录归属失败时保留原回执。可选的 `HostState.libraryIndex` 索引随资料库投影及其顺序更新，便于先筛选编号与修订再读取条目。处理范围包含工作区登记、批量新增、原生导入、技能安装及已核对的资料库编辑。中断时客户端在内存中保留至多 64 条原命令引用以供回执恢复。注销观察器后不再恢复这些归属记录。

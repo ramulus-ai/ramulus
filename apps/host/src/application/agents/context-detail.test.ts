@@ -2,7 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { AgentContextDetail, Command, defaultPermissionPrefs, Routes } from "@ramulus/core";
+import { AgentContextDetail, AgentContextView, Command, defaultPermissionPrefs, Routes } from "@ramulus/core";
 import { afterEach, describe, expect, it } from "vitest";
 import type { z } from "zod";
 import { createHost } from "../../host.ts";
@@ -119,6 +119,67 @@ describe("AgentContextDetail service & GET /api/agents/:id/context-detail", () =
       repoA,
     };
   }
+
+  it("returns session activity across turns and serves only the adopted body on demand", async () => {
+    const { host, app, auth, send, wsAId } = await bootFixture();
+    const created = await send({
+      type: "agent.create",
+      commandId: "ctx-skills",
+      workspaceId: wsAId,
+      executor: "codex",
+      model: null,
+      effort: null,
+      permissionMode: "auto",
+      parentId: null,
+      text: "Review",
+      mentions: [],
+    });
+    const agentId = created.result!.agentId!;
+    const adopted = host.repo.libraryAdoption(agentId)!.skills[0]!;
+    const first = host.repo.turns(agentId)[0]!;
+    host.repo.write(() => {
+      host.repo.saveTurn({ ...first, id: "next", index: 2 });
+      host.repo.saveItem({
+        kind: "user_message",
+        agentId,
+        id: "selection",
+        turnId: first.id,
+        order: 5,
+        createdAt: 1,
+        text: "/audit",
+        mentions: [{ kind: "skill", ref: "audit", label: "audit" }],
+      });
+      for (const order of [1, 2, 3])
+        host.repo.saveItem({
+          kind: "tool_call",
+          agentId,
+          id: `read-${order}`,
+          turnId: "next",
+          order,
+          createdAt: order,
+          callId: `call-${order}`,
+          toolKind: "read",
+          title: "Read",
+          input: { path: "/private/skills/audit/SKILL.md" },
+          output: "private trace",
+          status: order === 3 ? "failed" : "completed",
+          exitCode: null,
+          locations: [],
+          diffs: [],
+        });
+    });
+    const res = await app.request(Routes.agentContext(agentId), { headers: auth });
+    const context = AgentContextView.parse(await res.json());
+    expect(context.skillActivity).toEqual([
+      { name: "audit", kind: "read", turn: 2, count: 2 },
+      { name: "audit", kind: "requested", turn: 1, count: 1 },
+    ]);
+    expect(context.adoption?.skills[0]?.description).toBe(adopted.description);
+    const path = Routes.agentSkill(agentId, adopted.name);
+    expect((await app.request(path)).status).toBe(401);
+    expect(await (await app.request(path, { headers: auth })).json()).toEqual({ text: adopted.text });
+    expect((await app.request(Routes.agentSkill(agentId, "missing-guide"), { headers: auth })).status).toBe(404);
+  });
 
   it("attributes L1 occupancy, post-compaction buckets, L2 instruction sources, drift, capabilities, timeline, and top consumers", async () => {
     const { host, app, auth, send, wsAId } = await bootFixture();

@@ -299,6 +299,46 @@ const REDUNDANT_EDIT_INPUT_KEYS = new Set([
 const REDUNDANT_EDIT_ARRAY_COUNT_KEYS = new Set(["Edits", "edits", "ReplacementChunks"]);
 const REDUNDANT_RAW_EDIT_INPUT_MAX_CHARS = 512;
 
+function boundedJsonLength(value: unknown, limit: number, seen = new Set<object>()): number | null {
+  if (value === null) return 4;
+  if (typeof value === "string") {
+    // Encoding a short string gives the exact escaping cost for controls and lone surrogates.
+    return value.length + 2 > limit ? limit + 1 : JSON.stringify(value).length;
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    const raw = JSON.stringify(value);
+    return raw === undefined ? null : raw.length;
+  }
+  if (typeof value !== "object") return null;
+  if (seen.has(value) || "toJSON" in value) return null;
+  if (limit < 2) return limit + 1;
+  seen.add(value);
+  try {
+    let length = 2;
+    if (Array.isArray(value)) {
+      for (const entry of value) {
+        const child = boundedJsonLength(entry, limit - length, seen);
+        if (child === null) return null;
+        length += (length > 2 ? 1 : 0) + child;
+        if (length > limit) return limit + 1;
+      }
+      return length;
+    }
+    for (const [key, entry] of Object.entries(value)) {
+      const keyLength = boundedJsonLength(key, limit - length, seen);
+      if (keyLength === null) return null;
+      if (length + keyLength + 1 > limit) return limit + 1;
+      const child = boundedJsonLength(entry, limit - length - keyLength - 1, seen);
+      if (child === null) return null;
+      length += (length > 2 ? 1 : 0) + keyLength + 1 + child;
+      if (length > limit) return limit + 1;
+    }
+    return length;
+  } finally {
+    seen.delete(value);
+  }
+}
+
 /**
  * Strips bulky edit/write payload fields from `tool_call.input` when authoritative `diffs`
  * are already stored on the item, avoiding storing every file edit twice in SQLite.
@@ -337,11 +377,13 @@ function compactReadInputPreview(input: unknown, hasNestedCalls: boolean): { inp
     if (input.length <= COMPACT_READ_INPUT_MAX_CHARS) return { input, omitted: false };
     return { input: input.slice(0, COMPACT_INPUT_PREVIEW_MAX_CHARS), omitted: true };
   }
-  let serializedLen = 0;
-  try {
-    serializedLen = JSON.stringify(input).length;
-  } catch {
-    return { input: null, omitted: true };
+  let serializedLen = boundedJsonLength(input, COMPACT_READ_INPUT_MAX_CHARS);
+  if (serializedLen === null) {
+    try {
+      serializedLen = JSON.stringify(input).length;
+    } catch {
+      return { input: null, omitted: true };
+    }
   }
   if (serializedLen <= COMPACT_READ_INPUT_MAX_CHARS) return { input, omitted: false };
   if (typeof input === "object" && !Array.isArray(input)) {

@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+`AgentContextView.skillActivity` is optional. Each entry groups evidence for one Skill, turn and action. A structured request, a successful guide read and a successful invocation are distinct. Missing records cannot establish non-use.
+
 [Team preview](../../docs/en/architecture/team-protocol.md) · The optional `requestHost` change stages an identity. `TeamRoute` carries only reviewed direct addresses. Single-origin registrations keep their original signature format. `src/teams.ts` defines the `team.v1` schemas, signing payload, policy lifetime and narrow shared commands.
 
 The optional `ExecutorInfo.accountLifecycle` flags advertise support for individual account operations independently of `accountRoutingVersion`. A missing flag leaves that operation unavailable. Compare the selected Host, scope, identity and revision at each delivery boundary. A child that omits a choice may inherit its parent’s override. Explicit `null` selects the effective default. `inheritAuth` keeps launch options while looking up authentication in the parent scope.
@@ -237,6 +239,8 @@ The Host may set `quotaObservation: true` on `executors.updated` and `profiles.u
 `UsageSummaryQuery.includeQuotas` defaults to true. When false, the Host can return a summary with an empty `quotas` list so clients can fetch account quotas independently.
 
 [Browser streaming](src/browser-stream.ts) uses an eight-byte big-endian header followed by a JPEG. The header carries a 32-bit payload length and two 16-bit viewport dimensions in CSS pixels. Zero length signals a heartbeat. `BrowserFrameReader` accepts fragmented or consecutive packets and rejects payloads above 8 MiB before allocation. [Image probes](src/image-dimensions.ts) read the encoded size separately.
+
+Import from `@ramulus/core/diff-compact` for conversation item previews and file diff line counts. The Host reader uses this entry point to avoid loading unrelated protocol definitions at worker startup.
 
 The [viewer clock](src/viewer-timing.ts) keeps frame deadlines on the same cadence through small timing variations. It starts a fresh schedule after a stall or rate change. A complete single-frame WebSocket message can supply its payload directly to `BrowserFrameReader.pushMessage`. An immutable Desktop bridge read passed to `pushOwnedJpeg` keeps its header for forwarding. A split packet is assembled once. Callers must keep the backing buffer intact until all consumers finish.
 

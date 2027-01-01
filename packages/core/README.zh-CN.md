@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+`AgentContextView.skillActivity` 为可选字段。每条记录按技能、轮次和操作汇总，区分用户明确指定、成功读取指南和成功调用。没有记录不代表没有使用。
+
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。
 
 可选的 `ExecutorInfo.accountLifecycle` 独立于 `accountRoutingVersion`，按操作声明能力。缺少标记时不提供对应操作。每次投递前都要比对所选主机、范围、身份和版本。子任务省略账号选择时可以继承父任务覆盖，显式 `null` 使用生效的默认规则。`inheritAuth` 保留启动选项，并向上查找认证规则。
@@ -237,6 +239,8 @@ Host 在 `LocalVoiceStatus.ttsModels` 中声明支持的离线 TTS 模型。Qwen
 `UsageSummaryQuery.includeQuotas` 默认为 true。设为 false 时，Host 可返回 `quotas` 为空列表的汇总，客户端可独立读取账号额度。
 
 [浏览器串流](src/browser-stream.ts) 在 JPEG 数据前使用 8 字节大端序帧头，依次记录 32 位载荷长度、16 位视口宽度和 16 位视口高度。视口尺寸以 CSS 像素为单位。长度为零表示心跳。`BrowserFrameReader` 可以处理拆分或连续到达的数据包，在分配内存前拒绝超过 8 MiB 的载荷。[图片尺寸探测](src/image-dimensions.ts) 单独读取编码图像的尺寸。
+
+只需精简对话条目或计算文件差异行数的调用方可从 `@ramulus/core/diff-compact` 导入对应函数。Host 的读取线程通过这个入口避免在启动时加载无关的协议定义。
 
 共享的[帧调度器](src/viewer-timing.ts)会在小幅抖动时保持原有节奏，遇到停顿或速率变化时重新计时。`BrowserFrameReader.pushMessage` 可直接使用完整单帧 WebSocket 消息中的载荷。`pushOwnedJpeg` 可以直接转发桌面桥接读取的不可变 JPEG 包及帧头。分段数据只组装一次。所有使用方处理完成前，调用方须保持底层缓冲区不变。
 

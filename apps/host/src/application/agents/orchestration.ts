@@ -46,7 +46,9 @@ import {
   type RoutingSource,
   resolveCompanionWorkspaceAccess,
   type Schedule,
+  type SkillActivity,
   type SuitePackage,
+  skillSignals,
   type Turn,
   type Workspace,
   type WorktreeDeliverable,
@@ -5100,8 +5102,21 @@ export class OrchestrationService {
     };
   }
 
-  /** Detailed Agent context view (`GET /api/agents/:id/context`) including adopted resources and access scope. */
-  agentContext(agentId: string): AgentContextView {
+  private skillActivity(agentId: string): SkillActivity[] {
+    const activity = new Map<string, SkillActivity>();
+    for (const item of this.repo.skillCandidates(agentId)) {
+      for (const signal of skillSignals(item)) {
+        const key = `${item.turn}/${signal.kind}/${signal.name}`;
+        const previous = activity.get(key);
+        if (previous) previous.count++;
+        else activity.set(key, { ...signal, turn: item.turn, count: 1 });
+      }
+    }
+    return [...activity.values()];
+  }
+
+  /** Only the on-demand operator inspector needs the history projection. */
+  agentContext(agentId: string, includeSkillActivity = false): AgentContextView {
     const agent = this.repo.agent(agentId);
     if (!agent) throw new CommandError("not_found", "Agent not found");
     const ws = this.repo.workspace(agent.workspaceId);
@@ -5132,6 +5147,7 @@ export class OrchestrationService {
           skills: adoptionRaw.skills.map((s) => ({
             name: s.name,
             source: s.source ?? "library",
+            description: s.description,
             version: s.version ?? "1.0.0",
             digest: s.digest ?? "sha256:0000000000000000000000000000000000000000000000000000000000000000",
             referenceCount: Object.keys(s.references ?? {}).length,
@@ -5174,6 +5190,7 @@ export class OrchestrationService {
       state: agent.state,
       attention: agent.attention,
       adoption,
+      ...(includeSkillActivity ? { skillActivity: this.skillActivity(agentId) } : {}),
       access,
       assignment,
       latestReport,

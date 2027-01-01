@@ -185,7 +185,7 @@ Before installing an update, Desktop writes a private local attempt record with 
 
 Vite bundles the Desktop dependencies into `out/`. Before packaging, the electron-builder hook checks the entries and their imports, then skips copying the workspace dependency tree into `app.asar`. The Host loads its native modules from `resources/host/node_modules`.
 
-Packaged Host resources include the supervisor and the WAL checkpoint worker. The Host build manifest fingerprints both entries, and the checkpoint worker loads the SQLite addon staged with the Host.
+Packaged Host resources include the supervisor, the compact conversation reader and the WAL checkpoint worker. The Host build manifest fingerprints all three entries. Both workers load the SQLite addon staged with the Host.
 
 The [release workflow](../../docs/en/engineering/releases.md) stamps a proposed `vMAJOR.MINOR.PATCH` or `vMAJOR.MINOR.PATCH-beta.N` into Desktop, the bundled Host and CLI, and Web. Prefix the one-line summary with `[important] ` for a high-impact update. Candidates require signed and notarized macOS builds. Windows signing is optional. Check the release notes for the installer’s signing status. After maintainer approval the workflow creates the annotated tag and publishes the verified files. Mac updates use a ZIP for each architecture. The signed DMG has its own notarization ticket. Finder displays the app and an Applications link over [scalable artwork](build/dmg-background.svg) rendered at 1× and 2× during packaging. Linux app updates use AppImage. Upgrade DEB and RPM installations through the package manager.
 

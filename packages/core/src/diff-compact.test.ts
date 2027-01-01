@@ -238,6 +238,36 @@ describe("compactFileDiff & compactToolInput", () => {
     expect(stripRedundantEditToolInput("edit", `*** Begin Patch\n${"+a\n".repeat(400)}`, diffs)).toBeNull();
   });
 
+  it("preserves the JSON preview threshold for escapes, Unicode and nested values", () => {
+    const base: ItemOf<"tool_call"> = {
+      id: "tool",
+      agentId: "agent",
+      turnId: "turn",
+      order: 1,
+      createdAt: 1,
+      completedAt: 2,
+      kind: "tool_call",
+      callId: "call",
+      toolKind: "edit",
+      title: "edit",
+      status: "completed",
+      input: null,
+      output: "",
+      exitCode: 0,
+      locations: [],
+      diffs: [],
+    };
+    for (const text of ["\n\r\t\b\f", "\u0000", "\ud800", "\udfff", "😺", "字", '"\\']) {
+      const input = { nested: [text, true, null, 12], content: "" };
+      input.content = "a".repeat(512 - JSON.stringify(input).length);
+      expect(projectCompactToolCallItem({ ...base, input }).input).toEqual(input);
+      expect(projectCompactToolCallItem({ ...base, input: { ...input, content: `${input.content}!` } })).toMatchObject({
+        detailOmitted: true,
+        input: null,
+      });
+    }
+  });
+
   it("computes exact line stats and projects settled tool_call items compactly while keeping running items intact", () => {
     const baseLines = Array.from({ length: 3_000 }, (_, i) => `const k_${i} = ${i};`);
     const nextLines = [...baseLines];

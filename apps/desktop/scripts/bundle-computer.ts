@@ -651,6 +651,7 @@ function writeHostBuildManifest(
     hostEntry: hashFile(hostEntryOut),
     supervisor: hashFile(join(hostOutDir, "supervisor.mjs")),
     mcpWorker: hashFile(join(hostOutDir, "mcp-code-worker.mjs")),
+    conversationPageWorker: hashFile(join(hostOutDir, "conversation-page-worker.mjs")),
     walCheckpointWorker: hashFile(join(hostOutDir, "wal-checkpoint-worker.mjs")),
     ptyHolder: hashFile(join(hostOutDir, "pty-holder.mjs")),
     agentHolder: hashFile(join(hostOutDir, "agent-holder.mjs")),
@@ -675,6 +676,8 @@ export function bundleHostRuntime(resourcesDir: string, options: BundleHostRunti
   const supervisorOut = join(hostOutDir, "supervisor.mjs");
   const mcpWorkerSrc = join(hostRoot, "src/application/library/mcp-code-worker.ts");
   const mcpWorkerOut = join(hostOutDir, "mcp-code-worker.mjs");
+  const conversationPageWorkerSrc = join(hostRoot, "src/conversation-page-worker.ts");
+  const conversationPageWorkerOut = join(hostOutDir, "conversation-page-worker.mjs");
   const walWorkerSrc = join(hostRoot, "src/storage/wal-checkpoint-worker.ts");
   const ptyHolderSrc = join(hostRoot, "src/workspace/pty-holder-daemon.ts");
   const agentHolderSrc = join(hostRoot, "src/agents/agent-holder-daemon.ts");
@@ -747,6 +750,17 @@ export function bundleHostRuntime(resourcesDir: string, options: BundleHostRunti
       logLevel: "warning",
     });
   }
+  esbuild.buildSync({
+    entryPoints: [conversationPageWorkerSrc],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    target: "node22",
+    outfile: conversationPageWorkerOut,
+    external: ["better-sqlite3"],
+    absWorkingDir: hostRoot,
+    logLevel: "warning",
+  });
   esbuild.buildSync({
     entryPoints: [walWorkerSrc],
     bundle: true,

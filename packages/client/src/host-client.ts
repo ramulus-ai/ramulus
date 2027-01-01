@@ -1689,6 +1689,7 @@ export interface HostClient {
   ): Promise<TerminalBuffer>;
   discoverDevServers?(workspaceId: string, signal?: AbortSignal): Promise<BrowserDiscoveredServer[]>;
   agentContext?(agentId: string, signal?: AbortSignal): Promise<AgentContextView>;
+  agentSkill?(agentId: string, name: string, signal?: AbortSignal): Promise<{ text: string }>;
   agentContextDetail?(agentId: string, signal?: AbortSignal): Promise<AgentContextDetail>;
   readAgentContextBundle?(agentId: string, opts?: ContextBundleQueryOptions): Promise<CarriedContextBundle>;
   graphTree?(options?: {
@@ -5463,6 +5464,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
       return res.servers;
     },
     agentContext: (id, signal) => json(AgentContextView, Routes.agentContext(id), { signal: signal ?? null }),
+    agentSkill: (id, name, signal) =>
+      json(z.object({ text: z.string() }), Routes.agentSkill(id, name), { signal: signal ?? null, cache: "no-store" }),
     agentContextDetail: (id, signal) =>
       json(AgentContextDetail, Routes.agentContextDetail(id), { signal: signal ?? null }),
     warmAgent: async (id, signal) => {
