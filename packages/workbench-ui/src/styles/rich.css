@@ -3872,8 +3872,10 @@ body[data-img-lightbox="gallery"] .toast-host:not([data-placement="top"]) {
   padding: 0;
   color: var(--text);
 }
-.q-edit-composer button.q-file:hover {
-  color: var(--focus);
+@media (hover: hover) and (pointer: fine) {
+  .q-edit-composer button.q-file:hover {
+    color: var(--focus);
+  }
 }
 .q-drop {
   position: absolute;
