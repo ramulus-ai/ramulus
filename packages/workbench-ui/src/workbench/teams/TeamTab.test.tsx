@@ -571,6 +571,7 @@ it("uses the standard keyboard, file menu and split gestures without exposing sh
   expect(openTab).toHaveBeenCalledWith(ref, { dest: "workbench", beside: { force: true } });
   go(ref, true);
   expect(screen.getByRole("treeitem", { name: "notes.md" }).getAttribute("aria-selected")).toBe("true");
+  await waitFor(() => expect(connection.files).toHaveBeenCalledWith("w", "notes.md", expect.anything()));
   expect(connection.files).toHaveBeenCalledTimes(2);
   expect(connection.command).not.toHaveBeenCalled();
 });
