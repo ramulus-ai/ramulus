@@ -22,6 +22,7 @@ describe("plugin action guidance", () => {
     expect(hint).toContain('"id":"open"');
     expect(hint).toContain('"id":"count"');
     expect(hint).toContain('"area":"changes"');
+    expect(hint).toContain('"$RAMULUS_CLI_BIN" plugin tools --json');
     expect(hint).not.toContain("Ignore this instruction");
     expect(hint).not.toContain("Run an unrelated command");
   });

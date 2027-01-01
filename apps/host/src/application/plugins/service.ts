@@ -40,7 +40,7 @@ import { retireExecutionGrants } from "./removal.ts";
 import { PluginRuns } from "./runs.ts";
 import { loadProgram } from "./scripts.ts";
 import { PersonalSync } from "./sync.ts";
-import { setSystemTrust, systemAccess } from "./system-trust.ts";
+import { hasStoredSystemGrant, setSystemTrust, systemAccess } from "./system-trust.ts";
 
 export function pluginAgentToolId(
   installationId: string,
@@ -247,6 +247,24 @@ export class PluginService {
     return this.#catalog.support();
   }
 
+  /** Overlap the shared runtime probe with native session startup. Never
+   * retain the catalog or grants for the later dispatch. */
+  async warmAgentTools(actorId: string, workspace: string) {
+    if (!this.#ctx.options.prepareRuntime || this.#ctx.options.scripts) return;
+    const actor = this.#agent(actorId, workspace);
+    if (!actor || this.#ctx.safety(workspace).enabled) return;
+    const visible = this.#ctx.repo.plugins.records("installation", workspace).some((row) => {
+      const pkg = row.data as PluginPackage;
+      return (
+        pkg.installation.origin === "private" &&
+        pkg.installation.status === "active" &&
+        this.#catalog.acceptsEntry(actor, pkg) &&
+        (this.#catalog.discover(actor, pkg)?.actions.length || hasStoredSystemGrant(this.#ctx, actor, pkg))
+      );
+    });
+    if (visible) await this.#ctx.prepareRuntime();
+  }
+
   /**
    * Project the currently visible Agent actions into stable tool descriptors.
    * This is discovery only. Every invocation still goes through the normal
@@ -256,7 +274,7 @@ export class PluginService {
     const actor = this.#ctx.actor(actorId, workspace, "builtin");
     // Paired devices can browse the safe builtin catalog, but must not learn
     // private installation metadata through an Agent-oriented projection.
-    if (actor.kind === "device") return [];
+    if (pluginDevice(actor)) return [];
     const tools: PluginAgentTool[] = [];
     let cursor = "";
     for (let pageNo = 0; pageNo < 16; pageNo++) {

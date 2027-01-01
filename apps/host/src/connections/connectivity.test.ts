@@ -317,12 +317,14 @@ describe("Workspace plugin sessions", () => {
         model: null,
         effort: null,
         parentId: null,
-        text: "Test",
+        text: "Use a plugin to count changes",
         mentions: [],
       });
       expect(created.status).toBe("accepted");
       const agentId = created.result!.agentId!;
       const session = await f.adapter.waitForSend(1);
+      if (input === "create") expect(session.sent[0]?.text).not.toContain("<ramulus-plugin-action-hints>");
+      else expect(session.sent[0]?.text).toContain("<ramulus-plugin-action-hints>");
       const token = f.host.agentAccess.issueSessionToken(agentId);
       const agent = createHostClient({ baseUrl: f.origin, agentToken: token, retryDelaysMs: [] });
       const draft = { workspaceId, title: "Private draft" };
@@ -391,6 +393,7 @@ describe("Workspace plugin sessions", () => {
         expect((await operator.plugins!.activity(workspaceId, agentId)).draft?.draftId).toBe(accepted.result!.draftId);
       }
       const limited = await agent.plugins!.list(workspaceId);
+      expect(await agent.plugins!.tools(workspaceId)).toEqual([]);
       expect(limited).toMatchObject({
         canManage: false,
         items: [{ installationId: "builtin-changes-ranking", actions: ["open"] }],

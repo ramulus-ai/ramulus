@@ -1978,11 +1978,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       try {
         return formatPluginActionHints(
           promptText,
-          pluginService.agentTools(`agent:${agent.id}`, agent.workspaceId).map((tool) => ({
-            id: tool.id,
-            actionId: tool.actionId,
-            uses: tool.uses,
-          })),
+          pluginService.agentTools(`agent:${agent.id}`, agent.workspaceId, false),
         );
       } catch {
         // Discovery is advisory. A transient catalog or authorization failure
@@ -2365,7 +2361,15 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       liveGrant: (id) => devices.liveGrant(id),
       activeBrowser: (hash) => auth.checkSessionHash(hash),
     },
-    envForAgent: (agentId) => agentAccess.envForAgent(agentId),
+    envForAgent: (agentId) => {
+      const env = agentAccess.envForAgent(agentId);
+      if (pluginPreview && load && env?.RAMULUS_WORKSPACE_ID) {
+        // A slow or failed probe must never delay the Agent. Dispatch checks
+        // live availability again, including any intervening revocation.
+        void pluginService.warmAgentTools(`agent:${agentId}`, env.RAMULUS_WORKSPACE_ID).catch(() => {});
+      }
+      return env;
+    },
     launchAuthForAgent: (agent, adoption) => {
       const auth = authResolver.resolveForAgent(agent, adoption);
       const assets = repo.librarySettings().nativeAssets;

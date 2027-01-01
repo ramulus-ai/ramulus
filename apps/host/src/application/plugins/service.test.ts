@@ -3100,10 +3100,16 @@ it("persists only observed phases and file counts and removes them with the draf
   expect((await activity()).buildHistory).toEqual(timeline);
 }, 20000);
 
-async function installedScriptFixture(conversation: boolean | "delegated" = false) {
-  const f = await fixture({
-    pluginScripts: { runtime: "quickjs-wasm-v1", execute: async () => ({ kind: "result", value: 1 }) },
-  });
+const countRuntime = (): PluginScriptRuntime => ({
+  runtime: "quickjs-wasm-v1",
+  execute: async () => ({ kind: "result", value: 1 }),
+});
+
+async function installedScriptFixture(
+  conversation: boolean | "delegated" = false,
+  loadPrivatePlugins?: HostOptions["loadPrivatePlugins"],
+) {
+  const f = await fixture(loadPrivatePlugins ? { loadPrivatePlugins } : { pluginScripts: countRuntime() });
   const { client, api, workspaceId } = f;
   const parent = conversation === "delegated" ? await f.agent("ask") : undefined;
   if (parent) await f.adapter.waitForSend(1);
@@ -3167,6 +3173,41 @@ async function installedScriptFixture(conversation: boolean | "delegated" = fals
   expect((await approve(0)).status).toBe("accepted");
   return Object.assign(f, { installationId: draftId, approve });
 }
+
+it("warms a shared action after restart without requiring an operator catalog read", async () => {
+  const load = vi.fn(async () => ({ pluginScripts: countRuntime() }));
+  const f = await installedScriptFixture(false, load);
+  const { client, workspaceId, installationId, adapter } = f;
+  const { agentId } = await f.agent("ask");
+  const session = await adapter.waitForSend(1);
+  session.emit({ type: "turn.done", status: "completed", message: null });
+  await vi.waitFor(() => expect(f.host.runtime.isActive(agentId)).toBe(false));
+  const action = await f.api.describe(workspaceId, installationId, "count");
+  const grant = await client.command("plugin.tool.access", {
+    workspaceId,
+    installationId,
+    actionId: "count",
+    agentId,
+    enabled: true,
+    expectedGeneration: action.installation.generation,
+    digest: action.installation.digest,
+    binding: action.toolAccess!.binding,
+  });
+  expect(grant.status).toBe("accepted");
+  await f.restart();
+  load.mockClear();
+  await f.agent("ask");
+  await adapter.waitForSend(2);
+  expect(load).not.toHaveBeenCalled();
+  expect(
+    (await client.command("agent.send", { agentId, text: "Use a plugin", mode: "queue", mentions: [] })).status,
+  ).toBe("accepted");
+  await adapter.waitForSend(3);
+  await vi.waitFor(() => expect(load).toHaveBeenCalledOnce());
+  expect(f.host.pluginService.agentTools(`agent:${agentId}`, workspaceId, false)).toContainEqual(
+    expect.objectContaining({ installationId, actionId: "count" }),
+  );
+}, 30000);
 
 it("reads an installed action guide without exposing plugin source", async () => {
   const { api, workspaceId, installationId: draftId } = await installedScriptFixture();

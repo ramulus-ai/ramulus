@@ -8,6 +8,22 @@ import type { ServiceLease } from "./trusted-runtime.ts";
 const operator = "local-operator";
 type Grant = { action: string; agent: string };
 type Decision = { binding: string; grants: Grant[]; change: string; trusted: boolean; loadFailed?: true };
+
+/** A cold Host cannot check the runtime identity yet. This only selects
+ * sessions for a probe. Discovery and execution still require authority(). */
+export function hasStoredSystemGrant(ctx: PluginContext, actor: PluginActor, pkg: PluginPackage) {
+  const { workspaceId, installationId } = pkg.installation;
+  if (!localToolCaller(ctx, actor, workspaceId)) return false;
+  const row = ctx.repo.plugins.record(workspaceId, "hostTrust", installationId);
+  const decision = row?.data as Decision | undefined;
+  return (
+    row?.owner === operator &&
+    decision?.trusted === true &&
+    Array.isArray(decision.grants) &&
+    decision.grants.some((grant) => grant.agent === actor.id.slice(6))
+  );
+}
+
 function authority(ctx: PluginContext, pkg: PluginPackage) {
   const { installationId, workspaceId, digest, generation, actions, status } = pkg.installation;
   const runtime = ctx.options.trusted;

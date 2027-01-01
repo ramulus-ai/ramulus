@@ -14,7 +14,9 @@ Host 在共用运行时探测结束后再次核对调用者。[个人同步](src
 
 [插件服务](src/application/plugins/service.ts)负责源码审阅、安装、权限与恢复。[分发指南](../../docs/zh-CN/engineering/plugin-distribution.md)说明独立 GitHub 仓库与本机快照准备方式。
 
-Agent 发现使用实时的代次绑定投影。`plugin tools` 只返回当前 Agent 可见的动作，`plugin describe` 和 `plugin guide` 可补充静态动作说明及不可信的 `SKILL.md` 参考。普通用户回合可以收到来自实时投影的有限动作提示。Host 在派发前重新计算提示，并跳过受保护、计划、编排、原生子 Agent 和 scope fence 回合。
+Agent 发现使用实时的代次绑定投影。`plugin tools` 只返回当前 Agent 可见的动作，`plugin describe` 和 `plugin guide` 可补充静态动作说明及不可信的 `SKILL.md` 参考。普通用户回合可以收到来自实时投影的有限动作提示。Host 在派发前重新计算提示，并跳过受保护、计划、编排、原生子 Agent 和 scope fence 回合。配对设备及其发起的 Agent 会话保留内置视图，不接收工具提示。
+
+Host 重启后，如果 Agent 可使用已安装的插件或有已保存的系统工具授权，Host 会在原生会话启动时并行检查私人插件运行环境。对话无需等待，检查完成前首轮提示可能暂时缺少一些动作。运行 `plugin tools` 可以等待检查完成并读取当前授权。
 
 [社区目录读取器](src/plugins/registry.ts)只为固定的公开来源声明 `registry-contribution`。操作者明确请求后，Host 刷新索引，按其指向的源码提交读取 `catalog.json`，不携带凭据或草稿数据。过期或不匹配的结果不能作为联网补丁的基准。返回所选源码前核对系统权限声明。检查不会启动 Bun 或授予权限。
 

@@ -19,7 +19,13 @@ Use `defineAction` for deterministic computation. Use `defineOperation` for an e
 
 ## Invoke an installed action
 
-Run `plugin describe` immediately before invoking. Pass its workspace, installation, action and generation in the returned command. Then inspect the accepted run with `plugin inspect <runId> --json`. Use `plugin cancel <runId>` for a pending run. A receipt means accepted, not completed. Preserve the original receipt when delivery is unknown. Respect native questions and permission prompts. Scheduled and turn-end actions are operator-only and cannot inherit interactive access.
+Read `plugin describe` immediately before invoking. Match its `next` arguments to the selected tool and supply JSON matching the input schema.
+
+```sh
+"$RAMULUS_CLI_BIN" plugin invoke <installation> <action> --generation <n> --input '<json>' --wait --json
+```
+
+Check `plugin inspect <runId> --json` for completion. Use `plugin cancel <runId>` for a pending run. Preserve the receipt on unknown delivery. Respect native questions and permission prompts. Scheduled and turn-end actions are operator-only.
 
 ## Create a TypeScript plugin
 

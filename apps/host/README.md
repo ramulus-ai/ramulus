@@ -14,7 +14,9 @@ The Host rechecks the caller after a shared runtime probe. During [personal sync
 
 The [plugin service](src/application/plugins/service.ts) owns source review, installation, permissions and recovery. The [distribution guide](../../docs/en/engineering/plugin-distribution.md) describes the separate GitHub repository and how to prepare a local snapshot.
 
-Agent discovery is live and generation-bound. `plugin tools` projects only actions visible to the current Agent, while `plugin describe` and `plugin guide` add static action documentation and an untrusted `SKILL.md` reference. Ordinary user turns may receive a bounded action hint derived from that live projection. The Host recomputes it before dispatch and skips protected, scheduled, orchestration, native-subagent and scope-fenced turns.
+Agent discovery is live and generation-bound. `plugin tools` projects only actions visible to the current Agent, while `plugin describe` and `plugin guide` add static action documentation and an untrusted `SKILL.md` reference. Ordinary user turns may receive a bounded action hint derived from that live projection. The Host recomputes it before dispatch and skips protected, scheduled, orchestration, native-subagent and scope-fenced turns. Paired devices and their Agent sessions retain the shipped view without receiving tool hints.
+
+After restart, the Host checks the private runtime in parallel with native session startup for Agents with an eligible installation or a saved system tool grant. A pending check never delays the conversation. The first hint can omit actions until the check completes. Use `plugin tools` to wait for the result and read the current grants.
 
 The [community reader](src/plugins/registry.ts) advertises `registry-contribution` for the pinned public origin. An operator request refreshes the index and reads `catalog.json` at its exact source commit without credentials or draft data. A stale or mismatched response cannot serve as the base of an online patch. Check the selected bundle against its declared system access before returning source. This check does not start Bun or grant access.
 
