@@ -193,6 +193,26 @@ it("allows back swipes on shared messages while reserving the composer for editi
   expect(screen.getByRole("textbox").closest(".scroll-stage")).toBeNull();
 });
 
+it("keeps the risk tier without claiming an unclassified approval will edit files", () => {
+  const { session, go, api } = renderWorkspace("two", "collaborate");
+  const request = session.view.threads[0]!.turns[0]!.requests[0]!;
+  if (request.kind !== "permission") throw Error("expected approval");
+  request.title = "读取发版说明";
+  request.detail = "cat docs/guide.md";
+  go(active);
+  const card = document.querySelector(".approval-card");
+  expect(card?.getAttribute("data-risk")).toBe("write");
+  expect(card?.textContent).toContain(request.title);
+  expect(card?.querySelector(".approval-risk-badge")?.textContent).toBe(api.t("approval.waitingDecision"));
+  expect(card?.textContent).not.toContain(api.t("approval.guide.write"));
+  expect(card?.querySelector(".approval-wait-pill")).toBeNull();
+
+  request.title = "Edit files";
+  go(active);
+  expect(document.querySelector(".approval-risk-badge")?.textContent).toBe(api.t("approval.risk.write"));
+  expect(document.querySelector(".approval-guide")?.textContent).toBe(api.t("approval.guide.write"));
+});
+
 it("only the initiator can answer for the selected turn", async () => {
   const { connection } = renderWorkspace("two", "collaborate");
   const waiting = screen.getByRole("status", { name: "Waiting for your approval · Started by Robin (you)" });

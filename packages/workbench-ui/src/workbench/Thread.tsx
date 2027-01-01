@@ -98,12 +98,7 @@ import {
   TurnFooter,
   UserMessage,
 } from "./MessageParts.tsx";
-import {
-  approvalGuidanceKey,
-  approvalReason,
-  approvalSummary,
-  localizePermissionOption,
-} from "./model/approval-guidance.ts";
+import { approvalReason, approvalSummary, localizePermissionOption } from "./model/approval-guidance.ts";
 import { isCodemodeToolCall } from "./model/codemode.ts";
 import {
   buildEntries,
@@ -2707,7 +2702,7 @@ export function ThreadApproval({
       riskTier={riskView.riskTier}
       summary={summaryText}
       reason={approvalReason(item.detail, riskView.command)}
-      guide={t(approvalGuidanceKey(riskView.riskTier))}
+      actionKind={riskView.actionKind}
       when={clock(t, item.createdAt)}
       command={riskView.command}
       targetPaths={riskView.targetPaths}
