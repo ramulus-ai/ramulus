@@ -107,6 +107,24 @@ const shHead = [
   "esac",
 ].join("\n");
 
+// cmd decodes batch lines using the console code page, including UTF-8 files.
+// Switch only while reading literal assignments. Restore before running any
+// child, so a long-running or interrupted command never owns the code page.
+const saveCodePage = [
+  'set "_ramulus_cp="',
+  'for /f "tokens=2 delims=:" %%C in (\'"%SystemRoot%\\System32\\chcp.com"\') do set "_ramulus_cp=%%C"',
+  'if defined _ramulus_cp "%SystemRoot%\\System32\\chcp.com" 65001 >nul',
+];
+const restoreCodePage = 'if defined _ramulus_cp "%SystemRoot%\\System32\\chcp.com" %_ramulus_cp% >nul';
+
+export function windowsBatchPaths(paths: Record<string, string>): string[] {
+  const lines = Object.entries(paths).map(([key, value]) => {
+    if (!/^[a-z_][a-z_0-9]*$/i.test(key) || /[\r\n"]/.test(value)) throw new Error("Invalid Windows launcher path");
+    return `set "${key}=${value.replaceAll("%", "%%")}"`;
+  });
+  return lines.some((line) => /[^\x20-\x7e]/.test(line)) ? [...saveCodePage, ...lines, restoreCodePage] : lines;
+}
+
 interface Forward {
   path: string;
   native?: boolean;
@@ -121,7 +139,19 @@ export function forwardingTarget(binary: string, text: string): Forward | null {
   let relative: string | undefined;
   let native = false;
   if (/\.cmd$/i.test(binary)) {
-    const last = lines.pop() ?? "";
+    let last = lines.pop() ?? "";
+    // Only unwrap our complete generated template. A custom setup line must
+    // keep going through cmd, even if its last line resembles a managed shim.
+    if (last.startsWith('"%_ramulus_target%"')) {
+      const path = /^set "_ramulus_target=((?:[^"%]|%%)+\.exe)"$/i.exec(lines.at(-2) ?? "")?.[1];
+      if (path) {
+        const block = windowsBatchPaths({ _ramulus_target: path.replaceAll("%%", "%") });
+        if (lines.slice(-block.length).join("\n") === block.join("\n")) {
+          lines.splice(-block.length);
+          last = last.replace("%_ramulus_target%", () => path);
+        }
+      }
+    }
     const head = lines.join("\n").toLowerCase();
     const managed = "@echo off\nrem ramulus-managed-runtime-shim";
     if (head === managed || head === `${managed}\nsetlocal disabledelayedexpansion`) {

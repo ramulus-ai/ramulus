@@ -1,7 +1,7 @@
 // Child-process plumbing shared by every adapter: binary discovery, bounded commands,
 // process-group spawn, JSON-lines framing and clean termination.
 import { AsyncLocalStorage } from "node:async_hooks";
-import { spawn } from "node:child_process";
+import { ChildProcess, execFile, spawn } from "node:child_process";
 import type { EventEmitter } from "node:events";
 import { accessSync, constants, statSync } from "node:fs";
 import { access, lstat, open, stat } from "node:fs/promises";
@@ -31,14 +31,22 @@ export function captureInstallationDirs(options: AdapterOptions): AdapterOptions
 }
 
 // Scope scheduling hints to discovery. Interactive Agent turns run at their normal priority.
-const discovery = new AsyncLocalStorage<boolean>();
+type DiscoveryMode = "background" | "timeout-retry";
+const discovery = new AsyncLocalStorage<DiscoveryMode>();
 
-export function withDiscoveryPriority<T>(fn: () => T): T {
-  return discovery.run(true, fn);
+export function withDiscoveryPriority<T>(fn: () => T, mode: DiscoveryMode = "background"): T {
+  return discovery.run(mode, fn);
+}
+
+// A second identical 22s cutoff can kill a functioning CLI twice on a busy
+// Windows host. Leave 8s for Codex account reads inside the Host's 45s attempt.
+export function nativeStartupTimeoutMs(defaultMs: number): number {
+  if (process.platform !== "win32") return defaultMs;
+  return discovery.getStore() === "timeout-retry" ? 36_000 : 22_000;
 }
 
 function lowerDiscoveryPriority(pid: number | undefined) {
-  if (!pid || !discovery.getStore()) return;
+  if (!pid || discovery.getStore() !== "background") return;
   try {
     setPriority(pid, osConstants.priority.PRIORITY_BELOW_NORMAL);
   } catch {
@@ -264,8 +272,11 @@ export function collectExtraUserBinDirs(env: NodeJS.ProcessEnv): string[] {
     }
     add(env.NVM_SYMLINK);
   }
-  const userHome = env.HOME?.trim() || env.USERPROFILE?.trim();
-  if (userHome && isAbsolute(userHome)) {
+  const home = env.HOME?.trim();
+  const profile = env.USERPROFILE?.trim();
+  const homes = process.platform === "win32" ? [profile, home] : [home || profile];
+  for (const userHome of new Set(homes)) {
+    if (!userHome || !isAbsolute(userHome)) continue;
     if (process.platform === "win32") {
       const appData = env.APPDATA?.trim() || resolve(userHome, "AppData", "Roaming");
       const localAppData = env.LOCALAPPDATA?.trim() || resolve(userHome, "AppData", "Local");
@@ -351,6 +362,7 @@ export function collectExtraUserBinDirs(env: NodeJS.ProcessEnv): string[] {
 
   // Append standard system/Homebrew bins only for real host environments (real OS PATH + explicit default HOME)
   // so hermetic tests supplying `{ PATH: "/nonexistent" }` or `{ PATH: "", HOME: tmp }` never leak host binaries.
+  const userHome = home || profile;
   if (process.platform !== "win32" && userHome && isAbsolute(userHome) && resolve(userHome) === resolve(homedir())) {
     const pathEntries = readPathEnv(env).split(delimiter);
     const hasSystemPath = pathEntries.some((entry) => entry === "/usr/bin" || entry === "/bin");
@@ -514,13 +526,14 @@ export async function resolveAgentLaunch(
       }
     }
     if (cliShimDir) {
+      const command = nextEnv.RAMULUS_DISTRIBUTION === "nightly" ? "ramulus-nightly" : "ramulus";
       const currentPath = readPathEnv(nextEnv);
       const segments = currentPath.split(delimiter).filter(Boolean);
       const PATH = segments[0] === cliShimDir ? currentPath : [cliShimDir, ...segments].join(delimiter);
       nextEnv = {
         ...nextEnv,
         PATH,
-        RAMULUS_CLI_BIN: resolve(cliShimDir, process.platform === "win32" ? "ramulus.cmd" : "ramulus"),
+        RAMULUS_CLI_BIN: resolve(cliShimDir, process.platform === "win32" ? `${command}.cmd` : command),
       };
     }
     return {
@@ -693,7 +706,7 @@ export function spawnAgentProcess(
       env,
       cwd: options.cwd ?? process.cwd(),
       input,
-      background: !!discovery.getStore(),
+      background: discovery.getStore() === "background",
     });
   }
   const opts = {
@@ -710,7 +723,43 @@ export function spawnAgentProcess(
   return child;
 }
 
-export function signalAgentGroup(child: Pick<AgentChild, "pid" | "kill">, signal: NodeJS.Signals) {
+// A launcher can own the protocol pipes while its child does the actual work.
+// Never address a PID after the process has exited (Windows can reuse it).
+type SignalTarget = Pick<AgentChild, "pid" | "kill">;
+const terminating = new WeakSet<ChildProcess>();
+
+export function signalAgentGroup(child: SignalTarget, signal: NodeJS.Signals) {
+  // A session broker owns its own process handles. Only operate on children
+  // that were directly spawned by this Node process.
+  if (
+    process.platform === "win32" &&
+    child instanceof ChildProcess &&
+    child.pid &&
+    (signal === "SIGTERM" || signal === "SIGKILL")
+  ) {
+    if (child.exitCode != null || child.signalCode != null || terminating.has(child)) return;
+    terminating.add(child);
+    const SystemRoot = process.env.SystemRoot || "C:\\Windows";
+    const taskkill = join(SystemRoot, "System32", "taskkill.exe");
+    // No shell, no lookup in the workspace and no image-name matching. If
+    // taskkill is unavailable, retain Node's handle-based termination.
+    execFile(
+      taskkill,
+      ["/pid", String(child.pid), "/t", "/f"],
+      { windowsHide: true, timeout: 2000, env: { SystemRoot, WINDIR: SystemRoot } },
+      (error) => {
+        terminating.delete(child);
+        if (error && child.exitCode == null && child.signalCode == null) {
+          try {
+            child.kill(signal);
+          } catch {
+            // Exited during cancellation.
+          }
+        }
+      },
+    );
+    return;
+  }
   try {
     if (process.platform === "win32" || !child.pid) child.kill(signal);
     else process.kill(-child.pid, signal);
@@ -763,6 +812,10 @@ export function runCommand(
       settled = true;
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (exitDrainTimer) clearTimeout(exitDrainTimer);
+      if (process.platform === "win32" && !result.ok) {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }
       options.signal?.removeEventListener("abort", onAbort);
       done(result);
     };
@@ -840,10 +893,13 @@ export function runCommand(
     child.once("exit", (code, sig) => {
       exitedCode = code;
       exitedSignal = sig;
-      if (settled || process.platform === "win32") return;
+      if (settled) return;
       // If a background descendant inherited stdout/stderr pipes, reap the process group after a brief drain window.
       exitDrainTimer = setTimeout(() => {
-        killGroup("SIGKILL");
+        if (process.platform === "win32") {
+          child.stdout.destroy();
+          child.stderr.destroy();
+        } else killGroup("SIGKILL");
         const out = readText(stdoutChunks);
         const err = readText(stderrChunks);
         if (exitedCode === 0 && !exitedSignal) {
@@ -909,6 +965,19 @@ export class AgentProcess {
       };
       this.child.once("error", (error) => finish({ code: null, signal: null, error: error.message }));
       this.child.once("close", (code, signal) => finish({ code, signal, error: null }));
+      if (process.platform === "win32") {
+        this.child.once("exit", (code, signal) => {
+          // Allow final JSONL and diagnostics to drain, but a detached helper
+          // inheriting the pipes must not hold a dead session open forever.
+          const drain = setTimeout(() => {
+            this.child.stdout.destroy();
+            this.child.stderr.destroy();
+            finish({ code, signal, error: null });
+          }, 500);
+          drain.unref();
+          this.child.once("close", () => clearTimeout(drain));
+        });
+      }
     });
     this.child.once("exit", () => {
       // Descendants in the owned process group can keep the stdio pipes open after the CLI exits.

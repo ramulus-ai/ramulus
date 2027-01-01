@@ -1015,6 +1015,25 @@ describe("claude adapter", () => {
     expect(args.slice(-2)).toEqual(["--session-id", "sess-1"]);
   });
 
+  it.each(["unparseable", "{}"])("keeps unverified login separate from a working catalog (%s)", async (output) => {
+    const fx = fixtureEnv("claude", "fake-claude.mjs", {
+      FAKE_CLAUDE_STATUS_OUTPUT: output,
+      CLAUDE_CODE_OAUTH_TOKEN: undefined,
+    });
+    tempDirs.push(fx.dir);
+    const readiness = await createClaudeAdapter({ env: fx.env }).probe();
+    expect(readiness).toMatchObject({
+      status: "error",
+      probeFailure: "handshake",
+      auth: { state: "unknown", accounts: [] },
+      models: [],
+    });
+    expect(readiness.message).not.toContain(output);
+    const cloud = await createClaudeAdapter({ env: { ...fx.env, CLAUDE_CODE_USE_VERTEX: "1" } }).probe();
+    expect(cloud.status).toBe("ready");
+    expect(cloud.auth?.accounts[0]?.authKind).toBe("cloud_iam");
+  });
+
   it("handles cloud auth env truthiness consistently", async () => {
     const fx = fixtureEnv("claude", "fake-claude.mjs", { FAKE_VERSION: "2.1.332 (Claude Code)" });
 

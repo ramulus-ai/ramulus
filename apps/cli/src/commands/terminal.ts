@@ -1,4 +1,6 @@
 // Host-managed Terminal CLI commands (named/reusable PTYs, signals, keys, cursor reads, SSE wait).
+
+import { terminalPlainText } from "@ramulus/host-service/pty-vt";
 import {
   inspectTerminalActivityHooks,
   installTerminalActivityHooks,
@@ -30,13 +32,6 @@ const SPECIAL_KEY_MAP: Record<string, string> = {
 
 const VALID_SIGNALS = new Set(["SIGINT", "SIGTERM", "SIGKILL"]);
 const WAIT_WINDOW_MAX_CHARS = 64 * 1024;
-const ANSI_STRIP_RE =
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: strip ANSI escape sequences for terminal wait matching
-  /\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~]|[@-Z\\-_])/g;
-
-function stripAnsiForMatch(text: string): string {
-  return text.replace(ANSI_STRIP_RE, "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
-}
 
 function formatTerminalRow(t: {
   id: string;
@@ -257,7 +252,7 @@ export function registerTerminalCommands(registry: CommandRegistry): void {
       try {
         await target.client.terminalInput(id, payload);
         return {
-          data: { terminalId: id, bytes: payload.length },
+          data: { terminalId: id, bytes: Buffer.byteLength(payload, "utf8") },
           renderText: () => `Sent ${payload.length} chars to ${id}`,
         };
       } finally {
@@ -373,7 +368,7 @@ export function registerTerminalCommands(registry: CommandRegistry): void {
           const snapBuf = await target.client.terminalBuffer(id, { tailLines: 1, signal: controller.signal });
           since = snapBuf.cursor ?? snapBuf.info.cursor ?? 0;
         }
-        let acc = "";
+        let raw = "";
         let lastCursor = since ?? 0;
         for await (const msg of target.client.streamTerminal(
           id,
@@ -382,11 +377,10 @@ export function registerTerminalCommands(registry: CommandRegistry): void {
         )) {
           if (msg.type === "data") {
             if (msg.cursor !== undefined) lastCursor = msg.cursor;
-            const chunk = stripAnsi ? stripAnsiForMatch(msg.data) : msg.data;
-            acc += chunk;
-            if (acc.length > WAIT_WINDOW_MAX_CHARS) {
-              acc = acc.slice(-WAIT_WINDOW_MAX_CHARS);
-            }
+            if (!regex) continue;
+            // Escape sequences and line redraws can span SSE events.
+            raw = (raw + msg.data).slice(-WAIT_WINDOW_MAX_CHARS);
+            const acc = stripAnsi ? terminalPlainText(raw) : raw;
             if (regex && regex.test(acc)) {
               controller.abort();
               const lines = acc.split("\n");

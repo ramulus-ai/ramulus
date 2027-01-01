@@ -47,7 +47,7 @@ import { bumpKeyboardMotionCount } from "../shell/keyboard-anim-state.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
-import { Conversation } from "./Conversation.tsx";
+import { Conversation, retainPresentedConversation } from "./Conversation.tsx";
 import { workbenchDest } from "./index.tsx";
 import { buildEntries, type Entry } from "./model/entries.ts";
 import {
@@ -123,6 +123,26 @@ it("detaches closed picker lists and hidden views and reads current data on the 
     store.dispose?.();
     client.dispose();
   }
+});
+
+it("keeps a ready conversation projection while a refresh exposes a non-ready snapshot", () => {
+  const ready = { status: "ready", turns: [], items: [], error: null } satisfies ConversationState;
+  const loading = { status: "loading", turns: [], items: [], error: null } satisfies ConversationState;
+  const previous = { agentId: "agent", conv: ready };
+
+  expect(retainPresentedConversation(previous, "agent", loading)).toBe(previous);
+  expect(retainPresentedConversation(previous, "agent", undefined)).toBe(previous);
+
+  const initial = { agentId: "agent", conv: undefined };
+  expect(retainPresentedConversation(initial, "agent", loading)).toEqual({ agentId: "agent", conv: loading });
+  expect(retainPresentedConversation({ agentId: "agent", conv: loading }, "agent", ready)).toEqual({
+    agentId: "agent",
+    conv: ready,
+  });
+  expect(retainPresentedConversation(previous, "other-agent", loading)).toEqual({
+    agentId: "other-agent",
+    conv: loading,
+  });
 });
 
 it("suspends layout and row subscriptions in a kept-alive tab and reads the current delta on reveal", () => {
@@ -3151,6 +3171,55 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       for (const ro of MockResizeObserver.instances) ro.trigger();
     });
     expect(metrics.getTop()).toBe(1700);
+  });
+
+  it("does not blank an already-laid-out pinned thread when a keep-alive tab becomes active again", () => {
+    vi.useFakeTimers();
+    globalThis.ResizeObserver = MockResizeObserver as unknown as typeof ResizeObserver;
+    let ctrl!: ReturnType<typeof useThreadScroll>;
+
+    function Inner() {
+      ctrl = useThreadScroll({ agentId: "a-revisit-gate", ready: true });
+      return (
+        <div className="scroll-stage" ref={ctrl.stageRef}>
+          <div className="scroll" ref={ctrl.scrollRef} data-pin={ctrl.pinned ? "latest" : "reading"}>
+            <div className="col" ref={ctrl.colRef} />
+          </div>
+        </div>
+      );
+    }
+    function Harness({ hidden }: { hidden: boolean }) {
+      return (
+        <TabVisibilityContext.Provider value={hidden}>
+          <Inner />
+        </TabVisibilityContext.Provider>
+      );
+    }
+
+    const { rerender } = render(<Harness hidden={false} />);
+    const scrollEl = ctrl.scrollRef.current!;
+    const metrics = mockScrollMetrics(scrollEl, { clientHeight: 400, scrollHeight: 1_600, scrollTop: 0 });
+
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(metrics.getTop()).toBe(1_200);
+    expect(scrollEl.dataset.scrollSettling).toBeUndefined();
+
+    act(() => {
+      rerender(<Harness hidden />);
+      metrics.set({ clientHeight: 0, scrollHeight: 0, scrollTop: 0 });
+    });
+    act(() => {
+      rerender(<Harness hidden={false} />);
+      metrics.set({ clientHeight: 400, scrollHeight: 1_600 });
+    });
+
+    expect(scrollEl.dataset.scrollSettling).toBeUndefined();
+    act(() => {
+      for (const ro of MockResizeObserver.instances) ro.trigger();
+    });
+    expect(metrics.getTop()).toBe(1_200);
   });
 
   it("ignores in-flight H5 address-bar resizes while prepend anchor is armed, then restores cleanly on commit", () => {

@@ -10459,6 +10459,10 @@ export function createApp(
     return true;
   };
   const CreateTerminalBody = z.object({
+    createRequestId: z
+      .string()
+      .regex(/^c-[a-f0-9-]{32,36}$/)
+      .optional(),
     cols: z.number().int().positive().max(1000).optional(),
     rows: z.number().int().positive().max(1000).optional(),
     name: z.string().trim().max(80).nullable().optional(),
@@ -10581,6 +10585,7 @@ export function createApp(
           ws.id,
           cwd,
           {
+            ...(parsedBody.createRequestId ? { createRequestId: parsedBody.createRequestId } : {}),
             cols: parsedBody.cols ?? 80,
             rows: parsedBody.rows ?? 24,
             ...(parsedBody.name !== undefined ? { name: parsedBody.name } : {}),

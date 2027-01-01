@@ -717,6 +717,8 @@ export const TerminalActivity = z.object({
 export type TerminalActivity = z.infer<typeof TerminalActivity>;
 
 export const TerminalInfo = z.object({
+  /** Correlate an uncertain creation response without replaying the command. */
+  createRequestId: z.string().max(80).optional(),
   id: Id,
   workspaceId: Id,
   title: z.string(),

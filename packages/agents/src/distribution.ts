@@ -125,8 +125,11 @@ export async function resolveAgentRelease(
     const musl =
       platform === "linux" &&
       !(process.report.getReport() as { header: { glibcVersionRuntime?: string } }).header.glibcVersionRuntime;
-    const name = `${packagePrefix}-${os}-${arch}${arch === "x64" ? "-baseline" : ""}${musl ? "-musl" : ""}`;
-    if (metadata.optionalDependencies?.[name] !== version) {
+    const base = `${packagePrefix}-${os}-${arch}`;
+    const suffix = musl ? "-musl" : "";
+    const candidates = arch === "x64" ? [`${base}-baseline${suffix}`, base + suffix] : [base + suffix];
+    const name = candidates.find((candidate) => metadata.optionalDependencies?.[candidate] === version);
+    if (!name) {
       throw new Error(`No matching native npm release for ${command} on this platform`);
     }
     const native = await readMetadata(name, version, deadline);

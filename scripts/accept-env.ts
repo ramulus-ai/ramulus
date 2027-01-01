@@ -30,6 +30,7 @@ import { cleanupIsolatedComputerSockets, resolveIsolatedComputerSocketPaths } fr
 type AcceptMode = "dev-h5" | "prod-h5" | "host-only" | "desktop" | "multi-host";
 type SeedMode = "empty" | "workspace" | "git-worktree";
 type ComputerMode = "off" | "isolated";
+const hostOnlyReadyMs = process.platform === "win32" ? 120_000 : 60_000;
 
 interface AcceptPeerState {
   alias: string;
@@ -1122,7 +1123,14 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
     if (!state.pids.host) throw new Error("Failed to spawn isolated Host process");
     writeState(state);
 
-    await waitForHostReady(hostUrl, hostTokenFile, state.pids.host, hostLog);
+    // Cold source imports on Windows runners and external volumes can exceed 25 seconds.
+    await waitForHostReady(
+      hostUrl,
+      hostTokenFile,
+      state.pids.host,
+      hostLog,
+      mode === "host-only" ? hostOnlyReadyMs : undefined,
+    );
 
     if (state.relay) {
       await provisionAndWaitRelay({ homeDir, hostUrl, tmpDir }, state.relay.url);
@@ -1516,7 +1524,13 @@ async function cmdRestartHost(parsed: ParsedFlags): Promise<void> {
   state.pids.host = hostProc.pid ?? null;
   if (!state.pids.host) throw new Error("Failed to respawn isolated Host");
   writeState(state);
-  await waitForHostReady(state.hostUrl, state.hostTokenFile, state.pids.host, state.logs.host);
+  await waitForHostReady(
+    state.hostUrl,
+    state.hostTokenFile,
+    state.pids.host,
+    state.logs.host,
+    state.mode === "host-only" ? hostOnlyReadyMs : undefined,
+  );
 
   if (json) {
     process.stdout.write(

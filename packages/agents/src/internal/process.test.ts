@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { access, open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
@@ -12,6 +12,7 @@ import {
   resolveSafeTempDir,
   runCommand,
   sanitizeChildTempEnv,
+  signalAgentGroup,
   stripHostInternalEnv,
   withTimeout,
 } from "./process.ts";
@@ -80,14 +81,12 @@ it.skipIf(process.platform === "win32")(
   },
 );
 
-it.skipIf(process.platform === "win32")(
-  "drains final frames and closes when a descendant inherits the pipe",
-  async () => {
-    const proc = new AgentProcess(
-      process.execPath,
-      [
-        "-e",
-        `
+it("drains final frames and closes when a descendant inherits the pipe", async () => {
+  const proc = new AgentProcess(
+    process.execPath,
+    [
+      "-e",
+      `
       const { spawn } = require("node:child_process");
       const descendant = spawn(process.execPath, ["-e", "setTimeout(() => {}, 4000)"], {
         stdio: ["ignore", "inherit", "ignore"],
@@ -96,19 +95,18 @@ it.skipIf(process.platform === "win32")(
       console.log(JSON.stringify({ final: true }));
       process.exitCode = 3;
       `,
-      ],
-      { cwd: tmpdir(), env: process.env },
-    );
-    const frames: unknown[] = [];
-    proc.onFrame((frame) => frames.push(frame));
-    try {
-      expect(await withTimeout(proc.exited, 2_000, "process group close")).toMatchObject({ code: 3 });
-      expect(frames).toEqual([{ final: true }]);
-    } finally {
-      await proc.terminate(0);
-    }
-  },
-);
+    ],
+    { cwd: tmpdir(), env: process.env },
+  );
+  const frames: unknown[] = [];
+  proc.onFrame((frame) => frames.push(frame));
+  try {
+    expect(await withTimeout(proc.exited, 2_000, "process group close")).toMatchObject({ code: 3 });
+    expect(frames).toEqual([{ final: true }]);
+  } finally {
+    await proc.terminate(0);
+  }
+});
 
 it("never exposes ACP binding markers or the Host gateway secret to CLI version probes", async () => {
   const env = {
@@ -235,6 +233,50 @@ it.skipIf(process.platform === "win32")(
     expect(drained.stdout.trim()).toBe("1.2.3");
     expect(Date.now() - t1).toBeLessThan(2_000);
   },
+);
+
+it("Windows command cleanup delegates broker handles to their owning launcher", () => {
+  vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+  try {
+    const kill = vi.fn();
+    signalAgentGroup({ pid: 12345, kill }, "SIGKILL");
+    expect(kill).toHaveBeenCalledWith("SIGKILL");
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
+it.runIf(process.platform === "win32")(
+  "Windows command cleanup terminates the wrapper and its owned child",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "cleanup "));
+    const marker = join(dir, "ready");
+    const controller = new AbortController();
+    const result = runCommand(
+      process.execPath,
+      [
+        "-e",
+        `
+    const child=require("node:child_process").spawn(process.execPath,["-e","setTimeout(()=>{},30000)"],{stdio:"inherit"});
+    child.once("spawn",()=>require("node:fs").writeFileSync(process.argv[1],String(child.pid)));
+  `,
+        marker,
+      ],
+      { env: { SystemRoot: process.env.SystemRoot }, signal: controller.signal, timeoutMs: 15000 },
+    );
+    try {
+      await vi.waitFor(() => expect(existsSync(marker)).toBe(true), { timeout: 8000 });
+      const pid = Number(readFileSync(marker, "utf8"));
+      expect(pid).toBeGreaterThan(0);
+      controller.abort();
+      expect((await result).failure).toBe("aborted");
+      await vi.waitFor(() => expect(() => process.kill(pid, 0)).toThrow(), { timeout: 5000 });
+    } finally {
+      controller.abort();
+      rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+    }
+  },
+  20000,
 );
 
 it("reads Path/path fallback env vars and discovers binaries in extraUserBins using HOME or USERPROFILE", async () => {

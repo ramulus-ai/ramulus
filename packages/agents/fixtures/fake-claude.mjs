@@ -19,16 +19,20 @@ const writeClaudeAuth = (next) => {
 };
 
 if (args[0] === "auth" && args[1] === "status") {
+  if (process.env.FAKE_CLAUDE_STATUS_OUTPUT) {
+    process.stdout.write(process.env.FAKE_CLAUDE_STATUS_OUTPUT);
+    process.exit(0);
+  }
   const st = readClaudeAuth();
   const loggedIn = st ? Boolean(st.loggedIn) : !process.env.FAKE_LOGGED_OUT;
   process.stdout.write(
     JSON.stringify({
       loggedIn,
-      authMethod: st?.authMethod ?? "oauth_token",
+      authMethod: loggedIn ? (st?.authMethod ?? "oauth_token") : "none",
       ...(st?.email ? { email: st.email } : {}),
     }),
   );
-  process.exit(0);
+  process.exit(Number(process.env.FAKE_STATUS_EXIT ?? (loggedIn ? 0 : 1)));
 }
 if (args[0] === "auth" && args[1] === "login") {
   log({ cmd: "claude-auth-login", argv: args });

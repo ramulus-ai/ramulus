@@ -15,6 +15,7 @@ import {
 } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { windowsBatchPaths } from "@ramulus/agents/launch";
 import { canonicalizeNodeExecutable, isVersionedNodePath } from "@ramulus/host-service/node-path";
 import {
   type RamulusDistribution,
@@ -23,6 +24,12 @@ import {
   resolveRamulusDistribution,
 } from "@ramulus/host-service/paths";
 import { batchPath } from "./paths.ts";
+
+/** Shared by the Computer and runtime launchers. Preserve ASCII shims byte for byte. */
+export function batchTarget(value: string): string {
+  const lines = windowsBatchPaths({ _ramulus_target: value });
+  return lines.length === 1 ? `"${batchPath(value)}"` : [...lines, '"%_ramulus_target%"'].join("\r\n");
+}
 
 export function resolveCliEntry(env: NodeJS.ProcessEnv = process.env): string {
   const envOverride = env.RAMULUS_CLI_ENTRY?.trim();
@@ -160,11 +167,22 @@ export function renderHostCliShim(options: {
   const builtinsPrefix = `${distributionPrefix}${builtinsDir ? `RAMULUS_BUILTINS_DIR=${shellQuote(builtinsDir)} ` : ""}`;
 
   if (isWin) {
-    if (options.electronAsNode && options.nodeBin?.trim()) {
-      const electronBin = batchPath(options.nodeBin.trim());
-      const lines = ["@echo off", "setlocal DisableDelayedExpansion", `set "RAMULUS_DISTRIBUTION=${distribution}"`];
-      if (builtinsDir) lines.push(`set "RAMULUS_BUILTINS_DIR=${batchPath(builtinsDir)}"`);
-      lines.push(`set "RAMULUS_CLI=${batchPath(options.cliEntry)}"`);
+    const electron = options.electronAsNode && options.nodeBin?.trim();
+    const fallback = electron || resolveStableFallbackNode(options.nodeBin, "win32");
+    const indirect = fallback && /[^\x20-\x7e]/.test(fallback);
+    const runtime = indirect ? "%_ramulus_runtime%" : fallback ? batchPath(fallback) : null;
+    const lines = [
+      "@echo off",
+      "setlocal DisableDelayedExpansion",
+      `set "RAMULUS_DISTRIBUTION=${distribution}"`,
+      ...windowsBatchPaths({
+        ...(builtinsDir ? { RAMULUS_BUILTINS_DIR: builtinsDir } : {}),
+        RAMULUS_CLI: options.cliEntry,
+        ...(indirect && fallback ? { _ramulus_runtime: fallback } : {}),
+      }),
+    ];
+    if (electron) {
+      const electronBin = runtime;
       lines.push('if defined RAMULUS_NODE_BIN if exist "%RAMULUS_NODE_BIN%" goto :ramulus_run_env_node');
       lines.push(`if exist "${electronBin}" goto :ramulus_run_electron`);
       lines.push('set "RAMULUS_NODE="');
@@ -192,11 +210,7 @@ export function renderHostCliShim(options: {
       return { filename: `${cliCommand}.cmd`, content: `${lines.join("\r\n")}\r\n` };
     }
 
-    const fallbackWin = resolveStableFallbackNode(options.nodeBin, "win32");
-    const winCandidates = [...BUILTIN_WIN32_NODE_CANDIDATES, ...(fallbackWin ? [`"${batchPath(fallbackWin)}"`] : [])];
-    const lines = ["@echo off", "setlocal DisableDelayedExpansion", `set "RAMULUS_DISTRIBUTION=${distribution}"`];
-    if (builtinsDir) lines.push(`set "RAMULUS_BUILTINS_DIR=${batchPath(builtinsDir)}"`);
-    lines.push(`set "RAMULUS_CLI=${batchPath(options.cliEntry)}"`);
+    const winCandidates = [...BUILTIN_WIN32_NODE_CANDIDATES, ...(runtime ? [`"${runtime}"`] : [])];
     lines.push('set "RAMULUS_NODE="');
     lines.push('if defined RAMULUS_NODE_BIN if exist "%RAMULUS_NODE_BIN%" set "RAMULUS_NODE=%RAMULUS_NODE_BIN%"');
     lines.push(

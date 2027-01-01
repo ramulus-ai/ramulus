@@ -16,6 +16,7 @@ import type {
 import type { PtyHolderConfiguredMode, PtyHolderStatus } from "@ramulus/host-service/pty-holder";
 import {
   EXITED_TERMINAL_TTL_MS,
+  terminalPlainText as stripAnsiOutput,
   type TerminalModes,
   type TerminalReplayResult,
   TerminalScrollback,
@@ -24,7 +25,7 @@ import {
 import type { IPty } from "node-pty";
 import { stripHostInternalChildEnv } from "../util/child-env.ts";
 import { newId } from "../util/ids.ts";
-import { ensureSpawnHelper } from "../util/pty-spawn.ts";
+import { ensureSpawnHelper, releaseWindowsPtyOnExit, signalPty, windowsPtyOptions } from "../util/pty-spawn.ts";
 import { PtyHolderClient, type PtyHolderEvent } from "./pty-holder-client.ts";
 import { cleanOscTitle, parseOsc7Cwd } from "./terminal-osc.ts";
 
@@ -79,31 +80,7 @@ export function terminalEnv(
   return env;
 }
 
-/** Strips ANSI CSI/OSC/single-char escapes and resolves carriage-return / backspace overwrites cleanly. */
-export function stripAnsiOutput(raw: string): string {
-  // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI escape stripping
-  const noAnsi = raw.replace(/\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])/g, "");
-  const lines = noAnsi.split("\n");
-  const out: string[] = [];
-  for (const line of lines) {
-    const segs = line.split("\r");
-    // Keep the final non-empty carriage-return overwrite segment (or empty if line was blank).
-    let resolved = "";
-    for (const seg of segs) {
-      if (seg.length > 0) resolved = seg;
-    }
-    if (resolved.includes("\b")) {
-      const chars: string[] = [];
-      for (const ch of resolved) {
-        if (ch === "\b") chars.pop();
-        else chars.push(ch);
-      }
-      resolved = chars.join("");
-    }
-    out.push(resolved);
-  }
-  return out.join("\n");
-}
+export { stripAnsiOutput };
 
 export type TerminalStreamMessage =
   { type: "data"; data: string; cursor: number } | { type: "exit"; exitCode: number | null; cursor: number };
@@ -114,6 +91,7 @@ export type TerminalChangeEvent =
   { kind: "upserted"; terminal: TerminalInfo } | { kind: "removed"; terminalId: string };
 
 export interface TerminalCreateOptions {
+  createRequestId?: string;
   cols: number;
   rows: number;
   name?: string | null | undefined;
@@ -188,6 +166,7 @@ function normalizeCustomTitle(raw: string | null | undefined): string | null {
 
 export class Terminals {
   private readonly terms = new Map<string, Term>();
+  private readonly opening = new Map<string, Promise<TerminalInfo>>();
   private readonly closing = new Set<Term>();
   private readonly now: () => number;
   private onChange: ((event: TerminalChangeEvent) => void) | null;
@@ -609,12 +588,14 @@ export class Terminals {
     ensureSpawnHelper();
     const shell = terminalShell(process.env, process.platform);
     const pty = spawn(shell, terminalShellArgs(process.env, process.platform), {
+      ...windowsPtyOptions(),
       name: "xterm-256color",
       cwd,
       cols: Math.max(2, cols),
       rows: Math.max(2, rows),
       env: this.buildSpawnEnv(term, process.env, process.platform),
     });
+    releaseWindowsPtyOnExit(pty);
     const ts = this.now();
     term.pty = pty;
     term.cwd = cwd;
@@ -721,12 +702,52 @@ export class Terminals {
     signal?: AbortSignal,
   ): Promise<TerminalInfo> {
     signal?.throwIfAborted();
-    const normalizedName = normalizeName(options.name);
-    if (options.reuse && normalizedName) {
-      const existing = this.findByName(workspaceId, normalizedName, { runningOnly: true });
+    const name = options.reuse ? normalizeName(options.name) : null;
+    const request = options.createRequestId;
+    const owner = options.ownerKind ?? "user";
+    const agent = options.agentId ?? null;
+    const keys: string[] = [];
+    if (request) {
+      keys.push(JSON.stringify([workspaceId, "request", owner, agent, request]));
+      for (const term of this.terms.values()) {
+        const { info } = term;
+        if (
+          info.workspaceId === workspaceId &&
+          info.createRequestId === request &&
+          info.ownerKind === owner &&
+          info.agentId === agent
+        )
+          return this.snapshotInfo(term);
+      }
+    }
+    if (name) keys.push(JSON.stringify([workspaceId, "name", name.toLowerCase()]));
+    for (const key of keys) {
+      const pending = this.opening.get(key);
+      if (!pending) continue;
+      const info = await pending;
+      signal?.throwIfAborted();
+      return info;
+    }
+    if (name) {
+      const existing = this.findByName(workspaceId, name, { runningOnly: true });
       if (existing) return existing;
     }
+    const opening = this.open(workspaceId, cwd, options, signal);
+    for (const key of keys) this.opening.set(key, opening);
+    try {
+      return await opening;
+    } finally {
+      for (const key of keys) this.opening.delete(key);
+    }
+  }
 
+  private async open(
+    workspaceId: string,
+    cwd: string,
+    options: TerminalCreateOptions,
+    signal?: AbortSignal,
+  ): Promise<TerminalInfo> {
+    const normalizedName = normalizeName(options.name);
     const useHolder = this.configuredHolderMode === "auto" && this.holderOptions !== null;
     if (!useHolder) {
       const { spawn: _check } = (await import("node-pty")) as typeof import("node-pty");
@@ -807,20 +828,32 @@ export class Terminals {
         const shell = terminalShell(baseEnv, plat);
         const args = terminalShellArgs(baseEnv, plat);
         const env = this.buildSpawnEnv(term, baseEnv, plat);
+        let requested = false;
         try {
           await client.ensureConnected();
+          signal?.throwIfAborted();
           term.heldByHolder = true;
-          const snapshot = await client.spawn({
-            info: initialInfo,
-            cwd,
-            cols: options.cols,
-            rows: options.rows,
-            shell,
-            args,
-            env,
-            command: options.command ?? null,
-            activityToken: term.activityToken,
-          });
+          requested = true;
+          const snapshot = await client
+            .spawn({
+              info: initialInfo,
+              cwd,
+              cols: options.cols,
+              rows: options.rows,
+              shell,
+              args,
+              env,
+              command: options.command ?? null,
+              activityToken: term.activityToken,
+            })
+            .catch(async (error: unknown) => {
+              // A lost acknowledgement may hide a command already running. Only
+              // accept a snapshot for this exact terminal. Never replay spawn.
+              const inventory = await client.list().catch(() => []);
+              const created = inventory.find((entry) => entry.info.id === id && entry.info.workspaceId === workspaceId);
+              if (!created) throw error;
+              return created;
+            });
           term.holderPid = snapshot.pid;
           // Preserve exit state if an immediate exit event arrived in-flight while awaiting spawn RPC.
           if (term.info.running) {
@@ -832,9 +865,10 @@ export class Terminals {
           this.holderFallbackReason = null;
           spawnedViaHolder = true;
         } catch (err) {
+          signal?.throwIfAborted();
           term.heldByHolder = false;
           const reason = err instanceof Error ? err.message : String(err);
-          if (reason === "Too many open terminals") {
+          if (requested || reason === "Too many open terminals") {
             throw new TerminalUnavailableError(reason);
           }
           if (this.holderFallbackReason !== reason) {
@@ -854,6 +888,7 @@ export class Terminals {
       this.close(id);
       signal.throwIfAborted();
     }
+    if (options.createRequestId) term.info.createRequestId = options.createRequestId;
     const snap = this.snapshotInfo(term);
     this.emitChange({ kind: "upserted", terminal: snap });
     return snap;
@@ -1093,16 +1128,7 @@ export class Terminals {
       return this.holderClient?.signal(id, signal) ?? false;
     }
     if (!term.pty) return false;
-    if (signal === "SIGINT") {
-      term.pty.write("\x03");
-      return true;
-    }
-    try {
-      term.pty.kill(signal);
-      return true;
-    } catch {
-      return false;
-    }
+    return signalPty(term.pty, signal);
   }
 
   readBuffer(
