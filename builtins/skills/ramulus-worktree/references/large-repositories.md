@@ -12,7 +12,7 @@ For a pinned preview below, set `BASE_WS` to the source Workspace ID and `BASE_R
 
 - **Known directories** — Preview with `ramulus worktree sparse plan "$BASE_WS" --path src/api --path tests/api --from "$BASE_REF" --json`. This verifies directories at the requested commit without scanning packages. Repeat `--sparse-path <dir>` on creation.
 - **Local package dependencies** — Use `worktree sparse plan` to inspect a revision before creating a branch. Repeat `--package` for multiple targets and `--path` for extra directories. At creation use `--sparse-package` and `--sparse-path`. The unprefixed `--path` on `worktree create` is the destination on disk.
-- **Broad or uncertain inputs** — Keep the full checkout. A filtered install can still save time. Do not change an unrelated writer's scope.
+- **Broad or uncertain inputs** — Start from a full checkout. Git can inherit a sparse source's folder selection even without scope flags. If you need the whole tree, check the destination with `ramulus worktree sparse inspect "$TARGET_WS" --json`. A filtered install can still save time. Leave other writers' checkouts alone.
 
 Use a repository-root Workspace. Supply tracked directories relative to that root. Cone mode includes files directly in the root and ancestor directories. Paths are literal directories, up to 128 entries of 512 characters each. Exclude absolute paths, parent traversal, control characters and globs.
 

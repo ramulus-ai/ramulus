@@ -31,7 +31,7 @@ Running two coding Agents inside the same checkout causes index locks, conflicti
 
 ### Large repositories
 
-Open the Workspace menu and choose **Git & Worktree → New Worktree**. Enter a new branch name or select an existing branch, then choose **Create Worktree**. The default is a full checkout.
+Open the Workspace menu and choose **Git & Worktree → New Worktree**. Enter a new branch name or select an existing branch, then choose **Create Worktree**. From a full checkout, the new Worktree includes the whole repository by default. If the current Workspace uses selective checkout, Git may carry over its folder selection.
 
 New branches start from the repository’s default branch, preferably `origin/main` if `main` is the default. Creating refreshes the selected `origin` branch. If the remote is unavailable, retry or choose a local branch in **Advanced options**. When the commit changes after preview, review the folders again.
 
