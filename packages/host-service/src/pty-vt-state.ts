@@ -729,3 +729,72 @@ export class TerminalScrollback {
     return joined;
   }
 }
+
+/**
+ * Plain scrollback for CLI reads and pattern matching. PSReadLine repaints
+ * the active line with cursor moves. Keep completed lines immutable and
+ * never allocate padding from untrusted cursor positions. This is a text
+ * transcript, not a screen emulator.
+ */
+export function terminalPlainText(raw: string): string {
+  if (!raw.includes("\x1b") && !raw.includes("\b") && !raw.includes("\r")) return raw;
+  const lines: string[] = [];
+  let line: string[] = [];
+  let column = 0;
+  let row: number | undefined;
+  let returned = false;
+  function newline() {
+    lines.push(line.join(""));
+    line = [];
+    column = 0;
+    returned = false;
+    if (row !== undefined) row++;
+  }
+  // Consume complete and unfinished controls, including OSC titles and DCS.
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: VT control bytes
+  const tokens = /\x1b(?:\[([0-?]*)(?:[ -/]*)([@-~]|$)|[\]PX^_](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\|$)|.|$)|./gsu;
+  for (const match of raw.matchAll(tokens)) {
+    const ch = match[0];
+    if (ch.startsWith("\x1b")) {
+      const args = match[1]?.split(";");
+      const n = Number(args?.[0]) || 1;
+      switch (match[2]) {
+        case "D":
+          column = Math.max(0, column - n);
+          break;
+        case "C":
+          column = Math.min(line.length, column + n);
+          break;
+        case "G":
+          column = Math.min(line.length, n - 1);
+          break;
+        case "H":
+        case "f":
+          if (row !== undefined && n !== row && line.length) newline();
+          row = n;
+          column = Math.min(line.length, (Number(args?.[1]) || 1) - 1);
+          break;
+        case "K":
+          if (args?.[0] === "2") {
+            line.length = 0;
+            column = 0;
+          } else if (args?.[0] === "1") line.fill(" ", 0, column + 1);
+          else line.length = column;
+          break;
+      }
+    } else if (ch === "\n") newline();
+    else if (ch === "\r") {
+      column = 0;
+      returned = true;
+    } else if (ch === "\b") {
+      if (column === line.length) line.pop();
+      column = Math.max(0, column - 1);
+    } else if (ch === "\t" || ch >= " ") {
+      if (returned && column === 0) line.length = 0;
+      returned = false;
+      line[column++] = ch;
+    }
+  }
+  lines.push(line.join(""));
+  return lines.join("\n");
+}

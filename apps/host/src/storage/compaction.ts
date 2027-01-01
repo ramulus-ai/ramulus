@@ -1,6 +1,6 @@
 // Bounded background & offline SQLite compaction for `host.db`:
-// 1. Background `compactLegacyToolItemsBatch`: scans `items` monotonically by `rowid` within a strict
-//    per-tick time budget (<= 40ms) so legacy uncompressed `diffs`, duplicated edit/write `input`s,
+// 1. Background `compactLegacyToolItemsBatch`: scans `items` monotonically by `rowid` within a soft
+//    per-tick time budget (40ms by default) so legacy uncompressed `diffs`, duplicated edit/write `input`s,
 //    and oversized pre-spill inline `output`s shrink gradually without stalling the Host event loop.
 // 2. Offline `compactHostDatabase`: acquires the Host `instance.lease`, finishes compacting all
 //    legacy `tool_call` rows, enables `PRAGMA auto_vacuum = INCREMENTAL`, runs `VACUUM` + WAL
@@ -11,7 +11,7 @@ import { compactFileDiffs, compactToolInput, type FileDiff, stripRedundantEditTo
 import { acquireServiceLease } from "@ramulus/host-service/runtime";
 import Database from "better-sqlite3";
 import { pruneAgedPreMigrationBackups } from "./migrations.ts";
-import { INLINE_TOOL_OUTPUT_MAX_BYTES, truncateToolOutput } from "./tool-outputs.ts";
+import { truncateToolOutput } from "./tool-outputs.ts";
 
 export const COMPACTION_CURSOR_KV_KEY = "storage.compaction.items_rowid_cursor";
 export const COMPACTION_VERSION_KV_KEY = "storage.compaction.version";
@@ -21,6 +21,10 @@ const DEFAULT_MIN_ITEM_BYTES = 8 * 1024;
 const DEFAULT_BATCH_SCAN_LIMIT = 256;
 const DEFAULT_TIME_BUDGET_MS = 40;
 const VACUUM_MIN_MARGIN_BYTES = 32 * 1024 * 1024;
+// Existing rows have no guaranteed external spill file. Keep the legacy
+// compaction boundary separate from the lower threshold used for new writes so
+// maintenance never discards an old 8–40 KiB inline output without a full copy.
+const LEGACY_PREVIEW = { inline: 40 * 1024, head: 16 * 1024, tail: 24 * 1024 };
 
 export interface LegacyCompactionBatchOptions {
   /** Number of rows scanned per batch along `items.rowid` (default 256). */
@@ -154,8 +158,8 @@ export function compactStoredToolCallJson(rawJson: string): { nextJson: string; 
     }
   }
 
-  if (typeof parsed.output === "string" && Buffer.byteLength(parsed.output) > INLINE_TOOL_OUTPUT_MAX_BYTES) {
-    const truncated = truncateToolOutput(parsed.output);
+  if (typeof parsed.output === "string" && parsed.outputTruncated !== true) {
+    const truncated = truncateToolOutput(parsed.output, LEGACY_PREVIEW);
     if (truncated.truncated) {
       next.output = truncated.preview;
       next.outputTruncated = true;
@@ -221,56 +225,38 @@ export function compactLegacyToolItemsBatch(
         : readCompactionCursor(db);
 
   const startedAt = performance.now();
+  // octet_length reads the stored byte count without fetching overflow pages.
+  // Step one row at a time so the time budget also covers the initial read.
   const rows = db
-    .prepare(
-      `SELECT rowid, id, kind, status, length(CAST(data AS BLOB)) AS byte_len
-       FROM items
-       WHERE rowid > ?
-       ORDER BY rowid ASC
-       LIMIT ?`,
+    .prepare<[number, number, number], { rowid: number; id: string; payload: string | null }>(
+      `SELECT rowid, id,
+              CASE WHEN kind = 'tool_call' AND status IS NOT 'running' AND octet_length(data) >= ?
+                   THEN data END AS payload
+       FROM items WHERE rowid > ? ORDER BY rowid LIMIT ?`,
     )
-    .all(startCursor, scanLimit) as Array<{
-    rowid: number;
-    id: string;
-    kind: string;
-    status: string | null;
-    byte_len: number;
-  }>;
-
-  if (rows.length === 0) {
-    return { scanned: 0, compacted: 0, bytesSaved: 0, lastRowid: startCursor, done: true };
-  }
-
-  const readDataStmt = db.prepare("SELECT data FROM items WHERE id = ?");
+    .iterate(minBytes, startCursor, scanLimit);
   const pendingUpdates: Array<{ id: string; nextJson: string }> = [];
   let scanned = 0;
   let compacted = 0;
   let bytesSaved = 0;
   let lastRowid = startCursor;
   let stoppedEarly = false;
-
   for (const row of rows) {
-    if (scanned > 0 && performance.now() - startedAt >= timeBudgetMs) {
+    scanned += 1;
+    lastRowid = row.rowid;
+    const result = row.payload ? compactStoredToolCallJson(row.payload) : null;
+    if (result) {
+      compacted += 1;
+      bytesSaved += result.bytesSaved;
+      if (!dryRun) pendingUpdates.push({ id: row.id, nextJson: result.nextJson });
+    }
+    if (performance.now() - startedAt >= timeBudgetMs) {
       stoppedEarly = true;
       break;
     }
-    scanned += 1;
-    lastRowid = row.rowid;
-    if (row.kind !== "tool_call" || row.status === "running" || row.byte_len < minBytes) {
-      continue;
-    }
-    const payloadRow = readDataStmt.get(row.id) as { data: string } | undefined;
-    if (!payloadRow?.data) continue;
-    const result = compactStoredToolCallJson(payloadRow.data);
-    if (!result) continue;
-    compacted += 1;
-    bytesSaved += result.bytesSaved;
-    if (!dryRun) {
-      pendingUpdates.push({ id: row.id, nextJson: result.nextJson });
-    }
   }
 
-  if (!dryRun) {
+  if (!dryRun && scanned > 0) {
     const updateStmt = db.prepare("UPDATE items SET data = ? WHERE id = ?");
     const commitBatch = db.transaction(() => {
       for (const u of pendingUpdates) {
@@ -281,7 +267,7 @@ export function compactLegacyToolItemsBatch(
     commitBatch();
   }
 
-  const done = !stoppedEarly && rows.length < scanLimit;
+  const done = !stoppedEarly && scanned < scanLimit;
   return { scanned, compacted, bytesSaved, lastRowid, done };
 }
 

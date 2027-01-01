@@ -1,14 +1,16 @@
-// External spill storage for large tool_call outputs (> 40 KiB) with append-only async writes,
-// bounded 50 MiB per-item cap, 16 KiB head + 24 KiB rolling tail previews, paginated UTF-8 reads,
+// External spill storage for large tool_call outputs (> 8 KiB) with append-only async writes,
+// bounded 50 MiB per-item cap, 8 KiB head/tail previews, paginated UTF-8 reads,
 // and retention cleanup.
 import { chmodSync, copyFileSync, existsSync, mkdirSync, rmdirSync, statSync, unlinkSync } from "node:fs";
 import { type FileHandle, mkdir, open, opendir, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { ToolOutputChunk } from "@ramulus/core";
 
-export const INLINE_TOOL_OUTPUT_MAX_BYTES = 40 * 1024;
-const TOOL_OUTPUT_HEAD_BYTES = 16 * 1024;
-const TOOL_OUTPUT_TAIL_BYTES = 24 * 1024;
+export const INLINE_TOOL_OUTPUT_MAX_BYTES = 8 * 1024;
+const TOOL_OUTPUT_HEAD_BYTES = 4 * 1024;
+// Leave room for the omission notice even when the input is only one byte over budget.
+const TOOL_OUTPUT_TAIL_BYTES = INLINE_TOOL_OUTPUT_MAX_BYTES - TOOL_OUTPUT_HEAD_BYTES - 80;
+const PREVIEW = { inline: INLINE_TOOL_OUTPUT_MAX_BYTES, head: TOOL_OUTPUT_HEAD_BYTES, tail: TOOL_OUTPUT_TAIL_BYTES };
 const MAX_TOOL_OUTPUT_SPILL_BYTES = 50 * 1024 * 1024;
 const DEFAULT_PAGE_LIMIT = 64 * 1024;
 const MAX_PAGE_LIMIT = 128 * 1024;
@@ -84,27 +86,29 @@ export function readInlineToolOutput(itemId: string, text: string, offset: numbe
 }
 
 function formatToolOutputPreview(head: Buffer, tail: Buffer, totalBytes: number): string {
-  const headStr = trimUtf8End(head).toString("utf8");
-  const tailStr = trimUtf8Start(tail).toString("utf8");
-  const omitted = Math.max(0, totalBytes - head.length - tail.length);
+  const first = trimUtf8End(head);
+  const last = trimUtf8Start(tail);
+  const headStr = first.toString("utf8");
+  const tailStr = last.toString("utf8");
+  const omitted = Math.max(0, totalBytes - first.length - last.length);
   return `${headStr}\n\n… [${omitted} bytes omitted — load full output to inspect] …\n\n${tailStr}`;
 }
 
-/**
- * Truncate a large tool output to a 16 KiB head + 24 KiB tail preview while preserving
- * UTF-8 boundaries cleanly.
- */
-export function truncateToolOutput(full: string): {
+/** Bound both ends of a preview without splitting UTF-8 code points. */
+export function truncateToolOutput(
+  full: string,
+  limits = PREVIEW,
+): {
   preview: string;
   truncated: boolean;
   totalBytes: number;
 } {
   const totalBytes = Buffer.byteLength(full);
-  if (totalBytes <= INLINE_TOOL_OUTPUT_MAX_BYTES) {
+  if (totalBytes <= limits.inline) {
     return { preview: full, truncated: false, totalBytes };
   }
-  const head = Buffer.from(full.slice(0, TOOL_OUTPUT_HEAD_BYTES)).subarray(0, TOOL_OUTPUT_HEAD_BYTES);
-  const tail = Buffer.from(full.slice(-TOOL_OUTPUT_TAIL_BYTES)).subarray(-TOOL_OUTPUT_TAIL_BYTES);
+  const head = Buffer.from(full.slice(0, limits.head)).subarray(0, limits.head);
+  const tail = Buffer.from(full.slice(-limits.tail)).subarray(-limits.tail);
   return {
     preview: formatToolOutputPreview(head, tail, totalBytes),
     truncated: true,

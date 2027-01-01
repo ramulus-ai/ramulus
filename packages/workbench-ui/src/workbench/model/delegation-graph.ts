@@ -13,6 +13,9 @@ import type {
   Workspace,
 } from "@ramulus/core";
 import { indexAssignmentReports, isReportReason, reportPreview } from "./agent-reports.ts";
+import { type GraphSide, oppositeSide, planWorkerHub, spokePath } from "./delegation-hub.ts";
+
+export { type GraphSide, oppositeSide } from "./delegation-hub.ts";
 
 type GraphTone = "ok" | "run" | "att" | "err" | "muted";
 export type GraphOrientation = "lr" | "tb";
@@ -116,7 +119,8 @@ export interface StoreGraphSlice {
 interface PositionedGraphNode {
   item: EnrichedGraphNode;
   layer: number;
-  order: number;
+  inSide: GraphSide;
+  outSide: GraphSide;
   x: number;
   y: number;
   w: number;
@@ -128,6 +132,7 @@ interface PositionedGraphNode {
 export interface RoutedGraphEdge {
   edge: EnrichedGraphEdge;
   d: string;
+  spoke?: boolean;
   x1: number;
   y1: number;
   x2: number;
@@ -154,6 +159,8 @@ export interface DelegationGraphLayout {
   cardH: number;
   width: number;
   height: number;
+  /** Active outlets of the central coordinator, absent on a directional DAG. */
+  hubSides?: GraphSide[];
   nodes: PositionedGraphNode[];
   nodesById: Map<string, PositionedGraphNode>;
   edges: RoutedGraphEdge[];
@@ -685,6 +692,45 @@ function evalCubic(p0: number, p1: number, p2: number, p3: number, t: number): n
   return mt * mt * mt * p0 + 3 * mt * mt * t * p1 + 3 * mt * t * t * p2 + t * t * t * p3;
 }
 
+export function graphPort(p: PositionedGraphNode, side: GraphSide) {
+  return {
+    x: p.x + (side === "left" ? 0 : side === "right" ? p.w : p.w / 2),
+    y: p.y + (side === "top" ? 0 : side === "bottom" ? p.h : p.h / 2),
+  };
+}
+
+/** A spoke may point against the diagram's normal reading direction. Prefer
+ * neighbours in line with the arrow key, measuring distance in card sizes. */
+export function hubNeighbor(layout: DelegationGraphLayout, from: PositionedGraphNode, key: string) {
+  const horizontal = key === "ArrowLeft" || key === "ArrowRight";
+  const sign = key === "ArrowLeft" || key === "ArrowUp" ? -1 : 1;
+  const direction = horizontal ? (sign < 0 ? "left" : "right") : sign < 0 ? "top" : "bottom";
+  // Keep the keyboard on the actual branch, even when a large sibling group
+  // puts its parent outside the usual 45-degree navigation cone.
+  const port = graphPort(from, direction);
+  const linked = new Set<string>();
+  for (const route of layout.edges) {
+    if (route.edge.from === from.item.id && route.x1 === port.x && route.y1 === port.y) linked.add(route.edge.to);
+    if (route.edge.to === from.item.id && route.x2 === port.x && route.y2 === port.y) linked.add(route.edge.from);
+  }
+  let best = Infinity;
+  let id: string | null = null;
+  for (const node of layout.nodes) {
+    if (linked.size && !linked.has(node.item.id)) continue;
+    const dx = (node.x - from.x) / layout.cardW;
+    const dy = (node.y - from.y) / layout.cardH;
+    const along = (horizontal ? dx : dy) * sign;
+    const across = Math.abs(horizontal ? dy : dx);
+    if (along <= 0 || (!linked.size && across > along)) continue;
+    const distance = Math.hypot(dx, dy) + across;
+    if (distance < best) {
+      best = distance;
+      id = node.item.id;
+    }
+  }
+  return id;
+}
+
 /**
  * Computes a clean layered Sugiyama-inspired layout with barycenter crossing minimization,
  * fanned connection ports, and obstacle-avoiding organic cubic Bézier edge routing.
@@ -692,11 +738,11 @@ function evalCubic(p0: number, p1: number, p2: number, p3: number, t: number): n
 export function layoutDelegationGraph(
   graph: EnrichedGraph,
   orientation: GraphOrientation,
-  options: { compact?: boolean; hideRedundantDelegations?: boolean } = {},
+  options: { compact?: boolean; hideRedundantDelegations?: boolean; viewport?: { w: number; h: number } } = {},
 ): DelegationGraphLayout {
   const isLR = orientation === "lr";
-  const { cardW, cardH, layerGap, siblingGap, padX, padTop, padBottom } =
-    CARD_LAYOUTS[options.compact ? "compact" : orientation];
+  const sizes = CARD_LAYOUTS[options.compact ? "compact" : orientation];
+  const { cardW, cardH, layerGap, siblingGap, padX, padTop, padBottom } = sizes;
 
   if (graph.nodes.length === 0) {
     return {
@@ -751,10 +797,21 @@ export function layoutDelegationGraph(
 
   const numLayers = distinctLayers.length;
 
+  // Hidden delegation arcs affect ranks and lineage, but don't occupy a port or lane.
+  const visibleEdges = options.hideRedundantDelegations
+    ? graph.edges.filter((edge) => {
+        const from = layerOf.get(edge.from);
+        const to = layerOf.get(edge.to);
+        if (edge.kind !== "delegates" || from === undefined || to === undefined || to - from <= 1) return true;
+        return !graph.nodesById.get(edge.to)?.dependencyIds.length;
+      })
+    : graph.edges;
+  const hub = planWorkerHub(byLayer, layerOf, visibleEdges, isLR, sizes, Boolean(options.compact), options.viewport);
+
   // Build weighted neighbor maps for barycenter ordering (`depends_on` weighted higher so chains align cleanly)
   const inNeighbors = new Map<string, { id: string; weight: number }[]>();
   const outNeighbors = new Map<string, { id: string; weight: number }[]>();
-  for (const edge of graph.edges) {
+  for (const edge of hub?.tree ? [] : graph.edges) {
     const weight = edge.kind === "depends_on" ? 3 : 1;
     const inc = inNeighbors.get(edge.to);
     if (inc) inc.push({ id: edge.from, weight });
@@ -790,7 +847,7 @@ export function layoutDelegationGraph(
     return wSum > 0 ? sum / wSum : fallback;
   };
 
-  for (let iter = 0; iter < 2; iter++) {
+  for (let iter = 0; !hub?.tree && iter < 2; iter++) {
     // Forward pass
     for (let l = 1; l < numLayers; l++) {
       const list = byLayer.get(l);
@@ -824,7 +881,7 @@ export function layoutDelegationGraph(
   // 3. Coordinate assignment with dependency-river alignment
   const crossExtent = (count: number, size: number) => count * size + Math.max(0, count - 1) * siblingGap;
   let maxCrossCount = 1;
-  for (let l = 0; l < numLayers; l++) {
+  for (let l = hub ? 2 : 0; !hub?.tree && l < numLayers; l++) {
     maxCrossCount = Math.max(maxCrossCount, (byLayer.get(l) ?? []).length);
   }
 
@@ -835,7 +892,7 @@ export function layoutDelegationGraph(
   const padPrimaryStart = isLR ? padX : padTop;
   const padPrimaryEnd = isLR ? padX : padBottom;
 
-  const totalCrossSpan = crossExtent(maxCrossCount, cardCross);
+  const totalCrossSpan = Math.max(crossExtent(maxCrossCount, cardCross), (hub?.radius ?? 0) * 2 + cardCross);
   const nodeCrossCenter = new Map<string, number>();
 
   // Assign cross-axis positions layer by layer, softly pulling chains toward their primary predecessor
@@ -843,6 +900,12 @@ export function layoutDelegationGraph(
   for (let l = 0; l < numLayers; l++) {
     const list = byLayer.get(l) ?? [];
     if (list.length === 0) continue;
+    if (hub && (hub.tree || l <= 1)) {
+      for (const item of list) {
+        nodeCrossCenter.set(item.id, padCrossStart + totalCrossSpan / 2 + (hub.slots.get(item.id)?.cross ?? 0));
+      }
+      continue;
+    }
 
     const colSpan = crossExtent(list.length, cardCross);
     const defaultStart = padCrossStart + Math.round((totalCrossSpan - colSpan) / 2);
@@ -920,16 +983,24 @@ export function layoutDelegationGraph(
   const positioned: PositionedGraphNode[] = [];
   const posById = new Map<string, PositionedGraphNode>();
 
+  const step = cardPrimary + layerGap;
+  const forward = isLR ? "right" : "bottom";
   for (let l = 0; l < numLayers; l++) {
     const list = byLayer.get(l) ?? [];
-    const primaryPos = padPrimaryStart + l * (cardPrimary + layerGap);
-    list.forEach((item, order) => {
+    for (const item of list) {
+      const slot = hub?.slots.get(item.id);
+      let primaryPos = padPrimaryStart + l * step;
+      if (hub) {
+        const offset = slot?.primary ?? (l === 0 ? 0 : hub.max + (l - 1) * step);
+        primaryPos = padPrimaryStart + offset - hub.min;
+      }
       const center = nodeCrossCenter.get(item.id) ?? padCrossStart + cardCross / 2;
       const crossPos = Math.round(center - cardCross / 2);
       const node: PositionedGraphNode = {
         item,
         layer: l,
-        order,
+        inSide: slot?.inSide ?? oppositeSide[forward],
+        outSide: slot?.outSide ?? forward,
         x: isLR ? primaryPos : crossPos,
         y: isLR ? crossPos : primaryPos,
         w: cardW,
@@ -939,24 +1010,15 @@ export function layoutDelegationGraph(
       };
       positioned.push(node);
       posById.set(item.id, node);
-    });
+    }
   }
 
   // 4. Route edges with fanned ports & obstacle-avoiding skip-layer detour arcs
-  // Hidden delegation arcs still contribute to ranks and lineage, but must not
-  // reserve outer lanes or spread ports apart when fitting the visible diagram.
-  const visibleEdges = options.hideRedundantDelegations
-    ? graph.edges.filter((edge) => {
-        const from = posById.get(edge.from);
-        const to = posById.get(edge.to);
-        return !(edge.kind === "delegates" && from && to && to.layer - from.layer > 1 && to.item.dependencyIds.length);
-      })
-    : graph.edges;
   // Group outgoing/incoming edges per node to compute graceful fan-out port offsets
   const outByFrom = new Map<string, EnrichedGraphEdge[]>();
   const inByTo = new Map<string, EnrichedGraphEdge[]>();
   for (const edge of visibleEdges) {
-    if (!posById.has(edge.from) || !posById.has(edge.to)) continue;
+    if (hub?.slots.has(edge.to) || !posById.has(edge.from) || !posById.has(edge.to)) continue;
     const o = outByFrom.get(edge.from);
     if (o) o.push(edge);
     else outByFrom.set(edge.from, [edge]);
@@ -1011,6 +1073,26 @@ export function layoutDelegationGraph(
     const fromPos = posById.get(edge.from);
     const toPos = posById.get(edge.to);
     if (!fromPos || !toPos) continue;
+
+    const slot = hub?.slots.get(edge.to);
+    if (slot) {
+      const { x: x1, y: y1 } = graphPort(fromPos, slot.exit);
+      const { x: x2, y: y2 } = graphPort(toPos, toPos.inSide);
+      routedEdges.push({
+        edge,
+        d: spokePath(x1, y1, x2, y2, slot),
+        spoke: fromPos.layer === 0,
+        x1,
+        y1,
+        x2,
+        y2,
+        labelX: (x1 + x2) / 2,
+        labelY: (y1 + y2) / 2,
+        laneSpan: 1,
+        isSkipLayer: false,
+      });
+      continue;
+    }
 
     const outList = outByFrom.get(edge.from) ?? [edge];
     const inList = inByTo.get(edge.to) ?? [edge];
@@ -1155,13 +1237,15 @@ export function layoutDelegationGraph(
         re.y1 += shiftCross;
         re.y2 += shiftCross;
         re.labelY += shiftCross;
-        re.d = offsetSvgPathY(re.d, shiftCross);
       } else {
         re.x1 += shiftCross;
         re.x2 += shiftCross;
         re.labelX += shiftCross;
-        re.d = offsetSvgPathX(re.d, shiftCross);
       }
+      // All routes use absolute coordinate pairs, including the rounded phone branches.
+      re.d = re.d.replace(/([-\d.]+) ([-\d.]+)/g, (_m, x, y) =>
+        isLR ? `${x} ${Number(y) + shiftCross}` : `${Number(x) + shiftCross} ${y}`,
+      );
     }
   }
 
@@ -1172,14 +1256,37 @@ export function layoutDelegationGraph(
     maxX = Math.max(maxX, p.x + p.w);
     maxY = Math.max(maxY, p.y + p.h);
   }
-  const width = Math.max(padX * 2 + cardW, maxX + (isLR ? padPrimaryEnd : padCrossEnd + extraBottom));
-  const height = Math.max(padTop + padBottom + cardH, maxY + (isLR ? padCrossEnd + extraBottom : padPrimaryEnd));
+  // Mirror the longer arm in the fit bounds, not in the data. Adding a leaf
+  // can change the overview scale without pulling the coordinator off-center.
+  const center = hub?.tree ? positioned[0] : undefined;
+  const width = center
+    ? center.x * 2 + cardW
+    : Math.max(padX * 2 + cardW, maxX + (isLR ? padPrimaryEnd : padCrossEnd + extraBottom));
+  const height = center
+    ? center.y * 2 + cardH
+    : Math.max(padTop + padBottom + cardH, maxY + (isLR ? padCrossEnd + extraBottom : padPrimaryEnd));
 
   const waves: GraphWaveBand[] = [];
+  let layerStart = 0;
   for (let l = 0; l < numLayers; l++) {
-    const members = positioned.filter((p) => p.layer === l);
+    const members = positioned.slice(layerStart, layerStart + (byLayer.get(l)?.length ?? 0));
+    layerStart += members.length;
     const first = members[0];
     if (!first) continue;
+    if (hub && (hub.tree || l <= 1)) {
+      const x = Math.min(...members.map((p) => p.x));
+      const y = Math.min(...members.map((p) => p.y));
+      waves.push({
+        layer: l,
+        x,
+        y,
+        w: Math.max(...members.map((p) => p.x + p.w)) - x,
+        h: Math.max(...members.map((p) => p.y + p.h)) - y,
+        count: members.length,
+        isRootWave: l === 0,
+      });
+      continue;
+    }
     if (isLR) {
       waves.push({
         layer: l,
@@ -1209,28 +1316,12 @@ export function layoutDelegationGraph(
     cardH,
     width,
     height,
+    ...(hub ? { hubSides: hub.sides } : {}),
     nodes: positioned,
     nodesById: posById,
     edges: routedEdges,
     waves,
   };
-}
-
-function offsetSvgPathY(d: string, dy: number): string {
-  // Matches `M x y C cx1 cy1, cx2 cy2, x2 y2`
-  return d.replace(
-    /^M ([\d.-]+) ([\d.-]+) C ([\d.-]+) ([\d.-]+), ([\d.-]+) ([\d.-]+), ([\d.-]+) ([\d.-]+)$/,
-    (_m, x1, y1, cx1, cy1, cx2, cy2, x2, y2) =>
-      `M ${x1} ${Number(y1) + dy} C ${cx1} ${Number(cy1) + dy}, ${cx2} ${Number(cy2) + dy}, ${x2} ${Number(y2) + dy}`,
-  );
-}
-
-function offsetSvgPathX(d: string, dx: number): string {
-  return d.replace(
-    /^M ([\d.-]+) ([\d.-]+) C ([\d.-]+) ([\d.-]+), ([\d.-]+) ([\d.-]+), ([\d.-]+) ([\d.-]+)$/,
-    (_m, x1, y1, cx1, cy1, cx2, cy2, x2, y2) =>
-      `M ${Number(x1) + dx} ${y1} C ${Number(cx1) + dx} ${cy1}, ${Number(cx2) + dx} ${cy2}, ${Number(x2) + dx} ${y2}`,
-  );
 }
 
 /** Computes a clean DFS hierarchical tree order with vertical tree guide flags for Task List view. */
@@ -1278,7 +1369,7 @@ export function buildHierarchicalListOrder(
 
 /** Computes optimal pan/zoom transform to frame the full layout inside the visible viewport area. */
 export function computeFitTransform(
-  layout: Pick<DelegationGraphLayout, "width" | "height">,
+  layout: Pick<DelegationGraphLayout, "width" | "height" | "hubSides">,
   viewportW: number,
   viewportH: number,
   insets: { left?: number; right?: number; top?: number; bottom?: number } = {},
@@ -1292,7 +1383,8 @@ export function computeFitTransform(
   const scaleX = availW / Math.max(1, layout.width);
   const scaleY = availH / Math.max(1, layout.height);
   const rawScale = Math.min(scaleX, scaleY, 1.04);
-  const scale = Math.max(0.45, Math.min(1.04, Math.round(rawScale * 100) / 100));
+  // A dense fan may need a smaller overview than the usual reading-scale floor.
+  const scale = layout.hubSides && rawScale < 0.45 ? rawScale : Math.max(0.45, Math.round(rawScale * 100) / 100);
   const x = Math.round(padL + (availW - layout.width * scale) / 2);
   const y = Math.round(padT + (availH - layout.height * scale) / 2);
   return { scale, x, y };

@@ -87,7 +87,10 @@ import { serviceStatus } from "./status.ts";
 
 const startTimeout = (() => {
   const raw = Number(process.env.RAMULUS_HOST_START_TIMEOUT_MS);
-  return Number.isFinite(raw) && raw >= 500 && raw <= 120_000 ? Math.floor(raw) : 20_000;
+  if (Number.isFinite(raw) && raw >= 500 && raw <= 120_000) return Math.floor(raw);
+  // Cold x64 imports under Windows on ARM can take over a minute before
+  // the first progress message. Child exit still ends the wait immediately.
+  return process.platform === "win32" ? 120_000 : 20_000;
 })();
 const migrationStartTimeout = (() => {
   const raw = Number(process.env.RAMULUS_HOST_MIGRATION_TIMEOUT_MS);
@@ -241,6 +244,7 @@ interface ManagedProcess {
   startedAt: number;
   ended: boolean;
   ready: boolean;
+  readyAt?: number;
   supportsLiveness: boolean;
   watchdogRestartRequested: boolean;
   migrationStatus: string | null;
@@ -1983,6 +1987,7 @@ class Supervisor {
             return;
           }
           if (message?.type === "ready" && message.instanceId === owned.id) {
+            owned.readyAt ??= Date.now();
             owned.ready = true;
             owned.idleReservation = message.idleReservation === true;
             owned.supportsLiveness = message.livenessVersion === MANAGED_HOST_LIVENESS_VERSION;
@@ -2094,7 +2099,12 @@ class Supervisor {
     let lastMigrationStatus: string | null = null;
     while (!owned.ended) {
       const timeout = owned.migrationStatus ? Math.max(startTimeout, migrationStartTimeout) : startTimeout;
-      if (Date.now() >= (owned.lastProgressAt ?? owned.startedAt) + timeout) break;
+      // Cold imports can consume almost the entire start budget. The first
+      // matching IPC ready gives the HTTP identity check a bounded window.
+      // Duplicate messages cannot renew it or bypass the authenticated check.
+      const startDeadline = (owned.lastProgressAt ?? owned.startedAt) + timeout;
+      const confirmDeadline = owned.readyAt ? owned.readyAt + Math.min(startTimeout, 30_000) : 0;
+      if (Date.now() >= Math.max(startDeadline, confirmDeadline)) break;
       if (owned.migrationStatus && owned.migrationStatus !== lastMigrationStatus) {
         lastMigrationStatus = owned.migrationStatus;
         this.step(op, index, {

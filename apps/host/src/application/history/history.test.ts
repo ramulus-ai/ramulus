@@ -1507,7 +1507,7 @@ describe("M3 Host History & Full-Stack Search", () => {
       diffs: [],
     });
     expect(toolDoc.action).toBe("upsert");
-    expect(toolDoc.aux!.length).toBeLessThan(3_000);
+    expect(toolDoc.aux!.length).toBeLessThan(1_000);
     expect(toolDoc.aux).not.toContain("MIDDLE_DROPPED_SENTINEL");
 
     const reasonDoc = extractItemSearchDoc({
@@ -1521,7 +1521,7 @@ describe("M3 Host History & Full-Stack Search", () => {
       streaming: false,
     });
     expect(reasonDoc.action).toBe("upsert");
-    expect(reasonDoc.aux!.length).toBeLessThanOrEqual(3_072);
+    expect(reasonDoc.aux!.length).toBeLessThanOrEqual(1_536);
 
     // Follow-up pending -> indexed, then withdrawn -> deleted from conv_fts_docs!
     seedAgent(h.host, {

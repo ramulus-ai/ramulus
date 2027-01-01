@@ -3,7 +3,7 @@ import { resolve } from "node:path";
 import { findExecutableOnPath, prepareAgentSpawn } from "./internal/process.ts";
 import { type LaunchCommand, windowsEnv } from "./internal/windows-launch.ts";
 
-export { normalizeWindowsEnv } from "./internal/windows-launch.ts";
+export { normalizeWindowsEnv, windowsBatchPaths } from "./internal/windows-launch.ts";
 
 export interface PreparedSpawn extends LaunchCommand {
   env: NodeJS.ProcessEnv;

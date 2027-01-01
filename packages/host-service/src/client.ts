@@ -247,6 +247,25 @@ export function resolveSupervisorEntryPath(options: ResolveSupervisorEntryOption
   return safeRealpath(resolveModule("@ramulus/host-service/supervisor"));
 }
 
+/** Give a cold Windows runtime time to publish its control file. Always
+ * observe the lease once more after a delayed poll, even at the deadline. */
+export async function waitForSupervisor<T>(
+  discover: () => T | null,
+  failure: () => Error | undefined,
+  deadline = AbortSignal.timeout(process.platform === "win32" ? 150_000 : 6000),
+): Promise<T> {
+  for (;;) {
+    const found = discover();
+    if (found !== null) return found;
+    const failed = failure();
+    if (failed) throw failed;
+    if (deadline.aborted) throw new Error("Local Host supervisor did not start. See its log in the product home");
+    await delay(100, undefined, { signal: deadline }).catch((error) => {
+      if (!deadline.aborted) throw error;
+    });
+  }
+}
+
 export function createLocalHostControl(
   entry: string,
   env: NodeJS.ProcessEnv = process.env,
@@ -595,21 +614,16 @@ export function createLocalHostControl(
       child.once("error", (error) => {
         failed = error;
       });
+      child.once("exit", (code, signal) => {
+        // A clean exit may mean a concurrent launcher won the lease.
+        if (code !== 0)
+          failed ??= new Error(`Local Host supervisor exited (${signal ?? code}). See its log in the product home`);
+      });
       child.unref();
     } finally {
       closeSync(log);
     }
-    const deadline = AbortSignal.timeout(6000);
-    for (;;) {
-      if (failed) throw failed;
-      const found = discovery();
-      if (found) return found;
-      try {
-        await delay(50, undefined, { signal: deadline });
-      } catch {
-        throw new Error("Local Host supervisor did not start. See its log in the product home");
-      }
-    }
+    return waitForSupervisor(discovery, () => failed);
   }
 
   function ensureSupervisor() {

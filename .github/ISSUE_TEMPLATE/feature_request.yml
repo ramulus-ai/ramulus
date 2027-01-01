@@ -16,6 +16,12 @@ body:
       description: Describe the experience or API you have in mind.
     validations:
       required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Target environment (if platform-specific)
+      description: Include the component, OS and build, CPU architecture, Ramulus version and any relevant shell or Agent version.
+      placeholder: e.g. Windows 11 x64, Ramulus Nightly CLI, PowerShell 7
   - type: textarea
     id: context
     attributes:

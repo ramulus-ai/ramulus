@@ -29,7 +29,7 @@ import {
 import { EXITED_TERMINAL_TTL_MS, TerminalScrollback } from "@ramulus/host-service/pty-vt";
 import type { IPty } from "node-pty";
 import { createHolderIdleTimer } from "../runtime/holder-idle.ts";
-import { ensureSpawnHelper } from "../util/pty-spawn.ts";
+import { ensureSpawnHelper, releaseWindowsPtyOnExit, signalPty, windowsPtyOptions } from "../util/pty-spawn.ts";
 import { cleanOscTitle, parseOsc7Cwd } from "./terminal-osc.ts";
 
 const MAX_HELD_TERMINALS = 32;
@@ -231,12 +231,14 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
     const cols = Math.max(2, Math.min(1000, Math.round(params.cols)));
     const rows = Math.max(1, Math.min(1000, Math.round(params.rows)));
     const pty = spawn(params.shell, [...params.args], {
+      ...windowsPtyOptions(),
       name: "xterm-256color",
       cwd: params.cwd,
       cols,
       rows,
       env: params.env,
     });
+    releaseWindowsPtyOnExit(pty);
     const ts = now();
     term.pty = pty;
     term.pid = typeof pty.pid === "number" && pty.pid > 0 ? pty.pid : null;
@@ -480,16 +482,7 @@ export async function startPtyHolderDaemon(options: PtyHolderDaemonOptions): Pro
         const { id, signal } = params as { id: string; signal: "SIGINT" | "SIGTERM" | "SIGKILL" };
         const term = terms.get(id);
         if (!term?.pty) return false;
-        if (signal === "SIGINT") {
-          term.pty.write("\x03");
-          return true;
-        }
-        try {
-          term.pty.kill(signal);
-          return true;
-        } catch {
-          return false;
-        }
+        return signalPty(term.pty, signal, options.platform);
       }
       case "pause": {
         const { id } = params as { id: string };
