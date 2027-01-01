@@ -421,6 +421,27 @@ describe("Executors discovery and warm cache", () => {
     await registry.close();
   });
 
+  it("revalidates a selected healthy catalog before expiry without scanning other adapters", async () => {
+    vi.useFakeTimers();
+    const probe = vi.fn(async () => ready());
+    const peer = vi.fn(async () => ready());
+    const host = new Executors([makeAdapter("peer", peer), makeAdapter("grove", probe)], makeStore().repo);
+    try {
+      await host.refreshOne("grove");
+      await host.refreshForUse("grove");
+      expect(probe).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(probe).toHaveBeenCalledTimes(1);
+      await Promise.all([host.refreshForUse("grove"), host.refreshForUse("grove")]);
+      await host.refreshForUse("grove");
+      expect(probe).toHaveBeenCalledTimes(2);
+      expect(peer).not.toHaveBeenCalled();
+    } finally {
+      await host.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("promotes an empty registration immediately, coalesces selections and retries only once", async () => {
     vi.useFakeTimers();
     const probe = vi.fn(async () => ({ ...ready(), models: [] }));

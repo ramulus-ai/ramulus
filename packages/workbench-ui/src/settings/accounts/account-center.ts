@@ -200,7 +200,12 @@ export function accountRows(
     const executor = external.find(
       (item) =>
         item.readiness.status !== "not-installed" &&
-        isExecutorCompatibleWithProvider(unscopeIdentifier(item.id), credential.provider, credential.kind),
+        isExecutorCompatibleWithProvider(
+          unscopeIdentifier(item.id),
+          credential.provider,
+          credential.kind,
+          credential.baseUrl,
+        ),
     );
     push({
       key: `credential:${credential.id}`,

@@ -8,7 +8,7 @@ const stores = new WeakMap<StepUpClient, ReturnType<typeof createStatusStore>>()
 
 function createStatusStore(client: StepUpClient) {
   const listeners = new Set<() => void>();
-  let status: StepUpStatus | null = null;
+  let status: StepUpStatus | null | undefined;
   let pending: AbortController | null = null;
   let timeout: ReturnType<typeof setTimeout> | undefined;
 
@@ -39,7 +39,10 @@ function createStatusStore(client: StepUpClient) {
       pending = null;
       publish(next);
     } catch {
-      if (pending === request) pending = null;
+      if (pending !== request) return;
+      pending = null;
+      status = null;
+      for (const listener of listeners) listener();
     }
   }
 
@@ -52,7 +55,7 @@ function createStatusStore(client: StepUpClient) {
         pending?.abort();
         pending = null;
         clearTimeout(timeout);
-        status = null;
+        status = undefined;
       }
     };
   }
@@ -77,6 +80,6 @@ const inactive = { subscribe: () => () => {}, getSnapshot: () => null };
 
 export function useWebStepUpStatus(client: StepUpClient | undefined, platformKind: PlatformKind, enabled: boolean) {
   const store = platformKind === "web" && enabled && client?.getStepUpStatus ? statusStore(client) : inactive;
-  const status = useSyncExternalStore(store.subscribe, store.getSnapshot, inactive.getSnapshot);
-  return { status, elevated: Boolean(status?.elevated) };
+  const snapshot = useSyncExternalStore(store.subscribe, store.getSnapshot, inactive.getSnapshot);
+  return { status: snapshot ?? null, loading: snapshot === undefined, elevated: Boolean(snapshot?.elevated) };
 }

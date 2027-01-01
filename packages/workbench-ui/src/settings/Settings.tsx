@@ -166,7 +166,8 @@ export function Settings() {
   }, [seat]);
   const [titled, setTitled] = useState(false);
   const [q, setQ] = useState("");
-  const [selectedHostKey, setSelectedHostKey] = useState(() => settingsHostKey(api.activeKey()));
+  const accountsHost = page === "providers" && settingsTarget?.startsWith("host:") ? settingsTarget.slice(5) : null;
+  const [selectedHostKey, setSelectedHostKey] = useState(() => accountsHost ?? settingsHostKey(api.activeKey()));
   const nativeCli = useNativeCliTools(selectedHostKey, page === "nativeCli");
   const { attention } = nativeCli;
   const cliBadge =
@@ -239,9 +240,10 @@ export function Settings() {
     if (!settingsTarget) return;
     setRoot(false);
     setTitled(false);
-    setJump({ page, key: settingsTarget });
+    if (accountsHost) setSelectedHostKey(accountsHost);
+    setJump({ page, key: accountsHost ? undefined : settingsTarget });
     api.ui.getState().set(() => ({ settingsTarget: null }));
-  }, [api.ui, page, settingsTarget]);
+  }, [api.ui, page, settingsTarget, accountsHost]);
   const flashTimerRef = useRef<{ timer: number; el: HTMLElement } | null>(null);
   useEffect(
     () => () => {
@@ -978,7 +980,7 @@ export function Settings() {
                         <SettingsPage
                           onReady={markPageReady}
                           page={p.id}
-                          hostKey={selectedHostKey}
+                          hostKey={accountsHost ?? selectedHostKey}
                           nativeCli={nativeCli}
                           setHostKey={setSelectedHostKey}
                           onNavigate={go}

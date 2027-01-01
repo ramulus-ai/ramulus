@@ -44,6 +44,7 @@ export * from "./library.ts";
 export * from "./library-hooks.ts";
 export * from "./library-ops.ts";
 export * from "./line-diff.ts";
+export * from "./magpie.ts";
 export * from "./model.ts";
 export * from "./model-effort.ts";
 export * from "./model-selection.ts";

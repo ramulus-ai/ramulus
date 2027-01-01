@@ -153,6 +153,7 @@ import { useFullscreenAction } from "./window-actions.ts";
 const MORE_DESTS: { id: DestId; desc: MessageKey }[] = [
   { id: "spec", desc: "mobile.destDesc.spec" },
   { id: "library", desc: "mobile.destDesc.library" },
+  { id: "magpie", desc: "mobile.destDesc.magpie" },
   ...(DESTS.includes("plugins") ? [{ id: "plugins", desc: "mobile.destDesc.plugins" } as const] : []),
 ];
 
@@ -1204,6 +1205,16 @@ const MobileDetailTopBar = memo(function MobileDetailTopBar({
       ) : null}
     </button>
   );
+  if (dest.immersive && dest.TopActions && !openingTitle) {
+    return (
+      <nav className="mob-top" data-mode="detail" aria-label={t(dest.label)}>
+        {back}
+        <div className="mob-top-actions">
+          <dest.TopActions tabKey={activeKey} />
+        </div>
+      </nav>
+    );
+  }
   return (
     <header
       className="mob-top"

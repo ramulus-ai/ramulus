@@ -253,6 +253,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       plans: singleDest("plans"),
       spec: singleDest("spec"),
       library: singleDest("library"),
+      magpie: singleDest("magpie"),
     };
     const api = createShellApi({
       ui,
@@ -748,6 +749,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
         plans: { id: "plans", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
         spec: { id: "spec", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
         library: { id: "library", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
+        magpie: { id: "magpie", label: "rail.workbench", icon: "panels", Crumb: () => null, Single: () => null },
       },
       t: (key, values) => translate(i18n, key, values),
       actions: createWorkbenchActions,
@@ -996,6 +998,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       plans: singleDest("plans"),
       spec: singleDest("spec"),
       library: singleDest("library"),
+      magpie: singleDest("magpie"),
     };
     const api = createShellApi({
       host,
@@ -1111,6 +1114,7 @@ describe("Session split-drag performance, webview shielding, cross-pane preserva
       plans: singleDest("plans"),
       spec: singleDest("spec"),
       library: singleDest("library"),
+      magpie: singleDest("magpie"),
     };
     const nativePlatform = {
       ...webPlatform(),

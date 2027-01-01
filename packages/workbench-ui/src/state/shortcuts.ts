@@ -69,6 +69,7 @@ export type ShortcutId =
   | "go-plans"
   | "go-spec"
   | "go-library"
+  | "go-magpie"
   | "go-companion"
   // Pane-scoped
   | "browser-open-external"
@@ -309,6 +310,15 @@ const allShortcuts: readonly ShortcutDef[] = [
     defaults: ["⌘6"],
   },
   {
+    id: "go-magpie",
+    group: "navigation",
+    scope: "global",
+    label: "keys.goDest",
+    dest: "magpie",
+    destLabel: "rail.magpie",
+    defaults: [],
+  },
+  {
     id: "go-plugins",
     group: "navigation",
     scope: "global",
@@ -392,6 +402,7 @@ export const DEST_SHORTCUT_ID: Readonly<Record<DestId, ShortcutId>> = {
   plans: "go-plans",
   spec: "go-spec",
   library: "go-library",
+  magpie: "go-magpie",
   plugins: "go-plugins",
   companion: "go-companion",
 };

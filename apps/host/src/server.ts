@@ -121,6 +121,10 @@ import {
   LoginReview,
   lanRoutesPayload,
   MAX_WORKSPACE_DOWNLOAD_BYTES,
+  MagpieCatalogRequest,
+  MagpieHandoffRequest,
+  MagpieRoutes,
+  MagpieWebRequest,
   ManagementRequest,
   ManagementResult,
   ManagementReview,
@@ -681,6 +685,7 @@ function isOperatorOnlyRoute(path: string, method?: string): boolean {
     DataPortabilityRoutes.restoreBackup,
     DataPortabilityRoutes.backupSchedule,
     DataPortabilityRoutes.runBackupSchedule,
+    MagpieRoutes.handoff,
   ].some((prefix) => path === prefix || path.startsWith(`${prefix}/`));
 }
 
@@ -697,6 +702,10 @@ function isSoftwareRoute(path: string): boolean {
 
 function isAuthAdminRoute(path: string): boolean {
   return (
+    path === MagpieRoutes.models ||
+    path === MagpieRoutes.status ||
+    path === MagpieRoutes.web ||
+    path === MagpieRoutes.request ||
     path === AuthSessionRoutes.create ||
     path.startsWith(`${AuthSessionRoutes.create}/`) ||
     path === "/api/vault" ||
@@ -4409,6 +4418,66 @@ export function createApp(
     } catch (err) {
       return fail(c, 400, "restore_failed", err instanceof Error ? err.message : String(err));
     }
+  });
+
+  // Every embedded request goes through the same Host identity, epoch and admin checks as the vault.
+  // The embedded Web app controls machine-wide settings, never expose it to workspace-scoped grants.
+  app.post(MagpieRoutes.web, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const grant = grantOf(c);
+    if (grant && grant.scope !== "full") return fail(c, 403, "forbidden", "Full Host access required");
+    if (
+      !z
+        .object({})
+        .strict()
+        .safeParse(await c.req.json().catch(() => null)).success
+    )
+      return fail(c, 400, "bad_request", "Invalid Magpie Web request");
+    const session = await host.magpie.openWeb().catch(() => null);
+    return session ? c.json(session) : fail(c, 503, "magpie_unavailable", "Magpie Web unavailable");
+  });
+
+  app.post(MagpieRoutes.request, limitBody(10 * 1024 * 1024), async (c) => {
+    const grant = grantOf(c);
+    if (grant && grant.scope !== "full") return fail(c, 403, "forbidden", "Full Host access required");
+    const body = MagpieWebRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return fail(c, 400, "bad_request", "Invalid Magpie Web request");
+    try {
+      const result = await host.magpie.web.request(body.data, c.req.raw.signal);
+      return result ? c.json(result) : fail(c, 410, "magpie_expired", "Magpie Web session expired");
+    } catch {
+      return fail(c, 502, "magpie_unavailable", "Magpie Web request failed");
+    }
+  });
+
+  // Only operators may request a native desktop launch.
+  app.post(MagpieRoutes.models, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    c.header("cache-control", "no-store");
+    const body = MagpieCatalogRequest.safeParse(await c.req.json().catch(() => null));
+    if (!body.success) return fail(c, 400, "invalid_request", "Invalid Magpie binding");
+    try {
+      return c.json(await host.vault.magpieModels(body.data));
+    } catch (error) {
+      if (error instanceof SecretVaultError) throw error;
+      return fail(c, 502, "unavailable", "Cannot read Magpie models");
+    }
+  });
+
+  app.get(MagpieRoutes.status, async (c) => {
+    const status = await host.magpie.status();
+    const grant = grantOf(c);
+    const readOnly = c.get("access")?.externalPrincipal?.readOnly;
+    return c.json({
+      ...status,
+      canOpen: status.canOpen && !grant && !readOnly,
+      canEmbed: !!status.version && !readOnly && (!grant || grant.scope === "full"),
+    });
+  });
+
+  app.post(MagpieRoutes.handoff, limitBody(CONTROL_BODY_BYTES), async (c) => {
+    const body = MagpieHandoffRequest.safeParse(await c.req.json().catch(() => ({})));
+    if (!body.success) return fail(c, 400, "bad_request", "Invalid Magpie handoff request");
+    c.header("cache-control", "no-store");
+    return c.json(await host.magpie.handoff(body.data));
   });
 
   app.get(Routes.libraryNativeInventory, async (c) => {

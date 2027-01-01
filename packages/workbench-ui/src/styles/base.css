@@ -1546,6 +1546,10 @@ code {
   width: 12px;
   height: 12px;
 }
+.i[data-ic="magpie"] {
+  background-color: currentColor;
+  mask: url("../assets/providers/magpie.svg") center / contain no-repeat;
+}
 .hr {
   height: 1px;
   background: var(--border);
