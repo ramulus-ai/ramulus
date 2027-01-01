@@ -41,7 +41,7 @@ import { agentSoftwareRoot } from "../../agents/software.ts";
 import type { SecretVault } from "../../security/vault.ts";
 import type { Repo } from "../../storage/repo.ts";
 import { stripHostInternalChildEnv } from "../../util/child-env.ts";
-import { ensureSpawnHelper } from "../../util/pty-spawn.ts";
+import { ensureSpawnHelper, releaseWindowsPtyOnExit, windowsPtyOptions } from "../../util/pty-spawn.ts";
 import type { Executors } from "./executors.ts";
 
 export class AuthSessionError extends Error {
@@ -96,10 +96,6 @@ export function validateTerminalAuthArgs(rawArgs: readonly string[]): string[] {
   return validated;
 }
 
-function stripAnsi(text: string): string {
-  return stripVTControlCharacters(text);
-}
-
 /** Joins soft-wrapped URL lines (e.g. a long OAuth URL wrapped across terminal column boundary). */
 function unfoldWrappedUrls(cleanText: string): string {
   const lines = cleanText.replace(/\r\n?/g, "\n").split("\n");
@@ -115,6 +111,7 @@ function unfoldWrappedUrls(cleanText: string): string {
     if (
       prev !== undefined &&
       /https?:\/\/[^\s]+$/.test(prev) &&
+      !/^[A-Z0-9]{4}-[A-Z0-9]{4}$/.test(trimmedLine) &&
       looksLikeContinuation &&
       /^[A-Za-z0-9._~:/?#[\]@!$&'()*+,;=%-]+/.test(line)
     ) {
@@ -294,7 +291,6 @@ interface LiveSession {
   pty: pty.IPty | null;
   protocolHandle: AgentProtocolLoginHandle | null;
   buffer: string;
-  cleanBuffer: string;
   completing: boolean;
   unwatch?: (() => void) | undefined;
   initialBinding: ExecutorBinding | undefined;
@@ -460,7 +456,6 @@ export class AgentAuthService {
       s.requiresLoopbackRelay = false;
       s.expectedCallbackPort = null;
       s.buffer = "";
-      s.cleanBuffer = "";
       s.protocolHandle = null;
       if (this.#activeByKey.get(s.lockKey) === s.id) {
         this.#activeByKey.delete(s.lockKey);
@@ -814,7 +809,6 @@ export class AgentAuthService {
       pty: null,
       protocolHandle: null,
       buffer: "",
-      cleanBuffer: "",
       completing: false,
       initialBinding: binding,
       // A default can be created and removed while an API key is being verified.
@@ -1293,12 +1287,14 @@ export class AgentAuthService {
     ensureSpawnHelper();
     // node-pty accepts a verbatim Windows command line only through its string overload.
     const proc = pty.spawn(launch.binary, launch.windowsVerbatimArguments ? launch.args.join(" ") : [...launch.args], {
+      ...windowsPtyOptions(),
       name: "xterm-256color",
       cols: 110,
       rows: 34,
       cwd: homedir(),
       env,
     });
+    releaseWindowsPtyOnExit(proc);
     session.pty = proc;
     session.state = session.channel === "cli_device_code" ? "awaiting_device_code" : "awaiting_terminal";
     this.emitState(session);
@@ -1308,7 +1304,7 @@ export class AgentAuthService {
       const safeChunk = redact(chunk);
       session.buffer = (session.buffer + safeChunk).slice(-64 * 1024);
       this.emit(session, { type: "auth.pty.data", data: safeChunk });
-      this.scanSmartAssist(session, stripAnsi(safeChunk));
+      this.scanSmartAssist(session);
     });
 
     proc.onExit(({ exitCode }) => {
@@ -1329,9 +1325,10 @@ export class AgentAuthService {
     });
   }
 
-  private scanSmartAssist(session: LiveSession, cleanChunk: string): void {
-    session.cleanBuffer = (session.cleanBuffer + cleanChunk).slice(-16 * 1024);
-    const unfolded = unfoldWrappedUrls(session.cleanBuffer);
+  private scanSmartAssist(session: LiveSession): void {
+    // ConPTY can split a color change inside a URL or device code across
+    // notifications. Strip the bounded replay after reassembling it.
+    const unfolded = unfoldWrappedUrls(stripVTControlCharacters(session.buffer.slice(-16 * 1024)));
     let changed = false;
 
     const urls = unfolded.match(URL_RE);

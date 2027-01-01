@@ -33,6 +33,7 @@ describe("cli-shim", () => {
 
   it("renders dynamic POSIX shims without hardcoding versioned Node paths", () => {
     const direct = renderHostCliShim({
+      distribution: "stable",
       nodeBin: "/opt/homebrew/Cellar/node/24.1.0/bin/node",
       cliEntry: "/opt/ramulus/cli/main.mjs",
       platform: "darwin",
@@ -46,6 +47,7 @@ describe("cli-shim", () => {
     expect(direct.content).not.toContain("ELECTRON_RUN_AS_NODE=1");
 
     const electron = renderHostCliShim({
+      distribution: "stable",
       nodeBin: "/Applications/Ramulus.app/Contents/MacOS/Ramulus",
       cliEntry: "/Applications/Ramulus.app/Contents/Resources/cli/main.mjs",
       platform: "darwin",
@@ -60,6 +62,7 @@ describe("cli-shim", () => {
 
   it("renders dynamic Windows .cmd shims without hardcoding versioned Node paths", () => {
     const direct = renderHostCliShim({
+      distribution: "stable",
       nodeBin: "C:\\Users\\demo\\AppData\\Local\\pnpm\\nodejs\\24.21.0\\node.exe",
       cliEntry: "C:\\Users\\demo\\ramulus\\cli\\main.mjs",
       platform: "win32",
@@ -72,6 +75,7 @@ describe("cli-shim", () => {
     expect(direct.content).not.toContain("ELECTRON_RUN_AS_NODE=1");
 
     const electron = renderHostCliShim({
+      distribution: "stable",
       nodeBin: "C:\\Program Files\\Ramulus\\Ramulus.exe",
       cliEntry: "C:\\Program Files\\Ramulus\\resources\\cli\\main.mjs",
       platform: "win32",
@@ -101,7 +105,7 @@ describe("cli-shim", () => {
   it.runIf(process.platform === "win32")(
     "starts the Windows CLI from a spaced ProgramFiles fallback without Node on PATH",
     () => {
-      const root = mkdtempSync(join(tmpdir(), "cli shim "));
+      const root = mkdtempSync(join(tmpdir(), "cli shim 安装 💡 "));
       cleanup.push(root);
       const programFiles = join(root, "Program Files");
       mkdirSync(join(programFiles, "nodejs"), { recursive: true });
@@ -113,10 +117,11 @@ describe("cli-shim", () => {
       const result = execFileSync(
         join(process.env.SystemRoot!, "System32", "cmd.exe"),
         ["/d", "/v:on", "/c", "ramulus.cmd", "hello world"],
-        { cwd: dir, env, encoding: "utf8", windowsHide: true, timeout: 5000 },
+        { cwd: dir, env, encoding: "utf8", windowsHide: true, timeout: 15_000 },
       );
       expect(JSON.parse(result)).toEqual(["hello world"]);
     },
+    20_000,
   );
 
   it("names Nightly shims separately and stamps their distribution", () => {
@@ -219,6 +224,7 @@ describe("cli-shim", () => {
     symlinkSync(process.execPath, join(liveBinDir, "node"));
 
     const binDir = ensureHostCliShim(dir, {
+      distribution: "stable",
       nodeBin: brokenOldNode,
       cliEntry: entry,
       electronAsNode: false,
@@ -269,6 +275,7 @@ describe("cli-shim", () => {
     );
 
     const binDir = ensureHostCliShim(dir, {
+      distribution: "stable",
       nodeBin: process.execPath,
       cliEntry: entry,
       env: { ELECTRON_RUN_AS_NODE: "1" },
@@ -286,6 +293,7 @@ describe("cli-shim", () => {
 
     // Re-generate without Electron-as-Node and verify clean direct invocation without ELECTRON_RUN_AS_NODE
     ensureHostCliShim(dir, {
+      distribution: "stable",
       nodeBin: process.execPath,
       cliEntry: entry,
       electronAsNode: false,
@@ -304,6 +312,7 @@ describe("cli-shim", () => {
       const missingDir = mkdtempSync(join(tmpdir(), "ramulus-cli-missing-"));
       cleanup.push(missingDir);
       const missingShimDir = ensureHostCliShim(missingDir, {
+        distribution: "stable",
         nodeBin: "/opt/homebrew/Cellar/node/24.1.0/bin/node",
         cliEntry: entry,
         electronAsNode: false,

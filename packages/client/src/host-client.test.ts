@@ -3836,3 +3836,42 @@ describe("native preview", () => {
     expect(cancel).toHaveBeenCalledOnce();
   });
 });
+
+describe("terminal creation recovery", () => {
+  it.each(["exact", "old host", "other workspace", "duplicate"])(
+    "checks an uncertain POST once (%s)",
+    async (scenario) => {
+      let request: string | undefined;
+      const fetch = vi.fn<typeof globalThis.fetch>(async (_url, init) => {
+        if (init?.method === "POST") {
+          request = JSON.parse(String(init.body)).createRequestId;
+          throw new TypeError("connection reset");
+        }
+        const info = {
+          id: "t",
+          workspaceId: scenario === "other workspace" ? "elsewhere" : "w",
+          title: "Shell",
+          name: "work",
+          running: true,
+          exitCode: null,
+          createRequestId: scenario === "old host" ? undefined : request,
+        };
+        return Response.json(scenario === "duplicate" ? [info, { ...info, id: "t2" }] : [info]);
+      });
+      const result = clientFor(fetch).createTerminal("w", { cols: 80, rows: 24, name: "work", command: "echo once" });
+      if (scenario === "exact") await expect(result).resolves.toMatchObject({ id: "t" });
+      else await expect(result).rejects.toThrow("connection reset");
+      expect(request).toMatch(/^c-[a-f0-9-]{32,36}$/);
+      expect(fetch.mock.calls.map(([, init]) => init?.method ?? "GET")).toEqual(["POST", "GET"]);
+    },
+  );
+  it("never looks up a terminal after cancellation", async () => {
+    const controller = new AbortController();
+    const fetch = vi.fn<typeof globalThis.fetch>(async () => {
+      controller.abort();
+      throw new TypeError("cancelled");
+    });
+    await expect(clientFor(fetch).createTerminal("w", { cols: 80, rows: 24 }, controller.signal)).rejects.toThrow();
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+});

@@ -71,9 +71,11 @@ try {
   }
 
   const pty = load(target.ptyId);
+  const cleanup = windows ? (await import("../../apps/host/src/util/pty-spawn.ts")).releaseWindowsPtyOnExit : null;
   const terminal = windows
     ? pty.spawn("cmd.exe", ["/d", "/c", "echo ramulus-pty-smoke"])
     : pty.spawn("/usr/bin/printf", ["ramulus-pty-smoke"]);
+  cleanup?.(terminal);
   let output = "";
   terminal.onData((chunk) => {
     output += chunk;
@@ -95,7 +97,4 @@ try {
   rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 });
 }
 
-// node-pty on Windows leaves its ConPTY output worker listening after cmd.exe exits cleanly.
-if (windows) {
-  process.stdout.write("", () => process.exit(0));
-}
+// Let Node exit naturally. A leaked ConPTY worker must fail the bounded CI step.

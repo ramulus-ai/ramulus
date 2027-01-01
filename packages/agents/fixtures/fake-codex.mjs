@@ -21,7 +21,7 @@ if (args[0] === "login" && args[1] === "status") {
   const st = readAuthState();
   const loggedOut = st ? !st.loggedIn : Boolean(process.env.FAKE_LOGGED_OUT);
   process.stdout.write(loggedOut ? "Not logged in\n" : "Logged in using ChatGPT\n");
-  process.exit(loggedOut ? 1 : 0);
+  process.exit(Number(process.env.FAKE_STATUS_EXIT ?? (loggedOut ? 1 : 0)));
 }
 if (args[0] === "login") {
   log({ cmd: "codex-login", argv: args });
@@ -877,6 +877,7 @@ onFrames((frame) => {
   const reply = (result) => send({ id, result });
   switch (method) {
     case "initialize":
+      if (process.env.FAKE_CODEX_INIT_EXIT === "1") process.exit(1);
       return reply({ userAgent: "fake/0.172.0", codexHome: "/tmp/codex", platformFamily: "unix", platformOs: "macos" });
     case "experimentalFeature/list":
       if (process.env.FAKE_TURN_SETTINGS === "slow")
@@ -930,7 +931,7 @@ onFrames((frame) => {
           },
         });
       }
-      if (process.env.FAKE_LOGGED_OUT) return reply({ account: null });
+      if (process.env.FAKE_LOGGED_OUT && !process.env.FAKE_LOGIN_STATUS_ONLY) return reply({ account: null });
       return send({ id, error: { code: -32601, message: "method not found" } });
     }
     case "model/list":

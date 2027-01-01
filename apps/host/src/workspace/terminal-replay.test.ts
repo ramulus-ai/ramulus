@@ -15,7 +15,11 @@ import { Terminals } from "./terminals.ts";
 
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock("node-pty", () => ({ spawn }));
-vi.mock("../util/pty-spawn.ts", () => ({ ensureSpawnHelper: vi.fn() }));
+vi.mock("../util/pty-spawn.ts", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../util/pty-spawn.ts")>()),
+  ensureSpawnHelper: vi.fn(),
+  windowsPtyOptions: () => ({}),
+}));
 
 function nextPty() {
   const events = new EventEmitter();

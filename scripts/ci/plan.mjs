@@ -20,10 +20,12 @@ const macosRunnerInputs = new Set([
 ]);
 const platformWorkflowInputs = /^(\.github\/workflows\/ci-platform\.yml|scripts\/ci\/smoke-platform\.mjs)$/;
 const windowsRuntimeInputs = [
+  /^scripts\/ci\/smoke-windows-cli\.mjs$/,
+  /^packages\/client\/src\/host-client\./,
   /^(?:packages\/(?:host-service|agents|mcp-client)\/|apps\/cli\/|apps\/desktop\/(?:src\/main\/|scripts\/)|scripts\/npm\/|pnpm-lock\.yaml$)/,
   /^packages\/core\/src\/(?:worktree(?:-discovery)?|git-clone)\./,
-  /^apps\/host\/src\/(?:agents\/|(?:agent-auth-vault-profiles|agent-software)\.test\.ts$|storage\/|terminal|(?:config|main|maintenance|agent-software)\.ts$)/,
-  /^apps\/host\/src\/(?:application\/library\/native-sync\/|util\/cli-shim\.|runtime\/(?:cli-install|doctor)\.)/,
+  /^apps\/host\/src\/(?:agents\/|(?:agent-auth-vault-profiles|agent-software(?:-matrix)?)\.test\.ts$|storage\/|terminal|(?:config|main|maintenance|agent-software)\.ts$)/,
+  /^apps\/host\/src\/(?:application\/library\/native-sync\/|util\/(?:cli-shim|pty-spawn)\.|runtime\/(?:cli-install|doctor)\.)/,
   /^apps\/host\/src\/application\/(?:agents\/|library\/mcp-(?:health|market|npx|router)\.|worktree(?:-links)?\.|usage\.ts$)/,
   /^apps\/host\/src\/(?:workspace\/(?:changes|files|worktree|windows-paths|terminal-osc|terminals|pty-holder-daemon)\.|util\/paths\.|runtime\/(?:runtime\.test|manager)\.ts$)/,
 ];
@@ -38,7 +40,7 @@ const multiHostRuntimeInputs =
 export const developerDocs =
   /^(?:\.agents\/skills\/ramulus-[\w-]+\/(?:SKILL|references\/[\w-]+)\.md|\.claude\/skills\/ramulus-[\w-]+|(?:scripts|native\/computer)\/README(?:\.zh-CN)?\.md)$/;
 const supporting =
-  /^(\.github\/(dependabot\.yml$|codeql\/|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|nightly(-build|-maintenance|-android|-ios)?|codeql|release|package|post-release|release-mobile)\.yml$)|scripts\/(accept-mobile\.ts$|verify\.ts$|doctor-dev\.mjs$)|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-(plan|gate|qualify|status|alert)|smoke-platform|smoke-electron|verify-plan)\.mjs$|infra\/releases-worker\/)/;
+  /^(\.github\/(dependabot\.yml$|codeql\/|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|nightly(-build|-maintenance|-android|-ios)?|codeql|release|package|post-release|release-mobile)\.yml$)|scripts\/(accept-mobile\.ts$|verify\.ts$|doctor-dev\.mjs$)|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-(plan|gate|qualify|status|alert)|smoke-platform|smoke-electron|smoke-windows-cli|verify-plan)\.mjs$|infra\/releases-worker\/)/;
 const sharedMobile =
   /^(apps\/mobile\/(scripts\/(?!build-android\.ts$)|capacitor\.config\.|package\.json$)|scripts\/accept-mobile\.ts$)/;
 const docs =

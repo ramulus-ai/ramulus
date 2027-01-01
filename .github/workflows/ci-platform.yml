@@ -45,17 +45,27 @@ jobs:
       - name: Verify native SQLite WAL and ConPTY smoke
         timeout-minutes: 3
         run: node scripts/ci/smoke-platform.mjs
+      - name: Exercise Host CLI shims, Git, ConPTY and restart on Windows
+        timeout-minutes: 12
+        run: node scripts/ci/smoke-windows-cli.mjs
       - name: Run launcher tests on Windows
         run: node --test scripts/npm/launcher/*.test.mjs
       - name: Verify Agent launch and discovery isolation on Windows
-        run: pnpm --filter @ramulus/agents test src/internal/windows-launch.test.ts src/internal/isolation-links.test.ts src/software/recovery.test.ts --maxWorkers=1
+        run: pnpm --filter @ramulus/agents test src/internal/windows-launch.test.ts src/internal/isolation-links.test.ts src/internal/session-env.test.ts src/software/recovery.test.ts src/distribution/distribution.test.ts --maxWorkers=1
+      - name: Exercise all built-in Agent CLI sessions and offline account flows
+        run: |
+          pnpm --filter @ramulus/agents test src/cli-sessions.test.ts --maxWorkers=1 --reporter=verbose
+          pnpm --filter @ramulus/agents test src/internal/probe.test.ts -t 'bounded native discovery' --maxWorkers=1
+          pnpm --filter @ramulus/host test src/application/agents/executors.test.ts -t 'Windows cold discovery' --maxWorkers=1
+          pnpm --filter @ramulus/agents test src/codex.test.ts src/claude.test.ts -t 'diagnoses an invalid explicit CODEX_HOME|keeps unverified login separate' --maxWorkers=1
+          pnpm --filter @ramulus/agents test src/auth-methods.test.ts -t 'exposes complete auth|Windows logged-out exit|ignores Windows login output|supports Codex protocol|supports OpenCode multi-account|supports Grok Build native' --maxWorkers=1
       - name: Check Windows MCP launchers, MinGit and terminal paths
         run: |
           pnpm --filter @ramulus/mcp-client test src/index.test.ts --maxWorkers=1
-          pnpm --filter @ramulus/host test src/application/library/mcp-{market,npx,router}.test.ts src/runtime/runtime.test.ts src/workspace/terminals.test.ts -t 'Windows (paths|runtime availability|npx|stdio server)|makes managed MinGit|terminal OSC 7|MSYS-only SHELL' --maxWorkers=1
+          pnpm --filter @ramulus/host test src/application/library/mcp-{market,npx,router}.test.ts src/runtime/runtime.test.ts src/util/pty-spawn.test.ts src/workspace/terminals.test.ts -t 'Windows (paths|runtime availability|npx|stdio server)|makes managed MinGit|terminal OSC 7|MSYS-only SHELL|Windows terminal creation recovery|Windows terminal interrupts|Windows terminal worker' --maxWorkers=1
       - name: Verify Windows CLI installation, temporary paths and config sync
         run: |
-          pnpm --filter @ramulus/agents test src/internal/process.test.ts -t 'Windows temp directory|repairs missing TMPDIR' --maxWorkers=1
+          pnpm --filter @ramulus/agents test src/internal/process.test.ts -t 'Windows temp directory|repairs missing TMPDIR|Windows command cleanup|drains final frames' --maxWorkers=1
           pnpm --filter @ramulus/host test src/util/cli-shim.test.ts src/runtime/cli-install.test.ts -t 'Windows' --maxWorkers=1
           pnpm --filter @ramulus/host test src/application/library/native-sync/windows-config.test.ts --maxWorkers=1
       - name: Check Git, case-only renames and UNC paths on Windows
@@ -63,9 +73,11 @@ jobs:
           pnpm --filter @ramulus/core test src/git-clone.test.ts src/worktree-discovery.test.ts --maxWorkers=1
           pnpm --filter @ramulus/host test src/workspace/windows-paths.test.ts --maxWorkers=1
       - name: Exercise ConPTY sign-in and isolated Agent accounts
-        run: pnpm --filter @ramulus/host test src/agent-auth-vault-profiles.test.ts src/agent-software.test.ts -t 'runs real node-pty|separates Antigravity|Windows installation fallback|Kimi upgrade' --maxWorkers=1
+        run: pnpm --filter @ramulus/host test src/agent-auth-vault-profiles.test.ts src/agent-software.test.ts -t 'runs real node-pty|builds exact allowlisted PTY args|separates Antigravity|Windows installation fallback|Kimi upgrade' --maxWorkers=1
       - name: Verify Agent install, update and recovery on Windows
         run: pnpm --filter @ramulus/host test src/agent-software-matrix.test.ts --maxWorkers=1 --reporter=verbose
+      - name: Verify recovery after a lost terminal response
+        run: pnpm --filter @ramulus/client test src/host-client.test.ts -t 'terminal creation recovery' --maxWorkers=1
       - name: Run host-service tests on Windows
         run: pnpm --filter @ramulus/host-service test
       - name: Run CLI tests on Windows

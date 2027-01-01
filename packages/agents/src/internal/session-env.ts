@@ -1,5 +1,6 @@
 import type { StartOptions } from "@ramulus/core";
 import { isLoopbackUrl } from "./native-gateways.ts";
+import { normalizeWindowsEnv } from "./windows-launch.ts";
 
 // HTTP clients differ on whether an IPv6 literal retains its URL brackets.
 const LOOPBACK = "127.0.0.1,localhost,::1,[::1]";
@@ -22,7 +23,12 @@ export function sessionEnv(
   overrides: StartOptions["env"],
   defaults?: Readonly<Record<string, string>>,
 ): NodeJS.ProcessEnv {
-  const env = { ...base, ...overrides };
+  // Collapse aliases per layer. Otherwise an inherited PATH or API key can
+  // shadow a later Path or mixed-case profile override during spawn.
+  const env =
+    process.platform === "win32"
+      ? { ...normalizeWindowsEnv(base), ...normalizeWindowsEnv(overrides ?? {}) }
+      : { ...base, ...overrides };
   if (!isLoopbackUrl(overrides?.RAMULUS_HOST_URL)) return env;
 
   // Local sessions need the Host and local gateways even when the CLI loads

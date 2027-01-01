@@ -157,6 +157,8 @@ test("PR Windows guard selects windows-latest on platform-sensitive paths and bo
     "apps/host/src/workspace/files.ts",
     "apps/host/src/workspace/terminal-osc.ts",
     "apps/host/src/workspace/pty-holder-daemon.ts",
+    "apps/host/src/util/pty-spawn.ts",
+    "apps/host/src/util/pty-spawn.test.ts",
     "apps/host/src/agents/profiles.ts",
     "apps/host/src/application/agents/auth-service.ts",
     "apps/host/src/runtime/manager.ts",
@@ -164,6 +166,9 @@ test("PR Windows guard selects windows-latest on platform-sensitive paths and bo
     "apps/desktop/src/main/bridge.ts",
     "apps/desktop/scripts/prepare-bundle.ts",
     "scripts/npm/launcher/update.mjs",
+    "scripts/ci/smoke-windows-cli.mjs",
+    "apps/host/src/agent-software-matrix.test.ts",
+    "packages/client/src/host-client.ts",
   ]) {
     const p = scope(file, "host");
     assert.equal(p.platformWindows, true, file);
@@ -874,6 +879,23 @@ test("CI, standalone Nightly, cross-platform runtime, alert, Dependabot, and Cod
   assert.match(platform, /@ramulus\/host test src\/workspace\/windows-paths\.test\.ts/);
   assert.match(platform, /native-sync\/windows-config\.test\.ts/);
   assert.match(platform, /Windows temp directory/);
+  assert.match(platform, /Windows command cleanup/);
+  assert.match(platform, /cli-sessions\.test\.ts/);
+  assert.match(platform, /diagnoses an invalid explicit CODEX_HOME/);
+  assert.match(platform, /keeps unverified login separate/);
+  assert.match(platform, /ignores Windows login output/);
+  assert.match(platform, /Windows terminal creation recovery/);
+  assert.match(platform, /executors\.test\.ts -t 'Windows cold discovery'/);
+  assert.match(platform, /probe\.test\.ts -t 'bounded native discovery'/);
+  const terminalPattern = platform.match(/pty-spawn\.test\.ts [^\n]+ -t '([^']+)'/)?.[1];
+  assert.ok(terminalPattern);
+  for (const title of [
+    "Windows terminal worker pipe errors",
+    "Windows terminal workers after successive natural exits",
+    "closes the Windows terminal worker without a console enumeration race",
+  ]) {
+    assert.match(title, new RegExp(terminalPattern));
+  }
   assert.match(platform, /makes managed MinGit\|terminal OSC 7/);
   assert.match(platform, /agent-auth-vault-profiles\.test\.ts .*runs real node-pty/);
   assert.match(platform, /macos-runner:\s+if: inputs\.macos/);

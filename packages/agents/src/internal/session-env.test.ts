@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { sessionEnv } from "./session-env.ts";
 
 const local = { RAMULUS_HOST_URL: "http://127.0.0.1:4317" };
@@ -42,4 +42,21 @@ it("uses inherited rules ahead of ACP defaults and preserves distinct values in 
   const base = { NO_PROXY: "upper.example", no_proxy: "lower.example" };
   expect(sessionEnv(base, local, defaults)).toEqual({ ...base, ...local });
   expect(sessionEnv({}, local, defaults)).toEqual({ ...local, ...defaults, no_proxy: "custom.example" });
+});
+
+it("honors mixed-case Windows overrides ahead of inherited variables", () => {
+  vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
+  try {
+    const base = { PATH: "old", API_KEY: "parent", No_Proxy: "old" };
+    expect(sessionEnv(base, { ...local, Path: "new", Api_Key: "", No_Proxy: "new" })).toEqual({
+      ...local,
+      PATH: "new",
+      API_KEY: "",
+      NO_PROXY: "new",
+      no_proxy: "new",
+    });
+    expect(base.PATH).toBe("old");
+  } finally {
+    vi.unstubAllGlobals();
+  }
 });

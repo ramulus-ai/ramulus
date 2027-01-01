@@ -24,17 +24,21 @@ import type { ExecutorEventStore } from "../ports.ts";
 import { binaryMatches, ExecutorCache } from "./executor-cache.ts";
 
 const PROBE_TIMEOUT_MS = 45_000;
+const MAX_PROBE_TIMEOUT_MS = 75_000;
 // A probe may start both a version process and a protocol session, plus auth helpers.
 const DEFAULT_PROBE_CONCURRENCY = 3;
 const MAX_PROBE_CONCURRENCY = 4;
 const MAX_PREWARM_CONCURRENCY = 1;
 const PREWARM_MODEL_LIMIT = 8;
 
-function probeCapacity(): number {
+function probeCapacity(coldStart = false): number {
   // A slow handshake can spend most of its deadline waiting for I/O. Keep a
   // second slot on loaded multicore hosts so one CLI can't block all peers.
   const cores = availableParallelism();
   const load = loadavg()[0] ?? 0;
+  // Windows reports zero load even when every core is busy. Each installed
+  // CLI can launch a version check and a login process at the same time.
+  if (process.platform === "win32" && cores <= 4) return coldStart ? 1 : Math.min(cores, 2);
   if (cores >= 8 && load <= cores / 2) return MAX_PROBE_CONCURRENCY;
   return Math.min(cores, load > cores ? 2 : DEFAULT_PROBE_CONCURRENCY);
 }
@@ -583,8 +587,8 @@ export class Executors {
     if (!keepCatalog) this.cache.forget(id);
   }
 
-  /** One native operation and one commit per adapter, shared by startup, recovery and manual refresh. */
-  private probeOnce(adapter: AgentAdapter, background = false): Promise<boolean> {
+  /** Share one deadline and one commit across startup, recovery and manual refresh. */
+  private probeOnce(adapter: AgentAdapter, background = false, retryTimeout?: () => boolean): Promise<boolean> {
     const existing = this.probes.get(adapter);
     if (existing) {
       if (!existing.background || background) return existing.result;
@@ -595,7 +599,7 @@ export class Executors {
     const controller = new AbortController();
     const probe = (background && adapter.probeBackground) || adapter.probe;
     const scope = this.cacheScope(adapter.id);
-    const result = this.runProbe(adapter, controller, probe, scope).finally(() => {
+    const result = this.runProbe(adapter, controller, probe, scope, retryTimeout).finally(() => {
       if (this.probes.get(adapter)?.controller === controller) this.probes.delete(adapter);
       this.drainRecoveries();
     });
@@ -651,26 +655,50 @@ export class Executors {
     controller: AbortController,
     probe: AgentAdapter["probe"],
     scope: string | undefined,
+    retryTimeout?: () => boolean,
   ): Promise<boolean> {
     const { signal } = controller;
     const stopped = new Promise<null>((resolve) => {
       signal.addEventListener("abort", () => resolve(null), { once: true });
     });
     let timedOut = false;
-    const timer = setTimeout(
-      () => {
-        timedOut = true;
-        controller.abort();
-      },
-      Math.min(75_000, Math.max(PROBE_TIMEOUT_MS, adapter.probeTimeoutMs ?? 0)),
-    );
-    timer.unref();
+    const budget = Math.min(MAX_PROBE_TIMEOUT_MS, Math.max(PROBE_TIMEOUT_MS, adapter.probeTimeoutMs ?? 0));
+    const deadline = performance.now() + MAX_PROBE_TIMEOUT_MS;
+    const expire = () => {
+      timedOut = true;
+      controller.abort();
+    };
+    let timer = setTimeout(expire, budget).unref();
+    let confirmedBinary: string | null = null;
     let readiness: Readiness | null;
     let resolving = true;
     try {
       const { env, probeOptions, isolatedProfile } = this.resolveAdapterProbe(adapter.id);
       resolving = false;
-      readiness = await Promise.race([probe.call(adapter, signal, env, probeOptions), stopped]);
+      const attempt = () => Promise.race([probe.call(adapter, signal, env, probeOptions), stopped]);
+      readiness = await attempt();
+      if (
+        readiness?.status === "error" &&
+        readiness.binary &&
+        (readiness.probeFailure === "version-timeout" || readiness.probeFailure === "timeout") &&
+        !signal.aborted &&
+        !this.closed &&
+        this.probes.get(adapter)?.controller === controller &&
+        scope === this.cacheScope(adapter.id) &&
+        performance.now() < deadline &&
+        retryTimeout?.()
+      ) {
+        // Keep the first timeout private and give the warmed CLI one more
+        // attempt within the hard cap. Never reuse its account or catalog.
+        confirmedBinary = readiness.binary;
+        clearTimeout(timer);
+        timer = setTimeout(expire, Math.min(budget, deadline - performance.now())).unref();
+        // Only a timed-out Windows handshake gets a normal-priority retry.
+        // Keep the same cancellation signal, account and absolute deadline.
+        readiness = await (readiness.probeFailure === "timeout"
+          ? withDiscoveryPriority(attempt, "timeout-retry")
+          : attempt());
+      }
       if (isolatedProfile && readiness?.auth) {
         readiness = {
           ...readiness,
@@ -695,7 +723,12 @@ export class Executors {
       clearTimeout(timer);
     }
     if (this.closed || this.adapters.get(adapter.id) !== adapter || (signal.aborted && !timedOut)) return false;
-    if (timedOut) readiness = { ...errorReadiness("Check timed out; retry shortly"), probeFailure: "timeout" };
+    if (timedOut)
+      readiness = {
+        ...errorReadiness("Check timed out; retry shortly"),
+        binary: confirmedBinary,
+        probeFailure: "timeout",
+      };
     if (!readiness) return false;
     const binary = await statBinaryAsync(readiness.binary);
     if (this.closed || this.probes.get(adapter)?.controller !== controller || scope !== this.cacheScope(adapter.id))
@@ -1278,7 +1311,8 @@ export class Executors {
           continue;
         }
         const busy = this.hasInteractiveWork();
-        if (this.probes.size >= (busy ? 1 : probeCapacity()) && !this.probes.has(adapter)) {
+        const capacity = busy ? 1 : probeCapacity(!!startupPaths && !this.forcePublish);
+        if (this.probes.size >= capacity && !this.probes.has(adapter)) {
           await Promise.race([...this.probes.values()].map(({ result }) => result));
           continue;
         }
@@ -1335,7 +1369,22 @@ export class Executors {
     const check = async (adapter: AgentAdapter) => {
       checked.add(adapter.id);
       const background = startup && !this.forcePublish;
-      const changed = await this.probeOnce(adapter, background);
+      let retried = false;
+      const retryTimeout = () => {
+        if (
+          process.platform !== "win32" ||
+          !background ||
+          adapter.probeBackground ||
+          this.forcePublish ||
+          this.singleRefreshes.has(adapter) ||
+          this.hasInteractiveWork() ||
+          this.infos.get(adapter.id)?.readiness.status !== "probing"
+        )
+          return false;
+        retried = true;
+        return true;
+      };
+      const changed = await this.probeOnce(adapter, background, retryTimeout);
       const result = this.infos.get(adapter.id);
       if (changed && result) {
         dirty = true;
@@ -1353,6 +1402,7 @@ export class Executors {
       if (
         startup &&
         !this.forcePublish &&
+        !retried &&
         !adapter.probeBackground &&
         !this.recoveryTimers.has(adapter) &&
         !this.catalogQueue.has(adapter) &&
@@ -1375,7 +1425,7 @@ export class Executors {
         info.readiness.models.length ||
         this.infos.get(adapter.id) !== info ||
         this.hasInteractiveWork() ||
-        this.probes.size >= probeCapacity()
+        this.probes.size >= probeCapacity(!this.forcePublish)
       )
         return;
       const task = withDiscoveryPriority(() => check(adapter));

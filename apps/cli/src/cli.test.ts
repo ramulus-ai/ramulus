@@ -1504,9 +1504,42 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
     const sendRes = await runCli(["terminal", "send", "t-1", "--text", "echo ok", "--enter", "--json"], opEnv);
     expect(sendRes.exitCode).toBe(EXIT_OK);
     expect(sentInputs).toEqual(["echo ok\r"]);
+    for (const [text, bytes] of [
+      ["测试", 7],
+      ["💡", 5],
+    ] as const) {
+      const result = await runCli(["terminal", "send", "t-1", "--text", text, "--enter", "--json"], opEnv);
+      expect(JSON.parse(result.stdout).data.bytes).toBe(bytes);
+      expect(sentInputs.at(-1)).toBe(`${text}\r`);
+    }
     const sendEnv = JSON.parse(sendRes.stdout) as { ok: boolean; hostId: string | null; dataEpoch: string | null };
     expect(sendEnv.hostId).toBe("host-test-1");
     expect(sendEnv.dataEpoch).toBe("epoch-1");
+  });
+
+  it("matches terminal wait across split Windows colors, cursor moves and Unicode output", async () => {
+    const mock = await startMockComputerHost((_req, pathname) => {
+      if (pathname !== "/api/terminals/t-1/stream") return { status: 404 };
+      return {
+        sse(res) {
+          const data = ["PS> Wr\x1b[", "2DWrite\r\n\x1b[3", "2m测", "试💡\x1b[0m"];
+          for (const [i, chunk] of data.entries()) {
+            res.write(`event: data\nid: ${i + 1}\ndata: ${JSON.stringify(chunk)}\n\n`);
+          }
+          res.end();
+        },
+      };
+    });
+    const result = await runCli(["terminal", "wait", "t-1", "--pattern", "测试💡", "--timeout", "5s", "--json"], {
+      RAMULUS_HOST_URL: mock.baseUrl,
+      RAMULUS_HOME: mock.home,
+    });
+    expect(result.exitCode).toBe(EXIT_OK);
+    expect(JSON.parse(result.stdout).data).toMatchObject({
+      matchedLine: "测试💡",
+      tail: "PS> Write\n测试💡",
+      cursor: 4,
+    });
   });
 
   it("supports agent copy-context (markdown text + --json) and extended agent fork flags", async () => {

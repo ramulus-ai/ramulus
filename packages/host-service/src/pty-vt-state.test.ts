@@ -7,9 +7,18 @@ import {
   TERMINAL_MODE_RESET_PREFIX,
   TerminalModeTracker,
   TerminalScrollback,
+  terminalPlainText,
 } from "./pty-vt-state.ts";
 
 describe("pty-vt-state", () => {
+  it("reads Windows PSReadLine redraws, completed lines and Unicode as plain text", () => {
+    expect(terminalPlainText("PS> W\x1b[1DWr\x1b[5GWri\x1b[1;5HWrite-Host 测试💡\r\nOK\r\n")).toBe(
+      "PS> Write-Host 测试💡\nOK\n",
+    );
+    expect(terminalPlainText("12345\x1b[3D\x1b[Kx\r\nprogress\rDone\n💡\b好")).toBe("12x\nDone\n好");
+    expect(terminalPlainText("\x1b]0;title\x07\x1b[31mHi\x1b[0m\x1b[999999999G!\x1b[")).toBe("Hi!");
+    expect(terminalPlainText("\x1b[2;1HOld\x1b[2;1HNew\x1b[3;1Hok\x1b]unfinished")).toBe("New\nok");
+  });
   it("strips DA1/DA2/DSR/DECRQM/OSC/DCS queries while preserving normal ANSI & OSC titles", () => {
     const input = [
       "\x1b]0;vim main.ts\x07",
