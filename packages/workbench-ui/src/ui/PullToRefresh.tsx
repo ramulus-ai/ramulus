@@ -1,4 +1,13 @@
-import { type ReactNode, type RefObject, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
+import {
+  Fragment,
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useEffectEvent,
+  useRef,
+  useState,
+} from "react";
 import { isTouchDragging } from "../shell/touch-drag.ts";
 import { watchSingleTouch } from "./single-touch.ts";
 
@@ -228,9 +237,10 @@ export function PullToRefresh({
   }, [disabled, threshold]);
 
   if (disabled) {
+    // Keep the scroll container, but never recycle the indicator's inline opacity and transform into a list row.
     return (
       <div ref={assignRef} className={className}>
-        {children}
+        <Fragment key="plain">{children}</Fragment>
       </div>
     );
   }
