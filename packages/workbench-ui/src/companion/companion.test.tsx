@@ -252,7 +252,7 @@ describe("Companion memory", () => {
     expect(sends).toHaveLength(1);
     expect(sends[0]?.[1]).toMatchObject({
       companionId,
-      mode: "queue",
+      mode: "steer",
       attachments: [{ name: "report.txt" }, { name: "notes.txt" }],
     });
   });
@@ -961,9 +961,12 @@ describe("Companion matter handoff", () => {
     fireEvent.click(screen.getByRole("button", { name: locale === "en" ? "New matter" : "新建事项" }));
     const dialog = await screen.findByRole("dialog");
     const fields = within(dialog);
-    const [name, instructions] = fields.getAllByRole("textbox");
-    fireEvent.change(name!, { target: { value: title } });
-    fireEvent.change(instructions!, { target: { value: notes } });
+    const instructions = fields.getByRole("textbox");
+    fireEvent.change(instructions, { target: { value: notes } });
+    fireEvent.click(fields.getByText(locale === "en" ? "More settings" : "更多设置"));
+    const name = await fields.findByLabelText(locale === "en" ? "Name" : "名称");
+    expect(name.getAttribute("placeholder")).toBe(notes);
+    fireEvent.change(name, { target: { value: title } });
     const command = vi.spyOn(ctx.host, "command");
     return { ...ctx, dialog, fields, command };
   }
@@ -972,13 +975,17 @@ describe("Companion matter handoff", () => {
     "saves only, leaves the slug to the Host and clears inline conflicts in %s",
     async (locale) => {
       const { fields, dialog, command, container } = await openNew(locale);
+      const details = fields.getByText(locale === "en" ? "More settings" : "更多设置").closest("summary")!;
+      fireEvent.click(details);
+      await waitFor(() => expect(details.textContent).toContain(title));
+      expect(fields.queryByLabelText(locale === "en" ? "Name" : "名称")).toBeNull();
       command.mockResolvedValueOnce(rejected("conflict"));
       const save = fields.getByRole("button", { name: locale === "en" ? "Save matter" : "保存事项" });
       fireEvent.click(save);
       const alert = await fields.findByRole("alert");
       expect(alert.textContent).toContain(locale === "en" ? "name is taken" : "名称已被占用");
       expect(document.body.textContent).not.toContain("Internal Host detail");
-      const [name, instructions] = fields.getAllByRole("textbox");
+      const [instructions, name] = fields.getAllByRole("textbox");
       expect((instructions as HTMLTextAreaElement).value).toBe(notes);
       fireEvent.change(name!, { target: { value: "Q4 预算" } });
       fireEvent.click(save);
@@ -1201,17 +1208,125 @@ describe("Companion matter handoff", () => {
     expect(screen.queryByRole("alert")).toBeNull();
   });
 
-  it("opens the form from the Work panel in one click and keeps cancel free of side effects", async () => {
+  it("starts work from instructions alone and preserves the brief beyond the generated name", async () => {
     const { host } = mountWithShell(() => <CompanionPanel tab="work" />, "en");
     const command = vi.spyOn(host, "command");
     fireEvent.click(await screen.findByRole("button", { name: "New matter" }));
+    const dialog = await screen.findByRole("dialog");
+    const fields = within(dialog);
+    const brief = "Summarize release notes\nHighlight the changes to chat.";
+    fireEvent.change(fields.getByRole("textbox"), { target: { value: brief } });
+    fireEvent.click(fields.getByRole("button", { name: "Assign to Companion" }));
+    await waitFor(() => expect(dialog.isConnected).toBe(false));
+    expect(command.mock.calls.map(([type, input]) => [type, input])).toEqual([
+      ["companion.matter.create", { companionId, title: "Summarize release notes", notes: brief }],
+      [
+        "companion.worker.start",
+        { companionId, title: "Summarize release notes", brief, matterId: expect.any(String) },
+      ],
+    ]);
+  });
+
+  it("opens the form from the Work panel in one click and keeps cancel free of side effects", async () => {
+    const { host } = mountWithShell(() => <CompanionPanel tab="work" />, "en");
+    const command = vi.spyOn(host, "command");
+    expect(await screen.findByRole("button", { name: "New delegation" })).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "New matter" }));
     const dialog = within(await screen.findByRole("dialog"));
-    expect(dialog.getAllByRole("textbox")).toHaveLength(2);
+    expect(dialog.getByRole("textbox").getAttribute("aria-label")).toBe("Instructions");
+    expect(dialog.queryByLabelText("Name")).toBeNull();
     expect(dialog.getByRole("button", { name: "Save matter" })).toBeTruthy();
     expect(dialog.getByRole("button", { name: "Assign to Companion" })).toBeTruthy();
     fireEvent.click(dialog.getByRole("button", { name: "Close" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(command).not.toHaveBeenCalled();
+  });
+
+  it("previews the three latest worker outcomes in Overview and moves finished work out of In progress", async () => {
+    const workers = createFixtureState().companionWorkers[companionId]!;
+    const running = workers.find((w) => w.status === "running")!;
+    const done = workers.find((w) => w.status === "idle")!;
+    const updatedAt = done.updatedAt;
+    const { host, fixture, ui, setRtab } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "workers").mockResolvedValue([
+          { ...done, workerId: "old", title: "Older result", updatedAt: updatedAt - 1 },
+          done,
+          { ...done, workerId: "missing", title: "Missing report", reportSummary: null, updatedAt: updatedAt + 2 },
+          {
+            ...done,
+            workerId: "failed",
+            title: "Failed task",
+            status: "failed",
+            reportSummary: null,
+            updatedAt: updatedAt + 1,
+          },
+          { ...done, workerId: "hidden", title: "Archived task", status: "archived", updatedAt: updatedAt + 3 },
+          { ...done, workerId: "stopped", title: "Stopped task", status: "stopped", updatedAt: updatedAt + 4 },
+          { ...running, workerId: "queued", title: "Waiting task", status: "queued" },
+          running,
+        ]);
+      },
+    );
+    const recent = within(await screen.findByRole("region", { name: "Recent tasks" }));
+    const active = within(screen.getByRole("region", { name: "In progress" }));
+    expect(active.getByText(running.title)).toBeTruthy();
+    expect(active.getByText("Waiting task")).toBeTruthy();
+    expect(recent.getAllByRole("button").map((button) => button.textContent)).toEqual([
+      expect.stringMatching(/Recent tasks\s*4\s*Work/),
+      expect.stringMatching(/Missing report.*No final report/),
+      expect.stringMatching(/Failed task.*Failed/),
+      expect.stringContaining(done.title),
+    ]);
+    expect(recent.getByText(/· Completed/)).toBeTruthy();
+    expect(fixture.companion!.workers).toHaveBeenCalledTimes(1);
+    fireEvent.click(recent.getByText("Work"));
+    expect(setRtab).toHaveBeenCalledWith("work");
+    fireEvent.click(recent.getByText(done.title));
+    expect(ui.getState().companionWorkerTarget).toEqual({
+      companionId,
+      matterId: done.matterId,
+      workerId: done.workerId,
+    });
+    vi.mocked(fixture.companion!.workers).mockResolvedValue([
+      { ...running, status: "idle", reportSummary: "Finished" },
+    ]);
+    await act(async () => {
+      await host.loadCompanionWorkers!(companionId);
+    });
+    expect(screen.queryByRole("region", { name: "In progress" })).toBeNull();
+    expect(recent.getByText(running.title)).toBeTruthy();
+    expect(recent.queryByText(done.title)).toBeNull();
+  });
+
+  it("keeps private worker executions in full history without repeating their rows in Overview", async () => {
+    const data = createFixtureState();
+    const workerTurn: CompanionTurn = {
+      ...data.companionTurns[companionId]![0]!,
+      sourceKind: "internal_wake",
+      publicDelivery: "silenced",
+      silenceReason: "worker_private_execution",
+    };
+    const { container } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "en",
+      (fixture) => {
+        vi.spyOn(fixture.companion!, "turns").mockResolvedValue([
+          { ...workerTurn, turnId: "live-worker", status: "running", endedAt: null },
+          { ...workerTurn, turnId: "past-worker", status: "completed" },
+        ]);
+      },
+    );
+    await screen.findByRole("region", { name: "Recent tasks" });
+    const history = within(screen.getByRole("region", { name: "Turn history" }));
+    await history.findByText("Last 7 days");
+    expect(screen.queryByText("Background update")).toBeNull();
+    fireEvent.click(history.getByText("Turn history"));
+    expect(
+      within(container.querySelector<HTMLElement>(".companion-page")!).getAllByText("Background update"),
+    ).toHaveLength(2);
   });
 
   it("keeps background turns visible without duplicating them and opens recent delegation results in Overview", async () => {
@@ -1254,12 +1369,14 @@ describe("Companion matter handoff", () => {
     );
     const failure = await screen.findByRole("alert");
     expect(screen.queryByText("All clear")).toBeNull();
+    expect(screen.queryByRole("button", { name: /New (delegation|reminder|matter)/ })).toBeNull();
     fireEvent.click(within(failure).getByRole("button", { name: "Retry" }));
     const recent = within(await screen.findByRole("region", { name: "Delegations" }));
     expect(screen.queryByText("All clear")).toBeNull();
     expect(recent.queryByText("Unrelated")).toBeNull();
     expect(screen.getAllByText("Background update")).toHaveLength(1);
     expect(within(screen.getByRole("region", { name: "In progress" })).getByText("Background update")).toBeTruthy();
+    expect(screen.queryByRole("region", { name: "Recent tasks" })).toBeNull();
     expect(recent.getByText("Outbound · Completed")).toBeTruthy();
     fireEvent.click(recent.getByText("Inbound · Failed"));
     expect(await screen.findByText("Connection lost")).toBeTruthy();
@@ -1288,30 +1405,30 @@ describe("Companion matter handoff", () => {
         vi.spyOn(client, "permissions").mockResolvedValue([]);
       },
     );
-    const allClear = "一切就绪，暂无待办";
+    const resolved = "已解决";
     const failure = await screen.findByRole("alert");
-    expect(screen.queryByText(allClear)).toBeNull();
+    expect(screen.queryByText(resolved)).toBeNull();
     fireEvent.click(within(failure).getByRole("button", { name: "重试" }));
     await screen.findByText("1 件事需要你处理");
-    expect(screen.queryByText(allClear)).toBeNull();
+    expect(screen.queryByText(resolved)).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: /Tablet ARM64 E2E 超时排查.*受阻/ }));
     const resolve = await screen.findByRole("button", { name: "标记已解决" });
     const command = vi.spyOn(host, "command").mockResolvedValueOnce(rejected("forbidden"));
     fireEvent.click(resolve);
     const rejection = await screen.findByRole("alert");
     expect(rejection.textContent).not.toContain("Internal Host detail");
-    expect(screen.queryByText(allClear)).toBeNull();
+    expect(screen.queryByText(resolved)).toBeNull();
     fireEvent.click(resolve);
-    expect(await screen.findByText(allClear)).toBeTruthy();
+    expect(await screen.findByText(resolved)).toBeTruthy();
+    await waitFor(() => expect(screen.queryByText("1 件事需要你处理")).toBeNull());
+    expect(screen.queryByRole("button", { name: /Tablet ARM64 E2E 超时排查.*受阻/ })).toBeNull();
     expect(command).toHaveBeenLastCalledWith(
       "companion.matter.resolve",
       { companionId, matterId: "mat-tablet" },
       undefined,
     );
-    fireEvent.click(await screen.findByRole("button", { name: "新建事项" }));
-    const form = within(await screen.findByRole("dialog"));
-    expect(form.getByRole("button", { name: "保存事项" })).toBeTruthy();
-    expect(form.getByRole("button", { name: "交给伙伴处理" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /新建事项|新建提醒|发起委派/ })).toBeNull();
+    expect(screen.queryByRole("region", { name: "最近任务" })).toBeNull();
   });
 
   it("keeps a provisional recipient unconfirmed and requires a new choice if eligibility changes", async () => {
@@ -3207,7 +3324,7 @@ describe("CompanionStream virtualizer, published progress & Outbox / silent reco
     await waitFor(() => expect(onSend).toHaveBeenCalledTimes(1));
     expect(onSend).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        mode: "queue",
+        mode: "steer",
         refs: [expect.objectContaining({ kind: "matter", matterId: "mat-release", slug: "release-check" })],
       }),
     );
@@ -3726,6 +3843,39 @@ describe("Companion mode UX overhaul regressions", () => {
     }
   });
 
+  it("shows reminder names from the local projection without exposing dispatch prompts or loading rules", async () => {
+    const id = "companion-ramulus";
+    const data = createFixtureState();
+    const rule = data.companionTriggers[id]![0]!;
+    const turn = data.companionTurns[id]![0]!;
+    const inputPreview = "Trigger 'Calendar reminder' (daily, channel=schedule) fired. Internal prompt";
+    const { host, fixture } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "en",
+      (client) => {
+        vi.spyOn(client.companion!, "triggers");
+        vi.spyOn(client.companion!, "turns").mockResolvedValue([
+          { ...turn, sourceKind: "schedule", triggerId: rule.triggerId, inputPreview, status: "failed" },
+          { ...turn, turnId: "other", inputPreview: "Check the calendar" },
+        ]);
+      },
+    );
+    const history = within(await screen.findByRole("region", { name: "Turn history" }));
+    expect(await history.findByText("Schedule")).toBeTruthy();
+    expect(history.getByText("Check the calendar")).toBeTruthy();
+    expect(history.getByText(/Failed/)).toBeTruthy();
+    expect(history.queryByText(/Internal prompt/)).toBeNull();
+    expect(fixture.companion!.triggers).not.toHaveBeenCalled();
+    await act(async () => {
+      await host.loadCompanionTriggers?.(id);
+    });
+    expect(history.getByText(rule.title)).toBeTruthy();
+    expect(fixture.companion!.triggers).toHaveBeenCalledTimes(1);
+    fireEvent.click(history.getByText("Turn history"));
+    expect(screen.getByRole("button", { name: new RegExp(rule.title) })).toBeTruthy();
+    expect(screen.queryByText(/Internal prompt/)).toBeNull();
+  });
+
   it("keeps the overview scroller while inspecting recent turns and releases the detail on Back", async () => {
     const { container } = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
     const history = await waitFor(() => {
@@ -3765,20 +3915,56 @@ describe("Companion mode UX overhaul regressions", () => {
     }
   });
 
+  it("keeps the Companion tools in More when a narrow inspector folds the shortcuts", async () => {
+    const { container, openTab } = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
+    const more = await screen.findByRole("button", { name: "More actions" });
+    container.querySelector<HTMLElement>(".companion-hero-shortcuts")!.style.display = "none";
+    fireEvent.click(more);
+    expect(await screen.findByRole("menuitem", { name: "Settings" })).toBeTruthy();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Look studio" }));
+    expect(openTab).toHaveBeenCalledWith("companion-studio:companion-ramulus", { dest: "companion", beside: true });
+  });
+
+  it("dismisses the Companion menu when the dock hides without unmounting Overview", async () => {
+    function Dock() {
+      const [visible, setVisible] = useState(true);
+      return (
+        <>
+          <button type="button" onClick={() => setVisible(false)}>
+            Hide dock
+          </button>
+          <CompanionPanel tab="overview" visible={visible} />
+        </>
+      );
+    }
+    mountWithShell(() => <Dock />, "en");
+    const more = await screen.findByRole("button", { name: "More actions" });
+    fireEvent.click(more);
+    expect(await screen.findByRole("menuitem", { name: "Delete" })).toBeTruthy();
+    expect(screen.queryByRole("menuitem", { name: "Look studio" })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Hide dock" }));
+    await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+    expect(more.isConnected).toBe(true);
+  });
+
   it("confirms deletion of the selected Companion from Overview and keeps the workspace files", async () => {
     const { host, container } = mountWithShell(() => <CompanionPanel tab="overview" />, "en");
     await waitFor(() => expect(container.querySelector(".companion-hero-compact-acts")).toBeTruthy());
     const header = within(container.querySelector<HTMLElement>(".companion-hero-compact-acts")!);
     const command = vi.spyOn(host, "command");
     expect(header.queryByRole("button", { name: "Pause Companion" })).toBeNull();
-    const remove = header.getByRole("button", { name: "Delete" });
-    fireEvent.click(remove);
+    expect(header.queryByRole("button", { name: "Delete" })).toBeNull();
+    const remove = async () => {
+      fireEvent.click(header.getByRole("button", { name: "More actions" }));
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Delete" }));
+    };
+    await remove();
     const dialog = await screen.findByRole("dialog", { name: /Delete.*Ramulus/ });
     fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     expect(command).not.toHaveBeenCalled();
 
-    fireEvent.click(remove);
+    await remove();
     fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Delete" }));
     await waitFor(() =>
       expect(command.mock.calls[0]?.slice(0, 2)).toEqual([

@@ -203,7 +203,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const localDraft = useMemo(
     () =>
       isolated && localText && companionId
-        ? { text: localText, companionId, matterId: activeMatterId, mode: "queue" as const, updatedAt: 0 }
+        ? { text: localText, companionId, matterId: activeMatterId, mode: "steer" as const, updatedAt: 0 }
         : null,
     [activeMatterId, companionId, isolated, localText],
   );
@@ -522,7 +522,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     (promptText: string) => {
       setDraft(promptText, {
         matterId: activeMatterId,
-        mode: "queue",
+        mode: "steer",
         immediate: true,
       });
       requestAnimationFrame(() => api.focusComposer());
@@ -559,21 +559,22 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     }: {
       text: string;
       matterId: string | null;
-      mode: "queue" | "steer";
+      mode: "steer";
       upload?: CompanionUpload;
       attachments: AttachmentRef[];
       refs: CompanionMessageRef[];
     }) => {
       if (missingMatter || matterId !== activeMatterId) throw new Error(t("companion.matters.unavailable"));
-      const expectedTurnId = mode === "steer" ? activeTurnId : null;
+      // The Host can already be running a matching turn before its event reaches this pane.
+      // Pin a known turn, but never downgrade a quick follow-up based on a stale view.
       // Arm following before the outbox publishes. The stream measures the committed DOM.
       followOnSendRef.current?.();
       return stream.sendMessage(
         {
           text,
           matterId: matterId ?? undefined,
-          mode: expectedTurnId ? "steer" : "queue",
-          ...(expectedTurnId ? { expectedTurnId } : {}),
+          mode,
+          ...(activeTurnId ? { expectedTurnId: activeTurnId } : {}),
           attachments: attachments.length > 0 ? attachments : undefined,
           refs: refs.length > 0 ? refs : undefined,
         },

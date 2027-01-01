@@ -227,18 +227,25 @@
 
 .companion-overview-links {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 9em), 1fr));
-  gap: 4px;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 10.5em), 1fr));
+  gap: 6px;
+  font-size: var(--text-nav);
 }
 
 .companion-overview-links .companion-orow {
   border-radius: var(--radius-pill);
+  background: var(--chrome-track);
 }
 
 .companion-overview-links .companion-orow-main {
-  padding: 7px 10px;
+  padding: 8px 10px;
   gap: 6px;
   border-radius: inherit;
+}
+
+.companion-overview-links .companion-orow-title {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .companion-panel [draggable="true"] {
@@ -345,23 +352,27 @@
   position: relative;
   display: flex;
   flex-direction: column;
-  padding: 4px 0;
+  padding: 4px;
 }
 
 .companion-hero-top {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 8px;
+  gap: 2px 8px;
   min-width: 0;
 }
 
 .companion-hero-face {
   position: relative;
-  flex: none;
-  width: 44px;
-  height: 44px;
+  grid-row: 1 / 3;
+  width: 48px;
+  height: 48px;
   display: inline-grid;
   place-items: center;
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, var(--companion-tint) 16%, var(--chrome-track));
+  box-shadow: var(--glass-highlight);
   cursor: pointer;
   transition: transform var(--motion-feedback) var(--ease-spring);
 }
@@ -376,44 +387,66 @@
   transform: scale(0.94);
 }
 
-.companion-hero-id {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
 .companion-hero-name-row {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 2px 6px;
+  gap: 3px 8px;
   min-width: 0;
 }
 
 .companion-hero-name-row > b {
   min-width: 0;
-  font-size: var(--text-nav);
-  font-weight: 600;
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
   line-height: 1.25;
   color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  text-wrap: balance;
 }
 
 .companion-hero-status {
-  flex: none;
   max-width: 100%;
 }
 
-.companion-hero-status .companion-status-dot,
 .companion-hero-face .companion-wait-badge {
   display: none;
 }
 
+.companion-hero-compact-acts,
+.companion-hero-shortcuts {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+@container companion-inspector (width < 300px) {
+  .companion-hero-shortcuts {
+    display: none;
+  }
+
+  .companion-overview-links {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  .companion-overview-links .companion-orow {
+    flex: 1 1 max-content;
+  }
+}
+
 .companion-hero-sub {
+  grid-column: 2 / -1;
+  align-self: start;
+  min-width: 0;
+  overflow-wrap: anywhere;
   font-size: var(--text-caption);
   color: var(--secondary);
-  line-height: 1.35;
+  line-height: 1.45;
 }
 
 .companion-pat-bubble.is-hero {
@@ -553,12 +586,12 @@
   padding: 0 4px 2px;
 }
 
-:is(.companion-turns-card, .companion-delegations-card) {
+:is(.companion-turns-card, .companion-work-preview) {
   gap: 2px;
   border-top: 1px solid var(--hairline);
 }
 
-:is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-head {
+:is(.companion-turns-card, .companion-work-preview) .companion-panel-card-head {
   flex-wrap: wrap;
   min-height: var(--row-sidebar);
   padding: 4px;
@@ -836,6 +869,39 @@ button.companion-orow-main:focus-visible {
   color: var(--secondary);
   white-space: nowrap;
   transition: opacity var(--motion-feedback) var(--ease-standard);
+}
+
+/* A long history scrolls instead of squeezing multi-line rows into the viewport. */
+.companion-turn-list > .companion-orow {
+  flex: none;
+}
+
+.companion-turn-list .companion-orow-main {
+  align-items: flex-start;
+  gap: 10px;
+  padding: 8px 6px;
+}
+
+.companion-turn-list .companion-orow-ic {
+  border-radius: var(--radius-round);
+  background: color-mix(in oklab, currentColor 12%, transparent);
+}
+
+.companion-turn-list .companion-orow-copy {
+  gap: 3px;
+}
+
+:is(.companion-turn-list, .companion-work-preview) .companion-orow-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+:is(.companion-turn-list, .companion-work-preview) .companion-orow-sub {
+  font-size: var(--text-caption);
+  font-variant-numeric: tabular-nums;
 }
 
 .companion-orow-acts {
@@ -1543,7 +1609,7 @@ button.companion-worker-ref:focus-visible {
 }
 
 @container companion-actions (width < 34em) {
-  :is(.companion-ws-drill-footer, .companion-quick-strip) > .btn {
+  .companion-ws-drill-footer > .btn {
     display: grid;
     grid-template-rows: auto 1fr;
     justify-items: center;
@@ -1554,7 +1620,6 @@ button.companion-worker-ref:focus-visible {
 
 /* Break multi-word shortcuts together while keeping short CJK labels intact. */
 @container companion-actions (width < 27em) {
-  .companion-quick-strip > .btn > span,
   .companion-ws-drill-footer:has(> :nth-child(3)) > .btn > span {
     inline-size: min-content;
     max-inline-size: 100%;
@@ -1564,7 +1629,7 @@ button.companion-worker-ref:focus-visible {
 }
 
 @container companion-actions (width < 23em) {
-  .companion-action-grid:not(.companion-ws-drill-footer, .companion-quick-strip) > .btn:not(:only-child) {
+  .companion-action-grid:not(.companion-ws-drill-footer) > .btn:not(:only-child) {
     flex-direction: column;
     padding-inline: 2px;
     border-radius: var(--radius-nav);
@@ -1620,48 +1685,6 @@ button.companion-worker-ref:focus-visible {
   border-radius: var(--radius-pill);
   background: color-mix(in oklab, var(--brand-accent) 13%, transparent);
   flex: none;
-}
-
-/* ── Flat Redesigned Right-Panel Surfaces (Compact Header, Work, Memory & Watches) ─ */
-.companion-hero-compact-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-
-.companion-all-clear-card > .companion-panel-card-title {
-  padding-inline: 4px;
-}
-
-.companion-all-clear-card > .companion-panel-card-title > .i {
-  color: var(--status-accepted);
-}
-
-/* Touch controls need more room in a narrow dock. */
-@container companion-inspector (width <= 300px) {
-  .companion-hero-top {
-    display: grid;
-    grid-template-columns: auto minmax(0, 1fr) auto;
-    gap: 4px 8px;
-  }
-
-  .companion-hero-id {
-    display: contents;
-  }
-
-  .companion-hero-meta-row {
-    grid-row: 2;
-    grid-column: 1 / -1;
-    padding-inline: 4px;
-  }
-}
-
-.companion-hero-meta-row {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
 }
 
 .companion-del-stack {
@@ -1778,7 +1801,7 @@ button.companion-worker-ref:focus-visible {
   button.companion-worker-ref,
   .companion-ws-branch-btn,
   .companion-orow,
-  :is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-link,
+  :is(.companion-turns-card, .companion-work-preview) .companion-panel-card-link,
   .companion-ws-row,
   .companion-ws-agent-row,
   .companion-watch-row {
@@ -1790,7 +1813,7 @@ button.companion-worker-ref:focus-visible {
 :root[data-pointer="coarse"] button.companion-worker-ref,
 :root[data-pointer="coarse"] .companion-ws-branch-btn,
 :root[data-pointer="coarse"] .companion-orow,
-:root[data-pointer="coarse"] :is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-link,
+:root[data-pointer="coarse"] :is(.companion-turns-card, .companion-work-preview) .companion-panel-card-link,
 :root[data-pointer="coarse"] .companion-ws-row,
 :root[data-pointer="coarse"] .companion-ws-agent-row,
 :root[data-pointer="coarse"] .companion-watch-row {

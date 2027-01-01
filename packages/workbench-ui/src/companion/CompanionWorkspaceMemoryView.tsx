@@ -197,7 +197,7 @@ function SendFiles({ companion, online }: { companion: CompanionSummary; online:
     try {
       const item = await api.host.sendCompanionOutbox(
         companionId,
-        { text: files.map((file) => file.name).join(", "), mode: "queue" },
+        { text: files.map((file) => file.name).join(", "), mode: "steer" },
         commandId,
         {
           files,

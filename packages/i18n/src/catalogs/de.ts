@@ -9799,6 +9799,7 @@ export const de: Record<keyof typeof zhCN, string> = {
   "companion.inspector.activeTurn": "Aktive Runde",
   "companion.inspector.recentTurns": "Letzte Runden",
   "companion.inspector.workers": "Hintergrundaufgaben",
+  "companion.inspector.recentWorkers": "Letzte Aufgaben",
   "companion.inspector.delegations": "Delegierungen",
   "companion.inspector.matters": "Anliegen",
   "companion.inspector.fileTree": "Gebundenes Verzeichnis",

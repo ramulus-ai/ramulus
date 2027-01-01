@@ -173,7 +173,7 @@ export interface CompanionComposerProps {
   onSend: (input: {
     text: string;
     matterId: string | null;
-    mode: "queue" | "steer";
+    mode: "steer";
     attachments: AttachmentRef[];
     refs: CompanionMessageRef[];
     upload?: CompanionUpload;
@@ -1047,7 +1047,7 @@ export const CompanionComposer = memo(function CompanionComposer({
       const pending = onSend({
         text: composedText,
         matterId: activeMatter?.matterId ?? null,
-        mode: running && hostOnline ? "steer" : "queue",
+        mode: "steer",
         attachments: attachments.flatMap((item) => (item.ref ? [item.ref] : [])),
         refs: activeRefs,
         ...(jobs.length
@@ -1102,8 +1102,6 @@ export const CompanionComposer = memo(function CompanionComposer({
     focusEditor,
     uploadSingleDraft,
     activeMatter?.matterId,
-    running,
-    hostOnline,
     attachedRefs,
     clearDraft,
     setDraft,

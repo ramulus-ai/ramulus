@@ -6,6 +6,7 @@ import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell } from "../shell/context.ts";
+import { Disclosure } from "../ui/Disclosure.tsx";
 import { useDialogDismiss } from "../ui/overlays.tsx";
 import { WizardFooter, WizardSection } from "../ui/Wizard.tsx";
 import { useWorkerWorkspaces, workerWorkspaceRef } from "./CompanionWorkerWorkspace.tsx";
@@ -62,6 +63,7 @@ function MatterTaskDialog({
   const projects = useHostTree((s) => s.projects);
   const [selected, setSelected] = useState<Workspace | null>(workspace ?? null);
   const current = selected && workspaces.get(unscopeIdentifier(selected.id));
+  const [more, setMore] = useState(!!workspace || !!existing);
   const [title, setTitle] = useState(existing?.title ?? "");
   const [notes, setNotes] = useState(existing?.notes ?? "");
   const [matterId, setMatterId] = useState(existing?.matterId);
@@ -71,7 +73,15 @@ function MatterTaskDialog({
   const errorId = useId();
   const saved = !existing && !!matterId;
   const locked = !!busy || saved || !!pending;
-  const tooLong = notes.trim().length > 8000;
+  const text = notes.trim();
+  // A short first line is enough to recognize the task. Keep the full brief intact.
+  const suggestedName = Array.from(text.split(/\r?\n/, 1)[0] ?? "")
+    .slice(0, 80)
+    .join("")
+    .trim();
+  const name = title.trim() || suggestedName;
+  const details = [title.trim(), selected?.name].filter(Boolean).join(" · ");
+  const tooLong = text.length > 8000;
   // A lost receipt must replay the exact original payload, even if a
   // checkout changed while the Host was offline.
   const unavailable = !!selected && !pending && (!current || current.unavailable || current.branch !== selected.branch);
@@ -102,8 +112,6 @@ function MatterTaskDialog({
   useDialogDismiss(() => !!busy);
 
   const submit = async (assign: boolean) => {
-    const name = title.trim();
-    const text = notes.trim();
     if (!name || busy || (assign && (tooLong || unavailable))) return;
     setBusy(assign ? "assign" : "save");
     setError(null);
@@ -122,6 +130,7 @@ function MatterTaskDialog({
         }
         setPending(null);
         if (created.error || !id) {
+          if (code === "conflict") setMore(true);
           setError(
             code === "conflict"
               ? t("companion.matters.nameTaken")
@@ -162,30 +171,14 @@ function MatterTaskDialog({
   return (
     <div className="wiz-form companion-task-form">
       <div className="wiz-body">
-        <WizardSection title={t("common.name")}>
-          <input
-            className="input"
-            aria-label={t("common.name")}
-            aria-describedby={error && !matterId ? errorId : undefined}
-            placeholder={t("companion.matters.newPlaceholder")}
-            value={title}
-            maxLength={160}
-            readOnly={locked}
-            onChange={(e) => {
-              setTitle(e.target.value);
-              setError(null);
-            }}
-          />
-          {error && !matterId ? (
-            <div id={errorId} role="alert" className="notice err">
-              {error}
-            </div>
-          ) : null}
-        </WizardSection>
         <WizardSection title={t("companion.matters.newPrompt")}>
           <textarea
             className="input"
-            rows={4}
+            rows={3}
+            data-dialog-autofocus
+            data-sheet-autofocus
+            placeholder={t("companion.matters.newPlaceholder")}
+            aria-describedby={error ? errorId : undefined}
             aria-label={t("companion.matters.newPrompt")}
             maxLength={64000}
             value={notes}
@@ -200,44 +193,79 @@ function MatterTaskDialog({
               {t("companion.worker.briefLimit")}
             </div>
           ) : null}
-          {matterId && error ? (
-            <div role="alert" className="notice err">
+          {error ? (
+            <div id={errorId} role="alert" className="notice err">
               <span>{saved ? t("companion.matters.saved", { reason: error }) : error}</span>
             </div>
           ) : null}
         </WizardSection>
-        {selected || workspaces.size > 0 ? (
-          <WizardSection title={t("companion.worker.workspaceRef")}>
-            <button
-              type="button"
-              className="btn companion-worker-picker"
-              aria-haspopup="dialog"
-              disabled={!!busy || !!pending}
-              onClick={(event) => chooseWorkspace(event.currentTarget)}
-            >
-              <Icon name={selected?.git ? "branch" : "folder"} cls="sm" />
-              <span className="ell">
-                {selected
-                  ? [selected.name, selected.branch !== selected.name && selected.branch].filter(Boolean).join(" · ")
-                  : t("companion.worker.noWorkspaceRef")}
-              </span>
-              <Icon name="down" cls="xs" />
-            </button>
-            {unavailable ? (
-              <div className="notice err" role="alert">
-                {t("companion.worker.workspaceChanged")}
-              </div>
-            ) : selected ? (
-              <p className="companion-quiet-note">{t("companion.worker.workspaceRefHint")}</p>
-            ) : null}
-          </WizardSection>
+        <Disclosure
+          variant="section"
+          summary={
+            <>
+              {t("companion.create.more")}
+              {!more && details ? <span className="muted"> · {details}</span> : null}
+            </>
+          }
+          open={more}
+          onToggle={setMore}
+          bodyClassName="companion-wiz-more"
+        >
+          {more ? (
+            <>
+              <WizardSection title={t("common.name")}>
+                <input
+                  className="input"
+                  aria-label={t("common.name")}
+                  aria-describedby={error && !matterId ? errorId : undefined}
+                  placeholder={suggestedName || t("companion.matters.newPlaceholder")}
+                  value={title}
+                  maxLength={160}
+                  readOnly={locked}
+                  onChange={(e) => {
+                    setTitle(e.target.value);
+                    setError(null);
+                  }}
+                />
+              </WizardSection>
+              {selected || workspaces.size > 0 ? (
+                <WizardSection title={t("companion.worker.workspaceRef")}>
+                  <button
+                    type="button"
+                    className="btn companion-worker-picker"
+                    aria-haspopup="dialog"
+                    disabled={!!busy || !!pending}
+                    onClick={(event) => chooseWorkspace(event.currentTarget)}
+                  >
+                    <Icon name={selected?.git ? "branch" : "folder"} cls="sm" />
+                    <span className="ell">
+                      {selected
+                        ? [selected.name, selected.branch !== selected.name && selected.branch]
+                            .filter(Boolean)
+                            .join(" · ")
+                        : t("companion.worker.noWorkspaceRef")}
+                    </span>
+                    <Icon name="down" cls="xs" />
+                  </button>
+                  {selected && !unavailable ? (
+                    <p className="companion-quiet-note">{t("companion.worker.workspaceRefHint")}</p>
+                  ) : null}
+                </WizardSection>
+              ) : null}
+            </>
+          ) : null}
+        </Disclosure>
+        {unavailable ? (
+          <div className="notice err" role="alert">
+            {t("companion.worker.workspaceChanged")}
+          </div>
         ) : null}
       </div>
 
       <WizardFooter
         left={
           !matterId && !pending && !selected ? (
-            <button className="btn" type="button" disabled={!title.trim() || !!busy} onClick={() => void submit(false)}>
+            <button className="btn" type="button" disabled={!name || !!busy} onClick={() => void submit(false)}>
               {busy === "save" ? <span className="spin" aria-hidden="true" /> : null}
               {t("companion.matters.create")}
             </button>
@@ -249,7 +277,7 @@ function MatterTaskDialog({
         primaryType="button"
         primaryLabel={pending || (saved && error) ? t("common.retry") : t("companion.matters.assign")}
         primaryBusy={busy === "assign"}
-        primaryDisabled={!title.trim() || !!busy || !!unavailable || (tooLong && pending?.assign !== false)}
+        primaryDisabled={!name || !!busy || !!unavailable || (tooLong && pending?.assign !== false)}
         onPrimary={() => void submit(pending?.assign ?? true)}
       />
     </div>
