@@ -2,7 +2,7 @@ import type { AgentReport, ReportArtifact } from "@ramulus/core";
 import { type ReactNode, useCallback, useState } from "react";
 import { useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { type FileOpenTargetOptions, Markdown } from "../markdown.tsx";
 import { Collapsible } from "../ui/Collapsible.tsx";
 import { withUniqueKeys } from "./model/agent-reports.ts";
@@ -160,6 +160,7 @@ export function AgentReportBody({
               aria-label={f.location}
               onClick={() => openLocation(f.location)}
             >
+              <InlineFileIcon path={parsePathWithLocation(f.location).path} />
               <LocationLabel value={f.location} />
             </button>
           ) : null}
@@ -215,7 +216,11 @@ export function AgentReportBody({
               }
               onClick={() => openArtifact(art)}
             >
-              <Icon name={artifactIcons[art.kind]} cls="xs" />
+              {art.kind === "file" ? (
+                <InlineFileIcon path={parsePathWithLocation(art.ref).path} />
+              ) : (
+                <Icon name={artifactIcons[art.kind]} cls="xs" />
+              )}
               <span className={/\s/.test(art.label) ? undefined : "orch-artifact-token"}>{art.label}</span>
               {art.kind === "commit" || art.kind === "command" ? <Icon name="copy" cls="xs" /> : null}
             </button>

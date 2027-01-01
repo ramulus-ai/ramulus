@@ -5,7 +5,7 @@ import { type ApprovalRiskTier, redactApprovalText } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n";
 import { useEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
-import { Icon, type IconName } from "../icons.tsx";
+import { Icon, type IconName, InlineFileIcon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
 import { isRedundantTechnicalDetail } from "../workbench/model/approval-guidance.ts";
@@ -207,12 +207,12 @@ export function ApprovalRequestCard({
                       data-tip={t("approval.previewFile")}
                       onClick={() => onOpenFile(targetPath)}
                     >
-                      <Icon name="file" cls="xs" />
+                      <InlineFileIcon path={targetPath} />
                       <span className="ell">{targetPath}</span>
                     </button>
                   ) : (
                     <span key={targetPath} className="approval-path-pill mono" title={targetPath}>
-                      <Icon name="file" cls="xs" />
+                      <InlineFileIcon path={targetPath} />
                       <span className="ell">{targetPath}</span>
                     </span>
                   ),

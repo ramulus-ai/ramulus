@@ -8,7 +8,7 @@ import { HostContext } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
 import type { ShellApi } from "../shell/api.ts";
 import { ShellContext } from "../shell/context.ts";
-import { turnPreview } from "./model/turn-navigation.ts";
+import { previewLines, turnPreview } from "./model/turn-navigation.ts";
 import { TurnNavigator } from "./TurnNavigator.tsx";
 
 const agentId = "reader";
@@ -93,6 +93,11 @@ afterEach(() => {
 });
 
 describe("conversation turn navigator", () => {
+  it("retains reference destinations through preview cleanup and the three-line limit", () => {
+    const links = "[任务](ramulus://agent/a-demo) 或 ramulus://file/w-main/a.ts#L1-L2。";
+    expect(previewLines(`# **示例**\n- ${links}\n[site](https://example.com)\nignored`)).toBe(`示例\n${links}\nsite`);
+  });
+
   it("moves the current mark before scroll settles without moving an open preview or reading the Host", () => {
     const { scrollingEntry, tick, read, hover, onJump } = setup();
     expect(tick(2).getAttribute("aria-current")).toBe("location");

@@ -4,12 +4,12 @@
 import { companionCopyItems } from "../model/entity-copy.ts";
 import "./companion-dest-styles.ts";
 import { resolveCompanionPalette } from "@ramulus/companion";
-import type { CompanionSummary } from "@ramulus/core";
+import { type CompanionSummary, degradeRamulusMarkup } from "@ramulus/core";
 import { type CSSProperties, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { sourceDotState } from "../host/use-connection-state.ts";
 import { useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { SidebarFilter } from "../shell/TreeRow.tsx";
@@ -17,6 +17,7 @@ import { useUi } from "../state/ui-store.ts";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { closeAllSwipeableRows, type SwipeAction, SwipeableRow } from "../ui/SwipeableRow.tsx";
 import { useSlidingThumb } from "../ui/use-sliding-thumb.ts";
+import { ReferenceText } from "../workbench/ReferenceText.tsx";
 import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { openCompanionCreateWizard } from "./CompanionCreateWizard.tsx";
 import { useLiveCompanionPose } from "./companion-motion.ts";
@@ -529,7 +530,7 @@ function PinnedPreview({
       ) : (
         <>
           {preview?.label && <b>{preview.label}</b>}
-          {preview?.text}
+          {preview ? <ReferenceText text={preview.text} /> : null}
         </>
       )}
     </span>
@@ -601,7 +602,7 @@ const CompanionRow = memo(function CompanionRow({
           [
             isPinned ? t("companion.list.pinned") : null,
             companion.unreadCount > 0 ? t("shell.unread") : null,
-            preview?.text,
+            preview?.text && degradeRamulusMarkup(preview.text, "preview"),
           ]
             .filter(Boolean)
             .join(" · ") || undefined
@@ -644,8 +645,12 @@ const CompanionRow = memo(function CompanionRow({
             {preview ? (
               <>
                 {preview.label ? <b>{preview.label}</b> : null}
-                {"attachment" in preview && preview.attachment ? <Icon name="clip" cls="xs" /> : null}
-                <span className="companion-row-preview-text">{preview.text}</span>
+                {"attachment" in preview && preview.attachment ? (
+                  <InlineFileIcon path={preview.text} fallback="clip" />
+                ) : null}
+                <span className="companion-row-preview-text">
+                  <ReferenceText text={preview.text} />
+                </span>
               </>
             ) : (
               <span className="companion-row-preview-text">{t("companion.list.noMessages")}</span>

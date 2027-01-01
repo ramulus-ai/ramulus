@@ -12,7 +12,7 @@ import {
 import { memo, useContext, useEffect, useMemo, useState } from "react";
 import { useOptionalHostTree } from "../host.tsx";
 import { type T, useT } from "../i18n.tsx";
-import { ExecMark, Icon } from "../icons.tsx";
+import { ExecMark, Icon, InlineFileIcon } from "../icons.tsx";
 import { Markdown } from "../markdown.tsx";
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import { ShellContext } from "../shell/context.ts";
@@ -531,7 +531,8 @@ export const CarriedContextCard = memo(function CarriedContextCard({
                             title={`${f.modified ? t("ctx.modifiedFiles") : t("ctx.referencedFiles")}: ${f.path}`}
                             onClick={() => actions.openFile(f.path)}
                           >
-                            <span className="ctx-file-dot" aria-hidden="true" />
+                            {f.modified ? <span className="ctx-file-dot" aria-hidden="true" /> : null}
+                            <InlineFileIcon path={f.path} />
                             <span className="mono ell">{fileBaseName(f.path)}</span>
                           </button>
                         ))}
@@ -817,7 +818,8 @@ export const CarriedContextCard = memo(function CarriedContextCard({
                   title={`${f.modified ? t("ctx.modifiedFiles") : t("ctx.referencedFiles")}: ${f.path}`}
                   onClick={() => actions.openFile(f.path)}
                 >
-                  <span className="ctx-file-dot" aria-hidden="true" />
+                  {f.modified ? <span className="ctx-file-dot" aria-hidden="true" /> : null}
+                  <InlineFileIcon path={f.path} />
                   <span className="mono ell">{fileBaseName(f.path)}</span>
                 </button>
               ))}

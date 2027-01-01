@@ -5,7 +5,7 @@
 import type { NestedToolCall } from "@ramulus/core";
 import { Fragment, memo, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
-import { Icon } from "../icons.tsx";
+import { Icon, InlineFileIcon } from "../icons.tsx";
 import { ActivityLabel } from "../ui/ActivityLabel.tsx";
 import { Collapsible } from "../ui/Collapsible.tsx";
 import { useHoverCard } from "../ui/HoverCard.tsx";
@@ -633,7 +633,7 @@ function CodemodeOutput({
                 title={fullPath}
                 onClick={() => openPathChip(fullPath, null, true)}
               >
-                <Icon name="file" />
+                <InlineFileIcon path={fullPath} />
                 <span>{t("tool.codemode.fullOutput")}</span>
                 <span className="mono ell">{fullPath.split("/").at(-1)}</span>
               </button>
@@ -647,7 +647,7 @@ function CodemodeOutput({
               title={`${img.path} (${img.meta})`}
               onClick={() => openPathChip(img.path, null, true)}
             >
-              <Icon name="camera" />
+              <InlineFileIcon path={img.path} />
               <span className="mono ell">{img.path.split("/").at(-1)}</span>
             </button>
           ))}

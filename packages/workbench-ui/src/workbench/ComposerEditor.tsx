@@ -8,7 +8,7 @@
 //   HTML->Markdown smart paste, URL-over-selection link wrapping, intelligent long-paste classification,
 //   list/quote newline continuation, Tab indentation, and lossless token hydration across drafts.
 
-import { type Mention, unscopeIdentifier } from "@ramulus/core";
+import { type Mention, parseRamulusUri, unscopeIdentifier } from "@ramulus/core";
 import { Editor, Extension, mergeAttributes, Node as TiptapNode } from "@tiptap/core";
 import { history, redo, undo } from "@tiptap/pm/history";
 import { keymap } from "@tiptap/pm/keymap";
@@ -16,15 +16,26 @@ import { Fragment, type Node as PMNode, Slice } from "@tiptap/pm/model";
 import { Plugin, PluginKey, TextSelection, type Transaction } from "@tiptap/pm/state";
 import { ReplaceStep } from "@tiptap/pm/transform";
 import { Decoration, DecorationSet } from "@tiptap/pm/view";
-import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef } from "react";
+import {
+  forwardRef,
+  type ReactPortal,
+  useCallback,
+  useEffect,
+  useImperativeHandle,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
+import { createPortal } from "react-dom";
 import { useOptionalHostStore } from "../host.tsx";
-import { draftReferences, pastedReference } from "../model/reference-paste.ts";
+import { resolveInlineRamulusIdentifier, useScopedRamulusEntityIndex } from "../model/ramulus-entities.ts";
+import { draftReferences, MARKDOWN_REFERENCE, pastedReference } from "../model/reference-paste.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
 import { composerSelection, rememberSelection } from "../state/composer-selection.ts";
 import { isSystemShortcut } from "../state/shortcuts.ts";
 import { commitSpeech, DictationExtension, previewSpeech } from "./composer-dictation.ts";
-import { createInlineTokenSvgElement, tokenIconKind } from "./inline-token-icons.tsx";
+import { createInlineTokenIconElement, InlineTokenMark, tokenIconKind } from "./inline-token-icons.tsx";
 import {
   analyzeComposerDoc,
   buildDocContentFromTextAndTokens,
@@ -184,22 +195,15 @@ const HardBreakNode = TiptapNode.create({
   },
 });
 
-function createTokenIconElement(kind: string, gitStatus: string): HTMLElement {
-  const wrap = document.createElement("span");
-  wrap.className = "im-ico";
-  wrap.setAttribute("aria-hidden", "true");
-  wrap.appendChild(createInlineTokenSvgElement(kind));
-
-  if (kind === "file" && gitStatus) {
-    const dot = document.createElement("span");
-    dot.className = "im-git-dot";
-    dot.dataset.status = gitStatus;
-    wrap.appendChild(dot);
-  }
-  return wrap;
+function ComposerAgentMark({ id, kind }: { id: string; kind: "agent" | "session" }) {
+  const index = useScopedRamulusEntityIndex(id);
+  const resolved = resolveInlineRamulusIdentifier(id, index);
+  return <InlineTokenMark icon={kind} executor={resolved?.executor} statusTone={resolved?.statusTone} />;
 }
 
-const InlineTokenNode = TiptapNode.create({
+const InlineTokenNode = TiptapNode.create<{
+  mountMark: (element: HTMLElement, kind: "agent" | "session", id: string) => () => void;
+}>({
   name: "inlineToken",
   group: "inline",
   inline: true,
@@ -279,7 +283,10 @@ const InlineTokenNode = TiptapNode.create({
   addNodeView() {
     return ({ node }) => {
       const dom = document.createElement("span");
+      let unmountMark: (() => void) | undefined;
       const update = (n: PMNode) => {
+        unmountMark?.();
+        unmountMark = undefined;
         const kind = String(n.attrs.kind || "file");
         const ref = String(n.attrs.ref || "");
         const label = String(n.attrs.label || ref);
@@ -291,16 +298,31 @@ const InlineTokenNode = TiptapNode.create({
         if (gitStatus) dom.dataset.gitStatus = gitStatus;
         else delete dom.dataset.gitStatus;
         dom.setAttribute("contenteditable", "false");
-        const token = String(n.attrs.token || "");
-        dom.title = token.includes("ramulus://")
-          ? token
-          : kind === "command" && argHint
-            ? `${label} ${argHint}`
-            : kind === "file"
-              ? ref
-              : label;
+        dom.title = kind === "command" && argHint ? `${label} ${argHint}` : kind === "file" && ref ? ref : label;
         dom.textContent = "";
-        dom.appendChild(createTokenIconElement(tokenIconKind(kind, ref), gitStatus));
+        const icon = document.createElement("span");
+        icon.className = "im-ico";
+        icon.setAttribute("aria-hidden", "true");
+        const token = String(n.attrs.token || "");
+        if (kind === "agent" || kind === "session") {
+          const id = MARKDOWN_REFERENCE.exec(token)?.[2] ?? (token.startsWith("ramulus://") ? token : ref);
+          unmountMark = this.options.mountMark(icon, kind, id);
+        } else {
+          // Other workspaces' files have no local mention ref. Keep them out of the active workspace's mentions.
+          const target =
+            (kind === "file" || kind === "artifact") && !ref
+              ? parseRamulusUri(MARKDOWN_REFERENCE.exec(token)?.[2] ?? token)
+              : null;
+          const path = target?.kind === "file" ? target.path : target?.kind === "artifact" ? target.target : ref;
+          icon.appendChild(createInlineTokenIconElement(tokenIconKind(kind, ref), path));
+          if (kind === "file" && gitStatus) {
+            const dot = document.createElement("span");
+            dot.className = "im-git-dot";
+            dot.dataset.status = gitStatus;
+            icon.appendChild(dot);
+          }
+        }
+        dom.appendChild(icon);
         const textSpan = document.createElement("span");
         textSpan.className = "im-lbl";
         textSpan.textContent = label;
@@ -311,9 +333,12 @@ const InlineTokenNode = TiptapNode.create({
         dom,
         update(updatedNode) {
           if (updatedNode.type.name !== "inlineToken") return false;
+          if (node.sameMarkup(updatedNode)) return true;
           update(updatedNode);
+          node = updatedNode;
           return true;
         },
+        destroy: () => unmountMark?.(),
         ignoreMutation: () => true,
       };
     };
@@ -911,6 +936,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
   ref,
 ) {
   const mountRef = useRef<HTMLDivElement>(null);
+  const [agentMarks, setAgentMarks] = useState<ReactPortal[]>([]);
   const store = useOptionalHostStore();
   const pasteContext = useRef({ store, workspaceId });
   pasteContext.current = { store, workspaceId };
@@ -976,7 +1002,8 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       lastTriggerState = state;
       cbRef.current.onTriggerChange?.(detectTriggerFromState(state));
     };
-    const ed = new Editor({
+    let nextMark = 0;
+    const ed: Editor = new Editor({
       element: host,
       editable: !disabled,
       extensions: [
@@ -984,7 +1011,14 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         ParagraphNode,
         TextNode,
         HardBreakNode,
-        InlineTokenNode,
+        InlineTokenNode.configure({
+          // React owns only the live mark. Executor/status updates never edit the draft or move the caret.
+          mountMark(element, kind, id) {
+            const mark = createPortal(<ComposerAgentMark id={id} kind={kind} />, element, nextMark++);
+            setAgentMarks((marks) => [...marks, mark]);
+            return () => setAgentMarks((marks) => marks.filter((item) => item !== mark));
+          },
+        }),
         HistoryExtension,
         decorationsExt,
         DictationExtension,
@@ -1138,21 +1172,19 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
           const converted = html ? htmlToCleanMarkdown(html) : null;
           const effectiveText = converted ?? plain;
           const { store, workspaceId } = pasteContext.current;
-          if (
+          const canHydrate =
             smartPasteRef.current &&
             store &&
             workspaceId &&
             !isComposingRef.current &&
-            effectiveText &&
-            !effectiveText.includes("\n") &&
             !isTriggerSuppressedAtSelection(
               view.state.doc,
               view.state.selection.from,
               "@",
               "",
               DECORATIONS_KEY.getState(view.state)?.fences,
-            )
-          ) {
+            );
+          if (canHydrate && effectiveText && !effectiveText.includes("\n")) {
             const attrs = pastedReference(store, workspaceId, effectiveText);
             if (attrs) {
               event.preventDefault();
@@ -1173,6 +1205,18 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
             const meta = classifyLongPaste(effectiveText);
             if (meta.shouldCollapse && cbRef.current.onPasteLongText(effectiveText, meta)) {
               event.preventDefault();
+              return true;
+            }
+          }
+
+          // Use the draft hydrator for mixed prose, preserving spacing, code spans and a single undo step.
+          if (canHydrate && effectiveText && /ramulus:\/\/|artifact:/i.test(effectiveText)) {
+            const text = effectiveText.replace(/\r\n?/g, "\n");
+            const references = draftReferences(store, workspaceId, text);
+            if (references.length) {
+              const doc = view.state.schema.nodeFromJSON(buildDocContentFromTextAndTokens(text, [], references));
+              event.preventDefault();
+              view.dispatch(view.state.tr.replaceSelection(new Slice(doc.content, 1, 1)).scrollIntoView());
               return true;
             }
           }
@@ -1525,9 +1569,12 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
   );
 
   return (
-    <div
-      ref={mountRef}
-      className={`composer-editor-wrap${expanded ? " is-expanded" : ""}${className ? ` ${className}` : ""}`}
-    />
+    <>
+      <div
+        ref={mountRef}
+        className={`composer-editor-wrap${expanded ? " is-expanded" : ""}${className ? ` ${className}` : ""}`}
+      />
+      {agentMarks}
+    </>
   );
 });
