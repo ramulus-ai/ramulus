@@ -1003,6 +1003,64 @@ describe("Companion matter handoff", () => {
     expect(command).not.toHaveBeenCalled();
   });
 
+  it("keeps background turns visible without duplicating them and opens recent delegation results in Overview", async () => {
+    const state = createFixtureState();
+    const task = state.companionDelegations[companionId]!.find((d) => d.status === "completed")!;
+    const wake = state.companionTurns[companionId]![0]!;
+    const { setRtab, container } = mountWithShell(
+      () => <CompanionPanel tab="overview" />,
+      "en",
+      (fixture) => {
+        const client = fixture.companion!;
+        vi.spyOn(client, "workers").mockResolvedValue([]);
+        vi.spyOn(client, "matters").mockResolvedValue([]);
+        vi.spyOn(client, "permissions").mockResolvedValue([]);
+        vi.spyOn(client, "turns").mockResolvedValue([
+          { ...wake, sourceKind: "internal_wake", status: "running", endedAt: null },
+        ]);
+        vi.spyOn(client, "delegations")
+          .mockRejectedValueOnce(new Error("offline"))
+          .mockResolvedValue([
+            {
+              ...task,
+              delegationId: "other",
+              title: "Unrelated",
+              fromCompanion: { ...task.fromCompanion, hostId: "other" },
+            },
+            {
+              ...task,
+              delegationId: "failed",
+              title: "Broken link",
+              fromCompanion: task.toCompanion,
+              toCompanion: task.fromCompanion,
+              status: "failed",
+              resultSummary: "Connection lost",
+              resultArtifacts: [],
+            },
+            task,
+          ]);
+      },
+    );
+    const failure = await screen.findByRole("alert");
+    expect(screen.queryByText("All clear")).toBeNull();
+    fireEvent.click(within(failure).getByRole("button", { name: "Retry" }));
+    const recent = within(await screen.findByRole("region", { name: "Delegations" }));
+    expect(screen.queryByText("All clear")).toBeNull();
+    expect(recent.queryByText("Unrelated")).toBeNull();
+    expect(screen.getAllByText("Background update")).toHaveLength(1);
+    expect(within(screen.getByRole("region", { name: "In progress" })).getByText("Background update")).toBeTruthy();
+    expect(recent.getByText("Outbound · Completed")).toBeTruthy();
+    fireEvent.click(recent.getByText("Inbound · Failed"));
+    expect(await screen.findByText("Connection lost")).toBeTruthy();
+    expect(container.querySelector(".companion-del-reply-form")).toBeNull();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    fireEvent.click(recent.getByText(task.title));
+    expect(await screen.findByRole("button", { name: "scroll-bench.json" })).toBeTruthy();
+    fireEvent.click(container.querySelector(".companion-page-bar button")!);
+    fireEvent.click(recent.getByText("Work"));
+    expect(setRtab).toHaveBeenCalledWith("work");
+  });
+
   it("shows a lone blocked matter on cold Overview and clears it only after a successful resolution", async () => {
     const { host } = mountWithShell(
       () => <CompanionPanel tab="overview" />,
@@ -3246,6 +3304,13 @@ describe("Companion mode UX overhaul regressions", () => {
     await act(async () => releasePage());
     await waitFor(() => expect(screen.queryByRole("button", { name: "Load more trace entries" })).toBeNull());
 
+    const details = screen.getByRole("button", { name: "Technical details" });
+    expect(details.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(details);
+    expect(document.querySelector(".companion-turn-inline-meta")?.getAttribute("data-open")).toBe("true");
+    fireEvent.click(details);
+    expect(document.querySelector(".companion-turn-inline-meta")?.getAttribute("data-open")).toBe("false");
+
     // Raw JSON is off by default
     expect(screen.queryByRole("region", { name: "Raw JSON" })).toBeNull();
 
@@ -3256,6 +3321,8 @@ describe("Companion mode UX overhaul regressions", () => {
       expect(streamRegion.querySelector(".m.prose")).toBeNull();
       expect(streamRegion.querySelector(".tool-wrap, .act-line")).not.toBeNull();
     });
+
+    expect(screen.getByRole("button", { name: "Filter · Tools" })).toBeTruthy();
 
     // Toggling Raw JSON reveals raw events cleanly
     fireEvent.click(screen.getByRole("button", { name: /Raw JSON/ }));
@@ -3349,7 +3416,7 @@ describe("Companion mode UX overhaul regressions", () => {
           commandId: "cmd-pending-2",
           companionId: "companion-ramulus",
           commandType: "companion.send",
-          payload: { text: "still sending now", mode: "queue" },
+          payload: { text: "> [reply:m-companion-1|Ramulus] Quoted answer\n\nstill sending now", mode: "queue" },
           status: "sending",
           attemptCount: 1,
           errorCode: null,
@@ -3362,36 +3429,54 @@ describe("Companion mode UX overhaul regressions", () => {
         },
       ];
 
+      const echo: CompanionPublicMessage = {
+        ...messages[0]!,
+        messageId: "m-user-2",
+        seq: 3,
+        turnId: "t-2",
+        clientCommandId: "cmd-pending-2",
+        createdAt: Date.now(),
+        text: String(staleAcceptedOutbox[1]!.payload.text),
+      };
+      const confirmed = [...messages, echo];
       function Harness() {
+        const [received, setReceived] = useState(false);
         const summary = useHostTree((s) => s.companions.find((p) => p.companionId === "companion-ramulus") ?? null);
         const stream = useCompanionStream("companion-ramulus");
         const voice = useCompanionVoice();
         if (!summary) return null;
         return (
-          <CompanionStream
-            hostId="local"
-            companion={summary}
-            messages={messages}
-            status="ready"
-            error={null}
-            hasOlder={false}
-            hasNewer={false}
-            loadingOlder={false}
-            loadingNewer={false}
-            loadOlder={stream.loadOlder}
-            loadNewer={stream.loadNewer}
-            reload={stream.reload}
-            scrollAnchorSeq={null}
-            setScrollAnchorSeq={stream.setScrollAnchorSeq}
-            outbox={staleAcceptedOutbox}
-            disconnectNoticeVisible={false}
-            voice={voice}
-            onAnswerChoice={stream.answerChoice}
-            onReconcileOutbox={stream.reconcileOutbox}
-            onRetryOutbox={stream.retryOutbox}
-            onDismissOutbox={stream.dismissOutbox}
-            onUsePrompt={() => {}}
-          />
+          <>
+            <button type="button" onClick={() => setReceived(true)}>
+              echo
+            </button>
+            <CompanionStream
+              hostId="local"
+              companion={summary}
+              messages={received ? confirmed : messages}
+              activity={received ? "thinking" : null}
+              replyTurnId={received ? "t-2" : null}
+              status="ready"
+              error={null}
+              hasOlder={false}
+              hasNewer={false}
+              loadingOlder={false}
+              loadingNewer={false}
+              loadOlder={stream.loadOlder}
+              loadNewer={stream.loadNewer}
+              reload={stream.reload}
+              scrollAnchorSeq={null}
+              setScrollAnchorSeq={stream.setScrollAnchorSeq}
+              outbox={staleAcceptedOutbox}
+              disconnectNoticeVisible={false}
+              voice={voice}
+              onAnswerChoice={stream.answerChoice}
+              onReconcileOutbox={stream.reconcileOutbox}
+              onRetryOutbox={stream.retryOutbox}
+              onDismissOutbox={stream.dismissOutbox}
+              onUsePrompt={() => {}}
+            />
+          </>
         );
       }
 
@@ -3407,7 +3492,18 @@ describe("Companion mode UX overhaul regressions", () => {
 
       // Active sending outbox renders as a unified right-aligned user bubble
       expect(screen.getByText("still sending now")).toBeTruthy();
-      expect(document.querySelector(".companion-msg.is-user.companion-outbox-entry")).not.toBeNull();
+      const pending = document.querySelector<HTMLElement>(".companion-msg.is-user.companion-outbox-entry")!;
+      expect(within(pending).getByRole("button", { name: /Ramulus.*Quoted answer/ })).toBeTruthy();
+      expect(within(pending).getByRole("status", { name: "Sending…" })).toBeTruthy();
+      expect(pending.textContent).not.toContain("[reply:");
+
+      // The message event can arrive before the receipt. The echo takes over in one commit.
+      fireEvent.click(screen.getByRole("button", { name: "echo" }));
+      expect(screen.getAllByText("still sending now")).toHaveLength(1);
+      expect(screen.getAllByText("Quoted answer")).toHaveLength(1);
+      expect(document.querySelector(".companion-outbox-entry")).toBeNull();
+      expect(document.querySelector(".companion-reply-status")).toBeNull();
+      await waitFor(() => expect(document.querySelector(".companion-reply-status")).toBeTruthy());
     } finally {
       HTMLElement.prototype.getBoundingClientRect = origRect;
       if (origClientH) Object.defineProperty(HTMLElement.prototype, "clientHeight", origClientH);

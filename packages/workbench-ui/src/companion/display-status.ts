@@ -40,12 +40,20 @@ export interface CompanionStatusInput {
   phase?: CompanionStreamPhase | null;
   /** Pending native permission approvals for this Companion. */
   pendingPermissions?: number;
+  /** Background turns can be busy without owning the conversation controls. */
+  backgroundActive?: boolean;
   /** Quiet mode: a ready Companion dozes instead of idling. */
   quiet?: boolean;
   /** User is actively composing a message to this Companion (attentive listening lean). */
   listening?: boolean;
   /** Brief poised celebratory settle right after a turn finishes cleanly. */
   celebrating?: boolean;
+}
+
+export function isBackgroundTurnActive(turn: CompanionTurn): boolean {
+  return (
+    turn.sourceKind !== "chat" && turn.sourceKind !== "cli" && (turn.status === "queued" || turn.status === "running")
+  );
 }
 
 /** A new queue entry must not steal Stop from a running conversation.
@@ -149,7 +157,7 @@ export function resolveCompanionDisplayStatus(
       live: true,
     });
   }
-  if (activeWork === 1 || companion.nativeSessionState === "starting") {
+  if (activeWork === 1 || input.backgroundActive || companion.nativeSessionState === "starting") {
     return status("working", "companion.displayStatus.working", workingPose, { live: true });
   }
   if (celebrating && !quiet) {

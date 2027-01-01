@@ -32,7 +32,9 @@ export interface CompanionDelegationCardProps {
   onOpenArtifact?: ((artifactId: string, name: string) => void) | undefined;
 }
 
-function delegationTone(status: CompanionDelegation["status"]): "attention" | "working" | "ok" | "error" | "muted" {
+export function delegationTone(
+  status: CompanionDelegation["status"],
+): "attention" | "working" | "ok" | "error" | "muted" {
   switch (status) {
     case "needs_input":
       return "attention";
@@ -233,7 +235,7 @@ export function CompanionDelegationCard({
         {delegation.brief && variant === "stream" ? <p className="companion-del-brief">{delegation.brief}</p> : null}
         {delegation.resultSummary ? (
           <div className="companion-del-result">
-            <Icon name="check" cls="xs" />
+            <Icon name={tone === "ok" ? "check" : "info"} cls="xs" />
             <span>{delegation.resultSummary}</span>
           </div>
         ) : null}

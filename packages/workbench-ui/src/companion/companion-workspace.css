@@ -469,8 +469,14 @@
   overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: clamp(8px, 1.65cqi, 14px);
   min-width: 0;
+}
+
+.companion-turn-summary {
+  display: flex;
+  flex-direction: column;
+  gap: inherit;
 }
 
 .companion-turn-bar {
@@ -489,7 +495,7 @@
   flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
-  flex: 1 1 200px;
+  flex: none;
 }
 
 .companion-turn-status-pill {
@@ -621,31 +627,12 @@
   border: none;
   outline: none;
 }
-@container trace (max-width: 740px) {
-  .companion-trace-search-wrap {
-    max-width: none;
-    flex-basis: 100%;
-  }
-  .companion-turn-bar .companion-turn-hero-acts {
-    max-width: 100%;
-  }
-  .companion-trace-filter-bar .seg {
-    flex-wrap: wrap;
-    border-radius: var(--radius-nav);
-  }
+.companion-turn-bar .companion-turn-details-toggle,
+.companion-trace-filter-bar .companion-trace-filter-menu,
+.companion-trace-raw-toggle > svg {
+  display: none;
 }
-@container trace (max-width: 480px) {
-  .companion-turn-bar-main {
-    flex-basis: 100%;
-  }
-  .companion-turn-bar .companion-turn-hero-acts {
-    width: 100%;
-    justify-content: flex-end;
-  }
-  .companion-turn-thread .col.companion-turn-col {
-    padding: 12px;
-  }
-}
+
 .companion-turn-thread.conv {
   height: auto;
   border-radius: var(--radius-card);
@@ -754,6 +741,11 @@
     background var(--motion-feedback) var(--ease-standard);
 }
 
+.companion-turn-art-chip .num {
+  flex: none;
+  white-space: nowrap;
+}
+
 @media (hover: hover) and (pointer: fine) {
   .companion-turn-art-chip:hover {
     border-color: color-mix(in oklab, var(--brand-accent) 40%, var(--border));
@@ -777,6 +769,137 @@
   justify-content: space-between;
   gap: 10px;
   font-size: var(--text-caption);
+}
+
+/* Keep the active trace and its filters in view even in a narrow desktop split. */
+@container trace (max-width: 840px) {
+  .companion-turn-bar {
+    padding: 0;
+    border: 0;
+    gap: 4px;
+  }
+  .companion-turn-bar-main,
+  .companion-turn-hero-acts {
+    gap: 4px;
+  }
+  .companion-turn-bar .companion-turn-details-toggle {
+    display: inline-grid;
+  }
+  .companion-trace-filter-bar .companion-trace-filter-menu,
+  .companion-trace-raw-toggle > svg {
+    display: inline-flex;
+  }
+  .companion-turn-inline-meta {
+    flex-basis: 100%;
+    order: 1;
+  }
+  .companion-turn-inline-meta[data-open="false"],
+  .companion-turn-talk > span,
+  .companion-trace-raw-toggle > span,
+  .companion-trace-filter-bar .seg,
+  .companion-turn-artifacts-card .companion-turn-plan-head {
+    display: none;
+  }
+  .companion-turn-hero-acts .companion-turn-talk,
+  .companion-trace-search-wrap .companion-trace-raw-toggle {
+    width: var(--trace-hit, 32px);
+    height: var(--trace-hit, 32px);
+    border-radius: var(--radius-round);
+    padding: 0;
+  }
+  .companion-turn-detail :is(.companion-turn-bar, .companion-trace-search-wrap) .ibtn {
+    width: var(--trace-hit, 32px);
+    height: var(--trace-hit, 32px);
+  }
+  .companion-turn-artifacts-card,
+  .companion-turn-detail .companion-turn-thread.conv {
+    border: none;
+    background: transparent;
+    box-shadow: none;
+    padding: 0;
+  }
+  .companion-turn-artifacts-grid {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: thin;
+  }
+  .companion-turn-art-chip {
+    flex: none;
+    max-width: min(85%, 280px);
+  }
+  /* Keep keyboard focus visible inside the horizontal strip. */
+  .companion-turn-art-chip:focus-visible {
+    outline-offset: calc(-1 * var(--focus-ring-width));
+  }
+  .companion-trace-filter-bar,
+  .companion-trace-search-wrap {
+    gap: 4px;
+  }
+  .companion-trace-filter-bar .companion-trace-filter-menu {
+    height: var(--trace-hit, 32px);
+    max-width: 38%;
+  }
+  .companion-trace-filter-menu svg {
+    transform: rotate(90deg);
+  }
+  .companion-trace-search-wrap {
+    max-width: none;
+    flex-basis: 0;
+  }
+  .companion-turn-thread .col.companion-turn-col {
+    padding: 4px 2px 12px;
+  }
+  @media (pointer: coarse) {
+    .companion-turn-bar,
+    .companion-trace-filter-bar,
+    .companion-turn-artifacts-card {
+      --trace-hit: 44px;
+    }
+    .companion-turn-bar .btn.xs,
+    .companion-turn-art-chip {
+      height: var(--trace-hit);
+    }
+  }
+}
+
+/* A single file fits between status and actions. Keep multiple files in
+   their own scrollable strip, with room for the full name and size. */
+@container trace (450px <= width <= 840px) {
+  .companion-turn-summary:has(.companion-turn-art-chip:only-child) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 4px 8px;
+
+    .companion-turn-bar {
+      display: contents;
+    }
+    .companion-turn-inline-meta {
+      grid-column: 1 / -1;
+    }
+    .companion-turn-artifacts-card {
+      grid-area: 1 / 2;
+      min-width: 0;
+    }
+    .companion-turn-art-chip {
+      max-width: min(100%, 280px);
+    }
+  }
+}
+
+@container trace (450px <= width <= 560px) {
+  .companion-turn-art-chip:only-child .num {
+    display: none;
+  }
+}
+
+@container trace (max-width: 340px) {
+  .companion-turn-hero-acts {
+    gap: 0;
+  }
+  .companion-turn-status-pill {
+    padding: 0 6px;
+  }
 }
 
 /* ── 6. Responsive Tiers & Motion Safety ──────────────────────────────────── */

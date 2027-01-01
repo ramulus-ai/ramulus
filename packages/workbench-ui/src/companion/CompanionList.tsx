@@ -20,7 +20,11 @@ import { CompanionAvatar } from "./CompanionAvatar.tsx";
 import { openCompanionCreateWizard } from "./CompanionCreateWizard.tsx";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { useCompanionPhase } from "./companion-ref.ts";
-import { type CompanionDisplayStatus, resolveCompanionDisplayStatus } from "./display-status.ts";
+import {
+  type CompanionDisplayStatus,
+  isBackgroundTurnActive,
+  resolveCompanionDisplayStatus,
+} from "./display-status.ts";
 import { companionTalkKey, openCompanionViewTab } from "./keys.ts";
 import {
   type HostCompanionGroup,
@@ -79,6 +83,10 @@ export function useCompanionStatus(companion: CompanionSummary | null | undefine
   );
   const companionId = companion?.companionId ?? null;
   const phase = useCompanionPhase(companionId);
+  const backgroundActive = useCompanionSlice(
+    companionId,
+    (s) => !!companionId && !!s.companionTurns?.[companionId]?.some(isBackgroundTurnActive),
+  );
   const quiet = useCompanionSlice(companionId, (s) =>
     companionId ? Boolean(s.companionConfigs?.[companionId]?.quiet) : false,
   );
@@ -86,7 +94,7 @@ export function useCompanionStatus(companion: CompanionSummary | null | undefine
     companionId ? (s.companionPermissions?.[companionId]?.length ?? 0) : 0,
   );
   const hostState = companion ? { connection, silentReconnectGrace } : undefined;
-  return resolveCompanionDisplayStatus(companion, { ...hostState, phase, quiet, pendingPermissions });
+  return resolveCompanionDisplayStatus(companion, { ...hostState, phase, quiet, pendingPermissions, backgroundActive });
 }
 
 function formatCompactActivityTime(ts: number | null | undefined, locale: string, t: ReturnType<typeof useT>): string {

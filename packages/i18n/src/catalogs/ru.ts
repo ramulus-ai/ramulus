@@ -11285,6 +11285,7 @@ export const ru: Record<keyof typeof zhCN, string> = {
   "companion.session.resetDone": "Нативная сессия сброшена — следующий шаг начнётся с чистого листа",
   "companion.session.resumable": "Возобновляемая",
   "companion.session.title": "Непрерывность сессии",
+  "companion.stream.selectText": "Выделить текст",
   "companion.stream.copySelection": "Копировать выделенное",
   "companion.stream.editInComposer": "Редактировать в поле ввода",
   "companion.stream.jumpNewCount":

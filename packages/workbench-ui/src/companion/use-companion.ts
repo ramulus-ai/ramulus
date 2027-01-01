@@ -1428,22 +1428,33 @@ export function useCompanionDelegations(companionId: string | null | undefined, 
   const [targetState, setTargetState] = useState<"loading" | "ready" | "error">("loading");
   const targetRequest = useRef(0);
 
+  const [readError, setReadError] = useState<{ id: string; message: string } | null>(null);
+  const readRequest = useRef(0);
+  const t = useT();
   const loadDelegations = useCallback(
     async (manual: boolean) => {
       if (!companionId) return [];
-      const cached = hostStore.getState().companionDelegations?.[companionId];
-      return (
-        (await runDedupedLoad(
+      const request = ++readRequest.current;
+      setReadError(null);
+      try {
+        const cached = hostStore.getState().companionDelegations?.[companionId];
+        const result = await runDedupedLoad(
           hostStore,
           `delegations:${companionId}`,
           !manual && cached ? COMPANION_DELEGATIONS_TTL_MS : 0,
-          async () => hostStore.loadCompanionDelegations?.(companionId),
-        )) ??
-        cached ??
-        []
-      );
+          async () => {
+            if (!hostStore.loadCompanionDelegations || !hostStore.client.companion)
+              throw new Error(t("err.hostDisconnected"));
+            return hostStore.loadCompanionDelegations(companionId);
+          },
+        );
+        if (result) return result;
+      } catch (err) {
+        if (request === readRequest.current) setReadError({ id: companionId, message: formatUserError(err, t) });
+      }
+      return hostStore.getState().companionDelegations?.[companionId] ?? [];
     },
-    [hostStore, companionId],
+    [hostStore, companionId, t],
   );
   const refresh = useCallback(() => loadDelegations(true), [loadDelegations]);
 
@@ -1468,7 +1479,7 @@ export function useCompanionDelegations(companionId: string | null | undefined, 
 
   useEffect(() => {
     if (!companionId || tabHidden || chooseTarget) return;
-    void loadDelegations(false).catch(() => {});
+    void loadDelegations(false);
   }, [chooseTarget, companionId, loadDelegations, tabHidden]);
 
   const hasRemoteDelegation = delegations.some((d) => d.transportMode !== "local");
@@ -1526,6 +1537,8 @@ export function useCompanionDelegations(companionId: string | null | undefined, 
 
   return {
     delegations,
+    hasData: delegations !== EMPTY_DELEGATIONS,
+    error: readError?.id === companionId ? readError?.message : null,
     targets,
     targetState,
     refresh,

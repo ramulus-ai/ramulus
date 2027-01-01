@@ -534,12 +534,12 @@
   padding: 0 4px 2px;
 }
 
-.companion-turns-card {
+:is(.companion-turns-card, .companion-delegations-card) {
   gap: 2px;
   border-top: 1px solid var(--hairline);
 }
 
-.companion-turns-card .companion-panel-card-head {
+:is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-head {
   flex-wrap: wrap;
   min-height: var(--row-sidebar);
   padding: 4px;
@@ -1754,7 +1754,7 @@ button.companion-worker-ref:focus-visible {
   .companion-ws-branch-btn,
   .companion-orow,
   .companion-sec-head,
-  .companion-turns-card .companion-panel-card-link,
+  :is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-link,
   .companion-ws-row,
   .companion-ws-agent-row,
   .companion-watch-row {
@@ -1767,7 +1767,7 @@ button.companion-worker-ref:focus-visible {
 :root[data-pointer="coarse"] .companion-ws-branch-btn,
 :root[data-pointer="coarse"] .companion-orow,
 :root[data-pointer="coarse"] .companion-sec-head,
-:root[data-pointer="coarse"] .companion-turns-card .companion-panel-card-link,
+:root[data-pointer="coarse"] :is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-link,
 :root[data-pointer="coarse"] .companion-ws-row,
 :root[data-pointer="coarse"] .companion-ws-agent-row,
 :root[data-pointer="coarse"] .companion-watch-row {
