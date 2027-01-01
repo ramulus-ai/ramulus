@@ -2,6 +2,24 @@
 
 [简体中文](README.zh-CN.md)
 
+Send the reviewed commit and current cone paths in `worktree.sparse.add.review`. This request and `worktree.deps.install` with `onlyIfMissing: true` use `/api/commands/worktree-expand`. A 404 stops the operation with `sparse_checkout_unavailable`. Preserve the original command ID and payload for receipt recovery. Unreviewed CLI additions and ordinary installs keep their existing route.
+
+`workspaceSparseFile` checks one repository-relative file on its owning Host. File additions use `/api/commands/worktree-expand-file` so older Hosts cannot discard the file check. A 404 ends the request without retrying a directory expansion.
+
+Use `workspaceSparseChoices` to list committed package paths and root directories for the selected ref. Pass the returned commit to the preview and as `expectedSparseCommit` on scoped creation. Use `workspaceSparsePlan` to preview tracked directories or committed package dependencies and `workspaceSparseCheckout` to inspect a checkout. The Host directory routes both reads by Workspace. Explicit sparse creation without a base refresh uses a dedicated command URL with the usual command ID and receipt. An older Host's 404 yields `sparse_checkout_unavailable`. The SDK never retries as a full checkout. Ordinary commands retain their original URL.
+
+A `worktree.create` request with `refreshBase: true` uses `/api/commands/worktree-refresh`, including when it carries a sparse selection. This route uses the same command ID and receipt. A 404 becomes `worktree_refresh_unavailable` and stops the request so an older Host cannot silently create from an outdated ref.
+
+`worktreeDependencies(workspaceId, packages)` reads the current checkout and returns link counts and issues. Route the workspace through the same Host directory as `workspaceSparsePlan`. The optional install recipe identifies the lockfile blob and the filtered pnpm command. Never infer store availability from the lockfile alone.
+
+Pass `workspaceId`, `packages` and the checked `commit` to `worktree.deps.prepare`. The SDK uses `POST /api/commands` with the long operation timeout. The SDK never retries it as the operator command `worktree.deps.install`, even on older Hosts. If the outcome is uncertain, recover the original receipt by command ID and payload.
+
+Match the receipt to the Workspace and commit. For `review_required`, inspect the reason. For `prepared` or `reused`, read `worktreeDependencies` again at the same commit. Local link status alone cannot verify that a package builds or runs.
+
+When present, `worktreeDependencies(...).paths` includes the committed package closure. With older Hosts, request `workspaceSparsePlan` at the checked commit if needed. Always read back the affected file or scope after a guarded addition, including when a receipt was recovered.
+
+For a directory-only plan pass `{ packages: [], paths: ["src/api"] }`. Clients with resilient decoders that predate the `sparse` operation kind may skip these operation records and advance the event cursor with a diagnostic. Use an updated client to inspect or reconcile sparse operations.
+
 Node Peer Hosts supply `RouteFetch.nativeDirect` to run the same candidate exchange, Host verification, retry and selection logic as browsers. The adapter owns its ICE implementation and supplies the authenticated Relay identity for the channel binding. Local candidates can still arrive after the remote gathering phase ends. A verified UDP fallback allows one early retry per minute if ICE checks are still stuck after at least 3.2 seconds. A connected ICE pair keeps its normal negotiation deadline. An unanswered mux echo can advance the standby read for a pending non-streaming GET or HEAD. The SDK keeps the metering state of each verified channel separate.
 
 An application Direct channel must first pass signed Host identity, running instance and device authorization checks. With mux echo support, the SDK measures one echo after 100 ms. If the initial signed request alone misses the speed limit, one more echo 100 ms later can confirm the channel. Both echoes must meet the limit and supply the initial RTT and jitter in this case. A faster standby that takes over while a write is pending tightens the limit. The SDK retains the original two signed checks when mux echo support is absent. UDP Peer Relay still requires three successful paired echoes.

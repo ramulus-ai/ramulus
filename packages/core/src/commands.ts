@@ -61,7 +61,15 @@ import {
   SpecTemplate,
   SpecVerifyOutcome,
 } from "./spec.ts";
-import { WorkspaceCreateMode, WorktreeCarryChangesMode, WorktreeInlineCreateSpec } from "./worktree.ts";
+import {
+  SparseSelection,
+  WorkspaceCreateMode,
+  WorktreeCarryChangesMode,
+  WorktreeInlineCreateSpec,
+  WorktreeSparseCheckoutMode,
+  WorktreeSparseFilePath,
+  WorktreeSparsePath,
+} from "./worktree.ts";
 
 export const AssignmentDagNodeInput = z
   .object({
@@ -224,6 +232,8 @@ export const Command = z
       branch: z.string().trim().min(1).max(200),
       createBranch: z.boolean().default(true),
       baseRef: z.string().trim().min(1).max(200).nullable().default(null),
+      /** Fetch only the selected origin branch and create at the resolved commit. */
+      refreshBase: z.boolean().optional(),
       path: z.string().trim().min(1).max(4096).nullable().default(null),
       name: z.string().trim().min(1).max(120).nullable().default(null),
       projectId: Id.nullable().default(null),
@@ -232,6 +242,11 @@ export const Command = z
       carryChanges: WorktreeCarryChangesMode.default("none").optional(),
       includeUntracked: z.boolean().default(true).optional(),
       runBootstrap: z.boolean().default(true).optional(),
+      expectedSparseCommit: z
+        .string()
+        .regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/)
+        .optional(),
+      ...SparseSelection,
     }),
     cmd("worktree.transfer", {
       sourceAgentId: Id,
@@ -245,6 +260,41 @@ export const Command = z
       title: z.string().trim().min(1).max(160).nullable().optional(),
       summary: z.string().trim().max(8_000).nullable().optional(),
       initialPrompt: z.string().trim().max(32_000).nullable().optional(),
+    }),
+    cmd("worktree.sparse.set", {
+      workspaceId: Id,
+      mode: WorktreeSparseCheckoutMode.default("sparse"),
+      paths: z.array(WorktreeSparsePath).max(128).default([]),
+    }),
+    cmd("worktree.sparse.add", {
+      workspaceId: Id,
+      paths: z.array(WorktreeSparsePath).max(128),
+      sparsePackages: SparseSelection.sparsePackages,
+      /** A reviewed expansion must still start at this HEAD and cone. */
+      review: z
+        .object({
+          commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+          currentPaths: z.array(WorktreeSparsePath).max(128),
+          /** With a file, send empty paths. The Host verifies and derives its parent. */
+          file: WorktreeSparseFilePath.optional(),
+        })
+        .optional(),
+    }),
+    // A distinct command keeps older Hosts from silently treating a cache-only
+    // request as an unrestricted operator install.
+    cmd("worktree.deps.prepare", {
+      workspaceId: Id,
+      packages: z.array(WorktreeSparsePath).min(1).max(128),
+      commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+    }),
+    cmd("worktree.deps.install", {
+      workspaceId: Id,
+      /** Skip a repair if a concurrent install already supplied the links. */
+      onlyIfMissing: z.boolean().optional(),
+      packages: z.array(WorktreeSparsePath).min(1).max(128),
+      commit: z.string().regex(/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/),
+      offline: z.boolean(),
+      ignoreScripts: z.boolean(),
     }),
     cmd("worktree.bootstrap.trust", {
       workspaceId: Id,

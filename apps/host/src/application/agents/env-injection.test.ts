@@ -336,6 +336,8 @@ describe("Guidance-First Environment Injection & Minimal Hard-Redline Intercepti
     expect(adoption).not.toBeNull();
     expect(adoption?.guidanceScenario).toBe("default");
     expect(adoption?.l0Bootstrap).toContain("Host Studio Host");
+    expect(adoption?.l0Bootstrap).toContain("worktree create --from-default");
+    expect(adoption?.l0Bootstrap).toContain("worktree ensure");
     expect(adoption?.l0Bootstrap).toContain("Workspace demo-repo");
     expect(adoption?.l0Bootstrap).toContain("Git main (+1 sibling worktree)");
     expect(adoption?.l0Bootstrap).toContain("1 active spec");
@@ -481,6 +483,8 @@ describe("Guidance-First Environment Injection & Minimal Hard-Redline Intercepti
     const roAdoption = host.repo.libraryAdoption(roId);
     expect(roAdoption?.guidanceScenario).toBe("default");
     expect(roAdoption?.l0Bootstrap).toContain("Read-only role:");
+    expect(roAdoption?.l0Bootstrap).toContain("sparse inspect");
+    expect(roAdoption?.l0Bootstrap).not.toContain("worktree ensure");
     const roToken = host.agentAccess.issueSessionToken(roId)!;
     const roHeaders = { Authorization: `Ramulus-Agent ${roToken}`, "Content-Type": "application/json" };
 

@@ -2,6 +2,22 @@
 
 [English](README.md)
 
+工作台和 CLI 通过 `defaultWorktreeBaseRef` 与 `shouldRefreshWorktreeBase` 共用仓库默认分支及远端刷新规则。可选的 `WorktreeDependencyCheck.paths` 返回当前提交中的目标包和依赖目录，便于调用方比较现有范围，避免重复扫描清单。
+
+从 `origin/<分支>` 创建新分支时，`worktree.create` 可传入 `refreshBase: true`。Host 先拉取该分支，再核对 `expectedSparseCommit`。使用本地版本、已有分支或固定提交时省略该字段。
+
+`worktree.sparse.add` 可传入包含 `commit` 和 `currentPaths` 的 `review`。`additionalSparsePaths` 会去掉已有范围覆盖的目录和嵌套子目录。
+
+`WorktreeSparseFile` 描述当前提交中的单个文件。只有 `excluded` 状态包含建议目录 `directory` 和原范围 `currentPaths`。指定 `review.file` 时传入空 `paths` 数组并省略包列表。Host 推导上级目录，确认文件已落盘后返回 `checkedFile`。
+
+`WorktreeSparseChoices` 描述提交、可选包和顶层目录。`worktree.create` 可选填 `expectedSparseCommit`，此时必须同时指定检出范围。`WorktreeDependencyPlan` 是稀疏检出计划的可选字段。`WorktreeDependencyCheck` 区分缺少链接、链接已核对、无需本地链接和输入被阻止。这些状态无法验证第三方依赖或测试结果。
+
+`worktree.deps.prepare` 接收 `workspaceId`、包含 1 至 128 项的 `packages` 和完整提交哈希 `commit`。Host 固定使用 pnpm 离线模式，冻结锁文件并禁用脚本。独立的命令类型可防止旧版 Host 将准备请求当成常规安装。
+
+只有操作员可以调用 `worktree.deps.install`，并指定 `offline` 和 `ignoreScripts`。传入 `onlyIfMissing` 后，链接齐全时可返回 `links_verified`，无需启动终端。托管安装终端的 `TerminalInfo.purpose` 为 `worktree-deps`，重命名后仍保留。
+
+直接创建和内联创建 Worktree 都可选填 `sparsePackages` 和 `sparsePaths`。`WorktreeSparsePlan` 描述提交、目标包、本地依赖和合并后的目录。`WorktreeSparseCheckout` 描述实际检出范围。操作可携带请求的提交或原有范围以便恢复。读取外部配置的目录时不会按写入上限截断。远端检出确认成功后会记录 `Assignment.remoteWorktreeSourceWorkspaceId`，方便重试派发时重新检查源工作区的授权。
+
 工作区文件流式写入磁盘时，下载上限为 4 GiB。通过桌面端 IPC 一次性传输整个文件时，缓冲上限为 100 MiB。各格式的预览上限保持不变。
 
 `Routes.genuiAssetDownloadTicket` 通过 GenUI 卡片和资源键定位音视频原件，沿用工作区文件的下载上限和票据结构。

@@ -9,6 +9,86 @@ const clientFor = (fetch: typeof globalThis.fetch) => createHostClient({ baseUrl
 
 afterEach(() => vi.unstubAllGlobals());
 
+it("never drops the base refresh requirement on an older Host", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response("not found", { status: 404 }));
+  const client = clientFor(fetch);
+  await expect(
+    client.command("worktree.create", {
+      sourceWorkspaceId: "w-1",
+      branch: "topic",
+      createBranch: true,
+      baseRef: "origin/main",
+      refreshBase: true,
+      path: null,
+      name: null,
+      projectId: null,
+      grantToCaller: true,
+      sparsePaths: ["apps/web"],
+    }),
+  ).rejects.toMatchObject({ code: "worktree_refresh_unavailable", status: 404 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-refresh");
+});
+
+it("never drops a reviewed expansion on an older Host", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response("not found", { status: 404 }))
+    .mockResolvedValueOnce(Response.json(receipt));
+  const client = clientFor(fetch);
+  const add = { workspaceId: "w-1", paths: ["scripts"] };
+  await expect(
+    client.command("worktree.sparse.add", {
+      ...add,
+      review: { commit: "a".repeat(40), currentPaths: ["packages/web"] },
+    }),
+  ).rejects.toMatchObject({ code: "sparse_checkout_unavailable", status: 404 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-expand");
+  await expect(client.command("worktree.sparse.add", add, receipt.commandId)).resolves.toEqual(receipt);
+  expect(String(fetch.mock.calls[1]?.[0])).toBe("http://host/api/commands");
+});
+
+it("keeps a file review separate from directory expansion on an older Host", async () => {
+  const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(new Response("not found", { status: 404 }));
+  const client = clientFor(fetch);
+  await expect(
+    client.command("worktree.sparse.add", {
+      workspaceId: "w-1",
+      paths: [],
+      review: { commit: "a".repeat(40), currentPaths: ["apps/web"], file: "assets/logo.svg" },
+    }),
+  ).rejects.toMatchObject({ code: "sparse_checkout_unavailable", status: 404 });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-expand-file");
+});
+
+it("never retries sparse creation as a full checkout on an older Host", async () => {
+  const fetch = vi
+    .fn<typeof globalThis.fetch>()
+    .mockResolvedValueOnce(new Response("not found", { status: 404 }))
+    .mockResolvedValueOnce(Response.json(receipt));
+  const client = clientFor(fetch);
+  const create = {
+    sourceWorkspaceId: "w-1",
+    branch: "topic",
+    createBranch: true,
+    baseRef: null,
+    path: null,
+    name: null,
+    projectId: null,
+    grantToCaller: true,
+  };
+  await expect(client.command("worktree.create", { ...create, sparsePackages: ["@test/web"] })).rejects.toMatchObject({
+    code: "sparse_checkout_unavailable",
+    status: 404,
+  });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0]?.[0])).toBe("http://host/api/commands/worktree-sparse");
+  await expect(client.command("worktree.create", create, receipt.commandId)).resolves.toEqual(receipt);
+  expect(String(fetch.mock.calls[1]?.[0])).toBe("http://host/api/commands");
+});
+
 it("requests only the first playback part before a seek and pins the file version and consent", async () => {
   const fetch = vi
     .fn<typeof globalThis.fetch>()

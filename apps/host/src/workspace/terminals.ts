@@ -40,6 +40,14 @@ const PTY_CLOSE_KILL_GRACE_MS = 1_500;
 
 export class TerminalUnavailableError extends Error {}
 
+export class TerminalSpawnUnknownError extends Error {
+  readonly terminalId: string;
+  constructor(terminalId: string) {
+    super("The terminal launch could not be confirmed");
+    this.terminalId = terminalId;
+  }
+}
+
 export function terminalShell(env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
   if (env.SHELL) return env.SHELL;
   if (platform === "win32") return "powershell.exe";
@@ -133,6 +141,7 @@ export type TerminalChangeEvent =
 export interface TerminalCreateOptions {
   cols: number;
   rows: number;
+  purpose?: TerminalInfo["purpose"];
   name?: string | null | undefined;
   customTitle?: string | null | undefined;
   command?: string | null | undefined;
@@ -785,6 +794,7 @@ export class Terminals {
     const initialInfo: TerminalInfo = {
       id,
       workspaceId,
+      ...(options.purpose ? { purpose: options.purpose } : {}),
       title: "shell",
       customTitle: normalizeCustomTitle(options.customTitle),
       oscTitle: null,
@@ -847,17 +857,31 @@ export class Terminals {
         try {
           await client.ensureConnected();
           term.heldByHolder = true;
-          const snapshot = await client.spawn({
-            info: initialInfo,
-            cwd,
-            cols: options.cols,
-            rows: options.rows,
-            shell,
-            args,
-            env,
-            command: options.command ?? null,
-            activityToken: term.activityToken,
-          });
+          const snapshot = await client
+            .spawn({
+              info: initialInfo,
+              cwd,
+              cols: options.cols,
+              rows: options.rows,
+              shell,
+              args,
+              env,
+              command: options.command ?? null,
+              activityToken: term.activityToken,
+            })
+            .catch(async (error: unknown) => {
+              if (
+                options.purpose !== "worktree-deps" ||
+                (error instanceof Error && error.message === "Too many open terminals")
+              )
+                throw error;
+              // A lost RPC reply does not mean the installer failed to start.
+              // Look up this terminal only. Never replay its scripts locally.
+              const observed = await client.list().catch(() => []);
+              const original = observed.find((item) => item.info.id === id);
+              if (!original) throw new TerminalSpawnUnknownError(id);
+              return original;
+            });
           term.holderPid = snapshot.pid;
           // Preserve exit state if an immediate exit event arrived in-flight while awaiting spawn RPC.
           if (term.info.running) {
@@ -869,6 +893,7 @@ export class Terminals {
           this.holderFallbackReason = null;
           spawnedViaHolder = true;
         } catch (err) {
+          if (err instanceof TerminalSpawnUnknownError) throw err;
           term.heldByHolder = false;
           const reason = err instanceof Error ? err.message : String(err);
           if (reason === "Too many open terminals") {

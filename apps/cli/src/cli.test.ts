@@ -16,7 +16,7 @@ import { createCliRegistry, runCli } from "./cli.ts";
 import { maybeRunAuthVaultOrSoftwareCommand } from "./commands/auth-vault-software.ts";
 import { parseHistorySessionTarget } from "./commands/history.ts";
 import { flagBool, flagStr, parseArgv } from "./framework/args.ts";
-import { EXIT_AUTH, EXIT_NOT_FOUND, EXIT_OK, EXIT_USAGE } from "./framework/envelope.ts";
+import { EXIT_AUTH, EXIT_NOT_FOUND, EXIT_OK, EXIT_UNKNOWN, EXIT_USAGE } from "./framework/envelope.ts";
 import { CommandRegistry } from "./framework/registry.ts";
 
 const tempDirs: string[] = [];
@@ -408,6 +408,403 @@ async function startMockComputerHost(
   cleanups.push(close);
   return { baseUrl: `http://127.0.0.1:${port}`, home, close };
 }
+
+describe("Agent Worktree automation", () => {
+  const commit = "a".repeat(40);
+  const file = "fixtures/data/one.json";
+  const selected = ["apps/web"];
+  const create = (handler: Parameters<typeof startMockComputerHost>[0]) =>
+    startMockComputerHost(handler).then(
+      ({ baseUrl }) =>
+        (...args: string[]) =>
+          runCli(["worktree", ...args, "--json"], {
+            RAMULUS_HOST_URL: baseUrl,
+            RAMULUS_HOST_ID: "host-test-1",
+            RAMULUS_AGENT_ID: "a-1",
+            RAMULUS_AGENT_TOKEN: "a".repeat(48),
+            RAMULUS_WORKSPACE_ID: "w-1",
+          }),
+    );
+  const accepted = (body: unknown, result: Record<string, string>) => ({
+    body: { commandId: (body as { commandId: string }).commandId, status: "accepted", error: null, at: 10, result },
+  });
+
+  it("uses the selected workspace default, refreshes only origin, and preserves legacy creation", async () => {
+    const requests: string[] = [];
+    const writes: unknown[] = [];
+    let origin = true;
+    let offline = false;
+    const run = await create((_req, path, _query, body) => {
+      requests.push(path);
+      if (path === "/api/workspaces/w-2/git/branches") {
+        if (offline) return { status: 403 };
+        return {
+          body: {
+            current: "feature",
+            defaultBranch: "trunk",
+            local: [{ name: "trunk" }],
+            remote: origin ? [{ name: "origin/trunk", isRemote: true }] : [],
+          },
+        };
+      }
+      writes.push(body);
+      return accepted(body, { workspaceId: "w-3", branch: "child", path: "/some/repo" });
+    });
+    const fromDefault = ["create", "child", "--workspace", "w-2", "--from-default", "--no-bootstrap"];
+    expect((await run(...fromDefault, "--sparse-package", "web")).exitCode).toBe(EXIT_OK);
+    expect(requests).toEqual(["/api/workspaces/w-2/git/branches", "/api/commands/worktree-refresh"]);
+    expect(writes[0]).toMatchObject({
+      type: "worktree.create",
+      sourceWorkspaceId: "w-2",
+      baseRef: "origin/trunk",
+      refreshBase: true,
+      runBootstrap: false,
+      sparsePackages: ["web"],
+      carryChanges: "none",
+    });
+    origin = false;
+    expect((await run(...fromDefault)).exitCode).toBe(EXIT_OK);
+    expect(writes[1]).toMatchObject({ baseRef: "trunk" });
+    expect(writes[1]).not.toHaveProperty("refreshBase");
+    offline = true;
+    expect((await run(...fromDefault)).exitCode).not.toBe(EXIT_OK);
+    expect(writes).toHaveLength(2);
+    requests.length = 0;
+    expect((await run("create", "child")).exitCode).toBe(EXIT_OK);
+    expect(writes[2]).toMatchObject({ sourceWorkspaceId: "w-1", baseRef: null });
+    expect(writes[2]).not.toHaveProperty("refreshBase");
+    expect(requests).toEqual(["/api/commands"]);
+  });
+
+  it("checks a missing file in place once, preserves v2 evidence and makes repeat runs read-only", async () => {
+    const writes: unknown[] = [];
+    const reads: string[] = [];
+    const run = await create((_req, path, query, body) => {
+      if (path === "/api/workspaces/w-1/sparse-file") {
+        reads.push(query.get("file")!);
+        return {
+          body: {
+            file,
+            commit,
+            status: writes.length ? "present" : "excluded",
+            currentPaths: selected,
+            directory: "fixtures/data",
+          },
+        };
+      }
+      if (path !== "/api/commands/worktree-expand-file") return { status: 404 };
+      writes.push(body);
+      return accepted(body, { workspaceId: "w-1", sparseMode: "sparse", checkedFile: file });
+    });
+    const result = await run("ensure", "--file", file, "--output-version", "2");
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      ok: true,
+      viewVersion: 2,
+      receipt: { status: "accepted" },
+      data: { workspaceId: "w-1", commit, file, status: "present", addedPaths: ["fixtures/data"] },
+    });
+    expect(writes).toEqual([
+      expect.objectContaining({
+        type: "worktree.sparse.add",
+        workspaceId: "w-1",
+        paths: [],
+        review: { file, commit, currentPaths: selected },
+      }),
+    ]);
+    const again = await run("ensure", "--file", file);
+    expect(JSON.parse(again.stdout).data).toMatchObject({ status: "present", addedPaths: [] });
+    expect(reads).toEqual([file, file, file]);
+    expect(writes).toHaveLength(1);
+  });
+
+  it("leaves deleted, unknown, unsafe and unsupported files alone and rejects a substituted path", async () => {
+    let state = "local_change";
+    const writes: unknown[] = [];
+    const run = await create((_req, path, _query, body) => {
+      if (body) writes.push(body);
+      if (path !== "/api/workspaces/w-2/sparse-file") return { status: 404 };
+      return { body: { file, commit, status: state, directory: "other", currentPaths: selected } };
+    });
+    for (state of ["local_change", "untracked", "unsafe", "unsupported"]) {
+      const result = await run("ensure", "w-2", "--file", file);
+      expect(JSON.parse(result.stdout).data).toMatchObject({ workspaceId: "w-2", status: state, addedPaths: [] });
+    }
+    state = "excluded";
+    for (const input of [file, "fixtures/data/two.json"]) {
+      const result = await run("ensure", "w-2", "--file", input);
+      expect(JSON.parse(result.stdout).error.code).toBe("invalid_sparse_path");
+    }
+    expect(writes).toEqual([]);
+  });
+
+  it.each(["stale", "unknown", "read_failed", "wrong_receipt", "changed_commit"])(
+    "never replays a file write after %s",
+    async (reason) => {
+      let writes = 0;
+      const run = await create((_req, path, _query, body) => {
+        if (path.endsWith("/sparse-file")) {
+          if (!writes)
+            return { body: { file, commit, status: "excluded", currentPaths: selected, directory: "fixtures/data" } };
+          if (reason === "read_failed") return { status: 403 };
+          return { body: { file, commit: "b".repeat(40), status: "present" } };
+        }
+        writes++;
+        if (reason === "stale" || reason === "unknown")
+          return {
+            body: {
+              commandId: "c-check",
+              status: "rejected",
+              at: 10,
+              result: null,
+              error: { code: reason === "stale" ? "sparse_ref_changed" : "outcome_unknown", message: "check state" },
+            },
+          };
+        return accepted(body, {
+          workspaceId: "w-1",
+          sparseMode: "sparse",
+          checkedFile: reason === "wrong_receipt" ? "wrong" : file,
+        });
+      });
+      const res = await run("ensure", "--file", file, "--command-id", "c-check");
+      const err = JSON.parse(res.stdout).error;
+      expect(err.commandId).toBe("c-check");
+      if (reason === "unknown") expect(res.exitCode).toBe(EXIT_UNKNOWN);
+      else if (reason === "stale") expect(err.code).toBe("sparse_ref_changed");
+      else
+        expect(err).toMatchObject({
+          code: "worktree_verification_incomplete",
+          detail: { receipt: { status: "accepted", commandId: "c-check" } },
+        });
+      expect(writes).toBe(1);
+    },
+  );
+
+  it("adds only missing package roots, checks the live scope and reports missing links without installing", async () => {
+    const writes: unknown[] = [];
+    const paths = ["apps/web", "lib/utils", "lib/utils/sub"];
+    let scope = selected;
+    const run = await create((_req, path, query, body) => {
+      if (path.endsWith("/sparse-checkout")) return { body: { mode: "sparse", paths: scope, coneMode: true } };
+      if (path.endsWith("/worktree-dependencies")) {
+        const missing = scope === selected;
+        return {
+          body: {
+            commit,
+            paths,
+            targets: query.getAll("package"),
+            status: missing ? "blocked" : "missing_links",
+            checkedLinks: missing ? 0 : 1,
+            issues: [
+              missing
+                ? { kind: "missing_input", path: "lib" }
+                : { kind: "missing_link", path: "apps/web/node_modules/utils" },
+            ],
+          },
+        };
+      }
+      writes.push(body);
+      if (path !== "/api/commands/worktree-expand") return { status: 404 };
+      if (writes.length === 1) scope = [...selected, "lib/utils"];
+      return accepted(body, { workspaceId: "w-1", sparseMode: "sparse" });
+    });
+    const args = ["ensure", "--package", "apps/web", "--command-id", "c-package"];
+    const result = await run(...args);
+    expect(JSON.parse(result.stdout).data).toMatchObject({ status: "missing_links", addedPaths: ["lib/utils"] });
+    expect(writes).toEqual([
+      expect.objectContaining({
+        type: "worktree.sparse.add",
+        paths: [],
+        sparsePackages: ["apps/web"],
+        review: { commit, currentPaths: selected },
+      }),
+    ]);
+    expect(JSON.parse((await run(...args)).stdout).data.addedPaths).toEqual([]);
+    expect(writes).toHaveLength(1);
+    scope = selected;
+    const replay = await run(...args);
+    expect(JSON.parse(replay.stdout).error).toMatchObject({
+      code: "worktree_verification_incomplete",
+      commandId: "c-package",
+    });
+    expect(writes).toHaveLength(2);
+  });
+
+  it.each(["prepared", "repaired", "reused", "review_required"])(
+    "pins a single automatic preparation and reports %s",
+    async (status) => {
+      const writes: unknown[] = [];
+      let reads = 0;
+      const run = await create((_req, path, query, body) => {
+        if (path.endsWith("/worktree-dependencies")) {
+          reads++;
+          expect(query.getAll("package")).toEqual(["web"]);
+          return { body: { commit, targets: selected, status: "no_local_links", checkedLinks: 0, issues: [] } };
+        }
+        writes.push(body);
+        return accepted(body, {
+          workspaceId: "w-1",
+          commit,
+          status: status === "repaired" ? "prepared" : status,
+          ...(status === "repaired" ? { repairedLinks: "2" } : {}),
+          ...(status === "review_required" ? { reason: "cache_miss" } : {}),
+        });
+      });
+      const result = await run(
+        "deps",
+        "prepare",
+        "--package",
+        "web",
+        "--command-id",
+        "c-auto-test",
+        "--output-version",
+        "2",
+      );
+      expect(result.exitCode).toBe(EXIT_OK);
+      expect(JSON.parse(result.stdout).data).toMatchObject({
+        workspaceId: "w-1",
+        commit,
+        ...(status === "review_required"
+          ? { status, reason: "cache_miss" }
+          : status === "repaired"
+            ? { status: "no_local_links", preparation: "prepared", repairedLinks: 2 }
+            : { status: "no_local_links", preparation: status }),
+      });
+      if (status !== "repaired") expect(JSON.parse(result.stdout).data).not.toHaveProperty("repairedLinks");
+      expect(writes).toEqual([
+        { type: "worktree.deps.prepare", commandId: "c-auto-test", workspaceId: "w-1", packages: ["web"], commit },
+      ]);
+      expect(reads).toBe(status === "review_required" ? 1 : 2);
+    },
+  );
+
+  it.each([
+    "older_host",
+    "stale",
+    "lost",
+    "wrong_checkout",
+    "unexpected_status",
+    "changed_commit",
+    "missing_links",
+    "failed_read",
+  ])("never retries or downgrades automatic preparation on %s", async (failure) => {
+    const writes: unknown[] = [];
+    const run = await create((_req, path, _query, body) => {
+      if (path.endsWith("/worktree-dependencies")) {
+        if (failure === "failed_read") return { status: 403 };
+        return {
+          body: {
+            commit: failure === "changed_commit" ? "b".repeat(40) : commit,
+            targets: selected,
+            status: "missing_links",
+            checkedLinks: 1,
+            issues: [],
+          },
+        };
+      }
+      writes.push(body);
+      if (failure === "older_host") return { status: 404 };
+      if (failure === "stale" || failure === "lost")
+        return {
+          body: {
+            status: "rejected",
+            commandId: "c-auto-test",
+            result: null,
+            at: 10,
+            error: { code: failure === "lost" ? "outcome_unknown" : "dependency_revision_changed", message: "Recheck" },
+          },
+        };
+      return accepted(body, {
+        workspaceId: failure === "wrong_checkout" ? "w-3" : "w-2",
+        commit,
+        status: failure === "unexpected_status" ? "started" : "prepared",
+      });
+    });
+    const args = ["deps", "prepare", "w-2", "--package", "web", "--command-id", "c-auto-test", "--from"];
+    expect((await run(...args, "main")).exitCode).toBe(EXIT_USAGE);
+    const result = await run(...args, commit);
+    expect(result.exitCode).not.toBe(EXIT_OK);
+    const error = JSON.parse(result.stdout).error;
+    if (failure === "stale") expect(error.code).toBe("dependency_revision_changed");
+    else if (failure === "lost") expect(result.exitCode).toBe(EXIT_UNKNOWN);
+    else if (failure !== "older_host")
+      expect(error).toMatchObject({ code: "worktree_verification_incomplete", commandId: "c-auto-test" });
+    expect(writes).toEqual([
+      { type: "worktree.deps.prepare", commandId: "c-auto-test", workspaceId: "w-2", packages: ["web"], commit },
+    ]);
+  });
+
+  it("keeps one-time installs operator-only without sending a pinned request", async () => {
+    const requests: string[] = [];
+    const run = await create((_req, path) => {
+      requests.push(path);
+      return { status: 404 };
+    });
+    const result = await run("deps", "install", "w-1", "--package", "web", "--from", commit);
+    expect(result.exitCode).toBe(EXIT_AUTH);
+    expect(JSON.parse(result.stdout).error.code).toBe("human_only");
+    expect(requests).toEqual([]);
+  });
+
+  it("pins compatibility reads to the checked commit and rejects a changed package before adding", async () => {
+    const refs: string[] = [];
+    const writes: unknown[] = [];
+    let stale = false;
+    const run = await create((_req, path, query, body) => {
+      if (path.endsWith("/sparse-checkout")) return { body: { mode: "sparse", paths: selected, coneMode: true } };
+      if (path.endsWith("/worktree-dependencies"))
+        return { body: { commit, targets: selected, checkedLinks: 0, status: "no_local_links", issues: [] } };
+      if (path.endsWith("/sparse-plan")) {
+        refs.push(query.get("ref")!);
+        const targets = stale ? ["apps/other"] : selected;
+        return { body: { commit, targets, paths: targets, dependencies: [] } };
+      }
+      writes.push(body);
+      return { status: 404 };
+    });
+    const args = ["ensure", "--package", "web"];
+    expect(JSON.parse((await run(...args)).stdout).data).toMatchObject({ status: "no_local_links", addedPaths: [] });
+    stale = true;
+    expect(JSON.parse((await run(...args)).stdout).error.code).toBe("sparse_ref_changed");
+    expect(refs).toEqual([commit, commit]);
+    expect(writes).toEqual([]);
+  });
+
+  it("does not expand full or non-cone checkouts, changed manifests, unsafe inputs or missing lockfiles", async () => {
+    let mode = "full";
+    let coneMode = true;
+    let issue = { kind: "changed_input", path: "apps/web/package.json" };
+    const writes: unknown[] = [];
+    const run = await create((_req, path, _query, body) => {
+      if (path.endsWith("/sparse-checkout")) return { body: { mode, paths: selected, coneMode } };
+      if (path.endsWith("/worktree-dependencies"))
+        return {
+          body: {
+            commit,
+            targets: selected,
+            paths: [...selected, "lib/utils"],
+            status: "blocked",
+            checkedLinks: 0,
+            issues: [issue],
+          },
+        };
+      writes.push(body);
+      return { status: 404 };
+    });
+    const args = ["ensure", "--package", "web"];
+    expect(JSON.parse((await run(...args)).stdout).data.status).toBe("blocked");
+    mode = "sparse";
+    for (issue of [
+      { kind: "changed_input", path: "apps/web/package.json" },
+      { kind: "unsafe_path", path: "lib" },
+      { kind: "missing_input", path: "pnpm-lock.yaml" },
+    ]) {
+      expect(JSON.parse((await run(...args)).stdout).data).toMatchObject({ status: "blocked", addedPaths: [] });
+    }
+    coneMode = false;
+    expect(JSON.parse((await run(...args)).stdout).error.code).toBe("sparse_checkout_non_cone");
+    expect(writes).toEqual([]);
+  });
+});
 
 function makeSampleSession(overrides: Record<string, unknown> = {}) {
   const now = Date.now();
@@ -2171,6 +2568,48 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
           },
         };
       }
+      if (pathname === "/api/workspaces/w-wt1/worktree-dependencies") {
+        return {
+          body: {
+            commit: "a".repeat(40),
+            targets: search.getAll("package"),
+            checkedLinks: 1,
+            status: "missing_links",
+            issues: [{ kind: "missing_link", path: "packages/ui/node_modules/core", expected: "packages/core" }],
+          },
+        };
+      }
+      if (pathname === "/api/workspaces/w-wt1/sparse-file") {
+        return {
+          body: {
+            status: "excluded",
+            commit: "a".repeat(40),
+            file: search.get("file"),
+            directory: "design/assets",
+            currentPaths: ["packages/ui"],
+          },
+        };
+      }
+      if (pathname === "/api/workspaces/w-wt1/sparse-plan") {
+        return {
+          body: {
+            commit: search.get("ref"),
+            targets: search.getAll("package"),
+            dependencies: search.has("package") ? ["packages/core"] : [],
+            paths: search.getAll("path"),
+          },
+        };
+      }
+      if (pathname === "/api/workspaces/w-wt1/sparse-checkout") {
+        return {
+          body: {
+            mode: "sparse",
+            paths: ["packages/ui", "scripts"],
+            coneMode: true,
+            sparseIndex: true,
+          },
+        };
+      }
       if (pathname === "/api/host/fs/scan") {
         const b = body as { path?: string };
         return {
@@ -2199,7 +2638,11 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
           },
         };
       }
-      if (pathname === "/api/commands") {
+      if (
+        pathname === "/api/commands" ||
+        pathname === "/api/commands/worktree-sparse" ||
+        pathname === "/api/commands/worktree-expand-file"
+      ) {
         const b = body as Record<string, unknown>;
         receivedCmds.push(b);
         if (b.type === "workspace.addBatch") {
@@ -2278,6 +2721,10 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
         "move",
         "--prompt",
         "Continue tests",
+        "--sparse-package",
+        "@test/ui",
+        "--sparse-path",
+        "packages/ui",
         "--quiet",
       ],
       env,
@@ -2290,6 +2737,8 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
         carryChanges: "move",
         includeUntracked: true,
         runBootstrap: true,
+        sparsePackages: ["@test/ui"],
+        sparsePaths: ["packages/ui"],
       },
       initialPrompt: "Continue tests",
     });
@@ -2302,9 +2751,15 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
         "w-main",
         "--branch",
         "feat/carry",
+        "--sparse-package",
+        "packages/web",
+        "--sparse-package",
+        "@test/ui",
         "--carry-changes",
         "copy",
         "--no-bootstrap",
+        "--sparse-path",
+        "packages/ui",
         "--json",
       ],
       env,
@@ -2315,6 +2770,8 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       branch: "feat/carry",
       carryChanges: "copy",
       runBootstrap: false,
+      sparsePackages: ["packages/web", "@test/ui"],
+      sparsePaths: ["packages/ui"],
     });
 
     const delNewWt = await runCli(
@@ -2327,8 +2784,14 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
         "codex",
         "--new-worktree",
         "feat/del-wt",
+        "--sparse-package",
+        "@test/job",
+        "--base-ref",
+        "main",
         "--carry-changes",
         "copy",
+        "--sparse-path",
+        "packages/worker",
         "--title",
         "Worker",
         "--objective",
@@ -2343,7 +2806,39 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       createWorktree: {
         sourceWorkspaceId: "w-main",
         branch: "feat/del-wt",
+        baseRef: "main",
+        sparsePackages: ["@test/job"],
         carryChanges: "copy",
+        sparsePaths: ["packages/worker"],
+      },
+    });
+
+    const handoffNewWt = await runCli(
+      [
+        "agent",
+        "handoff",
+        "--workspace",
+        "w-main",
+        "--new-worktree",
+        "feat/handoff-wt",
+        "--sparse-package",
+        "@test/ui",
+        "--sparse-path",
+        "packages/ui",
+        "--summary",
+        "Move work to the UI scope",
+        "--json",
+      ],
+      env,
+    );
+    expect(handoffNewWt.exitCode, handoffNewWt.stderr).toBe(EXIT_OK);
+    expect(receivedCmds.find((c) => c.type === "agent.handoff")).toMatchObject({
+      targetWorkspaceId: "w-main",
+      createWorktree: {
+        sourceWorkspaceId: "w-main",
+        branch: "feat/handoff-wt",
+        sparsePackages: ["@test/ui"],
+        sparsePaths: ["packages/ui"],
       },
     });
 
@@ -2356,6 +2851,124 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
       agentId: "a-main",
       targetWorkspaceId: "w-wt1",
       mode: "context_carry",
+    });
+
+    const preview = await runCli(
+      [
+        "worktree",
+        "sparse",
+        "plan",
+        "w-wt1",
+        "--package",
+        "@test/ui",
+        "--package",
+        "packages/worker",
+        "--path",
+        "tools, scripts",
+        "--from",
+        "release/a",
+        "--json",
+      ],
+      env,
+    );
+    expect(preview.exitCode, preview.stderr).toBe(EXIT_OK);
+    expect(JSON.parse(preview.stdout).data).toEqual({
+      commit: "release/a",
+      targets: ["@test/ui", "packages/worker"],
+      dependencies: ["packages/core"],
+      paths: ["tools, scripts"],
+    });
+    const pathPreview = await runCli(
+      ["worktree", "sparse", "plan", "w-wt1", "--path", "src/api", "--from", "main", "--json"],
+      env,
+    );
+    expect(pathPreview.exitCode, pathPreview.stderr).toBe(EXIT_OK);
+    expect(JSON.parse(pathPreview.stdout).data).toEqual({
+      commit: "main",
+      targets: [],
+      dependencies: [],
+      paths: ["src/api"],
+    });
+    const sparseInspect = await runCli(["worktree", "sparse", "inspect", "w-wt1", "--json"], env);
+    expect(sparseInspect.exitCode, sparseInspect.stderr).toBe(EXIT_OK);
+    const depsCheck = await runCli(["worktree", "deps", "check", "w-wt1", "--package", "@test/ui", "--json"], env);
+    expect(depsCheck.exitCode, depsCheck.stderr).toBe(EXIT_OK);
+    expect(JSON.parse(depsCheck.stdout).data).toMatchObject({ status: "missing_links", targets: ["@test/ui"] });
+    const depsInstall = await runCli(
+      [
+        "worktree",
+        "deps",
+        "install",
+        "w-wt1",
+        "--from",
+        "a".repeat(40),
+        "--package",
+        "@test/ui",
+        "--package",
+        "packages/worker",
+        "--offline",
+        "--ignore-scripts",
+        "--json",
+      ],
+      env,
+    );
+    expect(depsInstall.exitCode, depsInstall.stderr).toBe(EXIT_OK);
+    expect(receivedCmds.find((c) => c.type === "worktree.deps.install")).toMatchObject({
+      workspaceId: "w-wt1",
+      packages: ["@test/ui", "packages/worker"],
+      commit: "a".repeat(40),
+      offline: true,
+      ignoreScripts: true,
+    });
+    expect(JSON.parse(sparseInspect.stdout).data).toMatchObject({ mode: "sparse", paths: ["packages/ui", "scripts"] });
+
+    const sparseAdd = await runCli(
+      [
+        "worktree",
+        "sparse",
+        "add",
+        "w-wt1",
+        "--path",
+        "packages/client",
+        "--path",
+        "scripts",
+        "--package",
+        "@test/ui",
+        "--json",
+      ],
+      env,
+    );
+    expect(sparseAdd.exitCode, sparseAdd.stderr).toBe(EXIT_OK);
+    expect(receivedCmds.find((c) => c.type === "worktree.sparse.add")).toMatchObject({
+      workspaceId: "w-wt1",
+      paths: ["packages/client", "scripts"],
+      sparsePackages: ["@test/ui"],
+    });
+
+    const file = "design/assets/logo #2.svg";
+    const inspectFile = await runCli(["worktree", "sparse", "inspect", "w-wt1", "--file", file, "--json"], env);
+    expect(inspectFile.exitCode, inspectFile.stderr).toBe(EXIT_OK);
+    expect(JSON.parse(inspectFile.stdout).data).toMatchObject({ file, status: "excluded", directory: "design/assets" });
+    const addFile = ["worktree", "sparse", "add", "w-wt1", "--file", file, "--json", "--from"];
+    const count = receivedCmds.length;
+    const staleFile = await runCli([...addFile, "b".repeat(40)], env);
+    expect(JSON.parse(staleFile.stdout).error.code).toBe("sparse_ref_changed");
+    expect(receivedCmds).toHaveLength(count);
+    const expandedFile = await runCli([...addFile, "a".repeat(40)], env);
+    expect(expandedFile.exitCode, expandedFile.stderr).toBe(EXIT_OK);
+    expect(receivedCmds.at(-1)).toMatchObject({
+      type: "worktree.sparse.add",
+      workspaceId: "w-wt1",
+      paths: [],
+      review: { file, commit: "a".repeat(40), currentPaths: ["packages/ui"] },
+    });
+
+    const sparseFull = await runCli(["worktree", "sparse", "set", "w-wt1", "--full", "--json"], env);
+    expect(sparseFull.exitCode, sparseFull.stderr).toBe(EXIT_OK);
+    expect(receivedCmds.find((c) => c.type === "worktree.sparse.set")).toMatchObject({
+      workspaceId: "w-wt1",
+      mode: "full",
+      paths: [],
     });
 
     // Phase 4 CLI commands: workspace scan & workspace add-batch
@@ -2924,6 +3537,42 @@ describe("ramulus computer CLI, Pinned Agent Mode & exit codes", () => {
     expect(seenFutureFlag).toBe("hello");
     expect(seenContentBool).toBe(true);
     expect(seenArgs).toEqual(["my-positional-query"]);
+  });
+
+  it("rejects incomplete or conflicting sparse selections before dispatch", async () => {
+    for (const args of [
+      ["worktree", "create", "topic", "--sparse-path", "app", "--sparse-path"],
+      ["worktree", "create", "topic", "--sparse-package="],
+      ["worktree", "create", "topic", "--from-default", "--from", "main"],
+      ["worktree", "create", "topic", "--from-default", "--base-ref", "main"],
+      ["worktree", "create", "topic", "--from-default", "--existing-branch"],
+      ["worktree", "ensure"],
+      ["worktree", "ensure", "--file", "../escape"],
+      ["worktree", "ensure", "--file", "node_modules/b.js"],
+      ["worktree", "ensure", "--file", "x", "--file", "y"],
+      ["worktree", "ensure", "--package", "web", "--file", "x"],
+      ["worktree", "ensure", "--workspace", "w-1", "--workspace", "w-2", "--package", "web"],
+      ["worktree", "ensure", "w-2", "--workspace", "w-1", "--package", "web"],
+      ["worktree", "transfer", "a-1", "--to-workspace", "w-1", "--sparse-package", "@test/ui"],
+      ["worktree", "transfer", "a-1", "--to-workspace", "w-1", "--new-worktree", "topic"],
+      ["worktree", "sparse", "plan", "w-1"],
+      ["worktree", "deps", "check", "w-1"],
+      ["worktree", "deps", "install", "w-1", "--package", "web", "--from", "HEAD"],
+      ["worktree", "deps", "install", "--package", "web", "--from", "a".repeat(40)],
+      ["worktree", "sparse", "set", "--full", "--path", "app"],
+      ["worktree", "sparse", "add", "--path", "app", "--package"],
+      ["worktree", "sparse", "inspect", "--file", "../outside"],
+      ["worktree", "sparse", "inspect", "--file", "x", "--file", "y"],
+      ["worktree", "sparse", "add", "--file", "lib/test.ts"],
+      ["worktree", "sparse", "add", "--file", "lib/test.ts", "--from", "HEAD"],
+      ["worktree", "sparse", "add", "--path", "lib", "--file", "lib/test.ts", "--from", "a".repeat(40)],
+      ["agent", "delegate", "Work", "--sparse-path", "app"],
+      ["agent", "handoff", "--summary", "Work", "--sparse-path", "app"],
+      ["agent", "handoff", "--summary", "Work", "--target", "a-1", "--new-worktree", "topic"],
+    ]) {
+      const result = await runCli([...args, "--json"], { RAMULUS_WORKSPACE_ID: "w-1", RAMULUS_AGENT_ID: "a-2" });
+      expect(result.exitCode, args.join(" ") + result.stderr).toBe(EXIT_USAGE);
+    }
   });
 
   it("catalog invariant: every registered non-boolean CLI flag parses space-separated values and boolean flags never swallow positionals", async () => {

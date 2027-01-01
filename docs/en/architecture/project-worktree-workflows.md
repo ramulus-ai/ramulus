@@ -164,13 +164,50 @@ Extend `worktree.create` ([packages/core/src/commands.ts](../../../packages/core
 
 ### 5.4 Relaxed & Transparent Worktree Bootstrap
 
-1. **Three-tier discovery** (highest precedence first):
-   - Project/Workspace `worktreeBootstrap` setting (`copyIgnoredFiles`, `symlinkPaths`, `setupCommand`, `autoRun`);
+1. **Four-level discovery** (highest precedence first):
+   - Workspace `worktreeBootstrap` setting (`copyIgnoredFiles`, `symlinkPaths`, `setupCommand`, `autoRun`);
+   - Project `worktreeBootstrap` setting with the same fields;
    - Optional repo-declared `.ramulus/worktree.json` (`copyFiles`, `setup`);
-   - Zero-config heuristic detection (`.env`, `.env.local`, `.env.development.local` in source workspace + common package-manager install commands such as `pnpm install --frozen-lockfile`, `bun install`, `uv sync`).
+   - Zero-config heuristic detection (`.env`, `.env.local`, `.env.development.local` in the source Workspace plus common package-manager install commands such as `pnpm install --frozen-lockfile`, `bun install`, and `uv sync`).
 2. **Smooth Trust & Transparency**:
    - Static ignored-file copying (path-traversal guarded inside source workspace) runs automatically on creation and lists copied files on the `worktree_op` card;
    - `setupCommand`: once an operator trusts a Project/Workspace's bootstrap (recording the script's `sha256` checksum), subsequent creations—whether UI- or Agent-CLI-initiated—auto-run in a managed terminal with live progress/status reflected on the `worktree_op` card, re-confirming only if the script checksum changes.
+3. **Large repositories**
+
+Both Workbench entry points resolve the repository default after branch discovery. Selecting an `origin` branch requests `refreshBase` through `POST /api/commands/worktree-refresh`, including for a scoped checkout. The Host fetches only that branch and pins the commit. A fetch failure or changed reviewed commit stops creation before applying edits. Local revisions and existing branches keep their original behavior.
+
+The default creation flow keeps scope and setup under **Advanced options**. Agent guidance uses existing Git workspace facts at launch. For a bounded independent task, `worktree create --from-default` combines the Workbench base rules with optional package and path selectors. A session in a linked checkout can call `worktree ensure` with one resolved file or a package selection. File checks preserve local deletions. Package checks reuse the committed directories from the dependency read and stop on changed or unsafe inputs. The CLI verifies the resulting file or cone and links at the same commit. A failed verification retains the accepted command ID. `worktree ensure` leaves installation and edit transfer to separate commands.
+
+The CLI accepts repeatable `--sparse-package` and `--sparse-path` on creation and inline creation during transfer, delegation, assignment and handoff. Without a base refresh, the SDK sends scoped creation to `POST /api/commands/worktree-sparse` with the usual command, authorization and receipt handling. This prevents older Hosts from stripping optional fields and checking out the entire repository. Ordinary requests keep the original route.
+
+With only `--path`, `worktree sparse plan` checks tracked directories at the selected revision and skips the manifest scan. With `--package`, it reads committed manifests. A bounded Git batch follows named local packages, workspace aliases and relative directory references across dependency, dev, optional and peer sections. The root manifest is included. This conservative set can include extra packages. Build scripts, workspace exclusions and TypeScript references require review. Use explicit paths for unsupported graphs. Plans are limited to 8,192 candidate manifests and 16 MiB of Git output. Cone writes accept up to 128 directories of 512 characters each.
+
+The Host checks directories before creation, uses `git worktree add --no-checkout`, enables cone mode and the sparse index, then populates the index and files with `git read-tree -mu HEAD`. Rollback preserves existing branches. The package store can be reused while each checkout owns its mutable links and build output. `--no-bootstrap` skips setup and file copying.
+
+An existing cone checkout can expand in place through **Git & Worktree → Expand checkout**. The picker compares committed package paths against the current cone, folding descendants into parents. The Host rechecks the reviewed commit and scope under the destination fence. Drift requires another review. A lost reply uses the original receipt and, when necessary, `worktree.reconcile` plus a fresh scope read. For missing links, **Install dependencies** starts offline preparation. Rechecking an already included package performs no Git write.
+
+`GET /api/workspaces/:id/sparse-file` checks one literal repository-relative file. Direct files in ancestor folders are already in scope. A regular file missing from disk must match the committed mode and object ID in a skipped index entry or a matching collapsed tree. A file review uses `worktree.sparse.add` with `review.file`, `review.commit`, `review.currentPaths` and an empty `paths` array on `/api/commands/worktree-expand-file`. The Host rechecks the index before adding the parent. The receipt confirms the file on disk. After reconciliation the Workbench checks the file again before reporting success.
+
+`worktree sparse inspect` reads Git configuration. `sparse add` extends the scope at HEAD and preserves full checkouts. `sparse set` replaces the list or restores the full tree with `--full`. Shrinks check a fresh Git status including ignored and untracked files. A pending operation reserves the destination. After interruption, `worktree reconcile` checks the checkout identity, index and effective scope. A mismatch with both recorded scopes keeps the operation unresolved.
+
+Carrying edits into a sparse checkout requires every affected path, including both sides of a rename. The Host rejects out-of-scope copies and moves before creating a branch. A move checks the copied patches before reversing them at the source and compares untracked file contents before removal. Review both copies on `sourceCleanupWarning`.
+
+Cross-Host dispatch records the checkout before requesting the Agent. If the checkout response is lost, `assignment.reconcile` looks up the original checkout receipt and records the confirmed Workspace. The launch remains failed until an explicit retry rechecks the grant. An unknown checkout outcome blocks a second creation.
+
+The Host derives a filtered pnpm command from the committed workspace and lockfile. Only selected package directories become filters. `worktree deps check` reads HEAD, materialized manifests, installation inputs and required local links. Each workspace link must point directly to its intended package in this checkout. Registry packages may use a shared store. Changed inputs, unsafe directories or incorrect link targets can block both forms of setup.
+
+Authorized writers can run `worktree deps prepare` on the importing package in a linked Worktree. The CLI pins the current commit unless given `--from <full-commit>`. It sends `worktree.deps.prepare` with the Workspace, package selectors and commit. The Host rechecks access and the checkout under the same lock used for regular installs. Preparation opens no terminal and requires no routine confirmation.
+
+For the selected packages and their required local dependencies, the Host checks direct links, package manifests and matching entries in pnpm’s installed lockfile. It returns `reused` if checks pass without changes and `prepared` after either of these operations passes verification.
+
+- **Fresh install** — If modules are absent, the Host can run filtered pnpm offline with a frozen lockfile and scripts disabled.
+- **Link repair** — With existing modules, the Host can restore missing symlinks for direct workspace and third-party dependencies. Before creating any link, it verifies pnpm 10’s isolated layout, matches installed lockfile entries to the committed ones and checks every candidate path and target on disk. It requires Git to ignore each destination and checks both HEAD and the index for tracked files. The Host checks the checkout directory identity again before writing. An unclear peer variant, an unexpected link or a missing target stops repair. If another writer intervenes, the Host leaves any links already created in place and rechecks on the next request. Repair preserves all files and links and requires no pnpm process, scripts or network access. Only after a successful repair does the CLI report the number of restored links in `data.repairedLinks` with `--json`.
+
+For either success result, the CLI and Workbench match the receipt to the Workspace and commit and recheck local links. Rerun the importing package’s test or build. Preparation cannot guarantee that `.bin` shims, native artifacts or inactive optional dependencies will work.
+
+A cache miss, custom configuration or existing modules that fail verification can yield `review_required` with a reason. The client never switches automatically to a regular install, including when an older Host rejects preparation. The Workbench tries preparation when the user chooses **Install dependencies** or enables it for the first send of a new Agent draft.
+
+Only an operator can request `worktree.deps.install` with install flags after reviewing the command. If a managed terminal starts, check its exit code, then recheck links and run the package test. Neither command changes bootstrap trust. If the outcome is uncertain, recover the original receipt before retrying.
 
 ### 5.5 Draft & Transfer UI Entry Points
 
@@ -183,7 +220,7 @@ Extend `worktree.create` ([packages/core/src/commands.ts](../../../packages/core
 
 ### 6.1 Host-Emitted `worktree_op` Cards & CLI Deduplication
 
-- Extend `WorktreeOperationKind` with `"transfer" | "push" | "pr"` and `ItemOf<"worktree_op">` with optional `targetAgentId`, `prUrl`, `prNumber`, `carryChanges`, `bootstrapStatus`, and `sourceCommandId`;
+- Extend `WorktreeOperationKind` with `"transfer" | "push" | "pr" | "sparse"` and `ItemOf<"worktree_op">` with optional `targetAgentId`, `prUrl`, `prNumber`, `carryChanges`, `bootstrapStatus`, `sparsePaths`, and `sourceCommandId`;
 - Host emits real `kind: "worktree_op"` items into the caller Agent's active turn on every Agent-initiated worktree/push/PR op;
 - [entries.ts](../../../packages/workbench-ui/src/workbench/model/entries.ts) folds duplicate raw `ramulus worktree ...` / `agent delegate` / `assignment apply` `execute` rows into an expandable CLI-detail drawer on the rich card.
 
@@ -295,7 +332,7 @@ Consistent closeout controls across `WorktreeDiffView` header, `ChangesPanel` he
 3. **Enriched `ramulus context --json`**: embed `workspaceSummary` (`name`, `branch`, `isWorktree`, `worktreeDepth`, `originWorkspaceId`, `baseRef`, `projectName`, `siblingWorktreeCount`, `projectWorkspaceCount`, `peersCount`).
 4. **New & Completed Commands**:
    - `ramulus worktree transfer`, `worktree ops [--pending]`, `worktree create --carry-changes none|copy|move [--no-untracked] [--no-bootstrap]`, `worktree diff --mode three-dot|two-dot`, smart default `--from` (`ws.baseRef`) on `worktree sync`, `worktree remove --children block|reparent`;
-   - `ramulus agent delegate --new-worktree <branch> [--host <peerId>] [--from <ref>] [--carry-changes ...] --ref <kind:target> [--fast]`, `agent fork --workspace <targetWsId> [--reason ...]`, `agent create --carried-context-from <agentId> [--preset ...] [--fast]`;
+   - `ramulus agent delegate --new-worktree <branch> [--target-host <peerId>] [--base-ref <ref>] [--carry-changes ...] --ref <kind:target> [--fast]`, `agent fork --workspace <targetWsId> [--reason ...]`, `agent create --carried-context-from <agentId> [--preset ...] [--fast]`;
    - `ramulus workspace scan <rootPath> --json`, `workspace add-batch`;
    - `ramulus git branches|fetch|push|pr create|pr status`.
 

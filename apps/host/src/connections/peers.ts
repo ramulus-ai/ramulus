@@ -135,19 +135,17 @@ function grantAllowsDispatch(grant: DeviceGrant): boolean {
   return grant.capabilities.includes("dispatch");
 }
 
-function grantAllowsDispatchWorkspace(
-  grant: DeviceGrant,
-  workspaceId: string,
-  allowDerivedWorktree?: boolean,
-): boolean {
+function grantAllowsDispatchWorkspace(grant: DeviceGrant, workspaceId: string, sourceWorkspaceId?: string): boolean {
   if (!grant.capabilities.includes("dispatch")) return false;
-  const scopedIds = grant.agentDispatchWorkspaceIds;
-  if (!scopedIds?.length) {
-    return (
-      grant.scope !== "selected_workspaces" || grant.workspaceIds.includes(workspaceId) || Boolean(allowDerivedWorktree)
-    );
-  }
-  return scopedIds.includes(workspaceId) || Boolean(allowDerivedWorktree);
+  const scopedIds = grant.agentDispatchWorkspaceIds?.length
+    ? grant.agentDispatchWorkspaceIds
+    : grant.scope === "selected_workspaces"
+      ? grant.workspaceIds
+      : null;
+  // The destination Host independently verifies the checkout's repository family.
+  return (
+    !scopedIds || scopedIds.includes(workspaceId) || (!!sourceWorkspaceId && scopedIds.includes(sourceWorkspaceId))
+  );
 }
 
 export interface PeerHostManagerOptions {
@@ -915,7 +913,7 @@ export class PeerHostManager {
     commandId: string,
     input: Omit<CommandOf<"agent.create">, "type" | "commandId">,
     shouldDispatch?: () => boolean,
-    options?: { allowDerivedWorktree?: boolean },
+    options?: { sourceWorkspaceId: string | undefined },
   ): Promise<{ receipt: Receipt; dataEpoch: string }> {
     const peer = this.peers.get(peerHostId);
     if (!peer || !peer.enabled) {
@@ -934,7 +932,7 @@ export class PeerHostManager {
         }
         throw new CommandError("peer_unavailable", "Unable to verify the destination Host's current device grant");
       }
-      if (!grantAllowsDispatchWorkspace(grant, input.workspaceId, options?.allowDerivedWorktree)) {
+      if (!grantAllowsDispatchWorkspace(grant, input.workspaceId, options?.sourceWorkspaceId)) {
         throw new CommandError(
           "peer_dispatch_forbidden",
           "Paired Host has no delegation permission for this workspace",
@@ -963,6 +961,7 @@ export class PeerHostManager {
     peerHostId: string,
     commandId: string,
     input: Omit<CommandOf<"worktree.create">, "type" | "commandId">,
+    stillAuthorized?: () => boolean,
   ): Promise<{ receipt: Receipt; dataEpoch: string }> {
     const peer = this.peers.get(peerHostId);
     if (!peer || !peer.enabled) {
@@ -988,9 +987,14 @@ export class PeerHostManager {
       }
     }
     try {
+      if (stillAuthorized && !stillAuthorized())
+        throw new CommandError("assignment_cancelled", "Assignment was cancelled before checkout");
       const receipt = await peer.connection.client.command("worktree.create", input, commandId);
       return { receipt, dataEpoch: peer.binding.dataEpoch };
     } catch (error) {
+      if (error instanceof HostRequestError && error.code === "sparse_checkout_unavailable") {
+        throw new CommandError(error.code, error.message);
+      }
       if (error instanceof HostRequestError && error.status === 403) {
         throw new CommandError("peer_worktree_dispatch_forbidden", error.message);
       }
@@ -1037,7 +1041,9 @@ export class PeerHostManager {
     if (!assignment.dispatchCommandId) return null;
     const peer = this.peers.get(assignment.targetHostId);
     if (!peer || !peer.enabled) return null;
-    const receipt = (await peer.connection.client.getReceipt?.(assignment.dispatchCommandId)) ?? null;
+    // Dispatch stores the new Workspace before it can send agent.create.
+    const id = assignment.remoteCreateWorktree ? `${assignment.dispatchCommandId}-wt` : assignment.dispatchCommandId;
+    const receipt = (await peer.connection.client.getReceipt?.(id)) ?? null;
     return { receipt, dataEpoch: peer.binding.dataEpoch };
   }
 

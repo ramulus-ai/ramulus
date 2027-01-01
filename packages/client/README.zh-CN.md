@@ -2,6 +2,24 @@
 
 [English](README.md)
 
+把核对过的提交和当前目录范围放入 `worktree.sparse.add.review`。此请求与带 `onlyIfMissing: true` 的 `worktree.deps.install` 使用 `/api/commands/worktree-expand`。遇到 404 时以 `sparse_checkout_unavailable` 停止。恢复回执时保留原命令 ID 和参数。未附预览的命令行追加和普通安装继续使用原路由。
+
+`workspaceSparseFile` 在所属 Host 上检查一个相对仓库根目录的文件。按文件补齐使用 `/api/commands/worktree-expand-file`，防止旧 Host 忽略文件校验。遇到 404 时停止，不会降级重试目录扩展。
+
+使用 `workspaceSparseChoices` 列出指定 Git 引用中已提交的包路径和顶层目录。预览时使用返回的提交，按范围创建时将其传给 `expectedSparseCommit`。使用 `workspaceSparsePlan` 预览已跟踪的目录或已提交包的依赖关系，使用 `workspaceSparseCheckout` 检查实际检出范围。Host 目录根据工作区路由这两类读取。无需刷新基线的显式稀疏创建使用独立的命令路径，沿用原有命令 ID 和回执。旧版 Host 返回 404 时会得到 `sparse_checkout_unavailable`，SDK 不会改用完整检出重试。普通命令仍走原路径。
+
+当 `worktree.create` 指定 `refreshBase: true` 时，即使同时选择了部分目录，也走 `/api/commands/worktree-refresh`，沿用同一命令 ID 和回执。若收到 404，SDK 返回 `worktree_refresh_unavailable` 并停止请求，避免旧版 Host 忽略刷新要求后使用过期分支。
+
+`worktreeDependencies(workspaceId, packages)` 读取当前检出内容，返回链接数和检查结果。通过与 `workspaceSparsePlan` 相同的 Host 目录路由工作区。可选安装方案包含锁文件对象 ID 和按包过滤的 pnpm 命令。仅凭锁文件无法判断缓存是否可用。
+
+向 `worktree.deps.prepare` 传入 `workspaceId`、`packages` 和已核对的 `commit`。SDK 通过 `POST /api/commands` 发送请求，使用长操作超时设置。即使连接旧版 Host，SDK 也不会改用操作员命令 `worktree.deps.install` 重试。结果不确定时，按原命令 ID 和参数找回回执。
+
+核对回执中的工作区和提交。若返回 `review_required`，请检查原因。若返回 `prepared` 或 `reused`，在同一提交上再次调用 `worktreeDependencies`。仅凭本地链接状态无法验证包能否构建或运行。
+
+如果 `worktreeDependencies(...).paths` 存在，其中包含当前提交的目标包及其依赖目录。连接旧版 Host 时，可按需在已核对的提交上调用 `workspaceSparsePlan`。核对后添加目录时，即使拿到的是恢复的回执，也应再次读取文件或检出范围。
+
+只预览目录时传入 `{ packages: [], paths: ["src/api"] }`。尚未识别 `sparse` 操作类型的旧版容错解码器可能会跳过这些操作记录，记录诊断信息并继续推进事件游标。请使用更新后的客户端检查或核对稀疏检出操作。
+
 Node 对等 Host 通过 `RouteFetch.nativeDirect` 复用浏览器的候选交换、Host 身份验证、重试和选路逻辑。适配器负责 ICE 实现，并提供已认证的 Relay 身份用于绑定通道。即使对端收集完毕，本地仍可发送迟到的候选。UDP 备用路径已验证、ICE 检查停滞至少 3.2 秒时，每分钟最多提前重试一次。ICE 已接通时保留原协商时限。非流式 GET 或 HEAD 等待响应且多路复用回显也无应答时，SDK 可提前发起备用读取。不同通道的计量状态分别维护。
 
 应用直连通道必须先通过 Host 签名身份、运行实例和设备授权检查。支持多路复用回显时，SDK 在 100 毫秒后测量一次回显。如果只有初始签名请求超过时延门槛，再等 100 毫秒测量一次回显。此时两次回显都要符合门槛，并用于计算初始往返时间和抖动。等待写请求时如果换上更快的备用路径，时延门槛随之收紧。缺少多路复用回显能力时，仍使用两次签名检查。UDP 对等中继继续要求三次配对回显都通过。

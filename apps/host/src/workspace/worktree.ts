@@ -5,6 +5,7 @@ import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   chmodSync,
+  constants,
   copyFileSync,
   cpSync,
   existsSync,
@@ -33,12 +34,21 @@ import {
   type Workspace,
   type WorktreeBootstrapDiscovery,
   type WorktreeConflictReport,
+  type WorktreeDependencyCheck,
   type WorktreeDiffResult,
+  type WorktreeSparseCheckout,
+  type WorktreeSparseChoices,
+  type WorktreeSparseFile,
+  WorktreeSparseFilePath,
+  WorktreeSparsePath,
+  type WorktreeSparsePlan,
 } from "@ramulus/core";
 import { expandHomePath } from "../util/paths.ts";
 import { readWorkspaceDetails } from "./directory.ts";
 import { buildCloneGitEnv, GitCloneError, type ParsedGitCloneProgress, runGitClone } from "./git-clone.ts";
 import { hostGitLimiter } from "./git-limiter.ts";
+import { type LocalPackageLink, packageClosure, parsePackageBatch } from "./sparse-packages.ts";
+import { dependencyRecipe, inspectDependencyLinks } from "./worktree-dependencies.ts";
 
 const DIRTY_FILES_CONCURRENCY = 4;
 const PREFETCH_TTL_MS = 2_000;
@@ -105,7 +115,8 @@ function runGit(
   timeoutMs = 30_000,
   signal?: AbortSignal,
   baseEnv?: NodeJS.ProcessEnv,
-): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string }> {
+  stdin?: string,
+): Promise<{ ok: boolean; code: number | null; stdout: string; stderr: string; bytes?: Buffer }> {
   const effectiveSignal = resolveSignal(signal);
   if (effectiveSignal?.aborted) {
     const reason: unknown = effectiveSignal.reason;
@@ -116,12 +127,13 @@ function runGit(
   return hostGitLimiter.run(
     () =>
       new Promise((done, reject) => {
-        execFile(
+        const child = execFile(
           "git",
           args,
           {
             cwd,
             env: cleanGitEnv(baseEnv),
+            encoding: "buffer",
             timeout: timeoutMs,
             maxBuffer: 16 * 1024 * 1024,
             windowsHide: true,
@@ -130,12 +142,23 @@ function runGit(
           (err, stdout, stderr) => {
             const out = String(stdout ?? "");
             const errText = String(stderr ?? "");
-            if (!err) return done({ ok: true, code: 0, stdout: out, stderr: errText });
+            if (!err)
+              return done({
+                ok: true,
+                code: 0,
+                stdout: out,
+                stderr: errText,
+                ...(stdin !== undefined ? { bytes: stdout } : {}),
+              });
             if (effectiveSignal?.aborted || isAbortError(err)) return reject(err);
             const code = typeof err.code === "number" ? err.code : null;
             done({ ok: false, code, stdout: out, stderr: errText || err.message });
           },
         );
+        if (stdin !== undefined) {
+          child.stdin?.on("error", () => {}); // Git may close the pipe on an invalid revision.
+          child.stdin?.end(stdin);
+        }
       }),
     effectiveSignal,
   );
@@ -477,8 +500,352 @@ export async function dirtyFilesOf(repoPath: string, signal?: AbortSignal): Prom
   return computeDirtyFilesOf(repoPath, signal);
 }
 
+/** Never use the short-lived, best-effort status cache for destructive scope changes.
+ * NUL records preserve file names. Collapsing ignored directories keeps node_modules bounded. */
+export async function sparseLocalChanges(repoPath: string): Promise<string[]> {
+  const res = await runGit(repoPath, [
+    "--no-optional-locks",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--no-renames",
+    "--untracked-files=normal",
+    "--ignored=matching",
+  ]);
+  if (!res.ok) {
+    throw new GitWorktreeError(
+      "sparse_checkout_status_failed",
+      "Could not verify local files before changing the sparse scope",
+      res.stderr,
+    );
+  }
+  return res.stdout
+    .split("\0")
+    .filter(Boolean)
+    .map((record) => record.slice(3));
+}
+
 async function isDirtyWorkingTree(repoPath: string, signal?: AbortSignal): Promise<boolean> {
   return (await dirtyFilesOf(repoPath, signal)).length > 0;
+}
+
+export function sparseScopeContainsPath(scopes: string[], path: string): boolean {
+  // Git includes direct files at every ancestor. A trailing slash is a
+  // collapsed untracked/ignored directory, never a direct file.
+  const parent = path.slice(0, path.lastIndexOf("/") + 1);
+  return (
+    !parent || scopes.some((scope) => path.startsWith(`${scope}/`) || (!path.endsWith("/") && scope.startsWith(parent)))
+  );
+}
+
+export async function sparseCommit(root: string, ref: string): Promise<string> {
+  const rev = await runGit(root, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
+  const commit = rev.stdout.trim();
+  if (!rev.ok || !/^[a-f0-9]{40,64}$/.test(commit)) {
+    throw new GitWorktreeError("sparse_ref_not_found", "Cannot resolve the requested Git revision");
+  }
+  return commit;
+}
+
+/** Never follow a local symlink, including a dangling one, into another checkout. */
+export function sparseFileOnDisk(root: string, file: string): "present" | "absent" | "unsafe" {
+  let path = root;
+  const parts = file.split("/");
+  for (const [i, part] of parts.entries()) {
+    path = join(path, part);
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (!stat) return "absent";
+    if (i === parts.length - 1) return stat.isFile() ? "present" : "unsafe";
+    if (!stat.isDirectory()) return "unsafe";
+  }
+  return "unsafe";
+}
+
+/** Check one exact path. A missing file in HEAD, on disk or in the index has
+ * three different meanings. Only an unchanged skip-worktree entry is eligible. */
+export async function inspectSparseFile(
+  root: string,
+  file: string,
+  scope: WorktreeSparseCheckout,
+  commit: string,
+): Promise<WorktreeSparseFile> {
+  if (!WorktreeSparseFilePath.safeParse(file).success)
+    throw new GitWorktreeError("invalid_sparse_path", "Expected one repository-relative file");
+  const result = { file, commit };
+  if (scope.mode !== "sparse" || !scope.coneMode) return { ...result, status: "unsupported" };
+  const tree = await runGit(root, ["--literal-pathspecs", "ls-tree", "-t", "-z", commit, "--", file]);
+  if (!tree.ok) throw new GitWorktreeError("sparse_directory_check_failed", "Cannot read the committed file");
+  const entries = tree.stdout.split("\0").filter(Boolean);
+  const target = entries.find((entry) => entry.endsWith(`\t${file}`));
+  if (!target) return { ...result, status: "untracked" };
+  if (!/^100(?:644|755) blob /.test(target)) return { ...result, status: "unsafe" };
+  const disk = sparseFileOnDisk(root, file);
+  if (disk !== "absent") return { ...result, status: disk };
+  if (sparseScopeContainsPath(scope.paths, file)) return { ...result, status: "local_change" };
+
+  // Asking Git for a leaf under a collapsed sparse-index directory expands
+  // the entire index in memory. Match that directory's tree ID against HEAD
+  // instead. A normal index can answer a literal filename directly.
+  const directory = file.slice(0, file.lastIndexOf("/"));
+  const outside = scope.sparseIndex
+    ? entries.find((entry) => {
+        const path = entry.slice(entry.indexOf("\t") + 1);
+        return entry.startsWith("040000 tree ") && !scope.paths.some((p) => p.startsWith(`${path}/`));
+      })
+    : undefined;
+  const index = await runGit(root, [
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "ls-files",
+    "-t",
+    "--stage",
+    "-z",
+    ...(outside ? ["--sparse"] : []),
+    "--",
+    outside ? outside.slice(outside.indexOf("\t") + 1) : file,
+  ]);
+  if (!index.ok) throw new GitWorktreeError("sparse_checkout_status_failed", "Cannot verify the Git index");
+  const skipped = index.stdout.split("\0").some((entry) => {
+    if (!entry.startsWith("S ")) return false;
+    const [mode, oid, stage] = entry.slice(2, entry.indexOf("\t")).split(" ");
+    const name = entry.slice(entry.indexOf("\t") + 1);
+    if (stage !== "0") return false;
+    if (mode === "040000") {
+      return (
+        name.endsWith("/") && file.startsWith(name) && entries.includes(`040000 tree ${oid}\t${name.slice(0, -1)}`)
+      );
+    }
+    return name === file && target === `${mode} blob ${oid}\t${file}`;
+  });
+  if (!skipped) return { ...result, status: "local_change" };
+  if (scope.paths.length > 128 || scope.paths.some((path) => !WorktreeSparsePath.safeParse(path).success))
+    return { ...result, status: "unsupported" };
+  return { ...result, status: "excluded", directory, currentPaths: scope.paths };
+}
+
+/** Git accepts absent cone paths. Check literal tree objects in one process,
+ * before reserving a new branch or replacing a working checkout. */
+export async function verifySparseDirectories(root: string, paths: readonly string[], commit = "HEAD"): Promise<void> {
+  if (!paths.length) return;
+  const result = await runGit(
+    root,
+    ["cat-file", "--batch-check=%(objecttype)"],
+    30_000,
+    undefined,
+    undefined,
+    paths.map((path) => `${commit}:${path}\n`).join(""),
+  );
+  if (!result.ok)
+    throw new GitWorktreeError(
+      "sparse_directory_check_failed",
+      "Cannot verify the requested directories",
+      result.stderr,
+    );
+  const types = result.stdout.split(/\r?\n/);
+  const missing = paths.filter((_, index) => types[index] !== "tree");
+  if (missing.length)
+    throw new GitWorktreeError(
+      "sparse_directory_not_found",
+      `Expected tracked directories at the selected revision: ${missing.slice(0, 8).join(", ")}`,
+    );
+}
+
+/** Query committed manifests in a bounded batch. ls-files limits the output
+ * to package.json candidates even in a sparse or very large source checkout. */
+export async function planSparseCheckout(
+  root: string,
+  selectors: readonly string[],
+  extras: readonly string[] = [],
+  ref = "HEAD",
+  previewInstall = false,
+): Promise<WorktreeSparsePlan> {
+  const commit = await sparseCommit(root, ref);
+  const directories = normalizeSparseCheckoutPaths(extras);
+  await verifySparseDirectories(root, directories, commit);
+  if (!selectors.length) return { commit, targets: [], dependencies: [], paths: directories };
+  const graph = await readSparsePackages(root, commit, selectors);
+  const { targets, dependencies } = graph;
+  const paths = normalizeSparseCheckoutPaths([...new Set([...targets, ...dependencies, ...directories])]);
+  const install = previewInstall ? await pnpmRecipeAt(root, commit, graph) : null;
+  return { commit, targets, dependencies, paths, ...(install ? { install } : {}) };
+}
+
+/** Avoid walking the entire directory tree. Nested folders can be entered by path. */
+export async function listSparseChoices(root: string, ref: string): Promise<WorktreeSparseChoices> {
+  const commit = await sparseCommit(root, ref);
+  const folders = await runGit(root, ["ls-tree", "-d", "-z", "--name-only", commit]);
+  if (!folders.ok)
+    throw new GitWorktreeError("sparse_directory_check_failed", "Cannot list directories at this revision");
+  const selectable = (p: string) =>
+    p && p !== "." && p.length <= 512 && p.trim() === p && !/[\\\p{Cc}]/u.test(p) && !/^[A-Za-z]:/.test(p);
+  const dirs = folders.stdout.split("\0").filter(selectable);
+  const packages: WorktreeSparseChoices["packages"] = [];
+  let limited = dirs.length > 8192;
+  try {
+    const manifests = await readCommittedManifests(root, commit);
+    for (const [path, manifest] of manifests) {
+      if (!selectable(path)) continue;
+      const name =
+        typeof manifest.name === "string" && manifest.name.length <= 214 && !/\p{Cc}/u.test(manifest.name)
+          ? manifest.name.trim() || null
+          : null;
+      packages.push({ path, name });
+    }
+  } catch (err) {
+    if (!(err instanceof GitWorktreeError) || err.code !== "sparse_manifest_scan_failed") throw err;
+    limited = true;
+  }
+  return { commit, packages, directories: dirs.slice(0, 8192), limited };
+}
+
+async function readCommittedManifests(root: string, commit: string) {
+  const candidates = await runGit(root, [
+    "--no-optional-locks",
+    "ls-files",
+    "-z",
+    "--cached",
+    "--full-name",
+    `--with-tree=${commit}`,
+    "--",
+    ":(top,glob)**/package.json",
+  ]);
+  const files = [...new Set(candidates.stdout.split("\0").filter(Boolean))];
+  if (!candidates.ok || files.length > 8192 || files.some((file) => /[\r\n]/.test(file))) {
+    throw new GitWorktreeError(
+      "sparse_manifest_scan_failed",
+      "Cannot enumerate package manifests safely. Use explicit sparse paths.",
+    );
+  }
+  if (!files.length) return parsePackageBatch([], Buffer.alloc(0));
+  const blobs = await runGit(
+    root,
+    ["cat-file", "--batch"],
+    30_000,
+    undefined,
+    undefined,
+    files.map((file) => `${commit}:${file}\n`).join(""),
+  );
+  if (!blobs.ok || !blobs.bytes) {
+    throw new GitWorktreeError(
+      "sparse_manifest_scan_failed",
+      "Cannot read the committed package manifests. Use explicit sparse paths.",
+      blobs.stderr,
+    );
+  }
+  try {
+    return parsePackageBatch(files, blobs.bytes);
+  } catch {
+    throw new GitWorktreeError("sparse_manifest_scan_failed", "Cannot parse Git package manifests");
+  }
+}
+
+async function readSparsePackages(root: string, commit: string, selectors: readonly string[]) {
+  const manifests = await readCommittedManifests(root, commit);
+  if (!manifests.size)
+    throw new GitWorktreeError("sparse_package_unresolved", "No package.json files found at this revision");
+  try {
+    return packageClosure(manifests, selectors);
+  } catch (err) {
+    if (err instanceof GitWorktreeError) throw err;
+    throw new GitWorktreeError("sparse_package_unresolved", err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function pnpmRecipeAt(root: string, commit: string, graph: ReturnType<typeof packageClosure>) {
+  const files = await runGit(root, ["ls-tree", "-z", commit, "--", "pnpm-lock.yaml", "pnpm-workspace.yaml"]);
+  if (!files.ok) throw new GitWorktreeError("dependency_check_failed", "Cannot inspect the committed pnpm inputs");
+  const blobs = new Map<string, string>();
+  for (const entry of files.stdout.split("\0")) {
+    const match = /^100(?:644|755) blob ([0-9a-f]+)\t(.+)$/.exec(entry);
+    if (match?.[1] && match[2]) blobs.set(match[2], match[1]);
+  }
+  return dependencyRecipe(graph.targets, graph.packageManager, blobs);
+}
+
+export async function checkWorktreeDependencies(
+  root: string,
+  selectors: string[],
+): Promise<{ check: WorktreeDependencyCheck; localLinks: LocalPackageLink[] }> {
+  const commit = await sparseCommit(root, "HEAD");
+  const graph = await readSparsePackages(root, commit, selectors);
+  const packages = normalizeSparseCheckoutPaths([...graph.targets, ...graph.dependencies]);
+  const install = await pnpmRecipeAt(root, commit, graph);
+  if (!install)
+    return {
+      check: {
+        commit,
+        targets: graph.targets,
+        paths: packages,
+        status: "blocked",
+        checkedLinks: 0,
+        issues: [{ kind: "unsupported", path: "." }],
+      },
+      localLinks: [],
+    };
+  const inputs = [
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml",
+    "package.json",
+    ".npmrc",
+    ".pnpmfile.cjs",
+    ...packages.map((dir) => `${dir}/package.json`),
+  ];
+  const status = await runGit(root, [
+    "--no-optional-locks",
+    "--literal-pathspecs",
+    "status",
+    "--porcelain=v1",
+    "-z",
+    "--no-renames",
+    "--untracked-files=all",
+    "--ignored=matching",
+    "--",
+    ...inputs,
+  ]);
+  if (!status.ok)
+    throw new GitWorktreeError("dependency_check_failed", "Cannot verify dependency inputs", status.stderr);
+  const changed = status.stdout
+    .split("\0")
+    .filter(Boolean)
+    .map((line) => line.slice(3));
+  const result = await inspectDependencyLinks(root, commit, graph, install, changed);
+  if (commit !== (await sparseCommit(root, "HEAD")))
+    throw new GitWorktreeError("dependency_revision_changed", "HEAD changed during dependency inspection");
+  // Keep the complete graph internal. The public diagnostic list is intentionally truncated.
+  return { check: { ...result, paths: packages }, localLinks: graph.localLinks };
+}
+
+/** An ignored path can still be tracked or staged for deletion. Protect both trees. */
+export async function canAddDependencyLinks(
+  root: string,
+  commit: string,
+  links: readonly Pick<LocalPackageLink, "importer" | "name">[],
+) {
+  const folders = [...new Set(links.map(({ importer }) => `${importer}/node_modules`))];
+  const paths = links.map(({ importer, name }) => `${importer}/node_modules/${name}`);
+  const input = `${paths.join("\0")}\0`;
+  const git = ["--no-optional-locks", "--literal-pathspecs"];
+  const [tracked, staged, ignored] = await Promise.all([
+    runGit(root, [...git, "ls-tree", "-z", commit, "--", ...folders]),
+    runGit(root, [...git, "ls-files", "--cached", "-z", "--", ...folders]),
+    runGit(
+      root,
+      ["--no-optional-locks", "check-ignore", "--no-index", "--stdin", "-z"],
+      30_000,
+      undefined,
+      undefined,
+      input,
+    ),
+  ]);
+  return (
+    tracked.ok &&
+    !tracked.stdout &&
+    staged.ok &&
+    !staged.stdout &&
+    ignored.ok &&
+    ignored.stdout === input &&
+    (await sparseCommit(root, "HEAD")) === commit
+  );
 }
 
 export async function createGitWorktree(options: {
@@ -487,9 +854,19 @@ export async function createGitWorktree(options: {
   branch: string;
   createBranch?: boolean;
   baseRef?: string | null;
-}): Promise<{ path: string; branch: string | null; headCommit: string | null }> {
+  /** Repository-relative directories to materialize after creating the checkout. */
+  sparsePaths?: readonly string[];
+  sparsePackages?: readonly string[];
+  onPlan?: (plan: WorktreeSparsePlan) => void;
+}): Promise<{
+  path: string;
+  branch: string | null;
+  headCommit: string | null;
+  sparsePaths: string[];
+  branchWasCreated: boolean;
+}> {
   const absTarget = resolve(options.targetPath);
-  mkdirSync(dirname(absTarget), { recursive: true });
+  let sparsePaths = normalizeSparseCheckoutPaths(options.sparsePaths ?? []);
   const args = ["worktree", "add"];
   const exists = await runGit(options.baseRepoPath, [
     "show-ref",
@@ -497,16 +874,32 @@ export async function createGitWorktree(options: {
     "--quiet",
     `refs/heads/${options.branch}`,
   ]);
+  const branchWasCreated = !exists.ok && options.createBranch !== false;
   if (exists.ok && options.createBranch !== false && options.baseRef) {
     throw new GitWorktreeError(
       "branch_already_exists",
       `Branch "${options.branch}" already exists; omit --from / pass --existing-branch to check out the existing branch`,
     );
   }
+  const plan =
+    options.sparsePackages?.length || sparsePaths.length
+      ? await planSparseCheckout(
+          options.baseRepoPath,
+          options.sparsePackages ?? [],
+          sparsePaths,
+          branchWasCreated ? (options.baseRef ?? "HEAD") : `refs/heads/${options.branch}`,
+        )
+      : null;
+  if (plan) {
+    sparsePaths = plan.paths;
+    options.onPlan?.(plan);
+  }
+  if (sparsePaths.length > 0) args.push("--no-checkout");
+  mkdirSync(dirname(absTarget), { recursive: true });
   if (exists.ok || options.createBranch === false) {
-    args.push(absTarget, options.branch);
+    args.push("--", absTarget, options.branch);
   } else {
-    args.push("-b", options.branch, absTarget);
+    args.push("-b", options.branch, "--", absTarget);
     if (options.baseRef) args.push(options.baseRef);
   }
   const res = await runGit(options.baseRepoPath, args, 60_000);
@@ -519,11 +912,216 @@ export async function createGitWorktree(options: {
   }
   const canonical = realpathSync(absTarget);
   const headRes = await runGit(canonical, ["rev-parse", "HEAD"]);
+  if (sparsePaths.length > 0) {
+    try {
+      if (plan && (!headRes.ok || headRes.stdout.trim() !== plan.commit)) {
+        throw new GitWorktreeError("sparse_ref_changed", "The selected revision changed during creation. Plan again.");
+      }
+      // With --no-checkout the index can still be empty after "set". Populate
+      // it only after the cone is active so excluded files are never checked out.
+      await writeSparseDirectories(canonical, "set", sparsePaths);
+      const checkout = await runGit(canonical, ["read-tree", "-mu", "HEAD"], 60_000);
+      if (!checkout.ok) throw new GitWorktreeError("git_sparse_checkout_failed", checkout.stderr.trim());
+    } catch (error) {
+      await removeGitWorktree({
+        baseRepoPath: options.baseRepoPath,
+        worktreePath: canonical,
+        forceDirty: true,
+        forceUnmerged: true,
+        deleteBranch: branchWasCreated ? options.branch : null,
+      }).catch((rollbackError) => {
+        throw new GitWorktreeError(
+          "outcome_unknown",
+          `Sparse checkout failed and rollback could not be confirmed: ${String(rollbackError)}`,
+        );
+      });
+      throw new GitWorktreeError(
+        "git_sparse_checkout_failed",
+        `Failed to configure sparse checkout: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
   return {
     path: canonical,
     branch: options.branch,
     headCommit: headRes.ok ? headRes.stdout.trim() : null,
+    sparsePaths,
+    branchWasCreated,
   };
+}
+
+/** Normalizes and validates user-supplied repository-relative sparse checkout directories. */
+export function normalizeSparseCheckoutPaths(paths: readonly string[]): string[] {
+  if (paths.length > 128) {
+    throw new GitWorktreeError("too_many_sparse_paths", "A sparse checkout can contain at most 128 paths");
+  }
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of paths) {
+    const value = raw.trim().replaceAll("\\", "/");
+    if (
+      !value ||
+      value === "." ||
+      value.length > 512 ||
+      /[\p{Cc}]/u.test(raw) ||
+      raw.trim() !== raw ||
+      value.startsWith("/") ||
+      /^[A-Za-z]:/.test(value)
+    ) {
+      throw new GitWorktreeError("invalid_sparse_path", `Sparse checkout path must be repository-relative: "${raw}"`);
+    }
+    const parts = value.split("/").filter((part) => part && part !== ".");
+    if (parts.length === 0 || parts.includes("..") || /^[A-Za-z]:/.test(parts[0] ?? "")) {
+      throw new GitWorktreeError(
+        "invalid_sparse_path",
+        `Sparse checkout path must stay inside the repository: "${raw}"`,
+      );
+    }
+    const clean = parts.join("/");
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      normalized.push(clean);
+    }
+  }
+  return normalized;
+}
+
+/** Avoid a Git process per full checkout when listing a large family. Only
+ * the list may take this shortcut. Mutations and explicit inspection always
+ * query Git's current configuration. */
+export async function sparseCheckoutForList(root: string): Promise<WorktreeSparseCheckout | null> {
+  try {
+    const marker = join(root, ".git");
+    const entry = lstatSync(marker);
+    let dir = marker;
+    if (entry.isFile() && entry.size <= 4096) {
+      const pointer = /^gitdir: (.+)$/m.exec(readFileSync(marker, "utf8"))?.[1];
+      if (!pointer) return null;
+      dir = resolve(root, pointer);
+    } else if (!entry.isDirectory()) return null;
+    if (!existsSync(join(dir, "info", "sparse-checkout"))) return { mode: "full", paths: [] };
+    return await inspectSparseCheckout(root);
+  } catch {
+    return null;
+  }
+}
+
+async function readSparseCheckoutConfig(worktreePath: string): Promise<Map<string, boolean>> {
+  const pattern = "^(core\\.(sparsecheckout|sparsecheckoutcone)|index\\.sparse)$";
+  const { ok, code, stdout, stderr } = await runGit(worktreePath, [
+    "config",
+    "--show-scope",
+    "--type=bool",
+    "--get-regexp",
+    pattern,
+  ]);
+  // Git returns 1 when none of the requested keys are present.
+  if (!ok && code !== 1) {
+    throw new GitWorktreeError(
+      "git_sparse_checkout_inspect_failed",
+      "Failed to read sparse checkout configuration",
+      stderr,
+    );
+  }
+  const values = new Map<string, boolean>();
+  for (const line of stdout.split(/\r?\n/)) {
+    const match = /^(local|worktree)\s+(\S+) (true|false)$/.exec(line);
+    if (match?.[2]) values.set(match[2], match[3] === "true");
+  }
+  return values;
+}
+
+/** A directory with cone configuration can still be an empty --no-checkout shell. */
+export async function hasWorktreeIndex(worktreePath: string, creating: boolean): Promise<boolean> {
+  const index = await runGit(worktreePath, ["rev-parse", "--git-path", "index"]);
+  if (!index.ok || !existsSync(resolve(worktreePath, index.stdout.trim()))) return false;
+  // A partially populated new checkout can have an index file with all
+  // entries staged as deletions. Never run a reset to "repair" user edits.
+  return (
+    !creating || (await runGit(worktreePath, ["diff-index", "--cached", "--quiet", "--diff-filter=D", "HEAD", "--"])).ok
+  );
+}
+
+/** Reads Git's per-worktree sparse checkout state without changing the checkout. */
+export async function inspectSparseCheckout(worktreePath: string): Promise<WorktreeSparseCheckout> {
+  // Read only repository-local configuration. If Git has enabled worktreeConfig,
+  // overlay config.worktree so a global user setting cannot turn a full checkout
+  // into a false sparse positive.
+  const config = await readSparseCheckoutConfig(worktreePath);
+  const enabled = config.get("core.sparsecheckout") === true;
+  if (!enabled) {
+    return { mode: "full", paths: [] };
+  }
+  const listed = await runGit(worktreePath, ["-c", "core.quotePath=false", "sparse-checkout", "list"]);
+  if (!listed.ok) {
+    throw new GitWorktreeError(
+      "git_sparse_checkout_inspect_failed",
+      `Failed to inspect sparse checkout: ${listed.stderr.trim()}`,
+      listed.stderr,
+    );
+  }
+  // External Git clients can have larger scopes. Never truncate before adding.
+  const coneMode = config.get("core.sparsecheckoutcone");
+  const paths = listed.stdout
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .map((path) => {
+      // With core.quotePath=false Git still quotes double quotes and control
+      // characters. Non-cone patterns are emitted literally.
+      if (!coneMode || !path.startsWith('"')) return path;
+      try {
+        const decoded: unknown = JSON.parse(path);
+        if (typeof decoded === "string") return decoded;
+      } catch {
+        // Unsupported C-style escapes must not become a different directory.
+      }
+      throw new GitWorktreeError("git_sparse_checkout_inspect_failed", "Cannot decode Git's quoted sparse directory");
+    });
+  const sparseIndex = config.get("index.sparse");
+  return {
+    mode: "sparse",
+    paths,
+    ...(coneMode !== undefined ? { coneMode } : {}),
+    ...(sparseIndex !== undefined ? { sparseIndex } : {}),
+  };
+}
+
+async function writeSparseDirectories(worktreePath: string, action: "set" | "add", paths: string[]): Promise<void> {
+  const flags = action === "set" ? ["--cone", "--sparse-index"] : [];
+  const result = await runGit(worktreePath, ["sparse-checkout", action, ...flags, "--", ...paths], 60_000);
+  if (!result.ok) {
+    throw new GitWorktreeError(
+      "git_sparse_checkout_set_failed",
+      `Failed to change sparse checkout paths: ${result.stderr.trim()}`,
+      result.stderr,
+    );
+  }
+}
+
+/** Applies a supported cone-mode sparse checkout state and returns Git's resulting state. */
+export async function setSparseCheckout(options: {
+  worktreePath: string;
+  mode: "full" | "sparse";
+  paths?: readonly string[];
+  add?: boolean;
+}): Promise<WorktreeSparseCheckout> {
+  if (options.mode === "full") {
+    const disabled = await runGit(options.worktreePath, ["sparse-checkout", "disable"], 60_000);
+    if (!disabled.ok) {
+      throw new GitWorktreeError(
+        "git_sparse_checkout_disable_failed",
+        `Failed to restore the full checkout: ${disabled.stderr.trim()}`,
+        disabled.stderr,
+      );
+    }
+  } else {
+    const paths = normalizeSparseCheckoutPaths(options.paths ?? []);
+    if (paths.length === 0) {
+      throw new GitWorktreeError("empty_sparse_paths", "A sparse checkout needs at least one repository-relative path");
+    }
+    await writeSparseDirectories(options.worktreePath, options.add ? "add" : "set", paths);
+  }
+  return inspectSparseCheckout(options.worktreePath);
 }
 
 function canonicalizePath(targetPath: string): string {
@@ -1035,42 +1633,83 @@ export async function listGitBranches(
 
   const local: GitBranchInfo[] = [];
   const remote: GitBranchInfo[] = [];
-  if (refsRes.ok) {
-    for (const line of refsRes.stdout.split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      const [fullRef = "", shortName = "", headMark = "", upstream = "", track = "", wtPath = ""] = line.split("\t");
-      if (!shortName || fullRef.endsWith("/HEAD")) continue;
-      const isRemote = fullRef.startsWith("refs/remotes/");
-      let ahead: number | null = null;
-      let behind: number | null = null;
-      if (track) {
-        const aM = track.match(/ahead (\d+)/);
-        const bM = track.match(/behind (\d+)/);
-        if (aM?.[1]) ahead = Number.parseInt(aM[1], 10);
-        if (bM?.[1]) behind = Number.parseInt(bM[1], 10);
-        if (ahead === null && behind === null && upstream) {
-          ahead = 0;
-          behind = 0;
-        }
+  if (!refsRes.ok) throw new GitWorktreeError("git_branches_failed", "Cannot read Git branches");
+  for (const line of refsRes.stdout.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const [fullRef = "", shortName = "", headMark = "", upstream = "", track = "", wtPath = ""] = line.split("\t");
+    if (!shortName || fullRef.endsWith("/HEAD")) continue;
+    const isRemote = fullRef.startsWith("refs/remotes/");
+    let ahead: number | null = null;
+    let behind: number | null = null;
+    if (track) {
+      const aM = track.match(/ahead (\d+)/);
+      const bM = track.match(/behind (\d+)/);
+      if (aM?.[1]) ahead = Number.parseInt(aM[1], 10);
+      if (bM?.[1]) behind = Number.parseInt(bM[1], 10);
+      if (ahead === null && behind === null && upstream) {
+        ahead = 0;
+        behind = 0;
       }
-      const entry: GitBranchInfo = {
-        name: shortName,
-        current: headMark === "*",
-        isRemote,
-        upstream: upstream || null,
-        ahead,
-        behind,
-        worktreePath: wtPath || null,
-      };
-      if (isRemote) remote.push(entry);
-      else local.push(entry);
     }
+    const entry: GitBranchInfo = {
+      name: shortName,
+      current: headMark === "*",
+      isRemote,
+      upstream: upstream || null,
+      ahead,
+      behind,
+      worktreePath: wtPath || null,
+    };
+    if (isRemote) remote.push(entry);
+    else local.push(entry);
   }
   if (!defaultBranch) {
+    const originDefault = ["main", "master"].find((name) => remote.some((b) => b.name === `origin/${name}`));
     const fallback = local.find((b) => b.name === "main" || b.name === "master");
-    defaultBranch = fallback?.name ?? current ?? local[0]?.name ?? null;
+    defaultBranch = originDefault ?? fallback?.name ?? current ?? local[0]?.name ?? null;
   }
   return { current, defaultBranch, defaultWorktreeDir, local, remote };
+}
+
+/** Fetch one literal branch without touching other worktrees' FETCH_HEAD,
+ * tags, submodules or local branches. Pin the tip before planning a checkout. */
+export async function refreshWorktreeBase(repoPath: string, ref: string | null): Promise<string> {
+  const branch = ref?.startsWith("origin/") ? ref.slice("origin/".length) : "";
+  const source = `refs/heads/${branch}`;
+  const tracking = `refs/remotes/origin/${branch}`;
+  if (
+    !branch ||
+    branch === "HEAD" ||
+    branch.startsWith("-") ||
+    branch.includes("\0") ||
+    !(await runGit(repoPath, ["check-ref-format", source])).ok
+  ) {
+    throw new GitWorktreeError("invalid", "Select an origin branch to refresh");
+  }
+  // Never treat a directory named origin as a remote. Transport errors can
+  // include private URLs, so keep them out of receipts and operation records.
+  const failure = () => new GitWorktreeError("worktree_base_fetch_failed", "Cannot refresh the selected origin branch");
+  if (!(await runGit(repoPath, ["remote", "get-url", "origin"])).ok) throw failure();
+  const fetched = await runGit(
+    repoPath,
+    [
+      "fetch",
+      "--no-tags",
+      "--no-recurse-submodules",
+      "--no-prune",
+      "--no-write-fetch-head",
+      "--no-auto-maintenance",
+      "--refmap=",
+      "origin",
+      `+${source}:${tracking}`,
+    ],
+    60_000,
+  );
+  if (!fetched.ok) throw failure();
+  const tip = await runGit(repoPath, ["rev-parse", "--verify", "--end-of-options", `${tracking}^{commit}`]);
+  const commit = tip.stdout.trim();
+  if (!tip.ok || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(commit)) throw failure();
+  return commit;
 }
 
 /** Runs `git fetch` safely with non-interactive prompt disabled. */
@@ -1388,6 +2027,7 @@ function runGitWithStdin(
 
 export interface DirtyChangesSnapshot {
   sourcePath: string;
+  trackedFiles: string[];
   stagedPatch: Buffer;
   unstagedPatch: Buffer;
   untrackedFiles: string[];
@@ -1403,20 +2043,46 @@ function isSafeRelativePath(root: string, relPath: string): string | null {
   return full;
 }
 
+/** Read literal file names and their patch from the same Git invocation.
+ * With rename detection off, both sides of a rename must fit the requested cone. */
+async function carryPatch(root: string, staged: boolean): Promise<{ files: string[]; patch: Buffer }> {
+  const diff = await runGitBuffer(root, [
+    "diff",
+    ...(staged ? ["--cached"] : []),
+    "--no-renames",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--raw",
+    "-z",
+    "--binary",
+    "--patch",
+  ]);
+  if (!diff.ok) throw new GitWorktreeError("carry_changes_failed", diff.stderr.trim());
+  if (!diff.stdout.length) return { files: [], patch: diff.stdout };
+  // Git separates the NUL-delimited raw records from the patch with one more NUL.
+  const end = diff.stdout.indexOf("\0\0");
+  if (end < 0) throw new GitWorktreeError("carry_changes_failed", "Incomplete Git change list");
+  const raw = diff.stdout.subarray(0, end);
+  const names = raw.toString("utf8");
+  const records = names.split("\0");
+  if (
+    !Buffer.from(names).equals(raw) ||
+    records.length % 2 ||
+    records.some((record, i) => i % 2 === 0 && !/^:.* [ADMT]$/.test(record))
+  ) {
+    throw new GitWorktreeError("carry_changes_failed", "Cannot safely carry unresolved or unsupported Git changes");
+  }
+  return { files: records.filter((_, i) => i % 2 === 1), patch: diff.stdout.subarray(end + 2) };
+}
+
 /** Captures read-only staged/unstaged binary patches and untracked file list before worktree creation. */
 export async function captureDirtyChangesSnapshot(
   sourcePath: string,
   includeUntracked = true,
 ): Promise<DirtyChangesSnapshot> {
-  const staged = await runGitBuffer(sourcePath, ["diff", "--cached", "--binary"]);
-  if (!staged.ok) {
-    throw new GitWorktreeError("carry_changes_failed", `Failed to read staged changes: ${staged.stderr.trim()}`);
-  }
-  const unstaged = await runGitBuffer(sourcePath, ["diff", "--binary"]);
-  if (!unstaged.ok) {
-    throw new GitWorktreeError("carry_changes_failed", `Failed to read unstaged changes: ${unstaged.stderr.trim()}`);
-  }
-  let totalBytes = staged.stdout.length + unstaged.stdout.length;
+  const staged = await carryPatch(sourcePath, true);
+  const unstaged = await carryPatch(sourcePath, false);
+  let totalBytes = staged.patch.length + unstaged.patch.length;
   if (totalBytes > MAX_CARRY_TOTAL_BYTES) {
     throw new GitWorktreeError(
       "carry_changes_too_large",
@@ -1427,7 +2093,10 @@ export async function captureDirtyChangesSnapshot(
   const untrackedFiles: string[] = [];
   if (includeUntracked) {
     const ls = await runGitBuffer(sourcePath, ["ls-files", "--others", "--exclude-standard", "-z"]);
-    if (ls.ok && ls.stdout.length > 0) {
+    if (!ls.ok || !Buffer.from(ls.stdout.toString("utf8")).equals(ls.stdout)) {
+      throw new GitWorktreeError("carry_changes_failed", "Cannot safely enumerate untracked files");
+    }
+    if (ls.stdout.length > 0) {
       const entries = ls.stdout
         .toString("utf8")
         .split("\0")
@@ -1457,8 +2126,9 @@ export async function captureDirtyChangesSnapshot(
 
   return {
     sourcePath,
-    stagedPatch: staged.stdout,
-    unstagedPatch: unstaged.stdout,
+    trackedFiles: [...new Set([...staged.files, ...unstaged.files])],
+    stagedPatch: staged.patch,
+    unstagedPatch: unstaged.patch,
     untrackedFiles,
     totalBytes,
   };
@@ -1496,9 +2166,16 @@ export async function applyDirtyChangesSnapshot(targetPath: string, snapshot: Di
   for (const relPath of snapshot.untrackedFiles) {
     const srcFull = isSafeRelativePath(snapshot.sourcePath, relPath);
     const dstFull = isSafeRelativePath(targetPath, relPath);
-    if (!srcFull || !dstFull) continue;
+    if (!srcFull || !dstFull || !lstatSync(srcFull).isFile() || realpathSync(srcFull) !== srcFull) {
+      throw new GitWorktreeError("carry_changes_apply_failed", `Source file changed: ${relPath}`);
+    }
+    let parent = dirname(dstFull);
+    while (!existsSync(parent)) parent = dirname(parent);
+    if (realpathSync(parent) !== parent) {
+      throw new GitWorktreeError("carry_changes_apply_failed", `Refusing to copy through a symlink: ${relPath}`);
+    }
     mkdirSync(dirname(dstFull), { recursive: true });
-    copyFileSync(srcFull, dstFull);
+    copyFileSync(srcFull, dstFull, constants.COPYFILE_EXCL);
     appliedCount += 1;
   }
   return appliedCount;
@@ -1508,27 +2185,62 @@ export async function applyDirtyChangesSnapshot(targetPath: string, snapshot: Di
 export async function cleanSourceDirtyChanges(
   sourcePath: string,
   snapshot: DirtyChangesSnapshot,
+  targetPath: string,
 ): Promise<{ cleaned: boolean; warning: string | null }> {
-  const warnings: string[] = [];
-  if (snapshot.stagedPatch.length > 0 || snapshot.unstagedPatch.length > 0) {
-    const reset = await runGit(sourcePath, ["reset", "--hard", "HEAD"]);
-    if (!reset.ok) {
-      warnings.push(`git reset --hard failed: ${reset.stderr.trim()}`);
+  try {
+    // A checkout may take minutes. Another writer can edit either end during the copy.
+    if (snapshot.trackedFiles.length) {
+      for (const path of [targetPath, sourcePath]) {
+        for (const staged of [true, false]) {
+          const actual = await carryPatch(path, staged);
+          if (!actual.patch.equals(staged ? snapshot.stagedPatch : snapshot.unstagedPatch)) {
+            return { cleaned: false, warning: "Tracked changes differ from the copied snapshot. Source left intact." };
+          }
+        }
+      }
     }
-  }
-  for (const relPath of snapshot.untrackedFiles) {
-    const srcFull = isSafeRelativePath(sourcePath, relPath);
-    if (!srcFull) continue;
-    try {
-      if (existsSync(srcFull)) rmSync(srcFull, { force: true });
-    } catch (err) {
-      warnings.push(`failed to remove moved file ${relPath}: ${err instanceof Error ? err.message : String(err)}`);
+    // Reverse only the exact patches copied. A global reset could discard unrelated new edits.
+    for (const [patch, flags] of [
+      [snapshot.unstagedPatch, []],
+      [snapshot.stagedPatch, ["--index"]],
+    ] as const) {
+      if (!patch.length) continue;
+      if (flags.length && snapshot.unstagedPatch.length) {
+        // Reversing unstaged edits changes the stat data. --index checks it
+        // even when the file now matches the staged blob byte for byte.
+        const refresh = await runGit(sourcePath, ["update-index", "--refresh"]);
+        if (!refresh.ok) return { cleaned: false, warning: "Source index changed during cleanup. Check both copies." };
+      }
+      const result = await runGitWithStdin(
+        sourcePath,
+        ["apply", "--reverse", "--binary", "--whitespace=nowarn", ...flags],
+        patch,
+      );
+      if (!result.ok) return { cleaned: false, warning: `Source cleanup incomplete: ${result.stderr.trim()}` };
     }
+    for (const relPath of snapshot.untrackedFiles) {
+      const src = isSafeRelativePath(sourcePath, relPath);
+      const dst = isSafeRelativePath(targetPath, relPath);
+      if (
+        !src ||
+        !dst ||
+        ![src, dst].every((file) => {
+          const stat = lstatSync(file);
+          return stat.isFile() && stat.size <= MAX_CARRY_SINGLE_FILE_BYTES && realpathSync(file) === file;
+        }) ||
+        !readFileSync(src).equals(readFileSync(dst))
+      ) {
+        return { cleaned: false, warning: `Source cleanup stopped at changed file: ${relPath}` };
+      }
+      rmSync(src);
+    }
+    return { cleaned: true, warning: null };
+  } catch (err) {
+    return {
+      cleaned: false,
+      warning: `Source cleanup incomplete: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
-  return {
-    cleaned: warnings.length === 0,
-    warning: warnings.length > 0 ? warnings.join("; ") : null,
-  };
 }
 
 export function sha256Hex(text: string): string {
@@ -1537,7 +2249,7 @@ export function sha256Hex(text: string): string {
 
 const HEURISTIC_ENV_FILES = [".env", ".env.local", ".env.development.local", ".env.test.local"];
 
-/** Three-tier discovery of Worktree bootstrap config (Workspace/Project settings > .ramulus/worktree.json > heuristics). */
+/** Four-level discovery of Worktree bootstrap config (Workspace > Project > repo config > heuristics). */
 export function discoverWorktreeBootstrap(
   sourcePath: string,
   workspace: Pick<Workspace, "worktreeBootstrap"> | null | undefined,

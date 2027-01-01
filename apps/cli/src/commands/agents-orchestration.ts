@@ -50,6 +50,7 @@ import { selectWorkspace } from "../framework/workspace-selector.ts";
 import { cliName, cliText } from "../i18n.ts";
 import { terminalText } from "../terminal-text.ts";
 import { formatSearchQualifier } from "./history.ts";
+import { sparseCreationFlags, sparseCreationOptions } from "./worktree-sparse.ts";
 
 interface RefParseContext {
   workspaceId?: string | undefined;
@@ -1835,7 +1836,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
     view: "summary",
     summary: "Delegate one task in this workspace, a worktree or an authorized Host",
     usage:
-      "ramulus agent delegate <objective> [--workspace <targetWs>] [--title <t>] [--wait] [--executor <exec>] [--profile <role>] [--suite <name>] [--coordination <id>] [--model <id>] [--effort <lvl>] [--permission <read-only|ask|auto|full>] [--target-host <peer>] [--gate auto|human|coordinator]",
+      "ramulus agent delegate <objective> [--workspace <targetWs>] [--new-worktree <branch>] [--base-ref <ref>] [--sparse-path <dir>] [--sparse-package <name-or-dir>] [--no-bootstrap] [--title <t>] [--wait] [--executor <exec>] [--profile <role>] [--suite <name>] [--coordination <id>] [--model <id>] [--effort <lvl>] [--permission <read-only|ask|auto|full>] [--target-host <peer>] [--gate auto|human|coordinator]",
     flags: [
       {
         name: "workspace",
@@ -1910,6 +1911,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
         description: "Exclude untracked files when carrying changes into --new-worktree",
       },
       { name: "no-bootstrap", type: "boolean", description: "Skip bootstrap when creating --new-worktree" },
+      ...sparseCreationFlags,
       { name: "depends-on", type: "string[]", description: "Upstream Assignment ID(s) that must complete first" },
       { name: "gate", type: "string", description: "Launch gate: auto | human | coordinator" },
       {
@@ -1992,6 +1994,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
       }
       const gate = gateRaw;
       const newWtBranch = flagStr(parsed, "new-worktree");
+      const sparse = sparseCreationOptions(parsed, !!newWtBranch, env);
       const carryRaw = flagStr(parsed, "carry-changes") ?? "none";
       if (carryRaw !== "none" && carryRaw !== "copy" && carryRaw !== "move") {
         throw new CliError({
@@ -2069,6 +2072,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
                     carryChanges: carryRaw,
                     includeUntracked: !flagBool(parsed, "no-untracked"),
                     runBootstrap: !flagBool(parsed, "no-bootstrap"),
+                    ...sparse,
                   }
                 : null,
               title,
@@ -2467,7 +2471,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
       "用交接摘要启动新会话，或用 --target 指定已有 Agent",
     ),
     usage:
-      "ramulus agent handoff --workspace <wsId> --summary <text> [--files a,b] [--target <agentId>] [--executor <exec>] [--model <id>] [--effort <lvl>] [--profile <role>]",
+      "ramulus agent handoff --workspace <wsId> --summary <text> [--new-worktree <branch>] [--base-ref <ref>] [--sparse-path <dir>] [--sparse-package <name-or-dir>] [--no-bootstrap] [--files a,b] [--target <agentId>] [--executor <exec>] [--model <id>] [--effort <lvl>] [--profile <role>]",
     flags: [
       {
         name: "workspace",
@@ -2530,6 +2534,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
         description: "Exclude untracked files when carrying changes into --new-worktree",
       },
       { name: "no-bootstrap", type: "boolean", description: "Skip bootstrap when creating --new-worktree" },
+      ...sparseCreationFlags,
       { name: "include-context", type: "boolean", description: "Attach source Agent's CarriedContextBundle on turn 0" },
       { name: "preset", type: "string", description: "Carried context budget preset: compact | standard | full" },
       { name: "from", type: "string", description: "Source Agent ID (defaults to RAMULUS_AGENT_ID)" },
@@ -2591,6 +2596,18 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
       const titleFlag = flagStr(parsed, "title");
       const executorFlag = flagStr(parsed, "executor");
       const newWtBranch = flagStr(parsed, "new-worktree");
+      if (newWtBranch && parsed.flags.has("target")) {
+        throw new CliError({
+          exitCode: EXIT_USAGE,
+          code: "invalid_target",
+          message: cliText(
+            "Choose either --target or --new-worktree.",
+            "请在 --target 和 --new-worktree 之间选择一种。",
+            env,
+          ),
+        });
+      }
+      const sparse = sparseCreationOptions(parsed, !!newWtBranch, env);
       const carryRaw = flagStr(parsed, "carry-changes") ?? "none";
       if (carryRaw !== "none" && carryRaw !== "copy" && carryRaw !== "move") {
         throw new CliError({
@@ -2623,6 +2640,7 @@ export function registerAgentOrchestrationCommands(registry: CommandRegistry): v
                       carryChanges: carryRaw,
                       includeUntracked: !flagBool(parsed, "no-untracked"),
                       runBootstrap: !flagBool(parsed, "no-bootstrap"),
+                      ...sparse,
                     },
                   }
                 : {}),

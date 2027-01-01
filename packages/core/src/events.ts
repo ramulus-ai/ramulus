@@ -660,6 +660,8 @@ export type TerminalActivity = z.infer<typeof TerminalActivity>;
 export const TerminalInfo = z.object({
   id: Id,
   workspaceId: Id,
+  /** A stable purpose survives display name changes and Host reattachment. */
+  purpose: z.literal("worktree-deps").optional(),
   title: z.string(),
   customTitle: z.string().nullable().optional(),
   oscTitle: z.string().nullable().optional(),
@@ -789,6 +791,11 @@ export const Routes = {
   events: "/api/events", // SSE; ?since=<seq>&profile=local|lan|constrained&streamId=
   eventsFocus: "/api/events/focus", // POST { streamId, agentIds, profile? }
   commands: "/api/commands", // POST Command → Receipt
+  // An older Host would strip optional scope fields and perform a full checkout.
+  sparseCommands: "/api/commands/worktree-sparse",
+  expandWorktreeCommands: "/api/commands/worktree-expand",
+  sparseFileCommands: "/api/commands/worktree-expand-file",
+  refreshWorktreeCommands: "/api/commands/worktree-refresh",
   conversation: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/conversation`,
   conversationItem: (agentId: string, itemId: string) =>
     `/api/agents/${encodeURIComponent(agentId)}/items/${encodeURIComponent(itemId)}`,
@@ -818,6 +825,13 @@ export const Routes = {
   gitCloneCancel: "/api/git/clone/cancel", // POST { operationId?, commandId? }
   gitCloneStatus: "/api/git/clone/status", // GET → { operations: GitCloneProgressEvent[] }
   workspaceWorktrees: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/worktrees`,
+  workspaceSparseCheckout: (workspaceId: string) =>
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/sparse-checkout`,
+  workspaceSparsePlan: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/sparse-plan`,
+  workspaceSparseFile: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/sparse-file`,
+  workspaceSparseChoices: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/sparse-choices`,
+  worktreeDependencies: (workspaceId: string) =>
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/worktree-dependencies`,
   worktreeDiscovery: "/api/worktrees/discovery", // GET ?projectId=&refresh=1
   workspaceBootstrap: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/worktree-bootstrap`,
   workspaceGitBranches: (workspaceId: string) => `/api/workspaces/${encodeURIComponent(workspaceId)}/git/branches`,

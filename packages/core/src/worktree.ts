@@ -31,6 +31,7 @@ export const WorktreeOperationKind = z.enum([
   "remove",
   "merge",
   "sync",
+  "sparse",
   "workspace_create",
   "transfer",
   "push",
@@ -43,6 +44,121 @@ export type WorktreeOperationStatus = z.infer<typeof WorktreeOperationStatus>;
 
 export const WorktreeCarryChangesMode = z.enum(["none", "copy", "move"]);
 export type WorktreeCarryChangesMode = z.infer<typeof WorktreeCarryChangesMode>;
+
+/** Repository-relative directories to materialize in a sparse Worktree checkout. */
+export const WorktreeSparsePath = z
+  .string()
+  .min(1)
+  .max(512)
+  .refine((value) => value.trim() === value && !/\p{Cc}/u.test(value));
+export type WorktreeSparsePath = z.infer<typeof WorktreeSparsePath>;
+
+/** A single literal Git path. Caller diagnostics and absolute host paths stay on the client. */
+export const WorktreeSparseFilePath = WorktreeSparsePath.refine(
+  (path) =>
+    !/[\\:\p{Cf}]/u.test(path) &&
+    path.split("/").every((part) => part && part.trim() === part && !/^(?:\.{1,2}|\.git|node_modules)$/i.test(part)),
+);
+
+/** Only an excluded file has a parent directory that can be proposed for expansion. */
+const sparseFile = z.object({ file: WorktreeSparseFilePath, commit: z.string() });
+export const WorktreeSparseFile = z.discriminatedUnion("status", [
+  sparseFile.extend({
+    status: z.literal("excluded"),
+    directory: WorktreeSparsePath,
+    currentPaths: z.array(WorktreeSparsePath).max(128),
+  }),
+  sparseFile.extend({ status: z.enum(["present", "local_change", "untracked", "unsafe", "unsupported"]) }),
+]);
+export type WorktreeSparseFile = z.infer<typeof WorktreeSparseFile>;
+
+export const SparseSelection = {
+  sparsePaths: z.array(WorktreeSparsePath).max(128).optional(),
+  sparsePackages: z.array(WorktreeSparsePath).max(128).optional(),
+};
+
+/** A pnpm recipe for the selected targets, never a claim of a warm cache. */
+export const WorktreeDependencyPlan = z.object({
+  manager: z.literal("pnpm"),
+  lockfileBlob: z.string(),
+  command: z.string().min(1).max(2_000),
+});
+export type WorktreeDependencyPlan = z.infer<typeof WorktreeDependencyPlan>;
+
+/** Choices are read from a single committed revision only when the picker opens. */
+export const WorktreeSparseChoices = z.object({
+  commit: z.string(),
+  packages: z.array(z.object({ path: WorktreeSparsePath, name: z.string().nullable() })),
+  directories: z.array(WorktreeSparsePath),
+  limited: z.boolean(),
+});
+export type WorktreeSparseChoices = z.infer<typeof WorktreeSparseChoices>;
+
+export const WorktreeSparsePlan = z.object({
+  commit: z.string(),
+  targets: z.array(WorktreeSparsePath),
+  dependencies: z.array(WorktreeSparsePath),
+  paths: z.array(WorktreeSparsePath).max(128),
+  install: WorktreeDependencyPlan.optional(),
+});
+export type WorktreeSparsePlan = z.infer<typeof WorktreeSparsePlan>;
+
+/** Read-only checks of direct local workspace links at the target HEAD. */
+export const WorktreeDependencyCheck = z.object({
+  commit: z.string(),
+  targets: z.array(WorktreeSparsePath),
+  /** The committed package closure, when returned by a supporting Host. */
+  paths: z.array(WorktreeSparsePath).max(128).optional(),
+  install: WorktreeDependencyPlan.optional(),
+  checkedLinks: z.number().int().nonnegative(),
+  status: z.enum(["blocked", "missing_links", "links_verified", "no_local_links"]),
+  issues: z.array(
+    z.object({
+      kind: z.enum([
+        "unsupported",
+        "missing_input",
+        "changed_input",
+        "unsafe_path",
+        "missing_link",
+        "wrong_link",
+        "unreadable",
+      ]),
+      path: z.string(),
+      expected: z.string().optional(),
+    }),
+  ),
+});
+export type WorktreeDependencyCheck = z.infer<typeof WorktreeDependencyCheck>;
+
+/** The effective checkout scope recorded by Git for one Workspace. */
+export const WorktreeSparseCheckoutMode = z.enum(["full", "sparse"]);
+export type WorktreeSparseCheckoutMode = z.infer<typeof WorktreeSparseCheckoutMode>;
+
+export const WorktreeSparseCheckout = z.object({
+  mode: WorktreeSparseCheckoutMode,
+  // Read models also represent scopes set outside Ramulus, beyond the write limit.
+  paths: z.array(z.string()),
+  /** Null means the repository was configured by an older Git or uses non-cone patterns. */
+  coneMode: z.boolean().nullable().optional(),
+  /** Null means the repository did not expose the index.sparse setting. */
+  sparseIndex: z.boolean().nullable().optional(),
+});
+export type WorktreeSparseCheckout = z.infer<typeof WorktreeSparseCheckout>;
+
+/** Git cone directories include their descendants, but not siblings with a
+ * common name prefix. Fold nested selections even when the parent comes last. */
+export function additionalSparsePaths(current: readonly string[], requested: readonly string[]): string[] {
+  const existing = new Set(current);
+  const selected = new Set(requested);
+  return [...selected].filter((path) => {
+    if (existing.has(path)) return false;
+    for (let slash = path.lastIndexOf("/"); slash > 0; slash = path.lastIndexOf("/", slash - 1)) {
+      const parent = path.slice(0, slash);
+      if (existing.has(parent) || selected.has(parent)) return false;
+    }
+    return true;
+  });
+}
 
 export const WorktreeBootstrapRunStatus = z.enum([
   "pending",
@@ -75,6 +191,7 @@ export const WorktreeInlineCreateSpec = z.object({
   carryChanges: WorktreeCarryChangesMode.default("none").optional(),
   includeUntracked: z.boolean().default(true).optional(),
   runBootstrap: z.boolean().default(true).optional(),
+  ...SparseSelection,
 });
 export type WorktreeInlineCreateSpec = z.infer<typeof WorktreeInlineCreateSpec>;
 
@@ -86,11 +203,19 @@ export const WorktreeOperation = z.object({
   gitCommonDir: z.string().nullable(),
   sourceWorkspaceId: Id.nullable(),
   targetPath: z.string(),
+  /** Workspaces covered by a cascade removal or merge with source cleanup. */
+  additionalWorkspaceIds: z.array(Id).optional(),
   branch: z.string().nullable(),
   status: WorktreeOperationStatus,
   workspaceId: Id.nullable(),
   projectId: Id.nullable(),
   error: z.string().nullable(),
+  /** Desired sparse checkout state for a durable `worktree.sparse.*` operation. */
+  sparseCheckout: WorktreeSparseCheckout.nullable().optional(),
+  /** Revision checked before creating a new sparse checkout. */
+  sparseCommit: z.string().optional(),
+  /** State before changing the cone, so recovery can recognize an unapplied request. */
+  previousSparseCheckout: WorktreeSparseCheckout.optional(),
   createdAt: z.number().int(),
   updatedAt: z.number().int(),
 });
@@ -130,6 +255,42 @@ export const GitBranchListResult = z.object({
   remote: z.array(GitBranchInfo),
 });
 export type GitBranchListResult = z.infer<typeof GitBranchListResult>;
+
+/**
+ * Select the repository's default branch as the base for a new worktree.
+ * Prefer the origin-tracking ref when it is available, then the local default
+ * branch. Only fall back to the current checkout after a successful read.
+ */
+export function defaultWorktreeBaseRef(
+  data: Pick<GitBranchListResult, "defaultBranch" | "local" | "remote">,
+  current: string | null | undefined,
+): string {
+  const defaultBranch = data.defaultBranch?.trim();
+  if (defaultBranch) {
+    const originRef = data.remote.find((branch) => branch.name === `origin/${defaultBranch}`)?.name;
+    if (originRef) return originRef;
+    // A local branch can itself be named origin/topic. Keep the exact name
+    // before normalizing a prefixed default from an older Host.
+    if (data.local.some((b) => b.name === defaultBranch) || data.remote.some((b) => b.name === defaultBranch))
+      return defaultBranch;
+    return defaultBranch.replace(/^origin\//, "");
+  }
+  return current?.trim() || "HEAD";
+}
+
+/** A restored Workbench selection can precede the branch list. Never fetch
+ * a symbolic HEAD, revision expression or a known local-only branch. */
+export function shouldRefreshWorktreeBase(
+  ref: string,
+  branches: Pick<GitBranchListResult, "remote"> | null | undefined,
+  current?: string | null,
+): boolean {
+  return (
+    ref.startsWith("origin/") &&
+    ref !== "origin/HEAD" &&
+    (branches ? branches.remote.some((branch) => branch.name === ref) : ref !== current && !/[~^:]|@\{|\.\./.test(ref))
+  );
+}
 
 export const GhCliStatus = z.enum(["ready", "not_installed", "not_authenticated"]);
 export type GhCliStatus = z.infer<typeof GhCliStatus>;
@@ -181,6 +342,8 @@ export const WorktreeEntry = z.object({
     }),
   ),
   attentionCount: z.number().int().nonnegative(),
+  /** Git sparse-checkout state when the Host could inspect this worktree. */
+  sparseCheckout: WorktreeSparseCheckout.optional(),
 });
 export type WorktreeEntry = z.infer<typeof WorktreeEntry>;
 

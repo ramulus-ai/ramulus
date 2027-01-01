@@ -1,8 +1,23 @@
-# Conflict Check, Sync & Merge
+# Check conflicts and integrate a Worktree
 
-- `ramulus worktree check-conflicts <srcWs> --into <dstWs> --json` uses `git merge-tree --write-tree` in memory — it never modifies any working tree, index, or branch ref.
-- Before `worktree sync` or `worktree merge`:
-  - Ensure neither source nor target worktree has an active writing Agent.
-  - Ensure working trees are clean (no uncommitted files) and have no unreleased `unknown` Runs.
-- Prefer `--strategy merge` or `--strategy ff` for clear provenance; pass `--delete-source` on `worktree merge` to archive and remove the merged worktree atomically after success.
-- Never delete a `primary: true` main worktree.
+## Review the right revisions
+
+Confirm the source and destination IDs, branches and worktree paths. Inspect local changes in both directories. The following commands compare revisions. Uncommitted edits need separate review.
+
+```sh
+ramulus worktree diff "$TARGET_WS" "$SOURCE_WS" --stat --json
+ramulus worktree check-conflicts "$SOURCE_WS" --into "$TARGET_WS" --json
+```
+
+Git’s merge-tree probe leaves the working files, index and branch refs unchanged. A clean probe still requires the relevant build and tests. Recheck if either branch advances. Expand a sparse checkout before resolving conflicts that require additional directories.
+
+## Change branches only when authorized
+
+- Check for active writers, pending operations and unresolved work. Preserve local edits. Follow the repository’s branch protection and review process.
+- Preview synchronization with `ramulus worktree sync "$SOURCE_WS" --from "$BASE_REF" --strategy merge --dry-run --json`. Removing `--dry-run` performs the merge. The default sync strategy is rebase.
+- If local integration is approved, `ramulus worktree merge "$SOURCE_WS" --into "$TARGET_WS" --strategy ff --json` requests a fast-forward. Confirm the resulting revision. Do not change strategy silently if it fails.
+- Keep removal separate unless expressly requested. With `--delete-source`, a merge can succeed while cleanup fails. Inspect `data.cleanupWarning` and the Worktree list before any follow-up.
+
+## Retire an authorized checkout
+
+Check ignored files, work in progress, running Agents, child Worktrees and branch retention. Default removal can stop tasks, discard changes, delete the branch and cascade to children. For a clean derived checkout whose branch should survive, use `ramulus worktree remove "$SOURCE_WS" --keep-branch --no-force-dirty --no-force-unmerged --children block --json`. Preserve the primary checkout. On timeout, use [recovery](worktree-reconcile.md).

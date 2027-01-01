@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { PtyHolderClient } from "./pty-holder-client.ts";
 import {
   TerminalScrollback,
   Terminals,
@@ -7,6 +8,36 @@ import {
   terminalShellArgs,
   trimScrollback,
 } from "./terminals.ts";
+
+it("does not replay a dependency installer locally when its holder spawn response is lost", async () => {
+  const terminals = new Terminals({
+    holder: { serviceDir: process.cwd(), hostId: "test", dataEpoch: "test", instanceId: "test" },
+  });
+  const connect = vi.spyOn(PtyHolderClient.prototype, "ensureConnected").mockResolvedValue();
+  const spawn = vi.spyOn(PtyHolderClient.prototype, "spawn").mockRejectedValue(new Error("lost reply"));
+  const list = vi.spyOn(PtyHolderClient.prototype, "list").mockResolvedValue([]);
+  const local = vi
+    .spyOn(terminals as unknown as { spawnPtyInto: () => Promise<void> }, "spawnPtyInto")
+    .mockResolvedValue();
+  try {
+    await expect(
+      terminals.create("workspace", process.cwd(), {
+        cols: 80,
+        rows: 24,
+        ownerKind: "system",
+        purpose: "worktree-deps",
+        command: "echo test",
+      }),
+    ).rejects.toMatchObject({ terminalId: expect.any(String) });
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(local).not.toHaveBeenCalled();
+    expect(terminals.list()).toEqual([]);
+  } finally {
+    await terminals.closeAll();
+    for (const spy of [connect, spawn, list, local]) spy.mockRestore();
+  }
+});
 
 describe("terminalShell", () => {
   it("preserves the portable Linux tool path without changing other login shells", () => {

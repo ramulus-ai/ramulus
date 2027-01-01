@@ -5,6 +5,7 @@ import { existsSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import {
+  additionalSparsePaths,
   type CommandOf,
   type GitBranchListResult,
   type GitHubRepoListResult,
@@ -24,9 +25,15 @@ import {
   type WorktreeBootstrapRunStatus,
   type WorktreeCarryChangesMode,
   type WorktreeConflictReport,
+  type WorktreeDependencyCheck,
   type WorktreeDiffResult,
   type WorktreeEntry,
+  type WorktreeInlineCreateSpec,
   type WorktreeOperation,
+  type WorktreeSparseCheckout,
+  type WorktreeSparseChoices,
+  type WorktreeSparseFile,
+  type WorktreeSparsePlan,
   workspaceNameFromPath,
 } from "@ramulus/core";
 import { CachedFetcher } from "../util/cached-fetcher.ts";
@@ -37,8 +44,10 @@ import type { GitCloneTracker } from "../workspace/git-clone.ts";
 import {
   applyDirtyChangesSnapshot,
   buildGitHubCompareUrl,
+  canAddDependencyLinks,
   captureDirtyChangesSnapshot,
   checkConflictsMergeTree,
+  checkWorktreeDependencies,
   cleanSourceDirtyChanges,
   copyBootstrapFiles,
   createGitWorktree,
@@ -52,23 +61,59 @@ import {
   fetchGitRemote,
   GitWorktreeError,
   getUpstreamStatus,
+  hasWorktreeIndex,
+  inspectSparseCheckout,
+  inspectSparseFile,
   listGitBranches,
   listGitHubReposViaGh,
   listRepoPrsViaGh,
+  listSparseChoices,
   listWorktreesPorcelain,
   mergeIntoTargetWorktree,
+  normalizeSparseCheckoutPaths,
+  planSparseCheckout,
   probeGhCli,
   pushGitBranch,
+  refreshWorktreeBase,
   removeGitWorktree,
   revListAheadBehind,
   scanRootDirectory,
+  setSparseCheckout,
   sha256Hex,
+  sparseCheckoutForList,
+  sparseCommit,
+  sparseFileOnDisk,
+  sparseLocalChanges,
+  sparseScopeContainsPath,
   syncGitWorktree,
+  verifySparseDirectories,
   withGitAbortSignal,
   withGitEnv,
 } from "../workspace/worktree.ts";
+import { prepareFromStore, preparePolicy } from "../workspace/worktree-prepare.ts";
+import { addMissingLinks } from "../workspace/worktree-repair.ts";
 import { CommandError } from "./command-error.ts";
 import type { CommandStore, WorkspaceDirectory } from "./ports.ts";
+
+/** Keep inline creation identical for transfers, immediate and deferred assignments, and peers. */
+export function inlineWorktreeInput(
+  spec: WorktreeInlineCreateSpec,
+  sourceWorkspaceId: string,
+): Omit<CommandOf<"worktree.create">, "commandId" | "type"> {
+  return {
+    ...spec,
+    sourceWorkspaceId: spec.sourceWorkspaceId ?? sourceWorkspaceId,
+    createBranch: spec.createBranch ?? true,
+    baseRef: spec.baseRef ?? null,
+    path: spec.path ?? null,
+    name: spec.name ?? null,
+    projectId: null,
+    grantToCaller: true,
+    carryChanges: spec.carryChanges ?? "none",
+    includeUntracked: spec.includeUntracked ?? true,
+    runBootstrap: spec.runBootstrap ?? true,
+  };
+}
 
 export interface WorktreeServiceOptions {
   repo: CommandStore;
@@ -89,7 +134,8 @@ export interface WorktreeServiceOptions {
     },
   ) => void;
   stopWorkspacesForRemoval?: (workspaceIds: readonly string[], reason: string) => Promise<void>;
-  runBootstrapCommand?: (workspaceId: string, cwd: string, command: string) => Promise<string | null>;
+  runBootstrapCommand?: (workspaceId: string, cwd: string, command: string, once?: boolean) => Promise<string | null>;
+  activeDependencyInstall?: (workspaceId: string) => string | undefined;
   revokeAgentSession?: (agentId: string) => void;
   reserveTurnOrder?: (agentId: string, turnId: string, order: number) => void;
   getEnv?: () => NodeJS.ProcessEnv;
@@ -166,6 +212,18 @@ interface CachedWorktreeGitRow {
   upstream: string | null;
   upstreamAhead: number | null;
   upstreamBehind: number | null;
+  sparseCheckout: WorktreeSparseCheckout | null;
+}
+
+function sameSparseScope(left: WorktreeSparseCheckout, right: WorktreeSparseCheckout): boolean {
+  if (left.mode !== right.mode) return false;
+  if (left.mode === "full") return true;
+  if (left.coneMode !== right.coneMode) return false;
+  if (!left.coneMode) return JSON.stringify(left.paths) === JSON.stringify(right.paths);
+  // Git canonicalizes the order and folds descendants into their parent.
+  return (
+    !additionalSparsePaths(left.paths, right.paths).length && !additionalSparsePaths(right.paths, left.paths).length
+  );
 }
 
 interface RepoPrCacheEntry {
@@ -199,9 +257,9 @@ export class WorktreeService {
   private readonly stopWorkspacesForRemoval:
     | ((workspaceIds: readonly string[], reason: string) => Promise<void>)
     | undefined;
-  private readonly runBootstrapCommand:
-    | ((workspaceId: string, cwd: string, command: string) => Promise<string | null>)
-    | undefined;
+  private readonly runBootstrapCommand: WorktreeServiceOptions["runBootstrapCommand"];
+  private readonly startingInstalls = new Set<string>();
+  private readonly activeDependencyInstall: WorktreeServiceOptions["activeDependencyInstall"];
   private readonly revokeAgentSession: ((agentId: string) => void) | undefined;
   private readonly reserveTurnOrder: ((agentId: string, turnId: string, order: number) => void) | undefined;
   private readonly getEnv: (() => NodeJS.ProcessEnv) | undefined;
@@ -225,6 +283,7 @@ export class WorktreeService {
     this.closeWorkspaceTerminals = options.closeWorkspaceTerminals;
     this.stopWorkspacesForRemoval = options.stopWorkspacesForRemoval;
     this.runBootstrapCommand = options.runBootstrapCommand;
+    this.activeDependencyInstall = options.activeDependencyInstall;
     this.revokeAgentSession = options.revokeAgentSession;
     this.reserveTurnOrder = options.reserveTurnOrder;
     this.getEnv = options.getEnv;
@@ -315,6 +374,7 @@ export class WorktreeService {
         continue;
       }
       try {
+        this.assertNotFenced(ws.path);
         this.assertCanRemoveWorktree(ws);
       } catch {
         skippedCount += 1;
@@ -345,6 +405,7 @@ export class WorktreeService {
       }
 
       try {
+        this.assertNotFenced(ws.path);
         await this.runWithEnv(() =>
           removeGitWorktree({
             baseRepoPath,
@@ -410,6 +471,7 @@ export class WorktreeService {
       bootstrapTerminalId?: string | null;
       bootstrapCommand?: string | null;
       bootstrapChecksum?: string | null;
+      sparsePaths?: string[];
     },
   ): void {
     if (!callerAgentId) return;
@@ -439,6 +501,7 @@ export class WorktreeService {
         ...(extra?.bootstrapTerminalId !== undefined ? { bootstrapTerminalId: extra.bootstrapTerminalId } : {}),
         ...(extra?.bootstrapCommand !== undefined ? { bootstrapCommand: extra.bootstrapCommand } : {}),
         ...(extra?.bootstrapChecksum !== undefined ? { bootstrapChecksum: extra.bootstrapChecksum } : {}),
+        ...(extra?.sparsePaths !== undefined ? { sparsePaths: extra.sparsePaths } : {}),
         sourceCommandId: op.commandId,
       });
       return;
@@ -484,6 +547,7 @@ export class WorktreeService {
       ...(extra?.bootstrapTerminalId !== undefined ? { bootstrapTerminalId: extra.bootstrapTerminalId } : {}),
       ...(extra?.bootstrapCommand !== undefined ? { bootstrapCommand: extra.bootstrapCommand } : {}),
       ...(extra?.bootstrapChecksum !== undefined ? { bootstrapChecksum: extra.bootstrapChecksum } : {}),
+      ...(extra?.sparsePaths !== undefined ? { sparsePaths: extra.sparsePaths } : {}),
       sourceCommandId: op.commandId,
     });
   }
@@ -501,6 +565,7 @@ export class WorktreeService {
     bootstrapTerminalId?: string | null;
     bootstrapCommand?: string | null;
     bootstrapChecksum?: string | null;
+    sparsePaths?: string[];
     message?: string | null;
   }): WorktreeOperation {
     const now = this.now();
@@ -531,6 +596,7 @@ export class WorktreeService {
         bootstrapTerminalId: params.bootstrapTerminalId ?? null,
         bootstrapCommand: params.bootstrapCommand ?? null,
         bootstrapChecksum: params.bootstrapChecksum ?? null,
+        ...(params.sparsePaths ? { sparsePaths: params.sparsePaths } : {}),
         message: params.message ?? null,
       });
     });
@@ -562,6 +628,368 @@ export class WorktreeService {
     if (ws.unavailable) throw new CommandError("workspace_unavailable", ws.unavailable);
     const project = this.repo.project(ws.projectId);
     return discoverWorktreeBootstrap(ws.path, ws, project);
+  }
+
+  /** Reads the effective Git sparse checkout scope for a Workspace. */
+  async inspectSparseCheckout(workspaceId: string): Promise<WorktreeSparseCheckout> {
+    const ws = this.repo.workspace(workspaceId);
+    if (!ws) throw new CommandError("not_found", "Workspace not found");
+    if (ws.unavailable) throw new CommandError("workspace_unavailable", ws.unavailable);
+    if (!ws.git || ws.git.repoSubpath) {
+      throw new CommandError("not_git_repo", "Sparse checkout requires a repository root Workspace");
+    }
+    try {
+      return await this.runWithEnv(() => inspectSparseCheckout(ws.path));
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw err;
+    }
+  }
+
+  async inspectSparseFile(workspaceId: string, file: string): Promise<WorktreeSparseFile> {
+    const ws = this.sparseWorkspace(workspaceId);
+    const dir = this.resolveWorkspaceDirectory(ws.path);
+    if (dir.status !== "available" || dir.path !== ws.path)
+      throw new CommandError("workspace_unavailable", "Workspace path changed");
+    try {
+      return await this.runWithEnv(async () => {
+        const [scope, commit] = await Promise.all([inspectSparseCheckout(ws.path), sparseCommit(ws.path, "HEAD")]);
+        return inspectSparseFile(ws.path, file, scope, commit);
+      });
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw err;
+    }
+  }
+
+  async sparseChoices(workspaceId: string, ref: string): Promise<WorktreeSparseChoices> {
+    const ws = this.sparseWorkspace(workspaceId);
+    try {
+      return await this.runWithEnv(() => listSparseChoices(ws.path, ref));
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw err;
+    }
+  }
+
+  async planSparseCheckout(
+    workspaceId: string,
+    packages: string[],
+    paths: string[],
+    ref?: string,
+  ): Promise<WorktreeSparsePlan> {
+    const ws = this.sparseWorkspace(workspaceId);
+    try {
+      return await this.runWithEnv(() => planSparseCheckout(ws.path, packages, paths, ref, true));
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw err;
+    }
+  }
+
+  private sparseWorkspace(workspaceId: string): Workspace {
+    const ws = this.repo.workspace(workspaceId);
+    if (!ws) throw new CommandError("not_found", "Workspace not found");
+    if (ws.archived) throw new CommandError("archived", "Workspace is archived");
+    if (ws.unavailable) throw new CommandError("workspace_unavailable", ws.unavailable);
+    if (!ws.git) throw new CommandError("not_git_repo", "Workspace is not a Git repository");
+    if (ws.git.repoSubpath) {
+      throw new CommandError("not_git_repo", "Sparse checkout requires a repository root Workspace");
+    }
+    return ws;
+  }
+
+  /** Reserve the destination in the command transaction, before any async Git read. */
+  prepareSparseCheckout(
+    cmd: CommandOf<"worktree.sparse.set" | "worktree.sparse.add">,
+    callerAgentId: string | null = null,
+    revalidate?: () => boolean,
+  ): () => Promise<Record<string, string>> {
+    const workspace = this.sparseWorkspace(cmd.workspaceId);
+    const add = cmd.type === "worktree.sparse.add";
+    const mode = add ? "sparse" : cmd.mode;
+    let paths: string[];
+    try {
+      paths = normalizeSparseCheckoutPaths(cmd.paths);
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw err;
+    }
+    if (mode === "full" && paths.length > 0) {
+      throw new CommandError("full_sparse_paths", "A full checkout cannot include sparse paths");
+    }
+    const packages = add ? (cmd.sparsePackages ?? []) : [];
+    const review = add ? cmd.review : undefined;
+    if (review?.file) {
+      if (paths.length || packages.length || !review.file.includes("/"))
+        throw new CommandError("invalid_sparse_path", "Select a single file without folders or packages");
+      paths = [review.file.slice(0, review.file.lastIndexOf("/"))];
+    }
+    if (mode === "sparse" && paths.length === 0 && packages.length === 0) {
+      throw new CommandError("empty_sparse_paths", "A sparse checkout needs at least one repository-relative path");
+    }
+    this.assertNotFenced(workspace.path);
+    const now = this.now();
+    let op: WorktreeOperation = {
+      id: newId("wtop"),
+      commandId: cmd.commandId,
+      kind: "sparse",
+      repoKey: workspace.git?.repoKey ?? null,
+      gitCommonDir: workspace.git?.gitCommonDir ?? null,
+      sourceWorkspaceId: workspace.id,
+      targetPath: workspace.path,
+      branch: workspace.branch,
+      status: "pending",
+      workspaceId: workspace.id,
+      projectId: workspace.projectId,
+      error: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+    this.repo.saveWorktreeOp(op);
+    this.upsertWorktreeOpItem(callerAgentId, op, { sparsePaths: paths });
+
+    return () =>
+      this.runWithEnv(async () => {
+        let started = false;
+        try {
+          const current = await inspectSparseCheckout(workspace.path);
+          const assertReviewed = async (scope: WorktreeSparseCheckout) => {
+            if (!review) return;
+            if (
+              !sameSparseScope(scope, { mode: "sparse", coneMode: true, paths: review.currentPaths }) ||
+              (await sparseCommit(workspace.path, "HEAD")) !== review.commit
+            ) {
+              throw new GitWorktreeError("sparse_ref_changed", "The checkout changed. Review the selection again.");
+            }
+            if (review.file) {
+              const check = await inspectSparseFile(workspace.path, review.file, scope, review.commit);
+              if (check.status !== "excluded" || check.directory !== paths[0]) {
+                throw new GitWorktreeError("sparse_ref_changed", "The file changed. Check it again before expanding.");
+              }
+            }
+          };
+          await assertReviewed(current);
+          if (packages.length && current.mode === "sparse") {
+            paths = (await planSparseCheckout(workspace.path, packages, paths, review?.commit)).paths;
+          }
+          if (mode === "sparse" && current.mode === "sparse" && current.coneMode !== true) {
+            throw new GitWorktreeError(
+              "sparse_checkout_non_cone",
+              "Restore the full checkout before switching non-cone patterns to directories.",
+            );
+          }
+          // Adding to a full checkout must never shrink it. Use Git's native
+          // additive operation so unrelated paths are not lost on round-trip.
+          const desired: WorktreeSparseCheckout =
+            mode === "full" || (add && current.mode === "full")
+              ? { mode: "full", paths: [] }
+              : {
+                  mode: "sparse",
+                  paths: add
+                    ? normalizeSparseCheckoutPaths(additionalSparsePaths([], [...current.paths, ...paths]))
+                    : paths,
+                  coneMode: true,
+                  sparseIndex: add ? current.sparseIndex : true,
+                };
+          let actual = current;
+          if (!sameSparseScope(current, desired)) {
+            const expanding =
+              add ||
+              (current.mode === "sparse" &&
+                mode === "sparse" &&
+                current.paths.every((path) => paths.some((dir) => dir === path || path.startsWith(`${dir}/`))));
+            if (mode === "sparse" && !packages.length && !review?.file)
+              await verifySparseDirectories(workspace.path, paths, review?.commit);
+            if (!expanding && mode === "sparse") {
+              const unsafe = (await sparseLocalChanges(workspace.path)).filter(
+                (file) => !sparseScopeContainsPath(paths, file),
+              );
+              if (unsafe.length) {
+                throw new GitWorktreeError(
+                  "sparse_checkout_dirty_changes",
+                  `Refusing to hide local files outside the new sparse scope: ${unsafe.slice(0, 8).join(", ")}`,
+                );
+              }
+            }
+            if (review) {
+              // A package scan can take seconds. Recheck both inputs at the write boundary.
+              await assertReviewed(await inspectSparseCheckout(workspace.path));
+              op = { ...op, sparseCommit: review.commit };
+            }
+            const live = this.sparseWorkspace(workspace.id);
+            const details = readWorkspaceDetails(workspace.path);
+            if (
+              live.path !== workspace.path ||
+              !details.git ||
+              details.git.repoKey !== op.repoKey ||
+              details.git.repoSubpath ||
+              canonicalPathForWorktree(live.path) !== workspace.path
+            ) {
+              throw new CommandError("workspace_unavailable", "The target checkout changed during review");
+            }
+            if (revalidate && !revalidate()) throw new CommandError("forbidden", "Workspace access changed");
+            op = { ...op, branch: details.branch };
+            op = { ...op, previousSparseCheckout: current, sparseCheckout: desired, updatedAt: this.now() };
+            this.repo.write(() => this.repo.saveWorktreeOp(op));
+            started = true;
+            actual = await setSparseCheckout({ worktreePath: workspace.path, mode, paths, add: expanding });
+            if (review && (await sparseCommit(workspace.path, "HEAD")) !== review.commit) {
+              throw new GitWorktreeError("sparse_ref_changed", "HEAD changed while Git was adding directories");
+            }
+            if (review?.file && sparseFileOnDisk(workspace.path, review.file) !== "present") {
+              throw new GitWorktreeError("sparse_checkout_mismatch", "The reviewed file is still unavailable");
+            }
+            if (!sameSparseScope(desired, actual)) {
+              throw new GitWorktreeError(
+                "sparse_checkout_mismatch",
+                "Git reported an unexpected sparse scope. Inspect the checkout before reconciling.",
+              );
+            }
+          }
+          const completed: WorktreeOperation = {
+            ...op,
+            status: "completed",
+            sparseCheckout: actual,
+            updatedAt: this.now(),
+          };
+          this.repo.write(() => {
+            this.repo.saveWorktreeOp(completed);
+            this.upsertWorktreeOpItem(callerAgentId, completed, { sparsePaths: actual.paths });
+          });
+          return {
+            operationId: op.id,
+            workspaceId: workspace.id,
+            sparseMode: actual.mode,
+            sparsePaths: actual.paths.join(","),
+            ...(review?.file ? { checkedFile: review.file } : {}),
+          };
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          const failed: WorktreeOperation = {
+            ...op,
+            status: started ? "unknown" : "failed",
+            error: message,
+            updatedAt: this.now(),
+          };
+          this.repo.write(() => {
+            this.repo.saveWorktreeOp(failed);
+            this.upsertWorktreeOpItem(callerAgentId, failed, { message });
+          });
+          const code =
+            err instanceof GitWorktreeError || err instanceof CommandError ? err.code : "worktree_sparse_failed";
+          throw new CommandError(started ? "outcome_unknown" : code, message, { operationId: op.id });
+        } finally {
+          if (started) this.invalidateTelemetry(workspace.git?.repoKey);
+        }
+      });
+  }
+
+  async checkDependencies(workspaceId: string, packages: string[]): Promise<WorktreeDependencyCheck> {
+    return (await this.dependencyState(workspaceId, packages)).check;
+  }
+
+  private async dependencyState(workspaceId: string, packages: string[]) {
+    const ws = this.sparseWorkspace(workspaceId);
+    const dir = this.resolveWorkspaceDirectory(ws.path);
+    if (dir.status !== "available" || dir.path !== ws.path)
+      throw new CommandError("workspace_unavailable", "Workspace path changed");
+    try {
+      return await this.runWithEnv(() => checkWorktreeDependencies(ws.path, packages));
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw new CommandError("dependency_check_failed", "Unable to inspect the dependency layout");
+    }
+  }
+
+  /** Both paths share the same checkout fence. Only an operator can start a
+   * general install. Automatic preparation has no caller-controlled flags. */
+  async installDependencies(
+    cmd: CommandOf<"worktree.deps.prepare" | "worktree.deps.install">,
+    revalidate?: () => boolean,
+  ): Promise<Record<string, string>> {
+    const ws = this.sparseWorkspace(cmd.workspaceId);
+    this.assertNotFenced(ws.path);
+    const target = canonicalPathForWorktree(ws.path);
+    this.startingInstalls.add(target);
+    try {
+      const { check, localLinks } = await this.dependencyState(ws.id, cmd.packages);
+      if (check.commit !== cmd.commit)
+        throw new CommandError("dependency_revision_changed", "Review the current HEAD before installing");
+      if (!check.install || check.status === "blocked")
+        throw new CommandError(
+          "dependency_install_blocked",
+          "Resolve dependency input and link issues before installing",
+          { workspaceId: ws.id, issue: check.issues[0]?.kind ?? "unsupported" },
+        );
+      const automatic = cmd.type === "worktree.deps.prepare";
+      const env = this.getEnv?.() ?? process.env;
+      const policy =
+        automatic && ws.worktree && !ws.primary ? await preparePolicy(ws.path, check, localLinks, env) : null;
+      const repair = policy && typeof policy === "object" ? policy.links : null;
+      const safeToAdd = repair && (await this.runWithEnv(() => canAddDependencyLinks(ws.path, check.commit, repair)));
+      const current = this.sparseWorkspace(ws.id);
+      const dir = this.resolveWorkspaceDirectory(ws.path);
+      if (
+        current.path !== ws.path ||
+        current.git?.repoKey !== ws.git?.repoKey ||
+        dir.status !== "available" ||
+        dir.path !== ws.path
+      ) {
+        throw new CommandError("workspace_unavailable", "Workspace changed during dependency inspection");
+      }
+      this.assertNotFenced(ws.path, undefined, true);
+      if (revalidate && !revalidate()) throw new CommandError("forbidden", "Workspace access changed");
+      if (cmd.type === "worktree.deps.prepare") {
+        const result = { workspaceId: ws.id, commit: check.commit };
+        if (!current.worktree || current.primary || !policy)
+          return { ...result, status: "review_required", reason: "primary_checkout" };
+        if (policy === "reused") return { ...result, status: "reused" };
+        if (typeof policy === "object") {
+          if (!safeToAdd) return { ...result, status: "review_required", reason: "existing_modules" };
+          try {
+            await addMissingLinks(ws.path, policy);
+          } catch {
+            // A concurrent writer can win an exclusive create. Never remove their entry or fall back to pnpm.
+            return { ...result, status: "review_required", reason: "verification_failed" };
+          }
+        } else {
+          if (policy !== "eligible") return { ...result, status: "review_required", reason: policy };
+          const state = await prepareFromStore(ws.path, check.targets, env);
+          if (state === "unknown")
+            throw new CommandError("outcome_unknown", "Check dependency state before retrying preparation", result);
+          if (state !== "prepared") return { ...result, status: "review_required", reason: state };
+        }
+        const after = await this.dependencyState(ws.id, cmd.packages).catch(() => null);
+        if (
+          !after ||
+          after.check.commit !== check.commit ||
+          this.repo.workspace(ws.id)?.path !== ws.path ||
+          (after.check.status !== "links_verified" && after.check.status !== "no_local_links") ||
+          (await preparePolicy(ws.path, after.check, after.localLinks, env)) !== "reused"
+        )
+          return { ...result, status: "review_required", reason: "verification_failed" };
+        return { ...result, status: "prepared", ...(repair ? { repairedLinks: String(repair.length) } : {}) };
+      }
+      if (!this.runBootstrapCommand) throw new CommandError("bootstrap_unavailable", "Bootstrap terminal unavailable");
+      if (cmd.onlyIfMissing && check.status !== "missing_links") {
+        if (check.status === "links_verified")
+          return { workspaceId: ws.id, commit: check.commit, status: "links_verified" };
+        throw new CommandError("dependency_install_blocked", "No missing local links to repair");
+      }
+      const command = `${check.install.command}${cmd.offline ? " --offline" : ""}${cmd.ignoreScripts ? " --ignore-scripts" : ""}`;
+      let terminalId: string | null;
+      try {
+        terminalId = await this.runBootstrapCommand(ws.id, ws.path, command, true);
+      } catch (err) {
+        if (err instanceof CommandError) throw err;
+        throw new CommandError("outcome_unknown", "Check the workspace terminals before retrying the install");
+      }
+      if (!terminalId) throw new CommandError("bootstrap_unavailable", "Dependency terminal could not start");
+      return { workspaceId: ws.id, terminalId, commit: check.commit, command, status: "started" };
+    } finally {
+      this.startingInstalls.delete(target);
+    }
   }
 
   /** Trusts a Worktree bootstrap `setupCommand` by sha256 checksum on the Project or Workspace and optionally runs it. */
@@ -863,12 +1291,24 @@ export class WorktreeService {
     return withGitEnv(this.getEnv?.(), fn);
   }
 
-  private assertNotFenced(targetPath: string, ignoreOpId?: string): void {
-    const abs = resolve(targetPath);
+  private assertNotFenced(targetPath: string, ignoreOpId?: string, ownInstall = false): void {
+    const abs = canonicalPathForWorktree(targetPath);
+    const workspace = this.repo.workspaceByPath(this.hostId, abs);
+    const terminalId = workspace && this.activeDependencyInstall?.(workspace.id);
+    if (terminalId || (!ownInstall && this.startingInstalls.has(abs))) {
+      throw new CommandError(
+        "dependency_install_active",
+        "Wait for the dependency install to finish",
+        terminalId ? { terminalId } : {},
+      );
+    }
     for (const op of this.repo.worktreeOps()) {
       if (op.id === ignoreOpId) continue;
       if (op.status === "pending" || op.status === "unknown") {
-        if (resolve(op.targetPath) === abs) {
+        if (
+          canonicalPathForWorktree(op.targetPath) === abs ||
+          op.additionalWorkspaceIds?.some((id) => this.repo.workspace(id)?.path === abs)
+        ) {
           throw new CommandError(
             "worktree_destination_fenced",
             `Target path ${abs} has an unresolved operation ${op.id}; run reconcile first`,
@@ -1043,6 +1483,7 @@ export class WorktreeService {
                 const reg = byPath.get(wt.path) ?? null;
                 const isAccessible = !wt.prunable && existsSync(wt.path);
                 const dirtyFiles = isAccessible ? await dirtyFilesOf(wt.path, fetchSignal) : [];
+                const sparseCheckout = isAccessible ? await sparseCheckoutForList(wt.path) : null;
                 const isPrimary = wt.path === wsGit.primaryPath;
                 const originWs = reg?.originWorkspaceId ? byId.get(reg.originWorkspaceId) : undefined;
                 const compareBase = !isPrimary
@@ -1071,6 +1512,7 @@ export class WorktreeService {
                   upstream: upstreamStat.upstream,
                   upstreamAhead: upstreamStat.ahead,
                   upstreamBehind: upstreamStat.behind,
+                  sparseCheckout,
                 };
               }
             };
@@ -1120,6 +1562,7 @@ export class WorktreeService {
           baseRef: reg?.baseRef ?? null,
           activeAgents,
           attentionCount: wsAgents.filter((a) => !!a.attention).length,
+          ...(row.sparseCheckout ? { sparseCheckout: row.sparseCheckout } : {}),
         };
       });
     });
@@ -1626,10 +2069,25 @@ export class WorktreeService {
     const carryMode: WorktreeCarryChangesMode = cmd.carryChanges ?? "none";
     const includeUntracked = cmd.includeUntracked !== false;
     const runBootstrap = cmd.runBootstrap !== false;
+    if (cmd.refreshBase && !cmd.createBranch)
+      throw new CommandError("invalid", "An existing branch cannot be refreshed");
+    if (cmd.expectedSparseCommit && !cmd.sparsePaths?.length && !cmd.sparsePackages?.length) {
+      throw new CommandError("empty_sparse_paths", "Select at least one package or directory");
+    }
+    if ((cmd.sparsePaths?.length || cmd.sparsePackages?.length) && base.git.repoSubpath) {
+      throw new CommandError("not_git_repo", "Sparse checkout requires a repository root Workspace");
+    }
+    let sparsePaths: string[];
+    try {
+      sparsePaths = normalizeSparseCheckoutPaths(cmd.sparsePaths ?? []);
+    } catch (err) {
+      if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+      throw err;
+    }
 
     const now = this.now();
     const opId = newId("wtop");
-    const op: WorktreeOperation = {
+    let op: WorktreeOperation = {
       id: opId,
       commandId: cmd.commandId,
       kind: "create",
@@ -1642,6 +2100,16 @@ export class WorktreeService {
       workspaceId: null,
       projectId: cmd.projectId ?? base.projectId,
       error: null,
+      ...(sparsePaths.length > 0 || cmd.sparsePackages?.length
+        ? {
+            sparseCheckout: {
+              mode: "sparse" as const,
+              paths: sparsePaths,
+              coneMode: true,
+              sparseIndex: true,
+            },
+          }
+        : {}),
       createdAt: now,
       updatedAt: now,
     };
@@ -1649,11 +2117,16 @@ export class WorktreeService {
     this.upsertWorktreeOpItem(callerAgentId, op, {
       carryChanges: carryMode,
       bootstrapStatus: runBootstrap ? "pending" : "skipped",
+      sparsePaths,
     });
 
     return () =>
       this.runWithEnv(async () => {
         try {
+          const baseRef = cmd.refreshBase ? await refreshWorktreeBase(base.path, cmd.baseRef) : cmd.baseRef;
+          if (cmd.refreshBase && cmd.expectedSparseCommit && cmd.expectedSparseCommit !== baseRef) {
+            throw new GitWorktreeError("sparse_ref_changed", "The selected branch changed. Review the checkout again.");
+          }
           let snapshot: DirtyChangesSnapshot | null = null;
           if (carryMode === "copy" || carryMode === "move") {
             snapshot = await captureDirtyChangesSnapshot(base.path, includeUntracked);
@@ -1664,7 +2137,35 @@ export class WorktreeService {
             targetPath,
             branch: cmd.branch,
             createBranch: cmd.createBranch,
-            baseRef: cmd.baseRef,
+            baseRef,
+            sparsePaths,
+            sparsePackages: cmd.sparsePackages ?? [],
+            onPlan: (plan) => {
+              if (cmd.expectedSparseCommit && plan.commit !== cmd.expectedSparseCommit) {
+                throw new GitWorktreeError(
+                  "sparse_ref_changed",
+                  "The selected branch changed. Review the checkout again.",
+                );
+              }
+              if (snapshot) {
+                const outside = [...snapshot.trackedFiles, ...snapshot.untrackedFiles].filter(
+                  (file) => !sparseScopeContainsPath(plan.paths, file),
+                );
+                if (outside.length) {
+                  throw new GitWorktreeError(
+                    "sparse_carry_outside_scope",
+                    `Include all changed directories before carrying edits: ${outside.slice(0, 8).join(", ")}`,
+                  );
+                }
+              }
+              op = {
+                ...op,
+                sparseCommit: plan.commit,
+                sparseCheckout: { mode: "sparse", paths: plan.paths, coneMode: true, sparseIndex: true },
+                updatedAt: this.now(),
+              };
+              this.repo.write(() => this.repo.saveWorktreeOp(op));
+            },
           });
 
           let sourceCleanupWarning: string | null = null;
@@ -1678,12 +2179,17 @@ export class WorktreeService {
                 worktreePath: created.path,
                 forceDirty: true,
                 forceUnmerged: true,
-                deleteBranch: cmd.createBranch ? cmd.branch : null,
-              }).catch(() => {});
+                deleteBranch: created.branchWasCreated ? cmd.branch : null,
+              }).catch((error) => {
+                throw new GitWorktreeError(
+                  "outcome_unknown",
+                  `Cannot confirm Worktree rollback after carry failure: ${String(error)}`,
+                );
+              });
               throw applyErr;
             }
             if (carryMode === "move") {
-              const cleaned = await cleanSourceDirtyChanges(base.path, snapshot);
+              const cleaned = await cleanSourceDirtyChanges(base.path, snapshot, created.path);
               sourceCleanupWarning = cleaned.warning;
             }
           }
@@ -1755,6 +2261,7 @@ export class WorktreeService {
               copiedFiles,
               bootstrapCommand: discovery?.setupCommand ?? null,
               bootstrapChecksum: discovery?.setupChecksum ?? null,
+              sparsePaths: created.sparsePaths,
               ...(sourceCleanupWarning ? { message: sourceCleanupWarning } : {}),
             });
           });
@@ -1779,6 +2286,7 @@ export class WorktreeService {
                   bootstrapTerminalId,
                   bootstrapCommand: discovery.setupCommand,
                   bootstrapChecksum: discovery.setupChecksum,
+                  sparsePaths: created.sparsePaths,
                   ...(sourceCleanupWarning ? { message: sourceCleanupWarning } : {}),
                 });
               }
@@ -1792,18 +2300,25 @@ export class WorktreeService {
             workspaceId: wsId,
             path: created.path,
             branch: created.branch ?? cmd.branch,
+            branchCreated: String(created.branchWasCreated),
             carryChanges: carryMode,
             bootstrapStatus,
             ...(copiedFiles.length > 0 ? { copiedFiles: copiedFiles.join(",") } : {}),
             ...(bootstrapTerminalId ? { bootstrapTerminalId } : {}),
             ...(discovery?.setupCommand ? { bootstrapCommand: discovery.setupCommand } : {}),
             ...(discovery?.setupChecksum ? { bootstrapChecksum: discovery.setupChecksum } : {}),
+            ...(created.sparsePaths.length > 0 ? { sparsePaths: created.sparsePaths.join(",") } : {}),
             ...(sourceCleanupWarning ? { sourceCleanupWarning } : {}),
           };
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           this.repo.write(() => {
-            const failedOp: WorktreeOperation = { ...op, status: "failed", error: msg, updatedAt: this.now() };
+            const failedOp: WorktreeOperation = {
+              ...op,
+              status: err instanceof GitWorktreeError && err.code === "outcome_unknown" ? "unknown" : "failed",
+              error: msg,
+              updatedAt: this.now(),
+            };
             this.repo.saveWorktreeOp(failedOp);
             this.upsertWorktreeOpItem(callerAgentId, failedOp, {
               message: msg,
@@ -1825,6 +2340,7 @@ export class WorktreeService {
     const dir = this.resolveWorkspaceDirectory(cmd.path);
     if (dir.status !== "available")
       throw new CommandError("workspace_unavailable", "Worktree directory does not exist or is inaccessible");
+    this.assertNotFenced(dir.path);
     const existing = this.repo.workspaceByPath(this.hostId, dir.path);
     if (existing) {
       if (existing.archived) this.repo.saveWorkspace({ ...existing, archived: false });
@@ -1897,6 +2413,7 @@ export class WorktreeService {
       }
       if (seenPaths.has(dir.path)) continue;
       seenPaths.add(dir.path);
+      this.assertNotFenced(dir.path);
 
       const existing = this.repo.workspaceByPath(this.hostId, dir.path);
       if (existing) {
@@ -1958,6 +2475,7 @@ export class WorktreeService {
     if (ws.unavailable) throw new CommandError("workspace_unavailable", ws.unavailable);
     const wsGit = ws.git;
     if (!wsGit) throw new CommandError("not_git_repo", "Workspace is not a Git repository");
+    this.assertNotFenced(ws.path);
     const now = this.now();
     const opId = newId("wtop");
     const op: WorktreeOperation = {
@@ -2044,9 +2562,11 @@ export class WorktreeService {
       throw new CommandError("invalid", "Worktrees do not belong to the same Git repository");
     }
     const targetGit = target.git;
+    this.assertNotFenced(target.path);
     const sourceRef = source.branch ?? source.git.headCommit;
     if (!sourceRef) throw new CommandError("invalid", "Unable to resolve source worktree branch");
     if (cmd.deleteSource && !source.primary) {
+      this.assertNotFenced(source.path);
       this.assertCanRemoveWorktree(source);
       if ((cmd.childWorktreePolicy ?? "reparent") === "block") {
         const children = this.activeChildWorktreesOf(source.id);
@@ -2065,6 +2585,7 @@ export class WorktreeService {
       id: opId,
       commandId: cmd.commandId,
       kind: "merge",
+      ...(cmd.deleteSource && !source.primary ? { additionalWorkspaceIds: [source.id] } : {}),
       repoKey: target.git.repoKey,
       gitCommonDir: target.git.gitCommonDir,
       sourceWorkspaceId: source.id,
@@ -2179,6 +2700,7 @@ export class WorktreeService {
     }
     const targets = policy === "cascade" ? this.collectDescendantWorktreesBottomUp(ws) : [ws];
     const targetIds = targets.map((t) => t.id);
+    for (const target of targets) this.assertNotFenced(target.path);
 
     const now = this.now();
     const opId = newId("wtop");
@@ -2186,6 +2708,7 @@ export class WorktreeService {
       id: opId,
       commandId: cmd.commandId,
       kind: "remove",
+      ...(targets.length > 1 ? { additionalWorkspaceIds: targets.filter((t) => t.id !== ws.id).map((t) => t.id) } : {}),
       repoKey: wsGit?.repoKey ?? ws.id,
       gitCommonDir: wsGit?.gitCommonDir ?? ws.path,
       sourceWorkspaceId: ws.originWorkspaceId ?? null,
@@ -2267,7 +2790,10 @@ export class WorktreeService {
   }
 
   /** Reconciles an interrupted/unknown `worktree_operations` entry and clears its destination fence. */
-  reconcile(operationId: string, surface: "workspace" | "worktree"): Record<string, string> {
+  reconcile(
+    operationId: string,
+    surface: "workspace" | "worktree",
+  ): Record<string, string> | (() => Promise<Record<string, string>>) {
     const op = this.repo.worktreeOp(operationId);
     if (!op || (op.kind === "workspace_create") !== (surface === "workspace")) {
       throw new CommandError("not_found", "Operation record not found for this command");
@@ -2275,6 +2801,108 @@ export class WorktreeService {
     if (op.status === "completed" || op.status === "reconciled") {
       return { operationId: op.id, status: op.status, ...(op.workspaceId ? { workspaceId: op.workspaceId } : {}) };
     }
+    if (op.status === "pending") {
+      throw new CommandError("worktree_operation_pending", "A running Worktree operation cannot be reconciled");
+    }
+    if (op.status === "failed" && (op.kind === "sparse" || op.sparseCheckout)) {
+      // Preflight rejected the operation or rollback was confirmed. The path
+      // may now belong to another attempt, so never adopt it for this record.
+      return { operationId: op.id, status: op.status };
+    }
+    if (op.kind === "sparse" || (op.kind === "create" && op.sparseCheckout && existsSync(op.targetPath))) {
+      return () =>
+        this.runWithEnv(async () => {
+          const details = readWorkspaceDetails(op.targetPath);
+          const ws = op.workspaceId ? this.repo.workspace(op.workspaceId) : null;
+          // A missing volume is not evidence of a deleted checkout. Only a
+          // reachable originating repo can confirm a prunable linked tree.
+          if (
+            op.kind === "sparse" &&
+            ws?.unavailable &&
+            ws.worktree &&
+            ws.path === op.targetPath &&
+            !existsSync(ws.path)
+          ) {
+            const base = this.resolveBaseRepoPath(ws, this.repo.workspaces());
+            if (base && readWorkspaceDetails(base).git?.repoKey === op.repoKey) {
+              const entries = await listWorktreesPorcelain(base, undefined, { prefetchDirty: false });
+              if (
+                entries.some(
+                  (entry) =>
+                    entry.prunable &&
+                    entry.branch === op.branch &&
+                    canonicalPathForWorktree(entry.path) === canonicalPathForWorktree(ws.path),
+                )
+              ) {
+                return this.repo.write(() => {
+                  const current = this.repo.worktreeOp(op.id);
+                  if (current?.status !== "unknown" || current.updatedAt !== op.updatedAt || existsSync(ws.path)) {
+                    throw new CommandError("worktree_operation_changed", "Checkout changed during recovery");
+                  }
+                  this.assertNotFenced(ws.path, op.id);
+                  return { ...this.finishReconcile(op), sparseOutcome: "missing" };
+                });
+              }
+            }
+          }
+          if (
+            !details.git ||
+            details.git.repoKey !== op.repoKey ||
+            details.git.repoSubpath ||
+            details.branch !== op.branch ||
+            (op.kind === "create"
+              ? !details.worktree || !op.sparseCommit || details.git.headCommit !== op.sparseCommit
+              : !ws || ws.path !== op.targetPath || (!!op.sparseCommit && details.git.headCommit !== op.sparseCommit))
+          ) {
+            throw new CommandError(
+              "worktree_identity_mismatch",
+              "Cannot verify the original repository, checkout and branch",
+            );
+          }
+          let actual: WorktreeSparseCheckout;
+          try {
+            if (!(await hasWorktreeIndex(op.targetPath, op.kind === "create"))) {
+              throw new CommandError("sparse_checkout_incomplete", "Git has not initialized the checkout index");
+            }
+            actual = await inspectSparseCheckout(op.targetPath);
+          } catch (err) {
+            if (err instanceof GitWorktreeError) throw new CommandError(err.code, err.message);
+            throw err;
+          }
+          const applied = !!op.sparseCheckout && sameSparseScope(op.sparseCheckout, actual);
+          // No desired state means the command stopped during preflight, before a Git write.
+          if (
+            !applied &&
+            op.sparseCheckout &&
+            !(op.previousSparseCheckout && sameSparseScope(op.previousSparseCheckout, actual))
+          ) {
+            throw new CommandError(
+              "sparse_checkout_mismatch",
+              "The checkout matches neither the previous nor the requested scope. Inspect it before recovering.",
+            );
+          }
+          return this.repo.write(() => {
+            const current = this.repo.worktreeOp(op.id);
+            if (!current || current.status !== op.status || current.updatedAt !== op.updatedAt) {
+              throw new CommandError(
+                "worktree_operation_changed",
+                "Operation changed during recovery. Inspect its latest state.",
+              );
+            }
+            this.assertNotFenced(op.targetPath, op.id);
+            this.invalidateTelemetry(op.repoKey);
+            return {
+              ...this.finishReconcile(op),
+              sparseOutcome: applied ? "applied" : "unchanged",
+              sparseMode: actual.mode,
+            };
+          });
+        });
+    }
+    return this.finishReconcile(op);
+  }
+
+  private finishReconcile(op: WorktreeOperation): Record<string, string> {
     const exists = existsSync(op.targetPath);
     let workspaceId = op.workspaceId;
     if ((op.kind === "create" || op.kind === "workspace_create") && exists) {

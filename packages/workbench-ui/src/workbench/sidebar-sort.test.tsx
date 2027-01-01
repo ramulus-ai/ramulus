@@ -133,6 +133,7 @@ function renderSidebar(
   seedAgents: Agent[],
   seedBrowsers: BrowserSession[] = [],
   workspaces = (root: Workspace) => [root],
+  terminals: TerminalInfo[] = [],
 ) {
   const project: Project = { id: "p-1", name: "Ramulus", personal: false, createdAt: 10 };
   const workspace: Workspace = {
@@ -154,6 +155,7 @@ function renderSidebar(
     workspaces: workspaces(workspace),
     agents: seedAgents,
     browserSessions: seedBrowsers,
+    terminals,
   });
   const ui = createUiStore(null);
   const i18n = createI18n("zh-CN");
@@ -395,6 +397,26 @@ describe("WorkbenchSidebarBody default sort & calm recent-activity refresh", () 
 
     expect(ui.getState().wbSort).toBe("created");
     expect(rootAgentIds()).toEqual(["a2", "a1"]);
+  });
+
+  it.each([
+    [0, "已退出 (0)"],
+    [1, "已退出 (1)"],
+    [null, "状态未知"],
+  ] as const)("shows the actual install terminal exit %s instead of a live bootstrap", (exitCode, label) => {
+    const { container } = renderSidebar([], [], undefined, [
+      {
+        id: "term-install",
+        workspaceId: "w-1",
+        title: "pnpm install",
+        ownerKind: "system",
+        purpose: "worktree-deps",
+        running: false,
+        exitCode,
+      },
+    ]);
+    expect(container.querySelector(".sb-sess-group-row")?.textContent).toContain("独立会话");
+    expect(container.querySelector(".sb-sess-row")?.textContent).toContain(label);
   });
 
   it("keeps Live sessions anchored with user sessions before agent sessions in ascending creation order across activity bursts", () => {

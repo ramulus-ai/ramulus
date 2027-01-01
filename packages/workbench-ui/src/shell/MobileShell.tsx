@@ -239,7 +239,9 @@ function MobileRemoteHostChip({
 
 function selectMobileCreateWorkspace(api: ShellApi, nextWsId: string): void {
   api.ui.getState().set((s) => {
-    const cur = composerOf(s, MOBILE_CREATE_TARGET);
+    const current = composerOf(s, MOBILE_CREATE_TARGET);
+    if (current.pendingWorktree) return {};
+    const cur = current.workspaceId === nextWsId ? current : { ...current, draftWorktree: undefined };
     return {
       ws: nextWsId,
       comp: {
@@ -822,6 +824,7 @@ function MobileHubTopBar({
   const mobileScopeAll = useUi((s) => s.mobileScopeAll);
   const wsId = useUi((s) => s.ws);
   const submission = useAuthorizedSubmission(MOBILE_CREATE_TARGET);
+  const preparingWorktree = useUi((s) => Boolean(s.comp[MOBILE_CREATE_TARGET]?.pendingWorktree));
   const createWsPref = useUi((s) => s.comp[MOBILE_CREATE_TARGET]?.workspaceId ?? null);
   const projects = useHostTree((s) => s.projects);
   const workspaces = useHostTree((s) => s.workspaces);
@@ -927,6 +930,7 @@ function MobileHubTopBar({
           className="mob-scope-pill"
           aria-haspopup="dialog"
           aria-label={t("mobile.create.selectWorkspace")}
+          disabled={preparingWorktree}
           onClick={(e) => openCreateTargetPicker(e.currentTarget)}
         >
           <WorkspaceAvatar workspace={createWs} size="xs" />

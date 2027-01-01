@@ -1,5 +1,5 @@
 import { createHostStore, type HostSourceSummary } from "@ramulus/client";
-import { type Agent, GitBranchListResult, type Host, type Project, type Workspace } from "@ramulus/core";
+import { type Agent, GitBranchListResult, type Host, type Project, type Receipt, type Workspace } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
@@ -13,6 +13,7 @@ import { ShellContext } from "../shell/context.ts";
 import { draftBlobStore } from "../state/draft-store.ts";
 import { activeKey, createGroup } from "../state/layout.ts";
 import { createUiStore, UiContext } from "../state/ui-store.ts";
+import { type DraftWorktreeState, restoreWorktreeTarget } from "../state/worktree-draft.ts";
 import { OverlayLayer, OverlayProvider, useOverlays } from "../ui/overlays.tsx";
 import { createWorkbenchActions } from "./actions.tsx";
 import {
@@ -20,7 +21,6 @@ import {
   buildWorkspaceTargetSections,
   DraftTargetBar,
   DraftTrayActions,
-  type DraftWorktreeState,
   orderProjectWorkspaces,
   pickDefaultWorkspaceForProject,
 } from "./DraftTargetPickers.tsx";
@@ -557,6 +557,8 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
     fireEvent.click(wtBtn);
     const pop = within(document.querySelector<HTMLElement>(".pop.wt-draft-pop")!);
     expect(pop.getByRole("button", { name: "New Worktree" }).getAttribute("aria-pressed")).toBe("true");
+    expect(pop.getByRole("button", { name: "Advanced options" })).toBeTruthy();
+    expect(pop.queryByRole("switch")).toBeNull();
     expect(onChangeWorktree).toHaveBeenCalledWith({ mode: "new", branch: "", baseRef: null, carry: "none" });
     expect(wtBtn.getAttribute("aria-pressed")).toBe("true");
     fireEvent.change(pop.getByRole("textbox"), { target: { value: "feat/notes" } });
@@ -569,16 +571,53 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
     expect(reopened.queryByRole("textbox")).toBeNull();
   });
 
+  it.each(["copy", "move"] as const)("requires a fresh choice to %s working changes after a reload", (carry) => {
+    const state: DraftWorktreeState = { mode: "new", branch: "feat/check", baseRef: "main", carry };
+    const saved = { authority: "local", state };
+    expect(restoreWorktreeTarget(saved)?.state).toEqual({ ...state, carry: "none" });
+    expect(
+      restoreWorktreeTarget({
+        ...saved,
+        state: { ...state, install: { command: "pnpm install", targets: ["apps/web"] } },
+      })?.state.install,
+    ).toBeUndefined();
+    expect(restoreWorktreeTarget({ ...saved, state: { ...state, mode: "current" } })).toBeUndefined();
+  });
+
   const worktreeCases = [
     { baseRef: "main", scenario: "text only" },
     { baseRef: "origin/main", scenario: "attachments" },
     { baseRef: null, scenario: "retry" },
+    { baseRef: "main", scenario: "scoped" },
+    { baseRef: "main", scenario: "stale" },
+    { baseRef: "origin/main", scenario: "install stale commit" },
+    { baseRef: null, scenario: "ambiguous" },
+    { baseRef: null, scenario: "authority changed" },
+    { baseRef: null, scenario: "slow branches" },
+    { baseRef: "origin/main", scenario: "install" },
+    { baseRef: "origin/main", scenario: "install retry" },
+    { baseRef: "origin/main", scenario: "install lost reply" },
+    { baseRef: "origin/main", scenario: "install wrong links" },
+    { baseRef: "origin/main", scenario: "install cancel" },
   ];
   it.each(worktreeCases)(
     "sends the selected worktree base $baseRef independently of the new branch with $scenario",
     async ({ baseRef, scenario }) => {
       const client = createFixtureClient({ script: false, latencyMs: 0 });
       const current = "rebuild-desktop-renderer";
+      const rememberedReadOnly = scenario === "ambiguous" || scenario === "retry";
+      if (rememberedReadOnly) {
+        const { prefs, revision } = await client.getPermissionSettings!();
+        await client.updatePermissionSettings!({
+          revision,
+          prefs: {
+            ...prefs,
+            memoryMode: "workspace",
+            defaultMode: "ask",
+            byWorkspace: { "w-renderer": { mode: "read-only", updatedAt: 1 } },
+          },
+        });
+      }
       const branches = vi.fn(async () =>
         GitBranchListResult.parse({
           current,
@@ -590,9 +629,99 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           remote: [{ name: "origin/main", isRemote: true }],
         }),
       );
+      let loadBranches!: (result: GitBranchListResult) => void;
+      if (scenario === "slow branches")
+        branches.mockReturnValueOnce(
+          new Promise((resolve) => {
+            loadBranches = resolve;
+          }),
+        );
       client.gitBranches = branches;
+      const installing = scenario.startsWith("install");
+      const stale = scenario === "stale" || scenario === "install stale commit";
+      const needsReview = scenario === "install retry" || scenario === "install cancel";
+      const willPrepare = installing && !stale;
+      const scoped = scenario === "scoped" || stale || installing;
+      const setupLabel = "Install dependencies before starting the Agent";
+      const recipe = { manager: "pnpm" as const, command: "pnpm --filter web install", lockfileBlob: "lock" };
+      const reviewCommand = 'pnpm --filter "{apps/web}..." install';
+      const firstCommit = "a".repeat(40);
+      const nextCommit = "b".repeat(40);
+      let commit = firstCommit;
+      const choices = vi.fn(async () => ({
+        commit,
+        packages: [{ name: "@test/web", path: "apps/web" }],
+        directories: ["scripts"],
+        limited: false,
+      }));
+      const preview = vi.fn(async () => ({
+        commit,
+        targets: ["apps/web"],
+        ...(installing ? { install: recipe } : {}),
+        dependencies: ["packages/core"],
+        paths: ["apps/web", "packages/core"],
+      }));
+      client.workspaceSparseChoices = choices;
+      client.workspaceSparsePlan = preview;
+      const send = client.command.bind(client);
       const command = vi.spyOn(client, "command");
       const host = createHostStore(client);
+      const setupCommands = () =>
+        command.mock.calls.filter(([type]) => type === "worktree.deps.prepare" || type === "worktree.deps.install");
+      let finishPrepare!: () => void;
+      const preparing = new Promise<void>((resolve) => {
+        finishPrepare = resolve;
+      });
+      const checkLinks = vi.fn<NonNullable<typeof client.worktreeDependencies>>();
+      if (willPrepare) {
+        const links = { commit, targets: ["apps/web"], checkedLinks: 1, issues: [], install: recipe };
+        if (needsReview)
+          checkLinks.mockResolvedValueOnce({
+            ...links,
+            status: "missing_links",
+            install: { ...recipe, command: reviewCommand },
+          });
+        checkLinks.mockResolvedValue({
+          ...links,
+          status: scenario === "install wrong links" ? "missing_links" : "links_verified",
+        });
+        const receipts = new Map<string, Receipt>();
+        host.recoverReceipt = vi.fn(async (request) => receipts.get(request.commandId) ?? null);
+        command.mockImplementation(async (type, input, commandId) => {
+          if (type !== "worktree.deps.prepare" && type !== "worktree.deps.install") {
+            const result = await send(type, input, commandId);
+            receipts.set(result.commandId, result);
+            return result;
+          }
+          if (type === "worktree.deps.prepare") await preparing;
+          const target = { workspaceId: (input as { workspaceId: string }).workspaceId, commit };
+          const receipt: Receipt = {
+            commandId: commandId!,
+            at: 1,
+            status: "accepted",
+            error: null,
+            result:
+              type === "worktree.deps.install"
+                ? { ...target, terminalId: "term-setup" }
+                : needsReview
+                  ? { ...target, status: "review_required", reason: "cache_miss" }
+                  : { ...target, status: "prepared" },
+          };
+          receipts.set(receipt.commandId, receipt);
+          return type === "worktree.deps.prepare" && scenario === "install lost reply"
+            ? {
+                ...receipt,
+                status: "rejected",
+                result: null,
+                error: { code: "outcome_unknown", message: "Lost reply" },
+              }
+            : receipt;
+        });
+        client.streamTerminal = vi.fn(async function* () {
+          yield { type: "exit" as const, exitCode: 0 };
+        });
+        client.worktreeDependencies = checkLinks;
+      }
       const ui = createUiStore(null);
       const i18n = createI18n("en");
       const tabKey = "new:w-renderer:base";
@@ -600,7 +729,11 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
       const blobKey = `${tabKey}:notes`;
       const file = { name: "notes.txt", mime: "text/plain", kind: "file" as const, data: original };
       const refs =
-        scenario === "text only"
+        scenario === "text only" ||
+        scenario === "ambiguous" ||
+        scenario === "authority changed" ||
+        scenario === "slow branches" ||
+        scoped
           ? []
           : [
               await client.uploadAttachment!("w-renderer", file),
@@ -658,34 +791,218 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
       try {
         host.start();
         await waitFor(() => expect(host.getState().connection).toBe("live"));
-        render(
-          <I18nProvider i18n={i18n}>
-            <HostProvider store={host}>
-              <UiContext.Provider value={ui}>
-                <OverlayProvider>
-                  <Draft />
-                </OverlayProvider>
-              </UiContext.Provider>
-            </HostProvider>
-          </I18nProvider>,
-        );
+        const renderDraft = () =>
+          render(
+            <I18nProvider i18n={i18n}>
+              <HostProvider store={host}>
+                <UiContext.Provider value={ui}>
+                  <OverlayProvider>
+                    <Draft />
+                  </OverlayProvider>
+                </UiContext.Provider>
+              </HostProvider>
+            </I18nProvider>,
+          );
+        const page = renderDraft();
+        const reload = () => {
+          page.unmount();
+          const storageKey = "ramulus.test.worktree-draft";
+          localStorage.setItem(storageKey, JSON.stringify({ state: { comp: ui.getState().comp }, version: 1 }));
+          const restored = createUiStore(storageKey);
+          try {
+            ui.getState().set(() => ({ comp: restored.getState().comp }));
+          } finally {
+            restored.dispose();
+            localStorage.removeItem(storageKey);
+          }
+          renderDraft();
+        };
         fireEvent.click(screen.getByRole("button", { name: "New Worktree" }));
         const pop = within(document.querySelector<HTMLElement>(".wt-draft-pop")!);
         fireEvent.change(pop.getByRole("textbox", { name: "New branch name" }), { target: { value: "feat/check" } });
         await waitFor(() => expect(branches).toHaveBeenCalledTimes(1));
         if (baseRef) {
-          fireEvent.click(pop.getByRole("button", { name: /^From / }));
+          fireEvent.click(pop.getByRole("button", { name: "Advanced options" }));
+          const options = within(document.querySelector<HTMLElement>(".wt-draft-options")!);
+          fireEvent.click(await options.findByRole("button", { name: "From origin/main" }));
           const search = await screen.findByRole("searchbox", { name: "Base branch" });
           fireEvent.change(search, { target: { value: "missing" } });
           expect(await screen.findByText("No matches")).toBeTruthy();
           fireEvent.change(search, { target: { value: "main" } });
           fireEvent.click(await screen.findByRole("button", { name: baseRef }));
           expect(branches).toHaveBeenCalledTimes(1);
-          expect(pop.getByRole("button", { name: `From ${baseRef}` })).toBeTruthy();
+          expect(options.getByRole("button", { name: `From ${baseRef}` })).toBeTruthy();
+          expect(choices).not.toHaveBeenCalled();
+          if (scoped) {
+            fireEvent.click(options.getByRole("switch", { name: "Selective checkout" }));
+            const apply = options.getByRole("button", { name: "Save" }) as HTMLButtonElement;
+            expect(apply.disabled).toBe(true);
+            fireEvent.click(await options.findByRole("checkbox", { name: /@test\/web/ }));
+            await options.findByText("2 folders to check out");
+            const setup = options.queryByRole("switch", { name: setupLabel });
+            if (installing) {
+              expect(setup?.getAttribute("aria-checked")).toBe("false");
+              fireEvent.click(setup!);
+            } else expect(setup).toBeNull();
+            expect(preview).toHaveBeenCalledWith(
+              "w-renderer",
+              { packages: ["apps/web"], paths: [], ref: firstCommit },
+              expect.anything(),
+            );
+            expect(apply.disabled).toBe(false);
+          }
+          fireEvent.click(options.getByRole("button", { name: "Save" }));
+          if (scoped) {
+            fireEvent.click(await screen.findByRole("button", { name: /New Worktree.*feat\/check.*2 folders/ }));
+            const second = within(document.querySelector<HTMLElement>(".wt-draft-pop")!);
+            fireEvent.click(second.getByRole("button", { name: /Advanced options.*2 folders/ }));
+            const edit = within(document.querySelector<HTMLElement>(".wt-draft-options")!);
+            expect((await edit.findByRole("checkbox", { name: /@test\/web/ })).getAttribute("aria-checked")).toBe(
+              "true",
+            );
+            if (installing)
+              expect((await edit.findByRole("switch", { name: setupLabel })).getAttribute("aria-checked")).toBe("true");
+            fireEvent.click(edit.getByRole("switch", { name: "Selective checkout" }));
+            fireEvent.click(edit.getByRole("button", { name: "Cancel" }));
+          }
+        } else fireEvent.click(pop.getByRole("button", { name: "Done" }));
+        if (scenario === "slow branches") {
+          expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+          expect(command.mock.calls.some(([type]) => type === "worktree.create")).toBe(false);
+          loadBranches(
+            GitBranchListResult.parse({
+              current,
+              defaultBranch: "main",
+              local: [{ name: current }],
+              remote: [{ name: "origin/main", isRemote: true }],
+            }),
+          );
+          await waitFor(() =>
+            expect((screen.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(false),
+          );
         }
-        fireEvent.click(pop.getByRole("button", { name: "Done" }));
+        if (scenario === "scoped") {
+          reload();
+          expect(await screen.findByRole("button", { name: /New Worktree.*feat\/check.*2 folders/ })).toBeTruthy();
+          expect(choices).toHaveBeenCalledTimes(1);
+        }
         expect(command.mock.calls.some(([type]) => type === "worktree.create")).toBe(false);
+        if (stale) {
+          if (installing) {
+            const saved = ui.getState().comp[tabKey]?.draftWorktree?.state;
+            expect(saved?.scope?.commit).toBe(firstCommit);
+            expect(saved?.install?.command).toBe(recipe.command);
+          }
+          commit = nextCommit;
+          command.mockImplementationOnce(async (_type, _input, commandId) => ({
+            commandId: commandId!,
+            at: 1,
+            status: "rejected",
+            result: null,
+            error: { code: "sparse_ref_changed", message: "Revision changed" },
+          }));
+        }
+        if (scenario === "authority changed") {
+          const send = host.command.bind(host);
+          vi.spyOn(host, "command").mockImplementationOnce(async (type, input, id) => {
+            const result = await send(type, input, id);
+            host.scopeForResource = () => ({ hostId: "host-local", dataEpoch: "new-timeline", grantId: "new-grant" });
+            return result;
+          });
+        }
+        if (scenario === "ambiguous") {
+          const send = host.command.bind(host);
+          const recover = vi.fn();
+          host.recoverReceipt = recover;
+          vi.spyOn(host, "command").mockImplementationOnce(async (type, input, id) => {
+            const receipt = await send(type, input, id);
+            recover.mockResolvedValue(receipt);
+            return {
+              ...receipt,
+              status: "rejected",
+              result: null,
+              error: { code: "outcome_unknown", message: "Lost response" },
+            };
+          });
+        }
+        if (rememberedReadOnly) {
+          expect(ui.getState().comp[tabKey]?.perm).toBeNull();
+          expect(document.querySelector(".perm-chip")?.getAttribute("aria-label")).toContain("Read-only");
+        }
         fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        if (willPrepare) {
+          await waitFor(() => expect(setupCommands()).toHaveLength(1));
+          const attempt = ui.getState().comp[tabKey]?.pendingWorktree;
+          if (!attempt?.install) throw new Error("Expected a saved preparation request before launch");
+          const request = attempt.install;
+          const target = { workspaceId: request.workspaceId, packages: ["apps/web"], commit: firstCommit };
+          expect(target.workspaceId).toMatch(/^w-wt/);
+          expect(request).toEqual({
+            ...target,
+            type: "worktree.deps.prepare",
+            commandId: expect.any(String),
+          });
+          expect(setupCommands()).toEqual([["worktree.deps.prepare", target, request.commandId]]);
+          expect(screen.queryByRole("dialog", { name: "Install dependencies" })).toBeNull();
+          expect(command.mock.calls.some(([t]) => t === "agent.create")).toBe(false);
+          expect(checkLinks).not.toHaveBeenCalled();
+          expect(client.streamTerminal).not.toHaveBeenCalled();
+          finishPrepare();
+          if (scenario === "install lost reply") {
+            await screen.findByText("Installation outcome unconfirmed.");
+            expect(checkLinks).not.toHaveBeenCalled();
+            reload();
+            expect(ui.getState().comp[tabKey]?.pendingWorktree?.install).toEqual(request);
+            expect(ui.getState().drafts[tabKey]).toBe("Check branch");
+            fireEvent.click(await screen.findByRole("button", { name: "Check state" }));
+            await waitFor(() => expect(host.recoverReceipt).toHaveBeenCalledWith(request, expect.anything()));
+          } else if (needsReview) {
+            await screen.findByText("Some packages need to be downloaded.");
+            expect(screen.queryByRole("dialog", { name: "Install dependencies" })).toBeNull();
+            expect(checkLinks).not.toHaveBeenCalled();
+            fireEvent.click(screen.getByRole("button", { name: "Install dependencies" }));
+            const confirm = within(await screen.findByRole("dialog", { name: "Install dependencies" }));
+            expect(confirm.getByText(reviewCommand)).toBeTruthy();
+            expect(checkLinks).toHaveBeenCalledExactlyOnceWith(target.workspaceId, target.packages);
+            expect(setupCommands()).toHaveLength(1);
+            expect(client.streamTerminal).not.toHaveBeenCalled();
+            if (scenario === "install cancel") {
+              fireEvent.click(confirm.getByRole("button", { name: "Cancel" }));
+              await screen.findByText("Some packages need to be downloaded.");
+              await waitFor(() => expect(screen.queryByText(reviewCommand)).toBeNull());
+              expect(ui.getState().drafts[tabKey]).toBe("Check branch");
+              expect(ui.getState().comp[tabKey]?.pendingWorktree).toEqual(attempt);
+              expect(command.mock.calls.filter(([t]) => t === "worktree.create")).toHaveLength(1);
+              expect(command.mock.calls.some(([t]) => t === "agent.create")).toBe(false);
+              expect(setupCommands()).toHaveLength(1);
+              expect(client.streamTerminal).not.toHaveBeenCalled();
+              return;
+            }
+            fireEvent.click(confirm.getByRole("button", { name: "Install dependencies" }));
+          } else if (scenario === "install wrong links") {
+            await screen.findByText("Check dependency links and project files.");
+            expect(screen.queryByRole("button", { name: "Install dependencies" })).toBeNull();
+            expect(command.mock.calls.some(([t]) => t === "agent.create")).toBe(false);
+            fireEvent.click(screen.getByRole("button", { name: "Continue without installing" }));
+          }
+          if (scenario !== "install") {
+            await waitFor(() => expect(ui.getState().comp[tabKey]?.workspaceId).toBe(target.workspaceId));
+            expect(command.mock.calls.some(([t]) => t === "agent.create")).toBe(false);
+            expect(ui.getState().drafts[tabKey]).toBe("Check branch");
+            fireEvent.click(screen.getByRole("button", { name: "Send" }));
+          }
+          await waitFor(() => expect(checkLinks).toHaveBeenCalledTimes(needsReview ? 2 : 1));
+          expect(checkLinks).toHaveBeenLastCalledWith(target.workspaceId, target.packages, expect.anything());
+          if (needsReview) {
+            expect(setupCommands()[1]).toEqual([
+              "worktree.deps.install",
+              { ...target, offline: false, ignoreScripts: false },
+              expect.any(String),
+            ]);
+            expect(setupCommands()[1]?.[2]).not.toBe(request.commandId);
+            expect(client.streamTerminal).toHaveBeenCalledExactlyOnceWith("term-setup", expect.anything());
+          } else expect(client.streamTerminal).not.toHaveBeenCalled();
+        }
         await waitFor(() =>
           expect(command.mock.calls.find(([type]) => type === "worktree.create")?.[1]).toMatchObject({
             sourceWorkspaceId: "w-renderer",
@@ -694,6 +1011,66 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
             createBranch: true,
           }),
         );
+        const first = command.mock.calls.find(([type]) => type === "worktree.create")![1];
+        if (baseRef === "main") expect(first).not.toHaveProperty("refreshBase");
+        else expect(first).toMatchObject({ refreshBase: true });
+        if (scenario === "authority changed") {
+          await screen.findByText(/Reconnect to the original Host/);
+          expect(ui.getState().drafts[tabKey]).toBe("Check branch");
+          expect(ui.getState().comp[tabKey]?.workspaceId).toBe("w-renderer");
+          expect(command.mock.calls.some(([t]) => t === "agent.create")).toBe(false);
+          expect(command.mock.calls.filter(([t]) => t === "worktree.create")).toHaveLength(1);
+          return;
+        }
+        if (scoped)
+          expect(first).toMatchObject({
+            sparsePackages: ["apps/web"],
+            expectedSparseCommit: firstCommit,
+            runBootstrap: false,
+          });
+        else {
+          expect(first).toMatchObject({ runBootstrap: true });
+          expect(first).not.toHaveProperty("expectedSparseCommit");
+          expect(choices).not.toHaveBeenCalled();
+        }
+        if (stale) {
+          await screen.findByText("The branch changed. Review the selected folders.");
+          expect(command.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
+          expect(setupCommands()).toHaveLength(0);
+          fireEvent.click(screen.getByRole("button", { name: "Advanced options" }));
+          const review = within(document.querySelector<HTMLElement>(".wt-draft-options")!);
+          await review.findByText("2 folders to check out");
+          expect(preview).toHaveBeenLastCalledWith(
+            "w-renderer",
+            { packages: ["apps/web"], paths: [], ref: nextCommit },
+            expect.anything(),
+          );
+          if (installing) {
+            // The recipe is identical, but the first commit's selection must not carry over.
+            expect(review.getByRole("switch", { name: setupLabel }).getAttribute("aria-checked")).toBe("false");
+          }
+          fireEvent.click(review.getByRole("button", { name: "Save" }));
+          const saved = ui.getState().comp[tabKey]?.draftWorktree?.state;
+          expect(saved?.scope?.commit).toBe(nextCommit);
+          expect(saved?.install).toBeUndefined();
+          fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        }
+        if (scenario === "ambiguous") {
+          await screen.findByText("Creation outcome unconfirmed");
+          const pending = ui.getState().comp[tabKey]?.pendingWorktree;
+          expect(pending?.command.commandId).toBeTruthy();
+          reload();
+          expect(ui.getState().comp[tabKey]?.pendingWorktree).toEqual(pending);
+          expect(ui.getState().comp[tabKey]?.perm).toBe("read-only");
+          expect(ui.getState().drafts[tabKey]).toBe("Check branch");
+          fireEvent.click(screen.getByRole("button", { name: "Check state" }));
+          await waitFor(() => expect(ui.getState().comp[tabKey]?.workspaceId).toMatch(/^w-wt/));
+          expect(host.recoverReceipt).toHaveBeenCalledWith(pending?.command);
+          expect(ui.getState().comp[tabKey]?.draftWorktree).toBeUndefined();
+          expect(document.querySelector(".perm-chip")?.getAttribute("aria-label")).toContain("Read-only");
+          expect(command.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
+          fireEvent.click(screen.getByRole("button", { name: "Send" }));
+        }
         if (scenario === "retry") {
           await screen.findByText(/Not sent/);
           expect(command.mock.calls.some(([type]) => type === "agent.create")).toBe(false);
@@ -711,8 +1088,16 @@ describe("DraftTargetBar & Tier-4 Target Pickers", () => {
           const group = groups[`workbench@${ws}`];
           expect(group && activeKey(group)).toMatch(/^agent:/);
         });
-        expect(command.mock.calls.filter(([type]) => type === "worktree.create")).toHaveLength(1);
+        const creates = command.mock.calls.filter(([type]) => type === "worktree.create");
+        expect(creates).toHaveLength(stale ? 2 : 1);
+        if (stale) expect(creates[1]?.[1]).toMatchObject({ expectedSparseCommit: nextCommit });
+        expect(command.mock.calls.filter(([type]) => type === "agent.create")).toHaveLength(1);
         const sent = command.mock.calls.find(([type]) => type === "agent.create")?.[1];
+        if (willPrepare) {
+          expect(setupCommands()).toHaveLength(needsReview ? 2 : 1);
+          expect(sent).toMatchObject({ workspaceId: checkLinks.mock.calls[0]?.[0] });
+        } else expect(setupCommands()).toHaveLength(0);
+        if (rememberedReadOnly) expect(sent).toMatchObject({ permissionMode: "read-only" });
         if (refs.length) {
           const destination = upload.mock.calls.at(-1)![0];
           expect(upload.mock.calls.every(([id]) => id === destination)).toBe(true);

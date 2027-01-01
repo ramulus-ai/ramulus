@@ -434,6 +434,13 @@ export class WorktreeDiscoveryService {
     // Index ALL host workspaces (active + archived) by canonical path so archived workspaces
     // are never re-adopted or noisily re-suggested.
     const registeredPathKeys = new Set<string>();
+    // A linked directory exists before its index is populated. Only the
+    // creator or an explicit recovery can register it until that step finishes.
+    for (const op of this.repo.worktreeOps()) {
+      if (op.kind === "create" && (op.status === "pending" || op.status === "unknown")) {
+        registeredPathKeys.add(normalizePathComparisonKey(canonicalPath(op.targetPath), ci));
+      }
+    }
     const primaryByRepoKey = new Map<string, Workspace>();
     for (const w of hostWorkspaces) {
       registeredPathKeys.add(normalizePathComparisonKey(canonicalPath(w.path), ci));

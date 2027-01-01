@@ -1,9 +1,11 @@
 // Shared Repo-Family Worktree telemetry, fast auto-discovery hook & 3-minute TTL coalesced PR status hooks.
 import {
   DEFAULT_HOST_WORKTREE_DISCOVERY_SETTINGS,
+  defaultWorktreeBaseRef,
   type GitBranchListResult,
   type GitPrStatusResult,
   type ProjectWorktreeDiscovery,
+  shouldRefreshWorktreeBase,
   type Workspace,
   type WorktreeDiscoverySnapshot,
   type WorktreeEntry,
@@ -218,27 +220,16 @@ export function useWorkspaceGitBranches(ws: Workspace | null | undefined, enable
   );
 }
 
-/**
- * Select the repository's default branch as the base for a new worktree.
- * Prefer the origin-tracking ref when it is available, then the local default
- * branch. The current checkout is only a fallback for repositories whose
- * branch metadata has not loaded or has no default.
- */
-export function defaultWorktreeBaseRef(
-  data: Pick<GitBranchListResult, "defaultBranch" | "local" | "remote"> | null | undefined,
-  current: string | null | undefined,
-): string {
-  const defaultBranch = data?.defaultBranch?.trim();
-  if (defaultBranch) {
-    const normalizedDefault = defaultBranch.replace(/^origin\//, "");
-    const originRef = data?.remote.find((branch) => branch.name === `origin/${normalizedDefault}`)?.name;
-    if (originRef) return originRef;
-    if (data?.local.some((branch) => branch.name === normalizedDefault)) return normalizedDefault;
-    const remoteRef = data?.remote.find((branch) => branch.name === defaultBranch)?.name;
-    if (remoteRef) return remoteRef;
-    return normalizedDefault;
-  }
-  return current?.trim() || "HEAD";
+/** A missing branch list is not evidence that the current branch is the default.
+ * Keep explicit refs usable even if the Host cannot enumerate branches. */
+export function useWorktreeBase(ws: Workspace | null | undefined, explicit: string | null, enabled = true) {
+  const branches = useWorkspaceGitBranches(ws, enabled);
+  const { data, loading, refreshing, error } = branches;
+  const pending = enabled && explicit === null && (loading || refreshing);
+  const unavailable = enabled && explicit === null && !pending && (!data || !!error);
+  const ref = explicit?.trim() ?? (data && !pending && !unavailable ? defaultWorktreeBaseRef(data, data.current) : "");
+  const refresh = shouldRefreshWorktreeBase(ref, data, ws?.branch);
+  return { branches, ref, pending, unavailable, input: { baseRef: ref, ...(refresh ? { refreshBase: true } : {}) } };
 }
 
 /**

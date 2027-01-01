@@ -20,11 +20,15 @@ import {
   sortProjects,
   workspaceSignals,
 } from "../model/tree.ts";
+import type { ShellApi } from "../shell/api.ts";
 import { ShellContext, useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
+import type { DraftWorktreeState } from "../state/worktree-draft.ts";
 import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
-import { useWorkspaceGitBranches } from "./model/worktree-telemetry.ts";
+import { WizardFooter, WizardStep, WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
+import { useWorkspaceGitBranches, useWorktreeBase } from "./model/worktree-telemetry.ts";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
+import { useWorktreeScope, WorktreeScopePicker } from "./WorktreeScopePicker.tsx";
 
 const WS_SEARCH_THRESHOLD = 5;
 const PROJECT_FILTER_WS_THRESHOLD = 6;
@@ -1097,13 +1101,6 @@ export function DraftTargetBar({
 
 /* ── Composer Bottom Sub-Tray Worktree Popover & Workspace Actions ───────── */
 
-export interface DraftWorktreeState {
-  mode: "current" | "new";
-  branch: string;
-  baseRef: string | null;
-  carry: "none" | "copy" | "move";
-}
-
 function WorktreeBaseOptions({
   workspace,
   selected,
@@ -1183,7 +1180,7 @@ function WorktreeBaseOptions({
   );
 }
 
-export function DraftWorktreeBase({
+function DraftWorktreeBase({
   workspace,
   baseRef,
   defaultBaseRef,
@@ -1200,7 +1197,7 @@ export function DraftWorktreeBase({
   const t = useT();
   const current = workspace.branch ?? "HEAD";
   const selected = baseRef ?? defaultBaseRef ?? current;
-  const label = t("draft.wt.fromHint", { ref: selected });
+  const label = selected ? t("draft.wt.fromHint", { ref: selected }) : t("wt.pr.baseBranch");
   return (
     <button
       type="button"
@@ -1231,10 +1228,160 @@ export function DraftWorktreeBase({
   );
 }
 
+type DraftOptionsProps = {
+  workspace: Workspace;
+  initial: DraftWorktreeState;
+  dirtyCount: number;
+  onChange: (next: DraftWorktreeState) => void;
+};
+
+/** Keep changes local to the dialog until the user saves the draft settings. */
+function DraftOptionsBody({
+  workspace,
+  initial,
+  dirtyCount,
+  onChange,
+  close,
+}: DraftOptionsProps & { close: () => void }) {
+  const t = useT();
+  const [base, setBase] = useState(initial.baseRef);
+  const [carry, setCarry] = useState(initial.carry);
+  const api = useShell();
+  const [installChoice, setInstallChoice] = useState(
+    initial.install && { command: initial.install.command, commit: initial.scope?.commit },
+  );
+  const { ref: revision, branches, unavailable, pending } = useWorktreeBase(workspace, base);
+  const eligible = Boolean(workspace.git && !workspace.git.repoSubpath);
+  const scope = useWorktreeScope(workspace.id, revision, eligible, initial.scope);
+  const caps = api.host.directory?.sourceForWorkspace(workspace.id)?.capabilities;
+  const recipe = !caps || caps.includes("operate") ? scope.plan?.install : undefined;
+  const install =
+    recipe && scope.plan && installChoice?.command === recipe.command && installChoice.commit === scope.plan.commit
+      ? { command: recipe.command, targets: scope.plan.targets }
+      : undefined;
+  const ready = !!revision && (!scope.active || !!scope.reviewed);
+  return (
+    <form
+      className="wiz-form wt-wiz wt-draft-options"
+      onSubmit={(event) => {
+        event.preventDefault();
+        if (!ready) return;
+        onChange({
+          ...initial,
+          baseRef: revision,
+          carry: dirtyCount > 0 ? carry : "none",
+          scope: scope.reviewed,
+          install,
+        });
+        close();
+      }}
+    >
+      <WizardStep stepKey="options">
+        <div className="wt-draft-setting">
+          <span>{pending ? t("common.loading") : t("wt.pr.baseBranch")}</span>
+          <DraftWorktreeBase
+            workspace={workspace}
+            baseRef={base}
+            defaultBaseRef={revision}
+            disabled={false}
+            onChange={setBase}
+          />
+        </div>
+        {unavailable && (
+          <div className="notice err" role="alert">
+            <span className="grow">{t("wt.base.unavailable")}</span>
+            <button type="button" className="btn sm" onClick={() => void branches.refresh()}>
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
+        {dirtyCount > 0 && (
+          <div className="wt-pop-carry">
+            <span>{t("draft.wt.carryLabel")}</span>
+            <fieldset className="seg draft-wt-carry" aria-label={t("draft.wt.carryLabel")}>
+              {(["none", "copy", "move"] as const).map((mode) => (
+                <button key={mode} type="button" aria-pressed={carry === mode} onClick={() => setCarry(mode)}>
+                  {t(
+                    mode === "none"
+                      ? "draft.wt.carryClean"
+                      : mode === "copy"
+                        ? "draft.wt.carryCopy"
+                        : "draft.wt.carryMove",
+                  )}
+                </button>
+              ))}
+            </fieldset>
+          </div>
+        )}
+        {eligible && <WorktreeScopePicker scope={scope} disabled={false} onEdit={() => setInstallChoice(undefined)} />}
+        {recipe && (
+          <WizardToggleList>
+            <WizardToggleRow
+              title={t("wt.scope.beforeAgent")}
+              icon="download"
+              checked={!!install}
+              onChange={(checked) =>
+                setInstallChoice(checked ? { command: recipe.command, commit: scope.plan?.commit } : undefined)
+              }
+            />
+          </WizardToggleList>
+        )}
+      </WizardStep>
+      <WizardFooter onCancel={close} primaryLabel={t("common.save")} primaryDisabled={!ready} />
+    </form>
+  );
+}
+
+export function openDraftWorktreeOptions(api: ShellApi, props: DraftOptionsProps) {
+  api.overlays.dialog((close) => <DraftOptionsBody {...props} close={close} />, {
+    title: api.t("wt.wizard.advanced"),
+    cls: "wiz",
+  });
+}
+
+export function DraftWorktreeOptions({
+  disabled,
+  beforeOpen,
+  ...props
+}: DraftOptionsProps & { disabled: boolean; beforeOpen?: () => void }) {
+  const api = useShell();
+  const t = useT();
+  const { initial, dirtyCount } = props;
+  const summary = [
+    initial.scope && t("wt.scope.count", { count: initial.scope.count }),
+    initial.install && t("wt.scope.install"),
+    dirtyCount > 0 &&
+      initial.carry !== "none" &&
+      t(initial.carry === "copy" ? "draft.wt.carryCopy" : "draft.wt.carryMove"),
+    initial.baseRef && t("draft.wt.fromHint", { ref: initial.baseRef }),
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  return (
+    <button
+      type="button"
+      className="wt-draft-advanced"
+      aria-haspopup="dialog"
+      disabled={disabled}
+      onClick={() => {
+        beforeOpen?.();
+        openDraftWorktreeOptions(api, props);
+      }}
+    >
+      <span>{t("wt.wizard.advanced")}</span>
+      {summary && (
+        <span className="ell" title={summary}>
+          {summary}
+        </span>
+      )}
+      <Icon name="chev" cls="xs" />
+    </button>
+  );
+}
+
 function DraftWorktreePopover({
   workspace: ws,
   initial,
-  defaultBaseRef,
   dirtyCount,
   disabled,
   onChange,
@@ -1242,7 +1389,6 @@ function DraftWorktreePopover({
 }: {
   workspace: Workspace;
   initial: DraftWorktreeState;
-  defaultBaseRef?: string | undefined;
   dirtyCount: number;
   disabled: boolean;
   onChange: (next: DraftWorktreeState) => void;
@@ -1268,22 +1414,6 @@ function DraftWorktreePopover({
 
   return (
     <div className="wt-pop-body">
-      <div className="wt-pop-head">
-        <span className="wt-pop-title">
-          <Icon name="branch" cls="xs" />
-          <b>{t("draft.wt.new")}</b>
-        </span>
-        {st.mode === "new" ? (
-          <DraftWorktreeBase
-            workspace={ws}
-            baseRef={st.baseRef}
-            defaultBaseRef={defaultBaseRef}
-            disabled={disabled}
-            onChange={(baseRef) => commit({ baseRef })}
-          />
-        ) : null}
-      </div>
-
       <fieldset className="seg wt-pop-mode" aria-label={t("draft.wt.new")}>
         <button
           type="button"
@@ -1321,46 +1451,18 @@ function DraftWorktreePopover({
               }
             }}
           />
-          {dirtyCount > 0 ? (
-            <div className="wt-pop-carry">
-              <span className="wt-pop-carry-lbl">{t("draft.wt.carryLabel")}</span>
-              <div className="seg draft-wt-carry">
-                {(["none", "copy", "move"] as const).map((m) => (
-                  <button
-                    key={m}
-                    type="button"
-                    aria-pressed={st.carry === m}
-                    disabled={disabled}
-                    onClick={() => commit({ carry: m })}
-                  >
-                    {t(
-                      m === "none" ? "draft.wt.carryClean" : m === "copy" ? "draft.wt.carryCopy" : "draft.wt.carryMove",
-                    )}
-                  </button>
-                ))}
-              </div>
-            </div>
-          ) : null}
+          <DraftWorktreeOptions
+            workspace={ws}
+            initial={st}
+            dirtyCount={dirtyCount}
+            disabled={disabled}
+            beforeOpen={close}
+            onChange={onChange}
+          />
         </div>
       ) : null}
 
       <div className="wt-pop-foot">
-        {st.mode === "new" ? (
-          <button
-            type="button"
-            className="orch-foot-chip"
-            disabled={disabled}
-            onClick={() => {
-              commit({ mode: "current" });
-              close();
-            }}
-          >
-            <Icon name="reset" cls="xs" />
-            <span>{t("draft.wt.current")}</span>
-          </button>
-        ) : (
-          <span />
-        )}
         <button type="button" className="orch-foot-done" onClick={close}>
           {t("draft.orch.done")}
         </button>
@@ -1372,7 +1474,6 @@ function DraftWorktreePopover({
 export function DraftTrayActions({
   workspace: ws,
   disabled = false,
-  defaultBaseRef,
   worktreeEnabled = false,
   worktreeState,
   dirtyCount = 0,
@@ -1380,7 +1481,6 @@ export function DraftTrayActions({
 }: {
   workspace: Workspace;
   disabled?: boolean;
-  defaultBaseRef?: string | undefined;
   worktreeEnabled?: boolean;
   worktreeState?: DraftWorktreeState | undefined;
   dirtyCount?: number;
@@ -1389,11 +1489,13 @@ export function DraftTrayActions({
   const api = useShell();
   const t = useT();
   const historyImports = useRef(new Map<string, NativeHistoryImport>());
-  const latestWtRef = useRef({ onChangeWorktree, dirtyCount, disabled });
-  latestWtRef.current = { onChangeWorktree, dirtyCount, disabled };
+  const latestWtRef = useRef({ onChangeWorktree, dirtyCount, disabled, workspaceId: ws.id });
+  latestWtRef.current = { onChangeWorktree, dirtyCount, disabled, workspaceId: ws.id };
 
   const wtActive = worktreeState?.mode === "new";
   const wtBranchTrim = worktreeState?.branch.trim() ?? "";
+  const scopeLabel =
+    wtActive && worktreeState?.scope ? t("wt.scope.count", { count: worktreeState.scope.count }) : null;
 
   const openWorktreePopover = (anchor: HTMLElement) => {
     if (disabled || !onChangeWorktree) return;
@@ -1412,10 +1514,12 @@ export function DraftTrayActions({
         <DraftWorktreePopover
           workspace={ws}
           initial={initial}
-          defaultBaseRef={defaultBaseRef}
           dirtyCount={latestWtRef.current.dirtyCount}
           disabled={latestWtRef.current.disabled}
-          onChange={(next) => latestWtRef.current.onChangeWorktree?.(next)}
+          onChange={(next) => {
+            const latest = latestWtRef.current;
+            if (latest.workspaceId === ws.id && !latest.disabled) latest.onChangeWorktree?.(next);
+          }}
           close={close}
         />
       ),
@@ -1438,11 +1542,12 @@ export function DraftTrayActions({
           disabled={disabled}
           aria-haspopup="dialog"
           aria-pressed={wtActive}
-          aria-label={wtActive && wtBranchTrim ? `${t("draft.wt.new")}: ${wtBranchTrim}` : t("draft.wt.new")}
-          data-tip={t(wtActive ? "draft.wt.toggleActiveTip" : "draft.wt.toggleTip")}
+          aria-label={[t("draft.wt.new"), wtActive && wtBranchTrim, scopeLabel].filter(Boolean).join(" · ")}
+          data-tip={scopeLabel ?? t(wtActive ? "draft.wt.toggleActiveTip" : "draft.wt.toggleTip")}
           onClick={(e) => openWorktreePopover(e.currentTarget)}
         >
           <Icon name="branch" cls="xs" />
+          {scopeLabel && <Icon name="folder" cls="xs" />}
           {wtActive && wtBranchTrim ? (
             <span className="tray-lbl-branch ell">{wtBranchTrim}</span>
           ) : (

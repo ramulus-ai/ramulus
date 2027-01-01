@@ -252,7 +252,9 @@ export interface ComposerProps {
     text: string;
     err?: boolean;
     offlineQueueable?: boolean;
+    allowEditing?: boolean;
     action?: { label: string; run: () => void };
+    secondaryAction?: { label: string; run: () => void };
   } | null;
   newDraft?: boolean;
   startLabel?: string;
@@ -938,7 +940,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       (!p.running || armedCommand.execution === "ui_control" || armedCommand.availableWhileRunning !== false),
   );
 
-  const hardBlocked = Boolean(p.blocked && !p.blocked.offlineQueueable);
+  const hardBlocked = Boolean(p.blocked && !p.blocked.offlineQueueable && !p.blocked.allowEditing);
   const touchMentionOver = !hardBlocked && touchDropLabel !== null;
   const dragOver = dragOverKind !== null || touchMentionOver;
   const hasUploading = materials.some(
@@ -1970,10 +1972,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       preparingTarget.current = controller;
       setPreparingWorkspace(true);
       submission.setError(null);
+      const initialScope = api.host.scopeForResource?.(p.workspaceId);
+      const authority = initialScope ? cacheScopeKey(initialScope) : null;
       const unchanged = () => {
         const latest = ui.getState();
+        const scope = api.host.scopeForResource?.(overrideWorkspaceId ?? p.workspaceId);
         return (
           !controller.signal.aborted &&
+          (scope ? cacheScopeKey(scope) : null) === authority &&
           (latest.drafts[p.target] ?? "") === draft &&
           (latest.draftMaterials[p.target] ?? EMPTY_MATERIALS) === sendMaterials &&
           (latest.comp[p.target]?.workspaceId ?? p.workspaceId) === (overrideWorkspaceId ?? p.workspaceId)
@@ -3760,6 +3766,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
                   {p.blocked.action.label}
                 </button>
               ) : null}
+              {p.blocked.secondaryAction && (
+                <button type="button" className="link-btn" onClick={p.blocked.secondaryAction.run}>
+                  {p.blocked.secondaryAction.label}
+                </button>
+              )}
             </div>
           ) : showReadiness && exec ? (
             <div className={probing ? "blocked-note" : "blocked-note err"} role="status">

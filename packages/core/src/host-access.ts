@@ -23,6 +23,10 @@ export function requiredDeviceManagementCapability(type: CommandType): DeviceCap
     case "workspace.setAvatar":
     case "worktree.adoptBatch":
     case "worktree.linkAgent":
+    case "worktree.sparse.set":
+    case "worktree.sparse.add":
+    case "worktree.deps.prepare":
+    case "worktree.deps.install":
       return "operate";
     case "workspace.add":
     case "workspace.addBatch":

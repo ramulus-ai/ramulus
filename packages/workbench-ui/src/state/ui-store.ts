@@ -5,6 +5,7 @@ import type { LowBandwidthMode } from "@ramulus/client";
 import {
   type AutoResumeSettings,
   BuiltinSkillsPolicy,
+  Command,
   type CommandOf,
   type CompanionRef,
   type ComputerTouchMode,
@@ -76,6 +77,7 @@ import {
   type TypographyPrefs,
   type TypographyPresetId,
 } from "./typography.ts";
+import { type DraftWorktreeTarget, restoreWorktreeTarget } from "./worktree-draft.ts";
 
 export * from "./custom-themes.ts";
 export * from "./typography.ts";
@@ -613,6 +615,15 @@ export interface ComposerPrefs {
   fast?: boolean;
   /** Drafts may be retargeted before the first send. */
   workspaceId: string | null;
+  draftWorktree?: DraftWorktreeTarget | undefined;
+  /** Receipt lookup only. Never replay a checkout from persisted UI state. */
+  pendingWorktree?:
+    | {
+        command: CommandOf<"worktree.create">;
+        scope: string;
+        install?: CommandOf<"worktree.deps.prepare" | "worktree.deps.install">;
+      }
+    | undefined;
   /** Persisted per-draft collaboration Suite name (null = vanilla single-agent). */
   suite?: string | null;
   /** Persisted per-draft role Profile name (null = Suite entry role or default vanilla). */
@@ -2009,8 +2020,20 @@ function mergePersistedUiState(persisted: Partial<UiState> | null, current: UiSt
   for (const [key, value] of Object.entries(rawComp)) {
     if (!value || typeof value !== "object") continue;
     const row = value as Partial<ComposerPrefs>;
+    const attempt = row.pendingWorktree;
+    const draftWorktree = typeof row.workspaceId === "string" && restoreWorktreeTarget(row.draftWorktree);
+    const checkout = attempt && typeof attempt.scope === "string" ? Command.safeParse(attempt.command) : null;
+    const setup = attempt?.install ? Command.safeParse(attempt.install) : null;
+    const install =
+      setup?.success && (setup.data.type === "worktree.deps.install" || setup.data.type === "worktree.deps.prepare")
+        ? setup.data
+        : null;
     comp[key] = {
       ...defaultComposer(),
+      ...(draftWorktree ? { draftWorktree } : {}),
+      ...(checkout?.success && checkout.data.type === "worktree.create" && attempt
+        ? { pendingWorktree: { command: checkout.data, scope: attempt.scope, ...(install ? { install } : {}) } }
+        : {}),
       perm: isPermissionMode(row.perm) ? row.perm : null,
       executor: typeof row.executor === "string" ? row.executor : null,
       model: typeof row.model === "string" ? row.model : null,

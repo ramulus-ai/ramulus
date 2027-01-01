@@ -44,7 +44,7 @@ export function builtinSkillRoutingSteps(skills: readonly { name: string }[]): s
   }
   if (names.has("ramulus-worktree")) {
     steps.push(
-      "Use `ramulus-worktree` to isolate parallel writes. In a writable Git workspace, use `worktree create` for a new checkout or `worktree transfer` to continue the conversation there. Inspect with `list`, `diff` or `check-conflicts`.",
+      "Use `ramulus-worktree` for parallel writes, large repositories and missing files or packages. Inspect with `sparse inspect`, `deps check`, `diff` or `check-conflicts`. In a writable Git workspace, use `worktree ensure` in place, `worktree deps prepare` for offline setup, `worktree create` for a separate checkout or `worktree transfer` to move the chat.",
     );
   }
   if (names.has("ramulus-video-studio")) {

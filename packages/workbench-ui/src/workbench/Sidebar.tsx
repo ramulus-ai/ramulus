@@ -2897,7 +2897,11 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                                             childrenContainActive: ownSessionActive,
                                             ancestors: childAncestors,
                                           })}
-                                          title={hasMountedInWs ? t("sessions.standalone") : t("sessions.live")}
+                                          title={
+                                            hasMountedInWs || wsSessions.some((session) => !session.active)
+                                              ? t("sessions.standalone")
+                                              : t("sessions.live")
+                                          }
                                           node={sessNodeId}
                                           cls="sb-sess-group-row"
                                           expandable
@@ -2928,9 +2932,10 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                                                   const active = !entry.exiting && isRuntimeSessionActive(sess);
                                                   const isFresh = !entry.exiting && freshSessionKeys.has(sess.tabKey);
                                                   const ownerAgent = ownership.resolveAgent(sess.agentId);
-                                                  const ownerTag = ownerAgent
-                                                    ? ownerAgent.title
-                                                    : formatRuntimeOwnerTag(sess.ownerKind, t);
+                                                  const ownerTag =
+                                                    sess.terminal?.purpose === "worktree-deps"
+                                                      ? sess.stateLabel
+                                                      : (ownerAgent?.title ?? formatRuntimeOwnerTag(sess.ownerKind, t));
                                                   const liveBadge = !ownerTag ? sessionLiveBadge(sess) : null;
                                                   const sessRails = buildRowRails({
                                                     d: childDepth + 1,

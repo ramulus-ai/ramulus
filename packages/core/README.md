@@ -2,6 +2,22 @@
 
 [简体中文](README.zh-CN.md)
 
+`defaultWorktreeBaseRef` and `shouldRefreshWorktreeBase` share the repository default and origin refresh rules between Workbench and CLI. The optional `WorktreeDependencyCheck.paths` contains the committed target and dependency directories so callers can compare the current scope without rescanning manifests.
+
+`worktree.create` accepts `refreshBase: true` for new branches from `origin/<branch>`. The Host fetches that branch before checking `expectedSparseCommit`. Omit the flag for a local revision, an existing branch or a pinned commit.
+
+`worktree.sparse.add` accepts an optional `review` with `commit` and `currentPaths`. `additionalSparsePaths` removes covered and nested cone roots.
+
+`WorktreeSparseFile` describes one file at the current commit. Only `excluded` carries a suggested `directory` and `currentPaths`. Send `review.file` with an empty `paths` array and no packages. The Host derives the folder and returns `checkedFile` after verifying the file on disk.
+
+`WorktreeSparseChoices` identifies the commit, selectable packages and root directories. `expectedSparseCommit` is optional on `worktree.create` and requires an explicit scope. `WorktreeDependencyPlan` is optional on sparse plans. `WorktreeDependencyCheck` distinguishes missing links, verified links, no required local links and blocked input. It provides no evidence about third-party packages or test results.
+
+`worktree.deps.prepare` takes `workspaceId`, a `packages` list of 1 to 128 selectors and a full `commit` hash. The Host enforces offline pnpm with a frozen lockfile and scripts disabled. A separate command type prevents older Hosts from treating preparation as a regular install.
+
+The operator-only `worktree.deps.install` adds `offline` and `ignoreScripts` flags. With `onlyIfMissing` it can return `links_verified` without starting a terminal. The managed terminal keeps `TerminalInfo.purpose` set to `worktree-deps` even after a rename.
+
+Optional `sparsePackages` and `sparsePaths` apply to direct and inline Worktree creation. `WorktreeSparsePlan` describes the commit, target packages, local dependencies and combined directories. `WorktreeSparseCheckout` describes the effective scope. Operations may carry the requested revision or previous scope for recovery. The directory write limit does not truncate externally configured scopes on read. A confirmed remote checkout records `Assignment.remoteWorktreeSourceWorkspaceId` so dispatch can recheck the source grant on retry.
+
 Workspace downloads support up to 4 GiB when writing to disk. The 100 MiB buffer limit applies to whole-file transfers through Desktop IPC. Each preview format keeps its own size limit.
 
 `Routes.genuiAssetDownloadTicket` addresses the original media of one GenUI surface and asset key. It uses the same download limit and ticket shape as workspace files.

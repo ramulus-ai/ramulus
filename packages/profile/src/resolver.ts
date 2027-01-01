@@ -424,10 +424,10 @@ function scenarioGuidanceLine(
     capabilities.hasBuiltin("ramulus-computer-live") && envContext?.computerLiveReady ? `\n- ${liveOptIn}` : "";
   switch (scenario) {
     case "default": {
-      const native = "- Use native tools first for edits, search and single-tree Git.";
+      const native = "- Use native tools first for edits, search and routine Git.";
       if (!capabilities.hasAnyGeneralBuiltin) return native;
       const discovery =
-        ' Load Skills directly. Fallback: `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"` or `load_skill`.';
+        ' Read `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` or `load_skill`. Index `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"`.';
       return native + discovery;
     }
     case "spec":
@@ -444,7 +444,9 @@ function scenarioGuidanceLine(
       ];
       if (guides.length) lines.push(`Load ${guides.join(" and ")} directly.`);
       if (capabilities.hasBuiltin("ramulus-worktree") && envContext?.isGit !== false && !readOnly) {
-        lines.push("Use `ramulus-worktree` to isolate parallel writes in sibling worktrees.");
+        lines.push(
+          "Read `ramulus-worktree` for parallel writes or missing inputs. Use `worktree ensure --file` or `--package` in place. For pnpm use `worktree deps prepare`.",
+        );
       }
       if (usesSpecSkill && capabilities.hasBuiltin("ramulus-spec") && !readOnly)
         lines.push("Update verified tasks via `ramulus spec task check`.");
@@ -559,15 +561,25 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     options.scenario === "default" && !options.isReadOnly && enabledBuiltinSet?.has("ramulus-orchestration")
       ? "- Compact or start fresh → `agent compact` or `agent handoff`."
       : null;
-  const worktreeHint =
-    hasBuiltin("ramulus-worktree") &&
-    options.envContext?.isGit &&
-    (options.scenario === "default" || options.scenario === "browser" || options.scenario === "computer")
-      ? options.isReadOnly
-        ? "- Inspect worktrees with `ramulus-worktree` (list, diff, check-conflicts)."
-        : "- Parallel → `ramulus-worktree`. Checkout → `worktree create`. Move chat → `worktree transfer`."
-      : null;
-  const scenarioLine = [guidance, worktreeHint, sessionHint, studioHint].filter(Boolean).join("\n");
+  const worktreeGuidance = (compact = false) => {
+    if (
+      !hasBuiltin("ramulus-worktree") ||
+      !options.envContext?.isGit ||
+      !["default", "browser", "computer"].includes(options.scenario)
+    )
+      return null;
+    if (options.isReadOnly)
+      return "- Inspect with `ramulus-worktree` (sparse inspect, deps check, diff, check-conflicts).";
+    if (!options.envContext.isWorktree)
+      return "- Parallel or large repo? Read `ramulus-worktree` for selective `worktree create --from-default`. Missing file/package → `worktree ensure`. Move chat → `worktree transfer`.";
+    // A linked checkout can be sparse. A raw restore can undo a local deletion,
+    // and writing a blob outside the cone leaves the checkout inconsistent.
+    return compact
+      ? '- ENOENT? Read `ramulus-worktree`. Use `"$RAMULUS_CLI_BIN" worktree ensure --file PATH` or `--package`. pnpm → `worktree deps prepare --package IMPORTER`.'
+      : '- Missing inputs or pnpm packages? Read `ramulus-worktree`. On ENOENT use `"$RAMULUS_CLI_BIN" worktree ensure --file PATH --json` or `--package`. Preserve deletions. For pnpm run `worktree deps prepare --package` on the importing project. New → `worktree create`. Move chat → `worktree transfer`.';
+  };
+  const worktreeHint = worktreeGuidance();
+  const scenarioLine = [worktreeHint, guidance, sessionHint, studioHint].filter(Boolean).join("\n");
   const readOnlyLine = options.isReadOnly
     ? "- Read-only role: inspect, analyze, and report without mutating repository files or Host state."
     : null;
@@ -684,6 +696,10 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
   const role = [readOnlyLine, profileLine, rosterLine];
   const compactRoutes = [conciseOrchFastPathLine, conciseAutomationLine, visualCue];
   const compact = [scenarioLine, ...compactRoutes];
+  const compactGuidance =
+    options.scenario === "default" && hasAnyGeneralBuiltin
+      ? '- Use native tools first. Skills `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` or `load_skill`.'
+      : guidance;
   const compactEnv = formatEnvContextLine(
     {
       workspaceName: options.envContext?.workspaceName,
@@ -705,11 +721,26 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     [envLine, ...compact, ...role, fullDelegationLine],
     [envLine, ...compact, refsLine, ...role, conciseDelegationLine],
     [envLine, ...compact, readOnlyLine, profileLine, conciseDelegationLine],
+    // Shorten the Skill lookup instructions before dropping live Host, Spec
+    // and Plan context from a Git session.
+    [
+      envLine,
+      worktreeHint,
+      compactGuidance,
+      sessionHint,
+      studioHint,
+      ...compactRoutes,
+      readOnlyLine,
+      profileLine,
+      conciseDelegationLine,
+    ],
+    [envLine, worktreeHint, compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [compactEnv, ...compact, readOnlyLine, conciseDelegationLine],
-    [compactEnv, guidance, worktreeHint, studioHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
-    [compactEnv, guidance, worktreeHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeHint, guidance, studioHint, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeHint, compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
+    [compactEnv, worktreeGuidance(true), compactGuidance, ...compactRoutes, readOnlyLine, conciseDelegationLine],
     [...compact, readOnlyLine, conciseDelegationLine],
-    [guidance, worktreeHint, ...compactRoutes, readOnlyLine],
+    [worktreeGuidance(true), compactGuidance, ...compactRoutes, readOnlyLine],
     [guidance, conciseOrchFastPathLine, visualCue, readOnlyLine],
   ];
   for (const lines of variants) {

@@ -440,6 +440,7 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     expect(res.adoption.l0Bootstrap).not.toContain("peer host");
     expect(res.adoption.l0Bootstrap).toContain("ramulus-env");
     expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"');
+    expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"');
     expect(res.adoption.l0Bootstrap).toContain('"$RAMULUS_CLI_BIN"');
     expect(res.adoption.l0Bootstrap).toContain("receipt get <command-id> --json");
     expect(res.adoption.l0Bootstrap).not.toContain("Read-only role");
@@ -598,12 +599,60 @@ describe("resolveAgentAdoption guidance-first L0 & ramulus-env skill routing", (
     const prompt = resolveAgentAdoption(base).adoption.l0Bootstrap;
     expect(prompt).toContain("worktree create");
     expect(prompt).toContain("worktree transfer");
+    expect(prompt).toContain("worktree ensure");
     const readOnly = resolveAgentAdoption({ ...base, readOnly: true }).adoption.l0Bootstrap;
     expect(readOnly).toContain("check-conflicts");
-    expect(readOnly).not.toMatch(/worktree (create|transfer)/);
+    expect(readOnly).toContain("sparse inspect");
+    expect(readOnly).toContain("deps check");
+    expect(readOnly).not.toMatch(/worktree (create|transfer|ensure)/);
+    const disabled = resolveAgentAdoption({
+      ...base,
+      builtinSkillsPolicy: { enabled: true, disabled: ["ramulus-worktree"] },
+    }).adoption.l0Bootstrap;
+    expect(disabled).not.toMatch(/ramulus-worktree|worktree ensure/);
     expect(resolveAgentAdoption({ ...base, envContext: { isGit: false } }).adoption.l0Bootstrap).not.toContain(
       "ramulus-worktree",
     );
+  });
+
+  it("keeps missing-file guidance available to writers within the ready-workspace budget", () => {
+    const envContext = {
+      isGit: true,
+      isWorktree: true,
+      gitBranch: "feature/large-checkout",
+      workspaceName: "example",
+      siblingWorktreeCount: 50,
+      browserReady: true,
+      computerReady: true,
+      computerLiveReady: true,
+    };
+    const { adoption } = resolveAgentAdoption({
+      workspaceId: "ws",
+      executor: "codex",
+      cliVersion: "dev",
+      libraryEntries: [],
+      envContext,
+    });
+    for (const scenario of ["default", "orchestration"] as const) {
+      const prompt = buildL0Bootstrap({ scenario, envContext, skills: adoption.skills });
+      expect(estimateTokens(prompt)).toBeLessThanOrEqual(350);
+      expect(prompt).toContain("ramulus-worktree");
+      expect(prompt).toContain("worktree ensure");
+      expect(prompt).toContain("Ready: browser, computer, computer-live");
+      expect(prompt).toContain("--file");
+      expect(prompt).toContain("--package");
+      expect(prompt).toContain("worktree deps prepare");
+      if (scenario === "default") {
+        expect(prompt).toContain('"$RAMULUS_CLI_BIN" worktree ensure');
+        expect(prompt).toContain("ENOENT");
+      }
+      expect(prompt).toContain("Browser & Computer");
+      expect(prompt).toContain("Go Live");
+      expect(prompt).toContain("receipt get");
+      expect(buildL0Bootstrap({ scenario, envContext, isReadOnly: true })).not.toContain("worktree ensure");
+      expect(buildL0Bootstrap({ scenario, envContext, isReadOnly: true })).not.toContain("worktree deps prepare");
+    }
+    expect(buildL0Bootstrap({ scenario: "spec", envContext })).not.toContain("worktree ensure");
   });
 
   it("scopes visual delivery cues and digests to the active policy without mutating cached guides", () => {

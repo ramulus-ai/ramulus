@@ -115,6 +115,7 @@ export function visibleSpec(host: HostInstance, grant: DeviceGrant, spec: Spec):
 }
 
 function visibleWorktreeOperation(host: HostInstance, grant: DeviceGrant, op: WorktreeOperation): boolean {
+  if (op.kind === "sparse") return !!op.workspaceId && visibleWorkspace(host, grant, op.workspaceId);
   return (
     (op.kind === "workspace_create" && grant.scope === "full" && grant.capabilities.includes("admin")) ||
     (!!op.sourceWorkspaceId && visibleWorkspace(host, grant, op.sourceWorkspaceId)) ||
@@ -203,6 +204,8 @@ export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Comma
   }
   if (cmd.type === "worktree.create") {
     const allowedViaOperate = has("operate");
+    // A peer dispatch grant alone does not include git.fetch.
+    if (cmd.refreshBase && !allowedViaOperate) return false;
     const allowedViaPeerDispatch = cmd.path === null && allowsPeerDispatchWorkspace(host, grant, cmd.sourceWorkspaceId);
     if ((!allowedViaOperate && !allowedViaPeerDispatch) || !usableWorkspace(host, grant, cmd.sourceWorkspaceId)) {
       return false;
@@ -212,6 +215,9 @@ export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Comma
       return grant.scope === "full";
     }
     return true;
+  }
+  if (cmd.type === "worktree.sparse.set" || cmd.type === "worktree.sparse.add") {
+    return has("operate") && usableWorkspace(host, grant, cmd.workspaceId);
   }
   if (cmd.type === "worktree.transfer") {
     if (!has("operate") || !visibleAgent(host, grant, cmd.sourceAgentId)) return false;
@@ -225,7 +231,11 @@ export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Comma
     if (cmd.targetWorkspaceId && !usableWorkspace(host, grant, cmd.targetWorkspaceId)) return false;
     return true;
   }
-  if (cmd.type === "worktree.bootstrap.trust") {
+  if (
+    cmd.type === "worktree.bootstrap.trust" ||
+    cmd.type === "worktree.deps.install" ||
+    cmd.type === "worktree.deps.prepare"
+  ) {
     return has("operate") && usableWorkspace(host, grant, cmd.workspaceId);
   }
   if (cmd.type === "worktree.adopt") {
@@ -270,13 +280,7 @@ export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Comma
   }
   if (cmd.type === "worktree.reconcile") {
     const op = host.repo.worktreeOp(cmd.operationId);
-    return (
-      !!op &&
-      op.kind !== "workspace_create" &&
-      has("operate") &&
-      ((!!op.sourceWorkspaceId && visibleWorkspace(host, grant, op.sourceWorkspaceId)) ||
-        (!!op.workspaceId && visibleWorkspace(host, grant, op.workspaceId)))
-    );
+    return !!op && op.kind !== "workspace_create" && has("operate") && visibleWorktreeOperation(host, grant, op);
   }
   if (
     cmd.type === "companion.send" ||
@@ -438,6 +442,14 @@ export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Comma
     const asgn = host.repo.assignment(cmd.assignmentId);
     if (!asgn) return false;
     const scopeWsId = asgn.targetHostId === host.hostId ? asgn.targetWorkspaceId : asgn.fromAgent.workspaceId;
+    if (
+      cmd.type === "assignment.update" &&
+      cmd.createWorktree &&
+      ((cmd.createWorktree.path && grant.scope !== "full") ||
+        (asgn.targetHostId === host.hostId &&
+          !usableWorkspace(host, grant, cmd.createWorktree.sourceWorkspaceId ?? asgn.targetWorkspaceId)))
+    )
+      return false;
     return cmd.type === "assignment.cancel"
       ? has("operate") && visibleWorkspace(host, grant, scopeWsId)
       : has("operate") && usableWorkspace(host, grant, scopeWsId);

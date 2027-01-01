@@ -303,6 +303,8 @@ export const Item = z.discriminatedUnion("kind", [
     bootstrapTerminalId: Id.nullable().optional(),
     bootstrapCommand: z.string().nullable().optional(),
     bootstrapChecksum: z.string().nullable().optional(),
+    /** Repository-relative directories materialized by a sparse checkout. */
+    sparsePaths: z.array(z.string()).optional(),
     sourceCommandId: Id.nullable().optional(),
   }),
   z.object({

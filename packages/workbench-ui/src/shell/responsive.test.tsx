@@ -1232,6 +1232,15 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.click(wtBtn as HTMLButtonElement);
       expect(wtBtn?.getAttribute("aria-pressed")).toBe("true");
       expect(document.querySelector(".mob-create-tray .new-tray-drawer.is-wt")).toBeTruthy();
+      const advanced = document.querySelector<HTMLButtonElement>(".mob-create-tray .wt-draft-advanced");
+      expect(advanced?.textContent).toBe("高级选项");
+      expect(document.querySelector(".wt-draft-options")).toBeNull();
+      fireEvent.click(advanced as HTMLButtonElement);
+      const options = await screen.findByRole("dialog", { name: "高级选项" });
+      expect(within(options).getByRole("switch", { name: "按需检出" }).getAttribute("aria-checked")).toBe("false");
+      fireEvent.click(within(options).getByRole("button", { name: "取消" }));
+      await waitFor(() => expect(document.querySelector(".wt-draft-options")).toBeNull());
+      expect(wtBtn?.getAttribute("aria-pressed")).toBe("true");
       fireEvent.click(wtBtn as HTMLButtonElement);
       expect(wtBtn?.getAttribute("aria-pressed")).toBe("false");
 
@@ -1315,7 +1324,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
 
       // Mobile Palette portals outside inert .app, filters out desktop split commands, and closes on window Escape
       fireEvent.click(screen.getByRole("button", { name: "搜索" }));
-      expect(document.querySelector(".veil.pal")).toBeTruthy();
+      // Shell lazy-loads the palette the first time it opens.
+      await waitFor(() => expect(document.querySelector(".veil.pal")).toBeTruthy());
       expect(app?.inert).toBe(true);
       const palInput = document.querySelector<HTMLInputElement>(".pal-search-wrap input");
       expect(palInput).toBeTruthy();

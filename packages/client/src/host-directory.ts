@@ -106,6 +106,7 @@ import {
   type Workspace,
   type WorktreeDiscoverySnapshot,
   type WorktreeEntry,
+  type WorktreeSparseCheckout,
 } from "@ramulus/core";
 import type { BrowserClient } from "./browser-client.ts";
 import type { ComputerClient } from "./computer-client.ts";
@@ -7552,6 +7553,49 @@ export function createHostDirectoryStore(
           : {}),
         activeAgents: wt.activeAgents.map((a) => ({ ...a, id: scoped(source, a.id) })),
       }));
+    },
+    async workspaceSparseCheckout(id, signal): Promise<WorktreeSparseCheckout> {
+      const { entry, value } = route(id);
+      if (!entry.store.client.workspaceSparseCheckout) {
+        throw new HostRequestError(
+          404,
+          "sparse_checkout_unavailable",
+          "Sparse checkout inspection is unavailable on this Host",
+        );
+      }
+      return entry.store.client.workspaceSparseCheckout(value, signal);
+    },
+    async workspaceSparseFile(id, file, signal) {
+      const { entry, value } = route(id);
+      if (!entry.store.client.workspaceSparseFile) {
+        throw new HostRequestError(404, "sparse_checkout_unavailable", "File inspection is unavailable on this Host");
+      }
+      return entry.store.client.workspaceSparseFile(value, file, signal);
+    },
+    async worktreeDependencies(id, packages, signal) {
+      const { entry, value } = route(id);
+      if (!entry.store.client.worktreeDependencies) {
+        throw new HostRequestError(
+          404,
+          "worktree_dependencies_unavailable",
+          "Dependency checks are unavailable on this Host",
+        );
+      }
+      return entry.store.client.worktreeDependencies(value, packages, signal);
+    },
+    async workspaceSparseChoices(id, ref, signal) {
+      const { entry, value } = route(id);
+      if (!entry.store.client.workspaceSparseChoices) {
+        throw new HostRequestError(404, "sparse_checkout_unavailable", "Sparse selection is unavailable on this Host");
+      }
+      return entry.store.client.workspaceSparseChoices(value, ref, signal);
+    },
+    async workspaceSparsePlan(id, selection, signal) {
+      const { entry, value } = route(id);
+      if (!entry.store.client.workspaceSparsePlan) {
+        throw new HostRequestError(404, "sparse_checkout_unavailable", "Sparse planning is unavailable on this Host");
+      }
+      return entry.store.client.workspaceSparsePlan(value, selection, signal);
     },
     async worktreeDiscovery(opts): Promise<WorktreeDiscoverySnapshot> {
       const scopeProjectDiscovery = (
