@@ -52,7 +52,7 @@ export { effortLabel, modelDisplayName } from "./model/picker-labels.ts";
 
 import { useActiveExecutorCatalog } from "./use-executor-catalog.ts";
 import { useListScrollFade } from "./use-list-scroll-fade.ts";
-import { useMagpieModels } from "./use-magpie-models.ts";
+import { useMagpieBinding, useMagpieModels } from "./use-magpie-models.ts";
 import { useModelEffortOptions } from "./use-model-effort-options.ts";
 import { usePickerSearch } from "./use-picker-search.ts";
 
@@ -151,13 +151,16 @@ export interface ModelChipHandle {
 
 // The overlay lives outside the chip's React subtree. Publish just the changing
 // selection so the open menu keeps its own search, focus and scroll position.
-type PickerSelection = Pick<ModelChipProps, "modelId" | "effort" | "pinnedDefault"> & { fast: ModelChipProps["fast"] };
+type PickerSelection = Pick<ModelChipProps, "modelId" | "effort" | "pinnedDefault" | "draftAuth" | "agentId"> & {
+  fast: ModelChipProps["fast"];
+};
 
 export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function ModelChip(p, ref) {
   const overlays = useOverlays();
   const t = useT();
   const btnRef = useRef<HTMLButtonElement>(null);
-  const { modelId, effort, fast, pinnedDefault } = p;
+  const { modelId, effort, fast, pinnedDefault, draftAuth, agentId } = p;
+  const { credential } = useMagpieBinding(p.exec, p.workspaceId, agentId, draftAuth);
   const latestOnPickRef = useRef(p.onPick);
   latestOnPickRef.current = p.onPick;
   const menu = useRef<{
@@ -173,8 +176,8 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
       open.close();
       return;
     }
-    open.selection.setState({ modelId, effort, fast, pinnedDefault });
-  }, [p.workspaceId, p.exec.id, modelId, effort, fast, pinnedDefault]);
+    open.selection.setState({ modelId, effort, fast, pinnedDefault, draftAuth, agentId });
+  }, [p.workspaceId, p.exec.id, modelId, effort, fast, pinnedDefault, draftAuth, agentId]);
   useLayoutEffect(() => () => menu.current?.close(), []);
   const resolved = resolveModel(p.exec, p.modelId, p.effort);
   const m = resolved.model ?? undefined;
@@ -182,7 +185,7 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
   // display name, never stale capabilities or another selection's settings.
   const lastName = useRef<{ workspace: string; executor: string; id: string | null; label: string } | null>(null);
   const previous = lastName.current;
-  const confirmed = m ? modelDisplayName(m, null, "") : null;
+  const confirmed = m ? modelDisplayName(m, null, "") : credential ? p.modelId : null;
   const sameSelection =
     previous?.workspace === p.workspaceId && previous.executor === p.exec.id && previous.id === p.modelId;
   useLayoutEffect(() => {
@@ -216,7 +219,14 @@ export const ModelChip = forwardRef<ModelChipHandle, ModelChipProps>(function Mo
     const anchor = opts?.anchor ?? btnRef.current;
     if (!anchor) return;
     const align = opts?.align ?? p.align ?? "center";
-    const selection = createStore<PickerSelection>(() => ({ modelId, effort, fast, pinnedDefault }));
+    const selection = createStore<PickerSelection>(() => ({
+      modelId,
+      effort,
+      fast,
+      pinnedDefault,
+      draftAuth,
+      agentId,
+    }));
     const closeMenu = overlays.popover(
       anchor,
       (close) => (

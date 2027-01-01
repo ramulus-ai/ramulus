@@ -51,6 +51,7 @@ export function wsAndRest(key: string): { ws: string; rest: string } {
 export { keyArg, keyType };
 
 export const FLEX_TYPES = new Set([
+  "plugin",
   "team",
   "agent",
   "new",

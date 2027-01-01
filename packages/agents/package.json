@@ -6,7 +6,8 @@
   "license": "Apache-2.0",
   "exports": {
     ".": "./src/index.ts",
-    "./launch": "./src/launch.ts"
+    "./launch": "./src/launch.ts",
+    "./pi-review": "./src/pi-review.ts"
   },
   "scripts": {
     "typecheck": "tsrs -p tsconfig.json --noEmit",

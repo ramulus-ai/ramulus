@@ -10,7 +10,7 @@ import {
   unscopeIdentifier,
 } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useHostStore, useOptionalHostTree } from "../host.tsx";
+import { useOptionalHostStore, useOptionalHostTree } from "../host.tsx";
 import { useStreamHidden } from "./use-now.ts";
 
 const prefixes = new Map([
@@ -78,16 +78,16 @@ export function withMagpieModels(exec: ExecutorInfo, routes: MagpieCatalog): Exe
 type Snapshot = { client: HostClient; scope: string; routes?: MagpieCatalog; failed: boolean; checked: number };
 const lastCatalog = new WeakMap<HostClient, Omit<Snapshot, "client">>();
 
-export function useMagpieModels(
+export function useMagpieBinding(
   exec: ExecutorInfo,
   workspaceId: string,
   agentId?: string,
   draft?: AgentAuthOverride | null,
 ) {
-  const store = useHostStore();
-  const directory = store.directory;
+  const store = useOptionalHostStore();
+  const directory = store?.directory;
   const hostKey = directory?.unscopeExecutorId?.(exec.id).hostKey;
-  const client = directory ? (hostKey ? directory.clientForHost?.(hostKey) : undefined) : store.client;
+  const client = directory ? (hostKey ? directory.clientForHost?.(hostKey) : undefined) : store?.client;
   const executor = rawExecutorKey(exec.id) ?? "";
   const stateFor = (s: HostState) => (directory ? (hostKey ? directory.hostState?.(hostKey) : undefined) : s);
   const credential = useOptionalHostTree((s) => {
@@ -95,6 +95,16 @@ export function useMagpieModels(
     if (!state || (directory && workspaceId && directory.sourceForWorkspace?.(workspaceId)?.key !== hostKey)) return;
     return magpieBinding(state, executor, unscopeIdentifier(workspaceId), agentId && unscopeIdentifier(agentId), draft);
   }, undefined);
+  return { client, hostKey, stateFor, credential };
+}
+
+export function useMagpieModels(
+  exec: ExecutorInfo,
+  workspaceId: string,
+  agentId?: string,
+  draft?: AgentAuthOverride | null,
+) {
+  const { client, hostKey, stateFor, credential } = useMagpieBinding(exec, workspaceId, agentId, draft);
   const live = useOptionalHostTree((s) => stateFor(s)?.connection === "live", false);
   const epoch = useOptionalHostTree((s) => stateFor(s)?.host?.dataEpoch, undefined);
   const id = credential?.id;

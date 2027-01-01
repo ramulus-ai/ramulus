@@ -1,0 +1,202 @@
+/* The compact import dialog keeps its existing flat stack and text buttons. */
+.plugin-registry-results,
+.plugin-registry-search,
+.plugin-registry-grid,
+.plugin-registry-risks {
+  display: contents;
+}
+.i.plugin-registry-icon {
+  display: none;
+}
+
+.plugin-hub .plugin-registry-icon {
+  display: block;
+}
+.plugin-hub .plugin-registry-tools .plugin-caption {
+  flex: 1 1 14em;
+}
+.plugin-hub .plugin-registry-filters [aria-pressed="true"],
+.plugin-hub .plugin-registry-tools [aria-pressed="true"] {
+  background: var(--selection);
+  border-color: var(--brand-accent);
+}
+.plugin-hub .plugin-registry-contribute {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  color: var(--secondary);
+}
+@media (hover: hover) and (pointer: fine) {
+  .plugin-hub .plugin-registry-contribute:hover:not(:disabled) {
+    background: var(--hover);
+    color: var(--text);
+  }
+}
+.plugin-hub .plugin-registry-results {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  container: plugin-registry / inline-size;
+  gap: 14px;
+  min-inline-size: 0;
+}
+.plugin-hub .plugin-registry-search {
+  display: flex;
+  flex: 1 1 10em;
+  position: relative;
+  align-items: center;
+}
+.plugin-hub .plugin-registry-search .i {
+  position: absolute;
+  inset-inline-start: 14px;
+  color: var(--secondary);
+  pointer-events: none;
+}
+.plugin-hub .plugin-registry-search .input {
+  padding-inline-start: 40px;
+  min-inline-size: 0;
+}
+.plugin-hub .plugin-registry-empty {
+  padding-block: 18px;
+  color: var(--secondary);
+  text-align: center;
+}
+.plugin-hub .plugin-registry-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 12px;
+}
+.plugin-hub .plugin-registry-card {
+  display: grid;
+  align-items: start;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  overflow-wrap: anywhere;
+  gap: 12px;
+  padding: 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--stage-border);
+  background: var(--stage-card);
+  box-shadow: var(--elevation-raised);
+  line-height: 1.45;
+}
+.plugin-registry-card > * {
+  min-inline-size: 0;
+}
+.plugin-registry-catalog[hidden] {
+  display: none;
+}
+.plugin-line > .plugin-registry-review {
+  flex-basis: 100%;
+}
+.plugin-registry-review {
+  padding: 16px;
+  border-radius: var(--radius-card);
+  border: 1px solid var(--stage-border);
+  background: var(--stage-card);
+  box-shadow: var(--elevation-raised);
+  scroll-margin-block: 12px;
+  overflow-wrap: anywhere;
+}
+.plugin-registry-review > .plugin-line:first-child {
+  font-size: var(--text-meta);
+  color: var(--secondary);
+}
+.plugin-registry-review > strong {
+  font-size: var(--text-title);
+}
+.plugin-registry-copy {
+  display: grid;
+  gap: 8px;
+  border-block-start: 1px solid var(--stage-border);
+  padding-block-start: 12px;
+}
+.plugin-registry-changed {
+  color: color-mix(in oklab, var(--brand-accent) 70%, var(--text));
+}
+.plugin-registry-credit .plugin-grow {
+  flex-basis: 9em;
+  overflow-wrap: anywhere;
+}
+.plugin-registry-summary {
+  color: var(--secondary);
+}
+.plugin-registry-risks:empty {
+  display: none;
+}
+.plugin-hub .plugin-registry-name {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+}
+.plugin-hub .plugin-registry-name .i {
+  box-sizing: border-box;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  padding: 9px;
+  border-radius: var(--radius-nav);
+  color: var(--brand-accent);
+  background: color-mix(in oklab, currentColor 12%, var(--stage-panel));
+}
+.plugin-hub .plugin-registry-name [data-ic="folder"] {
+  color: var(--status-attention);
+}
+.plugin-hub .plugin-registry-risks:not(:empty) {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.plugin-hub .plugin-registry-risks .plugin-warning {
+  padding: 3px 9px;
+  border-radius: var(--radius-pill);
+  background: color-mix(in oklab, var(--status-attention) 12%, var(--stage-panel));
+  color: color-mix(in oklab, var(--status-attention) 55%, var(--text));
+  font-weight: var(--weight-medium);
+  font-size: var(--text-meta);
+}
+.plugin-hub .plugin-registry-card .plugin-caption {
+  min-inline-size: 0;
+  font-size: var(--text-caption);
+}
+.plugin-hub .plugin-registry-card .plugin-registry-action {
+  border-color: transparent;
+  color: color-mix(in oklab, var(--brand-accent) 72%, var(--text));
+  background: var(--selection);
+  box-shadow: none;
+  min-height: var(--ctl-h);
+  font-size: var(--text-meta);
+  font-weight: var(--weight-semibold);
+}
+.plugin-hub .plugin-registry-results > .btn {
+  justify-self: center;
+}
+@media (hover: hover) and (pointer: fine) {
+  .plugin-hub .plugin-registry-card .plugin-registry-action:hover:not(:disabled) {
+    color: var(--button-text);
+    background: var(--button);
+  }
+}
+@container plugin-registry (min-width: 42rem) {
+  .plugin-hub .plugin-registry-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@container plugin-registry (max-width: 20rem) {
+  .plugin-hub .plugin-registry-card {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 12px;
+  }
+}
+@media (pointer: coarse) {
+  /* Preserve the dialog's direct-child hit targets through the new grid wrappers. */
+  :root .plugin-dialog .plugin-registry-card button.btn.sm,
+  :root .plugin-hub .plugin-registry-results :is(.btn, .input) {
+    min-height: 44px;
+  }
+  :root .plugin-dialog .plugin-registry-card button.btn.sm::after,
+  :root .plugin-hub .plugin-registry-results .btn::after {
+    inset: 0;
+  }
+}

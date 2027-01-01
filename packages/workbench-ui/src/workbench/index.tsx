@@ -77,6 +77,7 @@ import {
   GoalEditorView,
   GraphView,
   NewAgentDraft,
+  PluginTab,
   ProjectDetail,
   TeamInspector,
   TeamTab,
@@ -122,7 +123,7 @@ function wsOfKey(key: string, host: HostState, ui?: UiState): string | null {
     return asgn?.rootAgent.workspaceId ?? asgn?.targetWorkspaceId ?? null;
   }
   if (type === "new") return ui?.comp[key]?.workspaceId ?? wsAndRest(key).ws;
-  if (type === "file" || type === "diff") return wsAndRest(key).ws;
+  if (type === "file" || type === "diff" || type === "plugin") return wsAndRest(key).ws;
   if (type === "wtdiff") return wtDiffTarget(key).targetWs || wtDiffTarget(key).baseWs || null;
   if (type === "browser")
     return (
@@ -230,6 +231,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
   const termWsId = term?.workspaceId ?? hostTerm?.workspaceId;
   const termWs = useHostTree((s) => (termWsId ? s.workspaces.find((w) => w.id === termWsId) : undefined));
   const termRuntime = useTerminalRuntime(type === "term" ? arg : null);
+  const pluginTitle = useUi((s) => (type === "plugin" ? s.pluginTabs[key]?.title : undefined));
   const deviceTab = useUi((s) => (type === "devices" ? s.deviceTabs[key] : undefined));
   const browserTab = useUi((s) => (type === "browser" ? s.browsers[key] : undefined));
   const hostBrowser = useHostTree((s) =>
@@ -301,6 +303,8 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
     return owner ? agentCopyItems(api, owner) : [];
   };
   switch (type) {
+    case "plugin":
+      return { title: pluginTitle ?? t("library.section.plugins"), icon: "puzzle" };
     case "team": {
       const { workspace, item, file } = teamTarget(key);
       const session = team?.session;
@@ -677,6 +681,8 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   const contextDirectWs = useHostTree((s) => (type === "context" ? s.workspaces.find((w) => w.id === arg) : undefined));
   const activeUiWs = useUi((s) => (type === "context" ? s.ws : null));
   switch (type) {
+    case "plugin":
+      return PluginTab ? <PluginTab key={tabKey} tabKey={tabKey} /> : null;
     case "team":
       return <TeamTab key={tabKey} tabKey={tabKey} />;
     case "agent":

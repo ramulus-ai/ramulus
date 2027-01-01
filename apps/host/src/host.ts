@@ -35,6 +35,7 @@ import {
   libraryProfileExecutor,
   type NativeSessionSummary,
   normalizePersistedHostConnections,
+  PLUGIN_HOME,
   resolveLibraryTarget,
   type Snapshot,
   type SnapshotGroup,
@@ -61,7 +62,7 @@ import {
   type PtyHolderStatus,
   parsePtyHolderMode,
 } from "@ramulus/host-service/pty-holder";
-import { ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
+import { formatPluginActionHints, ProfileCatalog, resolveAgentAdoption } from "@ramulus/profile";
 import { AccountPoolService } from "./agents/account-pools.ts";
 import { AgentHolderClient } from "./agents/agent-holder-client.ts";
 import { CommandOutputHub } from "./agents/command-output-hub.ts";
@@ -98,6 +99,9 @@ import { LibraryPluginService } from "./application/library/plugins.ts";
 import { SkillStoreService } from "./application/library/skill-store.ts";
 import { SkillsSourceService } from "./application/library/skills-source.ts";
 import { NotificationService, type RecordNotificationInput } from "./application/notifications.ts";
+import { agentPluginSource, resolvePluginFollowUp } from "./application/plugins/agent-source.ts";
+import { pluginPreview } from "./application/plugins/preview.ts";
+import { PluginService } from "./application/plugins/service.ts";
 import type { GitCloneRunner, WorkspaceDirectory } from "./application/ports.ts";
 import { Scheduler, type SchedulerOptions } from "./application/scheduling/scheduler.ts";
 import { SpecService } from "./application/spec/service.ts";
@@ -117,9 +121,13 @@ import { createHostIdentity } from "./connections/identity.ts";
 import { PeerHostManager, type PeerHostManagerOptions } from "./connections/peers.ts";
 import { buildRedactedNotificationCopy, PushNotificationService } from "./connections/push.ts";
 import { RemoteAccessService, type RemoteAccessServiceOptions } from "./connections/remote-access.ts";
-import { workspaceInRepoFamily } from "./connections/scope.ts";
+import { allowsPeerDispatchWorkspace, workspaceInRepoFamily } from "./connections/scope.ts";
 import { HostExtensions } from "./extensions/registry.ts";
 import { type MagpieBridgeOptions, MagpieBridgeService } from "./magpie-bridge.ts";
+import { createPluginMeasurements } from "./plugins/measurements.ts";
+import { createPortableBuilder } from "./plugins/portable-builder.ts";
+import { verifyPluginSource } from "./plugins/source-policy.ts";
+import type { applyStagedEdit, stagedPluginFile } from "./plugins/staged-file.ts";
 import {
   type CliInstallServiceOptions,
   inspectCliInstallStatus,
@@ -162,6 +170,7 @@ import { ensureHostCliShim, resolveCliEntry } from "./util/cli-shim.ts";
 import { newId } from "./util/ids.ts";
 import { LocalVoiceManager, type VoiceExecFileFn } from "./voice/stt-manager.ts";
 import type { EdgeSynthesizeFn } from "./voice/tts-service.ts";
+import type { readChanges } from "./workspace/changes.ts";
 import { invalidateChangesCache } from "./workspace/changes-cache.ts";
 import { CheckpointService } from "./workspace/checkpoints.ts";
 import {
@@ -242,6 +251,13 @@ export interface HostInstance {
   skillStore: SkillStoreService;
   projectSync: ProjectSyncService;
   libraryPlugins: LibraryPluginService;
+  pluginService: PluginService;
+  bindPluginWorkspace(handlers: {
+    readChanges: typeof readChanges;
+    stagedPluginFile: typeof stagedPluginFile;
+    applyStagedEdit: typeof applyStagedEdit;
+    fileOps?: import("./application/plugins/ports.ts").PluginFileOperations;
+  }): void;
   nativeSync: NativeSyncService;
   magpie: MagpieBridgeService;
   mcpOAuth: McpOAuthService;
@@ -343,7 +359,31 @@ export interface HostInstance {
   close(): Promise<void>;
 }
 
-export interface HostOptions {
+/** The private entry supplies these adapters together after qualification. */
+export interface PrivatePluginAdapters {
+  pluginPersonalGithub?: import("./application/plugins/sync-port.ts").PersonalGithub;
+  pluginDirectory?: import("./application/plugins/directory-port.ts").PluginDirectory;
+  pluginOperations?: import("./application/plugins/operations.ts").RegisteredOperations;
+  pluginMeasurements?: import("./application/plugins/operations.ts").PluginMeasurements;
+  pluginRegistry?: (dataDir: string) => import("./application/plugins/registry-port.ts").SourceRegistry | undefined;
+  pluginGithubSource?: import("./application/plugins/source-transfers.ts").ReadPluginGithub;
+  pluginBunRepair?: "desktop" | "self-managed";
+  pluginBun?: (options: {
+    failures: import("./application/plugins/trusted-runtime.ts").TrustedFailures;
+    dataDirectory: (installation: string, group: string) => string;
+    root: string;
+    workspace: (id: string) => string;
+  }) => import("./application/plugins/trusted-runtime.ts").TrustedRuntime;
+  pluginScripts?: import("./application/plugins/scripts.ts").PluginScriptRuntime;
+  pluginModels?: (vault: SecretVault) => import("./application/plugins/model-review.ts").ModelConnector;
+  pluginDrafts?: (
+    vault: SecretVault,
+    root: (workspace: string) => string,
+  ) => import("./application/plugins/pulls.ts").DraftConnector;
+}
+
+export interface HostOptions extends PrivatePluginAdapters {
+  loadPrivatePlugins?: (signal: AbortSignal) => Promise<PrivatePluginAdapters | undefined>;
   teamRunner?: TeamRunner;
   loginSessionId?: string | undefined;
   adapters: AgentAdapter[];
@@ -540,6 +580,17 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   }
   const workspaceMetaCache = createWorkspaceMetadataCache(15_000, options.runtime?.now, 1_500);
   const repo = new Repo(db, workspaceMetaCache.read, reportCorruptRow, workspaceMetaCache.invalidate);
+  if (pluginPreview) {
+    repo.plugins.protectRestores(hostId, config.dataDir, () =>
+      health.record({
+        subsystem: "storage",
+        code: "plugin_deletion_uncertain",
+        severity: "warn",
+        repaired: false,
+        detail: "Saved plugin values are locked. Keep the Host database and its plugin deletion markers together.",
+      }),
+    );
+  }
   repo.migrateLegacyPermissionSettings();
 
   // O(1) RAM scope cache for SSE event filtering & cache invalidation without SQLite/.git I/O.
@@ -1177,6 +1228,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     getHostBaseUrl: getLocalHostBaseUrl,
   });
+  const stopPluginTurns = nativeSync.watchPluginTurns();
   const projectSync = nativeSync.projectSync;
   const magpie = new MagpieBridgeService({ env: getRuntimeEnv, ...options.magpie });
   const mcpFetch = createProxyAwareFetch({
@@ -1693,7 +1745,254 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     void browser.closeByAgent(agentId, { taskOnly: true }).catch(() => {});
     void computer.closeByAgent(agentId, { taskOnly: true }).catch(() => {});
   };
+  // These stateless workspace handlers are replaced with the HTTP application.
+  // Keep live jobs, leases, storage and authorization in the stable Host kernel.
+  let activeWorkspaceHandlers: Parameters<HostInstance["bindPluginWorkspace"]>[0] | undefined;
+  const workspaceHandlers = () => {
+    if (!activeWorkspaceHandlers) throw Error("scope_changed");
+    return activeWorkspaceHandlers;
+  };
   const schedulingRepo = new SchedulingRepo(db, repo, reportCorruptRow);
+  const workspaceRoot = (workspace: string) => {
+    const ws = repo.workspace(workspace);
+    if (!ws || ws.hostId !== hostId || ws.archived) throw Error("scope_changed");
+    const dir = resolveWorkspaceDirectory(ws.path);
+    if (dir.status !== "available") throw Error("scope_changed");
+    return dir.path;
+  };
+  type PluginOptions = import("./application/plugins/context.ts").PluginOptions;
+  const pluginAdapters = (adapters: PrivatePluginAdapters): Partial<PluginOptions> & Pick<PluginOptions, "build"> => {
+    const build = createPortableBuilder(adapters.pluginScripts?.runtime);
+    if (!adapters.pluginScripts) return { build };
+    const strictWorkspaceRoot = (workspace: string) => {
+      const path = workspaceRoot(workspace);
+      if (repo.workspace(workspace)?.path !== path) throw Error("scope_changed");
+      return path;
+    };
+    return {
+      build,
+      scripts: adapters.pluginScripts,
+      workspaceRoot,
+      ...(adapters.pluginDirectory ? { directory: adapters.pluginDirectory } : {}),
+      measurements: adapters.pluginMeasurements ?? createPluginMeasurements(browser, computer),
+      ...(adapters.pluginOperations ? { operations: adapters.pluginOperations } : {}),
+      ...(adapters.pluginPersonalGithub ? { personalGithub: adapters.pluginPersonalGithub } : {}),
+      ...(adapters.pluginGithubSource ? { readGithub: adapters.pluginGithubSource } : {}),
+      registry: adapters.pluginRegistry?.(config.dataDir),
+      ...(adapters.pluginModels ? { models: adapters.pluginModels(vault) } : {}),
+      ...(adapters.pluginDrafts ? { pulls: adapters.pluginDrafts(vault, strictWorkspaceRoot) } : {}),
+      ...(adapters.pluginBunRepair && !adapters.pluginBun ? { pluginBunRepair: adapters.pluginBunRepair } : {}),
+      ...(adapters.pluginBun
+        ? {
+            trusted: adapters.pluginBun({
+              failures: {
+                read(workspace, id) {
+                  const row = repo.plugins.record(workspace, "hostBudget", id);
+                  if (!row) return [];
+                  if (
+                    !Array.isArray(row.data) ||
+                    row.data.length > 3 ||
+                    !row.data.every((n) => Number.isSafeInteger(n))
+                  )
+                    throw Error("isolation_unavailable");
+                  return row.data as number[];
+                },
+                save(workspace, id, data) {
+                  repo.write(() => repo.plugins.saveRecord({ workspace, id, kind: "hostBudget", owner: "*", data }));
+                },
+              },
+              dataDirectory: (installation, group) => repo.plugins.runtimeDirectory(installation, group),
+              root: join(config.dataDir, "plugin-runtimes", "bun"),
+              workspace: workspaceRoot,
+            }),
+          }
+        : {}),
+      gitStage: true,
+      async applySelectedEdit(workspace, patch, diff, check, signal, offerStage) {
+        const path = strictWorkspaceRoot(workspace);
+        const plan = await workspaceHandlers().applyStagedEdit(
+          path,
+          patch,
+          diff,
+          () => {
+            if (repo.workspace(workspace)?.path !== path) throw Error("scope_changed");
+            check();
+          },
+          signal,
+          offerStage,
+        );
+        invalidateWorkspaceCaches(path);
+        invalidateChangesCache(path);
+        const paths = [patch.path];
+        const affected = workspaceWatcher.acknowledgeMutation(workspace, paths, "file_api");
+        specs.syncInRepoSpecsForWorkspace(workspace, paths);
+        repo.delta({
+          type: "workspace.changes.dirty",
+          workspaceId: workspace,
+          reason: "file_api",
+          ...(affected ? { paths: affected } : {}),
+          at: Date.now(),
+        });
+        if (!plan) return;
+        return {
+          ...plan,
+          async apply(verify, signal) {
+            await plan.apply(() => {
+              if (strictWorkspaceRoot(workspace) !== path) throw Error("scope_changed");
+              verify();
+            }, signal);
+            invalidateWorkspaceCaches(path);
+            invalidateChangesCache(path);
+            repo.delta({
+              type: "workspace.changes.dirty",
+              workspaceId: workspace,
+              reason: "git",
+              paths,
+              at: Date.now(),
+            });
+          },
+        };
+      },
+      async readSelectedFile(workspace, path, scope, signal) {
+        return workspaceHandlers().stagedPluginFile(strictWorkspaceRoot(workspace), path, scope, signal);
+      },
+    };
+  };
+  const pluginOptions: PluginOptions = {
+    ...(pluginPreview
+      ? {
+          scheduling: schedulingRepo,
+          isolateTurnHook: (task: () => void) => health.runIsolated("plugins", "turn_hook_changed", task),
+        }
+      : {}),
+    repo,
+    hostId,
+    dataEpoch,
+    watchAgent: (id, check) => agentAccess.watchSession(id, check),
+    watchBrowser: (hash, stop) => auth.watchBrowserSession(hash, stop),
+    watchDevice(id, stop) {
+      const grant = devices.liveGrant(id);
+      if (grant) return devices.watch(grant, stop);
+      stop();
+      return () => {};
+    },
+    recoveryWarning: () =>
+      health.record({
+        subsystem: "storage",
+        code: "plugin_recovery_failed",
+        severity: "warn",
+        repaired: false,
+        detail: "Could not verify a private plugin installation during startup.",
+      }),
+    verifySource: verifyPluginSource,
+    ...pluginAdapters(pluginPreview ? options : {}),
+    ...(options.runtime?.now ? { now: options.runtime.now } : {}),
+    resolve(id, workspace) {
+      if (!pluginPreview) return null;
+      if (workspace !== PLUGIN_HOME) {
+        const ws = repo.workspace(workspace);
+        if (!ws || ws.hostId !== hostId || ws.archived) return null;
+      }
+      if (
+        id === "local-operator" ||
+        (id.startsWith("browser:") && auth.checkSessionHash(id.slice("browser:".length)))
+      ) {
+        return {
+          id,
+          kind: "operator",
+          readOnly: false,
+          session: id,
+          ...(id.startsWith("browser:") ? { browserSession: id.slice(8) } : {}),
+        };
+      }
+      if (workspace === PLUGIN_HOME) return null;
+      if (id.startsWith("agent:")) {
+        const agentId = id.slice("agent:".length);
+        const principal = agentAccess.principalForAgent(agentId);
+        const session = agentAccess.liveSessionId(agentId);
+        if (!session || !principal || principal.scopeFence || !agentAccess.workspaceVisible(principal, workspace))
+          return null;
+        const source = agentPluginSource(repo, agentId, workspace, {
+          browser: (hash) => auth.checkSessionHash(hash),
+          agent: (caller) => agentAccess.liveSessionId(caller),
+          device: (grantId, target, input) => {
+            const grant = devices.liveGrant(grantId);
+            if (!grant?.capabilities.includes("read")) return false;
+            if (input !== "dispatch" && !grant.capabilities.includes("operate")) return false;
+            if (input === "operate")
+              return grant.scope !== "selected_workspaces" || grant.workspaceIds.includes(target);
+            return allowsPeerDispatchWorkspace({ hostId, scopeCache, resolveWorkspaceDirectory }, grant, target);
+          },
+        });
+        if (!source) return null;
+        return {
+          id,
+          session: `${session}:${source.turn}:${source.origin}`,
+          ...(source.upstream ? { upstream: source.upstream, delegation: source.origin } : {}),
+          ...(source.channel === "web" ? { browserSession: source.browserSession } : {}),
+          kind: "agent",
+          readOnly: principal.readOnly || source.readOnly,
+          ...(source.channel === "device" ? { deviceGrant: source.grant } : { channel: source.channel }),
+        };
+      }
+      const grant = devices.liveGrant(id);
+      if (
+        !grant?.capabilities.includes("read") ||
+        (grant.scope === "selected_workspaces" && !grant.workspaceIds.includes(workspace))
+      )
+        return null;
+      return { id, session: id, kind: "device", readOnly: true };
+    },
+    async readChanges(workspace, signal) {
+      const ws = repo.workspace(workspace);
+      if (!ws || ws.hostId !== hostId || ws.archived) throw new Error("Workspace unavailable");
+      const root = resolveWorkspaceDirectory(ws.path);
+      if (root.status !== "available" || root.path !== ws.path) throw new Error("Workspace unavailable");
+      return (
+        await workspaceHandlers().readChanges(ws.path, signal, caches.workspaceMutationEpoch(ws.path), {
+          fresh: true,
+          env: runtimeManager.resolveEnv(),
+        })
+      ).files;
+    },
+  };
+  const load = options.loadPrivatePlugins;
+  if (pluginPreview && load && !options.pluginScripts) {
+    pluginOptions.prepareRuntime = async (signal) => {
+      try {
+        const adapters = await load(signal);
+        if (!signal.aborted && adapters?.pluginScripts) {
+          const qualified = pluginAdapters(adapters);
+          pluginOptions.build.close?.();
+          Object.assign(pluginOptions, qualified);
+        }
+      } catch {
+        if (!signal.aborted)
+          health.record({
+            subsystem: "plugins",
+            code: "plugin_runtime_unavailable",
+            severity: "warn",
+            detail: "Private plugin runtime unavailable.",
+          });
+      }
+    };
+  }
+  const pluginService = new PluginService(pluginOptions);
+  if (pluginPreview) pluginService.recover();
+  if (pluginPreview) {
+    runtime.attachPluginActionHints((agent, promptText) => {
+      try {
+        return formatPluginActionHints(
+          promptText,
+          pluginService.agentTools(`agent:${agent.id}`, agent.workspaceId, false),
+        );
+      } catch {
+        // Discovery is advisory. A transient catalog or authorization failure
+        // must never prevent the native Agent turn from being dispatched.
+        return "";
+      }
+    });
+  }
   const scheduler = new Scheduler(
     schedulingRepo,
     {
@@ -1769,6 +2068,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       onCompanionTriggerFire: (companionId, triggerId, scheduledAt) =>
         companion.onScheduleTriggerFire?.(companionId, triggerId, scheduledAt),
       ...options.scheduling,
+      onAutomaticCompletion: (runId) => {
+        if (!pluginPreview) return;
+        health.runIsolated("plugins", "plan_completed", () => pluginService.automations.completed(runId));
+      },
+      onScheduleChanged: (workspace, schedule) => {
+        if (!pluginPreview) return;
+        health.runIsolated("plugins", "plan_changed", () => pluginService.automations.changed(workspace, schedule));
+      },
     },
   );
   const worktrees = new WorktreeService({
@@ -2063,7 +2370,15 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       liveGrant: (id) => devices.liveGrant(id),
       activeBrowser: (hash) => auth.checkSessionHash(hash),
     },
-    envForAgent: (agentId) => agentAccess.envForAgent(agentId),
+    envForAgent: (agentId) => {
+      const env = agentAccess.envForAgent(agentId);
+      if (pluginPreview && load && env?.RAMULUS_WORKSPACE_ID) {
+        // A slow or failed probe must never delay the Agent. Dispatch checks
+        // live availability again, including any intervening revocation.
+        void pluginService.warmAgentTools(`agent:${agentId}`, env.RAMULUS_WORKSPACE_ID).catch(() => {});
+      }
+      return env;
+    },
     launchAuthForAgent: (agent, adoption) => {
       const auth = authResolver.resolveForAgent(agent, adoption);
       const assets = repo.librarySettings().nativeAssets;
@@ -2165,9 +2480,9 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       }));
 
       const baseUrl = getLocalHostBaseUrl();
-      if (!baseUrl) {
-        return { ...deduped, servers: effectiveServers };
-      }
+      // Direct launches still need local overrides and active header accounts
+      // resolved before the optional HTTP router path is considered.
+      if (!baseUrl) return { ...deduped, servers: effectiveServers };
 
       const rewriteOAuthProxy = (item: (typeof effectiveServers)[number]): (typeof effectiveServers)[number] => {
         const match = byName.get(item.name);
@@ -2232,9 +2547,18 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     onCommandsUpdated: (agent, commands) => {
       repo.delta(slashCommands.recordLive(agent, commands));
     },
+    onFollowUpAdmission: (agentId, itemId, mode, command) => {
+      if (pluginPreview)
+        resolvePluginFollowUp(repo, agentId, itemId, mode, command, (id) => agentAccess.liveSessionId(id));
+      if (mode !== "remove") repo.afterCommit(() => agentAccess.sessionChanged(agentId));
+    },
     onTurnStarted: (agentId) => {
       agentAccess.renewSession(agentId);
       orchestration.onTurnStarted(agentId);
+    },
+    onTurnSuccess: (agentId, turnId) => {
+      if (!pluginPreview) return;
+      health.runIsolated("plugins", "turn_completed", () => pluginService.automations.turnEnded(agentId, turnId));
     },
     onTurnFinished: (agentId, turn) => {
       orchestration.onTurnFinished(agentId, turn);
@@ -2464,6 +2788,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   health.runIsolated("startup", "runtime_recover", () => {
     wasCleanShutdown = runtime.recover().wasCleanShutdown;
   });
+  health.runIsolated("startup", "native_plugin_delivery", () => nativeSync.recoverPluginDeliveries());
   health.runIsolated("startup", "codex_subagent_repair", () => repairCodexSubagents(repo));
   health.runIsolated("startup", "orchestration_recover", () => orchestration.recover());
   health.runIsolated("startup", "worktrees_recover", () => worktrees.recover());
@@ -2709,7 +3034,14 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     compatibility: {
       protocol: 1,
       minClientProtocol: 1,
-      features: ["preferences-v1", "companion-model-pins-v1", "settings-v1"],
+      features: [
+        "preferences-v1",
+        "companion-model-pins-v1",
+        "settings-v1",
+        ...(pluginPreview ? ["plugins-v1", "plugin-activity-hints-v1"] : []),
+        // Discovery only. Runtime readiness and caller access still come from plugin capabilities.
+        ...(pluginPreview && (load || options.pluginScripts) ? ["plugin-script-loader-v1"] : []),
+      ],
     },
     ...(config.buildSha ? { buildSha: config.buildSha } : {}),
   };
@@ -2832,6 +3164,12 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     skillStore,
     projectSync,
     libraryPlugins,
+    pluginService,
+    bindPluginWorkspace(handlers) {
+      if (!pluginPreview) return;
+      activeWorkspaceHandlers = handlers;
+      if (handlers.fileOps) pluginOptions.fileOps = handlers.fileOps;
+    },
     nativeSync,
     magpie,
     mcpOAuth,
@@ -3307,7 +3645,10 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       clearInterval(memoryPressureTimer);
       stopLinkedFileWatcher?.();
       skillsSource.stop();
+      stopPluginTurns();
       libraryPlugins.stop();
+      pluginService.close();
+      auth.close();
       gitClones.cancelAll();
       await dataPortability.stopScheduler();
       unsubscribeNotificationFeed();

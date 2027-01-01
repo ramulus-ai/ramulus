@@ -249,6 +249,7 @@ describe("Ramulus CLI framework, 4-level help, Pinned Agent Mode & anti-corrupti
       "ramulus-native-cli",
       "ramulus-orchestration",
       "ramulus-plans",
+      "ramulus-plugin",
       "ramulus-settings",
       "ramulus-spec",
       "ramulus-video-studio",

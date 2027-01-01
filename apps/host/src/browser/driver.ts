@@ -101,10 +101,18 @@ export interface BrowserScreencastFrame {
   timestamp: number;
 }
 
+/** Existing attachment only. A viewport read may never launch Chromium, restore
+ * a tab, switch endpoints, or evaluate code in the page's main world. */
+export interface BrowserViewportReader {
+  binding: string;
+  read(signal: AbortSignal): Promise<Pick<BrowserDriverSnapshotRaw, "url" | "viewport">>;
+}
+
 export interface BrowserDriver {
   readonly kind: BrowserBackendKind;
   isAvailable(signal?: AbortSignal): Promise<boolean>;
   hasLiveSession?(sessionId: string): boolean;
+  viewportReader?(sessionId: string): BrowserViewportReader | undefined;
   reconcileOffscreen?(activeSessionIds: readonly string[], signal?: AbortSignal): Promise<void>;
   ensureSession(
     sessionId: string,
@@ -200,7 +208,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
   private lastHealthOkAt = 0;
   private cachedCandidates: BridgeEndpoint[] | null = null;
   private cachedCandidatesAt = 0;
-  private readonly attachedSessions = new Set<string>();
+  private readonly attachedSessions = new Map<string, { endpoint: BridgeEndpoint; binding: string }>();
 
   constructor(options: { desktopDataDir?: string | null; dataDir?: string | null; env?: NodeJS.ProcessEnv } = {}) {
     this.env = options.env ?? process.env;
@@ -423,8 +431,42 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
     signal?: AbortSignal,
   ): Promise<BrowserDriverNavResult> {
     const res = await this.request<BrowserDriverNavResult>("/session/ensure", { sessionId, ...options }, signal);
-    this.attachedSessions.add(sessionId);
+    if (this.activeEndpoint)
+      this.attachedSessions.set(sessionId, { endpoint: this.activeEndpoint, binding: randomUUID() });
     return res;
+  }
+
+  viewportReader(sessionId: string): BrowserViewportReader | undefined {
+    const attachment = this.attachedSessions.get(sessionId);
+    const ep = this.activeEndpoint;
+    if (!attachment || !ep || attachment.endpoint.url !== ep.url || attachment.endpoint.token !== ep.token)
+      return undefined;
+    return {
+      binding: attachment.binding,
+      read: async (signal) => {
+        // The bridge runs snapshot in an isolated world. An impossible selector
+        // takes its empty-root path without traversing the DOM or changing refs.
+        // Pin the endpoint, bypassing request()'s automatic failover.
+        if (
+          !this.resolveCandidates(true).some((current) => current.url === ep.url && current.token === ep.token) ||
+          this.attachedSessions.get(sessionId) !== attachment
+        )
+          throw Error("target_lost");
+        const response = await fetch(`${ep.url}/session/snapshot`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${ep.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ sessionId, selector: ":not(*)", screenshot: "none" }),
+          redirect: "error",
+          signal,
+        });
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => {});
+          throw Error("target_lost");
+        }
+        const { url, viewport } = (await response.json()) as BrowserDriverSnapshotRaw;
+        return { url, viewport };
+      },
+    };
   }
 
   navigate(sessionId: string, url: string, signal?: AbortSignal): Promise<BrowserDriverNavResult> {
@@ -639,7 +681,7 @@ export class DesktopBrowserBridgeDriver implements BrowserDriver {
 
   async reconcileOffscreen(activeSessionIds: readonly string[], signal?: AbortSignal): Promise<void> {
     const keep = new Set(activeSessionIds);
-    for (const sid of [...this.attachedSessions]) {
+    for (const sid of this.attachedSessions.keys()) {
       if (!keep.has(sid)) this.attachedSessions.delete(sid);
     }
     await this.request("/sessions/reconcile", { activeSessionIds }, signal, 3_000).catch(() => {});
@@ -843,6 +885,7 @@ class CdpConnection {
 }
 
 interface HeadlessPageHandle {
+  documentRevision?: number;
   sessionId: string;
   profileId: string;
   targetId: string;
@@ -1303,6 +1346,12 @@ export class HeadlessCdpDriver implements BrowserDriver {
         if (!cdpSid) return;
         const page = this.pagesByCdpSessionId.get(cdpSid);
         if (!page) return;
+        if (
+          method === "Page.frameStartedLoading" ||
+          method === "Page.frameNavigated" ||
+          method === "Page.navigatedWithinDocument"
+        )
+          page.documentRevision = (page.documentRevision ?? 0) + 1;
         if (method === "Page.screencastFrame") {
           const ackId = typeof params.sessionId === "number" ? params.sessionId : null;
           const data = typeof params.data === "string" ? params.data : "";
@@ -1487,6 +1536,27 @@ export class HeadlessCdpDriver implements BrowserDriver {
     // Keep later input, navigation and reads behind a briefly deferred wheel.
     page.screencast?.flushWheel();
     return { page, proc };
+  }
+
+  viewportReader(sessionId: string): BrowserViewportReader | undefined {
+    if (!this.hasLiveSession(sessionId)) return undefined;
+    const { page, proc } = this.getPageOrThrow(sessionId);
+    return {
+      binding: JSON.stringify([page.targetId, page.cdpSessionId, page.documentRevision]),
+      read: async (signal) => {
+        const [tree, layout] = await Promise.all([
+          proc.cdp.send("Page.getFrameTree", {}, page.cdpSessionId, signal),
+          proc.cdp.send("Page.getLayoutMetrics", {}, page.cdpSessionId, signal),
+        ]);
+        const frame = (tree.frameTree as { frame?: { url?: string; urlFragment?: string } })?.frame;
+        const viewport = layout.cssLayoutViewport as { clientWidth: number; clientHeight: number };
+        if (!frame?.url || !viewport) throw Error("target_lost");
+        return {
+          url: frame.url + (frame.urlFragment ?? ""),
+          viewport: { width: viewport.clientWidth, height: viewport.clientHeight },
+        };
+      },
+    };
   }
 
   private async evalJson<T>(sessionId: string, expression: string, signal?: AbortSignal): Promise<T> {

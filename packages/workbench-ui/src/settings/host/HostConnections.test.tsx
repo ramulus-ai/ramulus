@@ -797,6 +797,48 @@ describe("HostConnections Fleet Cards, Detail Sheet & per-Host concurrency", () 
 
 describe("PairHostFlow smart parsing, multi-method import, security review & recovery", () => {
   it.each([
+    ["ios", "mobile", "embedded"],
+    ["ipados", "medium-sheet", "dialog"],
+  ] as const)("waits for explicit paste before reading the clipboard on %s", async (os, tier, mode) => {
+    const device = buildDeviceEnvironment(
+      tier,
+      "mobile",
+      { primaryPointer: "coarse", canHover: false, lastInput: "touch", keyboardMode: "virtual" },
+      os,
+    );
+    const readClipboardText = vi.fn(async () => encodeHostInvitation(makeSampleInvitation()));
+    const inspect = vi.fn().mockRejectedValue(new Error("Invitation expired"));
+    const platform: WorkbenchPlatform = {
+      ...webPlatform(),
+      kind: "mobile",
+      device: { readClipboardText },
+      remoteHosts: {
+        inspect,
+        pair: vi.fn(),
+        pending: () => null,
+        pendingRotation: () => null,
+        resume: vi.fn(),
+        discardPending: vi.fn(),
+        rotate: vi.fn(),
+      },
+    };
+    render(
+      <DeviceEnvironmentContext.Provider value={device}>
+        <Harness directory={makeDirectory()} platform={platform}>
+          <PairHostFlow mode={mode} />
+        </Harness>
+      </DeviceEnvironmentContext.Provider>,
+    );
+    const paste = screen.getByRole("button", { name: "Paste invite" });
+    expect(readClipboardText).not.toHaveBeenCalled();
+    fireEvent.click(paste);
+    await screen.findByRole("alert");
+    expect(readClipboardText).toHaveBeenCalledTimes(1);
+    expect(inspect).toHaveBeenCalledTimes(1);
+    expect(platform.remoteHosts?.pair).not.toHaveBeenCalled();
+  });
+
+  it.each([
     ["dialog", "dlg-b", 790, 110],
     ["embedded", "ob-scroll", 914, 0],
   ] as const)("reveals new Android pairing errors only when obscured in the %s", async (mode, cls, bottom, delta) => {

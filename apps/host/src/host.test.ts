@@ -28,7 +28,9 @@ import {
   deviceProofPayload,
   type HostEvent,
   type Item,
+  PluginAgentTools,
   type Receipt,
+  Routes,
 } from "@ramulus/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RuntimeError } from "./application/agents/runtime.ts";
@@ -1139,6 +1141,59 @@ describe("work model", () => {
 });
 
 describe("agent runtime", () => {
+  it("refreshes bounded plugin hints for ordinary turns and skips fenced origins", async () => {
+    const h = setup();
+    const { workspaceId } = await ready(h);
+    const hints = vi.fn((_agent, prompt: string) => `hint-${prompt}`);
+    h.host.runtime.attachPluginActionHints(hints);
+    const created = await h.cmd("agent.create", {
+      workspaceId,
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "full",
+      parentId: null,
+      text: "first",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    const session = await h.adapter.waitForSend(1);
+    expect(session.sent[0]?.text).toContain("<ramulus-plugin-action-hints>");
+    expect(session.sent[0]?.text).toContain("hint-first");
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    expect((await h.cmd("agent.send", { agentId, text: "second", mode: "queue", mentions: [] })).status).toBe(
+      "accepted",
+    );
+    await h.adapter.waitForSend(1, 2);
+    expect(session.sent[1]?.text).toContain("hint-second");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    h.host.runtime.startTurn(agentId, { text: "scheduled", mentions: [] }, { origin: "schedule" });
+    await h.adapter.waitForSend(1, 3);
+    expect(session.sent[2]?.text).toBe("scheduled");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+
+    h.host.repo.write(() => {
+      const current = h.host.repo.agent(agentId)!;
+      h.host.repo.saveAgent({
+        ...current,
+        scopeFence: { kind: "spec", specId: null, allowCodeWrite: false },
+      });
+    });
+    h.host.runtime.startTurn(agentId, { text: "fenced", mentions: [] });
+    await h.adapter.waitForSend(1, 4);
+    expect(session.sent[3]?.text).toBe("fenced");
+    expect(hints).toHaveBeenCalledTimes(2);
+    session.emit({ type: "turn.done", status: "completed", message: null });
+    await until(() => !h.host.runtime.isActive(agentId));
+  });
+
   it("streams a turn into persisted items", async () => {
     const h = setup();
     const { workspaceId } = await ready(h);
@@ -1684,6 +1739,90 @@ describe("http", () => {
     ).toBe(403);
   });
 
+  it("binds native plugin tool discovery to the live Agent session", async () => {
+    const h = setup();
+    const { workspaceId } = await ready(h);
+    const created = await h.cmd("agent.create", {
+      workspaceId,
+      executor: "fake",
+      model: null,
+      effort: null,
+      permissionMode: "full",
+      parentId: null,
+      text: "Discover plugin tools",
+      mentions: [],
+    });
+    const agentId = created.result?.agentId ?? "";
+    expect(agentId).toBeTruthy();
+    await h.adapter.waitForSend(1);
+    const token = h.host.agentAccess.issueSessionToken(agentId);
+    expect(token).toBeTruthy();
+    const app = createApp(h.host);
+    const request = (authorization?: string, flags = "") =>
+      app.fetch(
+        new Request(`http://127.0.0.1${Routes.pluginTools}?workspaceId=${encodeURIComponent(workspaceId)}${flags}`, {
+          headers: authorization ? { authorization } : {},
+        }),
+        { incoming: { socket: { remoteAddress: "127.0.0.1" } } },
+      );
+    expect((await request()).status).toBe(401);
+    expect((await request(`Bearer ${token}`)).status).toBe(401);
+    const auth = `Ramulus-Agent ${token}`;
+    const response = await request(auth);
+    expect(response.status).toBe(200);
+    expect(response.headers.get("cache-control")).toBe("no-store");
+    const tools = PluginAgentTools.parse(await response.json());
+    expect(tools).toContainEqual(
+      expect.objectContaining({
+        workspaceId,
+        command: expect.objectContaining({ type: "plugin.invoke", actionId: "open" }),
+      }),
+    );
+    expect(tools.every((tool) => !("examples" in tool))).toBe(true);
+    const documented = PluginAgentTools.parse(await (await request(auth, "&actionDocs=1")).json());
+    expect(documented.find((tool) => tool.actionId === "count")).toMatchObject({
+      description: expect.stringContaining("staged"),
+      examples: [{ input: { staged: true } }],
+    });
+    h.host.agentAccess.revokeSession(agentId);
+    expect((await request(auth)).status).toBe(401);
+  });
+
+  it("retires only active browser listeners at absolute expiry without extending the session", () => {
+    const { auth } = setup().host;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      const now = Date.now();
+      const start = now - SESSION_MAX_AGE * 1000 + 1000;
+      const cookie = auth.redeem(auth.createPairCode(start)!.code, start)!;
+      const verification = auth.verifySession(cookie);
+      if (!verification.ok) throw Error("Expected a new browser session");
+      const { idHash } = verification;
+      const detached = vi.fn();
+      const stop = vi.fn();
+      const detach = auth.watchBrowserSession(idHash, detached);
+      auth.watchBrowserSession(idHash, () => {
+        throw Error("observer failed");
+      });
+      auth.watchBrowserSession(idHash, stop);
+      detach();
+      vi.advanceTimersByTime(999);
+      expect(auth.checkSession(cookie)).toBe(true);
+      expect(stop).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(1);
+      expect(stop).toHaveBeenCalledTimes(1);
+      expect(detached).not.toHaveBeenCalled();
+      expect(auth.checkSession(cookie)).toBe(false);
+      const late = vi.fn();
+      auth.watchBrowserSession(idHash, late);
+      expect(late).toHaveBeenCalledTimes(1);
+      auth.logoutSession(cookie);
+      expect(stop).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("expires pairing codes and browser sessions at their advertised deadlines", () => {
     const { auth } = setup().host;
     const now = Date.now();
@@ -1736,6 +1875,60 @@ describe("http", () => {
     await reader.cancel();
     expect(text).toContain("event: host");
     expect((await app.request("/api/events?since=999999", { headers: auth })).status).toBe(410);
+  });
+
+  it("streams only live workspace file invalidations for the selected workspace", async () => {
+    const h = setup();
+    const { projectId, workspaceId } = await ready(h);
+    const otherPath = join(h.dir, "other-repo");
+    mkdirSync(otherPath);
+    writeFileSync(join(otherPath, "other.ts"), "export const other = true;\n");
+    const other = await h.cmd("workspace.add", { projectId, path: otherPath, name: "Other" });
+    const otherWorkspaceId = other.result?.workspaceId ?? "";
+    expect(otherWorkspaceId).toBeTruthy();
+
+    const app = createApp(h.host);
+    const auth = { authorization: `Bearer ${h.host.token}` };
+    const ctrl = new AbortController();
+    const res = await app.request(
+      `/api/events?workspaceFiles=1&workspaceId=${encodeURIComponent(workspaceId)}&streamId=workspace-files-test`,
+      { headers: auth, signal: ctrl.signal },
+    );
+    expect(res.headers.get("content-type")).toContain("text/event-stream");
+    if (!res.body) throw new Error("Missing workspace file SSE body");
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+
+    h.host.repo.delta({
+      type: "workspace.changes.dirty",
+      workspaceId: otherWorkspaceId,
+      reason: "fs",
+      paths: ["other.ts"],
+      at: Date.now(),
+    });
+    h.host.repo.delta({
+      type: "workspace.changes.dirty",
+      workspaceId,
+      reason: "fs",
+      paths: ["README.md"],
+      at: Date.now(),
+    });
+
+    let text = "";
+    const deadline = Date.now() + 2000;
+    while (!text.includes('"paths":["README.md"]')) {
+      if (Date.now() > deadline) throw new Error("timed out waiting for workspace file event");
+      const next = await reader.read();
+      if (next.done) break;
+      text += decoder.decode(next.value, { stream: true });
+    }
+    ctrl.abort();
+    await reader.cancel();
+
+    expect(text).toContain("event: workspace");
+    expect(text).toContain(`"workspaceId":"${workspaceId}"`);
+    expect(text).not.toContain(`"workspaceId":"${otherWorkspaceId}"`);
+    expect(text).not.toContain("event: host");
   });
 
   it("keeps HEAD passive and unsubscribes after a Node HTTP disconnect", async () => {

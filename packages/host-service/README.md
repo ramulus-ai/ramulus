@@ -4,6 +4,8 @@
 
 For a disposable `createLocalHostControl(...).bootstrap()` trial, pass `RAMULUS_LOCAL_PREVIEW=1` in the control environment and use a dedicated home and port. A newly started supervisor follows the launching process and drains its Host when that process exits. For a multi-step trial, set `RAMULUS_SUPERVISOR_WATCH_PARENT_PID` to the long-lived runner's PID. Set it to `0` only when the trial manages its own teardown. Existing services retain their original lifetime.
 
+The local Mac plugin preview sets `RAMULUS_PLUGIN_PREVIEW=1` for its own runtime. The [path resolver](src/paths.ts) checks the preview root, private directories and workspaces before claiming a `plugin-preview` profile. Only a CLI with an explicit absolute home and Host URL or port can connect from outside the preview. The general `RAMULUS_LOCAL_PREVIEW` flag controls process lifetime independently of profile ownership.
+
 The PTY and Agent Holder protocols support an optional `idle` notice after the last retained resource has been released for five minutes by default. A connected client with no pending requests detaches and the Holder checks again before exiting. Older clients can ignore the notice. Older Holders keep their existing lifetime.
 
 Shell discovery also checks `.kilo/bin`, `.factory/bin` and `.minimax-code/bin` under the user home. The service imports Kilo configuration paths and MiniMax data directory and profile selectors. Gateway and Factory credentials stay in the Host's launch environment for the selected Agent.

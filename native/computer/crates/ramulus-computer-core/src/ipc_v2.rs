@@ -128,6 +128,8 @@ pub struct DaemonCapabilities {
     #[serde(default)]
     pub scoped_vision_frames: bool,
     #[serde(default)]
+    pub focused_window: bool,
+    #[serde(default)]
     pub ax_prune_v2: bool,
 }
 
@@ -150,6 +152,18 @@ pub struct PermissionsStatusResult {
     pub screen_recording: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart_required: bool,
+}
+
+/// No title, position, pixels or accessibility data on this read-only path.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusedWindow {
+    pub pid: i32,
+    pub window_id: u32,
+    pub app_name: String,
+    pub geometry_epoch: u32,
+    pub width: u16,
+    pub height: u16,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -404,6 +418,9 @@ pub trait IpcV2Backend: Send + Sync {
     async fn permissions_status(&self) -> PermissionsStatusResult;
     async fn permissions_request(&self) -> Result<PermissionsStatusResult, RpcError>;
     async fn targets_list(&self) -> Result<Vec<TargetSummary>, RpcError>;
+    async fn focused_window(&self, _pid: i32, _window_id: u32) -> Result<Option<FocusedWindow>, RpcError> {
+        Err(RpcError::method_not_found("targets.focusedWindow"))
+    }
     async fn resolve_target_bounds(&self, target_id: Option<&str>) -> Result<(TargetBounds, u32), RpcError>;
     async fn display_windows(&self, _display_id: u32) -> Result<Value, RpcError> {
         Ok(serde_json::json!({ "windows": [] }))
@@ -1091,6 +1108,21 @@ impl IpcV2Server {
                     targets.retain(|t| t.display_id == Some(did));
                 }
                 Ok(json!({ "targets": targets, "geometryEpoch": geometry_epoch }))
+            }
+            "targets.focusedWindow" => {
+                let pid = params
+                    .get("pid")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| i32::try_from(id).ok())
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| RpcError::invalid_params("pid is required"))?;
+                let window_id = params
+                    .get("windowId")
+                    .and_then(Value::as_u64)
+                    .and_then(|id| u32::try_from(id).ok())
+                    .filter(|id| *id > 0)
+                    .ok_or_else(|| RpcError::invalid_params("windowId is required"))?;
+                Ok(json!(self.backend.focused_window(pid, window_id).await?))
             }
             "targets.subscribe" => {
                 targets_subscribed.store(true, Ordering::Release);
@@ -1984,12 +2016,23 @@ mod tests {
                 encoders: vec!["videotoolbox".into()],
                 capabilities: DaemonCapabilities {
                     targeted_recording: true,
+                    focused_window: true,
                     pointer_shape: true,
                     background_input: true,
                     media: None,
                     ..DaemonCapabilities::default()
                 },
             }
+        }
+        async fn focused_window(&self, pid: i32, window_id: u32) -> Result<Option<FocusedWindow>, RpcError> {
+            Ok((pid == 30 && window_id == 42).then(|| FocusedWindow {
+                pid,
+                window_id,
+                app_name: "Notes".into(),
+                geometry_epoch: 5,
+                width: 640,
+                height: 480,
+            }))
         }
         async fn configure(&self, params: Value) -> Result<Value, RpcError> {
             Ok(json!({ "configured": true, "params": params }))
@@ -2194,6 +2237,34 @@ mod tests {
                 return msg;
             }
         }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn focused_window_requires_a_specific_owner_and_only_returns_geometry() {
+        let (engine, _starts) = gated_engine();
+        let mut client = control(&engine, 8192);
+        request(&mut client, 1, "daemon.hello", json!({})).await;
+        assert_eq!(
+            reply(&mut client, 1).await["result"]["capabilities"]["focusedWindow"],
+            true
+        );
+        for invalid in [
+            json!({}),
+            json!({"pid":0,"windowId":42}),
+            json!({"pid":30,"windowId":4294967296u64}),
+        ] {
+            request(&mut client, 2, "targets.focusedWindow", invalid).await;
+            assert_eq!(reply(&mut client, 2).await["error"]["code"], -32602);
+        }
+        request(&mut client, 3, "targets.focusedWindow", json!({"pid":31,"windowId":42})).await;
+        assert!(reply(&mut client, 3).await["result"].is_null());
+        request(&mut client, 4, "targets.focusedWindow", json!({"pid":30,"windowId":42})).await;
+        assert_eq!(
+            reply(&mut client, 4).await["result"],
+            json!({
+                "pid":30,"windowId":42,"appName":"Notes","geometryEpoch":5,"width":640,"height":480,
+            })
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]

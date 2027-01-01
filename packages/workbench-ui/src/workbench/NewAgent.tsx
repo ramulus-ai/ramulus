@@ -37,6 +37,8 @@ import { updateComposerMemory, useComposerMemory } from "../model/host-composer-
 import { permissionHostKey, useHostPermissionPrefs } from "../model/host-permission-settings.ts";
 import { isRemote } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
+import { pluginPreview, storeBuild } from "../plugins/channel.ts";
+import { rememberCreation } from "../plugins/creation.ts";
 import { accountStatus } from "../settings/accounts/account-quotas.ts";
 import { useAccountClock } from "../settings/accounts/use-account-clock.ts";
 import { canManageAgentAuth, canManageAgentSoftware } from "../settings/agents/use-agent-software.ts";
@@ -407,6 +409,8 @@ export function NewAgentDraft({
   const openCreatedConversation = useCallback(
     (agentId: string) => {
       const key = agentKey(agentId);
+      const creation = pluginPreview && !storeBuild && api.ui.getState().comp[tabKey]?.pluginCreation;
+      if (creation && creation.tab === tabKey) rememberCreation(api.host, creation, agentId);
       if (isMobileHub) {
         // A late receipt must not pull the user back from a different screen.
         if (!wrapRef.current) return key;
@@ -1550,6 +1554,67 @@ export function NewAgentDraft({
       </>
     ) : null;
 
+  const pluginEdit =
+    pluginPreview && !storeBuild && !openingPrompt && prefs.pluginEdit?.tab === tabKey ? prefs.pluginEdit : undefined;
+  const creation =
+    pluginPreview && !storeBuild && !openingPrompt && prefs.pluginCreation?.tab === tabKey
+      ? prefs.pluginCreation
+      : undefined;
+  const pluginRequest = pluginEdit ?? creation;
+  const origin = pluginEdit?.reference ?? creation;
+  const scopedHost = source?.host ?? host;
+  const sameTarget =
+    !pluginRequest ||
+    (ws.id === pluginRequest.address &&
+      !ws.archived &&
+      !source?.capabilities &&
+      !!origin &&
+      scopedHost?.id === origin.hostId &&
+      scopedHost.dataEpoch === origin.dataEpoch &&
+      !showWorktreeDrawer);
+  const validEdit = sameTarget && (!pluginRequest || draftPermission !== "read-only");
+  const invalidTarget = pluginEdit ? "plugins.shareInvalid" : "plugins.creationInvalid";
+  const pluginAttachment = pluginRequest ? (
+    <div className="plugin-edit-attachment" role="status">
+      <Icon name="puzzle" cls="sm" />
+      <div className="plugin-grow">
+        {pluginEdit ? (
+          <>
+            <strong>
+              <bdi>{pluginEdit.title}</bdi> ·{" "}
+              {t("plugins.revision", { n: pluginEdit.reference.revision.toLocaleString(locale) })}
+            </strong>
+            <span className="plugin-caption">{t("plugins.shareOnSend")}</span>
+          </>
+        ) : (
+          <strong>{t("plugins.withAgent")}</strong>
+        )}
+      </div>
+      <button
+        type="button"
+        className="ibtn sm"
+        aria-label={t(pluginEdit ? "plugins.detachCopy" : "plugins.detachCreation")}
+        title={t(pluginEdit ? "plugins.detachCopy" : "plugins.detachCreation")}
+        onClick={() =>
+          api.ui.getState().set((s) => {
+            const text = s.drafts[tabKey] ?? "";
+            const prompt = t(pluginEdit ? "plugins.copyPrompt" : "plugins.agentPrompt");
+            const rest =
+              text === prompt ? "" : creation && text.startsWith(`${prompt}\n`) ? text.slice(prompt.length + 1) : text;
+            return {
+              comp: {
+                ...s.comp,
+                [tabKey]: { ...composerOf(s, tabKey), pluginEdit: undefined, pluginCreation: undefined },
+              },
+              ...(text !== rest ? { drafts: { ...s.drafts, [tabKey]: rest } } : {}),
+            };
+          })
+        }
+      >
+        <Icon name="x" cls="sm" />
+      </button>
+    </div>
+  ) : null;
   const composerEl = (
     <Composer
       target={tabKey}
@@ -1576,62 +1641,84 @@ export function NewAgentDraft({
       running={false}
       newDraft
       autoFocus={!hidden && !env.keyboardAware}
-      followUps={worktreeControls}
+      followUps={
+        pluginAttachment ? (
+          <>
+            {worktreeControls}
+            {pluginAttachment}
+          </>
+        ) : (
+          worktreeControls
+        )
+      }
       savedDraft={
         !openingPrompt && stashedDraft
           ? { restore: () => applyStashedDraft(stashedDraft), discard: dismissStashedDraft }
           : undefined
       }
       blocked={
-        ws.unavailable
-          ? {
-              text: t("draft.wsUnavailable", { why: formatUserError(ws.unavailable, t) }),
-              err: true,
-              action: !remote
-                ? localCtrl.canStart
-                  ? {
-                      label: localCtrl.starting ? t("host.quickStarting") : t("host.quickStart"),
-                      run: () => void localCtrl.startNow(),
-                    }
-                  : { label: t("host.openSettings"), run: () => api.openSettings("host") }
-                : {
-                    label: t("common.retry"),
-                    run: () => void api.host.directory?.recheck(undefined, { reason: "manual" }),
-                  },
-            }
-          : source?.capabilities && !source.capabilities.includes("operate")
-            ? { text: t("host.readOnly") }
-            : carriesHistory && !supportsCarry
+        !sameTarget
+          ? { text: t(invalidTarget), allowEditing: true }
+          : !validEdit
+            ? {
+                text: t("perm.read-only"),
+                allowEditing: true,
+                action: { label: t("composer.slash.permissions.desc"), run: "permissions" },
+              }
+            : ws.unavailable
               ? {
-                  allowEditing: true,
-                  text: t("carriedCreate.upgrade"),
-                  action: { label: t("accountChoice.newChat"), run: () => openEmptyDraft(api, ws.id) },
-                }
-              : invalidAccount
-                ? {
-                    allowEditing: true,
-                    text: hasInput
-                      ? t("composer.notSent")
-                      : showRule
-                        ? t("accountChoice.review")
-                        : t("accountChoice.unavailable"),
-                    err: true,
-                    action: {
-                      label: t("accountChoice.reselect"),
-                      run: () => {
-                        accountMenuButton.current?.focus({ preventScroll: true });
-                        accountMenuButton.current?.click();
+                  text: t("draft.wsUnavailable", { why: formatUserError(ws.unavailable, t) }),
+                  err: true,
+                  action: !remote
+                    ? localCtrl.canStart
+                      ? {
+                          label: localCtrl.starting ? t("host.quickStarting") : t("host.quickStart"),
+                          run: () => void localCtrl.startNow(),
+                        }
+                      : { label: t("host.openSettings"), run: () => api.openSettings("host") }
+                    : {
+                        label: t("common.retry"),
+                        run: () => void api.host.directory?.recheck(undefined, { reason: "manual" }),
                       },
-                    },
-                  }
-                : waitingRunId
-                  ? { text: t("plans.status.starting") }
-                  : null
+                }
+              : source?.capabilities && !source.capabilities.includes("operate")
+                ? { text: t("host.readOnly") }
+                : carriesHistory && !supportsCarry
+                  ? {
+                      allowEditing: true,
+                      text: t("carriedCreate.upgrade"),
+                      action: { label: t("accountChoice.newChat"), run: () => openEmptyDraft(api, ws.id) },
+                    }
+                  : invalidAccount
+                    ? {
+                        allowEditing: true,
+                        text: hasInput
+                          ? t("composer.notSent")
+                          : showRule
+                            ? t("accountChoice.review")
+                            : t("accountChoice.unavailable"),
+                        err: true,
+                        action: {
+                          label: t("accountChoice.reselect"),
+                          run: () => {
+                            accountMenuButton.current?.focus({ preventScroll: true });
+                            accountMenuButton.current?.click();
+                          },
+                        },
+                      }
+                    : waitingRunId
+                      ? { text: t("plans.status.starting") }
+                      : null
       }
       beforeSend={
         showWorktreeDrawer ? { run: prepareWorktree, icon: "branch", label: t("wt.wizard.creating") } : undefined
       }
       prepareSend={(r, commandId) => {
+        if (
+          pluginRequest &&
+          (!validEdit || r.prefs.perm === "read-only" || (r.overrideWorkspaceId ?? ws.id) !== pluginRequest.address)
+        )
+          throw new Error(t(invalidTarget));
         if (
           invalidAccount ||
           (authOverride &&
@@ -1651,6 +1738,7 @@ export function NewAgentDraft({
         }
         return {
           type: "agent.create",
+          ...(pluginEdit ? { pluginDraft: pluginEdit.reference } : {}),
           commandId,
           workspaceId: r.overrideWorkspaceId ?? ws.id,
           executor: r.prefs.executor,

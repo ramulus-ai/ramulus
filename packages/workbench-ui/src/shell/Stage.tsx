@@ -340,6 +340,7 @@ const KEEP_ALIVE_PREFIXES = [
   "context:",
   "graph:",
   "project:",
+  "plugin:",
 ];
 const TAB_TOUCH_ARM_MS = 45;
 const TAB_TOUCH_DRAG_PX = 4;

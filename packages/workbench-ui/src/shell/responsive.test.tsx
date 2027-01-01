@@ -319,7 +319,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(document.querySelector(".app")?.getAttribute("data-mobile-tab")).toBe("workbench");
       expect(document.querySelector(".mob-companion-inbox")).toBeNull();
       fireEvent.click(await screen.findByRole("button", { name: "试用实验版" }));
-      const pin = await screen.findByRole("button", { name: /^Ramulus · 已置顶/ });
+      const inbox = await screen.findByRole("region", { name: "伙伴" }, { timeout: 8_000 });
+      const pin = await within(inbox).findByRole("button", { name: /^Ramulus · 已置顶/ }, { timeout: 8_000 });
       expect(document.querySelector(".companion-talk-stage")).toBeNull();
       expect(document.querySelector(".app")?.getAttribute("data-mobile-view")).toBe("hub");
       expect(screen.queryByRole("button", { name: "工作区与详情" })).toBeNull();
@@ -512,10 +513,12 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(app?.dataset.tier).toBe("mobile");
       expect(app?.dataset.mobileView).toBe("hub");
 
-      // Unified 5-tab bottom bar (Workbench · Companion · [+] New · Computer · More) is visible on Hub with no detached FAB
+      // Plugins live under More. Keep Create centered and the dock at five items.
       const bottomNav = screen.getByRole("navigation", { name: "底部导航" });
       expect(bottomNav).toBeTruthy();
-      expect(bottomNav.querySelectorAll(".mob-btab").length).toBe(5);
+      expect(bottomNav.querySelectorAll(".mob-btab")).toHaveLength(5);
+      expect(within(bottomNav).queryByRole("button", { name: "插件" })).toBeNull();
+      expect(bottomNav.querySelectorAll(".mob-btab")[2]?.getAttribute("aria-label")).toBe("新建");
       expect(document.querySelector(".mob-fab")).toBeNull();
       expect(screen.getByRole("button", { name: "工作台" }).getAttribute("aria-current")).toBe("page");
       expect(screen.getByRole("button", { name: "新建" })).toBeTruthy();
@@ -631,12 +634,25 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(document.querySelector(".mob-more-status-card .mob-host-card")).toBeTruthy();
       expect(document.querySelector(".mob-settings-card .mob-settings-copy small")?.textContent).toBeTruthy();
       expect(document.querySelectorAll(".mob-dest-deck .mob-plan-grid .mob-plan-tile").length).toBe(2);
-      expect(
-        Array.from(
-          document.querySelectorAll<HTMLElement>(".mob-dest-deck .mob-dest-grid .mob-dest-tile"),
-          (tile) => tile.dataset.dest,
-        ),
-      ).toEqual(["spec", "library", "magpie"]);
+      const destinations = Array.from(document.querySelectorAll<HTMLButtonElement>(".mob-dest-grid .mob-dest-tile"));
+      expect(destinations.map((button) => button.dataset.dest)).toEqual(["spec", "library", "magpie", "plugins"]);
+      const plugin = within(document.querySelector<HTMLElement>(".mob-more")!).getByRole("button", { name: /^插件/ });
+      fireEvent.click(plugin);
+      expect(app?.dataset.mobileTab).toBe("more");
+      expect(app?.dataset.mobileView).toBe("detail");
+      expect(app?.querySelector(".mob-bnav-wrap.is-hidden")).toBeTruthy();
+      expect(app?.querySelector(".mob-title-static")?.textContent).toBe("插件");
+      expect(app?.querySelector(".stage")?.hasAttribute("inert")).toBe(false);
+      await waitFor(() =>
+        expect(app?.querySelector('[data-stage-active="true"][data-stage-scope="plugins"] .pane.single')).toBeTruthy(),
+      );
+      const detailBar = document.querySelector<HTMLElement>('.mob-top[data-mode="detail"]')!;
+      fireEvent.click(within(detailBar).getByRole("button", { name: "更多" }));
+      expect(app?.dataset.mobileView).toBe("hub");
+      expect(app?.dataset.mobileTab).toBe("more");
+      expect(app?.querySelector(".mob-bnav-wrap.is-hidden")).toBeNull();
+      const returnedNav = screen.getByRole("navigation", { name: "底部导航" });
+      expect(within(returnedNav).getByRole("button", { name: "更多", current: "page" })).toBeTruthy();
       expect(document.querySelectorAll(".mob-more .mob-pref-card").length).toBe(2);
       expect(document.querySelector(".mob-mode-seg")?.textContent).toContain("浅色");
       expect(document.querySelector(".mob-mode-seg")?.textContent).toContain("深色");
@@ -647,6 +663,56 @@ describe("responsive shell transitions and mobile-native UX", () => {
       await act(async () => setViewport(1440, 900));
       expect(app?.dataset.tier).toBe("wide");
       expect(app?.dataset.compact).toBe("false");
+    } finally {
+      setViewport(prevW, prevH);
+      store.stop();
+      client.dispose();
+    }
+  });
+
+  it("opens Plugins after Library in the desktop destination menu and keeps the two-mode dock", async () => {
+    const prevW = window.innerWidth;
+    const prevH = window.innerHeight;
+    const client = createFixtureClient({ script: false, latencyMs: 0 });
+    const store = createHostStore(client, { reconnectDelayMs: 50 });
+    try {
+      setViewport(1440, 900);
+      render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
+      await waitFor(() => expect(store.getState().connection).toBe("live"));
+      const modes = () => within(screen.getByRole("group", { name: "切换模式" }));
+      const modeLabels = () =>
+        modes()
+          .getAllByRole("button")
+          .map((button) => button.getAttribute("aria-label"));
+      expect(modeLabels()).toEqual(["工作台", "伙伴"]);
+
+      fireEvent.click(screen.getByRole("button", { name: "切换页面" }));
+      const destinations = Array.from(document.querySelectorAll(".dest-menu .dest-mi"));
+      const plugins = screen.getByRole("menuitem", { name: "插件" });
+      expect(destinations.at(-2)).toBe(screen.getByRole("menuitem", { name: /^Library/ }));
+      expect(destinations.at(-1)).toBe(plugins);
+      fireEvent.click(plugins);
+      await waitFor(() =>
+        expect(
+          document.querySelector('[data-stage-active="true"][data-stage-scope="plugins"] .pane.single'),
+        ).toBeTruthy(),
+      );
+
+      chooseDestinationMenuItem(/^工作台/);
+      await waitFor(() => expect(modes().getByRole("button", { name: "工作台", pressed: true })).toBeTruthy());
+      expect(modeLabels()).toEqual(["工作台", "伙伴"]);
+
+      // A desktop history jump must survive the transition to phone navigation.
+      fireEvent.click(within(document.querySelector<HTMLElement>(".hd-left")!).getByRole("button", { name: "后退" }));
+      await act(async () => setViewport(390, 844));
+      const app = document.querySelector<HTMLElement>(".app")!;
+      await waitFor(() => expect(app.querySelector(".mob-title-static")?.textContent).toBe("插件"));
+      expect(app.dataset.mobileView).toBe("detail");
+      expect(app.dataset.mobileTab).toBe("more");
+      const detailBar = app.querySelector<HTMLElement>('.mob-top[data-mode="detail"]')!;
+      fireEvent.click(within(detailBar).getByRole("button", { name: "更多" }));
+      expect(app.dataset.mobileView).toBe("hub");
+      expect(app.dataset.mobileTab).toBe("more");
     } finally {
       setViewport(prevW, prevH);
       store.stop();
@@ -692,7 +758,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       const railDests = Array.from(document.querySelectorAll<HTMLElement>(".rail .rail-flow .ritem")).map(
         (el) => el.dataset.dest,
       );
-      expect(railDests).toEqual(["workbench", "computer", "history", "plans", "spec", "library", "magpie"]);
+      expect(railDests).toEqual(["workbench", "computer", "history", "plans", "spec", "library", "magpie", "plugins"]);
     } finally {
       setViewport(prevW, prevH);
       store.stop();
@@ -1270,7 +1336,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       fireEvent.click(screen.getByRole("button", { name: "不再提示" }));
       expect(document.querySelector(".mob-welcome-banner")).toBeNull();
 
-      // Detached right-side FAB is gone; (+) is a dedicated center tab in the unified 5-tab bar
+      // The dedicated Create tab replaces the detached FAB.
       expect(document.querySelector('.mob-top [data-act="quick-create"]')).toBeNull();
       expect(document.querySelector(".mob-fab")).toBeNull();
       const createTab = document.querySelector<HTMLButtonElement>(
@@ -1286,7 +1352,7 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(screen.getByText(/显示已归档|隐藏已归档/)).toBeTruthy();
       fireEvent.keyDown(document, { key: "Escape" });
 
-      // Tapping the centered (+) tab opens the standalone Create primary page mode
+      // Tapping the (+) tab opens the standalone Create primary page mode
       fireEvent.click(createTab as HTMLButtonElement);
       expect(app?.dataset.mobileTab).toBe("create");
       expect(app?.dataset.mobileView).toBe("hub");
@@ -1338,7 +1404,9 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(subTabs.some((el) => el.textContent?.includes("历史"))).toBe(true);
 
       // Opening a Plan detail item inside Planning and tapping Back restores plans:overview first, then More Hub
-      await waitFor(() => expect(document.querySelector('.stage [data-stage-active="true"] .drow-open')).toBeTruthy());
+      await waitFor(() => expect(document.querySelector('.stage [data-stage-active="true"] .drow-open')).toBeTruthy(), {
+        timeout: 8_000,
+      });
       const planRow = document.querySelector<HTMLButtonElement>('.stage [data-stage-active="true"] .drow-open');
       expect(planRow).toBeTruthy();
       fireEvent.click(planRow as HTMLButtonElement);
@@ -1386,7 +1454,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
 
       // Mobile Palette portals outside inert .app, filters out desktop split commands, and closes on window Escape
       fireEvent.click(screen.getByRole("button", { name: "搜索" }));
-      expect(document.querySelector(".veil.pal")).toBeTruthy();
+      // The first search may still be loading the Palette chunk.
+      await waitFor(() => expect(document.querySelector(".veil.pal")).toBeTruthy(), { timeout: 8_000 });
       expect(app?.inert).toBe(true);
       const palInput = document.querySelector<HTMLInputElement>(".pal-search-wrap input");
       expect(palInput).toBeTruthy();
@@ -2025,7 +2094,8 @@ describe("responsive shell transitions and mobile-native UX", () => {
       if (collapseLeft) fireEvent.click(collapseLeft);
       await waitFor(() => expect(app?.dataset.left).toBe("off"));
       expect(document.querySelector(".topbar .avatar.is-topbar")).toBeTruthy();
-      expect(document.querySelector(".topbar .tb-mode-btn")).toBeTruthy();
+      expect(document.querySelectorAll(".topbar .tb-mode-btn")).toHaveLength(1);
+      expect(document.querySelector('.topbar .tb-mode-btn[data-act="enter-companion-mode"]')).toBeTruthy();
 
       // Restore the left sidebar -> avatar returns to bottom-left dock
       const expandLeft = document.querySelector<HTMLButtonElement>('.topbar [data-act="toggle-left"]');

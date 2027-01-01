@@ -870,6 +870,7 @@ export function openAgentDraftWithContext(
     paneId?: string;
     forceNew?: boolean;
     stayInPlace?: boolean;
+    pluginCreation?: { hostId: string; dataEpoch: string } | undefined;
     focus?: boolean;
     guidanceScenario?: GuidanceScenario | null;
     browserSessionId?: string | null;
@@ -899,6 +900,7 @@ export function openAgentDraftWithContext(
         }
       : s.draftMaterials;
     const hasBinding =
+      opts?.pluginCreation !== undefined ||
       opts?.guidanceScenario !== undefined ||
       opts?.browserSessionId !== undefined ||
       opts?.computerSessionId !== undefined;
@@ -908,6 +910,9 @@ export function openAgentDraftWithContext(
           [key]: {
             ...composerOf(s, key),
             workspaceId,
+            ...(opts?.pluginCreation
+              ? { pluginCreation: { ...opts.pluginCreation, tab: key, address: workspaceId } }
+              : {}),
             ...(opts?.guidanceScenario !== undefined ? { guidanceScenario: opts.guidanceScenario } : {}),
             ...(opts?.browserSessionId !== undefined ? { browserSessionId: opts.browserSessionId } : {}),
             ...(opts?.computerSessionId !== undefined ? { computerSessionId: opts.computerSessionId } : {}),

@@ -35,6 +35,7 @@ const windows = process.platform === "win32";
 const port = await freePort();
 const origin = `http://127.0.0.1:${port}`;
 const identity = standaloneIdentity(version);
+const nightly = identity.bin === "ramulus-host-nightly";
 const profile = join(home, identity.profile, String(port));
 const env = {
   PATH: portable ? "/usr/bin:/bin" : process.env.PATH,
@@ -78,12 +79,12 @@ async function freePort() {
   return [4317, 24784].includes(port) ? freePort() : port;
 }
 
-function run(bin, args, directory = cwd) {
+function run(bin, args, directory = cwd, timeout = 60_000) {
   const res = spawnSync(bin, args, {
     ...options,
     cwd: directory,
     encoding: "utf8",
-    timeout: 60_000,
+    timeout,
     shell: windows && bin === "npm",
   });
   if (res.status !== 0) throw new Error(`Host smoke failed at ${args[0]} (${res.error?.code ?? res.status})`);
@@ -222,6 +223,19 @@ async function pair() {
   const host = (await snapshot.json()).host;
   assert.equal(host.version, version);
   assert.equal(host.buildSha, buildSha);
+  // Check the installed product, including the negative case on ordinary release channels.
+  assert.equal(host.compatibility.features.includes("plugins-v1"), nightly);
+  const responsePlugins = await fetch(`${origin}/api/plugins/capabilities`, {
+    headers: { origin, cookie },
+    redirect: "error",
+    signal: AbortSignal.timeout(5000),
+  });
+  assert.equal(responsePlugins.status, nightly ? 200 : 404);
+  if (nightly) {
+    const { entries } = await responsePlugins.json();
+    assert.ok(entries.includes("builtin"));
+    assert.ok(!entries.includes("script") && !entries.includes("host"), "plain serve cannot start a plugin runtime");
+  } else await responsePlugins.body?.cancel();
   return async () => {
     for (const authenticated of [false, true]) {
       const snapshot = await fetch(`${origin}/api/snapshot`, {
@@ -258,8 +272,10 @@ try {
     writeFileSync(join(cwd, "package.json"), '{"private":true}');
     const npm = join(dirname(process.execPath), "node_modules/npm/bin/npm-cli.js");
     const args = ["install", "--offline", "--ignore-scripts", "--no-fund", "--no-audit", "./host.tgz"];
-    if (windows && existsSync(npm)) run(process.execPath, [npm, ...args]);
-    else run("npm", args);
+    // Extracting the full Host archive on hosted Windows runners can exceed a minute.
+    const installTimeout = windows ? 180_000 : 60_000;
+    if (windows && existsSync(npm)) run(process.execPath, [npm, ...args], cwd, installTimeout);
+    else run("npm", args, cwd, installTimeout);
     const manifest = JSON.parse(readFileSync(join(pkg, "host/build-manifest.json"), "utf8"));
     desktopProtocol = manifest.desktopHostProtocol;
     if (desktopProtocol !== undefined) {
@@ -278,6 +294,33 @@ try {
   assert.equal(JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")).version, version);
   const packageManifest = JSON.parse(readFileSync(join(pkg, "package.json"), "utf8"));
   assert.equal(packageManifest.name, platform.name);
+  assert.equal(packageManifest.privatePlugins, undefined);
+  const hostBuild = JSON.parse(readFileSync(join(pkg, "host/build-manifest.json"), "utf8"));
+  assert.equal(hostBuild.privatePlugins, undefined);
+  const experimental = nightly && platform.name === "@ramulus-ai/host-darwin-arm64";
+  assert.equal(packageManifest.experimentalPlugins, experimental ? true : undefined);
+  assert.equal(hostBuild.experimentalPlugins, packageManifest.experimentalPlugins);
+  assert.equal(existsSync(join(pkg, "builtins/skills/ramulus-plugin/SKILL.md")), nightly);
+  assert.equal(existsSync(join(pkg, "plugin-runtime")), false);
+  assert.equal(existsSync(join(pkg, "host/plugin-registry")), false);
+  for (const file of [
+    "typescript/lib/typescript.js",
+    "@jitl/quickjs-wasmfile-release-sync/dist/emscripten-module.wasm",
+    "bun-types/package.json",
+  ])
+    assert.equal(existsSync(join(pkg, "host/node_modules", file)), experimental, file);
+  const help = run(bin, [...entry, "--help"]);
+  if (experimental) {
+    assert.match(help, /--plugin-scripts/);
+    assert.match(help, /plugin-bun/);
+  } else {
+    assert.doesNotMatch(help, /--plugin-scripts|plugin-bun/);
+    for (const args of [["doctor", "--plugin-scripts", "--plugin-connectors=bun"], ["plugin-bun"]]) {
+      const result = spawnSync(bin, [...entry, ...args], { ...options, timeout: 10000, encoding: "utf8" });
+      assert.equal(result.status, 2, "This Host must reject plugin runtime commands");
+      assert.match(result.stderr, /ramulus-host/);
+    }
+  }
   if (linux) {
     for (const file of [
       "LGPL-2.1.txt",

@@ -75,7 +75,7 @@ import { McpEditorModal, McpHealthBadge, McpInlineToolsDrawer } from "./library/
 import { NativeAssets } from "./library/NativeAssets.tsx";
 import { NativeSyncModal } from "./library/NativeSyncModal.tsx";
 import { PackageInstallModal } from "./library/PackageInstallModal.tsx";
-import { PluginsSection } from "./library/PluginsSection.tsx";
+import { LibraryPluginLink, PluginsSection } from "./library/PluginsSection.tsx";
 import { ProfileGallery } from "./library/ProfileGallery.tsx";
 import { ProfileEditorModal, SuiteEditorModal, SuiteTopologyPreview } from "./library/ProfilesAndSuites.tsx";
 import { ProjectSyncSection } from "./library/ProjectSyncSection.tsx";
@@ -111,7 +111,12 @@ import {
   useTargetExecutors,
 } from "./library/shared.tsx";
 import { GroupTargets, useLibraryEntries, useLibraryOwner, useTargetCatalog } from "./library/TargetSelection.tsx";
-import { assignedWorkspaceCount, rawLibraryId, targetEligibility } from "./library/target-catalog.ts";
+import {
+  assignedWorkspaceCount,
+  pluginConflictHelp,
+  rawLibraryId,
+  targetEligibility,
+} from "./library/target-catalog.ts";
 import { hookEventLabel } from "./library-hooks.tsx";
 import { useActiveStrip } from "./use-active-strip.ts";
 
@@ -2359,7 +2364,8 @@ const ResourcePage = memo(function ResourcePage({
       ) : null}
       {inlineConflicts.length > 0 ? (
         <div className="lib-conflict-banner lib-conflict-inline" role="alert">
-          {inlineConflicts.length === 1 && inlineConflicts[0]?.instructionIssue ? null : (
+          {inlineConflicts.length === 1 &&
+          (inlineConflicts[0]?.instructionIssue || inlineConflicts[0]?.pluginSkill) ? null : (
             <div className="lib-conflict-banner-head">
               <div className="lib-inline-title">
                 <span className="lib-sync-dot is-warn-dot" aria-hidden="true" />
@@ -2390,6 +2396,25 @@ const ResourcePage = memo(function ResourcePage({
                       setCollapsedGroups(new Set());
                     }}
                   />
+                );
+              if (
+                p.pluginSkill ||
+                (p.kind === "skill" && all.some((entry) => entry.pluginBundle && rawLibraryId(entry.id) === p.entryId))
+              )
+                return (
+                  <div key={p.id} className="lib-conflict-quick-row">
+                    <span className="lib-sync-agent-id">
+                      <strong className="mono">{p.name}</strong>
+                      <span className="dim ell">{t(pluginConflictHelp(p))}</span>
+                    </span>
+                    <button
+                      type="button"
+                      className="btn xs"
+                      onClick={() => onOpenNativeSync("conflicts", { problemId: p.id })}
+                    >
+                      {t("library.nativeSync.tab.conflicts")}
+                    </button>
+                  </div>
                 );
               if (p.projectReview)
                 return (
@@ -3037,7 +3062,11 @@ export function LibraryPage() {
   const sectionCounts = useLibrarySectionCounts();
   const unmanagedSummary = useUnmanagedNativeSummary();
 
-  const libraryRevision = useHostTree((state) => state.library.map((e) => `${e.id}@${e.revision}`).join(","));
+  const libraryRevision = useHostTree((state) =>
+    state.library
+      .map((e) => (e.pluginBundle ? `${e.id}@${e.revision}/${e.updatedAt}/${e.disabled}` : `${e.id}@${e.revision}`))
+      .join(","),
+  );
   const nativeStatusRes = useHostResource<NativeSyncStatus>(
     host,
     host.client.libraryNativeStatus ? "library:nativeStatus" : null,
@@ -3052,6 +3081,43 @@ export function LibraryPage() {
     host.resources?.invalidate("library:native");
     host.resources?.invalidate("library:plugins", { exact: true });
   }, [host.resources]);
+
+  // Native file replacement follows the last reader. The Library revision
+  // has already advanced, so listen for the corresponding Agent transitions.
+  const waitingExecutors = useMemo(
+    () =>
+      new Set(
+        nativeSyncStatus?.executors
+          .filter((e) => e.appliedItems?.some((item) => item.waitingForTurn))
+          .map((e) => e.executor),
+      ),
+    [nativeSyncStatus],
+  );
+  const nativeReaders = useHostTree((state) => {
+    if (!waitingExecutors.size || state.connection !== "live") return null;
+    return state.agents
+      .filter(
+        (agent) =>
+          waitingExecutors.has(agent.executor) &&
+          (agent.state === "running" || agent.state === "waiting" || agent.state === "pending"),
+      )
+      .map((agent) => agent.id)
+      .join(",");
+  });
+  useEffect(() => {
+    if (nativeReaders === null) return;
+    const refresh = () => host.resources?.invalidate("library:nativeStatus", { exact: true });
+    // A turn may settle just before its first delivery status reaches the Client.
+    const timer = setTimeout(refresh, nativeReaders ? 1200 : 300);
+    const onVisible = () => {
+      if (document.visibilityState === "visible") refresh();
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [host.resources, nativeReaders]);
 
   const nativeDepsRef = useRef<string | null>(null);
   const nativeDepsSig = JSON.stringify([
@@ -3106,6 +3172,7 @@ export function LibraryPage() {
         (close) => (
           <NativeSyncModal
             initialTab={initialTab}
+            initialStatus={nativeSyncStatus}
             focusBuiltins={options?.includeBuiltins}
             focusProblemId={options?.problemId}
             close={() => {
@@ -3121,7 +3188,7 @@ export function LibraryPage() {
         },
       );
     },
-    [api, remote, overlays, refreshNativeStatus, t],
+    [api, remote, overlays, refreshNativeStatus, nativeSyncStatus, t],
   );
 
   // A search may contain pasted configuration. Only the destination and kind belong in persisted filters.
@@ -3229,6 +3296,7 @@ export function LibraryPage() {
                   <div className="head-row">
                     <h1>{secTitle}</h1>
                     {key === "files" ? instructionsSwitch : null}
+                    {key === "plugins" ? <LibraryPluginLink /> : null}
                   </div>
                   {key === "hooks" ? (
                     <p>{t("management.hooks", { host: host.getState().host?.name ?? "" })}</p>

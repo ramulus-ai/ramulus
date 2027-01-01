@@ -8,6 +8,7 @@ import {
   type HistoryIndexStreamEvent,
   type HostEvent,
   type HostPermissionSettings,
+  isPluginCommand,
   type LibraryEntry,
   type McpOAuthStreamEvent,
   type NotificationRecord,
@@ -17,6 +18,7 @@ import {
   type SoftwareStreamEvent,
   type Spec,
   type StreamDelta,
+  storePluginRequest,
   type WorkspaceChangesStreamEvent,
   type WorktreeDiscoveryStreamEvent,
   type WorktreeOperation,
@@ -62,7 +64,9 @@ function grantAllowsWorkspace(grant: DeviceGrant, workspace: { id: string }): bo
   return grant.scope === "full" || grant.scope === "all_workspaces" || grant.workspaceIds.includes(workspace.id);
 }
 
-export function visibleWorkspace(host: HostInstance, grant: DeviceGrant, id: string): boolean {
+type WorkspaceScope = Pick<HostInstance, "hostId" | "scopeCache" | "resolveWorkspaceDirectory">;
+
+export function visibleWorkspace(host: WorkspaceScope, grant: DeviceGrant, id: string): boolean {
   const workspace = host.scopeCache.workspace(id);
   if (!workspace || workspace.hostId !== host.hostId) return false;
   const dispatchFamilyRoots = grant.agentDispatchWorkspaceIds?.length
@@ -77,7 +81,7 @@ export function visibleWorkspace(host: HostInstance, grant: DeviceGrant, id: str
 }
 
 /** Recheck the recorded directory at the effects boundary, including newly introduced symlinks. */
-export function usableWorkspace(host: HostInstance, grant: DeviceGrant, id: string): boolean {
+export function usableWorkspace(host: WorkspaceScope, grant: DeviceGrant, id: string): boolean {
   const workspace = host.scopeCache.workspace(id);
   if (!workspace || !visibleWorkspace(host, grant, id)) return false;
   const directory = host.resolveWorkspaceDirectory(workspace.path);
@@ -90,7 +94,7 @@ export function visibleAgent(host: HostInstance, grant: DeviceGrant, id: string)
 }
 
 /** True if `grant` permits cross-Host Agent dispatch to `workspaceId`. */
-export function allowsPeerDispatchWorkspace(host: HostInstance, grant: DeviceGrant, workspaceId: string): boolean {
+export function allowsPeerDispatchWorkspace(host: WorkspaceScope, grant: DeviceGrant, workspaceId: string): boolean {
   if (!grant.capabilities.includes("dispatch")) return false;
   if (!usableWorkspace(host, grant, workspaceId)) return false;
   if (!grant.agentDispatchWorkspaceIds?.length) return true;
@@ -166,6 +170,9 @@ export function visibleLibraryEntry(host: HostInstance, grant: DeviceGrant, entr
 
 export function allowsCommand(host: HostInstance, grant: DeviceGrant, cmd: Command): boolean {
   const has = (cap: DeviceCapability) => grant.capabilities.includes(cap);
+  if (isPluginCommand(cmd)) {
+    return has("read") && usableWorkspace(host, grant, cmd.workspaceId) && storePluginRequest(cmd);
+  }
   const required = requiredDeviceManagementCapability(cmd.type);
   if (required && !has(required)) return false;
   if (cmd.type === "workspace.add" || cmd.type === "workspace.addBatch" || cmd.type === "workspace.create") {

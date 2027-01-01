@@ -73,6 +73,13 @@ interface AcceptEnvState {
   seed: SeedMode;
   computer: ComputerMode;
   hotReload: boolean;
+  pluginScripts?: boolean;
+  pluginLocalOnly?: boolean;
+  pluginBun?: boolean;
+  pluginMagpie?: boolean;
+  pluginProviders?: boolean;
+  pluginDirectory?: string;
+  pluginOperations?: string;
   rootDir: string;
   homeDir: string;
   spacesDir: string;
@@ -124,6 +131,38 @@ const STATE_FILENAME = "accept-state.json";
 const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const hostMainEntry = resolve(repoRoot, "apps/host/src/main.ts");
 const hostDevEntry = resolve(repoRoot, "apps/host/src/dev.ts");
+const pluginHostEntry = resolve(repoRoot, "apps/host/src/private-plugins.ts");
+function hostLaunch(
+  state: Pick<
+    AcceptEnvState,
+    | "hotReload"
+    | "pluginScripts"
+    | "pluginLocalOnly"
+    | "pluginBun"
+    | "pluginProviders"
+    | "pluginMagpie"
+    | "pluginDirectory"
+    | "pluginOperations"
+  >,
+) {
+  const directory = state.pluginDirectory ? [`--plugin-directory=${state.pluginDirectory}`] : [];
+  if (state.pluginOperations) directory.push(`--plugin-operations=${state.pluginOperations}`);
+  if (!state.pluginScripts) return [state.hotReload ? hostDevEntry : hostMainEntry];
+  const connectors = state.pluginBun
+    ? [
+        state.pluginProviders
+          ? "--plugin-connectors=bun,providers"
+          : state.pluginMagpie
+            ? "--plugin-connectors=bun,magpie"
+            : "--plugin-connectors=bun",
+      ]
+    : state.pluginLocalOnly
+      ? []
+      : ["--plugin-connectors=github,magpie,pi"];
+  return state.hotReload
+    ? [hostDevEntry, "--plugin-scripts", ...connectors, ...directory]
+    : [pluginHostEntry, "start", ...connectors, ...directory];
+}
 const relayMainEntry = resolve(repoRoot, "apps/relay/src/main.ts");
 const cliEntry = resolve(repoRoot, "apps/cli/src/main.ts");
 const webDir = resolve(repoRoot, "apps/web");
@@ -147,6 +186,12 @@ const OUTER_RAMULUS_ENV_KEYS = new Set([
   "RAMULUS_WORKSPACE_ID",
   "RAMULUS_PROJECT_ID",
   "RAMULUS_BUILTINS_DIR",
+  // The inner Host and every generated CLI shim must agree on profile ownership.
+  "RAMULUS_DISTRIBUTION",
+  "RAMULUS_RELEASE_VERSION",
+  "RAMULUS_BUILD_SHA",
+  "RAMULUS_BUNDLED_RUNTIMES_DIR",
+  "RAMULUS_NATIVE_SYNC_HOME",
   "RAMULUS_HOME",
   "RAMULUS_DATA_DIR",
   "RAMULUS_SPACES_DIR",
@@ -230,6 +275,9 @@ function usage(): string {
     "  --computer-bin <path>      Explicit ramulus-computer binary when --computer isolated",
     "  --host-port <port>         Explicit primary Host port (never 4317; auto-picked if omitted)",
     "  --web-port <port>          Explicit Vite dev H5 port (auto-picked if omitted)",
+    "  --plugin-scripts [local|bun|bun,magpie|bun,providers]  Isolated scripts, trusted tools, or trusted tools with model review",
+    "  --plugin-operations <file> Use an absolute operator-owned operation registry with --plugin-scripts",
+    "  --plugin-directory <file>  Use an absolute read-only source directory config with --plugin-scripts",
     "  --hot-reload               Use apps/host/src/dev.ts instead of apps/host/src/main.ts",
     "  --build                    Build @ramulus/web automatically in prod-h5 mode",
     "  --fault <spec>             Initial Dev H5 fault spec (e.g. latency=300,drop-sse,drop-ws,offline)",
@@ -492,6 +540,10 @@ function buildInnerHostEnv(opts: {
 }): NodeJS.ProcessEnv {
   const env = stripOuterRamulusEnv(process.env);
   env.RAMULUS_HOME = opts.homeDir;
+  // Native tools keep their own sign-ins. Scope Library discovery, backups and
+  // delivery to this disposable Host, including peers and restart-host.
+  env.RAMULUS_NATIVE_SYNC_HOME = join(opts.homeDir, "native-home");
+  mkdirSync(env.RAMULUS_NATIVE_SYNC_HOME, { recursive: true, mode: 0o700 });
   env.RAMULUS_SPACES_DIR = opts.spacesDir;
   env.RAMULUS_VAULT_FILE_ONLY = "1";
   env.RAMULUS_SKIP_SHELL_ENV = "1";
@@ -689,6 +741,23 @@ function runInnerCliJson<T>(
     timeout: 25_000,
   });
   return JSON.parse(stdout) as T;
+}
+
+function requirePrivateRuntime(target: {
+  homeDir: string;
+  hostUrl: string;
+  tmpDir: string;
+  pluginBun?: boolean | undefined;
+}) {
+  const result = runInnerCliJson<{ data?: { entries?: string[] } }>(target, ["plugin", "capabilities"]);
+  const entries = result.data?.entries;
+  if (target.pluginBun && !entries?.includes("host"))
+    throw Error("The isolated Host did not qualify the pinned Bun runtime.");
+  if (!Array.isArray(entries) || !entries.includes("script")) {
+    throw new Error(
+      "The isolated Host did not qualify for private plugin execution. Check the launcher and OS sandbox.",
+    );
+  }
 }
 
 async function provisionAndWaitRelay(
@@ -945,6 +1014,33 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
   const computer: ComputerMode = compRaw;
   const computerBin = strFlag(parsed.flags, "computer-bin")?.trim() || null;
   const hotReload = boolFlag(parsed.flags, "hot-reload");
+  const pluginMode = strFlag(parsed.flags, "plugin-scripts");
+  if (
+    pluginMode !== undefined &&
+    !["local", "bun", "bun,magpie", "bun,providers", "true", "false", "1", "0"].includes(pluginMode)
+  )
+    throw Error("Invalid --plugin-scripts mode");
+  const pluginMagpie = pluginMode === "bun,magpie";
+  const pluginProviders = pluginMode === "bun,providers";
+  const pluginBun = pluginMode === "bun" || pluginMagpie || pluginProviders;
+  const pluginLocalOnly = pluginMode === "bun" || pluginMode === "local";
+  const pluginDirectory = strFlag(parsed.flags, "plugin-directory");
+  const pluginScripts = pluginBun || pluginLocalOnly || boolFlag(parsed.flags, "plugin-scripts");
+  const pluginOperations = strFlag(parsed.flags, "plugin-operations");
+  if (pluginOperations !== undefined) {
+    if (!pluginScripts || !isAbsolute(pluginOperations))
+      throw Error("An absolute operation registry requires --plugin-scripts");
+  }
+  if (pluginDirectory !== undefined) {
+    if (!pluginScripts) throw Error("A private directory requires --plugin-scripts");
+    const { readDirectoryConfig } = await import("../apps/host/src/plugins/private-directory.ts");
+    await readDirectoryConfig(pluginDirectory);
+  }
+  if (pluginScripts) {
+    const { supportsDarwinRuntime } = await import("../apps/host/src/plugins/quickjs-runner.ts");
+    if (!supportsDarwinRuntime())
+      throw new Error("Private script qualification is unavailable for this OS and Node runtime");
+  }
   const autoBuild = boolFlag(parsed.flags, "build");
   const reuse = boolFlag(parsed.flags, "reuse");
   const enableRelay = boolFlag(parsed.flags, "relay");
@@ -957,11 +1053,29 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
   const envDir = join(baseRoot, name);
   const existing = readState(envDir);
   if (existing) {
+    if (
+      reuse &&
+      (!!existing.pluginScripts !== pluginScripts ||
+        !!existing.pluginLocalOnly !== pluginLocalOnly ||
+        !!existing.pluginBun !== pluginBun ||
+        !!existing.pluginMagpie !== pluginMagpie ||
+        !!existing.pluginProviders !== pluginProviders)
+    )
+      throw new Error("The existing environment has a different --plugin-scripts setting");
+    if (reuse && existing.pluginOperations !== pluginOperations)
+      throw new Error("The existing environment has a different --plugin-operations setting");
+    if (reuse && existing.pluginDirectory !== pluginDirectory)
+      throw new Error("The existing environment has a different --plugin-directory setting");
     const health = await checkEnvHealth(existing);
     const peersAllHealthy = health.peers.every((p) => p.healthy);
     const relayOk = !existing.relay || health.relayHealthy;
     const webOk = !existing.webUrl || existing.mode === "prod-h5" || health.webHealthy;
     if (reuse && health.hostHealthy && peersAllHealthy && relayOk && webOk) {
+      if (existing.pluginScripts) {
+        requirePrivateRuntime(existing);
+        for (const peer of existing.peers)
+          requirePrivateRuntime({ ...peer, tmpDir: existing.tmpDir, pluginBun: existing.pluginBun });
+      }
       if (json) {
         process.stdout.write(`${JSON.stringify({ ok: true, reused: true, ...existing }, null, 2)}\n`);
       } else {
@@ -1063,6 +1177,13 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
     seed,
     computer,
     hotReload,
+    pluginScripts,
+    pluginLocalOnly,
+    pluginBun,
+    pluginMagpie,
+    pluginProviders,
+    ...(pluginDirectory ? { pluginDirectory } : {}),
+    ...(pluginOperations ? { pluginOperations } : {}),
     rootDir: envDir,
     homeDir,
     spacesDir,
@@ -1102,8 +1223,10 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
       await waitForRelayReady(state.relay.httpUrl, relayPid, state.relay.log);
     }
 
+    // Registered operations pin the workspace directory identity at startup.
+    if (pluginOperations && seed !== "empty") mkdirSync(join(envDir, "workspace"), { recursive: true });
     // 1. Start isolated primary Host.
-    const hostEntry = hotReload ? hostDevEntry : hostMainEntry;
+    const hostEntry = hostLaunch(state);
     const hostEnv = buildInnerHostEnv({
       displayName: mode === "multi-host" ? `Ramulus Accept (${name} · primary)` : `Ramulus Accept (${name})`,
       homeDir,
@@ -1116,7 +1239,7 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
     });
     const hostProc = spawnDetachedLogged(
       process.execPath,
-      [hostEntry, "--listen", "127.0.0.1", "--port", String(hostPort)],
+      [...hostEntry, "--listen", "127.0.0.1", "--port", String(hostPort)],
       { cwd: repoRoot, env: hostEnv, logPath: hostLog },
     );
     state.pids.host = hostProc.pid ?? null;
@@ -1131,6 +1254,7 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
       hostLog,
       mode === "host-only" ? hostOnlyReadyMs : undefined,
     );
+    if (state.pluginScripts) requirePrivateRuntime({ homeDir, hostUrl, tmpDir, pluginBun });
 
     if (state.relay) {
       await provisionAndWaitRelay({ homeDir, hostUrl, tmpDir }, state.relay.url);
@@ -1198,7 +1322,7 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
         });
         const peerProc = spawnDetachedLogged(
           process.execPath,
-          [hostEntry, "--listen", "127.0.0.1", "--port", String(peerPort)],
+          [...hostEntry, "--listen", "127.0.0.1", "--port", String(peerPort)],
           { cwd: repoRoot, env: peerEnv, logPath: peerLog },
         );
         peerState.pid = peerProc.pid ?? null;
@@ -1206,6 +1330,7 @@ async function cmdUp(parsed: ParsedFlags): Promise<void> {
         writeState(state);
 
         await waitForHostReady(peerUrl, peerTokenFile, peerState.pid, peerLog);
+        if (state.pluginScripts) requirePrivateRuntime({ homeDir: peerHome, hostUrl: peerUrl, tmpDir, pluginBun });
 
         if (state.relay) {
           await provisionAndWaitRelay({ homeDir: peerHome, hostUrl: peerUrl, tmpDir }, state.relay.url);
@@ -1462,7 +1587,7 @@ async function cmdRestartHost(parsed: ParsedFlags): Promise<void> {
     return;
   }
 
-  const hostEntry = state.hotReload ? hostDevEntry : hostMainEntry;
+  const hostEntry = hostLaunch(state);
 
   if (target !== "primary") {
     const peer = state.peers.find((p) => p.alias === target);
@@ -1483,13 +1608,14 @@ async function cmdRestartHost(parsed: ParsedFlags): Promise<void> {
     });
     const peerProc = spawnDetachedLogged(
       process.execPath,
-      [hostEntry, "--listen", "127.0.0.1", "--port", String(peer.hostPort)],
+      [...hostEntry, "--listen", "127.0.0.1", "--port", String(peer.hostPort)],
       { cwd: repoRoot, env: peerEnv, logPath: peer.log },
     );
     peer.pid = peerProc.pid ?? null;
     if (!peer.pid) throw new Error(`Failed to respawn isolated Peer Host "${peer.alias}"`);
     writeState(state);
     await waitForHostReady(peer.hostUrl, peer.hostTokenFile, peer.pid, peer.log);
+    if (state.pluginScripts) requirePrivateRuntime({ ...peer, tmpDir: state.tmpDir, pluginBun: state.pluginBun });
     if (json) {
       process.stdout.write(
         `${JSON.stringify({ ok: true, name: state.name, target: peer.alias, restarted: true, previousPid, pid: peer.pid, hostUrl: peer.hostUrl }, null, 2)}\n`,
@@ -1518,7 +1644,7 @@ async function cmdRestartHost(parsed: ParsedFlags): Promise<void> {
   });
   const hostProc = spawnDetachedLogged(
     process.execPath,
-    [hostEntry, "--listen", "127.0.0.1", "--port", String(state.hostPort)],
+    [...hostEntry, "--listen", "127.0.0.1", "--port", String(state.hostPort)],
     { cwd: repoRoot, env: hostEnv, logPath: state.logs.host },
   );
   state.pids.host = hostProc.pid ?? null;
@@ -1531,6 +1657,7 @@ async function cmdRestartHost(parsed: ParsedFlags): Promise<void> {
     state.logs.host,
     state.mode === "host-only" ? hostOnlyReadyMs : undefined,
   );
+  if (state.pluginScripts) requirePrivateRuntime(state);
 
   if (json) {
     process.stdout.write(

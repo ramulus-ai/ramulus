@@ -32,6 +32,7 @@ const observation: MagpieObservation = {
 };
 const credential: HostCredential = {
   id: "cred",
+  referenceVersion: "a".repeat(64),
   label: "Studio",
   kind: "custom_gateway",
   provider: "magpie",
@@ -593,7 +594,7 @@ describe("Magpie destination", () => {
       });
       fireEvent.click(submit);
       expect((await dialog.findByRole("alert")).textContent).toBe("Auth failed");
-      expect(h.remove).toHaveBeenCalledWith("cred", { force: true });
+      expect(h.remove).toHaveBeenCalledWith("cred", { referenceVersion: credential.referenceVersion });
       fireEvent.change(secret, { target: { value: "fixture-key-2" } });
       fireEvent.click(submit);
       await waitFor(() => expect(h.verify).toHaveBeenCalledTimes(2));

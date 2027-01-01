@@ -50,6 +50,7 @@ describe("Workbench Worktree Auto-Discovery UI (Streamlined Unified Settings)", 
         platform: webPlatform(),
         dests: {
           workbench: workbenchDest(),
+          plugins: singleDest("plugins"),
           computer: singleDest("computer"),
           companion: singleDest("companion"),
           history: singleDest("history"),

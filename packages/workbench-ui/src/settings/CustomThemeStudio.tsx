@@ -30,7 +30,7 @@ import {
   type Prefs,
   useUi,
 } from "../state/ui-store.ts";
-import { transitionThemePrefs } from "../theme-transition.ts";
+import { transitionThemePrefs, withPluginThemes } from "../theme-transition.ts";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { RangeSlider } from "../ui/RangeSlider.tsx";
 import { useColorInput } from "../ui/use-color-input.ts";
@@ -135,7 +135,12 @@ export function CustomThemesSection({
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const previewAppearance: "light" | "dark" = dualPalette ? activeEditingSlot : resolvedAppearance;
-  const activeCustomId = activeEditingSlot === "dark" && dualPalette ? prefs.darkCustomThemeId : prefs.customThemeId;
+  const effective = withPluginThemes(
+    prefs,
+    useUi((s) => s.pluginThemes),
+  );
+  const activeCustomId =
+    activeEditingSlot === "dark" && dualPalette ? effective.darkCustomThemeId : effective.customThemeId;
   const editingTheme = useMemo(
     () => (editingId ? (prefs.customThemes.find((ct) => ct.id === editingId) ?? null) : null),
     [editingId, prefs.customThemes],
@@ -168,8 +173,8 @@ export function CustomThemesSection({
     const nextList = [...cur.customThemes, nextPreset];
     const slotPatch =
       dualPalette && activeEditingSlot === "dark"
-        ? { darkCustomThemeId: nextPreset.id }
-        : { customThemeId: nextPreset.id };
+        ? { darkCustomThemeId: nextPreset.id, darkPluginThemeId: null }
+        : { customThemeId: nextPreset.id, pluginThemeId: null };
     setPrefs({ customThemes: nextList, ...slotPatch });
     if (openEditor) {
       setStudioMode(previewAppearance);

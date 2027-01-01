@@ -2,6 +2,8 @@
 
 [简体中文](../../zh-CN/architecture/host-extensions.md) · [Architecture](../../../ARCHITECTURE.md) · [Computer Control](computer-control.md)
 
+These registrations run inside the trusted Host. The [TypeScript plugin proposal](plugins.md) describes a separate execution boundary for user and community code.
+
 An extension declares an ID, capability kind, implementation version and contract version (`EXTENSION_CONTRACT_VERSION = 1`). The Host validates the manifest at registration and rejects duplicate IDs. The registration supplies a typed capability used by a Host service. Clients read manifests and status through the Client SDK.
 
 | Kind | Capability | Effect owner |

@@ -113,8 +113,8 @@ export const SECTIONS = [
   {
     id: "plugins",
     icon: "puzzle",
-    titleKey: "library.section.plugins",
-    shortTitleKey: "library.section.short.plugins",
+    titleKey: "library.plugins.title",
+    shortTitleKey: "library.plugins.title",
     leadKey: "library.lead.plugins",
     kind: null,
     group: "assets",

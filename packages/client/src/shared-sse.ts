@@ -52,6 +52,7 @@ type SharedSseFrame<E> =
   | { kind: "open"; leaderId: string; instanceId?: string | null; seq: number }
   | { kind: "event"; leaderId: string; event: E; targetTabId?: string }
   | { kind: "heartbeat"; leaderId: string; seq: number }
+  | { kind: "plugin-activity"; leaderId: string; active: boolean }
   | { kind: "catchup"; leaderId: string; targetTabId: string; leaderSeq: number }
   | { kind: "resign"; leaderId: string; reason: "closed" | "error" | "handoff" };
 
@@ -208,6 +209,7 @@ export function createSharedSseSession<E extends object = ObservedStreamEvent>(
     let leaderSeq = input.since;
     let leaderMeta: ObserveMeta | undefined;
     let leaderOpened = false;
+    let pluginActivity: boolean | undefined;
     let initialTimer: ReturnType<typeof setTimeout> | null = null;
     let silenceTimer: ReturnType<typeof setTimeout> | null = null;
     let leaderTickTimer: ReturnType<typeof setInterval> | null = null;
@@ -328,6 +330,8 @@ export function createSharedSseSession<E extends object = ObservedStreamEvent>(
                 seq: leaderSeq,
               });
             }
+            if (pluginActivity !== undefined)
+              post({ kind: "plugin-activity", leaderId: tabId, active: pluginActivity });
           }
           return;
         }
@@ -358,6 +362,11 @@ export function createSharedSseSession<E extends object = ObservedStreamEvent>(
           openedOnce = true;
           input.onOpen?.({ instanceId: msg.instanceId ?? null });
         }
+        return;
+      }
+      if (msg.kind === "plugin-activity") {
+        if (activeLeaderId === msg.leaderId && typeof msg.active === "boolean")
+          input.observeOpts?.onPluginActivity?.(msg.active);
         return;
       }
       if (msg.kind === "catchup" && msg.targetTabId === tabId) {
@@ -464,6 +473,15 @@ export function createSharedSseSession<E extends object = ObservedStreamEvent>(
         const effFocus = getEffectiveFocus();
         const directOpts: ObserveOptions = {
           ...input.observeOpts,
+          ...(input.observeOpts?.onPluginActivity
+            ? {
+                onPluginActivity: (active: boolean) => {
+                  pluginActivity = active;
+                  input.observeOpts?.onPluginActivity?.(active);
+                  post({ kind: "plugin-activity", leaderId: tabId, active });
+                },
+              }
+            : {}),
           ...(effFocus !== null ? { focus: effFocus } : {}),
           onHeartbeat: () => {
             input.observeOpts?.onHeartbeat?.();

@@ -177,7 +177,16 @@ export const ProjectSkillComparison = z.object({
 });
 export type ProjectSkillComparison = z.infer<typeof ProjectSkillComparison>;
 
+export const NativeSyncResolution = z.enum(["use_ramulus", "keep_mine", "import", "take_edits", "pin_shared_revision"]);
+export type NativeSyncResolution = z.infer<typeof NativeSyncResolution>;
+
 export const NativeSyncProblem = z.object({
+  /** The installed package owns this Skill. Never offer to import or force-overwrite its files. */
+  pluginSkill: z.literal(true).optional(),
+  skillIssue: z.literal("shared_revision").optional(),
+  /** The Host has no verified files for this pin. Never substitute the current revision. */
+  unavailableRevision: z.number().int().positive().optional(),
+  sharedRevision: z.number().int().positive().optional(),
   projectReview: z
     .object({
       changedFiles: z.array(z.string()),
@@ -363,6 +372,10 @@ export const NativeSyncExecutorStatus = z.object({
         entryId: Id.nullable(),
         entryKey: z.string(),
         path: z.string().optional(),
+        /** The exact library revision last written for this target, when known. */
+        revision: z.number().int().positive().optional(),
+        /** A new revision is waiting for native readers of the old file to finish. */
+        waitingForTurn: z.boolean().optional(),
         /** This receipt came from a shared skill directory, not a direct assignment. */
         shared: z.boolean().optional(),
         workspaceId: Id.nullable(),
@@ -1025,6 +1038,11 @@ export const LibraryPluginEntry = z.object({
   dirPath: z.string(),
   entryIds: z.array(Id),
   counts: LibraryPluginCounts,
+  /** Local file projection may still be pending after a committed generation switch. */
+  delivery: z.enum(["pending", "needsAttention"]).optional(),
+  /** Bundle integrity status is separate from the native delivery queue. */
+  recovery: z.enum(["restored", "needsRepair"]).optional(),
+  generation: z.number().int().positive().optional(),
   nativeDoubleLoadWarning: z.string().nullable().default(null),
 });
 export type LibraryPluginEntry = z.infer<typeof LibraryPluginEntry>;
@@ -1052,6 +1070,8 @@ export const PluginImpact = z.object({
   action: PluginChange.shape.action,
   version: z.string(),
   status: z.enum(["preview", "applied", "unchanged"]),
+  /** A committed change may still have Skill files awaiting projection or removal. */
+  delivery: LibraryPluginEntry.shape.delivery,
   before: z.string().nullable(),
   after: z.string().nullable(),
   disabled: z.boolean(),

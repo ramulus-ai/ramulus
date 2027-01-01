@@ -3,6 +3,7 @@
 // Pure model (no React or DOM tree dependency) shared by Shell, Settings, Panes, Terminal and <Kbd>.
 import type { MessageKey } from "@ramulus/i18n";
 import type { T } from "../i18n.tsx";
+import { pluginPreview } from "../plugins/channel.ts";
 import { NATIVE_EXECUTOR_NAMES, type NativeExecutor } from "./executor-names.ts";
 import type { DestId } from "./ui-store.ts";
 
@@ -62,6 +63,7 @@ export type ShortcutId =
   | "nav-back"
   | "nav-forward"
   | "go-workbench"
+  | "go-plugins"
   | "go-computer"
   | "go-history"
   | "go-plans"
@@ -155,7 +157,7 @@ const agentDraftShortcuts = (Object.keys(NATIVE_EXECUTOR_NAMES) as NativeExecuto
   defaults: [],
 }));
 
-export const SHORTCUTS: readonly ShortcutDef[] = [
+const allShortcuts: readonly ShortcutDef[] = [
   // Tabs & window groups
   { id: "new-agent", group: "tabs", scope: "tabs", label: "keys.newAgent", defaults: ["⌘T"] },
   { id: "new-window", group: "tabs", scope: "global", label: "window.new", defaults: ["⌘N"] },
@@ -317,6 +319,15 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
     defaults: [],
   },
   {
+    id: "go-plugins",
+    group: "navigation",
+    scope: "global",
+    label: "keys.goDest",
+    dest: "plugins",
+    destLabel: "library.section.plugins",
+    defaults: [],
+  },
+  {
     id: "go-companion",
     group: "navigation",
     scope: "global",
@@ -378,8 +389,10 @@ export const SHORTCUTS: readonly ShortcutDef[] = [
   ...agentDraftShortcuts,
 ];
 
+export const SHORTCUTS = allShortcuts.filter((def) => def.dest !== "plugins" || pluginPreview);
+
 export const SHORTCUT_BY_ID: Readonly<Record<ShortcutId, ShortcutDef>> = Object.fromEntries(
-  SHORTCUTS.map((def) => [def.id, def]),
+  allShortcuts.map((def) => [def.id, def]),
 ) as Record<ShortcutId, ShortcutDef>;
 
 export const DEST_SHORTCUT_ID: Readonly<Record<DestId, ShortcutId>> = {
@@ -390,6 +403,7 @@ export const DEST_SHORTCUT_ID: Readonly<Record<DestId, ShortcutId>> = {
   spec: "go-spec",
   library: "go-library",
   magpie: "go-magpie",
+  plugins: "go-plugins",
   companion: "go-companion",
 };
 
@@ -965,7 +979,11 @@ export function sanitizeShortcutPrefs(raw: unknown, mac = isMacPlatform()): Shor
   if (Array.isArray(obj.terminalAllowIds)) {
     const cleanedAllow: ShortcutId[] = [];
     for (const id of obj.terminalAllowIds) {
-      if (typeof id === "string" && id in SHORTCUT_BY_ID && !cleanedAllow.includes(id as ShortcutId)) {
+      if (
+        typeof id === "string" &&
+        SHORTCUTS.some((def) => def.id === id) &&
+        !cleanedAllow.includes(id as ShortcutId)
+      ) {
         cleanedAllow.push(id as ShortcutId);
       }
     }

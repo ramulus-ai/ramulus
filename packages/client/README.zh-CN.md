@@ -4,6 +4,12 @@
 
 检查器复用会话斜杠命令目录，在收到技能使用记录时刷新 Agent 上下文。可选的 `agentSkill` 读取操作会路由到该 Agent 所属主机，按需获取已采纳的指南。
 
+[插件客户端](src/plugin-client.ts)在分发渠道允许时请求 `extensions=1`。从当前安装投影读取标签页、主题和模型提供商信息，缺少对应字段时视为不可用。
+
+首次读取插件能力、安装列表或 Agent 可用工具时，可能需要等待 Host 检查脚本隔离环境。未使用设备凭据的非受限客户端对这三类请求默认每次等待 60 秒。显式设置的 `requestTimeoutMs` 优先。取消机制、命令超时和执行限制保持不变。
+
+`plugins.tools()` 返回绑定代次的 Agent 动作描述，可包含静态说明和示例。`plugins.guide()` 读取与动作摘要绑定的不可信指南，不返回源码文件。调用方应保留投影中的工作区和代次，执行时仍由 Host 重新核对授权。
+
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 云配对和团队连接共用自动选路。`activeOrigin` 返回实际连接地址。团队会话只使用本机确认的线路和成员自己的设备密钥。`createTeamServiceClient` 支持服务密钥或异步凭据提供函数。每次请求只取一次凭据，用于账号认证与设备证明。调用方需将凭据提供函数绑定到可信签发方。`generateTeamDevice` 与 `createTeamConnection` 负责 Host 直连会话、受限读取与收据恢复。
 
 工作台通过 `observeAssetCreation` 在创建资料库条目、工作区或伙伴前记录本地账号范围。与请求匹配的成功回执提供新编号。主机不会接收云登录信息。记录归属失败时保留原回执。可选的 `HostState.libraryIndex` 索引随资料库投影及其顺序更新，便于先筛选编号与修订再读取条目。处理范围包含工作区登记、批量新增、原生导入、技能安装及已核对的资料库编辑。中断时客户端在内存中保留至多 64 条原命令引用以供回执恢复。注销观察器后不再恢复这些归属记录。
@@ -37,6 +43,84 @@ SDK 通过 `GET /api/system/doctor?catalog=2` 获取含 jq 的运行时诊断，
 [AI 账号中心](../../docs/zh-CN/product/ai-account-center.md)按主机和授权隔离缓存观测。经复核的绑定和账号池变更将结果保存在原始命令回执中。其他账号写入还可能需要回读资源。
 
 [受信设备管理](../../docs/zh-CN/architecture/remote-device-access.md) — 配对设备通过目标主机的 `deviceGrant` 和 `deviceManagement` 操作，结果不明时按回执编号与索引核对。本机机主通过 `deviceAccess.reviewManagement` 处理登记请求。
+
+本机操作者可在支持 `turn-end-v1` 时调用 `plugins.reviewTurnHook` 和 `plugins.turnHooks`。若 Agent、资源库条件、工作区、动作、输入或上限变化，SDK 拒绝复核结果。用 `plugin.hook.approve` 确认展示的摘要，用 `plugin.hook.revoke` 撤销返回的授权。重启后重新读取当前状态。
+
+本机操作者连接声明 `schedule-success-v1` 时，先调用 `plugins.reviewAutomation(workspaceId, request)` 并展示结果，再提交 `plugin.automation.approve`。句柄仅保留在内存中。响应丢失时，使用原命令 ID 找回回执。通过 `plugins.automations(workspaceId)` 查看当前状态、剩余次数和最近的运行 ID。回执记录过去的决定，Host 重启后需重新读取列表。
+
+通过 `plugins.upload` 以 `application/octet-stream` 发送单份 UTF-8 源文件，上限 256 KiB。计算文件摘要时保留字节顺序标记和换行。浏览器上传依赖同源配对和支持二进制草稿上传的 Host，旧 Host 可能拒绝。会话失效后插件与编辑信号都会终止。重新配对后获取新的编辑基准，再次请求安装确认。安装 ID 只按返回值使用。
+
+用 `previewRevision` 和 `previewDigest` 标识最近一次成功构建。构建中或检查失败时，当前修订可能更新。私有 `textTrial` 请求不进入持久命令或投影缓存，输入和结果仅保留在当前视图中。从草稿的 `textActions` 中选择 `actionId`，按该动作的 `maxBytes` 检查输入的 UTF-8 字节数。各动作分别保留输入。`previewAction` 标明默认样例动作。
+
+`describe` 分别返回声明能力与可用后续操作。可用性本身不授予权限。
+
+通过 `HostClient.plugins` 访问 [PluginClient](src/plugin-client.ts)。打开目录前先协商支持范围。用 `command(workspaceId, type, input, signal?, commandId?)` 发送类型化插件变更。SDK 会在发请求前校验完整命令。未指定时它生成一个命令标识，并原样返回 Host 回执。传入已有标识只用于恢复同一个意图和参数。被拒回执中的错误码和消息会保留，界面可以据此恢复。响应丢失时必须使用同一命令标识通过 `getReceipt` 找回，不能重放命令。找不到回执时返回 `null`，结果继续保持未确认。重连时向 `events` 传入最近已应用的插件事件序号。游标重置时重新获取经授权的目录与游标。未指定调用方取消信号的并发目录查询共享在途请求。清理认证范围会中止读取和订阅。SDK 不将插件预览、私有源码或授权决定写入持久缓存。
+
+使用 `web-program` 时，只在操作者打开符合条件的样例时调用 `plugins.pageProgram(workspaceId, frame, signal)`。SDK 将当前帧的 `instance` 作为 `runId`，连同该帧的 `generation` 和 `revision` 发往 `GET /api/plugins/sources/page`。返回的代码仅在当前视图的内存中使用，不进入投影或持久化存储。受限构建会在本地拒绝调用。
+
+受限客户端在展示前校验内置排行帧。如果收到夹带交互页面的帧，旧控件身份立即失效。私人源码、同步与投稿操作保持关闭。详见[商店投影测试](src/store-plugin-views.test.ts)。
+
+操作者取消导入预览时，在原会话内调用 `plugins.releaseSource(workspaceId, ticket, signal)`。请求只带票据句柄和源码摘要。已提交的票据留给回执恢复。未释放的票据在 60 秒后过期。受限客户端在本地拒绝此操作。
+
+已保存文件与导入版本不同时，草稿摘要会标注 `modifiedSinceImport`。若替换会丢失本地编辑，必须在用户明确确认后用 `replace.reviewedBaseline` 传递最初导入的摘要。无损更新省略该字段。另存新草稿时省略整个 `replace`。
+
+调用 `plugins.reviewWorkspaceBatch(workspaceId, { runId, rootPath }, signal)` 复核批量变更。响应只保留在内存。人工确认后通过 `plugin.workspace.batch.apply` 提交相同的工作区、运行、句柄和请求摘要。收到接受回执表示开始执行，须查看运行的 `patchStatus` 后才能报告成功。`watchWorkspaceFiles` 只提供失效信号，断线后重新核对选区。
+
+`activity` 返回当前对话视图及构建历史。通过 `conversationDrafts` 选择其他草稿，再以同一 Agent 作用域读取活动。
+
+即使 Host 拥有更多能力，配对设备也仅能使用内置排行。受限构建允许一个选区、`open` 动作、最近已校验画面的布尔开关、取消以及释放视图。它在推进游标时丢弃私有事件和命令标识。权限变化或游标重置后需要刷新视图。
+
+Host 将目录、草稿和安全模式变化发给各工作区中符合条件的订阅。每个订阅只收到调用者有权读取的变更。运行结果和授权仍限定在执行工作区内。
+
+同一授权与工作区共用一个[订阅游标](src/plugin-projection.ts)。逐批检查工作区、事件顺序和游标上限。策略变化、安装变化或游标重置会作废该工作区的在途读取，即使传输层忽略取消也不能显示旧响应。断线从最后一次接受的游标恢复，并重新读取快照。订阅被拒绝或连续六次短连接都没有事件时结束订阅，丢弃旧投影。再次取得已授权快照后才能重新订阅。
+
+目录和草稿行中的可选字段 `sourceCredit` 可直接区分副本，无需读取源码。从当前安装详情读取 `actionAccess`，其中列出动作声明的权限，包括可选能力。只有 Host 能批准运行。详情缺失时保留权限未知状态，不能从样例输入推断权限。
+
+展开安装详情后，按 `PluginDetails.seq` 游标监听变更。源码修订变化或访问权撤销时刷新详情。复制后，核对回执中的新草稿 ID、初始修订号 1 和所选源码摘要。受限移动客户端在发送请求前检查序列化的会话命令，拒绝附带私人插件草稿的请求。
+
+活动安装发生变化并中断 `plugins.draft`、`plugins.details` 或 `plugins.run` 时，非受限客户端可以在原会话内重新查询同一资源一次。SDK 在交付响应前核对工作区和资源标识。并发读取共用这次请求。若同一批事件中还有旧运行过期的通知，仅取消该运行的重查。再次中断、调用方取消、会话变化、游标重置、其他权限事件或安装不再有效都会终止读取。单独的过期通知不会触发重查。SDK 不重放命令。上一代可能返回短暂保留的只读画面，应禁用旧控件并按当前代次刷新。即使原运行成功，收到 `stale_frame` 也需要刷新。
+
+原生插件包列表跟随当前主 Host 的成员安装、更新、停用和移除事件。在最后一个成员事件后等待 120 毫秒，使共享的 `library:plugins` 缓存失效。事件持续到达时最长等待 600 毫秒。普通分配编辑保留列表缓存。独立的原生写入记录按目标跟踪上次投递的修订。
+
+仅当冲突记录包含 `sharedRevision` 时，才通过 `libraryNativeSyncResolve` 调用 `pin_shared_revision`。将原冲突标识交给同一主 Host。确认新状态和对应工作区的投递记录后再显示成功。旧 Host 不提供此操作。
+
+通过 `drafts`、`draftActivity` 和 `revision` 读取私人修订。并发读取只复用尚未结束的请求，最后一个调用者取消时中止请求。`session` 是绑定当前授权的取消信号，触发后需重建订阅。禁止用另一会话的身份重试命令。
+
+Host 支持 `draft-watch` 时，用 `editingBase` 读取可编辑文件表和每批更新前要核对的 Host、数据世代、工作区、草稿及修订。身份变化、编辑权限失效或其他端抢先保存时停止。逐个上传变更文件，再用原基础修订和本批独立命令 ID 提交一次 `plugin.draft.checkpoint`。
+
+客户端通过 `capabilities` 获取当前插件契约。Host 在每次请求中执行渠道和身份限制。会话或代次变化时，在途读取失效。
+
+当 Host 声明 `pi-review` 时，对 `agent.delegate` 动作每次调用 `reviewModel` 都要传入 `delegate: "pi"`。确认前核对审查方身份和预览角色。委派被拒绝后不能自动换成直接模型请求。
+
+调用 [`plugins.details`](src/plugin-client.ts) 时不会访问上游。根据 `authoring.update` 在安装详情中提供手动对比入口。检查社区更新时，用当前索引核对条目、草稿标识和修订号。团队插件用已保存的绑定调用 `prepareDirectory`。作者插件将含完整提交号的固定链接传给 `prepareGithub`。取消或替换对比时，用 `releaseSource` 释放未使用的票据。`plugin.draft.import` 只保存草稿。响应丢失时按原命令 ID 查询回执。
+
+`personalSync` 返回私有对比结果，由人确认具体的 `plugin.sync` 命令。响应丢失时用原命令 ID 查询回执。第一次用 `browse` 请求历史记录时省略 `cursor`。翻页只改返回游标的 `page`，保留 `tip` 和已选的 `commit`。根据 `more` 判断是否还有更早的记录。
+
+用户手动检查时使用 `registry(workspaceId, "refresh")`。上游票据提供 `compareAccess` 时，通过 `compareSource(workspaceId, ref, signal)` 查看源码声明的动作变化。只发送暂存句柄和修订标识。SDK 核对草稿标识、修订号和两个摘要，切换会话时取消未完成的请求。所选动作的权限以安装提案为准。
+
+仅在 Host 提供 `registry-contribution` 且用户明确请求时调用 `registry(workspaceId, "contribution")`，获取生成补丁所需的同版目录。更新时，`readPublishedPlugin` 通过 `reviewPluginRegistry` 核验选中的源码、来源、提交和摘要。读取后释放源码票据，不发起导入命令。
+
+先用 `plugins.registry(workspaceId, "local")` 读取本地索引，再提供联网检查入口。响应含 `page.local` 时，从 `page.local.seq` 加入 `observePlugins`。草稿或权限变化时重新读取本地索引，保留用户明确选择的随附模式。授权会话结束时丢弃私有引用。仅在用户明确选择后请求源码包。
+
+受限构建在[当前会话](src/store-plugin-views.ts)内至多记录 128 个排行控件。开关必须匹配已认证客户端、工作区、运行、代次、修订及事件。新事件使旧回调失效，重置、释放、取消或切换会话都会移除绑定。轮询和事件流过滤无关活动，同时按验证后的游标继续读取。权限变化以工作区失效通知送达，去掉私有资源和命令标识。
+
+协商 `staged-modules` 后，`reviewSelection` 可接收含 `test` 和 `helpers` 的可选 `testTarget`。确认前需展示主文件、测试和 `reviewTest()` 返回的所有辅助模块。旧端可以省略目标，继续使用相邻的 `.test.ts`。源码缓冲不得进入命令日志。
+
+首次 401 会终止当前插件会话，已打开的目录会使用新会话再读一次。持续被拒时仍清除响应缓存和校验信息，视图保持断开，避免循环请求。重新配对、更换 Host 或成功读取受保护的快照、事件流或插件后，下一轮拒绝可再次终止会话。旧请求迟到的 401 不会终止新的插件会话。
+
+Host 进程重启时，插件会话、在途读取、订阅和审批全部失效。仅允许同一授权客户端、Host、数据世代及工作区在内存中保留未保存的编辑文本。再次展示前需要重新核对草稿权限。退出登录、凭据被拒、清理缓存或身份变化同时清除编辑会话。
+
+目录包含改动插槽、文本动作及不可用动作。详情包含最近调用与恢复信息。客户端可通过 `viewNodes` 收窄显示能力。每次调用仍由所选 Host 校验。
+
+使用 `github-draft` 时只在操作者请求后调用 `pullTarget` 和 `reviewPull`。结果未明时设置 `lookupOnly` 并清空标题和正文进行核对。不得持久化比较结果或更换命令 ID 重试 `plugin.pull.create`。
+
+提供 `github-push` 时，只有本机操作者主动请求才调用 `pushTarget` 和 `reviewPush`。比较结果只保留在内存。`plugin.git.push` 仅携带已批准的运行标识、句柄和请求摘要。结果不明时恢复原回执并用 `lookupOnly` 核对远端分支。重连时禁止重新推送。
+
+操作者打开选择器时才调用 `measureTargets(workspaceId, installationId, actionId, signal)`。选项仅在内存中保留至多 30 秒。通过 `plugin.operation.run` 提交所选句柄、动作、安装标识、摘要和代次。再次选择前重新获取列表。插件投影不缓存目标。
+
+使用 `reviewModel` 获取操作人选择的范围、线路列表和最终请求。`plugin.model.send` 仅提交运行 ID、引用和摘要。断线后查询原运行结果。对于 `private-source-bundle`，写文件前校验 `exportSource` 返回的字节。将验证后的源码交给 `prepareSource`，凭返回的票据执行 `plugin.draft.import`。投影不得缓存源码、模型数据或票据。
+
+`hook` 复核由本机操作者决定是否将所选行交给受信系统工具。使用父运行 ID、引用和摘要发送 `plugin.model.process`。在原复核请求的 `transform.hookRunId` 中填入这次返回的运行 ID，其他字段不变，结果仅使用一次。只有最终 `review` 能授权发送给模型。
 
 `@ramulus/client/release-policy` 入口不携带凭据，限制公开策略响应的大小。原生客户端按来源在本地保存通过验签的策略和灰度分组，交接安装前重新验签。参见[跨端发布](../../docs/zh-CN/engineering/releases.md#跨端发布修复)。获取策略时若收到 502、503 或 504，可在原超时期限内重试一次，默认等待 250 毫秒。若响应指定了 `Retry-After`，仅当值为 0 或 1 秒时按指定时间重试。
 
@@ -430,7 +514,7 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 `settingsTargets`、`settingsQuery` 和 `watchSettings` 分别支持目标发现、预览和向在线窗口定向投递。通过 `command("settings.apply", …)` 提交变更并保留回执。重连后重新选择目标并读取最新值。通过 `agentConfig`、`resolveLaunch` 和 `libraryResolution` 查询会话配置、启动偏好及授权范围内的分配元数据。使用前检查方法和 Host 支持情况。
 
-操作者可用 `agentIdentity` 和 `libraryConsumers` 检查身份与采用情况。目录按所属 Host 标记会话、工作区与执行器 ID，拒绝混用不同 Host 的启动解析或会话比较。账号引用和窗口连接使用所属 Host 的客户端。`libraryPluginChange` 省略版本时预览受影响条目。`libraryMcpOAuthStatus` 只查指定流程，不会重新发起登录。`previewChats` 和 `previewBackup` 由服务端校验，复核后把版本交给 `restoreReviewed`。接口不可用时保留草稿并报告缺失的能力。
+操作者可用 `agentIdentity` 和 `libraryConsumers` 检查身份与采用情况。目录按所属 Host 标记会话、工作区与执行器 ID，拒绝混用不同 Host 的启动解析或会话比较。账号引用和窗口连接使用所属 Host 的客户端。`libraryPluginChange` 省略版本时预览受影响条目。`libraryMcpOAuthStatus` 只查指定流程，不会重新发起登录。`previewChats` 和 `previewBackup` 由服务端校验，复核后把版本交给 `restoreReviewed`。接口不可用时保留草稿并报告缺失的能力。确认变更后，先检查可选的 `delivery` 再反馈文件同步状态。移除的插件可能已经不在下次列表中。
 
 应用账号或账号池变更至少需要复核协议 1。缺少该协议的旧客户端需要升级。SDK 在预览时协商协议，默认用 `newAccountCommandId()` 生成命令编号。需要持久保存恢复信息时，提交前调用一次这个公开函数，将返回的 `account-c-…` 编号和带版本的原始请求或脱敏引用一起保存。这个格式也兼容早期支持协议 1 的主机。新版主机的复核接口还接受显式传入的 `newCommandId()` 编号（`c-…`）。SDK 原样发送编号，两种格式对应不同回执，恢复时不要增删前缀。缺少 SubtleCrypto 的普通 HTTP 客户端仍对原始请求字节使用同一 SHA-256 摘要。
 

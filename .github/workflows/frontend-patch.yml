@@ -91,7 +91,7 @@ jobs:
             if [[ "$TARGET" == desktop ]]; then
               pnpm --filter @ramulus/desktop exec electron-vite build
             else
-              pnpm --filter @ramulus/mobile build
+              RAMULUS_DIRECT_APK=1 pnpm --filter @ramulus/mobile build
             fi
             cp -R "$output" "$RUNNER_TEMP/ui/$3"
           )

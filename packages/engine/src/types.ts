@@ -19,6 +19,10 @@ export interface EngineProviderConfig {
   catalogOnly?: boolean;
   piModel?: Model<Api>;
   headers?: Record<string, string> | undefined;
+  /** Optional bounded output budget for direct provider calls. */
+  maxTokens?: number | undefined;
+  /** OpenAI-compatible gateways may use the legacy completion field name. */
+  openAiMaxTokensField?: "max_tokens" | "max_completion_tokens" | undefined;
   /** Optional static fallback model IDs if /models endpoint isn't available. */
   defaultModels?: string[] | undefined;
 }
@@ -158,6 +162,8 @@ export interface StreamTurnRequest {
   signal: AbortSignal;
   onTextDelta: (delta: string) => void;
   onReasoningDelta: (delta: string) => void;
+  /** Raw response bytes consumed from the provider stream. */
+  onBytes?: ((bytes: number) => void) | undefined;
   onRetry?:
     | ((info: {
         attempt: number;
@@ -172,6 +178,10 @@ export interface StreamTurnRequest {
   idleTimeoutMs?: number | undefined;
   /** Optional max transient retries before failing (default 2). */
   maxRetries?: number | undefined;
+  /** Prevent compatibility fallbacks from issuing a second provider request. */
+  singleRequest?: boolean | undefined;
+  /** Reject malformed or incomplete native Anthropic and Gemini text streams. */
+  requireCompleteText?: boolean | undefined;
 }
 
 interface ResponseReasoning {

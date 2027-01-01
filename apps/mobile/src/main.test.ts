@@ -237,6 +237,19 @@ describe("@ramulus/mobile", () => {
   });
 
   describe("parseMobileDeepLink", () => {
+    it("does not interpret plugin URLs as invite or pairing data", () => {
+      const url = "https://ramulus.app/plugins/p-demo/review?version=1.0.0";
+      expect(parseMobileDeepLink(url, "stable")).toEqual({
+        url,
+      });
+      expect(parseMobileDeepLink(url, "nightly")).toEqual({ url });
+      for (const raw of [
+        `${url}#ramulus-invite:secret`,
+        "https://ramulus.app/plugins/p-demo/pair#code",
+        "https://ramulus.app/plugins/p-demo/%2561",
+      ])
+        expect(parseMobileDeepLink(raw, "stable")).toEqual({ url: raw });
+    });
     it("parses pair, invite, universal link, and agent URLs", () => {
       expect(parseMobileDeepLink("ramulus://pair#code-123")).toEqual({
         url: "ramulus://pair#code-123",
@@ -1375,6 +1388,23 @@ describe("@ramulus/mobile", () => {
   });
 
   describe("startMobileWorkbench", () => {
+    // A mount can check signed release settings even with no Host. Keep these
+    // startup tests offline and catch unexpected plugin downloads at boot.
+    const requests: string[] = [];
+    beforeEach(() => {
+      requests.length = 0;
+      vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+        const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+        requests.push(url.pathname);
+        return new Response(null, { status: 404 });
+      });
+    });
+    afterEach(() => {
+      expect(requests.filter((path) => path.startsWith("/api/plugins/") || path.startsWith("/v1/catalog/"))).toEqual(
+        [],
+      );
+    });
+
     it("starts the scoped chat before either the Host snapshot or the locale catalog is ready", async () => {
       const doc = sampleBindingsDocument();
       const binding = doc.hosts[0]?.binding;
@@ -1453,7 +1483,11 @@ describe("@ramulus/mobile", () => {
       root.remove();
     });
 
-    it("buffers cold-launch deep links before Workbench mounts and opens remote pairing instead of PairRoute on mobile /pair#", async () => {
+    // Cold transforms of the lazy Workbench modules can exceed the five-second test default.
+    // Keep the separate four-second DOM assertion once those imports have settled.
+    it("buffers cold-launch deep links before Workbench mounts and opens remote pairing instead of PairRoute on mobile /pair#", {
+      timeout: 60_000,
+    }, async () => {
       setCapacitorPlugins({
         App: {
           getLaunchUrl: vi.fn(async () => ({ url: "https://studio.local:4317/pair#AbCdEf123456" })),

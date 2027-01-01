@@ -4,12 +4,51 @@ import {
   compareNightlyVersions,
   desktopRuntimeIdentity,
   isNightlyReleaseVersion,
+  pluginPreviewRuntime,
   resolveDesktopDistribution,
   resolveDesktopRuntimeEnvironment,
   resolveDesktopUpdateTarget,
 } from "./distribution.ts";
 
 describe("Desktop distribution identity", () => {
+  it("reserves the plugin runtime for the separately named local ARM64 Mac app", () => {
+    const mac = { packaged: true, mas: false, platform: "darwin", arch: "arm64", name: "Ramulus Plugins" };
+    const inherited = {
+      RAMULUS_HOME: "/user/.ramulus",
+      RAMULUS_HOST_URL: "http://127.0.0.1:4317",
+      RAMULUS_HOST_ENTRY: "/other/main.mjs",
+      RAMULUS_PERSONAL_DIR: "/user/Ramulus/Personal",
+      RAMULUS_SPACES_DIR: "/user/Ramulus",
+      RAMULUS_LOCAL_PREVIEW: "1",
+      npm_node_execpath: "/other/node",
+    };
+    const runtime = (build: typeof mac) => pluginPreviewRuntime(build, "/Resources", "/user", inherited);
+    for (const variation of [
+      { name: "Ramulus" },
+      { name: "Ramulus Nightly" },
+      { packaged: false },
+      { mas: true },
+      { platform: "linux" },
+      { arch: "x64" },
+    ])
+      expect(runtime({ ...mac, ...variation })).toBeUndefined();
+    expect(runtime(mac)).toMatchObject({
+      node: normalize("/Resources/plugin-runtime/node"),
+      environment: {
+        RAMULUS_HOME: normalize("/user/.ramulus-plugins"),
+        RAMULUS_SPACES_DIR: normalize("/user/.ramulus-plugins/spaces"),
+        RAMULUS_PERSONAL_DIR: normalize("/user/.ramulus-plugins/spaces/Personal"),
+        RAMULUS_HOST_ENTRY: normalize("/Resources/host/main.mjs"),
+        RAMULUS_HOST_LISTEN: "127.0.0.1",
+        RAMULUS_HOST_URL: "http://127.0.0.1:15323",
+        RAMULUS_LOCAL_PREVIEW: "1",
+        RAMULUS_PLUGIN_PREVIEW: "1",
+      },
+    });
+    const custom = pluginPreviewRuntime(mac, "/Resources", "/user", { RAMULUS_PLUGINS_HOME: "/test/private" });
+    expect(custom?.environment.RAMULUS_SPACES_DIR).toBe(normalize("/test/private/spaces"));
+  });
+
   it("derives packaged identity from the installed version and ignores environment overrides", () => {
     expect(
       resolveDesktopDistribution({ isPackaged: true, version: "1.2.3-nightly.18", environmentDistribution: "stable" }),

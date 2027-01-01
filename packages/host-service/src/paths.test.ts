@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -129,6 +129,66 @@ describe("resolveRamulusPaths", () => {
   it("keeps existing Stable defaults unchanged", () => {
     expect(ramulusHostPort("stable")).toBe(4317);
     expect(ramulusHostPort("beta")).toBe(4317);
+  });
+
+  it("blocks preview overlap before claiming or creating a profile, including through aliases", () => {
+    const user = mkdtempSync(join(tmpdir(), "ramulus-preview-paths-"));
+    tempDirs.push(user);
+    const preview = (home: string) =>
+      resolveRamulusPaths(
+        { RAMULUS_PLUGIN_PREVIEW: "1", RAMULUS_HOME: home, RAMULUS_SPACES_DIR: join(home, "spaces") },
+        user,
+      );
+    expect(() => preview("relative")).toThrow(/absolute/);
+    for (const name of [".ramulus", "Ramulus", ".ramulus-nightly", ".ramulus-host-preview", ".ramulus-host-nightly"]) {
+      const root = join(user, name);
+      expect(() => preview(root)).toThrow(/RAMULUS_PLUGINS_HOME/);
+      expect(() => preview(join(root, "nested"))).toThrow(/RAMULUS_PLUGINS_HOME/);
+      expect(existsSync(root)).toBe(false);
+    }
+    const stable = join(user, ".ramulus");
+    mkdirSync(stable);
+    const dir = process.platform === "win32" ? "junction" : "dir";
+    symlinkSync(stable, join(user, ".ramulus-plugins"), dir);
+    expect(() => preview(join(user, ".ramulus-plugins"))).toThrow(/RAMULUS_PLUGINS_HOME/);
+    const custom = join(user, "another-install");
+    claimRamulusProfile(custom, "stable", {});
+    for (const name of ["host", "host-service", "desktop", "spaces"]) {
+      const home = join(user, `preview-${name}`);
+      mkdirSync(home);
+      mkdirSync(join(custom, name));
+      symlinkSync(join(custom, name), join(home, name), dir);
+      expect(() => preview(home)).toThrow(/RAMULUS_PLUGINS_HOME/);
+      expect(existsSync(join(home, ".ramulus-distribution"))).toBe(false);
+    }
+    expect(existsSync(join(stable, ".ramulus-distribution"))).toBe(false);
+  });
+
+  it("shares preview ownership across Desktop and Host restarts while keeping normal and legacy profiles separate", () => {
+    const user = mkdtempSync(join(tmpdir(), "ramulus-preview-owner-"));
+    tempDirs.push(user);
+    const home = join(user, "custom");
+    const client = { RAMULUS_HOME: home, RAMULUS_HOST_URL: "http://127.0.0.1:15323" };
+    const preview = { ...client, RAMULUS_LOCAL_PREVIEW: "1", RAMULUS_PLUGIN_PREVIEW: "1" };
+    expect(resolveRamulusPaths(preview, user).dataDir).toBe(join(home, "host"));
+    expect(existsSync(home)).toBe(false);
+    claimRamulusProfile(home, "stable", preview);
+    expect(readFileSync(join(home, ".ramulus-distribution"), "utf8")).toBe("plugin-preview");
+    claimRamulusProfile(resolveRamulusPaths(preview, user).home, "stable", preview);
+    expect(resolveRamulusPaths(client, user, "cli").home).toBe(home);
+    expect(() => resolveRamulusPaths({ RAMULUS_HOME: home }, user, "cli")).toThrow(/owns this profile/);
+    expect(() => resolveRamulusPaths(client, user)).toThrow(/owns this profile/);
+    expect(() => claimRamulusProfile(home, "beta", client)).toThrow(/owns this profile/);
+    const original = join(user, "original");
+    mkdirSync(join(original, "host"), { recursive: true });
+    writeFileSync(join(original, "host", "host.db"), "legacy");
+    const env = { ...preview, RAMULUS_HOME: original };
+    expect(() => claimRamulusProfile(original, "stable", env)).toThrow(/already contains/);
+    expect(existsSync(join(original, ".ramulus-distribution"))).toBe(false);
+    claimRamulusProfile(original, "stable", { RAMULUS_LOCAL_PREVIEW: "1" });
+    expect(() => resolveRamulusPaths(env, user)).toThrow(/owns this profile/);
+    expect(() => claimRamulusProfile(original, "stable", env)).toThrow(/owns this profile/);
+    expect(readFileSync(join(original, "host", "host.db"), "utf8")).toBe("legacy");
   });
 
   it("converges default layout to ~/.ramulus (hidden) and ~/Ramulus (visible spaces)", () => {

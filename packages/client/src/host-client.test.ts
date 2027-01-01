@@ -1656,6 +1656,127 @@ describe("Computer V2 client", () => {
   });
 });
 
+it("allows cold plugin discovery to finish without changing ordinary, device or explicit deadlines", async () => {
+  const timeout = vi.spyOn(AbortSignal, "timeout");
+  const fetch: typeof globalThis.fetch = async (url) => {
+    const path = new URL(String(url)).pathname;
+    if (path === "/api/plugins/capabilities")
+      return Response.json({
+        protocol: 1,
+        sdkMajor: 1,
+        sdkMinor: 0,
+        hostApi: 1,
+        views: [],
+        features: [],
+        entries: ["builtin"],
+        capabilities: [],
+      });
+    if (path === "/api/plugins/installations")
+      return Response.json({ items: [], canManage: true, seq: 1, cursor: null });
+    if (path === "/api/plugins/tools") return Response.json([]);
+    return new Response(null, { status: 404 });
+  };
+  const options = { baseUrl: "http://host", fetch };
+  try {
+    const api = createHostClient(options).plugins!;
+    await Promise.all([api.capabilities(), api.capabilities()]);
+    await api.list("w");
+    await api.tools("w");
+    expect(timeout.mock.calls).toEqual([[60_000], [60_000], [60_000]]);
+    timeout.mockClear();
+    await expect(api.run("w", "prun-missing")).rejects.toMatchObject({ status: 404 });
+    const device = { token: "synthetic", hostId: "owner", dataEpoch: "one", grant: { id: "reader" } };
+    await createHostClient({ ...options, device }).plugins!.capabilities();
+    await createHostClient({ ...options, requestTimeoutMs: 500 }).plugins!.capabilities();
+    expect(timeout.mock.calls).toEqual([[30_000], [30_000], [500]]);
+  } finally {
+    timeout.mockRestore();
+  }
+});
+
+describe("plugin authorization loss", () => {
+  it.each(["response", "transport"] as const)(
+    "bounds catalog remounts after a rejected %s and recovers",
+    async (failure) => {
+      let paired = false;
+      const page = { items: [], canManage: true, seq: 3, cursor: null };
+      const fetch = vi.fn<typeof globalThis.fetch>(async (url) => {
+        const path = new URL(String(url)).pathname;
+        if (path === "/api/pair") {
+          paired = true;
+          return Response.json({ ok: true });
+        }
+        if (paired) return Response.json(page);
+        if (failure === "transport") throw new HostRequestError(401, "unauthorized", "Expired");
+        return new Response(null, { status: 401 });
+      });
+      const client = createHostClient({ baseUrl: "http://127.0.0.1:4317", fetch, retryDelaysMs: [] });
+      const api = client.plugins!;
+      // A mounted catalog subscribes to session changes and reads once on each
+      // mount. Cap this loop so a regression cannot flood a development Host.
+      const mount = async () => {
+        for (let i = 0; i < 6; i++) {
+          const session = api.session;
+          await api.list("w1").catch(() => {});
+          if (!session.aborted) break;
+        }
+      };
+      const old = api.session;
+      const editing = api.editingSession;
+      await mount();
+      expect(old.aborted).toBe(true);
+      expect(editing.aborted).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const denied = api.session;
+      await expect(api.list("w1")).rejects.toMatchObject({ status: 401 });
+      expect(api.session).toBe(denied);
+      await client.pair("test-code");
+      expect(denied.aborted).toBe(true);
+      expect(await api.list("w1")).toEqual(page);
+      const active = api.session;
+      paired = false;
+      fetch.mockClear();
+      await mount();
+      expect(active.aborted).toBe(true);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      // A refreshed token or a new cookie in another tab can also restore access.
+      paired = true;
+      expect(await api.list("w1")).toEqual(page);
+      const restored = api.session;
+      paired = false;
+      await mount();
+      expect(restored.aborted).toBe(true);
+    },
+  );
+
+  it("ignores a late 401 from a retired authority after browser pairing", async () => {
+    let finish!: (response: Response) => void;
+    let begin!: () => void;
+    const late = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const started = new Promise<void>((resolve) => {
+      begin = resolve;
+    });
+    const client = createHostClient({
+      baseUrl: "http://127.0.0.1:4317",
+      fetch: async (url) => {
+        if (new URL(String(url)).pathname === "/api/pair") return Response.json({ ok: true });
+        begin();
+        return late;
+      },
+      retryDelaysMs: [],
+    });
+    const stale = client.listFiles("w1", "");
+    await started;
+    await client.pair("test-code");
+    const session = client.plugins!.session;
+    finish(new Response(null, { status: 401 }));
+    await expect(stale).rejects.toMatchObject({ status: 401 });
+    expect(session.aborted).toBe(false);
+  });
+});
+
 describe("getToken caching, 401 refresh retry, and workspaceTree ETag", () => {
   it("caches getToken() with single-flight dedupe, retries once on 401, and invalidates on instance change", async () => {
     let tokenSeq = 0;

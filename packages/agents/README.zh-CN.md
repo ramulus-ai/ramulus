@@ -20,6 +20,8 @@ Codex 记录原生线程、回合协议以及匹配该回合的改道事件返�
 
 ## 公共 API
 
+[Pi 审查适配器](src/pi-review.ts)通过独立的 `@ramulus/agents/pi-review` 入口提供给通过环境检查的私人 Host。它用合成数据和原生 RPC 检查本机自包含的 Pi 程序包，每轮把核验过的字节复制到独立目录，使用一次性配置。Host 提供系统沙箱和单次获准的模型调用。Pi 不携带工具、扩展、MCP、项目上下文、账号凭据或持久会话。失败时常规 Pi 适配器仍可用。
+
 ```ts
 import { createAgentAdapters, createFakeAdapter, fakeText } from "@ramulus/agents";
 

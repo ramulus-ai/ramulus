@@ -1,0 +1,24 @@
+{
+  "format": 1,
+  "staticOrigin": "https://plugins.ramulus.app",
+  "managementOrigin": "https://plugins-api.ramulus.app",
+  "roots": [
+    {
+      "purpose": "release",
+      "id": "market-release-202612-92a3ffc4",
+      "x": "A1-DAlnX9zETRfQDFniuYwY2Gug75gf_0dtuBUqOBwM",
+      "validFrom": 1798329600000,
+      "validUntil": 1830297600000
+    },
+    {
+      "purpose": "safety",
+      "id": "market-safety-202612-2a217985",
+      "x": "bSLAVh7ofNJaHGKQ2gTuIWZujbBxLST2-Ne9JRPMoYw",
+      "validFrom": 1798329600000,
+      "validUntil": 1830297600000
+    }
+  ],
+  "region": "US",
+  "local": true,
+  "web": false
+}

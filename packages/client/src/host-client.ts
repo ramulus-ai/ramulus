@@ -262,6 +262,7 @@ import {
   NativeRoutes,
   NativeSessionSummary,
   NativeSnapshots,
+  type NativeSyncResolution,
   NativeSyncStatus,
   type NativeUpload,
   type NativeVideoFrame,
@@ -319,6 +320,7 @@ import {
   type RuntimeSessionLifecycle,
   readAccountReviewImpact,
   requiresExtendedVocabulary,
+  restrictedPluginBuild,
   ScheduleForecast,
   type ScheduleForecastInput,
   SchedulingRecommendation,
@@ -437,8 +439,10 @@ import {
 } from "./link-quality.ts";
 import type { CacheScope, MediaFetchScheduler, MediaPriority } from "./local-cache.ts";
 import { clientPerfEnd, clientPerfStart } from "./perf-instrumentation.ts";
+import { createPluginClient, type PluginClient } from "./plugin-client.ts";
 import { recordResourceCursor } from "./resource-cursor.ts";
 import { readSse } from "./sse.ts";
+import { StorePluginViews } from "./store-plugin-views.ts";
 import { createTerminalInputQueue } from "./terminal-input.ts";
 import {
   connectTerminalSession,
@@ -450,6 +454,8 @@ import {
 import { applyQuotaEvent, createUsageReads, registerQuotaScope } from "./usage-reads.ts";
 
 export interface HostClientOptions {
+  /** A narrower plugin renderer. Unspecified clients support the full v1 tree. */
+  pluginViewNodes?: readonly import("@ramulus/core").PluginNode["kind"][];
   /** Host origin, e.g. "http://127.0.0.1:4317". Empty string means same origin (Web/H5 served by the Host). */
   baseUrl: string;
   /** Bearer token (Desktop, CLI). Browsers use the paired session cookie instead. */
@@ -483,7 +489,7 @@ export interface HostClientOptions {
   /** Optional external RTT provider (e.g. active route probe RTT from remote-host transport). */
   /** Optional transient retry delays in ms for idempotent GET/HEAD requests (default: `[200, 600]` with jitter). */
   retryDelaysMs?: readonly number[];
-  /** Default deadline per HTTP attempt, including the ordinary response body (30 seconds). */
+  /** Per-attempt deadline including the response body. Defaults to 30 seconds, or 60 for cold plugin discovery. */
   requestTimeoutMs?: number;
   /** Optional terminal keystroke coalescing delay in ms (default: 0 on local Host, 16 on remote Host). */
   terminalInputCoalesceMs?: number;
@@ -703,6 +709,8 @@ export interface ObserveOptions {
   onHeartbeat?: () => void;
   /** Opt into advisory path changes on an authenticated Relay fallback. */
   onPathHint?: () => void;
+  /** Optional operator-only wake-up hint. No plugin payload or event cursor. */
+  onPluginActivity?: (active: boolean) => void;
   /** Invoked when a non-fatal durable event decode issue is quarantined/skipped without dropping the stream. */
   onDecodeIssues?: (issues: readonly ProtocolDecodeIssue[]) => void;
   /** Request combined snapshot + live SSE in 1 RTT (`GET /api/events?includeSnapshot=1`). */
@@ -1239,6 +1247,7 @@ export interface ConditionalRead<T> {
 }
 
 export interface HostClient {
+  readonly plugins?: PluginClient;
   readonly baseUrl: string;
   /** Updates the target origin (e.g. when the local Host switches ports) and invalidates origin-scoped token/ETag caches. */
   setBaseUrl?(nextUrl: string): void;
@@ -1402,7 +1411,7 @@ export interface HostClient {
   libraryProjectSkillComparison?(problemId: string, signal?: AbortSignal): Promise<ProjectSkillComparison>;
   libraryNativeSyncResolve?(
     problemId: string,
-    action: "use_ramulus" | "keep_mine" | "import" | "take_edits",
+    action: NativeSyncResolution,
     signal?: AbortSignal,
   ): Promise<NativeSyncStatus>;
   libraryNativeSyncTakeEdits?(problemId: string, signal?: AbortSignal): Promise<NativeSyncStatus>;
@@ -2176,7 +2185,7 @@ export interface HostClient {
     mode?: "auto" | "manual",
   ): Promise<ExecutorInfo | null>;
   notifyPowerResume?(signal?: AbortSignal): Promise<{ ok: boolean; woken: number; scheduled: number }>;
-  clearConditionalCaches?(): void;
+  clearConditionalCaches?(reason?: "process-restart"): void;
   listNativeSessions?(
     workspaceId: string,
     executorOrOpts?: ExecutorId | NativeSessionsQueryOptions,
@@ -2318,6 +2327,19 @@ type AccessInit = RequestInit & {
 };
 
 const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
+// Initial discovery can include a shared 30-second Host isolation check, plus
+// module loading and transport. Device requests only see the built-in catalog.
+function requestBudget(path: string, device: boolean) {
+  if (
+    !device &&
+    !restrictedPluginBuild &&
+    (path === Routes.pluginCapabilities ||
+      path.startsWith(`${Routes.pluginInstallations}?`) ||
+      path.startsWith(`${Routes.pluginTools}?`))
+  )
+    return 60_000;
+  return DEFAULT_REQUEST_TIMEOUT_MS;
+}
 const DEFAULT_COMMAND_TIMEOUT_MS = 30_000;
 const AGENT_FORK_COMMAND_TIMEOUT_MS = 60_000;
 const GIT_COMMAND_TIMEOUT_MS = 180_000;
@@ -2638,6 +2660,8 @@ export function createHostClient(options: HostClientOptions): HostClient {
   let tokenFlight: Promise<string | null> | null = null;
   const etagCache = new Map<string, { etag: string; value: unknown; bytes: number; immutable?: boolean }>();
   let conditionalGeneration = 0;
+  const storeViews = restrictedPluginBuild ? new StorePluginViews() : undefined;
+  const plugins = createPluginClient(json, openStream, options.pluginViewNodes, storeViews);
   const quotaReads = createUsageReads<UsageExecutorQuota[]>();
   const summaryReads = createUsageReads<UsageSummaryReport>();
   const totalsReads = createUsageReads<UsageSummaryReport>();
@@ -2694,7 +2718,27 @@ export function createHostClient(options: HostClientOptions): HostClient {
     return `${etagScopePrefix()}${path}`;
   }
 
-  function clearConditionalCaches(): void {
+  let deniedPluginSession: AbortSignal | undefined;
+  function clearConditionalCaches(reason?: "process-restart"): void {
+    deniedPluginSession = undefined;
+    clearResponseCaches();
+    plugins.clear(reason);
+  }
+
+  // Mounted plugin projections read a fresh snapshot when their session is
+  // replaced. Replacing it again on that read's 401 creates a remount loop.
+  // Retire handles once, while still dropping validators on every rejection.
+  function rejectSession(started: AbortSignal): void {
+    if (started !== plugins.session) return;
+    if (deniedPluginSession === started) {
+      clearResponseCaches();
+      return;
+    }
+    clearConditionalCaches();
+    deniedPluginSession = plugins.session;
+  }
+
+  function clearResponseCaches(): void {
     conditionalGeneration++;
     detachUsageReads();
     registerQuotaScope(client, detachQuotaReads);
@@ -2873,7 +2917,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       operator,
       allowNotModified,
       preserveQuotaReads,
-      timeoutMs = options.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
+      timeoutMs = options.requestTimeoutMs ?? requestBudget(path, !!options.device),
       retry,
       ...requestInit
     } = init;
@@ -2928,6 +2972,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       init.timeoutMs === undefined && timeoutMs > 0 ? computeAdaptiveTimeoutMs(timeoutMs, linkQuality) : timeoutMs;
 
     const instanceAtStart = observedInstanceId;
+    const pluginSessionAtStart = plugins.session;
     let res!: Response;
     for (let attempt = 0; ; attempt++) {
       requestInit.signal?.throwIfAborted();
@@ -2977,9 +3022,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         });
       } catch (err) {
         if (timeoutTimer !== null) clearTimeout(timeoutTimer);
-        if (err instanceof HostRequestError && err.status === 401) {
-          clearConditionalCaches();
-        }
+        if (err instanceof HostRequestError && err.status === 401) rejectSession(pluginSessionAtStart);
         const baseDelay = retryDelays[attempt];
         if (canRetry && !requestInit.signal?.aborted && baseDelay !== undefined && isTransientGetError(err)) {
           releaseSlot?.();
@@ -3049,7 +3092,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
       if (observedInstanceId !== null && respInstanceId !== observedInstanceId) {
         instanceChanged = true;
         cachedToken = null;
-        clearConditionalCaches();
+        clearConditionalCaches("process-restart");
       }
       observedInstanceId = respInstanceId;
     }
@@ -3059,7 +3102,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     }
 
     if (res.status === 401) {
-      clearConditionalCaches();
+      rejectSession(pluginSessionAtStart);
       const operatorToken = options.getToken && !options.agentToken && !options.device && !hasExplicitAuth;
       // A rejected write invalidates its token without replay. A read (including an
       // unopened SSE stream) can safely reauthenticate once with the original cursor.
@@ -3072,6 +3115,17 @@ export function createHostClient(options: HostClientOptions): HostClient {
         }
       }
     }
+
+    // Only a successful authenticated read on the current session can rearm
+    // invalidation. Public status probes and late replies are not evidence.
+    if (
+      res.ok &&
+      deniedPluginSession === pluginSessionAtStart &&
+      isRead &&
+      !hasExplicitAuth &&
+      (path.startsWith("/api/plugins/") || path.startsWith(`${Routes.events}?`) || path.startsWith(Routes.snapshot))
+    )
+      deniedPluginSession = undefined;
 
     return finishResponse(await requireSuccessfulResponse(res));
   }
@@ -5226,64 +5280,69 @@ export function createHostClient(options: HostClientOptions): HostClient {
         body: JSON.stringify(input),
         signal: signal ?? null,
       }),
-    libraryPluginChange: (change, signal) =>
-      json(PluginImpact, Routes.libraryPluginChange, {
-        method: "POST",
-        body: JSON.stringify(change),
-        headers: LONG_OP_HEADERS,
-        signal: signal ?? null,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      }),
+    plugins,
     libraryPlugins: (signal) => json(z.array(LibraryPluginEntry), Routes.libraryPlugins, { signal: signal ?? null }),
-    libraryPluginsMarket: (signal) =>
-      json(z.array(MarketPluginItem), Routes.libraryPluginsMarket, { signal: signal ?? null }),
-    libraryPluginsProbe: (source, options) => {
-      const isSignal = options instanceof AbortSignal;
-      const signal = isSignal ? options : (options?.signal ?? null);
-      const operationId = !isSignal ? options?.operationId : undefined;
-      return json(LibraryPluginProbeResult, Routes.libraryPluginsProbe, {
-        method: "POST",
-        headers: LONG_OP_HEADERS,
-        body: JSON.stringify({ source, ...(operationId ? { operationId } : {}) }),
-        signal,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      });
-    },
-    libraryPluginsInstall: (input, signal) =>
-      json(
-        z.object({ installed: z.array(LibraryPluginEntry), skipped: z.array(z.string()) }),
-        Routes.libraryPluginsInstall,
-        {
-          method: "POST",
-          headers: LONG_OP_HEADERS,
-          body: JSON.stringify(input),
-          signal: signal ?? null,
-          timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-        },
-      ),
-    libraryPluginUpdate: (name, options) => {
-      const isSignal = options instanceof AbortSignal;
-      const signal = isSignal ? options : (options?.signal ?? null);
-      const operationId = !isSignal ? options?.operationId : undefined;
-      return json(LibraryPluginEntry, Routes.libraryPluginUpdate(name), {
-        method: "POST",
-        headers: LONG_OP_HEADERS,
-        body: JSON.stringify(operationId ? { operationId } : {}),
-        signal,
-        timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
-      });
-    },
-    libraryPluginToggle: (name, disabled, signal) =>
-      json(LibraryPluginEntry, Routes.libraryPluginToggle(name), {
-        method: "POST",
-        body: JSON.stringify({ disabled }),
-        signal: signal ?? null,
-      }),
-    libraryPluginRemove: (name, signal) =>
-      json(z.object({ removedEntries: z.number() }), Routes.libraryPluginRemove(name), {
-        method: "DELETE",
-        signal: signal ?? null,
-      }),
+    ...(restrictedPluginBuild
+      ? {}
+      : {
+          libraryPluginChange: (change, signal) =>
+            json(PluginImpact, Routes.libraryPluginChange, {
+              method: "POST",
+              body: JSON.stringify(change),
+              headers: LONG_OP_HEADERS,
+              signal: signal ?? null,
+              timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+            }),
+          libraryPluginsMarket: (signal) =>
+            json(z.array(MarketPluginItem), Routes.libraryPluginsMarket, { signal: signal ?? null }),
+          libraryPluginsProbe: (source, options) => {
+            const isSignal = options instanceof AbortSignal;
+            const signal = isSignal ? options : (options?.signal ?? null);
+            const operationId = !isSignal ? options?.operationId : undefined;
+            return json(LibraryPluginProbeResult, Routes.libraryPluginsProbe, {
+              method: "POST",
+              headers: LONG_OP_HEADERS,
+              body: JSON.stringify({ source, ...(operationId ? { operationId } : {}) }),
+              signal,
+              timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+            });
+          },
+          libraryPluginsInstall: (input, signal) =>
+            json(
+              z.object({ installed: z.array(LibraryPluginEntry), skipped: z.array(z.string()) }),
+              Routes.libraryPluginsInstall,
+              {
+                method: "POST",
+                headers: LONG_OP_HEADERS,
+                body: JSON.stringify(input),
+                signal: signal ?? null,
+                timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+              },
+            ),
+          libraryPluginUpdate: (name, options) => {
+            const isSignal = options instanceof AbortSignal;
+            const signal = isSignal ? options : (options?.signal ?? null);
+            const operationId = !isSignal ? options?.operationId : undefined;
+            return json(LibraryPluginEntry, Routes.libraryPluginUpdate(name), {
+              method: "POST",
+              headers: LONG_OP_HEADERS,
+              body: JSON.stringify(operationId ? { operationId } : {}),
+              signal,
+              timeoutMs: LIBRARY_CLONE_TIMEOUT_MS,
+            });
+          },
+          libraryPluginToggle: (name, disabled, signal) =>
+            json(LibraryPluginEntry, Routes.libraryPluginToggle(name), {
+              method: "POST",
+              body: JSON.stringify({ disabled }),
+              signal: signal ?? null,
+            }),
+          libraryPluginRemove: (name, signal) =>
+            json(z.object({ removedEntries: z.number() }), Routes.libraryPluginRemove(name), {
+              method: "DELETE",
+              signal: signal ?? null,
+            }),
+        }),
     libraryPackageExport: (entryId, outDir, options) => {
       const isSignal = options instanceof AbortSignal;
       const signal = isSignal ? options : (options?.signal ?? null);
@@ -5759,9 +5818,11 @@ export function createHostClient(options: HostClientOptions): HostClient {
     getCloudAccount: (signal) => json(CloudBindingStatus, CloudAccountRoutes.status, operator(signal)),
     getCloudAccountProviders: (signal) => json(CloudProvidersDiscovery, CloudAccountRoutes.providers, operator(signal)),
     bindCloudAccount: async (input, signal) =>
-      json(CloudBindingStatus, CloudAccountRoutes.bind, cloudBindingWrite(signal, input)),
+      json(CloudBindingStatus, CloudAccountRoutes.bind, cloudBindingWrite(signal, input)).finally(plugins.clearAuthor),
     unbindCloudAccount: async (input, signal) =>
-      json(CloudBindingStatus, CloudAccountRoutes.unbind, cloudBindingWrite(signal, input)),
+      json(CloudBindingStatus, CloudAccountRoutes.unbind, cloudBindingWrite(signal, input)).finally(
+        plugins.clearAuthor,
+      ),
     ...(operatorAvailable &&
       !options.device && {
         localCloudAccess: (input: CloudLocalSessionRequest, signal?: AbortSignal) =>
@@ -5791,7 +5852,10 @@ export function createHostClient(options: HostClientOptions): HostClient {
         z.object({ poll: CloudDeviceFlowPollResult, status: CloudBindingStatus }),
         CloudAccountRoutes.devicePoll,
         operator(signal, "POST", { deviceCode }),
-      ),
+      ).then((result) => {
+        if (result.poll.status === "approved") plugins.clearAuthor();
+        return result;
+      }),
     updateRemoteAccess: (patch, signal) =>
       json(RemoteAccessStatus, ConnectivityRoutes.remoteAccess, operator(signal, "PUT", patch)),
     provisionRelay: (input, signal) =>
@@ -6595,6 +6659,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
     async command(type, input, commandId = newCommandId()) {
       const asset = captureAssetCreation(client, type, undefined, input, commandId);
       const body = JSON.stringify({ ...input, type, commandId });
+      storeViews?.checkCommand(type, commandId, body);
       const { timeoutMs, longOp } = commandRequestBudget(type, input);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error("Host command timed out")), timeoutMs);
@@ -7835,6 +7900,9 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const qs = new URLSearchParams({ since: String(since) });
       if (opts?.streamId) qs.set("streamId", opts.streamId);
       if (opts?.onPathHint) qs.set("pathHints", "1");
+      const authoring =
+        restrictedPluginBuild || options.device || options.agentToken ? undefined : opts?.onPluginActivity;
+      if (authoring) qs.set("pluginHints", "1");
       if (opts?.profile) qs.set("profile", opts.profile);
       if (opts?.focus !== undefined && opts.focus !== null) qs.set("focus", opts.focus.join(","));
       if (opts?.workspaceId) qs.set("workspaceId", opts.workspaceId);
@@ -7868,10 +7936,12 @@ export function createHostClient(options: HostClientOptions): HostClient {
           opts?.readTimeoutMs ??
           (options.getRouteKind?.() === "relay" ? RELAY_SSE_ACTIVITY_TIMEOUT_MS : SSE_ACTIVITY_TIMEOUT_MS),
         ...(opts?.onHeartbeat ? { onHeartbeat: opts.onHeartbeat } : {}),
-        ...(opts?.onPathHint
+        ...(opts?.onPathHint || authoring
           ? {
               onComment: (line: string) => {
-                if (line === RELAY_PATH_HINT) opts.onPathHint?.();
+                if (line === RELAY_PATH_HINT) opts?.onPathHint?.();
+                else if (line === ": plugin-activity 1") authoring?.(true);
+                else if (line === ": plugin-activity 0") authoring?.(false);
               },
             }
           : {}),

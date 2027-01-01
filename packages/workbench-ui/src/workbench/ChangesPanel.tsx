@@ -32,6 +32,8 @@ import { useHostStore, useHostTree } from "../host.tsx";
 import { type T, useLocale, useT } from "../i18n.tsx";
 import { FileIcon, Icon } from "../icons.tsx";
 import { useHostResource } from "../model/use-host-resource.ts";
+import { useInlineChangeView } from "../plugins/PinnedChangeView.tsx";
+import { ChangesPlugin, PinnedChanges, useChangePlugins, usePluginList } from "../plugins/WorkspacePlugins.tsx";
 import { useFormTier, useShell, useStageSplitCapability } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { TAB_DRAG_TYPE, treeKeyDown } from "../shell/TreeRow.tsx";
@@ -392,6 +394,7 @@ export const ChangesPanel = memo(function ChangesPanel({
   const env = useDeviceEnvironment();
   const pullEnabled = tier === "mobile" || env.input.primaryPointer === "coarse";
   const ws = workspace.id;
+  const openChangePlugins = useChangePlugins(visible ? ws : null);
   const readData = useHostTree((s) => s.changesByWorkspace[ws]?.data ?? null);
   const readError = useHostTree((s) => s.changesByWorkspace[ws]?.error ?? null);
   const readPending = useHostTree((s) => Boolean(s.changesByWorkspace[ws]?.pending));
@@ -468,6 +471,9 @@ export const ChangesPanel = memo(function ChangesPanel({
 
   const rawFiles = readData?.files ?? noFiles;
   const branch = readData?.branch ?? null;
+  const pluginCatalog = usePluginList(visible && activeTab === "changes" && branch ? ws : null);
+  const panelRef = useRef<HTMLDivElement>(null);
+  const inlinePlugin = useInlineChangeView(pluginCatalog.target, panelRef);
   const needle = (search.ws === ws ? search.query : query).trim().toLowerCase();
   const commitNeedle = commitQuery ? deferredCommitQuery.trim().toLowerCase() : "";
 
@@ -910,6 +916,12 @@ export const ChangesPanel = memo(function ChangesPanel({
           workspace.path,
         ),
       );
+      if (openChangePlugins)
+        items.push({
+          label: t("plugins.forChanges"),
+          icon: "sliders",
+          run: () => openChangePlugins("selection", [file.path]),
+        });
       if (file.status !== "D") items.push(...fileTransferMenu(workspaceFileSource(api, ws, file.path)));
       if (file.status !== "D") items.push(...fileRevealItems(api, ws, file.path));
       return items;
@@ -919,6 +931,7 @@ export const ChangesPanel = memo(function ChangesPanel({
       canWrite,
       confirmDiscardFile,
       giveFileToAgent,
+      openChangePlugins,
       openCurrentFile,
       openDiff,
       splitCap.allowRow,
@@ -1038,7 +1051,7 @@ export const ChangesPanel = memo(function ChangesPanel({
     activeTab === "commits" && Boolean(branch) && (allCommits.length > 0 || Boolean(commitQuery));
 
   return (
-    <div className="fpanel cpanel">
+    <div className="fpanel cpanel" ref={panelRef}>
       <div className="fhead chead">
         {branch ? (
           <fieldset ref={tabThumb.trackRef} className="seg cseg" aria-label={t("changes.scope")}>
@@ -1078,6 +1091,14 @@ export const ChangesPanel = memo(function ChangesPanel({
             ) : null}
           </div>
           <div className="ftoolbar-acts">
+            {!inlinePlugin && pluginCatalog.target ? <PinnedChanges catalog={pluginCatalog} compact /> : null}
+            {visible && activeTab === "changes" && branch && filteredFiles.length > 0 ? (
+              <ChangesPlugin
+                workspaceId={ws}
+                catalog={pluginCatalog}
+                paths={needle ? filteredFiles.map((file) => file.path) : undefined}
+              />
+            ) : null}
             <ReloadButton
               cls="sm"
               phase={reloadFeedback.phase}
@@ -1090,6 +1111,7 @@ export const ChangesPanel = memo(function ChangesPanel({
           </div>
         </div>
 
+        {inlinePlugin ? <PinnedChanges catalog={pluginCatalog} /> : null}
         {showChangesFilter ? (
           <div className="fbar">
             <label className="ff fsearch">
