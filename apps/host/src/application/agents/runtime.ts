@@ -388,7 +388,7 @@ interface ActiveTurn {
   dispatched: boolean;
   /** True once the turn prompt was actually accepted by the native runtime (not aborted pre-wire). */
   nativeDelivered?: boolean;
-  /** Only the original turn can accept a queued coordination message during startup. */
+  /** Only the original turn can accept a queued steer during startup. */
   pendingSteers?: Map<string, number>;
   /** Native completion can precede the ACK of a queued correction already on the wire. */
   pendingCompletion?: Extract<AgentEvent, { type: "turn.done" }>;
@@ -4415,13 +4415,25 @@ export class AgentRuntime {
     }
   }
 
+  /** A visible running turn can still be opening its session or waiting for the first native send. */
+  canDeferSteer(agent: Agent): boolean {
+    const active = this.runs.get(agent.id)?.turn;
+    return Boolean(
+      active?.input &&
+        !active.initialGoal &&
+        !active.protectedInput &&
+        (!active.dispatched || !active.nativeDelivered) &&
+        this.executorCapabilities(agent.executor)?.steer,
+    );
+  }
+
   /** Queue first, then offer this exact revision to the active native turn, never interrupting it. */
   private offerQueuedSteer(agentId: string, itemId: string, revision: number) {
     const r = this.runs.get(agentId);
     const active = r?.turn;
     if (!active || this.closing || this.draining || active.stopping || active.stopTimer || active.protectedInput)
       return;
-    if (!active.nativeDelivered) {
+    if (!active.dispatched || !active.nativeDelivered) {
       active.pendingSteers ??= new Map();
       active.pendingSteers.set(itemId, revision);
       return;
