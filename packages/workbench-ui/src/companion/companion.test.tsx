@@ -4709,6 +4709,68 @@ describe("CompanionStream live updates", () => {
     }
   });
 
+  it("fits a full photo into a growing reply and leaves the caption, dots and history in order", () => {
+    let now = 100;
+    let tick!: FrameRequestCallback;
+    vi.spyOn(performance, "now").mockImplementation(() => now);
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => {
+      tick = cb;
+      return 1;
+    });
+    const viewport = document.createElement("div");
+    viewport.innerHTML = `
+      <div style="--motion-surface:180ms">
+        <div>
+          <div class="companion-vrow" style="padding-bottom:7px"></div>
+          <div class="companion-vrow" style="padding-top:7px">
+            <article class="companion-msg is-companion">Photo<div class="companion-artifacts-grid"></div></article>
+          </div>
+        </div>
+        <div class="companion-reply-status" style="top:26px"></div>
+      </div>`;
+    const inner = viewport.firstElementChild as HTMLElement;
+    const list = inner.firstElementChild as HTMLElement;
+    const previous = list.firstElementChild as HTMLElement;
+    const incoming = list.lastElementChild as HTMLElement;
+    const photo = incoming.firstElementChild as HTMLElement;
+    Object.defineProperty(viewport, "clientHeight", { value: 760 });
+    Object.defineProperty(photo, "offsetHeight", { value: 340 });
+    document.body.append(viewport);
+    const motion = createTailMotion();
+    try {
+      motion.move(inner, 344, incoming, list);
+      const shift = () => Number.parseFloat(previous.style.translate.split(" ")[1] ?? "0");
+      expect(Number(photo.style.scale)).toBeCloseTo(0.25);
+      expect(shift()).toBeCloseTo(263);
+      expect(motion.offsetFor(list)).toBe(36);
+      expect(inner.lastElementChild?.getAttribute("style")).toContain("-26px");
+      let travel = motion.offset + shift();
+      for (let i = 1; i <= 11; i++) {
+        now += 1000 / 60;
+        tick(now);
+        const current = motion.offset + shift();
+        expect(current).toBeLessThan(travel);
+        expect(travel - current).toBeLessThan(45);
+        travel = current;
+      }
+      expect(travel).toBe(0);
+      expect(photo.style.scale).toBe("");
+      expect(photo.style.transformOrigin).toBe("");
+      motion.move(inner, -170, null, list, true);
+      expect(motion.offset).toBe(-170);
+      now += 90;
+      tick(now);
+      expect(motion.offset).toBeCloseTo(-85);
+      motion.move(inner, 190, null, list, true);
+      expect(shift() + motion.offset).toBeCloseTo(105);
+      motion.cancel();
+      expect([previous.style.translate, photo.style.scale, inner.style.translate]).toEqual(["", "", ""]);
+    } finally {
+      motion.cancel();
+      viewport.remove();
+    }
+  });
+
   it("uses only the available gap above a new bubble and releases prior virtual rows on interruption", () => {
     const inner = document.createElement("div");
     const previous = document.createElement("div");
@@ -4775,7 +4837,7 @@ describe("CompanionStream live updates", () => {
     const row = entry.firstElementChild!;
     const bubble = row.firstElementChild!;
     const dots = inner.lastElementChild!.firstElementChild!;
-    Object.defineProperty(row, "clientWidth", { value: 420 });
+    Object.defineProperty(row, "clientWidth", { value: 420, configurable: true });
     Object.defineProperty(bubble, "offsetHeight", { value: 36 });
     Object.defineProperty(dots, "offsetHeight", { value: 38 });
     Object.defineProperty(dots, "offsetWidth", { value: 100 });
@@ -4784,7 +4846,13 @@ describe("CompanionStream live updates", () => {
     const motion = createTailMotion();
     try {
       motion.move(inner, 76, entry);
-      expect(entry.style.translate).toBe("0 29px");
+      expect(entry.style.translate).toBe("0 40px");
+      motion.cancel();
+      // On a touch phone display: contents flattens the row and removes the footer.
+      Object.defineProperty(entry, "clientWidth", { value: 360 });
+      Object.defineProperty(row, "clientWidth", { value: 0 });
+      motion.move(inner, 76, entry);
+      expect(entry.style.translate).toBe("0 40px");
       motion.cancel();
       Object.defineProperty(bubble, "offsetWidth", { value: 280 });
       motion.move(inner, 76, entry);
@@ -4930,10 +4998,37 @@ describe("CompanionStream live updates", () => {
     }
   });
 
+  it("excludes a virtual spacer correction when an existing row gains a new reply", async () => {
+    let height = 4200;
+    let spacer = 3600;
+    vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(400);
+    vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockImplementation(() => height);
+    vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+      return this.dataset.rowKey === "cmsg-2" ? spacer : 0;
+    });
+    const { Harness, pushNextMessage } = liveStream();
+    const { container } = mountWithShell(() => <Harness />, "en");
+    await waitFor(() => expect(container.querySelector('[data-row-key="cmsg-2"]')).toBeTruthy());
+    const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
+    const inner = container.querySelector<HTMLElement>(".companion-stream-inner")!;
+    const row = inner.querySelector<HTMLElement>('[data-row-key="cmsg-2"]')!;
+    expect(row.parentElement?.style.position).toBe("relative");
+    expect(scroll.scrollTop).toBe(3800);
+    spacer -= 2222;
+    height += 25 - 2222;
+    scroll.scrollTop = height - 400;
+    act(() => pushNextMessage(makeCompanionMessage(3, "New line")));
+    expect(row.isConnected).toBe(true);
+    expect(scroll.dataset.pin).toBe("latest");
+    expect(scroll.scrollTop).toBe(1603);
+    expect(inner.style.translate).toBe("0 25px");
+  });
+
   it("keeps a shrinking virtual tail pinned but releases an upward scroll of the same size", async () => {
     const { Harness, pushNextMessage } = liveStream();
     const { container } = mountWithShell(() => <Harness />, "en");
     await waitFor(() => expect(container.querySelector(".companion-stream-inner")).toBeTruthy());
+    await waitFor(() => expect(container.querySelector(".companion-vrow")).toBeTruthy());
     const scroll = container.querySelector<HTMLElement>(".companion-stream-scroll")!;
     let height = 1200;
     Object.defineProperties(scroll, {

@@ -1896,7 +1896,13 @@ export const CompanionStream = memo(function CompanionStream({
   // The tail flows in normal layout. Never use a stale estimate as a height
   // floor after a receipt replaces the outbox or a tall row gets shorter.
   const mountedTail = lastRow?.index === items.length - 1;
-  const lastPin = useRef<{ top: number; height: number; width: number } | null>(null);
+  const lastPin = useRef<{
+    top: number;
+    height: number;
+    width: number;
+    row: HTMLElement | null;
+    rowTop: number;
+  } | null>(null);
   const pinCommittedTail = useCallback(
     (change?: "line" | "outbox" | "reply" | "typing" | "resize") => {
       const el = scrollRef.current;
@@ -1919,8 +1925,17 @@ export const CompanionStream = memo(function CompanionStream({
       // The browser may already have clamped scrollTop after a shrink or
       // a composer fold. Count the net travel once, including that clamp.
       const pinned = el.scrollTop;
-      const distance = pinned - (prev?.top ?? prevScrollTopRef.current);
-      lastPin.current = { top: pinned, height, width };
+      // Re-estimating unmounted history after a pane resize can shift both
+      // the virtual spacer and scrollTop by thousands of pixels. Follow the
+      // previous tail row in layout coordinates, unaffected by its animation.
+      const list = listRef.current;
+      const last = list?.lastElementChild;
+      const row = last instanceof HTMLElement ? last : null;
+      const rowTop = row?.offsetTop ?? 0;
+      const rebase =
+        list && prev?.row?.parentElement === list ? (prev.row === row ? rowTop : prev.row.offsetTop) - prev.rowTop : 0;
+      const distance = pinned - (prev?.top ?? prevScrollTopRef.current) - rebase;
+      lastPin.current = { top: pinned, height, width, row, rowTop };
       prevScrollTopRef.current = pinned;
       const inner = innerRef.current;
       if (!change || !inner || !distance || isKeyboardAnimating() || prefersReducedMotion()) return;
@@ -1935,7 +1950,13 @@ export const CompanionStream = memo(function CompanionStream({
             : change === "typing"
               ? inner.querySelector(".companion-reply-status")
               : null;
-      tailMotion.move(inner, distance, inserted instanceof HTMLElement ? inserted : null, listRef.current);
+      tailMotion.move(
+        inner,
+        distance,
+        inserted instanceof HTMLElement ? inserted : null,
+        listRef.current,
+        change === "resize",
+      );
     },
     [hasNewer, scrollAnchorSeq, tabHidden, tailMotion],
   );
@@ -2636,6 +2657,8 @@ export const CompanionStream = memo(function CompanionStream({
             <div
               ref={listRef}
               style={{
+                // Keep row offsets relative to the list even when it translates.
+                position: "relative",
                 minHeight: mountedTail ? undefined : totalVirtualSize,
                 paddingTop: Math.max(0, before),
                 paddingBottom: after,
