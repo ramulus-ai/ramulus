@@ -591,7 +591,13 @@ it("copies the visible reply without its quote header or unresolved web citation
   const { row, copy } = await messageActions("companion", {
     text: "> [reply:previous|You] Earlier question\n\nAnswer.\uE200cite\uE202turn0search2\uE201",
   });
-  fireEvent.contextMenu(row.querySelector(".companion-msg-bubble")!);
+  const rightClick = new PointerEvent("contextmenu", {
+    pointerType: "mouse",
+    button: 2,
+    bubbles: true,
+    cancelable: true,
+  });
+  expect(fireEvent(row.querySelector(".companion-msg-bubble")!, rightClick)).toBe(false);
   fireEvent.click(await screen.findByRole("menuitem", { name: "Copy" }));
   expect(copy).toHaveBeenCalledWith("Answer.");
 });
