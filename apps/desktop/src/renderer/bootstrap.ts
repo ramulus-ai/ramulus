@@ -584,10 +584,23 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     },
   };
 
+  let localLive = false;
+  async function recoverMissingBindings() {
+    // The local stream may open before the startup read reports that the Host was unavailable.
+    // Join that read first so a healthy startup only fetches the registry once.
+    await refreshing?.catch(() => {});
+    if (localLive && !connections) await refreshBindingsInBackground();
+  }
+
   const grantChecks = new Set<string>();
-  const unsubscribeGrantChecks = store.subscribeTree?.(() => {
+  const unsubscribeHostChecks = store.subscribeTree?.(() => {
     for (const source of store.getState().hostSources ?? []) {
-      if (source.local) continue;
+      if (source.local) {
+        const wasLive = localLive;
+        localLive = source.connection === "live";
+        if (localLive && !wasLive && !connections) void recoverMissingBindings();
+        continue;
+      }
       const key = source.key;
       if (source.connection !== "live") {
         grantChecks.delete(key);
@@ -737,7 +750,8 @@ export function startDesktopWorkbench({ root, bridge, connection, savedBindings 
     "pagehide",
     () => {
       activityConnection.dispose();
-      unsubscribeGrantChecks?.();
+      localLive = false;
+      unsubscribeHostChecks?.();
       unsubDeepLink?.();
       unsubOpenFile?.();
       menuActions.dispose?.();

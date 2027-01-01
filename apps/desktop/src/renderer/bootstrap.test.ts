@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { createHostDirectoryStore, saveStoredCloudSession } from "@ramulus/client";
+import { type ConnectionStatus, createHostDirectoryStore, saveStoredCloudSession } from "@ramulus/client";
 import {
   type CloudHostDirectoryEntry,
   HostAccessRoutes,
@@ -30,14 +30,23 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-function boot() {
-  const connection = { baseUrl: "http://127.0.0.1:4317", token: "synthetic-local" };
+const connection = { baseUrl: "http://127.0.0.1:4317", token: "synthetic-local" };
+const unavailable = { ...connection, token: null };
+type GetHost = DesktopBootstrapArgs["bridge"]["host"];
+
+function boot(host: GetHost = async () => connection) {
   const replaceBindings = vi.fn(async (_rows: HostConnections["hosts"]) => {});
+  let localConnection: ConnectionStatus = "connecting";
+  const listeners = new Set<() => void>();
   vi.mocked(createHostDirectoryStore).mockImplementationOnce(
     (_client, _route, options) =>
       ({
         start: vi.fn(),
-        getState: () => ({}),
+        getState: () => ({ hostSources: [{ local: true, connection: localConnection }] }),
+        subscribeTree(listener: () => void) {
+          listeners.add(listener);
+          return () => listeners.delete(listener);
+        },
         directory: {
           replaceBindings,
           add: (binding: RemoteHostBinding, enabled: boolean) =>
@@ -46,7 +55,7 @@ function boot() {
       }) as unknown as ReturnType<typeof createHostDirectoryStore>,
   );
   const bridge: Partial<DesktopBootstrapArgs["bridge"]> = {
-    host: async () => connection,
+    host,
     onWindowFullscreenChanged: () => () => {},
     getWindowFullscreen: async () => false,
   };
@@ -58,12 +67,59 @@ function boot() {
     storageError: null,
   });
   return {
+    initialBindings: vi.mocked(mountWorkbench).mock.calls.at(-1)![1].initialHostBindings!,
+    publishLocal(status: ConnectionStatus) {
+      localConnection = status;
+      for (const listener of listeners) listener();
+    },
     remoteHosts: vi.mocked(mountWorkbench).mock.calls.at(-1)![1].platform!.remoteHosts!,
     connect: vi.mocked(mountWorkbench).mock.calls.at(-1)![1].platform!.remoteHosts!.pairCloudHost!,
     reconcile: vi.mocked(createHostDirectoryStore).mock.calls.at(-1)![2]!.reconcileCloudClaims!,
     replaceBindings,
   };
 }
+
+function mockRegistry() {
+  const read = vi.fn(async () => Response.json({ revision: 1, desktopImported: true, hosts: [], reviews: [] }));
+  vi.stubGlobal("fetch", read);
+  return read;
+}
+
+it("loads saved Hosts when the local Host becomes live after an unavailable startup", async () => {
+  const read = mockRegistry();
+  const app = boot(vi.fn<GetHost>().mockResolvedValueOnce(unavailable).mockResolvedValue(connection));
+  await app.initialBindings;
+  app.publishLocal("reconnecting");
+  expect(read).not.toHaveBeenCalled();
+  app.publishLocal("live");
+  app.publishLocal("live");
+  await vi.waitFor(() => expect(app.replaceBindings).toHaveBeenCalledExactlyOnceWith([]));
+  expect(read).toHaveBeenCalledOnce();
+});
+
+it.each([true, false])("settles an overlapping startup read before retrying (available: %s)", async (available) => {
+  const read = mockRegistry();
+  const host = vi
+    .fn<GetHost>()
+    .mockResolvedValueOnce(available ? connection : unavailable)
+    .mockResolvedValue(connection);
+  const app = boot(host);
+  app.publishLocal("live");
+  app.publishLocal("live");
+  await app.initialBindings;
+  await vi.waitFor(() => expect(app.replaceBindings).toHaveBeenCalledExactlyOnceWith([]));
+  expect(read).toHaveBeenCalledOnce();
+  expect(host).toHaveBeenCalledTimes(available ? 1 : 2);
+});
+
+it("does not start a recovery read after the window closes", async () => {
+  const read = mockRegistry();
+  const app = boot(vi.fn<GetHost>().mockResolvedValueOnce(unavailable).mockResolvedValue(connection));
+  app.publishLocal("live");
+  window.dispatchEvent(new Event("pagehide"));
+  await app.initialBindings;
+  expect(read).not.toHaveBeenCalled();
+});
 
 it("never applies a stale resume or discard to a replacement review after refreshing the registry", async () => {
   const hostId = "remote";
