@@ -314,12 +314,7 @@ export function FileTreePanel({
         refreshDisabled={refreshDisabled}
         onRefresh={handleManualRefresh}
         meta={
-          !workspace ? (
-            <>
-              {visibleTreeCount > 0 && <span className="ftoolbar-sep" aria-hidden="true" />}
-              <span className="ftoolbar-count">{t("team.read")}</span>
-            </>
-          ) : dirtyPaths && dirtyPaths.size > 0 ? (
+          dirtyPaths && dirtyPaths.size > 0 ? (
             <span className="f-unsaved-pill" title={t("files.unsavedCount", { n: dirtyPaths.size })}>
               <span className="f-dirty-dot" aria-hidden="true" />
               <span>{t("files.unsavedCount", { n: dirtyPaths.size })}</span>

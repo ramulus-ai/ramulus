@@ -2837,7 +2837,7 @@ const RightHead = memo(function RightHead({
             tab={x}
             pressed={x.id === tab}
             buttonRef={setItemRef(x.id)}
-            onClick={() => api.setRtab(x.id, { reveal: !onPin })}
+            onClick={() => !right.only && api.setRtab(x.id, { reveal: !onPin })}
           />
         ))}
       </div>
@@ -2866,6 +2866,8 @@ function RightTabButton({
 }) {
   const t = useT();
   const count = dest.right?.useCount?.(tab.id) ?? 0;
+  const only = dest.right?.only;
+  const reason = only && only.id !== tab.id ? t(only.reason) : undefined;
   return (
     <button
       ref={buttonRef}
@@ -2874,11 +2876,12 @@ function RightTabButton({
       data-act="rtab"
       data-has-count={count > 0 ? "true" : undefined}
       aria-pressed={pressed}
-      data-tip={count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title)}
+      disabled={!!reason}
+      data-tip={reason ?? (count && dest.id === "companion" ? `${t(tab.title)} · ${count}` : t(tab.title))}
       aria-label={t(tab.title)}
-      aria-description={count && dest.id === "companion" ? String(count) : undefined}
-      onPointerEnter={() => tab.preload?.()}
-      onFocus={() => tab.preload?.()}
+      aria-description={reason ?? (count && dest.id === "companion" ? String(count) : undefined)}
+      onPointerEnter={() => !reason && tab.preload?.()}
+      onFocus={() => !reason && tab.preload?.()}
       onClick={onClick}
     >
       <Icon name={tab.icon} cls="sm" />

@@ -36,6 +36,29 @@ function activity(thread: TeamThread, view: TeamSnapshot): Pick<ConversationSumm
   return { state: running ? "running" : last === "failed" || last === "unknown" ? last : "done", attention: null };
 }
 
+export function teamConversation(
+  source: TeamSource,
+  view: TeamSnapshot,
+  ws: TeamSnapshot["workspaces"][number],
+  thread: TeamThread,
+  author: string,
+  fallbackTitle: string,
+): SharedConversation {
+  const first = thread.turns[0]?.text;
+  return {
+    id: teamTab(source.id, ws.id, thread.threadId),
+    title: first ? titleFromText(first) : fallbackTitle,
+    workspace: ws.id,
+    workspaceName: ws.name,
+    source,
+    author,
+    authorId: thread.createdByMemberId,
+    createdAt: thread.createdAt,
+    updatedAt: thread.turns.at(-1)?.at ?? thread.createdAt,
+    ...activity(thread, view),
+  };
+}
+
 // Project only authorized list metadata. Never put a team identifier into the
 // personal workspace index, Agent prefetch queue or persisted Agent ordering.
 export function useTeamNavigation(query = "", enabled = true) {
@@ -63,18 +86,7 @@ export function useTeamNavigation(query = "", enabled = true) {
             const first = thread.turns[0]?.text;
             const author = members.get(thread.createdByMemberId) ?? t("team.former");
             if (!all && !first?.toLowerCase().includes(query) && !author.toLowerCase().includes(query)) continue;
-            const row = {
-              id: teamTab(id, ws.id, thread.threadId),
-              title: first ? titleFromText(first) : t("team.thread"),
-              workspace: ws.id,
-              workspaceName: ws.name,
-              source,
-              author,
-              authorId: thread.createdByMemberId,
-              createdAt: thread.createdAt,
-              updatedAt: thread.turns.at(-1)?.at ?? thread.createdAt,
-              ...activity(thread, view),
-            };
+            const row = teamConversation(source, view, ws, thread, author, t("team.thread"));
             rows.push(row);
             conversations.push(row);
           }
@@ -133,7 +145,10 @@ export function teamWorkspaceActions(api: ShellApi, source: TeamSource, workspac
   return { open, create, menu };
 }
 
-export function teamConversationMenu(api: ShellApi, row: SharedConversation): MenuItem[] {
+export function teamConversationMenu(
+  api: ShellApi,
+  row: Pick<SharedConversation, "id" | "source" | "workspace">,
+): MenuItem[] {
   const beside = openBesideMenuItem(api, row.id);
   const { create } = teamWorkspaceActions(api, row.source, row.workspace);
   return [
@@ -144,8 +159,7 @@ export function teamConversationMenu(api: ShellApi, row: SharedConversation): Me
   ];
 }
 
-export function teamProjectActions(api: ShellApi, project: SharedProject) {
-  const { source } = project;
+export function teamProjectActions(api: ShellApi, source: TeamSource) {
   const spaces = source.session?.view.workspaces ?? [];
   const open = () => openTeamHost(api, source);
   const menu = (): MenuItem[] => [

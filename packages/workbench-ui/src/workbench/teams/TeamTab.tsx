@@ -6,21 +6,26 @@ import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { useLocale, useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
-import { Markdown } from "../../markdown.tsx";
-import { useShell } from "../../shell/context.ts";
+import { useShell, useTabHidden } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
+import { PermissionButton, ProfileButton } from "../ComposerButtons.tsx";
 import { ComposerDock, ComposerSurface, useComposerSurface } from "../ComposerSurface.tsx";
+import { useComposerPicker, useComposerTriggerState } from "../ComposerTriggerPop.tsx";
 import { canExpandDraft } from "../composer-keys.ts";
 import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
 import type { ComposerEditorHandle } from "../LazyComposerEditor.tsx";
 import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../message-draft.ts";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
 import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "../ThreadStage.tsx";
+import { UserMessageContent } from "../UserMessageContent.tsx";
+import { useFileTriggers } from "../use-composer-triggers.ts";
 import { useThreadSearch } from "../use-thread-search.ts";
 import { useTeamAttribution, useTeamMessages } from "./attribution.tsx";
 import { errorText } from "./error.ts";
+import { useTeamMentions } from "./files.ts";
+import { teamProjectActions } from "./navigation.ts";
 import {
   type Draft,
   defaultTab,
@@ -251,7 +256,7 @@ function TeamSessionView({
     canWrite && (!item || thread) && !unknown ? (
       <DraftCommands
         target={tabKey}
-        drafts={drafts}
+        session={session}
         onChange={(text) => change({ text })}
         editorRef={editorRef}
         historyPrompts={historyPrompts}
@@ -336,7 +341,7 @@ function TeamSessionView({
 // Keep the mutable draft subscription below the transcript, including in split panes.
 function DraftCommands({
   target,
-  drafts,
+  session,
   onChange,
   editorRef,
   historyPrompts,
@@ -348,7 +353,7 @@ function DraftCommands({
   submit,
 }: {
   target: string;
-  drafts: TeamSession["drafts"];
+  session: TeamSession;
   onChange: (text: string) => void;
   editorRef: React.RefObject<ComposerEditorHandle | null>;
   historyPrompts: readonly string[] | undefined;
@@ -361,7 +366,9 @@ function DraftCommands({
 }) {
   const t = useT(),
     api = useShell();
-  const draft = useStore(drafts, (s) => s[target] ?? empty);
+  const source = useTeamSource(target);
+  const hidden = useTabHidden();
+  const draft = useStore(session.drafts, (s) => s[target] ?? empty);
   const { item, workspace } = teamTarget(target);
   const start = !item;
   const surface = useComposerSurface({ editorRef, fold: !start, getText: () => draft.text });
@@ -380,11 +387,32 @@ function DraftCommands({
   useEffect(() => {
     if (!draft.text) setPreviewMode(false);
   }, [draft.text, setPreviewMode]);
+  const state = useComposerTriggerState();
+  const { trigger, setTrigger, dismissedTriggerRef } = state;
+  const search = useTeamMentions(target, session, !hidden && trigger?.kind === "@", !offline);
+  const candidates = useFileTriggers(trigger, t, search.files);
+  const picker = useComposerPicker(state, surface, {
+    ...candidates,
+    tabs: ["@"],
+    headingLabel: t("composer.mentionFiles"),
+    disabled,
+    filesLoaded: search.files !== null || !!search.error,
+    fileSearchError: search.error,
+    fileSearchLive: !offline,
+    onRetryFiles: search.retry,
+    virtualKb: surface.isVirtualKb,
+    onSelect: (candidate) => {
+      if (!trigger || disabled || candidate.kind !== "file") return;
+      // team.v1 carries plain text. Never attach a personal file or an entity token.
+      editorRef.current?.insertText(`${candidate.token} `, { from: trigger.from, to: trigger.to });
+      setTrigger(null);
+    },
+  });
   const audience = {
     id: "audience",
     label: t("team.sharedShort"),
     detail: t("team.history"),
-    icon: "user" as const,
+    icon: "lock" as const,
     run: () => api.overlays.toast(t("team.history")),
   };
   return (
@@ -397,21 +425,56 @@ function DraftCommands({
       hasText={!!text}
       banner={tooLong || !!draft.error}
       canExpand={canExpandDraft(draft.text)}
+      afterInput={picker.popup}
       input={{
-        historyPrompts,
+        ...picker.input,
+        historyPrompts: trigger ? undefined : historyPrompts,
         previewMode,
         setPreviewMode,
-        preview: <Markdown inert text={draft.text} cls="prose-u" />,
+        preview: previewMode && <UserMessageContent inert text={draft.text.trim()} foldable={false} />,
         value: draft.text,
-        placeholder: t("team.new"),
-        ariaLabel: t("team.new"),
+        placeholder: surface.placeholder({ running: queued, start: start ? t("team.new") : undefined }),
+        ariaLabel: t("composer.input"),
         disabled,
         onChange,
         onSend: send,
       }}
       toolbar={{
         onFind: start ? undefined : onFind,
-        action: audience,
+        insert: [
+          {
+            id: "at",
+            label: t("composer.mentionFiles"),
+            icon: "at",
+            kbd: surface.isVirtualKb ? undefined : "@",
+            disabled: disabled || previewMode,
+            run: () => {
+              dismissedTriggerRef.current = null;
+              editorRef.current?.triggerSymbol("@");
+            },
+          },
+          audience,
+        ],
+        controls: (
+          <>
+            {picker.mention}
+            <PermissionButton data-tip={audience.detail} aria-label={audience.detail} onClick={audience.run}>
+              <Icon name={audience.icon} />
+            </PermissionButton>
+          </>
+        ),
+        executor: source && (
+          <ProfileButton
+            label={source.host.name}
+            data-tip={t("project.openWorkspace")}
+            aria-label={`${source.team} · ${source.host.name} · ${t("project.openWorkspace")}`}
+            onClick={(event) =>
+              api.overlays.menu(event.currentTarget, teamProjectActions(api, source).menu(), { align: "end" })
+            }
+          >
+            <Icon name="server" cls="sm" />
+          </ProfileButton>
+        ),
         submit: {
           sending: !!draft.busy,
           mode: queued ? "queue" : undefined,

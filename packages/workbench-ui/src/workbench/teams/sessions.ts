@@ -1,8 +1,8 @@
-import { createTeamConnection, HostRequestError, type TeamConnection } from "@ramulus/client";
+import { createResourceCache, createTeamConnection, HostRequestError, type TeamConnection } from "@ramulus/client";
 import type { TeamHostEntry, TeamSnapshot, TeamThread } from "@ramulus/core";
 import { useEffect } from "react";
 import { useStore } from "zustand";
-import { createStore, type StoreApi } from "zustand/vanilla";
+import { createStore } from "zustand/vanilla";
 import type { ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
@@ -28,12 +28,18 @@ export type Draft = {
   error?: unknown;
   unknown?: { id: string; sent: string | undefined; withdrawn?: string | undefined };
 };
-export type TeamSession = {
+// Keep private paths, directory listings and drafts alive only for the current grant.
+export function createTeamViewState() {
+  return {
+    resources: createResourceCache({ maxEntries: 128, defaultStaleTimeMs: 10_000 }),
+    paths: new Map<string, string>(),
+    drafts: createStore<Record<string, Draft>>(() => ({})),
+  };
+}
+
+export type TeamSession = ReturnType<typeof createTeamViewState> & {
   connection: TeamConnection;
   view: TeamSnapshot;
-  // Neither file paths nor unsent text belong in personal layout or draft persistence.
-  paths: Map<string, string>;
-  drafts: StoreApi<Record<string, Draft>>;
 };
 export type TeamSource = {
   id: string;
@@ -116,8 +122,7 @@ export function createTeamDirectory(connect = createTeamConnection) {
             : {
                 connection,
                 view,
-                paths: new Map<string, string>(),
-                drafts: createStore<Record<string, Draft>>(() => ({})),
+                ...createTeamViewState(),
               };
           return { ...row, connecting: false, offline: false, session };
         });

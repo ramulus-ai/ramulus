@@ -94,7 +94,7 @@ export function MobileWorktrees({
     const spaces = flat ? project.spaces.filter((ws) => !ws.rows.length) : project.spaces;
     if (flat && project.rows.length && !spaces.length) continue;
     const { source, key, name, access } = project;
-    const { menu, open } = teamProjectActions(api, project);
+    const { menu, open } = teamProjectActions(api, project.source);
     branches.push({
       key,
       name,

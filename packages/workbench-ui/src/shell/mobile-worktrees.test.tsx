@@ -2,12 +2,11 @@ import { createHostStore, type TeamConnection } from "@ramulus/client";
 import type { TeamHostEntry } from "@ramulus/core";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createStore } from "zustand/vanilla";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import * as uiStore from "../state/ui-store.ts";
 import { Workbench } from "../Workbench.tsx";
-import { type Draft, teamDirectoryFor } from "../workbench/teams/sessions.ts";
+import { createTeamViewState, teamDirectoryFor } from "../workbench/teams/sessions.ts";
 import * as mobileShell from "./lazy-mobile-shell.tsx";
 
 const original = [window.innerWidth, window.innerHeight] as const;
@@ -82,8 +81,7 @@ describe("phone Workbench presentation", () => {
           team: "Design",
           host: { name: "Studio", hostId: "studio" } as TeamHostEntry,
           session: {
-            paths: new Map(),
-            drafts: createStore<Record<string, Draft>>(() => ({})),
+            ...createTeamViewState(),
             connection: { files: vi.fn(async () => ({ text: null, entries: [] })) } as unknown as TeamConnection,
             view: {
               protocol: "team.v1",
@@ -159,6 +157,17 @@ describe("phone Workbench presentation", () => {
       await waitFor(() => expect(el(workspace)).toBeTruthy());
       expect(el(thread)?.getAttribute("aria-current")).toBe("true");
       expect(el(workspace)?.closest(".sb-proj-group")?.querySelector(".sb-project-create")).toBeNull();
+      expect(el('[data-act="crumb-project"]')?.textContent).toContain("Design · Studio");
+      expect(el('[data-act="crumb-ws"]')?.textContent).toContain("Documents");
+      expect(el(".crumb .cur")?.textContent).toContain("Review notes");
+      act(() => ui.getState().set((s) => ({ right: true, rtab: { ...s.rtab, workbench: "changes" } })));
+      const tabs = '.rtab-track[data-inspector="workbench"]';
+      await waitFor(() => expect(el(tabs)).toBeTruthy());
+      expect(document.querySelectorAll(`${tabs} [data-act="rtab"]:disabled`)).toHaveLength(3);
+      expect(el(`${tabs} [aria-pressed="true"]`)?.textContent).toContain("文件");
+      expect(el(`${tabs} .num`)).toBeNull();
+      fireEvent.click(el(`${tabs} [aria-pressed="true"]`)!);
+      expect(ui.getState().rtab.workbench).toBe("changes");
       el(workspace)?.focus();
       fireEvent.keyDown(el(workspace)!, { key: "ArrowDown" });
       expect(document.activeElement).toBe(el(thread));

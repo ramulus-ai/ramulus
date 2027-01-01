@@ -4,16 +4,16 @@ import type { TeamHostEntry, TeamSnapshot } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
-import { createStore } from "zustand/vanilla";
 import { I18nProvider } from "../../i18n.tsx";
 import type { ShellApi } from "../../shell/api.ts";
 import { ShellContext } from "../../shell/context.ts";
+import { rtabOf } from "../../shell/InspectorTabs.tsx";
 import { primaryModifier } from "../../shell/navigation.test-support.ts";
 import { swipeStart } from "../../shell/swipe.ts";
 import { createUiStore, UiContext } from "../../state/ui-store.ts";
 import { workbenchDest } from "../index.tsx";
 import { WorkbenchRight } from "../Right.tsx";
-import { type Draft, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
+import { createTeamViewState, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
 import { TeamTab } from "./TeamTab.tsx";
 
 function writeDraft(editor: HTMLElement, text: string) {
@@ -111,8 +111,7 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
   const session = {
     view,
     connection,
-    paths: new Map<string, string>(),
-    drafts: createStore<Record<string, Draft>>(() => ({})),
+    ...createTeamViewState(),
   };
   directory.store.setState(
     [
@@ -407,8 +406,10 @@ it("keeps the same inspector and files tab when the grant limits the available p
   const dest = workbenchDest();
   const scoped = dest.rightForTab?.(active);
   expect(scoped?.Render).toBe(dest.right?.Render);
-  expect(scoped?.tabs).toEqual([dest.right?.tabs.find((tab) => tab.id === "files")]);
-  expect(scoped?.useCount).toBeUndefined();
+  expect(scoped?.tabs).toBe(dest.right?.tabs);
+  expect(scoped?.only?.id).toBe("files");
+  expect(rtabOf({ ...dest, right: scoped! }, "changes")).toBe("files");
+  expect(rtabOf(dest, "changes")).toBe("changes");
 });
 
 it("shares the editor menu and send shortcut without offering personal tools", () => {
@@ -418,7 +419,13 @@ it("shares the editor menu and send shortcut without offering personal tools", (
   fireEvent.click(document.querySelector<HTMLButtonElement>(".cbar [data-composer-add]")!);
   const menu = popover.mock.calls[0]?.[1](() => {});
   expect(menu.props.attachments).toEqual([]);
-  expect(menu.props.insert.map((item: { id: string }) => item.id)).toEqual(["expand", "code", "find", "audience"]);
+  expect(menu.props.insert.map((item: { id: string }) => item.id)).toEqual([
+    "expand",
+    "code",
+    "find",
+    "at",
+    "audience",
+  ]);
   expect(menu.props.tools).toBeUndefined();
   const editor = screen.getByRole("textbox");
   writeDraft(editor, "Next");
@@ -426,6 +433,46 @@ it("shares the editor menu and send shortcut without offering personal tools", (
   expect(queue.getAttribute("data-kbd")).toBe("↵");
   expect(queue.closest(".composer")).toBe(editor.closest(".composer"));
   expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("offers loaded workspace files through the same picker without a second directory read", async () => {
+  const { api, connection, go, session } = renderWorkspace("one", "collaborate");
+  const files = vi.mocked(connection.files);
+  files
+    .mockResolvedValueOnce({ text: null, entries: [{ name: "docs", directory: true }] })
+    .mockResolvedValueOnce({ text: null, entries: [{ name: "review notes.md", directory: false }] });
+  expect(files).not.toHaveBeenCalled();
+  go(active, true);
+  fireEvent.click(await screen.findByRole("treeitem", { name: "docs" }));
+  await screen.findByRole("treeitem", { name: "review notes.md" });
+  const bar = document.querySelector(".composer .cbar")!;
+  expect(bar.querySelector(".chip.prof")?.textContent).toContain("Studio");
+  expect(bar.querySelector(".perm-chip")).toBeTruthy();
+  fireEvent.click(bar.querySelector("[data-composer-mention]")!);
+  const list = await screen.findByRole("listbox");
+  const option = within(list).getByRole("option");
+  expect(option.textContent).toContain("review notes.md");
+  fireEvent.click(option);
+  expect(session.drafts.getState()[active]?.text.trim()).toBe('@"docs/review notes.md"');
+  expect(files).toHaveBeenCalledTimes(2);
+  expect(api.ui.getState().drafts[active]).toBeUndefined();
+  expect(session.paths.size).toBe(0);
+  expect(connection.command).not.toHaveBeenCalled();
+  go(teamTab("id", "design"));
+  fireEvent.click(document.querySelector("[data-composer-mention]")!);
+  await waitFor(() => expect(screen.getByRole("option").textContent).toContain("notes.md"));
+  expect(screen.getByRole("option").textContent).not.toContain("review");
+  expect(files).toHaveBeenLastCalledWith("design", "", expect.anything());
+});
+
+it("loads only the granted root on demand and retries a failed mention read", async () => {
+  const { connection } = renderWorkspace("one", "collaborate");
+  vi.mocked(connection.files).mockRejectedValueOnce(new Error());
+  fireEvent.click(document.querySelector("[data-composer-mention]")!);
+  fireEvent.click(await screen.findByRole("button", { name: "Retry" }));
+  expect((await screen.findByRole("option")).textContent).toContain("notes.md");
+  expect(connection.files).toHaveBeenCalledTimes(2);
+  expect(connection.files).toHaveBeenLastCalledWith("w", "", expect.anything());
 });
 
 it("cancels stale listings and keeps expanded paths out of personal workspace state", async () => {
@@ -457,8 +504,7 @@ it("cancels stale listings and keeps expanded paths out of personal workspace st
           session: {
             connection,
             view: { ...session.view, sharingRevision: session.view.sharingRevision + 1 },
-            paths: new Map<string, string>(),
-            drafts: createStore<Record<string, Draft>>(() => ({})),
+            ...createTeamViewState(),
           },
         })),
       true,

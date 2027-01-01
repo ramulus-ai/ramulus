@@ -2473,7 +2473,7 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
     <FlipList orderKey={sharedProjects.map((project) => project.key).join("|")}>
       {sharedProjects.map((project) => {
         const { key, source, name, access, spaces, rows } = project;
-        const { open, menu, create } = teamProjectActions(api, project);
+        const { open, menu, create } = teamProjectActions(api, source);
         const expanded = !!source.session && isOpen(key);
         const mark = <HostMark host={source.host} size="md" />;
         return (
@@ -2491,7 +2491,9 @@ const WorkspaceTree = memo(function WorkspaceTree({ agents }: { agents: readonly
                 onToggle={source.session ? () => toggle(key) : open}
                 branchActive={reveal.has(key)}
                 id={mark}
-                meta={access}
+                meta={
+                  source.session && !source.offline && !source.connecting ? rows.length.toLocaleString(locale) : access
+                }
                 menu={menu}
                 preview={() => ({
                   icon: mark,

@@ -33,7 +33,7 @@ import { primaryChord } from "../state/shortcuts.ts";
 import { type UiState, useShortcutChord, useUi } from "../state/ui-store.ts";
 import { workbenchView } from "../state/workbench-view.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
-import { ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
+import { EntityAvatar, ProjectAvatar, WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { trackMotionVisibility } from "../ui/motion-visibility.ts";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
@@ -64,7 +64,7 @@ import {
   wtDiffKey,
   wtDiffTarget,
 } from "./keys.ts";
-import { useAgentLabel } from "./labels.ts";
+import { attentionKey, stateKey, useAgentLabel } from "./labels.ts";
 import {
   BrowserView,
   ChangesPanel,
@@ -99,14 +99,17 @@ import {
 } from "./model/runtime-sessions.ts";
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
+import { teamConversation, teamConversationMenu, teamProjectActions } from "./teams/navigation.ts";
 import {
   canStartThread,
   newTeamTab,
   teamDirectoryFor,
   teamHostMenu,
+  teamTab,
   teamTarget,
   useTeamSource,
 } from "./teams/sessions.ts";
+import { CreatorMark, HostMark } from "./teams/TeamMarks.tsx";
 
 function seedFor(host: HostState, ws: string | null): string[] {
   if (!ws) return [];
@@ -316,18 +319,33 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
       const session = team?.session;
       const ws = session?.view.workspaces.find((w) => w.id === workspace);
       const thread = ws && session?.view.threads.find((th) => th.workspaceId === ws.id && th.threadId === item);
+      const row =
+        team && session && ws && thread
+          ? teamConversation(
+              team,
+              session.view,
+              ws,
+              thread,
+              session.view.members.find((m) => m.memberId === thread.createdByMemberId)?.name ?? t("team.former"),
+              t("team.thread"),
+            )
+          : undefined;
       const title = file
         ? session?.paths.get(key)?.split("/").at(-1)
-        : thread?.turns[0]?.text
-          ? titleFromText(thread.turns[0].text)
-          : ws && !item
-            ? session?.view.level === "read"
-              ? ws.name
-              : t("team.thread")
-            : team?.host.name;
+        : (row?.title ??
+          (ws && !item ? (session?.view.level === "read" ? ws.name : t("team.thread")) : team?.host.name));
       return {
         title: title || t(file ? "right.files" : "team.title"),
-        icon: file ? "file" : "agent",
+        mark:
+          file && title ? (
+            <span className="fmark" aria-hidden="true">
+              <FileIcon name={title} />
+            </span>
+          ) : row ? (
+            <CreatorMark row={row} state={t(row.attention ? attentionKey(row.attention) : stateKey(row.state))} />
+          ) : (
+            <Icon name={file ? "file" : "agent"} cls="sm" />
+          ),
         badge:
           teamContext === "host" && title !== team?.host.name
             ? team?.host.name
@@ -346,7 +364,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         ]
           .filter(Boolean)
           .join(" · "),
-        menu: (shell) => teamHostMenu(shell, team),
+        menu: (shell) => (row ? teamConversationMenu(shell, row) : teamHostMenu(shell, team)),
         tip: [team?.team, team?.host.name, ws?.name, title].filter(Boolean).join(" · "),
       };
     }
@@ -762,7 +780,10 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
   const info = useWorkbenchTabInfo(tabKey ?? "");
   const tabWsId = useTabWorkspaceId(tabKey);
   const uiWs = useUi((s) => s.ws);
-  const wsId = tabWsId ?? uiWs;
+  const team = useTeamSource(tabKey);
+  const shared = tabKey?.startsWith("team:");
+  const space = shared ? team?.session?.view.workspaces.find((w) => w.id === teamTarget(tabKey).workspace) : undefined;
+  const wsId = shared ? undefined : (tabWsId ?? uiWs);
   const ws = useHostTree((s) => s.workspaces.find((w) => w.id === wsId));
   const workspaces = useHostTree((s) => s.workspaces);
   const project = useHostTree((s) => s.projects.find((p) => p.id === ws?.projectId));
@@ -772,7 +793,6 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
     tabKey && keyType(tabKey) === "project" ? s.projects.find((p) => p.id === keyArg(tabKey)) : undefined,
   );
   if (!tabKey) return null;
-  if (keyType(tabKey) === "team") return <TeamCrumb tabKey={tabKey} />;
   if (keyType(tabKey) === "project") {
     return (
       <span className="cur crumb-cur-with-av" title={info.title}>
@@ -781,7 +801,7 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
       </span>
     );
   }
-  if (!ws) {
+  if (!ws && (!team || !space)) {
     return (
       <span className="cur" title={info.title}>
         {info.title}
@@ -789,48 +809,55 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
     );
   }
   const personalName = labels.personal(project, wsSource);
-  const wsName = labels.workspace(ws);
-  const crumb = resolveWorkbenchCrumb(
-    project && personalName ? { ...project, name: personalName } : project,
-    wsName === ws.name ? ws : { ...ws, name: wsName },
-    workspaces,
-  );
-  const wsPathTip = formatWorkspacePath(ws.path) || ws.path;
-  const hideDupWsAvatar = crumb.duplicateWorkspaceAvatar && !crumb.foldBranchIntoWorkspace;
+  const wsName = ws ? labels.workspace(ws) : space?.name;
+  const crumb = ws
+    ? resolveWorkbenchCrumb(
+        project && personalName ? { ...project, name: personalName } : project,
+        { ...ws, name: wsName ?? ws.name },
+        workspaces,
+      )
+    : undefined;
+  const projectNode = team ? teamTab(team.id) : project && `p:${project.id}`;
+  const workspaceNode = team && space ? teamTab(team.id, space.id) : `w:${ws?.id}`;
+  const hideDupWsAvatar = crumb?.duplicateWorkspaceAvatar && !crumb.foldBranchIntoWorkspace;
   const revealWs = () => {
-    if (tier !== "mobile" && workbenchView(api.ui.getState()) === "threads" && project) {
-      api.ui.getState().set((s) => ({
-        ...(tier === "medium-sheet"
-          ? { sheet: true, rightSheet: false }
-          : { left: true, dockPriority: "left" as const }),
-        open: { ...s.open, [`threads:p:${project.id}`]: true },
-      }));
-      requestAnimationFrame(() =>
-        document.querySelector<HTMLElement>(`.sbb .row[data-node="p:${CSS.escape(project.id)}"]`)?.focus(),
-      );
-      return;
-    }
+    const threads = tier !== "mobile" && workbenchView(api.ui.getState()) === "threads" && projectNode;
+    const view = threads ? "threads" : "workbench";
+    const node = threads || workspaceNode;
     api.ui.getState().set((s) => ({
-      left: true,
-      sheet: true,
-      open: { ...s.open, [`workbench:w:${ws.id}`]: true, ...(project ? { [`workbench:p:${project.id}`]: true } : {}) },
+      ...(tier === "medium-sheet" || tier === "mobile"
+        ? { sheet: true, rightSheet: false }
+        : { left: true, dockPriority: "left" as const }),
+      open: { ...s.open, [`${view}:${node}`]: true, ...(projectNode ? { [`${view}:${projectNode}`]: true } : {}) },
     }));
-    requestAnimationFrame(() => document.querySelector<HTMLElement>(`.sbb .row[data-node="w:${ws.id}"]`)?.focus());
+    requestAnimationFrame(() =>
+      document.querySelector<HTMLElement>(`.sbb .row[data-node="${CSS.escape(node)}"]`)?.focus(),
+    );
   };
+  const projectName = team ? [team.team, team.host.name].join(" · ") : (personalName ?? project?.name);
   return (
     <>
-      {crumb.showProject && project ? (
+      {team || (crumb?.showProject && project) ? (
         <>
           <button
             type="button"
             className="crumb-btn crumb-with-av"
             data-act="crumb-project"
-            data-personal-host={personalName && ws.role === "home" ? "true" : undefined}
-            data-tip={t("project.detail")}
-            onClick={() => api.openTab(`project:${project.id}`, { dest: "workbench", beside: true })}
+            data-personal-host={personalName && ws?.role === "home" ? "true" : undefined}
+            data-tip={team ? t("project.openWorkspace") : t("project.detail")}
+            aria-haspopup={team ? "menu" : undefined}
+            onClick={(event) => {
+              if (team)
+                api.overlays.menu(event.currentTarget, teamProjectActions(api, team).menu(), { align: "start" });
+              else if (project) api.openTab(`project:${project.id}`, { dest: "workbench", beside: true });
+            }}
           >
-            <ProjectAvatar project={project} workspaces={workspaces} size="xs" />
-            <span className="crumb-label">{personalName ?? project.name}</span>
+            {team ? (
+              <HostMark host={team.host} size="xs" />
+            ) : (
+              project && <ProjectAvatar project={project} workspaces={workspaces} size="xs" />
+            )}
+            <span className="crumb-label">{projectName}</span>
           </button>
           <span className="sep" data-sep="project" aria-hidden="true">
             <Icon name="chev" />
@@ -839,21 +866,34 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
       ) : null}
       <button
         type="button"
-        className={`crumb-btn crumb-with-av${hideDupWsAvatar ? " is-dup-av" : ""}${crumb.foldBranchIntoWorkspace ? " is-branch-ws" : ""}`}
+        className={`crumb-btn crumb-with-av${hideDupWsAvatar ? " is-dup-av" : ""}${crumb?.foldBranchIntoWorkspace ? " is-branch-ws" : ""}`}
         data-act="crumb-ws"
-        data-tip={wsPathTip}
+        data-tip={ws ? formatWorkspacePath(ws.path) || ws.path : space?.name}
         onClick={revealWs}
       >
-        {crumb.foldBranchIntoWorkspace ? (
+        {crumb?.foldBranchIntoWorkspace ? (
           <Icon name="branch" cls="crumb-wt-ic" />
-        ) : crumb.preferProjectAvatarWhenCollapsed && project ? (
+        ) : crumb?.preferProjectAvatarWhenCollapsed && project ? (
           <ProjectAvatar project={project} workspaces={workspaces} size="xs" />
-        ) : (
+        ) : ws ? (
           <WorkspaceAvatar workspace={ws} size="xs" className={hideDupWsAvatar ? "crumb-av-dup" : ""} />
+        ) : (
+          <EntityAvatar name={space?.name ?? ""} seed={workspaceNode} size="xs" />
         )}
         <span className="crumb-label">{wsName}</span>
       </button>
-      {crumb.showBranchPill && ws.branch ? (
+      {team?.session ? (
+        <button
+          type="button"
+          className="br br-btn"
+          aria-haspopup="menu"
+          data-tip={t("team.history")}
+          onClick={(e) => api.overlays.menu(e.currentTarget, teamHostMenu(api, team), { align: "start" })}
+        >
+          <Icon name={team.session.view.level === "collaborate" ? "pen" : "read"} />
+          <span className="br-name">{t(`team.${team.session.view.level}`)}</span>
+        </button>
+      ) : crumb?.showBranchPill && ws?.branch ? (
         <button
           type="button"
           className="br br-btn"
@@ -914,22 +954,6 @@ function Crumb({ tabKey }: { tabKey: string | null }) {
         {info.title}
       </span>
     </>
-  );
-}
-
-function TeamCrumb({ tabKey }: { tabKey: string }) {
-  const t = useT();
-  const source = useTeamSource(tabKey);
-  const { workspace } = teamTarget(tabKey);
-  const name = source?.session?.view.workspaces.find((w) => w.id === workspace)?.name;
-  return (
-    <span className="cur crumb-cur-with-av" title={source?.host.origin}>
-      <Icon name="server" cls="sm" />
-      <span className="crumb-label">
-        {[source?.team ?? t("team.title"), source?.host.name, name].filter(Boolean).join(" / ")}
-      </span>
-      {source?.session ? <span className="tag">{t(`team.${source.session.view.level}`)}</span> : null}
-    </span>
   );
 }
 
@@ -1079,43 +1103,59 @@ function TopActions({ tabKey }: { tabKey: string | null }) {
   const api = useShell();
   const t = useT();
   const archiveKbd = useShortcutChord("archive-agent");
+  const team = useTeamSource(tabKey);
+  const { workspace, item, file } = teamTarget(tabKey);
   const agent = useStableAgent(tabKey && keyType(tabKey) === "agent" ? keyArg(tabKey) : undefined);
   const archiveWhy = useHostTree((s) => (agent ? archiveBlockReason(t, agent, s) : false));
   const archiveWillStop = useHostTree((s) => (agent && !agent.archived ? agentArchiveHasActiveWork(agent, s) : false));
   if (tabKey && keyType(tabKey) === "term") return <TerminalTopActions localId={keyArg(tabKey)} />;
   if (tabKey && keyType(tabKey) === "browser") return <BrowserTopActions sessionId={keyArg(tabKey)} />;
   if (tabKey && keyType(tabKey) === "computer") return <ComputerInlineTopActions sessionId={keyArg(tabKey)} />;
-  if (!agent) return null;
-  const archiveLabel = agent.archived ? t("agent.restore") : t("agent.archive");
+  const row =
+    team &&
+    tabKey &&
+    item &&
+    !file &&
+    team.session?.view.threads.find((thread) => thread.workspaceId === workspace && thread.threadId === item)
+      ? { source: team, id: tabKey, workspace }
+      : null;
+  if (!agent && !row) return null;
+  const archiveLabel = agent?.archived ? t("agent.restore") : t("agent.archive");
   const archiveTip =
     archiveWhy || (archiveWillStop ? `${archiveLabel} · ${t("agent.archiveSubActive")}` : archiveLabel);
   return (
     <>
-      <button
-        type="button"
-        className="ibtn"
-        data-act="agent-archive"
-        aria-label={archiveLabel}
-        data-tip={archiveTip}
-        data-kbd={agent.archived || archiveWhy ? undefined : archiveKbd}
-        aria-disabled={archiveWhy ? true : undefined}
-        onClick={() => {
-          triggerHaptic(api.platform, api.ui, agent.archived ? "light" : "warning");
-          void toggleArchive(api, agent);
-        }}
-      >
-        <Icon name={agent.archived ? "reset" : "archive"} cls="sm" />
-      </button>
+      {agent && (
+        <button
+          type="button"
+          className="ibtn"
+          data-act="agent-archive"
+          aria-label={archiveLabel}
+          data-tip={archiveTip}
+          data-kbd={agent.archived || archiveWhy ? undefined : archiveKbd}
+          aria-disabled={archiveWhy ? true : undefined}
+          onClick={() => {
+            triggerHaptic(api.platform, api.ui, agent.archived ? "light" : "warning");
+            void toggleArchive(api, agent);
+          }}
+        >
+          <Icon name={agent.archived ? "reset" : "archive"} cls="sm" />
+        </button>
+      )}
       <button
         type="button"
         className="ibtn"
         aria-label={t("agent.actions")}
         aria-haspopup="menu"
         onClick={(e) =>
-          api.overlays.menu(e.currentTarget, agentMenuItems(api, agent, { surface: "topbar" }), {
-            align: "end",
-            toggle: true,
-          })
+          api.overlays.menu(
+            e.currentTarget,
+            agent ? agentMenuItems(api, agent, { surface: "topbar" }) : row ? teamConversationMenu(api, row) : [],
+            {
+              align: "end",
+              toggle: true,
+            },
+          )
         }
       >
         <Icon name="more" cls="sm" />
@@ -1144,9 +1184,10 @@ function HeaderAction() {
 }
 
 function useCount(tab: string): number {
-  const enabled = tab === "changes" || tab === "sessions";
+  const counted = tab === "changes" || tab === "sessions";
   const api = useShell();
-  const focusedTabKey = useUi((s) => (enabled && s.dest === "workbench" ? activeKey(api.group(s)) : null));
+  const focusedTabKey = useUi((s) => (counted && s.dest === "workbench" ? activeKey(api.group(s)) : null));
+  const enabled = counted && !focusedTabKey?.startsWith("team:");
   const workspaceId = useWorkbenchInspectorWorkspace(focusedTabKey, enabled).ws?.id;
   return useHostTree((s) => {
     if (!enabled) return 0;
@@ -1305,8 +1346,7 @@ const inspector: RightDef = {
   Render: WorkbenchRight,
   useCount,
 };
-// Only the list of available panels changes. Keep the renderer and file tab identity.
-const filesOnly: RightDef = { tabs: inspector.tabs.filter((tab) => tab.id === "files"), Render: inspector.Render };
+const filesOnly: RightDef = { ...inspector, only: { id: "files", reason: "team.filesOnly" } };
 export function workbenchDest(): DestDef {
   return {
     id: "workbench",

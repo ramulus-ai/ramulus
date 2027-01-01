@@ -10,6 +10,7 @@ import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import type { ResolvedPermission } from "../state/permissions.ts";
 import { usePickerCursor } from "../ui/use-picker-cursor.ts";
 import { WizardOptionCard, WizardOptionGroup } from "../ui/Wizard.tsx";
+import { PermissionButton } from "./ComposerButtons.tsx";
 import { type ComposerGates, PERMISSION_MODES, permissionDescription } from "./model/composer.ts";
 
 export const PERM_ICON: Record<PermissionMode, IconName> = {
@@ -116,10 +117,9 @@ export function PermChip(p: PermChipProps) {
   latestRef.current = p;
 
   return (
-    <button
+    <PermissionButton
       ref={p.btnRef}
-      type="button"
-      className={`chip icon perm-chip${p.perm === "full" ? " perm-full" : ""}`}
+      elevated={p.perm === "full"}
       data-perm={p.perm}
       data-tone={PERM_TONE[p.perm]}
       data-busy={p.busy ? "true" : undefined}
@@ -139,7 +139,7 @@ export function PermChip(p: PermChipProps) {
       }}
     >
       <Icon name={PERM_ICON[p.perm]} />
-    </button>
+    </PermissionButton>
   );
 }
 

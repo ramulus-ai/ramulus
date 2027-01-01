@@ -1,8 +1,22 @@
-import type { ComponentPropsWithoutRef, ReactNode } from "react";
+import type { ComponentPropsWithoutRef, ComponentPropsWithRef, ReactNode } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 
 type ButtonProps = Omit<ComponentPropsWithoutRef<"button">, "children" | "className" | "type">;
+
+type ChipProps = ComponentPropsWithRef<"button">;
+export function PermissionButton({ elevated, ...props }: ChipProps & { elevated?: boolean }) {
+  return <button type="button" className={`chip icon perm-chip${elevated ? " perm-full" : ""}`} {...props} />;
+}
+export function ProfileButton({ label, children, className = "chip prof", ...props }: ChipProps & { label: string }) {
+  return (
+    <button type="button" className={className} aria-haspopup="menu" {...props}>
+      {children}
+      <span className="lbl-opt">{label}</span>
+      <Icon name="down" cls="xs" />
+    </button>
+  );
+}
 
 type QueueMode = "queue" | "steer";
 

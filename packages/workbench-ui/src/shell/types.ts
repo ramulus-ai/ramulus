@@ -60,6 +60,8 @@ export interface TabsDef {
 
 export interface RightDef {
   tabs: { id: string; icon: IconName; title: MessageKey; preload?: () => void }[];
+  /** Restrict selection without replacing the panel strip or losing the last unrestricted tab. */
+  only?: { id: string; reason: MessageKey };
   Render: ComponentType<{ tab: string; activeKey: string | null; seat: Seats["right"]; visible?: boolean }>;
   useCount?: (tab: string) => number;
 }

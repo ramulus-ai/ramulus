@@ -21,6 +21,7 @@ import { resolvePreferredModelConfig } from "../state/composer-memory.ts";
 import { rawExecutorKey } from "../state/permissions.ts";
 import type { Overlays, PopOptions } from "../ui/overlays.tsx";
 import { usePickerCursor } from "../ui/use-picker-cursor.ts";
+import { ProfileButton } from "./ComposerButtons.tsx";
 import { effectivePermission, executorChoices, type Gate } from "./model/composer.ts";
 import {
   describeExecutor,
@@ -244,13 +245,12 @@ export function ExecChip(p: ExecChipProps) {
   const labelText = busy && p.busyLabel ? p.busyLabel : name;
 
   return (
-    <button
+    <ProfileButton
       ref={p.buttonRef}
       id={p.id}
-      type="button"
-      className={p.className ?? "chip prof"}
+      className={p.className}
+      label={labelText}
       disabled={p.disabled || busy}
-      aria-haspopup="menu"
       aria-busy={busy || undefined}
       data-locked={fixed ? "true" : undefined}
       data-switching={busy ? "true" : undefined}
@@ -295,9 +295,7 @@ export function ExecChip(p: ExecChipProps) {
       ) : (
         <ExecMark executor={p.execId ?? ""} icon={p.exec?.manifest?.icon ?? p.exec?.manifest?.registryId ?? null} />
       )}
-      <span className="lbl-opt">{labelText}</span>
-      <Icon name="down" cls="xs" />
-    </button>
+    </ProfileButton>
   );
 }
 

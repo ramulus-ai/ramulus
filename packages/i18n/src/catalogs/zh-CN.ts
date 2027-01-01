@@ -75,6 +75,7 @@ export const zhCN = {
   "team.keyNote": "仅连接可信服务。账号密钥只在登录期间保留。",
   "team.login": "登录",
   "team.signout": "退出登录",
+  "team.filesOnly": "共享工作区仅提供文件面板。",
   "team.filterFiles": "筛选当前文件列表",
   "team.forget": "从本机移除",
   "team.forgetBody": "将清除这个团队在本机保存的设备密钥和连接。重新登录后可以再次登记。",

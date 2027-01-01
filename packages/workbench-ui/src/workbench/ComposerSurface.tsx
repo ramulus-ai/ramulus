@@ -31,6 +31,7 @@ export function useComposerSurface({
   editorRef: RefObject<ComposerEditorHandle | null>;
   getText: () => string;
 }) {
+  const t = useT();
   const [editorExpanded, setEditorExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   useEffect(() => {
@@ -97,6 +98,12 @@ export function useComposerSurface({
     isTabletWeb,
     enterKeyHint,
     sendKey,
+    placeholder: ({ blocked, running, start }: { blocked?: boolean; running: boolean; start?: string | undefined }) =>
+      blocked
+        ? t("composer.ph.blocked")
+        : running
+          ? t(compact && !expanded ? "composer.ph.runningCompact" : "composer.ph.running")
+          : (start ?? t("composer.ph.reply")),
   };
 }
 type Surface = ReturnType<typeof useComposerSurface>;
@@ -156,7 +163,7 @@ export function ComposerSurface({
     input: InputOptions;
     toolbar: Omit<ComponentPropsWithoutRef<typeof ComposerToolbar>, "mobile" | "children" | "controls" | "leading"> & {
       controls?: ReactNode;
-      action?: AttachMenuAction;
+      insert?: readonly AttachMenuAction[];
       before?: (stop: ReactNode) => ReactNode;
       extra?: ReactNode;
       pending?: ReactNode;
@@ -196,7 +203,7 @@ export function ComposerSurface({
   const api = useShell();
   const t = useT();
   const mobile = useFormTier() === "mobile";
-  const { before, onFind, attachments, action, extra, pending, commandButton, submit, stop, ...bar } = toolbar;
+  const { before, onFind, attachments, insert, extra, pending, commandButton, submit, stop, ...bar } = toolbar;
   const stopLabel = t(stop?.stopping ? "composer.stopping" : "composer.stop");
   const stopButton = stop ? (
     <StopButton
@@ -309,7 +316,7 @@ export function ComposerSurface({
                       run: () => editorRef.current?.format("fence"),
                     },
                     ...(onFind ? [{ id: "find", label: t("chat.find"), icon: "search" as const, run: onFind }] : []),
-                    ...(action ? [action] : []),
+                    ...(insert ?? []),
                   ],
                 });
               }}
@@ -318,18 +325,6 @@ export function ComposerSurface({
           controls={
             <>
               {bar.controls}
-              {action && (
-                <button
-                  type="button"
-                  className="chip"
-                  data-tip={action.detail}
-                  aria-label={action.detail ?? action.label}
-                  onClick={action.run}
-                >
-                  <Icon name={action.icon} cls="xs" />
-                  <span className="ell">{action.label}</span>
-                </button>
-              )}
               {expand}
             </>
           }

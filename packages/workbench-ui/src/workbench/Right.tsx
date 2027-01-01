@@ -101,7 +101,7 @@ import { PERM_ICON } from "./PermPicker.tsx";
 import { fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { SessionSkills } from "./SessionSkills.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
-import { teamFiles } from "./teams/files.ts";
+import { useTeamFiles } from "./teams/files.ts";
 import { teamTab, teamTarget, useTeamSource } from "./teams/sessions.ts";
 
 const MAX_PENDING_FILE_PATHS = 256;
@@ -151,11 +151,7 @@ export const WorkbenchRight = memo(function WorkbenchRight(props: InspectorProps
   const source = useTeamSource(activeKey);
   const { id, workspace } = teamTarget(activeKey);
   const session = source?.session;
-  const { paths, connection } = session ?? {};
-  const access = useMemo(
-    () => (connection && paths ? teamFiles(id, workspace, connection, paths) : undefined),
-    [id, workspace, connection, paths],
-  );
+  const access = useTeamFiles(id, workspace, session);
   const t = useT();
   if (!activeKey?.startsWith("team:")) return <WorkspaceControls {...props} />;
   const space = session?.view.workspaces.find((ws) => ws.id === workspace);
@@ -170,6 +166,12 @@ export const WorkbenchRight = memo(function WorkbenchRight(props: InspectorProps
       visible={visible}
       name={space.name}
       description={`${source.team} / ${source.host.name}`}
+      badges={
+        <span className="ref">
+          <Icon name="read" cls="xs" />
+          {t("team.read")}
+        </span>
+      }
       files={{
         wsId: scope,
         access,
@@ -714,7 +716,7 @@ type WorkspaceFilesProps = FilePanelBase & {
   onSendToChat?: ((entry: FileEntry) => void) | undefined;
 };
 type RestrictedFilesProps = FilePanelBase & {
-  access: ReturnType<typeof teamFiles>;
+  access: NonNullable<ReturnType<typeof useTeamFiles>>;
   live: boolean;
 };
 
@@ -730,8 +732,8 @@ function ReadOnlyFiles(props: RestrictedFilesProps) {
   );
 }
 
-// One directory lifecycle for both sources. A restricted listing has no host
-// cache, change subscription, persisted expansion state or workspace index.
+// Each source owns its directory cache. A restricted listing has no personal
+// change subscription, persisted expansion state or workspace index.
 function useDirectoryTree(
   { wsId, visible, activeFilePath, overlay }: FilePanelBase,
   source: HostStore | RestrictedFilesProps["access"],
@@ -741,6 +743,7 @@ function useDirectoryTree(
 ) {
   const api = useShell();
   const t = useT();
+  const resources = source.resources;
   const host = "client" in source ? source : undefined;
   const access = "list" in source ? source : undefined;
   const isPanelActive = visible && !unavailable && live;
@@ -753,7 +756,7 @@ function useDirectoryTree(
   localRef.current = localOpen;
   const getOpen = useCallback(() => (access ? localRef.current : api.ui.getState().open), [access, api.ui]);
   const seedCachedDirs = useCallback((): Record<string, DirState> => {
-    if (unavailable || !host) return {};
+    if (unavailable || !resources) return {};
     const initial: Record<string, DirState> = {};
     const paths = new Set<string>([""]);
     const openState = getOpen();
@@ -763,11 +766,11 @@ function useDirectoryTree(
       if (isExpandedPath(path, openState, dirPrefix)) paths.add(path);
     }
     for (const dirPath of paths) {
-      const cached = host.resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`);
+      const cached = resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`);
       if (cached) initial[dirPath] = { status: "ready", entries: cached.data };
     }
     return initial;
-  }, [getOpen, dirPrefix, host, unavailable, wsId]);
+  }, [getOpen, dirPrefix, resources, unavailable, wsId]);
   const [dirs, setDirs] = useState<Record<string, DirState>>(() => seedCachedDirs());
   const [recheckingHost, setRecheckingHost] = useState(false);
   const pendingRefresh = useRef({ all: false, paths: new Set<string>() });
@@ -801,18 +804,18 @@ function useDirectoryTree(
 
   const ensureDirSub = useCallback(
     (path: string) => {
-      if (!host?.resources || subsRef.current.has(path)) return;
+      if (!resources || subsRef.current.has(path)) return;
       const key = `dir:${wsId}:${path}`;
-      const unsub = host.resources.subscribe(key, () => {
+      const unsub = resources.subscribe(key, () => {
         if (!mountedRef.current) return;
-        const entry = host.resources.peek<FileEntry[]>(key);
+        const entry = resources.peek<FileEntry[]>(key);
         if (!entry) return;
         // An invalidation alone is not a successful retry.
         if (!entry.stale) setDirs((prev) => applyListing(prev, path, entry.data));
       });
       subsRef.current.set(path, unsub);
     },
-    [host?.resources, wsId],
+    [resources, wsId],
   );
 
   const load = useCallback(
@@ -822,7 +825,7 @@ function useDirectoryTree(
       const controller = new AbortController();
       controllersRef.current.set(path, controller);
       const key = `dir:${wsId}:${path}`;
-      const cached = host?.resources?.peek<FileEntry[]>(key);
+      const cached = resources?.peek<FileEntry[]>(key);
       ensureDirSub(path);
 
       // True SWR: never overwrite already-loaded directory entries with a loading placeholder.
@@ -842,8 +845,8 @@ function useDirectoryTree(
         }
         return "list" in source ? source.list(path, signal) : source.client.listFiles(wsId, path, signal);
       };
-      const readPromise = host?.resources
-        ? host.resources.read(key, readDirectory, {
+      const readPromise = resources
+        ? resources.read(key, readDirectory, {
             tags: ["files", `files:${wsId}`],
             staleTimeMs: 10_000,
             force: !!opts?.force,
@@ -884,7 +887,7 @@ function useDirectoryTree(
         }
       });
     },
-    [getOpen, dirPrefix, ensureDirSub, access, host, source, t, wsId],
+    [getOpen, dirPrefix, ensureDirSub, access, resources, source, t, wsId],
   );
 
   const refreshLoadedDirs = useCallback(
@@ -1004,7 +1007,7 @@ function useDirectoryTree(
           (state?.status === "ready" && state.refreshError)
         ) {
           void load(path, { force: true });
-        } else if (state?.status !== "ready" || host?.resources?.peek<FileEntry[]>(`dir:${wsId}:${path}`)?.stale) {
+        } else if (state?.status !== "ready" || resources?.peek<FileEntry[]>(`dir:${wsId}:${path}`)?.stale) {
           void load(path);
         } else {
           ensureDirSub(path);
@@ -1017,7 +1020,7 @@ function useDirectoryTree(
     }
     const timer = setTimeout(runRevalidate, REVEAL_REVALIDATE_DELAY_MS);
     return () => clearTimeout(timer);
-  }, [getOpen, dirPrefix, ensureDirSub, flushPendingRefresh, host?.resources, isPanelActive, load, wsId]);
+  }, [getOpen, dirPrefix, ensureDirSub, flushPendingRefresh, resources, isPanelActive, load, wsId]);
 
   useEffect(() => {
     if (!host) return;
@@ -1117,12 +1120,12 @@ function useDirectoryTree(
         (revalidateStale &&
           listing.status === "ready" &&
           !isExpandedPath(dirPath, before, dirPrefix) &&
-          host?.resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`)?.stale)
+          resources?.peek<FileEntry[]>(`dir:${wsId}:${dirPath}`)?.stale)
       ) {
         void load(dirPath);
       }
     }
-  }, [access, dirPrefix, host?.resources, isPanelActive, load, open, wsId]);
+  }, [access, dirPrefix, resources, isPanelActive, load, open, wsId]);
 
   const fileTab = useCallback((path: string) => fileKey(wsId, path), [wsId]);
   const tabKey = access?.tabKey ?? fileTab;

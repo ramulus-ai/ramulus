@@ -100,7 +100,7 @@ import { formatContextTokens } from "./CarriedContextCard.tsx";
 import { type AttachMenuAction, type ComposerAttachMenuProps, composerControlVisible } from "./ComposerAttachMenu.tsx";
 
 import { ComposerSurface, useComposerSurface } from "./ComposerSurface.tsx";
-import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
+import { useComposerPicker, useComposerTriggerState } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
 import { canExpandDraft, composerSendChord } from "./composer-keys.ts";
 import { DraftMaterials, draftThumbnails } from "./DraftMaterials.tsx";
@@ -115,12 +115,7 @@ import {
 } from "./GoalDock.tsx";
 import { SnippetHoverPeek } from "./HoverPeeks.tsx";
 import { agentKey, contextKey, keyType, wsAndRest } from "./keys.ts";
-import type {
-  ComposerEditorHandle,
-  ComposerTrigger,
-  InlineTokenSpec,
-  LeadingCommandState,
-} from "./LazyComposerEditor.tsx";
+import type { ComposerEditorHandle, InlineTokenSpec, LeadingCommandState } from "./LazyComposerEditor.tsx";
 import { effortLabel, ModelChip, type ModelChipHandle } from "./ModelPicker.tsx";
 import {
   busySendMode,
@@ -597,7 +592,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const sendKeyPref = useUi((s) => s.prefs.sendKey);
   // Narrow to a primitive string of open file paths for the active workspace only while
   // visible and actively completing `@` mentions — zero group scans during tab switches or background ticks.
-  const [trigger, setTrigger] = useState<(ComposerTrigger & { sel: number }) | null>(null);
+  const triggerState = useComposerTriggerState();
+  const { trigger, setTrigger, dismissedTriggerRef } = triggerState;
   const trackOpenFiles = !hidden && trigger?.kind === "@";
   const selectOpenFilePaths = useMemo(() => {
     let previousGroups: UiState["groups"] | undefined;
@@ -723,10 +719,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const touchDropLabel = useTouchDragSession((drag) => (drag?.overComposerTarget === p.target ? drag.dropLabel : null));
   const dragDepthRef = useRef(0);
 
-  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mentionPopRef = useRef<HTMLDivElement>(null);
-  const mentionInteractingRef = useRef(false);
-  const dismissedTriggerRef = useRef<string | null>(null);
   const editorTokensRef = useRef<Mention[]>([]);
   const execChipRef = useRef<HTMLButtonElement>(null);
   const modelChipRef = useRef<ModelChipHandle>(null);
@@ -748,7 +740,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     switchingExecutorRef.current = false;
     setDragOverKind(null);
     dragDepthRef.current = 0;
-  }, [p.target, ui, setPreviewMode]);
+  }, [p.target, ui, setPreviewMode, setTrigger, dismissedTriggerRef]);
 
   useEffect(() => {
     if (controls.empty) {
@@ -770,7 +762,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     return () => {
       window.removeEventListener("dragend", clearDrag);
       window.removeEventListener("drop", clearDrag);
-      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
     };
   }, [hidden]);
 
@@ -890,24 +881,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     [p.target, ui],
   );
 
-  const { box, compact, expanded, isTabletWeb, recall } = surface;
+  const { box, isTabletWeb, recall } = surface;
   // biome-ignore lint/correctness/useExhaustiveDependencies: a pane can change targets without remounting the editor
   useEffect(() => {
     recall.current = null;
   }, [recall, p.target]);
-  // Dismiss @mention / /skill popup only when tapping outside both the popup and the composer.
-  useEffect(() => {
-    if (!trigger) return;
-    const onPointerDownOutside = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (mentionPopRef.current?.contains(target) || box.current?.contains(target)) return;
-      mentionInteractingRef.current = false;
-      setTrigger(null);
-    };
-    window.addEventListener("pointerdown", onPointerDownOutside, true);
-    return () => window.removeEventListener("pointerdown", onPointerDownOutside, true);
-  }, [trigger, box]);
 
   const how = busySendMode(busyPref, exec);
   const altHow = how === "steer" ? "queue" : gates.steer.enabled ? "steer" : null;
@@ -1350,9 +1328,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      // A hidden tab can blur after the visible-only drag effect has detached.
-      if (blurTimerRef.current !== null) clearTimeout(blurTimerRef.current);
-      blurTimerRef.current = null;
     };
   }, []);
   const rehydratingRef = useRef<Set<string>>(new Set());
@@ -2417,15 +2392,33 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     }
   };
 
-  const placeholder = hardBlocked
-    ? t("composer.ph.blocked")
-    : p.running || (isMobile && openingConversation && sending)
-      ? compact && !expanded
-        ? t("composer.ph.runningCompact")
-        : t("composer.ph.running")
-      : p.newDraft
-        ? t("composer.ph.new")
-        : t("composer.ph.reply");
+  const picker = useComposerPicker(triggerState, surface, {
+    disabled: hardBlocked,
+    onEditorFocus: p.onEditorFocus,
+    sections: triggerSections,
+    flat: filtered,
+    totalAvailable,
+    exec,
+    branchName: currentWsObj?.branch ?? null,
+    filesLoaded: files !== null,
+    fileSearchLive: fileSearch.live,
+    fileSearchError: fileSearch.error,
+    onRetryFiles: fileSearch.retry,
+    slashSyncing: slash.syncing,
+    slashProbeError: slash.probeError,
+    onRefreshSlash: slash.forceRefresh,
+    onOpenLibrary: () => {
+      setTrigger(null);
+      api.go("library");
+    },
+    virtualKb: isVirtualKb,
+    onSelect: pickCandidate,
+  });
+  const placeholder = surface.placeholder({
+    blocked: hardBlocked,
+    running: !!p.running || (isMobile && openingConversation && sending),
+    start: p.newDraft ? t("composer.ph.new") : undefined,
+  });
 
   // ── Drag-and-drop handlers (native OS files + Workbench file/diff/agent mention drops) ──
   const insertDroppedMention = useCallback(
@@ -3106,79 +3099,20 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         ariaLabel: t("composer.input"),
         disabled: hardBlocked,
         autoFocus: !!p.autoFocus && !isVirtualKb && !isTabletWeb,
-        triggerOpen: Boolean(trigger),
+        ...picker.input,
         onChange: (text, tokens) => {
           editorTokensRef.current = tokens;
           if (goalMode) setDraft(`${goalMode.invokeText} ${text}`, [goalMode, ...tokens]);
           else setDraft(text, tokens);
           if (submission.error && !submission.error.unknown) submission.setError(null);
         },
-        onTriggerChange: (next) => {
-          if (!next) {
-            dismissedTriggerRef.current = null;
-            setTrigger(null);
-            return;
-          }
-          const key = `${next.kind}:${next.from}:${next.to}:${next.query}`;
-          if (dismissedTriggerRef.current === key) return;
-          dismissedTriggerRef.current = null;
-          setTrigger((prev) => ({
-            ...next,
-            sel: prev && prev.kind === next.kind && prev.query === next.query ? prev.sel : 0,
-          }));
-        },
         onLeadingCommandChange: setLeadingCmd,
         onPasteFiles: ingestFiles,
         onPasteLongText: handlePasteLongText,
-        onFocus: () => {
-          if (blurTimerRef.current) {
-            clearTimeout(blurTimerRef.current);
-            blurTimerRef.current = null;
-          }
-          p.onEditorFocus?.();
-        },
-        onBlur: () => {
-          if (!mountedRef.current || hidden || mentionInteractingRef.current) return;
-          if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
-          blurTimerRef.current = setTimeout(() => {
-            blurTimerRef.current = null;
-            if (!mountedRef.current || mentionInteractingRef.current) return;
-            if (mentionPopRef.current?.contains(document.activeElement)) return;
-            setTrigger(null);
-          }, 150);
-        },
         onKeyDown: (e, shortcut) => {
           if (effortShortcut.handle(e, shortcut)) return true;
-          // Trigger popup navigation (clamped safely against async list shrinks + scrollIntoView)
-          if (trigger && filtered.length) {
-            const safeSel = Math.min(trigger.sel, filtered.length - 1);
-            if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-              if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
-              e.preventDefault();
-              const d = e.key === "ArrowDown" ? 1 : -1;
-              const nextSel = (safeSel + d + filtered.length) % filtered.length;
-              setTrigger({ ...trigger, sel: nextSel });
-              requestAnimationFrame(() => {
-                mentionPopRef.current
-                  ?.querySelectorAll<HTMLElement>('[role="option"]')
-                  [nextSel]?.scrollIntoView({ block: "nearest" });
-              });
-              return true;
-            }
-            if (e.key === "Enter" || (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
-              e.preventDefault();
-              const hit = filtered[safeSel];
-              if (hit) pickCandidate(hit);
-              return true;
-            }
-          }
-          if (e.key === "Escape" && trigger) {
-            e.preventDefault();
-            e.stopPropagation();
-            dismissedTriggerRef.current = `${trigger.kind}:${trigger.from}:${trigger.to}:${trigger.query}`;
-            setTrigger(null);
-            return true;
-          }
+          const handled = picker.input.onKeyDown(e);
+          if (handled !== undefined) return handled;
           if (goalMode && !trigger && (e.key === "Escape" || (e.key === "Backspace" && !editorText))) {
             e.preventDefault();
             exitGoal();
@@ -3187,56 +3121,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           return undefined;
         },
       }}
-      afterInput={
-        <>
-          {/* Unified Tier-4 glass trigger popover (@ files/agents/worktrees, / commands & skills, # git diffs) */}
-          {trigger ? (
-            <ComposerTriggerPop
-              popRef={mentionPopRef}
-              trigger={trigger}
-              sections={triggerSections}
-              flat={filtered}
-              totalAvailable={totalAvailable}
-              exec={exec}
-              branchName={currentWsObj?.branch ?? null}
-              filesLoaded={files !== null}
-              fileSearchLive={fileSearch.live}
-              fileSearchError={fileSearch.error}
-              onRetryFiles={fileSearch.retry}
-              slashSyncing={slash.syncing}
-              slashProbeError={slash.probeError}
-              onRefreshSlash={slash.forceRefresh}
-              onOpenLibrary={() => {
-                setTrigger(null);
-                api.go("library");
-              }}
-              virtualKb={isVirtualKb}
-              onSelect={pickCandidate}
-              onHoverIndex={(idx) => setTrigger((prev) => (prev ? { ...prev, sel: idx } : prev))}
-              onSwitchTrigger={(nextKind) => {
-                dismissedTriggerRef.current = null;
-                editorRef.current?.switchTrigger(nextKind, { from: trigger.from, to: trigger.to });
-              }}
-              onInteractStart={() => {
-                mentionInteractingRef.current = true;
-                if (blurTimerRef.current) {
-                  clearTimeout(blurTimerRef.current);
-                  blurTimerRef.current = null;
-                }
-              }}
-              onInteractEnd={() => {
-                mentionInteractingRef.current = false;
-              }}
-              onScrollKeepFocus={() => {
-                if (blurTimerRef.current) {
-                  clearTimeout(blurTimerRef.current);
-                  blurTimerRef.current = null;
-                }
-              }}
-            />
-          ) : null}
-        </>
-      }
+      afterInput={picker.popup}
       canExpand={controls.canExpand}
       toolbar={(() => {
         const goalModeNode = goalMode ? (
@@ -3253,46 +3138,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
             <Icon name="x" cls="xs" />
           </button>
         ) : null;
-        const mentionNode = (
-          <button
-            type="button"
-            className={`chip icon mention-toggle${trigger?.kind === "@" ? " on" : ""}`}
-            data-composer-mention=""
-            disabled={hardBlocked}
-            aria-label={t("composer.mentionBtn")}
-            aria-expanded={trigger?.kind === "@"}
-            aria-haspopup="listbox"
-            data-tip={t("composer.mentionBtnTip")}
-            data-kbd={isVirtualKb ? undefined : "@"}
-            onPointerDown={(e) => {
-              mentionInteractingRef.current = true;
-              if (e.pointerType === "mouse") e.preventDefault();
-              if (blurTimerRef.current) {
-                clearTimeout(blurTimerRef.current);
-                blurTimerRef.current = null;
-              }
-            }}
-            onPointerUp={() => {
-              mentionInteractingRef.current = false;
-            }}
-            onPointerCancel={() => {
-              mentionInteractingRef.current = false;
-            }}
-            onClick={() => {
-              mentionInteractingRef.current = false;
-              if (trigger?.kind === "@") {
-                dismissedTriggerRef.current = `${trigger.kind}:${trigger.from}:${trigger.to}:${trigger.query}`;
-                setTrigger(null);
-                editorRef.current?.focus();
-              } else {
-                dismissedTriggerRef.current = null;
-                editorRef.current?.triggerMention();
-              }
-            }}
-          >
-            <Icon name="at" />
-          </button>
-        );
         const permNode = (
           <PermChip
             btnRef={permBtnRef}
@@ -3456,7 +3301,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           onFind: p.onFind,
           controls: (
             <>
-              {mentionNode}
+              {picker.mention}
               {permNode}
               {goalModeNode}
               {orchNode}
@@ -3475,7 +3320,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
               {permNode}
               {orchNode}
               {isolatedNode}
-              {mentionNode}
+              {picker.mention}
               {contextRingNode}
             </>
           ),

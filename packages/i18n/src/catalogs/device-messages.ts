@@ -76,6 +76,7 @@ export const deviceMessages = {
   "team.keyNote": "Use a trusted service. The key stays in memory while signed in.",
   "team.login": "Sign in",
   "team.signout": "Sign out",
+  "team.filesOnly": "Only Files is available in shared workspaces.",
   "team.filterFiles": "Filter visible files",
   "team.forget": "Forget on this device",
   "team.forgetBody":

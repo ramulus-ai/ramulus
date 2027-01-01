@@ -3,11 +3,12 @@
 // and `#` (staged / unstaged Git diffs). Shared by Composer and DesignChatPane.
 
 import type { ExecutorInfo } from "@ramulus/core";
-import type { RefObject } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { AgentMark, ExecMark, FileIcon, Icon } from "../icons.tsx";
+import { useTabHidden } from "../shell/context.ts";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
-import type { ComposerTrigger, TriggerKind } from "./ComposerEditor.tsx";
+import type { ComposerEditorHandle, ComposerTrigger, TriggerKind } from "./ComposerEditor.tsx";
 import { InlineTokenIcon } from "./inline-token-icons.tsx";
 import { attentionKey, stateKey } from "./labels.ts";
 import { buildHighlightSpans, type TriggerCandidate, type TriggerSection } from "./use-composer-triggers.ts";
@@ -39,6 +40,179 @@ export interface ComposerTriggerPopProps {
   onInteractStart: () => void;
   onInteractEnd: () => void;
   onScrollKeepFocus: () => void;
+}
+
+// Keep popup selection and dismissal with the draft, independent of its data source.
+export function useComposerTriggerState() {
+  const [trigger, setTrigger] = useState<(ComposerTrigger & { sel: number }) | null>(null);
+  const dismissedTriggerRef = useRef<string | null>(null);
+  return { trigger, setTrigger, dismissedTriggerRef };
+}
+
+type PickerOptions = Omit<
+  ComposerTriggerPopProps,
+  "popRef" | "trigger" | "onHoverIndex" | "onSwitchTrigger" | "onInteractStart" | "onInteractEnd" | "onScrollKeepFocus"
+> & {
+  disabled: boolean;
+  onEditorFocus?: (() => void) | undefined;
+};
+
+export function useComposerPicker(
+  { trigger, setTrigger, dismissedTriggerRef }: ReturnType<typeof useComposerTriggerState>,
+  { box, editorRef }: { box: RefObject<HTMLElement | null>; editorRef: RefObject<ComposerEditorHandle | null> },
+  { disabled, onEditorFocus, ...options }: PickerOptions,
+) {
+  const t = useT();
+  const hidden = useTabHidden();
+  const { flat: filtered, onSelect: pickCandidate, virtualKb: isVirtualKb } = options;
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const mentionPopRef = useRef<HTMLDivElement>(null);
+  const mentionInteractingRef = useRef(false);
+  function cancelBlur() {
+    if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+    blurTimerRef.current = null;
+  }
+  function interact() {
+    mentionInteractingRef.current = true;
+    cancelBlur();
+  }
+  function release() {
+    mentionInteractingRef.current = false;
+  }
+  function dismiss() {
+    if (trigger) dismissedTriggerRef.current = `${trigger.kind}:${trigger.from}:${trigger.to}:${trigger.query}`;
+    setTrigger(null);
+  }
+  useEffect(() => {
+    if (hidden) return;
+    return () => {
+      mentionInteractingRef.current = false;
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = null;
+    };
+  }, [hidden]);
+  // Dismiss @mention / /skill popup only when tapping outside both the popup and the composer.
+  useEffect(() => {
+    if (!trigger) return;
+    const onPointerDownOutside = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (mentionPopRef.current?.contains(target) || box.current?.contains(target)) return;
+      mentionInteractingRef.current = false;
+      setTrigger(null);
+    };
+    window.addEventListener("pointerdown", onPointerDownOutside, true);
+    return () => window.removeEventListener("pointerdown", onPointerDownOutside, true);
+  }, [trigger, box, setTrigger]);
+  const input = {
+    triggerOpen: Boolean(trigger),
+    onTriggerChange: (next: ComposerTrigger | null) => {
+      if (!next || (options.tabs && !options.tabs.includes(next.kind))) {
+        dismissedTriggerRef.current = null;
+        setTrigger(null);
+        return;
+      }
+      const key = `${next.kind}:${next.from}:${next.to}:${next.query}`;
+      if (dismissedTriggerRef.current === key) return;
+      dismissedTriggerRef.current = null;
+      setTrigger((prev) => ({
+        ...next,
+        sel: prev && prev.kind === next.kind && prev.query === next.query ? prev.sel : 0,
+      }));
+    },
+    onFocus: () => {
+      cancelBlur();
+      onEditorFocus?.();
+    },
+    onBlur: () => {
+      if (hidden || mentionInteractingRef.current) return;
+      cancelBlur();
+      blurTimerRef.current = setTimeout(() => {
+        blurTimerRef.current = null;
+        if (!mentionInteractingRef.current && !mentionPopRef.current?.contains(document.activeElement))
+          setTrigger(null);
+      }, 150);
+    },
+    onKeyDown: (e: KeyboardEvent) => {
+      // Trigger popup navigation (clamped safely against async list shrinks + scrollIntoView)
+      if (trigger && filtered.length) {
+        const safeSel = Math.min(trigger.sel, filtered.length - 1);
+        if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+          if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
+          e.preventDefault();
+          const d = e.key === "ArrowDown" ? 1 : -1;
+          const nextSel = (safeSel + d + filtered.length) % filtered.length;
+          setTrigger({ ...trigger, sel: nextSel });
+          requestAnimationFrame(() => {
+            mentionPopRef.current
+              ?.querySelectorAll<HTMLElement>('[role="option"]')
+              [nextSel]?.scrollIntoView({ block: "nearest" });
+          });
+          return true;
+        }
+        if (e.key === "Enter" || (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
+          e.preventDefault();
+          const hit = filtered[safeSel];
+          if (hit) pickCandidate(hit);
+          return true;
+        }
+      }
+      if (e.key === "Escape" && trigger) {
+        e.preventDefault();
+        e.stopPropagation();
+        dismiss();
+        return true;
+      }
+      return undefined;
+    },
+  };
+  const popup = trigger ? (
+    <ComposerTriggerPop
+      {...options}
+      popRef={mentionPopRef}
+      trigger={trigger}
+      onHoverIndex={(idx) => setTrigger((prev) => (prev ? { ...prev, sel: idx } : prev))}
+      onSwitchTrigger={(nextKind) => {
+        dismissedTriggerRef.current = null;
+        editorRef.current?.switchTrigger(nextKind, { from: trigger.from, to: trigger.to });
+      }}
+      onInteractStart={interact}
+      onInteractEnd={release}
+      onScrollKeepFocus={cancelBlur}
+    />
+  ) : null;
+  const mention = (
+    <button
+      type="button"
+      className={`chip icon mention-toggle${trigger?.kind === "@" ? " on" : ""}`}
+      data-composer-mention=""
+      disabled={disabled}
+      aria-label={options.headingLabel ?? t("composer.mentionBtn")}
+      aria-expanded={trigger?.kind === "@"}
+      aria-haspopup="listbox"
+      data-tip={options.headingLabel ?? t("composer.mentionBtnTip")}
+      data-kbd={isVirtualKb ? undefined : "@"}
+      onPointerDown={(e) => {
+        interact();
+        if (e.pointerType === "mouse") e.preventDefault();
+      }}
+      onPointerUp={release}
+      onPointerCancel={release}
+      onClick={() => {
+        release();
+        if (trigger?.kind === "@") {
+          dismiss();
+          editorRef.current?.focus();
+        } else {
+          dismissedTriggerRef.current = null;
+          editorRef.current?.triggerMention();
+        }
+      }}
+    >
+      <Icon name="at" />
+    </button>
+  );
+  return { input, popup, mention };
 }
 
 function HighlightText({ text, query }: { text: string; query: string }) {
