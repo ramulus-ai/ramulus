@@ -2,6 +2,8 @@
 
 [English](README.md)
 
+`AgentContextView.skillActivity` 为可选字段。每条记录按技能、轮次和操作汇总，区分用户明确指定、成功读取指南和成功调用。没有记录不代表没有使用。
+
 [团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。
 
 可选的 `ExecutorInfo.accountLifecycle` 独立于 `accountRoutingVersion`，按操作声明能力。缺少标记时不提供对应操作。每次投递前都要比对所选主机、范围、身份和版本。子任务省略账号选择时可以继承父任务覆盖，显式 `null` 使用生效的默认规则。`inheritAuth` 保留启动选项，并向上查找认证规则。

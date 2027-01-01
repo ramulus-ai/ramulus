@@ -5871,7 +5871,19 @@ export function createApp(
     const id = c.req.param("id");
     const agent = repo.agent(id);
     if (!agent || !allowedWorkspace(c, host, agent.workspaceId)) return fail(c, 404, "not_found", "Agent not found");
-    return c.json(host.orchestration.agentContext(id));
+    return c.json(host.orchestration.agentContext(id, !agentPrincipalOf(c)));
+  });
+
+  app.get("/api/agents/:id/skills/:name", (c) => {
+    if (agentPrincipalOf(c))
+      return fail(c, 403, "agent_scope_forbidden", "Skill snapshots are reserved for client UIs");
+    const agent = repo.agent(c.req.param("id"));
+    if (!agent || !allowedWorkspace(c, host, agent.workspaceId)) return fail(c, 404, "not_found", "Agent not found");
+    const { adoption } = libraryAccountSnapshot(repo, agent);
+    const skill = adoption?.skills.find((entry) => entry.name === c.req.param("name"));
+    if (!skill) return fail(c, 404, "not_found", "Skill not found");
+    c.header("cache-control", "no-store");
+    return c.json({ text: skill.text });
   });
 
   app.get("/api/agents/:id/context-detail", (c) => {

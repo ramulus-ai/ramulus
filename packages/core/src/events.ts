@@ -889,6 +889,8 @@ export const Routes = {
     `/api/genui/${encodeURIComponent(genuiId)}/assets/${encodeURIComponent(assetKey)}/download-ticket`,
   githubAvatar: (owner: string) => `/api/avatars/github/${encodeURIComponent(owner)}`,
   agentContext: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/context`,
+  agentSkill: (agentId: string, name: string) =>
+    `/api/agents/${encodeURIComponent(agentId)}/skills/${encodeURIComponent(name)}`,
   agentContextDetail: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/context-detail`,
   agentWarm: (agentId: string) => `/api/agents/${encodeURIComponent(agentId)}/warm`,
   workspaceLocate: "/api/workspaces/locate", // ?path=

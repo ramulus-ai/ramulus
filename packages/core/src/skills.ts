@@ -199,6 +199,7 @@ export const AgentAdoptionSummary = z.object({
     z.object({
       name: PackageSlug,
       source: z.enum(["builtin", "library", "bundled"]),
+      description: z.string().optional(),
       version: z.string(),
       digest: ContentDigest,
       referenceCount: z.number().int().nonnegative(),

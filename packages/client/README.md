@@ -2,6 +2,8 @@
 
 [简体中文](README.zh-CN.md)
 
+The inspector reuses the session slash command catalog and invalidates the Agent context when Skill evidence arrives. The optional `agentSkill` read routes to the Agent’s own Host and fetches the adopted guide on demand.
+
 [Team preview](../../docs/en/architecture/team-protocol.md) · Cloud pairing and team connections share automatic route selection. `activeOrigin` reports the selected address. Team sessions use only operator-approved routes and the member’s device key. `createTeamServiceClient` accepts a static service key or an async credential provider. The client resolves the credential once per request for both authorization and device proof. Callers must bind the provider to its trusted issuer. `generateTeamDevice` and `createTeamConnection` provide direct Host sessions, scoped reads and receipt recovery.
 
 The Workbench uses `observeAssetCreation` to capture the local account scope before creating a Library entry, workspace or Companion. A matching accepted receipt supplies the new ID. The Host receives no cloud login details. Failed local attribution leaves the original receipt intact. The optional `HostState.libraryIndex` index follows the Library projection and its order so readers can filter IDs and revisions before accessing entries. This covers confirmed workspace registration, newly created batch entries, native imports, Skill installation and reviewed Library edits. During an interruption the client retains up to 64 original command references in memory for receipt recovery. Disposing the observer ends recovery.

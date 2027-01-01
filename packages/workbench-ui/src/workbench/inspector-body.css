@@ -1358,8 +1358,128 @@
     border-color var(--motion-feedback) var(--ease-standard);
 }
 
-.rb-wb .struct-adoption-card .struct-router-toggle.is-static {
-  cursor: default;
+.rb-wb .struct-adoption-card .struct-card-head > strong {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.session-skills,
+.session-skills .struct-router-list,
+.session-skill-history {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+
+.session-skills .struct-router-disclosure {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.session-skill-summary,
+.session-skill-event {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  padding-block: 2px 6px;
+  color: var(--secondary);
+  font-size: var(--text-caption);
+}
+
+.session-skill-summary strong,
+.session-skill-event strong {
+  color: var(--text);
+  font-weight: var(--weight-semibold);
+}
+
+.session-skill-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 8px;
+  min-height: 44px;
+  text-align: start;
+  color: var(--text);
+  background: var(--chrome-well-subtle);
+  border-radius: var(--radius-nav);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+.session-skill-label {
+  min-width: 0;
+  flex: 1;
+  display: grid;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.session-skill-name {
+  font-size: var(--text-caption);
+  font-weight: var(--weight-medium);
+}
+
+.session-skill-meta,
+.session-skill-row > .i,
+.session-skill-state {
+  color: var(--secondary);
+  font-size: var(--text-micro);
+}
+
+.session-skill-state {
+  max-width: 43%;
+  overflow-wrap: anywhere;
+  border-radius: var(--radius-pill);
+  padding: 3px 7px;
+  font-weight: var(--weight-medium);
+  background: var(--chrome-track);
+}
+
+.session-skill-state.is-used {
+  color: var(--status-accepted);
+  background: color-mix(in oklab, currentColor 9%, transparent);
+}
+
+.session-skill-detail {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.session-skill-detail > p {
+  margin: 0 0 12px;
+  color: var(--secondary);
+  line-height: 1.55;
+}
+
+.session-skill-guide {
+  max-height: 42dvh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 10px 0 0;
+  padding: 14px;
+  background: var(--control-fill);
+  border-radius: var(--radius-control);
+  font: var(--text-code) / 1.6 var(--font-mono);
+  user-select: text;
+}
+
+.session-skill-dialog .dlg-f {
+  flex-wrap: wrap;
+}
+
+.session-skill-event {
+  justify-content: space-between;
+}
+
+.session-skill-history {
+  max-height: 24dvh;
+  overflow: auto;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .session-skill-row:hover {
+    background: var(--chrome-well-hover);
+  }
 }
 
 .rb-wb .struct-adoption-card .struct-router-ic {
@@ -1382,7 +1502,7 @@
 }
 
 @media (hover: hover) and (pointer: fine) {
-  .rb-wb .struct-adoption-card .struct-router-toggle:not(.is-static):hover {
+  .rb-wb .struct-adoption-card .struct-router-toggle:hover {
     background: var(--chrome-well-hover);
     border-color: var(--chrome-border);
   }
@@ -1424,6 +1544,12 @@
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+@container struct (width < 360px) {
+  .rb-wb .struct-adoption-foot-lbl {
+    display: none;
+  }
 }
 
 .rb-wb .struct-adoption-foot-val {

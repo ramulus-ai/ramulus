@@ -111,6 +111,7 @@ import { collectAgentRuntimeSessions } from "./model/runtime-sessions.ts";
 import { useProjectWorktreeDiscovery, useWorktreeFamilyTelemetry } from "./model/worktree-telemetry.ts";
 import { PERM_ICON } from "./PermPicker.tsx";
 import { FileActions, fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
+import { SessionSkills } from "./SessionSkills.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
 import { captureClosingFolder, useFileTreeMotion } from "./use-file-tree-motion.ts";
 import { useSidebarScroll } from "./use-sidebar-scroll.ts";
@@ -1872,15 +1873,13 @@ const AgentStructure = memo(function AgentStructure({
     id ? s.agents.find((agent) => agent.id === id)?.lastContextUsage : undefined,
   );
   const liveUsage = useHostTree((s) => (id ? s.agents.find((agent) => agent.id === id)?.usage : undefined));
-  const [builtinsOpen, setBuiltinsOpen] = useState(false);
-  const [prevBuiltinsId, setPrevBuiltinsId] = useState(id);
-  if (prevBuiltinsId !== id) {
-    setPrevBuiltinsId(id);
-    if (builtinsOpen) setBuiltinsOpen(false);
-  }
   const ctxKey = id && host.client.agentContext ? `agentContext:${id}` : null;
   const ctxTags = useMemo(() => (id ? ["agentContext", `agent:${id}`] : undefined), [id]);
-  const { data: ctx } = useHostResource<AgentContextView>(
+  const {
+    data: ctx,
+    error: contextError,
+    refresh: reloadContext,
+  } = useHostResource<AgentContextView>(
     host,
     ctxKey,
     (signal) => {
@@ -2533,193 +2532,78 @@ const AgentStructure = memo(function AgentStructure({
         ) : null}
       </section>
 
-      {adoption
-        ? (() => {
-            const scenario = adoption.guidanceScenario ?? "default";
-            const customSkills = adoption.skills.filter((sk) => sk.source !== "builtin");
-            const builtinSkills = adoption.skills.filter((sk) => sk.source === "builtin");
-            const hasDetails =
-              Boolean(adoption.suite) ||
-              Boolean(adoption.profile) ||
-              customSkills.length > 0 ||
-              builtinSkills.length > 0;
-            const inspectSkill = (skillName: string) => {
-              const openInLib = () => {
-                api.ui.getState().set((s) => ({
-                  filter: { ...s.filter, "library:sec": "skills", "library:focusSkill": skillName },
-                }));
-                api.go("library");
-              };
-              if (!host.client.getSkill) {
-                openInLib();
-                return;
-              }
-              void host.client
-                .getSkill(skillName)
-                .then((pkg) => {
-                  api.overlays.dialog(
-                    (close) => (
-                      <div className="lib-sync-stack">
-                        <div className="lib-builtin-cli-strip">
-                          <span className="dim">{t("library.builtin.cliCommandLabel")}</span>
-                          <code className="mono">ramulus skills get {pkg.name}</code>
-                        </div>
-                        <pre className="lib-code-preview">{pkg.entryMarkdown}</pre>
-                        <div className="dlg-f">
-                          <button
-                            type="button"
-                            className="btn ghost"
-                            onClick={() => {
-                              close();
-                              openInLib();
-                            }}
-                          >
-                            <Icon name="sparkles" cls="xs" />
-                            <span>{t("right.openInLibrary")}</span>
-                          </button>
-                          <span className="sp" />
-                          <button type="button" className="btn primary" onClick={close}>
-                            {t("wizard.done")}
-                          </button>
-                        </div>
-                      </div>
-                    ),
-                    { title: pkg.name, sub: pkg.description, cls: "wide library-editor-dialog" },
-                  );
-                })
-                .catch(() => openInLib());
-            };
-            return (
-              <section className="struct-card struct-adoption-card" aria-label={t("right.adoption")}>
-                <div className="struct-card-head">
-                  <Icon name="sparkles" cls="xs" />
-                  <strong>{t("right.adoption")}</strong>
-                  <span
-                    className={`orch-pill ${scenario === "default" ? "is-muted" : "is-run"} struct-head-pill`}
-                    title={t("right.guidanceScenario")}
-                  >
-                    {t(`right.scenario.${scenario}`)}
-                  </span>
-                </div>
-                {!hasDetails ? (
-                  <p className="struct-muted">{t("right.adoptionEmpty")}</p>
-                ) : (
-                  <div className="struct-adoption-body">
-                    {adoption.suite || adoption.profile ? (
-                      <div className="struct-kv-list is-tight">
-                        {adoption.suite ? (
-                          <div className="struct-kv-row">
-                            <span className="struct-kv-lbl">{t("right.suite")}</span>
-                            <span className="orch-chip mono" title={`${adoption.suite.name} · ${adoption.suite.mode}`}>
-                              <span>
-                                {adoption.suite.name} · {adoption.suite.mode}
-                              </span>
-                            </span>
-                          </div>
-                        ) : null}
-                        {adoption.profile ? (
-                          <div className="struct-kv-row">
-                            <span className="struct-kv-lbl">{t("right.profile")}</span>
-                            <span
-                              className="orch-chip mono"
-                              title={`${adoption.profile.name}@${adoption.profile.version}`}
-                            >
-                              <span>
-                                {adoption.profile.name}@{adoption.profile.version}
-                              </span>
-                            </span>
-                          </div>
-                        ) : null}
-                      </div>
-                    ) : null}
-                    {customSkills.length > 0 ? (
-                      <div className="struct-skills">
-                        <div className="struct-subhead">
-                          <span>{t("right.skills")}</span>
-                          <span className="struct-count-pill num">{customSkills.length}</span>
-                        </div>
-                        <div className="struct-pill-wrap">
-                          {customSkills.map((sk) => (
-                            <button
-                              key={sk.name}
-                              type="button"
-                              className={`orch-chip orch-chip-btn mono${sk.source === "library" ? " is-lib" : ""}`}
-                              title={t("right.skillInspect", { name: sk.name })}
-                              onClick={() => inspectSkill(sk.name)}
-                            >
-                              {sk.name}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ) : null}
-                    {builtinSkills.length > 0 ? (
-                      <div className="struct-router-disclosure">
-                        <button
-                          type="button"
-                          className="struct-router-toggle"
-                          aria-expanded={builtinsOpen}
-                          title="ramulus-env"
-                          onClick={() => setBuiltinsOpen((prev) => !prev)}
-                        >
-                          <Icon name="sparkles" cls="xs struct-router-ic" />
-                          <span className="struct-router-label">{t("right.builtinSkills")}</span>
-                          <span className="struct-count-pill num">{builtinSkills.length}</span>
-                          <Icon name="chev" cls="xs struct-router-chev" />
-                        </button>
-                        <Collapsible open={builtinsOpen}>
-                          <div className="struct-pill-wrap struct-router-list">
-                            {builtinSkills.map((sk) => (
-                              <button
-                                key={sk.name}
-                                type="button"
-                                className="orch-chip orch-chip-btn mono"
-                                title={t("right.skillInspect", { name: sk.name })}
-                                onClick={() => inspectSkill(sk.name)}
-                              >
-                                {sk.name}
-                              </button>
-                            ))}
-                          </div>
-                        </Collapsible>
-                      </div>
-                    ) : (
-                      <div className="struct-router-disclosure">
-                        <div className="struct-router-toggle is-static" title="ramulus-env">
-                          <Icon name="puzzle" cls="xs struct-router-ic" />
-                          <span className="struct-router-label">{t("right.builtinSkills")}</span>
-                          <span className="struct-count-pill">{t("context.builtinOff")}</span>
-                        </div>
-                      </div>
-                    )}
+      {ctx ? (
+        <section className="struct-card struct-adoption-card" aria-label={t("right.adoption")}>
+          <div className="struct-card-head">
+            <Icon name="sparkles" cls="xs" />
+            <strong>{t("right.adoption")}</strong>
+            {adoption ? (
+              <span
+                className={`orch-pill ${adoption.guidanceScenario === "default" ? "is-muted" : "is-run"} struct-head-pill`}
+                title={t("right.guidanceScenario")}
+              >
+                {t(`right.scenario.${adoption.guidanceScenario ?? "default"}`)}
+              </span>
+            ) : null}
+          </div>
+          <div className="struct-adoption-body">
+            {adoption && (adoption.suite || adoption.profile) ? (
+              <div className="struct-kv-list is-tight">
+                {adoption.suite ? (
+                  <div className="struct-kv-row">
+                    <span className="struct-kv-lbl">{t("right.suite")}</span>
+                    <span className="orch-chip mono" title={`${adoption.suite.name} · ${adoption.suite.mode}`}>
+                      <span>
+                        {adoption.suite.name} · {adoption.suite.mode}
+                      </span>
+                    </span>
                   </div>
-                )}
-                <button
-                  type="button"
-                  className="struct-adoption-foot is-btn"
-                  title={`${t("context.inspectAction")} · ${t("right.guidanceTooltip", { n: adoption.l0Tokens })}`}
-                  aria-label={`${t("context.inspectAction")} · ${t("right.guidanceTokens", { n: adoption.l0Tokens })}`}
-                  onClick={() => {
-                    const agentPane = panes(api.group().root).find((p) => p.tabs[p.act] === agentKey(a.id))?.id;
-                    api.openTab(contextKey(a.id), {
-                      dest: "workbench",
-                      beside: agentPane ? { paneId: agentPane } : true,
-                    });
-                  }}
-                >
-                  <span className="struct-adoption-foot-lbl">{t("right.guidanceFootprint")}</span>
-                  <span className="struct-adoption-foot-val num">
-                    {t("right.guidanceTokens", { n: adoption.l0Tokens })}
-                  </span>
-                  <span className="struct-adoption-cta">
-                    <span>{t("context.inspectShort")}</span>
-                    <Icon name="chev" cls="xs struct-adoption-foot-chev" />
-                  </span>
-                </button>
-              </section>
-            );
-          })()
-        : null}
+                ) : null}
+                {adoption.profile ? (
+                  <div className="struct-kv-row">
+                    <span className="struct-kv-lbl">{t("right.profile")}</span>
+                    <span className="orch-chip mono" title={`${adoption.profile.name}@${adoption.profile.version}`}>
+                      <span>
+                        {adoption.profile.name}@{adoption.profile.version}
+                      </span>
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            ) : null}
+            <SessionSkills key={a.id} agent={a} context={ctx} visible={visible} />
+          </div>
+          {adoption ? (
+            <button
+              type="button"
+              className="struct-adoption-foot is-btn"
+              title={`${t("context.inspectAction")} · ${t("right.guidanceTooltip", { n: adoption.l0Tokens })}`}
+              aria-label={`${t("context.inspectAction")} · ${t("right.guidanceTokens", { n: adoption.l0Tokens })}`}
+              onClick={() => {
+                const agentPane = panes(api.group().root).find((p) => p.tabs[p.act] === agentKey(a.id))?.id;
+                api.openTab(contextKey(a.id), {
+                  dest: "workbench",
+                  beside: agentPane ? { paneId: agentPane } : true,
+                });
+              }}
+            >
+              <span className="struct-adoption-foot-lbl">{t("right.guidanceFootprint")}</span>
+              <span className="struct-adoption-foot-val num">
+                {t("right.guidanceTokens", { n: adoption.l0Tokens })}
+              </span>
+              <span className="struct-adoption-cta">
+                <span>{t("context.inspectShort")}</span>
+                <Icon name="chev" cls="xs struct-adoption-foot-chev" />
+              </span>
+            </button>
+          ) : null}
+        </section>
+      ) : null}
+      {contextError ? (
+        <button type="button" className="btn ghost" onClick={() => void reloadContext(true)}>
+          {t("right.adoption")} · {t("common.retry")}
+        </button>
+      ) : null}
     </div>
   );
 });

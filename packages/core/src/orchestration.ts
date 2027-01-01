@@ -5,6 +5,7 @@ import { AgentAccessSummary } from "./agent-access.ts";
 import { Mention } from "./agent-protocol.ts";
 import { RoutingSource } from "./library-ops.ts";
 import { ExecutorId, Id, PermissionMode } from "./model.ts";
+import { SkillActivity } from "./skill-activity.ts";
 import { AgentAdoptionSummary, DelegationScope, PackageSlug, SuiteOrchestrationSpec } from "./skills.ts";
 import { RoleArchetype } from "./skills-meta.ts";
 import {
@@ -492,6 +493,8 @@ export const AgentContextView = z.object({
   state: z.string(),
   attention: z.string().nullable(),
   adoption: AgentAdoptionSummary.nullable(),
+  /** Newest first. Omitted by older Hosts and outside the operator inspector. */
+  skillActivity: z.array(SkillActivity).optional(),
   access: AgentAccessSummary,
   assignment: Assignment.nullable(),
   latestReport: AgentReport.nullable(),
