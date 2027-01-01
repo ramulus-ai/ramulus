@@ -1,6 +1,6 @@
 import type { HostClient } from "@ramulus/client";
 import { type ExecutorInfo, executorCatalogNeedsRefresh } from "@ramulus/core";
-import { useEffect, useReducer, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { useOptionalHostStore, useOptionalHostTree } from "../host.tsx";
 import { type CatalogSelection, useAccountCatalog } from "./use-account-catalog.ts";
 import { useStreamHidden } from "./use-now.ts";
@@ -49,8 +49,12 @@ export function useExecutorInventory(enabled: boolean, executor?: string, hostKe
   }, [active, client, live, reuse]);
 }
 
-/** React to interest, not to every new object published by a probe. The SDK joins
- * concurrent reads and the Host bounds native retries across windows. */
+const FOREGROUND_MS = 5 * 60_000;
+const MENU_MS = 30_000;
+const OPEN_REUSE_MS = 15_000;
+
+/** The composer and picker share a check time and in-flight request. The actual
+ * catalog stays in its own projection, including while a check is running. */
 export function useActiveExecutorCatalog(
   exec: ExecutorInfo | null | undefined,
   enabled: boolean,
@@ -72,15 +76,46 @@ export function useActiveExecutorCatalog(
         !!exec.capabilities.modelCatalog &&
         exec.auth?.state !== "unauthenticated" &&
         (exec.readiness.status === "ready" || exec.readiness.status === "partial")));
-  const interval = options.menu ? 10_000 : 60_000;
-  const [phase, setPhase] = useState<"idle" | "loading" | "failed">("idle");
+  const interval = options.menu ? MENU_MS : FOREGROUND_MS;
+  const cache = store?.resources;
+  const accountKey = account.key;
+  const checkKey = JSON.stringify([
+    "model-check",
+    accountKey ?? [key, store?.scopeForResource?.(id), id, exec?.auth?.activeAccountId],
+  ]);
+  const opened = useRef<string | null>(null);
+  const check = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!store || !cache || !id) return false;
+      // Retire only the completed check. Concurrent readers join the new
+      // flight. Let a warm check finish even if the picker closes mid-request.
+      if (cache.peek(checkKey)) cache.invalidate(checkKey, { exact: true, hard: true });
+      const cancelOnExit = accountKey && !cache.peek(accountKey);
+      return cache.read(
+        checkKey,
+        async (request) => {
+          try {
+            if (read) await read(request);
+            else if (!(await store.refreshExecutorModels?.(id, undefined, "auto"))) return false;
+            return true;
+          } catch {
+            return false;
+          }
+        },
+        { gcTimeMs: FOREGROUND_MS, ...(cancelOnExit && signal ? { signal } : {}) },
+      );
+    },
+    [store, cache, id, checkKey, read, accountKey],
+  );
+  const [phase, setPhase] = useState<"idle" | "loading" | "failed" | "manual-failed">("idle");
   const [, checkExpiry] = useReducer((tick: number) => tick + 1, 0);
   const now = Date.now();
-  const refresh = !read && !!exec && executorCatalogNeedsRefresh(exec, now);
+  const interested = options.selected !== false || !!options.menu;
+  const refresh = interested && !read && !!exec && executorCatalogNeedsRefresh(exec, now);
   // A quiet, visible composer may stay mounted through the entire reuse window.
   // Wake it once at expiry without polling inactive Agents or starting a full sweep.
   const deadline =
-    visible && !read && !refresh && (exec?.readiness.catalogExpiresAt ?? 0) > now
+    visible && interested && !read && !refresh && (exec?.readiness.catalogExpiresAt ?? 0) > now
       ? exec?.readiness.catalogExpiresAt
       : undefined;
   useEffect(() => {
@@ -89,12 +124,20 @@ export function useActiveExecutorCatalog(
     return () => clearTimeout(timer);
   }, [deadline]);
   const revision =
-    !read && options.hydrate && exec?.readiness.modelsOmitted ? (exec.readiness.modelRevision ?? "pending") : undefined;
+    interested && !read && options.hydrate && exec?.readiness.modelsOmitted
+      ? (exec.readiness.modelRevision ?? "pending")
+      : undefined;
+  const expiredAt =
+    refresh && (exec?.readiness.catalogExpiresAt ?? Infinity) <= now ? exec?.readiness.catalogExpiresAt : undefined;
+  const cold = read ? account.pending : !exec?.readiness.models.length;
   useEffect(() => {
-    if (!active || !store || !id || (!proactive && !refresh && !revision)) {
+    if (!options.menu) opened.current = null;
+    if (!active || !store || !id || !cache || (!proactive && !refresh && !revision)) {
       setPhase("idle");
       return;
     }
+    const opening = options.menu && opened.current !== checkKey;
+    if (opening) opened.current = checkKey;
     const abort = new AbortController();
     let pending = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -102,25 +145,28 @@ export function useActiveExecutorCatalog(
       if (pending) return;
       pending = true;
       clearTimeout(timer);
-      if (initial) setPhase("loading");
-      let delay: number | undefined = proactive ? interval : undefined;
+      // Always recompute from the last shared observation. Focus, network and
+      // connection changes are wake-ups, not requests to bypass the cache.
+      const last = cache.peek<boolean>(checkKey);
+      const reuse = initial && opening ? OPEN_REUSE_MS : interval;
+      const missing = accountKey && last?.data && !cache.peek(accountKey);
+      const age = last ? Date.now() - last.updatedAt : Infinity;
+      const due = missing || age >= reuse || (expiredAt !== undefined && !!last && last.updatedAt < expiredAt);
+      const probe = (proactive || refresh) && due;
+      const hydrate = initial && revision;
+      if (initial && (probe || hydrate)) setPhase("loading");
       try {
-        // One visible selection, one clock. Keep account results scoped and let
-        // the SDK join reads, including an overlapping composer and picker.
-        if (read) await read(abort.signal);
-        else
-          await Promise.all([
-            revision ? store.ensureExecutorModels?.(id) : undefined,
-            proactive || refresh ? store.refreshExecutorModels?.(id, undefined, "auto") : undefined,
-          ]);
-        if (!abort.signal.aborted) setPhase("idle");
+        const [ok] = await Promise.all([
+          probe ? check(abort.signal) : last?.data,
+          hydrate ? store.ensureExecutorModels?.(id) : undefined,
+        ]);
+        if (!abort.signal.aborted && (initial || probe)) setPhase(ok === false ? "failed" : "idle");
       } catch {
-        if (abort.signal.aborted) return;
-        setPhase("failed");
-        if (initial) delay = 5_000;
+        if (!abort.signal.aborted) setPhase("failed");
       } finally {
         pending = false;
-        if (!abort.signal.aborted && delay !== undefined) timer = setTimeout(() => void load(), delay);
+        if (!abort.signal.aborted && proactive)
+          timer = setTimeout(() => void load(), probe ? interval : interval - age);
       }
     };
     const resume = () => void load();
@@ -135,23 +181,44 @@ export function useActiveExecutorCatalog(
       window.removeEventListener("focus", resume);
       window.removeEventListener("online", resume);
     };
-  }, [active, store, id, refresh, revision, proactive, read, interval]);
+  }, [
+    active,
+    store,
+    id,
+    refresh,
+    revision,
+    proactive,
+    check,
+    checkKey,
+    accountKey,
+    cache,
+    interval,
+    options.menu,
+    expiredAt,
+  ]);
+  const failed = phase === "failed" || phase === "manual-failed";
+  const awaitingAccount = proactive && account.pending && !failed;
   return {
     active,
-    exec: account.exec,
+    exec: account.pending && !awaitingAccount ? exec : account.exec,
     refreshAccount:
       read &&
       (async () => {
         try {
-          await read();
-          setPhase("idle");
-          return true;
+          const ok = await check();
+          setPhase(ok ? "idle" : "manual-failed");
+          return ok;
         } catch {
-          setPhase("failed");
+          setPhase("manual-failed");
           return false;
         }
       }),
-    loading: active && ((account.pending && phase !== "failed") || phase === "loading"),
-    failed: active && phase === "failed",
+    markRefreshed: () => {
+      cache?.prime(checkKey, true, { gcTimeMs: FOREGROUND_MS });
+      setPhase("idle");
+    },
+    loading: awaitingAccount || (active && cold && phase === "loading"),
+    failed: active && failed,
+    backgroundFailed: active && phase === "failed" && !cold && !!account.exec?.readiness.models.length,
   };
 }

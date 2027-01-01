@@ -324,7 +324,9 @@ function ModelPopover(props: ModelPopoverProps) {
   const reload = useReloadFeedback(exec.id);
   const refreshing = reload.phase === "spinning" || catalog.loading;
   const [manualFailed, setRefreshFailed] = useState(false);
-  const refreshFailed = manualFailed || catalog.failed;
+  // A transient background failure must not insert an alert above a usable list.
+  const retryInPlace = catalog.backgroundFailed && !manualFailed;
+  const refreshFailed = manualFailed || (catalog.failed && !catalog.backgroundFailed);
   const status = exec.readiness.status;
   const blocked =
     status === "needs-login"
@@ -349,6 +351,7 @@ function ModelPopover(props: ModelPopoverProps) {
         !updated?.readiness.probeFailure &&
         !!updated?.readiness.models.length &&
         (updated?.readiness.status === "ready" || updated?.readiness.status === "partial");
+      if (ok) catalog.markRefreshed();
       if (
         ok &&
         updated.capabilities.modelEffortOptions &&
@@ -540,15 +543,44 @@ function ModelPopover(props: ModelPopoverProps) {
     }
   };
 
+  // Keep existing targets in place for the current visit. Apply fresh details
+  // and removals immediately, append additions, and use Host order on reopen.
+  const previousRows = useRef<ModelOption[]>([]);
+  const keepLayout = view === "browse" && !refreshing && !!exec.readiness.models.length;
+  // The popover is bottom-anchored. Keep the search and rows under the pointer
+  // as the catalog grows. CSS can still shrink the list for the soft keyboard.
+  useLayoutEffect(() => {
+    const list = listRef.current;
+    if (!keepLayout || !list) return;
+    list.style.setProperty("--mv-browse-height", getComputedStyle(list).height);
+    return () => {
+      list.style.removeProperty("--mv-browse-height");
+    };
+  }, [keepLayout]);
+  const models = useMemo(() => {
+    const latest = exec.readiness.models;
+    const previous = previousRows.current;
+    if (!keepLayout || !previous.length || previous === latest) return latest;
+    const additions = new Map(latest.map((row) => [row.id, row]));
+    const ordered: ModelOption[] = [];
+    for (const { id } of previous) {
+      const row = additions.get(id);
+      if (row) ordered.push(row);
+      additions.delete(id);
+    }
+    return ordered.concat([...additions.values()]);
+  }, [exec.readiness.models, keepLayout]);
+  useLayoutEffect(() => {
+    previousRows.current = keepLayout ? models : [];
+  }, [models, keepLayout]);
+
   const needle = q.trim().toLowerCase();
   const rows = useMemo(
     () =>
       !needle
-        ? exec.readiness.models
-        : exec.readiness.models.filter((x) =>
-            `${x.label} ${x.id} ${x.resolvedModel ?? ""}`.toLowerCase().includes(needle),
-          ),
-    [exec.readiness.models, needle],
+        ? models
+        : models.filter((x) => `${x.label} ${x.id} ${x.resolvedModel ?? ""}`.toLowerCase().includes(needle)),
+    [models, needle],
   );
   // Measure the real one- or two-line row, including touch and enlarged typography.
   const windowed = view === "browse" && rows.length > 80;
@@ -568,20 +600,24 @@ function ModelPopover(props: ModelPopoverProps) {
     const idx = rows.findIndex((x) => x.id === model);
     return Math.max(idx, 0);
   }, [rows, model]);
-  const [focusedId, setFocusedId] = usePickerCursor(rows[selectedRowIdx]?.id ?? null, null);
+  // A saved model can reappear mid-search. Update its checkmark without
+  // redirecting the next Enter press or scrolling away from the current rows.
+  const positioned = useRef<{ needle: string; id: string } | null>(null);
+  const initialId = rows[selectedRowIdx]?.id;
+  const [focusedId, setFocusedId] = usePickerCursor(
+    positioned.current?.needle === needle ? positioned.current.id : (initialId ?? null),
+    null,
+  );
   const focusIdx = focusedId === null ? -1 : rows.findIndex((row) => row.id === focusedId);
-  // Position once per visit or search. A catalog refresh can move the checked
-  // row while the user is reading elsewhere in the list.
-  const positionedQuery = useRef<string | null>(null);
   useLayoutEffect(() => {
-    if (view !== "browse" || !listRef.current) {
-      positionedQuery.current = null;
+    if (view !== "browse" || !listRef.current || !initialId) {
+      positioned.current = null;
       return;
     }
-    if (positionedQuery.current === needle) return;
+    if (positioned.current?.needle === needle) return;
     // Wait for the full list before consuming the initial selection reveal.
-    if (!needle && (exec.readiness.modelsOmitted || !rows.length)) return;
-    positionedQuery.current = needle;
+    if (!needle && exec.readiness.modelsOmitted) return;
+    positioned.current = { needle, id: initialId };
     if (needle || selectedRowIdx === 0) {
       listRef.current.scrollTop = 0;
     } else if (windowed) {
@@ -589,7 +625,7 @@ function ModelPopover(props: ModelPopoverProps) {
     } else {
       listRef.current.querySelector<HTMLElement>('[aria-checked="true"]')?.scrollIntoView({ block: "nearest" });
     }
-  }, [view, selectedRowIdx, needle, windowed, virtualizer, exec.readiness.modelsOmitted, rows.length]);
+  }, [view, selectedRowIdx, initialId, needle, windowed, virtualizer, exec.readiness.modelsOmitted]);
 
   const pickModelRef = useRef<(x: ModelOption) => void>(() => {});
   const pickModel = (x: ModelOption) => {
@@ -626,14 +662,15 @@ function ModelPopover(props: ModelPopoverProps) {
 
   // Keep keyboard focus inside the active popover view so the trigger chip does not hold a stuck focus ring.
   // Suppress autoFocus on virtual keyboards so browsing models does not pop the soft keyboard unexpectedly.
+  const focusRange = view === "effort" && last > 0;
   useEffect(() => {
     if (isVirtualKb) return;
-    if (view === "effort" && last > 0) {
+    if (focusRange) {
       rangeRef.current?.focus({ preventScroll: true });
     } else if (view === "browse") {
       searchRef.current?.focus({ preventScroll: true });
     }
-  }, [view, last, isVirtualKb]);
+  }, [view, focusRange, isVirtualKb]);
 
   // Handle keyboard navigation and staged Escape inside the model browser before OverlayProvider's document-capture handler.
   useEffect(() => {
@@ -1067,7 +1104,8 @@ function ModelPopover(props: ModelPopoverProps) {
           <ReloadButton
             phase={refreshing ? "spinning" : reload.phase}
             disabled={refreshing}
-            label={t("model.refresh")}
+            cls={retryInPlace ? "mv-retry" : ""}
+            label={retryInPlace ? `${t("changes.refreshFailed")} · ${t("common.retry")}` : t("model.refresh")}
             busyLabel={t("right.refreshing")}
             doneLabel={t("right.refreshed")}
             onClick={refreshModels}
