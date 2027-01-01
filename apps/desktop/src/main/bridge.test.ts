@@ -383,10 +383,6 @@ describe("Desktop renderer bridge", () => {
 
   beforeAll(async () => {
     files = await realpath(await mkdtemp(join(tmpdir(), "ramulus-bridge-")));
-    // The packaged app is a fixture. An invoking Nightly Host must not
-    // stamp its own release channel onto this mock Electron installation.
-    vi.stubEnv("RAMULUS_RELEASE_VERSION", undefined);
-    vi.stubEnv("RAMULUS_DISTRIBUTION", undefined);
     vi.stubEnv("RAMULUS_HOME", files);
     vi.stubEnv("RAMULUS_COMPUTER_BIN", join(files, "missing-ramulus-computer"));
     await import("./index.ts");

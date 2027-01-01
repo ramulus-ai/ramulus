@@ -62,7 +62,7 @@ export function shellCommand(shell, name, args) {
   ];
 }
 
-export function run(file, args, options) {
+function run(file, args, options) {
   const result = spawnSync(file, args, {
     encoding: "utf8",
     windowsHide: true,
@@ -90,9 +90,9 @@ export function envelope(result, expectedExit = 0, code) {
   return body.data;
 }
 
-export async function exerciseCli({ root, env, step, nightly = false, restart }) {
+async function exerciseCli({ root, env, step, restart }) {
   const bin = join(env.RAMULUS_HOME, "host", "bin");
-  const name = (nightly ? "ramulus-nightly" : "ramulus") + (windows ? ".cmd" : "");
+  const name = windows ? "ramulus.cmd" : "ramulus";
   const installDir = env.RAMULUS_CLI_INSTALL_DIR;
   const target = join(installDir, name);
   const cli = (args, { shell = "cmd.exe", from = bin, input, vars, exit, code } = {}) => {
@@ -146,16 +146,6 @@ export async function exerciseCli({ root, env, step, nightly = false, restart })
     assert.ok(existsSync(target));
     if (windows) assert.equal(installed.status.ramulus.onPath, true);
   });
-  if (windows && nightly) {
-    await step("bundled-runtime", () => {
-      const PATH = [installDir, join(process.env.SystemRoot, "System32")].join(delimiter);
-      assert.equal(run("where.exe", ["node.exe"], { cwd: root, env: { ...env, PATH } }).status, 1);
-      assert.match(readFileSync(target, "utf8"), /ELECTRON_RUN_AS_NODE=1/);
-      const status = cli(["host", "cli", "status"], { from: installDir, vars: { PATH } });
-      assert.equal(status.ramulus.status, "installed");
-      assert.equal(relative(target, status.ramulus.resolvedPath), "");
-    });
-  }
 
   const project = "测试 项目 (CLI)";
   const workspace = join(root, "工作 区 (Git)");

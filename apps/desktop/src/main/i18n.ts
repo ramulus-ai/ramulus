@@ -9,35 +9,6 @@ export function normalizeDesktopLocale(value: unknown, fallback: Locale = "en"):
   return fallback;
 }
 
-export const STARTUP_FAILURE_COPY: Record<Locale, { message: string; retry: string; cancel: string }> = {
-  en: { message: "The Ramulus window could not load. Try again?", retry: "Retry", cancel: "Cancel" },
-  "zh-CN": { message: "Ramulus 窗口未能加载。要重试吗？", retry: "重试", cancel: "取消" },
-  "zh-TW": { message: "Ramulus 視窗無法載入。要重試嗎？", retry: "重試", cancel: "取消" },
-  ja: {
-    message: "Ramulus のウィンドウを読み込めませんでした。再試行しますか？",
-    retry: "再試行",
-    cancel: "キャンセル",
-  },
-  ko: { message: "Ramulus 창을 불러올 수 없습니다. 다시 시도하시겠습니까?", retry: "다시 시도", cancel: "취소" },
-  es: {
-    message: "No se pudo cargar la ventana de Ramulus. ¿Quieres volver a intentarlo?",
-    retry: "Reintentar",
-    cancel: "Cancelar",
-  },
-  fr: { message: "La fenêtre de Ramulus n’a pas pu se charger. Réessayer ?", retry: "Réessayer", cancel: "Annuler" },
-  de: {
-    message: "Das Ramulus-Fenster konnte nicht geladen werden. Erneut versuchen?",
-    retry: "Erneut versuchen",
-    cancel: "Abbrechen",
-  },
-  "pt-BR": {
-    message: "Não foi possível carregar a janela do Ramulus. Tentar novamente?",
-    retry: "Tentar novamente",
-    cancel: "Cancelar",
-  },
-  ru: { message: "Не удалось загрузить окно Ramulus. Повторить попытку?", retry: "Повторить", cancel: "Отмена" },
-};
-
 export const STUDIO_LABEL: Record<Locale, string> = {
   en: "Video Studio",
   "zh-CN": "视频工作室",

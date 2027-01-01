@@ -1,14 +1,6 @@
 import { spawn } from "node:child_process";
-import {
-  existsSync,
-  mkdirSync,
-  mkdtempSync,
-  readFileSync,
-  realpathSync,
-  rmSync,
-  symlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -138,8 +130,31 @@ describe("bounded native discovery", () => {
   );
 
   it("distinguishes a timed out handshake from a valid empty catalog", async () => {
-    const timeout = await probeCli({ ...spec, loginTimeoutMs: 10, login: () => new Promise(() => {}) });
-    expect(timeout).toMatchObject({ status: "error", probeFailure: "timeout", models: [] });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      // Wait for real filesystem discovery before advancing the handshake clock.
+      let started!: (signal: AbortSignal | undefined) => void;
+      const loginStarted = new Promise<AbortSignal | undefined>((resolve) => {
+        started = resolve;
+      });
+      const pending = probeCli({
+        ...spec,
+        loginTimeoutMs: 10,
+        login: (_binary, _env, signal) => {
+          started(signal);
+          return new Promise<never>(() => {});
+        },
+      });
+      const signal = await loginStarted;
+      const budget = process.platform === "win32" ? 22_000 : 10;
+      await vi.advanceTimersByTimeAsync(budget - 1);
+      expect(signal?.aborted).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(signal?.aborted).toBe(true);
+      expect(await pending).toMatchObject({ status: "error", probeFailure: "timeout", models: [] });
+    } finally {
+      vi.useRealTimers();
+    }
     const rpcTimeout = await probeCli({
       ...spec,
       login: async () => {
@@ -160,15 +175,14 @@ describe("bounded native discovery", () => {
   });
 
   it("lets a Windows timeout retry use its extended outer login budget", async () => {
-    const originalProcess = process;
-    vi.stubGlobal("process", Object.create(originalProcess, { platform: { value: "win32" } }));
+    vi.stubGlobal("process", Object.create(process, { platform: { value: "win32" } }));
     try {
       expect(probeLoginTimeoutMs(12_000)).toBe(22_000);
       await withDiscoveryPriority(async () => {
         expect(probeLoginTimeoutMs(12_000)).toBe(36_000);
       }, "timeout-retry");
     } finally {
-      vi.stubGlobal("process", originalProcess);
+      vi.unstubAllGlobals();
     }
   });
 
@@ -205,7 +219,7 @@ describe("bounded native discovery", () => {
       );
       expect(launch.env.HERMES_HOME).toBe(scratch);
       expect(launch.env.HERMES_TUI_GATEWAY_URL).toBe("");
-      expect(launch.env.HERMES_RUNTIME_DIR).toBe(realpathSync(join(home, "tools")));
+      expect(launch.env.HERMES_RUNTIME_DIR).toBe(await realpath(join(home, "tools")));
       expect(existsSync(join(scratch, "tools"))).toBe(false);
       expect(existsSync(join(scratch, "plugins"))).toBe(false);
       expect(readFileSync(join(scratch, "config.yaml"), "utf8")).toBe("model:\n  default: test");
@@ -225,6 +239,7 @@ describe("bounded native discovery", () => {
     try {
       const scratch = join(root, "scratch");
       mkdirSync(scratch);
+      const scratchReal = await realpath(scratch);
       const launch = await isolateHermesDiscovery(
         scratch,
         root,
@@ -241,18 +256,24 @@ describe("bounded native discovery", () => {
       writeFileSync(pidFile, JSON.stringify({ ...record, hermes_home: root }));
       await launch.cleanup?.();
       expect(child.signalCode).toBeNull();
-      writeFileSync(pidFile, JSON.stringify({ ...record, hermes_home: realpathSync(scratch), start_time: null }));
+      expect(child.exitCode).toBeNull();
+      writeFileSync(pidFile, JSON.stringify({ ...record, hermes_home: scratchReal, start_time: null }));
       await launch.cleanup?.();
       expect(child.signalCode).toBeNull();
+      expect(child.exitCode).toBeNull();
       rmSync(pidFile);
       mkdirSync(join(scratch, "logs"));
       writeFileSync(join(scratch, "logs", "gateway-stdio.log"), "");
       const publish = setTimeout(() => {
-        writeFileSync(pidFile, JSON.stringify({ ...record, hermes_home: realpathSync(scratch) }));
+        writeFileSync(pidFile, JSON.stringify({ ...record, hermes_home: scratchReal }));
       }, 100);
       try {
         await launch.cleanup?.();
-        expect(child.signalCode).toBe("SIGTERM");
+        // An external process.kill on Windows uses TerminateProcess.
+        await vi.waitFor(() => {
+          if (process.platform === "win32") expect(child.exitCode).toBe(1);
+          else expect(child.signalCode).toBe("SIGTERM");
+        });
       } finally {
         clearTimeout(publish);
       }
@@ -275,7 +296,7 @@ describe("bounded native discovery", () => {
       const launch = await isolateHermesDiscovery(scratch, scratch, { env, extraArgs: [] }, "catalog");
       await launch.cleanup?.();
       rmSync(scratch, { recursive: true });
-      expect(launch.env.HERMES_RUNTIME_DIR).toBe(realpathSync(tools));
+      expect(launch.env.HERMES_RUNTIME_DIR).toBe(await realpath(tools));
       expect(existsSync(launch.env.HERMES_RUNTIME_DIR!)).toBe(true);
     } finally {
       rmSync(root, { recursive: true, force: true });

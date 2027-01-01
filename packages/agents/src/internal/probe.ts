@@ -179,10 +179,8 @@ export async function probeCli(spec: ProbeSpec): Promise<Readiness> {
   const needsVersionExec = !spec.skipVersionCommand && spec.staticVersion === undefined && !knownVersion;
 
   const versionTimeoutMs = spec.versionTimeoutMs ?? 15_000;
-  // The adapter is created before a Windows timeout retry enters its
-  // AsyncLocalStorage scope. Re-evaluate the outer cap here so a retry can
-  // actually use the longer native handshake budget instead of being cut off
-  // by the first-attempt value captured in the adapter.
+  // An adapter may have captured its timeout before the Windows retry scope.
+  // Re-evaluate the outer cap so the native handshake can use the retry budget.
   const loginTimeoutMs = probeLoginTimeoutMs(spec.loginTimeoutMs);
   const deadline = Date.now() + Math.max(versionTimeoutMs, loginTimeoutMs);
   const checkVersion = (timeoutMs: number) =>

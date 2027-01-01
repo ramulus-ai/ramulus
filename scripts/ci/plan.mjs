@@ -40,7 +40,7 @@ const multiHostRuntimeInputs =
 export const developerDocs =
   /^(?:\.agents\/skills\/ramulus-[\w-]+\/(?:SKILL|references\/[\w-]+)\.md|\.claude\/skills\/ramulus-[\w-]+|(?:scripts|native\/computer)\/README(?:\.zh-CN)?\.md)$/;
 const supporting =
-  /^(\.github\/(dependabot\.yml$|codeql\/|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|windows-installed|nightly(-build|-maintenance|-android|-ios)?|codeql|release|package|post-release|release-mobile)\.yml$)|scripts\/(accept-mobile\.ts$|verify\.ts$|doctor-dev\.mjs$)|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-(plan|gate|qualify|status|alert)|smoke-platform|smoke-electron|smoke-windows-(cli|desktop)|windows-report|verify-plan)\.mjs$|infra\/releases-worker\/)/;
+  /^(\.github\/(dependabot\.yml$|codeql\/|rulesets\/|workflows\/(ci-(ios|android|rust|platform|nightly-alert)|nightly(-build|-maintenance|-android|-ios)?|codeql|release|package|post-release|release-mobile)\.yml$)|scripts\/(accept-mobile\.ts$|verify\.ts$|doctor-dev\.mjs$)|scripts\/ci\/(.+\.test|protect-main|release|timings|audit-cargo|audit-npm|bundle-sizes|nightly-(plan|gate|qualify|status|alert)|smoke-platform|smoke-electron|smoke-windows-cli|verify-plan)\.mjs$|infra\/releases-worker\/)/;
 const sharedMobile =
   /^(apps\/mobile\/(scripts\/(?!build-android\.ts$)|capacitor\.config\.|package\.json$)|scripts\/accept-mobile\.ts$)/;
 const docs =

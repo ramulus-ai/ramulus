@@ -73,8 +73,8 @@ import { createDesktopFileIoController, type LocalHostFileContext } from "./file
 import { frontendPatches } from "./frontend-patch.ts";
 import { loadHostBindings, saveHostBindings } from "./host-bindings.ts";
 import { resolveBundledBuiltinsDir, resolveBundledRuntimesDir, resolveLocalHostEntry } from "./host-entry.ts";
-import { DESKTOP_MISC_COPY, normalizeDesktopLocale, STARTUP_FAILURE_COPY } from "./i18n.ts";
-import { afterInitialPaint, attachRendererLifecycle } from "./lifecycle.ts";
+import { DESKTOP_MISC_COPY, normalizeDesktopLocale } from "./i18n.ts";
+import { attachRendererLifecycle } from "./lifecycle.ts";
 import {
   createLiveCapsuleController,
   LIVE_CAPSULE_RENDERER_CHANNELS,
@@ -2625,19 +2625,6 @@ function createWindow(record = newRecord("workbench"), background = false, prefe
     devUrl: DEV_URL,
     rendererFile: RENDERER_FILE,
     isQuitting: () => quitting,
-    startupTimeoutMs: app.isPackaged && process.platform === "win32" ? 60_000 : 0,
-    offerStartupRetry: async () => {
-      if (background || quitting || win.isDestroyed()) return false;
-      const { message, retry, cancel } = STARTUP_FAILURE_COPY[currentLocale];
-      const result = await dialog.showMessageBox(win, {
-        type: "warning",
-        message,
-        buttons: [retry, cancel],
-        defaultId: 0,
-        cancelId: 1,
-      });
-      return result.response === 0;
-    },
   });
   // The explicit bridge is the only route from renderer content to the system browser.
   // Sandboxed Design/GenUI/HTML preview iframes render via `about:srcdoc` or active `ramulus-sandbox://frame/<token>` URLs
@@ -3113,11 +3100,7 @@ if (shouldStartDesktop) {
         sessionStore().close(record);
       }
     }
-    const launchInitialWindow = () =>
-      restored.length ? createWindow(restored[0]) : (getMainWindow() ?? createWindow());
-    const initialWin = desktopHangWatchdog
-      ? desktopHangWatchdog.withBlockingCall("create-initial-window", launchInitialWindow)
-      : launchInitialWindow();
+    const initialWin = restored.length ? createWindow(restored[0]) : (getMainWindow() ?? createWindow());
     if (!localPreview) updaterController.start();
     if (rendererPatches) setTimeout(pollRendererPatches, 35_000).unref();
     powerMonitor?.on("suspend", () => {
@@ -3146,8 +3129,15 @@ if (shouldStartDesktop) {
     // Defer non-first-paint OS shell setup (embedded Computer bridge, native menu, tray icon,
     // global shortcuts, login item check) until after the initial window paints (`ready-to-show`),
     // with a bounded fallback so hidden/headless launches still finish initialization.
+    let deferredChromeInitialized = false;
+    let deferredChromeTimer: ReturnType<typeof setTimeout> | null = null;
     const initDeferredDesktopChrome = () => {
-      if (quitting) return;
+      if (deferredChromeInitialized || quitting) return;
+      deferredChromeInitialized = true;
+      if (deferredChromeTimer) {
+        clearTimeout(deferredChromeTimer);
+        deferredChromeTimer = null;
+      }
       embeddedComputer.start();
       if (!app.isPackaged && process.platform === "darwin" && APP_ICON_PATH) {
         app.dock?.setIcon?.(APP_ICON_PATH);
@@ -3177,10 +3167,9 @@ if (shouldStartDesktop) {
         }
       }
     };
-    afterInitialPaint(initialWin, app.isPackaged && process.platform === "win32", () => {
-      if (desktopHangWatchdog) desktopHangWatchdog.withBlockingCall("desktop-integrations", initDeferredDesktopChrome);
-      else initDeferredDesktopChrome();
-    });
+    initialWin.once?.("ready-to-show", () => setImmediate(initDeferredDesktopChrome));
+    deferredChromeTimer = setTimeout(initDeferredDesktopChrome, 1500);
+    deferredChromeTimer.unref?.();
 
     setImmediate(() => {
       if (quitting) return;

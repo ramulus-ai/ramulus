@@ -60,10 +60,6 @@ The [CI scripts](ci/) select PR/main checks (`plan.mjs`, including `tabletAudit`
 
 Windows runtime CI runs `node scripts/ci/smoke-windows-cli.mjs` against an isolated source Host. It checks CLI ownership, shell arguments, exit codes, Git changes, terminal I/O and persistence after a Host restart. A local POSIX run exercises the shared commands only. Windows CI also invokes the real launchers from cmd.exe, Windows PowerShell and PowerShell 7.
 
-[Installed Windows Nightly](../.github/workflows/windows-installed.yml) runs daily or on manual dispatch from main. It tests the current public x64 installer on a disposable Windows runner. It verifies the release manifest, installer digest, declared signing status and packaged Host build. It checks the native window, preload IPC and connected Host, scans startup logs, captures the Workbench and exercises the CLI, including a launch without Node on PATH. Preview mode disables updates and login registration. This job is independent of publication. It does not cover a physical Windows 11 session, GPU behavior, UAC prompts or an in-place upgrade.
-
-On macOS with GitHub CLI access, run `node scripts/ci/windows-report.mjs RUN_ID ATTEMPT` within seven days. The command validates the workflow attempt, archive digest and screenshot hash, prints the structured checks and exits nonzero for failed or incomplete evidence. Compare `harnessSha` with `product.sha` before assigning a regression to a commit. Inspect `workbench.png` in the matching artifact for visual issues. Only startup error categories are published. Keep raw logs and profile data private.
-
 The [runner selector](ci/macos-runner.mjs) reads GitHub Actions history to choose an Apple silicon or Intel hosted runner for macOS checks in CI and Nightly.
 
 For [manual Mac recovery](../docs/en/engineering/verification.md#maintainer-mac-fallback), [maintainer-mac.mjs](ci/maintainer-mac.mjs) checks the dispatch on hosted Linux. [run-maintainer-mac.sh](ci/run-maintainer-mac.sh) starts a single ephemeral runner in a disposable VM for the approved job.

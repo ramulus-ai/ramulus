@@ -1,12 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { afterInitialPaint, attachRendererLifecycle } from "./lifecycle.ts";
+import { attachRendererLifecycle } from "./lifecycle.ts";
 
 function createFakeWindow() {
   const winOnce = new Map<string, (() => void)[]>();
   const wcListeners = new Map<string, ((...args: unknown[]) => void)[]>();
   const win = {
     webContents: {
-      getURL: vi.fn(() => "about:blank"),
       on: vi.fn((event: string, listener: (...args: unknown[]) => void) => {
         const list = wcListeners.get(event) ?? [];
         list.push(listener);
@@ -39,81 +38,6 @@ function createFakeWindow() {
 describe("Desktop renderer lifecycle", () => {
   afterEach(() => {
     vi.useRealTimers();
-  });
-
-  it("lets a slow packaged Windows window paint before starting desktop integrations once", async () => {
-    vi.useFakeTimers();
-    const { win, emitWindow } = createFakeWindow();
-    const start = vi.fn();
-    afterInitialPaint(win as never, true, start);
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(start).not.toHaveBeenCalled();
-    emitWindow("ready-to-show");
-    await vi.advanceTimersByTimeAsync(5);
-    expect(start).toHaveBeenCalledOnce();
-    await vi.advanceTimersByTimeAsync(20_000);
-    expect(start).toHaveBeenCalledOnce();
-  });
-
-  it.each([true, false])("finishes a hidden launch without a paint event (Windows %s)", async (windows) => {
-    vi.useFakeTimers();
-    const { win, emitWindow } = createFakeWindow();
-    const start = vi.fn();
-    afterInitialPaint(win as never, windows, start);
-    await vi.advanceTimersByTimeAsync(windows ? 15_000 : 1_500);
-    expect(start).toHaveBeenCalledOnce();
-    emitWindow("ready-to-show");
-    await vi.advanceTimersByTimeAsync(5);
-    expect(start).toHaveBeenCalledOnce();
-  });
-
-  it("retries one stalled Windows file navigation and asks before another load", async () => {
-    vi.useFakeTimers();
-    const { win, emitWindow } = createFakeWindow();
-    win.loadFile.mockImplementation(() => new Promise<void>(() => {}));
-    const offerStartupRetry = vi.fn(async () => true);
-    const log = { warn: vi.fn(), error: vi.fn() };
-    const handle = attachRendererLifecycle(win as never, {
-      devUrl: null,
-      rendererFile: "index.html",
-      isQuitting: () => false,
-      log,
-      offerStartupRetry,
-      startupTimeoutMs: 1000,
-    });
-    handle.load();
-    await vi.advanceTimersByTimeAsync(1500);
-    expect(win.loadFile).toHaveBeenCalledTimes(2);
-    expect(offerStartupRetry).not.toHaveBeenCalled();
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(offerStartupRetry).toHaveBeenCalledTimes(1);
-    expect(win.loadFile).toHaveBeenCalledTimes(3);
-    emitWindow("closed");
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(offerStartupRetry).toHaveBeenCalledTimes(1);
-  });
-
-  it("deduplicates a rejected load and failure event and leaves a late workbench intact", async () => {
-    vi.useFakeTimers();
-    const { win, emitWebContents } = createFakeWindow();
-    const log = { warn: vi.fn(), error: vi.fn() };
-    win.loadFile.mockRejectedValueOnce(new Error("failed"));
-    const handle = attachRendererLifecycle(win as never, {
-      devUrl: null,
-      rendererFile: "index.html",
-      isQuitting: () => false,
-      log,
-      startupTimeoutMs: 50,
-    });
-    handle.load();
-    emitWebContents("did-fail-load", {}, -2, "failed", "file:///index.html", true);
-    await vi.advanceTimersByTimeAsync(100);
-    expect(log.warn).toHaveBeenCalledTimes(1);
-    win.webContents.getURL.mockReturnValue("file:///index.html");
-    emitWebContents("did-navigate", {}, "file:///index.html", -1);
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(win.loadFile).toHaveBeenCalledTimes(1);
-    handle.dispose();
   });
 
   it("retries transient main-frame dev load failures and resets retries after finish", async () => {
