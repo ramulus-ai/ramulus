@@ -134,6 +134,7 @@ export interface CompanionComposerProps {
   draft?: CompanionLocalDraft | null | undefined;
   setDraft: (text: string, opts?: { matterId?: string | null; mode?: "queue" | "steer"; immediate?: boolean }) => void;
   clearDraft: () => Promise<void>;
+  flushDraft?: () => void;
   voice: ReturnType<typeof useCompanionVoice>;
   config?: CompanionInstanceConfig | null | undefined;
   hostDefaults?: HostCompanionDefaults | null | undefined;
@@ -205,6 +206,7 @@ export const CompanionComposer = memo(function CompanionComposer({
   draft: draftProp,
   setDraft,
   clearDraft,
+  flushDraft,
   voice,
   disabled = false,
   replyQuote = null,
@@ -1043,7 +1045,11 @@ export const CompanionComposer = memo(function CompanionComposer({
       const version = ++submission.current;
       void pending.catch((err) => {
         if (!mountedRef.current || syncStateRef.current.companionId !== companion.companionId) return;
-        if (version === submission.current && !attachments.length && !snippets.length) setText(text);
+        if (version === submission.current && !attachments.length && !snippets.length) {
+          syncStateRef.current.lastDraftText = text;
+          setText(text);
+          setDraft(text, { matterId: activeMatter?.matterId ?? null, mode: "steer", immediate: true });
+        }
         setComposerError(formatUserError(err, t));
       });
       syncStateRef.current.lastDraftText = "";
@@ -1078,6 +1084,7 @@ export const CompanionComposer = memo(function CompanionComposer({
     hostOnline,
     attachedRefs,
     clearDraft,
+    setDraft,
     onClearReplyQuote,
     onSend,
     companion.companionId,
@@ -1980,6 +1987,7 @@ export const CompanionComposer = memo(function CompanionComposer({
               }
             }}
             onBlur={() => {
+              flushDraft?.();
               foldedCaretLock.disarm();
               if (mentionInteractingRef.current) return;
               if (blurTimerRef.current) clearTimeout(blurTimerRef.current);

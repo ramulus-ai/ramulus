@@ -518,6 +518,8 @@ Desktop 与操作者 CLI 共用本机 Host 加密保存的连接注册表。更�
 
 ## Workspace 能力库
 
+`GET /api/library/skills/market` 默认仍返回数组，传入 `paged=1` 时返回 `MarketSkillPage`。Host 按出站代理配置请求目录，将成功返回的页面缓存 15 分钟，最多保留 64 页。热门榜与官方榜共用筛选前的榜单页。目录请求失败时，首页仍可显示匹配的精选技能。若 `offline` 为真，可重试同一页。
+
 单项、整行和批量开关在目标不变时返回 `updatedCount: "0"`，不写修订、不发变更事件，也不安排原生同步。`library.setDisabled` 与 `library.setOffHere` 支持可选的 `revision` 并在事务内校验。可预先配置内置执行器，自定义执行器必须已注册。套件在启动时选择。
 
 本机操作者可用 `GET /api/library/skill-storage` 按需查看当前历史引用的快照、缺失目录及历史以外的快照。统计按内容去重，按逻辑字节数计量。检查最多遍历 50,000 个目录项、64 层子目录，遇到限制、符号链接或读取错误时返回 `complete: false` 和 `missingSnapshots: null`。该结果不验证文件内容。备份仍可能依赖当前历史以外的快照，检查不会删除文件。

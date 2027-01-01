@@ -518,6 +518,8 @@ Devices with full scope and `register` may add, create, and reconcile Workspace 
 
 ## Workspace Library
 
+`GET /api/library/skills/market` keeps its array response. Add `paged=1` for a `MarketSkillPage`. The Host uses the configured outbound proxy for directory reads and caches up to 64 successful pages for 15 minutes. Popular and Official share the same unfiltered leaderboard pages. On a directory failure the first page can still contain curated matches. Retry the same page when `offline` is true.
+
 Single, row and batch toggles return `updatedCount: "0"` on unchanged assignments without writing revisions, emitting change events or scheduling native sync. The Host checks the optional `revision` of `library.setDisabled` and `library.setOffHere` in the transaction. Built-in executors support preconfiguration. Custom executors must be registered. Select Suites at launch.
 
 A local operator can request `GET /api/library/skill-storage` to inspect referenced snapshots, missing directories and archives outside current history. The scan counts shared content once and reports logical bytes. It visits up to 50,000 directory entries and 64 levels of subdirectories. Limits, links or read errors yield `complete: false` and `missingSnapshots: null`. The report does not verify file contents. Backups can depend on archives outside current history. The check leaves all files intact.

@@ -58,6 +58,7 @@ import {
   rawCompanionId,
   resolveCompanionFromList,
   useCompanionActions,
+  useCompanionDraft,
   useCompanionMatters,
   useCompanionPermissions,
   useCompanionStream,
@@ -172,11 +173,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     [api.ui, target],
   );
   const setDraft = isolated ? saveText : stream.setDraft;
-  const legacyText = useVisibleHostTree((state) =>
-    api.platform.desktop?.windows?.identity.id === "initial" && companionId
-      ? state.companionDrafts?.[companionId]?.text
-      : undefined,
-  );
+  const legacyText = useCompanionDraft(companionId, api.platform.desktop?.windows?.identity.id === "initial")?.text;
   useEffect(() => {
     if (!legacyText || localText !== undefined || !companionId) return;
     saveText(legacyText);
@@ -893,6 +890,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
             }
           : {})}
         setDraft={setDraft}
+        flushDraft={stream.flushDraft}
         clearDraft={isolated ? async () => saveText("") : stream.clearDraft}
         voice={voice}
         disabled={isPaused || missingMatter}

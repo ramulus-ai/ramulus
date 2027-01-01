@@ -161,7 +161,10 @@ export function LibraryBody() {
                   current={current.id === section.id}
                   onOpen={() => {
                     api.go("library");
-                    api.ui.getState().set((state) => ({ filter: { ...state.filter, "library:sec": section.id } }));
+                    api.ui.getState().set((state) => ({
+                      marketReturnCompanionId: null,
+                      filter: { ...state.filter, "library:sec": section.id },
+                    }));
                   }}
                 />
               );
@@ -219,7 +222,9 @@ function LibraryMobileToolbar({ counts }: { counts: LibrarySectionCounts }) {
   const scope = useLibraryScope();
 
   const chooseSection = (id: string) => {
-    api.ui.getState().set((state) => ({ filter: { ...state.filter, "library:sec": id } }));
+    api.ui
+      .getState()
+      .set((state) => ({ marketReturnCompanionId: null, filter: { ...state.filter, "library:sec": id } }));
   };
   const openSections = (anchor: HTMLButtonElement) => {
     triggerHaptic(api.platform, api.ui, "selection");
@@ -3021,25 +3026,25 @@ function CompanionDirectoryPage() {
 function ReturnToCompanion() {
   const api = useShell();
   const t = useT();
-  const id = useUi((s) => s.filter["library:returnCompanion"]);
+  const mobile = useFormTier() === "mobile";
+  const id = useUi((s) => s.marketReturnCompanionId);
   const companion = useHostTree((s) =>
     id ? (s.allCompanions ?? s.companions)?.find((item) => item.companionId === id) : null,
   );
-  if (!companion) return null;
+  if (mobile || !companion) return null;
+  const label = t("companion.cfg.returnTo", { name: companion.name });
   return (
-    <div className="acts">
-      <button
-        type="button"
-        className="btn sm"
-        onClick={() => {
-          api.ui.getState().set((state) => ({ filter: { ...state.filter, "library:returnCompanion": "" } }));
-          openCompanionViewTab(api, "capabilities", { companionId: companion.companionId, beside: false });
-        }}
-      >
-        <Icon name="back" cls="xs" />
-        {t("companion.cfg.returnTo", { name: companion.name })}
-      </button>
-    </div>
+    <button
+      type="button"
+      className="ibtn lib-companion-back"
+      aria-label={label}
+      data-tip={label}
+      onClick={() => {
+        openCompanionViewTab(api, "capabilities", { companionId: companion.companionId, beside: false });
+      }}
+    >
+      <Icon name="back" />
+    </button>
   );
 }
 
@@ -3056,6 +3061,7 @@ export function LibraryPage() {
   const settings = useLibrarySettings();
   const { remote } = useTarget();
   const openSyncTrigger = useUi((s) => s.filter["library:openNativeSync"]);
+  const fromCompanion = useUi((s) => !!s.marketReturnCompanionId);
   const title = t(section.titleKey);
   const lead = t(section.leadKey);
   // The kept-alive sections share one inventory subscription and one set of counts.
@@ -3198,6 +3204,7 @@ export function LibraryPage() {
       setMarketSearch(query ?? null);
       api.ui.getState().set((s) => ({
         filter: { ...s.filter, "library:sec": "market", "library:marketKind": marketKind },
+        marketReturnCompanionId: null,
       }));
     },
     [api.ui],
@@ -3294,6 +3301,7 @@ export function LibraryPage() {
               return (
                 <section className="doc library-page lib-market-page">
                   <div className="head-row">
+                    {key === "market" ? <ReturnToCompanion /> : null}
                     <h1>{secTitle}</h1>
                     {key === "files" ? instructionsSwitch : null}
                     {key === "plugins" ? <LibraryPluginLink /> : null}
@@ -3333,6 +3341,7 @@ export function LibraryPage() {
             if (key === "market") {
               return (
                 <MarketView
+                  backButton={<ReturnToCompanion />}
                   searchRequest={marketSearch}
                   nativeStatus={nativeSummary}
                   onAfterInstall={refreshNativeStatus}
@@ -3425,16 +3434,15 @@ export function LibraryPage() {
   if (!scope.isGlobal && !scope.workspace)
     return (
       <section className="doc library-page">
-        <ReturnToCompanion />
+        {activeLibraryKey === "market" ? <ReturnToCompanion /> : null}
         <p role="alert">{t("library.agents.scopeMissing")}</p>
         <LibraryScopeButton scope={scope} />
       </section>
     );
   return (
     <>
-      <ReturnToCompanion />
       <span ref={bindScrollAnchor} aria-hidden="true" className="lib-scroll-anchor" />
-      {tier === "mobile" ? <LibraryMobileToolbar counts={sectionCounts} /> : null}
+      {tier === "mobile" && !fromCompanion ? <LibraryMobileToolbar counts={sectionCounts} /> : null}
       <KeepAlivePanels
         activeKey={activeLibraryKey}
         order={libraryOrder}

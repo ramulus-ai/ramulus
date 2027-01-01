@@ -68,6 +68,22 @@ it("keeps Market installs private to the current workspace and Agent and clears 
     expect(document.querySelector(".lib-mkt-targets [aria-label*='Companion']")?.getAttribute("aria-pressed")).toBe(
       "false",
     );
+    act(() => update("w-main", "codex"));
+    const companionId = store.getState().companions[0]!.companionId;
+    act(() =>
+      ui.getState().set((s) => ({
+        marketReturnCompanionId: companionId,
+        filter: { ...s.filter, "library:sec": "market" },
+      })),
+    );
+    expect(screen.getByRole("heading", { name: "Add Skill" })).toBeTruthy();
+    expect(document.querySelector(".lib-mkt-targets")).toBeNull();
+    expect(screen.getByText(/enabled for all Companions by default/)).toBeTruthy();
+    fireEvent.click((await screen.findAllByRole("button", { name: "Add Skill" }))[0]!);
+    fireEvent.click(await screen.findByRole("button", { name: "Install selected (1)" }));
+    await waitFor(() => expect(done).toHaveBeenCalledTimes(2));
+    expect(install.mock.calls[1]?.[0].targets).toBeUndefined();
+    expect(ui.getState().filter).toMatchObject({ "library:scope": "w-main", "library:agentFilter": "codex" });
   } finally {
     cleanup();
     store.stop();
@@ -391,6 +407,88 @@ it("continues Discover searches in Market and reveals the installed row in the o
   }
 }, 20000);
 
+it("uses the pane to continue short and filtered pages, deduplicates and retries an offline first page", async () => {
+  const client = createFixtureClient({ script: false, latencyMs: 0 });
+  const [item] = await client.librarySkillsMarket!();
+  if (!item) throw Error("Missing fixture Skill");
+  const first = { ...item, category: "dev" };
+  const second = { ...item, name: "second", id: "second", category: "testing" };
+  const pages = vi
+    .fn()
+    .mockResolvedValueOnce({ items: [first], nextPage: null, offline: true })
+    .mockResolvedValueOnce({ items: [first], nextPage: 3 })
+    .mockResolvedValueOnce({ items: [first, second, second], nextPage: 4 })
+    .mockResolvedValueOnce({ items: [second], nextPage: 5 });
+  client.librarySkillsMarketPage = pages;
+  const store = createHostStore(client, { treeCacheKey: null });
+  const ui = createUiStore(null);
+  let trigger: (() => void) | undefined;
+  vi.stubGlobal(
+    "IntersectionObserver",
+    class {
+      callback: (entries: { isIntersecting: boolean }[]) => void;
+      options: IntersectionObserverInit;
+      constructor(callback: (entries: { isIntersecting: boolean }[]) => void, options: IntersectionObserverInit) {
+        this.callback = callback;
+        this.options = options;
+      }
+      observe(node: Element) {
+        if (node.classList.contains("lib-mkt-load-more")) {
+          expect(this.options.root).toBe(node.closest(".pane-body"));
+          trigger = () => this.callback([{ isIntersecting: true }]);
+        }
+      }
+      disconnect() {}
+      unobserve() {}
+    },
+  );
+  function Inner() {
+    const api = { ui, host: store, platform: webPlatform(), overlays: useOverlays() } as unknown as ShellApi;
+    return (
+      <ShellContext.Provider value={api}>
+        <div className="pane-body">
+          <MarketView nativeStatus={null} onAfterInstall={vi.fn()} />
+        </div>
+      </ShellContext.Provider>
+    );
+  }
+  try {
+    store.start();
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    render(
+      <I18nProvider i18n={createI18n("en")}>
+        <HostProvider store={store}>
+          <UiContext.Provider value={ui}>
+            <OverlayProvider>
+              <Inner />
+            </OverlayProvider>
+          </UiContext.Provider>
+        </HostProvider>
+      </I18nProvider>,
+    );
+    await screen.findByText(/offline collection/);
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await screen.findByRole("button", { name: "Load more" });
+    fireEvent.click(screen.getByRole("button", { name: "Testing" }));
+    expect(screen.queryByText(first.name)).toBeNull();
+    act(() => {
+      trigger!();
+      trigger!();
+    });
+    await screen.findByText("second");
+    expect(screen.getAllByText("second")).toHaveLength(1);
+    act(() => trigger!());
+    await screen.findByText("All results loaded");
+    expect(pages.mock.calls.map((call) => call[2].page)).toEqual([0, 0, 3, 4]);
+    expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+  } finally {
+    cleanup();
+    store.stop();
+    client.dispose();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("retries the same Skills page and ignores late pages after a new search", async () => {
   const client = createFixtureClient({ script: false, latencyMs: 0 });
   const [skill] = await client.librarySkillsMarket!();
@@ -442,6 +540,7 @@ it("retries the same Skills page and ignores late pages after a new search", asy
     const more = await screen.findByRole<HTMLButtonElement>("button", { name: "Load more" });
     fireEvent.click(more);
     await waitFor(() => expect(more.disabled).toBe(false));
+    expect(more.textContent).toContain("Retry");
     expect(screen.getByText("first-0")).toBeTruthy();
     fireEvent.click(more);
     await screen.findByText("second-0");

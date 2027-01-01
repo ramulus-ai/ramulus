@@ -830,6 +830,11 @@
   color: var(--text);
 }
 
+.companion-pin-sub[data-tone="draft"] b {
+  margin-inline-end: 3px;
+  color: var(--brand-accent);
+}
+
 .companion-row-preview[data-tone="draft"] b {
   color: var(--brand-accent);
 }
@@ -2802,26 +2807,43 @@
 
 .companion-capability-list {
   display: grid;
-  gap: 8px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 2px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 
 .companion-capability-item {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr) auto auto auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 11px;
-  min-height: 62px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-control);
-  background: var(--raised);
-  transition:
-    border-color var(--motion-feedback) var(--ease-standard),
-    background var(--motion-feedback) var(--ease-standard);
+  gap: 8px;
+  min-height: 44px;
 }
 
-.companion-capability-item[data-enabled="true"] {
-  background: var(--chrome-well);
+.companion-capability-list .companion-capability-item {
+  padding: 4px 8px;
+  border-radius: var(--radius-control);
+  transition: background var(--motion-feedback) var(--ease-standard);
+}
+
+.companion-capability-list .companion-capability-item:has(.switch:enabled) {
+  cursor: pointer;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .companion-capability-list .companion-capability-item:has(.switch:enabled):hover {
+    background: var(--hover);
+  }
+}
+
+/* Let the original brand or glyph sit directly on the list surface in either theme. */
+:root .companion-cfg-section .companion-capability-item > .svc-brand-tile,
+:root .companion-capability-list .companion-capability-item > .lib-item-icon.svc-brand-tile {
+  background: transparent;
+  border: 0;
+  box-shadow: none;
 }
 
 .companion-capability-item-copy {
@@ -2847,10 +2869,6 @@
   white-space: nowrap;
 }
 
-.companion-capability-reset {
-  white-space: nowrap;
-}
-
 .companion-capability-empty {
   display: grid;
   place-items: center;
@@ -2867,24 +2885,16 @@
   color: var(--brand-accent);
 }
 
-.companion-capability-connector .companion-capability-item {
-  grid-template-columns: auto minmax(0, 1fr) auto;
+.companion-connector-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 @container (max-width: 600px) {
-  .companion-capability-item {
-    grid-template-columns: auto minmax(0, 1fr) auto;
-  }
-
-  .companion-capability-item > .companion-capability-reset,
-  .companion-capability-item > .btn:not(.companion-capability-reset) {
+  .companion-capability-item > .companion-connector-actions {
     grid-column: 2 / -1;
     justify-self: start;
-  }
-
-  .companion-capability-item > .switch {
-    grid-column: 3;
-    grid-row: 1;
   }
 }
 
