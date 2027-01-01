@@ -792,10 +792,6 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     reducedMotion: boolean;
   } | null>(null);
   const backMotion = useRef<ReturnType<typeof createMobileBackMotion> | null>(null);
-  const clearBackMotion = useCallback(() => {
-    backMotion.current?.clear();
-    backMotion.current = null;
-  }, []);
 
   useLayoutEffect(() => {
     const app = root.current;
@@ -805,13 +801,17 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
     const motion = createMobileBackMotion(app, stage, d.viewportWidth, cssZoom);
     backMotion.current = motion;
     motion.paint(d.lastX - d.startX);
-    return clearBackMotion;
-  }, [swipingBack, root, cssZoom, clearBackMotion]);
+    // Keep the Stage above the preview until React hides the Hub in this same commit.
+    return () => {
+      motion.clear();
+      backMotion.current = null;
+    };
+  }, [swipingBack, root, cssZoom]);
 
   const resetSwipeVisuals = useCallback(() => {
     swipeSettle.current?.animation.cancel();
     swipeSettle.current = null;
-    clearBackMotion();
+    backMotion.current?.cancelFrame();
     removeTouchMove.current?.();
     removeTouchMove.current = null;
     setPreviewInspector(false);
@@ -836,7 +836,7 @@ export const Shell = memo(function Shell({ synthetic, settings }: ShellProps) {
       }
     }
     setSwipingBack(false);
-  }, [root, clearBackMotion]);
+  }, [root]);
 
   // The swipe already paints the incoming Hub. Never replay its entrance on release.
   useLayoutEffect(() => {

@@ -476,6 +476,17 @@ describe("responsive shell transitions and mobile-native UX", () => {
       expect(app.dataset.mobileView).toBe("detail");
       expect(app.dataset.swipeSettle).toBe("return");
       expect(stage.style.translate).toBe("0px");
+      await act(async () => {
+        finishes.shift()!();
+        await Promise.resolve();
+        // The finish callback may run a frame before React hides the preview.
+        expect(app.classList.contains("is-swiping-back")).toBe(!!app.querySelector(".mob-swipe-shadow"));
+      });
+      expect(app.querySelector(".mob-swipe-shadow")).toBeNull();
+      expect(app.classList.contains("is-swiping-back")).toBe(false);
+      expect(stage.style.translate).toBe("");
+
+      swipe(38);
       swipe(180);
       expect(app.dataset.mobileView).toBe("hub");
       expect(app.dataset.swipeSettle).toBe("commit");

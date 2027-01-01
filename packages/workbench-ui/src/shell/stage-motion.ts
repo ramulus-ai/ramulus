@@ -584,6 +584,7 @@ export function createMobileBackMotion(app: HTMLElement, stage: HTMLElement, wid
   };
   return {
     paint,
+    cancelFrame,
     schedule(distance: number) {
       pending = distance;
       if (frame !== null) return;
