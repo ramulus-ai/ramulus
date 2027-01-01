@@ -40,6 +40,7 @@ export {
   type DesktopTrayItem,
   type DesktopTrayPalette,
   type DesktopTrayState,
+  type DesktopUpdateReminder,
   type DesktopUpdateStatus,
   type DesktopUpgradeAttempt,
   type DesktopUpgradeChannel,

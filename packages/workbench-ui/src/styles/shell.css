@@ -5632,6 +5632,20 @@ html.touch-dragging * {
   min-height: 38px;
   padding: 7px 15px;
 }
+.update-notice.is-floating:has(.update-skip) {
+  width: 432px;
+}
+.update-choices:has(.update-skip) {
+  flex: 1 1 auto;
+}
+.update-choices:has(.update-skip) .btn {
+  padding-inline: 11px;
+}
+.update-choices .btn.update-skip {
+  color: var(--secondary);
+  margin-inline-end: auto;
+  padding-inline: 8px;
+}
 .update-choices .update-size {
   font-size: var(--text-nav);
   font-weight: var(--weight-medium);
@@ -5689,6 +5703,9 @@ html.touch-dragging * {
   .update-choices .btn {
     padding-inline: 12px;
   }
+  .update-choices:has(.update-skip) .btn.primary {
+    flex-basis: 100%;
+  }
 }
 @container notice (max-width: 334px) {
   .update-choices {
@@ -5726,7 +5743,7 @@ html.touch-dragging * {
   .update-actions {
     min-height: 44px;
   }
-  .update-notice :is(.btn, .ibtn),
+  .app .update-notice :is(.btn, .ibtn),
   .release-notes,
   .btn.update-entry {
     min-height: 44px;

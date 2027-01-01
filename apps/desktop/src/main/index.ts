@@ -25,6 +25,7 @@ import type {
   DesktopQuickEntryRequest,
   DesktopTrayAction,
   DesktopTrayState,
+  DesktopUpdateReminder,
   DesktopUpgradeHostHealth,
   SystemPermissionGuideOpenOptions,
   SystemPermissionGuideState,
@@ -2338,6 +2339,9 @@ async function installDesktopUpdate() {
   }
   return started;
 }
+handle("ramulus:desktop-updater-reminder", (_win, request: DesktopUpdateReminder) =>
+  updaterController.setReminder(request),
+);
 handle("ramulus:desktop-updater-dismiss", () => updaterController.dismiss());
 
 handle("ramulus:consume-pending-deep-links", (win) => {
