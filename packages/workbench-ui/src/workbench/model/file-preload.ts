@@ -3,7 +3,7 @@
 // React 19's 300ms Suspense fallback stalls, late HTTP fetches, and frame-0 FileSession churn.
 import type { HostStore } from "@ramulus/client";
 import { binaryFilePreview, type ChangeArea, type FileContent, textFilePreviewKind } from "@ramulus/core";
-import { diffTarget, keyType, wsAndRest } from "../keys.ts";
+import { diffTarget, keyArg, keyType, wsAndRest } from "../keys.ts";
 import { preloadComposerEditor } from "../LazyComposerEditor.tsx";
 import {
   BrowserView,
@@ -18,6 +18,7 @@ import {
   NewAgentDraft,
   PluginTab,
   ProjectDetail,
+  prefetchConversation,
   TerminalView,
   WorktreeDiffView,
 } from "../lazy-surfaces.ts";
@@ -221,59 +222,37 @@ export function preloadDiffViewForPath(path?: string): void {
   if (path) void preloadLanguageForPath(path);
 }
 
-/** Preloads the lazy surface chunk for any Workbench/Companion tab key. */
-function preloadWorkbenchTabSurface(tabKey: string): void {
-  if (!tabKey) return;
-  const type = keyType(tabKey);
-  switch (type) {
+/** Resolve the view alone. A touch can still become a scroll or a drag. */
+function workbenchTabSurface(key: string) {
+  switch (keyType(key)) {
     case "agent":
-      void Conversation.preload();
-      break;
+      return Conversation;
     case "new":
-      void NewAgentDraft.preload();
-      break;
-    case "file": {
-      const { ws, rest } = wsAndRest(tabKey);
-      preloadFileViewForPath(rest, ws ? getFileViewMode(ws, rest) : undefined);
-      break;
-    }
-    case "diff": {
-      const { path } = diffTarget(tabKey);
-      preloadDiffViewForPath(path);
-      break;
-    }
+      return NewAgentDraft;
+    case "file":
+      return FileView;
+    case "diff":
+      return DiffView;
     case "wtdiff":
-      void WorktreeDiffView.preload();
-      break;
+      return WorktreeDiffView;
     case "term":
-      void TerminalView.preload();
-      break;
+      return TerminalView;
     case "browser":
-      void BrowserView.preload();
-      break;
+      return BrowserView;
     case "devices":
-      void DevicesView.preload();
-      break;
+      return DevicesView;
     case "computer":
-      void ComputerTabView.preload();
-      break;
+      return ComputerTabView;
     case "context":
-      void ContextInspector.preload();
-      break;
+      return ContextInspector;
     case "goal":
-      void GoalEditorView.preload();
-      break;
+      return GoalEditorView;
     case "graph":
-      void GraphView.preload();
-      break;
+      return GraphView;
     case "plugin":
-      void PluginTab?.preload();
-      break;
+      return PluginTab;
     case "project":
-      void ProjectDetail.preload();
-      break;
-    default:
-      break;
+      return ProjectDetail;
   }
 }
 
@@ -515,9 +494,27 @@ export function prefetchWorkspaceCommitDiff(
 }
 
 /** Unified tab prefetch hook called by `ShellApi.openTab`, `replaceKey`, and tab strip intent handlers. */
-export function prefetchWorkbenchTab(host: HostStore, key: string, priority: PrefetchPriority = "commit"): void {
+export function prefetchWorkbenchTab(
+  host: HostStore,
+  key: string,
+  priority: PrefetchPriority | "surface" = "commit",
+): void {
   if (!key) return;
+  if (priority === "surface") {
+    void workbenchTabSurface(key)?.preload();
+    return;
+  }
   const type = keyType(key);
+  if (type === "agent") {
+    const agentId = keyArg(key);
+    if (agentId) {
+      // Keep data warming on the same path as pointer-down and mobile Hub opens.
+      // Palette, keyboard, restore and programmatic opens otherwise used to warm
+      // only the lazy chunk and waited for Conversation to mount before reading.
+      void prefetchConversation(host, agentId, priority);
+      return;
+    }
+  }
   if (type === "file") {
     const { ws, rest } = wsAndRest(key);
     prefetchWorkspaceFile(host, ws, rest, { priority });
@@ -529,7 +526,27 @@ export function prefetchWorkbenchTab(host: HostStore, key: string, priority: Pre
     else prefetchWorkspaceDiff(host, ws, area, path, { priority });
     return;
   }
-  preloadWorkbenchTabSurface(key);
+  void workbenchTabSurface(key)?.preload();
+}
+
+/** Warm up to two neighbors on either side of the focused tab, one at a time.
+ * Conversation tails use the bounded background-read path. Leave file contents,
+ * preview decoders, grammars and terminal sessions until intent. */
+export function scheduleAdjacentTabs(host: HostStore, keys: readonly string[]) {
+  if (keys.length === 0 || typeof window === "undefined" || isDataSaverEnabled()) return;
+  const steps: Array<() => Promise<unknown>> = [];
+  for (const key of keys) {
+    const surface = workbenchTabSurface(key);
+    if (!surface) continue;
+    steps.push(() => {
+      if (keyType(key) === "agent") {
+        const id = keyArg(key);
+        if (id) return prefetchConversation(host, id, "hover");
+      }
+      return surface.preload();
+    });
+  }
+  return scheduleIdleSteps(steps);
 }
 
 /** Warm the active surface only. Opening a conversation should not parse the entire file inspector. */
@@ -539,7 +556,14 @@ export function scheduleWorkbenchIdlePrewarm(opts?: { forceInTest?: boolean; fil
   if (!opts?.forceInTest && isVitestEnv()) return;
   const steps: Array<() => Promise<unknown>> = opts?.files
     ? [() => FileView.preload(), () => SourcePreview.preload(), () => DocumentPreview.preload()]
-    : [() => preloadComposerEditor(), () => NewAgentDraft.preload(), () => Conversation.preload()];
+    : [() => Conversation.preload(), () => preloadComposerEditor(), () => NewAgentDraft.preload()];
+  idlePrewarms.set(
+    surface,
+    scheduleIdleSteps(steps, () => idlePrewarms.delete(surface)),
+  );
+}
+
+function scheduleIdleSteps(steps: Array<() => Promise<unknown>>, onSkip?: () => void) {
   let cancelled = false;
   let timer: number | undefined;
   let idle: number | undefined;
@@ -560,19 +584,19 @@ export function scheduleWorkbenchIdlePrewarm(opts?: { forceInTest?: boolean; fil
     if (cancelled) return;
     if (document.hidden) return schedule();
     if (isDataSaverEnabled()) {
-      idlePrewarms.delete(surface);
+      onSkip?.();
       return;
     }
     const task = steps.shift();
     if (task) void task().then(schedule, schedule);
   };
-  idlePrewarms.set(surface, () => {
+  schedule();
+  return () => {
     cancelled = true;
     window.clearTimeout(timer);
     if (idle !== undefined) window.cancelIdleCallback?.(idle);
     document.removeEventListener("visibilitychange", schedule);
-  });
-  schedule();
+  };
 }
 
 /** Test helper: resets idle prewarm flag, hover counters, and stream ticket cache between isolated test runs. */

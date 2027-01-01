@@ -75,6 +75,35 @@ const LookStudio = deferredSurface(() =>
   import("../companion/LookStudio.tsx").then((m) => ({ default: m.LookStudio })),
 );
 
+/** Preload the concrete surface behind one Companion tab without mounting it or starting its hooks. */
+export function preloadCompanionTabSurface(tabKey: string): Promise<void> {
+  switch (keyType(tabKey)) {
+    case "companion-talk":
+      return CompanionTalkView.preload();
+    case "companion-matters":
+      return CompanionMattersView.preload();
+    case "companion-triggers":
+      return CompanionTriggersView.preload();
+    case "companion-memory":
+      return CompanionWorkspaceMemoryView.preload();
+    case "companion-market":
+    case "companion-capabilities":
+      return CompanionCapabilitiesView.preload();
+    case "companion-settings":
+      return CompanionSettingsView.preload();
+    case "companion-studio":
+      return LookStudio.preload();
+    case "companion-workspace":
+      return CompanionWorkspacesPane.preload();
+    case "companion-turn":
+      return CompanionTurnDetailView.preload();
+    case "companion-empty":
+      return CompanionEmptySanctuary.preload();
+    default:
+      return Promise.resolve();
+  }
+}
+
 export async function preloadCompanionSurfaces(): Promise<void> {
   await Promise.all([
     CompanionTalkView.preload(),

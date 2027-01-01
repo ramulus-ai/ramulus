@@ -38,13 +38,13 @@ import { deferredSurface, lazyModule, SurfacePending } from "../ui/lazy-chunk.ts
 import type { MenuItem } from "../ui/overlays.tsx";
 import { useWorkbenchTabInfo, workbenchTabSlotFamily } from "../workbench/index.tsx";
 import { wsAndRest } from "../workbench/keys.ts";
-import { prefetchWorkbenchTab } from "../workbench/model/file-preload.ts";
 import {
   clearFileSession,
   describeDirtyFileKey,
   dirtyFileKeysOf,
   useFileDirty,
 } from "../workbench/model/file-sessions.ts";
+import { prefetchCompanionTab, scheduleAdjacentCompanionTabs } from "./companion-preload.ts";
 
 const companionViews = lazyModule(() => import("./companion-views.tsx"));
 const CompanionSidebar = companionViews.pick("CompanionSidebar", null);
@@ -66,6 +66,10 @@ const LazyCompanionAvatar = deferredSurface(
 
 export function preloadCompanionDestination(): Promise<void> {
   return companionViews.preload();
+}
+
+function preloadCompanionTabSurface(key: string): Promise<void> {
+  return companionViews.load().then((module) => module.preloadCompanionTabSurface(key));
 }
 
 const COMPANION_PANEL_TABS: RightDef["tabs"] = [
@@ -340,10 +344,9 @@ export const companionDestination: DestDef = {
         });
     },
     prefetch: (host, key, priority) => {
-      if (key.startsWith("file:") || key.startsWith("diff:") || key.startsWith("wtdiff:")) {
-        prefetchWorkbenchTab(host, key, priority);
-      }
+      void prefetchCompanionTab(host, key, priority ?? "commit", preloadCompanionTabSurface);
     },
+    warmAdjacent: (host, keys) => scheduleAdjacentCompanionTabs(host, keys, preloadCompanionTabSurface),
     slotFamily: (key) => workbenchTabSlotFamily(key),
     newTabItems: (api: ShellApi, paneId: string): MenuItem[] => {
       const t = api.t;

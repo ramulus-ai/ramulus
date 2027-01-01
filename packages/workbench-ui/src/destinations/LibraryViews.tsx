@@ -2854,7 +2854,11 @@ const ResourcePage = memo(function ResourcePage({
           ) : null}
 
           {kind === "skill" && !focused && !selectMode ? (
-            <BuiltinSkillsSection catalog={builtinCatalog} onOpenNativeSync={onOpenNativeSync} />
+            <BuiltinSkillsSection
+              catalog={builtinCatalog}
+              loading={unmanagedSummary.loading}
+              onOpenNativeSync={onOpenNativeSync}
+            />
           ) : null}
 
           {!search &&
@@ -3049,7 +3053,6 @@ function ReturnToCompanion() {
 }
 
 export function LibraryPage() {
-  useEnsureDeferredSnapshot(true, "library", "accounts");
   const api = useShell();
   const t = useT();
   const host = useHostStore();

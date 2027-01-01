@@ -1,6 +1,6 @@
 import { createI18n } from "@ramulus/i18n";
-import { cleanup, fireEvent, render, waitFor } from "@testing-library/react";
-import { Suspense } from "react";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { StrictMode, Suspense } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { I18nProvider } from "../i18n.tsx";
 import { ErrorBoundary } from "./errors.tsx";
@@ -47,6 +47,47 @@ describe("lazy-chunk recovery & ErrorBoundary", () => {
     expect(view.container.querySelector(".surface-pending")).toBeNull();
     view.unmount();
     expect(render(<Page />).getByText("Ready")).toBeTruthy();
+  });
+
+  it("shares a cold import across interrupted visits and keeps the loaded view mounted", async () => {
+    const Ready = ({ title }: { title: string }) => <input aria-label={title} />;
+    let finish!: () => void;
+    const pending = new Promise<{ default: typeof Ready }>((resolve) => {
+      finish = () => resolve({ default: Ready });
+    });
+    const load = vi.fn(() => pending);
+    const Page = deferredSurface(load, <span>Pending</span>);
+    const view = (title: string) => (
+      <StrictMode>
+        <Page title={title} />
+      </StrictMode>
+    );
+    const ui = render(view("one"));
+    ui.rerender(<div>Other tab</div>);
+    ui.rerender(view("two"));
+    expect(ui.getByText("Pending")).toBeTruthy();
+    await act(async () => finish());
+    const input = ui.getByLabelText("two");
+    ui.rerender(view("three"));
+    expect(ui.getByLabelText("three")).toBe(input);
+    expect(load).toHaveBeenCalledOnce();
+  });
+
+  it("retries a failed pane import in place without suspending the shell", async () => {
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const load = vi.fn(async () => ({ default: () => <div>Recovered</div> }));
+    load.mockRejectedValueOnce(new Error("Offline"));
+    const Page = deferredSurface(load);
+    const ui = render(
+      <ErrorBoundary label="Failed" retry="Retry">
+        <Page />
+      </ErrorBoundary>,
+    );
+    await ui.findByRole("alert");
+    expect(load).toHaveBeenCalledOnce();
+    fireEvent.click(ui.getByRole("button", { name: "Retry" }));
+    await ui.findByText("Recovered");
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it("keeps an inline wait within the control and exposes the localized progress label", () => {

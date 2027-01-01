@@ -892,9 +892,11 @@ export function useBuiltinSkillSearch(enabled: boolean, search: string) {
 
 export function BuiltinSkillsSection({
   catalog: { builtins, matches, search },
+  loading = false,
   onOpenNativeSync,
 }: {
   catalog: ReturnType<typeof useBuiltinSkillSearch>;
+  loading?: boolean;
   onOpenNativeSync?: (tab?: "sync" | "conflicts" | "inventory", options?: { includeBuiltins?: boolean }) => void;
 }) {
   const t = useT();
@@ -1066,7 +1068,7 @@ export function BuiltinSkillsSection({
         open={
           search
             ? searchOpen
-            : (sectionOpen ?? (management.remote && !library.some((e) => e.resource.kind === "skill")))
+            : (sectionOpen ?? (!loading && management.remote && !library.some((e) => e.resource.kind === "skill")))
         }
         onToggle={search ? setSearchOpen : setSectionOpen}
         summary={

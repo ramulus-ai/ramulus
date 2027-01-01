@@ -48,8 +48,10 @@ export interface TabsDef {
    * Return `true` synchronously when nothing needs confirmation, or a Promise resolving to whether to proceed.
    */
   beforeClose?: (api: ShellApi, keys: readonly string[]) => boolean | Promise<boolean>;
-  /** Optional eager chunk + data prefetch invoked immediately on tab open / navigation intent. */
-  prefetch?: (host: HostStore, key: string, priority?: "hover" | "commit") => void;
+  /** Prepare code only on an ambiguous touch, or code and data for navigation. */
+  prefetch?: (host: HostStore, key: string, priority?: "surface" | "hover" | "commit") => void;
+  /** Prepare nearby open tabs during idle. Conversation tabs may warm their bounded tail in the Host cache. */
+  warmAdjacent?: (host: HostStore, keys: readonly string[]) => (() => void) | undefined;
   /**
    * Optional continuity slot family: when `replaceKey(from, to)` swaps one tab in place with another key
    * sharing the same non-null family, Stage preserves the mounted TabPanelSlot across the swap so

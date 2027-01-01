@@ -2901,8 +2901,16 @@
   }
 }
 .lib-view-stage {
+  --lib-stage-min-height: clamp(320px, 50dvh, 520px);
   position: relative;
   min-width: 0;
+  min-height: var(--lib-stage-min-height);
+}
+.lib-view-stage > .rm-ka-panel[data-panel-active="true"] {
+  min-height: var(--lib-stage-min-height);
+}
+.lib-view-stage > .rm-ka-panel[data-panel-active="true"] > :is(.library-page, .surface-pending) {
+  min-height: var(--lib-stage-min-height);
 }
 .lib-tab-panel {
   animation: lib-tab-enter var(--motion-surface) var(--ease-expo);

@@ -3053,6 +3053,11 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
 
     const store = createHostStore(customClient, { reconnectDelayMs: 50 });
     store.start();
+    await waitFor(() => expect(store.getState().connection).toBe("live"));
+    const read = vi.spyOn(customClient, "conversation");
+    void store.loadConversation("a-load", { silent: true, prefetch: true, intent: "hover" });
+    expect(store.getState().conversations["a-load"]?.status).toBe("loading");
+    const promote = vi.spyOn(store, "loadConversation");
     const ui = createUiStore(null);
     const i18n = createI18n("zh-CN");
 
@@ -3092,6 +3097,8 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     );
 
     await waitFor(() => expect(container.querySelector(".thread-loading .thread-skel")).toBeTruthy());
+    expect(promote).toHaveBeenCalledWith("a-load", { silent: true, reuseCurrent: true });
+    await waitFor(() => expect(read).toHaveBeenCalledOnce());
 
     await act(async () => store.stop());
     expect(container.querySelector(".notice.err")).toBeNull();

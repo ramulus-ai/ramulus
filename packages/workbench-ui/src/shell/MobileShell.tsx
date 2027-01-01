@@ -122,7 +122,7 @@ import { MobileHostLabel } from "../workbench/HostChip.tsx";
 import { openWorkspaceIdentityDialog } from "../workbench/IdentityPickerDialog.tsx";
 import { agentKey, keyArg, keyType, termKey } from "../workbench/keys.ts";
 import { attentionKey, stateKey, useAgentLabel } from "../workbench/labels.ts";
-import { NewAgentDraft } from "../workbench/lazy-surfaces.ts";
+import { NewAgentDraft, prefetchConversation } from "../workbench/lazy-surfaces.ts";
 import { sidebarAgentWorktrees, summarizeOwnedSessions } from "../workbench/model/agent-ownership.ts";
 import { localizePermissionOption, pendingApprovalText } from "../workbench/model/approval-guidance.ts";
 import { sameCrumbName } from "../workbench/model/crumb.ts";
@@ -715,6 +715,12 @@ function preloadPhoneCompanion() {
   void InboxCompanions.preload();
   void preloadCompanionDestination();
   void CompanionTalkView.preload();
+}
+
+// Touch has no hover interval. Start only the view import, so scrolling past a
+// destination cannot select it or start its Host work.
+function prepareMobileView(preload?: () => void) {
+  return { onPointerDown: preload, onFocus: preload };
 }
 
 /** Keep the scroll container and its filter intact while reading a conversation or previewing Back. */
@@ -1811,6 +1817,10 @@ function MobileTabRow({
         data-drag-armed={longPress.dragArmed ? "true" : undefined}
         onPointerDown={(e) => {
           if ((e.target as Element | null)?.closest(".mob-tab-act, .mob-tab-x")) return;
+          if (!current && e.button === 0 && !e.ctrlKey && (e.target as Element).closest(".mob-tab-main")) {
+            if (agent && !agent.archived) void prefetchConversation(api.host, agent.id, "commit");
+            else tabs.prefetch?.(api.host, tabKey, "surface");
+          }
           longPress.onPointerDown(e);
         }}
         onPointerMove={longPress.onPointerMove}
@@ -1936,6 +1946,7 @@ export function MobileSubStrip({ activeKey }: { activeKey?: string | null }) {
           role="tab"
           className="mob-subpill"
           aria-selected={destId === d.id}
+          {...prepareMobileView(api.dests[d.id].preload)}
           onClick={() => {
             triggerHaptic(api.platform, api.ui, "selection");
             api.ui
@@ -1977,12 +1988,8 @@ function MobileSubAgentRow({
       data-native-subagent={sub.nativeSubagent ? "true" : undefined}
       {...subMenu}
       onPointerDown={(e) => {
-        if (!sub.archived && e.button === 0 && !e.ctrlKey && !api.host.getState().conversations[sub.id]) {
-          void api.host.loadConversation(sub.id, {
-            silent: true,
-            prefetch: true,
-            intent: "commit",
-          });
+        if (!sub.archived && e.button === 0 && !e.ctrlKey) {
+          void prefetchConversation(api.host, sub.id, "commit");
         }
         subMenu.onPointerDown(e);
       }}
@@ -2871,7 +2878,9 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
   const showWelcomeBanner = !onboarded && !welcomeDismissed && !isNoHostEmpty && !isDemoActive;
   const showFab = !isNoHostEmpty && (workspaces.length > 0 || !conn.isDegraded);
 
-  // Scanning the Hub warms only saved tails. Pointer-down starts the Host read for the chosen card.
+  // Warm a bounded set of visible conversation tails in the background. The Client SDK keeps
+  // this speculative work behind its connection/data-saver checks and bounded read budget. A
+  // pointer-down still upgrades the chosen card immediately when it is not ready yet.
   const hubScrollRef = useRef<HTMLDivElement | null>(null);
   useSidebarScroll(hubScrollRef, activeWsId ?? "*", `${view}:${status}`, "", !peeking);
   const mobileWarmupRef = useRef<{ key: string; ids: readonly string[] } | null>(null);
@@ -2880,7 +2889,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
       if (peeking || conn.phase !== "live" || document.visibilityState === "hidden") return;
       const agent = allAgentsById.get(agentId);
       if (!agent || agent.archived) return;
-      void api.host.loadConversation(agentId, { silent: true, prefetch: true, intent: "viewport" });
+      void prefetchConversation(api.host, agentId, "hover");
     },
     [allAgentsById, api.host, conn.phase, peeking],
   );
@@ -2921,13 +2930,13 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
             started = true;
             for (const agentId of candidates) prefetchMobileConversation(agentId);
           },
-          { timeout: 900 },
+          { timeout: 450 },
         );
       } else {
         started = true;
         for (const agentId of candidates) prefetchMobileConversation(agentId);
       }
-    }, 240);
+    }, 80);
     let idleId: number | null = null;
     return () => {
       if (timer !== null) clearTimeout(timer);
@@ -2940,7 +2949,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     };
   }, [activeWsId, allAgentsById, conn.phase, disclosures, peeking, prefetchMobileConversation, visible]);
 
-  // Keep a rolling window of local tails while scrolling through a long Hub.
+  // Keep a rolling window of nearby tails while scrolling through a long Hub.
   useEffect(() => {
     if (
       peeking ||
@@ -3735,6 +3744,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
                   type="button"
                   className="mob-plan-tile"
                   data-dest={id}
+                  {...prepareMobileView(d.preload)}
                   onClick={() => {
                     triggerHaptic(api.platform, api.ui, "selection");
                     api.ui.getState().set(() => ({
@@ -3777,6 +3787,7 @@ function MobileMoreHub({ peeking = false }: { peeking?: boolean }) {
                   type="button"
                   className="mob-dest-tile"
                   data-dest={id}
+                  {...prepareMobileView(d.preload)}
                   onClick={() => {
                     triggerHaptic(api.platform, api.ui, "selection");
                     api.ui.getState().set(() => ({
@@ -4079,7 +4090,11 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
 
   const companionPose = companionSummary.pose;
   const warmCompanion = () => {
-    if (selectedTab === "companion" || !companionSummary.allCompanions.length) return;
+    if (selectedTab === "companion") return;
+    if (!companionSummary.allCompanions.length) {
+      void EmptyCompanionInbox.preload();
+      return;
+    }
     const state = api.ui.getState();
     if (state.prefs.lowBandwidthMode !== "on" && !isDataSaverEnabled()) preloadPhoneCompanion();
     if (state.companionPreviewAccepted) void prepareCompanionInbox(api.host, state.selectedCompanionRef);
@@ -4165,6 +4180,7 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
         aria-label={t("mobile.tab.create")}
         ref={selection.setItemRef("create")}
         aria-current={selectedTab === "create" ? "page" : undefined}
+        {...prepareMobileView(NewAgentDraft.preload)}
         onClick={() => selectTab("create")}
       >
         <span className="mob-create-orb" aria-hidden="true">
@@ -4178,6 +4194,7 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
         className="mob-btab"
         ref={selection.setItemRef("computer")}
         aria-current={selectedTab === "computer" ? "page" : undefined}
+        {...prepareMobileView(api.dests.computer.preload)}
         onClick={() => selectTab("computer")}
       >
         <span className="mob-btab-ic">

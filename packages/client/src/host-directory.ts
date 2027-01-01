@@ -9489,6 +9489,15 @@ export function createHostDirectoryStore(
         /* unresolved host */
       }
     },
+    async prefetchCompanionMessages(companionId, intent) {
+      try {
+        const { entry, value } = resolve(companionId);
+        if (!entry.enabled) return;
+        await entry.store.prefetchCompanionMessages?.(value, intent);
+      } catch {
+        /* unresolved host */
+      }
+    },
     async loadOlderCompanionMessages(companionId, limit) {
       const { entry, value } = route(companionId);
       await entry.store.loadOlderCompanionMessages?.(value, limit);

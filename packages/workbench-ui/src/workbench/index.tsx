@@ -87,7 +87,7 @@ import {
 import { resolveWorkbenchCrumb } from "./model/crumb.ts";
 import { pendingFirstPrompt } from "./model/entries.ts";
 import { findWorktreeFamily, hostFsDraftWorkspace } from "./model/file-navigation.ts";
-import { prefetchWorkbenchTab, scheduleWorkbenchIdlePrewarm } from "./model/file-preload.ts";
+import { prefetchWorkbenchTab, scheduleAdjacentTabs, scheduleWorkbenchIdlePrewarm } from "./model/file-preload.ts";
 import { clearFileSession, describeDirtyFileKey, dirtyFileKeysOf, useFileDirty } from "./model/file-sessions.ts";
 import { useWorkbenchInspectorWorkspace } from "./model/inspector-workspace.ts";
 import { fileMentionToken } from "./model/mentions.ts";
@@ -1378,6 +1378,7 @@ export function workbenchDest(): DestDef {
       bodyFlex: (key) => FLEX_TYPES.has(keyType(key)),
       wsOf: wsOfKey,
       prefetch: prefetchWorkbenchTab,
+      warmAdjacent: scheduleAdjacentTabs,
       slotFamily: workbenchTabSlotFamily,
       beforeClose: (api, keys) => {
         const dirtyKeys = dirtyFileKeysOf(keys);

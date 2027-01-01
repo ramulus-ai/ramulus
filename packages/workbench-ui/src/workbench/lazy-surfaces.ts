@@ -1,6 +1,7 @@
 // Shared lazy Workbench tab & inspector surfaces.
 // Sharing one `deferredSurface` / `recoverableLazy` wrapper across Workbench, Companion, Right Sidebar,
 // and the preload engine ensures preloaded chunks render synchronously on frame 0 everywhere.
+import type { HostStore } from "@ramulus/client";
 import { createElement } from "react";
 import { storeBuild } from "../plugins/channel.ts";
 import { deferredSurface, recoverableLazy, SurfacePending } from "../ui/lazy-chunk.tsx";
@@ -50,6 +51,14 @@ export const Conversation = deferredSurface(
   createElement(ThreadPanePending),
 );
 export const preloadConversation = () => Conversation.preload();
+
+/** Start both halves of a conversation visit before the tab is selected. */
+export function prefetchConversation(host: HostStore, agentId: string, intent: "hover" | "commit") {
+  const surface = preloadConversation();
+  void host.loadConversation(agentId, { silent: true, prefetch: true, intent });
+  return surface;
+}
+
 export const NewAgentDraft = deferredSurface(() =>
   import("./NewAgent.tsx").then((m) => ({ default: m.NewAgentDraft })),
 );
