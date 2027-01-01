@@ -244,7 +244,7 @@ export class PluginDrafts {
   }
   list(actor: PluginActor, workspace: string) {
     const items = this.#summaries(actor, workspace, actor.id);
-    return { items, seq: this.#ctx.changes(actor.id, workspace, -1).seq };
+    return { items, seq: this.#ctx.changesFor(actor, workspace, -1).seq };
   }
   #revisionSnapshot(actor: PluginActor, workspace: string, id: string, revision: number) {
     const { owner, draft } = this.#get(actor, workspace, id);
@@ -907,7 +907,7 @@ export class PluginDrafts {
 
   #build(owner: string, draft: StoredDraft, caller: PluginActor, sample: PluginActor) {
     const live = (actor: PluginActor) => {
-      const current = this.#ctx.options.resolve(actor.id, draft.workspaceId);
+      const current = this.#ctx.options.resolve(actor.authority ?? actor.id, draft.workspaceId);
       return (
         current?.id === actor.id &&
         current.kind === actor.kind &&

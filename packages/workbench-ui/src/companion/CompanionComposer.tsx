@@ -104,6 +104,7 @@ import {
 } from "./companion-composer-refs.ts";
 import { setCompanionComposerListening } from "./companion-motion.ts";
 import { type CompanionReplyQuote, formatQuotedMessage } from "./companion-reply-quote.ts";
+import { type CompanionPluginWorkspace, choosePluginWorkspace } from "./plugin-workspace.ts";
 import { draftImageRatios, useCompanionDraft, type useCompanionVoice } from "./use-companion.ts";
 
 interface CompanionDraftAttachment {
@@ -125,10 +126,21 @@ export interface CompanionDraftRestore {
   matterId: string | null;
   isEmpty: () => boolean;
   restore: (text: string) => void;
+  appendPluginPrompt: (prompt: string, workspace: Workspace) => void;
+}
+
+function attachPluginWorkspace(companionId: string, ws: Workspace) {
+  addCompanionAttachedRef(companionId, {
+    ref: { kind: "file", workspaceId: ws.id, path: "" },
+    workspaceId: ws.id,
+    label: ws.name,
+    icon: "folder",
+  });
 }
 
 export interface CompanionComposerProps {
   restoreRef?: Ref<CompanionDraftRestore>;
+  pluginWorkspace?: CompanionPluginWorkspace | null;
   companion: Pick<CompanionSummary, "companionId" | "hostId" | "name">;
   companions: readonly CompanionSummary[];
   matters: readonly CompanionMatter[];
@@ -191,6 +203,7 @@ export function resolveCompanionAttachmentCapabilityWarning(
 export const CompanionComposer = memo(function CompanionComposer({
   companion,
   restoreRef,
+  pluginWorkspace,
   companions,
   matters,
   activeMatter,
@@ -875,6 +888,13 @@ export const CompanionComposer = memo(function CompanionComposer({
         updateText(value);
         editorRef.current?.focus();
       },
+      appendPluginPrompt: (prompt: string, workspace: Workspace) => {
+        if (disabled || hidden) return;
+        const text = textRef.current;
+        if (!text.includes(prompt)) updateText(text ? `${text}\n${prompt}` : prompt);
+        attachPluginWorkspace(companion.companionId, workspace);
+        editorRef.current?.focus();
+      },
     }),
     [
       companion.companionId,
@@ -1235,6 +1255,17 @@ export const CompanionComposer = memo(function CompanionComposer({
       },
     ];
 
+    if (pluginWorkspace) {
+      insert.push({
+        id: "plugin-workspace",
+        icon: "puzzle",
+        label: t("library.section.plugins"),
+        value: pluginWorkspace.current?.ws.name ?? t("draft.target.wsTitle"),
+        hasPopup: "menu",
+        run: () =>
+          choosePluginWorkspace(api, anchor, pluginWorkspace, (ws) => attachPluginWorkspace(companion.companionId, ws)),
+      });
+    }
     if (compact && execPicker && !composerControlVisible(anchor, ".companion-exec-chip")) {
       insert.push({
         id: "executor",

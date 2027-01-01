@@ -3,6 +3,7 @@ import { PLUGIN_HOME } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, renderHook } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { useCompanionPluginWorkspace } from "../companion/plugin-workspace.ts";
 import { ConnectionTag } from "../host/ConnectionControls.tsx";
 import { HostContext } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -172,6 +173,62 @@ it("offers pairing in Plugins on a fresh phone without a catalog read", () => {
   expect(view.getByRole("button", { name: "Connect Host" })).toBeTruthy();
   expect(local).not.toHaveBeenCalled();
   expect(paired).not.toHaveBeenCalled();
+});
+
+it("keeps Companion actions on the owning Host, including borrowed tabs and project grants", () => {
+  const { api, view, remote } = directory([]);
+  view.unmount();
+  const { host, ui } = api;
+  const ref = { companionId: "b~companion-1", hostId: "b", dataEpoch: "1" };
+  const companion = { ...ref, status: "active" };
+  const defaults = { hostId: "b", defaultWorkspacePolicy: "deny_all" };
+  Object.assign(host.directory!, {
+    hostState: (key: string) => (key === "paired" ? { companionDefaults: defaults } : null),
+  });
+  Object.assign(host.getState(), {
+    allCompanions: [companion],
+    companionDefaults: { hostId: "a", defaultWorkspacePolicy: "all_workspaces" },
+    companionConfigs: {
+      [ref.companionId]: {
+        ...companion,
+        workspaceGrants: [{ scopeKind: "project", scopeId: "allowed", access: "workspace" }],
+      },
+    },
+    workspaces: [
+      { id: "a~same", projectId: "a~allowed" },
+      { id: "b~same", projectId: "b~allowed" },
+      { id: "b~secret", projectId: "b~allowed", role: "companion" },
+      { id: "b~companionfs_companion-1", projectId: "b~allowed" },
+      { id: "b~denied", projectId: "b~other" },
+      { id: "b~old", projectId: "b~allowed", unavailable: true },
+    ],
+  });
+  Object.assign(api.dests, { workbench: { tabs: { wsOf: (key: string) => key.split(":")[1] } } });
+  ui.getState().set(() => ({ dest: "companion", selectedCompanionRef: ref, ws: "a~same" }));
+  const { result, rerender } = renderHook((tab: string) => useCompanionPluginWorkspace(api, ref.companionId, tab), {
+    initialProps: "companion-talk:b~companion-1",
+    wrapper: ({ children }) => (
+      <UiContext.Provider value={ui}>
+        <HostContext.Provider value={host}>{children}</HostContext.Provider>
+      </UiContext.Provider>
+    ),
+  });
+  expect(result.current?.current?.ws.id).toBe("b~same");
+  rerender("file:b~same:path");
+  expect(result.current?.current?.ws.id).toBe("b~same");
+  for (const tab of [
+    "companion-memory:b~companion-1",
+    "file:b~companionfs_companion-1:MEMORY.md",
+    "file:a~same:path",
+    "companion-workspace:b~companion-1|b~denied",
+    "companion-workspace:b~companion-1|b~old",
+  ]) {
+    rerender(tab);
+    expect(result.current).toBeNull();
+  }
+  remote.host.dataEpoch = "2";
+  rerender("companion-talk:b~companion-1");
+  expect(result.current).toBeNull();
 });
 
 it("keeps paused Hosts paired and opens connection settings from Plugins without a catalog read", () => {

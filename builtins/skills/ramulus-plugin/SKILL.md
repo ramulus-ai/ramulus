@@ -1,6 +1,6 @@
 ---
 name: ramulus-plugin
-version: "1.0.0"
+version: "1.0.1"
 description: "Create, preview, propose or invoke Ramulus plugins and guide community submissions."
 domain: library
 ---
@@ -8,6 +8,10 @@ domain: library
 # Ramulus plugins
 
 Use `"$RAMULUS_CLI_BIN" plugin` on the selected Host. Confirm the workspace and permissions for every workspace action. Keep source, drafts, samples and credentials private. Community sharing uses the separate repository and requires operator approval.
+
+In a trusted Companion Main turn, find the requested project with `"$RAMULUS_CLI_BIN" workspace list --json`. Start with `plugin tools --workspace <id> --json`. Keep that ID on draft edits, previews, proposals and invocations. Ask if the target is unclear. Never use private Companion files or memory as the project. Leave trust, installation and approvals to the operator.
+
+Read-only turns may inspect only. Workers must use the assigned `workspaceRef.workspaceId` from `companion worker status <workerId> --json` for inspection only. Report missing scope to Main. Delegates, memory reviews and untrusted triage must skip plugin access. Agents acting for a Companion inherit the parent turn's limits.
 
 ## Discover and reuse plugins
 
@@ -44,7 +48,11 @@ export const dedupe = defineAction({
 ```sh
 "$RAMULUS_CLI_BIN" plugin draft create --title "Remove duplicate lines" --json
 "$RAMULUS_CLI_BIN" plugin draft checkpoint <draft> --base-revision 0 --file - --path dedupe.ts --json
+"$RAMULUS_CLI_BIN" plugin check <draft> --revision 1 --json
+"$RAMULUS_CLI_BIN" plugin propose <draft> --revision 1 --action dedupe --json
 ```
+
+Propose only after the requested revision is ready. Omit `--digest` to bind review to that exact ready build. On older CLIs use the full `previewDigest` from `plugin check` for the matching `previewRevision`. The `sourceDigest` only identifies source files. If the Host reports `scope_changed`, check the current revision, build digest and action IDs before making a fresh proposal.
 
 For a TSX page, use `plugin.tsx` and a literal `WebView` with `program="page.tsx"`. A second file is unused until the entry imports it. Report real build stages and keep the last successful preview after failure. For a follow-up edit, checkpoint the same draft and keep action IDs stable. Never fetch or overwrite an operator's original draft without an explicit copy.
 

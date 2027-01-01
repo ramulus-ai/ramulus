@@ -17,6 +17,9 @@ import {
   canContributePlugin,
   decodePluginBundle,
   decodePluginJson,
+  isCompanionFsWorkspaceId,
+  isHostFsWorkspaceId,
+  isSpecFsWorkspaceId,
   PLUGIN_HOME,
   type PluginAutomation,
   PluginAutomationRequest,
@@ -47,7 +50,7 @@ import {
 import { loadCatalog } from "@ramulus/i18n/runtime";
 import { z } from "zod";
 import { flagBool, flagList, flagStr } from "../framework/args.ts";
-import { isAgentMode, resolveSingleTarget } from "../framework/client.ts";
+import { isAgentMode, resolveSingleTarget, type TargetConnection } from "../framework/client.ts";
 import {
   assertReceiptAccepted,
   CliError,
@@ -64,6 +67,42 @@ import { registerPluginCommunityCommands } from "./plugin-community.ts";
 import { checkUnknownOperatorWrite, explicitPluginFlag } from "./plugin-operator.ts";
 import { registerPluginSdkCommands } from "./plugin-sdk.ts";
 import { registerPluginSyncCommands } from "./plugin-sync.ts";
+
+// A Companion turn runs in private storage, so its cwd cannot identify the user's project.
+async function companionPluginWorkspace(
+  target: TargetConnection,
+  env: NodeJS.ProcessEnv,
+  selector: string | undefined,
+  mutating: boolean,
+) {
+  const regularId = (id: string) =>
+    id !== PLUGIN_HOME && !isCompanionFsWorkspaceId(id) && !isHostFsWorkspaceId(id) && !isSpecFsWorkspaceId(id);
+  const explicit = selector !== "current" && !selector?.startsWith("branch:") ? selector : undefined;
+  if (explicit && regularId(explicit)) return explicit;
+  // Workers have a single assignment. A general workspace snapshot cannot establish that assignment.
+  const discover = !explicit && !mutating && env.RAMULUS_COMPANION_ROLE === "main";
+  const candidates = discover
+    ? (await target.client.snapshot()).workspaces.filter(
+        (w) => !w.archived && !w.unavailable && w.role !== "companion" && regularId(w.id),
+      )
+    : [];
+  if (discover && selector?.startsWith("branch:")) return selectWorkspace(selector, target, env, candidates);
+  if (candidates.length === 1 && candidates[0]) return candidates[0].id;
+  throw new CliError({
+    exitCode: EXIT_USAGE,
+    code: candidates.length ? "ambiguous_workspace" : "missing_workspace",
+    message: cliText(
+      "Choose an authorized workspace with --workspace <id>.",
+      "请用 --workspace <id> 指定已授权的工作区。",
+      env,
+    ),
+    detail: { candidates: candidates.map((w) => w.id) },
+    hint:
+      env.RAMULUS_COMPANION_ROLE === "worker"
+        ? "ramulus companion worker status <workerId> --json"
+        : "ramulus workspace list --json",
+  });
+}
 
 const actions = [
   ["capabilities", "Read Host plugin entry kinds, versions and capabilities", ""],
@@ -131,7 +170,7 @@ const actions = [
   [
     "propose",
     "Ask the operator to review a specific plugin build",
-    "<draft> --revision <n> --digest <sha256> --action <id>",
+    "<draft> --revision <n> --action <id> [--digest <previewDigest>]",
   ],
   [
     "keep",
@@ -702,7 +741,11 @@ export function registerPluginCommands(registry: CommandRegistry) {
                 env,
               ),
             });
-          const selector = flagStr(parsed, "workspace") ?? (target.local ? env.RAMULUS_WORKSPACE_ID : undefined);
+          const explicitWorkspace = flagStr(parsed, "workspace");
+          const selector =
+            target.agentMode && env.RAMULUS_COMPANION_ID
+              ? await companionPluginWorkspace(target, env, explicitWorkspace, mutating)
+              : (explicitWorkspace ?? (target.local ? env.RAMULUS_WORKSPACE_ID : undefined));
           const useCatalog =
             selector === undefined &&
             !target.agentMode &&
@@ -1361,16 +1404,37 @@ export function registerPluginCommands(registry: CommandRegistry) {
             case "propose": {
               const requestedActions = flagList(parsed, "action");
               if (!requestedActions.length) invalid();
+              const draftId = id();
+              const revision = number("revision");
+              let digest: string;
+              if (parsed.flags.has("digest")) {
+                digest = flagStr(parsed, "digest") || invalid();
+              } else {
+                // Proposals only request review. Keep/activate still need the
+                // operator's explicit digest. Never pick an older good build.
+                const draft = await api.draft(workspaceId, draftId);
+                if (
+                  draft.status !== "ready" ||
+                  draft.revision !== revision ||
+                  draft.previewRevision !== revision ||
+                  !draft.previewDigest
+                ) {
+                  throw new CliError({
+                    exitCode: EXIT_ERROR,
+                    code: "draft_conflict",
+                    message: cliText(
+                      "Check the draft and propose its current ready revision.",
+                      "请检查草稿，提交当前已构建成功的修订版。",
+                      env,
+                    ),
+                  });
+                }
+                digest = draft.previewDigest;
+              }
               return result(
                 await client.command(
                   "plugin.propose",
-                  {
-                    workspaceId,
-                    draftId: id(),
-                    digest: flagStr(parsed, "digest") || invalid(),
-                    revision: number("revision"),
-                    requestedActions,
-                  },
+                  { workspaceId, draftId, digest, revision, requestedActions },
                   commandId,
                 ),
               );

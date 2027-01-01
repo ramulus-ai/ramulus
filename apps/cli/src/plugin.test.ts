@@ -65,6 +65,85 @@ it("opens the Host catalog and creates drafts without requiring a project but ne
   }
 });
 
+it("uses a sole authorized Companion workspace for discovery and requires an explicit ID for writes", async () => {
+  const env = {
+    RAMULUS_AGENT_TOKEN: "t".repeat(48),
+    RAMULUS_COMPANION_ID: "companion_primary",
+    RAMULUS_COMPANION_ROLE: "main",
+    RAMULUS_WORKSPACE_ID: "w-private",
+  };
+  const excluded = [
+    { id: "w-private", role: "companion" },
+    { id: "w-offline", unavailable: "missing" },
+    { id: "w-archived", archived: true },
+    { id: PLUGIN_HOME },
+    { id: "companionfs_primary" },
+    { id: "hostfs_root" },
+    { id: "specfs_plan" },
+  ];
+  const snapshot = vi
+    .fn()
+    .mockResolvedValueOnce({ workspaces: [...excluded, { id: "w-one" }] })
+    .mockResolvedValueOnce({ workspaces: [...excluded, { id: "w-one" }, { id: "w-two" }] })
+    .mockResolvedValueOnce({ workspaces: excluded });
+  const tools = vi.fn().mockResolvedValue({ actions: [] });
+  const ready = {
+    status: "ready",
+    revision: 2,
+    previewRevision: 2,
+    previewDigest: "a".repeat(64),
+    sourceDigest: "b".repeat(64),
+  };
+  const draft = vi.fn().mockResolvedValue(ready);
+  const command = vi.fn().mockResolvedValue({ status: "accepted", commandId: "c-one", result: { draftId: "pd-one" } });
+  const target = vi.spyOn(connection, "resolveSingleTarget").mockResolvedValue({
+    label: "agent-pinned",
+    local: true,
+    agentMode: true,
+    client: { snapshot, command, plugins: { tools, draft } } as unknown as connection.TargetConnection["client"],
+    close: vi.fn(),
+  });
+  try {
+    const plugin = async (...args: string[]) => JSON.parse((await runCli(["plugin", ...args, "--json"], env)).stdout);
+    await plugin("tools");
+    expect(tools).toHaveBeenCalledWith("w-one");
+    expect((await plugin("tools", "--workspace", "current")).error).toMatchObject({
+      code: "ambiguous_workspace",
+      detail: { candidates: ["w-one", "w-two"] },
+      hint: "ramulus workspace list --json",
+    });
+    expect((await plugin("tools")).error.code).toBe("missing_workspace");
+    expect((await plugin("tools", "--workspace", "companionfs_primary")).error.code).toBe("missing_workspace");
+    expect(tools).toHaveBeenCalledOnce();
+    const create = ["draft", "create", "--title", "Example"];
+    expect((await plugin(...create)).error.code).toBe("missing_workspace");
+    expect(command).not.toHaveBeenCalled();
+    await plugin(...create, "--workspace", "w-two");
+    expect(command.mock.calls[0]?.[1]).toMatchObject({ workspaceId: "w-two", title: "Example" });
+    const propose = ["propose", "pd-one", "--workspace", "w-two", "--revision", "2", "--action", "count"];
+    await plugin(...propose);
+    expect(draft).toHaveBeenCalledWith("w-two", "pd-one");
+    expect(command.mock.calls[1]?.[1]).toMatchObject({
+      digest: ready.previewDigest,
+      revision: 2,
+      requestedActions: ["count"],
+    });
+    draft.mockResolvedValueOnce({ ...ready, previewRevision: 1 });
+    expect((await plugin(...propose)).error.code).toBe("draft_conflict");
+    expect(command).toHaveBeenCalledTimes(2);
+    await plugin(...propose, "--digest", ready.sourceDigest);
+    expect(command.mock.calls[2]?.[1]).toMatchObject({ digest: ready.sourceDigest });
+    expect(draft).toHaveBeenCalledTimes(2);
+    env.RAMULUS_COMPANION_ROLE = "worker";
+    expect((await plugin("tools")).error.hint).toContain("worker status");
+    await plugin("tools", "--workspace", "w-assigned");
+    expect(tools).toHaveBeenLastCalledWith("w-assigned");
+    expect(snapshot).toHaveBeenCalledTimes(3);
+  } finally {
+    target.mockRestore();
+  }
+});
+
 it("copies the installed draft revision from the Host catalog and never guesses from a newer head", async () => {
   const digest = "a".repeat(64);
   const sourceDigest = "b".repeat(64);

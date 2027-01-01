@@ -116,6 +116,7 @@ interface ActiveView {
   reviewed?: TestSelection;
   issuedAt: number;
   owner: string;
+  authority?: string;
   viewer?: { id: string; session: string };
   session: string;
   pkg: PluginPackage;
@@ -315,7 +316,7 @@ export class PluginRuns {
 
   #valid(view: ActiveView) {
     view.automation?.check();
-    const source = this.#ctx.actor(view.viewer?.id ?? view.owner, view.run.workspaceId, "builtin");
+    const source = this.#ctx.actor(view.viewer?.id ?? view.authority ?? view.owner, view.run.workspaceId, "builtin");
     const actor: PluginActor = view.automation
       ? { ...source, readOnly: true, delegated: ["workspace.changes.read"] }
       : source;
@@ -496,6 +497,7 @@ export class PluginRuns {
     };
     return {
       owner: actor.id,
+      ...(actor.authority ? { authority: actor.authority } : {}),
       session: actor.session,
       pkg,
       files: [],

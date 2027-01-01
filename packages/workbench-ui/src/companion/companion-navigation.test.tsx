@@ -7,6 +7,7 @@ import type { ReactNode } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { companionDestination } from "../destinations/companion.tsx";
 import { CompanionTabRender, CompanionTopActions } from "../destinations/companion-views.tsx";
+import { pluginsDestination } from "../destinations/plugins.tsx";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { HostProvider } from "../host.tsx";
 import { I18nProvider } from "../i18n.tsx";
@@ -19,6 +20,7 @@ import {
   TabVisibilityContext,
   useSyncShellFormTier,
 } from "../shell/context.ts";
+import { Palette } from "../shell/Palette.tsx";
 import { Stage } from "../shell/Stage.tsx";
 import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
 import { createGroup } from "../state/layout.ts";
@@ -27,9 +29,11 @@ import { type MenuItem, OverlayLayer, OverlayProvider, type Overlays, useOverlay
 import { LONG_PRESS_MS } from "../ui/single-touch.ts";
 import { normalizeDeepLink } from "../Workbench.tsx";
 import { createWorkbenchActions } from "../workbench/actions.tsx";
+import { workbenchDest } from "../workbench/index.tsx";
 import { CompanionList } from "./CompanionList.tsx";
 import { CompanionTalkView } from "./CompanionTalkView.tsx";
 import { saveCompanionScrollAnchor } from "./companion-backdrop.ts";
+import { clearCompanionAttachedRefs } from "./companion-composer-refs.ts";
 import { toCompanionRef } from "./companion-ref.ts";
 import {
   companionMatterDropKey,
@@ -39,6 +43,7 @@ import {
   openCompanionViewTab,
 } from "./keys.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
+import { referencedPluginWorkspace } from "./plugin-workspace.ts";
 import {
   openCompanionMessages,
   prepareCompanionInbox,
@@ -112,6 +117,143 @@ async function setup(tier: FormTier = "wide", locale: "en" | "zh-CN" = "en") {
     mount: (child: ReactNode) => render(child, { wrapper: Wrapper }),
   };
 }
+
+it("restores plugin context from a single explicit workspace on the user's last message in this thread", () => {
+  const message = CompanionPublicMessage.parse({
+    messageId: "workspace",
+    seq: 1,
+    companionId: owner,
+    hostId: "local",
+    turnId: null,
+    role: "user",
+    intent: null,
+    text: "Create a plugin",
+    sourceKind: "chat",
+    sourceLabel: null,
+    matterId: null,
+    refs: [{ kind: "file", workspaceId: "w-main", path: "" }],
+    createdAt: Date.now(),
+  });
+  expect(referencedPluginWorkspace([message, { ...message, role: "companion", refs: [] }], owner, null)).toBe("w-main");
+  expect(referencedPluginWorkspace([message], other, null)).toBeUndefined();
+  const plain = { ...message, text: "Create a plugin in w-main.", refs: [] };
+  expect(referencedPluginWorkspace([plain], owner, null)).toBe("w-main");
+  expect(referencedPluginWorkspace([{ ...plain, text: "Compare w-main and w-home" }], owner, null)).toBeUndefined();
+  expect(referencedPluginWorkspace([message], owner, "another-matter")).toBeUndefined();
+  expect(referencedPluginWorkspace([message, { ...message, refs: [] }], owner, null)).toBeUndefined();
+  expect(referencedPluginWorkspace([{ ...message, sourceKind: "trigger" }], owner, null)).toBeUndefined();
+  const file = { kind: "file" as const, workspaceId: "w-home", path: "README.md" };
+  expect(referencedPluginWorkspace([{ ...message, refs: [file] }], owner, null)).toBeUndefined();
+  const ambiguous = { ...message, refs: [...message.refs, { ...file, path: "" }] };
+  expect(referencedPluginWorkspace([ambiguous], owner, null)).toBeUndefined();
+});
+
+it.each(["wide", "mobile"] as const)(
+  "shares the plugin workspace across the palette, Talk composer and draft on %s",
+  async (tier) => {
+    const { api, host, ui, companion, menu, mount } = await setup(tier);
+    const dest = workbenchDest();
+    Object.assign(api.dests, {
+      workbench: dest,
+      computer: dest,
+      history: dest,
+      plans: dest,
+      spec: dest,
+      library: dest,
+      magpie: dest,
+      plugins: pluginsDestination,
+    });
+    const dialog = vi.fn();
+    const popover = vi.fn<Overlays["popover"]>(() => () => {});
+    Object.assign(api.overlays, { dialog, popover });
+    await host.loadCompanionConfig?.(owner);
+    const snapshot = host.getState();
+    Object.assign(snapshot.host!, {
+      dataEpoch: companion.dataEpoch,
+      compatibility: { protocol: 1, minClientProtocol: 1, features: ["plugins-v1", "plugin-script-loader-v1"] },
+    });
+    Object.assign(snapshot.companionDefaults!, { defaultWorkspacePolicy: "deny_all" });
+    const list = vi.fn(async (workspaceId: string) => ({
+      seq: 1,
+      canManage: true,
+      cursor: null,
+      items: [
+        {
+          workspaceId,
+          installationId: "sample",
+          generation: 1,
+          status: "active",
+          origin: "private",
+          actions: ["open"],
+          title: "Release summary",
+        },
+      ],
+    }));
+    const activity = vi.fn(async (workspaceId: string) => ({
+      seq: 1,
+      draft: { workspaceId, draftId: "my-draft", title: "Release draft", status: "editing", revision: 1, files: [] },
+    }));
+    const command = vi.fn(async (_type: string, _input: unknown, commandId: string) => ({
+      commandId,
+      status: "accepted",
+      result: { runId: "result" },
+    }));
+    const session = new AbortController().signal;
+    Object.assign(host.client, {
+      command,
+      plugins: {
+        session,
+        editingSession: session,
+        list,
+        activity,
+        async *events(_id: string, _seq: number, signal: AbortSignal) {
+          await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+        },
+      },
+    });
+    ui.getState().set(() => ({
+      ws: "w-home",
+      groups: { [`companion@${owner}`]: createGroup([companionTalkKey(owner)]) },
+    }));
+    const view = mount(<Palette mode="command" />);
+    expect(list).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByText("Plugins · Select Workspace"));
+    const choices = menu.mock.calls[0]![1].filter((item) => item.run);
+    expect(choices).toHaveLength(2);
+    expect(choices.some((item) => item.sub?.includes("Read-only"))).toBe(true);
+    act(() => choices.find((item) => item.label === "主检出")!.run?.());
+    fireEvent.click(await screen.findByText("Release summary"));
+    expect(list).toHaveBeenCalledExactlyOnceWith("w-main", undefined, expect.any(AbortSignal));
+    expect(command).toHaveBeenCalledWith(
+      "plugin.invoke",
+      expect.objectContaining({ workspaceId: "w-main" }),
+      expect.any(String),
+    );
+    await waitFor(() => expect(dialog).toHaveBeenCalledOnce());
+    expect(ui.getState().ws).toBe("w-home");
+    disposers.push(() => clearCompanionAttachedRefs(owner));
+    await host.saveCompanionDraft?.(owner, { text: "Keep this note", mode: "queue", matterId: null });
+    view.rerender(<CompanionTalkView />);
+    expect(await screen.findByText("Release draft")).toBeTruthy();
+    expect(activity).toHaveBeenCalledWith("w-main", owner, expect.any(AbortSignal));
+    const add = view.container.querySelector<HTMLButtonElement>(".companion-composer [data-composer-add]")!;
+    fireEvent.click(add);
+    const [anchor, renderMenu] = popover.mock.calls.at(-1)!;
+    expect(anchor).toBe(add);
+    const tools = mount(renderMenu(vi.fn()));
+    const plugins = await screen.findByRole("menuitem", { name: "Plugins" });
+    expect(plugins.textContent).toContain("主检出");
+    fireEvent.click(plugins);
+    const [picker, items] = menu.mock.calls.at(-1)!;
+    expect(picker).toBe(add);
+    expect(items.filter((item) => item.checked).map((item) => item.label)).toEqual(["主检出"]);
+    tools.unmount();
+    fireEvent.click(screen.getByRole("button", { name: "Continue editing" }));
+    await waitFor(() => expect(view.container.querySelector(".composer-editor")?.textContent).toContain("my-draft"));
+    expect(view.container.querySelector(".composer-editor")?.textContent).toContain("Keep this note");
+    expect(view.container.querySelector(".companion-composer")?.textContent).toContain("主检出");
+  },
+);
 
 it("returns from Market to the original Companion on mobile and forgets the origin on other visits", async () => {
   const { api, ui } = await setup("mobile");

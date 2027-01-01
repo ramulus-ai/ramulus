@@ -157,6 +157,8 @@ ramulus settings backup restore --file ./backup --secret-stdin --dry-run --json
 
 每个 Host 的各工作区共用一份目录，按调用者筛选可见内容。没有活动工作区时，操作者也可运行 `ramulus plugin list` 和管理草稿。`--workspace <id>` 指定读取、外部操作和授权的执行上下文，不会产生另一份安装。原生 Agent 插件包使用 `ramulus library plugin` 管理。
 
+伙伴主回合可用 `workspace list --json` 查找已授权的项目，再运行 `plugin tools --workspace <id> --json`。如果 Host 快照中只有一个可用工作区，读取命令可以自动选中它。写入和调用必须显式指定 ID。Worker 只能查看 `companion worker status <workerId> --json` 返回的 `workspaceRef.workspaceId` 对应工作区的插件信息。伙伴的私人目录不会成为默认目标。
+
 从其他终端连接运行中的 [Mac 插件试用版](../../docs/zh-CN/engineering/plugin-distribution.md#本地-mac-应用)时，请仅为本次命令设置 `RAMULUS_HOME` 为试用版数据目录的绝对路径，并设置 `RAMULUS_HOST_PORT=15323`。此操作仅指定连接目标，不转移目录归属。
 
 用 `ramulus plugin tools --workspace <id>` 查找当前 Agent 可以调用、且绑定了代次的动作，也可以用 `ramulus plugin list --workspace <id>` 查看该 Host 上当前会话有权访问的安装。调用前先用 `ramulus plugin describe <installation> <action> --workspace <id>` 查看参数，再传入 `--generation` 和 `--input`。例如全新安装后，`ramulus plugin invoke builtin-changes-ranking count --generation 1 --input '{"staged":true}' --workspace <id>` 会统计已暂存的路径数。用 `ramulus plugin inspect <run> --workspace <id>` 查看返回的运行 ID 对应的结果。停用或恢复版本后重新读取代次。`not_found` 也可能表示当前会话没有访问权限，请核对工作区和可用动作。结果不确定时保留原命令 ID 核对回执。
@@ -167,7 +169,7 @@ Agent 可以通过同一个 Host 查询作者 SDK，使用 `ramulus plugin sdk` 
 
 `ramulus library plugin list` 会列出已回退版本、暂停待修复的包和未完成的投递。使用 `library plugin update <name>` 从同一来源修复暂停的包。同步前先核对本地修改，再手动启用修复后的包。
 
-先用 `plugin draft create --title <title>` 创建草稿，再用 `plugin draft checkpoint <draft> --base-revision 0 --file - --path plugin.ts` 从标准输入提交 UTF-8 源码。一次保存多个文件时重复传入配对的 `--file` 和 `--path`。Agent 写入和运行时操作需指定工作区 ID。`plugin check <draft>` 显示实际构建阶段和最近成功的修订。先运行 `plugin preview <draft> --revision <n> --sample`，再用 `plugin propose <draft> --revision <n> --digest <sha256> --action <id>` 提交提案。操作者在工作台确认指定构建。写入中断后用 `receipt get <command-id>` 核对回执。
+先用 `plugin draft create --title <title>` 创建草稿，再用 `plugin draft checkpoint <draft> --base-revision 0 --file - --path plugin.ts` 从标准输入提交 UTF-8 源码。一次保存多个文件时重复传入配对的 `--file` 和 `--path`。Agent 写入和运行时操作需指定工作区 ID。`plugin check <draft>` 显示实际构建阶段和最近成功的修订。先运行 `plugin preview <draft> --revision <n> --sample`，再用 `plugin propose <draft> --revision <n> --action <id>` 提交提案。CLI 会绑定指定修订的就绪构建。如需显式锁定构建，请将 `previewDigest` 传给 `--digest`。操作者在工作台确认指定构建。写入中断后用 `receipt get <command-id>` 核对回执。
 
 使用单个 TS 或 TSX 文件，或以 `plugin.ts` 或 `plugin.tsx` 为根入口的目录。完整修订最多 32 个文件，单文件最多 256 KiB，合计最多 2 MiB。检查点更新草稿，安装、系统授信和 Agent 访问需分别决定。
 

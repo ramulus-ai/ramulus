@@ -63,12 +63,11 @@ export function usePluginHost() {
 
 // Only plugin commands launched from Plugins follow its Host picker. The
 // management-only PLUGIN_HOME address must never become an execution target.
-export function usePluginCommandWorkspace(focused: string | null) {
+export function usePluginCommandWorkspace(focused: string | null, companionWorkspace: string | null = null) {
   const destination = useUi((s) => s.dest);
   const { source, sourceCount, workspace } = usePluginHost();
-  // In Companion the palette's fallback is the last Workbench workspace.
-  // It does not identify a target chosen for this conversation.
-  if (destination === "companion") return null;
+  // The last Workbench workspace is unrelated to the active Companion.
+  if (destination === "companion") return companionWorkspace;
   if (destination !== "plugins") return focused;
   if (!source && sourceCount !== undefined) return null;
   if (source?.capabilities && !source.capabilities.includes("read")) return null;

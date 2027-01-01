@@ -1340,6 +1340,7 @@ export interface CompanionStreamProps {
   onRetryOutbox: (commandId: string) => Promise<unknown>;
   onDismissOutbox: (commandId: string) => Promise<void>;
   onUsePrompt: (text: string) => void;
+  afterThread?: ReactNode;
   searchMatchIds?: readonly string[] | undefined;
   activeSearchMsgId?: string | null | undefined;
   /** When true, CompanionTalkView renders the shared full-stage ambient backdrop behind both stream and composer. */
@@ -1387,6 +1388,7 @@ export const CompanionStream = memo(function CompanionStream({
   onRetryOutbox,
   onDismissOutbox,
   onUsePrompt,
+  afterThread,
   searchMatchIds,
   activeSearchMsgId = null,
   stageHandlesBackdrop = false,
@@ -2801,6 +2803,7 @@ export const CompanionStream = memo(function CompanionStream({
             </div>
           ) : null}
 
+          {!hasNewer ? afterThread : null}
           {hasNewer ? (
             <div className="companion-stream-pager" data-state={showNewerLoading ? "loading" : "idle"}>
               <div className="companion-stream-pager-rail">

@@ -27,6 +27,8 @@ import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
+import { storeBuild } from "../plugins/channel.ts";
+import { PluginActivityCard } from "../plugins/PluginActivityCard.tsx";
 import { MobileCompanionTalkKey, useShell, useTabHidden } from "../shell/context.ts";
 import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
 import { canAnimateStage } from "../shell/stage-motion.ts";
@@ -48,6 +50,7 @@ import type { CompanionReplyQuote } from "./companion-reply-quote.ts";
 import { findCompanionMessageMatches } from "./companion-transcript.ts";
 import { companionTalkKey, isBorrowedWorkbenchTabKey } from "./keys.ts";
 import { MobileCompanionHeader } from "./MobileCompanionHeader.tsx";
+import { useCompanionPluginWorkspace } from "./plugin-workspace.ts";
 import { TALK_TAB_MENU, useTalkInTab } from "./talk-tab.ts";
 
 const EMPTY_COMPUTER_SESSIONS: readonly ComputerSession[] = [];
@@ -130,6 +133,9 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const companionId = companion?.companionId ?? null;
   const mobileHeader = !!companionId && phoneTalkKey === companionTalkKey(companionId);
   const selectedConfig = useSelectedCompanionConfig(companionId);
+  const plugins = useCompanionPluginWorkspace(api, hidden || storeBuild ? null : companionId);
+  const pluginWorkspace = plugins?.canAuthor ? plugins : null;
+  const plugin = pluginWorkspace?.current;
   const { activeMatters, matters, companionActiveMatterSlug } = useCompanionMatters(companionId);
 
   const prevCompanionIdRef = useRef(companionId);
@@ -882,6 +888,20 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           onRetryOutbox={stream.retryOutbox}
           onDismissOutbox={stream.dismissOutbox}
           onUsePrompt={handleUsePrompt}
+          afterThread={
+            !storeBuild && plugin && !plugin.readOnly && !missingMatter ? (
+              <PluginActivityCard
+                workspaceId={plugin.ws.id}
+                agentId={companion.companionId}
+                writing={!!activeTurnId}
+                followUp={(prompt) => {
+                  const composer = restoreRef.current;
+                  if (composer?.companionId === companion.companionId && composer.matterId === activeMatterId)
+                    composer.appendPluginPrompt(prompt, plugin.ws);
+                }}
+              />
+            ) : null
+          }
           searchMatchIds={searchMatches}
           activeSearchMsgId={activeSearchMsgId}
           stageHandlesBackdrop
@@ -891,6 +911,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
 
       <CompanionComposer
         restoreRef={restoreRef}
+        pluginWorkspace={pluginWorkspace}
         companion={composerIdentity ?? companion}
         companions={mentionTargets}
         matters={matters}

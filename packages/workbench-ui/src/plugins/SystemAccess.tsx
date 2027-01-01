@@ -130,11 +130,21 @@ function AgentTools({
   // A previously shared Agent can become read-only, archived or absent.
   // The owner must still be able to remove its grant without re-enabling it.
   const visible = useVisibleHostTree((state) => state.agents);
+  const companions = useVisibleHostTree((state) => state.allCompanions ?? state.companions);
   const titles = new Map(
     visible
       .filter((agent) => agent.workspaceId === target.address)
       .map((agent) => [splitHostScope(agent.id).rawId, agent.title]),
   );
+  const owner = target.sourceHost;
+  if (owner) {
+    const scope = splitHostScope(target.address).sourceKey;
+    for (const companion of companions ?? []) {
+      const { sourceKey, rawId } = splitHostScope(companion.companionId);
+      if (sourceKey === scope && companion.hostId === owner.hostId && companion.dataEpoch === owner.dataEpoch)
+        titles.set(rawId, t("sel.target.companion", { name: companion.name }));
+    }
+  }
   const candidates = new Set([...access.eligible, ...access.agents]);
   const agents = [...new Set([...titles.keys()].filter((id) => candidates.has(id)).concat(access.agents))];
   if (!agents.length) return null;

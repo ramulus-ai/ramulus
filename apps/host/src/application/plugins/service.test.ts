@@ -20,6 +20,7 @@ import { dirname, join } from "node:path";
 import { type PiReview, qualifyPiReview } from "@ramulus/agents/pi-review";
 import { createHostClient } from "@ramulus/client";
 import {
+  createDefaultCompanionInstanceConfig,
   PLUGIN_HOME,
   PluginAction,
   PluginCommand,
@@ -114,7 +115,31 @@ async function fixture(options: Partial<HostOptions> = {}) {
     if (!token) throw Error("Missing native Agent session");
     return Object.assign(createHostClient({ baseUrl, agentToken: token, fetch: fetcher }), { agentId });
   }
+  function companion(input: Partial<Parameters<typeof host.agentAccess.issueCompanionToken>[0]> = {}) {
+    const { companionId = "companion-test", turnId = "turn-main", role = "main" } = input;
+    if (!host.repo.companion(companionId)) {
+      const config = createDefaultCompanionInstanceConfig({
+        companionId,
+        hostId: host.hostId,
+        dataEpoch: host.identity.identity.dataEpoch,
+        slug: companionId,
+        isPrimary: false,
+        workspacePath: join(root, companionId),
+      });
+      host.repo.write(() => host.repo.saveCompanion(config));
+    }
+    const { token } = host.agentAccess.issueCompanionToken({ companionId, turnId, role, ...input });
+    const socket = createApp(host, { agentSocket: true });
+    const agent = createHostClient({
+      baseUrl,
+      agentToken: token,
+      retryDelaysMs: [],
+      fetch: (input, init) => Promise.resolve(socket.fetch(new Request(input, init))),
+    });
+    return Object.assign(agent, { companionId, turnId, authority: `companion:${companionId}:${turnId}` });
+  }
   return {
+    companion,
     get host() {
       return host;
     },
@@ -416,25 +441,119 @@ it("qualifies a private Host once on demand without blocking builtins or safety"
   expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
 });
 
-it("keeps Companion turns and their workspace requests outside script authoring", async () => {
+it("lets a Companion resume its own drafts across turns without reusing a lease or receipt", async () => {
   const loadPrivatePlugins = vi.fn(async () => ({ pluginScripts: reviewRuntime() }));
-  const { host, api, workspaceId, currentAgent } = await fixture({ loadPrivatePlugins });
-  const app = createApp(host, { agentSocket: true });
-  const roles = (["main", "worker", "delegate"] as const).map((role) => {
-    const { token } = host.agentAccess.issueCompanionToken({
-      role,
-      companionId: "companion-test",
-      turnId: `turn-${role}`,
-      workspaceGrants: [{ scopeKind: "workspace", scopeId: workspaceId, access: "workspace" }],
-    });
-    return { role, headers: { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" } };
+  const { host, api, client, workspaceId, companion } = await fixture({ loadPrivatePlugins });
+  const author = companion();
+  const { companionId, turnId, authority } = author;
+  expect((await author.plugins!.capabilities()).entries).toContain("script");
+  expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
+  const created = await author.command("plugin.draft.create", { workspaceId, title: "First draft" });
+  expect(created.status).toBe("accepted");
+  const draftId = created.result!.draftId!;
+  expect(await author.getReceipt!(created.commandId)).toEqual(created);
+  expect((await api.activity(workspaceId, companionId)).draft?.draftId).toBe(draftId);
+  expect((await api.conversationDrafts(workspaceId, companionId)).items).toHaveLength(1);
+  const other = companion({ companionId: "companion-other", turnId: "other" });
+  await expect(other.plugins!.draft(workspaceId, draftId)).rejects.toThrow();
+  const stop = vi.fn();
+  const watcher = host.pluginService.watchSource(authority, workspaceId, stop);
+  expect(watcher.active()).toBe(true);
+  expect(host.agentAccess.rebindCompanionTurn(turnId, { companionId, role: "main", turnId: "next" })).toBeTruthy();
+  await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+  expect(watcher.active()).toBe(false);
+  watcher.close();
+  expect(await author.getReceipt!(created.commandId)).toBeNull();
+  expect((await author.plugins!.drafts(workspaceId)).items[0]?.draftId).toBe(draftId);
+  const { blobId } = await author.plugins!.upload(workspaceId, draftId, reviewSource("Review"));
+  const checkpoint = await author.command("plugin.draft.checkpoint", {
+    workspaceId,
+    draftId,
+    baseRevision: 0,
+    files: [{ path: "plugin.tsx", blobId }],
+    deletes: [],
   });
-  for (const { headers } of roles) {
-    expect((await app.request(Routes.context, { headers })).status).toBe(200);
-    expect((await app.request(Routes.pluginCapabilities, { headers })).status).toBe(403);
-  }
-  expect(loadPrivatePlugins).not.toHaveBeenCalled();
-  expect((await api.capabilities()).entries).toContain("script");
+  expect(checkpoint.status).toBe("accepted");
+  await waitForBuild(async () => expect((await api.activity(workspaceId, companionId)).draft?.status).toBe("ready"));
+  const draft = await author.plugins!.draft(workspaceId, draftId);
+  const proposal = await author.command("plugin.propose", {
+    workspaceId,
+    draftId,
+    revision: 1,
+    digest: draft.previewDigest!,
+    requestedActions: ["open"],
+  });
+  expect(proposal.status).toBe("accepted");
+  const prepare = {
+    workspaceId,
+    proposalId: proposal.result!.proposalId!,
+    digest: draft.previewDigest!,
+    expectedGeneration: 0,
+  };
+  await expect(author.command("plugin.prepare", prepare)).rejects.toMatchObject({ status: 403 });
+  expect((await api.proposal(workspaceId, prepare.proposalId)).draftId).toBe(draftId);
+  const prepared = await client.command("plugin.prepare", prepare);
+  expect(prepared.status).toBe("accepted");
+  const activated = await client.command("plugin.activate", {
+    workspaceId,
+    digest: prepare.digest,
+    operationId: prepared.result!.operationId!,
+    expectedGeneration: 0,
+  });
+  expect(activated.status).toBe("accepted");
+  host.agentAccess.revokeCompanionTurn("next");
+  const returning = companion({ turnId: "return" });
+  expect((await returning.plugins!.list(workspaceId)).items.some((item) => item.installationId === draftId)).toBe(true);
+  expect((await other.plugins!.list(workspaceId)).items.some((item) => item.installationId === draftId)).toBe(false);
+}, 30000);
+
+it("lets a running Companion Worker inspect plugins only in its assigned workspace", async () => {
+  const { host, client, companion, workspaceId } = await fixture({ pluginScripts: reviewRuntime() });
+  const author = companion();
+  const workerId = "worker-bound";
+  const siblingId = "w-sibling";
+  const workspace = host.repo.workspace(workspaceId)!;
+  const now = Date.now();
+  host.repo.write(() => {
+    host.repo.saveWorkspace({ ...workspace, id: siblingId, path: join(workspace.path, "sibling") });
+    host.repo.saveCompanionWorker({
+      workerId,
+      companionId: author.companionId,
+      taskId: "task-test",
+      matterId: null,
+      coordinationId: null,
+      workspaceRef: { workspaceId },
+      title: "Worker",
+      brief: "Inspect",
+      scratchRelDir: "scratch/task-test/worker-bound",
+      status: "running",
+      executor: "claude",
+      model: null,
+      latestProgress: null,
+      reportSummary: null,
+      reportArtifacts: [],
+      createdAt: now,
+      updatedAt: now,
+      endedAt: null,
+    });
+  });
+  const worker = companion({ role: "worker", workerId, turnId: "worker-running" });
+  expect((await author.plugins!.list(siblingId)).items.length).toBeGreaterThan(0);
+  expect((await worker.plugins!.list(workspaceId)).items.some((item) => item.origin === "builtin")).toBe(true);
+  await expect(worker.plugins!.list(siblingId)).rejects.toThrow();
+  await expect(worker.command("plugin.draft.create", { workspaceId, title: "Draft" })).rejects.toThrow();
+  const record = host.repo.companionWorker(workerId)!;
+  host.repo.write(() => host.repo.saveCompanionWorker({ ...record, status: "idle" }));
+  await expect(worker.plugins!.list(workspaceId)).rejects.toThrow();
+  expect((await author.plugins!.list(workspaceId)).items.length).toBeGreaterThan(0);
+  const change = await client.command("companion.defaults.update", { patch: { defaultWorkspacePolicy: "deny_all" } });
+  expect(change.status).toBe("accepted");
+  await expect(author.plugins!.list(workspaceId)).rejects.toThrow();
+});
+
+it("limits Companion plugin access to the current local workspace, role and live permission", async () => {
+  const { host, api, companion, workspaceId } = await fixture({ pluginScripts: reviewRuntime() });
+  const author = companion();
   const privateId = "w-companion-test";
   const workspace = host.repo.workspace(workspaceId)!;
   host.repo.write(() => {
@@ -442,86 +561,94 @@ it("keeps Companion turns and their workspace requests outside script authoring"
   });
   for (const id of [privateId, "companionfs_companion-test"]) {
     await expect(api.list(id)).rejects.toThrow();
+    await expect(author.plugins!.list(id)).rejects.toThrow();
   }
-  for (const { role, headers } of roles) {
-    expect((await app.request(`${Routes.pluginTools}?workspaceId=${workspaceId}`, { headers })).status).toBe(403);
-    const stream = `${Routes.events}?plugins=1&stream=plugins&workspaceId=${workspaceId}`;
-    expect((await app.request(stream, { headers })).status).toBe(404);
-    const denied = await app.request(Routes.commands, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({
-        type: "plugin.draft.create",
-        workspaceId,
-        commandId: `denied-${role}`,
-        title: "Private draft",
-      }),
-    });
-    expect(denied.status).toBe(403);
-    expect(await denied.json()).toMatchObject({ error: { code: "companion_scope_forbidden" } });
+  await expect(author.plugins!.list(PLUGIN_HOME)).rejects.toThrow();
+  for (const limited of [
+    companion({ turnId: "review", memoryReview: true }),
+    companion({ turnId: "delegate", role: "delegate" }),
+    companion({ turnId: "worker", role: "worker" }),
+  ]) {
+    await expect(limited.plugins!.tools(workspaceId)).rejects.toThrow();
+    await expect(limited.command("plugin.draft.create", { workspaceId, title: "Draft" })).rejects.toThrow();
   }
-
-  // A writable Main turn can still ask a workspace Agent for help.
-  await host.executors.refresh();
-  const response = await app.request(Routes.commands, {
-    method: "POST",
-    headers: roles[0]!.headers,
-    body: JSON.stringify({
-      type: "agent.create",
-      commandId: "companion-request",
-      workspaceId,
-      executor: "claude",
-      permissionMode: "ask",
-      text: "Review changes",
-      mentions: [],
-      parentId: null,
-      model: null,
-      effort: null,
+  for (const reader of [
+    companion({ turnId: "triage", grantCap: "readonly_triage" }),
+    companion({ turnId: "untrusted", untrustedSource: true }),
+    companion({ turnId: "read", readOnly: true }),
+    companion({
+      turnId: "grant",
+      workspaceGrants: [{ scopeKind: "workspace", scopeId: workspaceId, access: "read-only" }],
     }),
-  });
-  const receipt = await response.json();
-  expect(receipt).toMatchObject({ status: "accepted" });
-  const { agentId } = receipt.result;
-  expect(host.repo.plugins.record(workspaceId, "agentSource", agentId)).toBeFalsy();
-  const child = currentAgent(agentId);
-  expect((await child.plugins!.capabilities()).entries).toEqual(["builtin"]);
-  expect((await child.command("plugin.draft.create", { workspaceId, title: "Private draft" })).status).toBe("rejected");
+  ]) {
+    expect((await reader.plugins!.list(workspaceId)).items.some((item) => item.origin === "builtin")).toBe(true);
+    await expect(reader.command("plugin.draft.create", { workspaceId, title: "Draft" })).rejects.toThrow();
+  }
+  const config = host.repo.companion(author.companionId)!;
+  const stop = vi.fn();
+  const watcher = host.pluginService.watchSource(author.authority, workspaceId, stop);
+  host.repo.write(() => host.repo.saveCompanion({ ...config, permissionMode: "read-only" }));
+  await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+  watcher.close();
+  await expect(author.command("plugin.draft.create", { workspaceId, title: "Draft" })).rejects.toThrow();
+  host.repo.write(() => host.repo.saveCompanion({ ...config, status: "paused" }));
+  await expect(author.plugins!.list(workspaceId)).rejects.toThrow();
 });
 
-it("drops plugin access for a queued Companion request and restores it on the next user turn", async () => {
-  const { host, client, agent, currentAgent, adapter, workspaceId } = await fixture({ pluginScripts: reviewRuntime() });
+it("binds a workspace Agent's plugin access to the dispatching Companion turn", async () => {
+  const { host, workspaceId, currentAgent, companion } = await fixture({ pluginScripts: reviewRuntime() });
+  const main = companion();
+  await host.executors.refresh();
+  const receipt = await main.command("agent.create", {
+    workspaceId,
+    executor: "claude",
+    permissionMode: "ask",
+    text: "Review changes",
+    mentions: [],
+    parentId: null,
+    model: null,
+    effort: null,
+  });
+  expect(receipt.status).toBe("accepted");
+  const child = currentAgent(receipt.result!.agentId!);
+  expect((await child.plugins!.capabilities()).entries).toContain("script");
+  const created = await child.command("plugin.draft.create", { workspaceId, title: "Private draft" });
+  expect(created.status).toBe("accepted");
+  const stop = vi.fn();
+  const watcher = host.pluginService.watchSource(`agent:${child.agentId}`, workspaceId, stop);
+  host.agentAccess.revokeCompanionTurn(main.turnId);
+  await vi.waitFor(() => expect(stop).toHaveBeenCalledOnce());
+  watcher.close();
+  expect((await child.plugins!.capabilities()).entries).toEqual(["builtin"]);
+  await expect(child.plugins!.draft(workspaceId, created.result!.draftId!)).rejects.toThrow();
+});
+
+it("isolates queued Companion plugin access and restores the user's own drafts on their next turn", async () => {
+  const { host, client, agent, currentAgent, adapter, workspaceId, companion } = await fixture({
+    pluginScripts: reviewRuntime(),
+  });
   const author = await agent("ask");
   const { agentId } = author;
   const active = await adapter.waitForSend(1);
   const draft = await author.command("plugin.draft.create", { workspaceId, title: "Workspace draft" });
   expect(draft.status).toBe("accepted");
   const draftId = draft.result!.draftId!;
-  const { token } = host.agentAccess.issueCompanionToken({
-    role: "main",
-    companionId: "companion-test",
-    turnId: "follow-up",
-    workspaceGrants: [{ scopeKind: "workspace", scopeId: workspaceId, access: "workspace" }],
+  const main = companion({ turnId: "follow-up" });
+  const queued = await main.command("agent.send", {
+    agentId,
+    text: "Check progress",
+    mentions: [],
+    mode: "queue",
   });
-  const app = createApp(host, { agentSocket: true });
-  const response = await app.request(Routes.commands, {
-    method: "POST",
-    headers: { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" },
-    body: JSON.stringify({
-      type: "agent.send",
-      commandId: "companion-follow-up",
-      agentId,
-      text: "Check progress",
-      mentions: [],
-      mode: "queue",
-    }),
-  });
-  const queued = await response.json();
   expect(queued).toMatchObject({ status: "accepted", result: { followUpId: expect.any(String) } });
-  expect(host.repo.plugins.record(workspaceId, "queuedSource", queued.result.followUpId)).toBeFalsy();
+  expect(host.repo.plugins.record(workspaceId, "queuedSource", queued.result!.followUpId!)?.data).toMatchObject({
+    authority: main.authority,
+  });
   expect((await author.plugins!.draft(workspaceId, draftId)).draftId).toBe(draftId);
   active.emit({ type: "turn.done", status: "completed", message: null });
   await vi.waitFor(() => expect(adapter.sessions.at(-1)?.sent.at(-1)?.text).toBe("Check progress"));
   const delegated = currentAgent(agentId);
+  expect((await delegated.plugins!.capabilities()).entries).toContain("script");
   await expect(delegated.plugins!.draft(workspaceId, draftId)).rejects.toThrow();
   expect(await delegated.getReceipt!(draft.commandId)).toBeNull();
   adapter.sessions.at(-1)!.emit({ type: "turn.done", status: "completed", message: null });
@@ -3289,6 +3416,57 @@ async function installedScriptFixture(
   expect((await approve(0)).status).toBe("accepted");
   return Object.assign(f, { installationId: draftId, approve });
 }
+
+it("shares a named tool with one Companion across turns and withdraws it on revocation", async () => {
+  const { api, client, workspaceId, installationId, companion, host } = await installedScriptFixture();
+  const main = companion();
+  const peer = companion({ companionId: "companion-peer", turnId: "peer" });
+  const details = () => api.describe(workspaceId, installationId, "count");
+  const { installation, toolAccess } = await details();
+  expect(toolAccess?.eligible).toContain(main.companionId);
+  const grant = {
+    workspaceId,
+    installationId,
+    actionId: "count",
+    agentId: main.companionId,
+    expectedGeneration: installation.generation,
+    digest: installation.digest,
+    enabled: true,
+    binding: toolAccess!.binding,
+  };
+  const visible = async (actor: typeof main) =>
+    (await actor.plugins!.tools(workspaceId)).some((tool) => tool.installationId === installationId);
+  expect(await visible(main)).toBe(false);
+  await expect(main.command("plugin.tool.access", grant)).rejects.toThrow();
+  expect((await client.command("plugin.tool.access", grant)).status).toBe("accepted");
+  expect(await visible(main)).toBe(true);
+  expect(await visible(peer)).toBe(false);
+  host.agentAccess.revokeCompanionTurn(main.turnId);
+  const next = companion({ turnId: "next" });
+  expect(await visible(next)).toBe(true);
+  const invoke = {
+    workspaceId,
+    installationId,
+    actionId: "count",
+    generation: installation.generation,
+    input: {},
+    resourceRefs: [],
+  };
+  const call = await next.command("plugin.invoke", invoke);
+  expect(call.status).toBe("accepted");
+  await vi.waitFor(async () => expect((await next.plugins!.run(workspaceId, call.result!.runId!)).result).toBe(1));
+  expect(
+    (
+      await client.command("plugin.tool.access", {
+        ...grant,
+        enabled: false,
+        binding: (await details()).toolAccess!.binding,
+      })
+    ).status,
+  ).toBe("accepted");
+  expect(await visible(next)).toBe(false);
+  expect((await next.command("plugin.invoke", invoke)).status).toBe("rejected");
+}, 30000);
 
 it("warms a shared action after restart without requiring an operator catalog read", async () => {
   const load = vi.fn(async () => ({ pluginScripts: countRuntime() }));
@@ -8657,7 +8835,7 @@ it.runIf(supportsDarwinRuntime())(
   "requires local trust before real Bun execution and separate Agent access for the reviewed generation",
   async () => {
     const { prepareBun } = await import("../../plugins/bun-runtime.ts");
-    const { api, workspaceId, client, agent, git, browser } = await fixture({
+    const { api, workspaceId, client, agent, git, browser, companion } = await fixture({
       pluginScripts: createDarwinScriptRuntime(),
       pluginBun: await prepareBun(),
     });
@@ -8775,7 +8953,7 @@ it.runIf(supportsDarwinRuntime())(
     expect((await client.command("plugin.host.trust", { ...trust, agents: [author.agentId] })).status).toBe("rejected");
     const refresh = async () => (await api.describe(workspaceId, draftId, "revision")).systemAccess!;
     const granted = await refresh();
-    expect(granted).toMatchObject({ trusted: true, members: [], eligible: [author.agentId] });
+    expect(granted).toMatchObject({ trusted: true, members: [], eligible: expect.arrayContaining([author.agentId]) });
     expect(
       (await client.command("plugin.host.trust", { ...trust, binding: granted.binding, agents: [author.agentId] }))
         .status,
@@ -8828,7 +9006,12 @@ it.runIf(supportsDarwinRuntime())(
     expect(remoteSupport.entries).toEqual(["builtin", "script"]);
     expect(remoteSupport.capabilities).not.toContain("host.full");
     const other = await agent("ask");
+    const main = companion();
+    expect((await main.plugins!.capabilities()).capabilities).toContain("host.full");
+    await expect(main.command("plugin.host.trust", trust)).rejects.toThrow();
+    expect((await main.command("plugin.invoke", invoke)).status).toBe("rejected");
     const withPeer = await refresh();
+    expect(withPeer.eligible).toContain(main.companionId);
     expect(withPeer.eligible).toContain(other.agentId);
     await expect(other.plugins!.describe(workspaceId, draftId, "revision")).rejects.toThrow();
     expect(
@@ -8836,7 +9019,7 @@ it.runIf(supportsDarwinRuntime())(
         await client.command("plugin.host.trust", {
           ...trust,
           binding: withPeer.binding,
-          agents: [author.agentId, other.agentId, remoteAgent.agentId],
+          agents: [author.agentId, other.agentId, remoteAgent.agentId, main.companionId],
         })
       ).status,
     ).toBe("accepted");
@@ -8849,6 +9032,14 @@ it.runIf(supportsDarwinRuntime())(
       async () => expect((await other.plugins!.run(workspaceId, viaPeer.result!.runId!)).result).toEqual({ commit }),
       { timeout: 10000 },
     );
+    const viaCompanion = await main.command("plugin.invoke", invoke);
+    expect(viaCompanion.status).toBe("accepted");
+    await vi.waitFor(
+      async () =>
+        expect((await main.plugins!.run(workspaceId, viaCompanion.result!.runId!)).result).toEqual({ commit }),
+      { timeout: 10000 },
+    );
+    expect((await main.command("plugin.invoke", { ...invoke, actionId: "status" })).status).toBe("rejected");
     const newest = await refresh();
     expect(
       (await client.command("plugin.host.trust", { ...trust, binding: newest.binding, trusted: false })).status,
@@ -8861,6 +9052,7 @@ it.runIf(supportsDarwinRuntime())(
     expect(await agentActions()).toBeUndefined();
     expect((await author.command("plugin.invoke", invoke)).status).toBe("rejected");
     expect((await client.command("plugin.invoke", invoke)).status).toBe("rejected");
+    expect((await main.command("plugin.invoke", invoke)).status).toBe("rejected");
     // A known import failure can leave effects. Suspend this approval and
     // all of its Agent grants until the operator explicitly trusts it again.
     const block = join(git, "reject-load");

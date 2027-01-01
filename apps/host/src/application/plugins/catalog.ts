@@ -332,7 +332,7 @@ export class PluginCatalogService {
       (pkg.installation.origin === "builtin" ||
         (pkg.subjects.includes(actor.id) &&
           (actor.kind !== "agent" ||
-            this.#ctx.repo.agent(actor.id.slice(6))?.workspaceId === pkg.installation.workspaceId) &&
+            this.#ctx.conversationInWorkspace(actor.id.slice(6), pkg.installation.workspaceId)) &&
           (!actor.upstream || actor.upstream.every((id) => pkg.subjects.includes(id)))))
     );
   }
@@ -615,7 +615,7 @@ export class PluginCatalogService {
       ...(retained.length ? { retained } : {}),
       items: visible,
       cursor: next,
-      seq: this.#ctx.changes(actor.id, workspace, -1).seq,
+      seq: this.#ctx.changesFor(actor, workspace, -1).seq,
     };
   }
 
@@ -905,11 +905,17 @@ export class PluginCatalogService {
       .filter((s) => s.startsWith("agent:"))
       .map((subject) => {
         const id = subject.slice(6);
-        return { id, name: this.#ctx.repo.agent(id)?.title.slice(0, 512) || id };
+        return {
+          id,
+          name:
+            this.#ctx.repo.agent(id)?.title.slice(0, 512) ||
+            this.#ctx.repo.companion(id)?.persona.name.slice(0, 512) ||
+            id,
+        };
       });
     return {
       installation: this.present(pkg, availability, actor),
-      seq: this.#ctx.changes(actor.id, workspace, -1).seq,
+      seq: this.#ctx.changesFor(actor, workspace, -1).seq,
       ...(authoring ? { authoring } : {}),
       ...(automation ? { automation } : {}),
       ...(actionAccess ? { actionAccess } : {}),
@@ -1045,7 +1051,7 @@ export class PluginCatalogService {
     if (ok && status.failures === 0) return false;
     // A late failure from a revoked session cannot change an installation.
     try {
-      const live = this.#ctx.actor(actor.id, workspace, "read");
+      const live = this.#ctx.actor(actor.authority ?? actor.id, workspace, "read");
       if (live.session !== actor.session || live.kind !== actor.kind || !this.#canRead(live, current)) return false;
     } catch (error) {
       if (!(error instanceof CommandError)) throw error;

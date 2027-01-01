@@ -196,7 +196,9 @@ Host 分别记录草稿最近一次成功样例的工作区和最新编辑的工
 
 受信的 `host.full` 工具在同一信任组内共享[独立 Bun 进程](src/plugins/bun-runtime.ts)。授权与安装状态归 Host 管理。[系统信任](src/application/plugins/system-trust.ts)绑定执行工作区和已复核的版本。逐项指定哪些本机 Agent 可以调用哪个工具，发现和执行时核对同一份授权。受管服务只允许操作者管理。启用前请了解[运行时边界](../../docs/zh-CN/architecture/plugins.md#受信宿主工具)。
 
-伙伴的 Main、Worker 和 Delegate 均不能使用插件接口、命令和独立事件流。伙伴向工作区 Agent 发起任务或追加排队消息时，不授予插件权限。用户亲自发起新回合时，Host 根据[输入来源](src/application/plugins/agent-source.ts)重新确定权限。
+伙伴主会话可以在获准的本机工作区发现工具、跟踪实时构建、编写脚本并提请安装。Host 按伙伴 ID 保存草稿和点名授权。[插件访问检查](src/application/agents/access.ts)会在每次操作时核对活跃回合和当前工作区策略。安装、系统信任和逐项工具授权仍由操作者决定。Worker 只能读取已绑定的工作区。记忆审查、跨 Host 的 Delegate 回合和伙伴私有文件均不提供插件工作区。
+
+[输入来源](src/application/plugins/agent-source.ts)将直接发送和排队发送的工作区 Agent 任务绑定到发起它们的伙伴回合。重绑或撤销会使权限和订阅一起失效。用户发起新回合时恢复自己的访问范围。
 
 [脚本调度器](src/application/plugins/script-scheduler.ts)允许每台 Host 最多同时执行四个脚本操作。同一主体在同一工作区、安装、代次和模式下的所有动作共用一个执行位置。草稿预览与安装分开排队。草稿样例检查和已批准的暂存测试也经过调度器。排队不延长原来的期限，读取状态前复核权限。取消排队会立即移除该请求。运行中的解释器要等进程关闭和 Host 状态事务结束才释放位置。取消编译后，等进程关闭才释放构建额度。
 

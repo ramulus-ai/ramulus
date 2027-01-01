@@ -18,6 +18,11 @@ export function toolCandidates(ctx: PluginContext, workspace: string, existing: 
     .agentsByWorkspace(workspace)
     .filter((agent) => eligible(agent, workspace))
     .map((agent) => agent.id);
+  if (ctx.options.companionAccess) {
+    for (const { companionId } of ctx.repo.companions()) {
+      if (ctx.options.companionAccess(companionId, workspace)?.readOnly === false) ids.push(companionId);
+    }
+  }
   return [...new Set([...existing.filter((id) => ids.includes(id)), ...ids])].slice(0, 256);
 }
 export function localToolCaller(ctx: PluginContext, actor: PluginActor, workspace: string) {
@@ -29,7 +34,9 @@ export function localToolCaller(ctx: PluginContext, actor: PluginActor, workspac
     !actor.browserSession &&
     !pluginDevice(actor) &&
     actor.id.startsWith("agent:") &&
-    eligible(ctx.repo.agent(actor.id.slice(6)), workspace)
+    (actor.authority?.startsWith("companion:")
+      ? ctx.options.companionAccess?.(actor.id.slice(6), workspace)?.readOnly === false
+      : eligible(ctx.repo.agent(actor.id.slice(6)), workspace))
   );
 }
 

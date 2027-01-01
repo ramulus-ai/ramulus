@@ -34,6 +34,7 @@ import {
   type LibraryMcp,
   PERMISSION_MODE_RANK,
   type PermissionMode,
+  type PluginCommand,
   parseSpecFsWorkspaceId,
   Routes,
   resolveCompanionWorkspaceAccess,
@@ -54,6 +55,47 @@ export { turnWithoutAccounts };
 const DEFAULT_SESSION_TTL_MS = 4 * 60 * 60_000; // 4 hours sliding window
 
 const hashToken = (token: string) => createHash("sha256").update(token).digest("hex");
+
+function pluginRoute(method: string, path: string, writable: boolean) {
+  return method === "GET" || (method === "POST" && writable && /^\/api\/plugins\/drafts\/[^/]+\/blobs$/.test(path));
+}
+
+function checkPluginCommand(cmd: PluginCommand, writable: boolean) {
+  switch (cmd.type) {
+    case "plugin.selection":
+    case "plugin.invoke":
+    case "plugin.input":
+    case "plugin.view.release":
+    case "plugin.cancel":
+    case "plugin.preview.stop":
+      return null;
+    case "plugin.preview.start":
+      if (cmd.mode !== "sample") break;
+      return pluginWrite(writable);
+    case "plugin.draft.create":
+    case "plugin.draft.cancel":
+    case "plugin.draft.fork":
+    case "plugin.draft.retry":
+    case "plugin.draft.checkpoint":
+    case "plugin.propose":
+      return pluginWrite(writable);
+  }
+  return {
+    status: 403 as const,
+    code: "human_only",
+    message: "Plugin approvals and installation require a human operator",
+  };
+}
+
+function pluginWrite(writable: boolean) {
+  return writable
+    ? null
+    : { status: 403 as const, code: "agent_scope_forbidden", message: "Creating a plugin needs workspace access" };
+}
+
+function companionAuthority(p: CompanionTokenPrincipal) {
+  return `companion:${p.companionId}:${p.turnId}`;
+}
 
 interface SessionTokenEntry {
   agentId: string;
@@ -334,6 +376,10 @@ export class AgentAccessService {
             if (
               this.#sessionChecks.size &&
               (ev.type === "host.permissions.updated" ||
+                ev.type === "companion.upserted" ||
+                ev.type === "companion.removed" ||
+                ev.type === "companion.defaults.updated" ||
+                ev.type === "companion.worker.upserted" ||
                 ev.type === "workspace.upserted" ||
                 ev.type === "workspace.deleted" ||
                 ev.type === "project.upserted" ||
@@ -731,6 +777,7 @@ export class AgentAccessService {
       workspaceGrants: [...(input.workspaceGrants ?? [])],
       computerScope: input.computerScope === undefined ? defaultCompanionComputerScope() : input.computerScope,
     };
+    this.sessionChanged(companionAuthority(entry.principal));
     this.companionByTurn.delete(previousTurnId);
     entry.principal = nextPrincipal;
     entry.memoryReview = input.memoryReview === true;
@@ -743,6 +790,83 @@ export class AgentAccessService {
   private activeCompanionToken(turnId: string): CompanionTurnTokenEntry | undefined {
     const entry = this.companionByTurn.get(turnId);
     return entry?.active && entry.expiresAt > this.now() ? entry : undefined;
+  }
+
+  /** Current installation and workspace policy, also used to offer named grants
+   * when the Companion has no running turn. */
+  companionPluginAccess(id: string, workspace: string) {
+    const pet = this.repo.companion(id);
+    if (!pet || pet.status !== "active" || pet.hostId !== this.hostId || pet.dataEpoch !== this.dataEpoch) return null;
+    const ws = this.repo.workspace(workspace);
+    if (!ws || ws.archived || ws.role === "companion" || ws.hostId !== this.hostId) return null;
+    const defaults = this.repo.companionDefaults();
+    const access = resolveCompanionWorkspaceAccess(
+      pet.workspaceGrants,
+      { workspaceId: workspace, projectId: ws.projectId },
+      defaults?.defaultWorkspacePolicy,
+    );
+    if (access === "none") return null;
+    return { readOnly: access !== "workspace" || (pet.permissionMode ?? defaults?.permissionMode) === "read-only" };
+  }
+
+  private pluginTurn(authority: string) {
+    for (const entry of this.companionByTurn.values()) {
+      const p = entry.principal;
+      if (
+        companionAuthority(p) === authority &&
+        !entry.memoryReview &&
+        p.role !== "delegate" &&
+        this.activeCompanionToken(p.turnId) === entry
+      )
+        return entry;
+    }
+    return null;
+  }
+
+  pluginSessionId(id: string) {
+    return id.startsWith("companion:") ? (this.pluginTurn(id)?.hash ?? null) : this.liveSessionId(id);
+  }
+
+  /** Resolve the exact issuing turn. Only the durable author and named tool
+   * grants follow Main across turns. Leases, receipts and delegations do not. */
+  companionPluginSource(authority: string, workspace: string) {
+    const entry = this.pluginTurn(authority);
+    if (!entry) return null;
+    const p = entry.principal;
+    const current = this.companionPluginAccess(p.companionId, workspace);
+    if (!current) return null;
+    const access = this.companionWorkspaceAccessFor(p, workspace);
+    if (access === "none") return null;
+    if (p.role === "worker") {
+      const worker = p.workerId && this.repo.companionWorker(p.workerId);
+      if (
+        !worker ||
+        worker.companionId !== p.companionId ||
+        worker.workspaceRef?.workspaceId !== workspace ||
+        worker.status !== "running"
+      )
+        return null;
+    }
+    const isolated = p.role !== "main" || p.untrustedSource || p.grantCap === "readonly_triage";
+    const readOnly = isolated || isCompanionPrincipalReadOnly(p) || access !== "workspace" || current.readOnly;
+    return {
+      id: isolated ? `agent:turn-${p.turnId}` : `agent:${p.companionId}`,
+      authority,
+      readOnly,
+      session: `${entry.hash}:${p.turnId}:${readOnly}`,
+    };
+  }
+
+  companionPluginWorkspace(p: CompanionTokenPrincipal) {
+    const authority = companionAuthority(p);
+    let fallback: string | undefined;
+    for (const ws of this.repo.workspaces()) {
+      const source = this.companionPluginSource(authority, ws.id);
+      if (!source) continue;
+      if (!source.readOnly) return ws.id;
+      fallback ??= ws.id;
+    }
+    return fallback;
   }
 
   isCompanionMemoryReview(turnId: string): boolean {
@@ -771,6 +895,7 @@ export class AgentAccessService {
     if (active) {
       entry.expiresAt = this.now() + this.sessionTtlMs;
     } else {
+      this.sessionChanged(companionAuthority(entry.principal));
       this.onCompanionTurnInactiveFn?.(entry.principal.companionId);
     }
   }
@@ -778,6 +903,7 @@ export class AgentAccessService {
   revokeCompanionTurn(turnId: string, options?: { silent?: boolean }): void {
     const entry = this.companionByTurn.get(turnId);
     if (!entry) return;
+    this.sessionChanged(companionAuthority(entry.principal));
     this.companionByTurn.delete(turnId);
     this.companionByHash.delete(entry.hash);
     if (!options?.silent && !this.hasActiveCompanionTurn(entry.principal.companionId)) {
@@ -789,6 +915,7 @@ export class AgentAccessService {
     let removed = false;
     for (const [turnId, entry] of this.companionByTurn.entries()) {
       if (entry.principal.companionId === companionId) {
+        this.sessionChanged(companionAuthority(entry.principal));
         this.companionByTurn.delete(turnId);
         this.companionByHash.delete(entry.hash);
         removed = true;
@@ -809,6 +936,7 @@ export class AgentAccessService {
     if (entry.expiresAt <= now) {
       this.companionByHash.delete(entry.hash);
       if (this.companionByTurn.get(entry.principal.turnId)?.hash === entry.hash) {
+        this.sessionChanged(companionAuthority(entry.principal));
         this.companionByTurn.delete(entry.principal.turnId);
       }
       return null;
@@ -971,27 +1099,7 @@ export class AgentAccessService {
     // ── 1. Hard human-only security redlines (never allowed for any Agent) ──
     if (isPluginCommand(cmd)) {
       if (fence || !this.workspaceVisible(p, cmd.workspaceId)) return denyOutOfScope("Plugin workspace");
-      if (
-        cmd.type === "plugin.selection" ||
-        cmd.type === "plugin.invoke" ||
-        cmd.type === "plugin.input" ||
-        cmd.type === "plugin.view.release" ||
-        cmd.type === "plugin.cancel" ||
-        cmd.type === "plugin.preview.stop"
-      )
-        return null;
-      if (
-        cmd.type === "plugin.draft.create" ||
-        cmd.type === "plugin.draft.cancel" ||
-        cmd.type === "plugin.draft.fork" ||
-        cmd.type === "plugin.draft.retry" ||
-        cmd.type === "plugin.draft.checkpoint" ||
-        cmd.type === "plugin.propose" ||
-        (cmd.type === "plugin.preview.start" && cmd.mode === "sample")
-      ) {
-        return fullWorkspace ? null : deny("agent_scope_forbidden", "Creating a plugin needs workspace access");
-      }
-      return deny("human_only", "Plugin approvals and installation require a human operator");
+      return checkPluginCommand(cmd, fullWorkspace);
     }
     // Native goal changes carry explicit user provenance and can start autonomous work.
     if (cmd.type === "agent.goal" || (cmd.type === "agent.create" && cmd.startAsGoal))
@@ -1712,13 +1820,7 @@ export class AgentAccessService {
   allowsRoute(p: AgentPrincipal, method: string, path: string): boolean {
     const fence = p.scopeFence;
     const fullWorkspace = this.canMutateWorkspace(p);
-    if (path.startsWith("/api/plugins/")) {
-      return (
-        !fence &&
-        (method === "GET" ||
-          (method === "POST" && fullWorkspace && /^\/api\/plugins\/drafts\/[^/]+\/blobs$/.test(path)))
-      );
-    }
+    if (path.startsWith("/api/plugins/")) return !fence && pluginRoute(method, path, fullWorkspace);
 
     if (
       path === Routes.context ||
@@ -2340,7 +2442,11 @@ export class AgentAccessService {
       return deny("companion_scope_forbidden", "Archiving Specs requires a human operator");
     }
 
-    if (isPluginCommand(cmd)) return deny("companion_scope_forbidden", "Plugin commands require a workspace session");
+    if (isPluginCommand(cmd)) {
+      const source = this.companionPluginSource(companionAuthority(principal), cmd.workspaceId);
+      if (!source) return deny("companion_workspace_forbidden", "Plugin workspace unavailable");
+      return checkPluginCommand(cmd, !source.readOnly);
+    }
 
     // Spec mutations (Main writable + workspace grant on owning workspace)
     if (cmd.type.startsWith("spec.")) {
@@ -2919,6 +3025,8 @@ export class AgentAccessService {
     const readOnly = isCompanionPrincipalReadOnly(principal);
     const isMain = principal.role === "main";
     const isMainWritable = isMain && !readOnly;
+    if (path.startsWith("/api/plugins/"))
+      return principal.role !== "delegate" && pluginRoute(method, path, isMainWritable);
     if (
       path === Routes.context ||
       path === Routes.capacity ||

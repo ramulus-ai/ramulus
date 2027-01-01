@@ -123,7 +123,7 @@ export class PluginService {
    * handles from the previous caller by replaying its command ID. */
   agentReceiptAuthority(actorId: string, workspace: string) {
     const actor = this.#ctx.options.resolve(actorId, workspace);
-    if (!actor || actor.kind !== "agent" || !actor.session || actor.id !== actorId) return null;
+    if (!actor || actor.kind !== "agent" || !actor.session || (actor.authority ?? actor.id) !== actorId) return null;
     const key = createHash("sha256")
       .update(JSON.stringify([actor.id, actor.session, actor.readOnly, pluginDevice(actor), actor.channel, workspace]))
       .digest("hex");
@@ -154,7 +154,7 @@ export class PluginService {
     const actor = this.#ctx.options.resolve(actorId, workspace);
     if (
       actor?.kind !== "agent" ||
-      actor.id !== actorId ||
+      (actor.authority ?? actor.id) !== actorId ||
       (actor.upstream && !actor.delegation) ||
       pluginSessionPolicy(actor).distributionId === "unknown"
     )
@@ -340,8 +340,7 @@ export class PluginService {
     const actor = this.#ctx.actor(actorId, workspace);
     const owner = `agent:${agentId}`;
     if (!this.#ctx.mayInspect(actor, owner)) reject("not_found");
-    const agent = this.#ctx.repo.agent(agentId);
-    if (!agent || agent.workspaceId !== workspace) reject("not_found");
+    if (!this.#ctx.conversationInWorkspace(agentId, workspace)) reject("not_found");
     const seq = this.#ctx.changes(actorId, workspace, -1).seq;
     const latest = this.#ctx.repo.plugins.record(workspace, "activity", agentId)?.data as
       | { id: string; recent?: string[] }
