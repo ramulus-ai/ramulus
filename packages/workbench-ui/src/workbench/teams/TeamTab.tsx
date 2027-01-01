@@ -33,6 +33,7 @@ import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../mes
 import { composerGates } from "../model/composer.ts";
 import { fileMentionToken } from "../model/mentions.ts";
 import type { ScopedAttachmentReader } from "../rich/InlineImage.tsx";
+import { MediaOverlays } from "../rich/MediaOverlays.tsx";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
 import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "../ThreadStage.tsx";
 import { UserMessageContent } from "../UserMessageContent.tsx";
@@ -139,7 +140,15 @@ export function TeamTab({ tabKey, paneId }: { tabKey: string; paneId?: string })
           </div>
         )
       ) : (
-        <TeamSessionView key={scopeKey} paneId={paneId} tabKey={tabKey} session={session} offline={!!source.offline} />
+        <MediaOverlays platform={api.platform} key={session.mediaScope}>
+          <TeamSessionView
+            key={scopeKey}
+            paneId={paneId}
+            tabKey={tabKey}
+            session={session}
+            offline={!!source.offline}
+          />
+        </MediaOverlays>
       )}
     </PersonalEntityLookup>
   );

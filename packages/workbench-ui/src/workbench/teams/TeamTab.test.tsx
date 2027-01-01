@@ -1185,6 +1185,33 @@ it("keeps team editor conflicts in the original tab and overwrites only the revi
   }
 });
 
+it("closes the portal for an open image when access to the shared conversation ends", async () => {
+  const { session, api } = renderWorkspace("one", "collaborate");
+  act(() =>
+    session.drafts.setState({
+      [active]: {
+        text: "",
+        materials: [
+          {
+            id: "draft-image",
+            kind: "image",
+            name: "mock.png",
+            size: 1,
+            mime: "image/png",
+            localUrl: "data:image/png;base64,iVBORw0KGgo=",
+            status: "ready",
+          },
+        ],
+      },
+    }),
+  );
+  fireEvent.click(screen.getByRole("button", { name: "mock.png" }));
+  await waitFor(() => expect(document.querySelector(".img-lb-close")).toBeTruthy(), { timeout: 5000 });
+  act(() => teamDirectoryFor(api).disconnect("id"));
+  expect(document.querySelector(".img-lb-close")).toBeNull();
+  expect(document.querySelector(".team-conv")).toBeNull();
+});
+
 it("uses composer uploads, keeps an attachment across tabs and sends only the signed reference", async () => {
   const { session, connection, go } = renderWorkspace("one", "collaborate");
   expect(document.querySelector(".rm-file-input")).toBeNull();

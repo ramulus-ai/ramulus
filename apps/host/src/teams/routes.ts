@@ -6,7 +6,7 @@ import { bodyLimit } from "hono/body-limit";
 import { cors } from "hono/cors";
 import { z } from "zod";
 import { AttachmentError, MAX_FILE_ATTACHMENT_BYTES } from "../storage/attachments.ts";
-import { teamChanges, teamDiff, teamFiles, teamTree } from "./files.ts";
+import { teamChanges, teamDiff, teamFiles, teamTree, writeTeamFile } from "./files.ts";
 import type { TeamHost } from "./host.ts";
 import { requireTeam, TeamFault } from "./proofs.ts";
 
@@ -80,7 +80,7 @@ export function teamRoutes(team: TeamHost) {
     const op = TeamRead.parse(JSON.parse(raw));
     switch (op.type) {
       case "writeFile":
-        return c.json(await chats.writeFile(actor, op, recheck));
+        return c.json(await chats.writeFile(actor, op, recheck, writeTeamFile));
       case "fileReceipt":
         return c.json(chats.fileReceipt(actor, op.commandId));
       case "attachment": {

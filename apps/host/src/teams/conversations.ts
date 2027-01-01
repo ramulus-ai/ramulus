@@ -13,12 +13,14 @@ import {
   type TeamTurn,
 } from "@ramulus/core";
 import type { AttachmentStore, CreateAttachmentInput } from "../storage/attachments.ts";
-import { writeTeamFile } from "./files.ts";
 import type { PolicyOptions, TeamPolicy, TeamPrincipal } from "./policy.ts";
 import { digest, requireTeam, TeamFault } from "./proofs.ts";
 import type { TeamRun, TeamRunner } from "./runner.ts";
 
-type FileReceipt = { workspaceId: string; hash: string; saved?: { version: string; size: number } };
+type SavedFile = { version: string; size: number };
+type FileReceipt = { workspaceId: string; hash: string; saved?: SavedFile };
+// The HTTP layer supplies the same stateless file implementation as the read routes.
+type TeamFileWriter = (root: string, input: TeamFileWrite, authorize: (commit: boolean) => void) => Promise<SavedFile>;
 function uploadScope(actor: TeamPrincipal, workspaceId: string) {
   // Never deduplicate by a personal or another member’s Workspace ID.
   return `team:${actor.authorityId}:${workspaceId}`;
@@ -173,7 +175,7 @@ export class TeamConversations {
     requireTeam(hit.saved, 503, "team_unknown");
     return hit.saved;
   }
-  async writeFile(actor: TeamPrincipal, op: TeamFileWrite, recheck: () => void) {
+  async writeFile(actor: TeamPrincipal, op: TeamFileWrite, recheck: () => void, write: TeamFileWriter) {
     requireTeam(actor.level === "collaborate" && this.policy.scope.fileWrite && this.policy.current(actor));
     const key = `team.file.${actor.authorityId}.${op.commandId}`;
     const { workspaceId } = op;
@@ -181,7 +183,7 @@ export class TeamConversations {
     const hash = digest(JSON.stringify(op));
     if (this.repo.getKv(key)) return this.fileReceipt(actor, op.commandId, hash);
     const intent = { workspaceId, hash };
-    const saved = await writeTeamFile(root, op, (commit) => {
+    const saved = await write(root, op, (commit) => {
       recheck();
       requireTeam(root === this.root(workspaceId) && this.policy.scope.fileWrite && !this.closed);
       if (commit) {
