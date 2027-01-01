@@ -41,6 +41,7 @@ it("replaces only the team draft tab after the Host accepts the first message", 
   go(draftKey);
   expect(screen.getByRole("heading").querySelector("b")?.textContent).toBe("Workspace");
   expect(screen.getByRole("textbox").closest(".newwrap .dock .composer")).toBeTruthy();
+  expect(screen.getByRole("textbox").getAttribute("data-placeholder")).toBe("Message the shared Agent");
   expect(screen.getByRole("button", { name: "Send" }).querySelector(".send-l")?.textContent).toBe("Start");
   writeDraft(screen.getByRole("textbox"), "Start");
   fireEvent.click(screen.getByRole("button", { name: "Send" }));

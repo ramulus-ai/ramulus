@@ -699,6 +699,7 @@ function TeamComposer({
       picker={picker}
       input={{
         historyPrompts,
+        placeholder: start ? t("team.new") : undefined,
         value: draft.opening ? "" : draft.text,
         onChange,
         onSend: send,
