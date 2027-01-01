@@ -4,6 +4,7 @@
 // survives keep-alive display:none tab switches, and remembers each pane's reading position.
 import type { Turn } from "@ramulus/core";
 import { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createStore, type StoreApi } from "zustand";
 import { getActiveCssZoom, reobserveOnTabMove, ShellContext } from "../shell/context.ts";
 import { lastThreadScrollWrite, markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
@@ -494,6 +495,8 @@ export interface ThreadScrollController {
   /** Whether the floating jump-to-latest pill should be visible (hysteretic, overflow-aware). */
   showJump: boolean;
   readingEntryId: string | null;
+  /** Only the navigator subscribes while a gesture is in progress. */
+  scrollingEntry: StoreApi<string | null>;
   pinToLatest: () => void;
   jumpToLatest: (mode?: "instant") => void;
   setTextSelection: (active: boolean) => void;
@@ -546,6 +549,7 @@ export function useThreadScroll({
   const [pinned, setPinned] = useState(initialPinned);
   const [showJump, setShowJump] = useState(false);
   const [readingEntryId, setReadingEntryId] = useState<string | null>(initialSaved?.anchor?.entryId ?? null);
+  const [scrollingEntry] = useState(() => createStore<string | null>(() => null));
   const pinnedRef = useRef(initialPinned);
   const showJumpRef = useRef(false);
   const stickyRef = useRef(initialPinned);
@@ -698,9 +702,10 @@ export function useThreadScroll({
       const wasPinned = liveBookmarkRef.current.pinned;
       liveBookmarkRef.current = bm;
       saveScrollMemory(agentId, bm, paneId);
+      scrollingEntry.setState(null);
       if (!nextPinned || !wasPinned) setReadingEntryId(anchor?.entryId ?? null);
     },
-    [agentId, cancelBookmarkTimer, paneId, scrollRef],
+    [agentId, cancelBookmarkTimer, paneId, scrollRef, scrollingEntry],
   );
 
   const scheduleScrollBookmark = useCallback(
@@ -722,6 +727,9 @@ export function useThreadScroll({
       }
       if (!anchor && el && offsetForAnchorRef.current) anchor = captureReadingAnchor(el);
       liveBookmarkRef.current = { pinned: false, scrollTop, anchor };
+      // Reuse the measured row. A momentarily empty virtual window should
+      // not flash the tail while its next rows are being mounted.
+      if (anchor) scrollingEntry.setState(anchor.entryId);
       saveScrollMemory(agentId, liveBookmarkRef.current, paneId);
       if (bookmarkTimerRef.current !== null) clearTimeout(bookmarkTimerRef.current);
       bookmarkTimerRef.current = setTimeout(() => {
@@ -742,7 +750,7 @@ export function useThreadScroll({
         recordBookmark(false, el.scrollTop);
       }, 120);
     },
-    [agentId, paneId, recordBookmark, scrollRef],
+    [agentId, paneId, recordBookmark, scrollRef, scrollingEntry],
   );
 
   const writeScrollTop = useCallback(
@@ -1143,6 +1151,7 @@ export function useThreadScroll({
     mountedAgent.current = agentId;
     const bookmark = initialSaved ?? { pinned: true, scrollTop: 0 };
     liveBookmarkRef.current = bookmark;
+    scrollingEntry.setState(null);
     selectionPauseRef.current = false;
     disclosureRef.current = null;
     stickyRef.current = bookmark.pinned;
@@ -1160,7 +1169,7 @@ export function useThreadScroll({
     lastClientWidthRef.current = 0;
     lastScrollTopRef.current = 0;
     return clearPrependAnchor;
-  }, [agentId, initialSaved, clearPrependAnchor, updatePinned, updateShowJump]);
+  }, [agentId, initialSaved, clearPrependAnchor, updatePinned, updateShowJump, scrollingEntry]);
 
   // Extend the instant bottom-settle window when a cached IndexedDB snapshot upgrades to live network data.
   useLayoutEffect(() => {
@@ -2312,6 +2321,7 @@ export function useThreadScroll({
     pinned,
     showJump,
     readingEntryId,
+    scrollingEntry,
     pinToLatest,
     jumpToLatest,
     setTextSelection,

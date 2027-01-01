@@ -20,14 +20,17 @@ export function TeamTurnNavigator({
 }) {
   const tier = useFormTier();
   const rows = useMemo(() => turns.map((turn, index) => ({ index: index + 1, id: turn.turnId })), [turns]);
-  const reading = scroll.pinned
-    ? rows.length
-    : rows.find((row) => scroll.readingEntryId === `user:${row.id}` || scroll.readingEntryId === `reply:${row.id}`)
-        ?.index;
+  const selectTurn = useMemo(() => {
+    const indices = new Map(rows.map((row) => [row.id, row.index]));
+    return (entry: string | null) => (entry ? indices.get(entry.slice(entry.indexOf(":") + 1)) : undefined);
+  }, [rows]);
+  const reading = scroll.pinned ? rows.length : selectTurn(scroll.readingEntryId);
   return (
     <TurnRail
       viewportRef={scroll.scrollRef}
       turns={rows}
+      selectTurn={selectTurn}
+      scrollingEntry={scroll.pinned ? undefined : scroll.scrollingEntry}
       live={false}
       reading={reading}
       hidden={hidden || tier !== "wide"}

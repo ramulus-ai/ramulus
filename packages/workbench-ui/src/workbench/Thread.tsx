@@ -182,6 +182,7 @@ import {
 } from "./rich/media-actions.ts";
 import type { WorkspacePathCandidate } from "./rich/workspace-href.ts";
 import { ThreadIcon, type ThreadIconKind } from "./ThreadIcons.tsx";
+import { escapeFindAttr, mountedEntryOffset } from "./thread-find.ts";
 import { useNow, useStreamHidden } from "./use-now.ts";
 import { LIVE_MIN_DWELL_MS, useSettledActivity } from "./use-settled-activity.ts";
 import { snapCodePointEnd } from "./use-smooth-stream.ts";
@@ -196,7 +197,6 @@ import {
   THREAD_SETTLE_MS,
   type ThreadReadingAnchor,
   threadReadingInset,
-  threadScrollScale,
   useWorkFoldReady,
 } from "./use-thread-scroll.ts";
 import {
@@ -386,11 +386,6 @@ function BranchSwitcher({
       </button>
     </nav>
   );
-}
-
-function escapeFindAttr(value: string): string {
-  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") return CSS.escape(value);
-  return value.replace(/["\\]/g, "\\$&");
 }
 
 function entryContainsId(entry: Entry, targetId: string): boolean {
@@ -628,7 +623,7 @@ function attachmentImageSources(
     kind: "attachment",
     ref,
     workspaceId,
-    ...(quoteAttachment ? { onQuote: () => quoteAttachment(ref) } : {}),
+    ...(quoteAttachment ? { onQuote: (image: AttachmentRef = ref) => quoteAttachment(image) } : {}),
   }));
 }
 
@@ -4716,17 +4711,6 @@ function scrollDomTargetIntoView(targetEl: HTMLElement, opts?: ThreadEntryScroll
     opts?.instant ||
     (typeof window !== "undefined" && Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches));
   targetEl.scrollIntoView({ block: opts?.align ?? "center", behavior: reduced ? "auto" : "smooth" });
-}
-
-function mountedEntryOffset(scroller: HTMLElement, anchor: ThreadReadingAnchor): number | undefined {
-  const row = scroller.querySelector<HTMLElement>(`[data-find-entry="${escapeFindAttr(anchor.entryId)}"]`);
-  if (!row) return undefined;
-  const rect = row.getBoundingClientRect();
-  if (rect.height <= 0) return undefined;
-  const viewport = scroller.getBoundingClientRect();
-  const scale = threadScrollScale(scroller, viewport.height);
-  const offset = Math.max(anchor.offset, 1 - rect.height / scale);
-  return scroller.scrollTop + (rect.top - viewport.top) / scale - threadReadingInset(scroller) - offset;
 }
 
 interface VirtualThreadWindow {

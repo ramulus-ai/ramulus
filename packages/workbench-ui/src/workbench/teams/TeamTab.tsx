@@ -30,9 +30,14 @@ import type { ComposerEditorHandle } from "../LazyComposerEditor.tsx";
 import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../message-draft.ts";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
 import { ThreadStage, useThreadFind } from "../ThreadStage.tsx";
-import { escapeFindAttr, scrollToFindMatch, useThreadHighlights } from "../thread-find.ts";
+import { escapeFindAttr, mountedEntryOffset, scrollToFindMatch, useThreadHighlights } from "../thread-find.ts";
 import { messageMenuItems, threadMenuTarget } from "../thread-menu.ts";
-import { useThreadArrivals, useThreadScroll, useUnseenReplies } from "../use-thread-scroll.ts";
+import {
+  type ThreadScrollController,
+  useThreadArrivals,
+  useThreadScroll,
+  useUnseenReplies,
+} from "../use-thread-scroll.ts";
 import { errorText } from "./error.ts";
 import {
   type Draft,
@@ -156,7 +161,13 @@ export function TeamConversation({
   const locked = !!(draft.busy || draft.unknown || offline);
   const env = useDeviceEnvironment();
   const hidden = useTabHidden();
-  const scroll = useThreadScroll({ agentId: tabKey, ready: !!thread || !item, pendingSend: !!draft.busy || !!active });
+  const scroll: ThreadScrollController = useThreadScroll({
+    agentId: tabKey,
+    ready: !!thread || !item,
+    pendingSend: !!draft.busy || !!active,
+    offsetForAnchor: (anchor) =>
+      scroll.scrollRef.current ? mountedEntryOffset(scroll.scrollRef.current, anchor) : undefined,
+  });
   const { pinToLatest, scrollRef, detachForNavigation } = scroll;
   const { entryIds, replyIds } = useMemo(() => {
     const entryIds: string[] = [],

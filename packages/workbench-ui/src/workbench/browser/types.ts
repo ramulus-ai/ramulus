@@ -7,24 +7,11 @@ import type {
 import type { BrowserViewportPreset } from "../../state/ui-store.ts";
 
 export type CaptureMode = "off" | "grab" | "annotate" | "draw";
-export type DrawTool = "pen" | "arrow" | "rect" | "highlight";
+export type { DrawPoint, DrawStroke, DrawTool } from "../drawing.ts";
 
 export interface BrowserCaptureDockHandle {
   /** Imperatively move/update the hover highlight & HUD without triggering React re-renders. */
   setHoverHit(hit: BrowserHoverHit | null): void;
-}
-
-export interface DrawPoint {
-  x: number;
-  y: number;
-}
-
-export interface DrawStroke {
-  id: string;
-  tool: DrawTool;
-  color: string;
-  width: number;
-  points: DrawPoint[];
 }
 
 export interface BrowserViewportSpec {

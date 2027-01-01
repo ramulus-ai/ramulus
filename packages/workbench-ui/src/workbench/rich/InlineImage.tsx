@@ -42,7 +42,12 @@ import { mediaUrlPool } from "./media-pool.ts";
 import { getPreparedImageBlobSync, prepareImageBlobForImg } from "./svg-utils.ts";
 
 export type InlineImageSource =
-  | { kind: "attachment"; ref: AttachmentRef; workspaceId?: string | undefined; onQuote?: (() => void) | undefined }
+  | {
+      kind: "attachment";
+      ref: AttachmentRef;
+      workspaceId?: string | undefined;
+      onQuote?: ((ref?: AttachmentRef) => void) | undefined;
+    }
   | { kind: "workspace"; workspaceId: string; path: string; alt?: string; onLocate?: (() => void) | undefined }
   | { kind: "data"; url: string; alt?: string }
   | { kind: "url"; url: string; alt?: string }
@@ -530,6 +535,20 @@ function makeLightboxItem(
       sourcePath: source.ref.sourcePath ?? null,
       onReveal: revealPath && api.platform.revealPath ? () => api.platform.revealPath?.(revealPath) : undefined,
       onQuote: source.onQuote,
+      onQuoteMarkup:
+        source.onQuote && source.workspaceId && api.host.client.uploadAttachment
+          ? async (data, name) => {
+              const workspaceId = source.workspaceId;
+              if (!workspaceId || !api.host.client.uploadAttachment) throw new Error("Upload unavailable");
+              const ref = await api.host.client.uploadAttachment(workspaceId, {
+                data,
+                name,
+                kind: "image",
+                mime: "image/png",
+              });
+              source.onQuote?.(ref);
+            }
+          : undefined,
       loadFull: (signal) => loadWithPriority(0, signal),
       loadRawFull: (signal) => loadRawWithPriority(0, signal),
       ...(loadStreamUrl ? { loadStreamUrl } : {}),
