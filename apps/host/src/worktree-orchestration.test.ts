@@ -2636,10 +2636,24 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(wtGone.status).toBe("accepted");
     const wtGoneId = wtGone.result!.workspaceId!;
     const wtGonePath = wtGone.result!.path!;
+    host.repo.write(() => {
+      host.worktrees.prepareSparseCheckout({
+        type: "worktree.sparse.add",
+        commandId: "c-interrupted",
+        workspaceId: wtGoneId,
+        paths: ["scripts"],
+      });
+    });
+    const interrupted = host.repo.worktreeOps().find((op) => op.commandId === "c-interrupted")!;
+    expect(host.worktrees.recover()).toBe(1);
     rmSync(wtGonePath, { recursive: true, force: true });
     const inspectedGone = host.repo.workspace(wtGoneId);
     expect(inspectedGone?.unavailable).toBeTruthy();
     expect(inspectedGone?.worktree).toBe(true);
+    expect((await host.worktrees.reconcileMissingWorktrees()).removedCount).toBe(0);
+    expect(host.repo.workspace(wtGoneId)).toBeTruthy();
+    const confirmed = await client.command("worktree.reconcile", { operationId: interrupted.id });
+    expect(confirmed.result?.sparseOutcome, confirmed.error?.message).toBe("missing");
     const autoReconciled = await host.worktrees.reconcileMissingWorktrees();
     expect(autoReconciled.removedCount).toBe(1);
     expect(host.repo.workspace(wtGoneId)).toBeNull();
@@ -2713,9 +2727,113 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(existsSync(repoDir)).toBe(true);
   }, 20_000);
 
+  it.each(["move", "none"] as const)(
+    "preserves moved edits and only rolls back a clean checkout on failed %s delegation",
+    async (carryChanges) => {
+      const { repoDir, workspaceId, client, host } = await setupHostWithGitRepo();
+      const branch = "test/launch-failure";
+      writeFileSync(join(repoDir, "README.md"), "staged\n");
+      git(repoDir, ["add", "README.md"]);
+      writeFileSync(join(repoDir, "README.md"), "staged\nunstaged\n");
+      writeFileSync(join(repoDir, "note.txt"), "only copy");
+      const delegate = host.orchestration.prepareDelegate.bind(host.orchestration);
+      let destination: string | undefined;
+      const spy = vi.spyOn(host.orchestration, "prepareDelegate").mockImplementation((cmd, principal) => {
+        if (cmd.createWorktree) return delegate(cmd, principal);
+        destination = host.repo.workspace(cmd.targetWorkspaceId)?.path;
+        throw new CommandError("invalid", "worker launch failed after checkout");
+      });
+      const result = await client.command("agent.delegate", {
+        targetWorkspaceId: workspaceId,
+        createWorktree: {
+          sourceWorkspaceId: workspaceId,
+          branch,
+          createBranch: true,
+          baseRef: "main",
+          carryChanges,
+          includeUntracked: true,
+          runBootstrap: false,
+        },
+        title: "Worker",
+        executor: "fake",
+        model: null,
+        effort: null,
+        permissionMode: "auto",
+        dependsOn: [],
+        gate: "auto",
+        mentions: [],
+        context: {
+          objective: "Check files",
+          background: "",
+          decisions: [],
+          constraints: [],
+          acceptanceCriteria: [],
+          refs: [],
+        },
+      });
+      spy.mockRestore();
+      expect(result.status).toBe("rejected");
+      expect(result.error?.message).toContain("worker launch failed after checkout");
+      expect(destination).toBeTruthy();
+      expect(existsSync(destination!)).toBe(carryChanges === "move");
+      expect(git(repoDir, ["branch", "--list", branch]).includes(branch)).toBe(carryChanges === "move");
+      if (carryChanges === "move") {
+        expect(git(repoDir, ["status", "--porcelain"])).toBe("");
+        expect(host.repo.workspaces().some((ws) => ws.path === destination)).toBe(true);
+      }
+      const owner = carryChanges === "move" ? destination! : repoDir;
+      expect(git(owner, ["show", ":README.md"])).toBe("staged\n");
+      expect(readFileSync(join(owner, "README.md"), "utf8")).toBe("staged\nunstaged\n");
+      expect(readFileSync(join(owner, "note.txt"), "utf8")).toBe("only copy");
+    },
+  );
+
+  it("creates a sparse Worktree without materializing unrelated repository directories", async () => {
+    const { repoDir, client, host, workspaceId } = await setupHostWithGitRepo();
+    writeFileSync(join(repoDir, ".gitignore"), "**/.env.local\n", "utf8");
+    mkdirSync(join(repoDir, "packages", "ui"), { recursive: true });
+    mkdirSync(join(repoDir, "services", "api"), { recursive: true });
+    mkdirSync(join(repoDir, "scripts"), { recursive: true });
+    writeFileSync(join(repoDir, "packages", "ui", "index.ts"), "export const ui = true;\n", "utf8");
+    writeFileSync(join(repoDir, "services", "api", "index.ts"), "export const api = true;\n", "utf8");
+    writeFileSync(join(repoDir, "scripts", "check.mjs"), "console.log('check');\n", "utf8");
+    git(repoDir, ["add", "."]);
+    git(repoDir, ["commit", "-m", "seed sparse checkout paths"]);
+
+    const created = await client.command("worktree.create", {
+      sourceWorkspaceId: workspaceId,
+      branch: "feat/sparse-ui",
+      createBranch: true,
+      baseRef: "main",
+      path: null,
+      name: "sparse-ui",
+      projectId: null,
+      grantToCaller: true,
+      runBootstrap: false,
+      sparsePaths: ["packages/ui", "scripts"],
+    });
+    expect(created.status, created.error?.message).toBe("accepted");
+    expect(created.result?.sparsePaths).toBe("packages/ui,scripts");
+
+    const sparsePath = host.repo.workspace(created.result!.workspaceId!)!.path;
+    expect(readFileSync(join(sparsePath, "packages", "ui", "index.ts"), "utf8")).toContain("ui = true");
+    expect(readFileSync(join(sparsePath, "scripts", "check.mjs"), "utf8")).toContain("check");
+    expect(existsSync(join(sparsePath, "services", "api", "index.ts"))).toBe(false);
+    expect(git(sparsePath, ["sparse-checkout", "list"]).split(/\r?\n/).filter(Boolean)).toEqual([
+      "packages/ui",
+      "scripts",
+    ]);
+
+    expect(git(sparsePath, ["status", "--porcelain"])).toBe("");
+    expect((await client.workspaceSparseCheckout!(workspaceId)).mode).toBe("full");
+  });
+
   it("enforces Phase 3 workflows: zero-data-loss dirty-change carry (copy & move + rollback), relaxed checksum bootstrap, atomic worktree.transfer, and delegate --new-worktree", async () => {
     const { repoDir, host, adapter, client, workspaceId } = await setupHostWithGitRepo();
 
+    mkdirSync(join(repoDir, "tools, shared"));
+    writeFileSync(join(repoDir, "tools, shared", "package.json"), JSON.stringify({ name: "@test/tools" }));
+    git(repoDir, ["add", "tools, shared"]);
     // Seed .env.local (ignored) + .ramulus/worktree.json setup command
     writeFileSync(join(repoDir, ".gitignore"), ".env.local\n");
     git(repoDir, ["add", ".gitignore"]);
@@ -2726,6 +2844,8 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       join(repoDir, ".ramulus", "worktree.json"),
       JSON.stringify({ copyFiles: [".env.local", "../escape-secret"], setup: "echo bootstrap-ok" }),
     );
+    git(repoDir, ["add", ".ramulus/worktree.json"]);
+    git(repoDir, ["commit", "-m", "track shared bootstrap config"]);
 
     // 1. Dirty-change carry "copy" preserves staged + unstaged + untracked changes in target AND leaves source untouched,
     //    auto-copies .env.local (skipping path-traversal ../escape-secret), and flags setupCommand as needs_trust!
@@ -2803,6 +2923,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       createWorktree: {
         sourceWorkspaceId: workspaceId,
         branch: "feat/transferred",
+        sparsePackages: ["@test/tools"],
         createBranch: true,
         baseRef: "main",
         carryChanges: "move",
@@ -2813,13 +2934,16 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       summary: "Continuing refactor in isolated branch",
     });
     expect(transferRes.status, transferRes.error?.message).toBe("accepted");
+    expect(transferRes.result?.sourceCleanupWarning).toBeUndefined();
     const transferredWsId = transferRes.result!.workspaceId!;
     const transferredAgentId = transferRes.result!.agentId!;
     const transferredPath = host.repo.workspace(transferredWsId)!.path;
+    expect((await client.workspaceSparseCheckout!(transferredWsId)).paths).toEqual(["tools, shared"]);
     // Target received moved dirty edits + untracked note; source is now clean!
     expect(readFileSync(join(transferredPath, "README.md"), "utf8")).toBe("# staged-line\nunstaged-line\n");
     expect(readFileSync(join(transferredPath, "untracked-note.txt"), "utf8")).toBe("hello-untracked");
     expect(existsSync(join(repoDir, "untracked-note.txt"))).toBe(false);
+    expect(git(repoDir, ["status", "--porcelain"])).toBe("");
     // Transferred agent has parentId=null, forkOf=mainAgentId, context_carry (since fake doesn't declare portableCwdFork)
     const transferredAgent = host.repo.agent(transferredAgentId)!;
     expect(transferredAgent.workspaceId).toBe(transferredWsId);
@@ -2859,6 +2983,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     // Main thread received a clickable `worktree_op` transfer milestone card pointing to transferredAgentId!
     const transferCard = host.repo.items(mainAgentId).find((i) => i.kind === "worktree_op" && i.opKind === "transfer");
     expect(transferCard?.kind === "worktree_op" && transferCard.targetAgentId).toBe(transferredAgentId);
+    expect(transferCard?.kind === "worktree_op" && transferCard.sparsePaths).toEqual(["tools, shared"]);
 
     // 4. `agent.delegate` with inline `createWorktree` creates the branch & launches worker in one command!
     const delWt = await client.command("agent.delegate", {
@@ -2867,6 +2992,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       createWorktree: {
         sourceWorkspaceId: workspaceId,
         branch: "feat/delegated-worker",
+        sparsePaths: ["tools, shared"],
         createBranch: true,
         baseRef: "main",
         carryChanges: "none",
@@ -2895,6 +3021,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     const delChild = host.repo.agent(delWt.result!.agentId!)!;
     expect(delChild.workspaceId).toBe(delWt.result!.workspaceId);
     expect(host.repo.workspace(delChild.workspaceId)?.branch).toBe("feat/delegated-worker");
+    expect((await client.workspaceSparseCheckout!(delChild.workspaceId)).paths).toEqual(["tools, shared"]);
   });
 
   it("supports Phase 4 multi-source import: monorepo subpackage topology, bounded root scan (operator-only), workspace.addBatch with inline groupKey, and github repos guard", async () => {
@@ -3628,13 +3755,16 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     });
     aSession2.emit({ type: "turn.done", status: "completed", message: null });
 
-    await vi.waitFor(() => {
-      const asgnA = host.repo.assignment(aId);
-      expect(asgnA?.status).toBe("completed");
-      expect(asgnA?.deliverable?.filesChanged).toBeGreaterThanOrEqual(1);
-      expect(asgnA?.deliverable?.commitsAhead).toBeGreaterThanOrEqual(1);
-      expect(asgnA?.deliverable?.insertions).toBeGreaterThanOrEqual(2);
-    });
+    await vi.waitFor(
+      () => {
+        const asgnA = host.repo.assignment(aId);
+        expect(asgnA?.status).toBe("completed");
+        expect(asgnA?.deliverable?.filesChanged).toBeGreaterThanOrEqual(1);
+        expect(asgnA?.deliverable?.commitsAhead).toBeGreaterThanOrEqual(1);
+        expect(asgnA?.deliverable?.insertions).toBeGreaterThanOrEqual(2);
+      },
+      { timeout: 15_000 },
+    );
     // Node B automatically drained from concurrency queue once A completed!
     const bSession = await adapter.waitForSend(4);
     expect(host.repo.assignment(bId)?.status).toBe("running");
@@ -3683,10 +3813,20 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(host.repo.workspace(cleanWsId)).toBeNull();
 
     // 6. agent.handoff with createWorktree spawns handoff agent in a fresh derived worktree
+    const source = host.repo.workspace(workspaceId)!.path;
+    mkdirSync(join(source, "handoff"));
+    writeFileSync(join(source, "handoff", "index.ts"), "");
+    git(source, ["add", "handoff"]);
+    git(source, ["commit", "-qm", "seed handoff directory"]);
     const handoffWt = await client.command("agent.handoff", {
       fromAgentId: rootId,
       targetWorkspaceId: workspaceId,
-      createWorktree: { sourceWorkspaceId: workspaceId, branch: "feat/handoff-wt", createBranch: true },
+      createWorktree: {
+        sourceWorkspaceId: workspaceId,
+        branch: "feat/handoff-wt",
+        createBranch: true,
+        sparsePaths: ["handoff"],
+      },
       executor: "fake",
       summary: "Continue on isolated branch",
       files: [],
@@ -3695,12 +3835,17 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     expect(handoffWt.result?.branch).toBe("feat/handoff-wt");
     const handoffWs = host.repo.workspace(handoffWt.result!.workspaceId!);
     expect(handoffWs?.worktree).toBe(true);
+    expect((await client.workspaceSparseCheckout!(handoffWs!.id)).paths).toEqual(["handoff"]);
     const handoffSession = await adapter.waitForSend(7);
     handoffSession.emit({ type: "turn.done", status: "completed", message: null });
   });
 
   it("supports confirm-graph mode with zero-side-effect lazy worktrees, mid-draft node add/rewire, human-only launch guard, and assignment.launchGraph", async () => {
-    const { host, app, adapter, client, workspaceId } = await setupHostWithGitRepo();
+    const { host, app, adapter, client, workspaceId, repoDir } = await setupHostWithGitRepo();
+    mkdirSync(join(repoDir, "worker"));
+    writeFileSync(join(repoDir, "worker", "package.json"), JSON.stringify({ name: "@test/worker" }));
+    git(repoDir, ["add", "worker"]);
+    git(repoDir, ["commit", "-qm", "seed worker"]);
 
     // 1. Create coordinator in confirm-graph mode
     const rootRes = await client.command("agent.create", {
@@ -3757,7 +3902,12 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
           key: "b",
           title: "Verify feature A",
           targetWorkspaceId: workspaceId,
-          createWorktree: { sourceWorkspaceId: workspaceId, branch: "feat/lazy-b", createBranch: true },
+          createWorktree: {
+            sourceWorkspaceId: workspaceId,
+            branch: "feat/lazy-b",
+            createBranch: true,
+            sparsePackages: ["@test/worker"],
+          },
           executor: "fake",
           model: null,
           effort: null,
@@ -3796,6 +3946,7 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
       toAgent: null,
     });
     expect(host.repo.assignment(bId!)?.pendingCreateWorktree?.branch).toBe("feat/lazy-b");
+    expect(host.repo.assignment(bId!)?.pendingCreateWorktree?.sparsePackages).toEqual(["@test/worker"]);
 
     // Graph DAG preview surfaces planned branch & confirm gate before any worktree exists
     const dagPreview = host.orchestration.graphDag(cordId);
@@ -3878,6 +4029,8 @@ describe("M0/M1/M2 Worktree, Recursive Orchestration, Graph & AgentAccess securi
     // Once A & C both finish, B lazily materializes feat/lazy-b and runs!
     const s4 = await adapter.waitForSend(4);
     expect(host.repo.workspaces().some((w) => w.worktree && w.branch === "feat/lazy-b")).toBe(true);
+    const lazy = host.repo.workspaces().find((w) => w.branch === "feat/lazy-b")!;
+    expect((await client.workspaceSparseCheckout!(lazy.id)).paths).toEqual(["worker"]);
     s4.emit({ type: "turn.done", status: "completed", message: null });
     await expect.poll(() => host.repo.assignment(bId!)?.status).toBe("completed");
   });

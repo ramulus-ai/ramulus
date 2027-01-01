@@ -19,6 +19,7 @@ import {
   normalizeBuiltinSkillsPolicy,
   type PeerHostSummary,
   type ProfilePackage,
+  type Receipt,
   rawExecutorKey,
   type SuitePackage,
   unscopeIdentifier,
@@ -54,13 +55,20 @@ import {
 } from "../state/composer-memory.ts";
 import { reviewedDraftDefault } from "../state/draft-store.ts";
 import { resolvePermission } from "../state/permissions.ts";
-import { composerOf, type DraftSubmission, type StashedNewDraft, useUi } from "../state/ui-store.ts";
+import {
+  type ComposerPrefs,
+  composerOf,
+  type DraftSubmission,
+  type StashedNewDraft,
+  useUi,
+} from "../state/ui-store.ts";
+import type { DraftWorktreeState } from "../state/worktree-draft.ts";
 import { EmptyState } from "../ui/EmptyState.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { WizardFooter, WizardHead, WizardStep, WizardToggleList, WizardToggleRow } from "../ui/Wizard.tsx";
 import { DraftBuiltinSkillsChip } from "./BuiltinSkillsPicker.tsx";
 import { openEmptyDraft, reviewCarriedCreate } from "./CarriedCreateReview.tsx";
-import { Composer } from "./Composer.tsx";
+import { Composer, type ComposerProps } from "./Composer.tsx";
 import {
   DraftOrchBar,
   resolveDraftOrchState,
@@ -72,7 +80,7 @@ import {
   DraftTargetBar,
   DraftTrayActions,
   DraftWorktreeFields,
-  type DraftWorktreeState,
+  openDraftWorktreeOptions,
 } from "./DraftTargetPickers.tsx";
 import { DraftWelcome } from "./DraftWelcome.tsx";
 import { agentKey, wsAndRest } from "./keys.ts";
@@ -99,9 +107,18 @@ import {
   switchSharedLogin,
 } from "./model/account-choice.ts";
 import { type OptimisticSend, recordFirstPrompt } from "./model/entries.ts";
-import { defaultWorktreeBaseRef, useWorkspaceGitBranches } from "./model/worktree-telemetry.ts";
+import { useWorktreeBase } from "./model/worktree-telemetry.ts";
 import { OpeningPrompt } from "./Thread.tsx";
 import { useAuthorizedSubmission } from "./use-draft-submission.ts";
+import {
+  confirmWorktreeInstall,
+  type InstallIssue,
+  installIssueLabel,
+  prepareWorktreeCommand,
+  runWorktreeInstall,
+  worktreeInstallCommand,
+} from "./WorktreeInstall.tsx";
+import { scopedCheckoutInput, sparseChoicesKey } from "./WorktreeScopePicker.tsx";
 
 function AgentPeerPermissions({
   peers,
@@ -165,41 +182,15 @@ function AgentPeerPermissions({
   );
 }
 
-type WorktreeAttempt = {
-  command: CommandOf<"worktree.create">;
-  scope: string | null;
-};
-
-function worktreeScope(host: HostStore, workspaceId: string) {
-  const scope = host.scopeForResource?.(workspaceId);
-  return scope ? cacheScopeKey(scope) : null;
-}
-
-// The checkout can already exist even when the first POST never returned to the draft.
-async function createDraftWorktree(host: HostStore, attempt: WorktreeAttempt, retry: boolean) {
-  const { type, commandId, ...input } = attempt.command;
-  const current = () => worktreeScope(host, input.sourceWorkspaceId) === attempt.scope;
-  const lookup = async () => {
-    if (!current() || !host.recoverReceipt) return undefined;
-    try {
-      const receipt = await host.recoverReceipt(attempt.command);
-      return current() ? receipt : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-  if (retry) {
-    const receipt = await lookup();
-    // Only an explicit retry after a confirmed missing receipt may repeat the original command.
-    if (receipt !== null) return { receipt, error: null };
-  }
-  const result = await runCommand(host, type, input, commandId);
-  if (!current()) return { receipt: undefined, error: null };
-  if (!result.transportUnknown) return result;
-  return { receipt: (await lookup()) ?? undefined, error: null };
-}
+type WorktreeAttempt = NonNullable<ComposerPrefs["pendingWorktree"]>;
 
 type DraftFirstPrompt = OptimisticSend & { workspaceId: string };
+
+function checkoutScope(host: HostStore, workspaceId: string) {
+  const source = host.directory?.sourceForWorkspace(workspaceId);
+  const scope = host.scopeForResource?.(workspaceId);
+  return JSON.stringify([source?.key, source?.reference, scope ? cacheScopeKey(scope) : host.getState().host?.id]);
+}
 
 /** A creation receipt can arrive before its tree row. Keep the draft mounted across
  * that gap, with a bounded fallback when the stream is delayed. */
@@ -334,10 +325,10 @@ export function NewAgentDraft({
             (!!item.sourceAgentId || item.sourceKind === "conversation" || item.sourceKind === "history")),
       ) ?? false,
   );
-  const authority = ws && expectedDefault ? accountDraftAuthority(api.host, ws.id) : null;
+  const accountAuthority = ws && expectedDefault ? accountDraftAuthority(api.host, ws.id) : null;
   const previewForWorkspace = (workspaceId: string) =>
     ws && expectedDefault
-      ? JSON.stringify([draftHostKey, authority, workspaceId, ws.projectId, rawExec, expectedDefault])
+      ? JSON.stringify([draftHostKey, accountAuthority, workspaceId, ws.projectId, rawExec, expectedDefault])
       : null;
   const preview = ws ? previewForWorkspace(ws.id) : null;
   const reviewedDefault = prefs.reviewedDefault ?? null;
@@ -601,20 +592,39 @@ export function NewAgentDraft({
     }
   }, [acceptedRun, api, openCreatedConversation, t, waitingRun]);
 
-  const [wtDraft, setWtDraft] = useState<{
-    workspaceId: string;
-    state: DraftWorktreeState;
-    attempt?: WorktreeAttempt;
-    error?: string;
-  } | null>(null);
   const [creatingWt, setCreatingWt] = useState(false);
+  const [installIssue, setInstallIssue] = useState<{ id: string; status: InstallIssue }>();
+  const installMonitor = useRef<AbortController | null>(null);
+  const [reviewScope, setReviewScope] = useState<DraftWorktreeState["scope"]>();
+  const currentTarget = useRef({ tabKey, workspaceId: ws?.id });
+  currentTarget.current = { tabKey, workspaceId: ws?.id };
+  const mounted = useRef(true);
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      installMonitor.current?.abort();
+    };
+  }, []);
   const worktreeEnabled = Boolean(ws?.git && !ws.unavailable && !ws.archived);
+  const unresolved = prefs.pendingWorktree;
+  const wtDraft = prefs.draftWorktree;
+  const [wtError, setWtError] = useState<{ draft: typeof wtDraft; message: string }>();
+  // Only a live, confirmed missing request is retryable. Restored attempts are for lookup only.
+  const [missingRequest, setMissingRequest] = useState<WorktreeAttempt>();
+  const canRetryCheckout = !!unresolved && missingRequest === unresolved;
+  const [checkingWt, setCheckingWt] = useState(false);
+  const authority = useHostTree(() => (ws && (wtDraft || unresolved) ? checkoutScope(api.host, ws.id) : null));
+  const differentSource = unresolved
+    ? unresolved.command.sourceWorkspaceId !== ws?.id || unresolved.scope !== authority
+    : wtDraft?.state.mode === "new" &&
+      (prefs.workspaceId !== ws?.id || wtDraft.authority !== authority || !worktreeEnabled);
   const wt: DraftWorktreeState =
-    ws && wtDraft?.workspaceId === ws.id
+    wtDraft && !differentSource && wtDraft.authority === authority && prefs.workspaceId === ws?.id
       ? wtDraft.state
       : { mode: "current", branch: "", baseRef: null, carry: "none" };
-  const worktreeBranches = useWorkspaceGitBranches(ws, worktreeEnabled && wt.mode === "new");
-  const defaultBaseRef = defaultWorktreeBaseRef(worktreeBranches.data, ws?.branch);
+  const base = useWorktreeBase(ws, wt.baseRef, worktreeEnabled && wt.mode === "new");
+  const checkoutLocked = creatingWt || !!unresolved;
   const waitingForHost = !ws && conn.phase !== "live" && conn.fleetSummary.online === 0;
   const showConnecting = useDelayedPending(waitingForHost && conn.isBusy);
 
@@ -731,9 +741,26 @@ export function NewAgentDraft({
     projectName && projectName.trim().toLowerCase() !== workspaceName.trim().toLowerCase()
       ? `${projectName} · ${workspaceName}`
       : workspaceName;
-  const selectTargetWorkspace = (nextWsId: string) =>
+  const selectTargetWorkspace = (nextWsId: string, checkoutId?: string) =>
     api.ui.getState().set((s) => {
-      const cur = composerOf(s, tabKey);
+      const current = composerOf(s, tabKey);
+      if (current.pendingWorktree?.command.commandId !== checkoutId) return {};
+      if (!checkoutId && nextWsId === ws.id && !differentSource) return {};
+      const cur = { ...current, draftWorktree: undefined, pendingWorktree: undefined };
+      // Finishing a checkout continues this draft on the same Host, including its model.
+      if (checkoutId) {
+        const reviewed = cur.reviewedDefault ?? null;
+        return {
+          comp: {
+            ...s.comp,
+            [tabKey]: {
+              ...cur,
+              workspaceId: nextWsId,
+              reviewedDefault: reviewed && reviewed === preview ? previewForWorkspace(nextWsId) : reviewed,
+            },
+          },
+        };
+      }
       if (cur.executorTouched) {
         return { comp: { ...s.comp, [tabKey]: { ...cur, workspaceId: nextWsId } } };
       }
@@ -1041,11 +1068,8 @@ export function NewAgentDraft({
         hostSources={hostSources}
         hostLabels={labels}
         sourceForWorkspace={(id) => api.host.directory?.sourceForWorkspace(id)}
-        disabled={!!pending || !!waitingRunId || creatingWt}
-        onSelectWorkspace={(nextId) => {
-          setWtDraft(null);
-          selectTargetWorkspace(nextId);
-        }}
+        disabled={!!pending || !!waitingRunId || checkoutLocked}
+        onSelectWorkspace={(nextId) => selectTargetWorkspace(nextId)}
         onAddWorkspace={(pid) => api.actions.addWorkspace(pid)}
         onCreateProject={() => api.actions.createProject()}
         worktreeEnabled={false}
@@ -1055,21 +1079,298 @@ export function NewAgentDraft({
     </>
   );
 
-  const setWt = (state: DraftWorktreeState) => setWtDraft({ workspaceId: ws.id, state });
+  const setWt = (state: DraftWorktreeState) => {
+    if (
+      !mounted.current ||
+      currentTarget.current.tabKey !== tabKey ||
+      currentTarget.current.workspaceId !== ws.id ||
+      checkoutLocked
+    )
+      return;
+    setWtError(undefined);
+    if (!state.scope || state.scope !== wt.scope) setReviewScope(undefined);
+    api.ui.getState().set((s) => {
+      const current = composerOf(s, tabKey);
+      if (current.pendingWorktree || current.workspaceId !== prefs.workspaceId) return {};
+      const draftWorktree = { authority: checkoutScope(api.host, ws.id), state };
+      return { comp: { ...s.comp, [tabKey]: { ...current, workspaceId: ws.id, draftWorktree } } };
+    });
+  };
   const showWorktreeDrawer = wt.mode === "new" && worktreeEnabled;
 
-  const wtAttempt = showWorktreeDrawer ? wtDraft?.attempt : undefined;
-  const wtError = showWorktreeDrawer ? wtDraft?.error : undefined;
+  const isCurrentCheckout = (attempt: WorktreeAttempt) => {
+    const ui = api.ui.getState();
+    const current = composerOf(ui, tabKey);
+    return (
+      mounted.current &&
+      currentTarget.current.tabKey === tabKey &&
+      currentTarget.current.workspaceId === ws.id &&
+      (current.workspaceId ?? fallbackWs) === ws.id &&
+      current.pendingWorktree?.command.commandId === attempt.command.commandId &&
+      checkoutScope(api.host, ws.id) === attempt.scope &&
+      (api.host.connectionForWorkspace?.(ws.id) ?? api.host.getState().connection) !== "unauthorized"
+    );
+  };
+
+  type InstallAction = "start" | "recover" | "retry" | "skip";
+  const finishCheckout = async (
+    attempt: WorktreeAttempt,
+    receipt: Receipt | null,
+    action: InstallAction = "recover",
+  ) => {
+    if (!isCurrentCheckout(attempt)) return { cancel: true };
+    const id = receipt?.result?.workspaceId;
+    if (receipt?.status === "accepted" && id) {
+      await waitForCreatedRow(api.host, "workspaces", id);
+      if (!isCurrentCheckout(attempt)) return { cancel: true };
+      const row = api.host.getState().workspaces.find((w) => w.id === id);
+      if (
+        !row ||
+        row.archived ||
+        row.unavailable ||
+        row.hostId !== ws.hostId ||
+        id === ws.id ||
+        !row.worktree ||
+        row.originWorkspaceId !== ws.id ||
+        row.branch !== attempt.command.branch
+      ) {
+        api.overlays.toast(t("wt.wizard.unknownTitle"), { kind: "info" });
+        return { cancel: true };
+      }
+      if (attempt.install || (action === "start" && wt.install && wt.scope)) {
+        if (checkoutScope(api.host, id) !== attempt.scope) return { cancel: true };
+        let request = attempt.install;
+        if (request && (request.workspaceId !== id || request.commit !== attempt.command.expectedSparseCommit)) {
+          api.overlays.toast(t("wt.scope.blocked"), { kind: "err" });
+          return { cancel: true };
+        }
+        if (action === "start" && !request && wt.scope && wt.install) {
+          request = prepareWorktreeCommand(id, wt.scope.commit, wt.install.targets);
+        }
+        if (!request) return { cancel: true };
+        if (action === "skip" || action === "retry") {
+          if (request.commandId !== installIssue?.id) return { cancel: true };
+          if (action === "retry") {
+            const check = await api.host.client.worktreeDependencies?.(id, request.packages);
+            if (!isCurrentCheckout(attempt)) return { cancel: true };
+            if (!check?.install || check.status === "blocked" || check.commit !== request.commit) {
+              setInstallIssue({ id: request.commandId, status: "blocked" });
+              return { cancel: true };
+            }
+            if (!(await confirmWorktreeInstall(api, check.install.command)) || !isCurrentCheckout(attempt))
+              return { cancel: true };
+            request = worktreeInstallCommand(id, request.commit, request.packages);
+          }
+        }
+        if (action !== "skip") {
+          const install = request;
+          if (action !== "recover") {
+            // Persist the exact command before launch. A restored draft may only observe it.
+            api.ui.getState().set((s) => {
+              const current = composerOf(s, tabKey);
+              return { comp: { ...s.comp, [tabKey]: { ...current, pendingWorktree: { ...attempt, install } } } };
+            });
+            api.ui.flush?.();
+          }
+          const controller = new AbortController();
+          installMonitor.current = controller;
+          const status = await runWorktreeInstall(
+            api.host,
+            install,
+            controller.signal,
+            action === "recover" ? "recover" : "start",
+          );
+          if (!isCurrentCheckout(attempt) || controller.signal.aborted) return { cancel: true };
+          if (status !== "done") {
+            if (status !== "unknown") setInstallIssue({ id: install.commandId, status });
+            return { cancel: true };
+          }
+        }
+      }
+      selectTargetWorkspace(id, attempt.command.commandId);
+      if (receipt.result?.sourceCleanupWarning)
+        api.overlays.toast(receipt.result.sourceCleanupWarning, { kind: "info" });
+      // An explicit account choice belongs to one workspace. Let the destination
+      // picker ask for review before copying attachments or submitting the draft.
+      if (authOverride && authOverride.scope !== accountDraftScope(api.host, id)) return { cancel: true };
+      return { workspaceId: id };
+    }
+    if (receipt?.status === "rejected" && receipt.error?.code !== "outcome_unknown") {
+      clearCheckout(attempt.command.commandId);
+      if (
+        wt.scope &&
+        [
+          "sparse_ref_changed",
+          "sparse_package_unresolved",
+          "sparse_directory_not_found",
+          "sparse_ref_not_found",
+        ].includes(receipt.error?.code ?? "")
+      ) {
+        api.host.resources?.invalidate(sparseChoicesKey(ws.id, attempt.command.baseRef ?? "HEAD"), {
+          hard: true,
+          exact: true,
+        });
+        setReviewScope(wt.scope);
+      } else {
+        const message =
+          receipt.error?.code === "branch_already_exists"
+            ? t("draft.wt.branchExists")
+            : formatUserError(receipt.error ?? t("host.operation.failed"), t);
+        setWtError({ draft: wtDraft, message });
+      }
+    }
+    return { cancel: true };
+  };
+
+  const clearCheckout = (commandId: string, dismiss = false) =>
+    api.ui.getState().set((s) => {
+      const current = composerOf(s, tabKey);
+      if (current.pendingWorktree?.command.commandId !== commandId) return {};
+      return {
+        comp: {
+          ...s.comp,
+          [tabKey]: { ...current, pendingWorktree: undefined, ...(dismiss ? { draftWorktree: undefined } : {}) },
+        },
+      };
+    });
+
+  // Recovery resolves the destination only. The user retains the draft and sends it explicitly.
+  const checkCheckout = async (action: Exclude<InstallAction, "start"> = "recover") => {
+    if (!unresolved || creatingWt || checkingWt || !isCurrentCheckout(unresolved)) return;
+    setCheckingWt(true);
+    try {
+      const original = await api.host.recoverReceipt?.(unresolved.command);
+      if (!isCurrentCheckout(unresolved)) return;
+      if (
+        original &&
+        original.error?.code !== "outcome_unknown" &&
+        (original.status === "rejected" || original.result?.workspaceId)
+      ) {
+        await finishCheckout(unresolved, original, action);
+        return;
+      }
+      const operation = api.host
+        .getState()
+        .worktreeOps?.find(
+          (op) =>
+            op.kind === "create" && op.sourceWorkspaceId === ws.id && op.commandId === unresolved.command.commandId,
+        );
+      if (!operation || operation.status === "pending") {
+        api.overlays.toast(t("wt.wizard.unknownTitle"), { kind: "info" });
+        return;
+      }
+      if (operation.status === "failed") {
+        clearCheckout(unresolved.command.commandId);
+        api.overlays.toast(operation.error ?? t("host.operation.failed"), { kind: "err" });
+        return;
+      }
+      const result = await runCommand(api.host, "worktree.reconcile", { operationId: operation.id });
+      if (!isCurrentCheckout(unresolved)) return;
+      if (result.error) {
+        api.overlays.toast(result.error, { kind: "err" });
+        return;
+      }
+      if (!result.receipt?.result?.workspaceId) {
+        clearCheckout(unresolved.command.commandId);
+        api.overlays.toast(t("orch.reconciled"), { kind: "info" });
+        return;
+      }
+      await finishCheckout(unresolved, result.receipt, action);
+    } catch (error) {
+      api.overlays.toast(formatUserError(error, t), { kind: "err" });
+    } finally {
+      setCheckingWt(false);
+    }
+  };
+
+  const createDraftCheckout = async (promptText: string) => {
+    const target = composerOf(api.ui.getState(), tabKey);
+    if (
+      creatingWt ||
+      !mounted.current ||
+      currentTarget.current.tabKey !== tabKey ||
+      currentTarget.current.workspaceId !== ws.id ||
+      !wtDraft ||
+      target.draftWorktree !== wtDraft ||
+      wtDraft.authority !== checkoutScope(api.host, ws.id) ||
+      target.pendingWorktree !== unresolved ||
+      (wt.scope && reviewScope === wt.scope)
+    )
+      return { cancel: true };
+
+    let attempt = unresolved;
+    if (attempt) {
+      if (!canRetryCheckout || !isCurrentCheckout(attempt)) return { cancel: true };
+    } else {
+      if (!base.ref) return { cancel: true };
+      const slug = promptText
+        .toLowerCase()
+        .replaceAll(/[^a-z0-9]+/g, "-")
+        .slice(0, 32)
+        .replace(/^-+|-+$/g, "");
+      const commandId = newCommandId();
+      const automatic = slug ? `feat/${slug}` : `feat/wt-${commandId.slice(-6)}`;
+      const taken = base.branches.data?.local.some((ref) => ref.name === automatic);
+      const branch = wt.branch.trim() || (taken ? `${automatic}-${commandId.slice(-6)}` : automatic);
+      const command: CommandOf<"worktree.create"> = {
+        type: "worktree.create",
+        commandId,
+        sourceWorkspaceId: ws.id,
+        branch,
+        createBranch: true,
+        ...base.input,
+        path: null,
+        name: branch,
+        projectId: ws.projectId,
+        grantToCaller: true,
+        carryChanges: api.host.getState().changesByWorkspace[ws.id]?.data?.files.length ? wt.carry : "none",
+        includeUntracked: true,
+        runBootstrap: true,
+        ...scopedCheckoutInput(wt.scope),
+      };
+      attempt = { command, scope: wtDraft.authority };
+      // Keep read-only drafts restricted across receipt recovery and attachment retries.
+      const perm = target.perm ?? (draftPermission === "read-only" ? "read-only" : null);
+      api.ui.getState().set((s) => ({
+        comp: { ...s.comp, [tabKey]: { ...target, perm, workspaceId: ws.id, pendingWorktree: attempt } },
+      }));
+      api.ui.flush?.();
+    }
+
+    setCreatingWt(true);
+    setWtError(undefined);
+    setMissingRequest(undefined);
+    try {
+      if (!isCurrentCheckout(attempt)) return { cancel: true };
+      const { type, commandId, ...input } = attempt.command;
+      // Check again before an explicit retry. A receipt may have arrived since the first lookup.
+      if (unresolved) {
+        const prior = await api.host.recoverReceipt?.(attempt.command);
+        if (!isCurrentCheckout(attempt) || prior === undefined) return { cancel: true };
+        if (prior) return await finishCheckout(attempt, prior, "start");
+      }
+      const result = await runCommand(api.host, type, input, commandId);
+      if (!isCurrentCheckout(attempt)) return { cancel: true };
+      if (result.transportUnknown) {
+        const receipt = await api.host.recoverReceipt?.(attempt.command);
+        if (!isCurrentCheckout(attempt)) return { cancel: true };
+        if (receipt === null) setMissingRequest(attempt);
+        return await finishCheckout(attempt, receipt ?? null, "start");
+      }
+      if (result.error && !result.receipt) {
+        clearCheckout(commandId);
+        setWtError({ draft: wtDraft, message: result.error });
+        return { cancel: true };
+      }
+      return await finishCheckout(attempt, result.receipt, "start");
+    } finally {
+      setCreatingWt(false);
+    }
+  };
+
   const worktreeDrawerEl = showWorktreeDrawer ? (
     <div className="new-tray-drawer is-wt">
-      <DraftWorktreeFields
-        workspace={ws}
-        state={wt}
-        defaultBaseRef={defaultBaseRef}
-        disabled={creatingWt}
-        locked={!!wtAttempt}
-        onChange={setWt}
-      />
+      <DraftWorktreeFields workspace={ws} state={wt} disabled={creatingWt} locked={!!unresolved} onChange={setWt} />
     </div>
   ) : null;
 
@@ -1461,92 +1762,25 @@ export function NewAgentDraft({
         );
       })();
 
-  const prepareWorktree = async (promptText: string) => {
-    setCreatingWt(true);
-    try {
-      const slug = promptText
-        .toLowerCase()
-        .replaceAll(/[^a-z0-9]+/g, "-")
-        .slice(0, 32)
-        .replace(/^-+|-+$/g, "");
-      const commandId = wtAttempt?.command.commandId ?? newCommandId();
-      const automatic = slug ? `feat/${slug}` : `feat/wt-${commandId.slice(-6)}`;
-      const taken = worktreeBranches.data?.local.some((ref) => ref.name === automatic);
-      const branch = wt.branch.trim() || (taken ? `${automatic}-${commandId.slice(-6)}` : automatic);
-      const attempt: WorktreeAttempt = wtAttempt ?? {
-        scope: worktreeScope(api.host, ws.id),
-        command: {
-          type: "worktree.create",
-          commandId,
-          sourceWorkspaceId: ws.id,
-          branch,
-          createBranch: true,
-          baseRef: wt.baseRef ?? defaultBaseRef,
-          path: null,
-          name: branch,
-          projectId: ws.projectId,
-          grantToCaller: true,
-          carryChanges: api.host.getState().changesByWorkspace[ws.id]?.data?.files.length ? wt.carry : "none",
-          includeUntracked: true,
-          runBootstrap: true,
-        },
-      };
-      const { receipt, error } = await createDraftWorktree(api.host, attempt, !!wtAttempt);
-      if ((!receipt && !error) || receipt?.error?.code === "outcome_unknown") {
-        setWtDraft({
-          workspaceId: ws.id,
-          state: { ...wt, branch: attempt.command.branch, baseRef: attempt.command.baseRef },
-          attempt,
-          error: t("draft.wt.unconfirmed"),
-        });
-        return { cancel: true };
-      }
-      const newWsId = receipt?.result?.workspaceId;
-      if (receipt?.status !== "accepted" || !newWsId) {
-        const message =
-          receipt?.error?.code === "branch_already_exists"
-            ? t("draft.wt.branchExists")
-            : (error ?? (receipt?.error ? formatUserError(receipt.error, t) : t("host.operation.failed")));
-        setWtDraft({ workspaceId: ws.id, state: wt, error: message });
-        return { cancel: true };
-      }
-      await waitForCreatedRow(api.host, "workspaces", newWsId);
-      setWtDraft(null);
-      // Keep the draft tab mounted until the Agent receipt replaces it in its pane.
-      api.ui.getState().set((state) => {
-        const current = composerOf(state, tabKey);
-        const reviewed = current.reviewedDefault ?? null;
-        return {
-          comp: {
-            ...state.comp,
-            [tabKey]: {
-              ...current,
-              workspaceId: newWsId,
-              reviewedDefault: reviewed && reviewed === preview ? previewForWorkspace(newWsId) : reviewed,
-            },
-          },
-        };
-      });
-      return { workspaceId: newWsId };
-    } finally {
-      setCreatingWt(false);
-    }
-  };
-
+  const checkoutError = canRetryCheckout
+    ? t("draft.wt.unconfirmed")
+    : wtError && wtError.draft === wtDraft
+      ? wtError.message
+      : null;
   const worktreeControls =
     !openingPrompt && showWorktreeDrawer ? (
       <>
         {isMobileHub ? <div className="mob-create-tray has-wt">{worktreeDrawerEl}</div> : null}
-        {wtError && !creatingWt ? (
+        {checkoutError && !creatingWt ? (
           <div className="draft-wt-status" role="alert">
             <Icon name="info" cls="sm" />
-            <span>{wtError}</span>
-            {wtAttempt && !isMobileHub ? (
+            <span>{checkoutError}</span>
+            {canRetryCheckout ? (
               <button
                 type="button"
                 className="ibtn"
                 aria-label={t("draft.wt.current")}
-                onClick={() => setWt({ ...wt, mode: "current" })}
+                onClick={() => clearCheckout(unresolved.command.commandId, true)}
               >
                 <Icon name="x" cls="sm" />
               </button>
@@ -1555,6 +1789,28 @@ export function NewAgentDraft({
         ) : null}
       </>
     ) : null;
+
+  const preparingCheckout = (): ComposerProps["blocked"] => {
+    if (checkingWt) return { text: t(unresolved?.install ? "wt.scope.installing" : "wt.wizard.creating") };
+    if (installIssue && unresolved?.install?.commandId === installIssue.id) {
+      const skip = { label: t("wt.scope.skip"), run: () => void checkCheckout("skip") };
+      return installIssue.status === "blocked"
+        ? { text: t("wt.scope.blocked"), err: true, action: skip }
+        : {
+            text: t(installIssueLabel(installIssue.status)),
+            err: true,
+            action: {
+              label: t(installIssue.status === "failed" ? "common.retry" : "wt.scope.install"),
+              run: () => void checkCheckout("retry"),
+            },
+            secondaryAction: skip,
+          };
+    }
+    return {
+      text: t(unresolved?.install ? "wt.scope.unknown" : "wt.wizard.unknownTitle"),
+      action: { label: t("orch.reconcileTask"), run: () => void checkCheckout() },
+    };
+  };
 
   const pluginEdit =
     pluginPreview && !storeBuild && !openingPrompt && prefs.pluginEdit?.tab === tabKey ? prefs.pluginEdit : undefined;
@@ -1617,6 +1873,31 @@ export function NewAgentDraft({
       </button>
     </div>
   ) : null;
+
+  const checkoutBlock = (): ComposerProps["blocked"] => {
+    if (differentSource) return { text: t("window.recovery"), err: true };
+    if (unresolved) return creatingWt || (canRetryCheckout && showWorktreeDrawer) ? null : preparingCheckout();
+    if (!showWorktreeDrawer) return null;
+    if (wt.scope && reviewScope === wt.scope) {
+      return {
+        text: t("wt.scope.moved"),
+        action: {
+          label: t("wt.wizard.advanced"),
+          run: () => openDraftWorktreeOptions(api, { workspace: ws, initial: wt, onChange: setWt }),
+        },
+      };
+    }
+    if (base.ref) return null;
+    return base.pending
+      ? { text: t("common.loading"), allowEditing: true }
+      : {
+          text: t("wt.base.unavailable"),
+          err: true,
+          allowEditing: true,
+          action: { label: t("common.retry"), run: () => void base.branches.refresh() },
+        };
+  };
+
   const composerEl = (
     <Composer
       target={tabKey}
@@ -1686,35 +1967,42 @@ export function NewAgentDraft({
                 }
               : source?.capabilities && !source.capabilities.includes("operate")
                 ? { text: t("host.readOnly") }
-                : carriesHistory && !supportsCarry
-                  ? {
-                      allowEditing: true,
-                      text: t("carriedCreate.upgrade"),
-                      action: { label: t("accountChoice.newChat"), run: () => openEmptyDraft(api, ws.id) },
-                    }
-                  : invalidAccount
+                : (checkoutBlock() ??
+                  (carriesHistory && !supportsCarry
                     ? {
                         allowEditing: true,
-                        text: hasInput
-                          ? t("composer.notSent")
-                          : showRule
-                            ? t("accountChoice.review")
-                            : t("accountChoice.unavailable"),
-                        err: true,
-                        action: {
-                          label: t("accountChoice.reselect"),
-                          run: () => {
-                            accountMenuButton.current?.focus({ preventScroll: true });
-                            accountMenuButton.current?.click();
-                          },
-                        },
+                        text: t("carriedCreate.upgrade"),
+                        action: { label: t("accountChoice.newChat"), run: () => openEmptyDraft(api, ws.id) },
                       }
-                    : waitingRunId
-                      ? { text: t("plans.status.starting") }
-                      : null
+                    : invalidAccount
+                      ? {
+                          allowEditing: true,
+                          text: hasInput
+                            ? t("composer.notSent")
+                            : showRule
+                              ? t("accountChoice.review")
+                              : t("accountChoice.unavailable"),
+                          err: true,
+                          action: {
+                            label: t("accountChoice.reselect"),
+                            run: () => {
+                              accountMenuButton.current?.focus({ preventScroll: true });
+                              accountMenuButton.current?.click();
+                            },
+                          },
+                        }
+                      : waitingRunId
+                        ? { text: t("plans.status.starting") }
+                        : null))
       }
       beforeSend={
-        showWorktreeDrawer ? { run: prepareWorktree, icon: "branch", label: t("wt.wizard.creating") } : undefined
+        showWorktreeDrawer
+          ? {
+              run: createDraftCheckout,
+              icon: "branch",
+              label: t(unresolved?.install ? "wt.scope.installing" : "wt.wizard.creating"),
+            }
+          : undefined
       }
       prepareSend={(r, commandId) => {
         if (
@@ -1822,7 +2110,7 @@ export function NewAgentDraft({
                     className={`mob-create-qbtn${wt.mode === "new" ? " is-active" : ""}`}
                     data-act="quick-worktree"
                     aria-pressed={wt.mode === "new"}
-                    disabled={!!pending || !!waitingRunId || creatingWt}
+                    disabled={!!pending || !!waitingRunId || checkoutLocked}
                     onClick={() => {
                       triggerHaptic(api.platform, api.ui, "selection");
                       setWt({ ...wt, mode: wt.mode === "new" ? "current" : "new" });
@@ -1923,7 +2211,7 @@ export function NewAgentDraft({
               <div className="new-tray-left">{orchBarEl}</div>
               <DraftTrayActions
                 workspace={ws}
-                disabled={!!pending || !!waitingRunId || creatingWt || !!wtAttempt}
+                disabled={!!pending || !!waitingRunId || checkoutLocked}
                 worktreeEnabled={worktreeEnabled}
                 worktreeState={wt}
                 onChangeWorktree={setWt}

@@ -29,6 +29,63 @@ Running two coding Agents inside the same checkout causes index locks, conflicti
 3. **Open-Beside Orchestration** — Inspect an Agent's live conversation side-by-side with its Worktree Diff, terminal, or another Agent's sibling Worktree.
 4. **Zero-Side-Effect Conflict Checks & Delivery Hub** — Check mergeability without mutating your working tree, sync or merge branches, and push/create Pull Requests straight from the right-hand **Changes** panel.
 
+### Large repositories
+
+Open the Workspace menu and choose **Git & Worktree → New Worktree**. Enter a new branch name or select an existing branch, then choose **Create Worktree**. The default is a full checkout.
+
+New branches start from the repository’s default branch, preferably `origin/main` if `main` is the default. Creating refreshes the selected `origin` branch. If the remote is unavailable, retry or choose a local branch in **Advanced options**. When the commit changes after preview, review the folders again.
+
+To work on one package, open **Advanced options → Selective checkout**. Search for the package or enter a folder. Expand the folder count to see included local dependencies. Closing the options keeps your choices. Selective checkout skips setup and file copies.
+
+**Starting an Agent?** In a new draft, choose **New Worktree** and leave the branch name blank for automatic naming. Open **Advanced options** to choose a base, bring local edits or limit the checkout. **Save** updates the draft. Sending the first message creates the Worktree. If you reload first, the branch and scope stay selected. Choose **Copy edits** or **Move edits** again if you still want to bring local edits.
+
+For supported pnpm packages, an Agent with write access can prepare dependencies when needed. To do this earlier, choose **Install dependencies** after creation or enable **Install dependencies before starting the Agent** in the draft. Enable it again if you reload before sending.
+
+Ramulus reuses dependencies that pass its checks. In pnpm 10’s isolated layout it can restore missing links to direct workspace and third-party dependencies already on disk. It checks all proposed links first and never replaces a file or link. Only a fresh install runs pnpm, offline from the local cache with scripts disabled. Preparation needs no extra confirmation.
+
+If a package is missing from the cache, you can review a regular install that may download packages or run scripts. In a draft you can also choose **Continue without installing**. Send the draft again after either choice.
+
+If creation is unconfirmed, choose **Check state**. When the recovered branch appears as the target, review the draft and send it. Checking the result does not start an Agent.
+
+### CLI workflow
+
+Set `BASE_WS` to the repository root’s Workspace ID. This example starts a branch from the default branch and selects the web package, its local dependencies and shared scripts.
+
+```sh
+ramulus worktree create feat/web --workspace "$BASE_WS" --from-default \
+  --sparse-package @example/web --sparse-path scripts --no-bootstrap --json
+```
+
+Repeat `--sparse-package` or `--sparse-path` for more packages or folders. These selectors also work with `--new-worktree` on transfer, delegate and handoff. On creation, `--path` sets the destination. Git includes direct files in the root and ancestor folders. `--no-bootstrap` skips setup and file copies.
+
+For a preview at a specific revision, use `ramulus worktree sparse plan "$BASE_WS" --from <ref> --package @example/web --path scripts --json`. Review `data.paths` and replace `--from-default` with `--from <full-commit>` using `data.commit` to create from that revision. For a directory-only preview, omit `--package @example/web`.
+
+Set `TARGET_WS` to the new `data.workspaceId`. Use the same command for a fresh checkout or a missing link. If `@example/web` imports `@example/core`, select `@example/web`.
+
+```sh
+ramulus worktree deps prepare "$TARGET_WS" --package @example/web --json
+```
+
+If `data.status` is `review_required`, inspect `data.reason` and preserve existing files. On success, `data.preparation` is `reused` for unchanged dependencies or `prepared` for a verified offline install or repair. Only a successful repair reports the link count in `data.repairedLinks`. Rerun the package test or build at the `data.path` returned by creation. Keep links and build outputs separate for each Worktree.
+
+### Check pnpm workspace links
+
+Use `ramulus worktree deps check "$TARGET_WS" --package @example/web --json` for a read-only check. Inspect `data.issues` for changed files or unexpected links. Local links alone cannot tell you whether all dependencies work.
+
+If a regular install is needed, an operator can review `data.install.command` and use `ramulus worktree deps install "$TARGET_WS" --package @example/web --from <full-commit> --json` with the checked `data.commit`. This leaves bootstrap trust unchanged. Pass the returned `data.terminalId` to `ramulus terminal wait <terminalId> --exit --json`. Check for a zero exit code, then recheck links and run the test.
+
+### Change the checkout scope
+
+In the existing Worktree’s menu, choose **Git & Worktree → Expand checkout**. Select a package or enter a folder. Open the new folder count to see only what will be added, including local dependencies. Choose **Add folders** to keep working on the same branch with your edits and chat intact. If the commit or current folders change, review the retained selection again. If the result is uncertain, choose **Check state** first.
+
+For supported pnpm packages, the Workbench checks local links after expansion. If the folders are already present, choose **Check dependencies**. For missing links, choose **Install dependencies** to try offline preparation. If the layout is unclear, a link points elsewhere or a target is missing, inspect the checkout before retrying.
+
+If a test reports a missing file, open **Expand checkout → Missing a file?** Paste the file path or one Vite or Node error line. Confirm the path from the repository root, then choose **Check file**. Only files excluded by Git get a folder suggestion. Review the folder, choose **Add folders** and rerun the test. The whole folder is added. Local deletions stay untouched and no installer runs.
+
+Use `ramulus worktree sparse add "$TARGET_WS" --package @example/test-utils --path fixtures` to expand the current scope. Recheck dependencies and prepare any newly required packages. Use `ramulus worktree sparse set "$TARGET_WS" --path packages/web --path packages/core` to replace the list. A shrink that would hide local changes, untracked or ignored files is blocked. Use `ramulus worktree sparse set "$TARGET_WS" --full` for a full checkout.
+
+If a request times out, recover it with `ramulus receipt get <command-id> --json`. For dependency setup, check the target and any returned terminal before retrying. For checkout changes, use `ramulus worktree ops --pending --json`. Wait for a pending operation. For an unknown outcome, inspect the checkout and use `ramulus worktree reconcile <operation-id> --json`.
+
 ## Splits, Tabs & Rich File Previews
 
 - **Window groups & splits**: Split panes right (**`⌘D`**) or down (**`⇧⌘D`**), drag tabs between groups, toggle sidebars (**`⌘B`** / **`⌘L`**), and reopen closed tabs anytime.

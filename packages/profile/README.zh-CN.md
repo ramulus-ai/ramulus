@@ -67,6 +67,8 @@ Host 可以在普通 Agent 回合前追加一条有界且仅存于当前回合�
 
 `BuiltinSkillsPolicy` 决定全局及会话启用范围，专用入口保留必需的领域 Skill，Live 还需 `ComputerSettings.live.enabled`。Companion 仅挂载当前角色的私有指南。仅当 `ramulus-genui` 生效时，才为图表、流程、多方案比较和界面证据提示使用一次可视化。简单回复保持简短。 在可写的 Git 工作区中，`worktree create` 隔离并行修改，`worktree transfer` 迁移会话。只读会话仅提示查看和比较。
 
+启用内置 `ramulus-worktree` Skill 后，Git 会话的启动提示会根据已有工作区信息，引导 Agent 在大型仓库中按需检出。在非主工作树中，提示会引导有写权限的 Agent 用 `worktree ensure` 补齐缺失的文件或包，对发起导入的项目运行 `worktree deps prepare`，离线准备 pnpm 依赖。常规安装 `worktree deps install` 仅限操作员执行。启动提示本身不会扫描 Git 或安装依赖。只读会话仅提示检查，已禁用或被覆盖的内置指南不参与提示。
+
 用户指定的浏览器、配置文件、窗口或标签页优先。“用 Chrome”指用户实际的 Chrome 窗口。需要已有登录态或未保存表单时保持原上下文。未指定时先用内置浏览器（新会话显式指定 `--backend desktop_bridge`），再尝试用户已有的浏览器配置，最后才在允许独立会话时使用 `--backend headless_cdp`。`auto` 可能直接转到无头浏览器，`--profile` 选择的是 Ramulus 配置。目标不可用时说明原因，禁止悄悄换用其他目标。登录和验证码在原会话中交给用户。
 
 当激活了某个 Suite 时，`ResolveAdoptionInput.resolvedRosterSummary`（`{ role, archetype?, executor }[]`）会让 `buildL0Bootstrap()` 追加：

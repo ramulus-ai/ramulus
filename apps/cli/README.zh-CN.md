@@ -314,6 +314,34 @@ ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
 
 复核时可加 `--hook <entry>`，额外要求该 Agent 已采用且仍启用指定的资源库回合结束 Hook。条目变化后动作暂停。插件无法借此执行原生命令。
 
+## 创建工作树与扩展检出范围
+
+新开独立分支时，运行 `ramulus worktree create <branch> --from-default --json` 可使用与工作台相同的默认基线。如果存在对应的 `origin` 分支，会在创建前刷新。分支读取或拉取失败时操作停止。要指定版本，请使用 `--from <ref>`。要检出已有分支，请使用 `--existing-branch`。这两种情况都应省略 `--from-default`。未指定基线参数的已有脚本保持原行为。
+
+用 `ramulus worktree sparse plan <workspaceId> --package @example/web --path scripts --from main --json` 预览大型仓库的检出范围。只需预览目录时，在指定版本上仅选择 `--path src/api`。核对 `data.commit` 和 `data.paths`。要从该提交创建工作树，运行 `ramulus worktree create <branch> --workspace <workspaceId> --from <data.commit> --sparse-package @example/web --sparse-path scripts --no-bootstrap --json`。创建时，`--path` 设置目标路径。可重复使用 `--sparse-package` 或 `--sparse-path` 扩大选择范围。
+
+使用 `--new-worktree` 时，`worktree transfer`、`agent delegate` 和 `agent handoff` 也支持上述按需检出参数和 `--no-bootstrap`。转移会话时用 `--from` 指定 Git 版本，委派和交接时用 `--base-ref`。后两条 Agent 命令的 `--from` 指定来源 Agent。
+
+用 `worktree sparse inspect` 查看当前范围，用 `worktree sparse add --package <name>` 扩大范围。`worktree sparse set --path <dir>` 会替换目录列表，请为每个要保留的目录重复指定该参数。`worktree sparse set --full` 恢复完整检出。
+
+### 补齐缺失的文件或包
+
+在当前检出中补齐已确定的缺失项，可用 `ramulus worktree ensure [workspaceId] --file <path> --json` 或 `ramulus worktree ensure [workspaceId] --package @example/web --json`。默认目标为 `RAMULUS_WORKSPACE_ID`，切换目录不会改变它。在原会话中操作新工作区时需传入新工作区 ID。CLI 先检查现状，只在核对后添加已排除文件的上级目录或缺失的包目录。按包检查适用于支持的 pnpm 项目，不会启动安装。即使退出码为 0 也要查看 `data.addedPaths` 和 `data.status`，本地删除或检查受阻时需先排查。若返回 `worktree_verification_incomplete`，根据 `error.detail` 中已接受的回执复查文件或链接。退出码为 6 时，先用原命令 ID 运行 `ramulus receipt get <command-id> --json` 查回执，再决定是否重试。
+
+缺少单个文件时，运行 `ramulus worktree sparse inspect <workspaceId> --file <path> --json`。若状态为 `excluded`，核对 `data.directory` 后执行 `ramulus worktree sparse add <workspaceId> --file <path> --from <data.commit> --json`。请使用相对仓库根目录的路径和完整提交哈希。文件出现后再运行原测试。
+
+### 准备 pnpm 依赖
+
+只读命令 `ramulus worktree deps check [workspaceId] --package @example/web --json` 检查输入和本地链接，无法验证第三方依赖。
+
+在支持 pnpm 的非主工作树中开发或测试时，可运行 `ramulus worktree deps prepare [workspaceId] --package @example/web [--from <full-commit>] --json`。用包名或目录（如 `apps/web`）指定引用该依赖的项目。目标工作区默认为 `RAMULUS_WORKSPACE_ID`，从原会话操作新工作树时请传入新工作区 ID。省略 `--from` 时，CLI 先检查并锁定当前提交。已授权的 Agent 可以直接执行。
+
+仅全新安装时才会运行 pnpm，从本地缓存离线安装，冻结锁文件并禁用脚本。若现有的 pnpm 10 安装采用隔离布局，同一命令可为直接依赖（工作区包和第三方包）补齐缺失的符号链接。修复前会先确认安装时的锁文件与当前提交匹配，并检查所有候选路径和磁盘上的目标。修复会保留已有文件和链接，不启动 pnpm、打开终端、访问网络或运行脚本。
+
+即使退出码为 0 也要查看 JSON。若 `data.status` 为 `review_required`，请查看 `data.reason` 并保留已有依赖。依赖无需改动就通过检查时，`data.preparation` 为 `reused`。安装或修复后通过检查时，该字段为 `prepared`。只有修复成功时才会返回 `data.repairedLinks`，表示补齐的链接数。无论是哪种成功结果，都请重新运行引用方的测试或构建。退出码为 6 时，先找回原回执再决定是否重试。
+
+只有操作员可以用 `ramulus worktree deps install <workspaceId> --package @example/web --from <full-commit> [--offline] [--ignore-scripts] --json` 启动常规安装。先核对检查结果中的 `data.install.command`。常规安装可能下载包并运行脚本，不改变初始化信任设置。用 `ramulus terminal wait <terminalId> --exit --json` 确认 `data.exited` 为真且 `data.exitCode` 为零，再复查链接并运行包测试。
+
 ## 接续会话
 
 运行 `ramulus agent compact [agentId] [--instructions <text>]` 压缩上下文。目标默认为 `RAMULUS_AGENT_ID`。运行中的 Agent 会收到排队回执。如需压缩后继续，用 `ramulus agent send <agentId> --mode queue --text "<下一步>"` 排入一条具体任务，核对两次回执后结束当前轮次。空闲时立即压缩。要让新会话接手，使用 `ramulus agent handoff --workspace <workspaceId> --summary "<目标和下一步>"`，省略 `--target`。

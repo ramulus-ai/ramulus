@@ -172,15 +172,52 @@ Git 在磁盘上将所有 Worktree 扁平挂在同一 `gitCommonDir` 下，而 R
 
 按照“放宽信任边界、减少重复摩擦、过程完全透明”的原则设计：
 
-1. **三类自动识别源**（优先级从高到低）：
-   - **项目/工作区设置中的 `worktreeBootstrap`**（`copyIgnoredFiles`, `symlinkPaths`, `setupCommand`, `autoRun: boolean`）；
-   - **仓库内声明文件（可选）**：`.ramulus/worktree.json`（或 `.ramulus/worktree.yaml`）中声明的 `copyFiles` / `setup`；
-   - **零配置启发式探测**：自动识别源目录中存在的 `.env` / `.env.local` / `.env.development.local` 以及常见包管理器安装命令（`pnpm install --frozen-lockfile` / `bun install` / `uv sync` 等）。
+1. **四级自动识别源**（优先级从高到低）：
+   - **工作区设置中的 `worktreeBootstrap`**（`copyIgnoredFiles`, `symlinkPaths`, `setupCommand`, `autoRun: boolean`）；
+   - **项目设置中的 `worktreeBootstrap`**，字段与工作区设置相同；
+   - **仓库内声明文件（可选）**：`.ramulus/worktree.json` 中声明的 `copyFiles` / `setup`；
+   - **零配置启发式探测**：自动识别源工作区中存在的 `.env` / `.env.local` / `.env.development.local` 以及常见包管理器安装命令（`pnpm install --frozen-lockfile` / `bun install` / `uv sync` 等）。
 2. **信任与触发机制**：
    - **静态忽略文件复制（`.env*` 等）**：默认开启（严防路径逃逸，仅限源工作区相对路径），建树时自动静默完成并在 `worktree_op` 卡片中列出已复制文件；
    - **`setupCommand` 执行**：
      - 用户在 Project / Workspace 设置中开启「信任此项目的 Worktree 初始化」后，后续所有建树（无论 UI 还是 Agent CLI 触发）自动在托管后台终端运行并把实时进度/结果回显在 `worktree_op` 卡片中；
      - 首次检测到仓库声明了未记录指纹的 `setupCommand` 时，在建树向导或卡片上呈现一条轻量确认条（「运行并记住此仓库的初始化命令」），确认一次后记录命令内容哈希（`sha256`）即长期免打扰自动执行，仅当脚本内容发生变化时才再次确认。
+3. **大型仓库**
+
+工作台的两个入口都会在读取分支列表后确定仓库默认分支。选择 `origin` 分支时，通过 `POST /api/commands/worktree-refresh` 请求 `refreshBase`，同时指定检出范围时也使用此路径。Host 仅拉取该分支并锁定提交。拉取失败或已确认的提交发生变化时，创建流程会在应用改动前停止。本地版本和已有分支的行为保持不变。
+
+默认创建流程把检出范围和环境准备收在「高级选项」中。Agent 启动提示复用现有 Git 工作区信息。对于范围明确的独立任务，`worktree create --from-default` 可结合工作台的基线规则及可选的包和路径选择。在已有工作树中，Agent 可用 `worktree ensure` 指定一个已解析的文件或一组包。文件检查保留本地删除。按包检查复用依赖读取返回的已提交目录，遇到变更或不安全的输入就停止。CLI 在同一提交上复查文件或检出范围及链接。复查失败时保留已接受的命令 ID。`worktree ensure` 负责补齐文件或包，安装依赖和转移改动由其他命令处理。
+
+创建 Worktree 时可以重复传入 `--sparse-package` 和 `--sparse-path`。转移、委派、任务编排和交接中的内联创建也支持相同的范围配置。无需刷新基线时，SDK 将指定范围的创建命令发送至 `POST /api/commands/worktree-sparse`，沿用原来的命令、授权和回执机制，避免旧版 Host 忽略可选字段后执行完整检出。普通请求沿用原路径。
+
+`worktree sparse plan` 只传 `--path` 时验证指定提交里的目录，跳过包清单扫描。传入 `--package` 时会读取已提交的包清单。Host 批量读取 Git 对象，沿着常规、开发、可选和同伴依赖中的本地包名、工作区别名和相对目录引用进行查找，包括根包清单。保守推导可能多选包。构建脚本、工作区排除规则和 TypeScript 引用需要额外核对。不支持的依赖关系可改用显式目录。规划最多检查 8,192 个候选清单，单次 Git 输出上限为 16 MiB。写入锥形范围时最多接受 128 个目录，每个目录最多 512 个字符。
+
+Host 在创建前校验目录，通过 `git worktree add --no-checkout` 建立 Worktree，启用锥形模式与稀疏索引，再通过 `git read-tree -mu HEAD` 填充索引和文件。回滚保留原有分支。各工作区可以复用包存储，独立维护可变链接和构建产物。`--no-bootstrap` 跳过初始化和文件复制。
+
+在已有工作树中选择 **Git 与 Worktree → 扩展检出范围**，即可按目录原地扩展。选择器比较已提交的包路径与当前范围，并将子目录合并到父目录。Host 锁定目标路径后重新核对已预览的提交和目录范围。发生变化时需再次确认。响应丢失时查询原回执，必要时调用 `worktree.reconcile` 并重新读取实际范围。缺少链接时，点击**安装依赖**即可开始离线准备。重新核对已检出的包不会写入 Git。
+
+`GET /api/workspaces/:id/sparse-file` 按字面路径检查一个相对仓库根目录的文件。祖先目录的直属文件已在检出范围内。磁盘上缺失的普通文件须与索引中跳过检出的条目或折叠目录匹配，核对提交中的模式和对象 ID。按文件补齐通过 `/api/commands/worktree-expand-file` 发送 `worktree.sparse.add`，传入 `review.file`、`review.commit`、`review.currentPaths` 和空 `paths` 数组。Host 在追加上级目录前复查索引，并通过回执确认文件落盘。核对未知结果后，工作台还要复查文件才能报告成功。
+
+`worktree sparse inspect` 读取 Git 配置。`sparse add` 基于 HEAD 扩充范围，完整检出保持不变。`sparse set` 替换目录列表，附加 `--full` 可恢复完整检出。收缩前会重新检查 Git 状态，包含被忽略和未跟踪的文件。进行中的操作会占用目标路径。中断后，`worktree reconcile` 会核对检出身份、索引和实际范围。如果实际范围与记录的原范围和目标范围都不符，操作会继续保持未解决状态。
+
+将改动带入稀疏工作树时，所有受影响的路径都必须在范围内，包括重命名前后的路径。Host 在创建分支前拒绝越界的复制和移动。移动时会先核对两边的补丁，再从源目录撤回对应改动，删除未跟踪文件前还会比对文件内容。出现 `sourceCleanupWarning` 时请检查两边的副本。
+
+跨 Host 派发会先记录新工作区，再请求创建 Agent。若创建工作树的响应丢失，`assignment.reconcile` 会查找原创建回执，记录已确认的工作区。任务会保持启动失败状态，显式重试时重新检查授权。工作树结果未知时会阻止重复创建。
+
+Host 根据已提交的工作区配置和锁文件生成 pnpm 命令，只将选定的包目录作为过滤条件。`worktree deps check` 读取 HEAD、实际检出的清单、安装输入和必需的本地链接。工作区链接必须直接指向当前检出中的预期包。第三方依赖可以使用共享包存储。输入有变动、目录不安全或链接目标错误时，两种准备方式都可能被阻止。
+
+有写权限的用户和 Agent 可在非主工作树中对引用依赖的包运行 `worktree deps prepare`。除非指定 `--from <full-commit>`，CLI 会先检查并锁定当前提交，再通过 `worktree.deps.prepare` 发送工作区、包选择和提交。Host 在与常规安装共用的锁内复查权限和检出目录。准备过程无需打开终端或再次确认。
+
+对于所选包及其必需的本地依赖，Host 会检查直接依赖的链接、包清单和 pnpm 安装时记录的锁文件条目。依赖无需改动就通过检查时，返回 `reused`。以下两种操作通过复查后均返回 `prepared`。
+
+- **全新安装** — 尚未安装依赖时，Host 可按包离线运行 pnpm，冻结锁文件并禁用脚本。
+- **修复链接** — 已有依赖时，Host 可为直接依赖（工作区包和第三方包）补齐缺失的符号链接。创建任何链接前，Host 会确认 pnpm 10 采用隔离布局，核对安装时的锁文件条目与已提交的条目是否一致，并检查所有候选路径和磁盘上的目标。只有 Git 忽略且未被 HEAD 或索引跟踪的路径才可修复。写入前，Host 会再次核对工作树目录的身份。对等依赖版本不明确、链接指向其他位置或目标缺失时，会停止修复。若发生并发写入冲突，Host 会保留已创建的链接，在下次请求时重新检查。修复会保留所有文件和链接，不运行 pnpm 或脚本，也不访问网络。只有修复成功时，CLI 的 `--json` 输出才会包含 `data.repairedLinks`，表示补齐的链接数。
+
+无论是哪种成功结果，CLI 和工作台都会核对回执中的工作区和提交，再次检查本地链接。请重新运行引用方的测试或构建。依赖准备无法保证 `.bin` 命令入口、原生构建产物或未启用的可选依赖可用。
+
+缓存缺包、存在自定义配置或已有依赖未通过检查时，可能返回 `review_required` 并附带原因。即使旧版 Host 拒绝准备请求，客户端也不会自动改用常规安装。用户点击**安装依赖**或在新建 Agent 草稿中选择首次发送前安装时，工作台先尝试离线准备。
+
+只有操作员可以在核对命令后调用 `worktree.deps.install` 并指定安装参数。若启动了托管终端，请检查退出码，再复查链接并运行包测试。两种命令都不会改变初始化信任设置。结果不确定时先恢复原回执，再决定是否重试。
 
 ### 5.5 起点与转移 UI 入口
 
@@ -193,7 +230,7 @@ Git 在磁盘上将所有 Worktree 扁平挂在同一 `gitCommonDir` 下，而 R
 
 ### 6.1 Host 真实 `worktree_op` 卡片与 CLI 折叠去重
 
-- 扩展 `WorktreeOperationKind` 增加 `"transfer" | "push" | "pr"`，并在 `ItemOf<"worktree_op">` 增补 `targetAgentId`, `prUrl`, `prNumber`, `carryChanges`, `bootstrapStatus`, `sourceCommandId`；
+- 扩展 `WorktreeOperationKind` 增加 `"transfer" | "push" | "pr" | "sparse"`，并在 `ItemOf<"worktree_op">` 增补 `targetAgentId`, `prUrl`, `prNumber`, `carryChanges`, `bootstrapStatus`, `sparsePaths`, `sourceCommandId`；
 - Agent Token 触发 `worktree.*` / `git.push` / `git.pr.create` 时，Host 实时向发起者当前 Turn 写入并更新 `worktree_op` item；
 - [entries.ts](../../../packages/workbench-ui/src/workbench/model/entries.ts) 将匹配到的原始 `ramulus worktree ...` / `agent delegate` / `assignment apply` bash `ToolRow` 自动折叠进对应富卡片的「CLI 详情」抽屉，消除双份噪音。
 
@@ -324,7 +361,7 @@ Git 在磁盘上将所有 Worktree 扁平挂在同一 `gitCommonDir` 下，而 R
 3. **增强 `ramulus context --json`**：内嵌精简 `workspaceSummary`（`name`, `branch`, `isWorktree`, `worktreeDepth`, `originWorkspaceId`, `baseRef`, `projectName`, `siblingWorktreeCount`, `projectWorkspaceCount`, `peersCount`）。
 4. **新增与补齐命令**：
    - `ramulus worktree transfer`、`ramulus worktree ops [--pending]`、`ramulus worktree create --carry-changes none|copy|move [--no-untracked] [--no-bootstrap]`、`ramulus worktree diff --mode three-dot|two-dot`、`ramulus worktree sync` 默认取 `ws.baseRef`（不再硬编码 `"main"`）、`ramulus worktree remove --children block|reparent`；
-   - `ramulus agent delegate --new-worktree <branch> [--host <peerId>] [--from <ref>] [--carry-changes ...] --ref <kind:target> [--fast]`、`ramulus agent fork --workspace <targetWsId> [--reason ...]`、`ramulus agent create --carried-context-from <agentId> [--preset ...] [--fast]`；
+   - `ramulus agent delegate --new-worktree <branch> [--target-host <peerId>] [--base-ref <ref>] [--carry-changes ...] --ref <kind:target> [--fast]`、`ramulus agent fork --workspace <targetWsId> [--reason ...]`、`ramulus agent create --carried-context-from <agentId> [--preset ...] [--fast]`；
    - `ramulus workspace scan <rootPath> --json`、`ramulus workspace add-batch`；
    - `ramulus git branches|fetch|push|pr create|pr status`。
 

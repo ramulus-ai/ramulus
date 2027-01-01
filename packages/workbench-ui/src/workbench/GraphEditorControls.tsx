@@ -390,7 +390,8 @@ export function GraphNodeInlineEditor({
   const [objective, setObjective] = useState(asgn?.context.objective ?? "");
   const [executor, setExecutor] = useState<string>(asgn?.executor ?? item.node.executor);
   const [permissionMode, setPermissionMode] = useState<PermissionMode>(asgn?.permissionMode ?? "auto");
-  const initialWtBranch = asgn?.pendingCreateWorktree?.branch ?? asgn?.remoteCreateWorktree?.branch ?? "";
+  const initialWorktree = asgn?.pendingCreateWorktree ?? asgn?.remoteCreateWorktree;
+  const initialWtBranch = initialWorktree?.branch ?? "";
   const [wtMode, setWtMode] = useState<"same" | "new">(initialWtBranch ? "new" : "same");
   const [branch, setBranch] = useState(initialWtBranch);
   const [holdGate, setHoldGate] = useState(asgn?.gate === "human" && !asgn.graphConfirmGate);
@@ -415,6 +416,10 @@ export function GraphNodeInlineEditor({
         : wtMode === "new"
           ? {
               sourceWorkspaceId: rootWorkspaceId ?? asgn?.targetWorkspaceId ?? item.node.workspaceId,
+              carryChanges: "none",
+              includeUntracked: true,
+              runBootstrap: true,
+              ...initialWorktree,
               branch:
                 cleanBranch ||
                 `feat/${cleanTitle
@@ -423,9 +428,6 @@ export function GraphNodeInlineEditor({
                   .replace(/^-+|-+$/g, "")
                   .slice(0, 28)}`,
               createBranch: true,
-              carryChanges: "none",
-              includeUntracked: true,
-              runBootstrap: true,
             }
           : null;
       const ok = await onSave({

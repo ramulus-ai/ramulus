@@ -464,6 +464,26 @@ When the verified Host instance reports that its Computer daemon is unavailable,
 
 [Source organization](../../docs/en/architecture/source-organization.md) · [Layering](../../docs/en/architecture/layering.md)
 
+## Worktree requests and receipt recovery
+
+Use `workspaceSparseChoices` to list committed package paths and root directories for the selected ref. Pass the returned commit to the preview and as `expectedSparseCommit` on scoped creation. Use `workspaceSparsePlan` to preview tracked directories or committed package dependencies and `workspaceSparseCheckout` to inspect a checkout. The Host directory routes these reads by Workspace. Explicit sparse creation without a base refresh uses `/api/commands/worktree-sparse` with the usual command ID and receipt. An older Host's 404 yields `sparse_checkout_unavailable`. The SDK never retries as a full checkout. Ordinary commands retain their original URL.
+
+For a directory-only plan pass `{ packages: [], paths: ["src/api"] }`. Clients with resilient decoders that predate the `sparse` operation kind may skip these operation records and advance the event cursor with a diagnostic. Use an updated client to inspect or reconcile sparse operations.
+
+A `worktree.create` request with `refreshBase: true` uses `/api/commands/worktree-refresh`, including when it carries a sparse selection. This route uses the same command ID and receipt. A 404 becomes `worktree_refresh_unavailable` and stops the request so an older Host cannot silently create from an outdated ref.
+
+Send the reviewed commit and current cone paths in `worktree.sparse.add.review`. Reviewed directory or package additions and `worktree.deps.install` with `onlyIfMissing: true` use `/api/commands/worktree-expand`. A 404 stops the operation with `sparse_checkout_unavailable`. Preserve the original command ID and payload for receipt recovery. Unreviewed CLI additions and ordinary installs keep their existing route.
+
+`workspaceSparseFile` checks one repository-relative file on its owning Host. File additions use `/api/commands/worktree-expand-file` so older Hosts cannot discard the file check. A 404 ends the request without retrying a directory expansion.
+
+`worktreeDependencies(workspaceId, packages)` reads the current checkout and returns link counts and issues. Route the workspace through the same Host directory as `workspaceSparsePlan`. The optional install recipe identifies the lockfile blob and the filtered pnpm command. Never infer store availability from the lockfile alone.
+
+When present, `worktreeDependencies(...).paths` includes the committed package closure. With older Hosts, request `workspaceSparsePlan` at the checked commit if needed. Always read back the affected file or scope after a guarded addition, including when a receipt was recovered.
+
+Pass `workspaceId`, `packages` and the checked `commit` to `worktree.deps.prepare`. The SDK uses `POST /api/commands` with the long operation timeout. The SDK never retries it as the operator command `worktree.deps.install`, even on older Hosts. If the outcome is uncertain, recover the original receipt by command ID and payload.
+
+Match the receipt to the Workspace and commit. For `review_required`, inspect the reason. For `prepared` or `reused`, read `worktreeDependencies` again at the same commit. Local link status alone cannot verify that a package builds or runs.
+
 ## Regional standby
 
 `createRemoteHostConnection` exposes `setRelayStandby(true)` for an opt-in foreground trial on an automatic, unmetered Relay path. It keeps at most one authenticated WSS alternate, verifies the same Host instance and current session, and retires it after 60 seconds of business inactivity. A proof expires after 30 seconds. The adapter must expose its live session lifetime. A Direct connection, background idle, cellular network, low-bandwidth mode or an expired grant disqualifies the alternate.

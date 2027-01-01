@@ -73,6 +73,15 @@ interface CompanionTurnTokenEntry {
   expiresAt: number;
 }
 
+// Compatibility endpoints all dispatch through the same per-command authorization.
+export const commandRoutes: readonly string[] = [
+  Routes.commands,
+  Routes.sparseCommands,
+  Routes.refreshWorktreeCommands,
+  Routes.expandWorktreeCommands,
+  Routes.sparseFileCommands,
+];
+
 /** Live computed access principal for a `Ramulus-Agent` caller (derived on demand from Agent + Workspace + Tree). */
 export interface AgentPrincipal {
   agentId: string;
@@ -1101,6 +1110,9 @@ export class AgentAccessService {
     if (cmd.type === "project.delete") {
       return deny("human_only", "Deleting a project requires a human operator");
     }
+    if (cmd.type === "worktree.deps.install") {
+      return deny("human_only", "Running a one-time dependency bootstrap requires an operator");
+    }
     if (cmd.type === "worktree.bootstrap.trust") {
       return deny("human_only", "Trusting a worktree bootstrap setup command requires a human operator");
     }
@@ -1306,6 +1318,13 @@ export class AgentAccessService {
             this.workspaceVisible(p, asgn.targetWorkspaceId);
           if (!isVisible) {
             return deny("agent_scope_forbidden", "Target assignment is outside this Agent's scope");
+          }
+          if (cmd.type === "assignment.update" && cmd.createWorktree) {
+            if (asgn.targetHostId !== this.hostId) {
+              if (!p.allowedPeerHostIds.includes(asgn.targetHostId)) return denyOutOfScope("Peer Host");
+            } else if (!this.workspaceVisible(p, cmd.createWorktree.sourceWorkspaceId ?? asgn.targetWorkspaceId)) {
+              return denyOutOfScope("Base workspace");
+            }
           }
         }
         return null;
@@ -1519,6 +1538,14 @@ export class AgentAccessService {
         }
         return cmd.projectId ? checkTargetProject(cmd.projectId) : null;
 
+      case "worktree.deps.prepare":
+      case "worktree.sparse.set":
+      case "worktree.sparse.add":
+        if (!fullWorkspace) {
+          return deny("agent_scope_forbidden", "Managing sparse checkout scope is blocked in read-only or fenced mode");
+        }
+        return this.workspaceVisible(p, cmd.workspaceId) ? null : denyOutOfScope("Workspace");
+
       case "worktree.linkAgent":
         if (!fullWorkspace || !this.workspaceVisible(p, cmd.workspaceId)) return denyOutOfScope("Worktree");
         if (cmd.agentId && !this.agentVisible(p, cmd.agentId)) return denyOutOfScope("Agent");
@@ -1710,7 +1737,7 @@ export class AgentAccessService {
       return method === "GET" && fence === null;
     if (path === Routes.capacity) return true;
     if (path.startsWith("/api/avatars/github/") && method === "GET") return true;
-    if (path === Routes.commands && method === "POST") return true;
+    if (method === "POST" && commandRoutes.includes(path)) return true;
     if (path.startsWith("/api/receipts/") && method === "GET") return true;
     if (path === Routes.events && method === "GET") return true;
     if (
@@ -1766,7 +1793,7 @@ export class AgentAccessService {
       return fence === null;
     }
     const wsFileMatch =
-      /^\/api\/workspaces\/([^/]+)\/(files(\/(create|rename))?|file|tree|changes(\/(stage|unstage|discard|commit))?|diff|worktrees|worktree-bootstrap|git\/(branches|fetch|push|pr|pr-status))$/.exec(
+      /^\/api\/workspaces\/([^/]+)\/(files(\/(create|rename))?|file|tree|changes(\/(stage|unstage|discard|commit))?|diff|worktrees|sparse-checkout|sparse-file|sparse-plan|sparse-choices|worktree-dependencies|worktree-bootstrap|git\/(branches|fetch|push|pr|pr-status))$/.exec(
         path,
       );
     if (wsFileMatch) {
@@ -2293,6 +2320,7 @@ export class AgentAccessService {
       cmd.type === "schedule.setExecution" ||
       cmd.type === "project.delete" ||
       cmd.type === "worktree.bootstrap.trust" ||
+      cmd.type === "worktree.deps.install" ||
       cmd.type === "computer.handoff.resume" ||
       cmd.type === "computer.session.resume" ||
       cmd.type === "computer.emergencyStop" ||
@@ -2825,6 +2853,18 @@ export class AgentAccessService {
         return null;
       }
 
+      case "worktree.deps.prepare":
+      case "worktree.sparse.set":
+      case "worktree.sparse.add": {
+        if (!isMainWritable) {
+          return deny("agent_scope_forbidden", "Sparse checkout management requires a writable Companion Main turn");
+        }
+        if (this.companionWorkspaceAccessFor(principal, cmd.workspaceId) !== "workspace") {
+          return deny("companion_workspace_forbidden", `Companion lacks workspace access on ${cmd.workspaceId}`);
+        }
+        return null;
+      }
+
       case "worktree.remove":
       case "worktree.sync":
       case "git.fetch":
@@ -2891,7 +2931,7 @@ export class AgentAccessService {
     ) {
       return true;
     }
-    if (path === Routes.commands && method === "POST") return true;
+    if (method === "POST" && commandRoutes.includes(path)) return true;
     if (path === Routes.events && method === "GET") return true;
     if ((path === Routes.snapshot || path === Routes.executorModels) && method === "GET") return true;
     if (path.startsWith("/api/receipts/") && method === "GET") return true;
@@ -2941,7 +2981,9 @@ export class AgentAccessService {
     }
 
     const wsMatch =
-      /^\/api\/workspaces\/([^/]+)\/(files(\/(create|rename))?|file|tree|changes|diff|worktrees|terminals)$/.exec(path);
+      /^\/api\/workspaces\/([^/]+)\/(files(\/(create|rename))?|file|tree|changes|diff|worktrees|sparse-checkout|sparse-file|sparse-plan|sparse-choices|worktree-dependencies|terminals)$/.exec(
+        path,
+      );
     if (wsMatch) {
       const workspaceId = decodeURIComponent(wsMatch[1] ?? "");
       const sub = wsMatch[2] ?? "";
