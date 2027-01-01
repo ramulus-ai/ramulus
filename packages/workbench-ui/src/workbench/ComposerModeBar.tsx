@@ -148,9 +148,7 @@ export function ComposerModeBar({ text, previewMode, onChangeMode, onFormat }: C
               onMouseDown={keepFocus}
               onClick={() => runFmt("code")}
             >
-              <span className="composer-fmt-glyph is-code" aria-hidden="true">
-                `
-              </span>
+              <Icon name="code" cls="sm" />
             </button>
             <button
               type="button"
@@ -162,7 +160,9 @@ export function ComposerModeBar({ text, previewMode, onChangeMode, onFormat }: C
               onMouseDown={keepFocus}
               onClick={() => runFmt("fence")}
             >
-              <Icon name="code" cls="xs" />
+              <span className="composer-fmt-block" aria-hidden="true">
+                <Icon name="code" cls="xs" />
+              </span>
             </button>
             <button
               type="button"
@@ -173,9 +173,7 @@ export function ComposerModeBar({ text, previewMode, onChangeMode, onFormat }: C
               onMouseDown={keepFocus}
               onClick={() => runFmt("list")}
             >
-              <span className="composer-fmt-glyph is-list" aria-hidden="true">
-                •
-              </span>
+              <Icon name="list" cls="sm" />
             </button>
           </div>
         ) : null}

@@ -193,10 +193,7 @@ export function ComposerSurface({
         }
       | undefined;
     onFind?: (() => void) | undefined;
-    attachments?: {
-      materialCount: number;
-      items: (anchor: HTMLElement) => Omit<ComposerAttachMenuProps, "close">;
-    };
+    attachments?: AttachmentMenu;
   };
   canExpand: boolean;
   surface: Surface;
@@ -435,39 +432,26 @@ export function ComposerSurface({
           mobile={mobile}
           leading={
             <ComposerAddButton
-              tip={t(attachments ? "composer.attach.tip" : "composer.attach.label")}
-              materialCount={attachments?.materialCount ?? 0}
-              openMenu={(anchor) => {
-                const menu = attachments?.items(anchor);
-                openComposerAttachMenu(api.overlays, anchor, {
-                  ...menu,
-                  attachments: menu?.attachments ?? [],
-                  insert: [
-                    {
-                      ...picker.menuItem,
-                      shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
-                      disabled: hardBlocked || input.previewMode,
-                    },
-                    ...(menu?.insert ?? []),
-                    {
-                      id: "expand",
-                      label: t(editorExpanded ? "composer.collapse" : "composer.expand"),
-                      icon: editorExpanded ? "down" : "up",
-                      run: surface.toggleEditorExpanded,
-                      kbd: surface.isVirtualKb ? undefined : surface.expandKbd,
-                    },
-                    {
-                      id: "code",
-                      label: t("composer.fmtFence"),
-                      icon: "code",
-                      disabled: hardBlocked || input.previewMode,
-                      run: () => editorRef.current?.format("fence"),
-                    },
-                    ...(onFind ? [{ id: "find", label: t("chat.find"), icon: "search" as const, run: onFind }] : []),
-                    ...(insert ?? []),
-                  ],
-                });
-              }}
+              attachments={attachments}
+              mention={{ ...picker.menuItem, disabled: hardBlocked || input.previewMode }}
+              insert={[
+                {
+                  id: "expand",
+                  label: t(editorExpanded ? "composer.collapse" : "composer.expand"),
+                  icon: editorExpanded ? "down" : "up",
+                  run: surface.toggleEditorExpanded,
+                  kbd: surface.isVirtualKb ? undefined : surface.expandKbd,
+                },
+                {
+                  id: "code",
+                  label: t("composer.fmtFence"),
+                  icon: "code",
+                  disabled: hardBlocked || input.previewMode,
+                  run: () => editorRef.current?.format("fence"),
+                },
+                ...(onFind ? [{ id: "find", label: t("chat.find"), icon: "search" as const, run: onFind }] : []),
+                ...(insert ?? []),
+              ]}
             />
           }
           mention={picker.mention}
@@ -574,16 +558,36 @@ function ComposerToolbar({
   );
 }
 
-function ComposerAddButton({
-  tip,
-  openMenu,
-  materialCount = 0,
+type AttachmentMenu = {
+  materialCount: number;
+  items: (anchor: HTMLElement) => Omit<ComposerAttachMenuProps, "close">;
+};
+
+export function ComposerAddButton({
+  attachments,
+  mention,
+  insert = [],
 }: {
-  tip: string;
-  openMenu: (anchor: HTMLElement) => void;
-  materialCount?: number;
+  attachments?: AttachmentMenu | undefined;
+  mention: AttachMenuAction;
+  insert?: readonly AttachMenuAction[];
 }) {
+  const api = useShell();
   const t = useT();
+  const materialCount = attachments?.materialCount ?? 0;
+  const tip = t(attachments ? "composer.attach.tip" : "composer.attach.label");
+  const openMenu = (anchor: HTMLElement) => {
+    const menu = attachments?.items(anchor);
+    openComposerAttachMenu(api.overlays, anchor, {
+      ...menu,
+      attachments: menu?.attachments ?? [],
+      insert: [
+        { ...mention, shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]") },
+        ...(menu?.insert ?? []),
+        ...insert,
+      ],
+    });
+  };
   return (
     <button
       type="button"

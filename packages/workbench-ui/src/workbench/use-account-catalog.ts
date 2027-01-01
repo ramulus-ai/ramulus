@@ -125,7 +125,6 @@ export function useAccountCatalog(
           // can report an outage and discard a revoked credential on rejection.
           force: !!cache.peek(key),
           staleTimeMs: 0,
-          gcTimeMs: 60_000,
           ...(signal ? { signal } : {}),
         });
       } catch (error) {
@@ -137,7 +136,9 @@ export function useAccountCatalog(
     };
   }, [cache, key, client, id, revision]);
   return {
-    exec: useMemo(() => (exec && routes ? withMagpieModels(exec, routes) : exec), [exec, routes]),
+    key,
+    // Never preview a native list while waiting for a different account's models.
+    exec: useMemo(() => (exec && read ? withMagpieModels(exec, routes ?? []) : exec), [exec, read, routes]),
     read,
     pending: !!read && !routes,
   };
