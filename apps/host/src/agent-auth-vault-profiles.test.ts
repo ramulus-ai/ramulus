@@ -2584,7 +2584,7 @@ describe("SecretVault, Isolated Profiles, AuthResolver, and AuthService", () => 
     }
   });
 
-  it("runs real node-pty for agy acp --login and verifies both Google flows before reporting success", async () => {
+  async function verifyGoogleSignIn() {
     const dir = mkdtempSync(join(tmpdir(), "agy 登录 "));
     cleanup.push(() => rmSync(dir, { recursive: true, force: true }));
     const cli = join(dir, "agy.mjs");
@@ -2728,9 +2728,16 @@ if (process.env.AGY_CLI_DISABLE_AUTO_UPDATE !== "true") process.exit(3);
     status = "ready";
     await expect(login("oauth-personal")).rejects.toMatchObject({ status: 409, code: "account_changed" });
     expect(host.repo.executorBindings("agy")[0]).toEqual(selected);
-  });
+  }
+  // Eight sequential ConPTY logins each have their own 8 s event deadline.
+  // Allow for those deadlines and Host setup on a cold Windows runner.
+  it(
+    "runs real node-pty for agy acp --login and verifies both Google flows before reporting success",
+    verifyGoogleSignIn,
+    process.platform === "win32" ? 75_000 : undefined,
+  );
 
-  it("runs real node-pty cli_device_code flow against fake CLI, detects device code & URL, and settles via verifying -> succeeded", async () => {
+  async function verifyDeviceCodeSignIn() {
     const tmpDir = mkdtempSync(join(tmpdir(), "ramulus-pty 登录 "));
     cleanup.push(() => rmSync(tmpDir, { recursive: true, force: true }));
     const fakeCopilot = join(tmpDir, "fake-copilot.mjs");
@@ -2871,7 +2878,12 @@ if (args[0] === "login" && args.includes("--device-code")) {
     const replayText = await replay.text();
     expect(replayText).toContain("succeeded");
     expect(replayText).not.toMatch(/GHCP-7788|login\/device|auth\.pty\.data/);
-  });
+  }
+  it(
+    "runs real node-pty cli_device_code flow against fake CLI, detects device code & URL, and settles via verifying -> succeeded",
+    verifyDeviceCodeSignIn,
+    process.platform === "win32" ? 15_000 : undefined,
+  );
 
   it("supports grok_device_code fallback channel, grok/hermes provider fallbacks, and ACP AuthMethodTerminal terminalArgs", async () => {
     const tmpDir = mkdtempSync(join(tmpdir(), "ramulus-term-auth-"));
