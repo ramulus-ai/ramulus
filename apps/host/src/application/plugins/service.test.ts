@@ -416,6 +416,122 @@ it("qualifies a private Host once on demand without blocking builtins or safety"
   expect(loadPrivatePlugins).toHaveBeenCalledTimes(1);
 });
 
+it("keeps Companion turns and their workspace requests outside script authoring", async () => {
+  const loadPrivatePlugins = vi.fn(async () => ({ pluginScripts: reviewRuntime() }));
+  const { host, api, workspaceId, currentAgent } = await fixture({ loadPrivatePlugins });
+  const app = createApp(host, { agentSocket: true });
+  const roles = (["main", "worker", "delegate"] as const).map((role) => {
+    const { token } = host.agentAccess.issueCompanionToken({
+      role,
+      companionId: "companion-test",
+      turnId: `turn-${role}`,
+      workspaceGrants: [{ scopeKind: "workspace", scopeId: workspaceId, access: "workspace" }],
+    });
+    return { role, headers: { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" } };
+  });
+  for (const { headers } of roles) {
+    expect((await app.request(Routes.context, { headers })).status).toBe(200);
+    expect((await app.request(Routes.pluginCapabilities, { headers })).status).toBe(403);
+  }
+  expect(loadPrivatePlugins).not.toHaveBeenCalled();
+  expect((await api.capabilities()).entries).toContain("script");
+  const privateId = "w-companion-test";
+  const workspace = host.repo.workspace(workspaceId)!;
+  host.repo.write(() => {
+    host.repo.saveWorkspace({ ...workspace, id: privateId, role: "companion", path: join(workspace.path, "private") });
+  });
+  for (const id of [privateId, "companionfs_companion-test"]) {
+    await expect(api.list(id)).rejects.toThrow();
+  }
+  for (const { role, headers } of roles) {
+    expect((await app.request(`${Routes.pluginTools}?workspaceId=${workspaceId}`, { headers })).status).toBe(403);
+    const stream = `${Routes.events}?plugins=1&stream=plugins&workspaceId=${workspaceId}`;
+    expect((await app.request(stream, { headers })).status).toBe(404);
+    const denied = await app.request(Routes.commands, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        type: "plugin.draft.create",
+        workspaceId,
+        commandId: `denied-${role}`,
+        title: "Private draft",
+      }),
+    });
+    expect(denied.status).toBe(403);
+    expect(await denied.json()).toMatchObject({ error: { code: "companion_scope_forbidden" } });
+  }
+
+  // A writable Main turn can still ask a workspace Agent for help.
+  await host.executors.refresh();
+  const response = await app.request(Routes.commands, {
+    method: "POST",
+    headers: roles[0]!.headers,
+    body: JSON.stringify({
+      type: "agent.create",
+      commandId: "companion-request",
+      workspaceId,
+      executor: "claude",
+      permissionMode: "ask",
+      text: "Review changes",
+      mentions: [],
+      parentId: null,
+      model: null,
+      effort: null,
+    }),
+  });
+  const receipt = await response.json();
+  expect(receipt).toMatchObject({ status: "accepted" });
+  const { agentId } = receipt.result;
+  expect(host.repo.plugins.record(workspaceId, "agentSource", agentId)).toBeFalsy();
+  const child = currentAgent(agentId);
+  expect((await child.plugins!.capabilities()).entries).toEqual(["builtin"]);
+  expect((await child.command("plugin.draft.create", { workspaceId, title: "Private draft" })).status).toBe("rejected");
+});
+
+it("drops plugin access for a queued Companion request and restores it on the next user turn", async () => {
+  const { host, client, agent, currentAgent, adapter, workspaceId } = await fixture({ pluginScripts: reviewRuntime() });
+  const author = await agent("ask");
+  const { agentId } = author;
+  const active = await adapter.waitForSend(1);
+  const draft = await author.command("plugin.draft.create", { workspaceId, title: "Workspace draft" });
+  expect(draft.status).toBe("accepted");
+  const draftId = draft.result!.draftId!;
+  const { token } = host.agentAccess.issueCompanionToken({
+    role: "main",
+    companionId: "companion-test",
+    turnId: "follow-up",
+    workspaceGrants: [{ scopeKind: "workspace", scopeId: workspaceId, access: "workspace" }],
+  });
+  const app = createApp(host, { agentSocket: true });
+  const response = await app.request(Routes.commands, {
+    method: "POST",
+    headers: { authorization: `Ramulus-Agent ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({
+      type: "agent.send",
+      commandId: "companion-follow-up",
+      agentId,
+      text: "Check progress",
+      mentions: [],
+      mode: "queue",
+    }),
+  });
+  const queued = await response.json();
+  expect(queued).toMatchObject({ status: "accepted", result: { followUpId: expect.any(String) } });
+  expect(host.repo.plugins.record(workspaceId, "queuedSource", queued.result.followUpId)).toBeFalsy();
+  expect((await author.plugins!.draft(workspaceId, draftId)).draftId).toBe(draftId);
+  active.emit({ type: "turn.done", status: "completed", message: null });
+  await vi.waitFor(() => expect(adapter.sessions.at(-1)?.sent.at(-1)?.text).toBe("Check progress"));
+  const delegated = currentAgent(agentId);
+  await expect(delegated.plugins!.draft(workspaceId, draftId)).rejects.toThrow();
+  expect(await delegated.getReceipt!(draft.commandId)).toBeNull();
+  adapter.sessions.at(-1)!.emit({ type: "turn.done", status: "completed", message: null });
+  await vi.waitFor(() => expect(host.repo.agent(agentId)?.state).toBe("idle"));
+  expect(
+    (await client.command("agent.send", { agentId, text: "Resume editing", mentions: [], mode: "queue" })).status,
+  ).toBe("accepted");
+  expect((await currentAgent(agentId).plugins!.draft(workspaceId, draftId)).draftId).toBe(draftId);
+});
+
 it("rechecks browser sessions during a shared plugin capability probe", async () => {
   let release!: () => void;
   const gate = new Promise<void>((resolve) => {

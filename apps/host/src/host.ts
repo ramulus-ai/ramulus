@@ -1900,7 +1900,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       if (!pluginPreview) return null;
       if (workspace !== PLUGIN_HOME) {
         const ws = repo.workspace(workspace);
-        if (!ws || ws.hostId !== hostId || ws.archived) return null;
+        if (!ws || ws.hostId !== hostId || ws.archived || ws.role === "companion") return null;
       }
       if (
         id === "local-operator" ||

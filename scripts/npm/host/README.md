@@ -41,20 +41,21 @@ You can use the [general launcher](https://github.com/ramulus-ai/ramulus/blob/ma
 
 ## Nightly experiment
 
-The standalone Apple silicon Nightly archive also supports the script commands below. Its default port is `24317`. Run `doctor`, `serve` and `pair` on the same port, open the pairing link in a local browser and choose Plugins. This archive ships the index only. Follow the online instructions below to fetch source. Desktop’s bundled Host and other Nightly platforms offer built-ins only.
+On Apple silicon, the standalone Nightly Host enables TypeScript authoring by default after isolation checks pass. Its default port is `24317`. Run `node start.mjs` and then `node start.mjs pair` in a second terminal. Open the pairing link in a local browser and choose Plugins. This archive ships the index only. Follow the online instructions below to fetch source. Desktop’s bundled Host and other Nightly platforms offer built-ins only.
 
 ## Local plugin build on Apple Silicon
 
 For local builds, `pnpm plugins:host` omits the surrounding Host’s commit from both manifests. Record the checkout and any local changes separately. The nightly packaging checks still require a release revision.
 
-Both the [private build](https://github.com/ramulus-ai/ramulus/blob/main/docs/en/engineering/plugin-distribution.md#local-standalone-host) and the standalone Apple silicon Nightly archive list `--plugin-scripts` in `node start.mjs --help`. Use a dedicated profile and the same port for every command. With the verified Node 24.22.2 binary on Darwin 27.3.0, run these commands from that directory.
+Both the [private build](https://github.com/ramulus-ai/ramulus/blob/main/docs/en/engineering/plugin-distribution.md#local-standalone-host) and the standalone Apple silicon Nightly archive check the runtime on first use. Use the verified Node 24.22.2 binary on Darwin 27.3.0, a dedicated profile and the same port for every command. For an optional diagnostic, run `node start.mjs --port 15321 doctor --plugin-scripts`. Start the Host from the package directory.
 
 ```sh
-node start.mjs --port 15321 doctor --plugin-scripts
-node start.mjs --port 15321 serve --plugin-scripts
+node start.mjs --port 15321 serve
 ```
 
-For trusted system tools, stop the Host first. Inspect `node start.mjs --port 15321 plugin-bun` and use `plugin-bun --import=/absolute/path` with the pinned Bun executable or official archive, or explicitly use `plugin-bun --download`. Add `--plugin-connectors=bun` after `--plugin-scripts` to check and start this mode. Tools you trust can use your entire operating system account and share a Bun process with other tools in their trust group. Restart with plain `serve` for built-in functionality only.
+If checks fail, built-ins stay available. To use only built-ins for this launch, restart with `node start.mjs --port 15321 serve --no-plugin-scripts`. Restart normally on the same profile to resume authoring with your existing drafts. The previous `serve --plugin-scripts` command still works.
+
+For trusted system tools, stop the Host first. Inspect `node start.mjs --port 15321 plugin-bun` and use `plugin-bun --import=/absolute/path` with the pinned Bun executable or official archive, or explicitly use `plugin-bun --download`. Add `--plugin-connectors=bun` after `--plugin-scripts` to check and start this mode. Tools you trust can use your entire operating system account and share a Bun process with other tools in their trust group.
 
 To try community plugins from the same package directory in a second terminal, keep the same Node, profile and port. The local operator can review a bundled entry offline. The review prints an import command. Check the files and permissions before running it. Import previews a private draft with sample data. Installation is a separate decision.
 

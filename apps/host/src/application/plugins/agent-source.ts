@@ -14,7 +14,8 @@ function read(repo: CommandStore, workspace: string, owner: string, kind: Kind, 
   const row = repo.plugins.record(workspace, kind, id);
   if (!row || row.owner !== owner) return null;
   const data = row.data as (Source & { turn?: string }) | null;
-  if (!data || typeof data.authority !== "string" || !data.authority) return null;
+  if (!data || typeof data.authority !== "string" || !data.authority || data.authority.startsWith("companion:"))
+    return null;
   // Older device records did not distinguish dispatch from direct operation.
   // A fresh turn can prove the source. A queued edit cannot supply missing evidence.
   if (
@@ -48,7 +49,9 @@ function inputSource(
   pairedDispatch = false,
 ): Source | null {
   const authority = repo.receiptBinding(command)?.authorityId;
-  if (!authority) return null;
+  // Companion Main may send a workspace turn. Its turn token is neither
+  // a paired device grant nor an interactive user's plugin authority.
+  if (!authority || authority.startsWith("companion:")) return null;
   if (isDevice(authority)) return { authority, deviceInput: pairedDispatch ? "dispatch" : "operate" };
   if (!authority.startsWith("agent:")) return { authority };
   const parentId = authority.slice(6);

@@ -41,20 +41,21 @@ cd ramulus-host
 
 ## Nightly 实验功能
 
-Apple 芯片 Mac 的独立 Nightly 包也支持下面的脚本命令，默认端口为 `24317`。请用同一端口执行 `doctor`、`serve` 和 `pair`，在本机浏览器打开配对链接，再进入「插件」。该包只带推荐索引，按下方的在线流程获取源码。桌面内置 Host 和其他平台的 Nightly 包只提供内置插件。
+Apple 芯片 Mac 的 Nightly 独立 Host 在通过隔离检查后默认开启 TypeScript 创作。默认端口为 `24317`。运行 `node start.mjs`，另开一个终端运行 `node start.mjs pair`。在本机浏览器打开配对链接，再进入「插件」。该包只带推荐索引，按下方的在线流程获取源码。桌面内置 Host 和其他平台的 Nightly 包只提供内置插件。
 
 ## Apple 芯片上的本地插件构建
 
 本地构建命令 `pnpm plugins:host` 不会将外层 Host 的提交号写入两份清单。请单独记录工作树版本和本地修改。Nightly 打包仍须提供发行提交号。
 
-[私有构建](https://github.com/ramulus-ai/ramulus/blob/main/docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和 Apple 芯片 Mac 独立 Nightly 包的 `node start.mjs --help` 会列出 `--plugin-scripts`。请使用独立的配置目录，每次都指定同一端口。在 Darwin 27.3.0 上使用通过验证的 Node 24.22.2，进入构建目录执行以下命令。
+[私有构建](https://github.com/ramulus-ai/ramulus/blob/main/docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和 Apple 芯片 Mac 的 Nightly 独立包在首次使用时检查运行环境。请在 Darwin 27.3.0 上使用通过验证的 Node 24.22.2，使用独立的配置目录和相同端口。需要提前诊断时可运行 `node start.mjs --port 15321 doctor --plugin-scripts`。进入安装目录启动 Host。
 
 ```sh
-node start.mjs --port 15321 doctor --plugin-scripts
-node start.mjs --port 15321 serve --plugin-scripts
+node start.mjs --port 15321 serve
 ```
 
-要使用受信系统工具，先停止 Host。用 `node start.mjs --port 15321 plugin-bun` 查看固定版本信息，再用 `plugin-bun --import=/绝对路径` 导入匹配的 Bun 程序或官方压缩包，也可主动执行 `plugin-bun --download`。在 `--plugin-scripts` 后加上 `--plugin-connectors=bun` 检查并启动。获得信任的工具可以使用当前系统账号的全部权限，并与同组工具共用 Bun 进程。要只用内置功能，可用普通 `serve` 重启。
+检查失败时仍可使用内置插件。若本次只想使用内置插件，可用 `node start.mjs --port 15321 serve --no-plugin-scripts` 重启。在同一配置目录正常重启后即可继续编辑原草稿。原有的 `serve --plugin-scripts` 命令仍然可用。
+
+要使用受信系统工具，先停止 Host。用 `node start.mjs --port 15321 plugin-bun` 查看固定版本信息，再用 `plugin-bun --import=/绝对路径` 导入匹配的 Bun 程序或官方压缩包，也可主动执行 `plugin-bun --download`。在 `--plugin-scripts` 后加上 `--plugin-connectors=bun` 检查并启动。获得信任的工具可以使用当前系统账号的全部权限，并与同组工具共用 Bun 进程。
 
 在另一个终端进入同一包目录，使用相同的 Node、数据目录和端口。本机操作者可离线查看随附插件。核对文件和权限后，可执行复核结果中的导入命令。导入会用示例数据预览私人草稿，安装需另行批准。
 

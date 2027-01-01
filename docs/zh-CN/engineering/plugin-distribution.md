@@ -8,9 +8,9 @@
 
 首批只向 Nightly 开放。Stable、Beta 和商店客户端隐藏入口，正式版和 Beta Host 关闭插件接口、命令、事件和 Agent 指南。桌面内置 Host 和其他普通 Nightly Host 只提供内置改动排行。Nightly Android 直装包即使配对了支持脚本的 Host，也仅能使用内置能力。
 
-要体验完整的本地草稿流程，下载 Apple 芯片 Mac 的 **Nightly 独立 Host**。使用签名的独立 Node 24.22.2 和 Darwin 27.3.0。在安装目录运行 `node start.mjs doctor --plugin-scripts`。确认检查通过后，用 `node start.mjs serve --plugin-scripts` 启动，在另一终端运行 `node start.mjs pair`，从该 Host 的同源网页进入「插件」。可以用模板或 Agent 创建草稿，在样例上预览，核对权限后安装。推荐列表使用固定索引，选择具体源码时才需要下载。个人 GitHub 同步默认关闭。
+要体验完整的本地草稿流程，下载 Apple 芯片 Mac 的 **Nightly 独立 Host**。使用签名的独立 Node 24.22.2 和 Darwin 27.3.0。在安装目录运行 `node start.mjs` 即可。Host 首次通过隔离检查后默认开启 TypeScript 创作。需要提前诊断时可运行 `node start.mjs doctor --plugin-scripts`。在另一终端运行 `node start.mjs pair`，从该 Host 的同源网页进入「插件」。可以用模板或 Agent 创建草稿，在样例上预览，核对权限后安装。推荐列表使用固定索引，选择具体源码时才需要下载。个人 GitHub 同步默认关闭。
 
-只有需要系统工具时，才按[启动器说明](../../../scripts/npm/host/README.zh-CN.md#apple-芯片上的本地插件构建)准备固定版本的 Bun 并追加 `--plugin-connectors=bun`。每个版本仍需本机操作员确认。普通启动、检查失败或停止后改用 `serve` 均不运行第三方脚本。保留原数据目录即可保留草稿。客户端标记和运行时环境变量不能为普通安装包增加脚本执行能力。
+只有需要系统工具时，才按[启动器说明](../../../scripts/npm/host/README.zh-CN.md#apple-芯片上的本地插件构建)准备固定版本的 Bun，并用 `serve --plugin-scripts --plugin-connectors=bun` 启动。每个版本仍需本机操作员确认。隔离检查失败时仍可使用内置功能。本次只想使用内置插件时，用 `serve --no-plugin-scripts` 启动。在同一配置目录正常重启后即可打开原草稿。客户端标记和运行时环境变量不能为普通安装包增加脚本执行能力。
 
 ## 本地使用与 GitHub 分发
 
@@ -60,7 +60,7 @@ pnpm plugins:host --out /absolute/path/to/private-host
 
 在干净的工作树中跳过快照命令即可只带索引。已有固定快照时会校验并随包放入，校验失败则停止构建。移动时保留整个目录，Host 配置另存。诊断、启动和可选的 Bun 离线安装见[启动说明](../../../scripts/npm/host/README.zh-CN.md#apple-芯片上的本地插件构建)。编译器、类型声明与 QuickJS/Wasm 来自锁定的本地依赖。包里不含 Bun 二进制、账号、已安装插件或授权。
 
-普通 `serve` 仅启用内置功能。使用 `--plugin-scripts` 时，开始监听只表示核心 Host 已就绪。需要立即检查可运行 `doctor --plugin-scripts`。正常启动把隔离检查推迟到首次需要私人运行时的请求。失败仍保留内置功能。即使 Bun 已就绪，每个受信版本仍须本机确认。私有构建在两份清单中都有标记，发行打包会拒绝该产物，包括复用预构建私有运行时的情形。这个目录未经分发签名和商店审核。
+本地构建和符合条件的 Nightly 独立包采用相同的默认行为，适用于 `serve` 和受管启动。受管 Host 以服务进程实际使用的 Node 为准，包管理器选择的版本可能与终端不同。Host 先开始监听，首次需要脚本运行时再执行隔离检查。需要立即检查可运行 `doctor --plugin-scripts`。失败仍保留内置功能。原有的 `serve --plugin-scripts` 命令继续有效。Bun、模型调用和 GitHub 写入动作需要显式开启相应连接器。个人同步由用户单独开启。即使 Bun 已就绪，每个受信版本仍须本机确认。私有构建在两份清单中都有标记，发行打包会拒绝该产物，包括复用预构建私有运行时的情形。这个目录未经分发签名和商店审核。
 
 ## 本地 Mac 应用
 

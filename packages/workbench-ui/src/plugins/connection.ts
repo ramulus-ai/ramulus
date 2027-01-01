@@ -8,6 +8,7 @@ import {
 } from "@ramulus/core";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useHostStore, useVisibleHostTree } from "../host.tsx";
+import { isVirtualFileRoot } from "../model/file-reference.ts";
 import { useTabHidden } from "../shell/context.ts";
 import { pluginPreview } from "./channel.ts";
 
@@ -28,9 +29,12 @@ export type PluginTarget = {
   sourceHost?: { hostId: string; dataEpoch: string } | undefined;
 };
 
-export function usePluginTarget(workspaceId: string | null) {
+export function usePluginTarget(address: string | null) {
   const host = useHostStore();
   const hidden = useTabHidden();
+  // A selection in the shared file viewer can belong to a private virtual root.
+  const workspace = useVisibleHostTree((state) => state.workspaces.find((item) => item.id === address));
+  const workspaceId = isVirtualFileRoot(address) || workspace?.role === "companion" ? null : address;
   const source = useVisibleHostTree(() => (workspaceId ? host.directory?.sourceForWorkspace(workspaceId) : undefined));
   const local = useVisibleHostTree((state) => (host.directory ? null : state.host));
   const connection = useVisibleHostTree((state) => (host.directory ? source?.connection : state.connection));
@@ -42,7 +46,7 @@ export function usePluginTarget(workspaceId: string | null) {
   const scriptLoader = !!info?.compatibility?.features.includes("plugin-script-loader-v1");
   const supported =
     pluginPreview && info?.compatibility?.features.includes("plugins-v1") && connection !== "unauthorized";
-  const workspaceName = useVisibleHostTree((state) => state.workspaces.find((item) => item.id === workspaceId)?.name);
+  const workspaceName = workspace?.name;
   const remoteName = source
     ? source.local
       ? undefined

@@ -83,7 +83,7 @@ test("Host targets include only matching native platforms, with Linux libc metad
   assert.equal(target({ platform: "darwin", arch: "ia32" }), null);
 });
 
-test("only private builds expose the operator's explicit Bun install and repair commands", () => {
+test("only script-capable builds expose the operator's explicit Bun install and repair commands", () => {
   const source = join(tmpdir(), "signed bun");
   for (const args of [[], ["--download"], [`--import=${source}`]]) {
     const argv = ["plugin-bun", ...args];
@@ -100,7 +100,7 @@ test("only private builds expose the operator's explicit Bun install and repair 
     assert.equal(parseCommand(["plugin-bun", ...args], {}, "0.0.1", true), null);
 });
 
-test("script trials target the Nightly Apple silicon standalone Host and require opt-in", () => {
+test("only the Apple silicon Nightly standalone target can ship the experimental loader", () => {
   const name = "@ramulus-ai/host-darwin-arm64";
   const version = "0.1.7-nightly.96";
   assert.equal(nightlyPluginTarget(version, name), true);
@@ -110,12 +110,43 @@ test("script trials target the Nightly Apple silicon standalone Host and require
     assert.equal(nightlyPluginTarget(version, `@ramulus-ai/host-${arch}`), false);
   const env = { RAMULUS_PLUGIN_SCRIPTS: "1", RAMULUS_DISTRIBUTION: "nightly" };
   assert.equal(parseCommand(["serve", "--plugin-scripts"], env, version), null);
-  assert.deepEqual(parseCommand([], env, version, true), { mode: "serve", port: "24317", rest: [] });
-  assert.deepEqual(parseCommand(["serve", "--plugin-scripts"], env, version, true), {
-    mode: "serve",
-    port: "24317",
-    rest: ["--plugin-scripts"],
-  });
+  assert.equal(parseCommand(["serve", "--no-plugin-scripts"], env, version), null);
+  assert.deepEqual(parseCommand([], env, version), { mode: "serve", port: "24317", rest: [] });
+});
+
+test("script-capable Hosts default to isolated authoring and allow a built-ins-only restart", () => {
+  for (const version of ["0.1.7-nightly.96", "0.0.1"]) {
+    for (const argv of [
+      [],
+      ["serve"],
+      ["--port", "15321"],
+      ["--port", "15321", "serve"],
+      ["serve", "--port", "15321"],
+    ]) {
+      const port = argv.includes("--port") ? "15321" : version === "0.0.1" ? "14317" : "24317";
+      assert.deepEqual(parseCommand(argv, {}, version, true), { mode: "serve", port, rest: ["--plugin-scripts"] });
+    }
+    const serve = ["serve", "--port", "15321"];
+    assert.deepEqual(
+      parseCommand([...serve, "--plugin-scripts"], {}, version, true),
+      parseCommand(serve, {}, version, true),
+    );
+    assert.deepEqual(parseCommand([...serve, "--no-plugin-scripts"], {}, version, true), {
+      mode: "serve",
+      port: "15321",
+      rest: [],
+    });
+    for (const flag of [
+      "--plugin-scripts",
+      "--no-plugin-scripts",
+      "--plugin-connectors=bun",
+      "--plugin-directory=/tmp",
+    ]) {
+      assert.equal(parseCommand([...serve, "--no-plugin-scripts", flag], {}, version, true), null);
+      assert.equal(parseCommand([...serve, flag, "--no-plugin-scripts"], {}, version, true), null);
+    }
+    assert.equal(parseCommand(["doctor", "--no-plugin-scripts"], {}, version, true), null);
+  }
 });
 
 test("only an explicit standalone plugin build accepts private launcher options", () => {
@@ -134,7 +165,6 @@ test("only an explicit standalone plugin build accepts private launcher options"
       assert.equal(parseCommand([...args, extra], {}, "0.0.1", true), null);
     assert.equal(parseCommand([mode, "--plugin-connectors=bun"], {}, "0.0.1", true), null);
   }
-  assert.deepEqual(parseCommand(["serve"], {}, "0.0.1", true), { mode: "serve", port: "14317", rest: [] });
   assert.deepEqual(parseCommand(["doctor"], {}, "0.0.1", true), {
     mode: "cli",
     port: "14317",
