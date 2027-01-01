@@ -1273,7 +1273,7 @@ function MessageQuote({
 
 /** Keep short pauses quiet. A new public message remounts this indicator,
  * while brief tool calls leave the dots and the last steady label in place. */
-function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
+const CompanionTypingBubble = memo(function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
   const t = useT();
   const [labelPhase, setLabelPhase] = useState<ReplyPhase | null>(null);
   useEffect(() => {
@@ -1295,7 +1295,7 @@ function CompanionTypingBubble({ phase }: { phase: ReplyPhase | null }) {
       {!label ? <span className="sr-only">{t("companion.typing.label")}</span> : null}
     </>
   );
-}
+});
 
 export interface CompanionStreamProps {
   hostId: string | null;
@@ -1721,11 +1721,31 @@ export const CompanionStream = memo(function CompanionStream({
     return Math.max(0, total - ch);
   }, [estimateCompanionRow, initialRect.height, items.length]);
 
+  const readingWindow = useRef<{ count: number; rows: number[] } | null>(null);
   // On first load or a send from history the offset still describes the old
   // viewport. Estimate one screen from the tail, then add overscan only once.
   const extractRange = useCallback<typeof defaultRangeExtractor>(
     (range) => {
-      if (!following) return defaultRangeExtractor(range);
+      if (!following) {
+        if (mobile) return defaultRangeExtractor(range);
+        // Mounting a row also invalidates styles in its siblings. Refill
+        // both buffers together, while at least half the overscan remains.
+        const previous = readingWindow.current;
+        const buffer = Math.floor(range.overscan / 2);
+        const first = previous?.rows[0];
+        const last = previous?.rows.at(-1);
+        if (
+          previous?.count === range.count &&
+          first !== undefined &&
+          last !== undefined &&
+          first <= Math.max(0, range.startIndex - buffer) &&
+          last >= Math.min(range.count - 1, range.endIndex + buffer)
+        )
+          return previous.rows;
+        const rows = defaultRangeExtractor(range);
+        readingWindow.current = { count: range.count, rows };
+        return rows;
+      }
       const endIndex = range.count - 1;
       if (range.endIndex === endIndex && (!mobile || viewportHeight.current)) return defaultRangeExtractor(range);
       let startIndex = endIndex;
@@ -1792,7 +1812,7 @@ export const CompanionStream = memo(function CompanionStream({
 
   virtualizer.shouldAdjustScrollPositionOnItemSizeChange = (item, _delta, instance) => {
     const scroller = scrollRef.current;
-    if (!scroller || tabHidden || scroller.clientHeight <= 0 || atBottomRef.current) return false;
+    if (!scroller || tabHidden || atBottomRef.current || scroller.clientHeight <= 0) return false;
     const scrollOffset = instance.scrollOffset ?? 0;
     const isFirstMeasure = !measuredKeysRef.current.keys.has(item.key);
     measuredKeysRef.current.keys.add(item.key);
@@ -2002,7 +2022,16 @@ export const CompanionStream = memo(function CompanionStream({
       message.messageId === prev?.message?.messageId &&
       pending === prev.pending &&
       typing === prev.typing;
-    if (observing && !(sameTail && resizeReady.current)) pinCommittedTail(growth);
+    // Matching the outbox with its receipt keeps the bubble in flow. The
+    // observer pins any real height change before paint, including rewraps.
+    // Still pin synchronously for a newly visible typing indicator.
+    const receipt =
+      prev?.pending &&
+      message?.role === "user" &&
+      message.clientCommandId === prev.pending &&
+      pending === undefined &&
+      (typing === undefined) === (prev.typing === undefined);
+    if (observing && !(resizeReady.current && (sameTail || receipt))) pinCommittedTail(growth);
     // The new local bubble owns the send. A receipt replaces it at rest.
     if ((growth === "outbox" || growth === "reply") && following && !tabHidden && !hasNewer && canAnimateStage()) {
       if (growth === "outbox") {
@@ -2324,9 +2353,9 @@ export const CompanionStream = memo(function CompanionStream({
     syncScrollEdges(el);
 
     // Debounce localStorage scroll anchor writes so scrolling never blocks frames on synchronous I/O.
-    const vList = virtualizer.getVirtualItems();
-    const midVirtual = vList[Math.floor(vList.length / 2)];
-    const midItem = midVirtual ? itemsRef.current[midVirtual.index] : null;
+    // The mounted buffers can be asymmetric. Save the visible midpoint.
+    const visible = nearBottom ? null : virtualizer.calculateRange();
+    const midItem = visible ? itemsRef.current[Math.floor((visible.startIndex + visible.endIndex) / 2)] : null;
     const anchorSeq = midItem?.kind === "message" ? midItem.message.seq : null;
     pendingScrollAnchorRef.current = {
       companionId: companion.companionId,
