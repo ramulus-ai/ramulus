@@ -2,6 +2,7 @@
 // reused by both MediaPreview (workspace file preview) and ImageLightbox (message stream).
 import {
   type CSSProperties,
+  type ReactNode,
   type MouseEvent as RMouseEvent,
   type PointerEvent as RPointerEvent,
   useCallback,
@@ -142,6 +143,7 @@ export function ImageStage({
   onLongPress,
   onContextMenu,
   onLongPressHaptic,
+  overlay,
 }: {
   src: string;
   fallbackSrc?: string | null | undefined;
@@ -177,6 +179,7 @@ export function ImageStage({
   onLongPress?: ((event: { x: number; y: number; target: EventTarget | null }) => void) | undefined;
   onContextMenu?: ((event: { x: number; y: number; target: EventTarget | null }) => void) | undefined;
   onLongPressHaptic?: (() => void) | undefined;
+  overlay?: ReactNode;
 }) {
   const slideKey = imageKey ?? alt;
   const activeSrc = src || fallbackSrc || "";
@@ -1190,6 +1193,7 @@ export function ImageStage({
                   onError?.();
                 }}
               />
+              {fitted && overlay}
             </div>
           </div>
         ) : null}
