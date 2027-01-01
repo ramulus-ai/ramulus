@@ -1,4 +1,3 @@
-import type { Agent } from "@ramulus/core";
 import { memo, type ReactNode, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { getActiveCssZoom } from "../shell/context.ts";
@@ -9,13 +8,13 @@ const WINDOW_THRESHOLD = 48;
 const OVERSCAN = 6;
 const INITIAL_ROWS = 24;
 
-interface ListProps {
-  agents: readonly Agent[];
-  layout: (agent: Agent) => string | null;
+interface ListProps<T> {
+  agents: readonly T[];
+  layout: (agent: T) => string | null;
   selected: string | undefined;
   dragging: string | undefined;
   renderRow: (
-    agent: Agent,
+    agent: T,
     index: number,
     placement: { rowKey: string | number; position?: number; total?: number },
   ) => ReactNode;
@@ -60,25 +59,26 @@ function scrollWindows(this: HTMLElement) {
 
 // The parent replaces renderRow on data changes. While only the window moves,
 // retained siblings need neither branch traversal nor fresh action handlers.
-const RowSlot = memo(function RowSlot({
+function Slot<T>({
   agent,
   index,
   rowKey,
   total,
   renderRow,
-}: Pick<ListProps, "renderRow"> & {
-  agent: Agent;
+}: Pick<ListProps<T>, "renderRow"> & {
+  agent: T;
   index: number;
   rowKey: string | number;
   total: number | undefined;
 }) {
   return renderRow(agent, index, total === undefined ? { rowKey } : { rowKey, position: index + 1, total });
-});
+}
+const RowSlot = memo(Slot) as typeof Slot;
 
 // The first and last siblings stay real tree items (filter entry, Home and End).
 // Each uniform line layout needs one live sample. A branch with its own animated
 // contents is its own sample and is never replaced by a spacer.
-function describe(agents: readonly Agent[], layout: ListProps["layout"]) {
+function describe<T extends { id: string }>(agents: readonly T[], layout: ListProps<T>["layout"]) {
   const order = agents.map((agent) => agent.id).join("|");
   const samples = new Map<string, string>();
   const indices = new Map<string, number>();
@@ -102,7 +102,7 @@ function indexAt(offsets: readonly number[], y: number) {
   return low;
 }
 
-export function SidebarAgentList(props: ListProps) {
+export function SidebarAgentList<T extends { id: string }>(props: ListProps<T>) {
   const { agents, layout, selected, dragging, renderRow } = props;
   const enabled = agents.length > WINDOW_THRESHOLD && typeof ResizeObserver !== "undefined";
   const list = useRef<FlipList>(null);
@@ -251,7 +251,7 @@ export function SidebarAgentList(props: ListProps) {
     };
   }, [samples]);
 
-  const row = (agent: Agent, index: number) => {
+  const row = (agent: T, index: number) => {
     const key = range.slots.get(agent.id) ?? `id:${agent.id}`;
     return (
       <RowSlot

@@ -1,14 +1,14 @@
 import { observeElementRect, type Virtualizer } from "@tanstack/react-virtual";
 import { type CSSProperties, type ReactNode, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { useT } from "../../i18n.tsx";
-import { Icon } from "../../icons.tsx";
+import { FileIcon, Icon } from "../../icons.tsx";
 import { copyClientText, saveClientFile } from "../../platform-io.ts";
 import { ShellContext, TabVisibilityContext, useTabHidden } from "../../shell/context.ts";
 import { triggerHaptic } from "../../shell/environment.ts";
 import { beginShellResize } from "../../shell/resize-phase.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { useHoldRepeat } from "../../ui/use-hold-repeat.ts";
-import { PreviewHeaderScope } from "./header-slot.tsx";
+import { PreviewHeaderScope, type usePreviewHeaderHost } from "./header-slot.tsx";
 
 const DEFAULT_COPY_DONE_MS = 1500;
 
@@ -82,6 +82,52 @@ export function CopyActionButton({
         <Icon name="check" cls={iconCls} />
       </span>
     </button>
+  );
+}
+
+// Keep the filename, viewer portals and actions in the same row for every
+// file source. Only the caller can supply workspace or write controls.
+export function FilePreviewHeader({
+  header,
+  name,
+  dir,
+  title,
+  resetKey,
+  leading,
+  badge,
+  embedded,
+  hidePath,
+  children,
+}: {
+  header: ReturnType<typeof usePreviewHeaderHost>;
+  name: string;
+  dir: string;
+  title: string;
+  resetKey: string;
+  leading?: ReactNode;
+  badge?: ReactNode;
+  embedded?: boolean;
+  hidePath?: boolean | undefined;
+  children: ReactNode;
+}) {
+  return (
+    <div className={`fv-head${embedded ? " is-embedded" : ""}`}>
+      {leading}
+      {!hidePath && (
+        <>
+          <span className="fv-icon" aria-hidden="true">
+            <FileIcon name={name} />
+          </span>
+          {badge}
+          <span className="fv-path" title={title}>
+            {dir && <span className="fv-dir">{dir}</span>}
+            <FileNameCopyButton name={name} resetKey={resetKey} />
+          </span>
+        </>
+      )}
+      <div className="fv-slot" ref={header.slotRef} />
+      {children}
+    </div>
   );
 }
 

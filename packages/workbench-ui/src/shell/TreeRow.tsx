@@ -228,7 +228,7 @@ export const TreeRow = memo(function TreeRow(p: TreeRowProps) {
   const label = (
     <span className="lbl">
       <span className="t">
-        <ReferenceText text={p.displayTitle ?? p.title} />
+        <ReferenceText text={p.displayTitle ?? p.title} inert={p.node?.startsWith("team:")} />
       </span>
       {count}
       {p.sub ? <span className="s">{p.sub}</span> : null}

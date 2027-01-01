@@ -78,7 +78,8 @@ import { usePendingForks } from "./model/pending-forks.ts";
 import { promoteIdInOrder } from "./model/sidebar-order.ts";
 import { displayTerminalTitle, getTerminalRuntime, notifyTerminalRestart } from "./model/terminal.ts";
 import { browserLocation } from "./model/web-links.ts";
-import { newTeamTab } from "./teams/sessions.ts";
+import { isTeamConversation } from "./teams/keys.ts";
+import { canStartThread, newTeamTab, type TeamSource, teamHostMenu } from "./teams/sessions.ts";
 
 // Per-entity in-flight guards prevent duplicate menu/shortcut mutations on high-RTT remote links.
 const inFlightAgentStop = new Set<string>();
@@ -111,15 +112,29 @@ export function currentWs(api: ShellApi, paneId?: string): string | null {
   return work.find((w) => w.primary)?.id ?? work[0]?.id ?? usable[0]?.id ?? s.workspaces[0]?.id ?? null;
 }
 
+export function openBesideMenuItem(api: ShellApi, key: string, paneId?: string): MenuItem | null {
+  const split = currentStageSplitCapability(undefined, api);
+  if (split.mode === "single") return null;
+  return {
+    label: api.t(split.allowRow ? "agent.openBeside" : "shell.openBelow"),
+    icon: split.allowRow ? "splitR" : "splitD",
+    run: () => api.openTab(key, { dest: "workbench", beside: { ...(paneId ? { paneId } : {}), force: true } }),
+  };
+}
+
 /** Opening a session from a list starts at the latest reply. Tab focus keeps the reader's place. */
 export function openListedTab(api: ShellApi, key: string, options?: { paneId?: string; forceWorkspace?: boolean }) {
   const enter =
-    key.startsWith("agent:") &&
+    (key.startsWith("agent:") || isTeamConversation(key)) &&
     (api.activeKey() !== key || (getShellFormTier(api) === "mobile" && api.ui.getState().mobileView === "hub"));
   api.openTab(key, { dest: "workbench", ...options });
   // openTab resolves workspace and split routing synchronously. Only the
   // destination pane should consume this request if both show the same chat.
-  if (enter) requestConversationJump({ agentId: key.slice(6), latestInPane: api.group().focus });
+  if (enter)
+    requestConversationJump({
+      agentId: key.startsWith("agent:") ? key.slice(6) : key,
+      latestInPane: api.group().focus,
+    });
 }
 
 /**
@@ -1216,17 +1231,37 @@ function bringToCompanionMenuItems(
 
 export function agentMenuItems(
   api: ShellApi,
-  a: Agent,
+  a: Agent | { id: string; source: TeamSource },
   from?: { paneId?: string; surface?: AgentMenuSurface },
 ): MenuItem[] {
   const t = api.t;
   const surface = from?.surface ?? "sidebar";
   const isSidebar = surface === "sidebar";
+  const key = "source" in a ? a.id : agentKey(a.id);
+  const openBesideItem = surface === "topbar" || surface === "tab" ? null : openBesideMenuItem(api, key, from?.paneId);
+  const navigation = openBesideItem ? [openBesideItem] : [];
+  // Resolve the source before reading personal state, even when a shared ID
+  // happens to match an Agent or workspace on this device.
+  if ("source" in a) {
+    const items: MenuItem[] = [
+      { label: t("hover.openSession"), icon: "agent", run: () => openListedTab(api, key) },
+      ...navigation,
+    ];
+    if (canStartThread(a.source, key)) {
+      items.push({
+        label: t("wb.view.start"),
+        icon: "plus",
+        run: () => {
+          newTeamTab(api, key, from?.paneId);
+        },
+      });
+    }
+    return [...items, ...teamHostMenu(api, a.source)];
+  }
   const hostState = api.host.getState();
   const exec = hostState.executors.find((e) => e.id === a.executor);
   const archiveWhy = archiveBlockReason(t, a, hostState);
   const archiveWillStop = !a.archived && agentArchiveHasActiveWork(a, hostState);
-  const splitCap = currentStageSplitCapability(undefined, api);
   const isSubagent = Boolean(a.nativeSubagent);
   const parentId = resolveParentAgentId(a, hostState.assignments);
   const ws = hostState.workspaces.find((w) => w.id === a.workspaceId);
@@ -1239,19 +1274,6 @@ export function agentMenuItems(
         run: () => triggerSwitchAgentForConversation(api, a),
       }
     : null;
-
-  const openBesideItem: MenuItem | null =
-    surface !== "topbar" && surface !== "tab" && splitCap.mode !== "single"
-      ? {
-          label: splitCap.allowRow ? t("agent.openBeside") : t("shell.openBelow"),
-          icon: splitCap.allowRow ? "splitR" : "splitD",
-          run: () =>
-            api.openTab(agentKey(a.id), {
-              dest: "workbench",
-              beside: { ...(from?.paneId ? { paneId: from.paneId } : {}), force: true },
-            }),
-        }
-      : null;
 
   const parentItem: MenuItem | null = parentId
     ? {
@@ -1476,7 +1498,7 @@ export function agentMenuItems(
       : [];
 
   return [
-    ...(openBesideItem ? [openBesideItem] : []),
+    ...navigation,
     ...(api.platform.desktop?.windows && isSidebar
       ? [{ label: t("window.open"), run: () => moveView(api, { key: agentKey(a.id), ws: a.workspaceId, copy: true }) }]
       : []),

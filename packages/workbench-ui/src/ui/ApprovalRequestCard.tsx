@@ -1,14 +1,14 @@
 // Unified inline permission approval card shared by Workbench Agent threads and Companion streams.
 // Surfaces risk tier with concentric icon tile, plain-language impact guidance, inspectable command/file/cwd
 // metadata, non-redundant Disclosure technical details, and clear approve/deny/scope actions.
-import { type ApprovalRiskTier, redactApprovalText } from "@ramulus/core";
+import { type ApprovalActionKind, type ApprovalRiskTier, redactApprovalText } from "@ramulus/core";
 import type { MessageKey } from "@ramulus/i18n";
 import { useEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon, type IconName, InlineFileIcon } from "../icons.tsx";
 import { useShell } from "../shell/context.ts";
 import { writeClipboardText } from "../workbench/actions.tsx";
-import { isRedundantTechnicalDetail } from "../workbench/model/approval-guidance.ts";
+import { approvalGuidanceKey, isRedundantTechnicalDetail } from "../workbench/model/approval-guidance.ts";
 import { Disclosure } from "./Disclosure.tsx";
 import type { MenuItem } from "./overlays.tsx";
 
@@ -33,6 +33,7 @@ export interface ApprovalActionOption {
 
 export interface ApprovalRequestCardProps {
   riskTier: ApprovalRiskTier;
+  actionKind: ApprovalActionKind;
   summary: string;
   reason?: string | null | undefined;
   when?: string | null | undefined;
@@ -41,8 +42,6 @@ export interface ApprovalRequestCardProps {
   cwd?: string | null | undefined;
   technicalDetail?: string | null | undefined;
   technicalDefaultOpen?: boolean | undefined;
-  /** Plain-language risk & impact guidance explaining what approving or denying will do. */
-  guide?: string | null | undefined;
   /** Optional secondary quiet footnote when extra provenance is needed. */
   note?: string | null | undefined;
   /** Inline guidance shown when actions are disabled (e.g. offline or read-only Host). */
@@ -106,6 +105,7 @@ function InlineCopyButton({
 
 export function ApprovalRequestCard({
   riskTier,
+  actionKind,
   summary,
   reason,
   when,
@@ -114,7 +114,6 @@ export function ApprovalRequestCard({
   cwd,
   technicalDetail: originalDetail,
   technicalDefaultOpen,
-  guide,
   note,
   disabledReason,
   pendingCount,
@@ -133,7 +132,10 @@ export function ApprovalRequestCard({
   const api = useShell();
   const command = originalCommand && redactApprovalText(originalCommand);
   const technicalDetail = originalDetail && redactApprovalText(originalDetail);
-  const riskLabel = t(`approval.risk.${riskTier}` as MessageKey);
+  // Unclassified requests carry a conservative write tier without establishing a file edit.
+  const unclassified = actionKind === "other" && riskTier === "write";
+  const riskLabel = unclassified ? t("approval.waitingDecision") : t(`approval.risk.${riskTier}` as MessageKey);
+  const guide = unclassified ? null : t(approvalGuidanceKey(riskTier));
   const hasStructuredMeta = Boolean(command || targetPaths.length > 0 || cwd);
   const showTechnicalDetail = Boolean(
     technicalDetail && (technicalDefaultOpen || !isRedundantTechnicalDetail(technicalDetail, { command, summary })),
@@ -144,14 +146,14 @@ export function ApprovalRequestCard({
     <>
       <div className="approval-head">
         <span className="approval-ic" data-risk={riskTier} aria-hidden="true">
-          <Icon name={APPROVAL_RISK_ICON[riskTier]} cls="sm" />
+          <Icon name={unclassified ? "shield" : APPROVAL_RISK_ICON[riskTier]} cls="sm" />
         </span>
         <div className="approval-copy">
           <div className="approval-eyebrow">
             <span className="approval-risk-badge" data-risk={riskTier}>
               <span>{riskLabel}</span>
             </span>
-            {!compact ? (
+            {!compact && !unclassified ? (
               <span className="approval-wait-pill">
                 <span className="approval-wait-dot" aria-hidden="true" />
                 <span>{t("approval.waitingDecision")}</span>

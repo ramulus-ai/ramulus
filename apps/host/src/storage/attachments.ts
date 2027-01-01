@@ -588,7 +588,7 @@ export class AttachmentStore {
   }
 
   /** Non-blocking file-I/O attachment creation for HTTP upload handlers so multi-MB writes never stall the Host event loop. */
-  async createAsync(workspaceId: string, input: CreateAttachmentInput): Promise<AttachmentRef> {
+  async createAsync(workspaceId: string, input: CreateAttachmentInput, authorize?: () => void): Promise<AttachmentRef> {
     const prepared = this.prepareAttachment(input);
     const writeBlobIfMissing = async (dir: string, targetPath: string, bytes: Buffer): Promise<void> => {
       await mkdir(dir, { recursive: true, mode: 0o700 });
@@ -606,6 +606,7 @@ export class AttachmentStore {
       writes.push(writeBlobIfMissing(prepared.thumb.dir, prepared.thumb.path, prepared.thumb.bytes));
     }
     await Promise.all(writes);
+    authorize?.();
     return this.commitAttachmentRow(workspaceId, input, prepared);
   }
 

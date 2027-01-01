@@ -2,6 +2,7 @@ import type { ConversationState } from "@ramulus/client";
 import {
   type KeyboardEvent,
   memo,
+  type ReactNode,
   type RefObject,
   useCallback,
   useEffect,
@@ -15,9 +16,9 @@ import { useT } from "../i18n.tsx";
 import { reobserveOnTabMove, useShell } from "../shell/context.ts";
 import { usePresence } from "../ui/use-presence.ts";
 import type { Entry } from "./model/entries.ts";
-import { readTurnBookmarks } from "./model/turn-navigation.ts";
+import { readTurnBookmarks, turnPreview } from "./model/turn-navigation.ts";
 import { TurnHandle, TurnScrubber } from "./TouchTurnNavigation.tsx";
-import { TurnPreviewCard } from "./TurnPreview.tsx";
+import { TurnPreviewCard, TurnPreviewContent } from "./TurnPreview.tsx";
 
 const STEP = 8;
 const VISIBLE = 21;
@@ -31,7 +32,7 @@ function spread(distance: number) {
 }
 
 interface TurnNavigatorProps {
-  agentId: string;
+  agentId?: string | undefined;
   scope: string;
   conversation: ConversationState;
   viewportRef: RefObject<HTMLElement | null>;
@@ -43,13 +44,91 @@ interface TurnNavigatorProps {
   onJump: (index: number) => void;
 }
 
-export const TurnNavigator = memo(function TurnNavigator(props: TurnNavigatorProps) {
+export const TurnNavigator = memo(function TurnNavigator({
+  agentId,
+  scope,
+  conversation,
+  entries,
+  ...props
+}: TurnNavigatorProps) {
+  const byIndex = useMemo(() => new Map(conversation.turns.map((turn) => [turn.index, turn])), [conversation.turns]);
+  // Build only on the first scroll through this snapshot. Moving between
+  // several rows of the same turn does not render the rail or the transcript.
+  const selectTurn = useMemo(() => {
+    let positions: Map<string, string> | undefined;
+    const indexes = new Map(conversation.turns.map((turn) => [turn.id, turn.index]));
+    return (id: string | null) => {
+      if (!id) return;
+      if (!positions) {
+        positions = new Map();
+        for (const item of conversation.items) positions.set(item.id, item.turnId);
+        for (const entry of entries ?? []) {
+          if ("turn" in entry) positions.set(entry.id, entry.turn.id);
+          else if ("turnId" in entry) positions.set(entry.id, entry.turnId);
+        }
+      }
+      return indexes.get(positions.get(id) ?? "");
+    };
+  }, [conversation.items, conversation.turns, entries]);
+  return (
+    <TurnRail
+      {...props}
+      turns={conversation.turns}
+      selectTurn={selectTurn}
+      hasNewer={!!conversation.hasNewer}
+      storageKey={agentId ? `ramulus.turn-bookmarks.v1:${scope}` : undefined}
+      renderPreview={(preview) => {
+        const turn = byIndex.get(preview.index);
+        if (!agentId)
+          return (
+            turn && (
+              <TurnPreviewContent
+                key={turn.id}
+                {...preview}
+                live={turn.status === "running"}
+                preview={turnPreview(turn, conversation.items)}
+              />
+            )
+          );
+        return (
+          <TurnPreviewCard
+            key={preview.index}
+            {...preview}
+            agentId={agentId}
+            scope={scope}
+            turn={turn}
+            items={conversation.items}
+            live={props.live}
+          />
+        );
+      }}
+    />
+  );
+});
+
+interface TurnRailProps
+  extends Pick<TurnNavigatorProps, "viewportRef" | "hidden" | "reading" | "live" | "onJump" | "scrollingEntry"> {
+  turns: readonly { index: number; id: string }[];
+  selectTurn: (id: string | null) => number | undefined;
+  hasNewer?: boolean;
+  storageKey?: string | undefined;
+  renderPreview: (props: {
+    index: number;
+    bookmark: string | undefined;
+    open: boolean;
+    hovering: boolean;
+    onBookmark: (id: string) => void;
+    onJump: () => void;
+  }) => ReactNode;
+}
+
+export function TurnRail(props: TurnRailProps) {
   // The scoped reader outlives its controls. Hiding a tab, searching, or rotating
   // into phone layout should dismiss a preview without losing the known tail.
-  const { conversation, hidden, viewportRef } = props;
-  const newest = conversation.turns.at(-1)?.index ?? 0;
+  const { turns, hasNewer, hidden, viewportRef } = props;
+  const newest = turns.at(-1)?.index ?? 0;
   const [extent, setExtent] = useState(newest);
-  const count = conversation.hasNewer ? Math.max(extent, newest) : newest;
+  const count = hasNewer ? Math.max(extent, newest) : newest;
   if (extent !== count) setExtent(count);
   const eligible = !hidden && count >= 2;
   const [compact, setCompact] = useState(false);
@@ -70,57 +149,40 @@ export const TurnNavigator = memo(function TurnNavigator(props: TurnNavigatorPro
   }, [eligible, viewportRef]);
   if (!eligible || compact) return null;
   return <TurnControls {...props} extent={count} />;
-});
+}
 
 function TurnControls({
-  agentId,
-  scope,
-  conversation,
+  turns,
+  hasNewer,
+  storageKey,
+  renderPreview,
   extent,
   reading,
   scrollingEntry,
-  entries,
+  selectTurn,
   live,
   onJump,
-}: TurnNavigatorProps & { extent: number }) {
+}: TurnRailProps & { extent: number }) {
   const t = useT();
   const { overlays } = useShell();
   const root = useRef<HTMLElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const handle = useRef<HTMLButtonElement>(null);
-  const storageKey = `ramulus.turn-bookmarks.v1:${scope}`;
-  const [marks, setMarks] = useState(() => readTurnBookmarks(storageKey));
-  const turns = useMemo(() => new Map(conversation.turns.map((turn) => [turn.index, turn])), [conversation.turns]);
-  // Build only on the first scroll through this snapshot. Moving between
-  // several rows of the same turn does not render the rail or the transcript.
-  const selectTurn = useMemo(() => {
-    let positions: Map<string, string> | undefined;
-    const indexes = new Map(conversation.turns.map((turn) => [turn.id, turn.index]));
-    return (id: string | null) => {
-      if (!id) return;
-      if (!positions) {
-        positions = new Map();
-        for (const item of conversation.items) positions.set(item.id, item.turnId);
-        for (const entry of entries ?? []) {
-          if ("turn" in entry) positions.set(entry.id, entry.turn.id);
-          else if ("turnId" in entry) positions.set(entry.id, entry.turnId);
-        }
-      }
-      return indexes.get(positions.get(id) ?? "");
-    };
-  }, [conversation.items, conversation.turns, entries]);
+
+  const [marks, setMarks] = useState(() => (storageKey ? readTurnBookmarks(storageKey) : new Map<number, string>()));
+  const ids = useMemo(() => new Map(turns.map((turn) => [turn.index, turn.id])), [turns]);
   const scrolling = useStore(scrollingEntry ?? idle, selectTurn);
   const bookmarks = useMemo(
-    () => new Map([...marks].filter(([index, id]) => !turns.has(index) || turns.get(index)?.id === id)),
-    [marks, turns],
+    () => new Map([...marks].filter(([index, id]) => !ids.has(index) || ids.get(index) === id)),
+    [marks, ids],
   );
-  const newest = conversation.turns.at(-1)?.index ?? 0;
+  const newest = turns.at(-1)?.index ?? 0;
   const lastBookmark = useMemo(() => {
     let last = 0;
     for (const index of bookmarks.keys()) last = Math.max(last, index);
     return last;
   }, [bookmarks]);
-  const count = conversation.hasNewer ? Math.max(extent, lastBookmark) : newest;
+  const count = hasNewer ? Math.max(extent, lastBookmark) : newest;
   const current = Math.min(count, scrolling ?? reading ?? newest);
   const [preview, setPreview] = useState<{ index: number; open: boolean; source: "pointer" | "keyboard" | "touch" }>({
     index: current,
@@ -137,6 +199,7 @@ function TurnControls({
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   useEffect(() => {
+    if (!storageKey) return () => clearTimeout(leaveTimer.current);
     const sync = (e: StorageEvent) => {
       if (e.key === storageKey || e.key === null) setMarks(readTurnBookmarks(storageKey));
     };
@@ -148,12 +211,14 @@ function TurnControls({
   }, [storageKey]);
 
   const toggle = (id: string) => {
-    const next = readTurnBookmarks(storageKey);
+    const next = storageKey ? readTurnBookmarks(storageKey) : new Map(marks);
     if (next.get(selected) === id) next.delete(selected);
     else next.set(selected, id);
     try {
-      if (next.size) localStorage.setItem(storageKey, JSON.stringify([...next]));
-      else localStorage.removeItem(storageKey);
+      if (storageKey) {
+        if (next.size) localStorage.setItem(storageKey, JSON.stringify([...next]));
+        else localStorage.removeItem(storageKey);
+      }
       setMarks(next);
     } catch {
       overlays.toast(t("thread.bookmarkError"), { kind: "err" });
@@ -165,7 +230,7 @@ function TurnControls({
     setPreview((prev) => (prev.open ? { ...prev, open: false } : prev));
   }, []);
   const jump = (index: number) => {
-    if (!live && !turns.has(index)) return;
+    if (!live && !ids.has(index)) return;
     close();
     onJump(index);
   };
@@ -289,7 +354,7 @@ function TurnControls({
         tabIndex={index === active ? 0 : -1}
         aria-current={index === current ? "location" : undefined}
         aria-label={saved ? `${line} · ${t("thread.bookmarked")}` : line}
-        aria-disabled={!live && !turns.has(index)}
+        aria-disabled={!live && !ids.has(index)}
         onPointerDown={(e) => e.preventDefault()}
         onPointerMove={(e) => {
           if (e.pointerType !== "touch" && !e.buttons) previewPointer(index);
@@ -361,20 +426,14 @@ function TurnControls({
           inert={!open}
         >
           <div className="turn-preview">
-            <TurnPreviewCard
-              key={selected}
-              index={selected}
-              agentId={agentId}
-              turn={turns.get(selected)}
-              items={conversation.items}
-              scope={scope}
-              bookmark={bookmarks.get(selected)}
-              live={live}
-              open={open}
-              hovering={source === "pointer"}
-              onBookmark={toggle}
-              onJump={() => jump(selected)}
-            />
+            {renderPreview({
+              index: selected,
+              bookmark: bookmarks.get(selected),
+              open,
+              hovering: source === "pointer",
+              onBookmark: toggle,
+              onJump: () => jump(selected),
+            })}
             {touch && <TurnScrubber index={selected} count={count} bookmarks={bookmarks} onPreview={previewTouch} />}
           </div>
         </div>

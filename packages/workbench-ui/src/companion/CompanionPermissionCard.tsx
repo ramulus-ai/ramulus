@@ -13,7 +13,7 @@ import { useShell } from "../shell/context.ts";
 import { triggerHaptic } from "../shell/environment.ts";
 import { type ApprovalActionOption, ApprovalRequestCard } from "../ui/ApprovalRequestCard.tsx";
 import { writeClipboardText } from "../workbench/actions.tsx";
-import { approvalGuidanceKey, approvalReason, approvalSummary } from "../workbench/model/approval-guidance.ts";
+import { approvalReason, approvalSummary } from "../workbench/model/approval-guidance.ts";
 import { companionActionError } from "./companion-failure.ts";
 
 export interface CompanionPermissionCardProps {
@@ -131,7 +131,7 @@ export function CompanionPermissionCard({ permission, compact = false, onAnswer 
       riskTier={riskTier}
       summary={summaryText}
       reason={approvalReason(permission.detail, command)}
-      guide={t(approvalGuidanceKey(riskTier))}
+      actionKind={risk.actionKind}
       command={command}
       targetPaths={risk.targetPaths}
       cwd={risk.cwd}

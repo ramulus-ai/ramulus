@@ -13,9 +13,6 @@ export const TeamTab = deferredSurface(
   () => import("./teams/TeamTab.tsx").then((m) => ({ default: m.TeamTab })),
   createElement(SurfacePending, { labelKey: "team.loading" }),
 );
-export const TeamInspector = deferredSurface(() =>
-  import("./teams/TeamFiles.tsx").then((m) => ({ default: m.TeamInspector })),
-);
 export const FileView = deferredSurface(
   () => import("./FileView.tsx").then((m) => ({ default: m.FileView })),
   createElement(SurfacePending, { labelKey: "file.loading" }),

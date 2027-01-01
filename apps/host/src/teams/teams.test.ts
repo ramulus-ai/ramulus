@@ -1,6 +1,17 @@
-import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { linkSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { createServer, type Server } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,6 +25,7 @@ import { createHost } from "../host.ts";
 import { createApp } from "../server.ts";
 import { teamService } from "../team-service/service.ts";
 import type { TeamRunner } from "./runner.ts";
+import { stageRunnerAttachments } from "./runner-attachments.ts";
 
 const clean: (() => unknown)[] = [];
 afterEach(async () => {
@@ -305,6 +317,114 @@ it("keeps both Hosts, team devices and local operator authority separate", async
   expect((await connected.files(b.workspaceId, "replacement")).text).toBe("private");
 }, 20000);
 
+it("indexes unexpanded shared directories and scopes Git status and patch reads to the grant", async () => {
+  const s = await directory();
+  const a = await setup(s);
+  const c = s.member.connect(await a.grant(s.member.memberId, "read"));
+  const root = join(a.dir, "Shared");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root });
+  git("init", "-b", "main");
+  mkdirSync(join(root, "docs"));
+  writeFileSync(join(root, "docs", "guide.md"), "old\n");
+  git("add", "docs");
+  git("-c", "user.name=Demo", "-c", "user.email=demo@example.invalid", "commit", "-m", "seed");
+  writeFileSync(join(root, "docs", "guide.md"), "new\n");
+  writeFileSync(join(root, "credentials.json"), "hidden");
+  writeFileSync(join(root, ".env"), "secret");
+  symlinkSync(join(root, "docs"), join(root, "alias"));
+  linkSync(join(root, ".env"), join(root, "copy"));
+  expect((await c.snapshot()).capabilities).toEqual({ tree: true, changes: true, gitDiff: false });
+  expect(await c.workspaceFiles(a.workspaceId)).toEqual({
+    limited: false,
+    files: [{ name: "guide.md", path: "docs/guide.md", kind: "file", size: null }],
+  });
+  expect(await c.workspaceChanges(a.workspaceId)).toMatchObject({
+    branch: "main",
+    files: [{ path: "docs/guide.md", status: "M" }],
+  });
+  await expect(c.workspaceDiff(a.workspaceId, "docs/guide.md", "unstaged")).rejects.toMatchObject({ status: 403 });
+  const status = await a.api.status();
+  const privateId = status.workspaceOptions.find((w) => w.name === "Private")!.id;
+  await expect(c.workspaceFiles(privateId)).rejects.toMatchObject({ status: 404 });
+  await expect(c.workspaceChanges(privateId)).rejects.toMatchObject({ status: 404 });
+  await a.api.update({
+    enabled: true,
+    revision: status.revision,
+    registration: status.registration,
+    workspaceIds: [a.workspaceId],
+    ceiling: "read",
+    gitDiff: true,
+  });
+  const fresh = s.member.connect(await s.team());
+  expect((await fresh.snapshot()).capabilities?.gitDiff).toBe(true);
+  expect((await fresh.workspaceDiff(a.workspaceId, "docs/guide.md", "unstaged")).patch).toContain("-old\n+new");
+  for (const path of ["docs", "alias/guide.md", "../Private/file", ".env", "copy", "credentials.json"])
+    await expect(fresh.workspaceDiff(a.workspaceId, path, "unstaged")).rejects.toMatchObject({ status: 404 });
+  await a.grant(s.member.memberId, "none");
+  await expect(fresh.workspaceFiles(a.workspaceId)).rejects.toMatchObject({ status: 403 });
+}, 20000);
+
+it("validates the runner catalog, retains individual queued choices and projects only child lifecycle", async () => {
+  const s = await directory();
+  const pending: ((e: AgentEvent | null) => void)[] = [];
+  const starts: Parameters<TeamRunner["start"]>[0][] = [];
+  const runtime = {
+    executor: "codex",
+    model: "standard",
+    models: [{ id: "standard" }, { id: "large", efforts: ["high"] }],
+  };
+  const a = await setup(s, {
+    ready: () => true,
+    describe: async () => runtime,
+    start(turn, emit) {
+      pending.push(emit);
+      starts.push(turn);
+      return { stop: vi.fn(), answer: vi.fn() };
+    },
+  });
+  const c = s.member.connect(await a.grant(s.member.memberId, "collaborate"));
+  expect((await c.snapshot()).runtime).toEqual(runtime);
+  const create = { type: "agent.create", workspaceId: a.workspaceId, text: "hello" } as const;
+  for (const selection of [{ model: "private" }, { model: "standard", effort: "high" }])
+    await expect(c.command({ ...create, selection })).rejects.toMatchObject({ code: "team_model" });
+  expect(starts).toHaveLength(0);
+  const { threadId } = await c.command(create);
+  const selection = { model: "large", effort: "high" };
+  await c.command({ type: "agent.send", threadId, text: "test", selection });
+  pending[0]!({
+    type: "subagent.started",
+    subagentId: "native-private",
+    title: "Review",
+    parentToolCallId: null,
+    prompt: "private",
+  });
+  pending[0]!({
+    type: "subagent.started",
+    subagentId: "native-child",
+    title: "Check",
+    parentSubagentId: "native-private",
+    parentToolCallId: null,
+  });
+  pending[0]!({
+    type: "subagent.done",
+    subagentId: "native-child",
+    status: "completed",
+    summary: "private",
+    output: "private",
+  });
+  pending[0]!({ type: "turn.done", status: "completed", message: null });
+  const snapshot = await c.snapshot();
+  const children = snapshot.threads[0]?.turns[0]?.children;
+  expect(children).toMatchObject([
+    { title: "Review", status: "interrupted" },
+    { title: "Check", parent: children?.[0]?.id, status: "completed" },
+  ]);
+  expect(JSON.stringify(children)).not.toContain("private");
+  expect(starts[0]?.selection).toBeUndefined();
+  expect(starts[1]?.selection).toEqual(selection);
+  expect(snapshot.threads[0]?.turns[1]?.selection).toEqual(selection);
+}, 20000);
+
 it("attributes queued work, limits approvals and stops, and recovers receipts without replay", async () => {
   const s = await directory();
   const events: ((event: AgentEvent | null) => void)[] = [];
@@ -414,3 +534,145 @@ it("attributes queued work, limits approvals and stops, and recovers receipts wi
   expect((await back.snapshot()).threads[0]?.turns).toHaveLength(3);
   expect(events).toHaveLength(2);
 }, 20000);
+
+it("saves only approved text with a live grant, optimistic concurrency and recoverable receipts", async () => {
+  const s = await directory();
+  const a = await setup(s, { ready: () => true, start: vi.fn() });
+  const w = a.workspaceId;
+  const root = join(a.dir, "Shared");
+  writeFileSync(join(root, "notes.md"), "first");
+  writeFileSync(join(root, ".env"), "hidden");
+  writeFileSync(join(root, "binary"), Buffer.from([0xff]));
+  symlinkSync(join(root, "notes.md"), join(root, "alias"));
+  linkSync(join(root, ".env"), join(root, "other"));
+  const old = s.member.connect(await a.grant(s.member.memberId, "collaborate"));
+  const expectedVersion = (await old.files(w, "notes.md")).version!;
+  expect((await old.snapshot()).capabilities?.fileWrite).toBeFalsy();
+  await expect(old.writeFile(w, "notes.md", "wrong", { expectedVersion })).rejects.toMatchObject({ status: 403 });
+  const status = await a.api.status();
+  await a.api.update({
+    registration: status.registration,
+    revision: status.revision,
+    enabled: true,
+    ceiling: "collaborate",
+    workspaceIds: [w],
+    fileWrite: true,
+  });
+  const team = await a.grant(s.owner.memberId, "read");
+  const reader = s.owner.connect(team);
+  await expect(reader.writeFile(w, "notes.md", "wrong", { expectedVersion })).rejects.toMatchObject({ status: 403 });
+  let failed = false;
+  const writer = createTeamConnection(team.hosts[0]!, s.member.deviceId, s.member.key, async (url, init) => {
+    const response = await fetch(url, init);
+    if (!failed && typeof init?.body === "string" && JSON.parse(init.body).type === "writeFile" && response.ok) {
+      failed = true;
+      throw new TypeError("response lost");
+    }
+    return response;
+  });
+  const view = await writer.snapshot();
+  expect(view.capabilities?.fileWrite).toBe(true);
+  const commandId = randomUUID();
+  const bytes = "文".repeat(70000);
+  const saved = await writer.writeFile(w, "notes.md", bytes, { expectedVersion, commandId });
+  expect(failed).toBe(true);
+  expect((await reader.files(w, "notes.md")).text).toBe(bytes);
+  const fileRevision = (await writer.snapshot(view.version)).workspaces[0]?.fileRevision;
+  expect(fileRevision).toBeTruthy();
+  expect(fileRevision).not.toBe(commandId);
+  await expect(reader.fileReceipt(commandId)).rejects.toMatchObject({ status: 403 });
+  await expect(writer.writeFile(w, "notes.md", bytes, { expectedVersion, commandId })).resolves.toEqual(saved);
+  await expect(writer.writeFile(w, "notes.md", "different", { expectedVersion, commandId })).rejects.toMatchObject({
+    status: 409,
+  });
+  await expect(writer.writeFile(w, "notes.md", "stale", { expectedVersion })).rejects.toMatchObject({
+    code: "file_conflict",
+    current: { version: saved.version },
+  });
+  for (const bad of [".env", "../Private/test", "other", "alias", "missing", "binary"]) {
+    await expect(writer.writeFile(w, bad, "no", { expectedVersion })).rejects.toMatchObject({
+      status: bad === "binary" ? 413 : 404,
+    });
+  }
+  await expect(writer.writeFile(w, "notes.md", "\0", { expectedVersion: saved.version })).rejects.toMatchObject({
+    status: 413,
+  });
+  const results = await Promise.allSettled(
+    ["a", "b"].map((text) => writer.writeFile(w, "notes.md", text, { expectedVersion: saved.version })),
+  );
+  expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(1);
+  await a.grant(s.member.memberId, "none");
+  await expect(writer.fileReceipt(commandId)).rejects.toMatchObject({ status: 401 });
+  await expect(writer.fileReceipt(commandId)).rejects.toMatchObject({ status: 403 });
+}, 20000);
+
+it("keeps uploads private until sent, then serves signed attachment reads and queues the original bytes", async () => {
+  const s = await directory();
+  const starts: Parameters<TeamRunner["start"]>[] = [];
+  const a = await setup(s, {
+    ready: () => true,
+    describe: async () => ({ executor: "codex", model: null, models: [], attachments: true }),
+    start(...args) {
+      starts.push(args);
+      return { stop: vi.fn(), answer: vi.fn() };
+    },
+  });
+  const w = a.workspaceId;
+  const author = s.member.connect(await a.grant(s.member.memberId, "collaborate"));
+  const team = await a.grant(s.owner.memberId, "collaborate");
+  const peer = s.owner.connect(team);
+  const payload = { kind: "file", name: "notes.txt", mime: "text/plain", data: new Blob(["shared content"]) } as const;
+  const privateRef = a.host.attachments.create(w, { ...payload, bytes: Buffer.from("shared content") });
+  expect((await author.snapshot()).capabilities?.attachments).toBe(true);
+  const ref = await author.uploadAttachment(w, payload);
+  expect(ref.id).not.toBe(privateRef.id);
+  expect(await (await author.readAttachment(w, ref.id)).text()).toBe("shared content");
+  await expect(peer.readAttachment(w, ref.id)).rejects.toMatchObject({ status: 404 });
+  const command = { type: "agent.create", workspaceId: w, text: "", attachmentIds: [ref.id] } as const;
+  await expect(peer.command({ ...command, attachmentIds: [ref.id] })).rejects.toMatchObject({ status: 404 });
+  await expect(author.command({ ...command, attachmentIds: [privateRef.id] })).rejects.toMatchObject({ status: 404 });
+  await expect(author.readAttachment(w, privateRef.id)).rejects.toMatchObject({ status: 404 });
+  await expect(author.uploadAttachment("different", payload)).rejects.toMatchObject({ status: 404 });
+  const { threadId } = await author.command({ ...command, attachmentIds: [ref.id] });
+  expect(starts[0]?.[0]).toMatchObject({ text: "", attachments: [ref] });
+  expect(starts[0]?.[2]).toEqual([a.host.attachments.get(ref.id)?.filePath]);
+  const after = await peer.snapshot();
+  expect(after.threads[0]?.turns[0]?.attachments).toEqual([ref]);
+  expect(JSON.stringify(after)).not.toContain(a.dir);
+  const queued = await author.command({ type: "agent.send", threadId, text: "later", attachmentIds: [ref.id] });
+  await author.command({ type: "agent.followUp.edit", threadId, expectedTurnId: queued.turnId, text: "edited" });
+  starts[0]?.[1]({ type: "turn.done", status: "completed", message: null });
+  await vi.waitFor(() => expect(starts[1]?.[0]).toMatchObject({ text: "edited", attachments: [ref] }));
+  const reader = s.owner.connect(await a.grant(s.owner.memberId, "read"));
+  expect(await (await reader.readAttachment(w, ref.id)).text()).toBe("shared content");
+  await expect(reader.uploadAttachment(w, payload)).rejects.toMatchObject({ status: 403 });
+  await a.grant(s.owner.memberId, "none");
+  await expect(reader.readAttachment(w, ref.id)).rejects.toMatchObject({ status: 401 });
+  await expect(reader.readAttachment(w, ref.id)).rejects.toMatchObject({ status: 403 });
+}, 20000);
+
+it("stages verified runner bytes in a private per-turn folder and deletes them on close", async () => {
+  const content = Buffer.from("hello");
+  const ref = {
+    id: "att",
+    kind: "file" as const,
+    name: "note.txt",
+    mime: "text/plain",
+    size: content.length,
+    sha256: createHash("sha256").update(content).digest("hex"),
+  };
+  async function* chunks() {
+    yield content.subarray(0, 2).toString("base64");
+    yield content.subarray(2).toString("base64");
+  }
+  const staged = await stageRunnerAttachments([ref], chunks());
+  const path = staged.attachments[0]!.filePath;
+  try {
+    expect(readFileSync(path)).toEqual(content);
+  } finally {
+    await staged.close();
+  }
+  expect(existsSync(path)).toBe(false);
+  await expect(stageRunnerAttachments([{ ...ref, sha256: "0".repeat(64) }], chunks())).rejects.toThrow();
+  await expect(stageRunnerAttachments([{ ...ref, size: 9 }], chunks())).rejects.toThrow();
+});

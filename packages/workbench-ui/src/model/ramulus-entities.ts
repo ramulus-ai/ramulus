@@ -36,7 +36,7 @@ import {
   type WorktreeOperation,
 } from "@ramulus/core";
 import { resolveLocalePreference, translateLoaded } from "@ramulus/i18n/runtime";
-import { use, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { createContext, use, useCallback, useContext, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import { agentLogo, fileIconImages, usesFileIcon } from "../assets.ts";
 import { useHistoryUi } from "../destinations/history/store.ts";
 import { HostContext } from "../host.tsx";
@@ -857,6 +857,9 @@ export function createEntityCandidateScanner() {
   };
 }
 
+/** Shared tabs must never enrich references with titles or avatars from the personal Host or history. */
+export const PersonalEntityLookup = createContext(true);
+
 /**
  * Scoped entity-index hook for Markdown / Document renderers.
  * - Subscribes to ZERO stores when `explicitEntityIndex` is supplied or the text has zero entity/URI candidates.
@@ -880,7 +883,7 @@ export function useScopedRamulusEntityIndex(
     scan.current ??= createEntityCandidateScanner();
     return scan.current(textOrCandidates);
   }, [explicitEntityIndex, textOrCandidates]);
-  const active = candidates.length > 0;
+  const active = candidates.length > 0 && use(PersonalEntityLookup);
   // A plain message has no entity subscriptions to pause. Reading the
   // context unconditionally would still render it on every tab switch.
   const store = active ? use(HostContext) : null;
@@ -938,7 +941,7 @@ export function useScopedRamulusEntityIndex(
   );
 
   const getSnapshot = useCallback(() => {
-    if (explicitEntityIndex !== undefined || candidates.length === 0) {
+    if (explicitEntityIndex !== undefined || !active) {
       cacheRef.current = null;
       return explicitEntityIndex ?? EMPTY_ENTITY_INDEX;
     }
@@ -970,7 +973,7 @@ export function useScopedRamulusEntityIndex(
     const result: RamulusEntityIndex = { ...fullIndex, tag: scopedSig };
     cacheRef.current = { store, candidates, fullIndex: new WeakRef(fullIndex), scopedSig, result };
     return result;
-  }, [candidates, explicitEntityIndex, hidden, store]);
+  }, [active, candidates, explicitEntityIndex, hidden, store]);
 
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
 }

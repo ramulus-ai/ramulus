@@ -7,6 +7,7 @@ import { classifyUserError } from "../errors.ts";
 
 export interface UseHostResourceOptions<T = unknown> {
   sizeOf?: (data: T) => number;
+  formatError?: (error: unknown) => string;
   staleTimeMs?: number;
   gcTimeMs?: number;
   tags?: readonly string[];
@@ -30,7 +31,7 @@ export interface HostResourceState<T> {
 }
 
 interface FetchStatus {
-  host: HostStore;
+  host: Pick<HostStore, "resources"> | undefined;
   key: string | null;
   inFlight: boolean;
   refreshing: boolean;
@@ -55,7 +56,7 @@ function isEntryStale<T>(entry: ResourceEntry<T> | null, staleTimeMs?: number): 
 }
 
 export function useHostResource<T>(
-  host: HostStore,
+  host: Pick<HostStore, "resources"> | undefined,
   key: string | null,
   fetcher: (signal: AbortSignal) => Promise<T>,
   options?: UseHostResourceOptions<T>,
@@ -68,6 +69,8 @@ export function useHostResource<T>(
   const sizeOf = options?.sizeOf;
   const tagsKey = options?.tags?.join("\0") ?? "";
 
+  const formatError = useRef(options?.formatError);
+  formatError.current = options?.formatError;
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
   const tagsRef = useRef(options?.tags);
@@ -78,7 +81,7 @@ export function useHostResource<T>(
   const revRef = useRef(0);
   const subscribe = useCallback(
     (onStoreChange: () => void) => {
-      if (!key || !host.resources) return () => {};
+      if (!key || !host?.resources) return () => {};
       return host.resources.subscribe(key, () => {
         revRef.current += 1;
         onStoreChange();
@@ -88,14 +91,14 @@ export function useHostResource<T>(
   );
 
   const getSnapshot = useCallback(() => {
-    const entry = key ? (host.resources?.peek(key) ?? null) : null;
+    const entry = key ? (host?.resources?.peek(key) ?? null) : null;
     return `${revRef.current}:${entry ? `${entry.updatedAt}:${entry.stale ? 1 : 0}` : "none"}`;
   }, [host, key]);
 
   const cacheSnap = useSyncExternalStore(subscribe, getSnapshot, () => "0:none");
 
   // Synchronous cache read during render ensures frame-0 data with zero loading flash.
-  const cached: ResourceEntry<T> | null = key ? (host.resources?.peek<T>(key) ?? null) : null;
+  const cached: ResourceEntry<T> | null = key ? (host?.resources?.peek<T>(key) ?? null) : null;
   const lastResolvedRef = useRef<T | null>(null);
   if (cached !== null) {
     lastResolvedRef.current = cached.data;
@@ -155,7 +158,7 @@ export function useHostResource<T>(
       }
     };
 
-    if (!enabled || !key || !host.resources) {
+    if (!enabled || !key || !host?.resources) {
       settleManual(false);
       setStatus((prev) =>
         prev.host === host && prev.key === key && !prev.inFlight && !prev.refreshing && prev.error === null
@@ -202,14 +205,14 @@ export function useHostResource<T>(
       if (retryOnReconnect && transient && typeof window !== "undefined") {
         window.addEventListener("online", retryRead, { once: true, signal: controller.signal });
       }
-      const keepCached = !isManual && transient && host.resources?.peek(key) != null;
+      const keepCached = !isManual && transient && host?.resources?.peek(key) != null;
       const problem = classifyUserError(err);
       setStatus({
         host,
         key,
         inFlight: false,
         refreshing: false,
-        error: keepCached ? null : problem.message,
+        error: keepCached ? null : (formatError.current?.(err) ?? problem.message),
         ...(!keepCached && err instanceof HostRequestError ? { errorCode: err.code } : {}),
         retryable: problem.retryable,
       });
@@ -288,13 +291,13 @@ export function useHostResource<T>(
     keepPreviousData &&
       enabled &&
       key &&
-      host.resources &&
+      host?.resources &&
       !hasCached &&
       error === null &&
       lastResolvedRef.current !== null,
   );
   const data = hasCached ? cached.data : showingPrevious ? lastResolvedRef.current : null;
-  const loading = Boolean(enabled && key && host.resources && !hasCached && !showingPrevious && error === null);
+  const loading = Boolean(enabled && key && host?.resources && !hasCached && !showingPrevious && error === null);
   const refreshing = Boolean(enabled && key && ((hasCached && sameKey && status.refreshing) || showingPrevious));
 
   return {

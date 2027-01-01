@@ -36,17 +36,7 @@ import {
   recordPermissionChoice,
   unscopeIdentifier,
 } from "@ramulus/core";
-import {
-  type ComponentPropsWithRef,
-  type DragEvent,
-  memo,
-  type ReactNode,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { memo, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { hostCanControlComputer } from "../computer/host-helpers.ts";
 import { liveEntryLabel, liveSessionsForEntry } from "../computer/live-entry.ts";
@@ -71,8 +61,6 @@ import {
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import { TAB_DRAG_TYPE } from "../shell/TreeRow.tsx";
-import { parseTabKeyMention, registerComposerDropSink, useTouchDragSession } from "../shell/touch-drag.ts";
 import {
   type ComposerMemoryPrefs,
   pinDefaultExecutor,
@@ -89,16 +77,8 @@ import {
 } from "../state/draft-store.ts";
 import { outboxStore, useOutboxForAgent } from "../state/outbox-store.ts";
 import { type PermissionSurface, resolvePermission } from "../state/permissions.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
-import {
-  type ComposerPrefs,
-  composerOf,
-  type DraftCommand,
-  newId,
-  type UiState,
-  useShortcutChord,
-  useUi,
-} from "../state/ui-store.ts";
+
+import { type ComposerPrefs, composerOf, type DraftCommand, newId, type UiState, useUi } from "../state/ui-store.ts";
 import { openVideoStudio } from "../studio/entry.ts";
 import { studioOutlet } from "../studio/float.ts";
 import { formDialog } from "../ui/form-dialog.tsx";
@@ -109,17 +89,12 @@ import { ActivitySlot } from "./ActivitySection.tsx";
 import { ExecChip } from "./AgentPicker.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
-import { ChristmasTrim } from "./ChristmasTrim.tsx";
-import {
-  type AttachMenuAction,
-  type ComposerAttachMenuProps,
-  composerControlVisible,
-  openComposerAttachMenu,
-} from "./ComposerAttachMenu.tsx";
-import { QueueButton, SendButton, StopButton } from "./ComposerButtons.tsx";
-import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
-import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
+import type { AttachMenuAction, ComposerAttachMenuProps } from "./ComposerAttachMenu.tsx";
+
+import { ComposerSurface, useComposerSurface } from "./ComposerSurface.tsx";
+import { useComposerPicker, useComposerTriggerState } from "./ComposerTriggerPop.tsx";
 import { ContextRing } from "./ContextRing.tsx";
+import { canExpandDraft, composerSendChord } from "./composer-keys.ts";
 import { DraftMaterials, draftThumbnails } from "./DraftMaterials.tsx";
 import type { DraftOrchSelection } from "./DraftOrchPickers.tsx";
 import {
@@ -132,13 +107,7 @@ import {
 } from "./GoalDock.tsx";
 import { SnippetHoverPeek } from "./HoverPeeks.tsx";
 import { agentKey, contextKey } from "./keys.ts";
-import {
-  LazyComposerEditor as ComposerEditor,
-  type ComposerEditorHandle,
-  type ComposerTrigger,
-  type InlineTokenSpec,
-  type LeadingCommandState,
-} from "./LazyComposerEditor.tsx";
+import type { ComposerEditorHandle, InlineTokenSpec, LeadingCommandState } from "./LazyComposerEditor.tsx";
 import { effortLabel, ModelChip, type ModelChipHandle } from "./ModelPicker.tsx";
 import {
   busySendMode,
@@ -169,7 +138,7 @@ import { useImageLightbox } from "./rich/ImageLightbox.tsx";
 import { isLocalMediaHost, isSaveDataEnabled, shouldLoadFullInlineAttachment } from "./rich/image-policy.ts";
 import { SnippetPopover } from "./SnippetPopover.tsx";
 import { CompactInlineText, UserMessageContent } from "./UserMessageContent.tsx";
-import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
+
 import { useComposerDictation } from "./use-composer-dictation.ts";
 import {
   type LinkedControlState,
@@ -217,6 +186,7 @@ export interface SendRequest {
 }
 
 export interface ComposerProps {
+  onFind?: () => void;
   target: string;
   /** Optional pane ID when mounted inside a Stage pane (used for smart split jumps). */
   paneId?: string;
@@ -564,36 +534,9 @@ function draftControls(text: string, preview: boolean) {
     empty: !text,
     hasText: /\S/.test(text),
     hasReference: text.includes("ramulus://"),
-    canExpand: text.length > 260 || text.split("\n", 4).length === 4,
+    canExpand: canExpandDraft(text),
     detail: preview || /^\s*\//.test(text) ? text : "",
   };
-}
-
-interface DraftTarget {
-  target: string;
-  prefixLength: number;
-}
-
-function useEditorText(target: string, prefixLength: number) {
-  return useUi((s) => (s.drafts[target] ?? "").slice(prefixLength));
-}
-
-// The expanded mode bar owns the live character count. Typing in write mode
-// should not re-render the rest of the composer to update that count.
-function DraftModeBar({
-  target,
-  prefixLength,
-  ...props
-}: Omit<ComponentPropsWithRef<typeof ComposerModeBar>, "text"> & DraftTarget) {
-  return <ComposerModeBar {...props} text={useEditorText(target, prefixLength)} />;
-}
-
-function DraftEditor({
-  target,
-  prefixLength,
-  ...props
-}: Omit<ComponentPropsWithRef<typeof ComposerEditor>, "value"> & DraftTarget) {
-  return <ComposerEditor {...props} value={useEditorText(target, prefixLength)} />;
 }
 
 export const Composer = memo(function Composer(p: ComposerProps) {
@@ -602,18 +545,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const env = useDeviceEnvironment();
   const hidden = useTabHidden();
   const t = useT();
-  const lightbox = useImageLightbox();
   const ui = api.ui;
   const isMobile = tier === "mobile";
   const isVirtualKb = env.input.keyboardMode === "virtual";
-  const isTabletWeb =
-    (env.runtime === "browser" || env.runtime === "pwa-standalone") &&
-    (env.formFactor === "tablet" || env.os === "ipados");
-  const expandKbd = useShortcutChord("expand-composer");
-
   const draftTokens = useUi((s) => s.draftTokens[p.target] ?? EMPTY_TOKENS);
   const materials = useUi((s) => s.draftMaterials[p.target] ?? EMPTY_MATERIALS);
-  useDraftMaterialPulseVersion();
   const prefs = useUi((s) => composerOf(s, p.target));
   const permPrefs = useHostPermissionPrefs(p.workspaceId);
   const permissionWorkspaceId = unscopeIdentifier(p.workspaceId);
@@ -622,7 +558,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const sendKeyPref = useUi((s) => s.prefs.sendKey);
   // Narrow to a primitive string of open file paths for the active workspace only while
   // visible and actively completing `@` mentions — zero group scans during tab switches or background ticks.
-  const [trigger, setTrigger] = useState<(ComposerTrigger & { sel: number }) | null>(null);
+  const triggerState = useComposerTriggerState();
+  const { trigger, setTrigger, dismissedTriggerRef } = triggerState;
   const trackOpenFiles = !hidden && trigger?.kind === "@";
   const openFilePaths = useOpenFilePaths(p.workspaceId, trackOpenFiles);
   const executors = useVisibleHostTree((s) => api.host.executorsForWorkspace?.(p.workspaceId) ?? s.executors);
@@ -710,21 +647,18 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const [switchingExecutor, setSwitchingExecutor] = useState<string | null>(null);
   const switchingExecutorRef = useRef(false);
   const [leadingCmd, setLeadingCmd] = useState<LeadingCommandState | null>(null);
-  const [editorExpanded, setEditorExpanded] = useState(false);
-  const [previewMode, setPreviewMode] = useState(false);
+  const editorRef = useRef<ComposerEditorHandle>(null);
+  const openingConversation = submission.pending?.command.type === "agent.create";
+
+  const surface = useComposerSurface({
+    editorRef,
+    fold: (!p.newDraft || openingConversation) && materials.length === 0,
+    getText: () => ui.getState().drafts[p.target] ?? "",
+  });
+  const { previewMode, setPreviewMode } = surface;
   const controls = useUi(useShallow((s: UiState) => draftControls(s.drafts[p.target] ?? "", previewMode)));
   const detail = controls.detail;
-  const [dragOverKind, setDragOverKind] = useState<null | "files" | "mention">(null);
-  const touchDropLabel = useTouchDragSession((drag) => (drag?.overComposerTarget === p.target ? drag.dropLabel : null));
-  const dragDepthRef = useRef(0);
-  const recallIdxRef = useRef(-1);
-  const isRecallingRef = useRef(false);
-  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mentionPopRef = useRef<HTMLDivElement>(null);
-  const mentionInteractingRef = useRef(false);
-  const dismissedTriggerRef = useRef<string | null>(null);
   const editorTokensRef = useRef<Mention[]>([]);
-  const editorRef = useRef<ComposerEditorHandle>(null);
   const execChipRef = useRef<HTMLButtonElement>(null);
   // A picker can stay open across a catalog refresh. Use the current draft on activation.
   const draftAccounts = useRef(p.onOpenDraftAccounts);
@@ -735,7 +669,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   // Reset transient editor/target state whenever target switches without unmount or draft clears.
   useEffect(() => {
     editorTokensRef.current = ui.getState().draftTokens[p.target] ?? [];
-    recallIdxRef.current = -1;
     dismissedTriggerRef.current = null;
     setTrigger(null);
     setLeadingCmd(null);
@@ -744,10 +677,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     setStopping(false);
     setSwitchingExecutor(null);
     switchingExecutorRef.current = false;
-    setDragOverKind(null);
-    dragDepthRef.current = 0;
     return () => preparingTarget.current?.abort();
-  }, [p.target, ui]);
+  }, [p.target, ui, setPreviewMode, setTrigger, dismissedTriggerRef]);
 
   useEffect(() => {
     if (controls.empty) {
@@ -755,27 +686,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       setLeadingCmd(null);
       setPreviewMode(false);
     }
-  }, [controls.empty]);
-
-  useEffect(() => {
-    if (!editorExpanded && previewMode) setPreviewMode(false);
-  }, [editorExpanded, previewMode]);
-
-  // Reset drag overlay if user cancels or drops outside the composer (only while visible).
-  useEffect(() => {
-    if (hidden) return;
-    const clearDrag = () => {
-      dragDepthRef.current = 0;
-      setDragOverKind(null);
-    };
-    window.addEventListener("dragend", clearDrag);
-    window.addEventListener("drop", clearDrag);
-    return () => {
-      window.removeEventListener("dragend", clearDrag);
-      window.removeEventListener("drop", clearDrag);
-      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
-    };
-  }, [hidden]);
+  }, [controls.empty, setPreviewMode]);
 
   const fileSearch = useWorkspaceFiles(p.workspaceId, !hidden && trigger?.kind === "@");
   const { files } = fileSearch;
@@ -899,49 +810,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     [p.target, ui],
   );
 
-  const openingConversation = submission.pending?.command.type === "agent.create";
-  const compactExpandStateRef = useRef<{
-    visuallyCompact: boolean;
-    restingCapsule: boolean;
-  }>({
-    visuallyCompact: false,
-    restingCapsule: false,
-  });
-  const foldedCaretLock = useFoldedDraftCaretLock({
-    isRestingCapsule: () => compactExpandStateRef.current.restingCapsule,
-    getText: () => ui.getState().drafts[p.target] ?? "",
-    focusEnd: () => editorRef.current?.focus(),
-  });
-  const handleCompactExpand = useCallback(() => {
-    if (!compactExpandStateRef.current.visuallyCompact) return;
-    // Expanding a draft keeps the reading position. Send and Jump to latest
-    // own navigation, including when viewing an older page of the conversation.
-    foldedCaretLock.onExpand();
-  }, [foldedCaretLock]);
-  const { box, compact, expanded } = useCompactComposer(
-    (!p.newDraft || openingConversation) && materials.length === 0,
-    { hidden, compactOnNarrow: !isTabletWeb, forceExpanded: editorExpanded, onExpand: handleCompactExpand },
-  );
-  const captureExpandMotion = useExpandedSurfaceMotion(box, editorExpanded);
-  const toggleEditorExpanded = useCallback(() => {
-    captureExpandMotion();
-    triggerHaptic(api.platform, api.ui, "selection");
-    setEditorExpanded((v) => !v);
-  }, [api.platform, api.ui, captureExpandMotion]);
-
-  // Dismiss @mention / /skill popup only when tapping outside both the popup and the composer.
+  const { isTabletWeb, recall } = surface;
+  // biome-ignore lint/correctness/useExhaustiveDependencies: a pane can change targets without remounting the editor
   useEffect(() => {
-    if (!trigger) return;
-    const onPointerDownOutside = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (mentionPopRef.current?.contains(target) || box.current?.contains(target)) return;
-      mentionInteractingRef.current = false;
-      setTrigger(null);
-    };
-    window.addEventListener("pointerdown", onPointerDownOutside, true);
-    return () => window.removeEventListener("pointerdown", onPointerDownOutside, true);
-  }, [trigger, box]);
+    recall.current = null;
+  }, [recall, p.target]);
 
   const how = busySendMode(busyPref, exec);
   const altHow = how === "steer" ? "queue" : gates.steer.enabled ? "steer" : null;
@@ -995,8 +868,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
 
   const hardBlocked = Boolean(p.blocked && !p.blocked.offlineQueueable && !p.blocked.allowEditing);
-  const touchMentionOver = !hardBlocked && touchDropLabel !== null;
-  const dragOver = dragOverKind !== null || touchMentionOver;
   const hasUploading = materials.some(
     (m) =>
       ((m.kind === "image" || m.kind === "file") && m.status === "uploading") ||
@@ -1034,7 +905,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         !p.blocked &&
         sendReady));
 
-  const { ingestFiles, uploadMaterial, removeMaterial, attachmentInputs, pickers } = useComposerUploads({
+  const uploads = useComposerUploads({
     target: p.target,
     workspaceId: p.workspaceId,
     gates,
@@ -1043,6 +914,8 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     updateMaterials,
   });
 
+  const { uploadMaterial } = uploads;
+
   // Rehydrate crisp image preview URLs from IndexedDB DraftBlobStore or Host thumb (for quoted refs),
   // and upload inline data:image/* browser captures so annotated screenshots reach multimodal Agents.
   const mountedRef = useRef(true);
@@ -1050,23 +923,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
-      // A hidden tab can blur after the visible-only drag effect has detached.
-      if (blurTimerRef.current !== null) clearTimeout(blurTimerRef.current);
-      blurTimerRef.current = null;
     };
   }, []);
   const rehydratingRef = useRef<Set<string>>(new Set());
   const failedRehydrateRef = useRef<Set<string>>(new Set());
-  const [brokenThumbUrls, setBrokenThumbUrls] = useState<ReadonlySet<string>>(() => new Set());
-  const markThumbBroken = useCallback((url: string) => {
-    if (!url) return;
-    setBrokenThumbUrls((prev) => {
-      if (prev.has(url)) return prev;
-      const next = new Set(prev);
-      next.add(url);
-      return next;
-    });
-  }, []);
   useEffect(() => {
     const activeIds = new Set(materials.map((m) => m.id));
     for (const id of failedRehydrateRef.current) {
@@ -1174,43 +1034,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       }
     }
   }, [api.host, gates.imageInput.enabled, gates.imageInput.reason, materials, t, updateMaterials, uploadMaterial]);
-
-  const expandSnippetToEditor = useCallback(
-    (mat: Extract<DraftMaterial, { kind: "snippet" }>) => {
-      editorRef.current?.insertText(mat.content);
-      updateMaterials((list) => list.filter((m) => m.id !== mat.id));
-    },
-    [updateMaterials],
-  );
-
-  const handlePasteLongText = useCallback(
-    (text: string, meta?: LongPasteClassification): boolean => {
-      const lineCount = meta?.lineCount ?? text.split("\n").length;
-      const pasteKind = meta?.kind ?? "text";
-      const pasteMode: "text" | "code" = pasteKind === "code" || pasteKind === "log" ? "code" : "text";
-      const chipKey =
-        pasteKind === "code"
-          ? "composer.pasteChipCode"
-          : pasteKind === "log"
-            ? "composer.pasteChipLog"
-            : "composer.pasteChip";
-      updateMaterials((list) => [
-        ...list,
-        {
-          id: newId("paste"),
-          kind: "snippet",
-          name: t(chipKey, { lines: lineCount }),
-          content: text,
-          lineCount,
-          collapsiblePaste: true,
-          pasteMode,
-          ...(meta?.lang ? { lang: meta.lang } : {}),
-        },
-      ]);
-      return true;
-    },
-    [t, updateMaterials],
-  );
 
   const clearComposerDraft = () => {
     editorRef.current?.clear();
@@ -1690,7 +1513,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     }
     for (const m of parsedMentions) mergedMentions.set(`${m.kind}:${m.ref}`, m);
 
-    recallIdxRef.current = -1;
+    recall.current = null;
     const materialIds = materials.map((m) => m.id);
 
     triggerHaptic(api.platform, api.ui, "light");
@@ -2094,16 +1917,28 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     }
   };
 
-  const placeholder = hardBlocked
-    ? t("composer.ph.blocked")
-    : p.running || (isMobile && openingConversation && sending)
-      ? compact && !expanded
-        ? t("composer.ph.runningCompact")
-        : t("composer.ph.running")
-      : p.newDraft
-        ? t("composer.ph.new")
-        : t("composer.ph.reply");
-
+  const picker = useComposerPicker(triggerState, surface, {
+    disabled: hardBlocked,
+    onEditorFocus: p.onEditorFocus,
+    sections: triggerSections,
+    flat: filtered,
+    totalAvailable,
+    exec,
+    branchName: currentWsObj?.branch ?? null,
+    filesLoaded: files !== null,
+    fileSearchLive: fileSearch.live,
+    fileSearchError: fileSearch.error,
+    onRetryFiles: fileSearch.retry,
+    slashSyncing: slash.syncing,
+    slashProbeError: slash.probeError,
+    onRefreshSlash: slash.forceRefresh,
+    onOpenLibrary: () => {
+      setTrigger(null);
+      api.go("library");
+    },
+    virtualKb: isVirtualKb,
+    onSelect: pickCandidate,
+  });
   // ── Drag-and-drop handlers (native OS files + Workbench file/diff/agent mention drops) ──
   const insertDroppedMention = useCallback(
     (spec: InlineTokenSpec) => {
@@ -2121,89 +1956,10 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     [api.overlays, api.platform, api.ui, p.target, setDraft, t, ui],
   );
 
-  useEffect(() => {
-    if (hardBlocked) return;
-    return registerComposerDropSink({
-      target: p.target,
-      getElement: () => box.current,
-      getDropLabel: (mention) => t("shell.dropMention", { label: mention.label }),
-      previewMention: (active) => setDragOverKind(active ? "mention" : null),
-      onDrop: (mention) => {
-        insertDroppedMention(mention);
-        return true;
-      },
-    });
-  }, [box, hardBlocked, insertDroppedMention, p.target, t]);
-
-  const dragDataKind = (dt: DataTransfer | null | undefined): null | "files" | "mention" => {
-    if (!dt) return null;
-    if (dt.types.includes(TAB_DRAG_TYPE)) return "mention";
-    if (dt.types.includes("Files")) return "files";
-    return null;
-  };
-  const onDragEnter = (e: DragEvent) => {
-    const kind = hardBlocked ? null : dragDataKind(e.dataTransfer);
-    if (!kind) return;
-    e.preventDefault();
-    if (kind === "mention") e.stopPropagation();
-    dragDepthRef.current++;
-    setDragOverKind(kind);
-  };
-  const onDragOver = (e: DragEvent) => {
-    const kind = hardBlocked ? null : dragDataKind(e.dataTransfer);
-    if (!kind) return;
-    e.preventDefault();
-    if (kind === "mention") e.stopPropagation();
-    e.dataTransfer.dropEffect = "copy";
-    if (dragOverKind !== kind) setDragOverKind(kind);
-  };
-  const onDragLeave = (e: DragEvent) => {
-    const kind = dragDataKind(e.dataTransfer);
-    if (!kind) return;
-    e.preventDefault();
-    if (kind === "mention") e.stopPropagation();
-    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
-    if (dragDepthRef.current === 0) setDragOverKind(null);
-  };
-  const onDrop = (e: DragEvent) => {
-    dragDepthRef.current = 0;
-    setDragOverKind(null);
-    if (hardBlocked) return;
-    const tabKey = e.dataTransfer?.getData(TAB_DRAG_TYPE);
-    if (tabKey) {
-      const spec = parseTabKeyMention(tabKey, api.host.getState());
-      if (spec) {
-        e.preventDefault();
-        e.stopPropagation();
-        insertDroppedMention(spec);
-        return;
-      }
-    }
-    const dropped = Array.from(e.dataTransfer?.files ?? []);
-    if (dropped.length === 0) return;
-    e.preventDefault();
-    ingestFiles(dropped);
-  };
-
-  const imageMaterials = materials.filter((m): m is Extract<DraftMaterial, { kind: "image" }> => m.kind === "image");
-  const chipMaterials = materials.filter((m) => m.kind !== "image");
   const hasBlockedBanner = Boolean(
     p.blocked || showReadiness || (submission.pending && !sending) || submission.error || configureError,
   );
-  const visuallyCompact =
-    compact &&
-    !goalMode &&
-    !controls.hasReference &&
-    voiceDictation.phase === "idle" &&
-    !voiceDictation.undo &&
-    !hasBlockedBanner &&
-    materials.length === 0;
-  compactExpandStateRef.current = {
-    visuallyCompact,
-    restingCapsule: visuallyCompact && !expanded && !hardBlocked,
-  };
-  const showExpandToggle = editorExpanded || controls.canExpand;
-  const primaryKbd = sendKeyPref === "mod-enter" ? "⌘↵" : "↵";
+  const primaryKbd = composerSendChord(sendKeyPref);
   const altKbd = sendKeyPref === "mod-enter" ? "⇧⌘↵" : "⌘↵";
   const sendLabel = preparing
     ? t("composer.preparing")
@@ -2211,1274 +1967,1087 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       ? t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })
       : (p.startLabel ?? t("composer.send"));
 
-  return (
-    <div className="dock" data-target={p.target}>
-      <div className="dock-in">
-        <ChristmasTrim />
-        {p.questions?.length && p.onAnswer ? (
-          <QuestionQueue
-            target={p.target}
-            items={p.questions}
-            queued={p.queuedQuestions}
-            canAnswer={submission.live && !p.blocked}
-            onAnswer={p.onAnswer}
-          />
-        ) : null}
-        {p.followUps}
-        {p.beforeSend ? (
-          <span className="sr-only" role="status">
-            {showPreparation ? preparation?.label : null}
-          </span>
-        ) : null}
-        {outboxItems.length > 0 && p.agentId ? (
-          <section className="outbox-bar" aria-label={t(outboxLabel)}>
-            <div className="outbox-head">
-              {outboxItems.some((item) => item.status === "sending") ? (
-                <span className="spin" aria-hidden="true" />
-              ) : (
-                <Icon name="clock" cls="xs" />
-              )}
-              <span className="outbox-title">{t(outboxLabel)}</span>
-              {queuedCount > 0 && <span className="outbox-count num">{t("outbox.count", { n: queuedCount })}</span>}
-            </div>
-            <div className="outbox-list">
-              {outboxItems.map((item) => {
-                const isSending = item.status === "sending";
-                const isFailed = item.status === "failed";
-                const checking = item.status === "checking";
-                const unconfirmed = item.status === "unconfirmed";
-                const showRetry = submission.live && !isSending && !checking;
-                return (
-                  <div key={item.id} className="outbox-row" data-status={item.status}>
-                    <div className="outbox-copy">
-                      <span className="outbox-text ell">
-                        <CompactInlineText text={item.text || "—"} mentions={item.mentions} />
-                      </span>
-                      {(isFailed || unconfirmed) && item.error ? (
-                        <span className="outbox-err ell" role="alert">
-                          {item.error}
-                        </span>
-                      ) : null}
-                    </div>
-                    <span className={`outbox-state is-${item.status}`}>
-                      {isSending ? <span className="spin" aria-hidden="true" /> : null}
-                      <span>
-                        {t(
-                          unconfirmed
-                            ? "turn.unknownBadge"
-                            : checking
-                              ? "composer.checkingSend"
-                              : isSending
-                                ? "outbox.statusSending"
-                                : isFailed
-                                  ? "outbox.statusFailed"
-                                  : "outbox.statusQueued",
-                        )}
-                      </span>
-                    </span>
-                    <div className="outbox-acts">
-                      {showRetry ? (
-                        <button type="button" className="btn xs ghost" onClick={() => p.onRetryOutbox?.(item.id)}>
-                          {t(unconfirmed ? "queue.checkReceipt" : isFailed ? "outbox.retry" : "composer.send")}
-                        </button>
-                      ) : null}
-                      <button
-                        type="button"
-                        className="btn xs ghost"
-                        disabled={isSending || checking}
-                        onClick={() => {
-                          if (p.agentId) outboxStore.getState().remove(p.agentId, item.id);
-                        }}
-                      >
-                        {t("outbox.cancel")}
-                      </button>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          </section>
-        ) : null}
-        {p.agentId ? (
-          <>
-            <ActivitySlot key={`goal:${p.agentId}`}>
-              {shelfGoal && (exec?.capabilities.goals || exec?.capabilities.goalState) ? (
-                <GoalDock
-                  goal={shelfGoal}
-                  actions={goals}
-                  disabled={!submission.live || Boolean(p.blocked)}
-                  readOnly={!exec.capabilities.goals}
-                  agentState={p.agentState}
-                  onOpenEditor={goals.openEditor}
-                />
-              ) : null}
-            </ActivitySlot>
-            <ActivitySlot key={`plan:${p.agentId}`}>
-              {p.plan ? (
-                <PlanDock key={p.plan.id} item={p.plan} executing={Boolean(p.running && submission.live)} />
-              ) : null}
-            </ActivitySlot>
-          </>
-        ) : null}
-        {goalDraft && (!shelfGoal || !goalDraft.args || goalToolsUnavailable) ? (
-          <GoalCommandPreview
-            {...goalDraft}
-            mode={!!goalMode}
-            readOnly={perm === "read-only"}
-            hasSession={!!p.agentId}
-            stage={(arg) => {
-              if (api.ui.getState().drafts[p.target] !== detail) return;
-              // Leave goal mode in one controlled update. An imperative editor
-              // transaction would re-apply the previous mode's command prefix.
-              setDraft(`/${goalDraft.command.name} ${arg}`, []);
-              editorRef.current?.focus();
-              setTrigger(null);
-            }}
-          />
-        ) : null}
-        {p.autoResumeBar ? (
-          <AutoResumeBar
-            bar={p.autoResumeBar}
-            live={submission.live}
-            blocked={!!p.blocked || !!p.onSendReviewRequired}
-            canSend={gates.send.enabled}
-          />
-        ) : null}
-        {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus & Escape keyboard exit */}
-        <div
-          ref={box}
-          className={`composer${hardBlocked ? " disabled" : ""}${dragOver ? " is-drag" : ""}${editorExpanded ? " is-tall" : ""}`}
-          data-target={p.target}
-          data-armed-command={armedCommand ? armedCommand.name : undefined}
-          data-goal-mode={goalMode ? "true" : undefined}
-          data-start={p.startLabel ? "label" : undefined}
-          data-compact={
-            compact && !goalMode && voiceDictation.phase === "idle" && !voiceDictation.undo ? "auto" : "off"
-          }
-          data-expanded={compact && (expanded || controls.hasReference) ? "true" : undefined}
-          data-voice-phase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
-          data-has-draft={controls.hasText ? "true" : undefined}
-          data-has-materials={imageMaterials.length > 0 || chipMaterials.length > 0 ? "true" : undefined}
-          data-has-blocked={hasBlockedBanner ? "true" : undefined}
-          style={{ position: "relative" }}
-          onPointerDown={(e) => {
-            foldedCaretLock.armFromPointer(e.target);
-          }}
-          onPointerCancel={() => {
-            foldedCaretLock.cancelPointer();
-          }}
-          onMouseDown={(e) => {
-            if (compactExpandStateRef.current.restingCapsule) {
-              foldedCaretLock.armFromPointer(e.target);
-            }
-          }}
-          onClick={(e) => {
-            if (hardBlocked) return;
-            if (foldedCaretLock.consumeClick(e.target)) return;
-            if (!compact || expanded) return;
-            const target = e.target as Element | null;
-            if (target?.closest('button, a, input, [role="button"], .composer-editor')) return;
-            editorRef.current?.focus();
-          }}
-          onDragEnter={onDragEnter}
-          onDragOver={onDragOver}
-          onDragLeave={onDragLeave}
-          onDrop={onDrop}
-          onKeyDown={(e) => {
-            if (
-              !compact ||
-              e.key !== "Escape" ||
-              e.defaultPrevented ||
-              e.nativeEvent.isComposing ||
-              e.keyCode === 229 ||
-              api.overlays.hasOverlay()
+  const tools = {
+    studio:
+      liveOrigin && (!api.host.directory || source?.local)
+        ? () =>
+            void openVideoStudio(
+              api,
+              p.workspaceId,
+              p.agentId,
+              () => mountedRef.current && liveOriginRef.current === liveOrigin,
             )
-              return;
-            const active = document.activeElement;
-            if (!(active instanceof HTMLElement) || !e.currentTarget.contains(active)) return;
-            e.preventDefault();
-            e.stopPropagation();
-            active.blur();
-          }}
-        >
-          {compact ? <span className="composer-surface" aria-hidden="true" /> : null}
-          {attachmentInputs}
+        : undefined,
+    liveEntry: liveOrigin
+      ? { origin: liveOrigin, count: liveCount, busy: launchingLive, open: handleLiveEntry }
+      : undefined,
+    savedDraft: controls.empty && !materials.length ? p.savedDraft : undefined,
+    builtinSkills: hardBlocked || !submission.live ? undefined : p.builtinSkills,
+    changes: !!currentWsObj?.git && !currentWsObj.unavailable,
+    goal:
+      exec &&
+      !goalMode &&
+      !/^\s*\//.test(detail) &&
+      !hardBlocked &&
+      (exec.capabilities.goals || exec.capabilities.slashCommands)
+        ? {
+            exec,
+            workspaceId: p.workspaceId,
+            agentId: p.agentId,
+            select: (command) => enterGoal(command),
+          }
+        : undefined,
+    slash: true,
+  } satisfies ComposerTools;
 
-          {/* Full-surface drag-and-drop veil */}
-          {dragOver ? (
-            <div
-              className={`composer-drop${touchMentionOver || dragOverKind === "mention" ? " is-mention" : ""}`}
-              aria-hidden="true"
-            >
-              <Icon name={touchMentionOver || dragOverKind === "mention" ? "at" : "clip"} cls="sm" />
-              <span>
-                {touchMentionOver && touchDropLabel
-                  ? touchDropLabel
-                  : dragOverKind === "mention"
-                    ? t("shell.dropMention", { label: "@" })
-                    : t("composer.dropHint")}
-              </span>
-            </div>
-          ) : null}
-
-          {/* Pending image thumbnails tray */}
-          {imageMaterials.length > 0 ? (
-            <DraftMaterials className="draft-materials draft-images" count={imageMaterials.length}>
-              {imageMaterials.map((img) => (
-                <div key={img.id} className="draft-material is-image" data-status={img.status}>
-                  <button
-                    type="button"
-                    className="draft-image-open"
-                    data-image-id={img.id}
-                    title={img.error ? `${img.name} — ${img.error}` : img.name}
-                    aria-label={img.error ? `${img.name}: ${img.error}` : img.name}
-                    onClick={(ev) => {
-                      if (img.status === "error") {
-                        const errMsg = img.error || t("media.loadFailed");
-                        api.overlays.menu(ev.currentTarget, [
-                          { group: img.name },
-                          {
-                            label: t("common.retry"),
-                            icon: "reload",
-                            sub: errMsg,
-                            run: () => void uploadMaterial(img),
-                          },
-                          {
-                            label: t("common.delete"),
-                            icon: "trash",
-                            danger: true,
-                            run: () => removeMaterial(img),
-                          },
-                        ]);
-                        return;
-                      }
-                      if (lightbox && img.localUrl) {
-                        const openable = imageMaterials.filter((x) => x.localUrl);
-                        const thumbnails = draftThumbnails(ev.currentTarget);
-                        const startIdx = Math.max(
-                          0,
-                          openable.findIndex((x) => x.id === img.id),
-                        );
-                        lightbox.open(
-                          openable.map((x) => ({
-                            id: x.id,
-                            thumbnail: thumbnails.get(x.id),
-                            name: x.name,
-                            fileName: x.name,
-                            mime: x.mime || x.ref?.mime || null,
-                            previewUrl: x.localUrl,
-                            width: x.width,
-                            height: x.height,
-                            size: x.size,
-                            ...(() => {
-                              const refId = x.ref?.id;
-                              const readAttachment = api.host.client.readAttachment;
-                              return refId && readAttachment
-                                ? {
-                                    loadFull: (signal: AbortSignal) =>
-                                      readAttachment(refId, { variant: "full", signal }),
-                                    loadRawFull: (signal: AbortSignal) =>
-                                      readAttachment(refId, { variant: "full", signal }),
-                                  }
-                                : {};
-                            })(),
-                          })),
-                          startIdx,
-                        );
-                      }
-                    }}
-                  >
-                    {img.localUrl && !brokenThumbUrls.has(img.localUrl) ? (
-                      <img src={img.localUrl} alt={img.name} onError={() => markThumbBroken(img.localUrl)} />
-                    ) : (
-                      <span className="draft-img-veil" aria-hidden="true">
-                        <Icon name="camera" cls="sm" />
-                      </span>
-                    )}
-                    {img.status === "uploading" ? (
-                      <span className="draft-img-veil">
-                        <span className="spin" />
-                      </span>
-                    ) : img.status === "error" ? (
-                      <span className="draft-img-veil is-err" title={img.error}>
-                        <Icon name="reload" cls="xs" />
-                      </span>
-                    ) : null}
-                  </button>
-                  <button
-                    type="button"
-                    className="draft-material-remove"
-                    aria-label={t("common.delete")}
-                    onClick={() => removeMaterial(img)}
-                  >
-                    <Icon name="x" cls="xs" />
-                  </button>
-                </div>
-              ))}
-            </DraftMaterials>
-          ) : null}
-
-          {/* Non-image material chips (context bundles, files, snippets, browser captures, collapsed pastes) */}
-          {chipMaterials.length > 0 ? (
-            <DraftMaterials className="draft-materials draft-material-chips" count={chipMaterials.length}>
-              {chipMaterials.map((mat) => {
-                if (mat.kind === "context_bundle") {
-                  return (
-                    <ContextBundleChip
-                      key={mat.id}
-                      mat={mat}
-                      paneId={p.paneId}
-                      onUpdate={(next) => updateMaterials((list) => list.map((m) => (m.id === mat.id ? next : m)))}
-                      onRemove={() => removeMaterial(mat)}
-                    />
-                  );
-                }
-                const isFileSnippet = mat.kind === "snippet" && Boolean(mat.sourcePath);
-                const isQuoteSnippet =
-                  mat.kind === "snippet" && !isFileSnippet && Boolean(mat.sourceKind && mat.sourceKind !== "file");
-                const snippetNote = mat.kind === "snippet" ? (mat.note?.trim() ?? "") : "";
-                const hasSnippetNote = Boolean(snippetNote);
-                const snippetBaseName = isFileSnippet ? (mat.sourcePath?.split(/[\\/]/).at(-1) ?? mat.name) : mat.name;
-                const snippetLoc =
-                  mat.kind === "snippet"
-                    ? mat.lineStart != null
-                      ? mat.lineEnd != null && mat.lineEnd !== mat.lineStart
-                        ? `L${mat.lineStart}–${mat.lineEnd}`
-                        : `L${mat.lineStart}`
-                      : mat.sourceTurnIndex != null && mat.sourceTurnIndex > 0
-                        ? `#T${mat.sourceTurnIndex}`
-                        : (mat.locationLabel ?? "")
-                    : "";
-                const pulsed = isDraftMaterialPulsed(p.target, mat.id);
-                const iconName: IconName =
-                  mat.kind === "snippet"
-                    ? hasSnippetNote
-                      ? "annotate"
-                      : isQuoteSnippet
-                        ? "quote"
-                        : mat.pasteMode === "text" && mat.collapsiblePaste
-                          ? "file"
-                          : "code"
-                    : mat.kind === "capture"
-                      ? "globe"
-                      : "clip";
-                const status =
-                  mat.kind === "file" ? mat.status : mat.kind === "capture" && mat.error ? "error" : "ready";
-                return (
-                  <div
-                    key={mat.id}
-                    className={`draft-material${isFileSnippet ? " is-file-snippet" : ""}${isQuoteSnippet ? " is-quote-snippet" : ""}${hasSnippetNote ? " is-annotated" : ""}`}
-                    data-status={status}
-                    data-pulsed={pulsed ? "true" : undefined}
-                  >
-                    <button
-                      type="button"
-                      className="draft-material-open"
-                      aria-haspopup={mat.kind === "snippet" ? "dialog" : undefined}
-                      title={
-                        mat.kind === "snippet"
-                          ? undefined
-                          : (mat.kind === "file" || mat.kind === "capture") && mat.error
-                            ? mat.error
-                            : mat.name
-                      }
-                      onPointerEnter={(ev) => {
-                        if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
-                        const anchor = ev.currentTarget;
-                        hoverCard.schedule({
-                          pointer: ev,
-                          key: `snippet-peek:${mat.id}`,
-                          anchor,
-                          side: "top",
-                          size: "default",
-                          ariaLabel: mat.name,
-                          group: "attachment",
-                          render: (ctx) => (
-                            <SnippetHoverPeek snippet={mat} onOpenEditor={() => anchor.click()} ctx={ctx} />
-                          ),
-                        });
-                      }}
-                      onPointerLeave={(ev) => {
-                        if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
-                        hoverCard.scheduleClose(`snippet-peek:${mat.id}`);
-                      }}
-                      onPointerDown={() => {
-                        if (mat.kind === "snippet") hoverCard.close(`snippet-peek:${mat.id}`);
-                      }}
-                      onClick={(ev) => {
-                        if (mat.kind === "snippet") {
-                          const targetSnippet = mat;
-                          const hostConvEl = ev.currentTarget.closest(".conv");
-                          api.overlays.popover(
-                            ev.currentTarget,
-                            (close) => (
-                              <SnippetPopover
-                                initial={targetSnippet}
-                                onUpdate={(next) =>
-                                  updateMaterials((list) => list.map((m) => (m.id === targetSnippet.id ? next : m)))
-                                }
-                                onExpandInline={(current) => {
-                                  close();
-                                  expandSnippetToEditor(current);
-                                }}
-                                onJumpToSource={
-                                  targetSnippet.sourcePath
-                                    ? (current) => {
-                                        if (!current.sourcePath) return;
-                                        const jumpWs = current.sourceWorkspaceId ?? p.workspaceId;
-                                        openWorkspaceFile(api, {
-                                          workspaceId: jumpWs,
-                                          path: current.sourcePath,
-                                          ...(current.lineStart != null ? { line: current.lineStart } : {}),
-                                          ...(current.lineEnd != null ? { endLine: current.lineEnd } : {}),
-                                          paneId: p.paneId,
-                                        });
-                                      }
-                                    : targetSnippet.sourceKind === "conversation" && targetSnippet.sourceTurnId
-                                      ? (current) => {
-                                          if (!current.sourceTurnId) return;
-                                          if (current.sourceAgentId && current.sourceAgentId !== p.agentId) {
-                                            api.openTab(agentKey(current.sourceAgentId), {
-                                              dest: "workbench",
-                                              beside: p.paneId ? { paneId: p.paneId } : true,
-                                            });
-                                            return;
-                                          }
-                                          const turnId = current.sourceTurnId;
-                                          const turnEl =
-                                            typeof CSS !== "undefined" && typeof CSS.escape === "function"
-                                              ? hostConvEl?.querySelector<HTMLElement>(
-                                                  `[data-msg-turn-id="${CSS.escape(turnId)}"]`,
-                                                )
-                                              : Array.from(
-                                                  hostConvEl?.querySelectorAll<HTMLElement>("[data-msg-turn-id]") ?? [],
-                                                ).find((el) => el.dataset.msgTurnId === turnId);
-                                          turnEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-                                        }
-                                      : undefined
-                                }
-                                close={close}
-                              />
-                            ),
-                            { side: "top", align: "start", cls: "snippet-pop" },
-                          );
-                        } else if (
-                          (mat.kind === "file" && mat.status === "error") ||
-                          (mat.kind === "capture" && mat.error)
-                        ) {
-                          const errMsg = mat.error || t("media.loadFailed");
-                          api.overlays.menu(ev.currentTarget, [
-                            { group: mat.name },
-                            {
-                              label: t("common.retry"),
-                              icon: "reload",
-                              sub: errMsg,
-                              run: () => void uploadMaterial(mat),
-                            },
-                            {
-                              label: t("common.delete"),
-                              icon: "trash",
-                              danger: true,
-                              run: () => removeMaterial(mat),
-                            },
-                          ]);
-                        }
-                      }}
-                    >
-                      <span className={`material-symbol${isFileSnippet || mat.kind === "file" ? " is-file-icon" : ""}`}>
-                        {mat.kind === "file" && mat.status === "uploading" ? (
-                          <span className="spin" />
-                        ) : isFileSnippet || mat.kind === "file" ? (
-                          <FileIcon name={snippetBaseName} />
-                        ) : (
-                          <Icon name={iconName} />
-                        )}
-                      </span>
-                      <span className="material-name">{isFileSnippet ? snippetBaseName : mat.name}</span>
-                      {snippetLoc ? (
-                        <span className="material-loc num">
-                          {snippetLoc}
-                          {mat.kind === "snippet" && mat.referenceOnly ? ` · ${t("sel.snippet.refShort")}` : ""}
-                        </span>
-                      ) : null}
-                      {hasSnippetNote ? (
-                        <span className="material-note" title={snippetNote}>
-                          {isFileSnippet ? <Icon name="annotate" cls="xs" /> : null}
-                          <span className="ell">{snippetNote}</span>
-                        </span>
-                      ) : null}
-                      {mat.kind === "snippet" && mat.sourceBranch ? (
-                        <span
-                          className="material-branch"
-                          title={t("sel.snippet.branchBadge", { branch: mat.sourceBranch })}
-                        >
-                          {mat.sourceBranch}
-                        </span>
-                      ) : null}
-                    </button>
-                    <button
-                      type="button"
-                      className="draft-material-remove"
-                      aria-label={t("common.delete")}
-                      onClick={() => removeMaterial(mat)}
-                    >
-                      <Icon name="x" cls="xs" />
-                    </button>
-                  </div>
-                );
-              })}
-            </DraftMaterials>
-          ) : null}
-
-          {/* Expanded mode Write / Preview bar + Quick Format strip */}
-          {editorExpanded ? (
-            <DraftModeBar
+  return (
+    <ComposerView
+      owner={p}
+      uploads={uploads}
+      gates={gates}
+      tools={tools}
+      triggers={triggerState}
+      materials={materials}
+      updateMaterials={updateMaterials}
+      surface={surface}
+      blocked={hardBlocked}
+      drop={{ insertMention: insertDroppedMention }}
+      running={Boolean(p.running || (isMobile && openingConversation && sending))}
+      newDraft={!!p.newDraft}
+      previewText={editorText}
+      workspacePath={currentWsObj?.path}
+      command={armedCommand?.name}
+      goal={!!goalMode}
+      start={!!p.startLabel}
+      foldable={!goalMode && voiceDictation.phase === "idle" && !voiceDictation.undo}
+      hasReference={controls.hasReference}
+      voicePhase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
+      hasText={controls.hasText}
+      banner={hasBlockedBanner}
+      above={
+        <>
+          {p.questions?.length && p.onAnswer ? (
+            <QuestionQueue
               target={p.target}
-              prefixLength={prefixLength}
-              previewMode={previewMode}
-              onChangeMode={(nextPreview) => {
-                setPreviewMode(nextPreview);
-                if (!nextPreview) requestAnimationFrame(() => editorRef.current?.focus());
-              }}
-              onFormat={(action) => editorRef.current?.format(action)}
+              items={p.questions}
+              queued={p.queuedQuestions}
+              canAnswer={submission.live && !p.blocked}
+              onAnswer={p.onAnswer}
             />
           ) : null}
-
-          {editorExpanded && previewMode && voiceDictation.phase === "idle" ? (
-            <div className="composer-preview-pane composer-pane-in">
-              <UserMessageContent
-                text={[
-                  editorText.trim(),
-                  ...materials
-                    .filter((m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet")
-                    .map(formatSnippetForPrompt),
-                ]
-                  .filter(Boolean)
-                  .join("\n\n")}
-                mentions={editorMentions}
-                foldable={false}
-                workspaceId={p.workspaceId}
-                workspacePath={currentWsObj?.path}
-                onCopy={(txt) => void writeClipboardText(txt)}
-              />
-            </div>
+          {p.followUps}
+          {p.beforeSend ? (
+            <span className="sr-only" role="status">
+              {showPreparation ? preparation?.label : null}
+            </span>
           ) : null}
-
-          {/* Single-layer @tiptap/core rich-token editor (kept mounted as direct child of .composer for compact grid) */}
-          <DraftEditor
-            target={p.target}
-            prefixLength={prefixLength}
-            ref={editorRef}
-            selectionTarget={api.platform.desktop?.windows ? p.target : undefined}
-            workspaceId={p.workspaceId}
-            tokens={editorMentions}
-            className={editorExpanded && previewMode && voiceDictation.phase === "idle" ? "is-hidden" : undefined}
-            placeholder={
-              voiceDictation.phase !== "idle"
-                ? voiceDictation.placeholder
-                : goalMode && !hardBlocked
-                  ? t("goal.placeholder")
-                  : placeholder
-            }
-            ariaLabel={t("composer.input")}
-            disabled={hardBlocked}
-            expanded={editorExpanded}
-            autoFocus={!!p.autoFocus && !isVirtualKb && !isTabletWeb}
-            enterKeyHint={isVirtualKb ? "enter" : sendKeyPref === "enter" ? "send" : "enter"}
-            triggerOpen={Boolean(trigger)}
-            onChange={(text, tokens) => {
-              foldedCaretLock.disarm();
-              editorTokensRef.current = tokens;
-              if (!isRecallingRef.current) recallIdxRef.current = -1;
-              if (goalMode) setDraft(`${goalMode.invokeText} ${text}`, [goalMode, ...tokens]);
-              else setDraft(text, tokens);
-              if (submission.error && !submission.error.unknown) submission.setError(null);
-            }}
-            onTriggerChange={(next) => {
-              if (!next) {
-                dismissedTriggerRef.current = null;
+          {outboxItems.length > 0 && p.agentId ? (
+            <section className="outbox-bar" aria-label={t(outboxLabel)}>
+              <div className="outbox-head">
+                {outboxItems.some((item) => item.status === "sending") ? (
+                  <span className="spin" aria-hidden="true" />
+                ) : (
+                  <Icon name="clock" cls="xs" />
+                )}
+                <span className="outbox-title">{t(outboxLabel)}</span>
+                {queuedCount > 0 && <span className="outbox-count num">{t("outbox.count", { n: queuedCount })}</span>}
+              </div>
+              <div className="outbox-list">
+                {outboxItems.map((item) => {
+                  const isSending = item.status === "sending";
+                  const isFailed = item.status === "failed";
+                  const checking = item.status === "checking";
+                  const unconfirmed = item.status === "unconfirmed";
+                  const showRetry = submission.live && !isSending && !checking;
+                  return (
+                    <div key={item.id} className="outbox-row" data-status={item.status}>
+                      <div className="outbox-copy">
+                        <span className="outbox-text ell">
+                          <CompactInlineText text={item.text || "—"} mentions={item.mentions} />
+                        </span>
+                        {(isFailed || unconfirmed) && item.error ? (
+                          <span className="outbox-err ell" role="alert">
+                            {item.error}
+                          </span>
+                        ) : null}
+                      </div>
+                      <span className={`outbox-state is-${item.status}`}>
+                        {isSending ? <span className="spin" aria-hidden="true" /> : null}
+                        <span>
+                          {t(
+                            unconfirmed
+                              ? "turn.unknownBadge"
+                              : checking
+                                ? "composer.checkingSend"
+                                : isSending
+                                  ? "outbox.statusSending"
+                                  : isFailed
+                                    ? "outbox.statusFailed"
+                                    : "outbox.statusQueued",
+                          )}
+                        </span>
+                      </span>
+                      <div className="outbox-acts">
+                        {showRetry ? (
+                          <button type="button" className="btn xs ghost" onClick={() => p.onRetryOutbox?.(item.id)}>
+                            {t(unconfirmed ? "queue.checkReceipt" : isFailed ? "outbox.retry" : "composer.send")}
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          className="btn xs ghost"
+                          disabled={isSending || checking}
+                          onClick={() => {
+                            if (p.agentId) outboxStore.getState().remove(p.agentId, item.id);
+                          }}
+                        >
+                          {t("outbox.cancel")}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
+          {p.agentId ? (
+            <>
+              <ActivitySlot key={`goal:${p.agentId}`}>
+                {shelfGoal && (exec?.capabilities.goals || exec?.capabilities.goalState) ? (
+                  <GoalDock
+                    goal={shelfGoal}
+                    actions={goals}
+                    disabled={!submission.live || Boolean(p.blocked)}
+                    readOnly={!exec.capabilities.goals}
+                    agentState={p.agentState}
+                    onOpenEditor={goals.openEditor}
+                  />
+                ) : null}
+              </ActivitySlot>
+              <ActivitySlot key={`plan:${p.agentId}`}>
+                {p.plan ? (
+                  <PlanDock key={p.plan.id} item={p.plan} executing={Boolean(p.running && submission.live)} />
+                ) : null}
+              </ActivitySlot>
+            </>
+          ) : null}
+          {goalDraft && (!shelfGoal || !goalDraft.args || goalToolsUnavailable) ? (
+            <GoalCommandPreview
+              {...goalDraft}
+              mode={!!goalMode}
+              readOnly={perm === "read-only"}
+              hasSession={!!p.agentId}
+              stage={(arg) => {
+                if (api.ui.getState().drafts[p.target] !== detail) return;
+                // Leave goal mode in one controlled update. An imperative editor
+                // transaction would re-apply the previous mode's command prefix.
+                setDraft(`/${goalDraft.command.name} ${arg}`, []);
+                editorRef.current?.focus();
                 setTrigger(null);
-                return;
-              }
-              const key = `${next.kind}:${next.from}:${next.to}:${next.query}`;
-              if (dismissedTriggerRef.current === key) return;
-              dismissedTriggerRef.current = null;
-              setTrigger((prev) => ({
-                ...next,
-                sel: prev && prev.kind === next.kind && prev.query === next.query ? prev.sel : 0,
-              }));
+              }}
+            />
+          ) : null}
+          {p.autoResumeBar ? (
+            <AutoResumeBar
+              bar={p.autoResumeBar}
+              live={submission.live}
+              blocked={!!p.blocked || !!p.onSendReviewRequired}
+              canSend={gates.send.enabled}
+            />
+          ) : null}
+        </>
+      }
+      input={{
+        prefixLength,
+        historyPrompts: p.historyPrompts,
+        onSend: (alternate) => void send(p.running && alternate && altHow ? altHow : undefined),
+        selectionTarget: api.platform.desktop?.windows ? p.target : undefined,
+        workspaceId: p.workspaceId,
+        tokens: editorMentions,
+        placeholder:
+          voiceDictation.phase !== "idle"
+            ? voiceDictation.placeholder
+            : goalMode && !hardBlocked
+              ? t("goal.placeholder")
+              : undefined,
+        autoFocus: !!p.autoFocus && !isVirtualKb && !isTabletWeb,
+        onChange: (text, tokens) => {
+          editorTokensRef.current = tokens;
+          if (goalMode) setDraft(`${goalMode.invokeText} ${text}`, [goalMode, ...tokens]);
+          else setDraft(text, tokens);
+          if (submission.error && !submission.error.unknown) submission.setError(null);
+        },
+        onLeadingCommandChange: setLeadingCmd,
+        onKeyDown: (e, shortcut) => {
+          if (effortShortcut.handle(e, shortcut)) return true;
+          const handled = picker.input.onKeyDown(e);
+          if (handled !== undefined) return handled;
+          if (goalMode && !trigger && (e.key === "Escape" || (e.key === "Backspace" && !editorText))) {
+            e.preventDefault();
+            exitGoal();
+            return true;
+          }
+          return undefined;
+        },
+      }}
+      picker={picker}
+      canExpand={controls.canExpand}
+      toolbar={(() => {
+        const goalModeNode = goalMode ? (
+          <button
+            type="button"
+            className="chip goal-mode"
+            aria-pressed="true"
+            aria-label={t("goal.leave")}
+            data-tip={t("goal.leave")}
+            onClick={exitGoal}
+          >
+            <Icon name="goal" />
+            <span>{t("goal.mode")}</span>
+            <Icon name="x" cls="xs" />
+          </button>
+        ) : null;
+        const permNode = (
+          <PermChip
+            btnRef={permBtnRef}
+            gates={gates}
+            perm={perm}
+            resolved={p.current ? null : resolvedPerm}
+            permPrefs={permPrefs}
+            workspaceId={permissionWorkspaceId}
+            isConversation={Boolean(p.current && p.onConfigure)}
+            pendingApprovals={p.pendingApprovals ?? 0}
+            busy={permBusy}
+            showMemoryActions={permSurface !== "companion"}
+            confirmFull={confirmFullAccessIfNeeded}
+            onPick={(m) => void configure({ perm: m }, { notifyPerm: Boolean(p.onConfigure) })}
+            onSaveWorkspaceDefault={async () => {
+              const saved = await updatePermissionPrefs((prev) =>
+                recordPermissionChoice(prev, {
+                  mode: perm,
+                  workspaceId: permissionWorkspaceId,
+                  origin: "explicit_save",
+                }),
+              );
+              if (!saved) return;
+              api.overlays.toast(t("perm.memorySavedToast", { label: t(`perm.${perm}`) }), { kind: "ok" });
             }}
-            onLeadingCommandChange={setLeadingCmd}
-            onPasteFiles={ingestFiles}
-            onPasteLongText={handlePasteLongText}
-            onFocus={() => {
-              if (blurTimerRef.current) {
-                clearTimeout(blurTimerRef.current);
-                blurTimerRef.current = null;
-              }
-              p.onEditorFocus?.();
-            }}
-            onBlur={() => {
-              foldedCaretLock.disarm();
-              if (!mountedRef.current || hidden || mentionInteractingRef.current) return;
-              if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
-              blurTimerRef.current = setTimeout(() => {
-                blurTimerRef.current = null;
-                if (!mountedRef.current || mentionInteractingRef.current) return;
-                if (mentionPopRef.current?.contains(document.activeElement)) return;
-                setTrigger(null);
-              }, 150);
-            }}
-            onKeyDown={(e) => {
-              const shortcut = resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["conversation"] });
-              if (effortShortcut.handle(e, shortcut)) return true;
-              if (shortcut === "expand-composer") {
-                e.preventDefault();
-                toggleEditorExpanded();
-                return true;
-              }
-              // Trigger popup navigation (clamped safely against async list shrinks + scrollIntoView)
-              if (trigger && filtered.length) {
-                const safeSel = Math.min(trigger.sel, filtered.length - 1);
-                if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-                  if (e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return false;
-                  e.preventDefault();
-                  const d = e.key === "ArrowDown" ? 1 : -1;
-                  const nextSel = (safeSel + d + filtered.length) % filtered.length;
-                  setTrigger({ ...trigger, sel: nextSel });
-                  requestAnimationFrame(() => {
-                    mentionPopRef.current
-                      ?.querySelectorAll<HTMLElement>('[role="option"]')
-                      [nextSel]?.scrollIntoView({ block: "nearest" });
-                  });
-                  return true;
-                }
-                if (e.key === "Enter" || (e.key === "Tab" && !e.ctrlKey && !e.metaKey && !e.altKey)) {
-                  e.preventDefault();
-                  const hit = filtered[safeSel];
-                  if (hit) pickCandidate(hit);
-                  return true;
-                }
-              }
-              if (e.key === "Escape" && trigger) {
-                e.preventDefault();
-                e.stopPropagation();
-                dismissedTriggerRef.current = `${trigger.kind}:${trigger.from}:${trigger.to}:${trigger.query}`;
-                setTrigger(null);
-                return true;
-              }
-              if (goalMode && !trigger && (e.key === "Escape" || (e.key === "Backspace" && !editorText))) {
-                e.preventDefault();
-                exitGoal();
-                return true;
-              }
-              // Empty-input ↑ / ↓ recall previous sent messages
-              if (
-                (e.key === "ArrowUp" || e.key === "ArrowDown") &&
-                !e.shiftKey &&
-                !e.metaKey &&
-                !e.ctrlKey &&
-                !trigger &&
-                !goalMode &&
-                p.historyPrompts &&
-                p.historyPrompts.length > 0 &&
-                (editorRef.current?.isEmpty() || recallIdxRef.current >= 0)
-              ) {
-                if (e.key === "ArrowUp") {
-                  const nextIdx = Math.min(p.historyPrompts.length - 1, recallIdxRef.current + 1);
-                  const recalled = p.historyPrompts[nextIdx];
-                  if (recalled) {
-                    e.preventDefault();
-                    recallIdxRef.current = nextIdx;
-                    isRecallingRef.current = true;
-                    try {
-                      editorRef.current?.setText(recalled);
-                    } finally {
-                      isRecallingRef.current = false;
-                    }
-                    return true;
-                  }
-                } else if (recallIdxRef.current >= 0) {
-                  e.preventDefault();
-                  const nextIdx = recallIdxRef.current - 1;
-                  recallIdxRef.current = nextIdx;
-                  isRecallingRef.current = true;
-                  try {
-                    editorRef.current?.setText(nextIdx >= 0 ? (p.historyPrompts[nextIdx] ?? "") : "");
-                  } finally {
-                    isRecallingRef.current = false;
-                  }
-                  return true;
-                }
-              }
-              // Configurable Enter vs ⌘Enter send (virtual keyboards always insert newline on Enter)
-              if (e.key === "Enter") {
-                if (isVirtualKb) return false;
-                if (e.repeat && voiceDictation.undo) {
-                  e.preventDefault();
-                  return true;
-                }
-                const mod = e.metaKey || e.ctrlKey;
-                if (sendKeyPref === "mod-enter") {
-                  if (!mod) return false; // Enter inserts newline in mod-enter mode
-                  e.preventDefault();
-                  if (p.running && e.shiftKey && altHow) void send(altHow);
-                  else void send();
-                  return true;
-                }
-                if (e.shiftKey) return false;
-                e.preventDefault();
-                if (p.running && mod && altHow) void send(altHow);
-                else void send();
-                return true;
-              }
-              return false;
+            onForgetWorkspaceMemory={async () => {
+              const saved = await updatePermissionPrefs((prev) =>
+                forgetWorkspacePermission(prev, permissionWorkspaceId),
+              );
+              if (!saved) return;
+              if (!p.current) setPrefs({ perm: null });
+              api.overlays.toast(t("perm.memoryClearedToast"), { kind: "ok" });
             }}
           />
-
-          {/* Unified Tier-4 glass trigger popover (@ files/agents/worktrees, / commands & skills, # git diffs) */}
-          {trigger ? (
-            <ComposerTriggerPop
-              popRef={mentionPopRef}
-              trigger={trigger}
-              sections={triggerSections}
-              flat={filtered}
-              totalAvailable={totalAvailable}
-              exec={exec}
-              branchName={currentWsObj?.branch ?? null}
-              filesLoaded={files !== null}
-              fileSearchLive={fileSearch.live}
-              fileSearchError={fileSearch.error}
-              onRetryFiles={fileSearch.retry}
-              slashSyncing={slash.syncing}
-              slashProbeError={slash.probeError}
-              onRefreshSlash={slash.forceRefresh}
-              onOpenLibrary={() => {
-                setTrigger(null);
-                api.go("library");
-              }}
-              virtualKb={isVirtualKb}
-              onSelect={pickCandidate}
-              onHoverIndex={(idx) => setTrigger((prev) => (prev ? { ...prev, sel: idx } : prev))}
-              onSwitchTrigger={(nextKind) => {
-                dismissedTriggerRef.current = null;
-                editorRef.current?.switchTrigger(nextKind, { from: trigger.from, to: trigger.to });
-              }}
-              onInteractStart={() => {
-                mentionInteractingRef.current = true;
-                if (blurTimerRef.current) {
-                  clearTimeout(blurTimerRef.current);
-                  blurTimerRef.current = null;
-                }
-              }}
-              onInteractEnd={() => {
-                mentionInteractingRef.current = false;
-              }}
-              onScrollKeepFocus={() => {
-                if (blurTimerRef.current) {
-                  clearTimeout(blurTimerRef.current);
-                  blurTimerRef.current = null;
-                }
-              }}
-            />
-          ) : null}
-
-          {(() => {
-            const attachNode = (
-              <AttachChip
-                workspaceId={p.workspaceId}
-                gates={gates}
-                studio={
-                  liveOrigin && (!api.host.directory || source?.local)
-                    ? () =>
-                        void openVideoStudio(
-                          api,
-                          p.workspaceId,
-                          p.agentId,
-                          () => mountedRef.current && liveOriginRef.current === liveOrigin,
-                        )
-                    : undefined
-                }
-                liveEntry={
-                  liveOrigin
-                    ? { origin: liveOrigin, count: liveCount, busy: launchingLive, open: handleLiveEntry }
-                    : undefined
-                }
-                materialCount={materials.length}
-                savedDraft={controls.empty && !materials.length ? p.savedDraft : undefined}
-                builtinSkills={hardBlocked || !submission.live ? undefined : p.builtinSkills}
-                {...pickers}
-                insertAt={() => {
-                  dismissedTriggerRef.current = null;
-                  editorRef.current?.triggerSymbol("@");
-                }}
-                insertHash={
-                  currentWsObj?.git && !currentWsObj.unavailable
-                    ? () => {
-                        dismissedTriggerRef.current = null;
-                        editorRef.current?.triggerSymbol("#");
-                      }
-                    : undefined
-                }
-                goal={
-                  exec &&
-                  !goalMode &&
-                  !/^\s*\//.test(detail) &&
-                  !hardBlocked &&
-                  (exec.capabilities.goals || exec.capabilities.slashCommands)
-                    ? {
-                        exec,
-                        workspaceId: p.workspaceId,
-                        agentId: p.agentId,
-                        select: (command) => enterGoal(command),
-                      }
-                    : undefined
-                }
-                insertSlash={() => {
-                  dismissedTriggerRef.current = null;
-                  editorRef.current?.triggerSymbol("/");
-                }}
-              />
-            );
-            const goalModeNode = goalMode ? (
-              <button
-                type="button"
-                className="chip goal-mode"
-                aria-pressed="true"
-                aria-label={t("goal.leave")}
-                data-tip={t("goal.leave")}
-                onClick={exitGoal}
-              >
-                <Icon name="goal" />
-                <span>{t("goal.mode")}</span>
-                <Icon name="x" cls="xs" />
-              </button>
-            ) : null;
-            const mentionNode = (
-              <button
-                type="button"
-                className={`chip icon mention-toggle${trigger?.kind === "@" ? " on" : ""}`}
-                data-composer-mention=""
-                disabled={hardBlocked}
-                aria-label={t("composer.mentionBtn")}
-                aria-expanded={trigger?.kind === "@"}
-                aria-haspopup="listbox"
-                data-tip={t("composer.mentionBtnTip")}
-                data-kbd={isVirtualKb ? undefined : "@"}
-                onPointerDown={(e) => {
-                  mentionInteractingRef.current = true;
-                  if (e.pointerType === "mouse") e.preventDefault();
-                  if (blurTimerRef.current) {
-                    clearTimeout(blurTimerRef.current);
-                    blurTimerRef.current = null;
+        );
+        const orchNode = p.orch ? (
+          <ComposerOrchChip
+            suite={p.orch.suite}
+            profile={p.orch.profile}
+            graphLaunchMode={p.orch.graphLaunchMode}
+            suitesCatalog={p.orch.suitesCatalog}
+            suitesLoading={Boolean(p.orch.suitesLoading)}
+            profilesCatalog={p.orch.profilesCatalog}
+            profilesLoading={Boolean(p.orch.profilesLoading)}
+            library={p.orch.library}
+            workspaceId={p.workspaceId}
+            parentExecutor={execId}
+            disabled={Boolean(p.orch.disabled || hardBlocked || !submission.live)}
+            busy={Boolean(p.orch.busy)}
+            {...(p.orch.onOpenStudio ? { onOpenStudio: p.orch.onOpenStudio } : {})}
+            onChange={p.orch.onChange}
+            onSelectStarter={
+              p.orch.onSelectStarter ??
+              ((_suiteName, prompt) => {
+                setDraft(prompt, []);
+                editorRef.current?.focus();
+              })
+            }
+          />
+        ) : null;
+        const execNode = (
+          <ExecChip
+            buttonRef={execChipRef}
+            onOpenAccounts={
+              p.onOpenDraftAccounts
+                ? () => {
+                    if (execChipRef.current) draftAccounts.current?.(execChipRef.current);
                   }
-                }}
-                onPointerUp={() => {
-                  mentionInteractingRef.current = false;
-                }}
-                onPointerCancel={() => {
-                  mentionInteractingRef.current = false;
-                }}
-                onClick={() => {
-                  mentionInteractingRef.current = false;
-                  if (trigger?.kind === "@") {
-                    dismissedTriggerRef.current = `${trigger.kind}:${trigger.from}:${trigger.to}:${trigger.query}`;
-                    setTrigger(null);
-                    editorRef.current?.focus();
-                  } else {
-                    dismissedTriggerRef.current = null;
-                    editorRef.current?.triggerMention();
+                : undefined
+            }
+            workspaceId={p.workspaceId}
+            executors={executors}
+            exec={exec}
+            execId={execId}
+            fixed={!!p.fixedExecutor}
+            fixedReason={p.fixedExecutorReason}
+            busy={switchingExecutor !== null}
+            busyLabel={switchingExecutor ? t("composer.exec.switching", { name: switchingExecutor }) : undefined}
+            resumableExecutors={p.resumableExecutors}
+            resumableSessionDeltas={p.resumableSessionDeltas}
+            revertExecutor={p.revertExecutor}
+            pinnedDefaultExecutor={permSurface !== "companion" ? composerMemory.defaultExecutor : undefined}
+            onPinDefaultExecutor={
+              !p.fixedExecutor && !p.onSwitchExecutor && permSurface !== "companion"
+                ? async (nextExecId) => {
+                    if (!(await updateComposerMemory((prev) => pinDefaultExecutor(prev, nextExecId)))) return;
+                    if (nextExecId) {
+                      const name = executors.find((x) => x.id === nextExecId)?.name ?? nextExecId;
+                      api.overlays.toast(t("composer.exec.pinnedToast", { name }), { kind: "ok" });
+                    } else {
+                      api.overlays.toast(t("composer.exec.clearedDefaultToast"), { kind: "ok" });
+                    }
                   }
-                }}
-              >
-                <Icon name="at" />
-              </button>
-            );
-            const permNode = (
-              <PermChip
-                btnRef={permBtnRef}
-                gates={gates}
-                perm={perm}
-                resolved={p.current ? null : resolvedPerm}
-                permPrefs={permPrefs}
-                workspaceId={permissionWorkspaceId}
-                isConversation={Boolean(p.current && p.onConfigure)}
-                pendingApprovals={p.pendingApprovals ?? 0}
-                busy={permBusy}
-                showMemoryActions={permSurface !== "companion"}
-                confirmFull={confirmFullAccessIfNeeded}
-                onPick={(m) => void configure({ perm: m }, { notifyPerm: Boolean(p.onConfigure) })}
-                onSaveWorkspaceDefault={async () => {
-                  const saved = await updatePermissionPrefs((prev) =>
-                    recordPermissionChoice(prev, {
-                      mode: perm,
-                      workspaceId: permissionWorkspaceId,
-                      origin: "explicit_save",
-                    }),
-                  );
-                  if (!saved) return;
-                  api.overlays.toast(t("perm.memorySavedToast", { label: t(`perm.${perm}`) }), { kind: "ok" });
-                }}
-                onForgetWorkspaceMemory={async () => {
-                  const saved = await updatePermissionPrefs((prev) =>
-                    forgetWorkspacePermission(prev, permissionWorkspaceId),
-                  );
-                  if (!saved) return;
-                  if (!p.current) setPrefs({ perm: null });
-                  api.overlays.toast(t("perm.memoryClearedToast"), { kind: "ok" });
-                }}
-              />
-            );
-            const orchNode = p.orch ? (
-              <ComposerOrchChip
-                suite={p.orch.suite}
-                profile={p.orch.profile}
-                graphLaunchMode={p.orch.graphLaunchMode}
-                suitesCatalog={p.orch.suitesCatalog}
-                suitesLoading={Boolean(p.orch.suitesLoading)}
-                profilesCatalog={p.orch.profilesCatalog}
-                profilesLoading={Boolean(p.orch.profilesLoading)}
-                library={p.orch.library}
-                workspaceId={p.workspaceId}
-                parentExecutor={execId}
-                disabled={Boolean(p.orch.disabled || hardBlocked || !submission.live)}
-                busy={Boolean(p.orch.busy)}
-                {...(p.orch.onOpenStudio ? { onOpenStudio: p.orch.onOpenStudio } : {})}
-                onChange={p.orch.onChange}
-                onSelectStarter={
-                  p.orch.onSelectStarter ??
-                  ((_suiteName, prompt) => {
-                    setDraft(prompt, []);
-                    editorRef.current?.focus();
-                  })
-                }
-              />
-            ) : null;
-            const expandNode = showExpandToggle ? (
+                : undefined
+            }
+            onPick={handlePickExecutor}
+          />
+        );
+        const modelNode = gates.models ? (
+          <ModelChip
+            ref={modelChipRef}
+            agentId={p.agentId}
+            draftAuth={p.draftAuth}
+            effortShortcut={effortShortcut.hint}
+            scopedCatalog={!!catalog.refreshAccount}
+            loading={catalog.loading}
+            exec={exec as ExecutorInfo}
+            workspaceId={p.workspaceId}
+            allowNativeDefault
+            modelId={pending ? pending.model : selection.model}
+            observed={p.current?.observed}
+            effortDelivery={p.current?.effortDelivery}
+            effort={pending ? pending.effort : selection.effort}
+            fast={(pending ? pending.fast : selection.fast) ?? null}
+            {...(exec ? modelPickerPreferences(api, p.workspaceId, exec, composerMemory) : {})}
+            onPick={(c) => void configure(c)}
+          />
+        ) : null;
+        const contextRingNode = (
+          <ContextRing
+            {...(p.agentId ? { agentId: p.agentId } : {})}
+            {...(p.paneId ? { paneId: p.paneId } : {})}
+            usage={p.usage ?? null}
+            contextUsage={p.contextUsage ?? null}
+            canCompact={Boolean(exec?.capabilities.compact && p.onCompact)}
+            running={p.running}
+            {...(p.onCompact ? { onCompact: p.onCompact } : {})}
+          />
+        );
+        const stop = p.running
+          ? {
+              stopping,
+              disabled: !gates.stop.enabled || !p.onStop || !submission.live,
+              tip: stopping
+                ? t("composer.stopping")
+                : preparing
+                  ? t("composer.preparing")
+                  : gates.stop.enabled
+                    ? t("composer.stop")
+                    : t(gates.stop.reason ?? "composer.stop.unsupported"),
+              run: () => {
+                if (stopping || !p.onStop) return;
+                setStopping(true);
+                void Promise.resolve(p.onStop()).then(
+                  (ok) => {
+                    if (ok === false && mountedRef.current) setStopping(false);
+                  },
+                  () => {
+                    if (mountedRef.current) setStopping(false);
+                  },
+                );
+              },
+            }
+          : undefined;
+        const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
+        return {
+          before: (stopButton: ReactNode) => (
+            <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
+          ),
+          hidden: voiceDictation.phase !== "idle",
+          onFind: p.onFind,
+          permission: permNode,
+          mode: goalModeNode,
+          controls: orchNode,
+          executor: (
+            <>
+              {execNode}
+              {modelNode}
+            </>
+          ),
+          context: contextRingNode,
+          extra: voiceNode,
+          stop,
+          pending: showPreparing ? (
+            <button
+              type="button"
+              className="send queue-send is-preparing"
+              aria-disabled={!storageIssue}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => (storageIssue ? api.openSettings("host") : void send())}
+            >
+              <span>{t(storageIssue ? "host.spaceHelp" : "composer.preparing")}</span>
+            </button>
+          ) : null,
+          commandButton:
+            p.running && armedCommand && canRunArmed ? (
               <button
                 type="button"
-                className={`chip icon${editorExpanded ? " on" : ""}`}
-                aria-pressed={editorExpanded}
-                aria-label={t(editorExpanded ? "composer.collapse" : "composer.expand")}
-                data-tip={t(editorExpanded ? "composer.collapse" : "composer.expand")}
-                data-kbd={isVirtualKb ? undefined : expandKbd}
-                onClick={toggleEditorExpanded}
-              >
-                <Icon name={editorExpanded ? "down" : "up"} cls="xs" />
-              </button>
-            ) : null;
-            const execNode = (
-              <ExecChip
-                buttonRef={execChipRef}
-                onOpenAccounts={
-                  p.onOpenDraftAccounts
-                    ? () => {
-                        if (execChipRef.current) draftAccounts.current?.(execChipRef.current);
-                      }
-                    : undefined
-                }
-                workspaceId={p.workspaceId}
-                executors={executors}
-                exec={exec}
-                execId={execId}
-                fixed={!!p.fixedExecutor}
-                fixedReason={p.fixedExecutorReason}
-                busy={switchingExecutor !== null}
-                busyLabel={switchingExecutor ? t("composer.exec.switching", { name: switchingExecutor }) : undefined}
-                resumableExecutors={p.resumableExecutors}
-                resumableSessionDeltas={p.resumableSessionDeltas}
-                revertExecutor={p.revertExecutor}
-                pinnedDefaultExecutor={permSurface !== "companion" ? composerMemory.defaultExecutor : undefined}
-                onPinDefaultExecutor={
-                  !p.fixedExecutor && !p.onSwitchExecutor && permSurface !== "companion"
-                    ? async (nextExecId) => {
-                        if (!(await updateComposerMemory((prev) => pinDefaultExecutor(prev, nextExecId)))) return;
-                        if (nextExecId) {
-                          const name = executors.find((x) => x.id === nextExecId)?.name ?? nextExecId;
-                          api.overlays.toast(t("composer.exec.pinnedToast", { name }), { kind: "ok" });
-                        } else {
-                          api.overlays.toast(t("composer.exec.clearedDefaultToast"), { kind: "ok" });
-                        }
-                      }
-                    : undefined
-                }
-                onPick={handlePickExecutor}
-              />
-            );
-            const modelNode = gates.models ? (
-              <ModelChip
-                ref={modelChipRef}
-                agentId={p.agentId}
-                draftAuth={p.draftAuth}
-                effortShortcut={effortShortcut.hint}
-                scopedCatalog={!!catalog.refreshAccount}
-                loading={catalog.loading}
-                exec={exec as ExecutorInfo}
-                workspaceId={p.workspaceId}
-                allowNativeDefault
-                modelId={pending ? pending.model : selection.model}
-                observed={p.current?.observed}
-                effortDelivery={p.current?.effortDelivery}
-                effort={pending ? pending.effort : selection.effort}
-                fast={(pending ? pending.fast : selection.fast) ?? null}
-                {...(exec ? modelPickerPreferences(api, p.workspaceId, exec, composerMemory) : {})}
-                onPick={(c) => void configure(c)}
-              />
-            ) : null;
-            const contextRingNode = (
-              <ContextRing
-                {...(p.agentId ? { agentId: p.agentId } : {})}
-                {...(p.paneId ? { paneId: p.paneId } : {})}
-                usage={p.usage ?? null}
-                contextUsage={p.contextUsage ?? null}
-                canCompact={Boolean(exec?.capabilities.compact && p.onCompact)}
-                running={p.running}
-                {...(p.onCompact ? { onCompact: p.onCompact } : {})}
-              />
-            );
-            const stopButton = p.running ? (
-              <StopButton
-                stopping={stopping}
-                disabled={!gates.stop.enabled || !p.onStop || !submission.live || stopping}
-                data-tip={
-                  stopping
-                    ? t("composer.stopping")
-                    : preparing
-                      ? t("composer.preparing")
-                      : gates.stop.enabled
-                        ? t("composer.stop")
-                        : t(gates.stop.reason ?? "composer.stop.unsupported")
-                }
-                aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-                onClick={() => {
-                  if (stopping || !p.onStop) return;
-                  triggerHaptic(api.platform, api.ui, "light");
-                  setStopping(true);
-                  void Promise.resolve(p.onStop()).then(
-                    (ok) => {
-                      if (ok === false && mountedRef.current) setStopping(false);
-                    },
-                    () => {
-                      if (mountedRef.current) setStopping(false);
-                    },
-                  );
-                }}
-              />
-            ) : null;
-            const voiceNode = <VoiceDictationButton voice={voiceDictation} disabled={hardBlocked} />;
-            const runningPrimarySend = (
-              <QueueButton
-                mode={how}
-                sending={!!sending}
-                label={how === "steer" ? t("composer.steer") : t("composer.queue")}
+                className="send queue-send"
                 disabled={!canSend}
-                aria-label={how === "steer" ? t("composer.steerAria") : t("composer.queueAria")}
-                data-tip={how === "steer" ? t("composer.steerTip") : t("composer.queueTip")}
+                aria-label={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
+                data-tip={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
                 data-kbd={isVirtualKb ? undefined : primaryKbd}
                 onClick={() => void send()}
-              />
-            );
-            return (
-              <>
-                <VoiceDictationBar voice={voiceDictation} inlinePreview compact={isMobile} stopButton={stopButton} />
-                <div
-                  className="cbar"
-                  hidden={voiceDictation.phase !== "idle"}
-                  data-mobile={isMobile ? "true" : undefined}
-                >
-                  <div className="l">
-                    {attachNode}
-                    {isMobile ? (
-                      <div className="cbar-strip">
-                        {execNode}
-                        {modelNode}
-                        {goalModeNode}
-                        {permNode}
-                        {orchNode}
-                        {mentionNode}
-                        {contextRingNode}
-                        {expandNode}
-                      </div>
-                    ) : (
-                      <>
-                        {mentionNode}
-                        {permNode}
-                        {goalModeNode}
-                        {orchNode}
-                        {expandNode}
-                      </>
-                    )}
-                  </div>
-                  <div className="r">
-                    {!isMobile ? (
-                      <>
-                        {execNode}
-                        {modelNode}
-                        {contextRingNode}
-                      </>
-                    ) : null}
-                    {voiceNode}
-                    {showPreparing ? (
-                      <button
-                        type="button"
-                        className="send queue-send is-preparing"
-                        aria-disabled={!storageIssue}
-                        onMouseDown={(event) => event.preventDefault()}
-                        onClick={() => (storageIssue ? api.openSettings("host") : void send())}
-                      >
-                        <span>{t(storageIssue ? "host.spaceHelp" : "composer.preparing")}</span>
-                      </button>
-                    ) : p.running ? (
-                      <>
-                        {armedCommand && canRunArmed ? (
-                          <button
-                            type="button"
-                            className="send queue-send"
-                            disabled={!canSend}
-                            aria-label={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
-                            data-tip={t("composer.slash.runCmd", { cmd: `/${armedCommand.name}` })}
-                            data-kbd={isVirtualKb ? undefined : primaryKbd}
-                            onClick={() => void send()}
-                          >
-                            <Icon name="play" cls="xs" />
-                            <span>{t("composer.slash.run")}</span>
-                          </button>
-                        ) : hasSendablePayload ? (
-                          altHow ? (
-                            <div className="send-split has-alt">
-                              {runningPrimarySend}
-                              <button
-                                type="button"
-                                className="send-alt"
-                                data-how={altHow}
-                                disabled={!canSend}
-                                aria-label={altHow === "steer" ? t("composer.steerAria") : t("composer.queueAria")}
-                                data-tip={altHow === "steer" ? t("composer.steerTip") : t("composer.queueTip")}
-                                data-kbd={isVirtualKb ? undefined : altKbd}
-                                onClick={() => void send(altHow)}
-                              >
-                                <Icon name={altHow === "steer" ? "bolt" : "up"} cls="xs" />
-                                <span>{altHow === "steer" ? t("composer.steer") : t("composer.queue")}</span>
-                              </button>
-                            </div>
-                          ) : (
-                            runningPrimarySend
-                          )
-                        ) : null}
-                        {stopButton}
-                      </>
-                    ) : (
-                      <SendButton
-                        sending={!!sending && !preparation}
-                        progress={preparation && showPreparation ? <Icon name={preparation.icon} /> : null}
-                        startLabel={p.newDraft ? (p.startLabel ?? t("composer.start")) : undefined}
-                        disabled={!canSend}
-                        aria-busy={preparation ? true : undefined}
-                        aria-label={preparation?.label ?? sendLabel}
-                        data-tip={preparation ? undefined : sendLabel}
-                        data-kbd={isVirtualKb ? undefined : primaryKbd}
-                        onClick={() => void send()}
-                      />
-                    )}
-                  </div>
-                </div>
-              </>
-            );
-          })()}
-          {preparing ? (
-            !submission.pending && (storageIssue || attemptedTarget === p.target) ? (
-              <div className={storageIssue ? "blocked-note err" : "blocked-note"} role="status">
-                <Icon name="info" cls="xs" />
-                <span>
-                  {t(
-                    storageIssue === "storage_full"
-                      ? "host.noSpace"
-                      : storageIssue
-                        ? "host.checkData"
-                        : hasUnrecoverableUploadErr || hasUploading
-                          ? "composer.notSentAttachments"
-                          : "composer.notSent",
-                  )}
-                </span>
-              </div>
-            ) : null
-          ) : p.blocked ? (
-            <div className={`blocked-note${p.blocked.err ? " err" : ""}`}>
-              <Icon name="info" cls="xs" />
-              <span>{p.blocked.text}</span>
-              {p.blocked.action ? (
-                <button
-                  type="button"
-                  className="link-btn"
-                  onClick={
-                    p.blocked.action.run === "permissions" ? () => permBtnRef.current?.click() : p.blocked.action.run
-                  }
-                >
-                  {p.blocked.action.label}
-                </button>
-              ) : null}
-              {p.blocked.secondaryAction && (
-                <button type="button" className="link-btn" onClick={p.blocked.secondaryAction.run}>
-                  {p.blocked.secondaryAction.label}
-                </button>
+              >
+                <Icon name="play" cls="xs" />
+                <span>{t("composer.slash.run")}</span>
+              </button>
+            ) : null,
+          submit: {
+            disabled: !canSend,
+            sending: !!sending && (p.running || !preparation),
+            hasPayload: hasSendablePayload,
+            mode: p.running ? how : undefined,
+            alternate:
+              p.running && altHow
+                ? { mode: altHow, shortcut: isVirtualKb ? undefined : altKbd, run: () => void send(altHow) }
+                : undefined,
+            progress: preparation && showPreparation ? <Icon name={preparation.icon} /> : null,
+            startLabel: p.newDraft ? (p.startLabel ?? t("composer.start")) : undefined,
+            busy: !!preparation,
+            label: p.running ? undefined : (preparation?.label ?? sendLabel),
+          },
+        };
+      })()}
+    >
+      {preparing ? (
+        !submission.pending && (storageIssue || attemptedTarget === p.target) ? (
+          <div className={storageIssue ? "blocked-note err" : "blocked-note"} role="status">
+            <Icon name="info" cls="xs" />
+            <span>
+              {t(
+                storageIssue === "storage_full"
+                  ? "host.noSpace"
+                  : storageIssue
+                    ? "host.checkData"
+                    : hasUnrecoverableUploadErr || hasUploading
+                      ? "composer.notSentAttachments"
+                      : "composer.notSent",
               )}
-            </div>
-          ) : showReadiness && exec ? (
-            <div className={probing ? "blocked-note" : "blocked-note err"} role="status">
-              <Icon name="info" cls="xs" />
-              <span>
-                {gates.send.detail ?? t(gates.send.reason ?? "composer.exec.error")}
-                {exec.readiness.status === "needs-login" && exec.readiness.loginCommand
-                  ? ` · ${t("composer.exec.loginHint", { cmd: exec.readiness.loginCommand })}`
-                  : ""}
-              </span>
-            </div>
+            </span>
+          </div>
+        ) : null
+      ) : p.blocked ? (
+        <div className={`blocked-note${p.blocked.err ? " err" : ""}`}>
+          <Icon name="info" cls="xs" />
+          <span>{p.blocked.text}</span>
+          {p.blocked.action ? (
+            <button
+              type="button"
+              className="link-btn"
+              onClick={
+                p.blocked.action.run === "permissions" ? () => permBtnRef.current?.click() : p.blocked.action.run
+              }
+            >
+              {p.blocked.action.label}
+            </button>
           ) : null}
-          {submission.pending && !sending ? (
-            <div className="blocked-note" role="status">
-              <Icon name="info" cls="xs" />
-              <span>
-                {!submission.authorityChanged && !submission.pending.checkingReceipt && submission.error?.unknown
-                  ? submission.error.message
-                  : t(
-                      submission.authorityChanged
-                        ? "err.hostResourceMissing"
-                        : submission.pending.outcomeUnknown && !submission.pending.checkingReceipt
-                          ? "turn.unknownBadge"
-                          : "composer.checkingSend",
-                    )}
-              </span>
-              {!submission.authorityChanged && !submission.pending.checkingReceipt && (
-                <button
-                  type="button"
-                  className="link-btn"
-                  disabled={!submission.live}
-                  onClick={() => void submission.submit()}
-                >
-                  {t("queue.checkReceipt")}
-                </button>
-              )}
-            </div>
-          ) : null}
-          {(!submission.pending && submission.error) || configureError ? (
-            <div className="blocked-note err" role="alert">
-              <Icon name="info" cls="xs" />
-              <span>
-                {submission.error
-                  ? t(submission.error.unknown ? "composer.sendUnknown" : "composer.sendFailed", {
-                      message: submission.error.message,
-                    })
-                  : configureError}
-              </span>
-            </div>
-          ) : null}
+          {p.blocked.secondaryAction && (
+            <button type="button" className="link-btn" onClick={p.blocked.secondaryAction.run}>
+              {p.blocked.secondaryAction.label}
+            </button>
+          )}
         </div>
-      </div>
-    </div>
+      ) : showReadiness && exec ? (
+        <div className={probing ? "blocked-note" : "blocked-note err"} role="status">
+          <Icon name="info" cls="xs" />
+          <span>
+            {gates.send.detail ?? t(gates.send.reason ?? "composer.exec.error")}
+            {exec.readiness.status === "needs-login" && exec.readiness.loginCommand
+              ? ` · ${t("composer.exec.loginHint", { cmd: exec.readiness.loginCommand })}`
+              : ""}
+          </span>
+        </div>
+      ) : null}
+      {submission.pending && !sending ? (
+        <div className="blocked-note" role="status">
+          <Icon name="info" cls="xs" />
+          <span>
+            {!submission.authorityChanged && !submission.pending.checkingReceipt && submission.error?.unknown
+              ? submission.error.message
+              : t(
+                  submission.authorityChanged
+                    ? "err.hostResourceMissing"
+                    : submission.pending.outcomeUnknown && !submission.pending.checkingReceipt
+                      ? "turn.unknownBadge"
+                      : "composer.checkingSend",
+                )}
+          </span>
+          {!submission.authorityChanged && !submission.pending.checkingReceipt && (
+            <button
+              type="button"
+              className="link-btn"
+              disabled={!submission.live}
+              onClick={() => void submission.submit()}
+            >
+              {t("queue.checkReceipt")}
+            </button>
+          )}
+        </div>
+      ) : null}
+      {(!submission.pending && submission.error) || configureError ? (
+        <div className="blocked-note err" role="alert">
+          <Icon name="info" cls="xs" />
+          <span>
+            {submission.error
+              ? t(submission.error.unknown ? "composer.sendUnknown" : "composer.sendFailed", {
+                  message: submission.error.message,
+                })
+              : configureError}
+          </span>
+        </div>
+      ) : null}
+    </ComposerView>
   );
 });
 
-export function AttachChip(p: {
+type ComposerFrame = React.ComponentProps<typeof ComposerSurface>;
+type Uploads = ReturnType<typeof useComposerUploads>;
+type Materials = React.ComponentProps<typeof ComposerMaterials>;
+type ComposerTools = Pick<
+  Parameters<typeof useAttachmentMenu>[0],
+  "studio" | "liveEntry" | "savedDraft" | "builtinSkills" | "goal"
+> & {
+  changes?: boolean;
+  slash?: boolean;
+};
+type ComposerInput = Omit<
+  ComposerFrame["input"],
+  | "previewMode"
+  | "setPreviewMode"
+  | "preview"
+  | "placeholder"
+  | "ariaLabel"
+  | "disabled"
+  | "onPasteFiles"
+  | "onPasteLongText"
+> & { placeholder?: string | undefined };
+
+export function draftPreviewText(text: string, materials: DraftMaterial[]) {
+  return [
+    text.trim(),
+    ...materials
+      .filter((m): m is Extract<DraftMaterial, { kind: "snippet" }> => m.kind === "snippet")
+      .map(formatSnippetForPrompt),
+  ]
+    .filter(Boolean)
+    .join("\n\n");
+}
+
+// Each connection supplies its own store, reads and commands. Keep the editor,
+// material lifecycle, shortcuts and toolbar composition identical across grants.
+export function ComposerView({
+  owner,
+  uploads,
+  gates,
+  tools,
+  triggers,
+  materials,
+  updateMaterials,
+  surface,
+  input,
+  previewText,
+  workspacePath,
+  reader,
+  running,
+  newDraft,
+  allowUploads = true,
+  toolbar,
+  drop,
+  ...frame
+}: Omit<ComposerFrame, "input" | "target" | "materials" | "beforeInput"> &
+  Pick<Materials, "owner" | "materials" | "updateMaterials"> &
+  (
+    | { input: ComposerInput & { prefixLength: number }; reader?: never }
+    | { input: ComposerInput & { value: string }; reader: NonNullable<Materials["reader"]> }
+  ) & {
+    uploads: Uploads;
+    gates: ComposerGates;
+    tools: ComposerTools;
+    triggers: ReturnType<typeof useComposerTriggerState>;
+    newDraft: boolean;
+    previewText: string;
+    workspacePath?: string | undefined;
+    running: boolean;
+    allowUploads?: boolean;
+  }) {
+  const t = useT();
+  const { editorRef, previewMode, setPreviewMode } = surface;
+  const { trigger, dismissedTriggerRef } = triggers;
+  const { pickers, ingestFiles, attachmentInputs, uploadMaterial, removeMaterial } = uploads;
+  const preview = previewMode && !frame.voicePhase;
+  const scoped = !!reader;
+  const insert = (symbol: "#" | "/") => {
+    dismissedTriggerRef.current = null;
+    editorRef.current?.triggerSymbol(symbol);
+  };
+  const { changes, slash, ...options } = tools;
+  const attachments = useAttachmentMenu({
+    ...options,
+    workspaceId: owner.workspaceId,
+    gates,
+    materialCount: materials.length,
+    ...pickers,
+    allowUploads,
+    insertHash: changes ? () => insert("#") : undefined,
+    ...(slash && { insertSlash: () => insert("/") }),
+  });
+  const expandSnippetToEditor = useCallback(
+    (mat: Extract<DraftMaterial, { kind: "snippet" }>) => {
+      editorRef.current?.insertText(mat.content);
+      updateMaterials((list) => list.filter((m) => m.id !== mat.id));
+    },
+    [editorRef, updateMaterials],
+  );
+
+  const handlePasteLongText = useCallback(
+    (text: string, meta?: LongPasteClassification): boolean => {
+      const lineCount = meta?.lineCount ?? text.split("\n").length;
+      const pasteKind = meta?.kind ?? "text";
+      const pasteMode: "text" | "code" = pasteKind === "code" || pasteKind === "log" ? "code" : "text";
+      const chipKey =
+        pasteKind === "code"
+          ? "composer.pasteChipCode"
+          : pasteKind === "log"
+            ? "composer.pasteChipLog"
+            : "composer.pasteChip";
+      updateMaterials((list) => [
+        ...list,
+        {
+          id: newId("paste"),
+          kind: "snippet",
+          name: t(chipKey, { lines: lineCount }),
+          content: text,
+          lineCount,
+          collapsiblePaste: true,
+          pasteMode,
+          ...(meta?.lang ? { lang: meta.lang } : {}),
+        },
+      ]);
+      return true;
+    },
+    [t, updateMaterials],
+  );
+
+  return (
+    <ComposerSurface
+      {...frame}
+      target={owner.target}
+      surface={surface}
+      materials={materials.length > 0}
+      drop={{ ...drop, ...(allowUploads && { ingestFiles }) }}
+      beforeInput={
+        <>
+          {allowUploads && attachmentInputs}
+          {(!scoped || materials.length > 0) && (
+            <ComposerMaterials
+              owner={owner}
+              materials={materials}
+              updateMaterials={updateMaterials}
+              uploadMaterial={uploadMaterial}
+              removeMaterial={removeMaterial}
+              expandSnippetToEditor={expandSnippetToEditor}
+              {...(reader && { reader })}
+            />
+          )}
+        </>
+      }
+      input={{
+        ...input,
+        historyPrompts: !frame.goal && !trigger ? input.historyPrompts : undefined,
+        previewMode: preview,
+        setPreviewMode,
+        preview:
+          surface.editorExpanded && preview ? (
+            <UserMessageContent
+              text={draftPreviewText(previewText, materials)}
+              {...(scoped
+                ? { inert: true }
+                : {
+                    mentions: input.tokens,
+                    workspaceId: owner.workspaceId,
+                    workspacePath,
+                    onCopy: (txt: string) => void writeClipboardText(txt),
+                  })}
+              foldable={false}
+            />
+          ) : null,
+        placeholder:
+          input.placeholder ??
+          surface.placeholder({
+            blocked: !!frame.blocked && !scoped,
+            running,
+            start: newDraft ? t("composer.ph.new") : undefined,
+          }),
+        ariaLabel: t("composer.input"),
+        disabled: !!frame.blocked,
+        ...(allowUploads && { onPasteFiles: ingestFiles }),
+        onPasteLongText: handlePasteLongText,
+      }}
+      toolbar={{ ...toolbar, ...((allowUploads || changes) && { attachments }) }}
+    />
+  );
+}
+
+function ComposerMaterials({
+  owner: p,
+  materials,
+  updateMaterials,
+  uploadMaterial,
+  removeMaterial,
+  expandSnippetToEditor,
+  reader,
+}: {
+  owner: Pick<ComposerProps, "target" | "paneId" | "workspaceId" | "agentId">;
+  materials: DraftMaterial[];
+  updateMaterials: (fn: (list: DraftMaterial[]) => DraftMaterial[]) => void;
+  uploadMaterial: ReturnType<typeof useComposerUploads>["uploadMaterial"];
+  removeMaterial: ReturnType<typeof useComposerUploads>["removeMaterial"];
+  expandSnippetToEditor?: (mat: Extract<DraftMaterial, { kind: "snippet" }>) => void;
+  reader?: Pick<import("@ramulus/client").HostClient, "readAttachment">;
+}) {
+  const api = useShell();
+  const t = useT();
+  const lightbox = useImageLightbox();
+  useDraftMaterialPulseVersion();
+  const [brokenThumbUrls, setBrokenThumbUrls] = useState<ReadonlySet<string>>(() => new Set());
+  const markThumbBroken = useCallback((url: string) => {
+    if (!url) return;
+    setBrokenThumbUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }, []);
+
+  const imageMaterials = materials.filter((m): m is Extract<DraftMaterial, { kind: "image" }> => m.kind === "image");
+  const chipMaterials = materials.filter((m) => m.kind !== "image");
+
+  return (
+    <>
+      {/* Pending image thumbnails tray */}
+      {imageMaterials.length > 0 ? (
+        <DraftMaterials className="draft-materials draft-images" count={imageMaterials.length}>
+          {imageMaterials.map((img) => (
+            <div key={img.id} className="draft-material is-image" data-status={img.status}>
+              <button
+                type="button"
+                className="draft-image-open"
+                data-image-id={img.id}
+                title={img.error ? `${img.name} — ${img.error}` : img.name}
+                aria-label={img.error ? `${img.name}: ${img.error}` : img.name}
+                onClick={(ev) => {
+                  if (img.status === "error") {
+                    const errMsg = img.error || t("media.loadFailed");
+                    api.overlays.menu(ev.currentTarget, [
+                      { group: img.name },
+                      {
+                        label: t("common.retry"),
+                        icon: "reload",
+                        sub: errMsg,
+                        run: () => void uploadMaterial(img),
+                      },
+                      {
+                        label: t("common.delete"),
+                        icon: "trash",
+                        danger: true,
+                        run: () => removeMaterial(img),
+                      },
+                    ]);
+                    return;
+                  }
+                  if (lightbox && img.localUrl) {
+                    const openable = imageMaterials.filter((x) => x.localUrl);
+                    const thumbnails = draftThumbnails(ev.currentTarget);
+                    const startIdx = Math.max(
+                      0,
+                      openable.findIndex((x) => x.id === img.id),
+                    );
+                    lightbox.open(
+                      openable.map((x) => ({
+                        id: x.id,
+                        thumbnail: thumbnails.get(x.id),
+                        name: x.name,
+                        fileName: x.name,
+                        mime: x.mime || x.ref?.mime || null,
+                        previewUrl: x.localUrl,
+                        width: x.width,
+                        height: x.height,
+                        size: x.size,
+                        ...(() => {
+                          const refId = x.ref?.id;
+                          const readAttachment = (reader ?? api.host.client).readAttachment;
+                          return refId && readAttachment
+                            ? {
+                                loadFull: (signal: AbortSignal) => readAttachment(refId, { variant: "full", signal }),
+                                loadRawFull: (signal: AbortSignal) =>
+                                  readAttachment(refId, { variant: "full", signal }),
+                              }
+                            : {};
+                        })(),
+                      })),
+                      startIdx,
+                    );
+                  }
+                }}
+              >
+                {img.localUrl && !brokenThumbUrls.has(img.localUrl) ? (
+                  <img src={img.localUrl} alt={img.name} onError={() => markThumbBroken(img.localUrl)} />
+                ) : (
+                  <span className="draft-img-veil" aria-hidden="true">
+                    <Icon name="camera" cls="sm" />
+                  </span>
+                )}
+                {img.status === "uploading" ? (
+                  <span className="draft-img-veil">
+                    <span className="spin" />
+                  </span>
+                ) : img.status === "error" ? (
+                  <span className="draft-img-veil is-err" title={img.error}>
+                    <Icon name="reload" cls="xs" />
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="draft-material-remove"
+                aria-label={t("common.delete")}
+                onClick={() => removeMaterial(img)}
+              >
+                <Icon name="x" cls="xs" />
+              </button>
+            </div>
+          ))}
+        </DraftMaterials>
+      ) : null}
+      {/* Non-image material chips (context bundles, files, snippets, browser captures, collapsed pastes) */}
+      {chipMaterials.length > 0 ? (
+        <DraftMaterials className="draft-materials draft-material-chips" count={chipMaterials.length}>
+          {chipMaterials.map((mat) => {
+            if (mat.kind === "context_bundle") {
+              return (
+                <ContextBundleChip
+                  key={mat.id}
+                  mat={mat}
+                  paneId={p.paneId}
+                  onUpdate={(next) => updateMaterials((list) => list.map((m) => (m.id === mat.id ? next : m)))}
+                  onRemove={() => removeMaterial(mat)}
+                />
+              );
+            }
+            const isFileSnippet = mat.kind === "snippet" && Boolean(mat.sourcePath);
+            const isQuoteSnippet =
+              mat.kind === "snippet" && !isFileSnippet && Boolean(mat.sourceKind && mat.sourceKind !== "file");
+            const snippetNote = mat.kind === "snippet" ? (mat.note?.trim() ?? "") : "";
+            const hasSnippetNote = Boolean(snippetNote);
+            const snippetBaseName = isFileSnippet ? (mat.sourcePath?.split(/[\\/]/).at(-1) ?? mat.name) : mat.name;
+            const snippetLoc =
+              mat.kind === "snippet"
+                ? mat.lineStart != null
+                  ? mat.lineEnd != null && mat.lineEnd !== mat.lineStart
+                    ? `L${mat.lineStart}–${mat.lineEnd}`
+                    : `L${mat.lineStart}`
+                  : mat.sourceTurnIndex != null && mat.sourceTurnIndex > 0
+                    ? `#T${mat.sourceTurnIndex}`
+                    : (mat.locationLabel ?? "")
+                : "";
+            const pulsed = isDraftMaterialPulsed(p.target, mat.id);
+            const iconName: IconName =
+              mat.kind === "snippet"
+                ? hasSnippetNote
+                  ? "annotate"
+                  : isQuoteSnippet
+                    ? "quote"
+                    : mat.pasteMode === "text" && mat.collapsiblePaste
+                      ? "file"
+                      : "code"
+                : mat.kind === "capture"
+                  ? "globe"
+                  : "clip";
+            const status = mat.kind === "file" ? mat.status : mat.kind === "capture" && mat.error ? "error" : "ready";
+            return (
+              <div
+                key={mat.id}
+                className={`draft-material${isFileSnippet ? " is-file-snippet" : ""}${isQuoteSnippet ? " is-quote-snippet" : ""}${hasSnippetNote ? " is-annotated" : ""}`}
+                data-status={status}
+                data-pulsed={pulsed ? "true" : undefined}
+              >
+                <button
+                  type="button"
+                  className="draft-material-open"
+                  aria-haspopup={mat.kind === "snippet" ? "dialog" : undefined}
+                  title={
+                    mat.kind === "snippet"
+                      ? undefined
+                      : (mat.kind === "file" || mat.kind === "capture") && mat.error
+                        ? mat.error
+                        : mat.name
+                  }
+                  onPointerEnter={(ev) => {
+                    if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
+                    const anchor = ev.currentTarget;
+                    hoverCard.schedule({
+                      pointer: ev,
+                      key: `snippet-peek:${mat.id}`,
+                      anchor,
+                      side: "top",
+                      size: "default",
+                      ariaLabel: mat.name,
+                      group: "attachment",
+                      render: (ctx) => <SnippetHoverPeek snippet={mat} onOpenEditor={() => anchor.click()} ctx={ctx} />,
+                    });
+                  }}
+                  onPointerLeave={(ev) => {
+                    if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
+                    hoverCard.scheduleClose(`snippet-peek:${mat.id}`);
+                  }}
+                  onPointerDown={() => {
+                    if (mat.kind === "snippet") hoverCard.close(`snippet-peek:${mat.id}`);
+                  }}
+                  onClick={(ev) => {
+                    if (mat.kind === "snippet") {
+                      const targetSnippet = mat;
+                      const hostConvEl = ev.currentTarget.closest(".conv");
+                      api.overlays.popover(
+                        ev.currentTarget,
+                        (close) => (
+                          <SnippetPopover
+                            initial={targetSnippet}
+                            onUpdate={(next) =>
+                              updateMaterials((list) => list.map((m) => (m.id === targetSnippet.id ? next : m)))
+                            }
+                            onExpandInline={(current) => {
+                              close();
+                              expandSnippetToEditor?.(current);
+                            }}
+                            onJumpToSource={
+                              targetSnippet.sourcePath
+                                ? (current) => {
+                                    if (!current.sourcePath) return;
+                                    const jumpWs = current.sourceWorkspaceId ?? p.workspaceId;
+                                    openWorkspaceFile(api, {
+                                      workspaceId: jumpWs,
+                                      path: current.sourcePath,
+                                      ...(current.lineStart != null ? { line: current.lineStart } : {}),
+                                      ...(current.lineEnd != null ? { endLine: current.lineEnd } : {}),
+                                      paneId: p.paneId,
+                                    });
+                                  }
+                                : targetSnippet.sourceKind === "conversation" && targetSnippet.sourceTurnId
+                                  ? (current) => {
+                                      if (!current.sourceTurnId) return;
+                                      if (current.sourceAgentId && current.sourceAgentId !== p.agentId) {
+                                        api.openTab(agentKey(current.sourceAgentId), {
+                                          dest: "workbench",
+                                          beside: p.paneId ? { paneId: p.paneId } : true,
+                                        });
+                                        return;
+                                      }
+                                      const turnId = current.sourceTurnId;
+                                      const turnEl =
+                                        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+                                          ? hostConvEl?.querySelector<HTMLElement>(
+                                              `[data-msg-turn-id="${CSS.escape(turnId)}"]`,
+                                            )
+                                          : Array.from(
+                                              hostConvEl?.querySelectorAll<HTMLElement>("[data-msg-turn-id]") ?? [],
+                                            ).find((el) => el.dataset.msgTurnId === turnId);
+                                      turnEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+                                    }
+                                  : undefined
+                            }
+                            close={close}
+                          />
+                        ),
+                        { side: "top", align: "start", cls: "snippet-pop" },
+                      );
+                    } else if (
+                      (mat.kind === "file" && mat.status === "error") ||
+                      (mat.kind === "capture" && mat.error)
+                    ) {
+                      const errMsg = mat.error || t("media.loadFailed");
+                      api.overlays.menu(ev.currentTarget, [
+                        { group: mat.name },
+                        {
+                          label: t("common.retry"),
+                          icon: "reload",
+                          sub: errMsg,
+                          run: () => void uploadMaterial(mat),
+                        },
+                        {
+                          label: t("common.delete"),
+                          icon: "trash",
+                          danger: true,
+                          run: () => removeMaterial(mat),
+                        },
+                      ]);
+                    }
+                  }}
+                >
+                  <span className={`material-symbol${isFileSnippet || mat.kind === "file" ? " is-file-icon" : ""}`}>
+                    {mat.kind === "file" && mat.status === "uploading" ? (
+                      <span className="spin" />
+                    ) : isFileSnippet || mat.kind === "file" ? (
+                      <FileIcon name={snippetBaseName} />
+                    ) : (
+                      <Icon name={iconName} />
+                    )}
+                  </span>
+                  <span className="material-name">{isFileSnippet ? snippetBaseName : mat.name}</span>
+                  {snippetLoc ? (
+                    <span className="material-loc num">
+                      {snippetLoc}
+                      {mat.kind === "snippet" && mat.referenceOnly ? ` · ${t("sel.snippet.refShort")}` : ""}
+                    </span>
+                  ) : null}
+                  {hasSnippetNote ? (
+                    <span className="material-note" title={snippetNote}>
+                      {isFileSnippet ? <Icon name="annotate" cls="xs" /> : null}
+                      <span className="ell">{snippetNote}</span>
+                    </span>
+                  ) : null}
+                  {mat.kind === "snippet" && mat.sourceBranch ? (
+                    <span
+                      className="material-branch"
+                      title={t("sel.snippet.branchBadge", { branch: mat.sourceBranch })}
+                    >
+                      {mat.sourceBranch}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className="draft-material-remove"
+                  aria-label={t("common.delete")}
+                  onClick={() => removeMaterial(mat)}
+                >
+                  <Icon name="x" cls="xs" />
+                </button>
+              </div>
+            );
+          })}
+        </DraftMaterials>
+      ) : null}
+    </>
+  );
+}
+
+export function useAttachmentMenu(p: {
+  allowUploads?: boolean;
   workspaceId: string;
   studio?: (() => void) | undefined;
   liveEntry?:
@@ -3495,9 +3064,8 @@ export function AttachChip(p: {
   pickImage: (anchor: HTMLElement) => void;
   pickFile: (anchor: HTMLElement) => void;
   captureScreen?: ((mode: "screen" | "window") => void) | undefined;
-  insertAt: () => void;
   insertHash: (() => void) | undefined;
-  insertSlash: () => void;
+  insertSlash?: () => void;
   goal?: ComposerAttachMenuProps["goal"];
 }) {
   const api = useShell();
@@ -3513,7 +3081,7 @@ export function AttachChip(p: {
     ? false
     : t(p.gates.fileAttachment.reason ?? "composer.attach.fileUnsupported");
 
-  const openMenu = (anchor: HTMLElement) => {
+  const items = (anchor: HTMLElement): Omit<ComposerAttachMenuProps, "close"> => {
     const files: AttachMenuAction[] = p.touchSplit
       ? [
           {
@@ -3581,17 +3149,7 @@ export function AttachChip(p: {
         ]
       : [];
 
-    const insert: AttachMenuAction[] = [
-      {
-        id: "mention",
-        label: t("composer.attach.ref"),
-        detail: t("composer.attach.refDetail"),
-        icon: "at",
-        shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
-        ...(p.virtualKb ? {} : { kbd: "@" }),
-        run: p.insertAt,
-      },
-    ];
+    const insert: AttachMenuAction[] = [];
     if (p.insertHash) {
       insert.push({
         id: "changes",
@@ -3602,16 +3160,18 @@ export function AttachChip(p: {
         run: p.insertHash,
       });
     }
-    const tools: AttachMenuAction[] = [
-      {
-        id: "slash",
-        label: t("composer.attach.slash"),
-        detail: t("composer.attach.slashDetail"),
-        icon: "term",
-        ...(p.virtualKb ? {} : { kbd: "/" }),
-        run: p.insertSlash,
-      },
-    ];
+    const tools: AttachMenuAction[] = p.insertSlash
+      ? [
+          {
+            id: "slash",
+            label: t("composer.attach.slash"),
+            detail: t("composer.attach.slashDetail"),
+            icon: "term",
+            ...(p.virtualKb ? {} : { kbd: "/" }),
+            run: p.insertSlash,
+          },
+        ]
+      : [];
 
     if (p.studio) {
       // Reopening a minimized editor preserves its original workspace.
@@ -3684,28 +3244,9 @@ export function AttachChip(p: {
         },
       });
     }
-    openComposerAttachMenu(api.overlays, anchor, {
-      attachments: [...files, ...capture],
-      insert,
-      goal: p.goal,
-      tools,
-    });
+    return { attachments: p.allowUploads === false ? [] : [...files, ...capture], insert, goal: p.goal, tools };
   };
-
-  return (
-    <button
-      type="button"
-      className="chip icon"
-      data-composer-add=""
-      data-tip={t("composer.attach.tip")}
-      aria-label={t("composer.attach.label")}
-      aria-haspopup="menu"
-      onClick={(e) => openMenu(e.currentTarget)}
-    >
-      <Icon name="plus" />
-      {p.materialCount > 0 ? <span className="attach-badge num">{p.materialCount}</span> : null}
-    </button>
-  );
+  return { items, materialCount: p.materialCount };
 }
 
 const CONTEXT_BUNDLE_PRESETS: readonly ContextCarryPreset[] = ["compact", "standard", "full"];

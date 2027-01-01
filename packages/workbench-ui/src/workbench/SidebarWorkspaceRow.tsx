@@ -1,12 +1,19 @@
 import type { Agent, Workspace } from "@ramulus/core";
 import { joinLocalizedClauses } from "@ramulus/i18n/runtime";
-import { type DragEvent, memo, type RefObject, useLayoutEffect, useRef } from "react";
+import {
+  type ComponentProps,
+  type DragEvent,
+  memo,
+  type ReactNode,
+  type RefObject,
+  useLayoutEffect,
+  useRef,
+} from "react";
 import { useLocale, useT } from "../i18n.tsx";
 import { AgentMark, Icon } from "../icons.tsx";
 import { formatWorkspacePath } from "../model/tree.ts";
 import { useShell } from "../shell/context.ts";
 import type { Rail } from "../shell/rails.ts";
-import { TreeRow } from "../shell/TreeRow.tsx";
 import { paneOfKey } from "../state/layout.ts";
 import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import type { HoverCardTriggerProps } from "../ui/HoverCard.tsx";
@@ -15,7 +22,83 @@ import { openListedTab, switchWorkspace, workspaceMenuItems } from "./actions.ts
 import { agentKey } from "./keys.ts";
 import type { useAgentLabel } from "./labels.ts";
 import { formatWorktreeCreator } from "./model/agent-ownership.ts";
-import { type SidebarPreview, useSidebarPreview } from "./SidebarPreviewRow.tsx";
+import { SidebarMenuRow, type SidebarPreview, useSidebarPreview } from "./SidebarPreviewRow.tsx";
+
+export function SidebarWorkspacePreview({
+  preview,
+  ...row
+}: ComponentProps<typeof SidebarWorkspaceHeading> & { node: string; preview: () => SidebarPreview }) {
+  const triggers = useSidebarPreview(row.node, row.title, preview);
+  return <SidebarWorkspaceHeading {...row} {...triggers} />;
+}
+
+export function SidebarWorkspaceHeading({
+  mark,
+  tone,
+  tags,
+  detail,
+  create,
+  newAgentKbd,
+  totalItems,
+  attention,
+  onSelect,
+  onToggle,
+  open,
+  hov,
+  ...row
+}: ComponentProps<typeof SidebarMenuRow> & {
+  mark: ReactNode;
+  tone?: string;
+  tags?: ReactNode;
+  detail?: ReactNode;
+  create?: (() => void) | undefined;
+  newAgentKbd?: string | undefined;
+  totalItems: number;
+  attention: boolean;
+  onSelect: () => void;
+}) {
+  const t = useT();
+  const name = row.title;
+  return (
+    <SidebarMenuRow
+      cls="ws"
+      {...row}
+      {...(row.expandable ? { open: !!open, chevron: true, onToggle: () => onToggle?.() } : { onOpen: onSelect })}
+      meta={totalItems ? String(totalItems) : ""}
+      metaCls={attention ? "ws-count is-att" : "ws-count"}
+      menuLabel={t("ws.actions")}
+      two={
+        <span className="ws-two">
+          <span className="l1">
+            <span className={tone ? `wim ${tone}` : "wim"} aria-hidden="true">
+              {mark}
+            </span>
+            <span className="n">{name}</span>
+            {tags}
+          </span>
+          <span className="l2">{detail}</span>
+        </span>
+      }
+      hov={
+        <>
+          {create && (
+            <button
+              type="button"
+              className="ibtn"
+              data-tip={t("ws.newAgentIn", { name })}
+              data-kbd={newAgentKbd}
+              aria-label={t("ws.newAgentIn", { name })}
+              onClick={create}
+            >
+              <Icon name="plus" />
+            </button>
+          )}
+          {hov}
+        </>
+      }
+    />
+  );
+}
 
 interface WorkspaceCommands {
   toggle: () => void;
@@ -133,19 +216,59 @@ const WorkspaceRowView = memo(function WorkspaceRowView({
   ) : null;
 
   return (
-    <TreeRow
+    <SidebarWorkspaceHeading
       d={1 + depth}
       rails={rails}
       title={name}
       node={`w:${ws.id}`}
       cls={`ws${ws.unavailable ? " unav" : ""}${isFamilyChild ? " is-wt-child" : ""}`}
       expandable={expandable}
-      chevron={expandable}
       current={current}
       branchActive={branchActive}
-      {...(expandable
-        ? { open: expanded, onToggle: () => commands.current.toggle() }
-        : { onOpen: () => switchWorkspace(api, ws.id) })}
+      open={expanded}
+      onToggle={() => commands.current.toggle()}
+      onSelect={() => switchWorkspace(api, ws.id)}
+      totalItems={total}
+      attention={attention}
+      create={() => api.actions.newAgent(ws.id)}
+      newAgentKbd={newAgentKbd}
+      mark={<WorkspaceAvatar workspace={ws} size="sm" />}
+      tone={ws.role === "home" ? "is-home" : ws.role === "companion" ? "is-companion" : remote ? "is-remote" : ""}
+      tags={
+        <>
+          {ws.primary && name !== t("ws.primary") ? <span className="tag">{t("ws.primary")}</span> : null}
+          {!ws.worktree && ws.git?.repoSubpath ? <span className="tag mono">{ws.git.repoSubpath}</span> : null}
+          {ws.role === "companion" ? <span className="tag">{t("ws.companionSpace")}</span> : null}
+        </>
+      }
+      detail={
+        hostName ? (
+          <span className="ws-host" title={hostName}>
+            {hostName}
+          </span>
+        ) : ws.branch && (!ws.worktree || name !== ws.branch) ? (
+          <span className="ws-br">
+            <Icon name="branch" />
+            <span className="br">{ws.branch}</span>
+          </span>
+        ) : !ws.worktree ? (
+          <span className="br">{formatWorkspacePath(ws.path)}</span>
+        ) : null
+      }
+      hov={
+        ws.worktree && !ws.primary ? (
+          <button
+            type="button"
+            className="ibtn danger"
+            data-tip={t("wt.remove.oneClick")}
+            aria-label={t("wt.remove.oneClick")}
+            disabled={removeDisabled || removing}
+            onClick={() => commands.current.remove()}
+          >
+            {removing ? <span className="spin" /> : <Icon name="trash" />}
+          </button>
+        ) : null
+      }
       draggable={canReorderWs}
       onDragStart={canReorderWs ? (event) => commands.current.startDrag(event) : undefined}
       onDragEnd={clearDrag}
@@ -157,89 +280,13 @@ const WorkspaceRowView = memo(function WorkspaceRowView({
       onPointerLeave={onPointerLeave}
       onPointerDown={onPointerDown}
       signals={creatorShortcut}
-      meta={total ? String(total) : ""}
-      metaCls={attention ? "ws-count is-att" : "ws-count"}
-      onContextMenu={(e) => {
-        e.preventDefault();
-        api.overlays.menu(e.currentTarget, workspaceMenuItems(api, ws), {
-          point: { x: e.clientX, y: e.clientY },
-        });
-      }}
-      onLongPress={({ x, y }, anchor) => {
-        api.overlays.menu(
-          anchor,
-          withTouchReorder(
-            workspaceMenuItems(api, ws),
-            canWsUp ? () => moveWorkspace("up") : null,
-            canWsDown ? () => moveWorkspace("down") : null,
-          ),
-          { point: { x, y } },
-        );
-      }}
-      two={
-        <span className="ws-two">
-          <span className="l1">
-            <span
-              className={`wim${ws.role === "home" ? " is-home" : ws.role === "companion" ? " is-companion" : remote ? " is-remote" : ""}`}
-              aria-hidden="true"
-            >
-              <WorkspaceAvatar workspace={ws} size="sm" />
-            </span>
-            <span className="n">{name}</span>
-            {ws.primary && name !== t("ws.primary") ? <span className="tag">{t("ws.primary")}</span> : null}
-            {!ws.worktree && ws.git?.repoSubpath ? <span className="tag mono">{ws.git.repoSubpath}</span> : null}
-            {ws.role === "companion" ? <span className="tag">{t("ws.companionSpace")}</span> : null}
-          </span>
-          <span className="l2">
-            {hostName ? (
-              <span className="ws-host" title={hostName}>
-                {hostName}
-              </span>
-            ) : ws.branch && (!ws.worktree || name !== ws.branch) ? (
-              <span className="ws-br">
-                <Icon name="branch" />
-                <span className="br">{ws.branch}</span>
-              </span>
-            ) : !ws.worktree ? (
-              <span className="br">{formatWorkspacePath(ws.path)}</span>
-            ) : null}
-          </span>
-        </span>
-      }
-      hov={
-        <>
-          <button
-            type="button"
-            className="ibtn"
-            data-tip={t("ws.newAgentIn", { name })}
-            data-kbd={newAgentKbd}
-            aria-label={t("ws.newAgentIn", { name })}
-            onClick={() => api.actions.newAgent(ws.id)}
-          >
-            <Icon name="plus" />
-          </button>
-          {ws.worktree && !ws.primary ? (
-            <button
-              type="button"
-              className="ibtn danger"
-              data-tip={t("wt.remove.oneClick")}
-              aria-label={t("wt.remove.oneClick")}
-              disabled={removeDisabled || removing}
-              onClick={() => commands.current.remove()}
-            >
-              {removing ? <span className="spin" /> : <Icon name="trash" />}
-            </button>
-          ) : null}
-          <button
-            type="button"
-            className="ibtn"
-            aria-label={t("ws.actions")}
-            aria-haspopup="menu"
-            onClick={(e) => api.overlays.menu(e.currentTarget, workspaceMenuItems(api, ws), { align: "end" })}
-          >
-            <Icon name="more" />
-          </button>
-        </>
+      menu={() => workspaceMenuItems(api, ws)}
+      touchMenu={() =>
+        withTouchReorder(
+          workspaceMenuItems(api, ws),
+          canWsUp ? () => moveWorkspace("up") : null,
+          canWsDown ? () => moveWorkspace("down") : null,
+        )
       }
     />
   );

@@ -63,6 +63,8 @@ export function Sharing({
   const [selected, setSelected] = useState(
     status.workspaceIds.filter((id) => workspaceOptions.some((w) => w.id === id && !w.replacement)),
   );
+  const [fileWrite, setFileWrite] = useState(!!status.fileWrite);
+  const [gitDiff, setGitDiff] = useState(!!status.gitDiff);
   const [ceiling, setCeiling] = useState(status.ceiling);
   const panel = useRef<HTMLElement>(null);
   const addressHint = useId();
@@ -92,6 +94,8 @@ export function Sharing({
           workspaceOptions.flatMap((w) => (w.replacement && selected.includes(w.id) ? [[w.id, w.replacement]] : [])),
         ),
       }),
+      ...(reg && (edit ? ceiling === "collaborate" && fileWrite : status.fileWrite) && { fileWrite: true }),
+      ...(reg && (edit ? gitDiff : status.gitDiff) && { gitDiff: true }),
       ceiling: reg ? (edit ? ceiling : status.ceiling) : "read",
     });
     setStatus(next);
@@ -143,6 +147,8 @@ export function Sharing({
     setPaths(candidates);
     setManual(!candidates.length);
     setSelected(status.workspaceIds.filter((id) => workspaceOptions.some((w) => w.id === id && !w.replacement)));
+    setGitDiff(!!status.gitDiff);
+    setFileWrite(!!status.fileWrite);
     setCeiling(runner ? status.ceiling : "read");
     setTouched(false);
     setAddress(fixed?.origin ?? "");
@@ -335,6 +341,15 @@ export function Sharing({
           </WizardOptionGroup>
           <small>{t(workspaceOptions.length ? "team.shareHint" : "team.noSpaces")}</small>
         </WizardSection>
+        <WizardOptionCard
+          compact
+          mode="check"
+          icon="compare"
+          title={t("team.diff")}
+          description={t("team.diffHint")}
+          selected={gitDiff}
+          onSelect={() => setGitDiff(!gitDiff)}
+        />
         {runner && (
           <WizardSection title={t("team.ceiling")}>
             <WizardOptionGroup label={t("team.ceiling")} layout="grid">
@@ -350,6 +365,17 @@ export function Sharing({
                 />
               ))}
             </WizardOptionGroup>
+            {ceiling === "collaborate" && (
+              <WizardOptionCard
+                compact
+                mode="check"
+                icon="edit"
+                title={t("team.fileWrite")}
+                description={t("team.fileWriteHint")}
+                selected={fileWrite}
+                onSelect={() => setFileWrite(!fileWrite)}
+              />
+            )}
           </WizardSection>
         )}
         <div className="tm-routes">

@@ -2,12 +2,11 @@ import { createHostStore, type TeamConnection } from "@ramulus/client";
 import type { TeamHostEntry } from "@ramulus/core";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createStore } from "zustand/vanilla";
 import { createFixtureClient } from "../fixtures/index.ts";
 import { webPlatform } from "../platform.ts";
 import * as uiStore from "../state/ui-store.ts";
 import { Workbench } from "../Workbench.tsx";
-import { type Draft, teamDirectoryFor } from "../workbench/teams/sessions.ts";
+import { createTeamViewState, teamDirectoryFor } from "../workbench/teams/sessions.ts";
 import * as mobileShell from "./lazy-mobile-shell.tsx";
 
 const original = [window.innerWidth, window.innerHeight] as const;
@@ -68,7 +67,7 @@ describe("phone Workbench presentation", () => {
     }
   });
 
-  it("uses the same Host, thread and read access in the mobile list, detail and tab switcher", async () => {
+  it("keeps read access and the selected thread across both Workbench views, phone and desktop", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     const ui = uiStore.createUiStore(null);
@@ -82,8 +81,7 @@ describe("phone Workbench presentation", () => {
           team: "Design",
           host: { name: "Studio", hostId: "studio" } as TeamHostEntry,
           session: {
-            paths: new Map(),
-            drafts: createStore<Record<string, Draft>>(() => ({})),
+            ...createTeamViewState(),
             connection: { files: vi.fn(async () => ({ text: null, entries: [] })) } as unknown as TeamConnection,
             view: {
               protocol: "team.v1",
@@ -123,16 +121,116 @@ describe("phone Workbench presentation", () => {
     );
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
-      const row = '.mob-tree-project[aria-label="Design · Studio"] .mob-agent-main';
-      await waitFor(() => expect(el(row)?.textContent).toContain("Review notes"));
+      const row = '[data-tab-key="team:binding:shared:one"] .mob-agent-main';
+      await waitFor(() => expect(el(`.mob-card-list ${row}`)?.textContent).toContain("Review notes"));
+      expect(el(row)?.textContent).toContain("Design · Studio · Documents");
+      expect(el(row)?.closest("[data-mobile-agent-id]")).toBeNull();
+      const count = () => Number(el('.mob-chip[aria-selected="true"] .num')?.textContent);
+      await waitFor(() => expect(el(linked)).toBeTruthy());
+      const total = count();
+      const previous = directory.store.getState();
+      act(() => directory.store.setState([], true));
+      await waitFor(() => expect(count()).toBe(total - 1));
+      act(() => directory.store.setState(previous, true));
+      await choose(/^工作树 按项目和工作树查找对话$/);
+      const project = '.mob-tree-project[aria-label="Design · Studio"]';
+      await waitFor(() => expect(el(`${project} ${row}`)).toBeTruthy());
+      expect(el(`${project} [data-act="new-in-worktree"]`)).toBeNull();
+      const heading = el(`${project} .mob-tree-label`)!;
+      fireEvent.click(heading);
+      expect(heading.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(heading);
+      expect(heading.getAttribute("aria-expanded")).toBe("true");
       fireEvent.click(el(row)!);
       await waitFor(() => expect(el(".team-conv")?.textContent).toContain("Ready"));
       expect(el(".team-conv .composer")).toBeNull();
+      expect(el('.app[data-mob-top-floating="true"] .mob-top[data-mode="detail"] .mob-conv-nav')).toBeTruthy();
       const title = await screen.findByRole("button", { name: /^切换标签，当前 Review notes/ });
       expect(title.textContent).toContain("只读 · Design · Studio · Documents");
       fireEvent.click(title);
       await waitFor(() => expect(el(".mob-tab-row.is-cur .mob-tab-title")?.textContent).toContain("Review notes"));
       expect(el(".mob-tab-row.is-cur .mob-tab-sub")?.textContent).toContain("只读 · Design · Studio · Documents");
+      fireEvent.keyDown(document, { key: "Escape" });
+      act(() => resize(1440, 900));
+      const workspace = '.sb-wb-tree .row.ws[data-node="team:binding:shared:"]';
+      const thread = '.sb-wb-tree .row.agent[data-node="team:binding:shared:one"]';
+      await waitFor(() => expect(el(workspace)).toBeTruthy());
+      expect(el(thread)?.getAttribute("aria-current")).toBe("true");
+      expect(el(workspace)?.closest(".sb-proj-group")?.querySelector(".sb-project-create")).toBeNull();
+      expect(el('[data-act="crumb-project"]')?.textContent).toContain("Design · Studio");
+      expect(el('[data-act="crumb-ws"]')?.textContent).toContain("Documents");
+      expect(el(".crumb .cur")?.textContent).toContain("Review notes");
+      act(() => ui.getState().set((s) => ({ right: true, rtab: { ...s.rtab, workbench: "changes" } })));
+      const tabs = '.rtab-track[data-inspector="workbench"]';
+      await waitFor(() => expect(el(tabs)).toBeTruthy());
+      const controls = document.querySelectorAll<HTMLButtonElement>(`${tabs} [data-act="rtab"]`);
+      expect(controls).toHaveLength(4);
+      expect(Array.from(controls).every((control) => !control.disabled)).toBe(true);
+      expect(controls[1]?.getAttribute("aria-pressed")).toBe("true");
+      expect(await screen.findByText("更新共享 Host 后可查看 Git 变更。")).toBeTruthy();
+      fireEvent.click(controls[2]!);
+      await waitFor(() => expect(el(".sess-panel")?.textContent).toContain("Studio"));
+      fireEvent.click(controls[3]!);
+      await waitFor(() => expect(el(".struct-scroll")?.textContent).toContain("Review notes"));
+      fireEvent.click(controls[0]!);
+      expect(ui.getState().rtab.workbench).toBe("files");
+      const session = directory.store.getState()[0]!.session!;
+      const changes = vi.fn().mockResolvedValue({
+        branch: "launch",
+        files: [{ path: "Guide.md", status: "M", area: "unstaged", additions: 1, deletions: 1, untracked: false }],
+      });
+      const diff = vi.fn();
+      session.connection.workspaceChanges = changes;
+      session.connection.workspaceDiff = diff;
+      const turn = session.view.threads[0]!.turns[0]!;
+      turn.children = [{ id: "check", parent: null, title: "Check spelling", status: "completed" }];
+      turn.status = "running";
+      session.view.capabilities = { tree: true, changes: true, gitDiff: false };
+      session.view.runtime = { executor: "codex", model: "normal", models: [{ id: "normal" }] };
+      act(() =>
+        directory.store.setState((sources) => sources.map((source) => ({ ...source, session: { ...session } })), true),
+      );
+      fireEvent.click(controls[2]!);
+      await waitFor(() => expect(el(".sess-panel .sess-item")?.textContent).toContain("Review notes"));
+      expect(el(".sess-panel")?.textContent).toContain("codex");
+      fireEvent.click(controls[3]!);
+      await waitFor(() => expect(el(".struct-scroll")?.textContent).toContain("Check spelling"));
+      const prompt = el('.team-conv [data-find-entry="user:t"]')!;
+      const jump = vi.spyOn(prompt, "scrollIntoView");
+      fireEvent.click(el(".struct-tree .struct-row:last-child")!);
+      await waitFor(() => expect(jump).toHaveBeenCalledWith(expect.objectContaining({ block: "start" })));
+      jump.mockRestore();
+      fireEvent.click(controls[1]!);
+      await waitFor(() => expect(el(".cfile")?.textContent).toContain("Guide.md"));
+      expect(changes).toHaveBeenCalledExactlyOnceWith("shared", expect.anything());
+      expect(el(".commit-box")).toBeNull();
+      fireEvent.click(el(".cfile")!);
+      await waitFor(() =>
+        expect(session.connection.files).toHaveBeenCalledWith("shared", "Guide.md", expect.anything()),
+      );
+      expect(diff).not.toHaveBeenCalled();
+      fireEvent.click(el(thread)!);
+      await waitFor(() => expect(el(thread)?.getAttribute("aria-current")).toBe("true"));
+      el(workspace)?.focus();
+      fireEvent.keyDown(el(workspace)!, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(el(thread));
+      fireEvent.keyDown(el(thread)!, { key: "Enter" });
+      fireEvent.click(el(".sb-proj-head .wb-view-menu")!);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /^对话 从最近的对话接着聊$/ }));
+      await waitFor(() => expect(el(thread)?.classList.contains("sb-thread")).toBe(true));
+      expect(el(workspace)).toBeNull();
+      expect(el(thread)?.getAttribute("aria-current")).toBe("true");
+      expect(el(".sb-create .act-primary")?.hasAttribute("disabled")).toBe(true);
+      fireEvent.contextMenu(el(thread)!, { button: 2, clientX: 180, clientY: 250 });
+      const menu = await screen.findByRole("menu");
+      expect(menu.textContent).toContain("在旁边的窗组打开");
+      expect(menu.textContent).not.toMatch(/归档|新建对话|删除/);
+      fireEvent.keyDown(document, { key: "Escape" });
+      act(() => ui.getState().set((s) => ({ filter: { ...s.filter, workbench: "unrelated" } })));
+      await waitFor(() => expect(el(thread)).toBeNull());
+      act(() => ui.getState().set((s) => ({ filter: { ...s.filter, workbench: "alex" } })));
+      await waitFor(() => expect(el(thread)?.textContent).toContain("Review notes"));
+      expect(store.getState().agents.some((agent) => agent.id.startsWith("team:"))).toBe(false);
     } finally {
       cleanup();
       create.mockRestore();

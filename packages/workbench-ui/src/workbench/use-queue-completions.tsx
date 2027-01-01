@@ -1,11 +1,11 @@
 import type { ExecutorInfo, Mention } from "@ramulus/core";
-import { type RefObject, useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef } from "react";
 import { useEnsureDeferredSnapshot, useHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
 import { useShell } from "../shell/context.ts";
 import { useDeviceEnvironment } from "../shell/environment.ts";
-import { ComposerTriggerPop } from "./ComposerTriggerPop.tsx";
+import { useComposerPicker, useComposerTriggerState } from "./ComposerTriggerPop.tsx";
 import type { ComposerEditorHandle, ComposerTrigger } from "./LazyComposerEditor.tsx";
 import { fileMentions } from "./model/mentions.ts";
 import { type TriggerCandidate, useComposerTriggers, useOpenFilePaths } from "./use-composer-triggers.ts";
@@ -19,12 +19,14 @@ export function useQueueCompletions(
   agentId: string,
   exec: ExecutorInfo | undefined,
   enabled: boolean,
+  onMention: () => void,
 ) {
   const api = useShell();
   const t = useT();
   const env = useDeviceEnvironment();
-  const pop = useRef<HTMLDivElement>(null);
-  const [trigger, setTrigger] = useState<(ComposerTrigger & { sel: number }) | null>(null);
+  const box = useRef<HTMLFormElement>(null);
+  const state = useComposerTriggerState();
+  const { trigger, setTrigger } = state;
   const at = trigger?.kind === "@";
   const slashOpen = trigger?.kind === "/";
   const workspace = useHostTree((s) => s.workspaces.find((w) => w.id === workspaceId));
@@ -77,27 +79,29 @@ export function useQueueCompletions(
     );
     close();
   };
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (!trigger || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return false;
-    if (e.key === "Escape") {
-      e.stopPropagation();
-      close();
-    } else if (flat.length && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
-      const sel =
-        (Math.min(trigger.sel, flat.length - 1) + (e.key === "ArrowDown" ? 1 : -1) + flat.length) % flat.length;
-      setTrigger({ ...trigger, sel });
-      pop.current?.querySelectorAll<HTMLElement>('[role="option"]')[sel]?.scrollIntoView({ block: "nearest" });
-    } else if (flat.length && (e.key === "Tab" || e.key === "Enter")) {
-      const current = flat[Math.min(trigger.sel, flat.length - 1)];
-      if (current) select(current);
-    } else return false;
-    e.preventDefault();
-    return true;
-  };
-  const onTriggerChange = (next: ComposerTrigger | null) => {
-    if (!enabled || !next || (next.kind === "#" && !git)) return close();
-    setTrigger((prev) => ({ ...next, sel: prev?.kind === next.kind && prev.query === next.query ? prev.sel : 0 }));
-  };
+  const picker = useComposerPicker(
+    state,
+    { box, editorRef: editor },
+    {
+      sections,
+      flat,
+      totalAvailable,
+      tabs: git ? ["@", "/", "#"] : ["@", "/"],
+      exec,
+      branchName: workspace?.branch,
+      filesLoaded: search.files !== null,
+      fileSearchLive: search.live,
+      fileSearchError: search.error,
+      onRetryFiles: search.retry,
+      slashSyncing: slash.syncing,
+      slashProbeError: slash.probeError,
+      onRefreshSlash: slash.forceRefresh,
+      virtualKb: env.input.keyboardMode === "virtual",
+      onSelect: select,
+      onMention,
+      disabled: false,
+    },
+  );
   const mentions = (text: string, tokens: Mention[]) => {
     const host = api.host.getState();
     const parsed = fileMentions(
@@ -123,31 +127,13 @@ export function useQueueCompletions(
     workspace,
     mentions,
     live: search.live,
-    onTriggerChange,
-    onKeyDown,
-    popup:
-      enabled && trigger ? (
-        <ComposerTriggerPop
-          popRef={pop}
-          trigger={trigger}
-          sections={sections}
-          flat={flat}
-          totalAvailable={totalAvailable}
-          tabs={git ? ["@", "/", "#"] : ["@", "/"]}
-          exec={exec}
-          branchName={workspace?.branch}
-          filesLoaded={search.files !== null}
-          fileSearchLive={search.live}
-          fileSearchError={search.error}
-          onRetryFiles={search.retry}
-          slashSyncing={slash.syncing}
-          slashProbeError={slash.probeError}
-          onRefreshSlash={slash.forceRefresh}
-          virtualKb={env.input.keyboardMode === "virtual"}
-          onSelect={select}
-          onHoverIndex={(sel) => setTrigger((prev) => (prev ? { ...prev, sel } : prev))}
-          onSwitchTrigger={(next) => editor.current?.switchTrigger(next, { from: trigger.from, to: trigger.to })}
-        />
-      ) : null,
+    box,
+    menuItem: picker.menuItem,
+    mention: picker.mention,
+    input: {
+      ...picker.input,
+      onTriggerChange: (next: ComposerTrigger | null) => picker.input.onTriggerChange(enabled ? next : null),
+    },
+    popup: enabled && picker.popup,
   };
 }

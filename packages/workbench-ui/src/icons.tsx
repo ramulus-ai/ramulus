@@ -1,7 +1,17 @@
 // Icons, the 9-state glyph and executor identity marks.
 import type { HostStore } from "@ramulus/client";
 import type { Agent, AgentState, ExecutorInfo } from "@ramulus/core";
-import { type Context, createContext, memo, useContext, useEffect, useId, useState, useSyncExternalStore } from "react";
+import {
+  type Context,
+  createContext,
+  memo,
+  type ReactNode,
+  useContext,
+  useEffect,
+  useId,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { type AgentLogo, agentLogo, fileIconId, fileIconImages, providerLogo } from "./assets.ts";
 import {
   BRAND_EMBLEM_VIEWBOX,
@@ -499,6 +509,26 @@ export function AgentMark({
   lg?: boolean;
   icon?: string | null | undefined;
 }) {
+  return (
+    <ConversationMark agent={agent} label={label} stateLabel={stateLabel} lg={lg}>
+      <ExecLogo executor={agent.executor} icon={icon} />
+    </ConversationMark>
+  );
+}
+
+export function ConversationMark({
+  agent,
+  label,
+  stateLabel,
+  lg,
+  children,
+}: {
+  agent: Pick<Agent, "state"> & Partial<Pick<Agent, "unread" | "attention">>;
+  label: string;
+  stateLabel: string;
+  lg?: boolean | undefined;
+  children: ReactNode;
+}) {
   const badge = agent.state !== "idle";
   return (
     <span
@@ -506,11 +536,11 @@ export function AgentMark({
       data-badge={String(badge)}
       data-state={agent.state}
       data-attention={agent.attention ? "true" : undefined}
-      data-unread={String(agent.unread)}
+      data-unread={String(!!agent.unread)}
       role="img"
       aria-label={label}
     >
-      <ExecLogo executor={agent.executor} icon={icon} />
+      {children}
       {badge ? (
         <span className="ov">
           <Glyph state={agent.state} label={stateLabel} />

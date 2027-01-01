@@ -4509,6 +4509,7 @@ button.mob-title-btn:active {
   color: var(--status-error);
 }
 
+.mob-rtab:disabled,
 .mob-tab-act[aria-disabled="true"] {
   opacity: 0.36;
 }
