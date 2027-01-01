@@ -45,10 +45,8 @@
   border: 0;
   border-radius: var(--radius-pill);
   cursor: pointer;
-  transition:
-    top var(--motion-surface) var(--ease-expo),
-    height var(--motion-surface) var(--ease-expo),
-    color var(--motion-feedback) var(--ease-standard);
+  /* Hit areas move together once. Never animate layout under a moving pointer. */
+  transition: color var(--motion-feedback) var(--ease-standard);
 }
 .turn-tick:focus-visible {
   outline-offset: -1px;
@@ -85,28 +83,42 @@
   color: color-mix(in oklab, var(--text) 68%, transparent);
 }
 .turn-tick > span {
-  width: 6px;
+  --tick-width: 6px;
+  width: var(--tick-width);
+  background: none;
+  transition: none;
+}
+.turn-tick > span::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 26px;
+  background: currentColor;
+  border-radius: inherit;
+  transform-origin: left;
+  transform: scaleX(calc(var(--tick-width) / 26px));
+  transition: transform var(--motion-feedback) var(--ease-expo);
 }
 .turn-tick[aria-current]:not([data-distance]) > span {
-  width: 11px;
+  --tick-width: 11px;
 }
 .turn-tick[data-distance="4"] > span {
-  width: 8px;
+  --tick-width: 8px;
 }
 .turn-tick[data-distance="3"] > span {
-  width: 10px;
+  --tick-width: 10px;
 }
 .turn-tick[data-distance="2"] > span {
-  width: 14px;
+  --tick-width: 14px;
 }
 .turn-tick[data-distance="1"] > span {
-  width: 20px;
+  --tick-width: 20px;
 }
 .turn-tick[data-distance="0"] > span {
   /* Keep the active line visible even on a partly scrolled edge button. */
   position: sticky;
   inset-block: 0;
-  width: 26px;
+  --tick-width: 26px;
 }
 .turn-tick[data-distance="0"] {
   color: var(--text);
@@ -119,13 +131,13 @@
     padding-left: 6px;
   }
   .turn-tick[data-distance="2"] > span {
-    width: 12px;
+    --tick-width: 12px;
   }
   .turn-tick[data-distance="1"] > span {
-    width: 15px;
+    --tick-width: 15px;
   }
   .turn-tick[data-distance="0"] > span {
-    width: 18px;
+    --tick-width: 18px;
   }
 }
 
@@ -136,7 +148,6 @@
   max-height: calc(100% - 12px);
   padding-left: 2px;
   transform: translateY(-50%);
-  transition: top var(--motion-feedback) var(--ease-expo);
   pointer-events: auto;
   display: flex;
 }
@@ -425,7 +436,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .turn-tick,
-  .turn-tick > span,
+  .turn-tick > span::before,
   .turn-handle i,
   .turn-pop,
   .turn-preview {

@@ -1,4 +1,4 @@
-import type { ConversationState } from "@ramulus/client";
+import type { Item, Turn } from "@ramulus/core";
 import { useMemo } from "react";
 import { useHostStore, useStreamingItem } from "../host.tsx";
 import { useT } from "../i18n.tsx";
@@ -10,7 +10,8 @@ import { previewLines, turnPreview } from "./model/turn-navigation.ts";
 interface TurnPreviewProps {
   agentId: string;
   scope: string;
-  conversation: ConversationState;
+  turn: Turn | undefined;
+  items: readonly Item[];
   index: number;
   live: boolean;
   open: boolean;
@@ -23,7 +24,8 @@ interface TurnPreviewProps {
 export function TurnPreviewCard({
   agentId,
   scope,
-  conversation,
+  turn,
+  items,
   index,
   live,
   open,
@@ -34,12 +36,9 @@ export function TurnPreviewCard({
 }: TurnPreviewProps) {
   const t = useT();
   const host = useHostStore();
-  const local = useMemo(() => {
-    const turn = conversation.turns.find((turn) => turn.index === index);
-    return turn && turnPreview(turn, conversation.items);
-  }, [conversation.turns, conversation.items, index]);
+  const local = useMemo(() => turn && turnPreview(turn, items), [turn, items]);
   // A pointer sweeping across the rail should not replace or page the reading window.
-  const dwell = useDelayedPending(!local && live && open);
+  const dwell = useDelayedPending(!local && live && open, 65);
   const remote = useHostResource(
     host,
     local ? null : `turn-preview:${scope}:${index}`,

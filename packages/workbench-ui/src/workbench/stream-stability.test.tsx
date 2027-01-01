@@ -1061,6 +1061,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
       vi.advanceTimersByTime(20);
     });
     expect(scans.mock.calls.filter(([selector]) => selector === "[data-find-entry]")).toHaveLength(1);
+    expect(ctrl.scrollingEntry.getState()).toBe("1");
     expect(ctrl.readingEntryId).toBeNull();
     // The compositor moved again, but the tab is hidden before the next scroll event.
     metrics.set({ scrollTop: 608 });
@@ -1070,6 +1071,7 @@ describe("useThreadScroll & useLiveArrivals stability", () => {
     rerender(view(false));
     act(resize);
     expect(el.scrollTop).toBe(788);
+    expect(ctrl.scrollingEntry.getState()).toBeNull();
     expect(ctrl.readingEntryId).toBe("1");
     expect(ctrl.pinned).toBe(false);
 
