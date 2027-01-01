@@ -189,6 +189,7 @@ import { TerminalWsGateway } from "./workspace/terminal-ws.ts";
 import { TerminalSpawnUnknownError, Terminals, terminalShell } from "./workspace/terminals.ts";
 import { WorkspaceChangesWatcher } from "./workspace/watcher.ts";
 import { probeGhCli, readGitWorktreesFast, readWorktreesDirFingerprint } from "./workspace/worktree.ts";
+import { worktreeDependencyPreparation } from "./workspace/worktree-prepare.ts";
 
 export const HOST_VERSION = process.env.RAMULUS_RELEASE_VERSION ?? "0.0.1";
 const EVENTS_KEPT = 20_000;
@@ -2083,6 +2084,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     },
   );
   const worktrees = new WorktreeService({
+    dependencyPreparation: worktreeDependencyPreparation,
     repo,
     hostId,
     worktreesRoot: config.worktreesDir,

@@ -555,7 +555,7 @@ textarea.input.wt-file-input {
   border-radius: var(--radius-pill);
   transition: background var(--motion-feedback) var(--ease-standard);
 }
-@media (hover: hover) {
+@media (hover: hover) and (pointer: fine) {
   .wt-scope-tag:hover {
     background: color-mix(in oklab, var(--brand-accent) 18%, var(--raised));
   }

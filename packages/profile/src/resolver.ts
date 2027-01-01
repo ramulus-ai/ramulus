@@ -570,7 +570,7 @@ export function buildL0Bootstrap(options: L0BootstrapOptions): string {
     if (options.isReadOnly)
       return "- Inspect with `ramulus-worktree` (sparse inspect, deps check, diff, check-conflicts).";
     if (!options.envContext.isWorktree)
-      return "- `ramulus-worktree` → `worktree create`, missing input → `worktree ensure`, chat → `worktree transfer`.";
+      return "- `ramulus-worktree` → `worktree create --from-default`, `worktree ensure`, chat → `worktree transfer`.";
     // A linked checkout can be sparse. A raw restore can undo a local deletion,
     // and writing a blob outside the cone leaves the checkout inconsistent.
     return compact

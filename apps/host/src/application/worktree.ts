@@ -90,8 +90,6 @@ import {
   withGitAbortSignal,
   withGitEnv,
 } from "../workspace/worktree.ts";
-import { prepareFromStore, preparePolicy } from "../workspace/worktree-prepare.ts";
-import { addMissingLinks } from "../workspace/worktree-repair.ts";
 import { CommandError } from "./command-error.ts";
 import type { CommandStore, WorkspaceDirectory } from "./ports.ts";
 
@@ -115,7 +113,32 @@ export function inlineWorktreeInput(
   };
 }
 
+/** The adapter retains filesystem identities and link destinations. Apply a
+ * repair only after the service rechecks Git paths, ownership and access. */
+export interface WorktreeDependencyPreparation {
+  inspect(
+    root: string,
+    check: WorktreeDependencyCheck,
+    localLinks: readonly { importer: string; name: string; target: string }[],
+    env: NodeJS.ProcessEnv,
+  ): Promise<
+    | "eligible"
+    | "reused"
+    | "unsupported"
+    | "custom_config"
+    | "lockfile"
+    | "existing_modules"
+    | { links: readonly { importer: string; name: string }[]; apply: () => Promise<void> }
+  >;
+  prepareFromStore(
+    root: string,
+    targets: string[],
+    env: NodeJS.ProcessEnv,
+  ): Promise<"prepared" | "cache_miss" | "unavailable" | "install_failed" | "unknown">;
+}
+
 export interface WorktreeServiceOptions {
+  dependencyPreparation: WorktreeDependencyPreparation;
   repo: CommandStore;
   hostId: string;
   worktreesRoot: string;
@@ -248,6 +271,7 @@ export class WorktreeService {
     | ((workspaceIds: readonly string[], reason: string) => Promise<void>)
     | undefined;
   private readonly runBootstrapCommand: WorktreeServiceOptions["runBootstrapCommand"];
+  private readonly dependencyPreparation: WorktreeDependencyPreparation;
   private readonly startingInstalls = new Set<string>();
   private readonly activeDependencyInstall: WorktreeServiceOptions["activeDependencyInstall"];
   private readonly revokeAgentSession: ((agentId: string) => void) | undefined;
@@ -273,6 +297,7 @@ export class WorktreeService {
     this.closeWorkspaceTerminals = options.closeWorkspaceTerminals;
     this.stopWorkspacesForRemoval = options.stopWorkspacesForRemoval;
     this.runBootstrapCommand = options.runBootstrapCommand;
+    this.dependencyPreparation = options.dependencyPreparation;
     this.activeDependencyInstall = options.activeDependencyInstall;
     this.revokeAgentSession = options.revokeAgentSession;
     this.reserveTurnOrder = options.reserveTurnOrder;
@@ -914,7 +939,9 @@ export class WorktreeService {
       const automatic = cmd.type === "worktree.deps.prepare";
       const env = this.getEnv?.() ?? process.env;
       const policy =
-        automatic && ws.worktree && !ws.primary ? await preparePolicy(ws.path, check, localLinks, env) : null;
+        automatic && ws.worktree && !ws.primary
+          ? await this.dependencyPreparation.inspect(ws.path, check, localLinks, env)
+          : null;
       const repair = policy && typeof policy === "object" ? policy.links : null;
       const safeToAdd = repair && (await this.runWithEnv(() => canAddDependencyLinks(ws.path, check.commit, repair)));
       const current = this.sparseWorkspace(ws.id);
@@ -937,14 +964,14 @@ export class WorktreeService {
         if (typeof policy === "object") {
           if (!safeToAdd) return { ...result, status: "review_required", reason: "existing_modules" };
           try {
-            await addMissingLinks(ws.path, policy);
+            await policy.apply();
           } catch {
             // A concurrent writer can win an exclusive create. Never remove their entry or fall back to pnpm.
             return { ...result, status: "review_required", reason: "verification_failed" };
           }
         } else {
           if (policy !== "eligible") return { ...result, status: "review_required", reason: policy };
-          const state = await prepareFromStore(ws.path, check.targets, env);
+          const state = await this.dependencyPreparation.prepareFromStore(ws.path, check.targets, env);
           if (state === "unknown")
             throw new CommandError("outcome_unknown", "Check dependency state before retrying preparation", result);
           if (state !== "prepared") return { ...result, status: "review_required", reason: state };
@@ -955,7 +982,7 @@ export class WorktreeService {
           after.check.commit !== check.commit ||
           this.repo.workspace(ws.id)?.path !== ws.path ||
           (after.check.status !== "links_verified" && after.check.status !== "no_local_links") ||
-          (await preparePolicy(ws.path, after.check, after.localLinks, env)) !== "reused"
+          (await this.dependencyPreparation.inspect(ws.path, after.check, after.localLinks, env)) !== "reused"
         )
           return { ...result, status: "review_required", reason: "verification_failed" };
         return { ...result, status: "prepared", ...(repair ? { repairedLinks: String(repair.length) } : {}) };

@@ -29,7 +29,7 @@ For authorized development or tests in a linked Worktree, run `ramulus worktree 
 The CLI pins the commit. Fresh installs use the local store offline with a frozen lockfile and scripts disabled. Isolated pnpm 10 installs can [repair verified missing links](references/large-repositories.md#prepare-dependencies-offline) without running pnpm. Never share `node_modules` or change bootstrap trust.
 
 - For `data.preparation` of `reused` (unchanged) or `prepared` (verified install or repair), rerun the importer’s test or build. Only successful repairs return the count in `data.repairedLinks`.
-- For `data.status` of `review_required`, inspect `data.reason` and preserve existing modules. Never escalate automatically to downloads, scripts or forced reinstalls. Only operators can run [`worktree deps install`](references/large-repositories.md#one-time-pnpm-install).
+- For `data.status` of `review_required`, inspect `data.reason` and preserve existing modules. Do not bypass the check with manual symlinks, downloads, scripts or forced reinstalls. Continue independent work and report what blocks verification. Only operators can run [`worktree deps install`](references/large-repositories.md#one-time-pnpm-install).
 
 ## Create or transfer
 

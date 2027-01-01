@@ -5,10 +5,12 @@ import { delimiter, isAbsolute, join, posix, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { WorktreeDependencyCheck } from "@ramulus/core";
 import { parse } from "yaml";
+import type { WorktreeDependencyPreparation } from "../application/worktree.ts";
 import { resolveExecutablesOnPath } from "../runtime/manager.ts";
 import type { LocalPackageLink } from "./sparse-packages.ts";
 import { literalFilter } from "./worktree-dependencies.ts";
 import {
+  addMissingLinks,
   type DependencyLink,
   type InstalledLayout,
   identifyCheckout,
@@ -383,3 +385,12 @@ export async function prepareFromStore(root: string, targets: string[], source: 
     child.stdin?.end();
   }).finally(() => rm(config, { recursive: true, force: true }).catch(() => undefined));
 }
+
+export const worktreeDependencyPreparation: WorktreeDependencyPreparation = {
+  async inspect(root, check, localLinks, env) {
+    const policy = await preparePolicy(root, check, localLinks, env);
+    if (typeof policy !== "object") return policy;
+    return { links: policy.links, apply: () => addMissingLinks(root, policy) };
+  },
+  prepareFromStore,
+};
