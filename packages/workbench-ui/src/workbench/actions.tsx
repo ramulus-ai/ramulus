@@ -1580,6 +1580,16 @@ export function workspaceMenuItems(api: ShellApi, w: Workspace): MenuItem[] {
             run: () => void import("./WorktreeDeliveryDialogs.tsx").then((m) => m.openWorktreePushPrDialog(api, w)),
           },
           { sep: true },
+          ...(w.worktree && !w.primary && w.git && !w.git.repoSubpath && api.host.client.workspaceSparseCheckout
+            ? [
+                {
+                  label: t("wt.expand.title"),
+                  icon: "folder" as const,
+                  disabled: noWorktreesCap,
+                  run: () => void import("./WorktreeExpansion.tsx").then((m) => m.openWorktreeExpansion(api, w)),
+                },
+              ]
+            : []),
           {
             label: t("wt.new"),
             icon: "plus",

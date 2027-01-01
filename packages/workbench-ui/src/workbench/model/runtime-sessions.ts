@@ -82,7 +82,9 @@ export function toTerminalSessionView(term: TerminalInfo, t: T): RuntimeSessionV
         ? "acting"
         : "running";
   const stateLabel = !term.running
-    ? t("sessions.state.exited", { code: term.exitCode ?? 0 })
+    ? term.exitCode === null
+      ? t("state.unknown")
+      : t("sessions.state.exited", { code: term.exitCode })
     : activity?.state === "needs-input"
       ? activity.summary?.trim() || t("term.agentNeedsInput")
       : activity?.state === "running"

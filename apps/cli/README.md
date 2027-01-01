@@ -314,6 +314,34 @@ ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
 
 Optionally add `--hook <entry>` during review to require an enabled Library turn-end hook already adopted by this Agent. Changing that entry pauses the action. The plugin cannot start a native command through this option.
 
+## Create and expand Worktrees
+
+Use `ramulus worktree create <branch> --from-default --json` for a new independent branch with the Workbench default. A matching `origin` branch is refreshed before creation. A failed branch read or fetch stops the request. For a specific revision use `--from <ref>`. To check out an existing branch use `--existing-branch`. Omit `--from-default` in both cases. Scripts that omit all base flags keep their existing behavior.
+
+Preview a large checkout with `ramulus worktree sparse plan <workspaceId> --package @example/web --path scripts --from main --json`. For a directory-only preview, use `--path src/api` alone with the chosen ref. Review `data.commit` and `data.paths`. To use that exact revision, run `ramulus worktree create <branch> --workspace <workspaceId> --from <data.commit> --sparse-package @example/web --sparse-path scripts --no-bootstrap --json`. On creation, `--path` sets the destination. Repeat `--sparse-package` or `--sparse-path` to extend the selection.
+
+With `--new-worktree`, `worktree transfer`, `agent delegate` and `agent handoff` also accept the sparse selectors and `--no-bootstrap`. Set the Git revision with `--from` for transfer and `--base-ref` for delegation or handoff. On the two Agent commands, `--from` identifies the source Agent.
+
+Use `worktree sparse inspect` to read the current scope and `worktree sparse add --package <name>` to expand it. `worktree sparse set --path <dir>` replaces the directory list. Repeat the flag for every directory to keep. `worktree sparse set --full` restores the full checkout.
+
+### Recover a missing file or package
+
+For a known missing input in an assigned checkout, use `ramulus worktree ensure [workspaceId] --file <path> --json` or `ramulus worktree ensure [workspaceId] --package @example/web --json`. The target defaults to `RAMULUS_WORKSPACE_ID`, even after a directory change. Pass the new Workspace ID when continuing from the parent chat. The CLI checks the current state and requests a guarded addition only for an excluded file's parent or missing package roots. Package checks use supported pnpm inputs and never start an install. Inspect `data.addedPaths` and `data.status` even on exit 0. A local deletion or blocked check needs investigation. After `worktree_verification_incomplete` recheck the file or links using the accepted receipt in `error.detail`. On exit 6, run `ramulus receipt get <command-id> --json` with the original ID before retrying.
+
+To check one missing file, run `ramulus worktree sparse inspect <workspaceId> --file <path> --json`. For `excluded`, review `data.directory` and use `ramulus worktree sparse add <workspaceId> --file <path> --from <data.commit> --json`. Use a repository-relative path and the full commit. Repeat the original test after the file appears.
+
+### Prepare pnpm dependencies
+
+The read-only command `ramulus worktree deps check [workspaceId] --package @example/web --json` reports inputs and local links. It cannot verify third-party packages.
+
+For development or tests in a linked pnpm Worktree, run `ramulus worktree deps prepare [workspaceId] --package @example/web [--from <full-commit>] --json`. Select the package that imports the dependency by name or directory, such as `apps/web`. The target Workspace defaults to `RAMULUS_WORKSPACE_ID`. Pass the new ID from the parent chat. Omit `--from` to pin the commit from a fresh check. Authorized Agents can run it directly.
+
+Only a fresh install runs pnpm, offline from the local store with a frozen lockfile and scripts disabled. For an existing isolated pnpm 10 installation, the same command can restore missing symlinks for direct workspace and third-party dependencies. Repair requires a matching installed lockfile and verifies all paths and targets on disk first. It preserves files and links without starting pnpm or a terminal, accessing the network or running scripts.
+
+Read the JSON even on exit 0. If `data.status` is `review_required`, inspect `data.reason` and preserve existing modules. `data.preparation` is `reused` if checks passed without changes or `prepared` after a verified install or repair. Only a successful repair includes `data.repairedLinks`, the number of links restored. After either success, rerun the importing package’s test or build. On exit 6, recover the original receipt before retrying.
+
+Only an operator can start a regular install with `ramulus worktree deps install <workspaceId> --package @example/web --from <full-commit> [--offline] [--ignore-scripts] --json`. Review `data.install.command` from the check first. The install may download packages and run scripts. It leaves bootstrap trust unchanged. Use `ramulus terminal wait <terminalId> --exit --json` to verify `data.exited` is true and `data.exitCode` is zero, then recheck links and run the package test.
+
 ## Continue a session
 
 Run `ramulus agent compact [agentId] [--instructions <text>]` to compact context. The target defaults to `RAMULUS_AGENT_ID`. A running Agent receives a queued receipt. To continue after compaction, queue one next step with `ramulus agent send <agentId> --mode queue --text "<next step>"`, check both receipts and end the current turn. An idle Agent compacts immediately. To continue in a new session, use `ramulus agent handoff --workspace <workspaceId> --summary "<goal and next step>"` without `--target`.

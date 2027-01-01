@@ -464,6 +464,26 @@ Computer 通过原生套接字的 `displayHz` 字段报告 60、90 或 120 Hz。
 
 [源码组织](../../docs/zh-CN/architecture/source-organization.md) · [分层架构](../../docs/zh-CN/architecture/layering.md)
 
+## 工作树请求与回执恢复
+
+使用 `workspaceSparseChoices` 列出指定 Git 引用中已提交的包路径和顶层目录。预览时使用返回的提交，按范围创建时将其传给 `expectedSparseCommit`。使用 `workspaceSparsePlan` 预览已跟踪的目录或已提交包的依赖关系，使用 `workspaceSparseCheckout` 检查实际检出范围。Host 目录根据工作区路由这些读取请求。无需刷新基线的显式稀疏创建使用 `/api/commands/worktree-sparse`，沿用原有命令 ID 和回执。旧版 Host 返回 404 时会得到 `sparse_checkout_unavailable`，SDK 不会改用完整检出重试。普通命令仍走原路径。
+
+只预览目录时传入 `{ packages: [], paths: ["src/api"] }`。尚未识别 `sparse` 操作类型的旧版容错解码器可能会跳过这些操作记录，记录诊断信息并继续推进事件游标。请使用更新后的客户端检查或核对稀疏检出操作。
+
+当 `worktree.create` 指定 `refreshBase: true` 时，即使同时选择了部分目录，也走 `/api/commands/worktree-refresh`，沿用同一命令 ID 和回执。若收到 404，SDK 返回 `worktree_refresh_unavailable` 并停止请求，避免旧版 Host 忽略刷新要求后使用过期分支。
+
+把核对过的提交和当前目录范围放入 `worktree.sparse.add.review`。附带预览的目录或包追加请求与带 `onlyIfMissing: true` 的 `worktree.deps.install` 使用 `/api/commands/worktree-expand`。遇到 404 时以 `sparse_checkout_unavailable` 停止。恢复回执时保留原命令 ID 和参数。未附预览的命令行追加和普通安装继续使用原路由。
+
+`workspaceSparseFile` 在所属 Host 上检查一个相对仓库根目录的文件。按文件补齐使用 `/api/commands/worktree-expand-file`，防止旧 Host 忽略文件校验。遇到 404 时停止，不会降级重试目录扩展。
+
+`worktreeDependencies(workspaceId, packages)` 读取当前检出内容，返回链接数和检查结果。通过与 `workspaceSparsePlan` 相同的 Host 目录路由工作区。可选安装方案包含锁文件对象 ID 和按包过滤的 pnpm 命令。仅凭锁文件无法判断缓存是否可用。
+
+如果 `worktreeDependencies(...).paths` 存在，其中包含当前提交的目标包及其依赖目录。连接旧版 Host 时，可按需在已核对的提交上调用 `workspaceSparsePlan`。核对后添加目录时，即使拿到的是恢复的回执，也应再次读取文件或检出范围。
+
+向 `worktree.deps.prepare` 传入 `workspaceId`、`packages` 和已核对的 `commit`。SDK 通过 `POST /api/commands` 发送请求，使用长操作超时设置。即使连接旧版 Host，SDK 也不会改用操作员命令 `worktree.deps.install` 重试。结果不确定时，按原命令 ID 和参数找回回执。
+
+核对回执中的工作区和提交。若返回 `review_required`，请检查原因。若返回 `prepared` 或 `reused`，在同一提交上再次调用 `worktreeDependencies`。仅凭本地链接状态无法验证包能否构建或运行。
+
 ## 区域热备
 
 `createRemoteHostConnection` 提供手动启用的前台试验开关 `setRelayStandby(true)`。自动模式下，非计量 Relay 路径最多保留一条通过同一 Host 运行实例与当前会话校验的 WSS 备用连接。业务空闲 60 秒后退回冷备，证明有效期为 30 秒。适配器须提供实际会话的存活信号。直连已生效、后台空闲、蜂窝网络、低带宽模式或授权到期时停用额外热备。

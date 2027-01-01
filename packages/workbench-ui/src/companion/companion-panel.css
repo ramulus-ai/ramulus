@@ -625,55 +625,6 @@
   }
 }
 
-/* ── Collapsible Flush Sections ───────────────────────────────────────────── */
-.companion-sec {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.companion-sec-head {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  height: 28px;
-  padding: 0 2px 0 6px;
-}
-
-.companion-sec-toggle {
-  flex: 1;
-  min-width: 0;
-  height: 26px;
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  border-radius: var(--radius-nav);
-  text-align: left;
-  color: var(--secondary);
-  transition: color var(--motion-feedback) var(--ease-standard);
-}
-
-.companion-sec-toggle:focus-visible {
-  outline: var(--focus-ring-width) solid var(--focus);
-  outline-offset: -1px;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .companion-sec-toggle:hover {
-    color: var(--text);
-  }
-}
-
-.companion-sec-title {
-  font-size: var(--text-caption);
-  font-weight: 600;
-  color: inherit;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 .companion-sec-count {
   font-size: var(--text-micro);
   font-weight: 500;
@@ -682,43 +633,98 @@
   flex: none;
 }
 
-.companion-sec-chev {
-  display: inline-grid;
-  place-items: center;
-  width: 14px;
-  height: 14px;
-  color: var(--secondary);
-  opacity: 0.72;
-  flex: none;
-  transition: transform var(--motion-surface) var(--ease-expo);
-}
-
-.companion-sec-chev[data-open="true"] {
-  transform: rotate(90deg);
-}
-
-.companion-sec-acts {
-  display: inline-flex;
-  align-items: center;
-  gap: 2px;
-  flex: none;
-}
-
-@media (hover: hover) and (pointer: fine) {
-  .companion-sec-acts {
-    opacity: 0;
-    transition: opacity var(--motion-feedback) var(--ease-standard);
-  }
-  .companion-sec-head:hover .companion-sec-acts,
-  .companion-sec-head:focus-within .companion-sec-acts {
-    opacity: 1;
-  }
-}
-
 .companion-sec-body {
   display: flex;
   flex-direction: column;
   gap: 2px;
+}
+
+/* Work shares a single scroll position across all item types. */
+.companion-work-tools {
+  grid-template-columns: repeat(2, minmax(0, 1fr)) auto;
+}
+
+.companion-work-tools > .ibtn {
+  align-self: center;
+}
+
+.companion-work-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.companion-work-list .companion-orow-title {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.companion-work-list .companion-orow-sub {
+  font-size: var(--text-caption);
+  white-space: normal;
+}
+
+.companion-work-sub {
+  display: flex;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.companion-work-sub > [role="img"] {
+  display: inline-flex;
+  align-items: center;
+  min-height: 1.3em;
+  flex: none;
+}
+
+.companion-work-sub > :last-child {
+  overflow-wrap: anywhere;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.companion-work-list .companion-del-card.is-work {
+  gap: 4px;
+  padding: 0;
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+}
+
+.companion-work-list .companion-del-card > :not(.companion-orow) {
+  margin-inline: 8px;
+}
+
+.companion-work-list [data-tone="attention"] .companion-work-sub {
+  color: var(--status-attention);
+}
+
+.companion-work-more {
+  align-self: center;
+}
+
+/* Keep hover and keyboard actions clear of both lines without shifting rows. */
+.companion-work-list .companion-orow-acts {
+  position: static;
+  transform: none;
+  flex: none;
+  background: none;
+  padding-left: 0;
+}
+
+@media (hover: none), (pointer: coarse) {
+  .companion-work-tools > .ibtn.sm {
+    width: 44px;
+    height: 44px;
+  }
 }
 
 /* ── Calm Flush Row ───────────────────────────────────────────────────────── */
@@ -1785,7 +1791,6 @@ button.companion-worker-ref:focus-visible {
   button.companion-worker-ref,
   .companion-ws-branch-btn,
   .companion-orow,
-  .companion-sec-head,
   :is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-link,
   .companion-ws-row,
   .companion-ws-agent-row,
@@ -1798,7 +1803,6 @@ button.companion-worker-ref:focus-visible {
 :root[data-pointer="coarse"] button.companion-worker-ref,
 :root[data-pointer="coarse"] .companion-ws-branch-btn,
 :root[data-pointer="coarse"] .companion-orow,
-:root[data-pointer="coarse"] .companion-sec-head,
 :root[data-pointer="coarse"] :is(.companion-turns-card, .companion-delegations-card) .companion-panel-card-link,
 :root[data-pointer="coarse"] .companion-ws-row,
 :root[data-pointer="coarse"] .companion-ws-agent-row,
@@ -1808,13 +1812,7 @@ button.companion-worker-ref:focus-visible {
 
 :root[data-pointer="coarse"]
   .companion-panel
-  :is(
-    .companion-orow-main,
-    .companion-ws-agent-main,
-    .companion-sec-toggle,
-    .companion-ws-drill-bar,
-    .companion-ws-subtabs-seg > button
-  ) {
+  :is(.companion-orow-main, .companion-ws-agent-main, .companion-ws-drill-bar, .companion-ws-subtabs-seg > button) {
   min-height: 44px;
 }
 
@@ -1850,7 +1848,6 @@ button.companion-worker-ref:focus-visible {
   .companion-page.companion-ws-drill {
     animation: none;
   }
-  .companion-sec-chev,
   .companion-pill-switch,
   .companion-pill-switch-knob,
   .companion-hero-face,

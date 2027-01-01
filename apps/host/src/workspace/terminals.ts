@@ -40,6 +40,14 @@ const PTY_CLOSE_KILL_GRACE_MS = 1_500;
 
 export class TerminalUnavailableError extends Error {}
 
+export class TerminalSpawnUnknownError extends Error {
+  readonly terminalId: string;
+  constructor(terminalId: string) {
+    super("The terminal launch could not be confirmed");
+    this.terminalId = terminalId;
+  }
+}
+
 export function terminalShell(env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
   if (platform === "win32") {
     // Git Bash can export /usr/bin/bash, which is relative to its own installation.
@@ -94,6 +102,7 @@ export interface TerminalCreateOptions {
   createRequestId?: string;
   cols: number;
   rows: number;
+  purpose?: TerminalInfo["purpose"];
   name?: string | null | undefined;
   customTitle?: string | null | undefined;
   command?: string | null | undefined;
@@ -768,6 +777,7 @@ export class Terminals {
     const initialInfo: TerminalInfo = {
       id,
       workspaceId,
+      ...(options.purpose ? { purpose: options.purpose } : {}),
       title: "shell",
       customTitle: normalizeCustomTitle(options.customTitle),
       oscTitle: null,
@@ -851,7 +861,15 @@ export class Terminals {
               // accept a snapshot for this exact terminal. Never replay spawn.
               const inventory = await client.list().catch(() => []);
               const created = inventory.find((entry) => entry.info.id === id && entry.info.workspaceId === workspaceId);
-              if (!created) throw error;
+              if (!created) {
+                if (
+                  options.purpose === "worktree-deps" &&
+                  !(error instanceof Error && error.message === "Too many open terminals")
+                ) {
+                  throw new TerminalSpawnUnknownError(id);
+                }
+                throw error;
+              }
               return created;
             });
           term.holderPid = snapshot.pid;
@@ -865,6 +883,7 @@ export class Terminals {
           this.holderFallbackReason = null;
           spawnedViaHolder = true;
         } catch (err) {
+          if (err instanceof TerminalSpawnUnknownError) throw err;
           signal?.throwIfAborted();
           term.heldByHolder = false;
           const reason = err instanceof Error ? err.message : String(err);

@@ -414,10 +414,15 @@ import {
   WorkspaceTree,
   WorktreeBootstrapDiscovery,
   WorktreeConflictReport,
+  WorktreeDependencyCheck,
   WorktreeDiffResult,
   WorktreeDiscoverySnapshot,
   WorktreeDiscoveryStreamEvent,
   WorktreeEntry,
+  WorktreeSparseCheckout,
+  WorktreeSparseChoices,
+  WorktreeSparseFile,
+  WorktreeSparsePlan,
   zodErrorToDecodeIssues,
 } from "@ramulus/core";
 import { z } from "zod";
@@ -1670,6 +1675,19 @@ export interface HostClient {
     signal?: AbortSignal,
   ): Promise<{ cancelled: boolean }>;
   workspaceWorktrees?(workspaceId: string, signal?: AbortSignal): Promise<WorktreeEntry[]>;
+  workspaceSparseCheckout?(workspaceId: string, signal?: AbortSignal): Promise<WorktreeSparseCheckout>;
+  workspaceSparseFile?(workspaceId: string, file: string, signal?: AbortSignal): Promise<WorktreeSparseFile>;
+  workspaceSparseChoices?(workspaceId: string, ref: string, signal?: AbortSignal): Promise<WorktreeSparseChoices>;
+  worktreeDependencies?(
+    workspaceId: string,
+    packages: string[],
+    signal?: AbortSignal,
+  ): Promise<WorktreeDependencyCheck>;
+  workspaceSparsePlan?(
+    workspaceId: string,
+    selection: { packages: string[]; paths?: string[]; ref?: string },
+    signal?: AbortSignal,
+  ): Promise<WorktreeSparsePlan>;
   worktreeDiscovery?(options?: {
     projectId?: string;
     refresh?: boolean;
@@ -2349,6 +2367,26 @@ const WORKSPACE_CLONE_COMMAND_TIMEOUT_MS = 15 * 60_000;
 const LIBRARY_CLONE_TIMEOUT_MS = 5 * 60_000;
 const LONG_OP_HEADERS = { "x-ramulus-long-op": "1" } as const;
 
+// Sharing the normal command handler on a dedicated URL gives old Hosts a
+// deterministic rejection. Never retry a requested sparse creation as full.
+function requestsSparseCreation(type: CommandType, input: unknown): boolean {
+  const selected = (s?: { sparsePaths?: string[]; sparsePackages?: string[] } | null) =>
+    Boolean(s?.sparsePaths?.length || s?.sparsePackages?.length);
+  type Inline = { createWorktree?: Parameters<typeof selected>[0] };
+  if (type === "worktree.create") return selected(input as Parameters<typeof selected>[0]);
+  if (type === "assignment.apply") {
+    const nodes = (input as { nodes?: Inline[] } | null)?.nodes;
+    return Array.isArray(nodes) && nodes.some((n) => selected(n?.createWorktree));
+  }
+  return (
+    (type === "worktree.transfer" ||
+      type === "agent.delegate" ||
+      type === "agent.handoff" ||
+      type === "assignment.update") &&
+    selected((input as Inline | null)?.createWorktree)
+  );
+}
+
 function commandRequestBudget(type: CommandType, input: unknown): { timeoutMs: number; longOp: boolean } {
   if (type === "settings.apply") return { timeoutMs: 50000, longOp: true };
   if (type === "workspace.create") {
@@ -2361,6 +2399,12 @@ function commandRequestBudget(type: CommandType, input: unknown): { timeoutMs: n
   if (
     type === "worktree.create" ||
     type === "worktree.transfer" ||
+    type === "worktree.sparse.add" ||
+    type === "worktree.deps.prepare" ||
+    type === "worktree.deps.install" ||
+    type === "worktree.sparse.set" ||
+    type === "worktree.reconcile" ||
+    (type === "agent.handoff" && !!(input as { createWorktree?: unknown }).createWorktree) ||
     type === "agent.delegate" ||
     type === "assignment.apply" ||
     type === "git.fetch" ||
@@ -5504,6 +5548,36 @@ export function createHostClient(options: HostClientOptions): HostClient {
       }),
     workspaceWorktrees: (ws, signal) =>
       json(z.array(WorktreeEntry), Routes.workspaceWorktrees(ws), { signal: signal ?? null }),
+    workspaceSparseCheckout: (ws, signal) =>
+      json(WorktreeSparseCheckout, Routes.workspaceSparseCheckout(ws), { signal: signal ?? null }),
+    workspaceSparseFile: (ws, file, signal) =>
+      json(WorktreeSparseFile, `${Routes.workspaceSparseFile(ws)}?${new URLSearchParams({ file })}`, {
+        signal: signal ?? null,
+        timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+      }),
+    worktreeDependencies: (ws, packages, signal) => {
+      const query = new URLSearchParams();
+      for (const name of packages) query.append("package", name);
+      return json(WorktreeDependencyCheck, `${Routes.worktreeDependencies(ws)}?${query}`, {
+        signal: signal ?? null,
+        timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+      });
+    },
+    workspaceSparseChoices: (ws, ref, signal) =>
+      json(WorktreeSparseChoices, `${Routes.workspaceSparseChoices(ws)}?${new URLSearchParams({ ref })}`, {
+        signal: signal ?? null,
+        timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+      }),
+    workspaceSparsePlan: (ws, selection, signal) => {
+      const query = new URLSearchParams();
+      for (const name of selection.packages) query.append("package", name);
+      for (const path of selection.paths ?? []) query.append("path", path);
+      if (selection.ref) query.set("ref", selection.ref);
+      return json(WorktreeSparsePlan, `${Routes.workspaceSparsePlan(ws)}?${query}`, {
+        signal: signal ?? null,
+        timeoutMs: GIT_COMMAND_TIMEOUT_MS,
+      });
+    },
     worktreeDiscovery: (opts) => {
       const qs = new URLSearchParams();
       if (opts?.projectId) qs.set("projectId", opts.projectId);
@@ -6695,6 +6769,22 @@ export function createHostClient(options: HostClientOptions): HostClient {
       const asset = captureAssetCreation(client, type, undefined, input, commandId);
       const body = JSON.stringify({ ...input, type, commandId });
       storeViews?.checkCommand(type, commandId, body);
+      // Older Hosts strip unknown command fields. Require a route that knows
+      // both the fetch requirement and the optional reviewed sparse commit.
+      const refresh = type === "worktree.create" && "refreshBase" in input && input.refreshBase === true;
+      const review = type === "worktree.sparse.add" && "review" in input ? input.review : undefined;
+      const guardedExpansion =
+        !!review || (type === "worktree.deps.install" && "onlyIfMissing" in input && input.onlyIfMissing === true);
+      const path =
+        review && typeof review === "object" && "file" in review && review.file
+          ? Routes.sparseFileCommands
+          : guardedExpansion
+            ? Routes.expandWorktreeCommands
+            : refresh
+              ? Routes.refreshWorktreeCommands
+              : requestsSparseCreation(type, input)
+                ? Routes.sparseCommands
+                : Routes.commands;
       const { timeoutMs, longOp } = commandRequestBudget(type, input);
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(new Error("Host command timed out")), timeoutMs);
@@ -6702,7 +6792,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
         const submission = type === "agent.send" || type === "agent.create";
         const originalHost = options.device?.hostId ?? observedHostId;
         const originalEpoch = options.device?.dataEpoch ?? observedDataEpoch;
-        const response = await request(Routes.commands, {
+        const response = await request(path, {
           method: "POST",
           ...(longOp ? { headers: LONG_OP_HEADERS } : {}),
           ...(settingsWindowKey && (type === "agent.create" || type === "agent.send")
@@ -6712,7 +6802,7 @@ export function createHostClient(options: HostClientOptions): HostClient {
           signal: controller.signal,
           timeoutMs: 0,
         });
-        const receipt = parseResponseSchema(Receipt, Routes.commands, await measureBody(response, response.json()));
+        const receipt = parseResponseSchema(Receipt, path, await measureBody(response, response.json()));
         if (receipt.commandId !== commandId) throw new Error("Host receipt commandId does not match");
         if (
           submission &&
@@ -6725,6 +6815,27 @@ export function createHostClient(options: HostClientOptions): HostClient {
         if (asset) await asset(receipt);
         return receipt;
       } catch (err) {
+        if (err instanceof HostRequestError && err.status === 404 && guardedExpansion) {
+          throw new HostRequestError(
+            404,
+            "sparse_checkout_unavailable",
+            "Update the Host to apply a reviewed expansion.",
+          );
+        }
+        if (err instanceof HostRequestError && err.status === 404 && refresh) {
+          throw new HostRequestError(
+            404,
+            "worktree_refresh_unavailable",
+            "Update the Host to refresh the Worktree base.",
+          );
+        }
+        if (err instanceof HostRequestError && err.status === 404 && path === Routes.sparseCommands) {
+          throw new HostRequestError(
+            404,
+            "sparse_checkout_unavailable",
+            "The target Host does not support sparse creation. Update the Host before retrying.",
+          );
+        }
         // These Host HTTP statuses are deterministic rejections before command execution.
         if (err instanceof HostRequestError && [400, 401, 403, 404, 409, 413, 422, 429].includes(err.status)) {
           throw err;
