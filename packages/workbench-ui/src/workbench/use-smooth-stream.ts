@@ -201,12 +201,14 @@ function isLikelyAppend(prev: string, next: string, shown: number): boolean {
   return true;
 }
 
-export const STREAM_MIN_CPS = 28;
+export const STREAM_MIN_CPS = 16;
 export const STREAM_MAX_CPS = 420;
+// A slow, steady trickle can run below the minimum used for startup and completion.
+const START_AND_SETTLE_CPS = 28;
 const STREAM_SETTLE_MS = 140;
 const EWMA_ALPHA = 0.25;
 const RATE_SAMPLE_MS = 100;
-const SOFT_TAIL_SECONDS = 0.16;
+const SOFT_TAIL_MS = 160;
 const DEFAULT_ARRIVAL_CPS = 72;
 const VELOCITY_TAU_MS = 95;
 // Keep the normal reading cadence for small deltas. For a large buffered burst,
@@ -214,6 +216,7 @@ const VELOCITY_TAU_MS = 95;
 const BURST_CATCHUP_MS = 140;
 const NORMAL_BACKLOG_CHARS = 80;
 const READING_BUFFER_MS = 300;
+const CONTINUOUS_BUFFER_MS = 200;
 const MAX_PACKET_GAP_MS = 1000;
 // Let a foreground 120 Hz display advance on every frame, including on touch devices.
 const MIN_STEP_INTERVAL_MS = 8;
@@ -231,9 +234,17 @@ export function updateArrivalRateEwma(prevCps: number | null, deltaChars: number
   return prevCps + (sample - prevCps) * alpha;
 }
 
+// Only shorten the queue after multiple deliveries within a normal reading
+// window. A single slow packet needs headroom for jitter, even when it is small.
+export function streamBufferMs(elapsed: number, multiple: boolean): number {
+  if (multiple && elapsed <= READING_BUFFER_MS) return CONTINUOUS_BUFFER_MS;
+  if (elapsed >= MAX_PACKET_GAP_MS) return READING_BUFFER_MS;
+  return Math.max(READING_BUFFER_MS, Math.min(READING_BUFFER_MS * 2, (elapsed * 2) / 3));
+}
+
 /**
  * Computes frame reveal speed (chars/sec) from EWMA arrival rate and buffered backlog:
- * - Small deltas use the normal 28–420 chars/sec reading cadence. Large bursts accelerate
+ * - Small deltas use the normal 16–420 chars/sec reading cadence. Large bursts accelerate
  *   proportionally to the queued text, so the display keeps up with high-throughput streams.
  * - While settling after stream end: finishes draining remaining backlog within the settle window.
  */
@@ -242,25 +253,19 @@ export function computeSmoothStreamCps(opts: {
   arrivalCps: number;
   draining: boolean;
   drainRemainingMs?: number;
-  deliveryGapMs?: number;
+  bufferMs?: number | undefined;
 }): number {
   const { backlog, arrivalCps, draining, drainRemainingMs = 0 } = opts;
   if (backlog <= 0) return STREAM_MIN_CPS;
   if (draining) {
     if (drainRemainingMs <= 16) return Math.max(STREAM_MAX_CPS, backlog * 60);
-    return Math.max(STREAM_MIN_CPS, (backlog * 1000) / drainRemainingMs);
+    return Math.max(START_AND_SETTLE_CPS, (backlog * 1000) / drainRemainingMs);
   }
   // Ease off as the buffer empties. Spread the last few glyphs over the gap
   // between packets without waiting for a second packet to arrive.
-  const fill = Math.min(1, backlog / (Math.max(STREAM_MIN_CPS, arrivalCps) * SOFT_TAIL_SECONDS));
-  // On a link that batches small updates, a fixed catch-up window can
-  // empty the buffer well before the next packet. Leave headroom for
-  // jitter and never stretch the reveal to match a connection outage.
-  const gap = opts.deliveryGapMs ?? 0;
-  const bufferMs =
-    gap > 0 && gap < MAX_PACKET_GAP_MS && backlog <= NORMAL_BACKLOG_CHARS
-      ? Math.max(READING_BUFFER_MS, Math.min(READING_BUFFER_MS * 2, (gap * 2) / 3))
-      : READING_BUFFER_MS;
+  const fill = Math.min(1, backlog / ((Math.max(STREAM_MIN_CPS, arrivalCps) * SOFT_TAIL_MS) / 1000));
+  const windowMs = opts.bufferMs ?? READING_BUFFER_MS;
+  const bufferMs = backlog > NORMAL_BACKLOG_CHARS ? Math.min(windowMs, READING_BUFFER_MS) : windowMs;
   const readingCps = Math.min(
     STREAM_MAX_CPS,
     Math.max(STREAM_MIN_CPS, arrivalCps * (0.6 + 0.4 * fill), (backlog * 1000) / bufferMs),
@@ -289,8 +294,7 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
   const lastTsRef = useRef<number | null>(null);
   const arrivalCpsRef = useRef<number | null>(null);
   const velocityCpsRef = useRef<number | null>(null);
-  const lastArrivalTsRef = useRef<number | null>(null);
-  const deliveryGapMsRef = useRef(0);
+  const rateSampleRef = useRef<{ at: number; length: number; bufferMs: number } | null>(null);
   const wasStreamingRef = useRef(streaming);
   const drainEndAtRef = useRef<number | null>(null);
 
@@ -383,9 +387,8 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
       return;
     }
 
-    // A blocked main thread should not pay back several missed frames of
-    // rendering work in the first frame that can paint again.
-    const dt = lastTsRef.current === null ? 16 : Math.min(24, now - lastTsRef.current);
+    // Keep up on a 30 Hz display without repaying an entire long task in one frame.
+    const dt = lastTsRef.current === null ? 16 : Math.min(1000 / 30, now - lastTsRef.current);
     lastTsRef.current = now;
 
     const backlog = target.length - cur;
@@ -393,7 +396,7 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
     const targetCps = computeSmoothStreamCps({
       backlog,
       arrivalCps: arrivalCpsRef.current ?? DEFAULT_ARRIVAL_CPS,
-      deliveryGapMs: deliveryGapMsRef.current,
+      bufferMs: rateSampleRef.current?.bufferMs,
       draining,
       drainRemainingMs,
     });
@@ -408,11 +411,17 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
     }
 
     carryRef.current += (charsPerSec * dt) / 1000;
-    const step = Math.floor(carryRef.current);
+    // Once the turn ends, make progress on every frame even if a word
+    // boundary borrowed the next few characters from the pacing budget.
+    let step = Math.max(draining ? 1 : 0, Math.floor(carryRef.current));
+    // A space alone would trigger a Markdown parse with no visible word.
+    // Retain its budget during streaming, or include the next glyph on completion.
+    if (step === 1 && target[cur] === " " && backlog > 1) step = draining ? 2 : 0;
     if (step > 0) {
       const nextLen = snapWordBoundary(target, Math.min(target.length, cur + step));
-      // Keep bounded negative debt on word-snap overshoot so short words glide at an even cadence.
-      carryRef.current = Math.max(-MAX_OVERSHOOT_DEBT, carryRef.current - (nextLen - cur));
+      // Even at low speeds, finishing a word should cost at most one rate interval.
+      const debt = Math.min(MAX_OVERSHOOT_DEBT, (charsPerSec * RATE_SAMPLE_MS) / 1000);
+      carryRef.current = Math.max(draining ? 0 : -debt, carryRef.current - (nextLen - cur));
       shownRef.current = nextLen;
       setShownLen(nextLen);
     }
@@ -437,18 +446,32 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
     wasStreamingRef.current = streaming;
 
     const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+    // A fresh row can mount with its first packet already present. Use its real
+    // arrival time for the next sample. Restored history is never a rate sample.
+    if (streaming && animateInitial && text && !rateSampleRef.current && text.length === prevLen) {
+      rateSampleRef.current = { at: now, length: text.length, bufferMs: READING_BUFFER_MS };
+    }
     if (streaming && isAppend && text.length > prevLen) {
-      const deltaChars = text.length - prevLen;
-      const deltaMs = lastArrivalTsRef.current === null ? 250 : now - lastArrivalTsRef.current;
-      // If the next delivery overtook us, go back to catching up immediately.
-      deliveryGapMsRef.current = shownRef.current >= prevLen && deltaChars <= NORMAL_BACKLOG_CHARS ? deltaMs : 0;
-      // Catch-up speed belongs to the old backlog. Do not dump the next
-      // packet in one frame after the buffer has drained.
-      if (shownRef.current >= prevLen && velocityCpsRef.current !== null) {
+      const sample = rateSampleRef.current;
+      const elapsed = sample ? now - sample.at : 0;
+      const caughtUp = shownRef.current >= prevLen;
+      if (!sample || elapsed >= MAX_PACKET_GAP_MS) {
+        // Start promptly. A pause in generation tells us nothing about the next sentence.
+        arrivalCpsRef.current = Math.max(START_AND_SETTLE_CPS, updateArrivalRateEwma(null, text.length - prevLen, 250));
+        if (caughtUp) velocityCpsRef.current = null;
+        rateSampleRef.current = { at: now, length: text.length, bufferMs: READING_BUFFER_MS };
+      } else if (elapsed >= SOFT_TAIL_MS) {
+        // Estimate throughput over several closely spaced deltas. All characters
+        // are available to the next frame, even before the sample closes.
+        const chars = text.length - sample.length;
+        arrivalCpsRef.current = updateArrivalRateEwma(arrivalCpsRef.current, chars, elapsed);
+        const multiple = prevLen > sample.length;
+        const gap = caughtUp || multiple ? elapsed : 0;
+        rateSampleRef.current = { at: now, length: text.length, bufferMs: streamBufferMs(gap, multiple) };
+      }
+      if (caughtUp && velocityCpsRef.current !== null) {
         velocityCpsRef.current = Math.min(STREAM_MAX_CPS, velocityCpsRef.current);
       }
-      arrivalCpsRef.current = updateArrivalRateEwma(arrivalCpsRef.current, deltaChars, deltaMs);
-      lastArrivalTsRef.current = now;
       drainEndAtRef.current = null;
     }
 
@@ -458,8 +481,7 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
       drainEndAtRef.current = null;
       arrivalCpsRef.current = null;
       velocityCpsRef.current = null;
-      lastArrivalTsRef.current = null;
-      deliveryGapMsRef.current = 0;
+      rateSampleRef.current = null;
       if (shownRef.current !== text.length) {
         shownRef.current = text.length;
         setShownLen(text.length);
@@ -468,6 +490,7 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
     }
 
     if (!streaming) {
+      rateSampleRef.current = null;
       // Initial non-streaming history or already caught up: render immediately without replay.
       if (shownRef.current >= text.length || (!wasStreaming && drainEndAtRef.current === null)) {
         cancelRaf();
@@ -511,7 +534,7 @@ export function useSmoothStreamFrame(text: string, streaming: boolean, animateIn
     if (rafRef.current === null) {
       rafRef.current = requestAnimationFrame(tick);
     }
-  }, [cancelRaf, isAppend, reduced, streaming, text, tick]);
+  }, [animateInitial, cancelRaf, isAppend, reduced, streaming, text, tick]);
 
   const settling = !streaming && !reduced && isAppend && (wasStreamingRef.current || drainEndAtRef.current !== null);
   // The Markdown renderer must also bypass block and inline fades when the
