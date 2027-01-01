@@ -3359,6 +3359,16 @@
   font-weight: var(--weight-semibold);
   overflow-wrap: anywhere;
 }
+.auth-profile-label > .i {
+  flex: none;
+}
+.auth-profile-label > span {
+  text-wrap: balance;
+}
+.auth-profile-label > span:last-child {
+  flex: none;
+  max-width: 45%;
+}
 .auth-profile-help {
   margin: 0;
   color: var(--secondary);

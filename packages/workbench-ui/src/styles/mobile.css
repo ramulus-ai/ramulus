@@ -2657,6 +2657,19 @@ button.mob-title-btn:active {
   padding: 4px 0 8px;
 }
 
+.mob-create-body > .zero-agent-card {
+  margin-block: 0;
+}
+
+@media (max-height: 660px) {
+  .mob-create-body:has(> .zero-agent-card) {
+    gap: 8px;
+  }
+  .mob-create-body:has(> .zero-agent-card) .newwrap-mascot {
+    display: none;
+  }
+}
+
 .mob-create-hero {
   display: flex;
   flex-direction: column;

@@ -12890,32 +12890,46 @@ button.switch-divider-pill:active {
   padding-block: 4px;
 }
 .zero-agent-card {
+  container: agent-setup / inline-size;
   width: min(100%, 540px);
   margin: 8px auto 16px;
-  padding: 18px 20px;
+  padding: 12px;
   border-radius: var(--radius-card);
   border: 1px solid color-mix(in oklab, var(--brand-accent) 24%, var(--border));
   background: color-mix(in oklab, var(--brand-accent) 5%, var(--raised));
   display: flex;
   flex-direction: column;
   gap: 10px;
-  text-align: left;
+  text-align: center;
 }
 .zero-agent-card b {
   font-size: var(--text-control);
   color: var(--text);
 }
-.zero-agent-card p {
-  margin: 0;
-  font-size: var(--text-meta);
-  line-height: 1.55;
-  color: var(--secondary);
-}
+.zero-agent-logins,
 .zero-agent-acts {
   display: flex;
   flex-wrap: wrap;
+  justify-content: center;
   gap: 8px;
-  margin-top: 2px;
+}
+.zero-agent-card .btn {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
+}
+.zero-agent-logins .set-logo {
+  flex: none;
+  width: 18px;
+  height: 18px;
+}
+@container agent-setup (width < 420px) {
+  .zero-agent-logins .btn {
+    width: 100%;
+  }
+  .zero-agent-acts .btn {
+    padding-inline: 6px;
+  }
 }
 .zero-agent-quick {
   display: flex;

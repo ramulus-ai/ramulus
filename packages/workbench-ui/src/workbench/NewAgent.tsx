@@ -19,6 +19,7 @@ import {
   type ProfilePackage,
   rawExecutorKey,
   type SuitePackage,
+  supportsTargetedLogin,
   unscopeIdentifier,
   type Workspace,
 } from "@ramulus/core";
@@ -39,8 +40,10 @@ import { useHostResource } from "../model/use-host-resource.ts";
 import { pluginPreview, storeBuild } from "../plugins/channel.ts";
 import { rememberCreation } from "../plugins/creation.ts";
 import { accountStatus } from "../settings/accounts/account-quotas.ts";
+import { executorSignIn, reviewSignIn } from "../settings/accounts/sign-in.ts";
 import { useAccountClock } from "../settings/accounts/use-account-clock.ts";
 import { canManageAgentAuth, canManageAgentSoftware } from "../settings/agents/use-agent-software.ts";
+import { useWebStepUpStatus } from "../settings/agents/use-step-up.ts";
 import { useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { animateMobileCreate, captureMobileCreateComposer, handoffMobileCreate } from "../shell/stage-motion.ts";
@@ -280,6 +283,22 @@ export function NewAgentDraft({
   const source = ws ? api.host.directory?.sourceForWorkspace(ws.id) : undefined;
   const draftHostKey = source?.key ?? "local";
   const connection = useHostTree((s) => (ws && api.host.connectionForWorkspace?.(ws.id)) || s.connection);
+  const selectedClient = api.host.directory?.clientForHost?.(draftHostKey);
+  const targetClient = selectedClient ?? api.host.client;
+  const hasReadyRuntime = executors.some(
+    (e) => e.readiness.status === "ready" || e.readiness.status === "partial" || e.readiness.status === "probing",
+  );
+  const webSignIn = useWebStepUpStatus(
+    targetClient,
+    api.platform.kind,
+    !hidden &&
+      !!ws &&
+      connection === "live" &&
+      !hasReadyRuntime &&
+      executors.some((e) => e.readiness.status === "needs-login") &&
+      !source?.capabilities &&
+      (source?.local ?? !isRemote(ws, host)),
+  );
   const accounts = useConversationAccounts(
     api.host,
     ws?.id ?? "",
@@ -860,7 +879,6 @@ export function NewAgentDraft({
   const remote = source ? !source.local : isRemote(ws, host);
   const hostKey = source?.key ?? "local";
   const hostKind = source ? (source.local ? "local" : "remote") : host?.kind;
-  const targetClient = api.host.directory?.clientForHost?.(hostKey) ?? api.host.client;
   const canAuth = canManageAgentAuth(api.platform.kind, hostKind, targetClient.baseUrl, source);
   const canSoftware = canManageAgentSoftware(api.platform.kind, hostKind, targetClient.baseUrl, source);
   const activeOverride =
@@ -967,11 +985,39 @@ export function NewAgentDraft({
     (independentCredential ||
       accountProfile?.lastAccountSummary?.status === "active" ||
       accountProfile?.lastAccountSummary?.status === "available");
-  const hasReadyExecutor =
-    independentReady ||
-    executors.some(
-      (e) => e.readiness.status === "ready" || e.readiness.status === "partial" || e.readiness.status === "probing",
+  const hasReadyExecutor = independentReady || hasReadyRuntime;
+  const openHostAccounts = () => api.openSettings("providers", `host:${hostKey}`);
+  const signIn = (executor: ExecutorInfo) => {
+    const id = unscopeIdentifier(executor.id);
+    const binding = effectiveAccountBinding(
+      executorBindings,
+      id,
+      unscopeIdentifier(ws.id),
+      unscopeIdentifier(ws.projectId),
     );
+    // A shortcut must never redirect a draft-specific account to the shared CLI login.
+    if (
+      accounts.status !== "ready" ||
+      (api.host.directory && !selectedClient) ||
+      !canManageAgentAuth(api.platform.kind, hostKind, targetClient.baseUrl, source, webSignIn.elevated) ||
+      !supportsTargetedLogin(executor) ||
+      (binding && binding.scope.kind !== "executor_default") ||
+      authOverride?.executor === id
+    )
+      return openHostAccounts();
+    const destination = executorSignIn(executor, binding ?? undefined, agentProfiles);
+    if (destination.kind !== "signIn") return openHostAccounts();
+    const { profile } = destination;
+    void import("../settings/agents/AuthWizard.tsx").then((m) =>
+      m.openAuthWizard(api, {
+        executor,
+        hostKey,
+        remoteHost: remote,
+        ...(profile && { profileId: profile.id, profileName: profile.name, profileMode: profile.mode }),
+        settingsLogin: reviewSignIn(binding ?? undefined, profile, executor),
+      }),
+    );
+  };
   const needsLoginQuick = executors
     .filter((e) => e.readiness.status === "needs-login")
     .sort((a, b) => Number(b.id === activeExec?.id) - Number(a.id === activeExec?.id))
@@ -990,32 +1036,15 @@ export function NewAgentDraft({
   const zeroReadyCard =
     executors.length > 0 && !hasReadyExecutor ? (
       <section className="zero-agent-card" aria-label={t("agents.store.zeroReadyTitle")}>
-        <b>{t("agents.store.zeroReadyTitle")}</b>
-        <p>{t("agents.store.zeroReadyDesc")}</p>
         {needsLoginQuick.length > 0 ? (
-          <div className="zero-agent-quick">
+          <div className="zero-agent-logins">
             {needsLoginQuick.map((e) => (
-              <div className="zero-agent-row" key={e.id}>
-                <span className="set-logo" style={{ width: 22, height: 22 }}>
+              <button key={e.id} type="button" className="btn" onClick={() => signIn(e)}>
+                <span className="set-logo" aria-hidden="true">
                   <ExecLogo executor={e.id} />
                 </span>
-                <span className="ell">{e.name}</span>
-                <button
-                  type="button"
-                  className="btn xs primary"
-                  onClick={() => {
-                    if (canAuth) {
-                      void import("../settings/agents/AuthWizard.tsx").then((m) =>
-                        m.openAuthWizard(api, { executor: e, hostKey, remoteHost: remote }),
-                      );
-                    } else {
-                      api.ui.getState().set(() => ({ settings: "agents" }));
-                    }
-                  }}
-                >
-                  {t("agents.store.pill.signIn")}
-                </button>
-              </div>
+                <span className="ell">{t("auth.wizardTitle", { name: e.name })}</span>
+              </button>
             ))}
           </div>
         ) : flagshipMissing.length > 0 ? (
@@ -1051,21 +1080,19 @@ export function NewAgentDraft({
               );
             })}
           </div>
-        ) : null}
+        ) : (
+          <b>{t("agents.store.zeroReadyTitle")}</b>
+        )}
         <div className="zero-agent-acts">
           <button
             type="button"
-            className="btn sm primary"
+            className="btn sm ghost"
             onClick={() => api.ui.getState().set(() => ({ settings: "agents" }))}
           >
             <Icon name="agent" cls="xs" />
             {t("agents.store.manageAgents")}
           </button>
-          <button
-            type="button"
-            className="btn sm"
-            onClick={() => api.ui.getState().set(() => ({ settings: "providers" }))}
-          >
+          <button type="button" className="btn sm ghost" onClick={openHostAccounts}>
             <Icon name="key" cls="xs" />
             {t("accounts.title")}
           </button>
@@ -1202,7 +1229,7 @@ export function NewAgentDraft({
       ? t("accountChoice.reselect")
       : (inherited ??
         (shared ? nativeAccountLabel(shared, accountContext.nativeAccounts) : t("newAgent.authEffectiveNative")));
-    const items = accountMenuItems(t, () => api.openSettings("providers"), [
+    const items = accountMenuItems(t, openHostAccounts, [
       {
         label: t("newAgent.authEffectiveDefault", { detail: defaultDetail }),
         sub: defaultOption.summary,

@@ -115,9 +115,14 @@ function closeDraftSession(session: ReturnType<typeof createStudyDraft>) {
 }
 
 describe("New Agent memory, draft persistence, and recovery", () => {
-  it.each(["needs-login", "error"] as const)(
+  it.each(["needs-login", "locked", "missing-profile", "error"] as const)(
     "keeps the selected sign-in on the welcome card and preserves unrelated failures (%s)",
     async (status) => {
+      await Promise.all([
+        preloadSettings(),
+        import("../settings/accounts/AccountsPage.tsx"),
+        import("../settings/agents/AuthWizard.tsx"),
+      ]);
       const client = createFixtureClient({ script: false, latencyMs: 0 });
       const snapshot = await client.snapshot();
       snapshot.agentProfiles = [];
@@ -125,9 +130,21 @@ describe("New Agent memory, draft persistence, and recovery", () => {
       snapshot.accountPools = [];
       snapshot.executorBindings = [];
       const codex = snapshot.executors.find((e) => e.id === "codex")!;
+      codex.accountLifecycle = { ...codex.accountLifecycle, targetedLogin: true };
+      if (status === "missing-profile") {
+        snapshot.executorBindings.push({
+          id: "codex-default",
+          executor: "codex",
+          scope: { kind: "executor_default" },
+          target: { kind: "isolated_profile", profileId: "missing" },
+          envOverrides: {},
+          customBinary: null,
+          updatedAt: 10,
+        });
+      }
       snapshot.executors = [...snapshot.executors.filter((e) => e !== codex), codex];
       for (const exec of snapshot.executors) {
-        exec.readiness.status = exec === codex ? status : "needs-login";
+        exec.readiness.status = exec === codex && status === "error" ? "error" : "needs-login";
         exec.readiness.message = exec.readiness.status === "error" ? "Runtime unavailable" : "Sign-in required";
         exec.readiness.loginCommand = `${exec.id} login`;
         if (exec.auth && exec.readiness.status === "needs-login") {
@@ -136,10 +153,14 @@ describe("New Agent memory, draft persistence, and recovery", () => {
           exec.auth.activeAccountId = null;
         }
       }
+      const start = vi.spyOn(client.agentAuth!, "start");
+      const getStepUpStatus = vi.fn(async () => ({ elevated: status !== "locked", expiresAt: null, loopback: true }));
       // A catalog retry must read the same failure as the initial inventory.
       const store = createHostStore(
         {
           ...client,
+          baseUrl: "http://127.0.0.1:12345",
+          getStepUpStatus,
           snapshot: async () => snapshot,
           refreshExecutor: async (id) => snapshot.executors.find((exec) => exec.id === id) ?? null,
         },
@@ -155,10 +176,9 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         fireEvent(editor, new CustomEvent("ramulus:set-value", { detail: "Keep this draft" }));
         const card = draft.querySelector<HTMLElement>(".zero-agent-card")!;
         expect(card).not.toBeNull();
-        if (status === "needs-login") {
-          const first = card.querySelector<HTMLElement>(".zero-agent-row")!;
-          expect(first.textContent).toContain("Codex");
-          expect(within(first).getByRole("button", { name: "登录" })).toBeTruthy();
+        if (status !== "error") {
+          const first = card.querySelector(".zero-agent-logins button");
+          expect(within(card).getByRole("button", { name: "登录 Codex" })).toBe(first);
           expect(draft.querySelector(".blocked-note")).toBeNull();
           expect(draft.textContent).not.toContain("codex login");
         } else {
@@ -166,6 +186,19 @@ describe("New Agent memory, draft persistence, and recovery", () => {
         }
         expect(editor.textContent).toBe("Keep this draft");
         expect(draft.querySelector<HTMLButtonElement>("button.send")?.disabled).toBe(true);
+        if (status !== "error") {
+          await waitFor(() => expect(getStepUpStatus).toHaveBeenCalledTimes(1));
+          fireEvent.click(within(card).getByRole("button", { name: "登录 Codex" }));
+          if (status === "needs-login") {
+            const dialog = await screen.findByRole("dialog");
+            expect(await within(dialog).findByText("选择登录方式")).toBeTruthy();
+          } else {
+            await waitFor(() => expect(document.querySelector(".set-veil .account-center")).not.toBeNull());
+            expect(document.querySelector(".auth-wiz")).toBeNull();
+          }
+          expect(start).not.toHaveBeenCalled();
+          expect(editor.textContent).toBe("Keep this draft");
+        }
       } finally {
         view.unmount();
         store.stop();
