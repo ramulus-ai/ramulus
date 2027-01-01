@@ -35,7 +35,8 @@ export function useTeamMessages(agentId: string, source: readonly TeamTurn[] | u
         kind: "user_message" as const,
         id: `user:${turnId}`,
         order: 0,
-        text: turn.text,
+        text: turn.attachmentOnly ? "" : turn.text,
+        ...(turn.attachments && { attachments: turn.attachments }),
         mentions: [],
       };
       conversation.items.push(prompt);

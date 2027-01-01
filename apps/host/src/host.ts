@@ -1000,6 +1000,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   };
   const devices = new DeviceAccess(db, identity.identity, config.hostName, effectiveAllRoutes);
   const team = teamHost({
+    attachments,
     repo,
     identity,
     config,

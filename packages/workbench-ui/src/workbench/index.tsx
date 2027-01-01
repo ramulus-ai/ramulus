@@ -283,7 +283,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
     const exec = list.find((e) => e.id === target.executor);
     return nativeGoalSupportsAction(target.nativeGoal, "edit", Boolean(exec?.capabilities.goals));
   });
-  const fileDirty = useFileDirty(type === "file" ? key : "");
+  const fileDirty = useFileDirty(type === "file" || type === "team" ? key : "");
   const activeGroupWs = useUi((s) => (type === "agent" || type === "file" || type === "diff" ? s.ws : null));
   const fileWs = type === "file" ? wsAndRest(key).ws : "";
   const isLocalFileTab = type === "file" && !hostFsAbsolutePath(fileWs, wsAndRest(key).rest);
@@ -336,6 +336,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
           (ws && !item ? (session?.view.level === "read" ? ws.name : t("team.thread")) : team?.host.name));
       return {
         title: title || t(file ? "right.files" : "team.title"),
+        dirty: fileDirty,
         mark: session?.diffs.has(key) ? (
           <Icon name="compare" cls="sm" />
         ) : file && title ? (

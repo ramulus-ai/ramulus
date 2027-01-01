@@ -765,7 +765,7 @@ type RestrictedFilesProps = FilePanelBase & {
 };
 
 export const FilesPanel = memo(function FilesPanel(props: WorkspaceFilesProps | RestrictedFilesProps) {
-  return "access" in props ? <ReadOnlyFiles {...props} /> : <WorkspaceFiles {...props} />;
+  return "access" in props ? <SharedFiles {...props} /> : <WorkspaceFiles {...props} />;
 });
 
 function fileChatItems(
@@ -785,7 +785,7 @@ function fileChatItems(
   ];
 }
 
-function ReadOnlyFiles(props: RestrictedFilesProps) {
+function SharedFiles(props: RestrictedFilesProps) {
   const api = useShell();
   const { tree, openItems } = useDirectoryTree(props, props.access, props.live);
   const search = useTeamIndex(props.access, props.visible && !!tree.model.needle, props.live);
@@ -795,6 +795,7 @@ function ReadOnlyFiles(props: RestrictedFilesProps) {
       {...tree}
       index={props.access.indexed ? search : undefined}
       statuses={statuses}
+      pendingPaths={useDirtyFilePaths(props.wsId)}
       buildMenuItems={(entry) => [
         ...fileChatItems(
           api,

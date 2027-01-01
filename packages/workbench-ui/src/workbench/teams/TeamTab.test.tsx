@@ -1,5 +1,5 @@
 // @vitest-environment happy-dom
-import { createHostStore, HostRequestError, type TeamConnection } from "@ramulus/client";
+import { createHostStore, FileConflictError, HostRequestError, type TeamConnection } from "@ramulus/client";
 import type { TeamHostEntry, TeamSnapshot } from "@ramulus/core";
 import { createI18n } from "@ramulus/i18n";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -22,6 +22,7 @@ import { OverlayProvider, useOverlays } from "../../ui/overlays.tsx";
 import { createWorkbenchActions } from "../actions.tsx";
 import { workbenchDest } from "../index.tsx";
 import { consumeConversationJump } from "../model/conversation-jump.ts";
+import { clearFileSession, setFileDraftByKey } from "../model/file-sessions.ts";
 import { WorkbenchRight } from "../Right.tsx";
 import { teamFileHandoff } from "./files.ts";
 import { createTeamViewState, newTeamTab, teamDirectoryFor, teamTab } from "./sessions.ts";
@@ -101,6 +102,10 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
     connect: vi.fn(),
     workspaceChanges: vi.fn(),
     workspaceDiff: vi.fn(),
+    writeFile: vi.fn(),
+    fileReceipt: vi.fn(),
+    readAttachment: vi.fn(),
+    uploadAttachment: vi.fn(),
     workspaceFiles: vi.fn(),
     snapshot: vi.fn(),
     files: vi.fn(async (_id: string, path: string) =>
@@ -1148,4 +1153,75 @@ it("shares one text read across panes and drops it on a new grant", async () => 
   expect(screen.queryByText("First grant")).toBeNull();
   await waitFor(() => expect(screen.getAllByText("Next grant")).toHaveLength(2));
   expect(connection.files).toHaveBeenCalledTimes(2);
+});
+
+it("keeps team editor conflicts in the original tab and overwrites only the reviewed version", async () => {
+  const { session, connection, go, api } = renderWorkspace("one", "collaborate");
+  session.view.capabilities = { tree: true, changes: true, gitDiff: false, fileWrite: true };
+  const key = teamTab("id", "w", "~notes");
+  session.paths.set(key, "notes.md");
+  vi.mocked(connection.files).mockResolvedValue({ text: "first", size: 5, version: "v1", entries: [] });
+  const disk = { path: "notes.md", truncated: false, text: "another", size: 7, version: "v2" };
+  vi.mocked(connection.writeFile)
+    .mockRejectedValueOnce(new FileConflictError("conflict", disk))
+    .mockResolvedValue({ ...disk, text: "draft", size: 5, version: "v3" });
+  try {
+    go(key);
+    await waitFor(() => expect(document.querySelector(".file-preview .preview-mode")).toBeTruthy());
+    act(() => setFileDraftByKey(key, "draft"));
+    go(active);
+    go(key);
+    fireEvent.click(await screen.findByRole("button", { name: "Save" }));
+    expect(connection.writeFile).toHaveBeenCalledWith("w", "notes.md", "draft", { expectedVersion: "v1" });
+    fireEvent.click(await screen.findByRole("button", { name: "Overwrite disk" }));
+    await waitFor(() =>
+      expect(connection.writeFile).toHaveBeenLastCalledWith("w", "notes.md", "draft", { expectedVersion: "v2" }),
+    );
+    await waitFor(() => expect(api.overlays.toast).toHaveBeenCalled());
+    expect(session.resources.peek(`file:${key}`)?.data).toMatchObject({ text: "draft", version: "v3" });
+    expect(screen.queryByRole("button", { name: "Save" })).toBeNull();
+  } finally {
+    act(() => clearFileSession(key));
+  }
+});
+
+it("uses composer uploads, keeps an attachment across tabs and sends only the signed reference", async () => {
+  const { session, connection, go } = renderWorkspace("one", "collaborate");
+  expect(document.querySelector(".rm-file-input")).toBeNull();
+  session.view.capabilities = { tree: true, changes: true, gitDiff: false, attachments: true };
+  const ref = {
+    kind: "file" as const,
+    id: "att",
+    name: "review.txt",
+    size: 5,
+    mime: "text/plain",
+    sha256: "0".repeat(64),
+  };
+  vi.mocked(connection.uploadAttachment).mockResolvedValue(ref);
+  go(active);
+  const file = new File(["hello"], ref.name, { type: ref.mime });
+  const composer = screen.getByRole("textbox").closest(".composer")!;
+  fireEvent.drop(composer, { dataTransfer: { types: ["Files"], files: [file], getData: () => "" } });
+  await waitFor(() => expect(document.querySelector('.draft-material[data-status="ready"]')).toBeTruthy());
+  expect(connection.uploadAttachment).toHaveBeenCalledWith(
+    "w",
+    expect.objectContaining({ name: ref.name, data: file }),
+    expect.anything(),
+  );
+  go(draftKey);
+  expect(screen.queryByText(ref.name)).toBeNull();
+  go(active);
+  expect(screen.getByText(ref.name)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Queue" }));
+  await waitFor(() =>
+    expect(connection.command).toHaveBeenCalledWith(
+      { type: "agent.send", threadId: "thread", text: "", attachmentIds: [ref.id] },
+      expect.any(String),
+    ),
+  );
+  expect(session.drafts.getState()[active]?.materials).toBeUndefined();
+  expect(session.uploads.size).toBe(0);
+  session.view.threads[0]!.turns[0]!.attachments = [ref];
+  go(active);
+  expect(document.querySelector(".message-material-chips")?.textContent).toContain(ref.name);
 });

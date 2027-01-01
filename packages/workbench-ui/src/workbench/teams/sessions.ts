@@ -1,11 +1,14 @@
 import { createResourceCache, createTeamConnection, HostRequestError, type TeamConnection } from "@ramulus/client";
-import type { ChangeArea, TeamHostEntry, TeamSelection, TeamSnapshot, TeamThread } from "@ramulus/core";
+import type { AttachmentRef, ChangeArea, TeamHostEntry, TeamSelection, TeamSnapshot, TeamThread } from "@ramulus/core";
 import { useEffect } from "react";
 import { useStore } from "zustand";
 import { createStore } from "zustand/vanilla";
 import type { ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
+import { type DraftMaterial, revokeDraftMaterialUrls } from "../../state/draft-store.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
+import { clearFileSession } from "../model/file-sessions.ts";
+import { mediaUrlPool } from "../rich/media-pool.ts";
 import type { LocalTeam } from "./device.ts";
 
 import { teamTab, teamTarget } from "./keys.ts";
@@ -24,13 +27,22 @@ export function defaultTab(source: TeamSource, workspace = source.session?.view.
 
 export type Draft = {
   text: string;
+  materials?: DraftMaterial[];
   busy?: boolean;
   error?: unknown;
-  unknown?: { id: string; sent: string | undefined; withdrawn?: string | undefined };
+  unknown?: {
+    id: string;
+    sent: string | undefined;
+    withdrawn?: string | undefined;
+    refs?: AttachmentRef[] | undefined;
+  };
 };
 // Keep private paths, directory listings and drafts alive only for the current grant.
 export function createTeamViewState() {
   return {
+    mediaScope: `team:${crypto.randomUUID()}`,
+    lifetime: new AbortController(),
+    uploads: new Map<string, File>(),
     resources: createResourceCache({ maxEntries: 128, defaultStaleTimeMs: 10_000 }),
     paths: new Map<string, string>(),
     refs: new Map<string, string>(),
@@ -45,6 +57,16 @@ export type TeamSession = ReturnType<typeof createTeamViewState> & {
   connection: TeamConnection;
   view: TeamSnapshot;
 };
+function releaseSession(session: TeamSession | undefined) {
+  if (!session) return;
+  session.lifetime.abort();
+  for (const key of session.paths.keys()) clearFileSession(key);
+  for (const draft of Object.values(session.drafts.getState())) revokeDraftMaterialUrls(draft.materials);
+  session.uploads.clear();
+  mediaUrlPool.purgeScope(session.mediaScope);
+  session.resources.clear();
+}
+
 export type TeamSource = {
   id: string;
   host: TeamHostEntry;
@@ -99,6 +121,7 @@ export function createTeamDirectory(connect = createTeamConnection) {
     const stop = () => {
       clearTimeout(timer);
       clearTimeout(expiry);
+      releaseSession(store.getState().find((row) => row.id === id)?.session);
       connection.close();
     };
     streams.set(id, stop);
@@ -121,6 +144,16 @@ export function createTeamDirectory(connect = createTeamConnection) {
             prev.view.authorityId === view.authorityId &&
             prev.view.sharingRevision === view.sharingRevision &&
             prev.view.level === view.level;
+          if (!retain) releaseSession(prev);
+          else
+            for (const space of view.workspaces) {
+              if (prev.view.workspaces.find((w) => w.id === space.id)?.fileRevision === space.fileRevision) continue;
+              const ws = teamTab(id, space.id);
+              prev.resources.invalidateWhere(
+                (key, tags) =>
+                  key.startsWith(`file:${ws}`) || key === `changes:${space.id}` || tags.has(`changes:${ws}`),
+              );
+            }
           const session = retain
             ? { ...prev, view }
             : {

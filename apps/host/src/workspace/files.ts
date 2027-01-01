@@ -74,7 +74,7 @@ function isProtectedPath(norm: string): boolean {
   return norm === ".git" || norm.startsWith(".git/");
 }
 
-function hashTextVersion(buf: Buffer): string {
+export function hashTextVersion(buf: Buffer): string {
   return `sha256:${createHash("sha256").update(buf).digest("hex").slice(0, 24)}`;
 }
 

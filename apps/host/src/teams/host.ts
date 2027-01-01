@@ -1,5 +1,6 @@
 import { type HostRoute, TeamRoute } from "@ramulus/core";
 import type { createHostIdentity } from "../connections/identity.ts";
+import type { AttachmentStore } from "../storage/attachments.ts";
 import type { Repo } from "../storage/repo.ts";
 import { TeamConversations } from "./conversations.ts";
 import { TeamPolicy } from "./policy.ts";
@@ -8,6 +9,7 @@ import { teamSpaces } from "./workspaces.ts";
 
 export function teamHost(o: {
   repo: Repo;
+  attachments: AttachmentStore;
   identity: ReturnType<typeof createHostIdentity>;
   config: { hostName: string; dataDir: string; personalDir: string };
   socket: string | undefined;
@@ -28,7 +30,7 @@ export function teamHost(o: {
     workspaces: () => teamSpaces(o.repo, o.identity.identity.hostId, o.config.dataDir, o.config.personalDir),
   };
   const policy = new TeamPolicy(opts);
-  const chats = new TeamConversations(opts, policy, runner);
+  const chats = new TeamConversations(opts, policy, runner, o.attachments);
   policy.changed = () => chats.reconcile();
   if (policy.scope.registration) chats.reconcile();
   policy.start();

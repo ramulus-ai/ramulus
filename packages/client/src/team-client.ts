@@ -1,11 +1,15 @@
 import {
   type ChangeArea,
+  type FileContent,
   TEAM_ENDPOINT,
   TEAM_PROTOCOL,
+  TeamAttachment,
   type TeamChange,
   TeamCommand,
   TeamDirectory,
+  TeamFileReceipt,
   TeamFiles,
+  TeamFileWrite,
   TeamHostEntry,
   TeamId,
   TeamKey,
@@ -17,6 +21,7 @@ import {
   TeamSession,
   TeamSnapshot,
   TeamUpdate,
+  TeamUpload,
   WorkspaceChanges,
   WorkspaceDiff,
   WorkspaceTree,
@@ -24,6 +29,7 @@ import {
 import { base64url, exportJWK, SignJWT } from "jose";
 import { z } from "zod";
 import { HostRequestError } from "./errors.ts";
+import { type AttachmentUploadPayload, FileConflictError } from "./host-client.ts";
 import { routeUnavailable, selectAutomaticHostRoute, verifyHostIdentityProof } from "./remote-host.ts";
 import { projectWorkspaceTree } from "./workspace-files.ts";
 
@@ -47,13 +53,13 @@ async function prove(key: TeamDeviceKey, htu: string, body: string, token?: stri
     .setIssuedAt()
     .sign(key.privateKey);
 }
-async function read<T>(response: Response, schema: z.ZodType<T>) {
+async function read<T>(response: Response, schema: z.ZodType<T> | ((response: Response) => Promise<T>)) {
   if (!response.ok) {
     const data = await response.json().catch(() => null);
     const code = typeof data?.code === "string" && /^team_[a-z_]+$/.test(data.code) ? data.code : "team_denied";
     throw new HostRequestError(response.status, code, code);
   }
-  return schema.parse(await response.json());
+  return typeof schema === "function" ? schema(response) : schema.parse(await response.json());
 }
 const Result = z.object({ teamId: TeamId });
 const init = { credentials: "omit", redirect: "error", cache: "no-store" } as const;
@@ -128,7 +134,7 @@ export function createTeamConnection(
   const send = (
     origin: string,
     path: string,
-    body: string,
+    body: string | Blob,
     headers: Record<string, string>,
     timeout: number,
     signal?: AbortSignal,
@@ -176,7 +182,7 @@ export function createTeamConnection(
   }
   async function request<T>(
     input: z.input<typeof TeamRead>,
-    schema: z.ZodType<T>,
+    schema: z.ZodType<T> | ((response: Response) => Promise<T>),
     signal?: AbortSignal,
     retry = true,
   ): Promise<T> {
@@ -199,19 +205,103 @@ export function createTeamConnection(
       if (!life.signal.aborted && !signal?.aborted && routeUnavailable(error)) {
         if (link === current) link = undefined;
         // Never replay a write. Recover its original receipt, even after switching paths.
-        if (retry && routes.length > 1 && input.type !== "command") return request(input, schema, signal, false);
+        if (retry && routes.length > 1 && input.type !== "command" && input.type !== "writeFile")
+          return request(input, schema, signal, false);
       }
       throw error;
     }
   }
+  async function withReceipt<T>(commandId: string, execute: () => Promise<T>, recover: () => Promise<T>) {
+    try {
+      return await execute();
+    } catch (error) {
+      if (error instanceof HostRequestError || error instanceof z.ZodError || life.signal.aborted) throw error;
+      return recover().catch(() => {
+        throw new HostRequestError(503, "team_unknown", "team_unknown", undefined, { commandId });
+      });
+    }
+  }
+  const files = (workspaceId: string, path: string, signal?: AbortSignal) =>
+    request({ type: "files", workspaceId, path }, TeamFiles, signal);
+  const fileReceipt = (commandId: string) => request({ type: "fileReceipt", commandId }, TeamFileReceipt);
   return {
     get activeOrigin() {
       return link?.origin;
     },
     connect: async () => (await connect()).session,
     snapshot: (after?: string, signal?: AbortSignal) => request({ type: "snapshot", after }, TeamSnapshot, signal),
-    files: (workspaceId: string, path: string, signal?: AbortSignal) =>
-      request({ type: "files", workspaceId, path }, TeamFiles, signal),
+    files,
+    fileReceipt,
+    async writeFile(
+      workspaceId: string,
+      path: string,
+      text: string,
+      options: { expectedVersion: string; commandId?: string },
+    ): Promise<FileContent> {
+      const { commandId = crypto.randomUUID(), expectedVersion } = options;
+      if (new TextEncoder().encode(text).byteLength > 262144)
+        throw new HostRequestError(413, "team_file_limit", "team_file_limit");
+      const input = TeamFileWrite.parse({ type: "writeFile", commandId, workspaceId, path, text, expectedVersion });
+      try {
+        const saved = await withReceipt(
+          commandId,
+          () => request(input, TeamFileReceipt),
+          () => fileReceipt(commandId),
+        );
+        return { path, text, truncated: false, ...saved };
+      } catch (error) {
+        if (!(error instanceof HostRequestError && error.code === "team_file_conflict")) throw error;
+        const latest = await files(workspaceId, path);
+        const { version, size } = latest;
+        if (!version || size === undefined || latest.text === null) throw error;
+        throw new FileConflictError("team_file_conflict", { path, text: latest.text, version, size, truncated: false });
+      }
+    },
+    async uploadAttachment(workspaceId: string, payload: AttachmentUploadPayload, signal?: AbortSignal) {
+      const { name, mime, kind, width, height, lqip, data, thumb } = payload;
+      const part = (v: Blob | Uint8Array) => (v instanceof Uint8Array ? new Uint8Array(v) : v);
+      const content = new Blob(thumb ? [part(data), part(thumb)] : [part(data)]);
+      signal?.throwIfAborted();
+      // Bind the binary body and the complete metadata to the existing device proof.
+      const bodyHash = base64url.encode(
+        new Uint8Array(await crypto.subtle.digest("SHA-256", await content.arrayBuffer())),
+      );
+      const meta = TeamUpload.parse({
+        workspaceId,
+        kind,
+        name,
+        mime,
+        width,
+        height,
+        lqip,
+        bodyHash,
+        thumbSize: thumb instanceof Uint8Array ? thumb.byteLength : (thumb?.size ?? 0),
+      });
+      const header = base64url.encode(JSON.stringify(meta));
+      signal?.throwIfAborted();
+      const current = await connect();
+      const proof = await prove(key, url("/upload"), header, current.session.token);
+      const response = await send(
+        current.origin,
+        "/upload",
+        content,
+        {
+          "content-type": "application/octet-stream",
+          authorization: `DPoP ${current.session.token}`,
+          dpop: proof,
+          "x-ramulus-team-upload": header,
+        },
+        120000,
+        signal,
+      );
+      return read(response, TeamAttachment);
+    },
+    readAttachment: (workspaceId: string, id: string, options?: { variant?: "thumb" | "full"; signal?: AbortSignal }) =>
+      request(
+        { type: "attachment", workspaceId, id, variant: options?.variant ?? "full" },
+        (response) => response.blob(),
+        options?.signal,
+      ),
     workspaceFiles: (workspaceId: string, signal?: AbortSignal) =>
       request({ type: "tree", workspaceId }, WorkspaceTree, signal).then(projectWorkspaceTree),
     workspaceChanges: (workspaceId: string, signal?: AbortSignal) =>
@@ -219,16 +309,12 @@ export function createTeamConnection(
     workspaceDiff: (workspaceId: string, path: string, area: ChangeArea, signal?: AbortSignal) =>
       request({ type: "diff", workspaceId, path, area }, WorkspaceDiff, signal),
     receipt: (commandId: string) => request({ type: "receipt", commandId }, TeamReceipt),
-    command: async (command: TeamCommand, commandId: string = crypto.randomUUID()) => {
-      try {
-        return await request({ type: "command", commandId, command: TeamCommand.parse(command) }, TeamReceipt);
-      } catch (error) {
-        if (error instanceof HostRequestError || error instanceof z.ZodError || life.signal.aborted) throw error;
-        return request({ type: "receipt", commandId }, TeamReceipt).catch(() => {
-          throw new HostRequestError(503, "team_unknown", "team_unknown", undefined, { commandId });
-        });
-      }
-    },
+    command: (command: TeamCommand, commandId: string = crypto.randomUUID()) =>
+      withReceipt(
+        commandId,
+        () => request({ type: "command", commandId, command: TeamCommand.parse(command) }, TeamReceipt),
+        () => request({ type: "receipt", commandId }, TeamReceipt),
+      ),
     close() {
       life.abort();
       link = undefined;

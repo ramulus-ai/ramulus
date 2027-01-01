@@ -30,7 +30,7 @@ import { useQueueCompletions } from "./use-queue-completions.tsx";
 type Entry = ItemOf<"follow_up">;
 type Upload = Extract<DraftMaterial, { kind: "image" | "file" }>;
 
-function restoredMaterials(savedAttachments: AttachmentRef[], workspaceId: string): Upload[] {
+export function restoredMaterials(savedAttachments: AttachmentRef[], workspaceId: string): Upload[] {
   return savedAttachments.map((att, index) =>
     att.kind === "image" || att.kind === "browser_capture"
       ? {

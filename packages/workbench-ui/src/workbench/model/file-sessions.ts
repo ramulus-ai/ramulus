@@ -233,7 +233,10 @@ export function getFileSession(ws: string, path: string): FileSession | undefine
 }
 
 export function useFileSession(ws: string, path: string): FileSession | undefined {
-  const key = fileKey(ws, normalizeSessionPath(path));
+  return useFileSessionByKey(fileKey(ws, normalizeSessionPath(path)));
+}
+
+export function useFileSessionByKey(key: string) {
   const subscribe = useCallback((listener: () => void) => subscribeKey(keyListeners, key, listener), [key]);
   const getSnapshot = useCallback(() => sessions.get(key), [key]);
   return useSyncExternalStore(subscribe, getSnapshot, getSnapshot);
@@ -317,10 +320,10 @@ export function hasAnyDirtyFileSession(): boolean {
  * Hydrates a file session from freshly read Host content.
  * Preserves an existing unsaved draft (flagging a conflict if disk content changed meanwhile).
  */
-export function hydrateFileSession(ws: string, content: FileContent): FileSession | null {
+export function hydrateFileSession(ws: string, content: FileContent, tabKey?: string): FileSession | null {
   if (content.text === null) return null;
   const normPath = normalizeSessionPath(content.path);
-  const key = fileKey(ws, normPath);
+  const key = tabKey ?? fileKey(ws, normPath);
   const existing = sessions.get(key);
   if (existing) {
     if (existing.snapshot) return existing;
@@ -379,10 +382,10 @@ export function hydrateFileSession(ws: string, content: FileContent): FileSessio
 }
 
 /** Explicitly replaces both disk snapshot and active draft (used on user-confirmed reload). */
-export function reloadFileSession(ws: string, content: FileContent): FileSession | null {
+export function reloadFileSession(ws: string, content: FileContent, tabKey?: string): FileSession | null {
   if (content.text === null) return null;
   const normPath = normalizeSessionPath(content.path);
-  const key = fileKey(ws, normPath);
+  const key = tabKey ?? fileKey(ws, normPath);
   const existing = sessions.get(key);
   if (existing?.snapshot) return existing;
   const wasDirty = !!existing?.dirty;
@@ -409,7 +412,9 @@ export function reloadFileSession(ws: string, content: FileContent): FileSession
 }
 
 export function setFileDraft(ws: string, path: string, text: string, options?: { syncEditor?: boolean }) {
-  const key = fileKey(ws, path);
+  setFileDraftByKey(fileKey(ws, path), text, options);
+}
+export function setFileDraftByKey(key: string, text: string, options?: { syncEditor?: boolean }) {
   const existing = sessions.get(key);
   if (!existing || existing.snapshot || existing.truncated) return;
   if (existing.draftText === text && !options?.syncEditor) return;
@@ -526,21 +531,29 @@ export async function saveFileSession(
   path: string,
   options?: { force?: boolean },
 ): Promise<{ ok: true; content: FileContent } | { ok: false; conflict: boolean; error: string }> {
-  const key = fileKey(ws, path);
+  const result = await saveFileDraft(fileKey(ws, path), (text, version) =>
+    host.client.writeFile(ws, path, text, options?.force ? {} : { expectedVersion: version }),
+  );
+  if (result.ok && !isCompanionFsWorkspaceId(ws) && !isHostFsWorkspaceId(ws))
+    host.loadWorkspaceChanges(ws, { force: true, silent: true });
+  return result;
+}
+
+export async function saveFileDraft(
+  key: string,
+  write: (text: string, version: string) => Promise<FileContent>,
+): Promise<{ ok: true; content: FileContent } | { ok: false; conflict: boolean; error: string }> {
   const current = sessions.get(key);
   if (!current || current.snapshot || current.truncated)
     return { ok: false, conflict: false, error: "File session unavailable" };
   if (current.saving) return { ok: false, conflict: false, error: "Save already in progress" };
 
   const textToSave = current.draftText;
-  const expectedVersion = options?.force ? undefined : current.diskVersion;
   setSession(key, { ...current, saving: true, saveError: null });
   emitKey(key, false);
 
   try {
-    const saved = await host.client.writeFile(ws, path, textToSave, {
-      ...(expectedVersion !== undefined ? { expectedVersion } : {}),
-    });
+    const saved = await write(textToSave, current.diskVersion);
     const latest = sessions.get(key);
     if (latest) {
       const stillDirty = latest.draftText !== textToSave;
@@ -559,8 +572,6 @@ export async function saveFileSession(
       });
       emitKey(key, dirtyChanged);
     }
-    if (!isCompanionFsWorkspaceId(ws) && !isHostFsWorkspaceId(ws))
-      host.loadWorkspaceChanges(ws, { force: true, silent: true });
     return { ok: true, content: saved };
   } catch (err: unknown) {
     const latest = sessions.get(key);
@@ -638,7 +649,7 @@ export function removeFileSessions(ws: string, path: string, isDir: boolean) {
 }
 
 export function describeDirtyFileKey(key: string): string {
-  return wsAndRest(key).rest || key;
+  return sessions.get(key)?.path ?? (wsAndRest(key).rest || key);
 }
 
 /** Clears all cached file sessions, view modes and preload line requests (e.g. on Host scope purge/switch). */

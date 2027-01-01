@@ -164,7 +164,7 @@ import { formatQuestionAnswerValue } from "./model/question-format.ts";
 import { hasAnsiCodes, parseAnsiSegments, stripAnsiCodes } from "./rich/ansi.ts";
 import { FileActions } from "./rich/FileActions.tsx";
 import type { OpenDiffHandler } from "./rich/InlineGenui.tsx";
-import { ImageGallery, type InlineImageSource } from "./rich/InlineImage.tsx";
+import { ImageGallery, type InlineImageSource, type ScopedAttachmentReader } from "./rich/InlineImage.tsx";
 import { formatImageBytes } from "./rich/image-format.ts";
 import { buildAttachmentMediaPreviewRequest, useMediaPreview } from "./rich/MediaPreviewOverlay.tsx";
 import {
@@ -301,6 +301,7 @@ export interface ThreadActions {
 // A snapshot can supply attribution and commands, but cannot enable any
 // Host-backed message features or resolve Markdown against a personal workspace.
 export interface SnapshotActions {
+  attachmentReader?: ScopedAttachmentReader;
   threadId: string;
   paneId?: string | undefined;
   copy: ThreadActions["copy"];
@@ -633,10 +634,12 @@ function attachmentImageSources(
   attachments: readonly AttachmentRef[],
   quoteAttachment: UserBubbleActions["quoteAttachment"],
   workspaceId: string | undefined,
+  reader?: ScopedAttachmentReader,
 ): InlineImageSource[] {
   return attachments.filter(isImageAttachment).map((ref) => ({
     kind: "attachment",
     ref,
+    reader,
     workspaceId,
     ...(quoteAttachment ? { onQuote: (image: AttachmentRef = ref) => quoteAttachment(image) } : {}),
   }));
@@ -726,6 +729,10 @@ function UserBubble({
       ? {
           inert: true,
           ...actions.user(e.item.turnId),
+          children:
+            actions.attachmentReader && e.item.attachments?.length ? (
+              <UserMaterials e={e} actions={{}} reader={actions.attachmentReader} />
+            ) : null,
           more: <MessageMoreButton side="user" items={() => actions.more(e.item.text)} />,
         }
       : {
@@ -834,16 +841,28 @@ function ResumePrompt({
     </div>
   );
 }
-function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actions: UserBubbleActions }) {
+function UserMaterials({
+  e,
+  actions,
+  reader,
+}: {
+  e: Extract<Entry, { k: "user" }>;
+  actions: Partial<UserBubbleActions>;
+  reader?: ScopedAttachmentReader;
+}) {
   const api = useShell(),
     t = useT();
   const mediaPreview = useMediaPreview();
   const threadEntries = useContext(ThreadEntriesContext);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentRef | null>(null);
+  const client: Pick<
+    typeof api.host.client,
+    "readAttachment" | "createAttachmentStreamTicket" | "readAttachmentRange" | "probeAttachment"
+  > = reader ?? api.host.client;
   const attachments = e.item.attachments ?? [];
   const imageSources = useMemo(
-    () => attachmentImageSources(attachments, actions.quoteAttachment, actions.agent?.workspaceId),
-    [actions.quoteAttachment, actions.agent?.workspaceId, attachments],
+    () => attachmentImageSources(attachments, actions.quoteAttachment, actions.agent?.workspaceId, reader),
+    [actions.quoteAttachment, actions.agent?.workspaceId, attachments, reader],
   );
   const materialChips = useMemo(() => attachments.filter((a) => !isImageAttachment(a)), [attachments]);
   const getGallery = (clickedIndex: number) => {
@@ -857,7 +876,12 @@ function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actio
         sources.push(...imageSources);
       } else if (entry.item.attachments?.length) {
         sources.push(
-          ...attachmentImageSources(entry.item.attachments, actions.quoteAttachment, actions.agent?.workspaceId),
+          ...attachmentImageSources(
+            entry.item.attachments,
+            actions.quoteAttachment,
+            actions.agent?.workspaceId,
+            reader,
+          ),
         );
       }
     }
@@ -898,7 +922,7 @@ function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actio
                   att.sourcePath && actions.agent?.workspaceId
                     ? resolveLocalWorkspaceFilePath(api.host, actions.agent.workspaceId, att.sourcePath)
                     : null;
-                const createAttTicket = api.host.client.createAttachmentStreamTicket;
+                const createAttTicket = client.createAttachmentStreamTicket;
                 const loadStreamUrl =
                   typeof createAttTicket === "function"
                     ? () =>
@@ -906,7 +930,7 @@ function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actio
                           .then((ticket) => ticket?.url ?? null)
                           .catch(() => null)
                     : undefined;
-                const readAtt = api.host.client.readAttachment;
+                const readAtt = client.readAttachment;
                 const loadBlob = typeof readAtt === "function" ? () => readAtt(att.id, { variant: "full" }) : undefined;
                 const canReadAtt = Boolean(loadStreamUrl || loadBlob || localPath);
                 const source = {
@@ -922,7 +946,7 @@ function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actio
                 const isTextAtt = isTextLikeAttachment(att.mime, downloadName);
                 const openMediaAttachment = () => {
                   const req = mediaPreview
-                    ? buildAttachmentMediaPreviewRequest(att, api.host.client, {
+                    ? buildAttachmentMediaPreviewRequest(att, client, {
                         platform: api.platform,
                         revealPath: localPath,
                         onOpenFile: actions.openFile,
@@ -953,7 +977,7 @@ function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actio
                     items.push({
                       label: t("file.view"),
                       icon: "file",
-                      run: () => actions.openFile(sourcePath, att.lineStart ?? undefined),
+                      run: () => actions.openFile?.(sourcePath, att.lineStart ?? undefined),
                     });
                   }
                   if (items.length > 0 && canReadAtt) {
@@ -1027,7 +1051,7 @@ function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actio
                         if (att.selector && actions.focusPin) actions.focusPin(att);
                         else if (mediaKind) {
                           openMediaAttachment();
-                        } else if (att.sourcePath) actions.openFile(att.sourcePath, att.lineStart ?? undefined);
+                        } else if (att.sourcePath) actions.openFile?.(att.sourcePath, att.lineStart ?? undefined);
                         else {
                           const items = buildAttachmentMenu();
                           if (items.length > 0) {
@@ -1070,6 +1094,7 @@ function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actio
       {previewAttachment ? (
         <AttachmentPreviewModal
           attachment={previewAttachment}
+          reader={reader}
           workspaceId={actions.agent?.workspaceId}
           onClose={() => setPreviewAttachment(null)}
           onOpenFile={actions.openFile}

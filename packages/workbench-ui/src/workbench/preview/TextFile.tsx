@@ -1,4 +1,4 @@
-import { textFilePreviewKind } from "@ramulus/core";
+import { type FileContent, textFilePreviewKind } from "@ramulus/core";
 import {
   type ComponentProps,
   type ReactNode,
@@ -13,10 +13,13 @@ import { useT } from "../../i18n.tsx";
 import { Icon } from "../../icons.tsx";
 import { pathCopyItem } from "../../model/entity-copy.ts";
 import { useFormTier, useShell } from "../../shell/context.ts";
+import { useDeviceEnvironment } from "../../shell/environment.ts";
 import { isShellResizing, subscribeShellResizing } from "../../shell/resize-phase.ts";
+import { resolveShortcutEvent } from "../../state/shortcuts.ts";
+import { useShortcutChord } from "../../state/ui-store.ts";
 import type { MenuItem } from "../../ui/overlays.tsx";
 import { writeClipboardText } from "../actions.tsx";
-import type { FileViewMode } from "../model/file-sessions.ts";
+import type { FileSession, FileViewMode } from "../model/file-sessions.ts";
 import { FilePreviewHeader, PreviewSplit, PreviewStatus } from "./Controls.tsx";
 import { PreviewHeaderProvider, usePreviewHeaderHost } from "./header-slot.tsx";
 import { type JsonValidation, validateJson } from "./json-model.ts";
@@ -241,11 +244,97 @@ export function TextFileBody({
   return source;
 }
 
-// A text-only grant can reuse the reader without a personal workspace, file
-// session, link resolver or live HTML/SVG surface. Mode stays in this tab.
-export function ReadOnlyTextFile({
+export function useFileSaveControls(
+  session: FileSession | undefined | null,
+  editable: boolean,
+  disconnected: boolean,
+  handleSave: (force?: boolean) => void,
+  reload: (content: FileContent) => void,
+) {
+  const api = useShell();
+  const t = useT();
+  const isVirtualKb = useDeviceEnvironment().input.keyboardMode === "virtual";
+  const [savedToast, setSavedToast] = useState(false);
+  // Brief "Saved" badge animation after save completes.
+  useEffect(() => {
+    if (!session?.savedAt) {
+      setSavedToast(false);
+      return;
+    }
+    setSavedToast(true);
+    const timer = setTimeout(() => setSavedToast(false), 1800);
+    return () => clearTimeout(timer);
+  }, [session?.savedAt]);
+
+  const saveKbd = useShortcutChord("file-save");
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["editor"] }) === "file-save") {
+      e.preventDefault();
+      e.stopPropagation();
+      if (editable && session?.dirty) void handleSave(false);
+    }
+  };
+
+  const saveButton = session?.dirty ? (
+    <button
+      type="button"
+      className="btn sm primary fv-save"
+      disabled={!editable || session.saving || disconnected}
+      data-tip={disconnected ? t("file.offlineSaveHint") : undefined}
+      data-kbd={isVirtualKb ? undefined : saveKbd}
+      onClick={() => void handleSave(false)}
+    >
+      {session.saving ? <span className="spin" /> : <Icon name="check" cls="sm" />}
+      {session.saving ? t("file.saving") : t("file.save")}
+    </button>
+  ) : savedToast ? (
+    <span className="fv-saved-pill" role="status">
+      <Icon name="check" cls="sm" />
+      {t("file.saved")}
+    </span>
+  ) : null;
+  const saveBanner = session?.conflict ? (
+    <div className="preview-banner preview-conflict" role="alert">
+      <Icon name="info" cls="sm" />
+      <span className="preview-banner-text">{t("file.conflictNotice")}</span>
+      <div className="preview-banner-acts">
+        <button
+          type="button"
+          className="btn xs ghost"
+          onClick={() => {
+            if (session.conflict) reload(session.conflict);
+          }}
+        >
+          {t("file.conflictReload")}
+        </button>
+        <button
+          type="button"
+          className="btn xs primary"
+          disabled={disconnected || session.saving}
+          onClick={() => void handleSave(true)}
+        >
+          {t("file.conflictOverwrite")}
+        </button>
+      </div>
+    </div>
+  ) : session?.saveError ? (
+    <div className="preview-banner preview-error-bar" role="alert">
+      <Icon name="info" cls="sm" />
+      <span className="preview-banner-text">{session.saveError}</span>
+      <button type="button" className="btn xs ghost" disabled={disconnected} onClick={() => void handleSave(false)}>
+        {t("common.retry")}
+      </button>
+    </div>
+  ) : null;
+  return { handleKeyDown, saveButton, saveBanner };
+}
+
+// Scoped text uses the same editor, controls and preview layout, with inert
+// Markdown and no personal workspace resolver or live HTML/SVG surface.
+export function ScopedTextFile({
   path,
   text,
+  editor,
   error,
   reload,
   refreshing,
@@ -254,6 +343,14 @@ export function ReadOnlyTextFile({
 }: {
   path: string;
   text: string | undefined;
+  editor?:
+    | {
+        session: FileSession;
+        save: (force?: boolean) => void;
+        change: (next: string, sync?: boolean) => void;
+        reload: (content: FileContent) => void;
+      }
+    | undefined;
   error: string;
   reload: (() => void) | undefined;
   refreshing: boolean;
@@ -263,6 +360,13 @@ export function ReadOnlyTextFile({
   const t = useT();
   const api = useShell();
   const header = usePreviewHeaderHost();
+  const { handleKeyDown, saveButton, saveBanner } = useFileSaveControls(
+    editor?.session,
+    !!editor,
+    !reload,
+    (force) => editor?.save(force),
+    (content) => editor?.reload(content),
+  );
   const name = path.split("/").at(-1) ?? path;
   const detected = textFilePreviewKind(path);
   const kind = detected === "html" || detected === "svg" ? null : detected;
@@ -296,9 +400,11 @@ export function ReadOnlyTextFile({
   );
   return (
     <PreviewHeaderProvider value={header.contextValue}>
-      <div ref={rootRef} className="file-preview">
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: shared editor save shortcut */}
+      <div ref={rootRef} className="file-preview" onKeyDown={handleKeyDown}>
         {refreshing && <div className="swr-bar" aria-hidden="true" />}
         <FilePreviewHeader header={header} name={name} dir={path.slice(0, -name.length)} title={path} resetKey={path}>
+          {saveButton}
           <TextFileControls
             kind={text === undefined ? null : kind}
             mode={mode}
@@ -306,6 +412,7 @@ export function ReadOnlyTextFile({
             moreMenu={moreMenu}
           />
         </FilePreviewHeader>
+        {saveBanner}
         {error ? (
           <PreviewStatus error={error} retry={reload} />
         ) : text === undefined ? (
@@ -319,13 +426,21 @@ export function ReadOnlyTextFile({
               split={kind === "markdown"}
               previewText={text}
               delimited={kind === "delimited"}
-              editable={false}
+              editable={!!editor}
+              onChange={(next) => editor?.change(next, true)}
               json={json}
               source={
                 <SourcePreview
                   path={path}
                   text={text}
-                  editable={false}
+                  editable={!!editor}
+                  {...(editor && {
+                    dirty: editor.session.dirty,
+                    saving: editor.session.saving,
+                    syncSeq: editor.session.syncSeq,
+                    onChange: (next: string) => editor.change(next),
+                    onSave: () => editor.save(),
+                  })}
                   canSendSelection={!!onSendSelection}
                   onSendSelection={onSendSelection}
                   {...(mode === "split" ? { onScrollRatio: (ratio: number) => scrollSyncRef.current?.(ratio) } : {})}

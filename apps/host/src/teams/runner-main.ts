@@ -8,6 +8,7 @@ import { type AgentSession, allowsTeamSelection, TeamRuntime } from "@ramulus/co
 import { z } from "zod";
 import { nonce } from "./proofs.ts";
 import { RunnerAnswer, RunnerTurn, runnerPayload } from "./runner.ts";
+import { stageRunnerAttachments } from "./runner-attachments.ts";
 
 const config = z
   .strictObject({
@@ -54,7 +55,7 @@ const server = createServer((socket) => {
     if (!verify(null, runnerPayload(challenge, data), key, Buffer.from(signature, "base64url"))) return;
     const input = JSON.parse(data);
     if (input?.type === "describe") {
-      socket.end(`${JSON.stringify(runtime)}\n`);
+      socket.end(`${JSON.stringify(input.attachments ? { ...runtime, attachments: true } : runtime)}\n`);
       return;
     }
     const turn = RunnerTurn.parse(input);
@@ -65,8 +66,11 @@ const server = createServer((socket) => {
     const dir = Object.hasOwn(config.workspaces, turn.workspaceId) && config.workspaces[turn.workspaceId];
     if (!dir || active.has(turn.threadId) || !adapter) return;
     active.add(turn.threadId);
-    socket.setTimeout(0);
+    let staged: Awaited<ReturnType<typeof stageRunnerAttachments>> | undefined;
     try {
+      if (turn.attachments?.length) staged = await stageRunnerAttachments(turn.attachments, iterator);
+      if (finished || socket.destroyed) return;
+      socket.setTimeout(0);
       const options = {
         cwd: realpathSync(dir),
         permissionMode: "ask" as const,
@@ -92,7 +96,7 @@ const server = createServer((socket) => {
         }
       };
       void receive().catch(() => socket.destroy());
-      await live.send({ text: turn.text, mentions: [] });
+      await live.send({ text: turn.text, mentions: [], ...(staged && { attachments: staged.attachments }) });
       for await (const event of live.events()) {
         if (socket.destroyed) return;
         if (event.type === "turn.done") {
@@ -128,6 +132,7 @@ const server = createServer((socket) => {
     } finally {
       await stop();
       active.delete(turn.threadId);
+      await staged?.close();
     }
   }
   void run()

@@ -2,10 +2,22 @@ import { lstatSync } from "node:fs";
 import { createConnection } from "node:net";
 import { isAbsolute } from "node:path";
 import { createInterface } from "node:readline";
-import { AgentEvent, NativeRef, RequestAnswer, TeamId, TeamRuntime, TeamSelection } from "@ramulus/core";
+import {
+  AgentEvent,
+  NativeRef,
+  RequestAnswer,
+  TeamAttachment,
+  TeamId,
+  TeamRuntime,
+  TeamSelection,
+} from "@ramulus/core";
 import { z } from "zod";
 import { nonce, requireTeam } from "./proofs.ts";
 
+import { sendRunnerAttachments } from "./runner-attachments.ts";
+
+const RunnerInfo = TeamRuntime.extend({ attachments: z.boolean().optional() });
+type RunnerInfo = z.infer<typeof RunnerInfo>;
 export const RunnerTurn = z.strictObject({
   workspaceId: TeamId,
   threadId: TeamId,
@@ -13,13 +25,14 @@ export const RunnerTurn = z.strictObject({
   text: z.string().max(32000),
   ref: NativeRef.nullable(),
   selection: TeamSelection.optional(),
+  attachments: z.array(TeamAttachment).max(16).optional(),
 });
 export const RunnerAnswer = z.strictObject({ requestId: z.string(), answer: RequestAnswer });
 export type TeamRun = { stop: () => void; answer: (requestId: string, answer: RequestAnswer) => void };
 export interface TeamRunner {
   ready(): boolean;
-  describe?(): Promise<TeamRuntime | undefined>;
-  start(turn: z.infer<typeof RunnerTurn>, event: (e: AgentEvent | null) => void): TeamRun;
+  describe?(): Promise<RunnerInfo | undefined>;
+  start(turn: z.infer<typeof RunnerTurn>, event: (e: AgentEvent | null) => void, files?: readonly string[]): TeamRun;
 }
 export function runnerPayload(challenge: string, data: string) {
   return new TextEncoder().encode(JSON.stringify(["ramulus-team-runner-v1", challenge, data]));
@@ -42,7 +55,7 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
 
   // Old runners reject the signed description request without starting a turn.
   // Cache across long polls and discard on socket replacement.
-  let cached: { identity: string; until: number; value: Promise<TeamRuntime | undefined> } | undefined;
+  let cached: { identity: string; until: number; value: Promise<RunnerInfo | undefined> } | undefined;
   async function describe() {
     if (!path || !ready()) return;
     const { dev, ino, ctimeMs } = lstatSync(path);
@@ -57,9 +70,9 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
       try {
         const iterator = lines[Symbol.asyncIterator]();
         const challenge = TeamId.parse((await iterator.next()).value);
-        authorize(socket, challenge, { type: "describe" });
+        authorize(socket, challenge, { type: "describe", attachments: true });
         const line = await iterator.next();
-        return line.done ? undefined : TeamRuntime.parse(JSON.parse(line.value));
+        return line.done ? undefined : RunnerInfo.parse(JSON.parse(line.value));
       } catch {
         return undefined;
       } finally {
@@ -74,7 +87,9 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
   return {
     ready,
     describe,
-    start(turn, event) {
+    start(turn, event, files) {
+      const transfer = new AbortController();
+      let uploading = false;
       requireTeam(path && ready(), 403);
       const socket = createConnection(path);
       const lines = createInterface({ input: socket });
@@ -86,6 +101,7 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
       let stopDeadline: ReturnType<typeof setTimeout> | undefined;
       socket.on("error", () => socket.destroy());
       socket.once("close", () => {
+        transfer.abort();
         clearTimeout(deadline);
         clearTimeout(stopDeadline);
         lines.close();
@@ -102,6 +118,15 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
             }
             authorize(socket, challenge, turn);
             started = true;
+            if (files?.length) {
+              uploading = true;
+              void sendRunnerAttachments(socket, files, transfer.signal).then(
+                () => {
+                  uploading = false;
+                },
+                () => socket.destroy(),
+              );
+            }
             clearTimeout(deadline);
             return;
           }
@@ -119,7 +144,7 @@ export function socketRunner(path: string | undefined, sign: (v: Uint8Array) => 
         stop() {
           if (stopping || done) return;
           stopping = true;
-          if (!started) socket.destroy();
+          if (!started || uploading) socket.destroy();
           else {
             socket.write("stop\n");
             // Output can continue after cancellation. Bound the wait even on an active socket.

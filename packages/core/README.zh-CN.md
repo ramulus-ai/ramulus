@@ -10,7 +10,7 @@
 
 [插件详情](src/plugins/protocol.ts)中的可选字段 `authoring.update` 标明可编辑原稿能从哪里检查更新。仅 `kind: "registry"` 携带 `entryId`，`directory` 和 `author` 只给出来源类型。对比前须核对当前草稿标识、修订号和 `sourceOrigin`。仅凭署名无法建立更新关联。受限构建拒绝该字段。
 
-[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。快照可选字段声明文件索引和 Git 读取能力。执行端可声明执行器、默认模型和允许的模型与推理强度组合。仅新建和发送命令接受选择。子 Agent 条目只包含不透明标识、父级、标题和状态。
+[团队预览版](../../docs/zh-CN/architecture/team-protocol.md) · 可选的 `requestHost` 操作预登记机器身份。`TeamRoute` 仅包含已确认的直连地址。单地址登记沿用原有签名格式。`src/teams.ts` 定义 `team.v1` 契约、签名载荷、策略时限和受限共享命令。快照可选字段声明文件索引和 Git 读取能力。执行端可声明执行器、默认模型和允许的模型与推理强度组合。仅新建和发送命令接受选择。子 Agent 条目只包含不透明标识、父级、标题和状态。可选能力 `fileWrite` 和 `attachments` 分别声明支持按版本保存文本，以及在新建和发送消息时携带附件标识。
 
 可选的 `ExecutorInfo.accountLifecycle` 独立于 `accountRoutingVersion`，按操作声明能力。缺少标记时不提供对应操作。每次投递前都要比对所选主机、范围、身份和版本。子任务省略账号选择时可以继承父任务覆盖，显式 `null` 使用生效的默认规则。`inheritAuth` 保留启动选项，并向上查找认证规则。
 

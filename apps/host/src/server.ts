@@ -1294,6 +1294,7 @@ const grantOf = (c: Context<HostEnv>) => c.get("access")?.grant;
 const agentPrincipalOf = (c: Context<HostEnv>) => c.get("access")?.agentPrincipal ?? null;
 const companionPrincipalOf = (c: Context<HostEnv>) => c.get("access")?.companionPrincipal ?? null;
 const allowedWorkspace = (c: Context<HostEnv>, host: HostInstance, id: string) => {
+  if (id.startsWith("team:")) return false;
   const grant = grantOf(c);
   if (grant && !visibleWorkspace(host, grant, id)) return false;
   const extAllowed = c.get("access")?.externalPrincipal?.allowedWorkspaceIds;

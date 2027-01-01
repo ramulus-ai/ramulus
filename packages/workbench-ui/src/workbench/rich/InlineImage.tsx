@@ -41,10 +41,15 @@ import {
 import { mediaUrlPool } from "./media-pool.ts";
 import { getPreparedImageBlobSync, prepareImageBlobForImg } from "./svg-utils.ts";
 
+export type ScopedAttachmentReader = {
+  scopeKey: string;
+  readAttachment: NonNullable<import("@ramulus/client").HostClient["readAttachment"]>;
+};
 export type InlineImageSource =
   | {
       kind: "attachment";
       ref: AttachmentRef;
+      reader?: ScopedAttachmentReader | undefined;
       workspaceId?: string | undefined;
       onQuote?: ((ref?: AttachmentRef) => void) | undefined;
     }
@@ -56,7 +61,7 @@ export type InlineImageSource =
 function sourceKey(src: InlineImageSource): string {
   switch (src.kind) {
     case "attachment":
-      return `att:${src.ref.id}`;
+      return `att:${src.reader ? `${src.reader.scopeKey}:` : ""}${src.ref.id}`;
     case "workspace":
       return `ws:${src.workspaceId}:${src.path}`;
     case "data":
@@ -255,7 +260,8 @@ function useResolvedImage(
   const api = useShell();
   const ownerId = resourceOwnerId(source);
   const scope = useScope(ownerId);
-  const scopeKey = scope ? cacheScopeKey(scope) : "anon";
+  const reader = source.kind === "attachment" ? source.reader : undefined;
+  const scopeKey = reader?.scopeKey ?? (scope ? cacheScopeKey(scope) : "anon");
   const srcKind = source.kind;
   const attId = source.kind === "attachment" ? source.ref.id : null;
   const attSize = source.kind === "attachment" ? source.ref.size : null;
@@ -265,7 +271,7 @@ function useResolvedImage(
   const wsPath = source.kind === "workspace" ? source.path : null;
   const rawUrl = source.kind === "data" || source.kind === "url" ? source.url : null;
   const srcKey = sourceKey(source);
-  const isLocalHost = isLocalMediaHost(api.host, ownerId);
+  const isLocalHost = !reader && isLocalMediaHost(api.host, ownerId);
   const preferFull =
     srcKind === "attachment"
       ? shouldLoadFullInlineAttachment({
@@ -402,8 +408,9 @@ function useResolvedImage(
 
     const fetchBlob = async (signal: AbortSignal): Promise<Blob> => {
       if (srcKind === "attachment" && attId) {
-        if (!api.host.client.readAttachment) throw new Error("Attachment read unavailable");
-        return api.host.client.readAttachment(attId, { variant: preferFull ? "full" : "thumb", signal });
+        const client = reader ?? api.host.client;
+        if (!client.readAttachment) throw new Error("Attachment read unavailable");
+        return client.readAttachment(attId, { variant: preferFull ? "full" : "thumb", signal });
       }
       if (srcKind === "workspace" && wsId && wsPath) {
         if (preferFull) {
@@ -425,7 +432,7 @@ function useResolvedImage(
 
     const run = async () => {
       try {
-        const scheduler = api.host.mediaSchedulerForResource?.(ownerId) ?? api.host.mediaScheduler;
+        const scheduler = reader ? null : (api.host.mediaSchedulerForResource?.(ownerId) ?? api.host.mediaScheduler);
         // Use persistent MediaFetchScheduler IDB cache ONLY for immutable content-addressed attachments;
         // mutable workspace files rely on ResourceCache SWR with `files:<wsId>` invalidation so edits reflect immediately.
         const rawBlob =
@@ -473,6 +480,7 @@ function useResolvedImage(
     allowLargeOverRelay,
     api.host,
     attId,
+    reader,
     cacheKey,
     fullPoolKey,
     ownerId,
@@ -505,17 +513,20 @@ function makeLightboxItem(
   const fileName = sourceFileName(source);
   if (source.kind === "attachment") {
     const loadRawWithPriority = async (priority: 0 | 2, signal: AbortSignal) => {
-      const scheduler = api.host.mediaSchedulerForResource?.(source.ref.id) ?? api.host.mediaScheduler;
+      const scheduler = source.reader
+        ? null
+        : (api.host.mediaSchedulerForResource?.(source.ref.id) ?? api.host.mediaScheduler);
       const fetcher = (sig: AbortSignal) => {
-        if (!api.host.client.readAttachment) throw new Error("Attachment read unavailable");
-        return api.host.client.readAttachment(source.ref.id, { variant: "full", signal: sig });
+        const client = source.reader ?? api.host.client;
+        if (!client.readAttachment) throw new Error("Attachment read unavailable");
+        return client.readAttachment(source.ref.id, { variant: "full", signal: sig });
       };
       return scheduler ? scheduler.load({ scope, key: `${id}:full`, priority, fetcher, signal }) : fetcher(signal);
     };
     const loadWithPriority = async (priority: 0 | 2, signal: AbortSignal) =>
       prepareImageBlobForImg(await loadRawWithPriority(priority, signal));
     const revealPath = resolveLocalWorkspaceFilePath(api.host, source.workspaceId, source.ref.sourcePath);
-    const createAttTicket = api.host.client.createAttachmentStreamTicket;
+    const createAttTicket = source.reader ? undefined : api.host.client.createAttachmentStreamTicket;
     const loadStreamUrl =
       typeof createAttTicket === "function"
         ? () =>
@@ -536,7 +547,7 @@ function makeLightboxItem(
       onReveal: revealPath && api.platform.revealPath ? () => api.platform.revealPath?.(revealPath) : undefined,
       onQuote: source.onQuote,
       onQuoteMarkup:
-        source.onQuote && source.workspaceId && api.host.client.uploadAttachment
+        !source.reader && source.onQuote && source.workspaceId && api.host.client.uploadAttachment
           ? async (data, name) => {
               const workspaceId = source.workspaceId;
               if (!workspaceId || !api.host.client.uploadAttachment) throw new Error("Upload unavailable");
@@ -953,7 +964,8 @@ export const ImageGallery = memo(function ImageGallery({
       if (idx === gallery.index) return clickedItem;
       const owner = resourceOwnerId(src);
       const scope = owner ? (api.host.scopeForResource?.(owner) ?? fallbackScope) : null;
-      const scopeKey = scope ? cacheScopeKey(scope) : "anon";
+      const scopeKey =
+        src.kind === "attachment" && src.reader ? src.reader.scopeKey : scope ? cacheScopeKey(scope) : "anon";
       const id = sourceKey(src);
       const preview = owner
         ? (mediaUrlPool.peek(scopeKey, `${id}:full`) ?? mediaUrlPool.peek(scopeKey, `${id}:thumb`))

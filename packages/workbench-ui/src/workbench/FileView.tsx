@@ -40,8 +40,7 @@ import { useHostResource } from "../model/use-host-resource.ts";
 import type { SaveClientFileMode } from "../platform.ts";
 import { useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
-import { useShortcutChord, useUi } from "../state/ui-store.ts";
+import { useUi } from "../state/ui-store.ts";
 import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
@@ -112,6 +111,7 @@ import {
   initialTextMode,
   TextFileBody,
   TextFileControls,
+  useFileSaveControls,
   useTextFileLayout,
 } from "./preview/TextFile.tsx";
 import { useTextPreview } from "./preview/use-text-preview.tsx";
@@ -241,7 +241,6 @@ export function FileView({
   const [allowLargeOverRelay, setAllowLargeOverRelay] = useState(false);
   const [streamRead, setStreamRead] = useState<Read | null>(null);
   const [attempt, setAttempt] = useState(0);
-  const [savedToast, setSavedToast] = useState(false);
   const previewScrollSyncRef = useRef<((ratio: number) => void) | null>(null);
   const reloadCtrlRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
@@ -258,7 +257,6 @@ export function FileView({
     setTooLarge(false);
     setRelayLargeMedia(false);
     setAllowLargeOverRelay(false);
-    setSavedToast(false);
     setViewMode(getFileViewMode(ws, path) ?? (api.ui.getState().fileSrc[fileKey(ws, path)] ? "source" : defaultMode));
   }
 
@@ -786,14 +784,6 @@ export function FileView({
     }
   }, [pending, mode, setMode, markdown]);
 
-  // Brief "Saved" badge animation after save completes.
-  useEffect(() => {
-    if (!session?.savedAt) return;
-    setSavedToast(true);
-    const timer = setTimeout(() => setSavedToast(false), 1800);
-    return () => clearTimeout(timer);
-  }, [session?.savedAt]);
-
   // Keep local CodeMirror editing available offline/reconnecting so unsaved drafts are never locked out.
   // Also infer initial writability from already-loaded text content before the first session hydration commits
   // so SourcePreview never flashes a 1-frame Read-Only -> Editable toolbar layout shift on cold open.
@@ -832,15 +822,13 @@ export function FileView({
   );
 
   // Intercept configurable editor save shortcut (default ⌘S / Ctrl+S) inside this FileView.
-  const saveKbd = useShortcutChord("file-save");
-  const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (resolveShortcutEvent(e, api.ui.getState().prefs.shortcuts, { scopes: ["editor"] }) === "file-save") {
-      e.preventDefault();
-      e.stopPropagation();
-      if (editable && session?.dirty) void handleSave(false);
-    }
-  };
-
+  const { handleKeyDown, saveButton, saveBanner } = useFileSaveControls(
+    session,
+    editable,
+    disconnected,
+    handleSave,
+    (content) => reloadFileSession(ws, content),
+  );
   const name = path.split("/").at(-1) ?? path;
   const dir = path.slice(0, -name.length);
   const fullPath = absoluteFilePath(ws, rootPath, path) ?? path;
@@ -1570,25 +1558,7 @@ export function FileView({
             <FileActions key={targetKey} source={downloadSource} revealPath={localFilePath} canDownload={canDownload} />
           ) : null}
 
-          {session?.dirty ? (
-            <button
-              type="button"
-              className="btn sm primary fv-save"
-              disabled={!editable || session.saving || disconnected}
-              data-tip={disconnected ? t("file.offlineSaveHint") : undefined}
-              data-kbd={isVirtualKb ? undefined : saveKbd}
-              onClick={() => void handleSave(false)}
-            >
-              {session.saving ? <span className="spin" /> : <Icon name="check" cls="sm" />}
-              {session.saving ? t("file.saving") : t("file.save")}
-            </button>
-          ) : savedToast ? (
-            <span className="fv-saved-pill" role="status">
-              <Icon name="check" cls="sm" />
-              {t("file.saved")}
-            </span>
-          ) : null}
-
+          {saveButton}
           <TextFileControls kind={textKind} mode={mode} onChange={setMode} warm={warmMode} moreMenu={moreMenu} />
         </FilePreviewHeader>
 
@@ -1598,38 +1568,8 @@ export function FileView({
           </div>
         ) : null}
 
-        {session?.conflict ? (
-          <div className="preview-banner preview-conflict" role="alert">
-            <Icon name="info" cls="sm" />
-            <span className="preview-banner-text">{t("file.conflictNotice")}</span>
-            <div className="preview-banner-acts">
-              <button
-                type="button"
-                className="btn xs ghost"
-                onClick={() => {
-                  if (session.conflict) reloadFileSession(ws, session.conflict);
-                }}
-              >
-                {t("file.conflictReload")}
-              </button>
-              <button type="button" className="btn xs primary" onClick={() => void handleSave(true)}>
-                {t("file.conflictOverwrite")}
-              </button>
-            </div>
-          </div>
-        ) : session?.saveError ? (
-          <div className="preview-banner preview-error-bar" role="alert">
-            <Icon name="info" cls="sm" />
-            <span className="preview-banner-text">{session.saveError}</span>
-            <button
-              type="button"
-              className="btn xs ghost"
-              disabled={disconnected}
-              onClick={() => void handleSave(false)}
-            >
-              {t("common.retry")}
-            </button>
-          </div>
+        {saveBanner ? (
+          saveBanner
         ) : staleRefreshError ? (
           <div className="preview-banner preview-error-bar" role="alert">
             <Icon name="info" cls="sm" />

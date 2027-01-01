@@ -534,13 +534,11 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   const env = useDeviceEnvironment();
   const hidden = useTabHidden();
   const t = useT();
-  const lightbox = useImageLightbox();
   const ui = api.ui;
   const isMobile = tier === "mobile";
   const isVirtualKb = env.input.keyboardMode === "virtual";
   const draftTokens = useUi((s) => s.draftTokens[p.target] ?? EMPTY_TOKENS);
   const materials = useUi((s) => s.draftMaterials[p.target] ?? EMPTY_MATERIALS);
-  useDraftMaterialPulseVersion();
   const prefs = useUi((s) => composerOf(s, p.target));
   const permPrefs = useHostPermissionPrefs(p.workspaceId);
   const permissionWorkspaceId = unscopeIdentifier(p.workspaceId);
@@ -897,16 +895,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   }, []);
   const rehydratingRef = useRef<Set<string>>(new Set());
   const failedRehydrateRef = useRef<Set<string>>(new Set());
-  const [brokenThumbUrls, setBrokenThumbUrls] = useState<ReadonlySet<string>>(() => new Set());
-  const markThumbBroken = useCallback((url: string) => {
-    if (!url) return;
-    setBrokenThumbUrls((prev) => {
-      if (prev.has(url)) return prev;
-      const next = new Set(prev);
-      next.add(url);
-      return next;
-    });
-  }, []);
   useEffect(() => {
     const activeIds = new Set(materials.map((m) => m.id));
     for (const id of failedRehydrateRef.current) {
@@ -1966,8 +1954,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     [api.overlays, api.platform, api.ui, p.target, setDraft, t, ui],
   );
 
-  const imageMaterials = materials.filter((m): m is Extract<DraftMaterial, { kind: "image" }> => m.kind === "image");
-  const chipMaterials = materials.filter((m) => m.kind !== "image");
   const hasBlockedBanner = Boolean(
     p.blocked || showReadiness || (submission.pending && !sending) || submission.error || configureError,
   );
@@ -2038,7 +2024,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       hasReference={controls.hasReference}
       voicePhase={voiceDictation.phase !== "idle" ? voiceDictation.phase : undefined}
       hasText={controls.hasText}
-      materials={imageMaterials.length > 0 || chipMaterials.length > 0}
+      materials={materials.length > 0}
       banner={hasBlockedBanner}
       above={
         <>
@@ -2175,313 +2161,14 @@ export const Composer = memo(function Composer(p: ComposerProps) {
       beforeInput={
         <>
           {attachmentInputs}
-          {/* Pending image thumbnails tray */}
-          {imageMaterials.length > 0 ? (
-            <DraftMaterials className="draft-materials draft-images" count={imageMaterials.length}>
-              {imageMaterials.map((img) => (
-                <div key={img.id} className="draft-material is-image" data-status={img.status}>
-                  <button
-                    type="button"
-                    className="draft-image-open"
-                    data-image-id={img.id}
-                    title={img.error ? `${img.name} — ${img.error}` : img.name}
-                    aria-label={img.error ? `${img.name}: ${img.error}` : img.name}
-                    onClick={(ev) => {
-                      if (img.status === "error") {
-                        const errMsg = img.error || t("media.loadFailed");
-                        api.overlays.menu(ev.currentTarget, [
-                          { group: img.name },
-                          {
-                            label: t("common.retry"),
-                            icon: "reload",
-                            sub: errMsg,
-                            run: () => void uploadMaterial(img),
-                          },
-                          {
-                            label: t("common.delete"),
-                            icon: "trash",
-                            danger: true,
-                            run: () => removeMaterial(img),
-                          },
-                        ]);
-                        return;
-                      }
-                      if (lightbox && img.localUrl) {
-                        const openable = imageMaterials.filter((x) => x.localUrl);
-                        const thumbnails = draftThumbnails(ev.currentTarget);
-                        const startIdx = Math.max(
-                          0,
-                          openable.findIndex((x) => x.id === img.id),
-                        );
-                        lightbox.open(
-                          openable.map((x) => ({
-                            id: x.id,
-                            thumbnail: thumbnails.get(x.id),
-                            name: x.name,
-                            fileName: x.name,
-                            mime: x.mime || x.ref?.mime || null,
-                            previewUrl: x.localUrl,
-                            width: x.width,
-                            height: x.height,
-                            size: x.size,
-                            ...(() => {
-                              const refId = x.ref?.id;
-                              const readAttachment = api.host.client.readAttachment;
-                              return refId && readAttachment
-                                ? {
-                                    loadFull: (signal: AbortSignal) =>
-                                      readAttachment(refId, { variant: "full", signal }),
-                                    loadRawFull: (signal: AbortSignal) =>
-                                      readAttachment(refId, { variant: "full", signal }),
-                                  }
-                                : {};
-                            })(),
-                          })),
-                          startIdx,
-                        );
-                      }
-                    }}
-                  >
-                    {img.localUrl && !brokenThumbUrls.has(img.localUrl) ? (
-                      <img src={img.localUrl} alt={img.name} onError={() => markThumbBroken(img.localUrl)} />
-                    ) : (
-                      <span className="draft-img-veil" aria-hidden="true">
-                        <Icon name="camera" cls="sm" />
-                      </span>
-                    )}
-                    {img.status === "uploading" ? (
-                      <span className="draft-img-veil">
-                        <span className="spin" />
-                      </span>
-                    ) : img.status === "error" ? (
-                      <span className="draft-img-veil is-err" title={img.error}>
-                        <Icon name="reload" cls="xs" />
-                      </span>
-                    ) : null}
-                  </button>
-                  <button
-                    type="button"
-                    className="draft-material-remove"
-                    aria-label={t("common.delete")}
-                    onClick={() => removeMaterial(img)}
-                  >
-                    <Icon name="x" cls="xs" />
-                  </button>
-                </div>
-              ))}
-            </DraftMaterials>
-          ) : null}
-          {/* Non-image material chips (context bundles, files, snippets, browser captures, collapsed pastes) */}
-          {chipMaterials.length > 0 ? (
-            <DraftMaterials className="draft-materials draft-material-chips" count={chipMaterials.length}>
-              {chipMaterials.map((mat) => {
-                if (mat.kind === "context_bundle") {
-                  return (
-                    <ContextBundleChip
-                      key={mat.id}
-                      mat={mat}
-                      paneId={p.paneId}
-                      onUpdate={(next) => updateMaterials((list) => list.map((m) => (m.id === mat.id ? next : m)))}
-                      onRemove={() => removeMaterial(mat)}
-                    />
-                  );
-                }
-                const isFileSnippet = mat.kind === "snippet" && Boolean(mat.sourcePath);
-                const isQuoteSnippet =
-                  mat.kind === "snippet" && !isFileSnippet && Boolean(mat.sourceKind && mat.sourceKind !== "file");
-                const snippetNote = mat.kind === "snippet" ? (mat.note?.trim() ?? "") : "";
-                const hasSnippetNote = Boolean(snippetNote);
-                const snippetBaseName = isFileSnippet ? (mat.sourcePath?.split(/[\\/]/).at(-1) ?? mat.name) : mat.name;
-                const snippetLoc =
-                  mat.kind === "snippet"
-                    ? mat.lineStart != null
-                      ? mat.lineEnd != null && mat.lineEnd !== mat.lineStart
-                        ? `L${mat.lineStart}–${mat.lineEnd}`
-                        : `L${mat.lineStart}`
-                      : mat.sourceTurnIndex != null && mat.sourceTurnIndex > 0
-                        ? `#T${mat.sourceTurnIndex}`
-                        : (mat.locationLabel ?? "")
-                    : "";
-                const pulsed = isDraftMaterialPulsed(p.target, mat.id);
-                const iconName: IconName =
-                  mat.kind === "snippet"
-                    ? hasSnippetNote
-                      ? "annotate"
-                      : isQuoteSnippet
-                        ? "quote"
-                        : mat.pasteMode === "text" && mat.collapsiblePaste
-                          ? "file"
-                          : "code"
-                    : mat.kind === "capture"
-                      ? "globe"
-                      : "clip";
-                const status =
-                  mat.kind === "file" ? mat.status : mat.kind === "capture" && mat.error ? "error" : "ready";
-                return (
-                  <div
-                    key={mat.id}
-                    className={`draft-material${isFileSnippet ? " is-file-snippet" : ""}${isQuoteSnippet ? " is-quote-snippet" : ""}${hasSnippetNote ? " is-annotated" : ""}`}
-                    data-status={status}
-                    data-pulsed={pulsed ? "true" : undefined}
-                  >
-                    <button
-                      type="button"
-                      className="draft-material-open"
-                      aria-haspopup={mat.kind === "snippet" ? "dialog" : undefined}
-                      title={
-                        mat.kind === "snippet"
-                          ? undefined
-                          : (mat.kind === "file" || mat.kind === "capture") && mat.error
-                            ? mat.error
-                            : mat.name
-                      }
-                      onPointerEnter={(ev) => {
-                        if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
-                        const anchor = ev.currentTarget;
-                        hoverCard.schedule({
-                          pointer: ev,
-                          key: `snippet-peek:${mat.id}`,
-                          anchor,
-                          side: "top",
-                          size: "default",
-                          ariaLabel: mat.name,
-                          group: "attachment",
-                          render: (ctx) => (
-                            <SnippetHoverPeek snippet={mat} onOpenEditor={() => anchor.click()} ctx={ctx} />
-                          ),
-                        });
-                      }}
-                      onPointerLeave={(ev) => {
-                        if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
-                        hoverCard.scheduleClose(`snippet-peek:${mat.id}`);
-                      }}
-                      onPointerDown={() => {
-                        if (mat.kind === "snippet") hoverCard.close(`snippet-peek:${mat.id}`);
-                      }}
-                      onClick={(ev) => {
-                        if (mat.kind === "snippet") {
-                          const targetSnippet = mat;
-                          const hostConvEl = ev.currentTarget.closest(".conv");
-                          api.overlays.popover(
-                            ev.currentTarget,
-                            (close) => (
-                              <SnippetPopover
-                                initial={targetSnippet}
-                                onUpdate={(next) =>
-                                  updateMaterials((list) => list.map((m) => (m.id === targetSnippet.id ? next : m)))
-                                }
-                                onExpandInline={(current) => {
-                                  close();
-                                  expandSnippetToEditor(current);
-                                }}
-                                onJumpToSource={
-                                  targetSnippet.sourcePath
-                                    ? (current) => {
-                                        if (!current.sourcePath) return;
-                                        const jumpWs = current.sourceWorkspaceId ?? p.workspaceId;
-                                        openWorkspaceFile(api, {
-                                          workspaceId: jumpWs,
-                                          path: current.sourcePath,
-                                          ...(current.lineStart != null ? { line: current.lineStart } : {}),
-                                          ...(current.lineEnd != null ? { endLine: current.lineEnd } : {}),
-                                          paneId: p.paneId,
-                                        });
-                                      }
-                                    : targetSnippet.sourceKind === "conversation" && targetSnippet.sourceTurnId
-                                      ? (current) => {
-                                          if (!current.sourceTurnId) return;
-                                          if (current.sourceAgentId && current.sourceAgentId !== p.agentId) {
-                                            api.openTab(agentKey(current.sourceAgentId), {
-                                              dest: "workbench",
-                                              beside: p.paneId ? { paneId: p.paneId } : true,
-                                            });
-                                            return;
-                                          }
-                                          const turnId = current.sourceTurnId;
-                                          const turnEl =
-                                            typeof CSS !== "undefined" && typeof CSS.escape === "function"
-                                              ? hostConvEl?.querySelector<HTMLElement>(
-                                                  `[data-msg-turn-id="${CSS.escape(turnId)}"]`,
-                                                )
-                                              : Array.from(
-                                                  hostConvEl?.querySelectorAll<HTMLElement>("[data-msg-turn-id]") ?? [],
-                                                ).find((el) => el.dataset.msgTurnId === turnId);
-                                          turnEl?.scrollIntoView({ behavior: "smooth", block: "center" });
-                                        }
-                                      : undefined
-                                }
-                                close={close}
-                              />
-                            ),
-                            { side: "top", align: "start", cls: "snippet-pop" },
-                          );
-                        } else if (
-                          (mat.kind === "file" && mat.status === "error") ||
-                          (mat.kind === "capture" && mat.error)
-                        ) {
-                          const errMsg = mat.error || t("media.loadFailed");
-                          api.overlays.menu(ev.currentTarget, [
-                            { group: mat.name },
-                            {
-                              label: t("common.retry"),
-                              icon: "reload",
-                              sub: errMsg,
-                              run: () => void uploadMaterial(mat),
-                            },
-                            {
-                              label: t("common.delete"),
-                              icon: "trash",
-                              danger: true,
-                              run: () => removeMaterial(mat),
-                            },
-                          ]);
-                        }
-                      }}
-                    >
-                      <span className={`material-symbol${isFileSnippet ? " is-file-icon" : ""}`}>
-                        {mat.kind === "file" && mat.status === "uploading" ? (
-                          <span className="spin" />
-                        ) : isFileSnippet ? (
-                          <FileIcon name={snippetBaseName} />
-                        ) : (
-                          <Icon name={iconName} />
-                        )}
-                      </span>
-                      <span className="material-name">{isFileSnippet ? snippetBaseName : mat.name}</span>
-                      {snippetLoc ? (
-                        <span className="material-loc num">
-                          {snippetLoc}
-                          {mat.kind === "snippet" && mat.referenceOnly ? ` · ${t("sel.snippet.refShort")}` : ""}
-                        </span>
-                      ) : null}
-                      {hasSnippetNote ? (
-                        <span className="material-note" title={snippetNote}>
-                          {isFileSnippet ? <Icon name="annotate" cls="xs" /> : null}
-                          <span className="ell">{snippetNote}</span>
-                        </span>
-                      ) : null}
-                      {mat.kind === "snippet" && mat.sourceBranch ? (
-                        <span
-                          className="material-branch"
-                          title={t("sel.snippet.branchBadge", { branch: mat.sourceBranch })}
-                        >
-                          {mat.sourceBranch}
-                        </span>
-                      ) : null}
-                    </button>
-                    <button
-                      type="button"
-                      className="draft-material-remove"
-                      aria-label={t("common.delete")}
-                      onClick={() => removeMaterial(mat)}
-                    >
-                      <Icon name="x" cls="xs" />
-                    </button>
-                  </div>
-                );
-              })}
-            </DraftMaterials>
-          ) : null}
+          <ComposerMaterials
+            owner={p}
+            materials={materials}
+            updateMaterials={updateMaterials}
+            uploadMaterial={uploadMaterial}
+            removeMaterial={removeMaterial}
+            expandSnippetToEditor={expandSnippetToEditor}
+          />
         </>
       }
       input={{
@@ -2865,6 +2552,350 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   );
 });
 
+export function ComposerMaterials({
+  owner: p,
+  materials,
+  updateMaterials,
+  uploadMaterial,
+  removeMaterial,
+  expandSnippetToEditor,
+  reader,
+}: {
+  owner: Pick<ComposerProps, "target" | "paneId" | "workspaceId" | "agentId">;
+  materials: DraftMaterial[];
+  updateMaterials: (fn: (list: DraftMaterial[]) => DraftMaterial[]) => void;
+  uploadMaterial: ReturnType<typeof useComposerUploads>["uploadMaterial"];
+  removeMaterial: ReturnType<typeof useComposerUploads>["removeMaterial"];
+  expandSnippetToEditor?: (mat: Extract<DraftMaterial, { kind: "snippet" }>) => void;
+  reader?: Pick<import("@ramulus/client").HostClient, "readAttachment">;
+}) {
+  const api = useShell();
+  const t = useT();
+  const lightbox = useImageLightbox();
+  useDraftMaterialPulseVersion();
+  const [brokenThumbUrls, setBrokenThumbUrls] = useState<ReadonlySet<string>>(() => new Set());
+  const markThumbBroken = useCallback((url: string) => {
+    if (!url) return;
+    setBrokenThumbUrls((prev) => {
+      if (prev.has(url)) return prev;
+      const next = new Set(prev);
+      next.add(url);
+      return next;
+    });
+  }, []);
+
+  const imageMaterials = materials.filter((m): m is Extract<DraftMaterial, { kind: "image" }> => m.kind === "image");
+  const chipMaterials = materials.filter((m) => m.kind !== "image");
+
+  return (
+    <>
+      {/* Pending image thumbnails tray */}
+      {imageMaterials.length > 0 ? (
+        <DraftMaterials className="draft-materials draft-images" count={imageMaterials.length}>
+          {imageMaterials.map((img) => (
+            <div key={img.id} className="draft-material is-image" data-status={img.status}>
+              <button
+                type="button"
+                className="draft-image-open"
+                data-image-id={img.id}
+                title={img.error ? `${img.name} — ${img.error}` : img.name}
+                aria-label={img.error ? `${img.name}: ${img.error}` : img.name}
+                onClick={(ev) => {
+                  if (img.status === "error") {
+                    const errMsg = img.error || t("media.loadFailed");
+                    api.overlays.menu(ev.currentTarget, [
+                      { group: img.name },
+                      {
+                        label: t("common.retry"),
+                        icon: "reload",
+                        sub: errMsg,
+                        run: () => void uploadMaterial(img),
+                      },
+                      {
+                        label: t("common.delete"),
+                        icon: "trash",
+                        danger: true,
+                        run: () => removeMaterial(img),
+                      },
+                    ]);
+                    return;
+                  }
+                  if (lightbox && img.localUrl) {
+                    const openable = imageMaterials.filter((x) => x.localUrl);
+                    const thumbnails = draftThumbnails(ev.currentTarget);
+                    const startIdx = Math.max(
+                      0,
+                      openable.findIndex((x) => x.id === img.id),
+                    );
+                    lightbox.open(
+                      openable.map((x) => ({
+                        id: x.id,
+                        thumbnail: thumbnails.get(x.id),
+                        name: x.name,
+                        fileName: x.name,
+                        mime: x.mime || x.ref?.mime || null,
+                        previewUrl: x.localUrl,
+                        width: x.width,
+                        height: x.height,
+                        size: x.size,
+                        ...(() => {
+                          const refId = x.ref?.id;
+                          const readAttachment = (reader ?? api.host.client).readAttachment;
+                          return refId && readAttachment
+                            ? {
+                                loadFull: (signal: AbortSignal) => readAttachment(refId, { variant: "full", signal }),
+                                loadRawFull: (signal: AbortSignal) =>
+                                  readAttachment(refId, { variant: "full", signal }),
+                              }
+                            : {};
+                        })(),
+                      })),
+                      startIdx,
+                    );
+                  }
+                }}
+              >
+                {img.localUrl && !brokenThumbUrls.has(img.localUrl) ? (
+                  <img src={img.localUrl} alt={img.name} onError={() => markThumbBroken(img.localUrl)} />
+                ) : (
+                  <span className="draft-img-veil" aria-hidden="true">
+                    <Icon name="camera" cls="sm" />
+                  </span>
+                )}
+                {img.status === "uploading" ? (
+                  <span className="draft-img-veil">
+                    <span className="spin" />
+                  </span>
+                ) : img.status === "error" ? (
+                  <span className="draft-img-veil is-err" title={img.error}>
+                    <Icon name="reload" cls="xs" />
+                  </span>
+                ) : null}
+              </button>
+              <button
+                type="button"
+                className="draft-material-remove"
+                aria-label={t("common.delete")}
+                onClick={() => removeMaterial(img)}
+              >
+                <Icon name="x" cls="xs" />
+              </button>
+            </div>
+          ))}
+        </DraftMaterials>
+      ) : null}
+      {/* Non-image material chips (context bundles, files, snippets, browser captures, collapsed pastes) */}
+      {chipMaterials.length > 0 ? (
+        <DraftMaterials className="draft-materials draft-material-chips" count={chipMaterials.length}>
+          {chipMaterials.map((mat) => {
+            if (mat.kind === "context_bundle") {
+              return (
+                <ContextBundleChip
+                  key={mat.id}
+                  mat={mat}
+                  paneId={p.paneId}
+                  onUpdate={(next) => updateMaterials((list) => list.map((m) => (m.id === mat.id ? next : m)))}
+                  onRemove={() => removeMaterial(mat)}
+                />
+              );
+            }
+            const isFileSnippet = mat.kind === "snippet" && Boolean(mat.sourcePath);
+            const isQuoteSnippet =
+              mat.kind === "snippet" && !isFileSnippet && Boolean(mat.sourceKind && mat.sourceKind !== "file");
+            const snippetNote = mat.kind === "snippet" ? (mat.note?.trim() ?? "") : "";
+            const hasSnippetNote = Boolean(snippetNote);
+            const snippetBaseName = isFileSnippet ? (mat.sourcePath?.split(/[\\/]/).at(-1) ?? mat.name) : mat.name;
+            const snippetLoc =
+              mat.kind === "snippet"
+                ? mat.lineStart != null
+                  ? mat.lineEnd != null && mat.lineEnd !== mat.lineStart
+                    ? `L${mat.lineStart}–${mat.lineEnd}`
+                    : `L${mat.lineStart}`
+                  : mat.sourceTurnIndex != null && mat.sourceTurnIndex > 0
+                    ? `#T${mat.sourceTurnIndex}`
+                    : (mat.locationLabel ?? "")
+                : "";
+            const pulsed = isDraftMaterialPulsed(p.target, mat.id);
+            const iconName: IconName =
+              mat.kind === "snippet"
+                ? hasSnippetNote
+                  ? "annotate"
+                  : isQuoteSnippet
+                    ? "quote"
+                    : mat.pasteMode === "text" && mat.collapsiblePaste
+                      ? "file"
+                      : "code"
+                : mat.kind === "capture"
+                  ? "globe"
+                  : "clip";
+            const status = mat.kind === "file" ? mat.status : mat.kind === "capture" && mat.error ? "error" : "ready";
+            return (
+              <div
+                key={mat.id}
+                className={`draft-material${isFileSnippet ? " is-file-snippet" : ""}${isQuoteSnippet ? " is-quote-snippet" : ""}${hasSnippetNote ? " is-annotated" : ""}`}
+                data-status={status}
+                data-pulsed={pulsed ? "true" : undefined}
+              >
+                <button
+                  type="button"
+                  className="draft-material-open"
+                  aria-haspopup={mat.kind === "snippet" ? "dialog" : undefined}
+                  title={
+                    mat.kind === "snippet"
+                      ? undefined
+                      : (mat.kind === "file" || mat.kind === "capture") && mat.error
+                        ? mat.error
+                        : mat.name
+                  }
+                  onPointerEnter={(ev) => {
+                    if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
+                    const anchor = ev.currentTarget;
+                    hoverCard.schedule({
+                      pointer: ev,
+                      key: `snippet-peek:${mat.id}`,
+                      anchor,
+                      side: "top",
+                      size: "default",
+                      ariaLabel: mat.name,
+                      group: "attachment",
+                      render: (ctx) => <SnippetHoverPeek snippet={mat} onOpenEditor={() => anchor.click()} ctx={ctx} />,
+                    });
+                  }}
+                  onPointerLeave={(ev) => {
+                    if (ev.pointerType === "touch" || mat.kind !== "snippet") return;
+                    hoverCard.scheduleClose(`snippet-peek:${mat.id}`);
+                  }}
+                  onPointerDown={() => {
+                    if (mat.kind === "snippet") hoverCard.close(`snippet-peek:${mat.id}`);
+                  }}
+                  onClick={(ev) => {
+                    if (mat.kind === "snippet") {
+                      const targetSnippet = mat;
+                      const hostConvEl = ev.currentTarget.closest(".conv");
+                      api.overlays.popover(
+                        ev.currentTarget,
+                        (close) => (
+                          <SnippetPopover
+                            initial={targetSnippet}
+                            onUpdate={(next) =>
+                              updateMaterials((list) => list.map((m) => (m.id === targetSnippet.id ? next : m)))
+                            }
+                            onExpandInline={(current) => {
+                              close();
+                              expandSnippetToEditor?.(current);
+                            }}
+                            onJumpToSource={
+                              targetSnippet.sourcePath
+                                ? (current) => {
+                                    if (!current.sourcePath) return;
+                                    const jumpWs = current.sourceWorkspaceId ?? p.workspaceId;
+                                    openWorkspaceFile(api, {
+                                      workspaceId: jumpWs,
+                                      path: current.sourcePath,
+                                      ...(current.lineStart != null ? { line: current.lineStart } : {}),
+                                      ...(current.lineEnd != null ? { endLine: current.lineEnd } : {}),
+                                      paneId: p.paneId,
+                                    });
+                                  }
+                                : targetSnippet.sourceKind === "conversation" && targetSnippet.sourceTurnId
+                                  ? (current) => {
+                                      if (!current.sourceTurnId) return;
+                                      if (current.sourceAgentId && current.sourceAgentId !== p.agentId) {
+                                        api.openTab(agentKey(current.sourceAgentId), {
+                                          dest: "workbench",
+                                          beside: p.paneId ? { paneId: p.paneId } : true,
+                                        });
+                                        return;
+                                      }
+                                      const turnId = current.sourceTurnId;
+                                      const turnEl =
+                                        typeof CSS !== "undefined" && typeof CSS.escape === "function"
+                                          ? hostConvEl?.querySelector<HTMLElement>(
+                                              `[data-msg-turn-id="${CSS.escape(turnId)}"]`,
+                                            )
+                                          : Array.from(
+                                              hostConvEl?.querySelectorAll<HTMLElement>("[data-msg-turn-id]") ?? [],
+                                            ).find((el) => el.dataset.msgTurnId === turnId);
+                                      turnEl?.scrollIntoView({ behavior: "smooth", block: "center" });
+                                    }
+                                  : undefined
+                            }
+                            close={close}
+                          />
+                        ),
+                        { side: "top", align: "start", cls: "snippet-pop" },
+                      );
+                    } else if (
+                      (mat.kind === "file" && mat.status === "error") ||
+                      (mat.kind === "capture" && mat.error)
+                    ) {
+                      const errMsg = mat.error || t("media.loadFailed");
+                      api.overlays.menu(ev.currentTarget, [
+                        { group: mat.name },
+                        {
+                          label: t("common.retry"),
+                          icon: "reload",
+                          sub: errMsg,
+                          run: () => void uploadMaterial(mat),
+                        },
+                        {
+                          label: t("common.delete"),
+                          icon: "trash",
+                          danger: true,
+                          run: () => removeMaterial(mat),
+                        },
+                      ]);
+                    }
+                  }}
+                >
+                  <span className={`material-symbol${isFileSnippet ? " is-file-icon" : ""}`}>
+                    {mat.kind === "file" && mat.status === "uploading" ? (
+                      <span className="spin" />
+                    ) : isFileSnippet ? (
+                      <FileIcon name={snippetBaseName} />
+                    ) : (
+                      <Icon name={iconName} />
+                    )}
+                  </span>
+                  <span className="material-name">{isFileSnippet ? snippetBaseName : mat.name}</span>
+                  {snippetLoc ? (
+                    <span className="material-loc num">
+                      {snippetLoc}
+                      {mat.kind === "snippet" && mat.referenceOnly ? ` · ${t("sel.snippet.refShort")}` : ""}
+                    </span>
+                  ) : null}
+                  {hasSnippetNote ? (
+                    <span className="material-note" title={snippetNote}>
+                      {isFileSnippet ? <Icon name="annotate" cls="xs" /> : null}
+                      <span className="ell">{snippetNote}</span>
+                    </span>
+                  ) : null}
+                  {mat.kind === "snippet" && mat.sourceBranch ? (
+                    <span
+                      className="material-branch"
+                      title={t("sel.snippet.branchBadge", { branch: mat.sourceBranch })}
+                    >
+                      {mat.sourceBranch}
+                    </span>
+                  ) : null}
+                </button>
+                <button
+                  type="button"
+                  className="draft-material-remove"
+                  aria-label={t("common.delete")}
+                  onClick={() => removeMaterial(mat)}
+                >
+                  <Icon name="x" cls="xs" />
+                </button>
+              </div>
+            );
+          })}
+        </DraftMaterials>
+      ) : null}
+    </>
+  );
+}
+
 export function useAttachmentMenu(p: {
   workspaceId: string;
   studio?: (() => void) | undefined;
@@ -2883,7 +2914,7 @@ export function useAttachmentMenu(p: {
   pickFile: (anchor: HTMLElement) => void;
   captureScreen?: ((mode: "screen" | "window") => void) | undefined;
   insertHash: (() => void) | undefined;
-  insertSlash: () => void;
+  insertSlash?: () => void;
   goal?: ComposerAttachMenuProps["goal"];
 }) {
   const api = useShell();
@@ -2978,16 +3009,18 @@ export function useAttachmentMenu(p: {
         run: p.insertHash,
       });
     }
-    const tools: AttachMenuAction[] = [
-      {
-        id: "slash",
-        label: t("composer.attach.slash"),
-        detail: t("composer.attach.slashDetail"),
-        icon: "term",
-        ...(p.virtualKb ? {} : { kbd: "/" }),
-        run: p.insertSlash,
-      },
-    ];
+    const tools: AttachMenuAction[] = p.insertSlash
+      ? [
+          {
+            id: "slash",
+            label: t("composer.attach.slash"),
+            detail: t("composer.attach.slashDetail"),
+            icon: "term",
+            ...(p.virtualKb ? {} : { kbd: "/" }),
+            run: p.insertSlash,
+          },
+        ]
+      : [];
 
     if (p.studio) {
       // Reopening a minimized editor preserves its original workspace.

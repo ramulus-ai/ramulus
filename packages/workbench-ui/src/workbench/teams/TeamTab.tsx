@@ -14,23 +14,29 @@ import { useLocale, useT } from "../../i18n.tsx";
 import { ExecMark, Icon } from "../../icons.tsx";
 import { useShell, useTabHidden } from "../../shell/context.ts";
 import { useDeviceEnvironment } from "../../shell/environment.ts";
+import { type DraftMaterial, revokeDraftMaterialUrls } from "../../state/draft-store.ts";
 import { useUi } from "../../state/ui-store.ts";
 import { EmptyState } from "../../ui/EmptyState.tsx";
 import { EntityAvatar } from "../../ui/EntityAvatar.tsx";
+import { ComposerMaterials, useAttachmentMenu } from "../Composer.tsx";
 import { PermissionButton, ProfileButton } from "../ComposerButtons.tsx";
 import { ComposerDock, ComposerSurface, useComposerSurface } from "../ComposerSurface.tsx";
 import { useComposerPicker, useComposerTriggerState } from "../ComposerTriggerPop.tsx";
 import { canExpandDraft } from "../composer-keys.ts";
 import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
+import { restoredMaterials } from "../EditFollowUp.tsx";
 import type { ComposerEditorHandle } from "../LazyComposerEditor.tsx";
 import { DiffView } from "../lazy-surfaces.ts";
 import { ModelChip } from "../ModelPicker.tsx";
 import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../message-draft.ts";
+import { composerGates } from "../model/composer.ts";
 import { fileMentionToken } from "../model/mentions.ts";
+import type { ScopedAttachmentReader } from "../rich/InlineImage.tsx";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
 import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "../ThreadStage.tsx";
 import { UserMessageContent } from "../UserMessageContent.tsx";
 import { useFileTriggers } from "../use-composer-triggers.ts";
+import { useComposerUploads } from "../use-composer-uploads.tsx";
 import { useThreadSearch } from "../use-thread-search.ts";
 import { useTeamAttribution, useTeamMessages } from "./attribution.tsx";
 import { errorText } from "./error.ts";
@@ -174,6 +180,20 @@ function runnerExecutor({ executor, model, models }: TeamRuntime): ExecutorInfo 
 }
 
 const empty: Draft = { text: "" };
+const noMaterials: DraftMaterial[] = [];
+function useTeamReader({ connection, mediaScope, lifetime }: TeamSession, workspace: string) {
+  return useMemo<ScopedAttachmentReader>(
+    () => ({
+      scopeKey: mediaScope,
+      readAttachment: (id, options) =>
+        connection.readAttachment(workspace, id, {
+          ...options,
+          signal: options?.signal ? AbortSignal.any([options.signal, lifetime.signal]) : lifetime.signal,
+        }),
+    }),
+    [connection, mediaScope, lifetime, workspace],
+  );
+}
 function TeamSessionView({
   paneId,
   tabKey,
@@ -191,6 +211,7 @@ function TeamSessionView({
   const focused = useUi((state) => !paneId || api.group(state, "workbench").focus === paneId);
   const { workspace, id, item } = teamTarget(tabKey);
   const { view, connection, drafts } = session;
+  const reader = useTeamReader(session, workspace);
   const thread = view.threads.find((th) => th.workspaceId === workspace && th.threadId === item);
   const canWrite = view.level === "collaborate";
   useLayoutEffect(() => {
@@ -204,7 +225,13 @@ function TeamSessionView({
   const historyPrompts = useMemo(
     () =>
       thread?.turns
-        .filter((turn) => turn.authorMemberId === view.memberId && turn.status !== "queued" && turn.text.trim())
+        .filter(
+          (turn) =>
+            turn.authorMemberId === view.memberId &&
+            turn.status !== "queued" &&
+            !turn.attachmentOnly &&
+            turn.text.trim(),
+        )
         .map((turn) => turn.text)
         .reverse(),
     [thread?.turns, view.memberId],
@@ -291,27 +318,39 @@ function TeamSessionView({
     const sent =
       current.unknown?.sent ??
       (command?.type === "agent.create" || command?.type === "agent.send" ? current.text : undefined);
-    const withdrawn =
-      current.unknown?.withdrawn ??
-      (command?.type === "agent.followUp.withdraw"
-        ? thread?.turns.find((turn) => turn.turnId === command.expectedTurnId)?.text
-        : undefined);
+    const removed =
+      command?.type === "agent.followUp.withdraw"
+        ? thread?.turns.find((turn) => turn.turnId === command.expectedTurnId)
+        : undefined;
+    const withdrawn = current.unknown?.withdrawn ?? (removed?.attachmentOnly ? "" : removed?.text);
+    const refs = current.unknown?.refs ?? removed?.attachments;
     change({ busy: true, error: null });
     try {
       const result = command ? await connection.command(command, commandId) : await connection.receipt(commandId);
-      const value = drafts.getState()[tabKey]?.text;
-      drafts.setState({ [tabKey]: { text: sent === value ? "" : (value ?? "") } });
-      if (withdrawn && currentDraft())
+      if (!currentTeamGrant(api, id, session)) return null;
+      const latest = drafts.getState()[tabKey] ?? empty;
+      if (sent !== undefined) revokeDraftMaterialUrls(latest.materials);
+      drafts.setState({
+        [tabKey]: {
+          text: sent === latest.text ? "" : latest.text,
+          ...(sent === undefined && latest.materials && { materials: latest.materials }),
+        },
+      });
+      if (withdrawn !== undefined && currentDraft())
         offerWithdrawnMessage(api, () => {
           const draft = currentDraft();
-          if (draft) change({ text: restoreWithdrawnText(draft.text, withdrawn) });
+          if (draft)
+            change({
+              text: withdrawn ? restoreWithdrawnText(draft.text, withdrawn) : draft.text,
+              ...(refs?.length && { materials: [...(draft.materials ?? []), ...restoredMaterials(refs, workspace)] }),
+            });
         });
       if (sent !== undefined) scroll.pinToLatest();
       if (!item) api.replaceKey(tabKey, teamTab(id, workspace, result.threadId));
       return null;
     } catch (error) {
       const uncertain = error instanceof HostRequestError && error.code === "team_unknown";
-      change({ busy: false, error, ...(uncertain ? { unknown: { id: commandId, sent, withdrawn } } : {}) });
+      change({ busy: false, error, ...(uncertain ? { unknown: { id: commandId, sent, withdrawn, refs } } : {}) });
       return errorText(t, error);
     }
   };
@@ -383,7 +422,7 @@ function TeamSessionView({
       scroll={scroll}
       rows={rows}
       threadRef={threadRef}
-      actions={thread ? { threadId: tabKey, paneId, ...attribution } : null}
+      actions={thread ? { threadId: tabKey, paneId, attachmentReader: reader, ...attribution } : null}
       meta={{ activeFindEntryId, findMatchEntryIds }}
       navigation={conversation ? { scope: tabKey, conversation, live: false, hidden, onJump: jumpToTurn } : null}
       className="team-conv"
@@ -475,13 +514,82 @@ function DraftCommands({
   const locked = disabled || offline;
   const text = draft.text.trim();
   const tooLong = text.length > 32000;
-  const valid = !!text && !tooLong;
+  const supportsUploads = !!session.view.capabilities?.attachments;
+  const reader = useTeamReader(session, workspace);
+  const materials = draft.materials ?? noMaterials;
+  const { drafts, connection, lifetime, uploads } = session;
+  const temporary = useMemo(
+    () => ({
+      get current() {
+        return drafts.getState()[target]?.materials ?? noMaterials;
+      },
+    }),
+    [drafts, target],
+  );
+  const updateMaterials = useCallback(
+    (update: (list: DraftMaterial[]) => DraftMaterial[]) => {
+      if (lifetime.signal.aborted) return;
+      drafts.setState((state) => {
+        const value = state[target] ?? empty;
+        if (value.busy || value.unknown) return state;
+        const list = value.materials ?? noMaterials;
+        const next = update(list);
+        revokeDraftMaterialUrls(list.filter((mat) => !next.some((item) => item.id === mat.id)));
+        return { [target]: { ...value, materials: next } };
+      });
+    },
+    [drafts, lifetime, target],
+  );
+  const gates = composerGates(exec ?? undefined, { running: queued });
+  const shared = useMemo(
+    () => ({
+      files: uploads,
+      connected: () => !lifetime.signal.aborted,
+      client: {
+        uploadAttachment: (
+          ws: string,
+          payload: Parameters<typeof connection.uploadAttachment>[1],
+          signal?: AbortSignal,
+        ) =>
+          connection.uploadAttachment(
+            ws,
+            payload,
+            signal ? AbortSignal.any([lifetime.signal, signal]) : lifetime.signal,
+          ),
+      },
+    }),
+    [connection, lifetime, uploads],
+  );
+  const { ingestFiles, attachmentInputs, uploadMaterial, removeMaterial, pickers } = useComposerUploads({
+    target,
+    workspaceId: workspace,
+    gates,
+    live: supportsUploads && !offline,
+    materials,
+    updateMaterials,
+    temporary,
+    locked: disabled || !supportsUploads,
+    shared,
+  });
+  const menu = useAttachmentMenu({
+    workspaceId: workspace,
+    gates,
+    materialCount: materials.length,
+    ...pickers,
+    insertHash: undefined,
+  });
+  const ids = materials.flatMap((m) =>
+    (m.kind === "file" || m.kind === "image") && m.status === "ready" && m.ref ? [m.ref.id] : [],
+  );
+  const hasPayload = !!text || materials.length > 0;
+  const valid = hasPayload && !tooLong && ids.length === materials.length && (!ids.length || supportsUploads);
   const send = () => {
     if (!valid || locked) return;
+    const content = { text, ...(selection && { selection }), ...(ids.length && { attachmentIds: ids }) };
     void submit(
       item
-        ? { type: "agent.send", threadId: item, text, ...(selection && { selection }) }
-        : { type: "agent.create", workspaceId: workspace, text, ...(selection && { selection }) },
+        ? { type: "agent.send", threadId: item, ...content }
+        : { type: "agent.create", workspaceId: workspace, ...content },
     );
   };
   useEffect(() => {
@@ -503,7 +611,7 @@ function DraftCommands({
     virtualKb: surface.isVirtualKb,
     onSelect: (candidate) => {
       if (!trigger || disabled || candidate.kind !== "file") return;
-      // team.v1 carries plain text. Never attach a personal file or an entity token.
+      // File mentions remain relative text within this grant.
       editorRef.current?.insertText(`${candidate.token} `, { from: trigger.from, to: trigger.to });
       setTrigger(null);
     },
@@ -517,7 +625,24 @@ function DraftCommands({
   };
   return (
     <ComposerSurface
+      materials={materials.length > 0}
+      beforeInput={
+        <>
+          {supportsUploads && attachmentInputs}
+          {!!materials.length && (
+            <ComposerMaterials
+              owner={{ target, workspaceId: workspace }}
+              materials={materials}
+              reader={reader}
+              updateMaterials={updateMaterials}
+              uploadMaterial={uploadMaterial}
+              removeMaterial={removeMaterial}
+            />
+          )}
+        </>
+      }
       drop={{
+        ...(supportsUploads && { ingestFiles }),
         resolveMention: (key) => {
           const ref = teamTarget(key);
           const path = session.paths.get(key);
@@ -546,6 +671,7 @@ function DraftCommands({
       canExpand={canExpandDraft(draft.text)}
       picker={picker}
       input={{
+        ...(supportsUploads && { onPasteFiles: ingestFiles }),
         historyPrompts: trigger ? undefined : historyPrompts,
         previewMode,
         setPreviewMode,
@@ -559,6 +685,7 @@ function DraftCommands({
       }}
       toolbar={{
         onFind: start ? undefined : onFind,
+        ...(supportsUploads && { attachments: menu }),
         insert: [audience],
         permission: (
           <PermissionButton data-tip={audience.detail} aria-label={audience.detail} onClick={audience.run}>
@@ -599,6 +726,7 @@ function DraftCommands({
           </>
         ),
         submit: {
+          hasPayload,
           sending: !!draft.busy,
           mode: queued ? "queue" : undefined,
           startLabel: start ? t("composer.start") : undefined,

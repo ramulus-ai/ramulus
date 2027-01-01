@@ -151,6 +151,7 @@ export function FileTreePanel({
   workspace,
   index,
   statuses,
+  pendingPaths,
   tabKey,
   setFolderOpen,
   collapseAll,
@@ -168,6 +169,7 @@ export function FileTreePanel({
   workspace?: WorkspaceActions;
   index?: WorkspaceActions["search"] | undefined;
   statuses?: WorkspaceActions["gitStatusByPath"] | undefined;
+  pendingPaths?: ReadonlySet<string>;
   tabKey: (path: string) => string;
   setFolderOpen: (path: string, expanded: boolean) => void;
   collapseAll: () => void;
@@ -194,7 +196,13 @@ export function FileTreePanel({
   }
   const connectionBlocked = !workspace && !connectionLive;
   const search = workspace?.search ?? index;
-  const { dirtyPaths, gitStatusByPath = statuses, hasWriteAccess, canWrite, promptCreate } = workspace ?? {};
+  const {
+    dirtyPaths = pendingPaths,
+    gitStatusByPath = statuses,
+    hasWriteAccess,
+    canWrite,
+    promptCreate,
+  } = workspace ?? {};
   const hasOpenFolders = Object.values(open).some(Boolean);
   const indexed = !!search;
   const files = search?.files;
