@@ -104,12 +104,7 @@ import {
   resolveAgentAuthFromApi,
 } from "./model/agent-auth.ts";
 import { formatSnippetForPrompt } from "./model/composer-snippet.ts";
-import {
-  type ConversationJumpRequest,
-  consumeConversationJump,
-  peekConversationJump,
-  subscribeConversationJump,
-} from "./model/conversation-jump.ts";
+import { type ConversationJumpRequest, peekConversationJump } from "./model/conversation-jump.ts";
 import { createConversationRelationsSelector } from "./model/conversation-relations.ts";
 import {
   activePlanOf,
@@ -140,7 +135,7 @@ import {
 } from "./Thread.tsx";
 import { ThreadLoading, ThreadPanePending } from "./ThreadLoading.tsx";
 import { attachQuoteToTarget, buildQuoteSnippetMaterial, type ThreadSelectionQuote } from "./ThreadSelectionBar.tsx";
-import { ThreadStage, useThreadFind, useThreadReader, useThreadRows } from "./ThreadStage.tsx";
+import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "./ThreadStage.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
 import { copyMessage, messageMenuItems, threadMenuTarget } from "./thread-menu.ts";
 import { canNestedScrollConsumeY } from "./thread-touch.ts";
@@ -442,7 +437,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     (Pick<ConversationJumpRequest, "turnIndex" | "itemId" | "query"> & { fromRail?: "local" | "window" }) | null
   >(null);
   const [transientJumpEntryId, setTransientJumpEntryId] = useState<string | null>(null);
-  const [jumpDockKey, setJumpDockKey] = useState(0);
   const [loadingNewer, setLoadingNewer] = useState(false);
   const [newerError, setNewerError] = useState<string | null>(null);
   const [latestRequest, setLatestRequest] = useState<{ agentId: string; intent: "open" | "return" } | null>(null);
@@ -1151,7 +1145,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const threadReady = threadConv?.status === "ready";
   const showReconnect = useDelayedPending(!convReady && connection === "reconnecting");
 
-  const { scroll, threadRef } = useThreadReader({
+  const { scroll, threadRef, enterAtLatest, jumpKey } = useThreadReader({
     agentId,
     paneId,
     ready: !openingLatest && (threadReady || activeOptimistic !== null),
@@ -1777,13 +1771,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     [agentId, api.host, cancelWindowJump, returningLatest, t],
   );
 
-  const enterAtLatest = useCallback(() => {
-    // Discard the old button's exit animation together with its scroll
-    // position, including when a cached tail replaces a history window.
-    setJumpDockKey((key) => key + 1);
-    jumpToLatest("instant");
-  }, [jumpToLatest]);
-
   // A cached tail can arrive before the network response. Align it once,
   // leaving later scroll gestures alone when revalidation finishes.
   useLayoutEffect(() => {
@@ -1793,11 +1780,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setLatestRequest(null);
   }, [conv?.hasNewer, convReady, enterAtLatest, latestRequest, pinToLatest, returningLatest]);
 
-  // A list selection opens the latest reply before the first visible paint.
-  // A plain tab reveal has no request and preserves the reader's place.
   const openLatest = useCallback(() => {
-    if (hidden || peekConversationJump(agentId)?.latestInPane !== paneId) return;
-    consumeConversationJump(agentId);
     if (findOpen) closeFind();
     else cancelWindowJump();
     setPendingJump(null);
@@ -1807,28 +1790,26 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       return;
     }
     enterAtLatest();
-  }, [agentId, api.host, cancelWindowJump, closeFind, enterAtLatest, findOpen, handleReturnToLatest, hidden, paneId]);
-  useLayoutEffect(openLatest, [openLatest]);
-
-  // A search result takes precedence over list defaults, including on a cold mount.
-  useEffect(() => {
-    const ingest = () => {
-      if (peekConversationJump(agentId)?.latestInPane) return openLatest();
-      const req = consumeConversationJump(agentId);
-      if (!req) return;
-      detachForNavigation();
-      setPendingJump(req);
-      const q = req.query?.trim() ?? "";
-      if (q) {
-        setFindOpen(true);
-        setFindQuery(q);
-        setFindScope("all");
-        setFindIdx(0);
-      }
-    };
-    ingest();
-    return subscribeConversationJump(agentId, ingest);
-  }, [agentId, detachForNavigation, openLatest, setFindQuery, setFindOpen, setFindIdx]);
+  }, [agentId, api.host, cancelWindowJump, closeFind, enterAtLatest, findOpen, handleReturnToLatest]);
+  useThreadNavigation(
+    agentId,
+    paneId,
+    openLatest,
+    useCallback(
+      (req: ConversationJumpRequest) => {
+        detachForNavigation();
+        setPendingJump(req);
+        const q = req.query?.trim() ?? "";
+        if (q) {
+          setFindOpen(true);
+          setFindQuery(q);
+          setFindScope("all");
+          setFindIdx(0);
+        }
+      },
+      [detachForNavigation, setFindQuery, setFindOpen, setFindIdx],
+    ),
+  );
 
   useEffect(() => {
     if (!threadConv?.hasMore || threadConv.oldestTurnIndex !== autoOlderCursorRef.current) {
@@ -4948,7 +4929,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           ) : null}
         </>
       }
-      jumpKey={`${agentId}:${jumpDockKey}`}
+      jumpKey={jumpKey}
       jump={{
         visible: jumpVisible,
         attention: needsAttentionJump,

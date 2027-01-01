@@ -5,6 +5,7 @@ import { useStore } from "zustand";
 import { createStore, type StoreApi } from "zustand/vanilla";
 import type { ShellApi } from "../../shell/api.ts";
 import { useShell } from "../../shell/context.ts";
+import type { MenuItem } from "../../ui/overlays.tsx";
 import type { LocalTeam } from "./device.ts";
 
 import { teamTab, teamTarget } from "./keys.ts";
@@ -212,6 +213,12 @@ export function useTeamDevices(api: ShellApi) {
       directory.dispose();
     };
   }, [directory, api.platform.distribution, api.synthetic]);
+}
+export function teamHostMenu(api: ShellApi, source?: TeamSource): MenuItem[] {
+  const items: MenuItem[] = [{ label: api.t("team.manage"), icon: "sliders", run: () => api.openSettings("teams") }];
+  if (source?.session)
+    items.push({ label: api.t("team.disconnect"), icon: "x", run: () => teamDirectoryFor(api).disconnect(source.id) });
+  return items;
 }
 export function openTeamHost(api: ShellApi, source: TeamSource) {
   teamDirectoryFor(api).open(source.id);

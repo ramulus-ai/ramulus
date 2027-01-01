@@ -19,7 +19,6 @@ import {
   memo,
   type ReactNode,
   useCallback,
-  useDeferredValue,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -29,7 +28,7 @@ import {
 import { endSession as endComputerSession } from "../computer/EndSessionButton.tsx";
 import { formatUserError } from "../errors.ts";
 import { runCommand, useHostStore, useHostTree } from "../host.tsx";
-import { type T, useT } from "../i18n.tsx";
+import { useT } from "../i18n.tsx";
 import { AgentMark, Icon } from "../icons.tsx";
 import { useStableAgents } from "../model/agent-projection.ts";
 import { agentNativeSessions, nativeSessionKey } from "../model/native-sessions.ts";
@@ -44,8 +43,8 @@ import {
 } from "../model/tree.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWorkspaceFiles } from "../model/workspace-files.ts";
-import { type Seats, useFormTier, useShell, useStageSplitCapability } from "../shell/context.ts";
-import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
+import { type Seats, useShell } from "../shell/context.ts";
+import { triggerHaptic } from "../shell/environment.ts";
 import { TAB_DRAG_TYPE, treeKeyDown } from "../shell/TreeRow.tsx";
 import { parseTabKeyMention, useTouchDragLongPress } from "../shell/touch-drag.ts";
 import { panes } from "../state/layout.ts";
@@ -56,8 +55,6 @@ import { WorkspaceAvatar } from "../ui/EntityAvatar.tsx";
 import { formDialog } from "../ui/form-dialog.tsx";
 import { KeepAlivePanels, useSelectionReveal } from "../ui/KeepAlivePanels.tsx";
 import { foldSubmenu, type MenuItem } from "../ui/overlays.tsx";
-import { PullToRefresh } from "../ui/PullToRefresh.tsx";
-import { useReloadFeedback } from "../ui/ReloadButton.tsx";
 import { AccountLabel } from "./AccountLabel.tsx";
 import {
   agentMenuItems,
@@ -70,19 +67,9 @@ import {
   writeClipboardText,
 } from "./actions.tsx";
 import { SessionIdBadge } from "./EntityIdChip.tsx";
-import { FilePanelHeader } from "./FilePanelHeader.tsx";
-import {
-  type DirState,
-  FileTreeLabel,
-  type FlatFileTreeItem,
-  flattenFileTree,
-  MAX_VISUAL_DEPTH,
-  TreeGuides,
-  treeItemKey,
-} from "./FileTreeLabel.tsx";
+import { type DirState, MAX_VISUAL_DEPTH, TreeGuides } from "./FileTreeLabel.tsx";
+import { applyListing, FileTreePanel, type GitFileStatus, useFileNavigation, useFileTree } from "./FileTreePanel.tsx";
 import { HostChip, useWorkspaceHostSource } from "./HostChip.tsx";
-import { InspectorLoading } from "./InspectorLoading.tsx";
-import { InspectorTreeRows } from "./InspectorTreeRows.tsx";
 import { agentKey, contextKey, fileKey, graphKey, keyArg, keyType, termKey, wsAndRest, wtDiffKey } from "./keys.ts";
 import { attentionKey, stateKey, useAgentLabel } from "./labels.ts";
 import { ChangesPanel } from "./lazy-surfaces.ts";
@@ -97,7 +84,7 @@ import {
 } from "./model/agent-auth.ts";
 import { buildAgentOwnershipIndex, formatWorktreeOwnershipTooltip } from "./model/agent-ownership.ts";
 import { findWorktreeFamily } from "./model/file-navigation.ts";
-import { HOVER_PREFETCH_DELAY_MS, prefetchWorkspaceFile, scheduleWorkbenchIdlePrewarm } from "./model/file-preload.ts";
+import { scheduleWorkbenchIdlePrewarm } from "./model/file-preload.ts";
 import {
   notifyWorkspaceFilesChanged,
   parentDirOf,
@@ -110,11 +97,9 @@ import { fileMentionToken } from "./model/mentions.ts";
 import { collectAgentRuntimeSessions } from "./model/runtime-sessions.ts";
 import { useProjectWorktreeDiscovery, useWorktreeFamilyTelemetry } from "./model/worktree-telemetry.ts";
 import { PERM_ICON } from "./PermPicker.tsx";
-import { FileActions, fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
+import { fileTransferMenu, workspaceFileSource } from "./rich/FileActions.tsx";
 import { SessionSkills } from "./SessionSkills.tsx";
 import { SessionsPanel } from "./SessionsPanel.tsx";
-import { captureClosingFolder, useFileTreeMotion } from "./use-file-tree-motion.ts";
-import { useSidebarScroll } from "./use-sidebar-scroll.ts";
 
 const MAX_PENDING_FILE_PATHS = 256;
 const REVEAL_REVALIDATE_DELAY_MS = 180;
@@ -603,31 +588,6 @@ export const WorkbenchRight = memo(function WorkbenchRight({
 });
 
 // Cache notifications and completed reads can deliver the same listing twice.
-// Keep the tree (and the mounted rows) intact when a revalidation changes nothing.
-function applyListing(dirs: Record<string, DirState>, path: string, entries: FileEntry[]): Record<string, DirState> {
-  const current = dirs[path];
-  if (current?.status === "ready" && !current.refreshError) {
-    if (current.entries === entries) return dirs;
-    if (
-      current.entries.length === entries.length &&
-      entries.every((entry, index) => {
-        const old = current.entries[index];
-        return (
-          old?.path === entry.path && old.kind === entry.kind && old.name === entry.name && old.size === entry.size
-        );
-      })
-    )
-      return dirs;
-  }
-  return { ...dirs, [path]: { status: "ready", entries } };
-}
-
-type GitFileStatus = "A" | "M" | "D" | "T" | "U";
-
-function searchItemKey(file: FileEntry) {
-  return file.path;
-}
-
 function isExpandedPath(path: string, open: Record<string, boolean>, prefix: string): boolean {
   for (let current = path; current; current = parentDirOf(current)) {
     if (!open[prefix + current]) return false;
@@ -668,11 +628,6 @@ export const FilesPanel = memo(function FilesPanel({
   const api = useShell();
   const host = useHostStore();
   const t = useT();
-  const tier = useFormTier();
-  const splitCap = useStageSplitCapability();
-  const env = useDeviceEnvironment();
-  const pullEnabled = tier === "mobile" || env.input.primaryPointer === "coarse";
-  const touchMenu = !env.input.canHover || env.input.primaryPointer === "coarse";
   const dirPrefix = `f:${wsId}:`;
   const open = useOpenPrefix(dirPrefix);
   const seedCachedDirs = useCallback((): Record<string, DirState> => {
@@ -693,7 +648,6 @@ export const FilesPanel = memo(function FilesPanel({
   }, [api.ui, dirPrefix, host.resources, unavailable, wsId]);
   const [dirs, setDirs] = useState<Record<string, DirState>>(() => seedCachedDirs());
   const [recheckingHost, setRecheckingHost] = useState(false);
-  const [menuRowPath, setMenuRowPath] = useState<string | null>(null);
   const pendingRefresh = useRef({ all: false, paths: new Set<string>() });
   const dirsRef = useRef(dirs);
   dirsRef.current = dirs;
@@ -702,26 +656,21 @@ export const FilesPanel = memo(function FilesPanel({
   const refreshAfterRead = useRef(new Set<string>());
   const subsRef = useRef<Map<string, () => void>>(new Map());
   const mountedRef = useRef(true);
-  const [q, setQ] = useState("");
+  const model = useFileTree(dirs, open, dirPrefix, true);
   // Never commit rows (or a deferred search) from the previous checkout
   // under the incoming branch name. Keep the panel and filter input mounted.
   const sameScope = dirScope.host === host && dirScope.wsId === wsId;
   if (!sameScope || dirScope.unavailable !== unavailable) {
     setDirScope({ host, wsId, unavailable });
     if (!sameScope) {
-      setQ("");
-      setMenuRowPath(null);
+      model.setQ("");
       setRecheckingHost(false);
     }
     if (!sameScope || !unavailable || !Object.values(dirs).some((d) => d.status === "ready")) {
       setDirs(seedCachedDirs());
     }
   }
-  const deferredQ = useDeferredValue(q);
-  const scrollRef = useRef<HTMLDivElement>(null);
-  const tree = useRef<HTMLDivElement>(null);
-  const closing = useRef<{ top: number; rows: Element[] } | null>(null);
-  const needle = q ? deferredQ.trim().toLowerCase() : "";
+  const { needle } = model;
   const search = useWorkspaceFiles(wsId, visible && !!needle && !unavailable);
   const dirtyPaths = useDirtyFilePaths(wsId);
   const connection = useHostTree((s) => host.connectionForWorkspace?.(wsId) ?? s.connection);
@@ -923,7 +872,6 @@ export const FilesPanel = memo(function FilesPanel({
       pendingRefresh.current = { all: false, paths: new Set() };
       refreshAfterRead.current.clear();
       wasPanelActiveRef.current = false;
-      closing.current = null;
     }
     return () => {
       for (const ctrl of controllersRef.current.values()) ctrl.abort();
@@ -1017,17 +965,6 @@ export const FilesPanel = memo(function FilesPanel({
     [api.ui, dirPrefix, load],
   );
 
-  const toggle = useCallback(
-    (path: string, row: HTMLElement) => {
-      const currentlyOpen = !!api.ui.getState().open[dirPrefix + path];
-      closing.current = currentlyOpen ? captureClosingFolder(row, scrollRef.current) : null;
-      setFolderOpen(path, !currentlyOpen);
-    },
-    [api.ui, dirPrefix, setFolderOpen],
-  );
-
-  const hasOpenFolders = useMemo(() => Object.keys(open).length > 0, [open]);
-
   const collapseAll = useCallback(() => {
     api.ui.getState().set((s) => {
       const next = { ...s.open };
@@ -1071,25 +1008,8 @@ export const FilesPanel = memo(function FilesPanel({
     }
   }, [dirPrefix, host.resources, isPanelActive, load, open, wsId]);
 
-  const openFileTab = useCallback(
-    (path: string, split?: "right" | "down" | "up", force = false) => {
-      api.openTab(fileKey(wsId, path), {
-        dest: openDest,
-        ...(split ? { split } : { beside: force ? { force: true } : true }),
-      });
-      if (overlay) {
-        api.setRight(false);
-        requestAnimationFrame(() =>
-          (
-            document.querySelector<HTMLElement>('.topbar [data-act="toggle-right"]') ??
-            document.querySelector<HTMLElement>('.mob-top [data-act="toggle-right"]')
-          )?.focus(),
-        );
-      }
-    },
-    [api, openDest, overlay, wsId],
-  );
-
+  const tabKey = useCallback((path: string) => fileKey(wsId, path), [wsId]);
+  const { openFileTab, openItems } = useFileNavigation(tabKey, overlay, openDest);
   const promptCreate = useCallback(
     (kind: "file" | "dir", baseDir = "") => {
       if (!canWrite) return;
@@ -1235,16 +1155,7 @@ export const FilesPanel = memo(function FilesPanel({
         }
       } else {
         items.push(
-          { label: t("files.open"), icon: "file", run: () => openFileTab(entry.path) },
-          ...(splitCap.mode !== "single"
-            ? [
-                {
-                  label: splitCap.allowRow ? t("agent.openBeside") : t("shell.openBelow"),
-                  icon: (splitCap.allowRow ? "splitR" : "splitD") as "splitR" | "splitD",
-                  run: () => openFileTab(entry.path, splitCap.allowRow ? "right" : "down"),
-                },
-              ]
-            : []),
+          ...openItems(entry),
           ...(onSendToChat
             ? [
                 {
@@ -1286,83 +1197,18 @@ export const FilesPanel = memo(function FilesPanel({
       canWrite,
       confirmDelete,
       duplicateFile,
-      openFileTab,
+      openItems,
       onSendToChat,
       promptCreate,
       promptRename,
-      splitCap.allowRow,
-      splitCap.mode,
       t,
       wsId,
       wsPath,
     ],
   );
 
-  const handleActivateEntry = useCallback(
-    (entry: FileEntry, row: HTMLElement, force = false) => {
-      if (entry.kind === "dir") toggle(entry.path, row);
-      else openFileTab(entry.path, undefined, force);
-    },
-    [openFileTab, toggle],
-  );
-
-  const handleCreateInDir = useCallback(
-    (dirPath: string) => {
-      promptCreate("file", dirPath);
-    },
-    [promptCreate],
-  );
-
-  const handleOpenMenu = useCallback(
-    (entry: FileEntry, anchor: HTMLElement, point?: { x: number; y: number }) => {
-      setMenuRowPath(entry.path);
-      api.overlays.menu(anchor, buildMenuItems(entry), {
-        ...(point ? { point } : { align: "end" as const }),
-        onClose: () => setMenuRowPath((cur) => (cur === entry.path ? null : cur)),
-      });
-    },
-    [api.overlays, buildMenuItems],
-  );
-
   const retryDir = useCallback((path: string) => void load(path, { force: true, manual: true }), [load]);
-  const reloadFeedback = useReloadFeedback(wsId);
-  const handleManualRefresh = () => {
-    triggerHaptic(api.platform, api.ui, "light");
-    void reloadFeedback.run(() => (needle ? search.retry() : refreshLoadedDirs(undefined, true)));
-  };
-
-  const searchMatches = useMemo(() => {
-    if (!needle || !search.files) return [];
-    const out: FileEntry[] = [];
-    for (const file of search.files) {
-      if (file.path.toLowerCase().includes(needle)) out.push(file);
-    }
-    return out;
-  }, [needle, search.files]);
-
-  const { items: flatTreeItems, count } = useMemo(() => {
-    const items: FlatFileTreeItem[] = [];
-    const count = needle ? 0 : flattenFileTree("", 0, dirs, open, dirPrefix, items);
-    return { items, count };
-  }, [dirPrefix, dirs, needle, open]);
-  useFileTreeMotion(tree, scrollRef, flatTreeItems, visible && !needle ? wsId : null, closing);
-
   const hasCachedTree = Object.values(dirs).some((d) => d.status === "ready");
-  const savedTop = useSidebarScroll(
-    scrollRef,
-    wsId,
-    "files",
-    needle,
-    visible && (!unavailable || hasCachedTree),
-    "after-layout",
-  );
-
-  const visibleTreeCount = needle ? searchMatches.length : count;
-
-  const rootEntries = dirs[""]?.status === "ready" ? dirs[""].entries : null;
-  const firstEntryPath = needle ? (searchMatches[0]?.path ?? null) : (rootEntries?.[0]?.path ?? null);
-  const focusTargetPath = activeFilePath ?? firstEntryPath;
-
   if (unavailable && !hasCachedTree)
     return (
       <EmptyState
@@ -1388,465 +1234,41 @@ export const FilesPanel = memo(function FilesPanel({
     }
   };
 
-  const rootState = dirs[""];
-  const hasTreeContent = needle ? searchMatches.length > 0 : flatTreeItems.length > 0;
-  const connectionLive = connection === "live";
-
-  const renderFlatTreeItem = (item: FlatFileTreeItem) => {
-    const capped = Math.min(item.depth, MAX_VISUAL_DEPTH);
-    switch (item.kind) {
-      case "error":
-      case "refreshError":
-        return (
-          <div key={item.key} className="empty-note err ftree-inline-err" style={{ "--d": capped } as CSSProperties}>
-            <span className="grow">{item.message}</span>
+  return (
+    <FileTreePanel
+      model={model}
+      scope={wsId}
+      activeFilePath={activeFilePath}
+      visible={visible}
+      connectionLive={connection === "live"}
+      tabKey={tabKey}
+      openFileTab={openFileTab}
+      setFolderOpen={setFolderOpen}
+      collapseAll={collapseAll}
+      refresh={() => refreshLoadedDirs(undefined, true)}
+      retryDir={retryDir}
+      buildMenuItems={buildMenuItems}
+      workspace={{ wsId, dirtyPaths, gitStatusByPath, hasWriteAccess, canWrite, promptCreate, search }}
+      notice={
+        unavailable || connection === "unauthorized" || (connection !== "live" && !hasCachedTree) ? (
+          <div className="preview-notice fpanel-notice" role="status">
+            <Icon name="info" cls="xs" />
+            <span className="grow">
+              {unavailable ? unavailable : hasCachedTree ? t("right.offlineCached") : t(`conn.${connection}`)}
+            </span>
             <button
               type="button"
               className="btn xs ghost"
-              disabled={!connectionLive}
-              onClick={() => retryDir(item.path)}
+              disabled={recheckingHost}
+              onClick={() => void recheckFilesHost()}
             >
+              {recheckingHost ? <span className="spin" /> : null}
               {t("common.retry")}
             </button>
           </div>
-        );
-      case "entry": {
-        const isDir = item.entry.kind === "dir";
-        return (
-          <FileTreeRow
-            key={item.key}
-            entry={item.entry}
-            depth={item.depth}
-            expanded={item.expanded}
-            loading={item.loading && connectionLive}
-            branchActive={isDir && Boolean(activeFilePath?.startsWith(`${item.entry.path}/`))}
-            tabIndex={item.entry.path === focusTargetPath ? 0 : -1}
-            selected={!isDir && activeFilePath === item.entry.path}
-            menuOpen={menuRowPath === item.entry.path}
-            tabKey={fileKey(wsId, item.entry.path)}
-            needle=""
-            folder=""
-            isDirty={!isDir && dirtyPaths.has(item.entry.path)}
-            gitStatus={!isDir ? gitStatusByPath.get(item.entry.path) : undefined}
-            canWrite={canWrite}
-            t={t}
-            touchMenu={touchMenu}
-            onActivate={handleActivateEntry}
-            onCreateFile={handleCreateInDir}
-            onOpenMenu={handleOpenMenu}
-          />
-        );
+        ) : null
       }
-    }
-  };
-
-  return (
-    <div className="fpanel">
-      {unavailable || connection === "unauthorized" || (connection !== "live" && !hasCachedTree) ? (
-        <div className="preview-notice fpanel-notice" role="status">
-          <Icon name="info" cls="xs" />
-          <span className="grow">
-            {unavailable ? unavailable : hasCachedTree ? t("right.offlineCached") : t(`conn.${connection}`)}
-          </span>
-          <button
-            type="button"
-            className="btn xs ghost"
-            disabled={recheckingHost}
-            onClick={() => void recheckFilesHost()}
-          >
-            {recheckingHost ? <span className="spin" /> : null}
-            {t("common.retry")}
-          </button>
-        </div>
-      ) : null}
-
-      <FilePanelHeader
-        tree={tree}
-        q={q}
-        setQ={setQ}
-        needle={needle}
-        label={t("right.filesFilter")}
-        visibleTreeCount={visibleTreeCount}
-        hasOpenFolders={hasOpenFolders}
-        collapseAll={collapseAll}
-        phase={reloadFeedback.phase}
-        refreshDisabled={!!needle && !search.live}
-        onRefresh={handleManualRefresh}
-        meta={
-          dirtyPaths.size > 0 ? (
-            <span className="f-unsaved-pill" title={t("files.unsavedCount", { n: dirtyPaths.size })}>
-              <span className="f-dirty-dot" aria-hidden="true" />
-              <span>{t("files.unsavedCount", { n: dirtyPaths.size })}</span>
-            </span>
-          ) : null
-        }
-        actions={
-          hasWriteAccess ? (
-            <>
-              <button
-                type="button"
-                className="ibtn sm"
-                data-tip={t("files.newFile")}
-                aria-label={t("files.newFile")}
-                disabled={!canWrite}
-                onClick={() => promptCreate("file")}
-              >
-                <Icon name="filePlus" cls="sm" />
-              </button>
-              <button
-                type="button"
-                className="ibtn sm"
-                data-tip={t("files.newFolder")}
-                aria-label={t("files.newFolder")}
-                disabled={!canWrite}
-                onClick={() => promptCreate("dir")}
-              >
-                <Icon name="folderPlus" cls="sm" />
-              </button>
-              <span className="ftoolbar-sep" aria-hidden="true" />
-            </>
-          ) : null
-        }
-      />
-
-      <PullToRefresh
-        className="ftree"
-        scrollRef={scrollRef}
-        disabled={!pullEnabled}
-        onRefresh={() => {
-          if (needle) void search.retry();
-          else void refreshLoadedDirs(undefined, true);
-        }}
-        onHaptic={(cue) => triggerHaptic(api.platform, api.ui, cue)}
-      >
-        <div
-          ref={tree}
-          className="ftree-inner"
-          role="tree"
-          aria-label={t("right.files")}
-          onKeyDown={(event) => treeKeyDown(event, ".fbar input")}
-        >
-          {needle && search.error && searchMatches.length > 0 ? (
-            <div className="empty-note err ftree-inline-err" role="status">
-              <span className="grow">{search.error}</span>
-              <button type="button" className="btn xs ghost" disabled={!search.live} onClick={() => search.retry()}>
-                {t("common.retry")}
-              </button>
-            </div>
-          ) : null}
-
-          {needle ? (
-            searchMatches.length > 0 ? (
-              <InspectorTreeRows
-                key={`search:${wsId}:${needle}`}
-                savedTop={savedTop}
-                scrollRef={scrollRef}
-                visible={visible}
-                items={searchMatches}
-                itemKey={searchItemKey}
-                renderItem={(file) => (
-                  <FileTreeRow
-                    entry={file}
-                    depth={0}
-                    expanded={false}
-                    tabIndex={file.path === focusTargetPath ? 0 : -1}
-                    selected={activeFilePath === file.path}
-                    menuOpen={menuRowPath === file.path}
-                    tabKey={fileKey(wsId, file.path)}
-                    needle={needle}
-                    folder={parentDirOf(file.path)}
-                    isDirty={dirtyPaths.has(file.path)}
-                    gitStatus={gitStatusByPath.get(file.path)}
-                    canWrite={canWrite}
-                    t={t}
-                    touchMenu={touchMenu}
-                    onActivate={handleActivateEntry}
-                    onCreateFile={handleCreateInDir}
-                    onOpenMenu={handleOpenMenu}
-                  />
-                )}
-              />
-            ) : search.error ? (
-              <EmptyState
-                surface="rail"
-                scene="error"
-                tone="error"
-                role="status"
-                title={t("right.noMatch")}
-                body={search.error}
-                actions={
-                  <button type="button" className="btn sm" disabled={!search.live} onClick={() => search.retry()}>
-                    {t("common.retry")}
-                  </button>
-                }
-              />
-            ) : search.files ? (
-              <EmptyState
-                surface="rail"
-                scene="search"
-                role="status"
-                title={t("right.noMatch")}
-                actions={
-                  <button type="button" className="btn sm" onClick={() => setQ("")}>
-                    {t("right.clearFilter")}
-                  </button>
-                }
-              />
-            ) : (
-              <InspectorLoading
-                label={t(search.live ? "palette.loadingFiles" : "conn.reconnecting")}
-                reconnecting={!search.live}
-              />
-            )
-          ) : rootState?.status === "loading" ? (
-            <InspectorLoading label={t("palette.loadingFiles")} />
-          ) : hasTreeContent ? (
-            <InspectorTreeRows
-              key={wsId}
-              savedTop={savedTop}
-              scrollRef={scrollRef}
-              visible={visible}
-              items={flatTreeItems}
-              itemKey={treeItemKey}
-              renderItem={renderFlatTreeItem}
-            />
-          ) : rootState?.status === "ready" ? (
-            <EmptyState
-              surface="rail"
-              scene="files"
-              title={t("right.emptyDir")}
-              actions={
-                canWrite ? (
-                  <button type="button" className="btn sm" onClick={() => promptCreate("file")}>
-                    <Icon name="filePlus" cls="sm" />
-                    {t("files.newFile")}
-                  </button>
-                ) : undefined
-              }
-            />
-          ) : null}
-        </div>
-      </PullToRefresh>
-
-      {needle && search.limited ? (
-        <div className="ftree-foot is-warn" role="status">
-          <Icon name="info" cls="xs" />
-          <span>{t("right.searchLimited")}</span>
-        </div>
-      ) : null}
-    </div>
-  );
-});
-
-const FileTreeRow = memo(function FileTreeRow({
-  entry: e,
-  depth: d,
-  expanded,
-  loading = false,
-  branchActive = false,
-  tabIndex,
-  selected,
-  menuOpen,
-  tabKey: key,
-  needle,
-  folder,
-  isDirty,
-  gitStatus,
-  canWrite,
-  t,
-  touchMenu,
-  onActivate,
-  onCreateFile,
-  onOpenMenu,
-}: {
-  entry: FileEntry;
-  depth: number;
-  expanded: boolean;
-  loading?: boolean;
-  branchActive?: boolean;
-  tabIndex: number;
-  selected: boolean;
-  menuOpen: boolean;
-  tabKey: string;
-  needle: string;
-  folder: string;
-  isDirty: boolean;
-  gitStatus: GitFileStatus | undefined;
-  canWrite: boolean;
-  t: T;
-  touchMenu: boolean;
-  onActivate: (entry: FileEntry, row: HTMLElement, force?: boolean) => void;
-  onCreateFile: (dirPath: string) => void;
-  onOpenMenu: (entry: FileEntry, anchor: HTMLElement, point?: { x: number; y: number }) => void;
-}) {
-  const api = useShell();
-  const rowRef = useRef<HTMLDivElement>(null);
-  const hoverTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const dir = e.kind === "dir";
-  const visualDepth = Math.min(d, MAX_VISUAL_DEPTH);
-  const rowWsId = wsAndRest(key).ws;
-  // Keep the controls mounted after the first interaction, including while a
-  // download is pending. Untouched rows only need the always-visible touch menu.
-  const [activated, setActivated] = useState(false);
-  const actions = !touchMenu && (activated || menuOpen);
-  const activate = touchMenu || activated ? undefined : () => setActivated(true);
-
-  useEffect(
-    () => () => {
-      if (hoverTimerRef.current !== null) {
-        clearTimeout(hoverTimerRef.current);
-        hoverTimerRef.current = null;
-      }
-    },
-    [],
-  );
-
-  const cancelHoverPrefetch = () => {
-    if (hoverTimerRef.current !== null) {
-      clearTimeout(hoverTimerRef.current);
-      hoverTimerRef.current = null;
-    }
-  };
-
-  const longPress = useTouchDragLongPress({
-    ...(!dir
-      ? {
-          dragToward: "left" as const,
-          getDragPayload: () => ({
-            tabKey: key,
-            title: e.name,
-            fromPaneId: null,
-            mention: {
-              kind: "file" as const,
-              ref: e.path,
-              label: e.name,
-              token: fileMentionToken(e.path),
-            },
-            origin: "right-sheet" as const,
-          }),
-        }
-      : {}),
-    onLongPress: ({ x, y }) => {
-      const el = rowRef.current;
-      if (!el) return;
-      onOpenMenu(e, el, { x, y });
-    },
-    haptic: (cue) => triggerHaptic(api.platform, api.ui, cue),
-  });
-
-  return (
-    <div
-      ref={rowRef}
-      className={`row frow${dir ? " is-dir" : " is-file"}${menuOpen ? " menu-open" : ""}`}
-      role="treeitem"
-      tabIndex={tabIndex}
-      style={{ "--d": visualDepth } as CSSProperties}
-      data-d={d}
-      data-branch-active={branchActive ? "true" : undefined}
-      data-touch-drag={dir ? undefined : ""}
-      data-pressing={longPress.pressing ? "true" : undefined}
-      data-drag-armed={longPress.dragArmed ? "true" : undefined}
-      aria-level={d + 1}
-      aria-expanded={dir ? expanded : undefined}
-      aria-busy={loading || undefined}
-      aria-selected={selected}
-      aria-label={needle ? e.path : e.name}
-      draggable={!dir || undefined}
-      onDragStart={
-        dir
-          ? undefined
-          : (ev) => {
-              ev.dataTransfer.setData(TAB_DRAG_TYPE, key);
-              ev.dataTransfer.setData("text/plain", e.path);
-            }
-      }
-      onFocus={activate}
-      onMouseEnter={activate}
-      onPointerEnter={(ev) => {
-        if (ev.pointerType !== "mouse" && ev.pointerType !== "pen") return;
-        if (dir) return;
-        cancelHoverPrefetch();
-        hoverTimerRef.current = setTimeout(() => {
-          hoverTimerRef.current = null;
-          prefetchWorkspaceFile(api.host, rowWsId, e.path, { priority: "hover" });
-        }, HOVER_PREFETCH_DELAY_MS);
-      }}
-      onPointerLeave={dir ? undefined : cancelHoverPrefetch}
-      onPointerDown={(ev) => {
-        if ((ev.target as Element | null)?.closest(".frow-acts")) return;
-        if (!dir && ev.button === 0) {
-          cancelHoverPrefetch();
-          prefetchWorkspaceFile(api.host, rowWsId, e.path, { priority: "commit" });
-        }
-        longPress.onPointerDown(ev);
-      }}
-      onPointerMove={longPress.onPointerMove}
-      onPointerUp={longPress.onPointerUp}
-      onPointerCancel={longPress.onPointerCancel}
-      onClick={(ev) => {
-        if ((ev.target as Element).closest(".frow-acts")) return;
-        onActivate(e, ev.currentTarget, ev.altKey);
-      }}
-      onContextMenu={(ev) => {
-        ev.preventDefault();
-        onOpenMenu(e, ev.currentTarget, { x: ev.clientX, y: ev.clientY });
-      }}
-      onKeyDown={(ev) => {
-        if ((ev.target as Element).closest(".frow-acts")) return;
-        if (
-          ev.key === "Enter" ||
-          ev.key === " " ||
-          (dir && ((!expanded && ev.key === "ArrowRight") || (expanded && ev.key === "ArrowLeft")))
-        ) {
-          ev.preventDefault();
-          onActivate(e, ev.currentTarget, ev.key === "Enter" && ev.ctrlKey);
-        }
-      }}
-    >
-      <TreeGuides visualDepth={visualDepth} />
-      <span className="row-pill">
-        <FileTreeLabel entry={e} expanded={expanded} needle={needle} />
-        {loading ? <InspectorLoading inline label={t("palette.loadingFiles")} /> : null}
-        {needle && folder ? (
-          <span className="meta f-match-path" title={folder}>
-            {folder}
-          </span>
-        ) : null}
-        {isDirty ? (
-          <span className="f-dirty-dot" role="img" title={t("file.unsaved")} aria-label={t("file.unsaved")} />
-        ) : null}
-        {gitStatus ? <span className={`fs ${gitStatus}`}>{gitStatus}</span> : null}
-        <span className="frow-acts">
-          {actions ? (
-            <FileActions source={workspaceFileSource(api, rowWsId, e.path)} canDownload={!dir} tabIndex={-1} />
-          ) : null}
-          {actions && dir && canWrite ? (
-            <button
-              type="button"
-              className="ibtn sm"
-              tabIndex={-1}
-              data-tip={t("files.newFile")}
-              aria-label={t("files.newFile")}
-              onClick={() => onCreateFile(e.path)}
-            >
-              <Icon name="filePlus" cls="sm" />
-            </button>
-          ) : null}
-          {actions || touchMenu ? (
-            <button
-              type="button"
-              className="ibtn sm"
-              tabIndex={-1}
-              aria-label={t("file.actions")}
-              aria-haspopup="menu"
-              onClick={(ev) => onOpenMenu(e, ev.currentTarget)}
-            >
-              <Icon name="more" cls="sm" />
-            </button>
-          ) : null}
-        </span>
-      </span>
-    </div>
+    />
   );
 });
 

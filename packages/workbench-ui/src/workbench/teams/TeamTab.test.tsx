@@ -413,6 +413,37 @@ it("retries a failed directory listing and shows an empty directory without writ
   expect(screen.queryByRole("button", { name: "New file" })).toBeNull();
 });
 
+it("uses the standard keyboard, file menu and split gestures without exposing shared paths to personal tabs", async () => {
+  const { api, connection, go, openTab, session } = renderWorkspace("one", "read");
+  go(active, true);
+  const row = await screen.findByRole("treeitem", { name: "notes.md" });
+  expect(row.tabIndex).toBe(0);
+  fireEvent.pointerEnter(row, { pointerType: "mouse" });
+  fireEvent.pointerDown(row, { button: 0 });
+  fireEvent.contextMenu(row);
+  const items = vi.mocked(api.overlays.menu).mock.calls.at(-1)?.[1];
+  expect(items).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ label: "Copy relative path" }),
+      expect.objectContaining({ label: "Open" }),
+    ]),
+  );
+  expect(items).not.toEqual(expect.arrayContaining([expect.objectContaining({ label: "Delete" })]));
+  expect(session.paths.size).toBe(0);
+  const setData = vi.fn();
+  fireEvent.dragStart(row, { dataTransfer: { setData } });
+  const ref = setData.mock.calls[0]?.[1];
+  expect(ref).toMatch(/^team:id:w:~/);
+  expect(setData.mock.calls).toEqual([["application/x-ramulus-tab", ref]]);
+  expect(ref).not.toContain("notes.md");
+  fireEvent.keyDown(row, { key: "Enter", ctrlKey: true });
+  expect(openTab).toHaveBeenCalledWith(ref, { dest: "workbench", beside: { force: true } });
+  go(ref, true);
+  expect(screen.getByRole("treeitem", { name: "notes.md" }).getAttribute("aria-selected")).toBe("true");
+  expect(connection.files).toHaveBeenCalledTimes(2);
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
 it("filters only visible team entries and retains the expanded tree through refresh", async () => {
   const { connection, go, openTab } = renderWorkspace("one", "read");
   const files = vi.mocked(connection.files);

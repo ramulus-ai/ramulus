@@ -79,7 +79,11 @@ export function resolveLatestCoordinationId(
   return best?.coordinationId ?? agent.coordinationId ?? null;
 }
 
-function attentionRank(a: Agent): number {
+/** The list only needs presentation data. Shared rows never become Host Agents. */
+export type ConversationSummary = Pick<Agent, "id" | "title" | "createdAt" | "updatedAt" | "state" | "attention"> &
+  Partial<Pick<Agent, "archived" | "pinned" | "unread">>;
+
+function attentionRank(a: ConversationSummary): number {
   if (a.attention) return 0;
   if (a.state === "waiting" || a.state === "failed" || a.state === "unknown") return 1;
   if (a.state === "running" || a.state === "pending") return 2;
@@ -105,8 +109,8 @@ export interface CompareAgentsOptions {
   unrankedPlacement?: "start" | "end";
 }
 
-function compareBuckets(a: Agent, b: Agent): number {
-  return Number(a.archived) - Number(b.archived) || Number(b.pinned) - Number(a.pinned);
+function compareBuckets(a: ConversationSummary, b: ConversationSummary): number {
+  return Number(!!a.archived) - Number(!!b.archived) || Number(!!b.pinned) - Number(!!a.pinned);
 }
 
 /** Threads can rank top-level conversations across workspaces within one project. */
@@ -124,8 +128,8 @@ export function projectRootComparator(
 }
 
 export function compareAgents(
-  a: Agent,
-  b: Agent,
+  a: ConversationSummary,
+  b: ConversationSummary,
   sort: AgentSort = DEFAULT_AGENT_SORT,
   rankMap?: ReadonlyMap<string, number>,
   recentUpdatedAt?: ReadonlyMap<string, number>,
@@ -284,7 +288,7 @@ export function workspaceSignals(idx: AgentIndex, wsId: string): { attention: nu
   return { attention, running };
 }
 
-function agentListState(agent: Agent): AgentState {
+function agentListState(agent: ConversationSummary): AgentState {
   if (agent.attention === "failure") return "failed";
   if (agent.attention) return "waiting";
   // A successful conversation turn returns to idle with an unread reply.
@@ -297,7 +301,7 @@ export function agentForList(agent: Agent): Agent {
   return state === agent.state ? agent : { ...agent, state };
 }
 
-export function agentStatusFilter(agent: Agent): Exclude<StatusFilter, "all"> | null {
+export function agentStatusFilter(agent: ConversationSummary): Exclude<StatusFilter, "all"> | null {
   switch (agentListState(agent)) {
     case "waiting":
     case "failed":

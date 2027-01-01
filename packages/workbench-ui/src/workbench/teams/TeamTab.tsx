@@ -1,7 +1,7 @@
 import { HostRequestError } from "@ramulus/client";
 import type { TeamCommand, TeamTurn } from "@ramulus/core";
 import { formatTime } from "@ramulus/i18n/runtime";
-import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef } from "react";
 import { useStore } from "zustand";
 import { useShallow } from "zustand/react/shallow";
 import { useLocale, useT } from "../../i18n.tsx";
@@ -19,7 +19,7 @@ import { DraftPage, DraftWelcome } from "../DraftWelcome.tsx";
 import type { ComposerEditorHandle } from "../LazyComposerEditor.tsx";
 import { appendQuote, offerWithdrawnMessage, restoreWithdrawnText } from "../message-draft.ts";
 import type { ThreadSelectionQuote } from "../ThreadSelectionBar.tsx";
-import { ThreadStage, useThreadFind, useThreadReader, useThreadRows } from "../ThreadStage.tsx";
+import { ThreadStage, useThreadFind, useThreadNavigation, useThreadReader, useThreadRows } from "../ThreadStage.tsx";
 import { useThreadSearch } from "../use-thread-search.ts";
 import { useTeamAttribution, useTeamMessages } from "./attribution.tsx";
 import { errorText } from "./error.ts";
@@ -151,7 +151,7 @@ function TeamSessionView({
   const locked = !!(draft.busy || draft.unknown || offline);
   const env = useDeviceEnvironment();
   const { entries, conversation, byId, messages } = useTeamMessages(tabKey, thread?.turns);
-  const { scroll, threadRef } = useThreadReader({
+  const { scroll, threadRef, enterAtLatest, jumpKey } = useThreadReader({
     agentId: tabKey,
     ...(paneId ? { paneId } : {}),
     ready: !!thread || !item,
@@ -160,6 +160,15 @@ function TeamSessionView({
   });
   const rows = useThreadRows(tabKey, conversation, entries, scroll, messages);
   const find = useThreadFind();
+  const { closeFind } = find;
+  useThreadNavigation(
+    tabKey,
+    paneId,
+    useCallback(() => {
+      closeFind();
+      enterAtLatest();
+    }, [closeFind, enterAtLatest]),
+  );
   const { findHits, activeFindEntryId, findMatchEntryIds } = useThreadSearch({
     find,
     entries,
@@ -284,6 +293,7 @@ function TeamSessionView({
       ready={!!thread || !item}
       executing={!!active}
       search={{ find, count: findHits.length }}
+      jumpKey={jumpKey}
       jump={{
         visible: scroll.showJump,
         attention: !!attention,

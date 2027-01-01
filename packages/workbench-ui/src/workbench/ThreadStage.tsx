@@ -1,6 +1,15 @@
 import type { ConversationState } from "@ramulus/client";
 import type { ComponentProps, KeyboardEvent, MouseEventHandler, PropsWithChildren, ReactNode } from "react";
-import { type ContextType, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  type ContextType,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
 import { WorkspaceFileLookupContext } from "../model/workspace-files.ts";
@@ -8,6 +17,12 @@ import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { primaryChord, resolveShortcutEvent } from "../state/shortcuts.ts";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { JumpToLatest } from "./JumpToLatest.tsx";
+import {
+  type ConversationJumpRequest,
+  consumeConversationJump,
+  peekConversationJump,
+  subscribeConversationJump,
+} from "./model/conversation-jump.ts";
 import { type Entry, entryKey } from "./model/entries.ts";
 import {
   type SnapshotActions,
@@ -28,6 +43,32 @@ import {
   useThreadScroll,
   useUnseenReplies,
 } from "./use-thread-scroll.ts";
+
+// Opening from a list targets the latest reply in exactly one pane. Switching
+// tabs keeps the saved reading position. Search jumps take precedence.
+export function useThreadNavigation(
+  id: string,
+  paneId: string | undefined,
+  openLatest: () => void,
+  onJump?: (request: ConversationJumpRequest) => void,
+) {
+  const hidden = useTabHidden();
+  const enter = useCallback(() => {
+    if (!paneId || hidden || peekConversationJump(id)?.latestInPane !== paneId) return;
+    consumeConversationJump(id);
+    openLatest();
+  }, [id, paneId, hidden, openLatest]);
+  useLayoutEffect(enter, [enter]);
+  useEffect(() => {
+    const ingest = () => {
+      if (peekConversationJump(id)?.latestInPane) return enter();
+      const request = onJump && consumeConversationJump(id);
+      if (request) onJump(request);
+    };
+    ingest();
+    return subscribeConversationJump(id, ingest);
+  }, [id, enter, onJump]);
+}
 
 export function useThreadFind() {
   const [findOpen, setFindOpen] = useState(false);
@@ -184,7 +225,14 @@ export function useThreadReader(options: Parameters<typeof useThreadScroll>[0]) 
     ...options,
     offsetForAnchor: (anchor) => threadRef.current?.offsetForAnchor(anchor),
   });
-  return { scroll, threadRef };
+  const [jumpDockKey, setJumpDockKey] = useState(0);
+  const { jumpToLatest } = scroll;
+  const enterAtLatest = useCallback(() => {
+    // Discard the old button's exit animation together with its scroll position.
+    setJumpDockKey((key) => key + 1);
+    jumpToLatest("instant");
+  }, [jumpToLatest]);
+  return { scroll, threadRef, enterAtLatest, jumpKey: `${options.agentId}:${jumpDockKey}` };
 }
 
 export function useThreadRows(

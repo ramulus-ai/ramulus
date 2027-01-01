@@ -68,7 +68,7 @@ describe("phone Workbench presentation", () => {
     }
   });
 
-  it("uses the same Host, thread and read access in the mobile list, detail and tab switcher", async () => {
+  it("keeps read access and the selected thread across both Workbench views, phone and desktop", async () => {
     const client = createFixtureClient({ script: false, latencyMs: 0 });
     const store = createHostStore(client);
     const ui = uiStore.createUiStore(null);
@@ -123,8 +123,26 @@ describe("phone Workbench presentation", () => {
     );
     try {
       render(<Workbench store={store} platform={webPlatform()} storageKey={null} synthetic />);
-      const row = '.mob-tree-project[aria-label="Design · Studio"] .mob-agent-main';
-      await waitFor(() => expect(el(row)?.textContent).toContain("Review notes"));
+      const row = '[data-tab-key="team:binding:shared:one"] .mob-agent-main';
+      await waitFor(() => expect(el(`.mob-card-list ${row}`)?.textContent).toContain("Review notes"));
+      expect(el(row)?.textContent).toContain("Design · Studio · Documents");
+      expect(el(row)?.closest("[data-mobile-agent-id]")).toBeNull();
+      const count = () => Number(el('.mob-chip[aria-selected="true"] .num')?.textContent);
+      await waitFor(() => expect(el(linked)).toBeTruthy());
+      const total = count();
+      const previous = directory.store.getState();
+      act(() => directory.store.setState([], true));
+      await waitFor(() => expect(count()).toBe(total - 1));
+      act(() => directory.store.setState(previous, true));
+      await choose(/^工作树 按项目和工作树查找对话$/);
+      const project = '.mob-tree-project[aria-label="Design · Studio"]';
+      await waitFor(() => expect(el(`${project} ${row}`)).toBeTruthy());
+      expect(el(`${project} [data-act="new-in-worktree"]`)).toBeNull();
+      const heading = el(`${project} .mob-tree-label`)!;
+      fireEvent.click(heading);
+      expect(heading.getAttribute("aria-expanded")).toBe("false");
+      fireEvent.click(heading);
+      expect(heading.getAttribute("aria-expanded")).toBe("true");
       fireEvent.click(el(row)!);
       await waitFor(() => expect(el(".team-conv")?.textContent).toContain("Ready"));
       expect(el(".team-conv .composer")).toBeNull();
@@ -134,6 +152,33 @@ describe("phone Workbench presentation", () => {
       fireEvent.click(title);
       await waitFor(() => expect(el(".mob-tab-row.is-cur .mob-tab-title")?.textContent).toContain("Review notes"));
       expect(el(".mob-tab-row.is-cur .mob-tab-sub")?.textContent).toContain("只读 · Design · Studio · Documents");
+      fireEvent.keyDown(document, { key: "Escape" });
+      act(() => resize(1440, 900));
+      const workspace = '.sb-wb-tree .row.ws[data-node="team:binding:shared:"]';
+      const thread = '.sb-wb-tree .row.agent[data-node="team:binding:shared:one"]';
+      await waitFor(() => expect(el(workspace)).toBeTruthy());
+      expect(el(thread)?.getAttribute("aria-current")).toBe("true");
+      expect(el(workspace)?.closest(".sb-proj-group")?.querySelector(".sb-project-create")).toBeNull();
+      el(workspace)?.focus();
+      fireEvent.keyDown(el(workspace)!, { key: "ArrowDown" });
+      expect(document.activeElement).toBe(el(thread));
+      fireEvent.keyDown(el(thread)!, { key: "Enter" });
+      fireEvent.click(el(".sb-proj-head .wb-view-menu")!);
+      fireEvent.click(await screen.findByRole("menuitemradio", { name: /^对话 从最近的对话接着聊$/ }));
+      await waitFor(() => expect(el(thread)?.classList.contains("sb-thread")).toBe(true));
+      expect(el(workspace)).toBeNull();
+      expect(el(thread)?.getAttribute("aria-current")).toBe("true");
+      expect(el(".sb-create .act-primary")?.hasAttribute("disabled")).toBe(true);
+      fireEvent.contextMenu(el(thread)!, { button: 2, clientX: 180, clientY: 250 });
+      const menu = await screen.findByRole("menu");
+      expect(menu.textContent).toContain("在旁边的窗组打开");
+      expect(menu.textContent).not.toMatch(/归档|新建对话|删除/);
+      fireEvent.keyDown(document, { key: "Escape" });
+      act(() => ui.getState().set((s) => ({ filter: { ...s.filter, workbench: "unrelated" } })));
+      await waitFor(() => expect(el(thread)).toBeNull());
+      act(() => ui.getState().set((s) => ({ filter: { ...s.filter, workbench: "alex" } })));
+      await waitFor(() => expect(el(thread)?.textContent).toContain("Review notes"));
+      expect(store.getState().agents.some((agent) => agent.id.startsWith("team:"))).toBe(false);
     } finally {
       cleanup();
       create.mockRestore();

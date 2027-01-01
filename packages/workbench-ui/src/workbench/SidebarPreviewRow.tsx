@@ -3,8 +3,10 @@ import type { ReactNode } from "react";
 import { useHostStore, useHostTree } from "../host.tsx";
 import { useLocale, useT } from "../i18n.tsx";
 import { Icon, type IconName } from "../icons.tsx";
+import { useShell } from "../shell/context.ts";
 import { TreeRow, type TreeRowProps } from "../shell/TreeRow.tsx";
 import { HoverCardShell, useHoverCard } from "../ui/HoverCard.tsx";
+import type { MenuItem } from "../ui/overlays.tsx";
 import { modelDisplayName, modelEffortBadge } from "./ModelPicker.tsx";
 import { textExcerpt } from "./model/entries.ts";
 
@@ -57,10 +59,62 @@ export function useSidebarPreview(node: string, title: string, preview: () => Si
   return triggerProps;
 }
 
-export function SidebarPreviewRow({ preview, ...row }: TreeRowProps & { node: string; preview: () => SidebarPreview }) {
-  const triggerProps = useSidebarPreview(row.node, row.title, preview);
+interface MenuRowProps extends TreeRowProps {
+  menu?: () => MenuItem[];
+  menuLabel?: string;
+  touchMenu?: () => MenuItem[];
+}
+
+export function SidebarMenuRow({ menu, menuLabel, touchMenu, ...row }: MenuRowProps) {
+  const api = useShell();
+  if (!menu) return <TreeRow {...row} />;
+  const conversation = !!row.tabKey;
+  const label = menuLabel ?? api.t("common.more");
   return (
     <TreeRow
+      {...row}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        api.overlays.menu(e.currentTarget, menu(), { point: { x: e.clientX, y: e.clientY } });
+      }}
+      onLongPress={(point, anchor) =>
+        api.overlays.menu(
+          anchor,
+          (touchMenu ?? menu)(),
+          conversation
+            ? { point: { x: anchor.getBoundingClientRect().right, y: point.y }, side: "right", align: "center" }
+            : { point },
+        )
+      }
+      hov={
+        <>
+          {row.hov}
+          <button
+            type="button"
+            className="ibtn"
+            aria-label={label}
+            data-tip={conversation ? label : undefined}
+            aria-haspopup="menu"
+            onClick={(e) =>
+              api.overlays.menu(
+                e.currentTarget,
+                menu(),
+                conversation ? { side: "right", align: "center", toggle: true } : { align: "end" },
+              )
+            }
+          >
+            <Icon name="more" />
+          </button>
+        </>
+      }
+    />
+  );
+}
+
+export function SidebarPreviewRow({ preview, ...row }: MenuRowProps & { node: string; preview: () => SidebarPreview }) {
+  const triggerProps = useSidebarPreview(row.node, row.title, preview);
+  return (
+    <SidebarMenuRow
       {...row}
       onPointerEnter={(event) => {
         row.onPointerEnter?.(event);
@@ -74,6 +128,26 @@ export function SidebarPreviewRow({ preview, ...row }: TreeRowProps & { node: st
         row.onPointerDown?.(event);
         triggerProps.onPointerDown(event);
       }}
+    />
+  );
+}
+
+export function SidebarProjectRow({
+  id,
+  ...props
+}: Omit<MenuRowProps, "d"> & { node: string; preview: () => SidebarPreview }) {
+  return (
+    <SidebarPreviewRow
+      d={0}
+      cls="proj"
+      expandable
+      chevron
+      {...props}
+      id={
+        <span className="sb-ic-badge proj-badge" aria-hidden="true">
+          {id}
+        </span>
+      }
     />
   );
 }

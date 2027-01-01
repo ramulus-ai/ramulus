@@ -99,7 +99,14 @@ import {
 } from "./model/runtime-sessions.ts";
 import { displayTerminalTitle, type TerminalRuntime, useTerminalRuntime } from "./model/terminal.ts";
 import { WorkbenchSidebarBody, WorkbenchSidebarTop } from "./Sidebar.tsx";
-import { canStartThread, newTeamTab, teamDirectoryFor, teamTarget, useTeamSource } from "./teams/sessions.ts";
+import {
+  canStartThread,
+  newTeamTab,
+  teamDirectoryFor,
+  teamHostMenu,
+  teamTarget,
+  useTeamSource,
+} from "./teams/sessions.ts";
 
 function seedFor(host: HostState, ws: string | null): string[] {
   if (!ws) return [];
@@ -336,18 +343,7 @@ export function useWorkbenchTabInfo(key: string): TabInfo {
         ]
           .filter(Boolean)
           .join(" · "),
-        menu: (shell) => [
-          { label: t("team.title"), icon: "sliders", run: () => shell.openSettings("teams") },
-          ...(team && session
-            ? [
-                {
-                  label: t("team.disconnect"),
-                  icon: "x" as const,
-                  run: () => teamDirectoryFor(shell).disconnect(team.id),
-                },
-              ]
-            : []),
-        ],
+        menu: (shell) => teamHostMenu(shell, team),
         tip: [team?.team, team?.host.name, ws?.name, title].filter(Boolean).join(" · "),
       };
     }

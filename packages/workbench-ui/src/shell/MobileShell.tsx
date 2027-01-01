@@ -119,7 +119,7 @@ import { answerRequest } from "../workbench/answer.ts";
 import { MobileHostLabel } from "../workbench/HostChip.tsx";
 import { openWorkspaceIdentityDialog } from "../workbench/IdentityPickerDialog.tsx";
 import { agentKey, keyArg, keyType, termKey } from "../workbench/keys.ts";
-import { useAgentLabel } from "../workbench/labels.ts";
+import { attentionKey, stateKey, useAgentLabel } from "../workbench/labels.ts";
 import { NewAgentDraft } from "../workbench/lazy-surfaces.ts";
 import { sidebarAgentWorktrees, summarizeOwnedSessions } from "../workbench/model/agent-ownership.ts";
 import { localizePermissionOption, pendingApprovalText } from "../workbench/model/approval-guidance.ts";
@@ -131,7 +131,13 @@ import {
 } from "../workbench/model/runtime-sessions.ts";
 import { useWorktreeDiscovery } from "../workbench/model/worktree-telemetry.ts";
 import { isTeamConversation } from "../workbench/teams/keys.ts";
-import { useTeamTree } from "../workbench/teams/TeamTree.tsx";
+import {
+  type SharedConversation,
+  teamConversationMenu,
+  useTeamNavigation,
+  visibleTeamProjects,
+} from "../workbench/teams/navigation.ts";
+import { CreatorMark } from "../workbench/teams/TeamMarks.tsx";
 import { useAuthorizedSubmission } from "../workbench/use-draft-submission.ts";
 import { useSettledRecentTimestamps } from "../workbench/use-settled-recent.ts";
 import { useSidebarScroll } from "../workbench/use-sidebar-scroll.ts";
@@ -140,13 +146,13 @@ import { useCssZoom, useShell, useStageSplitCapability } from "./context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "./environment.ts";
 import { InspectorTitle, rtabOf } from "./InspectorTabs.tsx";
 import { keyboardVisible, useKeyboardValue } from "./keyboard.ts";
-import { MobileConversationRow } from "./MobileConversationRow.tsx";
+import { MobileConversationCard } from "./MobileConversationRow.tsx";
 import { MobileWorktrees } from "./MobileWorktrees.tsx";
 import { SubagentList } from "./SubagentList.tsx";
 import { parseTabKeyMention, useTouchDragLongPress } from "./touch-drag.ts";
 import type { DestDef, TabsDef } from "./types.ts";
 import { useUpdateAttention } from "./UpdateNotice.tsx";
-import { openKeyboardMenu, openPointerMenu, usePressMenu } from "./use-press-menu.ts";
+import { openPointerMenu, usePressMenu } from "./use-press-menu.ts";
 import { WorkbenchViewMenu } from "./WorkbenchViewMenu.tsx";
 import { useFullscreenAction } from "./window-actions.ts";
 
@@ -2309,33 +2315,12 @@ const MobileAgentCard = memo(function MobileAgentCard({
 }) {
   const api = useShell();
   const t = useT();
-  const locale = useLocale();
-  const cardRef = useRef<HTMLDivElement>(null);
   const hasRunningSub = subAgents.some((sub) => sub.state === "running" || sub.attention !== null);
   const [subsOpen, setSubsOpen] = useState(hasRunningSub);
   const currentSub = useUi((state) => (subAgents.length ? activeGroupKey(api.group(state, "workbench")) : null));
   const subAgentCount = subAgents.length;
   const hostStatus = wsSource?.enabled ? wsConn : "offline";
   const displayAgent = agentForList(agent);
-  const statusCls = agent.attention ? "att" : agent.state === "running" ? "run" : agent.state === "failed" ? "err" : "";
-
-  const openAgentMenu = (anchor: HTMLElement, point: { x: number; y: number }) =>
-    api.overlays.menu(anchor, agentMenuItems(api, agent, { surface: "hub" }), { point });
-  const longPress = useTouchDragLongPress({
-    dragToward: "right",
-    getDragPayload: () => ({
-      tabKey: agentKey(agent.id),
-      title: agent.title,
-      fromPaneId: null,
-      mention: parseTabKeyMention(agentKey(agent.id), api.host.getState()),
-      origin: "hub",
-    }),
-    onLongPress: ({ x, y }) => {
-      if (cardRef.current) openAgentMenu(cardRef.current, { x, y });
-    },
-    haptic: (cue) => triggerHaptic(api.platform, api.ui, cue),
-  });
-
   const archiveWhy = useHostTree((s) => archiveBlockReason(t, agent, s));
   const rightActions = useMemo<SwipeAction[]>(
     () => [
@@ -2367,146 +2352,98 @@ const MobileAgentCard = memo(function MobileAgentCard({
   );
 
   return (
-    <SwipeableRow
-      id={`mob-agent:${agent.id}`}
+    <MobileConversationCard
+      tabKey={agentKey(agent.id)}
+      conversation={displayAgent}
+      agentId={agent.id}
+      stateLabel={label.state(displayAgent)}
+      menu={() => agentMenuItems(api, agent, { surface: "hub" })}
       rightActions={rightActions}
-      onHaptic={(cue) => triggerHaptic(api.platform, api.ui, cue)}
+      hasChildren={subAgentCount > 0}
+      mark={<AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />}
+      retry={
+        hostName && wsSource && hostStatus !== "live" ? <MobileHostRetry source={wsSource} name={hostName} /> : null
+      }
+      meta={
+        <>
+          {ownedSessions && ownedSessions.length > 0
+            ? (() => {
+                const sum = summarizeOwnedSessions(ownedSessions);
+                const toneCls = sum.error ? " is-err" : sum.attention ? " is-att" : "";
+                return (
+                  <span className={`mob-agent-sess-badges${toneCls}`}>
+                    {sum.terminals > 0 ? (
+                      <span className="mob-agent-sess-badge num">
+                        <Icon name="term" cls="xs" />
+                        <span>{sum.terminals}</span>
+                      </span>
+                    ) : null}
+                    {sum.browsers > 0 ? (
+                      <span className="mob-agent-sess-badge num">
+                        <Icon name="globe" cls="xs" />
+                        <span>{sum.browsers}</span>
+                      </span>
+                    ) : null}
+                    {sum.computers > 0 ? (
+                      <span className="mob-agent-sess-badge num">
+                        <Icon name="monitor" cls="xs" />
+                        <span>{sum.computers}</span>
+                      </span>
+                    ) : null}
+                  </span>
+                );
+              })()
+            : null}
+          {hostName ? <MobileHostLabel name={hostName} status={hostStatus} /> : null}
+          {wsName ? (
+            <span className="mob-ws-cap ell">
+              {ws ? <WorkspaceAvatar workspace={ws} size="xs" /> : null}
+              <span className="ell">
+                {wsName}
+                {wsBranch ? ` · ${wsBranch}` : ""}
+              </span>
+            </span>
+          ) : null}
+        </>
+      }
     >
-      {/* biome-ignore lint/a11y/noStaticElementInteractions: long-press & context-menu wrapper around interactive card buttons */}
-      <div
-        ref={cardRef}
-        className={`mob-agent-card${subAgentCount > 0 ? " has-subs" : ""}`}
-        data-mobile-agent-id={agent.id}
-        data-state={displayAgent.state}
-        data-attention={agent.attention ? "true" : undefined}
-        data-touch-drag=""
-        data-pressing={longPress.pressing ? "true" : undefined}
-        data-drag-armed={longPress.dragArmed ? "true" : undefined}
-        onPointerDown={(e) => {
-          if (
-            (e.target as Element | null)?.closest(
-              ".mob-host-retry, .mob-agent-acts, .mob-agent-more, .mob-quick-approval, .mob-subagents-toggle, .mob-subagents-list",
-            )
-          ) {
-            return;
-          }
-          longPress.onPointerDown(e);
-        }}
-        onPointerMove={longPress.onPointerMove}
-        onPointerUp={longPress.onPointerUp}
-        onPointerCancel={longPress.onPointerCancel}
-        onContextMenu={(e) => openPointerMenu(e, openAgentMenu)}
-      >
-        <div className="mob-agent-card-head">
-          <MobileConversationRow
-            mark={
-              <AgentMark agent={displayAgent} label={label.mark(displayAgent)} stateLabel={label.state(displayAgent)} />
-            }
-            label={
-              <>
-                {agent.pinned ? <Icon name="pin" cls="xs" /> : null}
-                <span>{agent.title}</span>
-              </>
-            }
-            time={formatRelativeShort(agent.updatedAt, locale)}
-            onKeyDown={(e) => openKeyboardMenu(e, openAgentMenu)}
-            onPointerDown={(e) => {
-              if (!agent.archived && e.button === 0 && !e.ctrlKey && !api.host.getState().conversations[agent.id]) {
-                void api.host.loadConversation(agent.id, {
-                  silent: true,
-                  prefetch: true,
-                  intent: "commit",
-                });
-              }
-            }}
+      {agent.attention === "approval" && !agent.archived ? (
+        <MobileQuickApprovalBar agentId={agent.id} wsConn={wsConn} />
+      ) : agent.attention === "question" && !agent.archived ? (
+        <MobileQuickQuestionBar agentId={agent.id} wsConn={wsConn} />
+      ) : null}
+
+      {subAgentCount > 0 ? (
+        <div className="mob-subagents-wrap">
+          <button
+            type="button"
+            className="mob-subagents-toggle"
+            aria-expanded={subsOpen}
             onClick={() => {
-              if (!agent.archived && !api.host.getState().conversations[agent.id]?.hasNewer) {
-                void api.host.loadConversation(agent.id, { silent: true, reuseCurrent: true });
-              }
-              openListedTab(api, agentKey(agent.id));
+              triggerHaptic(api.platform, api.ui, "selection");
+              setSubsOpen((v) => !v);
             }}
           >
-            <span className={`mob-pill ${statusCls}`}>{label.state(displayAgent)}</span>
-            {ownedSessions && ownedSessions.length > 0
-              ? (() => {
-                  const sum = summarizeOwnedSessions(ownedSessions);
-                  const toneCls = sum.error ? " is-err" : sum.attention ? " is-att" : "";
-                  return (
-                    <span className={`mob-agent-sess-badges${toneCls}`}>
-                      {sum.terminals > 0 ? (
-                        <span className="mob-agent-sess-badge num">
-                          <Icon name="term" cls="xs" />
-                          <span>{sum.terminals}</span>
-                        </span>
-                      ) : null}
-                      {sum.browsers > 0 ? (
-                        <span className="mob-agent-sess-badge num">
-                          <Icon name="globe" cls="xs" />
-                          <span>{sum.browsers}</span>
-                        </span>
-                      ) : null}
-                      {sum.computers > 0 ? (
-                        <span className="mob-agent-sess-badge num">
-                          <Icon name="monitor" cls="xs" />
-                          <span>{sum.computers}</span>
-                        </span>
-                      ) : null}
-                    </span>
-                  );
-                })()
-              : null}
-            {hostName ? <MobileHostLabel name={hostName} status={hostStatus} /> : null}
-            {wsName ? (
-              <span className="mob-ws-cap ell">
-                {ws ? <WorkspaceAvatar workspace={ws} size="xs" /> : null}
-                <span className="ell">
-                  {wsName}
-                  {wsBranch ? ` · ${wsBranch}` : ""}
-                </span>
-              </span>
-            ) : null}
-          </MobileConversationRow>
-          {hostName && wsSource && hostStatus !== "live" ? <MobileHostRetry source={wsSource} name={hostName} /> : null}
+            <Icon name="child" cls="xs" />
+            <span>{t("mobile.subAgents", { n: subAgentCount })}</span>
+            {hasRunningSub ? <span className="orch-dot-pulse" aria-hidden="true" /> : null}
+            <span className="mob-subagents-sp" />
+            <Icon name="chev" cls={`xs mob-subagents-chv${subsOpen ? " open" : ""}`} />
+          </button>
+          <Collapsible open={subsOpen}>
+            <div className="mob-subagents-list">
+              <SubagentList
+                agents={subAgents}
+                keepVisible={(sub) => agentKey(sub.id) === currentSub}
+                renderAgent={(sub, _index, _hasNext, displayTitle) => (
+                  <MobileSubAgentRow key={sub.id} sub={sub} label={label} displayTitle={displayTitle} />
+                )}
+              />
+            </div>
+          </Collapsible>
         </div>
-
-        {agent.attention === "approval" && !agent.archived ? (
-          <MobileQuickApprovalBar agentId={agent.id} wsConn={wsConn} />
-        ) : agent.attention === "question" && !agent.archived ? (
-          <MobileQuickQuestionBar agentId={agent.id} wsConn={wsConn} />
-        ) : null}
-
-        {subAgentCount > 0 ? (
-          <div className="mob-subagents-wrap">
-            <button
-              type="button"
-              className="mob-subagents-toggle"
-              aria-expanded={subsOpen}
-              onClick={() => {
-                triggerHaptic(api.platform, api.ui, "selection");
-                setSubsOpen((v) => !v);
-              }}
-            >
-              <Icon name="child" cls="xs" />
-              <span>{t("mobile.subAgents", { n: subAgentCount })}</span>
-              {hasRunningSub ? <span className="orch-dot-pulse" aria-hidden="true" /> : null}
-              <span className="mob-subagents-sp" />
-              <Icon name="chev" cls={`xs mob-subagents-chv${subsOpen ? " open" : ""}`} />
-            </button>
-            <Collapsible open={subsOpen}>
-              <div className="mob-subagents-list">
-                <SubagentList
-                  agents={subAgents}
-                  keepVisible={(sub) => agentKey(sub.id) === currentSub}
-                  renderAgent={(sub, _index, _hasNext, displayTitle) => (
-                    <MobileSubAgentRow key={sub.id} sub={sub} label={label} displayTitle={displayTitle} />
-                  )}
-                />
-              </div>
-            </Collapsible>
-          </div>
-        ) : null}
-      </div>
-    </SwipeableRow>
+      ) : null}
+    </MobileConversationCard>
   );
 });
 
@@ -2805,8 +2742,13 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     return agents.filter((a) => allowedWs.has(displayWorktrees.get(a.id) ?? a.workspaceId));
   }, [agents, workspaces, mobileScopeAll, activeWsId, displayWorktrees]);
 
+  const team = useTeamNavigation("", mobileScopeAll);
+  const listRows = useMemo(
+    () => (team.conversations.length ? [...scopedAgents, ...team.conversations] : scopedAgents),
+    [scopedAgents, team],
+  );
   const { timestamps: recentTimestamps, flush: flushRecentSort } = useSettledRecentTimestamps(
-    scopedAgents,
+    listRows,
     sort === "recent" || sort === "attention",
   );
 
@@ -2846,22 +2788,32 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     return rootAgents.filter((a) => !nestedCrossIds.has(a.id));
   }, [assignments, mobileScopeAll, rootAgents]);
 
-  const { allCount, byStatus } = useMemo(() => {
-    const byStatus: Record<Exclude<StatusFilter, "all">, Agent[]> = { needs: [], progress: [], done: [] };
-    for (const agent of displayRootAgents) {
-      const filter = agentStatusFilter(agent);
-      if (filter) byStatus[filter].push(agent);
-    }
-    return { allCount: displayRootAgents.length, byStatus };
-  }, [displayRootAgents]);
-
-  const visible = status === "all" ? displayRootAgents : byStatus[status];
+  const projectsShown = useMemo(
+    () => visibleTeamProjects(team, status, sort, tree, recentTimestamps),
+    [team, status, sort, tree, recentTimestamps],
+  );
+  const { counts, visible, conversations } = useMemo(() => {
+    // A manual order is scoped to its personal project. Merging by creation
+    // time here would silently reorder those cards when a team connects.
+    const rows: (Agent | SharedConversation)[] = team.conversations.length
+      ? [...displayRootAgents, ...team.conversations]
+      : displayRootAgents;
+    if (team.conversations.length && !tree && sort !== "manual")
+      rows.sort((a, b) => compareAgents(a, b, sort, undefined, recentTimestamps));
+    const counts: Record<StatusFilter, number> = { all: rows.length, needs: 0, progress: 0, done: 0 };
+    const conversations = rows.filter((row) => {
+      const bucket = agentStatusFilter(row);
+      if (bucket) counts[bucket]++;
+      return status === "all" || bucket === status;
+    });
+    return { counts, conversations, visible: conversations.filter((row): row is Agent => !("source" in row)) };
+  }, [team, displayRootAgents, sort, recentTimestamps, status, tree]);
 
   const filters: { id: StatusFilter; label: string; count: number; att?: boolean }[] = [
-    { id: "all", label: t("wb.status.all"), count: allCount },
-    { id: "needs", label: t("wb.status.needs"), count: byStatus.needs.length, att: byStatus.needs.length > 0 },
-    { id: "progress", label: t("wb.status.progress"), count: byStatus.progress.length },
-    { id: "done", label: t("wb.status.done"), count: byStatus.done.length },
+    { id: "all", label: t("wb.status.all"), count: counts.all },
+    { id: "needs", label: t("wb.status.needs"), count: counts.needs, att: counts.needs > 0 },
+    { id: "progress", label: t("wb.status.progress"), count: counts.progress },
+    { id: "done", label: t("wb.status.done"), count: counts.done },
   ];
 
   const toggleGroup = (key: string) => {
@@ -2869,15 +2821,9 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     if (status === "all") api.ui.getState().set((s) => ({ open: toggle(s.open) }));
     else setFilteredOpen(toggle);
   };
-  const shared = useTeamTree({
-    mobile: true,
-    status,
-    query: "",
-    isOpen: (key) => (savedOpen ?? filteredOpen)[key] !== false,
-    onToggle: toggleGroup,
-  });
-  const teamRows = mobileScopeAll ? shared : null;
-  const isNoHostEmpty = !teamRows && conn.phase === "no_host" && rootAgents.length === 0;
+  const showTree = tree && mobileScopeAll && railWorkspaces.length > 0 && (status === "all" || visible.length > 0);
+  const hasGroups = showTree || projectsShown.length > 0;
+  const isNoHostEmpty = !projectsShown.length && conn.phase === "no_host" && rootAgents.length === 0;
   const isDemoActive = Boolean(api.platform.demoMode?.active);
   const showWelcomeBanner = !onboarded && !welcomeDismissed && !isNoHostEmpty && !isDemoActive;
   const showFab = !isNoHostEmpty && (workspaces.length > 0 || !conn.isDegraded);
@@ -3036,7 +2982,26 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
     }));
   };
 
-  const renderCard = (agent: Agent) => {
+  const renderCard = (agent: Agent | SharedConversation) => {
+    if ("source" in agent) {
+      const location = [agent.source.team, agent.source.host.name, agent.workspaceName].join(" · ");
+      const state = t(agent.attention ? attentionKey(agent.attention) : stateKey(agent.state));
+      return (
+        <MobileConversationCard
+          key={agent.id}
+          tabKey={agent.id}
+          conversation={agent}
+          mark={<CreatorMark row={agent} state={state} />}
+          stateLabel={state}
+          menu={() => teamConversationMenu(api, agent)}
+          meta={
+            <span className="mob-ws-cap ell">
+              <span className="ell">{tree ? t("team.by", { name: agent.author }) : location}</span>
+            </span>
+          }
+        />
+      );
+    }
     const displayWorktree = displayWorktrees.get(agent.id);
     const ws = wsById.get(displayWorktree ?? agent.workspaceId);
     const proj = ws ? projById.get(ws.projectId) : undefined;
@@ -3324,7 +3289,7 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                 </div>
               </div>
 
-              {visible.length > 0 && !showWelcomeBanner ? (
+              {conversations.length > 0 && !showWelcomeBanner ? (
                 <CoachHint
                   hintId="mobile.longPress"
                   text={t("hint.mobile.longPress")}
@@ -3365,24 +3330,23 @@ function MobileWorkbenchHub({ peeking = false }: { peeking?: boolean }) {
                   {showArchived ? <span className="mob-sort-dot" aria-hidden="true" /> : null}
                 </button>
               </div>
-              {teamRows}
-              {disclosures &&
-              mobileScopeAll &&
-              railWorkspaces.length > 0 &&
-              (status === "all" || visible.length > 0) ? (
+              {hasGroups ? (
                 <MobileWorktrees
-                  families={families}
+                  families={tree ? families : []}
+                  shared={projectsShown}
+                  flat={!tree}
                   agents={visible}
                   displayWorktrees={displayWorktrees}
                   filtering={status !== "all"}
-                  open={disclosures}
+                  open={savedOpen ?? filteredOpen}
                   onToggle={toggleGroup}
                   onCreate={startInWorkspace}
                   renderCard={renderCard}
                 />
-              ) : visible.length ? (
-                <div className="mob-card-list">{visible.map(renderCard)}</div>
-              ) : teamRows ? null : (
+              ) : null}
+              {(!disclosures || !mobileScopeAll) && conversations.length ? (
+                <div className="mob-card-list">{conversations.map(renderCard)}</div>
+              ) : hasGroups ? null : (
                 <EmptyState
                   surface="stage"
                   scene={status !== "all" ? "search" : "stage"}
