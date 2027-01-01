@@ -1999,7 +1999,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
     savedDraft: controls.empty && !materials.length ? p.savedDraft : undefined,
     builtinSkills: hardBlocked || !submission.live ? undefined : p.builtinSkills,
     ...pickers,
-    captureScreen: api.platform.desktop?.captureScreen ? (mode) => void snapScreen(mode) : undefined,
     insertHash:
       currentWsObj?.git && !currentWsObj.unavailable
         ? () => {
