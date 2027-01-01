@@ -24,6 +24,7 @@ import {
   type VirtualItem,
 } from "@tanstack/react-virtual";
 import {
+  type ComponentProps,
   createContext,
   Fragment,
   forwardRef,
@@ -299,6 +300,21 @@ export interface ThreadActions {
   knownFiles?: ReadonlySet<string> | null | undefined;
 }
 
+// A snapshot can supply attribution and commands, but cannot enable any
+// Host-backed message features or resolve Markdown against a personal workspace.
+export interface SnapshotActions {
+  threadId: string;
+  paneId?: string | undefined;
+  copy: ThreadActions["copy"];
+  more: (text: string) => MenuItem[];
+  user: (
+    turnId: string,
+  ) => Pick<ComponentProps<typeof UserMessage>, "byline" | "label" | "time" | "receipt" | "edit" | "withdraw">;
+  reply: (turnId: string) => { label: string; status: ReactNode; requests: ReactNode };
+}
+type ViewActions = ThreadActions | SnapshotActions;
+const threadIdOf = (actions: ViewActions) => ("threadId" in actions ? actions.threadId : actions.agent.id);
+
 interface ThreadEntryScrollOptions {
   instant?: boolean;
   align?: "start" | "center";
@@ -316,12 +332,12 @@ export interface ThreadViewHandle {
 export interface ThreadMeta {
   nativeTasks?: ThreadTasks | undefined;
   reconnecting?: boolean;
-  unresolvedTurnId: string | null;
-  checkingTurn: string | null;
-  restorableTurnId: string | null;
+  unresolvedTurnId?: string | null;
+  checkingTurn?: string | null;
+  restorableTurnId?: string | null;
   recoveredAuthTurns?: Set<string>;
-  requestErrors: Record<string, string>;
-  pendingRequests: Set<string>;
+  requestErrors?: Record<string, string>;
+  pendingRequests?: Set<string>;
   pendingApprovalCount?: number;
   hasPendingNativeFork?: boolean;
   forkingTurnId?: string | null;
@@ -692,7 +708,7 @@ function UserBubble({
   forkingTurn,
 }: {
   e: Extract<Entry, { k: "user" }>;
-  actions: UserBubbleActions;
+  actions: UserBubbleActions | SnapshotActions;
   fresh: boolean;
   canRestore: boolean;
   findState?: "active" | "match" | undefined;
@@ -701,11 +717,71 @@ function UserBubble({
   showBranch?: boolean | undefined;
   forkingTurn?: boolean | undefined;
 }) {
-  const api = useShell();
   const t = useT();
-  const mediaPreview = useMediaPreview();
+  if (e.turnOrigin === "auto_resume") return <ResumePrompt e={e} fresh={fresh} findState={findState} />;
+  const details =
+    "threadId" in actions
+      ? {
+          inert: true,
+          ...actions.user(e.item.turnId),
+          more: <MessageMoreButton side="user" items={() => actions.more(e.item.text)} />,
+        }
+      : {
+          workspaceId: actions.agent?.workspaceId,
+          workspacePath: actions.agent?.workspacePath,
+          workspaces: actions.workspaces,
+          knownFiles: actions.knownFiles,
+          onOpenFile: actions.openFile,
+          onOpenAgent: actions.openAgent,
+          onOpenWorkspace: actions.openWorkspace,
+          onLink: actions.onLink,
+          edit:
+            !e.optimistic && actions.editAndResend && e.item.text
+              ? {
+                  label: t("chat.editResend"),
+                  placeholder: t("chat.editResendPlaceholder"),
+                  cancelLabel: t("common.cancel"),
+                  submitLabel: t("chat.editResendSubmit"),
+                  onSubmit: async (text: string) => {
+                    await actions.editAndResend?.(e.item.turnId, text);
+                    return true;
+                  },
+                }
+              : undefined,
+          branch:
+            showBranch && branch && branch.total >= 2 ? (
+              <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
+            ) : null,
+          more: <PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />,
 
-  const threadEntries = useContext(ThreadEntriesContext);
+          children: e.item.attachments?.length ? <UserMaterials e={e} actions={actions} /> : null,
+        };
+  return (
+    <UserMessage
+      entryId={e.id}
+      turnId={e.optimistic ? undefined : e.item.turnId}
+      findState={findState}
+      fresh={!!(fresh && !e.optimistic && !e.reconciledKey)}
+      optimistic={!!e.optimistic}
+      forking={forkingTurn}
+      text={e.item.text}
+      mentions={e.item.mentions}
+      forceExpanded={revealMatch}
+      onCopy={actions.copy}
+      {...details}
+    />
+  );
+}
+function ResumePrompt({
+  e,
+  fresh,
+  findState,
+}: {
+  e: Extract<Entry, { k: "user" }>;
+  fresh: boolean;
+  findState: "match" | "active" | undefined;
+}) {
+  const t = useT();
   const [expanded = false, setExpanded] = useMessageFold("resume");
   const [capsuleBodyMounted, setCapsuleBodyMounted] = useState(false);
   if (expanded && !capsuleBodyMounted) setCapsuleBodyMounted(true);
@@ -714,6 +790,53 @@ function UserBubble({
     const timer = setTimeout(() => setCapsuleBodyMounted(false), 240);
     return () => clearTimeout(timer);
   }, [capsuleBodyMounted, expanded]);
+
+  return (
+    <div
+      className="m auto-resume-row"
+      data-turn-anchor={e.id}
+      data-msg-turn-id={e.item.turnId}
+      data-msg-entry-id={e.id}
+      data-msg-role="auto_resume"
+      data-find-entry={e.id}
+      data-find-hit={findState}
+      data-fresh={fresh ? "true" : undefined}
+    >
+      <div className="auto-resume-capsule" data-expanded={expanded ? "true" : undefined}>
+        <button
+          type="button"
+          className="auto-resume-capsule-head"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          <span className="auto-resume-capsule-ic" aria-hidden="true">
+            <Icon name="reload" cls="xs" />
+          </span>
+          <span className="auto-resume-capsule-title">{t("autoResume.capsule.title")}</span>
+          {e.autoResumeAttempt ? (
+            <span className="auto-resume-capsule-attempt num">
+              {t("autoResume.capsule.attempt", { n: e.autoResumeAttempt })}
+            </span>
+          ) : null}
+          <span className="auto-resume-capsule-toggle">
+            <span>{t(expanded ? "autoResume.capsule.hidePrompt" : "autoResume.capsule.showPrompt")}</span>
+            <Icon name="chev" cls="chv xs" />
+          </span>
+        </button>
+        <div className="auto-resume-capsule-collapse" data-open={expanded ? "true" : undefined}>
+          <div className="auto-resume-capsule-collapse-in" aria-hidden={!expanded}>
+            {capsuleBodyMounted ? <div className="auto-resume-capsule-body">{e.item.text}</div> : null}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+function UserMaterials({ e, actions }: { e: Extract<Entry, { k: "user" }>; actions: UserBubbleActions }) {
+  const api = useShell(),
+    t = useT();
+  const mediaPreview = useMediaPreview();
+  const threadEntries = useContext(ThreadEntriesContext);
   const [previewAttachment, setPreviewAttachment] = useState<AttachmentRef | null>(null);
   const attachments = e.item.attachments ?? [];
   const imageSources = useMemo(
@@ -739,90 +862,8 @@ function UserBubble({
     return index < 0 ? { sources: imageSources, index: clickedIndex } : { sources, index };
   };
 
-  if (e.turnOrigin === "auto_resume") {
-    return (
-      <div
-        className="m auto-resume-row"
-        data-turn-anchor={e.id}
-        data-msg-turn-id={e.item.turnId}
-        data-msg-entry-id={e.id}
-        data-msg-role="auto_resume"
-        data-find-entry={e.id}
-        data-find-hit={findState}
-        data-fresh={fresh ? "true" : undefined}
-      >
-        <div className="auto-resume-capsule" data-expanded={expanded ? "true" : undefined}>
-          <button
-            type="button"
-            className="auto-resume-capsule-head"
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
-          >
-            <span className="auto-resume-capsule-ic" aria-hidden="true">
-              <Icon name="reload" cls="xs" />
-            </span>
-            <span className="auto-resume-capsule-title">{t("autoResume.capsule.title")}</span>
-            {e.autoResumeAttempt ? (
-              <span className="auto-resume-capsule-attempt num">
-                {t("autoResume.capsule.attempt", { n: e.autoResumeAttempt })}
-              </span>
-            ) : null}
-            <span className="auto-resume-capsule-toggle">
-              <span>{t(expanded ? "autoResume.capsule.hidePrompt" : "autoResume.capsule.showPrompt")}</span>
-              <Icon name="chev" cls="chv xs" />
-            </span>
-          </button>
-          <div className="auto-resume-capsule-collapse" data-open={expanded ? "true" : undefined}>
-            <div className="auto-resume-capsule-collapse-in" aria-hidden={!expanded}>
-              {capsuleBodyMounted ? <div className="auto-resume-capsule-body">{e.item.text}</div> : null}
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   return (
-    <UserMessage
-      entryId={e.id}
-      turnId={e.optimistic ? undefined : e.item.turnId}
-      findState={findState}
-      fresh={!!(fresh && !e.optimistic && !e.reconciledKey)}
-      optimistic={!!e.optimistic}
-      forking={forkingTurn}
-      text={e.item.text}
-      mentions={e.item.mentions}
-      forceExpanded={revealMatch}
-      workspaceId={actions.agent?.workspaceId}
-      workspacePath={actions.agent?.workspacePath}
-      workspaces={actions.workspaces}
-      knownFiles={actions.knownFiles}
-      onOpenFile={actions.openFile}
-      onOpenAgent={actions.openAgent}
-      onOpenWorkspace={actions.openWorkspace}
-      onLink={actions.onLink}
-      onCopy={actions.copy}
-      edit={
-        !e.optimistic && actions.editAndResend && e.item.text
-          ? {
-              label: t("chat.editResend"),
-              placeholder: t("chat.editResendPlaceholder"),
-              cancelLabel: t("common.cancel"),
-              submitLabel: t("chat.editResendSubmit"),
-              onSubmit: async (text) => {
-                await actions.editAndResend?.(e.item.turnId, text);
-                return true;
-              },
-            }
-          : undefined
-      }
-      branch={
-        showBranch && branch && branch.total >= 2 ? (
-          <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} />
-        ) : null
-      }
-      more={<PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />}
-    >
+    <>
       {imageSources.length > 0 || materialChips.length > 0 ? (
         <div className="message-materials">
           {imageSources.length > 0 ? (
@@ -1032,7 +1073,7 @@ function UserBubble({
           onOpenFile={actions.openFile}
         />
       ) : null}
-    </UserMessage>
+    </>
   );
 }
 
@@ -3727,6 +3768,69 @@ function UnknownTurnCard({
   );
 }
 
+function Reply({
+  e,
+  fresh,
+  findState,
+  copy,
+  copyRich,
+  markdown,
+  followLines,
+  forkingTurn,
+  beforeFoot,
+  actions,
+  status,
+  label,
+  requests,
+}: Pick<ProseEntryProps, "e" | "fresh" | "findState" | "forkingTurn"> & {
+  copy: ThreadActions["copy"];
+  copyRich?: ThreadActions["copyRich"];
+  markdown: ComponentProps<typeof AssistantMessage>["markdown"];
+  followLines?: boolean | undefined;
+  beforeFoot?: ReactNode;
+  actions: ReactNode;
+  status: ReactNode;
+  label?: string;
+  requests?: ReactNode;
+}) {
+  const wasStreamingRef = useRef(e.item.streaming);
+  if (e.item.streaming) wasStreamingRef.current = true;
+  return (
+    <AssistantMessage
+      role={label ? "article" : undefined}
+      aria-label={label}
+      ref={followLines ? followReplyLines : undefined}
+      turnId={e.item.turnId}
+      entryId={e.id}
+      findState={findState}
+      text={e.item.text}
+      onCopy={copy}
+      markdown={markdown}
+      hasFoot={!!e.foot}
+      streaming={e.item.streaming}
+      data-stream-start={fresh && wasStreamingRef.current && !e.foot ? "true" : undefined}
+      data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
+      data-forking-turn={forkingTurn ? "true" : undefined}
+    >
+      {beforeFoot}
+      {e.foot ? (
+        <TurnFooter
+          latest={e.foot.latest}
+          fresh={fresh || (e.foot.latest && wasStreamingRef.current)}
+          text={e.item.text}
+          onCopy={copyRich ?? copy}
+          actions={actions}
+        >
+          {status}
+        </TurnFooter>
+      ) : (
+        status
+      )}
+      {requests}
+    </AssistantMessage>
+  );
+}
+
 type ProseEntryProps = {
   e: Extract<Entry, { k: "prose" }>;
   actions: ThreadActions;
@@ -3770,8 +3874,6 @@ const ProseEntryBody = memo(function ProseEntryBody({
   const api = useShell();
   const t = useT();
   const locale = useLocale();
-  const wasStreamingRef = useRef(e.item.streaming);
-  if (e.item.streaming) wasStreamingRef.current = true;
   const usage = !e.foot?.computerLive && e.foot?.usage;
   const goalDuration = completedGoal?.timeUsedSeconds ?? 0;
   const [localForking, setLocalForking] = useState(false);
@@ -3807,13 +3909,14 @@ const ProseEntryBody = memo(function ProseEntryBody({
   }, [api.host?.client, api.overlays, speechId, e.item.text, t]);
 
   return (
-    <AssistantMessage
-      ref={followLines ? followReplyLines : undefined}
-      turnId={e.item.turnId}
-      entryId={e.id}
+    <Reply
+      e={e}
+      fresh={fresh}
       findState={findState}
-      text={e.item.text}
-      onCopy={actions.copy}
+      copy={actions.copy}
+      copyRich={actions.copyRich}
+      followLines={followLines}
+      forkingTurn={forkingTurn}
       markdown={{
         renderVisualizations: true,
         animateInitial: fresh && e.item.streaming,
@@ -3829,114 +3932,106 @@ const ProseEntryBody = memo(function ProseEntryBody({
         onFillComposer: actions.fillComposer,
         onSendComposer: actions.sendComposer,
       }}
-      hasFoot={!!e.foot}
-      streaming={e.item.streaming}
-      data-stream-start={fresh && wasStreamingRef.current && !e.foot ? "true" : undefined}
-      data-fresh={fresh && !wasStreamingRef.current ? "true" : undefined}
-      data-forking-turn={forkingTurn ? "true" : undefined}
-    >
-      {!snapshot && !e.item.streaming && e.item.text.includes("composio.dev") ? (
-        <Suspense fallback={null}>
-          <LazyComposioConnectCards text={e.item.text} onContinue={actions.fillComposer} />
-        </Suspense>
-      ) : null}
-      {e.foot ? (
-        <TurnFooter
-          latest={e.foot.latest}
-          fresh={fresh || (e.foot.latest && wasStreamingRef.current)}
-          text={e.item.text}
-          onCopy={actions.copyRich ?? actions.copy}
-          actions={
-            <>
-              {ttsEnabled ? (
-                <button
-                  type="button"
-                  className={`ibtn tts-btn${speaking ? " is-speaking" : ""}`}
-                  aria-pressed={speaking}
-                  aria-busy={speechLoading || undefined}
-                  data-tip={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
-                  aria-label={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
-                  onClick={toggleReadAloud}
-                >
-                  {speechLoading ? <span className="spin" /> : <Icon name={speaking ? "stop" : "volume"} cls="sm" />}
-                </button>
-              ) : null}
-              {actions.forkFromTurn ? (
-                <button
-                  type="button"
-                  className="ibtn"
-                  data-tip={
-                    actions.forkSubtitleForTurn
-                      ? actions.forkSubtitleForTurn(e.item.turnId)
-                      : t("flow.forkConversation")
-                  }
-                  aria-label={t("flow.forkConversation")}
-                  disabled={forking}
-                  aria-busy={forking || undefined}
-                  onClick={() => {
-                    if (forking) return;
-                    setLocalForking(true);
-                    void Promise.resolve(actions.forkFromTurn?.(e.item.turnId)).finally(() => setLocalForking(false));
-                  }}
-                >
-                  {forking ? <span className="spin" /> : <Icon name="branch" cls="sm" />}
-                </button>
-              ) : null}
-              <PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />
-              {checkpoint && checkpoint.files.length > 0 && actions.revertCheckpoint ? (
-                checkpoint.revertedAt ? (
-                  <span className="pill sm quiet">{t("checkpoint.reverted")}</span>
-                ) : (
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    disabled={reverting}
-                    aria-busy={reverting || undefined}
-                    onClick={() => {
-                      if (reverting) return;
-                      setReverting(true);
-                      void Promise.resolve(actions.revertCheckpoint?.(checkpoint)).finally(() => setReverting(false));
-                    }}
-                  >
-                    <Icon name="reset" cls="xs" />
-                    {t("checkpoint.undoTurn", { count: checkpoint.files.length })}
-                  </button>
-                )
-              ) : null}
-            </>
-          }
-        >
-          {completedGoal ? (
+      beforeFoot={
+        !snapshot && !e.item.streaming && e.item.text.includes("composio.dev") ? (
+          <Suspense fallback={null}>
+            <LazyComposioConnectCards text={e.item.text} onContinue={actions.fillComposer} />
+          </Suspense>
+        ) : null
+      }
+      actions={
+        <>
+          {ttsEnabled ? (
             <button
               type="button"
-              className="goal-achieved-receipt"
-              aria-label={
-                goalDuration > 0
-                  ? t("goal.achievedIn", { duration: formatGoalDuration(goalDuration, locale) })
-                  : undefined
-              }
-              disabled={!actions.openGoalEditor}
-              onClick={() => actions.openGoalEditor?.()}
+              className={`ibtn tts-btn${speaking ? " is-speaking" : ""}`}
+              aria-pressed={speaking}
+              aria-busy={speechLoading || undefined}
+              data-tip={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+              aria-label={t(speechLoading ? "chat.ttsLoading" : speaking ? "chat.stopReading" : "chat.readAloud")}
+              onClick={toggleReadAloud}
             >
-              <Icon name="check" cls="xs" />
-              <span>{t("goal.achieved")}</span>
-              {goalDuration > 0 ? <span className="num">{formatCompactDuration(goalDuration)}</span> : null}
+              {speechLoading ? <span className="spin" /> : <Icon name={speaking ? "stop" : "volume"} cls="sm" />}
             </button>
           ) : null}
-          {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
-          {usage ? (
-            <span className="turn-usage-line">
-              {usageLabels(t, usage, locale).map((label) => (
-                <span key={label}>{label}</span>
-              ))}
-            </span>
+          {actions.forkFromTurn ? (
+            <button
+              type="button"
+              className="ibtn"
+              data-tip={
+                actions.forkSubtitleForTurn ? actions.forkSubtitleForTurn(e.item.turnId) : t("flow.forkConversation")
+              }
+              aria-label={t("flow.forkConversation")}
+              disabled={forking}
+              aria-busy={forking || undefined}
+              onClick={() => {
+                if (forking) return;
+                setLocalForking(true);
+                void Promise.resolve(actions.forkFromTurn?.(e.item.turnId)).finally(() => setLocalForking(false));
+              }}
+            >
+              {forking ? <span className="spin" /> : <Icon name="branch" cls="sm" />}
+            </button>
           ) : null}
-          {!e.foot.suppressStatus ? (
-            <TurnStatus status={e.foot.status} message={e.foot.message} interruptionKind={e.foot.interruptionKind} />
+          <PersonalMessageMenu entry={e} actions={actions} canRestore={canRestore} />
+          {checkpoint && checkpoint.files.length > 0 && actions.revertCheckpoint ? (
+            checkpoint.revertedAt ? (
+              <span className="pill sm quiet">{t("checkpoint.reverted")}</span>
+            ) : (
+              <button
+                type="button"
+                className="btn sm ghost"
+                disabled={reverting}
+                aria-busy={reverting || undefined}
+                onClick={() => {
+                  if (reverting) return;
+                  setReverting(true);
+                  void Promise.resolve(actions.revertCheckpoint?.(checkpoint)).finally(() => setReverting(false));
+                }}
+              >
+                <Icon name="reset" cls="xs" />
+                {t("checkpoint.undoTurn", { count: checkpoint.files.length })}
+              </button>
+            )
           ) : null}
-        </TurnFooter>
-      ) : null}
-    </AssistantMessage>
+        </>
+      }
+      status={
+        e.foot ? (
+          <>
+            {" "}
+            {completedGoal ? (
+              <button
+                type="button"
+                className="goal-achieved-receipt"
+                aria-label={
+                  goalDuration > 0
+                    ? t("goal.achievedIn", { duration: formatGoalDuration(goalDuration, locale) })
+                    : undefined
+                }
+                disabled={!actions.openGoalEditor}
+                onClick={() => actions.openGoalEditor?.()}
+              >
+                <Icon name="check" cls="xs" />
+                <span>{t("goal.achieved")}</span>
+                {goalDuration > 0 ? <span className="num">{formatCompactDuration(goalDuration)}</span> : null}
+              </button>
+            ) : null}
+            {branch && branch.total >= 2 ? <BranchSwitcher branch={branch} onSwitch={actions.switchBranch} /> : null}
+            {usage ? (
+              <span className="turn-usage-line">
+                {usageLabels(t, usage, locale).map((label) => (
+                  <span key={label}>{label}</span>
+                ))}
+              </span>
+            ) : null}
+            {!e.foot.suppressStatus ? (
+              <TurnStatus status={e.foot.status} message={e.foot.message} interruptionKind={e.foot.interruptionKind} />
+            ) : null}
+          </>
+        ) : null
+      }
+    />
   );
 });
 
@@ -3981,7 +4076,7 @@ function TurnStatus({
 
 interface EntryViewProps {
   e: Entry;
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   fresh: boolean;
   canRestore: boolean;
@@ -4023,21 +4118,37 @@ const EntryView = memo(
     completedGoal,
   }: EntryViewProps) {
     const t = useT();
+    if (e.k === "user") {
+      return (
+        <UserBubble
+          e={e}
+          actions={actions}
+          fresh={fresh}
+          canRestore={canRestore}
+          findState={findState}
+          revealMatch={findAutoExpandKey !== null}
+          branch={branch}
+          showBranch={showBranchOnUser}
+          forkingTurn={forkingTurn}
+        />
+      );
+    }
+    if ("threadId" in actions) {
+      if (e.k !== "prose") return null;
+      return (
+        <Reply
+          e={e}
+          fresh={fresh}
+          findState={findState}
+          copy={actions.copy}
+          markdown="inert"
+          followLines={e.item.streaming}
+          {...actions.reply(e.item.turnId)}
+          actions={<MessageMoreButton side="assistant" items={() => actions.more(e.item.text)} />}
+        />
+      );
+    }
     switch (e.k) {
-      case "user":
-        return (
-          <UserBubble
-            e={e}
-            actions={actions}
-            fresh={fresh}
-            canRestore={canRestore}
-            findState={findState}
-            revealMatch={findAutoExpandKey !== null}
-            branch={branch}
-            showBranch={showBranchOnUser}
-            forkingTurn={forkingTurn}
-          />
-        );
       case "prose":
         return (
           <ProseEntry
@@ -4218,7 +4329,7 @@ const EntryView = memo(
             turn={e.turn}
             actions={actions}
             checking={checking}
-            anyChecking={meta.checkingTurn !== null}
+            anyChecking={meta.checkingTurn != null}
             unresolvedRun={unresolvedRun}
             fresh={fresh}
           />
@@ -4248,7 +4359,7 @@ const EntryView = memo(
       prev.meta.checkpointsByTurn?.get(next.e.item.turnId) === next.meta.checkpointsByTurn?.get(next.e.item.turnId)) &&
     (next.e.k !== "approval" || prev.meta.pendingApprovalCount === next.meta.pendingApprovalCount) &&
     (next.e.k !== "live" || prev.meta.reconnecting === next.meta.reconnecting) &&
-    (next.e.k !== "unknownTurn" || (prev.meta.checkingTurn !== null) === (next.meta.checkingTurn !== null)) &&
+    (next.e.k !== "unknownTurn" || (prev.meta.checkingTurn != null) === (next.meta.checkingTurn != null)) &&
     sameEntry(prev.e, next.e) &&
     sameTaskStatus(next.e, prev.meta.nativeTasks, next.meta.nativeTasks),
 );
@@ -4296,8 +4407,8 @@ function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): bo
     if (goalForEntry(entry, previous) !== goalForEntry(entry, next)) return false;
   }
   if (entry.k === "approval") {
-    if (previous.requestErrors[entry.item.requestId] !== next.requestErrors[entry.item.requestId]) return false;
-    if (previous.pendingRequests.has(entry.item.requestId) !== next.pendingRequests.has(entry.item.requestId))
+    if (previous.requestErrors?.[entry.item.requestId] !== next.requestErrors?.[entry.item.requestId]) return false;
+    if (previous.pendingRequests?.has(entry.item.requestId) !== next.pendingRequests?.has(entry.item.requestId))
       return false;
     if (previous.pendingApprovalCount !== next.pendingApprovalCount) return false;
   }
@@ -4305,7 +4416,7 @@ function sameEntryMeta(entry: Entry, previous: ThreadMeta, next: ThreadMeta): bo
   if (entry.k === "unknownTurn") {
     if ((previous.unresolvedTurnId === entry.turn.id) !== (next.unresolvedTurnId === entry.turn.id)) return false;
     if ((previous.checkingTurn === entry.turn.id) !== (next.checkingTurn === entry.turn.id)) return false;
-    if ((previous.checkingTurn !== null) !== (next.checkingTurn !== null)) return false;
+    if ((previous.checkingTurn != null) !== (next.checkingTurn != null)) return false;
   }
   if (!sameTaskStatus(entry, previous.nativeTasks, next.nativeTasks)) return false;
   return true;
@@ -4319,7 +4430,7 @@ function sameThreadUnitMeta(unit: ThreadUnit, previous: ThreadMeta, next: Thread
 
 function renderEntry(
   e: Entry,
-  actions: ThreadActions,
+  actions: ViewActions,
   meta: ThreadMeta,
   freshIds: Set<string>,
   turnsWithProseFoot: ReadonlySet<string>,
@@ -4330,8 +4441,8 @@ function renderEntry(
   const checking = e.k === "unknownTurn" && meta.checkingTurn === e.turn.id;
   const unresolvedRun = e.k === "unknownTurn" && meta.unresolvedTurnId === e.turn.id;
   const authRecovered = e.k === "fail" && Boolean(meta.recoveredAuthTurns?.has(e.item.turnId));
-  const reqErr = e.k === "approval" ? meta.requestErrors[e.item.requestId] : undefined;
-  const reqBusy = e.k === "approval" ? meta.pendingRequests.has(e.item.requestId) : false;
+  const reqErr = e.k === "approval" ? meta.requestErrors?.[e.item.requestId] : undefined;
+  const reqBusy = e.k === "approval" ? !!meta.pendingRequests?.has(e.item.requestId) : false;
   const hasPendingNativeFork = e.k === "forkMarker" ? Boolean(meta.hasPendingNativeFork) : false;
   const forkingTurn =
     (e.k === "prose" || (e.k === "user" && !e.optimistic)) &&
@@ -4647,7 +4758,7 @@ function unitIsPrepended(unit: ThreadUnit, prependedIds?: ReadonlySet<string>): 
 
 function renderThreadUnit(
   unit: ThreadUnit,
-  actions: ThreadActions,
+  actions: ViewActions,
   meta: ThreadMeta,
   freshIds: Set<string>,
   turnsWithProseFoot: ReadonlySet<string>,
@@ -4665,7 +4776,7 @@ function renderThreadUnit(
     );
   }
   const content = renderEntry(unit.entry, actions, meta, freshIds, turnsWithProseFoot);
-  if (unit.entry.k === "user" || unit.entry.k === "prose") {
+  if (!("threadId" in actions) && (unit.entry.k === "user" || unit.entry.k === "prose")) {
     return (
       <MessageFoldContext.Provider key={unit.key} value={`thread:${actions.agent.id}:message:${unit.entry.id}`}>
         {content}
@@ -4677,7 +4788,7 @@ function renderThreadUnit(
 
 type ThreadUnitContentProps = {
   unit: ThreadUnit;
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   freshIds: Set<string>;
   turnsWithProseFoot: ReadonlySet<string>;
@@ -4724,7 +4835,7 @@ const VirtualizedThreadUnits = forwardRef<
   {
     units: ThreadUnit[];
     scrollRef: RefObject<HTMLDivElement | null>;
-    actions: ThreadActions;
+    actions: ViewActions;
     meta: ThreadMeta;
     freshIds: Set<string>;
     prependedIds?: ReadonlySet<string> | undefined;
@@ -4758,8 +4869,9 @@ const VirtualizedThreadUnits = forwardRef<
   const [scrollMargin, setScrollMargin] = useState(0);
   const lastWindow = useRef<VirtualThreadWindow | null>(null);
   const refineRafRef = useRef<number | null>(null);
-  const agentIdRef = useRef(actions.agent.id);
-  agentIdRef.current = actions.agent.id;
+  const agentId = threadIdOf(actions);
+  const agentIdRef = useRef(agentId);
+  agentIdRef.current = agentId;
   const paneId = actions.paneId;
 
   useEffect(() => {
@@ -4951,7 +5063,7 @@ const VirtualizedThreadUnits = forwardRef<
     pendingTail.current = null;
   }, []);
   // biome-ignore lint/correctness/useExhaustiveDependencies: queued measurements belong to one visible conversation.
-  useLayoutEffect(() => cancelTail, [cancelTail, tabHidden, actions.agent.id]);
+  useLayoutEffect(() => cancelTail, [cancelTail, tabHidden, agentId]);
   const measureRowElement = useCallback(
     (
       el: Element,
@@ -5056,23 +5168,15 @@ const VirtualizedThreadUnits = forwardRef<
   useLayoutEffect(() => {
     const scroller = mountedScrollEl ?? scrollRef.current;
     if (!scroller || tabHidden || !initialPinned || units.length === 0) return;
-    if (tailSeededAgentRef.current === actions.agent.id) return;
-    tailSeededAgentRef.current = actions.agent.id;
+    if (tailSeededAgentRef.current === agentId) return;
+    tailSeededAgentRef.current = agentId;
     if (scroller.scrollTop > 0) return;
     const target = computeEstimatedTailOffset();
     if (target > 0) {
       markThreadScrollWrite(scroller);
       scroller.scrollTop = target;
     }
-  }, [
-    actions.agent.id,
-    computeEstimatedTailOffset,
-    initialPinned,
-    mountedScrollEl,
-    scrollRef,
-    tabHidden,
-    units.length,
-  ]);
+  }, [agentId, computeEstimatedTailOffset, initialPinned, mountedScrollEl, scrollRef, tabHidden, units.length]);
 
   const computeInitialOffset = useCallback(() => {
     const el = mountedScrollEl ?? scrollRef.current;
@@ -5374,7 +5478,7 @@ export const ThreadSnapshotTurn = memo(function ThreadSnapshotTurn({
   meta,
 }: {
   entries: Entry[];
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   hostScopeId?: string | undefined;
 }) {
@@ -5394,7 +5498,7 @@ export const ThreadSnapshotTurn = memo(function ThreadSnapshotTurn({
 
 export interface ThreadViewProps {
   entries: Entry[];
-  actions: ThreadActions;
+  actions: ViewActions;
   meta: ThreadMeta;
   freshIds: Set<string>;
   prependedIds?: ReadonlySet<string> | undefined;
@@ -5538,7 +5642,7 @@ export const ThreadView = memo(
     }, [entries]);
     const turnsWithProseFoot = threadFootState.footTurns;
     const hasProse = threadFootState.proseCount > 0;
-    const agentId = actions.agent.id;
+    const agentId = threadIdOf(actions);
     const virtualHandleRef = useRef<ThreadViewHandle | null>(null);
     const nonVirtualRafRef = useRef<number | null>(null);
 
@@ -5627,8 +5731,8 @@ export const ThreadView = memo(
 
     return (
       <ThreadEntriesContext.Provider value={threadEntries}>
-        <VoiceConfigPrimer hasProse={hasProse} />
-        {scrollRef && (
+        {!("threadId" in actions) && <VoiceConfigPrimer hasProse={hasProse} />}
+        {scrollRef && !("threadId" in actions) && (
           <CompletedWorkMotion
             scroller={scrollRef}
             agentId={agentId}

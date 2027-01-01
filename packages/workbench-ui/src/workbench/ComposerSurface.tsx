@@ -1,10 +1,8 @@
 import {
   type ComponentPropsWithoutRef,
-  type Dispatch,
   type PropsWithChildren,
   type ReactNode,
   type RefObject,
-  type SetStateAction,
   useCallback,
   useEffect,
   useRef,
@@ -12,39 +10,32 @@ import {
 } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { useShell, useTabHidden } from "../shell/context.ts";
+import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { resolveShortcutEvent, type ShortcutId } from "../state/shortcuts.ts";
-import { useOptionalUi, useShortcutChord } from "../state/ui-store.ts";
+import { useOptionalUi, useShortcutChord, useUi } from "../state/ui-store.ts";
 import { ChristmasTrim } from "./ChristmasTrim.tsx";
+import { type AttachMenuAction, openComposerAttachMenu } from "./ComposerAttachMenu.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import { handleComposerSendKey } from "./composer-keys.ts";
 import { type ComposerEditorHandle, type ComposerEditorProps, LazyComposerEditor } from "./LazyComposerEditor.tsx";
 import { useCompactComposer, useFoldedDraftCaretLock } from "./use-compact-composer.ts";
 
-export function useComposerMode() {
+export function useComposerSurface({
+  fold,
+  editorRef,
+  getText,
+}: {
+  fold: boolean;
+  editorRef: RefObject<ComposerEditorHandle | null>;
+  getText: () => string;
+}) {
   const [editorExpanded, setEditorExpanded] = useState(false);
   const [previewMode, setPreviewMode] = useState(false);
   useEffect(() => {
     if (!editorExpanded && previewMode) setPreviewMode(false);
   }, [editorExpanded, previewMode]);
 
-  return { editorExpanded, previewMode, setPreviewMode, setEditorExpanded };
-}
-
-export function useComposerSurface({
-  fold,
-  editorRef,
-  editorExpanded,
-  setEditorExpanded,
-  getText,
-}: {
-  fold: boolean;
-  editorRef: RefObject<ComposerEditorHandle | null>;
-  editorExpanded: boolean;
-  setEditorExpanded: Dispatch<SetStateAction<boolean>>;
-  getText: () => string;
-}) {
   const hidden = useTabHidden(),
     api = useShell(),
     env = useDeviceEnvironment();
@@ -85,7 +76,7 @@ export function useComposerSurface({
     captureExpandMotion();
     triggerHaptic(api.platform, api.ui, "selection");
     setEditorExpanded((v) => !v);
-  }, [api.platform, api.ui, captureExpandMotion, setEditorExpanded]);
+  }, [api.platform, api.ui, captureExpandMotion]);
 
   const enterKeyHint: "enter" | "send" = isVirtualKb || sendKey === "mod-enter" ? "enter" : "send";
   return {
@@ -93,6 +84,8 @@ export function useComposerSurface({
     compact,
     expanded,
     editorExpanded,
+    previewMode,
+    setPreviewMode,
     editorRef,
     recall,
     compactExpandStateRef,
@@ -118,7 +111,27 @@ export function ComposerDock({ target, children }: PropsWithChildren<{ target: s
   );
 }
 
+type InputOptions = Omit<ComponentPropsWithoutRef<typeof ComposerInput>, "surface" | "value"> &
+  ({ value: string } | { prefixLength: number });
+
+// Only the personal editor subscribes to the persistent draft store. A
+// controlled draft never falls back to that store, even when it is empty.
+function DraftEditor({
+  target,
+  prefixLength,
+  ...props
+}: Omit<ComponentPropsWithoutRef<typeof ComposerInput>, "value"> & { target: string; prefixLength: number }) {
+  const value = useUi((s) => (s.drafts[target] ?? "").slice(prefixLength));
+  return <ComposerInput {...props} value={value} />;
+}
+
 export function ComposerSurface({
+  above,
+  beforeInput,
+  input,
+  afterInput,
+  toolbar,
+  canExpand,
   surface,
   target,
   blocked: hardBlocked = false,
@@ -136,6 +149,15 @@ export function ComposerSurface({
   ...drag
 }: PropsWithChildren<
   {
+    above?: ReactNode;
+    beforeInput?: ReactNode;
+    afterInput?: ReactNode;
+    input: InputOptions;
+    toolbar: Omit<ComponentPropsWithoutRef<typeof ComposerToolbar>, "mobile"> & {
+      before?: ReactNode;
+      insert?: AttachMenuAction[];
+    };
+    canExpand: boolean;
     surface: Surface;
     target: string;
     blocked?: boolean;
@@ -152,69 +174,131 @@ export function ComposerSurface({
   } & Pick<ComponentPropsWithoutRef<"div">, "onDragEnter" | "onDragOver" | "onDragLeave" | "onDrop">
 >) {
   const api = useShell();
+  const t = useT();
+  const mobile = useFormTier() === "mobile";
+  const { before, insert, ...bar } = toolbar;
+  const expand = <ComposerExpandButton surface={surface} available={canExpand} />;
   const { box, compact, expanded, editorExpanded, editorRef, compactExpandStateRef, foldedCaretLock } = surface;
   const visuallyCompact = compact && foldable && !hasReference && !banner && !materials;
   compactExpandStateRef.current = { visuallyCompact, restingCapsule: visuallyCompact && !expanded && !hardBlocked };
   return (
-    /* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus and Escape keyboard exit */
-    <div
-      ref={box}
-      className={`composer${hardBlocked ? " disabled" : ""}${dragging ? " is-drag" : ""}${editorExpanded ? " is-tall" : ""}`}
-      data-target={target}
-      data-armed-command={command}
-      data-goal-mode={goal ? "true" : undefined}
-      data-start={start ? "label" : undefined}
-      data-compact={compact && foldable ? "auto" : "off"}
-      data-expanded={compact && (expanded || hasReference) ? "true" : undefined}
-      data-voice-phase={voicePhase}
-      data-has-draft={hasText ? "true" : undefined}
-      data-has-materials={materials ? "true" : undefined}
-      data-has-blocked={banner ? "true" : undefined}
-      style={{ position: "relative" }}
-      {...drag}
-      onPointerDown={(e) => {
-        foldedCaretLock.armFromPointer(e.target);
-      }}
-      onPointerCancel={() => {
-        foldedCaretLock.cancelPointer();
-      }}
-      onMouseDown={(e) => {
-        if (compactExpandStateRef.current.restingCapsule) {
+    <ComposerDock target={target}>
+      {above}
+      {/* biome-ignore lint/a11y/noStaticElementInteractions: dropzone, resting-capsule tap focus and Escape keyboard exit */}
+      <div
+        ref={box}
+        className={`composer${hardBlocked ? " disabled" : ""}${dragging ? " is-drag" : ""}${editorExpanded ? " is-tall" : ""}`}
+        data-target={target}
+        data-armed-command={command}
+        data-goal-mode={goal ? "true" : undefined}
+        data-start={start ? "label" : undefined}
+        data-compact={compact && foldable ? "auto" : "off"}
+        data-expanded={compact && (expanded || hasReference) ? "true" : undefined}
+        data-voice-phase={voicePhase}
+        data-has-draft={hasText ? "true" : undefined}
+        data-has-materials={materials ? "true" : undefined}
+        data-has-blocked={banner ? "true" : undefined}
+        style={{ position: "relative" }}
+        {...drag}
+        onPointerDown={(e) => {
           foldedCaretLock.armFromPointer(e.target);
-        }
-      }}
-      onClick={(e) => {
-        if (hardBlocked) return;
-        if (foldedCaretLock.consumeClick(e.target)) return;
-        if (!compact || expanded) return;
-        const target = e.target as Element | null;
-        if (target?.closest('button, a, input, [role="button"], .composer-editor')) return;
-        editorRef.current?.focus();
-      }}
-      onKeyDown={(e) => {
-        if (
-          !compact ||
-          e.key !== "Escape" ||
-          e.defaultPrevented ||
-          e.nativeEvent.isComposing ||
-          e.keyCode === 229 ||
-          api.overlays.hasOverlay()
-        )
-          return;
-        const active = document.activeElement;
-        if (!(active instanceof HTMLElement) || !e.currentTarget.contains(active)) return;
-        e.preventDefault();
-        e.stopPropagation();
-        active.blur();
-      }}
-    >
-      {compact ? <span className="composer-surface" aria-hidden="true" /> : null}
-      {children}
-    </div>
+        }}
+        onPointerCancel={() => {
+          foldedCaretLock.cancelPointer();
+        }}
+        onMouseDown={(e) => {
+          if (compactExpandStateRef.current.restingCapsule) {
+            foldedCaretLock.armFromPointer(e.target);
+          }
+        }}
+        onClick={(e) => {
+          if (hardBlocked) return;
+          if (foldedCaretLock.consumeClick(e.target)) return;
+          if (!compact || expanded) return;
+          const target = e.target as Element | null;
+          if (target?.closest('button, a, input, [role="button"], .composer-editor')) return;
+          editorRef.current?.focus();
+        }}
+        onKeyDown={(e) => {
+          if (
+            !compact ||
+            e.key !== "Escape" ||
+            e.defaultPrevented ||
+            e.nativeEvent.isComposing ||
+            e.keyCode === 229 ||
+            api.overlays.hasOverlay()
+          )
+            return;
+          const active = document.activeElement;
+          if (!(active instanceof HTMLElement) || !e.currentTarget.contains(active)) return;
+          e.preventDefault();
+          e.stopPropagation();
+          active.blur();
+        }}
+      >
+        {compact ? <span className="composer-surface" aria-hidden="true" /> : null}
+        {beforeInput}
+        {"value" in input ? (
+          <ComposerInput {...input} surface={surface} />
+        ) : (
+          <DraftEditor {...input} target={target} surface={surface} />
+        )}
+        {afterInput}
+        {before}
+        <ComposerToolbar
+          {...bar}
+          mobile={mobile}
+          leading={
+            bar.leading ?? (
+              <ComposerAddButton
+                tip={t("composer.attach.label")}
+                openMenu={(anchor) =>
+                  openComposerAttachMenu(api.overlays, anchor, {
+                    attachments: [],
+                    insert: [
+                      {
+                        id: "expand",
+                        label: t(editorExpanded ? "composer.collapse" : "composer.expand"),
+                        icon: editorExpanded ? "down" : "up",
+                        run: surface.toggleEditorExpanded,
+                        kbd: surface.isVirtualKb ? undefined : surface.expandKbd,
+                      },
+                      {
+                        id: "code",
+                        label: t("composer.fmtFence"),
+                        icon: "code",
+                        disabled: hardBlocked || input.previewMode,
+                        run: () => editorRef.current?.format("fence"),
+                      },
+                      ...(insert ?? []),
+                    ],
+                  })
+                }
+              />
+            )
+          }
+          controls={
+            <>
+              {bar.controls}
+              {expand}
+            </>
+          }
+          mobileControls={
+            bar.mobileControls && (
+              <>
+                {bar.mobileControls}
+                {expand}
+              </>
+            )
+          }
+        />
+        {children}
+      </div>
+    </ComposerDock>
   );
 }
 
-export function ComposerExpandButton({ surface, available }: { surface: Surface; available: boolean }) {
+function ComposerExpandButton({ surface, available }: { surface: Surface; available: boolean }) {
   const { editorExpanded, isVirtualKb, toggleEditorExpanded, expandKbd } = surface;
   const t = useT();
   return editorExpanded || available ? (
@@ -232,7 +316,7 @@ export function ComposerExpandButton({ surface, available }: { surface: Surface;
   ) : null;
 }
 
-export function ComposerToolbar({
+function ComposerToolbar({
   mobile,
   hidden,
   leading,
@@ -305,7 +389,7 @@ export function ComposerAddButton({
 
 // The caller owns the draft store and session capabilities. Keep the editor
 // mounted while previewing so undo history and selection survive mode changes.
-export function ComposerInput({
+function ComposerInput({
   surface,
   previewMode,
   setPreviewMode,

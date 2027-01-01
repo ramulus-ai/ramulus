@@ -1,14 +1,33 @@
+import type { ConversationState } from "@ramulus/client";
 import type { ComponentProps, KeyboardEvent, MouseEventHandler, PropsWithChildren, ReactNode } from "react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type ContextType, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { useShell, useTabHidden } from "../shell/context.ts";
-import { resolveShortcutEvent } from "../state/shortcuts.ts";
+import { WorkspaceFileLookupContext } from "../model/workspace-files.ts";
+import { useFormTier, useShell, useTabHidden } from "../shell/context.ts";
+import { primaryChord, resolveShortcutEvent } from "../state/shortcuts.ts";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
 import { JumpToLatest } from "./JumpToLatest.tsx";
+import { type Entry, entryKey } from "./model/entries.ts";
+import {
+  type SnapshotActions,
+  type ThreadActions,
+  type ThreadMeta,
+  ThreadView,
+  type ThreadViewHandle,
+} from "./Thread.tsx";
 import { ThreadSelectionBar } from "./ThreadSelectionBar.tsx";
+import { TurnNavigator } from "./TurnNavigator.tsx";
+import { copyMessage, messageMenuItems, threadMenuTarget } from "./thread-menu.ts";
 import { prefersReducedMotion } from "./use-smooth-stream.ts";
-import { type ThreadScrollController, threadReadingInset, threadScrollScale } from "./use-thread-scroll.ts";
+import {
+  type ThreadScrollController,
+  threadReadingInset,
+  threadScrollScale,
+  useThreadArrivals,
+  useThreadScroll,
+  useUnseenReplies,
+} from "./use-thread-scroll.ts";
 
 export function useThreadFind() {
   const [findOpen, setFindOpen] = useState(false);
@@ -159,8 +178,80 @@ function ThreadFindBar({
   );
 }
 
+export function useThreadReader(options: Parameters<typeof useThreadScroll>[0]) {
+  const threadRef = useRef<ThreadViewHandle>(null);
+  const scroll = useThreadScroll({
+    ...options,
+    offsetForAnchor: (anchor) => threadRef.current?.offsetForAnchor(anchor),
+  });
+  return { scroll, threadRef };
+}
+
+export function useThreadRows(
+  agentId: string,
+  threadConv: ConversationState | undefined,
+  entries: Entry[],
+  scroll: ThreadScrollController,
+  messages: readonly Entry[] = entries,
+) {
+  const { readingEntryId, pinned } = scroll;
+  const threadReady = threadConv?.status === "ready";
+  const readingTail = pinned && threadReady && !threadConv?.hasNewer;
+  const lastEntryIds = useRef<string[]>([]);
+  const entryIds = useMemo(() => {
+    const ids = lastEntryIds.current;
+    if (ids.length === messages.length && messages.every((e, i) => entryKey(e) === ids[i])) return ids;
+    lastEntryIds.current = messages.map(entryKey);
+    return lastEntryIds.current;
+  }, [messages]);
+  const readingTurn = useMemo(() => {
+    if (!threadConv || threadConv.status !== "ready") return undefined;
+    if (readingTail) return threadConv.turns.at(-1);
+    if (!readingEntryId) return undefined;
+    const item = threadConv.items.find((item) => item.id === readingEntryId);
+    const entry = !item && entries.find((entry) => entry.id === readingEntryId);
+    const turnId =
+      item?.turnId ||
+      (entry &&
+        ("turnId" in entry
+          ? entry.turnId
+          : "turn" in entry
+            ? entry.turn.id
+            : "items" in entry
+              ? entry.items[0]?.turnId
+              : undefined));
+    return turnId ? threadConv.turns.find((turn) => turn.id === turnId) : undefined;
+  }, [entries, readingEntryId, readingTail, threadConv]);
+  const { freshIds, prependedIds } = useThreadArrivals(agentId, threadReady, entryIds, Boolean(threadConv?.cached));
+  const replyIds = useMemo(() => messages.flatMap((e) => (e.k === "prose" ? [e.id] : [])), [messages]);
+  const unseenReplies = useUnseenReplies(
+    agentId,
+    replyIds,
+    freshIds,
+    !pinned && threadReady && !threadConv?.cached && !threadConv?.hasNewer,
+  );
+
+  return { entries, readingTurn, readingTail, freshIds, prependedIds, unseenReplies, conversation: threadConv };
+}
+
 type ThreadStageProps = PropsWithChildren<{
   scroll: ThreadScrollController;
+  rows: ReturnType<typeof useThreadRows>;
+  threadRef: RefObject<ThreadViewHandle | null>;
+  actions: ThreadActions | Omit<SnapshotActions, "more" | "copy"> | null | undefined;
+  meta: ThreadMeta;
+  afterThread?: ReactNode;
+  fileLookup?: ContextType<typeof WorkspaceFileLookupContext>;
+  navigation?: {
+    scope: string;
+    agentId: string;
+    conversation: ConversationState;
+    target?: number | undefined;
+    hidden: boolean;
+    live: boolean;
+    onJump: (index: number) => void;
+  } | null;
+
   search: SearchProps;
   onNavigate?: () => void;
   onSelectionChange?: (selected: boolean) => void;
@@ -176,7 +267,7 @@ type ThreadStageProps = PropsWithChildren<{
   notice?: ReactNode;
   above?: ReactNode;
   overlays?: ReactNode;
-  jump: ComponentProps<typeof JumpToLatest>;
+  jump: Pick<ComponentProps<typeof JumpToLatest>, "visible" | "attention" | "onJump">;
   jumpKey?: string;
   selection?: Omit<ComponentProps<typeof ThreadSelectionBar>, "containerRef" | "scrollRef" | "surface"> | undefined;
   dock: ReactNode;
@@ -186,6 +277,13 @@ type ThreadStageProps = PropsWithChildren<{
 // transcript and the available actions depend on the source of the thread.
 export function ThreadStage({
   scroll,
+  rows,
+  threadRef,
+  actions,
+  meta,
+  afterThread,
+  fileLookup,
+  navigation,
   search,
   onNavigate,
   onSelectionChange,
@@ -209,6 +307,50 @@ export function ThreadStage({
 }: ThreadStageProps) {
   const api = useShell();
   const { findOpen, openFind } = search.find;
+  const tier = useFormTier();
+  const { entries, readingTurn, readingTail, freshIds, prependedIds, conversation } = rows;
+  const menuItems = (text: string, row?: HTMLElement | null) => {
+    const items = text
+      ? messageMenuItems(
+          api,
+          row,
+          text,
+          selection ? (text) => selection.onAddToChat({ text }) : undefined,
+          selection?.disabled,
+        )
+      : [];
+    items.push({
+      label: api.t("chat.find"),
+      icon: "search",
+      kbd: primaryChord("conversation-find", api.ui.getState().prefs.shortcuts),
+      run: openFind,
+    });
+    return items;
+  };
+  const onMessageMenu: MouseEventHandler<HTMLDivElement> = (event) => {
+    const target = threadMenuTarget(event, conversation?.items);
+    if (target)
+      api.overlays.menu(event.currentTarget, menuItems(target.msgText, target.msgEl), { point: target.point });
+  };
+  const nav =
+    navigation ??
+    (actions && "threadId" in actions && conversation
+      ? {
+          scope: actions.threadId,
+          conversation,
+          live: false,
+          hidden: false,
+          target: undefined,
+          onJump: (index: number) => {
+            const turn = conversation.turns[index - 1];
+            const item = turn && conversation.items.find((item) => item.turnId === turn.id);
+            if (!item) return;
+            scroll.detachForNavigation();
+            threadRef.current?.scrollToEntry(item.id, { align: "start" });
+          },
+        }
+      : null);
+
   const closeFind = search.onClose ?? search.find.closeFind;
   const { stageRef, scrollRef, colRef, setTextSelection } = scroll;
   const hidden = useTabHidden();
@@ -288,7 +430,7 @@ export function ThreadStage({
       className={className ? `conv ${className}` : "conv"}
       data-executing={executing}
       onKeyDown={onThreadKeyDown}
-      onContextMenu={onContextMenu}
+      onContextMenu={onContextMenu ?? onMessageMenu}
     >
       <div
         className="scroll-stage"
@@ -315,10 +457,48 @@ export function ThreadStage({
             data-empty-conv={empty ? "true" : undefined}
           >
             {children}
+            {actions && (
+              <WorkspaceFileLookupContext.Provider value={fileLookup ?? null}>
+                <ThreadView
+                  ref={threadRef}
+                  entries={entries}
+                  actions={
+                    "threadId" in actions
+                      ? { ...actions, copy: (text) => copyMessage(api, text), more: menuItems }
+                      : actions
+                  }
+                  meta={meta}
+                  freshIds={freshIds}
+                  prependedIds={prependedIds}
+                  initialPinned={scroll.pinned}
+                  pinned={scroll.pinned}
+                  hasMore={!!conversation?.hasMore}
+                  hasNewer={!!conversation?.hasNewer}
+                  revealTail={reveal}
+                  scrollRef={scrollRef}
+                />
+              </WorkspaceFileLookupContext.Provider>
+            )}
+            {afterThread}
           </div>
         </div>
+        {nav && (
+          <TurnNavigator
+            key={nav.scope}
+            scope={nav.scope}
+            agentId={"agentId" in nav ? nav.agentId : undefined}
+            conversation={nav.conversation}
+            live={nav.live}
+            entries={entries}
+            onJump={nav.onJump}
+            hidden={tier !== "wide" || hidden || findOpen || nav.hidden}
+            viewportRef={scrollRef}
+            reading={nav.target ?? readingTurn?.index}
+            scrollingEntry={nav.target == null && !readingTail ? scroll.scrollingEntry : undefined}
+          />
+        )}
         {overlays}
-        <JumpToLatest key={jumpKey} {...jump} />
+        <JumpToLatest key={jumpKey} executing={executing} unseen={rows.unseenReplies} {...jump} />
         {selection && (
           <ThreadSelectionBar containerRef={stageRef} scrollRef={scrollRef} surface="conversation" {...selection} />
         )}

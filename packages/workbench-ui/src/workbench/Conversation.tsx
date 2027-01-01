@@ -24,7 +24,6 @@ import {
   agentArchiveHasActiveWork,
   automaticApprovalOption,
   normalizeBuiltinSkillsPolicy,
-  parseHistoryQuery,
   pendingFollowUps,
   permissionModeAvailable,
   unscopeIdentifier,
@@ -40,7 +39,7 @@ import { agentCopyItems } from "../model/entity-copy.ts";
 import { notifyPermissionChange } from "../model/host-permission-settings.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
-import { useWorkspaceFiles, WorkspaceFileLookupContext, workspaceReferencePaths } from "../model/workspace-files.ts";
+import { useWorkspaceFiles, workspaceReferencePaths } from "../model/workspace-files.ts";
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
@@ -87,7 +86,6 @@ import { canEnableFullAutopilot, enableFullAutopilot } from "./full-autopilot.ts
 import { HostChip, useWorkspaceHostSource } from "./HostChip.tsx";
 
 import { agentKey, diffKey, goalKey, graphKey, wtDiffKey } from "./keys.ts";
-import { noteLabel } from "./labels.ts";
 import { appendQuote } from "./message-draft.ts";
 import {
   type AccountSendDetails,
@@ -119,8 +117,6 @@ import {
   clearFirstPrompt,
   collapseCompletedWork,
   type Entry,
-  entryKey,
-  formatToolInput,
   type OptimisticSend,
   pendingFirstPrompt,
   pendingQuestions,
@@ -139,36 +135,19 @@ import {
   type ThreadActions,
   type ThreadAgentIdentity,
   type ThreadMeta,
-  ThreadView,
-  type ThreadViewHandle,
   type TurnBranchInfo,
   useReadingWork,
 } from "./Thread.tsx";
 import { ThreadLoading, ThreadPanePending } from "./ThreadLoading.tsx";
 import { attachQuoteToTarget, buildQuoteSnippetMaterial, type ThreadSelectionQuote } from "./ThreadSelectionBar.tsx";
-import { ThreadStage, useThreadFind } from "./ThreadStage.tsx";
-import { TurnNavigator } from "./TurnNavigator.tsx";
+import { ThreadStage, useThreadFind, useThreadReader, useThreadRows } from "./ThreadStage.tsx";
 import { originalInput, TurnRecord } from "./TurnRecord.tsx";
-import {
-  escapeFindAttr,
-  findScrollArea,
-  firstFindRange,
-  scrollToFindMatch,
-  useThreadHighlights,
-} from "./thread-find.ts";
-import { messageMenuItems, threadMenuTarget } from "./thread-menu.ts";
+import { copyMessage, messageMenuItems, threadMenuTarget } from "./thread-menu.ts";
 import { canNestedScrollConsumeY } from "./thread-touch.ts";
 import { useAuthorizedSubmission } from "./use-draft-submission.ts";
 import { useObserveAgent } from "./use-observed-agents.ts";
-
-import {
-  type ThreadReadingAnchor,
-  threadReadingInset,
-  threadScrollScale,
-  useThreadArrivals,
-  useThreadScroll,
-  useUnseenReplies,
-} from "./use-thread-scroll.ts";
+import { threadReadingInset, threadScrollScale } from "./use-thread-scroll.ts";
+import { entryHasItemId, type FindHit, useThreadSearch } from "./use-thread-search.ts";
 import { useTurnCheckpoints } from "./use-turn-checkpoints.ts";
 
 interface AcceptedHandoff extends OptimisticSend {
@@ -207,19 +186,6 @@ function computeAutoLoadEdgePx(clientHeight: number, maxTop: number): number {
   return Math.min(viewportEdge, Math.max(48, Math.round(maxTop * 0.45)));
 }
 
-interface FindHit {
-  entryId: string;
-  turnIndex: number | null;
-}
-
-function entryHasItemId(entry: Entry, itemId: string): boolean {
-  if (entry.id === itemId) return true;
-  if (entry.k === "process") return entry.steps.some((step) => step.id === itemId);
-  if (entry.k === "delegation") return entry.items.some((it) => it.id === itemId);
-  if (entry.k === "subagent") return entry.items.some((it) => it.id === itemId);
-  return false;
-}
-
 function resolveEntryIdForTurn(entries: readonly Entry[], items: readonly Item[], turnId: string): string | null {
   const turnItems = items.filter((it) => it.turnId === turnId && it.kind !== "follow_up");
   const preferred =
@@ -231,223 +197,6 @@ function resolveEntryIdForTurn(entries: readonly Entry[], items: readonly Item[]
     if (entries.some((e) => entryHasItemId(e, it.id))) return it.id;
   }
   return null;
-}
-
-function matchesNeedle(text: string, lowNeedle: string): boolean {
-  return text.length > 0 && text.toLowerCase().includes(lowNeedle);
-}
-
-// Cache match bits for immutable items during one active query. Never retain tool
-// output copies or turn positions: a new window can move a match without editing it.
-function createLocalMatcher(query: string) {
-  const q = query.trim().toLowerCase();
-  const matches = new WeakMap<object, boolean>();
-  function test(item: object, value: () => string) {
-    const previous = matches.get(item);
-    if (previous !== undefined) return previous;
-    const hit = matchesNeedle(value(), q);
-    matches.set(item, hit);
-    return hit;
-  }
-  return { q, test };
-}
-
-function collectLocalFindHits(
-  entries: readonly Entry[],
-  matcher: ReturnType<typeof createLocalMatcher>,
-  scope: ConversationSearchScope,
-  turnIndexById: ReadonlyMap<string, number>,
-  t: ReturnType<typeof useT>,
-  out: FindHit[] = [],
-): FindHit[] {
-  const { q, test } = matcher;
-  if (!q) return out;
-  const allowMsg = scope === "all" || scope === "messages";
-  const allowTools = scope === "all" || scope === "tools";
-  const allowErr = scope === "all" || scope === "errors";
-  const allowThink = scope === "all" || scope === "reasoning";
-
-  const matchToolItem = (it: ItemOf<"tool_call">) => {
-    if (!allowTools && !(allowErr && it.status === "failed")) return;
-    if (
-      test(it, () => {
-        const parts: string[] = [it.title, it.output];
-        const formattedIn = formatToolInput(it.input);
-        if (formattedIn) parts.push(formattedIn);
-        for (const loc of it.locations) parts.push(loc.path);
-        for (const nested of it.nestedCalls ?? []) {
-          parts.push(nested.name);
-          if (nested.summary) parts.push(nested.summary);
-          if (nested.error) parts.push(nested.error);
-        }
-        for (const d of it.diffs) {
-          parts.push(d.path);
-          if (d.patch) parts.push(d.patch);
-          if (d.oldText) parts.push(d.oldText);
-          if (d.newText) parts.push(d.newText);
-        }
-        return parts.join("\n");
-      })
-    ) {
-      out.push({ entryId: it.id, turnIndex: turnIndexById.get(it.turnId) ?? null });
-    }
-  };
-
-  for (const e of entries) {
-    switch (e.k) {
-      case "user": {
-        if (!allowMsg) break;
-        if (
-          test(e.item, () =>
-            [
-              e.item.text,
-              ...e.item.mentions.map((m) => `${m.label} ${m.ref}`),
-              ...(e.item.attachments ?? []).map((a) => `${a.name} ${a.sourcePath ?? ""}`),
-            ].join("\n"),
-          )
-        ) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "prose": {
-        if (allowMsg && test(e.item, () => e.item.text)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "carriedContext": {
-        if (!allowMsg) break;
-        const b = e.item.bundle;
-        if (
-          test(
-            e.item,
-            () => `${b.sourceTitle}\n${b.modifiedFiles.join(" ")}\n${b.referencedFiles.join(" ")}\n${b.markdown}`,
-          )
-        ) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "think": {
-        if (allowThink && test(e.item, () => e.item.text)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "tool": {
-        matchToolItem(e.item);
-        break;
-      }
-      case "process": {
-        for (const step of e.steps) {
-          if (step.k === "prose" || step.k === "note") {
-            if (allowMsg && test(step.item, () => step.item.text)) {
-              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
-            }
-          } else if (step.k === "think") {
-            if (allowThink && test(step.item, () => step.item.text)) {
-              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
-            }
-          } else if (step.k === "plan") {
-            if (allowMsg && matchesNeedle(step.item.entries.map((row) => row.text).join("\n"), q)) {
-              out.push({ entryId: step.id, turnIndex: turnIndexById.get(step.item.turnId) ?? null });
-            }
-          } else {
-            matchToolItem(step.item);
-          }
-        }
-        break;
-      }
-      case "fail": {
-        if (allowErr && matchesNeedle(`${e.item.code}\n${e.item.message}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "note": {
-        if (allowMsg && matchesNeedle(noteLabel(t, e.item), q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "plan": {
-        if (allowMsg && matchesNeedle(e.item.entries.map((row) => row.text).join("\n"), q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "approval": {
-        if (allowTools && matchesNeedle(`${e.item.title}\n${e.item.detail ?? ""}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "question": {
-        if (!allowMsg) break;
-        const answers = e.item.answers ? Object.values(e.item.answers).flat().join("\n") : "";
-        const prompts = e.item.questions.map((row) => row.prompt).join("\n");
-        if (matchesNeedle(`${prompts}\n${answers}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "agentReport": {
-        const isErr = e.item.status === "failed" || e.item.status === "blocked";
-        if (!allowMsg && !(allowErr && isErr)) break;
-        const hay = [
-          e.item.summary,
-          e.item.nextAction ?? "",
-          ...e.item.findings.map((f) => `${f.title}\n${f.detail}`),
-          ...e.item.artifacts.map((a) => `${a.label} ${a.ref}`),
-        ].join("\n");
-        if (matchesNeedle(hay, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "delegation": {
-        for (const it of e.items) {
-          if (!allowMsg && !(allowErr && it.status === "failed")) continue;
-          const hay = [it.title, it.executor, it.profile ?? "", it.branch ?? "", it.hostName ?? ""].join("\n");
-          if (matchesNeedle(hay, q)) {
-            out.push({ entryId: it.id, turnIndex: turnIndexById.get(it.turnId) ?? null });
-          }
-        }
-        break;
-      }
-      case "crossQuestion": {
-        if (allowMsg && matchesNeedle(`${e.item.question}\n${e.item.reply ?? ""}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "worktreeOp": {
-        if (!allowTools && !(allowErr && e.item.status === "failed")) break;
-        const hay = [e.item.branch ?? "", e.item.targetPath, e.item.message ?? "", ...e.item.conflictedFiles].join(
-          "\n",
-        );
-        if (matchesNeedle(hay, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "computerActivity": {
-        if (allowTools && matchesNeedle(`${e.item.targetLabel}\n${e.item.appName ?? ""}\n${e.item.lastAction}`, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.item.turnId) ?? null });
-        }
-        break;
-      }
-      case "subagent": {
-        const hay = e.items.map((it) => `${it.title}\n${it.role ?? ""}\n${it.summary ?? ""}`).join("\n");
-        if (allowMsg && matchesNeedle(hay, q)) {
-          out.push({ entryId: e.id, turnIndex: turnIndexById.get(e.items[0]?.turnId ?? "") ?? null });
-        }
-        break;
-      }
-    }
-  }
-  return out;
 }
 
 function linkedDestination(api: ReturnType<typeof useShell>) {
@@ -530,17 +279,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const [approvingGateId, setApprovingGateId] = useState<string | null>(null);
   const agentExists = agent !== undefined;
   const find = useThreadFind();
-  const {
-    findOpen,
-    setFindOpen,
-    trimmedFindQuery,
-    setFindQuery,
-    findIdx,
-    setFindIdx,
-    findStepNonce,
-    openFind,
-    closeFind: resetFind,
-  } = find;
+  const { findOpen, setFindOpen, trimmedFindQuery, setFindQuery, setFindIdx, openFind, closeFind: resetFind } = find;
   const hidden = useTabHidden();
   const windowForeground = useWindowForeground();
   const overlayCovered = useUi((s) => s.settings !== null || s.onboarding);
@@ -710,7 +449,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const returningLatest = latestRequest?.agentId === agentId;
   const openingLatest = returningLatest && latestRequest.intent === "open" && !!threadConv?.hasNewer;
   const [latestError, setLatestError] = useState<string | null>(null);
-  const threadRef = useRef<ThreadViewHandle>(null);
+
   const olderBarRef = useRef<HTMLDivElement>(null);
   const olderButtonRef = useRef<HTMLButtonElement>(null);
   const loadingOlderRef = useRef(false);
@@ -721,8 +460,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const lastAutoNewerAtRef = useRef(0);
   const aroundReqRef = useRef<{ turn: number; controller: AbortController } | null>(null);
   const [jumpRead, setJumpRead] = useState<{ turn: number; error: string | null } | null>(null);
-  const lastFindTargetRef = useRef<string | null>(null);
-  const findNavCompletedRef = useRef(false);
   const activeFork = usePendingForks((s) => s.items.find((f) => f.sourceAgentId === agentId) ?? null);
   const forkingRef = useRef(false);
   const continuingRef = useRef(false);
@@ -770,8 +507,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     loadingNewerRef.current = false;
     aroundReqRef.current = null;
     setJumpRead(null);
-    lastFindTargetRef.current = null;
-    findNavCompletedRef.current = false;
     lastInFlightRef.current = null;
     return () => aroundReqRef.current?.controller.abort();
   }, [agentId, resetFind]);
@@ -1416,7 +1151,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
   const threadReady = threadConv?.status === "ready";
   const showReconnect = useDelayedPending(!convReady && connection === "reconnecting");
 
-  const scroll = useThreadScroll({
+  const { scroll, threadRef } = useThreadReader({
     agentId,
     paneId,
     ready: !openingLatest && (threadReady || activeOptimistic !== null),
@@ -1424,47 +1159,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     windowTurns: threadConv?.turns,
     onReaderIntent: transientJumpEntryId && !findOpen ? () => setTransientJumpEntryId(null) : undefined,
     pendingSend: hasNewTurnOptimistic,
-    offsetForAnchor: (anchor: ThreadReadingAnchor) => threadRef.current?.offsetForAnchor(anchor),
   });
 
-  const {
-    scrollRef,
-    pinned,
-    showJump,
-    readingEntryId,
-    scrollingEntry,
-    pinToLatest,
-    jumpToLatest,
-    detachForNavigation,
-    beginPrependAnchor,
-  } = scroll;
+  const { scrollRef, pinned, showJump, pinToLatest, jumpToLatest, detachForNavigation, beginPrependAnchor } = scroll;
   const readingTail = pinned && threadReady && !threadConv?.hasNewer;
   const entries = useReadingWork(agentId, timeline, projected, readingTail, scrollRef);
-  const lastEntryIds = useRef<string[]>([]);
-  const entryIds = useMemo(() => {
-    const ids = lastEntryIds.current;
-    if (ids.length === entries.length && entries.every((e, i) => entryKey(e) === ids[i])) return ids;
-    lastEntryIds.current = entries.map(entryKey);
-    return lastEntryIds.current;
-  }, [entries]);
-  const readingTurn = useMemo(() => {
-    if (!threadConv || threadConv.status !== "ready") return undefined;
-    if (readingTail) return threadConv.turns.at(-1);
-    if (!readingEntryId) return undefined;
-    const item = threadConv.items.find((item) => item.id === readingEntryId);
-    const entry = !item && entries.find((entry) => entry.id === readingEntryId);
-    const turnId =
-      item?.turnId ||
-      (entry &&
-        ("turnId" in entry
-          ? entry.turnId
-          : "turn" in entry
-            ? entry.turn.id
-            : "items" in entry
-              ? entry.items[0]?.turnId
-              : undefined));
-    return turnId ? threadConv.turns.find((turn) => turn.id === turnId) : undefined;
-  }, [entries, readingEntryId, readingTail, threadConv]);
+  const rows = useThreadRows(agentId, threadConv, entries, scroll);
+  const { readingTurn } = rows;
   const readTurnId = readingTurn?.id;
   const readTurnIndex = readingTurn?.index;
   const onSelectionChange = useCallback(
@@ -1572,15 +1273,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     }, 320);
     return () => clearTimeout(timer);
   }, [activeOptId, agentId, hidden, threadConv?.status]);
-
-  const { freshIds, prependedIds } = useThreadArrivals(agentId, threadReady, entryIds, Boolean(threadConv?.cached));
-  const replyIds = useMemo(() => entries.flatMap((e) => (e.k === "prose" ? [e.id] : [])), [entries]);
-  const unseenReplies = useUnseenReplies(
-    agentId,
-    replyIds,
-    freshIds,
-    !pinned && threadReady && !threadConv?.cached && !threadConv?.hasNewer,
-  );
 
   const stop = useCallback(async () => {
     const r = await runCommand(api.host, "agent.stop", { agentId });
@@ -1901,17 +1593,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     setRemoteFind(null);
     setFindSearching(false);
     setRemoteFindFailed(false);
-    lastFindTargetRef.current = null;
-    findNavCompletedRef.current = false;
   }, [cancelWindowJump, resetFind]);
-
-  const turnIndexById = useMemo(() => {
-    const map = new Map<string, number>();
-    if (threadConv?.turns) {
-      for (const turn of threadConv.turns) map.set(turn.id, turn.index);
-    }
-    return map;
-  }, [threadConv?.turns]);
 
   const hasConversationWindow = Boolean(threadConv?.hasMore || threadConv?.hasNewer);
   const canRemoteSearch = typeof api.host.client.searchConversation === "function";
@@ -1953,29 +1635,17 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     };
   }, [agentId, api.host.client.searchConversation, findScope, trimmedFindQuery, useRemoteFind]);
 
-  const matcher = useMemo(() => createLocalMatcher(trimmedFindQuery), [trimmedFindQuery]);
-  const findHits = useMemo<FindHit[]>(() => {
-    if (!findOpen || !trimmedFindQuery) return [];
-    if (useRemoteFind && !remoteFindFailed) {
-      if (remoteFind && remoteFind.query === trimmedFindQuery && remoteFind.scope === findScope) {
-        return remoteFind.hits;
-      }
-      return [];
-    }
-    return collectLocalFindHits(entries, matcher, findScope, turnIndexById, t);
-  }, [
+  const { findHits, turnIndexById, activeFindEntryId, findMatchEntryIds } = useThreadSearch({
+    find,
     entries,
-    findOpen,
+    scroll,
+    threadRef,
+    conversation: threadConv,
     findScope,
-    matcher,
-    remoteFind,
-    remoteFindFailed,
-    t,
-    trimmedFindQuery,
-    turnIndexById,
-    useRemoteFind,
-  ]);
-
+    remote: useRemoteFind && !remoteFindFailed ? remoteFind : undefined,
+    transientJumpEntryId,
+    readAround: api.host.loadConversationAroundTurn ? readAround : undefined,
+  });
   // Execute pending cross-destination jump: load aroundTurn window if needed, then highlight and scroll precisely.
   useEffect(() => {
     if (!pendingJump || !hasSnapshot || hidden) return;
@@ -2039,6 +1709,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     hasSnapshot,
     hidden,
     pendingJump,
+    threadRef,
     readAround,
     setFindIdx,
   ]);
@@ -2059,130 +1730,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     const timer = setTimeout(() => setTransientJumpEntryId(null), 3500);
     return () => clearTimeout(timer);
   }, [findOpen, transientJumpEntryId]);
-
-  const safeFindIdx = findHits.length > 0 ? ((findIdx % findHits.length) + findHits.length) % findHits.length : 0;
-  const activeFindHit = findOpen && findHits.length > 0 ? (findHits[safeFindIdx] ?? null) : null;
-  const activeFindEntryId = activeFindHit?.entryId ?? transientJumpEntryId ?? null;
-  const findMatchEntryIds = useMemo(
-    () => (findOpen && findHits.length > 0 ? new Set(findHits.map((h) => h.entryId)) : null),
-    [findHits, findOpen],
-  );
-  const highlightNeedles = useMemo(() => {
-    if (!findOpen || !trimmedFindQuery) return [] as string[];
-    if (useRemoteFind && !remoteFindFailed) {
-      const parsed = parseHistoryQuery(trimmedFindQuery);
-      return parsed.terms.length > 0 ? parsed.terms : [trimmedFindQuery];
-    }
-    return [trimmedFindQuery];
-  }, [findOpen, remoteFindFailed, trimmedFindQuery, useRemoteFind]);
-
-  // Navigate to active find hit: load aroundTurn window if target turn is unloaded, then scroll via ThreadViewHandle.
-  useEffect(() => {
-    if (hidden) return;
-    if (!findOpen || !activeFindHit) {
-      lastFindTargetRef.current = null;
-      findNavCompletedRef.current = false;
-      return;
-    }
-    const targetKey = `${trimmedFindQuery}\0${findScope}\0${safeFindIdx}\0${findStepNonce}\0${activeFindHit.entryId}`;
-    if (lastFindTargetRef.current !== targetKey) {
-      lastFindTargetRef.current = targetKey;
-      findNavCompletedRef.current = false;
-    } else if (findNavCompletedRef.current) {
-      // Already navigated to this hit — never yank the user back when they return to latest or stream new tokens.
-      return;
-    }
-
-    const curConv = convRef.current;
-    const alreadyInEntries = entries.some((e) => entryHasItemId(e, activeFindHit.entryId));
-    const turnLoaded =
-      alreadyInEntries ||
-      activeFindHit.turnIndex == null ||
-      Boolean(curConv?.turns.some((turn) => turn.index === activeFindHit.turnIndex));
-
-    if (!turnLoaded && activeFindHit.turnIndex != null && api.host.loadConversationAroundTurn) {
-      readAround(activeFindHit.turnIndex);
-      return;
-    }
-
-    findNavCompletedRef.current = true;
-    detachForNavigation();
-    threadRef.current?.scrollToEntry(activeFindHit.entryId, {
-      scrollTarget: (entry) => scrollToFindMatch(scrollRef.current, entry, highlightNeedles),
-    });
-  }, [
-    activeFindHit,
-    api.host,
-    detachForNavigation,
-    entries,
-    findOpen,
-    findScope,
-    findStepNonce,
-    hidden,
-    highlightNeedles,
-    safeFindIdx,
-    readAround,
-    scrollRef,
-    trimmedFindQuery,
-  ]);
-
-  useEffect(() => {
-    const scroller = scrollRef.current;
-    if (!findOpen || !activeFindEntryId || hidden || !scroller || typeof ResizeObserver === "undefined") return;
-    const selector = `[data-find-entry="${escapeFindAttr(activeFindEntryId)}"]`;
-    let entry: HTMLElement | null = null;
-    let range: Range | undefined;
-    const visible = () => {
-      const target = scroller.querySelector<HTMLElement>(selector);
-      if (target !== entry || (range && !target?.contains(range.startContainer))) {
-        entry = target;
-        range = entry ? firstFindRange(entry, highlightNeedles) : undefined;
-      }
-      const match = range?.getBoundingClientRect();
-      const { top, bottom } = findScrollArea(scroller);
-      if (match && match.height > 0) return match.top >= top && match.bottom <= bottom;
-      const row = target?.getBoundingClientRect();
-      return Boolean(
-        row && row.height > 0 && Math.min(row.bottom, bottom) - Math.max(row.top, top) >= Math.min(row.height, 24),
-      );
-    };
-    let width = scroller.clientWidth;
-    let height = scroller.clientHeight;
-    let wasVisible = visible();
-    let frame: number | undefined;
-    const onScroll = () => {
-      if (width === scroller.clientWidth && height === scroller.clientHeight) {
-        wasVisible = visible();
-      }
-    };
-    const observer = new ResizeObserver(() => {
-      if (width === scroller.clientWidth && height === scroller.clientHeight) return;
-      width = scroller.clientWidth;
-      height = scroller.clientHeight;
-      const keepVisible = wasVisible;
-      if (frame !== undefined) cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => {
-        frame = undefined;
-        if (keepVisible && width > 0 && height > 0 && !visible()) {
-          detachForNavigation();
-          threadRef.current?.scrollToEntry(activeFindEntryId, {
-            instant: true,
-            scrollTarget: (entry) => scrollToFindMatch(scroller, entry, highlightNeedles),
-          });
-        }
-        wasVisible = visible();
-      });
-    });
-    observer.observe(scroller);
-    scroller.addEventListener("scroll", onScroll, { passive: true });
-    return () => {
-      observer.disconnect();
-      scroller.removeEventListener("scroll", onScroll);
-      if (frame !== undefined) cancelAnimationFrame(frame);
-    };
-  }, [activeFindEntryId, detachForNavigation, findOpen, hidden, highlightNeedles, scrollRef]);
-
-  useThreadHighlights(scrollRef, highlightNeedles, activeFindEntryId, hidden);
 
   const handleLoadNewer = useCallback(
     async (opts?: { manual?: boolean }) => {
@@ -3535,11 +3082,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             copyContextUpToTurn,
             updateCarriedContext,
             revertExecutorSwitch,
-            copy: (text) => {
-              void writeClipboardText(text).then((ok) => {
-                if (ok) api.overlays.toast(t("msg.copied"));
-              });
-            },
+            copy: (text) => copyMessage(api, text),
             copyRich: (markdown) => {
               void copyRichMarkdown(markdown).then((mode) => {
                 if (mode) api.overlays.toast(t("msg.copied"));
@@ -4316,21 +3859,11 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     (e: React.MouseEvent<HTMLDivElement>) => {
       const cur = agentRef.current;
       if (!cur) return;
-      const targetEl = threadMenuTarget(e);
-      if (!targetEl) return;
+      const target = threadMenuTarget(e, api.host.getState().conversations[agentId]?.items);
+      if (!target) return;
+      const { msgEl, msgEntryId, msgText, msgTurnId, point } = target;
       const anchor = e.currentTarget;
-      const point = { x: e.clientX, y: e.clientY };
       const shortcuts = api.ui.getState().prefs.shortcuts;
-      const msgEl = targetEl?.closest<HTMLElement>("[data-msg-turn-id]");
-      const msgTurnId = msgEl?.dataset.msgTurnId ?? null;
-      const msgEntryId = msgEl?.dataset.msgEntryId ?? null;
-      const msgItem = msgEntryId
-        ? api.host.getState().conversations[agentId]?.items.find((item) => item.id === msgEntryId)
-        : undefined;
-      const msgText =
-        msgItem && (msgItem.kind === "user_message" || msgItem.kind === "agent_message")
-          ? msgItem.text
-          : (msgEl?.textContent?.trim() ?? "");
 
       const buildQuickCommandItems = (): MenuItem[] => {
         const qc: MenuItem[] = [];
@@ -5111,21 +4644,15 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
     const navigationTarget =
       (pendingJump?.fromRail && !jumpRead?.error ? pendingJump.turnIndex : null) ??
       (jumpItem ? turnIndexById.get(jumpItem.turnId) : undefined);
-    turnNavigator = (
-      <TurnNavigator
-        key={navigatorKey}
-        hidden={tier !== "wide" || hidden || findOpen || overlayCovered || openingLatest}
-        viewportRef={scrollRef}
-        agentId={agentId}
-        scope={navigatorKey}
-        conversation={conv}
-        reading={navigationTarget ?? readTurnIndex}
-        scrollingEntry={navigationTarget == null && !readingTail ? scrollingEntry : undefined}
-        entries={entries}
-        live={live}
-        onJump={jumpFromRail}
-      />
-    );
+    turnNavigator = {
+      scope: navigatorKey,
+      agentId,
+      conversation: conv,
+      target: navigationTarget,
+      hidden: overlayCovered || openingLatest,
+      live,
+      onJump: jumpFromRail,
+    };
   }
   const showThreadHost = !mobile && isSplitMultiHost && Boolean(wsSource);
   const nearComposer =
@@ -5196,6 +4723,13 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
 
   return (
     <ThreadStage
+      rows={rows}
+      threadRef={threadRef}
+      actions={!loadingThread && (historyNotice || entries.length) ? actions : null}
+      fileLookup={fileLookupWorkspace === wsId ? null : requestFileLookup}
+      meta={meta}
+      navigation={turnNavigator}
+      afterThread={!threadReady ? historyRecovery : null}
       scroll={scroll}
       onSelectionChange={onSelectionChange}
       executing={executing}
@@ -5333,8 +4867,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       }
       overlays={
         <>
-          {" "}
-          {turnNavigator}
           {threadConv?.hasNewer && threadReady && !openingLatest ? (
             <div className="conv-history-bar" role="status">
               <div className="conv-history-pill">
@@ -5419,8 +4951,6 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       jumpKey={`${agentId}:${jumpDockKey}`}
       jump={{
         visible: jumpVisible,
-        unseen: unseenReplies,
-        executing,
         attention: needsAttentionJump,
         onJump: () => {
           setTransientJumpEntryId(null);
@@ -5757,25 +5287,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           title={t("conv.empty")}
           body={t("conv.emptyHint")}
         />
-      ) : actions ? (
-        <WorkspaceFileLookupContext.Provider value={fileLookupWorkspace === wsId ? null : requestFileLookup}>
-          <ThreadView
-            ref={threadRef}
-            entries={entries}
-            actions={actions}
-            meta={meta}
-            freshIds={freshIds}
-            prependedIds={prependedIds}
-            initialPinned={pinned}
-            pinned={pinned}
-            hasMore={Boolean(threadConv?.hasMore)}
-            hasNewer={Boolean(threadConv?.hasNewer)}
-            revealTail={revealFromLoad}
-            scrollRef={scrollRef}
-          />
-        </WorkspaceFileLookupContext.Provider>
       ) : null}
-      {!threadReady ? historyRecovery : null}
     </ThreadStage>
   );
 });

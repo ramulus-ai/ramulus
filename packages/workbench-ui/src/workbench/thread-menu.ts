@@ -1,10 +1,11 @@
+import type { Item } from "@ramulus/core";
 import type { MouseEvent } from "react";
 import type { ShellApi } from "../shell/api.ts";
 import { isTouchContextMenu } from "../shell/environment.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { hasRichUserMarkdown } from "./UserMessageContent.tsx";
-export function threadMenuTarget(e: MouseEvent<HTMLDivElement>) {
+export function threadMenuTarget(e: MouseEvent<HTMLDivElement>, items: readonly Item[] | undefined) {
   const targetEl = e.target instanceof Element ? e.target : null;
   // A hold may dispatch contextmenu before the browser marks the selected word.
   if (isTouchContextMenu(e.nativeEvent) && targetEl?.closest("[data-msg-role]")) return;
@@ -13,7 +14,27 @@ export function threadMenuTarget(e: MouseEvent<HTMLDivElement>) {
 
   e.preventDefault();
 
-  return targetEl;
+  const msgEl = targetEl?.closest<HTMLElement>("[data-msg-turn-id]");
+  const msgEntryId = msgEl?.dataset.msgEntryId ?? null;
+  const item = msgEntryId ? items?.find((item) => item.id === msgEntryId) : undefined;
+  const msgText =
+    item && (item.kind === "user_message" || item.kind === "agent_message")
+      ? item.text
+      : (msgEl?.textContent?.trim() ?? "");
+  return {
+    targetEl,
+    msgEl,
+    msgEntryId,
+    msgText,
+    msgTurnId: msgEl?.dataset.msgTurnId ?? null,
+    point: { x: e.clientX, y: e.clientY },
+  };
+}
+
+export function copyMessage(api: ShellApi, text: string) {
+  void writeClipboardText(text).then((ok) => {
+    if (ok) api.overlays.toast(api.t("msg.copied"));
+  });
 }
 
 export function messageMenuItems(
@@ -28,11 +49,7 @@ export function messageMenuItems(
     {
       label: t("msg.copyMessage"),
       icon: "copy",
-      run: () => {
-        void writeClipboardText(msgText).then((ok) => {
-          if (ok) api.overlays.toast(t("msg.copied"));
-        });
-      },
+      run: () => copyMessage(api, msgText),
     },
   ];
   if (quote)

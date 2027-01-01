@@ -16,9 +16,9 @@ import { useT } from "../i18n.tsx";
 import { reobserveOnTabMove, useShell } from "../shell/context.ts";
 import { usePresence } from "../ui/use-presence.ts";
 import type { Entry } from "./model/entries.ts";
-import { readTurnBookmarks } from "./model/turn-navigation.ts";
+import { readTurnBookmarks, turnPreview } from "./model/turn-navigation.ts";
 import { TurnHandle, TurnScrubber } from "./TouchTurnNavigation.tsx";
-import { TurnPreviewCard } from "./TurnPreview.tsx";
+import { TurnPreviewCard, TurnPreviewContent } from "./TurnPreview.tsx";
 
 const STEP = 8;
 const VISIBLE = 21;
@@ -32,7 +32,7 @@ function spread(distance: number) {
 }
 
 interface TurnNavigatorProps {
-  agentId: string;
+  agentId?: string | undefined;
   scope: string;
   conversation: ConversationState;
   viewportRef: RefObject<HTMLElement | null>;
@@ -76,18 +76,32 @@ export const TurnNavigator = memo(function TurnNavigator({
       turns={conversation.turns}
       selectTurn={selectTurn}
       hasNewer={!!conversation.hasNewer}
-      storageKey={`ramulus.turn-bookmarks.v1:${scope}`}
-      renderPreview={(preview) => (
-        <TurnPreviewCard
-          key={preview.index}
-          {...preview}
-          agentId={agentId}
-          scope={scope}
-          turn={byIndex.get(preview.index)}
-          items={conversation.items}
-          live={props.live}
-        />
-      )}
+      storageKey={agentId ? `ramulus.turn-bookmarks.v1:${scope}` : undefined}
+      renderPreview={(preview) => {
+        const turn = byIndex.get(preview.index);
+        if (!agentId)
+          return (
+            turn && (
+              <TurnPreviewContent
+                key={turn.id}
+                {...preview}
+                live={turn.status === "running"}
+                preview={turnPreview(turn, conversation.items)}
+              />
+            )
+          );
+        return (
+          <TurnPreviewCard
+            key={preview.index}
+            {...preview}
+            agentId={agentId}
+            scope={scope}
+            turn={turn}
+            items={conversation.items}
+            live={props.live}
+          />
+        );
+      }}
     />
   );
 });
@@ -97,7 +111,7 @@ interface TurnRailProps
   turns: readonly { index: number; id: string }[];
   selectTurn: (id: string | null) => number | undefined;
   hasNewer?: boolean;
-  storageKey?: string;
+  storageKey?: string | undefined;
   renderPreview: (props: {
     index: number;
     bookmark: string | undefined;

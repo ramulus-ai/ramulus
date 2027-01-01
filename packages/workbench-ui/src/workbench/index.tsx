@@ -678,7 +678,7 @@ export function WorkbenchTabRender({ tabKey, paneId, hidden }: { tabKey: string;
   const activeUiWs = useUi((s) => (type === "context" ? s.ws : null));
   switch (type) {
     case "team":
-      return <TeamTab key={tabKey} tabKey={tabKey} />;
+      return <TeamTab key={tabKey} tabKey={tabKey} paneId={paneId} />;
     case "agent":
       return <Conversation agentId={arg} paneId={paneId} />;
     case "new":

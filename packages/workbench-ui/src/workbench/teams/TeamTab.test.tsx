@@ -143,7 +143,11 @@ function renderWorkspace(memberId: string, level: TeamSnapshot["level"], offline
     openTab,
     replaceKey,
     session,
-    go: (key: string, files = false) => rerender(page(key, files)),
+    go: (key: string, files = false) => {
+      // The directory publishes new snapshot arrays on refresh.
+      for (const thread of view.threads) thread.turns = [...thread.turns];
+      rerender(page(key, files));
+    },
   };
 }
 
@@ -496,6 +500,29 @@ it("searches authorized messages locally with the same shortcuts and highlights 
   fireEvent.keyDown(input, { key: "Escape" });
   expect(screen.queryByRole("search")).toBeNull();
   expect(row.dataset.findHit).toBeUndefined();
+  expect(connection.snapshot).not.toHaveBeenCalled();
+  expect(connection.command).not.toHaveBeenCalled();
+});
+
+it("finds unmounted replies in a long shared thread without loading personal history", () => {
+  const { session, go, connection } = renderWorkspace("one", "read");
+  const thread = session.view.threads[0]!;
+  const first = thread.turns[0]!;
+  thread.turns = Array.from({ length: 100 }, (_, index) => ({
+    ...first,
+    turnId: String(index),
+    status: "completed",
+    requests: [],
+    reply: `Answer ${index}`,
+  }));
+  go(active);
+  const list = document.querySelector(".team-conv .thread-vlist")!;
+  expect(list).toBeTruthy();
+  expect(list.querySelectorAll(".m").length).toBeLessThan(200);
+  expect(list.querySelector('[data-find-entry="reply:50"]')).toBeNull();
+  fireEvent.keyDown(list, { key: "f", code: "KeyF", ...primaryModifier() });
+  fireEvent.change(screen.getByRole("textbox", { name: "Find in chat" }), { target: { value: "Answer 50" } });
+  expect(document.querySelector(".conv-findbar-count")?.textContent).toBe("1 / 1");
   expect(connection.snapshot).not.toHaveBeenCalled();
   expect(connection.command).not.toHaveBeenCalled();
 });
