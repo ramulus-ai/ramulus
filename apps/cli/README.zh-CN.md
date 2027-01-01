@@ -326,7 +326,17 @@ ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
 
 ### 补齐缺失的文件或包
 
-在当前检出中补齐已确定的缺失项，可用 `ramulus worktree ensure [workspaceId] --file <path> --json` 或 `ramulus worktree ensure [workspaceId] --package @example/web --json`。默认目标为 `RAMULUS_WORKSPACE_ID`，切换目录不会改变它。在原会话中操作新工作区时需传入新工作区 ID。CLI 先检查现状，只在核对后添加已排除文件的上级目录或缺失的包目录。按包检查适用于支持的 pnpm 项目，不会启动安装。即使退出码为 0 也要查看 `data.addedPaths` 和 `data.status`，本地删除或检查受阻时需先排查。若返回 `worktree_verification_incomplete`，根据 `error.detail` 中已接受的回执复查文件或链接。退出码为 6 时，先用原命令 ID 运行 `ramulus receipt get <command-id> --json` 查回执，再决定是否重试。
+在非主工作树中构建或测试 pnpm 项目时，选择引用依赖的项目。如果 `apps/web` 引用 `@example/ui`，在分配给当前任务的工作区运行一次以下命令即可。
+
+```sh
+ramulus worktree ensure --package apps/web --prepare --json
+```
+
+CLI 会在同一提交上补齐缺少的包目录并离线准备依赖。`data.ready` 为真时，运行原测试或构建。否则查看 `data.reason` 或 `data.issues`，保留本地改动。默认目标为 `RAMULUS_WORKSPACE_ID`，切换目录不会改变它。从原会话操作新工作区时，在 `ensure` 后传入新工作区 ID。
+
+只需要源码时省略 `--prepare`。此时 `data.ready` 只表示所需源码已就绪，依赖链接仍可能缺失。补齐单个文件可用 `ramulus worktree ensure [workspaceId] --file <path> --json`，只有文件被排除在检出范围外时才会添加上级目录，并保留本地删除记录。两种仅补齐源码的用法都不会安装依赖。`data.addedPaths` 列出新增目录。
+
+使用 `--prepare` 时，显式传入的 `--command-id <id>` 标识依赖准备操作。若需扩展目录，该操作使用 `<id>-expand` 并单独记录回执。两步都执行时，结果包含 `data.expansionCommandId`。如果扩展后依赖准备报错，请保留 `error.detail.expansionReceipt`。若返回 `worktree_verification_incomplete`，根据 `error.detail` 中已接受的回执复查文件或链接。退出码为 6 时，先用 `error.commandId` 运行 `ramulus receipt get <command-id> --json` 查回执，再决定是否重试。
 
 缺少单个文件时，运行 `ramulus worktree sparse inspect <workspaceId> --file <path> --json`。若状态为 `excluded`，核对 `data.directory` 后执行 `ramulus worktree sparse add <workspaceId> --file <path> --from <data.commit> --json`。请使用相对仓库根目录的路径和完整提交哈希。文件出现后再运行原测试。
 
@@ -334,7 +344,7 @@ ramulus plugin hook revoke "$AUTHORIZATION" --workspace "$WS"
 
 只读命令 `ramulus worktree deps check [workspaceId] --package @example/web --json` 检查输入和本地链接，无法验证第三方依赖。
 
-在支持 pnpm 的非主工作树中开发或测试时，可运行 `ramulus worktree deps prepare [workspaceId] --package @example/web [--from <full-commit>] --json`。用包名或目录（如 `apps/web`）指定引用该依赖的项目。目标工作区默认为 `RAMULUS_WORKSPACE_ID`，从原会话操作新工作树时请传入新工作区 ID。省略 `--from` 时，CLI 先检查并锁定当前提交。已授权的 Agent 可以直接执行。
+包已检出时，已授权的 Agent 也可以运行 `ramulus worktree deps prepare [workspaceId] --package @example/web [--from <full-commit>] --json`。用 `--from` 指定提交，省略时锁定当前提交。两条命令使用相同的离线准备流程。
 
 仅全新安装时才会运行 pnpm，从本地缓存离线安装，冻结锁文件并禁用脚本。若现有的 pnpm 10 安装采用隔离布局，同一命令可为直接依赖（工作区包和第三方包）补齐缺失的符号链接。修复前会先确认安装时的锁文件与当前提交匹配，并检查所有候选路径和磁盘上的目标。修复会保留已有文件和链接，不启动 pnpm、打开终端、访问网络或运行脚本。
 

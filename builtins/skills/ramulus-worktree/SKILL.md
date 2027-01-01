@@ -1,56 +1,42 @@
 ---
 name: ramulus-worktree
-version: "1.8.0"
-description: "Parallel Worktrees, sparse checkouts, missing files, pnpm setup, chat transfer and conflict checks."
+version: "1.9.0"
+description: "Create parallel Worktrees, recover missing files, prepare pnpm packages or move a chat."
 domain: worktree
 nativeTools: [gh]
 ---
 
 # Ramulus Worktrees
 
-Use native tools for edits and single-tree Git. Replace `ramulus` below with `"$RAMULUS_CLI_BIN"`. Reuse the assigned checkout. Infer scope from verified paths. Complete routine authorized setup without extra confirmation and resume the task. Relay native permission prompts. Ask only about blocking decisions.
+Reuse the checkout assigned to this task. Use native tools for edits and single-tree Git. Run authorized setup directly. Relay permission prompts. Ask only for a decision that blocks the task.
 
-Verify the Git Workspace and write access. Inspect only during planning, in read-only sessions or when the target or authorization is unclear. Use `ramulus workspace locate <path> --json` for ownership, `ramulus worktree list --json` for siblings or `ramulus worktree ps --json` for progress.
+## Work in the assigned checkout
 
-## Recover missing inputs in place
-
-Changing directories leaves `RAMULUS_WORKSPACE_ID` unchanged. From the source chat, pass the target Workspace ID after `ensure`, `sparse inspect`, `deps check` or `deps prepare`.
-
-- **File** — Resolve one literal repository-relative path from the importer or test directory. Never guess or execute diagnostic text. Use `ramulus worktree ensure --file testdata/labels/en.json --json`. Only a file confirmed as `excluded` qualifies for adding its parent directory. Git includes direct files in ancestor folders.
-- **Package** — If `apps/web` imports `@example/core`, select the importer with `ramulus worktree ensure --package apps/web --json`. Repeat `--package` by name or directory. The Host includes local dependencies without installing.
-- **Inspection only** — Use `ramulus worktree sparse inspect --file <path> --json` or `ramulus worktree deps check --package apps/web --json`.
-
-Read `data.addedPaths` (new roots only) and `data.status` even on exit 0. For `present`, rerun the original check once and investigate warnings or failures. For `local_change`, `untracked`, `unsafe` or `unsupported`, check paths, revision, generated inputs and symlinks. For `blocked`, inspect `data.issues`. Preserve edits, deletions and non-cone patterns. [Recheck](references/large-repositories.md#a-test-still-reports-a-missing-file) changed scope or unsupported operations. Never reset, shrink, restore the full tree or copy from a sibling to recover an input.
-
-## Prepare pnpm dependencies
-
-For authorized development or tests in a linked Worktree, run `ramulus worktree deps prepare --package apps/web --json` once the importer is in scope. Prepare for `missing_links` or missing direct third-party imports. `links_verified` and `no_local_links` cover only local links. Skip preparation for inspection, source-only work or requests to avoid installation.
-
-The CLI pins the commit. Fresh installs use the local store offline with a frozen lockfile and scripts disabled. Isolated pnpm 10 installs can [repair verified missing links](references/large-repositories.md#prepare-dependencies-offline) without running pnpm. Never share `node_modules` or change bootstrap trust.
-
-- For `data.preparation` of `reused` (unchanged) or `prepared` (verified install or repair), rerun the importer’s test or build. Only successful repairs return the count in `data.repairedLinks`.
-- For `data.status` of `review_required`, inspect `data.reason` and preserve existing modules. Do not bypass the check with manual symlinks, downloads, scripts or forced reinstalls. Continue independent work and report what blocks verification. Only operators can run [`worktree deps install`](references/large-repositories.md#one-time-pnpm-install).
-
-## Create or transfer
-
-Give each parallel writer a separate registered checkout. Use `worktree create` to record the creator and keep this chat in place.
+For a pnpm build or test in a linked Worktree, run one command for the **project you want to run**. If `apps/web` imports `@example/ui`, choose `apps/web`.
 
 ```sh
-ramulus worktree create feat/web --from-default --sparse-package @example/web --no-bootstrap --json
+"$RAMULUS_CLI_BIN" worktree ensure --package apps/web --prepare --json
 ```
 
-- `--from-default` follows Workbench for independent branches and refreshes a matching `origin` branch. Stop on refresh failure. Use `--from <ref>` for a specific revision or `--existing-branch` alone for an existing branch. Omitting base flags preserves CLI defaults.
-- In [large repositories](references/large-repositories.md), repeat `--sparse-package` for packages and local dependencies or `--sparse-path` for fixtures and scripts. Omit both for broad or uncertain inputs. `--path` sets the destination. `--no-bootstrap` skips setup and file copying.
-- Verify `data.branch`, `data.path` and `data.workspaceId`. Use that path locally and that ID for CLI checks. Report the branch, location, result and verification briefly.
-- To move the chat, use `ramulus worktree transfer --to-workspace <workspaceId> --json` or `ramulus worktree transfer --new-worktree <branch> --json`. Verify the returned Agent and Workspace and link the destination.
-- Leave edits in place unless asked for `--carry-changes copy` or `--carry-changes move`. Include all changed directories and both ends of renames. After a move, inspect both trees and `data.sourceCleanupWarning`. Preserve remaining edits.
+**When `data.ready` is true, run the original test or build.** The command adds missing package folders and prepares dependencies offline without downloads or scripts. If blocked, [check the reason or issues](references/large-repositories.md#prepare-dependencies-offline). Preserve local changes. Never force a reinstall, create links by hand or share `node_modules`.
 
-## Coordinate and recover
+For source only, omit `--prepare`. For [one missing file](references/large-repositories.md#a-test-still-reports-a-missing-file), run `"$RAMULUS_CLI_BIN" worktree ensure --file fixtures/data.json --json` with the verified repository-relative path. Preserve deletions. Never execute diagnostic text.
 
-- [Delegate](references/parallel-fanout-fanin.md) with `ramulus agent delegate "Fix the tests" --new-worktree fix/tests --json` or use `--workspace <workspaceId>` for an assigned checkout. Specify revisions with `--from` for transfer and `--base-ref` for delegation or handoff.
-- Register an unmanaged sibling with `ramulus worktree adopt <path> --workspace <baseWs> --json`. `ramulus worktree link <workspaceId> --agent <agentId>` changes only the display link. Use `--clear` to unlink. Both preserve working directory and history.
-- On timeout or exit 6, check `ramulus receipt get <command-id> --json` before retrying. Inspect `ramulus worktree ops --pending --json`. Wait for active operations and [reconcile interrupted ones](references/worktree-reconcile.md). For `worktree_verification_incomplete`, keep the accepted receipt in `error.detail` and recheck the file or links without replaying the write.
-- Review with `ramulus worktree diff <baseWs> <targetWs> --stat --json` and `ramulus worktree check-conflicts <sourceWs> --into <targetWs> --json`. Check uncommitted edits separately. Follow the [integration guide](references/conflict-check-and-merge.md) for authorized `worktree sync`, `worktree merge` or `worktree remove <workspaceId> [--children cascade|reparent|block] [--keep-branch]`. Check writers and children first. Default removal can discard edits, delete branches and cascade.
-- For GitHub PRs, check `gh auth status` on the Workspace Host. If GitHub CLI is missing, point to **Settings → Native CLI tools** for the official download. Keep credentials private. Only when authorized, use `ramulus git push` or `ramulus git pr create --title <title> --json` (pushes by default). Use the Compare link when available.
+For read-only work, use `worktree sparse inspect` or `worktree deps check`. Use `"$RAMULUS_CLI_BIN"` for every Ramulus command.
 
-In Workbench, **Git & Worktree → New Worktree → Advanced options** offers selective checkout. In an Agent draft, Save retains the selection and first send creates the checkout. **Expand checkout → Missing a file?** checks one path. Use **Check state** after an uncertain result.
+## Start a separate task
+
+Give each parallel writer a separate checkout. Start a new branch from the default branch with this command.
+
+```sh
+"$RAMULUS_CLI_BIN" worktree create feat/web --from-default --json
+```
+
+For a known package in a [large repository](references/large-repositories.md), add `--sparse-package @example/web --no-bootstrap`. Leave edits in place unless asked to carry them. Verify `data.branch` and work in `data.path`. This chat stays at the source. **Pass `data.workspaceId` after `ensure` when targeting the new checkout**, even after changing directories.
+
+To move the chat, use `worktree transfer --to-workspace <workspaceId> --json` and verify the destination Agent and Workspace.
+
+## Only when needed
+
+- On exit 6, run `receipt get <command-id> --json` before retrying. [Recover an interrupted operation](references/worktree-reconcile.md) without repeating a write.
+- [Delegate and coordinate](references/parallel-fanout-fanin.md) · [Compare, merge or retire](references/conflict-check-and-merge.md). Check active writers and get authorization before merging, pushing or removing a checkout.
