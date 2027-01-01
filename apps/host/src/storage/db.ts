@@ -38,6 +38,7 @@ export const SCHEMA_VERSION = 36;
 
 const GIB = 1024 ** 3;
 const MIB = 1024 ** 2;
+const MAX_AUTO_FTS_MAINTENANCE_BYTES = 2 * GIB;
 
 /** Scales SQLite mmap_size conservatively to host RAM so 8–16 GiB laptops avoid memory-pressure paging. */
 export function resolveSqliteMmapBytes(totalMemBytes: number = totalmem()): number {
@@ -2939,8 +2940,9 @@ export function prepareFtsRepair(db: Database.Database, issues: readonly FtsIssu
   };
 }
 
-/** Runs a bounded incremental FTS5 B-tree segment merge + optional incremental_vacuum slice without freezing the event loop. */
+/** Runs a bounded incremental FTS5 B-tree segment merge + optional incremental_vacuum slice. */
 export function runFtsAndVacuumMaintenance(db: Database.Database, mergePages = 64, vacuumPages = 256): void {
+  if (!canRunRoutineFtsMaintenance(db)) return;
   for (const table of ["conv_fts", "conv_fts_aux"] as const) {
     try {
       db.exec(`INSERT INTO ${table}(${table}, rank) VALUES('merge', ${mergePages})`);
@@ -2955,5 +2957,16 @@ export function runFtsAndVacuumMaintenance(db: Database.Database, mergePages = 6
     }
   } catch {
     // Best-effort incremental vacuum
+  }
+}
+
+/** Page metadata includes uncheckpointed WAL growth. Skip optional work if the size is unknown. */
+export function canRunRoutineFtsMaintenance(db: Database.Database): boolean {
+  try {
+    const pageSize = Number(db.pragma("page_size", { simple: true }));
+    const pageCount = Number(db.pragma("page_count", { simple: true }));
+    return pageSize > 0 && pageCount > 0 && pageSize * pageCount <= MAX_AUTO_FTS_MAINTENANCE_BYTES;
+  } catch {
+    return false;
   }
 }

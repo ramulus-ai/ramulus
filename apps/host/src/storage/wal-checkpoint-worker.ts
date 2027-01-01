@@ -1,10 +1,17 @@
 import { parentPort, workerData } from "node:worker_threads";
 import Database from "better-sqlite3";
-import { readFtsIssues } from "./fts-integrity.ts";
+import { historyCounts, readFtsIssues } from "./fts-integrity.ts";
 import { createWalCheckpointTick } from "./wal-checkpoints.ts";
 
 if (!parentPort && process.argv[2] === "--check-fts" && process.argv[3]) {
   process.stdout.write(JSON.stringify(readFtsIssues(process.argv[3])));
+} else if (!parentPort && process.argv[2] === "--count-history" && process.argv[3]) {
+  const db = new Database(process.argv[3], { readonly: true, fileMustExist: true, timeout: 500 });
+  try {
+    process.stdout.write(JSON.stringify(historyCounts(db)));
+  } finally {
+    db.close();
+  }
 } else {
   runCheckpoints();
 }

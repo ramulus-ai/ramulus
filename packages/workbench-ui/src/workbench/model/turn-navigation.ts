@@ -19,23 +19,45 @@ export function previewLines(text: string) {
     .join("\n");
 }
 
+type PreviewSource = {
+  question?: ItemOf<"user_message">;
+  reply?: ItemOf<"agent_message"> | ItemOf<"agent_report">;
+};
+
+// The SDK replaces item arrays on structural changes. Index a snapshot only
+// when a preview is actually requested, and never retain it after eviction.
+const sources = new WeakMap<readonly Item[], Map<string, PreviewSource>>();
+function previewSources(items: readonly Item[]) {
+  const cached = sources.get(items);
+  if (cached) return cached;
+  const byTurn = new Map<string, PreviewSource>();
+  for (const item of items) {
+    if (
+      item.kind !== "user_message" &&
+      item.kind !== "agent_report" &&
+      (item.kind !== "agent_message" || item.subagentId)
+    )
+      continue;
+    let source = byTurn.get(item.turnId);
+    if (!source) {
+      source = {};
+      byTurn.set(item.turnId, source);
+    }
+    if (item.kind === "user_message") {
+      if (item.text || item.attachments?.[0]?.name) source.question ??= item;
+    } else source.reply = item;
+  }
+  sources.set(items, byTurn);
+  return byTurn;
+}
+
 /** Only read the initiating message and the last public reply. Steers and tool steps share a tick. */
 export function turnPreview(turn: Turn, items: readonly Item[]): TurnPreview {
-  let question = "";
-  let answer = "";
-  let stream: ItemOf<"agent_message"> | undefined;
-  for (const item of items) {
-    if (item.turnId !== turn.id) continue;
-    if (item.kind === "user_message" && !question) {
-      question = item.text || item.attachments?.[0]?.name || "";
-    } else if (item.kind === "agent_message" && !item.subagentId) {
-      answer = item.text;
-      stream = item.streaming ? item : undefined;
-    } else if (item.kind === "agent_report") {
-      answer = item.summary;
-      stream = undefined;
-    }
-  }
+  const source = previewSources(items).get(turn.id);
+  const question = source?.question?.text || source?.question?.attachments?.[0]?.name || "";
+  const reply = source?.reply;
+  const answer = reply?.kind === "agent_report" ? reply.summary : (reply?.text ?? "");
+  const stream = reply?.kind === "agent_message" && reply.streaming ? reply : undefined;
   return {
     id: turn.id,
     status: turn.status,

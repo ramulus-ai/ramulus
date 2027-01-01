@@ -3,7 +3,7 @@
 // - 5-level P0-P4 priority queue with >= 1 reserved P0 foreground slot
 // - Warm native session reuse within idleCloseMs + workspaceRevision change reset + token revocation
 // - Raw user prompt pass-through (zero prompt assembly)
-// - 16ms delta coalescing, CompanionStreamPhase ephemeral SSE events, trace .jsonl + ToolOutputSpill (> 40 KiB)
+// - 16ms delta coalescing, CompanionStreamPhase ephemeral SSE events, trace .jsonl + ToolOutputSpill (> 8 KiB)
 // - Deterministic turns/out-<turnId>/ & attachments/<turnId>/ cleanup
 // - Dual-plane publicDelivery ("published" | "silenced" | "missing") with zero raw stdout leak
 // - Stage 1 Workers (scratch/<taskId>/<workerId>/ isolation) + P2 private_wake coalescing
@@ -2670,14 +2670,21 @@ export class CompanionDispatcher {
       await untilCancelled(warm.session.send(turnInput), turnSignal);
       activeRuntime.acceptingSteer = true;
 
-      // Delta coalescing (16ms) + ToolOutputSpill (> 40 KiB) -> trace .jsonl + live SSE trace entries
+      // Delta coalescing (16ms) + ToolOutputSpill (> 8 KiB) -> trace .jsonl + live SSE trace entries
       let pendingDeltaKind: "text.delta" | "reasoning.delta" | null = null;
       let pendingDeltaKey = "";
       let pendingDeltaText = "";
       let deltaFlushTimer: ReturnType<typeof setTimeout> | null = null;
       const activeToolSpills = new Map<
         string,
-        { spill: ToolOutputSpill | null; total: number; buffer: string; toolKind?: string; title?: string }
+        {
+          spill: ToolOutputSpill | null;
+          spillRelPath?: string;
+          total: number;
+          buffer: string;
+          toolKind?: string;
+          title?: string;
+        }
       >();
       let spillSeq = 0;
       let traceSeq = 0;
@@ -3073,6 +3080,7 @@ export class CompanionDispatcher {
             } else if (st.total > INLINE_TOOL_OUTPUT_MAX_BYTES) {
               spillSeq += 1;
               const spillFile = join(tracesDir, `spill-${turnId}-${spillSeq}.log`);
+              st.spillRelPath = `traces/spill-${turnId}-${spillSeq}.log`;
               st.spill = new ToolOutputSpill({ dir: tracesDir, filePath: spillFile });
               await st.spill.append(st.buffer);
               await st.spill.append(ev.outputDelta);
@@ -3097,7 +3105,7 @@ export class CompanionDispatcher {
             }
             await st.spill.finish();
             loggedOutput = st.spill.preview();
-            spilledPath = `traces/spill-${turnId}-${spillSeq}.log`;
+            spilledPath = st.spillRelPath ?? null;
           } else if (Buffer.byteLength(loggedOutput, "utf8") > INLINE_TOOL_OUTPUT_MAX_BYTES) {
             spillSeq += 1;
             const spillFile = join(tracesDir, `spill-${turnId}-${spillSeq}.log`);

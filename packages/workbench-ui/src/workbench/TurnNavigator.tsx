@@ -10,15 +10,18 @@ import {
   useRef,
   useState,
 } from "react";
+import { createStore, type StoreApi, useStore } from "zustand";
 import { useT } from "../i18n.tsx";
 import { reobserveOnTabMove, useShell } from "../shell/context.ts";
 import { usePresence } from "../ui/use-presence.ts";
+import type { Entry } from "./model/entries.ts";
 import { readTurnBookmarks } from "./model/turn-navigation.ts";
 import { TurnHandle, TurnScrubber } from "./TouchTurnNavigation.tsx";
 import { TurnPreviewCard } from "./TurnPreview.tsx";
 
 const STEP = 8;
 const VISIBLE = 21;
+const idle = createStore<string | null>(() => null);
 // Move shared row boundaries outwards from the preview. The centre stays under
 // the pointer, adjacent buttons meet, and distant marks stay put. One empty
 // step at either end absorbs the spread without changing the scroll range.
@@ -34,6 +37,8 @@ interface TurnNavigatorProps {
   viewportRef: RefObject<HTMLElement | null>;
   hidden?: boolean;
   reading: number | undefined;
+  scrollingEntry?: StoreApi<string | null> | undefined;
+  entries?: readonly Entry[];
   live: boolean;
   onJump: (index: number) => void;
 }
@@ -73,6 +78,8 @@ function TurnControls({
   conversation,
   extent,
   reading,
+  scrollingEntry,
+  entries,
   live,
   onJump,
 }: TurnNavigatorProps & { extent: number }) {
@@ -83,10 +90,29 @@ function TurnControls({
   const handle = useRef<HTMLButtonElement>(null);
   const storageKey = `ramulus.turn-bookmarks.v1:${scope}`;
   const [marks, setMarks] = useState(() => readTurnBookmarks(storageKey));
-  const ids = useMemo(() => new Map(conversation.turns.map((turn) => [turn.index, turn.id])), [conversation.turns]);
+  const turns = useMemo(() => new Map(conversation.turns.map((turn) => [turn.index, turn])), [conversation.turns]);
+  // Build only on the first scroll through this snapshot. Moving between
+  // several rows of the same turn does not render the rail or the transcript.
+  const selectTurn = useMemo(() => {
+    let positions: Map<string, string> | undefined;
+    const indexes = new Map(conversation.turns.map((turn) => [turn.id, turn.index]));
+    return (id: string | null) => {
+      if (!id) return;
+      if (!positions) {
+        positions = new Map();
+        for (const item of conversation.items) positions.set(item.id, item.turnId);
+        for (const entry of entries ?? []) {
+          if ("turn" in entry) positions.set(entry.id, entry.turn.id);
+          else if ("turnId" in entry) positions.set(entry.id, entry.turnId);
+        }
+      }
+      return indexes.get(positions.get(id) ?? "");
+    };
+  }, [conversation.items, conversation.turns, entries]);
+  const scrolling = useStore(scrollingEntry ?? idle, selectTurn);
   const bookmarks = useMemo(
-    () => new Map([...marks].filter(([index, id]) => !ids.has(index) || ids.get(index) === id)),
-    [marks, ids],
+    () => new Map([...marks].filter(([index, id]) => !turns.has(index) || turns.get(index)?.id === id)),
+    [marks, turns],
   );
   const newest = conversation.turns.at(-1)?.index ?? 0;
   const lastBookmark = useMemo(() => {
@@ -95,7 +121,7 @@ function TurnControls({
     return last;
   }, [bookmarks]);
   const count = conversation.hasNewer ? Math.max(extent, lastBookmark) : newest;
-  const current = Math.min(count, reading || newest);
+  const current = Math.min(count, scrolling ?? reading ?? newest);
   const [preview, setPreview] = useState<{ index: number; open: boolean; source: "pointer" | "keyboard" | "touch" }>({
     index: current,
     open: false,
@@ -106,7 +132,7 @@ function TurnControls({
   const selected = Math.min(count, preview.index);
   const presence = usePresence(open);
   const [scroll, setScroll] = useState(0);
-  const [offset, setOffset] = useState(0);
+  const [trackHeight, setTrackHeight] = useState(0);
   const focusAfterScroll = useRef(false);
   const leaveTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
@@ -139,7 +165,7 @@ function TurnControls({
     setPreview((prev) => (prev.open ? { ...prev, open: false } : prev));
   }, []);
   const jump = (index: number) => {
-    if (!live && !ids.has(index)) return;
+    if (!live && !turns.has(index)) return;
     close();
     onJump(index);
   };
@@ -174,34 +200,38 @@ function TurnControls({
   useLayoutEffect(() => {
     const el = track.current;
     if (!el) return;
-    const position = () => {
+    const measure = () => {
       const height = el.clientHeight;
       // A resize can replace the hover track with the touch control while a card is open.
       if (open && (touch ? height : !height && handle.current?.offsetWidth)) {
         close();
         return;
       }
-      if (!height) return;
-      const y = (active + 0.5) * STEP;
-      // Hover can land on a partially visible tick. Recentering it would put
-      // another turn under the stationary pointer and start a second preview.
-      const revealFocus = source === "keyboard" && (y < el.scrollTop + STEP || y > el.scrollTop + height - STEP);
-      if (!open || revealFocus) {
-        el.scrollTop = y - height / 2;
-        setScroll(el.scrollTop);
-      }
-      if (open) setOffset(y - el.scrollTop - height / 2);
+      setTrackHeight(height);
     };
-    position();
+    measure();
     if (typeof ResizeObserver !== "function") return;
-    const observer = new ResizeObserver(position);
+    const observer = new ResizeObserver(measure);
     observer.observe(el);
     const stopMove = reobserveOnTabMove(el, observer);
     return () => {
       stopMove?.();
       observer.disconnect();
     };
-  }, [active, open, source, touch, close]);
+  }, [open, touch, close]);
+
+  const center = (active + 0.5) * STEP;
+  const offset = center - scroll - trackHeight / 2;
+  useLayoutEffect(() => {
+    const el = track.current;
+    if (!el || !trackHeight || (open && source !== "keyboard")) return;
+    // Never move a hovered tick out from under a stationary pointer.
+    const top = el.scrollTop;
+    if (open && center >= top + STEP && center <= top + trackHeight - STEP) return;
+    const next = Math.max(0, Math.min((count + 2) * STEP - trackHeight, center - trackHeight / 2));
+    if (next !== top) el.scrollTop = next;
+    setScroll(next);
+  }, [center, count, open, source, trackHeight]);
 
   useLayoutEffect(() => {
     if (!open || !focusAfterScroll.current || active < first || active > last) return;
@@ -235,10 +265,15 @@ function TurnControls({
   const previewPointer = (index: number) => {
     if (!open || source !== "pointer" || index !== selected) setPreview({ index, open: true, source: "pointer" });
   };
+  const labels = useMemo(
+    () =>
+      Array.from({ length: Math.max(0, last - first + 1) }, (_, i) => t("context.consumerJumpTip", { n: first + i })),
+    [first, last, t],
+  );
   const ticks = [];
   for (let index = first; index <= last; index++) {
     const saved = bookmarks.has(index);
-    const line = t("context.consumerJumpTip", { n: index });
+    const line = labels[index - first];
     const distance = index - selected;
     const start = open ? spread(distance - 0.5) : 0;
     const end = open ? spread(distance + 0.5) : 0;
@@ -254,7 +289,7 @@ function TurnControls({
         tabIndex={index === active ? 0 : -1}
         aria-current={index === current ? "location" : undefined}
         aria-label={saved ? `${line} · ${t("thread.bookmarked")}` : line}
-        aria-disabled={!live && !ids.has(index)}
+        aria-disabled={!live && !turns.has(index)}
         onPointerDown={(e) => e.preventDefault()}
         onPointerMove={(e) => {
           if (e.pointerType !== "touch" && !e.buttons) previewPointer(index);
@@ -330,7 +365,8 @@ function TurnControls({
               key={selected}
               index={selected}
               agentId={agentId}
-              conversation={conversation}
+              turn={turns.get(selected)}
+              items={conversation.items}
               scope={scope}
               bookmark={bookmarks.get(selected)}
               live={live}

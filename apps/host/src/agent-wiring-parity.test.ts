@@ -174,12 +174,12 @@ describe("Host agent wiring parity regressions", () => {
       input: { command: "pnpm test" },
       locations: [],
     });
-    // Spill > 40 KiB during streaming
+    // Spill > 8 KiB during streaming
     session.emit({
       type: "tool.updated",
       callId: "c-spill",
       title: null,
-      outputDelta: "L".repeat(50_000),
+      outputDelta: "L".repeat(8193),
       diffs: null,
     });
     await until(() => {

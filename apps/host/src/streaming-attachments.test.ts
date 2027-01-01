@@ -293,7 +293,7 @@ describe("Host streaming, pagination, tool spill & attachments", () => {
     const perm = host.runtime.items(agentId).find((i) => i.kind === "permission_request");
     expect(perm?.kind === "permission_request" && [perm.decision, perm.decisionId]).toEqual(["拒绝", "decline"]);
 
-    // Tool call exceeding 40 KiB spills to disk and supports paginated read
+    // Tool call exceeding 8 KiB spills to disk and supports paginated read
     s.emit({
       type: "tool.started",
       callId: "tc1",

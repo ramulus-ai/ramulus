@@ -4,6 +4,7 @@ import type { CheckRollout } from "@ramulus/core";
 import type { Locale } from "@ramulus/i18n/runtime";
 import type {
   DesktopShellPreferences,
+  DesktopUpdateReminder,
   DesktopUpdateStatus,
   DesktopUpgradeAttempt,
   DesktopUpgradeHostHealth,
@@ -258,14 +259,22 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
   let installing = false;
   let startedAt: number | undefined;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  // Shared by all windows for the lifetime of this Desktop process only.
+  let deferred: string | undefined;
 
   const pausedUntil = () => policy.updatePausedUntil ?? 0;
   const mode = () => policy.updateMode ?? "notify";
   const autoInstall = () => mode() === "auto" && pausedUntil() <= Date.now();
   const candidateKey = () => `${state.channel}:${state.availableVersion}`;
-  const dismissed = () => history.dismissed === `${candidateKey()}:${state.urgency}`;
+  const reminderKey = () => `${candidateKey()}:${state.urgency}`;
+  function reminder(): DesktopUpdateStatus["reminder"] {
+    if (!state.availableVersion) return;
+    const key = reminderKey();
+    if (history.dismissed === key) return "skip";
+    if (deferred === key) return "later";
+  }
   const installWhenQuitting = () =>
-    state.state === "downloaded" && state.urgency !== "important" && autoInstall() && !dismissed() && !installing;
+    state.state === "downloaded" && state.urgency !== "important" && autoInstall() && !reminder() && !installing;
 
   function status(): DesktopRuntimeUpdateStatus {
     let attempt = history.installAttempt;
@@ -287,10 +296,11 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
           !state.message &&
           state.availableVersion?.split(".").slice(0, 2).join(".") ===
             currentVersion.split(".").slice(0, 2).join(".")));
+    const choice = reminder();
     const shouldNotify =
       (state.state === "available" || state.state === "downloaded" || state.state === "downloading") &&
       !quiet &&
-      !dismissed() &&
+      !choice &&
       mode() !== "manual" &&
       pausedUntil() <= Date.now();
     return {
@@ -310,6 +320,7 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
           }
         : {}),
       shouldNotify,
+      ...(choice ? { reminder: choice } : {}),
       ...(installWhenQuitting() ? { installOnQuit: true } : {}),
       ...(history.checkedAt && history.channel === channel() ? { checkedAt: history.checkedAt } : {}),
     };
@@ -638,8 +649,11 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
       version !== state.availableVersion
     )
       return Promise.resolve(status() as DesktopUpdateStatus);
-    delete history.dismissed;
-    options.saveHistory?.(history);
+    if (deferred === reminderKey()) deferred = undefined;
+    if (history.dismissed === reminderKey()) {
+      delete history.dismissed;
+      options.saveHistory?.(history);
+    }
     return run(() => transfer(loaded)) as Promise<DesktopUpdateStatus>;
   }
 
@@ -757,7 +771,7 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         ...found,
         ...(partial?.bytes ? { transfer: savedTransfer() } : {}),
       };
-      if (!manualRequest && autoInstall() && !dismissed() && history.reviewed !== key) {
+      if (!manualRequest && autoInstall() && !reminder() && history.reviewed !== key) {
         await transfer(loaded, true);
       } else publish();
     }) as Promise<DesktopUpdateStatus>;
@@ -878,6 +892,32 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
     }
   }
 
+  function setReminder(request: DesktopUpdateReminder): DesktopUpdateStatus {
+    // A different window or background check may already have replaced this offer.
+    if (
+      installing ||
+      (state.state !== "available" && state.state !== "downloaded") ||
+      !state.availableVersion ||
+      request?.channel !== state.channel ||
+      request.version !== state.availableVersion ||
+      request.urgency !== state.urgency ||
+      (request.action === "later" && reminder() === "skip") ||
+      (request.action !== "later" && request.action !== "skip")
+    )
+      throw new Error("Invalid or stale update reminder");
+    const key = reminderKey();
+    if (request.action === "skip") {
+      if (options.saveHistory?.({ ...history, dismissed: key }) === false) {
+        throw new Error("Could not save the update reminder");
+      }
+      history.dismissed = key;
+    } else {
+      deferred = key;
+    }
+    publish();
+    return status();
+  }
+
   return {
     status: () => status() as DesktopUpdateStatus,
     check: () => check(),
@@ -913,12 +953,17 @@ export function createDesktopUpdaterController(options: DesktopUpdaterOptions) {
         setStatus("idle");
       } else setStatus(state.state, { ...state, channel: channel() });
     },
+    setReminder,
+    // Signed frontend patches can still use the original persistent dismissal.
     dismiss() {
-      if (state.state !== "downloaded" && state.state !== "available") return status() as DesktopUpdateStatus;
-      history.dismissed = `${candidateKey()}:${state.urgency}`;
-      options.saveHistory?.(history);
-      publish();
-      return status() as DesktopUpdateStatus;
+      if (!state.availableVersion || !state.urgency || (state.state !== "downloaded" && state.state !== "available"))
+        return status();
+      return setReminder({
+        action: "skip",
+        channel: state.channel,
+        version: state.availableVersion,
+        urgency: state.urgency,
+      });
     },
     revalidateForInstall,
     install: () => install(true),

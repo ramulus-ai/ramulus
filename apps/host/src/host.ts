@@ -145,6 +145,7 @@ import { SecretVault } from "./security/vault.ts";
 import { AttachmentStore } from "./storage/attachments.ts";
 import { compactLegacyToolItemsBatch } from "./storage/compaction.ts";
 import {
+  canRunRoutineFtsMaintenance,
   countPendingAgents,
   type MigrationProgressEvent,
   openDb,
@@ -152,7 +153,7 @@ import {
   runFtsAndVacuumMaintenance,
 } from "./storage/db.ts";
 import { DocumentExtractor } from "./storage/document-extractor.ts";
-import { historyIndexHint, probeFtsIndexes } from "./storage/fts-integrity.ts";
+import { createHistoryCountReader, historyIndexHint, probeFtsIndexes } from "./storage/fts-integrity.ts";
 import { GenuiStore } from "./storage/genui.ts";
 import { pruneAgedPreMigrationBackups } from "./storage/migrations.ts";
 import { queryReadOnlySqlite } from "./storage/readonly-sqlite.ts";
@@ -2298,14 +2299,16 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
   const hasInteractiveWork = () => runtime.hasInteractiveWork() || companion.dispatcher.getCapacityCounts().active > 0;
   let lastMemoryPressure: MemoryPressureLevel = "normal";
   const withBlockingCall: NonNullable<HostOptions["withBlockingCall"]> = options.withBlockingCall ?? ((_, fn) => fn());
+  const deferHistoryMaintenance = () => lastMemoryPressure !== "normal" || hasInteractiveWork();
   const historyIndexer = new ConversationSearchIndexer({
     db,
     repo,
-    hasInteractiveWork: () => lastMemoryPressure !== "normal" || hasInteractiveWork(),
+    hasInteractiveWork: deferHistoryMaintenance,
     withBlockingCall,
     ...(options.runtime?.now ? { now: options.runtime.now } : {}),
     fts: {
       hint: () => historyIndexHint(db),
+      canRunRoutineMaintenance: () => canRunRoutineFtsMaintenance(db),
       probe: async (signal) => prepareFtsRepair(db, await probeFtsIndexes(dbPath, signal)),
     },
     onIndexHealth(event) {
@@ -2336,6 +2339,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
     executors,
     agentAccess,
     indexer: historyIndexer,
+    readIndexCounts: createHistoryCountReader(db),
     hostId,
     hostName: config.hostName,
     getRuntimeItems: (id) => runtime.items(id),
@@ -2927,7 +2931,8 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       () => {
         health.runIsolated("maintenance", "compact_legacy_tool_items", () => {
-          withBlockingCall("maintenance.compactLegacyToolItems", () => compactLegacyToolItemsBatch(db));
+          if (!deferHistoryMaintenance() && !historyIndexer.isReindexing())
+            withBlockingCall("maintenance.compactLegacyToolItems", () => compactLegacyToolItemsBatch(db));
         });
       },
       async () => {
@@ -2936,7 +2941,7 @@ export function createHost(rawConfig: HostConfig, options: HostOptions): HostIns
       },
       () => {
         health.runIsolated("maintenance", "fts_and_vacuum", () => {
-          if (!hasInteractiveWork() && !historyIndexer.isReindexing())
+          if (!deferHistoryMaintenance() && !historyIndexer.isReindexing())
             withBlockingCall("maintenance.ftsAndVacuum", () => runFtsAndVacuumMaintenance(db));
         });
         void historyIndexer.checkIntegrity("maintenance");

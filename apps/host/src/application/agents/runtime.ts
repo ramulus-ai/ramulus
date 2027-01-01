@@ -654,7 +654,7 @@ export class AgentRuntime {
   private readonly live = new Map<string, Item>();
   private readonly inlineOutputBytes = new Map<string, number>();
   private readonly dirty = new Set<string>();
-  /** Append-only rolling spill buffers for currently running tool calls exceeding 40 KiB. */
+  /** Append-only rolling spill buffers for currently running tool calls exceeding 8 KiB. */
   private readonly toolSpills = new Map<string, ActiveToolSpill>();
   /** Follow-up item IDs currently being steered into an active turn (guards concurrent mutations). */
   private readonly steeringFollowUps = new Set<string>();

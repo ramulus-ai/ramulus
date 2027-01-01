@@ -142,7 +142,7 @@ export function UpdateNotice({
   const locale = language.startsWith("zh") ? "zh-CN" : "en";
   const updater = api.platform.desktop?.updater;
   const [notice, setDesktop] = useState<DesktopUpdateStatus | null>(null);
-  const [deferredRelease, setDeferredRelease] = useState<string | null>(null);
+  const [savingReminder, setSavingReminder] = useState(false);
   const [installing, setInstalling] = useState(false);
   const [rejectedInstall, setRejectedInstall] = useState<DesktopUpdateStatus | null>(null);
   const dirty = useAnyDirtyFileSession();
@@ -235,13 +235,25 @@ export function UpdateNotice({
   const installError =
     failedInstall || (desktop?.state === "downloaded" && rejectedInstall === desktop && !applyingDesktop);
   const failed = apkFailed || installError || web?.state === "applyFailed" || desktop?.downloadFailed;
+  const desktopOffer =
+    !failedInstall && desktop?.availableVersion && (offered || desktop.state === "downloaded") ? desktop : null;
+  const canSkip = mobileReady
+    ? !mobile.skipped && api.platform.mobileUpdates?.skip
+    : web
+      ? web.buildId && !web.skipped && hosted?.level !== "quiet" && api.platform.webUpdates?.skip
+      : desktopOffer &&
+        desktopOffer.reminder !== "skip" &&
+        (updater?.setReminder || (updater?.dismiss && desktopOffer.shouldNotify !== false));
   const canDefer =
     !failedInstall &&
     (mobileReady
       ? !mobile.deferred
       : web
         ? !web.deferred && hosted?.level !== "quiet"
-        : desktop?.shouldNotify !== false);
+        : desktopOffer &&
+          updater?.setReminder &&
+          !desktopOffer.reminder &&
+          (desktopOffer.shouldNotify !== false || desktopOffer.installOnQuit));
   const downloadTitle = verifying
     ? t("maintenance.verifying")
     : retrying
@@ -264,7 +276,18 @@ export function UpdateNotice({
   const releaseKey = desktop ? `${desktop.channel}:${version}:${desktop.urgency}` : null;
   const release = web?.release ?? (mobileReady ? mobile.availableVersion : ready ? releaseKey : null);
   const collapsed = !applyingDesktop && release && release === minimized;
-  const deferredHere = settings && !web && (mobileReady ? mobile.skipped : deferredRelease === releaseKey && !canDefer);
+  const reminder = mobileReady
+    ? mobile.skipped
+      ? "skip"
+      : undefined
+    : web
+      ? web.skipped
+        ? "skip"
+        : web.deferred
+          ? "later"
+          : undefined
+      : desktop?.reminder;
+  const laterFeedback = web ? "updater.pausedInTab" : desktop ? "updater.pausedThisSession" : "updater.deferred";
   const warnDirty = dirty && !offered && !downloading && !mobileReady;
   const phase = failed
     ? "failed"
@@ -333,34 +356,43 @@ export function UpdateNotice({
     );
   }
 
-  const later = async () => {
-    if (mobileReady) api.platform.mobileUpdates?.defer();
-    else if (web) api.platform.webUpdates?.defer();
-    else if (updater) {
-      try {
-        const next = await updater.dismiss?.();
-        setDesktop(next ?? null);
-      } catch {
-        api.overlays.toast(t("updater.errorGeneric"), { kind: "err" });
+  const chooseReminder = async (action: "later" | "skip") => {
+    if (busy || savingReminder) return;
+    if (mobileReady) {
+      if (action === "skip") api.platform.mobileUpdates?.skip?.();
+      else api.platform.mobileUpdates?.defer();
+    } else if (web) {
+      const updates = api.platform.webUpdates;
+      if (!updates || updates.getState().release !== web.release) return;
+      const ok = action === "skip" ? web.buildId && updates.skip?.(web.buildId) : updates.defer(web.buildId) !== false;
+      if (!ok) {
+        api.overlays.toast(t("updater.reminderFailed"), { kind: "err" });
         return;
       }
+    } else if (updater && desktopOffer?.availableVersion) {
+      setSavingReminder(true);
+      try {
+        const next = updater.setReminder
+          ? await updater.setReminder({
+              action,
+              channel: desktopOffer.channel,
+              version: desktopOffer.availableVersion,
+              urgency: desktopOffer.urgency ?? "normal",
+            })
+          : await updater.dismiss?.();
+        if (next) setDesktop((current) => (current === desktopOffer ? next : current));
+        if (settings && !updater.setReminder) api.overlays.toast(t("updater.remindersOff"));
+      } catch {
+        api.overlays.toast(t("updater.reminderFailed"), { kind: "err" });
+        return;
+      } finally {
+        setSavingReminder(false);
+      }
     }
-    if (settings && !web) {
-      setDeferredRelease(releaseKey);
-      return;
-    }
-    if (settings) api.ui.getState().set(() => ({ settings: null, settingsTarget: null }));
-    api.overlays.toast(t("updater.deferred"), {
+    if (settings) return;
+    api.overlays.toast(t(action === "skip" ? "updater.remindersOff" : laterFeedback), {
       action: { label: t("set.about"), run: () => api.openSettings("about", "set.desktop.updates") },
     });
-  };
-
-  const skip = () => {
-    api.platform.mobileUpdates?.skip?.();
-    if (!settings)
-      api.overlays.toast(t("updater.remindersOff"), {
-        action: { label: t("set.about"), run: () => api.openSettings("about", "set.desktop.updates") },
-      });
   };
 
   const apply = async () => {
@@ -506,18 +538,19 @@ export function UpdateNotice({
                   ? t("maintenance.integrity")
                   : t(offered ? "updater.downloadFailed" : warnDirty ? "updater.unsaved" : "updater.applyFailed")}
           </p>
-        ) : deferredHere ? (
-          <p role="status" className="update-muted">
-            <Icon name="check" cls="xs" />
-            {t("updater.remindersOff")}
-          </p>
-        ) : transfer ? (
+        ) : settings && reminder ? null : transfer ? (
           <p className="update-stats num">
             {formatSize(transfer.transferred, language)} / {formatSize(transfer.total, language)}
             {transfer.bytesPerSecond ? <span>{formatSize(transfer.bytesPerSecond, language, true)}</span> : null}
           </p>
         ) : verifying ? null : !summary || settings || (!offered && !downloading) || web ? (
           <p>{effect}</p>
+        ) : null}
+        {settings && reminder ? (
+          <p role="status" className="update-muted">
+            <Icon name={reminder === "later" ? "clock" : "check"} cls="xs" />
+            {t(reminder === "later" ? laterFeedback : "updater.remindersOff")}
+          </p>
         ) : null}
       </div>
       {!applyingDesktop && (
@@ -559,20 +592,34 @@ export function UpdateNotice({
             </div>
           ) : (
             <div className="update-choices">
-              {mobileReady && !mobile.skipped && api.platform.mobileUpdates?.skip ? (
-                <button type="button" className="btn ghost" disabled={busy} onClick={skip}>
+              {canSkip ? (
+                <button
+                  type="button"
+                  className={desktop || web ? "btn ghost update-skip" : "btn ghost"}
+                  disabled={busy || savingReminder}
+                  onClick={() => chooseReminder("skip")}
+                >
                   {t("updater.skipVersion")}
                 </button>
               ) : null}
               {canDefer ? (
-                <button type="button" className="btn ghost" disabled={busy} onClick={later}>
+                <button
+                  type="button"
+                  className={desktop || web ? "btn" : "btn ghost"}
+                  disabled={busy || savingReminder}
+                  onClick={() => chooseReminder("later")}
+                >
                   {t("updater.later")}
                 </button>
               ) : null}
               <button
                 type="button"
                 className="btn primary"
-                disabled={busy || (needsRecheck ? !updater : offered ? !updater?.download : !mobileReady && dirty)}
+                disabled={
+                  busy ||
+                  savingReminder ||
+                  (needsRecheck ? !updater : offered ? !updater?.download : !mobileReady && dirty)
+                }
                 aria-busy={busy || undefined}
                 onClick={apply}
               >

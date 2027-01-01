@@ -295,6 +295,32 @@ function itemIndexStatus(item: Item): string | null {
   }
 }
 
+const CONVERSATION_EVENT_WINDOW = 1_500;
+
+/** Apply the same limit before loading rows and after overlaying live items. */
+export function fitsConversationDelta(turns: number, items: number): boolean {
+  return turns <= 20 && items <= 200;
+}
+
+type ConversationChange =
+  | { type: "turn.upserted"; agentId: string; turnId: string }
+  | { type: "item.upserted"; agentId: string; itemId: string; turnId: string }
+  | { type: "item.removed"; agentId: string; itemId: string };
+
+/** Keep identifiers only. The authoritative rows can change after an event, including via silent checkpoints. */
+function conversationChange(event: NewEvent): ConversationChange | null {
+  switch (event.type) {
+    case "turn.upserted":
+      return { type: event.type, agentId: event.turn?.agentId, turnId: event.turn?.id };
+    case "item.upserted":
+      return { type: event.type, agentId: event.item?.agentId, itemId: event.item?.id, turnId: event.item?.turnId };
+    case "item.removed":
+      return { type: event.type, agentId: event.agentId, itemId: event.itemId };
+    default:
+      return null;
+  }
+}
+
 function agentSeqOwner(event: NewEvent): string | null {
   switch (event.type) {
     case "turn.upserted":
@@ -326,6 +352,9 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     rollback: (() => void)[];
   } | null = null;
   private publishQueue: Array<HostEvent | EphemeralEvent> = [];
+  private readonly recentChanges = new Array<{ seq: number; change: ConversationChange | null }>(
+    CONVERSATION_EVENT_WINDOW,
+  );
   private publishHead = 0;
   private drainingPublish = false;
   private afterCommitDepth = 0;
@@ -441,6 +470,15 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     // (e.g. notifications.record inside onTurnFinished/onAgentStateChanged) or subscriber writes
     // always queue behind these lower-seq events and can never publish out of seq order.
     if (committed.length > 0) {
+      // A surrounding SQLite transaction can still roll back and reuse its sequence numbers.
+      if (!this.db.inTransaction) {
+        for (const event of committed) {
+          this.recentChanges[event.seq % CONVERSATION_EVENT_WINDOW] = {
+            seq: event.seq,
+            change: conversationChange(event),
+          };
+        }
+      }
       this.publishQueue.push(...committed);
     }
     this.afterCommitDepth++;
@@ -1065,27 +1103,26 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   pruneEvents(keep: number, maxBytes = 32 * 1024 * 1024, minKeep = 500) {
     this.db.stmt<[number]>("DELETE FROM events WHERE seq <= (SELECT max(seq) FROM events) - ?").run(keep);
     if (maxBytes <= 0) return;
+    // Ask SQLite for stored byte lengths without reading each JSON overflow page.
     const stats = this.db
       .stmt<[], { total_bytes: number; row_count: number }>(
-        "SELECT COALESCE(SUM(length(CAST(data AS BLOB))), 0) AS total_bytes, count(*) AS row_count FROM events",
+        "SELECT COALESCE(SUM(octet_length(data)), 0) AS total_bytes, count(*) AS row_count FROM events",
       )
       .get();
     if (!stats || stats.total_bytes <= maxBytes || stats.row_count <= minKeep) return;
     const rows = this.db
-      .stmt<[], { seq: number; bytes: number }>(
-        "SELECT seq, length(CAST(data AS BLOB)) AS bytes FROM events ORDER BY seq DESC",
-      )
-      .all();
+      .stmt<[], { seq: number; bytes: number }>("SELECT seq, octet_length(data) AS bytes FROM events ORDER BY seq DESC")
+      .iterate();
     let accBytes = 0;
+    let retained = 0;
     let keepFromSeq: number | null = null;
-    for (let i = 0; i < rows.length; i++) {
-      const row = rows[i];
-      if (!row) continue;
+    for (const row of rows) {
       accBytes += row.bytes;
-      if (i >= minKeep && accBytes > maxBytes) {
+      if (retained >= minKeep && accBytes > maxBytes) {
         keepFromSeq = row.seq;
         break;
       }
+      retained++;
     }
     if (keepFromSeq !== null) {
       this.db.stmt<[number]>("DELETE FROM events WHERE seq <= ?").run(keepFromSeq);
@@ -3235,7 +3272,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     if (page.turns.length <= 1) return page;
     const itemSizes = this.db
       .stmt<[string, string], { turn_id: string; bytes: number }>(
-        `SELECT turn_id, SUM(length(CAST(data AS BLOB))) AS bytes
+        `SELECT turn_id, SUM(octet_length(data)) AS bytes
          FROM items WHERE agent_id = ? AND turn_id IN (SELECT value FROM json_each(?))
          GROUP BY turn_id`,
       )
@@ -3267,10 +3304,35 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     };
   }
 
+  /** Read a cold prefix from SQLite and reuse only a contiguous, committed suffix. */
+  private *conversationChanges(agentId: string, since: number, through: number): Generator<ConversationChange> {
+    let coldEnd = through;
+    while (coldEnd > since && this.recentChanges[coldEnd % CONVERSATION_EVENT_WINDOW]?.seq === coldEnd) coldEnd--;
+    if (coldEnd > since) {
+      // The caller bounds this range. Read just the bodies in one batch, without projecting
+      // entire events for replay. Only matching IDs can lead to a current row lookup.
+      const rows = this.db
+        .stmt<[number, number], DataRow>("SELECT data FROM events WHERE seq > ? AND seq <= ? ORDER BY seq")
+        .all(since, coldEnd);
+      for (const { data } of rows) {
+        if (!data.includes(agentId)) continue;
+        if (!data.includes("turn.upserted") && !data.includes("item.upserted") && !data.includes("item.removed"))
+          continue;
+        const event = this.parseJson<NewEvent>(data, "events");
+        const change = event && conversationChange(event);
+        if (change?.agentId === agentId) yield change;
+      }
+    }
+    for (let seq = coldEnd + 1; seq <= through; seq++) {
+      const change = this.recentChanges[seq % CONVERSATION_EVENT_WINDOW]?.change;
+      if (change?.agentId === agentId) yield change;
+    }
+  }
+
   conversationDeltaSince(
     agentId: string,
     sinceSeq: number,
-    maxEventScan = 1500,
+    maxEventScan = CONVERSATION_EVENT_WINDOW,
   ): { turns: Turn[]; items: Item[]; removedItemIds: string[] } | null {
     const currentSeq = this.lastSeq();
     if (
@@ -3282,41 +3344,25 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     ) {
       return null;
     }
-    const rows = sinceSeq === currentSeq ? [] : this.eventsSinceRaw(sinceSeq, maxEventScan + 1);
-    if (rows.length > maxEventScan) return null;
     const changedTurnIds = new Set<string>();
     const changedItemIds = new Set<string>();
     const removedItemIds = new Set<string>();
-    for (const row of rows) {
-      if (!row.data.includes(agentId)) continue;
-      if (
-        !row.data.includes("turn.upserted") &&
-        !row.data.includes("item.upserted") &&
-        !row.data.includes("item.removed")
-      ) {
-        continue;
-      }
-      const parsed = this.parseJson<Record<string, unknown>>(row.data, "events");
-      if (!parsed) continue;
-      if (parsed.type === "turn.upserted") {
-        const turn = parsed.turn as { agentId?: unknown; id?: unknown } | undefined;
-        if (turn?.agentId === agentId && typeof turn.id === "string") {
-          changedTurnIds.add(turn.id);
+    for (const change of this.conversationChanges(agentId, sinceSeq, currentSeq)) {
+      if (change.type === "item.removed") {
+        if (typeof change.itemId !== "string") continue;
+        changedItemIds.delete(change.itemId);
+        removedItemIds.add(change.itemId);
+      } else {
+        if (change.type === "item.upserted") {
+          if (typeof change.itemId !== "string") continue;
+          removedItemIds.delete(change.itemId);
+          changedItemIds.add(change.itemId);
         }
-      } else if (parsed.type === "item.upserted") {
-        const item = parsed.item as { agentId?: unknown; id?: unknown; turnId?: unknown } | undefined;
-        if (item?.agentId === agentId && typeof item.id === "string") {
-          removedItemIds.delete(item.id);
-          changedItemIds.add(item.id);
-          if (typeof item.turnId === "string") changedTurnIds.add(item.turnId);
-        }
-      } else if (parsed.type === "item.removed") {
-        if (parsed.agentId === agentId && typeof parsed.itemId === "string") {
-          changedItemIds.delete(parsed.itemId);
-          removedItemIds.add(parsed.itemId);
-        }
+        if (typeof change.turnId === "string") changedTurnIds.add(change.turnId);
       }
     }
+    // Larger deltas already require a fresh page. Don't load the same bodies twice.
+    if (!fitsConversationDelta(changedTurnIds.size, changedItemIds.size)) return null;
     const turns: Turn[] = [];
     for (const turnId of changedTurnIds) {
       const turn = this.turn(turnId);
