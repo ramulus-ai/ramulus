@@ -97,7 +97,7 @@ import { ActivitySlot } from "./ActivitySection.tsx";
 import { ExecChip } from "./AgentPicker.tsx";
 import { writeClipboardText } from "./actions.tsx";
 import { formatContextTokens } from "./CarriedContextCard.tsx";
-import { type AttachMenuAction, type ComposerAttachMenuProps, composerControlVisible } from "./ComposerAttachMenu.tsx";
+import type { AttachMenuAction, ComposerAttachMenuProps } from "./ComposerAttachMenu.tsx";
 
 import { ComposerSurface, useComposerSurface } from "./ComposerSurface.tsx";
 import { useComposerPicker, useComposerTriggerState } from "./ComposerTriggerPop.tsx";
@@ -2416,7 +2416,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
   });
   const placeholder = surface.placeholder({
     blocked: hardBlocked,
-    running: !!p.running || (isMobile && openingConversation && sending),
+    running: Boolean(p.running || (isMobile && openingConversation && sending)),
     start: p.newDraft ? t("composer.ph.new") : undefined,
   });
 
@@ -2554,10 +2554,6 @@ export const Composer = memo(function Composer(p: ComposerProps) {
         onFiles: ingestFiles,
       }),
     captureScreen: api.platform.desktop?.captureScreen ? (mode) => void snapScreen(mode) : undefined,
-    insertAt: () => {
-      dismissedTriggerRef.current = null;
-      editorRef.current?.triggerSymbol("@");
-    },
     insertHash:
       currentWsObj?.git && !currentWsObj.unavailable
         ? () => {
@@ -3298,6 +3294,7 @@ export const Composer = memo(function Composer(p: ComposerProps) {
           ),
           hidden: voiceDictation.phase !== "idle",
           attachments,
+          mention: picker.menuItem,
           onFind: p.onFind,
           controls: (
             <>
@@ -3474,7 +3471,6 @@ function useAttachmentMenu(p: {
   pickImage: (anchor: HTMLElement) => void;
   pickFile: (anchor: HTMLElement) => void;
   captureScreen?: ((mode: "screen" | "window") => void) | undefined;
-  insertAt: () => void;
   insertHash: (() => void) | undefined;
   insertSlash: () => void;
   goal?: ComposerAttachMenuProps["goal"];
@@ -3560,17 +3556,7 @@ function useAttachmentMenu(p: {
         ]
       : [];
 
-    const insert: AttachMenuAction[] = [
-      {
-        id: "mention",
-        label: t("composer.attach.ref"),
-        detail: t("composer.attach.refDetail"),
-        icon: "at",
-        shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
-        ...(p.virtualKb ? {} : { kbd: "@" }),
-        run: p.insertAt,
-      },
-    ];
+    const insert: AttachMenuAction[] = [];
     if (p.insertHash) {
       insert.push({
         id: "changes",

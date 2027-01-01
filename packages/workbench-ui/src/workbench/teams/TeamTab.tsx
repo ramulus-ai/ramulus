@@ -388,7 +388,7 @@ function DraftCommands({
     if (!draft.text) setPreviewMode(false);
   }, [draft.text, setPreviewMode]);
   const state = useComposerTriggerState();
-  const { trigger, setTrigger, dismissedTriggerRef } = state;
+  const { trigger, setTrigger } = state;
   const search = useTeamMentions(target, session, !hidden && trigger?.kind === "@", !offline);
   const candidates = useFileTriggers(trigger, t, search.files);
   const picker = useComposerPicker(state, surface, {
@@ -441,20 +441,8 @@ function DraftCommands({
       }}
       toolbar={{
         onFind: start ? undefined : onFind,
-        insert: [
-          {
-            id: "at",
-            label: t("composer.mentionFiles"),
-            icon: "at",
-            kbd: surface.isVirtualKb ? undefined : "@",
-            disabled: disabled || previewMode,
-            run: () => {
-              dismissedTriggerRef.current = null;
-              editorRef.current?.triggerSymbol("@");
-            },
-          },
-          audience,
-        ],
+        mention: picker.menuItem,
+        insert: [audience],
         controls: (
           <>
             {picker.mention}

@@ -420,10 +420,10 @@ it("shares the editor menu and send shortcut without offering personal tools", (
   const menu = popover.mock.calls[0]?.[1](() => {});
   expect(menu.props.attachments).toEqual([]);
   expect(menu.props.insert.map((item: { id: string }) => item.id)).toEqual([
+    "mention",
     "expand",
     "code",
     "find",
-    "at",
     "audience",
   ]);
   expect(menu.props.tools).toBeUndefined();

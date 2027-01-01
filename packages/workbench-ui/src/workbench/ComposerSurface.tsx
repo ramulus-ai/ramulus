@@ -15,7 +15,12 @@ import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { resolveShortcutEvent, type ShortcutId } from "../state/shortcuts.ts";
 import { useOptionalUi, useShortcutChord, useUi } from "../state/ui-store.ts";
 import { ChristmasTrim } from "./ChristmasTrim.tsx";
-import { type AttachMenuAction, type ComposerAttachMenuProps, openComposerAttachMenu } from "./ComposerAttachMenu.tsx";
+import {
+  type AttachMenuAction,
+  type ComposerAttachMenuProps,
+  composerControlVisible,
+  openComposerAttachMenu,
+} from "./ComposerAttachMenu.tsx";
 import { StopButton, SubmitButton } from "./ComposerButtons.tsx";
 import { ComposerModeBar, useExpandedSurfaceMotion } from "./ComposerModeBar.tsx";
 import { composerSendChord, handleComposerSendKey } from "./composer-keys.ts";
@@ -163,6 +168,7 @@ export function ComposerSurface({
     input: InputOptions;
     toolbar: Omit<ComponentPropsWithoutRef<typeof ComposerToolbar>, "mobile" | "children" | "controls" | "leading"> & {
       controls?: ReactNode;
+      mention: AttachMenuAction;
       insert?: readonly AttachMenuAction[];
       before?: (stop: ReactNode) => ReactNode;
       extra?: ReactNode;
@@ -203,7 +209,7 @@ export function ComposerSurface({
   const api = useShell();
   const t = useT();
   const mobile = useFormTier() === "mobile";
-  const { before, onFind, attachments, insert, extra, pending, commandButton, submit, stop, ...bar } = toolbar;
+  const { before, onFind, attachments, mention, insert, extra, pending, commandButton, submit, stop, ...bar } = toolbar;
   const stopLabel = t(stop?.stopping ? "composer.stopping" : "composer.stop");
   const stopButton = stop ? (
     <StopButton
@@ -300,6 +306,11 @@ export function ComposerSurface({
                   ...menu,
                   attachments: menu?.attachments ?? [],
                   insert: [
+                    {
+                      ...mention,
+                      shortcutOnly: composerControlVisible(anchor, "[data-composer-mention]"),
+                      disabled: hardBlocked || input.previewMode,
+                    },
                     ...(menu?.insert ?? []),
                     {
                       id: "expand",

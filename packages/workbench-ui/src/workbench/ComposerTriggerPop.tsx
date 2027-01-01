@@ -8,6 +8,7 @@ import { useT } from "../i18n.tsx";
 import { AgentMark, ExecMark, FileIcon, Icon } from "../icons.tsx";
 import { useTabHidden } from "../shell/context.ts";
 import { SurfacePending } from "../ui/SurfacePending.tsx";
+import type { AttachMenuAction } from "./ComposerAttachMenu.tsx";
 import type { ComposerEditorHandle, ComposerTrigger, TriggerKind } from "./ComposerEditor.tsx";
 import { InlineTokenIcon } from "./inline-token-icons.tsx";
 import { attentionKey, stateKey } from "./labels.ts";
@@ -181,6 +182,18 @@ export function useComposerPicker(
       onScrollKeepFocus={cancelBlur}
     />
   ) : null;
+  function insertMention() {
+    dismissedTriggerRef.current = null;
+    editorRef.current?.triggerSymbol("@");
+  }
+  const menuItem: AttachMenuAction = {
+    id: "mention",
+    label: options.headingLabel ?? t("composer.attach.ref"),
+    ...(options.headingLabel ? {} : { detail: t("composer.attach.refDetail") }),
+    icon: "at",
+    kbd: isVirtualKb ? undefined : "@",
+    run: insertMention,
+  };
   const mention = (
     <button
       type="button"
@@ -204,15 +217,14 @@ export function useComposerPicker(
           dismiss();
           editorRef.current?.focus();
         } else {
-          dismissedTriggerRef.current = null;
-          editorRef.current?.triggerMention();
+          insertMention();
         }
       }}
     >
       <Icon name="at" />
     </button>
   );
-  return { input, popup, mention };
+  return { input, popup, mention, menuItem };
 }
 
 function HighlightText({ text, query }: { text: string; query: string }) {
