@@ -53,9 +53,9 @@ import { fileRevealItems, resolveLocalWorkspaceFilePath } from "../model/file-re
 import { openRamulusUri } from "../model/ramulus-navigation.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
 import type { SaveClientFileMode } from "../platform.ts";
-import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
+import { useCssZoom, useFormTier, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
-import { isTouchContextMenu, triggerHaptic } from "../shell/environment.ts";
+import { isTouchContextMenu, triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { isComposerMorphing, isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
 import { canAnimateStage } from "../shell/stage-motion.ts";
 import { usePressMenu } from "../shell/use-press-menu.ts";
@@ -65,7 +65,7 @@ import { ComposioConnectCards } from "../ui/ComposioConnectCard.tsx";
 import { Disclosure } from "../ui/Disclosure.tsx";
 import { motionTime } from "../ui/gesture-motion.ts";
 import type { MenuItem } from "../ui/overlays.tsx";
-import { LoadingDots } from "../ui/SurfacePending.tsx";
+import { LoadingDots, SurfacePending } from "../ui/SurfacePending.tsx";
 import { useDelayedPending } from "../ui/use-delayed-pending.ts";
 import { useLongPress } from "../ui/use-long-press.ts";
 import { observeReadingOffset } from "../ui/virtual-scroll.ts";
@@ -121,7 +121,7 @@ import { resolveCompanionBubbleTone } from "./companion-bubble-tone.ts";
 import { buildCompanionFailureView, extractRawErrorFromNotice } from "./companion-failure.ts";
 import { useLiveCompanionPose } from "./companion-motion.ts";
 import { buildQuoteExcerpt, type CompanionReplyQuote, parseQuotedMessage } from "./companion-reply-quote.ts";
-import { createTailMotion } from "./companion-tail-motion.ts";
+import { createTailMotion, MAX_SEND_TRAVEL_X } from "./companion-tail-motion.ts";
 import { companionOpening, companionReplyKey } from "./companion-transcript.ts";
 import { formatShortDuration, turnActionKey } from "./display-status.ts";
 import { openCompanionMessageRef } from "./open-ref.ts";
@@ -130,7 +130,6 @@ import {
   useCompanionActions,
   useCompanionArtifactUrl,
   useCompanionDelegations,
-  useCompanionSlice,
   type useCompanionVoice,
   useCompanionWorkers,
   usePatReaction,
@@ -247,9 +246,14 @@ function formatDayDivider(ts: number, locale: string, t: ReturnType<typeof useT>
   }
 }
 
-function formatShortTime(ts: number, locale?: string): string {
+// Reuse the active locale's formatter across virtual row mounts and live edits.
+let shortTime: { locale: string; formatter: Intl.DateTimeFormat } | undefined;
+function formatShortTime(ts: number, locale: string): string {
   try {
-    return new Date(ts).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
+    if (shortTime?.locale !== locale) {
+      shortTime = { locale, formatter: new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit" }) };
+    }
+    return shortTime.formatter.format(ts);
   } catch {
     return "";
   }
@@ -1078,10 +1082,12 @@ function buildStreamItems(messages: readonly CompanionPublicMessage[]): StreamIt
     const msg = messages[i];
     if (!msg) continue;
     const day = dayKey(msg.createdAt);
-    if (day !== prevDay) {
-      prevDay = day;
+    // The first day label sits beside the history pager. Its key would disappear
+    // when an older page starts on the same day, losing the top scroll anchor.
+    if (prevDay !== null && day !== prevDay) {
       items.push({ kind: "date", key: `day:${day}:${msg.messageId}`, at: msg.createdAt });
     }
+    prevDay = day;
     addMessageSettlementKeys(settlement, msg);
     if (messageHasDelegationRef(msg)) delegationMessages.set(msg.messageId, msg);
     messageItemIndexes[i] = items.length;
@@ -1421,9 +1427,7 @@ export const CompanionStream = memo(function CompanionStream({
     targets: delegationTargets,
     replyDelegation,
   } = useCompanionDelegations(delegationMessages.size > 0 ? companion.companionId : null);
-  const triggers = useCompanionSlice(companion.companionId, (s) => s.companionTriggers?.[companion.companionId]);
   const delegationsById = useMemo(() => new Map(delegations.map((d) => [d.delegationId, d])), [delegations]);
-  const triggersById = useMemo(() => new Map(triggers?.map((tr) => [tr.triggerId, tr])), [triggers]);
   const lightbox = useImageLightbox();
   const backdrop = companion.appearance.backdropPreset ?? "none";
   const [previewArtifact, setPreviewArtifact] = useState<CompanionArtifact | null>(null);
@@ -1484,8 +1488,9 @@ export const CompanionStream = memo(function CompanionStream({
   const [answeringChoice, setAnsweringChoice] = useState<string | null>(null);
   const [copiedMsgId, setCopiedMsgId] = useState<string | null>(null);
   const copyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const [viewportBucket, setViewportBucket] = useState("wide");
+  const viewportBucket = useRef<string | null>(null);
   const viewportWidth = useRef(0);
+  const viewportHeight = useRef(0);
   const autoReadDoneRef = useRef<Set<string>>(new Set());
   const mountHighWaterRef = useRef<{ companionId: string; seeded: boolean; maxSeq: number }>({
     companionId: companion.companionId,
@@ -1522,16 +1527,16 @@ export const CompanionStream = memo(function CompanionStream({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
-    const update = () => {
-      const tier = document.documentElement.dataset.tier || "wide";
-      const width = el.clientWidth;
-      if (width <= 0) return;
+    // The virtualizer already observes layout. Keep the estimates up to date
+    // without forcing a layout read and a second React commit on every open.
+    const ro = new ResizeObserver(([entry]) => {
+      if (!entry || entry.contentRect.width <= 0) return;
+      const { width, height } = entry.contentRect;
       viewportWidth.current = width;
-      const bucket = `${tier}:${Math.max(1, Math.round(width / 160))}`;
-      setViewportBucket(bucket);
-    };
-    update();
-    const ro = new ResizeObserver(update);
+      viewportHeight.current = height;
+      const tier = document.documentElement.dataset.tier || "wide";
+      viewportBucket.current = `${tier}:${Math.max(1, Math.round(width / 160))}`;
+    });
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
@@ -1543,11 +1548,14 @@ export const CompanionStream = memo(function CompanionStream({
   );
 
   const tabHidden = useTabHidden();
+  const mobile = useFormTier() === "mobile";
+  const { input } = useDeviceEnvironment();
+  const showSideTools = !mobile || (input.primaryPointer === "fine" && input.canHover);
   const windowForeground = useWindowForeground();
   const overlayCovered = useOptionalUi((s) => s.settings !== null || s.onboarding, false);
   const getRowCacheKey = useCallback(
-    (rowKey: string) => `${hostId ?? "local"}::${companion.companionId}::${viewportBucket}::${rowKey}`,
-    [hostId, companion.companionId, viewportBucket],
+    (rowKey: string) => `${hostId ?? "local"}::${companion.companionId}::${viewportBucket.current}::${rowKey}`,
+    [hostId, companion.companionId],
   );
   const getRowCacheKeyRef = useRef(getRowCacheKey);
   getRowCacheKeyRef.current = getRowCacheKey;
@@ -1559,6 +1567,7 @@ export const CompanionStream = memo(function CompanionStream({
   const following = atBottom && !hasNewer && scrollAnchorSeq === null;
   const setFollowing = useCallback(
     (next: boolean) => {
+      if (atBottomRef.current === next) return;
       if (!next) tailMotion.cancel();
       atBottomRef.current = next;
       setAtBottom(next);
@@ -1594,6 +1603,7 @@ export const CompanionStream = memo(function CompanionStream({
     lastAutoNewerAtRef.current = 0;
   }
 
+  const hasItems = items.length > 0;
   // biome-ignore lint/correctness/useExhaustiveDependencies: re-measure scrollMargin when zoom, older pager, or initial list mount changes
   useLayoutEffect(() => {
     const list = listRef.current;
@@ -1607,7 +1617,10 @@ export const CompanionStream = memo(function CompanionStream({
       }
       if (scroller.clientHeight <= 0) return;
       const visualOffset = list.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
-      const next = Math.max(0, Math.round(visualOffset / cssZoomRef.current - tailMotion.offset + scroller.scrollTop));
+      const next = Math.max(
+        0,
+        Math.round(visualOffset / cssZoomRef.current - tailMotion.offsetFor(list) + scroller.scrollTop),
+      );
       marginMeasuredRef.current = { cssZoom: cssZoomRef.current, hasOlder };
       setScrollMargin((prev) => (Math.abs(prev - next) > 1 ? next : prev));
     };
@@ -1617,7 +1630,9 @@ export const CompanionStream = memo(function CompanionStream({
       prevMeasured.cssZoom !== cssZoom ||
       prevMeasured.hasOlder !== hasOlder ||
       typeof ResizeObserver === "undefined";
-    if (needsSyncMeasure) {
+    // A pinned phone transcript flows from the bottom. Its first resize
+    // supplies the leading inset before paint without an extra layout flush.
+    if (needsSyncMeasure && (!mobile || !atBottomRef.current || typeof ResizeObserver === "undefined")) {
       measureMargin();
     }
     const stopKeyboardAnim = subscribeKeyboardAnimating((animating) => {
@@ -1638,7 +1653,7 @@ export const CompanionStream = memo(function CompanionStream({
       stopKeyboardAnim();
       ro.disconnect();
     };
-  }, [cssZoom, hasOlder, items.length, tabHidden, tailMotion]);
+  }, [cssZoom, hasOlder, hasItems, mobile, tabHidden, tailMotion]);
 
   const scrollToFn = useCallback<typeof elementScroll>((offset, options, instance) => {
     const now = Date.now();
@@ -1652,7 +1667,7 @@ export const CompanionStream = memo(function CompanionStream({
       const item = items[index];
       if (!item) return 96;
       if (item.kind === "date") return 38;
-      const cached = ROW_HEIGHT_CACHE.get(getRowCacheKey(item.key));
+      const cached = viewportBucket.current && ROW_HEIGHT_CACHE.get(getRowCacheKey(item.key));
       if (cached) return cached;
       const w = viewportWidth.current || (typeof window !== "undefined" ? Math.min(720, window.innerWidth) : 640);
       const lineW = Math.max(200, Math.min(680, w - 48));
@@ -1691,6 +1706,10 @@ export const CompanionStream = memo(function CompanionStream({
     [getRowCacheKey, items],
   );
 
+  const [initialRect] = useState(() => ({
+    width: typeof window !== "undefined" ? window.innerWidth : 640,
+    height: typeof window !== "undefined" ? Math.max(360, window.innerHeight - 180) : 640,
+  }));
   const initialCompanionOffset = useCallback(() => {
     const el = scrollRef.current;
     const curTop = el?.scrollTop ?? 0;
@@ -1698,20 +1717,27 @@ export const CompanionStream = memo(function CompanionStream({
     if (!atBottomRef.current || items.length === 0) return 0;
     let total = 0;
     for (let i = 0; i < items.length; i++) total += estimateCompanionRow(i);
-    const ch = el?.clientHeight || (typeof window !== "undefined" ? Math.max(360, window.innerHeight - 180) : 640);
+    const ch = el?.clientHeight || initialRect.height;
     return Math.max(0, total - ch);
-  }, [estimateCompanionRow, items.length]);
+  }, [estimateCompanionRow, initialRect.height, items.length]);
 
-  // On a send from history, the virtual offset still describes the old
-  // viewport. Mount the destination rows before measuring the new bottom.
+  // On first load or a send from history the offset still describes the old
+  // viewport. Estimate one screen from the tail, then add overscan only once.
   const extractRange = useCallback<typeof defaultRangeExtractor>(
     (range) => {
-      if (!following || range.endIndex + range.overscan >= range.count - 1) return defaultRangeExtractor(range);
+      if (!following) return defaultRangeExtractor(range);
       const endIndex = range.count - 1;
-      const visible = Math.max(range.endIndex - range.startIndex, range.overscan * 2);
-      return defaultRangeExtractor({ ...range, startIndex: Math.max(0, endIndex - visible), endIndex });
+      if (range.endIndex === endIndex && (!mobile || viewportHeight.current)) return defaultRangeExtractor(range);
+      let startIndex = endIndex;
+      let height = estimateCompanionRow(endIndex);
+      const viewport = viewportHeight.current || initialRect.height;
+      while (startIndex > 0 && height < viewport) height += estimateCompanionRow(--startIndex);
+      // A previously hidden Activity can report a one-row range as it
+      // attaches. Retain the prepared screen until the first real resize.
+      if (range.endIndex === endIndex) startIndex = Math.min(startIndex, range.startIndex);
+      return defaultRangeExtractor({ ...range, startIndex, endIndex });
     },
-    [following],
+    [following, mobile, estimateCompanionRow, initialRect.height],
   );
   // A retained list already has a range for the reveal frame. Reattach
   // the virtualizer from the first resize notification, after normal layout,
@@ -1733,18 +1759,31 @@ export const CompanionStream = memo(function CompanionStream({
           const key = instance.options.getItemKey(idx);
           const cached = instance.itemSizeCache.get(key);
           if (cached !== undefined) return cached;
+          // Refs attach between Markdown DOM writes. Let the observer measure
+          // the whole batch once when pinned, preserving synchronous anchors
+          // for readers paging through history.
+          if (following && typeof ResizeObserver !== "undefined") return instance.options.estimateSize(idx);
         }
         const rectH = el.getBoundingClientRect().height / zoom;
         h = rectH > 0 ? rectH : (el as HTMLElement).offsetHeight;
       }
+      if (h <= 0) {
+        const idx = instance.indexFromElement(el);
+        return instance.itemSizeCache.get(instance.options.getItemKey(idx)) ?? instance.options.estimateSize(idx);
+      }
       const rowKey = (el as HTMLElement).dataset?.rowKey;
-      if (h > 0 && rowKey) setCachedHeight(getRowCacheKeyRef.current(rowKey), Math.round(h));
+      if (rowKey && viewportBucket.current) setCachedHeight(getRowCacheKeyRef.current(rowKey), Math.round(h));
       return h;
     },
     estimateSize: estimateCompanionRow,
     initialOffset: initialCompanionOffset,
+    // Mount a prepared phone tail in the first commit, before the scroll
+    // element attaches. Use the same viewport estimate as the initial offset.
+    ...(mobile && following ? { initialRect } : {}),
     scrollMargin,
-    overscan: 6,
+    // One spare row covers the pinned edge. Restore the scrolling buffer
+    // when the reader starts moving back through the conversation.
+    overscan: mobile ? (following ? 1 : 3) : 6,
     rangeExtractor: extractRange,
     anchorTo: following ? "start" : "end",
     scrollEndThreshold: -1,
@@ -1857,44 +1896,54 @@ export const CompanionStream = memo(function CompanionStream({
   // The tail flows in normal layout. Never use a stale estimate as a height
   // floor after a receipt replaces the outbox or a tall row gets shorter.
   const mountedTail = lastRow?.index === items.length - 1;
-  const lastViewportHeight = useRef(0);
+  const lastPin = useRef<{ top: number; height: number; width: number } | null>(null);
   const pinCommittedTail = useCallback(
-    (growth?: "line" | "outbox" | "reply") => {
+    (change?: "line" | "outbox" | "reply" | "typing" | "resize") => {
       const el = scrollRef.current;
-      if (!el || tabHidden || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null || el.clientHeight <= 0)
+      if (!el || tabHidden || !atBottomRef.current || hasNewer || scrollAnchorSeq !== null) {
+        lastPin.current = null;
         return;
+      }
       const height = el.clientHeight;
-      const folding = height > lastViewportHeight.current && lastViewportHeight.current > 0;
-      lastViewportHeight.current = height;
+      if (height <= 0) return;
+      const width = el.clientWidth;
       const bottom = Math.max(0, el.scrollHeight - height);
       const top = el.scrollTop;
+      const prev = lastPin.current;
       if (bottom - top > 1) {
         const now = Date.now();
         programmaticScrollAtRef.current = now;
         markThreadScrollWrite(el, now);
         el.scrollTop = bottom;
-        const inner = innerRef.current;
-        if (growth && inner && !isKeyboardAnimating() && !isComposerMorphing() && !prefersReducedMotion()) {
-          // The browser can clamp scrollTop partway through clearing a tall
-          // editor. Only offset the net displacement since the previous frame.
-          const distance = el.scrollTop - Math.max(top, prevScrollTopRef.current);
-          const inserted =
-            growth === "reply"
-              ? listRef.current?.lastElementChild
-              : growth === "outbox"
-                ? inner.querySelector(".companion-outbox-entry:last-child")
-                : null;
-          if (distance > 0)
-            tailMotion.grow(inner, distance, folding, inserted instanceof HTMLElement ? inserted : null);
-        }
       }
-      prevScrollTopRef.current = el.scrollTop;
+      // The browser may already have clamped scrollTop after a shrink or
+      // a composer fold. Count the net travel once, including that clamp.
+      const pinned = el.scrollTop;
+      const distance = pinned - (prev?.top ?? prevScrollTopRef.current);
+      lastPin.current = { top: pinned, height, width };
+      prevScrollTopRef.current = pinned;
+      const inner = innerRef.current;
+      if (!change || !inner || !distance || isKeyboardAnimating() || prefersReducedMotion()) return;
+      // The compact editor may still be morphing when a receipt arrives.
+      // Its own animation accounts for viewport changes only.
+      if ((change === "resize" || isComposerMorphing()) && (prev?.width !== width || prev.height !== height)) return;
+      const inserted =
+        change === "reply"
+          ? listRef.current?.lastElementChild
+          : change === "outbox"
+            ? inner.querySelector(".companion-outbox-entry:last-child")
+            : change === "typing"
+              ? inner.querySelector(".companion-reply-status")
+              : null;
+      tailMotion.move(inner, distance, inserted instanceof HTMLElement ? inserted : null, listRef.current);
     },
     [hasNewer, scrollAnchorSeq, tabHidden, tailMotion],
   );
 
-  // Measure once after React commits, including same-count streaming edits.
-  // ResizeObserver shares the same idempotent write for later media/dock changes.
+  // Insertions need the new bubble's position during the commit. For edits
+  // to the same tail, let the browser measure actual size changes once before
+  // paint rather than forcing layout on every token.
+  const resizeReady = useRef(false);
   const replyPhase = activity === "pending" ? null : activity;
   const tail = messages.at(-1);
   const canShowTyping = !!replyPhase && !tabHidden && !hasNewer && !disconnectNoticeVisible && permissions.length === 0;
@@ -1908,23 +1957,33 @@ export const CompanionStream = memo(function CompanionStream({
   const previousTail = useRef<{
     message: CompanionPublicMessage | undefined;
     pending: string | undefined;
-    typing: string | null;
+    typing: string | null | undefined;
   } | null>(null);
   // biome-ignore lint/correctness/useExhaustiveDependencies: these commits can change the rendered tail
   useLayoutEffect(() => {
     const message = messages.at(-1);
     const pending = visibleOutbox.at(-1)?.commandId;
     const prev = previousTail.current;
-    let growth: "line" | "outbox" | "reply" | undefined;
+    const typing = showTyping ? (replyTurnId ?? null) : undefined;
+    let growth: "line" | "outbox" | "reply" | "typing" | undefined;
     if (prev && pending && pending !== prev.pending) growth = "outbox";
-    else if (prev && !pending && message?.role === "companion") {
-      if (message.seq > (prev.message?.seq ?? 0)) growth = "reply";
-      else if (message.messageId === prev.message?.messageId && message.text !== prev.message.text) growth = "line";
-    }
-    if (prev && !growth && showTyping && !prev.typing && replyTurnId) growth = "line";
-    if (observing) pinCommittedTail(growth);
+    else if (prev?.message && message?.role === "companion" && message.seq > prev.message.seq) growth = "reply";
+    else if (prev && typing !== prev.typing) growth = "typing";
+    else if (
+      prev &&
+      (pending !== prev.pending ||
+        (message && message.messageId === prev.message?.messageId && message !== prev.message))
+    )
+      growth = "line";
+    const sameTail =
+      following &&
+      message &&
+      message.messageId === prev?.message?.messageId &&
+      pending === prev.pending &&
+      typing === prev.typing;
+    if (observing && !(sameTail && resizeReady.current)) pinCommittedTail(growth);
     // The new local bubble owns the send. A receipt replaces it at rest.
-    if (growth && growth !== "line" && following && !tabHidden && !hasNewer && canAnimateStage()) {
+    if ((growth === "outbox" || growth === "reply") && following && !tabHidden && !hasNewer && canAnimateStage()) {
       if (growth === "outbox") {
         const outbox = innerRef.current?.querySelector<HTMLElement>(".companion-outbox-entry:last-child");
         if (outbox) {
@@ -1936,8 +1995,12 @@ export const CompanionStream = memo(function CompanionStream({
             const zoom = cssZoomRef.current || 1;
             // Follow the direction of the draft without sweeping across
             // earlier messages in wide panes or very short conversations.
-            const x = Math.max(-64, Math.min(0, (origin.left - rect.left) / zoom));
-            const y = Math.max(0, Math.min(24, (origin.top - rect.top) / zoom));
+            const x = Math.max(-MAX_SEND_TRAVEL_X, Math.min(0, (origin.left - rect.left) / zoom));
+            // The stream already moves inside its bottom inset. Spend only
+            // the remaining clearance above the dock on the bubble itself.
+            const edge = scrollRef.current?.getBoundingClientRect().bottom ?? rect.bottom;
+            const clearance = (edge - rect.bottom) / zoom - 14;
+            const y = showTyping ? 0 : Math.max(0, Math.min(24, clearance, (origin.top - rect.top) / zoom));
             bubble.style.setProperty("--send-origin", `${x}px ${y}px`);
           }
           outbox.dataset.sending = "true";
@@ -1948,8 +2011,7 @@ export const CompanionStream = memo(function CompanionStream({
         if (row?.dataset.companionMsgId === message.messageId) row.dataset.fromTyping = "true";
       }
     }
-    previousTail.current =
-      following && !tabHidden ? { message, pending, typing: showTyping ? (replyTurnId ?? null) : null } : null;
+    previousTail.current = following && !tabHidden ? { message, pending, typing } : null;
   }, [
     pinCommittedTail,
     observing,
@@ -1970,7 +2032,7 @@ export const CompanionStream = memo(function CompanionStream({
       tailMotion.cancel();
       sendOrigin.current = null;
       previousTail.current = null;
-      lastViewportHeight.current = 0;
+      lastPin.current = null;
     },
     [companion.companionId, tabHidden, tailMotion],
   );
@@ -1978,15 +2040,20 @@ export const CompanionStream = memo(function CompanionStream({
   const syncScrollEdges = useCallback((el: HTMLDivElement | null) => {
     const wrap = wrapRef.current;
     if (!wrap) return;
-    if (!el || el.clientHeight <= 0 || el.scrollHeight <= el.clientHeight + 4) {
-      delete wrap.dataset.scrollTop;
-      delete wrap.dataset.scrollBottom;
-      return;
+    const height = el?.clientHeight ?? 0;
+    const range = height && el ? el.scrollHeight - height : 0;
+    const top = el?.scrollTop ?? 0;
+    // Attribute mutations invalidate the scroller's masks. Write only at an edge.
+    const above = range > 4 && top > 4;
+    const below = range - top > 6;
+    if (above !== (wrap.dataset.scrollTop === "true")) {
+      if (above) wrap.dataset.scrollTop = "true";
+      else delete wrap.dataset.scrollTop;
     }
-    if (el.scrollTop > 4) wrap.dataset.scrollTop = "true";
-    else delete wrap.dataset.scrollTop;
-    if (el.scrollHeight - el.scrollTop - el.clientHeight > 6) wrap.dataset.scrollBottom = "true";
-    else delete wrap.dataset.scrollBottom;
+    if (below !== (wrap.dataset.scrollBottom === "true")) {
+      if (below) wrap.dataset.scrollBottom = "true";
+      else delete wrap.dataset.scrollBottom;
+    }
   }, []);
 
   // A restored reading position can fit entirely after a resize or folding
@@ -2002,16 +2069,20 @@ export const CompanionStream = memo(function CompanionStream({
       return;
     }
     const ro = new ResizeObserver(() => {
+      resizeReady.current = true;
       if (!observing) setObserving(true);
       if (canFitTranscript && !atBottomRef.current && el.clientHeight > 0 && el.scrollHeight <= el.clientHeight + 1) {
         setFollowing(true);
       }
-      pinCommittedTail();
+      pinCommittedTail("resize");
       syncScrollEdges(el);
     });
     ro.observe(inner);
     ro.observe(el);
-    return () => ro.disconnect();
+    return () => {
+      resizeReady.current = false;
+      ro.disconnect();
+    };
   }, [canFitTranscript, observing, pinCommittedTail, setFollowing, syncScrollEdges, tabHidden]);
 
   // A final page of requested history is still a baseline, even though hasNewer flips to false.
@@ -2173,7 +2244,8 @@ export const CompanionStream = memo(function CompanionStream({
       if (!atBottomRef.current || el.scrollTop <= 0) return;
       // Hand the current visual position to native scrolling before releasing
       // the offset, otherwise the first upward gesture would move backwards.
-      if (tailMotion.offset > 0) el.scrollTop -= tailMotion.offset;
+      const offset = listRef.current ? tailMotion.offsetFor(listRef.current) : tailMotion.offset;
+      if (offset > 0) el.scrollTop -= offset;
       setFollowing(false);
     };
     const onWheel = (event: WheelEvent) => {
@@ -2202,6 +2274,22 @@ export const CompanionStream = memo(function CompanionStream({
     const kbWriteAt = Number(el.dataset.kbScrollWriteAt || 0);
     const now = Date.now();
     const isProgrammatic = now - programmaticScrollAtRef.current <= 120 || (kbWriteAt > 0 && now - kbWriteAt <= 160);
+    // A viewport change can clamp the offset before ResizeObserver runs.
+    // Rows wrapping again in the same frame can then leave a large gap.
+    // Wheel and touch gestures release the pin before their scroll event.
+    const pin = lastPin.current;
+    const nearTail = distFromBottom <= 24;
+    if (
+      atBottomRef.current &&
+      !hasNewer &&
+      pin &&
+      distFromBottom > 2 &&
+      maxTop < pin.top &&
+      (pin.height !== el.clientHeight || pin.width !== el.clientWidth || (isProgrammatic && nearTail))
+    ) {
+      pinCommittedTail();
+      return;
+    }
     // A resize can open a gap without any reading gesture. Only upward travel
     // detaches a follower. Returning to the real tail resumes following.
     const nearBottom =
@@ -2209,7 +2297,7 @@ export const CompanionStream = memo(function CompanionStream({
       (distFromBottom <= 2 ||
         (atBottomRef.current &&
           scrollDelta >= -0.5 &&
-          (distFromBottom <= 24 || (scrollDelta <= 0.5 && curTop > 0 && isProgrammatic))));
+          (nearTail || (scrollDelta <= 0.5 && curTop > 0 && isProgrammatic))));
     setFollowing(nearBottom);
     if (nearBottom) setUnseenCount(0);
     syncScrollEdges(el);
@@ -2261,6 +2349,7 @@ export const CompanionStream = memo(function CompanionStream({
     loadingNewer,
     loadingOlder,
     companion.companionId,
+    pinCommittedTail,
     syncScrollEdges,
     triggerLoadNewer,
     triggerLoadOlder,
@@ -2408,12 +2497,8 @@ export const CompanionStream = memo(function CompanionStream({
   const continuing = tail?.messageId === replyKey && visibleOutbox.length === 0;
   const palette = resolveCompanionPalette(companion.appearance);
   const bubbleTone = useMemo(() => resolveCompanionBubbleTone(palette), [palette]);
-  const isEmpty =
-    messages.length === 0 &&
-    visibleOutbox.length === 0 &&
-    status !== "loading" &&
-    !activity &&
-    permissions.length === 0;
+  const noContent = messages.length === 0 && visibleOutbox.length === 0 && !activity && permissions.length === 0;
+  const isEmpty = noContent && status === "ready" && !hasOlder && !hasNewer;
   const opening = isEmpty ? companionOpening(locale, companion.name, greeting, tone) : null;
 
   useLayoutEffect(() => {
@@ -2502,6 +2587,7 @@ export const CompanionStream = memo(function CompanionStream({
         data-pin={following ? "latest" : "reading"}
         onScroll={handleScroll}
       >
+        {noContent && status === "loading" ? <SurfacePending labelKey="conv.loading" /> : null}
         <div ref={innerRef} className={`companion-stream-inner${isEmpty ? " is-empty" : ""}`}>
           {hasOlder ? (
             <div className="companion-stream-pager" data-state={showOlderLoading ? "loading" : "idle"}>
@@ -2539,6 +2625,13 @@ export const CompanionStream = memo(function CompanionStream({
             </section>
           ) : null}
 
+          {messages[0] ? (
+            <div className="companion-vrow is-date">
+              <div className="companion-date-marker" aria-hidden="true">
+                {formatDayDivider(messages[0].createdAt, locale, t)}
+              </div>
+            </div>
+          ) : null}
           {items.length > 0 ? (
             <div
               ref={listRef}
@@ -2593,6 +2686,7 @@ export const CompanionStream = memo(function CompanionStream({
                     rowKey={item.key}
                     topCorrection={vItem === firstRow && before < 0 ? before : 0}
                     measureEl={measureEl}
+                    showSideTools={showSideTools}
                     msg={msg}
                     companionId={companion.companionId}
                     companionName={companion.name}
@@ -2614,9 +2708,6 @@ export const CompanionStream = memo(function CompanionStream({
                       ))}
                     delegationTargets={delegationTargets}
                     companionHostId={companion.hostId}
-                    resolvedSourceLabel={
-                      msg.sourceLabel ? (triggersById.get(msg.sourceLabel)?.title ?? msg.sourceLabel) : null
-                    }
                     onReplyDelegation={replyDelegation}
                     isRefsOpen={Boolean(expandedRefs[msg.messageId])}
                     isRawUserMsg={Boolean(rawUserMsgIds[msg.messageId])}
@@ -2881,6 +2972,7 @@ interface CompanionMessageRowProps {
   rowKey: string;
   topCorrection: number;
   measureEl: (el: Element | null) => void;
+  showSideTools: boolean;
   msg: CompanionPublicMessage;
   companionId: string;
   companionName: string;
@@ -2892,7 +2984,6 @@ interface CompanionMessageRowProps {
   linkedDelegations?: readonly import("@ramulus/core").CompanionDelegation[] | undefined;
   delegationTargets?: readonly import("./use-companion.ts").CompanionDelegationTarget[] | undefined;
   companionHostId: string;
-  resolvedSourceLabel?: string | null | undefined;
   onReplyDelegation?: ((delegationId: string, text: string) => Promise<unknown>) | undefined;
   isRefsOpen: boolean;
   isRawUserMsg: boolean;
@@ -2948,6 +3039,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   rowKey,
   topCorrection,
   measureEl,
+  showSideTools,
   msg,
   companionId,
   companionName,
@@ -2959,7 +3051,6 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   linkedDelegations = [],
   delegationTargets,
   companionHostId,
-  resolvedSourceLabel = null,
   onReplyDelegation,
   isRefsOpen,
   isRawUserMsg,
@@ -3207,62 +3298,66 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
   const tools = (
     <div className="companion-msg-tools">
       <div className="companion-msg-actions">
-        <span className="companion-msg-hover-time">{messageTime}</span>
-        {onQuoteReply && body ? (
-          <button
-            type="button"
-            className="companion-msg-icon-btn"
-            aria-label={t("companion.stream.quoteReply")}
-            data-tip={t("companion.stream.quoteReply")}
-            onClick={() => quote()}
-          >
-            <Icon name="reply" />
-          </button>
-        ) : null}
-        {msgBodyText ? (
-          <button
-            type="button"
-            className={`companion-msg-icon-btn${isCopied ? " is-ok" : ""}`}
-            aria-label={t("common.copy")}
-            data-tip={isCopied ? t("msg.copied") : t("common.copy")}
-            onClick={copy}
-          >
-            <Icon name={isCopied ? "check" : "copy"} />
-          </button>
-        ) : null}
-        {withdraw ? (
-          <button
-            type="button"
-            className="companion-msg-icon-btn is-extra"
-            aria-label={t("companion.stream.withdrawQueued")}
-            data-tip={t("companion.stream.withdrawQueued")}
-            onClick={withdraw}
-          >
-            <Icon name="undo" cls="xs" />
-          </button>
-        ) : null}
-        {rich ? (
-          <button
-            type="button"
-            className={`companion-msg-icon-btn is-extra${isRawUserMsg ? " is-ok" : ""}`}
-            aria-pressed={isRawUserMsg}
-            aria-label={rawLabel}
-            data-tip={rawLabel}
-            onClick={toggleRaw}
-          >
-            <Icon name={isRawUserMsg ? "read" : "code"} cls="xs" />
-          </button>
-        ) : null}
-        {!isUser && ttsEnabled ? (
-          <button
-            type="button"
-            className="companion-msg-icon-btn is-extra"
-            aria-label={voiceLabel}
-            data-tip={voiceLabel}
-            onClick={speak}
-          >
-            <Icon name={isSpeaking ? "mute" : "volume"} cls="xs" />
-          </button>
+        {showSideTools ? (
+          <>
+            <span className="companion-msg-hover-time">{messageTime}</span>
+            {onQuoteReply && body ? (
+              <button
+                type="button"
+                className="companion-msg-icon-btn"
+                aria-label={t("companion.stream.quoteReply")}
+                data-tip={t("companion.stream.quoteReply")}
+                onClick={() => quote()}
+              >
+                <Icon name="reply" />
+              </button>
+            ) : null}
+            {msgBodyText ? (
+              <button
+                type="button"
+                className={`companion-msg-icon-btn${isCopied ? " is-ok" : ""}`}
+                aria-label={t("common.copy")}
+                data-tip={isCopied ? t("msg.copied") : t("common.copy")}
+                onClick={copy}
+              >
+                <Icon name={isCopied ? "check" : "copy"} />
+              </button>
+            ) : null}
+            {withdraw ? (
+              <button
+                type="button"
+                className="companion-msg-icon-btn is-extra"
+                aria-label={t("companion.stream.withdrawQueued")}
+                data-tip={t("companion.stream.withdrawQueued")}
+                onClick={withdraw}
+              >
+                <Icon name="undo" cls="xs" />
+              </button>
+            ) : null}
+            {rich ? (
+              <button
+                type="button"
+                className={`companion-msg-icon-btn is-extra${isRawUserMsg ? " is-ok" : ""}`}
+                aria-pressed={isRawUserMsg}
+                aria-label={rawLabel}
+                data-tip={rawLabel}
+                onClick={toggleRaw}
+              >
+                <Icon name={isRawUserMsg ? "read" : "code"} cls="xs" />
+              </button>
+            ) : null}
+            {!isUser && ttsEnabled ? (
+              <button
+                type="button"
+                className="companion-msg-icon-btn is-extra"
+                aria-label={voiceLabel}
+                data-tip={voiceLabel}
+                onClick={speak}
+              >
+                <Icon name={isSpeaking ? "mute" : "volume"} cls="xs" />
+              </button>
+            ) : null}
+          </>
         ) : null}
         <button
           type="button"
@@ -3275,7 +3370,7 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
           <Icon name="more" cls="sm" />
         </button>
       </div>
-      {!isUser && msg.turnId ? (
+      {showSideTools && !isUser && msg.turnId ? (
         <button
           type="button"
           className="companion-msg-trace-btn"
@@ -3432,26 +3527,15 @@ const CompanionMessageRow = memo(function CompanionMessageRow({
           className="companion-msg is-companion"
           data-companion-msg-id={msg.messageId}
           data-companion-role="companion"
+          aria-label={intent === "alert" ? t("companion.intent.alert") : undefined}
           onContextMenu={handleContextMenu}
         >
           <div className="companion-msg-companion-col">
             <div className="companion-msg-companion-lead">
-              {resolvedSourceLabel ||
-              msg.sourceLabel ||
-              (intent !== "answer" && intent !== "question" && intent !== "progress") ? (
-                <div className="companion-msg-overline">
-                  {intent !== "answer" && intent !== "question" && intent !== "progress" ? (
-                    <span>{t(`companion.intent.${intent}`)}</span>
-                  ) : null}
-                  {resolvedSourceLabel || msg.sourceLabel ? (
-                    <span>{resolvedSourceLabel || msg.sourceLabel}</span>
-                  ) : null}
-                </div>
-              ) : null}
               {parsedQuote.quote ? (
                 <MessageQuote quote={parsedQuote.quote} speaker="companion" onJump={onJumpToMessage} />
               ) : null}
-              <div className="companion-msg-row is-companion" data-has-genui={msgHasGenui ? "true" : undefined}>
+              <div className="companion-msg-row is-companion">
                 <div
                   {...bubbleEvents}
                   className="companion-msg-bubble"

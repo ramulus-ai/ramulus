@@ -6,6 +6,7 @@ import type {
   CompanionConfigurePatch,
   CompanionMessageRef,
   CompanionRef,
+  CompanionSummary,
   ComputerSession,
   PermissionMode,
 } from "@ramulus/core";
@@ -21,11 +22,12 @@ import {
   useRef,
   useState,
 } from "react";
+import { useShallow } from "zustand/react/shallow";
 import { useConnectionOverview } from "../host/use-connection-state.ts";
 import { useHostStore, useVisibleHostTree } from "../host.tsx";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
-import { MobileCompanionBack, useShell, useTabHidden } from "../shell/context.ts";
+import { MobileCompanionTalkKey, useShell, useTabHidden } from "../shell/context.ts";
 import { SidebarCollapse } from "../shell/SidebarPrimitives.tsx";
 import { canAnimateStage } from "../shell/stage-motion.ts";
 import { panes } from "../state/layout.ts";
@@ -55,7 +57,6 @@ function hasDraggedFiles(e: DragEvent): boolean {
 }
 
 import {
-  rawCompanionId,
   resolveCompanionFromList,
   useCompanionActions,
   useCompanionDraft,
@@ -109,9 +110,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const restoreRef = useRef<CompanionDraftRestore>(null);
   const withdrawing = useRef(new Set<string>());
 
-  const backToInbox = useContext(MobileCompanionBack);
+  const phoneTalkKey = useContext(MobileCompanionTalkKey);
   const hidden = useTabHidden();
-  const mobileHeader = !!backToInbox && !hidden;
   const talkInTab = useTalkInTab();
   const { allCompanions, primaryCompanion, connectionForHost } = useCompanionsDirectory();
   const summaryState = useCompanionSummary(companionRef);
@@ -125,7 +125,10 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     [allCompanions, companionRef, primaryCompanion?.companionId, summaryState.companion],
   );
 
-  const companionId = companion?.companionId ?? (companionRef ? rawCompanionId(companionRef.companionId) : null);
+  // A saved reference may belong to a remote Host whose directory is still
+  // restoring. Only start panel reads with the resolved, scoped ID.
+  const companionId = companion?.companionId ?? null;
+  const mobileHeader = !!companionId && phoneTalkKey === companionTalkKey(companionId);
   const selectedConfig = useSelectedCompanionConfig(companionId);
   const { activeMatters, matters, companionActiveMatterSlug } = useCompanionMatters(companionId);
 
@@ -191,6 +194,14 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
   const visibleMessages = stream.messages;
 
   const activeMatterId = activeMatter?.matterId ?? null;
+  const localDraft = useMemo(
+    () =>
+      isolated && localText && companionId
+        ? { text: localText, companionId, matterId: activeMatterId, mode: "queue" as const, updatedAt: 0 }
+        : null,
+    [activeMatterId, companionId, isolated, localText],
+  );
+  const clearLocalDraft = useCallback(async () => saveText(""), [saveText]);
   const missingMatter = !!companionActiveMatterSlug && !activeMatter;
   const matterTitles = useMemo(() => new Map(matters.map((m) => [m.matterId, m.title])), [matters]);
   const currentTurn = turns.find(
@@ -211,14 +222,22 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
       : null;
   const effectivePhase = activeTurnId ? summaryState.phase : null;
 
-  const historyPrompts = useMemo(() => {
+  // Message previews change on every reply. Keep the editor's identity,
+  // mention targets and recall list stable while only the reply is changing.
+  const composerIdentity = useShallow((item: CompanionSummary | null) =>
+    item ? { companionId: item.companionId, hostId: item.hostId, name: item.name } : null,
+  )(companion);
+  const mentionTargets = useShallow((items: readonly CompanionSummary[]) =>
+    items.filter((item) => item.companionId !== companionId),
+  )(allCompanions);
+  const historyPrompts = useShallow((messages: typeof visibleMessages) => {
     const out: string[] = [];
-    for (let i = stream.messages.length - 1; i >= 0 && out.length < 30; i--) {
-      const m = stream.messages[i];
+    for (let i = messages.length - 1; i >= 0 && out.length < 30; i--) {
+      const m = messages[i];
       if (m && m.role === "user" && m.text.trim()) out.push(m.text);
     }
     return out;
-  }, [stream.messages]);
+  })(visibleMessages);
 
   const isPaused = companion?.status === "paused";
   const isWorkspaceUnavailable = companion?.status === "workspace_unavailable";
@@ -241,6 +260,16 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
     });
     return active.find((session) => session.state === "handoff_waiting") ?? active[0] ?? null;
   }, [companionId, computerSessions]);
+
+  // A compact first page may not include the prompt needed for Stop or a
+  // search result. Restore the usual window on demand, even if search opened
+  // before the first page arrived.
+  const { hasOlder, loadOlder } = stream;
+  const loadedCount = visibleMessages.length;
+  const needsHistory = searchOpen || (!!currentTurn?.originMessageId && !origin);
+  useEffect(() => {
+    if (needsHistory && hasOlder && loadedCount < 50) void loadOlder(50 - loadedCount);
+  }, [needsHistory, hasOlder, loadedCount, loadOlder]);
 
   // In-conversation search state
   const searchMatches = useMemo(
@@ -633,6 +662,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
       data-has-banner={Boolean(liveComputerSession || activeMatter || searchOpen) || undefined}
       data-backdrop={backdrop}
       data-companion-space={companion.companionId}
+      aria-hidden={hidden || undefined}
       aria-label={companion.name}
       style={
         companionPalette
@@ -648,7 +678,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
       onDrop={handleStageDrop}
     >
       <CompanionBackdropLayer companionId={companion.companionId} preset={backdrop} />
-      {mobileHeader && backToInbox ? (
+      {mobileHeader ? (
         <MobileCompanionHeader
           key={companion.companionId}
           companion={companion}
@@ -659,7 +689,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
           quiet={summaryState.quiet}
           voice={voice}
           messages={visibleMessages}
-          onBack={backToInbox}
+          onBack={api.goBackMobile}
           onSearch={openSearchBar}
         />
       ) : null}
@@ -802,7 +832,7 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
       </SidebarCollapse>
 
       <div className="companion-stream-host" data-talk-in-tab={talkInTab || undefined}>
-        {!backToInbox && !talkInTab && !isEmptyChat ? (
+        {!phoneTalkKey && !talkInTab && !isEmptyChat ? (
           <CompanionTalkCapsule
             companion={companion}
             turns={turns}
@@ -861,8 +891,8 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
 
       <CompanionComposer
         restoreRef={restoreRef}
-        companion={companion}
-        companions={allCompanions}
+        companion={composerIdentity ?? companion}
+        companions={mentionTargets}
         matters={matters}
         activeMatter={activeMatter}
         config={selectedConfig.config}
@@ -876,22 +906,10 @@ export function CompanionTalkView({ companionRef }: CompanionTalkViewProps) {
         onConfigureExec={handleConfigureExec}
         onConfigurePermission={handleConfigurePermission}
         historyPrompts={historyPrompts}
-        {...(isolated
-          ? {
-              draft: localText
-                ? {
-                    text: localText,
-                    companionId: companion.companionId,
-                    matterId: activeMatter?.matterId ?? null,
-                    mode: "queue" as const,
-                    updatedAt: 0,
-                  }
-                : null,
-            }
-          : {})}
+        draft={isolated ? localDraft : undefined}
         setDraft={setDraft}
         flushDraft={stream.flushDraft}
-        clearDraft={isolated ? async () => saveText("") : stream.clearDraft}
+        clearDraft={isolated ? clearLocalDraft : stream.clearDraft}
         voice={voice}
         disabled={isPaused || missingMatter}
         notices={

@@ -1604,6 +1604,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     },
 
     async getCompanionSummaries(scope) {
+      const generation = readGeneration;
       const scopeKey = cacheScopeKey(scope);
       const now = Date.now();
       const mem = companionSummariesMem.get(scopeKey);
@@ -1622,9 +1623,12 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       try {
         const tx = db.transaction(COMPANION_STORE_SUMMARIES, "readonly");
         const raw = await idbReq(tx.objectStore(COMPANION_STORE_SUMMARIES).get(scopeKey));
+        if (generation !== readGeneration) return null;
+        const newer = companionSummariesMem.get(scopeKey);
+        if (newer) return newer;
         if (!raw) return null;
         const parsed = CachedCompanionSummariesSchema.safeParse(raw);
-        if (!parsed.success || now - parsed.data.cachedAt > MAX_COMPANION_AGE_MS) {
+        if (!parsed.success || parsed.data.scope !== scopeKey || now - parsed.data.cachedAt > MAX_COMPANION_AGE_MS) {
           deleteKeyBestEffort(db, COMPANION_STORE_SUMMARIES, scopeKey);
           return null;
         }
@@ -1688,6 +1692,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
     },
 
     async getCompanionMessages(scope, companionId) {
+      const generation = readGeneration;
       const scopeKey = cacheScopeKey(scope);
       const fullKey = `${scopeKey}|${companionId}`;
       const now = Date.now();
@@ -1707,6 +1712,9 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
       try {
         const tx = db.transaction(COMPANION_STORE_MESSAGES, "readonly");
         const raw = await idbReq(tx.objectStore(COMPANION_STORE_MESSAGES).get(fullKey));
+        if (generation !== readGeneration) return null;
+        const newer = companionMessagesMem.get(fullKey);
+        if (newer) return newer;
         if (!raw) return null;
         const parsed = CachedCompanionMessagesSchema.safeParse(raw);
         if (!parsed.success || parsed.data.scope !== scopeKey || now - parsed.data.cachedAt > MAX_COMPANION_AGE_MS) {
@@ -1720,6 +1728,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
           hasMore: parsed.data.hasMore,
           oldestSeq: parsed.data.oldestSeq,
           newestSeq: parsed.data.newestSeq,
+          hostSeq: parsed.data.hostSeq,
           cachedAt: parsed.data.cachedAt,
           key: fullKey,
           lastAccess: now,
@@ -1746,6 +1755,7 @@ export function createClientCacheStorage(options?: { disableIdb?: boolean }): Cl
         hasMore: truncated ? true : record.hasMore,
         oldestSeq: capped[0]?.seq ?? record.oldestSeq,
         newestSeq: capped.at(-1)?.seq ?? record.newestSeq,
+        hostSeq: record.hostSeq,
         cachedAt: now,
         key: fullKey,
         lastAccess: now,
