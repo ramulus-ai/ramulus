@@ -17,6 +17,7 @@ import {
   isIncompleteRamulusDirectiveLine,
   isSafeRamulusHref,
   MAX_GENUI_PER_MESSAGE,
+  normalizeCodexMarkers,
   parseGenuiDirectiveLine,
   parseGenuiFenceHeader,
   parseRamulusUri,
@@ -3060,7 +3061,13 @@ interface MarkdownProps {
  * Splits static historical Markdown from streaming Markdown so completed history never subscribes
  * to `TabVisibilityContext`, `DeviceEnvironmentContext`, or `prefers-reduced-motion` via `useSmoothStream`.
  */
-export const Markdown = memo(function Markdown(props: MarkdownProps) {
+export const Markdown = memo(function Markdown(input: MarkdownProps) {
+  // Filter before the smooth reveal so a complete reference never flashes in pieces.
+  const text =
+    input.renderVisualizations || input.inert || input.companionId
+      ? normalizeCodexMarkers(input.text, "display")
+      : input.text;
+  const props = text === input.text ? input : { ...input, text };
   const everStreamedRef = useRef(Boolean(props.streaming));
   if (props.streaming) everStreamedRef.current = true;
   if (everStreamedRef.current) return <StreamingMarkdownShell {...props} />;

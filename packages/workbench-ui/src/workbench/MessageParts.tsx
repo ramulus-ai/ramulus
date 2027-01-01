@@ -1,3 +1,4 @@
+import { normalizeCodexMarkers } from "@ramulus/core";
 import { type ComponentPropsWithRef, type ReactNode, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n.tsx";
 import { Icon } from "../icons.tsx";
@@ -85,7 +86,11 @@ export function TurnFooter({
     <div className="turn-foot" data-latest={latest ? "true" : undefined} data-fresh-foot={fresh ? "true" : undefined}>
       {text && (
         <fieldset className="msg-acts" aria-label={t("msg.answerActions")}>
-          <CopyButton text={text} label={t("msg.copyAnswer")} onCopy={onCopy} />
+          <CopyButton
+            text={text}
+            label={t("msg.copyAnswer")}
+            onCopy={(raw) => onCopy(normalizeCodexMarkers(raw, "display"))}
+          />
           {actions}
         </fieldset>
       )}

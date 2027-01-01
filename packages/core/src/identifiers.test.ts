@@ -15,6 +15,7 @@ import {
   isIncompleteRamulusDirectiveLine,
   isSafeRamulusHref,
   normalizeAgentIdInput,
+  normalizeCodexMarkers,
   parseRamulusDirectiveLine,
   parseRamulusUri,
   parseSessionIdentifier,
@@ -306,6 +307,26 @@ describe("@ramulus/core unified identifiers, sessions, URIs, and envelopes", () 
       isExternalBootstrapEnvelope("<ramulus-library-context>env</ramulus-library-context>\n\nReal user prompt"),
     ).toBe(false);
     expect(isExternalBootstrapEnvelope("Normal user message")).toBe(false);
+  });
+
+  it("omits unresolved web references without creating visual placeholders", () => {
+    const refs = "\uE200cite\uE202turn0search2\uE202turn1view0\uE201";
+    for (const mode of ["plain", "speech", "preview", "rich-markdown"] as const) {
+      expect(degradeRamulusMarkup(`First. ${refs} Second.${refs}`, mode)).toBe("First. Second.");
+      expect(degradeRamulusMarkup(`Example: \`${refs}\``, mode)).toBe(`Example: \`${refs}\``);
+    }
+    const code = `\`\`a \` tick\n${refs}\`\``;
+    expect(degradeRamulusMarkup(`${code} ${refs}。Next`, "rich-markdown")).toBe(`${code}。Next`);
+    expect(companionPreviewText(`Answer. ${refs.slice(0, -2)}`)).toBe("Answer.");
+    expect(degradeRamulusMarkup(`~~~\n${refs}\n~~~`, "rich-markdown")).toBe(`~~~\n${refs}\n~~~`);
+  });
+
+  it("leaves other markers, literal identifiers and mismatched fences intact in answers", () => {
+    const ref = "\uE200cite\uE202turn3news0\uE201";
+    const other = '\uE200visualize\uE202{"path":"/work/index.html"}\uE201';
+    const example = `cite turn3news0\n${other}\n\n~~~~\n~~~\n${ref}\n~~~~`;
+    expect(normalizeCodexMarkers(`${example}\nA ${ref} B${ref}`, "display")).toBe(`${example}\nA B`);
+    expect(normalizeCodexMarkers(`\`unclosed\n\nAfter${ref}`, "display")).toBe("`unclosed\n\nAfter");
   });
 
   it("cleanly degrades directives, PUA visual markers, ramulus:// links, and envelopes in one pass", () => {
