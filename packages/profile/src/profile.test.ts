@@ -174,6 +174,10 @@ describe("@ramulus/profile built-in catalog", () => {
     ]);
 
     const computer = catalog.getSkill("ramulus-computer");
+    expect(computer?.entryMarkdown).toMatch(/profile recovery.*cookie settings.*site preferences/i);
+    expect(computer?.entryMarkdown).toMatch(/Never .*raw cookies.*session tokens.*bypass a challenge/);
+    expect(computer?.references["workflows.md"]).toMatch(/excluded sites.*skip a bulk import/i);
+    expect(computer?.references["workflows.md"]).toMatch(/cookie counts.*cannot confirm sign-in/i);
     expect(computer?.entryMarkdown).toContain("record start");
     expect(computer?.references["recording.md"]).toContain("--fps 120 --quality high --codec hevc");
     expect(computer?.references["recording.md"]).toContain("data.capabilities.targetedRecording");
