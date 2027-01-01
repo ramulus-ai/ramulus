@@ -4,6 +4,8 @@
 
 使用 `createLocalHostControl(...).bootstrap()` 做临时验证时，请在传入的环境中设置 `RAMULUS_LOCAL_PREVIEW=1`，并使用独立的数据目录和端口。新启动的监督进程会跟随启动方，在启动方退出后通知受管 Host 正常关闭。多步骤验证可将 `RAMULUS_SUPERVISOR_WATCH_PARENT_PID` 设为贯穿整个任务的进程 PID。仅在验证程序自行负责回收时将其设为 `0`。已有服务保留原有生命周期。
 
+Mac 插件试用版只在自己的运行环境设置 `RAMULUS_PLUGIN_PREVIEW=1`。[路径解析器](src/paths.ts)核对试用版根目录、私有目录及工作区后，才能将归属标记为 `plugin-preview`。外部 CLI 须显式指定绝对数据目录和 Host 地址或端口才能连接。通用的 `RAMULUS_LOCAL_PREVIEW` 控制进程生命周期，独立于目录归属。
+
 PTY 和 Agent Holder 协议支持可选的 `idle` 通知，默认在最后一个保留资源释放 5 分钟后发送。已连接的客户端在没有待处理请求时断开，Holder 再次确认空闲后退出。旧客户端可以忽略该通知，旧 Holder 保留原有生命周期。
 
 服务还会检查用户主目录下的 `.kilo/bin`、`.factory/bin` 和 `.minimax-code/bin`，并读取 Kilo 配置路径及 MiniMax 数据目录和档案选择项。网关和 Factory 凭据由 Host 在启动所选 Agent 时注入。

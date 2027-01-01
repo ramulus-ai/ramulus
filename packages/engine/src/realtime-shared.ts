@@ -340,7 +340,17 @@ export const createWebSocketRealtimeTransport: RealtimeTransportFactory = async 
     init.protocols = options.protocols;
   }
 
-  const ws = Object.keys(init).length > 0 ? new WebSocket(options.url, init) : new WebSocket(options.url);
+  // Bun and the Node-compatible WebSocket implementations used by the Host
+  // accept an init object with request headers. The DOM declaration only
+  // exposes the browser overload, so keep the runtime contract through a
+  // narrow cast instead of dropping authentication headers.
+  const WebSocketWithInit = globalThis.WebSocket as unknown as {
+    new (url: string): WebSocket;
+    new (url: string, protocols: string | string[]): WebSocket;
+    new (url: string, init: { headers?: Record<string, string>; protocols?: string[] }): WebSocket;
+  };
+  const ws =
+    Object.keys(init).length > 0 ? new WebSocketWithInit(options.url, init) : new WebSocketWithInit(options.url);
   ws.binaryType = "arraybuffer";
 
   const openHandlers = new Set<() => void>();
@@ -353,7 +363,7 @@ export const createWebSocketRealtimeTransport: RealtimeTransportFactory = async 
       return mapWsReadyState(ws);
     },
     send(data: string | Uint8Array) {
-      ws.send(data);
+      ws.send(typeof data === "string" ? data : new Uint8Array(data));
     },
     close(code?: number, reason?: string) {
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {

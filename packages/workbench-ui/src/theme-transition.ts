@@ -2,6 +2,8 @@
 // plus dynamic `<meta name="theme-color">` and native mobile/tablet status-bar chrome synchronization.
 import { flushSync } from "react-dom";
 import type { ResolvedWindowAppearance, SystemChromeOptions, WindowAppearance } from "./platform.ts";
+import { storeBuild } from "./plugins/channel.ts";
+import { withPluginThemes as applyPluginThemes } from "./plugins/theme.ts";
 import {
   buildCustomThemeCss,
   CUSTOM_THEME_STYLE_ID,
@@ -18,6 +20,9 @@ import {
 
 export type ResolvedAppearance = ResolvedWindowAppearance;
 export { PALETTE_CHROME_COLORS };
+
+// The mobile palette must remain entirely local even with restored preferences.
+export const withPluginThemes: typeof applyPluginThemes = storeBuild ? (prefs) => prefs : applyPluginThemes;
 
 export interface SystemChromeOverride {
   id: string;
@@ -286,7 +291,17 @@ function finishInFlightEntranceAnimations(): void {
 }
 
 export type ThemeTransitionPatch = Partial<
-  Pick<Prefs, "theme" | "darkTheme" | "customThemes" | "customThemeId" | "darkCustomThemeId" | "appearance">
+  Pick<
+    Prefs,
+    | "theme"
+    | "darkTheme"
+    | "customThemes"
+    | "customThemeId"
+    | "darkCustomThemeId"
+    | "pluginThemeId"
+    | "darkPluginThemeId"
+    | "appearance"
+  >
 >;
 
 let transitionSeq = 0;
@@ -333,7 +348,7 @@ let customThemeCssSeq = 0;
 
 export function applyCustomThemeToDocument(
   root: HTMLElement,
-  prefs: Prefs,
+  prefs: Pick<Prefs, "customThemes" | "customThemeId" | "darkCustomThemeId" | "darkTheme">,
   resolved: ResolvedAppearance,
 ): PaletteChromeColorSet | null {
   const doc = root.ownerDocument;
@@ -498,11 +513,13 @@ function runRadialTransition(
   vh: number,
   resolvedOverride?: ResolvedAppearance,
 ): void {
-  const prev = ui.getState().prefs;
+  const { prefs: prev, pluginThemes } = ui.getState();
   const mergedPatch: ThemeTransitionPatch = {
     ...(pendingPatch ?? {}),
     ...patch,
   };
+  if ("customThemeId" in patch && !("pluginThemeId" in patch)) mergedPatch.pluginThemeId = null;
+  if ("darkCustomThemeId" in patch && !("darkPluginThemeId" in patch)) mergedPatch.darkPluginThemeId = null;
   const nextPrefs: Prefs = { ...prev, ...mergedPatch };
   const nextTheme = nextPrefs.theme;
   const nextDarkTheme = nextPrefs.darkTheme;
@@ -515,9 +532,8 @@ function runRadialTransition(
   const nextResolved = resolvedOverride ?? resolveAppearance(nextAppearance);
   const prevEffective = resolveEffectivePalette(prev.theme, prev.darkTheme, prevResolved);
   const nextEffective = resolveEffectivePalette(nextTheme, nextDarkTheme, nextResolved);
-  const prevCustomId = prevResolved === "dark" && prev.darkTheme !== null ? prev.darkCustomThemeId : prev.customThemeId;
-  const nextCustomId =
-    nextResolved === "dark" && nextPrefs.darkTheme !== null ? nextPrefs.darkCustomThemeId : nextPrefs.customThemeId;
+  const prevCustomId = resolveThemeSelection(withPluginThemes(prev, pluginThemes), prevResolved).custom?.id;
+  const nextCustomId = resolveThemeSelection(withPluginThemes(nextPrefs, pluginThemes), nextResolved).custom?.id;
   const visualChange =
     nextEffective !== prevEffective || nextResolved !== prevResolved || nextCustomId !== prevCustomId;
 
@@ -534,7 +550,7 @@ function runRadialTransition(
       applyStore();
     }
     if (typeof document !== "undefined") {
-      const latestPrefs = ui.getState().prefs;
+      const latestPrefs = withPluginThemes(ui.getState().prefs, ui.getState().pluginThemes);
       const customChrome = applyCustomThemeToDocument(document.documentElement, latestPrefs, nextResolved);
       applyThemeAttributes(
         document.documentElement,

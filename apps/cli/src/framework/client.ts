@@ -52,7 +52,7 @@ export function requireHostMethod<Key extends keyof HostClient>(
 }
 
 export function ramulusHome(env: NodeJS.ProcessEnv = process.env): string {
-  return resolveRamulusPaths(env).home;
+  return resolveRamulusPaths(env, undefined, "cli").home;
 }
 
 function readListenOverrideUrl(home: string): string | null {
@@ -252,7 +252,9 @@ export async function resolveSingleTarget(
   parsed: ParsedArgs,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<TargetConnection> {
-  if (flagBool(parsed, "all-hosts") || flagStr(parsed, "hosts")) {
+  // In Agent mode resolveTargets reports an authorization denial for
+  // either switch before opening a connection, including single-Host calls.
+  if (!isAgentMode(env) && (flagBool(parsed, "all-hosts") || flagStr(parsed, "hosts"))) {
     throw new CliError({
       exitCode: EXIT_USAGE,
       code: "multi_host_not_supported",

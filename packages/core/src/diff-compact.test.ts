@@ -136,6 +136,18 @@ describe("file line counts", () => {
 });
 
 describe("compactFileDiff & compactToolInput", () => {
+  it.each([
+    [null, "one\ntwo\n", 2, 0],
+    [null, "one\r\ntwo\r\n", 2, 0],
+    ["", "one\n", 1, 0],
+    ["one\ntwo\n", "", 0, 2],
+    ["one\n", "one\n\n", 1, 0],
+    [null, "\n", 1, 0],
+    [null, "", 0, 0],
+  ] as const)("counts content lines in %j → %j", (oldText, newText, addedLines, removedLines) => {
+    expect(computeFileDiffLineStats({ path: "test.ts", oldText, newText })).toEqual({ addedLines, removedLines });
+  });
+
   it("preserves small inline diffs verbatim", () => {
     const diff = {
       path: "src/app.ts",

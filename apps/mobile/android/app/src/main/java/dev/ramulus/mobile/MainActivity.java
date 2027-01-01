@@ -1,13 +1,12 @@
 package dev.ramulus.mobile;
 
-import com.getcapacitor.BridgeActivity;
 import com.getcapacitor.Logger;
 import com.getcapacitor.Plugin;
 import com.getcapacitor.PluginLoadException;
 import com.getcapacitor.PluginManager;
 import java.util.List;
 
-public class MainActivity extends BridgeActivity {
+public class MainActivity extends DistributionActivity {
   private static final String PUSH_PLUGIN = "com.capacitorjs.plugins.pushnotifications.PushNotificationsPlugin";
 
   @Override
@@ -28,16 +27,12 @@ public class MainActivity extends BridgeActivity {
     registerPlugin(RamulusNativeChromePlugin.class);
     registerPlugin(RamulusLocalNetworkPlugin.class);
     ApkUpdates.register(this);
-    FrontendPatches frontend = FrontendPatches.forInstallation(this);
-    if (frontend != null) {
-      registerPlugin(RamulusFrontendPlugin.class);
-      frontend.prepare(bridgeBuilder);
-    }
+    prepareDistribution();
     super.load();
 
     if (bridge != null && bridge.getWebView() != null) {
       RamulusNativeChromePlugin.configureWebView(bridge.getWebView());
-      if (frontend != null) frontend.watch(this, bridge);
+      watchDistribution();
     }
   }
 }

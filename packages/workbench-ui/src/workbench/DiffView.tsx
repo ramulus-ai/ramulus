@@ -10,6 +10,7 @@ import { useT } from "../i18n.tsx";
 import { FileIcon, Icon } from "../icons.tsx";
 import { fileRevealItems } from "../model/file-reveal.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
+import { useChangePlugins } from "../plugins/WorkspacePlugins.tsx";
 import { useFormTier, useShell } from "../shell/context.ts";
 import { triggerHaptic, useDeviceEnvironment } from "../shell/environment.ts";
 import { isShellResizing, subscribeShellResizing } from "../shell/resize-phase.ts";
@@ -75,6 +76,7 @@ export function DiffView({
   const env = useDeviceEnvironment();
   const t = useT();
   const isCommitDiff = Boolean(commit);
+  const openChangePlugins = useChangePlugins(isCommitDiff || hidden ? null : ws);
   const format = binaryFilePreview(path);
   const binaryPreview = !isCommitDiff && !!format && format.mime !== "image/svg+xml";
   const isVirtualKb = env.input.keyboardMode === "virtual";
@@ -711,6 +713,12 @@ export function DiffView({
           : reload,
       },
     );
+    if (openChangePlugins && currentEntry)
+      items.push({
+        label: t("plugins.forChanges"),
+        icon: "sliders",
+        run: () => openChangePlugins("selection", [path]),
+      });
     if (viewerItems.length) items.push({ sep: true }, ...viewerItems);
     if (canWrite && currentEntry && area === "unstaged") {
       items.push(

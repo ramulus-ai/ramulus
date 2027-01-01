@@ -39,6 +39,37 @@ cd ramulus-host
 
 也可以使用[通用启动器](https://github.com/ramulus-ai/ramulus/blob/main/scripts/npm/README.zh-CN.md)。在支持的平台上安装 Node 24.x（最低 24.22.2）和 tar 后，运行 `npx --yes --ignore-scripts ramulus-ai --port 14317 serve`。首次使用会按需下载并校验运行环境。配对时在另一个终端执行 `npx --yes --ignore-scripts ramulus-ai --port 14317 host pair`。Linux 需使用 glibc，支持 ARM64 和 x64。以下命令以便携包为例。
 
+## Nightly 实验功能
+
+Apple 芯片 Mac 的独立 Nightly 包也支持下面的脚本命令，默认端口为 `24317`。请用同一端口执行 `doctor`、`serve` 和 `pair`，在本机浏览器打开配对链接，再进入「插件」。该包只带推荐索引，按下方的在线流程获取源码。桌面内置 Host 和其他平台的 Nightly 包只提供内置插件。
+
+## Apple 芯片上的本地插件构建
+
+本地构建命令 `pnpm plugins:host` 不会将外层 Host 的提交号写入两份清单。请单独记录工作树版本和本地修改。Nightly 打包仍须提供发行提交号。
+
+[私有构建](https://github.com/ramulus-ai/ramulus/blob/main/docs/zh-CN/engineering/plugin-distribution.md#本地独立-host)和 Apple 芯片 Mac 独立 Nightly 包的 `node start.mjs --help` 会列出 `--plugin-scripts`。请使用独立的配置目录，每次都指定同一端口。在 Darwin 27.3.0 上使用通过验证的 Node 24.22.2，进入构建目录执行以下命令。
+
+```sh
+node start.mjs --port 15321 doctor --plugin-scripts
+node start.mjs --port 15321 serve --plugin-scripts
+```
+
+要使用受信系统工具，先停止 Host。用 `node start.mjs --port 15321 plugin-bun` 查看固定版本信息，再用 `plugin-bun --import=/绝对路径` 导入匹配的 Bun 程序或官方压缩包，也可主动执行 `plugin-bun --download`。在 `--plugin-scripts` 后加上 `--plugin-connectors=bun` 检查并启动。获得信任的工具可以使用当前系统账号的全部权限，并与同组工具共用 Bun 进程。要只用内置功能，可用普通 `serve` 重启。
+
+在另一个终端进入同一包目录，使用相同的 Node、数据目录和端口。本机操作者可离线查看随附插件。核对文件和权限后，可执行复核结果中的导入命令。导入会用示例数据预览私人草稿，安装需另行批准。
+
+```sh
+node start.mjs --port 15321 cli --host local plugin community list --bundled
+node start.mjs --port 15321 cli --host local plugin community review change-note --bundled
+node start.mjs --port 15321 cli --host local plugin sync status
+```
+
+如果 Host 只有索引，列出时把 `--bundled` 换成 `--refresh`，复核时去掉 `--bundled`。个人备份可选，查看状态只读本机。需要私库时，在这台 Host 登录 GitHub CLI，保留相同的命令前缀执行 `plugin sync repos`。若无法确认写入结果，请在原端口查询原回执后再决定是否重试。
+
+执行 `node start.mjs --port 15321 cli --host local plugin community updates --refresh` 检查关联草稿。按提示对比一份草稿，确认后保存并预览。安装需另行决定。
+
+临时试用时，请在干净的环境里启动私有包，为每条命令设置同一个**全新且仅自己可读的 HOME** 和 `RAMULUS_PLUGIN_TRIAL=1`。启动器使用配置目录内的文件密钥，原生同步指向该目录，关闭官方中继、PTY 和 Agent 常驻进程、Computer 自动启动及终端环境缓存。妥善保护该目录，避免和钥匙串配置混用。这个开关不会阻断联网。常规包会忽略该开关。
+
 ## 内置工具
 
 便携版 Beta 3 自带 Node、`uv`、`uvx` 和 `rg`。从便携版 Beta 4 开始，还包含 npm 和 npx。当前的独立版和便携版还内含 jq。新版工作台终端以交互式非登录 Shell 启动，继承 Host 的工具路径。个人交互式 Shell 配置仍可修改该路径。也可以在 SSH 中进入解压目录，运行以下命令检查工具。
@@ -123,7 +154,7 @@ systemctl --user status ramulus-host.service
 
 - 在服务器运行 `./ramulus-host status` 或 `./ramulus-host doctor`。项目命令见 `./ramulus-host cli --help`。
 - 如端口占用，请在每条命令前添加 `--port 15321`，并同步修改隧道两端的端口。默认情况下每个端口使用独立的持久化目录 `~/.ramulus-host-preview/<port>`，与桌面版数据分开。可选范围为 1024–65535，桌面版的 4317 和 Nightly 桌面版的 24784 除外。
-- 如需固定路径，请始终把 `RAMULUS_HOME` 设置为私有绝对目录，不得与两个桌面版的数据目录或 `~/Ramulus` 工作区重叠。已配置过的 Host 会沿用局域网和中继设置。
+- 如需固定路径，请始终把 `RAMULUS_HOME` 设置为私有绝对目录，不得与桌面正式版、Nightly、插件试用版（`~/.ramulus-plugins` 或其自定义目录）以及 `~/Ramulus` 工作区重叠。已配置过的 Host 会沿用局域网和中继设置。
 - 停止 Host，备份数据目录和工作区，将校验过的新包解压到空目录。沿用原数据目录和端口。确认升级成功前请保留旧程序和对应备份。删除程序会保留用户数据。
 
 依赖与运行工具的许可说明见 [许可目录](legal/)。

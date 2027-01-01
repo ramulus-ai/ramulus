@@ -2,6 +2,22 @@
 
 [简体中文](README.zh-CN.md)
 
+Both update channels exclude the private plugin editor, contribution flow, source imports, personal sync and interactive plugin page. The scan also rejects the `web-graphics` feature and the plugin drawing renderer. The [bundle check](scripts/plugin-distribution.ts) checks the Workbench modules that contribute code to each output chunk, including lazy chunks. Both Vite and the package verifier scan HTML, JavaScript and WebAssembly assets for restricted commands and bridges. Shared translations alone cannot activate an entry.
+
+Native builds, including the direct APK, exclude `web-program`. The bundle check rejects its QuickJS/Wasm worker and the `/api/plugins/sources/page` route. A phone browser can open a custom sample page through [Web/H5](../web/README.md) on a secure, direct connection to a same-origin Host.
+
+The Android Nightly APK offers the built-in change ranking under **More → Plugins** on phones. The five bottom controls stay in place. Store builds, TestFlight and the Stable and Beta APKs hide this destination. All native mobile builds keep ordinary unsent conversation text during restore and discard private plugin draft attachments. The command schema, serialized request check and package scan each enforce this boundary.
+
+Store bundles use [store-updates.ts](src/store-updates.ts). The store client validates the selected store URL again on handoff. Missing or rejected links leave the retry in the store flow. Build a direct APK with `--direct` in [build-android.ts](scripts/build-android.ts). A direct build needs both the matching Vite assets and the Gradle source set. Keep APK delivery and frontend patches out of the Play bundle. The [package check](scripts/verify-package.mjs) scans Android manifests and DEX files, the iOS app and Share Extension executables, their adjacent dynamic libraries and the packaged Web code.
+
+The native mobile protocol permits only the built-in change ranking. The direct updater grants no plugin access. The [channel check](scripts/plugin-distribution.ts) derives the command exclusions from the Host protocol. Vite and [package verification](scripts/verify-package.mjs) check the final code for restricted routes, runtimes and commands in UTF-8 and UTF-16LE. The client checks outgoing commands and rejects incompatible frames from older Hosts.
+
+Only the current verified ranking toggle can send input. The [restricted client](../../packages/client/src/store-plugin-views.ts) drops private events while preserving cursor movement and revocations. Artifact checks also reject script runtime identifiers, custom action definitions and the legacy marketplace route.
+
+Vite emits `plugin-distribution.json` for the intended native targets. The Android source set supplies an independent `plugin-channel.json`. The Apple app and its TestFlight build share the App Store setting in `Info.plist`. Only `RAMULUS_DIRECT_APK=1` selects direct web assets, independently of the release track. Run `node scripts/verify-package.mjs --store-apk <file.apk>` for a Play APK, omit the flag for a direct APK, an AAB or an Apple app, and use `--web-dir <directory>` when the matching web output is outside `dist`. The check compares packaged HTML, JavaScript modules and WebAssembly byte for byte. These build records never grant Host access.
+
+Store and direct builds leave `https://ramulus.app/plugins/…` links in the browser. The [mobile router](src/main.ts) ignores any embedded pairing or invitation fields in these URLs. The [Android manifest](android/app/src/official/AndroidManifest.xml) claims only the official pairing and invitation paths. Nightly keeps its own URL scheme.
+
 Capacitor 9 iOS, iPadOS, and Android shell for Ramulus.
 
 A connection edit merges only the selected Host into the latest device record. An outdated page cannot restore a removed grant or undo a rotation. Reopen the current Host list after a conflict. Ending a pending QR registration leaves pending Cloud pairings intact.

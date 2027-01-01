@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { activeKey, createGroup, openTab, panes, splitEmptyPane } from "./layout.ts";
 import { createUiStore, groupOf } from "./ui-store.ts";
 
@@ -42,6 +42,141 @@ function restore(root: unknown, focus = "saved") {
 }
 
 afterEach(() => localStorage.removeItem(key));
+
+function savedPluginEdit() {
+  const tab = "new:demo:one";
+  const reference = {
+    hostId: "host",
+    dataEpoch: "epoch",
+    workspaceId: "demo",
+    draftId: "d1",
+    revision: 2,
+    sourceDigest: "a".repeat(64),
+  };
+  return { tab, address: "demo", title: "Draft", reference };
+}
+
+it("keeps a Nightly plugin tab without restoring its one-shot request, title or execution handles", () => {
+  const tab = "plugin:demo:one:1:host:epoch";
+  const state = {
+    groups: { [scope]: createGroup([tab]) },
+    pluginTabs: { [tab]: { title: "Old title", request: { generation: 1 } } },
+  };
+  localStorage.setItem(key, JSON.stringify({ state, version: 1 }));
+  const store = createUiStore(key);
+  try {
+    expect(store.getState().groups[scope]).toEqual(createGroup([tab]));
+    expect(store.getState().pluginTabs).toEqual({});
+  } finally {
+    store.dispose();
+  }
+});
+
+it("keeps a plugin request only on the new conversation that started it", () => {
+  const tab = "new:demo:one";
+  const pluginCreation = { tab, address: "demo", hostId: "host", dataEpoch: "epoch" };
+  const row = { workspaceId: "demo", pluginCreation };
+  const comp = {
+    [tab]: row,
+    "new:demo:two": row,
+    "new:other:one": { workspaceId: "other", pluginCreation: { ...pluginCreation, tab: "new:other:one" } },
+    "agent:old": { ...row, pluginCreation: { ...pluginCreation, tab: "agent:old" } },
+  };
+  localStorage.setItem(key, JSON.stringify({ state: { comp }, version: 1 }));
+  const store = createUiStore(key);
+  try {
+    const restored = store.getState().comp;
+    expect(restored[tab]?.pluginCreation).toEqual(pluginCreation);
+    for (const key of Object.keys(comp).slice(1)) expect(restored[key]?.pluginCreation).toBeUndefined();
+  } finally {
+    store.dispose();
+  }
+});
+
+it("restores only validated plugin references in the original workspace and composer", () => {
+  const edit = savedPluginEdit();
+  const { tab, reference } = edit;
+  const row = { workspaceId: "demo", pluginEdit: edit };
+  const comp = {
+    [tab]: row,
+    "new:demo:two": row,
+    "new:demo:bad": { ...row, pluginEdit: { ...edit, tab: "new:demo:bad", reference: { ...reference, revision: 0 } } },
+    "new:other:id": { ...row, workspaceId: "other", pluginEdit: { ...edit, tab: "new:other:id" } },
+  };
+  localStorage.setItem(key, JSON.stringify({ state: { comp }, version: 1 }));
+  const store = createUiStore(key);
+  try {
+    const restored = store.getState().comp;
+    expect(restored[tab]?.pluginEdit).toEqual(edit);
+    for (const key of Object.keys(comp).slice(1)) expect(restored[key]?.pluginEdit).toBeUndefined();
+  } finally {
+    store.dispose();
+  }
+});
+
+it("keeps the conversation draft without restoring its private plugin attachment on mobile builds", async () => {
+  const pluginEdit = savedPluginEdit();
+  const tab = pluginEdit.tab;
+  const comp = { [tab]: { workspaceId: "demo", pluginEdit } };
+  localStorage.setItem(key, JSON.stringify({ state: { comp, drafts: { [tab]: "My edits" } }, version: 1 }));
+  vi.resetModules();
+  vi.stubGlobal("__RAMULUS_STORE_BUILD__", true);
+  try {
+    const mobile = await import("./ui-store.ts");
+    const store = mobile.createUiStore(key);
+    try {
+      expect(store.getState().comp[tab]?.workspaceId).toBe("demo");
+      expect(store.getState().comp[tab]?.pluginEdit).toBeUndefined();
+      expect(store.getState().drafts[tab]).toBe("My edits");
+    } finally {
+      store.dispose();
+    }
+  } finally {
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  }
+});
+
+it("restores ordinary drafts without Nightly plugin navigation or shortcuts in a regular build", async () => {
+  const pluginEdit = savedPluginEdit();
+  const { tab } = pluginEdit;
+  const comp = { [tab]: { workspaceId: "demo", pluginEdit } };
+  const plugin = "plugin:demo:one:1:host:epoch";
+  const state = {
+    dest: "plugins",
+    comp,
+    drafts: { [tab]: "My edits" },
+    groups: { [scope]: createGroup([plugin, tab]) },
+    closed: [{ key: plugin, scope }],
+  };
+  localStorage.setItem(key, JSON.stringify({ state, version: 1 }));
+  vi.resetModules();
+  vi.doMock("../plugins/channel.ts", () => ({ pluginPreview: false, storeBuild: false }));
+  try {
+    const ui = await import("./ui-store.ts");
+    const shortcuts = await import("./shortcuts.ts");
+    const store = ui.createUiStore(key);
+    try {
+      const restored = store.getState();
+      expect(restored.dest).toBe("workbench");
+      expect(restored.groups[scope]).toEqual(createGroup([tab]));
+      expect(restored.closed).toEqual([]);
+      expect(restored.comp[tab]?.pluginEdit).toBeUndefined();
+      expect(restored.drafts[tab]).toBe("My edits");
+      expect(ui.DESTS).not.toContain("plugins");
+      expect(ui.sanitizeRailPrefs({ order: ["plugins", "history"] }).order).not.toContain("plugins");
+      expect(ui.detectRailPreset(ui.applyRailPreset("focused"))).toBe("focused");
+      expect(shortcuts.SHORTCUTS.some((def) => def.id === "go-plugins")).toBe(false);
+      const prefs = shortcuts.sanitizeShortcutPrefs({ bindings: { "go-plugins": ["⌘8"] } });
+      expect(prefs.bindings["go-plugins"]).toBeUndefined();
+    } finally {
+      store.dispose();
+    }
+  } finally {
+    vi.doUnmock("../plugins/channel.ts");
+    vi.resetModules();
+  }
+});
 
 describe("diff layout", () => {
   it.each([

@@ -1,6 +1,6 @@
 // Mobile-native shell (<720px or short phone landscape):
 // - Master-Detail navigation stack (Hub ↔ Detail) while keeping <Stage> mounted across resizes
-// - Unified 5-tab floating frosted bottom bar (Workbench · Companion · [+] Create · Computer · More)
+// - Floating bottom bar (Workbench · Companion · [+] Create · Computer · More)
 // - Standalone Create primary page mode (target workspace header, quick-launch actions, thumb-zone composer)
 // - Streamlined Mobile Workbench Hub (workspace scope sheet, calm quick-rail, segmented status filter, interactive sort)
 // - Draggable two-detent Inspector Bottom Sheet (half ↔ full)
@@ -79,6 +79,7 @@ import {
   type AgentSort,
   type CornerFit,
   composerOf,
+  DESTS,
   type DestId,
   type MobileTabId,
   mobileTabForDest,
@@ -159,6 +160,7 @@ import { useFullscreenAction } from "./window-actions.ts";
 const MORE_DESTS: { id: DestId; desc: MessageKey }[] = [
   { id: "spec", desc: "mobile.destDesc.spec" },
   { id: "library", desc: "mobile.destDesc.library" },
+  ...(DESTS.includes("plugins") ? [{ id: "plugins", desc: "mobile.destDesc.plugins" } as const] : []),
 ];
 
 const MOBILE_TEXT_SCALES: readonly { id: TextScale; label: MessageKey }[] = [
@@ -4043,14 +4045,7 @@ function MobileNavActions({ selectedTab }: { selectedTab: MobileTabId }) {
 
   const selectTab = (tab: MobileTabId) => {
     triggerHaptic(api.platform, api.ui, "selection");
-    const nextDest: DestId =
-      tab === "workbench" || tab === "create"
-        ? "workbench"
-        : tab === "computer"
-          ? "computer"
-          : tab === "companion"
-            ? "companion"
-            : destId;
+    const nextDest: DestId = tab === "create" ? "workbench" : tab === "more" ? destId : tab;
     if (tab === "create" && selectedTab === "workbench" && !hasCreateDraft) {
       const scope = api.ui.getState().mobileScopeId;
       if (scope && workspaces.some((ws) => ws.id === scope && !ws.archived)) selectMobileCreateWorkspace(api, scope);

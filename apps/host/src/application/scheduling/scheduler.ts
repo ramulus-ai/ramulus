@@ -53,6 +53,8 @@ export interface SchedulerOptions {
   canDispatch?: (authorityId: string, workspaceId: string, capability: "operate", pairedDispatch?: boolean) => boolean;
   canDispatchCompanion?: (authorityId: string, companionId: string) => boolean;
   onCompanionTriggerFire?: CompanionTriggerFireHandler;
+  onAutomaticCompletion?: (workRunId: string) => void;
+  onScheduleChanged?: (workspaceId: string, scheduleId: string) => void;
   /** Lateness at which a due occurrence becomes a missed occurrence. */
   lateAfterMs?: number;
   catchupWithinMs?: number;
@@ -642,6 +644,8 @@ export class Scheduler implements TurnScheduling {
       next.nextAt = nextOccurrence(next.cadence, next.timeZone, Math.max(now, record.processedThroughAt ?? now));
     }
     this.store.saveSchedule({ ...record, schedule: next, executionGrantId });
+    const workspace = schedule.workspaceId;
+    if (workspace) this.store.afterCommit(() => this.options.onScheduleChanged?.(workspace, schedule.id));
     if (!enabled || !authorized || spec) {
       for (const run of this.store.liveRuns()) {
         if (run.run.scheduleId === schedule.id && isQueued(run.run)) {
@@ -800,6 +804,8 @@ export class Scheduler implements TurnScheduling {
         reason: turn.message,
       },
     );
+    if (record.run.trigger === "automatic" && record.run.status !== "stopping" && turn.status === "completed")
+      this.store.afterCommit(() => this.options.onAutomaticCompletion?.(record.run.id));
     this.store.afterCommit(() => this.wake());
   }
 

@@ -106,6 +106,7 @@ import type {
 } from "../application/ports.ts";
 import { newId } from "../util/ids.ts";
 import type { Db } from "./db.ts";
+import { SqlitePluginStore } from "./plugins.ts";
 import { type CorruptRowReporter, safeParseStoredJson, safeParseStoredRow, safeParseStoredRows } from "./safe-json.ts";
 import { readTurnsWindow, type TurnsWindowOptions, type TurnsWindowResult } from "./turns-window.ts";
 
@@ -333,6 +334,7 @@ function agentSeqOwner(event: NewEvent): string | null {
 
 export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore {
   readonly db: Db;
+  readonly plugins: SqlitePluginStore;
   private readonly readWorkspaceDetails: WorkspaceDetails;
   private readonly invalidateWorkspaceDetails: ((path?: string) => void) | null;
   private readonly listeners = new Set<Listener>();
@@ -364,6 +366,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     invalidateWorkspaceDetails?: (path?: string) => void,
   ) {
     this.db = db;
+    this.plugins = new SqlitePluginStore(db);
     this.readWorkspaceDetails = readWorkspaceDetails;
     this.corruptRowReporter = corruptRowReporter ?? null;
     this.invalidateWorkspaceDetails = invalidateWorkspaceDetails ?? null;
@@ -448,6 +451,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
         return r;
       })();
     } catch (error) {
+      this.plugins.finishTransaction(false);
       // Clear memoized read caches on transaction rollback so uncommitted state can never linger.
       this.cachedLibrary = null;
       this.cachedLibraryById = null;
@@ -457,6 +461,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     } finally {
       this.pending = null;
     }
+    this.plugins.finishTransaction(true);
     // Enqueue committed events before running afterCommit hooks so nested Repo.write() calls
     // (e.g. notifications.record inside onTurnFinished/onAgentStateChanged) or subscriber writes
     // always queue behind these lower-seq events and can never publish out of seq order.
@@ -580,7 +585,7 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
   }
 
   skillHistory?: {
-    capture: (entry: LibraryEntry) => SkillRevision | null;
+    capture: (entry: LibraryEntry, pluginDigest?: string | null) => SkillRevision | null;
     available: (revision: SkillRevision) => boolean;
   };
 
@@ -588,13 +593,18 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     // A target or label edit cannot adopt unrelated changes in the on-disk copy.
     // Reuse the last immutable snapshot only if both resource and provenance agree.
     const previous = entry.resource.kind === "skill" ? this.libraryEntry(entry.id) : null;
+    const pluginDigest =
+      entry.resource.kind === "skill" && entry.pluginBundle
+        ? this.plugins.skillRevision(entry.id, entry.revision)
+        : null;
     const prior =
       previous &&
+      (!pluginDigest || this.plugins.skillProjection(entry.id, previous.revision) === pluginDigest) &&
       isDeepStrictEqual(previous.resource, entry.resource) &&
       isDeepStrictEqual(previous.origin, entry.origin)
         ? this.skillRevision(entry.id, previous.revision)
         : null;
-    const history = entry.resource.kind === "skill" ? (prior ?? this.skillHistory?.capture(entry)) : null;
+    const history = entry.resource.kind === "skill" ? (prior ?? this.skillHistory?.capture(entry, pluginDigest)) : null;
     this.db
       .stmt<[string, number, string]>(
         "INSERT INTO library_entries (id, created_at, data) VALUES (?, ?, ?) ON CONFLICT(id) DO UPDATE SET data = excluded.data",
@@ -1390,6 +1400,8 @@ export class Repo implements CommandStore, AgentRuntimeStore, ExecutorEventStore
     const deletedScheduleIds = scheduleRows.map((r) => r.id);
     const specRows = this.db.stmt<[string], { id: string }>("SELECT id FROM specs WHERE workspace_id = ?").all(id);
     const deletedSpecIds = specRows.map((r) => r.id);
+
+    this.plugins.deleteInputSources(id);
 
     // 1. Delete work_runs before schedules, turns, agents, and workspace (FK order).
     this.db.stmt<[string]>("DELETE FROM work_runs WHERE workspace_id = ?").run(id);

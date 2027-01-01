@@ -118,6 +118,8 @@ interface ConfirmOptions extends Pick<DialogOptions, "illustration"> {
   ok?: string;
   danger?: boolean;
   focusCancel?: boolean;
+  /** Cancel only this confirmation when the requesting view goes away. */
+  signal?: AbortSignal;
   /** Optional "Don't show again" switch rendered inside the confirm dialog; invoked only when confirmed. */
   dontAskAgain?: {
     label: string;
@@ -2088,16 +2090,22 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
       },
       confirm: (o) =>
         new Promise<boolean>((resolve) => {
+          if (o.signal?.aborted) return resolve(false);
           const id = ids.current++;
           let settled = false;
+          const cancel = () => done(false);
           const skipRef = { current: false };
           const done = (v: boolean) => {
             if (settled) return;
             settled = true;
+            o.signal?.removeEventListener("abort", cancel);
             confirmResolvers.current.delete(id);
+            returns.current.delete(id);
             if (v && skipRef.current) o.dontAskAgain?.onConfirmSkip();
             resolve(v);
-            remove(id);
+            // An immediate abort can precede the first render of the queued entry.
+            if (stackRef.current.some((entry) => entry.id === id)) remove(id);
+            else setStack((s) => s.filter((entry) => entry.id !== id));
           };
           setStack((s) => [
             ...s,
@@ -2114,8 +2122,8 @@ export function OverlayProvider({ children }: { children: ReactNode }) {
             },
           ]);
           // closing by Escape/veil resolves false
-          returns.current.set(id, null);
-          confirmResolvers.current.set(id, () => done(false));
+          confirmResolvers.current.set(id, cancel);
+          o.signal?.addEventListener("abort", cancel, { once: true });
         }),
       toast: (rawMsg, opts = {}) => {
         const msg = opts.kind === "err" ? formatUserError(rawMsg) : rawMsg;

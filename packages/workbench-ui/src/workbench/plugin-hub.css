@@ -1,0 +1,436 @@
+.plugin-hub {
+  flex: 1 1 auto;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  container: plugin-hub / inline-size;
+}
+.plugin-hub .plugin-hub-body {
+  margin-inline: auto;
+  width: min(100%, 58rem);
+  padding: clamp(20px, 5cqi, 48px) clamp(16px, 5cqi, 40px) calc(36px + var(--sab, 0px));
+  gap: 20px;
+}
+.plugin-hub-head {
+  display: contents;
+}
+.plugin-hub-top,
+.plugin-hub-scope,
+.plugin-hub-nav,
+.plugin-hub-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.plugin-hub-top {
+  flex-wrap: wrap;
+}
+.plugin-hub-title {
+  flex: 1 1 7em;
+  min-width: 0;
+}
+.plugin-hub-title h1,
+.plugin-hub h2 {
+  margin: 0;
+  font-weight: var(--weight-semibold);
+  line-height: 1.25;
+}
+.plugin-hub-title h1 {
+  font-size: var(--text-display);
+}
+/* The phone detail header already names this page and owns Back. */
+.app[data-tier="mobile"] .plugin-hub-title h1 {
+  display: none;
+}
+.app[data-tier="mobile"] .plugin-hub .plugin-hub-body {
+  padding-block-start: 8px;
+}
+.plugin-hub h2 {
+  font-size: var(--text-title);
+}
+.plugin-hub-scope {
+  max-width: 100%;
+  padding: 5px 8px;
+  margin-inline-start: -8px;
+  border-radius: var(--radius-pill);
+  margin-block-start: 4px;
+  color: var(--secondary);
+  font-size: var(--text-meta);
+}
+.plugin-hub-title bdi {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.plugin-hub-nav {
+  align-self: start;
+  max-width: 100%;
+  padding: 4px;
+  gap: 2px;
+  background: var(--inset);
+  border: 1px solid var(--stage-border);
+  border-radius: var(--radius-pill);
+}
+.plugin-hub-nav button {
+  text-align: center;
+  min-width: 0;
+  padding: 7px clamp(10px, 2cqi, 18px);
+  color: var(--secondary);
+  font-size: var(--text-control);
+  font-weight: var(--weight-medium);
+  border-radius: var(--radius-pill);
+  transition:
+    background var(--motion-feedback) var(--ease-standard),
+    color var(--motion-feedback) var(--ease-standard);
+}
+@media (hover: hover) and (pointer: fine) {
+  .plugin-hub-scope:hover,
+  .plugin-hub-nav button:hover {
+    color: var(--text);
+    background: var(--hover);
+  }
+}
+.plugin-hub-nav [aria-pressed="true"] {
+  color: var(--text);
+  background: var(--raised);
+  box-shadow: var(--elevation-raised);
+}
+.plugin-hub-idea {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: clamp(12px, 4cqi, 36px);
+  padding: clamp(18px, 4cqi, 32px);
+  border-radius: var(--radius-dialog);
+  background:
+    radial-gradient(
+      ellipse at bottom left,
+      color-mix(in oklab, var(--status-attention) 13%, transparent),
+      transparent 58%
+    ),
+    linear-gradient(
+      116deg,
+      color-mix(in oklab, var(--token-skill) 14%, var(--raised)),
+      color-mix(in oklab, var(--token-agent) 6%, var(--raised))
+    );
+  border: 1px solid var(--stage-border);
+}
+.plugin-hub-art {
+  position: relative;
+  flex: 0 0 124px;
+  block-size: 98px;
+  color: var(--token-skill);
+}
+.plugin-hub-art span {
+  position: absolute;
+  display: grid;
+  place-items: center;
+  width: 70px;
+  height: 70px;
+  border-radius: var(--radius-card);
+  box-shadow: var(--elevation-raised);
+  transition: transform var(--motion-sheet) var(--ease-spring);
+}
+.plugin-hub-art span:first-child {
+  transform: rotate(-15deg);
+  background: var(--raised);
+  color: var(--status-attention);
+}
+.plugin-hub-art span:nth-child(2) {
+  inset: auto 8px 4px auto;
+  background: color-mix(in oklab, var(--token-skill) 78%, var(--brand-mark-bg));
+  color: var(--button-text);
+  transform: rotate(10deg);
+}
+.plugin-hub-art > .i {
+  position: absolute;
+  right: 2px;
+  top: -4px;
+  width: 22px;
+  height: 22px;
+}
+.plugin-hub-art span .i {
+  width: 34px;
+  height: 34px;
+}
+.plugin-hub-idea label {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: grid;
+  gap: 14px;
+  font-size: var(--text-heading);
+}
+.plugin-hub-idea strong {
+  font-weight: var(--weight-semibold);
+}
+.plugin-hub-idea .input {
+  width: 100%;
+  min-width: 0;
+  padding-inline: 18px 56px;
+  background: var(--raised);
+  height: 52px;
+  font-size: var(--text-control);
+  border-radius: var(--radius-pill);
+}
+.plugin-hub-idea .ibtn {
+  position: absolute;
+  inset-inline-end: calc(clamp(18px, 4cqi, 32px) + 6px);
+  inset-block-end: calc(clamp(18px, 4cqi, 32px) + 6px);
+  width: 40px;
+  height: 40px;
+  color: var(--brand-mark-fg);
+  background: var(--brand-mark-bg);
+}
+@media (hover: hover) and (pointer: fine) {
+  .plugin-hub-idea .ibtn:hover {
+    box-shadow: var(--elevation-raised);
+  }
+}
+.plugin-hub .plugin-hub-item,
+.plugin-hub .plugin-draft-row,
+.plugin-hub-new {
+  padding: clamp(14px, 3cqi, 22px);
+  gap: 14px;
+  border: 1px solid var(--stage-border);
+  border-radius: var(--radius-card);
+  background: var(--stage-card);
+  box-shadow: var(--elevation-raised);
+}
+.plugin-hub-emblem {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 44px;
+  height: 44px;
+  border-radius: var(--radius-control);
+  color: var(--brand-accent);
+  background: color-mix(in oklab, currentColor 12%, var(--stage-panel));
+}
+.plugin-theme-swatch {
+  width: 1em;
+  height: 1em;
+  flex: none;
+  border-radius: var(--radius-round);
+  border: 1px solid var(--border);
+}
+.plugin-hub-emblem .i {
+  width: 23px;
+  height: 23px;
+}
+.plugin-hub-item > .plugin-grow strong,
+.plugin-hub .plugin-draft-row strong {
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+}
+.plugin-hub-item > .plugin-grow .plugin-caption {
+  display: flex;
+  gap: 4px 8px;
+  flex-wrap: wrap;
+  margin-block-start: 4px;
+}
+.plugin-hub-item > .plugin-grow .plugin-caption bdi {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+.plugin-hub-details {
+  flex-basis: 100%;
+}
+.plugin-hub-empty {
+  color: var(--secondary);
+  justify-content: center;
+  padding-block: 24px;
+}
+.plugin-hub-new,
+.plugin-hub .plugin-dialog:has(.plugin-draft) {
+  margin-inline: auto;
+  width: min(100%, 42rem);
+}
+@media (prefers-reduced-motion: no-preference) {
+  .plugin-hub-idea:focus-within .plugin-hub-art span:first-child {
+    transform: translate(-3px, -3px) rotate(-21deg);
+  }
+  .plugin-hub-idea:focus-within .plugin-hub-art span:nth-child(2) {
+    transform: rotate(4deg);
+  }
+}
+@media (pointer: coarse) {
+  .plugin-hub-nav button {
+    min-height: 40px;
+  }
+}
+@container plugin-hub (width < 36rem) {
+  .plugin-hub .plugin-hub-body {
+    gap: 14px;
+  }
+  .plugin-hub-art {
+    display: none;
+  }
+  .plugin-hub-idea label {
+    font-size: var(--text-title);
+    gap: 10px;
+  }
+  .plugin-hub-item > .plugin-grow {
+    flex-basis: 7em;
+  }
+  .plugin-hub-item .plugin-entry-actions {
+    flex-basis: 100%;
+  }
+  .plugin-hub-nav {
+    width: 100%;
+  }
+  .plugin-hub-nav button {
+    flex: 1 1 0;
+    padding-inline: 6px;
+  }
+}
+@container plugin-hub (width < 22rem) {
+  .plugin-hub .plugin-hub-body {
+    padding-inline: 12px;
+  }
+  .plugin-hub-title {
+    flex-basis: 100%;
+  }
+  .plugin-hub-item .plugin-hub-emblem {
+    display: none;
+  }
+  .plugin-hub-nav {
+    border-radius: var(--radius-card);
+  }
+}
+@media (max-height: 680px) {
+  .plugin-hub .plugin-hub-body {
+    padding-block-start: 16px;
+    gap: 14px;
+  }
+}
+
+/* Keep the first installed tool in reach on short landscape phones.
+ * A multi-Host picker retains its own row and its full hit area. */
+@media (max-height: 500px) {
+  @container plugin-hub (min-width: 36rem) {
+    .app[data-tier="mobile"] .plugin-hub-head:not(:has(.plugin-hub-scope)) {
+      display: flex;
+      flex-flow: row-reverse wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: var(--space-2);
+    }
+    .app[data-tier="mobile"] .plugin-hub-title:has(h1:only-child),
+    .plugin-hub-art {
+      display: none;
+    }
+    .plugin-hub-idea {
+      padding: var(--space-3);
+    }
+    .plugin-hub-idea label {
+      grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+      align-items: center;
+      padding-inline-start: var(--space-2);
+    }
+    .plugin-hub-idea .ibtn {
+      inset-inline-end: calc(var(--space-3) + 6px);
+      inset-block-end: calc(50% - 20px);
+    }
+  }
+}
+
+.plugin-source-options {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 19rem), 1fr));
+  gap: 12px;
+}
+.plugin-directory-start {
+  display: grid;
+  flex: 1;
+}
+.btn.plugin-source-option {
+  height: auto;
+  min-width: 0;
+  padding: clamp(14px, 3cqi, 22px);
+  gap: 12px;
+  border-radius: var(--radius-card);
+  border-color: var(--stage-border);
+  background: var(--stage-card);
+  text-align: start;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.plugin-source-option .plugin-hub-emblem:has([data-ic="lock"]) {
+  color: var(--token-skill);
+}
+.plugin-source-option .plugin-hub-emblem:has([data-ic="globe"]) {
+  color: var(--token-agent);
+}
+.plugin-source-option .plugin-hub-emblem:has([data-ic="folderOpen"]) {
+  color: var(--status-attention);
+}
+.plugin-source-option strong {
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+}
+.plugin-source-option .plugin-caption {
+  display: block;
+  margin-block-start: 4px;
+  font-weight: normal;
+  text-wrap: balance;
+}
+.plugin-source-option > .i {
+  color: var(--secondary);
+  flex: none;
+}
+@media (hover: hover) and (pointer: fine) {
+  .btn.plugin-source-option:hover:not(:disabled) {
+    background: color-mix(in oklab, var(--brand-accent) 5%, var(--stage-card));
+    border-color: color-mix(in oklab, var(--brand-accent) 36%, var(--stage-border));
+  }
+}
+.plugin-hub .plugin-hub-import .rm-disc-sum {
+  width: fit-content;
+  max-width: 100%;
+  padding-inline-end: 6px;
+}
+.plugin-hub .plugin-hub-import .rm-disc-label {
+  white-space: nowrap;
+}
+.plugin-hub .plugin-hub-import .rm-disc-body {
+  padding-block-start: 10px;
+}
+.plugin-hub .plugin-registry-heading strong {
+  font-size: var(--text-title);
+  font-weight: var(--weight-semibold);
+  color: var(--text);
+}
+.plugin-hub .plugin-hub-sync > .plugin-stack:not(.plugin-entry) {
+  align-items: center;
+}
+.plugin-hub .plugin-dialog .plugin-hub-empty {
+  flex-direction: column;
+  padding-block: clamp(24px, 6cqi, 56px);
+  gap: 14px;
+  font-size: var(--text-body);
+}
+.plugin-hub-new .btn.sm.primary {
+  font-size: var(--text-control);
+  min-block-size: var(--ctl-h);
+}
+.plugin-hub .plugin-dialog > .plugin-draft {
+  margin-block-start: 0;
+}
+.plugin-hub .plugin-hub-item > .plugin-grow .plugin-caption bdi:has(+ span)::after {
+  content: " ·";
+}
+@container plugin-hub (width < 36rem) {
+  .plugin-hub .plugin-hub-item > .plugin-grow .plugin-caption bdi:has(+ span)::after {
+    content: none;
+  }
+  .plugin-hub .plugin-hub-item > .plugin-grow .plugin-caption {
+    display: grid;
+  }
+  .plugin-hub-idea label strong {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+  }
+}

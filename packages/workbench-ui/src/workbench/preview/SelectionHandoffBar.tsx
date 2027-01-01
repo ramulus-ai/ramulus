@@ -273,6 +273,7 @@ function clamp(v: number, min: number, max: number): number {
 }
 
 export function SelectionHandoffBar({
+  textItems,
   selection,
   anchorRect,
   containerRef,
@@ -282,6 +283,7 @@ export function SelectionHandoffBar({
   onDelivered,
   onDismiss,
 }: {
+  textItems?: (() => MenuItem[]) | undefined;
   selection: FileSelectionPayload | null;
   /** Viewport coordinates of the active selection (used for desktop floating placement). */
   anchorRect?: SelectionAnchorRect | null | undefined;
@@ -407,11 +409,13 @@ export function SelectionHandoffBar({
         onCopyRef: handleCopyRef,
         includeAuxiliary: !cardOpen,
       });
+      const plugins = cardOpen ? [] : (textItems?.() ?? []);
+      if (plugins.length) items.unshift(...plugins, { sep: true });
       if (items.length > 0) {
         api.overlays.menu(anchorEl, items, { align: "start", side: isTouchDock ? "top" : "bottom" });
       }
     },
-    [api, cardOpen, handleCopyRef, handleDeliver, isTouchDock, paneId, resolved, selection],
+    [api, cardOpen, handleCopyRef, handleDeliver, isTouchDock, paneId, resolved, selection, textItems],
   );
 
   const handleCardSubmit = useCallback(

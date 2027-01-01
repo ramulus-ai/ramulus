@@ -595,6 +595,8 @@ export interface RuntimeOptions {
   goalStartTimeoutMs?: number;
   /** How long to wait for active turns to confirm protocol cancellation during graceful Host shutdown. */
   shutdownCancelTimeoutMs?: number;
+  /** Host-owned, bounded discovery hint for ordinary user turns. */
+  pluginActionHints?: (agent: Agent, promptText: string) => string;
 }
 
 export interface AgentRuntimeHooks {
@@ -611,7 +613,15 @@ export interface AgentRuntimeHooks {
   effectivePoolIdForAgent?: (agent: Agent) => string | null;
   prepareLibraryLaunch?: (agent: Agent, adoption: LibraryAdoption, profileId?: string) => LibraryAdoption;
   onAgentImported?: (agent: Agent, workspace: Workspace, now: number) => void;
+  /** Synchronous, in the item transaction. A failure must abort admission. */
+  onFollowUpAdmission?: (
+    agentId: string,
+    itemId: string,
+    mode: "start" | "merge" | "steer" | "remove",
+    command?: string,
+  ) => void;
   onTurnStarted?: (agentId: string) => void;
+  onTurnSuccess?: (agentId: string, turnId: string) => void;
   onTurnFinished?: (agentId: string, turn: Turn) => void;
   onTurnReconciled?: (agentId: string, turn: Turn) => void;
   onAgentStateChanged?: (agentId: string, agent: Agent) => void;
@@ -671,6 +681,8 @@ export class AgentRuntime {
   private readonly stopTimeoutMs: number;
   private readonly goalStartTimeoutMs: number;
   private readonly shutdownCancelTimeoutMs: number;
+  /** Optional, live plugin discovery used to add bounded hints to ordinary user turns. */
+  private pluginActionHints: ((agent: Agent, promptText: string) => string) | undefined;
   private readonly shutdownWaiters = new Map<string, (() => void)[]>();
   private readonly turnSettledWaiters = new Map<string, (() => void)[]>();
   private draining = false;
@@ -704,6 +716,7 @@ export class AgentRuntime {
     this.stopTimeoutMs = options.stopTimeoutMs ?? 15_000;
     this.goalStartTimeoutMs = options.goalStartTimeoutMs ?? 30_000;
     this.shutdownCancelTimeoutMs = Math.max(0, options.shutdownCancelTimeoutMs ?? 2_000);
+    this.pluginActionHints = options.pluginActionHints;
   }
 
   attachScheduling(scheduling: TurnScheduling): void {
@@ -712,6 +725,11 @@ export class AgentRuntime {
 
   attachAgentHooks(hooks: AgentRuntimeHooks): void {
     this.agentHooks = hooks;
+  }
+
+  /** Attach the Host-owned plugin discovery after the composition root creates PluginService. */
+  attachPluginActionHints(hints: (agent: Agent, promptText: string) => string): void {
+    this.pluginActionHints = hints;
   }
 
   private notifySessionClosed(agentId: string): void {
@@ -3993,12 +4011,34 @@ export class AgentRuntime {
         : speculativeBundle
           ? formatCarriedContextEnvelope(speculativeBundle, userPromptWithPrior)
           : userPromptWithPrior;
+      let pluginHint = "";
+      // Plugin discovery is deliberately limited to ordinary user turns. It is
+      // recomputed immediately before dispatch so revoked grants, disabled
+      // installations and generation changes cannot leave stale guidance in a
+      // later turn. The helper is responsible for keeping plugin text out of
+      // the prompt and failures are non-blocking.
+      if (
+        this.pluginActionHints &&
+        (!active.turn.origin || active.turn.origin === "user") &&
+        !active.protectedInput &&
+        !isNativeSubagent(latestAgentBeforeSend) &&
+        !latestAgentBeforeSend.scopeFence
+      ) {
+        try {
+          pluginHint = this.pluginActionHints(latestAgentBeforeSend, input.text).trim();
+        } catch {
+          pluginHint = "";
+        }
+      }
+      const baseTurnWithPluginHint = pluginHint
+        ? `${baseTurnText}${baseTurnText ? "\n\n" : ""}<ramulus-plugin-action-hints>\n${pluginHint}\n</ramulus-plugin-action-hints>`
+        : baseTurnText;
       const turnInput: TurnInput = {
         text: inlineAdoptionContext
-          ? baseTurnText
-            ? `${baseTurnText}\n\n${inlineAdoptionContext}`
+          ? baseTurnWithPluginHint
+            ? `${baseTurnWithPluginHint}\n\n${inlineAdoptionContext}`
             : inlineAdoptionContext
-          : baseTurnText,
+          : baseTurnWithPluginHint,
         mentions: input.mentions,
         ...(combinedAttachments.length ? { attachments: combinedAttachments } : {}),
       };
@@ -4452,6 +4492,13 @@ export class AgentRuntime {
 
   private saveFollowUp(item: ItemOf<"follow_up">, patch: Partial<ItemOf<"follow_up">>) {
     this.repo.saveItem({ ...item, ...patch, revision: item.revision + 1 });
+    if (patch.status === "withdrawn" || patch.status === "admitted") {
+      this.agentHooks?.onFollowUpAdmission?.(
+        item.agentId,
+        item.id,
+        patch.status === "admitted" && item.action === "compact" ? "merge" : "remove",
+      );
+    }
   }
 
   updateFollowUp(cmd: CommandOf<"agent.followUp.edit" | "agent.followUp.move" | "agent.followUp.withdraw">) {
@@ -4576,7 +4623,7 @@ export class AgentRuntime {
     agentId: string,
     itemId: string,
     revision: number,
-    options?: { interruptIfUnsupported?: boolean | undefined; automatic?: boolean },
+    options?: { interruptIfUnsupported?: boolean | undefined; automatic?: boolean; commandId?: string },
   ): Promise<{ turnId: string } | null> {
     const agent = this.agent(agentId);
     if (agent.archived) throw new RuntimeError("archived", "Agent is archived");
@@ -4636,7 +4683,7 @@ export class AgentRuntime {
         }
         const ordered = idx === 0 ? pending : [current, ...pending.slice(0, idx), ...pending.slice(idx + 1)];
         const turn = this.repo.write(() => {
-          const admitted = this.admitFollowUp(agentId, ordered);
+          const admitted = this.admitFollowUp(agentId, ordered, options?.commandId);
           this.scheduling?.forgetFollowUp?.(itemId);
           return admitted;
         });
@@ -4700,7 +4747,14 @@ export class AgentRuntime {
         )
           throw new RuntimeError("invalid", "The active account changed. Review the queued message.");
       }
-      this.repo.write(() => this.reserveSteer(activeTurn, itemId, Boolean(item.delegationUpdates)));
+      // Attachment resolution can yield to an edit, withdrawal or queue advance.
+      this.repo.write(() => {
+        const pending = this.repo.pendingFollowUps(agentId).find((entry) => entry.id === itemId);
+        if (!pending || pending.revision !== revision)
+          throw new RuntimeError("follow_up_changed", "This queued follow-up was modified; review and retry");
+        this.agentHooks?.onFollowUpAdmission?.(agentId, itemId, "steer", options?.commandId);
+        this.reserveSteer(activeTurn, itemId, Boolean(item.delegationUpdates));
+      });
       submitted = true;
       const delivery = steerFn({
         text: item.delegationUpdates ? delegationPrompt(item.text) : item.text,
@@ -4826,7 +4880,7 @@ export class AgentRuntime {
     return this.admitFollowUp(agentId, ordered);
   }
 
-  private admitFollowUp(agentId: string, pending: ItemOf<"follow_up">[]) {
+  private admitFollowUp(agentId: string, pending: ItemOf<"follow_up">[], commandId?: string) {
     const first = pending[0];
     if (!first) throw new RuntimeError("follow_up_gone", "No pending queued follow-ups");
     const accountAdmission = this.followUpAdmission(this.agent(agentId), first);
@@ -4847,6 +4901,7 @@ export class AgentRuntime {
         ...(accountAdmission ? { accountAdmission } : {}),
       },
     );
+    this.agentHooks?.onFollowUpAdmission?.(agentId, first.id, "start", commandId);
     this.saveFollowUp(first, { status: "admitted", afterTurnId: null, admittedTurnId: turn.id });
     for (const item of pending.slice(1)) this.saveFollowUp(item, { afterTurnId: turn.id });
     return turn;
@@ -9248,6 +9303,13 @@ export class AgentRuntime {
         ) {
           r.titleGenerateAttempted = true;
           void this.maybeGenerateNativeTitle(agentId, sessionForTitle, turnItems);
+        }
+      }
+      if (status === "completed" && nativeDispatched && !t.stopTimer && !t.stopping && !shuttingDown) {
+        try {
+          this.agentHooks?.onTurnSuccess?.(agentId, finished.id);
+        } catch (err) {
+          console.error("[host] onTurnSuccess hook error:", err);
         }
       }
       try {

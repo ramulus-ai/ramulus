@@ -13,6 +13,7 @@ const buildValue = (viteName: string, runtimeName: string, alternateRuntimeName?
   "";
 
 const rendererBuildMetadata = {
+  "import.meta.env.VITE_RAMULUS_PRIVATE_PLUGINS": JSON.stringify(process.env.VITE_RAMULUS_PRIVATE_PLUGINS ?? ""),
   "import.meta.env.VITE_RAMULUS_DISTRIBUTION": JSON.stringify(
     buildValue("VITE_RAMULUS_DISTRIBUTION", "RAMULUS_DISTRIBUTION"),
   ),

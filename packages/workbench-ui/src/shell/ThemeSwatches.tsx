@@ -10,7 +10,12 @@ import {
   PALETTES,
   useUi,
 } from "../state/ui-store.ts";
-import { resolveThemeSelection, type ThemeTransitionPatch, transitionThemePrefs } from "../theme-transition.ts";
+import {
+  resolveThemeSelection,
+  type ThemeTransitionPatch,
+  transitionThemePrefs,
+  withPluginThemes,
+} from "../theme-transition.ts";
 import { useShell } from "./context.ts";
 import { triggerHaptic } from "./environment.ts";
 
@@ -19,14 +24,18 @@ export function ThemeSwatches({ mobile = false }: { mobile?: boolean }) {
   const t = useT();
   const prefs = useUi((s) => s.prefs);
   const { appearance } = useResolvedTheme();
-  const { palette, custom, selectPalette, selectCustom } = resolveThemeSelection(prefs, appearance);
+  const themes = useUi((s) => s.pluginThemes);
+  const { palette, custom, selectPalette, selectCustom } = resolveThemeSelection(
+    withPluginThemes(prefs, themes),
+    appearance,
+  );
   const [draft, setDraft] = useState<string | null>(null);
   const hex = draft?.trim() ?? "";
   const color = normalizeHex(hex.startsWith("#") ? hex : `#${hex}`);
   const initial = custom?.[appearance].accent ?? prefs.accentColor ?? PALETTE_SEED_ANCHORS[palette][appearance].accent;
   const label = t("set.appearance.accentCustom");
   const toggleLabel = draft === null ? label : t("common.cancel");
-  const visible = prefs.customThemes.slice(0, 4);
+  const visible = [...prefs.customThemes, ...themes].slice(0, 4);
   if (custom && !visible.includes(custom)) visible[visible.length - 1] = custom;
 
   function apply(patch: ThemeTransitionPatch, origin: HTMLElement) {
@@ -92,7 +101,16 @@ export function ThemeSwatches({ mobile = false }: { mobile?: boolean }) {
               data-tip={ct.name}
               aria-label={ct.name}
               style={{ background: `linear-gradient(135deg, ${ct.light.base} 0 46%, ${ct.dark.accent} 46% 100%)` }}
-              onClick={(e) => apply(selectCustom(ct.id), e.currentTarget)}
+              onClick={(e) =>
+                apply(
+                  themes.includes(ct)
+                    ? prefs.darkTheme !== null && appearance === "dark"
+                      ? { darkPluginThemeId: ct.id }
+                      : { pluginThemeId: ct.id }
+                    : selectCustom(ct.id),
+                  e.currentTarget,
+                )
+              }
             />
           ))}
           <button

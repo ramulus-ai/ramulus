@@ -116,6 +116,27 @@ test("checks the actual bytes before use, repairs corrupted cache and never fall
   assert.equal(await fetchAsset(entry, cache, dir), file);
 });
 
+test("only the matching standalone Nightly archive can carry the experimental runtime", () => {
+  const pkg = {
+    name: "@ramulus-ai/host-darwin-arm64",
+    bin: { "ramulus-host-nightly": "./start.mjs" },
+    private: true,
+    experimentalPlugins: true,
+    version: "0.1.7-nightly.12",
+    buildSha: "a".repeat(40),
+  };
+  assert.equal(distributionTarget(pkg), "github");
+  for (const wrong of [
+    { version: "0.1.7" },
+    { version: "0.1.7-beta.3" },
+    { name: "@ramulus-ai/host-darwin-x64" },
+    { bin: { "ramulus-host": "./start.mjs" } },
+    { buildSha: "" },
+    { experimentalPlugins: false },
+  ])
+    assert.throws(() => distributionTarget({ ...pkg, ...wrong }), /experimental plugin/);
+});
+
 test("rejects missing files and renamed platform packages, collects desktop installers dynamically, and recovers partial installs", async (t) => {
   const dir = fixture(t);
   const cache = join(dir, "cache");
@@ -126,10 +147,16 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   const name = `@ramulus-ai/host-${platform}`;
   const tarballName = `ramulus-ai-host-${platform}-${version}.tgz`;
   const folder = join(dir, "package");
-  function createPackage(pkg, privateArchive = true) {
+  function createPackage(pkg, privateArchive = true, privatePlugins = undefined) {
     writeFileSync(
       join(folder, "package.json"),
-      JSON.stringify({ name: pkg, version, private: privateArchive, bin: { "ramulus-host": "./start.mjs" } }),
+      JSON.stringify({
+        name: pkg,
+        version,
+        private: privateArchive,
+        privatePlugins,
+        bin: { "ramulus-host": "./start.mjs" },
+      }),
     );
     execFileSync("tar", ["-czf", tarballName, "package"], { cwd: dir });
   }
@@ -138,12 +165,16 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   assert.throws(() => releaseAssets(dir, version, desktopDir), /metadata/);
   createPackage(name, false);
   assert.throws(() => releaseAssets(dir, version, desktopDir), /metadata/);
+  createPackage(name, true, true);
+  assert.throws(() => releaseAssets(dir, version, desktopDir), /metadata/);
+  assert.throws(() => distributionTarget({ name, private: true, privatePlugins: true }), /Local plugin/);
   createPackage(name);
   assert.throws(() => releaseAssets(dir, version, desktopDir), /Missing/);
   for (const file of [
     "start.mjs",
     "cli/main.mjs",
     "host/main.mjs",
+    "host/build-manifest.json",
     "host/supervisor.mjs",
     "host/web/index.html",
     "legal/dependencies.txt",
@@ -153,6 +184,22 @@ test("rejects missing files and renamed platform packages, collects desktop inst
   ]) {
     mkdirSync(join(folder, file, ".."), { recursive: true });
     writeFileSync(join(folder, file), "{}");
+  }
+  const build = join(folder, "host/build-manifest.json");
+  writeFileSync(build, JSON.stringify({ experimentalPlugins: true }));
+  createPackage(name);
+  assert.throws(() => releaseAssets(dir, version), /Private plugin/);
+  writeFileSync(build, JSON.stringify({ privatePlugins: true }));
+  createPackage(name);
+  assert.throws(() => releaseAssets(dir, version), /Private plugin/);
+  writeFileSync(build, "{}");
+  for (const item of ["plugin-runtime/bun", "host/node_modules/@jitl/guest.wasm", "host/plugin-registry/index.json"]) {
+    const path = join(folder, item);
+    mkdirSync(join(path, ".."), { recursive: true });
+    writeFileSync(path, "fixture");
+    createPackage(name);
+    assert.throws(() => releaseAssets(dir, version), /Private plugin/);
+    rmSync(join(path, ".."), { recursive: true });
   }
   createPackage(name);
   const entries = releaseAssets(dir, version, desktopDir);

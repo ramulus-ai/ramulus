@@ -273,6 +273,7 @@ export class BrowserCoordinator {
     string,
     { ready: Promise<BrowserDriver>; controller: AbortController; users: number }
   >();
+  private readonly viewportScopes = new Map<string, { nonce: string; stop: AbortController }>();
   private readonly snapshotRevisions = new Map<string, { revision: number; nodes: BrowserSnapshotNode[] }>();
   private readonly agentActionTimestamps = new Map<string, number[]>();
   private readonly streamTickets = new Map<
@@ -650,6 +651,7 @@ export class BrowserCoordinator {
   }
 
   private async releaseActiveDriver(sessionId: string): Promise<void> {
+    this.retireViewport(sessionId);
     const driver = this.activeBackends.get(sessionId);
     this.activeBackends.delete(sessionId);
     if (driver) {
@@ -733,6 +735,111 @@ export class BrowserCoordinator {
 
   private touchActivity(sessionId: string): void {
     this.lastActivityBySession.set(sessionId, this.now());
+  }
+
+  private retireViewport(id: string): void {
+    const scope = this.viewportScopes.get(id);
+    this.viewportScopes.delete(id);
+    scope?.stop.abort();
+  }
+
+  private viewportCandidate(workspace: string, session: BrowserSession | null | undefined) {
+    if (
+      !workspace ||
+      !session ||
+      session.workspaceId !== workspace ||
+      session.ownerKind !== "user" ||
+      session.agentId !== null ||
+      session.state !== "ready" ||
+      session.loading ||
+      session.lastError ||
+      session.controller.kind !== "none" ||
+      session.controller.leaseId ||
+      session.handoff?.status === "waiting" ||
+      session.handoff?.status === "human_taking_over" ||
+      this.closingSessions.has(session.id) ||
+      this.leases.has(session.id)
+    )
+      return;
+    const actor: BrowserActor = { kind: "local-operator", actorId: "local-operator" };
+    this.assertSessionVisible(session, actor);
+    const driver = this.activeBackends.get(session.id);
+    if (!driver || driver.kind !== session.backend) return;
+    const reader = driver.viewportReader?.(session.id);
+    if (!reader) return;
+    let url: URL;
+    try {
+      url = new URL(sanitizeBrowserUrl(session.url));
+      if (url.origin.length > 320) return;
+    } catch {
+      return;
+    }
+    const id = session.id;
+    let scope = this.viewportScopes.get(id);
+    if (!scope) {
+      scope = { nonce: randomBytes(16).toString("hex"), stop: new AbortController() };
+      this.viewportScopes.set(id, scope);
+    }
+    // The UI sees only the origin and exact ID. Bind the complete URL privately
+    // so even navigation within the approved site invalidates this selection.
+    const revision = createHash("sha256")
+      .update(
+        JSON.stringify([
+          scope.nonce,
+          workspace,
+          id,
+          session.createdAt,
+          session.updatedAt,
+          session.backend,
+          session.profileId,
+          url.href,
+          reader.binding,
+        ]),
+      )
+      .digest("hex");
+    const target = { kind: "browser" as const, targetId: id, label: url.origin, revision };
+    return { target, url: url.href, reader, stop: scope.stop.signal };
+  }
+
+  viewportTargets(workspace: string) {
+    return this.repo.browserSessions().flatMap((session) => {
+      const candidate = this.viewportCandidate(workspace, session);
+      return candidate ? [candidate.target] : [];
+    });
+  }
+
+  async readViewport(
+    workspace: string,
+    target: { targetId: string; label: string; revision: string },
+    dimension: "width" | "height",
+    signal: AbortSignal,
+  ): Promise<number> {
+    // Do not use getSession's name resolution or the regular driver's
+    // ensure/retry path. A detached or replaced session ends this approval.
+    const current = () => {
+      const candidate = this.viewportCandidate(workspace, this.repo.browserSession(target.targetId));
+      if (
+        !candidate ||
+        candidate.target.targetId !== target.targetId ||
+        candidate.target.revision !== target.revision ||
+        candidate.target.label !== target.label
+      )
+        throw Error("target_lost");
+      return candidate;
+    };
+    const { reader, url, stop } = current();
+    const bounded = AbortSignal.any([signal, stop]);
+    bounded.throwIfAborted();
+    try {
+      const result = await reader.read(bounded);
+      bounded.throwIfAborted();
+      current();
+      if (result.url !== url) throw Error("target_lost");
+      return result.viewport[dimension];
+    } catch {
+      // Browser transport errors may include the private URL or page title.
+      throw Error("target_lost");
+    }
   }
 
   listSessions(actor?: BrowserActor, workspaceId?: string | null): BrowserSession[] {
@@ -918,7 +1025,10 @@ export class BrowserCoordinator {
     };
     this.repo.write(() => this.repo.saveBrowserSession(updated));
     // Viewers must authorize against the new workspace before seeing more frames.
-    if (session.workspaceId !== updated.workspaceId) this.closeSessionStreams(session.id, "workspace_changed");
+    if (session.workspaceId !== updated.workspaceId) {
+      this.retireViewport(session.id);
+      this.closeSessionStreams(session.id, "workspace_changed");
+    }
     return updated;
   }
 
@@ -965,6 +1075,7 @@ export class BrowserCoordinator {
             : nextUrl
               ? "ready"
               : "idle";
+    if (nextUrl !== session.url || patch.loading || patch.lastError) this.retireViewport(session.id);
     const updated: BrowserSession = {
       ...session,
       ...patch,
@@ -993,6 +1104,7 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
+    this.retireViewport(sid);
     // A cold target must not first visit the saved URL and then navigate
     // again. The requested navigation owns the first load, including Wake.
     const { driver, result: nav } = await this.runWithLiveDriver({ ...session, url: "" }, signal, (d) =>
@@ -1014,6 +1126,7 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
+    this.retireViewport(sid);
     const { driver, result: nav } = await this.runWithLiveDriver(session, signal, (d) => d.back(sid, signal));
     return this.applyNavPatch(sid, { ...nav, backend: driver.kind });
   }
@@ -1026,6 +1139,7 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
+    this.retireViewport(sid);
     const { driver, result: nav } = await this.runWithLiveDriver(session, signal, (d) => d.forward(sid, signal));
     return this.applyNavPatch(sid, { ...nav, backend: driver.kind });
   }
@@ -1043,6 +1157,7 @@ export class BrowserCoordinator {
       this.enforceAutonomousRateLimit(actor);
       this.ensureAgentLease(session, actor);
     }
+    this.retireViewport(sid);
     const { driver, result: nav } = await this.runWithLiveDriver(session, signal, (d) =>
       d.reload(sid, options, signal),
     );
@@ -1741,6 +1856,7 @@ export class BrowserCoordinator {
     }
     const session = this.getSession(sessionId, actor);
     const sid = session.id;
+    this.retireViewport(sid);
     this.revokeLeaseInternal(sid, session);
     const nextHandoff =
       session.handoff && (session.handoff.status === "waiting" || session.handoff.status === "human_taking_over")
@@ -2372,6 +2488,7 @@ export class BrowserCoordinator {
       }
     }, ttlMs);
     timer.unref?.();
+    this.retireViewport(sid);
     this.leases.set(sid, { lease, timer });
     this.lastActivityBySession.set(sid, now);
     const nextHandoff =
@@ -2437,6 +2554,7 @@ export class BrowserCoordinator {
     const session = this.getSession(sessionId, actor);
     const sid = session.id;
     this.assertCanAct(actor);
+    this.retireViewport(sid);
     const active = this.leases.get(sid);
     if (active) {
       clearTimeout(active.timer);
@@ -2550,6 +2668,7 @@ export class BrowserCoordinator {
 
   private async cleanupSessionRuntime(session: BrowserSession): Promise<void> {
     const sid = session.id;
+    this.retireViewport(sid);
     const active = this.leases.get(sid);
     if (active) {
       clearTimeout(active.timer);
@@ -2653,6 +2772,7 @@ export class BrowserCoordinator {
 
   async shutdown(): Promise<void> {
     for (const task of this.attaching.values()) task.controller.abort();
+    for (const id of this.viewportScopes.keys()) this.retireViewport(id);
     for (const sid of [...this.streamCleanupsBySession.keys()]) {
       this.closeSessionStreams(sid, "Host shutting down");
     }

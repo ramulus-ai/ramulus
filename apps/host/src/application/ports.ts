@@ -340,6 +340,7 @@ export interface ClearedBindingLaunch {
 }
 
 export interface CommandStore extends UnitOfWork, WorkspaceReader, AgentRecords, CompanionStore {
+  readonly plugins: import("./plugins/ports.ts").PluginStore;
   subscribe(
     listener: (
       event:

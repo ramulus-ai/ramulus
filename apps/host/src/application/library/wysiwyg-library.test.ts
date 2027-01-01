@@ -1045,6 +1045,7 @@ it("reviews plugin changes against both revisions, keeps target pins and rolls b
     mkdirSync(skills, { recursive: true });
     const publish = (v: number) => {
       writeFileSync(manifest, JSON.stringify({ name: "example", version: String(v) }));
+      writeFileSync(join(skills, "asset.bin"), Buffer.from([0, v, 255]));
       writeFileSync(join(skills, "SKILL.md"), `---\nname: sample\ndescription: Example\n---\n\nRelease ${v}\n`);
     };
     publish(1);
@@ -1052,6 +1053,11 @@ it("reviews plugin changes against both revisions, keeps target pins and rolls b
     const id = record.entryIds[0]!;
     const disk = join(host.skillStore.skillDirPath("sample"), "SKILL.md");
     const entry = () => host.repo.libraryEntry(id)!;
+    const checkArchive = (revision: number, release: number) => {
+      const { path } = host.skillsSource.exportRevision(id, revision, root);
+      expect(readFileSync(join(path, "SKILL.md"), "utf8")).toContain(`Release ${release}`);
+      expect(readFileSync(join(path, "asset.bin"))).toEqual(Buffer.from([0, release, 255]));
+    };
     const target = { workspaceId: null, executor: "codex", pinnedRevision: 1 };
     expect(
       (await send({ type: "library.target", entryId: id, enabled: true, target, revision: 1, commandId: "plugin-pin" }))
@@ -1075,9 +1081,13 @@ it("reviews plugin changes against both revisions, keeps target pins and rolls b
     expect(readFileSync(disk, "utf8")).toContain("Release 1");
     expect(host.libraryPlugins.list()[0]?.version).toBe("1");
     expect(entry().revision).toBe(2);
+    expect(host.repo.skillRevision(id, 3)).toBeNull();
+    checkArchive(2, 1);
     expect((await host.libraryPlugins.review({ ...op, version: current.version })).status).toBe("applied");
     expect(entry()).toMatchObject({ id, revision: 3, targets: [target], resource: { text: "Release 3" } });
     expect(host.repo.libraryEntryRevision(id, 1)).toMatchObject({ text: "Release 1" });
+    checkArchive(1, 1);
+    checkArchive(3, 3);
     expect((await host.libraryPlugins.review(op)).status).toBe("unchanged");
     const before = entry().revision;
     host.libraryPlugins.toggle("example", true);

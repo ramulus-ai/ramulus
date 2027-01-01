@@ -1050,6 +1050,9 @@ async function cmdBuild(parsed: ParsedFlags): Promise<void> {
     xcodebuild,
     [
       ...projectArgs,
+      // Keep the native dependencies in sync with the notices already in the Web bundle.
+      "-onlyUsePackageVersionsFromResolvedFile",
+      "-skipPackageUpdates",
       "-scheme",
       "App",
       "-configuration",

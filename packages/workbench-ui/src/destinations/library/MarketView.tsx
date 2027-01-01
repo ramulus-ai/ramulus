@@ -2548,6 +2548,7 @@ function MarketContent({
         {
           source: item.source,
           names: [item.name],
+          replaceExisting: false,
           reviewVersions: [candidate.reviewVersion],
           ...(workspaceId ? { workspaceId } : {}),
           executors,
@@ -2555,7 +2556,10 @@ function MarketContent({
         },
         ac.signal,
       );
-      if (!res.installed.length) throw Error(t("library.market.alreadyInstalled", { name: item.name }));
+      if (!res.installed.length) {
+        api.overlays.toast(t("library.market.alreadyInstalled", { name: item.name }), { kind: "info" });
+        return false;
+      }
       api.overlays.toast(t("library.plugins.installed", { name: res.installed[0]?.name ?? item.name }), { kind: "ok" });
       onAfterInstall();
       void loadPluginsMarket();
@@ -2610,11 +2614,16 @@ function MarketContent({
         },
         ac.signal,
       );
-      if (!res.installed.length) throw Error(t("library.market.alreadyInstalled", { name: pluginProbe.label }));
-      api.overlays.toast(
-        t("library.plugins.installed", { name: res.installed.map((p) => p.name).join(", ") || pluginProbe.label }),
-        { kind: "ok" },
-      );
+      if (!res.installed.length) {
+        api.overlays.toast(
+          t("library.market.alreadyInstalled", { name: res.skipped.join(", ") || pluginProbe.label }),
+          { kind: "info" },
+        );
+        return;
+      }
+      api.overlays.toast(t("library.plugins.installed", { name: res.installed.map((p) => p.name).join(", ") }), {
+        kind: "ok",
+      });
       setPluginProbe(null);
       setPluginSourceInput("");
       setShowSourceBar(false);
@@ -2989,7 +2998,7 @@ function MarketContent({
               className={`lib-seg-btn${kind === "plugins" ? " is-active" : ""}`}
               onClick={() => setMarketKind("plugins")}
             >
-              {t("library.section.short.plugins")}
+              {t("library.plugins.title")}
             </button>
           </div>
         </div>
@@ -3521,7 +3530,7 @@ function MarketContent({
             ))}
           </div>
         ) : (
-          <div className="lib-mkt-tabs" role="tablist" aria-label={t("library.section.plugins")}>
+          <div className="lib-mkt-tabs" role="tablist" aria-label={t("library.plugins.title")}>
             {pluginFormats.length > 0
               ? pluginFormats.map((fmt) => (
                   <button

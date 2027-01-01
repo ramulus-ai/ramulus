@@ -44,7 +44,7 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 
 `resolveBuiltinsDir()` 按顺序定位统一目录：`RAMULUS_BUILTINS_DIR` 环境变量覆盖 → 打包应用的同级/上级资源目录（`Contents/Resources/builtins`）→ 仓库根目录 `builtins/`：
 
-- **`builtins/skills/` 下的 19 个内置 Skill**：16 个通用内置 Skill（`ramulus-browser`、`ramulus-computer`、`ramulus-computer-live`（按可用性提供）、`ramulus-video-studio`、`ramulus-core`、`ramulus-genui`、`ramulus-help`、`ramulus-history`、`ramulus-library`、`ramulus-native-cli`、`ramulus-orchestration`、`ramulus-plans`、`ramulus-settings`、`ramulus-spec`、`ramulus-workspace-ops`、`ramulus-worktree`）加上 3 个角色互斥的 Companion Skill（`ramulus-companion-main`、`ramulus-companion-worker`、`ramulus-companion-delegate`）。
+- **`builtins/skills/` 下的 20 个内置 Skill**：17 个通用内置 Skill（`ramulus-browser`、`ramulus-computer`、`ramulus-computer-live`（按可用性提供）、`ramulus-video-studio`、`ramulus-core`、`ramulus-genui`、`ramulus-help`、`ramulus-history`、`ramulus-library`、`ramulus-native-cli`、`ramulus-orchestration`、`ramulus-plans`、`ramulus-plugin`、`ramulus-settings`、`ramulus-spec`、`ramulus-workspace-ops`、`ramulus-worktree`）加上 3 个角色互斥的 Companion Skill（`ramulus-companion-main`、`ramulus-companion-worker`、`ramulus-companion-delegate`）。
 - **`builtins/profiles/` 下的 5 个独立内置 Profile**：与全部 5 种 `RoleArchetype` 一一对应，覆盖日常知识工作与软件工程：`coordinator`、`researcher`、`builder`、`reviewer`、`writer`。
 - **`builtins/suites/` 下的 7 个通用范式内置 Suite**（以引用优先方式从 5 个独立 Profile 组合每套 3–4 个角色，零套件私有角色副本）：
   - `delivery`：`goal-driven`（`hub-spoke`）、`spec-driven`（`pipeline-dag`，`requiresSkills: [ramulus-spec]`）、`parallel-fanout`（`worktree-fanout`）、`pipeline`（`pipeline-dag`）
@@ -62,6 +62,8 @@ Agent 按需读取 Skill 正文和参考文件。Skill 正文超过 2,400 个估
 会话启用通用内置 Skill 后，工作台 Agent 及其编排派出的子任务会收到统一的读取指引。Suite 映射出的原生子 Agent 也会在运行时角色指令中收到这份指引。使用 Ramulus 命令前，可从 `"$RAMULUS_SKILLS_DIR/ramulus-env/.skills/<name>/SKILL.md"` 读取对应指南，或使用原生加载工具。无法确定名称或读取失败时，可查阅 `"$RAMULUS_SKILLS_DIR/ramulus-env/SKILL.md"`。即使适配器逐个传入文件，没有为每项 Skill 提供顶层目录，这条路径也有效。
 
 普通会话和编排会话根据角色类型及当前工作区状态，优先提示与任务相关的内置 Skill。例如，研究员可以用 `ramulus-history` 追溯决策，审查员可以用 `ramulus-worktree` 比较工作树。提示只引用会话实际采用的内置 Skill，不改变技能集合、角色包内容或权限。预算不足时，优先保留操作目标、只读要求和审批流程。
+
+Host 可以在普通 Agent 回合前追加一条有界且仅存于当前回合的插件动作提示。提示来自该 Agent 和工作区的实时 `plugin tools` 投影，最多保留四个经过校验的动作 ID，并且只使用固定的能力标签进行任务匹配。插件标题、描述、schema、安装标识和插件提供的文本不会进入提示。Agent 应先读取 `ramulus-plugin`，再重新查询 `plugin tools --json` 并检查动作后调用。撤销或过期的动作会在下一回合消失，发现失败时原始回合保持不变。
 
 `BuiltinSkillsPolicy` 决定全局及会话启用范围，专用入口保留必需的领域 Skill，Live 还需 `ComputerSettings.live.enabled`。Companion 仅挂载当前角色的私有指南。仅当 `ramulus-genui` 生效时，才为图表、流程、多方案比较和界面证据提示使用一次可视化。简单回复保持简短。 在可写的 Git 工作区中，`worktree create` 隔离并行修改，`worktree transfer` 迁移会话。只读会话仅提示查看和比较。
 

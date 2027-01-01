@@ -40,6 +40,10 @@ import { notifyPermissionChange } from "../model/host-permission-settings.ts";
 import { useHostResource } from "../model/use-host-resource.ts";
 import { useWindowForeground } from "../model/window-foreground.ts";
 import { useWorkspaceFiles, workspaceReferencePaths } from "../model/workspace-files.ts";
+import { storeBuild } from "../plugins/channel.ts";
+import { PluginActivityCard } from "../plugins/PluginActivityCard.tsx";
+import { replyAction } from "../plugins/ReplyPlugins.tsx";
+import { usePluginLaunchers } from "../plugins/WorkspacePlugins.tsx";
 import { createQuickEncryptedShare, isCloudShareSignedIn } from "../settings/quick-encrypted-share.ts";
 import type { ShellApi } from "../shell/api.ts";
 import { useFormTier, useShell, useStageSplitCapability, useTabHidden } from "../shell/context.ts";
@@ -192,6 +196,14 @@ function resolveEntryIdForTurn(entries: readonly Entry[], items: readonly Item[]
     if (entries.some((e) => entryHasItemId(e, it.id))) return it.id;
   }
   return null;
+}
+
+// Plugin previews and other cards can have their own textareas before the reply dock.
+function focusReplyEditor(scroll: { current: HTMLElement | null }) {
+  requestAnimationFrame(() => {
+    const dock = scroll.current?.closest(".conv")?.querySelector(".dock");
+    (dock?.querySelector<HTMLElement>(".composer-editor") ?? dock?.querySelector("textarea"))?.focus();
+  });
 }
 
 function linkedDestination(api: ReturnType<typeof useShell>) {
@@ -1398,14 +1410,17 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
           comp: { ...s.comp, [target]: { ...composerOf(s, target), mode: "agent" } },
         };
       });
-      requestAnimationFrame(() =>
-        scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-      );
+      focusReplyEditor(scrollRef);
     },
     [agentId, api, scrollRef, t, target],
   );
 
   const wsId = agent?.workspaceId ?? "";
+  const { openChangePlugins, replyTarget } = usePluginLaunchers(wsId || null);
+  const textForReply = useMemo(
+    () => (!storeBuild && replyTarget ? replyAction(api, replyTarget, agentId, t) : undefined),
+    [api, replyTarget, agentId, t],
+  );
   const [fileLookupWorkspace, setFileLookupWorkspace] = useState<string | null>(null);
   const hiddenRef = useRef(hidden);
   hiddenRef.current = hidden;
@@ -2897,6 +2912,10 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 paneId,
               });
             },
+            textForReply,
+            ...(openChangePlugins
+              ? { reviewChanges: (paths: string[]) => openChangePlugins("conversation.result", paths) }
+              : {}),
             openDiff: (path, targetWsId, area = "unstaged") =>
               api.openTab(diffKey(targetWsId ?? wsId, area, path), {
                 dest: linkedDestination(api),
@@ -2954,9 +2973,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 },
               }));
               api.overlays.toast(`${t("media.lightbox.quote")}: ${att.name}`);
-              requestAnimationFrame(() =>
-                scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-              );
+              focusReplyEditor(scrollRef);
             },
             answerPermission: (item: ItemOf<"permission_request">, optionId: string) => {
               if (!canQueueAnswer) return;
@@ -3077,21 +3094,14 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
                 const next = opts?.append && cur.trim() ? `${cur}\n\n${cleaned}` : cleaned;
                 return { drafts: { ...s.drafts, [target]: next } };
               });
-              requestAnimationFrame(() =>
-                scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-              );
+              focusReplyEditor(scrollRef);
             },
             sendComposer: (text) => {
               const cleaned = text.trim();
               if (!cleaned) return;
               if (!canRun || agentRef.current?.archived || ws?.archived) {
                 api.ui.getState().set((s) => ({ drafts: { ...s.drafts, [target]: cleaned } }));
-                requestAnimationFrame(() =>
-                  scrollRef.current
-                    ?.closest(".conv")
-                    ?.querySelector<HTMLElement>(".composer-editor, textarea")
-                    ?.focus(),
-                );
+                focusReplyEditor(scrollRef);
                 return;
               }
               const commandId = newId("cmd");
@@ -3133,9 +3143,7 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
               api.ui
                 .getState()
                 .set((s) => ({ drafts: { ...s.drafts, [target]: appendQuote(s.drafts[target] ?? "", text) } }));
-              requestAnimationFrame(() =>
-                scrollRef.current?.closest(".conv")?.querySelector<HTMLElement>(".composer-editor, textarea")?.focus(),
-              );
+              focusReplyEditor(scrollRef);
             },
             onLink: (href, targetWs = wsId) => {
               openWorkspaceFileLink(api, {
@@ -3286,6 +3294,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       openAccountPicker,
       openAuthSwitcherForRetry,
       openLibrary,
+      openChangePlugins,
+      textForReply,
       openModelPicker,
       openSystemSettings,
       authBillingUrl,
@@ -4076,6 +4086,25 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
             });
           }
         }
+        if (msgItem?.kind === "agent_message" && msgItem.turnId === msgTurnId) {
+          const run = textForReply?.(msgItem);
+          if (run) items.push({ label: t("plugins.forText"), icon: "puzzle", run });
+        }
+        if (openChangePlugins && msgItem?.kind === "agent_message" && msgItem.turnId === msgTurnId) {
+          const changes = api.host
+            .getState()
+            .conversations[agentId]?.items.flatMap((item) =>
+              item.turnId === msgTurnId && item.kind === "tool_call" && item.status === "completed"
+                ? item.diffs.filter((d) => !d.external).map((d) => d.path)
+                : [],
+            );
+          if (changes?.length)
+            items.push({
+              label: t("plugins.forChanges"),
+              icon: "sliders",
+              run: () => openChangePlugins("conversation.result", changes),
+            });
+        }
         items.push(
           ...(accountItem ? [accountItem] : []),
           {
@@ -4111,6 +4140,8 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       canSplitDown,
       canSplitRight,
       convAuth,
+      openChangePlugins,
+      textForReply,
       copyContextUpToTurn,
       exec,
       forkFromTurn,
@@ -4710,7 +4741,31 @@ export const Conversation = memo(function Conversation({ agentId, paneId }: { ag
       fileLookup={fileLookupWorkspace === wsId ? null : requestFileLookup}
       meta={meta}
       navigation={turnNavigator}
-      afterThread={!threadReady ? historyRecovery : null}
+      afterThread={
+        <>
+          {!storeBuild && !threadConv?.hasNewer && threadReady ? (
+            <PluginActivityCard
+              workspaceId={wsId}
+              agentId={agent.id}
+              writing={live && agent.state === "running"}
+              followUp={
+                canRun &&
+                !agent.archived &&
+                !ws?.archived &&
+                agent.permissionMode !== "read-only" &&
+                actions?.fillComposer
+                  ? (prompt) => {
+                      if (!api.ui.getState().drafts[target]?.includes(prompt))
+                        actions.fillComposer?.(prompt, { append: true });
+                      focusComposerForTarget(api, target);
+                    }
+                  : undefined
+              }
+            />
+          ) : null}
+          {!threadReady ? historyRecovery : null}
+        </>
+      }
       scroll={scroll}
       onSelectionChange={onSelectionChange}
       executing={executing}

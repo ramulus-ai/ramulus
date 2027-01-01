@@ -55,6 +55,7 @@ import {
   workbenchPerfEnd,
   workbenchPerfStart,
 } from "../perf-instrumentation.ts";
+import type { ReplyAction } from "../plugins/ReplyPlugins.tsx";
 import { useCssZoom, useShell, useTabHidden } from "../shell/context.ts";
 import { markThreadScrollWrite } from "../shell/dock-thread.ts";
 import { isKeyboardAnimating, subscribeKeyboardAnimating } from "../shell/keyboard-anim-state.ts";
@@ -229,6 +230,8 @@ export interface ThreadActions {
   openFile: (path: string, line?: number, opts?: FileOpenTargetOptions) => void;
   focusPin?: (att: AttachmentRef) => void;
   openDiff: OpenDiffHandler;
+  textForReply?: ReplyAction | undefined;
+  reviewChanges?: (paths: string[]) => void;
   workspaces?: readonly WorkspacePathCandidate[] | null | undefined;
   answerPermission: (item: ItemOf<"permission_request">, optionId: string) => void;
   /** Host-wide Full autopilot or a conversation-level Auto fallback. */
@@ -566,6 +569,7 @@ type UserBubbleActions = Pick<
   | "copy"
   | "editAndResend"
   | "quoteMessage"
+  | "textForReply"
   | "forkFromTurn"
   | "forkSubtitleForTurn"
   | "copyContextUpToTurn"
@@ -668,11 +672,14 @@ function PersonalMessageMenu({
   // The answer already has a dedicated fork button.
   const fork = entry.k === "user" && committed && actions.forkFromTurn;
   const liveUsage = entry.k === "prose" && entry.foot?.computerLive && entry.foot.usage;
-  if (!quoteMessage && !device?.share && !copyContext && !restore && !fork && !liveUsage) return null;
+  const textForReply = entry.k === "prose" && entry.foot?.status === "completed" ? actions.textForReply : undefined;
+  if (!quoteMessage && !device?.share && !copyContext && !restore && !fork && !liveUsage && !textForReply) return null;
 
   const menuItems = () => {
     const items: MenuItem[] = [];
     if (quoteMessage) items.push({ label: t("msg.quoteReply"), icon: "reply", run: () => quoteMessage(text) });
+    const run = textForReply?.(entry.item);
+    if (run) items.push({ label: t("plugins.forText"), icon: "puzzle", run });
     if (device?.share) {
       items.push({
         label: t("msg.shareText"),
@@ -1219,30 +1226,40 @@ const DiffRow = memo(function DiffRow({
             />
           </div>
         ) : (
-          <InlineDiff
-            diff={diff}
-            diffs={allDiffs}
-            onOpenFull={
-              resolvedTarget && !resolvedTarget.hostFs
-                ? () => {
-                    if (resolvedTarget.crossWorkspace)
-                      actions.openDiff(resolvedTarget.path, resolvedTarget.workspaceId);
-                    else actions.openDiff(resolvedTarget.path);
-                  }
-                : undefined
-            }
-            onOpenAtLine={
-              resolvedTarget
-                ? (line) => {
-                    if (resolvedTarget.crossWorkspace) {
-                      actions.openFile(resolvedTarget.path, line, { workspaceId: resolvedTarget.workspaceId });
-                    } else {
-                      actions.openFile(resolvedTarget.path, line);
+          <>
+            <InlineDiff
+              diff={diff}
+              diffs={allDiffs}
+              onOpenFull={
+                resolvedTarget && !resolvedTarget.hostFs
+                  ? () => {
+                      if (resolvedTarget.crossWorkspace)
+                        actions.openDiff(resolvedTarget.path, resolvedTarget.workspaceId);
+                      else actions.openDiff(resolvedTarget.path);
                     }
-                  }
-                : undefined
-            }
-          />
+                  : undefined
+              }
+              onOpenAtLine={
+                resolvedTarget
+                  ? (line) => {
+                      if (resolvedTarget.crossWorkspace) {
+                        actions.openFile(resolvedTarget.path, line, { workspaceId: resolvedTarget.workspaceId });
+                      } else {
+                        actions.openFile(resolvedTarget.path, line);
+                      }
+                    }
+                  : undefined
+              }
+            />
+            {open && !diff.external && toolItem?.status === "completed" && actions.reviewChanges ? (
+              <div className="plugin-line">
+                <button type="button" className="btn sm" onClick={() => actions.reviewChanges?.([diff.path])}>
+                  <Icon name="sliders" cls="xs" />
+                  {t("plugins.forChanges")}
+                </button>
+              </div>
+            ) : null}
+          </>
         )}
       </Collapsible>
     </div>

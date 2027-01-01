@@ -10,6 +10,8 @@ export * from "./host-directory.ts";
 export * from "./link-quality.ts";
 export * from "./local-cache.ts";
 export * from "./local-host-transport.ts";
+export * from "./plugin-client.ts";
+export * from "./plugin-projection.ts";
 export * from "./remote-host.ts";
 export * from "./resource-cache.ts";
 export * from "./shared-sse.ts";

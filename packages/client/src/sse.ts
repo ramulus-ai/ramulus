@@ -17,6 +17,10 @@ export class SseTimeoutError extends Error {
 }
 
 export interface ReadSseOptions {
+  /** Bound a finite stream, including comments and incomplete events. */
+  maxBytes?: number;
+  /** Reject malformed UTF-8 instead of replacing invalid sequences. */
+  fatalUtf8?: boolean;
   /** Abort and fail if no chunk (including `: ping` keepalive comments) arrives within this window. */
   readTimeoutMs?: number;
   /** Invoked when an SSE comment line (e.g. `: ping` or `: connected`) is received. */
@@ -32,7 +36,8 @@ export async function* readSse(
   options?: ReadSseOptions,
 ): AsyncGenerator<SseMessage> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", options?.fatalUtf8 === undefined ? undefined : { fatal: options.fatalUtf8 });
+  let remaining = options?.maxBytes;
   let line = "";
   let skipLf = false;
   let event = "";
@@ -87,8 +92,13 @@ export async function* readSse(
       const { value, done } = readResult;
       lastActivityAt = Date.now();
       if (done) {
+        if (options?.fatalUtf8) decoder.decode();
         finished = true;
         return;
+      }
+      if (remaining !== undefined) {
+        remaining -= value.byteLength;
+        if (!(remaining >= 0)) throw new RangeError("SSE byte limit exceeded");
       }
       const decodeStartedAt = clientPerfStart();
       const chunk = decoder.decode(value, { stream: true });
